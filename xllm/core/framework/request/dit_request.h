@@ -31,34 +31,19 @@ limitations under the License.
 
 namespace xllm {
 
-class DiTRequest {
+class DiTRequest : public RequestBase {
  public:
   DiTRequest(const std::string& request_id,
              const std::string& x_request_id,
              const std::string& x_request_time,
              const DiTRequestState& state,
-             const std::string& service_request_id = "",
-             bool offline = false,
-             int32_t slo_ms = 0,
-             RequestPriority priority = RequestPriority::NORMAL);
+             const std::string& service_request_id = "");
 
   bool finished() const;
 
-  DiTRequestOutput generate_dit_output(DiTForwardOutput dit_output);
+  const DiTRequestOutput generate_output(DiTForwardOutput dit_output);
 
   void log_statistic(double total_latency);
-
-  const std::string& request_id() const { return request_id_; }
-
-  const std::string& service_request_id() const { return service_request_id_; }
-
-  const std::string& x_request_id() const { return x_request_id_; }
-
-  const std::string& x_request_time() const { return x_request_time_; }
-
-  const bool offline() const { return offline_; }
-  const int32_t slo_ms() const { return slo_ms_; }
-  const RequestPriority priority() const { return priority_; }
 
   DiTRequestState& state() { return state_; }
 
