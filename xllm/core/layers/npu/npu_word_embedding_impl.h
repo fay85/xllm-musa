@@ -42,10 +42,6 @@ namespace layer {
 
 class NpuWordEmbeddingImpl : public NpuBaseLayer {
  public:
-  using Task = std::function<int()>;
-  using RunTaskFunc =
-      std::function<void(const std::string& taskName, Task task)>;
-
   explicit NpuWordEmbeddingImpl(const ModelContext& context);
 
   ~NpuWordEmbeddingImpl() {};
