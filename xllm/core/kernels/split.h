@@ -25,8 +25,14 @@ class Split : public torch::nn::ModuleHolder<NpuSplitImpl> {
   using torch::nn::ModuleHolder<NpuSplitImpl>::ModuleHolder;
   using Impl __attribute__((__unused__)) = NpuSplitImpl;
 
-  Split(const ModelContext& context)
-      : ModuleHolder(std::make_shared<NpuSplitImpl>(context)) {}
+  Split(const ModelContext& context,
+        int32_t splitDim = 2,
+        int32_t splitNum = 3,
+        atb::SVector<int32_t> splitSizes = {})
+      : ModuleHolder(std::make_shared<NpuSplitImpl>(context,
+                                                    splitDim,
+                                                    splitNum,
+                                                    splitSizes)) {}
 };
 #endif
 }  // namespace xllm::kernel

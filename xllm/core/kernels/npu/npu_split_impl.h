@@ -42,7 +42,10 @@ namespace xllm::kernel {
 
 class NpuSplitImpl : public xllm::layer::NpuBaseLayer {
  public:
-  explicit NpuSplitImpl(const ModelContext& context);
+  explicit NpuSplitImpl(const ModelContext& context,
+                        int32_t splitDim = 2,
+                        int32_t splitNum = 3,
+                        atb::SVector<int32_t> splitSizes = {});
 
   ~NpuSplitImpl() {};
 
@@ -59,14 +62,18 @@ class NpuSplitImpl : public xllm::layer::NpuBaseLayer {
                     atb::infer::SplitParam& param);
   void build_node_variant_pack(atb_speed::Model::Node& node,
                                const torch::Tensor& input);
-  void param_from_args(atb::infer::SplitParam& param, const ModelArgs& args);
+  void param_from_args(atb::infer::SplitParam& param,
+                       const ModelArgs& args,
+                       int32_t splitDim,
+                       int32_t splitNum,
+                       atb::SVector<int32_t> splitSizes);
 
   std::vector<at::Tensor> at_out_tensors_;
   atb::Tensor internal_input;
 
   atb_speed::Model::Node split_node_;
   std::string model_name_;
-  atb::infer::SplitParam norm_param_;
+  atb::infer::SplitParam split_param_;
   atb::Tensor internal_tensors_;
 };
 
