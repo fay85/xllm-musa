@@ -20,7 +20,7 @@ limitations under the License.
 #include "core/framework/model/npu_dp_ep_padding.h"
 #include "core/framework/model_context.h"
 #include "core/layers/qwen3_moe_decoder_layer.h"
-#include "qwen_base.h"
+#include "llm_model_base.h"
 
 namespace xllm {
 
@@ -75,7 +75,7 @@ torch::Tensor get_qwen3_moe_rotary_embedding(
     int64_t seq_len,
     double rope_theta,
     const torch::TensorOptions& options) {
-  return get_qwen_concat_rotary_embedding(dim, seq_len, rope_theta, options);
+  return get_concat_rotary_embedding(dim, seq_len, rope_theta, options);
 }
 
 class Qwen3MoeModelImpl : public torch::nn::Module {
