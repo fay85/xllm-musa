@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <c10/core/Device.h>
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -38,7 +39,8 @@ class Device {
   void init_device_context() const;
 
   static int device_count();
-  static const std::string type();
+  static std::string type_str();
+  static torch::DeviceType type_torch();
 
   int64_t total_memory();
   int64_t free_memory();
