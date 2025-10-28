@@ -17,23 +17,7 @@ limitations under the License.
 
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
 
-namespace {
-
-std::pair<int, std::vector<uint64_t>> get_group_rank(int world_size,
-                                                     int global_rank,
-                                                     int split_size) {
-  int target_group_index = global_rank / split_size;
-  uint64_t start_rank = target_group_index * split_size;
-  uint64_t end_rank = start_rank + split_size;
-  std::vector<uint64_t> group_rank;
-  int index = global_rank - start_rank;
-  for (uint64_t rank = start_rank; rank < end_rank; rank++) {
-    group_rank.push_back(rank);
-  }
-  return {index, group_rank};
-}
-
-}  // namespace
+#include "parallel_state.h"
 
 namespace xllm {
 
@@ -52,7 +36,7 @@ ProcessGroupCncl::ProcessGroupCncl(int rank,
   cncl_pg_options->group_name = group_name;
   if (world_size != rank_size) {
     auto [local_rank, group_ranks] =
-        get_group_rank(world_size, rank, rank_size);
+        parallel_state::get_group_rank(world_size, rank, rank_size);
     cncl_pg_options->global_ranks_in_group = group_ranks;
     rank_ = local_rank;
   }
@@ -67,7 +51,6 @@ ProcessGroupCncl::ProcessGroupCncl(int rank,
       store, rank, world_size, cncl_pg_options);
 }
 
-// Destructor.
 ProcessGroupCncl::~ProcessGroupCncl() { cncl_pg_->shutdown(); }
 
 void ProcessGroupCncl::allreduce(torch::Tensor& input) {
