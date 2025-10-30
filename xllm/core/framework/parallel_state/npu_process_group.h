@@ -33,7 +33,7 @@ class ProcessGroupHCCL : public ProcessGroup {
 
   void allreduce(torch::Tensor& input) override;
 
-  void allgather(torch::Tensor input,
+  void allgather(const torch::Tensor& input,
                  std::vector<torch::Tensor>& outputs) override;
 
  private:
