@@ -30,43 +30,35 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
     const auto& model_args = context.get_model_args("vae");
     options_ = context.get_tensor_options();
     vae_scale_factor_ = 1 << (model_args.block_out_channels().size() - 1);
-    device_ = options_.device();
-    dtype_ = options_.dtype().toScalarType();
 
     vae_shift_factor_ = model_args.shift_factor();
     vae_scaling_factor_ = model_args.scale_factor();
-    default_sample_size_ = 128;
-    tokenizer_max_length_ = 77;  // TODO: get from config file
+    tokenizer_max_length_ =
+        context.get_model_args("text_encoder").max_position_embeddings();
     LOG(INFO) << "Initializing Flux pipeline...";
-    vae_image_processor_ = VAEImageProcessor(
-        context.get_model_context("vae"), true, true, false, false, false);
+    vae_image_processor_ = VAEImageProcessor(context.get_model_context("vae"),
+                                             true,
+                                             true,
+                                             false,
+                                             false,
+                                             false,
+                                             model_args.latent_channels());
     vae_ = VAE(context.get_model_context("vae"));
-    LOG(INFO) << "VAE initialized.";
     pos_embed_ = register_module(
         "pos_embed",
-        FluxPosEmbed(10000,
+        FluxPosEmbed(ROPE_SCALE_BASE,
                      context.get_model_args("transformer").axes_dims_rope()));
     transformer_ = FluxDiTModel(context.get_model_context("transformer"));
-    LOG(INFO) << "DiT transformer initialized.";
     t5_ = T5EncoderModel(context.get_model_context("text_encoder_2"));
-    LOG(INFO) << "T5 initialized.";
     clip_text_model_ = CLIPTextModel(context.get_model_context("text_encoder"));
-    LOG(INFO) << "CLIP text model initialized.";
     scheduler_ =
         FlowMatchEulerDiscreteScheduler(context.get_model_context("scheduler"));
-    LOG(INFO) << "Flux pipeline initialized.";
     register_module("vae", vae_);
-    LOG(INFO) << "VAE registered.";
     register_module("vae_image_processor", vae_image_processor_);
-    LOG(INFO) << "VAE image processor registered.";
     register_module("transformer", transformer_);
-    LOG(INFO) << "DiT transformer registered.";
     register_module("t5", t5_);
-    LOG(INFO) << "T5 registered.";
     register_module("scheduler", scheduler_);
-    LOG(INFO) << "Scheduler registered.";
     register_module("clip_text_model", clip_text_model_);
-    LOG(INFO) << "CLIP text model registered.";
   }
 
   DiTForwardOutput forward(const DiTForwardInput& input) {
@@ -104,21 +96,21 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
             : std::nullopt;
 
     std::vector<torch::Tensor> output = forward_(
-        prompts,                                       // prompt
-        prompts_2,                                     // prompt_2
-        negative_prompts,                              // negative_prompt
-        negative_prompts_2,                            // negative_prompt_2
-        generation_params.true_cfg_scale,              // cfg scale
-        std::make_optional(generation_params.height),  // height
-        std::make_optional(generation_params.width),   // width
-        generation_params.num_inference_steps,         // num_inference_steps
-        generation_params.guidance_scale,              // guidance_scale
-        generation_params.num_images_per_prompt,       // num_images_per_prompt
-        seed,                                          // seed
-        latents,                                       // latents
-        prompt_embeds,                                 // prompt_embeds
-        negative_prompt_embeds,                        // negative_prompt_embeds
-        pooled_prompt_embeds,                          // pooled_prompt_embeds
+        prompts,                                  // prompt
+        prompts_2,                                // prompt_2
+        negative_prompts,                         // negative_prompt
+        negative_prompts_2,                       // negative_prompt_2
+        generation_params.true_cfg_scale,         // cfg scale
+        generation_params.height,                 // height
+        generation_params.width,                  // width
+        generation_params.num_inference_steps,    // num_inference_steps
+        generation_params.guidance_scale,         // guidance_scale
+        generation_params.num_images_per_prompt,  // num_images_per_prompt
+        seed,                                     // seed
+        latents,                                  // latents
+        prompt_embeds,                            // prompt_embeds
+        negative_prompt_embeds,                   // negative_prompt_embeds
+        pooled_prompt_embeds,                     // pooled_prompt_embeds
         negative_pooled_prompt_embeds,         // negative_pooled_prompt_embeds
         generation_params.max_sequence_length  // max_sequence_length
     );
@@ -141,13 +133,13 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
     LOG(INFO)
         << "Flux model components loaded, start to load weights to sub models";
     transformer_->load_model(std::move(transformer_loader));
-    transformer_->to(device_);
+    transformer_->to(options_.device());
     vae_->load_model(std::move(vae_loader));
-    vae_->to(device_);
+    vae_->to(options_.device());
     t5_->load_model(std::move(t5_loader));
-    t5_->to(device_);
+    t5_->to(options_.device());
     clip_text_model_->load_model(std::move(clip_loader));
-    clip_text_model_->to(device_);
+    clip_text_model_->to(options_.device());
     tokenizer_ = tokenizer_loader->tokenizer();
     tokenizer_2_ = tokenizer_2_loader->tokenizer();
   }
@@ -186,8 +178,8 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
       std::optional<std::vector<std::string>> negative_prompt = std::nullopt,
       std::optional<std::vector<std::string>> negative_prompt_2 = std::nullopt,
       float true_cfg_scale = 1.0f,
-      std::optional<int64_t> height = std::nullopt,
-      std::optional<int64_t> width = std::nullopt,
+      int64_t height = 512,
+      int64_t width = 512,
       int64_t num_inference_steps = 28,
       float guidance_scale = 3.5f,
       int64_t num_images_per_prompt = 1,
@@ -199,12 +191,6 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
       std::optional<torch::Tensor> negative_pooled_prompt_embeds = std::nullopt,
       int64_t max_sequence_length = 512) {
     torch::NoGradGuard no_grad;
-    int64_t actual_height = height.has_value()
-                                ? height.value()
-                                : default_sample_size_ * vae_scale_factor_;
-    int64_t actual_width = width.has_value()
-                               ? width.value()
-                               : default_sample_size_ * vae_scale_factor_;
     int64_t batch_size;
     if (prompt.has_value()) {
       batch_size = prompt.value().size();
@@ -244,8 +230,8 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
     auto [prepared_latents, latent_image_ids] =
         prepare_latents(total_batch_size,
                         num_channels_latents,
-                        actual_height,
-                        actual_width,
+                        height,
+                        width,
                         seed.has_value() ? seed.value() : 42,
                         latents);
     // prepare timestep
@@ -263,7 +249,7 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
                                scheduler_->base_shift(),
                                scheduler_->max_shift());
     auto [timesteps, num_inference_steps_actual] = retrieve_timesteps(
-        scheduler_, num_inference_steps, device_, new_sigmas, mu);
+        scheduler_, num_inference_steps, options_.device(), new_sigmas, mu);
     int64_t num_warmup_steps =
         std::max(static_cast<int64_t>(timesteps.numel()) -
                      num_inference_steps_actual * scheduler_->order(),
@@ -272,7 +258,7 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
     torch::Tensor guidance;
     if (transformer_->guidance_embeds()) {
       torch::TensorOptions options =
-          torch::dtype(torch::kFloat32).device(device_);
+          torch::dtype(torch::kFloat32).device(options_.device());
 
       guidance = torch::full(at::IntArrayRef({1}), guidance_scale, options);
       guidance = guidance.expand({prepared_latents.size(0)});
@@ -284,8 +270,8 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
     auto [rot_emb1, rot_emb2] =
         pos_embed_->forward_cache(text_ids,
                                   latent_image_ids,
-                                  height.value() / (vae_scale_factor_ * 2),
-                                  width.value() / (vae_scale_factor_ * 2));
+                                  height / (vae_scale_factor_ * 2),
+                                  width / (vae_scale_factor_ * 2));
     torch::Tensor image_rotary_emb = torch::stack({rot_emb1, rot_emb2}, 0);
     for (int64_t i = 0; i < timesteps.numel(); ++i) {
       torch::Tensor t = timesteps[i].unsqueeze(0);
@@ -326,13 +312,13 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
     }
     torch::Tensor image;
     // Unpack latents
-    torch::Tensor unpacked_latents = unpack_latents(
-        prepared_latents, actual_height, actual_width, vae_scale_factor_);
+    torch::Tensor unpacked_latents =
+        unpack_latents(prepared_latents, height, width, vae_scale_factor_);
     unpacked_latents =
         (unpacked_latents / vae_scaling_factor_) + vae_shift_factor_;
-    unpacked_latents = unpacked_latents.to(dtype_);
+    unpacked_latents = unpacked_latents.to(options_.dtype());
     image = vae_->decode(unpacked_latents);
-    image = vae_image_processor_->postprocess(image, "pil");
+    image = vae_image_processor_->postprocess(image);
     return std::vector<torch::Tensor>{{image}};
   }
 
@@ -343,7 +329,6 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
   FluxDiTModel transformer_{nullptr};
   float vae_scaling_factor_;
   float vae_shift_factor_;
-  int default_sample_size_;
   FluxPosEmbed pos_embed_{nullptr};
 };
 TORCH_MODULE(FluxPipeline);
