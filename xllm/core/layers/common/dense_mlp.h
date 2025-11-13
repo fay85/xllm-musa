@@ -34,6 +34,7 @@ class DenseMLPImpl : public torch::nn::Module {
                bool is_gated,
                bool has_bias,
                const std::string& hidden_act,
+               bool enable_result_reduction,
                const QuantArgs& quant_args,
                const ParallelArgs& parallel_args,
                const torch::TensorOptions& options);
