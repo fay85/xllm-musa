@@ -68,22 +68,22 @@ void create_phy_mem_handle(PhyMemHandle& phy_mem_handle, int32_t device_id) {
   accessDesc.accessFlags = CN_MEM_ACCESS_FLAGS_PROT_READWRITE;
   ret = cnMemSetAccess(phy_mem_handle, granularity_size, &accessDesc, 1);
 #elif defined(USE_CUDA)
-  CUmemAllocationProp prop = {};
-  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  MUmemAllocationProp prop = {};
+  prop.type = MU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = MU_MEM_LOCATION_TYPE_DEVICE;
   prop.location.id = device_id;
-  ret = cuMemCreate(&phy_mem_handle, granularity_size, &prop, 0);
+  ret = muMemCreate(&phy_mem_handle, granularity_size, &prop, 0);
 
   // get the recommended granularity size
-  ret = cuMemGetAllocationGranularity(
-      &granularity_size, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
+  ret = muMemGetAllocationGranularity(
+      &granularity_size, &prop, MU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
   CHECK_EQ(ret, 0) << "Failed to get allocation granularity";
 
-  CUmemAccessDesc accessDesc = {};
-  accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  MUmemAccessDesc accessDesc = {};
+  accessDesc.location.type = MU_MEM_LOCATION_TYPE_DEVICE;
   accessDesc.location.id = device_id;
-  accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  ret = cuMemSetAccess(phy_mem_handle, granularity_size, &accessDesc, 1);
+  accessDesc.flags = MU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  ret = muMemSetAccess(phy_mem_handle, granularity_size, &accessDesc, 1);
 #endif
   CHECK_EQ(ret, 0) << "Failed to create physical memory handle";
   FLAGS_phy_page_granularity_size = granularity_size;
@@ -98,7 +98,7 @@ void create_vir_ptr(VirPtr& vir_ptr, size_t aligned_size) {
 #elif defined(USE_MLU)
   ret = cnMemAddressReserve(&vir_ptr, aligned_size, 0, 0, 0);
 #elif defined(USE_CUDA)
-  ret = cuMemAddressReserve(&vir_ptr, aligned_size, 0, 0, 0);
+  ret = muMemAddressReserve(&vir_ptr, aligned_size, 0, 0, 0);
 #endif
   CHECK_EQ(ret, 0) << "Failed to create virtual memory handle";
 }
@@ -110,7 +110,7 @@ void release_phy_mem_handle(PhyMemHandle& phy_mem_handle) {
 #elif defined(USE_MLU)
   ret = cnMemRelease(phy_mem_handle);
 #elif defined(USE_CUDA)
-  ret = cuMemRelease(phy_mem_handle);
+  ret = muMemRelease(phy_mem_handle);
 #endif
   CHECK_EQ(ret, 0) << "Failed to release physical memory handle";
 }
@@ -122,7 +122,7 @@ void release_vir_ptr(VirPtr& vir_ptr, size_t aligned_size) {
 #elif defined(USE_MLU)
   ret = cnMemAddressFree(vir_ptr, aligned_size);
 #elif defined(USE_CUDA)
-  ret = cuMemAddressFree(vir_ptr, aligned_size);
+  ret = muMemAddressFree(vir_ptr, aligned_size);
 #endif
   CHECK_EQ(ret, 0) << "Failed to release virtual memory handle";
 }
@@ -137,7 +137,7 @@ void map(VirPtr& vir_ptr, PhyMemHandle& phy_mem_handle) {
       cnMemMap(vir_ptr, FLAGS_phy_page_granularity_size, 0, phy_mem_handle, 0);
 #elif defined(USE_CUDA)
   ret =
-      cuMemMap(vir_ptr, FLAGS_phy_page_granularity_size, 0, phy_mem_handle, 0);
+      muMemMap(vir_ptr, FLAGS_phy_page_granularity_size, 0, phy_mem_handle, 0);
 #endif
   CHECK_EQ(ret, 0) << "Failed to map virtual memory to physical memory";
 }
@@ -149,7 +149,7 @@ void unmap(VirPtr& vir_ptr, size_t aligned_size) {
 #elif defined(USE_MLU)
   ret = cnMemUnmap(vir_ptr, aligned_size);
 #elif defined(USE_CUDA)
-  ret = cuMemUnmap(vir_ptr, aligned_size);
+  ret = muMemUnmap(vir_ptr, aligned_size);
 #endif
   CHECK_EQ(ret, 0) << "Failed to unmap virtual memory from physical memory";
 }

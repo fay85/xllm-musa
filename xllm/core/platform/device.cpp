@@ -19,8 +19,9 @@ limitations under the License.
 #include <torch_mlu/csrc/framework/core/device.h>
 #include <torch_mlu/csrc/framework/core/device_utils.h>
 #elif defined(USE_CUDA)
-#include <c10/cuda/CUDAStream.h>
-#include <cuda.h>
+// #include <c10/musa/MUSAStream.h>
+#include <c10/musa/MUSAGuard.h>
+#include <musa.h>
 #endif
 
 namespace xllm {
@@ -35,7 +36,7 @@ void Device::set_device() const {
 #elif defined(USE_MLU)
   torch_mlu::setDevice(index());
 #elif defined(USE_CUDA)
-  c10::cuda::set_device(index());
+  c10::musa::set_device(index());
 #endif
 }
 
@@ -56,7 +57,7 @@ int Device::device_count() {
 #elif defined(USE_MLU)
   return torch_mlu::device_count();
 #elif defined(USE_CUDA)
-  return c10::cuda::device_count();
+  return c10::musa::device_count();
 #endif
 }
 
@@ -66,7 +67,7 @@ std::string Device::type_str() {
 #elif defined(USE_MLU)
   return "mlu";
 #elif defined(USE_CUDA)
-  return "cuda";
+  return "musa";
 #endif
 }
 
@@ -74,7 +75,8 @@ torch::DeviceType Device::type_torch() {
 #if defined(USE_NPU) || defined(USE_MLU)
   return torch::kPrivateUse1;
 #elif defined(USE_CUDA)
-  return torch::kCUDA;
+  // return torch::kCUDA;
+  return torch::kMUSA;
 #endif
 }
 
@@ -88,7 +90,7 @@ Device::DeviceMem Device::get_device_mem() const {
 #elif defined(USE_MLU)
   cnrtMemGetInfo(&free_memory, &total_memory);
 #elif defined(USE_CUDA)
-  cudaMemGetInfo(&free_memory, &total_memory);
+  musaMemGetInfo(&free_memory, &total_memory);
 #endif
   device_mem.total_memory = static_cast<int64_t>(total_memory);
   device_mem.free_memory = static_cast<int64_t>(free_memory);
@@ -105,7 +107,7 @@ int Device::synchronize_default_stream() {
 #elif defined(USE_MLU)
   torch_mlu::getCurrentMLUStream(index()).synchronize();
 #elif defined(USE_CUDA)
-  c10::cuda::getCurrentCUDAStream().synchronize();
+  c10::musa::getCurrentMUSAStream().synchronize();
 #endif
   return 0;
 }

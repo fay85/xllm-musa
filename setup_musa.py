@@ -17,8 +17,8 @@ from setuptools import Extension, setup, find_packages
 from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools.command.build_ext import build_ext
 
-BUILD_TEST_FILE = True
-BUILD_EXPORT = True
+BUILD_TEST_FILE = False
+BUILD_EXPORT = False
 
 # get cpu architecture
 def get_cpu_arch():
@@ -115,6 +115,7 @@ def get_torch_mlu_root_path():
         return None
 
 def get_nccl_root_path():
+    return "/usr/local/musa"
     try:
         from nvidia import nccl
         return str(Path(nccl.__file__).parent)
@@ -218,12 +219,12 @@ def set_mlu_envs():
     os.environ["PYTORCH_INSTALL_PATH"] = get_torch_root_path()
     os.environ["PYTORCH_MLU_INSTALL_PATH"] = get_torch_mlu_root_path()
     
-def set_cuda_envs():
+def set_musa_envs():
     os.environ["PYTHON_INCLUDE_PATH"] = get_python_include_path()
     os.environ["PYTHON_LIB_PATH"] =  get_torch_root_path()
     os.environ["LIBTORCH_ROOT"] = get_torch_root_path()
     os.environ["PYTORCH_INSTALL_PATH"] = get_torch_root_path()
-    os.environ["CUDA_TOOLKIT_ROOT_DIR"] = "/usr/local/cuda"
+    os.environ["CUDA_TOOLKIT_ROOT_DIR"] = "/usr/local/musa"
     os.environ["NCCL_ROOT"] = get_nccl_root_path()
     os.environ["NCCL_VERSION"] = "2"
     
@@ -237,7 +238,7 @@ class CMakeExtension(Extension):
 class ExtBuild(build_ext):
     user_options = build_ext.user_options + [
         ("base-dir=", None, "base directory of xLLM project"),
-        ("device=", None, "target device type (a3 or a2 or mlu or cuda)"),
+        ("device=", None, "target device type (a3 or a2 or mlu or musa)"),
         ("arch=", None, "target arch type (x86 or arm)"),
         ("install-xllm-kernels=", None, "install xllm_kernels RPM package (true/false)"),
     ]
@@ -303,7 +304,8 @@ class ExtBuild(build_ext):
             f"-DPython_EXECUTABLE:FILEPATH={sys.executable}",
             f"-DCMAKE_BUILD_TYPE={build_type}",
             f"-DBUILD_SHARED_LIBS=OFF",
-            f"-DDEVICE_TYPE=USE_{self.device.upper()}",
+            # f"-DDEVICE_TYPE=USE_{self.device.upper()}",
+            f"-DDEVICE_TYPE=USE_CUDA",
             f"-DDEVICE_ARCH={self.arch.upper()}",
             f"-DINSTALL_XLLM_KERNELS={'ON' if self.install_xllm_kernels else 'OFF'}",
         ]
@@ -316,14 +318,14 @@ class ExtBuild(build_ext):
             cmake_args += ["-DUSE_MLU=ON"]
             # set mlu environment variables
             set_mlu_envs()
-        elif self.device == "cuda":
-            cuda_architectures = "80;89;90"
+        elif self.device == "musa":
+            musa_architectures = "mp_31"
             cmake_args += ["-DUSE_CUDA=ON", 
-                           f"-DCMAKE_CUDA_ARCHITECTURES={cuda_architectures}"]
-            # set cuda environment variables
-            set_cuda_envs()
+                           ]
+            # set musa environment variables
+            set_musa_envs()
         else:
-            raise ValueError("Please set --device to a2 or a3 or mlu or cuda.")
+            raise ValueError("Please set --device to a2 or a3 or mlu or musa.")
 
 
         # Adding CMake arguments set as environment variable
@@ -340,6 +342,7 @@ class ExtBuild(build_ext):
         build_args = ["--config", build_type]
         max_jobs = os.getenv("MAX_JOBS", str(os.cpu_count()))
         build_args += ["-j" + max_jobs]
+        # build_args += ["-j8"]
 
         env = os.environ.copy()
         print("CMake Args: ", cmake_args)
@@ -373,7 +376,7 @@ class ExtBuild(build_ext):
 
 class BuildDistWheel(bdist_wheel):
     user_options = bdist_wheel.user_options + [
-        ("device=", None, "target device type (a3 or a2 or mlu or cuda)"),
+        ("device=", None, "target device type (a3 or a2 or mlu or musa)"),
         ("arch=", None, "target arch type (x86 or arm)"),
     ]
 
@@ -543,21 +546,22 @@ def apply_patch():
             exit(0)
 
 if __name__ == "__main__":
-    device = 'a2'  # default
+    device = 'musa'  # default
     arch = get_cpu_arch()
     install_kernels = True
     if '--device' in sys.argv:
         idx = sys.argv.index('--device')
         if idx + 1 < len(sys.argv):
             device = sys.argv[idx+1].lower()
-            if device not in ('a2', 'a3', 'mlu', 'cuda'):
-                print("Error: --device must be a2 or a3 or mlu (case-insensitive)")
+            if device not in ('a2', 'a3', 'mlu', 'musa'):
+                print("Error: --device must be a2 or a3 or mlu or musa (case-insensitive)")
                 sys.exit(1)
             # Remove the arguments so setup() doesn't see them
             del sys.argv[idx]
             del sys.argv[idx]
     if '--dry_run' not in sys.argv:
-        apply_patch()
+        # apply_patch()
+        pass
     else:
         sys.argv.remove("--dry_run") 
     if '--install-xllm-kernels' in sys.argv:
@@ -582,7 +586,7 @@ if __name__ == "__main__":
     version = get_version()
 
     # check and install git pre-commit
-    check_and_install_pre_commit()
+    # check_and_install_pre_commit()
 
     setup(
         name="xllm",

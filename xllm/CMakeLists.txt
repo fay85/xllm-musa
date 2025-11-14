@@ -1,3 +1,7 @@
+if(USE_CUDA)
+  set(CMAKE_CXX_COMPILER "/usr/local/musa-4.3.2/bin/mcc")
+endif()
+
 include(cc_binary)
 
 include_directories(.)

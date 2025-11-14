@@ -13,8 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <ATen/DLConvertor.h>
+#include <c10/core/Device.h>
+#include <torch/torch.h>
+#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/extra/module.h>
+
 #include "cuda_ops_api.h"
 #include "function_factory.h"
+
+namespace ffi = tvm::ffi;
 
 namespace xllm::kernel::cuda {
 
@@ -22,8 +30,22 @@ void rmsnorm(torch::Tensor output,
              torch::Tensor input,
              torch::Tensor weight,
              double eps) {
-  FunctionFactory::get_instance().rmsnorm_func("norm").call(
-      output, input, weight, eps, support_pdl());
+//   FunctionFactory::get_instance().rmsnorm_func("norm").call(
+//       output, input, weight, eps, support_pdl());
+  ffi::Module mod = ffi::Module::LoadFromFile(path_to_uri_so_lib("norm").c_str());
+  // Look up `add_one_cuda` function
+  ffi::Function rmsnorm_func = mod->GetFunction("rmsnorm").value();
+
+  auto dlpack_output = torch::toDLPack(output);
+  auto ffi_output = ffi::Tensor::FromDLPack(dlpack_output);
+
+  auto dlpack_input = torch::toDLPack(input);
+  auto ffi_input = ffi::Tensor::FromDLPack(dlpack_input);
+
+  auto dlpack_weight = torch::toDLPack(weight);
+  auto ffi_weight = ffi::Tensor::FromDLPack(dlpack_weight);
+
+  rmsnorm_func(ffi_output, ffi_input, ffi_weight, eps, support_pdl());
 }
 
 }  // namespace xllm::kernel::cuda

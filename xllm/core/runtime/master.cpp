@@ -86,6 +86,7 @@ Master::Master(const Options& options, EngineType type) : options_(options) {
   }
 
   // construct engine
+  LOG(INFO) << "***** devices: " << options_.devices().value();
   const auto devices =
       DeviceNameUtils::parse_devices(options_.devices().value_or("auto"));
   LOG(INFO) << "Creating engine with devices: "

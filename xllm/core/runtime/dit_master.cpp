@@ -90,7 +90,8 @@ void DiTMaster::handle_request(DiTRequestParams params,
     AUTO_COUNTER(request_handling_latency_seconds_completion);
 
     // remove the pending request after scheduling
-    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+    // SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+    xllm::ScopeGuard _temp_sg{[this] { scheduler_->decr_pending_requests(); }};
 
     Timer timer;
     // verify the prompt

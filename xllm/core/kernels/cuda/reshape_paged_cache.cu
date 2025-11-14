@@ -13,7 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <c10/cuda/CUDAStream.h>
+// #include <c10/musa/MUSAStream.h>
+#include <c10/musa/MUSAGuard.h>
 
 #include "cuda_ops_api.h"
 
@@ -91,7 +92,7 @@ void reshape_paged_cache(
   DISPATCH_FLOATING_TYPES(
       keys.scalar_type(), "reshape_paged_cache_kernel", [&] {
         reshape_paged_cache_kernel<scalar_t>
-            <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            <<<grid, block, 0, c10::musa::getCurrentMUSAStream()>>>(
                 slot_ids.data_ptr<int>(),
                 keys.data_ptr<scalar_t>(),
                 values.data_ptr<scalar_t>(),

@@ -37,6 +37,7 @@ std::vector<torch::Device> DeviceNameUtils::parse_devices(
     devices.reserve(num_devices);
     for (int i = 0; i < num_devices; ++i) {
       std::string device_name = Device::type_str() + ":" + std::to_string(i);
+      printf("parsing devices: %s\n", device_name.c_str());
       devices.emplace_back(torch::Device(device_name));
     }
     return devices;

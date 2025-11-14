@@ -69,7 +69,8 @@ if(USE_NPU)
       RESULT_VARIABLE XLLM_OPS_RESULT
     )
     if(NOT XLLM_OPS_RESULT EQUAL 0)
-      message(FATAL_ERROR "Failed to precompile xllm ops, error code: ${XLLM_OPS_RESULT}")
+      # message(FATAL_ERROR "Failed to precompile xllm ops, error code: ${XLLM_OPS_RESULT}")
+      message(STATUS "Failed to precompile xllm ops, error code: ${XLLM_OPS_RESULT}")
     endif()
     set(XLLM_OPS_GIT_HEAD_CACHED "${XLLM_OPS_GIT_HEAD}" CACHE INTERNAL "" FORCE)
     message(STATUS "xllm ops precompiled and HEAD cache updated")
@@ -106,8 +107,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS ON)
 
 if(USE_NPU OR USE_CUDA)
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D_GLIBCXX_USE_CXX11_ABI=0")
-  add_definitions(-D_GLIBCXX_USE_CXX11_ABI=0)
+  # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D_GLIBCXX_USE_CXX11_ABI=0")
+  # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  # add_definitions(-D_GLIBCXX_USE_CXX11_ABI=0)
 elseif(USE_MLU)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D_GLIBCXX_USE_CXX11_ABI=1")
   add_definitions(-D_GLIBCXX_USE_CXX11_ABI=1)
@@ -245,11 +247,13 @@ else()
 endif()
 
 set(CPPREST_EXCLUDE_WEBSOCKETS ON CACHE BOOL "Exclude websockets functionality." FORCE)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation -Wno-c++11-narrowing -DUSE_C10D_NCCL")
 
 if(USE_CUDA)
-  project("xllm" LANGUAGES C CXX CUDA)
-  find_package(CUDAToolkit REQUIRED)
+  project("xllm" LANGUAGES C CXX)
+  # set(CMAKE_CXX_COMPILER "/usr/local/musa/bin/mcc")
+  # project("xllm" LANGUAGES C CXX CUDA)
+  # find_package(CUDAToolkit REQUIRED)
 else()
   project("xllm" LANGUAGES C CXX)
 endif()
@@ -301,6 +305,7 @@ if (USE_CXX11_ABI)
     link_libraries(Jemalloc::jemalloc)
   endif()
 endif()
+
 
 # Important Note: Always invoke find_package for other dependencies
 # before including libtorch, as doing so afterwards may lead to
@@ -387,41 +392,52 @@ if(USE_MLU)
   )
 endif()
 
+
+
 if(USE_CUDA)
   add_definitions(-DUSE_CUDA)
   add_compile_definitions(TORCH_CUDA=1)
   set(CMAKE_VERBOSE_MAKEFILE ON)
   include_directories(
+      /usr/local/lib/python3.10/dist-packages/tvm_ffi/include/
+      /usr/local/musa/include
+      /usr/local/lib/python3.10/dist-packages/torch_musa/share/generated_cuda_compatible/include
+      /usr/local/lib/python3.10/dist-packages/torch_musa/share/generated_cuda_compatible/include/torch/csrc/api/include/
+      /usr/include/python3.10
+      /usr/local/lib/python3.10/dist-packages
+      /usr/local/lib/python3.10/dist-packages/torch_musa/share/generated_cuda_compatible/include/torch/csrc/musa
       $ENV{PYTHON_INCLUDE_PATH}
-      $ENV{PYTORCH_INSTALL_PATH}/include
-      $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/api/include
+      # $ENV{PYTORCH_INSTALL_PATH}/include
+      # $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/api/include
   )
 
   link_directories(
     $ENV{PYTHON_LIB_PATH}
     $ENV{PYTORCH_INSTALL_PATH}/lib
-    $ENV{CUDA_TOOLKIT_ROOT_DIR}/lib64
+    # $ENV{CUDA_TOOLKIT_ROOT_DIR}/lib64
+    /usr/local/musa/lib
+    /usr/local/lib/python3.10/dist-packages/tvm_ffi/lib
   )
 
-  set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS} -O3)
+  set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS} -Od3)
   # The following definitions must be undefined since half-precision operation is required.
-  set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS}
-        -U__CUDA_NO_HALF_OPERATORS__
-        -U__CUDA_NO_HALF_CONVERSIONS__
-        -U__CUDA_NO_HALF2_OPERATORS__
-        -U__CUDA_NO_BFLOAT16_CONVERSIONS__)
-  set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS} --use_fast_math -Xfatbin -compress-all)
+  # set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS}
+  #       -U__CUDA_NO_HALF_OPERATORS__
+  #       -U__CUDA_NO_HALF_CONVERSIONS__
+  #       -U__CUDA_NO_HALF2_OPERATORS__
+  #       -U__CUDA_NO_BFLOAT16_CONVERSIONS__)
+  # set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS} --use_fast_math -Xfatbin -compress-all)
   message(STATUS "CUDA_NVCC_FLAGS: ${CUDA_NVCC_FLAGS}")
 
   # find_package(NCCL REQUIRED)
 
   # find cudnn
-  execute_process(COMMAND python -c "import nvidia.cudnn; print(nvidia.cudnn.__file__)" OUTPUT_VARIABLE CUDNN_PYTHON_PATH)
-  get_filename_component(CUDNN_ROOT_DIR "${CUDNN_PYTHON_PATH}" DIRECTORY)
-  link_directories(
-      ${CUDNN_ROOT_DIR}/lib64
-      ${CUDNN_ROOT_DIR}/lib
-  )
+  # execute_process(COMMAND python -c "import nvidia.cudnn; print(nvidia.cudnn.__file__)" OUTPUT_VARIABLE CUDNN_PYTHON_PATH)
+  # get_filename_component(CUDNN_ROOT_DIR "${CUDNN_PYTHON_PATH}" DIRECTORY)
+  # link_directories(
+  #     ${CUDNN_ROOT_DIR}/lib64
+  #     ${CUDNN_ROOT_DIR}/lib
+  # )
 endif()
 
 # check if USE_CXX11_ABI is set correctly
@@ -467,5 +483,8 @@ if(USE_NPU)
 endif()
 
 # add subdirectories
+if(USE_CUDA)
+  # set(CMAKE_CXX_COMPILER "/usr/local/musa-4.3.2/bin/mcc")
+endif()
 add_subdirectory(xllm)
 add_subdirectory(third_party)

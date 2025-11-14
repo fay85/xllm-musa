@@ -15,15 +15,16 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>
+// #include <torch/csrc/distributed/c10d/ProcessGroupMCCL.hpp>
+#include <torch_musa/csrc/distributed/ProcessGroupMCCL.h>
 
 #include "process_group.h"
 
 namespace xllm {
 
-class ProcessGroupNccl : public ProcessGroup {
+class ProcessGroupMCCL : public ProcessGroup {
  public:
-  ProcessGroupNccl(int global_rank,
+  ProcessGroupMCCL(int global_rank,
                    int world_size,
                    int rank_size,
                    int port,
@@ -32,21 +33,22 @@ class ProcessGroupNccl : public ProcessGroup {
                    const std::string& group_name,
                    const torch::Device& device)
       : ProcessGroup(device) {
-    c10::intrusive_ptr<c10d::ProcessGroupNCCL::Options> pg_options =
-        c10d::ProcessGroupNCCL::Options::create();
+    c10::intrusive_ptr<c10d::ProcessGroupMCCL::Options> pg_options =
+        c10d::ProcessGroupMCCL::Options::create();
 #if TORCH_VERSION_MAJOR >= 2 && TORCH_VERSION_MINOR >= 7
-    pg_options->group_name = group_name;
+    // pg_options->group_name = group_name;  // compatibility torch 2.7
 #endif
     int rank = global_rank;
     if (world_size != rank_size) {
       auto [local_rank, group_ranks] =
           get_group_rank(world_size, global_rank, rank_size, trans);
-      pg_options->global_ranks_in_group = group_ranks;
+      //   pg_options->global_ranks_in_group = group_ranks;  // compatibility!!
+      //   missing member
       rank = local_rank;
     }
 
     auto store = create_tcp_store(host, port, rank);
-    pg_ = std::make_unique<c10d::ProcessGroupNCCL>(
+    pg_ = std::make_unique<c10d::ProcessGroupMCCL>(
         store, rank, rank_size, pg_options);
   }
 };
@@ -60,7 +62,7 @@ std::unique_ptr<xllm::ProcessGroup> create_process_group(
     const std::string& host,
     const std::string& group_name,
     const torch::Device& device) {
-  return std::make_unique<ProcessGroupNccl>(
+  return std::make_unique<ProcessGroupMCCL>(
       rank, world_size, rank_size, port, trans, host, group_name, device);
 }
 }  // namespace xllm

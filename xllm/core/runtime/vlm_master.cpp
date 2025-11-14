@@ -142,7 +142,8 @@ void VLMMaster::handle_request(const std::string& prompt,
     AUTO_COUNTER(request_handling_latency_seconds_completion);
 
     // remove the pending request after scheduling
-    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+    // SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+    xllm::ScopeGuard _temp_sg{[this] { scheduler_->decr_pending_requests(); }};
 
     Timer timer;
     // verify the prompt
@@ -182,7 +183,8 @@ void VLMMaster::handle_request(const std::vector<Message>& messages,
     AUTO_COUNTER(request_handling_latency_seconds_chat);
 
     // remove the pending request after scheduling
-    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+    // SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+    xllm::ScopeGuard _temp_sg{[this] { scheduler_->decr_pending_requests(); }};
 
     // verify the prompt
     if (!sp.verify_params(callback)) {

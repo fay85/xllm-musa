@@ -100,7 +100,8 @@
     {
       "name": "opencv",
       "version>=": "4.7.0",
-      "default-features": false
+      "default-features": false,
+      "features":["dnn","jpeg","png","quirc","tiff","webp"]
     },
     {
       "name": "yaml-cpp",

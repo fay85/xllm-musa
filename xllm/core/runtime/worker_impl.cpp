@@ -26,7 +26,7 @@ limitations under the License.
 #elif defined(USE_MLU)
 #include <torch_mlu/csrc/framework/core/caching_allocator.h>
 #elif defined(USE_CUDA)
-#include <c10/cuda/CUDACachingAllocator.h>
+// #include <c10/musa/MUSACachingAllocator.h> //redefine
 #endif
 
 #include <memory>
@@ -352,7 +352,7 @@ std::tuple<int64_t, int64_t> WorkerImpl::estimate_kv_cache_capacity() {
 #elif defined(USE_MLU)
   torch_mlu::MLUCachingAllocator::emptyCache();
 #elif defined(USE_CUDA)
-  c10::cuda::CUDACachingAllocator::emptyCache();
+  c10::musa::MUSACachingAllocator::emptyCache();
 #endif
   const auto available_memory = device_.free_memory();
   const auto total_memory = device_.total_memory();

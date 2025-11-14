@@ -20,7 +20,8 @@ limitations under the License.
 #elif defined(USE_MLU)
 #include <cn_api.h>
 #elif defined(USE_CUDA)
-#include <cuda.h>
+// #include <cuda.h>
+#include <musa.h>
 #endif
 
 namespace xllm {
@@ -32,8 +33,8 @@ using PhyMemHandle = aclrtDrvMemHandle;
 using VirPtr = CNaddr;
 using PhyMemHandle = CNmemGenericAllocationHandle;
 #elif defined(USE_CUDA)
-using VirPtr = CUdeviceptr;
-using PhyMemHandle = CUmemGenericAllocationHandle;
+using VirPtr = MUdeviceptr;
+using PhyMemHandle = MUmemGenericAllocationHandle;
 #endif
 
 namespace vmm {
