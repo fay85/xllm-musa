@@ -12,9 +12,18 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+// #include <ATen/DLConvertor.h>
+// #include <torch/torch.h>
+// #include <c10/core/Device.h>
+// #include <torch/torch.h>
+#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/extra/module.h>
+#include <ATen/DLConvertor.h>
 
 #include "cuda_ops_api.h"
 #include "function_factory.h"
+
+namespace ffi = tvm::ffi;
 
 namespace xllm::kernel::cuda {
 
@@ -27,7 +36,19 @@ void act_and_mul(torch::Tensor out,
   }
 
   std::string uri = act_mode + "_and_mul";
-  FunctionFactory::get_instance().act_and_mul(uri).call(
-      out, input, support_pdl());
+  printf("calling %s\n", uri.c_str());
+  //   FunctionFactory::get_instance().act_and_mul(uri).call(
+  //       out, input, support_pdl());
+  ffi::Module mod = ffi::Module::LoadFromFile(path_to_uri_so_lib(uri).c_str());
+  ffi::Function act_and_mul_func = mod->GetFunction(uri).value();
+
+  auto dlpack_out = torch::toDLPack(out);
+  auto ffi_out = ffi::Tensor::FromDLPack(dlpack_out);
+
+  auto dlpack_input = torch::toDLPack(input);
+  auto ffi_input = ffi::Tensor::FromDLPack(dlpack_input);
+
+  act_and_mul_func(ffi_out, ffi_input, support_pdl());
+  printf("called activation\n");
 }
 }  // namespace xllm::kernel::cuda

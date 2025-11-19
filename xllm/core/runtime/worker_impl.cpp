@@ -411,8 +411,20 @@ ForwardInput WorkerImpl::update_input_by_last_step_output(
   auto& flatten_tokens = inputs.token_ids;
   auto neg_mask = (flatten_tokens < 0);
   auto clamped_neg_indices = torch::clamp(-flatten_tokens, 0);
+  // std::cout << "clamped_neg_indices: " << clamped_neg_indices.sizes() <<
+  // std::endl; std::cout << "clamped_neg_indices: " <<
+  // clamped_neg_indices.dtype() << std::endl; std::cout <<
+  // "clamped_neg_indices: " << clamped_neg_indices.device() << std::endl;
+  // std::cout << "clamped_neg_indices: " << clamped_neg_indices.cpu() <<
+  // std::endl;
+  auto cpu = clamped_neg_indices.cpu() - 1;
+
+  // auto replacement = last_step_output_.sample_output.next_tokens.index(
+  //     {clamped_neg_indices - 1});
+
   auto replacement = last_step_output_.sample_output.next_tokens.index(
-      {clamped_neg_indices - 1});
+      {cpu.musa()});  // compatibility!!
+
   inputs.token_ids = torch::where(neg_mask, replacement, flatten_tokens);
 #endif
   return inputs;
@@ -482,6 +494,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
 
 folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
     const ForwardInput& input) {
+  printf("in step_async\n");
   ForwardInput input_on_device;
 
   prepare_work_before_execute(input, input_on_device);
@@ -538,6 +551,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       promise.setValue(output);
     }
   });
+  printf("out step_async\n");
   return future;
 }
 

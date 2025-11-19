@@ -48,20 +48,32 @@ limitations under the License.
 #include "core/layers/mlu/attention.h"
 #endif
 
+#include <iostream>
+using namespace std;
+
 namespace xllm {
 
 torch::Tensor get_concat_rotary_embedding(int64_t dim,
                                           int64_t seq_len,
                                           double rope_theta,
                                           const torch::TensorOptions& options) {
+  // auto options_new =
+  //     torch::device(options.device()).dtype(at::ScalarType::Double); //
+  //     compatibility!! doesn't support double
   auto options_new =
-      torch::device(options.device()).dtype(at::ScalarType::Double);
+      torch::device(options.device()).dtype(at::ScalarType::Float);
   auto inv_freq =
       1.0 / torch::pow(rope_theta, torch::arange(0, dim, 2, options_new) / dim)
                 .to(at::ScalarType::Float);
-  auto seq_idx = torch::arange(seq_len, options_new);
+  auto seq_idx = torch::arange(
+      seq_len, options_new);  // compatibility!! doesn't support double
 
-  auto freqs = torch::ger(seq_idx, inv_freq).to(torch::kFloat32);
+  // cout << seq_idx << endl;
+  // cout << inv_freq << endl;
+
+  auto freqs =
+      torch::ger(seq_idx, inv_freq)
+          .to(torch::kFloat32);  // compatibility!! doesn't support double
   auto emb = torch::cat({freqs, freqs}, -1);
   auto rope_cos = torch::cos(emb);
   auto rope_sin = torch::sin(emb);

@@ -16,9 +16,9 @@ limitations under the License.
 #pragma once
 
 #include "llm/llm_model_base.h"  // IWYU pragma: keep
-#include "llm/qwen2.h"           // IWYU pragma: keep
-#include "llm/qwen3.h"           // IWYU pragma: keep
-#include "llm/qwen3_moe.h"       // IWYU pragma: keep
+// #include "llm/qwen2.h"           // IWYU pragma: keep
+#include "llm/qwen3.h"      // IWYU pragma: keep
+#include "llm/qwen3_moe.h"  // IWYU pragma: keep
 
 #if defined(USE_NPU)
 #include "dit/pipeline_flux.h"          // IWYU pragma: keep

@@ -541,9 +541,10 @@ def apply_patch():
         mooncake_repo_path = os.path.join(script_path, "third_party/Mooncake")
         if not apply_patch_safely("../custom_patch/Mooncake.patch", mooncake_repo_path):
             exit(0)
-        cpprestsdk_repo_path = os.path.join(script_path, "third_party/cpprestsdk")
-        if not apply_patch_safely("../custom_patch/cpprestsdk.patch", cpprestsdk_repo_path):
-            exit(0)
+        # remote these comments!!
+        # cpprestsdk_repo_path = os.path.join(script_path, "third_party/cpprestsdk")
+        # if not apply_patch_safely("../custom_patch/cpprestsdk.patch", cpprestsdk_repo_path):
+        #     exit(0)
 
 if __name__ == "__main__":
     device = 'musa'  # default

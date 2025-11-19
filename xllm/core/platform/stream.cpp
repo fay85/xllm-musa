@@ -25,7 +25,7 @@ Stream::Stream(const int32_t timeout)
     : stream_(torch_mlu::getStreamFromPool()), timeout_(timeout) {}
 #elif defined(USE_CUDA)
 Stream::Stream(const int32_t timeout)
-    : stream_(c10::cuda::getStreamFromPool()), timeout_(timeout) {}
+    : stream_(c10::musa::getStreamFromPool()), timeout_(timeout) {}
 #endif
 
 int Stream::synchronize() const {

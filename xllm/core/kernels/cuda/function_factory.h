@@ -16,6 +16,9 @@ limitations under the License.
 #pragma once
 
 #include "utils.h"
+#define CVTorch2TVM(var)                    \
+  auto dlpack_##var = torch::toDLPack(var); \
+  auto ffi_##var = ffi::Tensor::FromDLPack(dlpack_##var);
 
 namespace xllm::kernel::cuda {
 
