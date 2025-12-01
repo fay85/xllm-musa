@@ -84,6 +84,15 @@ class QWen3ModelImpl : public LlmModelImplBase<QWen3DecoderLayer> {
                                 torch::Tensor positions,
                                 std::vector<KVCache>& kv_caches,
                                 const ModelInputParams& input_params) {
+    using namespace torch::autograd::profiler;
+    ProfilerConfig cfg{
+        ProfilerState::KINETO, false, false, false, false, false};
+    std::set<torch::autograd::profiler::ActivityType> activities{
+        torch::autograd::profiler::ActivityType::CPU};
+    activities.insert(torch::autograd::profiler::ActivityType::PrivateUse1);
+    prepareProfiler(cfg, activities);
+    enableProfiler(cfg, activities);
+
     bool use_deepstack = input_params.deep_stacks.size() > 0;
     ModelInputParams& input_params_new =
         const_cast<ModelInputParams&>(input_params);
@@ -213,6 +222,10 @@ class QWen3ModelImpl : public LlmModelImplBase<QWen3DecoderLayer> {
       h_ret = layer(
           h, positions, attn_metadata, kv_caches[i], modified_input_params);
     }
+    musaDeviceSynchronize();
+    auto result = disableProfiler();
+    result->save("/data/gh/git/xllm/musa_tools/profile.json");
+
     return norm_(h_ret);
 #endif
   }
