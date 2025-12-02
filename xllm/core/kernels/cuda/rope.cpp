@@ -56,7 +56,7 @@ void apply_rope_pos_ids_cos_sin_cache(torch::Tensor q,
   rope_func(
       ffi_q, ffi_k, ffi_q, ffi_k, ffi_cos_sin_cache, ffi_pos_ids, interleave);
 
-  printf("called rope\n");
+  //   printf("called rope\n");
 }
 
 }  // namespace xllm::kernel::cuda

@@ -540,8 +540,8 @@ def apply_patch():
         script_path = os.path.dirname(os.path.abspath(__file__))
         mooncake_repo_path = os.path.join(script_path, "third_party/Mooncake")
         # if not apply_patch_safely("../custom_patch/Mooncake.patch", mooncake_repo_path):
-        if not apply_patch_safely("../custom_patch/mooncake_musa.patch", mooncake_repo_path):
-            exit(0)
+        # if not apply_patch_safely("../custom_patch/mooncake_musa.patch", mooncake_repo_path):
+        #     exit(0)
         # remote these comments!!
         # cpprestsdk_repo_path = os.path.join(script_path, "third_party/cpprestsdk")
         # if not apply_patch_safely("../custom_patch/cpprestsdk.patch", cpprestsdk_repo_path):

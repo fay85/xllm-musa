@@ -90,8 +90,16 @@ class QWen3ModelImpl : public LlmModelImplBase<QWen3DecoderLayer> {
     std::set<torch::autograd::profiler::ActivityType> activities{
         torch::autograd::profiler::ActivityType::CPU};
     activities.insert(torch::autograd::profiler::ActivityType::PrivateUse1);
-    prepareProfiler(cfg, activities);
-    enableProfiler(cfg, activities);
+    bool is_profiling = false;
+    const char* env_profile = std::getenv("XLLM_PROFILE");
+    if (env_profile != nullptr &&
+        std::string(env_profile) == std::string("1")) {
+      is_profiling = true;
+    }
+    if (is_profiling) {
+      prepareProfiler(cfg, activities);
+      enableProfiler(cfg, activities);
+    }
 
     bool use_deepstack = input_params.deep_stacks.size() > 0;
     ModelInputParams& input_params_new =
@@ -222,9 +230,11 @@ class QWen3ModelImpl : public LlmModelImplBase<QWen3DecoderLayer> {
       h_ret = layer(
           h, positions, attn_metadata, kv_caches[i], modified_input_params);
     }
-    musaDeviceSynchronize();
-    auto result = disableProfiler();
-    result->save("/data/gh/git/xllm/musa_tools/profile.json");
+    if (is_profiling) {
+      musaDeviceSynchronize();
+      auto result = disableProfiler();
+      result->save("/data/gh/git/xllm/musa_tools/profile.json");
+    }
 
     return norm_(h_ret);
 #endif

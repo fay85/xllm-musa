@@ -51,7 +51,7 @@ void rmsnorm(torch::Tensor output,
   auto ffi_weight = ffi::Tensor::FromDLPack(dlpack_weight);
 
   rmsnorm_func(ffi_output, ffi_input, ffi_weight, eps, support_pdl());
-  printf("called norm\n");
+  // printf("called norm\n");
 }
 
 }  // namespace xllm::kernel::cuda

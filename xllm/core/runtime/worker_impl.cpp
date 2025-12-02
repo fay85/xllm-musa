@@ -494,7 +494,6 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
 
 folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
     const ForwardInput& input) {
-  printf("in step_async\n");
   ForwardInput input_on_device;
 
   prepare_work_before_execute(input, input_on_device);
@@ -551,7 +550,6 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       promise.setValue(output);
     }
   });
-  printf("out step_async\n");
   return future;
 }
 

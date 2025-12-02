@@ -36,7 +36,7 @@ void act_and_mul(torch::Tensor out,
   }
 
   std::string uri = act_mode + "_and_mul";
-  printf("calling %s\n", uri.c_str());
+  // printf("calling %s\n", uri.c_str());
   //   FunctionFactory::get_instance().act_and_mul(uri).call(
   //       out, input, support_pdl());
   ffi::Module mod = ffi::Module::LoadFromFile(path_to_uri_so_lib(uri).c_str());
@@ -49,6 +49,6 @@ void act_and_mul(torch::Tensor out,
   auto ffi_input = ffi::Tensor::FromDLPack(dlpack_input);
 
   act_and_mul_func(ffi_out, ffi_input, support_pdl());
-  printf("called activation\n");
+  // printf("called activation\n");
 }
 }  // namespace xllm::kernel::cuda

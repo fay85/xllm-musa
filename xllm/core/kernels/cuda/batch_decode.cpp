@@ -103,7 +103,7 @@ void batch_decode(torch::Tensor float_workspace_buffer,
   ffi::Function plan_func = mod->GetFunction("plan").value();
   ffi::Function run_func = mod->GetFunction("run").value();
 
-  printf("calling decode %s\n", path_to_uri_so_lib(uri).c_str());
+  //   printf("calling decode %s\n", path_to_uri_so_lib(uri).c_str());
 
   auto dlpack_float_workspace_buffer = torch::toDLPack(float_workspace_buffer);
   auto ffi_float_workspace_buffer =
@@ -177,7 +177,7 @@ void batch_decode(torch::Tensor float_workspace_buffer,
            /*rope_rcp_scale=*/1.0,
            /*rope_rcp_theta=*/1.0 / 10000.0);
 
-  printf("called decode\n");
+  //   printf("called decode\n");
 }
 
 }  // namespace xllm::kernel::cuda

@@ -12,13 +12,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-// #include <ATen/DLConvertor.h>
-// #include <torch/torch.h>
-// #include <c10/core/Device.h>
-// #include <torch/torch.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/extra/module.h>
 #include <ATen/DLConvertor.h>
+
+#include <iostream>
 
 #include "cuda_ops_api.h"
 #include "function_factory.h"
@@ -108,7 +106,22 @@ void batch_prefill(torch::Tensor float_workspace_buffer,
   ffi::Function plan_func = mod->GetFunction("plan").value();
   ffi::Function run_func = mod->GetFunction("ragged_run").value();
 
-  printf("calling prefill %s\n", path_to_uri_so_lib(uri).c_str());
+  // printf("calling prefill %s\n", path_to_uri_so_lib(uri).c_str());
+  std::cout << "query:" << query.sizes() << std::endl;
+  std::cout << "key:" << key.sizes() << std::endl;
+  std::cout << "value:" << value.sizes() << std::endl;
+  if (key.dim() > query.dim()) {
+    key = key.index({torch::indexing::Slice(),
+                     0,
+                     torch::indexing::Slice(),
+                     torch::indexing::Slice()});
+    value = value.index({torch::indexing::Slice(),
+                         0,
+                         torch::indexing::Slice(),
+                         torch::indexing::Slice()});
+    std::cout << "sliced key:" << key.sizes() << std::endl;
+    std::cout << "sliced value:" << value.sizes() << std::endl;
+  }
 
   CVTorch2TVM(float_workspace_buffer);
   CVTorch2TVM(int_workspace_buffer);
@@ -125,8 +138,8 @@ void batch_prefill(torch::Tensor float_workspace_buffer,
                              ffi_kv_len_arr_host,
                              total_num_rows,
                              batch_size,
-                             query.size(1),  // num_qo_heads
-                             key.size(1),    // num_kv_heads
+                             query.size(-2),  // num_qo_heads
+                             key.size(-2),    // num_kv_heads
                              /*page_size=*/1,
                              enable_cuda_graph,
                              query.size(-1),  // head_dim_qk
@@ -176,7 +189,7 @@ void batch_prefill(torch::Tensor float_workspace_buffer,
            /*rope_rcp_scale=*/1.0,
            /*rope_rcp_theta=*/1.0 / 10000.0,
            /*token_pos_in_items_len=*/0);
-  printf("called prefill\n");
+  // printf("called prefill\n");
 }
 
 }  // namespace xllm::kernel::cuda
