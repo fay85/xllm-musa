@@ -18,8 +18,8 @@ cc_library(
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_MLU}>:cnrt>
     $<$<BOOL:${USE_MLU}>:cndrv>
-    $<$<BOOL:${USE_CUDA}>:cuda>
-    $<$<BOOL:${USE_CUDA}>:cudart>
+    $<$<BOOL:${USE_CUDA}>:musa>
+    $<$<BOOL:${USE_CUDA}>:musart>
 )
 
 if(USE_NPU)

@@ -249,8 +249,9 @@ endif()
 set(CPPREST_EXCLUDE_WEBSOCKETS ON CACHE BOOL "Exclude websockets functionality." FORCE)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation -Wno-c++11-narrowing -DUSE_C10D_NCCL")
 
+list(APPEND CMAKE_MODULE_PATH "/data/gh/git/xllm/cmake")
 if(USE_CUDA)
-  project("xllm" LANGUAGES C CXX)
+  project("xllm" LANGUAGES C CXX MUSA)
   # set(CMAKE_CXX_COMPILER "/usr/local/musa/bin/mcc")
   # project("xllm" LANGUAGES C CXX CUDA)
   # find_package(CUDAToolkit REQUIRED)
@@ -417,6 +418,10 @@ if(USE_CUDA)
     # $ENV{CUDA_TOOLKIT_ROOT_DIR}/lib64
     /usr/local/musa/lib
     /usr/local/lib/python3.10/dist-packages/tvm_ffi/lib
+    #lmusa_python
+    /usr/local/lib/python3.10/dist-packages/torch_musa/lib/
+    #mkl
+    /opt/intel/oneapi/mkl/lib/intel64
   )
 
   set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS} -Od3)
@@ -482,9 +487,13 @@ if(USE_NPU)
   include_directories(third_party/hccl_transfer/hccl_transfer/include)
 endif()
 
-# add subdirectories
+
 if(USE_CUDA)
   # set(CMAKE_CXX_COMPILER "/usr/local/musa-4.3.2/bin/mcc")
+  set(CMAKE_MUSA_FLAGS_DEBUG "-g -std=gnu++20")
+  set(CMAKE_MUSA_FLAGS_RELEASE "-O2 -DNDEBUG -std=gnu++20")
 endif()
+
+# add subdirectories
 add_subdirectory(xllm)
 add_subdirectory(third_party)
