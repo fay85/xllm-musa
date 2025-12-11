@@ -15,11 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#if defined(USE_NPU)
-#include <atb/atb_infer.h>
-
-#include "xllm_kernels/core/include/atb_speed/log.h"
-#endif
 #include <c10/core/ScalarType.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
@@ -32,9 +27,6 @@ limitations under the License.
 #include "core/framework/model_context.h"
 #include "core/layers/lm_head.h"
 #include "core/layers/qwen3_vision_encode_layer.h"
-#if defined(USE_NPU)
-#include "core/layers/npu/npu_rms_norm_impl.h"
-#endif
 #include "models/llm/qwen3_moe.h"
 #include "models/model_registry.h"
 #include "processors/input_processor.h"
@@ -116,11 +108,7 @@ class Qwen3_VLMoeForConditionalGenerationImpl : public torch::nn::Module {
       visual_->load_state_dict(
           state_dict->get_dict_with_prefix("model.visual."));
     }
-#if defined(USE_NPU)
-    // verify
-    visual_->verify_loaded_weights("model.visual.");
-    visual_->merge_loaded_weights();
-#endif
+
     if (!model_args_.image_embedding_mode()) {
       language_model_->load_model(std::move(loader), "model.language_model.");
     }

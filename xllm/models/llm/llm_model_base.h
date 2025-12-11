@@ -15,9 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#if defined(USE_NPU)
-#include <atb/atb_infer.h>
-#endif
 #include <gflags/gflags.h>
 #include <torch/torch.h>
 
@@ -31,16 +28,10 @@ limitations under the License.
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/model_context.h"
 #include "core/layers/common/attention_mask.h"
+#include "core/layers/common/layer_utils.h"
 #include "core/layers/lm_head.h"
 #include "core/layers/pos_embedding.h"
 #include "models/model_registry.h"
-#if defined(USE_NPU)
-#include "core/layers/npu/npu_block_copy_impl.h"
-#include "core/layers/npu/npu_rms_norm_impl.h"
-#include "xllm_kernels/core/include/atb_speed/log.h"
-#else
-#include "core/layers/common/layer_utils.h"
-#endif
 #if defined(USE_CUDA)
 #include "core/layers/cuda/attention.h"
 #endif
@@ -59,49 +50,8 @@ class LlmDecoderLayerImplBase : public torch::nn::Module {
   LlmDecoderLayerImplBase(const ModelContext& context) {
     // register submodules
     decoder_layer_ = register_module("decoder_layer", DecoderType(context));
-#if defined(USE_NPU)
-    block_copy_ = register_module("block_copy", layer::BlockCopy(context));
-#endif
   }
 
-#if defined(USE_NPU)
-  virtual torch::Tensor forward(torch::Tensor& x,
-                                torch::Tensor& cos_pos,
-                                torch::Tensor& sin_pos,
-                                torch::Tensor& attn_mask,
-                                KVCache& kv_cache,
-                                ModelInputParams& input_params,
-                                int node_id,
-                                aclrtEvent* event,
-                                std::atomic<bool>* event_flag) {
-    if (input_params.src_block_indices.numel() > 0) {
-      block_copy_(kv_cache.get_k_cache(),
-                  kv_cache.get_v_cache(),
-                  input_params.src_block_indices,
-                  input_params.dst_block_indices,
-                  input_params.cum_sum,
-                  0);
-    }
-
-    return decoder_layer_(x,
-                          cos_pos,
-                          sin_pos,
-                          attn_mask,
-                          kv_cache,
-                          input_params,
-                          event,
-                          event_flag,
-                          node_id);
-  }
-
-  virtual void verify_loaded_weights(const std::string& prefix) const {
-    decoder_layer_->verify_loaded_weights();
-  }
-  virtual void merge_loaded_weights() {
-    decoder_layer_->merge_loaded_weights();
-    block_copy_->merge_loaded_weights();
-  }
-#else
   virtual torch::Tensor forward(torch::Tensor& x,
                                 torch::Tensor& positions,
                                 const layer::AttentionMetadata& attn_metadata,
@@ -109,7 +59,6 @@ class LlmDecoderLayerImplBase : public torch::nn::Module {
                                 const ModelInputParams& input_params) {
     return decoder_layer_(x, positions, attn_metadata, kv_cache, input_params);
   }
-#endif
 
   // load the weight from the checkpoint
   virtual void load_state_dict(const StateDict& state_dict) {
@@ -119,9 +68,6 @@ class LlmDecoderLayerImplBase : public torch::nn::Module {
 
  private:
   DecoderType decoder_layer_{nullptr};
-#if defined(USE_NPU)
-  layer::BlockCopy block_copy_{nullptr};
-#endif
 };
 
 template <typename DecoderLayerType>
@@ -137,11 +83,7 @@ class LlmModelImplBase : public torch::nn::Module {
   }
 
   torch::Tensor get_input_embeddings(torch::Tensor input_ids) {
-#if defined(USE_NPU)
-    return embed_tokens_(input_ids, 0);
-#else
     return embed_tokens_(input_ids);
-#endif
   }
 
   // tokens: [num_tokens]
@@ -160,111 +102,9 @@ class LlmModelImplBase : public torch::nn::Module {
     if (inputs_embeds.defined()) {
       h = inputs_embeds;
     } else {
-#if defined(USE_NPU)
-      h = embed_tokens_(tokens, 0);
-#else
       h = embed_tokens_(tokens);
-#endif
     }
 
-#if defined(USE_NPU)
-    auto target_cos_sin = atb_pos_emb_(cos_sin_, positions, 0);
-    auto target_cos_sin_chunks = target_cos_sin.chunk(/*chunks=*/2, /*dim=*/-1);
-    auto cos_pos = target_cos_sin_chunks[0].contiguous();
-    auto sin_pos = target_cos_sin_chunks[1].contiguous();
-
-    if (positions.dim() == 2) {  // mrope
-      auto apply = [this](torch::Tensor x) {
-        auto sections = mrope_section_;
-        sections.insert(sections.end(), sections.begin(), sections.end());
-
-        auto vec = x.split(sections, -1);
-        std::vector<torch::Tensor> selects;
-        selects.reserve(vec.size());
-
-        for (int64_t i = 0; i < vec.size(); ++i) {
-          auto m = vec[i];
-          selects.push_back(m[i % mrope_section_.size()]);
-        }
-        return torch::cat(selects, -1);
-      };
-      cos_pos = apply(cos_pos.reshape(
-          {positions.sizes().front(), -1, cos_pos.sizes().back()}));
-      sin_pos = apply(sin_pos.reshape(
-          {positions.sizes().front(), -1, sin_pos.sizes().back()}));
-    }
-
-    ModelInputParams& input_params_new =
-        const_cast<ModelInputParams&>(input_params);
-    torch::Tensor attn_mask;
-    if (model_type_ == "qwen2") {
-      max_seq_len_ = FLAGS_enable_chunked_prefill
-                         ? std::max(input_params.kv_max_seq_len, max_seq_len_)
-                         : 128;
-      attn_mask = attn_mask_.get_attn_mask(
-          max_seq_len_, cos_pos.dtype().toScalarType(), cos_pos.device());
-    } else {
-      max_seq_len_ = FLAGS_enable_chunked_prefill
-                         ? std::max(input_params.kv_max_seq_len, max_seq_len_)
-                         : 128;
-      if (FLAGS_enable_chunked_prefill) {
-        int num_sequences = input_params.num_sequences;
-        if (num_sequences > 0) {
-          std::vector<torch::Tensor> req_mask_vec;
-          req_mask_vec.reserve(num_sequences);
-
-          for (int j = 0; j < num_sequences; j++) {
-            auto mask =
-                attn_mask_.gen_append_mask(input_params.q_seq_lens_vec[j],
-                                           input_params.kv_seq_lens_vec[j],
-                                           max_seq_len_,
-                                           cos_pos.dtype().toScalarType(),
-                                           cos_pos.device());
-            req_mask_vec.emplace_back(mask);
-          }
-          attn_mask = torch::cat(req_mask_vec, 0);
-        }
-      } else {
-        attn_mask = attn_mask_.get_attn_mask(
-            max_seq_len_, cos_pos.dtype().toScalarType(), cos_pos.device());
-      }
-    }
-#endif
-
-#if defined(USE_NPU)
-    for (size_t i = 0; i < layers_.size(); i++) {
-      aclrtEvent* event = nullptr;
-      std::atomic<bool>* event_flag = nullptr;
-      if (input_params.layer_synchronizer != nullptr) {
-        event = input_params.layer_synchronizer->get_event(i);
-        event_flag = input_params.layer_synchronizer->get_event_flag(i);
-      }
-      if (input_params.layer_wise_load_synchronizer != nullptr) {
-        if (!input_params.layer_wise_load_synchronizer->synchronize_layer(i)) {
-          return torch::Tensor();
-        }
-      }
-
-      auto& layer = layers_[i];
-
-      if (layer_forward_interrupted_) {
-        VLOG(1) << "Forward interrupted at layer: " << i;
-        return torch::Tensor();
-      }
-
-      layer(h,
-            cos_pos,
-            sin_pos,
-            attn_mask,
-            kv_caches[i],
-            input_params_new,
-            i,
-            event,
-            event_flag);
-    }
-
-    return norm_(h, 0);
-#else
     auto modified_input_params = input_params;
     auto position = positions;
     layer::update_dummy_run_input(dp_rank_, position, modified_input_params);
@@ -279,7 +119,6 @@ class LlmModelImplBase : public torch::nn::Module {
           h, position, attn_metadata, kv_caches[i], modified_input_params);
     }
     return norm_(h_ret);
-#endif
   }
 
   // load the weight from the checkpoint
@@ -295,27 +134,6 @@ class LlmModelImplBase : public torch::nn::Module {
     norm_->load_state_dict(state_dict.get_dict_with_prefix("norm."));
   }
 
-#if defined(USE_NPU)
-  virtual void verify_loaded_weights(const std::string& prefix) const {
-    embed_tokens_->verify_loaded_weights(prefix + "embed_tokens.");
-
-    for (int i = 0; i < layers_.size(); i++) {
-      layers_[i]->verify_loaded_weights(prefix + "layers." + std::to_string(i) +
-                                        ".");
-    }
-    norm_->verify_loaded_weights(prefix + "norm.");
-  }
-
-  virtual void merge_loaded_weights() {
-    embed_tokens_->merge_loaded_weights();
-
-    for (int i = 0; i < layers_.size(); i++) {
-      layers_[i]->merge_loaded_weights();
-    }
-    norm_->merge_loaded_weights();
-  }
-#endif
-
   virtual layer::WordEmbedding get_word_embedding() { return embed_tokens_; }
 
   virtual void set_word_embedding(layer::WordEmbedding& word_embedding) {
@@ -330,9 +148,6 @@ class LlmModelImplBase : public torch::nn::Module {
   int device_id = 0;
   layer::AttentionMask attn_mask_;
   int dp_rank_ = 0;
-#if defined(USE_NPU)
-  layer::PosEmbedding atb_pos_emb_{nullptr};
-#endif
 
   std::vector<int64_t> mrope_section_;
   // test
@@ -382,15 +197,11 @@ class LlmForCausalLMImplBase : public torch::nn::Module {
                                const torch::Tensor& seleted_idxes) {
     // select tokens if provided
     auto h = hidden_states;
-    // test
-#if defined(USE_NPU)
-    return lm_head_(hidden_states, seleted_idxes, 0);
-#else
+
     if (seleted_idxes.defined()) {
       h = h.index_select(/*dim=*/0, seleted_idxes);
     }
     return lm_head_(h);
-#endif
   }
 
   virtual void load_model(
@@ -405,15 +216,6 @@ class LlmForCausalLMImplBase : public torch::nn::Module {
         lm_head_->load_state_dict(state_dict->get_dict_with_prefix("lm_head."));
       }
     }
-#if defined(USE_NPU)
-    // verify
-    model_->verify_loaded_weights(prefix);
-    lm_head_->verify_loaded_weights("lm_head.");
-
-    model_->merge_loaded_weights();
-    // test
-    lm_head_->merge_loaded_weights();
-#endif
   }
 
   virtual void prepare_expert_weight(int32_t layer_id,
