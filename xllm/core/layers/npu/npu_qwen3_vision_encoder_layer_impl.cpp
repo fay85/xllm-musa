@@ -47,6 +47,7 @@ void Qwen3VisionEncoderLayerImpl::param_from_args(
   param.rank = parallel_args.rank();
   param.backend = "lccl";
   param.enableLogN = false;
+  param.MLPActivationType = atb::infer::ActivationType::ACTIVATION_GELU;
 }
 
 Qwen3VisionEncoderLayerImpl::Qwen3VisionEncoderLayerImpl(
