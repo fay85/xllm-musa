@@ -2,7 +2,7 @@
 set -ex
 
 function error() {
-  echo "Require build command, e.g. python setup.py build"
+  echo "Require build command, e.g. python setup.py build --device ilu"
   exit 1
 }
 
