@@ -32,25 +32,16 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
+// Must match layers/mlu/fused_moe.h and layers/common/fused_moe.h.
+struct FusedMoEArgs {
+  bool is_gated = true;
+};
+
 class FusedMoEImpl : public torch::nn::Module {
  public:
   FusedMoEImpl() = default;
-  FusedMoEImpl(int64_t num_experts,
-               int64_t top_k,
-               int64_t num_expert_group,
-               int64_t topk_group,
-               double route_scale,
-               int64_t hidden_size,
-               int64_t intermediate_size,
-               int64_t n_shared_experts,
-               bool is_gated,
-               bool has_score_bias,
-               bool has_bias,
-               bool skip_bias_add,
-               int64_t renormalize,
-               const std::string& hidden_act,
-               const std::string& scoring_func,
-               const std::string& topk_method,
+  FusedMoEImpl(const ModelArgs& model_args,
+               const FusedMoEArgs& moe_args,
                const QuantArgs& quant_args,
                const ParallelArgs& parallel_args,
                const torch::TensorOptions& options);
@@ -87,9 +78,6 @@ class FusedMoEImpl : public torch::nn::Module {
   int64_t hidden_size_;
   int64_t n_shared_experts_;
   bool is_gated_;
-  bool has_score_bias_;
-  bool has_bias_;
-  bool skip_bias_add_;
   int64_t renormalize_;
   std::string hidden_act_;
   std::string scoring_func_;
