@@ -18,6 +18,7 @@ limitations under the License.
 #include <string>
 
 #include "core/common/macros.h"
+#include "core/framework/config/option_category.h"
 
 namespace xllm {
 
@@ -30,6 +31,15 @@ class KernelConfig final {
 
   void from_flags();
   void initialize();
+
+  [[nodiscard]] static const OptionCategory& option_category() {
+    static const OptionCategory kOptionCategory = {
+        "KERNEL OPTIONS",
+        {"enable_customize_mla_kernel",
+         "npu_kernel_backend",
+         "enable_intralayer_addnorm"}};
+    return kOptionCategory;
+  }
 
 #if defined(USE_NPU)
   PROPERTY(bool, enable_customize_mla_kernel) = false;
