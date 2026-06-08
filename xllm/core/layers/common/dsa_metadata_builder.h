@@ -120,7 +120,6 @@ class DSAMetadataBuilder {
   // Build input_positions, c4_pad_positions, c128_pad_positions.
   static void build_positions(const ModelInputParams& params,
                               int32_t batch_size,
-                              int64_t total_tokens,
                               DSAMetadata& dsa_metadata);
 };
 
