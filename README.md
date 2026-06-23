@@ -98,7 +98,54 @@ Besides, please check the supported models on different hardwares at [Supported 
 
 Please refer to [Quick Start](docs/en/getting_started/quick_start.md) for more details.
 
---- 
+---
+
+## Build on Moore Threads (MUSA)
+
+This branch targets Moore Threads GPUs via the **CUDA-graph + MUSA** path (`USE_CUDA=1`, `XLLM_TORCH_MUSA=1`) and the Mate FlashInfer kernels.
+
+### Prerequisites
+
+- A MUSA development container with the `mcc` toolchain, `torch_musa`, and the Mate FlashInfer cached ops (`FLASHINFER_OPS_PATH`).
+- Pre-built model weights for the target model (e.g. `Qwen3.5-27B`).
+
+### Clone and build
+
+```bash
+git clone https://sh-code.mthreads.com/his-devtech/xllm-musa.git
+cd xllm-musa
+
+# 1. Fetch all submodules.
+git submodule update --init --recursive
+
+# 2. Apply MUSA-specific submodule build patches.
+#    Idempotent: safe to re-run, and required after every fresh
+#    `git submodule update`. See scripts/patches/ for what it does:
+#      - etcd_cpp_apiv3: bump cmake_minimum_required to 3.5
+#      - smhasher: bump cmake_minimum_required to 3.5 and add
+#        `-Wno-register` for the MCC compiler
+bash scripts/apply_musa_patches.sh
+
+# 3. Build (CUDA-graph + MUSA, Ninja-based).
+bash _build_cuda_graph_musa.sh
+```
+
+The resulting binary is at `build/lib.linux-x86_64-cpython-310/xllm/xllm`.
+
+### Smoke test
+
+After the build completes, validate end-to-end inference with the included probe (auto-starts the server, makes a chat-completions request, prints PASS/FAIL):
+
+```bash
+START_SERVER=1 STOP_SERVER=1 bash correctness_check.sh
+```
+
+### Known caveats on MUSA
+
+- **Decode kernel routing**: the Tensor-Core decode path (`use_tensor_core=true`) is force-disabled on MUSA in `xllm/core/layers/cuda/base_attention_impl.cpp` (gated by `XLLM_TORCH_MUSA`). Mate's `paged_run` on the prefill URI throws `tvm::ffi::Error: Back optional access` for single-token decode shapes, so decode is routed through `run` on the dedicated `batch_decode_with_kv_cache_*` URI, matching the working 0526 reference path. Once Mate's paged-decode kernel handles `state.cu_seqlens_k == std::nullopt`, this gate can be removed to regain the Tensor-Core decode speedup.
+- **`third_party/hccl_transfer`** ships an embedded `.git` but has no `.gitmodules` entry (carried over from upstream `xllm-git-master`). `git submodule update --init` will not fetch it; not required for the MUSA build.
+
+---
 
 ## Contributing
 Please refer to [CONTRIBUTING.md](.github/CONTRIBUTING.md) for contribution guidelines.
