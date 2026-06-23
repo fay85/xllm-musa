@@ -1,0 +1,130 @@
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "musa_tvmffi_stream.h"
+
+#include <glog/logging.h>
+#include <tvm/ffi/extra/c_env_api.h>
+
+#if defined(XLLM_TORCH_MUSA)
+#include <torch_musa/csrc/core/MUSAGuard.h>
+#include <torch_musa/csrc/core/MUSAStream.h>
+
+#include <array>
+#include <optional>
+
+namespace xllm::kernel::cuda {
+namespace {
+
+c10::musa::MUSAStream& get_or_create_tvmffi_musa_stream(
+    c10::DeviceIndex device_index) {
+  static thread_local std::array<std::optional<c10::musa::MUSAStream>, 8> slots;
+  TORCH_CHECK(device_index >= 0 &&
+                  device_index < static_cast<c10::DeviceIndex>(slots.size()),
+              "invalid MUSA device index: ", device_index);
+  std::optional<c10::musa::MUSAStream>& slot =
+      slots[static_cast<size_t>(device_index)];
+  if (!slot.has_value()) {
+    slot = c10::musa::getStreamFromPool(/*isHighPriority=*/false, device_index);
+  }
+  return slot.value();
+}
+
+void set_tvmffi_stream_handle(c10::DeviceIndex device_index, void* stream) {
+  constexpr int32_t kDlCuda = 2;
+  constexpr int32_t kDlExtDev = 12;
+  for (const int32_t device_type : {kDlCuda, kDlExtDev}) {
+    void* original_stream = nullptr;
+    const int rc = TVMFFIEnvSetStream(device_type, device_index, stream,
+                                      &original_stream);
+    if (rc != 0) {
+      LOG(WARNING) << "[tvmffi.stream] failed to set stream, rc=" << rc
+                   << " dev_type=" << device_type << " dev=" << device_index;
+    }
+  }
+}
+
+}  // namespace
+
+void bind_musa_tvmffi_stream(const torch::Device& device) {
+  if (!is_torch_musa_device(device)) {
+    return;
+  }
+  c10::musa::MUSAGuard device_guard(device.index());
+  c10::musa::MUSAStream& musa_stream =
+      get_or_create_tvmffi_musa_stream(device.index());
+  // Do not call setCurrentMUSAStream here: torch compute stays on the default
+  // stream via the CUDA-to-MUSA dispatch bridge. Only Mate/TVM-FFI uses the
+  // pooled non-default stream (required on S5000).
+  void* const stream = reinterpret_cast<void*>(musa_stream.stream());
+  if (stream == nullptr) {
+    LOG(ERROR) << "[tvmffi.stream] pooled MUSA stream handle is null on "
+               << device;
+    return;
+  }
+  set_tvmffi_stream_handle(device.index(), stream);
+}
+
+void sync_current_musa_stream(const torch::Device& device) {
+  if (!is_torch_musa_device(device)) {
+    return;
+  }
+  c10::musa::MUSAGuard device_guard(device.index());
+  c10::musa::getCurrentMUSAStream(device.index()).synchronize();
+}
+
+void sync_musa_ffi_stream(const torch::Device& device) {
+  if (!is_torch_musa_device(device)) {
+    return;
+  }
+  c10::musa::MUSAGuard device_guard(device.index());
+  get_or_create_tvmffi_musa_stream(device.index()).synchronize();
+}
+
+MusaTvmffiStreamGuard::MusaTvmffiStreamGuard(const torch::Device& device)
+    : device_(device), active_(is_torch_musa_device(device)) {
+  if (!active_) {
+    return;
+  }
+  sync_current_musa_stream(device_);
+  bind_musa_tvmffi_stream(device_);
+}
+
+MusaTvmffiStreamGuard::~MusaTvmffiStreamGuard() {
+  if (!active_) {
+    return;
+  }
+  sync_musa_ffi_stream(device_);
+}
+
+}  // namespace xllm::kernel::cuda
+
+#else  // defined(XLLM_TORCH_MUSA)
+
+namespace xllm::kernel::cuda {
+
+void bind_musa_tvmffi_stream(const torch::Device& /*device*/) {}
+
+void sync_current_musa_stream(const torch::Device& /*device*/) {}
+
+void sync_musa_ffi_stream(const torch::Device& /*device*/) {}
+
+MusaTvmffiStreamGuard::MusaTvmffiStreamGuard(const torch::Device& /*device*/) {}
+
+MusaTvmffiStreamGuard::~MusaTvmffiStreamGuard() {}
+
+}  // namespace xllm::kernel::cuda
+
+#endif  // defined(XLLM_TORCH_MUSA)
