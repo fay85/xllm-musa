@@ -39,6 +39,20 @@ DEFINE_bool(enable_prefill_piecewise_graph,
             "use eager mode while other operations are captured in device "
             "graphs.");
 
+#if defined(USE_CUDA)
+DEFINE_bool(enable_mate_gdn_prefill,
+            false,
+            "Use MATE TileLang GDN prefill kernels from FLASHINFER_OPS_PATH "
+            "instead of chunk_gated_delta_rule. Default off; xllm_0526 uses "
+            "chunk_gated_delta_rule for prefill and only enables mate decode.");
+
+DEFINE_bool(enable_mate_gdn_decode,
+            false,
+            "Use MATE TileLang GDN decode kernels from FLASHINFER_OPS_PATH "
+            "instead of the torch reference path. Enable explicitly on the "
+            "command line for Qwen3.5 MUSA serving (see run_xllm_musa.sh).");
+#endif
+
 constexpr bool kEnableGraphVmmPoolDefault = true;
 
 DEFINE_bool(enable_graph_vmm_pool,

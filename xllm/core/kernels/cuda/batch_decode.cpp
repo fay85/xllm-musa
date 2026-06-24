@@ -15,8 +15,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <unordered_map>
+
 #include "core/common/global_flags.h"
-#include "core/util/decode_kernel_profiler.h"
 #include "cuda_ops_api.h"
 #include "utils.h"
 
@@ -58,7 +59,6 @@ void batch_decode(const std::string& uri,
                           qo_indptr,
                           /*causal=*/false);
   } else {
-    XLLM_DECODE_PROFILE_SCOPE(DecodeKernelCategory::kFmhaDecode);
     VLOG(kGraphExecutorLogVerboseLevel) << "plan_info: " << plan_info;
 
     // Mate decode reads paged_kv metadata via host pointers (ICHECK kDLCPU).
@@ -69,7 +69,6 @@ void batch_decode(const std::string& uri,
     const torch::Tensor paged_kv_last_page_len_host =
         paged_kv_last_page_len.to(torch::kCPU);
 
-    MusaTvmffiStreamGuard stream_guard(query.device());
     get_function(uri, "run")(
         to_ffi_tensor(float_workspace_buffer),
         to_ffi_tensor(int_workspace_buffer),

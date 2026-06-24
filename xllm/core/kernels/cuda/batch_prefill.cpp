@@ -13,24 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <glog/logging.h>
-
 #include "cuda_ops_api.h"
-#include "utils.h"
 
 namespace xllm::kernel::cuda {
 namespace {
-
-// Diagnostic helper: format a tensor's shape/dtype/device for one-line logs.
-static std::string tdesc(const torch::Tensor& t) {
-  if (!t.defined()) return "<undef>";
-  std::ostringstream os;
-  os << t.sizes() << "@" << t.device() << ":" << t.scalar_type();
-  return os.str();
-}
-static std::string odesc(const std::optional<torch::Tensor>& o) {
-  return o.has_value() ? tdesc(o.value()) : std::string("<nullopt>");
-}
 
 void batch_prefill_impl(const std::string& uri,
                         ffi::Array<int64_t> plan_info,
@@ -111,73 +97,6 @@ void batch_prefill_impl(const std::string& uri,
                                   use_custom_mask);
 
   if (backend == "fa2") {
-    MusaTvmffiStreamGuard stream_guard(query.device());
-    LOG(INFO) << "[FFI-TRACE] ragged_run/fa2 uri=" << uri
-              << " plan_info.size=" << plan_info.size()
-              << " is_causal=" << is_causal << " window_left=" << window_left
-              << " sm_scale=" << sm_scale
-              << " | q=" << tdesc(query) << " k=" << tdesc(key)
-              << " v=" << tdesc(value) << " out=" << tdesc(output)
-              << " q_cu=" << tdesc(q_cu_seq_lens)
-              << " kv_cu=" << tdesc(kv_cu_seq_lens)
-              << " | opt: lse=" << odesc(output_lse)
-              << " mask=" << odesc(processed_mask)
-              << " mask_indptr=" << odesc(mask_indptr_opt);
-    try {
-      get_function(uri, "ragged_run")(
-          to_ffi_tensor(float_workspace_buffer),
-          to_ffi_tensor(int_workspace_buffer),
-          plan_info,
-          to_ffi_tensor(query),
-          to_ffi_tensor(key),
-          to_ffi_tensor(value),
-          to_ffi_tensor(q_cu_seq_lens),
-          to_ffi_tensor(kv_cu_seq_lens),
-          to_ffi_tensor(output),
-          output_lse.has_value() ? to_ffi_tensor(output_lse.value())
-                                 : ffi::Optional<ffi::Tensor>(),
-          /*mask_mode_code=*/is_causal ? 1 : 0,
-          /*kv_layout_code=*/0,  // NHD layout
-          window_left,
-          support_pdl(),
-          processed_mask.has_value() ? to_ffi_tensor(processed_mask.value())
-                                     : ffi::Optional<ffi::Tensor>(),
-          mask_indptr_opt.has_value() ? to_ffi_tensor(mask_indptr_opt.value())
-                                      : ffi::Optional<ffi::Tensor>(),
-          /*maybe_alibi_slopes=*/ffi::Optional<ffi::Tensor>(),
-          /*maybe_prefix_len_ptr=*/ffi::Optional<ffi::Tensor>(),
-          /*maybe_token_pos_in_items_ptr=*/ffi::Optional<ffi::Tensor>(),
-          /*maybe_max_item_len_ptr=*/ffi::Optional<ffi::Tensor>(),
-          /*maybe_k_cache_sf=*/ffi::Optional<ffi::Tensor>(),
-          /*maybe_v_cache_sf=*/ffi::Optional<ffi::Tensor>(),
-          /*logits_soft_cap=*/0.0,
-          sm_scale,
-          /*rope_rcp_scale=*/1.0,
-          /*rope_rcp_theta=*/1.0 / 10000.0,
-          /*token_pos_in_items_len=*/0);
-    } catch (const std::exception& e) {
-      LOG(FATAL) << "[FFI-TRACE] ragged_run/fa2 THREW: " << e.what()
-                 << " | uri=" << uri
-                 << " plan_info.size=" << plan_info.size();
-    }
-  } else if (backend == "fa3") {
-    // for fp8 attention, append scale tensors
-    torch::Tensor v_scale = torch::Tensor();
-
-    auto [scale_v_tensor, scale_v_scalar] = split_scale_param(v_scale);
-
-    MusaTvmffiStreamGuard stream_guard(query.device());
-    LOG(INFO) << "[FFI-TRACE] ragged_run/fa3 uri=" << uri
-              << " plan_info.size=" << plan_info.size()
-              << " is_causal=" << is_causal << " window_left=" << window_left
-              << " sm_scale=" << sm_scale
-              << " | q=" << tdesc(query) << " k=" << tdesc(key)
-              << " v=" << tdesc(value) << " out=" << tdesc(output)
-              << " q_cu=" << tdesc(q_cu_seq_lens)
-              << " kv_cu=" << tdesc(kv_cu_seq_lens)
-              << " | opt: lse=" << odesc(output_lse)
-              << " scale_v=" << tdesc(scale_v_tensor);
-    try {
     get_function(uri, "ragged_run")(
         to_ffi_tensor(float_workspace_buffer),
         to_ffi_tensor(int_workspace_buffer),
@@ -194,24 +113,50 @@ void batch_prefill_impl(const std::string& uri,
         /*kv_layout_code=*/0,  // NHD layout
         window_left,
         support_pdl(),
-        /*maybe_custom_mask=*/ffi::Optional<ffi::Tensor>(),
-        /*maybe_mask_indptr=*/ffi::Optional<ffi::Tensor>(),
+        processed_mask.has_value() ? to_ffi_tensor(processed_mask.value())
+                                   : ffi::Optional<ffi::Tensor>(),
+        mask_indptr_opt.has_value() ? to_ffi_tensor(mask_indptr_opt.value())
+                                    : ffi::Optional<ffi::Tensor>(),
         /*maybe_alibi_slopes=*/ffi::Optional<ffi::Tensor>(),
+        /*maybe_prefix_len_ptr=*/ffi::Optional<ffi::Tensor>(),
+        /*maybe_token_pos_in_items_ptr=*/ffi::Optional<ffi::Tensor>(),
+        /*maybe_max_item_len_ptr=*/ffi::Optional<ffi::Tensor>(),
+        /*logits_soft_cap=*/0.0,
+        sm_scale,
+        /*rope_rcp_scale=*/1.0,
+        /*rope_rcp_theta=*/1.0 / 10000.0,
+        /*token_pos_in_items_len=*/0);
+  } else if (backend == "fa3") {
+    // for fp8 attention, append scale tensors
+    torch::Tensor v_scale = torch::Tensor();
+
+    auto [scale_v_tensor, scale_v_scalar] = split_scale_param(v_scale);
+
+    get_function(uri, "ragged_run")(
+        to_ffi_tensor(float_workspace_buffer),
+        to_ffi_tensor(int_workspace_buffer),
+        plan_info,
+        to_ffi_tensor(query),
+        to_ffi_tensor(key),
+        to_ffi_tensor(value),
+        to_ffi_tensor(q_cu_seq_lens),
+        to_ffi_tensor(kv_cu_seq_lens),
+        to_ffi_tensor(output),
+        output_lse.has_value() ? to_ffi_tensor(output_lse.value())
+                               : ffi::Optional<ffi::Tensor>(),
+        /*mask_mode_code=*/is_causal ? 1 : 0,
+        /*kv_layout_code=*/0,  // NHD layout
+        window_left,
+        support_pdl(),
         /*maybe_prefix_len_ptr=*/ffi::Optional<ffi::Tensor>(),
         /*maybe_token_pos_in_items_ptr=*/ffi::Optional<ffi::Tensor>(),
         /*maybe_max_item_len_ptr=*/ffi::Optional<ffi::Tensor>(),
         scale_v_tensor.defined() ? to_ffi_tensor(scale_v_tensor)
                                  : ffi::Optional<ffi::Tensor>(),
-        /*maybe_v_cache_sf=*/ffi::Optional<ffi::Tensor>(),
         /*logits_soft_cap=*/0.0,
         sm_scale,
         scale_v_scalar,
         /*token_pos_in_items_len=*/0);
-    } catch (const std::exception& e) {
-      LOG(FATAL) << "[FFI-TRACE] ragged_run/fa3 THREW: " << e.what()
-                 << " | uri=" << uri
-                 << " plan_info.size=" << plan_info.size();
-    }
   }
 }
 

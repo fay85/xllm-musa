@@ -28,6 +28,8 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/kernels/param.h"
 #include "cuda_ops_api.h"
+#include "mate_gdn_ops.h"
+#include "utils.h"
 
 namespace xllm {
 namespace kernel {
@@ -141,7 +143,11 @@ std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
   // Fused single-kernel path (collapses the ~10 torch ops below into one
   // elementwise launch). Falls back to the torch reference for dtypes the
   // kernel does not handle.
-  // (Approach A) kernel fast-path disabled; use torch reference below.
+  if (!a.is_cpu() &&
+      (orig_dtype == torch::kFloat32 || orig_dtype == torch::kBFloat16) &&
+      b.scalar_type() == orig_dtype) {
+    return gdn_gating(a, b, A_log, dt_bias, params.beta, params.threshold);
+  }
 
   auto a_f32 = a.to(torch::kFloat32);
   auto b_f32 = b.to(torch::kFloat32);

@@ -252,6 +252,7 @@ class ExtBuild(build_ext):
                     )
                 cmake_args += [
                     "-DUSE_CUDA:BOOL=ON",
+                    "-DUSE_MUSA:BOOL=OFF",
                     "-DXLLM_TORCH_MUSA:BOOL=ON",
                     f"-DTORCH_CUDA_ARCH_LIST={torch_cuda_architectures}",
                     "-DCMAKE_CUDA_ARCHITECTURES=80;89;90",

@@ -23,6 +23,18 @@ fi
 
 BUILD_DIR=""
 args=("$@")
+# Short-circuit informational invocations (e.g. cmake's `ninja --version` probe
+# during --regenerate-during-build). Holding the build lock for these reentrant
+# calls would deadlock the outer ninja_guard that already owns it.
+i=0
+while [ "${i}" -lt "$#" ]; do
+  case "${args[$i]}" in
+    --version|-V|--help|-h|-t)
+      exec "${REAL_NINJA}" "$@"
+      ;;
+  esac
+  i=$((i + 1))
+done
 i=0
 while [ "${i}" -lt "$#" ]; do
   if [ "${args[$i]}" = "-C" ] && [ $((i + 1)) -lt "$#" ]; then

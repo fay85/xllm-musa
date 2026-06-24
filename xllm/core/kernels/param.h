@@ -1648,6 +1648,46 @@ struct ChunkGatedDeltaRuleParams {
   // Whether to apply L2 norm to q and k inside the kernel. Default: false.
   bool use_qk_l2norm_in_kernel = false;
 };
+
+struct MateGatedDeltaRulePrefillParams {
+  // Query tensor. Shape: [B, T, Hqk, K]. Dtype: bfloat16/float16.
+  torch::Tensor q;
+  // Key tensor. Shape: [B, T, Hqk, K]. Dtype: bfloat16/float16.
+  torch::Tensor k;
+  // Value tensor. Shape: [B, T, Hv, V]. Dtype: bfloat16/float16.
+  torch::Tensor v;
+  // Log-alpha gating tensor from fused_gdn_gating. Shape: [B, T, Hv]. Dtype:
+  // float32.
+  torch::Tensor g;
+  // Beta gate tensor. Shape: [B, T, Hv]. Dtype: float32.
+  torch::Tensor beta;
+  // Optional attention scale. Default: K^(-0.5).
+  std::optional<float> scale = std::nullopt;
+  // Whether to L2-normalize q/k before launching the MATE kernel.
+  bool use_qk_l2norm_in_kernel = true;
+};
+
+struct MateGatedDeltaRuleDecodeParams {
+  // Flat mixed QKV after conv. Shape: [B, 2*Hqk*K + Hv*V].
+  torch::Tensor mixed_qkv;
+  // SSM cache pool in VK layout. Shape: [pool, Hv, V, K].
+  torch::Tensor state;
+  torch::Tensor A_log;
+  // Per-token gate inputs. Shape: [B, Hv] or [Hv] for single-token decode.
+  torch::Tensor a;
+  torch::Tensor dt_bias;
+  torch::Tensor b;
+  // Cache line indices. Shape: [B]. Dtype: int32/int64.
+  torch::Tensor state_indices;
+  int64_t num_k_heads = 0;
+  int64_t num_v_heads = 0;
+  int64_t head_k_dim = 0;
+  int64_t head_v_dim = 0;
+  double scale = 0.0;
+  bool use_qk_l2norm = true;
+  std::optional<torch::Tensor> decode_output = std::nullopt;
+};
+
 struct HcPostParams {
   torch::Tensor x;
   torch::Tensor residual;

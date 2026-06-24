@@ -26,6 +26,7 @@ set(CUDA_HEADER_FILES
   attention_runner.h
   cuda_ops_api.h
   gdn_ops.h
+  mate_gdn_ops.h
   cutlass_w8a8/c3x/cutlass_gemm_caller.cuh
   cutlass_w8a8/c3x/scaled_mm.cuh
   cutlass_w8a8/c3x/sm120_fp8_kernel_configs.cuh
@@ -102,6 +103,8 @@ endif()
 set(CUDA_SOURCE_FILES
   activation.cu
   gdn_ops.cpp
+  mate_gdn_prefill.cpp
+  mate_gdn_decode.cpp
   air_log_softmax_last_dim.cu
   attention_runner.cpp
   batch_decode.cpp
@@ -114,6 +117,7 @@ set(CUDA_SOURCE_FILES
   fp8_scaled_matmul.cpp
   fp8_scaled_quantize.cpp
   fused_qknorm_rope.cu
+  gdn_gating.cu
   global_capture_instance.cpp
   llm_decode_metadata_update.cu
   matmul.cpp

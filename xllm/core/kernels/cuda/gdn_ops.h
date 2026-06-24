@@ -54,6 +54,13 @@ torch::Tensor l2_norm(torch::Tensor& x, double eps);
 std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
     FusedGdnGatingParams& params);
 
+std::pair<torch::Tensor, torch::Tensor> gdn_gating(const torch::Tensor& a,
+                                                   const torch::Tensor& b,
+                                                   const torch::Tensor& A_log,
+                                                   const torch::Tensor& dt_bias,
+                                                   double sp_beta,
+                                                   double threshold);
+
 std::pair<torch::Tensor, torch::Tensor> fused_recurrent_gated_delta_rule(
     FusedRecurrentGatedDeltaRuleParams& params);
 

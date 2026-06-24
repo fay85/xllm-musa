@@ -364,6 +364,11 @@ run_xllm() {
     fi
   fi
 
+  if [[ "$MODEL_NAME" == Qwen3.5-* || "$MODEL_NAME" == qwen3.5-* ]]; then
+    cmd+=("--enable_mate_gdn_decode")
+    echo "==> Qwen3.5 GDN: mate decode enabled (prefill uses chunk_gated_delta_rule)"
+  fi
+
   if [[ "$BACKGROUND" -eq 1 ]]; then
     mkdir -p "$LOG_DIR"
     echo "==> Starting xLLM in background; log: ${log_file}"

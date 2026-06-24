@@ -70,6 +70,34 @@ AttentionMetadata build_attention_metadata(
   }
   attn_metadata.kv_seq_lens_vec = params.attention.host.kv_seq_lens;
   attn_metadata.q_seq_lens_vec = params.attention.host.q_seq_lens;
+#if defined(USE_CUDA) || defined(USE_MUSA)
+  // CUDA/MUSA batch_input_builder produces host.q_seq_lens as a cumulative
+  // array with a leading 0 (size = num_sequences + 1). Hybrid (Qwen3.5 GDN)
+  // layers and other helpers in qwen3_gated_delta_net_base.cpp use
+  // q_seq_lens_vec.size() as the batch count, so flatten it back to per-
+  // sequence raw lengths here. This matches the layout the NPU path already
+  // delivers via batch_input_builder.
+  if (attn_metadata.q_seq_lens_vec.size() >= 2 &&
+      attn_metadata.q_seq_lens_vec.front() == 0) {
+    std::vector<int32_t> per_seq;
+    per_seq.reserve(attn_metadata.q_seq_lens_vec.size() - 1);
+    for (size_t i = 1; i < attn_metadata.q_seq_lens_vec.size(); ++i) {
+      per_seq.emplace_back(attn_metadata.q_seq_lens_vec[i] -
+                           attn_metadata.q_seq_lens_vec[i - 1]);
+    }
+    attn_metadata.q_seq_lens_vec = std::move(per_seq);
+  }
+  if (attn_metadata.kv_seq_lens_vec.size() >= 2 &&
+      attn_metadata.kv_seq_lens_vec.front() == 0) {
+    std::vector<int32_t> per_seq;
+    per_seq.reserve(attn_metadata.kv_seq_lens_vec.size() - 1);
+    for (size_t i = 1; i < attn_metadata.kv_seq_lens_vec.size(); ++i) {
+      per_seq.emplace_back(attn_metadata.kv_seq_lens_vec[i] -
+                           attn_metadata.kv_seq_lens_vec[i - 1]);
+    }
+    attn_metadata.kv_seq_lens_vec = std::move(per_seq);
+  }
+#endif
   attn_metadata.slot_mapping = params.attention.device.new_cache_slots;
   attn_metadata.compute_dtype = compute_dtype;
 

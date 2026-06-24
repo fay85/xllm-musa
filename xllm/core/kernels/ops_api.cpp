@@ -27,6 +27,7 @@ limitations under the License.
 #include "cuda/cuda_ops_api.h"
 #include "cuda/gated_delta_fallback.h"
 #include "cuda/gdn_ops.h"
+#include "cuda/mate_gdn_ops.h"
 #elif defined(USE_ILU)
 #include "ilu/ilu_ops_api.h"
 #elif defined(USE_MUSA)
@@ -1624,6 +1625,24 @@ torch::Tensor sparse_attn_sharedkv_metadata(
                                             params.layout_kv,
                                             params.has_ori_kv,
                                             params.has_cmp_kv);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
+    MateGatedDeltaRulePrefillParams& params) {
+#if defined(USE_CUDA)
+  return cuda::mate_gated_delta_rule_prefill(params);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor mate_gated_delta_rule_decode(
+    MateGatedDeltaRuleDecodeParams& params) {
+#if defined(USE_CUDA)
+  return cuda::mate_gated_delta_rule_decode(params);
 #else
   NOT_IMPLEMENTED();
 #endif
