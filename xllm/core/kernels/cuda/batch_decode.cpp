@@ -69,6 +69,7 @@ void batch_decode(const std::string& uri,
     const torch::Tensor paged_kv_last_page_len_host =
         paged_kv_last_page_len.to(torch::kCPU);
 
+    MusaTvmffiStreamGuard stream_guard(query.device());
     get_function(uri, "run")(
         to_ffi_tensor(float_workspace_buffer),
         to_ffi_tensor(int_workspace_buffer),
