@@ -144,6 +144,8 @@ DECLARE_bool(enable_prefill_piecewise_graph);
 DECLARE_bool(enable_mate_gdn_prefill);
 
 DECLARE_bool(enable_mate_gdn_decode);
+
+DECLARE_bool(enable_fused_gdn_decode);
 #endif
 
 DECLARE_bool(enable_graph_vmm_pool);

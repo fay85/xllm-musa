@@ -1648,6 +1648,15 @@ torch::Tensor mate_gated_delta_rule_decode(
 #endif
 }
 
+torch::Tensor fused_gated_delta_rule_decode(
+    MateGatedDeltaRuleDecodeParams& params) {
+#if defined(USE_CUDA)
+  return cuda::fused_gated_delta_rule_decode(params);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 std::pair<torch::Tensor, torch::Tensor> chunk_gated_delta_rule(
     ChunkGatedDeltaRuleParams& params) {
 #if defined(USE_NPU)

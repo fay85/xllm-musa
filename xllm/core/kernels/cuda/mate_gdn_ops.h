@@ -43,6 +43,12 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
 torch::Tensor mate_gated_delta_rule_decode(
     MateGatedDeltaRuleDecodeParams& params);
 
+// Single-launch in-house CUDA decode kernel; drop-in alternative to the mate
+// FFI decode. Reuses the same param struct so the layer can swap between
+// implementations behind a flag. See fused_gdn_decode.cu for semantics.
+torch::Tensor fused_gated_delta_rule_decode(
+    MateGatedDeltaRuleDecodeParams& params);
+
 }  // namespace cuda
 }  // namespace kernel
 }  // namespace xllm

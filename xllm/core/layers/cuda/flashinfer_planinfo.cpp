@@ -121,15 +121,19 @@ void update_prefill_plan_info(std::shared_ptr<PlanInfo> plan_info,
   const int64_t batch_size = qo_indptr_host.size(0) - 1;
 
   auto plan_func = get_function(plan_info->uri, "plan");
-  LOG(INFO) << "[FFI-TRACE] prefill plan() uri=" << plan_info->uri
-            << " layer_id=" << plan_info->layer_id
-            << " sm90a=" << Device::is_support_sm90a()
-            << " enable_cuda_graph=" << enable_cuda_graph
-            << " total_num_rows=" << total_num_rows
-            << " batch_size=" << batch_size
-            << " num_qo_heads=" << num_qo_heads
-            << " num_kv_heads=" << num_kv_heads
-            << " head_dim_qk=" << head_dim_qk << " head_dim_vo=" << head_dim_vo;
+  // Demoted from LOG(INFO) -- this fires once per full-attention layer per
+  // prefill step and adds non-trivial latency (glog mutex + sink write) on the
+  // hot path. Re-enable with `--v=kGraphExecutorLogVerboseLevel` when
+  // diagnosing FFI plan() shape/dtype mismatches.
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "[FFI-TRACE] prefill plan() uri=" << plan_info->uri
+      << " layer_id=" << plan_info->layer_id
+      << " sm90a=" << Device::is_support_sm90a()
+      << " enable_cuda_graph=" << enable_cuda_graph
+      << " total_num_rows=" << total_num_rows
+      << " batch_size=" << batch_size << " num_qo_heads=" << num_qo_heads
+      << " num_kv_heads=" << num_kv_heads
+      << " head_dim_qk=" << head_dim_qk << " head_dim_vo=" << head_dim_vo;
   ffi::Array<int64_t> plan_result;
   try {
     // For sm90 architecture, the plan function doesn't accept
@@ -178,8 +182,8 @@ void update_prefill_plan_info(std::shared_ptr<PlanInfo> plan_info,
                << " | uri=" << plan_info->uri
                << " layer_id=" << plan_info->layer_id;
   }
-  LOG(INFO) << "[FFI-TRACE] prefill plan() OK, result.size="
-            << plan_result.size();
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "[FFI-TRACE] prefill plan() OK, result.size=" << plan_result.size();
   plan_info->plan_info = deep_copy_plan_info(plan_result);
 }
 
@@ -242,12 +246,13 @@ void update_chunked_prefill_plan_info(std::shared_ptr<PlanInfo> plan_info,
 
   const int64_t total_num_rows = qo_indptr_host[-1].item<int64_t>();
 
-  LOG(INFO) << "[FFI-TRACE] chunked_prefill plan() uri=" << plan_info->uri
-            << " layer_id=" << plan_info->layer_id << " causal=" << causal
-            << " enable_cuda_graph=" << enable_cuda_graph
-            << " total_num_rows=" << total_num_rows
-            << " batch_size=" << batch_size << " block_size=" << block_size
-            << " window_size_left=" << window_size_left;
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "[FFI-TRACE] chunked_prefill plan() uri=" << plan_info->uri
+      << " layer_id=" << plan_info->layer_id << " causal=" << causal
+      << " enable_cuda_graph=" << enable_cuda_graph
+      << " total_num_rows=" << total_num_rows << " batch_size=" << batch_size
+      << " block_size=" << block_size
+      << " window_size_left=" << window_size_left;
   ffi::Array<int64_t> chunked_plan_result;
   try {
     chunked_plan_result =
@@ -276,8 +281,9 @@ void update_chunked_prefill_plan_info(std::shared_ptr<PlanInfo> plan_info,
                << " | uri=" << plan_info->uri
                << " layer_id=" << plan_info->layer_id;
   }
-  LOG(INFO) << "[FFI-TRACE] chunked_prefill plan() OK, result.size="
-            << chunked_plan_result.size();
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "[FFI-TRACE] chunked_prefill plan() OK, result.size="
+      << chunked_plan_result.size();
   plan_info->plan_info = deep_copy_plan_info(chunked_plan_result);
 }
 
@@ -354,11 +360,18 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
     // (not 3): float_workspace_buffer, int_workspace_buffer,
     // paged_kv_indptr_host, ...  Drop page_locked_int_workspace_buffer here so
     // the FFI arg count matches mate's 14-arg `plan` export.
-    LOG(INFO) << "[FFI-TRACE] decode plan() uri=" << plan_info->uri
-              << " layer_id=" << plan_info->layer_id
-              << " enable_cuda_graph=" << enable_cuda_graph
-              << " batch_size=" << batch_size << " block_size=" << block_size
-              << " window_size_left=" << window_size_left;
+    //
+    // Demoted from LOG(INFO) -- this fires once per full-attention layer per
+    // decode step (36 layers x every output token for Qwen3.5-27B), so the
+    // glog mutex + sink write adds measurable TPOT. Re-enable with
+    // `--v=kGraphExecutorLogVerboseLevel` when diagnosing FFI plan()
+    // shape/dtype mismatches.
+    VLOG(kGraphExecutorLogVerboseLevel)
+        << "[FFI-TRACE] decode plan() uri=" << plan_info->uri
+        << " layer_id=" << plan_info->layer_id
+        << " enable_cuda_graph=" << enable_cuda_graph
+        << " batch_size=" << batch_size << " block_size=" << block_size
+        << " window_size_left=" << window_size_left;
     ffi::Array<int64_t> decode_plan_result;
     try {
       decode_plan_result =
@@ -382,8 +395,9 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
                  << " | uri=" << plan_info->uri
                  << " layer_id=" << plan_info->layer_id;
     }
-    LOG(INFO) << "[FFI-TRACE] decode plan() OK, result.size="
-              << decode_plan_result.size();
+    VLOG(kGraphExecutorLogVerboseLevel)
+        << "[FFI-TRACE] decode plan() OK, result.size="
+        << decode_plan_result.size();
     plan_info->plan_info = deep_copy_plan_info(decode_plan_result);
   }
 }

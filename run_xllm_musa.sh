@@ -367,6 +367,17 @@ run_xllm() {
   if [[ "$MODEL_NAME" == Qwen3.5-* || "$MODEL_NAME" == qwen3.5-* ]]; then
     cmd+=("--enable_mate_gdn_decode")
     echo "==> Qwen3.5 GDN: mate decode enabled (prefill uses chunk_gated_delta_rule)"
+    # The in-house single-launch fused decode kernel is ON BY DEFAULT
+    # (--enable_fused_gdn_decode=true in execution_config.cpp) and takes
+    # precedence over the mate path at the layer level. Keep the mate flag
+    # above so ENABLE_FUSED_GDN_DECODE=0 (the rollback path below) silently
+    # lands on mate.
+    if [[ "${ENABLE_FUSED_GDN_DECODE:-1}" -eq 0 ]]; then
+      cmd+=("--noenable_fused_gdn_decode")
+      echo "==> Qwen3.5 GDN: in-house fused decode DISABLED via ENABLE_FUSED_GDN_DECODE=0 (falling back to mate FFI decode)"
+    else
+      echo "==> Qwen3.5 GDN: in-house fused decode kernel enabled by default (overrides mate)"
+    fi
   fi
 
   if [[ "$BACKGROUND" -eq 1 ]]; then

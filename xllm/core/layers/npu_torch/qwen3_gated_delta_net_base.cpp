@@ -556,12 +556,23 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   const bool is_any_prefill =
       attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
 #if defined(USE_CUDA) || defined(USE_MUSA)
-  const bool use_mate_gdn_decode =
-      FLAGS_enable_mate_gdn_decode && !attn_metadata.is_prefill &&
-      !use_spec_verify && seq_len == 1 && checkpoint_stride == 1;
+  const bool decode_eligible =
+      !attn_metadata.is_prefill && !use_spec_verify && seq_len == 1 &&
+      checkpoint_stride == 1;
+  // The fused in-house decode kernel takes precedence over mate when both
+  // flags are set so users can A/B between them without restarting.
+  const bool use_fused_gdn_decode =
+      FLAGS_enable_fused_gdn_decode && decode_eligible;
+  const bool use_mate_gdn_decode = FLAGS_enable_mate_gdn_decode &&
+                                   decode_eligible && !use_fused_gdn_decode;
 #else
+  const bool use_fused_gdn_decode = false;
   const bool use_mate_gdn_decode = false;
 #endif
+  // Both fused and mate decode paths consume the flat [tokens, dim] mixed_qkv
+  // and split q/k/v via strided reads (no contiguous() copies).
+  const bool use_flat_mixed_qkv_decode =
+      use_fused_gdn_decode || use_mate_gdn_decode;
 
   if (!use_spec_verify && attn_metadata.is_prefill &&
       !attn_metadata.is_chunked_prefill) {
@@ -648,8 +659,9 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     conv1d_params.query_start_loc = attn_metadata.q_cu_seq_lens;
     conv1d_params.max_query_len = attn_metadata.max_query_len;
     mixed_qkv = xllm::kernel::causal_conv1d_update(conv1d_params);
-    if (use_mate_gdn_decode) {
-      // Keep flat [tokens, dim] for the packed Mate decode kernel.
+    if (use_flat_mixed_qkv_decode) {
+      // Keep flat [tokens, dim] for the packed mate / in-house fused decode
+      // kernels; both consume the flat mixed_qkv directly via strided reads.
       TORCH_CHECK(mixed_qkv.stride(-1) == 1,
                   "GDN decode mixed_qkv last dim must be contiguous");
     } else {
@@ -689,7 +701,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     std::tie(g, beta) = xllm::kernel::fused_gdn_gating(gdn_params);
     g = g.squeeze(0).contiguous().view({batch_size, seq_len, a.size(-1)});
     beta = beta.squeeze(0).contiguous().view({batch_size, seq_len, b.size(-1)});
-  } else if (!use_mate_gdn_decode) {
+  } else if (!use_flat_mixed_qkv_decode) {
     xllm::kernel::FusedGdnGatingParams gdn_params;
     gdn_params.A_log = A_log_;
     gdn_params.a = a.view({-1, a.size(-1)});
@@ -702,7 +714,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   torch::Tensor processed_q;
   torch::Tensor processed_k;
   torch::Tensor processed_v;
-  if (!use_mate_gdn_decode && !use_spec_verify) {
+  if (!use_flat_mixed_qkv_decode && !use_spec_verify) {
     std::tie(processed_q, processed_k, processed_v) =
         process_mixed_qkv(mixed_qkv);
   }
@@ -875,6 +887,28 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
                                        : last_recurrent_state.transpose(-1, -2);
     ssm_cache.index_put_({linear_state_base_indices},
                          state_to_store.to(ssm_cache.dtype()));
+  } else if (use_fused_gdn_decode) {
+#if defined(USE_CUDA) || defined(USE_MUSA)
+    // In-house single-launch fused GDN decode kernel: fuses QKV split from
+    // mixed_qkv, gating, L2-norm, scale, recurrent step, and in-place fp32
+    // state I/O (Qwen3.5 mamba_ssm_dtype). Reuses MateGatedDeltaRuleDecodeParams.
+    xllm::kernel::MateGatedDeltaRuleDecodeParams fused_params;
+    fused_params.mixed_qkv = mixed_qkv;
+    fused_params.state = ssm_cache;
+    fused_params.A_log = A_log_;
+    fused_params.a = a.dim() == 3 ? a.select(1, 0) : a.squeeze(1);
+    fused_params.dt_bias = dt_bias_;
+    fused_params.b = b.dim() == 3 ? b.select(1, 0) : b.squeeze(1);
+    fused_params.state_indices = logical_state_indices;
+    fused_params.num_k_heads = num_k_heads_ / tp_size_;
+    fused_params.num_v_heads = num_v_heads_ / tp_size_;
+    fused_params.head_k_dim = head_k_dim_;
+    fused_params.head_v_dim = head_v_dim_;
+    fused_params.scale = 1.0 / std::sqrt(static_cast<double>(head_k_dim_));
+    fused_params.use_qk_l2norm = true;
+    core_attn_out =
+        xllm::kernel::fused_gated_delta_rule_decode(fused_params).unsqueeze(0);
+#endif
   } else if (use_mate_gdn_decode) {
 #if defined(USE_CUDA) || defined(USE_MUSA)
     xllm::kernel::MateGatedDeltaRuleDecodeParams mate_params;

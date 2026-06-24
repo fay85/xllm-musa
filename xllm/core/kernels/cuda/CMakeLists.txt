@@ -117,6 +117,7 @@ set(CUDA_SOURCE_FILES
   fp8_scaled_matmul.cpp
   fp8_scaled_quantize.cpp
   fused_qknorm_rope.cu
+  fused_gdn_decode.cu
   gdn_gating.cu
   global_capture_instance.cpp
   llm_decode_metadata_update.cu
