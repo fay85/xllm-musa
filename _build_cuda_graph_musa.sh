@@ -44,11 +44,13 @@ export CPU_UNIFIED_FLAG=False
 export SKIP_TEST=1
 export SKIP_EXPORT=1
 export MAX_JOBS=16
+export DEBUG=0
 
-export PATH=/root/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/root/.cargo/bin:/usr/local/lib/python3.10/dist-packages/cmake/data/bin:/usr/local/bin:/usr/local/musa/bin:/usr/local/musa/mudnn/bin:/usr/local/openmpi/bin:$PATH
+RUST_TOOLCHAIN_DIR="${RUST_TOOLCHAIN_DIR:-/root/.rustup/toolchains/1.96.0-x86_64-unknown-linux-gnu}"
+export PATH=${RUST_TOOLCHAIN_DIR}/bin:/root/.cargo/bin:/usr/local/lib/python3.10/dist-packages/cmake/data/bin:/usr/local/bin:/usr/local/musa/bin:/usr/local/musa/mudnn/bin:/usr/local/openmpi/bin:$PATH
 export CARGO_HOME=/root/.cargo
-export RUSTC=/root/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc
-export CARGO=/root/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo
+export RUSTC=${RUST_TOOLCHAIN_DIR}/bin/rustc
+export CARGO=${RUST_TOOLCHAIN_DIR}/bin/cargo
 
 export LD_LIBRARY_PATH=/opt/mate/build/flashinfer_ffi/mate_flashinfer_prefill_ffi:/opt/mate/build/flashinfer_ffi/mate_flashinfer_batch_attention_ffi:/opt/mate/build/flashinfer_ffi/mate_flashinfer_decode_ffi:/usr/local/lib/python3.10/dist-packages/tvm_ffi/lib:/usr/local/lib/python3.10/dist-packages/torch_musa/lib:/usr/local/lib/python3.10/dist-packages/torch/lib:/usr/local/musa/lib:/opt/intel/oneapi/mkl/lib/intel64:/usr/lib:/usr/lib/x86_64-linux-gnu:/usr/local/openmpi/lib:${LD_LIBRARY_PATH:-}
 export LIB=/usr/local/musa/lib:/opt/intel/oneapi/mkl/lib/intel64:${LIB:-}
@@ -61,6 +63,10 @@ export GIT_CONFIG_VALUE_0=*
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
+
+if [ -x "${SCRIPT_DIR}/scripts/apply_musa_patches.sh" ]; then
+  bash "${SCRIPT_DIR}/scripts/apply_musa_patches.sh"
+fi
 
 # Guard all ninja/cmake --build calls: one writer + .ninja_log backup/restore.
 NINJA_GUARD_DIR="${SCRIPT_DIR}/scripts/ninja_guard"
@@ -85,7 +91,7 @@ if [ -f "$MAP" ]; then
   python3 -c "import json,os; d=json.load(open('$MAP')); inc='$MUSA_INC'
 for c,m in d.items():
   if c.endswith('.h') and not os.path.lexists(os.path.join(inc,c)) and os.path.exists(os.path.join(inc,m)):
-    os.symlink(m,m,os.path.join(inc,c))" 2>/dev/null || true
+    os.symlink(m,os.path.join(inc,c))" 2>/dev/null || true
 fi
 for pair in cusparse.h:musparse.h cublasLt.h:mublasLt.h cusolverDn.h:musolverDn.h; do
   cuda=${pair%%:*}; musa=${pair##*:}
@@ -115,11 +121,22 @@ fi
 # Container: /workspace/*  ==  Host: /data/feihu/*
 BUILD_DIR=build/cmake.linux-x86_64-cpython-310
 REF="${XLLM_MUSA_REF}"
+if [ ! -d "${REF}/${BUILD_DIR}/vcpkg_installed" ]; then
+  for candidate in \
+    /data/jiacun/xllm/xllm-musa-0623 \
+    /workspace/xllm_qwen3.5/xllm_0526/xllm \
+    /data/nfs_shared/jiaming.wang/test/xllm_0615; do
+    if [ -d "${candidate}/${BUILD_DIR}/vcpkg_installed" ]; then
+      REF="${candidate}"
+      break
+    fi
+  done
+fi
 # Only seed vcpkg when missing. Never rm+cp on every run (that + cache wipe => vcpkg reinstall loop).
-if [ ! -d "${BUILD_DIR}/vcpkg_installed" ] && [ -d "${REF}/build/${BUILD_DIR}/vcpkg_installed" ]; then
+if [ ! -d "${BUILD_DIR}/vcpkg_installed" ] && [ -d "${REF}/${BUILD_DIR}/vcpkg_installed" ]; then
   echo "==> First-time init: copy vcpkg_installed from xllm-musa reference (${REF})"
   mkdir -p "${BUILD_DIR}"
-  cp -a "${REF}/build/${BUILD_DIR}/vcpkg_installed" "${BUILD_DIR}/"
+  cp -a "${REF}/${BUILD_DIR}/vcpkg_installed" "${BUILD_DIR}/"
 fi
 
 # FULL_RESET=1 only: wipes cmake cache and forces vcpkg reinstall (avoid in normal use).
@@ -131,7 +148,7 @@ if [ "${FULL_RESET:-0}" = "1" ]; then
 fi
 
 BD="${BUILD_DIR}"
-REFBD="${REF}/build/${BUILD_DIR}"
+REFBD="${REF}/${BUILD_DIR}"
 # Recover a good cache if missing or poisoned (MANIFEST_INSTALL=ON causes reinstall loop).
 if [ ! -f "${BD}/CMakeCache.txt" ] || grep -q "^VCPKG_MANIFEST_INSTALL:BOOL=ON" "${BD}/CMakeCache.txt" 2>/dev/null; then
   if [ -f "${REFBD}/CMakeCache.txt" ]; then

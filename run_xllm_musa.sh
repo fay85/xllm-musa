@@ -17,6 +17,7 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="${MODEL_ROOT:-/workspace/model_weights}"
 MODEL_NAME="${MODEL_NAME:-Qwen3-8B}"
 PORT="${PORT:-8010}"
@@ -191,6 +192,7 @@ resolve_xllm_bin() {
 
   local candidate
   for candidate in \
+    "${SCRIPT_DIR}/build/lib.linux-x86_64-cpython-310/xllm/xllm" \
     /workspace/xllm-git-master/build/lib.linux-x86_64-cpython-310/xllm/xllm \
     /workspace/xllm_0526/xllm/build/lib.linux-x86_64-cpython-310/xllm/xllm; do
     if [[ -x "$candidate" ]]; then
@@ -201,6 +203,12 @@ resolve_xllm_bin() {
 
   echo "xLLM binary not found. Build with _build_in_container_t27.sh first." >&2
   exit 1
+}
+
+binary_supports_flag() {
+  local bin="$1"
+  local flag="$2"
+  "$bin" --help 2>&1 | grep -q -- "$flag"
 }
 
 check_flashinfer_ops() {
@@ -365,8 +373,12 @@ run_xllm() {
   fi
 
   if [[ "$MODEL_NAME" == Qwen3.5-* || "$MODEL_NAME" == qwen3.5-* ]]; then
-    cmd+=("--enable_mate_gdn_decode")
-    echo "==> Qwen3.5 GDN: mate decode enabled (prefill uses chunk_gated_delta_rule)"
+    if binary_supports_flag "$xllm_bin" "--enable_mate_gdn_decode"; then
+      cmd+=("--enable_mate_gdn_decode")
+      echo "==> Qwen3.5 GDN: mate decode enabled (prefill uses chunk_gated_delta_rule)"
+    else
+      echo "==> Qwen3.5 GDN: binary does not support --enable_mate_gdn_decode; skipping"
+    fi
     # The in-house single-launch fused decode kernel is ON BY DEFAULT
     # (--enable_fused_gdn_decode=true in execution_config.cpp) and takes
     # precedence over the mate path at the layer level. Keep the mate flag
@@ -383,8 +395,13 @@ run_xllm() {
   if [[ "$BACKGROUND" -eq 1 ]]; then
     mkdir -p "$LOG_DIR"
     echo "==> Starting xLLM in background; log: ${log_file}"
-    nohup "${cmd[@]}" >"$log_file" 2>&1 &
-    echo "==> PID: $!"
+    if command -v setsid >/dev/null 2>&1; then
+      setsid "${cmd[@]}" >"$log_file" 2>&1 < /dev/null &
+    else
+      nohup "${cmd[@]}" >"$log_file" 2>&1 < /dev/null &
+    fi
+    local pid="$!"
+    echo "==> PID: ${pid}"
     echo "==> Tail log: tail -f ${log_file}"
     echo "==> After 'Application startup complete', test:"
     echo "curl http://127.0.0.1:${PORT}/v1/completions \\"

@@ -240,13 +240,32 @@ def _run_git_command(repo_root: str, args: list[str]) -> tuple[bool, str]:
 def _collect_submodule_init_issues(repo_root: str) -> dict[str, str]:
     ok, output = _run_git_command(repo_root, ["submodule", "status"])
     if not ok:
-        logger.error("❌ Failed to inspect submodule status.")
-        _print_manual_check_commands([
-            f"cd {repo_root}",
-            "git submodule status",
-            "git submodule update --init --recursive",
-        ])
-        exit(1)
+        logger.warning(
+            "⚠️ Full submodule status failed; falling back to .gitmodules paths only."
+        )
+        ok, module_paths = _run_git_command(
+            repo_root,
+            ["config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"],
+        )
+        if not ok:
+            logger.error("❌ Failed to inspect submodule status.")
+            _print_manual_check_commands([
+                f"cd {repo_root}",
+                "git submodule status",
+                "git submodule update --init --recursive",
+            ])
+            exit(1)
+
+        paths = [line.split()[-1] for line in module_paths.splitlines() if line.strip()]
+        ok, output = _run_git_command(repo_root, ["submodule", "status", "--"] + paths)
+        if not ok:
+            logger.error("❌ Failed to inspect declared submodule status.")
+            _print_manual_check_commands([
+                f"cd {repo_root}",
+                "git submodule status -- " + " ".join(paths),
+                "git submodule update --init --recursive -- " + " ".join(paths),
+            ])
+            exit(1)
 
     issues: dict[str, str] = {}
     for line in output.splitlines():
