@@ -19,12 +19,48 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <cstdlib>
+#include <limits>
+#include <string>
+
 #include "common/global_flags.h"
 #include "core/framework/config/model_config.h"
 #include "logits_utils.h"
 #include "sampling_params.h"
 
 namespace xllm {
+namespace {
+
+bool should_suppress_deepseek_v4_bos() {
+  static const bool disabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_ALLOW_BOS_GENERATION");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  if (disabled) {
+    return false;
+  }
+
+  const auto& config = ::xllm::ModelConfig::get_instance();
+  const std::string model_id = config.model_id();
+  const std::string model_path = config.model();
+  return model_id.find("DeepSeek-V4") != std::string::npos ||
+         model_id.find("deepseek-v4") != std::string::npos ||
+         model_path.find("DeepSeek-V4") != std::string::npos ||
+         model_path.find("deepseek-v4") != std::string::npos;
+}
+
+void suppress_deepseek_v4_bos(torch::Tensor& logits) {
+  static const bool enabled = should_suppress_deepseek_v4_bos();
+  if (!enabled || !logits.defined() || logits.dim() != 2 ||
+      logits.size(1) <= 0) {
+    return;
+  }
+  logits.index_put_({torch::indexing::Slice(), 0},
+                    -std::numeric_limits<float>::infinity());
+}
+
+}  // namespace
 
 SampleOutput Sampler::forward(torch::Tensor& logits,
                               const SamplingParameters& params,
@@ -78,6 +114,8 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
         << ", sample_logits.size(1)=" << sample_logits.size(1);
     sample_logits = sample_logits + filter_mask;
   }
+
+  suppress_deepseek_v4_bos(sample_logits);
 
   // apply temperatures, top-k and top-p
   apply_top_k_top_p(

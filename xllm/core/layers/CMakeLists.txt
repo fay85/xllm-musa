@@ -10,7 +10,7 @@ elseif(USE_ILU)
 elseif(USE_CUDA)
   add_subdirectory(cuda)
   add_subdirectory(npu_torch)
-  if(USE_MUSA)
+  if(USE_MUSA OR XLLM_TORCH_MUSA)
     add_subdirectory(musa)
   endif()
 elseif(USE_MUSA)
@@ -44,7 +44,7 @@ cc_library(
   HDRS
     onerec_block_layer.h
     oxygen_vision_layer.h
-    $<$<BOOL:${USE_NPU}>:deepseek_v4_decoder_layer.h>
+    $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MUSA}>,$<BOOL:${XLLM_TORCH_MUSA}>>:deepseek_v4_decoder_layer.h>
     qwen2_decoder_layer.h
     qwen2_vision_layer.h
     qwen2_5_vision_layer.h
@@ -53,7 +53,7 @@ cc_library(
     qwen3_moe_decoder_layer.h
   SRCS
     oxygen_vision_layer.cpp
-    $<$<BOOL:${USE_NPU}>:deepseek_v4_decoder_layer.cpp>
+    $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MUSA}>,$<BOOL:${XLLM_TORCH_MUSA}>>:deepseek_v4_decoder_layer.cpp>
     qwen2_vision_layer.cpp
     qwen2_decoder_layer.cpp
     qwen2_5_vision_layer.cpp
@@ -66,6 +66,8 @@ cc_library(
     $<$<BOOL:${USE_ILU}>:ilu_layers>
     $<$<BOOL:${USE_CUDA}>:cuda_layers>
     $<$<BOOL:${USE_CUDA}>:npu_torch_layers>
+    $<$<BOOL:${XLLM_TORCH_MUSA}>:deepseek_v4_musa_layers>
+    $<$<AND:$<BOOL:${USE_MUSA}>,$<NOT:$<BOOL:${XLLM_TORCH_MUSA}>>>:musa_layers>
     :common_layers
     :parallel_state
     :state_dict

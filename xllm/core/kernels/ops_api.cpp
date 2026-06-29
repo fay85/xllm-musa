@@ -1091,6 +1091,18 @@ bool has_dispatch_gmm_combine_decode() {
 torch::Tensor hc_post(HcPostParams& params) {
 #if defined(USE_NPU)
   return npu::hc_post(params.x, params.residual, params.post, params.comb);
+#elif defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  const int64_t hc_mult = params.residual.size(-2);
+  const int64_t dim = params.residual.size(-1);
+  auto x_flat = params.x.reshape({-1, dim}).to(torch::kFloat32);
+  auto residual_flat =
+      params.residual.reshape({-1, hc_mult, dim}).to(torch::kFloat32);
+  auto post_flat = params.post.reshape({-1, hc_mult}).to(torch::kFloat32);
+  auto comb_flat =
+      params.comb.reshape({-1, hc_mult, hc_mult}).to(torch::kFloat32);
+  auto mixed = torch::matmul(comb_flat, residual_flat);
+  auto output = mixed + post_flat.unsqueeze(-1) * x_flat.unsqueeze(1);
+  return output.reshape(params.residual.sizes()).to(params.residual.dtype());
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1352,6 +1364,67 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
                      params.hc_sinkhorn_iters,
                      params.norm_eps,
                      params.hc_eps);
+#elif defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  const int64_t hc_mult = params.hc_mult;
+  const int64_t dim = params.x.size(-1);
+  auto x_hc = params.x.reshape({-1, hc_mult, dim}).contiguous();
+  auto x_flat =
+      x_hc.reshape({x_hc.size(0), hc_mult * dim}).to(torch::kFloat32);
+  auto rsqrt =
+      torch::rsqrt(x_flat.pow(2).mean(/*dim=*/-1, /*keepdim=*/true) +
+                   params.norm_eps);
+  auto mixes = torch::matmul(x_flat, params.hc_fn.transpose(0, 1)) * rsqrt;
+
+  const int64_t first = hc_mult;
+  const int64_t second = 2 * hc_mult;
+  auto hc_scale = params.hc_scale.to(torch::kFloat32);
+  auto hc_base = params.hc_base.to(torch::kFloat32);
+  auto pre_logits = mixes.slice(/*dim=*/1, /*start=*/0, /*end=*/first);
+  auto post_logits = mixes.slice(/*dim=*/1, /*start=*/first, /*end=*/second);
+  auto comb_logits = mixes.slice(/*dim=*/1, /*start=*/second)
+                         .reshape({-1, hc_mult, hc_mult});
+
+  auto pre =
+      torch::sigmoid(pre_logits * hc_scale[0] +
+                     hc_base.slice(/*dim=*/0, /*start=*/0, /*end=*/first)) +
+      params.hc_eps;
+  auto post =
+      2 * torch::sigmoid(post_logits * hc_scale[1] +
+                         hc_base.slice(
+                             /*dim=*/0, /*start=*/first, /*end=*/second));
+  auto comb_base = hc_base.slice(/*dim=*/0, /*start=*/second)
+                       .reshape({1, hc_mult, hc_mult});
+  auto comb = torch::softmax(comb_logits * hc_scale[2] + comb_base,
+                             /*dim=*/-1) +
+              params.hc_eps;
+
+  comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
+  for (int64_t i = 1; i < params.hc_sinkhorn_iters; ++i) {
+    comb = comb / (comb.sum(/*dim=*/-1, /*keepdim=*/true) + params.hc_eps);
+    comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
+  }
+
+  auto output =
+      (x_hc.to(torch::kFloat32) * pre.unsqueeze(-1)).sum(/*dim=*/1);
+
+  std::vector<int64_t> output_shape;
+  for (int64_t i = 0; i < params.x.dim() - 2; ++i) {
+    output_shape.push_back(params.x.size(i));
+  }
+  output_shape.push_back(dim);
+
+  std::vector<int64_t> post_shape;
+  for (int64_t i = 0; i < params.x.dim() - 2; ++i) {
+    post_shape.push_back(params.x.size(i));
+  }
+  post_shape.push_back(hc_mult);
+
+  std::vector<int64_t> comb_shape = post_shape;
+  comb_shape.push_back(hc_mult);
+
+  return std::make_tuple(output.reshape(output_shape).to(params.x.dtype()),
+                         post.reshape(post_shape).to(torch::kFloat32),
+                         comb.reshape(comb_shape).to(torch::kFloat32));
 #else
   NOT_IMPLEMENTED();
 #endif

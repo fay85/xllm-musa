@@ -181,6 +181,261 @@ torch::Tensor fp8_linear_forward(
   return xllm::kernel::fp8_scaled_matmul(matmul_params);
 }
 
+bool is_musa_dynamic_fp8(const QuantArgs& quant_args) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return quant_args.quant_method() == kQuantMethodFp8 &&
+         quant_args.activation_dynamic();
+#else
+  (void)quant_args;
+  return false;
+#endif
+}
+
+bool is_fp8_tensor(const torch::Tensor& tensor) {
+  return tensor.defined() &&
+         (tensor.scalar_type() == torch::kFloat8_e4m3fn ||
+          tensor.scalar_type() == torch::kFloat8_e5m2);
+}
+
+int64_t ceil_div(int64_t value, int64_t divisor) {
+  return (value + divisor - 1) / divisor;
+}
+
+std::vector<int64_t> fp8_block_size(const QuantArgs& quant_args,
+                                    const torch::Tensor& weight,
+                                    const torch::Tensor& scale) {
+  const auto& configured = quant_args.weight_block_size();
+  if (configured.size() == 2 && configured[0] > 0 && configured[1] > 0) {
+    return configured;
+  }
+  if (scale.dim() == 2 && scale.size(0) > 0 && scale.size(1) > 0) {
+    return {ceil_div(weight.size(0), scale.size(0)),
+            ceil_div(weight.size(1), scale.size(1))};
+  }
+  return {weight.size(0), weight.size(1)};
+}
+
+at::ScalarType fp8_fallback_dtype(at::ScalarType output_dtype) {
+  if (output_dtype == torch::kFloat8_e4m3fn ||
+      output_dtype == torch::kFloat8_e5m2) {
+    return torch::kFloat16;
+  }
+  return output_dtype;
+}
+
+torch::Tensor expand_fp8_weight_scale(const torch::Tensor& scale,
+                                      const torch::Tensor& weight,
+                                      const QuantArgs& quant_args) {
+  auto scale_fp32 = scale.to(torch::kFloat32);
+  if (scale_fp32.numel() == 1) {
+    return scale_fp32.reshape({1, 1});
+  }
+  if (scale_fp32.dim() == 2) {
+    auto block = fp8_block_size(quant_args, weight, scale_fp32);
+    auto expanded = scale_fp32.unsqueeze(1)
+                        .unsqueeze(3)
+                        .repeat({1, block[0], 1, block[1]})
+                        .reshape({scale_fp32.size(0) * block[0],
+                                  scale_fp32.size(1) * block[1]});
+    return expanded
+        .slice(/*dim=*/0, /*start=*/0, /*end=*/weight.size(0))
+        .slice(/*dim=*/1, /*start=*/0, /*end=*/weight.size(1));
+  }
+  if (scale_fp32.dim() == 1) {
+    if (scale_fp32.size(0) == weight.size(0)) {
+      return scale_fp32.reshape({-1, 1});
+    }
+    if (scale_fp32.size(0) == weight.size(1)) {
+      return scale_fp32.reshape({1, -1});
+    }
+  }
+  LOG(FATAL) << "Unsupported FP8 scale shape " << scale_fp32.sizes()
+             << " for weight " << weight.sizes();
+  return torch::Tensor();
+}
+
+torch::Tensor dequantize_fp8_weight_for_musa(const torch::Tensor& weight,
+                                             const torch::Tensor& weight_scale,
+                                             const QuantArgs& quant_args,
+                                             at::ScalarType output_dtype) {
+  auto dequant = weight.to(torch::kFloat32) *
+                 expand_fp8_weight_scale(weight_scale, weight, quant_args);
+  return dequant.to(fp8_fallback_dtype(output_dtype)).contiguous();
+}
+
+void materialize_musa_dynamic_fp8_weight(torch::Tensor& weight,
+                                         const torch::Tensor& weight_scale,
+                                         bool weight_scale_is_loaded,
+                                         const QuantArgs& quant_args,
+                                         at::ScalarType output_dtype) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  if (!is_musa_dynamic_fp8(quant_args) || !is_fp8_tensor(weight)) {
+    return;
+  }
+  CHECK(weight_scale_is_loaded && weight_scale.defined())
+      << "FP8 MUSA fallback requires DeepSeek/VLLM-style weight scale.";
+  torch::NoGradGuard no_grad;
+  weight.set_data(dequantize_fp8_weight_for_musa(
+      weight, weight_scale, quant_args, output_dtype));
+#else
+  (void)weight;
+  (void)weight_scale;
+  (void)weight_scale_is_loaded;
+  (void)quant_args;
+  (void)output_dtype;
+#endif
+}
+
+torch::Tensor musa_dynamic_fp8_linear_forward(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    bool weight_scale_is_loaded,
+    const QuantArgs& quant_args,
+    const std::optional<torch::Tensor>& bias,
+    at::ScalarType output_dtype) {
+  torch::Tensor matmul_input = input;
+  if (is_fp8_tensor(matmul_input)) {
+    matmul_input = matmul_input.to(fp8_fallback_dtype(output_dtype));
+  }
+  torch::Tensor matmul_weight = weight;
+  if (is_fp8_tensor(matmul_weight)) {
+    CHECK(weight_scale_is_loaded && weight_scale.defined())
+        << "FP8 MUSA fallback requires loaded weight scale.";
+    matmul_weight = dequantize_fp8_weight_for_musa(
+        matmul_weight, weight_scale, quant_args, output_dtype);
+  }
+
+  xllm::kernel::MatmulParams matmul_params;
+  matmul_params.a = matmul_input;
+  matmul_params.b = matmul_weight;
+  matmul_params.bias = bias;
+  return xllm::kernel::matmul(matmul_params);
+}
+
+bool load_musa_fp8_scale_tensor(const StateDict& state_dict,
+                                const std::string& name,
+                                int64_t dim,
+                                int64_t rank,
+                                int64_t world_size,
+                                torch::Tensor& weight_scale,
+                                bool& weight_scale_is_loaded,
+                                const torch::Tensor& weight) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  if (weight_scale_is_loaded) {
+    return true;
+  }
+  torch::Tensor scale =
+      dim >= 0 ? state_dict.get_sharded_tensor(name, dim, rank, world_size)
+               : state_dict.get_tensor(name);
+  if (!scale.defined()) {
+    return false;
+  }
+  torch::NoGradGuard no_grad;
+  auto loaded_scale = scale.to(torch::kFloat32).to(weight.device()).contiguous();
+  if (weight_scale.defined()) {
+    weight_scale.set_data(loaded_scale);
+  } else {
+    weight_scale = loaded_scale;
+  }
+  weight_scale_is_loaded = true;
+  return true;
+#else
+  (void)state_dict;
+  (void)name;
+  (void)dim;
+  (void)rank;
+  (void)world_size;
+  (void)weight_scale;
+  (void)weight_scale_is_loaded;
+  (void)weight;
+  return false;
+#endif
+}
+
+bool load_musa_fp8_weight_scale(const StateDict& state_dict,
+                                int64_t dim,
+                                int64_t rank,
+                                int64_t world_size,
+                                torch::Tensor& weight_scale,
+                                bool& weight_scale_is_loaded,
+                                const torch::Tensor& weight) {
+  return load_musa_fp8_scale_tensor(state_dict,
+                                    "weight_scale",
+                                    dim,
+                                    rank,
+                                    world_size,
+                                    weight_scale,
+                                    weight_scale_is_loaded,
+                                    weight) ||
+         load_musa_fp8_scale_tensor(state_dict,
+                                    "scale",
+                                    dim,
+                                    rank,
+                                    world_size,
+                                    weight_scale,
+                                    weight_scale_is_loaded,
+                                    weight);
+}
+
+bool load_musa_fused_fp8_block_scale(
+    const StateDict& state_dict,
+    const std::vector<std::string>& prefixes,
+    int64_t dim,
+    int64_t rank,
+    int64_t world_size,
+    std::vector<torch::Tensor>& scale_list,
+    torch::Tensor& weight_scale,
+    bool& weight_scale_is_loaded,
+    const torch::Tensor& weight) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  if (weight_scale_is_loaded) {
+    return true;
+  }
+  if (scale_list.size() < prefixes.size()) {
+    scale_list.resize(prefixes.size());
+  }
+  for (size_t i = 0; i < prefixes.size(); ++i) {
+    if (scale_list[i].defined()) {
+      continue;
+    }
+    auto scale =
+        state_dict.get_sharded_tensor(prefixes[i] + "scale", dim, rank, world_size);
+    if (scale.defined()) {
+      scale_list[i] = scale.to(torch::kFloat32);
+    }
+  }
+  if (!std::all_of(scale_list.begin(),
+                   scale_list.end(),
+                   [](const torch::Tensor& t) { return t.defined(); })) {
+    return false;
+  }
+  torch::NoGradGuard no_grad;
+  auto merged = torch::cat(scale_list, /*dim=*/dim)
+                    .to(weight.device())
+                    .contiguous();
+  if (weight_scale.defined()) {
+    weight_scale.set_data(merged);
+  } else {
+    weight_scale = merged;
+  }
+  weight_scale_is_loaded = true;
+  scale_list.clear();
+  return true;
+#else
+  (void)state_dict;
+  (void)prefixes;
+  (void)dim;
+  (void)rank;
+  (void)world_size;
+  (void)scale_list;
+  (void)weight_scale;
+  (void)weight_scale_is_loaded;
+  (void)weight;
+  return false;
+#endif
+}
+
 std::string to_lower_copy(std::string value) {
   std::transform(
       value.begin(), value.end(), value.begin(), [](unsigned char c) {
@@ -655,14 +910,24 @@ torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input) {
 
     output = xllm::kernel::scaled_matmul(matmul_params);
   } else if (quant_args_.quant_method() == kQuantMethodFp8) {
-    CHECK(!quant_args_.activation_dynamic())
-        << "FP8 quantization does not support activation_dynamic yet";
+    if (is_musa_dynamic_fp8(quant_args_)) {
+      output = musa_dynamic_fp8_linear_forward(input,
+                                               weight_,
+                                               weight_scale_,
+                                               weight_scale_is_loaded_,
+                                               quant_args_,
+                                               bias,
+                                               output_dtype_);
+    } else {
+      CHECK(!quant_args_.activation_dynamic())
+          << "FP8 quantization does not support activation_dynamic yet";
 
-    auto scale = input_scale_.defined()
-                     ? std::optional<torch::Tensor>(input_scale_)
-                     : std::nullopt;
-    output = fp8_linear_forward(
-        input, weight_, weight_scale_, scale, bias, output_dtype_);
+      auto scale = input_scale_.defined()
+                       ? std::optional<torch::Tensor>(input_scale_)
+                       : std::nullopt;
+      output = fp8_linear_forward(
+          input, weight_, weight_scale_, scale, bias, output_dtype_);
+    }
   } else if (is_w8a8_quant(resolved_weight_quant_method_)) {
     CHECK(input_scale_is_loaded_ && input_scale_.defined())
         << "input_scale is required for w8a8 quant matmul.";
@@ -767,11 +1032,24 @@ void ColumnParallelLinearImpl::load_state_dict(const StateDict& state_dict) {
   } else if (quant_args_.quant_method() == kQuantMethodFp8) {
     // FP8 quantization: load FP8 weight and scales
     LOAD_SHARDED_WEIGHT(weight, 0);
-    LOAD_WEIGHT(weight_scale);
+    if (!load_musa_fp8_weight_scale(state_dict,
+                                    /*dim=*/0,
+                                    rank,
+                                    world_size,
+                                    weight_scale_,
+                                    weight_scale_is_loaded_,
+                                    weight_)) {
+      LOAD_WEIGHT(weight_scale);
+    }
     // For static activation quantization, load input_scale
     if (!quant_args_.activation_dynamic() && input_scale_.defined()) {
       LOAD_WEIGHT(input_scale);
     }
+    materialize_musa_dynamic_fp8_weight(weight_,
+                                        weight_scale_,
+                                        weight_scale_is_loaded_,
+                                        quant_args_,
+                                        output_dtype_);
   } else if (is_w8a8_quant(resolved_weight_quant_method_)) {
     LOAD_SHARDED_WEIGHT(weight, 0);
     LOAD_WEIGHT(input_scale);
@@ -893,6 +1171,22 @@ void ColumnParallelLinearImpl::load_state_dict(
         input_scale_is_loaded_ = true;
       }
     }
+    if (!weight_scale_is_loaded_) {
+      load_musa_fused_fp8_block_scale(state_dict,
+                                      prefixes,
+                                      /*dim=*/0,
+                                      rank,
+                                      world_size,
+                                      weight_scale_list_,
+                                      weight_scale_,
+                                      weight_scale_is_loaded_,
+                                      weight_);
+    }
+    materialize_musa_dynamic_fp8_weight(weight_,
+                                        weight_scale_,
+                                        weight_scale_is_loaded_,
+                                        quant_args_,
+                                        output_dtype_);
   } else if (is_w8a8_quant(resolved_weight_quant_method_)) {
     LOAD_FUSED_WEIGHT(weight, 0);
     // Fused static W8A8 quantizes the shared input only once, so keep a single
@@ -1081,17 +1375,27 @@ torch::Tensor QKVParallelLinearImpl::forward(torch::Tensor input) {
   torch::Tensor output;
   if (quant_args_.quant_method() == kQuantMethodFp8) {
     // FP8 W8A8 quantization
-    CHECK(!quant_args_.activation_dynamic())
-        << "FP8 quantization does not support activation_dynamic yet";
+    if (is_musa_dynamic_fp8(quant_args_)) {
+      output = musa_dynamic_fp8_linear_forward(input,
+                                               weight_,
+                                               weight_scale_,
+                                               weight_scale_is_loaded_,
+                                               quant_args_,
+                                               bias,
+                                               output_dtype_);
+    } else {
+      CHECK(!quant_args_.activation_dynamic())
+          << "FP8 quantization does not support activation_dynamic yet";
 
-    // Use max of Q/K/V scales as unified scale for fused projection
-    // Note: weight_scale_ and input_scale_ are already scalar tensors
-    // (replaced with max values in load_state_dict)
-    auto a_scale = input_scale_.defined()
-                       ? std::optional<torch::Tensor>(input_scale_)
-                       : std::nullopt;
-    output = fp8_linear_forward(
-        input, weight_, weight_scale_, a_scale, bias, output_dtype_);
+      // Use max of Q/K/V scales as unified scale for fused projection
+      // Note: weight_scale_ and input_scale_ are already scalar tensors
+      // (replaced with max values in load_state_dict)
+      auto a_scale = input_scale_.defined()
+                         ? std::optional<torch::Tensor>(input_scale_)
+                         : std::nullopt;
+      output = fp8_linear_forward(
+          input, weight_, weight_scale_, a_scale, bias, output_dtype_);
+    }
   } else if (is_w8a8_quant(resolved_weight_quant_method_)) {
     CHECK(input_scale_is_loaded_ && input_scale_.defined())
         << "input_scale is required for w8a8 quant matmul.";
@@ -1202,8 +1506,19 @@ void QKVParallelLinearImpl::load_state_dict(
       weight_scale_.fill_(max_scale);
     } else if (partition_info.scales.size() == 1) {
       weight_scale_.fill_(partition_info.scales[0]);
-    } else {
+    } else if (!load_musa_fused_fp8_block_scale(state_dict,
+                                                prefixes,
+                                                /*dim=*/0,
+                                                rank,
+                                                world_size,
+                                                weight_scale_list_,
+                                                weight_scale_,
+                                                weight_scale_is_loaded_,
+                                                weight_)) {
       LOAD_FUSED_WEIGHT(weight_scale, 0);
+    }
+    if (weight_scale_.defined()) {
+      weight_scale_is_loaded_ = true;
     }
 
     if (!quant_args_.activation_dynamic() && input_scale_.defined()) {
@@ -1214,12 +1529,18 @@ void QKVParallelLinearImpl::load_state_dict(
     // scalar max values to avoid recomputing max() in every forward() call.
     // Only apply for per-tensor quantization.
     // Per-channel/per-block quantization should NOT take max.
-    if (weight_scale_.defined() && weight_scale_.numel() > 1) {
+    if (!is_musa_dynamic_fp8(quant_args_) && weight_scale_.defined() &&
+        weight_scale_.numel() > 1) {
       weight_scale_ = weight_scale_.max();
     }
     if (input_scale_.defined() && input_scale_.numel() > 1) {
       input_scale_ = input_scale_.max();
     }
+    materialize_musa_dynamic_fp8_weight(weight_,
+                                        weight_scale_,
+                                        weight_scale_is_loaded_,
+                                        quant_args_,
+                                        output_dtype_);
   } else if (is_w8a8_quant(resolved_weight_quant_method_)) {
     // input_scale/input_offset are shared activation-quant params and should
     // not inherit the KV-head replication logic used by output-channel tensors.
@@ -1449,18 +1770,28 @@ torch::Tensor RowParallelLinearImpl::forward(torch::Tensor input) {
     output = xllm::kernel::scaled_matmul(matmul_params);
   } else if (quant_args_.quant_method() == kQuantMethodFp8) {
     // FP8 W8A8 quantization
-    CHECK(!quant_args_.activation_dynamic())
-        << "FP8 quantization does not support activation_dynamic yet";
-
     if (!input_is_parallelized_) {
       input = xllm::parallel_state::scatter(input, process_group_);
     }
 
-    auto scale = input_scale_.defined()
-                     ? std::optional<torch::Tensor>(input_scale_)
-                     : std::nullopt;
-    output = fp8_linear_forward(
-        input, weight_, weight_scale_, scale, bias, output_dtype_);
+    if (is_musa_dynamic_fp8(quant_args_)) {
+      output = musa_dynamic_fp8_linear_forward(input,
+                                               weight_,
+                                               weight_scale_,
+                                               weight_scale_is_loaded_,
+                                               quant_args_,
+                                               bias,
+                                               output_dtype_);
+    } else {
+      CHECK(!quant_args_.activation_dynamic())
+          << "FP8 quantization does not support activation_dynamic yet";
+
+      auto scale = input_scale_.defined()
+                       ? std::optional<torch::Tensor>(input_scale_)
+                       : std::nullopt;
+      output = fp8_linear_forward(
+          input, weight_, weight_scale_, scale, bias, output_dtype_);
+    }
   } else if (is_w8a8_quant(resolved_weight_quant_method_)) {
     CHECK(input_scale_is_loaded_ && input_scale_.defined())
         << "input_scale is required for w8a8 quant matmul.";
@@ -1552,11 +1883,24 @@ void RowParallelLinearImpl::load_state_dict(const StateDict& state_dict) {
   } else if (quant_args_.quant_method() == kQuantMethodFp8) {
     // FP8 quantization: load FP8 weight and scales
     LOAD_SHARDED_WEIGHT(weight, 1);
-    LOAD_WEIGHT(weight_scale);
+    if (!load_musa_fp8_weight_scale(state_dict,
+                                    /*dim=*/1,
+                                    rank,
+                                    world_size,
+                                    weight_scale_,
+                                    weight_scale_is_loaded_,
+                                    weight_)) {
+      LOAD_WEIGHT(weight_scale);
+    }
     // For static activation quantization, load input_scale
     if (!quant_args_.activation_dynamic() && input_scale_.defined()) {
       LOAD_WEIGHT(input_scale);
     }
+    materialize_musa_dynamic_fp8_weight(weight_,
+                                        weight_scale_,
+                                        weight_scale_is_loaded_,
+                                        quant_args_,
+                                        output_dtype_);
   } else if (is_w8a8_quant(resolved_weight_quant_method_)) {
     LOAD_SHARDED_WEIGHT(weight, 1);
     LOAD_WEIGHT(input_scale);
@@ -1595,7 +1939,23 @@ ReplicatedLinearImpl::ReplicatedLinearImpl(
       options_(options),
       output_dtype_(c10::typeMetaToScalarType(options.dtype())) {
   (void)linear_extra_args;
-  if (!quant_args_.quant_descs().empty() ||
+  if (quant_args_.quant_method() == kQuantMethodFp8) {
+    weight_ = register_parameter(
+        "weight",
+        torch::empty({out_features, in_features},
+                     options.dtype(torch::kFloat8_e4m3fn)),
+        /*requires_grad=*/false);
+    weight_scale_ =
+        register_parameter("weight_scale",
+                           torch::empty({1}, options.dtype(torch::kFloat32)),
+                           /*requires_grad=*/false);
+    if (!quant_args_.activation_dynamic()) {
+      input_scale_ =
+          register_parameter("input_scale",
+                             torch::empty({1}, options.dtype(torch::kFloat32)),
+                             /*requires_grad=*/false);
+    }
+  } else if (!quant_args_.quant_descs().empty() ||
       quant_args_.is_compressed_tensors_w8a8_dynamic()) {
     // quant_descs is not empty: default initialize weight as kInt8.
     // During load_state_dict, the weight will be lazily re-registered to the
@@ -1621,6 +1981,24 @@ ReplicatedLinearImpl::ReplicatedLinearImpl(
 torch::Tensor ReplicatedLinearImpl::forward(torch::Tensor input) {
   auto bias =
       bias_.defined() ? std::optional<torch::Tensor>(bias_) : std::nullopt;
+  if (quant_args_.quant_method() == kQuantMethodFp8) {
+    if (is_musa_dynamic_fp8(quant_args_)) {
+      return musa_dynamic_fp8_linear_forward(input,
+                                             weight_,
+                                             weight_scale_,
+                                             weight_scale_is_loaded_,
+                                             quant_args_,
+                                             bias,
+                                             output_dtype_);
+    }
+    CHECK(!quant_args_.activation_dynamic())
+        << "FP8 quantization does not support activation_dynamic yet";
+    auto scale = input_scale_.defined()
+                     ? std::optional<torch::Tensor>(input_scale_)
+                     : std::nullopt;
+    return fp8_linear_forward(
+        input, weight_, weight_scale_, scale, bias, output_dtype_);
+  }
   if (is_w8a8_quant(resolved_weight_quant_method_)) {
     CHECK(input_scale_is_loaded_ && input_scale_.defined())
         << "input_scale is required for w8a8 quant matmul.";
@@ -1713,7 +2091,25 @@ void ReplicatedLinearImpl::load_state_dict(const StateDict& state_dict) {
                           weight_offset_,
                           weight_offset_is_loaded_});
   LOAD_WEIGHT(weight);
-  if (is_w8a8_quant(resolved_weight_quant_method_)) {
+  if (quant_args_.quant_method() == kQuantMethodFp8) {
+    if (!load_musa_fp8_weight_scale(state_dict,
+                                    /*dim=*/-1,
+                                    /*rank=*/0,
+                                    /*world_size=*/1,
+                                    weight_scale_,
+                                    weight_scale_is_loaded_,
+                                    weight_)) {
+      LOAD_WEIGHT(weight_scale);
+    }
+    if (!quant_args_.activation_dynamic() && input_scale_.defined()) {
+      LOAD_WEIGHT(input_scale);
+    }
+    materialize_musa_dynamic_fp8_weight(weight_,
+                                        weight_scale_,
+                                        weight_scale_is_loaded_,
+                                        quant_args_,
+                                        output_dtype_);
+  } else if (is_w8a8_quant(resolved_weight_quant_method_)) {
     LOAD_WEIGHT(input_scale);
     LOAD_WEIGHT(input_offset);
     LOAD_WEIGHT(deq_scale);

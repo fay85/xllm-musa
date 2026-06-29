@@ -115,11 +115,15 @@ class DSAMetadataBuilder {
   static void build_seq_lengths(const ModelInputParams& params,
                                 const torch::Device& target_device,
                                 int32_t batch_size,
+                                const std::vector<int32_t>& ctx_lens,
+                                const std::vector<int32_t>& q_lens,
                                 DSAMetadata& dsa_metadata);
 
   // Build input_positions, c4_pad_positions, c128_pad_positions.
   static void build_positions(const ModelInputParams& params,
                               int32_t batch_size,
+                              const std::vector<int32_t>& ctx_lens,
+                              const std::vector<int32_t>& q_lens,
                               DSAMetadata& dsa_metadata);
 };
 

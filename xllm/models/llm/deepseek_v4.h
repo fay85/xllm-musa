@@ -1342,6 +1342,13 @@ class DeepseekV4ModelImpl
       return;
     }
 
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+    // MUSA DeepSeek-V4 currently uses the torch fallback attention path, which
+    // consumes RoPE and KV-cache tables directly and does not use the NPU
+    // sparse-attention/quant-lightning metadata kernels below.
+    return;
+#endif
+
     const int64_t batch_size =
         std::max<int64_t>(dsa.actual_seq_lengths_kv.size(0), 1);
     const int64_t max_seqlen_q =
@@ -1681,6 +1688,8 @@ inline void load_deepseek_v4_model_args(const JsonReader& json,
   // Token ids
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 0);
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 1);
+  LOAD_ARG_OR_FUNC(
+      pad_token_id, "pad_token_id", [&] { return args->eos_token_id(); });
 }
 
 struct DeepseekV4ArgsPolicy {
@@ -1718,8 +1727,14 @@ inline void process_deepseek_v4_args(ModelArgs* args,
                                    policy.default_compress_ratio);
   }
 
-  // Build stop token set from eos for runtime usage.
-  SET_ARG(stop_token_ids, std::unordered_set<int32_t>({args->eos_token_id()}));
+  // The tokenizer uses EOS as PAD when pad_token_id is absent. BOS is
+  // suppressed in the sampler for DeepSeek-V4-Flash, not treated as a valid
+  // finish token.
+  std::unordered_set<int32_t> stop_tokens = {args->eos_token_id()};
+  if (args->pad_token_id() >= 0) {
+    stop_tokens.insert(args->pad_token_id());
+  }
+  SET_ARG(stop_token_ids, stop_tokens);
 }
 
 inline void normalize_deepseek_v4_args(ModelArgs* args) {

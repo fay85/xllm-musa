@@ -30,6 +30,7 @@ limitations under the License.
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <utility>
 
@@ -224,6 +225,12 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   const char* global_rank_ptr = global_rank_str.c_str();
   std::string world_size_str = std::to_string(parallel_args.world_size());
   const char* world_size_ptr = world_size_str.c_str();
+  std::string dp_size_str = std::to_string(parallel_args.dp_size());
+  const char* dp_size_ptr = dp_size_str.c_str();
+  std::string ep_size_str = std::to_string(parallel_args.ep_size());
+  const char* ep_size_ptr = ep_size_str.c_str();
+  std::string cp_size_str = std::to_string(parallel_args.cp_size());
+  const char* cp_size_ptr = cp_size_str.c_str();
   std::string device_idx_str = std::to_string(d.index());
   const char* device_idx_ptr = device_idx_str.c_str();
   std::string num_decoding_tokens_str =
@@ -281,8 +288,17 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
       std::to_string(options.max_encoder_cache_size());
   const char* max_encoder_cache_size_ptr = max_encoder_cache_size_str.c_str();
   const char* worker_type_ptr = worker_type.to_string();
-  std::string spawn_worker_bin_path =
-      options.spawn_worker_path() + "/spawn_worker";
+  std::string spawn_worker_root = options.spawn_worker_path();
+  if (spawn_worker_root.empty()) {
+    std::error_code ec;
+    const auto exe_path = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && exe_path.has_parent_path()) {
+      spawn_worker_root = exe_path.parent_path().string();
+    } else {
+      spawn_worker_root = ".";
+    }
+  }
+  std::string spawn_worker_bin_path = spawn_worker_root + "/spawn_worker";
   LOG(INFO) << "Spawn worker path: " << spawn_worker_bin_path;
   const char* argv[] = {spawn_worker_bin_path.c_str(),
                         master_node_addr.c_str(),
@@ -312,6 +328,9 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         enable_prefill_piecewise_graph_ptr,
                         max_tokens_for_graph_mode_ptr,
                         max_encoder_cache_size_ptr,
+                        dp_size_ptr,
+                        ep_size_ptr,
+                        cp_size_ptr,
                         nullptr};
   pid_t pid;
   int status = posix_spawnp(

@@ -17,10 +17,42 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <cstdlib>
+#include <string>
+
 #include "kernels/ops_api.h"
 
 namespace xllm {
 namespace layer {
+namespace {
+
+bool dsv4_musa_trace_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_TRACE");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+void trace_layer_stage(int32_t layer_id,
+                       const std::string& stage,
+                       const torch::Tensor& tensor = torch::Tensor()) {
+  if (!dsv4_musa_trace_enabled()) {
+    return;
+  }
+  if (tensor.defined()) {
+    LOG(INFO) << "[DSV4_MUSA_TRACE] layer=" << layer_id
+              << " stage=" << stage << " shape=" << tensor.sizes()
+              << " dtype=" << tensor.scalar_type()
+              << " device=" << tensor.device();
+  } else {
+    LOG(INFO) << "[DSV4_MUSA_TRACE] layer=" << layer_id
+              << " stage=" << stage;
+  }
+}
+
+}  // namespace
 
 DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
     const ModelContext& context,
@@ -34,6 +66,7 @@ DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
 
   hc_mult_ = args.hc_mult();
   hc_sinkhorn_iters_ = args.hc_sinkhorn_iters();
+  layer_id_ = layer_id;
   hc_eps_ = static_cast<double>(args.hc_eps());
   norm_eps_ = static_cast<double>(args.rms_norm_eps());
 
@@ -42,6 +75,10 @@ DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
       "attn_norm", RMSNorm(hidden_size, args.rms_norm_eps(), options));
   ffn_norm_ = register_module(
       "ffn_norm", RMSNorm(hidden_size, args.rms_norm_eps(), options));
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  moe_mlp_ = register_module(
+      "ffn", DeepseekV4MoE(args, quant_args, parallel_args, options));
+#else
   FusedMoEArgs moe_args;
   moe_args.is_gated = true;
   // DeepseekV4 drives expert routing through its own DeepseekV4Gate and only
@@ -51,6 +88,7 @@ DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
   moe_args.skip_gate_load = true;
   moe_mlp_ = register_module(
       "ffn", FusedMoE(args, moe_args, quant_args, parallel_args, options));
+#endif
   // Register as "gate" to match Python's mlp.gate module path.
   gate_ = register_module("gate", DeepseekV4Gate(context, layer_id));
 
@@ -143,10 +181,13 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   CHECK(attn_metadata.dsa_metadata)
       << "DeepseekV4DecoderLayer requires DSA metadata for DSAttention path.";
 
+  trace_layer_stage(layer_id_, "enter", x);
   auto residual_attn = x;
   auto [attn_input, post_attn, comb_attn] =
       hc_pre(x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_);
+  trace_layer_stage(layer_id_, "after_attn_hc_pre", attn_input);
   attn_input = std::get<0>(attn_norm_->forward(attn_input));
+  trace_layer_stage(layer_id_, "after_attn_norm", attn_input);
 
   auto& dsa = *(attn_metadata.dsa_metadata);
   const auto compress_metadata = std::make_tuple(
@@ -165,13 +206,17 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
                           attn_metadata.is_chunked_prefill,
                           compress_metadata);
   (void)attn_lse;
+  trace_layer_stage(layer_id_, "after_attention", attn_output);
   attn_input = attn_output;
   x = hc_post(attn_input, residual_attn, post_attn, comb_attn);
+  trace_layer_stage(layer_id_, "after_attn_hc_post", x);
 
   auto residual_ffn = x;
   auto [ffn_input, post_ffn, comb_ffn] =
       hc_pre(x, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_);
+  trace_layer_stage(layer_id_, "after_ffn_hc_pre", ffn_input);
   ffn_input = std::get<0>(ffn_norm_->forward(ffn_input));
+  trace_layer_stage(layer_id_, "after_ffn_norm", ffn_input);
 
   auto ffn_input_2d = ffn_input.reshape({-1, ffn_input.size(-1)});
   std::optional<torch::Tensor> gate_input_ids = std::nullopt;
@@ -194,9 +239,12 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
         << "DeepseekV4 hash gate requires input_ids for routing";
   }
   auto [topk_weights, topk_ids] = gate_->forward(ffn_input_2d, gate_input_ids);
+  trace_layer_stage(layer_id_, "after_gate", topk_ids);
   ffn_input = moe_mlp_->forward_with_selected_experts(
       ffn_input, topk_weights, topk_ids, input_params);
+  trace_layer_stage(layer_id_, "after_moe", ffn_input);
   x = hc_post(ffn_input, residual_ffn, post_ffn, comb_ffn);
+  trace_layer_stage(layer_id_, "after_ffn_hc_post", x);
 
   return x;
 }

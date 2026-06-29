@@ -1,5 +1,28 @@
 include(cc_library)
 
+if(XLLM_TORCH_MUSA AND NOT USE_MUSA)
+  cc_library(
+    NAME
+      deepseek_v4_musa_layers
+    HDRS
+      deepseek_v4_attention.h
+      deepseek_v4_gate.h
+      deepseek_v4_moe.h
+    SRCS
+      deepseek_v4_attention.cpp
+      deepseek_v4_gate.cpp
+      deepseek_v4_moe.cpp
+    DEPS
+      :common_layers
+      :kv_cache
+      :state_dict
+      :model
+      :parallel_state
+      torch
+  )
+  return()
+endif()
+
 cc_library(
   NAME
     musa_layers

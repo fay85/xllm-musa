@@ -140,9 +140,108 @@ After the build completes, validate end-to-end inference with the included probe
 START_SERVER=1 STOP_SERVER=1 bash correctness_check.sh
 ```
 
+### DeepSeek-V4-Flash on MUSA
+
+This branch contains a functional MUSA fallback path for `DeepSeek-V4-Flash`.
+The implementation focuses on model bring-up and correctness on Moore Threads
+S5000. It is not yet a production fused-kernel implementation.
+
+Main changes:
+
+- Registers `deepseek_v4` for the MUSA build path.
+- Adds MUSA DeepSeek-V4 attention, gate, and MoE layers:
+  - `xllm/core/layers/musa/deepseek_v4_attention.*`
+  - `xllm/core/layers/musa/deepseek_v4_gate.*`
+  - `xllm/core/layers/musa/deepseek_v4_moe.*`
+- Adds DeepSeek-V4 DSA/KV-cache metadata handling for the MUSA fallback path.
+- Supports `DeepSeek-V4-Flash` packed FP4 experts:
+  - FP4 expert weights stay packed as `int8`.
+  - `F8_E8M0/ue8m0` scale tensors are converted to `float32` at load time.
+  - Selected experts are unpacked and dequantized during MoE execution.
+- Adds MUSA FP8 fallback handling for normal linear weights.
+- Extends `run_xllm_musa.sh` with multi-card launch options, model-type
+  detection, and DeepSeek-V4 runtime defaults.
+
+Current implementation notes:
+
+- DeepSeek-V4 attention uses a torch fallback path with dense attention,
+  compressed-KV fallback, SWA cache writes, and DSA metadata. It does not use a
+  fused MUSA DSA/attention kernel yet.
+- DeepSeek-V4 MoE uses CPU-side expert bucketing, selected-expert FP4 unpack,
+  and normal matmul. It does not use fused dispatch/combine or native FP4 GEMM
+  yet.
+- Schedule overlap is disabled by default for DeepSeek-V4 because the current
+  compressed-attention fallback keeps per-layer compressor history.
+
+Example 4-card launch:
+
+```bash
+cd /data/nfs_shared/jiaming.wang/test/fhxllm/xllm-musa
+
+env XLLM_DSV4_MUSA_COMPRESS_FALLBACK=1 \
+  XLLM_BIN=/data/nfs_shared/jiaming.wang/test/fhxllm/xllm-musa/build/lib.linux-x86_64-cpython-310/xllm/xllm \
+  MODEL_PATH=/data/nfs_shared/jiaming.wang/donwload/DeepSeek-V4-Flash \
+  MODEL_NAME=DeepSeek-V4-Flash \
+  FLASHINFER_OPS_PATH=/workspace/mate_cached_ops \
+  MUSA_VISIBLE_DEVICES=4,5,6,7 \
+  MAX_MEMORY_UTILIZATION=0.85 \
+  MAX_SEQS_PER_BATCH=1 \
+  MAX_CONCURRENT_REQUESTS=1 \
+  bash run_xllm_musa.sh \
+    --dp-size 1 \
+    --ep-size 4 \
+    --cp-size 1 \
+    --port 8030 \
+    --master-node-addr 127.0.0.1:9795
+```
+
+Use `--background` to keep the service running in the background:
+
+```bash
+env XLLM_DSV4_MUSA_COMPRESS_FALLBACK=1 \
+  XLLM_BIN=/data/nfs_shared/jiaming.wang/test/fhxllm/xllm-musa/build/lib.linux-x86_64-cpython-310/xllm/xllm \
+  MODEL_PATH=/data/nfs_shared/jiaming.wang/donwload/DeepSeek-V4-Flash \
+  MODEL_NAME=DeepSeek-V4-Flash \
+  FLASHINFER_OPS_PATH=/workspace/mate_cached_ops \
+  MUSA_VISIBLE_DEVICES=4,5,6,7 \
+  bash run_xllm_musa.sh --background \
+    --dp-size 1 \
+    --ep-size 4 \
+    --cp-size 1 \
+    --port 8030 \
+    --master-node-addr 127.0.0.1:9795
+```
+
+Validation request:
+
+```bash
+curl http://127.0.0.1:8030/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "DeepSeek-V4-Flash",
+    "messages": [
+      {"role": "user", "content": "北京是中国的什么城市？请用一句话回答。"}
+    ],
+    "max_tokens": 32,
+    "temperature": 0
+  }'
+```
+
+Validation status on this branch:
+
+- 8-card `ep_size=8`: short prompt and long-context retrieval checks passed.
+- 4-card `ep_size=4`: service starts successfully, short prompt passed, and a
+  3765-token retrieval prompt returned the expected marker `7429`.
+- These checks validate the current fallback path for basic and several
+  long-context cases; they are not a full performance or exhaustive accuracy
+  certification.
+
 ### Known caveats on MUSA
 
 - **Decode kernel routing**: the Tensor-Core decode path (`use_tensor_core=true`) is force-disabled on MUSA in `xllm/core/layers/cuda/base_attention_impl.cpp` (gated by `XLLM_TORCH_MUSA`). Mate's `paged_run` on the prefill URI throws `tvm::ffi::Error: Back optional access` for single-token decode shapes, so decode is routed through `run` on the dedicated `batch_decode_with_kv_cache_*` URI, matching the working 0526 reference path. Once Mate's paged-decode kernel handles `state.cu_seqlens_k == std::nullopt`, this gate can be removed to regain the Tensor-Core decode speedup.
+- **DeepSeek-V4-Flash performance**: the MUSA path is currently a correctness
+  fallback. Attention, MoE, KV cache, and Hyper-Connection still need fused MUSA
+  kernels for production performance.
 - **`third_party/hccl_transfer`** ships an embedded `.git` but has no `.gitmodules` entry (carried over from upstream `xllm-git-master`). `git submodule update --init` will not fetch it; not required for the MUSA build.
 
 ---

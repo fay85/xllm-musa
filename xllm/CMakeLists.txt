@@ -147,6 +147,9 @@ endif()
 # link brpc
 target_link_libraries(xllm PRIVATE glog::glog brpc leveldb::leveldb protobuf::libprotobuf ${OpenCV_LIBS} ${FFMPEG_LIBRARIES})
 add_dependencies(xllm brpc-static)
+if(TARGET spawn_worker)
+  add_dependencies(xllm spawn_worker)
+endif()
 
 if(USE_NPU)
   set(COMMON_LIBS torch_npu torch_python Python::Python ascendcl atb_customize unified_dlog hccl c_sec nnopbase ms_tools_ext)

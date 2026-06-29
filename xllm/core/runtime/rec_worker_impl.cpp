@@ -21,6 +21,7 @@ limitations under the License.
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 

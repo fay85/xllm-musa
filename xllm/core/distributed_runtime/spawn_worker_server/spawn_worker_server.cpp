@@ -60,6 +60,9 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
                                      int32_t local_rank,
                                      int32_t global_rank,
                                      int32_t world_size,
+                                     int32_t dp_size,
+                                     int32_t ep_size,
+                                     int32_t cp_size,
                                      int32_t device_idx,
                                      int32_t num_decoding_tokens,
                                      int32_t block_size,
@@ -91,6 +94,9 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
   runner_options.block_size(block_size)
       .backend(backend)
       .world_size(world_size)
+      .dp_size(dp_size)
+      .ep_size(ep_size)
+      .cp_size(cp_size)
       .max_tokens_per_batch(max_tokens_per_batch)
       .max_seqs_per_batch(max_seqs_per_batch)
       .num_decoding_tokens(num_decoding_tokens)
@@ -154,10 +160,10 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
 
   ParallelArgs parallel_args(global_rank,
                              world_size,
-                             /* dp_size = */ 1,
-                             /* cp_size = */ 1,
+                             dp_size,
+                             cp_size,
                              /* process_group = */ nullptr,
-                             /* ep_size = */ 1);
+                             ep_size);
   worker_server_ = std::make_unique<WorkerServer>(local_rank,
                                                   master_node_addr,
                                                   done_,

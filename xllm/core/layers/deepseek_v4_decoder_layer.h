@@ -28,9 +28,15 @@ limitations under the License.
 #include "framework/model_context.h"
 #include "framework/state_dict/state_dict.h"
 #include "framework/state_dict/utils.h"
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+#include "musa/deepseek_v4_attention.h"
+#include "musa/deepseek_v4_gate.h"
+#include "musa/deepseek_v4_moe.h"
+#else
 #include "npu_torch/deepseek_sparse_attention.h"
 #include "npu_torch/deepseek_v4_gate.h"
 #include "npu_torch/fused_moe.h"
+#endif
 
 namespace xllm {
 namespace layer {
@@ -65,13 +71,18 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
                         const torch::Tensor& comb);
 
   DSAttention attention_{nullptr};
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  DeepseekV4MoE moe_mlp_{nullptr};
+#else
   FusedMoE moe_mlp_{nullptr};
+#endif
   DeepseekV4Gate gate_{nullptr};
   RMSNorm attn_norm_{nullptr};
   RMSNorm ffn_norm_{nullptr};
 
   int64_t hc_mult_ = 1;
   int64_t hc_sinkhorn_iters_ = 0;
+  int32_t layer_id_ = -1;
   double hc_eps_ = 0.0;
   double norm_eps_ = 1e-6;
 
