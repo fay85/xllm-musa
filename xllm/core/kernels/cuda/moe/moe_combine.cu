@@ -13,19 +13,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Fused MoE combine kernel — reorder + weighted sum in one pass.
-// Replaces: torch::zeros + index_copy_ + view + multiply + sum
+// Fused MoE combine kernel — weighted sum in one pass.
+// Replaces: torch::zeros + view + multiply + sum.
 //
-// Algorithm per token (each block handles one token):
-//   1. For each of its topk experts, read gemm2 at flat_idx directly
-//      (gemm2 is flat-index-ordered after scatter via index_copy_ with dst_src)
-//   2. Multiply by router weight
-//   3. Accumulate into output[token]
+// This follows SGLang's apply_shuffle_mul_sum shape: for each token, reduce
+// the top-k expert rows after multiplying by router weights. xLLM's caller has
+// already scattered expert outputs into token-major flat order, so no extra
+// permutation is needed here.
 //
 // Grid:  num_tokens (N) blocks
-// Block: HIDDEN_DIM / HIDDEN_TILE threads
+// Block: vectorized chunks along hidden dim
 
 #include <c10/cuda/CUDAGuard.h>
+
+#include <algorithm>
 
 #include "device_utils.cuh"
 #include "kernels/cuda/cuda_ops_api.h"
@@ -45,16 +46,43 @@ __global__ void XLLM_KERNEL_ATTR(kCombineBlockSize) moe_combine_kernel(
   int64_t token_id = blockIdx.x;  // 0 .. N-1
   if (token_id >= N) return;
 
-  int32_t tid = threadIdx.x;
-  int32_t stride = kCombineBlockSize;
+  constexpr int32_t kVecSize = 16 / sizeof(scalar_t);
+  const int32_t tid = threadIdx.x;
+  const int32_t stride = blockDim.x;
+  const int64_t vec_cols = H / kVecSize;
 
-  // Accumulate over topk experts for this token
-  for (int64_t h = tid; h < H; h += stride) {
+  for (int64_t vec_idx = tid; vec_idx < vec_cols; vec_idx += stride) {
+    const int64_t h_base = vec_idx * kVecSize;
+    float acc[kVecSize];
+#pragma unroll
+    for (int32_t i = 0; i < kVecSize; ++i) {
+      acc[i] = 0.0f;
+    }
+
+    for (int32_t k = 0; k < topk; ++k) {
+      const int64_t flat_idx = token_id * topk + k;
+      const float w = reduce_weight[flat_idx];
+      const scalar_t* row = gemm2 + flat_idx * H + h_base;
+#pragma unroll
+      for (int32_t i = 0; i < kVecSize; ++i) {
+        acc[i] += w * static_cast<float>(row[i]);
+      }
+    }
+
+    scalar_t* out = output + token_id * H + h_base;
+#pragma unroll
+    for (int32_t i = 0; i < kVecSize; ++i) {
+      out[i] = static_cast<scalar_t>(acc[i]);
+    }
+  }
+
+  const int64_t remainder_start = vec_cols * kVecSize;
+  for (int64_t h = remainder_start + tid; h < H; h += stride) {
     float acc = 0.0f;
     for (int32_t k = 0; k < topk; ++k) {
-      int64_t flat_idx = token_id * topk + k;
-      float w = reduce_weight[flat_idx];
-      acc += w * static_cast<float>(gemm2[flat_idx * H + h]);
+      const int64_t flat_idx = token_id * topk + k;
+      acc += reduce_weight[flat_idx] *
+             static_cast<float>(gemm2[flat_idx * H + h]);
     }
     output[token_id * H + h] = static_cast<scalar_t>(acc);
   }
@@ -72,31 +100,33 @@ torch::Tensor moe_combine_result(
 
   auto output = torch::empty({N, H}, gemm2.options());
   auto rw = reduce_weight.to(gemm2.device(), torch::kFloat32).contiguous();
+  int32_t block_size = static_cast<int32_t>(
+      std::min<int64_t>(kCombineBlockSize, std::max<int64_t>(1, H / 8)));
 
   if (dtype == torch::kFloat16) {
     moe_combine_kernel<c10::Half>
-        <<<N, kCombineBlockSize, 0, stream>>>(gemm2.data_ptr<c10::Half>(),
-                                              rw.data_ptr<float>(),
-                                              output.data_ptr<c10::Half>(),
-                                              N,
-                                              topk,
-                                              H);
+        <<<N, block_size, 0, stream>>>(gemm2.data_ptr<c10::Half>(),
+                                       rw.data_ptr<float>(),
+                                       output.data_ptr<c10::Half>(),
+                                       N,
+                                       topk,
+                                       H);
   } else if (dtype == torch::kBFloat16) {
     moe_combine_kernel<c10::BFloat16>
-        <<<N, kCombineBlockSize, 0, stream>>>(gemm2.data_ptr<c10::BFloat16>(),
-                                              rw.data_ptr<float>(),
-                                              output.data_ptr<c10::BFloat16>(),
-                                              N,
-                                              topk,
-                                              H);
+        <<<N, block_size, 0, stream>>>(gemm2.data_ptr<c10::BFloat16>(),
+                                       rw.data_ptr<float>(),
+                                       output.data_ptr<c10::BFloat16>(),
+                                       N,
+                                       topk,
+                                       H);
   } else {
     moe_combine_kernel<float>
-        <<<N, kCombineBlockSize, 0, stream>>>(gemm2.data_ptr<float>(),
-                                              rw.data_ptr<float>(),
-                                              output.data_ptr<float>(),
-                                              N,
-                                              topk,
-                                              H);
+        <<<N, block_size, 0, stream>>>(gemm2.data_ptr<float>(),
+                                       rw.data_ptr<float>(),
+                                       output.data_ptr<float>(),
+                                       N,
+                                       topk,
+                                       H);
   }
 
   return output;
