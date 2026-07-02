@@ -386,6 +386,15 @@ torch::Tensor quant_matmul(QuantMatmulParams& params) {
 #endif
 }
 
+torch::Tensor fp4_dequantize(Fp4DequantizeParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::fp4_dequantize(
+      params.packed, params.scale, params.output_dtype, params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor quantize(NpuQuantizeParams& params) {
 #if defined(USE_NPU)
   CHECK(params.scale.has_value() && params.scale->defined())

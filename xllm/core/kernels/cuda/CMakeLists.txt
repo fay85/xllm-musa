@@ -113,6 +113,7 @@ set(CUDA_SOURCE_FILES
   block_copy.cu
   cutlass_extensions/common.cpp
   cutlass_w8a8/scaled_mm_entry.cu
+  fp4_dequantize.cu
   fp8_quant.cu
   fp8_scaled_matmul.cpp
   fp8_scaled_quantize.cpp

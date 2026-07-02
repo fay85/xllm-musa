@@ -41,6 +41,12 @@ void act_and_mul(torch::Tensor out,
                  const std::string& act_mode,
                  double swiglu_limit = 0.0);
 
+torch::Tensor fp4_dequantize(
+    const torch::Tensor& packed,
+    const torch::Tensor& scale,
+    torch::ScalarType output_dtype,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
 void reshape_paged_cache(
     torch::Tensor slot_ids,   // [n_tokens]
     torch::Tensor keys,       // [n_tokens, n_kv_heads, head_dim]

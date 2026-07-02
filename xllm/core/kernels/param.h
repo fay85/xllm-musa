@@ -344,6 +344,17 @@ struct QuantMatmulParams {
   std::optional<at::ScalarType> output_dtype;
 };
 
+struct Fp4DequantizeParams {
+  // Packed FP4 tensor stored as int8 bytes. Shape: [out, in / 2].
+  torch::Tensor packed;
+  // Per-32-logical-column scale tensor. Shape: [out, in / 32], dtype fp32.
+  torch::Tensor scale;
+  // Output dtype, typically fp16/bf16/fp32.
+  torch::ScalarType output_dtype = torch::kBFloat16;
+  // Optional preallocated output. Shape: [out, in].
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
 struct NpuQuantizeParams {
   // Input activation tensor.
   torch::Tensor input;

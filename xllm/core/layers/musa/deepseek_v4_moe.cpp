@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "framework/parallel_state/parallel_state.h"
+#include "kernels/ops_api.h"
 
 namespace xllm {
 namespace layer {
@@ -52,17 +53,70 @@ bool dsv4_musa_trace_enabled() {
   return enabled;
 }
 
-torch::Tensor swiglu(const torch::Tensor& gate,
-                     const torch::Tensor& up,
-                     double swiglu_limit) {
-  auto gated = gate;
-  auto up_clamped = up;
-  if (std::isfinite(swiglu_limit) && swiglu_limit > 0.0 &&
-      swiglu_limit < 1000000.0) {
-    gated = torch::clamp_max(gated, swiglu_limit);
-    up_clamped = torch::clamp(up_clamped, -swiglu_limit, swiglu_limit);
-  }
-  return torch::silu(gated) * up_clamped;
+bool dsv4_musa_fused_route_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_ROUTE");
+    return env == nullptr ||
+           (std::string(env) != "0" && std::string(env) != "false" &&
+            std::string(env) != "FALSE");
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_fused_fp4_unpack_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_FP4_UNPACK");
+    return env == nullptr ||
+           (std::string(env) != "0" && std::string(env) != "false" &&
+            std::string(env) != "FALSE");
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_grouped_fp4_gemm_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+int64_t dsv4_musa_grouped_fp4_gemm_max_tokens() {
+  static const int64_t max_tokens = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS");
+    if (env == nullptr || std::string(env).empty()) {
+      return static_cast<int64_t>(1);
+    }
+    char* end = nullptr;
+    const auto value = std::strtoll(env, &end, 10);
+    if (end == env) {
+      return static_cast<int64_t>(1);
+    }
+    return static_cast<int64_t>(value);
+  }();
+  return max_tokens;
+}
+
+torch::Tensor swiglu(const torch::Tensor& gate_up,
+                     double swiglu_limit,
+                     torch::ScalarType output_dtype) {
+  CHECK(gate_up.defined()) << "DeepseekV4 swiglu input is undefined.";
+  CHECK_EQ(gate_up.dim(), 2) << "DeepseekV4 swiglu expects 2D gate_up input.";
+  CHECK_EQ(gate_up.size(1) % 2, 0)
+      << "DeepseekV4 swiglu input hidden dimension must be even.";
+
+  auto input = gate_up.contiguous();
+  auto output = torch::empty({input.size(0), input.size(1) / 2}, input.options());
+  kernel::ActivationParams params;
+  params.input = input;
+  params.output = output;
+  params.act_mode = kernel::kActModeSilu;
+  params.is_gated = true;
+  params.swiglu_limit = swiglu_limit;
+  kernel::active(params);
+  return params.output.to(output_dtype);
 }
 
 bool all_tensors_defined(const std::vector<torch::Tensor>& tensors) {
@@ -88,9 +142,16 @@ bool is_fp4_scale(const torch::Tensor& tensor,
          tensor.size(1) * 32 == logical_in_features;
 }
 
-torch::Tensor unpack_fp4_weight(const torch::Tensor& packed,
-                                const torch::Tensor& scale,
-                                torch::ScalarType dtype) {
+torch::Tensor byte_view_if_one_byte_dtype(const torch::Tensor& tensor) {
+  if (!tensor.defined() || tensor.element_size() != 1) {
+    return torch::Tensor();
+  }
+  return tensor.contiguous().view(torch::kUInt8).contiguous();
+}
+
+torch::Tensor unpack_fp4_weight_torch(const torch::Tensor& packed,
+                                      const torch::Tensor& scale,
+                                      torch::ScalarType dtype) {
   CHECK(is_packed_fp4_weight(packed, packed.size(0), packed.size(1) * 2))
       << "DeepseekV4 FP4 expert weight expects packed int8 [out, in/2].";
   CHECK(is_fp4_scale(scale, packed.size(0), packed.size(1) * 2))
@@ -131,6 +192,24 @@ torch::Tensor unpack_fp4_weight(const torch::Tensor& packed,
   auto expanded_scale =
       scale.to(torch::kFloat32).unsqueeze(-1).repeat({1, 1, 32}).flatten(1);
   return (values * expanded_scale).to(dtype).contiguous();
+}
+
+torch::Tensor unpack_fp4_weight(const torch::Tensor& packed,
+                                const torch::Tensor& scale,
+                                torch::ScalarType dtype) {
+  CHECK(is_packed_fp4_weight(packed, packed.size(0), packed.size(1) * 2))
+      << "DeepseekV4 FP4 expert weight expects packed int8 [out, in/2].";
+  CHECK(is_fp4_scale(scale, packed.size(0), packed.size(1) * 2))
+      << "DeepseekV4 FP4 expert scale expects [out, in/32].";
+  if (!dsv4_musa_fused_fp4_unpack_enabled() || packed.device().is_cpu()) {
+    return unpack_fp4_weight_torch(packed, scale, dtype);
+  }
+
+  kernel::Fp4DequantizeParams params;
+  params.packed = packed;
+  params.scale = scale.to(torch::kFloat32);
+  params.output_dtype = dtype;
+  return kernel::fp4_dequantize(params).contiguous();
 }
 
 }  // namespace
@@ -397,44 +476,26 @@ torch::Tensor DeepseekV4MoEImpl::apply_expert(const torch::Tensor& input,
               << local_expert_id << " tokens=" << input.size(0)
               << " fp4=" << fp4_experts_loaded();
   }
-  torch::Tensor w1;
-  torch::Tensor w3;
+  torch::Tensor w13;
   torch::Tensor w2;
   if (fp4_experts_loaded()) {
     auto w13_packed = w13_packed_.select(/*dim=*/0, local_expert_id);
     auto w13_scale = w13_scale_.select(/*dim=*/0, local_expert_id);
-    w1 = unpack_fp4_weight(
-        w13_packed.slice(/*dim=*/0, /*start=*/0, /*end=*/local_intermediate_size_),
-        w13_scale.slice(/*dim=*/0, /*start=*/0, /*end=*/local_intermediate_size_),
-        input.scalar_type());
-    w3 = unpack_fp4_weight(
-        w13_packed.slice(/*dim=*/0,
-                         /*start=*/local_intermediate_size_,
-                         /*end=*/local_intermediate_size_ * 2),
-        w13_scale.slice(/*dim=*/0,
-                        /*start=*/local_intermediate_size_,
-                        /*end=*/local_intermediate_size_ * 2),
-        input.scalar_type());
+    w13 = unpack_fp4_weight(w13_packed, w13_scale, input.scalar_type());
     w2 = unpack_fp4_weight(
         w2_packed_.select(/*dim=*/0, local_expert_id),
         w2_scale_.select(/*dim=*/0, local_expert_id),
         input.scalar_type());
   } else {
-    auto w13 = w13_.select(/*dim=*/0, local_expert_id);
-    w1 =
-        w13.slice(/*dim=*/0, /*start=*/0, /*end=*/local_intermediate_size_);
-    w3 = w13.slice(/*dim=*/0,
-                   /*start=*/local_intermediate_size_,
-                   /*end=*/local_intermediate_size_ * 2);
+    w13 = w13_.select(/*dim=*/0, local_expert_id);
     w2 = w2_.select(/*dim=*/0, local_expert_id);
   }
   if (dsv4_musa_trace_enabled()) {
     LOG(INFO) << "[DSV4_MUSA_TRACE] moe_apply_expert_weights_ready "
               << "local_expert=" << local_expert_id;
   }
-  auto gate = torch::matmul(input, w1.transpose(0, 1)).to(torch::kFloat32);
-  auto up = torch::matmul(input, w3.transpose(0, 1)).to(torch::kFloat32);
-  auto activated = swiglu(gate, up, swiglu_limit_).to(input.scalar_type());
+  auto gate_up = torch::matmul(input, w13.transpose(0, 1)).to(torch::kFloat32);
+  auto activated = swiglu(gate_up, swiglu_limit_, input.scalar_type());
   auto output = torch::matmul(activated, w2.transpose(0, 1));
   if (dsv4_musa_trace_enabled()) {
     LOG(INFO) << "[DSV4_MUSA_TRACE] moe_apply_expert_end local_expert="

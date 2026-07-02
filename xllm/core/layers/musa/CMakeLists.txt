@@ -18,6 +18,7 @@ if(XLLM_TORCH_MUSA AND NOT USE_MUSA)
       :state_dict
       :model
       :parallel_state
+      :kernels
       torch
   )
   return()

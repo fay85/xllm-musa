@@ -51,6 +51,8 @@ torch::Tensor matmul(MatmulParams& params);
 
 torch::Tensor quant_matmul(QuantMatmulParams& params);
 
+torch::Tensor fp4_dequantize(Fp4DequantizeParams& params);
+
 torch::Tensor quantize(NpuQuantizeParams& params);
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> dynamic_quant(
