@@ -356,6 +356,23 @@ struct Fp4DequantizeParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct MoeFp4PreformatParams {
+  // Raw xLLM packed FP4 gate/up weights. Shape:
+  // [num_local_experts, local_intermediate_size * 2, hidden_size / 2].
+  torch::Tensor w13_packed;
+  // Raw one-byte E8M0/FP8 gate/up scales. Shape:
+  // [num_local_experts, local_intermediate_size * 2, hidden_size / 32].
+  torch::Tensor w13_scale_fp8;
+  // Raw xLLM packed FP4 down weights. Shape:
+  // [num_local_experts, hidden_size, local_intermediate_size / 2].
+  torch::Tensor w2_packed;
+  // Raw one-byte E8M0/FP8 down scales. Shape:
+  // [num_local_experts, hidden_size, local_intermediate_size / 32].
+  torch::Tensor w2_scale_fp8;
+  // FlashInfer TRTLLM uses epilogue tile M=128 for the MXFP4 MoE path.
+  int64_t epilogue_tile_m = 128;
+};
+
 struct MoeFp4GroupedGemmParams {
   // Token activations. Shape: [num_tokens, hidden_size].
   torch::Tensor input;

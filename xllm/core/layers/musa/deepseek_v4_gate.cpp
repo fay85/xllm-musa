@@ -19,6 +19,11 @@ limitations under the License.
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "kernels/ops_api.h"
 
 namespace xllm {
 namespace layer {
@@ -28,6 +33,16 @@ torch::Tensor renormalize_topk_weights(const torch::Tensor& topk_weights) {
   auto denom = topk_weights.sum(-1, true);
   denom = torch::clamp_min(denom, 1e-20);
   return topk_weights / denom;
+}
+
+bool dsv4_musa_fused_topk_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_TOPK");
+    return env == nullptr ||
+           (std::string(env) != "0" && std::string(env) != "false" &&
+            std::string(env) != "FALSE");
+  }();
+  return enabled;
 }
 
 }  // namespace
@@ -100,7 +115,96 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4GateImpl::forward(
     gate_input = gate_input.to(torch::kFloat32);
   }
   auto logits = torch::matmul(gate_input, weight_.transpose(0, 1));
+  if (dsv4_musa_fused_topk_enabled()) {
+    auto [topk_weights, topk_idx] = select_experts_fused_hash(logits, input_ids);
+    if (topk_weights.defined() && topk_idx.defined()) {
+      return std::make_tuple(topk_weights, topk_idx);
+    }
+    std::tie(topk_weights, topk_idx) = select_experts_fused_topk(logits);
+    if (topk_weights.defined() && topk_idx.defined()) {
+      return std::make_tuple(topk_weights, topk_idx);
+    }
+  }
   return select_experts_native(logits, input_ids);
+}
+
+std::tuple<torch::Tensor, torch::Tensor>
+DeepseekV4GateImpl::select_experts_fused_hash(
+    const torch::Tensor& router_logits,
+    const std::optional<torch::Tensor>& input_ids) const {
+  if (!hash_layer_ || !input_ids.has_value() || !input_ids.value().defined() ||
+      !tid2eid_.defined()) {
+    return std::make_tuple(torch::Tensor(), torch::Tensor());
+  }
+  if (score_func_to_norm_type(score_func_) != 2) {
+    return std::make_tuple(torch::Tensor(), torch::Tensor());
+  }
+
+  auto logits_2d = router_logits.reshape({-1, router_logits.size(-1)});
+  if (input_ids.value().numel() != logits_2d.size(0)) {
+    return std::make_tuple(torch::Tensor(), torch::Tensor());
+  }
+
+  kernel::MoeGatingTopKHashParams params;
+  params.x = logits_2d.contiguous();
+  params.k = topk_;
+  params.bias = c10::nullopt;
+  params.input_ids = input_ids.value().reshape({-1}).contiguous();
+  params.tid2eid = tid2eid_;
+  params.k_group = 1;
+  params.group_count = 1;
+  params.group_select_mode = 1;
+  params.norm_type = 2;
+  params.renorm = 1;
+  params.out_flag = false;
+  params.routed_scaling_factor = route_scale_;
+  params.eps = 1e-20;
+
+  auto [topk_weights, topk_idx, score_out] =
+      kernel::moe_gating_top_k_hash(params);
+  (void)score_out;
+
+  std::vector<int64_t> output_shape;
+  output_shape.reserve(static_cast<size_t>(router_logits.dim()));
+  for (int64_t i = 0; i + 1 < router_logits.dim(); ++i) {
+    output_shape.push_back(router_logits.size(i));
+  }
+  output_shape.push_back(topk_);
+  return std::make_tuple(topk_weights.reshape(output_shape),
+                         topk_idx.reshape(output_shape).to(torch::kInt32));
+}
+
+std::tuple<torch::Tensor, torch::Tensor>
+DeepseekV4GateImpl::select_experts_fused_topk(
+    const torch::Tensor& router_logits) const {
+  if (hash_layer_) {
+    return std::make_tuple(torch::Tensor(), torch::Tensor());
+  }
+
+  // The xLLM CUDA/MUSA top-k kernel matches SGLang's sigmoid router path:
+  // select on sigmoid(logits) + correction_bias, output the unbiased selected
+  // weights, renormalize, then apply routed_scaling_factor. Keep softmax and
+  // sqrtsoftplus on the native path because their bias semantics differ across
+  // implementations.
+  if (score_func_to_norm_type(score_func_) != 1) {
+    return std::make_tuple(torch::Tensor(), torch::Tensor());
+  }
+
+  CHECK(bias_.defined())
+      << "DeepseekV4Gate fused topk requires correction bias for non-hash layer";
+  kernel::MoeFusedTopkParams params;
+  params.input = router_logits.contiguous();
+  params.topk = topk_;
+  params.num_expert_group = 1;
+  params.topk_group = 1;
+  params.normalize = true;
+  params.normed_by = "topk_logit";
+  params.scoring_func = "sigmoid";
+  params.route_scale = route_scale_;
+  params.e_score_correction_bias =
+      bias_.to(torch::kFloat32).contiguous();
+
+  return kernel::moe_active_topk(params);
 }
 
 std::tuple<torch::Tensor, torch::Tensor>

@@ -54,6 +54,7 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
                              int64_t local_expert_id) const;
   void ensure_dense_expert_storage();
   void ensure_packed_fp4_expert_storage();
+  void maybe_preformat_flashinfer_fp4_experts();
   bool try_load_packed_fp4_experts(const StateDict& state_dict,
                                    const std::vector<std::string>& w13_prefixes,
                                    const std::string& w2_prefix,
@@ -88,6 +89,11 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   torch::Tensor w2_packed_;
   torch::Tensor w2_scale_;
   torch::Tensor w2_scale_fp8_;
+  torch::Tensor w13_flashinfer_packed_;
+  torch::Tensor w13_flashinfer_scale_fp8_;
+  torch::Tensor w2_flashinfer_packed_;
+  torch::Tensor w2_flashinfer_scale_fp8_;
+  bool flashinfer_fp4_preformatted_ = false;
   bool w13_packed_is_loaded_ = false;
   bool w2_packed_is_loaded_ = false;
   std::vector<torch::Tensor> w1_packed_list_;

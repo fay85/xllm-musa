@@ -114,6 +114,7 @@ set(CUDA_SOURCE_FILES
   cutlass_extensions/common.cpp
   cutlass_w8a8/scaled_mm_entry.cu
   fp4_dequantize.cu
+  moe_fp4_preformat.cu
   moe_fp4_grouped_gemm.cu
   moe_fp8_blockwise_grouped_gemm.cpp
   fp8_quant.cu
@@ -141,6 +142,7 @@ set(CUDA_SOURCE_FILES
   moe/moe_compute_index.cu
   moe/moe_combine.cu
   moe/moe_fused_topk.cu
+  moe/moe_gating_top_k_hash.cu
   moe/fused_moe.cpp
   kernel_musa_compat.cpp
 )

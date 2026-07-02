@@ -47,6 +47,13 @@ torch::Tensor fp4_dequantize(
     torch::ScalarType output_dtype,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+moe_fp4_preformat(const torch::Tensor& w13_packed,
+                  const torch::Tensor& w13_scale_fp8,
+                  const torch::Tensor& w2_packed,
+                  const torch::Tensor& w2_scale_fp8,
+                  int64_t epilogue_tile_m);
+
 torch::Tensor moe_fp4_grouped_gemm(
     const torch::Tensor& input,
     const torch::Tensor& topk_weights,
@@ -298,6 +305,21 @@ std::tuple<torch::Tensor, torch::Tensor> moe_fused_topk(
     bool renormalize,
     const std::optional<torch::Tensor>& correction_bias,
     const std::string& scoring_func);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
+    const torch::Tensor& x,
+    int64_t k,
+    const c10::optional<torch::Tensor>& bias,
+    const c10::optional<torch::Tensor>& input_ids,
+    const c10::optional<torch::Tensor>& tid2eid,
+    int64_t k_group,
+    int64_t group_count,
+    double routed_scaling_factor,
+    double eps,
+    int64_t group_select_mode,
+    int64_t renorm,
+    int64_t norm_type,
+    bool out_flag);
 
 torch::Tensor random_sample(const torch::Tensor& probs);
 

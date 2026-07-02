@@ -48,6 +48,11 @@ class DeepseekV4GateImpl : public torch::nn::Module {
   std::tuple<torch::Tensor, torch::Tensor> select_experts_native(
       const torch::Tensor& router_logits,
       const std::optional<torch::Tensor>& input_ids) const;
+  std::tuple<torch::Tensor, torch::Tensor> select_experts_fused_hash(
+      const torch::Tensor& router_logits,
+      const std::optional<torch::Tensor>& input_ids) const;
+  std::tuple<torch::Tensor, torch::Tensor> select_experts_fused_topk(
+      const torch::Tensor& router_logits) const;
 
   int64_t score_func_to_norm_type(const std::string& score_func) const;
 

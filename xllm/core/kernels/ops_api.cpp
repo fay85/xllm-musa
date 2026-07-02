@@ -395,6 +395,19 @@ torch::Tensor fp4_dequantize(Fp4DequantizeParams& params) {
 #endif
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+moe_fp4_preformat(MoeFp4PreformatParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::moe_fp4_preformat(params.w13_packed,
+                                 params.w13_scale_fp8,
+                                 params.w2_packed,
+                                 params.w2_scale_fp8,
+                                 params.epilogue_tile_m);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor moe_fp4_grouped_gemm(MoeFp4GroupedGemmParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   return cuda::moe_fp4_grouped_gemm(params.input,
@@ -1533,6 +1546,20 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
                                     params.renorm,
                                     params.norm_type,
                                     params.out_flag);
+#elif defined(USE_CUDA) || defined(USE_MUSA)
+  return cuda::moe_gating_top_k_hash(params.x,
+                                     params.k,
+                                     params.bias,
+                                     params.input_ids,
+                                     params.tid2eid,
+                                     params.k_group,
+                                     params.group_count,
+                                     params.routed_scaling_factor,
+                                     params.eps,
+                                     params.group_select_mode,
+                                     params.renorm,
+                                     params.norm_type,
+                                     params.out_flag);
 #else
   NOT_IMPLEMENTED();
 #endif

@@ -712,6 +712,9 @@ torch::Tensor moe_fp4_grouped_gemm(
     }
     return flashinfer_output;
   }
+  if (flashinfer_weights_preformatted && use_flashinfer_grouped_fp4_backend()) {
+    return torch::Tensor();
+  }
 
   auto activated = torch::empty({num_tokens * topk, local_intermediate_size},
                                 input.options().dtype(torch::kFloat32));

@@ -53,6 +53,9 @@ torch::Tensor quant_matmul(QuantMatmulParams& params);
 
 torch::Tensor fp4_dequantize(Fp4DequantizeParams& params);
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+moe_fp4_preformat(MoeFp4PreformatParams& params);
+
 torch::Tensor moe_fp4_grouped_gemm(MoeFp4GroupedGemmParams& params);
 
 torch::Tensor moe_fp8_blockwise_grouped_gemm(

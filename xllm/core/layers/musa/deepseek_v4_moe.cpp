@@ -82,6 +82,32 @@ bool dsv4_musa_grouped_fp4_gemm_enabled() {
   return enabled;
 }
 
+std::string dsv4_musa_grouped_fp4_gemm_backend() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND");
+  if (env == nullptr) {
+    return "internal";
+  }
+  std::string backend(env);
+  std::transform(backend.begin(), backend.end(), backend.begin(), ::tolower);
+  return backend;
+}
+
+bool dsv4_musa_grouped_fp4_gemm_external_backend_enabled() {
+  const std::string backend = dsv4_musa_grouped_fp4_gemm_backend();
+  return backend == "flashinfer" || backend == "trtllm" ||
+         backend == "mutlass";
+}
+
+bool dsv4_musa_flashinfer_fp4_preformat_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FLASHINFER_PREFORMAT");
+    return env == nullptr ||
+           (std::string(env) != "0" && std::string(env) != "false" &&
+            std::string(env) != "FALSE");
+  }();
+  return enabled;
+}
+
 int64_t dsv4_musa_grouped_fp4_gemm_max_tokens() {
   static const int64_t max_tokens = []() {
     const char* env =
@@ -353,6 +379,36 @@ void DeepseekV4MoEImpl::ensure_packed_fp4_expert_storage() {
   }
 }
 
+void DeepseekV4MoEImpl::maybe_preformat_flashinfer_fp4_experts() {
+  if (flashinfer_fp4_preformatted_ ||
+      !dsv4_musa_grouped_fp4_gemm_enabled() ||
+      !dsv4_musa_grouped_fp4_gemm_external_backend_enabled() ||
+      !dsv4_musa_flashinfer_fp4_preformat_enabled() ||
+      !fp4_experts_loaded() || !w13_scale_fp8_.defined() ||
+      !w2_scale_fp8_.defined()) {
+    return;
+  }
+  if (w13_packed_.device().is_cpu()) {
+    return;
+  }
+
+  kernel::MoeFp4PreformatParams params;
+  params.w13_packed = w13_packed_;
+  params.w13_scale_fp8 = w13_scale_fp8_;
+  params.w2_packed = w2_packed_;
+  params.w2_scale_fp8 = w2_scale_fp8_;
+  params.epilogue_tile_m = 128;
+  auto preformatted = kernel::moe_fp4_preformat(params);
+  w13_flashinfer_packed_ = std::get<0>(preformatted);
+  w13_flashinfer_scale_fp8_ = std::get<1>(preformatted);
+  w2_flashinfer_packed_ = std::get<2>(preformatted);
+  w2_flashinfer_scale_fp8_ = std::get<3>(preformatted);
+  flashinfer_fp4_preformatted_ = true;
+  if (dsv4_musa_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_TRACE] moe_fp4_flashinfer_preformat_ready";
+  }
+}
+
 bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
     const StateDict& state_dict,
     const std::vector<std::string>& w13_prefixes,
@@ -570,17 +626,29 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
         LOG(INFO) << "[DSV4_MUSA_TRACE] moe_grouped_fp4_gemm_begin tokens="
                   << input_2d.size(0) << " topk=" << topk_;
       }
+      maybe_preformat_flashinfer_fp4_experts();
+      const bool use_flashinfer_preformatted =
+          flashinfer_fp4_preformatted_ &&
+          dsv4_musa_grouped_fp4_gemm_external_backend_enabled();
       kernel::MoeFp4GroupedGemmParams grouped_params;
       grouped_params.input = input_2d.contiguous();
       grouped_params.topk_weights = weights_2d.to(torch::kFloat32).contiguous();
       grouped_params.global_expert_ids = ids_2d.to(torch::kInt32).contiguous();
       grouped_params.local_expert_ids = local_ids;
-      grouped_params.w13_packed = w13_packed_;
+      grouped_params.w13_packed = use_flashinfer_preformatted
+                                       ? w13_flashinfer_packed_
+                                       : w13_packed_;
       grouped_params.w13_scale = w13_scale_;
-      grouped_params.w13_scale_fp8 = w13_scale_fp8_;
-      grouped_params.w2_packed = w2_packed_;
+      grouped_params.w13_scale_fp8 = use_flashinfer_preformatted
+                                          ? w13_flashinfer_scale_fp8_
+                                          : w13_scale_fp8_;
+      grouped_params.w2_packed = use_flashinfer_preformatted
+                                      ? w2_flashinfer_packed_
+                                      : w2_packed_;
       grouped_params.w2_scale = w2_scale_;
-      grouped_params.w2_scale_fp8 = w2_scale_fp8_;
+      grouped_params.w2_scale_fp8 = use_flashinfer_preformatted
+                                         ? w2_flashinfer_scale_fp8_
+                                         : w2_scale_fp8_;
       grouped_params.swiglu_limit = swiglu_limit_;
       grouped_params.num_total_experts = num_total_experts_;
       grouped_params.local_expert_offset = start_expert_id_;
@@ -588,6 +656,8 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       grouped_params.flashinfer_tile_tokens_dim = 8;
       grouped_params.flashinfer_routing_method_type = 4;
       grouped_params.flashinfer_tune_max_num_tokens = 8192;
+      grouped_params.flashinfer_weights_preformatted =
+          use_flashinfer_preformatted;
       output = kernel::moe_fp4_grouped_gemm(grouped_params);
       if (dsv4_musa_trace_enabled()) {
         LOG(INFO) << "[DSV4_MUSA_TRACE] moe_grouped_fp4_gemm_end";
