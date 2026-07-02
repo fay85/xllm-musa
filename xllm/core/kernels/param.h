@@ -110,6 +110,9 @@ struct ActivationParams {
   // Whether to use gated activation. If true, input's last dimension
   // (in_channel) must be even, and output's inner_size will be in_channel/2.
   bool is_gated;
+  // Optional DeepSeek-V4 SwiGLU clamp limit. A positive finite value clamps the
+  // gate branch to <= limit and the up branch to [-limit, limit] before SiLU.
+  double swiglu_limit = 0.0;
   // Starting expert ID for MoE activation. Used when processing multiple
   // experts.
   int64_t start_expert_id = 0;

@@ -15,6 +15,7 @@ limitations under the License.
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/cuda.h>
 
+#include <cmath>
 #include <cstdint>
 
 #include "cuda_ops_api.h"
@@ -26,12 +27,22 @@ limitations under the License.
 namespace {
 
 using ::xllm::kernel::cuda::xllm_ldg;
+using ::xllm::kernel::cuda::convert_to_float;
 
 template <typename scalar_t,
           scalar_t (*ACT_FN)(const scalar_t&),
           bool act_first>
 __device__ __forceinline__ scalar_t compute(const scalar_t& x,
-                                            const scalar_t& y) {
+                                            const scalar_t& y,
+                                            float swiglu_limit) {
+  if (swiglu_limit > 0.0f && act_first) {
+    float gate = convert_to_float(x);
+    float up = convert_to_float(y);
+    gate = fminf(gate, swiglu_limit);
+    up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+    const float activated = gate / (1.0f + expf(-gate));
+    return static_cast<scalar_t>(activated * up);
+  }
   return act_first ? ACT_FN(x) * y : x * ACT_FN(y);
 }
 
@@ -48,7 +59,8 @@ template <typename scalar_t,
 __global__ void XLLM_KERNEL_ATTR(1024)
     act_and_mul_kernel(scalar_t* __restrict__ out,          // [..., d]
                        const scalar_t* __restrict__ input,  // [..., 2, d]
-                       const int d) {
+                       const int d,
+                       const float swiglu_limit) {
   constexpr int kVecSize = 16 / sizeof(scalar_t);
   const int64_t token_idx = blockIdx.x;
   const scalar_t* x_ptr = input + token_idx * 2 * d;
@@ -75,21 +87,24 @@ __global__ void XLLM_KERNEL_ATTR(1024)
       auto* rp = reinterpret_cast<scalar_t*>(&r);
 #pragma unroll
       for (int j = 0; j < kVecSize; j++) {
-        rp[j] = compute<scalar_t, ACT_FN, act_first>(xp[j], yp[j]);
+        rp[j] =
+            compute<scalar_t, ACT_FN, act_first>(xp[j], yp[j], swiglu_limit);
       }
       out_vec[i] = r;
     }
     // Scalar cleanup for remaining elements
     for (int i = vec_end + threadIdx.x; i < d; i += blockDim.x) {
       out_ptr[i] = compute<scalar_t, ACT_FN, act_first>(xllm_ldg(&x_ptr[i]),
-                                                        xllm_ldg(&y_ptr[i]));
+                                                        xllm_ldg(&y_ptr[i]),
+                                                        swiglu_limit);
     }
   } else {
     // Scalar fallback for unaligned data or small d
     for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
       const scalar_t x = xllm_ldg(&x_ptr[idx]);
       const scalar_t y = xllm_ldg(&y_ptr[idx]);
-      out_ptr[idx] = compute<scalar_t, ACT_FN, act_first>(x, y);
+      out_ptr[idx] =
+          compute<scalar_t, ACT_FN, act_first>(x, y, swiglu_limit);
     }
   }
 }
@@ -124,7 +139,7 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
   return static_cast<T>(0.5f * f * (1.0f + ::tanhf(inner)));
 }
 
-#define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST)                   \
+#define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST, SWIGLU_LIMIT)     \
   int d = input.size(-1) / 2;                                              \
   int64_t num_tokens = input.numel() / input.size(-1);                     \
   dim3 grid(num_tokens);                                                   \
@@ -132,30 +147,35 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
   if (num_tokens == 0) {                                                   \
     return;                                                                \
   }                                                                        \
+  const float swiglu_limit_f = static_cast<float>(SWIGLU_LIMIT);           \
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));        \
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();            \
   DISPATCH_FLOATING_TYPES(input.scalar_type(), "act_and_mul_kernel", [&] { \
     act_and_mul_kernel<scalar_t, KERNEL<scalar_t>, ACT_FIRST>              \
         <<<grid, block, 0, stream>>>(                                      \
-            out.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), d);      \
+            out.data_ptr<scalar_t>(),                                      \
+            input.data_ptr<scalar_t>(),                                    \
+            d,                                                             \
+            swiglu_limit_f);                                               \
   });
 
 void silu_and_mul(torch::Tensor out,    // [..., d]
-                  torch::Tensor input)  // [..., 2 * d]
+                  torch::Tensor input,  // [..., 2 * d]
+                  double swiglu_limit)
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(silu_kernel, true);
+  LAUNCH_ACTIVATION_GATE_KERNEL(silu_kernel, true, swiglu_limit);
 }
 
 void gelu_and_mul(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(gelu_kernel, true);
+  LAUNCH_ACTIVATION_GATE_KERNEL(gelu_kernel, true, 0.0);
 }
 
 void gelu_tanh_and_mul(torch::Tensor& out,    // [..., d]
                        torch::Tensor& input)  // [..., 2 * d]
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(gelu_tanh_kernel, true);
+  LAUNCH_ACTIVATION_GATE_KERNEL(gelu_tanh_kernel, true, 0.0);
 }
 }  // namespace
 
@@ -163,7 +183,8 @@ namespace xllm::kernel::cuda {
 
 void act_and_mul(torch::Tensor out,
                  torch::Tensor input,
-                 const std::string& act_mode) {
+                 const std::string& act_mode,
+                 double swiglu_limit) {
   if (act_mode != "silu" && act_mode != "gelu" && act_mode != "gelu_tanh" &&
       act_mode != "gelu_pytorch_tanh") {
     LOG(FATAL) << "Unsupported act mode: " << act_mode
@@ -176,7 +197,10 @@ void act_and_mul(torch::Tensor out,
   //     out, input, support_pdl());
 
   if (act_mode == "silu") {
-    silu_and_mul(out, input);
+    if (!std::isfinite(swiglu_limit) || swiglu_limit >= 1000000.0) {
+      swiglu_limit = 0.0;
+    }
+    silu_and_mul(out, input, swiglu_limit);
   } else if (act_mode == "gelu") {
     gelu_and_mul(out, input);
   } else if (act_mode == "gelu_tanh" || act_mode == "gelu_pytorch_tanh") {

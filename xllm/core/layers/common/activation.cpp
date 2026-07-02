@@ -60,17 +60,23 @@ ActivationImpl::ActivationImpl(const std::string& act_mode,
     : act_mode_(act_mode), is_gated_(is_gated), swiglu_limit_(swiglu_limit) {}
 
 void ActivationImpl::forward(torch::Tensor& input, torch::Tensor& output) {
-  if (is_gated_ && (act_mode_ == "silu" || act_mode_ == "swiglu") &&
-      has_effective_swiglu_limit(swiglu_limit_)) {
+  const bool use_clamped_swiglu =
+      is_gated_ && (act_mode_ == "silu" || act_mode_ == "swiglu") &&
+      has_effective_swiglu_limit(swiglu_limit_);
+#if !(defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU))
+  if (use_clamped_swiglu) {
     output = swiglu_with_clamp(input, swiglu_limit_);
     return;
   }
+#endif
 
   xllm::kernel::ActivationParams activation_params;
   activation_params.input = input;
   activation_params.output = output;
-  activation_params.act_mode = act_mode_;
+  activation_params.act_mode =
+      use_clamped_swiglu && act_mode_ == "swiglu" ? "silu" : act_mode_;
   activation_params.is_gated = is_gated_;
+  activation_params.swiglu_limit = use_clamped_swiglu ? swiglu_limit_ : 0.0;
   xllm::kernel::active(activation_params);
   // Unified assignment: NPU returns new tensor, others modify in-place (no-op
   // assignment)

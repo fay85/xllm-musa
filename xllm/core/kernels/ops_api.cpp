@@ -154,7 +154,8 @@ void active(ActivationParams& params) {
 #elif defined(USE_NPU)
   params.output = npu::active(params.input, params.act_mode);
 #elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
-  cuda::act_and_mul(params.output, params.input, params.act_mode);
+  cuda::act_and_mul(
+      params.output, params.input, params.act_mode, params.swiglu_limit);
 #elif defined(USE_ILU)
   ilu::act_and_mul(params.output, params.input, params.act_mode);
 #else

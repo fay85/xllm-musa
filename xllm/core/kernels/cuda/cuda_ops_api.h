@@ -38,7 +38,8 @@ void rotary_embedding(torch::Tensor& positions,
 // act_mode only support silu, gelu, gelu_tanh
 void act_and_mul(torch::Tensor out,
                  torch::Tensor input,
-                 const std::string& act_mode);
+                 const std::string& act_mode,
+                 double swiglu_limit = 0.0);
 
 void reshape_paged_cache(
     torch::Tensor slot_ids,   // [n_tokens]
