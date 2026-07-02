@@ -434,6 +434,20 @@ torch::Tensor moe_fp4_grouped_gemm(MoeFp4GroupedGemmParams& params) {
 #endif
 }
 
+torch::Tensor deepseek_v4_dense_attention_decode(
+    DeepseekV4DenseAttentionDecodeParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_dense_attention_decode(params.q,
+                                                  params.kv,
+                                                  params.compressed_kv,
+                                                  params.attn_sink,
+                                                  params.softmax_scale,
+                                                  params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
     MoeFp8BlockwiseGroupedGemmParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)

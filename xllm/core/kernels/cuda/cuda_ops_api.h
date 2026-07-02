@@ -75,6 +75,14 @@ torch::Tensor moe_fp4_grouped_gemm(
     bool flashinfer_weights_preformatted,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
+torch::Tensor deepseek_v4_dense_attention_decode(
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
     const torch::Tensor& input,
     const torch::Tensor& input_scale,

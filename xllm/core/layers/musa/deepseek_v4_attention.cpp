@@ -74,6 +74,18 @@ bool dsv4_musa_cache_trace_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_fused_dense_decode_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_DENSE_DECODE");
+    if (env == nullptr || std::string(env).empty()) {
+      return true;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
 int64_t dsv4_musa_prefill_full_kv_threshold() {
   static const int64_t threshold = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_PREFILL_FULL_KV_THRESHOLD");
@@ -610,6 +622,25 @@ torch::Tensor DSAttentionImpl::dense_attention(
         {-1, compressed_kv.size(compressed_kv.dim() - 1)});
   }
 
+  const bool has_compressed_indices =
+      compressed_indices.defined() && compressed_indices.numel() > 0;
+  if (dsv4_musa_fused_dense_decode_enabled() && q.size(0) == 1 && !causal &&
+      !has_compressed_indices && q.dim() == 3 && kv_2d.dim() == 2 &&
+      kv_2d.size(1) == q.size(2) &&
+      (!has_compressed || (cmp_2d.dim() == 2 && cmp_2d.size(1) == q.size(2)))) {
+    ::xllm::kernel::DeepseekV4DenseAttentionDecodeParams params;
+    params.q = q.contiguous();
+    params.kv = kv_2d.contiguous();
+    params.compressed_kv =
+        has_compressed ? cmp_2d.to(q.dtype()).contiguous() : torch::Tensor();
+    params.attn_sink =
+        attn_sink_.defined()
+            ? attn_sink_.to(q.device()).to(torch::kFloat32).contiguous()
+            : torch::Tensor();
+    params.softmax_scale = softmax_scale_;
+    return ::xllm::kernel::deepseek_v4_dense_attention_decode(params);
+  }
+
   auto q_h = q.permute({1, 0, 2}).contiguous().to(torch::kFloat32);
   auto kv_fp32 = kv_2d.to(torch::kFloat32);
   auto ori_scores =
@@ -665,8 +696,7 @@ torch::Tensor DSAttentionImpl::dense_attention(
           valid_cmp.logical_not().unsqueeze(0),
           -std::numeric_limits<float>::infinity());
     }
-    if (compressed_indices.defined() && compressed_indices.numel() > 0 &&
-        compressed_indices.dim() == 2 &&
+    if (has_compressed_indices && compressed_indices.dim() == 2 &&
         compressed_indices.size(0) == q.size(0)) {
       auto indices =
           compressed_indices.to(torch::kLong).to(q.device()).contiguous();

@@ -58,6 +58,9 @@ moe_fp4_preformat(MoeFp4PreformatParams& params);
 
 torch::Tensor moe_fp4_grouped_gemm(MoeFp4GroupedGemmParams& params);
 
+torch::Tensor deepseek_v4_dense_attention_decode(
+    DeepseekV4DenseAttentionDecodeParams& params);
+
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
     MoeFp8BlockwiseGroupedGemmParams& params);
 

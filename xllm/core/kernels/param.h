@@ -417,6 +417,21 @@ struct MoeFp4GroupedGemmParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct DeepseekV4DenseAttentionDecodeParams {
+  // Single-token query. Shape: [1, num_heads, head_dim].
+  torch::Tensor q;
+  // Full sliding-window KV. Shape: [kv_len, head_dim]. The same latent vector
+  // is used as key and value by the DeepSeek-V4 MUSA fallback path.
+  torch::Tensor kv;
+  // Optional compressed KV rows. Shape: [compressed_kv_len, head_dim].
+  torch::Tensor compressed_kv;
+  // Optional per-head attention sink. Shape: [num_heads], dtype fp32.
+  torch::Tensor attn_sink;
+  double softmax_scale = 1.0;
+  // Optional output tensor. Shape: [1, num_heads, head_dim].
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
 struct MoeFp8BlockwiseGroupedGemmParams {
   // FP8 token activations. Shape: [total_tokens, hidden_size].
   torch::Tensor input;
