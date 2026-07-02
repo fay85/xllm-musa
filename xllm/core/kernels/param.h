@@ -156,6 +156,15 @@ struct ReshapePagedCacheParams {
   std::optional<torch::Tensor> v_cache_scale;
 };
 
+struct ScatterBySlotParams {
+  // Destination cache tensor. Flattened as [-1, value.size(-1)] by the kernel.
+  torch::Tensor cache;
+  // Slot mapping tensor. Negative slots are ignored.
+  torch::Tensor slot_mapping;
+  // Source values. Flattened as [-1, value.size(-1)].
+  torch::Tensor value;
+};
+
 // ReshapeFromCacheParams describes parameters for gathering and flattening
 // KV (Key/Value) cached data from a possibly paged or non-contiguous storage
 // format into a contiguous tensor.

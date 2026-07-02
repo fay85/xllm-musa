@@ -47,6 +47,10 @@ void reshape_paged_cache(
     torch::Tensor key_cache,  // [n_blocks, block_size, n_heads, head_dim]
     torch::Tensor value_cache);
 
+void scatter_by_slot(torch::Tensor cache,
+                     torch::Tensor slot_ids,
+                     torch::Tensor values);
+
 void block_copy(torch::Tensor key_cache_ptrs,
                 torch::Tensor value_cache_ptrs,
                 torch::Tensor src_block_indices,

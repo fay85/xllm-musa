@@ -30,6 +30,8 @@ void active(ActivationParams& params);
 
 void reshape_paged_cache(ReshapePagedCacheParams& params);
 
+void scatter_by_slot(ScatterBySlotParams& params);
+
 void reshape_from_cache(ReshapeFromCacheParams& params);
 
 // Quantize and store KV cache to paged cache (INT8 quantization)

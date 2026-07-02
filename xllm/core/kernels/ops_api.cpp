@@ -38,6 +38,7 @@ limitations under the License.
 #include "dcu/dcu_ops_api.h"
 #endif
 
+#include <algorithm>
 #include <numeric>
 
 #include "common/macros.h"
@@ -190,6 +191,32 @@ void reshape_paged_cache(ReshapePagedCacheParams& params) {
                            params.slot_mapping);
 #else
   NOT_IMPLEMENTED();
+#endif
+}
+
+void scatter_by_slot(ScatterBySlotParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  cuda::scatter_by_slot(params.cache, params.slot_mapping, params.value);
+#else
+  auto value_2d = params.value.reshape({-1, params.value.size(-1)});
+  auto cache_2d = params.cache.view({-1, value_2d.size(1)});
+  auto slots =
+      params.slot_mapping.reshape({-1}).to(torch::kLong).to(params.cache.device());
+  const int64_t update_rows =
+      std::min<int64_t>(slots.size(0), value_2d.size(0));
+  if (update_rows <= 0) {
+    return;
+  }
+  auto slots_slice = slots.slice(/*dim=*/0, /*start=*/0, /*end=*/update_rows);
+  auto value_slice =
+      value_2d.slice(/*dim=*/0, /*start=*/0, /*end=*/update_rows);
+  auto valid_mask = slots_slice.ge(0);
+  if (!valid_mask.any().item<bool>()) {
+    return;
+  }
+  cache_2d.index_copy_(/*dim=*/0,
+                       slots_slice.index({valid_mask}),
+                       value_slice.index({valid_mask}));
 #endif
 }
 

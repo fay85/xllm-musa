@@ -20,6 +20,32 @@ limitations under the License.
 
 namespace xllm::kernel::cuda {
 
+constexpr int32_t kScatterBySlotBlockSize = 256;
+
+template <typename T>
+__global__ void XLLM_KERNEL_ATTR(kScatterBySlotBlockSize)
+    scatter_by_slot_kernel(const int64_t* __restrict__ slot_ids,
+                           const T* __restrict__ values,
+                           T* __restrict__ cache,
+                           int64_t update_rows,
+                           int64_t row_width) {
+  const int64_t row = blockIdx.x;
+  if (row >= update_rows) {
+    return;
+  }
+
+  const int64_t slot = slot_ids[row];
+  if (slot < 0) {
+    return;
+  }
+
+  const T* src = values + row * row_width;
+  T* dst = cache + slot * row_width;
+  for (int64_t col = threadIdx.x; col < row_width; col += blockDim.x) {
+    dst[col] = src[col];
+  }
+}
+
 template <typename T>
 __global__ void XLLM_KERNEL_ATTR(1024) reshape_paged_cache_kernel(
     const int* __restrict__ slot_ids,  // [n_tokens]
@@ -95,6 +121,43 @@ void reshape_paged_cache(
                 n_kv_heads,
                 head_dim,
                 block_size);
+      });
+}
+
+void scatter_by_slot(torch::Tensor cache,
+                     torch::Tensor slot_ids,
+                     torch::Tensor values) {
+  if (!cache.defined() || !slot_ids.defined() || !values.defined() ||
+      cache.numel() == 0 || slot_ids.numel() == 0 || values.numel() == 0) {
+    return;
+  }
+  CHECK_EQ(cache.scalar_type(), values.scalar_type())
+      << "scatter_by_slot expects cache and values to have the same dtype.";
+  CHECK_GE(values.dim(), 1) << "scatter_by_slot expects value dim >= 1.";
+
+  auto value_2d = values.reshape({-1, values.size(values.dim() - 1)})
+                      .contiguous();
+  auto cache_2d = cache.view({-1, value_2d.size(1)});
+  auto slots =
+      slot_ids.reshape({-1}).to(torch::kLong).to(cache.device()).contiguous();
+  const int64_t update_rows =
+      std::min<int64_t>(slots.size(0), value_2d.size(0));
+  if (update_rows <= 0) {
+    return;
+  }
+
+  const int64_t row_width = value_2d.size(1);
+  dim3 grid(update_rows);
+  dim3 block(std::min<int64_t>(row_width, kScatterBySlotBlockSize));
+  DISPATCH_FLOATING_TYPES(
+      value_2d.scalar_type(), "scatter_by_slot_kernel", [&] {
+        scatter_by_slot_kernel<scalar_t>
+            <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
+                slots.data_ptr<int64_t>(),
+                value_2d.data_ptr<scalar_t>(),
+                cache_2d.data_ptr<scalar_t>(),
+                update_rows,
+                row_width);
       });
 }
 

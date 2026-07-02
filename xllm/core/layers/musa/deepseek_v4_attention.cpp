@@ -24,6 +24,8 @@ limitations under the License.
 #include <sstream>
 #include <string>
 
+#include "kernels/ops_api.h"
+
 namespace xllm {
 namespace layer {
 namespace {
@@ -269,26 +271,11 @@ void scatter_by_slot(torch::Tensor& cache,
       slot_mapping.numel() == 0 || value.numel() == 0) {
     return;
   }
-
-  auto value_2d = value.reshape({-1, value.size(value.dim() - 1)});
-  auto cache_2d = cache.view({-1, value_2d.size(1)});
-  auto slots = slot_mapping.reshape({-1}).to(torch::kLong).to(cache.device());
-  const int64_t update_rows =
-      std::min<int64_t>(slots.size(0), value_2d.size(0));
-  if (update_rows <= 0) {
-    return;
-  }
-
-  auto slots_slice = slots.slice(/*dim=*/0, /*start=*/0, /*end=*/update_rows);
-  auto value_slice =
-      value_2d.slice(/*dim=*/0, /*start=*/0, /*end=*/update_rows);
-  auto valid_mask = slots_slice.ge(0);
-  if (!valid_mask.any().item<bool>()) {
-    return;
-  }
-  auto valid_slots = slots_slice.index({valid_mask});
-  auto valid_values = value_slice.index({valid_mask});
-  cache_2d.index_copy_(/*dim=*/0, valid_slots, valid_values);
+  ::xllm::kernel::ScatterBySlotParams params;
+  params.cache = cache;
+  params.slot_mapping = slot_mapping;
+  params.value = value;
+  ::xllm::kernel::scatter_by_slot(params);
 }
 
 int64_t find_swa_cache_index(const DSAMetadata& attn_metadata,
