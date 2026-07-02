@@ -47,6 +47,39 @@ torch::Tensor fp4_dequantize(
     torch::ScalarType output_dtype,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
+torch::Tensor moe_fp4_grouped_gemm(
+    const torch::Tensor& input,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& global_expert_ids,
+    const torch::Tensor& local_expert_ids,
+    const torch::Tensor& w13_packed,
+    const torch::Tensor& w13_scale,
+    const torch::Tensor& w13_scale_fp8,
+    const torch::Tensor& w2_packed,
+    const torch::Tensor& w2_scale,
+    const torch::Tensor& w2_scale_fp8,
+    double swiglu_limit,
+    int64_t num_total_experts,
+    int64_t local_expert_offset,
+    int64_t local_num_experts,
+    int64_t flashinfer_tile_tokens_dim,
+    int64_t flashinfer_routing_method_type,
+    int64_t flashinfer_tune_max_num_tokens,
+    bool flashinfer_weights_preformatted,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
+torch::Tensor moe_fp8_blockwise_grouped_gemm(
+    const torch::Tensor& input,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const torch::Tensor& ragged_tokens_info,
+    torch::ScalarType output_dtype,
+    const std::optional<torch::Tensor>& output,
+    const std::string& uri,
+    const std::tuple<int64_t, int64_t, int64_t>& scale_granularity_mnk,
+    int64_t alignment_m);
+
 void reshape_paged_cache(
     torch::Tensor slot_ids,   // [n_tokens]
     torch::Tensor keys,       // [n_tokens, n_kv_heads, head_dim]

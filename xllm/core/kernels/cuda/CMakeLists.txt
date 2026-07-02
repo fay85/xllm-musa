@@ -114,6 +114,8 @@ set(CUDA_SOURCE_FILES
   cutlass_extensions/common.cpp
   cutlass_w8a8/scaled_mm_entry.cu
   fp4_dequantize.cu
+  moe_fp4_grouped_gemm.cu
+  moe_fp8_blockwise_grouped_gemm.cpp
   fp8_quant.cu
   fp8_scaled_matmul.cpp
   fp8_scaled_quantize.cpp
@@ -136,6 +138,8 @@ set(CUDA_SOURCE_FILES
   xattention/decoder_reshape_and_cache.cu
   xattention/lse_combine.cu
   xattention/prefill_reshape_and_cache.cu
+  moe/moe_compute_index.cu
+  moe/moe_combine.cu
   moe/moe_fused_topk.cu
   moe/fused_moe.cpp
   kernel_musa_compat.cpp

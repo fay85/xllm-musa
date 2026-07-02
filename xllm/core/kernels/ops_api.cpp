@@ -395,6 +395,51 @@ torch::Tensor fp4_dequantize(Fp4DequantizeParams& params) {
 #endif
 }
 
+torch::Tensor moe_fp4_grouped_gemm(MoeFp4GroupedGemmParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::moe_fp4_grouped_gemm(params.input,
+                                    params.topk_weights,
+                                    params.global_expert_ids,
+                                    params.local_expert_ids,
+                                    params.w13_packed,
+                                    params.w13_scale,
+                                    params.w13_scale_fp8,
+                                    params.w2_packed,
+                                    params.w2_scale,
+                                    params.w2_scale_fp8,
+                                    params.swiglu_limit,
+                                    params.num_total_experts,
+                                    params.local_expert_offset,
+                                    params.local_num_experts,
+                                    params.flashinfer_tile_tokens_dim,
+                                    params.flashinfer_routing_method_type,
+                                    params.flashinfer_tune_max_num_tokens,
+                                    params.flashinfer_weights_preformatted,
+                                    params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor moe_fp8_blockwise_grouped_gemm(
+    MoeFp8BlockwiseGroupedGemmParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::moe_fp8_blockwise_grouped_gemm(
+      params.input,
+      params.input_scale,
+      params.weight,
+      params.weight_scale,
+      params.ragged_tokens_info,
+      params.output_dtype,
+      params.output,
+      params.uri,
+      params.scale_granularity_mnk,
+      params.alignment_m);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor quantize(NpuQuantizeParams& params) {
 #if defined(USE_NPU)
   CHECK(params.scale.has_value() && params.scale->defined())
@@ -569,11 +614,16 @@ std::tuple<torch::Tensor, torch::Tensor> moe_active_topk(
                               params.route_scale,
                               params.e_score_correction_bias);
 #elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
-  return cuda::moe_fused_topk(params.input,
-                              params.topk,
-                              params.normalize,
-                              params.e_score_correction_bias,
-                              params.scoring_func);
+  auto [topk_weights, topk_ids] =
+      cuda::moe_fused_topk(params.input,
+                           params.topk,
+                           params.normalize,
+                           params.e_score_correction_bias,
+                           params.scoring_func);
+  if (params.route_scale != 1.0) {
+    topk_weights = topk_weights * params.route_scale;
+  }
+  return std::make_tuple(topk_weights, topk_ids);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -584,7 +634,7 @@ std::vector<torch::Tensor> moe_gen_idx(MoeGenIdxParams& params) {
   return mlu::moe_gen_idx(params.expert_id, params.expert_num);
 #elif defined(USE_ILU)
   return ilu::moe_gen_idx(params.expert_id, params.expert_num);
-#elif defined(USE_DCU)
+#elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   auto [src_dst, dst_src, expert_sizes] =
       cuda::moe_compute_index(params.expert_id, params.expert_num);
   return {src_dst, dst_src, expert_sizes};
@@ -634,7 +684,7 @@ torch::Tensor moe_combine_result(MoeCombineResultParams& params) {
   return output;
 #elif defined(USE_ILU)
   return ilu::moe_combine_result(params.input, params.reduce_weight);
-#elif defined(USE_DCU)
+#elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   // N = params.reduce_weight.size(0), topk = params.reduce_weight.size(1)
   int64_t N = params.reduce_weight.size(0);
   int32_t topk = static_cast<int32_t>(params.reduce_weight.size(1));

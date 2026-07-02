@@ -367,8 +367,11 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
     w3_packed_list_.resize(num_experts_per_rank_);
     w1_scale_list_.resize(num_experts_per_rank_);
     w3_scale_list_.resize(num_experts_per_rank_);
+    w1_scale_fp8_list_.resize(num_experts_per_rank_);
+    w3_scale_fp8_list_.resize(num_experts_per_rank_);
     w2_packed_list_.resize(num_experts_per_rank_);
     w2_scale_list_.resize(num_experts_per_rank_);
+    w2_scale_fp8_list_.resize(num_experts_per_rank_);
   }
 
   bool saw_packed_tensor = false;
@@ -389,6 +392,7 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
             << state_dict.prefix() << expert_prefix << w13_prefixes[0];
         w1_packed_list_[idx] = w1.contiguous();
         w1_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        w1_scale_fp8_list_[idx] = byte_view_if_one_byte_dtype(scale);
         packed_fp4_experts_detected_ = true;
         saw_packed_tensor = true;
       }
@@ -407,6 +411,7 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
             << state_dict.prefix() << expert_prefix << w13_prefixes[1];
         w3_packed_list_[idx] = w3.contiguous();
         w3_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        w3_scale_fp8_list_[idx] = byte_view_if_one_byte_dtype(scale);
         packed_fp4_experts_detected_ = true;
         saw_packed_tensor = true;
       }
@@ -426,6 +431,7 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
             << state_dict.prefix() << expert_prefix << w2_prefix;
         w2_packed_list_[idx] = w2.contiguous();
         w2_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        w2_scale_fp8_list_[idx] = byte_view_if_one_byte_dtype(scale);
         packed_fp4_experts_detected_ = true;
         saw_packed_tensor = true;
       }
@@ -449,11 +455,24 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
     }
     w13_packed_.copy_(torch::stack(packed_vec).to(w13_packed_.device()));
     w13_scale_.copy_(torch::stack(scale_vec).to(w13_scale_.device()));
+    if (all_tensors_defined(w1_scale_fp8_list_) &&
+        all_tensors_defined(w3_scale_fp8_list_)) {
+      std::vector<torch::Tensor> scale_fp8_vec;
+      scale_fp8_vec.reserve(num_experts_per_rank_);
+      for (int64_t idx = 0; idx < num_experts_per_rank_; ++idx) {
+        scale_fp8_vec.push_back(torch::cat(
+            {w1_scale_fp8_list_[idx], w3_scale_fp8_list_[idx]}, 0));
+      }
+      w13_scale_fp8_ =
+          torch::stack(scale_fp8_vec).to(w13_packed_.device()).contiguous();
+    }
     w13_packed_is_loaded_ = true;
     w1_packed_list_.clear();
     w3_packed_list_.clear();
     w1_scale_list_.clear();
     w3_scale_list_.clear();
+    w1_scale_fp8_list_.clear();
+    w3_scale_fp8_list_.clear();
   }
 
   if (!w2_packed_is_loaded_ && all_tensors_defined(w2_packed_list_) &&
@@ -461,9 +480,14 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
     ensure_packed_fp4_expert_storage();
     w2_packed_.copy_(torch::stack(w2_packed_list_).to(w2_packed_.device()));
     w2_scale_.copy_(torch::stack(w2_scale_list_).to(w2_scale_.device()));
+    if (all_tensors_defined(w2_scale_fp8_list_)) {
+      w2_scale_fp8_ =
+          torch::stack(w2_scale_fp8_list_).to(w2_packed_.device()).contiguous();
+    }
     w2_packed_is_loaded_ = true;
     w2_packed_list_.clear();
     w2_scale_list_.clear();
+    w2_scale_fp8_list_.clear();
   }
 
   return saw_packed_tensor || fp4_experts_loaded();
@@ -529,50 +553,149 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   CHECK_EQ(ids_2d.size(0), input_2d.size(0))
       << "DeepseekV4MoE topk_ids token count mismatch.";
 
-  torch::Tensor output = torch::zeros_like(input_2d);
-  auto ids_cpu = ids_2d.to(torch::kCPU).contiguous();
-  std::vector<std::vector<int64_t>> token_indices(num_experts_per_rank_);
-  std::vector<std::vector<int64_t>> topk_indices(num_experts_per_rank_);
-  for (int64_t token = 0; token < ids_cpu.size(0); ++token) {
-    for (int64_t k = 0; k < ids_cpu.size(1); ++k) {
-      const int64_t global_expert = ids_cpu.index({token, k}).item<int64_t>();
-      if (global_expert < start_expert_id_ ||
-          global_expert >= start_expert_id_ + num_experts_per_rank_) {
-        continue;
+  auto local_ids = ids_2d.to(torch::kInt32).contiguous();
+  auto valid_mask =
+      local_ids.ge(start_expert_id_)
+          .logical_and(local_ids.lt(start_expert_id_ + num_experts_per_rank_));
+  local_ids = torch::where(valid_mask,
+                           local_ids - start_expert_id_,
+                           torch::full_like(local_ids, -1));
+
+  torch::Tensor output;
+  if (fp4_experts_loaded() && dsv4_musa_grouped_fp4_gemm_enabled()) {
+    const int64_t max_grouped_tokens =
+        dsv4_musa_grouped_fp4_gemm_max_tokens();
+    if (max_grouped_tokens <= 0 || input_2d.size(0) <= max_grouped_tokens) {
+      if (dsv4_musa_trace_enabled()) {
+        LOG(INFO) << "[DSV4_MUSA_TRACE] moe_grouped_fp4_gemm_begin tokens="
+                  << input_2d.size(0) << " topk=" << topk_;
       }
-      const int64_t local_expert = global_expert - start_expert_id_;
-      token_indices[local_expert].push_back(token);
-      topk_indices[local_expert].push_back(k);
+      kernel::MoeFp4GroupedGemmParams grouped_params;
+      grouped_params.input = input_2d.contiguous();
+      grouped_params.topk_weights = weights_2d.to(torch::kFloat32).contiguous();
+      grouped_params.global_expert_ids = ids_2d.to(torch::kInt32).contiguous();
+      grouped_params.local_expert_ids = local_ids;
+      grouped_params.w13_packed = w13_packed_;
+      grouped_params.w13_scale = w13_scale_;
+      grouped_params.w13_scale_fp8 = w13_scale_fp8_;
+      grouped_params.w2_packed = w2_packed_;
+      grouped_params.w2_scale = w2_scale_;
+      grouped_params.w2_scale_fp8 = w2_scale_fp8_;
+      grouped_params.swiglu_limit = swiglu_limit_;
+      grouped_params.num_total_experts = num_total_experts_;
+      grouped_params.local_expert_offset = start_expert_id_;
+      grouped_params.local_num_experts = num_experts_per_rank_;
+      grouped_params.flashinfer_tile_tokens_dim = 8;
+      grouped_params.flashinfer_routing_method_type = 4;
+      grouped_params.flashinfer_tune_max_num_tokens = 8192;
+      output = kernel::moe_fp4_grouped_gemm(grouped_params);
+      if (dsv4_musa_trace_enabled()) {
+        LOG(INFO) << "[DSV4_MUSA_TRACE] moe_grouped_fp4_gemm_end";
+      }
+    } else if (dsv4_musa_trace_enabled()) {
+      LOG(INFO) << "[DSV4_MUSA_TRACE] moe_grouped_fp4_gemm_skip tokens="
+                << input_2d.size(0) << " max_tokens=" << max_grouped_tokens;
     }
-  }
-  if (dsv4_musa_trace_enabled()) {
-    int64_t routed = 0;
-    for (const auto& indices : token_indices) {
-      routed += static_cast<int64_t>(indices.size());
-    }
-    LOG(INFO) << "[DSV4_MUSA_TRACE] moe_route_done local_routed=" << routed;
   }
 
-  for (int64_t local_expert = 0; local_expert < num_experts_per_rank_;
-       ++local_expert) {
-    if (token_indices[local_expert].empty()) {
-      continue;
+  if (!output.defined() && dsv4_musa_fused_route_enabled()) {
+    kernel::MoeGenIdxParams gen_params;
+    gen_params.expert_id = local_ids;
+    gen_params.expert_num = num_experts_per_rank_;
+    auto route_info = kernel::moe_gen_idx(gen_params);
+    auto src_dst = route_info[0];
+    auto dst_src = route_info[1];
+    auto expert_sizes = route_info[2];
+    auto expert_sizes_cpu = expert_sizes.to(torch::kCPU).contiguous();
+
+    const int64_t num_assignments = input_2d.size(0) * topk_;
+    auto gemm2_full =
+        torch::zeros({num_assignments, input_2d.size(1)}, input_2d.options());
+    int64_t offset = 0;
+    int64_t routed = 0;
+    for (int64_t local_expert = 0; local_expert < num_experts_per_rank_;
+         ++local_expert) {
+      const int64_t count =
+          expert_sizes_cpu.index({local_expert}).item<int32_t>();
+      if (count <= 0) {
+        continue;
+      }
+      if (dsv4_musa_trace_enabled()) {
+        LOG(INFO) << "[DSV4_MUSA_TRACE] moe_expert_dispatch local_expert="
+                  << local_expert << " assignments=" << count;
+      }
+      auto flat_idx =
+          dst_src.slice(/*dim=*/0, /*start=*/offset, /*end=*/offset + count)
+              .contiguous();
+      auto token_idx = flat_idx.div(topk_, "floor").to(torch::kLong);
+      auto expert_input = input_2d.index_select(/*dim=*/0, token_idx);
+      auto expert_output = apply_expert(expert_input, local_expert);
+      gemm2_full.index_copy_(
+          /*dim=*/0, flat_idx.to(torch::kLong), expert_output);
+      offset += count;
+      routed += count;
     }
     if (dsv4_musa_trace_enabled()) {
-      LOG(INFO) << "[DSV4_MUSA_TRACE] moe_expert_dispatch local_expert="
-                << local_expert
-                << " assignments=" << token_indices[local_expert].size();
+      LOG(INFO) << "[DSV4_MUSA_TRACE] moe_route_done local_routed=" << routed;
     }
-    auto index_options =
-        torch::TensorOptions().dtype(torch::kLong).device(input_2d.device());
-    auto token_idx = torch::tensor(token_indices[local_expert], index_options);
-    auto topk_idx = torch::tensor(topk_indices[local_expert], index_options);
-    auto expert_input = input_2d.index_select(/*dim=*/0, token_idx);
-    auto expert_output = apply_expert(expert_input, local_expert);
-    auto expert_weight = weights_2d.index({token_idx, topk_idx})
-                             .unsqueeze(-1)
-                             .to(output.dtype());
-    output.index_add_(/*dim=*/0, token_idx, expert_output * expert_weight);
+
+    kernel::MoeCombineResultParams combine_params;
+    combine_params.input = gemm2_full;
+    combine_params.reduce_weight = weights_2d.to(torch::kFloat32).contiguous();
+    combine_params.gather_ids = src_dst;
+    combine_params.cusum_token_count = std::nullopt;
+    combine_params.start_expert_id = 0;
+    combine_params.expert_size = 0;
+    combine_params.bias = std::nullopt;
+    output = kernel::moe_combine_result(combine_params);
+  }
+
+  if (!output.defined()) {
+    output = torch::zeros_like(input_2d);
+    auto ids_cpu = ids_2d.to(torch::kCPU).contiguous();
+    std::vector<std::vector<int64_t>> token_indices(num_experts_per_rank_);
+    std::vector<std::vector<int64_t>> topk_indices(num_experts_per_rank_);
+    for (int64_t token = 0; token < ids_cpu.size(0); ++token) {
+      for (int64_t k = 0; k < ids_cpu.size(1); ++k) {
+        const int64_t global_expert = ids_cpu.index({token, k}).item<int64_t>();
+        if (global_expert < start_expert_id_ ||
+            global_expert >= start_expert_id_ + num_experts_per_rank_) {
+          continue;
+        }
+        const int64_t local_expert = global_expert - start_expert_id_;
+        token_indices[local_expert].push_back(token);
+        topk_indices[local_expert].push_back(k);
+      }
+    }
+    if (dsv4_musa_trace_enabled()) {
+      int64_t routed = 0;
+      for (const auto& indices : token_indices) {
+        routed += static_cast<int64_t>(indices.size());
+      }
+      LOG(INFO) << "[DSV4_MUSA_TRACE] moe_route_done local_routed=" << routed;
+    }
+
+    for (int64_t local_expert = 0; local_expert < num_experts_per_rank_;
+         ++local_expert) {
+      if (token_indices[local_expert].empty()) {
+        continue;
+      }
+      if (dsv4_musa_trace_enabled()) {
+        LOG(INFO) << "[DSV4_MUSA_TRACE] moe_expert_dispatch local_expert="
+                  << local_expert
+                  << " assignments=" << token_indices[local_expert].size();
+      }
+      auto index_options =
+          torch::TensorOptions().dtype(torch::kLong).device(input_2d.device());
+      auto token_idx = torch::tensor(token_indices[local_expert], index_options);
+      auto topk_idx = torch::tensor(topk_indices[local_expert], index_options);
+      auto expert_input = input_2d.index_select(/*dim=*/0, token_idx);
+      auto expert_output = apply_expert(expert_input, local_expert);
+      auto expert_weight = weights_2d.index({token_idx, topk_idx})
+                               .unsqueeze(-1)
+                               .to(output.dtype());
+      output.index_add_(/*dim=*/0, token_idx, expert_output * expert_weight);
+    }
   }
 
   if (ep_pg_ != nullptr && ep_pg_->world_size() > 1) {

@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
@@ -83,16 +84,21 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   bool packed_fp4_experts_detected_ = false;
   torch::Tensor w13_packed_;
   torch::Tensor w13_scale_;
+  torch::Tensor w13_scale_fp8_;
   torch::Tensor w2_packed_;
   torch::Tensor w2_scale_;
+  torch::Tensor w2_scale_fp8_;
   bool w13_packed_is_loaded_ = false;
   bool w2_packed_is_loaded_ = false;
   std::vector<torch::Tensor> w1_packed_list_;
   std::vector<torch::Tensor> w3_packed_list_;
   std::vector<torch::Tensor> w1_scale_list_;
   std::vector<torch::Tensor> w3_scale_list_;
+  std::vector<torch::Tensor> w1_scale_fp8_list_;
+  std::vector<torch::Tensor> w3_scale_fp8_list_;
   std::vector<torch::Tensor> w2_packed_list_;
   std::vector<torch::Tensor> w2_scale_list_;
+  std::vector<torch::Tensor> w2_scale_fp8_list_;
 
   DEFINE_FUSED_WEIGHT(w1);
   DEFINE_FUSED_WEIGHT(w3);

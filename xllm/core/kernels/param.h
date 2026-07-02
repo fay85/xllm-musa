@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace xllm::layer {
@@ -355,6 +356,76 @@ struct Fp4DequantizeParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct MoeFp4GroupedGemmParams {
+  // Token activations. Shape: [num_tokens, hidden_size].
+  torch::Tensor input;
+  // Router weights. Shape: [num_tokens, topk], dtype fp32.
+  torch::Tensor topk_weights;
+  // Global expert ids. Shape: [num_tokens, topk], dtype int32.
+  // Optional; required by external fused MoE backends that own dispatch.
+  torch::Tensor global_expert_ids;
+  // Local expert ids. Shape: [num_tokens, topk], dtype int32.
+  // Invalid or non-local experts must be marked as -1.
+  torch::Tensor local_expert_ids;
+  // Packed FP4 gate/up weights. Shape:
+  // [num_local_experts, local_intermediate_size * 2, hidden_size / 2].
+  torch::Tensor w13_packed;
+  // Per-32-logical-column scales for w13. Shape:
+  // [num_local_experts, local_intermediate_size * 2, hidden_size / 32].
+  torch::Tensor w13_scale;
+  // Raw FP8/E8M0 scale bytes for external MXFP4 backends. Same shape as
+  // w13_scale but byte-sized dtype. Optional; internal backend uses w13_scale.
+  torch::Tensor w13_scale_fp8;
+  // Packed FP4 down weights. Shape:
+  // [num_local_experts, hidden_size, local_intermediate_size / 2].
+  torch::Tensor w2_packed;
+  // Per-32-logical-column scales for w2. Shape:
+  // [num_local_experts, hidden_size, local_intermediate_size / 32].
+  torch::Tensor w2_scale;
+  // Raw FP8/E8M0 scale bytes for external MXFP4 backends. Same shape as
+  // w2_scale but byte-sized dtype. Optional; internal backend uses w2_scale.
+  torch::Tensor w2_scale_fp8;
+  // DeepSeek-V4 SwiGLU clamp limit. <= 0 disables clamp.
+  double swiglu_limit = 0.0;
+  // FlashInfer/TRTLLM fused-MoE metadata. Used only by the optional external
+  // backend selected through XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND.
+  int64_t num_total_experts = 0;
+  int64_t local_expert_offset = 0;
+  int64_t local_num_experts = 0;
+  int64_t flashinfer_tile_tokens_dim = 8;
+  int64_t flashinfer_routing_method_type = 4;
+  int64_t flashinfer_tune_max_num_tokens = 8192;
+  bool flashinfer_weights_preformatted = false;
+  // Optional output tensor. Shape: [num_tokens, hidden_size].
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct MoeFp8BlockwiseGroupedGemmParams {
+  // FP8 token activations. Shape: [total_tokens, hidden_size].
+  torch::Tensor input;
+  // Block scale for input. Shape: [total_tokens, ceil(hidden_size / 128)].
+  torch::Tensor input_scale;
+  // FP8 expert weights. Shape: [num_experts, out_hidden_size, hidden_size].
+  torch::Tensor weight;
+  // Block scale for weight. Shape:
+  // [num_experts, ceil(out_hidden_size / 128), ceil(hidden_size / 128)].
+  torch::Tensor weight_scale;
+  // Per-token expert id metadata for Mate ragged_moe_gemm_8bit.
+  // Shape: [total_tokens], dtype int32, with -1 for unused padded rows.
+  torch::Tensor ragged_tokens_info;
+  // Output dtype. Mate supports fp16 and bf16 output.
+  torch::ScalarType output_dtype = torch::kBFloat16;
+  // Optional output tensor. Shape: [total_tokens, out_hidden_size].
+  std::optional<torch::Tensor> output = std::nullopt;
+  // Offline TVM FFI uri under FLASHINFER_OPS_PATH. Mate's AOT spec name is
+  // gemm_ops and exports ragged_moe_gemm_8bit.
+  std::string uri = "gemm_ops";
+  // Mate FP8 MoE kernels require blockwise scale granularity (1, 128, 128).
+  std::tuple<int64_t, int64_t, int64_t> scale_granularity_mnk = {1, 128, 128};
+  // Mate accepts 128 or 256. Keep 128 as the conservative default.
+  int64_t alignment_m = 128;
+};
+
 struct NpuQuantizeParams {
   // Input activation tensor.
   torch::Tensor input;
@@ -548,7 +619,7 @@ struct MoeFusedTopkParams {
   // Supported: "softmax", "sigmoid".
   std::string scoring_func;
   // Route scaling factor applied to routing scores.
-  double route_scale;
+  double route_scale = 1.0;
   // Optional expert score correction bias.
   // Shape: [num_expert].
   // Dtype: float32, float16, or bfloat16.
