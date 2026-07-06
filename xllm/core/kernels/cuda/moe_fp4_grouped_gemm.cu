@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime_api.h>
 #include <torch/cuda.h>
 
 #include <cmath>
@@ -62,8 +63,57 @@ std::string grouped_fp4_backend() {
 
 bool use_flashinfer_grouped_fp4_backend() {
   const std::string backend = grouped_fp4_backend();
-  return backend == "flashinfer" || backend == "trtllm" ||
-         backend == "mutlass";
+  return backend == "flashinfer" || backend == "trtllm";
+}
+
+bool use_mutlass_grouped_fp4_backend() {
+  return grouped_fp4_backend() == "mutlass";
+}
+
+void handle_mutlass_fallback(const std::string& reason) {
+  if (env_flag_enabled("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_STRICT")) {
+    CHECK(false) << "MUTLASS FP4 grouped MoE backend unavailable: " << reason;
+  }
+  static std::once_flag once;
+  std::call_once(once, [&reason]() {
+    LOG(WARNING) << "MUTLASS FP4 grouped MoE backend fallback: " << reason
+                 << ". Internal xLLM FP4 grouped kernel will be used.";
+  });
+}
+
+bool device_supports_musa_native_fp4_tensor_core(const torch::Tensor& input,
+                                                 std::string* reason) {
+  int device = input.device().index();
+  if (device < 0) {
+    const auto status = cudaGetDevice(&device);
+    if (status != cudaSuccess) {
+      if (reason != nullptr) {
+        *reason = std::string("failed to query current device: ") +
+                  cudaGetErrorString(status);
+      }
+      return false;
+    }
+  }
+
+  cudaDeviceProp prop;
+  const auto status = cudaGetDeviceProperties(&prop, device);
+  if (status != cudaSuccess) {
+    if (reason != nullptr) {
+      *reason = std::string("failed to query device properties: ") +
+                cudaGetErrorString(status);
+    }
+    return false;
+  }
+
+  const bool supported =
+      (prop.major == 3 && prop.minor >= 2) ||
+      (prop.major == 4 && prop.minor >= 1) || prop.major > 4;
+  if (!supported && reason != nullptr) {
+    *reason = "MUSA native FP4 tensor-core requires MP 3.2 or MP 4.1+, "
+              "current device is MP " +
+              std::to_string(prop.major) + "." + std::to_string(prop.minor);
+  }
+  return supported;
 }
 
 void handle_flashinfer_fallback(const std::string& reason) {
@@ -676,6 +726,18 @@ torch::Tensor moe_fp4_grouped_gemm(
   if (num_tokens == 0 || topk == 0 || hidden_size == 0 ||
       local_intermediate_size == 0) {
     return out;
+  }
+
+  if (use_mutlass_grouped_fp4_backend()) {
+    std::string reason;
+    if (!device_supports_musa_native_fp4_tensor_core(input, &reason)) {
+      handle_mutlass_fallback(reason);
+    } else {
+      handle_mutlass_fallback(
+          "SGLang/MUTLASS W4A8 grouped GEMM is not linked into this xLLM "
+          "binary and xLLM FP4 scales are not yet preformatted for its "
+          "[E, K//512, N*4] scale layout");
+    }
   }
 
   auto input_contig = input.contiguous();

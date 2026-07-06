@@ -241,6 +241,7 @@ class RowParallelLinearImpl : public torch::nn::Module {
       const LinearExtraArgs& linear_extra_args = LinearExtraArgs());
 
   torch::Tensor forward(torch::Tensor input);
+  torch::Tensor forward_local(torch::Tensor input);
 
   // load the weight from the checkpoint
   void load_state_dict(const StateDict& state_dict);

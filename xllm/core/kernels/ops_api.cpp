@@ -39,12 +39,41 @@ limitations under the License.
 #endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <numeric>
+#include <string>
 
 #include "common/macros.h"
 #include "layers/common/attention_metadata.h"
 
 namespace xllm::kernel {
+namespace {
+
+bool dsv4_musa_hc_trace_enabled() {
+  const char* model_env = std::getenv("XLLM_DSV4_MUSA_MODEL_TRACE");
+  if (model_env != nullptr && std::string(model_env) != "0" &&
+      std::string(model_env) != "false" &&
+      std::string(model_env) != "FALSE") {
+    return true;
+  }
+  const char* env = std::getenv("XLLM_DSV4_MUSA_TRACE");
+  return env != nullptr && std::string(env) != "0" &&
+         std::string(env) != "false" && std::string(env) != "FALSE";
+}
+
+bool dsv4_musa_fused_hc_pre_combine_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PRE_COMBINE");
+    if (env == nullptr || std::string(env).empty()) {
+      return true;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+}  // namespace
 
 namespace {
 #if defined(USE_NPU)
@@ -443,6 +472,28 @@ torch::Tensor deepseek_v4_dense_attention_decode(
                                                   params.attn_sink,
                                                   params.softmax_scale,
                                                   params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_gather_cache(DeepseekV4GatherCacheParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_gather_cache(params.cache,
+                                        params.block_table,
+                                        params.sequence_index,
+                                        params.kv_len,
+                                        params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_hc_pre_combine(
+    DeepseekV4HcPreCombineParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_hc_pre_combine(
+      params.x_hc, params.pre, params.output);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1479,15 +1530,38 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
                      params.norm_eps,
                      params.hc_eps);
 #elif defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  const bool trace_hc = dsv4_musa_hc_trace_enabled();
   const int64_t hc_mult = params.hc_mult;
   const int64_t dim = params.x.size(-1);
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=enter x=" << params.x.sizes()
+              << " dtype=" << params.x.scalar_type()
+              << " device=" << params.x.device() << " hc_mult=" << hc_mult
+              << " dim=" << dim;
+  }
   auto x_hc = params.x.reshape({-1, hc_mult, dim}).contiguous();
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_x_hc x_hc="
+              << x_hc.sizes();
+  }
   auto x_flat =
       x_hc.reshape({x_hc.size(0), hc_mult * dim}).to(torch::kFloat32);
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_x_flat x_flat="
+              << x_flat.sizes();
+  }
   auto rsqrt =
       torch::rsqrt(x_flat.pow(2).mean(/*dim=*/-1, /*keepdim=*/true) +
                    params.norm_eps);
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_rsqrt rsqrt="
+              << rsqrt.sizes();
+  }
   auto mixes = torch::matmul(x_flat, params.hc_fn.transpose(0, 1)) * rsqrt;
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_mixes mixes="
+              << mixes.sizes();
+  }
 
   const int64_t first = hc_mult;
   const int64_t second = 2 * hc_mult;
@@ -1497,29 +1571,69 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
   auto post_logits = mixes.slice(/*dim=*/1, /*start=*/first, /*end=*/second);
   auto comb_logits = mixes.slice(/*dim=*/1, /*start=*/second)
                          .reshape({-1, hc_mult, hc_mult});
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_logits pre_logits="
+              << pre_logits.sizes() << " post_logits=" << post_logits.sizes()
+              << " comb_logits=" << comb_logits.sizes();
+  }
 
   auto pre =
       torch::sigmoid(pre_logits * hc_scale[0] +
                      hc_base.slice(/*dim=*/0, /*start=*/0, /*end=*/first)) +
       params.hc_eps;
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_pre pre=" << pre.sizes();
+  }
   auto post =
       2 * torch::sigmoid(post_logits * hc_scale[1] +
                          hc_base.slice(
                              /*dim=*/0, /*start=*/first, /*end=*/second));
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_post post=" << post.sizes();
+  }
   auto comb_base = hc_base.slice(/*dim=*/0, /*start=*/second)
                        .reshape({1, hc_mult, hc_mult});
   auto comb = torch::softmax(comb_logits * hc_scale[2] + comb_base,
                              /*dim=*/-1) +
               params.hc_eps;
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_softmax comb="
+              << comb.sizes();
+  }
 
   comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_sinkhorn_col comb="
+              << comb.sizes();
+  }
   for (int64_t i = 1; i < params.hc_sinkhorn_iters; ++i) {
     comb = comb / (comb.sum(/*dim=*/-1, /*keepdim=*/true) + params.hc_eps);
     comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
+    if (trace_hc) {
+      LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_sinkhorn_iter iter=" << i
+                << " comb=" << comb.sizes();
+    }
   }
 
-  auto output =
-      (x_hc.to(torch::kFloat32) * pre.unsqueeze(-1)).sum(/*dim=*/1);
+  torch::Tensor output;
+  if (dsv4_musa_fused_hc_pre_combine_enabled()) {
+    DeepseekV4HcPreCombineParams combine_params;
+    combine_params.x_hc = x_hc;
+    combine_params.pre = pre.contiguous();
+    output = deepseek_v4_hc_pre_combine(combine_params);
+  } else {
+    auto x_hc_fp32 = x_hc.to(torch::kFloat32);
+    output = x_hc_fp32.select(/*dim=*/1, /*index=*/0) *
+             pre.select(/*dim=*/1, /*index=*/0).unsqueeze(-1);
+    for (int64_t i = 1; i < hc_mult; ++i) {
+      output = output + x_hc_fp32.select(/*dim=*/1, /*index=*/i) *
+                            pre.select(/*dim=*/1, /*index=*/i).unsqueeze(-1);
+    }
+  }
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_output output="
+              << output.sizes();
+  }
 
   std::vector<int64_t> output_shape;
   for (int64_t i = 0; i < params.x.dim() - 2; ++i) {
@@ -1536,9 +1650,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
   std::vector<int64_t> comb_shape = post_shape;
   comb_shape.push_back(hc_mult);
 
-  return std::make_tuple(output.reshape(output_shape).to(params.x.dtype()),
-                         post.reshape(post_shape).to(torch::kFloat32),
-                         comb.reshape(comb_shape).to(torch::kFloat32));
+  auto output_final = output.reshape(output_shape).to(params.x.dtype());
+  auto post_final = post.reshape(post_shape).to(torch::kFloat32);
+  auto comb_final = comb.reshape(comb_shape).to(torch::kFloat32);
+  if (trace_hc) {
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=exit output="
+              << output_final.sizes() << " post=" << post_final.sizes()
+              << " comb=" << comb_final.sizes();
+  }
+  return std::make_tuple(output_final, post_final, comb_final);
 #else
   NOT_IMPLEMENTED();
 #endif

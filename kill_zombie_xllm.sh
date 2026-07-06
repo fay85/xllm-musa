@@ -21,6 +21,7 @@ wait_ports_free() {
 }
 kill_zombie_xllm() {
   pkill -9 -x xllm 2>/dev/null || true
+  pkill -9 -x spawn_worker 2>/dev/null || true
   pkill -9 -f run_xllm_musa 2>/dev/null || true
   pkill -9 -f build/lib.linux-x86_64-cpython-310/xllm/xllm 2>/dev/null || true
   sleep 1

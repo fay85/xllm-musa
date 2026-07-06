@@ -15,10 +15,17 @@ limitations under the License.
 
 #include "deepseek_v4_decoder_layer.h"
 
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+#include <c10/musa/MUSAGuard.h>
+#include <cuda_runtime_api.h>
+#endif
+
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "kernels/ops_api.h"
 
@@ -28,12 +35,136 @@ namespace {
 
 bool dsv4_musa_trace_enabled() {
   static const bool enabled = []() {
+    const char* layer_env = std::getenv("XLLM_DSV4_MUSA_LAYER_TRACE");
+    if (layer_env != nullptr && std::string(layer_env) != "0" &&
+        std::string(layer_env) != "false" &&
+        std::string(layer_env) != "FALSE") {
+      return true;
+    }
     const char* env = std::getenv("XLLM_DSV4_MUSA_TRACE");
     return env != nullptr && std::string(env) != "0" &&
            std::string(env) != "false" && std::string(env) != "FALSE";
   }();
   return enabled;
 }
+
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+struct LayerStageSyncConfig {
+  bool enabled = false;
+  bool all = false;
+  std::vector<std::string> stages;
+};
+
+LayerStageSyncConfig parse_layer_stage_config(const char* env_name) {
+  LayerStageSyncConfig cfg;
+  const char* env = std::getenv(env_name);
+  if (env == nullptr || std::string(env).empty()) {
+    return cfg;
+  }
+  const std::string value(env);
+  if (value == "0" || value == "false" || value == "FALSE") {
+    return cfg;
+  }
+  cfg.enabled = true;
+  if (value == "1" || value == "true" || value == "TRUE" ||
+      value == "all" || value == "ALL") {
+    cfg.all = true;
+    return cfg;
+  }
+  size_t start = 0;
+  while (start < value.size()) {
+    const size_t end = value.find(',', start);
+    std::string item = value.substr(
+        start, end == std::string::npos ? std::string::npos : end - start);
+    const size_t first = item.find_first_not_of(" \t\n\r");
+    const size_t last = item.find_last_not_of(" \t\n\r");
+    if (first != std::string::npos && last != std::string::npos) {
+      cfg.stages.push_back(item.substr(first, last - first + 1));
+    }
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return cfg;
+}
+
+bool layer_stage_selected(const LayerStageSyncConfig& cfg, const char* stage) {
+  if (!cfg.enabled) {
+    return false;
+  }
+  if (cfg.all) {
+    return true;
+  }
+  return std::find(cfg.stages.begin(), cfg.stages.end(), std::string(stage)) !=
+         cfg.stages.end();
+}
+
+LayerStageSyncConfig dsv4_musa_layer_stage_sync_config() {
+  static const LayerStageSyncConfig config = []() {
+    return parse_layer_stage_config("XLLM_DSV4_MUSA_SYNC_LAYER_STAGES");
+  }();
+  return config;
+}
+
+LayerStageSyncConfig dsv4_musa_layer_stage_trace_config() {
+  static const LayerStageSyncConfig config = []() {
+    return parse_layer_stage_config("XLLM_DSV4_MUSA_TRACE_LAYER_STAGES");
+  }();
+  return config;
+}
+
+bool dsv4_musa_sync_layer_stage_selected(const char* stage) {
+  const auto& cfg = dsv4_musa_layer_stage_sync_config();
+  return layer_stage_selected(cfg, stage);
+}
+
+bool dsv4_musa_trace_layer_stage_selected(const char* stage) {
+  const auto& cfg = dsv4_musa_layer_stage_trace_config();
+  return layer_stage_selected(cfg, stage);
+}
+
+bool dsv4_musa_sync_trace_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_SYNC_TRACE");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+void maybe_sync_layer_stage(int32_t layer_id,
+                            const char* stage,
+                            const torch::Tensor& tensor) {
+  if (dsv4_musa_trace_layer_stage_selected(stage)) {
+    LOG(INFO) << "[DSV4_MUSA_TRACE_STAGE] decoder layer=" << layer_id
+              << " stage=" << stage
+              << (tensor.defined() ? " defined" : " undefined");
+  }
+  if (!dsv4_musa_sync_layer_stage_selected(stage)) {
+    return;
+  }
+  if (!tensor.defined()) {
+    return;
+  }
+  (void)tensor;
+  c10::musa::MUSAGuard device_guard(tensor.device().index());
+  if (dsv4_musa_sync_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_SYNC] decoder layer=" << layer_id
+              << " stage=" << stage << " begin";
+  }
+  const musaError_t status = musaDeviceSynchronize();
+  CHECK_EQ(status, musaSuccess)
+      << "DeepSeek-V4 MUSA layer sync failed after layer " << layer_id
+      << " stage " << stage << ": " << musaGetErrorString(status);
+  if (dsv4_musa_sync_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_SYNC] decoder layer=" << layer_id
+              << " stage=" << stage << " end";
+  }
+}
+#else
+void maybe_sync_layer_stage(int32_t, const char*, const torch::Tensor&) {}
+#endif
 
 void trace_layer_stage(int32_t layer_id,
                        const std::string& stage,
@@ -186,8 +317,10 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   auto [attn_input, post_attn, comb_attn] =
       hc_pre(x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_);
   trace_layer_stage(layer_id_, "after_attn_hc_pre", attn_input);
+  maybe_sync_layer_stage(layer_id_, "after_attn_hc_pre", attn_input);
   attn_input = std::get<0>(attn_norm_->forward(attn_input));
   trace_layer_stage(layer_id_, "after_attn_norm", attn_input);
+  maybe_sync_layer_stage(layer_id_, "after_attn_norm", attn_input);
 
   auto& dsa = *(attn_metadata.dsa_metadata);
   const auto compress_metadata = std::make_tuple(
@@ -197,6 +330,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
                    kv_cache.get_compress_score_state(),
                    kv_cache.get_compress_index_kv_state(),
                    kv_cache.get_compress_index_score_state()};
+  trace_layer_stage(layer_id_, "before_attention", attn_input);
   auto [attn_output, attn_lse] =
       attention_->forward(dsa,
                           attn_input,
@@ -207,16 +341,20 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
                           compress_metadata);
   (void)attn_lse;
   trace_layer_stage(layer_id_, "after_attention", attn_output);
+  maybe_sync_layer_stage(layer_id_, "after_attention", attn_output);
   attn_input = attn_output;
   x = hc_post(attn_input, residual_attn, post_attn, comb_attn);
   trace_layer_stage(layer_id_, "after_attn_hc_post", x);
+  maybe_sync_layer_stage(layer_id_, "after_attn_hc_post", x);
 
   auto residual_ffn = x;
   auto [ffn_input, post_ffn, comb_ffn] =
       hc_pre(x, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_);
   trace_layer_stage(layer_id_, "after_ffn_hc_pre", ffn_input);
+  maybe_sync_layer_stage(layer_id_, "after_ffn_hc_pre", ffn_input);
   ffn_input = std::get<0>(ffn_norm_->forward(ffn_input));
   trace_layer_stage(layer_id_, "after_ffn_norm", ffn_input);
+  maybe_sync_layer_stage(layer_id_, "after_ffn_norm", ffn_input);
 
   auto ffn_input_2d = ffn_input.reshape({-1, ffn_input.size(-1)});
   std::optional<torch::Tensor> gate_input_ids = std::nullopt;
@@ -238,13 +376,18 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
     CHECK(gate_input_ids.has_value())
         << "DeepseekV4 hash gate requires input_ids for routing";
   }
+  trace_layer_stage(layer_id_, "before_gate", ffn_input_2d);
   auto [topk_weights, topk_ids] = gate_->forward(ffn_input_2d, gate_input_ids);
   trace_layer_stage(layer_id_, "after_gate", topk_ids);
+  maybe_sync_layer_stage(layer_id_, "after_gate", topk_ids);
+  trace_layer_stage(layer_id_, "before_moe", ffn_input);
   ffn_input = moe_mlp_->forward_with_selected_experts(
       ffn_input, topk_weights, topk_ids, input_params);
   trace_layer_stage(layer_id_, "after_moe", ffn_input);
+  maybe_sync_layer_stage(layer_id_, "after_moe", ffn_input);
   x = hc_post(ffn_input, residual_ffn, post_ffn, comb_ffn);
   trace_layer_stage(layer_id_, "after_ffn_hc_post", x);
+  maybe_sync_layer_stage(layer_id_, "after_ffn_hc_post", x);
 
   return x;
 }

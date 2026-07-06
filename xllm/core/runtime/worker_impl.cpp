@@ -32,8 +32,10 @@ limitations under the License.
 #include <c10/cuda/CUDACachingAllocator.h>
 #endif
 
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -99,6 +101,31 @@ constexpr uint32_t TIMEOUT_S = 60;      // second
 constexpr uint32_t TIMEOUT_MS = 60000;  // millisecond
 
 namespace {
+
+bool dsv4_musa_model_trace_enabled() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_MODEL_TRACE");
+  return env != nullptr && std::string(env) != "0";
+}
+
+std::string tensor_shape_string(const torch::Tensor& tensor) {
+  if (!tensor.defined()) {
+    return "<undef>";
+  }
+  std::ostringstream os;
+  os << "[";
+  for (int64_t i = 0; i < tensor.dim(); ++i) {
+    if (i > 0) {
+      os << ",";
+    }
+    os << tensor.size(i);
+  }
+  os << "]";
+  return os.str();
+}
+
+std::string device_string(const Device& device) {
+  return Device::type_str() + ":" + std::to_string(device.index());
+}
 
 // During TP model initialization, each rank loads weights concurrently.
 // MoE weight assembly (especially stack/cat on large expert tensors) runs on
@@ -670,8 +697,28 @@ torch::Tensor WorkerImpl::compute_in_prefix_slots(const ForwardInput& input) {
 
 void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
                                              ForwardInput& processed_input) {
+  if (dsv4_musa_model_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_WORKER] rank=" << parallel_args_.rank()
+              << "/" << parallel_args_.world_size()
+              << " device=" << device_string(device_)
+              << " stage=prepare_work_begin tokens="
+              << tensor_shape_string(input.token_ids)
+              << " positions=" << tensor_shape_string(input.positions)
+              << " host_buffer_has_layout="
+              << input.input_host_buffer_has_layout;
+  }
   prepare_work_before_execute_on_stream(
       input, processed_input, *prepare_stream_);
+  if (dsv4_musa_model_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_WORKER] rank=" << parallel_args_.rank()
+              << "/" << parallel_args_.world_size()
+              << " device=" << device_string(device_)
+              << " stage=prepare_work_end tokens="
+              << tensor_shape_string(processed_input.token_ids)
+              << " positions=" << tensor_shape_string(processed_input.positions)
+              << " host_buffer_has_layout="
+              << processed_input.input_host_buffer_has_layout;
+  }
 }
 
 void WorkerImpl::prepare_work_before_execute_on_stream(
@@ -1032,15 +1079,41 @@ void WorkerImpl::execute_cuda_block_copy_kernel(
 
 folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
     const ForwardInput& input) {
+  if (dsv4_musa_model_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_WORKER] rank=" << parallel_args_.rank()
+              << "/" << parallel_args_.world_size()
+              << " device=" << device_string(device_)
+              << " stage=step_async_enter tokens="
+              << tensor_shape_string(input.token_ids)
+              << " positions=" << tensor_shape_string(input.positions)
+              << " host_buffer_has_layout="
+              << input.input_host_buffer_has_layout;
+  }
   ForwardInput input_on_device;
 
   prepare_work_before_execute(input, input_on_device);
+  if (dsv4_musa_model_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_WORKER] rank=" << parallel_args_.rank()
+              << "/" << parallel_args_.world_size()
+              << " device=" << device_string(device_)
+              << " stage=step_async_after_prepare tokens="
+              << tensor_shape_string(input_on_device.token_ids)
+              << " positions=" << tensor_shape_string(input_on_device.positions)
+              << " host_buffer_has_layout="
+              << input_on_device.input_host_buffer_has_layout;
+  }
 
   folly::Promise<std::optional<ForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
                         input = std::move(input_on_device),
                         promise = std::move(promise)]() mutable {
+    if (dsv4_musa_model_trace_enabled()) {
+      LOG(INFO) << "[DSV4_MUSA_WORKER] rank=" << parallel_args_.rank()
+                << "/" << parallel_args_.world_size()
+                << " device=" << device_string(device_)
+                << " stage=thread_step_begin";
+    }
     if (hierarchy_kv_cache_transfer_ != nullptr) {
       hierarchy_kv_cache_transfer_->set_layer_synchronizer(input.input_params);
     }
@@ -1048,6 +1121,12 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
     // run the model on the given input in working thread
     if (!enable_schedule_overlap()) {
       const auto output = this->step(input);
+      if (dsv4_musa_model_trace_enabled()) {
+        LOG(INFO) << "[DSV4_MUSA_WORKER] rank=" << parallel_args_.rank()
+                  << "/" << parallel_args_.world_size()
+                  << " device=" << device_string(device_)
+                  << " stage=thread_step_end";
+      }
       promise.setValue(output);
     } else {
       if (last_step_output_valid_ && input.token_ids.numel() > 0 &&

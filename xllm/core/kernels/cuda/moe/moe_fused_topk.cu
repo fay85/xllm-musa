@@ -48,9 +48,12 @@ std::tuple<torch::Tensor, torch::Tensor> moe_fused_topk(
   } else if (scoring_func == "sigmoid") {
     topk_sigmoid(
         topk_weights, topk_ids, gating_output, renormalize, correction_bias);
+  } else if (scoring_func == "sqrtsoftplus") {
+    topk_sqrtsoftplus(
+        topk_weights, topk_ids, gating_output, renormalize, correction_bias);
   } else {
     LOG(FATAL) << "Unsupported scoring function for moe topk: " << scoring_func
-               << "only softmax and sigmoid are supported";
+               << "only softmax, sigmoid and sqrtsoftplus are supported";
   }
 
   return std::make_tuple(topk_weights, topk_ids);

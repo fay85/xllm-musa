@@ -113,6 +113,7 @@ set(CUDA_SOURCE_FILES
   block_copy.cu
   cutlass_extensions/common.cpp
   cutlass_w8a8/scaled_mm_entry.cu
+  deepseek_v4_cache_ops.cu
   deepseek_v4_dense_attention_decode.cu
   fp4_dequantize.cu
   moe_fp4_preformat.cu

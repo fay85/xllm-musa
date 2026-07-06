@@ -1715,7 +1715,7 @@ RowParallelLinearImpl::RowParallelLinearImpl(
   }
 }
 
-torch::Tensor RowParallelLinearImpl::forward(torch::Tensor input) {
+torch::Tensor RowParallelLinearImpl::forward_local(torch::Tensor input) {
   auto bias = bias_.defined() && rank_ == 0
                   ? std::optional<torch::Tensor>(bias_)
                   : std::nullopt;
@@ -1838,6 +1838,11 @@ torch::Tensor RowParallelLinearImpl::forward(torch::Tensor input) {
     matmul_params.bias = bias;
     output = xllm::kernel::matmul(matmul_params);
   }
+  return output;
+}
+
+torch::Tensor RowParallelLinearImpl::forward(torch::Tensor input) {
+  torch::Tensor output = forward_local(std::move(input));
   if (enable_result_reduction_ && world_size_ > 1) {
     output = xllm::parallel_state::reduce(output, process_group_);
   }

@@ -23,10 +23,13 @@ limitations under the License.
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,6 +51,28 @@ limitations under the License.
 namespace xllm {
 
 inline constexpr int64_t kDeepseekV4DsaMetadataBufferElements = 1024;
+
+inline bool deepseek_v4_model_trace_enabled() {
+  const char* model_env = std::getenv("XLLM_DSV4_MUSA_MODEL_TRACE");
+  if (model_env != nullptr && std::string(model_env) != "0" &&
+      std::string(model_env) != "false" &&
+      std::string(model_env) != "FALSE") {
+    return true;
+  }
+  const char* env = std::getenv("XLLM_DSV4_MUSA_TRACE");
+  return env != nullptr && std::string(env) != "0" &&
+         std::string(env) != "false" && std::string(env) != "FALSE";
+}
+
+inline std::string deepseek_v4_tensor_shape_string(
+    const torch::Tensor& tensor) {
+  if (!tensor.defined()) {
+    return "undefined";
+  }
+  std::ostringstream oss;
+  oss << tensor.sizes();
+  return oss.str();
+}
 
 inline int64_t deepseek_v4_next_power_of_two(int64_t n) {
   int64_t value = 1;
@@ -409,6 +434,8 @@ class DeepseekV4ModelImpl
     auto options = context.get_tensor_options();
     auto parallel_args = context.get_parallel_args();
     device_ = options.device();
+    trace_rank_ = parallel_args.rank();
+    trace_world_size_ = parallel_args.world_size();
 
     layers_.reserve(model_args.n_layers());
     norm_ = register_module("norm", layer::RMSNorm(context));
@@ -646,6 +673,18 @@ class DeepseekV4ModelImpl
                       std::vector<KVCache>& kv_caches,
                       const ModelInputParams& input_params) override {
     torch::NoGradGuard no_grad;
+    const bool trace_model = deepseek_v4_model_trace_enabled();
+    if (trace_model) {
+      LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
+                << trace_world_size_
+                << " stage=forward_enter tokens="
+                << deepseek_v4_tensor_shape_string(tokens) << " positions="
+                << deepseek_v4_tensor_shape_string(positions)
+                << " kv_caches=" << kv_caches.size()
+                << " num_sequences=" << input_params.meta.num_sequences
+                << " actual_num_sequences="
+                << input_params.meta.actual_num_sequences;
+    }
     const bool acl_graph_forward = deepseek_v4_uses_acl_graph(input_params);
     const bool is_graph_empty_dp_rank =
         acl_graph_forward && input_params.meta.actual_num_sequences == 0 &&
@@ -663,6 +702,14 @@ class DeepseekV4ModelImpl
     auto inputs_embeds = input_params.embedding.input_embedding;
     torch::Tensor h =
         inputs_embeds.defined() ? inputs_embeds : embed_tokens_(tokens);
+    if (trace_model) {
+      LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
+                << trace_world_size_ << " stage=after_embed h="
+                << deepseek_v4_tensor_shape_string(h)
+                << " device=" << (h.defined() ? h.device().str() : "none")
+                << " is_empty_dp_rank=" << is_empty_dp_rank
+                << " acl_graph_forward=" << acl_graph_forward;
+    }
 
     if (h.dim() == 2) {
       h = h.unsqueeze(1).repeat({1, hc_mult_, 1});
@@ -699,9 +746,19 @@ class DeepseekV4ModelImpl
     if (!modified_input_params.attn_metadata) {
       CHECK(!acl_graph_forward)
           << "DeepSeek V4 ACL graph requires prebuilt attention metadata";
+      if (trace_model) {
+        LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
+                  << trace_world_size_
+                  << " stage=build_attention_metadata begin";
+      }
       modified_input_params.attn_metadata =
           build_attention_metadata_for_forward(positions,
                                                modified_input_params);
+      if (trace_model) {
+        LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
+                  << trace_world_size_
+                  << " stage=build_attention_metadata end";
+      }
     }
     auto& attn_metadata = *(modified_input_params.attn_metadata);
 
@@ -744,6 +801,10 @@ class DeepseekV4ModelImpl
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
+      if (trace_model) {
+        LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
+                  << trace_world_size_ << " stage=layer_enter layer=" << i;
+      }
       if (attn_metadata.dsa_metadata) {
         auto& dsa = *(attn_metadata.dsa_metadata);
         const int32_t layer_id = static_cast<int32_t>(i);
@@ -812,9 +873,19 @@ class DeepseekV4ModelImpl
                      kv_caches[i],
                      modified_input_params,
                      tokens);
+      if (trace_model) {
+        LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
+                  << trace_world_size_ << " stage=layer_exit layer=" << i
+                  << " h=" << deepseek_v4_tensor_shape_string(h);
+      }
     }
     h = hc_head(h);
     auto [hidden_states, residual_out] = norm_(h, std::nullopt);
+    if (trace_model) {
+      LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
+                << trace_world_size_ << " stage=forward_exit hidden_states="
+                << deepseek_v4_tensor_shape_string(hidden_states);
+    }
     return ModelOutput(hidden_states, residual_out);
   }
 
@@ -1536,6 +1607,8 @@ class DeepseekV4ModelImpl
   int64_t index_head_dim_ = 0;
   int64_t index_topk_ = 512;
   torch::Device device_{torch::kCPU};
+  int32_t trace_rank_ = 0;
+  int32_t trace_world_size_ = 1;
 
   // DSA cache group info: built once at model init from compress_ratios
   // caches_info_[layer_id] = vector of DSACacheInfo for each cache in that

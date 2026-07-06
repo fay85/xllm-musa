@@ -21,6 +21,8 @@ limitations under the License.
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <cstdlib>
+#include <sstream>
 #include <vector>
 
 #include "common/global_flags.h"
@@ -38,6 +40,31 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+bool dsv4_musa_model_trace_enabled() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_MODEL_TRACE");
+  return env != nullptr && std::string(env) != "0";
+}
+
+std::string tensor_shape_string(const torch::Tensor& tensor) {
+  if (!tensor.defined()) {
+    return "<undef>";
+  }
+  std::ostringstream os;
+  os << "[";
+  for (int64_t i = 0; i < tensor.dim(); ++i) {
+    if (i > 0) {
+      os << ",";
+    }
+    os << tensor.size(i);
+  }
+  os << "]";
+  return os.str();
+}
+
+std::string device_string(const Device& device) {
+  return Device::type_str() + ":" + std::to_string(device.index());
+}
 
 int32_t get_num_decode_seqs_for_schedule_overlap(const ForwardInput& input) {
   if (input.sampling_params.sample_idxes.defined()) {
@@ -181,15 +208,38 @@ void WorkerService::step(ForwardInput& fwd_input,
                          torch::Tensor& src_seq_idxes,
                          torch::Tensor& out_tokens,
                          torch::Tensor& out_logprobs) {
+  const bool trace = dsv4_musa_model_trace_enabled();
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_WORKER_SERVICE] device=" << device_string(device_)
+              << " stage=step_enter tokens="
+              << tensor_shape_string(fwd_input.token_ids)
+              << " positions=" << tensor_shape_string(fwd_input.positions)
+              << " host_buffer_has_layout="
+              << fwd_input.input_host_buffer_has_layout;
+  }
   const bool use_default_stream =
       !options_.enable_schedule_overlap() && options_.backend() == "llm";
   if (options_.enable_schedule_overlap()) {
     stabilize_schedule_overlap_host_views(fwd_input);
   }
   // execute model
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_WORKER_SERVICE] device=" << device_string(device_)
+              << " stage=step_async_begin";
+  }
   auto future = worker_->step_async(fwd_input);
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_WORKER_SERVICE] device=" << device_string(device_)
+              << " stage=step_async_returned";
+  }
   if (!options_.enable_schedule_overlap()) {
     auto forward_outputs = std::move(future).get();
+    if (trace) {
+      LOG(INFO) << "[DSV4_MUSA_WORKER_SERVICE] device="
+                << device_string(device_)
+                << " stage=step_future_done has_output="
+                << forward_outputs.has_value();
+    }
     // convert ForwardOutput to proto::ForwardOutput which contain Tokens.
     if (forward_outputs) {
       DCHECK(forward_outputs.has_value()) << "Failed to execute model";
@@ -717,10 +767,27 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
         ForwardInput forward_input;
         CHECK(pb_forward_input->has_packed_input())
             << "ForwardInput must be sent via packed_input";
+        const bool trace = dsv4_musa_model_trace_enabled();
+        if (trace) {
+          LOG(INFO) << "[DSV4_MUSA_WORKER_SERVICE] device="
+                    << device_string(device_)
+                    << " stage=execute_model_unpack_begin payload_bytes="
+                    << pb_forward_input->packed_input().payload().size();
+        }
         packed_proto_to_forward_input(pb_forward_input->packed_input(),
                                       forward_input,
                                       device_,
                                       stream_.get());
+        if (trace) {
+          LOG(INFO) << "[DSV4_MUSA_WORKER_SERVICE] device="
+                    << device_string(device_)
+                    << " stage=execute_model_unpack_end tokens="
+                    << tensor_shape_string(forward_input.token_ids)
+                    << " positions="
+                    << tensor_shape_string(forward_input.positions)
+                    << " host_buffer_has_layout="
+                    << forward_input.input_host_buffer_has_layout;
+        }
 
         // model output
         torch::Tensor next_tokens;
@@ -750,6 +817,11 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
              src_seq_idxes,
              out_tokens,
              out_logprobs);
+        if (trace) {
+          LOG(INFO) << "[DSV4_MUSA_WORKER_SERVICE] device="
+                    << device_string(device_)
+                    << " stage=execute_model_step_done";
+        }
         // convert to proto output
         forward_output_to_proto(next_tokens,
                                 logprobs,

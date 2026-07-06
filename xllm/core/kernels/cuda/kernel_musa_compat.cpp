@@ -3,7 +3,43 @@
 #include "cuda_ops_api.h"
 #include "xattention/xattention_ops_api.h"
 
+namespace xllm::kernel::cuda {
+void act_and_mul(torch::Tensor out,
+                 torch::Tensor input,
+                 const std::string& act_mode,
+                 double swiglu_limit);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_compute_index(
+    const torch::Tensor& expert_id,
+    int64_t num_experts);
+torch::Tensor moe_combine_result(const torch::Tensor& gemm2,
+                                 const torch::Tensor& reduce_weight,
+                                 int64_t N,
+                                 int32_t topk);
+}
+
 namespace xllm::kernel::musa {
+void act_and_mul(torch::Tensor out,
+                 torch::Tensor input,
+                 const std::string& act_mode,
+                 double swiglu_limit) {
+  ::xllm::kernel::cuda::act_and_mul(
+      out, input, act_mode, swiglu_limit);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_compute_index(
+    const torch::Tensor& expert_id,
+    int64_t num_experts) {
+  return ::xllm::kernel::cuda::moe_compute_index(expert_id, num_experts);
+}
+
+torch::Tensor moe_combine_result(const torch::Tensor& gemm2,
+                                 const torch::Tensor& reduce_weight,
+                                 int64_t N,
+                                 int32_t topk) {
+  return ::xllm::kernel::cuda::moe_combine_result(
+      gemm2, reduce_weight, N, topk);
+}
+
 void block_copy(torch::Tensor key_cache_ptrs,
                 torch::Tensor value_cache_ptrs,
                 torch::Tensor src_block_indices,

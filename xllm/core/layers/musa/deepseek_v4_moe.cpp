@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "deepseek_v4_moe.h"
 
+#include <c10/musa/MUSAGuard.h>
+#include <cuda_runtime_api.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -82,6 +84,30 @@ bool dsv4_musa_grouped_fp4_gemm_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_moe_allreduce_sync_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_MOE_ALLREDUCE_SYNC");
+    if (env == nullptr || std::string(env).empty()) {
+      return true;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+void maybe_sync_musa_tensor(const torch::Tensor& tensor, const char* stage) {
+  if (!dsv4_musa_moe_allreduce_sync_enabled() || !tensor.defined() ||
+      tensor.device().is_cpu()) {
+    return;
+  }
+  c10::musa::MUSAGuard device_guard(tensor.device().index());
+  const musaError_t status = musaDeviceSynchronize();
+  CHECK_EQ(status, musaSuccess)
+      << "DeepSeek-V4 MUSA MoE sync failed at " << stage << ": "
+      << musaGetErrorString(status);
+}
+
 std::string dsv4_musa_grouped_fp4_gemm_backend() {
   const char* env = std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND");
   if (env == nullptr) {
@@ -94,8 +120,7 @@ std::string dsv4_musa_grouped_fp4_gemm_backend() {
 
 bool dsv4_musa_grouped_fp4_gemm_external_backend_enabled() {
   const std::string backend = dsv4_musa_grouped_fp4_gemm_backend();
-  return backend == "flashinfer" || backend == "trtllm" ||
-         backend == "mutlass";
+  return backend == "flashinfer" || backend == "trtllm";
 }
 
 bool dsv4_musa_flashinfer_fp4_preformat_enabled() {
@@ -772,7 +797,9 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
     if (dsv4_musa_trace_enabled()) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_ep_allreduce_begin";
     }
+    maybe_sync_musa_tensor(output, "moe_ep_allreduce_before");
     ep_pg_->allreduce(output);
+    maybe_sync_musa_tensor(output, "moe_ep_allreduce_after");
     if (dsv4_musa_trace_enabled()) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_ep_allreduce_end";
     }

@@ -181,12 +181,11 @@ DeepseekV4GateImpl::select_experts_fused_topk(
     return std::make_tuple(torch::Tensor(), torch::Tensor());
   }
 
-  // The xLLM CUDA/MUSA top-k kernel matches SGLang's sigmoid router path:
-  // select on sigmoid(logits) + correction_bias, output the unbiased selected
-  // weights, renormalize, then apply routed_scaling_factor. Keep softmax and
-  // sqrtsoftplus on the native path because their bias semantics differ across
-  // implementations.
-  if (score_func_to_norm_type(score_func_) != 1) {
+  // The xLLM CUDA/MUSA top-k kernels match SGLang's noaux_tc router semantics:
+  // select on score(logits) + correction_bias, output the unbiased selected
+  // weights, renormalize, then apply routed_scaling_factor.
+  const int64_t norm_type = score_func_to_norm_type(score_func_);
+  if (norm_type != 1 && norm_type != 2) {
     return std::make_tuple(torch::Tensor(), torch::Tensor());
   }
 
@@ -199,7 +198,7 @@ DeepseekV4GateImpl::select_experts_fused_topk(
   params.topk_group = 1;
   params.normalize = true;
   params.normed_by = "topk_logit";
-  params.scoring_func = "sigmoid";
+  params.scoring_func = norm_type == 1 ? "sigmoid" : "sqrtsoftplus";
   params.route_scale = route_scale_;
   params.e_score_correction_bias =
       bias_.to(torch::kFloat32).contiguous();

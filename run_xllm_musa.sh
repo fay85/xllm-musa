@@ -50,6 +50,12 @@ Options:
   --dp-size SIZE            Data parallel size (default: 1)
   --ep-size SIZE            Expert parallel size (default: 1)
   --cp-size SIZE            Context parallel size (default: 1)
+  --block-size SIZE         KV cache block size
+  --max-memory-utilization N
+                            KV/cache memory utilization passed to xLLM
+  --max-seqs-per-batch N    Maximum sequences per scheduler batch
+  --max-concurrent-requests N
+                            Maximum concurrent HTTP/generation requests
   --nnodes N                Number of nodes (default: 1)
   --node-rank R             Current node rank (default: 0)
   --master-node-addr ADDR   Master node address (default: 127.0.0.1:9748)
@@ -60,6 +66,11 @@ Environment overrides:
   MODEL_ROOT, MODEL_NAME, MODEL_PATH, XLLM_BIN, FLASHINFER_OPS_PATH,
   MUSA_BACKEND_INIT_SO, MUSA_VISIBLE_DEVICES, DEVICES, DP_SIZE, EP_SIZE,
   CP_SIZE, NNODES, NODE_RANK, MASTER_NODE_ADDR, ENABLE_SCHEDULE_OVERLAP,
+  BLOCK_SIZE, MAX_MEMORY_UTILIZATION, MAX_SEQS_PER_BATCH,
+  MAX_CONCURRENT_REQUESTS,
+  XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES, XLLM_DSV4_MUSA_SYNC_LAYER_STAGES,
+  XLLM_DSV4_MUSA_SYNC_TRACE, XLLM_DSV4_MUSA_ATTENTION_TP_BARRIER,
+  XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS,
   LD_PRELOAD, LOG_DIR
 EOF
 }
@@ -76,6 +87,10 @@ while [[ $# -gt 0 ]]; do
     --dp-size) DP_SIZE="$2"; shift 2 ;;
     --ep-size) EP_SIZE="$2"; shift 2 ;;
     --cp-size) CP_SIZE="$2"; shift 2 ;;
+    --block-size) BLOCK_SIZE="$2"; shift 2 ;;
+    --max-memory-utilization) MAX_MEMORY_UTILIZATION="$2"; shift 2 ;;
+    --max-seqs-per-batch) MAX_SEQS_PER_BATCH="$2"; shift 2 ;;
+    --max-concurrent-requests) MAX_CONCURRENT_REQUESTS="$2"; shift 2 ;;
     --nnodes) NNODES="$2"; shift 2 ;;
     --node-rank) NODE_RANK="$2"; shift 2 ;;
     --master-node-addr) MASTER_NODE_ADDR="$2"; shift 2 ;;
@@ -301,7 +316,7 @@ check_flashinfer_ops() {
 model_runtime_flags() {
   local model_name="$1"
   local model_type="$2"
-  MAX_SEQS_PER_BATCH=""
+  MAX_SEQS_PER_BATCH="${MAX_SEQS_PER_BATCH:-}"
   MAX_CONCURRENT_REQUESTS="${MAX_CONCURRENT_REQUESTS:-}"
 
   if [[ "$model_type" == "deepseek_v4" ]]; then
@@ -313,6 +328,22 @@ model_runtime_flags() {
     # per-layer compressor history. Scheduler overlap can advance/release
     # sequence state one step out of phase and contaminate repeated requests.
     ENABLE_SCHEDULE_OVERLAP="${ENABLE_SCHEDULE_OVERLAP:-false}"
+    # DeepSeek-V4 MUSA still relies on torch fallback ops across attention and
+    # MoE. Keep layer-level fences broad, but avoid attention-wide sync fences:
+    # long prefill can rank-skew and time out if every dense attention fallback
+    # stage is synchronously fenced.
+    if [[ -z "${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-}" ]]; then
+      export XLLM_DSV4_MUSA_SYNC_LAYER_STAGES="all"
+    fi
+    if [[ -z "${XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES:-}" ]]; then
+      export XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES="output_o_b_local_matmul,output_o_b_reduce,output_o_b_chunks_cat"
+    fi
+    if [[ -z "${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-}" ]]; then
+      export XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS="128"
+    fi
+    if [[ -z "${XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US:-}" ]]; then
+      export XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US="2000"
+    fi
     return
   fi
 
@@ -322,11 +353,11 @@ model_runtime_flags() {
 
   case "$model_name" in
     Qwen3.5-27B|Qwen3.5-27b|qwen3.5-27b)
-      MAX_SEQS_PER_BATCH="64"
+      MAX_SEQS_PER_BATCH="${MAX_SEQS_PER_BATCH:-64}"
       MAX_CONCURRENT_REQUESTS="${MAX_CONCURRENT_REQUESTS:-1}"
       ;;
     Qwen3.5-0.8B|Qwen3.5-0.8b)
-      MAX_SEQS_PER_BATCH="64"
+      MAX_SEQS_PER_BATCH="${MAX_SEQS_PER_BATCH:-64}"
       MAX_CONCURRENT_REQUESTS="${MAX_CONCURRENT_REQUESTS:-1}"
       ;;
     *)
@@ -352,6 +383,13 @@ preflight() {
   echo "==> Parallel:             dp=${DP_SIZE} ep=${EP_SIZE} cp=${CP_SIZE} nnodes=${NNODES} node_rank=${NODE_RANK}"
   echo "==> Block size:           ${BLOCK_SIZE:-<auto>}"
   echo "==> Schedule overlap:     ${ENABLE_SCHEDULE_OVERLAP:-true}"
+	  if [[ "$model_type" == "deepseek_v4" ]]; then
+	    echo "==> DSV4 layer sync:      ${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-<disabled>}"
+	    echo "==> DSV4 attention sync:  ${XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES:-<disabled>}"
+	    echo "==> DSV4 TP barrier:      ${XLLM_DSV4_MUSA_ATTENTION_TP_BARRIER:-<disabled>}"
+	    echo "==> DSV4 output chunk:    ${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-128}"
+	    echo "==> DSV4 sync delay us:   ${XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US:-0}"
+	  fi
   echo "==> MUSA_VISIBLE_DEVICES: ${MUSA_VISIBLE_DEVICES:-<unset>}"
   echo "==> HTTP port:            ${PORT}"
   echo "==> FLASHINFER_OPS_PATH:  ${FLASHINFER_OPS_PATH}"
@@ -491,11 +529,7 @@ run_xllm() {
   if [[ "$BACKGROUND" -eq 1 ]]; then
     mkdir -p "$LOG_DIR"
     echo "==> Starting xLLM in background; log: ${log_file}"
-    if command -v setsid >/dev/null 2>&1; then
-      setsid "${cmd[@]}" >"$log_file" 2>&1 < /dev/null &
-    else
-      nohup "${cmd[@]}" >"$log_file" 2>&1 < /dev/null &
-    fi
+    nohup "${cmd[@]}" >"$log_file" 2>&1 < /dev/null &
     local pid="$!"
     echo "==> PID: ${pid}"
     echo "==> Tail log: tail -f ${log_file}"

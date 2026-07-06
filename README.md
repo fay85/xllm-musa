@@ -158,6 +158,13 @@ Main changes:
   - FP4 expert weights stay packed as `int8`.
   - `F8_E8M0/ue8m0` scale tensors are converted to `float32` at load time.
   - Selected experts are unpacked and dequantized during MoE execution.
+  - FP4 unpack/dequant now uses a fused MUSA/CUDA-compatible kernel by default.
+- Adds SGLang-aligned MUSA MoE fast-path pieces:
+  - fused sigmoid router top-k for DeepSeek-V4 gate;
+  - fused route index generation (`moe_compute_index`);
+  - fused top-k weighted combine (`moe_combine_result`);
+  - fused clamped SwiGLU activation through `act_and_mul`;
+  - fused FP4 weight unpack/dequant for selected experts.
 - Adds MUSA FP8 fallback handling for normal linear weights.
 - Extends `run_xllm_musa.sh` with multi-card launch options, model-type
   detection, and DeepSeek-V4 runtime defaults.
@@ -167,9 +174,16 @@ Current implementation notes:
 - DeepSeek-V4 attention uses a torch fallback path with dense attention,
   compressed-KV fallback, SWA cache writes, and DSA metadata. It does not use a
   fused MUSA DSA/attention kernel yet.
-- DeepSeek-V4 MoE uses CPU-side expert bucketing, selected-expert FP4 unpack,
-  and normal matmul. It does not use fused dispatch/combine or native FP4 GEMM
-  yet.
+- DeepSeek-V4 MoE now avoids CPU-side expert bucketing by default and uses
+  fused MUSA/CUDA-compatible routing and combine kernels. Expert compute still
+  uses selected-expert FP4 unpack/dequant plus normal matmul; the unpack step is
+  fused, but native fused FP4/FP8 grouped GEMM is still future work.
+- Debug rollback switches:
+  - `XLLM_DSV4_MUSA_FUSED_TOPK=0` disables fused gate top-k.
+  - `XLLM_DSV4_MUSA_FUSED_ROUTE=0` disables fused route/combine and returns to
+    the older CPU bucketing fallback.
+  - `XLLM_DSV4_MUSA_FUSED_FP4_UNPACK=0` disables fused FP4 unpack/dequant and
+    returns to the older torch unpack fallback.
 - Schedule overlap is disabled by default for DeepSeek-V4 because the current
   compressed-attention fallback keeps per-layer compressor history.
 
@@ -179,12 +193,13 @@ Example 4-card launch:
 cd /data/nfs_shared/jiaming.wang/test/fhxllm/xllm-musa
 
 env XLLM_DSV4_MUSA_COMPRESS_FALLBACK=1 \
+  PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True \
   XLLM_BIN=/data/nfs_shared/jiaming.wang/test/fhxllm/xllm-musa/build/lib.linux-x86_64-cpython-310/xllm/xllm \
   MODEL_PATH=/data/nfs_shared/jiaming.wang/donwload/DeepSeek-V4-Flash \
   MODEL_NAME=DeepSeek-V4-Flash \
   FLASHINFER_OPS_PATH=/workspace/mate_cached_ops \
-  MUSA_VISIBLE_DEVICES=4,5,6,7 \
-  MAX_MEMORY_UTILIZATION=0.85 \
+  MUSA_VISIBLE_DEVICES=2,5,6,7 \
+  MAX_MEMORY_UTILIZATION=0.70 \
   MAX_SEQS_PER_BATCH=1 \
   MAX_CONCURRENT_REQUESTS=1 \
   bash run_xllm_musa.sh \
@@ -199,11 +214,13 @@ Use `--background` to keep the service running in the background:
 
 ```bash
 env XLLM_DSV4_MUSA_COMPRESS_FALLBACK=1 \
+  PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True \
   XLLM_BIN=/data/nfs_shared/jiaming.wang/test/fhxllm/xllm-musa/build/lib.linux-x86_64-cpython-310/xllm/xllm \
   MODEL_PATH=/data/nfs_shared/jiaming.wang/donwload/DeepSeek-V4-Flash \
   MODEL_NAME=DeepSeek-V4-Flash \
   FLASHINFER_OPS_PATH=/workspace/mate_cached_ops \
-  MUSA_VISIBLE_DEVICES=4,5,6,7 \
+  MUSA_VISIBLE_DEVICES=2,5,6,7 \
+  MAX_MEMORY_UTILIZATION=0.70 \
   bash run_xllm_musa.sh --background \
     --dp-size 1 \
     --ep-size 4 \
@@ -227,11 +244,139 @@ curl http://127.0.0.1:8030/v1/chat/completions \
   }'
 ```
 
+Fixed accuracy smoke for operator changes:
+
+```bash
+cd /data/nfs_shared/jiaming.wang/test/fhxllm/xllm-musa
+
+env XLLM_BIN=/data/nfs_shared/jiaming.wang/test/fhxllm/xllm-musa/build/lib.linux-x86_64-cpython-310/xllm/xllm \
+  MODEL_PATH=/data/nfs_shared/jiaming.wang/donwload/DeepSeek-V4-Flash \
+  MODEL_NAME=DeepSeek-V4-Flash \
+  FLASHINFER_OPS_PATH=/workspace/mate_cached_ops \
+  MUSA_VISIBLE_DEVICES=2,5,6,7 \
+  bash deepseek_v4_flash_accuracy_smoke.sh
+```
+
+By default the smoke script restarts xLLM for each fixed case
+(`ISOLATE_CASES=1`). Set `ISOLATE_CASES=0` to reuse one service for the
+selected cases; the default DeepSeek-V4 MUSA fences below are validated for
+the fixed same-service smoke suite.
+
+For DeepSeek-V4, `run_xllm_musa.sh` currently defaults
+`XLLM_DSV4_MUSA_SYNC_LAYER_STAGES=all`,
+`XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES=output_o_b_local_matmul,output_o_b_reduce,output_o_b_chunks_cat`,
+`XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS=128`, and
+`XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US=2000`. These settings keep the broad
+layer fences required by the current torch fallback path, but avoid
+attention-wide sync fences that can rank-skew long prefill. Set either sync
+variable to `0`, optionally with `XLLM_DSV4_MUSA_SYNC_TRACE=1`, to debug the
+raw async path.
+
+Default `smoke` cases:
+
+- short Chinese QA: expects `首都`
+- simple math extraction: expects `17`
+
+The fused baseline uses:
+
+- `fused`: `XLLM_DSV4_MUSA_FUSED_TOPK=1`,
+  `XLLM_DSV4_MUSA_FUSED_ROUTE=1`,
+  `XLLM_DSV4_MUSA_FUSED_FP4_UNPACK=1`; when
+  `XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1`, this uses the tiled grouped FP4 kernel.
+
+Use `--with-fallback` when you also want a second service for comparison.
+Fallback mode enables grouped FP4 GEMM and
+`XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_SERIAL=1` by default, so it compares the
+tiled grouped kernel against the serial grouped reference kernels.
+
+The experimental native grouped FP4 MoE path is opt-in:
+
+```bash
+XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1 \
+XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS=1 \
+bash deepseek_v4_flash_accuracy_smoke.sh
+```
+
+Current status: the grouped FP4 path is present for operator development but
+is not the stable default. Keep it opt-in until the grouped kernel is replaced
+by a real SGLang-aligned Mutlass/tensor-core grouped GEMM implementation and
+passes the fixed same-service smoke suite.
+
+This path keeps DeepSeek-V4-Flash expert weights in xLLM's packed FP4 layout
+and computes grouped MoE directly from local expert ids and top-k weights. It
+is currently intended for decode-token correctness checks. The default token
+gate is `1`, so prefill continues to use the already validated fused FP4
+unpack/dequant fallback; raising the gate for multi-token prefill is supported
+but currently much slower. The inner dot loops have been replaced by tiled MUSA
+kernels that use one block per assignment/intermediate element for `w13` and
+one block per token/hidden element for `w2`, with 256-thread reductions over
+the GEMM K dimension. This is still not a full Mutlass tensor-core FP4 grouped
+GEMM because the checkpoint uses xLLM's packed FP4 layout and per-32-column
+scales, but it removes the previous single-thread dot-loop fallback from the
+optimized grouped decode path. The serial grouped implementation is still
+available through `XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_SERIAL=1`. The older
+non-grouped fallback repeatedly dequantizes selected experts and is too slow
+for the default smoke, so it is opt-in.
+
+The kernel API also exposes a Mate-style FP8 blockwise grouped GEMM wrapper:
+
+- `kernel::MoeFp8BlockwiseGroupedGemmParams`
+- `kernel::moe_fp8_blockwise_grouped_gemm`
+- `cuda::moe_fp8_blockwise_grouped_gemm`
+
+This wrapper calls Mate's `ragged_moe_gemm_8bit` through TVM FFI and expects
+FP8 activations/weights plus fp32 block scales with granularity `(1,128,128)`.
+The current DeepSeek-V4-Flash checkpoint is FP4-packed for routed experts, so
+the FP8 wrapper is an operator path for future FP8 checkpoints or a separate
+activation/weight quantization path; it is not automatically used by the FP4
+model path.
+
+By default it runs the `smoke` suite: short Chinese QA and simple math.
+Reports are written under
+`log/accuracy_smoke_<timestamp>/` as `fused.json`; `fallback.json` is written
+when `--with-fallback` or `--fallback-only` is used.
+
+The longer decode/context checks are still fixed, but are opt-in because the
+current tiled grouped FP4 path can exceed the request timeout on those cases:
+
+```bash
+ACCURACY_SUITE=extended bash deepseek_v4_flash_accuracy_smoke.sh
+```
+
+`extended` includes short/structured multi-fact retrieval, a formatted
+multi-fact answer, and a roughly 3.7k-token long-context retrieval for marker
+`7429`; `ACCURACY_SUITE=all` runs both suites.
+
+To compare against the older full fallback routing path as well:
+
+```bash
+FALLBACK_GROUPED_FP4_GEMM=0 \
+FALLBACK_DISABLE_ALL_FUSED=1 \
+bash deepseek_v4_flash_accuracy_smoke.sh --fallback-only
+```
+
+`FALLBACK_DISABLE_ALL_FUSED=1` also disables grouped FP4 and fused FP4 unpack,
+and can be slow enough to exceed the default request timeout on
+DeepSeek-V4-Flash.
+
 Validation status on this branch:
 
-- 8-card `ep_size=8`: short prompt and long-context retrieval checks passed.
-- 4-card `ep_size=4`: service starts successfully, short prompt passed, and a
-  3765-token retrieval prompt returned the expected marker `7429`.
+- 4-card `ep_size=4`, fused baseline, same-service full accuracy suite passed
+  on July 6, 2026 with `MUSA_VISIBLE_DEVICES=4,5,6,7` and
+  `XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=0`:
+  `log/accuracy_defaults_all_4567_20260706_131501/fused.json`.
+  The suite covered short QA (`首都`), simple math (`17`), one-token math,
+  short multi-fact retrieval (`3142`), formatted multi-fact retrieval
+  (`海松|Kim|3142`), and a 3815-token long-context retrieval that returned
+  `7429`.
+- 8-card `ep_size=8`: default baseline smoke passed on July 2, 2026:
+  `short_qa_beijing` returned `首都`, and `simple_math_result_extract`
+  returned `17`.
+- Extended checks include the validated ~3.8k-token retrieval scale. An earlier
+  7.6k-token variant also passed once but later hit request timeout, so it is
+  not used as the default smoke case.
+- Grouped FP4 is still opt-in; the current tiled implementation is useful for
+  development but not stable enough to replace the baseline path.
 - These checks validate the current fallback path for basic and several
   long-context cases; they are not a full performance or exhaustive accuracy
   certification.
@@ -240,8 +385,10 @@ Validation status on this branch:
 
 - **Decode kernel routing**: the Tensor-Core decode path (`use_tensor_core=true`) is force-disabled on MUSA in `xllm/core/layers/cuda/base_attention_impl.cpp` (gated by `XLLM_TORCH_MUSA`). Mate's `paged_run` on the prefill URI throws `tvm::ffi::Error: Back optional access` for single-token decode shapes, so decode is routed through `run` on the dedicated `batch_decode_with_kv_cache_*` URI, matching the working 0526 reference path. Once Mate's paged-decode kernel handles `state.cu_seqlens_k == std::nullopt`, this gate can be removed to regain the Tensor-Core decode speedup.
 - **DeepSeek-V4-Flash performance**: the MUSA path is currently a correctness
-  fallback. Attention, MoE, KV cache, and Hyper-Connection still need fused MUSA
-  kernels for production performance.
+  fallback with partial MoE operator fusion. Attention, tensor-core/Mutlass FP4
+  grouped GEMM, KV cache, and Hyper-Connection still need fused MUSA kernels
+  for production performance. A tiled FP4 grouped path and a Mate FP8 blockwise
+  grouped GEMM API are present for incremental operator work.
 - **`third_party/hccl_transfer`** ships an embedded `.git` but has no `.gitmodules` entry (carried over from upstream `xllm-git-master`). `git submodule update --init` will not fetch it; not required for the MUSA build.
 
 ---

@@ -73,6 +73,39 @@ __launch_bounds__(TPB) __global__
   }
 }
 
+__device__ __forceinline__ float stable_softplus_for_topk(float x) {
+  if (x > 20.0f) {
+    return x;
+  }
+  if (x < -20.0f) {
+    return expf(x);
+  }
+  return log1pf(expf(x));
+}
+
+template <typename T, int TPB>
+__launch_bounds__(TPB) __global__
+    void moe_sqrtsoftplus(const T* input,
+                          const bool* finished,
+                          float* output,
+                          const int num_cols,
+                          const float* correction_bias) {
+  const int thread_row_offset = blockIdx.x * num_cols;
+  if ((finished != nullptr) && finished[blockIdx.x]) {
+    return;
+  }
+
+  for (int ii = threadIdx.x; ii < num_cols; ii += TPB) {
+    const int idx = thread_row_offset + ii;
+    float val = convert_to_float<T>(input[idx]);
+    val = sqrtf(fmaxf(stable_softplus_for_topk(val), 0.0f));
+    if (correction_bias != nullptr) {
+      val = val + correction_bias[ii];
+    }
+    output[idx] = val;
+  }
+}
+
 template <int TPB>
 __launch_bounds__(TPB) __global__
     void moe_topK(const float* inputs_after_sigmoid,
@@ -604,5 +637,99 @@ void topk_sigmoid(torch::Tensor& topk_weights,   // [num_tokens, topk]
   } else {
     LOG(FATAL) << "Unsupported gating_output dtype: " << dtype;
   }
+}
+
+void topk_sqrtsoftplus(
+    torch::Tensor& topk_weights,   // [num_tokens, topk]
+    torch::Tensor& topk_indices,   // [num_tokens, topk]
+    torch::Tensor& gating_output,  // [num_tokens, num_experts]
+    const bool renormalize,
+    const std::optional<torch::Tensor>& correction_bias) {
+  CHECK(gating_output.scalar_type() == at::ScalarType::Float ||
+        gating_output.scalar_type() == at::ScalarType::Half ||
+        gating_output.scalar_type() == at::ScalarType::BFloat16)
+      << "gating_output must be float32, float16, or bfloat16";
+  CHECK(gating_output.dim() == 2)
+      << "gating_output must be 2D tensor [num_tokens, num_experts]";
+  CHECK(topk_weights.dim() == 2)
+      << "topk_weights must be 2D tensor [num_tokens, topk]";
+  CHECK(topk_indices.dim() == 2)
+      << "topk_indices must be 2D tensor [num_tokens, topk]";
+  CHECK(gating_output.size(0) == topk_weights.size(0))
+      << "First dimension of topk_weights must match num_tokens in "
+         "gating_output";
+  CHECK(gating_output.size(0) == topk_indices.size(0))
+      << "First dimension of topk_indices must match num_tokens in "
+         "gating_output";
+  CHECK(topk_weights.size(-1) == topk_indices.size(-1))
+      << "Second dimension of topk_indices must match topk in topk_weights";
+  CHECK(topk_weights.size(-1) <= gating_output.size(-1))
+      << "topk must be less than or equal to num_experts";
+
+  const int num_experts = static_cast<int>(gating_output.size(-1));
+  const int num_tokens = static_cast<int>(gating_output.size(0));
+  const int topk = static_cast<int>(topk_weights.size(-1));
+  if (num_tokens == 0) {
+    return;
+  }
+  const int64_t workspace_size =
+      static_cast<int64_t>(num_tokens) * static_cast<int64_t>(num_experts);
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  auto score_workspace = torch::empty(
+      {workspace_size}, gating_output.options().dtype(at::ScalarType::Float));
+
+  const float* bias_ptr = nullptr;
+  if (correction_bias.has_value()) {
+    const torch::Tensor& bias_tensor = correction_bias.value();
+    CHECK(bias_tensor.dim() == 1)
+        << "correction_bias must be 1D tensor [num_experts]";
+    CHECK(bias_tensor.size(0) == num_experts)
+        << "correction_bias size must match num_experts";
+    CHECK(bias_tensor.scalar_type() == at::ScalarType::Float)
+        << "correction_bias must be float32, got " << bias_tensor.scalar_type();
+    bias_ptr = bias_tensor.data_ptr<float>();
+  }
+
+  static constexpr int kTpb = 256;
+  const at::ScalarType dtype = gating_output.scalar_type();
+  if (dtype == at::ScalarType::Float) {
+    moe_sqrtsoftplus<float, kTpb><<<num_tokens, kTpb, 0, stream>>>(
+        gating_output.data_ptr<float>(),
+        nullptr,
+        score_workspace.data_ptr<float>(),
+        num_experts,
+        bias_ptr);
+  } else if (dtype == at::ScalarType::Half) {
+    moe_sqrtsoftplus<__half, kTpb><<<num_tokens, kTpb, 0, stream>>>(
+        reinterpret_cast<const __half*>(gating_output.data_ptr<at::Half>()),
+        nullptr,
+        score_workspace.data_ptr<float>(),
+        num_experts,
+        bias_ptr);
+  } else if (dtype == at::ScalarType::BFloat16) {
+    moe_sqrtsoftplus<BFloat16Type, kTpb><<<num_tokens, kTpb, 0, stream>>>(
+        reinterpret_cast<const BFloat16Type*>(
+            gating_output.data_ptr<at::BFloat16>()),
+        nullptr,
+        score_workspace.data_ptr<float>(),
+        num_experts,
+        bias_ptr);
+  } else {
+    LOG(FATAL) << "Unsupported gating_output dtype: " << dtype;
+  }
+
+  moe_topK<kTpb><<<num_tokens, kTpb, 0, stream>>>(
+      score_workspace.data_ptr<float>(),
+      nullptr,
+      topk_weights.data_ptr<float>(),
+      topk_indices.data_ptr<int>(),
+      num_experts,
+      topk,
+      0,
+      num_experts,
+      renormalize,
+      bias_ptr);
 }
 }  // namespace xllm::kernel::cuda

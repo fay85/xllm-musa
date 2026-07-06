@@ -18,11 +18,20 @@ limitations under the License.
 #include <brpc/controller.h>
 #include <glog/logging.h>
 
+#include <cstdlib>
 #include <future>
 
 #include "common/global_flags.h"
 
 namespace xllm {
+namespace {
+
+bool dsv4_musa_model_trace_enabled() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_MODEL_TRACE");
+  return env != nullptr && std::string(env) != "0";
+}
+
+}  // namespace
 
 bool CommChannel::init_brpc(const std::string& server_address) {
   options_.connection_type = "pooled";
@@ -549,6 +558,15 @@ bool CommChannel::get_active_activation_memory_async(
 bool CommChannel::execute_model_with_brpc(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise) {
+  const bool trace = dsv4_musa_model_trace_enabled();
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=pack_begin tokens="
+              << (input.token_ids.defined() ? input.token_ids.numel() : -1)
+              << " positions="
+              << (input.positions.defined() ? input.positions.numel() : -1)
+              << " host_buffer_has_layout="
+              << input.input_host_buffer_has_layout;
+  }
   proto::ForwardInput pb_forward_input;
   auto* packed_input = pb_forward_input.mutable_packed_input();
   if (!forward_input_to_packed_proto(input, packed_input)) {
@@ -556,15 +574,30 @@ bool CommChannel::execute_model_with_brpc(
     promise.setValue(std::optional<RawForwardOutput>(std::nullopt));
     return false;
   }
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=pack_end payload_bytes="
+              << packed_input->payload().size();
+  }
 
   auto done = new ExecuteModelClosure();
   done->promise = std::move(promise);
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=stub_execute_begin payload_bytes="
+              << packed_input->payload().size();
+  }
   stub_->ExecuteModel(&done->cntl, &pb_forward_input, &done->pb_output, done);
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=stub_execute_dispatched";
+  }
   return true;
 }
 
 void ExecuteModelClosure::Run() {
   std::unique_ptr<ExecuteModelClosure> self_guard(this);
+  if (dsv4_musa_model_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=execute_closure_run failed="
+              << cntl.Failed();
+  }
 
   if (cntl.Failed()) {
     LOG(ERROR) << "Execute_model_async failed. Error code : "

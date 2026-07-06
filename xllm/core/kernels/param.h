@@ -432,6 +432,27 @@ struct DeepseekV4DenseAttentionDecodeParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct DeepseekV4GatherCacheParams {
+  // Paged DeepSeek-V4 cache. Shape: [num_blocks, block_size, 1, head_dim]
+  // or [num_blocks, block_size, head_dim].
+  torch::Tensor cache;
+  // Per-batch block table. Shape: [batch, max_blocks], dtype int32/int64.
+  torch::Tensor block_table;
+  int64_t sequence_index = 0;
+  int64_t kv_len = 0;
+  // Optional output tensor. Shape: [<=kv_len, head_dim].
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4HcPreCombineParams {
+  // Residual tensor after reshape. Shape: [num_tokens, hc_mult, hidden_size].
+  torch::Tensor x_hc;
+  // Pre branch weights. Shape: [num_tokens, hc_mult], dtype fp32.
+  torch::Tensor pre;
+  // Optional output tensor. Shape: [num_tokens, hidden_size].
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
 struct MoeFp8BlockwiseGroupedGemmParams {
   // FP8 token activations. Shape: [total_tokens, hidden_size].
   torch::Tensor input;

@@ -83,6 +83,18 @@ torch::Tensor deepseek_v4_dense_attention_decode(
     double softmax_scale,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
+torch::Tensor deepseek_v4_gather_cache(
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    int64_t sequence_index,
+    int64_t kv_len,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
+torch::Tensor deepseek_v4_hc_pre_combine(
+    const torch::Tensor& x_hc,
+    const torch::Tensor& pre,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
     const torch::Tensor& input,
     const torch::Tensor& input_scale,

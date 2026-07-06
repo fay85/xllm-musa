@@ -22,8 +22,10 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <utility>
 
 #include "common/global_flags.h"
@@ -36,6 +38,30 @@ limitations under the License.
 #include "util/hash_util.h"
 
 namespace xllm {
+namespace {
+
+bool dsv4_musa_model_trace_enabled() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_MODEL_TRACE");
+  return env != nullptr && std::string(env) != "0";
+}
+
+std::string tensor_shape_string(const torch::Tensor& tensor) {
+  if (!tensor.defined()) {
+    return "<undef>";
+  }
+  std::ostringstream os;
+  os << "[";
+  for (int64_t i = 0; i < tensor.dim(); ++i) {
+    if (i > 0) {
+      os << ",";
+    }
+    os << tensor.size(i);
+  }
+  os << "]";
+  return os.str();
+}
+
+}  // namespace
 
 RemoteWorker::RemoteWorker(int32_t global_rank,
                            const std::string& server_address,
@@ -174,11 +200,28 @@ folly::SemiFuture<std::optional<ForwardOutput>> RemoteWorker::step_async(
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
 RemoteWorker::step_remote_async(const ForwardInput& input) {
+  const bool trace = dsv4_musa_model_trace_enabled();
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_REMOTE] rank=" << global_rank_
+              << " stage=step_remote_async_enter device=" << device_.str()
+              << " tokens=" << tensor_shape_string(input.token_ids)
+              << " positions=" << tensor_shape_string(input.positions)
+              << " host_buffer_has_layout="
+              << input.input_host_buffer_has_layout;
+  }
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
       [this, input = std::move(input), promise = std::move(promise)]() mutable {
+        if (dsv4_musa_model_trace_enabled()) {
+          LOG(INFO) << "[DSV4_MUSA_REMOTE] rank=" << global_rank_
+                    << " stage=execute_model_async_begin";
+        }
         channel_->execute_model_async(input, promise);
+        if (dsv4_musa_model_trace_enabled()) {
+          LOG(INFO) << "[DSV4_MUSA_REMOTE] rank=" << global_rank_
+                    << " stage=execute_model_async_dispatched";
+        }
       });
   return future;
 }

@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <gtest/gtest.h>
+#include <torch/all.h>
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,14 @@ limitations under the License.
 #include "moe_topk.cuh"
 
 namespace xllm::kernel::cuda {
+
+void topk_sqrtsoftplus(
+    torch::Tensor& topk_weights,
+    torch::Tensor& topk_indices,
+    torch::Tensor& gating_output,
+    bool renormalize,
+    const std::optional<torch::Tensor>& correction_bias);
+
 namespace test {
 
 using namespace reduce_topk;
@@ -307,6 +316,88 @@ class ReduceTopKDeviceTest : public ::testing::Test {
     }
   }
 };
+
+float cpuStableSoftplus(float x) {
+  if (x > 20.0f) {
+    return x;
+  }
+  if (x < -20.0f) {
+    return std::exp(x);
+  }
+  return std::log1p(std::exp(x));
+}
+
+TEST_F(ReduceTopKDeviceTest, SqrtSoftplusTopKMatchesReference) {
+  constexpr int kNumTokens = 2;
+  constexpr int kNumExperts = 8;
+  constexpr int kTopK = 3;
+
+  const std::vector<float> logits = {
+      0.2f, -1.0f, 3.0f, 0.0f, 1.5f, -0.4f, 2.0f, -2.0f,
+      -3.0f, 4.0f, 0.5f, 1.0f, -0.2f, 2.5f, -1.5f, 0.1f};
+  const std::vector<float> bias = {
+      0.00f, 0.10f, -0.20f, 0.05f, 0.30f, -0.10f, 0.20f, 0.00f};
+
+  auto options = torch::TensorOptions().dtype(torch::kFloat32);
+  auto logits_cpu =
+      torch::from_blob(const_cast<float*>(logits.data()),
+                       {kNumTokens, kNumExperts},
+                       options)
+          .clone();
+  auto bias_cpu =
+      torch::from_blob(const_cast<float*>(bias.data()), {kNumExperts}, options)
+          .clone();
+  auto logits_dev = logits_cpu.to(torch::Device(torch::kPrivateUse1, 0));
+  auto bias_dev = bias_cpu.to(torch::Device(torch::kPrivateUse1, 0));
+  auto topk_weights =
+      torch::empty({kNumTokens, kTopK}, logits_dev.options());
+  auto topk_indices = torch::empty(
+      {kNumTokens, kTopK}, logits_dev.options().dtype(torch::kInt32));
+
+  topk_sqrtsoftplus(
+      topk_weights, topk_indices, logits_dev, true, bias_dev);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  auto weights_cpu = topk_weights.cpu().contiguous();
+  auto indices_cpu = topk_indices.cpu().contiguous();
+  const float* weights = weights_cpu.data_ptr<float>();
+  const int32_t* indices = indices_cpu.data_ptr<int32_t>();
+
+  for (int token = 0; token < kNumTokens; ++token) {
+    struct Candidate {
+      float biased_score;
+      float score;
+      int32_t index;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(kNumExperts);
+    for (int expert = 0; expert < kNumExperts; ++expert) {
+      const float logit = logits[token * kNumExperts + expert];
+      const float score = std::sqrt(std::max(cpuStableSoftplus(logit), 0.0f));
+      candidates.push_back({score + bias[expert], score, expert});
+    }
+    std::sort(candidates.begin(),
+              candidates.end(),
+              [](const Candidate& a, const Candidate& b) {
+                if (a.biased_score != b.biased_score) {
+                  return a.biased_score > b.biased_score;
+                }
+                return a.index < b.index;
+              });
+
+    float score_sum = 0.0f;
+    for (int k = 0; k < kTopK; ++k) {
+      score_sum += candidates[k].score;
+    }
+    for (int k = 0; k < kTopK; ++k) {
+      const int offset = token * kTopK + k;
+      EXPECT_EQ(indices[offset], candidates[k].index)
+          << "token=" << token << " k=" << k;
+      EXPECT_NEAR(weights[offset], candidates[k].score / score_sum, 1e-5f)
+          << "token=" << token << " k=" << k;
+    }
+  }
+}
 
 // ---------- Single-value reduceTopK tests ----------
 
