@@ -47,6 +47,9 @@ Important environment variables:
                            short-sequence paged decode fused kernel.
   XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN
                            Limits the experimental paged decode path; default: 512.
+                           Values above 512 are clamped unless
+                           XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_ALLOW_UNSAFE_LONG=1
+                           is also set for debugging.
   FALLBACK_GROUPED_FP4_GEMM=1 enables grouped FP4 in fallback mode; default: 1.
   FALLBACK_GROUPED_FP4_GEMM_SERIAL=1 uses the serial grouped reference kernels; default: 1.
   FALLBACK_FUSED_FP4_UNPACK=1 keeps the fused FP4 unpack kernel in non-grouped fallback mode.

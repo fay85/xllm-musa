@@ -30,6 +30,7 @@ namespace xllm::kernel::cuda {
 namespace {
 
 constexpr int32_t kDecodeAttentionBlockSize = 256;
+constexpr int64_t kWarpFusedSafeMaxTotalLen = 512;
 
 bool env_enabled(const char* name, bool default_value = false) {
   const char* value = std::getenv(name);
@@ -56,14 +57,29 @@ bool dsv4_paged_decode_warp_fused_enabled() {
   return env_enabled("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED");
 }
 
-int64_t dsv4_paged_decode_warp_fused_max_total_len() {
+bool dsv4_paged_decode_warp_fused_allow_unsafe_long() {
+  return env_enabled(
+      "XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_ALLOW_UNSAFE_LONG");
+}
+
+int64_t dsv4_paged_decode_warp_fused_requested_max_total_len() {
   const char* value =
       std::getenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN");
   if (value == nullptr || std::string(value).empty()) {
-    return int64_t{512};
+    return kWarpFusedSafeMaxTotalLen;
   }
   const int64_t parsed = std::atoll(value);
   return parsed > 0 ? parsed : int64_t{0};
+}
+
+int64_t dsv4_paged_decode_warp_fused_max_total_len() {
+  const int64_t requested =
+      dsv4_paged_decode_warp_fused_requested_max_total_len();
+  if (dsv4_paged_decode_warp_fused_allow_unsafe_long()) {
+    return requested;
+  }
+  return requested > 0 ? std::min<int64_t>(requested, kWarpFusedSafeMaxTotalLen)
+                       : int64_t{0};
 }
 
 template <typename scalar_t>
@@ -281,15 +297,15 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
         int64_t row_width,
         float softmax_scale,
         bool has_attn_sink) {
-  extern __shared__ float shared[];
-  float* scores = shared;
-  float* reduce = shared + kv_window_len + compressed_kv_len;
-
   const int64_t head = blockIdx.x;
   const int64_t total_len = kv_window_len + compressed_kv_len;
   if (head >= num_heads || total_len <= 0) {
     return;
   }
+
+  extern __shared__ float shared[];
+  float* scores = shared;
+  float* reduce = shared + total_len;
 
   constexpr int kWarpsPerBlock = kDecodeAttentionBlockSize / WARP_SIZE;
   const int warp_id = threadIdx.x / WARP_SIZE;
@@ -741,6 +757,21 @@ torch::Tensor deepseek_v4_paged_attention_decode(
 #if !defined(USE_DCU)
   const int64_t warp_fused_max_total_len =
       dsv4_paged_decode_warp_fused_max_total_len();
+  const int64_t warp_fused_requested_max_total_len =
+      dsv4_paged_decode_warp_fused_requested_max_total_len();
+  if (dsv4_paged_decode_trace_enabled() &&
+      dsv4_paged_decode_warp_fused_enabled() &&
+      warp_fused_requested_max_total_len != warp_fused_max_total_len &&
+      total_len > warp_fused_max_total_len) {
+    LOG(INFO) << "[DSV4_PAGED_DECODE] warp_fused skip unsafe long total_len="
+              << total_len
+              << " requested_max_total_len="
+              << warp_fused_requested_max_total_len
+              << " effective_max_total_len=" << warp_fused_max_total_len
+              << " set "
+                 "XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_ALLOW_UNSAFE_LONG=1 "
+                 "to debug long fused decode";
+  }
   if (dsv4_paged_decode_warp_fused_enabled() &&
       warp_fused_max_total_len > 0 && total_len <= warp_fused_max_total_len) {
     const dim3 fused_grid(num_heads);
@@ -752,7 +783,9 @@ torch::Tensor deepseek_v4_paged_attention_decode(
 
     if (dsv4_paged_decode_trace_enabled()) {
       LOG(INFO) << "[DSV4_PAGED_DECODE] warp_fused launch total_len="
-                << total_len << " shared_bytes=" << shared_bytes;
+                << total_len << " kv_window_len=" << kv_window_len
+                << " compressed_kv_len=" << compressed_kv_len
+                << " shared_bytes=" << shared_bytes;
     }
 
     if (block_table.scalar_type() == torch::kInt32) {
