@@ -52,6 +52,20 @@ bool dsv4_paged_decode_sync_enabled() {
   return enabled;
 }
 
+bool dsv4_paged_decode_warp_fused_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED");
+}
+
+int64_t dsv4_paged_decode_warp_fused_max_total_len() {
+  const char* value =
+      std::getenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN");
+  if (value == nullptr || std::string(value).empty()) {
+    return int64_t{512};
+  }
+  const int64_t parsed = std::atoll(value);
+  return parsed > 0 ? parsed : int64_t{0};
+}
+
 template <typename scalar_t>
 __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
     dsv4_dense_decode_scores_kernel(const scalar_t* __restrict__ q,
@@ -164,6 +178,29 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
 }
 
 template <typename index_t>
+__device__ __forceinline__ int64_t dsv4_paged_flat_row_from_table(
+    const index_t* __restrict__ block_table,
+    int64_t sequence_index,
+    int64_t logical_pos,
+    int64_t block_size,
+    int64_t num_blocks,
+    int64_t max_blocks_per_seq) {
+  const int64_t table_idx = logical_pos / block_size;
+  const int64_t block_offset = logical_pos % block_size;
+  if (table_idx < 0 || table_idx >= max_blocks_per_seq) {
+    return int64_t{-1};
+  }
+
+  int64_t block_id = static_cast<int64_t>(
+      block_table[sequence_index * max_blocks_per_seq + table_idx]);
+  int64_t flat = block_id * block_size + block_offset;
+  if ((flat < 0 || flat >= num_blocks * block_size) && block_id > 0) {
+    flat = (block_id - 1) * block_size + block_offset;
+  }
+  return (flat >= 0 && flat < num_blocks * block_size) ? flat : int64_t{-1};
+}
+
+template <typename index_t>
 __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
     dsv4_paged_row_indices_kernel(
         const index_t* __restrict__ block_table,
@@ -180,22 +217,162 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
   }
 
   const int64_t logical_pos = kv_start + token;
-  const int64_t table_idx = logical_pos / block_size;
-  const int64_t block_offset = logical_pos % block_size;
-  if (table_idx < 0 || table_idx >= max_blocks_per_seq) {
-    row_indices[token] = -1;
+  row_indices[token] = dsv4_paged_flat_row_from_table(block_table,
+                                                      sequence_index,
+                                                      logical_pos,
+                                                      block_size,
+                                                      num_blocks,
+                                                      max_blocks_per_seq);
+}
+
+#if !defined(USE_DCU)
+__device__ __forceinline__ float dsv4_warp_sum(float value) {
+  for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  }
+  return value;
+}
+
+__device__ __forceinline__ float dsv4_block_max(float value,
+                                                float* __restrict__ scratch) {
+  scratch[threadIdx.x] = value;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      scratch[threadIdx.x] =
+          fmaxf(scratch[threadIdx.x], scratch[threadIdx.x + stride]);
+    }
+    __syncthreads();
+  }
+  return scratch[0];
+}
+
+__device__ __forceinline__ float dsv4_block_sum(float value,
+                                                float* __restrict__ scratch) {
+  scratch[threadIdx.x] = value;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      scratch[threadIdx.x] += scratch[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  return scratch[0];
+}
+
+template <typename scalar_t, typename index_t>
+__global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
+    dsv4_paged_decode_warp_fused_kernel(
+        const scalar_t* __restrict__ q,
+        const scalar_t* __restrict__ cache,
+        const index_t* __restrict__ block_table,
+        const scalar_t* __restrict__ compressed_kv,
+        const float* __restrict__ attn_sink,
+        scalar_t* __restrict__ output,
+        int64_t sequence_index,
+        int64_t kv_start,
+        int64_t kv_window_len,
+        int64_t block_size,
+        int64_t num_blocks,
+        int64_t max_blocks_per_seq,
+        int64_t num_heads,
+        int64_t head_dim,
+        int64_t compressed_kv_len,
+        int64_t row_width,
+        float softmax_scale,
+        bool has_attn_sink) {
+  extern __shared__ float shared[];
+  float* scores = shared;
+  float* reduce = shared + kv_window_len + compressed_kv_len;
+
+  const int64_t head = blockIdx.x;
+  const int64_t total_len = kv_window_len + compressed_kv_len;
+  if (head >= num_heads || total_len <= 0) {
     return;
   }
 
-  int64_t block_id = static_cast<int64_t>(
-      block_table[sequence_index * max_blocks_per_seq + table_idx]);
-  int64_t flat = block_id * block_size + block_offset;
-  if ((flat < 0 || flat >= num_blocks * block_size) && block_id > 0) {
-    flat = (block_id - 1) * block_size + block_offset;
+  constexpr int kWarpsPerBlock = kDecodeAttentionBlockSize / WARP_SIZE;
+  const int warp_id = threadIdx.x / WARP_SIZE;
+  const int lane = threadIdx.x % WARP_SIZE;
+  const scalar_t* q_row = q + head * head_dim;
+
+  for (int64_t token = warp_id; token < total_len;
+       token += kWarpsPerBlock) {
+    bool row_valid = true;
+    const scalar_t* row = nullptr;
+    if (token < kv_window_len) {
+      const int64_t flat = dsv4_paged_flat_row_from_table(block_table,
+                                                          sequence_index,
+                                                          kv_start + token,
+                                                          block_size,
+                                                          num_blocks,
+                                                          max_blocks_per_seq);
+      row_valid = flat >= 0;
+      row = row_valid ? cache + flat * row_width : cache;
+    } else {
+      row = compressed_kv + (token - kv_window_len) * head_dim;
+    }
+
+    float sum = 0.0f;
+    if (row_valid) {
+      for (int64_t dim = lane; dim < head_dim; dim += WARP_SIZE) {
+        sum += convert_to_float(q_row[dim]) * convert_to_float(row[dim]);
+      }
+      sum = dsv4_warp_sum(sum);
+    }
+    if (lane == 0) {
+      scores[token] = row_valid ? sum * softmax_scale : -INFINITY;
+    }
   }
-  row_indices[token] =
-      (flat >= 0 && flat < num_blocks * block_size) ? flat : int64_t{-1};
+  __syncthreads();
+
+  float local_max = -INFINITY;
+  for (int64_t token = threadIdx.x; token < total_len; token += blockDim.x) {
+    local_max = fmaxf(local_max, scores[token]);
+  }
+  const float max_score = dsv4_block_max(local_max, reduce);
+
+  float local_denom = 0.0f;
+  for (int64_t token = threadIdx.x; token < total_len; token += blockDim.x) {
+    local_denom += expf(scores[token] - max_score);
+  }
+  float denom = dsv4_block_sum(local_denom, reduce);
+  if (threadIdx.x == 0 && has_attn_sink) {
+    reduce[0] = denom + expf(attn_sink[head] - max_score);
+  } else if (threadIdx.x == 0) {
+    reduce[0] = denom;
+  }
+  __syncthreads();
+  denom = fmaxf(reduce[0], 1.0e-20f);
+
+  scalar_t* out_head = output + head * head_dim;
+  for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
+    float acc = 0.0f;
+    for (int64_t token = 0; token < total_len; ++token) {
+      bool row_valid = true;
+      const scalar_t* row = nullptr;
+      if (token < kv_window_len) {
+        const int64_t flat = dsv4_paged_flat_row_from_table(block_table,
+                                                            sequence_index,
+                                                            kv_start + token,
+                                                            block_size,
+                                                            num_blocks,
+                                                            max_blocks_per_seq);
+        row_valid = flat >= 0;
+        row = row_valid ? cache + flat * row_width : cache;
+      } else {
+        row = compressed_kv + (token - kv_window_len) * head_dim;
+      }
+      if (!row_valid) {
+        continue;
+      }
+      const float prob = expf(scores[token] - max_score) / denom;
+      acc += prob * convert_to_float(row[dim]);
+    }
+    out_head[dim] = static_cast<scalar_t>(acc);
+  }
 }
+#endif  // !defined(USE_DCU)
 
 template <typename scalar_t>
 __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
@@ -560,6 +737,103 @@ torch::Tensor deepseek_v4_paged_attention_decode(
   }
 
   auto block_table_contig = block_table.to(cache.device()).contiguous();
+
+#if !defined(USE_DCU)
+  const int64_t warp_fused_max_total_len =
+      dsv4_paged_decode_warp_fused_max_total_len();
+  if (dsv4_paged_decode_warp_fused_enabled() &&
+      warp_fused_max_total_len > 0 && total_len <= warp_fused_max_total_len) {
+    const dim3 fused_grid(num_heads);
+    const dim3 fused_block(kDecodeAttentionBlockSize);
+    const size_t shared_bytes =
+        static_cast<size_t>(total_len + kDecodeAttentionBlockSize) *
+        sizeof(float);
+    const auto stream = c10::cuda::getCurrentCUDAStream();
+
+    if (dsv4_paged_decode_trace_enabled()) {
+      LOG(INFO) << "[DSV4_PAGED_DECODE] warp_fused launch total_len="
+                << total_len << " shared_bytes=" << shared_bytes;
+    }
+
+    if (block_table.scalar_type() == torch::kInt32) {
+      DISPATCH_FLOATING_TYPES(q.scalar_type(),
+                              "dsv4_paged_decode_warp_fused_i32",
+                              [&] {
+                                dsv4_paged_decode_warp_fused_kernel<scalar_t,
+                                                                    int32_t>
+                                    <<<fused_grid,
+                                       fused_block,
+                                       shared_bytes,
+                                       stream>>>(
+                                        q.data_ptr<scalar_t>(),
+                                        cache.data_ptr<scalar_t>(),
+                                        block_table_contig.data_ptr<int32_t>(),
+                                        has_compressed
+                                            ? compressed_kv.data_ptr<scalar_t>()
+                                            : nullptr,
+                                        has_sink ? attn_sink.data_ptr<float>()
+                                                 : nullptr,
+                                        out.data_ptr<scalar_t>(),
+                                        sequence_index,
+                                        kv_start,
+                                        kv_window_len,
+                                        block_size,
+                                        num_blocks,
+                                        max_blocks_per_seq,
+                                        num_heads,
+                                        head_dim,
+                                        compressed_kv_len,
+                                        row_width,
+                                        static_cast<float>(softmax_scale),
+                                        has_sink);
+                              });
+    } else {
+      DISPATCH_FLOATING_TYPES(q.scalar_type(),
+                              "dsv4_paged_decode_warp_fused_i64",
+                              [&] {
+                                dsv4_paged_decode_warp_fused_kernel<scalar_t,
+                                                                    int64_t>
+                                    <<<fused_grid,
+                                       fused_block,
+                                       shared_bytes,
+                                       stream>>>(
+                                        q.data_ptr<scalar_t>(),
+                                        cache.data_ptr<scalar_t>(),
+                                        block_table_contig.data_ptr<int64_t>(),
+                                        has_compressed
+                                            ? compressed_kv.data_ptr<scalar_t>()
+                                            : nullptr,
+                                        has_sink ? attn_sink.data_ptr<float>()
+                                                 : nullptr,
+                                        out.data_ptr<scalar_t>(),
+                                        sequence_index,
+                                        kv_start,
+                                        kv_window_len,
+                                        block_size,
+                                        num_blocks,
+                                        max_blocks_per_seq,
+                                        num_heads,
+                                        head_dim,
+                                        compressed_kv_len,
+                                        row_width,
+                                        static_cast<float>(softmax_scale),
+                                        has_sink);
+                              });
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (dsv4_paged_decode_sync_enabled()) {
+      if (dsv4_paged_decode_trace_enabled()) {
+        LOG(INFO) << "[DSV4_PAGED_DECODE] warp_fused sync begin";
+      }
+      C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+      if (dsv4_paged_decode_trace_enabled()) {
+        LOG(INFO) << "[DSV4_PAGED_DECODE] warp_fused sync done";
+      }
+    }
+    return out;
+  }
+#endif  // !defined(USE_DCU)
+
   auto row_indices = torch::empty({kv_window_len},
                                   torch::TensorOptions()
                                       .dtype(torch::kLong)

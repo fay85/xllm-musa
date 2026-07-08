@@ -43,6 +43,10 @@ Important environment variables:
   XLLM_DSV4_MUSA_SYNC_TRACE=1 logs every enabled sync point.
   XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1 enables the experimental grouped FP4 MoE path.
   XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS limits that path; default: 1.
+  XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED=1 enables the experimental
+                           short-sequence paged decode fused kernel.
+  XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN
+                           Limits the experimental paged decode path; default: 512.
   FALLBACK_GROUPED_FP4_GEMM=1 enables grouped FP4 in fallback mode; default: 1.
   FALLBACK_GROUPED_FP4_GEMM_SERIAL=1 uses the serial grouped reference kernels; default: 1.
   FALLBACK_FUSED_FP4_UNPACK=1 keeps the fused FP4 unpack kernel in non-grouped fallback mode.

@@ -17,6 +17,7 @@ limitations under the License.
 #include <c10/musa/MUSAFunctions.h>
 #include <torch/torch.h>
 
+#include <cstdlib>
 #include <optional>
 
 namespace xllm::kernel {
@@ -246,6 +247,48 @@ TEST_F(DeepseekV4PagedAttentionDecodeTest,
                                     compressed_kv,
                                     torch::Tensor(),
                                     softmax_scale);
+}
+
+TEST_F(DeepseekV4PagedAttentionDecodeTest,
+       WarpFusedPathMatchesGatherDenseReference) {
+  setenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED", "1", 1);
+  setenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN",
+         "4096",
+         1);
+
+  const int64_t num_blocks = 6;
+  const int64_t block_size = 4;
+  const int64_t head_dim = 16;
+  const int64_t num_heads = 5;
+  const int64_t sequence_index = 1;
+  const int64_t kv_len = 14;
+  const int64_t window_size = 9;
+  const double softmax_scale = 0.21;
+
+  auto fp32_opts =
+      torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  auto i32_opts = torch::TensorOptions().device(device_).dtype(torch::kInt32);
+
+  auto q = torch::randn({1, num_heads, head_dim}, fp32_opts) * 0.2;
+  auto cache =
+      torch::randn({num_blocks, block_size, 1, head_dim}, fp32_opts).contiguous();
+  auto block_table = torch::tensor({{0, 2, 3, 5}, {4, 1, 0, 3}}, i32_opts);
+  auto compressed_kv = torch::randn({5, head_dim}, fp32_opts) * 0.1;
+  auto attn_sink =
+      torch::tensor({0.01f, -0.03f, 0.02f, 0.04f, -0.02f}, fp32_opts);
+
+  expect_paged_matches_gather_dense(q,
+                                    cache,
+                                    block_table,
+                                    sequence_index,
+                                    kv_len,
+                                    window_size,
+                                    compressed_kv,
+                                    attn_sink,
+                                    softmax_scale);
+
+  unsetenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED");
+  unsetenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN");
 }
 
 }  // namespace
