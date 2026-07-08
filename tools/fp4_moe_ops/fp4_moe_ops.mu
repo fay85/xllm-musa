@@ -10,6 +10,7 @@
 #include <tvm/ffi/function.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cmath>
@@ -676,6 +677,11 @@ struct DequantWeightCacheKeyHash {
 struct DequantWeightCacheEntry {
   ffi::Tensor w13;
   ffi::Tensor w2;
+  int64_t bytes{0};
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool ready{false};
+  bool failed{false};
 };
 
 std::mutex g_dequant_weight_cache_mutex;
@@ -683,6 +689,51 @@ std::unordered_map<DequantWeightCacheKey,
                    std::shared_ptr<DequantWeightCacheEntry>,
                    DequantWeightCacheKeyHash>
     g_dequant_weight_cache;
+int64_t g_dequant_weight_cache_bytes = 0;
+
+inline int64_t dtype_bytes(DLDataType dtype) {
+  return (static_cast<int64_t>(dtype.bits) * dtype.lanes + 7) / 8;
+}
+
+inline int64_t dequant_weight_cache_entry_bytes(ffi::TensorView input,
+                                                ffi::TensorView w13_packed) {
+  const int64_t num_experts = w13_packed.size(0);
+  const int64_t hidden_size = input.size(1);
+  const int64_t local_intermediate_size = w13_packed.size(1) / 2;
+  const int64_t w13_elements =
+      num_experts * 2 * local_intermediate_size * hidden_size;
+  const int64_t w2_elements =
+      num_experts * hidden_size * local_intermediate_size;
+  return (w13_elements + w2_elements) * dtype_bytes(input.dtype());
+}
+
+inline bool dequant_weight_cache_has_capacity(int64_t entry_bytes) {
+  const int64_t default_max_entry_bytes = 1LL * 1024 * 1024 * 1024;
+  const int64_t max_entry_bytes =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_MAX_ENTRY_BYTES",
+                default_max_entry_bytes);
+  if (max_entry_bytes > 0 && entry_bytes > max_entry_bytes) {
+    return false;
+  }
+
+  const int64_t max_entries =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_MAX_ENTRIES", 1);
+  if (max_entries > 0 &&
+      static_cast<int64_t>(g_dequant_weight_cache.size()) >= max_entries) {
+    return false;
+  }
+
+  const int64_t default_max_bytes = 4LL * 1024 * 1024 * 1024;
+  const int64_t max_bytes =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_MAX_BYTES",
+                default_max_bytes);
+  if (max_bytes > 0 &&
+      g_dequant_weight_cache_bytes + entry_bytes > max_bytes) {
+    return false;
+  }
+
+  return true;
+}
 
 inline DequantWeightCacheKey make_dequant_weight_cache_key(
     ffi::TensorView input,
@@ -710,24 +761,14 @@ inline DequantWeightCacheKey make_dequant_weight_cache_key(
 }
 
 template <typename scalar_t>
-std::shared_ptr<DequantWeightCacheEntry> get_or_create_dequant_weight_cache(
+void populate_dequant_weight_cache_entry(
+    const std::shared_ptr<DequantWeightCacheEntry>& entry,
     ffi::TensorView input,
     ffi::TensorView w13_packed,
     ffi::TensorView w13_scale,
     ffi::TensorView w2_packed,
     ffi::TensorView w2_scale,
     musaStream_t stream) {
-  const DequantWeightCacheKey key =
-      make_dequant_weight_cache_key(input, w13_packed, w13_scale, w2_packed,
-                                    w2_scale);
-
-  std::lock_guard<std::mutex> lock(g_dequant_weight_cache_mutex);
-  auto it = g_dequant_weight_cache.find(key);
-  if (it != g_dequant_weight_cache.end()) {
-    return it->second;
-  }
-
-  auto entry = std::make_shared<DequantWeightCacheEntry>();
   const int64_t num_experts = w13_packed.size(0);
   const int64_t hidden_size = input.size(1);
   const int64_t local_intermediate_size = w13_packed.size(1) / 2;
@@ -780,8 +821,69 @@ std::shared_ptr<DequantWeightCacheEntry> get_or_create_dequant_weight_cache(
   TVM_FFI_ICHECK_EQ(sync_status, musaSuccess)
       << "fp4_grouped_moe cached weight dequant sync failed: "
       << musaGetErrorString(sync_status);
+}
 
-  g_dequant_weight_cache.emplace(key, entry);
+template <typename scalar_t>
+std::shared_ptr<DequantWeightCacheEntry> get_or_create_dequant_weight_cache(
+    ffi::TensorView input,
+    ffi::TensorView w13_packed,
+    ffi::TensorView w13_scale,
+    ffi::TensorView w2_packed,
+    ffi::TensorView w2_scale,
+    musaStream_t stream) {
+  const DequantWeightCacheKey key =
+      make_dequant_weight_cache_key(input, w13_packed, w13_scale, w2_packed,
+                                    w2_scale);
+
+  std::shared_ptr<DequantWeightCacheEntry> entry;
+  bool should_populate = false;
+  {
+    std::lock_guard<std::mutex> lock(g_dequant_weight_cache_mutex);
+    auto it = g_dequant_weight_cache.find(key);
+    if (it != g_dequant_weight_cache.end()) {
+      entry = it->second;
+    } else {
+      const int64_t entry_bytes =
+          dequant_weight_cache_entry_bytes(input, w13_packed);
+      if (!dequant_weight_cache_has_capacity(entry_bytes)) {
+        return nullptr;
+      }
+      entry = std::make_shared<DequantWeightCacheEntry>();
+      entry->bytes = entry_bytes;
+      g_dequant_weight_cache.emplace(key, entry);
+      g_dequant_weight_cache_bytes += entry->bytes;
+      should_populate = true;
+    }
+  }
+
+  if (!should_populate) {
+    std::unique_lock<std::mutex> lock(entry->mutex);
+    entry->cv.wait(lock, [&entry]() { return entry->ready || entry->failed; });
+    return entry->failed ? nullptr : entry;
+  }
+
+  try {
+    populate_dequant_weight_cache_entry<scalar_t>(entry,
+                                                  input,
+                                                  w13_packed,
+                                                  w13_scale,
+                                                  w2_packed,
+                                                  w2_scale,
+                                                  stream);
+    {
+      std::lock_guard<std::mutex> lock(entry->mutex);
+      entry->ready = true;
+    }
+    entry->cv.notify_all();
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lock(entry->mutex);
+      entry->failed = true;
+    }
+    entry->cv.notify_all();
+    throw;
+  }
+
   return entry;
 }
 
@@ -944,6 +1046,9 @@ bool launch_fp4_grouped_moe_mate_16bit_cached(
   if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE", false)) {
     return false;
   }
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_UNSAFE", false)) {
+    return false;
+  }
 
   const int64_t num_tokens = input.size(0);
   const int64_t hidden_size = input.size(1);
@@ -1089,6 +1194,9 @@ bool launch_fp4_grouped_moe_mate_16bit_cached(
                                                   w2_packed,
                                                   w2_scale,
                                                   stream);
+  if (weight_cache == nullptr) {
+    return false;
+  }
 
   auto gate_up =
       alloc_tensor(ffi::Shape{grouped_rows, 2 * local_intermediate_size},

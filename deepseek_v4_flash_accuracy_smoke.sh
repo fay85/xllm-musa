@@ -44,6 +44,19 @@ Important environment variables:
   XLLM_DSV4_MUSA_SYNC_TRACE=1 logs every enabled sync point.
   XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1 enables the experimental grouped FP4 MoE path.
   XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS limits that path; default: 1.
+  XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE=1 arms the optional cached Mate16
+                           FP4 MoE backend inside fp4_moe_ops.so.
+                           It is currently for single-op debugging only.
+  XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_UNSAFE=1 is also required to run the
+                           cached Mate16 path; do not enable it for accuracy
+                           smoke/full-service validation yet.
+  XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_MAX_ENTRY_BYTES
+                           Limits one cached dequantized weight entry; default: 1GiB.
+                           Full-size DSV4 entries normally exceed this and fall back.
+  XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_MAX_ENTRIES
+                           Limits cached dequantized weight entries; default: 1.
+  XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_MAX_BYTES
+                           Limits cached dequantized weight bytes; default: 4GiB.
   XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED=1 enables the experimental
                            short-sequence paged decode fused kernel.
   XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN
