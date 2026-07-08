@@ -33,8 +33,9 @@ Important environment variables:
   ACCURACY_CASES           Optional comma-separated case names to run.
   ISOLATE_CASES            Default: 1; set to 0 to reuse one service for selected cases.
   XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES
-                           Defaulted by run_xllm_musa.sh to q_a_proj plus split
-                           wo_b local/reduce sync stages for DeepSeek-V4.
+                           Defaulted by run_xllm_musa.sh to 0 for DeepSeek-V4.
+                           Set explicit stage names only when debugging async
+                           attention/output-projection failures.
   XLLM_DSV4_MUSA_SPLIT_OB_PROJ
                            Defaulted by run_xllm_musa.sh to 1 for DeepSeek-V4 to split
                            wo_b into local matmul plus explicit TP reduce.

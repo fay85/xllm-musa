@@ -329,9 +329,9 @@ model_runtime_flags() {
     # sequence state one step out of phase and contaminate repeated requests.
     ENABLE_SCHEDULE_OVERLAP="${ENABLE_SCHEDULE_OVERLAP:-false}"
     # DeepSeek-V4 MUSA still relies on torch fallback ops across attention and
-    # MoE. Keep layer-level fences broad, but avoid attention-wide sync fences:
-    # long prefill can rank-skew and time out if every dense attention fallback
-    # stage is synchronously fenced.
+    # MoE. Keep layer-level fences broad, but keep attention-stage fences
+    # opt-in only: long prefill/decode can rank-skew and trip the MUSA watchdog
+    # when output projection all-reduce is synchronously fenced.
     if [[ -z "${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-}" ]]; then
       export XLLM_DSV4_MUSA_SYNC_LAYER_STAGES="all"
     fi
@@ -339,7 +339,7 @@ model_runtime_flags() {
       export XLLM_DSV4_MUSA_SPLIT_OB_PROJ="1"
     fi
     if [[ -z "${XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES:-}" ]]; then
-      export XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES="q_a_proj,output_o_b_local_matmul,output_o_b_reduce,output_o_b_chunks_cat"
+      export XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES="0"
     fi
     if [[ -z "${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-}" ]]; then
       export XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS="128"
