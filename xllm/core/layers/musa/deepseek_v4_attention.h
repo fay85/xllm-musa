@@ -76,6 +76,12 @@ class DSAttentionImpl : public torch::nn::Module {
                              const torch::Tensor& block_table,
                              int64_t sequence_index,
                              int64_t kv_len) const;
+  torch::Tensor paged_dense_attention(const torch::Tensor& q,
+                                      const torch::Tensor& cache,
+                                      const torch::Tensor& block_table,
+                                      int64_t sequence_index,
+                                      int64_t kv_len,
+                                      const torch::Tensor& compressed_kv) const;
   torch::Tensor dense_attention(const torch::Tensor& q,
                                 const torch::Tensor& kv,
                                 const torch::Tensor& compressed_kv,

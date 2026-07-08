@@ -432,6 +432,27 @@ struct DeepseekV4DenseAttentionDecodeParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct DeepseekV4PagedAttentionDecodeParams {
+  // Single-token query. Shape: [1, num_heads, head_dim].
+  torch::Tensor q;
+  // Paged sliding-window KV cache. Shape: [num_blocks, block_size, 1, head_dim]
+  // or [num_blocks, block_size, head_dim].
+  torch::Tensor cache;
+  // Per-batch block table. Shape: [batch, max_blocks], dtype int32/int64.
+  torch::Tensor block_table;
+  int64_t sequence_index = 0;
+  int64_t kv_len = 0;
+  // If positive, only the last window_size KV rows are used.
+  int64_t window_size = 0;
+  // Optional compressed KV rows. Shape: [compressed_kv_len, head_dim].
+  torch::Tensor compressed_kv;
+  // Optional per-head attention sink. Shape: [num_heads], dtype fp32.
+  torch::Tensor attn_sink;
+  double softmax_scale = 1.0;
+  // Optional output tensor. Shape: [1, num_heads, head_dim].
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
 struct DeepseekV4GatherCacheParams {
   // Paged DeepSeek-V4 cache. Shape: [num_blocks, block_size, 1, head_dim]
   // or [num_blocks, block_size, head_dim].

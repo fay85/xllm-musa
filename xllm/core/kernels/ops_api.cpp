@@ -477,6 +477,24 @@ torch::Tensor deepseek_v4_dense_attention_decode(
 #endif
 }
 
+torch::Tensor deepseek_v4_paged_attention_decode(
+    DeepseekV4PagedAttentionDecodeParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_paged_attention_decode(params.q,
+                                                  params.cache,
+                                                  params.block_table,
+                                                  params.sequence_index,
+                                                  params.kv_len,
+                                                  params.window_size,
+                                                  params.compressed_kv,
+                                                  params.attn_sink,
+                                                  params.softmax_scale,
+                                                  params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor deepseek_v4_gather_cache(DeepseekV4GatherCacheParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   return cuda::deepseek_v4_gather_cache(params.cache,

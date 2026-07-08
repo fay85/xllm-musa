@@ -58,6 +58,18 @@ cc_test(
 
 cc_test(
   NAME
+    deepseek_v4_paged_attention_decode_test
+  SRCS
+    deepseek_v4_paged_attention_decode_test.cpp
+  DEPS
+    :cuda_kernels
+    torch
+    GTest::gtest_main
+    glog::glog
+)
+
+cc_test(
+  NAME
     cutlass_scaled_mm_test
   SRCS
     cutlass_scaled_mm_test.cpp

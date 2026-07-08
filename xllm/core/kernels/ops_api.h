@@ -61,6 +61,9 @@ torch::Tensor moe_fp4_grouped_gemm(MoeFp4GroupedGemmParams& params);
 torch::Tensor deepseek_v4_dense_attention_decode(
     DeepseekV4DenseAttentionDecodeParams& params);
 
+torch::Tensor deepseek_v4_paged_attention_decode(
+    DeepseekV4PagedAttentionDecodeParams& params);
+
 torch::Tensor deepseek_v4_gather_cache(DeepseekV4GatherCacheParams& params);
 
 torch::Tensor deepseek_v4_hc_pre_combine(

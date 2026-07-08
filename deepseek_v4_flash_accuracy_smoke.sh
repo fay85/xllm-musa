@@ -33,9 +33,13 @@ Important environment variables:
   ACCURACY_CASES           Optional comma-separated case names to run.
   ISOLATE_CASES            Default: 1; set to 0 to reuse one service for selected cases.
   XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES
-                           Defaulted by run_xllm_musa.sh to output_o_b_proj for DeepSeek-V4.
+                           Defaulted by run_xllm_musa.sh to q_a_proj plus split
+                           wo_b local/reduce sync stages for DeepSeek-V4.
+  XLLM_DSV4_MUSA_SPLIT_OB_PROJ
+                           Defaulted by run_xllm_musa.sh to 1 for DeepSeek-V4 to split
+                           wo_b into local matmul plus explicit TP reduce.
   XLLM_DSV4_MUSA_SYNC_LAYER_STAGES
-                           Defaulted by run_xllm_musa.sh to after_ffn_hc_post for DeepSeek-V4.
+                           Defaulted by run_xllm_musa.sh to all for DeepSeek-V4.
   XLLM_DSV4_MUSA_SYNC_TRACE=1 logs every enabled sync point.
   XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1 enables the experimental grouped FP4 MoE path.
   XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS limits that path; default: 1.

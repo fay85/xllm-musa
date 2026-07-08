@@ -335,8 +335,11 @@ model_runtime_flags() {
     if [[ -z "${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-}" ]]; then
       export XLLM_DSV4_MUSA_SYNC_LAYER_STAGES="all"
     fi
+    if [[ -z "${XLLM_DSV4_MUSA_SPLIT_OB_PROJ:-}" ]]; then
+      export XLLM_DSV4_MUSA_SPLIT_OB_PROJ="1"
+    fi
     if [[ -z "${XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES:-}" ]]; then
-      export XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES="output_o_b_local_matmul,output_o_b_reduce,output_o_b_chunks_cat"
+      export XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES="q_a_proj,output_o_b_local_matmul,output_o_b_reduce,output_o_b_chunks_cat"
     fi
     if [[ -z "${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-}" ]]; then
       export XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS="128"
@@ -387,6 +390,7 @@ preflight() {
 	    echo "==> DSV4 layer sync:      ${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-<disabled>}"
 	    echo "==> DSV4 attention sync:  ${XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES:-<disabled>}"
 	    echo "==> DSV4 TP barrier:      ${XLLM_DSV4_MUSA_ATTENTION_TP_BARRIER:-<disabled>}"
+	    echo "==> DSV4 split o_b proj:  ${XLLM_DSV4_MUSA_SPLIT_OB_PROJ:-0}"
 	    echo "==> DSV4 output chunk:    ${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-128}"
 	    echo "==> DSV4 sync delay us:   ${XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US:-0}"
 	  fi

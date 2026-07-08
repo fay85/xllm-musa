@@ -104,6 +104,31 @@ bool dsv4_musa_fused_cache_gather_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_paged_dense_decode_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE");
+    if (env == nullptr || std::string(env).empty()) {
+      return false;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+int64_t dsv4_musa_paged_dense_decode_max_total_len() {
+  static const int64_t max_total_len = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN");
+    if (env == nullptr || std::string(env).empty()) {
+      return int64_t{0};
+    }
+    const int64_t parsed = std::atoll(env);
+    return parsed > 0 ? parsed : int64_t{0};
+  }();
+  return max_total_len;
+}
+
 bool dsv4_musa_split_ob_proj_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_SPLIT_OB_PROJ");
@@ -777,6 +802,81 @@ torch::Tensor DSAttentionImpl::gather_cache(const torch::Tensor& cache,
   return flat_cache.index_select(/*dim=*/0, idx);
 }
 
+torch::Tensor DSAttentionImpl::paged_dense_attention(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    int64_t sequence_index,
+    int64_t kv_len,
+    const torch::Tensor& compressed_kv) const {
+  if (!dsv4_musa_paged_dense_decode_enabled() ||
+      !dsv4_musa_fused_dense_decode_enabled()) {
+    return torch::Tensor();
+  }
+  if (!q.defined() || !cache.defined() || !block_table.defined() ||
+      kv_len <= 0 || q.dim() != 3 || q.size(0) != 1 ||
+      block_table.dim() != 2 || sequence_index < 0 ||
+      sequence_index >= block_table.size(0) || cache.dim() < 3 ||
+      !cache.is_contiguous()) {
+    return torch::Tensor();
+  }
+  if (q.size(2) != cache.size(cache.dim() - 1) ||
+      q.scalar_type() != cache.scalar_type()) {
+    return torch::Tensor();
+  }
+  if (block_table.scalar_type() != torch::kInt32 &&
+      block_table.scalar_type() != torch::kInt64) {
+    return torch::Tensor();
+  }
+
+  torch::Tensor cmp_2d;
+  if (compressed_kv.defined() && compressed_kv.numel() > 0) {
+    if (compressed_kv.size(compressed_kv.dim() - 1) != q.size(2)) {
+      return torch::Tensor();
+    }
+    cmp_2d = compressed_kv.reshape(
+        {-1, compressed_kv.size(compressed_kv.dim() - 1)});
+  }
+
+  const int64_t max_total_len =
+      dsv4_musa_paged_dense_decode_max_total_len();
+  if (max_total_len > 0) {
+    const int64_t effective_kv_len =
+        std::min<int64_t>(kv_len, block_table.size(1) * cache.size(1));
+    const int64_t kv_window_len =
+        window_size_ > 0 ? std::min<int64_t>(effective_kv_len, window_size_)
+                         : effective_kv_len;
+    const int64_t compressed_len = cmp_2d.defined() ? cmp_2d.size(0) : 0;
+    const int64_t total_len = kv_window_len + compressed_len;
+    if (total_len > max_total_len) {
+      if (dsv4_musa_trace_enabled()) {
+        LOG(INFO) << "[DSV4_MUSA_TRACE] paged_dense_attention_fallback "
+                  << "total_len=" << total_len
+                  << " max_total_len=" << max_total_len
+                  << " kv_window_len=" << kv_window_len
+                  << " compressed_len=" << compressed_len;
+      }
+      return torch::Tensor();
+    }
+  }
+
+  ::xllm::kernel::DeepseekV4PagedAttentionDecodeParams params;
+  params.q = q.contiguous();
+  params.cache = cache;
+  params.block_table = block_table;
+  params.sequence_index = sequence_index;
+  params.kv_len = kv_len;
+  params.window_size = window_size_;
+  params.compressed_kv =
+      cmp_2d.defined() ? cmp_2d.to(q.dtype()).contiguous() : torch::Tensor();
+  params.attn_sink =
+      attn_sink_.defined()
+          ? attn_sink_.to(q.device()).to(torch::kFloat32).contiguous()
+          : torch::Tensor();
+  params.softmax_scale = softmax_scale_;
+  return ::xllm::kernel::deepseek_v4_paged_attention_decode(params);
+}
+
 torch::Tensor DSAttentionImpl::dense_attention(
     const torch::Tensor& q,
     const torch::Tensor& kv,
@@ -1444,9 +1544,12 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
     auto q_seq = q.slice(/*dim=*/0, /*start=*/q_start, /*end=*/q_end);
     torch::Tensor kv_seq;
     const bool use_current_prefill_kv = is_prefill && !is_chunked_prefill;
+    const bool use_paged_decode_attention =
+        !use_current_prefill_kv && dsv4_musa_paged_dense_decode_enabled() &&
+        dsv4_musa_fused_dense_decode_enabled();
     if (use_current_prefill_kv) {
       kv_seq = kv.slice(/*dim=*/0, /*start=*/q_start, /*end=*/q_end).squeeze(1);
-    } else {
+    } else if (!use_paged_decode_attention) {
       kv_seq = gather_cache(ori_kv,
                             swa_block_table,
                             static_cast<int64_t>(seq_idx),
@@ -1537,13 +1640,37 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
         use_current_prefill_kv
             ? 0
             : std::max<int64_t>(kv_lens[seq_idx] - seq_q_len, 0);
-    auto seq_output = dense_attention(q_seq,
-                                      kv_seq,
-                                      cmp_seq,
-                                      cmp_indices,
-                                      use_current_prefill_kv,
-                                      q_abs_start,
-                                      use_current_prefill_kv);
+    torch::Tensor seq_output;
+    if (use_paged_decode_attention) {
+      seq_output = paged_dense_attention(q_seq,
+                                         ori_kv,
+                                         swa_block_table,
+                                         static_cast<int64_t>(seq_idx),
+                                         kv_lens[seq_idx],
+                                         cmp_seq);
+      maybe_sync_attention_stage(layer_id_, "paged_dense_attention",
+                                 seq_output);
+    }
+    if (!seq_output.defined()) {
+      if (!kv_seq.defined()) {
+        kv_seq = gather_cache(ori_kv,
+                              swa_block_table,
+                              static_cast<int64_t>(seq_idx),
+                              kv_lens[seq_idx]);
+        maybe_sync_attention_stage(layer_id_, "gather_swa_cache", kv_seq);
+        if (!kv_seq.defined()) {
+          kv_seq =
+              kv.slice(/*dim=*/0, /*start=*/q_start, /*end=*/q_end).squeeze(1);
+        }
+      }
+      seq_output = dense_attention(q_seq,
+                                   kv_seq,
+                                   cmp_seq,
+                                   cmp_indices,
+                                   use_current_prefill_kv,
+                                   q_abs_start,
+                                   use_current_prefill_kv);
+    }
     maybe_sync_attention_stage(layer_id_, "seq_dense_attention", seq_output);
     if (trace_layer0) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] layer0 seq=" << seq_idx

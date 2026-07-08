@@ -13,10 +13,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 
 #include "cuda_ops_api.h"
 #include "device_utils.cuh"
@@ -26,6 +30,27 @@ namespace xllm::kernel::cuda {
 namespace {
 
 constexpr int32_t kDecodeAttentionBlockSize = 256;
+
+bool env_enabled(const char* name, bool default_value = false) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || std::string(value).empty()) {
+    return default_value;
+  }
+  return std::string(value) != "0" && std::string(value) != "false" &&
+         std::string(value) != "FALSE";
+}
+
+bool dsv4_paged_decode_trace_enabled() {
+  static const bool enabled =
+      env_enabled("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_TRACE");
+  return enabled;
+}
+
+bool dsv4_paged_decode_sync_enabled() {
+  static const bool enabled =
+      env_enabled("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_SYNC");
+  return enabled;
+}
 
 template <typename scalar_t>
 __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
@@ -131,6 +156,178 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
       const scalar_t* row =
           token < kv_len ? kv + token * head_dim
                          : compressed_kv + (token - kv_len) * head_dim;
+      const float prob = expf(head_scores[token] - max_score) / denom;
+      acc += prob * convert_to_float(row[dim]);
+    }
+    out_head[dim] = static_cast<scalar_t>(acc);
+  }
+}
+
+template <typename index_t>
+__global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
+    dsv4_paged_row_indices_kernel(
+        const index_t* __restrict__ block_table,
+        int64_t* __restrict__ row_indices,
+        int64_t sequence_index,
+        int64_t kv_start,
+        int64_t kv_window_len,
+        int64_t block_size,
+        int64_t num_blocks,
+        int64_t max_blocks_per_seq) {
+  const int64_t token = blockIdx.x * blockDim.x + threadIdx.x;
+  if (token >= kv_window_len) {
+    return;
+  }
+
+  const int64_t logical_pos = kv_start + token;
+  const int64_t table_idx = logical_pos / block_size;
+  const int64_t block_offset = logical_pos % block_size;
+  if (table_idx < 0 || table_idx >= max_blocks_per_seq) {
+    row_indices[token] = -1;
+    return;
+  }
+
+  int64_t block_id = static_cast<int64_t>(
+      block_table[sequence_index * max_blocks_per_seq + table_idx]);
+  int64_t flat = block_id * block_size + block_offset;
+  if ((flat < 0 || flat >= num_blocks * block_size) && block_id > 0) {
+    flat = (block_id - 1) * block_size + block_offset;
+  }
+  row_indices[token] =
+      (flat >= 0 && flat < num_blocks * block_size) ? flat : int64_t{-1};
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
+    dsv4_paged_decode_scores_kernel(
+        const scalar_t* __restrict__ q,
+        const scalar_t* __restrict__ cache,
+        const int64_t* __restrict__ row_indices,
+        const scalar_t* __restrict__ compressed_kv,
+        float* __restrict__ scores,
+        int64_t num_heads,
+        int64_t head_dim,
+        int64_t kv_window_len,
+        int64_t compressed_kv_len,
+        int64_t row_width,
+        float softmax_scale) {
+  const int64_t head = blockIdx.x;
+  const int64_t token = blockIdx.y;
+  const int64_t total_len = kv_window_len + compressed_kv_len;
+  if (head >= num_heads || token >= total_len) {
+    return;
+  }
+
+  bool row_valid = true;
+  const scalar_t* row = nullptr;
+  if (token < kv_window_len) {
+    const int64_t flat = row_indices[token];
+    row_valid = flat >= 0;
+    row = row_valid ? cache + flat * row_width : cache;
+  } else {
+    row = compressed_kv + (token - kv_window_len) * head_dim;
+  }
+  if (!row_valid) {
+    if (threadIdx.x == 0) {
+      scores[head * total_len + token] = -INFINITY;
+    }
+    return;
+  }
+
+  const scalar_t* q_row = q + head * head_dim;
+  float sum = 0.0f;
+  for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
+    sum += convert_to_float(q_row[dim]) * convert_to_float(row[dim]);
+  }
+
+  __shared__ float shared[kDecodeAttentionBlockSize];
+  shared[threadIdx.x] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      shared[threadIdx.x] += shared[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    scores[head * total_len + token] = shared[0] * softmax_scale;
+  }
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
+    dsv4_paged_decode_context_kernel(
+        const float* __restrict__ scores,
+        const scalar_t* __restrict__ cache,
+        const int64_t* __restrict__ row_indices,
+        const scalar_t* __restrict__ compressed_kv,
+        const float* __restrict__ attn_sink,
+        scalar_t* __restrict__ output,
+        int64_t num_heads,
+        int64_t head_dim,
+        int64_t kv_window_len,
+        int64_t compressed_kv_len,
+        int64_t row_width,
+        bool has_attn_sink) {
+  const int64_t head = blockIdx.x;
+  const int64_t total_len = kv_window_len + compressed_kv_len;
+  if (head >= num_heads || total_len <= 0) {
+    return;
+  }
+
+  const float* head_scores = scores + head * total_len;
+
+  float local_max = -INFINITY;
+  for (int64_t token = threadIdx.x; token < total_len; token += blockDim.x) {
+    local_max = fmaxf(local_max, head_scores[token]);
+  }
+
+  __shared__ float shared[kDecodeAttentionBlockSize];
+  shared[threadIdx.x] = local_max;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      shared[threadIdx.x] = fmaxf(shared[threadIdx.x],
+                                  shared[threadIdx.x + stride]);
+    }
+    __syncthreads();
+  }
+  const float max_score = shared[0];
+
+  float local_denom = 0.0f;
+  for (int64_t token = threadIdx.x; token < total_len; token += blockDim.x) {
+    local_denom += expf(head_scores[token] - max_score);
+  }
+  shared[threadIdx.x] = local_denom;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      shared[threadIdx.x] += shared[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  float denom = shared[0];
+  if (has_attn_sink) {
+    denom += expf(attn_sink[head] - max_score);
+  }
+  denom = fmaxf(denom, 1.0e-20f);
+
+  scalar_t* out_head = output + head * head_dim;
+  for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
+    float acc = 0.0f;
+    for (int64_t token = 0; token < total_len; ++token) {
+      bool row_valid = true;
+      const scalar_t* row = nullptr;
+      if (token < kv_window_len) {
+        const int64_t flat = row_indices[token];
+        row_valid = flat >= 0;
+        row = row_valid ? cache + flat * row_width : cache;
+      } else {
+        row = compressed_kv + (token - kv_window_len) * head_dim;
+      }
+      if (!row_valid) {
+        continue;
+      }
       const float prob = expf(head_scores[token] - max_score) / denom;
       acc += prob * convert_to_float(row[dim]);
     }
@@ -247,6 +444,233 @@ torch::Tensor deepseek_v4_dense_attention_decode(
                                     has_sink);
                           });
 
+  return out;
+}
+
+torch::Tensor deepseek_v4_paged_attention_decode(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    int64_t sequence_index,
+    int64_t kv_len,
+    int64_t window_size,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  CHECK(q.defined() && cache.defined() && block_table.defined())
+      << "deepseek_v4_paged_attention_decode expects q/cache/block_table.";
+  CHECK_EQ(q.dim(), 3) << "q must be [1, num_heads, head_dim].";
+  CHECK_EQ(q.size(0), 1) << "q must contain exactly one decode token.";
+  CHECK_GE(cache.dim(), 3)
+      << "cache must be [num_blocks, block_size, ..., head_dim].";
+  CHECK_EQ(block_table.dim(), 2) << "block_table must be [batch, max_blocks].";
+  CHECK_GE(sequence_index, 0);
+  CHECK_LT(sequence_index, block_table.size(0));
+  CHECK_GT(kv_len, 0);
+  CHECK(q.is_contiguous()) << "q must be contiguous.";
+  CHECK(cache.is_contiguous()) << "cache must be contiguous.";
+  CHECK(block_table.scalar_type() == torch::kInt32 ||
+        block_table.scalar_type() == torch::kInt64)
+      << "block_table must be int32 or int64.";
+  CHECK_EQ(q.scalar_type(), cache.scalar_type()) << "q/cache dtype mismatch.";
+  CHECK_EQ(q.device(), cache.device()) << "q/cache device mismatch.";
+
+  const int64_t num_blocks = cache.size(0);
+  const int64_t block_size = cache.size(1);
+  const int64_t max_blocks_per_seq = block_table.size(1);
+  CHECK_GT(num_blocks, 0);
+  CHECK_GT(block_size, 0);
+  CHECK_GT(max_blocks_per_seq, 0);
+
+  const int64_t num_heads = q.size(1);
+  const int64_t head_dim = q.size(2);
+  const int64_t rows = num_blocks * block_size;
+  CHECK_EQ(cache.numel() % rows, 0)
+      << "cache cannot be flattened as [blocks * block_size, row_width].";
+  const int64_t row_width = cache.numel() / rows;
+  CHECK_GE(row_width, head_dim)
+      << "cache row width must cover q head_dim, got row_width=" << row_width
+      << " head_dim=" << head_dim;
+
+  const bool has_compressed =
+      compressed_kv.defined() && compressed_kv.numel() > 0;
+  if (has_compressed) {
+    CHECK_EQ(compressed_kv.dim(), 2)
+        << "compressed_kv must be [compressed_kv_len, head_dim].";
+    CHECK_EQ(compressed_kv.size(1), head_dim)
+        << "compressed_kv head_dim mismatch.";
+    CHECK_EQ(compressed_kv.scalar_type(), q.scalar_type())
+        << "compressed_kv dtype mismatch.";
+    CHECK_EQ(compressed_kv.device(), q.device())
+        << "compressed_kv device mismatch.";
+    CHECK(compressed_kv.is_contiguous()) << "compressed_kv must be contiguous.";
+  }
+
+  const bool has_sink = attn_sink.defined() && attn_sink.numel() > 0;
+  if (has_sink) {
+    CHECK_EQ(attn_sink.dim(), 1) << "attn_sink must be [num_heads].";
+    CHECK_EQ(attn_sink.size(0), num_heads) << "attn_sink num_heads mismatch.";
+    CHECK_EQ(attn_sink.scalar_type(), torch::kFloat32)
+        << "attn_sink must be float32.";
+    CHECK_EQ(attn_sink.device(), q.device()) << "attn_sink device mismatch.";
+    CHECK(attn_sink.is_contiguous()) << "attn_sink must be contiguous.";
+  }
+
+  const int64_t effective_kv_len =
+      std::min<int64_t>(kv_len, max_blocks_per_seq * block_size);
+  const int64_t kv_window_len =
+      window_size > 0 ? std::min<int64_t>(effective_kv_len, window_size)
+                      : effective_kv_len;
+  const int64_t kv_start = effective_kv_len - kv_window_len;
+  const int64_t compressed_kv_len =
+      has_compressed ? compressed_kv.size(0) : int64_t{0};
+  const int64_t total_len = kv_window_len + compressed_kv_len;
+
+  if (dsv4_paged_decode_trace_enabled()) {
+    LOG(INFO) << "[DSV4_PAGED_DECODE] q=" << q.sizes()
+              << " cache=" << cache.sizes()
+              << " block_table=" << block_table.sizes()
+              << " sequence_index=" << sequence_index
+              << " kv_len=" << kv_len
+              << " effective_kv_len=" << effective_kv_len
+              << " window_size=" << window_size
+              << " kv_start=" << kv_start
+              << " kv_window_len=" << kv_window_len
+              << " compressed_kv_len=" << compressed_kv_len
+              << " total_len=" << total_len
+              << " row_width=" << row_width
+              << " block_size=" << block_size
+              << " num_blocks=" << num_blocks
+              << " max_blocks_per_seq=" << max_blocks_per_seq
+              << " block_table_dtype=" << block_table.scalar_type()
+              << " dtype=" << q.scalar_type();
+  }
+
+  torch::Tensor out =
+      output.has_value() ? output.value() : torch::empty_like(q);
+  CHECK(out.defined());
+  CHECK(out.sizes() == q.sizes()) << "output must have shape " << q.sizes();
+  CHECK_EQ(out.scalar_type(), q.scalar_type()) << "output dtype mismatch.";
+  CHECK(out.is_contiguous()) << "output must be contiguous.";
+
+  if (total_len <= 0) {
+    out.zero_();
+    return out;
+  }
+
+  auto block_table_contig = block_table.to(cache.device()).contiguous();
+  auto row_indices = torch::empty({kv_window_len},
+                                  torch::TensorOptions()
+                                      .dtype(torch::kLong)
+                                      .device(q.device()));
+  auto scores = torch::empty({num_heads, total_len},
+                             torch::TensorOptions()
+                                 .dtype(torch::kFloat32)
+                                 .device(q.device()));
+  const dim3 score_grid(num_heads, total_len);
+  const dim3 context_grid(num_heads);
+  const dim3 block(kDecodeAttentionBlockSize);
+  const auto stream = c10::cuda::getCurrentCUDAStream();
+
+  if (kv_window_len > 0) {
+    const dim3 index_grid(ceil_div<int64_t>(kv_window_len,
+                                            kDecodeAttentionBlockSize));
+    if (block_table_contig.scalar_type() == torch::kInt32) {
+      dsv4_paged_row_indices_kernel<int32_t>
+          <<<index_grid, block, 0, stream>>>(
+              block_table_contig.data_ptr<int32_t>(),
+              row_indices.data_ptr<int64_t>(),
+              sequence_index,
+              kv_start,
+              kv_window_len,
+              block_size,
+              num_blocks,
+              max_blocks_per_seq);
+    } else {
+      dsv4_paged_row_indices_kernel<int64_t>
+          <<<index_grid, block, 0, stream>>>(
+              block_table_contig.data_ptr<int64_t>(),
+              row_indices.data_ptr<int64_t>(),
+              sequence_index,
+              kv_start,
+              kv_window_len,
+              block_size,
+              num_blocks,
+              max_blocks_per_seq);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (dsv4_paged_decode_sync_enabled()) {
+      if (dsv4_paged_decode_trace_enabled()) {
+        LOG(INFO) << "[DSV4_PAGED_DECODE] row_indices sync begin";
+      }
+      C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+      if (dsv4_paged_decode_trace_enabled()) {
+        LOG(INFO) << "[DSV4_PAGED_DECODE] row_indices sync done";
+      }
+    }
+  }
+
+  DISPATCH_FLOATING_TYPES(q.scalar_type(),
+                          "dsv4_paged_decode_attention",
+                          [&] {
+                            dsv4_paged_decode_scores_kernel<scalar_t>
+                                <<<score_grid, block, 0, stream>>>(
+                                    q.data_ptr<scalar_t>(),
+                                    cache.data_ptr<scalar_t>(),
+                                    row_indices.data_ptr<int64_t>(),
+                                    has_compressed
+                                        ? compressed_kv.data_ptr<scalar_t>()
+                                        : nullptr,
+                                    scores.data_ptr<float>(),
+                                    num_heads,
+                                    head_dim,
+                                    kv_window_len,
+                                    compressed_kv_len,
+                                    row_width,
+                                    static_cast<float>(softmax_scale));
+                            C10_CUDA_KERNEL_LAUNCH_CHECK();
+                            if (dsv4_paged_decode_sync_enabled()) {
+                              if (dsv4_paged_decode_trace_enabled()) {
+                                LOG(INFO)
+                                    << "[DSV4_PAGED_DECODE] scores sync begin";
+                              }
+                              C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+                              if (dsv4_paged_decode_trace_enabled()) {
+                                LOG(INFO)
+                                    << "[DSV4_PAGED_DECODE] scores sync done";
+                              }
+                            }
+                            dsv4_paged_decode_context_kernel<scalar_t>
+                                <<<context_grid, block, 0, stream>>>(
+                                    scores.data_ptr<float>(),
+                                    cache.data_ptr<scalar_t>(),
+                                    row_indices.data_ptr<int64_t>(),
+                                    has_compressed
+                                        ? compressed_kv.data_ptr<scalar_t>()
+                                        : nullptr,
+                                    has_sink ? attn_sink.data_ptr<float>()
+                                             : nullptr,
+                                    out.data_ptr<scalar_t>(),
+                                    num_heads,
+                                    head_dim,
+                                    kv_window_len,
+                                    compressed_kv_len,
+                                    row_width,
+                                    has_sink);
+                            C10_CUDA_KERNEL_LAUNCH_CHECK();
+                            if (dsv4_paged_decode_sync_enabled()) {
+                              if (dsv4_paged_decode_trace_enabled()) {
+                                LOG(INFO) << "[DSV4_PAGED_DECODE] context "
+                                             "sync begin";
+                              }
+                              C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+                              if (dsv4_paged_decode_trace_enabled()) {
+                                LOG(INFO) << "[DSV4_PAGED_DECODE] context "
+                                             "sync done";
+                              }
+                            }
+                          });
   return out;
 }
 
