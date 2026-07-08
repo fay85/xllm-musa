@@ -16,12 +16,14 @@ limitations under the License.
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime_api.h>
 #include <torch/cuda.h>
+#include <tvm/ffi/extra/stl.h>
 
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <cctype>
 #include <algorithm>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -67,7 +69,24 @@ bool use_flashinfer_grouped_fp4_backend() {
 }
 
 bool use_mutlass_grouped_fp4_backend() {
-  return grouped_fp4_backend() == "mutlass";
+  const std::string backend = grouped_fp4_backend();
+  return backend == "mutlass" || backend == "mate";
+}
+
+std::string mate_grouped_fp4_uri() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_URI");
+  if (env == nullptr || std::string(env).empty()) {
+    return "fp4_moe_ops";
+  }
+  return std::string(env);
+}
+
+std::string mate_grouped_fp4_func() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_FUNC");
+  if (env == nullptr || std::string(env).empty()) {
+    return "fp4_grouped_moe";
+  }
+  return std::string(env);
 }
 
 void handle_mutlass_fallback(const std::string& reason) {
@@ -81,41 +100,6 @@ void handle_mutlass_fallback(const std::string& reason) {
   });
 }
 
-bool device_supports_musa_native_fp4_tensor_core(const torch::Tensor& input,
-                                                 std::string* reason) {
-  int device = input.device().index();
-  if (device < 0) {
-    const auto status = cudaGetDevice(&device);
-    if (status != cudaSuccess) {
-      if (reason != nullptr) {
-        *reason = std::string("failed to query current device: ") +
-                  cudaGetErrorString(status);
-      }
-      return false;
-    }
-  }
-
-  cudaDeviceProp prop;
-  const auto status = cudaGetDeviceProperties(&prop, device);
-  if (status != cudaSuccess) {
-    if (reason != nullptr) {
-      *reason = std::string("failed to query device properties: ") +
-                cudaGetErrorString(status);
-    }
-    return false;
-  }
-
-  const bool supported =
-      (prop.major == 3 && prop.minor >= 2) ||
-      (prop.major == 4 && prop.minor >= 1) || prop.major > 4;
-  if (!supported && reason != nullptr) {
-    *reason = "MUSA native FP4 tensor-core requires MP 3.2 or MP 4.1+, "
-              "current device is MP " +
-              std::to_string(prop.major) + "." + std::to_string(prop.minor);
-  }
-  return supported;
-}
-
 void handle_flashinfer_fallback(const std::string& reason) {
   if (env_flag_enabled("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_STRICT")) {
     CHECK(false) << "FlashInfer/TRTLLM FP4 grouped MoE backend unavailable: "
@@ -127,6 +111,173 @@ void handle_flashinfer_fallback(const std::string& reason) {
         << "FlashInfer/TRTLLM FP4 grouped MoE backend fallback: " << reason
         << ". Internal xLLM FP4 grouped kernel will be used.";
   });
+}
+
+ffi::Optional<ffi::Function> try_get_tvm_function(const std::string& uri,
+                                                  const std::string& func_name,
+                                                  std::string* reason) {
+  const char* ops_path = std::getenv("FLASHINFER_OPS_PATH");
+  if (ops_path == nullptr || std::string(ops_path).empty()) {
+    if (reason != nullptr) {
+      *reason = "FLASHINFER_OPS_PATH is not set";
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+
+  const std::string so_path = path_to_uri_so_lib(uri);
+  std::ifstream so_file(so_path);
+  if (!so_file.good()) {
+    if (reason != nullptr) {
+      *reason = "TVM-FFI module is missing: " + so_path;
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+
+  try {
+    auto func_opt = get_module(uri)->GetFunction(func_name);
+    if (!func_opt.defined()) {
+      if (reason != nullptr) {
+        *reason = "TVM-FFI function " + func_name +
+                  " is not exported by module " + so_path;
+      }
+      return ffi::Optional<ffi::Function>();
+    }
+    return func_opt;
+  } catch (const std::exception& ex) {
+    if (reason != nullptr) {
+      *reason = "failed to load TVM-FFI function " + uri + "::" + func_name +
+                ": " + ex.what();
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+}
+
+__global__ void XLLM_KERNEL_ATTR(kBlockSize)
+    count_grouped_fp4_assignments_kernel(
+        const int32_t* __restrict__ local_expert_ids,
+        int32_t* __restrict__ expert_counts,
+        int64_t num_assignments) {
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < num_assignments;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int32_t expert = local_expert_ids[idx];
+    if (expert >= 0) {
+      atomicAdd(expert_counts + expert, 1);
+    }
+  }
+}
+
+__global__ void XLLM_KERNEL_ATTR(kBlockSize)
+    build_grouped_fp4_metadata_kernel(
+        const int32_t* __restrict__ expert_counts,
+        int32_t* __restrict__ expert_offsets,
+        int32_t* __restrict__ blockscale_offsets,
+        int32_t* __restrict__ write_offsets,
+        int32_t* __restrict__ problem_sizes1,
+        int32_t* __restrict__ problem_sizes2,
+        int32_t num_experts,
+        int32_t hidden_size,
+        int32_t local_intermediate_size) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) {
+    return;
+  }
+
+  int32_t token_offset = 0;
+  int32_t scale_offset = 0;
+  for (int32_t expert = 0; expert < num_experts; ++expert) {
+    const int32_t count = expert_counts[expert];
+    expert_offsets[expert] = token_offset;
+    blockscale_offsets[expert] = scale_offset;
+    write_offsets[expert] = token_offset;
+
+    problem_sizes1[expert * 3 + 0] = count;
+    problem_sizes1[expert * 3 + 1] = local_intermediate_size * 2;
+    problem_sizes1[expert * 3 + 2] = hidden_size;
+    problem_sizes2[expert * 3 + 0] = count;
+    problem_sizes2[expert * 3 + 1] = hidden_size;
+    problem_sizes2[expert * 3 + 2] = local_intermediate_size;
+
+    token_offset += count;
+    scale_offset += static_cast<int32_t>(ceil_div(count, 128) * 128);
+  }
+  expert_offsets[num_experts] = token_offset;
+  blockscale_offsets[num_experts] = scale_offset;
+}
+
+__global__ void XLLM_KERNEL_ATTR(kBlockSize)
+    fill_grouped_fp4_assignments_kernel(
+        const int32_t* __restrict__ local_expert_ids,
+        int32_t* __restrict__ write_offsets,
+        int32_t* __restrict__ assignment_indices,
+        int64_t num_assignments) {
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < num_assignments;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int32_t expert = local_expert_ids[idx];
+    if (expert >= 0) {
+      const int32_t dst = atomicAdd(write_offsets + expert, 1);
+      assignment_indices[dst] = static_cast<int32_t>(idx);
+    }
+  }
+}
+
+struct GroupedFp4Metadata {
+  torch::Tensor expert_counts;
+  torch::Tensor expert_offsets;
+  torch::Tensor blockscale_offsets;
+  torch::Tensor assignment_indices;
+  torch::Tensor problem_sizes1;
+  torch::Tensor problem_sizes2;
+};
+
+GroupedFp4Metadata build_grouped_fp4_metadata(
+    const torch::Tensor& local_expert_ids,
+    int64_t num_experts,
+    int64_t hidden_size,
+    int64_t local_intermediate_size) {
+  auto ids = local_expert_ids.contiguous();
+  const int64_t num_assignments = ids.numel();
+  const auto int_options = ids.options().dtype(torch::kInt32);
+
+  GroupedFp4Metadata metadata;
+  metadata.expert_counts = torch::zeros({num_experts}, int_options);
+  metadata.expert_offsets = torch::empty({num_experts + 1}, int_options);
+  metadata.blockscale_offsets = torch::empty({num_experts + 1}, int_options);
+  metadata.assignment_indices = torch::empty({num_assignments}, int_options);
+  metadata.problem_sizes1 = torch::empty({num_experts, 3}, int_options);
+  metadata.problem_sizes2 = torch::empty({num_experts, 3}, int_options);
+  auto write_offsets = torch::empty({num_experts}, int_options);
+
+  if (num_assignments == 0 || num_experts == 0) {
+    return metadata;
+  }
+
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const int64_t blocks = (num_assignments + kBlockSize - 1) / kBlockSize;
+  count_grouped_fp4_assignments_kernel<<<static_cast<unsigned int>(blocks),
+                                         kBlockSize,
+                                         0,
+                                         stream>>>(
+      ids.data_ptr<int32_t>(),
+      metadata.expert_counts.data_ptr<int32_t>(),
+      num_assignments);
+  build_grouped_fp4_metadata_kernel<<<1, kBlockSize, 0, stream>>>(
+      metadata.expert_counts.data_ptr<int32_t>(),
+      metadata.expert_offsets.data_ptr<int32_t>(),
+      metadata.blockscale_offsets.data_ptr<int32_t>(),
+      write_offsets.data_ptr<int32_t>(),
+      metadata.problem_sizes1.data_ptr<int32_t>(),
+      metadata.problem_sizes2.data_ptr<int32_t>(),
+      static_cast<int32_t>(num_experts),
+      static_cast<int32_t>(hidden_size),
+      static_cast<int32_t>(local_intermediate_size));
+  fill_grouped_fp4_assignments_kernel<<<static_cast<unsigned int>(blocks),
+                                        kBlockSize,
+                                        0,
+                                        stream>>>(
+      ids.data_ptr<int32_t>(),
+      write_offsets.data_ptr<int32_t>(),
+      metadata.assignment_indices.data_ptr<int32_t>(),
+      num_assignments);
+  return metadata;
 }
 
 __device__ __forceinline__ float fp4_value(uint8_t code) {
@@ -565,6 +716,104 @@ torch::Tensor try_flashinfer_trtllm_fp4_moe(
   return torch::Tensor();
 }
 
+torch::Tensor try_mate_mutlass_fp4_moe(
+    const torch::Tensor& input,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& global_expert_ids,
+    const torch::Tensor& local_expert_ids,
+    const torch::Tensor& w13_packed,
+    const torch::Tensor& w13_scale_fp8,
+    const torch::Tensor& w2_packed,
+    const torch::Tensor& w2_scale_fp8,
+    double swiglu_limit,
+    int64_t num_total_experts,
+    int64_t local_expert_offset,
+    int64_t local_num_experts,
+    int64_t hidden_size,
+    int64_t local_intermediate_size,
+    const torch::Tensor& output) {
+  if (!use_mutlass_grouped_fp4_backend()) {
+    return torch::Tensor();
+  }
+  if (!w13_scale_fp8.defined() || !w2_scale_fp8.defined()) {
+    handle_mutlass_fallback(
+        "raw one-byte FP8/E8M0 scale tensors are missing");
+    return torch::Tensor();
+  }
+  if (local_num_experts <= 0) {
+    handle_mutlass_fallback("local_num_experts must be positive");
+    return torch::Tensor();
+  }
+  if (w13_scale_fp8.element_size() != 1 || w2_scale_fp8.element_size() != 1) {
+    handle_mutlass_fallback("FP4 scale tensors must be one byte per scale");
+    return torch::Tensor();
+  }
+
+  const std::string uri = mate_grouped_fp4_uri();
+  const std::string func_name = mate_grouped_fp4_func();
+  std::string reason;
+  auto func_opt = try_get_tvm_function(uri, func_name, &reason);
+  if (!func_opt.defined()) {
+    handle_mutlass_fallback(reason);
+    return torch::Tensor();
+  }
+
+  try {
+    auto input_contig = input.contiguous();
+    auto weights_contig = topk_weights.contiguous();
+    auto local_ids_contig = local_expert_ids.contiguous();
+    auto global_ids_contig =
+        global_expert_ids.defined() ? global_expert_ids.contiguous()
+                                    : local_ids_contig;
+    auto w13_uint8 = w13_packed.contiguous().view(torch::kUInt8);
+    auto w2_uint8 = w2_packed.contiguous().view(torch::kUInt8);
+    auto w13_scale_uint8 = w13_scale_fp8.contiguous().view(torch::kUInt8);
+    auto w2_scale_uint8 = w2_scale_fp8.contiguous().view(torch::kUInt8);
+    auto out_contig = output.contiguous();
+
+    auto metadata = build_grouped_fp4_metadata(local_ids_contig,
+                                               local_num_experts,
+                                               hidden_size,
+                                               local_intermediate_size);
+
+    bind_tvmffi_stream_to_current_torch_stream(input_contig.device());
+    auto func = func_opt.value();
+    func(to_ffi_tensor(out_contig),
+         to_ffi_tensor(input_contig),
+         to_ffi_tensor(weights_contig),
+         to_ffi_tensor(global_ids_contig),
+         to_ffi_tensor(local_ids_contig),
+         to_ffi_tensor(w13_uint8),
+         to_ffi_tensor(w13_scale_uint8),
+         to_ffi_tensor(w2_uint8),
+         to_ffi_tensor(w2_scale_uint8),
+         to_ffi_tensor(metadata.assignment_indices),
+         to_ffi_tensor(metadata.expert_counts),
+         to_ffi_tensor(metadata.expert_offsets),
+         to_ffi_tensor(metadata.blockscale_offsets),
+         to_ffi_tensor(metadata.problem_sizes1),
+         to_ffi_tensor(metadata.problem_sizes2),
+         static_cast<double>(swiglu_limit),
+         static_cast<int64_t>(num_total_experts),
+         static_cast<int64_t>(local_expert_offset),
+         static_cast<int64_t>(local_num_experts));
+
+    if (!output.is_contiguous()) {
+      output.copy_(out_contig);
+      return output;
+    }
+    return out_contig;
+  } catch (const c10::Error& err) {
+    handle_mutlass_fallback(std::string("TVM-FFI call failed for ") + uri +
+                            "::" + func_name + ": " +
+                            err.what_without_backtrace());
+  } catch (const std::exception& err) {
+    handle_mutlass_fallback(std::string("TVM-FFI call failed for ") + uri +
+                            "::" + func_name + ": " + err.what());
+  }
+  return torch::Tensor();
+}
+
 }  // namespace
 
 torch::Tensor moe_fp4_grouped_gemm(
@@ -728,18 +977,6 @@ torch::Tensor moe_fp4_grouped_gemm(
     return out;
   }
 
-  if (use_mutlass_grouped_fp4_backend()) {
-    std::string reason;
-    if (!device_supports_musa_native_fp4_tensor_core(input, &reason)) {
-      handle_mutlass_fallback(reason);
-    } else {
-      handle_mutlass_fallback(
-          "SGLang/MUTLASS W4A8 grouped GEMM is not linked into this xLLM "
-          "binary and xLLM FP4 scales are not yet preformatted for its "
-          "[E, K//512, N*4] scale layout");
-    }
-  }
-
   auto input_contig = input.contiguous();
   auto weights_contig = topk_weights.contiguous();
   auto ids_contig = local_expert_ids.contiguous();
@@ -749,6 +986,30 @@ torch::Tensor moe_fp4_grouped_gemm(
   auto w2_scale_contig = w2_scale.contiguous();
   auto out_contig = out.contiguous();
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input_contig));
+
+  auto mate_output = try_mate_mutlass_fp4_moe(
+      input_contig,
+      weights_contig,
+      global_expert_ids,
+      ids_contig,
+      w13_packed_contig,
+      w13_scale_fp8,
+      w2_packed_contig,
+      w2_scale_fp8,
+      swiglu_limit,
+      num_total_experts,
+      local_expert_offset,
+      local_num_experts > 0 ? local_num_experts : num_experts,
+      hidden_size,
+      local_intermediate_size,
+      out_contig);
+  if (mate_output.defined()) {
+    if (!out.is_contiguous()) {
+      out.copy_(mate_output);
+      return out;
+    }
+    return mate_output;
+  }
 
   auto flashinfer_output = try_flashinfer_trtllm_fp4_moe(
       input_contig,
