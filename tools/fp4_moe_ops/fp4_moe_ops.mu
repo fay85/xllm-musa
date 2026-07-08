@@ -1,4 +1,5 @@
 #include <musa_runtime.h>
+#include <musa_fp8.h>
 #include <mutlass/numeric_types.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/dtype.h>
@@ -8,11 +9,37 @@
 #include <tvm/ffi/extra/stl.h>
 #include <tvm/ffi/function.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cmath>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
 
 #include "dlpack/dlpack.h"
 
 namespace ffi = tvm::ffi;
+
+void ragged_moe_gemm_16bit(ffi::TensorView a,
+                           ffi::TensorView b,
+                           ffi::TensorView ragged_tokens_info,
+                           ffi::TensorView out,
+                           bool use_psum_layout,
+                           std::optional<int64_t> expected_m_for_psum_layout,
+                           int64_t alignment_m);
+
+void ragged_moe_gemm_8bit(
+    const std::tuple<ffi::TensorView, ffi::TensorView>& input_a,
+    const std::tuple<ffi::TensorView, ffi::TensorView>& input_b,
+    ffi::TensorView ragged_tokens_info,
+    const std::tuple<int64_t, int64_t, int64_t>& scale_granularity_mnk,
+    ffi::TensorView out,
+    int64_t alignment_m);
 
 namespace {
 
@@ -21,7 +48,11 @@ constexpr DLDataType kUInt8 = DLDataType{kDLUInt, 8, 1};
 constexpr DLDataType kInt32 = DLDataType{kDLInt, 32, 1};
 constexpr DLDataType kFloat16 = DLDataType{kDLFloat, 16, 1};
 constexpr DLDataType kBFloat16 = DLDataType{kDLBfloat, 16, 1};
+constexpr DLDataType kFloat8E4M3FN =
+    DLDataType{kDLFloat8_e4m3fn, 8, 1};
 constexpr DLDataType kFloat32 = DLDataType{kDLFloat, 32, 1};
+constexpr int64_t kMateAlignmentM = 128;
+constexpr float kFp8E4M3Max = 448.0f;
 
 inline bool dtype_equal(DLDataType lhs, DLDataType rhs) {
   return lhs.code == rhs.code && lhs.bits == rhs.bits && lhs.lanes == rhs.lanes;
@@ -64,10 +95,51 @@ inline ffi::Tensor alloc_tensor(ffi::Shape shape,
   return ffi::Tensor::FromEnvAlloc(TVMFFIEnvTensorAlloc, shape, dtype, device);
 }
 
+inline ffi::TensorView view_with_dtype(const ffi::Tensor& tensor,
+                                       DLDataType dtype) {
+  DLTensor dl_tensor = *tensor.GetDLTensorPtr();
+  dl_tensor.dtype = dtype;
+  return ffi::TensorView(&dl_tensor);
+}
+
 inline void check_launch(const char* kernel_name) {
   const auto err = musaGetLastError();
   TVM_FFI_ICHECK_EQ(err, musaSuccess)
       << kernel_name << " launch failed: " << musaGetErrorString(err);
+}
+
+inline bool env_flag_enabled(const char* name, bool default_value) {
+  const char* env = std::getenv(name);
+  if (env == nullptr || env[0] == '\0') {
+    return default_value;
+  }
+  return std::string(env) != "0" && std::string(env) != "false" &&
+         std::string(env) != "FALSE";
+}
+
+inline int64_t env_int64(const char* name, int64_t default_value) {
+  const char* env = std::getenv(name);
+  if (env == nullptr || env[0] == '\0') {
+    return default_value;
+  }
+  char* end = nullptr;
+  const int64_t value = std::strtoll(env, &end, 10);
+  return end == env ? default_value : value;
+}
+
+inline int64_t ceil_div_int64(int64_t value, int64_t divisor) {
+  return (value + divisor - 1) / divisor;
+}
+
+inline int64_t align_up_int64(int64_t value, int64_t alignment) {
+  return ceil_div_int64(value, alignment) * alignment;
+}
+
+inline int64_t clamp_chunk(int64_t value, int64_t default_value) {
+  if (value <= 0) {
+    value = default_value;
+  }
+  return std::max<int64_t>(32, value);
 }
 
 __device__ __forceinline__ float e8m0_to_float(uint8_t value) {
@@ -101,6 +173,616 @@ __device__ __forceinline__ float load_fp4_weight(
   const uint8_t code = (logical_col & 1) ? (byte >> 4) : (byte & 0x0f);
   const uint8_t scale_byte = scale[row * scale_cols + logical_col / 32];
   return fp4_value(code) * e8m0_to_float(scale_byte);
+}
+
+__device__ __forceinline__ uint8_t float_to_e4m3(float value) {
+  return static_cast<uint8_t>(
+      __musa_cvt_float_to_fp8(value, __MT_SATFINITE, __MT_E4M3));
+}
+
+template <typename scalar_t>
+__global__ void init_assignment_to_row_kernel(int32_t* __restrict__ assignment_to_row,
+                                              int64_t num_assignments) {
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+       idx < num_assignments;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    assignment_to_row[idx] = -1;
+  }
+}
+
+template <typename scalar_t>
+__global__ void prepare_grouped_ragged_assignments_kernel(
+    const scalar_t* __restrict__ input,
+    const int32_t* __restrict__ assignment_indices,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ active_experts,
+    const int32_t* __restrict__ aligned_active_offsets,
+    scalar_t* __restrict__ assignment_input,
+    int32_t* __restrict__ m_indices,
+    int32_t* __restrict__ assignment_to_row,
+    int64_t num_tokens,
+    int64_t topk,
+    int64_t hidden_size,
+    int64_t active_count,
+    int64_t max_rows_per_expert,
+    bool m_indices_use_expert_id) {
+  const int64_t total = active_count * max_rows_per_expert * hidden_size;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t h = idx % hidden_size;
+    const int64_t row_in_expert = (idx / hidden_size) % max_rows_per_expert;
+    const int64_t active_idx = idx / (max_rows_per_expert * hidden_size);
+    const int64_t expert = active_experts[active_idx];
+    const int64_t count = expert_counts[expert];
+    const int64_t aligned_count =
+        count > 0 ? ((count + kMateAlignmentM - 1) / kMateAlignmentM) *
+                        kMateAlignmentM
+                  : 0;
+    if (row_in_expert >= aligned_count) {
+      continue;
+    }
+
+    const int64_t grouped_row = aligned_active_offsets[active_idx] + row_in_expert;
+    if (h == 0) {
+      m_indices[grouped_row] =
+          row_in_expert < count
+              ? static_cast<int32_t>(m_indices_use_expert_id ? expert
+                                                             : active_idx)
+              : -1;
+    }
+
+    scalar_t value = static_cast<scalar_t>(0.0f);
+    if (row_in_expert < count) {
+      const int64_t assignment =
+          assignment_indices[expert_offsets[expert] + row_in_expert];
+      if (assignment >= 0 && assignment < num_tokens * topk) {
+        value = input[(assignment / topk) * hidden_size + h];
+        if (h == 0) {
+          assignment_to_row[assignment] = static_cast<int32_t>(grouped_row);
+        }
+      }
+    }
+    assignment_input[grouped_row * hidden_size + h] = value;
+  }
+}
+
+template <typename scalar_t>
+__global__ void dequant_w13_chunk_kernel(
+    const uint8_t* __restrict__ w13_packed,
+    const uint8_t* __restrict__ w13_scale,
+    const int32_t* __restrict__ active_experts,
+    scalar_t* __restrict__ w13_dequant,
+    int64_t active_count,
+    int64_t hidden_size,
+    int64_t local_intermediate_size,
+    int64_t inter_start,
+    int64_t inter_chunk,
+    int64_t w13_packed_cols,
+    int64_t w13_scale_cols) {
+  const int64_t rows_per_expert = inter_chunk * 2;
+  const int64_t total = active_count * rows_per_expert * hidden_size;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t h = idx % hidden_size;
+    const int64_t row_in_expert = (idx / hidden_size) % rows_per_expert;
+    const int64_t active_idx = idx / (rows_per_expert * hidden_size);
+    const int64_t expert = active_experts[active_idx];
+    const int64_t logical_row =
+        row_in_expert < inter_chunk
+            ? inter_start + row_in_expert
+            : local_intermediate_size + inter_start +
+                  (row_in_expert - inter_chunk);
+    const int64_t expert_offset =
+        expert * 2 * local_intermediate_size * w13_packed_cols;
+    const int64_t scale_offset =
+        expert * 2 * local_intermediate_size * w13_scale_cols;
+    const float value = load_fp4_weight(w13_packed + expert_offset,
+                                        w13_scale + scale_offset,
+                                        logical_row,
+                                        h,
+                                        w13_packed_cols,
+                                        w13_scale_cols);
+    w13_dequant[idx] = static_cast<scalar_t>(value);
+  }
+}
+
+template <typename scalar_t>
+__global__ void swiglu_chunk_kernel(const scalar_t* __restrict__ gate_up,
+                                    const int32_t* __restrict__ m_indices,
+                                    scalar_t* __restrict__ activated,
+                                    int64_t grouped_rows,
+                                    int64_t local_intermediate_size,
+                                    int64_t inter_start,
+                                    int64_t inter_chunk,
+                                    float swiglu_limit) {
+  const int64_t total = grouped_rows * inter_chunk;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t assignment = idx / inter_chunk;
+    const int64_t i = idx - assignment * inter_chunk;
+    float value = 0.0f;
+    if (m_indices[assignment] >= 0) {
+      float gate = static_cast<float>(gate_up[assignment * (2 * inter_chunk) + i]);
+      float up =
+          static_cast<float>(gate_up[assignment * (2 * inter_chunk) +
+                                    inter_chunk + i]);
+      if (swiglu_limit > 0.0f) {
+        gate = fminf(gate, swiglu_limit);
+        up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+      }
+      value = (gate / (1.0f + expf(-gate))) * up;
+    }
+    activated[assignment * local_intermediate_size + inter_start + i] =
+        static_cast<scalar_t>(value);
+  }
+}
+
+template <typename scalar_t>
+__global__ void dequant_w2_chunk_kernel(
+    const uint8_t* __restrict__ w2_packed,
+    const uint8_t* __restrict__ w2_scale,
+    const int32_t* __restrict__ active_experts,
+    scalar_t* __restrict__ w2_dequant,
+    int64_t active_count,
+    int64_t hidden_size,
+    int64_t local_intermediate_size,
+    int64_t hidden_start,
+    int64_t hidden_chunk,
+    int64_t w2_packed_cols,
+    int64_t w2_scale_cols) {
+  const int64_t total = active_count * hidden_chunk * local_intermediate_size;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t i = idx % local_intermediate_size;
+    const int64_t row_in_expert =
+        (idx / local_intermediate_size) % hidden_chunk;
+    const int64_t active_idx = idx / (hidden_chunk * local_intermediate_size);
+    const int64_t expert = active_experts[active_idx];
+    const int64_t logical_row = hidden_start + row_in_expert;
+    const int64_t expert_offset = expert * hidden_size * w2_packed_cols;
+    const int64_t scale_offset = expert * hidden_size * w2_scale_cols;
+    const float value = load_fp4_weight(w2_packed + expert_offset,
+                                        w2_scale + scale_offset,
+                                        logical_row,
+                                        i,
+                                        w2_packed_cols,
+                                        w2_scale_cols);
+    w2_dequant[idx] = static_cast<scalar_t>(value);
+  }
+}
+
+template <typename scalar_t>
+__global__ void dequant_w13_all_kernel(
+    const uint8_t* __restrict__ w13_packed,
+    const uint8_t* __restrict__ w13_scale,
+    scalar_t* __restrict__ w13_dequant,
+    int64_t num_experts,
+    int64_t hidden_size,
+    int64_t local_intermediate_size,
+    int64_t w13_packed_cols,
+    int64_t w13_scale_cols) {
+  const int64_t rows_per_expert = 2 * local_intermediate_size;
+  const int64_t total = num_experts * rows_per_expert * hidden_size;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t h = idx % hidden_size;
+    const int64_t row = (idx / hidden_size) % rows_per_expert;
+    const int64_t expert = idx / (rows_per_expert * hidden_size);
+    const int64_t expert_offset = expert * rows_per_expert * w13_packed_cols;
+    const int64_t scale_offset = expert * rows_per_expert * w13_scale_cols;
+    const float value = load_fp4_weight(w13_packed + expert_offset,
+                                        w13_scale + scale_offset,
+                                        row,
+                                        h,
+                                        w13_packed_cols,
+                                        w13_scale_cols);
+    w13_dequant[idx] = static_cast<scalar_t>(value);
+  }
+}
+
+template <typename scalar_t>
+__global__ void dequant_w2_all_kernel(
+    const uint8_t* __restrict__ w2_packed,
+    const uint8_t* __restrict__ w2_scale,
+    scalar_t* __restrict__ w2_dequant,
+    int64_t num_experts,
+    int64_t hidden_size,
+    int64_t local_intermediate_size,
+    int64_t w2_packed_cols,
+    int64_t w2_scale_cols) {
+  const int64_t total = num_experts * hidden_size * local_intermediate_size;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t i = idx % local_intermediate_size;
+    const int64_t row = (idx / local_intermediate_size) % hidden_size;
+    const int64_t expert = idx / (hidden_size * local_intermediate_size);
+    const int64_t expert_offset = expert * hidden_size * w2_packed_cols;
+    const int64_t scale_offset = expert * hidden_size * w2_scale_cols;
+    const float value = load_fp4_weight(w2_packed + expert_offset,
+                                        w2_scale + scale_offset,
+                                        row,
+                                        i,
+                                        w2_packed_cols,
+                                        w2_scale_cols);
+    w2_dequant[idx] = static_cast<scalar_t>(value);
+  }
+}
+
+template <typename scalar_t>
+__global__ void reduce_topk_chunk_kernel(
+    const scalar_t* __restrict__ assignment_output,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ assignment_to_row,
+    scalar_t* __restrict__ output,
+    int64_t num_tokens,
+    int64_t topk,
+    int64_t hidden_size,
+    int64_t hidden_start,
+    int64_t hidden_chunk) {
+  const int64_t total = num_tokens * hidden_chunk;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t token = idx / hidden_chunk;
+    const int64_t h = idx - token * hidden_chunk;
+    float acc = 0.0f;
+    for (int64_t k = 0; k < topk; ++k) {
+      const int64_t assignment = token * topk + k;
+      const int32_t grouped_row = assignment_to_row[assignment];
+      if (grouped_row >= 0) {
+        acc += topk_weights[assignment] *
+               static_cast<float>(
+                   assignment_output[static_cast<int64_t>(grouped_row) *
+                                     hidden_chunk + h]);
+      }
+    }
+    output[token * hidden_size + hidden_start + h] = static_cast<scalar_t>(acc);
+  }
+}
+
+__global__ void fill_float_kernel(float* __restrict__ data,
+                                  int64_t numel,
+                                  float value) {
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < numel;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    data[idx] = value;
+  }
+}
+
+template <typename scalar_t>
+__global__ void quantize_rows_to_fp8_kernel(
+    const scalar_t* __restrict__ input,
+    uint8_t* __restrict__ output,
+    float* __restrict__ scale,
+    int64_t rows,
+    int64_t cols,
+    int64_t scale_cols) {
+  const int64_t row = blockIdx.x;
+  const int64_t scale_col = blockIdx.y;
+  const int64_t col_start = scale_col * 128;
+  const int64_t col_end =
+      cols < col_start + 128 ? cols : col_start + 128;
+
+  __shared__ float max_parts[kBlockSize];
+  float max_abs = 0.0f;
+  if (row < rows) {
+    for (int64_t col = col_start + threadIdx.x; col < col_end;
+         col += blockDim.x) {
+      max_abs = fmaxf(max_abs,
+                      fabsf(static_cast<float>(input[row * cols + col])));
+    }
+  }
+  max_parts[threadIdx.x] = max_abs;
+  __syncthreads();
+
+  for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      max_parts[threadIdx.x] =
+          fmaxf(max_parts[threadIdx.x], max_parts[threadIdx.x + stride]);
+    }
+    __syncthreads();
+  }
+
+  const float block_scale =
+      max_parts[0] > 0.0f ? max_parts[0] / kFp8E4M3Max : 1.0f;
+  if (threadIdx.x == 0 && row < rows) {
+    scale[row * scale_cols + scale_col] = block_scale;
+  }
+  __syncthreads();
+
+  if (row < rows) {
+    for (int64_t col = col_start + threadIdx.x; col < col_end;
+         col += blockDim.x) {
+      const float value =
+          static_cast<float>(input[row * cols + col]) / block_scale;
+      output[row * cols + col] = float_to_e4m3(value);
+    }
+  }
+}
+
+__global__ void fp4_weight_to_fp8_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ fp4_scale,
+    const int32_t* __restrict__ active_experts,
+    uint8_t* __restrict__ output,
+    int64_t active_count,
+    int64_t rows_per_expert,
+    int64_t logical_cols,
+    int64_t packed_cols,
+    int64_t scale_cols) {
+  const int64_t total = active_count * rows_per_expert * logical_cols;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t col = idx % logical_cols;
+    const int64_t row = (idx / logical_cols) % rows_per_expert;
+    const int64_t active_idx = idx / (rows_per_expert * logical_cols);
+    const int64_t expert = active_experts[active_idx];
+    const int64_t expert_offset = expert * rows_per_expert * packed_cols;
+    const int64_t scale_offset = expert * rows_per_expert * scale_cols;
+    const float value = load_fp4_weight(packed + expert_offset,
+                                        fp4_scale + scale_offset,
+                                        row,
+                                        col,
+                                        packed_cols,
+                                        scale_cols);
+    output[idx] = float_to_e4m3(value);
+  }
+}
+
+__global__ void fp4_weight_blockwise_to_fp8_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ fp4_scale,
+    const int32_t* __restrict__ active_experts,
+    uint8_t* __restrict__ output,
+    float* __restrict__ output_scale,
+    int64_t active_count,
+    int64_t rows_per_expert,
+    int64_t logical_cols,
+    int64_t packed_cols,
+    int64_t scale_cols,
+    int64_t n_blocks,
+    int64_t k_blocks) {
+  const int64_t active_idx = blockIdx.x;
+  const int64_t n_block = blockIdx.y;
+  const int64_t k_block = blockIdx.z;
+  if (active_idx >= active_count || n_block >= n_blocks ||
+      k_block >= k_blocks) {
+    return;
+  }
+
+  const int64_t row_start = n_block * 128;
+  const int64_t row_end = rows_per_expert < row_start + 128
+                              ? rows_per_expert
+                              : row_start + 128;
+  const int64_t col_start = k_block * 128;
+  const int64_t col_end =
+      logical_cols < col_start + 128 ? logical_cols : col_start + 128;
+  const int64_t expert = active_experts[active_idx];
+  const int64_t expert_offset = expert * rows_per_expert * packed_cols;
+  const int64_t fp4_scale_offset = expert * rows_per_expert * scale_cols;
+
+  __shared__ float max_parts[kBlockSize];
+  float max_abs = 0.0f;
+  for (int64_t linear = threadIdx.x;
+       linear < (row_end - row_start) * (col_end - col_start);
+       linear += blockDim.x) {
+    const int64_t row = row_start + linear / (col_end - col_start);
+    const int64_t col = col_start + linear % (col_end - col_start);
+    const float value = load_fp4_weight(packed + expert_offset,
+                                        fp4_scale + fp4_scale_offset,
+                                        row,
+                                        col,
+                                        packed_cols,
+                                        scale_cols);
+    max_abs = fmaxf(max_abs, fabsf(value));
+  }
+  max_parts[threadIdx.x] = max_abs;
+  __syncthreads();
+
+  for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      max_parts[threadIdx.x] =
+          fmaxf(max_parts[threadIdx.x], max_parts[threadIdx.x + stride]);
+    }
+    __syncthreads();
+  }
+
+  const float block_scale =
+      max_parts[0] > 0.0f ? max_parts[0] / kFp8E4M3Max : 1.0f;
+  if (threadIdx.x == 0) {
+    output_scale[(active_idx * n_blocks + n_block) * k_blocks + k_block] =
+        block_scale;
+  }
+  __syncthreads();
+
+  for (int64_t linear = threadIdx.x;
+       linear < (row_end - row_start) * (col_end - col_start);
+       linear += blockDim.x) {
+    const int64_t row = row_start + linear / (col_end - col_start);
+    const int64_t col = col_start + linear % (col_end - col_start);
+    const float value = load_fp4_weight(packed + expert_offset,
+                                        fp4_scale + fp4_scale_offset,
+                                        row,
+                                        col,
+                                        packed_cols,
+                                        scale_cols);
+    output[(active_idx * rows_per_expert + row) * logical_cols + col] =
+        float_to_e4m3(value / block_scale);
+  }
+}
+
+struct DequantWeightCacheKey {
+  uintptr_t w13_packed;
+  uintptr_t w13_scale;
+  uintptr_t w2_packed;
+  uintptr_t w2_scale;
+  int32_t device_id;
+  int32_t dtype_code;
+  int32_t dtype_bits;
+  int32_t dtype_lanes;
+  int64_t num_experts;
+  int64_t hidden_size;
+  int64_t local_intermediate_size;
+  int64_t w13_packed_cols;
+  int64_t w13_scale_cols;
+  int64_t w2_packed_cols;
+  int64_t w2_scale_cols;
+
+  bool operator==(const DequantWeightCacheKey& other) const {
+    return w13_packed == other.w13_packed &&
+           w13_scale == other.w13_scale &&
+           w2_packed == other.w2_packed &&
+           w2_scale == other.w2_scale &&
+           device_id == other.device_id &&
+           dtype_code == other.dtype_code &&
+           dtype_bits == other.dtype_bits &&
+           dtype_lanes == other.dtype_lanes &&
+           num_experts == other.num_experts &&
+           hidden_size == other.hidden_size &&
+           local_intermediate_size == other.local_intermediate_size &&
+           w13_packed_cols == other.w13_packed_cols &&
+           w13_scale_cols == other.w13_scale_cols &&
+           w2_packed_cols == other.w2_packed_cols &&
+           w2_scale_cols == other.w2_scale_cols;
+  }
+};
+
+struct DequantWeightCacheKeyHash {
+  static void combine(size_t& seed, size_t value) {
+    seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+  }
+
+  size_t operator()(const DequantWeightCacheKey& key) const {
+    size_t seed = 0;
+    combine(seed, static_cast<size_t>(key.w13_packed));
+    combine(seed, static_cast<size_t>(key.w13_scale));
+    combine(seed, static_cast<size_t>(key.w2_packed));
+    combine(seed, static_cast<size_t>(key.w2_scale));
+    combine(seed, static_cast<size_t>(key.device_id));
+    combine(seed, static_cast<size_t>(key.dtype_code));
+    combine(seed, static_cast<size_t>(key.dtype_bits));
+    combine(seed, static_cast<size_t>(key.dtype_lanes));
+    combine(seed, static_cast<size_t>(key.num_experts));
+    combine(seed, static_cast<size_t>(key.hidden_size));
+    combine(seed, static_cast<size_t>(key.local_intermediate_size));
+    combine(seed, static_cast<size_t>(key.w13_packed_cols));
+    combine(seed, static_cast<size_t>(key.w13_scale_cols));
+    combine(seed, static_cast<size_t>(key.w2_packed_cols));
+    combine(seed, static_cast<size_t>(key.w2_scale_cols));
+    return seed;
+  }
+};
+
+struct DequantWeightCacheEntry {
+  ffi::Tensor w13;
+  ffi::Tensor w2;
+};
+
+std::mutex g_dequant_weight_cache_mutex;
+std::unordered_map<DequantWeightCacheKey,
+                   std::shared_ptr<DequantWeightCacheEntry>,
+                   DequantWeightCacheKeyHash>
+    g_dequant_weight_cache;
+
+inline DequantWeightCacheKey make_dequant_weight_cache_key(
+    ffi::TensorView input,
+    ffi::TensorView w13_packed,
+    ffi::TensorView w13_scale,
+    ffi::TensorView w2_packed,
+    ffi::TensorView w2_scale) {
+  DequantWeightCacheKey key{};
+  key.w13_packed = reinterpret_cast<uintptr_t>(w13_packed.data_ptr());
+  key.w13_scale = reinterpret_cast<uintptr_t>(w13_scale.data_ptr());
+  key.w2_packed = reinterpret_cast<uintptr_t>(w2_packed.data_ptr());
+  key.w2_scale = reinterpret_cast<uintptr_t>(w2_scale.data_ptr());
+  key.device_id = input.device().device_id;
+  key.dtype_code = input.dtype().code;
+  key.dtype_bits = input.dtype().bits;
+  key.dtype_lanes = input.dtype().lanes;
+  key.num_experts = w13_packed.size(0);
+  key.hidden_size = input.size(1);
+  key.local_intermediate_size = w13_packed.size(1) / 2;
+  key.w13_packed_cols = w13_packed.size(2);
+  key.w13_scale_cols = w13_scale.size(2);
+  key.w2_packed_cols = w2_packed.size(2);
+  key.w2_scale_cols = w2_scale.size(2);
+  return key;
+}
+
+template <typename scalar_t>
+std::shared_ptr<DequantWeightCacheEntry> get_or_create_dequant_weight_cache(
+    ffi::TensorView input,
+    ffi::TensorView w13_packed,
+    ffi::TensorView w13_scale,
+    ffi::TensorView w2_packed,
+    ffi::TensorView w2_scale,
+    musaStream_t stream) {
+  const DequantWeightCacheKey key =
+      make_dequant_weight_cache_key(input, w13_packed, w13_scale, w2_packed,
+                                    w2_scale);
+
+  std::lock_guard<std::mutex> lock(g_dequant_weight_cache_mutex);
+  auto it = g_dequant_weight_cache.find(key);
+  if (it != g_dequant_weight_cache.end()) {
+    return it->second;
+  }
+
+  auto entry = std::make_shared<DequantWeightCacheEntry>();
+  const int64_t num_experts = w13_packed.size(0);
+  const int64_t hidden_size = input.size(1);
+  const int64_t local_intermediate_size = w13_packed.size(1) / 2;
+
+  entry->w13 =
+      alloc_tensor(ffi::Shape{num_experts, 2 * local_intermediate_size,
+                              hidden_size},
+                   input.dtype(),
+                   input.device());
+  entry->w2 = alloc_tensor(
+      ffi::Shape{num_experts, hidden_size, local_intermediate_size},
+      input.dtype(),
+      input.device());
+
+  const int64_t w13_total =
+      num_experts * 2 * local_intermediate_size * hidden_size;
+  const int64_t w13_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(w13_total, kBlockSize), 4096));
+  dequant_w13_all_kernel<scalar_t>
+      <<<static_cast<unsigned int>(w13_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const uint8_t*>(w13_packed.data_ptr()),
+          static_cast<const uint8_t*>(w13_scale.data_ptr()),
+          static_cast<scalar_t*>(entry->w13.data_ptr()),
+          num_experts,
+          hidden_size,
+          local_intermediate_size,
+          w13_packed.size(2),
+          w13_scale.size(2));
+  check_launch("dequant_w13_all_kernel");
+
+  const int64_t w2_total =
+      num_experts * hidden_size * local_intermediate_size;
+  const int64_t w2_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(w2_total, kBlockSize), 4096));
+  dequant_w2_all_kernel<scalar_t>
+      <<<static_cast<unsigned int>(w2_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const uint8_t*>(w2_packed.data_ptr()),
+          static_cast<const uint8_t*>(w2_scale.data_ptr()),
+          static_cast<scalar_t*>(entry->w2.data_ptr()),
+          num_experts,
+          hidden_size,
+          local_intermediate_size,
+          w2_packed.size(2),
+          w2_scale.size(2));
+  check_launch("dequant_w2_all_kernel");
+
+  const auto sync_status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(sync_status, musaSuccess)
+      << "fp4_grouped_moe cached weight dequant sync failed: "
+      << musaGetErrorString(sync_status);
+
+  g_dequant_weight_cache.emplace(key, entry);
+  return entry;
 }
 
 template <typename scalar_t>
@@ -245,6 +927,876 @@ __global__ void fp4_output_stage_kernel(
 }
 
 template <typename scalar_t>
+bool launch_fp4_grouped_moe_mate_16bit_cached(
+    ffi::TensorView out,
+    ffi::TensorView input,
+    ffi::TensorView topk_weights,
+    ffi::TensorView local_expert_ids,
+    ffi::TensorView w13_packed,
+    ffi::TensorView w13_scale,
+    ffi::TensorView w2_packed,
+    ffi::TensorView w2_scale,
+    ffi::TensorView assignment_indices,
+    ffi::TensorView expert_counts,
+    ffi::TensorView expert_offsets,
+    float swiglu_limit) {
+  (void)local_expert_ids;
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE", false)) {
+    return false;
+  }
+
+  const int64_t num_tokens = input.size(0);
+  const int64_t hidden_size = input.size(1);
+  const int64_t topk = topk_weights.size(1);
+  const int64_t num_experts = w13_packed.size(0);
+  const int64_t local_intermediate_size = w13_packed.size(1) / 2;
+  const int64_t max_tokens =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_MAX_TOKENS", 1);
+  if (max_tokens > 0 && num_tokens > max_tokens) {
+    return false;
+  }
+  if (num_tokens == 0 || topk == 0 || hidden_size == 0 ||
+      local_intermediate_size == 0 || num_experts == 0) {
+    return false;
+  }
+
+  const int64_t num_assignments = num_tokens * topk;
+  ffi::MUSADeviceGuard guard(input.device().device_id);
+  musaStream_t stream = get_stream(input.device());
+
+  const auto metadata_sync_status = musaDeviceSynchronize();
+  TVM_FFI_ICHECK_EQ(metadata_sync_status, musaSuccess)
+      << "fp4_grouped_moe Mate16 cached metadata sync failed: "
+      << musaGetErrorString(metadata_sync_status);
+
+  std::vector<int32_t> host_counts(static_cast<size_t>(num_experts), 0);
+  const auto copy_status =
+      musaMemcpyAsync(host_counts.data(),
+                      expert_counts.data_ptr(),
+                      sizeof(int32_t) * static_cast<size_t>(num_experts),
+                      musaMemcpyDeviceToHost,
+                      stream);
+  TVM_FFI_ICHECK_EQ(copy_status, musaSuccess)
+      << "expert_counts copy failed: " << musaGetErrorString(copy_status);
+  const auto sync_status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(sync_status, musaSuccess)
+      << "expert_counts sync failed: " << musaGetErrorString(sync_status);
+
+  std::vector<int32_t> host_active_experts;
+  host_active_experts.reserve(
+      static_cast<size_t>(std::min<int64_t>(num_experts, num_assignments)));
+  for (int64_t expert = 0; expert < num_experts; ++expert) {
+    if (host_counts[expert] > 0) {
+      host_active_experts.push_back(static_cast<int32_t>(expert));
+    }
+  }
+
+  const int64_t active_count =
+      static_cast<int64_t>(host_active_experts.size());
+  if (active_count == 0) {
+    return false;
+  }
+
+  std::vector<int32_t> host_aligned_offsets(
+      static_cast<size_t>(active_count + 1), 0);
+  int64_t grouped_rows = 0;
+  int64_t max_rows_per_expert = 0;
+  for (int64_t active_idx = 0; active_idx < active_count; ++active_idx) {
+    const int64_t expert = host_active_experts[active_idx];
+    const int64_t count = std::max<int64_t>(host_counts[expert], 0);
+    const int64_t aligned_count =
+        count > 0 ? align_up_int64(count, kMateAlignmentM) : 0;
+    host_aligned_offsets[active_idx] = static_cast<int32_t>(grouped_rows);
+    grouped_rows += aligned_count;
+    max_rows_per_expert = std::max(max_rows_per_expert, aligned_count);
+  }
+  host_aligned_offsets[active_count] = static_cast<int32_t>(grouped_rows);
+  if (grouped_rows == 0) {
+    return false;
+  }
+
+  auto active_experts =
+      alloc_tensor(ffi::Shape{active_count}, kInt32, input.device());
+  const auto active_copy_status =
+      musaMemcpyAsync(active_experts.data_ptr(),
+                      host_active_experts.data(),
+                      sizeof(int32_t) * static_cast<size_t>(active_count),
+                      musaMemcpyHostToDevice,
+                      stream);
+  TVM_FFI_ICHECK_EQ(active_copy_status, musaSuccess)
+      << "active_experts copy failed: "
+      << musaGetErrorString(active_copy_status);
+
+  auto aligned_active_offsets =
+      alloc_tensor(ffi::Shape{active_count + 1}, kInt32, input.device());
+  const auto offsets_copy_status =
+      musaMemcpyAsync(aligned_active_offsets.data_ptr(),
+                      host_aligned_offsets.data(),
+                      sizeof(int32_t) *
+                          static_cast<size_t>(active_count + 1),
+                      musaMemcpyHostToDevice,
+                      stream);
+  TVM_FFI_ICHECK_EQ(offsets_copy_status, musaSuccess)
+      << "aligned_active_offsets copy failed: "
+      << musaGetErrorString(offsets_copy_status);
+
+  auto assignment_input =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                   input.dtype(),
+                   input.device());
+  auto m_indices =
+      alloc_tensor(ffi::Shape{grouped_rows}, kInt32, input.device());
+  auto assignment_to_row =
+      alloc_tensor(ffi::Shape{num_assignments}, kInt32, input.device());
+
+  const int64_t init_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(num_assignments, kBlockSize),
+                               4096));
+  init_assignment_to_row_kernel<scalar_t>
+      <<<static_cast<unsigned int>(init_blocks), kBlockSize, 0, stream>>>(
+          static_cast<int32_t*>(assignment_to_row.data_ptr()),
+          num_assignments);
+  check_launch("init_assignment_to_row_kernel");
+
+  const int64_t prep_total = active_count * max_rows_per_expert * hidden_size;
+  const int64_t prep_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(prep_total, kBlockSize), 4096));
+  prepare_grouped_ragged_assignments_kernel<scalar_t>
+      <<<static_cast<unsigned int>(prep_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const scalar_t*>(input.data_ptr()),
+          static_cast<const int32_t*>(assignment_indices.data_ptr()),
+          static_cast<const int32_t*>(expert_counts.data_ptr()),
+          static_cast<const int32_t*>(expert_offsets.data_ptr()),
+          static_cast<const int32_t*>(active_experts.data_ptr()),
+          static_cast<const int32_t*>(aligned_active_offsets.data_ptr()),
+          static_cast<scalar_t*>(assignment_input.data_ptr()),
+          static_cast<int32_t*>(m_indices.data_ptr()),
+          static_cast<int32_t*>(assignment_to_row.data_ptr()),
+          num_tokens,
+          topk,
+          hidden_size,
+          active_count,
+          max_rows_per_expert,
+          true);
+  check_launch("prepare_grouped_ragged_assignments_kernel[cached]");
+
+  auto weight_cache =
+      get_or_create_dequant_weight_cache<scalar_t>(input,
+                                                  w13_packed,
+                                                  w13_scale,
+                                                  w2_packed,
+                                                  w2_scale,
+                                                  stream);
+
+  auto gate_up =
+      alloc_tensor(ffi::Shape{grouped_rows, 2 * local_intermediate_size},
+                   input.dtype(),
+                   input.device());
+  ragged_moe_gemm_16bit(assignment_input,
+                        weight_cache->w13,
+                        m_indices,
+                        gate_up,
+                        false,
+                        std::nullopt,
+                        kMateAlignmentM);
+
+  auto activated =
+      alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
+                   input.dtype(),
+                   input.device());
+  const int64_t swiglu_total = grouped_rows * local_intermediate_size;
+  const int64_t swiglu_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(swiglu_total, kBlockSize),
+                               4096));
+  swiglu_chunk_kernel<scalar_t>
+      <<<static_cast<unsigned int>(swiglu_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const scalar_t*>(gate_up.data_ptr()),
+          static_cast<const int32_t*>(m_indices.data_ptr()),
+          static_cast<scalar_t*>(activated.data_ptr()),
+          grouped_rows,
+          local_intermediate_size,
+          0,
+          local_intermediate_size,
+          swiglu_limit);
+  check_launch("swiglu_chunk_kernel[cached]");
+
+  auto assignment_output =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                   input.dtype(),
+                   input.device());
+  ragged_moe_gemm_16bit(activated,
+                        weight_cache->w2,
+                        m_indices,
+                        assignment_output,
+                        false,
+                        std::nullopt,
+                        kMateAlignmentM);
+
+  const int64_t reduce_total = num_tokens * hidden_size;
+  const int64_t reduce_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(reduce_total, kBlockSize),
+                               4096));
+  reduce_topk_chunk_kernel<scalar_t>
+      <<<static_cast<unsigned int>(reduce_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const scalar_t*>(assignment_output.data_ptr()),
+          static_cast<const float*>(topk_weights.data_ptr()),
+          static_cast<const int32_t*>(assignment_to_row.data_ptr()),
+          static_cast<scalar_t*>(out.data_ptr()),
+          num_tokens,
+          topk,
+          hidden_size,
+          0,
+          hidden_size);
+  check_launch("reduce_topk_chunk_kernel[cached]");
+
+  const auto final_sync_status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(final_sync_status, musaSuccess)
+      << "fp4_grouped_moe Mate16 cached stream sync failed: "
+      << musaGetErrorString(final_sync_status);
+  return true;
+}
+
+template <typename scalar_t>
+bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
+                                      ffi::TensorView input,
+                                      ffi::TensorView topk_weights,
+                                      ffi::TensorView local_expert_ids,
+                                      ffi::TensorView w13_packed,
+                                      ffi::TensorView w13_scale,
+                                      ffi::TensorView w2_packed,
+                                      ffi::TensorView w2_scale,
+                                      ffi::TensorView assignment_indices,
+                                      ffi::TensorView expert_counts,
+                                      ffi::TensorView expert_offsets,
+                                      float swiglu_limit) {
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT", false)) {
+    return false;
+  }
+
+  const int64_t num_tokens = input.size(0);
+  const int64_t hidden_size = input.size(1);
+  const int64_t topk = topk_weights.size(1);
+  const int64_t num_experts = w13_packed.size(0);
+  const int64_t local_intermediate_size = w13_packed.size(1) / 2;
+  const int64_t max_tokens =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS", 1);
+  if (max_tokens > 0 && num_tokens > max_tokens) {
+    return false;
+  }
+  if (num_tokens == 0 || topk == 0 || hidden_size == 0 ||
+      local_intermediate_size == 0 || num_experts == 0) {
+    return false;
+  }
+
+  const int64_t num_assignments = num_tokens * topk;
+  ffi::MUSADeviceGuard guard(input.device().device_id);
+  musaStream_t stream = get_stream(input.device());
+
+  const auto metadata_sync_status = musaDeviceSynchronize();
+  TVM_FFI_ICHECK_EQ(metadata_sync_status, musaSuccess)
+      << "fp4_grouped_moe Mate8 metadata sync failed: "
+      << musaGetErrorString(metadata_sync_status);
+
+  std::vector<int32_t> host_counts(static_cast<size_t>(num_experts), 0);
+  const auto copy_status =
+      musaMemcpyAsync(host_counts.data(),
+                      expert_counts.data_ptr(),
+                      sizeof(int32_t) * static_cast<size_t>(num_experts),
+                      musaMemcpyDeviceToHost,
+                      stream);
+  TVM_FFI_ICHECK_EQ(copy_status, musaSuccess)
+      << "expert_counts copy failed: " << musaGetErrorString(copy_status);
+  const auto sync_status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(sync_status, musaSuccess)
+      << "expert_counts sync failed: " << musaGetErrorString(sync_status);
+
+  std::vector<int32_t> host_active_experts;
+  host_active_experts.reserve(
+      static_cast<size_t>(std::min<int64_t>(num_experts, num_assignments)));
+  for (int64_t expert = 0; expert < num_experts; ++expert) {
+    if (host_counts[expert] > 0) {
+      host_active_experts.push_back(static_cast<int32_t>(expert));
+    }
+  }
+
+  const int64_t active_count =
+      static_cast<int64_t>(host_active_experts.size());
+  if (active_count == 0) {
+    return false;
+  }
+
+  std::vector<int32_t> host_aligned_offsets(
+      static_cast<size_t>(active_count + 1), 0);
+  int64_t grouped_rows = 0;
+  int64_t max_rows_per_expert = 0;
+  for (int64_t active_idx = 0; active_idx < active_count; ++active_idx) {
+    const int64_t expert = host_active_experts[active_idx];
+    const int64_t count = std::max<int64_t>(host_counts[expert], 0);
+    const int64_t aligned_count =
+        count > 0 ? align_up_int64(count, kMateAlignmentM) : 0;
+    host_aligned_offsets[active_idx] = static_cast<int32_t>(grouped_rows);
+    grouped_rows += aligned_count;
+    max_rows_per_expert = std::max(max_rows_per_expert, aligned_count);
+  }
+  host_aligned_offsets[active_count] = static_cast<int32_t>(grouped_rows);
+  if (grouped_rows == 0) {
+    return false;
+  }
+
+  auto active_experts =
+      alloc_tensor(ffi::Shape{active_count}, kInt32, input.device());
+  const auto active_copy_status =
+      musaMemcpyAsync(active_experts.data_ptr(),
+                      host_active_experts.data(),
+                      sizeof(int32_t) * static_cast<size_t>(active_count),
+                      musaMemcpyHostToDevice,
+                      stream);
+  TVM_FFI_ICHECK_EQ(active_copy_status, musaSuccess)
+      << "active_experts copy failed: "
+      << musaGetErrorString(active_copy_status);
+
+  auto aligned_active_offsets =
+      alloc_tensor(ffi::Shape{active_count + 1}, kInt32, input.device());
+  const auto offsets_copy_status =
+      musaMemcpyAsync(aligned_active_offsets.data_ptr(),
+                      host_aligned_offsets.data(),
+                      sizeof(int32_t) *
+                          static_cast<size_t>(active_count + 1),
+                      musaMemcpyHostToDevice,
+                      stream);
+  TVM_FFI_ICHECK_EQ(offsets_copy_status, musaSuccess)
+      << "aligned_active_offsets copy failed: "
+      << musaGetErrorString(offsets_copy_status);
+
+  auto assignment_input =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                   input.dtype(),
+                   input.device());
+  auto m_indices =
+      alloc_tensor(ffi::Shape{grouped_rows}, kInt32, input.device());
+  auto assignment_to_row =
+      alloc_tensor(ffi::Shape{num_assignments}, kInt32, input.device());
+
+  const int64_t init_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(num_assignments, kBlockSize),
+                               4096));
+  init_assignment_to_row_kernel<scalar_t>
+      <<<static_cast<unsigned int>(init_blocks), kBlockSize, 0, stream>>>(
+          static_cast<int32_t*>(assignment_to_row.data_ptr()),
+          num_assignments);
+  check_launch("init_assignment_to_row_kernel");
+
+  const int64_t prep_total = active_count * max_rows_per_expert * hidden_size;
+  const int64_t prep_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(prep_total, kBlockSize), 4096));
+  prepare_grouped_ragged_assignments_kernel<scalar_t>
+      <<<static_cast<unsigned int>(prep_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const scalar_t*>(input.data_ptr()),
+          static_cast<const int32_t*>(assignment_indices.data_ptr()),
+          static_cast<const int32_t*>(expert_counts.data_ptr()),
+          static_cast<const int32_t*>(expert_offsets.data_ptr()),
+          static_cast<const int32_t*>(active_experts.data_ptr()),
+          static_cast<const int32_t*>(aligned_active_offsets.data_ptr()),
+          static_cast<scalar_t*>(assignment_input.data_ptr()),
+          static_cast<int32_t*>(m_indices.data_ptr()),
+          static_cast<int32_t*>(assignment_to_row.data_ptr()),
+          num_tokens,
+          topk,
+          hidden_size,
+          active_count,
+          max_rows_per_expert,
+          false);
+  check_launch("prepare_grouped_ragged_assignments_kernel");
+
+  const int64_t hidden_scale_cols = ceil_div_int64(hidden_size, 128);
+  const int64_t inter_scale_cols =
+      ceil_div_int64(local_intermediate_size, 128);
+  const int64_t w13_n_blocks =
+      ceil_div_int64(2 * local_intermediate_size, 128);
+  const int64_t w2_n_blocks = ceil_div_int64(hidden_size, 128);
+  const std::tuple<int64_t, int64_t, int64_t> scale_granularity{1, 1, 128};
+
+  auto assignment_input_fp8 =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                   kUInt8,
+                   input.device());
+  auto assignment_input_scale =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_scale_cols},
+                   kFloat32,
+                   input.device());
+  quantize_rows_to_fp8_kernel<scalar_t>
+      <<<dim3(static_cast<unsigned int>(grouped_rows),
+              static_cast<unsigned int>(hidden_scale_cols)),
+         kBlockSize,
+         0,
+         stream>>>(static_cast<const scalar_t*>(assignment_input.data_ptr()),
+                   static_cast<uint8_t*>(assignment_input_fp8.data_ptr()),
+                   static_cast<float*>(assignment_input_scale.data_ptr()),
+                   grouped_rows,
+                   hidden_size,
+                   hidden_scale_cols);
+  check_launch("quantize_rows_to_fp8_kernel[input]");
+
+  auto w13_fp8 =
+      alloc_tensor(ffi::Shape{active_count, 2 * local_intermediate_size,
+                              hidden_size},
+                   kUInt8,
+                   input.device());
+  auto w13_scale_f32 =
+      alloc_tensor(ffi::Shape{active_count, w13_n_blocks, hidden_scale_cols},
+                   kFloat32,
+                   input.device());
+  fp4_weight_blockwise_to_fp8_kernel
+      <<<dim3(static_cast<unsigned int>(active_count),
+              static_cast<unsigned int>(w13_n_blocks),
+              static_cast<unsigned int>(hidden_scale_cols)),
+         kBlockSize,
+         0,
+         stream>>>(static_cast<const uint8_t*>(w13_packed.data_ptr()),
+                   static_cast<const uint8_t*>(w13_scale.data_ptr()),
+                   static_cast<const int32_t*>(active_experts.data_ptr()),
+                   static_cast<uint8_t*>(w13_fp8.data_ptr()),
+                   static_cast<float*>(w13_scale_f32.data_ptr()),
+                   active_count,
+                   2 * local_intermediate_size,
+                   hidden_size,
+                   w13_packed.size(2),
+                   w13_scale.size(2),
+                   w13_n_blocks,
+                   hidden_scale_cols);
+  check_launch("fp4_weight_blockwise_to_fp8_kernel[w13]");
+
+  auto gate_up =
+      alloc_tensor(ffi::Shape{grouped_rows, 2 * local_intermediate_size},
+                   input.dtype(),
+                   input.device());
+  ragged_moe_gemm_8bit(
+      std::tuple<ffi::TensorView, ffi::TensorView>{
+          view_with_dtype(assignment_input_fp8, kFloat8E4M3FN),
+          ffi::TensorView(assignment_input_scale)},
+      std::tuple<ffi::TensorView, ffi::TensorView>{
+          view_with_dtype(w13_fp8, kFloat8E4M3FN),
+          ffi::TensorView(w13_scale_f32)},
+      m_indices,
+      scale_granularity,
+      gate_up,
+      kMateAlignmentM);
+
+  auto activated =
+      alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
+                   input.dtype(),
+                   input.device());
+  const int64_t swiglu_total = grouped_rows * local_intermediate_size;
+  const int64_t swiglu_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(swiglu_total, kBlockSize),
+                               4096));
+  swiglu_chunk_kernel<scalar_t>
+      <<<static_cast<unsigned int>(swiglu_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const scalar_t*>(gate_up.data_ptr()),
+          static_cast<const int32_t*>(m_indices.data_ptr()),
+          static_cast<scalar_t*>(activated.data_ptr()),
+          grouped_rows,
+          local_intermediate_size,
+          0,
+          local_intermediate_size,
+          swiglu_limit);
+  check_launch("swiglu_chunk_kernel[mate8]");
+
+  auto activated_fp8 =
+      alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
+                   kUInt8,
+                   input.device());
+  auto activated_scale =
+      alloc_tensor(ffi::Shape{grouped_rows, inter_scale_cols},
+                   kFloat32,
+                   input.device());
+  quantize_rows_to_fp8_kernel<scalar_t>
+      <<<dim3(static_cast<unsigned int>(grouped_rows),
+              static_cast<unsigned int>(inter_scale_cols)),
+         kBlockSize,
+         0,
+         stream>>>(static_cast<const scalar_t*>(activated.data_ptr()),
+                   static_cast<uint8_t*>(activated_fp8.data_ptr()),
+                   static_cast<float*>(activated_scale.data_ptr()),
+                   grouped_rows,
+                   local_intermediate_size,
+                   inter_scale_cols);
+  check_launch("quantize_rows_to_fp8_kernel[activated]");
+
+  auto w2_fp8 =
+      alloc_tensor(ffi::Shape{active_count, hidden_size,
+                              local_intermediate_size},
+                   kUInt8,
+                   input.device());
+  auto w2_scale_f32 =
+      alloc_tensor(ffi::Shape{active_count, w2_n_blocks, inter_scale_cols},
+                   kFloat32,
+                   input.device());
+  fp4_weight_blockwise_to_fp8_kernel
+      <<<dim3(static_cast<unsigned int>(active_count),
+              static_cast<unsigned int>(w2_n_blocks),
+              static_cast<unsigned int>(inter_scale_cols)),
+         kBlockSize,
+         0,
+         stream>>>(static_cast<const uint8_t*>(w2_packed.data_ptr()),
+                   static_cast<const uint8_t*>(w2_scale.data_ptr()),
+                   static_cast<const int32_t*>(active_experts.data_ptr()),
+                   static_cast<uint8_t*>(w2_fp8.data_ptr()),
+                   static_cast<float*>(w2_scale_f32.data_ptr()),
+                   active_count,
+                   hidden_size,
+                   local_intermediate_size,
+                   w2_packed.size(2),
+                   w2_scale.size(2),
+                   w2_n_blocks,
+                   inter_scale_cols);
+  check_launch("fp4_weight_blockwise_to_fp8_kernel[w2]");
+
+  auto assignment_output =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                   input.dtype(),
+                   input.device());
+  ragged_moe_gemm_8bit(
+      std::tuple<ffi::TensorView, ffi::TensorView>{
+          view_with_dtype(activated_fp8, kFloat8E4M3FN),
+          ffi::TensorView(activated_scale)},
+      std::tuple<ffi::TensorView, ffi::TensorView>{
+          view_with_dtype(w2_fp8, kFloat8E4M3FN),
+          ffi::TensorView(w2_scale_f32)},
+      m_indices,
+      scale_granularity,
+      assignment_output,
+      kMateAlignmentM);
+
+  const int64_t reduce_total = num_tokens * hidden_size;
+  const int64_t reduce_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(reduce_total, kBlockSize),
+                               4096));
+  reduce_topk_chunk_kernel<scalar_t>
+      <<<static_cast<unsigned int>(reduce_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const scalar_t*>(assignment_output.data_ptr()),
+          static_cast<const float*>(topk_weights.data_ptr()),
+          static_cast<const int32_t*>(assignment_to_row.data_ptr()),
+          static_cast<scalar_t*>(out.data_ptr()),
+          num_tokens,
+          topk,
+          hidden_size,
+          0,
+          hidden_size);
+  check_launch("reduce_topk_chunk_kernel[mate8]");
+
+  const auto final_sync_status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(final_sync_status, musaSuccess)
+      << "fp4_grouped_moe Mate8 stream sync failed: "
+      << musaGetErrorString(final_sync_status);
+  return true;
+}
+
+template <typename scalar_t>
+bool launch_fp4_grouped_moe_mate_16bit(ffi::TensorView out,
+                                       ffi::TensorView input,
+                                       ffi::TensorView topk_weights,
+                                       ffi::TensorView local_expert_ids,
+                                       ffi::TensorView w13_packed,
+                                       ffi::TensorView w13_scale,
+                                       ffi::TensorView w2_packed,
+                                       ffi::TensorView w2_scale,
+                                       ffi::TensorView assignment_indices,
+                                       ffi::TensorView expert_counts,
+                                       ffi::TensorView expert_offsets,
+                                       float swiglu_limit) {
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_16BIT", false)) {
+    return false;
+  }
+
+  const int64_t num_tokens = input.size(0);
+  const int64_t hidden_size = input.size(1);
+  const int64_t topk = topk_weights.size(1);
+  const int64_t num_experts = w13_packed.size(0);
+  const int64_t local_intermediate_size = w13_packed.size(1) / 2;
+  const int64_t max_tokens =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_16BIT_MAX_TOKENS", 1);
+  if (max_tokens > 0 && num_tokens > max_tokens) {
+    return false;
+  }
+  if (num_tokens == 0 || topk == 0 || hidden_size == 0 ||
+      local_intermediate_size == 0 || num_experts == 0) {
+    return false;
+  }
+
+  const int64_t num_assignments = num_tokens * topk;
+  const int64_t inter_chunk_default =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_16BIT_INTER_CHUNK", 128);
+  const int64_t hidden_chunk_default =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_16BIT_HIDDEN_CHUNK", 128);
+  const int64_t inter_chunk_size =
+      clamp_chunk(inter_chunk_default, 128);
+  const int64_t hidden_chunk_size =
+      clamp_chunk(hidden_chunk_default, 128);
+
+  ffi::MUSADeviceGuard guard(input.device().device_id);
+  musaStream_t stream = get_stream(input.device());
+
+  const auto metadata_sync_status = musaDeviceSynchronize();
+  TVM_FFI_ICHECK_EQ(metadata_sync_status, musaSuccess)
+      << "fp4_grouped_moe metadata sync failed: "
+      << musaGetErrorString(metadata_sync_status);
+
+  std::vector<int32_t> host_counts(static_cast<size_t>(num_experts), 0);
+  const auto copy_status =
+      musaMemcpyAsync(host_counts.data(),
+                      expert_counts.data_ptr(),
+                      sizeof(int32_t) * static_cast<size_t>(num_experts),
+                      musaMemcpyDeviceToHost,
+                      stream);
+  TVM_FFI_ICHECK_EQ(copy_status, musaSuccess)
+      << "expert_counts copy failed: " << musaGetErrorString(copy_status);
+  const auto sync_status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(sync_status, musaSuccess)
+      << "expert_counts sync failed: " << musaGetErrorString(sync_status);
+
+  std::vector<int32_t> host_active_experts;
+  host_active_experts.reserve(static_cast<size_t>(std::min<int64_t>(num_experts,
+                                                                    num_assignments)));
+  for (int64_t expert = 0; expert < num_experts; ++expert) {
+    if (host_counts[expert] > 0) {
+      host_active_experts.push_back(static_cast<int32_t>(expert));
+    }
+  }
+
+  const int64_t active_count =
+      static_cast<int64_t>(host_active_experts.size());
+  if (active_count == 0) {
+    return false;
+  }
+
+  std::vector<int32_t> host_aligned_offsets(
+      static_cast<size_t>(active_count + 1), 0);
+  int64_t grouped_rows = 0;
+  int64_t max_rows_per_expert = 0;
+  for (int64_t active_idx = 0; active_idx < active_count; ++active_idx) {
+    const int64_t expert = host_active_experts[active_idx];
+    const int64_t count = std::max<int64_t>(host_counts[expert], 0);
+    const int64_t aligned_count =
+        count > 0 ? align_up_int64(count, kMateAlignmentM) : 0;
+    host_aligned_offsets[active_idx] = static_cast<int32_t>(grouped_rows);
+    grouped_rows += aligned_count;
+    max_rows_per_expert = std::max(max_rows_per_expert, aligned_count);
+  }
+  host_aligned_offsets[active_count] = static_cast<int32_t>(grouped_rows);
+  if (grouped_rows == 0) {
+    return false;
+  }
+
+  auto active_experts =
+      alloc_tensor(ffi::Shape{active_count}, kInt32, input.device());
+  const auto active_copy_status =
+      musaMemcpyAsync(active_experts.data_ptr(),
+                      host_active_experts.data(),
+                      sizeof(int32_t) * static_cast<size_t>(active_count),
+                      musaMemcpyHostToDevice,
+                      stream);
+  TVM_FFI_ICHECK_EQ(active_copy_status, musaSuccess)
+      << "active_experts copy failed: "
+      << musaGetErrorString(active_copy_status);
+
+  auto aligned_active_offsets =
+      alloc_tensor(ffi::Shape{active_count + 1}, kInt32, input.device());
+  const auto offsets_copy_status =
+      musaMemcpyAsync(aligned_active_offsets.data_ptr(),
+                      host_aligned_offsets.data(),
+                      sizeof(int32_t) *
+                          static_cast<size_t>(active_count + 1),
+                      musaMemcpyHostToDevice,
+                      stream);
+  TVM_FFI_ICHECK_EQ(offsets_copy_status, musaSuccess)
+      << "aligned_active_offsets copy failed: "
+      << musaGetErrorString(offsets_copy_status);
+
+  auto assignment_input =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                   input.dtype(),
+                   input.device());
+  auto m_indices =
+      alloc_tensor(ffi::Shape{grouped_rows}, kInt32, input.device());
+  auto assignment_to_row =
+      alloc_tensor(ffi::Shape{num_assignments}, kInt32, input.device());
+  auto activated =
+      alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
+                   input.dtype(),
+                   input.device());
+
+  const int64_t init_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(num_assignments, kBlockSize),
+                               4096));
+  init_assignment_to_row_kernel<scalar_t>
+      <<<static_cast<unsigned int>(init_blocks), kBlockSize, 0, stream>>>(
+          static_cast<int32_t*>(assignment_to_row.data_ptr()),
+          num_assignments);
+  check_launch("init_assignment_to_row_kernel");
+
+  const int64_t prep_total = active_count * max_rows_per_expert * hidden_size;
+  const int64_t prep_blocks =
+      std::max<int64_t>(1, std::min<int64_t>(
+                               ceil_div_int64(prep_total, kBlockSize), 4096));
+  prepare_grouped_ragged_assignments_kernel<scalar_t>
+      <<<static_cast<unsigned int>(prep_blocks), kBlockSize, 0, stream>>>(
+          static_cast<const scalar_t*>(input.data_ptr()),
+          static_cast<const int32_t*>(assignment_indices.data_ptr()),
+          static_cast<const int32_t*>(expert_counts.data_ptr()),
+          static_cast<const int32_t*>(expert_offsets.data_ptr()),
+          static_cast<const int32_t*>(active_experts.data_ptr()),
+          static_cast<const int32_t*>(aligned_active_offsets.data_ptr()),
+          static_cast<scalar_t*>(assignment_input.data_ptr()),
+          static_cast<int32_t*>(m_indices.data_ptr()),
+          static_cast<int32_t*>(assignment_to_row.data_ptr()),
+          num_tokens,
+          topk,
+          hidden_size,
+          active_count,
+          max_rows_per_expert,
+          false);
+  check_launch("prepare_grouped_ragged_assignments_kernel");
+
+  for (int64_t inter_start = 0; inter_start < local_intermediate_size;
+       inter_start += inter_chunk_size) {
+    const int64_t inter_chunk =
+        std::min<int64_t>(inter_chunk_size,
+                          local_intermediate_size - inter_start);
+    auto w13_dequant =
+        alloc_tensor(ffi::Shape{active_count, 2 * inter_chunk, hidden_size},
+                     input.dtype(),
+                     input.device());
+    auto gate_up =
+        alloc_tensor(ffi::Shape{grouped_rows, 2 * inter_chunk},
+                     input.dtype(),
+                     input.device());
+
+    const int64_t dequant_total = active_count * 2 * inter_chunk * hidden_size;
+    const int64_t dequant_blocks =
+        std::max<int64_t>(1, std::min<int64_t>(
+                                 ceil_div_int64(dequant_total, kBlockSize),
+                                 4096));
+    dequant_w13_chunk_kernel<scalar_t>
+        <<<static_cast<unsigned int>(dequant_blocks), kBlockSize, 0, stream>>>(
+            static_cast<const uint8_t*>(w13_packed.data_ptr()),
+            static_cast<const uint8_t*>(w13_scale.data_ptr()),
+            static_cast<const int32_t*>(active_experts.data_ptr()),
+            static_cast<scalar_t*>(w13_dequant.data_ptr()),
+            active_count,
+            hidden_size,
+            local_intermediate_size,
+            inter_start,
+            inter_chunk,
+            w13_packed.size(2),
+            w13_scale.size(2));
+    check_launch("dequant_w13_chunk_kernel");
+
+    ragged_moe_gemm_16bit(assignment_input,
+                          w13_dequant,
+                          m_indices,
+                          gate_up,
+                          false,
+                          std::nullopt,
+                          kMateAlignmentM);
+
+    const int64_t swiglu_total = grouped_rows * inter_chunk;
+    const int64_t swiglu_blocks =
+        std::max<int64_t>(1, std::min<int64_t>(
+                                 ceil_div_int64(swiglu_total, kBlockSize),
+                                 4096));
+    swiglu_chunk_kernel<scalar_t>
+        <<<static_cast<unsigned int>(swiglu_blocks), kBlockSize, 0, stream>>>(
+            static_cast<const scalar_t*>(gate_up.data_ptr()),
+            static_cast<const int32_t*>(m_indices.data_ptr()),
+            static_cast<scalar_t*>(activated.data_ptr()),
+            grouped_rows,
+            local_intermediate_size,
+            inter_start,
+            inter_chunk,
+            swiglu_limit);
+    check_launch("swiglu_chunk_kernel");
+  }
+
+  for (int64_t hidden_start = 0; hidden_start < hidden_size;
+       hidden_start += hidden_chunk_size) {
+    const int64_t hidden_chunk =
+        std::min<int64_t>(hidden_chunk_size, hidden_size - hidden_start);
+    auto w2_dequant =
+        alloc_tensor(
+            ffi::Shape{active_count, hidden_chunk, local_intermediate_size},
+            input.dtype(),
+            input.device());
+    auto assignment_output =
+        alloc_tensor(ffi::Shape{grouped_rows, hidden_chunk},
+                     input.dtype(),
+                     input.device());
+
+    const int64_t dequant_total =
+        active_count * hidden_chunk * local_intermediate_size;
+    const int64_t dequant_blocks =
+        std::max<int64_t>(1, std::min<int64_t>(
+                                 ceil_div_int64(dequant_total, kBlockSize),
+                                 4096));
+    dequant_w2_chunk_kernel<scalar_t>
+        <<<static_cast<unsigned int>(dequant_blocks), kBlockSize, 0, stream>>>(
+            static_cast<const uint8_t*>(w2_packed.data_ptr()),
+            static_cast<const uint8_t*>(w2_scale.data_ptr()),
+            static_cast<const int32_t*>(active_experts.data_ptr()),
+            static_cast<scalar_t*>(w2_dequant.data_ptr()),
+            active_count,
+            hidden_size,
+            local_intermediate_size,
+            hidden_start,
+            hidden_chunk,
+            w2_packed.size(2),
+            w2_scale.size(2));
+    check_launch("dequant_w2_chunk_kernel");
+
+    ragged_moe_gemm_16bit(activated,
+                          w2_dequant,
+                          m_indices,
+                          assignment_output,
+                          false,
+                          std::nullopt,
+                          kMateAlignmentM);
+
+    const int64_t reduce_total = num_tokens * hidden_chunk;
+    const int64_t reduce_blocks =
+        std::max<int64_t>(1, std::min<int64_t>(
+                                 ceil_div_int64(reduce_total, kBlockSize),
+                                 4096));
+    reduce_topk_chunk_kernel<scalar_t>
+        <<<static_cast<unsigned int>(reduce_blocks), kBlockSize, 0, stream>>>(
+            static_cast<const scalar_t*>(assignment_output.data_ptr()),
+            static_cast<const float*>(topk_weights.data_ptr()),
+            static_cast<const int32_t*>(assignment_to_row.data_ptr()),
+            static_cast<scalar_t*>(out.data_ptr()),
+            num_tokens,
+            topk,
+            hidden_size,
+            hidden_start,
+            hidden_chunk);
+    check_launch("reduce_topk_chunk_kernel");
+  }
+
+  const auto final_sync_status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(final_sync_status, musaSuccess)
+      << "fp4_grouped_moe Mate16 stream sync failed: "
+      << musaGetErrorString(final_sync_status);
+  return true;
+}
+
+template <typename scalar_t>
 void launch_fp4_grouped_moe(ffi::TensorView out,
                             ffi::TensorView input,
                             ffi::TensorView topk_weights,
@@ -253,6 +1805,9 @@ void launch_fp4_grouped_moe(ffi::TensorView out,
                             ffi::TensorView w13_scale,
                             ffi::TensorView w2_packed,
                             ffi::TensorView w2_scale,
+                            ffi::TensorView assignment_indices,
+                            ffi::TensorView expert_counts,
+                            ffi::TensorView expert_offsets,
                             float swiglu_limit) {
   const int64_t num_tokens = input.size(0);
   const int64_t hidden_size = input.size(1);
@@ -264,12 +1819,59 @@ void launch_fp4_grouped_moe(ffi::TensorView out,
     return;
   }
 
+  ffi::MUSADeviceGuard guard(input.device().device_id);
+  musaStream_t stream = get_stream(input.device());
+
+  if (launch_fp4_grouped_moe_mate_16bit_cached<scalar_t>(
+          out,
+          input,
+          topk_weights,
+          local_expert_ids,
+          w13_packed,
+          w13_scale,
+          w2_packed,
+          w2_scale,
+          assignment_indices,
+          expert_counts,
+          expert_offsets,
+          swiglu_limit)) {
+    return;
+  }
+
+  if (launch_fp4_grouped_moe_mate_8bit<scalar_t>(out,
+                                                 input,
+                                                 topk_weights,
+                                                 local_expert_ids,
+                                                 w13_packed,
+                                                 w13_scale,
+                                                 w2_packed,
+                                                 w2_scale,
+                                                 assignment_indices,
+                                                 expert_counts,
+                                                 expert_offsets,
+                                                 swiglu_limit)) {
+    return;
+  }
+
+  if (launch_fp4_grouped_moe_mate_16bit<scalar_t>(out,
+                                                  input,
+                                                  topk_weights,
+                                                  local_expert_ids,
+                                                  w13_packed,
+                                                  w13_scale,
+                                                  w2_packed,
+                                                  w2_scale,
+                                                  assignment_indices,
+                                                  expert_counts,
+                                                  expert_offsets,
+                                                  swiglu_limit)) {
+    return;
+  }
+
   auto activated = alloc_tensor(
       ffi::Shape{num_tokens * topk, local_intermediate_size},
       kFloat32,
       input.device());
-  ffi::MUSADeviceGuard guard(input.device().device_id);
-  musaStream_t stream = get_stream(input.device());
 
   const dim3 swiglu_grid(num_tokens * topk, local_intermediate_size);
   fp4_swiglu_stage_kernel<scalar_t><<<swiglu_grid, kBlockSize, 0, stream>>>(
@@ -324,9 +1926,6 @@ void fp4_grouped_moe(ffi::TensorView out,
                      int64_t local_expert_offset,
                      int64_t local_num_experts) {
   (void)global_expert_ids;
-  (void)assignment_indices;
-  (void)expert_counts;
-  (void)expert_offsets;
   (void)blockscale_offsets;
   (void)problem_sizes1;
   (void)problem_sizes2;
@@ -342,6 +1941,9 @@ void fp4_grouped_moe(ffi::TensorView out,
   check_musa(w13_scale, "w13_scale");
   check_musa(w2_packed, "w2_packed");
   check_musa(w2_scale, "w2_scale");
+  check_musa(assignment_indices, "assignment_indices");
+  check_musa(expert_counts, "expert_counts");
+  check_musa(expert_offsets, "expert_offsets");
 
   check_same_device(input, out, "input", "out");
   check_same_device(input, topk_weights, "input", "topk_weights");
@@ -350,6 +1952,9 @@ void fp4_grouped_moe(ffi::TensorView out,
   check_same_device(input, w13_scale, "input", "w13_scale");
   check_same_device(input, w2_packed, "input", "w2_packed");
   check_same_device(input, w2_scale, "input", "w2_scale");
+  check_same_device(input, assignment_indices, "input", "assignment_indices");
+  check_same_device(input, expert_counts, "input", "expert_counts");
+  check_same_device(input, expert_offsets, "input", "expert_offsets");
 
   check_contiguous(out, "out");
   check_contiguous(input, "input");
@@ -359,6 +1964,9 @@ void fp4_grouped_moe(ffi::TensorView out,
   check_contiguous(w13_scale, "w13_scale");
   check_contiguous(w2_packed, "w2_packed");
   check_contiguous(w2_scale, "w2_scale");
+  check_contiguous(assignment_indices, "assignment_indices");
+  check_contiguous(expert_counts, "expert_counts");
+  check_contiguous(expert_offsets, "expert_offsets");
 
   TVM_FFI_ICHECK_EQ(input.ndim(), 2) << "input must be [T, H]";
   TVM_FFI_ICHECK_EQ(topk_weights.ndim(), 2)
@@ -374,6 +1982,12 @@ void fp4_grouped_moe(ffi::TensorView out,
   TVM_FFI_ICHECK_EQ(w2_scale.ndim(), 3)
       << "w2_scale must be [E, H, I/32]";
   TVM_FFI_ICHECK_EQ(out.ndim(), 2) << "out must be [T, H]";
+  TVM_FFI_ICHECK_EQ(assignment_indices.ndim(), 1)
+      << "assignment_indices must be [T * topk]";
+  TVM_FFI_ICHECK_EQ(expert_counts.ndim(), 1)
+      << "expert_counts must be [E]";
+  TVM_FFI_ICHECK_EQ(expert_offsets.ndim(), 1)
+      << "expert_offsets must be [E + 1]";
 
   check_dtype(topk_weights, kFloat32, "topk_weights");
   check_dtype(local_expert_ids, kInt32, "local_expert_ids");
@@ -381,6 +1995,9 @@ void fp4_grouped_moe(ffi::TensorView out,
   check_dtype(w13_scale, kUInt8, "w13_scale");
   check_dtype(w2_packed, kUInt8, "w2_packed");
   check_dtype(w2_scale, kUInt8, "w2_scale");
+  check_dtype(assignment_indices, kInt32, "assignment_indices");
+  check_dtype(expert_counts, kInt32, "expert_counts");
+  check_dtype(expert_offsets, kInt32, "expert_offsets");
   TVM_FFI_ICHECK(dtype_equal(input.dtype(), out.dtype()))
       << "input and out dtype must match";
 
@@ -395,6 +2012,7 @@ void fp4_grouped_moe(ffi::TensorView out,
   TVM_FFI_ICHECK_EQ(topk_weights.size(0), num_tokens);
   TVM_FFI_ICHECK_EQ(local_expert_ids.size(0), num_tokens);
   TVM_FFI_ICHECK_EQ(local_expert_ids.size(1), topk);
+  TVM_FFI_ICHECK_EQ(assignment_indices.size(0), num_tokens * topk);
   TVM_FFI_ICHECK_EQ(w13_packed.size(1) % 2, 0);
   TVM_FFI_ICHECK_EQ(w13_packed.size(2) * 2, hidden_size);
   TVM_FFI_ICHECK_EQ(w13_scale.size(0), num_experts);
@@ -406,6 +2024,8 @@ void fp4_grouped_moe(ffi::TensorView out,
   TVM_FFI_ICHECK_EQ(w2_scale.size(0), num_experts);
   TVM_FFI_ICHECK_EQ(w2_scale.size(1), hidden_size);
   TVM_FFI_ICHECK_EQ(w2_scale.size(2) * 32, local_intermediate_size);
+  TVM_FFI_ICHECK_EQ(expert_counts.size(0), num_experts);
+  TVM_FFI_ICHECK_EQ(expert_offsets.size(0), num_experts + 1);
 
   const float swiglu_limit_f = static_cast<float>(swiglu_limit);
   if (dtype_equal(input.dtype(), kBFloat16)) {
@@ -417,6 +2037,9 @@ void fp4_grouped_moe(ffi::TensorView out,
                                                 w13_scale,
                                                 w2_packed,
                                                 w2_scale,
+                                                assignment_indices,
+                                                expert_counts,
+                                                expert_offsets,
                                                 swiglu_limit_f);
   } else if (dtype_equal(input.dtype(), kFloat16)) {
     launch_fp4_grouped_moe<mutlass::half_t>(out,
@@ -427,6 +2050,9 @@ void fp4_grouped_moe(ffi::TensorView out,
                                             w13_scale,
                                             w2_packed,
                                             w2_scale,
+                                            assignment_indices,
+                                            expert_counts,
+                                            expert_offsets,
                                             swiglu_limit_f);
   } else {
     TVM_FFI_ICHECK(false) << "fp4_grouped_moe only supports bf16/fp16 input";
