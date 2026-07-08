@@ -70,6 +70,18 @@ cc_test(
 
 cc_test(
   NAME
+    scatter_by_slot_test
+  SRCS
+    scatter_by_slot_test.cpp
+  DEPS
+    :cuda_kernels
+    torch
+    GTest::gtest_main
+    glog::glog
+)
+
+cc_test(
+  NAME
     cutlass_scaled_mm_test
   SRCS
     cutlass_scaled_mm_test.cpp

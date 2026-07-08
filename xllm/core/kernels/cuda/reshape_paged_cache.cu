@@ -22,9 +22,9 @@ namespace xllm::kernel::cuda {
 
 constexpr int32_t kScatterBySlotBlockSize = 256;
 
-template <typename T>
+template <typename T, typename index_t>
 __global__ void XLLM_KERNEL_ATTR(kScatterBySlotBlockSize)
-    scatter_by_slot_kernel(const int64_t* __restrict__ slot_ids,
+    scatter_by_slot_kernel(const index_t* __restrict__ slot_ids,
                            const T* __restrict__ values,
                            T* __restrict__ cache,
                            int64_t update_rows,
@@ -34,7 +34,7 @@ __global__ void XLLM_KERNEL_ATTR(kScatterBySlotBlockSize)
     return;
   }
 
-  const int64_t slot = slot_ids[row];
+  const int64_t slot = static_cast<int64_t>(slot_ids[row]);
   if (slot < 0) {
     return;
   }
@@ -138,8 +138,15 @@ void scatter_by_slot(torch::Tensor cache,
   auto value_2d = values.reshape({-1, values.size(values.dim() - 1)})
                       .contiguous();
   auto cache_2d = cache.view({-1, value_2d.size(1)});
-  auto slots =
-      slot_ids.reshape({-1}).to(torch::kLong).to(cache.device()).contiguous();
+  auto slots = slot_ids.reshape({-1});
+  if (slots.device() != cache.device()) {
+    slots = slots.to(cache.device());
+  }
+  if (slots.scalar_type() != torch::kInt32 &&
+      slots.scalar_type() != torch::kInt64) {
+    slots = slots.to(torch::kLong);
+  }
+  slots = slots.contiguous();
   const int64_t update_rows =
       std::min<int64_t>(slots.size(0), value_2d.size(0));
   if (update_rows <= 0) {
@@ -151,13 +158,23 @@ void scatter_by_slot(torch::Tensor cache,
   dim3 block(std::min<int64_t>(row_width, kScatterBySlotBlockSize));
   DISPATCH_FLOATING_TYPES(
       value_2d.scalar_type(), "scatter_by_slot_kernel", [&] {
-        scatter_by_slot_kernel<scalar_t>
-            <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
-                slots.data_ptr<int64_t>(),
-                value_2d.data_ptr<scalar_t>(),
-                cache_2d.data_ptr<scalar_t>(),
-                update_rows,
-                row_width);
+        if (slots.scalar_type() == torch::kInt32) {
+          scatter_by_slot_kernel<scalar_t, int32_t>
+              <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
+                  slots.data_ptr<int32_t>(),
+                  value_2d.data_ptr<scalar_t>(),
+                  cache_2d.data_ptr<scalar_t>(),
+                  update_rows,
+                  row_width);
+        } else {
+          scatter_by_slot_kernel<scalar_t, int64_t>
+              <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
+                  slots.data_ptr<int64_t>(),
+                  value_2d.data_ptr<scalar_t>(),
+                  cache_2d.data_ptr<scalar_t>(),
+                  update_rows,
+                  row_width);
+        }
       });
 }
 
