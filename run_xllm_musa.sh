@@ -347,6 +347,8 @@ model_runtime_flags() {
     if [[ -z "${XLLM_DSV4_MUSA_FUSED_CACHE_GATHER:-}" ]]; then
       export XLLM_DSV4_MUSA_FUSED_CACHE_GATHER="1"
     fi
+    # Keep the vectorized cache scatter path opt-in until it has passed
+    # full-service long-context validation on the target MUSA runtime.
     if [[ -z "${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE:-}" ]]; then
       export XLLM_DSV4_MUSA_PAGED_DENSE_DECODE="1"
     fi
@@ -411,6 +413,7 @@ preflight() {
 	    echo "==> DSV4 split o_b proj:  ${XLLM_DSV4_MUSA_SPLIT_OB_PROJ:-0}"
 	    echo "==> DSV4 output chunk:    ${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-128}"
 	    echo "==> DSV4 fused gather:    ${XLLM_DSV4_MUSA_FUSED_CACHE_GATHER:-0}"
+	    echo "==> DSV4 fused scatter:   ${XLLM_DSV4_MUSA_FUSED_CACHE_SCATTER:-0}"
 	    echo "==> DSV4 paged decode:    ${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE:-0} max_total=${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN:-0} warp=${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED:-0}/${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN:-0}"
 	    echo "==> DSV4 sync delay us:   ${XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US:-0}"
 	    echo "==> DSV4 FP4 MoE backend: ${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND:-internal}"

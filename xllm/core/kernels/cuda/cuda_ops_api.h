@@ -130,6 +130,10 @@ void scatter_by_slot(torch::Tensor cache,
                      torch::Tensor slot_ids,
                      torch::Tensor values);
 
+void deepseek_v4_scatter_cache(torch::Tensor cache,
+                               torch::Tensor slot_ids,
+                               torch::Tensor values);
+
 void block_copy(torch::Tensor key_cache_ptrs,
                 torch::Tensor value_cache_ptrs,
                 torch::Tensor src_block_indices,

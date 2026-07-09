@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstdint>
 #include <string>
 
 #include "cuda_ops_api.h"
@@ -30,6 +31,7 @@ namespace {
 
 constexpr int32_t kGatherCacheBlockSize = 256;
 constexpr int32_t kHcPreCombineBlockSize = 256;
+constexpr int32_t kScatterCacheBlockSize = 256;
 
 bool env_enabled(const char* name, bool default_value) {
   const char* value = std::getenv(name);
@@ -46,6 +48,84 @@ bool dsv4_musa_cache_gather_sync_enabled() {
 #else
   return env_enabled("XLLM_DSV4_MUSA_CACHE_GATHER_SYNC", false);
 #endif
+}
+
+bool dsv4_musa_cache_scatter_sync_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_CACHE_SCATTER_SYNC", false);
+}
+
+template <typename index_t, typename vec_t>
+__global__ void XLLM_KERNEL_ATTR(kScatterCacheBlockSize)
+    dsv4_scatter_cache_kernel(const char* __restrict__ values,
+                              char* __restrict__ cache,
+                              const index_t* __restrict__ slot_ids,
+                              int64_t update_rows,
+                              int64_t cache_rows,
+                              int64_t row_bytes) {
+  const int64_t row = blockIdx.x;
+  if (row >= update_rows) {
+    return;
+  }
+
+  const int64_t slot = static_cast<int64_t>(slot_ids[row]);
+  if (slot < 0 || slot >= cache_rows) {
+    return;
+  }
+
+  const int64_t vec_count = row_bytes / static_cast<int64_t>(sizeof(vec_t));
+  const vec_t* src = reinterpret_cast<const vec_t*>(values + row * row_bytes);
+  vec_t* dst = reinterpret_cast<vec_t*>(cache + slot * row_bytes);
+  for (int64_t idx = threadIdx.x; idx < vec_count; idx += blockDim.x) {
+    dst[idx] = src[idx];
+  }
+}
+
+template <typename index_t, typename vec_t>
+void launch_dsv4_scatter_cache_typed(const torch::Tensor& value_2d,
+                                     torch::Tensor& cache_2d,
+                                     const torch::Tensor& slots,
+                                     int64_t update_rows,
+                                     int64_t cache_rows,
+                                     int64_t row_bytes) {
+  const dim3 grid(update_rows);
+  const dim3 block(kScatterCacheBlockSize);
+  dsv4_scatter_cache_kernel<index_t, vec_t>
+      <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
+          reinterpret_cast<const char*>(value_2d.data_ptr()),
+          reinterpret_cast<char*>(cache_2d.data_ptr()),
+          slots.data_ptr<index_t>(),
+          update_rows,
+          cache_rows,
+          row_bytes);
+}
+
+template <typename index_t>
+void dispatch_dsv4_scatter_cache(const torch::Tensor& value_2d,
+                                 torch::Tensor& cache_2d,
+                                 const torch::Tensor& slots,
+                                 int64_t update_rows,
+                                 int64_t cache_rows,
+                                 int64_t row_bytes) {
+  const uintptr_t ptr_or =
+      reinterpret_cast<uintptr_t>(value_2d.data_ptr()) |
+      reinterpret_cast<uintptr_t>(cache_2d.data_ptr());
+  if (row_bytes % 16 == 0 && (ptr_or & 0xF) == 0) {
+    launch_dsv4_scatter_cache_typed<index_t, uint4>(
+        value_2d, cache_2d, slots, update_rows, cache_rows, row_bytes);
+  } else if (row_bytes % 4 == 0 && (ptr_or & 0x3) == 0) {
+    launch_dsv4_scatter_cache_typed<index_t, uint32_t>(
+        value_2d, cache_2d, slots, update_rows, cache_rows, row_bytes);
+  } else if (row_bytes % 2 == 0 && (ptr_or & 0x1) == 0) {
+    launch_dsv4_scatter_cache_typed<index_t, uint16_t>(
+        value_2d, cache_2d, slots, update_rows, cache_rows, row_bytes);
+  } else {
+    launch_dsv4_scatter_cache_typed<index_t, uint8_t>(
+        value_2d, cache_2d, slots, update_rows, cache_rows, row_bytes);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (dsv4_musa_cache_scatter_sync_enabled()) {
+    C10_CUDA_CHECK(cudaStreamSynchronize(c10::cuda::getCurrentCUDAStream()));
+  }
 }
 
 template <typename scalar_t, typename index_t>
@@ -242,6 +322,54 @@ torch::Tensor deepseek_v4_gather_cache(
                                          max_blocks_per_seq);
   });
   return out;
+}
+
+void deepseek_v4_scatter_cache(torch::Tensor cache,
+                               torch::Tensor slot_ids,
+                               torch::Tensor values) {
+  if (!cache.defined() || !slot_ids.defined() || !values.defined() ||
+      cache.numel() == 0 || slot_ids.numel() == 0 || values.numel() == 0) {
+    return;
+  }
+  CHECK_EQ(cache.scalar_type(), values.scalar_type())
+      << "DeepSeek-V4 scatter cache expects cache/value dtype match.";
+  CHECK_EQ(cache.device(), values.device())
+      << "DeepSeek-V4 scatter cache expects cache/value device match.";
+  CHECK(cache.is_contiguous())
+      << "DeepSeek-V4 scatter cache expects contiguous cache.";
+  CHECK_GE(values.dim(), 1)
+      << "DeepSeek-V4 scatter cache expects value dim >= 1.";
+  CHECK(slot_ids.scalar_type() == torch::kInt32 ||
+        slot_ids.scalar_type() == torch::kInt64)
+      << "DeepSeek-V4 scatter cache expects int32/int64 slot mapping.";
+
+  auto value_2d = values.reshape({-1, values.size(values.dim() - 1)})
+                      .contiguous();
+  const int64_t row_width = value_2d.size(1);
+  CHECK_GT(row_width, 0);
+  CHECK_EQ(cache.numel() % row_width, 0)
+      << "DeepSeek-V4 scatter cache cannot flatten destination cache.";
+  auto cache_2d = cache.view({-1, row_width});
+  const int64_t cache_rows = cache_2d.size(0);
+  auto slots = slot_ids.reshape({-1});
+  if (slots.device() != cache.device()) {
+    slots = slots.to(cache.device());
+  }
+  slots = slots.contiguous();
+
+  const int64_t update_rows =
+      std::min<int64_t>(slots.size(0), value_2d.size(0));
+  if (update_rows <= 0) {
+    return;
+  }
+  const int64_t row_bytes = row_width * value_2d.element_size();
+  if (slots.scalar_type() == torch::kInt32) {
+    dispatch_dsv4_scatter_cache<int32_t>(
+        value_2d, cache_2d, slots, update_rows, cache_rows, row_bytes);
+  } else {
+    dispatch_dsv4_scatter_cache<int64_t>(
+        value_2d, cache_2d, slots, update_rows, cache_rows, row_bytes);
+  }
 }
 
 torch::Tensor deepseek_v4_hc_pre_combine(

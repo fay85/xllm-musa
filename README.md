@@ -277,7 +277,9 @@ sync fences that can rank-skew long prefill, and use the paged decode kernel to
 avoid materializing gathered KV rows for decode when the effective attention
 length is within the validated cap. Set `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=0`
 or `XLLM_DSV4_MUSA_FUSED_CACHE_GATHER=0` to return to the older gather/dense
-attention path.
+attention path. `XLLM_DSV4_MUSA_FUSED_CACHE_SCATTER=1` enables the experimental
+vectorized cache scatter kernel; leave it unset or set it to `0` to keep cache
+writes on the generic scatter-by-slot kernel.
 
 Default `smoke` cases:
 
@@ -360,6 +362,8 @@ Service-level validation:
   vs fallback canonical comparison passed for all cases.
 - DeepSeek-V4 paged decode kernel test passed all four block-table/window/
   compressed-KV/sink cases on MUSA.
+- DeepSeek-V4 cache ops test passed the vectorized scatter-cache path against
+  the existing gather-cache readback path on MUSA.
 - Service all-suite also passed with paged decode enabled:
   `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=1`,
   `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN=4096`,

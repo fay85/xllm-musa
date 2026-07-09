@@ -250,6 +250,20 @@ void scatter_by_slot(ScatterBySlotParams& params) {
 #endif
 }
 
+void deepseek_v4_scatter_cache(DeepseekV4ScatterCacheParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  cuda::deepseek_v4_scatter_cache(params.cache,
+                                  params.slot_mapping,
+                                  params.value);
+#else
+  ScatterBySlotParams fallback;
+  fallback.cache = params.cache;
+  fallback.slot_mapping = params.slot_mapping;
+  fallback.value = params.value;
+  scatter_by_slot(fallback);
+#endif
+}
+
 void reshape_from_cache(ReshapeFromCacheParams& params) {
 #if defined(USE_MLU)
   mlu::reshape_from_cache(params.key,

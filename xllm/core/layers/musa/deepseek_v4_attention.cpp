@@ -104,6 +104,18 @@ bool dsv4_musa_fused_cache_gather_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_fused_cache_scatter_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_CACHE_SCATTER");
+    if (env == nullptr || std::string(env).empty()) {
+      return false;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
 bool dsv4_musa_paged_dense_decode_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE");
@@ -500,6 +512,19 @@ void scatter_by_slot(torch::Tensor& cache,
                      const torch::Tensor& value) {
   if (!cache.defined() || !slot_mapping.defined() || !value.defined() ||
       slot_mapping.numel() == 0 || value.numel() == 0) {
+    return;
+  }
+  if (dsv4_musa_fused_cache_scatter_enabled() && value.dim() > 0 &&
+      cache.is_contiguous() && cache.scalar_type() == value.scalar_type() &&
+      cache.device() == value.device() &&
+      (slot_mapping.scalar_type() == torch::kInt32 ||
+       slot_mapping.scalar_type() == torch::kInt64) &&
+      cache.numel() % value.size(value.dim() - 1) == 0) {
+    ::xllm::kernel::DeepseekV4ScatterCacheParams params;
+    params.cache = cache;
+    params.slot_mapping = slot_mapping;
+    params.value = value;
+    ::xllm::kernel::deepseek_v4_scatter_cache(params);
     return;
   }
   ::xllm::kernel::ScatterBySlotParams params;

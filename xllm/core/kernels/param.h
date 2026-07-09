@@ -169,6 +169,17 @@ struct ScatterBySlotParams {
   torch::Tensor value;
 };
 
+struct DeepseekV4ScatterCacheParams {
+  // Destination DeepSeek-V4 cache. Flattened as [-1, value.size(-1)].
+  // Typical shapes are [num_blocks, block_size, 1, head_dim] for SWA cache
+  // and [num_blocks, block_size, head_dim] for compressed token cache.
+  torch::Tensor cache;
+  // Slot mapping tensor. Negative slots are ignored.
+  torch::Tensor slot_mapping;
+  // Source rows. Flattened as [-1, value.size(-1)].
+  torch::Tensor value;
+};
+
 // ReshapeFromCacheParams describes parameters for gathering and flattening
 // KV (Key/Value) cached data from a possibly paged or non-contiguous storage
 // format into a contiguous tensor.
