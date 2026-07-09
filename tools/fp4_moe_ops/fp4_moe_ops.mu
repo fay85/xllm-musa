@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cmath>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,63 @@ constexpr DLDataType kFloat8E4M3FN =
 constexpr DLDataType kFloat32 = DLDataType{kDLFloat, 32, 1};
 constexpr int64_t kMateAlignmentM = 128;
 constexpr float kFp8E4M3Max = 448.0f;
+
+std::mutex g_mate8_ragged_gemm_mutex;
+std::mutex g_mate8_op_mutex;
+
+struct Mate8WeightWorkspaceKey {
+  int32_t device_id;
+  int64_t num_experts;
+  int64_t hidden_size;
+  int64_t local_intermediate_size;
+  int64_t hidden_scale_cols;
+  int64_t inter_scale_cols;
+  int64_t w13_n_blocks;
+  int64_t w2_n_blocks;
+
+  bool operator==(const Mate8WeightWorkspaceKey& other) const {
+    return device_id == other.device_id && num_experts == other.num_experts &&
+           hidden_size == other.hidden_size &&
+           local_intermediate_size == other.local_intermediate_size &&
+           hidden_scale_cols == other.hidden_scale_cols &&
+           inter_scale_cols == other.inter_scale_cols &&
+           w13_n_blocks == other.w13_n_blocks &&
+           w2_n_blocks == other.w2_n_blocks;
+  }
+};
+
+struct Mate8WeightWorkspaceKeyHash {
+  static void combine(size_t& seed, size_t value) {
+    seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+  }
+
+  size_t operator()(const Mate8WeightWorkspaceKey& key) const {
+    size_t seed = 0;
+    combine(seed, static_cast<size_t>(key.device_id));
+    combine(seed, static_cast<size_t>(key.num_experts));
+    combine(seed, static_cast<size_t>(key.hidden_size));
+    combine(seed, static_cast<size_t>(key.local_intermediate_size));
+    combine(seed, static_cast<size_t>(key.hidden_scale_cols));
+    combine(seed, static_cast<size_t>(key.inter_scale_cols));
+    combine(seed, static_cast<size_t>(key.w13_n_blocks));
+    combine(seed, static_cast<size_t>(key.w2_n_blocks));
+    return seed;
+  }
+};
+
+struct Mate8WeightWorkspace {
+  ffi::Tensor w13_fp8;
+  ffi::Tensor w13_scale_f32;
+  ffi::Tensor w2_fp8;
+  ffi::Tensor w2_scale_f32;
+  std::mutex mutex;
+};
+
+std::mutex g_mate8_weight_workspace_cache_mutex;
+std::unordered_map<Mate8WeightWorkspaceKey,
+                   std::shared_ptr<Mate8WeightWorkspace>,
+                   Mate8WeightWorkspaceKeyHash>
+    g_mate8_weight_workspace_cache;
 
 inline bool dtype_equal(DLDataType lhs, DLDataType rhs) {
   return lhs.code == rhs.code && lhs.bits == rhs.bits && lhs.lanes == rhs.lanes;
@@ -118,6 +176,84 @@ inline bool env_flag_enabled(const char* name, bool default_value) {
          std::string(env) != "FALSE";
 }
 
+inline void sync_stream_if_enabled(musaStream_t stream,
+                                   const char* env_name,
+                                   const char* stage_name) {
+  if (!env_flag_enabled(env_name, false)) {
+    return;
+  }
+  const auto status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(status, musaSuccess)
+      << stage_name << " stream sync failed: " << musaGetErrorString(status);
+}
+
+inline void log_mate8_stage_if_enabled(int64_t logical_device_id,
+                                       const char* event,
+                                       const char* stage_name,
+                                       int64_t num_tokens,
+                                       int64_t grouped_rows,
+                                       int64_t active_count) {
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT_LOG_STAGES", false)) {
+    return;
+  }
+  int runtime_device_id = -1;
+  const auto status = musaGetDevice(&runtime_device_id);
+  if (status != musaSuccess) {
+    runtime_device_id = -2;
+  }
+  std::fprintf(stderr,
+               "[fp4_grouped_moe Mate8 stage] event=%s stage=%s logical_dev=%ld "
+               "runtime_dev=%d T=%ld grouped_rows=%ld active=%ld\n",
+               event,
+               stage_name,
+               static_cast<long>(logical_device_id),
+               runtime_device_id,
+               static_cast<long>(num_tokens),
+               static_cast<long>(grouped_rows),
+               static_cast<long>(active_count));
+  std::fflush(stderr);
+}
+
+inline void run_mate8_ragged_gemm(
+    const std::tuple<ffi::TensorView, ffi::TensorView>& input_a,
+    const std::tuple<ffi::TensorView, ffi::TensorView>& input_b,
+    ffi::TensorView ragged_tokens_info,
+    const std::tuple<int64_t, int64_t, int64_t>& scale_granularity_mnk,
+    ffi::TensorView out,
+    int64_t alignment_m,
+    musaStream_t stream,
+    const char* stage_name) {
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT_SERIALIZE_RAGGED", false)) {
+    ragged_moe_gemm_8bit(input_a,
+                         input_b,
+                         ragged_tokens_info,
+                         scale_granularity_mnk,
+                         out,
+                         alignment_m);
+    const auto launch_status = musaGetLastError();
+    TVM_FFI_ICHECK_EQ(launch_status, musaSuccess)
+        << stage_name << " post-call status failed: "
+        << musaGetErrorString(launch_status);
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(g_mate8_ragged_gemm_mutex);
+  ragged_moe_gemm_8bit(input_a,
+                       input_b,
+                       ragged_tokens_info,
+                       scale_granularity_mnk,
+                       out,
+                       alignment_m);
+  const auto launch_status = musaGetLastError();
+  TVM_FFI_ICHECK_EQ(launch_status, musaSuccess)
+      << stage_name << " serialized post-call status failed: "
+      << musaGetErrorString(launch_status);
+  const auto status = musaStreamSynchronize(stream);
+  TVM_FFI_ICHECK_EQ(status, musaSuccess)
+      << stage_name << " serialized stream sync failed: "
+      << musaGetErrorString(status);
+}
+
 inline int64_t env_int64(const char* name, int64_t default_value) {
   const char* env = std::getenv(name);
   if (env == nullptr || env[0] == '\0') {
@@ -126,6 +262,121 @@ inline int64_t env_int64(const char* name, int64_t default_value) {
   char* end = nullptr;
   const int64_t value = std::strtoll(env, &end, 10);
   return end == env ? default_value : value;
+}
+
+inline std::shared_ptr<Mate8WeightWorkspace> get_or_create_mate8_weight_workspace(
+    DLDevice device,
+    int64_t num_experts,
+    int64_t hidden_size,
+    int64_t local_intermediate_size,
+    int64_t hidden_scale_cols,
+    int64_t inter_scale_cols,
+    int64_t w13_n_blocks,
+    int64_t w2_n_blocks) {
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT_WEIGHT_WORKSPACE_CACHE",
+                        true)) {
+    return nullptr;
+  }
+
+  const Mate8WeightWorkspaceKey key{device.device_id,
+                                    num_experts,
+                                    hidden_size,
+                                    local_intermediate_size,
+                                    hidden_scale_cols,
+                                    inter_scale_cols,
+                                    w13_n_blocks,
+                                    w2_n_blocks};
+
+  std::lock_guard<std::mutex> lock(g_mate8_weight_workspace_cache_mutex);
+  auto it = g_mate8_weight_workspace_cache.find(key);
+  if (it != g_mate8_weight_workspace_cache.end()) {
+    return it->second;
+  }
+
+  auto workspace = std::make_shared<Mate8WeightWorkspace>();
+  workspace->w13_fp8 =
+      alloc_tensor(ffi::Shape{num_experts, 2 * local_intermediate_size,
+                              hidden_size},
+                   kUInt8,
+                   device);
+  workspace->w13_scale_f32 =
+      alloc_tensor(ffi::Shape{num_experts, w13_n_blocks, hidden_scale_cols},
+                   kFloat32,
+                   device);
+  workspace->w2_fp8 =
+      alloc_tensor(ffi::Shape{num_experts, hidden_size,
+                              local_intermediate_size},
+                   kUInt8,
+                   device);
+  workspace->w2_scale_f32 =
+      alloc_tensor(ffi::Shape{num_experts, w2_n_blocks, inter_scale_cols},
+                   kFloat32,
+                   device);
+  g_mate8_weight_workspace_cache.emplace(key, workspace);
+  return workspace;
+}
+
+inline void log_mate8_counts_if_enabled(
+    int64_t device_id,
+    int64_t num_tokens,
+    int64_t hidden_size,
+    int64_t local_intermediate_size,
+    int64_t topk,
+    int64_t num_experts,
+    int64_t active_count,
+    int64_t grouped_rows,
+    int64_t max_rows_per_expert,
+    const std::vector<int32_t>& host_counts) {
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT_LOG_COUNTS", false)) {
+    return;
+  }
+  std::vector<std::pair<int32_t, int32_t>> counts;
+  counts.reserve(host_counts.size());
+  int64_t total_local_assignments = 0;
+  for (int64_t expert = 0; expert < static_cast<int64_t>(host_counts.size());
+       ++expert) {
+    const int32_t count = host_counts[expert];
+    total_local_assignments += count;
+    if (count > 0) {
+      counts.emplace_back(count, static_cast<int32_t>(expert));
+    }
+  }
+  std::sort(counts.begin(),
+            counts.end(),
+            [](const auto& lhs, const auto& rhs) {
+              if (lhs.first != rhs.first) {
+                return lhs.first > rhs.first;
+              }
+              return lhs.second < rhs.second;
+            });
+  std::string line =
+      "[fp4_grouped_moe Mate8 counts] dev=" + std::to_string(device_id) +
+      " T=" + std::to_string(num_tokens) +
+      " H=" + std::to_string(hidden_size) +
+      " I=" + std::to_string(local_intermediate_size) +
+      " topk=" + std::to_string(topk) +
+      " E=" + std::to_string(num_experts) +
+      " active=" + std::to_string(active_count) +
+      " grouped_rows=" + std::to_string(grouped_rows) +
+      " max_rows=" + std::to_string(max_rows_per_expert) +
+      " local_assignments=" + std::to_string(total_local_assignments) +
+      " top=";
+  const size_t limit = std::min<size_t>(counts.size(), 8);
+  for (size_t i = 0; i < limit; ++i) {
+    if (i != 0) {
+      line += ",";
+    }
+    line += std::to_string(counts[i].second) + ":" +
+            std::to_string(counts[i].first);
+  }
+  line += " counts=";
+  for (size_t i = 0; i < host_counts.size(); ++i) {
+    if (i != 0) {
+      line += ",";
+    }
+    line += std::to_string(host_counts[i]);
+  }
+  std::fprintf(stderr, "%s\n", line.c_str());
 }
 
 inline int64_t ceil_div_int64(int64_t value, int64_t divisor) {
@@ -1064,6 +1315,14 @@ bool launch_fp4_grouped_moe_mate_16bit_cached(
       local_intermediate_size == 0 || num_experts == 0) {
     return false;
   }
+  if (hidden_size != 2 * local_intermediate_size) {
+    return false;
+  }
+
+  std::unique_lock<std::mutex> mate8_op_lock;
+  if (env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT_SERIALIZE_OP", false)) {
+    mate8_op_lock = std::unique_lock<std::mutex>(g_mate8_op_mutex);
+  }
 
   const int64_t num_assignments = num_tokens * topk;
   ffi::MUSADeviceGuard guard(input.device().device_id);
@@ -1119,7 +1378,16 @@ bool launch_fp4_grouped_moe_mate_16bit_cached(
   if (grouped_rows == 0) {
     return false;
   }
-
+  log_mate8_counts_if_enabled(input.device().device_id,
+                              num_tokens,
+                              hidden_size,
+                              local_intermediate_size,
+                              topk,
+                              num_experts,
+                              active_count,
+                              grouped_rows,
+                              max_rows_per_expert,
+                              host_counts);
   auto active_experts =
       alloc_tensor(ffi::Shape{active_count}, kInt32, input.device());
   const auto active_copy_status =
@@ -1163,6 +1431,9 @@ bool launch_fp4_grouped_moe_mate_16bit_cached(
           static_cast<int32_t*>(assignment_to_row.data_ptr()),
           num_assignments);
   check_launch("init_assignment_to_row_kernel");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 init_assignment_to_row");
 
   const int64_t prep_total = active_count * max_rows_per_expert * hidden_size;
   const int64_t prep_blocks =
@@ -1231,10 +1502,16 @@ bool launch_fp4_grouped_moe_mate_16bit_cached(
           swiglu_limit);
   check_launch("swiglu_chunk_kernel[cached]");
 
+  const bool reuse_gate_up_for_w2_output =
+      env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT_REUSE_GATE_UP_OUTPUT",
+                       true) &&
+      hidden_size == 2 * local_intermediate_size;
   auto assignment_output =
-      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
-                   input.dtype(),
-                   input.device());
+      reuse_gate_up_for_w2_output
+          ? gate_up
+          : alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                         input.dtype(),
+                         input.device());
   ragged_moe_gemm_16bit(activated,
                         weight_cache->w2,
                         m_indices,
@@ -1290,8 +1567,13 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   const int64_t topk = topk_weights.size(1);
   const int64_t num_experts = w13_packed.size(0);
   const int64_t local_intermediate_size = w13_packed.size(1) / 2;
+  const int64_t min_tokens =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS", 0);
   const int64_t max_tokens =
       env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS", 1);
+  if (min_tokens > 0 && num_tokens < min_tokens) {
+    return false;
+  }
   if (max_tokens > 0 && num_tokens > max_tokens) {
     return false;
   }
@@ -1354,6 +1636,16 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   if (grouped_rows == 0) {
     return false;
   }
+  log_mate8_counts_if_enabled(input.device().device_id,
+                              num_tokens,
+                              hidden_size,
+                              local_intermediate_size,
+                              topk,
+                              num_experts,
+                              active_count,
+                              grouped_rows,
+                              max_rows_per_expert,
+                              host_counts);
 
   auto active_experts =
       alloc_tensor(ffi::Shape{active_count}, kInt32, input.device());
@@ -1389,20 +1681,35 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   auto assignment_to_row =
       alloc_tensor(ffi::Shape{num_assignments}, kInt32, input.device());
 
+  auto log_stage = [&](const char* event, const char* stage_name) {
+    log_mate8_stage_if_enabled(input.device().device_id,
+                               event,
+                               stage_name,
+                               num_tokens,
+                               grouped_rows,
+                               active_count);
+  };
+
   const int64_t init_blocks =
       std::max<int64_t>(1, std::min<int64_t>(
                                ceil_div_int64(num_assignments, kBlockSize),
                                4096));
+  log_stage("begin", "init_assignment_to_row");
   init_assignment_to_row_kernel<scalar_t>
       <<<static_cast<unsigned int>(init_blocks), kBlockSize, 0, stream>>>(
           static_cast<int32_t*>(assignment_to_row.data_ptr()),
           num_assignments);
   check_launch("init_assignment_to_row_kernel");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 init_assignment_to_row");
+  log_stage("end", "init_assignment_to_row");
 
   const int64_t prep_total = active_count * max_rows_per_expert * hidden_size;
   const int64_t prep_blocks =
       std::max<int64_t>(1, std::min<int64_t>(
                                ceil_div_int64(prep_total, kBlockSize), 4096));
+  log_stage("begin", "prepare_assignments");
   prepare_grouped_ragged_assignments_kernel<scalar_t>
       <<<static_cast<unsigned int>(prep_blocks), kBlockSize, 0, stream>>>(
           static_cast<const scalar_t*>(input.data_ptr()),
@@ -1421,6 +1728,10 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
           max_rows_per_expert,
           false);
   check_launch("prepare_grouped_ragged_assignments_kernel");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 prepare_assignments");
+  log_stage("end", "prepare_assignments");
 
   const int64_t hidden_scale_cols = ceil_div_int64(hidden_size, 128);
   const int64_t inter_scale_cols =
@@ -1430,6 +1741,47 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   const int64_t w2_n_blocks = ceil_div_int64(hidden_size, 128);
   const std::tuple<int64_t, int64_t, int64_t> scale_granularity{1, 1, 128};
 
+  auto weight_workspace = get_or_create_mate8_weight_workspace(
+      input.device(),
+      num_experts,
+      hidden_size,
+      local_intermediate_size,
+      hidden_scale_cols,
+      inter_scale_cols,
+      w13_n_blocks,
+      w2_n_blocks);
+  std::unique_lock<std::mutex> weight_workspace_lock;
+  ffi::Tensor w13_fp8;
+  ffi::Tensor w13_scale_f32;
+  ffi::Tensor w2_fp8;
+  ffi::Tensor w2_scale_f32;
+  if (weight_workspace != nullptr) {
+    weight_workspace_lock = std::unique_lock<std::mutex>(weight_workspace->mutex);
+    w13_fp8 = weight_workspace->w13_fp8;
+    w13_scale_f32 = weight_workspace->w13_scale_f32;
+    w2_fp8 = weight_workspace->w2_fp8;
+    w2_scale_f32 = weight_workspace->w2_scale_f32;
+  } else {
+    w13_fp8 =
+        alloc_tensor(ffi::Shape{active_count, 2 * local_intermediate_size,
+                                hidden_size},
+                     kUInt8,
+                     input.device());
+    w13_scale_f32 =
+        alloc_tensor(ffi::Shape{active_count, w13_n_blocks, hidden_scale_cols},
+                     kFloat32,
+                     input.device());
+    w2_fp8 =
+        alloc_tensor(ffi::Shape{active_count, hidden_size,
+                                local_intermediate_size},
+                     kUInt8,
+                     input.device());
+    w2_scale_f32 =
+        alloc_tensor(ffi::Shape{active_count, w2_n_blocks, inter_scale_cols},
+                     kFloat32,
+                     input.device());
+  }
+
   auto assignment_input_fp8 =
       alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
                    kUInt8,
@@ -1438,6 +1790,7 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
       alloc_tensor(ffi::Shape{grouped_rows, hidden_scale_cols},
                    kFloat32,
                    input.device());
+  log_stage("begin", "quantize_input");
   quantize_rows_to_fp8_kernel<scalar_t>
       <<<dim3(static_cast<unsigned int>(grouped_rows),
               static_cast<unsigned int>(hidden_scale_cols)),
@@ -1450,16 +1803,12 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
                    hidden_size,
                    hidden_scale_cols);
   check_launch("quantize_rows_to_fp8_kernel[input]");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 quantize_input");
+  log_stage("end", "quantize_input");
 
-  auto w13_fp8 =
-      alloc_tensor(ffi::Shape{active_count, 2 * local_intermediate_size,
-                              hidden_size},
-                   kUInt8,
-                   input.device());
-  auto w13_scale_f32 =
-      alloc_tensor(ffi::Shape{active_count, w13_n_blocks, hidden_scale_cols},
-                   kFloat32,
-                   input.device());
+  log_stage("begin", "fp4_to_fp8_w13");
   fp4_weight_blockwise_to_fp8_kernel
       <<<dim3(static_cast<unsigned int>(active_count),
               static_cast<unsigned int>(w13_n_blocks),
@@ -1479,12 +1828,17 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
                    w13_n_blocks,
                    hidden_scale_cols);
   check_launch("fp4_weight_blockwise_to_fp8_kernel[w13]");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 fp4_to_fp8_w13");
+  log_stage("end", "fp4_to_fp8_w13");
 
   auto gate_up =
       alloc_tensor(ffi::Shape{grouped_rows, 2 * local_intermediate_size},
                    input.dtype(),
                    input.device());
-  ragged_moe_gemm_8bit(
+  log_stage("begin", "ragged_gemm_w13");
+  run_mate8_ragged_gemm(
       std::tuple<ffi::TensorView, ffi::TensorView>{
           view_with_dtype(assignment_input_fp8, kFloat8E4M3FN),
           ffi::TensorView(assignment_input_scale)},
@@ -1494,7 +1848,13 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
       m_indices,
       scale_granularity,
       gate_up,
-      kMateAlignmentM);
+      kMateAlignmentM,
+      stream,
+      "fp4_grouped_moe Mate8 ragged_gemm_w13");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 ragged_gemm_w13");
+  log_stage("end", "ragged_gemm_w13");
 
   auto activated =
       alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
@@ -1505,6 +1865,7 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
       std::max<int64_t>(1, std::min<int64_t>(
                                ceil_div_int64(swiglu_total, kBlockSize),
                                4096));
+  log_stage("begin", "swiglu");
   swiglu_chunk_kernel<scalar_t>
       <<<static_cast<unsigned int>(swiglu_blocks), kBlockSize, 0, stream>>>(
           static_cast<const scalar_t*>(gate_up.data_ptr()),
@@ -1516,6 +1877,10 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
           local_intermediate_size,
           swiglu_limit);
   check_launch("swiglu_chunk_kernel[mate8]");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 swiglu");
+  log_stage("end", "swiglu");
 
   auto activated_fp8 =
       alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
@@ -1525,6 +1890,7 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
       alloc_tensor(ffi::Shape{grouped_rows, inter_scale_cols},
                    kFloat32,
                    input.device());
+  log_stage("begin", "quantize_activated");
   quantize_rows_to_fp8_kernel<scalar_t>
       <<<dim3(static_cast<unsigned int>(grouped_rows),
               static_cast<unsigned int>(inter_scale_cols)),
@@ -1537,16 +1903,12 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
                    local_intermediate_size,
                    inter_scale_cols);
   check_launch("quantize_rows_to_fp8_kernel[activated]");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 quantize_activated");
+  log_stage("end", "quantize_activated");
 
-  auto w2_fp8 =
-      alloc_tensor(ffi::Shape{active_count, hidden_size,
-                              local_intermediate_size},
-                   kUInt8,
-                   input.device());
-  auto w2_scale_f32 =
-      alloc_tensor(ffi::Shape{active_count, w2_n_blocks, inter_scale_cols},
-                   kFloat32,
-                   input.device());
+  log_stage("begin", "fp4_to_fp8_w2");
   fp4_weight_blockwise_to_fp8_kernel
       <<<dim3(static_cast<unsigned int>(active_count),
               static_cast<unsigned int>(w2_n_blocks),
@@ -1566,12 +1928,13 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
                    w2_n_blocks,
                    inter_scale_cols);
   check_launch("fp4_weight_blockwise_to_fp8_kernel[w2]");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 fp4_to_fp8_w2");
+  log_stage("end", "fp4_to_fp8_w2");
 
-  auto assignment_output =
-      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
-                   input.dtype(),
-                   input.device());
-  ragged_moe_gemm_8bit(
+  log_stage("begin", "ragged_gemm_w2");
+  run_mate8_ragged_gemm(
       std::tuple<ffi::TensorView, ffi::TensorView>{
           view_with_dtype(activated_fp8, kFloat8E4M3FN),
           ffi::TensorView(activated_scale)},
@@ -1580,17 +1943,24 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
           ffi::TensorView(w2_scale_f32)},
       m_indices,
       scale_granularity,
-      assignment_output,
-      kMateAlignmentM);
+      gate_up,
+      kMateAlignmentM,
+      stream,
+      "fp4_grouped_moe Mate8 ragged_gemm_w2");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 ragged_gemm_w2");
+  log_stage("end", "ragged_gemm_w2");
 
   const int64_t reduce_total = num_tokens * hidden_size;
   const int64_t reduce_blocks =
       std::max<int64_t>(1, std::min<int64_t>(
                                ceil_div_int64(reduce_total, kBlockSize),
                                4096));
+  log_stage("begin", "reduce_topk");
   reduce_topk_chunk_kernel<scalar_t>
       <<<static_cast<unsigned int>(reduce_blocks), kBlockSize, 0, stream>>>(
-          static_cast<const scalar_t*>(assignment_output.data_ptr()),
+          static_cast<const scalar_t*>(gate_up.data_ptr()),
           static_cast<const float*>(topk_weights.data_ptr()),
           static_cast<const int32_t*>(assignment_to_row.data_ptr()),
           static_cast<scalar_t*>(out.data_ptr()),
@@ -1600,11 +1970,17 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
           0,
           hidden_size);
   check_launch("reduce_topk_chunk_kernel[mate8]");
+  sync_stream_if_enabled(stream,
+                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
+                         "fp4_grouped_moe Mate8 reduce_topk");
+  log_stage("end", "reduce_topk");
 
+  log_stage("begin", "final_sync");
   const auto final_sync_status = musaStreamSynchronize(stream);
   TVM_FFI_ICHECK_EQ(final_sync_status, musaSuccess)
       << "fp4_grouped_moe Mate8 stream sync failed: "
       << musaGetErrorString(final_sync_status);
+  log_stage("end", "final_sync");
   return true;
 }
 

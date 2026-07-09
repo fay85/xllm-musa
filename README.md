@@ -289,34 +289,68 @@ Fallback mode enables grouped FP4 GEMM and
 `XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_SERIAL=1` by default, so it compares the
 tiled grouped kernel against the serial grouped reference kernels.
 
-The experimental native grouped FP4 MoE path is opt-in:
+The grouped FP4 MoE path can use the Mate FP8 grouped GEMM bridge for
+operator experiments:
 
 ```bash
 XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1 \
-XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS=1 \
+XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND=mate \
+XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS=128 \
+XLLM_FP4_MOE_OPS_MATE_8BIT=1 \
+XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS=64 \
+XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS=128 \
+XLLM_FP4_MOE_OPS_MATE_8BIT_WEIGHT_WORKSPACE_CACHE=1 \
 bash deepseek_v4_flash_accuracy_smoke.sh
 ```
 
-Current status: the grouped FP4 path is present for operator development but
-is not the stable default. Keep it opt-in until the grouped kernel is replaced
-by a real SGLang-aligned Mutlass/tensor-core grouped GEMM implementation and
-passes the fixed same-service smoke suite.
+Current status: the Mate FP8 bridge is accuracy-clean in the fixed smoke suite
+but is still opt-in while performance and broader concurrency are being tuned.
+The checkpoint remains in xLLM's packed FP4/E8M0 layout; the bridge gathers
+active expert rows, converts FP4 weights to FP8 blockwise tensors, quantizes
+activations to FP8, and calls Mate's `ragged_moe_gemm_8bit`. The service path
+keeps a per-device FP8 weight workspace cache so large-token prefill does not
+repeatedly allocate the W13/W2 FP8 conversion buffers.
 
 This path keeps DeepSeek-V4-Flash expert weights in xLLM's packed FP4 layout
 and computes grouped MoE directly from local expert ids and top-k weights. It
-is currently intended for decode-token correctness checks. The default token
-gate is `1`, so prefill continues to use the already validated fused FP4
-unpack/dequant fallback; raising the gate for multi-token prefill is supported
-but currently much slower. The inner dot loops have been replaced by tiled MUSA
-kernels that use one block per assignment/intermediate element for `w13` and
-one block per token/hidden element for `w2`, with 256-thread reductions over
-the GEMM K dimension. This is still not a full Mutlass tensor-core FP4 grouped
-GEMM because the checkpoint uses xLLM's packed FP4 layout and per-32-column
-scales, but it removes the previous single-thread dot-loop fallback from the
-optimized grouped decode path. The serial grouped implementation is still
-available through `XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_SERIAL=1`. The older
-non-grouped fallback repeatedly dequantizes selected experts and is too slow
-for the default smoke, so it is opt-in.
+still has an internal grouped FP4 fallback for decode and other small-token
+cases. The fallback uses tiled MUSA kernels with one block per
+assignment/intermediate element for `w13` and one block per token/hidden
+element for `w2`, with 256-thread reductions over the GEMM K dimension. This is
+still not a full Mutlass tensor-core FP4 grouped GEMM because the current Mate
+MP31 MoE GEMM registry exposes fp16/bf16/fp8 source types, not xLLM's FP4/E8M0
+weight ABI. The serial grouped implementation is still available through
+`XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_SERIAL=1`. The older non-grouped fallback
+repeatedly dequantizes selected experts and is too slow for the default smoke,
+so it is opt-in.
+
+Use the single-op benchmark to check the crossover after changing kernels:
+
+```bash
+MUSA_VISIBLE_DEVICES=5 \
+LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/tvm_ffi/lib:/usr/local/lib/python3.10/dist-packages/torch_musa/lib:/usr/local/lib/python3.10/dist-packages/torch/lib:/usr/local/musa/lib:/usr/local/mudnn/lib:/workspace/MCCL_2.3.0/mccl/lib:/usr/local/openmpi/lib:${LD_LIBRARY_PATH:-} \
+LD_PRELOAD=/usr/local/lib/python3.10/dist-packages/torch_musa/lib/libmusa_python.so:/workspace/libmusa_backend_init.so \
+python3 tools/fp4_moe_ops/bench_fp4_moe_paths.py \
+  --case deepseek_like --case 64,7168,2048,8,4 --case 128,7168,2048,8,4 \
+  --iters 2 --atol 1.0 --rtol 0.1
+```
+
+Observed on worker34028 GPU5 with the standalone op benchmark:
+
+- `T=1`: FP8 allclose passed with `max_rel=0.0568`, but was slower
+  (`0.093x` vs fallback).
+- `T=64`: FP8 allclose passed with `max_rel=0.0617` and was faster
+  (`2.22x` vs fallback).
+- `T=128`: FP8 allclose passed with `max_rel=0.0599` and was faster
+  (`4.44x` vs fallback).
+
+Service-level validation:
+
+- Short decode smoke passed with the Mate8 workspace cache enabled.
+- Long-context retrieval with unbounded FP8 prefill passed:
+  `pt=3815`, answer `7429`, latency `48.7s`.
+- `ACCURACY_SUITE=all --with-fallback` passed for six fixed cases, and fused
+  vs fallback canonical comparison passed for all cases.
 
 The kernel API also exposes a Mate-style FP8 blockwise grouped GEMM wrapper:
 

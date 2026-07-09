@@ -7,9 +7,11 @@ OUT_DIR="${OUT_ROOT}/fp4_moe_ops"
 SRC="${SCRIPT_DIR}/fp4_moe_ops.mu"
 OBJ="${OUT_DIR}/fp4_moe_ops.cuda.o"
 MATE_CSRC="${MATE_CSRC:-/data/nfs_shared/jiaming.wang/test/mate/csrc}"
-MATE_MOE_SRC="${MATE_CSRC}/moe_gemm_asm.mu"
+MATE_MOE_ORIG_SRC="${MATE_CSRC}/moe_gemm_asm.mu"
+MATE_MOE_SRC="${OUT_DIR}/moe_gemm_asm.device_cache.mu"
 MATE_MOE_OBJ="${OUT_DIR}/mate_moe_gemm_asm.cuda.o"
 MATE_MUBIN_GEMM_DIR="${MATE_MUBIN_GEMM_DIR:-${MATE_CSRC}/mubin/mp31/gemm}"
+MATE_MOE_DEVICE_CACHE_PATCH="${SCRIPT_DIR}/mate_moe_gemm_device_cache.patch"
 SO="${OUT_DIR}/fp4_moe_ops.so"
 
 MCC="${MCC:-/usr/local/musa/bin/mcc}"
@@ -19,6 +21,11 @@ TVM_FFI_PREFIX="${TVM_FFI_PREFIX:-/usr/local/lib/python3.10/dist-packages/tvm_ff
 MUTLASS_INCLUDE="${MUTLASS_INCLUDE:-/usr/local/musa/tools/mutlass/include}"
 
 mkdir -p "${OUT_DIR}"
+
+cp -f "${MATE_MOE_ORIG_SRC}" "${MATE_MOE_SRC}"
+if ! grep -q "struct KernelMapKey" "${MATE_MOE_SRC}"; then
+  patch --forward --batch "${MATE_MOE_SRC}" < "${MATE_MOE_DEVICE_CACHE_PATCH}"
+fi
 
 cat > "${OUT_DIR}/build.ninja" <<EOF
 ninja_required_version = 1.3

@@ -1,0 +1,63 @@
+--- moe_gemm_asm.mu
++++ moe_gemm_asm.mu
+@@ -139,6 +139,20 @@
+ 
+   };  // struct Config
+ 
++  struct KernelMapKey {
++    MoeGemmAsmID id;
++    int device_id;
++
++    bool operator==(const KernelMapKey& other) const {
++      return device_id == other.device_id && id == other.id;
++    }
++  };
++
++  struct KernelMapKeyHash {
++    std::size_t operator()(const KernelMapKey& key) const {
++      return std::hash<MoeGemmAsmID>{}(key.id) ^
++             (std::hash<int>{}(key.device_id) << 1);
++    }
++  };
++
+   void get_block_tile(const std::vector<Block>& block_map, Config& config, const MoeGemmArgs& args) {
+     float        best_score = -1.0;
+     const Block* best_block = nullptr;
+@@ -266,8 +280,14 @@
+ 
+     id.b_tmenc = b_tmenc_mode;
+     id.a_fsl   = is_fp8_dtype(args.type_a) && static_cast<int>(args.major_scale_a == TensorMajor::MN);
+ 
++    int device_id = 0;
++    MATE_MUSA_RUNTIME_CHECK(musaGetDevice(&device_id));
++    KernelMapKey key{id, device_id};
++
++    std::lock_guard<std::mutex> kernel_map_lock(kernel_map_mutex);
++
+     // checking if we have this kernel
+-    auto res = kernel_map.find(id);
++    auto res = kernel_map.find(key);
+     if (res != kernel_map.end()) {
+       // the kernel is already called once
+       // we don't need to load it again
+@@ -283,7 +303,8 @@
+       // Call the kernel first time
+       // we need to load it and cache it
+ 
+-      auto [curr_asm_meta, success] = kernel_map.try_emplace(id, asm_meta->second.first, asm_meta->second.second);
++      auto [curr_asm_meta, success] =
++          kernel_map.try_emplace(key, asm_meta->second.first, asm_meta->second.second);
+ 
+       config.asm_func = &curr_asm_meta->second.asm_func;
+ 
+@@ -318,7 +339,8 @@
+ 
+     return normal_score;
+   }
+ 
+-  std::unordered_map<MoeGemmAsmID, MateAsmKernel> kernel_map;
++  std::unordered_map<KernelMapKey, MateAsmKernel, KernelMapKeyHash> kernel_map;
++  std::mutex kernel_map_mutex;
+ 
+ };  // struct MoeGemmMubinDispatcher
+ 
