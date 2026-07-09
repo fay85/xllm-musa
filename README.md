@@ -264,13 +264,20 @@ the fixed same-service smoke suite.
 
 For DeepSeek-V4, `run_xllm_musa.sh` currently defaults
 `XLLM_DSV4_MUSA_SYNC_LAYER_STAGES=all`,
-`XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES=output_o_b_local_matmul,output_o_b_reduce,output_o_b_chunks_cat`,
-`XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS=128`, and
+`XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES=0`,
+`XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS=128`,
+`XLLM_DSV4_MUSA_FUSED_CACHE_GATHER=1`,
+`XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=1`,
+`XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN=4096`,
+`XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED=1`,
+`XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN=512`, and
 `XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US=2000`. These settings keep the broad
-layer fences required by the current torch fallback path, but avoid
-attention-wide sync fences that can rank-skew long prefill. Set either sync
-variable to `0`, optionally with `XLLM_DSV4_MUSA_SYNC_TRACE=1`, to debug the
-raw async path.
+layer fences required by the current torch fallback path, avoid attention-wide
+sync fences that can rank-skew long prefill, and use the paged decode kernel to
+avoid materializing gathered KV rows for decode when the effective attention
+length is within the validated cap. Set `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=0`
+or `XLLM_DSV4_MUSA_FUSED_CACHE_GATHER=0` to return to the older gather/dense
+attention path.
 
 Default `smoke` cases:
 
@@ -351,6 +358,12 @@ Service-level validation:
   `pt=3815`, answer `7429`, latency `48.7s`.
 - `ACCURACY_SUITE=all --with-fallback` passed for six fixed cases, and fused
   vs fallback canonical comparison passed for all cases.
+- DeepSeek-V4 paged decode kernel test passed all four block-table/window/
+  compressed-KV/sink cases on MUSA.
+- Service all-suite also passed with paged decode enabled:
+  `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=1`,
+  `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN=4096`,
+  `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED=1`.
 
 The kernel API also exposes a Mate-style FP8 blockwise grouped GEMM wrapper:
 
