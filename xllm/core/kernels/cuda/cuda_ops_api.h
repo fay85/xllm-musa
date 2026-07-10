@@ -95,6 +95,22 @@ torch::Tensor deepseek_v4_paged_attention_decode(
     double softmax_scale,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
+torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    int64_t sequence_index,
+    int64_t kv_len,
+    int64_t window_size,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& compressed_cache,
+    const torch::Tensor& compressed_block_table,
+    int64_t compressed_sequence_index,
+    int64_t compressed_kv_len,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
 torch::Tensor deepseek_v4_gather_cache(
     const torch::Tensor& cache,
     const torch::Tensor& block_table,

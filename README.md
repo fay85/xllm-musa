@@ -284,10 +284,22 @@ attention path. `XLLM_DSV4_MUSA_FUSED_CACHE_SCATTER=1` enables the experimental
 vectorized cache scatter kernel; leave it unset or set it to `0` to keep cache
 writes on the generic scatter-by-slot kernel.
 
+Paged decode also reads compressed KV pages directly instead of gathering the
+full compressed history into a temporary dense tensor. Newly generated
+compressed rows that have not been scattered yet are appended as a small dense
+tail in the same attention launch. Set
+`XLLM_DSV4_MUSA_PAGED_COMPRESSED_DECODE=0` to restore the gather+dense
+compressed-KV path for A/B validation.
+
 Default `smoke` cases:
 
 - short Chinese QA: expects `首都`
 - simple math extraction: expects `17`
+
+The opt-in `long_decode` suite requests `max_tokens=256` and verifies that the
+model returns the complete ordered sequence `1..128`. Run it with
+`ACCURACY_SUITE=long_decode` or select
+`ACCURACY_CASES=long_decode_count_1_to_128`.
 
 The fused baseline uses:
 

@@ -25,6 +25,7 @@ class AccuracyCase:
     canonical: str
     description: str
     suite: str = "smoke"
+    validator: str = "contains"
 
 
 def normalize_text(text: str) -> str:
@@ -124,6 +125,19 @@ def build_cases() -> list[AccuracyCase]:
             description="long-context needle retrieval",
             suite="extended",
         ),
+        AccuracyCase(
+            name="long_decode_count_1_to_128",
+            prompt=(
+                "请严格只输出从1到128的连续正整数，使用空格分隔，"
+                "不要添加解释、标点或其他内容。"
+            ),
+            max_tokens=256,
+            expected_all=("1", "128"),
+            canonical="1..128",
+            description="256-token ordered decode",
+            suite="long_decode",
+            validator="count_1_to_128",
+        ),
     ]
 
 
@@ -136,6 +150,9 @@ def canonicalize(case: AccuracyCase, content: str) -> str:
 
 
 def pass_expected(case: AccuracyCase, content: str) -> bool:
+    if case.validator == "count_1_to_128":
+        numbers = [int(value) for value in re.findall(r"\d+", content)]
+        return numbers == list(range(1, 129))
     normalized = normalize_text(content)
     return all(normalize_text(item) in normalized for item in case.expected_all)
 
@@ -345,7 +362,7 @@ def main() -> int:
     run.add_argument("--request-timeout", type=float, default=300.0)
     run.add_argument(
         "--suite",
-        choices=("smoke", "extended", "all"),
+        choices=("smoke", "extended", "long_decode", "all"),
         default="smoke",
         help="case suite to run when --case is not set",
     )

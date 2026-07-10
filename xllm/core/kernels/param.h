@@ -457,6 +457,12 @@ struct DeepseekV4PagedAttentionDecodeParams {
   int64_t window_size = 0;
   // Optional compressed KV rows. Shape: [compressed_kv_len, head_dim].
   torch::Tensor compressed_kv;
+  // Optional paged compressed KV cache. Shape follows cache.
+  torch::Tensor compressed_cache;
+  // Block table for compressed_cache. Shape: [batch, max_blocks].
+  torch::Tensor compressed_block_table;
+  int64_t compressed_sequence_index = 0;
+  int64_t compressed_kv_len = 0;
   // Optional per-head attention sink. Shape: [num_heads], dtype fp32.
   torch::Tensor attn_sink;
   double softmax_scale = 1.0;
