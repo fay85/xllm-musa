@@ -290,10 +290,64 @@ cache for Mate MP31 FlashMLA. It stores each 512-element model row as
 `[V512, Kpe64]` in a 576-element cache row, where `Kpe` duplicates the RoPE
 tail. The dedicated MUSA scatter kernel performs this packing while writing
 new slots, and cache-capacity estimation accounts for the wider rows. Generic
-gather fallback strips the extra 64 elements before dense attention. This is
-currently opt-in because the Mate FlashMLA attention launch is not enabled by
-default; set the variable to `0` or leave it unset to retain 512-wide cache
-rows.
+gather fallback strips the extra 64 elements before dense attention.
+
+Build and deploy Mate MP31 FlashMLA into the xLLM FFI op directory with:
+
+```bash
+MATE_ROOT=/workspace/mate \
+FLASHINFER_OPS_PATH=/workspace/mate_cached_ops \
+bash tools/mate_flashmla_ops/build_mate_flashmla_ops.sh
+```
+
+Enable the decode path with both layout and launch switches:
+
+```bash
+XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT=1 \
+XLLM_DSV4_MUSA_MATE_FLASHMLA=1 \
+FLASHINFER_OPS_PATH=/workspace/mate_cached_ops \
+bash run_xllm_musa.sh --model-path "$MODEL_PATH" --model-name DeepSeek-V4-Flash
+```
+
+xLLM keeps the model-required `block_size=128`. The bridge views each xLLM
+page as two Mate 64-token pages. It
+pads the model's 448-element NoPE query to Mate's 512-element latent query and
+passes the final 64 query elements as RoPE. A 256-token full-prefix case is
+covered by the kernel test, but the service fast path is limited to one
+64-token Mate page by default. Mate's current non-ASM kernel derives its page
+count from the cache extent, while xLLM uses a globally over-provisioned cache,
+so the bridge first
+compacts the active prefix pages with `index_select`. It clears rows after
+`kv_len` in the final compact page because xLLM leaves unwritten cache rows
+uninitialized and Mate can load masked value rows; without this step, inactive
+NaNs contaminate the MLA value accumulator. Replace this temporary compact and
+clear transfer with a fused MUSA cache-transfer kernel before treating the path
+as fully performance optimized. Sliding-window decode, including a 256-token
+sequence attending only to its final 128 tokens, remains on the existing paged
+MUSA fallback. Supporting that case requires a fused cache-transfer kernel;
+page-table remapping alone was not reliable with Mate's non-ASM path.
+
+Mate launch remains opt-in. Decode segments containing compressed KV, and
+sliding windows whose start is not 64-token aligned, continue through the
+existing paged MUSA fallback. Set
+`XLLM_DSV4_MUSA_MATE_FLASHMLA_STRICT=1` while validating module loading and FFI
+launch failures. The module is expected at
+`$FLASHINFER_OPS_PATH/mla_ops/mla_ops.so`. The 576-wide cache consumes more
+memory; four-card validation used `MAX_MEMORY_UTILIZATION=0.8`.
+
+`XLLM_DSV4_MUSA_MATE_FLASHMLA_MAX_KV_LEN` defaults to `64`. Larger values are
+experimental: isolated 256-token decode can pass, but a service request whose
+first decode starts in the second Mate page has reproduced a kernel hang. The
+default therefore falls back to the paged MUSA kernel for `kv_len > 64`.
+
+The direct Mate `mla` export is used by default. Set
+`XLLM_DSV4_MUSA_MATE_FLASHMLA_DIRECT=0` only to diagnose Mate's
+scheduler/combine interface; that interface can hang during repeated decode on
+the current MP31 package. `XLLM_DSV4_MUSA_MATE_FLASHMLA_VERIFY=1` runs both
+Mate and the existing paged kernel, logs per-call error statistics, and returns
+the paged reference output. `XLLM_DSV4_MUSA_MATE_FLASHMLA_SYNC=1` synchronizes
+the FFI stream for launch diagnosis. Neither diagnostic switch is a performance
+configuration.
 
 Paged decode also reads compressed KV pages directly instead of gathering the
 full compressed history into a temporary dense tensor. Newly generated
@@ -429,9 +483,16 @@ Service-level validation:
 - DeepSeek-V4 cache ops test passed the vectorized scatter-cache path against
   the existing gather-cache readback path on MUSA.
 - The opt-in FlashMLA cache-layout tests passed direct 512-to-576 packing and
-  paged-decode-vs-dense comparison at `head_dim=512`, `seqlen=256`. A 4-card
-  service run with `XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT=1` also passed the
-  3815-token retrieval case and returned `7429`.
+  a Mate-vs-dense comparison at `head_dim=512`, `seqlen=256`, for a full
+  prefix backed by an over-provisioned cache. A 4-card service run with
+  Mate launch enabled passed short QA (`首都`), arithmetic (`17`), and the
+  3815-token retrieval case (`7429`). Trace logging recorded actual Mate
+  FlashMLA launches on eligible decode segments; compressed and unaligned
+  segments used the paged fallback. After clearing inactive compact-page rows,
+  the repeated `max_tokens=256` acceptance case also returned the complete
+  ordered `1..128` sequence. The dedicated FlashMLA test covers model-scale
+  inputs, repeated growing decode, 8/16 local heads, and NaN-filled inactive
+  cache rows.
 - Service all-suite also passed with paged decode enabled:
   `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=1`,
   `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN=4096`,

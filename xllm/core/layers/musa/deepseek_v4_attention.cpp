@@ -876,8 +876,12 @@ torch::Tensor DSAttentionImpl::paged_dense_attention(
       cache.dim() < 3 || !cache.is_contiguous()) {
     return torch::Tensor();
   }
-  if (q.size(2) != cache.size(cache.dim() - 1) ||
-      q.scalar_type() != cache.scalar_type()) {
+  constexpr int64_t kFlashMlaRopeHeadDim = 64;
+  const int64_t cache_width = cache.size(cache.dim() - 1);
+  const bool cache_width_compatible =
+      cache_width == q.size(2) ||
+      cache_width == q.size(2) + kFlashMlaRopeHeadDim;
+  if (!cache_width_compatible || q.scalar_type() != cache.scalar_type()) {
     return torch::Tensor();
   }
   if (block_table.scalar_type() != torch::kInt32 &&
@@ -890,7 +894,9 @@ torch::Tensor DSAttentionImpl::paged_dense_attention(
                                     compressed_block_table.defined();
   if (use_paged_compressed &&
       (compressed_cache.dim() < 3 || !compressed_cache.is_contiguous() ||
-       compressed_cache.size(compressed_cache.dim() - 1) != q.size(2) ||
+       (compressed_cache.size(compressed_cache.dim() - 1) != q.size(2) &&
+        compressed_cache.size(compressed_cache.dim() - 1) !=
+            q.size(2) + kFlashMlaRopeHeadDim) ||
        compressed_cache.scalar_type() != q.scalar_type() ||
        compressed_block_table.dim() != 2 || sequence_index < 0 ||
        sequence_index >= compressed_block_table.size(0) ||

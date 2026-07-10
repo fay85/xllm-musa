@@ -30,6 +30,10 @@ inline bool is_torch_musa_device(const torch::Device& device) {
 
 void bind_musa_tvmffi_stream(const torch::Device& device);
 
+void wait_musa_ffi_stream_for_current(const torch::Device& device);
+
+void wait_current_musa_stream_for_ffi(const torch::Device& device);
+
 void sync_current_musa_stream(const torch::Device& device);
 
 void sync_musa_ffi_stream(const torch::Device& device);

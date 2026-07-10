@@ -20,6 +20,8 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <mutex>
 #include <string>
 
 #include "cuda_ops_api.h"
@@ -55,6 +57,291 @@ bool dsv4_paged_decode_sync_enabled() {
 
 bool dsv4_paged_decode_warp_fused_enabled() {
   return env_enabled("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED");
+}
+
+bool dsv4_mate_flashmla_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA");
+}
+
+std::string dsv4_mate_flashmla_uri() {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_FLASHMLA_URI");
+  return value == nullptr || std::string(value).empty() ? "mla_ops"
+                                                        : std::string(value);
+}
+
+ffi::Optional<ffi::Function> try_get_dsv4_mate_flashmla_function(
+    bool direct_mla,
+    std::string* reason) {
+  const char* ops_path = std::getenv("FLASHINFER_OPS_PATH");
+  if (ops_path == nullptr || std::string(ops_path).empty()) {
+    if (reason != nullptr) {
+      *reason = "FLASHINFER_OPS_PATH is not set";
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+
+  const std::string uri = dsv4_mate_flashmla_uri();
+  const std::string so_path = path_to_uri_so_lib(uri);
+  std::ifstream so_file(so_path);
+  if (!so_file.good()) {
+    if (reason != nullptr) {
+      *reason = "Mate FlashMLA module is missing: " + so_path;
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+
+  try {
+    const char* function_name =
+        direct_mla ? "mla" : "dispatch_mla_impl_for_fa_interface";
+    auto func = get_module(uri)->GetFunction(function_name);
+    if (!func.defined()) {
+      if (reason != nullptr) {
+        *reason = std::string(function_name) + " is not exported by " + so_path;
+      }
+      return ffi::Optional<ffi::Function>();
+    }
+    return func;
+  } catch (const std::exception& ex) {
+    if (reason != nullptr) {
+      *reason = "failed to load Mate FlashMLA: " + std::string(ex.what());
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+}
+
+bool dsv4_mate_flashmla_direct_enabled() {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_FLASHMLA_DIRECT");
+  if (value == nullptr || std::string(value).empty()) {
+    return true;
+  }
+  const std::string normalized(value);
+  return normalized != "0" && normalized != "false" && normalized != "FALSE";
+}
+
+int64_t dsv4_mate_flashmla_max_kv_len() {
+  const char* value =
+      std::getenv("XLLM_DSV4_MUSA_MATE_FLASHMLA_MAX_KV_LEN");
+  if (value == nullptr || std::string(value).empty()) {
+    return int64_t{64};
+  }
+  return std::max<int64_t>(std::atoll(value), 0);
+}
+
+void warn_dsv4_mate_flashmla_fallback(const std::string& reason) {
+  if (env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_STRICT")) {
+    CHECK(false) << "DeepSeek-V4 Mate FlashMLA unavailable: " << reason;
+  }
+  static std::once_flag once;
+  std::call_once(once, [&reason]() {
+    LOG(WARNING) << "DeepSeek-V4 Mate FlashMLA fallback: " << reason;
+  });
+}
+
+torch::Tensor try_dsv4_mate_flashmla_decode(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    int64_t sequence_index,
+    int64_t kv_len,
+    const torch::Tensor& attn_sink,
+    double softmax_scale) {
+  constexpr int64_t kModelHeadDim = 512;
+  constexpr int64_t kNopeHeadDim = 448;
+  constexpr int64_t kMateLatentHeadDim = 512;
+  constexpr int64_t kMateCacheHeadDim = 576;
+  constexpr int64_t kMatePageSize = 64;
+  constexpr int64_t kXllmPageSize = 128;
+  constexpr int64_t kWorkspaceBytes = 16 * 1024 * 1024;
+
+  if (!dsv4_mate_flashmla_enabled()) {
+    return torch::Tensor();
+  }
+  const int64_t max_kv_len = dsv4_mate_flashmla_max_kv_len();
+  if (max_kv_len <= 0 || kv_len > max_kv_len) {
+    return torch::Tensor();
+  }
+  if (q.dim() != 3 || q.size(0) != 1 || q.size(-1) != kModelHeadDim ||
+      cache.dim() < 3 ||
+      (cache.size(1) != kMatePageSize &&
+       cache.size(1) != kXllmPageSize) ||
+      cache.size(-1) != kMateCacheHeadDim || block_table.dim() != 2 ||
+      sequence_index < 0 || sequence_index >= block_table.size(0) ||
+      kv_len <= 0 || (q.scalar_type() != torch::kBFloat16 &&
+                      q.scalar_type() != torch::kFloat16)) {
+    return torch::Tensor();
+  }
+
+  std::string reason;
+  const bool direct_mla = dsv4_mate_flashmla_direct_enabled();
+  auto func_opt = try_get_dsv4_mate_flashmla_function(direct_mla, &reason);
+  if (!func_opt.defined()) {
+    warn_dsv4_mate_flashmla_fallback(reason);
+    return torch::Tensor();
+  }
+
+  try {
+    const int64_t num_heads = q.size(1);
+    auto mate_cache = cache;
+    auto page_table =
+        block_table.slice(/*dim=*/0,
+                          /*start=*/sequence_index,
+                          /*end=*/sequence_index + 1)
+            .to(q.device())
+            .to(torch::kInt32)
+            .contiguous();
+    if (cache.size(1) == kXllmPageSize) {
+      if (!cache.is_contiguous()) {
+        warn_dsv4_mate_flashmla_fallback(
+            "128-token cache must be contiguous for zero-copy page splitting");
+        return torch::Tensor();
+      }
+      auto split_sizes = cache.sizes().vec();
+      split_sizes[0] *= kXllmPageSize / kMatePageSize;
+      split_sizes[1] = kMatePageSize;
+      mate_cache = cache.view(split_sizes);
+
+      auto first_subpage = page_table * 2;
+      page_table = torch::stack({first_subpage, first_subpage + 1}, -1)
+                       .reshape({1, -1})
+                       .contiguous();
+    }
+    const int64_t used_pages =
+        (kv_len + kMatePageSize - 1) / kMatePageSize;
+    if (used_pages > page_table.size(1)) {
+      warn_dsv4_mate_flashmla_fallback(
+          "full-prefix attention exceeds the expanded page table");
+      return torch::Tensor();
+    }
+    auto used_page_ids = page_table.slice(/*dim=*/1,
+                                          /*start=*/0,
+                                          /*end=*/used_pages)
+                             .reshape({-1});
+    // Mate's non-ASM kernel derives PageCount from ckv.size(0), while xLLM's
+    // cache is globally over-provisioned. Compact the active prefix so cache
+    // and page-table extents agree. Keep one valid lookahead page for Mate's
+    // next-page prefetch, including prefixes that span multiple 64-token
+    // pages. The inactive copy is cleared below.
+    used_page_ids = torch::cat(
+        {used_page_ids, used_page_ids.slice(/*dim=*/0, /*start=*/used_pages - 1)},
+        /*dim=*/0);
+    mate_cache = mate_cache.index_select(
+        /*dim=*/0, used_page_ids.to(torch::kLong));
+    // xLLM allocates KV pages without initializing rows that have not been
+    // written yet. Mate may still load masked value rows from the final page,
+    // where 0 * NaN contaminates the output accumulator. The compact buffer is
+    // private to this launch, so clear only its inactive tail.
+    auto compact_rows = mate_cache.view(
+        {-1, mate_cache.size(-2), mate_cache.size(-1)});
+    if (kv_len < compact_rows.size(0)) {
+      compact_rows.slice(/*dim=*/0, /*start=*/kv_len).zero_();
+    }
+    page_table = torch::arange(
+                     used_page_ids.numel(),
+                     torch::TensorOptions()
+                         .dtype(torch::kInt32)
+                         .device(q.device()))
+                     .view({1, -1});
+
+    auto q_4d = q.unsqueeze(1);
+    auto q_latent = torch::zeros(
+        {1, 1, num_heads, kMateLatentHeadDim}, q.options());
+    q_latent.slice(/*dim=*/-1, /*start=*/0, /*end=*/kNopeHeadDim)
+        .copy_(q_4d.slice(
+            /*dim=*/-1, /*start=*/0, /*end=*/kNopeHeadDim));
+    auto q_rope = q_4d.slice(/*dim=*/-1,
+                             /*start=*/kNopeHeadDim,
+                             /*end=*/kModelHeadDim)
+                      .contiguous();
+    auto ckv = mate_cache.slice(/*dim=*/-1,
+                                /*start=*/0,
+                                /*end=*/kMateLatentHeadDim);
+    auto kpe = mate_cache.slice(/*dim=*/-1,
+                                /*start=*/kMateLatentHeadDim,
+                                /*end=*/kMateCacheHeadDim);
+    auto cache_seqlens = torch::full(
+        {1},
+        kv_len,
+        torch::TensorOptions().dtype(torch::kInt32).device(q.device()));
+    auto output = torch::empty_like(q_latent);
+    auto softmax_lse = torch::empty(
+        {1, 1, num_heads},
+        torch::TensorOptions().dtype(torch::kFloat32).device(q.device()));
+    torch::Tensor workspace;
+    if (!direct_mla) {
+      workspace = torch::empty(
+          {kWorkspaceBytes},
+          torch::TensorOptions().dtype(torch::kUInt8).device(q.device()));
+    }
+    bind_musa_tvmffi_stream(q.device());
+    wait_musa_ffi_stream_for_current(q.device());
+    auto func = func_opt.value();
+    if (direct_mla) {
+      func(to_ffi_tensor(q_latent),
+           to_ffi_tensor(q_rope),
+           to_ffi_tensor(ckv),
+           to_ffi_tensor(kpe),
+           to_ffi_tensor(page_table),
+           to_ffi_tensor(cache_seqlens),
+           to_ffi_tensor(output),
+           to_ffi_tensor(softmax_lse),
+           softmax_scale,
+           /*is_causal=*/false);
+    } else {
+      func(to_ffi_tensor(q_latent),
+           to_ffi_tensor(q_rope),
+           to_ffi_tensor(ckv),
+           to_ffi_tensor(kpe),
+           to_ffi_tensor(cache_seqlens),
+           to_ffi_tensor(page_table),
+           softmax_scale,
+           /*is_causal=*/false,
+           /*cu_seqlens_q=*/ffi::Optional<ffi::Tensor>(),
+           /*max_seqlen_q=*/ffi::Optional<int64_t>(),
+           to_ffi_tensor(output),
+           to_ffi_tensor(softmax_lse),
+           to_ffi_tensor(workspace),
+           /*is_inited=*/false);
+    }
+    wait_current_musa_stream_for_ffi(q.device());
+
+    if (env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_SYNC")) {
+      sync_musa_ffi_stream(q.device());
+    }
+
+    if (env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_VERIFY")) {
+      static thread_local int64_t raw_compare_call = 0;
+      const int64_t call = raw_compare_call++;
+      auto output_fp32 = output.to(torch::kFloat32);
+      auto lse_fp32 = softmax_lse.to(torch::kFloat32);
+      LOG(INFO) << "[DSV4_MATE_FLASHMLA_RAW] call=" << call
+                << " inferred_layer=" << (call % 43) << " kv_len=" << kv_len
+                << " q_latent_absmax="
+                << q_latent.abs().max().item<float>()
+                << " q_rope_absmax=" << q_rope.abs().max().item<float>()
+                << " ckv_absmax=" << ckv.abs().max().item<float>()
+                << " kpe_absmax=" << kpe.abs().max().item<float>()
+                << " output_finite="
+                << output_fp32.isfinite().all().item<bool>()
+                << " output_absmax=" << output_fp32.abs().max().item<float>()
+                << " lse_finite=" << lse_fp32.isfinite().all().item<bool>()
+                << " lse_min=" << lse_fp32.min().item<float>()
+                << " lse_max=" << lse_fp32.max().item<float>();
+    }
+
+    auto model_output =
+        output.slice(/*dim=*/2, /*start=*/0, /*end=*/num_heads);
+    auto model_lse =
+        softmax_lse.slice(/*dim=*/2, /*start=*/0, /*end=*/num_heads);
+    if (attn_sink.defined() && attn_sink.numel() == num_heads) {
+      auto sink = attn_sink.to(torch::kFloat32).view({1, 1, num_heads});
+      auto retained_mass = torch::sigmoid(model_lse - sink).unsqueeze(-1);
+      model_output.mul_(retained_mass.to(model_output.scalar_type()));
+    }
+    return model_output.squeeze(1).contiguous();
+  } catch (const std::exception& ex) {
+    warn_dsv4_mate_flashmla_fallback(ex.what());
+    return torch::Tensor();
+  }
 }
 
 bool dsv4_paged_decode_warp_fused_allow_unsafe_long() {
@@ -846,6 +1133,33 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
                                  .contiguous()
                            : block_table_contig;
 
+  torch::Tensor mate_output_for_compare;
+
+#if !defined(USE_DCU)
+  if (kv_start == 0 && paged_compressed_kv_len == 0 &&
+      dense_compressed_kv_len == 0) {
+    auto mate_output = try_dsv4_mate_flashmla_decode(q,
+                                                     cache,
+                                                     block_table_contig,
+                                                     sequence_index,
+                                                     effective_kv_len,
+                                                     attn_sink,
+                                                     softmax_scale);
+    if (mate_output.defined()) {
+      if (dsv4_paged_decode_trace_enabled()) {
+        LOG(INFO) << "[DSV4_PAGED_DECODE] Mate FlashMLA launch kv_len="
+                  << effective_kv_len << " num_heads=" << num_heads;
+      }
+      if (env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_VERIFY")) {
+        mate_output_for_compare = mate_output;
+      } else {
+        out.copy_(mate_output);
+        return out;
+      }
+    }
+  }
+#endif
+
 #if !defined(USE_DCU)
   const int64_t warp_fused_max_total_len =
       dsv4_paged_decode_warp_fused_max_total_len();
@@ -951,6 +1265,20 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
           });
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (mate_output_for_compare.defined()) {
+      auto diff = (mate_output_for_compare.to(torch::kFloat32) -
+                   out.to(torch::kFloat32))
+                      .abs();
+      static thread_local int64_t compare_call = 0;
+      const int64_t call = compare_call++;
+      LOG(INFO) << "[DSV4_MATE_FLASHMLA_VERIFY] call=" << call
+                << " inferred_layer=" << (call % 43)
+                << " kv_len=" << effective_kv_len
+                << " max_abs=" << diff.max().item<float>()
+                << " mean_abs=" << diff.mean().item<float>()
+                << " nonzero=" << diff.ne(0).sum().item<int64_t>()
+                << " elements=" << diff.numel();
+    }
     if (dsv4_paged_decode_sync_enabled()) {
       if (dsv4_paged_decode_trace_enabled()) {
         LOG(INFO) << "[DSV4_PAGED_DECODE] warp_fused sync begin";
