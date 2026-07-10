@@ -18,6 +18,10 @@ limitations under the License.
 #include <torch/cuda.h>
 #include <tvm/ffi/extra/stl.h>
 
+#if defined(XLLM_TORCH_MUSA)
+#include <torch_musa/csrc/core/MUSAStream.h>
+#endif
+
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -37,6 +41,14 @@ namespace {
 
 constexpr int32_t kBlockSize = 256;
 
+cudaStream_t current_grouped_fp4_stream() {
+#if defined(XLLM_TORCH_MUSA)
+  return c10::musa::getCurrentMUSAStream().stream();
+#else
+  return at::cuda::getCurrentCUDAStream();
+#endif
+}
+
 bool use_serial_grouped_fp4_reference() {
   const char* env =
       std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_SERIAL");
@@ -51,6 +63,28 @@ bool env_flag_enabled(const char* name, bool default_value = false) {
   }
   const std::string value(env);
   return value != "0" && value != "false" && value != "FALSE";
+}
+
+int64_t env_int64(const char* name, int64_t default_value) {
+  const char* env = std::getenv(name);
+  if (env == nullptr || std::string(env).empty()) {
+    return default_value;
+  }
+  char* end = nullptr;
+  const int64_t value = std::strtoll(env, &end, 10);
+  return end == env ? default_value : value;
+}
+
+bool mate8_token_eligible(int64_t num_tokens) {
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT")) {
+    return true;
+  }
+  const int64_t min_tokens =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS", 0);
+  const int64_t max_tokens =
+      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS", 1);
+  return (min_tokens <= 0 || num_tokens >= min_tokens) &&
+         (max_tokens <= 0 || num_tokens <= max_tokens);
 }
 
 std::string grouped_fp4_backend() {
@@ -250,7 +284,7 @@ GroupedFp4Metadata build_grouped_fp4_metadata(
     return metadata;
   }
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = current_grouped_fp4_stream();
   const int64_t blocks = (num_assignments + kBlockSize - 1) / kBlockSize;
   count_grouped_fp4_assignments_kernel<<<static_cast<unsigned int>(blocks),
                                          kBlockSize,
@@ -735,6 +769,9 @@ torch::Tensor try_mate_mutlass_fp4_moe(
   if (!use_mutlass_grouped_fp4_backend()) {
     return torch::Tensor();
   }
+  if (!mate8_token_eligible(input.size(0))) {
+    return torch::Tensor();
+  }
   if (!w13_scale_fp8.defined() || !w2_scale_fp8.defined()) {
     handle_mutlass_fallback(
         "raw one-byte FP8/E8M0 scale tensors are missing");
@@ -1042,7 +1079,7 @@ torch::Tensor moe_fp4_grouped_gemm(
   auto activated = torch::empty({num_tokens * topk, local_intermediate_size},
                                 input.options().dtype(torch::kFloat32));
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = current_grouped_fp4_stream();
   const float swiglu_limit_f = static_cast<float>(swiglu_limit);
 
   DISPATCH_FLOATING_TYPES(input_contig.scalar_type(),

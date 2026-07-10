@@ -323,6 +323,16 @@ activations to FP8, and calls Mate's `ragged_moe_gemm_8bit`. The service path
 keeps a per-device FP8 weight workspace cache so large-token prefill does not
 repeatedly allocate the W13/W2 FP8 conversion buffers.
 
+The xLLM bridge checks the Mate8 token range before entering the external op.
+Inputs below `XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS` or above a positive
+`XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS` use the xLLM internal grouped kernel
+instead of the external op's reference fallback. On Torch-MUSA, the internal
+metadata and FP4 compute kernels run on the current MUSA stream so tensor
+initialization, grouped MoE, and the following MCCL all-reduce are ordered
+without device-wide fences. Mate8 W2 also uses a separate `[rows, hidden]`
+output buffer when `hidden != 2 * intermediate`; buffer reuse is limited to
+shape-compatible models.
+
 This path keeps DeepSeek-V4-Flash expert weights in xLLM's packed FP4 layout
 and computes grouped MoE directly from local expert ids and top-k weights. It
 still has an internal grouped FP4 fallback for decode and other small-token
@@ -363,6 +373,9 @@ Service-level validation:
   `pt=3815`, answer `7429`, latency `48.7s`.
 - `ACCURACY_SUITE=all --with-fallback` passed for six fixed cases, and fused
   vs fallback canonical comparison passed for all cases.
+- After the current-stream, token-range, and W2 output-shape fixes, the 4-card
+  Mate8 service path passed all six fixed cases with MoE all-reduce fences
+  disabled. The 3815-token retrieval case returned `7429` in 39.7 seconds.
 - DeepSeek-V4 paged decode kernel test passed all four block-table/window/
   compressed-KV/sink cases on MUSA.
 - DeepSeek-V4 cache ops test passed the vectorized scatter-cache path against

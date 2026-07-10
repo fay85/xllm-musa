@@ -1933,6 +1933,16 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
                          "fp4_grouped_moe Mate8 fp4_to_fp8_w2");
   log_stage("end", "fp4_to_fp8_w2");
 
+  const bool reuse_gate_up_for_w2_output =
+      env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT_REUSE_GATE_UP_OUTPUT",
+                       true) &&
+      hidden_size == 2 * local_intermediate_size;
+  auto assignment_output =
+      reuse_gate_up_for_w2_output
+          ? gate_up
+          : alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                         input.dtype(),
+                         input.device());
   log_stage("begin", "ragged_gemm_w2");
   run_mate8_ragged_gemm(
       std::tuple<ffi::TensorView, ffi::TensorView>{
@@ -1943,7 +1953,7 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
           ffi::TensorView(w2_scale_f32)},
       m_indices,
       scale_granularity,
-      gate_up,
+      assignment_output,
       kMateAlignmentM,
       stream,
       "fp4_grouped_moe Mate8 ragged_gemm_w2");
@@ -1960,7 +1970,7 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   log_stage("begin", "reduce_topk");
   reduce_topk_chunk_kernel<scalar_t>
       <<<static_cast<unsigned int>(reduce_blocks), kBlockSize, 0, stream>>>(
-          static_cast<const scalar_t*>(gate_up.data_ptr()),
+          static_cast<const scalar_t*>(assignment_output.data_ptr()),
           static_cast<const float*>(topk_weights.data_ptr()),
           static_cast<const int32_t*>(assignment_to_row.data_ptr()),
           static_cast<scalar_t*>(out.data_ptr()),
