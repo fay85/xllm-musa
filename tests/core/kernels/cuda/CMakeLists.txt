@@ -94,6 +94,18 @@ cc_test(
 
 cc_test(
   NAME
+    deepseek_v4_flashmla_cache_layout_test
+  SRCS
+    deepseek_v4_flashmla_cache_layout_test.cpp
+  DEPS
+    :cuda_kernels
+    torch
+    GTest::gtest_main
+    glog::glog
+)
+
+cc_test(
+  NAME
     scatter_by_slot_test
   SRCS
     scatter_by_slot_test.cpp

@@ -80,6 +80,68 @@ __global__ void XLLM_KERNEL_ATTR(kScatterCacheBlockSize)
   }
 }
 
+template <typename scalar_t, typename index_t>
+__global__ void XLLM_KERNEL_ATTR(kScatterCacheBlockSize)
+    dsv4_scatter_flashmla_cache_kernel(
+        const scalar_t* __restrict__ values,
+        scalar_t* __restrict__ cache,
+        const index_t* __restrict__ slot_ids,
+        int64_t update_rows,
+        int64_t cache_rows,
+        int64_t value_width,
+        int64_t cache_width,
+        int64_t rope_head_dim) {
+  const int64_t row = blockIdx.x;
+  if (row >= update_rows) {
+    return;
+  }
+
+  const int64_t slot = static_cast<int64_t>(slot_ids[row]);
+  if (slot < 0 || slot >= cache_rows) {
+    return;
+  }
+
+  const scalar_t* src = values + row * value_width;
+  scalar_t* dst = cache + slot * cache_width;
+  for (int64_t col = threadIdx.x; col < cache_width; col += blockDim.x) {
+    const int64_t src_col =
+        col < value_width ? col : value_width - rope_head_dim +
+                                    (col - value_width);
+    dst[col] = src[src_col];
+  }
+}
+
+template <typename index_t>
+void dispatch_dsv4_scatter_flashmla_cache(
+    const torch::Tensor& value_2d,
+    torch::Tensor& cache_2d,
+    const torch::Tensor& slots,
+    int64_t update_rows,
+    int64_t cache_rows,
+    int64_t value_width,
+    int64_t cache_width,
+    int64_t rope_head_dim) {
+  const dim3 grid(update_rows);
+  const dim3 block(kScatterCacheBlockSize);
+  DISPATCH_FLOATING_TYPES(
+      value_2d.scalar_type(), "dsv4_scatter_flashmla_cache", [&] {
+        dsv4_scatter_flashmla_cache_kernel<scalar_t, index_t>
+            <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
+                value_2d.data_ptr<scalar_t>(),
+                cache_2d.data_ptr<scalar_t>(),
+                slots.data_ptr<index_t>(),
+                update_rows,
+                cache_rows,
+                value_width,
+                cache_width,
+                rope_head_dim);
+      });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (dsv4_musa_cache_scatter_sync_enabled()) {
+    C10_CUDA_CHECK(cudaStreamSynchronize(c10::cuda::getCurrentCUDAStream()));
+  }
+}
+
 template <typename index_t, typename vec_t>
 void launch_dsv4_scatter_cache_typed(const torch::Tensor& value_2d,
                                      torch::Tensor& cache_2d,
@@ -345,11 +407,13 @@ void deepseek_v4_scatter_cache(torch::Tensor cache,
 
   auto value_2d = values.reshape({-1, values.size(values.dim() - 1)})
                       .contiguous();
-  const int64_t row_width = value_2d.size(1);
-  CHECK_GT(row_width, 0);
-  CHECK_EQ(cache.numel() % row_width, 0)
+  const int64_t value_width = value_2d.size(1);
+  const int64_t cache_width = cache.size(cache.dim() - 1);
+  CHECK_GT(value_width, 0);
+  CHECK_GT(cache_width, 0);
+  CHECK_EQ(cache.numel() % cache_width, 0)
       << "DeepSeek-V4 scatter cache cannot flatten destination cache.";
-  auto cache_2d = cache.view({-1, row_width});
+  auto cache_2d = cache.view({-1, cache_width});
   const int64_t cache_rows = cache_2d.size(0);
   auto slots = slot_ids.reshape({-1});
   if (slots.device() != cache.device()) {
@@ -362,7 +426,34 @@ void deepseek_v4_scatter_cache(torch::Tensor cache,
   if (update_rows <= 0) {
     return;
   }
-  const int64_t row_bytes = row_width * value_2d.element_size();
+  constexpr int64_t kFlashMlaRopeHeadDim = 64;
+  if (cache_width != value_width) {
+    CHECK_EQ(cache_width, value_width + kFlashMlaRopeHeadDim)
+        << "DeepSeek-V4 scatter only supports equal row widths or the "
+           "FlashMLA [V, Kpe] cache layout.";
+    if (slots.scalar_type() == torch::kInt32) {
+      dispatch_dsv4_scatter_flashmla_cache<int32_t>(value_2d,
+                                                    cache_2d,
+                                                    slots,
+                                                    update_rows,
+                                                    cache_rows,
+                                                    value_width,
+                                                    cache_width,
+                                                    kFlashMlaRopeHeadDim);
+    } else {
+      dispatch_dsv4_scatter_flashmla_cache<int64_t>(value_2d,
+                                                    cache_2d,
+                                                    slots,
+                                                    update_rows,
+                                                    cache_rows,
+                                                    value_width,
+                                                    cache_width,
+                                                    kFlashMlaRopeHeadDim);
+    }
+    return;
+  }
+
+  const int64_t row_bytes = value_width * value_2d.element_size();
   if (slots.scalar_type() == torch::kInt32) {
     dispatch_dsv4_scatter_cache<int32_t>(
         value_2d, cache_2d, slots, update_rows, cache_rows, row_bytes);

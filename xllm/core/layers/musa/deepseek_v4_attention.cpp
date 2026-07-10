@@ -524,12 +524,19 @@ void scatter_by_slot(torch::Tensor& cache,
       slot_mapping.numel() == 0 || value.numel() == 0) {
     return;
   }
-  if (dsv4_musa_fused_cache_scatter_enabled() && value.dim() > 0 &&
+  constexpr int64_t kFlashMlaRopeHeadDim = 64;
+  const bool has_row_dims = value.dim() > 0 && cache.dim() > 0;
+  const int64_t value_width = has_row_dims ? value.size(value.dim() - 1) : 0;
+  const int64_t cache_width = has_row_dims ? cache.size(cache.dim() - 1) : 0;
+  const bool flashmla_layout =
+      has_row_dims && cache_width == value_width + kFlashMlaRopeHeadDim;
+  if ((dsv4_musa_fused_cache_scatter_enabled() || flashmla_layout) &&
+      has_row_dims &&
       cache.is_contiguous() && cache.scalar_type() == value.scalar_type() &&
       cache.device() == value.device() &&
       (slot_mapping.scalar_type() == torch::kInt32 ||
        slot_mapping.scalar_type() == torch::kInt64) &&
-      cache.numel() % value.size(value.dim() - 1) == 0) {
+      cache.numel() % cache_width == 0) {
     ::xllm::kernel::DeepseekV4ScatterCacheParams params;
     params.cache = cache;
     params.slot_mapping = slot_mapping;
@@ -802,7 +809,14 @@ torch::Tensor DSAttentionImpl::gather_cache(const torch::Tensor& cache,
       params.block_table = block_table.to(cache.device()).contiguous();
       params.sequence_index = sequence_index;
       params.kv_len = kv_len;
-      return ::xllm::kernel::deepseek_v4_gather_cache(params);
+      auto gathered = ::xllm::kernel::deepseek_v4_gather_cache(params);
+      if (gathered.defined() && gathered.size(-1) > head_dim_) {
+        gathered = gathered.slice(/*dim=*/-1,
+                                  /*start=*/0,
+                                  /*end=*/head_dim_)
+                       .contiguous();
+      }
+      return gathered;
     }
   }
   auto row = block_table.index({sequence_index})
@@ -832,7 +846,14 @@ torch::Tensor DSAttentionImpl::gather_cache(const torch::Tensor& cache,
       flat_indices,
       torch::TensorOptions().dtype(torch::kLong).device(cache.device()));
   auto flat_cache = cache.view({-1, cache.size(cache.dim() - 1)});
-  return flat_cache.index_select(/*dim=*/0, idx);
+  auto gathered = flat_cache.index_select(/*dim=*/0, idx);
+  if (gathered.size(-1) > head_dim_) {
+    gathered = gathered.slice(/*dim=*/-1,
+                              /*start=*/0,
+                              /*end=*/head_dim_)
+                   .contiguous();
+  }
+  return gathered;
 }
 
 torch::Tensor DSAttentionImpl::paged_dense_attention(

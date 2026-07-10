@@ -180,6 +180,7 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
   const int64_t c128_count = pool_counts[2];
   const int64_t block_size = create_options.block_size();
   const int64_t head_dim = create_options.head_dim();
+  const int64_t cache_head_dim = dsv4_cache_head_dim(head_dim);
   const int64_t index_head_dim =
       std::max<int64_t>(create_options.index_head_dim(), 1);
   const int64_t n_heads = 1;
@@ -205,11 +206,13 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
   DeepSeekV4KVCacheTensors tensors;
   if (compress_ratio == 1) {
     tensors.swa_cache =
-        torch::empty(dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
+        torch::empty(dsv4_block_shape(
+                         swa_count, block_size, n_heads, cache_head_dim),
                      cache_options);
   } else if (compress_ratio == 4) {
     tensors.key_cache =
-        torch::empty(dsv4_block_shape(c4_count, block_size, n_heads, head_dim),
+        torch::empty(dsv4_block_shape(
+                         c4_count, block_size, n_heads, cache_head_dim),
                      cache_options);
     tensors.index_cache = torch::empty(
         dsv4_block_shape(c4_count, block_size, index_n_heads, index_head_dim),
@@ -219,7 +222,8 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
           torch::empty({c4_count, block_size, 1}, scale_options);
     }
     tensors.swa_cache =
-        torch::empty(dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
+        torch::empty(dsv4_block_shape(
+                         swa_count, block_size, n_heads, cache_head_dim),
                      cache_options);
     tensors.compress_kv_state =
         torch::empty({swa_count, block_size, 2 * head_dim}, state_options);
@@ -231,10 +235,11 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
         {swa_count, block_size, 2 * index_head_dim}, state_options);
   } else if (compress_ratio == 128) {
     tensors.key_cache = torch::empty(
-        dsv4_block_shape(c128_count, block_size, n_heads, head_dim),
+        dsv4_block_shape(c128_count, block_size, n_heads, cache_head_dim),
         cache_options);
     tensors.swa_cache =
-        torch::empty(dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
+        torch::empty(dsv4_block_shape(
+                         swa_count, block_size, n_heads, cache_head_dim),
                      cache_options);
     tensors.compress_kv_state =
         torch::empty({swa_count, block_size, head_dim}, state_options);
@@ -242,7 +247,8 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
         torch::empty({swa_count, block_size, head_dim}, state_options);
   } else {
     tensors.swa_cache =
-        torch::empty(dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
+        torch::empty(dsv4_block_shape(
+                         swa_count, block_size, n_heads, cache_head_dim),
                      cache_options);
   }
 

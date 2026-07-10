@@ -285,6 +285,16 @@ attention path. `XLLM_DSV4_MUSA_FUSED_CACHE_SCATTER=1` enables the experimental
 vectorized cache scatter kernel; leave it unset or set it to `0` to keep cache
 writes on the generic scatter-by-slot kernel.
 
+`XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT=1` prepares the DeepSeek-V4 paged KV
+cache for Mate MP31 FlashMLA. It stores each 512-element model row as
+`[V512, Kpe64]` in a 576-element cache row, where `Kpe` duplicates the RoPE
+tail. The dedicated MUSA scatter kernel performs this packing while writing
+new slots, and cache-capacity estimation accounts for the wider rows. Generic
+gather fallback strips the extra 64 elements before dense attention. This is
+currently opt-in because the Mate FlashMLA attention launch is not enabled by
+default; set the variable to `0` or leave it unset to retain 512-wide cache
+rows.
+
 Paged decode also reads compressed KV pages directly instead of gathering the
 full compressed history into a temporary dense tensor. Newly generated
 compressed rows that have not been scattered yet are appended as a small dense
@@ -418,6 +428,10 @@ Service-level validation:
   compressed-KV/sink cases on MUSA.
 - DeepSeek-V4 cache ops test passed the vectorized scatter-cache path against
   the existing gather-cache readback path on MUSA.
+- The opt-in FlashMLA cache-layout tests passed direct 512-to-576 packing and
+  paged-decode-vs-dense comparison at `head_dim=512`, `seqlen=256`. A 4-card
+  service run with `XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT=1` also passed the
+  3815-token retrieval case and returned `7429`.
 - Service all-suite also passed with paged decode enabled:
   `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=1`,
   `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN=4096`,

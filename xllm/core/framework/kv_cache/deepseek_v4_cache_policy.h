@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstdlib>
 #include <cstdint>
+#include <string>
 
 namespace xllm {
 
@@ -28,6 +30,24 @@ struct DeepSeekV4CachePolicy {
   torch::ScalarType scale_dtype = torch::kFloat16;
   int64_t scale_dtype_size = 2;
 };
+
+inline bool use_dsv4_musa_flashmla_cache_layout() {
+#if defined(XLLM_TORCH_MUSA)
+  const char* value =
+      std::getenv("XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT");
+  return value != nullptr && std::string(value) != "0" &&
+         std::string(value) != "false" && std::string(value) != "FALSE";
+#else
+  return false;
+#endif
+}
+
+inline int64_t dsv4_cache_head_dim(int64_t model_head_dim) {
+  constexpr int64_t kFlashMlaRopeHeadDim = 64;
+  return use_dsv4_musa_flashmla_cache_layout()
+             ? model_head_dim + kFlashMlaRopeHeadDim
+             : model_head_dim;
+}
 
 inline DeepSeekV4CachePolicy get_dsv4_cache_policy(
     torch::ScalarType model_dtype) {
