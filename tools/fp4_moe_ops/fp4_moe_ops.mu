@@ -863,6 +863,156 @@ __global__ void fp4_weight_blockwise_to_fp8_kernel(
   }
 }
 
+__device__ __forceinline__ float fp4_byte_max_abs(uint8_t value) {
+  return fmaxf(fabsf(fp4_value(value & 0x0f)),
+               fabsf(fp4_value(value >> 4)));
+}
+
+// Process one native FP4 scale group per iteration. Compared with the scalar
+// kernel, this reuses one E8M0 scale for 32 weights and decodes both nibbles of
+// each packed byte together while preserving the same 128x128 FP8 block scale.
+__global__ void fp4_weight_blockwise_to_fp8_vectorized_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ fp4_scale,
+    const int32_t* __restrict__ active_experts,
+    uint8_t* __restrict__ output,
+    float* __restrict__ output_scale,
+    int64_t active_count,
+    int64_t rows_per_expert,
+    int64_t logical_cols,
+    int64_t packed_cols,
+    int64_t scale_cols,
+    int64_t n_blocks,
+    int64_t k_blocks) {
+  const int64_t active_idx = blockIdx.x;
+  const int64_t n_block = blockIdx.y;
+  const int64_t k_block = blockIdx.z;
+  if (active_idx >= active_count || n_block >= n_blocks ||
+      k_block >= k_blocks) {
+    return;
+  }
+
+  constexpr int64_t kFp4GroupSize = 32;
+  constexpr int64_t kPackedBytesPerGroup = kFp4GroupSize / 2;
+  const int64_t row_start = n_block * 128;
+  const int64_t row_end = rows_per_expert < row_start + 128
+                              ? rows_per_expert
+                              : row_start + 128;
+  const int64_t col_start = k_block * 128;
+  const int64_t col_end =
+      logical_cols < col_start + 128 ? logical_cols : col_start + 128;
+  const int64_t rows_in_block = row_end - row_start;
+  const int64_t cols_in_block = col_end - col_start;
+  const int64_t groups_per_row =
+      (cols_in_block + kFp4GroupSize - 1) / kFp4GroupSize;
+  const int64_t groups_in_block = rows_in_block * groups_per_row;
+  const int64_t expert = active_experts[active_idx];
+  const int64_t expert_offset = expert * rows_per_expert * packed_cols;
+  const int64_t fp4_scale_offset = expert * rows_per_expert * scale_cols;
+
+  __shared__ float max_parts[kBlockSize];
+  float max_abs = 0.0f;
+  for (int64_t group_idx = threadIdx.x; group_idx < groups_in_block;
+       group_idx += blockDim.x) {
+    const int64_t row = row_start + group_idx / groups_per_row;
+    const int64_t group_in_row = group_idx % groups_per_row;
+    const int64_t group_col = col_start + group_in_row * kFp4GroupSize;
+    const int64_t remaining_cols = col_end - group_col;
+    const int64_t valid_cols = remaining_cols < kFp4GroupSize
+                                   ? remaining_cols
+                                   : kFp4GroupSize;
+    const int64_t valid_bytes = (valid_cols + 1) / 2;
+    const uint8_t scale_byte =
+        fp4_scale[fp4_scale_offset + row * scale_cols + group_col / 32];
+    const float group_scale = e8m0_to_float(scale_byte);
+    const uint8_t* group_packed =
+        packed + expert_offset + row * packed_cols + group_col / 2;
+
+    if (valid_bytes == kPackedBytesPerGroup &&
+        (reinterpret_cast<uintptr_t>(group_packed) & 0x0f) == 0) {
+      const uint4 packed4 = *reinterpret_cast<const uint4*>(group_packed);
+      const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed4);
+#pragma unroll
+      for (int byte_idx = 0; byte_idx < kPackedBytesPerGroup; ++byte_idx) {
+        max_abs = fmaxf(max_abs,
+                        fp4_byte_max_abs(bytes[byte_idx]) * group_scale);
+      }
+    } else {
+      for (int64_t byte_idx = 0; byte_idx < valid_bytes; ++byte_idx) {
+        max_abs = fmaxf(max_abs,
+                        fp4_byte_max_abs(group_packed[byte_idx]) * group_scale);
+      }
+    }
+  }
+  max_parts[threadIdx.x] = max_abs;
+  __syncthreads();
+
+  for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      max_parts[threadIdx.x] =
+          fmaxf(max_parts[threadIdx.x], max_parts[threadIdx.x + stride]);
+    }
+    __syncthreads();
+  }
+
+  const float block_scale =
+      max_parts[0] > 0.0f ? max_parts[0] / kFp8E4M3Max : 1.0f;
+  if (threadIdx.x == 0) {
+    output_scale[(active_idx * n_blocks + n_block) * k_blocks + k_block] =
+        block_scale;
+  }
+  __syncthreads();
+
+  for (int64_t group_idx = threadIdx.x; group_idx < groups_in_block;
+       group_idx += blockDim.x) {
+    const int64_t row = row_start + group_idx / groups_per_row;
+    const int64_t group_in_row = group_idx % groups_per_row;
+    const int64_t group_col = col_start + group_in_row * kFp4GroupSize;
+    const int64_t remaining_cols = col_end - group_col;
+    const int64_t valid_cols = remaining_cols < kFp4GroupSize
+                                   ? remaining_cols
+                                   : kFp4GroupSize;
+    const int64_t valid_bytes = (valid_cols + 1) / 2;
+    const uint8_t scale_byte =
+        fp4_scale[fp4_scale_offset + row * scale_cols + group_col / 32];
+    const float multiplier = e8m0_to_float(scale_byte) / block_scale;
+    const uint8_t* group_packed =
+        packed + expert_offset + row * packed_cols + group_col / 2;
+    uint8_t* group_output =
+        output + (active_idx * rows_per_expert + row) * logical_cols +
+        group_col;
+
+    if (valid_bytes == kPackedBytesPerGroup &&
+        (reinterpret_cast<uintptr_t>(group_packed) & 0x0f) == 0 &&
+        (reinterpret_cast<uintptr_t>(group_output) & 0x01) == 0) {
+      const uint4 packed4 = *reinterpret_cast<const uint4*>(group_packed);
+      const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed4);
+      uint16_t* output2 = reinterpret_cast<uint16_t*>(group_output);
+#pragma unroll
+      for (int byte_idx = 0; byte_idx < kPackedBytesPerGroup; ++byte_idx) {
+        const uint8_t packed_byte = bytes[byte_idx];
+        const uint8_t lo = float_to_e4m3(
+            fp4_value(packed_byte & 0x0f) * multiplier);
+        const uint8_t hi =
+            float_to_e4m3(fp4_value(packed_byte >> 4) * multiplier);
+        output2[byte_idx] =
+            static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
+      }
+    } else {
+      for (int64_t byte_idx = 0; byte_idx < valid_bytes; ++byte_idx) {
+        const uint8_t packed_byte = group_packed[byte_idx];
+        const int64_t col = byte_idx * 2;
+        group_output[col] = float_to_e4m3(
+            fp4_value(packed_byte & 0x0f) * multiplier);
+        if (col + 1 < valid_cols) {
+          group_output[col + 1] =
+              float_to_e4m3(fp4_value(packed_byte >> 4) * multiplier);
+        }
+      }
+    }
+  }
+}
+
 struct DequantWeightCacheKey {
   uintptr_t w13_packed;
   uintptr_t w13_scale;
@@ -1790,6 +1940,8 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
       alloc_tensor(ffi::Shape{grouped_rows, hidden_scale_cols},
                    kFloat32,
                    input.device());
+  const bool use_vectorized_weight_quant = env_flag_enabled(
+      "XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT", true);
   log_stage("begin", "quantize_input");
   quantize_rows_to_fp8_kernel<scalar_t>
       <<<dim3(static_cast<unsigned int>(grouped_rows),
@@ -1809,24 +1961,40 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   log_stage("end", "quantize_input");
 
   log_stage("begin", "fp4_to_fp8_w13");
-  fp4_weight_blockwise_to_fp8_kernel
-      <<<dim3(static_cast<unsigned int>(active_count),
-              static_cast<unsigned int>(w13_n_blocks),
-              static_cast<unsigned int>(hidden_scale_cols)),
-         kBlockSize,
-         0,
-         stream>>>(static_cast<const uint8_t*>(w13_packed.data_ptr()),
-                   static_cast<const uint8_t*>(w13_scale.data_ptr()),
-                   static_cast<const int32_t*>(active_experts.data_ptr()),
-                   static_cast<uint8_t*>(w13_fp8.data_ptr()),
-                   static_cast<float*>(w13_scale_f32.data_ptr()),
-                   active_count,
-                   2 * local_intermediate_size,
-                   hidden_size,
-                   w13_packed.size(2),
-                   w13_scale.size(2),
-                   w13_n_blocks,
-                   hidden_scale_cols);
+  const dim3 w13_quant_grid(static_cast<unsigned int>(active_count),
+                            static_cast<unsigned int>(w13_n_blocks),
+                            static_cast<unsigned int>(hidden_scale_cols));
+  if (use_vectorized_weight_quant) {
+    fp4_weight_blockwise_to_fp8_vectorized_kernel
+        <<<w13_quant_grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint8_t*>(w13_packed.data_ptr()),
+            static_cast<const uint8_t*>(w13_scale.data_ptr()),
+            static_cast<const int32_t*>(active_experts.data_ptr()),
+            static_cast<uint8_t*>(w13_fp8.data_ptr()),
+            static_cast<float*>(w13_scale_f32.data_ptr()),
+            active_count,
+            2 * local_intermediate_size,
+            hidden_size,
+            w13_packed.size(2),
+            w13_scale.size(2),
+            w13_n_blocks,
+            hidden_scale_cols);
+  } else {
+    fp4_weight_blockwise_to_fp8_kernel
+        <<<w13_quant_grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint8_t*>(w13_packed.data_ptr()),
+            static_cast<const uint8_t*>(w13_scale.data_ptr()),
+            static_cast<const int32_t*>(active_experts.data_ptr()),
+            static_cast<uint8_t*>(w13_fp8.data_ptr()),
+            static_cast<float*>(w13_scale_f32.data_ptr()),
+            active_count,
+            2 * local_intermediate_size,
+            hidden_size,
+            w13_packed.size(2),
+            w13_scale.size(2),
+            w13_n_blocks,
+            hidden_scale_cols);
+  }
   check_launch("fp4_weight_blockwise_to_fp8_kernel[w13]");
   sync_stream_if_enabled(stream,
                          "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
@@ -1909,24 +2077,40 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   log_stage("end", "quantize_activated");
 
   log_stage("begin", "fp4_to_fp8_w2");
-  fp4_weight_blockwise_to_fp8_kernel
-      <<<dim3(static_cast<unsigned int>(active_count),
-              static_cast<unsigned int>(w2_n_blocks),
-              static_cast<unsigned int>(inter_scale_cols)),
-         kBlockSize,
-         0,
-         stream>>>(static_cast<const uint8_t*>(w2_packed.data_ptr()),
-                   static_cast<const uint8_t*>(w2_scale.data_ptr()),
-                   static_cast<const int32_t*>(active_experts.data_ptr()),
-                   static_cast<uint8_t*>(w2_fp8.data_ptr()),
-                   static_cast<float*>(w2_scale_f32.data_ptr()),
-                   active_count,
-                   hidden_size,
-                   local_intermediate_size,
-                   w2_packed.size(2),
-                   w2_scale.size(2),
-                   w2_n_blocks,
-                   inter_scale_cols);
+  const dim3 w2_quant_grid(static_cast<unsigned int>(active_count),
+                           static_cast<unsigned int>(w2_n_blocks),
+                           static_cast<unsigned int>(inter_scale_cols));
+  if (use_vectorized_weight_quant) {
+    fp4_weight_blockwise_to_fp8_vectorized_kernel
+        <<<w2_quant_grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint8_t*>(w2_packed.data_ptr()),
+            static_cast<const uint8_t*>(w2_scale.data_ptr()),
+            static_cast<const int32_t*>(active_experts.data_ptr()),
+            static_cast<uint8_t*>(w2_fp8.data_ptr()),
+            static_cast<float*>(w2_scale_f32.data_ptr()),
+            active_count,
+            hidden_size,
+            local_intermediate_size,
+            w2_packed.size(2),
+            w2_scale.size(2),
+            w2_n_blocks,
+            inter_scale_cols);
+  } else {
+    fp4_weight_blockwise_to_fp8_kernel
+        <<<w2_quant_grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint8_t*>(w2_packed.data_ptr()),
+            static_cast<const uint8_t*>(w2_scale.data_ptr()),
+            static_cast<const int32_t*>(active_experts.data_ptr()),
+            static_cast<uint8_t*>(w2_fp8.data_ptr()),
+            static_cast<float*>(w2_scale_f32.data_ptr()),
+            active_count,
+            hidden_size,
+            local_intermediate_size,
+            w2_packed.size(2),
+            w2_scale.size(2),
+            w2_n_blocks,
+            inter_scale_cols);
+  }
   check_launch("fp4_weight_blockwise_to_fp8_kernel[w2]");
   sync_stream_if_enabled(stream,
                          "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",

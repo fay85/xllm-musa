@@ -324,6 +324,7 @@ XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS=0 \
 XLLM_FP4_MOE_OPS_MATE_8BIT=1 \
 XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS=64 \
 XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS=0 \
+XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT=1 \
 bash deepseek_v4_flash_accuracy_smoke.sh
 ```
 
@@ -335,6 +336,21 @@ active expert rows, converts FP4 weights to FP8 blockwise tensors, quantizes
 activations to FP8, and calls Mate's `ragged_moe_gemm_8bit`. The service path
 keeps a per-device FP8 weight workspace cache so large-token prefill does not
 repeatedly allocate the W13/W2 FP8 conversion buffers.
+
+The FP4-to-FP8 weight conversion is vectorized by native 32-element FP4 scale
+groups. It loads each E8M0 scale once per group, decodes both nibbles of each
+packed byte together, and preserves the original 128x128 blockwise FP8 scale.
+Set `XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT=0` to restore the
+scalar conversion kernel for A/B checks.
+
+S5000 is an MP31 target. The installed MUSA toolchain exposes FP4 SQMMA
+descriptor/load support only for MP32, and its FP4 SQMMA form is E2M1 x E2M1
+rather than FP8 x E2M1. A true native packed-FP4 W4A8 Mutlass GEMM therefore
+cannot be instantiated on this target. The current MP31 optimization keeps the
+checkpoint packed in memory, vectorizes the required FP4-to-FP8 conversion,
+then uses Mate's FP8 tensor-core grouped GEMM. Removing the global FP8
+workspace would require a custom MP31 mainloop that decodes FP4 into FP8 in
+register/shared memory before SQMMA.
 
 The xLLM bridge checks the Mate8 token range before entering the external op.
 Inputs below `XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS` or above a positive
@@ -367,11 +383,17 @@ LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/tvm_ffi/lib:/usr/local/l
 LD_PRELOAD=/usr/local/lib/python3.10/dist-packages/torch_musa/lib/libmusa_python.so:/workspace/libmusa_backend_init.so \
 python3 tools/fp4_moe_ops/bench_fp4_moe_paths.py \
   --case deepseek_like --case 64,7168,2048,8,4 --case 128,7168,2048,8,4 \
-  --iters 2 --atol 1.0 --rtol 0.1
+  --paths mate8-scalar mate8 --iters 2 --atol 1.0 --rtol 0.1
 ```
 
 Observed on worker34028 GPU5 with the standalone op benchmark:
 
+- Vectorized packed-FP4 conversion, `T=64, H=7168, I=2048`: `31.97 ms`
+  scalar versus `12.67 ms` vectorized (`2.52x`), with identical fallback
+  error statistics.
+- Vectorized packed-FP4 conversion, `T=1024, H=7168, I=2048`: `45.48 ms`
+  scalar versus `25.98 ms` vectorized (`1.75x`); scalar and vectorized
+  outputs were bitwise equal.
 - `T=1`: FP8 allclose passed with `max_rel=0.0568`, but was slower
   (`0.093x` vs fallback).
 - `T=64`: FP8 allclose passed with `max_rel=0.0617` and was faster
@@ -381,6 +403,9 @@ Observed on worker34028 GPU5 with the standalone op benchmark:
 
 Service-level validation:
 
+- The vectorized conversion path passed a 4-card fixed suite covering short
+  QA, arithmetic, the `pt=3815` retrieval answer `7429`, and the 256-token
+  ordered `1..128` decode.
 - Short decode smoke passed with the Mate8 workspace cache enabled.
 - Long-context retrieval with unbounded FP8 prefill passed:
   `pt=3815`, answer `7429`, latency `48.7s`.

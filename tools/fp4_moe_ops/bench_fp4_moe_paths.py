@@ -23,6 +23,7 @@ DISABLE_PATH_ENVS = {
     "XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE": "0",
     "XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_UNSAFE": "0",
     "XLLM_FP4_MOE_OPS_MATE_8BIT": "0",
+    "XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT": "0",
     "XLLM_FP4_MOE_OPS_MATE_16BIT": "0",
 }
 
@@ -75,6 +76,12 @@ def set_path(name: str, max_tokens: int) -> None:
     if name == "mate8":
         os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT"] = "1"
         os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS"] = str(max_tokens)
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT"] = "1"
+        return
+    if name == "mate8-scalar":
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT"] = "1"
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS"] = str(max_tokens)
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT"] = "0"
         return
     raise ValueError(f"unknown path: {name}")
 
@@ -354,7 +361,7 @@ def main() -> int:
     parser.add_argument(
         "--paths",
         nargs="+",
-        choices=("default", "mate16", "mate8"),
+        choices=("default", "mate16", "mate8", "mate8-scalar"),
         default=("mate16", "mate8"),
         help="Non-reference paths to compare against fallback.",
     )
