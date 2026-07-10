@@ -88,7 +88,7 @@ bool dsv4_musa_moe_allreduce_sync_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_MOE_ALLREDUCE_SYNC");
     if (env == nullptr || std::string(env).empty()) {
-      return true;
+      return false;
     }
     return std::string(env) != "0" && std::string(env) != "false" &&
            std::string(env) != "FALSE";

@@ -328,12 +328,13 @@ model_runtime_flags() {
     # per-layer compressor history. Scheduler overlap can advance/release
     # sequence state one step out of phase and contaminate repeated requests.
     ENABLE_SCHEDULE_OVERLAP="${ENABLE_SCHEDULE_OVERLAP:-false}"
-    # DeepSeek-V4 MUSA still relies on torch fallback ops across attention and
-    # MoE. Keep layer-level fences broad, but keep attention-stage fences
-    # opt-in only: long prefill/decode can rank-skew and trip the MUSA watchdog
-    # when output projection all-reduce is synchronously fenced.
+    # Full device fences are debugging aids. They serialize every decoder stage
+    # and the MoE collective, so keep them opt-in for normal inference.
     if [[ -z "${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-}" ]]; then
-      export XLLM_DSV4_MUSA_SYNC_LAYER_STAGES="all"
+      export XLLM_DSV4_MUSA_SYNC_LAYER_STAGES="0"
+    fi
+    if [[ -z "${XLLM_DSV4_MUSA_MOE_ALLREDUCE_SYNC:-}" ]]; then
+      export XLLM_DSV4_MUSA_MOE_ALLREDUCE_SYNC="0"
     fi
     if [[ -z "${XLLM_DSV4_MUSA_SPLIT_OB_PROJ:-}" ]]; then
       export XLLM_DSV4_MUSA_SPLIT_OB_PROJ="1"
@@ -409,6 +410,7 @@ preflight() {
 	  if [[ "$model_type" == "deepseek_v4" ]]; then
 	    echo "==> DSV4 layer sync:      ${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-<disabled>}"
 	    echo "==> DSV4 attention sync:  ${XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES:-<disabled>}"
+	    echo "==> DSV4 MoE AR sync:     ${XLLM_DSV4_MUSA_MOE_ALLREDUCE_SYNC:-<disabled>}"
 	    echo "==> DSV4 TP barrier:      ${XLLM_DSV4_MUSA_ATTENTION_TP_BARRIER:-<disabled>}"
 	    echo "==> DSV4 split o_b proj:  ${XLLM_DSV4_MUSA_SPLIT_OB_PROJ:-0}"
 	    echo "==> DSV4 output chunk:    ${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-128}"

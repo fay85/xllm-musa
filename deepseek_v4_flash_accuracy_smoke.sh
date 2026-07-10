@@ -40,7 +40,11 @@ Important environment variables:
                            Defaulted by run_xllm_musa.sh to 1 for DeepSeek-V4 to split
                            wo_b into local matmul plus explicit TP reduce.
   XLLM_DSV4_MUSA_SYNC_LAYER_STAGES
-                           Defaulted by run_xllm_musa.sh to all for DeepSeek-V4.
+                           Defaulted by run_xllm_musa.sh to 0 for DeepSeek-V4.
+                           Set to all only when localizing asynchronous failures.
+  XLLM_DSV4_MUSA_MOE_ALLREDUCE_SYNC
+                           Defaulted to 0. Set to 1 to fence before and after
+                           the MoE EP all-reduce while debugging.
   XLLM_DSV4_MUSA_SYNC_TRACE=1 logs every enabled sync point.
   XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1 enables the experimental grouped FP4 MoE path.
   XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS limits that path; default: 1.

@@ -263,19 +263,22 @@ selected cases; the default DeepSeek-V4 MUSA fences below are validated for
 the fixed same-service smoke suite.
 
 For DeepSeek-V4, `run_xllm_musa.sh` currently defaults
-`XLLM_DSV4_MUSA_SYNC_LAYER_STAGES=all`,
+`XLLM_DSV4_MUSA_SYNC_LAYER_STAGES=0`,
 `XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES=0`,
+`XLLM_DSV4_MUSA_MOE_ALLREDUCE_SYNC=0`,
 `XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS=128`,
 `XLLM_DSV4_MUSA_FUSED_CACHE_GATHER=1`,
 `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=1`,
 `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN=4096`,
 `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED=1`,
 `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN=512`, and
-`XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US=2000`. These settings keep the broad
-layer fences required by the current torch fallback path, avoid attention-wide
-sync fences that can rank-skew long prefill, and use the paged decode kernel to
-avoid materializing gathered KV rows for decode when the effective attention
-length is within the validated cap. Set `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=0`
+`XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US=2000`. These settings avoid serializing
+every decoder stage and MoE collective, avoid attention-wide sync fences that
+can rank-skew long prefill, and use the paged decode kernel to avoid
+materializing gathered KV rows for decode when the effective attention length
+is within the validated cap. Set `XLLM_DSV4_MUSA_SYNC_LAYER_STAGES=all` or
+`XLLM_DSV4_MUSA_MOE_ALLREDUCE_SYNC=1` only while localizing asynchronous
+failures. Set `XLLM_DSV4_MUSA_PAGED_DENSE_DECODE=0`
 or `XLLM_DSV4_MUSA_FUSED_CACHE_GATHER=0` to return to the older gather/dense
 attention path. `XLLM_DSV4_MUSA_FUSED_CACHE_SCATTER=1` enables the experimental
 vectorized cache scatter kernel; leave it unset or set it to `0` to keep cache
