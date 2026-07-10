@@ -78,8 +78,9 @@ bool dsv4_musa_fused_fp4_unpack_enabled() {
 bool dsv4_musa_grouped_fp4_gemm_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM");
-    return env != nullptr && std::string(env) != "0" &&
-           std::string(env) != "false" && std::string(env) != "FALSE";
+    return env == nullptr ||
+           (std::string(env) != "0" && std::string(env) != "false" &&
+            std::string(env) != "FALSE");
   }();
   return enabled;
 }
@@ -111,7 +112,7 @@ void maybe_sync_musa_tensor(const torch::Tensor& tensor, const char* stage) {
 std::string dsv4_musa_grouped_fp4_gemm_backend() {
   const char* env = std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND");
   if (env == nullptr) {
-    return "internal";
+    return "mate";
   }
   std::string backend(env);
   std::transform(backend.begin(), backend.end(), backend.begin(), ::tolower);
@@ -138,12 +139,12 @@ int64_t dsv4_musa_grouped_fp4_gemm_max_tokens() {
     const char* env =
         std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS");
     if (env == nullptr || std::string(env).empty()) {
-      return static_cast<int64_t>(1);
+      return static_cast<int64_t>(0);
     }
     char* end = nullptr;
     const auto value = std::strtoll(env, &end, 10);
     if (end == env) {
-      return static_cast<int64_t>(1);
+      return static_cast<int64_t>(0);
     }
     return static_cast<int64_t>(value);
   }();
@@ -308,11 +309,10 @@ DeepseekV4MoEImpl::DeepseekV4MoEImpl(const ModelArgs& model_args,
   local_intermediate_size_ = intermediate_size_ / world_size;
 
   if (quant_args.quant_method() != "" || !quant_args.quant_descs().empty()) {
-    LOG(WARNING)
-        << "DeepseekV4MoE MUSA fallback supports unquantized routed experts "
-           "and a functional packed-FP4 path for DeepSeek-V4-Flash. The FP4 "
-           "path unpacks selected experts on demand and is not a production "
-           "fused MoE kernel.";
+    VLOG(1) << "DeepseekV4MoE MUSA uses packed FP4/E8M0 expert weights. "
+               "Grouped prefill converts active experts and activations to "
+               "blockwise FP8 and runs Mate MP31 grouped GEMM; small-token "
+               "decode keeps the internal FP4 kernel.";
   }
 
   if (n_shared_experts_ > 0) {

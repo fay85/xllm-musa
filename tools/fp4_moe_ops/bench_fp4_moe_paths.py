@@ -58,6 +58,11 @@ def parse_case(value: str) -> Case:
 
 
 def set_path(name: str, max_tokens: int) -> None:
+    if name == "default":
+        for key in DISABLE_PATH_ENVS:
+            os.environ.pop(key, None)
+        return
+
     for key, value in DISABLE_PATH_ENVS.items():
         os.environ[key] = value
 
@@ -349,7 +354,7 @@ def main() -> int:
     parser.add_argument(
         "--paths",
         nargs="+",
-        choices=("mate16", "mate8"),
+        choices=("default", "mate16", "mate8"),
         default=("mate16", "mate8"),
         help="Non-reference paths to compare against fallback.",
     )

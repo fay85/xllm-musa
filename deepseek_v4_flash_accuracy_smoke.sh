@@ -46,8 +46,10 @@ Important environment variables:
                            Defaulted to 0. Set to 1 to fence before and after
                            the MoE EP all-reduce while debugging.
   XLLM_DSV4_MUSA_SYNC_TRACE=1 logs every enabled sync point.
-  XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1 enables the experimental grouped FP4 MoE path.
-  XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS limits that path; default: 1.
+  XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=0 disables the grouped FP4 MoE path.
+                           It is enabled by default.
+  XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS limits that path; default: 0
+                           (unbounded).
   XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE=1 arms the optional cached Mate16
                            FP4 MoE backend inside fp4_moe_ops.so.
                            It is currently for single-op debugging only.
@@ -149,8 +151,8 @@ REQUEST_TIMEOUT_SECONDS="${REQUEST_TIMEOUT_SECONDS:-300}"
 RESULT_DIR="${RESULT_DIR:-${SCRIPT_DIR}/log/accuracy_smoke_${timestamp}}"
 ACCURACY_SUITE="${ACCURACY_SUITE:-smoke}"
 FALLBACK_DISABLE_ALL_FUSED="${FALLBACK_DISABLE_ALL_FUSED:-0}"
-XLLM_DSV4_MUSA_GROUPED_FP4_GEMM="${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM:-0}"
-XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS="${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS:-1}"
+XLLM_DSV4_MUSA_GROUPED_FP4_GEMM="${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM:-1}"
+XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS="${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS:-0}"
 FALLBACK_FUSED_FP4_UNPACK="${FALLBACK_FUSED_FP4_UNPACK:-1}"
 FALLBACK_GROUPED_FP4_GEMM="${FALLBACK_GROUPED_FP4_GEMM:-1}"
 FALLBACK_GROUPED_FP4_GEMM_SERIAL="${FALLBACK_GROUPED_FP4_GEMM_SERIAL:-1}"

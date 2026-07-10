@@ -76,13 +76,13 @@ int64_t env_int64(const char* name, int64_t default_value) {
 }
 
 bool mate8_token_eligible(int64_t num_tokens) {
-  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT")) {
-    return true;
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT", true)) {
+    return false;
   }
   const int64_t min_tokens =
-      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS", 0);
+      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS", 64);
   const int64_t max_tokens =
-      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS", 1);
+      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS", 0);
   return (min_tokens <= 0 || num_tokens >= min_tokens) &&
          (max_tokens <= 0 || num_tokens <= max_tokens);
 }
@@ -90,7 +90,7 @@ bool mate8_token_eligible(int64_t num_tokens) {
 std::string grouped_fp4_backend() {
   const char* env = std::getenv("XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND");
   if (env == nullptr) {
-    return "internal";
+    return "mate";
   }
   std::string backend(env);
   std::transform(backend.begin(), backend.end(), backend.begin(), ::tolower);

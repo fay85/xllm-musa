@@ -175,9 +175,10 @@ Current implementation notes:
   compressed-KV fallback, SWA cache writes, and DSA metadata. It does not use a
   fused MUSA DSA/attention kernel yet.
 - DeepSeek-V4 MoE now avoids CPU-side expert bucketing by default and uses
-  fused MUSA/CUDA-compatible routing and combine kernels. Expert compute still
-  uses selected-expert FP4 unpack/dequant plus normal matmul; the unpack step is
-  fused, but native fused FP4/FP8 grouped GEMM is still future work.
+  fused MUSA/CUDA-compatible routing and combine kernels. For 64 or more input
+  tokens, expert compute converts packed FP4/E8M0 weights and activations to
+  blockwise FP8 and calls Mate MP31 `ragged_moe_gemm_8bit`; small-token decode
+  keeps the internal FP4 grouped kernel to avoid conversion and padding cost.
 - Debug rollback switches:
   - `XLLM_DSV4_MUSA_FUSED_TOPK=0` disables fused gate top-k.
   - `XLLM_DSV4_MUSA_FUSED_ROUTE=0` disables fused route/combine and returns to
@@ -313,22 +314,22 @@ Fallback mode enables grouped FP4 GEMM and
 `XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_SERIAL=1` by default, so it compares the
 tiled grouped kernel against the serial grouped reference kernels.
 
-The grouped FP4 MoE path can use the Mate FP8 grouped GEMM bridge for
-operator experiments:
+The grouped FP4 MoE path uses the Mate FP8 grouped GEMM bridge by default on
+MUSA MP31:
 
 ```bash
 XLLM_DSV4_MUSA_GROUPED_FP4_GEMM=1 \
 XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND=mate \
-XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS=128 \
+XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS=0 \
 XLLM_FP4_MOE_OPS_MATE_8BIT=1 \
 XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS=64 \
-XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS=128 \
-XLLM_FP4_MOE_OPS_MATE_8BIT_WEIGHT_WORKSPACE_CACHE=1 \
+XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS=0 \
 bash deepseek_v4_flash_accuracy_smoke.sh
 ```
 
-Current status: the Mate FP8 bridge is accuracy-clean in the fixed smoke suite
-but is still opt-in while performance and broader concurrency are being tuned.
+The Mate FP8 bridge is now the default grouped backend. Setting
+`XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND=internal` restores the xLLM kernel,
+and `XLLM_FP4_MOE_OPS_MATE_8BIT=0` disables only the FP8 tensor-core stage.
 The checkpoint remains in xLLM's packed FP4/E8M0 layout; the bridge gathers
 active expert rows, converts FP4 weights to FP8 blockwise tensors, quantizes
 activations to FP8, and calls Mate's `ragged_moe_gemm_8bit`. The service path
@@ -454,8 +455,9 @@ Validation status on this branch:
 - Extended checks include the validated ~3.8k-token retrieval scale. An earlier
   7.6k-token variant also passed once but later hit request timeout, so it is
   not used as the default smoke case.
-- Grouped FP4 is still opt-in; the current tiled implementation is useful for
-  development but not stable enough to replace the baseline path.
+- Grouped FP4 is enabled by default. The Mate FP8 tensor-core backend handles
+  prefill and larger batches, while the internal grouped FP4 kernel handles
+  small-token decode and remains the rollback path.
 - These checks validate the current fallback path for basic and several
   long-context cases; they are not a full performance or exhaustive accuracy
   certification.
@@ -464,10 +466,10 @@ Validation status on this branch:
 
 - **Decode kernel routing**: the Tensor-Core decode path (`use_tensor_core=true`) is force-disabled on MUSA in `xllm/core/layers/cuda/base_attention_impl.cpp` (gated by `XLLM_TORCH_MUSA`). Mate's `paged_run` on the prefill URI throws `tvm::ffi::Error: Back optional access` for single-token decode shapes, so decode is routed through `run` on the dedicated `batch_decode_with_kv_cache_*` URI, matching the working 0526 reference path. Once Mate's paged-decode kernel handles `state.cu_seqlens_k == std::nullopt`, this gate can be removed to regain the Tensor-Core decode speedup.
 - **DeepSeek-V4-Flash performance**: the MUSA path is currently a correctness
-  fallback with partial MoE operator fusion. Attention, tensor-core/Mutlass FP4
-  grouped GEMM, KV cache, and Hyper-Connection still need fused MUSA kernels
-  for production performance. A tiled FP4 grouped path and a Mate FP8 blockwise
-  grouped GEMM API are present for incremental operator work.
+  fallback with partial operator fusion. FP4 expert compute now uses the Mate
+  FP8 grouped tensor-core bridge for prefill, but direct FP4 Mutlass GEMM,
+  attention/DSA, remaining KV-cache transfer, and Hyper-Connection still need
+  further fused MUSA work for production performance.
 - **`third_party/hccl_transfer`** ships an embedded `.git` but has no `.gitmodules` entry (carried over from upstream `xllm-git-master`). `git submodule update --init` will not fetch it; not required for the MUSA build.
 
 ---

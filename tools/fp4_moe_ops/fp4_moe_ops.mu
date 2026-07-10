@@ -1558,7 +1558,7 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
                                       ffi::TensorView expert_counts,
                                       ffi::TensorView expert_offsets,
                                       float swiglu_limit) {
-  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT", false)) {
+  if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT", true)) {
     return false;
   }
 
@@ -1568,9 +1568,9 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   const int64_t num_experts = w13_packed.size(0);
   const int64_t local_intermediate_size = w13_packed.size(1) / 2;
   const int64_t min_tokens =
-      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS", 0);
+      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS", 64);
   const int64_t max_tokens =
-      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS", 1);
+      env_int64("XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS", 0);
   if (min_tokens > 0 && num_tokens < min_tokens) {
     return false;
   }
