@@ -151,10 +151,6 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4GateImpl::forward(
     kernel::DeepseekV4GateGemvParams params;
     params.input = input_2d;
     params.weight = weight_bf16_;
-    if (graph_logits_buf_.defined() &&
-        graph_logits_buf_.size(0) == num_tokens) {
-      params.output = graph_logits_buf_;
-    }
     auto logits_2d = kernel::deepseek_v4_gate_gemv(params);
     if (logits_2d.defined()) {
       auto output_shape = hidden_states.sizes().vec();
@@ -181,36 +177,6 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4GateImpl::forward(
     }
   }
   return select_experts_native(logits, input_ids);
-}
-
-void DeepseekV4GateImpl::prepare_graph_workspace(int64_t max_tokens) {
-  CHECK_GT(max_tokens, 0);
-  const auto options = weight_.options().dtype(torch::kFloat32);
-  const std::vector<int64_t> shape = {max_tokens, n_routed_experts_};
-  if (!graph_logits_buf_.defined() ||
-      graph_logits_buf_.sizes().vec() != shape ||
-      graph_logits_buf_.device() != options.device()) {
-    graph_logits_buf_ = torch::empty(shape, options);
-  }
-  const std::vector<int64_t> topk_shape = {max_tokens, topk_};
-  if (!graph_topk_weights_buf_.defined() ||
-      graph_topk_weights_buf_.sizes().vec() != topk_shape ||
-      graph_topk_weights_buf_.device() != options.device()) {
-    graph_topk_weights_buf_ =
-        torch::empty(topk_shape, options.dtype(torch::kFloat32));
-  }
-  if (!graph_topk_ids_buf_.defined() ||
-      graph_topk_ids_buf_.sizes().vec() != topk_shape ||
-      graph_topk_ids_buf_.device() != options.device()) {
-    graph_topk_ids_buf_ =
-        torch::empty(topk_shape, options.dtype(torch::kInt32));
-  }
-  if (!graph_topk_score_buf_.defined() ||
-      graph_topk_score_buf_.sizes().vec() != shape ||
-      graph_topk_score_buf_.device() != options.device()) {
-    graph_topk_score_buf_ =
-        torch::empty(shape, options.dtype(torch::kFloat32));
-  }
 }
 
 std::tuple<torch::Tensor, torch::Tensor>
@@ -244,11 +210,6 @@ DeepseekV4GateImpl::select_experts_fused_hash(
   params.out_flag = false;
   params.routed_scaling_factor = route_scale_;
   params.eps = 1e-20;
-  if (graph_topk_weights_buf_.defined() && graph_topk_ids_buf_.defined() &&
-      graph_topk_weights_buf_.size(0) == logits_2d.size(0)) {
-    params.topk_weights_output = graph_topk_weights_buf_;
-    params.topk_ids_output = graph_topk_ids_buf_;
-  }
 
   auto [topk_weights, topk_idx, score_out] =
       kernel::moe_gating_top_k_hash(params);
@@ -292,12 +253,6 @@ DeepseekV4GateImpl::select_experts_fused_topk(
   params.route_scale = route_scale_;
   params.e_score_correction_bias =
       bias_.to(torch::kFloat32).contiguous();
-  if (graph_topk_weights_buf_.defined() && graph_topk_ids_buf_.defined() &&
-      graph_topk_weights_buf_.size(0) == router_logits.size(0)) {
-    params.topk_weights_output = graph_topk_weights_buf_;
-    params.topk_ids_output = graph_topk_ids_buf_;
-    params.topk_score_workspace = graph_topk_score_buf_;
-  }
 
   return kernel::moe_active_topk(params);
 }

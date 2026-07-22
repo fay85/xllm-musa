@@ -781,12 +781,6 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       grouped_params.flashinfer_tune_max_num_tokens = 8192;
       grouped_params.flashinfer_weights_preformatted =
           use_flashinfer_preformatted;
-      if (input_params.enable_graph) {
-        CHECK(fp4_local_expert_ids_workspace_.defined());
-        CHECK_EQ(fp4_local_expert_ids_workspace_.size(0), input_2d.size(0));
-        grouped_params.localized_expert_ids_workspace =
-            fp4_local_expert_ids_workspace_;
-      }
       const auto activation_shape =
           std::vector<int64_t>{input_2d.size(0) * topk_,
                                local_intermediate_size_};
@@ -957,7 +951,7 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       auto gate = torch::sigmoid(shared_expert_gate_->forward(input));
       shared_output = shared_output * gate;
     }
-    output.add_(shared_output.reshape_as(output));
+    output = output + shared_output.reshape_as(output);
     if (dsv4_musa_trace_enabled()) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_shared_end";
     }
@@ -973,17 +967,6 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
     LOG(INFO) << "[DSV4_MUSA_TRACE] moe_forward_end";
   }
   return output.reshape(hidden_states.sizes());
-}
-
-void DeepseekV4MoEImpl::prepare_graph_workspace(int64_t max_tokens) {
-  CHECK_GT(max_tokens, 0);
-  fp4_activation_workspace_ = torch::empty(
-      {max_tokens * topk_, local_intermediate_size_},
-      options_.dtype(torch::kFloat32));
-  fp4_output_workspace_ =
-      torch::empty({max_tokens, hidden_size_}, options_);
-  fp4_local_expert_ids_workspace_ =
-      torch::empty({max_tokens, topk_}, options_.dtype(torch::kInt32));
 }
 
 void DeepseekV4MoEImpl::load_experts(const StateDict& state_dict) {

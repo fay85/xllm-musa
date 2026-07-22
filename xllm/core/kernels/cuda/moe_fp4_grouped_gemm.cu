@@ -1697,7 +1697,6 @@ torch::Tensor moe_fp4_grouped_gemm(
     int64_t flashinfer_routing_method_type,
     int64_t flashinfer_tune_max_num_tokens,
     bool flashinfer_weights_preformatted,
-    const std::optional<torch::Tensor>& localized_expert_ids_workspace,
     const std::optional<torch::Tensor>& activation_workspace,
     const std::optional<torch::Tensor>& output) {
   CHECK(input.defined()) << "moe_fp4_grouped_gemm expects input tensor.";
@@ -1857,20 +1856,7 @@ torch::Tensor moe_fp4_grouped_gemm(
   } else {
     CHECK(global_expert_ids.defined());
     CHECK_GT(local_num_experts, 0);
-    if (localized_expert_ids_workspace.has_value() &&
-        localized_expert_ids_workspace.value().defined()) {
-      ids_contig = localized_expert_ids_workspace.value();
-      CHECK_EQ(ids_contig.sizes(), global_expert_ids.sizes())
-          << "moe_fp4_grouped_gemm localized expert-id workspace shape mismatch.";
-      CHECK_EQ(ids_contig.scalar_type(), torch::kInt32)
-          << "moe_fp4_grouped_gemm localized expert-id workspace must be int32.";
-      CHECK_EQ(ids_contig.device(), global_expert_ids.device())
-          << "moe_fp4_grouped_gemm localized expert-id workspace device mismatch.";
-      CHECK(ids_contig.is_contiguous())
-          << "moe_fp4_grouped_gemm localized expert-id workspace must be contiguous.";
-    } else {
-      ids_contig = torch::empty_like(global_expert_ids);
-    }
+    ids_contig = torch::empty_like(global_expert_ids);
     const int64_t assignments = global_expert_ids.numel();
     const int64_t blocks = (assignments + kBlockSize - 1) / kBlockSize;
     localize_grouped_fp4_experts_kernel<<<

@@ -33,49 +33,6 @@ namespace layer {
 
 namespace {
 
-constexpr int64_t kMusaGraphMatmulOutputMaxRows = 128;
-
-void maybe_set_persistent_output_buf(xllm::kernel::MatmulParams& params,
-                                     torch::Tensor& output_buf,
-                                     const torch::Tensor& input,
-                                     const torch::Tensor& weight) {
-#if defined(XLLM_TORCH_MUSA)
-  if (input.dim() != 2 || weight.dim() != 2 || input.size(0) <= 0) {
-    return;
-  }
-  const int64_t rows = input.size(0);
-  const int64_t cols = weight.size(0);
-  // A large eager prefill is the only execution before the first lazy graph
-  // capture. Allocate decode capacity there so capture never reaches
-  // torch::empty. Fixed 128-row capacity also keeps later graph buckets from
-  // invalidating addresses captured by smaller buckets.
-  const int64_t required_capacity =
-      rows <= kMusaGraphMatmulOutputMaxRows
-          ? rows
-          : kMusaGraphMatmulOutputMaxRows;
-  const bool needs_reallocation =
-      !output_buf.defined() || output_buf.size(0) < required_capacity ||
-      output_buf.size(1) != cols ||
-      output_buf.scalar_type() != input.scalar_type() ||
-      output_buf.device() != input.device();
-  if (needs_reallocation) {
-    const int64_t capacity =
-        output_buf.defined()
-            ? std::max(required_capacity, output_buf.size(0))
-            : required_capacity;
-    output_buf = torch::empty({capacity, cols}, input.options());
-  }
-  if (rows <= output_buf.size(0)) {
-    params.output_buf = output_buf.narrow(0, 0, rows);
-  }
-#else
-  (void)params;
-  (void)output_buf;
-  (void)input;
-  (void)weight;
-#endif
-}
-
 // ============================================================================
 // FP8 Fused Weight Utilities
 // ============================================================================
@@ -393,8 +350,7 @@ torch::Tensor musa_dynamic_fp8_linear_forward(
     bool weight_scale_is_loaded,
     const QuantArgs& quant_args,
     const std::optional<torch::Tensor>& bias,
-    at::ScalarType output_dtype,
-    torch::Tensor& output_buf) {
+    at::ScalarType output_dtype) {
   if (musa_mate_fp8_linear_shape_enabled(weight) && !is_fp8_tensor(input) &&
       is_fp8_tensor(weight) && weight_scale_is_loaded &&
       weight_scale.defined() && weight.dim() == 2 &&
@@ -437,8 +393,6 @@ torch::Tensor musa_dynamic_fp8_linear_forward(
   matmul_params.a = matmul_input;
   matmul_params.b = matmul_weight;
   matmul_params.bias = bias;
-  maybe_set_persistent_output_buf(
-      matmul_params, output_buf, matmul_input, matmul_weight);
   return xllm::kernel::matmul(matmul_params);
 }
 
@@ -1055,8 +1009,7 @@ torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input) {
                                                weight_scale_is_loaded_,
                                                quant_args_,
                                                bias,
-                                               output_dtype_,
-                                               output_buf_);
+                                               output_dtype_);
     } else {
       CHECK(!quant_args_.activation_dynamic())
           << "FP8 quantization does not support activation_dynamic yet";
@@ -1102,8 +1055,6 @@ torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input) {
     matmul_params.a = input;
     matmul_params.b = weight_;
     matmul_params.bias = bias;
-    maybe_set_persistent_output_buf(
-        matmul_params, output_buf_, input, weight_);
     output = xllm::kernel::matmul(matmul_params);
   }
 
@@ -1523,8 +1474,7 @@ torch::Tensor QKVParallelLinearImpl::forward(torch::Tensor input) {
                                                weight_scale_is_loaded_,
                                                quant_args_,
                                                bias,
-                                               output_dtype_,
-                                               output_buf_);
+                                               output_dtype_);
     } else {
       CHECK(!quant_args_.activation_dynamic())
           << "FP8 quantization does not support activation_dynamic yet";
@@ -1573,8 +1523,6 @@ torch::Tensor QKVParallelLinearImpl::forward(torch::Tensor input) {
     matmul_params.a = input;
     matmul_params.b = weight_;
     matmul_params.bias = bias;
-    maybe_set_persistent_output_buf(
-        matmul_params, output_buf_, input, weight_);
 
     output = xllm::kernel::matmul(matmul_params);
   }
@@ -1925,8 +1873,7 @@ torch::Tensor RowParallelLinearImpl::forward_local(torch::Tensor input) {
                                                weight_scale_is_loaded_,
                                                quant_args_,
                                                bias,
-                                               output_dtype_,
-                                               output_buf_);
+                                               output_dtype_);
     } else {
       CHECK(!quant_args_.activation_dynamic())
           << "FP8 quantization does not support activation_dynamic yet";
@@ -1981,8 +1928,6 @@ torch::Tensor RowParallelLinearImpl::forward_local(torch::Tensor input) {
     matmul_params.a = input;
     matmul_params.b = weight_;
     matmul_params.bias = bias;
-    maybe_set_persistent_output_buf(
-        matmul_params, output_buf_, input, weight_);
     output = xllm::kernel::matmul(matmul_params);
   }
   return output;
@@ -2141,8 +2086,7 @@ torch::Tensor ReplicatedLinearImpl::forward(torch::Tensor input) {
                                              weight_scale_is_loaded_,
                                              quant_args_,
                                              bias,
-                                             output_dtype_,
-                                             output_buf_);
+                                             output_dtype_);
     }
     CHECK(!quant_args_.activation_dynamic())
         << "FP8 quantization does not support activation_dynamic yet";
@@ -2188,8 +2132,6 @@ torch::Tensor ReplicatedLinearImpl::forward(torch::Tensor input) {
   matmul_params.a = input;
   matmul_params.b = weight_;
   matmul_params.bias = bias;
-  maybe_set_persistent_output_buf(
-      matmul_params, output_buf_, input, weight_);
 
   auto output = xllm::kernel::matmul(matmul_params);
   return output;

@@ -36,11 +36,6 @@ void deepseek_v4_scatter_cache(DeepseekV4ScatterCacheParams& params);
 
 void deepseek_v4_pack_fp8_cache(DeepseekV4PackFp8CacheParams& params);
 
-void deepseek_v4_partial_rope(DeepseekV4PartialRopeParams& params);
-
-void deepseek_v4_fp8_act_roundtrip(
-    DeepseekV4Fp8ActRoundtripParams& params);
-
 void deepseek_v4_indexer_cache_quant_scatter(
     DeepseekV4IndexerCacheQuantScatterParams& params);
 
@@ -106,8 +101,6 @@ torch::Tensor deepseek_v4_hc_pre_combine(
     DeepseekV4HcPreCombineParams& params);
 
 torch::Tensor deepseek_v4_hc_post(DeepseekV4HcPostParams& params);
-
-torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params);
 
 torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params);
 

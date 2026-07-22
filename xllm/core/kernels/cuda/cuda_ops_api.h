@@ -73,8 +73,6 @@ torch::Tensor moe_fp4_grouped_gemm(
     int64_t flashinfer_routing_method_type,
     int64_t flashinfer_tune_max_num_tokens,
     bool flashinfer_weights_preformatted,
-    const std::optional<torch::Tensor>& localized_expert_ids_workspace =
-        std::nullopt,
     const std::optional<torch::Tensor>& activation_workspace = std::nullopt,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
@@ -173,15 +171,6 @@ torch::Tensor deepseek_v4_hc_post(
     const torch::Tensor& comb,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
-torch::Tensor deepseek_v4_hc_head(
-    const torch::Tensor& x,
-    const torch::Tensor& hc_fn,
-    const torch::Tensor& hc_base,
-    const torch::Tensor& hc_scale,
-    double norm_eps,
-    double hc_eps,
-    const std::optional<torch::Tensor>& output = std::nullopt);
-
 torch::Tensor deepseek_v4_hc_rsqrt(const torch::Tensor& x, double eps);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
@@ -202,12 +191,6 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                           double norm_eps,
                           double hc_eps,
                           const std::optional<torch::Tensor>& norm_weight =
-                              std::nullopt,
-                          const std::optional<torch::Tensor>& output =
-                              std::nullopt,
-                          const std::optional<torch::Tensor>& post =
-                              std::nullopt,
-                          const std::optional<torch::Tensor>& comb =
                               std::nullopt);
 
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
@@ -245,17 +228,6 @@ void deepseek_v4_scatter_cache(torch::Tensor cache,
 void deepseek_v4_pack_fp8_cache(torch::Tensor cache,
                                 torch::Tensor slot_ids,
                                 torch::Tensor values);
-
-void deepseek_v4_partial_rope(torch::Tensor input,
-                              const torch::Tensor& cos,
-                              const torch::Tensor& sin,
-                              int64_t rope_start_dim,
-                              int64_t rope_head_dim,
-                              bool inverse);
-
-void deepseek_v4_fp8_act_roundtrip(torch::Tensor input,
-                                   int64_t quant_dim,
-                                   int64_t block_size);
 
 void deepseek_v4_indexer_cache_quant_scatter(torch::Tensor cache,
                                              torch::Tensor scale_cache,
@@ -419,8 +391,7 @@ void fused_add_rms_norm(torch::Tensor& input,     // [..., hidden_size]
 
 torch::Tensor matmul(torch::Tensor a,
                      torch::Tensor b,
-                     std::optional<torch::Tensor> bias,
-                     std::optional<torch::Tensor> output_buf = std::nullopt);
+                     std::optional<torch::Tensor> bias);
 
 void cutlass_scaled_mm(torch::Tensor& c,
                        torch::Tensor const& a,
@@ -518,10 +489,7 @@ std::tuple<torch::Tensor, torch::Tensor> moe_fused_topk(
     int64_t topk,
     bool renormalize,
     const std::optional<torch::Tensor>& correction_bias,
-    const std::string& scoring_func,
-    const std::optional<torch::Tensor>& topk_weights_output = std::nullopt,
-    const std::optional<torch::Tensor>& topk_ids_output = std::nullopt,
-    const std::optional<torch::Tensor>& topk_score_workspace = std::nullopt);
+    const std::string& scoring_func);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
     const torch::Tensor& x,
@@ -536,9 +504,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
     int64_t group_select_mode,
     int64_t renorm,
     int64_t norm_type,
-    bool out_flag,
-    const c10::optional<torch::Tensor>& topk_weights_output,
-    const c10::optional<torch::Tensor>& topk_ids_output);
+    bool out_flag);
 
 torch::Tensor random_sample(const torch::Tensor& probs);
 

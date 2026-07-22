@@ -46,8 +46,6 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
       const torch::Tensor& topk_ids,
       const ModelInputParams& input_params);
 
-  void prepare_graph_workspace(int64_t max_tokens);
-
   void load_state_dict(const StateDict& state_dict);
 
  private:
@@ -97,7 +95,6 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   torch::Tensor w2_flashinfer_scale_fp8_;
   torch::Tensor fp4_activation_workspace_;
   torch::Tensor fp4_output_workspace_;
-  torch::Tensor fp4_local_expert_ids_workspace_;
   bool flashinfer_fp4_preformatted_ = false;
   bool w13_packed_is_loaded_ = false;
   bool w2_packed_is_loaded_ = false;

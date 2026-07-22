@@ -53,24 +53,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> RMSNormImpl::forward(
       output = inplace_output.value();
       output = output.reshape({-1, norm_dim_});
     } else {
-      // torch_musa's allocator cannot create tensors while a MUSA stream is
-      // being captured. Keep a fixed decode buffer per norm instance and use
-      // a view of it for graph-sized inputs. Prepare it even when the first
-      // call is a large prefill so a later lazy decode capture cannot allocate.
-      constexpr int64_t kPersistentMaxRows = 128;
-      const int64_t rows = input.size(0);
-      if (!output_buf_.defined() ||
-          output_buf_.size(1) != norm_dim_ ||
-          output_buf_.scalar_type() != input.scalar_type() ||
-          output_buf_.device() != input.device()) {
-        output_buf_ = torch::empty(
-            {kPersistentMaxRows, norm_dim_}, input.options());
-      }
-      if (rows <= kPersistentMaxRows) {
-        output = output_buf_.narrow(0, 0, rows);
-      } else {
-        output = torch::empty_like(input);
-      }
+      output = torch::empty_like(input);
     }
   }
 

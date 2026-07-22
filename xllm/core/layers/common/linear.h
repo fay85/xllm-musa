@@ -141,7 +141,6 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
   at::ScalarType output_dtype_;
   LinearExtraArgs linear_extra_args_;
   std::optional<std::string> resolved_weight_quant_method_;
-  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(ColumnParallelLinear);
 
@@ -219,7 +218,6 @@ class QKVParallelLinearImpl : public torch::nn::Module {
   QuantArgs quant_args_;
   at::ScalarType output_dtype_;
   std::optional<std::string> resolved_weight_quant_method_;
-  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(QKVParallelLinear);
 
@@ -315,7 +313,6 @@ class RowParallelLinearImpl : public torch::nn::Module {
   at::ScalarType output_dtype_;
   LinearExtraArgs linear_extra_args_;
   std::optional<std::string> resolved_weight_quant_method_;
-  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(RowParallelLinear);
 
@@ -362,7 +359,6 @@ class ReplicatedLinearImpl : public torch::nn::Module {
   torch::TensorOptions options_;
   at::ScalarType output_dtype_;
   std::optional<std::string> resolved_weight_quant_method_;
-  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(ReplicatedLinear);
 

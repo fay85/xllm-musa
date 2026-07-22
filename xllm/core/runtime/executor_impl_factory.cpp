@@ -25,23 +25,9 @@ limitations under the License.
 #include "runtime/dcu_graph_executor_impl.h"
 #endif
 
-#if defined(XLLM_TORCH_MUSA)
-// This TU is intentionally compiled without the musamapping plugin. The MUSA
-// graph implementation itself is compiled from cuda_graph_executor_impl.cpp,
-// where the plugin rewrites the namespace to xllm::runtime::musa.
-namespace xllm::runtime::musa {
-void ensure_cuda_graph_executor_linked();
-}  // namespace xllm::runtime::musa
-#endif
-
 namespace xllm {
 
 ExecutorImplFactory& ExecutorImplFactory::get_instance() {
-#if defined(XLLM_TORCH_MUSA)
-  // Force the graph executor object file into the final executable so its
-  // static REGISTER_EXECUTOR initializer runs before backend lookup.
-  runtime::musa::ensure_cuda_graph_executor_linked();
-#endif
   static ExecutorImplFactory instance;
   return instance;
 }

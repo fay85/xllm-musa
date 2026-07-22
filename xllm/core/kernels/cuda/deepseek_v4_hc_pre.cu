@@ -526,10 +526,7 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                           int64_t hc_sinkhorn_iters,
                           double norm_eps,
                           double hc_eps,
-                          const std::optional<torch::Tensor>& norm_weight,
-                          const std::optional<torch::Tensor>& output,
-                          const std::optional<torch::Tensor>& post,
-                          const std::optional<torch::Tensor>& comb) {
+                          const std::optional<torch::Tensor>& norm_weight) {
   CHECK(x.defined() && hc_fn.defined() && hc_scale.defined() &&
         hc_base.defined());
   CHECK(x.is_contiguous() && hc_fn.is_contiguous() && hc_scale.is_contiguous() &&
@@ -571,33 +568,13 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
   post_shape.push_back(hc_mult);
   auto comb_shape = post_shape;
   comb_shape.push_back(hc_mult);
-  const bool use_preallocated_outputs = output.has_value() || post.has_value() ||
-                                        comb.has_value();
-  CHECK(!use_preallocated_outputs ||
-        (output.has_value() && post.has_value() && comb.has_value()))
-      << "HC pre graph outputs must be supplied together";
-  auto output_flat = use_preallocated_outputs
-                         ? output->reshape({tokens, dim})
-                         : torch::empty({tokens, dim}, x.options());
-  auto post_flat = use_preallocated_outputs
-                       ? post->reshape({tokens, hc_mult})
-                       : torch::empty({tokens, hc_mult}, hc_scale.options());
-  auto comb_flat = use_preallocated_outputs
-                       ? comb->reshape({tokens, hc_mult, hc_mult})
-                       : torch::empty(
-                             {tokens, hc_mult, hc_mult}, hc_scale.options());
-  CHECK(output_flat.is_contiguous() && post_flat.is_contiguous() &&
-        comb_flat.is_contiguous());
-  CHECK_EQ(output_flat.scalar_type(), x.scalar_type());
-  CHECK_EQ(post_flat.scalar_type(), torch::kFloat32);
-  CHECK_EQ(comb_flat.scalar_type(), torch::kFloat32);
-  CHECK_EQ(output_flat.device(), x.device());
-  CHECK_EQ(post_flat.device(), x.device());
-  CHECK_EQ(comb_flat.device(), x.device());
+  auto output_flat = torch::empty({tokens, dim}, x.options());
+  auto post_flat = torch::empty({tokens, hc_mult}, hc_scale.options());
+  auto comb_flat =
+      torch::empty({tokens, hc_mult, hc_mult}, hc_scale.options());
   const auto stream = c10::cuda::getCurrentCUDAStream();
 
-  if (!use_preallocated_outputs && tokens == 1 &&
-      x.scalar_type() == torch::kBFloat16 &&
+  if (tokens == 1 && x.scalar_type() == torch::kBFloat16 &&
       env_flag_enabled("XLLM_DSV4_MUSA_MATE_HC_PRE")) {
     std::string reason;
     auto function = try_get_mate_hc_prenorm(&reason);

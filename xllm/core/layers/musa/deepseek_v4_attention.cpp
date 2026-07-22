@@ -829,36 +829,11 @@ torch::Tensor apply_interleaved_partial_rope(torch::Tensor input,
 
 torch::Tensor rms_norm_last_dim(const torch::Tensor& input,
                                 const torch::Tensor& weight,
-                                double eps,
-                                torch::Tensor& output_buf) {
-  constexpr int64_t kPersistentMaxTokens = 128;
-  auto capacity_shape = input.sizes().vec();
-  capacity_shape[0] = kPersistentMaxTokens;
-  bool tail_shape_matches = output_buf.defined() &&
-                            output_buf.dim() == input.dim();
-  if (tail_shape_matches) {
-    for (int64_t dim = 1; dim < input.dim(); ++dim) {
-      tail_shape_matches &= output_buf.size(dim) == input.size(dim);
-    }
-  }
-  if (!tail_shape_matches ||
-      output_buf.scalar_type() != input.scalar_type() ||
-      output_buf.device() != input.device()) {
-    output_buf = torch::empty(capacity_shape, input.options());
-  }
-
-  torch::Tensor output =
-      input.size(0) <= kPersistentMaxTokens
-          ? output_buf.narrow(0, 0, input.size(0))
-          : torch::empty_like(input);
-  xllm::kernel::FusedLayerNormParams params;
-  params.input = input;
-  params.output = output;
-  params.weight = weight;
-  params.eps = eps;
-  params.mode = "rmsnorm";
-  xllm::kernel::fused_layernorm(params);
-  return params.output;
+                                double eps) {
+  auto fp32 = input.to(torch::kFloat32);
+  auto rsqrt =
+      torch::rsqrt(fp32.pow(2).mean(/*dim=*/-1, /*keepdim=*/true) + eps);
+  return (fp32 * rsqrt * weight.to(torch::kFloat32)).to(input.dtype());
 }
 
 torch::Tensor create_normalized_hadamard(int64_t dim,
@@ -917,11 +892,19 @@ void fp8_act_quant_roundtrip_inplace(torch::Tensor& tensor,
       << "DeepSeek-V4 MUSA KV act_quant requires quant_dim divisible by "
       << block_size << ", got " << quant_dim;
 
-  xllm::kernel::DeepseekV4Fp8ActRoundtripParams params;
-  params.input = tensor;
-  params.quant_dim = quant_dim;
-  params.block_size = block_size;
-  xllm::kernel::deepseek_v4_fp8_act_roundtrip(params);
+  auto target = tensor.slice(/*dim=*/-1, /*start=*/0, /*end=*/quant_dim);
+  auto fp32 = target.to(torch::kFloat32)
+                  .contiguous()
+                  .view({-1, quant_dim / block_size, block_size});
+  auto amax = std::get<0>(fp32.abs().max(/*dim=*/-1, /*keepdim=*/true));
+  amax = torch::clamp_min(amax, 1e-4);
+  auto scale = torch::pow(torch::full_like(amax, 2.0),
+                          torch::ceil(torch::log2(amax * (1.0 / 448.0))));
+  auto quantized = torch::clamp(fp32 / scale, -448.0, 448.0)
+                       .to(torch::kFloat8_e4m3fn)
+                       .to(torch::kFloat32);
+  auto dequantized = (quantized * scale).view_as(target).to(target.dtype());
+  target.copy_(dequantized);
 }
 
 void scatter_by_slot(torch::Tensor& cache,
@@ -1429,51 +1412,10 @@ DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
                                                  .device(options.device())));
 }
 
-void DSAttentionImpl::prepare_graph_workspace(int64_t max_tokens) {
-  constexpr int64_t kGraphAttentionCapacity = 128;
-  CHECK_GT(max_tokens, 0);
-  const int64_t capacity = std::max<int64_t>(max_tokens,
-                                             kGraphAttentionCapacity);
-  const auto options = q_rms_gamma_.options();
-  auto prepare = [&](torch::Tensor& buffer,
-                     const std::vector<int64_t>& shape) {
-    if (buffer.defined() && buffer.sizes().vec() == shape &&
-        buffer.scalar_type() == options.dtype().toScalarType() &&
-        buffer.device() == options.device()) {
-      return;
-    }
-    buffer = torch::empty(shape, options);
-  };
-  prepare(q_rms_output_buf_, {capacity, n_local_heads_, head_dim_});
-  prepare(paged_attention_output_buf_,
-          {capacity, n_local_heads_, head_dim_});
-  prepare(empty_attention_output_buf_,
-          {capacity, n_local_heads_, head_dim_});
-  const auto wo_a =
-      o_a_proj_->weight().view({n_local_groups_, o_lora_rank_, -1});
-  const int64_t o_group_dim = wo_a.size(2);
-  prepare(o_a_input_buf_,
-          {n_local_groups_, max_tokens, o_group_dim});
-  prepare(o_a_weight_transposed_buf_,
-          {n_local_groups_, o_group_dim, o_lora_rank_});
-  prepare(o_low_rank_buf_,
-          {n_local_groups_, max_tokens, o_lora_rank_});
-  o_a_weight_transposed_buf_.copy_(wo_a.transpose(1, 2));
-}
-
 std::vector<std::pair<int64_t, int64_t>> DSAttentionImpl::build_query_ranges(
     const DSAMetadata& attn_metadata,
     int64_t total_tokens) const {
   std::vector<std::pair<int64_t, int64_t>> ranges;
-  if (attn_metadata.query_start_offsets.size() > 1) {
-    const auto& offsets = attn_metadata.query_start_offsets;
-    ranges.reserve(offsets.size() - 1);
-    for (size_t i = 0; i + 1 < offsets.size(); ++i) {
-      ranges.emplace_back(offsets[i],
-                          std::min<int64_t>(offsets[i + 1], total_tokens));
-    }
-    return ranges;
-  }
   auto cu = tensor_to_i64_vector(attn_metadata.actual_seq_lengths_query);
   if (cu.size() > 1 && cu.front() == 0) {
     ranges.reserve(cu.size() - 1);
@@ -1504,16 +1446,6 @@ std::vector<int64_t> DSAttentionImpl::build_kv_lens(
     const DSAMetadata& attn_metadata,
     size_t num_sequences,
     const std::vector<std::pair<int64_t, int64_t>>& query_ranges) const {
-  if (attn_metadata.start_pos_vec.size() >= num_sequences) {
-    std::vector<int64_t> kv_lens;
-    kv_lens.reserve(num_sequences);
-    for (size_t idx = 0; idx < num_sequences; ++idx) {
-      const int64_t query_len =
-          query_ranges[idx].second - query_ranges[idx].first;
-      kv_lens.push_back(attn_metadata.start_pos_vec[idx] + query_len);
-    }
-    return kv_lens;
-  }
   std::vector<int64_t> kv_lens =
       tensor_to_i64_vector(attn_metadata.actual_seq_lengths_kv);
   if (kv_lens.empty()) {
@@ -1704,11 +1636,6 @@ torch::Tensor DSAttentionImpl::paged_dense_attention(
           ? attn_sink_.to(q.device()).to(torch::kFloat32).contiguous()
           : torch::Tensor();
   params.softmax_scale = softmax_scale_;
-  if (q.size(0) <= paged_attention_output_buf_.size(0) &&
-      paged_attention_output_buf_.defined()) {
-    params.output = paged_attention_output_buf_.narrow(
-        /*dim=*/0, /*start=*/0, /*length=*/q.size(0));
-  }
   return ::xllm::kernel::deepseek_v4_paged_attention_decode(params);
 }
 
@@ -1803,20 +1730,6 @@ torch::Tensor DSAttentionImpl::dense_attention(
     int64_t q_abs_start,
     bool use_full_kv) const {
   if (!kv.defined() || kv.numel() == 0) {
-    constexpr int64_t kPersistentMaxTokens = 128;
-    auto output_shape = q.sizes().vec();
-    output_shape[0] = kPersistentMaxTokens;
-    if (!empty_attention_output_buf_.defined() ||
-        empty_attention_output_buf_.sizes().vec() != output_shape ||
-        empty_attention_output_buf_.scalar_type() != q.scalar_type() ||
-        empty_attention_output_buf_.device() != q.device()) {
-      empty_attention_output_buf_ = torch::empty(output_shape, q.options());
-    }
-    if (q.size(0) <= kPersistentMaxTokens) {
-      auto output = empty_attention_output_buf_.narrow(0, 0, q.size(0));
-      output.zero_();
-      return output;
-    }
     return torch::zeros_like(q);
   }
   if (dsv4_musa_mate_prefill_trace_enabled() && causal && use_full_kv) {
@@ -2717,7 +2630,7 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
     LOG(INFO) << "[DSV4_MUSA_TRACE] attention layer=" << layer_id_
               << " after_q_b shape=" << q.sizes();
   }
-  q = rms_norm_last_dim(q, q_rms_gamma_, eps_, q_rms_output_buf_);
+  q = rms_norm_last_dim(q, q_rms_gamma_, eps_);
   maybe_sync_attention_stage(layer_id_, "q_rms_norm", q);
 
   auto kv_down = kv_proj_->forward(hidden_states);
@@ -2732,21 +2645,11 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
 
   const auto [active_cos, active_sin] =
       select_rope_tables(attn_metadata, compress_ratio_, q.size(0));
-  xllm::kernel::DeepseekV4PartialRopeParams q_rope_params;
-  q_rope_params.input = q;
-  q_rope_params.cos = active_cos;
-  q_rope_params.sin = active_sin;
-  q_rope_params.rope_start_dim = nope_head_dim_;
-  q_rope_params.rope_head_dim = rope_head_dim_;
-  xllm::kernel::deepseek_v4_partial_rope(q_rope_params);
+  q = apply_interleaved_partial_rope(
+      q, nope_head_dim_, rope_head_dim_, active_cos, active_sin);
   maybe_sync_attention_stage(layer_id_, "q_rope", q);
-  xllm::kernel::DeepseekV4PartialRopeParams kv_rope_params;
-  kv_rope_params.input = kv;
-  kv_rope_params.cos = active_cos;
-  kv_rope_params.sin = active_sin;
-  kv_rope_params.rope_start_dim = nope_head_dim_;
-  kv_rope_params.rope_head_dim = rope_head_dim_;
-  xllm::kernel::deepseek_v4_partial_rope(kv_rope_params);
+  kv = apply_interleaved_partial_rope(
+      kv, nope_head_dim_, rope_head_dim_, active_cos, active_sin);
   maybe_sync_attention_stage(layer_id_, "kv_rope", kv);
   fp8_act_quant_roundtrip_inplace(kv, nope_head_dim_, /*block_size=*/64);
   maybe_sync_attention_stage(layer_id_, "kv_fp8_roundtrip", kv);
@@ -3722,52 +3625,22 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
               << " dense_done seqs=" << query_ranges.size();
   }
 
-  torch::Tensor attn_output;
-  if (outputs.empty()) {
-    if (empty_attention_output_buf_.defined() &&
-        q.size(0) <= empty_attention_output_buf_.size(0)) {
-      attn_output = empty_attention_output_buf_.narrow(
-          /*dim=*/0, /*start=*/0, /*length=*/q.size(0));
-      attn_output.zero_();
-    } else {
-      attn_output = torch::zeros_like(q);
-    }
-  } else if (outputs.size() == 1) {
-    // The normal decode graph has one sequence. Avoid a cat allocation so the
-    // graph only consumes the output already returned by the attention kernel.
-    attn_output = outputs.front();
-  } else {
-    attn_output = torch::cat(outputs, /*dim=*/0);
-  }
+  torch::Tensor attn_output =
+      outputs.empty() ? torch::zeros_like(q) : torch::cat(outputs, /*dim=*/0);
   maybe_sync_attention_stage(layer_id_, "outputs_cat", attn_output);
   record_prefill_profile_boundary(prefill_profile, 3, profile_device_id);
 
-  xllm::kernel::DeepseekV4PartialRopeParams output_rope_params;
-  output_rope_params.input = attn_output;
-  output_rope_params.cos = active_cos;
-  output_rope_params.sin = active_sin;
-  output_rope_params.rope_start_dim = nope_head_dim_;
-  output_rope_params.rope_head_dim = rope_head_dim_;
-  output_rope_params.inverse = true;
-  xllm::kernel::deepseek_v4_partial_rope(output_rope_params);
-  auto o = attn_output;
+  auto o = apply_interleaved_partial_rope(attn_output,
+                                          nope_head_dim_,
+                                          rope_head_dim_,
+                                          active_cos,
+                                          active_sin,
+                                          /*inverse=*/true);
   maybe_sync_attention_stage(layer_id_, "output_inverse_rope", o);
   const int64_t num_tokens = o.size(0);
   auto o_group = o.view({num_tokens, n_local_groups_, -1});
   auto wo_a = o_a_proj_->weight().view({n_local_groups_, o_lora_rank_, -1});
-  torch::Tensor o_low_rank;
-  if (o_a_input_buf_.defined() &&
-      o_a_weight_transposed_buf_.defined() && o_low_rank_buf_.defined() &&
-      num_tokens == o_a_input_buf_.size(1) &&
-      num_tokens == o_low_rank_buf_.size(1)) {
-    o_a_input_buf_.copy_(o_group.permute({1, 0, 2}));
-    torch::bmm_out(o_low_rank_buf_,
-                   o_a_input_buf_,
-                   o_a_weight_transposed_buf_);
-    o_low_rank = o_low_rank_buf_.permute({1, 0, 2});
-  } else {
-    o_low_rank = torch::einsum("tgd,grd->tgr", {o_group, wo_a});
-  }
+  auto o_low_rank = torch::einsum("tgd,grd->tgr", {o_group, wo_a});
   maybe_sync_attention_stage(layer_id_, "output_o_a_einsum", o_low_rank);
   record_prefill_profile_boundary(prefill_profile, 4, profile_device_id);
   if (dsv4_musa_trace_enabled()) {

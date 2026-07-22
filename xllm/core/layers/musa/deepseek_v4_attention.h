@@ -63,7 +63,6 @@ class DSAttentionImpl : public torch::nn::Module {
 
   void load_state_dict(const StateDict& state_dict);
   int64_t non_registered_weight_bytes() const { return 0; }
-  void prepare_graph_workspace(int64_t max_tokens);
 
  private:
   std::vector<std::pair<int64_t, int64_t>> build_query_ranges(
@@ -175,12 +174,6 @@ class DSAttentionImpl : public torch::nn::Module {
   RMSNorm indexer_compressor_norm_{nullptr};
 
   torch::Tensor q_rms_gamma_;
-  mutable torch::Tensor q_rms_output_buf_;
-  mutable torch::Tensor empty_attention_output_buf_;
-  mutable torch::Tensor paged_attention_output_buf_;
-  mutable torch::Tensor o_a_input_buf_;
-  mutable torch::Tensor o_a_weight_transposed_buf_;
-  mutable torch::Tensor o_low_rank_buf_;
   torch::Tensor attn_sink_;
   torch::Tensor compressor_ape_;
   torch::Tensor indexer_compressor_ape_;

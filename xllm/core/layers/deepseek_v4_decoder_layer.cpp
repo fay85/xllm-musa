@@ -518,34 +518,6 @@ void DeepseekV4DecoderLayerImpl::load_state_dict(const StateDict& state_dict) {
 
 void DeepseekV4DecoderLayerImpl::verify_loaded_weights() const {}
 
-void DeepseekV4DecoderLayerImpl::prepare_graph_workspace(int64_t max_tokens) {
-#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
-  CHECK_GT(max_tokens, 0);
-  const int64_t dim = hc_attn_fn_.size(1) / hc_mult_;
-  const auto output_options = attn_norm_->weight().options();
-  const auto metadata_options = hc_attn_scale_.options().dtype(torch::kFloat32);
-  auto prepare = [&](HcPreGraphWorkspace& workspace) {
-    if (workspace.capacity >= max_tokens) {
-      return;
-    }
-    workspace.output = torch::empty({max_tokens, dim}, output_options);
-    workspace.post = torch::empty({max_tokens, hc_mult_}, metadata_options);
-    workspace.comb =
-        torch::empty({max_tokens, hc_mult_, hc_mult_}, metadata_options);
-    workspace.post_output =
-        torch::empty({max_tokens, hc_mult_, dim}, output_options);
-    workspace.capacity = max_tokens;
-  };
-  prepare(attn_hc_graph_workspace_);
-  prepare(ffn_hc_graph_workspace_);
-  attention_->prepare_graph_workspace(max_tokens);
-  gate_->prepare_graph_workspace(max_tokens);
-  moe_mlp_->prepare_graph_workspace(max_tokens);
-#else
-  (void)max_tokens;
-#endif
-}
-
 torch::Tensor DeepseekV4DecoderLayerImpl::forward(
     torch::Tensor& x,
     std::optional<torch::Tensor>& residual,
@@ -579,9 +551,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
              hc_attn_scale_,
              hc_attn_base_,
              attn_norm_->weight(),
-             &attn_hc_output_is_normalized,
-             input_params.enable_graph,
-             &attn_hc_graph_workspace_);
+             &attn_hc_output_is_normalized);
   trace_layer_stage(layer_id_, "after_attn_hc_pre", attn_input);
   maybe_sync_layer_stage(layer_id_, "after_attn_hc_pre", attn_input);
   if (!attn_hc_output_is_normalized) {
@@ -617,12 +587,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   record_decode_profile_boundary(decode_profile, 2, profile_device_id);
 #endif
   attn_input = attn_output;
-  x = hc_post(attn_input,
-              residual_attn,
-              post_attn,
-              comb_attn,
-              input_params.enable_graph,
-              &attn_hc_graph_workspace_);
+  x = hc_post(attn_input, residual_attn, post_attn, comb_attn);
   trace_layer_stage(layer_id_, "after_attn_hc_post", x);
   maybe_sync_layer_stage(layer_id_, "after_attn_hc_post", x);
 
@@ -638,9 +603,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
              hc_ffn_scale_,
              hc_ffn_base_,
              ffn_norm_->weight(),
-             &ffn_hc_output_is_normalized,
-             input_params.enable_graph,
-             &ffn_hc_graph_workspace_);
+             &ffn_hc_output_is_normalized);
   trace_layer_stage(layer_id_, "after_ffn_hc_pre", ffn_input);
   maybe_sync_layer_stage(layer_id_, "after_ffn_hc_pre", ffn_input);
   if (!ffn_hc_output_is_normalized) {
@@ -687,12 +650,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
   record_decode_profile_boundary(decode_profile, 5, profile_device_id);
 #endif
-  x = hc_post(ffn_input,
-              residual_ffn,
-              post_ffn,
-              comb_ffn,
-              input_params.enable_graph,
-              &ffn_hc_graph_workspace_);
+  x = hc_post(ffn_input, residual_ffn, post_ffn, comb_ffn);
   trace_layer_stage(layer_id_, "after_ffn_hc_post", x);
   maybe_sync_layer_stage(layer_id_, "after_ffn_hc_post", x);
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
@@ -708,25 +666,13 @@ DeepseekV4DecoderLayerImpl::hc_pre(const torch::Tensor& x,
                                    const torch::Tensor& hc_scale,
                                    const torch::Tensor& hc_base,
                                    const torch::Tensor& norm_weight,
-                                   bool* output_is_normalized,
-                                   bool graph_mode,
-                                   HcPreGraphWorkspace* graph_workspace) {
+                                   bool* output_is_normalized) {
   kernel::HcPreParams params;
   params.x = x;
   params.hc_fn = hc_fn;
   params.hc_scale = hc_scale;
   params.hc_base = hc_base;
   params.norm_weight = norm_weight;
-  if (graph_mode) {
-    CHECK(graph_workspace != nullptr);
-    const int64_t tokens = x.numel() / (hc_mult_ * x.size(-1));
-    CHECK_GE(graph_workspace->capacity, tokens)
-        << "HC pre graph workspace was not prepared for " << tokens
-        << " tokens";
-    params.output = graph_workspace->output.slice(0, 0, tokens);
-    params.post = graph_workspace->post.slice(0, 0, tokens);
-    params.comb = graph_workspace->comb.slice(0, 0, tokens);
-  }
   params.hc_mult = hc_mult_;
   params.hc_sinkhorn_iters = hc_sinkhorn_iters_;
   params.norm_eps = norm_eps_;
@@ -741,28 +687,14 @@ DeepseekV4DecoderLayerImpl::hc_pre(const torch::Tensor& x,
 torch::Tensor DeepseekV4DecoderLayerImpl::hc_post(const torch::Tensor& x,
                                                   const torch::Tensor& residual,
                                                   const torch::Tensor& post,
-                                                  const torch::Tensor& comb,
-                                                  bool graph_mode,
-                                                  HcPreGraphWorkspace* graph_workspace) {
+                                                  const torch::Tensor& comb) {
   kernel::HcPostParams params;
-  torch::Tensor graph_output;
-  if (graph_mode) {
-    CHECK(graph_workspace != nullptr);
-    const int64_t tokens = residual.numel() / (hc_mult_ * residual.size(-1));
-    CHECK_GE(graph_workspace->capacity, tokens)
-        << "HC post graph workspace was not prepared for " << tokens
-        << " tokens";
-    graph_output = graph_workspace->post_output.slice(0, 0, tokens);
-  }
   if (x.dim() == 2 && residual.dim() == 3 && post.dim() == 2 &&
       comb.dim() == 3) {
     params.x = x.unsqueeze(0);
     params.residual = residual.unsqueeze(0);
     params.post = post.unsqueeze(0);
     params.comb = comb.unsqueeze(0);
-    if (graph_output.defined()) {
-      params.output = graph_output.unsqueeze(0);
-    }
     return kernel::hc_post(params).squeeze(0);
   }
 
@@ -770,9 +702,6 @@ torch::Tensor DeepseekV4DecoderLayerImpl::hc_post(const torch::Tensor& x,
   params.residual = residual;
   params.post = post;
   params.comb = comb;
-  if (graph_output.defined()) {
-    params.output = graph_output.reshape(residual.sizes());
-  }
   return kernel::hc_post(params);
 }
 

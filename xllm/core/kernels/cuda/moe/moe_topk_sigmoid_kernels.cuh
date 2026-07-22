@@ -644,8 +644,7 @@ void topk_sqrtsoftplus(
     torch::Tensor& topk_indices,   // [num_tokens, topk]
     torch::Tensor& gating_output,  // [num_tokens, num_experts]
     const bool renormalize,
-    const std::optional<torch::Tensor>& correction_bias,
-    const std::optional<torch::Tensor>& score_workspace_output) {
+    const std::optional<torch::Tensor>& correction_bias) {
   CHECK(gating_output.scalar_type() == at::ScalarType::Float ||
         gating_output.scalar_type() == at::ScalarType::Half ||
         gating_output.scalar_type() == at::ScalarType::BFloat16)
@@ -678,19 +677,8 @@ void topk_sqrtsoftplus(
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  torch::Tensor score_workspace;
-  if (score_workspace_output.has_value() &&
-      score_workspace_output.value().defined()) {
-    score_workspace = score_workspace_output.value().reshape({workspace_size});
-    CHECK_EQ(score_workspace.scalar_type(), at::ScalarType::Float);
-    CHECK_EQ(score_workspace.device(), gating_output.device());
-    CHECK(score_workspace.is_contiguous());
-  } else if (gating_output.scalar_type() == at::ScalarType::Float) {
-    score_workspace = gating_output.reshape({workspace_size});
-  } else {
-    score_workspace = torch::empty(
-        {workspace_size}, gating_output.options().dtype(at::ScalarType::Float));
-  }
+  auto score_workspace = torch::empty(
+      {workspace_size}, gating_output.options().dtype(at::ScalarType::Float));
 
   const float* bias_ptr = nullptr;
   if (correction_bias.has_value()) {
