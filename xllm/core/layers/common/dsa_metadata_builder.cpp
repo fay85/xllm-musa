@@ -680,6 +680,22 @@ void DSAMetadataBuilder::build_seq_lengths(const ModelInputParams& params,
   dsa_metadata.max_seq_len =
       std::max<int64_t>(params.meta.kv_max_seq_len,
                         vector_max_or_zero(ctx_lens));
+
+  // Keep the small host-side vectors required by the C++ fallback attention
+  // path. Graph capture must not reconstruct these ranges by copying device
+  // sequence-length tensors back to CPU in every layer.
+  dsa_metadata.query_start_offsets.clear();
+  dsa_metadata.query_start_offsets.reserve(batch_size + 1);
+  dsa_metadata.query_start_offsets.push_back(0);
+  for (int32_t q_len : q_lens_vec) {
+    dsa_metadata.query_start_offsets.push_back(
+        dsa_metadata.query_start_offsets.back() + q_len);
+  }
+  dsa_metadata.start_pos_vec.resize(static_cast<size_t>(batch_size));
+  for (int32_t seq = 0; seq < batch_size; ++seq) {
+    dsa_metadata.start_pos_vec[seq] =
+        static_cast<int64_t>(ctx_lens[seq]) - q_lens_vec[seq];
+  }
 }
 
 void DSAMetadataBuilder::build_positions(const ModelInputParams& params,

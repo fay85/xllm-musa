@@ -31,6 +31,7 @@ Important environment variables:
   RESULT_DIR               Default: log/accuracy_smoke_<timestamp>
   ACCURACY_SUITE           Default: smoke; choices: smoke, extended, all
   ACCURACY_CASES           Optional comma-separated case names to run.
+  ACCURACY_REPEAT          Repeat each selected case in one service; default: 1.
   ISOLATE_CASES            Default: 1; set to 0 to reuse one service for selected cases.
   XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES
                            Defaulted by run_xllm_musa.sh to 0 for DeepSeek-V4.
@@ -144,6 +145,7 @@ FUSED_MASTER_PORT="${FUSED_MASTER_PORT:-9798}"
 FALLBACK_MASTER_PORT="${FALLBACK_MASTER_PORT:-9799}"
 MAX_MEMORY_UTILIZATION="${MAX_MEMORY_UTILIZATION:-0.70}"
 MAX_SEQS_PER_BATCH="${MAX_SEQS_PER_BATCH:-1}"
+MAX_TOKENS_PER_BATCH="${MAX_TOKENS_PER_BATCH:-}"
 MAX_CONCURRENT_REQUESTS="${MAX_CONCURRENT_REQUESTS:-1}"
 PYTORCH_MUSA_ALLOC_CONF="${PYTORCH_MUSA_ALLOC_CONF:-expandable_segments:True}"
 START_TIMEOUT_SECONDS="${START_TIMEOUT_SECONDS:-600}"
@@ -159,6 +161,7 @@ FALLBACK_GROUPED_FP4_GEMM_SERIAL="${FALLBACK_GROUPED_FP4_GEMM_SERIAL:-1}"
 AGGRESSIVE_CLEANUP="${AGGRESSIVE_CLEANUP:-0}"
 ISOLATE_CASES="${ISOLATE_CASES:-1}"
 ACCURACY_CASES="${ACCURACY_CASES:-}"
+ACCURACY_REPEAT="${ACCURACY_REPEAT:-1}"
 
 current_port=""
 current_master_port=""
@@ -316,6 +319,21 @@ run_mode_once() {
     )
   fi
 
+  local -a start_args=(
+    --background
+    --dp-size "$DP_SIZE"
+    --ep-size "$EP_SIZE"
+    --cp-size "$CP_SIZE"
+    --port "$port"
+    --max-memory-utilization "$MAX_MEMORY_UTILIZATION"
+    --max-seqs-per-batch "$MAX_SEQS_PER_BATCH"
+    --max-concurrent-requests "$MAX_CONCURRENT_REQUESTS"
+    --master-node-addr "127.0.0.1:${master_port}"
+  )
+  if [[ -n "$MAX_TOKENS_PER_BATCH" ]]; then
+    start_args+=(--max-tokens-per-batch "$MAX_TOKENS_PER_BATCH")
+  fi
+
   start_output="$(env \
     "XLLM_DSV4_MUSA_COMPRESS_FALLBACK=1" \
     "XLLM_DSV4_MUSA_FUSED_FP4_UNPACK=${fp4_unpack}" \
@@ -331,17 +349,10 @@ run_mode_once() {
     "MUSA_VISIBLE_DEVICES=${MUSA_VISIBLE_DEVICES}" \
     "MAX_MEMORY_UTILIZATION=${MAX_MEMORY_UTILIZATION}" \
     "MAX_SEQS_PER_BATCH=${MAX_SEQS_PER_BATCH}" \
+    "MAX_TOKENS_PER_BATCH=${MAX_TOKENS_PER_BATCH}" \
     "MAX_CONCURRENT_REQUESTS=${MAX_CONCURRENT_REQUESTS}" \
     "LOG_DIR=${mode_log_dir}" \
-    bash run_xllm_musa.sh --background \
-      --dp-size "$DP_SIZE" \
-      --ep-size "$EP_SIZE" \
-      --cp-size "$CP_SIZE" \
-      --port "$port" \
-      --max-memory-utilization "$MAX_MEMORY_UTILIZATION" \
-      --max-seqs-per-batch "$MAX_SEQS_PER_BATCH" \
-      --max-concurrent-requests "$MAX_CONCURRENT_REQUESTS" \
-      --master-node-addr "127.0.0.1:${master_port}")"
+    bash run_xllm_musa.sh "${start_args[@]}")"
   printf '%s\n' "$start_output"
   current_pid="$(awk '/==> PID:/ {print $3}' <<< "$start_output" | tail -1)"
   if [[ -z "$current_pid" ]]; then
@@ -357,6 +368,7 @@ run_mode_once() {
     --model "$MODEL_NAME"
     --suite "$ACCURACY_SUITE"
     --request-timeout "$REQUEST_TIMEOUT_SECONDS"
+    --repeat "$ACCURACY_REPEAT"
     --output "$report"
   )
   if [[ -n "$case_name" ]]; then

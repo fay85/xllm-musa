@@ -34,6 +34,31 @@ void scatter_by_slot(ScatterBySlotParams& params);
 
 void deepseek_v4_scatter_cache(DeepseekV4ScatterCacheParams& params);
 
+void deepseek_v4_pack_fp8_cache(DeepseekV4PackFp8CacheParams& params);
+
+void deepseek_v4_partial_rope(DeepseekV4PartialRopeParams& params);
+
+void deepseek_v4_fp8_act_roundtrip(
+    DeepseekV4Fp8ActRoundtripParams& params);
+
+void deepseek_v4_indexer_cache_quant_scatter(
+    DeepseekV4IndexerCacheQuantScatterParams& params);
+
+torch::Tensor deepseek_v4_indexer_cache_gather(
+    DeepseekV4IndexerCacheGatherParams& params);
+
+torch::Tensor deepseek_v4_indexer_topk(
+    DeepseekV4IndexerTopkParams& params);
+
+torch::Tensor deepseek_v4_logical_to_physical_topk(
+    DeepseekV4LogicalToPhysicalTopkParams& params);
+
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_prepare_mate_dsa_indices(
+    DeepseekV4PrepareMateDsaIndicesParams& params);
+
+torch::Tensor deepseek_v4_compress_pool(
+    DeepseekV4CompressPoolParams& params);
+
 void reshape_from_cache(ReshapeFromCacheParams& params);
 
 // Quantize and store KV cache to paged cache (INT8 quantization)
@@ -66,13 +91,30 @@ torch::Tensor deepseek_v4_dense_attention_decode(
 torch::Tensor deepseek_v4_paged_attention_decode(
     DeepseekV4PagedAttentionDecodeParams& params);
 
+torch::Tensor deepseek_v4_mate_sparse_attention_decode(
+    DeepseekV4MateSparseAttentionParams& params);
+
+torch::Tensor deepseek_v4_mate_sparse_attention_prefill(
+    DeepseekV4MateSparsePrefillParams& params);
+
+torch::Tensor deepseek_v4_mate_c4_sparse_attention_prefill(
+    DeepseekV4MateC4SparsePrefillParams& params);
+
 torch::Tensor deepseek_v4_gather_cache(DeepseekV4GatherCacheParams& params);
 
 torch::Tensor deepseek_v4_hc_pre_combine(
     DeepseekV4HcPreCombineParams& params);
 
+torch::Tensor deepseek_v4_hc_post(DeepseekV4HcPostParams& params);
+
+torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params);
+
+torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params);
+
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
     MoeFp8BlockwiseGroupedGemmParams& params);
+
+torch::Tensor fp8_blockwise_linear(Fp8BlockwiseLinearParams& params);
 
 torch::Tensor quantize(NpuQuantizeParams& params);
 

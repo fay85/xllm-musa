@@ -24,8 +24,11 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <numeric>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
 
 #include "core/common/global_flags.h"
@@ -49,6 +52,80 @@ limitations under the License.
 namespace xllm::runtime::cuda {
 
 namespace {
+
+#if defined(XLLM_TORCH_MUSA)
+bool allow_unsafe_deepseek_v4_full_graph() {
+  static const bool enabled = []() {
+    const char* value =
+        std::getenv("XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH");
+    return value != nullptr && std::string(value) != "0" &&
+           std::string(value) != "false" && std::string(value) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool profile_deepseek_v4_graph_replay() {
+  static const bool enabled = []() {
+    const char* value =
+        std::getenv("XLLM_DSV4_MUSA_PROFILE_GRAPH_REPLAY");
+    return value != nullptr && std::string(value) != "0" &&
+           std::string(value) != "false" && std::string(value) != "FALSE";
+  }();
+  return enabled;
+}
+
+uint64_t deepseek_v4_graph_profile_steps() {
+  static const uint64_t steps = []() {
+    const char* value =
+        std::getenv("XLLM_DSV4_MUSA_PROFILE_GRAPH_REPLAY_STEPS");
+    if (value == nullptr || *value == '\0') {
+      return uint64_t{8};
+    }
+    try {
+      return std::max<uint64_t>(std::stoull(value), 1);
+    } catch (const std::exception&) {
+      LOG(WARNING)
+          << "Invalid XLLM_DSV4_MUSA_PROFILE_GRAPH_REPLAY_STEPS='"
+          << value << "'; using 8";
+      return uint64_t{8};
+    }
+  }();
+  return steps;
+}
+
+cudaStreamCaptureMode deepseek_v4_graph_capture_mode() {
+  static const cudaStreamCaptureMode mode = []() {
+    const char* value =
+        std::getenv("XLLM_DSV4_MUSA_GRAPH_CAPTURE_MODE");
+    if (value == nullptr || *value == '\0' ||
+        std::string(value) == "thread_local") {
+      return cudaStreamCaptureModeThreadLocal;
+    }
+    if (std::string(value) == "global") {
+      return cudaStreamCaptureModeGlobal;
+    }
+    if (std::string(value) == "relaxed") {
+      return cudaStreamCaptureModeRelaxed;
+    }
+    LOG(WARNING) << "Unknown XLLM_DSV4_MUSA_GRAPH_CAPTURE_MODE='" << value
+                 << "'; using thread_local";
+    return cudaStreamCaptureModeThreadLocal;
+  }();
+  return mode;
+}
+#endif
+
+const char* graph_capture_mode_name(cudaStreamCaptureMode mode) {
+  switch (mode) {
+    case cudaStreamCaptureModeGlobal:
+      return "global";
+    case cudaStreamCaptureModeThreadLocal:
+      return "thread_local";
+    case cudaStreamCaptureModeRelaxed:
+      return "relaxed";
+  }
+  return "unknown";
+}
 
 struct GraphPoolMemoryUsage {
   size_t reserved_bytes = 0;
@@ -318,7 +395,8 @@ std::optional<ModelInputParams> CudaGraphPersistentParam::update(
     const torch::Tensor& positions,
     const ModelInputParams& params,
     uint32_t padded_num_tokens,
-    bool return_capture_params) {
+    bool return_capture_params,
+    bool skip_attention_plan) {
   std::optional<ModelInputParams> params_for_capture;
   if (return_capture_params) {
     CHECK_GT(padded_num_tokens, 0)
@@ -417,9 +495,18 @@ std::optional<ModelInputParams> CudaGraphPersistentParam::update(
         << "copy_ new_cache_slots: src shape="
         << params.attention.device.new_cache_slots.sizes()
         << ", dst slice shape=[" << actual_num_tokens << "]";
-    persistent_new_cache_slots_
-        .slice(/*dim=*/0, /*start=*/0, /*end=*/actual_num_tokens)
-        .copy_(params.attention.device.new_cache_slots, /*non_blocking=*/true);
+    auto persistent_slot_slice = persistent_new_cache_slots_.slice(
+        /*dim=*/0, /*start=*/0, /*end=*/actual_num_tokens);
+    if (params.attention.device.new_cache_slots.defined() &&
+        params.attention.device.new_cache_slots.numel() > 0) {
+      persistent_slot_slice.copy_(params.attention.device.new_cache_slots,
+                                  /*non_blocking=*/true);
+    } else {
+      // DeepSeek V4 owns SWA/C4/C128 slot mappings in DSA metadata and leaves
+      // the generic full-attention slot mapping empty. Keep a defined,
+      // graph-stable buffer for the shared ModelInputParams ABI.
+      persistent_slot_slice.fill_(0);
+    }
     if (padded_num_tokens > actual_num_tokens) {
       persistent_new_cache_slots_
           .slice(/*dim=*/0,
@@ -459,22 +546,39 @@ std::optional<ModelInputParams> CudaGraphPersistentParam::update(
   // Copy block table data. In rec multi-round, block_tables may already be
   // expanded to batch_size * beam_width rows while num_sequences still tracks
   // the logical request count. Use the tensor's real row count here.
+  const bool has_full_attention_block_table =
+      params.attention.device.block_tables.defined() &&
+      params.attention.device.block_tables.dim() == 2;
+  CHECK(skip_attention_plan || has_full_attention_block_table)
+      << "standard attention graph path requires a 2-D block table";
   const int64_t actual_block_table_batch =
-      is_rec_multi_round_mode() ? params.attention.device.block_tables.size(0)
-                                : actual_batch_size;
+      has_full_attention_block_table
+          ? (is_rec_multi_round_mode()
+                 ? params.attention.device.block_tables.size(0)
+                 : actual_batch_size)
+          : std::max<int64_t>(actual_batch_size, 1);
   const int64_t actual_block_table_len =
-      params.attention.device.block_tables.size(1);
+      has_full_attention_block_table
+          ? params.attention.device.block_tables.size(1)
+          : 1;
   torch::Tensor slice_persistent_block_tables =
       persistent_block_tables_
           .slice(/*dim=*/0, /*start=*/0, /*end=*/actual_block_table_batch)
           .slice(/*dim=*/1, /*start=*/0, /*end=*/actual_block_table_len);
 
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "copy_ block_tables: src shape="
-      << params.attention.device.block_tables.sizes()
-      << ", dst slice shape=" << slice_persistent_block_tables.sizes();
-  slice_persistent_block_tables.copy_(params.attention.device.block_tables,
-                                      /*non_blocking=*/true);
+  if (has_full_attention_block_table) {
+    VLOG(kGraphExecutorLogVerboseLevel)
+        << "copy_ block_tables: src shape="
+        << params.attention.device.block_tables.sizes()
+        << ", dst slice shape=" << slice_persistent_block_tables.sizes();
+    slice_persistent_block_tables.copy_(params.attention.device.block_tables,
+                                        /*non_blocking=*/true);
+  } else {
+    // DeepSeek V4 carries the real SWA/C4/C128 block tables in
+    // multi_block_tables. This 2-D placeholder only preserves the common graph
+    // ABI and a stable address for model metadata preparation.
+    slice_persistent_block_tables.fill_(0);
+  }
   if (!attn_metadata->is_prefill || args_.enable_mla()) {
     attn_metadata->block_table = slice_persistent_block_tables;
   }
@@ -487,21 +591,72 @@ std::optional<ModelInputParams> CudaGraphPersistentParam::update(
     // Initialize persistent_embedding_ if needed and not already initialized
     if (persistent_embedding_.numel() == 0) {
       const int64_t max_tokens_per_batch = options_.max_tokens_per_batch();
-      const int64_t embedding_dim = embedding.size(1);
+      auto persistent_embedding_shape = embedding.sizes().vec();
+      CHECK(!persistent_embedding_shape.empty())
+          << "Graph input embedding must have at least one dimension";
+      persistent_embedding_shape[0] = max_tokens_per_batch;
       torch::ScalarType dtype = util::parse_dtype(args_.dtype(), device_);
-      persistent_embedding_ =
-          torch::zeros({max_tokens_per_batch, embedding_dim},
-                       torch::dtype(dtype).device(device_));
+      persistent_embedding_ = torch::zeros(
+          persistent_embedding_shape, torch::dtype(dtype).device(device_));
+    }
+
+    CHECK_EQ(persistent_embedding_.dim(), embedding.dim())
+        << "Graph input embedding rank changed after persistent buffer "
+           "initialization";
+    for (int64_t dim = 1; dim < embedding.dim(); ++dim) {
+      CHECK_EQ(persistent_embedding_.size(dim), embedding.size(dim))
+          << "Graph input embedding shape changed at dimension " << dim;
     }
 
     // Copy embedding data to persistent buffer
     VLOG(kGraphExecutorLogVerboseLevel)
         << "copy_ embedding: src shape=" << embedding.sizes()
-        << ", dst slice shape=[" << embedding_tokens << ", "
-        << embedding.size(1) << "]";
+        << ", dst shape=" << persistent_embedding_.sizes();
     persistent_embedding_
         .slice(/*dim=*/0, /*start=*/0, /*end=*/embedding_tokens)
-        .copy_(embedding, /*non_blocking=*/true);
+          .copy_(embedding, /*non_blocking=*/true);
+  }
+
+  if (skip_attention_plan) {
+    auto graph_params = build_capture_params_if_needed();
+    if (!graph_params.has_value()) {
+      return std::nullopt;
+    }
+
+    // Models with custom graph metadata (DeepSeek V4 DSA) do not consume the
+    // standard FlashInfer K/V plan. Keep only the request-independent device
+    // addresses here; the model rebuilds its host-derived metadata outside the
+    // capture region and copies it into its own persistent buffers.
+    auto& capture_params = graph_params.value();
+    const int64_t graph_batch_size =
+        params.meta.batch_forward_type.is_decode()
+            ? static_cast<int64_t>(padded_num_tokens)
+            : actual_batch_size;
+    capture_params.enable_graph = true;
+    capture_params.meta.actual_num_sequences =
+        params.meta.actual_num_sequences > 0
+            ? params.meta.actual_num_sequences
+            : static_cast<int32_t>(actual_batch_size);
+    capture_params.meta.num_sequences =
+        static_cast<int32_t>(graph_batch_size);
+    capture_params.attention.device.q_seq_lens =
+        q_seq_lens(static_cast<uint32_t>(graph_batch_size + 1));
+    capture_params.attention.device.kv_seq_lens =
+        kv_seq_lens(static_cast<uint32_t>(graph_batch_size + 1));
+    capture_params.attention.device.new_cache_slots =
+        persistent_new_cache_slots(padded_num_tokens);
+    capture_params.attention.device.block_tables =
+        persistent_block_tables(static_cast<uint32_t>(graph_batch_size));
+    capture_params.attention.host.q_seq_lens.resize(
+        static_cast<size_t>(graph_batch_size), 0);
+    capture_params.attention.host.kv_seq_lens.resize(
+        static_cast<size_t>(graph_batch_size), 0);
+    if (capture_params.parallel.dp_global_token_nums.size() > 1) {
+      capture_params.parallel.dp_global_token_nums.assign(
+          capture_params.parallel.dp_global_token_nums.size(),
+          static_cast<int32_t>(padded_num_tokens));
+    }
+    return graph_params;
   }
 
   const bool is_decode_with_llmrec =
@@ -871,25 +1026,50 @@ bool CudaGraph::capture(CausalLM* model,
 
   // Update persistent parameters with input data before capture (includes
   // FlashInfer plan/update).
+  const bool needs_model_graph_metadata =
+      model->requires_graph_forward_metadata();
+  LOG(INFO) << "[MUSA_GRAPH] capture input update begin, model_metadata="
+            << needs_model_graph_metadata << ", tokens=" << actual_num_tokens;
   auto full_attention_cache =
       CudaGraphExecutorImpl::find_first_full_attention_cache(kv_cache);
-  CHECK(full_attention_cache.has_value())
-      << "CUDA graph capture requires at least one full-attention KV cache";
-  const torch::Tensor& k_cache = full_attention_cache->first;
-  const torch::Tensor& v_cache = full_attention_cache->second;
-  auto graph_params_opt =
-      persistent_param_.update(tokens,
-                               k_cache,
-                               v_cache,
-                               positions,
-                               params,
-                               padded_num_tokens_,
-                               /*return_capture_params=*/true);
+  CHECK(needs_model_graph_metadata || full_attention_cache.has_value())
+      << "CUDA graph capture requires either model-specific graph metadata "
+         "or at least one full-attention KV cache";
+  const torch::Tensor k_cache = full_attention_cache.has_value()
+                                    ? full_attention_cache->first
+                                    : torch::Tensor();
+  const torch::Tensor v_cache = full_attention_cache.has_value()
+                                    ? full_attention_cache->second
+                                    : torch::Tensor();
+  std::optional<ModelInputParams> graph_params_opt;
+  try {
+    graph_params_opt =
+        persistent_param_.update(tokens,
+                                 k_cache,
+                                 v_cache,
+                                 positions,
+                                 params,
+                                 padded_num_tokens_,
+                                 /*return_capture_params=*/true,
+                                 /*skip_attention_plan=*/
+                                 needs_model_graph_metadata);
+  } catch (const c10::Error& error) {
+    LOG(ERROR) << "[MUSA_GRAPH] capture input update failed: "
+               << error.what();
+    throw;
+  }
+  LOG(INFO) << "[MUSA_GRAPH] capture input update end, has_params="
+            << graph_params_opt.has_value();
 
   // Use the returned ModelInputParams for graph capture
   CHECK(graph_params_opt.has_value())
       << "update() should return ModelInputParams when "
          "return_capture_params=true";
+  prepare_model_graph_metadata(
+      model,
+      persistent_param_.persistent_positions(padded_num_tokens_),
+      graph_params_opt.value());
+  LOG(INFO) << "[MUSA_GRAPH] model metadata preparation end";
 
   LOG(INFO) << "CUDA graph capture begin, bucket_num_tokens: "
             << bucket_num_tokens << ", actual_num_tokens: " << actual_num_tokens
@@ -951,7 +1131,9 @@ bool CudaGraph::capture(CausalLM* model,
     LOG(INFO) << "Piecewise graph capture end, bucket_num_tokens: "
               << bucket_num_tokens
               << ", num_graphs: " << piecewise_graph_.size()
-              << ", num_runners: " << piecewise_graph_.num_runners();
+              << ", attention_runners: " << piecewise_graph_.num_runners()
+              << ", external_runners: "
+              << piecewise_graph_.num_external_runners();
   } else {
     // Normal capture mode (for decode)
 
@@ -965,17 +1147,39 @@ bool CudaGraph::capture(CausalLM* model,
     }
 #endif
 
+    cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeThreadLocal;
+#if defined(XLLM_TORCH_MUSA)
+    if (needs_model_graph_metadata) {
+      capture_mode = deepseek_v4_graph_capture_mode();
+    }
+#endif
+    LOG(INFO) << "[MUSA_GRAPH] capture_begin enter mode="
+              << graph_capture_mode_name(capture_mode);
     // Begin graph capture (capture_mode defaults to
     // cudaStreamCaptureModeGlobal)
     // graph_.capture_begin(pool);
-    graph_.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
+    graph_.capture_begin(pool, capture_mode);
+    LOG(INFO) << "[MUSA_GRAPH] capture_begin returned";
 
     // Execute forward pass - CUDA graph will capture this
-    auto forward_result = model->forward(
-        persistent_param_.persistent_tokens(padded_num_tokens_),
-        persistent_param_.persistent_positions(padded_num_tokens_),
-        kv_cache,
-        graph_params_opt.value());
+    LOG(INFO) << "[MUSA_GRAPH] model forward during capture enter";
+    ModelOutput forward_result;
+    try {
+      forward_result = model->forward(
+          persistent_param_.persistent_tokens(padded_num_tokens_),
+          persistent_param_.persistent_positions(padded_num_tokens_),
+          kv_cache,
+          graph_params_opt.value());
+    } catch (const c10::Error& error) {
+      LOG(ERROR) << "[MUSA_GRAPH] model forward capture failed: "
+                 << error.what();
+      throw;
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "[MUSA_GRAPH] model forward capture failed: "
+                 << error.what();
+      throw;
+    }
+    LOG(INFO) << "[MUSA_GRAPH] model forward during capture returned";
 
     // Store result in persistent buffer
     persistent_param_.set_hidden_states(forward_result.hidden_states);
@@ -1002,7 +1206,30 @@ bool CudaGraph::capture(CausalLM* model,
   return true;
 }
 
-ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
+void CudaGraph::prepare_model_graph_metadata(CausalLM* model,
+                                             const torch::Tensor& positions,
+                                             ModelInputParams& params) {
+  CHECK(model != nullptr) << "CUDA graph model must not be null";
+  if (!model->requires_graph_forward_metadata()) {
+    return;
+  }
+  if (!model_graph_metadata_state_) {
+    LOG(INFO) << "[MUSA_GRAPH] creating model graph metadata state";
+    model_graph_metadata_state_ = model->create_graph_forward_metadata_state();
+    CHECK(model_graph_metadata_state_)
+        << "CUDA graph metadata state must be initialized during capture";
+  }
+  LOG(INFO) << "[MUSA_GRAPH] preparing model graph metadata";
+  model->prepare_graph_forward_metadata(
+      model_graph_metadata_state_.get(), positions, params);
+  LOG(INFO) << "[MUSA_GRAPH] prepared model graph metadata, attn_defined="
+            << static_cast<bool>(params.attn_metadata);
+  CHECK(params.attn_metadata)
+      << "model graph metadata preparation did not populate attn_metadata";
+}
+
+ModelOutput CudaGraph::replay(CausalLM* model,
+                              const torch::Tensor& tokens,
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_cache,
                               const ModelInputParams& params) {
@@ -1024,12 +1251,19 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
   }
 
   // Update persistent parameters with new input data
+  const bool needs_model_graph_metadata =
+      model->requires_graph_forward_metadata();
   auto full_attention_cache =
       CudaGraphExecutorImpl::find_first_full_attention_cache(kv_cache);
-  CHECK(full_attention_cache.has_value())
-      << "CUDA graph replay requires at least one full-attention KV cache";
-  const torch::Tensor& k_cache = full_attention_cache->first;
-  const torch::Tensor& v_cache = full_attention_cache->second;
+  CHECK(needs_model_graph_metadata || full_attention_cache.has_value())
+      << "CUDA graph replay requires either model-specific graph metadata or "
+         "at least one full-attention KV cache";
+  const torch::Tensor k_cache = full_attention_cache.has_value()
+                                    ? full_attention_cache->first
+                                    : torch::Tensor();
+  const torch::Tensor v_cache = full_attention_cache.has_value()
+                                    ? full_attention_cache->second
+                                    : torch::Tensor();
 
   if (is_piecewise_) {
     // Piecewise replay mode (for prefill)
@@ -1041,13 +1275,24 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
                                  positions,
                                  params,
                                  padded_num_tokens_,
-                                 /*return_capture_params=*/true);
+                                 /*return_capture_params=*/true,
+                                 /*skip_attention_plan=*/
+                                 needs_model_graph_metadata);
     CHECK(updated_params_opt.has_value())
         << "update() should return ModelInputParams for piecewise replay";
 
+    prepare_model_graph_metadata(
+        model,
+        persistent_param_.persistent_positions(padded_num_tokens_),
+        updated_params_opt.value());
     const auto& updated_params = updated_params_opt.value();
+    if (piecewise_graph_.num_external_runners() > 0 &&
+        piecewise_graph_.num_runners() == 0) {
+      piecewise_graph_.replay();
+      return ModelOutput(get_hidden_states(actual_num_tokens));
+    }
     CHECK(piecewise_graph_.num_runners() > 0)
-        << "Piecewise graph must have attention runners";
+        << "Piecewise graph must have attention or external runners";
     CHECK(updated_params.attn_metadata)
         << "attn_metadata is required for piecewise replay";
     CHECK(updated_params.attn_metadata->plan_info)
@@ -1071,14 +1316,84 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
     piecewise_graph_.replay(replay_params);
   } else {
     // Normal replay mode (for decode)
-    persistent_param_.update(tokens,
-                             k_cache,
-                             v_cache,
-                             positions,
-                             params,
-                             padded_num_tokens_,
-                             /*return_capture_params=*/false);
+    using ProfileClock = std::chrono::steady_clock;
+    const bool profile_replay =
+#if defined(XLLM_TORCH_MUSA)
+        profile_deepseek_v4_graph_replay() &&
+        replay_count_ < deepseek_v4_graph_profile_steps();
+#else
+        false;
+#endif
+    const auto update_begin = ProfileClock::now();
+    auto updated_params_opt =
+        persistent_param_.update(tokens,
+                                 k_cache,
+                                 v_cache,
+                                 positions,
+                                 params,
+                                 padded_num_tokens_,
+                                 /*return_capture_params=*/
+                                 needs_model_graph_metadata,
+                                 /*skip_attention_plan=*/
+                                 needs_model_graph_metadata);
+    const auto update_end = ProfileClock::now();
+    if (needs_model_graph_metadata) {
+      CHECK(updated_params_opt.has_value())
+          << "CUDA graph replay requires persistent model metadata params";
+      prepare_model_graph_metadata(
+          model,
+          persistent_param_.persistent_positions(padded_num_tokens_),
+          updated_params_opt.value());
+    }
+    const auto metadata_end = ProfileClock::now();
+
+#if defined(XLLM_TORCH_MUSA)
+    cudaEvent_t replay_begin_event = nullptr;
+    cudaEvent_t replay_end_event = nullptr;
+    if (profile_replay) {
+      CHECK_EQ(cudaEventCreateWithFlags(&replay_begin_event, cudaEventDefault),
+               cudaSuccess);
+      CHECK_EQ(cudaEventCreateWithFlags(&replay_end_event, cudaEventDefault),
+               cudaSuccess);
+      auto current_stream = at::cuda::getCurrentCUDAStream(device_index_);
+      CHECK_EQ(cudaEventRecord(replay_begin_event, current_stream.stream()),
+               cudaSuccess);
+    }
+#endif
+    const auto launch_begin = ProfileClock::now();
     graph_.replay();
+    const auto launch_end = ProfileClock::now();
+
+#if defined(XLLM_TORCH_MUSA)
+    if (profile_replay) {
+      auto current_stream = at::cuda::getCurrentCUDAStream(device_index_);
+      CHECK_EQ(cudaEventRecord(replay_end_event, current_stream.stream()),
+               cudaSuccess);
+      const auto wait_begin = ProfileClock::now();
+      CHECK_EQ(cudaEventSynchronize(replay_end_event), cudaSuccess);
+      const auto wait_end = ProfileClock::now();
+      float replay_device_ms = 0.0f;
+      CHECK_EQ(cudaEventElapsedTime(
+                   &replay_device_ms, replay_begin_event, replay_end_event),
+               cudaSuccess);
+      CHECK_EQ(cudaEventDestroy(replay_begin_event), cudaSuccess);
+      CHECK_EQ(cudaEventDestroy(replay_end_event), cudaSuccess);
+
+      const auto elapsed_ms = [](const auto& begin, const auto& end) {
+        return std::chrono::duration<double, std::milli>(end - begin).count();
+      };
+      LOG(INFO) << "[DSV4_GRAPH_PROFILE] device=" << device_index_
+                << " replay=" << replay_count_
+                << " bucket_tokens=" << padded_num_tokens_
+                << " update_host_ms=" << elapsed_ms(update_begin, update_end)
+                << " metadata_host_ms=" << elapsed_ms(update_end, metadata_end)
+                << " launch_host_ms=" << elapsed_ms(launch_begin, launch_end)
+                << " wait_host_ms=" << elapsed_ms(wait_begin, wait_end)
+                << " replay_wall_ms=" << elapsed_ms(metadata_end, wait_end)
+                << " replay_device_ms=" << replay_device_ms;
+    }
+#endif
+    ++replay_count_;
   }
 
   // Return the actual num_tokens portion of ModelOutput
@@ -1359,6 +1674,17 @@ void CudaGraphExecutorImpl::reset_vmm_allocator_offset(
   (void)physical_pool_id;
 }
 
+CudaGraphExecutorImpl::GraphMemoryUsageStats
+CudaGraphExecutorImpl::get_graph_memory_usage_stats() {
+  return {};
+}
+
+size_t CudaGraphExecutorImpl::get_graph_memory_usage_bytes() {
+  return 0;
+}
+
+void CudaGraphExecutorImpl::log_graph_memory_after_capture() {}
+
 #endif  // !XLLM_TORCH_MUSA
 
 // Get graph memory pool id for capture. When VMM is enabled, uses per-shape
@@ -1424,12 +1750,64 @@ ModelOutput CudaGraphExecutorImpl::attach_aux_hidden_states_if_needed(
   return ModelOutput(hidden_states);
 }
 
+ModelInputParams CudaGraphExecutorImpl::maybe_precompute_embedding_for_graph(
+    const torch::Tensor& tokens,
+    const ModelInputParams& params) const {
+#if defined(XLLM_TORCH_MUSA)
+  if (!params.meta.batch_forward_type.is_decode() ||
+      params.embedding.input_embedding.defined()) {
+    return params;
+  }
+  auto embed_layer = model_->get_word_embedding();
+  if (embed_layer.is_empty()) {
+    return params;
+  }
+
+  // torch_musa's embedding/IndexSelect cannot currently be captured by a
+  // MUSAGraph. Compute it on the caller stream, then let persistent_param_
+  // refresh the fixed-address input buffer used by capture and replay.
+  ModelInputParams graph_params = params;
+  auto input_embedding = embed_layer(tokens);
+  if (util::is_deepseek_v4_model_type(args_.model_type()) &&
+      input_embedding.dim() == 2) {
+    // torch_musa's repeat is also not graph-capturable. DeepSeek-V4 expands
+    // token embeddings across hyper-connection branches before layer 0, so
+    // materialize that layout on the caller stream as well. Its model forward
+    // already treats a 3-D input embedding as pre-expanded.
+    input_embedding = input_embedding.unsqueeze(1).repeat(
+        {1, static_cast<int64_t>(args_.hc_mult()), 1});
+  }
+  graph_params.embedding.input_embedding = std::move(input_embedding);
+  return graph_params;
+#else
+  (void)tokens;
+  return params;
+#endif
+}
+
 ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        const torch::Tensor& positions,
                                        std::vector<KVCache>& kv_caches,
                                        const ModelInputParams& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode();
+
+#if defined(XLLM_TORCH_MUSA)
+  if (is_decode && util::is_deepseek_v4_model_type(args_.model_type()) &&
+      !allow_unsafe_deepseek_v4_full_graph()) {
+    // DeepSeek-V4 currently converts replay-varying KV lengths to host scalars
+    // inside the captured attention path. That freezes cache gather lengths,
+    // C4/C128 compression boundaries and sparse-attention launch parameters at
+    // capture time. Replaying that graph can silently corrupt sustained decode,
+    // so keep correctness by using eager until those controls are device-side.
+    LOG_FIRST_N(WARNING, 1)
+        << "DeepSeek-V4 MUSA full Graph replay is disabled because dynamic "
+           "DSA/KV lengths are not Graph-safe yet; using eager decode. Set "
+           "XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH=1 only for Graph debugging.";
+    COUNTER_INC(num_model_execution_total_eager);
+    return model_->forward(tokens, positions, kv_caches, params);
+  }
+#endif
 
   // Get actual num_tokens from tokens shape
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
@@ -1456,7 +1834,8 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
       // Replay existing piecewise graph
       VLOG(kGraphExecutorLogVerboseLevel)
           << "CudaGraphExecutorImpl::run() in prefill piecewise replay mode";
-      auto result = it->second->replay(tokens, positions, kv_caches, params);
+      auto result =
+          it->second->replay(model_, tokens, positions, kv_caches, params);
       return attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
     }
 
@@ -1502,7 +1881,7 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
       // Run replay after capture so first request uses same execution path as
       // subsequent requests.
       auto result = prefill_graphs_[bucket_num_tokens]->replay(
-          tokens, positions, kv_caches, params);
+          model_, tokens, positions, kv_caches, params);
       return attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
     }
 
@@ -1537,21 +1916,32 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
       return model_->forward(tokens, positions, kv_caches, params);
     }
 
+    const ModelInputParams graph_params =
+        maybe_precompute_embedding_for_graph(tokens, params);
+
     // Check if captured graph exists for this bucket num_tokens
     auto it = graphs_.find(bucket_num_tokens);
     if (it != graphs_.end()) {
       // Replay the existing graph
       VLOG(kGraphExecutorLogVerboseLevel)
           << "CudaGraphExecutorImpl::run() in decode replay mode";
-      auto result = it->second->replay(tokens, positions, kv_caches, params);
+      auto result = it->second->replay(
+          model_, tokens, positions, kv_caches, graph_params);
       return attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
     }
 
     // Graph doesn't exist for this bucket num_tokens, try to create it lazily
+    const bool use_deepseek_v4_piecewise_decode =
+#if defined(XLLM_TORCH_MUSA)
+        util::is_deepseek_v4_model_type(args_.model_type());
+#else
+        false;
+#endif
     auto graph =
         std::make_unique<CudaGraph>(*persistent_param_,
                                     device_.index(),
-                                    get_capture_stream(device_.index()));
+                                    get_capture_stream(device_.index()),
+                                    use_deepseek_v4_piecewise_decode);
     VLOG(kGraphExecutorLogVerboseLevel)
         << "CudaGraphExecutorImpl::run() in decode capture mode";
 
@@ -1569,7 +1959,7 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                           options_,
                                           tokens,
                                           positions,
-                                          params,
+                                          graph_params,
                                           kv_caches,
                                           bucket_num_tokens,
                                           mem_pool,
@@ -1588,7 +1978,7 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
       // Run replay after capture so first request uses same execution path as
       // subsequent requests.
       auto result = graphs_[bucket_num_tokens]->replay(
-          tokens, positions, kv_caches, params);
+          model_, tokens, positions, kv_caches, graph_params);
       return attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
     }
 
@@ -1631,6 +2021,18 @@ uint32_t CudaGraphExecutorImpl::get_bucket_num_tokens(uint32_t num_tokens,
   }
 }
 
+// Referenced by ExecutorImplFactory so the static graph executor library is
+// pulled into the final binary. Without a real symbol reference, the linker
+// can discard this object file and its REGISTER_EXECUTOR initializer.
+void ensure_cuda_graph_executor_linked() {}
+
+#if defined(XLLM_TORCH_MUSA)
+// The torch_musa compatibility build still compiles this implementation from
+// the CUDA graph source, but the runtime backend name is "musa". Register the
+// name requested by Master instead of the CUDA backend name.
+REGISTER_EXECUTOR("musa", CudaGraphExecutorImpl);
+#else
 REGISTER_EXECUTOR("cuda", CudaGraphExecutorImpl);
+#endif
 
 }  // namespace xllm::runtime::cuda

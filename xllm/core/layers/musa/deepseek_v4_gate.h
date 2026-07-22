@@ -41,6 +41,7 @@ class DeepseekV4GateImpl : public torch::nn::Module {
       const std::optional<torch::Tensor>& input_ids = std::nullopt);
 
   void load_state_dict(const StateDict& state_dict);
+  void prepare_graph_workspace(int64_t max_tokens);
 
   bool is_hash_layer() const { return hash_layer_; }
 
@@ -65,6 +66,11 @@ class DeepseekV4GateImpl : public torch::nn::Module {
   bool hash_layer_ = false;
 
   torch::Tensor weight_;
+  torch::Tensor weight_bf16_;
+  torch::Tensor graph_logits_buf_;
+  torch::Tensor graph_topk_weights_buf_;
+  torch::Tensor graph_topk_ids_buf_;
+  torch::Tensor graph_topk_score_buf_;
   torch::Tensor tid2eid_;
   torch::Tensor bias_;
 };

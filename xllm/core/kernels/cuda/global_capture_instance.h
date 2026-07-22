@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 #include <ATen/cuda/CUDAGraph.h>
 
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -49,6 +50,7 @@ class GlobalCaptureInstance {
   // Register attention runner to current_piecewise_graph_
   void register_attention_runner(
       ::xllm::kernel::cuda::AttentionRunner&& runner);
+  void register_external_runner(std::function<void()>&& runner);
 
   // Check if currently capturing
   bool is_capturing() const {

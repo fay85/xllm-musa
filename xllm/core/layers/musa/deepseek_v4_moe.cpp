@@ -20,9 +20,12 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cmath>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "framework/parallel_state/parallel_state.h"
@@ -53,6 +56,98 @@ bool dsv4_musa_trace_enabled() {
            std::string(env) != "false" && std::string(env) != "FALSE";
   }();
   return enabled;
+}
+
+constexpr size_t kMoePrefillProfileBoundaryCount = 4;
+
+struct MoePrefillProfileState {
+  MoePrefillProfileState() {
+    for (auto& event : events) {
+      const musaError_t status = musaEventCreateWithFlags(&event, musaEventDefault);
+      CHECK_EQ(status, musaSuccess)
+          << "Failed to create DeepSeek-V4 MoE prefill profile event: "
+          << musaGetErrorString(status);
+    }
+  }
+
+  std::array<musaEvent_t, kMoePrefillProfileBoundaryCount> events{};
+};
+
+bool dsv4_musa_moe_prefill_profile_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_PROFILE_MOE_PREFILL");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+MoePrefillProfileState* begin_moe_prefill_profile(
+    const void* module,
+    const torch::Tensor& hidden_states) {
+  if (!dsv4_musa_moe_prefill_profile_enabled() ||
+      !hidden_states.defined() || hidden_states.device().is_cpu() ||
+      hidden_states.size(0) <= 1) {
+    return nullptr;
+  }
+  thread_local auto* states = new std::unordered_map<
+      const void*, std::unique_ptr<MoePrefillProfileState>>();
+  auto& state = (*states)[module];
+  if (!state) {
+    state = std::make_unique<MoePrefillProfileState>();
+  }
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(hidden_states.device().index());
+  const musaError_t status = musaEventRecord(state->events[0], stream);
+  CHECK_EQ(status, musaSuccess)
+      << "Failed to start DeepSeek-V4 MoE prefill profile: "
+      << musaGetErrorString(status);
+  return state.get();
+}
+
+void record_moe_prefill_profile_boundary(MoePrefillProfileState* state,
+                                         size_t boundary,
+                                         int32_t device_id) {
+  if (state == nullptr) {
+    return;
+  }
+  CHECK_LT(boundary, kMoePrefillProfileBoundaryCount);
+  const auto stream = c10::musa::getCurrentMUSAStream(device_id);
+  const musaError_t status = musaEventRecord(state->events[boundary], stream);
+  CHECK_EQ(status, musaSuccess)
+      << "Failed to record DeepSeek-V4 MoE prefill profile boundary: "
+      << musaGetErrorString(status);
+}
+
+void finish_moe_prefill_profile(MoePrefillProfileState* state,
+                                const void* module,
+                                int32_t device_id,
+                                int64_t tokens,
+                                bool grouped) {
+  if (state == nullptr) {
+    return;
+  }
+  record_moe_prefill_profile_boundary(state, 3, device_id);
+  const musaError_t sync_status = musaEventSynchronize(state->events[3]);
+  CHECK_EQ(sync_status, musaSuccess)
+      << "Failed to synchronize DeepSeek-V4 MoE prefill profile: "
+      << musaGetErrorString(sync_status);
+  const auto elapsed_ms = [state](size_t begin, size_t end) {
+    float value = 0.0f;
+    const musaError_t status =
+        musaEventElapsedTime(&value, state->events[begin], state->events[end]);
+    CHECK_EQ(status, musaSuccess)
+        << "Failed to read DeepSeek-V4 MoE prefill profile event: "
+        << musaGetErrorString(status);
+    return value;
+  };
+  LOG(INFO) << "[DSV4_MOE_PREFILL_PROFILE] module=" << module
+            << " device=" << device_id << " tokens=" << tokens
+            << " grouped=" << grouped
+            << " routed_ms=" << elapsed_ms(0, 1)
+            << " allreduce_ms=" << elapsed_ms(1, 2)
+            << " shared_ms=" << elapsed_ms(2, 3)
+            << " total_ms=" << elapsed_ms(0, 3);
 }
 
 bool dsv4_musa_fused_route_enabled() {
@@ -620,8 +715,10 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
 
   auto input = hidden_states;
   auto input_2d = input.reshape({-1, input.size(-1)});
-  auto weights_2d = topk_weights.reshape({-1, topk_}).to(input_2d.dtype());
-  auto ids_2d = topk_ids.reshape({-1, topk_}).to(torch::kLong);
+  auto weights_2d = topk_weights.reshape({-1, topk_});
+  auto ids_2d = topk_ids.reshape({-1, topk_});
+  auto* moe_prefill_profile = begin_moe_prefill_profile(this, input_2d);
+  const int32_t profile_device_id = input_2d.device().index();
   if (dsv4_musa_trace_enabled()) {
     LOG(INFO) << "[DSV4_MUSA_TRACE] moe_forward_begin tokens="
               << input_2d.size(0) << " hidden=" << input_2d.size(1)
@@ -634,15 +731,8 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   CHECK_EQ(ids_2d.size(0), input_2d.size(0))
       << "DeepseekV4MoE topk_ids token count mismatch.";
 
-  auto local_ids = ids_2d.to(torch::kInt32).contiguous();
-  auto valid_mask =
-      local_ids.ge(start_expert_id_)
-          .logical_and(local_ids.lt(start_expert_id_ + num_experts_per_rank_));
-  local_ids = torch::where(valid_mask,
-                           local_ids - start_expert_id_,
-                           torch::full_like(local_ids, -1));
-
   torch::Tensor output;
+  bool used_grouped_fp4 = false;
   if (fp4_experts_loaded() && dsv4_musa_grouped_fp4_gemm_enabled()) {
     const int64_t max_grouped_tokens =
         dsv4_musa_grouped_fp4_gemm_max_tokens();
@@ -657,9 +747,17 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
           dsv4_musa_grouped_fp4_gemm_external_backend_enabled();
       kernel::MoeFp4GroupedGemmParams grouped_params;
       grouped_params.input = input_2d.contiguous();
-      grouped_params.topk_weights = weights_2d.to(torch::kFloat32).contiguous();
-      grouped_params.global_expert_ids = ids_2d.to(torch::kInt32).contiguous();
-      grouped_params.local_expert_ids = local_ids;
+      grouped_params.topk_weights =
+          weights_2d.scalar_type() == torch::kFloat32
+              ? weights_2d.contiguous()
+              : weights_2d.to(torch::kFloat32).contiguous();
+      grouped_params.global_expert_ids =
+          ids_2d.scalar_type() == torch::kInt32
+              ? ids_2d.contiguous()
+              : ids_2d.to(torch::kInt32).contiguous();
+      // The grouped kernel localizes global ids in one pass. This replaces the
+      // ge/lt/logical_and/where chain formerly launched for every decode layer.
+      grouped_params.local_expert_ids = torch::Tensor();
       grouped_params.w13_packed = use_flashinfer_preformatted
                                        ? w13_flashinfer_packed_
                                        : w13_packed_;
@@ -683,7 +781,33 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       grouped_params.flashinfer_tune_max_num_tokens = 8192;
       grouped_params.flashinfer_weights_preformatted =
           use_flashinfer_preformatted;
+      if (input_params.enable_graph) {
+        CHECK(fp4_local_expert_ids_workspace_.defined());
+        CHECK_EQ(fp4_local_expert_ids_workspace_.size(0), input_2d.size(0));
+        grouped_params.localized_expert_ids_workspace =
+            fp4_local_expert_ids_workspace_;
+      }
+      const auto activation_shape =
+          std::vector<int64_t>{input_2d.size(0) * topk_,
+                               local_intermediate_size_};
+      if (!fp4_activation_workspace_.defined() ||
+          fp4_activation_workspace_.sizes() != activation_shape ||
+          fp4_activation_workspace_.device() != input_2d.device()) {
+        fp4_activation_workspace_ = torch::empty(
+            activation_shape, input_2d.options().dtype(torch::kFloat32));
+      }
+      const auto output_shape =
+          std::vector<int64_t>{input_2d.size(0), input_2d.size(1)};
+      if (!fp4_output_workspace_.defined() ||
+          fp4_output_workspace_.sizes() != output_shape ||
+          fp4_output_workspace_.device() != input_2d.device() ||
+          fp4_output_workspace_.scalar_type() != input_2d.scalar_type()) {
+        fp4_output_workspace_ = torch::empty(output_shape, input_2d.options());
+      }
+      grouped_params.activation_workspace = fp4_activation_workspace_;
+      grouped_params.output = fp4_output_workspace_;
       output = kernel::moe_fp4_grouped_gemm(grouped_params);
+      used_grouped_fp4 = output.defined();
       if (dsv4_musa_trace_enabled()) {
         LOG(INFO) << "[DSV4_MUSA_TRACE] moe_grouped_fp4_gemm_end";
       }
@@ -691,6 +815,20 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_grouped_fp4_gemm_skip tokens="
                 << input_2d.size(0) << " max_tokens=" << max_grouped_tokens;
     }
+  }
+
+  torch::Tensor ids_long;
+  torch::Tensor local_ids;
+  if (!output.defined()) {
+    ids_long = ids_2d.to(torch::kLong);
+    local_ids = ids_long.to(torch::kInt32).contiguous();
+    auto valid_mask =
+        local_ids.ge(start_expert_id_)
+            .logical_and(
+                local_ids.lt(start_expert_id_ + num_experts_per_rank_));
+    local_ids = torch::where(valid_mask,
+                             local_ids - start_expert_id_,
+                             torch::full_like(local_ids, -1));
   }
 
   if (!output.defined() && dsv4_musa_fused_route_enabled()) {
@@ -747,7 +885,7 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
 
   if (!output.defined()) {
     output = torch::zeros_like(input_2d);
-    auto ids_cpu = ids_2d.to(torch::kCPU).contiguous();
+    auto ids_cpu = ids_long.to(torch::kCPU).contiguous();
     std::vector<std::vector<int64_t>> token_indices(num_experts_per_rank_);
     std::vector<std::vector<int64_t>> topk_indices(num_experts_per_rank_);
     for (int64_t token = 0; token < ids_cpu.size(0); ++token) {
@@ -793,6 +931,9 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
     }
   }
 
+  record_moe_prefill_profile_boundary(
+      moe_prefill_profile, 1, profile_device_id);
+
   if (ep_pg_ != nullptr && ep_pg_->world_size() > 1) {
     if (dsv4_musa_trace_enabled()) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_ep_allreduce_begin";
@@ -804,6 +945,8 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_ep_allreduce_end";
     }
   }
+  record_moe_prefill_profile_boundary(
+      moe_prefill_profile, 2, profile_device_id);
 
   if (shared_experts_) {
     if (dsv4_musa_trace_enabled()) {
@@ -814,16 +957,51 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       auto gate = torch::sigmoid(shared_expert_gate_->forward(input));
       shared_output = shared_output * gate;
     }
-    output = output + shared_output.reshape_as(output);
+    output.add_(shared_output.reshape_as(output));
     if (dsv4_musa_trace_enabled()) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_shared_end";
     }
   }
 
+  finish_moe_prefill_profile(moe_prefill_profile,
+                             this,
+                             profile_device_id,
+                             input_2d.size(0),
+                             used_grouped_fp4);
+
   if (dsv4_musa_trace_enabled()) {
     LOG(INFO) << "[DSV4_MUSA_TRACE] moe_forward_end";
   }
   return output.reshape(hidden_states.sizes());
+}
+
+void DeepseekV4MoEImpl::prepare_graph_workspace(int64_t max_tokens) {
+  CHECK_GT(max_tokens, 0);
+  const std::vector<int64_t> activation_shape = {
+      max_tokens * topk_, local_intermediate_size_};
+  if (!fp4_activation_workspace_.defined() ||
+      fp4_activation_workspace_.sizes().vec() != activation_shape ||
+      fp4_activation_workspace_.device() != options_.device()) {
+    fp4_activation_workspace_ =
+        torch::empty(activation_shape, options_.dtype(torch::kFloat32));
+  }
+
+  const std::vector<int64_t> output_shape = {max_tokens, hidden_size_};
+  if (!fp4_output_workspace_.defined() ||
+      fp4_output_workspace_.sizes().vec() != output_shape ||
+      fp4_output_workspace_.device() != options_.device() ||
+      fp4_output_workspace_.scalar_type() !=
+          options_.dtype().toScalarType()) {
+    fp4_output_workspace_ = torch::empty(output_shape, options_);
+  }
+
+  const std::vector<int64_t> local_ids_shape = {max_tokens, topk_};
+  if (!fp4_local_expert_ids_workspace_.defined() ||
+      fp4_local_expert_ids_workspace_.sizes().vec() != local_ids_shape ||
+      fp4_local_expert_ids_workspace_.device() != options_.device()) {
+    fp4_local_expert_ids_workspace_ =
+        torch::empty(local_ids_shape, options_.dtype(torch::kInt32));
+  }
 }
 
 void DeepseekV4MoEImpl::load_experts(const StateDict& state_dict) {

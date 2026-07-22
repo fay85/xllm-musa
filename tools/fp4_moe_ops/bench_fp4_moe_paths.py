@@ -25,6 +25,7 @@ DISABLE_PATH_ENVS = {
     "XLLM_FP4_MOE_OPS_MATE_8BIT": "0",
     "XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT": "0",
     "XLLM_FP4_MOE_OPS_MATE_16BIT": "0",
+    "XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV": "0",
 }
 
 
@@ -68,6 +69,13 @@ def set_path(name: str, max_tokens: int) -> None:
         os.environ[key] = value
 
     if name == "fallback":
+        return
+    if name == "sglang-gemv":
+        os.environ["XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV"] = "1"
+        os.environ["XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_MAX_TOKENS"] = str(
+            max_tokens
+        )
+        os.environ["XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND"] = "internal"
         return
     if name == "mate16":
         os.environ["XLLM_FP4_MOE_OPS_MATE_16BIT"] = "1"
@@ -298,14 +306,85 @@ def call_op(func, case: Case, tensors: tuple[torch.Tensor, ...], swiglu_limit: f
     return out
 
 
-def bench_path(func, case: Case, tensors: tuple[torch.Tensor, ...], path: str, swiglu_limit: float, iters: int, max_tokens: int) -> tuple[torch.Tensor, float]:
+def set_varying_local_route(
+    case: Case, tensors: tuple[torch.Tensor, ...], iteration: int
+) -> None:
+    global_ids = tensors[5]
+    local_ids = tensors[6]
+    assignment_indices = tensors[8]
+    expert_counts = tensors[9]
+    expert_offsets = tensors[10]
+    problem_sizes1 = tensors[12]
+    problem_sizes2 = tensors[13]
+    current_ids = local_ids.cpu().tolist()
+    host_ids: list[list[int]] = []
+    next_local_assignment = 0
+    for token in range(case.tokens):
+        row = []
+        for k in range(case.topk):
+            if current_ids[token][k] < 0:
+                row.append(-1)
+                continue
+            row.append(
+                (iteration * case.topk + next_local_assignment) % case.experts
+            )
+            next_local_assignment += 1
+        host_ids.append(row)
+
+    flat = [expert for row in host_ids for expert in row]
+    counts = [0 for _ in range(case.experts)]
+    grouped = []
+    for expert in range(case.experts):
+        for assignment, expert_id in enumerate(flat):
+            if expert_id == expert:
+                grouped.append(assignment)
+                counts[expert] += 1
+    grouped.extend([-1] * (case.tokens * case.topk - len(grouped)))
+    offsets = [0]
+    for count in counts:
+        offsets.append(offsets[-1] + count)
+
+    ids = torch.tensor(host_ids, dtype=torch.int32, device=local_ids.device)
+    local_ids.copy_(ids)
+    global_ids.copy_(ids)
+    assignment_indices.copy_(
+        torch.tensor(grouped, dtype=torch.int32, device=assignment_indices.device)
+    )
+    expert_counts.copy_(
+        torch.tensor(counts, dtype=torch.int32, device=expert_counts.device)
+    )
+    expert_offsets.copy_(
+        torch.tensor(offsets, dtype=torch.int32, device=expert_offsets.device)
+    )
+    problem_sizes1[:, 0].copy_(expert_counts)
+    problem_sizes2[:, 0].copy_(expert_counts)
+    torch.musa.synchronize()
+
+
+def bench_path(
+    func,
+    case: Case,
+    tensors: tuple[torch.Tensor, ...],
+    path: str,
+    swiglu_limit: float,
+    iters: int,
+    max_tokens: int,
+    vary_local_routes: bool,
+) -> tuple[torch.Tensor, float]:
     set_path(path, max_tokens)
+    if vary_local_routes:
+        set_varying_local_route(case, tensors, 0)
     call_op(func, case, tensors, swiglu_limit)
+    torch.musa.synchronize()
     times = []
     out = None
-    for _ in range(iters):
+    for iteration in range(1, iters + 1):
+        if vary_local_routes:
+            set_varying_local_route(case, tensors, iteration)
+        torch.musa.synchronize()
         start = time.perf_counter()
         out = call_op(func, case, tensors, swiglu_limit)
+        torch.musa.synchronize()
         times.append((time.perf_counter() - start) * 1000.0)
     assert out is not None
     return out, statistics.median(times)
@@ -359,9 +438,14 @@ def main() -> int:
         help="Exact per-local-expert assignment counts; overrides route-mode.",
     )
     parser.add_argument(
+        "--vary-local-routes",
+        action="store_true",
+        help="Rotate local expert IDs every iteration to exercise cache eviction.",
+    )
+    parser.add_argument(
         "--paths",
         nargs="+",
-        choices=("default", "mate16", "mate8", "mate8-scalar"),
+        choices=("default", "mate16", "mate8", "mate8-scalar", "sglang-gemv"),
         default=("mate16", "mate8"),
         help="Non-reference paths to compare against fallback.",
     )
@@ -400,14 +484,28 @@ def main() -> int:
         tensors = base + routing
 
         ref, ref_ms = bench_path(
-            func, case, tensors, "fallback", args.swiglu_limit, args.iters, args.path_max_tokens
+            func,
+            case,
+            tensors,
+            "fallback",
+            args.swiglu_limit,
+            args.iters,
+            args.path_max_tokens,
+            args.vary_local_routes,
         )
         print(f"fallback time_ms={ref_ms:.3f}")
 
         for path in args.paths:
             try:
                 out, path_ms = bench_path(
-                    func, case, tensors, path, args.swiglu_limit, args.iters, args.path_max_tokens
+                    func,
+                    case,
+                    tensors,
+                    path,
+                    args.swiglu_limit,
+                    args.iters,
+                    args.path_max_tokens,
+                    args.vary_local_routes,
                 )
                 result = compare(path, ref, out, ref_ms, path_ms, args.rtol, args.atol)
                 print(

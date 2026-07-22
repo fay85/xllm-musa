@@ -50,6 +50,14 @@ std::optional<torch::Tensor> KVCacheImpl::get_v_cache_scale() const {
 
 torch::Tensor KVCacheImpl::get_index_cache() const { return torch::Tensor(); }
 
+torch::Tensor KVCacheImpl::get_mate_key_cache() const {
+  return torch::Tensor();
+}
+
+torch::Tensor KVCacheImpl::get_mate_extra_k_cache() const {
+  return torch::Tensor();
+}
+
 torch::Tensor KVCacheImpl::get_conv_cache() const { return torch::Tensor(); }
 
 torch::Tensor KVCacheImpl::get_ssm_cache() const { return torch::Tensor(); }

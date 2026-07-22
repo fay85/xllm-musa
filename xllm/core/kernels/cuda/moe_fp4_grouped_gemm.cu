@@ -75,6 +75,56 @@ int64_t env_int64(const char* name, int64_t default_value) {
   return end == env ? default_value : value;
 }
 
+int32_t grouped_fp4_decode_threads() {
+  const int64_t value =
+      env_int64("XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS", 128);
+  if (value == 64 || value == 128 || value == 256) {
+    return static_cast<int32_t>(value);
+  }
+  static std::once_flag once;
+  std::call_once(once, [value]() {
+    LOG(WARNING) << "Unsupported FP4 decode block size " << value
+                 << "; expected 64, 128, or 256. Using 128.";
+  });
+  return 128;
+}
+
+bool grouped_fp4_pair_dequant_enabled() {
+  return env_flag_enabled("XLLM_DSV4_MUSA_GROUPED_FP4_PAIR_DEQUANT", true);
+}
+
+bool grouped_fp4_warp_rows_enabled() {
+  return env_flag_enabled("XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS", false);
+}
+
+bool grouped_fp4_scale_group_enabled() {
+  return env_flag_enabled("XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP", false);
+}
+
+bool grouped_fp4_t1_route_loop_enabled() {
+  return env_flag_enabled(
+      "XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP", true);
+}
+
+int32_t grouped_fp4_t1_route_loop_blocks() {
+  const int64_t value =
+      env_int64("XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP_BLOCKS", 2048);
+  return static_cast<int32_t>(std::clamp<int64_t>(value, 32, 4096));
+}
+
+// SGLang's MUSA low-M path uses a block-N/block-K GEMV layout instead of
+// launching one reduction block per output row.  The original kernel decodes
+// linear INT4; xLLM uses the same packed-byte layout but FP4 E2M1 values and
+// 32-element E8M0 groups, so the layout is reused below with a native decoder.
+bool grouped_fp4_sglang_gemv_enabled() {
+  return env_flag_enabled("XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV", false);
+}
+
+int64_t grouped_fp4_sglang_gemv_max_tokens() {
+  return std::max<int64_t>(
+      env_int64("XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_MAX_TOKENS", 4), 1);
+}
+
 bool mate8_token_eligible(int64_t num_tokens) {
   if (!env_flag_enabled("XLLM_FP4_MOE_OPS_MATE_8BIT", true)) {
     return false;
@@ -253,6 +303,23 @@ __global__ void XLLM_KERNEL_ATTR(kBlockSize)
   }
 }
 
+__global__ void XLLM_KERNEL_ATTR(kBlockSize)
+    localize_grouped_fp4_experts_kernel(
+        const int32_t* __restrict__ global_expert_ids,
+        int32_t* __restrict__ local_expert_ids,
+        int64_t num_assignments,
+        int32_t local_expert_offset,
+        int32_t local_num_experts) {
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+       idx < num_assignments;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int32_t global_expert = global_expert_ids[idx];
+    const int32_t local_expert = global_expert - local_expert_offset;
+    local_expert_ids[idx] =
+        local_expert >= 0 && local_expert < local_num_experts ? local_expert : -1;
+  }
+}
+
 struct GroupedFp4Metadata {
   torch::Tensor expert_counts;
   torch::Tensor expert_offsets;
@@ -341,6 +408,30 @@ __device__ __forceinline__ float load_fp4_weight(
       static_cast<uint8_t>(packed[row * packed_cols + packed_col]);
   const uint8_t code = (logical_col & 1) ? (byte >> 4) : (byte & 0x0f);
   return fp4_value(code) * scale[row * scale_cols + logical_col / 32];
+}
+
+__device__ __forceinline__ void load_fp4_weight_pair(
+    const int8_t* __restrict__ packed,
+    const float* __restrict__ scale,
+    int64_t row,
+    int64_t packed_col,
+    int64_t packed_cols,
+    int64_t scale_cols,
+    float& low,
+    float& high) {
+  const uint8_t byte =
+      static_cast<uint8_t>(packed[row * packed_cols + packed_col]);
+  const float row_scale = scale[row * scale_cols + packed_col / 16];
+  low = fp4_value(byte & 0x0f) * row_scale;
+  high = fp4_value(byte >> 4) * row_scale;
+}
+
+__device__ __forceinline__ float warp_sum(float value) {
+#pragma unroll
+  for (int32_t offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  }
+  return value;
 }
 
 template <typename scalar_t>
@@ -470,14 +561,16 @@ __global__ void XLLM_KERNEL_ATTR(kBlockSize)
         int64_t local_intermediate_size,
         int64_t w13_packed_cols,
         int64_t w13_scale_cols,
-        float swiglu_limit) {
+        float swiglu_limit,
+        bool pair_dequant,
+        bool scale_group_dequant) {
   const int64_t assignment = blockIdx.x;
   const int64_t intermediate_idx = blockIdx.y;
   const int64_t token = assignment / topk;
   const int32_t expert = local_expert_ids[assignment];
 
-  __shared__ float gate_partials[kBlockSize];
-  __shared__ float up_partials[kBlockSize];
+  __shared__ float gate_partials[kBlockSize / WARP_SIZE];
+  __shared__ float up_partials[kBlockSize / WARP_SIZE];
 
   float gate = 0.0f;
   float up = 0.0f;
@@ -494,37 +587,99 @@ __global__ void XLLM_KERNEL_ATTR(kBlockSize)
     const int64_t gate_row = intermediate_idx;
     const int64_t up_row = local_intermediate_size + intermediate_idx;
 
-    for (int64_t h = threadIdx.x; h < hidden_size; h += blockDim.x) {
-      const float x = convert_to_float(input_row[h]);
-      gate += x * load_fp4_weight(
-                      expert_w13, expert_scale, gate_row, h, w13_packed_cols,
-                      w13_scale_cols);
-      up += x * load_fp4_weight(expert_w13,
-                                expert_scale,
-                                up_row,
-                                h,
-                                w13_packed_cols,
-                                w13_scale_cols);
+    const bool use_scale_group =
+        pair_dequant && scale_group_dequant &&
+        blockDim.x >= w13_scale_cols &&
+        blockDim.x % w13_scale_cols == 0;
+    if (use_scale_group) {
+      const int32_t threads_per_scale = blockDim.x / w13_scale_cols;
+      const int64_t scale_col = threadIdx.x / threads_per_scale;
+      const int32_t lane_in_scale = threadIdx.x % threads_per_scale;
+      const float gate_scale =
+          expert_scale[gate_row * w13_scale_cols + scale_col];
+      const float up_scale =
+          expert_scale[up_row * w13_scale_cols + scale_col];
+      const int64_t packed_begin = scale_col * 16;
+      for (int32_t offset = lane_in_scale; offset < 16;
+           offset += threads_per_scale) {
+        const int64_t packed_col = packed_begin + offset;
+        const uint8_t gate_byte = static_cast<uint8_t>(
+            expert_w13[gate_row * w13_packed_cols + packed_col]);
+        const uint8_t up_byte = static_cast<uint8_t>(
+            expert_w13[up_row * w13_packed_cols + packed_col]);
+        const int64_t h = packed_col * 2;
+        const float x_low = convert_to_float(input_row[h]);
+        const float x_high = convert_to_float(input_row[h + 1]);
+        gate += x_low * fp4_value(gate_byte & 0x0f) * gate_scale +
+                x_high * fp4_value(gate_byte >> 4) * gate_scale;
+        up += x_low * fp4_value(up_byte & 0x0f) * up_scale +
+              x_high * fp4_value(up_byte >> 4) * up_scale;
+      }
+    } else if (pair_dequant) {
+      for (int64_t packed_col = threadIdx.x; packed_col < w13_packed_cols;
+           packed_col += blockDim.x) {
+        float gate_low;
+        float gate_high;
+        float up_low;
+        float up_high;
+        load_fp4_weight_pair(expert_w13,
+                             expert_scale,
+                             gate_row,
+                             packed_col,
+                             w13_packed_cols,
+                             w13_scale_cols,
+                             gate_low,
+                             gate_high);
+        load_fp4_weight_pair(expert_w13,
+                             expert_scale,
+                             up_row,
+                             packed_col,
+                             w13_packed_cols,
+                             w13_scale_cols,
+                             up_low,
+                             up_high);
+        const int64_t h = packed_col * 2;
+        const float x_low = convert_to_float(input_row[h]);
+        const float x_high = convert_to_float(input_row[h + 1]);
+        gate += x_low * gate_low + x_high * gate_high;
+        up += x_low * up_low + x_high * up_high;
+      }
+    } else {
+      for (int64_t h = threadIdx.x; h < hidden_size; h += blockDim.x) {
+        const float x = convert_to_float(input_row[h]);
+        gate += x * load_fp4_weight(
+                        expert_w13, expert_scale, gate_row, h, w13_packed_cols,
+                        w13_scale_cols);
+        up += x * load_fp4_weight(expert_w13,
+                                  expert_scale,
+                                  up_row,
+                                  h,
+                                  w13_packed_cols,
+                                  w13_scale_cols);
+      }
     }
   }
 
-  gate_partials[threadIdx.x] = gate;
-  up_partials[threadIdx.x] = up;
+  gate = warp_sum(gate);
+  up = warp_sum(up);
+  const int32_t lane = threadIdx.x % WARP_SIZE;
+  const int32_t warp = threadIdx.x / WARP_SIZE;
+  const int32_t num_warps = blockDim.x / WARP_SIZE;
+  if (lane == 0) {
+    gate_partials[warp] = gate;
+    up_partials[warp] = up;
+  }
   __syncthreads();
 
-  for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-    if (threadIdx.x < stride) {
-      gate_partials[threadIdx.x] += gate_partials[threadIdx.x + stride];
-      up_partials[threadIdx.x] += up_partials[threadIdx.x + stride];
-    }
-    __syncthreads();
+  if (warp == 0) {
+    gate = lane < num_warps ? gate_partials[lane] : 0.0f;
+    up = lane < num_warps ? up_partials[lane] : 0.0f;
+    gate = warp_sum(gate);
+    up = warp_sum(up);
   }
-
   if (threadIdx.x == 0) {
     float value = 0.0f;
     if (expert >= 0) {
-      gate = gate_partials[0];
-      up = up_partials[0];
       if (swiglu_limit > 0.0f) {
         gate = fminf(gate, swiglu_limit);
         up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
@@ -548,13 +703,390 @@ __global__ void XLLM_KERNEL_ATTR(kBlockSize)
         int64_t hidden_size,
         int64_t local_intermediate_size,
         int64_t w2_packed_cols,
-        int64_t w2_scale_cols) {
+        int64_t w2_scale_cols,
+        bool pair_dequant,
+        bool scale_group_dequant) {
   const int64_t token = blockIdx.x;
-  const int64_t hidden_idx = blockIdx.y;
 
-  __shared__ float partials[kBlockSize];
+  __shared__ float partials[kBlockSize / WARP_SIZE];
+  bool has_local_route = false;
+  for (int64_t k = 0; k < topk; ++k) {
+    has_local_route =
+        has_local_route || local_expert_ids[token * topk + k] >= 0;
+  }
+  if (!has_local_route) {
+    for (int64_t hidden_idx =
+             static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+         hidden_idx < hidden_size;
+         hidden_idx += static_cast<int64_t>(gridDim.y) * blockDim.x) {
+      output[token * hidden_size + hidden_idx] = static_cast<scalar_t>(0.0f);
+    }
+    return;
+  }
+
+  for (int64_t hidden_idx = blockIdx.y; hidden_idx < hidden_size;
+       hidden_idx += gridDim.y) {
+    float acc = 0.0f;
+    for (int64_t k = 0; k < topk; ++k) {
+      const int64_t assignment = token * topk + k;
+      const int32_t expert = local_expert_ids[assignment];
+      if (expert < 0) {
+        continue;
+      }
+
+      const int64_t expert_w2_offset =
+          static_cast<int64_t>(expert) * hidden_size * w2_packed_cols;
+      const int64_t expert_scale_offset =
+          static_cast<int64_t>(expert) * hidden_size * w2_scale_cols;
+      const int8_t* expert_w2 = w2_packed + expert_w2_offset;
+      const float* expert_scale = w2_scale + expert_scale_offset;
+      const float* activated_row =
+          activated + assignment * local_intermediate_size;
+      const float route_weight = topk_weights[assignment];
+
+      const bool use_scale_group =
+          pair_dequant && scale_group_dequant &&
+          blockDim.x >= w2_scale_cols && blockDim.x % w2_scale_cols == 0;
+      if (use_scale_group) {
+        const int32_t threads_per_scale = blockDim.x / w2_scale_cols;
+        const int64_t scale_col = threadIdx.x / threads_per_scale;
+        const int32_t lane_in_scale = threadIdx.x % threads_per_scale;
+        const float row_scale =
+            expert_scale[hidden_idx * w2_scale_cols + scale_col];
+        const int64_t packed_begin = scale_col * 16;
+        for (int32_t offset = lane_in_scale; offset < 16;
+             offset += threads_per_scale) {
+          const int64_t packed_col = packed_begin + offset;
+          const uint8_t byte = static_cast<uint8_t>(
+              expert_w2[hidden_idx * w2_packed_cols + packed_col]);
+          const int64_t i = packed_col * 2;
+          acc += route_weight * row_scale *
+                 (activated_row[i] * fp4_value(byte & 0x0f) +
+                  activated_row[i + 1] * fp4_value(byte >> 4));
+        }
+      } else if (pair_dequant) {
+        for (int64_t packed_col = threadIdx.x; packed_col < w2_packed_cols;
+             packed_col += blockDim.x) {
+          float weight_low;
+          float weight_high;
+          load_fp4_weight_pair(expert_w2,
+                               expert_scale,
+                               hidden_idx,
+                               packed_col,
+                               w2_packed_cols,
+                               w2_scale_cols,
+                               weight_low,
+                               weight_high);
+          const int64_t i = packed_col * 2;
+          acc += route_weight *
+                 (activated_row[i] * weight_low +
+                  activated_row[i + 1] * weight_high);
+        }
+      } else {
+        for (int64_t i = threadIdx.x; i < local_intermediate_size;
+             i += blockDim.x) {
+          acc += route_weight * activated_row[i] *
+                 load_fp4_weight(expert_w2,
+                                 expert_scale,
+                                 hidden_idx,
+                                 i,
+                                 w2_packed_cols,
+                                 w2_scale_cols);
+        }
+      }
+    }
+
+    acc = warp_sum(acc);
+    const int32_t lane = threadIdx.x % WARP_SIZE;
+    const int32_t warp = threadIdx.x / WARP_SIZE;
+    const int32_t num_warps = blockDim.x / WARP_SIZE;
+    if (lane == 0) {
+      partials[warp] = acc;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      acc = lane < num_warps ? partials[lane] : 0.0f;
+      acc = warp_sum(acc);
+    }
+    if (threadIdx.x == 0) {
+      output[token * hidden_size + hidden_idx] =
+          static_cast<scalar_t>(acc);
+    }
+    __syncthreads();
+  }
+}
+
+// EP decode normally has only one or two local routes, while topk still
+// contains all global routes. Process all routes inside one row block so an
+// absent expert does not launch a full reduction block for every W13 row.
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kBlockSize)
+    moe_fp4_swiglu_stage_t1_route_loop_kernel(
+        const scalar_t* __restrict__ input,
+        const int32_t* __restrict__ local_expert_ids,
+        const int8_t* __restrict__ w13_packed,
+        const float* __restrict__ w13_scale,
+        float* __restrict__ activated,
+        int64_t topk,
+        int64_t hidden_size,
+        int64_t local_intermediate_size,
+        int64_t w13_packed_cols,
+        int64_t w13_scale_cols,
+        float swiglu_limit,
+        bool pair_dequant,
+        bool scale_group_dequant) {
+  __shared__ float gate_partials[kBlockSize / WARP_SIZE];
+  __shared__ float up_partials[kBlockSize / WARP_SIZE];
+  const int32_t lane = threadIdx.x % WARP_SIZE;
+  const int32_t warp = threadIdx.x / WARP_SIZE;
+  const int32_t num_warps = blockDim.x / WARP_SIZE;
+
+  bool has_local_route = false;
+  for (int64_t route = 0; route < topk; ++route) {
+    has_local_route = has_local_route || local_expert_ids[route] >= 0;
+  }
+  if (!has_local_route) {
+    return;
+  }
+
+  for (int64_t intermediate_idx = blockIdx.x;
+       intermediate_idx < local_intermediate_size;
+       intermediate_idx += gridDim.x) {
+    for (int64_t route = 0; route < topk; ++route) {
+      const int32_t expert = local_expert_ids[route];
+      if (expert < 0) {
+        continue;
+      }
+
+      const int64_t expert_w13_offset =
+          static_cast<int64_t>(expert) * 2 * local_intermediate_size *
+          w13_packed_cols;
+      const int64_t expert_scale_offset =
+          static_cast<int64_t>(expert) * 2 * local_intermediate_size *
+          w13_scale_cols;
+      const int8_t* expert_w13 = w13_packed + expert_w13_offset;
+      const float* expert_scale = w13_scale + expert_scale_offset;
+      const int64_t gate_row = intermediate_idx;
+      const int64_t up_row = local_intermediate_size + intermediate_idx;
+      float gate = 0.0f;
+      float up = 0.0f;
+
+      const bool use_scale_group =
+          pair_dequant && scale_group_dequant &&
+          blockDim.x >= w13_scale_cols &&
+          blockDim.x % w13_scale_cols == 0;
+      if (use_scale_group) {
+        const int32_t threads_per_scale = blockDim.x / w13_scale_cols;
+        const int64_t scale_col = threadIdx.x / threads_per_scale;
+        const int32_t lane_in_scale = threadIdx.x % threads_per_scale;
+        const float gate_scale =
+            expert_scale[gate_row * w13_scale_cols + scale_col];
+        const float up_scale =
+            expert_scale[up_row * w13_scale_cols + scale_col];
+        const int64_t packed_begin = scale_col * 16;
+        for (int32_t offset = lane_in_scale; offset < 16;
+             offset += threads_per_scale) {
+          const int64_t packed_col = packed_begin + offset;
+          const uint8_t gate_byte = static_cast<uint8_t>(
+              expert_w13[gate_row * w13_packed_cols + packed_col]);
+          const uint8_t up_byte = static_cast<uint8_t>(
+              expert_w13[up_row * w13_packed_cols + packed_col]);
+          const int64_t h = packed_col * 2;
+          const float x_low = convert_to_float(input[h]);
+          const float x_high = convert_to_float(input[h + 1]);
+          gate += x_low * fp4_value(gate_byte & 0x0f) * gate_scale +
+                  x_high * fp4_value(gate_byte >> 4) * gate_scale;
+          up += x_low * fp4_value(up_byte & 0x0f) * up_scale +
+                x_high * fp4_value(up_byte >> 4) * up_scale;
+        }
+      } else if (pair_dequant) {
+        for (int64_t packed_col = threadIdx.x; packed_col < w13_packed_cols;
+             packed_col += blockDim.x) {
+          float gate_low;
+          float gate_high;
+          float up_low;
+          float up_high;
+          load_fp4_weight_pair(expert_w13,
+                               expert_scale,
+                               gate_row,
+                               packed_col,
+                               w13_packed_cols,
+                               w13_scale_cols,
+                               gate_low,
+                               gate_high);
+          load_fp4_weight_pair(expert_w13,
+                               expert_scale,
+                               up_row,
+                               packed_col,
+                               w13_packed_cols,
+                               w13_scale_cols,
+                               up_low,
+                               up_high);
+          const int64_t h = packed_col * 2;
+          const float x_low = convert_to_float(input[h]);
+          const float x_high = convert_to_float(input[h + 1]);
+          gate += x_low * gate_low + x_high * gate_high;
+          up += x_low * up_low + x_high * up_high;
+        }
+      } else {
+        for (int64_t h = threadIdx.x; h < hidden_size; h += blockDim.x) {
+          const float x = convert_to_float(input[h]);
+          gate += x * load_fp4_weight(expert_w13,
+                                      expert_scale,
+                                      gate_row,
+                                      h,
+                                      w13_packed_cols,
+                                      w13_scale_cols);
+          up += x * load_fp4_weight(expert_w13,
+                                    expert_scale,
+                                    up_row,
+                                    h,
+                                    w13_packed_cols,
+                                    w13_scale_cols);
+        }
+      }
+
+      gate = warp_sum(gate);
+      up = warp_sum(up);
+      if (lane == 0) {
+        gate_partials[warp] = gate;
+        up_partials[warp] = up;
+      }
+      __syncthreads();
+      if (warp == 0) {
+        gate = lane < num_warps ? gate_partials[lane] : 0.0f;
+        up = lane < num_warps ? up_partials[lane] : 0.0f;
+        gate = warp_sum(gate);
+        up = warp_sum(up);
+      }
+      if (threadIdx.x == 0) {
+        if (swiglu_limit > 0.0f) {
+          gate = fminf(gate, swiglu_limit);
+          up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+        }
+        activated[route * local_intermediate_size + intermediate_idx] =
+            (gate / (1.0f + expf(-gate))) * up;
+      }
+      __syncthreads();
+    }
+  }
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kBlockSize)
+    moe_fp4_swiglu_stage_warp_rows_kernel(
+        const scalar_t* __restrict__ input,
+        const int32_t* __restrict__ local_expert_ids,
+        const int8_t* __restrict__ w13_packed,
+        const float* __restrict__ w13_scale,
+        float* __restrict__ activated,
+        int64_t topk,
+        int64_t hidden_size,
+        int64_t local_intermediate_size,
+        int64_t w13_packed_cols,
+        int64_t w13_scale_cols,
+        float swiglu_limit) {
+  const int32_t lane = threadIdx.x % WARP_SIZE;
+  const int32_t warp = threadIdx.x / WARP_SIZE;
+  const int32_t warps_per_block = blockDim.x / WARP_SIZE;
+  const int64_t assignment = blockIdx.x;
+  const int64_t intermediate_idx =
+      static_cast<int64_t>(blockIdx.y) * warps_per_block + warp;
+  if (intermediate_idx >= local_intermediate_size) {
+    return;
+  }
+
+  const int32_t expert = local_expert_ids[assignment];
+  if (expert < 0) {
+    if (lane == 0) {
+      activated[assignment * local_intermediate_size + intermediate_idx] =
+          0.0f;
+    }
+    return;
+  }
+
+  const int64_t token = assignment / topk;
+  const scalar_t* input_row = input + token * hidden_size;
+  const int64_t expert_w13_offset =
+      static_cast<int64_t>(expert) * 2 * local_intermediate_size *
+      w13_packed_cols;
+  const int64_t expert_scale_offset =
+      static_cast<int64_t>(expert) * 2 * local_intermediate_size *
+      w13_scale_cols;
+  const int8_t* expert_w13 = w13_packed + expert_w13_offset;
+  const float* expert_scale = w13_scale + expert_scale_offset;
+  const int64_t gate_row = intermediate_idx;
+  const int64_t up_row = local_intermediate_size + intermediate_idx;
+
+  float gate = 0.0f;
+  float up = 0.0f;
+  for (int64_t packed_col = lane; packed_col < w13_packed_cols;
+       packed_col += WARP_SIZE) {
+    float gate_low;
+    float gate_high;
+    float up_low;
+    float up_high;
+    load_fp4_weight_pair(expert_w13,
+                         expert_scale,
+                         gate_row,
+                         packed_col,
+                         w13_packed_cols,
+                         w13_scale_cols,
+                         gate_low,
+                         gate_high);
+    load_fp4_weight_pair(expert_w13,
+                         expert_scale,
+                         up_row,
+                         packed_col,
+                         w13_packed_cols,
+                         w13_scale_cols,
+                         up_low,
+                         up_high);
+    const int64_t h = packed_col * 2;
+    const float x_low = convert_to_float(input_row[h]);
+    const float x_high = convert_to_float(input_row[h + 1]);
+    gate += x_low * gate_low + x_high * gate_high;
+    up += x_low * up_low + x_high * up_high;
+  }
+  gate = warp_sum(gate);
+  up = warp_sum(up);
+
+  if (lane == 0) {
+    if (swiglu_limit > 0.0f) {
+      gate = fminf(gate, swiglu_limit);
+      up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+    }
+    activated[assignment * local_intermediate_size + intermediate_idx] =
+        (gate / (1.0f + expf(-gate))) * up;
+  }
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kBlockSize)
+    moe_fp4_output_stage_warp_rows_kernel(
+        const float* __restrict__ activated,
+        const float* __restrict__ topk_weights,
+        const int32_t* __restrict__ local_expert_ids,
+        const int8_t* __restrict__ w2_packed,
+        const float* __restrict__ w2_scale,
+        scalar_t* __restrict__ output,
+        int64_t topk,
+        int64_t hidden_size,
+        int64_t local_intermediate_size,
+        int64_t w2_packed_cols,
+        int64_t w2_scale_cols) {
+  const int32_t lane = threadIdx.x % WARP_SIZE;
+  const int32_t warp = threadIdx.x / WARP_SIZE;
+  const int32_t warps_per_block = blockDim.x / WARP_SIZE;
+  const int64_t token = blockIdx.x;
+  const int64_t hidden_idx =
+      static_cast<int64_t>(blockIdx.y) * warps_per_block + warp;
+  if (hidden_idx >= hidden_size) {
+    return;
+  }
+
   float acc = 0.0f;
-
   for (int64_t k = 0; k < topk; ++k) {
     const int64_t assignment = token * topk + k;
     const int32_t expert = local_expert_ids[assignment];
@@ -572,32 +1104,306 @@ __global__ void XLLM_KERNEL_ATTR(kBlockSize)
         activated + assignment * local_intermediate_size;
     const float route_weight = topk_weights[assignment];
 
-    for (int64_t i = threadIdx.x; i < local_intermediate_size;
-         i += blockDim.x) {
-      acc += route_weight * activated_row[i] *
-             load_fp4_weight(expert_w2,
-                             expert_scale,
-                             hidden_idx,
-                             i,
-                             w2_packed_cols,
-                             w2_scale_cols);
+    for (int64_t packed_col = lane; packed_col < w2_packed_cols;
+         packed_col += WARP_SIZE) {
+      float weight_low;
+      float weight_high;
+      load_fp4_weight_pair(expert_w2,
+                           expert_scale,
+                           hidden_idx,
+                           packed_col,
+                           w2_packed_cols,
+                           w2_scale_cols,
+                           weight_low,
+                           weight_high);
+      const int64_t i = packed_col * 2;
+      acc += route_weight *
+             (activated_row[i] * weight_low +
+              activated_row[i + 1] * weight_high);
     }
   }
+  acc = warp_sum(acc);
+  if (lane == 0) {
+    output[token * hidden_size + hidden_idx] = static_cast<scalar_t>(acc);
+  }
+}
 
+// Adapted from the SGLang MUSA moe_gemv_swiglu block organization.  Each
+// block covers a small tile of output rows and partitions K across the
+// block's threads.  Unlike the source kernel, this decoder is FP4 E2M1 with
+// one FP32 scale for every 32 logical values.
+template <typename scalar_t, int BLOCK_N, int BLOCK_K>
+__global__ void XLLM_KERNEL_ATTR(BLOCK_N * BLOCK_K)
+    moe_fp4_sglang_w13_gemv_kernel(
+        const scalar_t* __restrict__ input,
+        const int32_t* __restrict__ local_expert_ids,
+        const int8_t* __restrict__ w13_packed,
+        const float* __restrict__ w13_scale,
+        float* __restrict__ activated,
+        int64_t num_tokens,
+        int64_t topk,
+        int64_t num_experts,
+        int64_t hidden_size,
+        int64_t local_intermediate_size,
+        int64_t w13_packed_cols,
+        int64_t w13_scale_cols,
+        float swiglu_limit) {
+  __shared__ float gate_partials[BLOCK_N * BLOCK_K];
+  __shared__ float up_partials[BLOCK_N * BLOCK_K];
+  const int32_t thread_n = threadIdx.x / BLOCK_K;
+  const int32_t thread_k = threadIdx.x % BLOCK_K;
+  const int64_t assignment =
+      static_cast<int64_t>(blockIdx.y) +
+      static_cast<int64_t>(blockIdx.z) * topk;
+  const int64_t token = assignment / topk;
+  const int32_t expert = local_expert_ids[assignment];
+  const int64_t output_n = static_cast<int64_t>(blockIdx.x) * BLOCK_N +
+                           thread_n;
+  const bool valid = expert >= 0 && expert < num_experts &&
+                     output_n < 2 * local_intermediate_size &&
+                     token < num_tokens;
+  float gate = 0.0f;
+  float up = 0.0f;
+  if (valid) {
+    const scalar_t* input_row = input + token * hidden_size;
+    const int64_t expert_offset =
+        static_cast<int64_t>(expert) * 2 * local_intermediate_size *
+        w13_packed_cols;
+    const int64_t scale_offset =
+        static_cast<int64_t>(expert) * 2 * local_intermediate_size *
+        w13_scale_cols;
+    const int8_t* expert_w13 = w13_packed + expert_offset;
+    const float* expert_scale = w13_scale + scale_offset;
+    const int64_t intermediate = output_n % local_intermediate_size;
+    const int64_t gate_row = intermediate;
+    const int64_t up_row = local_intermediate_size + intermediate;
+    for (int64_t packed_col = thread_k * 8;
+         packed_col < w13_packed_cols;
+         packed_col += static_cast<int64_t>(BLOCK_K) * 8) {
+      const int64_t logical_col = packed_col * 2;
+      const uint64_t gate_word = *reinterpret_cast<const uint64_t*>(
+          expert_w13 + gate_row * w13_packed_cols + packed_col);
+      const uint64_t up_word = *reinterpret_cast<const uint64_t*>(
+          expert_w13 + up_row * w13_packed_cols + packed_col);
+#pragma unroll
+      for (int32_t byte_idx = 0; byte_idx < 8; ++byte_idx) {
+        const uint8_t gate_byte = static_cast<uint8_t>(
+            (gate_word >> (byte_idx * 8)) & 0xffu);
+        const uint8_t up_byte = static_cast<uint8_t>(
+            (up_word >> (byte_idx * 8)) & 0xffu);
+        const int64_t col = logical_col + byte_idx * 2;
+        const float gate_scale =
+            expert_scale[gate_row * w13_scale_cols + col / 32];
+        const float up_scale =
+            expert_scale[up_row * w13_scale_cols + col / 32];
+        gate += convert_to_float(input_row[col]) *
+                    fp4_value(gate_byte & 0x0f) * gate_scale +
+                convert_to_float(input_row[col + 1]) *
+                    fp4_value(gate_byte >> 4) * gate_scale;
+        up += convert_to_float(input_row[col]) *
+                  fp4_value(up_byte & 0x0f) * up_scale +
+              convert_to_float(input_row[col + 1]) *
+                  fp4_value(up_byte >> 4) * up_scale;
+      }
+    }
+  }
+  gate_partials[threadIdx.x] = gate;
+  up_partials[threadIdx.x] = up;
+  __syncthreads();
+  if (thread_k == 0 && valid) {
+    gate = 0.0f;
+    for (int32_t k = 0; k < BLOCK_K; ++k) {
+      gate += gate_partials[thread_n * BLOCK_K + k];
+    }
+    up = 0.0f;
+    for (int32_t k = 0; k < BLOCK_K; ++k) {
+      up += up_partials[thread_n * BLOCK_K + k];
+    }
+    if (swiglu_limit > 0.0f) {
+      gate = fminf(gate, swiglu_limit);
+      up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+    }
+    activated[assignment * local_intermediate_size +
+              (output_n % local_intermediate_size)] =
+        (gate / (1.0f + expf(-gate))) * up;
+  }
+}
+
+template <typename scalar_t, int BLOCK_N, int BLOCK_K>
+__global__ void XLLM_KERNEL_ATTR(BLOCK_N * BLOCK_K)
+    moe_fp4_sglang_w2_gemv_kernel(
+        const float* __restrict__ activated,
+        const float* __restrict__ topk_weights,
+        const int32_t* __restrict__ local_expert_ids,
+        const int8_t* __restrict__ w2_packed,
+        const float* __restrict__ w2_scale,
+        scalar_t* __restrict__ output,
+        int64_t num_tokens,
+        int64_t topk,
+        int64_t num_experts,
+        int64_t hidden_size,
+        int64_t local_intermediate_size,
+        int64_t w2_packed_cols,
+        int64_t w2_scale_cols) {
+  __shared__ float partials[BLOCK_N * BLOCK_K];
+  const int32_t thread_n = threadIdx.x / BLOCK_K;
+  const int32_t thread_k = threadIdx.x % BLOCK_K;
+  const int64_t token = blockIdx.y;
+  const int64_t output_n = static_cast<int64_t>(blockIdx.x) * BLOCK_N +
+                           thread_n;
+  float acc = 0.0f;
+  if (output_n < hidden_size && token < num_tokens) {
+    for (int64_t route = 0; route < topk; ++route) {
+      const int64_t assignment = token * topk + route;
+      const int32_t expert = local_expert_ids[assignment];
+      if (expert < 0 || expert >= num_experts) {
+        continue;
+      }
+      const int64_t expert_offset =
+          static_cast<int64_t>(expert) * hidden_size * w2_packed_cols;
+      const int64_t scale_offset =
+          static_cast<int64_t>(expert) * hidden_size * w2_scale_cols;
+      const int8_t* expert_w2 = w2_packed + expert_offset;
+      const float* expert_scale = w2_scale + scale_offset;
+      const float* activated_row = activated + assignment * local_intermediate_size;
+      for (int64_t packed_col = thread_k * 8;
+           packed_col < w2_packed_cols;
+           packed_col += static_cast<int64_t>(BLOCK_K) * 8) {
+        const int64_t logical_col = packed_col * 2;
+        const uint64_t word = *reinterpret_cast<const uint64_t*>(
+            expert_w2 + output_n * w2_packed_cols + packed_col);
+#pragma unroll
+        for (int32_t byte_idx = 0; byte_idx < 8; ++byte_idx) {
+          const uint8_t packed_byte = static_cast<uint8_t>(
+              (word >> (byte_idx * 8)) & 0xffu);
+          const int64_t col = logical_col + byte_idx * 2;
+          const float scale =
+              expert_scale[output_n * w2_scale_cols + col / 32];
+          acc += topk_weights[assignment] * scale *
+                 (activated_row[col] * fp4_value(packed_byte & 0x0f) +
+                  activated_row[col + 1] * fp4_value(packed_byte >> 4));
+        }
+      }
+    }
+  }
   partials[threadIdx.x] = acc;
   __syncthreads();
-
-  for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-    if (threadIdx.x < stride) {
-      partials[threadIdx.x] += partials[threadIdx.x + stride];
+  if (thread_k == 0 && output_n < hidden_size && token < num_tokens) {
+    acc = 0.0f;
+    for (int32_t k = 0; k < BLOCK_K; ++k) {
+      acc += partials[thread_n * BLOCK_K + k];
     }
-    __syncthreads();
+    output[token * hidden_size + output_n] = static_cast<scalar_t>(acc);
   }
+}
 
-  if (threadIdx.x == 0) {
-    output[token * hidden_size + hidden_idx] =
-        static_cast<scalar_t>(partials[0]);
+template <typename scalar_t, int32_t BLOCK_N, int32_t BLOCK_K>
+bool launch_fp4_sglang_style_gemv_config(
+    const torch::Tensor& input,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& local_expert_ids,
+    const torch::Tensor& w13_packed,
+    const torch::Tensor& w13_scale,
+    const torch::Tensor& w2_packed,
+    const torch::Tensor& w2_scale,
+    double swiglu_limit,
+    torch::Tensor& activated,
+    torch::Tensor& output) {
+  const int64_t tokens = input.size(0);
+  const int64_t topk = topk_weights.size(1);
+  const int64_t num_experts = w13_packed.size(0);
+  const int64_t hidden = input.size(1);
+  const int64_t intermediate = w13_packed.size(1) / 2;
+  if (tokens <= 0 || tokens > grouped_fp4_sglang_gemv_max_tokens() ||
+      topk <= 0 || topk > 8 || hidden % (BLOCK_K * 16) != 0 ||
+      intermediate % BLOCK_N != 0 || hidden % BLOCK_N != 0 ||
+      w13_packed.size(2) * 2 != hidden ||
+      w2_packed.size(2) * 2 != intermediate ||
+      w13_scale.size(2) * 32 != hidden ||
+      w2_scale.size(2) * 32 != intermediate) {
+    return false;
   }
+  const auto stream = current_grouped_fp4_stream();
+  const dim3 w13_grid(
+      static_cast<unsigned int>((2 * intermediate + BLOCK_N - 1) / BLOCK_N),
+      static_cast<unsigned int>(topk),
+      static_cast<unsigned int>(tokens));
+  moe_fp4_sglang_w13_gemv_kernel<scalar_t, BLOCK_N, BLOCK_K>
+      <<<w13_grid, BLOCK_N * BLOCK_K, 0, stream>>>(
+          input.data_ptr<scalar_t>(),
+          local_expert_ids.data_ptr<int32_t>(),
+          w13_packed.data_ptr<int8_t>(),
+          w13_scale.data_ptr<float>(),
+          activated.data_ptr<float>(),
+          tokens,
+          topk,
+          num_experts,
+          hidden,
+          intermediate,
+          w13_packed.size(2),
+          w13_scale.size(2),
+          static_cast<float>(swiglu_limit));
+  const dim3 w2_grid(
+      static_cast<unsigned int>((hidden + BLOCK_N - 1) / BLOCK_N),
+      static_cast<unsigned int>(tokens));
+  moe_fp4_sglang_w2_gemv_kernel<scalar_t, BLOCK_N, BLOCK_K>
+      <<<w2_grid, BLOCK_N * BLOCK_K, 0, stream>>>(
+          activated.data_ptr<float>(),
+          topk_weights.data_ptr<float>(),
+          local_expert_ids.data_ptr<int32_t>(),
+          w2_packed.data_ptr<int8_t>(),
+          w2_scale.data_ptr<float>(),
+          output.data_ptr<scalar_t>(),
+          tokens,
+          topk,
+          num_experts,
+          hidden,
+          intermediate,
+          w2_packed.size(2),
+          w2_scale.size(2));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
+
+template <typename scalar_t>
+bool launch_fp4_sglang_style_gemv(
+    const torch::Tensor& input,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& local_expert_ids,
+    const torch::Tensor& w13_packed,
+    const torch::Tensor& w13_scale,
+    const torch::Tensor& w2_packed,
+    const torch::Tensor& w2_scale,
+    double swiglu_limit,
+    torch::Tensor& activated,
+    torch::Tensor& output) {
+  const int64_t block_n =
+      env_int64("XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_BLOCK_N", 4);
+#define XLLM_LAUNCH_SGLANG_GEMV(BLOCK_N, BLOCK_K)                       \
+  return launch_fp4_sglang_style_gemv_config<scalar_t, BLOCK_N, BLOCK_K>( \
+      input,                                                            \
+      topk_weights,                                                     \
+      local_expert_ids,                                                 \
+      w13_packed,                                                       \
+      w13_scale,                                                        \
+      w2_packed,                                                        \
+      w2_scale,                                                         \
+      swiglu_limit,                                                     \
+      activated,                                                        \
+      output)
+  switch (block_n) {
+    case 4:
+      XLLM_LAUNCH_SGLANG_GEMV(4, 32);
+    case 8:
+      XLLM_LAUNCH_SGLANG_GEMV(8, 16);
+    case 16:
+      XLLM_LAUNCH_SGLANG_GEMV(16, 8);
+    case 32:
+      XLLM_LAUNCH_SGLANG_GEMV(32, 4);
+    default:
+      return false;
+  }
+#undef XLLM_LAUNCH_SGLANG_GEMV
 }
 
 void check_same_device(const torch::Tensor& ref,
@@ -813,27 +1619,46 @@ torch::Tensor try_mate_mutlass_fp4_moe(
                                                hidden_size,
                                                local_intermediate_size);
 
-    bind_tvmffi_stream_to_current_torch_stream(input_contig.device());
     auto func = func_opt.value();
-    func(to_ffi_tensor(out_contig),
-         to_ffi_tensor(input_contig),
-         to_ffi_tensor(weights_contig),
-         to_ffi_tensor(global_ids_contig),
-         to_ffi_tensor(local_ids_contig),
-         to_ffi_tensor(w13_uint8),
-         to_ffi_tensor(w13_scale_uint8),
-         to_ffi_tensor(w2_uint8),
-         to_ffi_tensor(w2_scale_uint8),
-         to_ffi_tensor(metadata.assignment_indices),
-         to_ffi_tensor(metadata.expert_counts),
-         to_ffi_tensor(metadata.expert_offsets),
-         to_ffi_tensor(metadata.blockscale_offsets),
-         to_ffi_tensor(metadata.problem_sizes1),
-         to_ffi_tensor(metadata.problem_sizes2),
-         static_cast<double>(swiglu_limit),
-         static_cast<int64_t>(num_total_experts),
-         static_cast<int64_t>(local_expert_offset),
-         static_cast<int64_t>(local_num_experts));
+    auto invoke = [&]() {
+      func(to_ffi_tensor(out_contig),
+           to_ffi_tensor(input_contig),
+           to_ffi_tensor(weights_contig),
+           to_ffi_tensor(global_ids_contig),
+           to_ffi_tensor(local_ids_contig),
+           to_ffi_tensor(w13_uint8),
+           to_ffi_tensor(w13_scale_uint8),
+           to_ffi_tensor(w2_uint8),
+           to_ffi_tensor(w2_scale_uint8),
+           to_ffi_tensor(metadata.assignment_indices),
+           to_ffi_tensor(metadata.expert_counts),
+           to_ffi_tensor(metadata.expert_offsets),
+           to_ffi_tensor(metadata.blockscale_offsets),
+           to_ffi_tensor(metadata.problem_sizes1),
+           to_ffi_tensor(metadata.problem_sizes2),
+           static_cast<double>(swiglu_limit),
+           static_cast<int64_t>(num_total_experts),
+           static_cast<int64_t>(local_expert_offset),
+           static_cast<int64_t>(local_num_experts));
+    };
+
+#if defined(XLLM_TORCH_MUSA)
+    // A device/stream synchronize here can deadlock EP ranks around an
+    // outstanding MCCL collective. Use events to order torch metadata before
+    // the Mate stream and its output before subsequent torch work.
+    bind_musa_tvmffi_stream(input_contig.device());
+    wait_musa_ffi_stream_for_current(input_contig.device());
+    try {
+      invoke();
+    } catch (...) {
+      sync_musa_ffi_stream(input_contig.device());
+      throw;
+    }
+    wait_current_musa_stream_for_ffi(input_contig.device());
+#else
+    bind_tvmffi_stream_to_current_torch_stream(input_contig.device());
+    invoke();
+#endif
 
     if (!output.is_contiguous()) {
       output.copy_(out_contig);
@@ -872,12 +1697,14 @@ torch::Tensor moe_fp4_grouped_gemm(
     int64_t flashinfer_routing_method_type,
     int64_t flashinfer_tune_max_num_tokens,
     bool flashinfer_weights_preformatted,
+    const std::optional<torch::Tensor>& localized_expert_ids_workspace,
+    const std::optional<torch::Tensor>& activation_workspace,
     const std::optional<torch::Tensor>& output) {
   CHECK(input.defined()) << "moe_fp4_grouped_gemm expects input tensor.";
   CHECK(topk_weights.defined())
       << "moe_fp4_grouped_gemm expects topk_weights tensor.";
-  CHECK(local_expert_ids.defined())
-      << "moe_fp4_grouped_gemm expects local_expert_ids tensor.";
+  CHECK(local_expert_ids.defined() || global_expert_ids.defined())
+      << "moe_fp4_grouped_gemm expects local or global expert ids.";
   CHECK(w13_packed.defined()) << "moe_fp4_grouped_gemm expects w13_packed.";
   CHECK(w13_scale.defined()) << "moe_fp4_grouped_gemm expects w13_scale.";
   CHECK(w2_packed.defined()) << "moe_fp4_grouped_gemm expects w2_packed.";
@@ -886,8 +1713,10 @@ torch::Tensor moe_fp4_grouped_gemm(
   CHECK_EQ(input.dim(), 2) << "moe_fp4_grouped_gemm input must be [T, H].";
   CHECK_EQ(topk_weights.dim(), 2)
       << "moe_fp4_grouped_gemm topk_weights must be [T, topk].";
-  CHECK_EQ(local_expert_ids.dim(), 2)
-      << "moe_fp4_grouped_gemm local_expert_ids must be [T, topk].";
+  if (local_expert_ids.defined()) {
+    CHECK_EQ(local_expert_ids.dim(), 2)
+        << "moe_fp4_grouped_gemm local_expert_ids must be [T, topk].";
+  }
   CHECK_EQ(w13_packed.dim(), 3)
       << "moe_fp4_grouped_gemm w13_packed must be [E, 2I, H/2].";
   CHECK_EQ(w13_scale.dim(), 3)
@@ -898,8 +1727,10 @@ torch::Tensor moe_fp4_grouped_gemm(
       << "moe_fp4_grouped_gemm w2_scale must be [E, H, I/32].";
   CHECK_EQ(topk_weights.scalar_type(), torch::kFloat32)
       << "moe_fp4_grouped_gemm topk_weights must be fp32.";
-  CHECK_EQ(local_expert_ids.scalar_type(), torch::kInt32)
-      << "moe_fp4_grouped_gemm local_expert_ids must be int32.";
+  if (local_expert_ids.defined()) {
+    CHECK_EQ(local_expert_ids.scalar_type(), torch::kInt32)
+        << "moe_fp4_grouped_gemm local_expert_ids must be int32.";
+  }
   if (global_expert_ids.defined()) {
     CHECK_EQ(global_expert_ids.dim(), 2)
         << "moe_fp4_grouped_gemm global_expert_ids must be [T, topk].";
@@ -919,7 +1750,9 @@ torch::Tensor moe_fp4_grouped_gemm(
   if (global_expert_ids.defined()) {
     check_same_device(input, global_expert_ids, "global_expert_ids");
   }
-  check_same_device(input, local_expert_ids, "local_expert_ids");
+  if (local_expert_ids.defined()) {
+    check_same_device(input, local_expert_ids, "local_expert_ids");
+  }
   check_same_device(input, w13_packed, "w13_packed");
   check_same_device(input, w13_scale, "w13_scale");
   if (w13_scale_fp8.defined()) {
@@ -938,10 +1771,12 @@ torch::Tensor moe_fp4_grouped_gemm(
   const int64_t local_intermediate_size = w13_packed.size(1) / 2;
   CHECK_EQ(topk_weights.size(0), num_tokens)
       << "moe_fp4_grouped_gemm topk_weights token count mismatch.";
-  CHECK_EQ(local_expert_ids.size(0), num_tokens)
-      << "moe_fp4_grouped_gemm local_expert_ids token count mismatch.";
-  CHECK_EQ(local_expert_ids.size(1), topk)
-      << "moe_fp4_grouped_gemm local_expert_ids topk mismatch.";
+  if (local_expert_ids.defined()) {
+    CHECK_EQ(local_expert_ids.size(0), num_tokens)
+        << "moe_fp4_grouped_gemm local_expert_ids token count mismatch.";
+    CHECK_EQ(local_expert_ids.size(1), topk)
+        << "moe_fp4_grouped_gemm local_expert_ids topk mismatch.";
+  }
   if (global_expert_ids.defined()) {
     CHECK_EQ(global_expert_ids.size(0), num_tokens)
         << "moe_fp4_grouped_gemm global_expert_ids token count mismatch.";
@@ -1016,7 +1851,40 @@ torch::Tensor moe_fp4_grouped_gemm(
 
   auto input_contig = input.contiguous();
   auto weights_contig = topk_weights.contiguous();
-  auto ids_contig = local_expert_ids.contiguous();
+  torch::Tensor ids_contig;
+  if (local_expert_ids.defined()) {
+    ids_contig = local_expert_ids.contiguous();
+  } else {
+    CHECK(global_expert_ids.defined());
+    CHECK_GT(local_num_experts, 0);
+    if (localized_expert_ids_workspace.has_value() &&
+        localized_expert_ids_workspace.value().defined()) {
+      ids_contig = localized_expert_ids_workspace.value();
+      CHECK_EQ(ids_contig.sizes(), global_expert_ids.sizes())
+          << "moe_fp4_grouped_gemm localized expert-id workspace shape mismatch.";
+      CHECK_EQ(ids_contig.scalar_type(), torch::kInt32)
+          << "moe_fp4_grouped_gemm localized expert-id workspace must be int32.";
+      CHECK_EQ(ids_contig.device(), global_expert_ids.device())
+          << "moe_fp4_grouped_gemm localized expert-id workspace device mismatch.";
+      CHECK(ids_contig.is_contiguous())
+          << "moe_fp4_grouped_gemm localized expert-id workspace must be contiguous.";
+    } else {
+      ids_contig = torch::empty_like(global_expert_ids);
+    }
+    const int64_t assignments = global_expert_ids.numel();
+    const int64_t blocks = (assignments + kBlockSize - 1) / kBlockSize;
+    localize_grouped_fp4_experts_kernel<<<
+        static_cast<unsigned int>(blocks),
+        kBlockSize,
+        0,
+        current_grouped_fp4_stream()>>>(
+        global_expert_ids.data_ptr<int32_t>(),
+        ids_contig.data_ptr<int32_t>(),
+        assignments,
+        static_cast<int32_t>(local_expert_offset),
+        static_cast<int32_t>(local_num_experts));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
   auto w13_packed_contig = w13_packed.contiguous();
   auto w13_scale_contig = w13_scale.contiguous();
   auto w2_packed_contig = w2_packed.contiguous();
@@ -1076,11 +1944,57 @@ torch::Tensor moe_fp4_grouped_gemm(
     return torch::Tensor();
   }
 
-  auto activated = torch::empty({num_tokens * topk, local_intermediate_size},
-                                input.options().dtype(torch::kFloat32));
+  torch::Tensor activated;
+  if (activation_workspace.has_value() &&
+      activation_workspace.value().defined()) {
+    activated = activation_workspace.value();
+    CHECK_EQ(activated.device(), input.device());
+    CHECK_EQ(activated.scalar_type(), torch::kFloat32);
+    CHECK_EQ(activated.sizes(),
+             torch::IntArrayRef({num_tokens * topk, local_intermediate_size}));
+    CHECK(activated.is_contiguous());
+  } else {
+    activated = torch::empty({num_tokens * topk, local_intermediate_size},
+                             input.options().dtype(torch::kFloat32));
+  }
 
   const cudaStream_t stream = current_grouped_fp4_stream();
   const float swiglu_limit_f = static_cast<float>(swiglu_limit);
+  if (grouped_fp4_sglang_gemv_enabled()) {
+    bool launched = false;
+    DISPATCH_FLOATING_TYPES(input_contig.scalar_type(),
+                            "moe_fp4_sglang_style_gemv",
+                            [&] {
+                              launched = launch_fp4_sglang_style_gemv<scalar_t>(
+                                  input_contig,
+                                  weights_contig,
+                                  ids_contig,
+                                  w13_packed_contig,
+                                  w13_scale_contig,
+                                  w2_packed_contig,
+                                  w2_scale_contig,
+                                  swiglu_limit,
+                                  activated,
+                                  out_contig);
+                            });
+    if (launched) {
+      static std::once_flag once;
+      std::call_once(once, [&]() {
+        LOG(INFO) << "[DSV4_MUSA_FP4_SGLANG_GEMV] enabled for T="
+                  << num_tokens << " topk=" << topk;
+      });
+      if (!out.is_contiguous()) {
+        out.copy_(out_contig);
+      }
+      return out;
+    }
+  }
+  const int32_t tiled_threads = grouped_fp4_decode_threads();
+  const bool pair_dequant = grouped_fp4_pair_dequant_enabled();
+  const bool warp_rows = pair_dequant && grouped_fp4_warp_rows_enabled();
+  const bool scale_group_dequant = grouped_fp4_scale_group_enabled();
+  const bool t1_route_loop =
+      num_tokens == 1 && grouped_fp4_t1_route_loop_enabled();
 
   DISPATCH_FLOATING_TYPES(input_contig.scalar_type(),
                           "moe_fp4_grouped_gemm",
@@ -1135,13 +2049,21 @@ torch::Tensor moe_fp4_grouped_gemm(
                                       local_intermediate_size,
                                       w2_packed_contig.size(2),
                                       w2_scale_contig.size(2));
-                            } else {
-                              const dim3 swiglu_grid(num_tokens * topk,
-                                                     local_intermediate_size);
-                              const dim3 output_grid(num_tokens, hidden_size);
-                              moe_fp4_swiglu_stage_tiled_kernel<scalar_t>
+                            } else if (warp_rows) {
+                              const int32_t warps_per_block =
+                                  tiled_threads / WARP_SIZE;
+                              const dim3 swiglu_grid(
+                                  num_tokens * topk,
+                                  (local_intermediate_size +
+                                   warps_per_block - 1) /
+                                      warps_per_block);
+                              const dim3 output_grid(
+                                  num_tokens,
+                                  (hidden_size + warps_per_block - 1) /
+                                      warps_per_block);
+                              moe_fp4_swiglu_stage_warp_rows_kernel<scalar_t>
                                   <<<swiglu_grid,
-                                     kBlockSize,
+                                     tiled_threads,
                                      0,
                                      stream>>>(
                                       input_contig.data_ptr<scalar_t>(),
@@ -1155,9 +2077,9 @@ torch::Tensor moe_fp4_grouped_gemm(
                                       w13_packed_contig.size(2),
                                       w13_scale_contig.size(2),
                                       swiglu_limit_f);
-                              moe_fp4_output_stage_tiled_kernel<scalar_t>
+                              moe_fp4_output_stage_warp_rows_kernel<scalar_t>
                                   <<<output_grid,
-                                     kBlockSize,
+                                     tiled_threads,
                                      0,
                                      stream>>>(
                                       activated.data_ptr<float>(),
@@ -1171,6 +2093,90 @@ torch::Tensor moe_fp4_grouped_gemm(
                                       local_intermediate_size,
                                       w2_packed_contig.size(2),
                                       w2_scale_contig.size(2));
+                            } else if (t1_route_loop) {
+                              const int32_t route_loop_blocks =
+                                  grouped_fp4_t1_route_loop_blocks();
+                              const dim3 swiglu_grid(std::min<int64_t>(
+                                  local_intermediate_size,
+                                  route_loop_blocks));
+                              const dim3 output_grid(
+                                  num_tokens, hidden_size);
+                              moe_fp4_swiglu_stage_t1_route_loop_kernel<scalar_t>
+                                  <<<swiglu_grid,
+                                     tiled_threads,
+                                     0,
+                                     stream>>>(
+                                      input_contig.data_ptr<scalar_t>(),
+                                      ids_contig.data_ptr<int32_t>(),
+                                      w13_packed_contig.data_ptr<int8_t>(),
+                                      w13_scale_contig.data_ptr<float>(),
+                                      activated.data_ptr<float>(),
+                                      topk,
+                                      hidden_size,
+                                      local_intermediate_size,
+                                      w13_packed_contig.size(2),
+                                      w13_scale_contig.size(2),
+                                      swiglu_limit_f,
+                                      pair_dequant,
+                                      scale_group_dequant);
+                              moe_fp4_output_stage_tiled_kernel<scalar_t>
+                                  <<<output_grid,
+                                     tiled_threads,
+                                     0,
+                                     stream>>>(
+                                      activated.data_ptr<float>(),
+                                      weights_contig.data_ptr<float>(),
+                                      ids_contig.data_ptr<int32_t>(),
+                                      w2_packed_contig.data_ptr<int8_t>(),
+                                      w2_scale_contig.data_ptr<float>(),
+                                      out_contig.data_ptr<scalar_t>(),
+                                      topk,
+                                      hidden_size,
+                                      local_intermediate_size,
+                                      w2_packed_contig.size(2),
+                                      w2_scale_contig.size(2),
+                                      pair_dequant,
+                                      scale_group_dequant);
+                            } else {
+                              const dim3 swiglu_grid(num_tokens * topk,
+                                                     local_intermediate_size);
+                              const dim3 output_grid(num_tokens, hidden_size);
+                              moe_fp4_swiglu_stage_tiled_kernel<scalar_t>
+                                  <<<swiglu_grid,
+                                     tiled_threads,
+                                     0,
+                                     stream>>>(
+                                      input_contig.data_ptr<scalar_t>(),
+                                      ids_contig.data_ptr<int32_t>(),
+                                      w13_packed_contig.data_ptr<int8_t>(),
+                                      w13_scale_contig.data_ptr<float>(),
+                                      activated.data_ptr<float>(),
+                                      topk,
+                                      hidden_size,
+                                      local_intermediate_size,
+                                      w13_packed_contig.size(2),
+                                      w13_scale_contig.size(2),
+                                      swiglu_limit_f,
+                                      pair_dequant,
+                                      scale_group_dequant);
+                              moe_fp4_output_stage_tiled_kernel<scalar_t>
+                                  <<<output_grid,
+                                     tiled_threads,
+                                     0,
+                                     stream>>>(
+                                      activated.data_ptr<float>(),
+                                      weights_contig.data_ptr<float>(),
+                                      ids_contig.data_ptr<int32_t>(),
+                                      w2_packed_contig.data_ptr<int8_t>(),
+                                      w2_scale_contig.data_ptr<float>(),
+                                      out_contig.data_ptr<scalar_t>(),
+                                      topk,
+                                      hidden_size,
+                                      local_intermediate_size,
+                                      w2_packed_contig.size(2),
+                                      w2_scale_contig.size(2),
+                                      pair_dequant,
+                                      scale_group_dequant);
                             }
                           });
 

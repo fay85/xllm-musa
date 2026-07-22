@@ -72,6 +72,78 @@ bool dsv4_musa_fused_hc_pre_combine_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_fused_hc_pre_decode_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PRE_DECODE");
+    if (env == nullptr || std::string(env).empty()) {
+      // The T=1 decode path has passed unit, short-answer, 256-token, and
+      // long-context end-to-end accuracy checks. Keep an explicit opt-out for
+      // bisecting against the Torch-MUSA implementation.
+      return true;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_fused_hc_pre_norm_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM");
+    if (env == nullptr || std::string(env).empty()) {
+      return false;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+int64_t dsv4_musa_fused_hc_pre_max_tokens() {
+  static const int64_t max_tokens = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PRE_MAX_TOKENS");
+    if (env == nullptr || std::string(env).empty()) {
+      return int64_t{1};
+    }
+    char* end = nullptr;
+    const int64_t value = std::strtoll(env, &end, 10);
+    return end == env ? int64_t{1} : std::max<int64_t>(value, 0);
+  }();
+  return max_tokens;
+}
+
+bool dsv4_musa_fused_hc_post_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_POST");
+    if (env == nullptr || std::string(env).empty()) {
+      return false;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_fused_hc_prefill_rsqrt_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PREFILL_RSQRT");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_fused_hc_pre_metadata_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PRE_METADATA");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
 }  // namespace
 
 namespace {
@@ -263,6 +335,130 @@ void deepseek_v4_scatter_cache(DeepseekV4ScatterCacheParams& params) {
 #endif
 }
 
+void deepseek_v4_pack_fp8_cache(DeepseekV4PackFp8CacheParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  cuda::deepseek_v4_pack_fp8_cache(
+      params.cache, params.slot_mapping, params.value);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+void deepseek_v4_partial_rope(DeepseekV4PartialRopeParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA)
+  cuda::deepseek_v4_partial_rope(params.input,
+                                 params.cos,
+                                 params.sin,
+                                 params.rope_start_dim,
+                                 params.rope_head_dim,
+                                 params.inverse);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+void deepseek_v4_fp8_act_roundtrip(
+    DeepseekV4Fp8ActRoundtripParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA)
+  cuda::deepseek_v4_fp8_act_roundtrip(
+      params.input, params.quant_dim, params.block_size);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+void deepseek_v4_indexer_cache_quant_scatter(
+    DeepseekV4IndexerCacheQuantScatterParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  cuda::deepseek_v4_indexer_cache_quant_scatter(params.cache,
+                                                params.scale_cache,
+                                                params.slot_mapping,
+                                                params.value);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_indexer_cache_gather(
+    DeepseekV4IndexerCacheGatherParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_indexer_cache_gather(params.cache,
+                                                params.scale_cache,
+                                                params.block_table,
+                                                params.sequence_index,
+                                                params.kv_len,
+                                                params.output_dtype,
+                                                params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_indexer_topk(
+    DeepseekV4IndexerTopkParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_indexer_topk(params.query,
+                                        params.weights,
+                                        params.cache,
+                                        params.scale_cache,
+                                        params.block_table,
+                                        params.sequence_index,
+                                        params.kv_len,
+                                        params.topk,
+                                        params.query_absolute_start,
+                                        params.compress_ratio,
+                                        params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_logical_to_physical_topk(
+    DeepseekV4LogicalToPhysicalTopkParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_logical_to_physical_topk(params.logical_indices,
+                                                    params.block_table,
+                                                    params.sequence_index,
+                                                    params.block_size,
+                                                    params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_prepare_mate_dsa_indices(
+    DeepseekV4PrepareMateDsaIndicesParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_prepare_mate_dsa_indices(
+      params.logical_indices,
+      params.compressed_block_table,
+      params.swa_block_table,
+      params.sequence_index,
+      params.kv_len,
+      params.window_size,
+      params.block_size,
+      params.physical_indices,
+      params.extra_physical_indices);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_compress_pool(
+    DeepseekV4CompressPoolParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_compress_pool(params.kv,
+                                         params.score,
+                                         params.ape,
+                                         params.compress_ratio,
+                                         params.head_dim,
+                                         params.compressor_coeff,
+                                         params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 void reshape_from_cache(ReshapeFromCacheParams& params) {
 #if defined(USE_MLU)
   mlu::reshape_from_cache(params.key,
@@ -403,7 +599,7 @@ torch::Tensor matmul(MatmulParams& params) {
 #elif defined(USE_NPU)
   return npu::matmul(params.a, params.b, params.bias);
 #elif defined(USE_CUDA) || defined(USE_MUSA)
-  return cuda::matmul(params.a, params.b, params.bias);
+  return cuda::matmul(params.a, params.b, params.bias, params.output_buf);
 #elif defined(USE_ILU)
   return ilu::matmul(params.a, params.b, params.bias);
 #elif defined(USE_DCU)
@@ -470,6 +666,8 @@ torch::Tensor moe_fp4_grouped_gemm(MoeFp4GroupedGemmParams& params) {
                                     params.flashinfer_routing_method_type,
                                     params.flashinfer_tune_max_num_tokens,
                                     params.flashinfer_weights_preformatted,
+                                    params.localized_expert_ids_workspace,
+                                    params.activation_workspace,
                                     params.output);
 #else
   NOT_IMPLEMENTED();
@@ -513,6 +711,56 @@ torch::Tensor deepseek_v4_paged_attention_decode(
 #endif
 }
 
+torch::Tensor deepseek_v4_mate_sparse_attention_decode(
+    DeepseekV4MateSparseAttentionParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_mate_sparse_attention_decode(
+      params.q,
+      params.packed_cache,
+      params.physical_indices,
+      params.topk_length,
+      params.extra_packed_cache,
+      params.extra_physical_indices,
+      params.extra_topk_length,
+      params.attn_sink,
+      params.softmax_scale,
+      params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_mate_sparse_attention_prefill(
+    DeepseekV4MateSparsePrefillParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_mate_sparse_attention_prefill(
+      params.q,
+      params.kv,
+      params.compressed_kv,
+      params.attn_sink,
+      params.softmax_scale,
+      params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_mate_c4_sparse_attention_prefill(
+    DeepseekV4MateC4SparsePrefillParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_mate_c4_sparse_attention_prefill(
+      params.q,
+      params.kv,
+      params.compressed_kv,
+      params.compressed_indices,
+      params.attn_sink,
+      params.softmax_scale,
+      params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor deepseek_v4_gather_cache(DeepseekV4GatherCacheParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   return cuda::deepseek_v4_gather_cache(params.cache,
@@ -534,6 +782,38 @@ torch::Tensor deepseek_v4_hc_pre_combine(DeepseekV4HcPreCombineParams& params) {
 #endif
 }
 
+torch::Tensor deepseek_v4_hc_post(DeepseekV4HcPostParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_hc_post(
+      params.x, params.residual, params.post, params.comb, params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_hc_head(params.x,
+                                  params.hc_fn,
+                                  params.hc_base,
+                                  params.hc_scale,
+                                  params.norm_eps,
+                                  params.hc_eps,
+                                  params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_gate_gemv(
+      params.input, params.weight, params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
     MoeFp8BlockwiseGroupedGemmParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
@@ -547,6 +827,15 @@ torch::Tensor moe_fp8_blockwise_grouped_gemm(
                                               params.uri,
                                               params.scale_granularity_mnk,
                                               params.alignment_m);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor fp8_blockwise_linear(Fp8BlockwiseLinearParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::fp8_blockwise_linear(
+      params.input, params.weight, params.weight_scale, params.output_dtype);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -731,9 +1020,12 @@ std::tuple<torch::Tensor, torch::Tensor> moe_active_topk(
                            params.topk,
                            params.normalize,
                            params.e_score_correction_bias,
-                           params.scoring_func);
+                           params.scoring_func,
+                           params.topk_weights_output,
+                           params.topk_ids_output,
+                           params.topk_score_workspace);
   if (params.route_scale != 1.0) {
-    topk_weights = topk_weights * params.route_scale;
+    topk_weights.mul_(params.route_scale);
   }
   return std::make_tuple(topk_weights, topk_ids);
 #else
@@ -1293,6 +1585,21 @@ torch::Tensor hc_post(HcPostParams& params) {
 #elif defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
   const int64_t hc_mult = params.residual.size(-2);
   const int64_t dim = params.residual.size(-1);
+  if ((dsv4_musa_fused_hc_post_enabled() || params.output.has_value()) &&
+      hc_mult > 0 && hc_mult <= 16) {
+    DeepseekV4HcPostParams fused_params;
+    fused_params.x = params.x.reshape({-1, dim}).contiguous();
+    fused_params.residual =
+        params.residual.reshape({-1, hc_mult, dim}).contiguous();
+    fused_params.post = params.post.reshape({-1, hc_mult}).contiguous();
+    fused_params.comb =
+        params.comb.reshape({-1, hc_mult, hc_mult}).contiguous();
+    if (params.output.has_value()) {
+      fused_params.output =
+          params.output->reshape({-1, hc_mult, dim}).contiguous();
+    }
+    return deepseek_v4_hc_post(fused_params).reshape(params.residual.sizes());
+  }
   auto x_flat = params.x.reshape({-1, dim}).to(torch::kFloat32);
   auto residual_flat =
       params.residual.reshape({-1, hc_mult, dim}).to(torch::kFloat32);
@@ -1554,6 +1861,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre_sinkhorn(
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
     HcPreParams& params) {
+  params.output_is_normalized = false;
 #if defined(USE_NPU)
   return npu::hc_pre(params.x,
                      params.hc_fn,
@@ -1564,6 +1872,38 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
                      params.norm_eps,
                      params.hc_eps);
 #elif defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  const int64_t hc_tokens =
+      params.x.dim() >= 3 && params.x.size(-2) == params.hc_mult &&
+              params.x.numel() > 0
+          ? params.x.numel() / (params.hc_mult * params.x.size(-1))
+          : 0;
+  const int64_t fused_hc_max_tokens = dsv4_musa_fused_hc_pre_max_tokens();
+  if (dsv4_musa_fused_hc_pre_decode_enabled() && hc_tokens > 0 &&
+      (fused_hc_max_tokens <= 0 || hc_tokens <= fused_hc_max_tokens)) {
+    const bool fuse_norm = dsv4_musa_fused_hc_pre_norm_enabled() &&
+                           params.norm_weight.defined();
+    auto output = cuda::deepseek_v4_hc_pre_decode(
+        params.x,
+        params.hc_fn,
+        params.hc_scale,
+        params.hc_base,
+        params.hc_mult,
+        params.hc_sinkhorn_iters,
+        params.norm_eps,
+        params.hc_eps,
+        fuse_norm
+            ? std::optional<torch::Tensor>(params.norm_weight)
+            : std::nullopt,
+        params.output.defined()
+            ? std::optional<torch::Tensor>(params.output)
+            : std::nullopt,
+        params.post.defined() ? std::optional<torch::Tensor>(params.post)
+                              : std::nullopt,
+        params.comb.defined() ? std::optional<torch::Tensor>(params.comb)
+                              : std::nullopt);
+    params.output_is_normalized = fuse_norm;
+    return output;
+  }
   const bool trace_hc = dsv4_musa_hc_trace_enabled();
   const int64_t hc_mult = params.hc_mult;
   const int64_t dim = params.x.size(-1);
@@ -1577,69 +1917,68 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
   if (trace_hc) {
     LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_x_hc x_hc=" << x_hc.sizes();
   }
-  auto x_flat = x_hc.reshape({x_hc.size(0), hc_mult * dim}).to(torch::kFloat32);
-  if (trace_hc) {
-    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_x_flat x_flat="
-              << x_flat.sizes();
+  auto x_native = x_hc.reshape({x_hc.size(0), hc_mult * dim});
+  torch::Tensor x_flat;
+  torch::Tensor rsqrt;
+  if (params.hc_fn.scalar_type() != torch::kFloat32 &&
+      dsv4_musa_fused_hc_prefill_rsqrt_enabled()) {
+    rsqrt = cuda::deepseek_v4_hc_rsqrt(x_native, params.norm_eps);
+  } else {
+    x_flat = x_native.to(torch::kFloat32);
+    rsqrt = torch::rsqrt(
+        x_flat.pow(2).mean(/*dim=*/-1, /*keepdim=*/true) + params.norm_eps);
   }
-  auto rsqrt = torch::rsqrt(x_flat.pow(2).mean(/*dim=*/-1, /*keepdim=*/true) +
-                            params.norm_eps);
   if (trace_hc) {
-    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_rsqrt rsqrt=" << rsqrt.sizes();
+    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_rsqrt fused="
+              << (!x_flat.defined()) << " rsqrt=" << rsqrt.sizes();
   }
-  auto mixes = torch::matmul(x_flat, params.hc_fn.transpose(0, 1)) * rsqrt;
+  auto mixes_input = params.hc_fn.scalar_type() == torch::kFloat32
+                          ? x_flat
+                          : x_native.to(params.hc_fn.scalar_type());
+  auto mixes = torch::matmul(mixes_input, params.hc_fn.transpose(0, 1))
+                   .to(torch::kFloat32) *
+               rsqrt;
   if (trace_hc) {
     LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_mixes mixes=" << mixes.sizes();
   }
 
-  const int64_t first = hc_mult;
-  const int64_t second = 2 * hc_mult;
-  auto hc_scale = params.hc_scale.to(torch::kFloat32);
-  auto hc_base = params.hc_base.to(torch::kFloat32);
-  auto pre_logits = mixes.slice(/*dim=*/1, /*start=*/0, /*end=*/first);
-  auto post_logits = mixes.slice(/*dim=*/1, /*start=*/first, /*end=*/second);
-  auto comb_logits =
-      mixes.slice(/*dim=*/1, /*start=*/second).reshape({-1, hc_mult, hc_mult});
-  if (trace_hc) {
-    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_logits pre_logits="
-              << pre_logits.sizes() << " post_logits=" << post_logits.sizes()
-              << " comb_logits=" << comb_logits.sizes();
-  }
-
-  auto pre =
-      torch::sigmoid(pre_logits * hc_scale[0] +
-                     hc_base.slice(/*dim=*/0, /*start=*/0, /*end=*/first)) +
-      params.hc_eps;
-  if (trace_hc) {
-    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_pre pre=" << pre.sizes();
-  }
-  auto post =
-      2 * torch::sigmoid(post_logits * hc_scale[1] +
-                         hc_base.slice(
-                             /*dim=*/0, /*start=*/first, /*end=*/second));
-  if (trace_hc) {
-    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_post post=" << post.sizes();
-  }
-  auto comb_base =
-      hc_base.slice(/*dim=*/0, /*start=*/second).reshape({1, hc_mult, hc_mult});
-  auto comb = torch::softmax(comb_logits * hc_scale[2] + comb_base,
-                             /*dim=*/-1) +
-              params.hc_eps;
-  if (trace_hc) {
-    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_softmax comb=" << comb.sizes();
-  }
-
-  comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
-  if (trace_hc) {
-    LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_sinkhorn_col comb="
-              << comb.sizes();
-  }
-  for (int64_t i = 1; i < params.hc_sinkhorn_iters; ++i) {
-    comb = comb / (comb.sum(/*dim=*/-1, /*keepdim=*/true) + params.hc_eps);
+  torch::Tensor pre;
+  torch::Tensor post;
+  torch::Tensor comb;
+  if (dsv4_musa_fused_hc_pre_metadata_enabled()) {
+    std::tie(pre, post, comb) = cuda::deepseek_v4_hc_pre_metadata(
+        mixes.contiguous(),
+        params.hc_scale.contiguous(),
+        params.hc_base.contiguous(),
+        hc_mult,
+        params.hc_sinkhorn_iters,
+        params.hc_eps);
+  } else {
+    const int64_t first = hc_mult;
+    const int64_t second = 2 * hc_mult;
+    auto hc_scale = params.hc_scale.to(torch::kFloat32);
+    auto hc_base = params.hc_base.to(torch::kFloat32);
+    auto pre_logits = mixes.slice(/*dim=*/1, /*start=*/0, /*end=*/first);
+    auto post_logits = mixes.slice(/*dim=*/1, /*start=*/first, /*end=*/second);
+    auto comb_logits = mixes.slice(/*dim=*/1, /*start=*/second)
+                           .reshape({-1, hc_mult, hc_mult});
+    pre = torch::sigmoid(
+              pre_logits * hc_scale[0] +
+              hc_base.slice(/*dim=*/0, /*start=*/0, /*end=*/first)) +
+          params.hc_eps;
+    post = 2 * torch::sigmoid(
+                   post_logits * hc_scale[1] +
+                   hc_base.slice(
+                       /*dim=*/0, /*start=*/first, /*end=*/second));
+    auto comb_base = hc_base.slice(/*dim=*/0, /*start=*/second)
+                         .reshape({1, hc_mult, hc_mult});
+    comb = torch::softmax(comb_logits * hc_scale[2] + comb_base,
+                          /*dim=*/-1) +
+           params.hc_eps;
     comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
-    if (trace_hc) {
-      LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_sinkhorn_iter iter=" << i
-                << " comb=" << comb.sizes();
+    for (int64_t i = 1; i < params.hc_sinkhorn_iters; ++i) {
+      comb = comb / (comb.sum(/*dim=*/-1, /*keepdim=*/true) + params.hc_eps);
+      comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
     }
   }
 
@@ -1721,7 +2060,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
                                      params.group_select_mode,
                                      params.renorm,
                                      params.norm_type,
-                                     params.out_flag);
+                                     params.out_flag,
+                                     params.topk_weights_output,
+                                     params.topk_ids_output);
 #else
   NOT_IMPLEMENTED();
 #endif

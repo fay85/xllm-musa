@@ -31,6 +31,8 @@ class DeepSeekV4KVCacheImpl final : public KVCacheImpl {
 
   torch::Tensor get_k_cache() const override;
   torch::Tensor get_index_cache() const override;
+  torch::Tensor get_mate_key_cache() const override;
+  torch::Tensor get_mate_extra_k_cache() const override;
   torch::Tensor get_indexer_cache_scale() const override;
   torch::Tensor get_swa_cache() const override;
   torch::Tensor get_compress_kv_state() const override;
@@ -47,9 +49,11 @@ class DeepSeekV4KVCacheImpl final : public KVCacheImpl {
 
  private:
   torch::Tensor key_cache_;
+  torch::Tensor mate_key_cache_;
   torch::Tensor index_cache_;
   torch::Tensor indexer_cache_scale_;
   torch::Tensor swa_cache_;
+  torch::Tensor mate_extra_k_cache_;
   torch::Tensor compress_kv_state_;
   torch::Tensor compress_score_state_;
   torch::Tensor compress_index_kv_state_;

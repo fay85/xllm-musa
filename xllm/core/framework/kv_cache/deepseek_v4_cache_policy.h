@@ -23,6 +23,16 @@ limitations under the License.
 
 namespace xllm {
 
+inline constexpr int64_t kDsv4MateModel1BytesPerToken = 584;
+inline constexpr int64_t kDsv4MateModel1PageAlignment = 576;
+
+inline int64_t dsv4_mate_model1_page_stride(int64_t block_size) {
+  const int64_t page_bytes = block_size * kDsv4MateModel1BytesPerToken;
+  return ((page_bytes + kDsv4MateModel1PageAlignment - 1) /
+          kDsv4MateModel1PageAlignment) *
+         kDsv4MateModel1PageAlignment;
+}
+
 struct DeepSeekV4CachePolicy {
   torch::ScalarType index_dtype = torch::kInt8;
   int64_t index_dtype_size = 1;
@@ -35,6 +45,16 @@ inline bool use_dsv4_musa_flashmla_cache_layout() {
 #if defined(XLLM_TORCH_MUSA)
   const char* value =
       std::getenv("XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT");
+  return value != nullptr && std::string(value) != "0" &&
+         std::string(value) != "false" && std::string(value) != "FALSE";
+#else
+  return false;
+#endif
+}
+
+inline bool use_dsv4_musa_mate_fused_dsa_cache() {
+#if defined(XLLM_TORCH_MUSA)
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA");
   return value != nullptr && std::string(value) != "0" &&
          std::string(value) != "false" && std::string(value) != "FALSE";
 #else

@@ -129,9 +129,13 @@ struct KVCacheTensor {
 
 struct DeepSeekV4KVCacheTensors {
   torch::Tensor key_cache;
+  // Optional Mate MODEL1 byte layout for C4 compressed KV.
+  torch::Tensor mate_key_cache;
   torch::Tensor index_cache;
   torch::Tensor indexer_cache_scale;
   torch::Tensor swa_cache;
+  // Optional Mate MODEL1 byte layout for the SWA/extra-KV tail.
+  torch::Tensor mate_extra_k_cache;
   torch::Tensor compress_kv_state;
   torch::Tensor compress_score_state;
   torch::Tensor compress_index_kv_state;

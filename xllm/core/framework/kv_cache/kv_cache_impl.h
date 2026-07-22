@@ -40,6 +40,8 @@ class KVCacheImpl {
   virtual std::optional<torch::Tensor> get_k_cache_scale() const;
   virtual std::optional<torch::Tensor> get_v_cache_scale() const;
   virtual torch::Tensor get_index_cache() const;
+  virtual torch::Tensor get_mate_key_cache() const;
+  virtual torch::Tensor get_mate_extra_k_cache() const;
   virtual torch::Tensor get_conv_cache() const;
   virtual torch::Tensor get_ssm_cache() const;
   virtual torch::Tensor get_indexer_cache_scale() const;

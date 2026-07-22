@@ -13,6 +13,7 @@ limitations under the License.
 #include <ATen/cuda/CUDAGraph.h>
 #include <glog/logging.h>
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -24,7 +25,7 @@ namespace xllm::runtime::cuda {
 class PiecewiseGraphs {
  public:
   // Instruction type for replay sequence
-  enum class InstructionType { kGraph, kRunner };
+  enum class InstructionType { kGraph, kAttentionRunner, kExternalRunner };
 
   PiecewiseGraphs() = default;
   ~PiecewiseGraphs() = default;
@@ -35,19 +36,26 @@ class PiecewiseGraphs {
   void add_graph(std::unique_ptr<at::cuda::CUDAGraph>&& graph);
   // Add attention runner and record instruction
   void add_attention_runner(::xllm::kernel::cuda::AttentionRunner&& runner);
+  // Add a model-specific operation which must execute outside graph capture.
+  void add_external_runner(std::function<void()>&& runner);
   // Replay all graphs and runners according to recorded instruction sequence
   void replay(const ::xllm::kernel::cuda::AttentionReplayParams& runner_params);
+  // Replay graphs and model-specific external runners. This form is used by
+  // DeepSeek-V4 decode, whose dynamic DSA and MCCL work is not graph-safe.
+  void replay();
   // Get number of graphs
   size_t size() const { return graphs_.size(); }
   // Check if empty
   bool empty() const { return graphs_.empty(); }
   // Get runner count
   size_t num_runners() const;
+  size_t num_external_runners() const { return external_runners_.size(); }
 
  private:
   std::vector<std::unique_ptr<at::cuda::CUDAGraph>> graphs_;
   std::vector<std::unique_ptr<::xllm::kernel::cuda::AttentionRunner>>
       attention_runners_;
+  std::vector<std::function<void()>> external_runners_;
   // Recorded instruction sequence for replay
   std::vector<InstructionType> instructions_;
 };

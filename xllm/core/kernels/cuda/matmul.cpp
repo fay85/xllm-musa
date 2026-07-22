@@ -19,7 +19,19 @@ namespace xllm::kernel::cuda {
 
 torch::Tensor matmul(torch::Tensor a,
                      torch::Tensor b,
-                     std::optional<torch::Tensor> bias) {
+                     std::optional<torch::Tensor> bias,
+                     std::optional<torch::Tensor> output_buf) {
+  if (output_buf.has_value() && output_buf->defined() && a.dim() == 2 &&
+      b.dim() == 2) {
+    auto& output = *output_buf;
+    auto b_transposed = b.t();
+    if (bias.has_value() && bias->defined()) {
+      torch::addmm_out(output, *bias, a, b_transposed);
+    } else {
+      torch::mm_out(output, a, b_transposed);
+    }
+    return output;
+  }
   namespace F = torch::nn::functional;
   return F::linear(a, b, bias.value_or(torch::Tensor()));
 }

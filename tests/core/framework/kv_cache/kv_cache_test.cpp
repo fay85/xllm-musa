@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 #include "kv_cache_shape.h"
@@ -108,5 +110,56 @@ TEST(KVCacheTest, DeepSeekV4FourDimCachesUseDeviceLayout) {
   EXPECT_EQ(shape_vec(caches[2].get_compress_score_state()),
             (std::vector<int64_t>{kSwaCount, kBlockSize, kHeadDim}));
 }
+
+#if defined(XLLM_TORCH_MUSA)
+TEST(KVCacheTest, DeepSeekV4MateCacheOwnsCompletePaddedPages) {
+  constexpr int64_t kSwaCount = 3;
+  constexpr int64_t kC4Count = 5;
+  constexpr int64_t kBlockSize = 128;
+
+  KVCacheCapacity capacity;
+  capacity.block_size(kBlockSize)
+      .swa_count(kSwaCount)
+      .c4_count(kC4Count)
+      .c128_count(1);
+  ModelArgs model_args;
+  model_args.model_type("deepseek_v4");
+  KVCacheShape shape(capacity, model_args, /*world_size=*/1);
+
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(1)
+      .model_type("deepseek_v4")
+      .block_size(kBlockSize)
+      .head_dim(16)
+      .index_head_dim(8)
+      .window_size(512)
+      .compress_ratios({4});
+
+  const char* previous = std::getenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA");
+  const std::string previous_value = previous == nullptr ? "" : previous;
+  setenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA", "1", /*overwrite=*/1);
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, shape, options);
+  if (previous == nullptr) {
+    unsetenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA");
+  } else {
+    setenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA",
+           previous_value.c_str(),
+           /*overwrite=*/1);
+  }
+
+  ASSERT_EQ(caches.size(), 1u);
+  auto main_cache = caches[0].get_mate_key_cache();
+  auto extra_cache = caches[0].get_mate_extra_k_cache();
+  ASSERT_TRUE(main_cache.defined());
+  ASSERT_TRUE(extra_cache.defined());
+  EXPECT_NO_THROW((void)main_cache.as_strided(
+      {kC4Count, main_cache.stride(0)}, {main_cache.stride(0), 1}));
+  EXPECT_NO_THROW((void)extra_cache.as_strided(
+      {kSwaCount, extra_cache.stride(0)}, {extra_cache.stride(0), 1}));
+}
+#endif
 
 }  // namespace xllm

@@ -115,11 +115,14 @@ set(CUDA_SOURCE_FILES
   cutlass_w8a8/scaled_mm_entry.cu
   deepseek_v4_cache_ops.cu
   deepseek_v4_dense_attention_decode.cu
+  deepseek_v4_gate_gemv.cu
+  deepseek_v4_hc_pre.cu
   fp4_dequantize.cu
   moe_fp4_preformat.cu
   moe_fp4_grouped_gemm.cu
   moe_fp8_blockwise_grouped_gemm.cpp
   fp8_quant.cu
+  fp8_blockwise_linear.cu
   fp8_scaled_matmul.cpp
   fp8_scaled_quantize.cpp
   fused_qknorm_rope.cu

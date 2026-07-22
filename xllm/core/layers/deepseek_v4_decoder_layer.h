@@ -48,6 +48,7 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
+  void prepare_graph_workspace(int64_t max_tokens);
 
   torch::Tensor forward(
       torch::Tensor& x,
@@ -59,16 +60,30 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
       const std::optional<torch::Tensor>& input_ids = std::nullopt);
 
  private:
+  struct HcPreGraphWorkspace {
+    torch::Tensor output;
+    torch::Tensor post;
+    torch::Tensor comb;
+    torch::Tensor post_output;
+    int64_t capacity = 0;
+  };
+
   std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
       const torch::Tensor& x,
       const torch::Tensor& hc_fn,
       const torch::Tensor& hc_scale,
-      const torch::Tensor& hc_base);
+      const torch::Tensor& hc_base,
+      const torch::Tensor& norm_weight,
+      bool* output_is_normalized,
+      bool graph_mode,
+      HcPreGraphWorkspace* graph_workspace);
 
   torch::Tensor hc_post(const torch::Tensor& x,
                         const torch::Tensor& residual,
                         const torch::Tensor& post,
-                        const torch::Tensor& comb);
+                        const torch::Tensor& comb,
+                        bool graph_mode,
+                        HcPreGraphWorkspace* graph_workspace);
 
   DSAttention attention_{nullptr};
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
@@ -88,6 +103,12 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
 
   DEFINE_WEIGHT(hc_attn_fn);
   DEFINE_WEIGHT(hc_ffn_fn);
+  torch::Tensor hc_attn_fn_prefill_;
+  torch::Tensor hc_ffn_fn_prefill_;
+  HcPreGraphWorkspace attn_hc_graph_workspace_;
+  HcPreGraphWorkspace ffn_hc_graph_workspace_;
+  torch::Tensor attention_graph_output_;
+  torch::Tensor moe_graph_output_;
   DEFINE_WEIGHT(hc_attn_base);
   DEFINE_WEIGHT(hc_ffn_base);
   DEFINE_WEIGHT(hc_attn_scale);

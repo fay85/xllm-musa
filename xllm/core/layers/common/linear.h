@@ -97,6 +97,10 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
   // Get FP8 input scale for fused RMSNorm+FP8 quantization
   std::optional<torch::Tensor> get_input_scale() const;
 
+  // DeepSeek-V4 wo_a reads the registered weight directly for a grouped
+  // einsum, bypassing forward(). Keep that one weight materialized on MUSA.
+  void materialize_fp8_weight_for_musa();
+
  private:
   // parameter members, must be registered
   // we allocate the transpose since linear performs XA^T.
@@ -137,6 +141,7 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
   at::ScalarType output_dtype_;
   LinearExtraArgs linear_extra_args_;
   std::optional<std::string> resolved_weight_quant_method_;
+  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(ColumnParallelLinear);
 
@@ -214,6 +219,7 @@ class QKVParallelLinearImpl : public torch::nn::Module {
   QuantArgs quant_args_;
   at::ScalarType output_dtype_;
   std::optional<std::string> resolved_weight_quant_method_;
+  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(QKVParallelLinear);
 
@@ -309,6 +315,7 @@ class RowParallelLinearImpl : public torch::nn::Module {
   at::ScalarType output_dtype_;
   LinearExtraArgs linear_extra_args_;
   std::optional<std::string> resolved_weight_quant_method_;
+  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(RowParallelLinear);
 
@@ -355,6 +362,7 @@ class ReplicatedLinearImpl : public torch::nn::Module {
   torch::TensorOptions options_;
   at::ScalarType output_dtype_;
   std::optional<std::string> resolved_weight_quant_method_;
+  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(ReplicatedLinear);
 

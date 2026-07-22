@@ -22,6 +22,7 @@ MODEL_ROOT="${MODEL_ROOT:-/workspace/model_weights}"
 MODEL_NAME="${MODEL_NAME:-Qwen3-8B}"
 PORT="${PORT:-8010}"
 MASTER_NODE_ADDR="${MASTER_NODE_ADDR:-127.0.0.1:9748}"
+COMMUNICATION_BACKEND="${COMMUNICATION_BACKEND:-mccl}"
 DEVICE_INDEX="${DEVICE_INDEX:-0}"
 DEVICES="${DEVICES:-}"
 DP_SIZE="${DP_SIZE:-1}"
@@ -54,11 +55,14 @@ Options:
   --max-memory-utilization N
                             KV/cache memory utilization passed to xLLM
   --max-seqs-per-batch N    Maximum sequences per scheduler batch
+  --max-tokens-per-batch N  Maximum tokens per scheduler batch
   --max-concurrent-requests N
                             Maximum concurrent HTTP/generation requests
   --nnodes N                Number of nodes (default: 1)
   --node-rank R             Current node rank (default: 0)
   --master-node-addr ADDR   Master node address (default: 127.0.0.1:9748)
+  --communication-backend NAME
+                            Communication backend (default: mccl)
   --musa-visible-devices N  Physical GPU(s) for MUSA_VISIBLE_DEVICES (optional)
   -h, --help                Show this help
 
@@ -66,11 +70,47 @@ Environment overrides:
   MODEL_ROOT, MODEL_NAME, MODEL_PATH, XLLM_BIN, FLASHINFER_OPS_PATH,
   MUSA_BACKEND_INIT_SO, MUSA_VISIBLE_DEVICES, DEVICES, DP_SIZE, EP_SIZE,
   CP_SIZE, NNODES, NODE_RANK, MASTER_NODE_ADDR, ENABLE_SCHEDULE_OVERLAP,
+  COMMUNICATION_BACKEND,
   BLOCK_SIZE, MAX_MEMORY_UTILIZATION, MAX_SEQS_PER_BATCH,
+  MAX_TOKENS_PER_BATCH,
   MAX_CONCURRENT_REQUESTS,
   XLLM_DSV4_MUSA_SYNC_ATTENTION_STAGES, XLLM_DSV4_MUSA_SYNC_LAYER_STAGES,
   XLLM_DSV4_MUSA_SYNC_TRACE, XLLM_DSV4_MUSA_ATTENTION_TP_BARRIER,
   XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS,
+  XLLM_DSV4_MUSA_OUTPUT_PROJ_PREFILL_SYNC,
+  XLLM_DSV4_MUSA_INDEXER_QUERY_INT8,
+  XLLM_DSV4_MUSA_MULTI_SEQUENCE_INDEXER_PREFILL,
+  XLLM_DSV4_MUSA_PERSISTENT_COMPRESSOR_STATE,
+  XLLM_DSV4_MUSA_PERSISTENT_INDEXER_STATE,
+  XLLM_DSV4_MUSA_INDEXER_TOPK_OVERRIDE,
+  XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8,
+  XLLM_DSV4_MUSA_MATE_FUSED_DSA_MULTI_SEQUENCE,
+  XLLM_DSV4_MUSA_MATE_C4_PREFILL,
+  XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_USE_H16,
+  XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_MAX_SEQ_LEN,
+  XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS,
+  XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS,
+  XLLM_DSV4_MUSA_GROUPED_FP4_PAIR_DEQUANT,
+  XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP,
+  XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP_BLOCKS,
+  XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP,
+  XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS,
+  XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV,
+  XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_MAX_TOKENS,
+  XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_BLOCK_N,
+  XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE,
+  XLLM_FP4_MOE_OPS_MATE_8BIT_T1_PERSISTENT_CACHE,
+  XLLM_FP4_MOE_OPS_MATE_8BIT_T1_CACHE_SLOTS,
+  XLLM_DSV4_MUSA_FUSED_GATE_GEMV,
+  XLLM_DSV4_MUSA_FUSED_GATE_GEMV_MAX_TOKENS,
+  XLLM_DSV4_MUSA_GATE_GEMV_THREADS,
+  XLLM_DSV4_MUSA_MATE_FP8_LINEAR,
+  XLLM_DSV4_MUSA_MATE_HC_PRE, XLLM_DSV4_MUSA_MATE_HC_PRE_URI,
+  XLLM_DSV4_MUSA_FUSED_HC_PRE_DECODE, XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM,
+  XLLM_DSV4_MUSA_MATE_FP8_LINEAR_SHAPE,
+  XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH,
+  XLLM_DISABLE_NUMA_AFFINITY,
+  XLLM_FORCE_SPAWN_LOCAL_WORKERS,
   LD_PRELOAD, LOG_DIR
 EOF
 }
@@ -90,10 +130,12 @@ while [[ $# -gt 0 ]]; do
     --block-size) BLOCK_SIZE="$2"; shift 2 ;;
     --max-memory-utilization) MAX_MEMORY_UTILIZATION="$2"; shift 2 ;;
     --max-seqs-per-batch) MAX_SEQS_PER_BATCH="$2"; shift 2 ;;
+    --max-tokens-per-batch) MAX_TOKENS_PER_BATCH="$2"; shift 2 ;;
     --max-concurrent-requests) MAX_CONCURRENT_REQUESTS="$2"; shift 2 ;;
     --nnodes) NNODES="$2"; shift 2 ;;
     --node-rank) NODE_RANK="$2"; shift 2 ;;
     --master-node-addr) MASTER_NODE_ADDR="$2"; shift 2 ;;
+    --communication-backend) COMMUNICATION_BACKEND="$2"; shift 2 ;;
     --musa-visible-devices) MUSA_VISIBLE_DEVICES="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -131,7 +173,9 @@ resolve_model_path() {
 
 detect_head_dim() {
   local model_path="$1"
-  python3 - "$model_path/config.json" <<'PY'
+  (
+    unset LD_PRELOAD
+    python3 - "$model_path/config.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
     cfg = json.load(f)
@@ -143,17 +187,21 @@ if hd is None and nh:
     hd = hs // nh
 print(int(hd or 0))
 PY
+  )
 }
 
 detect_model_type() {
   local model_path="$1"
-  python3 - "$model_path/config.json" <<'PY'
+  (
+    unset LD_PRELOAD
+    python3 - "$model_path/config.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
     cfg = json.load(f)
 tc = cfg.get("text_config", cfg)
 print(str(tc.get("model_type", "") or ""))
 PY
+  )
 }
 
 resolve_devices_arg() {
@@ -241,16 +289,19 @@ setup_runtime_env() {
   local shim
   shim="$(resolve_musa_backend_init_so || true)"
   local musa_python="/usr/local/lib/python3.10/dist-packages/torch_musa/lib/libmusa_python.so"
+  local previous_preload="${LD_PRELOAD:-}"
   if [[ -f "$musa_python" && -n "$shim" ]]; then
-    export LD_PRELOAD="${musa_python}:${shim}${LD_PRELOAD:+:$LD_PRELOAD}"
+    export XLLM_LD_PRELOAD="${musa_python}:${shim}${previous_preload:+:$previous_preload}"
   elif [[ -f "$musa_python" ]]; then
-    export LD_PRELOAD="${musa_python}${LD_PRELOAD:+:$LD_PRELOAD}"
+    export XLLM_LD_PRELOAD="${musa_python}${previous_preload:+:$previous_preload}"
     echo "WARNING: libmusa_backend_init.so not found; model load may fail." >&2
   elif [[ -n "$shim" ]]; then
-    export LD_PRELOAD="${shim}${LD_PRELOAD:+:$LD_PRELOAD}"
+    export XLLM_LD_PRELOAD="${shim}${previous_preload:+:$previous_preload}"
   else
+    export XLLM_LD_PRELOAD=""
     echo "WARNING: neither libmusa_python.so nor libmusa_backend_init.so found." >&2
   fi
+  unset LD_PRELOAD
 
   if [[ -n "$MUSA_VISIBLE_DEVICES" ]]; then
     export MUSA_VISIBLE_DEVICES
@@ -345,9 +396,50 @@ model_runtime_flags() {
     if [[ -z "${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-}" ]]; then
       export XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS="128"
     fi
+    if [[ -z "${XLLM_DSV4_MUSA_OUTPUT_PROJ_PREFILL_SYNC:-}" ]]; then
+      export XLLM_DSV4_MUSA_OUTPUT_PROJ_PREFILL_SYNC="0"
+    fi
+    # std::barrier is process-local and cannot align the separate spawn_worker
+    # processes used by the normal EP launcher. Keep it disabled unless an
+    # explicitly in-process worker configuration is being debugged.
+    export XLLM_DSV4_MUSA_OUTPUT_PROJ_HOST_BARRIER="${XLLM_DSV4_MUSA_OUTPUT_PROJ_HOST_BARRIER:-0}"
     if [[ -z "${XLLM_DSV4_MUSA_FUSED_CACHE_GATHER:-}" ]]; then
       export XLLM_DSV4_MUSA_FUSED_CACHE_GATHER="1"
     fi
+    # DeepSeek-V4-Flash requires the checkpoint compressor/indexer path for
+    # long-context accuracy. The full-KV compatibility path is only a debug
+    # fallback and does not preserve the model's compressed-attention behavior.
+    export XLLM_DSV4_MUSA_COMPRESS_FALLBACK="${XLLM_DSV4_MUSA_COMPRESS_FALLBACK:-1}"
+    export XLLM_DSV4_MUSA_INDEXER="${XLLM_DSV4_MUSA_INDEXER:-1}"
+    export XLLM_DSV4_MUSA_FUSED_INDEXER_TOPK="${XLLM_DSV4_MUSA_FUSED_INDEXER_TOPK:-1}"
+    export XLLM_DSV4_MUSA_FUSED_COMPRESS_POOL="${XLLM_DSV4_MUSA_FUSED_COMPRESS_POOL:-1}"
+    if [[ -z "${XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK:-}" ]]; then
+      export XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK="1"
+    fi
+    if [[ -z "${XLLM_DSV4_MUSA_INDEXER_WARP_SCORE:-}" ]]; then
+      export XLLM_DSV4_MUSA_INDEXER_WARP_SCORE="1"
+    fi
+    export XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX="${XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX:-1}"
+    export XLLM_DSV4_MUSA_INDEXER_QUERY_INT8="${XLLM_DSV4_MUSA_INDEXER_QUERY_INT8:-1}"
+    export XLLM_DSV4_MUSA_MULTI_SEQUENCE_INDEXER_PREFILL="${XLLM_DSV4_MUSA_MULTI_SEQUENCE_INDEXER_PREFILL:-1}"
+    export XLLM_DSV4_MUSA_PERSISTENT_COMPRESSOR_STATE="${XLLM_DSV4_MUSA_PERSISTENT_COMPRESSOR_STATE:-1}"
+    export XLLM_DSV4_MUSA_PERSISTENT_INDEXER_STATE="${XLLM_DSV4_MUSA_PERSISTENT_INDEXER_STATE:-1}"
+    # h16 Mate C4/C128 prefill and single-sequence DSA pass four-card
+    # long-context accuracy. Mate DSA remains disabled for batch>1 because
+    # concurrent decode can shift retrieval digits by one; the stable
+    # compressed fallback handles those batches while Mate prefill remains on.
+    export XLLM_DSV4_MUSA_MATE_PREFILL="${XLLM_DSV4_MUSA_MATE_PREFILL:-1}"
+    export XLLM_DSV4_MUSA_MATE_C4_PREFILL="${XLLM_DSV4_MUSA_MATE_C4_PREFILL:-1}"
+    export XLLM_DSV4_MUSA_MATE_FUSED_DSA="${XLLM_DSV4_MUSA_MATE_FUSED_DSA:-1}"
+    export XLLM_DSV4_MUSA_MATE_FUSED_DSA_MULTI_SEQUENCE="${XLLM_DSV4_MUSA_MATE_FUSED_DSA_MULTI_SEQUENCE:-0}"
+    # The h8 AOT passes isolated tolerance checks but changes long-decode
+    # tokens end to end. Long h8 prefill is routed through the accurate h16
+    # ABI instead of the unstable h8 long-sequence schedule.
+    export XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8="${XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8:-0}"
+    export XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_USE_H16="${XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_USE_H16:-1}"
+    # The current Mate h8 C4 AOT is accurate through 512 tokens. Longer
+    # sequences use the h16 ABI when the compatibility switch above is on.
+    export XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_MAX_SEQ_LEN="${XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_MAX_SEQ_LEN:-512}"
     # Keep the vectorized cache scatter path opt-in until it has passed
     # full-service long-context validation on the target MUSA runtime.
     if [[ -z "${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE:-}" ]]; then
@@ -366,8 +458,49 @@ model_runtime_flags() {
       export XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US="2000"
     fi
     if [[ -z "${XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS:-}" ]]; then
-      export XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS="64"
+      if [[ "${XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE:-0}" == "1" ]]; then
+        export XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS="0"
+      else
+        export XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS="64"
+      fi
     fi
+    # Experimental T=1 Mate8 route. It keeps an 8-slot selected-expert FP8
+    # cache and is disabled by default until model-level hit-rate A/B passes.
+    export XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE="${XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE:-0}"
+    export XLLM_FP4_MOE_OPS_MATE_8BIT_T1_PERSISTENT_CACHE="${XLLM_FP4_MOE_OPS_MATE_8BIT_T1_PERSISTENT_CACHE:-0}"
+    export XLLM_FP4_MOE_OPS_MATE_8BIT_T1_CACHE_SLOTS="${XLLM_FP4_MOE_OPS_MATE_8BIT_T1_CACHE_SLOTS:-8}"
+    # T=1 decode uses xLLM's internal FP4 path. The warp-shuffle reduction
+    # is fastest and stable on MP31 with 128 threads for DeepSeek-V4 shapes.
+    export XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS="${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS:-1}"
+    # Fuse HC combine and RMSNorm in the T=1 decode kernel. The path passed
+    # the HC reference test and the DeepSeek-V4 math smoke A/B; set 0 to
+    # bisect against the separate MUSA RMSNorm path.
+    export XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM="${XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM:-1}"
+    # Mate/Mutlass TF32 prenorm plus xLLM HC finish. Keep opt-in until the
+    # four-card service accuracy and latency A/B below the build is complete.
+    export XLLM_DSV4_MUSA_MATE_HC_PRE="${XLLM_DSV4_MUSA_MATE_HC_PRE:-0}"
+    if [[ -z "${XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS:-}" ]]; then
+      export XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS="128"
+    fi
+    # Decode the two FP4 nibbles in each packed byte together and reuse the
+    # block scale. This is the default T=1 path; set 0 for scalar tiled A/B.
+    export XLLM_DSV4_MUSA_GROUPED_FP4_PAIR_DEQUANT="${XLLM_DSV4_MUSA_GROUPED_FP4_PAIR_DEQUANT:-1}"
+    # A T=1 EP rank usually owns only one or two of the six selected experts.
+    # Loop routes inside each W13 row block instead of launching empty blocks
+    # for non-local experts.
+    export XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP="${XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP:-1}"
+    export XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP_BLOCKS="${XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP_BLOCKS:-2048}"
+    # Scale-group reuse is slightly faster in isolation but did not improve
+    # full-service TPOT; keep it opt-in pending a broader repeated A/B.
+    export XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP="${XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP:-0}"
+    # One-warp-per-row reduced block count but was slower on MP31.
+    export XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS="${XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS:-0}"
+    # Decode-only BF16 Gate GEMV. Set 0 to restore Torch cast + matmul.
+    export XLLM_DSV4_MUSA_FUSED_GATE_GEMV="${XLLM_DSV4_MUSA_FUSED_GATE_GEMV:-1}"
+    export XLLM_DSV4_MUSA_FUSED_GATE_GEMV_MAX_TOKENS="${XLLM_DSV4_MUSA_FUSED_GATE_GEMV_MAX_TOKENS:-4}"
+    export XLLM_DSV4_MUSA_GATE_GEMV_THREADS="${XLLM_DSV4_MUSA_GATE_GEMV_THREADS:-256}"
+    # Opt-in until the full model accuracy/performance A/B is complete.
+    export XLLM_DSV4_MUSA_MATE_FP8_LINEAR="${XLLM_DSV4_MUSA_MATE_FP8_LINEAR:-0}"
     return
   fi
 
@@ -405,7 +538,11 @@ preflight() {
   echo "==> Attention head_dim:   $head_dim"
   echo "==> Devices:              ${devices_arg}"
   echo "==> Parallel:             dp=${DP_SIZE} ep=${EP_SIZE} cp=${CP_SIZE} nnodes=${NNODES} node_rank=${NODE_RANK}"
+  echo "==> Communication:        ${COMMUNICATION_BACKEND} (torch_musa ProcessGroupMCCL)"
+  echo "==> NUMA affinity:        $([[ ${XLLM_DISABLE_NUMA_AFFINITY:-0} == 1 ]] && echo disabled || echo enabled)"
+  echo "==> Spawn local workers:  ${XLLM_FORCE_SPAWN_LOCAL_WORKERS:-0}"
   echo "==> Block size:           ${BLOCK_SIZE:-<auto>}"
+  echo "==> Max batch tokens:     ${MAX_TOKENS_PER_BATCH:-<xLLM default>}"
   echo "==> Schedule overlap:     ${ENABLE_SCHEDULE_OVERLAP:-true}"
 	  if [[ "$model_type" == "deepseek_v4" ]]; then
 	    echo "==> DSV4 layer sync:      ${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-<disabled>}"
@@ -414,18 +551,44 @@ preflight() {
 	    echo "==> DSV4 TP barrier:      ${XLLM_DSV4_MUSA_ATTENTION_TP_BARRIER:-<disabled>}"
 	    echo "==> DSV4 split o_b proj:  ${XLLM_DSV4_MUSA_SPLIT_OB_PROJ:-0}"
 	    echo "==> DSV4 output chunk:    ${XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS:-128}"
+	    echo "==> DSV4 prefill fence:   ${XLLM_DSV4_MUSA_OUTPUT_PROJ_PREFILL_SYNC:-1}"
+	    echo "==> DSV4 output barrier:  ${XLLM_DSV4_MUSA_OUTPUT_PROJ_HOST_BARRIER:-0}"
 	    echo "==> DSV4 fused gather:    ${XLLM_DSV4_MUSA_FUSED_CACHE_GATHER:-0}"
 	    echo "==> DSV4 fused scatter:   ${XLLM_DSV4_MUSA_FUSED_CACHE_SCATTER:-0}"
+	    echo "==> DSV4 compressed attn: ${XLLM_DSV4_MUSA_COMPRESS_FALLBACK:-0}"
+	    echo "==> DSV4 full indexer:    ${XLLM_DSV4_MUSA_INDEXER:-0} fused_topk=${XLLM_DSV4_MUSA_FUSED_INDEXER_TOPK:-0}"
+	    echo "==> DSV4 compress pool:   ${XLLM_DSV4_MUSA_FUSED_COMPRESS_POOL:-0} sync=${XLLM_DSV4_MUSA_COMPRESS_POOL_SYNC:-1}"
+	    echo "==> DSV4 indexer radix:   ${XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK:-1}"
+	    echo "==> DSV4 indexer score:   warp=${XLLM_DSV4_MUSA_INDEXER_WARP_SCORE:-1} fused_radix=${XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX:-0}"
+	    echo "==> DSV4 indexer query:   int8=${XLLM_DSV4_MUSA_INDEXER_QUERY_INT8:-1} topk_override=${XLLM_DSV4_MUSA_INDEXER_TOPK_OVERRIDE:-<unset>}"
+	    echo "==> DSV4 indexer batch:   sparse_prefill=${XLLM_DSV4_MUSA_MULTI_SEQUENCE_INDEXER_PREFILL:-0} persistent=${XLLM_DSV4_MUSA_PERSISTENT_INDEXER_STATE:-1}"
+	    echo "==> DSV4 compressor state: persistent=${XLLM_DSV4_MUSA_PERSISTENT_COMPRESSOR_STATE:-1}"
+	    echo "==> DSV4 Mate prefill:    ${XLLM_DSV4_MUSA_MATE_PREFILL:-0} runs=${XLLM_DSV4_MUSA_MATE_PREFILL_REDUNDANT_RUNS:-1} max_seq=${XLLM_DSV4_MUSA_MATE_PREFILL_MAX_SEQ_LEN:-4096} sync=${XLLM_DSV4_MUSA_MATE_PREFILL_SYNC:-0} device_metadata=${XLLM_DSV4_MUSA_C128_DEVICE_METADATA:-1}"
+    echo "==> DSV4 Mate C4 prefill: ${XLLM_DSV4_MUSA_MATE_C4_PREFILL:-0} h8_use_h16=${XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_USE_H16:-1} h8_max_seq=${XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_MAX_SEQ_LEN:-512} sync=${XLLM_DSV4_MUSA_MATE_C4_PREFILL_SYNC:-0}"
+	    echo "==> DSV4 Mate DSA:        ${XLLM_DSV4_MUSA_MATE_FUSED_DSA:-0} h8=${XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8:-0} multi_sequence=${XLLM_DSV4_MUSA_MATE_FUSED_DSA_MULTI_SEQUENCE:-0}"
+	    echo "==> DSV4 Mate FlashMLA:   ${XLLM_DSV4_MUSA_MATE_FLASHMLA:-0} layout=${XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT:-0} kv_range=${XLLM_DSV4_MUSA_MATE_FLASHMLA_MIN_KV_LEN:-192}..${XLLM_DSV4_MUSA_MATE_FLASHMLA_MAX_KV_LEN:-4096} zero_copy=${XLLM_DSV4_MUSA_MATE_FLASHMLA_ZERO_COPY:-0}"
+	    echo "==> DSV4 fused HC pre:     ${XLLM_DSV4_MUSA_FUSED_HC_PRE_DECODE:-1} (T=1 decode; 0 disables)"
+	    echo "==> DSV4 fused HC+norm:   ${XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM:-0} (experimental; 0 keeps MUSA RMSNorm)"
+	    echo "==> DSV4 Mate HC pre:     ${XLLM_DSV4_MUSA_MATE_HC_PRE:-0} uri=${XLLM_DSV4_MUSA_MATE_HC_PRE_URI:-mhc_prenorm_ops}"
 	    echo "==> DSV4 paged decode:    ${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE:-0} max_total=${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN:-0} warp=${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED:-0}/${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN:-0}"
 	    echo "==> DSV4 sync delay us:   ${XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US:-0}"
 	    echo "==> DSV4 FP4 MoE backend: ${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND:-internal}"
+	    echo "==> DSV4 FP4 decode threads: ${XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS:-128}"
+	    echo "==> DSV4 FP4 pair dequant: ${XLLM_DSV4_MUSA_GROUPED_FP4_PAIR_DEQUANT:-1}"
+	    echo "==> DSV4 FP4 T=1 route loop: ${XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP:-1} blocks=${XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP_BLOCKS:-2048}"
+	    echo "==> DSV4 FP4 scale group: ${XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP:-0} (experimental)"
+	    echo "==> DSV4 FP4 warp rows:   ${XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS:-0} (experimental)"
+	    echo "==> DSV4 FP4 SGL GEMV:    ${XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV:-0} max_tokens=${XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_MAX_TOKENS:-4} block_n=${XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_BLOCK_N:-4} (experimental)"
+	    echo "==> DSV4 Mate8 T=1 cache: ${XLLM_FP4_MOE_OPS_MATE_8BIT_T1_PERSISTENT_CACHE:-0} static=${XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE:-0} slots=${XLLM_FP4_MOE_OPS_MATE_8BIT_T1_CACHE_SLOTS:-8}"
+	    echo "==> DSV4 Gate GEMV:       ${XLLM_DSV4_MUSA_FUSED_GATE_GEMV:-1} max_tokens=${XLLM_DSV4_MUSA_FUSED_GATE_GEMV_MAX_TOKENS:-4} threads=${XLLM_DSV4_MUSA_GATE_GEMV_THREADS:-256}"
+	    echo "==> DSV4 Mate FP8 Linear: ${XLLM_DSV4_MUSA_MATE_FP8_LINEAR:-0}"
 	    echo "==> DSV4 FP4 MoE tokens:  max=${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS:-1} fp8_min=${XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS:-0}"
 	  fi
   echo "==> MUSA_VISIBLE_DEVICES: ${MUSA_VISIBLE_DEVICES:-<unset>}"
   echo "==> HTTP port:            ${PORT}"
   echo "==> FLASHINFER_OPS_PATH:  ${FLASHINFER_OPS_PATH}"
   echo "==> PG test timeout:      ${XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS}s"
-  echo "==> LD_PRELOAD:           ${LD_PRELOAD:-<unset>}"
+  echo "==> LD_PRELOAD:           ${XLLM_LD_PRELOAD:-<unset>}"
 
   if [[ ! -f "${model_path}/config.json" ]]; then
     echo "ERROR: missing ${model_path}/config.json" >&2
@@ -473,6 +636,7 @@ run_xllm() {
     "--dp_size=${DP_SIZE}"
     "--ep_size=${EP_SIZE}"
     "--cp_size=${CP_SIZE}"
+    "--communication_backend=${COMMUNICATION_BACKEND}"
     "--block_size=${BLOCK_SIZE}"
     "--max_memory_utilization=${MAX_MEMORY_UTILIZATION}"
     "--enable_prefix_cache=false"
@@ -484,6 +648,10 @@ run_xllm() {
     cmd+=("--max-seqs-per-batch=${MAX_SEQS_PER_BATCH}")
   fi
 
+  if [[ -n "${MAX_TOKENS_PER_BATCH:-}" ]]; then
+    cmd+=("--max_tokens_per_batch=${MAX_TOKENS_PER_BATCH}")
+  fi
+
   if [[ -n "$MAX_CONCURRENT_REQUESTS" ]]; then
     cmd+=("--max_concurrent_requests=${MAX_CONCURRENT_REQUESTS}")
   fi
@@ -492,7 +660,11 @@ run_xllm() {
   #   ENABLE_GRAPH=1 bash run_xllm_musa.sh ...
   # Disable VMM pool on first bring-up if capture fails:
   #   ENABLE_GRAPH=1 ENABLE_GRAPH_VMM_POOL=0 bash run_xllm_musa.sh ...
-  if [[ "${ENABLE_GRAPH:-0}" == "1" ]]; then
+  if [[ "${ENABLE_GRAPH:-0}" == "1" && "$model_type" == "deepseek_v4" &&
+        "${XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH:-0}" != "1" ]]; then
+    echo "WARNING: DeepSeek-V4 MUSA full Graph is not replay-safe yet; using eager decode." >&2
+    echo "         Set XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH=1 only for Graph debugging." >&2
+  elif [[ "${ENABLE_GRAPH:-0}" == "1" ]]; then
     cmd+=("--enable_graph=true")
     if [[ "${ENABLE_GRAPH_DECODE_NO_PADDING:-1}" == "1" ]]; then
       cmd+=("--enable_graph_mode_decode_no_padding=true")
@@ -552,6 +724,9 @@ run_xllm() {
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "==> Dry run; command:"
+    if [[ -n "${XLLM_LD_PRELOAD:-}" ]]; then
+      printf ' %q' env "LD_PRELOAD=${XLLM_LD_PRELOAD}"
+    fi
     printf ' %q' "${cmd[@]}"
     echo
     return
@@ -560,7 +735,11 @@ run_xllm() {
   if [[ "$BACKGROUND" -eq 1 ]]; then
     mkdir -p "$LOG_DIR"
     echo "==> Starting xLLM in background; log: ${log_file}"
-    nohup "${cmd[@]}" >"$log_file" 2>&1 < /dev/null &
+    if [[ -n "${XLLM_LD_PRELOAD:-}" ]]; then
+      nohup env "LD_PRELOAD=${XLLM_LD_PRELOAD}" "${cmd[@]}" >"$log_file" 2>&1 < /dev/null &
+    else
+      nohup "${cmd[@]}" >"$log_file" 2>&1 < /dev/null &
+    fi
     local pid="$!"
     echo "==> PID: ${pid}"
     echo "==> Tail log: tail -f ${log_file}"
@@ -570,7 +749,11 @@ run_xllm() {
     echo "  -d '{\"model\":\"${MODEL_NAME}\",\"prompt\":\"Hello\",\"max_tokens\":16,\"temperature\":0}'"
   else
     echo "==> Starting xLLM in foreground (model loads now; Ctrl+C to stop)"
-    exec "${cmd[@]}"
+    if [[ -n "${XLLM_LD_PRELOAD:-}" ]]; then
+      exec env "LD_PRELOAD=${XLLM_LD_PRELOAD}" "${cmd[@]}"
+    else
+      exec "${cmd[@]}"
+    fi
   fi
 }
 

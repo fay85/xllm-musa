@@ -515,30 +515,43 @@ ffi::Optional<ffi::Array<ffi::Tensor>> to_ffi_optional_array_tensors(
 }
 
 ffi::Module get_module(const std::string& uri) {
-  static thread_local std::unordered_map<std::string, ffi::Module> module_cache;
-
-  auto it = module_cache.find(uri);
-  if (it != module_cache.end()) {
-    return it->second;
-  }
+  // TVM/TileLang can be torn down before C++ function statics. Keep these
+  // process-lifetime handles alive instead of running their destructors after
+  // the FFI runtime has already started shutting down.
+  static auto* module_cache =
+      new std::unordered_map<std::string, ffi::Module>();
+  static std::mutex module_load_mutex;
 
   ensure_tvm_ffi_global_symbols();
   ensure_tvm_ffi_tensor_allocator();
   std::string so_file_path = path_to_uri_so_lib(uri);
+  // A TileLang AOT owns one library context per .so. Loading the same library
+  // once per execution thread can reuse the dlopen handle while replacing that
+  // context, leaving later wrappers without their imported device kernel.
+  // Share one module per process and serialize both lookup and first load.
+  std::lock_guard<std::mutex> lock(module_load_mutex);
+  auto it = module_cache->find(uri);
+  if (it != module_cache->end()) {
+    return it->second;
+  }
   auto mod = ffi::Module::LoadFromFile(so_file_path);
-  module_cache.emplace(uri, mod);
+  module_cache->emplace(uri, mod);
   return mod;
 }
 
 ffi::Function get_function(const std::string& uri,
                            const std::string& func_name) {
-  static thread_local std::unordered_map<std::string, ffi::Function> func_cache;
+  static auto* func_cache =
+      new std::unordered_map<std::string, ffi::Function>();
+  static std::mutex function_cache_mutex;
 
   std::string key = uri + "|" + func_name;
-
-  auto it = func_cache.find(key);
-  if (it != func_cache.end()) {
-    return it->second;
+  {
+    std::lock_guard<std::mutex> lock(function_cache_mutex);
+    auto it = func_cache->find(key);
+    if (it != func_cache->end()) {
+      return it->second;
+    }
   }
   VLOG(10) << "get_function:  uri: " << uri << " func_name: " << func_name;
   auto func_opt = get_module(uri)->GetFunction(func_name);
@@ -550,7 +563,13 @@ ffi::Function get_function(const std::string& uri,
                   "library build.";
   }
   auto func = func_opt.value();
-  func_cache.emplace(key, func);
+  {
+    std::lock_guard<std::mutex> lock(function_cache_mutex);
+    auto [it, inserted] = func_cache->emplace(key, func);
+    if (!inserted) {
+      return it->second;
+    }
+  }
   return func;
 }
 #endif  // !USE_DCU

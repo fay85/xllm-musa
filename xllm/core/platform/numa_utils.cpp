@@ -82,7 +82,8 @@ int32_t get_numa_node_from_sysfs(const std::string& backend,
 
 bool build_cpu_set_for_numa_node(int32_t numa_node,
                                  cpu_set_t* cpu_set,
-                                 int32_t* nr_cpus) {
+                                 int32_t* nr_cpus,
+                                 bool respect_current_affinity = true) {
   if (cpu_set == nullptr || nr_cpus == nullptr) {
     return false;
   }
@@ -104,9 +105,11 @@ bool build_cpu_set_for_numa_node(int32_t numa_node,
 
   cpu_set_t current_affinity;
   CPU_ZERO(&current_affinity);
+  const bool got_current_affinity =
+      sched_getaffinity(0, sizeof(cpu_set_t), &current_affinity) == 0;
   const bool has_affinity_constraint =
-      (sched_getaffinity(0, sizeof(cpu_set_t), &current_affinity) == 0);
-  if (!has_affinity_constraint) {
+      respect_current_affinity && got_current_affinity;
+  if (respect_current_affinity && !got_current_affinity) {
     LOG(WARNING) << "Failed to get current process affinity: "
                  << strerror(errno) << ". Falling back to NUMA node CPU list.";
   }
@@ -251,9 +254,17 @@ int32_t bind_process_to_numa_node(int32_t numa_node) {
   cpu_set_t cpu_set;
   int32_t nr_cpus = 0;
   if (!build_cpu_set_for_numa_node(numa_node, &cpu_set, &nr_cpus)) {
-    LOG(ERROR) << "No CPUs available on NUMA node " << numa_node
-               << " after applying affinity constraints";
-    return -1;
+    // A spawned worker inherits the engine's NUMA-local CPU mask. For a
+    // device on another NUMA node that inherited mask has no overlap with the
+    // target node. Retry from the node's raw CPU mask; the kernel still
+    // applies any enclosing cpuset/cgroup restrictions in sched_setaffinity.
+    LOG(WARNING) << "Current affinity has no CPUs on NUMA node " << numa_node
+                 << "; retrying with the node CPU mask for a spawned worker";
+    if (!build_cpu_set_for_numa_node(
+            numa_node, &cpu_set, &nr_cpus, /*respect_current_affinity=*/false)) {
+      LOG(ERROR) << "No CPUs available on NUMA node " << numa_node;
+      return -1;
+    }
   }
 
   pid_t pid = getpid();
@@ -288,9 +299,13 @@ int32_t bind_thread_to_numa_node(int32_t numa_node) {
   cpu_set_t cpu_set;
   int32_t nr_cpus = 0;
   if (!build_cpu_set_for_numa_node(numa_node, &cpu_set, &nr_cpus)) {
-    LOG(ERROR) << "No CPUs available on NUMA node " << numa_node
-               << " after applying affinity constraints";
-    return -1;
+    LOG(WARNING) << "Current affinity has no CPUs on NUMA node " << numa_node
+                 << "; retrying with the node CPU mask";
+    if (!build_cpu_set_for_numa_node(
+            numa_node, &cpu_set, &nr_cpus, /*respect_current_affinity=*/false)) {
+      LOG(ERROR) << "No CPUs available on NUMA node " << numa_node;
+      return -1;
+    }
   }
 
   pthread_t thread = pthread_self();

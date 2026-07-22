@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,35 @@ bool dsv4_musa_fused_topk_enabled() {
             std::string(env) != "FALSE");
   }();
   return enabled;
+}
+
+bool dsv4_musa_gate_gemv_enabled() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_GATE_GEMV");
+  return env == nullptr ||
+         (std::string(env) != "0" && std::string(env) != "false" &&
+          std::string(env) != "FALSE");
+}
+
+int64_t dsv4_musa_gate_gemv_max_tokens() {
+  const char* env =
+      std::getenv("XLLM_DSV4_MUSA_FUSED_GATE_GEMV_MAX_TOKENS");
+  if (env == nullptr || env[0] == '\0') {
+    return 4;
+  }
+  char* end = nullptr;
+  const int64_t value = std::strtoll(env, &end, 10);
+  return end == env || value < 1 ? 4 : value;
+}
+
+void log_gate_gemv_once(int64_t num_tokens,
+                        int64_t hidden_size,
+                        int64_t num_experts) {
+  static std::once_flag once;
+  std::call_once(once, [=]() {
+    LOG(INFO) << "[DSV4_MUSA_GATE_GEMV] enabled for decode: tokens="
+              << num_tokens << " hidden=" << hidden_size
+              << " experts=" << num_experts;
+  });
 }
 
 }  // namespace
@@ -110,11 +140,36 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4GateImpl::forward(
       << "DeepseekV4Gate::forward hidden_states last dim mismatch, expected "
       << hidden_size_ << " got " << hidden_states.size(-1);
 
-  auto gate_input = hidden_states;
-  if (gate_input.scalar_type() != torch::kFloat32) {
-    gate_input = gate_input.to(torch::kFloat32);
+  const int64_t num_tokens = hidden_states.numel() / hidden_size_;
+  torch::Tensor logits;
+  if (dsv4_musa_gate_gemv_enabled() && weight_bf16_.defined() &&
+      num_tokens <= dsv4_musa_gate_gemv_max_tokens() &&
+      (hidden_states.scalar_type() == torch::kBFloat16 ||
+       hidden_states.scalar_type() == torch::kFloat16 ||
+       hidden_states.scalar_type() == torch::kFloat32)) {
+    auto input_2d = hidden_states.reshape({num_tokens, hidden_size_});
+    kernel::DeepseekV4GateGemvParams params;
+    params.input = input_2d;
+    params.weight = weight_bf16_;
+    if (graph_logits_buf_.defined() &&
+        graph_logits_buf_.size(0) == num_tokens) {
+      params.output = graph_logits_buf_;
+    }
+    auto logits_2d = kernel::deepseek_v4_gate_gemv(params);
+    if (logits_2d.defined()) {
+      auto output_shape = hidden_states.sizes().vec();
+      output_shape.back() = n_routed_experts_;
+      logits = logits_2d.reshape(output_shape);
+      log_gate_gemv_once(num_tokens, hidden_size_, n_routed_experts_);
+    }
   }
-  auto logits = torch::matmul(gate_input, weight_.transpose(0, 1));
+  if (!logits.defined()) {
+    auto gate_input = hidden_states;
+    if (gate_input.scalar_type() != torch::kFloat32) {
+      gate_input = gate_input.to(torch::kFloat32);
+    }
+    logits = torch::matmul(gate_input, weight_.transpose(0, 1));
+  }
   if (dsv4_musa_fused_topk_enabled()) {
     auto [topk_weights, topk_idx] = select_experts_fused_hash(logits, input_ids);
     if (topk_weights.defined() && topk_idx.defined()) {
@@ -126,6 +181,36 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4GateImpl::forward(
     }
   }
   return select_experts_native(logits, input_ids);
+}
+
+void DeepseekV4GateImpl::prepare_graph_workspace(int64_t max_tokens) {
+  CHECK_GT(max_tokens, 0);
+  const auto options = weight_.options().dtype(torch::kFloat32);
+  const std::vector<int64_t> shape = {max_tokens, n_routed_experts_};
+  if (!graph_logits_buf_.defined() ||
+      graph_logits_buf_.sizes().vec() != shape ||
+      graph_logits_buf_.device() != options.device()) {
+    graph_logits_buf_ = torch::empty(shape, options);
+  }
+  const std::vector<int64_t> topk_shape = {max_tokens, topk_};
+  if (!graph_topk_weights_buf_.defined() ||
+      graph_topk_weights_buf_.sizes().vec() != topk_shape ||
+      graph_topk_weights_buf_.device() != options.device()) {
+    graph_topk_weights_buf_ =
+        torch::empty(topk_shape, options.dtype(torch::kFloat32));
+  }
+  if (!graph_topk_ids_buf_.defined() ||
+      graph_topk_ids_buf_.sizes().vec() != topk_shape ||
+      graph_topk_ids_buf_.device() != options.device()) {
+    graph_topk_ids_buf_ =
+        torch::empty(topk_shape, options.dtype(torch::kInt32));
+  }
+  if (!graph_topk_score_buf_.defined() ||
+      graph_topk_score_buf_.sizes().vec() != shape ||
+      graph_topk_score_buf_.device() != options.device()) {
+    graph_topk_score_buf_ =
+        torch::empty(shape, options.dtype(torch::kFloat32));
+  }
 }
 
 std::tuple<torch::Tensor, torch::Tensor>
@@ -159,6 +244,11 @@ DeepseekV4GateImpl::select_experts_fused_hash(
   params.out_flag = false;
   params.routed_scaling_factor = route_scale_;
   params.eps = 1e-20;
+  if (graph_topk_weights_buf_.defined() && graph_topk_ids_buf_.defined() &&
+      graph_topk_weights_buf_.size(0) == logits_2d.size(0)) {
+    params.topk_weights_output = graph_topk_weights_buf_;
+    params.topk_ids_output = graph_topk_ids_buf_;
+  }
 
   auto [topk_weights, topk_idx, score_out] =
       kernel::moe_gating_top_k_hash(params);
@@ -202,6 +292,12 @@ DeepseekV4GateImpl::select_experts_fused_topk(
   params.route_scale = route_scale_;
   params.e_score_correction_bias =
       bias_.to(torch::kFloat32).contiguous();
+  if (graph_topk_weights_buf_.defined() && graph_topk_ids_buf_.defined() &&
+      graph_topk_weights_buf_.size(0) == router_logits.size(0)) {
+    params.topk_weights_output = graph_topk_weights_buf_;
+    params.topk_ids_output = graph_topk_ids_buf_;
+    params.topk_score_workspace = graph_topk_score_buf_;
+  }
 
   return kernel::moe_active_topk(params);
 }
@@ -255,7 +351,13 @@ void DeepseekV4GateImpl::load_state_dict(const StateDict& state_dict) {
       << state_dict.prefix();
   {
     torch::NoGradGuard no_grad;
-    weight_.copy_(gate_weight.to(weight_.device()).to(weight_.dtype()));
+    auto device_weight = gate_weight.to(weight_.device()).contiguous();
+    weight_.copy_(device_weight.to(weight_.dtype()));
+    if (gate_weight.scalar_type() == torch::kBFloat16) {
+      weight_bf16_ = device_weight.to(torch::kBFloat16).contiguous();
+    } else {
+      weight_bf16_ = torch::Tensor();
+    }
   }
 
   if (hash_layer_) {

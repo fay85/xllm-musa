@@ -44,6 +44,17 @@ def long_retrieval_prompt() -> str:
     return content + "\n\n问题：上文中明确给出的唯一暗号数字是什么？只回答数字。"
 
 
+def long_decode_prompt() -> str:
+    filler = [
+        f"段落{i}: 普通背景信息，与当前输出任务无关。请忽略本段内容。"
+        for i in range(1, 211)
+    ]
+    return "\n".join(filler) + (
+        "\n\n请严格只输出从1到64的连续正整数，使用空格分隔，"
+        "不要添加解释、标点或其他内容。"
+    )
+
+
 def multi_fact_prompt() -> str:
     return "\n".join(
         [
@@ -138,6 +149,16 @@ def build_cases() -> list[AccuracyCase]:
             suite="long_decode",
             validator="count_1_to_128",
         ),
+        AccuracyCase(
+            name="long_context_decode_count_1_to_64",
+            prompt=long_decode_prompt(),
+            max_tokens=128,
+            expected_all=("1", "64"),
+            canonical="1..64",
+            description="long-context 128-token ordered decode",
+            suite="long_decode",
+            validator="count_1_to_64",
+        ),
     ]
 
 
@@ -150,9 +171,10 @@ def canonicalize(case: AccuracyCase, content: str) -> str:
 
 
 def pass_expected(case: AccuracyCase, content: str) -> bool:
-    if case.validator == "count_1_to_128":
+    if case.validator.startswith("count_1_to_"):
+        upper_bound = int(case.validator.removeprefix("count_1_to_"))
         numbers = [int(value) for value in re.findall(r"\d+", content)]
-        return numbers == list(range(1, 129))
+        return numbers == list(range(1, upper_bound + 1))
     normalized = normalize_text(content)
     return all(normalize_text(item) in normalized for item in case.expected_all)
 
@@ -229,6 +251,9 @@ def request_case(url: str, model: str, case: AccuracyCase, timeout: float) -> di
 
 
 def run_cases(args: argparse.Namespace) -> int:
+    if args.repeat <= 0:
+        print("--repeat must be positive", file=sys.stderr)
+        return 2
     cases = build_cases()
     selected = set(args.case or [])
     if selected:
@@ -245,32 +270,46 @@ def run_cases(args: argparse.Namespace) -> int:
         flush=True,
     )
     results = []
+    timed_out = False
     for case in cases:
-        result = request_case(args.url, args.model, case, args.request_timeout)
-        results.append(result)
-        status = "PASS" if result["passed"] else "FAIL"
-        print(
-            f"[{status}] {case.name} pt={result['prompt_tokens']} "
-            f"ct={result['completion_tokens']} lat={result['latency_s']:.1f}s "
-            f"canonical={result['canonical']!r}",
-            flush=True,
-        )
-        if result["error"]:
-            print(f"        error: {result['error']}", flush=True)
-        else:
-            snippet = normalize_text(result["content"])[:120]
-            print(f"        answer: {snippet}", flush=True)
-        if "TimeoutError" in result["error"]:
+        for repeat_index in range(args.repeat):
+            result = request_case(args.url, args.model, case, args.request_timeout)
+            result["repeat_index"] = repeat_index
+            results.append(result)
+            status = "PASS" if result["passed"] else "FAIL"
+            repeat_label = (
+                f" repeat={repeat_index + 1}/{args.repeat}"
+                if args.repeat > 1
+                else ""
+            )
             print(
-                "# stopping after timeout to avoid concurrent-limit follow-up errors",
+                f"[{status}] {case.name}{repeat_label} "
+                f"pt={result['prompt_tokens']} "
+                f"ct={result['completion_tokens']} "
+                f"lat={result['latency_s']:.1f}s "
+                f"canonical={result['canonical']!r}",
                 flush=True,
             )
+            if result["error"]:
+                print(f"        error: {result['error']}", flush=True)
+            else:
+                snippet = normalize_text(result["content"])[:120]
+                print(f"        answer: {snippet}", flush=True)
+            if "TimeoutError" in result["error"]:
+                print(
+                    "# stopping after timeout to avoid concurrent-limit follow-up errors",
+                    flush=True,
+                )
+                timed_out = True
+                break
+        if timed_out:
             break
 
     report = {
         "model": args.model,
         "url": args.url,
         "created_at": datetime.now(timezone.utc).isoformat(),
+        "repeat": args.repeat,
         "passed": all(item["passed"] for item in results),
         "cases": results,
     }
@@ -360,6 +399,7 @@ def main() -> int:
     run.add_argument("--model", default="DeepSeek-V4-Flash")
     run.add_argument("--output")
     run.add_argument("--request-timeout", type=float, default=300.0)
+    run.add_argument("--repeat", type=int, default=1)
     run.add_argument(
         "--suite",
         choices=("smoke", "extended", "long_decode", "all"),

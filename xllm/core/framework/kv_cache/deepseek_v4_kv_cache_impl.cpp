@@ -73,6 +73,28 @@ std::vector<int64_t> dsv4_block_shape(int64_t block_count,
 #endif
 }
 
+torch::Tensor create_mate_model1_cache(int64_t block_count,
+                                       int64_t block_size,
+                                       const torch::Device& device) {
+#if defined(XLLM_TORCH_MUSA)
+  const int64_t page_stride = dsv4_mate_model1_page_stride(block_size);
+  auto storage = torch::empty(
+      {block_count * page_stride},
+      torch::TensorOptions().dtype(torch::kUInt8).device(device));
+  return storage.as_strided(
+      {block_count, block_size, 1, kDsv4MateModel1BytesPerToken},
+      {page_stride,
+       kDsv4MateModel1BytesPerToken,
+       kDsv4MateModel1BytesPerToken,
+       1});
+#else
+  (void)block_count;
+  (void)block_size;
+  (void)device;
+  return torch::Tensor();
+#endif
+}
+
 std::string tensor_shape_string(const torch::Tensor& tensor) {
   if (!tensor.defined()) {
     return "undefined";
@@ -87,9 +109,11 @@ std::string tensor_shape_string(const torch::Tensor& tensor) {
 DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
     const DeepSeekV4KVCacheTensors& tensors)
     : key_cache_(tensors.key_cache),
+      mate_key_cache_(tensors.mate_key_cache),
       index_cache_(tensors.index_cache),
       indexer_cache_scale_(tensors.indexer_cache_scale),
       swa_cache_(tensors.swa_cache),
+      mate_extra_k_cache_(tensors.mate_extra_k_cache),
       compress_kv_state_(tensors.compress_kv_state),
       compress_score_state_(tensors.compress_score_state),
       compress_index_kv_state_(tensors.compress_index_kv_state),
@@ -99,6 +123,14 @@ torch::Tensor DeepSeekV4KVCacheImpl::get_k_cache() const { return key_cache_; }
 
 torch::Tensor DeepSeekV4KVCacheImpl::get_index_cache() const {
   return index_cache_;
+}
+
+torch::Tensor DeepSeekV4KVCacheImpl::get_mate_key_cache() const {
+  return mate_key_cache_;
+}
+
+torch::Tensor DeepSeekV4KVCacheImpl::get_mate_extra_k_cache() const {
+  return mate_extra_k_cache_;
 }
 
 torch::Tensor DeepSeekV4KVCacheImpl::get_indexer_cache_scale() const {
@@ -133,11 +165,17 @@ std::vector<std::vector<int64_t>> DeepSeekV4KVCacheImpl::get_shapes() const {
   if (key_cache_.defined()) {
     shapes.emplace_back(key_cache_.sizes().vec());
   }
+  if (mate_key_cache_.defined()) {
+    shapes.emplace_back(mate_key_cache_.sizes().vec());
+  }
   if (index_cache_.defined()) {
     shapes.emplace_back(index_cache_.sizes().vec());
   }
   if (swa_cache_.defined()) {
     shapes.emplace_back(swa_cache_.sizes().vec());
+  }
+  if (mate_extra_k_cache_.defined()) {
+    shapes.emplace_back(mate_extra_k_cache_.sizes().vec());
   }
   return shapes;
 }
@@ -145,10 +183,14 @@ std::vector<std::vector<int64_t>> DeepSeekV4KVCacheImpl::get_shapes() const {
 void DeepSeekV4KVCacheImpl::swap_blocks(torch::Tensor& src_tensor,
                                         torch::Tensor& dst_tensor) {
   key_cache_ = swap_tensor_blocks(key_cache_, src_tensor, dst_tensor);
+  mate_key_cache_ =
+      swap_tensor_blocks(mate_key_cache_, src_tensor, dst_tensor);
   index_cache_ = swap_tensor_blocks(index_cache_, src_tensor, dst_tensor);
   indexer_cache_scale_ =
       swap_tensor_blocks(indexer_cache_scale_, src_tensor, dst_tensor);
   swa_cache_ = swap_tensor_blocks(swa_cache_, src_tensor, dst_tensor);
+  mate_extra_k_cache_ =
+      swap_tensor_blocks(mate_extra_k_cache_, src_tensor, dst_tensor);
   compress_kv_state_ =
       swap_tensor_blocks(compress_kv_state_, src_tensor, dst_tensor);
   compress_score_state_ =
@@ -214,6 +256,10 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
         torch::empty(dsv4_block_shape(
                          c4_count, block_size, n_heads, cache_head_dim),
                      cache_options);
+    if (use_dsv4_musa_mate_fused_dsa_cache()) {
+      tensors.mate_key_cache =
+          create_mate_model1_cache(c4_count, block_size, create_options.device());
+    }
     tensors.index_cache = torch::empty(
         dsv4_block_shape(c4_count, block_size, index_n_heads, index_head_dim),
         index_options);
@@ -225,6 +271,10 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
         torch::empty(dsv4_block_shape(
                          swa_count, block_size, n_heads, cache_head_dim),
                      cache_options);
+    if (use_dsv4_musa_mate_fused_dsa_cache()) {
+      tensors.mate_extra_k_cache = create_mate_model1_cache(
+          swa_count, block_size, create_options.device());
+    }
     tensors.compress_kv_state =
         torch::empty({swa_count, block_size, 2 * head_dim}, state_options);
     tensors.compress_score_state =
@@ -253,9 +303,11 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
   }
 
   tensors.key_cache = cast_to_nd_format(tensors.key_cache);
+  tensors.mate_key_cache = cast_to_nd_format(tensors.mate_key_cache);
   tensors.index_cache = cast_to_nd_format(tensors.index_cache);
   tensors.indexer_cache_scale = cast_to_nd_format(tensors.indexer_cache_scale);
   tensors.swa_cache = cast_to_nd_format(tensors.swa_cache);
+  tensors.mate_extra_k_cache = cast_to_nd_format(tensors.mate_extra_k_cache);
   tensors.compress_kv_state = cast_to_nd_format(tensors.compress_kv_state);
   tensors.compress_score_state =
       cast_to_nd_format(tensors.compress_score_state);
@@ -273,10 +325,14 @@ std::string dsv4_shape_summary(const DeepSeekV4KVCacheTensors& tensors,
     summary << "swa_cache=" << tensor_shape_string(tensors.swa_cache);
   } else if (compress_ratio == 4) {
     summary << "key_cache=" << tensor_shape_string(tensors.key_cache)
+            << ", mate_key_cache="
+            << tensor_shape_string(tensors.mate_key_cache)
             << ", index_cache=" << tensor_shape_string(tensors.index_cache)
             << ", indexer_cache_scale="
             << tensor_shape_string(tensors.indexer_cache_scale)
             << ", swa_cache=" << tensor_shape_string(tensors.swa_cache)
+            << ", mate_extra_k_cache="
+            << tensor_shape_string(tensors.mate_extra_k_cache)
             << ", compress_kv_state="
             << tensor_shape_string(tensors.compress_kv_state)
             << ", compress_score_state="

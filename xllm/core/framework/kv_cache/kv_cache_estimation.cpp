@@ -177,7 +177,10 @@ Dsv4KVCacheEstimateCost estimate_dsv4_kv_cache_cost(
       cache_cost.swa_count *
       (block_size * cache_head_dim * dtype_size +
        block_size * (2 * head_dim * float32_size) * 2 +
-       block_size * (2 * index_head_dim * float32_size) * 2);
+       block_size * (2 * index_head_dim * float32_size) * 2 +
+       (use_dsv4_musa_mate_fused_dsa_cache()
+            ? dsv4_mate_model1_page_stride(block_size)
+            : 0));
   const int64_t swa_bytes_per_c128_layer =
       cache_cost.swa_count * (block_size * cache_head_dim * dtype_size +
                               block_size * head_dim * float32_size * 2);
@@ -194,7 +197,10 @@ Dsv4KVCacheEstimateCost estimate_dsv4_kv_cache_cost(
   const int64_t bytes_per_c4_block =
       block_size *
       (cache_head_dim * dtype_size +
-       index_head_dim * cache_policy.index_dtype_size + scale_bytes);
+       index_head_dim * cache_policy.index_dtype_size + scale_bytes) +
+      (use_dsv4_musa_mate_fused_dsa_cache()
+           ? dsv4_mate_model1_page_stride(block_size)
+           : 0);
   const int64_t bytes_per_c128_block =
       block_size * cache_head_dim * dtype_size;
 

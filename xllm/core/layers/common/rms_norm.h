@@ -57,6 +57,7 @@ class RMSNormImpl : public torch::nn::Module {
   int64_t norm_dim_;
   double eps_;
   std::string mode_;
+  mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(RMSNorm);
 

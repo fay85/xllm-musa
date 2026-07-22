@@ -106,7 +106,7 @@ inline torch::Tensor maybe_to_device(const torch::Tensor& tensor,
 
 inline bool deepseek_v4_uses_acl_graph(
     const xllm::ModelInputParams& input_params) {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(XLLM_TORCH_MUSA)
   return ::xllm::ExecutionConfig::get_instance().enable_graph() &&
          input_params.enable_graph;
 #else
@@ -321,9 +321,20 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
     torch::Tensor packed_metadata_buffer;
     torch::Tensor attn_mask;
     torch::Tensor start_pos;
+    torch::Tensor cos;
+    torch::Tensor sin;
+    torch::Tensor c4_cos;
+    torch::Tensor c4_sin;
+    torch::Tensor c128_cos;
+    torch::Tensor c128_sin;
+    torch::Tensor c4_input_cos;
+    torch::Tensor c4_input_sin;
+    torch::Tensor c128_input_cos;
+    torch::Tensor c128_input_sin;
   };
 
   DSAMetadataPersistent dsa_metadata_persistent;
+  std::shared_ptr<layer::AttentionMetadata> attention_metadata;
 };
 
 // Group key: (ratio, type, block_size) -> group_id
@@ -627,8 +638,30 @@ class DeepseekV4ModelImpl
         dynamic_cast<DeepseekV4GraphMetadataState*>(state);
     CHECK(deepseek_v4_state != nullptr)
         << "DeepSeek V4 received incompatible graph metadata state";
+    const int64_t hidden_size = hc_head_fn_.size(1) / hc_mult_;
+    const std::vector<int64_t> hc_output_shape = {
+        positions.size(0), hidden_size};
+    const bool workspace_shape_changed =
+        !hc_head_graph_output_.defined() ||
+        hc_head_graph_output_.sizes().vec() != hc_output_shape ||
+        hc_head_graph_output_.device() != norm_->weight().device() ||
+        hc_head_graph_output_.scalar_type() != norm_->weight().scalar_type();
+    if (workspace_shape_changed) {
+      for (auto& layer : layers_) {
+        layer->prepare_graph_workspace(positions.size(0));
+      }
+      hc_head_graph_output_ =
+          torch::empty(hc_output_shape, norm_->weight().options());
+    }
     auto modified_input_params = input_params;
-    if (modified_input_params.meta.actual_num_sequences == 0) {
+    const auto& graph_q_lens =
+        modified_input_params.attention.host.q_seq_lens;
+    const bool has_no_graph_query_tokens =
+        graph_q_lens.empty() ||
+        std::all_of(graph_q_lens.begin(), graph_q_lens.end(),
+                    [](int32_t len) { return len <= 0; });
+    if (modified_input_params.meta.actual_num_sequences == 0 ||
+        has_no_graph_query_tokens) {
       // Graph metadata must keep the bucket-shaped sequence count used during
       // capture/replay. The normal empty-DP fallback intentionally shrinks the
       // request to one dummy token for eager/forward execution; using it here
@@ -657,10 +690,16 @@ class DeepseekV4ModelImpl
       }
       copy_to_graph_packed_metadata_buffer(
           dsa, deepseek_v4_state->dsa_metadata_persistent, positions.device());
+#if defined(XLLM_TORCH_MUSA)
+      constexpr bool kBuildGraphRopeOutsideCapture = true;
+#else
+      constexpr bool kBuildGraphRopeOutsideCapture = false;
+#endif
       prepare_dsa_metadata_for_forward(*attn_metadata,
                                        positions.device(),
                                        /*pack_metadata=*/false,
-                                       /*build_rope=*/false);
+                                       /*build_rope=*/
+                                       kBuildGraphRopeOutsideCapture);
     }
     input_params.attn_metadata = persist_graph_attention_metadata(
         *deepseek_v4_state, std::move(attn_metadata));
@@ -879,7 +918,7 @@ class DeepseekV4ModelImpl
                   << " h=" << deepseek_v4_tensor_shape_string(h);
       }
     }
-    h = hc_head(h);
+    h = hc_head(h, acl_graph_forward);
     auto [hidden_states, residual_out] = norm_(h, std::nullopt);
     if (trace_model) {
       LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
@@ -971,7 +1010,9 @@ class DeepseekV4ModelImpl
       layer::DSAMetadata& dsa,
       DeepseekV4GraphMetadataState::DSAMetadataPersistent& persistent,
       const torch::Device& runtime_device) {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(XLLM_TORCH_MUSA)
+    LOG(INFO) << "[DSV4_GRAPH] packing metadata to persistent buffer, device="
+              << runtime_device;
     if (runtime_device.is_cpu() ||
         runtime_device.type() != c10::DeviceType::PrivateUse1) {
       deepseek_v4_move_dsa_metadata_to_device(dsa, runtime_device);
@@ -981,6 +1022,8 @@ class DeepseekV4ModelImpl
     std::vector<DeepseekV4PackedTensorSpec> specs;
     deepseek_v4_collect_cpu_metadata_tensors(dsa, runtime_device, specs);
     const size_t total_bytes = deepseek_v4_layout_packed_tensor_specs(specs);
+    LOG(INFO) << "[DSV4_GRAPH] metadata specs=" << specs.size()
+              << ", bytes=" << total_bytes;
     if (total_bytes == 0) {
       return;
     }
@@ -1033,9 +1076,11 @@ class DeepseekV4ModelImpl
                /*start=*/0,
                /*end=*/static_cast<int64_t>(total_bytes))
         .copy_(host_buffer, /*non_blocking=*/true);
+    LOG(INFO) << "[DSV4_GRAPH] copied packed metadata to device buffer";
     dsa.packed_metadata_buffer = persistent.packed_metadata_buffer.slice(
         /*dim=*/0, /*start=*/0, /*end=*/static_cast<int64_t>(total_bytes));
     deepseek_v4_bind_packed_tensor_views(specs, dsa.packed_metadata_buffer);
+    LOG(INFO) << "[DSV4_GRAPH] bound packed metadata views";
 #else
     (void)persistent;
     deepseek_v4_move_dsa_metadata_to_device(dsa, runtime_device);
@@ -1108,8 +1153,38 @@ class DeepseekV4ModelImpl
         copy_to_persistent_tensor(dsa.attn_mask, persistent.attn_mask);
     dsa.start_pos =
         copy_to_persistent_tensor(dsa.start_pos, persistent.start_pos);
+    dsa.cos = copy_to_persistent_tensor(dsa.cos, persistent.cos);
+    dsa.sin = copy_to_persistent_tensor(dsa.sin, persistent.sin);
+    dsa.c4_cos = copy_to_persistent_tensor(dsa.c4_cos, persistent.c4_cos);
+    dsa.c4_sin = copy_to_persistent_tensor(dsa.c4_sin, persistent.c4_sin);
+    dsa.c128_cos =
+        copy_to_persistent_tensor(dsa.c128_cos, persistent.c128_cos);
+    dsa.c128_sin =
+        copy_to_persistent_tensor(dsa.c128_sin, persistent.c128_sin);
+    dsa.c4_input_cos =
+        copy_to_persistent_tensor(dsa.c4_input_cos, persistent.c4_input_cos);
+    dsa.c4_input_sin =
+        copy_to_persistent_tensor(dsa.c4_input_sin, persistent.c4_input_sin);
+    dsa.c128_input_cos = copy_to_persistent_tensor(
+        dsa.c128_input_cos, persistent.c128_input_cos);
+    dsa.c128_input_sin = copy_to_persistent_tensor(
+        dsa.c128_input_sin, persistent.c128_input_sin);
 
-    return metadata;
+    if (!state.attention_metadata) {
+      state.attention_metadata = std::move(metadata);
+    } else {
+      // External piecewise runners retain a pointer to this object. Update its
+      // contents in place so replay observes current KV lengths and block
+      // tables without invalidating the captured runner references.
+      auto persistent_dsa = state.attention_metadata->dsa_metadata;
+      *state.attention_metadata = std::move(*metadata);
+      if (persistent_dsa && state.attention_metadata->dsa_metadata) {
+        *persistent_dsa =
+            std::move(*state.attention_metadata->dsa_metadata);
+        state.attention_metadata->dsa_metadata = std::move(persistent_dsa);
+      }
+    }
+    return state.attention_metadata;
   }
 
   void fill_empty_dp_rank_input_params(
@@ -1178,6 +1253,12 @@ class DeepseekV4ModelImpl
     params.attn_metadata = nullptr;
     const int64_t metadata_batch_size =
         std::max<int64_t>(params.meta.num_sequences, 1);
+    // Capture must execute the bucket-shaped decode path. Leaving
+    // actual_num_sequences at zero makes normalize_graph_metadata_input_params
+    // clear every host q/kv length, so the captured graph contains no
+    // attention/cache work and cannot be used for a real replay.
+    params.meta.actual_num_sequences =
+        static_cast<int32_t>(metadata_batch_size);
     // See fill_empty_dp_rank_input_params: the dummy kv length must be able to
     // hold the configured sparse top-k / sliding window, otherwise the DSA
     // metadata AICPU kernels reject cmp_topk/sparse_count > kv_len.
@@ -1341,7 +1422,17 @@ class DeepseekV4ModelImpl
       bool rebuild_precomputed_metadata,
       std::unordered_map<int32_t, layer::DeepseekV4RotaryEmbedding::CosSinPair>&
           input_rope_by_ratio) const {
-    build_dsa_rope_metadata(dsa, &input_rope_by_ratio);
+    const bool reuse_graph_rope =
+        params.enable_graph && dsa.cos.defined() && dsa.sin.defined() &&
+        dsa.c4_input_cos.defined() && dsa.c4_input_sin.defined() &&
+        dsa.c128_input_cos.defined() && dsa.c128_input_sin.defined();
+    if (reuse_graph_rope) {
+      input_rope_by_ratio[1] = {dsa.cos, dsa.sin};
+      input_rope_by_ratio[4] = {dsa.c4_input_cos, dsa.c4_input_sin};
+      input_rope_by_ratio[128] = {dsa.c128_input_cos, dsa.c128_input_sin};
+    } else {
+      build_dsa_rope_metadata(dsa, &input_rope_by_ratio);
+    }
     if (rebuild_precomputed_metadata || !dsa.c1_metadata.defined() ||
         !dsa.c4_metadata.defined() || !dsa.c128_metadata.defined() ||
         !dsa.qli_metadata.defined()) {
@@ -1579,7 +1670,33 @@ class DeepseekV4ModelImpl
         xllm::kernel::quant_lightning_indexer_metadata(qli_params);
   }
 
-  torch::Tensor hc_head(const torch::Tensor& x) {
+  torch::Tensor hc_head(const torch::Tensor& x, bool graph_mode) {
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    const char* fused_hc_head_env =
+        std::getenv("XLLM_DSV4_MUSA_FUSED_HC_HEAD");
+    const bool fused_hc_head_enabled =
+        graph_mode ||
+        (fused_hc_head_env != nullptr &&
+         std::string(fused_hc_head_env) != "0" &&
+         std::string(fused_hc_head_env) != "false" &&
+         std::string(fused_hc_head_env) != "FALSE");
+    if (fused_hc_head_enabled) {
+      kernel::DeepseekV4HcHeadParams params;
+      params.x = x;
+      params.hc_fn = hc_head_fn_;
+      params.hc_base = hc_head_base_;
+      params.hc_scale = hc_head_scale_;
+      params.norm_eps = norm_eps_;
+      params.hc_eps = hc_eps_;
+      if (graph_mode) {
+        CHECK(hc_head_graph_output_.defined());
+        params.output = hc_head_graph_output_;
+      }
+      return kernel::deepseek_v4_hc_head(params);
+    }
+#else
+    (void)graph_mode;
+#endif
     auto x_float = x.to(torch::kFloat32);
     auto x_flatten = x_float.flatten(-2, -1);
     auto rsqrt = torch::rsqrt(x_flatten.pow(2).mean(-1, true) + norm_eps_);
@@ -1609,6 +1726,7 @@ class DeepseekV4ModelImpl
   torch::Device device_{torch::kCPU};
   int32_t trace_rank_ = 0;
   int32_t trace_world_size_ = 1;
+  torch::Tensor hc_head_graph_output_;
 
   // DSA cache group info: built once at model init from compress_ratios
   // caches_info_[layer_id] = vector of DSACacheInfo for each cache in that

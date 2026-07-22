@@ -18,11 +18,17 @@ limitations under the License.
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
 
 #include "cuda_ops_api.h"
 #include "device_utils.cuh"
@@ -32,6 +38,7 @@ namespace xllm::kernel::cuda {
 namespace {
 
 constexpr int32_t kDecodeAttentionBlockSize = 256;
+constexpr int32_t kMateCacheTransferBlockSize = 256;
 constexpr int64_t kWarpFusedSafeMaxTotalLen = 512;
 
 bool env_enabled(const char* name, bool default_value = false) {
@@ -67,6 +74,113 @@ std::string dsv4_mate_flashmla_uri() {
   const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_FLASHMLA_URI");
   return value == nullptr || std::string(value).empty() ? "mla_ops"
                                                         : std::string(value);
+}
+
+bool dsv4_mate_fused_dsa_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_MATE_FUSED_DSA");
+}
+
+bool dsv4_mate_fused_dsa_h8_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8", false);
+}
+
+bool dsv4_mate_fused_dsa_trace_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_MATE_FUSED_DSA_TRACE");
+}
+
+std::string dsv4_mate_fused_dsa_uri(int64_t heads) {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA_URI");
+  if (value != nullptr && !std::string(value).empty()) {
+    return std::string(value);
+  }
+  return "dsa_model1_h" + std::to_string(heads) +
+         "_topk512_extra128_bs128";
+}
+
+std::string dsv4_mate_prefill_uri(int64_t heads,
+                                  int64_t compiled_compressed_kv_len) {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_PREFILL_URI");
+  if (value != nullptr && !std::string(value).empty()) {
+    return std::string(value);
+  }
+  std::string uri = "dsa_model1_prefill_h" + std::to_string(heads) +
+                    "_topk512_pack" + std::to_string(64 / heads);
+  if (compiled_compressed_kv_len != 512) {
+    uri += "_c" + std::to_string(compiled_compressed_kv_len);
+  }
+  return uri;
+}
+
+std::string dsv4_mate_c4_prefill_uri(int64_t heads) {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_C4_PREFILL_URI");
+  if (value != nullptr && !std::string(value).empty()) {
+    return std::string(value);
+  }
+  return "dsa_model1_c4_prefill_h" + std::to_string(heads) + "_topk640";
+}
+
+int64_t dsv4_mate_c4_prefill_h8_max_seq_len() {
+  const char* value =
+      std::getenv("XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_MAX_SEQ_LEN");
+  if (value == nullptr || std::string(value).empty()) {
+    return int64_t{512};
+  }
+  return std::max<int64_t>(std::atoll(value), 0);
+}
+
+bool dsv4_mate_c4_prefill_h8_use_h16() {
+  return env_enabled("XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_USE_H16", true);
+}
+
+int64_t dsv4_mate_prefill_override_compressed_kv_len() {
+  const char* value =
+      std::getenv("XLLM_DSV4_MUSA_MATE_PREFILL_COMPILED_KV_LEN");
+  if (value == nullptr || std::string(value).empty()) {
+    return int64_t{512};
+  }
+  return std::max<int64_t>(std::atoll(value), 1);
+}
+
+int64_t dsv4_mate_prefill_max_seq_len() {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_PREFILL_MAX_SEQ_LEN");
+  if (value == nullptr || std::string(value).empty()) {
+    return int64_t{4096};
+  }
+  return std::max<int64_t>(std::atoll(value), 0);
+}
+
+int dsv4_mate_prefill_redundant_runs() {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_PREFILL_REDUNDANT_RUNS");
+  if (value == nullptr || std::string(value).empty()) {
+    return 1;
+  }
+  return std::atoi(value) == 1 ? 1 : 3;
+}
+
+std::string dsv4_mate_metadata_uri() {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_METADATA_URI");
+  return value == nullptr || std::string(value).empty() ? "mla_ops"
+                                                        : std::string(value);
+}
+
+bool dsv4_c128_device_metadata_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_C128_DEVICE_METADATA", true);
+}
+
+std::string dsv4_tilelang_runtime_library() {
+  const char* value =
+      std::getenv("XLLM_DSV4_MUSA_TILELANG_RUNTIME_LIBRARY");
+  return value == nullptr || std::string(value).empty()
+             ? "/usr/local/lib/python3.10/dist-packages/tilelang/lib/libtvm.so"
+             : std::string(value);
+}
+
+std::string dsv4_tilelang_library() {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_TILELANG_LIBRARY");
+  return value == nullptr || std::string(value).empty()
+             ? "/usr/local/lib/python3.10/dist-packages/tilelang/lib/"
+               "libtilelang.so"
+             : std::string(value);
 }
 
 ffi::Optional<ffi::Function> try_get_dsv4_mate_flashmla_function(
@@ -118,13 +232,318 @@ bool dsv4_mate_flashmla_direct_enabled() {
   return normalized != "0" && normalized != "false" && normalized != "FALSE";
 }
 
+bool dsv4_mate_flashmla_zero_copy_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_ZERO_COPY", false);
+}
+
 int64_t dsv4_mate_flashmla_max_kv_len() {
   const char* value =
       std::getenv("XLLM_DSV4_MUSA_MATE_FLASHMLA_MAX_KV_LEN");
   if (value == nullptr || std::string(value).empty()) {
-    return int64_t{64};
+    return int64_t{4096};
   }
   return std::max<int64_t>(std::atoll(value), 0);
+}
+
+int64_t dsv4_mate_flashmla_min_kv_len() {
+  const char* value =
+      std::getenv("XLLM_DSV4_MUSA_MATE_FLASHMLA_MIN_KV_LEN");
+  if (value == nullptr || std::string(value).empty()) {
+    return int64_t{192};
+  }
+  return std::max<int64_t>(std::atoll(value), 0);
+}
+
+struct Dsv4MateFlashMlaWorkspace {
+  c10::DeviceIndex device = -1;
+  torch::ScalarType dtype = torch::kFloat32;
+  int64_t num_heads = 0;
+  int64_t page_capacity = 0;
+  torch::Tensor page_table;
+  torch::Tensor cache_seqlens;
+  torch::Tensor q_latent;
+  torch::Tensor q_rope;
+  torch::Tensor output;
+  torch::Tensor softmax_lse;
+};
+
+Dsv4MateFlashMlaWorkspace& dsv4_mate_flashmla_workspace(
+    const torch::Tensor& q,
+    int64_t mate_pages) {
+  thread_local Dsv4MateFlashMlaWorkspace workspace;
+  const bool shape_changed = workspace.device != q.device().index() ||
+                             workspace.dtype != q.scalar_type() ||
+                             workspace.num_heads != q.size(1);
+  if (shape_changed) {
+    workspace.device = q.device().index();
+    workspace.dtype = q.scalar_type();
+    workspace.num_heads = q.size(1);
+    workspace.q_latent =
+        torch::empty({1, 1, q.size(1), 512}, q.options());
+    workspace.q_rope = torch::empty({1, 1, q.size(1), 64}, q.options());
+    workspace.output = torch::empty_like(workspace.q_latent);
+    workspace.softmax_lse = torch::empty(
+        {1, 1, q.size(1)},
+        torch::TensorOptions()
+            .dtype(torch::kFloat32)
+            .device(q.device()));
+    workspace.cache_seqlens = torch::empty(
+        {1},
+        torch::TensorOptions().dtype(torch::kInt32).device(q.device()));
+  }
+  if (workspace.page_capacity < mate_pages || shape_changed) {
+    workspace.page_capacity = mate_pages;
+    workspace.page_table = torch::empty(
+        {1, mate_pages},
+        torch::TensorOptions().dtype(torch::kInt32).device(q.device()));
+  }
+  return workspace;
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
+    dsv4_compact_mate_cache_kernel(
+        const scalar_t* __restrict__ source,
+        scalar_t* __restrict__ destination,
+        const int32_t* __restrict__ block_table,
+        int64_t sequence_index,
+        int64_t kv_len,
+        int64_t source_page_size,
+        int64_t source_num_blocks,
+        int64_t max_blocks_per_seq,
+        int64_t output_rows,
+        int64_t row_width) {
+  const int64_t row = blockIdx.x;
+  if (row >= output_rows) {
+    return;
+  }
+
+  constexpr int64_t kMatePageSize = 64;
+  const int64_t used_pages = (kv_len + kMatePageSize - 1) / kMatePageSize;
+  int64_t logical_token = row;
+  bool copy_row = logical_token < kv_len;
+  // Mate's non-ASM kernel may prefetch one page beyond the active prefix. For
+  // an exact page boundary, preserve the old bridge behavior by duplicating
+  // the last active page; for a partial page, all rows after kv_len stay zero.
+  if (!copy_row && kv_len % kMatePageSize == 0 &&
+      row / kMatePageSize == used_pages) {
+    logical_token = kv_len - kMatePageSize + row % kMatePageSize;
+    copy_row = true;
+  }
+
+  int64_t source_row = -1;
+  if (copy_row) {
+    const int64_t source_page = logical_token / source_page_size;
+    const int64_t source_offset = logical_token % source_page_size;
+    if (source_page < max_blocks_per_seq && source_offset >= 0 &&
+        source_offset < source_page_size) {
+      const int64_t block_id = static_cast<int64_t>(
+          block_table[sequence_index * max_blocks_per_seq + source_page]);
+      if (block_id >= 0 && block_id < source_num_blocks) {
+        source_row = block_id * source_page_size + source_offset;
+      }
+    }
+  }
+
+  scalar_t* destination_row = destination + row * row_width;
+  if (source_row < 0) {
+    for (int64_t col = threadIdx.x; col < row_width; col += blockDim.x) {
+      destination_row[col] = static_cast<scalar_t>(0);
+    }
+    return;
+  }
+
+  const scalar_t* source_row_ptr = source + source_row * row_width;
+  for (int64_t col = threadIdx.x; col < row_width; col += blockDim.x) {
+    destination_row[col] = source_row_ptr[col];
+  }
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
+    dsv4_prepare_zero_copy_mate_cache_kernel(
+        scalar_t* __restrict__ source_cache,
+        const int32_t* __restrict__ source_block_table,
+        int32_t* __restrict__ mate_page_table,
+        const scalar_t* __restrict__ q,
+        scalar_t* __restrict__ q_latent,
+        scalar_t* __restrict__ q_rope,
+        int32_t* __restrict__ cache_seqlens,
+        int64_t sequence_index,
+        int64_t source_max_blocks_per_sequence,
+        int64_t source_page_size,
+        int64_t source_num_blocks,
+        int64_t mate_pages,
+        int64_t kv_len,
+        int64_t row_width,
+        int64_t num_heads) {
+  constexpr int64_t kMatePageSize = 64;
+  const int64_t mate_page = blockIdx.x;
+  if (mate_page < mate_pages && threadIdx.x == 0) {
+    const int64_t logical_token = mate_page * kMatePageSize;
+    const int64_t source_page = logical_token / source_page_size;
+    const int64_t source_subpage =
+        (logical_token % source_page_size) / kMatePageSize;
+    const int64_t physical_page = static_cast<int64_t>(source_block_table[
+        sequence_index * source_max_blocks_per_sequence + source_page]);
+    const int64_t subpages_per_source_page =
+        source_page_size / kMatePageSize;
+    mate_page_table[mate_page] =
+        physical_page < 0
+            ? -1
+            : static_cast<int32_t>(physical_page * subpages_per_source_page +
+                                   source_subpage);
+  }
+
+  const int64_t head = blockIdx.x;
+  if (head < num_heads) {
+    for (int64_t dim = threadIdx.x; dim < 512; dim += blockDim.x) {
+      q_latent[head * 512 + dim] =
+          dim < 448 ? q[head * 512 + dim] : static_cast<scalar_t>(0);
+    }
+    for (int64_t dim = threadIdx.x; dim < 64; dim += blockDim.x) {
+      q_rope[head * 64 + dim] = q[head * 512 + 448 + dim];
+    }
+  }
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    cache_seqlens[0] = static_cast<int32_t>(kv_len);
+  }
+
+  const int64_t tail_rows =
+      kv_len % kMatePageSize == 0 ? 0 : kMatePageSize - kv_len % kMatePageSize;
+  const int64_t tail_row = blockIdx.x;
+  if (tail_row >= tail_rows) {
+    return;
+  }
+  const int64_t logical_token = kv_len + tail_row;
+  const int64_t source_page = logical_token / source_page_size;
+  const int64_t source_offset = logical_token % source_page_size;
+  if (source_page >= source_max_blocks_per_sequence) {
+    return;
+  }
+  const int64_t physical_page = static_cast<int64_t>(source_block_table[
+      sequence_index * source_max_blocks_per_sequence + source_page]);
+  if (physical_page < 0 || physical_page >= source_num_blocks) {
+    return;
+  }
+  scalar_t* row = source_cache +
+                  (physical_page * source_page_size + source_offset) *
+                      row_width;
+  for (int64_t col = threadIdx.x; col < row_width; col += blockDim.x) {
+    row[col] = static_cast<scalar_t>(0);
+  }
+}
+
+std::tuple<torch::Tensor, torch::Tensor> dsv4_view_mate_cache(
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& q,
+    Dsv4MateFlashMlaWorkspace& workspace,
+    int64_t sequence_index,
+    int64_t kv_len) {
+  constexpr int64_t kMatePageSize = 64;
+  CHECK(cache.defined() && cache.is_contiguous());
+  CHECK(cache.dim() == 3 || cache.dim() == 4);
+  CHECK(cache.size(1) == 64 || cache.size(1) == 128);
+  CHECK_EQ(cache.size(-1), 576);
+  CHECK_EQ(block_table.scalar_type(), torch::kInt32);
+  CHECK(block_table.is_contiguous());
+  CHECK_GE(sequence_index, 0);
+  CHECK_LT(sequence_index, block_table.size(0));
+  CHECK_GT(kv_len, 0);
+
+  const int64_t mate_pages =
+      (kv_len + kMatePageSize - 1) / kMatePageSize;
+  const int64_t source_pages =
+      (kv_len + cache.size(1) - 1) / cache.size(1);
+  CHECK_LE(source_pages, block_table.size(1));
+  const int64_t subpages_per_source_page = cache.size(1) / kMatePageSize;
+  auto mate_cache = cache.view({cache.size(0) * subpages_per_source_page,
+                                kMatePageSize,
+                                1,
+                                cache.size(-1)});
+  auto page_table = workspace.page_table.narrow(
+      /*dim=*/1, /*start=*/0, /*length=*/mate_pages);
+  const int64_t tail_rows = kv_len % kMatePageSize == 0
+                                ? 0
+                                : kMatePageSize - kv_len % kMatePageSize;
+  const dim3 block(kMateCacheTransferBlockSize);
+  const dim3 grid(std::max<int64_t>(
+      {int64_t{1}, mate_pages, tail_rows, q.size(1)}));
+  DISPATCH_FLOATING_TYPES(cache.scalar_type(),
+                          "dsv4_prepare_zero_copy_mate_cache",
+                          [&] {
+    dsv4_prepare_zero_copy_mate_cache_kernel<scalar_t>
+        <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            cache.data_ptr<scalar_t>(),
+            block_table.data_ptr<int32_t>(),
+            page_table.data_ptr<int32_t>(),
+            q.data_ptr<scalar_t>(),
+            workspace.q_latent.data_ptr<scalar_t>(),
+            workspace.q_rope.data_ptr<scalar_t>(),
+            workspace.cache_seqlens.data_ptr<int32_t>(),
+            sequence_index,
+            block_table.size(1),
+            cache.size(1),
+            cache.size(0),
+            mate_pages,
+            kv_len,
+            cache.size(-1),
+            q.size(1));
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {mate_cache, page_table};
+}
+
+torch::Tensor dsv4_compact_mate_cache(const torch::Tensor& cache,
+                                      const torch::Tensor& block_table,
+                                      int64_t sequence_index,
+                                      int64_t kv_len) {
+  constexpr int64_t kMatePageSize = 64;
+  CHECK(cache.defined() && cache.is_contiguous());
+  CHECK(cache.dim() == 3 || cache.dim() == 4);
+  if (cache.dim() == 4) {
+    CHECK_EQ(cache.size(2), 1);
+  }
+  CHECK_EQ(cache.size(-1), 576);
+  CHECK_EQ(cache.numel(), cache.size(0) * cache.size(1) * cache.size(-1));
+  CHECK(block_table.scalar_type() == torch::kInt32);
+  CHECK(block_table.is_contiguous());
+  CHECK_GE(sequence_index, 0);
+  CHECK_LT(sequence_index, block_table.size(0));
+  CHECK_GT(kv_len, 0);
+  CHECK(cache.size(1) == 64 || cache.size(1) == 128);
+
+  const int64_t used_pages = (kv_len + kMatePageSize - 1) / kMatePageSize;
+  const int64_t source_pages =
+      (kv_len + cache.size(1) - 1) / cache.size(1);
+  CHECK_LE(source_pages, block_table.size(1));
+  const int64_t output_pages = used_pages + 1;
+  const int64_t row_width = cache.size(-1);
+  auto output_sizes = cache.sizes().vec();
+  output_sizes[0] = output_pages;
+  output_sizes[1] = kMatePageSize;
+  auto output = torch::empty(output_sizes, cache.options());
+  auto source_2d = cache.view({-1, row_width});
+  auto output_2d = output.view({-1, row_width});
+  const dim3 grid(output_2d.size(0));
+  const dim3 block(kMateCacheTransferBlockSize);
+  DISPATCH_FLOATING_TYPES(cache.scalar_type(), "dsv4_compact_mate_cache", [&] {
+    dsv4_compact_mate_cache_kernel<scalar_t>
+        <<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            source_2d.data_ptr<scalar_t>(),
+            output_2d.data_ptr<scalar_t>(),
+            block_table.data_ptr<int32_t>(),
+            sequence_index,
+            kv_len,
+            cache.size(1),
+            cache.size(0),
+            block_table.size(1),
+            output_2d.size(0),
+            row_width);
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return output;
 }
 
 void warn_dsv4_mate_flashmla_fallback(const std::string& reason) {
@@ -156,8 +575,9 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
   if (!dsv4_mate_flashmla_enabled()) {
     return torch::Tensor();
   }
+  const int64_t min_kv_len = dsv4_mate_flashmla_min_kv_len();
   const int64_t max_kv_len = dsv4_mate_flashmla_max_kv_len();
-  if (max_kv_len <= 0 || kv_len > max_kv_len) {
+  if (max_kv_len <= 0 || kv_len < min_kv_len || kv_len > max_kv_len) {
     return torch::Tensor();
   }
   if (q.dim() != 3 || q.size(0) != 1 || q.size(-1) != kModelHeadDim ||
@@ -181,91 +601,67 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
 
   try {
     const int64_t num_heads = q.size(1);
-    auto mate_cache = cache;
-    auto page_table =
+    auto source_block_table =
         block_table.slice(/*dim=*/0,
                           /*start=*/sequence_index,
                           /*end=*/sequence_index + 1)
             .to(q.device())
             .to(torch::kInt32)
             .contiguous();
-    if (cache.size(1) == kXllmPageSize) {
-      if (!cache.is_contiguous()) {
-        warn_dsv4_mate_flashmla_fallback(
-            "128-token cache must be contiguous for zero-copy page splitting");
-        return torch::Tensor();
-      }
-      auto split_sizes = cache.sizes().vec();
-      split_sizes[0] *= kXllmPageSize / kMatePageSize;
-      split_sizes[1] = kMatePageSize;
-      mate_cache = cache.view(split_sizes);
-
-      auto first_subpage = page_table * 2;
-      page_table = torch::stack({first_subpage, first_subpage + 1}, -1)
-                       .reshape({1, -1})
-                       .contiguous();
-    }
-    const int64_t used_pages =
-        (kv_len + kMatePageSize - 1) / kMatePageSize;
-    if (used_pages > page_table.size(1)) {
+    const int64_t source_page_size = cache.size(1);
+    const int64_t source_pages =
+        (kv_len + source_page_size - 1) / source_page_size;
+    if (source_pages > source_block_table.size(1)) {
       warn_dsv4_mate_flashmla_fallback(
-          "full-prefix attention exceeds the expanded page table");
+          "full-prefix attention exceeds the source page table");
       return torch::Tensor();
     }
-    auto used_page_ids = page_table.slice(/*dim=*/1,
-                                          /*start=*/0,
-                                          /*end=*/used_pages)
-                             .reshape({-1});
-    // Mate's non-ASM kernel derives PageCount from ckv.size(0), while xLLM's
-    // cache is globally over-provisioned. Compact the active prefix so cache
-    // and page-table extents agree. Keep one valid lookahead page for Mate's
-    // next-page prefetch, including prefixes that span multiple 64-token
-    // pages. The inactive copy is cleared below.
-    used_page_ids = torch::cat(
-        {used_page_ids, used_page_ids.slice(/*dim=*/0, /*start=*/used_pages - 1)},
-        /*dim=*/0);
-    mate_cache = mate_cache.index_select(
-        /*dim=*/0, used_page_ids.to(torch::kLong));
-    // xLLM allocates KV pages without initializing rows that have not been
-    // written yet. Mate may still load masked value rows from the final page,
-    // where 0 * NaN contaminates the output accumulator. The compact buffer is
-    // private to this launch, so clear only its inactive tail.
-    auto compact_rows = mate_cache.view(
-        {-1, mate_cache.size(-2), mate_cache.size(-1)});
-    if (kv_len < compact_rows.size(0)) {
-      compact_rows.slice(/*dim=*/0, /*start=*/kv_len).zero_();
+    const int64_t mate_pages =
+        (kv_len + kMatePageSize - 1) / kMatePageSize;
+    auto& flash_workspace =
+        dsv4_mate_flashmla_workspace(q, mate_pages + 1);
+    const bool zero_copy =
+        direct_mla && dsv4_mate_flashmla_zero_copy_enabled();
+    torch::Tensor mate_cache;
+    torch::Tensor page_table;
+    if (zero_copy) {
+      std::tie(mate_cache, page_table) = dsv4_view_mate_cache(
+          cache, source_block_table, q, flash_workspace, 0, kv_len);
+    } else {
+      // The compatibility bridge materializes the active prefix and clears
+      // rows that the non-ASM kernel may prefetch beyond the sequence.
+      mate_cache =
+          dsv4_compact_mate_cache(cache, source_block_table, 0, kv_len);
+      page_table = torch::arange(
+                       mate_cache.size(0),
+                       torch::TensorOptions()
+                           .dtype(torch::kInt32)
+                           .device(q.device()))
+                       .view({1, -1});
     }
-    page_table = torch::arange(
-                     used_page_ids.numel(),
-                     torch::TensorOptions()
-                         .dtype(torch::kInt32)
-                         .device(q.device()))
-                     .view({1, -1});
 
     auto q_4d = q.unsqueeze(1);
-    auto q_latent = torch::zeros(
-        {1, 1, num_heads, kMateLatentHeadDim}, q.options());
-    q_latent.slice(/*dim=*/-1, /*start=*/0, /*end=*/kNopeHeadDim)
-        .copy_(q_4d.slice(
-            /*dim=*/-1, /*start=*/0, /*end=*/kNopeHeadDim));
-    auto q_rope = q_4d.slice(/*dim=*/-1,
-                             /*start=*/kNopeHeadDim,
-                             /*end=*/kModelHeadDim)
-                      .contiguous();
+    auto q_latent = flash_workspace.q_latent;
+    auto q_rope = flash_workspace.q_rope;
+    auto cache_seqlens = flash_workspace.cache_seqlens;
+    if (!zero_copy) {
+      q_latent.zero_();
+      q_latent.slice(/*dim=*/-1, /*start=*/0, /*end=*/kNopeHeadDim)
+          .copy_(q_4d.slice(
+              /*dim=*/-1, /*start=*/0, /*end=*/kNopeHeadDim));
+      q_rope.copy_(q_4d.slice(/*dim=*/-1,
+                              /*start=*/kNopeHeadDim,
+                              /*end=*/kModelHeadDim));
+      cache_seqlens.fill_(kv_len);
+    }
     auto ckv = mate_cache.slice(/*dim=*/-1,
                                 /*start=*/0,
                                 /*end=*/kMateLatentHeadDim);
     auto kpe = mate_cache.slice(/*dim=*/-1,
                                 /*start=*/kMateLatentHeadDim,
                                 /*end=*/kMateCacheHeadDim);
-    auto cache_seqlens = torch::full(
-        {1},
-        kv_len,
-        torch::TensorOptions().dtype(torch::kInt32).device(q.device()));
-    auto output = torch::empty_like(q_latent);
-    auto softmax_lse = torch::empty(
-        {1, 1, num_heads},
-        torch::TensorOptions().dtype(torch::kFloat32).device(q.device()));
+    auto output = flash_workspace.output;
+    auto softmax_lse = flash_workspace.softmax_lse;
     torch::Tensor workspace;
     if (!direct_mla) {
       workspace = torch::empty(
@@ -340,6 +736,1056 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
     return model_output.squeeze(1).contiguous();
   } catch (const std::exception& ex) {
     warn_dsv4_mate_flashmla_fallback(ex.what());
+    return torch::Tensor();
+  }
+}
+
+bool ensure_dsv4_tilelang_musa_loader(std::string* reason) {
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  struct LoaderStatus {
+    bool loaded = false;
+    std::string reason;
+  };
+  static const LoaderStatus status = []() {
+    LoaderStatus result;
+    void* handle = dlopen(dsv4_tilelang_runtime_library().c_str(),
+                          RTLD_NOW | RTLD_GLOBAL);
+    if (handle == nullptr) {
+      const char* error = dlerror();
+      result.reason = "failed to load TileLang runtime: " +
+                      std::string(error == nullptr ? "unknown" : error);
+      return result;
+    }
+    handle = dlopen(dsv4_tilelang_library().c_str(), RTLD_LAZY | RTLD_GLOBAL);
+    if (handle == nullptr) {
+      const char* error = dlerror();
+      result.reason = "failed to load TileLang library: " +
+                      std::string(error == nullptr ? "unknown" : error);
+      return result;
+    }
+    result.loaded = true;
+    return result;
+  }();
+  if (!status.loaded && reason != nullptr) {
+    *reason = status.reason;
+  }
+  return status.loaded;
+#else
+  if (reason != nullptr) {
+    *reason = "Mate sparse MLA requires a MUSA build";
+  }
+  return false;
+#endif
+}
+
+ffi::Optional<ffi::Function> try_get_dsv4_mate_fused_dsa_function(
+    std::string* reason,
+    const std::string& uri) {
+  static auto* function_cache =
+      new std::unordered_map<std::string, ffi::Function>();
+  static std::mutex function_cache_mutex;
+  {
+    std::lock_guard<std::mutex> lock(function_cache_mutex);
+    auto cached = function_cache->find(uri);
+    if (cached != function_cache->end()) {
+      return cached->second;
+    }
+  }
+  if (!ensure_dsv4_tilelang_musa_loader(reason)) {
+    return ffi::Optional<ffi::Function>();
+  }
+  const char* ops_path = std::getenv("FLASHINFER_OPS_PATH");
+  if (ops_path == nullptr || std::string(ops_path).empty()) {
+    if (reason != nullptr) {
+      *reason = "FLASHINFER_OPS_PATH is not set";
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+  const std::string so_path = path_to_uri_so_lib(uri);
+  std::ifstream so_file(so_path);
+  if (!so_file.good()) {
+    if (reason != nullptr) {
+      *reason = "Mate MODEL1 module is missing: " + so_path;
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+  try {
+    auto function = get_module(uri)->GetFunction("main");
+    if (!function.defined()) {
+      if (reason != nullptr) {
+        *reason = "main is not exported by " + so_path;
+      }
+      return ffi::Optional<ffi::Function>();
+    }
+    std::lock_guard<std::mutex> lock(function_cache_mutex);
+    auto [it, inserted] = function_cache->emplace(uri, function.value());
+    return inserted ? function
+                    : ffi::Optional<ffi::Function>(it->second);
+  } catch (const std::exception& ex) {
+    if (reason != nullptr) {
+      *reason = "failed to load Mate MODEL1 module: " + std::string(ex.what());
+    }
+    return ffi::Optional<ffi::Function>();
+  }
+}
+
+bool dsv4_model1_metadata(const torch::Tensor& q,
+                          int64_t heads,
+                          const torch::Tensor& topk_length,
+                          const torch::Tensor& extra_topk_length,
+                          torch::Tensor* metadata,
+                          torch::Tensor* num_splits,
+                          std::string* reason) {
+  constexpr int64_t kTopk = 512;
+  constexpr int64_t kExtraTopk = 128;
+  const std::string uri = dsv4_mate_metadata_uri();
+  const std::string so_path = path_to_uri_so_lib(uri);
+  std::ifstream so_file(so_path);
+  if (!so_file.good()) {
+    if (reason != nullptr) {
+      *reason = "Mate metadata module is missing: " + so_path;
+    }
+    return false;
+  }
+  try {
+    auto function = get_module(uri)->GetFunction("get_mla_decoding_metadata");
+    if (!function.defined()) {
+      if (reason != nullptr) {
+        *reason = "get_mla_decoding_metadata is not exported by " + so_path;
+      }
+      return false;
+    }
+    const int64_t q_tokens_per_head_k = q.size(1) * heads;
+    if (!metadata->defined() || metadata->dim() != 2 ||
+        metadata->size(1) != 8 || metadata->device() != q.device() ||
+        !num_splits->defined() || num_splits->numel() != q.size(0) + 1 ||
+        num_splits->device() != q.device()) {
+      if (reason != nullptr) {
+        *reason = "Mate MODEL1 metadata workspace is not initialized";
+      }
+      return false;
+    }
+    auto ffi_q = to_ffi_tensor(q);
+    auto ffi_topk_length = to_ffi_tensor(topk_length);
+    auto ffi_extra_topk_length = to_ffi_tensor(extra_topk_length);
+    function.value()(
+        /*seqlens_k=*/ffi::Optional<ffi::Tensor>(),
+        /*num_q_tokens_per_head_k=*/q_tokens_per_head_k,
+        /*h_k=*/int64_t{1},
+        /*h_q=*/ffi::Optional<int64_t>(heads),
+        /*is_fp8_kvcache=*/true,
+        /*topk=*/ffi::Optional<int64_t>(kTopk),
+        /*tile_scheduler_metadata=*/
+        ffi::Optional<ffi::Tensor>(to_ffi_tensor(*metadata)),
+        /*num_splits=*/
+        ffi::Optional<ffi::Tensor>(to_ffi_tensor(*num_splits)),
+        /*q=*/ffi::Optional<ffi::TensorView>(
+            ffi::TensorView(ffi_q)),
+        /*bs=*/ffi::Optional<int64_t>(q.size(0)),
+        /*topk_length=*/
+        ffi::Optional<ffi::TensorView>(
+            ffi::TensorView(ffi_topk_length)),
+        /*extra_topk_length=*/
+        ffi::Optional<ffi::TensorView>(
+            ffi::TensorView(ffi_extra_topk_length)),
+        /*extra_topk=*/ffi::Optional<int64_t>(kExtraTopk));
+    return true;
+  } catch (const std::exception& ex) {
+    if (reason != nullptr) {
+      *reason = "failed to build Mate MODEL1 metadata: " +
+                std::string(ex.what());
+    }
+    return false;
+  }
+}
+
+torch::Tensor dsv4_model1_cache_bytes(const torch::Tensor& packed_cache) {
+  CHECK(packed_cache.defined());
+  CHECK_EQ(packed_cache.scalar_type(), torch::kUInt8);
+  CHECK_EQ(packed_cache.dim(), 4);
+  CHECK_EQ(packed_cache.size(2), 1);
+  CHECK_EQ(packed_cache.size(3), 584);
+  const int64_t page_stride = packed_cache.stride(0);
+  CHECK_GE(page_stride, packed_cache.size(1) * 584);
+  return packed_cache.as_strided({packed_cache.size(0), page_stride},
+                                 {page_stride, 1});
+}
+
+struct Dsv4MateModel1Workspace {
+  int64_t batch = 0;
+  int64_t heads = 0;
+  c10::DeviceIndex device = -1;
+  torch::Tensor indices;
+  torch::Tensor extra_indices;
+  torch::Tensor topk_length;
+  torch::Tensor extra_topk_length;
+  torch::Tensor metadata;
+  torch::Tensor num_splits;
+  torch::Tensor glse;
+  torch::Tensor output_partial;
+  torch::Tensor output;
+  torch::Tensor lse;
+  int64_t cached_topk_length = -1;
+  int64_t cached_extra_topk_length = -1;
+  bool metadata_valid = false;
+};
+
+struct Dsv4MatePrefillWorkspace {
+  int64_t seq_len = 0;
+  int64_t padded_seq_len = 0;
+  int64_t compressed_kv_len = 0;
+  int64_t heads = 0;
+  int64_t compiled_compressed_kv_len = 0;
+  c10::DeviceIndex device = -1;
+  torch::Tensor q_padded;
+  torch::Tensor indices;
+  torch::Tensor topk_length;
+  torch::Tensor row_masks;
+  torch::Tensor sink;
+  torch::Tensor combined_kv;
+  torch::Tensor output;
+  std::array<torch::Tensor, 3> output_runs;
+  torch::Tensor max_logits;
+  torch::Tensor lse;
+};
+
+// Build the fixed MODEL1 C128 sequence-pack metadata on device. The previous
+// path created the same 512-entry rows in a host vector and copied two tensors
+// to MUSA whenever the prefill shape changed.
+__global__ void XLLM_KERNEL_ATTR(256) dsv4_c128_prefill_metadata_kernel(
+    int32_t* __restrict__ indices,
+    int32_t* __restrict__ topk_length,
+    int64_t packed_seq,
+    int64_t token_pack,
+    int64_t compressed_len,
+    int64_t compiled_compressed_kv_len) {
+  constexpr int64_t kTopk = 512;
+  constexpr int64_t kCompressRatio = 128;
+  const int64_t pack = blockIdx.x;
+  if (pack >= packed_seq) {
+    return;
+  }
+
+  const int64_t start = pack * token_pack;
+  const int64_t end = start + token_pack - 1;
+  const int64_t num_compressed =
+      min((end + 1) / kCompressRatio, compressed_len);
+  const int64_t swa_start = max(start - 127, int64_t{0});
+  const int64_t num_swa = end - swa_start + 1;
+  const int64_t total = num_compressed + num_swa;
+  if (threadIdx.x == 0) {
+    topk_length[pack] = static_cast<int32_t>(total);
+  }
+  int32_t* row = indices + pack * kTopk;
+  for (int64_t index = threadIdx.x; index < kTopk; index += blockDim.x) {
+    int32_t value = -1;
+    if (index < num_compressed) {
+      value = static_cast<int32_t>(index);
+    } else if (index < total) {
+      value = static_cast<int32_t>(compiled_compressed_kv_len +
+                                   swa_start + index - num_compressed);
+    }
+    row[index] = value;
+  }
+}
+
+template <typename scalar_t>
+__global__ void dsv4_median3_kernel(const scalar_t* __restrict__ input_a,
+                                    const scalar_t* __restrict__ input_b,
+                                    const scalar_t* __restrict__ input_c,
+                                    scalar_t* __restrict__ output,
+                                    int64_t numel) {
+  const int64_t index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= numel) {
+    return;
+  }
+  const float a = static_cast<float>(input_a[index]);
+  const float b = static_cast<float>(input_b[index]);
+  const float c = static_cast<float>(input_c[index]);
+  const float low = fminf(a, b);
+  const float high = fmaxf(a, b);
+  output[index] = static_cast<scalar_t>(fmaxf(low, fminf(high, c)));
+}
+
+struct Dsv4MateC4PrefillWorkspace {
+  int64_t seq_len = 0;
+  int64_t padded_seq_len = 0;
+  int64_t heads = 0;
+  int64_t compressed_len = 0;
+  c10::DeviceIndex device = -1;
+  torch::Tensor q_padded;
+  torch::Tensor combined_kv;
+  torch::Tensor indices;
+  torch::Tensor topk_length;
+  torch::Tensor empty_indices;
+  torch::Tensor empty_lengths;
+  torch::Tensor sink;
+  torch::Tensor output_padded;
+  torch::Tensor max_logits;
+  torch::Tensor lse;
+};
+
+__global__ void dsv4_c4_prefill_metadata_kernel(
+    const int32_t* __restrict__ compressed_indices,
+    int32_t* __restrict__ combined_indices,
+    int32_t* __restrict__ topk_length,
+    int64_t real_seq_len,
+    int64_t padded_seq_len,
+    int64_t compressed_len) {
+  constexpr int64_t kCompressedTopk = 512;
+  constexpr int64_t kSwaTopk = 128;
+  constexpr int64_t kCombinedTopk = kCompressedTopk + kSwaTopk;
+  const int64_t token = blockIdx.x;
+  if (token >= padded_seq_len) {
+    return;
+  }
+  __shared__ int32_t main_count;
+  __shared__ int32_t swa_start;
+  __shared__ int32_t swa_count;
+  if (threadIdx.x == 0) {
+    main_count = 0;
+    if (token < real_seq_len) {
+      const int32_t* source =
+          compressed_indices + token * kCompressedTopk;
+      while (main_count < kCompressedTopk && source[main_count] >= 0 &&
+             source[main_count] < compressed_len) {
+        ++main_count;
+      }
+    }
+    swa_start = static_cast<int32_t>(
+        token >= kSwaTopk ? token - kSwaTopk + 1 : 0);
+    swa_count = static_cast<int32_t>(token - swa_start + 1);
+    topk_length[token] = main_count + swa_count;
+  }
+  __syncthreads();
+  int32_t* destination = combined_indices + token * kCombinedTopk;
+  const int32_t* source = token < real_seq_len
+                              ? compressed_indices + token * kCompressedTopk
+                              : nullptr;
+  for (int64_t column = threadIdx.x; column < kCombinedTopk;
+       column += blockDim.x) {
+    int32_t value = -1;
+    if (column < main_count) {
+      value = source[column];
+    } else if (column < main_count + swa_count) {
+      value = static_cast<int32_t>(compressed_len) + swa_start +
+              static_cast<int32_t>(column) - main_count;
+    }
+    destination[column] = value;
+  }
+}
+
+Dsv4MateC4PrefillWorkspace& dsv4_mate_c4_prefill_workspace(
+    const torch::Tensor& q,
+    int64_t padded_seq_len,
+    int64_t compressed_len) {
+  constexpr int64_t kCompiledHeads = 64;
+  constexpr int64_t kHeadDim = 512;
+  constexpr int64_t kCombinedTopk = 640;
+  thread_local Dsv4MateC4PrefillWorkspace workspace;
+  const int64_t seq_len = q.size(0);
+  const int64_t heads = q.size(1);
+  if (workspace.seq_len == seq_len &&
+      workspace.padded_seq_len == padded_seq_len && workspace.heads == heads &&
+      workspace.compressed_len == compressed_len &&
+      workspace.device == q.device().index()) {
+    return workspace;
+  }
+  workspace.seq_len = seq_len;
+  workspace.padded_seq_len = padded_seq_len;
+  workspace.heads = heads;
+  workspace.compressed_len = compressed_len;
+  workspace.device = q.device().index();
+  auto i32_options = q.options().dtype(torch::kInt32);
+  auto f32_options = q.options().dtype(torch::kFloat32);
+  workspace.q_padded =
+      torch::zeros({padded_seq_len, kCompiledHeads, kHeadDim}, q.options());
+  workspace.combined_kv =
+      torch::empty({compressed_len + padded_seq_len, 1, kHeadDim}, q.options());
+  workspace.indices =
+      torch::empty({padded_seq_len, 1, kCombinedTopk}, i32_options);
+  workspace.topk_length = torch::empty({padded_seq_len}, i32_options);
+  workspace.empty_indices = torch::empty({padded_seq_len, 1, 0}, i32_options);
+  workspace.empty_lengths = torch::zeros({padded_seq_len}, i32_options);
+  workspace.sink = torch::zeros({kCompiledHeads}, f32_options);
+  workspace.output_padded = torch::empty_like(workspace.q_padded);
+  workspace.max_logits =
+      torch::empty({padded_seq_len, kCompiledHeads}, f32_options);
+  workspace.lse = torch::empty_like(workspace.max_logits);
+  return workspace;
+}
+
+Dsv4MatePrefillWorkspace& dsv4_mate_prefill_workspace(
+    const torch::Tensor& q,
+    int64_t padded_seq_len,
+    int64_t compressed_kv_len,
+    int64_t compiled_compressed_kv_len) {
+  constexpr int64_t kTopk = 512;
+  constexpr int64_t kHeadDim = 512;
+  constexpr int64_t kCompressRatio = 128;
+  thread_local Dsv4MatePrefillWorkspace workspace;
+  const int64_t seq_len = q.size(0);
+  const int64_t heads = q.size(1);
+  const int64_t token_pack = 64 / heads;
+  const int64_t packed_seq = padded_seq_len / token_pack;
+  if (workspace.seq_len == seq_len &&
+      workspace.padded_seq_len == padded_seq_len &&
+      workspace.compressed_kv_len == compressed_kv_len &&
+      workspace.heads == heads &&
+      workspace.compiled_compressed_kv_len == compiled_compressed_kv_len &&
+      workspace.device == q.device().index()) {
+    return workspace;
+  }
+
+  workspace.seq_len = seq_len;
+  workspace.padded_seq_len = padded_seq_len;
+  workspace.compressed_kv_len = compressed_kv_len;
+  workspace.heads = heads;
+  workspace.compiled_compressed_kv_len = compiled_compressed_kv_len;
+  workspace.device = q.device().index();
+  auto i32_options = q.options().dtype(torch::kInt32);
+  workspace.indices = torch::empty({packed_seq, 1, kTopk}, i32_options);
+  workspace.topk_length = torch::empty({packed_seq}, i32_options);
+  if (dsv4_c128_device_metadata_enabled()) {
+    deepseek_v4_c128_prefill_metadata(workspace.indices,
+                                      workspace.topk_length,
+                                      token_pack,
+                                      compressed_kv_len,
+                                      compiled_compressed_kv_len);
+  } else {
+    std::vector<int32_t> host_indices(packed_seq * kTopk, -1);
+    std::vector<int32_t> host_topk_length(packed_seq, 0);
+    for (int64_t pack = 0; pack < packed_seq; ++pack) {
+      const int64_t start = pack * token_pack;
+      const int64_t end = start + token_pack - 1;
+      const int64_t num_compressed =
+          std::min((end + 1) / kCompressRatio, compressed_kv_len);
+      const int64_t swa_start = std::max(start - 127, int64_t{0});
+      const int64_t num_swa = end - swa_start + 1;
+      const int64_t total = num_compressed + num_swa;
+      host_topk_length[pack] = static_cast<int32_t>(total);
+      int32_t* row = host_indices.data() + pack * kTopk;
+      for (int64_t index = 0; index < num_compressed; ++index) {
+        row[index] = static_cast<int32_t>(index);
+      }
+      for (int64_t index = 0; index < num_swa; ++index) {
+        row[num_compressed + index] = static_cast<int32_t>(
+            compiled_compressed_kv_len + swa_start + index);
+      }
+    }
+    auto host_indices_tensor = torch::from_blob(
+        host_indices.data(), {packed_seq, 1, kTopk}, torch::kInt32);
+    auto host_topk_length_tensor =
+        torch::from_blob(host_topk_length.data(), {packed_seq}, torch::kInt32);
+    workspace.indices.copy_(host_indices_tensor);
+    workspace.topk_length.copy_(host_topk_length_tensor);
+  }
+  workspace.row_masks = torch::empty(
+      {packed_seq, 1, kTopk}, q.options().dtype(torch::kInt32));
+  workspace.sink = torch::empty(
+      {heads * token_pack}, q.options().dtype(torch::kFloat32));
+  workspace.combined_kv = torch::empty(
+      {compiled_compressed_kv_len + padded_seq_len, 1, kHeadDim}, q.options());
+  workspace.q_padded =
+      torch::zeros({padded_seq_len, heads, kHeadDim}, q.options());
+  workspace.output = torch::empty_like(workspace.q_padded);
+  for (auto& output_run : workspace.output_runs) {
+    output_run = torch::empty_like(workspace.q_padded);
+  }
+  workspace.max_logits = torch::empty(
+      {packed_seq, heads * token_pack}, q.options().dtype(torch::kFloat32));
+  workspace.lse = torch::empty_like(workspace.max_logits);
+  return workspace;
+}
+
+Dsv4MateModel1Workspace& dsv4_model1_workspace(const torch::Tensor& q) {
+  constexpr int64_t kTopk = 512;
+  constexpr int64_t kExtraTopk = 128;
+  constexpr int64_t kHeadDim = 512;
+  thread_local Dsv4MateModel1Workspace workspace;
+  const int64_t batch = q.size(0);
+  const int64_t heads = q.size(1);
+  if (workspace.batch != batch || workspace.heads != heads ||
+      workspace.device != q.device().index() || !workspace.metadata.defined()) {
+    cudaDeviceProp properties{};
+    C10_CUDA_CHECK(cudaGetDeviceProperties(&properties, q.device().index()));
+    const int64_t metadata_parts = std::max<int64_t>(
+        properties.multiProcessorCount /
+            std::max<int64_t>((heads + 63) / 64, 1),
+        1);
+    workspace.batch = batch;
+    workspace.heads = heads;
+    workspace.device = q.device().index();
+    auto i32_options = q.options().dtype(torch::kInt32);
+    auto f32_options = q.options().dtype(torch::kFloat32);
+    workspace.indices = torch::empty({batch, 1, 1, kTopk}, i32_options);
+    workspace.extra_indices =
+        torch::empty({batch, 1, 1, kExtraTopk}, i32_options);
+    workspace.topk_length = torch::empty({batch}, i32_options);
+    workspace.extra_topk_length = torch::empty({batch}, i32_options);
+    workspace.metadata = torch::empty({metadata_parts, 8}, i32_options);
+    workspace.num_splits = torch::empty({batch + 1}, i32_options);
+    workspace.glse =
+        torch::empty({batch + metadata_parts, 1, heads}, f32_options);
+    workspace.output_partial = torch::empty(
+        {batch + metadata_parts, 1, heads, kHeadDim}, f32_options);
+    workspace.output =
+        torch::empty({batch, 1, heads, kHeadDim}, q.options());
+    workspace.lse = torch::empty({batch, heads, 1}, f32_options);
+    workspace.cached_topk_length = -1;
+    workspace.cached_extra_topk_length = -1;
+    workspace.metadata_valid = false;
+  }
+  return workspace;
+}
+
+torch::Tensor try_dsv4_mate_model1_sparse_decode(
+    const torch::Tensor& q,
+    const torch::Tensor& packed_cache,
+    const torch::Tensor& physical_indices,
+    int64_t topk_length,
+    const torch::Tensor& extra_packed_cache,
+    const torch::Tensor& extra_physical_indices,
+    int64_t extra_topk_length,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  constexpr int64_t kHeadDim = 512;
+  constexpr int64_t kTopk = 512;
+  constexpr int64_t kExtraTopk = 128;
+  constexpr int64_t kPageSize = 128;
+  constexpr double kCompiledSoftmaxScale = 0.044194173824159216;
+
+  if (!dsv4_mate_fused_dsa_enabled() ||
+      std::abs(softmax_scale - kCompiledSoftmaxScale) > 1.0e-8 ||
+      q.scalar_type() != torch::kBFloat16 || q.dim() != 3 ||
+      (q.size(1) != 8 && q.size(1) != 16) || q.size(2) != kHeadDim ||
+      !q.is_contiguous() ||
+      (q.size(1) == 8 && !dsv4_mate_fused_dsa_h8_enabled())) {
+    return torch::Tensor();
+  }
+  if (!packed_cache.defined() || packed_cache.size(1) != kPageSize ||
+      !extra_packed_cache.defined() ||
+      extra_packed_cache.size(1) != kPageSize ||
+      !physical_indices.defined() || !extra_physical_indices.defined()) {
+    return torch::Tensor();
+  }
+  CHECK_EQ(physical_indices.scalar_type(), torch::kInt32);
+  CHECK_EQ(extra_physical_indices.scalar_type(), torch::kInt32);
+  CHECK_EQ(physical_indices.device(), q.device());
+  CHECK_EQ(extra_physical_indices.device(), q.device());
+  CHECK_GE(topk_length, 0);
+  CHECK_LE(topk_length, kTopk);
+  CHECK_GE(extra_topk_length, 0);
+  CHECK_LE(extra_topk_length, kExtraTopk);
+
+  const int64_t batch = q.size(0);
+  const int64_t heads = q.size(1);
+  std::string reason;
+  const std::string uri = dsv4_mate_fused_dsa_uri(heads);
+  auto function = try_get_dsv4_mate_fused_dsa_function(&reason, uri);
+  if (!function.defined()) {
+    static std::once_flag once;
+    std::call_once(once, [&reason]() {
+      LOG(WARNING) << "DeepSeek-V4 Mate MODEL1 fallback: " << reason;
+    });
+    return torch::Tensor();
+  }
+
+  try {
+    auto main_bytes = dsv4_model1_cache_bytes(packed_cache);
+    auto extra_bytes = dsv4_model1_cache_bytes(extra_packed_cache);
+    auto q4d = q.unsqueeze(1);
+    auto flat_indices = physical_indices.reshape({batch, -1});
+    auto flat_extra_indices = extra_physical_indices.reshape({batch, -1});
+    CHECK_GE(flat_indices.size(1), topk_length);
+    CHECK_GE(flat_extra_indices.size(1), extra_topk_length);
+    auto& workspace = dsv4_model1_workspace(q);
+    torch::Tensor indices_4d;
+    if (flat_indices.size(1) == kTopk) {
+      indices_4d = flat_indices.view({batch, 1, 1, kTopk});
+    } else {
+      workspace.indices.fill_(-1);
+      workspace.indices.view({batch, kTopk})
+          .slice(/*dim=*/1, 0, flat_indices.size(1))
+          .copy_(flat_indices);
+      indices_4d = workspace.indices;
+    }
+    torch::Tensor extra_indices_4d;
+    if (flat_extra_indices.size(1) == kExtraTopk) {
+      extra_indices_4d =
+          flat_extra_indices.view({batch, 1, 1, kExtraTopk});
+    } else {
+      workspace.extra_indices.fill_(-1);
+      workspace.extra_indices.view({batch, kExtraTopk})
+          .slice(/*dim=*/1, 0, flat_extra_indices.size(1))
+          .copy_(flat_extra_indices);
+      extra_indices_4d = workspace.extra_indices;
+    }
+    const int64_t effective_topk_length =
+        std::min<int64_t>(topk_length, flat_indices.size(1));
+    const int64_t effective_extra_topk_length =
+        std::min<int64_t>(extra_topk_length, flat_extra_indices.size(1));
+    const bool refresh_metadata =
+        !workspace.metadata_valid ||
+        workspace.cached_topk_length != effective_topk_length ||
+        workspace.cached_extra_topk_length != effective_extra_topk_length;
+    if (refresh_metadata) {
+      workspace.topk_length.fill_(effective_topk_length);
+      workspace.extra_topk_length.fill_(effective_extra_topk_length);
+    }
+    auto sink = attn_sink.defined()
+                    ? attn_sink
+                    : torch::full(
+                          {heads},
+                          -std::numeric_limits<float>::infinity(),
+                          q.options().dtype(torch::kFloat32));
+    bind_musa_tvmffi_stream(q.device());
+    wait_musa_ffi_stream_for_current(q.device());
+    if (refresh_metadata &&
+        !dsv4_model1_metadata(q4d,
+                              heads,
+                              workspace.topk_length,
+                              workspace.extra_topk_length,
+                              &workspace.metadata,
+                              &workspace.num_splits,
+                              &reason)) {
+      static std::once_flag once;
+      std::call_once(once, [&reason]() {
+        LOG(WARNING) << "DeepSeek-V4 Mate MODEL1 metadata fallback: "
+                     << reason;
+      });
+      return torch::Tensor();
+    }
+    if (refresh_metadata) {
+      workspace.cached_topk_length = effective_topk_length;
+      workspace.cached_extra_topk_length = effective_extra_topk_length;
+      workspace.metadata_valid = true;
+    }
+    function.value()(to_ffi_tensor(q4d),
+                     to_ffi_tensor(main_bytes.view(torch::kFloat8_e4m3fn)),
+                     to_ffi_tensor(main_bytes.view(torch::kBFloat16)),
+                     to_ffi_tensor(main_bytes),
+                     to_ffi_tensor(indices_4d),
+                     to_ffi_tensor(workspace.topk_length),
+                     to_ffi_tensor(extra_bytes.view(torch::kFloat8_e4m3fn)),
+                     to_ffi_tensor(extra_bytes.view(torch::kBFloat16)),
+                     to_ffi_tensor(extra_bytes),
+                     to_ffi_tensor(extra_indices_4d),
+                     to_ffi_tensor(workspace.extra_topk_length),
+                     to_ffi_tensor(sink),
+                     to_ffi_tensor(workspace.metadata),
+                     to_ffi_tensor(workspace.num_splits),
+                     to_ffi_tensor(workspace.glse),
+                     to_ffi_tensor(workspace.output_partial),
+                     to_ffi_tensor(workspace.output),
+                     to_ffi_tensor(workspace.lse));
+    wait_current_musa_stream_for_ffi(q.device());
+    // The heads=8 AOT is compiled through the MUSA 5.1 compatibility copy
+    // path. Fence that path even when tracing is disabled; otherwise a later
+    // rank can enter the next FFI call before the robust async copy completes.
+    const bool force_h8_sync = heads == 8;
+    if (force_h8_sync || dsv4_mate_fused_dsa_trace_enabled()) {
+      sync_musa_ffi_stream(q.device());
+      if (dsv4_mate_fused_dsa_trace_enabled()) {
+        LOG(INFO) << "[DSV4_MATE_MODEL1] batch=" << batch
+                  << " heads=" << heads
+                  << " topk_length=" << topk_length
+                  << " extra_topk_length=" << extra_topk_length;
+      }
+    }
+    auto result = workspace.output.squeeze(1);
+    if (output.has_value()) {
+      output.value().copy_(result);
+      return output.value();
+    }
+    return result;
+  } catch (const std::exception& ex) {
+    static std::once_flag once;
+    std::call_once(once, [&ex]() {
+      LOG(WARNING) << "DeepSeek-V4 Mate MODEL1 exception: " << ex.what();
+    });
+    return torch::Tensor();
+  }
+}
+
+torch::Tensor try_dsv4_mate_model1_sparse_prefill(
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+  const std::optional<torch::Tensor>& output) {
+  constexpr int64_t kHeadDim = 512;
+  constexpr int64_t kCompressRatio = 128;
+  constexpr double kCompiledSoftmaxScale = 0.044194173824159216;
+
+  const bool trace = env_enabled("XLLM_DSV4_MUSA_MATE_PREFILL_TRACE");
+  auto reject = [trace](const char* reason) {
+    if (trace) {
+      LOG(INFO) << "[DSV4_MATE_PREFILL_REJECT] " << reason;
+    }
+    return torch::Tensor();
+  };
+  if (!env_enabled("XLLM_DSV4_MUSA_MATE_PREFILL")) {
+    return reject("disabled");
+  }
+  if (std::abs(softmax_scale - kCompiledSoftmaxScale) > 1.0e-8) {
+    return reject("softmax_scale");
+  }
+  if (q.scalar_type() != torch::kBFloat16 || q.dim() != 3) {
+    return reject("q_dtype_or_rank");
+  }
+  if (kv.scalar_type() != torch::kBFloat16 || kv.dim() != 2) {
+    return reject("kv_dtype_or_rank");
+  }
+  if (compressed_kv.scalar_type() != torch::kBFloat16 ||
+      compressed_kv.dim() != 2) {
+    return reject("compressed_kv_dtype_or_rank");
+  }
+  if (!q.is_contiguous() || !kv.is_contiguous() ||
+      !compressed_kv.is_contiguous()) {
+    return reject("noncontiguous_input");
+  }
+  const int64_t seq_len = q.size(0);
+  const int64_t heads = q.size(1);
+  // The MP31 packed prefill kernel is stable for TP4/TP8. The heads=32
+  // configuration still has a nondeterministic first-PV tile and must fall
+  // back until its TileLang schedule is fixed.
+  if (heads != 8 && heads != 16) {
+    return reject("unsupported_heads");
+  }
+  const int64_t max_seq_len = dsv4_mate_prefill_max_seq_len();
+  if (max_seq_len > 0 && seq_len > max_seq_len) {
+    return reject("seq_len_guard");
+  }
+  const int64_t token_pack = heads == 8 ? 8 : 4;
+  const int64_t padded_seq_len =
+      token_pack > 0
+          ? ((seq_len + token_pack - 1) / token_pack) * token_pack
+          : 0;
+  if (token_pack == 0 || q.size(2) != kHeadDim || kv.size(0) != seq_len ||
+      kv.size(1) != kHeadDim || compressed_kv.size(1) != kHeadDim ||
+      seq_len <= 0 ||
+      compressed_kv.size(0) != seq_len / kCompressRatio) {
+    if (trace) {
+      LOG(INFO) << "[DSV4_MATE_PREFILL_REJECT] shape seq=" << seq_len
+                << " heads=" << heads << " q_dim=" << q.size(2)
+                << " kv_rows=" << kv.size(0) << " kv_dim=" << kv.size(1)
+                << " compressed_rows=" << compressed_kv.size(0)
+                << " compressed_dim=" << compressed_kv.size(1);
+    }
+    return torch::Tensor();
+  }
+  if (attn_sink.defined() &&
+      (attn_sink.scalar_type() != torch::kFloat32 || attn_sink.dim() != 1 ||
+       attn_sink.size(0) != heads)) {
+    return reject("attn_sink_shape_or_dtype");
+  }
+
+  std::string reason;
+  const int64_t compressed_len = compressed_kv.size(0);
+  int64_t compiled_compressed_kv_len = compressed_len;
+  const char* uri_override = std::getenv("XLLM_DSV4_MUSA_MATE_PREFILL_URI");
+  ffi::Optional<ffi::Function> function;
+  if (uri_override != nullptr && !std::string(uri_override).empty()) {
+    compiled_compressed_kv_len =
+        dsv4_mate_prefill_override_compressed_kv_len();
+    function = try_get_dsv4_mate_fused_dsa_function(
+        &reason,
+        dsv4_mate_prefill_uri(heads, compiled_compressed_kv_len));
+  } else if (env_enabled("XLLM_DSV4_MUSA_MATE_PREFILL_EXACT_LAYOUT", true)) {
+    function = try_get_dsv4_mate_fused_dsa_function(
+        &reason, dsv4_mate_prefill_uri(heads, compressed_len));
+  }
+  if (!function.defined()) {
+    compiled_compressed_kv_len = 512;
+    function = try_get_dsv4_mate_fused_dsa_function(
+        &reason, dsv4_mate_prefill_uri(heads, compiled_compressed_kv_len));
+  }
+  if (!function.defined()) {
+    static std::once_flag once;
+    std::call_once(once, [&reason]() {
+      LOG(WARNING) << "DeepSeek-V4 Mate prefill fallback: " << reason;
+    });
+    return torch::Tensor();
+  }
+  if (compiled_compressed_kv_len < compressed_len) {
+    return reject("compiled_compressed_kv_len");
+  }
+
+  try {
+    const int64_t packed_seq = padded_seq_len / token_pack;
+    auto& workspace = dsv4_mate_prefill_workspace(
+        q, padded_seq_len, compressed_len, compiled_compressed_kv_len);
+    workspace.q_padded.slice(/*dim=*/0, 0, seq_len).copy_(q);
+    if (padded_seq_len != seq_len) {
+      workspace.q_padded.slice(/*dim=*/0, seq_len, padded_seq_len).zero_();
+    }
+    if (attn_sink.defined()) {
+      workspace.sink.view({token_pack, heads})
+          .copy_(attn_sink.unsqueeze(0).expand({token_pack, heads}));
+    } else {
+      workspace.sink.zero_();
+    }
+    auto q_pack = workspace.q_padded.view(
+        {packed_seq, heads * token_pack, kHeadDim});
+    workspace.combined_kv
+        .slice(/*dim=*/0, 0, compressed_len)
+        .copy_(compressed_kv.view({compressed_len, 1, kHeadDim}));
+    workspace.combined_kv
+        .slice(/*dim=*/0, compiled_compressed_kv_len,
+               compiled_compressed_kv_len + seq_len)
+        .copy_(kv.view({seq_len, 1, kHeadDim}));
+    if (padded_seq_len != seq_len) {
+      workspace.combined_kv
+          .slice(/*dim=*/0,
+                 compiled_compressed_kv_len + seq_len,
+                 compiled_compressed_kv_len + padded_seq_len)
+          .zero_();
+    }
+    torch::Tensor output_padded = workspace.output;
+
+    bind_musa_tvmffi_stream(q.device());
+    wait_musa_ffi_stream_for_current(q.device());
+    auto invoke_prefill = [&](torch::Tensor& run_output) {
+      auto output_pack = run_output.view(
+          {packed_seq, heads * token_pack, kHeadDim});
+      function.value()(to_ffi_tensor(q_pack),
+                       to_ffi_tensor(workspace.combined_kv),
+                       to_ffi_tensor(workspace.indices),
+                       to_ffi_tensor(workspace.topk_length),
+                       to_ffi_tensor(workspace.row_masks),
+                       to_ffi_tensor(workspace.sink),
+                       to_ffi_tensor(output_pack),
+                       to_ffi_tensor(workspace.max_logits),
+                       to_ffi_tensor(workspace.lse));
+    };
+    const int redundant_runs = dsv4_mate_prefill_redundant_runs();
+    if (redundant_runs == 1) {
+      invoke_prefill(output_padded);
+    } else {
+      for (auto& run_output : workspace.output_runs) {
+        invoke_prefill(run_output);
+      }
+    }
+    wait_current_musa_stream_for_ffi(q.device());
+    if (redundant_runs == 3) {
+      constexpr int64_t kBlockSize = 256;
+      const int64_t numel = output_padded.numel();
+      const dim3 grid((numel + kBlockSize - 1) / kBlockSize);
+      const dim3 block(kBlockSize);
+      DISPATCH_FLOATING_TYPES(
+          output_padded.scalar_type(), "dsv4_mate_prefill_median3", [&] {
+            dsv4_median3_kernel<scalar_t>
+                <<<grid,
+                   block,
+                   0,
+                   c10::cuda::getCurrentCUDAStream()>>>(
+                    workspace.output_runs[0].data_ptr<scalar_t>(),
+                    workspace.output_runs[1].data_ptr<scalar_t>(),
+                    workspace.output_runs[2].data_ptr<scalar_t>(),
+                    output_padded.data_ptr<scalar_t>(),
+                    numel);
+          });
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    if (env_enabled("XLLM_DSV4_MUSA_MATE_PREFILL_SYNC", false)) {
+      sync_musa_ffi_stream(q.device());
+    }
+    if (trace) {
+      LOG(INFO) << "[DSV4_MATE_PREFILL_OK] seq=" << seq_len
+                  << " heads=" << heads
+                  << " compiled_compressed_kv_len="
+                  << compiled_compressed_kv_len
+                  << " redundant_runs=" << redundant_runs;
+    }
+    auto result_view = output_padded.slice(/*dim=*/0, 0, seq_len);
+    if (output.has_value()) {
+      CHECK_EQ(output.value().sizes(), q.sizes());
+      CHECK(output.value().is_contiguous());
+      output.value().copy_(result_view);
+      return output.value();
+    }
+    return result_view;
+  } catch (const std::exception& ex) {
+    static std::once_flag once;
+    std::call_once(once, [&ex]() {
+      LOG(WARNING) << "DeepSeek-V4 Mate prefill exception: " << ex.what();
+    });
+    return torch::Tensor();
+  }
+}
+
+torch::Tensor try_dsv4_mate_model1_c4_sparse_prefill(
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& compressed_indices,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  constexpr int64_t kHeadDim = 512;
+  constexpr int64_t kCompressedTopk = 512;
+  constexpr int64_t kCompressRatio = 4;
+  constexpr double kCompiledSoftmaxScale = 0.044194173824159216;
+  const bool trace = env_enabled("XLLM_DSV4_MUSA_MATE_PREFILL_TRACE");
+  auto reject = [trace](const std::string& reason) {
+    if (trace) {
+      LOG(INFO) << "[DSV4_MATE_C4_PREFILL_REJECT] " << reason;
+    }
+    return torch::Tensor();
+  };
+  if (!env_enabled("XLLM_DSV4_MUSA_MATE_C4_PREFILL")) {
+    return reject("disabled");
+  }
+  if (std::abs(softmax_scale - kCompiledSoftmaxScale) > 1.0e-8) {
+    return reject("softmax_scale");
+  }
+  if (q.scalar_type() != torch::kBFloat16 || q.dim() != 3) {
+    return reject("q_dtype_or_rank");
+  }
+  if (kv.scalar_type() != torch::kBFloat16 || kv.dim() != 2) {
+    return reject("kv_dtype_or_rank");
+  }
+  if (compressed_kv.scalar_type() != torch::kBFloat16 ||
+      compressed_kv.dim() != 2) {
+    return reject("compressed_kv_dtype_or_rank");
+  }
+  if (compressed_indices.scalar_type() != torch::kInt32 ||
+      compressed_indices.dim() != 2) {
+    return reject("compressed_indices_dtype_or_rank");
+  }
+  if (!q.is_contiguous() || !kv.is_contiguous() ||
+      !compressed_kv.is_contiguous() || !compressed_indices.is_contiguous()) {
+    return reject("noncontiguous_input");
+  }
+  const int64_t seq_len = q.size(0);
+  const int64_t heads = q.size(1);
+  const int64_t compressed_len = compressed_kv.size(0);
+  // The h8 artifact is unstable for long sequences on the current MP31
+  // TileLang schedule. The h16 artifact uses the same 64-head workspace and
+  // is accurate for long C4 prefills, so pad h8 inputs to the h16 ABI and
+  // discard the extra heads after the FFI call.
+  const bool use_h16_abi = heads == 8 && dsv4_mate_c4_prefill_h8_use_h16();
+  const int64_t abi_heads = use_h16_abi ? 16 : heads;
+  const int64_t max_seq_len =
+      heads == 8 && !use_h16_abi ? dsv4_mate_c4_prefill_h8_max_seq_len()
+                                 : int64_t{0};
+  const int64_t padded_seq_len =
+      ((seq_len + kCompressRatio - 1) / kCompressRatio) * kCompressRatio;
+  if ((heads != 8 && heads != 16 && heads != 32) ||
+      q.size(2) != kHeadDim || kv.size(0) != seq_len ||
+      kv.size(1) != kHeadDim || compressed_kv.size(1) != kHeadDim ||
+      seq_len <= 0 ||
+      compressed_len != seq_len / kCompressRatio ||
+      compressed_indices.sizes() !=
+          torch::IntArrayRef({seq_len, kCompressedTopk}) ||
+      (heads == 8 && !use_h16_abi &&
+       (max_seq_len <= 0 || seq_len > max_seq_len))) {
+    return reject("unsupported_shape");
+  }
+  if (attn_sink.defined() &&
+      (attn_sink.scalar_type() != torch::kFloat32 || attn_sink.dim() != 1 ||
+       attn_sink.size(0) != heads)) {
+    return reject("attn_sink_shape_or_dtype");
+  }
+
+  std::string reason;
+  auto function = try_get_dsv4_mate_fused_dsa_function(
+      &reason, dsv4_mate_c4_prefill_uri(abi_heads));
+  if (!function.defined()) {
+    static std::once_flag once;
+    std::call_once(once, [&reason]() {
+      LOG(WARNING) << "DeepSeek-V4 Mate C4 prefill fallback: " << reason;
+    });
+    return torch::Tensor();
+  }
+
+  try {
+    auto& workspace =
+        dsv4_mate_c4_prefill_workspace(q, padded_seq_len, compressed_len);
+    workspace.q_padded
+        .slice(/*dim=*/0, 0, seq_len)
+        .slice(/*dim=*/1, 0, heads)
+        .copy_(q);
+    if (use_h16_abi) {
+      workspace.q_padded
+          .slice(/*dim=*/0, 0, seq_len)
+          .slice(/*dim=*/1, heads, abi_heads)
+          .zero_();
+    }
+    if (padded_seq_len != seq_len) {
+      workspace.q_padded
+          .slice(/*dim=*/0, seq_len, padded_seq_len)
+          .zero_();
+    }
+    workspace.combined_kv
+        .slice(/*dim=*/0, 0, compressed_len)
+        .copy_(compressed_kv.view({compressed_len, 1, kHeadDim}));
+    workspace.combined_kv
+        .slice(/*dim=*/0, compressed_len, compressed_len + seq_len)
+        .copy_(kv.view({seq_len, 1, kHeadDim}));
+    if (padded_seq_len != seq_len) {
+      workspace.combined_kv
+          .slice(/*dim=*/0,
+                 compressed_len + seq_len,
+                 compressed_len + padded_seq_len)
+          .zero_();
+    }
+    workspace.sink.slice(/*dim=*/0, 0, abi_heads).zero_();
+    if (attn_sink.defined()) {
+      workspace.sink.slice(/*dim=*/0, 0, heads).copy_(attn_sink);
+    }
+    dsv4_c4_prefill_metadata_kernel<<<
+        dim3(padded_seq_len),
+        dim3(kMateCacheTransferBlockSize),
+        0,
+        c10::cuda::getCurrentCUDAStream()>>>(
+        compressed_indices.data_ptr<int32_t>(),
+        workspace.indices.data_ptr<int32_t>(),
+        workspace.topk_length.data_ptr<int32_t>(),
+        seq_len,
+        padded_seq_len,
+        compressed_len);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    bind_musa_tvmffi_stream(q.device());
+    wait_musa_ffi_stream_for_current(q.device());
+    function.value()(to_ffi_tensor(workspace.q_padded),
+                     to_ffi_tensor(workspace.combined_kv),
+                     to_ffi_tensor(workspace.indices),
+                     to_ffi_tensor(workspace.topk_length),
+                     to_ffi_tensor(workspace.combined_kv),
+                     to_ffi_tensor(workspace.empty_indices),
+                     to_ffi_tensor(workspace.empty_lengths),
+                     to_ffi_tensor(workspace.sink),
+                     to_ffi_tensor(workspace.output_padded),
+                     to_ffi_tensor(workspace.max_logits),
+                     to_ffi_tensor(workspace.lse));
+    wait_current_musa_stream_for_ffi(q.device());
+    if (env_enabled("XLLM_DSV4_MUSA_MATE_C4_PREFILL_SYNC", false)) {
+      sync_musa_ffi_stream(q.device());
+    }
+    auto result_view = workspace.output_padded
+                           .slice(/*dim=*/0, 0, seq_len)
+                           .slice(/*dim=*/1, 0, heads);
+    if (output.has_value()) {
+      CHECK_EQ(output.value().sizes(), q.sizes());
+      output.value().copy_(result_view);
+    }
+    if (env_enabled("XLLM_DSV4_MUSA_MATE_PREFILL_TRACE")) {
+      LOG(INFO) << "[DSV4_MATE_C4_PREFILL_OK] seq=" << seq_len
+                << " heads=" << heads << " abi_heads=" << abi_heads
+                << " compressed=" << compressed_len;
+    }
+    return output.has_value() ? output.value() : result_view;
+  } catch (const std::exception& ex) {
+    static std::once_flag once;
+    std::call_once(once, [&ex]() {
+      LOG(WARNING) << "DeepSeek-V4 Mate C4 prefill exception: " << ex.what();
+    });
     return torch::Tensor();
   }
 }
@@ -871,6 +2317,44 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
 }
 
 }  // namespace
+
+void deepseek_v4_c128_prefill_metadata(
+    torch::Tensor indices,
+    torch::Tensor topk_length,
+    int64_t token_pack,
+    int64_t compressed_len,
+    int64_t compiled_compressed_kv_len) {
+  constexpr int64_t kTopk = 512;
+  CHECK(indices.defined() && topk_length.defined());
+  CHECK_EQ(indices.scalar_type(), torch::kInt32);
+  CHECK_EQ(topk_length.scalar_type(), torch::kInt32);
+  CHECK_EQ(indices.dim(), 3);
+  CHECK_EQ(indices.size(1), 1);
+  CHECK_EQ(indices.size(2), kTopk);
+  CHECK_EQ(topk_length.dim(), 1);
+  CHECK_EQ(topk_length.size(0), indices.size(0));
+  CHECK(indices.is_contiguous() && topk_length.is_contiguous());
+  CHECK_EQ(indices.device(), topk_length.device());
+  CHECK_GT(token_pack, 0);
+  CHECK_GE(compressed_len, 0);
+  CHECK_GE(compiled_compressed_kv_len, compressed_len);
+
+  const int64_t packed_seq = indices.size(0);
+  if (packed_seq == 0) {
+    return;
+  }
+  dsv4_c128_prefill_metadata_kernel<<<
+      packed_seq,
+      256,
+      0,
+      c10::cuda::getCurrentCUDAStream()>>>(indices.data_ptr<int32_t>(),
+                                           topk_length.data_ptr<int32_t>(),
+                                           packed_seq,
+                                           token_pack,
+                                           compressed_len,
+                                           compiled_compressed_kv_len);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 torch::Tensor deepseek_v4_dense_attention_decode(
     const torch::Tensor& q,
@@ -1459,6 +2943,57 @@ torch::Tensor deepseek_v4_paged_attention_decode(
       attn_sink,
       softmax_scale,
       output);
+}
+
+torch::Tensor deepseek_v4_mate_sparse_attention_decode(
+    const torch::Tensor& q,
+    const torch::Tensor& packed_cache,
+    const torch::Tensor& physical_indices,
+    int64_t topk_length,
+    const torch::Tensor& extra_packed_cache,
+    const torch::Tensor& extra_physical_indices,
+    int64_t extra_topk_length,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  return try_dsv4_mate_model1_sparse_decode(q,
+                                           packed_cache,
+                                           physical_indices,
+                                           topk_length,
+                                           extra_packed_cache,
+                                           extra_physical_indices,
+                                           extra_topk_length,
+                                           attn_sink,
+                                           softmax_scale,
+                                           output);
+}
+
+torch::Tensor deepseek_v4_mate_sparse_attention_prefill(
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  return try_dsv4_mate_model1_sparse_prefill(
+      q, kv, compressed_kv, attn_sink, softmax_scale, output);
+}
+
+torch::Tensor deepseek_v4_mate_c4_sparse_attention_prefill(
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& compressed_indices,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  return try_dsv4_mate_model1_c4_sparse_prefill(q,
+                                                kv,
+                                                compressed_kv,
+                                                compressed_indices,
+                                                attn_sink,
+                                                softmax_scale,
+                                                output);
 }
 
 }  // namespace xllm::kernel::cuda

@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+
 #include "framework/model/model_args.h"
 
 namespace xllm {
@@ -153,5 +155,47 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV4Pools) {
   EXPECT_EQ(capacity.n_blocks(), 384);
 #endif
 }
+
+#if defined(XLLM_TORCH_MUSA)
+TEST(KVCacheEstimationTest, AccountsForMateModel1PackedCaches) {
+  ModelArgs model_args;
+  model_args.model_type("deepseek_v4")
+      .n_layers(3)
+      .head_dim(16)
+      .index_head_dim(8)
+      .window_size(257)
+      .compress_ratios({1, 4, 128});
+
+  KVCacheEstimateOptions options;
+  options.dtype = torch::kFloat32;
+  options.kv_cache_dtype = "auto";
+  options.cache_size_in_bytes = 64 * 1024 * 1024;
+  options.block_size = 128;
+  options.max_seqs_per_batch = 4;
+
+  const char* previous = std::getenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA");
+  const std::string previous_value = previous == nullptr ? "" : previous;
+  unsetenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA");
+  const KVCacheCapacity baseline =
+      estimate_kv_cache_capacity(model_args, options);
+
+  setenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA", "1", /*overwrite=*/1);
+  const KVCacheCapacity with_mate =
+      estimate_kv_cache_capacity(model_args, options);
+
+  if (previous == nullptr) {
+    unsetenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA");
+  } else {
+    setenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA",
+           previous_value.c_str(),
+           /*overwrite=*/1);
+  }
+
+  EXPECT_EQ(with_mate.swa_count(), baseline.swa_count());
+  EXPECT_LT(with_mate.c4_count(), baseline.c4_count());
+  EXPECT_LT(with_mate.c128_count(), baseline.c128_count());
+  EXPECT_EQ(with_mate.c4_count(), 32 * with_mate.c128_count());
+}
+#endif
 
 }  // namespace xllm

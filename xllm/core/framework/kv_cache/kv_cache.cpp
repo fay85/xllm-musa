@@ -121,6 +121,14 @@ torch::Tensor KVCache::get_index_cache() const {
   return impl_->get_index_cache();
 }
 
+torch::Tensor KVCache::get_mate_key_cache() const {
+  return impl_->get_mate_key_cache();
+}
+
+torch::Tensor KVCache::get_mate_extra_k_cache() const {
+  return impl_->get_mate_extra_k_cache();
+}
+
 std::vector<KVCacheTensor> KVCache::get_cache_tensors() const {
   std::vector<KVCacheTensor> tensors;
   tensors.reserve(5);

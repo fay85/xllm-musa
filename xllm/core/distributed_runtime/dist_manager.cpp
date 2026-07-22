@@ -17,6 +17,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <cstdlib>
+#include <string>
+
 #include "comm_channel.h"
 #include "common/health_check_manager.h"
 #include "core/framework/config/service_config.h"
@@ -64,6 +67,26 @@ DistManager::~DistManager() {
 }
 
 namespace {
+bool numa_affinity_disabled() {
+  const char* value = std::getenv("XLLM_DISABLE_NUMA_AFFINITY");
+  if (value == nullptr || std::string(value).empty()) {
+    return false;
+  }
+  const std::string normalized(value);
+  return normalized != "0" && normalized != "false" &&
+         normalized != "FALSE";
+}
+
+bool force_spawn_local_workers() {
+  const char* value = std::getenv("XLLM_FORCE_SPAWN_LOCAL_WORKERS");
+  if (value == nullptr || std::string(value).empty()) {
+    return false;
+  }
+  const std::string normalized(value);
+  return normalized != "0" && normalized != "false" &&
+         normalized != "FALSE";
+}
+
 std::unique_ptr<CommChannel> create_channel(const std::string& worker_addrs,
                                             int r,
                                             int dp_local_tp_size,
@@ -150,8 +173,15 @@ void DistManager::setup_multi_node_workers(
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
   std::vector<int32_t> device_numa_nodes;
   std::vector<bool> force_spawn_for_numa_isolation;
-  setup_numa_affinity_and_isolation(
-      options, device_numa_nodes, force_spawn_for_numa_isolation);
+  if (numa_affinity_disabled()) {
+    device_numa_nodes.assign(devices.size(), -1);
+    force_spawn_for_numa_isolation.assign(devices.size(), false);
+    LOG(WARNING) << "NUMA process affinity and cross-NUMA worker isolation "
+                    "disabled by XLLM_DISABLE_NUMA_AFFINITY";
+  } else {
+    setup_numa_affinity_and_isolation(
+        options, device_numa_nodes, force_spawn_for_numa_isolation);
+  }
 #endif
 
   // Process/Thread Worker Mode, we use it in multi-nodes serving.
@@ -248,12 +278,18 @@ void DistManager::setup_multi_node_workers(
     // we use spawn process worker to launch a xllm instance
     // when start a offline inference task with multi-gpu/npu/mpu/...
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
+    const bool force_spawn_local = force_spawn_local_workers() && i > 0;
     bool use_spawn_worker = (options.enable_offline_inference() && i > 0) ||
-                            force_spawn_for_numa_isolation[i];
+                            force_spawn_for_numa_isolation[i] ||
+                            force_spawn_local;
     if (force_spawn_for_numa_isolation[i]) {
       LOG(INFO) << "Force spawn worker for local rank " << i << " (device "
                 << devices[i].index() << ", NUMA " << device_numa_nodes[i]
                 << ") to keep each process within a single NUMA region";
+    } else if (force_spawn_local) {
+      LOG(INFO) << "Force spawn worker for local rank " << i << " (device "
+                << static_cast<int32_t>(devices[i].index())
+                << ") by XLLM_FORCE_SPAWN_LOCAL_WORKERS";
     }
 #else
     bool use_spawn_worker = options.enable_offline_inference() && i > 0;

@@ -180,6 +180,113 @@ struct DeepseekV4ScatterCacheParams {
   torch::Tensor value;
 };
 
+struct DeepseekV4PackFp8CacheParams {
+  // Mate MODEL1 byte-addressed cache. Logical shape:
+  // [num_blocks, block_size, 1, 584]. Each physical page stores all
+  // block_size 576-byte payloads first, followed by block_size 8-byte E8M0
+  // scale records. stride(0) may include page padding.
+  torch::Tensor cache;
+  // Flat physical slots. Negative slots are ignored.
+  torch::Tensor slot_mapping;
+  // BF16 latent rows. Shape: [num_tokens, 512].
+  torch::Tensor value;
+};
+
+struct DeepseekV4PartialRopeParams {
+  // Contiguous [tokens, ..., head_dim] tensor updated in place.
+  torch::Tensor input;
+  // Per-token interleaved RoPE tables [tokens, rope_head_dim].
+  torch::Tensor cos;
+  torch::Tensor sin;
+  int64_t rope_start_dim = 0;
+  int64_t rope_head_dim = 0;
+  bool inverse = false;
+};
+
+struct DeepseekV4Fp8ActRoundtripParams {
+  torch::Tensor input;
+  int64_t quant_dim = 0;
+  int64_t block_size = 64;
+};
+
+struct DeepseekV4IndexerCacheQuantScatterParams {
+  // Paged INT8 index cache. Shape: [num_blocks, block_size, 1, index_dim].
+  torch::Tensor cache;
+  // Per-row FP16 dequantization scale. Shape: [num_blocks, block_size, 1].
+  torch::Tensor scale_cache;
+  // Flat physical slots. Negative slots are ignored.
+  torch::Tensor slot_mapping;
+  // Floating-point index rows. Shape: [num_tokens, index_dim].
+  torch::Tensor value;
+};
+
+struct DeepseekV4IndexerCacheGatherParams {
+  // Paged INT8 index cache and its per-row FP16 dequantization scale.
+  torch::Tensor cache;
+  torch::Tensor scale_cache;
+  // Per-sequence block table. Shape: [batch, max_blocks], int32/int64.
+  torch::Tensor block_table;
+  int64_t sequence_index = 0;
+  int64_t kv_len = 0;
+  torch::ScalarType output_dtype = torch::kBFloat16;
+  // Optional floating output. Shape: [<=kv_len, index_dim].
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4IndexerTopkParams {
+  // Preprocessed query [1, index_heads, index_dim] and per-head weights
+  // [1, index_heads]. The fused path currently targets decode (q_tokens=1).
+  torch::Tensor query;
+  torch::Tensor weights;
+  // Paged INT8 index cache and per-row FP16 dequantization scale.
+  torch::Tensor cache;
+  torch::Tensor scale_cache;
+  torch::Tensor block_table;
+  int64_t sequence_index = 0;
+  int64_t kv_len = 0;
+  int64_t topk = 0;
+  int64_t query_absolute_start = 0;
+  int64_t compress_ratio = 4;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4LogicalToPhysicalTopkParams {
+  // Logical compressed-token indices. Negative entries stay invalid.
+  torch::Tensor logical_indices;
+  // Paged-cache block table. Shape: [batch, max_blocks], int32/int64.
+  torch::Tensor block_table;
+  int64_t sequence_index = 0;
+  int64_t block_size = 0;
+  // Optional int32 output with the same shape as logical_indices.
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4PrepareMateDsaIndicesParams {
+  // Logical compressed TopK indices, normally [1, 512].
+  torch::Tensor logical_indices;
+  torch::Tensor compressed_block_table;
+  torch::Tensor swa_block_table;
+  int64_t sequence_index = 0;
+  int64_t kv_len = 0;
+  int64_t window_size = 0;
+  int64_t block_size = 0;
+  std::optional<torch::Tensor> physical_indices = std::nullopt;
+  std::optional<torch::Tensor> extra_physical_indices = std::nullopt;
+};
+
+struct DeepseekV4CompressPoolParams {
+  // Projection outputs and APE are laid out as [tokens, coeff * head_dim]
+  // and [compress_ratio, coeff * head_dim]. The kernel fuses candidate
+  // layout, softmax, weighted sum, and reduction into [blocks, head_dim].
+  torch::Tensor kv;
+  torch::Tensor score;
+  torch::Tensor ape;
+  int64_t compress_ratio = 0;
+  int64_t head_dim = 0;
+  int64_t compressor_coeff = 0;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
 // ReshapeFromCacheParams describes parameters for gathering and flattening
 // KV (Key/Value) cached data from a possibly paged or non-contiguous storage
 // format into a contiguous tensor.
@@ -334,6 +441,10 @@ struct MatmulParams {
   // Scaling factor for tensor c (if provided). Default: 0.0
   // Result: alpha * (a @ b) + beta * c (if c provided)
   double beta = 0.0;
+  // Fixed-address output used by the torch_musa graph path. The CUDA/MUSA
+  // backend writes into it with mm_out/addmm_out instead of allocating from
+  // F::linear while the stream is capturing.
+  std::optional<torch::Tensor> output_buf;
 };
 
 // Quantized matmul parameters (NPU aclnnQuantMatmulV4 path).
@@ -424,6 +535,13 @@ struct MoeFp4GroupedGemmParams {
   int64_t flashinfer_routing_method_type = 4;
   int64_t flashinfer_tune_max_num_tokens = 8192;
   bool flashinfer_weights_preformatted = false;
+  // Optional int32 workspace for localizing global expert ids. Shape:
+  // [num_tokens, topk]. The grouped kernel writes this tensor before dispatch.
+  std::optional<torch::Tensor> localized_expert_ids_workspace = std::nullopt;
+  // Optional FP32 SwiGLU workspace. Shape:
+  // [num_tokens * topk, local_intermediate_size]. Reusing this per layer
+  // avoids one caching-allocator transaction for every decode layer.
+  std::optional<torch::Tensor> activation_workspace = std::nullopt;
   // Optional output tensor. Shape: [num_tokens, hidden_size].
   std::optional<torch::Tensor> output = std::nullopt;
 };
@@ -470,6 +588,47 @@ struct DeepseekV4PagedAttentionDecodeParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct DeepseekV4MateSparseAttentionParams {
+  // MODEL1 query: [1, 1, num_heads, 512], BF16.
+  torch::Tensor q;
+  // Packed 584-byte C4 cache and physical TopK indices.
+  torch::Tensor packed_cache;
+  torch::Tensor physical_indices;
+  int64_t topk_length = 0;
+  // Packed 584-byte SWA/extra cache and physical tail indices.
+  torch::Tensor extra_packed_cache;
+  torch::Tensor extra_physical_indices;
+  int64_t extra_topk_length = 0;
+  torch::Tensor attn_sink;
+  double softmax_scale = 1.0;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4MateSparsePrefillParams {
+  // Unpacked MODEL1 prefill query: [seq_len, num_heads, 512], BF16.
+  torch::Tensor q;
+  // Current-token KV rows: [seq_len, 512], BF16.
+  torch::Tensor kv;
+  // C128 compressed rows: [seq_len / 128, 512], BF16.
+  torch::Tensor compressed_kv;
+  // Optional per-head attention sink. Shape: [num_heads], dtype fp32.
+  torch::Tensor attn_sink;
+  double softmax_scale = 1.0;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4MateC4SparsePrefillParams {
+  // C4 prefill query and current-token SWA rows.
+  torch::Tensor q;
+  torch::Tensor kv;
+  // C4 compressed rows and per-token logical TopK indices.
+  torch::Tensor compressed_kv;
+  torch::Tensor compressed_indices;
+  torch::Tensor attn_sink;
+  double softmax_scale = 1.0;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
 struct DeepseekV4GatherCacheParams {
   // Paged DeepSeek-V4 cache. Shape: [num_blocks, block_size, 1, head_dim]
   // or [num_blocks, block_size, head_dim].
@@ -488,6 +647,40 @@ struct DeepseekV4HcPreCombineParams {
   // Pre branch weights. Shape: [num_tokens, hc_mult], dtype fp32.
   torch::Tensor pre;
   // Optional output tensor. Shape: [num_tokens, hidden_size].
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4HcPostParams {
+  // HyperConnection branch output. Shape: [num_tokens, hidden_size].
+  torch::Tensor x;
+  // Residual streams. Shape: [num_tokens, hc_mult, hidden_size].
+  torch::Tensor residual;
+  // Branch weights. Shape: [num_tokens, hc_mult], dtype fp32.
+  torch::Tensor post;
+  // Residual mixing matrix. Shape: [num_tokens, hc_mult, hc_mult], dtype fp32.
+  torch::Tensor comb;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4HcHeadParams {
+  // Final residual streams. Shape: [num_tokens, hc_mult, hidden_size].
+  torch::Tensor x;
+  // HC head parameters, all FP32.
+  torch::Tensor hc_fn;
+  torch::Tensor hc_base;
+  torch::Tensor hc_scale;
+  double norm_eps = 1e-6;
+  double hc_eps = 0.0;
+  // Optional output. Shape: [num_tokens, hidden_size], same dtype as x.
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4GateGemvParams {
+  // Decode activations. Shape: [num_tokens, hidden_size], normally BF16.
+  torch::Tensor input;
+  // Original checkpoint Gate weight. Shape: [num_experts, hidden_size], BF16.
+  torch::Tensor weight;
+  // FP32 router logits. Shape: [num_tokens, num_experts].
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
@@ -515,6 +708,18 @@ struct MoeFp8BlockwiseGroupedGemmParams {
   std::tuple<int64_t, int64_t, int64_t> scale_granularity_mnk = {1, 128, 128};
   // Mate accepts 128 or 256. Keep 128 as the conservative default.
   int64_t alignment_m = 128;
+};
+
+struct Fp8BlockwiseLinearParams {
+  // Dense activations [M, K], bf16/fp16/fp32. The MUSA kernel dynamically
+  // quantizes every 128-value K block to FP8 E4M3.
+  torch::Tensor input;
+  // Checkpoint FP8 weight [N, K].
+  torch::Tensor weight;
+  // Dequantization scale [ceil(N/128), ceil(K/128)], fp32.
+  torch::Tensor weight_scale;
+  // Mate MP31 GEMM supports bf16 and fp16 output.
+  torch::ScalarType output_dtype = torch::kBFloat16;
 };
 
 struct NpuQuantizeParams {
@@ -716,6 +921,10 @@ struct MoeFusedTopkParams {
   // Dtype: float32, float16, or bfloat16.
   // Must be contiguous.
   std::optional<torch::Tensor> e_score_correction_bias;
+  // Optional preallocated outputs. Shape: [num_tokens, topk].
+  std::optional<torch::Tensor> topk_weights_output = std::nullopt;
+  std::optional<torch::Tensor> topk_ids_output = std::nullopt;
+  std::optional<torch::Tensor> topk_score_workspace = std::nullopt;
 };
 
 struct MoeGenIdxParams {
@@ -1878,6 +2087,7 @@ struct HcPostParams {
   torch::Tensor residual;
   torch::Tensor post;
   torch::Tensor comb;
+  std::optional<torch::Tensor> output = std::nullopt;
 };
 
 struct QuantLightningIndexerParams {
@@ -1923,6 +2133,16 @@ struct HcPreParams {
   torch::Tensor hc_fn;
   torch::Tensor hc_scale;
   torch::Tensor hc_base;
+  // Fixed-address outputs supplied by CUDA/MUSA graph mode. Eager execution
+  // leaves these undefined and lets the backend allocate ordinary outputs.
+  torch::Tensor output;
+  torch::Tensor post;
+  torch::Tensor comb;
+  // Optional RMSNorm weight for the MUSA T=1 fused decode path. When the
+  // backend accepts it, hc_pre returns the normalized output directly and
+  // sets output_is_normalized.
+  torch::Tensor norm_weight;
+  bool output_is_normalized = false;
   int64_t hc_mult = 4;
   int64_t hc_sinkhorn_iters = 20;
   double norm_eps = 1e-6;
@@ -1943,6 +2163,8 @@ struct MoeGatingTopKHashParams {
   bool out_flag = false;
   double routed_scaling_factor = 1.0;
   double eps = 1e-20;
+  c10::optional<torch::Tensor> topk_weights_output;
+  c10::optional<torch::Tensor> topk_ids_output;
 };
 
 struct SparseAttnSharedkvParams {

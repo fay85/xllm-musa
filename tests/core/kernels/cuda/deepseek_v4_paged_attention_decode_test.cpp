@@ -139,7 +139,8 @@ class DeepseekV4PagedAttentionDecodeTest : public ::testing::Test {
                                                               softmax_scale);
     c10::musa::device_synchronize();
 
-    EXPECT_TRUE(torch::allclose(actual, expected, 1e-5, 1e-5))
+    EXPECT_TRUE(
+        torch::allclose(actual.cpu(), expected.cpu(), 1e-5, 1e-5))
         << "paged decode output diverges from gather+dense reference\n"
         << "actual=" << actual.cpu() << "\nexpected=" << expected.cpu();
   }

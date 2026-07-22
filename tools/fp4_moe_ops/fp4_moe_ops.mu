@@ -113,6 +113,141 @@ std::unordered_map<Mate8WeightWorkspaceKey,
                    Mate8WeightWorkspaceKeyHash>
     g_mate8_weight_workspace_cache;
 
+struct Mate8PersistentWeightCacheKey {
+  uintptr_t w13_packed;
+  uintptr_t w13_scale;
+  uintptr_t w2_packed;
+  uintptr_t w2_scale;
+  int32_t device_id;
+  int64_t num_experts;
+  int64_t hidden_size;
+  int64_t local_intermediate_size;
+  int64_t slots;
+
+  bool operator==(const Mate8PersistentWeightCacheKey& other) const {
+    return w13_packed == other.w13_packed && w13_scale == other.w13_scale &&
+           w2_packed == other.w2_packed && w2_scale == other.w2_scale &&
+           device_id == other.device_id && num_experts == other.num_experts &&
+           hidden_size == other.hidden_size &&
+           local_intermediate_size == other.local_intermediate_size &&
+           slots == other.slots;
+  }
+};
+
+struct Mate8PersistentWeightCacheKeyHash {
+  size_t operator()(const Mate8PersistentWeightCacheKey& key) const {
+    size_t seed = 0;
+    Mate8WeightWorkspaceKeyHash::combine(seed, key.w13_packed);
+    Mate8WeightWorkspaceKeyHash::combine(seed, key.w13_scale);
+    Mate8WeightWorkspaceKeyHash::combine(seed, key.w2_packed);
+    Mate8WeightWorkspaceKeyHash::combine(seed, key.w2_scale);
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.device_id));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.num_experts));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.hidden_size));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.local_intermediate_size));
+    Mate8WeightWorkspaceKeyHash::combine(seed,
+                                         static_cast<size_t>(key.slots));
+    return seed;
+  }
+};
+
+struct Mate8PersistentWeightCache {
+  ffi::Tensor w13_fp8;
+  ffi::Tensor w13_scale_f32;
+  ffi::Tensor w2_fp8;
+  ffi::Tensor w2_scale_f32;
+  ffi::Tensor expert_to_slot;
+  ffi::Tensor slot_to_expert;
+  ffi::Tensor next_victim;
+  int64_t slots{0};
+};
+
+std::mutex g_mate8_persistent_weight_cache_mutex;
+std::unordered_map<Mate8PersistentWeightCacheKey,
+                   std::shared_ptr<Mate8PersistentWeightCache>,
+                   Mate8PersistentWeightCacheKeyHash>
+    g_mate8_persistent_weight_cache;
+
+struct Mate8ExecutionWorkspaceKey {
+  int32_t device_id;
+  int64_t grouped_rows;
+  int64_t num_assignments;
+  int64_t num_experts;
+  int64_t hidden_size;
+  int64_t local_intermediate_size;
+  int64_t hidden_scale_cols;
+  int64_t inter_scale_cols;
+  uint8_t dtype_code;
+  uint8_t dtype_bits;
+
+  bool operator==(const Mate8ExecutionWorkspaceKey& other) const {
+    return device_id == other.device_id &&
+           grouped_rows == other.grouped_rows &&
+           num_assignments == other.num_assignments &&
+           num_experts == other.num_experts &&
+           hidden_size == other.hidden_size &&
+           local_intermediate_size == other.local_intermediate_size &&
+           hidden_scale_cols == other.hidden_scale_cols &&
+           inter_scale_cols == other.inter_scale_cols &&
+           dtype_code == other.dtype_code && dtype_bits == other.dtype_bits;
+  }
+};
+
+struct Mate8ExecutionWorkspaceKeyHash {
+  size_t operator()(const Mate8ExecutionWorkspaceKey& key) const {
+    size_t seed = 0;
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.device_id));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.grouped_rows));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.num_assignments));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.num_experts));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.hidden_size));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.local_intermediate_size));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.hidden_scale_cols));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.inter_scale_cols));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.dtype_code));
+    Mate8WeightWorkspaceKeyHash::combine(
+        seed, static_cast<size_t>(key.dtype_bits));
+    return seed;
+  }
+};
+
+struct Mate8ExecutionWorkspace {
+  ffi::Tensor active_experts;
+  ffi::Tensor active_slots;
+  ffi::Tensor cache_miss_flags;
+  ffi::Tensor aligned_active_offsets;
+  ffi::Tensor sorted_grouped_rows;
+  ffi::Tensor assignment_input;
+  ffi::Tensor m_indices;
+  ffi::Tensor assignment_to_row;
+  ffi::Tensor assignment_input_fp8;
+  ffi::Tensor assignment_input_scale;
+  ffi::Tensor gate_up;
+  ffi::Tensor activated;
+  ffi::Tensor activated_fp8;
+  ffi::Tensor activated_scale;
+  ffi::Tensor assignment_output;
+};
+
+std::mutex g_mate8_execution_workspace_cache_mutex;
+std::unordered_map<Mate8ExecutionWorkspaceKey,
+                   std::shared_ptr<Mate8ExecutionWorkspace>,
+                   Mate8ExecutionWorkspaceKeyHash>
+    g_mate8_execution_workspace_cache;
+
 inline bool dtype_equal(DLDataType lhs, DLDataType rhs) {
   return lhs.code == rhs.code && lhs.bits == rhs.bits && lhs.lanes == rhs.lanes;
 }
@@ -316,6 +451,161 @@ inline std::shared_ptr<Mate8WeightWorkspace> get_or_create_mate8_weight_workspac
   return workspace;
 }
 
+inline std::shared_ptr<Mate8PersistentWeightCache>
+get_or_create_mate8_persistent_weight_cache(
+    ffi::TensorView w13_packed,
+    ffi::TensorView w13_scale,
+    ffi::TensorView w2_packed,
+    ffi::TensorView w2_scale,
+    int64_t num_experts,
+    int64_t hidden_size,
+    int64_t local_intermediate_size,
+    int64_t slots,
+    int64_t hidden_scale_cols,
+    int64_t inter_scale_cols,
+    int64_t w13_n_blocks,
+    int64_t w2_n_blocks,
+    musaStream_t stream) {
+  const Mate8PersistentWeightCacheKey key{
+      reinterpret_cast<uintptr_t>(w13_packed.data_ptr()),
+      reinterpret_cast<uintptr_t>(w13_scale.data_ptr()),
+      reinterpret_cast<uintptr_t>(w2_packed.data_ptr()),
+      reinterpret_cast<uintptr_t>(w2_scale.data_ptr()),
+      w13_packed.device().device_id,
+      num_experts,
+      hidden_size,
+      local_intermediate_size,
+      slots};
+
+  std::lock_guard<std::mutex> lock(g_mate8_persistent_weight_cache_mutex);
+  auto it = g_mate8_persistent_weight_cache.find(key);
+  if (it != g_mate8_persistent_weight_cache.end()) {
+    return it->second;
+  }
+
+  auto cache = std::make_shared<Mate8PersistentWeightCache>();
+  cache->slots = slots;
+  cache->w13_fp8 =
+      alloc_tensor(ffi::Shape{slots, 2 * local_intermediate_size, hidden_size},
+                   kUInt8,
+                   w13_packed.device());
+  cache->w13_scale_f32 =
+      alloc_tensor(ffi::Shape{slots, w13_n_blocks, hidden_scale_cols},
+                   kFloat32,
+                   w13_packed.device());
+  cache->w2_fp8 =
+      alloc_tensor(ffi::Shape{slots, hidden_size, local_intermediate_size},
+                   kUInt8,
+                   w13_packed.device());
+  cache->w2_scale_f32 =
+      alloc_tensor(ffi::Shape{slots, w2_n_blocks, inter_scale_cols},
+                   kFloat32,
+                   w13_packed.device());
+  cache->expert_to_slot =
+      alloc_tensor(ffi::Shape{num_experts}, kInt32, w13_packed.device());
+  cache->slot_to_expert =
+      alloc_tensor(ffi::Shape{slots}, kInt32, w13_packed.device());
+  cache->next_victim =
+      alloc_tensor(ffi::Shape{1}, kInt32, w13_packed.device());
+
+  const auto map_status = musaMemsetAsync(cache->expert_to_slot.data_ptr(),
+                                          0xff,
+                                          sizeof(int32_t) * num_experts,
+                                          stream);
+  TVM_FFI_ICHECK_EQ(map_status, musaSuccess)
+      << "Mate8 persistent expert_to_slot init failed: "
+      << musaGetErrorString(map_status);
+  const auto slots_status = musaMemsetAsync(cache->slot_to_expert.data_ptr(),
+                                            0xff,
+                                            sizeof(int32_t) * slots,
+                                            stream);
+  TVM_FFI_ICHECK_EQ(slots_status, musaSuccess)
+      << "Mate8 persistent slot_to_expert init failed: "
+      << musaGetErrorString(slots_status);
+  const auto victim_status = musaMemsetAsync(
+      cache->next_victim.data_ptr(), 0, sizeof(int32_t), stream);
+  TVM_FFI_ICHECK_EQ(victim_status, musaSuccess)
+      << "Mate8 persistent next_victim init failed: "
+      << musaGetErrorString(victim_status);
+
+  g_mate8_persistent_weight_cache.emplace(key, cache);
+  return cache;
+}
+
+inline std::shared_ptr<Mate8ExecutionWorkspace>
+get_or_create_mate8_execution_workspace(DLDevice device,
+                                        DLDataType input_dtype,
+                                        int64_t grouped_rows,
+                                        int64_t num_assignments,
+                                        int64_t num_experts,
+                                        int64_t hidden_size,
+                                        int64_t local_intermediate_size,
+                                        int64_t hidden_scale_cols,
+                                        int64_t inter_scale_cols) {
+  const Mate8ExecutionWorkspaceKey key{
+      device.device_id,
+      grouped_rows,
+      num_assignments,
+      num_experts,
+      hidden_size,
+      local_intermediate_size,
+      hidden_scale_cols,
+      inter_scale_cols,
+      input_dtype.code,
+      input_dtype.bits};
+
+  std::lock_guard<std::mutex> lock(
+      g_mate8_execution_workspace_cache_mutex);
+  auto it = g_mate8_execution_workspace_cache.find(key);
+  if (it != g_mate8_execution_workspace_cache.end()) {
+    return it->second;
+  }
+
+  auto workspace = std::make_shared<Mate8ExecutionWorkspace>();
+  workspace->active_experts =
+      alloc_tensor(ffi::Shape{num_experts}, kInt32, device);
+  workspace->active_slots =
+      alloc_tensor(ffi::Shape{num_assignments}, kInt32, device);
+  workspace->cache_miss_flags =
+      alloc_tensor(ffi::Shape{num_assignments}, kInt32, device);
+  workspace->aligned_active_offsets =
+      alloc_tensor(ffi::Shape{num_experts + 1}, kInt32, device);
+  workspace->sorted_grouped_rows =
+      alloc_tensor(ffi::Shape{num_assignments}, kInt32, device);
+  workspace->assignment_input =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size}, input_dtype, device);
+  workspace->m_indices =
+      alloc_tensor(ffi::Shape{grouped_rows}, kInt32, device);
+  workspace->assignment_to_row =
+      alloc_tensor(ffi::Shape{num_assignments}, kInt32, device);
+  workspace->assignment_input_fp8 =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size}, kUInt8, device);
+  workspace->assignment_input_scale =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_scale_cols},
+                   kFloat32,
+                   device);
+  workspace->gate_up =
+      alloc_tensor(ffi::Shape{grouped_rows, 2 * local_intermediate_size},
+                   input_dtype,
+                   device);
+  workspace->activated =
+      alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
+                   input_dtype,
+                   device);
+  workspace->activated_fp8 =
+      alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
+                   kUInt8,
+                   device);
+  workspace->activated_scale =
+      alloc_tensor(ffi::Shape{grouped_rows, inter_scale_cols},
+                   kFloat32,
+                   device);
+  workspace->assignment_output =
+      alloc_tensor(ffi::Shape{grouped_rows, hidden_size}, input_dtype, device);
+  g_mate8_execution_workspace_cache.emplace(key, workspace);
+  return workspace;
+}
+
 inline void log_mate8_counts_if_enabled(
     int64_t device_id,
     int64_t num_tokens,
@@ -439,6 +729,230 @@ __global__ void init_assignment_to_row_kernel(int32_t* __restrict__ assignment_t
        idx < num_assignments;
        idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
     assignment_to_row[idx] = -1;
+  }
+}
+
+__global__ void build_static_mate8_offsets_kernel(
+    const int32_t* __restrict__ expert_counts,
+    int32_t* __restrict__ active_experts,
+    int32_t* __restrict__ aligned_active_offsets,
+    int64_t num_experts) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) {
+    return;
+  }
+  int64_t offset = 0;
+  for (int64_t expert = 0; expert < num_experts; ++expert) {
+    active_experts[expert] = static_cast<int32_t>(expert);
+    aligned_active_offsets[expert] = static_cast<int32_t>(offset);
+    const int64_t count = max(static_cast<int64_t>(expert_counts[expert]), 0L);
+    if (count > 0) {
+      offset += ((count + kMateAlignmentM - 1) / kMateAlignmentM) *
+                kMateAlignmentM;
+    }
+  }
+  aligned_active_offsets[num_experts] = static_cast<int32_t>(offset);
+}
+
+__global__ void build_static_mate8_assignment_rows_kernel(
+    const int32_t* __restrict__ assignment_indices,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ aligned_active_offsets,
+    int32_t* __restrict__ sorted_grouped_rows,
+    int32_t* __restrict__ m_indices,
+    int32_t* __restrict__ assignment_to_row,
+    int64_t num_assignments,
+    int64_t num_experts) {
+  for (int64_t sorted_row = blockIdx.x * blockDim.x + threadIdx.x;
+       sorted_row < num_assignments;
+       sorted_row += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    int64_t expert = -1;
+    int64_t row_in_expert = -1;
+    for (int64_t candidate = 0; candidate < num_experts; ++candidate) {
+      const int64_t count =
+          max(static_cast<int64_t>(expert_counts[candidate]), 0L);
+      const int64_t begin = expert_offsets[candidate];
+      if (sorted_row >= begin && sorted_row < begin + count) {
+        expert = candidate;
+        row_in_expert = sorted_row - begin;
+        break;
+      }
+    }
+    if (expert < 0) {
+      continue;
+    }
+
+    const int64_t grouped_row =
+        static_cast<int64_t>(aligned_active_offsets[expert]) + row_in_expert;
+    const int32_t assignment = assignment_indices[sorted_row];
+    if (assignment < 0 || assignment >= num_assignments) {
+      continue;
+    }
+    sorted_grouped_rows[sorted_row] = static_cast<int32_t>(grouped_row);
+    m_indices[grouped_row] = static_cast<int32_t>(expert);
+    assignment_to_row[assignment] = static_cast<int32_t>(grouped_row);
+  }
+}
+
+template <typename scalar_t>
+__global__ void scatter_static_mate8_assignments_kernel(
+    const scalar_t* __restrict__ input,
+    const int32_t* __restrict__ assignment_indices,
+    const int32_t* __restrict__ sorted_grouped_rows,
+    scalar_t* __restrict__ assignment_input,
+    int64_t num_tokens,
+    int64_t topk,
+    int64_t hidden_size) {
+  const int64_t num_assignments = num_tokens * topk;
+  const int64_t total = num_assignments * hidden_size;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t sorted_row = idx / hidden_size;
+    const int64_t grouped_row = sorted_grouped_rows[sorted_row];
+    if (grouped_row < 0) {
+      continue;
+    }
+    const int64_t assignment = assignment_indices[sorted_row];
+    if (assignment < 0 || assignment >= num_assignments) {
+      continue;
+    }
+    const int64_t hidden_idx = idx - sorted_row * hidden_size;
+    assignment_input[grouped_row * hidden_size + hidden_idx] =
+        input[(assignment / topk) * hidden_size + hidden_idx];
+  }
+}
+
+template <typename scalar_t>
+__global__ void prepare_t1_mate8_assignments_kernel(
+    const scalar_t* __restrict__ input,
+    const int32_t* __restrict__ local_expert_ids,
+    int32_t* __restrict__ active_experts,
+    int32_t* __restrict__ aligned_active_offsets,
+    scalar_t* __restrict__ assignment_input,
+    int32_t* __restrict__ m_indices,
+    int32_t* __restrict__ assignment_to_row,
+    int64_t topk,
+    int64_t hidden_size) {
+  const int64_t assignment = blockIdx.x;
+  if (assignment >= topk) {
+    return;
+  }
+
+  const int32_t expert = local_expert_ids[assignment];
+  const int64_t grouped_row = assignment * kMateAlignmentM;
+  if (threadIdx.x == 0) {
+    active_experts[assignment] = expert;
+    aligned_active_offsets[assignment] = static_cast<int32_t>(grouped_row);
+    if (assignment + 1 == topk) {
+      aligned_active_offsets[topk] =
+          static_cast<int32_t>(topk * kMateAlignmentM);
+    }
+    if (expert >= 0) {
+      m_indices[grouped_row] = static_cast<int32_t>(assignment);
+      assignment_to_row[assignment] = static_cast<int32_t>(grouped_row);
+    }
+  }
+
+  if (expert < 0) {
+    return;
+  }
+  for (int64_t h = threadIdx.x; h < hidden_size; h += blockDim.x) {
+    assignment_input[grouped_row * hidden_size + h] = input[h];
+  }
+}
+
+template <typename scalar_t>
+__global__ void prepare_t1_mate8_persistent_assignments_kernel(
+    const scalar_t* __restrict__ input,
+    const int32_t* __restrict__ local_expert_ids,
+    int32_t* __restrict__ active_experts,
+    int32_t* __restrict__ active_slots,
+    int32_t* __restrict__ cache_miss_flags,
+    int32_t* __restrict__ aligned_active_offsets,
+    scalar_t* __restrict__ assignment_input,
+    int32_t* __restrict__ m_indices,
+    int32_t* __restrict__ assignment_to_row,
+    int32_t* __restrict__ expert_to_slot,
+    int32_t* __restrict__ slot_to_expert,
+    int32_t* __restrict__ next_victim,
+    int64_t topk,
+    int64_t hidden_size,
+    int64_t num_experts,
+    int64_t cache_slots) {
+  __shared__ int32_t used_slots[64];
+  for (int64_t slot = threadIdx.x; slot < cache_slots; slot += blockDim.x) {
+    used_slots[slot] = 0;
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    int32_t victim = next_victim[0];
+    for (int64_t assignment = 0; assignment < topk; ++assignment) {
+      const int32_t expert = local_expert_ids[assignment];
+      const int64_t grouped_row = assignment * kMateAlignmentM;
+      active_experts[assignment] = expert;
+      active_slots[assignment] = -1;
+      cache_miss_flags[assignment] = 0;
+      aligned_active_offsets[assignment] =
+          static_cast<int32_t>(grouped_row);
+
+      if (expert < 0 || expert >= num_experts) {
+        continue;
+      }
+
+      int32_t slot = expert_to_slot[expert];
+      if (slot < 0 || slot >= cache_slots ||
+          slot_to_expert[slot] != expert) {
+        slot = -1;
+        for (int64_t candidate = 0; candidate < cache_slots; ++candidate) {
+          if (slot_to_expert[candidate] < 0 && !used_slots[candidate]) {
+            slot = static_cast<int32_t>(candidate);
+            break;
+          }
+        }
+        if (slot < 0) {
+          for (int64_t offset = 0; offset < cache_slots; ++offset) {
+            const int32_t candidate =
+                static_cast<int32_t>((victim + offset) % cache_slots);
+            if (!used_slots[candidate]) {
+              slot = candidate;
+              break;
+            }
+          }
+        }
+        if (slot < 0) {
+          continue;
+        }
+
+        const int32_t old_expert = slot_to_expert[slot];
+        if (old_expert >= 0 && old_expert < num_experts) {
+          expert_to_slot[old_expert] = -1;
+        }
+        slot_to_expert[slot] = expert;
+        expert_to_slot[expert] = slot;
+        cache_miss_flags[assignment] = 1;
+        victim = (slot + 1) % cache_slots;
+      }
+
+      used_slots[slot] = 1;
+      active_slots[assignment] = slot;
+      m_indices[grouped_row] = slot;
+      assignment_to_row[assignment] = static_cast<int32_t>(grouped_row);
+    }
+    aligned_active_offsets[topk] =
+        static_cast<int32_t>(topk * kMateAlignmentM);
+    next_victim[0] = victim;
+  }
+  __syncthreads();
+
+  const int64_t total = topk * hidden_size;
+  for (int64_t idx = threadIdx.x; idx < total; idx += blockDim.x) {
+    const int64_t assignment = idx / hidden_size;
+    const int64_t h = idx - assignment * hidden_size;
+    if (active_slots[assignment] >= 0) {
+      assignment_input[assignment * kMateAlignmentM * hidden_size + h] =
+          input[h];
+    }
   }
 }
 
@@ -566,6 +1080,43 @@ __global__ void swiglu_chunk_kernel(const scalar_t* __restrict__ gate_up,
       value = (gate / (1.0f + expf(-gate))) * up;
     }
     activated[assignment * local_intermediate_size + inter_start + i] =
+        static_cast<scalar_t>(value);
+  }
+}
+
+template <typename scalar_t>
+__global__ void swiglu_t1_assignment_rows_kernel(
+    const scalar_t* __restrict__ gate_up,
+    const int32_t* __restrict__ assignment_to_row,
+    scalar_t* __restrict__ activated,
+    int64_t topk,
+    int64_t local_intermediate_size,
+    float swiglu_limit) {
+  const int64_t assignment = blockIdx.x;
+  if (assignment >= topk) {
+    return;
+  }
+  const int32_t row = assignment_to_row[assignment];
+  if (row < 0) {
+    return;
+  }
+
+  for (int64_t i = threadIdx.x; i < local_intermediate_size;
+       i += blockDim.x) {
+    float gate = static_cast<float>(
+        gate_up[static_cast<int64_t>(row) *
+                    (2 * local_intermediate_size) +
+                i]);
+    float up = static_cast<float>(
+        gate_up[static_cast<int64_t>(row) *
+                    (2 * local_intermediate_size) +
+                local_intermediate_size + i]);
+    if (swiglu_limit > 0.0f) {
+      gate = fminf(gate, swiglu_limit);
+      up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+    }
+    const float value = (gate / (1.0f + expf(-gate))) * up;
+    activated[static_cast<int64_t>(row) * local_intermediate_size + i] =
         static_cast<scalar_t>(value);
   }
 }
@@ -752,6 +1303,63 @@ __global__ void quantize_rows_to_fp8_kernel(
   }
 }
 
+template <typename scalar_t>
+__global__ void quantize_t1_assignment_rows_to_fp8_kernel(
+    const scalar_t* __restrict__ input,
+    const int32_t* __restrict__ assignment_to_row,
+    uint8_t* __restrict__ output,
+    float* __restrict__ scale,
+    int64_t topk,
+    int64_t cols,
+    int64_t scale_cols) {
+  const int64_t assignment = blockIdx.x;
+  const int64_t scale_col = blockIdx.y;
+  if (assignment >= topk || scale_col >= scale_cols) {
+    return;
+  }
+  const int32_t row = assignment_to_row[assignment];
+  if (row < 0) {
+    return;
+  }
+
+  const int64_t col_start = scale_col * 128;
+  const int64_t col_end =
+      cols < col_start + 128 ? cols : col_start + 128;
+  __shared__ float max_parts[kBlockSize];
+  float max_abs = 0.0f;
+  for (int64_t col = col_start + threadIdx.x; col < col_end;
+       col += blockDim.x) {
+    max_abs = fmaxf(
+        max_abs, fabsf(static_cast<float>(input[row * cols + col])));
+  }
+  max_parts[threadIdx.x] = max_abs;
+  __syncthreads();
+
+  for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      max_parts[threadIdx.x] =
+          fmaxf(max_parts[threadIdx.x], max_parts[threadIdx.x + stride]);
+    }
+    __syncthreads();
+  }
+
+  const float block_scale =
+      max_parts[0] > 0.0f ? max_parts[0] / kFp8E4M3Max : 1.0f;
+  if (threadIdx.x == 0) {
+    scale[static_cast<int64_t>(row) * scale_cols + scale_col] = block_scale;
+  }
+  __syncthreads();
+
+  for (int64_t col = col_start + threadIdx.x; col < col_end;
+       col += blockDim.x) {
+    const float value =
+        static_cast<float>(input[static_cast<int64_t>(row) * cols + col]) /
+        block_scale;
+    output[static_cast<int64_t>(row) * cols + col] =
+        float_to_e4m3(value);
+  }
+}
+
 __global__ void fp4_weight_to_fp8_kernel(
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ fp4_scale,
@@ -785,6 +1393,8 @@ __global__ void fp4_weight_blockwise_to_fp8_kernel(
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ fp4_scale,
     const int32_t* __restrict__ active_experts,
+    const int32_t* __restrict__ destination_slots,
+    const int32_t* __restrict__ cache_miss_flags,
     uint8_t* __restrict__ output,
     float* __restrict__ output_scale,
     int64_t active_count,
@@ -810,6 +1420,16 @@ __global__ void fp4_weight_blockwise_to_fp8_kernel(
   const int64_t col_end =
       logical_cols < col_start + 128 ? logical_cols : col_start + 128;
   const int64_t expert = active_experts[active_idx];
+  if (expert < 0 ||
+      (cache_miss_flags != nullptr && cache_miss_flags[active_idx] == 0)) {
+    return;
+  }
+  const int64_t output_expert = destination_slots == nullptr
+                                    ? active_idx
+                                    : destination_slots[active_idx];
+  if (output_expert < 0) {
+    return;
+  }
   const int64_t expert_offset = expert * rows_per_expert * packed_cols;
   const int64_t fp4_scale_offset = expert * rows_per_expert * scale_cols;
 
@@ -842,7 +1462,7 @@ __global__ void fp4_weight_blockwise_to_fp8_kernel(
   const float block_scale =
       max_parts[0] > 0.0f ? max_parts[0] / kFp8E4M3Max : 1.0f;
   if (threadIdx.x == 0) {
-    output_scale[(active_idx * n_blocks + n_block) * k_blocks + k_block] =
+    output_scale[(output_expert * n_blocks + n_block) * k_blocks + k_block] =
         block_scale;
   }
   __syncthreads();
@@ -858,7 +1478,7 @@ __global__ void fp4_weight_blockwise_to_fp8_kernel(
                                         col,
                                         packed_cols,
                                         scale_cols);
-    output[(active_idx * rows_per_expert + row) * logical_cols + col] =
+    output[(output_expert * rows_per_expert + row) * logical_cols + col] =
         float_to_e4m3(value / block_scale);
   }
 }
@@ -875,6 +1495,8 @@ __global__ void fp4_weight_blockwise_to_fp8_vectorized_kernel(
     const uint8_t* __restrict__ packed,
     const uint8_t* __restrict__ fp4_scale,
     const int32_t* __restrict__ active_experts,
+    const int32_t* __restrict__ destination_slots,
+    const int32_t* __restrict__ cache_miss_flags,
     uint8_t* __restrict__ output,
     float* __restrict__ output_scale,
     int64_t active_count,
@@ -907,6 +1529,16 @@ __global__ void fp4_weight_blockwise_to_fp8_vectorized_kernel(
       (cols_in_block + kFp4GroupSize - 1) / kFp4GroupSize;
   const int64_t groups_in_block = rows_in_block * groups_per_row;
   const int64_t expert = active_experts[active_idx];
+  if (expert < 0 ||
+      (cache_miss_flags != nullptr && cache_miss_flags[active_idx] == 0)) {
+    return;
+  }
+  const int64_t output_expert = destination_slots == nullptr
+                                    ? active_idx
+                                    : destination_slots[active_idx];
+  if (output_expert < 0) {
+    return;
+  }
   const int64_t expert_offset = expert * rows_per_expert * packed_cols;
   const int64_t fp4_scale_offset = expert * rows_per_expert * scale_cols;
 
@@ -958,7 +1590,7 @@ __global__ void fp4_weight_blockwise_to_fp8_vectorized_kernel(
   const float block_scale =
       max_parts[0] > 0.0f ? max_parts[0] / kFp8E4M3Max : 1.0f;
   if (threadIdx.x == 0) {
-    output_scale[(active_idx * n_blocks + n_block) * k_blocks + k_block] =
+    output_scale[(output_expert * n_blocks + n_block) * k_blocks + k_block] =
         block_scale;
   }
   __syncthreads();
@@ -979,7 +1611,7 @@ __global__ void fp4_weight_blockwise_to_fp8_vectorized_kernel(
     const uint8_t* group_packed =
         packed + expert_offset + row * packed_cols + group_col / 2;
     uint8_t* group_output =
-        output + (active_idx * rows_per_expert + row) * logical_cols +
+        output + (output_expert * rows_per_expert + row) * logical_cols +
         group_col;
 
     if (valid_bytes == kPackedBytesPerGroup &&
@@ -1735,101 +2367,335 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   const int64_t num_assignments = num_tokens * topk;
   ffi::MUSADeviceGuard guard(input.device().device_id);
   musaStream_t stream = get_stream(input.device());
+  const int64_t hidden_scale_cols = ceil_div_int64(hidden_size, 128);
+  const int64_t inter_scale_cols =
+      ceil_div_int64(local_intermediate_size, 128);
+  const int64_t w13_n_blocks =
+      ceil_div_int64(2 * local_intermediate_size, 128);
+  const int64_t w2_n_blocks = ceil_div_int64(hidden_size, 128);
+  const std::tuple<int64_t, int64_t, int64_t> scale_granularity{1, 1, 128};
 
-  const auto metadata_sync_status = musaDeviceSynchronize();
-  TVM_FFI_ICHECK_EQ(metadata_sync_status, musaSuccess)
-      << "fp4_grouped_moe Mate8 metadata sync failed: "
-      << musaGetErrorString(metadata_sync_status);
-
-  std::vector<int32_t> host_counts(static_cast<size_t>(num_experts), 0);
-  const auto copy_status =
-      musaMemcpyAsync(host_counts.data(),
-                      expert_counts.data_ptr(),
-                      sizeof(int32_t) * static_cast<size_t>(num_experts),
-                      musaMemcpyDeviceToHost,
-                      stream);
-  TVM_FFI_ICHECK_EQ(copy_status, musaSuccess)
-      << "expert_counts copy failed: " << musaGetErrorString(copy_status);
-  const auto sync_status = musaStreamSynchronize(stream);
-  TVM_FFI_ICHECK_EQ(sync_status, musaSuccess)
-      << "expert_counts sync failed: " << musaGetErrorString(sync_status);
-
-  std::vector<int32_t> host_active_experts;
-  host_active_experts.reserve(
-      static_cast<size_t>(std::min<int64_t>(num_experts, num_assignments)));
-  for (int64_t expert = 0; expert < num_experts; ++expert) {
-    if (host_counts[expert] > 0) {
-      host_active_experts.push_back(static_cast<int32_t>(expert));
-    }
-  }
-
-  const int64_t active_count =
-      static_cast<int64_t>(host_active_experts.size());
-  if (active_count == 0) {
-    return false;
-  }
-
-  std::vector<int32_t> host_aligned_offsets(
-      static_cast<size_t>(active_count + 1), 0);
+  const bool t1_static_route =
+      num_tokens == 1 && env_flag_enabled(
+                             "XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE",
+                             false);
+  const bool t1_persistent_cache =
+      t1_static_route && env_flag_enabled(
+                             "XLLM_FP4_MOE_OPS_MATE_8BIT_T1_PERSISTENT_CACHE",
+                             false);
+  const int64_t persistent_cache_slots =
+      t1_persistent_cache
+          ? std::max<int64_t>(
+                topk,
+                std::min<int64_t>(
+                    64,
+                    env_int64(
+                        "XLLM_FP4_MOE_OPS_MATE_8BIT_T1_CACHE_SLOTS", 8)))
+          : 0;
+  const bool async_static_metadata =
+      t1_static_route || env_flag_enabled(
+                             "XLLM_FP4_MOE_OPS_MATE_8BIT_ASYNC_STATIC_METADATA",
+                             false);
+  int64_t active_count = 0;
   int64_t grouped_rows = 0;
   int64_t max_rows_per_expert = 0;
-  for (int64_t active_idx = 0; active_idx < active_count; ++active_idx) {
-    const int64_t expert = host_active_experts[active_idx];
-    const int64_t count = std::max<int64_t>(host_counts[expert], 0);
-    const int64_t aligned_count =
-        count > 0 ? align_up_int64(count, kMateAlignmentM) : 0;
-    host_aligned_offsets[active_idx] = static_cast<int32_t>(grouped_rows);
-    grouped_rows += aligned_count;
-    max_rows_per_expert = std::max(max_rows_per_expert, aligned_count);
+  ffi::Tensor active_experts;
+  ffi::Tensor aligned_active_offsets;
+  ffi::Tensor assignment_input;
+  ffi::Tensor m_indices;
+  ffi::Tensor assignment_to_row;
+  std::shared_ptr<Mate8ExecutionWorkspace> execution_workspace;
+  std::shared_ptr<Mate8PersistentWeightCache> persistent_weight_cache;
+  if (t1_persistent_cache) {
+    persistent_weight_cache = get_or_create_mate8_persistent_weight_cache(
+        w13_packed,
+        w13_scale,
+        w2_packed,
+        w2_scale,
+        num_experts,
+        hidden_size,
+        local_intermediate_size,
+        persistent_cache_slots,
+        hidden_scale_cols,
+        inter_scale_cols,
+        w13_n_blocks,
+        w2_n_blocks,
+        stream);
   }
-  host_aligned_offsets[active_count] = static_cast<int32_t>(grouped_rows);
-  if (grouped_rows == 0) {
-    return false;
+
+  if (async_static_metadata) {
+    const int64_t max_active_experts =
+        std::min<int64_t>(num_experts, num_assignments);
+    active_count = t1_static_route ? topk : num_experts;
+    grouped_rows = t1_static_route
+                       ? topk * kMateAlignmentM
+                       : align_up_int64(
+                             num_assignments +
+                                 max_active_experts * (kMateAlignmentM - 1),
+                             kMateAlignmentM);
+    max_rows_per_expert = kMateAlignmentM;
+    execution_workspace = get_or_create_mate8_execution_workspace(
+        input.device(),
+        input.dtype(),
+        grouped_rows,
+        num_assignments,
+        num_experts,
+        hidden_size,
+        local_intermediate_size,
+        hidden_scale_cols,
+        inter_scale_cols);
+    active_experts = execution_workspace->active_experts;
+    aligned_active_offsets = execution_workspace->aligned_active_offsets;
+    assignment_input = execution_workspace->assignment_input;
+    m_indices = execution_workspace->m_indices;
+    assignment_to_row = execution_workspace->assignment_to_row;
+
+    auto check_memset = [](musaError_t status, const char* name) {
+      TVM_FFI_ICHECK_EQ(status, musaSuccess)
+          << name << " failed: " << musaGetErrorString(status);
+    };
+    check_memset(musaMemsetAsync(assignment_input.data_ptr(),
+                                 0,
+                                 static_cast<size_t>(grouped_rows * hidden_size) *
+                                     input.dtype().bits / 8,
+                                 stream),
+                 "Mate8 assignment_input memset");
+    check_memset(musaMemsetAsync(m_indices.data_ptr(),
+                                 0xff,
+                                 sizeof(int32_t) *
+                                     static_cast<size_t>(grouped_rows),
+                                 stream),
+                 "Mate8 m_indices memset");
+    check_memset(musaMemsetAsync(assignment_to_row.data_ptr(),
+                                 0xff,
+                                 sizeof(int32_t) *
+                                     static_cast<size_t>(num_assignments),
+                                 stream),
+                 "Mate8 assignment_to_row memset");
+    check_memset(musaMemsetAsync(
+                     execution_workspace->sorted_grouped_rows.data_ptr(),
+                     0xff,
+                     sizeof(int32_t) * static_cast<size_t>(num_assignments),
+                     stream),
+                 "Mate8 sorted_grouped_rows memset");
+
+    if (t1_static_route) {
+      if (t1_persistent_cache) {
+        prepare_t1_mate8_persistent_assignments_kernel<scalar_t>
+            <<<1, kBlockSize, 0, stream>>>(
+                static_cast<const scalar_t*>(input.data_ptr()),
+                static_cast<const int32_t*>(local_expert_ids.data_ptr()),
+                static_cast<int32_t*>(active_experts.data_ptr()),
+                static_cast<int32_t*>(
+                    execution_workspace->active_slots.data_ptr()),
+                static_cast<int32_t*>(
+                    execution_workspace->cache_miss_flags.data_ptr()),
+                static_cast<int32_t*>(aligned_active_offsets.data_ptr()),
+                static_cast<scalar_t*>(assignment_input.data_ptr()),
+                static_cast<int32_t*>(m_indices.data_ptr()),
+                static_cast<int32_t*>(assignment_to_row.data_ptr()),
+                static_cast<int32_t*>(
+                    persistent_weight_cache->expert_to_slot.data_ptr()),
+                static_cast<int32_t*>(
+                    persistent_weight_cache->slot_to_expert.data_ptr()),
+                static_cast<int32_t*>(
+                    persistent_weight_cache->next_victim.data_ptr()),
+                topk,
+                hidden_size,
+                num_experts,
+                persistent_cache_slots);
+        check_launch("prepare_t1_mate8_persistent_assignments_kernel");
+      } else {
+        prepare_t1_mate8_assignments_kernel<scalar_t>
+            <<<static_cast<unsigned int>(topk), kBlockSize, 0, stream>>>(
+                static_cast<const scalar_t*>(input.data_ptr()),
+                static_cast<const int32_t*>(local_expert_ids.data_ptr()),
+                static_cast<int32_t*>(active_experts.data_ptr()),
+                static_cast<int32_t*>(aligned_active_offsets.data_ptr()),
+                static_cast<scalar_t*>(assignment_input.data_ptr()),
+                static_cast<int32_t*>(m_indices.data_ptr()),
+                static_cast<int32_t*>(assignment_to_row.data_ptr()),
+                topk,
+                hidden_size);
+        check_launch("prepare_t1_mate8_assignments_kernel");
+      }
+    } else {
+      build_static_mate8_offsets_kernel<<<1, 1, 0, stream>>>(
+          static_cast<const int32_t*>(expert_counts.data_ptr()),
+          static_cast<int32_t*>(active_experts.data_ptr()),
+          static_cast<int32_t*>(aligned_active_offsets.data_ptr()),
+          num_experts);
+      check_launch("build_static_mate8_offsets_kernel");
+
+      const int64_t metadata_blocks = std::max<int64_t>(
+          1,
+          std::min<int64_t>(ceil_div_int64(num_assignments, kBlockSize),
+                            4096));
+      build_static_mate8_assignment_rows_kernel
+          <<<static_cast<unsigned int>(metadata_blocks),
+             kBlockSize,
+             0,
+             stream>>>(
+              static_cast<const int32_t*>(assignment_indices.data_ptr()),
+              static_cast<const int32_t*>(expert_counts.data_ptr()),
+              static_cast<const int32_t*>(expert_offsets.data_ptr()),
+              static_cast<const int32_t*>(aligned_active_offsets.data_ptr()),
+              static_cast<int32_t*>(
+                  execution_workspace->sorted_grouped_rows.data_ptr()),
+              static_cast<int32_t*>(m_indices.data_ptr()),
+              static_cast<int32_t*>(assignment_to_row.data_ptr()),
+              num_assignments,
+              num_experts);
+      check_launch("build_static_mate8_assignment_rows_kernel");
+
+      const int64_t scatter_total = num_assignments * hidden_size;
+      const int64_t scatter_blocks = std::max<int64_t>(
+          1,
+          std::min<int64_t>(ceil_div_int64(scatter_total, kBlockSize), 4096));
+      scatter_static_mate8_assignments_kernel<scalar_t>
+          <<<static_cast<unsigned int>(scatter_blocks),
+             kBlockSize,
+             0,
+             stream>>>(
+              static_cast<const scalar_t*>(input.data_ptr()),
+              static_cast<const int32_t*>(assignment_indices.data_ptr()),
+              static_cast<const int32_t*>(
+                  execution_workspace->sorted_grouped_rows.data_ptr()),
+              static_cast<scalar_t*>(assignment_input.data_ptr()),
+              num_tokens,
+              topk,
+              hidden_size);
+      check_launch("scatter_static_mate8_assignments_kernel");
+    }
+  } else {
+    if (env_flag_enabled(
+            "XLLM_FP4_MOE_OPS_MATE_8BIT_DEVICE_SYNC_METADATA", false)) {
+      const auto metadata_sync_status = musaDeviceSynchronize();
+      TVM_FFI_ICHECK_EQ(metadata_sync_status, musaSuccess)
+          << "fp4_grouped_moe Mate8 metadata sync failed: "
+          << musaGetErrorString(metadata_sync_status);
+    }
+
+    std::vector<int32_t> host_counts(static_cast<size_t>(num_experts), 0);
+    const auto copy_status =
+        musaMemcpyAsync(host_counts.data(),
+                        expert_counts.data_ptr(),
+                        sizeof(int32_t) * static_cast<size_t>(num_experts),
+                        musaMemcpyDeviceToHost,
+                        stream);
+    TVM_FFI_ICHECK_EQ(copy_status, musaSuccess)
+        << "expert_counts copy failed: " << musaGetErrorString(copy_status);
+    const auto sync_status = musaStreamSynchronize(stream);
+    TVM_FFI_ICHECK_EQ(sync_status, musaSuccess)
+        << "expert_counts sync failed: " << musaGetErrorString(sync_status);
+
+    std::vector<int32_t> host_active_experts;
+    host_active_experts.reserve(
+        static_cast<size_t>(std::min<int64_t>(num_experts, num_assignments)));
+    for (int64_t expert = 0; expert < num_experts; ++expert) {
+      if (host_counts[expert] > 0) {
+        host_active_experts.push_back(static_cast<int32_t>(expert));
+      }
+    }
+
+    active_count = static_cast<int64_t>(host_active_experts.size());
+    if (active_count == 0) {
+      return false;
+    }
+
+    std::vector<int32_t> host_aligned_offsets(
+        static_cast<size_t>(active_count + 1), 0);
+    for (int64_t active_idx = 0; active_idx < active_count; ++active_idx) {
+      const int64_t expert = host_active_experts[active_idx];
+      const int64_t count = std::max<int64_t>(host_counts[expert], 0);
+      const int64_t aligned_count =
+          count > 0 ? align_up_int64(count, kMateAlignmentM) : 0;
+      host_aligned_offsets[active_idx] = static_cast<int32_t>(grouped_rows);
+      grouped_rows += aligned_count;
+      max_rows_per_expert = std::max(max_rows_per_expert, aligned_count);
+    }
+    host_aligned_offsets[active_count] = static_cast<int32_t>(grouped_rows);
+    if (grouped_rows == 0) {
+      return false;
+    }
+    log_mate8_counts_if_enabled(input.device().device_id,
+                                num_tokens,
+                                hidden_size,
+                                local_intermediate_size,
+                                topk,
+                                num_experts,
+                                active_count,
+                                grouped_rows,
+                                max_rows_per_expert,
+                                host_counts);
+
+    active_experts =
+        alloc_tensor(ffi::Shape{active_count}, kInt32, input.device());
+    const auto active_copy_status =
+        musaMemcpyAsync(active_experts.data_ptr(),
+                        host_active_experts.data(),
+                        sizeof(int32_t) * static_cast<size_t>(active_count),
+                        musaMemcpyHostToDevice,
+                        stream);
+    TVM_FFI_ICHECK_EQ(active_copy_status, musaSuccess)
+        << "active_experts copy failed: "
+        << musaGetErrorString(active_copy_status);
+
+    aligned_active_offsets =
+        alloc_tensor(ffi::Shape{active_count + 1}, kInt32, input.device());
+    const auto offsets_copy_status =
+        musaMemcpyAsync(aligned_active_offsets.data_ptr(),
+                        host_aligned_offsets.data(),
+                        sizeof(int32_t) *
+                            static_cast<size_t>(active_count + 1),
+                        musaMemcpyHostToDevice,
+                        stream);
+    TVM_FFI_ICHECK_EQ(offsets_copy_status, musaSuccess)
+        << "aligned_active_offsets copy failed: "
+        << musaGetErrorString(offsets_copy_status);
+
+    assignment_input =
+        alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                     input.dtype(),
+                     input.device());
+    m_indices =
+        alloc_tensor(ffi::Shape{grouped_rows}, kInt32, input.device());
+    assignment_to_row =
+        alloc_tensor(ffi::Shape{num_assignments}, kInt32, input.device());
+
+    const int64_t init_blocks = std::max<int64_t>(
+        1,
+        std::min<int64_t>(ceil_div_int64(num_assignments, kBlockSize), 4096));
+    init_assignment_to_row_kernel<scalar_t>
+        <<<static_cast<unsigned int>(init_blocks), kBlockSize, 0, stream>>>(
+            static_cast<int32_t*>(assignment_to_row.data_ptr()),
+            num_assignments);
+    check_launch("init_assignment_to_row_kernel");
+
+    const int64_t prep_total =
+        active_count * max_rows_per_expert * hidden_size;
+    const int64_t prep_blocks = std::max<int64_t>(
+        1,
+        std::min<int64_t>(ceil_div_int64(prep_total, kBlockSize), 4096));
+    prepare_grouped_ragged_assignments_kernel<scalar_t>
+        <<<static_cast<unsigned int>(prep_blocks), kBlockSize, 0, stream>>>(
+            static_cast<const scalar_t*>(input.data_ptr()),
+            static_cast<const int32_t*>(assignment_indices.data_ptr()),
+            static_cast<const int32_t*>(expert_counts.data_ptr()),
+            static_cast<const int32_t*>(expert_offsets.data_ptr()),
+            static_cast<const int32_t*>(active_experts.data_ptr()),
+            static_cast<const int32_t*>(aligned_active_offsets.data_ptr()),
+            static_cast<scalar_t*>(assignment_input.data_ptr()),
+            static_cast<int32_t*>(m_indices.data_ptr()),
+            static_cast<int32_t*>(assignment_to_row.data_ptr()),
+            num_tokens,
+            topk,
+            hidden_size,
+            active_count,
+            max_rows_per_expert,
+            false);
+    check_launch("prepare_grouped_ragged_assignments_kernel");
   }
-  log_mate8_counts_if_enabled(input.device().device_id,
-                              num_tokens,
-                              hidden_size,
-                              local_intermediate_size,
-                              topk,
-                              num_experts,
-                              active_count,
-                              grouped_rows,
-                              max_rows_per_expert,
-                              host_counts);
-
-  auto active_experts =
-      alloc_tensor(ffi::Shape{active_count}, kInt32, input.device());
-  const auto active_copy_status =
-      musaMemcpyAsync(active_experts.data_ptr(),
-                      host_active_experts.data(),
-                      sizeof(int32_t) * static_cast<size_t>(active_count),
-                      musaMemcpyHostToDevice,
-                      stream);
-  TVM_FFI_ICHECK_EQ(active_copy_status, musaSuccess)
-      << "active_experts copy failed: "
-      << musaGetErrorString(active_copy_status);
-
-  auto aligned_active_offsets =
-      alloc_tensor(ffi::Shape{active_count + 1}, kInt32, input.device());
-  const auto offsets_copy_status =
-      musaMemcpyAsync(aligned_active_offsets.data_ptr(),
-                      host_aligned_offsets.data(),
-                      sizeof(int32_t) *
-                          static_cast<size_t>(active_count + 1),
-                      musaMemcpyHostToDevice,
-                      stream);
-  TVM_FFI_ICHECK_EQ(offsets_copy_status, musaSuccess)
-      << "aligned_active_offsets copy failed: "
-      << musaGetErrorString(offsets_copy_status);
-
-  auto assignment_input =
-      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
-                   input.dtype(),
-                   input.device());
-  auto m_indices =
-      alloc_tensor(ffi::Shape{grouped_rows}, kInt32, input.device());
-  auto assignment_to_row =
-      alloc_tensor(ffi::Shape{num_assignments}, kInt32, input.device());
 
   auto log_stage = [&](const char* event, const char* stage_name) {
     log_mate8_stage_if_enabled(input.device().device_id,
@@ -1840,72 +2706,29 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
                                active_count);
   };
 
-  const int64_t init_blocks =
-      std::max<int64_t>(1, std::min<int64_t>(
-                               ceil_div_int64(num_assignments, kBlockSize),
-                               4096));
-  log_stage("begin", "init_assignment_to_row");
-  init_assignment_to_row_kernel<scalar_t>
-      <<<static_cast<unsigned int>(init_blocks), kBlockSize, 0, stream>>>(
-          static_cast<int32_t*>(assignment_to_row.data_ptr()),
-          num_assignments);
-  check_launch("init_assignment_to_row_kernel");
-  sync_stream_if_enabled(stream,
-                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
-                         "fp4_grouped_moe Mate8 init_assignment_to_row");
-  log_stage("end", "init_assignment_to_row");
-
-  const int64_t prep_total = active_count * max_rows_per_expert * hidden_size;
-  const int64_t prep_blocks =
-      std::max<int64_t>(1, std::min<int64_t>(
-                               ceil_div_int64(prep_total, kBlockSize), 4096));
-  log_stage("begin", "prepare_assignments");
-  prepare_grouped_ragged_assignments_kernel<scalar_t>
-      <<<static_cast<unsigned int>(prep_blocks), kBlockSize, 0, stream>>>(
-          static_cast<const scalar_t*>(input.data_ptr()),
-          static_cast<const int32_t*>(assignment_indices.data_ptr()),
-          static_cast<const int32_t*>(expert_counts.data_ptr()),
-          static_cast<const int32_t*>(expert_offsets.data_ptr()),
-          static_cast<const int32_t*>(active_experts.data_ptr()),
-          static_cast<const int32_t*>(aligned_active_offsets.data_ptr()),
-          static_cast<scalar_t*>(assignment_input.data_ptr()),
-          static_cast<int32_t*>(m_indices.data_ptr()),
-          static_cast<int32_t*>(assignment_to_row.data_ptr()),
-          num_tokens,
-          topk,
-          hidden_size,
-          active_count,
-          max_rows_per_expert,
-          false);
-  check_launch("prepare_grouped_ragged_assignments_kernel");
-  sync_stream_if_enabled(stream,
-                         "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
-                         "fp4_grouped_moe Mate8 prepare_assignments");
-  log_stage("end", "prepare_assignments");
-
-  const int64_t hidden_scale_cols = ceil_div_int64(hidden_size, 128);
-  const int64_t inter_scale_cols =
-      ceil_div_int64(local_intermediate_size, 128);
-  const int64_t w13_n_blocks =
-      ceil_div_int64(2 * local_intermediate_size, 128);
-  const int64_t w2_n_blocks = ceil_div_int64(hidden_size, 128);
-  const std::tuple<int64_t, int64_t, int64_t> scale_granularity{1, 1, 128};
-
-  auto weight_workspace = get_or_create_mate8_weight_workspace(
-      input.device(),
-      num_experts,
-      hidden_size,
-      local_intermediate_size,
-      hidden_scale_cols,
-      inter_scale_cols,
-      w13_n_blocks,
-      w2_n_blocks);
+  std::shared_ptr<Mate8WeightWorkspace> weight_workspace;
+  if (!t1_persistent_cache) {
+    weight_workspace = get_or_create_mate8_weight_workspace(
+        input.device(),
+        num_experts,
+        hidden_size,
+        local_intermediate_size,
+        hidden_scale_cols,
+        inter_scale_cols,
+        w13_n_blocks,
+        w2_n_blocks);
+  }
   std::unique_lock<std::mutex> weight_workspace_lock;
   ffi::Tensor w13_fp8;
   ffi::Tensor w13_scale_f32;
   ffi::Tensor w2_fp8;
   ffi::Tensor w2_scale_f32;
-  if (weight_workspace != nullptr) {
+  if (persistent_weight_cache != nullptr) {
+    w13_fp8 = persistent_weight_cache->w13_fp8;
+    w13_scale_f32 = persistent_weight_cache->w13_scale_f32;
+    w2_fp8 = persistent_weight_cache->w2_fp8;
+    w2_scale_f32 = persistent_weight_cache->w2_scale_f32;
+  } else if (weight_workspace != nullptr) {
     weight_workspace_lock = std::unique_lock<std::mutex>(weight_workspace->mutex);
     w13_fp8 = weight_workspace->w13_fp8;
     w13_scale_f32 = weight_workspace->w13_scale_f32;
@@ -1933,27 +2756,47 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   }
 
   auto assignment_input_fp8 =
-      alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
-                   kUInt8,
-                   input.device());
+      async_static_metadata
+          ? execution_workspace->assignment_input_fp8
+          : alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                         kUInt8,
+                         input.device());
   auto assignment_input_scale =
-      alloc_tensor(ffi::Shape{grouped_rows, hidden_scale_cols},
-                   kFloat32,
-                   input.device());
+      async_static_metadata
+          ? execution_workspace->assignment_input_scale
+          : alloc_tensor(ffi::Shape{grouped_rows, hidden_scale_cols},
+                         kFloat32,
+                         input.device());
   const bool use_vectorized_weight_quant = env_flag_enabled(
       "XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT", true);
   log_stage("begin", "quantize_input");
-  quantize_rows_to_fp8_kernel<scalar_t>
-      <<<dim3(static_cast<unsigned int>(grouped_rows),
-              static_cast<unsigned int>(hidden_scale_cols)),
-         kBlockSize,
-         0,
-         stream>>>(static_cast<const scalar_t*>(assignment_input.data_ptr()),
-                   static_cast<uint8_t*>(assignment_input_fp8.data_ptr()),
-                   static_cast<float*>(assignment_input_scale.data_ptr()),
-                   grouped_rows,
-                   hidden_size,
-                   hidden_scale_cols);
+  if (t1_static_route) {
+    quantize_t1_assignment_rows_to_fp8_kernel<scalar_t>
+        <<<dim3(static_cast<unsigned int>(topk),
+                static_cast<unsigned int>(hidden_scale_cols)),
+           kBlockSize,
+           0,
+           stream>>>(
+            static_cast<const scalar_t*>(assignment_input.data_ptr()),
+            static_cast<const int32_t*>(assignment_to_row.data_ptr()),
+            static_cast<uint8_t*>(assignment_input_fp8.data_ptr()),
+            static_cast<float*>(assignment_input_scale.data_ptr()),
+            topk,
+            hidden_size,
+            hidden_scale_cols);
+  } else {
+    quantize_rows_to_fp8_kernel<scalar_t>
+        <<<dim3(static_cast<unsigned int>(grouped_rows),
+                static_cast<unsigned int>(hidden_scale_cols)),
+           kBlockSize,
+           0,
+           stream>>>(static_cast<const scalar_t*>(assignment_input.data_ptr()),
+                     static_cast<uint8_t*>(assignment_input_fp8.data_ptr()),
+                     static_cast<float*>(assignment_input_scale.data_ptr()),
+                     grouped_rows,
+                     hidden_size,
+                     hidden_scale_cols);
+  }
   check_launch("quantize_rows_to_fp8_kernel[input]");
   sync_stream_if_enabled(stream,
                          "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
@@ -1961,6 +2804,16 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   log_stage("end", "quantize_input");
 
   log_stage("begin", "fp4_to_fp8_w13");
+  const int32_t* persistent_destination_slots =
+      t1_persistent_cache
+          ? static_cast<const int32_t*>(
+                execution_workspace->active_slots.data_ptr())
+          : nullptr;
+  const int32_t* persistent_cache_miss_flags =
+      t1_persistent_cache
+          ? static_cast<const int32_t*>(
+                execution_workspace->cache_miss_flags.data_ptr())
+          : nullptr;
   const dim3 w13_quant_grid(static_cast<unsigned int>(active_count),
                             static_cast<unsigned int>(w13_n_blocks),
                             static_cast<unsigned int>(hidden_scale_cols));
@@ -1970,6 +2823,8 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
             static_cast<const uint8_t*>(w13_packed.data_ptr()),
             static_cast<const uint8_t*>(w13_scale.data_ptr()),
             static_cast<const int32_t*>(active_experts.data_ptr()),
+            persistent_destination_slots,
+            persistent_cache_miss_flags,
             static_cast<uint8_t*>(w13_fp8.data_ptr()),
             static_cast<float*>(w13_scale_f32.data_ptr()),
             active_count,
@@ -1985,6 +2840,8 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
             static_cast<const uint8_t*>(w13_packed.data_ptr()),
             static_cast<const uint8_t*>(w13_scale.data_ptr()),
             static_cast<const int32_t*>(active_experts.data_ptr()),
+            persistent_destination_slots,
+            persistent_cache_miss_flags,
             static_cast<uint8_t*>(w13_fp8.data_ptr()),
             static_cast<float*>(w13_scale_f32.data_ptr()),
             active_count,
@@ -2002,9 +2859,12 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   log_stage("end", "fp4_to_fp8_w13");
 
   auto gate_up =
-      alloc_tensor(ffi::Shape{grouped_rows, 2 * local_intermediate_size},
-                   input.dtype(),
-                   input.device());
+      async_static_metadata
+          ? execution_workspace->gate_up
+          : alloc_tensor(
+                ffi::Shape{grouped_rows, 2 * local_intermediate_size},
+                input.dtype(),
+                input.device());
   log_stage("begin", "ragged_gemm_w13");
   run_mate8_ragged_gemm(
       std::tuple<ffi::TensorView, ffi::TensorView>{
@@ -2025,25 +2885,38 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   log_stage("end", "ragged_gemm_w13");
 
   auto activated =
-      alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
-                   input.dtype(),
-                   input.device());
+      async_static_metadata
+          ? execution_workspace->activated
+          : alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
+                         input.dtype(),
+                         input.device());
   const int64_t swiglu_total = grouped_rows * local_intermediate_size;
   const int64_t swiglu_blocks =
       std::max<int64_t>(1, std::min<int64_t>(
                                ceil_div_int64(swiglu_total, kBlockSize),
                                4096));
   log_stage("begin", "swiglu");
-  swiglu_chunk_kernel<scalar_t>
-      <<<static_cast<unsigned int>(swiglu_blocks), kBlockSize, 0, stream>>>(
-          static_cast<const scalar_t*>(gate_up.data_ptr()),
-          static_cast<const int32_t*>(m_indices.data_ptr()),
-          static_cast<scalar_t*>(activated.data_ptr()),
-          grouped_rows,
-          local_intermediate_size,
-          0,
-          local_intermediate_size,
-          swiglu_limit);
+  if (t1_static_route) {
+    swiglu_t1_assignment_rows_kernel<scalar_t>
+        <<<static_cast<unsigned int>(topk), kBlockSize, 0, stream>>>(
+            static_cast<const scalar_t*>(gate_up.data_ptr()),
+            static_cast<const int32_t*>(assignment_to_row.data_ptr()),
+            static_cast<scalar_t*>(activated.data_ptr()),
+            topk,
+            local_intermediate_size,
+            swiglu_limit);
+  } else {
+    swiglu_chunk_kernel<scalar_t>
+        <<<static_cast<unsigned int>(swiglu_blocks), kBlockSize, 0, stream>>>(
+            static_cast<const scalar_t*>(gate_up.data_ptr()),
+            static_cast<const int32_t*>(m_indices.data_ptr()),
+            static_cast<scalar_t*>(activated.data_ptr()),
+            grouped_rows,
+            local_intermediate_size,
+            0,
+            local_intermediate_size,
+            swiglu_limit);
+  }
   check_launch("swiglu_chunk_kernel[mate8]");
   sync_stream_if_enabled(stream,
                          "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
@@ -2051,25 +2924,45 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   log_stage("end", "swiglu");
 
   auto activated_fp8 =
-      alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
-                   kUInt8,
-                   input.device());
+      async_static_metadata
+          ? execution_workspace->activated_fp8
+          : alloc_tensor(ffi::Shape{grouped_rows, local_intermediate_size},
+                         kUInt8,
+                         input.device());
   auto activated_scale =
-      alloc_tensor(ffi::Shape{grouped_rows, inter_scale_cols},
-                   kFloat32,
-                   input.device());
+      async_static_metadata
+          ? execution_workspace->activated_scale
+          : alloc_tensor(ffi::Shape{grouped_rows, inter_scale_cols},
+                         kFloat32,
+                         input.device());
   log_stage("begin", "quantize_activated");
-  quantize_rows_to_fp8_kernel<scalar_t>
-      <<<dim3(static_cast<unsigned int>(grouped_rows),
-              static_cast<unsigned int>(inter_scale_cols)),
-         kBlockSize,
-         0,
-         stream>>>(static_cast<const scalar_t*>(activated.data_ptr()),
-                   static_cast<uint8_t*>(activated_fp8.data_ptr()),
-                   static_cast<float*>(activated_scale.data_ptr()),
-                   grouped_rows,
-                   local_intermediate_size,
-                   inter_scale_cols);
+  if (t1_static_route) {
+    quantize_t1_assignment_rows_to_fp8_kernel<scalar_t>
+        <<<dim3(static_cast<unsigned int>(topk),
+                static_cast<unsigned int>(inter_scale_cols)),
+           kBlockSize,
+           0,
+           stream>>>(static_cast<const scalar_t*>(activated.data_ptr()),
+                     static_cast<const int32_t*>(
+                         assignment_to_row.data_ptr()),
+                     static_cast<uint8_t*>(activated_fp8.data_ptr()),
+                     static_cast<float*>(activated_scale.data_ptr()),
+                     topk,
+                     local_intermediate_size,
+                     inter_scale_cols);
+  } else {
+    quantize_rows_to_fp8_kernel<scalar_t>
+        <<<dim3(static_cast<unsigned int>(grouped_rows),
+                static_cast<unsigned int>(inter_scale_cols)),
+           kBlockSize,
+           0,
+           stream>>>(static_cast<const scalar_t*>(activated.data_ptr()),
+                     static_cast<uint8_t*>(activated_fp8.data_ptr()),
+                     static_cast<float*>(activated_scale.data_ptr()),
+                     grouped_rows,
+                     local_intermediate_size,
+                     inter_scale_cols);
+  }
   check_launch("quantize_rows_to_fp8_kernel[activated]");
   sync_stream_if_enabled(stream,
                          "XLLM_FP4_MOE_OPS_MATE_8BIT_SYNC_STAGES",
@@ -2086,6 +2979,8 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
             static_cast<const uint8_t*>(w2_packed.data_ptr()),
             static_cast<const uint8_t*>(w2_scale.data_ptr()),
             static_cast<const int32_t*>(active_experts.data_ptr()),
+            persistent_destination_slots,
+            persistent_cache_miss_flags,
             static_cast<uint8_t*>(w2_fp8.data_ptr()),
             static_cast<float*>(w2_scale_f32.data_ptr()),
             active_count,
@@ -2101,6 +2996,8 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
             static_cast<const uint8_t*>(w2_packed.data_ptr()),
             static_cast<const uint8_t*>(w2_scale.data_ptr()),
             static_cast<const int32_t*>(active_experts.data_ptr()),
+            persistent_destination_slots,
+            persistent_cache_miss_flags,
             static_cast<uint8_t*>(w2_fp8.data_ptr()),
             static_cast<float*>(w2_scale_f32.data_ptr()),
             active_count,
@@ -2124,9 +3021,11 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
   auto assignment_output =
       reuse_gate_up_for_w2_output
           ? gate_up
-          : alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
-                         input.dtype(),
-                         input.device());
+          : (async_static_metadata
+                 ? execution_workspace->assignment_output
+                 : alloc_tensor(ffi::Shape{grouped_rows, hidden_size},
+                                input.dtype(),
+                                input.device()));
   log_stage("begin", "ragged_gemm_w2");
   run_mate8_ragged_gemm(
       std::tuple<ffi::TensorView, ffi::TensorView>{
@@ -2169,12 +3068,14 @@ bool launch_fp4_grouped_moe_mate_8bit(ffi::TensorView out,
                          "fp4_grouped_moe Mate8 reduce_topk");
   log_stage("end", "reduce_topk");
 
-  log_stage("begin", "final_sync");
-  const auto final_sync_status = musaStreamSynchronize(stream);
-  TVM_FFI_ICHECK_EQ(final_sync_status, musaSuccess)
-      << "fp4_grouped_moe Mate8 stream sync failed: "
-      << musaGetErrorString(final_sync_status);
-  log_stage("end", "final_sync");
+  if (!async_static_metadata) {
+    log_stage("begin", "final_sync");
+    const auto final_sync_status = musaStreamSynchronize(stream);
+    TVM_FFI_ICHECK_EQ(final_sync_status, musaSuccess)
+        << "fp4_grouped_moe Mate8 stream sync failed: "
+        << musaGetErrorString(final_sync_status);
+    log_stage("end", "final_sync");
+  }
   return true;
 }
 

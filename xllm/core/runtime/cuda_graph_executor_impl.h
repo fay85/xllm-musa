@@ -73,7 +73,8 @@ class CudaGraphPersistentParam {
                                          const torch::Tensor& positions,
                                          const ModelInputParams& params,
                                          uint32_t padded_num_tokens = 0,
-                                         bool return_capture_params = false);
+                                         bool return_capture_params = false,
+                                         bool skip_attention_plan = false);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens) const {
@@ -262,7 +263,8 @@ class CudaGraph {
                TorchMemPool* pool_ptr = nullptr);
 
   // Replay captured graph with new input data
-  ModelOutput replay(const torch::Tensor& tokens,
+  ModelOutput replay(CausalLM* model,
+                     const torch::Tensor& tokens,
                      const torch::Tensor& positions,
                      std::vector<KVCache>& kv_cache,
                      const ModelInputParams& params);
@@ -275,6 +277,9 @@ class CudaGraph {
  private:
   // Print graph held tensors for debugging
   void print_graph_tensors() const;
+  void prepare_model_graph_metadata(CausalLM* model,
+                                    const torch::Tensor& positions,
+                                    ModelInputParams& params);
 
   // CUDA graph for capturing and replaying (decode mode)
   at::cuda::CUDAGraph graph_;
@@ -288,10 +293,12 @@ class CudaGraph {
   // Reference to persistent parameters (shared across multiple CudaGraph
   // instances)
   CudaGraphPersistentParam& persistent_param_;
+  std::unique_ptr<ModelGraphMetadataState> model_graph_metadata_state_;
 
   // CUDA stream for graph capture (reference, owned by CudaGraphExecutorImpl)
   at::cuda::CUDAStream capture_stream_;
   at::DeviceIndex device_index_;
+  uint64_t replay_count_ = 0;
 };
 
 // Executor implementation using CUDA graph optimization
@@ -357,6 +364,9 @@ class CudaGraphExecutorImpl : public ExecutorImpl {
   ModelOutput attach_aux_hidden_states_if_needed(
       const torch::Tensor& hidden_states,
       uint32_t n_tokens) const;
+  ModelInputParams maybe_precompute_embedding_for_graph(
+      const torch::Tensor& tokens,
+      const ModelInputParams& params) const;
 
   // Get CUDA graph memory pool id for capture. When VMM is enabled, uses
   // per-shape MemPool under (physical_pool_id, shape_id). Same physical_pool_id
