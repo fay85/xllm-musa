@@ -25,13 +25,7 @@ void PiecewiseGraphs::add_attention_runner(
   attention_runners_.push_back(
       std::make_unique<::xllm::kernel::cuda::AttentionRunner>(
           std::move(runner)));
-  instructions_.push_back(InstructionType::kAttentionRunner);
-}
-
-void PiecewiseGraphs::add_external_runner(std::function<void()>&& runner) {
-  CHECK(static_cast<bool>(runner));
-  external_runners_.push_back(std::move(runner));
-  instructions_.push_back(InstructionType::kExternalRunner);
+  instructions_.push_back(InstructionType::kRunner);
 }
 
 size_t PiecewiseGraphs::num_runners() const {
@@ -46,54 +40,23 @@ void PiecewiseGraphs::replay(
 
   size_t graph_idx = 0;
   size_t runner_idx = 0;
-  size_t external_runner_idx = 0;
 
   for (const auto& instruction : instructions_) {
     if (instruction == InstructionType::kGraph) {
       CHECK_LT(graph_idx, graphs_.size()) << "Graph index out of range";
       graphs_[graph_idx]->replay();
       ++graph_idx;
-    } else if (instruction == InstructionType::kAttentionRunner) {
+    } else {
       CHECK_LT(runner_idx, attention_runners_.size())
           << "Runner index out of range";
       attention_runners_[runner_idx]->run_replay(runner_params);
       ++runner_idx;
-    } else {
-      CHECK_LT(external_runner_idx, external_runners_.size())
-          << "External runner index out of range";
-      external_runners_[external_runner_idx++]();
     }
   }
 
   CHECK_EQ(graph_idx, graphs_.size()) << "Not all graphs were replayed";
   CHECK_EQ(runner_idx, attention_runners_.size())
       << "Not all runners were replayed";
-  CHECK_EQ(external_runner_idx, external_runners_.size())
-      << "Not all external runners were replayed";
-}
-
-void PiecewiseGraphs::replay() {
-  CHECK(attention_runners_.empty())
-      << "Generic replay cannot execute attention runners without metadata";
-  CHECK_GT(graphs_.size(), 0) << "Piecewise graph must have at least one graph";
-
-  size_t graph_idx = 0;
-  size_t external_runner_idx = 0;
-  for (const auto& instruction : instructions_) {
-    if (instruction == InstructionType::kGraph) {
-      CHECK_LT(graph_idx, graphs_.size()) << "Graph index out of range";
-      graphs_[graph_idx++]->replay();
-    } else if (instruction == InstructionType::kExternalRunner) {
-      CHECK_LT(external_runner_idx, external_runners_.size())
-          << "External runner index out of range";
-      external_runners_[external_runner_idx++]();
-    } else {
-      LOG(FATAL) << "Generic piecewise replay encountered attention runner";
-    }
-  }
-  CHECK_EQ(graph_idx, graphs_.size()) << "Not all graphs were replayed";
-  CHECK_EQ(external_runner_idx, external_runners_.size())
-      << "Not all external runners were replayed";
 }
 
 }  // namespace xllm::runtime::cuda

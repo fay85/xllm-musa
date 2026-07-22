@@ -108,7 +108,6 @@ Environment overrides:
   XLLM_DSV4_MUSA_MATE_HC_PRE, XLLM_DSV4_MUSA_MATE_HC_PRE_URI,
   XLLM_DSV4_MUSA_FUSED_HC_PRE_DECODE, XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM,
   XLLM_DSV4_MUSA_MATE_FP8_LINEAR_SHAPE,
-  XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH,
   XLLM_DISABLE_NUMA_AFFINITY,
   XLLM_FORCE_SPAWN_LOCAL_WORKERS,
   LD_PRELOAD, LOG_DIR
@@ -660,11 +659,7 @@ run_xllm() {
   #   ENABLE_GRAPH=1 bash run_xllm_musa.sh ...
   # Disable VMM pool on first bring-up if capture fails:
   #   ENABLE_GRAPH=1 ENABLE_GRAPH_VMM_POOL=0 bash run_xllm_musa.sh ...
-  if [[ "${ENABLE_GRAPH:-0}" == "1" && "$model_type" == "deepseek_v4" &&
-        "${XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH:-0}" != "1" ]]; then
-    echo "WARNING: DeepSeek-V4 MUSA full Graph is not replay-safe yet; using eager decode." >&2
-    echo "         Set XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH=1 only for Graph debugging." >&2
-  elif [[ "${ENABLE_GRAPH:-0}" == "1" ]]; then
+  if [[ "${ENABLE_GRAPH:-0}" == "1" ]]; then
     cmd+=("--enable_graph=true")
     if [[ "${ENABLE_GRAPH_DECODE_NO_PADDING:-1}" == "1" ]]; then
       cmd+=("--enable_graph_mode_decode_no_padding=true")

@@ -20,7 +20,6 @@ limitations under the License.
 #include "attention_runner.h"
 #include "core/common/global_flags.h"
 #include "piecewise_graphs.h"
-#include "piecewise_external_runner.h"
 
 namespace xllm::runtime::cuda {
 
@@ -73,10 +72,7 @@ std::unique_ptr<PiecewiseGraphs> GlobalCaptureInstance::end_capture() {
 
   LOG(INFO) << "GlobalCaptureInstance::end_capture(), total graphs: "
             << current_piecewise_graph_->size()
-            << ", attention runners: "
-            << current_piecewise_graph_->num_runners()
-            << ", external runners: "
-            << current_piecewise_graph_->num_external_runners();
+            << ", total runners: " << current_piecewise_graph_->num_runners();
 
   // Move the result before releasing the lock
   auto result = std::move(current_piecewise_graph_);
@@ -133,25 +129,6 @@ void GlobalCaptureInstance::register_attention_runner(
   VLOG(kGraphExecutorLogVerboseLevel)
       << "GlobalCaptureInstance::register_attention_runner(), total runners: "
       << current_piecewise_graph_->num_runners();
-}
-
-void GlobalCaptureInstance::register_external_runner(
-    std::function<void()>&& runner) {
-  CHECK(is_capturing_) << "Not capturing, call begin_capture() first";
-  CHECK(current_piecewise_graph_) << "Current piecewise graph is null";
-  current_piecewise_graph_->add_external_runner(std::move(runner));
-}
-
-bool is_piecewise_graph_capturing() {
-  return GlobalCaptureInstance::get_instance().is_capturing();
-}
-
-void capture_external_runner(std::function<void()>&& runner) {
-  auto& capture = GlobalCaptureInstance::get_instance();
-  CHECK(capture.is_capturing());
-  capture.temporarily_end_graph();
-  capture.register_external_runner(std::move(runner));
-  capture.temporarily_begin_graph();
 }
 
 }  // namespace xllm::runtime::cuda

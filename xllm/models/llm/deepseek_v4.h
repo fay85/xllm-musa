@@ -334,7 +334,6 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
   };
 
   DSAMetadataPersistent dsa_metadata_persistent;
-  std::shared_ptr<layer::AttentionMetadata> attention_metadata;
 };
 
 // Group key: (ratio, type, block_size) -> group_id
@@ -638,21 +637,12 @@ class DeepseekV4ModelImpl
         dynamic_cast<DeepseekV4GraphMetadataState*>(state);
     CHECK(deepseek_v4_state != nullptr)
         << "DeepSeek V4 received incompatible graph metadata state";
-    const int64_t hidden_size = hc_head_fn_.size(1) / hc_mult_;
-    const std::vector<int64_t> hc_output_shape = {
-        positions.size(0), hidden_size};
-    const bool workspace_shape_changed =
-        !hc_head_graph_output_.defined() ||
-        hc_head_graph_output_.sizes().vec() != hc_output_shape ||
-        hc_head_graph_output_.device() != norm_->weight().device() ||
-        hc_head_graph_output_.scalar_type() != norm_->weight().scalar_type();
-    if (workspace_shape_changed) {
-      for (auto& layer : layers_) {
-        layer->prepare_graph_workspace(positions.size(0));
-      }
-      hc_head_graph_output_ =
-          torch::empty(hc_output_shape, norm_->weight().options());
+    for (auto& layer : layers_) {
+      layer->prepare_graph_workspace(positions.size(0));
     }
+    const int64_t hidden_size = hc_head_fn_.size(1) / hc_mult_;
+    hc_head_graph_output_ = torch::empty(
+        {positions.size(0), hidden_size}, norm_->weight().options());
     auto modified_input_params = input_params;
     const auto& graph_q_lens =
         modified_input_params.attention.host.q_seq_lens;
@@ -1170,21 +1160,7 @@ class DeepseekV4ModelImpl
     dsa.c128_input_sin = copy_to_persistent_tensor(
         dsa.c128_input_sin, persistent.c128_input_sin);
 
-    if (!state.attention_metadata) {
-      state.attention_metadata = std::move(metadata);
-    } else {
-      // External piecewise runners retain a pointer to this object. Update its
-      // contents in place so replay observes current KV lengths and block
-      // tables without invalidating the captured runner references.
-      auto persistent_dsa = state.attention_metadata->dsa_metadata;
-      *state.attention_metadata = std::move(*metadata);
-      if (persistent_dsa && state.attention_metadata->dsa_metadata) {
-        *persistent_dsa =
-            std::move(*state.attention_metadata->dsa_metadata);
-        state.attention_metadata->dsa_metadata = std::move(persistent_dsa);
-      }
-    }
-    return state.attention_metadata;
+    return metadata;
   }
 
   void fill_empty_dp_rank_input_params(

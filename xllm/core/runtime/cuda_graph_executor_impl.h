@@ -298,7 +298,6 @@ class CudaGraph {
   // CUDA stream for graph capture (reference, owned by CudaGraphExecutorImpl)
   at::cuda::CUDAStream capture_stream_;
   at::DeviceIndex device_index_;
-  uint64_t replay_count_ = 0;
 };
 
 // Executor implementation using CUDA graph optimization

@@ -19,8 +19,6 @@ limitations under the License.
 #include <c10/musa/MUSAGuard.h>
 #include <cuda_runtime_api.h>
 #include <musa_runtime_api.h>
-
-#include "core/kernels/cuda/piecewise_external_runner.h"
 #endif
 
 #include <glog/logging.h>
@@ -28,7 +26,6 @@ limitations under the License.
 #include <algorithm>
 #include <array>
 #include <cstdlib>
-#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -541,16 +538,6 @@ void DeepseekV4DecoderLayerImpl::prepare_graph_workspace(int64_t max_tokens) {
   };
   prepare(attn_hc_graph_workspace_);
   prepare(ffn_hc_graph_workspace_);
-  const std::vector<int64_t> layer_output_shape = {max_tokens, dim};
-  auto prepare_layer_output = [&](torch::Tensor& output) {
-    if (!output.defined() || output.sizes().vec() != layer_output_shape ||
-        output.device() != output_options.device() ||
-        output.scalar_type() != output_options.dtype().toScalarType()) {
-      output = torch::empty(layer_output_shape, output_options);
-    }
-  };
-  prepare_layer_output(attention_graph_output_);
-  prepare_layer_output(moe_graph_output_);
   attention_->prepare_graph_workspace(max_tokens);
   gate_->prepare_graph_workspace(max_tokens);
   moe_mlp_->prepare_graph_workspace(max_tokens);
@@ -615,70 +602,14 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
                    kv_cache.get_compress_index_kv_state(),
                    kv_cache.get_compress_index_score_state()};
   trace_layer_stage(layer_id_, "before_attention", attn_input);
-  torch::Tensor attn_output;
-  std::optional<torch::Tensor> attn_lse;
-#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
-  const bool piecewise_graph_capturing =
-      ::xllm::runtime::graph_backend::is_piecewise_graph_capturing();
-  if (input_params.enable_graph && piecewise_graph_capturing &&
-      !attn_metadata.is_prefill) {
-    CHECK(attention_graph_output_.defined());
-    const int64_t token_count = attn_input.size(0);
-    auto graph_output = attention_graph_output_.slice(0, 0, token_count);
-    const auto* metadata_ptr = &attn_metadata;
-    auto* kv_cache_ptr = &kv_cache;
-    auto captured_input = attn_input;
-    const auto captured_cos = dsa.cos;
-    const auto captured_sin = dsa.sin;
-    const int32_t captured_layer_id = layer_id_;
-    ::xllm::runtime::graph_backend::capture_external_runner(
-        [this,
-         metadata_ptr,
-         kv_cache_ptr,
-         captured_input,
-         captured_cos,
-         captured_sin,
-         graph_output,
-         captured_layer_id]() mutable {
-          CHECK(metadata_ptr->dsa_metadata);
-          auto& replay_dsa = *metadata_ptr->dsa_metadata;
-          replay_dsa.layer_id = captured_layer_id;
-          replay_dsa.cos = captured_cos;
-          replay_dsa.sin = captured_sin;
-          KVState replay_kv_state{kv_cache_ptr->get_swa_cache(),
-                                  kv_cache_ptr->get_compress_kv_state(),
-                                  kv_cache_ptr->get_compress_score_state(),
-                                  kv_cache_ptr->get_compress_index_kv_state(),
-                                  kv_cache_ptr->get_compress_index_score_state()};
-          const auto replay_compress_metadata = std::make_tuple(
-              replay_dsa.c1_metadata,
-              replay_dsa.c4_metadata,
-              replay_dsa.c128_metadata,
-              replay_dsa.qli_metadata);
-          auto [replay_output, replay_lse] = attention_->forward(
-              replay_dsa,
-              captured_input,
-              *kv_cache_ptr,
-              replay_kv_state,
-              /*is_prefill=*/false,
-              /*is_chunked_prefill=*/false,
-              replay_compress_metadata);
-          (void)replay_lse;
-          graph_output.copy_(replay_output, /*non_blocking=*/true);
-        });
-    attn_output = graph_output;
-  } else
-#endif
-  {
-    std::tie(attn_output, attn_lse) =
-        attention_->forward(dsa,
-                            attn_input,
-                            kv_cache,
-                            kv_state,
-                            attn_metadata.is_prefill,
-                            attn_metadata.is_chunked_prefill,
-                            compress_metadata);
-  }
+  auto [attn_output, attn_lse] =
+      attention_->forward(dsa,
+                          attn_input,
+                          kv_cache,
+                          kv_state,
+                          attn_metadata.is_prefill,
+                          attn_metadata.is_chunked_prefill,
+                          compress_metadata);
   (void)attn_lse;
   trace_layer_stage(layer_id_, "after_attention", attn_output);
   maybe_sync_layer_stage(layer_id_, "after_attention", attn_output);
@@ -749,37 +680,8 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   record_decode_profile_boundary(decode_profile, 4, profile_device_id);
 #endif
   trace_layer_stage(layer_id_, "before_moe", ffn_input);
-#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
-  if (input_params.enable_graph && piecewise_graph_capturing &&
-      !attn_metadata.is_prefill) {
-    CHECK(moe_graph_output_.defined());
-    const int64_t token_count = ffn_input.size(0);
-    auto graph_output = moe_graph_output_.slice(0, 0, token_count);
-    const auto captured_input = ffn_input;
-    const auto captured_weights = topk_weights;
-    const auto captured_ids = topk_ids;
-    const auto captured_params = input_params;
-    ::xllm::runtime::graph_backend::capture_external_runner(
-        [this,
-         captured_input,
-         captured_weights,
-         captured_ids,
-         captured_params,
-         graph_output]() mutable {
-          auto replay_output = moe_mlp_->forward_with_selected_experts(
-              captured_input,
-              captured_weights,
-              captured_ids,
-              captured_params);
-          graph_output.copy_(replay_output, /*non_blocking=*/true);
-        });
-    ffn_input = graph_output;
-  } else
-#endif
-  {
-    ffn_input = moe_mlp_->forward_with_selected_experts(
-        ffn_input, topk_weights, topk_ids, input_params);
-  }
+  ffn_input = moe_mlp_->forward_with_selected_experts(
+      ffn_input, topk_weights, topk_ids, input_params);
   trace_layer_stage(layer_id_, "after_moe", ffn_input);
   maybe_sync_layer_stage(layer_id_, "after_moe", ffn_input);
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)

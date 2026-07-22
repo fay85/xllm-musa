@@ -24,11 +24,8 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
-#include <chrono>
-#include <cstdlib>
 #include <numeric>
 #include <shared_mutex>
-#include <string>
 #include <unordered_map>
 
 #include "core/common/global_flags.h"
@@ -52,80 +49,6 @@ limitations under the License.
 namespace xllm::runtime::cuda {
 
 namespace {
-
-#if defined(XLLM_TORCH_MUSA)
-bool allow_unsafe_deepseek_v4_full_graph() {
-  static const bool enabled = []() {
-    const char* value =
-        std::getenv("XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH");
-    return value != nullptr && std::string(value) != "0" &&
-           std::string(value) != "false" && std::string(value) != "FALSE";
-  }();
-  return enabled;
-}
-
-bool profile_deepseek_v4_graph_replay() {
-  static const bool enabled = []() {
-    const char* value =
-        std::getenv("XLLM_DSV4_MUSA_PROFILE_GRAPH_REPLAY");
-    return value != nullptr && std::string(value) != "0" &&
-           std::string(value) != "false" && std::string(value) != "FALSE";
-  }();
-  return enabled;
-}
-
-uint64_t deepseek_v4_graph_profile_steps() {
-  static const uint64_t steps = []() {
-    const char* value =
-        std::getenv("XLLM_DSV4_MUSA_PROFILE_GRAPH_REPLAY_STEPS");
-    if (value == nullptr || *value == '\0') {
-      return uint64_t{8};
-    }
-    try {
-      return std::max<uint64_t>(std::stoull(value), 1);
-    } catch (const std::exception&) {
-      LOG(WARNING)
-          << "Invalid XLLM_DSV4_MUSA_PROFILE_GRAPH_REPLAY_STEPS='"
-          << value << "'; using 8";
-      return uint64_t{8};
-    }
-  }();
-  return steps;
-}
-
-cudaStreamCaptureMode deepseek_v4_graph_capture_mode() {
-  static const cudaStreamCaptureMode mode = []() {
-    const char* value =
-        std::getenv("XLLM_DSV4_MUSA_GRAPH_CAPTURE_MODE");
-    if (value == nullptr || *value == '\0' ||
-        std::string(value) == "thread_local") {
-      return cudaStreamCaptureModeThreadLocal;
-    }
-    if (std::string(value) == "global") {
-      return cudaStreamCaptureModeGlobal;
-    }
-    if (std::string(value) == "relaxed") {
-      return cudaStreamCaptureModeRelaxed;
-    }
-    LOG(WARNING) << "Unknown XLLM_DSV4_MUSA_GRAPH_CAPTURE_MODE='" << value
-                 << "'; using thread_local";
-    return cudaStreamCaptureModeThreadLocal;
-  }();
-  return mode;
-}
-#endif
-
-const char* graph_capture_mode_name(cudaStreamCaptureMode mode) {
-  switch (mode) {
-    case cudaStreamCaptureModeGlobal:
-      return "global";
-    case cudaStreamCaptureModeThreadLocal:
-      return "thread_local";
-    case cudaStreamCaptureModeRelaxed:
-      return "relaxed";
-  }
-  return "unknown";
-}
 
 struct GraphPoolMemoryUsage {
   size_t reserved_bytes = 0;
@@ -1131,9 +1054,7 @@ bool CudaGraph::capture(CausalLM* model,
     LOG(INFO) << "Piecewise graph capture end, bucket_num_tokens: "
               << bucket_num_tokens
               << ", num_graphs: " << piecewise_graph_.size()
-              << ", attention_runners: " << piecewise_graph_.num_runners()
-              << ", external_runners: "
-              << piecewise_graph_.num_external_runners();
+              << ", num_runners: " << piecewise_graph_.num_runners();
   } else {
     // Normal capture mode (for decode)
 
@@ -1147,18 +1068,11 @@ bool CudaGraph::capture(CausalLM* model,
     }
 #endif
 
-    cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeThreadLocal;
-#if defined(XLLM_TORCH_MUSA)
-    if (needs_model_graph_metadata) {
-      capture_mode = deepseek_v4_graph_capture_mode();
-    }
-#endif
-    LOG(INFO) << "[MUSA_GRAPH] capture_begin enter mode="
-              << graph_capture_mode_name(capture_mode);
+    LOG(INFO) << "[MUSA_GRAPH] capture_begin enter";
     // Begin graph capture (capture_mode defaults to
     // cudaStreamCaptureModeGlobal)
     // graph_.capture_begin(pool);
-    graph_.capture_begin(pool, capture_mode);
+    graph_.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
     LOG(INFO) << "[MUSA_GRAPH] capture_begin returned";
 
     // Execute forward pass - CUDA graph will capture this
@@ -1286,13 +1200,8 @@ ModelOutput CudaGraph::replay(CausalLM* model,
         persistent_param_.persistent_positions(padded_num_tokens_),
         updated_params_opt.value());
     const auto& updated_params = updated_params_opt.value();
-    if (piecewise_graph_.num_external_runners() > 0 &&
-        piecewise_graph_.num_runners() == 0) {
-      piecewise_graph_.replay();
-      return ModelOutput(get_hidden_states(actual_num_tokens));
-    }
     CHECK(piecewise_graph_.num_runners() > 0)
-        << "Piecewise graph must have attention or external runners";
+        << "Piecewise graph must have attention runners";
     CHECK(updated_params.attn_metadata)
         << "attn_metadata is required for piecewise replay";
     CHECK(updated_params.attn_metadata->plan_info)
@@ -1316,15 +1225,6 @@ ModelOutput CudaGraph::replay(CausalLM* model,
     piecewise_graph_.replay(replay_params);
   } else {
     // Normal replay mode (for decode)
-    using ProfileClock = std::chrono::steady_clock;
-    const bool profile_replay =
-#if defined(XLLM_TORCH_MUSA)
-        profile_deepseek_v4_graph_replay() &&
-        replay_count_ < deepseek_v4_graph_profile_steps();
-#else
-        false;
-#endif
-    const auto update_begin = ProfileClock::now();
     auto updated_params_opt =
         persistent_param_.update(tokens,
                                  k_cache,
@@ -1336,7 +1236,6 @@ ModelOutput CudaGraph::replay(CausalLM* model,
                                  needs_model_graph_metadata,
                                  /*skip_attention_plan=*/
                                  needs_model_graph_metadata);
-    const auto update_end = ProfileClock::now();
     if (needs_model_graph_metadata) {
       CHECK(updated_params_opt.has_value())
           << "CUDA graph replay requires persistent model metadata params";
@@ -1345,55 +1244,7 @@ ModelOutput CudaGraph::replay(CausalLM* model,
           persistent_param_.persistent_positions(padded_num_tokens_),
           updated_params_opt.value());
     }
-    const auto metadata_end = ProfileClock::now();
-
-#if defined(XLLM_TORCH_MUSA)
-    cudaEvent_t replay_begin_event = nullptr;
-    cudaEvent_t replay_end_event = nullptr;
-    if (profile_replay) {
-      CHECK_EQ(cudaEventCreateWithFlags(&replay_begin_event, cudaEventDefault),
-               cudaSuccess);
-      CHECK_EQ(cudaEventCreateWithFlags(&replay_end_event, cudaEventDefault),
-               cudaSuccess);
-      auto current_stream = at::cuda::getCurrentCUDAStream(device_index_);
-      CHECK_EQ(cudaEventRecord(replay_begin_event, current_stream.stream()),
-               cudaSuccess);
-    }
-#endif
-    const auto launch_begin = ProfileClock::now();
     graph_.replay();
-    const auto launch_end = ProfileClock::now();
-
-#if defined(XLLM_TORCH_MUSA)
-    if (profile_replay) {
-      auto current_stream = at::cuda::getCurrentCUDAStream(device_index_);
-      CHECK_EQ(cudaEventRecord(replay_end_event, current_stream.stream()),
-               cudaSuccess);
-      const auto wait_begin = ProfileClock::now();
-      CHECK_EQ(cudaEventSynchronize(replay_end_event), cudaSuccess);
-      const auto wait_end = ProfileClock::now();
-      float replay_device_ms = 0.0f;
-      CHECK_EQ(cudaEventElapsedTime(
-                   &replay_device_ms, replay_begin_event, replay_end_event),
-               cudaSuccess);
-      CHECK_EQ(cudaEventDestroy(replay_begin_event), cudaSuccess);
-      CHECK_EQ(cudaEventDestroy(replay_end_event), cudaSuccess);
-
-      const auto elapsed_ms = [](const auto& begin, const auto& end) {
-        return std::chrono::duration<double, std::milli>(end - begin).count();
-      };
-      LOG(INFO) << "[DSV4_GRAPH_PROFILE] device=" << device_index_
-                << " replay=" << replay_count_
-                << " bucket_tokens=" << padded_num_tokens_
-                << " update_host_ms=" << elapsed_ms(update_begin, update_end)
-                << " metadata_host_ms=" << elapsed_ms(update_end, metadata_end)
-                << " launch_host_ms=" << elapsed_ms(launch_begin, launch_end)
-                << " wait_host_ms=" << elapsed_ms(wait_begin, wait_end)
-                << " replay_wall_ms=" << elapsed_ms(metadata_end, wait_end)
-                << " replay_device_ms=" << replay_device_ms;
-    }
-#endif
-    ++replay_count_;
   }
 
   // Return the actual num_tokens portion of ModelOutput
@@ -1792,23 +1643,6 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode();
 
-#if defined(XLLM_TORCH_MUSA)
-  if (is_decode && util::is_deepseek_v4_model_type(args_.model_type()) &&
-      !allow_unsafe_deepseek_v4_full_graph()) {
-    // DeepSeek-V4 currently converts replay-varying KV lengths to host scalars
-    // inside the captured attention path. That freezes cache gather lengths,
-    // C4/C128 compression boundaries and sparse-attention launch parameters at
-    // capture time. Replaying that graph can silently corrupt sustained decode,
-    // so keep correctness by using eager until those controls are device-side.
-    LOG_FIRST_N(WARNING, 1)
-        << "DeepSeek-V4 MUSA full Graph replay is disabled because dynamic "
-           "DSA/KV lengths are not Graph-safe yet; using eager decode. Set "
-           "XLLM_DSV4_MUSA_ALLOW_UNSAFE_GRAPH=1 only for Graph debugging.";
-    COUNTER_INC(num_model_execution_total_eager);
-    return model_->forward(tokens, positions, kv_caches, params);
-  }
-#endif
-
   // Get actual num_tokens from tokens shape
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
   const uint32_t bucket_num_tokens =
@@ -1931,17 +1765,10 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
     }
 
     // Graph doesn't exist for this bucket num_tokens, try to create it lazily
-    const bool use_deepseek_v4_piecewise_decode =
-#if defined(XLLM_TORCH_MUSA)
-        util::is_deepseek_v4_model_type(args_.model_type());
-#else
-        false;
-#endif
     auto graph =
         std::make_unique<CudaGraph>(*persistent_param_,
                                     device_.index(),
-                                    get_capture_stream(device_.index()),
-                                    use_deepseek_v4_piecewise_decode);
+                                    get_capture_stream(device_.index()));
     VLOG(kGraphExecutorLogVerboseLevel)
         << "CudaGraphExecutorImpl::run() in decode capture mode";
 

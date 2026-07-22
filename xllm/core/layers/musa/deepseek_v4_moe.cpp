@@ -977,31 +977,13 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
 
 void DeepseekV4MoEImpl::prepare_graph_workspace(int64_t max_tokens) {
   CHECK_GT(max_tokens, 0);
-  const std::vector<int64_t> activation_shape = {
-      max_tokens * topk_, local_intermediate_size_};
-  if (!fp4_activation_workspace_.defined() ||
-      fp4_activation_workspace_.sizes().vec() != activation_shape ||
-      fp4_activation_workspace_.device() != options_.device()) {
-    fp4_activation_workspace_ =
-        torch::empty(activation_shape, options_.dtype(torch::kFloat32));
-  }
-
-  const std::vector<int64_t> output_shape = {max_tokens, hidden_size_};
-  if (!fp4_output_workspace_.defined() ||
-      fp4_output_workspace_.sizes().vec() != output_shape ||
-      fp4_output_workspace_.device() != options_.device() ||
-      fp4_output_workspace_.scalar_type() !=
-          options_.dtype().toScalarType()) {
-    fp4_output_workspace_ = torch::empty(output_shape, options_);
-  }
-
-  const std::vector<int64_t> local_ids_shape = {max_tokens, topk_};
-  if (!fp4_local_expert_ids_workspace_.defined() ||
-      fp4_local_expert_ids_workspace_.sizes().vec() != local_ids_shape ||
-      fp4_local_expert_ids_workspace_.device() != options_.device()) {
-    fp4_local_expert_ids_workspace_ =
-        torch::empty(local_ids_shape, options_.dtype(torch::kInt32));
-  }
+  fp4_activation_workspace_ = torch::empty(
+      {max_tokens * topk_, local_intermediate_size_},
+      options_.dtype(torch::kFloat32));
+  fp4_output_workspace_ =
+      torch::empty({max_tokens, hidden_size_}, options_);
+  fp4_local_expert_ids_workspace_ =
+      torch::empty({max_tokens, topk_}, options_.dtype(torch::kInt32));
 }
 
 void DeepseekV4MoEImpl::load_experts(const StateDict& state_dict) {

@@ -107,8 +107,6 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
   torch::Tensor hc_ffn_fn_prefill_;
   HcPreGraphWorkspace attn_hc_graph_workspace_;
   HcPreGraphWorkspace ffn_hc_graph_workspace_;
-  torch::Tensor attention_graph_output_;
-  torch::Tensor moe_graph_output_;
   DEFINE_WEIGHT(hc_attn_base);
   DEFINE_WEIGHT(hc_ffn_base);
   DEFINE_WEIGHT(hc_attn_scale);
