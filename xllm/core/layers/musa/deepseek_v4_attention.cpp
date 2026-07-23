@@ -40,6 +40,20 @@ limitations under the License.
 #include "kernels/cuda/deepseek_v4_rope.h"
 #include "kernels/ops_api.h"
 
+// The CUDA kernel library is compiled through the MUSA CUDA-compat path, but
+// cuda_ops_api.h itself includes native CUDA runtime types and cannot be
+// included by this MUSA host translation unit.
+#if defined(XLLM_TORCH_MUSA)
+namespace xllm::kernel::musa {
+#else
+namespace xllm::kernel::cuda {
+#endif
+void rms_norm(torch::Tensor output,
+              torch::Tensor input,
+              torch::Tensor weight,
+              double eps);
+}  // namespace xllm::kernel::{musa,cuda}
+
 namespace xllm {
 namespace layer {
 namespace {
@@ -308,6 +322,15 @@ bool dsv4_musa_fused_partial_rope_verify_enabled() {
   static const bool enabled = []() {
     const char* env =
         std::getenv("XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE_VERIFY");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_cuda_q_rms_norm_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_CUDA_RMS_NORM");
     return env != nullptr && std::string(env) != "0" &&
            std::string(env) != "false" && std::string(env) != "FALSE";
   }();
@@ -989,6 +1012,19 @@ torch::Tensor device_float32_contiguous_if_needed(
 torch::Tensor rms_norm_last_dim(const torch::Tensor& input,
                                 const torch::Tensor& weight,
                                 double eps) {
+  if (dsv4_musa_cuda_q_rms_norm_enabled() && input.defined() &&
+      weight.defined() && input.is_contiguous() && weight.is_contiguous() &&
+      input.device() == weight.device() &&
+      input.scalar_type() == weight.scalar_type() &&
+      !input.device().is_cpu()) {
+    auto output = torch::empty_like(input);
+#if defined(XLLM_TORCH_MUSA)
+    ::xllm::kernel::musa::rms_norm(output, input, weight, eps);
+#else
+    ::xllm::kernel::cuda::rms_norm(output, input, weight, eps);
+#endif
+    return output;
+  }
   auto fp32 = input.to(torch::kFloat32);
   auto rsqrt =
       torch::rsqrt(fp32.pow(2).mean(/*dim=*/-1, /*keepdim=*/true) + eps);
