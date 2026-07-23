@@ -953,7 +953,9 @@ ColumnParallelLinearImpl::ColumnParallelLinearImpl(
 }
 
 torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input) {
-  input = input.to(device_);
+  if (input.device() != device_) {
+    input = input.to(device_);
+  }
   auto bias =
       bias_.defined() ? std::optional<torch::Tensor>(bias_) : std::nullopt;
   torch::Tensor output;
@@ -1460,7 +1462,9 @@ QKVParallelLinearImpl::QKVParallelLinearImpl(
 }
 
 torch::Tensor QKVParallelLinearImpl::forward(torch::Tensor input) {
-  input = input.to(device_);
+  if (input.device() != device_) {
+    input = input.to(device_);
+  }
   auto bias =
       bias_.defined() ? std::optional<torch::Tensor>(bias_) : std::nullopt;
 
