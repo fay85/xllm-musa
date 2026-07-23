@@ -77,6 +77,10 @@ ReduceAsyncCtx launch_reduce(torch::Tensor input, ProcessGroup* process_group) {
   }
 
   ctx.tensor = input.contiguous();
+  if (auto custom_output = process_group->allreduce_custom(ctx.tensor)) {
+    ctx.tensor = std::move(*custom_output);
+    return ctx;
+  }
   ctx.work = process_group->allreduce_async(ctx.tensor);
   return ctx;
 }

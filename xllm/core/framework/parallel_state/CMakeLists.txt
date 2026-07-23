@@ -17,6 +17,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:npu_process_group.h>
     $<$<BOOL:${USE_MLU}>:mlu_process_group.h>
     $<$<BOOL:${USE_MUSA}>:musa_process_group.h>
+    $<$<OR:$<BOOL:${USE_MUSA}>,$<BOOL:${XLLM_TORCH_MUSA}>>:musa_custom_all_reduce.h>
     $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_DCU}>>:cuda_process_group.h>
     $<$<BOOL:${USE_ILU}>:ilu_process_group.h>
     collective_communicator_base.h
@@ -31,6 +32,7 @@ cc_library(
     parallel_state.cpp
     parallel_state_async.cpp
     process_group.cpp
+    $<$<OR:$<BOOL:${USE_MUSA}>,$<BOOL:${XLLM_TORCH_MUSA}>>:musa_custom_all_reduce.cpp>
     $<$<BOOL:${USE_NPU}>:npu_rank_table_env.cpp>
     $<$<BOOL:${USE_NPU}>:npu_process_group.cpp>
     collective_communicator.cpp
@@ -46,4 +48,5 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:xllm_atb_layers>
     gflags::gflags
     glog::glog
+    ${CMAKE_DL_LIBS}
 )

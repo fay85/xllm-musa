@@ -17,6 +17,7 @@ limitations under the License.
 
 #if defined(XLLM_TORCH_MUSA)
 #include <torch_musa/csrc/distributed/ProcessGroupMCCL.h>
+#include "musa_custom_all_reduce.h"
 #else
 #include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>
 #endif
@@ -60,11 +61,25 @@ class ProcessGroupImpl : public ProcessGroup {
 #if defined(XLLM_TORCH_MUSA)
     pg_ = std::make_unique<c10d::ProcessGroupMCCL>(
         store, rank, rank_size, pg_options);
+    custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
+        rank, rank_size, group_name, device, store);
 #else
     pg_ = std::make_unique<c10d::ProcessGroupNCCL>(
         store, rank, rank_size, pg_options);
 #endif
   }
+
+#if defined(XLLM_TORCH_MUSA)
+  std::optional<torch::Tensor> allreduce_custom(torch::Tensor& input) override {
+    if (custom_all_reduce_) {
+      return custom_all_reduce_->allreduce(input);
+    }
+    return std::nullopt;
+  }
+
+ private:
+  std::unique_ptr<MusaCustomAllReduce> custom_all_reduce_;
+#endif
 };
 
 }  // namespace xllm

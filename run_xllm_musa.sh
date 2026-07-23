@@ -108,6 +108,8 @@ Environment overrides:
   XLLM_DSV4_MUSA_MATE_HC_PRE, XLLM_DSV4_MUSA_MATE_HC_PRE_URI,
   XLLM_DSV4_MUSA_FUSED_HC_PRE_DECODE, XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM,
   XLLM_DSV4_MUSA_MATE_FP8_LINEAR_SHAPE,
+  XLLM_USE_CUSTOM_ALLREDUCE, XLLM_CUSTOM_ALLREDUCE_SO,
+  XLLM_CUSTOM_ALLREDUCE_MAX_BYTES, XLLM_CUSTOM_ALLREDUCE_PCIE_ONLY,
   XLLM_DISABLE_NUMA_AFFINITY,
   XLLM_FORCE_SPAWN_LOCAL_WORKERS,
   LD_PRELOAD, LOG_DIR
@@ -530,6 +532,11 @@ preflight() {
 
   model_runtime_flags "$MODEL_NAME" "$model_type"
 
+  if [[ "${XLLM_USE_CUSTOM_ALLREDUCE:-0}" == "1" &&
+        -z "${XLLM_CUSTOM_ALLREDUCE_SO:-}" ]]; then
+    export XLLM_CUSTOM_ALLREDUCE_SO="${SCRIPT_DIR}/third_party/custom-all_reduce/build/libxllm_custom_ar.so"
+  fi
+
   echo "==> xLLM binary:           $xllm_bin"
   echo "==> Model path:           $model_path"
   echo "==> Model id:             $MODEL_NAME"
@@ -538,6 +545,7 @@ preflight() {
   echo "==> Devices:              ${devices_arg}"
   echo "==> Parallel:             dp=${DP_SIZE} ep=${EP_SIZE} cp=${CP_SIZE} nnodes=${NNODES} node_rank=${NODE_RANK}"
   echo "==> Communication:        ${COMMUNICATION_BACKEND} (torch_musa ProcessGroupMCCL)"
+  echo "==> Custom allreduce:      ${XLLM_USE_CUSTOM_ALLREDUCE:-0} so=${XLLM_CUSTOM_ALLREDUCE_SO:-<unset>} max_bytes=${XLLM_CUSTOM_ALLREDUCE_MAX_BYTES:-8388608}"
   echo "==> NUMA affinity:        $([[ ${XLLM_DISABLE_NUMA_AFFINITY:-0} == 1 ]] && echo disabled || echo enabled)"
   echo "==> Spawn local workers:  ${XLLM_FORCE_SPAWN_LOCAL_WORKERS:-0}"
   echo "==> Block size:           ${BLOCK_SIZE:-<auto>}"
@@ -588,6 +596,11 @@ preflight() {
   echo "==> FLASHINFER_OPS_PATH:  ${FLASHINFER_OPS_PATH}"
   echo "==> PG test timeout:      ${XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS}s"
   echo "==> LD_PRELOAD:           ${XLLM_LD_PRELOAD:-<unset>}"
+
+  if [[ "${XLLM_USE_CUSTOM_ALLREDUCE:-0}" == "1" &&
+        ! -f "${XLLM_CUSTOM_ALLREDUCE_SO:-}" ]]; then
+    echo "WARNING: custom allreduce requested but .so is missing; xLLM will fall back to MCCL: ${XLLM_CUSTOM_ALLREDUCE_SO:-<unset>}" >&2
+  fi
 
   if [[ ! -f "${model_path}/config.json" ]]; then
     echo "ERROR: missing ${model_path}/config.json" >&2

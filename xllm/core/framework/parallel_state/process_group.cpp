@@ -97,6 +97,12 @@ c10::intrusive_ptr<c10d::Store> create_tcp_store(const std::string& host,
 
 void ProcessGroup::allreduce(torch::Tensor& input) {
   CHECK(pg_ != nullptr) << "Process group is not initialized.";
+  if (auto custom_output = allreduce_custom(input)) {
+    if (!custom_output->is_alias_of(input)) {
+      input.copy_(*custom_output);
+    }
+    return;
+  }
   allreduce_async(input)->wait();
 }
 
@@ -105,6 +111,11 @@ c10::intrusive_ptr<c10d::Work> ProcessGroup::allreduce_async(
   CHECK(pg_ != nullptr) << "Process group is not initialized.";
   std::vector<torch::Tensor> input_tensors = {input};
   return pg_->allreduce(input_tensors);
+}
+
+std::optional<torch::Tensor> ProcessGroup::allreduce_custom(
+    torch::Tensor& input) {
+  return std::nullopt;
 }
 
 void ProcessGroup::allgather(const torch::Tensor& input,
