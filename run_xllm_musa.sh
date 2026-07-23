@@ -505,9 +505,9 @@ model_runtime_flags() {
     # for non-local experts.
     export XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP="${XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP:-1}"
     export XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP_BLOCKS="${XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP_BLOCKS:-2048}"
-    # Scale-group reuse is slightly faster in isolation but did not improve
-    # full-service TPOT; keep it opt-in pending a broader repeated A/B.
-    export XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP="${XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP:-0}"
+    # Reuse each E8M0 scale across its 32 FP4 values in the T=1 route loop.
+    # Set to 0 to restore pair dequant while investigating regressions.
+    export XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP="${XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP:-1}"
     # One-warp-per-row reduced block count but was slower on MP31.
     export XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS="${XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS:-0}"
     # Decode-only BF16 Gate GEMV. Set 0 to restore Torch cast + matmul.
@@ -608,7 +608,7 @@ preflight() {
 	    echo "==> DSV4 FP4 decode threads: ${XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS:-128}"
 	    echo "==> DSV4 FP4 pair dequant: ${XLLM_DSV4_MUSA_GROUPED_FP4_PAIR_DEQUANT:-1}"
 	    echo "==> DSV4 FP4 T=1 route loop: ${XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP:-1} blocks=${XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP_BLOCKS:-2048}"
-	    echo "==> DSV4 FP4 scale group: ${XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP:-0} (experimental)"
+	    echo "==> DSV4 FP4 scale group: ${XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP:-1} (fallback=0)"
 	    echo "==> DSV4 FP4 warp rows:   ${XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS:-0} (experimental)"
 	    echo "==> DSV4 FP4 SGL GEMV:    ${XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV:-0} max_tokens=${XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_MAX_TOKENS:-4} block_n=${XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV_BLOCK_N:-4} (experimental)"
 	    echo "==> DSV4 FP8 KV roundtrip: ${XLLM_DSV4_MUSA_FP8_ROUNDTRIP_FUSED:-1} (fused MUSA kernel)"

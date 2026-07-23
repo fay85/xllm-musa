@@ -2119,6 +2119,7 @@ TEST_F(DeepseekV4CacheOpsTest, Fp4DecodePairDequantMatchesScalarTiled) {
   auto scale_group = run(true, true, false, false);
   auto paired_warp = run(true, false, true, false);
   auto t1_route_loop = run(true, false, false, true);
+  auto t1_route_loop_scale_group = run(true, true, false, true);
   setenv("XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV", "1", 1);
   auto sglang_gemv = run(false, false, false, false);
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV");
@@ -2167,6 +2168,18 @@ TEST_F(DeepseekV4CacheOpsTest, Fp4DecodePairDequantMatchesScalarTiled) {
       /*atol=*/2e-4))
       << "T=1 route-loop FP4 decode differs from scalar tiled path: max_abs="
       << (scalar_cpu - t1_route_loop.to(torch::kFloat32).cpu())
+             .abs()
+             .max()
+             .item<float>();
+  EXPECT_TRUE(torch::allclose(
+      scalar_cpu,
+      t1_route_loop_scale_group.to(torch::kFloat32).cpu(),
+      /*rtol=*/1.0 / 128,
+      /*atol=*/2e-4))
+      << "T=1 route-loop scale-group FP4 decode differs from scalar tiled "
+         "path: max_abs="
+      << (scalar_cpu -
+          t1_route_loop_scale_group.to(torch::kFloat32).cpu())
              .abs()
              .max()
              .item<float>();
@@ -2316,10 +2329,28 @@ TEST_F(DeepseekV4CacheOpsTest, Fp4DecodePairDequantPerformanceAB) {
                .count() /
            static_cast<double>(kIterations);
   };
+  auto measure_route_loop = [&](int64_t threads, bool scale_group) {
+    const std::string threads_string = std::to_string(threads);
+    setenv("XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS",
+           threads_string.c_str(),
+           1);
+    for (int64_t i = 0; i < kWarmup; ++i) {
+      run(true, scale_group, true);
+    }
+    c10::musa::device_synchronize();
+    return measure(true, scale_group, true);
+  };
   const double scalar_ms = measure(false, false, false);
   const double paired_tiled_ms = measure(true, false, false);
   const double scale_group_ms = measure(true, true, false);
   const double t1_route_loop_ms = measure(true, false, true);
+  const double t1_route_loop_scale_group_ms =
+      measure_route_loop(/*threads=*/128, /*scale_group=*/true);
+  const double t1_route_loop_256_ms =
+      measure_route_loop(/*threads=*/256, /*scale_group=*/false);
+  const double t1_route_loop_scale_group_256_ms =
+      measure_route_loop(/*threads=*/256, /*scale_group=*/true);
+  setenv("XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS", "128", 1);
   setenv("XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV", "1", 1);
   const double sglang_gemv_ms = measure(false, false, false);
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV");
@@ -2335,6 +2366,11 @@ TEST_F(DeepseekV4CacheOpsTest, Fp4DecodePairDequantPerformanceAB) {
             << scalar_ms << " paired_tiled_ms=" << paired_tiled_ms
             << " scale_group_ms=" << scale_group_ms
             << " t1_route_loop_ms=" << t1_route_loop_ms
+            << " t1_route_loop_scale_group_ms="
+            << t1_route_loop_scale_group_ms
+            << " t1_route_loop_256_ms=" << t1_route_loop_256_ms
+            << " t1_route_loop_scale_group_256_ms="
+            << t1_route_loop_scale_group_256_ms
             << " sglang_gemv_ms=" << sglang_gemv_ms
             << " scalar_to_group_speedup=" << scalar_ms / scale_group_ms
             << " tiled_to_group_speedup=" << paired_tiled_ms / scale_group_ms
@@ -2350,6 +2386,9 @@ TEST_F(DeepseekV4CacheOpsTest, Fp4DecodePairDequantPerformanceAB) {
   EXPECT_LT(paired_tiled_ms, scalar_ms);
   EXPECT_LT(scale_group_ms, paired_tiled_ms);
   EXPECT_LT(t1_route_loop_ms, paired_tiled_ms);
+  EXPECT_GT(t1_route_loop_scale_group_ms, 0.0);
+  EXPECT_GT(t1_route_loop_256_ms, 0.0);
+  EXPECT_GT(t1_route_loop_scale_group_256_ms, 0.0);
   EXPECT_LT(empty_rank_route_loop_ms, empty_rank_tiled_ms);
   EXPECT_LT(sglang_gemv_ms, scalar_ms);
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_PAIR_DEQUANT");

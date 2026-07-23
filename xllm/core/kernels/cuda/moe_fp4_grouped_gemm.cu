@@ -98,7 +98,7 @@ bool grouped_fp4_warp_rows_enabled() {
 }
 
 bool grouped_fp4_scale_group_enabled() {
-  return env_flag_enabled("XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP", false);
+  return env_flag_enabled("XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP", true);
 }
 
 bool grouped_fp4_t1_route_loop_enabled() {

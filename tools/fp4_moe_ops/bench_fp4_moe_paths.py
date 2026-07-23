@@ -23,7 +23,12 @@ DISABLE_PATH_ENVS = {
     "XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE": "0",
     "XLLM_FP4_MOE_OPS_MATE_16BIT_CACHE_UNSAFE": "0",
     "XLLM_FP4_MOE_OPS_MATE_8BIT": "0",
+    "XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS": "64",
+    "XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS": "0",
     "XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT": "0",
+    "XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE": "0",
+    "XLLM_FP4_MOE_OPS_MATE_8BIT_T1_PERSISTENT_CACHE": "0",
+    "XLLM_FP4_MOE_OPS_MATE_8BIT_T1_CACHE_SLOTS": "8",
     "XLLM_FP4_MOE_OPS_MATE_16BIT": "0",
     "XLLM_DSV4_MUSA_GROUPED_FP4_SGLANG_GEMV": "0",
 }
@@ -46,6 +51,14 @@ def parse_case(value: str) -> Case:
         "deepseek_like": Case(
             "deepseek_like", tokens=1, hidden=7168, intermediate=2048, experts=8, topk=4
         ),
+        "deepseek_v4_ep4": Case(
+            "deepseek_v4_ep4",
+            tokens=1,
+            hidden=4096,
+            intermediate=2048,
+            experts=64,
+            topk=6,
+        ),
     }
     if value in presets:
         return presets[value]
@@ -59,7 +72,7 @@ def parse_case(value: str) -> Case:
     return Case(value, tokens, hidden, intermediate, experts, topk)
 
 
-def set_path(name: str, max_tokens: int) -> None:
+def set_path(name: str, max_tokens: int, mate8_cache_slots: int) -> None:
     if name == "default":
         for key in DISABLE_PATH_ENVS:
             os.environ.pop(key, None)
@@ -83,11 +96,24 @@ def set_path(name: str, max_tokens: int) -> None:
         return
     if name == "mate8":
         os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT"] = "1"
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS"] = "0"
         os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS"] = str(max_tokens)
         os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT"] = "1"
         return
+    if name == "mate8-t1-cache":
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT"] = "1"
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS"] = "0"
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS"] = str(max_tokens)
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT"] = "1"
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE"] = "1"
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_T1_PERSISTENT_CACHE"] = "1"
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_T1_CACHE_SLOTS"] = str(
+            mate8_cache_slots
+        )
+        return
     if name == "mate8-scalar":
         os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT"] = "1"
+        os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS"] = "0"
         os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_MAX_TOKENS"] = str(max_tokens)
         os.environ["XLLM_FP4_MOE_OPS_MATE_8BIT_VECTORIZED_WEIGHT_QUANT"] = "0"
         return
@@ -370,8 +396,9 @@ def bench_path(
     iters: int,
     max_tokens: int,
     vary_local_routes: bool,
+    mate8_cache_slots: int,
 ) -> tuple[torch.Tensor, float]:
-    set_path(path, max_tokens)
+    set_path(path, max_tokens, mate8_cache_slots)
     if vary_local_routes:
         set_varying_local_route(case, tensors, 0)
     call_op(func, case, tensors, swiglu_limit)
@@ -422,6 +449,7 @@ def main() -> int:
     parser.add_argument("--atol", type=float, default=2.0e-1)
     parser.add_argument("--swiglu-limit", type=float, default=7.0)
     parser.add_argument("--path-max-tokens", type=int, default=0)
+    parser.add_argument("--mate8-cache-slots", type=int, default=8)
     parser.add_argument("--fail-on-mismatch", action="store_true")
     parser.add_argument(
         "--route-mode",
@@ -445,7 +473,14 @@ def main() -> int:
     parser.add_argument(
         "--paths",
         nargs="+",
-        choices=("default", "mate16", "mate8", "mate8-scalar", "sglang-gemv"),
+        choices=(
+            "default",
+            "mate16",
+            "mate8",
+            "mate8-t1-cache",
+            "mate8-scalar",
+            "sglang-gemv",
+        ),
         default=("mate16", "mate8"),
         help="Non-reference paths to compare against fallback.",
     )
@@ -492,6 +527,7 @@ def main() -> int:
             args.iters,
             args.path_max_tokens,
             args.vary_local_routes,
+            args.mate8_cache_slots,
         )
         print(f"fallback time_ms={ref_ms:.3f}")
 
@@ -506,6 +542,7 @@ def main() -> int:
                     args.iters,
                     args.path_max_tokens,
                     args.vary_local_routes,
+                    args.mate8_cache_slots,
                 )
                 result = compare(path, ref, out, ref_ms, path_ms, args.rtol, args.atol)
                 print(
