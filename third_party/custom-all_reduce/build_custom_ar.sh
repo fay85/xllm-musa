@@ -6,6 +6,7 @@ BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 MCC_BIN="${MCC_BIN:-mcc}"
 CXX_BIN="${CXX_BIN:-g++}"
+CUSTOM_AR_BACKEND="${CUSTOM_AR_BACKEND:-vllm}"
 
 OUT_SO="${OUT_SO:-${BUILD_DIR}/libxllm_custom_ar.so}"
 OBJ_MUSA="${BUILD_DIR}/custom_all_reduce.o"
@@ -48,6 +49,7 @@ PY
 )"
 
 EXTRA_INCLUDE_DIRS=(
+  "${ROOT_DIR}/csrc/vllm_stable"
   "${ROOT_DIR}/csrc"
   "/usr/local/musa/include"
   "${TORCH_MUSA_DIR}"
@@ -77,16 +79,33 @@ COMMON_FLAGS=(
   -O3
   -DNDEBUG
   -fPIC
-  -DUSE_MUSA
   -DCCCL_DISABLE_NVFP8_SUPPORT
 )
 
+case "${CUSTOM_AR_BACKEND}" in
+  vllm)
+    MUSA_SOURCE="${ROOT_DIR}/csrc/vllm_stable/custom_all_reduce.cu"
+    BACKEND_FLAGS=(
+      -fplugin=/usr/local/musa/tools/musamapping/libMusaMapping.so
+    )
+    ;;
+  sglang)
+    MUSA_SOURCE="${ROOT_DIR}/csrc/custom_all_reduce.mu"
+    BACKEND_FLAGS=(-DUSE_MUSA)
+    ;;
+  *)
+    echo "Unsupported CUSTOM_AR_BACKEND=${CUSTOM_AR_BACKEND}; use vllm or sglang" >&2
+    exit 2
+    ;;
+esac
+
 "${MCC_BIN}" \
   "${COMMON_FLAGS[@]}" \
+  "${BACKEND_FLAGS[@]}" \
   --offload-arch=mp_31 \
   "${INCLUDE_FLAGS[@]}" \
   -x musa \
-  -c "${ROOT_DIR}/csrc/custom_all_reduce.mu" \
+  -c "${MUSA_SOURCE}" \
   -o "${OBJ_MUSA}"
 
 "${CXX_BIN}" \
@@ -110,4 +129,4 @@ COMMON_FLAGS=(
   -ldl \
   -o "${OUT_SO}"
 
-echo "Built ${OUT_SO}"
+echo "Built ${OUT_SO} (backend=${CUSTOM_AR_BACKEND})"

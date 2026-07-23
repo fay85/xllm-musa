@@ -110,6 +110,7 @@ Environment overrides:
   XLLM_DSV4_MUSA_MATE_FP8_LINEAR_SHAPE,
   XLLM_USE_CUSTOM_ALLREDUCE, XLLM_CUSTOM_ALLREDUCE_SO,
   XLLM_CUSTOM_ALLREDUCE_MAX_BYTES, XLLM_CUSTOM_ALLREDUCE_PCIE_ONLY,
+  XLLM_CUSTOM_ALLREDUCE_GROUPS,
   XLLM_DISABLE_NUMA_AFFINITY,
   XLLM_FORCE_SPAWN_LOCAL_WORKERS,
   LD_PRELOAD, LOG_DIR
@@ -536,6 +537,14 @@ preflight() {
         -z "${XLLM_CUSTOM_ALLREDUCE_SO:-}" ]]; then
     export XLLM_CUSTOM_ALLREDUCE_SO="${SCRIPT_DIR}/third_party/custom-all_reduce/build/libxllm_custom_ar.so"
   fi
+  if [[ "${XLLM_USE_CUSTOM_ALLREDUCE:-0}" == "1" ]]; then
+    if [[ -z "${XLLM_FORCE_SPAWN_LOCAL_WORKERS+x}" ]]; then
+      export XLLM_FORCE_SPAWN_LOCAL_WORKERS=1
+    elif [[ ! "${XLLM_FORCE_SPAWN_LOCAL_WORKERS}" =~ ^(1|true|TRUE|yes|YES|on|ON)$ ]]; then
+      echo "ERROR: MUSA custom allreduce requires XLLM_FORCE_SPAWN_LOCAL_WORKERS=1; single-process multi-card execution can deadlock." >&2
+      return 1
+    fi
+  fi
 
   echo "==> xLLM binary:           $xllm_bin"
   echo "==> Model path:           $model_path"
@@ -545,7 +554,7 @@ preflight() {
   echo "==> Devices:              ${devices_arg}"
   echo "==> Parallel:             dp=${DP_SIZE} ep=${EP_SIZE} cp=${CP_SIZE} nnodes=${NNODES} node_rank=${NODE_RANK}"
   echo "==> Communication:        ${COMMUNICATION_BACKEND} (torch_musa ProcessGroupMCCL)"
-  echo "==> Custom allreduce:      ${XLLM_USE_CUSTOM_ALLREDUCE:-0} so=${XLLM_CUSTOM_ALLREDUCE_SO:-<unset>} max_bytes=${XLLM_CUSTOM_ALLREDUCE_MAX_BYTES:-8388608}"
+  echo "==> Custom allreduce:      ${XLLM_USE_CUSTOM_ALLREDUCE:-0} so=${XLLM_CUSTOM_ALLREDUCE_SO:-<unset>} max_bytes=${XLLM_CUSTOM_ALLREDUCE_MAX_BYTES:-8388608} group=${XLLM_CUSTOM_ALLREDUCE_GROUPS:-tp}"
   echo "==> NUMA affinity:        $([[ ${XLLM_DISABLE_NUMA_AFFINITY:-0} == 1 ]] && echo disabled || echo enabled)"
   echo "==> Spawn local workers:  ${XLLM_FORCE_SPAWN_LOCAL_WORKERS:-0}"
   echo "==> Block size:           ${BLOCK_SIZE:-<auto>}"

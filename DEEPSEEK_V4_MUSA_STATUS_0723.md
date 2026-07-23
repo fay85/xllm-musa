@@ -71,7 +71,16 @@ size `128`，不是把 KV 总长度限制为 1024。是否回退必须通过 rou
    - `TGS = 1 / TPOT`
 4. 保存请求、响应、环境变量和服务日志，禁止引用旧机器或旧分支数据。
 
-当前结果：**待本轮 fresh 实测回填**。
+当前 fresh 结果（四卡 EP4，eager，3499 prompt tokens，1500 generated
+tokens）：
+
+- 服务日志：`TTFT=31.542 s`、`avg TPOT=218.5 ms/token`、
+  `TGS=4.6 tokens/s`。
+- 测试请求完整生成 1500 tokens，`finish_reason=length`。
+- 该性能请求要求模型在重复英文背景后连续计数。模型输出到 `1..45` 后连续生成
+  BOS special token，因此该请求只作为性能测量，不作为 accuracy pass。
+- 测试工具：`tools/deepseek_v4_stream_benchmark.py`。流式响应没有 usage 时，工具在
+  `finish_reason=length` 下使用请求的 `max_tokens` 计算 TPOT，并记录 token 计数来源。
 
 ### P0：DSA `kv_len>1024` 路由验证与修复
 
@@ -81,7 +90,19 @@ size `128`，不是把 KV 总长度限制为 1024。是否回退必须通过 rou
    原因并增加边界测试。
 4. 修复后重新跑 3815-token 检索、256-token decode 和 3.5K/1.5K。
 
-当前结果：**待 trace 验证回填**。
+当前结果：
+
+- route trace 在 `max_kv_len=3626` 时确认 layer 14..42 均进入
+  `DSV4_MATE_MODEL1`，未发现 `kv_len>1024` 的长度阈值 fallback。
+- 当前 Mate MODEL1 的固定约束是 `topk<=512`、SWA tail `<=128`、page size
+  `128`，不是 KV 总长度 1024。
+- 关闭 Mate DSA、关闭 Mate C4、关闭 Mate HC Pre、完全关闭 Indexer 后，3499
+  英文计数请求仍在同一位置转为 BOS；因此这些模块都不是该现象的单一根因。
+- 完全关闭 paged dense decode 后该请求更差（只输出 `1`），说明通用
+  gather+dense fallback 不是更准确的替代路径。
+- 默认 eager 的固定精度基准 fresh 通过：`3815 -> 7429`；将
+  `MAX_TOKENS_PER_BATCH` 恢复到 8192 后，`4229 prompt + 128 decode` 完整返回
+  `1..64`。当前分支在既有 accuracy smoke 范围内精度正常。
 
 ### P1：custom allreduce
 
@@ -92,7 +113,31 @@ size `128`，不是把 KV 总长度限制为 1024。是否回退必须通过 rou
 4. 新路径必须 opt-in，初始化或形状不支持时回退 c10d/MCCL。
 5. 做四卡 BF16 不同元素规模 allreduce 数值对拍、连续调用稳定性和端到端 A/B。
 
-当前结果：**待实现与验收回填**。
+当前结果：
+
+- 已将 custom allreduce Torch dispatcher ABI 集成到
+  `third_party/custom-all_reduce`，并接入原生 `USE_MUSA` 与当前实际使用的
+  `XLLM_TORCH_MUSA` process group。默认 kernel 改为 Qwen MUSA 参考仓已验证的
+  vLLM-style 实现；SGLang MP31 2-shot kernel 保留为实验编译后端。
+- 新路径默认关闭；仅处理单个 TP 或 `moe_ep` process group、world size
+  2/4/6/8、FP32/FP16/BF16、16-byte 对齐且不超过配置上限的 tensor，其余情况
+  继续走 MCCL。当前默认选择 TP group。
+- `.so` 已在 Torch 2.7.1 + TorchMUSA 2.7.1 环境成功编译和动态加载，xLLM 完整
+  二进制也已重新链接成功。
+- 早期 SGLang prototype 的两卡 BF16 单算子逐元素正确性通过。8 KiB/128 KiB/2 MiB 的 custom AR 延迟为
+  15.5/18.3/75.7 us，MCCL 为 52.0/62.8/165.4 us，加速 2.18x~3.42x。
+- 四卡 BF16 单算子逐元素正确性通过。vLLM-style kernel 在
+  8 KiB/128 KiB/2 MiB 上为 19.6/23.8/60.8 us，MCCL 为
+  68.1/121.3/201.7 us，加速 3.32x~5.10x。
+- xLLM 单进程多卡线程模式会出现非确定性 rank hang；切换为每 rank 独立 local
+  worker 后稳定。因此启动脚本在 custom AR 开启时自动设置
+  `XLLM_FORCE_SPAWN_LOCAL_WORKERS=1`，并拒绝显式关闭该配置。
+- 四卡端到端精度通过：短问答、数学、`3815 -> 7429`、256-token `1..128`、
+  `4229 prompt + 128 decode` 的 `1..64` 均正确。同为 spawn-worker 配置时，
+  3815-token TTFT 从 MCCL 的 30.626 s 降到 24.729 s（约 19.3%）；短输入
+  256-token decode TPOT 从 287.6 ms/token 降到 285.5 ms/token，decode 收益有限。
+- custom AR 仍保持 opt-in；`moe_ep` 可单独选择，但当前 service policy 禁止与 TP
+  custom communicator 同时启用，直到完成多 communicator stream ordering 验收。
 
 ### P1：Graph
 
@@ -120,7 +165,7 @@ size `128`，不是把 KV 总长度限制为 1024。是否回退必须通过 rou
 
 | 项目 | 精度 | TTFT | TPOT | TGS | 提交 |
 | --- | --- | ---: | ---: | ---: | --- |
-| eager 3.5K/1.5K | 待测 | 待测 | 待测 | 待测 | `ff2c3f44` |
-| DSA `kv_len>1024` | 待测 | - | - | - | 待定 |
-| custom allreduce | 待测 | 待测 | 待测 | 待测 | 待定 |
+| eager 3.5K/1.5K | 固定 smoke 通过；英文计数 case 转 BOS | 31.542 s | 218.5 ms | 4.6 tok/s | `ff2c3f44` |
+| DSA `kv_len>1024` | route 命中，无 1024 fallback；固定长精度通过 | - | - | - | 无代码修改 |
+| custom allreduce | 四卡单算子及五项端到端精度通过 | 24.729 s（3815-token） | 285.5 ms（短输入 256 decode） | 3.5 tok/s | `ce69ed77` + 本轮稳定性修复 |
 | Graph | 待测 | 待测 | 待测 | 待测 | 待定 |

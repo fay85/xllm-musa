@@ -2,6 +2,7 @@
 
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
 #include <ATen/core/dispatch/Dispatcher.h>
+#include <c10/core/DeviceGuard.h>
 #include <dlfcn.h>
 #include <glog/logging.h>
 
@@ -34,6 +35,28 @@ bool env_truthy(const char* name) {
 std::string env_string(const char* name) {
   const char* value = std::getenv(name);
   return value == nullptr ? std::string() : std::string(value);
+}
+
+bool custom_group_selected(const std::string& group_name) {
+  std::string selected = env_string("XLLM_CUSTOM_ALLREDUCE_GROUPS");
+  if (selected.empty()) {
+    selected = "tp";
+  }
+
+  std::transform(selected.begin(), selected.end(), selected.begin(),
+                 [](unsigned char c) {
+                   return static_cast<char>(std::tolower(c));
+                 });
+  if (selected == "tp") {
+    return group_name == "tp_group";
+  }
+  if (selected == "moe_ep") {
+    return group_name == "moe_ep_group";
+  }
+
+  LOG(WARNING) << "Invalid XLLM_CUSTOM_ALLREDUCE_GROUPS='" << selected
+               << "'; select exactly one of tp or moe_ep. Falling back to tp.";
+  return group_name == "tp_group";
 }
 
 int64_t env_int64(const char* name, int64_t default_value) {
@@ -188,8 +211,7 @@ MusaCustomAllReduce::MusaCustomAllReduce(
   if (!env_truthy("XLLM_USE_CUSTOM_ALLREDUCE")) {
     return;
   }
-  if (group_name_.find("tp") == std::string::npos &&
-      group_name_.find("moe_ep") == std::string::npos) {
+  if (!custom_group_selected(group_name_)) {
     return;
   }
   if (!supported_world_size(world_size_)) {
@@ -225,6 +247,7 @@ MusaCustomAllReduce::MusaCustomAllReduce(
 
 MusaCustomAllReduce::~MusaCustomAllReduce() {
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  const c10::DeviceGuard device_guard(device_);
   if (custom_ar_handle_ != 0) {
     op_dispose(custom_ar_handle_);
     custom_ar_handle_ = 0;
@@ -243,6 +266,7 @@ MusaCustomAllReduce::~MusaCustomAllReduce() {
 
 void MusaCustomAllReduce::init(const std::string& so_path) {
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  const c10::DeviceGuard device_guard(device_);
   CHECK(store_ != nullptr) << "Custom all-reduce requires a c10d store.";
   load_custom_ar_library(so_path);
 
@@ -271,6 +295,7 @@ std::vector<int64_t> MusaCustomAllReduce::create_shared_buffer(
     int64_t size_in_bytes,
     const std::string& name) {
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  const c10::DeviceGuard device_guard(device_);
   auto [local_ptr, local_handle] =
       op_allocate_shared_buffer_and_handle(size_in_bytes);
 
@@ -349,12 +374,13 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
   if (!should_use(input)) {
     return std::nullopt;
   }
+  torch::Tensor output = torch::empty_like(input);
   op_all_reduce(custom_ar_handle_,
                 input,
-                input,
+                output,
                 buffer_ptrs_[rank_],
                 max_size_bytes_);
-  return input;
+  return output;
 #else
   (void)input;
   return std::nullopt;

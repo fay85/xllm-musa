@@ -1,10 +1,11 @@
 # MUSA Custom All-Reduce
 
 This directory contains the standalone custom all-reduce runtime used by the
-xLLM MUSA tensor/expert-parallel fast path. The MP31 kernel is aligned with
-SGLang's `sgl-kernel/csrc/allreduce_musa` implementation; xLLM provides its own
-Torch dispatcher ABI, IPC allocation helpers, process-group integration, and
-MCCL fallback.
+xLLM MUSA tensor/expert-parallel fast path. The default kernel is the
+vLLM-style implementation validated by the high-performance xLLM Qwen MUSA
+tree. The SGLang MP31 implementation remains available as a build-time
+experimental backend. xLLM provides its own Torch dispatcher ABI, IPC
+allocation helpers, process-group integration, and MCCL fallback.
 
 The xLLM integration loads the compiled shared library at runtime through:
 
@@ -12,6 +13,7 @@ The xLLM integration loads the compiled shared library at runtime through:
 export XLLM_USE_CUSTOM_ALLREDUCE=1
 export XLLM_CUSTOM_ALLREDUCE_SO=/path/to/libxllm_custom_ar.so
 export XLLM_CUSTOM_ALLREDUCE_MAX_BYTES=8388608
+export XLLM_CUSTOM_ALLREDUCE_GROUPS=tp
 ```
 
 If `XLLM_USE_CUSTOM_ALLREDUCE` is not enabled, or if an input tensor is not
@@ -24,6 +26,12 @@ Build inside the same MUSA + torch_musa environment used to run xLLM:
 
 ```bash
 bash third_party/custom-all_reduce/build_custom_ar.sh
+```
+
+To build the experimental SGLang backend instead:
+
+```bash
+CUSTOM_AR_BACKEND=sglang bash third_party/custom-all_reduce/build_custom_ar.sh
 ```
 
 The output is:
@@ -47,11 +55,23 @@ Example:
 export XLLM_USE_CUSTOM_ALLREDUCE=1
 export XLLM_CUSTOM_ALLREDUCE_SO="$PWD/third_party/custom-all_reduce/build/libxllm_custom_ar.so"
 export XLLM_CUSTOM_ALLREDUCE_MAX_BYTES=8388608
+export XLLM_FORCE_SPAWN_LOCAL_WORKERS=1
 bash run_xllm_musa.sh --background # plus the normal model/card arguments
 ```
 
 The xLLM wrapper currently enables this path for TP and DeepSeek `moe_ep`
 process groups. Other groups continue to use MCCL.
+
+`XLLM_CUSTOM_ALLREDUCE_GROUPS` accepts exactly one of `tp` or `moe_ep` and
+defaults to `tp`. The current service policy intentionally keeps only one
+custom communicator active and leaves the other process group on MCCL. The
+earlier SGLang single-process prototype deadlocked when both communicators were
+active; multi-communicator stream ordering has not been validated yet.
+
+The custom kernel also requires one local worker process per rank. The launcher
+automatically enables `XLLM_FORCE_SPAWN_LOCAL_WORKERS=1` when custom allreduce
+is requested and rejects an explicit single-process configuration. Four-card
+DeepSeek testing showed non-deterministic rank hangs without this setting.
 
 ## Standalone Validation
 
