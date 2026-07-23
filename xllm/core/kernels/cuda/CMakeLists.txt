@@ -116,6 +116,7 @@ set(CUDA_SOURCE_FILES
   deepseek_v4_cache_ops.cu
   deepseek_v4_dense_attention_decode.cu
   deepseek_v4_fp8_roundtrip.cu
+  deepseek_v4_rope.cu
   deepseek_v4_gate_gemv.cu
   deepseek_v4_hc_pre.cu
   fp4_dequantize.cu

@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <cmath>
@@ -36,6 +37,7 @@ limitations under the License.
 
 #include "framework/parallel_state/parallel_state.h"
 #include "kernels/cuda/deepseek_v4_fp8_roundtrip.h"
+#include "kernels/cuda/deepseek_v4_rope.h"
 #include "kernels/ops_api.h"
 
 namespace xllm {
@@ -273,6 +275,41 @@ bool dsv4_musa_indexer_int8_roundtrip_fused_enabled() {
     }
     return std::string(env) != "0" && std::string(env) != "false" &&
            std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_fused_partial_rope_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE");
+    if (env == nullptr || std::string(env).empty()) {
+      return true;
+    }
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+int64_t dsv4_musa_fused_partial_rope_max_tokens() {
+  static const int64_t max_tokens = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE_MAX_TOKENS");
+    if (env == nullptr || std::string(env).empty()) {
+      return int64_t{4};
+    }
+    const int64_t parsed = std::atoll(env);
+    return parsed > 0 ? parsed : int64_t{4};
+  }();
+  return max_tokens;
+}
+
+bool dsv4_musa_fused_partial_rope_verify_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE_VERIFY");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
   }();
   return enabled;
 }
@@ -817,41 +854,105 @@ torch::Tensor apply_interleaved_partial_rope(torch::Tensor input,
   CHECK_EQ(cos.size(0), input.size(0));
   CHECK_EQ(sin.size(0), input.size(0));
 
-  auto before = input.slice(/*dim=*/-1, /*start=*/0, /*end=*/rope_start_dim);
-  auto rope = input.slice(
-      /*dim=*/-1,
-      /*start=*/rope_start_dim,
-      /*end=*/rope_start_dim + rope_head_dim);
-  auto after =
-      input.slice(/*dim=*/-1, /*start=*/rope_start_dim + rope_head_dim);
+  auto torch_reference = [&]() {
+    auto before =
+        input.slice(/*dim=*/-1, /*start=*/0, /*end=*/rope_start_dim);
+    auto rope = input.slice(
+        /*dim=*/-1,
+        /*start=*/rope_start_dim,
+        /*end=*/rope_start_dim + rope_head_dim);
+    auto after =
+        input.slice(/*dim=*/-1, /*start=*/rope_start_dim + rope_head_dim);
 
-  auto cos_view = cos.slice(/*dim=*/-1, /*start=*/0, /*end=*/rope_head_dim);
-  auto sin_view = sin.slice(/*dim=*/-1, /*start=*/0, /*end=*/rope_head_dim);
-  if (inverse) {
-    sin_view = -sin_view;
+    auto cos_view = cos.slice(/*dim=*/-1, /*start=*/0, /*end=*/rope_head_dim);
+    auto sin_view = sin.slice(/*dim=*/-1, /*start=*/0, /*end=*/rope_head_dim);
+    if (inverse) {
+      sin_view = -sin_view;
+    }
+    if (input.dim() == 3) {
+      cos_view = cos_view.unsqueeze(1);
+      sin_view = sin_view.unsqueeze(1);
+    }
+
+    auto even = rope.slice(/*dim=*/-1,
+                           /*start=*/0,
+                           /*end=*/rope_head_dim,
+                           /*step=*/2);
+    auto odd = rope.slice(/*dim=*/-1,
+                          /*start=*/1,
+                          /*end=*/rope_head_dim,
+                          /*step=*/2);
+    auto cos_even = cos_view.slice(
+        /*dim=*/-1, /*start=*/0, /*end=*/rope_head_dim, /*step=*/2);
+    auto sin_even = sin_view.slice(
+        /*dim=*/-1, /*start=*/0, /*end=*/rope_head_dim, /*step=*/2);
+
+    auto rot_even = even * cos_even - odd * sin_even;
+    auto rot_odd = odd * cos_even + even * sin_even;
+    auto rotated = torch::stack({rot_even, rot_odd}, /*dim=*/-1).flatten(-2);
+    return torch::cat({before, rotated, after}, /*dim=*/-1).contiguous();
+  };
+
+  if (dsv4_musa_fused_partial_rope_enabled() &&
+      input.size(0) <= dsv4_musa_fused_partial_rope_max_tokens() &&
+      input.is_contiguous() &&
+      cos.is_contiguous() && sin.is_contiguous() &&
+      input.device() == cos.device() && input.device() == sin.device() &&
+      input.scalar_type() == cos.scalar_type() &&
+      input.scalar_type() == sin.scalar_type()) {
+    torch::Tensor fused_output;
+    bool fused = false;
+#if defined(XLLM_TORCH_MUSA)
+    fused = kernel::musa::deepseek_v4_partial_rope(input,
+                                                   cos,
+                                                   sin,
+                                                   rope_start_dim,
+                                                   rope_head_dim,
+                                                   inverse,
+                                                   fused_output);
+#else
+    fused = kernel::cuda::deepseek_v4_partial_rope(input,
+                                                   cos,
+                                                   sin,
+                                                   rope_start_dim,
+                                                   rope_head_dim,
+                                                   inverse,
+                                                   fused_output);
+#endif
+    if (fused) {
+      if (dsv4_musa_fused_partial_rope_verify_enabled()) {
+        static std::atomic<int> verified_calls{0};
+        const int call = verified_calls.fetch_add(1);
+        if (call < 8) {
+          auto reference = torch_reference();
+          auto diff = (fused_output.to(torch::kFloat32) -
+                       reference.to(torch::kFloat32))
+                          .abs();
+          const float max_abs = diff.max().item<float>();
+          // The reference path performs several elementwise operations in
+          // BF16, while the fused kernel accumulates each pair in FP32 and
+          // rounds once on store. A one-ULP BF16 difference can therefore be
+          // 0.125 for long-context activations; use a dtype-aware tolerance
+          // here and keep the end-to-end fused/fallback smoke as the final
+          // behavioral check.
+          const bool is_bf16 =
+              input.scalar_type() == torch::kBFloat16;
+          const double atol = is_bf16 ? 2.5e-1 : 2.0e-2;
+          const double rtol = is_bf16 ? 4.0e-2 : 2.0e-2;
+          const bool close =
+              torch::allclose(fused_output, reference, rtol, atol);
+          LOG(INFO) << "[DSV4_MUSA_ROPE_VERIFY] call=" << call
+                    << " shape=" << input.sizes()
+                    << " start=" << rope_start_dim
+                    << " dim=" << rope_head_dim << " max_abs=" << max_abs
+                    << " close=" << close;
+          CHECK(close) << "Fused DeepSeek-V4 partial RoPE mismatch.";
+        }
+      }
+      return fused_output;
+    }
   }
-  if (input.dim() == 3) {
-    cos_view = cos_view.unsqueeze(1);
-    sin_view = sin_view.unsqueeze(1);
-  }
-
-  auto even = rope.slice(/*dim=*/-1,
-                         /*start=*/0,
-                         /*end=*/rope_head_dim,
-                         /*step=*/2);
-  auto odd = rope.slice(/*dim=*/-1,
-                        /*start=*/1,
-                        /*end=*/rope_head_dim,
-                        /*step=*/2);
-  auto cos_even = cos_view.slice(
-      /*dim=*/-1, /*start=*/0, /*end=*/rope_head_dim, /*step=*/2);
-  auto sin_even = sin_view.slice(
-      /*dim=*/-1, /*start=*/0, /*end=*/rope_head_dim, /*step=*/2);
-
-  auto rot_even = even * cos_even - odd * sin_even;
-  auto rot_odd = odd * cos_even + even * sin_even;
-  auto rotated = torch::stack({rot_even, rot_odd}, /*dim=*/-1).flatten(-2);
-  return torch::cat({before, rotated, after}, /*dim=*/-1).contiguous();
+  return torch_reference();
 }
 
 torch::Tensor contiguous_if_needed(const torch::Tensor& tensor) {
