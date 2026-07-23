@@ -126,6 +126,12 @@ struct DSAMetadata {
   torch::Tensor max_seqlen_kv;
   torch::Tensor max_seqlen_q;
 
+  // Canonical host lengths retained for host-side routing. The device tensors
+  // above are consumed by kernels; converting them back to CPU in every layer
+  // serializes MUSA decode.
+  std::vector<int64_t> kv_seq_lens_host;
+  std::vector<int64_t> q_seq_lens_host;
+
   // Compressed positions
   // input_positions: (total_tokens,) — token position IDs
   torch::Tensor input_positions;

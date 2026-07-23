@@ -49,6 +49,10 @@ bool has_w_style_shared_expert_weights(const StateDict& state_dict) {
   return false;
 }
 
+torch::Tensor contiguous_if_needed(const torch::Tensor& tensor) {
+  return tensor.is_contiguous() ? tensor : tensor.contiguous();
+}
+
 bool dsv4_musa_trace_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_TRACE");
@@ -746,15 +750,15 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
           flashinfer_fp4_preformatted_ &&
           dsv4_musa_grouped_fp4_gemm_external_backend_enabled();
       kernel::MoeFp4GroupedGemmParams grouped_params;
-      grouped_params.input = input_2d.contiguous();
+      grouped_params.input = contiguous_if_needed(input_2d);
       grouped_params.topk_weights =
           weights_2d.scalar_type() == torch::kFloat32
-              ? weights_2d.contiguous()
-              : weights_2d.to(torch::kFloat32).contiguous();
+              ? contiguous_if_needed(weights_2d)
+              : contiguous_if_needed(weights_2d.to(torch::kFloat32));
       grouped_params.global_expert_ids =
           ids_2d.scalar_type() == torch::kInt32
-              ? ids_2d.contiguous()
-              : ids_2d.to(torch::kInt32).contiguous();
+              ? contiguous_if_needed(ids_2d)
+              : contiguous_if_needed(ids_2d.to(torch::kInt32));
       // The grouped kernel localizes global ids in one pass. This replaces the
       // ge/lt/logical_and/where chain formerly launched for every decode layer.
       grouped_params.local_expert_ids = torch::Tensor();

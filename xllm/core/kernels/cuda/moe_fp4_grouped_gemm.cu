@@ -1160,7 +1160,7 @@ __global__ void XLLM_KERNEL_ATTR(BLOCK_N * BLOCK_K)
   const int64_t output_n = static_cast<int64_t>(blockIdx.x) * BLOCK_N +
                            thread_n;
   const bool valid = expert >= 0 && expert < num_experts &&
-                     output_n < 2 * local_intermediate_size &&
+                     output_n < local_intermediate_size &&
                      token < num_tokens;
   float gate = 0.0f;
   float up = 0.0f;
@@ -1174,7 +1174,7 @@ __global__ void XLLM_KERNEL_ATTR(BLOCK_N * BLOCK_K)
         w13_scale_cols;
     const int8_t* expert_w13 = w13_packed + expert_offset;
     const float* expert_scale = w13_scale + scale_offset;
-    const int64_t intermediate = output_n % local_intermediate_size;
+    const int64_t intermediate = output_n;
     const int64_t gate_row = intermediate;
     const int64_t up_row = local_intermediate_size + intermediate;
     for (int64_t packed_col = thread_k * 8;
@@ -1224,7 +1224,7 @@ __global__ void XLLM_KERNEL_ATTR(BLOCK_N * BLOCK_K)
       up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
     }
     activated[assignment * local_intermediate_size +
-              (output_n % local_intermediate_size)] =
+              output_n] =
         (gate / (1.0f + expf(-gate))) * up;
   }
 }
@@ -1325,7 +1325,7 @@ bool launch_fp4_sglang_style_gemv_config(
   }
   const auto stream = current_grouped_fp4_stream();
   const dim3 w13_grid(
-      static_cast<unsigned int>((2 * intermediate + BLOCK_N - 1) / BLOCK_N),
+      static_cast<unsigned int>((intermediate + BLOCK_N - 1) / BLOCK_N),
       static_cast<unsigned int>(topk),
       static_cast<unsigned int>(tokens));
   moe_fp4_sglang_w13_gemv_kernel<scalar_t, BLOCK_N, BLOCK_K>

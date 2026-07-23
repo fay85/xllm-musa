@@ -35,6 +35,7 @@ limitations under the License.
 #include <vector>
 
 #include "framework/parallel_state/parallel_state.h"
+#include "kernels/cuda/deepseek_v4_fp8_roundtrip.h"
 #include "kernels/ops_api.h"
 
 namespace xllm {
@@ -179,6 +180,19 @@ bool dsv4_musa_fused_compress_pool_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_fp8_roundtrip_fused_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_FP8_ROUNDTRIP_FUSED");
+    if (env == nullptr || std::string(env).empty()) {
+      return true;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
 bool dsv4_musa_compress_pool_sync_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_COMPRESS_POOL_SYNC");
@@ -241,6 +255,19 @@ bool dsv4_musa_persistent_indexer_state_enabled() {
 bool dsv4_musa_indexer_query_int8_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_INDEXER_QUERY_INT8");
+    if (env == nullptr || std::string(env).empty()) {
+      return true;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_indexer_int8_roundtrip_fused_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_INDEXER_INT8_ROUNDTRIP_FUSED");
     if (env == nullptr || std::string(env).empty()) {
       return true;
     }
@@ -827,6 +854,37 @@ torch::Tensor apply_interleaved_partial_rope(torch::Tensor input,
   return torch::cat({before, rotated, after}, /*dim=*/-1).contiguous();
 }
 
+torch::Tensor contiguous_if_needed(const torch::Tensor& tensor) {
+  if (!tensor.defined() || tensor.is_contiguous()) {
+    return tensor;
+  }
+  return tensor.contiguous();
+}
+
+torch::Tensor to_float32_contiguous_if_needed(const torch::Tensor& tensor) {
+  if (!tensor.defined()) {
+    return tensor;
+  }
+  if (tensor.scalar_type() == torch::kFloat32) {
+    return contiguous_if_needed(tensor);
+  }
+  return contiguous_if_needed(tensor.to(torch::kFloat32));
+}
+
+torch::Tensor device_float32_contiguous_if_needed(
+    const torch::Tensor& tensor,
+    const at::Device& device) {
+  if (!tensor.defined()) {
+    return tensor;
+  }
+  if (tensor.device() == device && tensor.scalar_type() == torch::kFloat32 &&
+      tensor.is_contiguous()) {
+    return tensor;
+  }
+  auto value = tensor.device() == device ? tensor : tensor.to(device);
+  return to_float32_contiguous_if_needed(value);
+}
+
 torch::Tensor rms_norm_last_dim(const torch::Tensor& input,
                                 const torch::Tensor& weight,
                                 double eps) {
@@ -860,14 +918,25 @@ torch::Tensor apply_indexer_hadamard(const torch::Tensor& input,
   }
   CHECK(hadamard.defined());
   CHECK_EQ(input.size(-1), hadamard.size(0));
-  auto output = torch::matmul(input.to(torch::kFloat32),
-                              hadamard.to(torch::kFloat32).transpose(0, 1));
-  return output.to(input.dtype()).contiguous();
+  auto output = torch::matmul(
+      to_float32_contiguous_if_needed(input), hadamard.transpose(0, 1));
+  auto converted = output.to(input.dtype());
+  return contiguous_if_needed(converted);
 }
 
 torch::Tensor dynamic_int8_roundtrip_last_dim(const torch::Tensor& input) {
   if (!input.defined() || input.numel() == 0) {
     return input;
+  }
+  torch::Tensor fused_output;
+  if (dsv4_musa_indexer_int8_roundtrip_fused_enabled() &&
+#if defined(XLLM_TORCH_MUSA)
+      kernel::musa::deepseek_v4_int8_quantize_dequantize(input, fused_output)
+#else
+      kernel::cuda::deepseek_v4_int8_quantize_dequantize(input, fused_output)
+#endif
+  ) {
+    return fused_output;
   }
   auto fp32 = input.to(torch::kFloat32);
   auto max_abs = fp32.abs().amax(/*dim=*/-1, /*keepdim=*/true);
@@ -877,9 +946,8 @@ torch::Tensor dynamic_int8_roundtrip_last_dim(const torch::Tensor& input) {
   auto quantized = torch::round(fp32 / scale)
                        .clamp(-128.0, 127.0)
                        .to(torch::kInt8);
-  return (quantized.to(torch::kFloat32) * scale)
-      .to(input.dtype())
-      .contiguous();
+  auto output = (quantized.to(torch::kFloat32) * scale).to(input.dtype());
+  return contiguous_if_needed(output);
 }
 
 void fp8_act_quant_roundtrip_inplace(torch::Tensor& tensor,
@@ -891,6 +959,16 @@ void fp8_act_quant_roundtrip_inplace(torch::Tensor& tensor,
   CHECK_EQ(quant_dim % block_size, 0)
       << "DeepSeek-V4 MUSA KV act_quant requires quant_dim divisible by "
       << block_size << ", got " << quant_dim;
+
+  if (dsv4_musa_fp8_roundtrip_fused_enabled() &&
+#if defined(XLLM_TORCH_MUSA)
+      kernel::musa::deepseek_v4_fp8_quantize_dequantize(
+#else
+      kernel::cuda::deepseek_v4_fp8_quantize_dequantize(
+#endif
+          tensor, quant_dim, block_size)) {
+    return;
+  }
 
   auto target = tensor.slice(/*dim=*/-1, /*start=*/0, /*end=*/quant_dim);
   auto fp32 = target.to(torch::kFloat32)
@@ -1416,6 +1494,15 @@ std::vector<std::pair<int64_t, int64_t>> DSAttentionImpl::build_query_ranges(
     const DSAMetadata& attn_metadata,
     int64_t total_tokens) const {
   std::vector<std::pair<int64_t, int64_t>> ranges;
+  if (!attn_metadata.q_seq_lens_host.empty()) {
+    ranges.reserve(attn_metadata.q_seq_lens_host.size());
+    int64_t start = 0;
+    for (int64_t len : attn_metadata.q_seq_lens_host) {
+      ranges.emplace_back(start, std::min<int64_t>(start + len, total_tokens));
+      start += len;
+    }
+    return ranges;
+  }
   auto cu = tensor_to_i64_vector(attn_metadata.actual_seq_lengths_query);
   if (cu.size() > 1 && cu.front() == 0) {
     ranges.reserve(cu.size() - 1);
@@ -1446,8 +1533,10 @@ std::vector<int64_t> DSAttentionImpl::build_kv_lens(
     const DSAMetadata& attn_metadata,
     size_t num_sequences,
     const std::vector<std::pair<int64_t, int64_t>>& query_ranges) const {
-  std::vector<int64_t> kv_lens =
-      tensor_to_i64_vector(attn_metadata.actual_seq_lengths_kv);
+  std::vector<int64_t> kv_lens = attn_metadata.kv_seq_lens_host;
+  if (kv_lens.empty()) {
+    kv_lens = tensor_to_i64_vector(attn_metadata.actual_seq_lengths_kv);
+  }
   if (kv_lens.empty()) {
     kv_lens = tensor_to_i64_vector(attn_metadata.seq_lens);
   }
@@ -1633,7 +1722,7 @@ torch::Tensor DSAttentionImpl::paged_dense_attention(
       use_paged_compressed ? compressed_kv_len : int64_t{0};
   params.attn_sink =
       attn_sink_.defined()
-          ? attn_sink_.to(q.device()).to(torch::kFloat32).contiguous()
+          ? device_float32_contiguous_if_needed(attn_sink_, q.device())
           : torch::Tensor();
   params.softmax_scale = softmax_scale_;
   return ::xllm::kernel::deepseek_v4_paged_attention_decode(params);
@@ -1683,7 +1772,7 @@ torch::Tensor DSAttentionImpl::mate_sparse_attention(
   params.extra_topk_length = extra_len;
   params.attn_sink =
       attn_sink_.defined()
-          ? attn_sink_.to(q.device()).to(torch::kFloat32).contiguous()
+          ? device_float32_contiguous_if_needed(attn_sink_, q.device())
           : torch::Tensor();
   params.softmax_scale = softmax_scale_;
   auto output =
@@ -1752,7 +1841,7 @@ torch::Tensor DSAttentionImpl::dense_attention(
     params.compressed_indices = compressed_indices.to(torch::kInt32).contiguous();
     params.attn_sink =
         attn_sink_.defined()
-            ? attn_sink_.to(q.device()).to(torch::kFloat32).contiguous()
+            ? device_float32_contiguous_if_needed(attn_sink_, q.device())
             : torch::Tensor();
     params.softmax_scale = softmax_scale_;
     // Mate's prefill workspace is reused by consecutive sequences. Return
@@ -1776,7 +1865,7 @@ torch::Tensor DSAttentionImpl::dense_attention(
     params.compressed_kv = compressed_kv.contiguous();
     params.attn_sink =
         attn_sink_.defined()
-            ? attn_sink_.to(q.device()).to(torch::kFloat32).contiguous()
+            ? device_float32_contiguous_if_needed(attn_sink_, q.device())
             : torch::Tensor();
     params.softmax_scale = softmax_scale_;
     params.output = torch::empty_like(q);
@@ -1845,7 +1934,7 @@ torch::Tensor DSAttentionImpl::dense_attention(
         has_compressed ? cmp_2d.to(q.dtype()).contiguous() : torch::Tensor();
     params.attn_sink =
         attn_sink_.defined()
-            ? attn_sink_.to(q.device()).to(torch::kFloat32).contiguous()
+            ? device_float32_contiguous_if_needed(attn_sink_, q.device())
             : torch::Tensor();
     params.softmax_scale = softmax_scale_;
     return ::xllm::kernel::deepseek_v4_dense_attention_decode(params);
@@ -1945,8 +2034,8 @@ torch::Tensor DSAttentionImpl::dense_attention(
     denom = denom + exp_cmp_scores.sum(/*dim=*/-1, /*keepdim=*/true);
   }
   if (attn_sink_.defined()) {
-    auto sink = attn_sink_.to(ori_scores.device())
-                    .to(torch::kFloat32)
+    auto sink = device_float32_contiguous_if_needed(attn_sink_,
+                                                    ori_scores.device())
                     .view({n_local_heads_, 1, 1});
     denom = denom + torch::exp(sink - max_scores);
   }
@@ -1998,16 +2087,14 @@ torch::Tensor DSAttentionImpl::compress_prefill_sequence(
   const int64_t seq_len = hidden_states.size(0);
   const int64_t cutoff = seq_len - (seq_len % compress_ratio_);
 
-  auto kv_full =
-      compressor_wkv_->forward(hidden_states).to(torch::kFloat32).contiguous();
+  auto kv_full = to_float32_contiguous_if_needed(
+      compressor_wkv_->forward(hidden_states));
   maybe_sync_attention_stage(layer_id_, "compress_prefill_wkv", kv_full);
-  auto score_full = compressor_wgate_->forward(hidden_states)
-                        .to(torch::kFloat32)
-                        .contiguous();
+  auto score_full = to_float32_contiguous_if_needed(
+      compressor_wgate_->forward(hidden_states));
   maybe_sync_attention_stage(layer_id_, "compress_prefill_wgate", score_full);
-  auto ape = compressor_ape_.to(score_full.device())
-                 .to(torch::kFloat32)
-                 .contiguous();
+  auto ape = device_float32_contiguous_if_needed(compressor_ape_,
+                                                 score_full.device());
 
   const int64_t state_rows = compressor_coff_ * compress_ratio_;
   const int64_t state_dim = compressor_coff_ * head_dim_;
@@ -2173,13 +2260,14 @@ torch::Tensor DSAttentionImpl::compress_decode_step(
 
   auto& kv_state = compressor_kv_state_[sequence_index];
   auto& score_state = compressor_score_state_[sequence_index];
-  auto kv_step =
-      compressor_wkv_->forward(hidden_step).to(torch::kFloat32).contiguous();
+  auto kv_step = to_float32_contiguous_if_needed(
+      compressor_wkv_->forward(hidden_step));
   maybe_sync_attention_stage(layer_id_, "compress_decode_wkv", kv_step);
-  auto score_step =
-      compressor_wgate_->forward(hidden_step).to(torch::kFloat32).contiguous();
+  auto score_step = to_float32_contiguous_if_needed(
+      compressor_wgate_->forward(hidden_step));
   maybe_sync_attention_stage(layer_id_, "compress_decode_wgate", score_step);
-  auto ape = compressor_ape_.to(score_step.device()).to(torch::kFloat32);
+  auto ape = device_float32_contiguous_if_needed(compressor_ape_,
+                                                 score_step.device());
   const int64_t ratio_pos = start_pos % compress_ratio_;
   score_step = score_step + ape.index({ratio_pos}).unsqueeze(0);
   const bool should_compress = (start_pos + 1) % compress_ratio_ == 0;
@@ -2269,15 +2357,12 @@ torch::Tensor DSAttentionImpl::compress_indexer_prefill_sequence(
 
   const int64_t seq_len = hidden_states.size(0);
   const int64_t cutoff = seq_len - (seq_len % kCompressRatio);
-  auto kv_full = indexer_compressor_wkv_->forward(hidden_states)
-                     .to(torch::kFloat32)
-                     .contiguous();
-  auto score_full = indexer_compressor_wgate_->forward(hidden_states)
-                        .to(torch::kFloat32)
-                        .contiguous();
-  auto ape = indexer_compressor_ape_.to(score_full.device())
-                 .to(torch::kFloat32)
-                 .contiguous();
+  auto kv_full = to_float32_contiguous_if_needed(
+      indexer_compressor_wkv_->forward(hidden_states));
+  auto score_full = to_float32_contiguous_if_needed(
+      indexer_compressor_wgate_->forward(hidden_states));
+  auto ape = device_float32_contiguous_if_needed(indexer_compressor_ape_,
+                                                 score_full.device());
 
   const int64_t state_rows = kCompressorCoff * kCompressRatio;
   const int64_t state_dim = kCompressorCoff * index_head_dim_;
@@ -2426,8 +2511,8 @@ torch::Tensor DSAttentionImpl::compress_indexer_decode_step(
   auto score_step = indexer_compressor_wgate_->forward(hidden_step)
                         .to(torch::kFloat32)
                         .contiguous();
-  auto ape = indexer_compressor_ape_.to(score_step.device())
-                 .to(torch::kFloat32);
+  auto ape = device_float32_contiguous_if_needed(indexer_compressor_ape_,
+                                                 score_step.device());
   const int64_t ratio_pos = start_pos % kCompressRatio;
   score_step = score_step + ape.index({ratio_pos}).unsqueeze(0);
   kv_state.index_put_({kCompressRatio + ratio_pos}, kv_step.squeeze(0));

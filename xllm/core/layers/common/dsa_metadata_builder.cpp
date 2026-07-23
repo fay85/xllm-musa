@@ -639,6 +639,9 @@ void DSAMetadataBuilder::build_seq_lengths(const ModelInputParams& params,
       << "build_seq_lengths requires q_lens.size == batch_size, got "
       << q_lens_vec.size() << " vs " << batch_size;
 
+  dsa_metadata.kv_seq_lens_host.assign(ctx_lens.begin(), ctx_lens.end());
+  dsa_metadata.q_seq_lens_host.assign(q_lens_vec.begin(), q_lens_vec.end());
+
   torch::Tensor kv_lens = torch::tensor(ctx_lens, int_options);
   dsa_metadata.seq_lens = kv_lens;
   dsa_metadata.actual_seq_lengths_kv = kv_lens;

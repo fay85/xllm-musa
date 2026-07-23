@@ -36,6 +36,10 @@ torch::Tensor renormalize_topk_weights(const torch::Tensor& topk_weights) {
   return topk_weights / denom;
 }
 
+torch::Tensor contiguous_if_needed(const torch::Tensor& tensor) {
+  return tensor.is_contiguous() ? tensor : tensor.contiguous();
+}
+
 bool dsv4_musa_fused_topk_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_TOPK");
@@ -197,10 +201,11 @@ DeepseekV4GateImpl::select_experts_fused_hash(
   }
 
   kernel::MoeGatingTopKHashParams params;
-  params.x = logits_2d.contiguous();
+  params.x = contiguous_if_needed(logits_2d);
   params.k = topk_;
   params.bias = c10::nullopt;
-  params.input_ids = input_ids.value().reshape({-1}).contiguous();
+  params.input_ids =
+      contiguous_if_needed(input_ids.value().reshape({-1}));
   params.tid2eid = tid2eid_;
   params.k_group = 1;
   params.group_count = 1;
@@ -243,7 +248,7 @@ DeepseekV4GateImpl::select_experts_fused_topk(
   CHECK(bias_.defined())
       << "DeepseekV4Gate fused topk requires correction bias for non-hash layer";
   kernel::MoeFusedTopkParams params;
-  params.input = router_logits.contiguous();
+  params.input = contiguous_if_needed(router_logits);
   params.topk = topk_;
   params.num_expert_group = 1;
   params.topk_group = 1;
@@ -252,7 +257,9 @@ DeepseekV4GateImpl::select_experts_fused_topk(
   params.scoring_func = norm_type == 1 ? "sigmoid" : "sqrtsoftplus";
   params.route_scale = route_scale_;
   params.e_score_correction_bias =
-      bias_.to(torch::kFloat32).contiguous();
+      bias_.scalar_type() == torch::kFloat32
+          ? contiguous_if_needed(bias_)
+          : contiguous_if_needed(bias_.to(torch::kFloat32));
 
   return kernel::moe_active_topk(params);
 }

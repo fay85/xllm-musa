@@ -6,8 +6,9 @@
 
 ## 1. 当前基线
 
-- 当前代码提交：`ff2c3f44 Restore last verified DeepSeek V4 accuracy path`。
-- tracked 工作区在本轮开始时为 clean；历史日志和 core dump 均为 untracked，不纳入提交。
+- 当前代码基线提交：`c4b5ff27 Stabilize four-card MUSA custom allreduce`。
+- 当前工作区包含本轮待验收的算子改动；历史日志、trace 和 core dump 均为
+  untracked，不纳入提交。
 - 当前基线使用 MUSA + MCCL，四卡 `EP=4`，Graph 默认关闭。
 - 2026-07-22 重新编译后完成四卡 fixed accuracy smoke：
   - 短问答正确返回“首都”。
@@ -165,7 +166,82 @@ tokens）：
 
 | 项目 | 精度 | TTFT | TPOT | TGS | 提交 |
 | --- | --- | ---: | ---: | ---: | --- |
-| eager 3.5K/1.5K | 固定 smoke 通过；英文计数 case 转 BOS | 31.542 s | 218.5 ms | 4.6 tok/s | `ff2c3f44` |
+| eager 3.5K/1.5K | 固定 smoke 通过；英文计数 case 转 BOS | 31.542 s | 218.5 ms | 4.6 tok/s | `c4b5ff27` 基线 |
 | DSA `kv_len>1024` | route 命中，无 1024 fallback；固定长精度通过 | - | - | - | 无代码修改 |
 | custom allreduce | 四卡单算子及五项端到端精度通过 | 24.729 s（3815-token） | 285.5 ms（短输入 256 decode） | 3.5 tok/s | `ce69ed77` + 本轮稳定性修复 |
 | Graph | 待测 | 待测 | 待测 | 待测 | 待定 |
+
+## 7. 2026-07-23 Profile 与本轮优化
+
+### 7.1 Profile 结论
+
+在四卡 `EP=4`、MCCL、custom allreduce、eager、单请求配置下，使用 xLLM
+online Torch profiler 对 3815-token 检索和 256-token decode 做了 profile。trace
+中的 CPU operator duration 是嵌套累计值，不能直接相加为端到端耗时；它用于定位
+调用数量和同步/拷贝热点。
+
+- Prefill trace：`aten::to` 累计 `21705.7 ms / 34277` 次，`matmul` 为
+  `378.8 ms / 7416` 次，`empty` 为 `315.9 ms / 30101` 次。
+- Decode trace：`aten::to` 累计 `35629.1 ms / 522076` 次，`mul` 为
+  `9479.6 ms / 231002` 次，`contiguous`/`clone` 为 `4598.0`/`4486.4 ms`，
+  `matmul`/`mm` 为 `4139.6`/`2903.1 ms`，`empty` 为 `3879.5 ms / 508215`
+  次。
+- MUSA runtime 记录了 `musaMemcpyAsync 27638.0 ms`，但实际 trace 中 D2H/H2D
+  数据传输仅约 `110.0 ms`；前者主要反映大量小拷贝 API 调用及 wrapper 开销，
+  不能按 27.6 秒理解为 PCIe 带宽耗时。
+- MCCL/custom allreduce 用户标注累计 `584.6 ms / 11008` 次；这是通信与调度
+  的重要热点，但不是当前 decode TPOT 从约 228 ms 降到 50 ms 以下的唯一原因。
+
+因此，当前最值得继续做的是：MoE T=1 的真实低-M tensor-core GEMM、压缩器和
+attention projection 的 BF16/FP8 转换与临时张量消除、以及 decode 中每层的小
+kernel/stream/event 调度合并。仅调整 allreduce 或 FP8 roundtrip 不能达到目标。
+
+### 7.2 已实现并完成验收的改动
+
+1. **DSA metadata host cache**：
+   `xllm/core/layers/common/dsa_metadata.h` 和
+   `dsa_metadata_builder.cpp` 保存 `kv_seq_lens_host/q_seq_lens_host`；
+   `deepseek_v4_attention.cpp` 的 `build_query_ranges/build_kv_lens` 优先复用
+   这些值，避免 decode 每层把长度 tensor 转 CPU 再转成 host vector。
+2. **FP8 activation quantize/dequantize roundtrip fused kernel**：新增
+   `xllm/core/kernels/cuda/deepseek_v4_fp8_roundtrip.cu/.h`，在一个 MUSA kernel
+   内完成按 64 元素分组的 max/scale、E4M3 转换和反量化，并在
+   `fp8_act_quant_roundtrip_inplace` 中保留环境开关和 Torch fallback。默认开关为
+   `XLLM_DSV4_MUSA_FP8_ROUNDTRIP_FUSED=1`。
+3. **SGLang GEMV 路径 correctness 修复**：
+   `moe_fp4_grouped_gemm.cu` 修正 W13 GEMV 的 grid 和 output row 范围，避免 gate/up
+   结果重复写入；该路径仍保持 opt-in。
+
+### 7.3 本轮 fresh A/B
+
+使用同一四卡配置、同一 fixed accuracy smoke：
+
+| 配置 | 精度 | 3815 检索 | 256-token decode |
+| --- | --- | --- | --- |
+| metadata cache + FP8 fused | 三组均通过，检索返回 `7429` | TTFT `24.178 s`，TPOT `851.6 ms/token` | TTFT `1.008 s`，TPOT `228.5 ms/token`，TGS `4.4` |
+| metadata cache + FP8 fallback | 作为前一轮 fresh control，三组通过 | TTFT `23.980 s`，TPOT `876.5 ms/token` | TTFT `1.012 s`，TPOT `231.1 ms/token`，TGS `4.3` |
+| FP4 internal，decode threads=256 | 数学和 256-token 均通过 | 未重复长检索 | TTFT `1.005 s`，TPOT `229.9 ms/token`，TGS `4.4` |
+
+FP8 fused 的收益在端到端请求上不稳定，当前不能宣称显著加速；但三组精度 smoke
+均通过。Mate8 在独立真实形状 `T=1,H=7168,I=2048,E=64,topk=4` 上对拍通过，
+`1.471 ms -> 1.415 ms`，约 `1.04x`，仍不足以替代当前默认路径。internal
+T=1 kernel 的 microbenchmark 中 256 threads 约比 128 threads 快 5%，但端到端
+256-token A/B 未体现稳定收益，因此默认仍保持 128 threads。
+
+### 7.4 当前目标差距与下一步
+
+当前实际服务指标仍为 TTFT 约 `1.0 s`（短输入）/`24 s`（3815 输入），TPOT
+约 `228--230 ms/token`，TGS 约 `4.4 token/s`，尚未达到 `TTFT<1 s`、
+`TPOT<50 ms`、`TGS>=90`。后续优先级：
+
+1. **P0 MoE T=1**：继续把 internal tiled FP4 W13/W2 换成真正的 Mate/Mutlass
+   low-M tensor-core GEMM；Mate8 目前只能作为 correctness/perf candidate，不能
+   因 4% microbenchmark 收益直接默认启用。
+2. **P0 decode attention/DSA**：继续消除 compressor、projection、indexer 周边
+   `to/mul/empty/contiguous` 和 stream/event 传递；当前 fused indexer 已覆盖
+   score/dequant/radix TopK，但仍有非融合周边开销。
+3. **P1 prefill**：把 C128 metadata/workspace 完全常驻，减少重复 AOT/median、
+   compressor 和 output projection 的临时 tensor；再验收长上下文 TTFT。
+4. **P1 FP8 Linear/Graph**：先完成 Q/K/V/O projection 的 FP8 A/B；Graph 继续
+   保持 opt-in，等动态分配、host 分支和 MCCL ordering 清理后再做完整 43 层
+   capture/replay。

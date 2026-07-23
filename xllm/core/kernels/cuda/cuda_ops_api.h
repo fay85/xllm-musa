@@ -406,6 +406,17 @@ void static_scaled_fp8_quant(torch::Tensor& out,           // [..., d]
                              torch::Tensor const& input,   // [..., d]
                              torch::Tensor const& scale);  // [1]
 
+// Fused dynamic FP8 quantize/dequantize roundtrip used by DeepSeek-V4 KV
+// activation preparation. The result is written back in the input dtype.
+bool deepseek_v4_fp8_quantize_dequantize(torch::Tensor& tensor,
+                                         int64_t quant_dim,
+                                         int64_t block_size);
+
+// Fused dynamic INT8 quantize/dequantize roundtrip used by the DeepSeek-V4
+// indexer query path. Output retains the input shape and dtype.
+bool deepseek_v4_int8_quantize_dequantize(const torch::Tensor& input,
+                                          torch::Tensor& output);
+
 // FP8 scaled quantize: quantizes input tensor to FP8 e4m3 format
 // Returns: (quantized_output, scale)
 std::tuple<torch::Tensor, torch::Tensor> fp8_scaled_quantize(
