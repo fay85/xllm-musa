@@ -3817,8 +3817,12 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
     if (active_slots.empty()) {
       return;
     }
-    auto all_slots = torch::cat(active_slots, /*dim=*/0);
-    auto all_states = torch::cat(active_states, /*dim=*/0);
+    auto all_slots = active_slots.size() == 1
+                         ? contiguous_if_needed(active_slots.front())
+                         : torch::cat(active_slots, /*dim=*/0);
+    auto all_states = active_states.size() == 1
+                          ? contiguous_if_needed(active_states.front())
+                          : torch::cat(active_states, /*dim=*/0);
     scatter_by_slot(cache, all_slots, all_states);
     maybe_sync_attention_stage(layer_id_, stage, all_states);
   };
@@ -3847,8 +3851,14 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
               << " dense_done seqs=" << query_ranges.size();
   }
 
-  torch::Tensor attn_output =
-      outputs.empty() ? torch::zeros_like(q) : torch::cat(outputs, /*dim=*/0);
+  torch::Tensor attn_output;
+  if (outputs.empty()) {
+    attn_output = torch::zeros_like(q);
+  } else if (outputs.size() == 1) {
+    attn_output = contiguous_if_needed(outputs.front());
+  } else {
+    attn_output = torch::cat(outputs, /*dim=*/0);
+  }
   maybe_sync_attention_stage(layer_id_, "outputs_cat", attn_output);
   record_prefill_profile_boundary(prefill_profile, 3, profile_device_id);
 

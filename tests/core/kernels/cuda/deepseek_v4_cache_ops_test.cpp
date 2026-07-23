@@ -168,6 +168,11 @@ torch::Tensor moe_fp4_grouped_gemm(
     const std::optional<torch::Tensor>& activation_workspace = std::nullopt,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
+torch::Tensor moe_combine_result(const torch::Tensor& gemm2,
+                                 const torch::Tensor& reduce_weight,
+                                 int64_t N,
+                                 int32_t topk);
+
 torch::Tensor deepseek_v4_hc_post(
     const torch::Tensor& x,
     const torch::Tensor& residual,
@@ -2190,6 +2195,37 @@ TEST_F(DeepseekV4CacheOpsTest, Fp4DecodePairDequantMatchesScalarTiled) {
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP");
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS");
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP");
+}
+
+TEST_F(DeepseekV4CacheOpsTest, MoeCombineMatchesTorchReference) {
+  constexpr int64_t kTokens = 3;
+  constexpr int64_t kTopk = 6;
+  constexpr int64_t kHidden = 257;
+  auto f32_opts =
+      torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+
+  torch::manual_seed(20260723);
+  auto gemm2_fp32 =
+      torch::randn({kTokens * kTopk, kHidden}, f32_opts).contiguous();
+  auto weights = torch::softmax(
+                     torch::randn({kTokens, kTopk}, f32_opts), /*dim=*/-1)
+                     .contiguous();
+  auto reference =
+      (gemm2_fp32.view({kTokens, kTopk, kHidden}) * weights.unsqueeze(-1))
+          .sum(/*dim=*/1);
+
+  for (const auto dtype : {torch::kFloat32, torch::kBFloat16}) {
+    auto gemm2 = gemm2_fp32.to(dtype).contiguous();
+    auto output =
+        backend::moe_combine_result(gemm2, weights, kTokens, kTopk);
+    c10::musa::device_synchronize();
+    auto expected = reference.to(dtype).to(torch::kFloat32).cpu();
+    auto actual = output.to(torch::kFloat32).cpu();
+    const double atol = dtype == torch::kFloat32 ? 1e-5 : 2e-2;
+    EXPECT_TRUE(torch::allclose(actual, expected, /*rtol=*/1e-3, atol))
+        << "MoE combine mismatch for dtype=" << dtype
+        << " max_abs=" << (actual - expected).abs().max().item<float>();
+  }
 }
 
 TEST_F(DeepseekV4CacheOpsTest, Fp4DecodePairDequantPerformanceAB) {

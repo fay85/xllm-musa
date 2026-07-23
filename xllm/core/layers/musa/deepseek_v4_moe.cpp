@@ -872,7 +872,10 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
 
     kernel::MoeCombineResultParams combine_params;
     combine_params.input = gemm2_full;
-    combine_params.reduce_weight = weights_2d.to(torch::kFloat32).contiguous();
+    combine_params.reduce_weight =
+        weights_2d.scalar_type() == torch::kFloat32
+            ? contiguous_if_needed(weights_2d)
+            : contiguous_if_needed(weights_2d.to(torch::kFloat32));
     combine_params.gather_ids = src_dst;
     combine_params.cusum_token_count = std::nullopt;
     combine_params.start_expert_id = 0;

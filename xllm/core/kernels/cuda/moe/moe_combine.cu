@@ -99,7 +99,14 @@ torch::Tensor moe_combine_result(
   auto dtype = gemm2.scalar_type();
 
   auto output = torch::empty({N, H}, gemm2.options());
-  auto rw = reduce_weight.to(gemm2.device(), torch::kFloat32).contiguous();
+  auto rw = reduce_weight;
+  if (rw.device() != gemm2.device() ||
+      rw.scalar_type() != torch::kFloat32) {
+    rw = rw.to(gemm2.device(), torch::kFloat32);
+  }
+  if (!rw.is_contiguous()) {
+    rw = rw.contiguous();
+  }
   int32_t block_size = static_cast<int32_t>(
       std::min<int64_t>(kCombineBlockSize, std::max<int64_t>(1, H / 8)));
 
