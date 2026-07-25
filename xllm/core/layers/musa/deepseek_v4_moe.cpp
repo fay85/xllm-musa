@@ -43,6 +43,14 @@ tvm::ffi::Tensor to_ffi_tensor(const torch::Tensor& torch_tensor);
 tvm::ffi::Function get_function(const std::string& uri,
                                 const std::string& func_name);
 void bind_musa_tvmffi_current_stream(const torch::Device& device);
+bool deepseek_v4_mega_moe_pre_dispatch(
+    const torch::Tensor& input,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& output,
+    const torch::Tensor& output_scale,
+    const torch::Tensor& output_topk_ids,
+    const torch::Tensor& output_topk_weights);
 }  // namespace xllm::kernel::musa
 
 namespace xllm {
@@ -1574,25 +1582,42 @@ torch::Tensor DeepseekV4MoEImpl::forward_mega_moe(
           ep_pg_, num_total_experts_, topk_, hidden_size_, local_intermediate_size_);
     }
     const int64_t num_tokens = input.size(0);
-    stage = "input_quantize";
-    auto [input_fp8, input_scale] = kernel::fp8_blockwise_quantize(input);
-    record_mega_moe_profile_boundary(mega_moe_profile, 1, device_id);
-    mega_moe_buffer_->input()
-        .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
-        .copy_(input_fp8);
-    mega_moe_buffer_->input_scale()
-        .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
-        .copy_(input_scale);
-    mega_moe_buffer_->topk_ids()
-        .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
-        .copy_(topk_ids.scalar_type() == torch::kInt64
-                   ? contiguous_if_needed(topk_ids)
-                   : topk_ids.to(torch::kInt64));
-    mega_moe_buffer_->topk_weights()
-        .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
-        .copy_(topk_weights.scalar_type() == torch::kFloat32
-                   ? contiguous_if_needed(topk_weights)
-                   : topk_weights.to(torch::kFloat32));
+    stage = "pre_dispatch";
+    const bool used_fused_pre_dispatch =
+        kernel::musa::deepseek_v4_mega_moe_pre_dispatch(
+            input,
+            topk_ids,
+            topk_weights,
+            mega_moe_buffer_->input(),
+            mega_moe_buffer_->input_scale(),
+            mega_moe_buffer_->topk_ids(),
+            mega_moe_buffer_->topk_weights());
+    if (!used_fused_pre_dispatch) {
+      stage = "input_quantize";
+      auto [input_fp8, input_scale] = kernel::fp8_blockwise_quantize(input);
+      record_mega_moe_profile_boundary(mega_moe_profile, 1, device_id);
+      mega_moe_buffer_->input()
+          .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
+          .copy_(input_fp8);
+      mega_moe_buffer_->input_scale()
+          .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
+          .copy_(input_scale);
+      mega_moe_buffer_->topk_ids()
+          .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
+          .copy_(topk_ids.scalar_type() == torch::kInt64
+                     ? contiguous_if_needed(topk_ids)
+                     : topk_ids.to(torch::kInt64));
+      mega_moe_buffer_->topk_weights()
+          .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
+          .copy_(topk_weights.scalar_type() == torch::kFloat32
+                     ? contiguous_if_needed(topk_weights)
+                     : topk_weights.to(torch::kFloat32));
+    } else {
+      record_mega_moe_profile_boundary(mega_moe_profile, 1, device_id);
+      LOG_FIRST_N(INFO, 1)
+          << "[DSV4_MUSA_MEGA_MOE] fused pre-dispatch active tokens="
+          << num_tokens;
+    }
     record_mega_moe_profile_boundary(mega_moe_profile, 2, device_id);
 
     auto output = torch::empty({num_tokens, hidden_size_}, input.options());
