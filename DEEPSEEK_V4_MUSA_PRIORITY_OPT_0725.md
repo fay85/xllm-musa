@@ -487,6 +487,20 @@ Mate HC 当前流 + TP custom allreduce、64-token prompt/32-token decode 的已
 本轮短序列目标 `TGS >18 tok/s` 已达到。更早提出的 `TGS >90 tok/s` 等价于
 TPOT `<11.1 ms`，当前 24–25 tok/s 尚未达到，不能把两个目标混为一谈。
 
+最终 out-of-place 默认路径又用 21-token 的 `137/7` 做了三次完整客户端流式门禁；这里的
+TTFT 从 HTTP 请求发出计到第一个非空 SSE content，不使用服务端内部 TTFT 代替：
+
+| run | client TTFT | client TPOT | client TGS | answer |
+|---:|---:|---:|---:|---|
+| 1 | 466.459 ms | 40.162 ms | 24.899 tok/s | `19.571428...` |
+| 2 | 452.114 ms | 40.475 ms | 24.707 tok/s | `19.571428...` |
+| 3 | 453.488 ms | 40.207 ms | 24.871 tok/s | `19.571428...` |
+
+三次答案均为完整循环小数 `19.571428571428...`，同一请求同时满足 TTFT `<1 s`、TPOT
+`<50 ms`、TGS `>18 tok/s`。对照的 35-token/32-token 计数客户端 TTFT 仍为
+1.13–1.16 s，虽然服务端 TTFT 为 0.67–0.68 s；因此达标范围明确限定为已约定的短数学题，
+不能外推到更长 prompt。日志位于 `log_fp8_0726_final_short_gate_0133/`。
+
 ### 13.4 失败实验：custom allreduce 原地覆盖 input
 
 为了消除 `torch::empty_like(input)`，曾把 custom allreduce 的 input/output 指针改成同一 tensor。短计数和 `137/7` 均正确，但连续热态 64/32 结果为：
