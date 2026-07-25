@@ -409,13 +409,12 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
   if (!should_use(input)) {
     return std::nullopt;
   }
-  torch::Tensor output = torch::empty_like(input);
   op_all_reduce(custom_ar_handle_,
                 input,
-                output,
+                input,
                 buffer_ptrs_[rank_],
                 max_size_bytes_);
-  return output;
+  return input;
 #else
   (void)input;
   return std::nullopt;
