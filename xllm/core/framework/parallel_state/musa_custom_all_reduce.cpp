@@ -10,7 +10,9 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <algorithm>
 #include <stdexcept>
 #include <unordered_set>
 #endif
@@ -19,6 +21,9 @@ namespace xllm {
 
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
 namespace {
+
+std::mutex g_custom_allreduce_instances_mutex;
+std::unordered_set<MusaCustomAllReduce*> g_custom_allreduce_instances;
 
 bool env_truthy(const char* name) {
   const char* value = std::getenv(name);
@@ -173,6 +178,28 @@ void op_free_shared_buffer(int64_t ptr) {
   op.call(ptr);
 }
 
+std::tuple<std::vector<int64_t>, std::vector<int64_t>>
+op_get_graph_buffer_ipc_meta(int64_t custom_ar_handle) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::get_graph_buffer_ipc_meta", "")
+          .typed<std::tuple<std::vector<int64_t>, std::vector<int64_t>>(int64_t)>();
+  return op.call(custom_ar_handle);
+}
+
+void op_register_graph_buffers(
+    int64_t custom_ar_handle,
+    const std::vector<std::vector<int64_t>>& handles,
+    const std::vector<std::vector<int64_t>>& offsets) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::register_graph_buffers", "")
+          .typed<void(int64_t,
+                     const std::vector<std::vector<int64_t>>&,
+                     const std::vector<std::vector<int64_t>>&) >();
+  op.call(custom_ar_handle, handles, offsets);
+}
+
 bool supported_world_size(int32_t world_size) {
   return world_size == 2 || world_size == 4 || world_size == 6 ||
          world_size == 8;
@@ -247,6 +274,10 @@ MusaCustomAllReduce::MusaCustomAllReduce(
 
 MusaCustomAllReduce::~MusaCustomAllReduce() {
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  {
+    std::lock_guard<std::mutex> lock(g_custom_allreduce_instances_mutex);
+    g_custom_allreduce_instances.erase(this);
+  }
   const c10::DeviceGuard device_guard(device_);
   if (custom_ar_handle_ != 0) {
     op_dispose(custom_ar_handle_);
@@ -282,6 +313,10 @@ void MusaCustomAllReduce::init(const std::string& so_path) {
       op_init_custom_ar(meta_ptrs_, rank_data_, rank_, fully_connected_);
   op_register_buffer(custom_ar_handle_, buffer_ptrs_);
   enabled_ = true;
+  {
+    std::lock_guard<std::mutex> lock(g_custom_allreduce_instances_mutex);
+    g_custom_allreduce_instances.insert(this);
+  }
 
   LOG(INFO) << "Custom all-reduce enabled for group " << group_name_
             << ", rank=" << rank_ << ", world_size=" << world_size_
@@ -384,6 +419,159 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
 #else
   (void)input;
   return std::nullopt;
+#endif
+}
+
+std::vector<uint8_t> MusaCustomAllReduce::serialize_graph_metadata(
+    const std::vector<int64_t>& handles,
+    const std::vector<int64_t>& offsets) const {
+  const uint64_t handle_count = handles.size();
+  const uint64_t offset_count = offsets.size();
+  const uint64_t header_bytes = 2 * sizeof(uint64_t);
+  CHECK_LE(handle_count,
+           std::numeric_limits<uint64_t>::max() - offset_count);
+  const uint64_t payload_count = handle_count + offset_count;
+  CHECK_LE(payload_count,
+           (std::numeric_limits<size_t>::max() - header_bytes) /
+               sizeof(int64_t));
+  std::vector<uint8_t> bytes(
+      static_cast<size_t>(header_bytes + payload_count * sizeof(int64_t)));
+  std::memcpy(bytes.data(), &handle_count, sizeof(handle_count));
+  std::memcpy(bytes.data() + sizeof(handle_count),
+              &offset_count,
+              sizeof(offset_count));
+  size_t cursor = static_cast<size_t>(header_bytes);
+  if (!handles.empty()) {
+    std::memcpy(bytes.data() + cursor,
+                handles.data(),
+                handles.size() * sizeof(int64_t));
+    cursor += handles.size() * sizeof(int64_t);
+  }
+  if (!offsets.empty()) {
+    std::memcpy(bytes.data() + cursor,
+                offsets.data(),
+                offsets.size() * sizeof(int64_t));
+  }
+  return bytes;
+}
+
+std::tuple<std::vector<int64_t>, std::vector<int64_t>>
+MusaCustomAllReduce::deserialize_graph_metadata(
+    const std::vector<uint8_t>& bytes) const {
+  CHECK_GE(bytes.size(), 2 * sizeof(uint64_t));
+  uint64_t handle_count = 0;
+  uint64_t offset_count = 0;
+  std::memcpy(&handle_count, bytes.data(), sizeof(handle_count));
+  std::memcpy(&offset_count,
+              bytes.data() + sizeof(handle_count),
+              sizeof(offset_count));
+  CHECK_LE(handle_count,
+           std::numeric_limits<uint64_t>::max() - offset_count);
+  const uint64_t payload_count = handle_count + offset_count;
+  const uint64_t expected_size =
+      2 * sizeof(uint64_t) + payload_count * sizeof(int64_t);
+  CHECK_EQ(bytes.size(), expected_size);
+  CHECK_LE(handle_count,
+           static_cast<uint64_t>(std::numeric_limits<size_t>::max()));
+  CHECK_LE(offset_count,
+           static_cast<uint64_t>(std::numeric_limits<size_t>::max()));
+
+  std::vector<int64_t> handles(static_cast<size_t>(handle_count));
+  std::vector<int64_t> offsets(static_cast<size_t>(offset_count));
+  size_t cursor = 2 * sizeof(uint64_t);
+  if (!handles.empty()) {
+    std::memcpy(handles.data(), bytes.data() + cursor,
+                handles.size() * sizeof(int64_t));
+    cursor += handles.size() * sizeof(int64_t);
+  }
+  if (!offsets.empty()) {
+    std::memcpy(offsets.data(), bytes.data() + cursor,
+                offsets.size() * sizeof(int64_t));
+  }
+  return std::make_tuple(std::move(handles), std::move(offsets));
+}
+
+void MusaCustomAllReduce::finalize_graph_buffers() {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  if (!enabled_ || custom_ar_handle_ == 0 || store_ == nullptr) {
+    return;
+  }
+
+  const c10::DeviceGuard device_guard(device_);
+  auto [local_handles, local_offsets] =
+      op_get_graph_buffer_ipc_meta(custom_ar_handle_);
+  const std::string key_prefix =
+      "xllm_custom_ar/" + group_name_ + "/graph/" +
+      std::to_string(graph_capture_generation_) + "/";
+  const std::string local_key = key_prefix + std::to_string(rank_);
+  store_->set(local_key, serialize_graph_metadata(local_handles, local_offsets));
+
+  std::vector<std::string> keys;
+  keys.reserve(world_size_);
+  for (int32_t i = 0; i < world_size_; ++i) {
+    keys.push_back(key_prefix + std::to_string(i));
+  }
+  store_->wait(keys);
+
+  std::vector<std::vector<int64_t>> all_handles(world_size_);
+  std::vector<std::vector<int64_t>> all_offsets(world_size_);
+  for (int32_t i = 0; i < world_size_; ++i) {
+    auto [handles, offsets] = deserialize_graph_metadata(store_->get(keys[i]));
+    all_handles[i] = std::move(handles);
+    all_offsets[i] = std::move(offsets);
+  }
+
+  const size_t expected_handle_count = all_handles[rank_].size();
+  const size_t expected_offset_count = all_offsets[rank_].size();
+  for (int32_t i = 0; i < world_size_; ++i) {
+    CHECK_EQ(all_handles[i].size(), expected_handle_count)
+        << "Graph custom-allreduce handle count mismatch for rank " << i;
+    CHECK_EQ(all_offsets[i].size(), expected_offset_count)
+        << "Graph custom-allreduce offset count mismatch for rank " << i;
+  }
+  CHECK_EQ(expected_offset_count == 0, expected_handle_count == 0)
+      << "Graph custom-allreduce metadata has an invalid handle payload";
+  if (expected_offset_count != 0) {
+    CHECK_EQ(expected_handle_count % expected_offset_count, 0)
+        << "Graph custom-allreduce IPC handle payload is not divisible by the "
+           "number of captured buffers";
+  }
+
+  if (expected_offset_count != 0) {
+    op_register_graph_buffers(custom_ar_handle_, all_handles, all_offsets);
+    LOG(INFO) << "Registered " << expected_offset_count
+              << " custom-allreduce graph buffers for group " << group_name_
+              << ", generation=" << graph_capture_generation_;
+  } else {
+    VLOG(1) << "No custom-allreduce graph buffers captured for group "
+            << group_name_ << ", generation=" << graph_capture_generation_;
+  }
+  ++graph_capture_generation_;
+#else
+  // Keep the symbol available for non-MUSA builds; no custom backend exists.
+#endif
+}
+
+void finalize_musa_custom_allreduce_graphs() {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  std::vector<MusaCustomAllReduce*> instances;
+  {
+    std::lock_guard<std::mutex> lock(g_custom_allreduce_instances_mutex);
+    instances.reserve(g_custom_allreduce_instances.size());
+    for (auto* instance : g_custom_allreduce_instances) {
+      instances.push_back(instance);
+    }
+  }
+  // Every rank must enter TCPStore waits in the same communicator order when
+  // more than one custom process group is enabled.
+  std::sort(instances.begin(),
+            instances.end(),
+            [](const auto* lhs, const auto* rhs) {
+              return lhs->group_name_ < rhs->group_name_;
+            });
+  for (auto* instance : instances) {
+    instance->finalize_graph_buffers();
+  }
 #endif
 }
 

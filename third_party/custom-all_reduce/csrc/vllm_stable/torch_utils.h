@@ -1,8 +1,7 @@
 #pragma once
 
 #include <torch_musa/csrc/aten/musa/MUSAContextLight.h>
-#include <c10/cuda/CUDAGuard.h>
-// #include <c10/cuda/CUDAStream.h>
+#include <torch_musa/csrc/core/MUSAStream.h>
 #include <torch/all.h>
 
 #include <cuda_runtime.h>
@@ -100,9 +99,32 @@ inline cudaDeviceProp* get_device_prop() {
 // Utility to get the current CUDA stream for a given device using torch APIs.
 // Returns a cudaStream_t for use in kernel launches.
 inline cudaStream_t get_current_cuda_stream(int32_t device_index = -1) {
-  return at::cuda::getCurrentCUDAStream();
-  // return c10::musa::getCurrentMUSAStream(device_index).stream();
+  return c10::musa::getCurrentMUSAStream(device_index).stream();
 }
+
+class MusaRawDeviceGuard {
+ public:
+  explicit MusaRawDeviceGuard(int device_index) {
+    STD_CUDA_CHECK(cudaGetDevice(&original_device_));
+    if (device_index != original_device_) {
+      STD_CUDA_CHECK(cudaSetDevice(device_index));
+      restore_ = true;
+    }
+  }
+
+  ~MusaRawDeviceGuard() {
+    if (restore_) {
+      cudaSetDevice(original_device_);
+    }
+  }
+
+  MusaRawDeviceGuard(const MusaRawDeviceGuard&) = delete;
+  MusaRawDeviceGuard& operator=(const MusaRawDeviceGuard&) = delete;
+
+ private:
+  int original_device_ = 0;
+  bool restore_ = false;
+};
 
 // Utility to get the current cuBLAS handle using torch APIs.
 inline cublasHandle_t get_current_cuda_blas_handle() {

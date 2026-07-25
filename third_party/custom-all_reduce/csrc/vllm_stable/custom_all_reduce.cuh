@@ -559,19 +559,23 @@ class CustomAllreduce {
                                std::to_string(block_limit));
 
     RankData* ptrs;
-    cudaStreamCaptureStatus status;
-    CUDACHECK(cudaStreamIsCapturing(stream, &status));
-    if (status == cudaStreamCaptureStatusActive) {
-      ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
-      graph_unreg_buffers_.push_back(input);
+    auto it = buffers_.find(input);
+    if (it != buffers_.end()) {
+      // xLLM copies all custom-AR inputs into one IPC-registered staging
+      // buffer. Its RankData is already valid and remains valid in a graph.
+      ptrs = it->second;
     } else {
-      auto it = buffers_.find(input);
-      if (it == buffers_.end())
+      cudaStreamCaptureStatus status;
+      CUDACHECK(cudaStreamIsCapturing(stream, &status));
+      if (status == cudaStreamCaptureStatusActive) {
+        ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
+        graph_unreg_buffers_.push_back(input);
+      } else {
         throw std::runtime_error(
             "buffer address " +
             std::to_string(reinterpret_cast<uint64_t>(input)) +
             " is not registered!");
-      ptrs = it->second;
+      }
     }
 
     size /= d;

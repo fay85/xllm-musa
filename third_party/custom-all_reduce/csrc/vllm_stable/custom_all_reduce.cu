@@ -65,7 +65,7 @@ void all_reduce(fptr_t _fa, torch::Tensor& inp,
                 torch::Tensor& out, fptr_t _reg_buffer,
                 int64_t reg_buffer_sz_bytes) {
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
-  const c10::cuda::CUDAGuard device_guard(
+  const MusaRawDeviceGuard device_guard(
       inp.get_device());
   const cudaStream_t stream = get_current_cuda_stream(inp.get_device());
 
@@ -152,7 +152,7 @@ std::tuple<fptr_t, torch::Tensor> allocate_shared_buffer_and_handle(
     int64_t size) {
   int device_index;
   STD_CUDA_CHECK(cudaGetDevice(&device_index));
-  const c10::cuda::CUDAGuard device_guard(device_index);
+  const MusaRawDeviceGuard device_guard(device_index);
   void* buffer;
   const cudaStream_t stream = get_current_cuda_stream(device_index);
 

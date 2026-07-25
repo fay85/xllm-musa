@@ -35,6 +35,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--numel", type=int, nargs="+", default=[4096, 65536])
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=200)
+    parser.add_argument(
+        "--graph-iters",
+        type=int,
+        default=0,
+        help="Validate varying-value graph replay and report replay latency.",
+    )
     parser.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024)
     return parser.parse_args()
 
@@ -71,6 +77,97 @@ def _time_loop(fn, warmup: int, iters: int) -> float:
         fn()
     torch.musa.synchronize()
     return (time.perf_counter() - started) * 1_000_000.0 / iters
+
+
+def _all_gather_int64_list(
+    values: list[int], device: torch.device
+) -> list[list[int]]:
+    local = torch.tensor(values, dtype=torch.int64, device=device)
+    gathered = [torch.empty_like(local) for _ in range(dist.get_world_size())]
+    dist.all_gather(gathered, local)
+    return [tensor.cpu().tolist() for tensor in gathered]
+
+
+def _validate_graph_replay(
+    numel: int,
+    device: torch.device,
+    custom_handle: int,
+    registered_ptr: int,
+    max_bytes: int,
+    iters: int,
+    use_registered_staging: bool,
+) -> dict:
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    graph_input = torch.zeros(numel, dtype=torch.bfloat16, device=device)
+    graph_output = torch.empty_like(graph_input)
+    graph = torch.musa.MUSAGraph()
+    staging_ptr = registered_ptr if use_registered_staging else 0
+
+    dist.barrier()
+    torch.musa.synchronize()
+    with torch.musa.graph(graph):
+        torch.ops._C_custom_ar.all_reduce(
+            custom_handle,
+            graph_input,
+            graph_output,
+            staging_ptr,
+            max_bytes,
+        )
+    torch.musa.synchronize()
+
+    # A registered xLLM staging buffer should need no new graph metadata. The
+    # direct-input case deliberately exercises the generic post-capture IPC
+    # metadata exchange and registration ABI.
+    local_handles, local_offsets = (
+        torch.ops._C_custom_ar.get_graph_buffer_ipc_meta(custom_handle)
+    )
+    all_handles = _all_gather_int64_list(local_handles, device)
+    all_offsets = _all_gather_int64_list(local_offsets, device)
+    if local_offsets:
+        if len(local_handles) % len(local_offsets) != 0:
+            raise RuntimeError("invalid graph IPC handle payload")
+        torch.ops._C_custom_ar.register_graph_buffers(
+            custom_handle, all_handles, all_offsets
+        )
+
+    max_errors = []
+    for step in range(iters):
+        graph_input.fill_(float(rank + 1 + step))
+        graph.replay()
+        torch.musa.synchronize()
+        expected = world_size * (world_size + 1) / 2 + world_size * step
+        max_errors.append(
+            float((graph_output.float() - expected).abs().max().cpu())
+        )
+    if max(max_errors, default=0.0) != 0.0:
+        raise RuntimeError(
+            "custom all-reduce graph replay mismatch: "
+            f"registered_staging={use_registered_staging}, "
+            f"max_errors={max_errors}"
+        )
+
+    graph_input.zero_()
+    dist.barrier()
+    torch.musa.synchronize()
+    started = time.perf_counter()
+    for _ in range(iters):
+        graph.replay()
+    torch.musa.synchronize()
+    replay_us = (time.perf_counter() - started) * 1_000_000.0 / iters
+    local = torch.tensor([replay_us], dtype=torch.float64, device=device)
+    gathered = [torch.empty_like(local) for _ in range(world_size)]
+    dist.all_gather(gathered, local)
+    values = torch.stack(gathered).cpu()
+    return {
+        "mode": "registered_staging" if use_registered_staging else "direct_input",
+        "numel": numel,
+        "captured_buffer_count": len(local_offsets),
+        "varying_replays": iters,
+        "max_error": max(max_errors, default=0.0),
+        "replay_us_max": float(values[:, 0].max()),
+        "replay_us_mean": float(values[:, 0].mean()),
+    }
 
 
 def _benchmark_shape(
@@ -179,8 +276,39 @@ def main() -> None:
         )
         for numel in args.numel
     ]
+    graph_results = []
+    if args.graph_iters > 0:
+        graph_results = [
+            _validate_graph_replay(
+                args.numel[0],
+                device,
+                custom_handle,
+                buffer_ptrs[dist.get_rank()],
+                args.max_bytes,
+                args.graph_iters,
+                use_registered_staging=True,
+            ),
+            _validate_graph_replay(
+                args.numel[0],
+                device,
+                custom_handle,
+                buffer_ptrs[dist.get_rank()],
+                args.max_bytes,
+                args.graph_iters,
+                use_registered_staging=False,
+            ),
+        ]
     if dist.get_rank() == 0:
-        print(json.dumps({"world_size": dist.get_world_size(), "results": results}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "world_size": dist.get_world_size(),
+                    "results": results,
+                    "graph_replay": graph_results,
+                },
+                indent=2,
+            )
+        )
 
     dist.barrier()
     torch.musa.synchronize()
