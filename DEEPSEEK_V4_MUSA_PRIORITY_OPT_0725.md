@@ -496,7 +496,17 @@ Mate HC 当前流 + TP custom allreduce、64-token prompt/32-token decode 的已
 | warm #2 | 809.3 ms | 49.23 ms | 20.3 tok/s |
 | warm #3 | 841.5 ms | 49.02 ms | 20.4 tok/s |
 
-相对 out-of-place 的 40.26–41.32 ms，原地别名慢约 19%–23%。custom kernel 的实现和 IPC scratch 协议按独立 input/output 优化；“省一次 tensor 分配”并没有转化成端到端收益，反而改变了 kernel 的读写/同步行为。该实验不作为默认路径，恢复 out-of-place 后必须用同一二进制再次 A/B。
+相对 out-of-place 的 40.26–41.32 ms，原地别名慢约 19%–23%。“省一次 tensor 分配”没有转化成端到端收益，并改变了 custom kernel 的读写/同步行为；仅凭端到端数据还不能区分具体是 alias memory dependency、cache 行为还是 kernel 内部路径选择，因此不把推测写成根因。
+
+恢复独立 output tensor并重新编译同一份代码后，默认参数解析实例的验证结果如下：
+
+| 请求 | TTFT | TPOT | TGS | 精度 |
+|---|---:|---:|---:|---|
+| cold | 9.876 s | 42.90 ms | 23.3 tok/s | 1..16 通过 |
+| warm #1 | 1.288 s | 41.06 ms | 24.4 tok/s | 1..16 通过 |
+| warm #2 | 1.317 s | 40.33 ms | 24.8 tok/s | 1..16 通过 |
+
+`137/7` 同时返回 `19.57142857142857...`。恢复结果与早先 40.26–41.32 ms 的 out-of-place 实例一致，证明约 9 ms 的回退来自原地别名实验，而不是服务随机抖动。原地修改已撤回，不进入默认路径。
 
 ### 13.5 portable AOT 与默认配置
 
@@ -510,7 +520,7 @@ DeepSeek-V4 的已验证 Mate AOT bundle 已部署到：
 
 ### 13.6 当前验证边界与下一步
 
-本节的精度结论仅覆盖短计数、`137/7` 和一次 128-token decode 稳定性，不等同完整认证。恢复 out-of-place custom allreduce 并重复短 A/B 后，按以下顺序继续：
+本节的精度结论仅覆盖短计数、`137/7` 和一次 128-token decode 稳定性，不等同完整认证。out-of-place custom allreduce 已完成重复短 A/B；后续按以下顺序继续：
 
 1. 在 TP custom allreduce 基线上重新 profile `o_b local GEMM` 与 `TP allreduce`，把二者拆开计时；
 2. profile MegaMoE stage1/stage2 和 `moe_ep` MCCL，评估是否能安全初始化第二个 custom communicator；
