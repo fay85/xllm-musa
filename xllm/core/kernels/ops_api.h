@@ -42,8 +42,7 @@ void deepseek_v4_indexer_cache_quant_scatter(
 torch::Tensor deepseek_v4_indexer_cache_gather(
     DeepseekV4IndexerCacheGatherParams& params);
 
-torch::Tensor deepseek_v4_indexer_topk(
-    DeepseekV4IndexerTopkParams& params);
+torch::Tensor deepseek_v4_indexer_topk(DeepseekV4IndexerTopkParams& params);
 
 torch::Tensor deepseek_v4_logical_to_physical_topk(
     DeepseekV4LogicalToPhysicalTopkParams& params);
@@ -51,8 +50,7 @@ torch::Tensor deepseek_v4_logical_to_physical_topk(
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_prepare_mate_dsa_indices(
     DeepseekV4PrepareMateDsaIndicesParams& params);
 
-torch::Tensor deepseek_v4_compress_pool(
-    DeepseekV4CompressPoolParams& params);
+torch::Tensor deepseek_v4_compress_pool(DeepseekV4CompressPoolParams& params);
 
 void reshape_from_cache(ReshapeFromCacheParams& params);
 
@@ -97,8 +95,7 @@ torch::Tensor deepseek_v4_mate_c4_sparse_attention_prefill(
 
 torch::Tensor deepseek_v4_gather_cache(DeepseekV4GatherCacheParams& params);
 
-torch::Tensor deepseek_v4_hc_pre_combine(
-    DeepseekV4HcPreCombineParams& params);
+torch::Tensor deepseek_v4_hc_pre_combine(DeepseekV4HcPreCombineParams& params);
 
 torch::Tensor deepseek_v4_hc_post(DeepseekV4HcPostParams& params);
 
@@ -115,8 +112,21 @@ torch::Tensor moe_fp8_blockwise_grouped_gemm(
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 deepseek_v4_fp8_moe_prepare(DeepseekV4Fp8MoePrepareParams& params);
 
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+deepseek_v4_fp8_moe_quant_prepare(DeepseekV4Fp8MoeQuantPrepareParams& params);
+
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_fp8_moe_swiglu_quantize(
+    DeepseekV4Fp8MoeSwigluQuantParams& params);
+
 torch::Tensor deepseek_v4_fp8_moe_restore(
     DeepseekV4Fp8MoeRestoreParams& params);
+
+torch::Tensor deepseek_v4_fp8_moe_restore_combine(
+    DeepseekV4Fp8MoeRestoreCombineParams& params);
 
 torch::Tensor fp8_blockwise_linear(Fp8BlockwiseLinearParams& params);
 

@@ -79,10 +79,32 @@ deepseek_v4_fp8_moe_prepare(const torch::Tensor& input,
                             int64_t alignment_m,
                             int64_t max_padded_assignments);
 
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+deepseek_v4_fp8_moe_quant_prepare(const torch::Tensor& input,
+                                  const torch::Tensor& sorted_assignment,
+                                  const torch::Tensor& expert_counts,
+                                  int64_t topk,
+                                  int64_t alignment_m,
+                                  int64_t max_padded_assignments);
+
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_fp8_moe_swiglu_quantize(
+    const torch::Tensor& gate_up,
+    const torch::Tensor& ragged_tokens_info,
+    double swiglu_limit);
+
 torch::Tensor deepseek_v4_fp8_moe_restore(
     const torch::Tensor& sorted_output,
     const torch::Tensor& padded_assignment,
     int64_t num_assignments);
+
+torch::Tensor deepseek_v4_fp8_moe_restore_combine(
+    const torch::Tensor& sorted_output,
+    const torch::Tensor& route_to_padded,
+    const torch::Tensor& topk_weights);
 
 // Quantize low-token DeepSeek-V4 activations directly into the MegaMoE
 // symmetric buffer and copy routing metadata in the same launch. Returns false

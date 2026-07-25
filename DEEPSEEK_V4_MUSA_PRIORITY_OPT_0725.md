@@ -348,3 +348,68 @@ Graph C1/SWA 的动态 metadata 已完成一轮正确性修复。根因不是单
 - 服务退出：请求和 worker 正常结束后 master 仍出现一次退出码 139，需要独立修复。
 
 下一步按“Graph 通信隔离 -> Graph-compatible EP 或分段 decode Graph -> 同构 eager/Graph A/B -> 长序列 metadata 与精度闸门”推进。Graph 继续显式启用，eager 仍是当前生产可信默认。
+
+## 12. FP8 prefill MoE 与输出投影优化（2026-07-25 晚间更新）
+
+### 12.1 attention output projection 分块
+
+DeepSeek-V4 attention 的 output projection 原先按 128 tokens 分块执行。固定 3815-token needle 对照结果如下：
+
+| chunk tokens | TTFT | TPOT | 精度 |
+|---:|---:|---:|---|
+| 128 | 21.039 s | 401.1 ms | 返回 `7429` |
+| 512 | 20.361 s | 403.1 ms | 返回 `7429` |
+| 1024 | 20.379 s | 396.4 ms | 返回 `7429` |
+| 4096 | 20.083 s | 398.5 ms | 返回 `7429` |
+
+默认值改为 4096，主要减少长 prefill 的 projection launch 次数。相对 128，TTFT 下降约 4.5%；该参数不改善 T=1 decode。
+
+TP8 下 `WO_A` 的 group 数为 1，新增 `torch::mm` 快路径替代 einsum。独立 shape 对照最大误差为 0，T=1/T=64/T=3499 分别获得约 1.71x/1.78x/1.21x，但该局部算子占比小，端到端未观察到稳定收益。
+
+### 12.2 token-major fused quant-scatter prepare
+
+原 Mate grouped FP8 MoE prefill 路径先生成 padded BF16 route tensor，再对整个 padded tensor 量化。新 MUSA kernel 使用 `route_to_padded`，每个原 token 只量化一次，并直接将 FP8 activation 和 block scale scatter 到各 route；metadata、量化和 route scatter 均保持设备侧执行，workspace 按 device/dtype/hidden 常驻。
+
+同一二进制、3499-token、两轮服务端均值：
+
+| 配置 | TTFT | TPOT | 结论 |
+|---|---:|---:|---|
+| fused prepare 开启 | 20.018 s | 400.0 ms | 默认开启 |
+| fused prepare 关闭 | 20.343 s | 401.9 ms | fallback |
+
+TTFT 改善约 1.6%，TPOT 改善约 0.5%。3499-token 计数与 3815-token `7429` 均通过。
+
+### 12.3 fused SwiGLU + blockwise FP8 quant
+
+参考 SGLang DeepSeek-V4 grouped MoE 的 activation/quant 数据流，在 xLLM MUSA 内实现单 kernel：读取 Mate W13 padded BF16 输出，应用 DeepSeek-V4 clamp + SwiGLU，并按 128 列生成 E4M3 activation 和 E8M0-compatible power-of-two FP32 scale。padding row 由 `ragged_tokens_info=-1` 跳过，输出和 scale 使用常驻 workspace。
+
+启用条件：BF16/FP16 contiguous、hidden 满足 128 block、padded rows 不小于 `XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT_MIN_ROWS`；否则回退到原 `swiglu + fp8_blockwise_quantize`。默认阈值 1024。
+
+同一配置 A/B 的服务端两轮均值：开启 20.184 s / 404.0 ms，关闭 20.288 s / 403.9 ms。TTFT 约改善 0.5%，TPOT 无变化；短计数和 3815-token `7429` 通过，因此默认开启，但收益仅限 prefill。
+
+### 12.4 fused restore + weighted combine 实验
+
+新增 `route_to_padded` 反向映射输出和 MUSA restore-combine kernel，直接从 Mate W2 的 padded expert-major 输出按 token/topk 加权归约，避免先写 `[tokens*topk, hidden]` 再调用第二个 combine kernel。原 restore + combine 路径完整保留。
+
+运行时确认 8 个 rank 均命中新 kernel；64-token 计数和 3815-token `7429` 正确。同一二进制的两轮服务端均值：
+
+| 配置 | TTFT | TPOT |
+|---|---:|---:|
+| fused restore-combine 开启 | 20.365 s | 395.3 ms |
+| fused restore-combine 关闭 | 20.212 s | 401.7 ms |
+
+该 kernel 只参与 prefill，TPOT 差异属于运行抖动；TTFT 没有获得可复现收益，反而慢约 0.8%。实现保留用于后续单算子 profiler 和 persistent output 实验，但默认关闭：`XLLM_DSV4_MUSA_FP8_MOE_FUSED_RESTORE_COMBINE=0`。
+
+### 12.5 当前默认状态和剩余瓶颈
+
+当前可信 eager 默认：output projection chunk=4096、fused quant-prepare=1、fused SwiGLU quant=1、fused restore-combine=0、Mate h8 DSA decode=1、h8 sync=0。该 h8 结论由本轮短题、3499-token 计数和 3815-token needle 验收覆盖第 9.4 节的较早结论；但重复长 decode、多 sequence 和 fragmented page 仍需扩大回归。构建使用固定 TorchMUSA 2.9 脚本，`xllm` 和 `spawn_worker` 均完成全量编译链接。
+
+已验证范围：64/3499-token 计数正确，3815-token needle 返回 `7429`。当前 3499-token + 20 completion tokens 的服务端量级仍约 TTFT 20.2 s、TPOT 400 ms、TGS 2.6 tok/s，远未达到 TTFT <1 s、TPOT <50 ms、TGS >=90 的长上下文目标。
+
+下一阶段按收益排序：
+
+1. T=1 MegaMoE stage1 rank arrival、EP 通信和 handoff，当前是 decode TPOT 的第一瓶颈；
+2. Attention/DSA prefill 的 compressor、C4/C128 metadata、output projection 与 MCCL 前后同步；
+3. h8 DSA decode 的 cache-copy 完成语义，消除当前为精度保留的逐层同步；
+4. 经过 profiler 证明后再继续 restore-combine persistent workspace；
+5. eager 主链路稳定后再处理 Graph 中 43 层 EP 节点，Graph 仍不作为默认。

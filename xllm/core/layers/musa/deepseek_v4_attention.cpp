@@ -16,6 +16,7 @@ limitations under the License.
 #include "deepseek_v4_attention.h"
 
 #include <c10/musa/MUSAGuard.h>
+#include <torch_musa/csrc/core/MUSAStream.h>
 #include <cuda_runtime_api.h>
 #include <glog/logging.h>
 
@@ -82,6 +83,45 @@ bool dsv4_musa_trace_enabled() {
            std::string(env) != "false" && std::string(env) != "FALSE";
   }();
   return enabled;
+}
+
+bool dsv4_musa_prefill_compressor_overlap_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_PREFILL_COMPRESSOR_OVERLAP");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+struct PrefillCompressorOverlapState {
+  explicit PrefillCompressorOverlapState(int32_t device_id)
+      : stream(c10::musa::getStreamFromPool(/*isHighPriority=*/false,
+                                            device_id)) {
+    CHECK_EQ(musaEventCreateWithFlags(&input_ready, musaEventDisableTiming),
+             musaSuccess);
+    CHECK_EQ(musaEventCreateWithFlags(&indexer_ready, musaEventDisableTiming),
+             musaSuccess);
+  }
+
+  c10::musa::MUSAStream stream;
+  musaEvent_t input_ready = nullptr;
+  musaEvent_t indexer_ready = nullptr;
+};
+
+PrefillCompressorOverlapState* get_prefill_compressor_overlap_state(
+    int32_t device_id) {
+  // The worker owns one execution thread per device. Leak the process-lifetime
+  // events intentionally so shutdown never destroys them after the MUSA
+  // context has already gone away.
+  thread_local auto* states = new std::unordered_map<
+      int32_t, std::unique_ptr<PrefillCompressorOverlapState>>();
+  auto& state = (*states)[device_id];
+  if (!state) {
+    state = std::make_unique<PrefillCompressorOverlapState>(device_id);
+  }
+  return state.get();
 }
 
 constexpr size_t kPrefillProfileBoundaryCount = 6;
@@ -209,11 +249,30 @@ bool dsv4_musa_fp8_roundtrip_fused_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_fp8_act_roundtrip_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_FP8_ACT_ROUNDTRIP");
+    // FP8 checkpoint weights do not require FP8 activation/KV roundtrip.
+    // Keep this opt-in because SGLang's reference path keeps BF16 KV
+    // activations, and quantize/dequantize here adds avoidable error.
+    if (env == nullptr || std::string(env).empty()) {
+      return false;
+    }
+    return std::string(env) != "0" && std::string(env) != "false" &&
+           std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
 bool dsv4_musa_compress_pool_sync_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_COMPRESS_POOL_SYNC");
     if (env == nullptr || std::string(env).empty()) {
-      return true;
+      // The fused pool and its consumer share the caller stream.  A device
+      // wide sync here serializes all four EP ranks; opt in only for a
+      // hardware/runtime combination that needs the old boundary.
+      return false;
     }
     return std::string(env) != "0" && std::string(env) != "false" &&
            std::string(env) != "FALSE";
@@ -1013,11 +1072,13 @@ torch::Tensor rms_norm_last_dim(const torch::Tensor& input,
                                 const torch::Tensor& weight,
                                 double eps) {
   if (dsv4_musa_cuda_q_rms_norm_enabled() && input.defined() &&
-      weight.defined() && input.is_contiguous() && weight.is_contiguous() &&
+      weight.defined() && input.stride(-1) == 1 && weight.is_contiguous() &&
       input.device() == weight.device() &&
       input.scalar_type() == weight.scalar_type() &&
       !input.device().is_cpu()) {
-    auto output = torch::empty_like(input);
+    // The kernel accepts a row stride, so requiring full contiguity here
+    // needlessly routes strided q views through the FP32 Torch fallback.
+    auto output = torch::empty(input.sizes(), input.options());
 #if defined(XLLM_TORCH_MUSA)
     ::xllm::kernel::musa::rms_norm(output, input, weight, eps);
 #else
@@ -1080,7 +1141,7 @@ torch::Tensor dynamic_int8_roundtrip_last_dim(const torch::Tensor& input) {
   auto safe_max = torch::where(
       max_abs.gt(0), max_abs, torch::ones_like(max_abs));
   auto scale = safe_max * (1.0 / 127.0);
-  auto quantized = torch::round(fp32 / scale)
+  auto quantized = torch::round(fp32 * scale.reciprocal())
                        .clamp(-128.0, 127.0)
                        .to(torch::kInt8);
   auto output = (quantized.to(torch::kFloat32) * scale).to(input.dtype());
@@ -1090,7 +1151,8 @@ torch::Tensor dynamic_int8_roundtrip_last_dim(const torch::Tensor& input) {
 void fp8_act_quant_roundtrip_inplace(torch::Tensor& tensor,
                                      int64_t quant_dim,
                                      int64_t block_size) {
-  if (!tensor.defined() || quant_dim <= 0 || block_size <= 0) {
+  if (!dsv4_musa_fp8_act_roundtrip_enabled() || !tensor.defined() ||
+      quant_dim <= 0 || block_size <= 0) {
     return;
   }
   CHECK_EQ(quant_dim % block_size, 0)
@@ -1115,7 +1177,7 @@ void fp8_act_quant_roundtrip_inplace(torch::Tensor& tensor,
   amax = torch::clamp_min(amax, 1e-4);
   auto scale = torch::pow(torch::full_like(amax, 2.0),
                           torch::ceil(torch::log2(amax * (1.0 / 448.0))));
-  auto quantized = torch::clamp(fp32 / scale, -448.0, 448.0)
+  auto quantized = torch::clamp(fp32 * scale.reciprocal(), -448.0, 448.0)
                        .to(torch::kFloat8_e4m3fn)
                        .to(torch::kFloat32);
   auto dequantized = (quantized * scale).view_as(target).to(target.dtype());
@@ -1275,7 +1337,8 @@ torch::Tensor selected_kv_attention_reference(
                     .view({q.size(1), 1, 1});
     denom = denom + torch::exp(sink - max_scores);
   }
-  auto output = torch::matmul(exp_scores / denom, kv_fp32.unsqueeze(0));
+  auto output = torch::matmul(exp_scores * denom.reciprocal(),
+                              kv_fp32.unsqueeze(0));
   return output.to(q.dtype()).permute({1, 0, 2}).contiguous();
 }
 
@@ -2178,12 +2241,13 @@ torch::Tensor DSAttentionImpl::dense_attention(
                     .view({n_local_heads_, 1, 1});
     denom = denom + torch::exp(sink - max_scores);
   }
-  auto probs = exp_scores / denom;
+  auto inv_denom = denom.reciprocal();
+  auto probs = exp_scores * inv_denom;
   maybe_sync_attention_stage(layer_id_, "dense_probs", probs);
   auto ctx = torch::matmul(probs, value_fp32.unsqueeze(0));
   maybe_sync_attention_stage(layer_id_, "dense_ctx_ori", ctx);
   if (exp_cmp_scores.defined()) {
-    auto cmp_probs = exp_cmp_scores / denom;
+    auto cmp_probs = exp_cmp_scores * inv_denom;
     std::vector<torch::Tensor> cmp_ctx_heads;
     cmp_ctx_heads.reserve(static_cast<size_t>(cmp_probs.size(0)));
     auto cmp_value = cmp_fp32.contiguous();
@@ -2226,8 +2290,13 @@ torch::Tensor DSAttentionImpl::compress_prefill_sequence(
   const int64_t seq_len = hidden_states.size(0);
   const int64_t cutoff = seq_len - (seq_len % compress_ratio_);
 
-  auto kv_full = to_float32_contiguous_if_needed(
-      compressor_wkv_->forward(hidden_states));
+  auto kv_projection = compressor_wkv_->forward(hidden_states);
+  // The fused pool kernel accumulates K/V in FP32 internally and accepts
+  // BF16/FP16 input. Keep the projection dtype on that path instead of
+  // materializing an FP32 tensor only to cast the pooled result back.
+  auto kv_full = dsv4_musa_fused_compress_pool_enabled()
+                     ? contiguous_if_needed(kv_projection)
+                     : to_float32_contiguous_if_needed(kv_projection);
   maybe_sync_attention_stage(layer_id_, "compress_prefill_wkv", kv_full);
   auto score_full = to_float32_contiguous_if_needed(
       compressor_wgate_->forward(hidden_states));
@@ -2496,8 +2565,10 @@ torch::Tensor DSAttentionImpl::compress_indexer_prefill_sequence(
 
   const int64_t seq_len = hidden_states.size(0);
   const int64_t cutoff = seq_len - (seq_len % kCompressRatio);
-  auto kv_full = to_float32_contiguous_if_needed(
-      indexer_compressor_wkv_->forward(hidden_states));
+  auto kv_projection = indexer_compressor_wkv_->forward(hidden_states);
+  auto kv_full = dsv4_musa_fused_compress_pool_enabled()
+                     ? contiguous_if_needed(kv_projection)
+                     : to_float32_contiguous_if_needed(kv_projection);
   auto score_full = to_float32_contiguous_if_needed(
       indexer_compressor_wgate_->forward(hidden_states));
   auto ape = device_float32_contiguous_if_needed(indexer_compressor_ape_,
@@ -3251,8 +3322,42 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
       }
       auto hidden_seq =
           hidden_states.slice(/*dim=*/0, /*start=*/q_start, /*end=*/q_end);
+      torch::Tensor index_seq;
+      const bool overlap_indexer =
+          use_indexer_attention && query_ranges.size() == 1 &&
+          dsv4_musa_prefill_compressor_overlap_enabled();
+      c10::musa::MUSAStream current_stream =
+          c10::musa::getCurrentMUSAStream(hidden_states.device().index());
+      PrefillCompressorOverlapState* overlap_state = nullptr;
+      if (overlap_indexer) {
+        overlap_state = get_prefill_compressor_overlap_state(
+            hidden_states.device().index());
+        CHECK_EQ(musaEventRecord(overlap_state->input_ready,
+                                 current_stream.stream()),
+                 musaSuccess);
+        CHECK_EQ(musaStreamWaitEvent(overlap_state->stream.stream(),
+                                     overlap_state->input_ready,
+                                     /*flags=*/0),
+                 musaSuccess);
+        {
+          c10::StreamGuard stream_guard(overlap_state->stream.unwrap());
+          index_seq = compress_indexer_prefill_sequence(
+              hidden_seq, cos_slice, sin_slice, seq_idx);
+          CHECK_EQ(musaEventRecord(overlap_state->indexer_ready,
+                                   overlap_state->stream.stream()),
+                   musaSuccess);
+        }
+      }
       auto cmp_seq =
           compress_prefill_sequence(hidden_seq, cos_slice, sin_slice, seq_idx);
+      if (overlap_indexer) {
+        CHECK_EQ(musaStreamWaitEvent(current_stream.stream(),
+                                     overlap_state->indexer_ready,
+                                     /*flags=*/0),
+                 musaSuccess);
+        LOG_FIRST_N(INFO, 1)
+            << "[DSV4_MUSA_PREFILL_OVERLAP] core/indexer compressors active";
+      }
       if (cmp_seq.defined() && cmp_seq.numel() > 0) {
         maybe_sync_attention_stage(layer_id_, "prefill_compress_seq", cmp_seq);
         prefill_compressed_by_seq[seq_idx] = cmp_seq;
@@ -3265,8 +3370,10 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
             torch::empty({0, head_dim_}, hidden_states.options());
       }
       if (use_indexer_attention) {
-        auto index_seq = compress_indexer_prefill_sequence(
-            hidden_seq, cos_slice, sin_slice, seq_idx);
+        if (!overlap_indexer) {
+          index_seq = compress_indexer_prefill_sequence(
+              hidden_seq, cos_slice, sin_slice, seq_idx);
+        }
         if (use_paged_indexer_cache) {
           if (index_seq.defined() && index_seq.numel() > 0) {
             indexer_to_cache.push_back(index_seq);
@@ -3878,8 +3985,21 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
   const int64_t num_tokens = o.size(0);
   auto o_group = o.view({num_tokens, n_local_groups_, -1});
   auto wo_a = o_a_proj_->weight().view({n_local_groups_, o_lora_rank_, -1});
-  auto o_low_rank = torch::einsum("tgd,grd->tgr", {o_group, wo_a});
-  maybe_sync_attention_stage(layer_id_, "output_o_a_einsum", o_low_rank);
+  torch::Tensor o_low_rank;
+  if (n_local_groups_ == 1) {
+    // TP8 DeepSeek-V4 owns one output group per rank. Match SGLang's fast
+    // path and issue a plain GEMM instead of routing G=1 through einsum,
+    // which materializes extra layout/copy work in TorchMUSA.
+    o_low_rank = torch::mm(o_group.select(/*dim=*/1, /*index=*/0),
+                           wo_a.select(/*dim=*/0, /*index=*/0)
+                               .transpose(/*dim0=*/0, /*dim1=*/1))
+                     .view({num_tokens, 1, o_lora_rank_});
+    LOG_FIRST_N(INFO, 1)
+        << "[DSV4_MUSA_WO_A] G=1 torch::mm fast path active";
+  } else {
+    o_low_rank = torch::einsum("tgd,grd->tgr", {o_group, wo_a});
+  }
+  maybe_sync_attention_stage(layer_id_, "output_o_a_gemm", o_low_rank);
   record_prefill_profile_boundary(prefill_profile, 4, profile_device_id);
   if (dsv4_musa_trace_enabled()) {
     LOG(INFO) << "[DSV4_MUSA_TRACE] attention layer=" << layer_id_

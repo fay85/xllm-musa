@@ -104,8 +104,7 @@ bool dsv4_musa_fused_hc_pre_norm_enabled() {
 
 int64_t dsv4_musa_fused_hc_pre_max_tokens() {
   static const int64_t max_tokens = []() {
-    const char* env =
-        std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PRE_MAX_TOKENS");
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PRE_MAX_TOKENS");
     if (env == nullptr || std::string(env).empty()) {
       return int64_t{1};
     }
@@ -116,14 +115,11 @@ int64_t dsv4_musa_fused_hc_pre_max_tokens() {
   return max_tokens;
 }
 
-bool dsv4_musa_fused_hc_post_enabled() {
-  return true;
-}
+bool dsv4_musa_fused_hc_post_enabled() { return true; }
 
 bool dsv4_musa_fused_hc_prefill_rsqrt_enabled() {
   static const bool enabled = []() {
-    const char* env =
-        std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PREFILL_RSQRT");
+    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PREFILL_RSQRT");
     return env != nullptr && std::string(env) != "0" &&
            std::string(env) != "false" && std::string(env) != "FALSE";
   }();
@@ -342,10 +338,8 @@ void deepseek_v4_pack_fp8_cache(DeepseekV4PackFp8CacheParams& params) {
 void deepseek_v4_indexer_cache_quant_scatter(
     DeepseekV4IndexerCacheQuantScatterParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
-  cuda::deepseek_v4_indexer_cache_quant_scatter(params.cache,
-                                                params.scale_cache,
-                                                params.slot_mapping,
-                                                params.value);
+  cuda::deepseek_v4_indexer_cache_quant_scatter(
+      params.cache, params.scale_cache, params.slot_mapping, params.value);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -366,8 +360,7 @@ torch::Tensor deepseek_v4_indexer_cache_gather(
 #endif
 }
 
-torch::Tensor deepseek_v4_indexer_topk(
-    DeepseekV4IndexerTopkParams& params) {
+torch::Tensor deepseek_v4_indexer_topk(DeepseekV4IndexerTopkParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   return cuda::deepseek_v4_indexer_topk(params.query,
                                         params.weights,
@@ -416,8 +409,7 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_prepare_mate_dsa_indices(
 #endif
 }
 
-torch::Tensor deepseek_v4_compress_pool(
-    DeepseekV4CompressPoolParams& params) {
+torch::Tensor deepseek_v4_compress_pool(DeepseekV4CompressPoolParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   return cuda::deepseek_v4_compress_pool(params.kv,
                                          params.score,
@@ -705,13 +697,12 @@ torch::Tensor deepseek_v4_mate_sparse_attention_decode(
 torch::Tensor deepseek_v4_mate_sparse_attention_prefill(
     DeepseekV4MateSparsePrefillParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
-  return cuda::deepseek_v4_mate_sparse_attention_prefill(
-      params.q,
-      params.kv,
-      params.compressed_kv,
-      params.attn_sink,
-      params.softmax_scale,
-      params.output);
+  return cuda::deepseek_v4_mate_sparse_attention_prefill(params.q,
+                                                         params.kv,
+                                                         params.compressed_kv,
+                                                         params.attn_sink,
+                                                         params.softmax_scale,
+                                                         params.output);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -830,12 +821,49 @@ deepseek_v4_fp8_moe_prepare(DeepseekV4Fp8MoePrepareParams& params) {
 #endif
 }
 
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+deepseek_v4_fp8_moe_quant_prepare(DeepseekV4Fp8MoeQuantPrepareParams& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return musa::deepseek_v4_fp8_moe_quant_prepare(params.input,
+                                                 params.sorted_assignment,
+                                                 params.expert_counts,
+                                                 params.topk,
+                                                 params.alignment_m,
+                                                 params.max_padded_assignments);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_fp8_moe_swiglu_quantize(
+    DeepseekV4Fp8MoeSwigluQuantParams& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return musa::deepseek_v4_fp8_moe_swiglu_quantize(
+      params.gate_up, params.ragged_tokens_info, params.swiglu_limit);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor deepseek_v4_fp8_moe_restore(
     DeepseekV4Fp8MoeRestoreParams& params) {
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
-  return musa::deepseek_v4_fp8_moe_restore(params.sorted_output,
-                                           params.padded_assignment,
-                                           params.num_assignments);
+  return musa::deepseek_v4_fp8_moe_restore(
+      params.sorted_output, params.padded_assignment, params.num_assignments);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_fp8_moe_restore_combine(
+    DeepseekV4Fp8MoeRestoreCombineParams& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return musa::deepseek_v4_fp8_moe_restore_combine(
+      params.sorted_output, params.route_to_padded, params.topk_weights);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1890,8 +1918,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
   const int64_t fused_hc_max_tokens = dsv4_musa_fused_hc_pre_max_tokens();
   if (dsv4_musa_fused_hc_pre_decode_enabled() && hc_tokens > 0 &&
       (fused_hc_max_tokens <= 0 || hc_tokens <= fused_hc_max_tokens)) {
-    const bool fuse_norm = dsv4_musa_fused_hc_pre_norm_enabled() &&
-                           params.norm_weight.defined();
+    const bool fuse_norm =
+        dsv4_musa_fused_hc_pre_norm_enabled() && params.norm_weight.defined();
     auto output = cuda::deepseek_v4_hc_pre_decode(
         params.x,
         params.hc_fn,
@@ -1901,9 +1929,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
         params.hc_sinkhorn_iters,
         params.norm_eps,
         params.hc_eps,
-        fuse_norm
-            ? std::optional<torch::Tensor>(params.norm_weight)
-            : std::nullopt);
+        fuse_norm ? std::optional<torch::Tensor>(params.norm_weight)
+                  : std::nullopt);
     params.output_is_normalized = fuse_norm;
     return output;
   }
@@ -1928,16 +1955,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
     rsqrt = cuda::deepseek_v4_hc_rsqrt(x_native, params.norm_eps);
   } else {
     x_flat = x_native.to(torch::kFloat32);
-    rsqrt = torch::rsqrt(
-        x_flat.pow(2).mean(/*dim=*/-1, /*keepdim=*/true) + params.norm_eps);
+    rsqrt = torch::rsqrt(x_flat.pow(2).mean(/*dim=*/-1, /*keepdim=*/true) +
+                         params.norm_eps);
   }
   if (trace_hc) {
     LOG(INFO) << "[DSV4_MUSA_HC_PRE] stage=after_rsqrt fused="
               << (!x_flat.defined()) << " rsqrt=" << rsqrt.sizes();
   }
   auto mixes_input = params.hc_fn.scalar_type() == torch::kFloat32
-                          ? x_flat
-                          : x_native.to(params.hc_fn.scalar_type());
+                         ? x_flat
+                         : x_native.to(params.hc_fn.scalar_type());
   auto mixes = torch::matmul(mixes_input, params.hc_fn.transpose(0, 1))
                    .to(torch::kFloat32) *
                rsqrt;
@@ -1949,13 +1976,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
   torch::Tensor post;
   torch::Tensor comb;
   if (dsv4_musa_fused_hc_pre_metadata_enabled()) {
-    std::tie(pre, post, comb) = cuda::deepseek_v4_hc_pre_metadata(
-        mixes.contiguous(),
-        params.hc_scale.contiguous(),
-        params.hc_base.contiguous(),
-        hc_mult,
-        params.hc_sinkhorn_iters,
-        params.hc_eps);
+    std::tie(pre, post, comb) =
+        cuda::deepseek_v4_hc_pre_metadata(mixes.contiguous(),
+                                          params.hc_scale.contiguous(),
+                                          params.hc_base.contiguous(),
+                                          hc_mult,
+                                          params.hc_sinkhorn_iters,
+                                          params.hc_eps);
   } else {
     const int64_t first = hc_mult;
     const int64_t second = 2 * hc_mult;
@@ -1965,14 +1992,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
     auto post_logits = mixes.slice(/*dim=*/1, /*start=*/first, /*end=*/second);
     auto comb_logits = mixes.slice(/*dim=*/1, /*start=*/second)
                            .reshape({-1, hc_mult, hc_mult});
-    pre = torch::sigmoid(
-              pre_logits * hc_scale[0] +
-              hc_base.slice(/*dim=*/0, /*start=*/0, /*end=*/first)) +
+    pre = torch::sigmoid(pre_logits * hc_scale[0] +
+                         hc_base.slice(/*dim=*/0, /*start=*/0, /*end=*/first)) +
           params.hc_eps;
-    post = 2 * torch::sigmoid(
-                   post_logits * hc_scale[1] +
-                   hc_base.slice(
-                       /*dim=*/0, /*start=*/first, /*end=*/second));
+    post = 2 * torch::sigmoid(post_logits * hc_scale[1] +
+                              hc_base.slice(
+                                  /*dim=*/0, /*start=*/first, /*end=*/second));
     auto comb_base = hc_base.slice(/*dim=*/0, /*start=*/second)
                          .reshape({1, hc_mult, hc_mult});
     comb = torch::softmax(comb_logits * hc_scale[2] + comb_base,
@@ -1982,16 +2007,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
     // the broadcast shape [tokens, hc_mult, hc_mult] / [tokens, 1, hc_mult].
     // Multiplication by the reciprocal preserves the Sinkhorn normalization
     // on both TorchMUSA 2.7 and 2.9.
-    comb = comb *
-           (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps)
-               .reciprocal();
+    comb =
+        comb *
+        (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps).reciprocal();
     for (int64_t i = 1; i < params.hc_sinkhorn_iters; ++i) {
-      comb = comb *
-             (comb.sum(/*dim=*/-1, /*keepdim=*/true) + params.hc_eps)
-                 .reciprocal();
-      comb = comb *
-             (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps)
-                 .reciprocal();
+      comb =
+          comb *
+          (comb.sum(/*dim=*/-1, /*keepdim=*/true) + params.hc_eps).reciprocal();
+      comb =
+          comb *
+          (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps).reciprocal();
     }
   }
 

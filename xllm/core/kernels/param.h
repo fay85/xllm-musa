@@ -665,6 +665,14 @@ struct DeepseekV4GateGemvParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct DeepseekV4SharedExpertGateParams {
+  torch::Tensor hidden_states;
+  torch::Tensor gate_weight;
+  torch::Tensor shared_output;
+  // Updated in place with routed_output + sigmoid(hidden @ gate.T) * shared.
+  torch::Tensor routed_output;
+};
+
 struct MoeFp8BlockwiseGroupedGemmParams {
   // FP8 token activations. Shape: [total_tokens, hidden_size].
   torch::Tensor input;
@@ -689,6 +697,60 @@ struct MoeFp8BlockwiseGroupedGemmParams {
   std::tuple<int64_t, int64_t, int64_t> scale_granularity_mnk = {1, 128, 128};
   // Mate accepts 128 or 256. Keep 128 as the conservative default.
   int64_t alignment_m = 128;
+};
+
+struct DeepseekV4Fp8MoePrepareParams {
+  // Original token activations. Shape: [num_tokens, hidden_size].
+  torch::Tensor input;
+  // Valid local routes sorted by expert, followed by -1. Shape: [num_routes],
+  // dtype int32. This is moe_gen_idx's dst_src output.
+  torch::Tensor sorted_assignment;
+  // Number of valid routes for each local expert. Shape: [num_experts],
+  // dtype int32.
+  torch::Tensor expert_counts;
+  int64_t topk = 1;
+  int64_t alignment_m = 128;
+  // Static device allocation bound. The kernel leaves unused rows at -1 and
+  // never reads a dynamic count back to the host.
+  int64_t max_padded_assignments = 0;
+};
+
+struct DeepseekV4Fp8MoeQuantPrepareParams {
+  // Same routing contract as DeepseekV4Fp8MoePrepareParams, but writes the
+  // gathered activations directly as blockwise FP8 plus E8M0-compatible
+  // scales. This avoids materializing and rereading a padded BF16 tensor.
+  torch::Tensor input;
+  torch::Tensor sorted_assignment;
+  torch::Tensor expert_counts;
+  int64_t topk = 1;
+  int64_t alignment_m = 128;
+  int64_t max_padded_assignments = 0;
+};
+
+struct DeepseekV4Fp8MoeSwigluQuantParams {
+  // Mate W13 output in padded expert-major order. Shape: [padded_m, 2 * N].
+  torch::Tensor gate_up;
+  // Per-row expert id used by Mate ragged GEMM. Padding rows contain -1.
+  torch::Tensor ragged_tokens_info;
+  // DeepSeek-V4 clamps gate/up before applying SwiGLU when this is positive.
+  double swiglu_limit = 0.0;
+};
+
+struct DeepseekV4Fp8MoeRestoreParams {
+  // Mate output in padded expert-major order. Shape: [padded_m, hidden_size].
+  torch::Tensor sorted_output;
+  // Route id for every padded row, or -1 for padding. Shape: [padded_m].
+  torch::Tensor padded_assignment;
+  int64_t num_assignments = 0;
+};
+
+struct DeepseekV4Fp8MoeRestoreCombineParams {
+  // Mate W2 output in padded expert-major order. Shape: [padded_m, hidden].
+  torch::Tensor sorted_output;
+  // Inverse routing map produced by fused quant-prepare. Shape: [tokens*topk].
+  torch::Tensor route_to_padded;
+  // Router weights in token-major order. Shape: [tokens, topk].
+  torch::Tensor topk_weights;
 };
 
 struct Fp8BlockwiseLinearParams {
