@@ -254,7 +254,12 @@ if(USE_CUDA AND XLLM_TORCH_MUSA)
   else()
     set(_XLLM_MCC_WRAPPER "/usr/local/musa/tools/musamapping/mcc_wrapper")
   endif()
-  set(CMAKE_CXX_COMPILER "${_XLLM_MCC_WRAPPER}" CACHE FILEPATH "C++ compiler" FORCE)
+  # Do not force-update an already selected compiler.  CMake 4.3 treats even
+  # an equivalent symlink spelling as a compiler change and clears the cache,
+  # which drops the MUSA and C++11 ABI options on the automatic reconfigure.
+  if(NOT CMAKE_CXX_COMPILER)
+    set(CMAKE_CXX_COMPILER "${_XLLM_MCC_WRAPPER}" CACHE FILEPATH "C++ compiler")
+  endif()
   message(STATUS "XLLM_TORCH_MUSA: CMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER} (pre-project)")
 endif()
 
@@ -592,22 +597,84 @@ if(USE_CUDA)
     # CMAKE_MODULE_PATH) for mcc_wrapper .cu compilation. Do NOT inject
     # -x musa/--offload-arch/-fplugin here (that broke CUDA detection + looped).
     add_compile_definitions(XLLM_TORCH_MUSA=1)
+    add_compile_definitions(C10_CUDA_NO_CMAKE_CONFIGURE_FILE=1)
     message(STATUS "XLLM_TORCH_MUSA enabled: CUDA graph path via mcc_wrapper + musamapping")
+    set(XLLM_TORCH_MUSA_ROOT "$ENV{PYTORCH_MUSA_INSTALL_PATH}")
+    if(NOT XLLM_TORCH_MUSA_ROOT)
+      set(XLLM_TORCH_MUSA_ROOT "/usr/local/lib/python3.10/dist-packages/torch_musa")
+    endif()
+    set(XLLM_TORCH_MUSA_CODEGEN "${XLLM_TORCH_MUSA_ROOT}/share")
+    set(XLLM_MUSA_TOOLKIT_ROOT "$ENV{XLLM_MUSA_TOOLKIT_ROOT}")
+    if(NOT XLLM_MUSA_TOOLKIT_ROOT)
+      set(XLLM_MUSA_TOOLKIT_ROOT "/usr/local/musa")
+    endif()
+    # Source checkouts keep public torch_musa/csrc headers one directory above
+    # the Python package. Put explicit 2.9 roots ahead of the system 2.7 paths
+    # injected by mcc_wrapper.
+    include_directories(BEFORE ${XLLM_MUSA_TOOLKIT_ROOT}/include)
+    if(DEFINED ENV{PYTORCH_MUSA_SOURCE_PATH} AND
+       NOT "$ENV{PYTORCH_MUSA_SOURCE_PATH}" STREQUAL "")
+      include_directories(BEFORE $ENV{PYTORCH_MUSA_SOURCE_PATH})
+    endif()
+    if(DEFINED ENV{XLLM_MUSA_REAL_VERSION} AND
+       NOT "$ENV{XLLM_MUSA_REAL_VERSION}" STREQUAL "")
+      add_compile_definitions(
+          REAL_MUSA_VERSION=$ENV{XLLM_MUSA_REAL_VERSION})
+    endif()
+    set(XLLM_TORCH_MUSA_API_INCLUDE
+        ${XLLM_TORCH_MUSA_CODEGEN}/generated_cuda_compatible/include/torch/csrc/api/include)
+    set(XLLM_TORCH_MUSA_COMPAT_INCLUDE
+        ${XLLM_TORCH_MUSA_CODEGEN}/generated_cuda_compatible/include)
+    if(DEFINED ENV{XLLM_TORCH_MUSA_COMPAT_INCLUDE_PATH} AND
+       NOT "$ENV{XLLM_TORCH_MUSA_COMPAT_INCLUDE_PATH}" STREQUAL "")
+      set(XLLM_TORCH_MUSA_COMPAT_INCLUDE
+          "$ENV{XLLM_TORCH_MUSA_COMPAT_INCLUDE_PATH}")
+    endif()
+    if(DEFINED ENV{XLLM_TORCH_MUSA_NATIVE_TORCH_API} AND
+       "$ENV{XLLM_TORCH_MUSA_NATIVE_TORCH_API}" STREQUAL "1")
+      set(XLLM_TORCH_MUSA_API_INCLUDE "")
+      # The compatibility tree also contains bundled third-party headers such
+      # as protobuf. Keep it after xLLM's vcpkg headers in native 2.9 builds.
+      include_directories(SYSTEM ${XLLM_TORCH_MUSA_COMPAT_INCLUDE})
+      set(XLLM_TORCH_MUSA_COMPAT_INCLUDE "")
+      # Keep TorchMUSA's generated compatibility API first so ATen, c10, and
+      # the C++ frontend all agree on the mapped CUDA/MUSA declarations. The
+      # native PyTorch 2.9 include tree remains available through Torch's
+      # imported target for headers missing from the compatibility tree.
+      set(XLLM_TORCH29_API_INCLUDE
+          "$ENV{XLLM_TORCH29_API_INCLUDE_PATH}")
+      if(NOT XLLM_TORCH29_API_INCLUDE)
+        set(XLLM_TORCH29_API_INCLUDE
+            "$ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/api/include")
+      endif()
+      set(XLLM_TORCH29_API_ROOT
+          "$ENV{XLLM_TORCH29_API_ROOT_PATH}")
+      include_directories(BEFORE
+          ${XLLM_TORCH29_API_ROOT}
+          ${XLLM_TORCH29_API_INCLUDE})
+      set(XLLM_MCCL_LIB_ROOT "$ENV{XLLM_MCCL_LIB_PATH}")
+      if(NOT XLLM_MCCL_LIB_ROOT)
+        set(XLLM_MCCL_LIB_ROOT "/usr/local/musa/lib")
+      endif()
+      set(XLLM_TORCH29_LINK_SHIM
+          "${CMAKE_SOURCE_DIR}/scripts/torch29_link_shim")
+      set(CMAKE_CXX_LINKER_LAUNCHER
+          "${CMAKE_COMMAND};-E;env;XLLM_TORCH_MUSA_LIB=${XLLM_TORCH_MUSA_ROOT}/lib;XLLM_TORCH_LIB=$ENV{PYTORCH_INSTALL_PATH}/lib;XLLM_MCCL_LIB=${XLLM_MCCL_LIB_ROOT};XLLM_MUSA_LIB=${XLLM_MUSA_TOOLKIT_ROOT}/lib;XLLM_MUDNN_LIB=$ENV{XLLM_MUDNN_LIB};PATH=${XLLM_TORCH29_LINK_SHIM}:$ENV{PATH}")
+    endif()
     include_directories(
+        $ENV{TVM_FFI_INCLUDE_PATH}
         /usr/local/lib/python3.10/dist-packages/tvm_ffi/include/
-        /usr/local/musa/include
-        /usr/local/lib/python3.10/dist-packages/torch_musa/share/torch_musa_codegen
-        /usr/local/lib/python3.10/dist-packages/torch_musa/share/generated_cuda_compatible/include
-        /usr/local/lib/python3.10/dist-packages/torch_musa/share/generated_cuda_compatible/include/torch/csrc/api/include
-        /usr/local/lib/python3.10/dist-packages/torch_musa/share/generated_cuda_compatible/include/torch/csrc/musa
+        ${XLLM_TORCH_MUSA_CODEGEN}/torch_musa_codegen
+        ${XLLM_TORCH_MUSA_COMPAT_INCLUDE}
+        ${XLLM_TORCH_MUSA_API_INCLUDE}
         /usr/include/python3.10
-        /usr/local/lib/python3.10/dist-packages
+        $ENV{PYTHON_LIB_PATH}
         $ENV{PYTHON_INCLUDE_PATH}
     )
     link_directories(
-        /usr/local/musa/lib
+        ${XLLM_MUSA_TOOLKIT_ROOT}/lib
         /usr/local/lib/python3.10/dist-packages/tvm_ffi/lib
-        /usr/local/lib/python3.10/dist-packages/torch_musa/lib
+        ${XLLM_TORCH_MUSA_ROOT}/lib
         /opt/intel/oneapi/mkl/lib/intel64
         $ENV{PYTHON_LIB_PATH}
         $ENV{PYTORCH_INSTALL_PATH}/lib

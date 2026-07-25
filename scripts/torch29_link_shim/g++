@@ -1,0 +1,68 @@
+#!/bin/bash
+
+set -u
+
+: "${XLLM_TORCH_MUSA_LIB:?XLLM_TORCH_MUSA_LIB is required}"
+: "${XLLM_TORCH_LIB:?XLLM_TORCH_LIB is required}"
+: "${XLLM_MCCL_LIB:?XLLM_MCCL_LIB is required}"
+: "${XLLM_MUSA_LIB:?XLLM_MUSA_LIB is required}"
+: "${XLLM_MUDNN_LIB:=/usr/local/musa/lib/libmudnncxx.so}"
+
+for required_lib in \
+  "${XLLM_TORCH_MUSA_LIB}" \
+  "${XLLM_TORCH_LIB}" \
+  "${XLLM_MCCL_LIB}/libmccl.so" \
+  "${XLLM_MUSA_LIB}/libmusparse.so" \
+  "${XLLM_MUSA_LIB}/libmublas.so" \
+  "${XLLM_MUSA_LIB}/libmublasLt.so" \
+  "${XLLM_MUSA_LIB}/libmusolver.so" \
+  "${XLLM_MUSA_LIB}/libmufft.so" \
+  "${XLLM_MUDNN_LIB}"; do
+  if [ ! -e "${required_lib}" ]; then
+    echo "TorchMUSA 2.9 link dependency not found: ${required_lib}" >&2
+    exit 1
+  fi
+done
+
+args=()
+for arg in "$@"; do
+  case "${arg}" in
+    -L/usr/local/lib/python3.10/dist-packages/torch_musa/lib)
+      arg="-L${XLLM_TORCH_MUSA_LIB}"
+      ;;
+    -Wl,-rpath,/usr/local/lib/python3.10/dist-packages/torch_musa/lib)
+      arg="-Wl,-rpath,${XLLM_TORCH_MUSA_LIB}"
+      ;;
+    /usr/local/lib/python3.10/dist-packages/torch_musa/lib/*)
+      arg="${XLLM_TORCH_MUSA_LIB}/${arg##*/}"
+      ;;
+    /usr/local/lib/python3.10/dist-packages/torch/lib/*)
+      arg="${XLLM_TORCH_LIB}/${arg##*/}"
+      ;;
+    /usr/local/musa/lib/libmccl.so)
+      arg="${XLLM_MCCL_LIB}/libmccl.so"
+      ;;
+  esac
+  args+=("${arg}")
+done
+
+# Source-built TorchMUSA 2.9 leaves device libraries unresolved in
+# libmusa_kernels.so. Keep these after the TorchMUSA libraries in the final
+# link so GNU ld can resolve every backend symbol deterministically.
+args+=(
+  "${XLLM_MUSA_LIB}/libmusparse.so"
+  "${XLLM_MUSA_LIB}/libmublas.so"
+  "${XLLM_MUSA_LIB}/libmublasLt.so"
+  "${XLLM_MUSA_LIB}/libmusolver.so"
+  "${XLLM_MUSA_LIB}/libmufft.so"
+  "${XLLM_MUDNN_LIB}"
+)
+
+/usr/bin/g++ "${args[@]}"
+rc=$?
+if [ "${rc}" -ne 0 ]; then
+  # The system mcc_wrapper unconditionally exits 0 after invoking g++.
+  # Terminating it makes Ninja observe the real linker failure.
+  kill -TERM "${PPID}" 2>/dev/null || true
+fi
+exit "${rc}"
