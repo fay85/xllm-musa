@@ -460,7 +460,7 @@ TTFT 改善约 1.6%，TPOT 改善约 0.5%。3499-token 计数与 3815-token `742
 
 ### 13.3 TP custom allreduce 接入与收益
 
-xLLM 的 MUSA custom allreduce bridge 已通过正式 repo-local 产物接入：
+xLLM 的 MUSA custom allreduce bridge 已通过 repo-local 构建产物接入：
 
 `third_party/custom-all_reduce/build/libxllm_custom_ar.so`
 
@@ -484,7 +484,8 @@ Mate HC 当前流 + TP custom allreduce、64-token prompt/32-token decode 的已
 
 短 decode 已达到 TPOT `<50 ms`，但 128-token decode 随 KV 长度增长到 55.8 ms，说明 attention/KV 路径仍需优化。客户端 TTFT 包含 HTTP/SSE、tokenizer 和首个可见 chunk 等开销；服务端 TTFT 是调度器内部统计，两者不能混作同一指标。
 
-`TGS >90 tok/s` 等价于 TPOT `<11.1 ms`，比“TPOT `<50 ms`”严格得多；当前 24–25 tok/s 尚未达到，不应宣称目标完成。
+本轮短序列目标 `TGS >18 tok/s` 已达到。更早提出的 `TGS >90 tok/s` 等价于
+TPOT `<11.1 ms`，当前 24–25 tok/s 尚未达到，不能把两个目标混为一谈。
 
 ### 13.4 失败实验：custom allreduce 原地覆盖 input
 
@@ -528,30 +529,7 @@ DeepSeek-V4 的已验证 Mate AOT bundle 已部署到：
 4. 再跑 2.5K+1.5K、3.5K+1.5K、3815-token needle 和长 decode hang/stale allocation；
 5. eager 精度和性能稳定后再恢复 Graph 工作。
 
-## 13. eager T=1 HC 与 TP custom all-reduce 收敛（2026-07-26）
-
-本节覆盖 8 卡 EP8、DeepSeek-V4-Flash-FP8、eager、batch=1 的短序列优化。为避免混淆，
-本节结果使用 Mate h8 DSA decode 关闭、attention delay/sync 均为 0、Mate HC prenorm 和
-MegaMoE 开启的同一配置。它取代第 12.5 节对“当前短 decode 默认状态”的描述，但不改变
-此前长序列验收结论。
-
-### 13.1 Mate HC prenorm 改为当前 Torch MUSA stream
-
-`deepseek_v4_hc_pre.cu` 原先把 Mate TVM-FFI prenorm 放到 pooled stream，并在每层 HC 前后
-各做一次 event handoff。T=1 decode 下这些固定开销被 43 层放大。新路径在调用 AOT 前绑定
-当前 Torch MUSA stream，正常路径不再创建/等待 pooled event；异常 fallback 前同步当前流，
-保证 Torch composite fallback 不读取未完成的数据。
-
-受控结果：64-token prompt、32-token completion 的两次热请求由约 212.5--213.0 ms TPOT
-降到 75.7--76.4 ms，TGS 由约 4.70 提升到 13.1；连续计数精度通过。35-token prompt 的
-TTFT 为 711 ms，首次满足短序列 TTFT `<1 s`。该改动只处理 prenorm/HC，不改变 MoE、
-attention 或通信 fallback。
-
-逐层 profile 显示 HC 不再是首要瓶颈：多数层 `attn_prep + ffn_prep` 合计约 0.20 ms，
-而 attention 内 `o_b` 本地投影和 TP all-reduce 累计约 27.6 ms/token，占 attention profile
-约 68%。因此下一步转向 43 次 8 KiB BF16 TP all-reduce。
-
-### 13.2 custom all-reduce 独立验收
+## 14. custom all-reduce 独立验收与测试误判补充（2026-07-26）
 
 第一次运行独立 benchmark 在 `torch.ops.load_library` 阶段失败：
 
@@ -570,45 +548,22 @@ OSError: lib_ext_musa_kernels.so: cannot open shared object file
 | 1048576 | 2 MiB | 64.29 us | 185.94 us | 2.89x |
 
 日志位于 `log_fp8_0726_custom_ar_microbench_0120/`。算子支持输入输出同地址；据此
-`MusaCustomAllReduce::allreduce` 改为直接原地输出，去掉每层 `empty_like + copy_`。
-`ProcessGroup::allreduce` 已有 alias 判断，因此 MCCL fallback 和其他后端语义不变。
+曾实验性去掉每层 `empty_like + copy_`。单算子原地数值正确，但模型级结果比独立 output
+慢约 19%–23%，详见 13.4；因此最终实现仍使用独立 output tensor，不能用单算子正确性
+替代模型级性能验收。
 
 custom AR 的启用与 fallback 条件保持明确：仅单机 TP group、world size 2/4/6/8、
 FP32/FP16/BF16、weak-contiguous、字节数 16 对齐且不超过配置上限时命中；SO 缺失、初始化
 失败、shape/dtype/group 不满足时继续走 MCCL。TP 与 `moe_ep` 双 custom communicator 的
 历史死锁风险未解除，本轮只启用 TP，EP dispatch/combine 仍使用原路径。
 
-### 13.3 端到端性能和精度
-
-旧 out-of-place wrapper 的受控热请求已经达到 859/890 ms TTFT、48.6/49.1 ms TPOT、
-21.2/21.0 tok/s。原地 wrapper 全量重编后，三次独占的 64-token prompt + 32-token
-completion 结果如下；计数文本均严格为 `1 ... 16`：
-
-| run | TTFT | TPOT | TGS | count accuracy |
-|---:|---:|---:|---:|---:|
-| 1 | 856.816 ms | 49.486 ms | 20.208 tok/s | pass |
-| 2 | 809.290 ms | 49.233 ms | 20.311 tok/s | pass |
-| 3 | 841.461 ms | 49.021 ms | 20.400 tok/s | pass |
-
-结果位于 `log_fp8_0726_custom_ar_inplace_0122/count_warm{1,2,3}_64_32.json`。服务端统计与
-客户端相符，三次均满足本轮短序列门槛：TTFT `<1000 ms`、TPOT `<50 ms`、TGS `>18`。
-原地输出没有显示出超出测量抖动的额外端到端收益；保留它的理由是删除确定存在的临时
-tensor 和 copy kernel，而不是宣称新的量级提升。
-
-精度闸门：`137 / 7` 直接回答
-`19.5714285714285714285714285714285714285714285714285714285714285714...`；三次计数
-均通过，无 hang、NaN 或重复输出。测试中曾两次出现
+测试中曾两次出现
 `stream completed without a content token`，复查确认一类来自并发客户端撞到
 `MAX_CONCURRENT_REQUESTS=1`，另一类是把 benchmark 的 `--url` 错传为服务根路径而不是
 完整 `/v1/chat/completions`；直接 SSE 和修正 URL 后均通过，不归因于算子精度。
 
-### 13.4 当前边界和下一步
-
-- 本节只认证短序列 eager；没有据此宣称 2.5K/1.5K、3.5K/1.5K 或 3815-token needle
-  已达到同样 TPOT。
-- custom AR 的 `.so` 仍是仓内构建产物并依赖 TorchMUSA 动态库目录；需要继续改成正式
-  CMake 安装/RPATH 后，才能清除运行时路径和 custom-AR 环境变量，只保留 `USE_MUSA`。
-- Graph capture/replay 尚未对原地 custom AR 做 metadata/IPC 注册回归，Graph 继续关闭。
-- 当前剩余性能主要在 MegaMoE/EP 数据面和 attention 本地计算；若要求长 decode 也稳定
-  低于 50 ms，应优先接 Graph-compatible EP/DeepEP 或 piecewise decode Graph，而不是继续
-  微调 8 KiB TP all-reduce。
+服务停止时还观察到一次 master 析构阶段的
+`MUSA_ERROR_INVALID_CONTEXT (201)`；7 个 spawn worker 均先以 status 0 退出，推理请求和精度
+结果已完整落盘。该问题属于 custom AOT/IPC 资源释放顺序，不是推理 hang，但在生产化前
+仍需修复。custom AR `.so` 也仍是仓内构建产物并依赖 TorchMUSA 动态库目录；需要改成正式
+CMake 安装/RPATH，才能继续收敛运行时环境变量。
