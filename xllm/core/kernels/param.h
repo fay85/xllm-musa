@@ -547,6 +547,10 @@ struct DeepseekV4PagedAttentionDecodeParams {
   torch::Tensor block_table;
   int64_t sequence_index = 0;
   int64_t kv_len = 0;
+  // Optional replay-time KV lengths. When defined, the graph-safe MUSA decode
+  // kernel reads kv_seq_lens[sequence_index] on device instead of baking
+  // kv_len into the captured launch. Shape: [batch], dtype int32.
+  torch::Tensor kv_seq_lens;
   // If positive, only the last window_size KV rows are used.
   int64_t window_size = 0;
   // Optional compressed KV rows. Shape: [compressed_kv_len, head_dim].

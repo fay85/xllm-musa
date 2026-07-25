@@ -1766,6 +1766,7 @@ torch::Tensor DSAttentionImpl::paged_dense_attention(
     const torch::Tensor& block_table,
     int64_t sequence_index,
     int64_t kv_len,
+    const torch::Tensor& kv_seq_lens,
     const torch::Tensor& compressed_kv,
     const torch::Tensor& compressed_cache,
     const torch::Tensor& compressed_block_table,
@@ -1847,6 +1848,7 @@ torch::Tensor DSAttentionImpl::paged_dense_attention(
   params.block_table = block_table;
   params.sequence_index = sequence_index;
   params.kv_len = kv_len;
+  params.kv_seq_lens = kv_seq_lens;
   params.window_size = window_size_;
   params.compressed_kv =
       cmp_2d.defined() ? cmp_2d.to(q.dtype()).contiguous() : torch::Tensor();
@@ -3728,6 +3730,10 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
                                                 swa_block_table,
                                                 static_cast<int64_t>(seq_idx),
                                                 kv_lens[seq_idx],
+                                                attn_metadata.is_acl_graph
+                                                    ? attn_metadata
+                                                          .actual_seq_lengths_kv
+                                                    : torch::Tensor(),
                                                 cmp_seq,
                                                 paged_cmp_cache,
                                                 paged_cmp_block_table,

@@ -2014,6 +2014,7 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
         const scalar_t* __restrict__ q,
         const scalar_t* __restrict__ cache,
         const index_t* __restrict__ block_table,
+        const int32_t* __restrict__ dynamic_kv_seq_lens,
         const scalar_t* __restrict__ dense_compressed_kv,
         const scalar_t* __restrict__ compressed_cache,
         const index_t* __restrict__ compressed_block_table,
@@ -2048,6 +2049,22 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
   float* scores = shared;
   float* reduce = shared + total_len;
 
+  int64_t runtime_kv_start = kv_start;
+  int64_t runtime_kv_window_len = kv_window_len;
+  if (dynamic_kv_seq_lens != nullptr) {
+    const int64_t raw_runtime_kv_len =
+        static_cast<int64_t>(dynamic_kv_seq_lens[sequence_index]);
+    const int64_t runtime_kv_len =
+        raw_runtime_kv_len > 0 ? raw_runtime_kv_len : 0;
+    const int64_t cache_capacity = max_blocks_per_seq * block_size;
+    const int64_t effective_runtime_kv_len =
+        runtime_kv_len < cache_capacity ? runtime_kv_len : cache_capacity;
+    runtime_kv_window_len = effective_runtime_kv_len < kv_window_len
+                                ? effective_runtime_kv_len
+                                : kv_window_len;
+    runtime_kv_start = effective_runtime_kv_len - runtime_kv_window_len;
+  }
+
   constexpr int kWarpsPerBlock = kDecodeAttentionBlockSize / WARP_SIZE;
   const int warp_id = threadIdx.x / WARP_SIZE;
   const int lane = threadIdx.x % WARP_SIZE;
@@ -2057,13 +2074,17 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
     bool row_valid = true;
     const scalar_t* row = nullptr;
     if (token < kv_window_len) {
-      const int64_t flat = dsv4_paged_flat_row_from_table(block_table,
-                                                          sequence_index,
-                                                          kv_start + token,
-                                                          block_size,
-                                                          num_blocks,
-                                                          max_blocks_per_seq);
-      row_valid = flat >= 0;
+      row_valid = token < runtime_kv_window_len;
+      const int64_t flat =
+          row_valid ? dsv4_paged_flat_row_from_table(
+                          block_table,
+                          sequence_index,
+                          runtime_kv_start + token,
+                          block_size,
+                          num_blocks,
+                          max_blocks_per_seq)
+                    : int64_t{-1};
+      row_valid = row_valid && flat >= 0;
       row = row_valid ? cache + flat * row_width : cache;
     } else if (token < kv_window_len + paged_compressed_kv_len) {
       const int64_t compressed_token = token - kv_window_len;
@@ -2121,13 +2142,17 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
       bool row_valid = true;
       const scalar_t* row = nullptr;
       if (token < kv_window_len) {
-        const int64_t flat = dsv4_paged_flat_row_from_table(block_table,
-                                                            sequence_index,
-                                                            kv_start + token,
-                                                            block_size,
-                                                            num_blocks,
-                                                            max_blocks_per_seq);
-        row_valid = flat >= 0;
+        row_valid = token < runtime_kv_window_len;
+        const int64_t flat =
+            row_valid ? dsv4_paged_flat_row_from_table(
+                            block_table,
+                            sequence_index,
+                            runtime_kv_start + token,
+                            block_size,
+                            num_blocks,
+                            max_blocks_per_seq)
+                      : int64_t{-1};
+        row_valid = row_valid && flat >= 0;
         row = row_valid ? cache + flat * row_width : cache;
       } else if (token < kv_window_len + paged_compressed_kv_len) {
         const int64_t compressed_token = token - kv_window_len;
@@ -2458,6 +2483,7 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
     const torch::Tensor& block_table,
     int64_t sequence_index,
     int64_t kv_len,
+    const torch::Tensor& kv_seq_lens,
     int64_t window_size,
     const torch::Tensor& compressed_kv,
     const torch::Tensor& compressed_cache,
@@ -2484,6 +2510,20 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
       << "block_table must be int32 or int64.";
   CHECK_EQ(q.scalar_type(), cache.scalar_type()) << "q/cache dtype mismatch.";
   CHECK_EQ(q.device(), cache.device()) << "q/cache device mismatch.";
+
+  const bool has_dynamic_kv_len =
+      kv_seq_lens.defined() && kv_seq_lens.numel() > 0;
+  if (has_dynamic_kv_len) {
+    CHECK_EQ(kv_seq_lens.dim(), 1)
+        << "graph replay kv_seq_lens must be one-dimensional.";
+    CHECK_EQ(kv_seq_lens.scalar_type(), torch::kInt32)
+        << "graph replay kv_seq_lens must use int32.";
+    CHECK_EQ(kv_seq_lens.device(), q.device())
+        << "graph replay kv_seq_lens must be on the query device.";
+    CHECK(kv_seq_lens.is_contiguous())
+        << "graph replay kv_seq_lens must be contiguous.";
+    CHECK_LT(sequence_index, kv_seq_lens.numel());
+  }
 
   const int64_t num_blocks = cache.size(0);
   const int64_t block_size = cache.size(1);
@@ -2565,12 +2605,21 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
     CHECK(attn_sink.is_contiguous()) << "attn_sink must be contiguous.";
   }
 
+  const int64_t cache_capacity = max_blocks_per_seq * block_size;
   const int64_t effective_kv_len =
-      std::min<int64_t>(kv_len, max_blocks_per_seq * block_size);
+      std::min<int64_t>(kv_len, cache_capacity);
+  // A captured launch needs fixed tensor and grid shapes. Reserve the whole
+  // SWA window and let the fused kernel read the replay-time length from
+  // kv_seq_lens, masking unused rows on device.
   const int64_t kv_window_len =
-      window_size > 0 ? std::min<int64_t>(effective_kv_len, window_size)
-                      : effective_kv_len;
-  const int64_t kv_start = effective_kv_len - kv_window_len;
+      has_dynamic_kv_len
+          ? (window_size > 0 ? std::min<int64_t>(cache_capacity, window_size)
+                             : cache_capacity)
+          : (window_size > 0
+                 ? std::min<int64_t>(effective_kv_len, window_size)
+                 : effective_kv_len);
+  const int64_t kv_start =
+      has_dynamic_kv_len ? 0 : effective_kv_len - kv_window_len;
   const int64_t dense_compressed_kv_len =
       has_dense_compressed ? compressed_kv.size(0) : int64_t{0};
   const int64_t paged_compressed_kv_len =
@@ -2620,7 +2669,7 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
   torch::Tensor mate_output_for_compare;
 
 #if !defined(USE_DCU)
-  if (kv_start == 0 && paged_compressed_kv_len == 0 &&
+  if (!has_dynamic_kv_len && kv_start == 0 && paged_compressed_kv_len == 0 &&
       dense_compressed_kv_len == 0) {
     auto mate_output = try_dsv4_mate_flashmla_decode(q,
                                                      cache,
@@ -2662,8 +2711,14 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
            "XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_ALLOW_UNSAFE_LONG=1 "
            "to debug long fused decode";
   }
-  if (dsv4_paged_decode_warp_fused_enabled() && warp_fused_max_total_len > 0 &&
-      total_len <= warp_fused_max_total_len) {
+  const bool use_graph_dynamic_fused =
+      has_dynamic_kv_len && total_len <= kWarpFusedSafeMaxTotalLen;
+  CHECK(!has_dynamic_kv_len || use_graph_dynamic_fused)
+      << "graph replay paged decode exceeds the safe fixed fused capacity: "
+      << total_len;
+  if (use_graph_dynamic_fused ||
+      (dsv4_paged_decode_warp_fused_enabled() &&
+       warp_fused_max_total_len > 0 && total_len <= warp_fused_max_total_len)) {
     const dim3 fused_grid(num_heads);
     const dim3 fused_block(kDecodeAttentionBlockSize);
     const size_t shared_bytes =
@@ -2687,6 +2742,9 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
                     q.data_ptr<scalar_t>(),
                     cache.data_ptr<scalar_t>(),
                     block_table_contig.data_ptr<int32_t>(),
+                    has_dynamic_kv_len
+                        ? kv_seq_lens.data_ptr<int32_t>()
+                        : nullptr,
                     has_dense_compressed ? compressed_kv.data_ptr<scalar_t>()
                                          : nullptr,
                     has_paged_compressed ? compressed_cache.data_ptr<scalar_t>()
@@ -2721,6 +2779,9 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
                     q.data_ptr<scalar_t>(),
                     cache.data_ptr<scalar_t>(),
                     block_table_contig.data_ptr<int64_t>(),
+                    has_dynamic_kv_len
+                        ? kv_seq_lens.data_ptr<int32_t>()
+                        : nullptr,
                     has_dense_compressed ? compressed_kv.data_ptr<scalar_t>()
                                          : nullptr,
                     has_paged_compressed ? compressed_cache.data_ptr<scalar_t>()
@@ -2934,6 +2995,7 @@ torch::Tensor deepseek_v4_paged_attention_decode(
       block_table,
       sequence_index,
       kv_len,
+      torch::Tensor(),
       window_size,
       compressed_kv,
       torch::Tensor(),

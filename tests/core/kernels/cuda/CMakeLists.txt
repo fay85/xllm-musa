@@ -68,6 +68,15 @@ cc_test(
     glog::glog
 )
 
+if(XLLM_TORCH_MUSA)
+  # The standalone test embeds Python only to obtain correctly keyed
+  # PrivateUse1 tensors from torch_musa; product kernels do not depend on this.
+  target_link_libraries(deepseek_v4_paged_attention_decode_test PRIVATE
+    musa_python
+    torch_python
+  )
+endif()
+
 cc_test(
   NAME
     deepseek_v4_paged_compressed_attention_decode_test

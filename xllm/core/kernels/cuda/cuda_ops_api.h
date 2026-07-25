@@ -102,6 +102,7 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
     const torch::Tensor& block_table,
     int64_t sequence_index,
     int64_t kv_len,
+    const torch::Tensor& kv_seq_lens,
     int64_t window_size,
     const torch::Tensor& compressed_kv,
     const torch::Tensor& compressed_cache,
