@@ -33,6 +33,10 @@ limitations under the License.
 #include <framework/core/MLUStream.h>
 #elif (defined(USE_CUDA) || defined(USE_ILU)) && !defined(XLLM_TORCH_MUSA)
 #include <c10/cuda/CUDAStream.h>
+#elif defined(USE_CUDA) && defined(XLLM_TORCH_MUSA) && defined(__MUSACC__)
+// mcc maps the CUDA-compatible c10 API to MUSA. Including MUSAGuard as well
+// would define the mapped stream types twice with PyTorch 2.9.
+#include <c10/cuda/CUDAStream.h>
 #elif defined(USE_CUDA)
 #include <c10/musa/MUSAGuard.h>  // 0526: do not include MUSAStream.h
 #elif defined(USE_MUSA)
@@ -50,6 +54,8 @@ using PlatformStream = c10_npu::NPUStream;
 #elif defined(USE_MLU)
 using PlatformStream = torch_mlu::MLUStream;
 #elif (defined(USE_CUDA) || defined(USE_ILU)) && !defined(XLLM_TORCH_MUSA)
+using PlatformStream = c10::cuda::CUDAStream;
+#elif defined(USE_CUDA) && defined(XLLM_TORCH_MUSA) && defined(__MUSACC__)
 using PlatformStream = c10::cuda::CUDAStream;
 #elif defined(USE_CUDA) || defined(USE_MUSA)
 using PlatformStream = c10::musa::MUSAStream;

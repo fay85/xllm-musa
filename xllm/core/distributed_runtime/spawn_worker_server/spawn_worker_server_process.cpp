@@ -15,11 +15,21 @@ limitations under the License.
 
 #include <gflags/gflags.h>
 #include <glog/logging.h>
+#include <torch/torch.h>
 
 #include <cstdint>
 #include <cstdlib>
 
 #include "spawn_worker_server.h"
+
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+namespace at {
+struct MUSAHooksInterface;
+namespace detail {
+const MUSAHooksInterface& getMUSAHooks();
+}  // namespace detail
+}  // namespace at
+#endif
 
 // Worker argv from engine process:
 // @master_node_addr
@@ -59,6 +69,16 @@ int main(int argc, char* argv[]) {
         << argc;
     return 1;
   }
+
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  // A spawned worker is a fresh process and never executes xllm's main().
+  // Reproduce torch_musa's native backend registration before parsing a
+  // "musa:N" device or constructing worker threads.
+  if (!c10::is_privateuse1_backend_registered()) {
+    c10::register_privateuse1_backend("musa");
+  }
+  (void)at::detail::getMUSAHooks();
+#endif
 
   std::string master_node_addr = std::string(argv[1]);
   int32_t local_rank = static_cast<int32_t>(atoi(argv[2]));

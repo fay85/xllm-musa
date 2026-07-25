@@ -507,8 +507,13 @@ const MUSAHooksInterface& getMUSAHooks();
 }  // namespace at
 namespace {
 void xllm_musa_backend_init() {
+  if (!c10::is_privateuse1_backend_registered()) {
+    c10::register_privateuse1_backend("musa");
+  }
   (void)at::detail::getMUSAHooks();
-  LOG(INFO) << "[xllm_musa_backend_init] registered torch_musa PrivateUse1 hooks";
+  LOG(INFO) << "[xllm_musa_backend_init] registered torch_musa PrivateUse1 "
+               "backend name="
+            << c10::get_privateuse1_backend() << " and hooks";
 }
 }  // namespace
 #endif

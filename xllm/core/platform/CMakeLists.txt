@@ -28,6 +28,7 @@ cc_library(
     device_name_utils.cpp
     vmm_api.cpp
     shared_vmm_allocator.cpp
+    $<$<BOOL:${XLLM_TORCH_MUSA}>:musa/torch_abi_compat.cpp>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_layer_synchronizer.cpp>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_tensor_alloc.cpp>
     $<$<AND:$<BOOL:${USE_CUDA}>,$<NOT:$<BOOL:${XLLM_TORCH_MUSA}>>>:cuda_profiler.cpp>
