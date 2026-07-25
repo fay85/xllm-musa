@@ -1580,6 +1580,22 @@ class DeepseekV4ModelImpl
   }
 
   torch::Tensor hc_head(const torch::Tensor& x) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+    if (x.dim() == 3 && x.size(0) > 0 && x.size(0) <= 64 &&
+        x.size(1) == 4 && x.size(2) == 4096 && x.is_contiguous() &&
+        hc_head_fn_.scalar_type() == torch::kFloat32 &&
+        hc_head_fn_.is_contiguous() && hc_head_scale_.is_contiguous() &&
+        hc_head_base_.is_contiguous()) {
+      kernel::DeepseekV4HcHeadParams params;
+      params.residual = x;
+      params.weight = hc_head_fn_;
+      params.scale = hc_head_scale_;
+      params.base = hc_head_base_;
+      params.norm_eps = norm_eps_;
+      params.hc_eps = hc_eps_;
+      return kernel::deepseek_v4_hc_head(params);
+    }
+#endif
     auto x_float = x.to(torch::kFloat32);
     auto x_flatten = x_float.flatten(-2, -1);
     auto rsqrt = torch::rsqrt(x_flatten.pow(2).mean(-1, true) + norm_eps_);

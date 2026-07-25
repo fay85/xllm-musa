@@ -102,6 +102,8 @@ torch::Tensor deepseek_v4_hc_pre_combine(
 
 torch::Tensor deepseek_v4_hc_post(DeepseekV4HcPostParams& params);
 
+torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params);
+
 torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params);
 
 torch::Tensor moe_fp8_blockwise_grouped_gemm(

@@ -28,6 +28,9 @@ limitations under the License.
 #include "cuda/gated_delta_fallback.h"
 #include "cuda/gdn_ops.h"
 #include "cuda/mate_gdn_ops.h"
+#if defined(XLLM_TORCH_MUSA)
+#include "musa/musa_ops_api.h"
+#endif
 #elif defined(USE_ILU)
 #include "ilu/ilu_ops_api.h"
 #elif defined(USE_MUSA)
@@ -114,15 +117,7 @@ int64_t dsv4_musa_fused_hc_pre_max_tokens() {
 }
 
 bool dsv4_musa_fused_hc_post_enabled() {
-  static const bool enabled = []() {
-    const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_POST");
-    if (env == nullptr || std::string(env).empty()) {
-      return false;
-    }
-    return std::string(env) != "0" && std::string(env) != "false" &&
-           std::string(env) != "FALSE";
-  }();
-  return enabled;
+  return true;
 }
 
 bool dsv4_musa_fused_hc_prefill_rsqrt_enabled() {
@@ -762,6 +757,20 @@ torch::Tensor deepseek_v4_hc_post(DeepseekV4HcPostParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   return cuda::deepseek_v4_hc_post(
       params.x, params.residual, params.post, params.comb, params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return musa::deepseek_v4_hc_head(params.residual,
+                                   params.weight,
+                                   params.scale,
+                                   params.base,
+                                   params.norm_eps,
+                                   params.hc_eps,
+                                   params.output);
 #else
   NOT_IMPLEMENTED();
 #endif

@@ -638,6 +638,20 @@ struct DeepseekV4HcPostParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct DeepseekV4HcHeadParams {
+  // Final HyperConnection residual streams. Shape:
+  // [num_tokens, hc_mult, hidden_size].
+  torch::Tensor residual;
+  // Final HC projection. Shape: [hc_mult, hc_mult * hidden_size], fp32.
+  torch::Tensor weight;
+  // Sigmoid scale and bias. Shape: [1] and [hc_mult], fp32.
+  torch::Tensor scale;
+  torch::Tensor base;
+  double norm_eps = 1e-6;
+  double hc_eps = 1e-6;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
 struct DeepseekV4GateGemvParams {
   // Decode activations. Shape: [num_tokens, hidden_size], normally BF16.
   torch::Tensor input;

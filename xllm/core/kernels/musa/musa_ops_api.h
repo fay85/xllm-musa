@@ -70,4 +70,13 @@ void batch_decode(torch::Tensor& float_workspace_buffer,
                   std::optional<torch::Tensor>& output_lse,
                   bool enable_cuda_graph);
 
+torch::Tensor deepseek_v4_hc_head(
+    const torch::Tensor& residual,
+    const torch::Tensor& weight,
+    const torch::Tensor& scale,
+    const torch::Tensor& base,
+    double norm_eps,
+    double hc_eps,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
 }  // namespace xllm::kernel::musa

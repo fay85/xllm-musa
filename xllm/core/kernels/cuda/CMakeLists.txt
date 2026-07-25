@@ -154,6 +154,11 @@ set(CUDA_SOURCE_FILES
   kernel_musa_compat.cpp
 )
 
+if(XLLM_TORCH_MUSA)
+  list(APPEND CUDA_SOURCE_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_hc_head.cu)
+endif()
+
 
 set(_XLLM_CUTLASS_HDRS
   cutlass_w8a8/c3x/cutlass_gemm_caller.cuh
