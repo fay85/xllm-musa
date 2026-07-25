@@ -583,8 +583,11 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
         auto& workspace = get_mate_hc_workspace(x, tokens, mix_hc);
         auto x_flat = x.reshape({tokens, hc_mult * dim});
 #if defined(XLLM_TORCH_MUSA)
-        bind_musa_tvmffi_stream(x.device());
-        wait_musa_ffi_stream_for_current(x.device());
+        // Keep the prenorm AOT and the fused HC finish on the same Torch MUSA
+        // stream.  The current-stream binder deliberately accepts the null
+        // handle used by MUSA's valid default stream, so no pooled-stream
+        // event handoff is needed for every decoder layer.
+        bind_musa_tvmffi_current_stream(x.device());
         try {
           function.value()(to_ffi_tensor(x_flat),
                            to_ffi_tensor(hc_fn),
@@ -592,10 +595,9 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                            to_ffi_tensor(workspace.sqr_sum_partials),
                            kMateHcPrenormSplits);
         } catch (...) {
-          sync_musa_ffi_stream(x.device());
+          sync_current_musa_stream(x.device());
           throw;
         }
-        wait_current_musa_stream_for_ffi(x.device());
 #else
         bind_tvmffi_stream_to_current_torch_stream(x.device());
         function.value()(to_ffi_tensor(x_flat),
@@ -641,12 +643,12 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                 comb_flat.reshape(comb_shape)};
       } catch (const c10::Error& error) {
 #if defined(XLLM_TORCH_MUSA)
-        sync_musa_ffi_stream(x.device());
+        sync_current_musa_stream(x.device());
 #endif
         log_mate_hc_fallback_once(error.what_without_backtrace());
       } catch (const std::exception& error) {
 #if defined(XLLM_TORCH_MUSA)
-        sync_musa_ffi_stream(x.device());
+        sync_current_musa_stream(x.device());
 #endif
         log_mate_hc_fallback_once(error.what());
       }
