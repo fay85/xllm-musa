@@ -324,3 +324,27 @@ did you mean 'MP31_BULK_COPY_G2S'?
 3. DSA：C4/C128 prefill AOT 已构建、独立验收并完成 8 卡模型命中；h8 decode 因正确性所需的逐层同步而继续 gate；
 4. 下一步：在保持 h8 decode 关闭的可信 eager 配置上继续 Graph replay，优先消除 metadata host 调度和大量小 kernel launch；
 5. 最后统一回归短题、长 decode、3815-token needle 与 3.5K+1.5K 性能。
+
+## 11. P1 Graph replay 当前结果（2026-07-25 更新）
+
+Graph C1/SWA 的动态 metadata 已完成一轮正确性修复。根因不是单一 attention kernel，而是 Graph batch、累计长度 ABI、capture 内 dtype 转换和 MegaMoE capture 前资源初始化共同造成。干净重编后的 EP8 短数学题连续 3/3 输出：
+
+```text
+19.571428571428571428571428571428
+```
+
+默认 custom all-reduce 关闭时，三次热请求为 TTFT 425–444 ms、TPOT 461.3–461.7 ms、TGS 2.4 tok/s。custom all-reduce 隔离仅把 TPOT 降到 443.0 ms、TGS 提到 2.5 tok/s，约 4% 收益，不能解决主要回退。
+
+临时 MUSA event/host wall profile 已在完成后从源码删除。结果显示：input prepare 小于约 1.1 ms，packed metadata 约 1.2–2.0 ms，LM head 约 17–21 ms，sampler 小于 1 ms；主要时间位于 `musaGraphLaunch` 后的 completion wait，默认约 440–458 ms。device event 只记录约 176–179 ms，存在约 260 ms 的 host/device 观测缺口。下一优先级不再是继续压缩 metadata copy，而是隔离 Graph 内 43 层 MegaMoE 的 EP dispatch/combine、MCCL 节点和 rank arrival。
+
+当前门禁状态：
+
+- TTFT `<1 s`：短序列已达到；
+- TPOT `<50 ms`：未达到；
+- TGS `>90 tok/s`：未达到；
+- 3.5K prefill + 1.5K decode：未验证；
+- 3815-token needle：未验证；
+- C4/C128/indexer Graph replay：未认证；
+- 服务退出：请求和 worker 正常结束后 master 仍出现一次退出码 139，需要独立修复。
+
+下一步按“Graph 通信隔离 -> Graph-compatible EP 或分段 decode Graph -> 同构 eager/Graph A/B -> 长序列 metadata 与精度闸门”推进。Graph 继续显式启用，eager 仍是当前生产可信默认。
