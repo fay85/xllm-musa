@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <tvm/ffi/extra/stl.h>
 
+#include <exception>
 #include <tuple>
 
 #include "utils.h"
@@ -149,16 +150,50 @@ torch::Tensor moe_fp8_blockwise_grouped_gemm(
   auto ragged_tokens_info_contig = ragged_tokens_info.contiguous();
   auto out_contig = out.contiguous();
 
-  bind_tvmffi_stream_to_current_torch_stream(input_contig.device());
-  auto run = get_function(uri, "ragged_moe_gemm_8bit");
-  run(std::make_tuple(to_ffi_tensor(input_contig),
-                      to_ffi_tensor(input_scale_contig)),
-      std::make_tuple(to_ffi_tensor(weight_contig),
-                      to_ffi_tensor(weight_scale_contig)),
-      to_ffi_tensor(ragged_tokens_info_contig),
-      scale_granularity_mnk,
-      to_ffi_tensor(out_contig),
-      alignment_m);
+  try {
+    const auto invoke = [&]() {
+      auto run = get_function(uri, "ragged_moe_gemm_8bit");
+      run(std::make_tuple(to_ffi_tensor(input_contig),
+                          to_ffi_tensor(input_scale_contig)),
+          std::make_tuple(to_ffi_tensor(weight_contig),
+                          to_ffi_tensor(weight_scale_contig)),
+          to_ffi_tensor(ragged_tokens_info_contig),
+          scale_granularity_mnk,
+          to_ffi_tensor(out_contig),
+          alignment_m);
+    };
+#if defined(XLLM_TORCH_MUSA)
+    // Torch kernels and Mate TVM-FFI kernels use different MUSA streams on
+    // S5000. Order metadata/quantization before Mate and Mate output before
+    // SwiGLU/restore without a device-wide synchronize.
+    bind_musa_tvmffi_stream(input_contig.device());
+    wait_musa_ffi_stream_for_current(input_contig.device());
+    try {
+      invoke();
+    } catch (...) {
+      sync_musa_ffi_stream(input_contig.device());
+      throw;
+    }
+    wait_current_musa_stream_for_ffi(input_contig.device());
+#else
+    bind_tvmffi_stream_to_current_torch_stream(input_contig.device());
+    invoke();
+#endif
+    LOG_FIRST_N(INFO, 1)
+        << "[DSV4_MUSA_FP8_MOE] Mate ragged_moe_gemm_8bit active: uri="
+        << uri << " M=" << m << " N=" << n << " K=" << k
+        << " alignment_m=" << alignment_m;
+  } catch (const c10::Error& error) {
+    LOG(WARNING) << "[DSV4_MUSA_FP8_MOE] Mate ragged GEMM unavailable; "
+                    "using per-expert fallback: "
+                 << error.what_without_backtrace();
+    return torch::Tensor();
+  } catch (const std::exception& error) {
+    LOG(WARNING) << "[DSV4_MUSA_FP8_MOE] Mate ragged GEMM unavailable; "
+                    "using per-expert fallback: "
+                 << error.what();
+    return torch::Tensor();
+  }
 
   if (!out.is_contiguous()) {
     out.copy_(out_contig);

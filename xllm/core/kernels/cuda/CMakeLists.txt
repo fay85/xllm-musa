@@ -118,6 +118,7 @@ set(CUDA_SOURCE_FILES
   deepseek_v4_fp8_roundtrip.cu
   deepseek_v4_rope.cu
   deepseek_v4_gate_gemv.cu
+  deepseek_v4_shared_expert_gate.cu
   deepseek_v4_hc_pre.cu
   fp4_dequantize.cu
   moe_fp4_preformat.cu
@@ -156,6 +157,7 @@ set(CUDA_SOURCE_FILES
 
 if(XLLM_TORCH_MUSA)
   list(APPEND CUDA_SOURCE_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_fp8_moe_metadata.cu
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_hc_head.cu)
 endif()
 

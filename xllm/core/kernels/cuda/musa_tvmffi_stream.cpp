@@ -91,6 +91,28 @@ void bind_musa_tvmffi_stream(const torch::Device& device) {
   set_tvmffi_stream_handle(device.index(), stream);
 }
 
+void bind_musa_tvmffi_current_stream(const torch::Device& device) {
+  if (!is_torch_musa_device(device)) {
+    return;
+  }
+  c10::musa::MUSAGuard device_guard(device.index());
+  const c10::musa::MUSAStream musa_stream =
+      c10::musa::getCurrentMUSAStream(device.index());
+  // A nullptr handle denotes the valid MUSA default stream. Always update the
+  // FFI TLS entry so a previous pooled-stream binding cannot remain active.
+  void* const stream = reinterpret_cast<void*>(musa_stream.stream());
+  set_tvmffi_stream_handle(device.index(), stream);
+}
+
+void* get_musa_tvmffi_stream_handle(const torch::Device& device) {
+  if (!is_torch_musa_device(device)) {
+    return nullptr;
+  }
+  c10::musa::MUSAGuard device_guard(device.index());
+  return reinterpret_cast<void*>(
+      get_or_create_tvmffi_musa_stream(device.index()).stream());
+}
+
 void wait_musa_ffi_stream_for_current(const torch::Device& device) {
   if (!is_torch_musa_device(device)) {
     return;
@@ -154,6 +176,12 @@ MusaTvmffiStreamGuard::~MusaTvmffiStreamGuard() {
 namespace xllm::kernel::cuda {
 
 void bind_musa_tvmffi_stream(const torch::Device& /*device*/) {}
+
+void bind_musa_tvmffi_current_stream(const torch::Device& /*device*/) {}
+
+void* get_musa_tvmffi_stream_handle(const torch::Device& /*device*/) {
+  return nullptr;
+}
 
 void wait_musa_ffi_stream_for_current(const torch::Device& /*device*/) {}
 

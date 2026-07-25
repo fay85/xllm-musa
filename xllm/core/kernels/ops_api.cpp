@@ -668,6 +668,7 @@ torch::Tensor deepseek_v4_paged_attention_decode(
       params.block_table,
       params.sequence_index,
       params.kv_len,
+      params.kv_seq_lens,
       params.window_size,
       params.compressed_kv,
       params.compressed_cache,
@@ -785,6 +786,18 @@ torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params) {
 #endif
 }
 
+torch::Tensor deepseek_v4_shared_expert_gate(
+    DeepseekV4SharedExpertGateParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_shared_expert_gate(params.hidden_states,
+                                              params.gate_weight,
+                                              params.shared_output,
+                                              params.routed_output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
     MoeFp8BlockwiseGroupedGemmParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
@@ -803,10 +816,44 @@ torch::Tensor moe_fp8_blockwise_grouped_gemm(
 #endif
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v4_fp8_moe_prepare(DeepseekV4Fp8MoePrepareParams& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return musa::deepseek_v4_fp8_moe_prepare(params.input,
+                                           params.sorted_assignment,
+                                           params.expert_counts,
+                                           params.topk,
+                                           params.alignment_m,
+                                           params.max_padded_assignments);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_fp8_moe_restore(
+    DeepseekV4Fp8MoeRestoreParams& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return musa::deepseek_v4_fp8_moe_restore(params.sorted_output,
+                                           params.padded_assignment,
+                                           params.num_assignments);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
 torch::Tensor fp8_blockwise_linear(Fp8BlockwiseLinearParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   return cuda::fp8_blockwise_linear(
       params.input, params.weight, params.weight_scale, params.output_dtype);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fp8_blockwise_quantize(
+    const torch::Tensor& input) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::fp8_blockwise_quantize(input);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1931,10 +1978,20 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
     comb = torch::softmax(comb_logits * hc_scale[2] + comb_base,
                           /*dim=*/-1) +
            params.hc_eps;
-    comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
+    // TorchMUSA 2.9 div.Tensor silently leaves the numerator unchanged for
+    // the broadcast shape [tokens, hc_mult, hc_mult] / [tokens, 1, hc_mult].
+    // Multiplication by the reciprocal preserves the Sinkhorn normalization
+    // on both TorchMUSA 2.7 and 2.9.
+    comb = comb *
+           (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps)
+               .reciprocal();
     for (int64_t i = 1; i < params.hc_sinkhorn_iters; ++i) {
-      comb = comb / (comb.sum(/*dim=*/-1, /*keepdim=*/true) + params.hc_eps);
-      comb = comb / (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps);
+      comb = comb *
+             (comb.sum(/*dim=*/-1, /*keepdim=*/true) + params.hc_eps)
+                 .reciprocal();
+      comb = comb *
+             (comb.sum(/*dim=*/-2, /*keepdim=*/true) + params.hc_eps)
+                 .reciprocal();
     }
   }
 

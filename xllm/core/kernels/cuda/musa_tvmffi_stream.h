@@ -30,6 +30,15 @@ inline bool is_torch_musa_device(const torch::Device& device) {
 
 void bind_musa_tvmffi_stream(const torch::Device& device);
 
+// Bind TVM-FFI launches to the current Torch MUSA stream. The MUSA default
+// stream has handle 0, represented as nullptr; that is a valid stream and must
+// still be registered with TVM-FFI.
+void bind_musa_tvmffi_current_stream(const torch::Device& device);
+
+// Returns the process-local pooled stream bound to TVM-FFI.  This is exposed
+// for MUSA-only profiling/ordering helpers; callers must not destroy it.
+void* get_musa_tvmffi_stream_handle(const torch::Device& device);
+
 void wait_musa_ffi_stream_for_current(const torch::Device& device);
 
 void wait_current_musa_stream_for_ffi(const torch::Device& device);

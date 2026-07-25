@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "ATen/Tensor.h"
@@ -69,6 +70,19 @@ void batch_decode(torch::Tensor& float_workspace_buffer,
                   torch::Tensor& output,
                   std::optional<torch::Tensor>& output_lse,
                   bool enable_cuda_graph);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v4_fp8_moe_prepare(const torch::Tensor& input,
+                            const torch::Tensor& sorted_assignment,
+                            const torch::Tensor& expert_counts,
+                            int64_t topk,
+                            int64_t alignment_m,
+                            int64_t max_padded_assignments);
+
+torch::Tensor deepseek_v4_fp8_moe_restore(
+    const torch::Tensor& sorted_output,
+    const torch::Tensor& padded_assignment,
+    int64_t num_assignments);
 
 torch::Tensor deepseek_v4_hc_head(
     const torch::Tensor& residual,

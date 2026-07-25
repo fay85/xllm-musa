@@ -106,10 +106,22 @@ torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params);
 
 torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params);
 
+torch::Tensor deepseek_v4_shared_expert_gate(
+    DeepseekV4SharedExpertGateParams& params);
+
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
     MoeFp8BlockwiseGroupedGemmParams& params);
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v4_fp8_moe_prepare(DeepseekV4Fp8MoePrepareParams& params);
+
+torch::Tensor deepseek_v4_fp8_moe_restore(
+    DeepseekV4Fp8MoeRestoreParams& params);
+
 torch::Tensor fp8_blockwise_linear(Fp8BlockwiseLinearParams& params);
+
+std::tuple<torch::Tensor, torch::Tensor> fp8_blockwise_quantize(
+    const torch::Tensor& input);
 
 torch::Tensor quantize(NpuQuantizeParams& params);
 

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -31,6 +32,8 @@ limitations under the License.
 
 namespace xllm {
 namespace layer {
+
+class DeepseekV4MegaMoeBuffer;
 
 class DeepseekV4MoEImpl : public torch::nn::Module {
  public:
@@ -52,7 +55,20 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   void load_experts(const StateDict& state_dict);
   torch::Tensor apply_expert(const torch::Tensor& input,
                              int64_t local_expert_id) const;
+  torch::Tensor apply_fp8_expert_reference(
+      const torch::Tensor& input,
+      const torch::Tensor& expert_weight,
+      int64_t local_expert_id) const;
+  torch::Tensor forward_grouped_fp8(
+      const torch::Tensor& input,
+      const torch::Tensor& local_ids,
+      const torch::Tensor& topk_weights) const;
+  torch::Tensor forward_mega_moe(const torch::Tensor& input,
+                                const torch::Tensor& topk_ids,
+                                const torch::Tensor& topk_weights);
+  bool prepare_mega_moe_weights();
   void ensure_dense_expert_storage();
+  void ensure_fp8_expert_storage();
   void ensure_packed_fp4_expert_storage();
   void maybe_preformat_flashinfer_fp4_experts();
   bool try_load_packed_fp4_experts(const StateDict& state_dict,
@@ -60,8 +76,16 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
                                    const std::string& w2_prefix,
                                    int64_t rank,
                                    int64_t world_size);
+  bool try_load_fp8_experts(const StateDict& state_dict,
+                            const std::vector<std::string>& w13_prefixes,
+                            const std::string& w2_prefix,
+                            int64_t rank,
+                            int64_t world_size);
   bool fp4_experts_loaded() const {
     return w13_packed_is_loaded_ && w2_packed_is_loaded_;
+  }
+  bool fp8_experts_loaded() const {
+    return w13_fp8_is_loaded_ && w2_fp8_is_loaded_;
   }
 
   int64_t num_total_experts_ = 0;
@@ -83,6 +107,7 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   bool shared_expert_gate_is_loaded_ = false;
 
   bool packed_fp4_experts_detected_ = false;
+  bool fp8_experts_detected_ = false;
   torch::Tensor w13_packed_;
   torch::Tensor w13_scale_;
   torch::Tensor w13_scale_fp8_;
@@ -98,6 +123,22 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   bool flashinfer_fp4_preformatted_ = false;
   bool w13_packed_is_loaded_ = false;
   bool w2_packed_is_loaded_ = false;
+  torch::Tensor w13_fp8_;
+  torch::Tensor w13_fp8_scale_;
+  torch::Tensor w2_fp8_;
+  torch::Tensor w2_fp8_scale_;
+  torch::Tensor mega_w13_fp8_;
+  torch::Tensor mega_w13_fp8_scale_;
+  std::shared_ptr<DeepseekV4MegaMoeBuffer> mega_moe_buffer_;
+  bool mega_moe_failed_ = false;
+  bool w13_fp8_is_loaded_ = false;
+  bool w2_fp8_is_loaded_ = false;
+  std::vector<torch::Tensor> w1_fp8_list_;
+  std::vector<torch::Tensor> w3_fp8_list_;
+  std::vector<torch::Tensor> w1_fp8_scale_list_;
+  std::vector<torch::Tensor> w3_fp8_scale_list_;
+  std::vector<torch::Tensor> w2_fp8_list_;
+  std::vector<torch::Tensor> w2_fp8_scale_list_;
   std::vector<torch::Tensor> w1_packed_list_;
   std::vector<torch::Tensor> w3_packed_list_;
   std::vector<torch::Tensor> w1_scale_list_;
