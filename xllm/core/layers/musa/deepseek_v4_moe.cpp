@@ -1812,7 +1812,7 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   bool used_fp8_reference = false;
   const bool fp8_optimized_requested =
       fp8_experts_loaded() && dsv4_musa_mate_fp8_moe_enabled();
-  if (fp8_optimized_requested && !input_params.enable_graph) {
+  if (fp8_optimized_requested) {
     output = forward_mega_moe(input_2d, ids_2d, weights_2d);
     used_mega_moe = output.defined();
   }
@@ -1897,12 +1897,16 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   torch::Tensor ids_long;
   torch::Tensor local_ids;
   if (!output.defined()) {
-    ids_long = ids_2d.to(torch::kLong);
-    local_ids = ids_long.to(torch::kInt32).contiguous();
-    auto valid_mask =
-        local_ids.ge(start_expert_id_)
-            .logical_and(
-                local_ids.lt(start_expert_id_ + num_experts_per_rank_));
+    // Fused MUSA gate kernels already return int32 expert ids.  Avoid the
+    // redundant int32 -> int64 -> int32 copies: besides wasting two launches,
+    // TorchMUSA lowers the conversion through copy_, which is illegal while a
+    // graph stream is being captured.
+    local_ids = ids_2d.scalar_type() == torch::kInt32
+                    ? contiguous_if_needed(ids_2d)
+                    : contiguous_if_needed(ids_2d.to(torch::kInt32));
+    auto valid_mask = local_ids.ge(start_expert_id_)
+                          .logical_and(local_ids.lt(start_expert_id_ +
+                                                    num_experts_per_rank_));
     local_ids = torch::where(valid_mask,
                              local_ids - start_expert_id_,
                              torch::full_like(local_ids, -1));
@@ -1918,8 +1922,12 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   }
 
   if (!output.defined() && fp8_experts_loaded() &&
-      (dsv4_musa_fp8_moe_reference_enabled() ||
-       fp8_optimized_requested)) {
+      (dsv4_musa_fp8_moe_reference_enabled() || fp8_optimized_requested)) {
+    if (!ids_long.defined()) {
+      ids_long = ids_2d.scalar_type() == torch::kInt64
+                     ? contiguous_if_needed(ids_2d)
+                     : ids_2d.to(torch::kLong);
+    }
     output = torch::zeros({input_2d.size(0), input_2d.size(1)},
                           input_2d.options().dtype(torch::kFloat32));
     auto ids_cpu = ids_long.to(torch::kCPU).contiguous();
@@ -2017,6 +2025,11 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   }
 
   if (!output.defined()) {
+    if (!ids_long.defined()) {
+      ids_long = ids_2d.scalar_type() == torch::kInt64
+                     ? contiguous_if_needed(ids_2d)
+                     : ids_2d.to(torch::kLong);
+    }
     output = torch::zeros_like(input_2d);
     auto ids_cpu = ids_long.to(torch::kCPU).contiguous();
     std::vector<std::vector<int64_t>> token_indices(num_experts_per_rank_);
