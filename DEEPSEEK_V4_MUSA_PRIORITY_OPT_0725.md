@@ -237,3 +237,90 @@ kernel 本体不是主要耗时。当前流修复和 fused pre-dispatch 已把 T
 - 精度题：`计算 137/7，给出小数结果。`
 
 构建时显式设置本机 Torch 路径解决 `torch_python` 链接搜索；这只属于构建工具链参数，不是新的模型运行时依赖。
+
+## 9. P0 DSA C4/C128/h8 AOT 接入与验收
+
+### 9.1 donor、构建修复与产物
+
+本轮只参考用户指定的 donor：
+
+`/data/nfs_shared/jiaming.wang/test/workspace_fp8/mate`
+
+三个 builder 新增 `--mate-root`，并在 manifest 中记录 donor 根目录、Git commit 和 dirty 状态，避免 Python 环境中另一个 Mate checkout 被静默导入。MUSA 5.1 已内建 `__musa_lma_wait`，旧兼容头再次定义会报：
+
+`definition of builtin function '__musa_lma_wait'`
+
+`musa51_tilelang_compat.h` 改为通过 `__has_builtin(__musa_lma_wait)` 判断，仅在编译器没有 builtin 时提供兼容实现。以下产物已从 `workspace_fp8/mate` 成功构建到：
+
+`/data/nfs_shared/jiaming.wang/test/workspace_fp8/working/.cache/mate/0.2.4/mp31/cached_ops`
+
+- `dsa_model1_prefill_h8_topk512_pack8.so`：C128 prefill；
+- `dsa_model1_c4_prefill_h16_topk640.so`：C4 prefill，EP8 的本地 h8 通过 h16 ABI 执行；
+- `dsa_model1_h8_topk512_extra128_bs128.so`：h8 sparse decode。
+
+decode smoke 不再从当前 dirty Mate 源码现场重编 `mla_ops`，而是显式加载同一 ops root 下已经部署的 `mla_ops/mla_ops.so`。这使单测验证的是正式部署组合，也避免测试过程被 donor 的无关 JIT 编译失败阻断。
+
+### 9.2 独立算子正确性与性能
+
+所有数据均在 MUSA 设备上与 Torch reference 比较：
+
+| 算子 | shape | 最大误差 | AOT | Torch reference | 加速比 |
+|---|---|---:|---:|---:|---:|
+| C128 prefill | seq=512, h8 | output 0.007773；logit 0.000005；LSE 0.000001 | 0.065 ms | 0.908 ms | 13.98x |
+| C4 prefill | seq=512, h16 | output 0.000548；logit 0；LSE 0.000001 | 0.134 ms | 1.162 ms | 8.68x |
+| sparse decode | h8, topk=512+128 | output 0.000061 | 0.02853 ms | 0.18686 ms | 6.55x |
+
+h8 decode 额外执行了 C128 prefill AOT 预加载和 decode AOT 重复加载两次，未发现 URI registry 冲突。
+
+### 9.3 模型级命中、精度与 fallback
+
+8 卡 EP8、eager、custom allreduce 关闭、h8 decode 关闭时，使用 1219-token prompt 强制 compressed-attention prefill。日志确认 8 个 rank 的对应层均命中：
+
+```text
+[DSV4_MATE_C4_PREFILL_OK] seq=1219 heads=8 abi_heads=16 compressed=304
+[DSV4_MATE_PREFILL_OK] seq=1219 heads=8 compiled_compressed_kv_len=512 redundant_runs=1
+```
+
+最终数学题答案为 `19.57142857142857`，说明 C4 与 C128 同时接入后的短 decode 输出正确。去掉 trace 后三个请求均正确；首个请求包含 AOT/工作区初始化，TTFT 16.85 s，后两个热请求 TTFT 8.03–8.09 s。
+
+关闭 C4/C128 AOT 后，相同 1219-token 请求超过 120 s 仍未向客户端完成返回，并占住唯一并发槽；停止客户端后服务端请求也没有及时取消，只能终止本轮服务。该对照不能给出完整 fallback TTFT，但已证明 Torch composite compressed-prefill 不是可接受的性能路径。退出/取消 hang 作为独立运行时问题保留，不归因于 AOT。
+
+当前 fallback/gate：
+
+- C128：仅 BF16、contiguous、head_dim=512、本地 heads=8/16、`compressed_rows=floor(seq/128)` 且序列不超过验证上限；先查精确 compressed-length URI，再退到编译容量 512 的正式 URI；产物缺失、shape/dtype 不符或容量不足时返回原实现；
+- C4：仅 BF16 q/kv、int32 contiguous indices、head_dim=512、`compressed_rows=floor(seq/4)`；EP8 默认用已验证的 h16 ABI，多出的 heads 清零并在输出时裁掉；不满足条件时返回原实现；
+- h8 decode：AOT 和独立精度测试通过，但模型级默认仍关闭，必须显式设置 `XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8=1` 才进入；关闭时继续走现有 paged/compressed attention。
+
+### 9.4 失败实验：移除 h8 decode 强制同步
+
+为了消除每层 `pooled FFI stream -> event -> synchronize`，曾让 h8 metadata、AOT 和 Torch consumer 全部绑定当前 Torch MUSA stream，并去掉两次 event 与 `sync_musa_ffi_stream`。完整编译通过，独立 smoke 也通过，但模型短题连续 5 次只有 1 次正确，其余输出包括：
+
+```text
+19.714285714]
+19″ indeed
+19.571428571428)
+19.714
+```
+
+这说明 h8 AOT 内部 robust async cache copy 的完成语义不能仅由当前 Torch stream 的提交顺序保证；独立 kernel 验收不足以证明多层 workspace/cache 重用安全。实验代码已撤回，没有提交，也没有设为默认。
+
+恢复 pooled stream、双向 event 与 h8 强制同步后，`137/7` 连续 10/10 输出 `19.57142857142857`，无重复、乱码或 hang。但热态 TTFT 为 469–494 ms，TPOT 为 145.6–149.3 ms，TGS 约 7.7–7.8 tok/s；比 h8 decode 关闭时约 119.5–121.5 ms 更慢。因此当前正确决策是：C4/C128 prefill 保持开启，h8 decode 保持默认关闭。
+
+### 9.5 Mate/MegaMoE 源码重编遗留问题
+
+在评估 MegaMoE rank-arrival/MP 配置时，环境中的 editable TVM FFI 指向已删除的 `/workspace/tvm-ffi/python`；使用 wheel 版 tvm_ffi、临时 einops stub 并补齐 `_find_musa_home` 后，当前 dirty Mate 源码继续在 MUSA 编译期失败：
+
+```text
+no member named 'MP31_BLK_COPY_G2S' in namespace 'mute';
+did you mean 'MP31_BULK_COPY_G2S'?
+```
+
+所以现有缓存 MegaMoE AOT 可以稳定运行，但当前 donor 不能生成新的 MP/rank-arrival 配置。未验证的新配置没有写入 xLLM 默认值；后续需要先修复 Mate 与当前 MUSA SDK 的 builtin 命名兼容，再继续通信调优。
+
+## 10. 本轮优先级状态
+
+1. mHC：模型级 native/fused 主路径已完成并通过短题；
+2. MoE：MegaMoE 当前流和 fused pre-dispatch 已完成，剩余主瓶颈是 stage1 rank-arrival/EP 通信；
+3. DSA：C4/C128 prefill AOT 已构建、独立验收并完成 8 卡模型命中；h8 decode 因正确性所需的逐层同步而继续 gate；
+4. 下一步：在保持 h8 decode 关闭的可信 eager 配置上继续 Graph replay，优先消除 metadata host 调度和大量小 kernel launch；
+5. 最后统一回归短题、长 decode、3815-token needle 与 3.5K+1.5K 性能。
