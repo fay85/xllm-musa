@@ -90,6 +90,13 @@ void WorkerServer::create_server(const runtime::Options& options,
         .enable_prefill_piecewise_graph(
             options.enable_prefill_piecewise_graph())
         .max_tokens_for_graph_mode(options.max_tokens_for_graph_mode());
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+    // MUSA graph currently uses the regular torch graph pool; CUDA's VMM
+    // allocator is not available. Spawned workers are fresh processes and
+    // otherwise retain the generic default (true), even when the parent was
+    // launched with --enable_graph_vmm_pool=false.
+    ExecutionConfig::get_instance().enable_graph_vmm_pool(false);
+#endif
   }
 #if defined(USE_NPU)
   KernelConfig::get_instance().npu_kernel_backend(options.npu_kernel_backend());

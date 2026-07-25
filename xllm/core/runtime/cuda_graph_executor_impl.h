@@ -73,7 +73,8 @@ class CudaGraphPersistentParam {
                                          const torch::Tensor& positions,
                                          const ModelInputParams& params,
                                          uint32_t padded_num_tokens = 0,
-                                         bool return_capture_params = false);
+                                         bool return_capture_params = false,
+                                         bool update_attention_plan = true);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens) const {
@@ -265,7 +266,8 @@ class CudaGraph {
   ModelOutput replay(const torch::Tensor& tokens,
                      const torch::Tensor& positions,
                      std::vector<KVCache>& kv_cache,
-                     const ModelInputParams& params);
+                     const ModelInputParams& params,
+                     CausalLM* model);
 
   // Get the hidden states from the last capture
   torch::Tensor get_hidden_states(uint32_t actual_num_tokens) const {
@@ -273,6 +275,10 @@ class CudaGraph {
   }
 
  private:
+  void prepare_model_graph_metadata(CausalLM* model,
+                                    const torch::Tensor& positions,
+                                    ModelInputParams& params);
+
   // Print graph held tensors for debugging
   void print_graph_tensors() const;
 
@@ -292,6 +298,11 @@ class CudaGraph {
   // CUDA stream for graph capture (reference, owned by CudaGraphExecutorImpl)
   at::cuda::CUDAStream capture_stream_;
   at::DeviceIndex device_index_;
+
+  // Per-captured-shape storage owned by models whose metadata must be rebuilt
+  // before every replay (for example DeepSeek V4 DSA sequence lengths and
+  // multi-cache tables).
+  std::unique_ptr<ModelGraphMetadataState> model_graph_metadata_state_;
 };
 
 // Executor implementation using CUDA graph optimization

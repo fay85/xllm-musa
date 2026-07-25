@@ -25,9 +25,22 @@ limitations under the License.
 #include "runtime/dcu_graph_executor_impl.h"
 #endif
 
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+// This TU is compiled as host C++, while the MUSA mapping build rewrites the
+// graph implementation namespace from cuda to musa.
+namespace xllm::runtime::musa {
+void ensure_cuda_graph_executor_linked();
+}  // namespace xllm::runtime::musa
+#endif
+
 namespace xllm {
 
 ExecutorImplFactory& ExecutorImplFactory::get_instance() {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  // Pull the graph executor object into the executable so its static backend
+  // registration is not discarded from the static library.
+  runtime::musa::ensure_cuda_graph_executor_linked();
+#endif
   static ExecutorImplFactory instance;
   return instance;
 }

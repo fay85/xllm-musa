@@ -104,9 +104,9 @@ inline torch::Tensor maybe_to_device(const torch::Tensor& tensor,
   return tensor.to(device);
 }
 
-inline bool deepseek_v4_uses_acl_graph(
+inline bool deepseek_v4_uses_device_graph(
     const xllm::ModelInputParams& input_params) {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
   return ::xllm::ExecutionConfig::get_instance().enable_graph() &&
          input_params.enable_graph;
 #else
@@ -122,6 +122,27 @@ inline size_t deepseek_v4_align_up(size_t value, size_t alignment) {
 struct DeepseekV4PackedTensorSpec {
   torch::Tensor cpu_tensor;
   std::vector<torch::Tensor*> targets;
+  std::vector<int64_t> sizes;
+  torch::ScalarType dtype = torch::kUInt8;
+  size_t offset = 0;
+  size_t nbytes = 0;
+};
+
+// Graph replay must not derive packed offsets from the temporary CPU Tensor
+// storage addresses produced by each metadata build. Those addresses (and
+// therefore the apparent aliasing relation between fields) are not a stable
+// graph ABI. Collect every metadata field as a semantic slot, then register a
+// fixed slot-to-offset schema during capture and reuse it for every replay.
+struct DeepseekV4GraphPackedTensorSlot {
+  torch::Tensor cpu_tensor;
+  torch::Tensor* target = nullptr;
+  std::vector<int64_t> sizes;
+  torch::ScalarType dtype = torch::kUInt8;
+  size_t nbytes = 0;
+};
+
+struct DeepseekV4GraphPackedTensorSpec {
+  size_t representative_slot = 0;
   std::vector<int64_t> sizes;
   torch::ScalarType dtype = torch::kUInt8;
   size_t offset = 0;
@@ -204,6 +225,151 @@ inline void deepseek_v4_collect_cpu_metadata_tensors(
   deepseek_v4_add_packed_tensor(dsa.hadamard, runtime_device, specs);
 }
 
+inline void deepseek_v4_add_graph_packed_tensor_slot(
+    torch::Tensor& tensor,
+    const torch::Device& runtime_device,
+    std::vector<DeepseekV4GraphPackedTensorSlot>& slots) {
+  if (!tensor.defined() || tensor.device() == runtime_device) {
+    return;
+  }
+  if (!tensor.device().is_cpu() || tensor.numel() == 0) {
+    tensor = maybe_to_device(tensor, runtime_device);
+    return;
+  }
+
+  DeepseekV4GraphPackedTensorSlot slot;
+  slot.cpu_tensor = tensor.contiguous();
+  slot.target = &tensor;
+  slot.sizes = slot.cpu_tensor.sizes().vec();
+  slot.dtype = slot.cpu_tensor.scalar_type();
+  slot.nbytes = static_cast<size_t>(slot.cpu_tensor.numel() *
+                                    slot.cpu_tensor.element_size());
+  slots.push_back(std::move(slot));
+}
+
+inline void deepseek_v4_collect_graph_cpu_metadata_slots(
+    layer::DSAMetadata& dsa,
+    const torch::Device& runtime_device,
+    std::vector<DeepseekV4GraphPackedTensorSlot>& slots) {
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.seq_lens, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.seq_lens_q, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.actual_seq_lengths_query, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.actual_seq_lengths_kv, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.kv_cu_seq_lens, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.max_seqlen_q, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.max_seqlen_kv, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.input_positions, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.c4_pad_positions, runtime_device, slots);
+  deepseek_v4_add_graph_packed_tensor_slot(
+      dsa.c128_pad_positions, runtime_device, slots);
+
+  for (auto& layer_block_tables : dsa.block_tables) {
+    for (auto& block_table : layer_block_tables) {
+      deepseek_v4_add_graph_packed_tensor_slot(
+          block_table, runtime_device, slots);
+    }
+  }
+  for (auto& layer_slot_mappings : dsa.slot_mappings) {
+    for (auto& slot_mapping : layer_slot_mappings) {
+      deepseek_v4_add_graph_packed_tensor_slot(
+          slot_mapping, runtime_device, slots);
+    }
+  }
+  deepseek_v4_add_graph_packed_tensor_slot(dsa.hadamard,
+                                           runtime_device,
+                                           slots);
+}
+
+inline size_t deepseek_v4_register_graph_packed_schema(
+    const std::vector<DeepseekV4GraphPackedTensorSlot>& slots,
+    std::vector<DeepseekV4GraphPackedTensorSpec>& schema,
+    std::vector<size_t>& slot_to_spec) {
+  static constexpr size_t kAlignment = 64;
+  schema.clear();
+  slot_to_spec.clear();
+  slot_to_spec.reserve(slots.size());
+
+  size_t total_bytes = 0;
+  for (size_t slot_idx = 0; slot_idx < slots.size(); ++slot_idx) {
+    const auto& slot = slots[slot_idx];
+    total_bytes = deepseek_v4_align_up(total_bytes, kAlignment);
+    DeepseekV4GraphPackedTensorSpec registered;
+    registered.representative_slot = slot_idx;
+    registered.sizes = slot.sizes;
+    registered.dtype = slot.dtype;
+    registered.offset = total_bytes;
+    registered.nbytes = slot.nbytes;
+    schema.push_back(std::move(registered));
+    slot_to_spec.push_back(slot_idx);
+    total_bytes += slot.nbytes;
+  }
+  return total_bytes;
+}
+
+inline void deepseek_v4_validate_graph_packed_schema(
+    const std::vector<DeepseekV4GraphPackedTensorSlot>& slots,
+    const std::vector<DeepseekV4GraphPackedTensorSpec>& schema,
+    const std::vector<size_t>& slot_to_spec) {
+  CHECK_EQ(slots.size(), slot_to_spec.size())
+      << "DeepSeek V4 graph metadata semantic slot count changed";
+  for (size_t slot_idx = 0; slot_idx < slots.size(); ++slot_idx) {
+    const size_t spec_idx = slot_to_spec[slot_idx];
+    CHECK_LT(spec_idx, schema.size())
+        << "DeepSeek V4 graph metadata schema index is invalid";
+    const auto& slot = slots[slot_idx];
+    const auto& registered = schema[spec_idx];
+    CHECK_EQ(slot.dtype, registered.dtype)
+        << "DeepSeek V4 graph metadata dtype changed at semantic slot "
+        << slot_idx;
+    CHECK(slot.sizes == registered.sizes)
+        << "DeepSeek V4 graph metadata shape changed at semantic slot "
+        << slot_idx;
+    CHECK_EQ(slot.nbytes, registered.nbytes)
+        << "DeepSeek V4 graph metadata byte size changed at semantic slot "
+        << slot_idx;
+  }
+}
+
+inline void deepseek_v4_fill_graph_packed_host_buffer(
+    const std::vector<DeepseekV4GraphPackedTensorSlot>& slots,
+    const std::vector<DeepseekV4GraphPackedTensorSpec>& schema,
+    const torch::Tensor& host_buffer) {
+  auto* host_ptr = static_cast<uint8_t*>(host_buffer.data_ptr());
+  for (const auto& registered : schema) {
+    CHECK_LT(registered.representative_slot, slots.size());
+    const auto& source = slots[registered.representative_slot];
+    std::memcpy(host_ptr + registered.offset,
+                source.cpu_tensor.data_ptr(),
+                registered.nbytes);
+  }
+}
+
+inline void deepseek_v4_bind_graph_packed_tensor_views(
+    const std::vector<DeepseekV4GraphPackedTensorSlot>& slots,
+    const std::vector<DeepseekV4GraphPackedTensorSpec>& schema,
+    const std::vector<size_t>& slot_to_spec,
+    const torch::Tensor& device_buffer) {
+  const auto* device_ptr =
+      static_cast<const uint8_t*>(device_buffer.data_ptr());
+  for (size_t slot_idx = 0; slot_idx < slots.size(); ++slot_idx) {
+    const auto& registered = schema[slot_to_spec[slot_idx]];
+    *slots[slot_idx].target = get_tensor_from_blob(registered.sizes,
+                                                   registered.dtype,
+                                                   device_ptr +
+                                                       registered.offset,
+                                                   device_buffer);
+  }
+}
+
 inline size_t deepseek_v4_layout_packed_tensor_specs(
     std::vector<DeepseekV4PackedTensorSpec>& specs) {
   static constexpr size_t kAlignment = 64;
@@ -248,8 +414,8 @@ inline void deepseek_v4_bind_packed_tensor_views(
   const auto* device_ptr =
       static_cast<const uint8_t*>(device_buffer.data_ptr());
   for (const auto& spec : specs) {
-    auto view =
-        get_tensor_from_blob(spec.sizes, spec.dtype, device_ptr + spec.offset);
+    auto view = get_tensor_from_blob(
+        spec.sizes, spec.dtype, device_ptr + spec.offset, device_buffer);
     for (auto* target : spec.targets) {
       *target = view;
     }
@@ -290,7 +456,7 @@ inline void deepseek_v4_move_dsa_metadata_to_device(
 inline void deepseek_v4_pack_dsa_metadata_to_device(
     layer::DSAMetadata& dsa,
     const torch::Device& runtime_device) {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
   if (runtime_device.is_cpu() ||
       runtime_device.type() != c10::DeviceType::PrivateUse1) {
     deepseek_v4_move_dsa_metadata_to_device(dsa, runtime_device);
@@ -319,6 +485,8 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
   struct DSAMetadataPersistent {
     torch::Tensor packed_metadata_host_buffer;
     torch::Tensor packed_metadata_buffer;
+    std::vector<DeepseekV4GraphPackedTensorSpec> packed_metadata_schema;
+    std::vector<size_t> packed_metadata_slot_to_spec;
     torch::Tensor attn_mask;
     torch::Tensor start_pos;
   };
@@ -685,7 +853,8 @@ class DeepseekV4ModelImpl
                 << " actual_num_sequences="
                 << input_params.meta.actual_num_sequences;
     }
-    const bool acl_graph_forward = deepseek_v4_uses_acl_graph(input_params);
+    const bool acl_graph_forward =
+        deepseek_v4_uses_device_graph(input_params);
     const bool is_graph_empty_dp_rank =
         acl_graph_forward && input_params.meta.actual_num_sequences == 0 &&
         input_params.meta.num_sequences > 0;
@@ -971,16 +1140,32 @@ class DeepseekV4ModelImpl
       layer::DSAMetadata& dsa,
       DeepseekV4GraphMetadataState::DSAMetadataPersistent& persistent,
       const torch::Device& runtime_device) {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
     if (runtime_device.is_cpu() ||
         runtime_device.type() != c10::DeviceType::PrivateUse1) {
       deepseek_v4_move_dsa_metadata_to_device(dsa, runtime_device);
       return;
     }
 
-    std::vector<DeepseekV4PackedTensorSpec> specs;
-    deepseek_v4_collect_cpu_metadata_tensors(dsa, runtime_device, specs);
-    const size_t total_bytes = deepseek_v4_layout_packed_tensor_specs(specs);
+    std::vector<DeepseekV4GraphPackedTensorSlot> slots;
+    deepseek_v4_collect_graph_cpu_metadata_slots(
+        dsa, runtime_device, slots);
+    size_t total_bytes = 0;
+    if (persistent.packed_metadata_schema.empty()) {
+      total_bytes = deepseek_v4_register_graph_packed_schema(
+          slots,
+          persistent.packed_metadata_schema,
+          persistent.packed_metadata_slot_to_spec);
+    } else {
+      deepseek_v4_validate_graph_packed_schema(
+          slots,
+          persistent.packed_metadata_schema,
+          persistent.packed_metadata_slot_to_spec);
+      for (const auto& registered : persistent.packed_metadata_schema) {
+        total_bytes = std::max(
+            total_bytes, registered.offset + registered.nbytes);
+      }
+    }
     if (total_bytes == 0) {
       return;
     }
@@ -999,7 +1184,8 @@ class DeepseekV4ModelImpl
     }
     auto host_buffer = persistent.packed_metadata_host_buffer.slice(
         /*dim=*/0, /*start=*/0, /*end=*/static_cast<int64_t>(total_bytes));
-    deepseek_v4_fill_packed_host_buffer(specs, host_buffer);
+    deepseek_v4_fill_graph_packed_host_buffer(
+        slots, persistent.packed_metadata_schema, host_buffer);
     auto device_options =
         torch::TensorOptions().dtype(torch::kUInt8).device(runtime_device);
     if (!persistent.packed_metadata_buffer.defined()) {
@@ -1035,7 +1221,11 @@ class DeepseekV4ModelImpl
         .copy_(host_buffer, /*non_blocking=*/true);
     dsa.packed_metadata_buffer = persistent.packed_metadata_buffer.slice(
         /*dim=*/0, /*start=*/0, /*end=*/static_cast<int64_t>(total_bytes));
-    deepseek_v4_bind_packed_tensor_views(specs, dsa.packed_metadata_buffer);
+    deepseek_v4_bind_graph_packed_tensor_views(
+        slots,
+        persistent.packed_metadata_schema,
+        persistent.packed_metadata_slot_to_spec,
+        dsa.packed_metadata_buffer);
 #else
     (void)persistent;
     deepseek_v4_move_dsa_metadata_to_device(dsa, runtime_device);
@@ -1057,8 +1247,33 @@ class DeepseekV4ModelImpl
     actual_metadata_rows =
         std::min<int64_t>(actual_metadata_rows, padded_metadata_rows);
 
+    const int64_t source_metadata_rows =
+        std::max<int64_t>(params.meta.num_sequences, 0);
     auto trim_lens_vec = [padded_metadata_rows,
-                          actual_metadata_rows](std::vector<int32_t>& lens) {
+                          actual_metadata_rows,
+                          source_metadata_rows](std::vector<int32_t>& lens) {
+      // BatchInputBuilder supplies q/kv lengths as cumulative arrays
+      // ([0, len0, len0+len1, ...]).  Keep the leading zero and pad the tail
+      // with the last real cumulative value.  Truncating this representation
+      // to padded_metadata_rows turns [0, 19] into [0], so DSA sees an empty
+      // cache on every graph replay.
+      const bool cumulative =
+          source_metadata_rows > 0 &&
+          lens.size() == static_cast<size_t>(source_metadata_rows + 1) &&
+          !lens.empty() && lens.front() == 0 &&
+          std::is_sorted(lens.begin(), lens.end());
+      if (cumulative) {
+        const size_t actual_boundary = static_cast<size_t>(
+            std::min<int64_t>(actual_metadata_rows,
+                              static_cast<int64_t>(lens.size()) - 1));
+        const int32_t cumulative_tail = lens[actual_boundary];
+        lens.resize(static_cast<size_t>(padded_metadata_rows + 1),
+                    cumulative_tail);
+        std::fill(lens.begin() + actual_boundary + 1,
+                  lens.end(),
+                  cumulative_tail);
+        return;
+      }
       if (lens.empty()) {
         lens.assign(static_cast<size_t>(padded_metadata_rows), 0);
       } else if (static_cast<int64_t>(lens.size()) < padded_metadata_rows) {
@@ -1684,6 +1899,11 @@ inline void load_deepseek_v4_model_args(const JsonReader& json,
       hidden_size, "hidden_size", [&] { return args->hidden_size(); });
   LOAD_ARG_OR_FUNC(
       n_layers, "num_hidden_layers", [&] { return args->n_layers(); });
+  // DeepSeek-V4 checkpoints carry this field even though the base model
+  // itself still has all decoder layers. MTPWorkerImpl uses it when creating
+  // the one-layer draft model; without parsing it the draft stays a full
+  // 43-layer DeepSeek model and doubles the fixed KV-cache reservation.
+  LOAD_ARG_OR(num_nextn_predict_layers, "num_nextn_predict_layers", 0);
   LOAD_ARG_OR_FUNC(n_heads, "n_heads", [&] { return args->n_heads(); });
   LOAD_ARG_OR_FUNC(
       n_heads, "num_attention_heads", [&] { return args->n_heads(); });
