@@ -104,7 +104,111 @@ Torch 的默认 MUSA stream 合法句柄值为 0/null；实验代码把 null 当
 
 实验已完整撤回，恢复独立 FFI stream、pre/post event 和异常同步。恢复后精度重新通过。后续若优化 stream 交接，必须使用 TVM FFI/MUSA 对默认 stream 句柄 0 的正式语义，或将关键算子改为 xLLM native MUSA kernel；不能仅用“非空指针”判断 stream 是否有效。
 
-## 5. 当前结论与下一步
+## 5. MegaMoE 当前流修复与结果
+
+### 5.1 根因修正
+
+上一节失败实验的根因不是“默认 MUSA stream 不能用于 TVM FFI”，而是实验实现错误地把默认 stream 的合法 `0/null` 句柄当成无效值，并因此跳过了 `TVMFFIEnvSetStream`。如果线程先前绑定过 pooled stream，跳过注册还会让旧 stream 残留在 TVM FFI TLS 中。
+
+本轮改为：
+
+1. 无条件读取当前 Torch MUSA stream；
+2. 无论句柄是否为 null，都调用 `TVMFFIEnvSetStream(device_id, stream)`；
+3. 先只让 MegaMoE stage1/stage2 使用当前 Torch stream，Mate mHC 继续保留原 pooled stream + event 交接，隔离实验变量；
+4. MegaMoE profiler 的 FFI boundary event 也记录到当前 Torch stream。
+
+该改动没有新增 CPU copy、设备同步或运行时环境变量；默认 stream 的 null 只表示 stream 0，不表示错误。
+
+### 5.2 精度与稳定性
+
+8 卡 EP8、eager 下分两轮验证：
+
+- 32-token 数学题 5/5 正确；
+- 随后 16-token 数学题 10/10 正确；
+- 输出均包含 `137 / 7 = 19.571428571428571...`；
+- 无重复输出、乱码、跨 rank 错误或 hang。
+
+该结果只覆盖本节要求的短序列闸门；长序列和 needle 精度仍需在后续 P0 算子完成后统一回归。
+
+### 5.3 性能
+
+32-token 热请求：
+
+| 请求组 | TTFT | TPOT | TGS |
+|---|---:|---:|---:|
+| HC head 基线 | 448–466 ms | 139.9–140.5 ms | 7.4 tok/s |
+| 当前流首轮 4 个热请求 | 424–438 ms | 122.8–123.4 ms | 8.4 tok/s |
+| 当前流连续 10 请求 | 422–438 ms | 122.3–123.5 ms | 8.4 tok/s |
+
+16-token 连续 10 请求为 TTFT 426–444 ms、TPOT 121.1–122.4 ms、TGS 8.7–8.8 tok/s。相对 HC head 基线，32-token TPOT 降低约 12%，说明原 pooled-stream 两次 event handoff 是确定的 decode 瓶颈；但距离 TPOT 50 ms、TGS 90 tok/s 仍很远。
+
+首个请求 TTFT 8951 ms 是 AOT/权重路径首次初始化，不作为热态性能。
+
+### 5.4 fallback 与遗留项
+
+MegaMoE 的原有 shape/dtype/EP8/AOT 可用性 gate 保持不变。当前流绑定只在已经进入 MegaMoE 路径时发生；MegaMoE 不满足条件或抛出异常时仍走 grouped FP8/reference fallback。
+
+遗留项：
+
+- 截至当前流实验阶段，量化和 4 次 symmetric-buffer D2D copy 仍是独立算子，约 1.2 ms/token；后续第 6 节已将其融合；
+- rank arrival/EP 数据面仍未达到 SGLang DeepEP 的实现水平；
+- Mate mHC 仍使用 pooled stream + event，本轮没有改动；
+- 服务正常退出后的历史 shutdown segfault 仍存在，但 worker 已正常退出且不影响请求精度结果。
+
+## 6. MUSA fused MegaMoE pre-dispatch
+
+### 6.1 donor 与 ABI 差异
+
+参考实现：
+
+`workspace_fp8/sglang/python/sglang/jit_kernel/csrc/deepseek_v4/mega_moe_pre_dispatch.cuh`
+
+SGLang donor 在一次 launch 中完成 activation quant、scale 写入和 top-k metadata copy，但它面向 FP4 MegaMoE，使用 group-32 UE8M0 scale。当前 xLLM 的 Mate FP8-FP8 stage1 使用 group-128 FP32 power-of-two scale，因此 donor 不能直接编译或复用 ABI。
+
+本轮在 `xllm/core/kernels/musa/deepseek_v4_mega_moe_pre_dispatch.cu` 实现等价的数据流：
+
+1. 每个 `[token, 128 hidden]` block 对 BF16 activation 做 absmax；
+2. 按现有 `fp8_blockwise_quantize` 完全相同的规则生成 FP32 幂次 scale；
+3. FP8 E4M3 结果直接写入 symmetric buffer，不创建量化临时 tensor；
+4. 第一个 quant block 同时把 int32/int64 top-k id 写为 int64，并写 FP32 route weight；
+5. kernel 使用当前 Torch MUSA stream，随后同流调用 Mate MegaMoE stage1/stage2。
+
+### 6.2 启用与 fallback
+
+仅在以下条件全部满足时使用 fused kernel：
+
+- input 为 contiguous BF16 2D；
+- hidden 是 128 的倍数；
+- top-k id 为 contiguous int32/int64，weight 为 contiguous FP32；
+- symmetric-buffer output 分别为 FP8 E4M3、FP32 scale、int64 id、FP32 weight；
+- 所有 tensor 同一 device，容量与 shape 匹配。
+
+任何条件不满足时函数返回 false，`forward_mega_moe` 原样执行 `fp8_blockwise_quantize + 4 copy`。新 kernel 没有新增环境变量、CPU copy或 device synchronize。
+
+### 6.3 构建、精度和性能
+
+完整 xLLM MUSA build 通过；日志确认 8 个 rank 均命中：
+
+`[DSV4_MUSA_MEGA_MOE] fused pre-dispatch active tokens=14`
+
+短题验证：32-token 5/5 正确，随后 16-token 10/10 正确；输出均包含 `19.571428571428571...`，无 hang、重复输出或跨 rank 错误。
+
+| 配置 | TTFT | TPOT | TGS |
+|---|---:|---:|---:|
+| 当前流、旧 quant + copy，32 tokens | 422–438 ms | 122.3–123.5 ms | 8.4 tok/s |
+| fused pre-dispatch，32 tokens | 420–436 ms | 121.1–121.5 ms | 8.5 tok/s |
+| fused pre-dispatch，16 tokens | 420–445 ms | 119.5–120.5 ms | 8.9 tok/s |
+
+32-token TPOT 再降低约 1–2 ms，符合旧 profile 中 quant + copy 约 1.2 ms/token 的量级。该结果证明迁移有效，也证明 pre-dispatch 已不是下一主瓶颈。
+
+### 6.4 遗留项
+
+- rank arrival、stage1 内通信和 combine 仍占主要时间；
+- 目前没有可直接链接的 DeepEP MUSA data-plane 模块，需要继续分析 SGLang/Mate MegaMoE stage1 的 rank-arrival 协议或实现正式 DeepEP bridge；
+- 本轮短序列闸门通过，长序列/needle 尚未回归；
+- 退出阶段的既有 shutdown segfault 仍存在，worker 均先以 status 0 退出。
+
+## 7. 当前结论与下一步
 
 mHC pre/post/head 已形成可工作的模型级主链路；短序列性能从历史约 145.3 ms 降到约 140.0 ms，但 mHC 不是主要卡点。
 
@@ -119,9 +223,9 @@ profile 显示 43 层/每 token 的 MegaMoE 路径约为：
 | handoff back | 8.229 ms |
 | 总计 | 43.101 ms |
 
-kernel 本体不是主要耗时，下一优先级必须是 MoE EP dispatch/combine 和 stream/rank arrival；仅继续优化单个 GEMM 无法把 TPOT 降到 50 ms。计划：先确认 SGLang/Mate dispatch/combine ABI 和通信语义，再将 quant + 4 路 copy 合并为写 symmetric buffer 的 MUSA native kernel；正确性不成立或出现 hang 时保留现有 MegaMoE fallback。
+kernel 本体不是主要耗时。当前流修复和 fused pre-dispatch 已把 TPOT 从约 140 ms 降到约 121 ms；下一优先级仍是 MoE EP dispatch/combine 和 rank arrival。下一步评估可移植的 DeepEP 等价数据面，并继续分解 Mate stage1 中约 30 ms/token 的通信/等待；正确性不成立或出现 hang 时保留现有 MegaMoE fallback。
 
-## 6. 构建与测试配置
+## 8. 构建与测试配置
 
 - 模型：`/data/nfs_shared/models/DeepSeek-V4-Flash-FP8`
 - 卡数：8，EP=8，DP=1
