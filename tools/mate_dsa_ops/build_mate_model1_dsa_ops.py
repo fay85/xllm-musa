@@ -10,6 +10,8 @@ import math
 import os
 from pathlib import Path
 
+from mate_source import configure_mate_source
+
 
 HEAD_DIM = 512
 TOPK = 512
@@ -46,6 +48,16 @@ def main() -> None:
         type=Path,
         default=Path(os.environ.get("FLASHINFER_OPS_PATH", default_root)),
     )
+    parser.add_argument(
+        "--mate-root",
+        type=Path,
+        default=Path(
+            os.environ.get(
+                "MATE_ROOT",
+                "/data/nfs_shared/jiaming.wang/test/workspace_ds/mate",
+            )
+        ),
+    )
     parser.add_argument("--heads", type=int, choices=(8, 16), default=16)
     args = parser.parse_args()
     heads = args.heads
@@ -53,6 +65,7 @@ def main() -> None:
 
     os.environ.setdefault("MUSA_HOME", "/usr/local/musa")
     os.environ.setdefault("TILELANG_TARGET", "musa")
+    mate_provenance = configure_mate_source(args.mate_root)
     install_tilelang_copy_compat()
 
     import tilelang
@@ -121,6 +134,7 @@ def main() -> None:
 
     manifest = {
         "uri": uri,
+        **mate_provenance,
         "tilelang_version": getattr(tilelang, "__version__", "unknown"),
         "musa_target": str(kernel.target),
         "heads": heads,

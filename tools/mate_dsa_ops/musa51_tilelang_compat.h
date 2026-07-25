@@ -14,6 +14,6 @@ __device__ __forceinline__ _BFloat16_4 __musa_mul_bhf_bst4_vv(
 }
 #endif
 
-#ifndef __musa_lma_wait
+#if !defined(__has_builtin) || !__has_builtin(__musa_lma_wait)
 __device__ __forceinline__ void __musa_lma_wait() { __musa_sqmma_wait(); }
 #endif

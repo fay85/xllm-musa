@@ -104,6 +104,11 @@ def main() -> None:
         default=1,
         help="Load the decode AOT repeatedly to reproduce multi-worker module loading.",
     )
+    parser.add_argument(
+        "--mla-ops-uri",
+        default="mla_ops",
+        help="Load cached FlashMLA metadata ops instead of rebuilding donor sources.",
+    )
     args = parser.parse_args()
     heads = args.heads
     batch = args.batch
@@ -133,6 +138,13 @@ def main() -> None:
     if not aot_path.is_file():
         raise FileNotFoundError(aot_path)
     ctypes.CDLL(str(args.tilelang_runtime), mode=ctypes.RTLD_GLOBAL)
+    mla_ops_path = (
+        args.ops_root / args.mla_ops_uri / f"{args.mla_ops_uri}.so"
+    )
+    if not mla_ops_path.is_file():
+        raise FileNotFoundError(mla_ops_path)
+    mla_ops_module = tvm_ffi.load_module(str(mla_ops_path))
+    mate.flashmla._get_module = lambda: mla_ops_module
     preloaded_modules = []
     for preload_uri in args.preload_uri:
         preload_path = args.ops_root / preload_uri / f"{preload_uri}.so"

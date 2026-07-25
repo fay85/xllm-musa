@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 from build_mate_model1_dsa_ops import install_tilelang_copy_compat
+from mate_source import configure_mate_source
 
 
 HEAD_DIM = 512
@@ -29,6 +30,16 @@ def main() -> None:
         type=Path,
         default=Path(os.environ.get("FLASHINFER_OPS_PATH", default_root)),
     )
+    parser.add_argument(
+        "--mate-root",
+        type=Path,
+        default=Path(
+            os.environ.get(
+                "MATE_ROOT",
+                "/data/nfs_shared/jiaming.wang/test/workspace_ds/mate",
+            )
+        ),
+    )
     parser.add_argument("--heads", type=int, choices=(8, 16, 32), default=16)
     parser.add_argument("--persistent-blocks", type=int, default=PERSISTENT_BLOCKS)
     parser.add_argument("--non-persistent", action="store_true")
@@ -41,6 +52,7 @@ def main() -> None:
 
     os.environ.setdefault("MUSA_HOME", "/usr/local/musa")
     os.environ.setdefault("TILELANG_TARGET", "musa")
+    mate_provenance = configure_mate_source(args.mate_root)
     install_tilelang_copy_compat()
 
     import tilelang
@@ -118,6 +130,7 @@ def main() -> None:
     kernel.export_library(str(output_path))
     manifest = {
         "uri": uri,
+        **mate_provenance,
         "tilelang_version": getattr(tilelang, "__version__", "unknown"),
         "mate_api": mate_api,
         "musa_target": str(kernel.target),
