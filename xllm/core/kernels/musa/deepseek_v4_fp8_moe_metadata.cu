@@ -18,9 +18,9 @@ limitations under the License.
 // Keeping route ids and expert padding in int32 avoids PrivateUse1 integer
 // promotion and removes host synchronization from the prefill data path.
 
-#include "device_guard.h"
 #include <torch/torch.h>
 
+#include "kernels/cuda/device_guard.h"
 #include "kernels/musa/musa_ops_api.h"
 
 namespace xllm::kernel::musa {
@@ -29,12 +29,10 @@ namespace {
 constexpr int32_t kMetadataBlock = 256;
 
 void check_last_error(const char* stage) {
-  const auto status = cudaGetLastError();
-  TORCH_CHECK(status == cudaSuccess,
-              "DeepSeek-V4 FP8 MoE ",
-              stage,
-              " kernel failed: ",
-              cudaGetErrorString(status));
+  const cudaError_t status = cudaGetLastError();
+  CHECK(status == cudaSuccess)
+      << "DeepSeek-V4 FP8 MoE " << stage
+      << " kernel failed: " << cudaGetErrorString(status);
 }
 
 __global__ void build_padded_metadata_kernel(
@@ -57,8 +55,7 @@ __global__ void build_padded_metadata_kernel(
   int32_t padded_offset = 0;
   for (int32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
     const int32_t count = expert_counts[expert_id];
-    const int32_t padded_count =
-        (count + alignment_m - 1) & ~(alignment_m - 1);
+    const int32_t padded_count = (count + alignment_m - 1) & ~(alignment_m - 1);
     const int64_t row_in_expert = row - padded_offset;
     if (row_in_expert >= 0 && row_in_expert < count) {
       route = sorted_assignment[source_offset + row_in_expert];
@@ -132,28 +129,27 @@ deepseek_v4_fp8_moe_prepare(const torch::Tensor& input,
                             int64_t topk,
                             int64_t alignment_m,
                             int64_t max_padded_assignments) {
-  TORCH_CHECK(input.defined() && input.dim() == 2 && input.is_contiguous());
-  TORCH_CHECK(sorted_assignment.defined() && sorted_assignment.dim() == 1 &&
-              sorted_assignment.is_contiguous());
-  TORCH_CHECK(expert_counts.defined() && expert_counts.dim() == 1 &&
-              expert_counts.is_contiguous());
-  TORCH_CHECK(sorted_assignment.scalar_type() == torch::kInt32);
-  TORCH_CHECK(expert_counts.scalar_type() == torch::kInt32);
-  TORCH_CHECK(input.device() == sorted_assignment.device());
-  TORCH_CHECK(input.device() == expert_counts.device());
-  TORCH_CHECK(topk > 0);
-  TORCH_CHECK(alignment_m == 128 || alignment_m == 256);
-  TORCH_CHECK(max_padded_assignments > 0);
+  CHECK(input.defined() && input.dim() == 2 && input.is_contiguous());
+  CHECK(sorted_assignment.defined() && sorted_assignment.dim() == 1 &&
+        sorted_assignment.is_contiguous());
+  CHECK(expert_counts.defined() && expert_counts.dim() == 1 &&
+        expert_counts.is_contiguous());
+  CHECK(sorted_assignment.scalar_type() == torch::kInt32);
+  CHECK(expert_counts.scalar_type() == torch::kInt32);
+  CHECK(input.device() == sorted_assignment.device());
+  CHECK(input.device() == expert_counts.device());
+  CHECK(topk > 0);
+  CHECK(alignment_m == 128 || alignment_m == 256);
+  CHECK(max_padded_assignments > 0);
 
   const auto int_options = input.options().dtype(torch::kInt32);
-  auto padded_assignment =
-      torch::empty({max_padded_assignments}, int_options);
+  auto padded_assignment = torch::empty({max_padded_assignments}, int_options);
   auto m_indices = torch::empty({max_padded_assignments}, int_options);
-  auto sorted_input = torch::empty(
-      {max_padded_assignments, input.size(1)}, input.options());
+  auto sorted_input =
+      torch::empty({max_padded_assignments, input.size(1)}, input.options());
 
   const XLLMOptionalDeviceGuard device_guard(at::device_of(input));
-  const auto stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int64_t metadata_grid =
       (max_padded_assignments + kMetadataBlock - 1) / kMetadataBlock;
   build_padded_metadata_kernel<<<metadata_grid, kMetadataBlock, 0, stream>>>(
@@ -167,8 +163,7 @@ deepseek_v4_fp8_moe_prepare(const torch::Tensor& input,
   check_last_error("metadata");
 
   const int64_t values = max_padded_assignments * input.size(1);
-  const int64_t gather_grid =
-      (values + kMetadataBlock - 1) / kMetadataBlock;
+  const int64_t gather_grid = (values + kMetadataBlock - 1) / kMetadataBlock;
   AT_DISPATCH_FLOATING_TYPES_AND2(
       torch::kHalf,
       torch::kBFloat16,
@@ -192,22 +187,21 @@ torch::Tensor deepseek_v4_fp8_moe_restore(
     const torch::Tensor& sorted_output,
     const torch::Tensor& padded_assignment,
     int64_t num_assignments) {
-  TORCH_CHECK(sorted_output.defined() && sorted_output.dim() == 2 &&
-              sorted_output.is_contiguous());
-  TORCH_CHECK(padded_assignment.defined() && padded_assignment.dim() == 1 &&
-              padded_assignment.is_contiguous());
-  TORCH_CHECK(padded_assignment.scalar_type() == torch::kInt32);
-  TORCH_CHECK(sorted_output.size(0) == padded_assignment.size(0));
-  TORCH_CHECK(sorted_output.device() == padded_assignment.device());
-  TORCH_CHECK(num_assignments > 0);
+  CHECK(sorted_output.defined() && sorted_output.dim() == 2 &&
+        sorted_output.is_contiguous());
+  CHECK(padded_assignment.defined() && padded_assignment.dim() == 1 &&
+        padded_assignment.is_contiguous());
+  CHECK(padded_assignment.scalar_type() == torch::kInt32);
+  CHECK(sorted_output.size(0) == padded_assignment.size(0));
+  CHECK(sorted_output.device() == padded_assignment.device());
+  CHECK(num_assignments > 0);
 
-  auto output = torch::zeros(
-      {num_assignments, sorted_output.size(1)}, sorted_output.options());
+  auto output = torch::zeros({num_assignments, sorted_output.size(1)},
+                             sorted_output.options());
   const int64_t values = sorted_output.numel();
   const int64_t grid = (values + kMetadataBlock - 1) / kMetadataBlock;
-  const XLLMOptionalDeviceGuard device_guard(
-      at::device_of(sorted_output));
-  const auto stream = at::cuda::getCurrentCUDAStream();
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(sorted_output));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   AT_DISPATCH_FLOATING_TYPES_AND2(
       torch::kHalf,
       torch::kBFloat16,

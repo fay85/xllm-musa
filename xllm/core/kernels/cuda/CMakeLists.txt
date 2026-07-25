@@ -158,6 +158,7 @@ set(CUDA_SOURCE_FILES
 if(XLLM_TORCH_MUSA)
   list(APPEND CUDA_SOURCE_FILES
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_fp8_moe_metadata.cu
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_mega_moe_pre_dispatch.cu
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_hc_head.cu)
 endif()
 

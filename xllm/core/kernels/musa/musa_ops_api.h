@@ -84,6 +84,18 @@ torch::Tensor deepseek_v4_fp8_moe_restore(
     const torch::Tensor& padded_assignment,
     int64_t num_assignments);
 
+// Quantize low-token DeepSeek-V4 activations directly into the MegaMoE
+// symmetric buffer and copy routing metadata in the same launch. Returns false
+// when the input does not match the specialized MUSA kernel contract.
+bool deepseek_v4_mega_moe_pre_dispatch(
+    const torch::Tensor& input,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& output,
+    const torch::Tensor& output_scale,
+    const torch::Tensor& output_topk_ids,
+    const torch::Tensor& output_topk_weights);
+
 torch::Tensor deepseek_v4_hc_head(
     const torch::Tensor& residual,
     const torch::Tensor& weight,
