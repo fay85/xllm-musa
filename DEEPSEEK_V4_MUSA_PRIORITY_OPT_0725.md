@@ -5428,3 +5428,473 @@ SGLang，因为xLLM本轮只验证concurrency=1且没有DeepEP数据面。
 4. 长时间连续请求后一次严格控制组退化到TTFT=7.502s、TPOT=72.434ms但精度通过，重启
    干净服务后恢复到约49ms TPOT；这证明当前服务仍有长请求状态/设备稳态敏感性，后续若做
    10--30请求统计，必须先解决该复用问题，不能只报告均值。
+
+## 16.95 Goal：TTFT 500 ms 持续优化首轮（2026-07-28 19:42--20:12）
+
+### 16.95.1 固定口径与当前复现基线
+
+本轮 Goal 固定为同一 FP8 权重、8 卡 EP8/SP8、eager、2.5K prefill + 1.5K decode，且输出
+必须逐项通过 `1..750`；最终可接受配置的 TPOT 不得劣于约 48--49 ms/token。每次模型实验前
+停止 `tools/musa_gpu_reservation.sh`，模型服务退出后再以前台 PTY 启动占卡程序并实际触碰每卡
+70 GiB。本轮发现单独执行 `start` 后子进程可能随 exec 会话退出，因此后续统一使用：
+
+```bash
+tools/musa_gpu_reservation.sh foreground 0,1,2,3,4,5,6,7 70
+```
+
+当前 HEAD、未打开 profiler 的复现基线证据为：
+
+```text
+logs/goal_ttft_profile_0728/baseline_strict_2500_1500.json
+client TTFT = 2517.805 ms
+server TTFT = 2078.0 ms
+TPOT = 47.998 ms/token
+TGS = 20.834 token/s
+accuracy = PASS (1..750)
+```
+
+同一服务先执行 `64+32` 和 `2.5K+128` shape warmup。该结果是本轮 A/B 的当前复现基线；
+16.93 的 `1974.372/48.489/20.623` 仍是历史最低完整记录，不能把两者混成同一 sample。
+
+### 16.95.2 代表性 C4 attention profile
+
+只对 layer 2 打开现有 device-event attention profiler，证据位于
+`logs/goal_ttft_prefill_profile_0728/`。2.5K/SP8 时每 rank 为 312/313 个 local query，8 rank
+样本为：
+
+| 阶段 | 8-rank 范围（ms/layer） |
+|---|---:|
+| total | 11.483--12.667 |
+| qkv/cache | 1.04--1.27 |
+| compressor/indexer | 6.108--6.939 |
+| sparse attention | 3.531--4.242 |
+| O-A | 0.478--0.571 |
+| O-B local | 0.122--0.146 |
+| O-B reduce event | 约 0.0007 |
+
+代表层纯计算约 12 ms，43 层按此前逐层最小值外推约 0.5 s；它再次说明当前约 2.08 s 服务端
+TTFT 的主要差值在跨 rank 到达、多个 collective epoch 和 host/FFI 提交链，而不是一个 C4
+weighted-sum 或 mHC 小 kernel。
+
+### 16.95.3 CP8 启动失败及为何不能只补 LM head
+
+曾以其余参数不变、仅设置 `CP_SIZE=8` 启动，证据位于 `logs/goal_cp8_0728/server.log`。权重
+加载完成，但第一条 `64+32` 请求在 8 个 rank 上同时触发：
+
+```text
+causal_lm.h:103 logits is not implemented
+```
+
+客户端只得到 `stream completed without a content token`，随后 worker 断开、master abort，
+没有 TTFT、TPOT 或精度结论。进一步源码审计确认：非 NPU 的
+`CollectiveCommunicator::create_process_groups` 使用 `tp_size=world_size/dp_size`，忽略
+`cp_size`；`DeepseekV4ModelImpl` 也仍按 `world/dp` 建 TP，本次 MUSA CP8 并未形成真实 CP
+拓扑。只有 NPU LM head 实现了 CP 的 hidden gather overload。因此只实现三参数 `logits()`
+会让错误 TP/CP 拓扑表面跑通，不能作为优化。真实 MUSA CP8 还需 communicator group、token/
+position 分发、DSA metadata/cache 和 LM-head gather 的完整实现，当前未接入。
+
+### 16.95.4 SP all-gather 去 `cat` 单变量：正确但无收益
+
+`deepseek_v4_sp_context.h` 的 generic `parallel_state::gather(dim=0)` 会对已经连续的
+`[rank, local_tokens, ...]` all-gather 输出再次 `unbind + cat + contiguous`。实验改为
+`allgather_base_sync(...).flatten(0,1)`，避免额外全局 copy；构建成功。证据位于
+`logs/goal_sp_flatten_0728/`：
+
+| 请求 | TTFT ms | TPOT ms/token | 正确性 |
+|---|---:|---:|---|
+| 64+32 cold | 5012.122 | 38.991 | `1..16` PASS |
+| 2.5K+128 shape cold | 7349.557 | 53.906 | `1..64` PASS |
+| 2.5K+128 hot A | 2576.533 | 52.214 | `1..64` PASS |
+| 2.5K+128 hot B | 2621.065 | 53.160 | `1..64` PASS |
+
+服务端热 TTFT 为 2112/2187 ms，与基线同量级，没有达到可确认收益，因此没有仅凭这项实验
+更新最佳值，也没有为它单独运行 1.5K 严格门。
+
+### 16.95.5 KV/main/indexer 联合 all-gather：小幅方向性收益但有复用风险
+
+当前 C4 SP prefill 原来依次进行 KV、main compressor、indexer compressor 三次 8-rank
+all-gather；C128 为 KV/main 两次。实验先在 local 312/313 rows 上完成原有 projection，把同
+dtype 的 KV、main KV/score、可选 indexer KV/score 按列打包，一次 all-gather 后按原宽度
+切回 contiguous tensor。任何 dtype、shape、单请求或 prefill 条件不满足时仍走原独立 gather；
+decode 不进入该路径。8 rank 日志均确认 C4 layer 2 命中：
+
+```text
+[DSV4_MUSA_SP_JOINT_GATHER] ratio=4 packed_width=3072 includes_indexer=1
+```
+
+证据位于 `logs/goal_sp_joint_gather_0728/`：
+
+| 请求 | TTFT ms | TPOT ms/token | 正确性 |
+|---|---:|---:|---|
+| 64+32 cold | 5117.257 | 38.853 | `1..16` PASS |
+| 2.5K+128 shape cold | 7426.045 | 52.718 | `1..64` PASS |
+| 2.5K+128 hot A | 2516.473 | 50.975 | FAIL，数字 37 处重复 36 |
+| 2.5K+128 hot B | 2466.573 | 49.918 | `1..64` PASS |
+| 2.5K+1.5K strict | 2123.714 | 48.920 | `1..750` PASS |
+
+严格请求服务端 TTFT 为 2117 ms，相对本轮基线 2078 ms 并无确定收益；热 128-token 请求相对
+上一单变量显示约 80--120 ms 方向性改善，但一次连续请求出现重复数字。16.94 已记录原路径也
+存在长时间复用后状态退化，故当前不能断言重复一定由联合 gather 引入，也不能把单次严格 PASS
+当作完整稳定性证明。该代码仍为未提交实验，必须做干净服务 A/B、projection tensor bitwise/
+max-abs 对拍和至少两次严格长门后才能保留；否则撤回。
+
+### 16.95.6 SGLang 风格 shared-expert 辅助流：无收益，已撤回
+
+只读 SGLang `DeepseekV2MoE.forward_deepep` 后发现，它把 independent shared expert 放到
+`alt_stream`，而 DeepEP dispatch/routed expert 保持主流；xLLM 历史失败实现则把包含 EP
+collective 的 MegaMoE 放到 pooled FFI stream。为隔离 stream 方向，本实验保持验证过的
+MegaMoE/current-stream 完全不变，只在 M>1 eager prefill 时用 device event 把 shared expert
+放到辅助流，并在 shared gate/add 前由当前流等待。证据位于
+`logs/goal_shared_aux_stream_0728/`：
+
+| 请求 | TTFT ms | TPOT ms/token | 正确性 |
+|---|---:|---:|---|
+| 64+32 cold | 5016.098 | 38.564 | `1..16` PASS |
+| 2.5K+64 shape cold | 7506.667 | 53.680 | `1..32` PASS |
+| 2.5K+64 hot A | 2542.080 | 55.905 | `1..32` PASS |
+| 2.5K+64 hot B | 2493.643 | 57.316 | `1..32` PASS |
+
+热 TTFT 与联合 gather 串行版本等价或略慢，短 decode 也没有收益。说明 SGLang 的收益依赖
+DeepEP dispatch/combine hook、通信事件和 shared expert 调度整体协同，不能只复制一个辅助流。
+该辅助流代码已经从工作树撤回；失败日志保留，后续不得重复同一局部实验。
+
+### 16.95.7 当前判断与下一步
+
+1. TTFT<500 ms 尚未达到；当前严格通过 sample 为 `2123.714/48.920/20.442`，但并未刷新
+   服务端基线，联合 gather 仍需稳定性对拍。
+2. 现有 SP 已是 local-Q/global-KV，不再重复实现；CP8 不是可直接打开的现成功能。
+3. 下一条有量级的路径是把 SGLang 的 DeepEP bulk prefill dispatch/combine、hook/event 与
+   expert placement 作为整体移植，或把 Mate MegaMoE 的 rank-arrival/collective epoch 改成
+   等价 device-side data plane；只做 stream 或 copy 微优化不足以回收约 1.6 s。
+4. 在大改前先对联合 gather 做 bitwise/max-abs 对拍并决定保留/撤回；随后用代表 C4/C128 和
+   MegaMoE 低扰动 event 对照，避免再次按异步边界误归因。
+
+### 16.95.8 SGLang/Mate MODEL1 H64 prefill 复用实验：命中且短精度通过，但无收益，已撤回
+
+#### 路径审计与接入假设
+
+只读审计
+`/data/nfs_shared/jiaming.wang/test/workspace_fp8/sglang` 后确认，当前同机 SGLang 配置将
+`SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=0`，其 DeepSeek-V4 正常 prefill 仍通过
+`flash_mla.flash_mla_with_kvcache` 消费 packed FP8 compressed/SWA cache；并不是调用此前单独
+对拍的 BF16 sparse-prefill 接口。xLLM 的 `ENABLE_PREFILL_SP=true` 则只切 token：
+`DeepseekV4DecoderLayerImpl` 为 prefill 建立 `single_rank_group_` attention，因此每个 rank 的
+local query shape 是约 `[313, 64, 512]`，不是 TP attention 的 H8。不能直接把这部分替换成
+主 `attention_` 的 H8，因为后续 TP output projection 要求各 rank row 对齐；真正 H8 CP/TP
+实现还需要 token/head exchange。
+
+基于上述差异，实验在仅限单序列、非 chunked SP prefill、packed cache/block table 已存在、
+Mate DSA 已允许的条件下，把每个 local token 作为一个 MODEL1 H64 batch row，复用
+`mate_sparse_attention()`。C4 使用 indexer 已产生的逐 query top-k；C128 使用 `[0,512)`
+logical index。传入 `q_abs_start + local_q_len`，由 device metadata kernel 为每行反推不同的
+causal `kv_len`/SWA tail。任何 shape、cache、AOT 或返回值不满足时仍回到已有 BF16 local
+prefill，不改变 decode 路径。
+
+#### H8 gate 首轮：实际没有命中
+
+最初错误地用 `q_seq.size(1)==8` 作为 gate。以下结果虽然正确，但服务日志没有任何新路径
+标记，因此只是原路径对照，不能用于评价 MODEL1 复用：
+
+| 证据 | TTFT ms | TPOT ms/token | TGS token/s | 正确性 |
+|---|---:|---:|---:|---|
+| `logs/goal_sp_h8_prefill_0728/warm_short64_32.json` | 5291.403 | 38.836 | 25.749 | `1..16` PASS |
+| `logs/goal_sp_h8_prefill_0728/shape2500_128.json` | 7295.666 | 51.383 | 19.462 | `1..64` PASS |
+
+原因不是 AOT fallback，而是 replicated prefill attention 的 head 数本来就是 64；随后把 gate
+修正为 H64。
+
+#### 设备初始化插曲
+
+H64 首次启动前，前一模型进程异常退出后出现过 `mthreads-gmi: failed to load driver`，两次
+worker 在 `SetDevice` 报 `MUSA error: initialization error`，证据在
+`logs/goal_sp_h64_decode_prefill_0728/server_init_failure.log` 和同目录 `server.log`。先执行
+whole-device reset 后，管理面恢复为 8 卡 0 MiB；当前会话的 managed sandbox 内仍看不到 GPU
+device node，因而沙箱内 Torch smoke 会报 `CreatePlatform failed`。同一 smoke 以宿主 GPU
+权限执行后成功输出 MTT S5000，随后 8 卡服务也正常启动。因此这组启动错误属于进程退出后的
+设备恢复与执行权限环境，发生在模型 forward 之前，不能归因到 H64 算子，也没有算子精度或
+性能结论。
+
+#### H64 实际命中结果
+
+最终服务配置与 16.93 的严格口径一致：FP8 权重、EP8/SP8、schedule overlap、eager、Mate DSA
+H8 decode、fused indexer compress decode、weighted sum 和 Mate HC pre。日志
+`logs/goal_sp_h64_model1_prefill_0728/server.log` 在 8 个 rank 均出现 layer 2 C4、layer 3 C128
+的实验标记；例如 local query 为 309/313 rows，`q_abs_start` 覆盖 0..2191，最后 rank 的
+`visible_kv_len=2500`。这证明 H64 MODEL1 AOT 确实被调用，不是 silent fallback。
+
+| 证据 | client TTFT ms | server TTFT ms | client TPOT ms/token | TGS token/s | 正确性 |
+|---|---:|---:|---:|---:|---|
+| `shape2500_decode128_first.json` | 11772.974 | 11306 | 50.833 | 19.672 | `1..64` PASS |
+| `shape2500_decode128_hot.json` | 2563.097 | 2116 | 55.298 | 18.084 | `1..64` PASS |
+
+首个 shape 包含 MODEL1/MegaMoE lazy initialization，不能作为稳态 TTFT。热态服务端 TTFT
+2116 ms 与本轮基线 2078 ms 同量级，没有显示出可确认收益；TPOT 反而从严格基线约
+48--49 ms/token 退化到客户端 55.298 ms/token、服务端 57.1 ms/token。虽然两个短请求的
+连续数字都正确，但该结果违反“TTFT 和 TPOT 不回退”的门槛，因此没有继续浪费约 75 秒运行
+完整 1.5K decode。
+
+#### 结论与失败原因
+
+这次失败不是“算子没有接入”或“输出错误”：H64 AOT 实际命中且短精度通过。失败点是把
+decode-oriented MODEL1 schedule 直接复用到每层 309/313-row prefill，并没有降低模型级
+TTFT；新路径还要为每个 query 构造/提交 dynamic index metadata，且没有消除 compressor、
+indexer projection/all-gather、MegaMoE/EP rank-arrival 等约 1.6 s 的主差值。独立 microbench
+只覆盖 attention kernel，不能代表整个 layer/模型调度。TPOT 回退还说明连续请求后的设备/
+服务稳态需要继续控制，不能用短算子 benchmark 外推。
+
+该 H64 实验块已从 `deepseek_v4_attention.cpp` 撤回，未设为默认、未提交；上述日志和失败
+过程保留。后续若重做，必须使用 SGLang 等价的完整 packed-cache prefill scheduler/DeepEP
+数据面，而不是再单独复用同一个 MODEL1 decode schedule。
+
+### 16.95.9 2.5K 全层 prefill profile 复核：主差值是跨 rank 等待，不是单个 attention kernel
+
+撤回 H64 实验后，在当前可信源码和同一 FP8/EP8/SP8/eager 配置上打开
+`XLLM_DSV4_MUSA_PROFILE_LAYER_PREFILL=1`，并把
+`XLLM_DSV4_MUSA_PROFILE_DECODE_LAYERS=all`、
+`XLLM_DSV4_MUSA_PROFILE_DECODE_STEPS=2` 仅用于采样。证据位于
+`logs/goal_prefill_all_layer_profile_0728/`：
+
+| 请求 | client TTFT ms | client TPOT ms/token | 正确性 | 说明 |
+|---|---:|---:|---|---|
+| `warm64_32.json` | 5177.161 | 53.575 | `1..16` PASS | 服务冷启动与首次算子初始化 |
+| `profile2500_16.json` | 7364.702 | 75.810 | `1..8` PASS | 首次 2.5K shape，含大 shape/AOT lazy init |
+| `emit64_8.json` | 554.322 | 10.897 | 短输出通过 | 只用于触发异步 profile 输出，不作性能口径 |
+
+`profile2500_16` 的 sample 1 共记录 43 层乘 8 rank。各 rank 的层总时间之和约
+6901.7--6902.6 ms，但其中 layer 0 单层约 4858.89 ms；这是首次 2.5K shape 在 device event
+区间内承担 host/AOT lazy initialization，不能当作稳态模型计算。排除 layer 0 后，对 layer
+1--42 逐层取 8 rank 最大值再求和为 **2044.121 ms**，与本轮严格基线服务端 TTFT 约
+2078 ms 同量级，说明 event 采样覆盖了实际热态 critical path。
+
+本次逐阶段的“逐层 rank 最大值”累计为：attention prep 49.667 ms、attention 206.681 ms、
+FFN prep 877.907 ms、gate 1132.993 ms、MoE 516.965 ms、FFN post 13.459 ms。由于异步
+collective/跨流等待会被归到随后同步该结果的阶段，这些数值彼此重叠，不能相加，也不能据此
+断言 gate GEMM 本身耗时 1.13 s。例如 layer 41 的约 40 ms 经常记在 FFN HC pre，而相邻层
+同一等待又可能记在 gate；这是 rank 到达/collective epoch 的表现，不是两个独立的 40 ms
+算子。
+
+结合 16.66 已有的热态低扰动 profile
+`logs/prefill_hot_all_layers_0728_0530/`，其 8 rank 总时间为 2172.5--2173.6 ms；逐层取
+rank 最小值估计的必要设备计算为 attention 236.604 ms、FFN prep 16.735 ms、gate
+36.805 ms、MoE 246.223 ms，合计约 **536 ms**。因此当前 2.5K prefill 大约有
+**1.5--1.6 s** 不是某个小 kernel 的必要计算，而是 rank-arrival、EP collective、HC/TP
+collective 和 host/stream 调度形成的 critical-path 等待。
+
+本轮结论及后续约束：
+
+1. 当前 TTFT `<500 ms` 目标已经接近甚至低于现有算子必要计算下界，必须减少/重叠整层 EP、
+   TP/HC 通信和调度，单独替换 compressor、attention 或 gate 小算子不足以达到目标；
+2. 16.43 的 low-latency DeepEP 只支持每 rank 1 token decode，且串行接入已使 TPOT 回退，
+   不能直接打开；prefill 需要 SGLang 等价的 bulk dispatch/combine、hook/event、shared expert
+   overlap 和 expert placement 整体数据面；
+3. profile 服务已正常停止，源码保持与当前 HEAD 一致；实验结束后 8 卡占用程序已恢复，8 卡
+   均由同一 reservation 进程占用约 71.8 GiB。
+
+### 16.95.10 DeepEP low-latency 扩展到 prefill：首次请求失败且显存过高，已撤回
+
+为了先验证“替换 MegaMoE rank-arrival 数据面”能否回收 16.95.9 中约 1.5--1.6 s 的等待，
+本轮没有直接扩写尚不存在的 native bulk DeepEP ABI，而是做了改动更小的隔离实验：把已经
+验证过的 low-latency packed buffer 的 `max_dispatch_tokens_per_rank` 从 1 临时扩大到 320，
+允许 SP prefill 的 2--320 rows/rank 进入 DeepEP；decode 明确保留原 MegaMoE，避免把 16.43.11
+已知约 20.7 ms 的 TPOT 回退带入本轮。2.5K/EP8 的最大 local shard 是 313 rows，因此 320
+覆盖目标形状而不改变 SP 切分。
+
+实验使用 `XLLM_ENABLE_MUSA_DEEP_EP=ON` 和已有正式 install root
+`/data/nfs_shared/jiaming.wang/test/deep_ep_native_install_5.1` 完成整库编译、plugin staging、
+`xllm`/`spawn_worker` 链接。服务正常加载权重并在 8010 完成启动，说明失败不是 CMake、动态
+库或模型加载问题。随后第一条 `64+32` 计数请求即失败：客户端约 5.6 s 后得到
+
+```text
+stream completed without a content token
+```
+
+没有 TTFT、TPOT 或精度结果。请求后 API health 已不可连接，而 8 个 worker 仍各占约
+63.7 GiB；扩大后的 packed activation、scale、expert output 和 low-latency symmetric/RDMA
+buffer 在每卡造成很大的常驻开销。人工终止服务后 8 个 worker均报告 status 0，但进程 teardown
+最终打印 `Segfault encountered`。这与“已经进入 collective epoch 后不能单 rank fallback”的
+风险一致；不能把本次失败包装成正常 fallback，也不能继续用长序列验证。
+
+失败原因与边界：low-latency layout 的第二维按
+`num_ranks * max_dispatch_tokens_per_rank` 为每个 local expert 预留，扩大到 320 会把 decode
+小 M 设计放大为大块稀疏 packed workspace；它不是 SGLang prefill 使用的 intranode bulk
+layout。即使能消除当前 collective hang，这种显存复杂度和 masked GEMM padding 也不适合作为
+2.5K prefill 正式路径。实验代码已完整撤回，CMake cache 恢复
+`XLLM_ENABLE_MUSA_DEEP_EP=OFF`；后续不得再通过增大 low-latency buffer 重复尝试。正确方向是
+新增纯 C++ intranode **normal/bulk** IPC 初始化、layout/dispatch/combine ABI，再接连续 grouped
+FP8 expert GEMM 与 shared-expert overlap；decode 继续保持当前 MegaMoE，直到新的路径单独证明
+TPOT不回退。
+
+### 16.95.11 DeepEP normal/bulk prefill：动态容量、固定 worst-token 与 128 对齐容量对比
+
+本轮把 16.95.10 中“不能通过扩大 low-latency buffer 伪装 prefill”的结论落实为正式
+DeepEP normal/bulk 数据面实验。只读参考的是
+`/data/nfs_shared/jiaming.wang/test/DeepEP` 和
+`/data/nfs_shared/jiaming.wang/test/workspace_fp8/sglang`；其中 SGLang 的 normal dispatcher
+显式传入 `expert_alignment=DEEPGEMM_BLOCK_M`，当前机器上的值为 128。xLLM 侧通过运行时
+加载 `libdeep_ep_native.so` 的 normal ABI，使用 MUSA IPC handle、8-rank allgather 建立
+intranode buffer，然后在 prefill（`input.size(0)>1`）走 dispatch → grouped FP8 AOT → combine；
+decode 仍保留 MegaMoE，避免污染已验证的 TPOT 基线。
+
+实现要点如下：
+
+* `deepseek_v4_deep_ep.cpp` 从 low-latency ABI 切换到
+  `deep_ep_native_normal_{create,get_ipc_handle,sync,dispatch,combine}`。所有 rank 交换完整
+  MUSA IPC handle；normal dispatch 返回 `recv_x`、已经转换到目标 rank local namespace 的
+  `recv_topk_idx`、weights 和 `num_recv_tokens_per_expert`。
+* `deepseek_v4_moe.cpp` 不再对 `recv_topk_idx` 做第二次 global→local 映射；此前的重复映射
+  会让非 0 rank 的路由错误。dispatch 后若 grouped FP8 失败直接报错，不能在 collective
+  epoch 中静默 fallback，否则会导致 rank desync/hang。
+* donor `csrc/deep_ep_native.cpp` 的 normal dispatch 固定
+  `expert_alignment=128`、`num_worst_tokens=0`。后者保留真实计数并由 normal buffer 轮询
+  device counter；xLLM 把各 expert 返回计数求和作为 grouped FP8 的
+  `padded_assignment_rows`，避免再次使用过大的 capacity-factor=8 上限。
+* grouped FP8 计算实际命中 Mate `ragged_moe_gemm_8bit` 及 fused SwiGLU/FP8 quant。日志中
+  可见 `M=2816/2944/3200... alignment_m=128`，因此本轮不是之前的 Torch composite
+  `index_copy_` fallback。编译完成后 plugin 已 staged 到 xLLM executable 目录。
+
+实验前停止 8 卡 reservation，实验结束停止服务并恢复
+`tools/musa_gpu_reservation.sh start 0,1,2,3,4,5,6,7 70`。全部请求使用同一
+`/data/nfs_shared/models/DeepSeek-V4-Flash-FP8`、EP8/SP8、eager、schedule overlap、Mate
+DSA/indexer/weighted-sum/HC pre 配置。证据目录为 `logs/goal_deepep_*_0728/`。
+
+| 实验 | TTFT ms | TPOT ms/token | TGS tok/s | 精度 | 结论 |
+|---|---:|---:|---:|---|---|
+| normal 动态容量，64+32 cold | 5693.608 | 40.354 | 24.78 | `1..16` PASS | 正确，冷启动不作稳态 |
+| normal 动态容量，64+32 hot | 793.865 | 37.890 | 26.39 | `1..16` PASS | 短请求快，但非 2.5K 口径 |
+| normal 动态容量，2.5K+128 hot | 2958.861 | 54.814 | 18.24 | `1..64` PASS | TTFT/TPOT 均退化，拒绝默认 |
+| `num_worst_tokens=x.size(0)*8`，2.5K+128 hot | 3071.673 | 54.902 | 18.21 | `1..64` PASS | 去掉 CPU poll 但 padding 变大，失败并撤回 |
+| normal + expert alignment=128，64+32 hot | 736.010 | 38.918 | 25.69 | `1..16` PASS | AOT/路由正确 |
+| normal + expert alignment=128，2.5K+128 hot | **2825.237** | **52.462** | **19.06** | `1..64` PASS | 比动态容量少约 134 ms，但仍不达标，拒绝默认 |
+
+首个 2.5K 请求仍包含大 shape 的 lazy 初始化；上述 hot 是相同服务内第二个同形状请求。
+128 对齐只减少 grouped GEMM 的 padding，不能消除 rank-arrival、EP IPC/collective、HC/TP
+同步和 host 调度。`num_worst_tokens` 实验虽然理论上能避免动态计数轮询，但 normal buffer
+按 worst capacity 为每个 expert 预留 packed workspace，导致内存/搬运和 masked GEMM 成本
+增加，TTFT 反而上升；不是 correctness 问题。
+
+本轮没有把 2.5K+1.5K 继续跑满：候选在热态 2.5K+128 已经违反 TPOT 不劣于 48--49 ms 和
+TTFT<500 ms 的接受闸门，继续跑长 decode 不可能成为合格版本；短请求的 `1..64 PASS` 仅
+说明 normal dispatch/combine 与 Mate AOT 没有立即破坏精度。最终严格 1..750 仍需在恢复的
+correctness-first 基线上单独复核。
+
+### 16.95.12 当前结论与下一步：需要异步 bulk data plane，而不是继续调 capacity
+
+16.95.9 的全层 profile 已给出 layer 1--42 critical path 约 2044 ms，逐 rank 最小的必要
+计算约 536 ms；本轮 aligned normal DeepEP 只回收约 134 ms，说明目标 TTFT<500 ms 已经逼近
+必要计算下界。SGLang 的优势不是单独一个 `ragged_moe_gemm_8bit`：其 normal dispatcher
+通过 device event/hook 把 dispatch、DeepGEMM pre-permute、grouped GEMM、post-permute 和
+combine 串成异步流水；shared expert 也在辅助流重叠。xLLM 当前 native API 是同步调用
+（`sync=false` 但 xLLM 立即消费返回 tensor，且没有跨阶段 event/hook），因此 rank-arrival
+与 host 调度仍落在 TTFT critical path。
+
+后续只保留两个有明确收益可能的方向：
+
+1. 为 normal/bulk ABI 增加 device event/ready-token，先 dispatch 后在通信流上预取/分桶，
+   grouped FP8 在计算流等待 event；combine 同样以 event 连接，不能在 host 轮询每个 expert。
+2. 对齐 SGLang 的 DeepGEMM pre/post-permute 和 shared-expert overlap，要求同一二进制、同一
+   权重、同一 prompt 下分别测纯计算 Graph、Graph 内通信、Graph 外通信和 piecewise replay。
+
+在这两项接入并通过 `1..750` 前，`XLLM_ENABLE_MUSA_DEEP_EP` 保持显式实验开关，不把当前
+normal/bulk 候选设为默认；失败必须回到原 MegaMoE/FP8 grouped 路径。实验结束时 8 卡
+reservation 已恢复，未遗留运行中的 xLLM 服务。
+
+### 16.95.13 FP8 activation communication：真实接入成功，但只回收约 69 ms，未通过性能闸门
+
+SGLang normal DeepEP 默认不以 BF16 发送 hidden states；在
+`python/sglang/srt/layers/moe/token_dispatcher/deepep.py` 中，若没有显式打开
+`SGLANG_DEEPEP_BF16_DISPATCH`，会先做 128-column block FP8 quant，再把 FP8 和 E8M0
+兼容的 scale 一起送入 DeepEP。为验证这一差异，本轮在 MUSA 路径新增了仅供 DeepEP prefill
+实验使用的 FP8 activation data plane：
+
+1. `forward_deep_ep()` 用已有 MUSA `fp8_blockwise_quantize()` 把 BF16 local input 量化为
+   `[M,4096]` FP8 和 `[M,32]` float scale；decode/MegaMoE 不进入该路径。
+2. donor `deep_ep_native` normal ABI 增加 `x_scales`/`recv_x_scales`，normal intranode
+   dispatch 传输 FP8 payload 和 scale；IPC、top-k、alignment=128 和 combine 逻辑不变。
+3. `deepseek_v4_fp8_moe_metadata.cu` 新增 MUSA-only
+   `prequantized_fp8_scatter_kernel`。它沿用原来的 device metadata，直接把收到的 FP8
+   token/scale 复制到 expert-major padded rows，避免 dispatch 后再把 BF16 反复量化；Mate
+   `ragged_moe_gemm_8bit` 继续消费同样的 FP8/scale contract。
+4. 所有检查失败仍在 dispatch 之前返回原路径；dispatch 成功后 grouped AOT 失败直接报错，
+   不允许 rank-local fallback 破坏 collective。新路径没有增加环境变量。
+
+编译链为 donor `build-native` → 更新
+`/data/nfs_shared/jiaming.wang/test/deep_ep_native_install_5.1/{include,lib}` → xLLM
+`deepseek_v4_musa_layers/xllm/spawn_worker`。服务日志确认 8 个 rank 都出现
+`prequantized DeepEP scatter active`、Mate `ragged_moe_gemm_8bit active` 和
+`normal/bulk prefill routed MoE active`，所以本轮不是 silent fallback。证据目录：
+`logs/goal_deepep_fp8_comm_0728/`。
+
+| 请求 | TTFT ms | TPOT ms/token | TGS tok/s | 精度 | 参考 |
+|---|---:|---:|---:|---|---|
+| 64+32 cold | 5604.888 | 40.685 | 24.58 | `1..16` PASS | 初始化/FP8 AOT 首次开销 |
+| 64+32 hot | **721.392** | **39.096** | **25.58** | `1..16` PASS | aligned BF16 736.010/38.918 |
+| 2.5K+128 first | 7850.583 | 51.041 | 19.59 | `1..64` PASS | 大 shape lazy init |
+| 2.5K+128 hot | **2756.067** | **52.475** | **19.06** | `1..64` PASS | aligned BF16 2825.237/52.462 |
+
+与上一轮 aligned BF16 normal/bulk 相比，2.5K 热态 TTFT 下降约 69 ms（约 2.4%），TPOT
+没有改善且仍约 52.5 ms/token。短序列数字和 2.5K `1..64` 都正确，但没有达到 TTFT<500 ms，
+也违反 TPOT 不劣于 48--49 ms 的要求，因此该候选不晋升为默认。服务停止后 8 卡 reservation
+按 `tools/musa_gpu_reservation.sh foreground 0,1,2,3,4,5,6,7 70` 恢复。
+
+失败原因不是 FP8 精度或 grouped AOT：量化契约、路由、Mate kernel 均命中。剩余差值来自
+每层动态 `get_dispatch_layout`/CPU counter poll、normal dispatch/combine 的 rank-arrival
+等待、HC/TP collective 和层间 host 调度；仅减少通信字节无法把约 2.3 s critical path 压到
+500 ms。后续应把 SGLang 的 async event/hook、DeepGEMM pre/post-permute、shared-expert
+overlap 一起迁移，而不是继续微调 FP8 scale 或 capacity。
+
+### 16.95.14 本轮工作树与安全边界
+
+FP8 communication 代码和 normal/bulk ABI 改动保留在工作树，作为后续异步 data-plane 的
+实验基础；由于当前候选未通过严格门槛，默认构建应使用
+`-DXLLM_ENABLE_MUSA_DEEP_EP=OFF`，生产/基准基线回到原 MegaMoE/FP8 grouped 路径。恢复
+默认前需要重新编译并至少通过短数学题、`1..750` 长 decode、2.5K+1.5K 无 hang/stale
+allocation；未完成这些验证不得宣称最终性能提升。
+
+### 16.95.15 默认构建回归：custom-allreduce 连接断开，MCCL-only 恢复请求通过
+
+将 CMake cache 切到 `XLLM_ENABLE_MUSA_DEEP_EP=OFF` 后，先按生产配置（脚本默认启用
+`XLLM_USE_CUSTOM_ALLREDUCE=1`）启动 8 卡服务，并执行
+`deepseek_v4_flash_accuracy_cases.py run --suite smoke`。第一个 `short_qa_beijing` 请求
+超时，报告 `logs/goal_baseline_after_fp8_0728/smoke.json` 为 `passed=false`；服务随后返回
+HTTP 503，日志反复出现 `comm_channel.cpp:75 Health check failed ... 10.20.34.25:44869`，
+最终为 `HealthReporter: cluster is unhealthy, reason: Worker 7 disconnected`。没有把这次
+失败解释为模型精度失败：请求没有完成，`canonical` 为空；同时也没有把它归因到 FP8/DeepEP，
+因为该二进制的 DeepEP 已关闭，且新请求未执行 normal dispatch。
+
+为隔离通信层，停止该服务后在新端口 8015、同一权重/8 卡/其余参数不变，仅设
+`XLLM_USE_CUSTOM_ALLREDUCE=0` 使用 MCCL-only 重启。短 `64+32` 数字请求连续两次均通过
+`1..16`，服务未断连：
+
+| 配置 | 请求 | TTFT ms | TPOT ms/token | TGS tok/s | 精度 |
+|---|---|---:|---:|---:|---|
+| MCCL-only cold | 64+32 | 4562.585 | 86.764 | 11.526 | `1..16` PASS |
+| MCCL-only hot | 64+32 | 548.355 | 71.842 | 13.920 | `1..16` PASS |
+
+MCCL-only 的 TPOT 明显低于启用 custom-allreduce 的历史 38--49 ms/token，因此它只证明
+“当前 custom-allreduce/远端 comm channel 可能是回归 smoke 断连的隔离因素”，不是性能候选。
+后续正式性能必须恢复 custom-allreduce 并先完成连接/worker 稳定性检查；在这项检查通过前，
+任何 MCCL-only 数字都不能与 SGLang 或历史最佳性能直接比较。该次 smoke 挂起、服务停止后
+常见的 teardown segfault 均保留在日志，不修改 custom-allreduce 源码。
+
+### 16.95.16 设备状态阻断：MUSA initialization error 不是新的算法结果
+
+在上述服务退出后，尝试以 `XLLM_USE_CUSTOM_ALLREDUCE=0`、新端口 8015 和新的 master
+地址重启一个最小恢复服务，8 个 worker 均在 `c10::musa::SetDevice` 阶段报
+`MUSA error: initialization error`，没有进入模型加载、请求处理或算子路径。因此这次不能
+作为精度失败、TTFT/TPOT 性能结果或 DeepEP 回归来解释；它发生在设备上下文创建之前，属于
+当前容器/驱动状态异常。对应日志为
+`logs/goal_baseline_mcccl_recovery_0728_v2/`。
+
+本次诊断还观察到容器内没有 `/dev/musa*`（`/dev` 只剩基础伪设备），且
+`mthreads-gmi -q` 返回 `failed to load driver`；因此在设备节点和驱动恢复前继续启动服务
+没有意义。8014 上一次失败留下的监听器也不能再复用，后续应使用新的端口。
+
+恢复门槛：先由宿主机/容器运行时恢复 MUSA 设备映射，并用单卡
+`torch_musa` 初始化 smoke 验证；再重新启动 8 卡短请求，确认 custom-allreduce/MCCL
+连接稳定，最后才恢复 2.5K+1.5K 严格测试。当前 8 卡 reservation 未重新启动；在不做实验
+期间应执行 `tools/musa_gpu_reservation.sh foreground 0,1,2,3,4,5,6,7 70`，并在实验前
+显式 `stop` 释放。本轮尝试恢复 reservation 也因同一原因失败：
+`musa_gpu_reservation.sh foreground ...` 记录 `MUSA driver initialization failed`、
+`MUSA is not available` 和 `CreatePlatform failed`，未实际占用显存。设备恢复后必须重新
+启动并用 `status` 确认 `RUNNING`，否则不能声称满足“非实验期间占卡”。该状态不改变
+16.95.13 的性能结论，也不允许宣称 TTFT<500 ms。
