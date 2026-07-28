@@ -15,7 +15,7 @@ limitations under the License.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <cuda_runtime.h>
 #include <glog/logging.h>
 #include <torch/extension.h>
@@ -255,7 +255,7 @@ void cache_select(const torch::Tensor& beam_index,  // [B*Beam, 1]
 
   // Pack layer pointers into CUDA int64 tensors so we can launch once.
   // Note: pointer values are produced on host (data_ptr()), then copied to GPU.
-  c10::cuda::CUDAGuard device_guard(k0.device());
+  XLLMDeviceGuard device_guard(k0.device());
   auto ptr_cuda_opts =
       torch::TensorOptions().dtype(torch::kInt64).device(k0.device());
   auto k_ptrs_i64 = torch::empty({layer_num}, ptr_cuda_opts);

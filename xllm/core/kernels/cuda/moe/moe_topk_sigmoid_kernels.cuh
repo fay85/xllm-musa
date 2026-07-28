@@ -18,7 +18,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/all.h>
 
 #include <cub/util_type.cuh>
@@ -577,7 +577,7 @@ void topk_sigmoid(torch::Tensor& topk_weights,   // [num_tokens, topk]
   const bool needs_workspace = !is_pow_2 || num_experts > 256;
   const int64_t workspace_size = needs_workspace ? num_tokens * num_experts : 0;
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
+  const XLLMOptionalDeviceGuard device_guard(device_of(gating_output));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   torch::Tensor sigmoid_workspace = torch::empty(
       {workspace_size}, gating_output.options().dtype(at::ScalarType::Float));
@@ -675,7 +675,7 @@ void topk_sqrtsoftplus(
   const int64_t workspace_size =
       static_cast<int64_t>(num_tokens) * static_cast<int64_t>(num_experts);
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
+  const XLLMOptionalDeviceGuard device_guard(device_of(gating_output));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   auto score_workspace = torch::empty(
       {workspace_size}, gating_output.options().dtype(at::ScalarType::Float));

@@ -20,7 +20,7 @@ limitations under the License.
 // into a single elementwise MUSA kernel. a/b: [N, H]; A_log/dt_bias: [H].
 
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/all.h>
 
 #include "cuda_ops_api.h"
@@ -96,7 +96,7 @@ std::pair<torch::Tensor, torch::Tensor> gdn_gating(const torch::Tensor& a,
   auto g = torch::empty_like(a_c);
   auto beta = torch::empty_like(a_c);
 
-  const at::cuda::OptionalCUDAGuard guard(device_of(a));
+  const XLLMOptionalDeviceGuard guard(device_of(a));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   if (a_c.scalar_type() == torch::kFloat32) {

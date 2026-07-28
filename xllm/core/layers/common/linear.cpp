@@ -324,6 +324,38 @@ void materialize_musa_dynamic_fp8_weight(torch::Tensor& weight,
   if (!is_musa_dynamic_fp8(quant_args) || !is_fp8_tensor(weight)) {
     return;
   }
+  // Diagnostic A/B switch for FP8 checkpoints. This keeps the model and
+  // attention/DSA path unchanged while removing Mate and per-forward FP8
+  // linear execution from the experiment.
+  const char* force_dequant =
+      std::getenv("XLLM_DSV4_MUSA_FP8_FORCE_DEQUANT");
+  if (force_dequant != nullptr && force_dequant[0] != '\0' &&
+      std::string(force_dequant) != "0" &&
+      std::string(force_dequant) != "false" &&
+      std::string(force_dequant) != "off") {
+    force = true;
+  }
+  const char* trace_weights = std::getenv("XLLM_DSV4_MUSA_TRACE_WEIGHTS");
+  if (trace_weights != nullptr && trace_weights[0] != '\0' &&
+      std::string(trace_weights) != "0" &&
+      std::string(trace_weights) != "false" &&
+      std::string(trace_weights) != "off") {
+    static std::mutex trace_mutex;
+    static std::set<std::string> seen_shapes;
+    const std::string shape =
+        std::to_string(weight.size(0)) + "x" +
+        std::to_string(weight.size(1)) + "/" +
+        std::to_string(static_cast<int>(weight.scalar_type())) + "/" +
+        c10::str(weight_scale.sizes());
+    std::lock_guard<std::mutex> lock(trace_mutex);
+    if (seen_shapes.insert(shape).second) {
+      LOG(INFO) << "[DSV4_MUSA_FP8_WEIGHT] input shape=" << weight.sizes()
+                << " dtype=" << weight.scalar_type()
+                << " scale=" << weight_scale.sizes()
+                << " scale_dtype=" << weight_scale.scalar_type()
+                << " force=" << force;
+    }
+  }
   // Keep checkpoint FP8 weights packed when the Mate MP31 GEMM is requested.
   // Unsupported shapes still dequantize lazily in the forward fallback.
   if (musa_mate_fp8_linear_shape_enabled(weight) && !force) {

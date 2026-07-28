@@ -56,19 +56,29 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
     enorm_ = register_module("enorm", layer::RMSNorm(context));
     hnorm_ = register_module("hnorm", layer::RMSNorm(context));
     if (projection_type_ == MtpProjectionType::ADD_EH_PROJ) {
+      // DeepSeek-V4 stores e_proj/h_proj as block-scaled FP8 tensors.  Using
+      // the default (unquantized) QuantArgs here makes StateDict copy the raw
+      // E4M3 payload into a BF16 parameter while silently dropping the
+      // checkpoint scale tensor.  The resulting projections are numerically
+      // unrelated to the trained NextN model and draft acceptance collapses.
+      // Match the target/SGLang NextN implementation and construct these two
+      // replicated linears with the checkpoint quantization configuration.
+      const QuantArgs projection_quant_args =
+          is_deepseek_v4_mtp_model(model_args_) ? context.get_quant_args()
+                                                : QuantArgs();
       e_proj_ =
           register_module("e_proj",
                           layer::ReplicatedLinear(model_args_.hidden_size(),
                                                   model_args_.hidden_size(),
                                                   /*bias=*/false,
-                                                  /*QuantArgs=*/QuantArgs(),
+                                                  projection_quant_args,
                                                   options));
       h_proj_ =
           register_module("h_proj",
                           layer::ReplicatedLinear(model_args_.hidden_size(),
                                                   model_args_.hidden_size(),
                                                   /*bias=*/false,
-                                                  /*QuantArgs=*/QuantArgs(),
+                                                  projection_quant_args,
                                                   options));
     } else {
       // no quantization for eh_proj
@@ -107,28 +117,58 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
       const layer::AttentionMetadata& attn_metadata,
       KVCache& kv_cache,
       const ModelInputParams& input_params,
-      const std::optional<torch::Tensor>& input_ids = std::nullopt) {
+      const std::optional<torch::Tensor>& input_ids = std::nullopt,
+      torch::Tensor* pre_hc_head = nullptr) {
     // Layer norm on token inputs
     auto enorm_out = std::get<0>(enorm_(embed));
 
     torch::Tensor embedding_data = input_params.embedding.input_embedding;
     // for dummy data parallel run, we set a empty embedding
     if (attn_metadata.is_dummy) {
-      embedding_data = torch::zeros({embed.size(0), model_args_.hidden_size()},
-                                    embed.options());
+      const int64_t embedding_width =
+          is_deepseek_v4_mtp_model(model_args_)
+              ? model_args_.hidden_size() * model_args_.hc_mult()
+              : model_args_.hidden_size();
+      embedding_data =
+          torch::zeros({embed.size(0), embedding_width}, embed.options());
     }
     CHECK(embedding_data.defined())
         << "embedding is not defined in input_params.embedding.input_embedding";
-    torch::Tensor previous_hidden_states = embedding_data;
-    previous_hidden_states = std::get<0>(hnorm_(previous_hidden_states));
-
     torch::Tensor hidden_states;
-    if (projection_type_ == MtpProjectionType::ADD_EH_PROJ) {
-      hidden_states = e_proj_(enorm_out) + h_proj_(previous_hidden_states);
+    if (projection_type_ == MtpProjectionType::ADD_EH_PROJ &&
+        is_deepseek_v4_mtp_model(model_args_)) {
+      // DeepSeek-V4's target exposes the pre-HC-head state.  It contains one
+      // independent hidden vector per HC lane, flattened as
+      // [num_tokens, hc_mult * hidden_size].  Project every lane separately;
+      // repeating a single post-HC vector here destroys the lane information
+      // and makes MTP proposals diverge from the target model.
+      const int64_t num_tokens = embed.size(0);
+      const int64_t hidden_size = model_args_.hidden_size();
+      const int64_t hc_mult = model_args_.hc_mult();
+      CHECK_EQ(embedding_data.dim(), 2)
+          << "DeepSeek-V4 MTP target hidden should be rank 2";
+      CHECK_EQ(embedding_data.size(0), num_tokens)
+          << "DeepSeek-V4 MTP target/token row mismatch";
+      CHECK_EQ(embedding_data.size(1), hidden_size * hc_mult)
+          << "DeepSeek-V4 MTP requires flattened pre-HC target lanes";
+
+      auto target_lanes =
+          embedding_data.reshape({num_tokens * hc_mult, hidden_size});
+      target_lanes = std::get<0>(hnorm_(target_lanes));
+      auto h_proj_out =
+          h_proj_(target_lanes).view({num_tokens, hc_mult, hidden_size});
+      auto e_proj_out = e_proj_(enorm_out).unsqueeze(1);
+      hidden_states = e_proj_out + h_proj_out;
     } else {
-      // Concatenate along last dimension and project
-      hidden_states =
-          eh_proj_(torch::cat({enorm_out, previous_hidden_states}, -1));
+      torch::Tensor previous_hidden_states =
+          std::get<0>(hnorm_(embedding_data));
+      if (projection_type_ == MtpProjectionType::ADD_EH_PROJ) {
+        hidden_states = e_proj_(enorm_out) + h_proj_(previous_hidden_states);
+      } else {
+        // Concatenate along last dimension and project
+        hidden_states =
+            eh_proj_(torch::cat({enorm_out, previous_hidden_states}, -1));
+      }
     }
 
     if (is_deepseek_v4_mtp_model(model_args_) && hidden_states.dim() == 2) {
@@ -162,6 +202,9 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
     }
 
     if (is_deepseek_v4_mtp_model(model_args_)) {
+      if (pre_hc_head != nullptr) {
+        *pre_hc_head = hidden_states.flatten(/*start_dim=*/1);
+      }
       auto x_float = hidden_states.to(torch::kFloat32);
       auto x_flatten = x_float.flatten(-2, -1);
       auto rsqrt = torch::rsqrt(x_flatten.pow(2).mean(-1, true) +

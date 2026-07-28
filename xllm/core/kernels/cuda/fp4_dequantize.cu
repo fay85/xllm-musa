@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/cuda.h>
 
 #include <cstdint>
@@ -107,7 +107,7 @@ torch::Tensor fp4_dequantize(const torch::Tensor& packed,
     return out;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(packed_contig));
+  const XLLMOptionalDeviceGuard device_guard(device_of(packed_contig));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int64_t grid = (packed_numel + kFp4DequantBlockSize - 1) /
                        kFp4DequantBlockSize;

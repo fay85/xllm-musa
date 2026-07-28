@@ -53,6 +53,9 @@ limitations under the License.
 #include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+#include "kernels/musa/musa_ops_api.h"
+#endif
 #if defined(USE_NPU)
 #include "platform/npu/device_capture_lock.h"
 #elif defined(USE_CUDA) || defined(USE_DCU)
@@ -514,7 +517,6 @@ std::tuple<int64_t, int64_t> WorkerImpl::estimate_kv_cache_capacity() {
 void WorkerImpl::process_group_test() {
   device_.set_device();
 
-  // create random tensors
   const auto options = torch::dtype(torch::kHalf).device(device_);
   torch::Tensor tensor = torch::randn({10, 10}, options);
   // call allreduce
@@ -558,13 +560,22 @@ ForwardInput WorkerImpl::update_input_by_last_step_output(
                                    last_step_output_.sample_output.next_tokens);
 #else
   auto& flatten_tokens = inputs.token_ids;
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  const bool replaced_on_device = xllm::kernel::musa::replace_token(
+      inputs.token_ids, last_step_output_.sample_output.next_tokens);
+  if (replaced_on_device) {
+    LOG_FIRST_N(INFO, 1)
+        << "[MUSA_SCHEDULE_OVERLAP] device token replacement active";
+    return inputs;
+  }
   auto neg_mask = (flatten_tokens < 0);
   auto clamped_neg_indices = torch::clamp(-flatten_tokens, 0);
-#if defined(USE_MUSA)
-  auto cpu = clamped_neg_indices.cpu() - 1;
-  auto replacement =
-      last_step_output_.sample_output.next_tokens.index({cpu.musa()});
+  auto cpu_indices = clamped_neg_indices.cpu() - 1;
+  auto replacement = last_step_output_.sample_output.next_tokens.index(
+      {cpu_indices.musa()});
 #else
+  auto neg_mask = (flatten_tokens < 0);
+  auto clamped_neg_indices = torch::clamp(-flatten_tokens, 0);
   auto replacement = last_step_output_.sample_output.next_tokens.index(
       {clamped_neg_indices - 1});
 #endif
@@ -1433,7 +1444,11 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
     }
   }
 #else
-  if (options_.enable_speculative_decode()) {
+  // MTPWorkerImpl owns an internal draft worker whose options deliberately
+  // disable speculative decoding.  It still must instantiate the MTP model
+  // variant; otherwise DeepSeek-V4 draft cache estimation/initialization uses
+  // all 43 target layers.
+  if (options_.enable_speculative_decode() || options_.is_draft_engine()) {
     args.num_speculative_tokens(options_.num_speculative_tokens());
     // When running speculative decoding, the draft worker reuses the same
     // checkpoint as the target model. The draft worker needs to instantiate
@@ -1443,6 +1458,7 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
         args.num_nextn_predict_layers() != 0) {
       static const std::unordered_map<std::string, std::string>
           kModelTypeToMtpType = {
+              {"deepseek_v4", "deepseek_v4_mtp"},
               {"deepseek_v3", "deepseek_v3_mtp"},
               {"deepseek_v32", "deepseek_v3_mtp"},
               {"glm_moe_dsa", "glm_moe_dsa_mtp"},
@@ -1454,6 +1470,19 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
         LOG(INFO) << "Overriding draft model_type from " << current_type
                   << " to " << it->second << " for speculative decoding";
         args.model_type(it->second);
+        const int32_t mtp_layers = args.num_nextn_predict_layers();
+        args.n_layers(mtp_layers);
+        args.layer_types(
+            std::vector<std::string>(mtp_layers, "full_attention"));
+        args.full_attention_interval(1);
+        // The bundled DeepSeek-V4 predictor is a regular routed MoE layer.
+        // Although target layers 0..2 use token-id hash routing, mtp.0 stores
+        // gate.weight + gate.bias and intentionally has no tid2eid tensor.
+        if (it->second == "deepseek_v4_mtp") {
+          args.n_hash_layers(0);
+        }
+        LOG(INFO) << "MTP draft model args set to model_type="
+                  << args.model_type() << ", n_layers=" << args.n_layers();
       }
     }
   }

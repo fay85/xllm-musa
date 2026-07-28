@@ -25,7 +25,12 @@ void PiecewiseGraphs::add_attention_runner(
   attention_runners_.push_back(
       std::make_unique<::xllm::kernel::cuda::AttentionRunner>(
           std::move(runner)));
-  instructions_.push_back(InstructionType::kRunner);
+  instructions_.push_back(InstructionType::kAttentionRunner);
+}
+
+void PiecewiseGraphs::add_eager_runner(std::function<void()>&& runner) {
+  eager_runners_.push_back(std::move(runner));
+  instructions_.push_back(InstructionType::kEagerRunner);
 }
 
 size_t PiecewiseGraphs::num_runners() const {
@@ -33,30 +38,39 @@ size_t PiecewiseGraphs::num_runners() const {
 }
 
 void PiecewiseGraphs::replay(
-    const ::xllm::kernel::cuda::AttentionReplayParams& runner_params) {
-  CHECK_GT(attention_runners_.size(), 0)
-      << "Piecewise graph must have at least one attention runner";
+    const std::optional<
+        ::xllm::kernel::cuda::AttentionReplayParams>& runner_params) {
   CHECK_GT(graphs_.size(), 0) << "Piecewise graph must have at least one graph";
 
   size_t graph_idx = 0;
   size_t runner_idx = 0;
+  size_t eager_runner_idx = 0;
 
   for (const auto& instruction : instructions_) {
     if (instruction == InstructionType::kGraph) {
       CHECK_LT(graph_idx, graphs_.size()) << "Graph index out of range";
       graphs_[graph_idx]->replay();
       ++graph_idx;
-    } else {
+    } else if (instruction == InstructionType::kAttentionRunner) {
+      CHECK(runner_params.has_value())
+          << "Attention replay metadata is required by this piecewise graph";
       CHECK_LT(runner_idx, attention_runners_.size())
           << "Runner index out of range";
-      attention_runners_[runner_idx]->run_replay(runner_params);
+      attention_runners_[runner_idx]->run_replay(*runner_params);
       ++runner_idx;
+    } else {
+      CHECK_LT(eager_runner_idx, eager_runners_.size())
+          << "Eager runner index out of range";
+      eager_runners_[eager_runner_idx]();
+      ++eager_runner_idx;
     }
   }
 
   CHECK_EQ(graph_idx, graphs_.size()) << "Not all graphs were replayed";
   CHECK_EQ(runner_idx, attention_runners_.size())
       << "Not all runners were replayed";
+  CHECK_EQ(eager_runner_idx, eager_runners_.size())
+      << "Not all eager runners were replayed";
 }
 
 }  // namespace xllm::runtime::cuda

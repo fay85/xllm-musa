@@ -15,7 +15,7 @@ limitations under the License.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
@@ -157,7 +157,7 @@ void block_copy(torch::Tensor key_cache_ptrs,
   CHECK_EQ(src_block_indices.size(0), cum_sum.size(0));
   CHECK_GT(numel_per_block, 0);
 
-  const at::cuda::OptionalCUDAGuard device_guard(key_cache_ptrs.device());
+  const XLLMOptionalDeviceGuard device_guard(key_cache_ptrs.device());
   constexpr int32_t kThreadsPerBlock = 256;
   const int32_t num_layers = static_cast<int32_t>(key_cache_ptrs.size(0));
   const int32_t num_groups = static_cast<int32_t>(src_block_indices.size(0));

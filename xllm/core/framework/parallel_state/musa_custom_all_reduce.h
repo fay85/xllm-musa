@@ -26,7 +26,6 @@ class MusaCustomAllReduce {
   bool enabled() const { return enabled_; }
 
   std::optional<torch::Tensor> allreduce(torch::Tensor& input);
-
   // Finalize the IPC metadata collected while a device graph was captured.
   // This must run after capture_end() and before the first graph replay.
   void finalize_graph_buffers();

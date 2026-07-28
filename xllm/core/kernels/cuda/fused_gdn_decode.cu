@@ -45,7 +45,7 @@ limitations under the License.
 //     (k, v) element; coalesced because adjacent threads own adjacent v.
 
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/all.h>
 
 #include <cmath>
@@ -370,7 +370,7 @@ torch::Tensor fused_gated_delta_rule_decode(
   const float softplus_beta = 1.0f;
   const float softplus_threshold = 20.0f;
 
-  const at::cuda::OptionalCUDAGuard guard(device_of(mixed_qkv));
+  const XLLMOptionalDeviceGuard guard(device_of(mixed_qkv));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   if (mixed_qkv.scalar_type() == torch::kBFloat16) {

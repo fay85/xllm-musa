@@ -43,6 +43,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <numeric>
 #include <string>
 
@@ -115,11 +116,37 @@ int64_t dsv4_musa_fused_hc_pre_max_tokens() {
   return max_tokens;
 }
 
+bool dsv4_musa_mate_hc_prefill_available() {
+  const char* enabled = std::getenv("XLLM_DSV4_MUSA_MATE_HC_PRE");
+  if (enabled == nullptr || enabled[0] == '\0' || std::string(enabled) == "0" ||
+      std::string(enabled) == "false" || std::string(enabled) == "FALSE") {
+    return false;
+  }
+  const char* root = std::getenv("FLASHINFER_OPS_PATH");
+  if (root == nullptr || root[0] == '\0') {
+    return false;
+  }
+  const std::string base(root);
+  return std::ifstream(base +
+                       "/mate_jit_tf32_hc_prenorm_64x32x32_3stages/"
+                       "mate_jit_tf32_hc_prenorm_64x32x32_3stages.so")
+             .good() &&
+         std::ifstream(base +
+                       "/mhc_pre_big_fuse_ops/mhc_pre_big_fuse_ops.so")
+             .good();
+}
+
 bool dsv4_musa_fused_hc_post_enabled() { return true; }
 
 bool dsv4_musa_fused_hc_prefill_rsqrt_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_HC_PREFILL_RSQRT");
+    if (env == nullptr || std::string(env).empty()) {
+      // The BF16 prefill projection does not materialize the FP32 input used
+      // by the legacy composite RMS calculation.  Compute its row rsqrt in
+      // one MUSA kernel; an explicit zero still restores the old path.
+      return true;
+    }
     return env != nullptr && std::string(env) != "0" &&
            std::string(env) != "false" && std::string(env) != "FALSE";
   }();
@@ -372,7 +399,22 @@ torch::Tensor deepseek_v4_indexer_topk(DeepseekV4IndexerTopkParams& params) {
                                         params.topk,
                                         params.query_absolute_start,
                                         params.compress_ratio,
-                                        params.output);
+                                        params.output,
+                                        params.mate_compressed_block_table,
+                                        params.mate_swa_block_table,
+                                        params.mate_kv_len,
+                                        params.mate_window_size,
+                                        params.mate_block_size,
+                                        params.mate_physical_indices,
+                                        params.mate_extra_physical_indices);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+void deepseek_v4_record_profile_event(uintptr_t event_handle) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  cuda::deepseek_v4_record_profile_event(event_handle);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -418,6 +460,25 @@ torch::Tensor deepseek_v4_compress_pool(DeepseekV4CompressPoolParams& params) {
                                          params.head_dim,
                                          params.compressor_coeff,
                                          params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_compress_decode(
+    DeepseekV4CompressDecodeParams& params) {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  return cuda::deepseek_v4_compress_decode(params.kv_state,
+                                           params.score_state,
+                                           params.kv_step,
+                                           params.score_step,
+                                           params.ape,
+                                           params.compress_ratio,
+                                           params.head_dim,
+                                           params.compressor_coeff,
+                                           params.absolute_position,
+                                           params.compute_boundary_output,
+                                           params.output);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -678,6 +739,20 @@ torch::Tensor deepseek_v4_paged_attention_decode(
 torch::Tensor deepseek_v4_mate_sparse_attention_decode(
     DeepseekV4MateSparseAttentionParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
+  if (params.topk_lengths.has_value() &&
+      params.extra_topk_lengths.has_value()) {
+    return cuda::deepseek_v4_mate_sparse_attention_decode_batched(
+        params.q,
+        params.packed_cache,
+        params.physical_indices,
+        params.topk_lengths.value(),
+        params.extra_packed_cache,
+        params.extra_physical_indices,
+        params.extra_topk_lengths.value(),
+        params.attn_sink,
+        params.softmax_scale,
+        params.output);
+  }
   return cuda::deepseek_v4_mate_sparse_attention_decode(
       params.q,
       params.packed_cache,
@@ -717,6 +792,24 @@ torch::Tensor deepseek_v4_mate_c4_sparse_attention_prefill(
       params.compressed_kv,
       params.compressed_indices,
       params.attn_sink,
+      params.softmax_scale,
+      params.output);
+#else
+  NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_mate_local_sparse_attention_prefill(
+    DeepseekV4MateLocalSparsePrefillParams& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return cuda::deepseek_v4_mate_local_sparse_attention_prefill(
+      params.q,
+      params.kv,
+      params.compressed_kv,
+      params.compressed_indices,
+      params.attn_sink,
+      params.q_abs_start,
+      params.compress_ratio,
       params.softmax_scale,
       params.output);
 #else
@@ -768,12 +861,31 @@ torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params) {
 #endif
 }
 
+torch::Tensor deepseek_v4_wo_a_m1(DeepseekV4WoAM1Params& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return musa::deepseek_v4_wo_a_m1(
+      params.input, params.weight, params.output);
+#else
+  return torch::Tensor();
+#endif
+}
+
 torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params) {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   return cuda::deepseek_v4_gate_gemv(
       params.input, params.weight, params.output);
 #else
   NOT_IMPLEMENTED();
+#endif
+}
+
+torch::Tensor deepseek_v4_gate_bf16_fp32(
+    DeepseekV4GateBf16Fp32Params& params) {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  return musa::deepseek_v4_gate_bf16_fp32(
+      params.input, params.weight, params.output, params.uri);
+#else
+  return torch::Tensor();
 #endif
 }
 
@@ -1916,13 +2028,23 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
           ? params.x.numel() / (params.hc_mult * params.x.size(-1))
           : 0;
   const int64_t fused_hc_max_tokens = dsv4_musa_fused_hc_pre_max_tokens();
+  const bool try_mate_prefill =
+      // The split-K/big-fuse AOT is efficient for small local prefill batches,
+      // but its fixed 32-way split has a large launch/dispatch penalty once
+      // SP=8 produces hundreds of local tokens.  Until a large-M tile is
+      // available, keep long prefill on the existing BF16/native fallback.
+      hc_tokens > 1 && hc_tokens <= 128 && params.hc_fn_fp32.defined() &&
+      params.hc_sinkhorn_iters == 20 &&
+      dsv4_musa_mate_hc_prefill_available();
   if (dsv4_musa_fused_hc_pre_decode_enabled() && hc_tokens > 0 &&
-      (fused_hc_max_tokens <= 0 || hc_tokens <= fused_hc_max_tokens)) {
+      (try_mate_prefill || fused_hc_max_tokens <= 0 ||
+       hc_tokens <= fused_hc_max_tokens)) {
     const bool fuse_norm =
-        dsv4_musa_fused_hc_pre_norm_enabled() && params.norm_weight.defined();
+        hc_tokens == 1 && dsv4_musa_fused_hc_pre_norm_enabled() &&
+        params.norm_weight.defined();
     auto output = cuda::deepseek_v4_hc_pre_decode(
         params.x,
-        params.hc_fn,
+        try_mate_prefill ? params.hc_fn_fp32 : params.hc_fn,
         params.hc_scale,
         params.hc_base,
         params.hc_mult,
@@ -1930,7 +2052,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
         params.norm_eps,
         params.hc_eps,
         fuse_norm ? std::optional<torch::Tensor>(params.norm_weight)
-                  : std::nullopt);
+                  : std::nullopt,
+        params.hc_fn_fp32.defined()
+            ? std::optional<torch::Tensor>(params.hc_fn_fp32)
+            : std::nullopt);
     params.output_is_normalized = fuse_norm;
     return output;
   }

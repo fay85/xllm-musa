@@ -12,7 +12,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <cuda_runtime.h>
 #include <torch/cuda.h>
 
@@ -134,7 +134,7 @@ void lse_combine(torch::Tensor output,
     output = torch::empty_like(shared_o);
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(shared_o));
+  const XLLMOptionalDeviceGuard device_guard(device_of(shared_o));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   // Launch kernel: one block per (batch, head) pair, threads along D.

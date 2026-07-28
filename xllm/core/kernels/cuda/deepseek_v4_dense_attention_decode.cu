@@ -84,6 +84,10 @@ bool dsv4_mate_fused_dsa_h8_enabled() {
   return env_enabled("XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8", false);
 }
 
+bool dsv4_mate_fused_dsa_h8_sync_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8_SYNC", false);
+}
+
 bool dsv4_mate_fused_dsa_trace_enabled() {
   return env_enabled("XLLM_DSV4_MUSA_MATE_FUSED_DSA_TRACE");
 }
@@ -144,7 +148,9 @@ int64_t dsv4_mate_prefill_override_compressed_kv_len() {
 int64_t dsv4_mate_prefill_max_seq_len() {
   const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_PREFILL_MAX_SEQ_LEN");
   if (value == nullptr || std::string(value).empty()) {
-    return int64_t{4096};
+    // The MP31 C128 AOT is accurate through 8192 tokens for the production
+    // heads=16 shape. Keep a validated guard instead of falling back above 4K.
+    return int64_t{8192};
   }
   return std::max<int64_t>(std::atoll(value), 0);
 }
@@ -1026,6 +1032,227 @@ struct Dsv4MateC4PrefillWorkspace {
   torch::Tensor lse;
 };
 
+struct Dsv4MateLocalSparsePrefillWorkspace {
+  int64_t q_len = 0;
+  int64_t kv_len = 0;
+  int64_t compressed_len = 0;
+  int64_t topk = 0;
+  int64_t main_topk = 0;
+  int64_t extra_topk = 0;
+  c10::DeviceIndex device = -1;
+  torch::Tensor combined_kv;
+  torch::Tensor main_kv;
+  torch::Tensor extra_kv;
+  torch::Tensor indices;
+  torch::Tensor extra_indices;
+  torch::Tensor topk_length;
+  torch::Tensor extra_topk_length;
+  torch::Tensor empty_indices;
+  torch::Tensor empty_lengths;
+  torch::Tensor sink;
+  torch::Tensor output;
+  torch::Tensor max_logits;
+  torch::Tensor lse;
+};
+
+// Build the two independent candidate lists consumed by the Mate MODEL1
+// has_extra=true ABI.  Keeping compressed and SWA candidates separate avoids
+// the device-to-device combined-KV copy that the legacy bridge required.
+__global__ void dsv4_local_sparse_prefill_split_metadata_kernel(
+    const int32_t* __restrict__ compressed_indices,
+    int32_t* __restrict__ main_indices,
+    int32_t* __restrict__ main_topk_length,
+    int32_t* __restrict__ extra_indices,
+    int32_t* __restrict__ extra_topk_length,
+    int64_t q_len,
+    int64_t kv_len,
+    int64_t compressed_len,
+    int64_t compressed_topk,
+    int64_t main_topk,
+    int64_t extra_topk,
+    int64_t q_abs_start,
+    int64_t compress_ratio) {
+  constexpr int64_t kSwaTopk = 128;
+  const int64_t token = blockIdx.x;
+  if (token >= q_len) {
+    return;
+  }
+  const int64_t absolute_token = q_abs_start + token;
+  __shared__ int32_t main_count;
+  __shared__ int32_t swa_start;
+  __shared__ int32_t swa_count;
+  if (threadIdx.x == 0) {
+    main_count = 0;
+    if (compress_ratio == 1) {
+      // C1 attends the uncompressed KV stream directly.
+      main_count = static_cast<int32_t>(
+          min(absolute_token + 1, kv_len));
+    } else if (compress_ratio == 4 && compressed_indices != nullptr) {
+      const int64_t causal_compressed_len =
+          min(compressed_len, (absolute_token + 1) / compress_ratio);
+      const int32_t* source = compressed_indices + token * compressed_topk;
+      while (main_count < compressed_topk &&
+             source[main_count] >= 0 &&
+             source[main_count] < causal_compressed_len) {
+        ++main_count;
+      }
+    } else if (compress_ratio == 128) {
+      main_count = static_cast<int32_t>(
+          min(compressed_len, (absolute_token + 1) / compress_ratio));
+    }
+    swa_start = static_cast<int32_t>(
+        compress_ratio == 1
+            ? 0
+            : max(absolute_token - kSwaTopk + 1, int64_t{0}));
+    swa_count = static_cast<int32_t>(
+        compress_ratio == 1
+            ? 0
+            : max(min(absolute_token + 1, kv_len) - swa_start,
+                  int64_t{0}));
+    main_topk_length[token] = main_count;
+    extra_topk_length[token] = swa_count;
+  }
+  __syncthreads();
+  int32_t* main_row = main_indices + token * main_topk;
+  int32_t* extra_row = extra_indices + token * extra_topk;
+  const int32_t* source = compressed_indices == nullptr
+                              ? nullptr
+                              : compressed_indices + token * compressed_topk;
+  for (int64_t column = threadIdx.x; column < main_topk;
+       column += blockDim.x) {
+    int32_t value = -1;
+    if (column < main_count) {
+      value = compress_ratio == 4 ? source[column]
+                                  : static_cast<int32_t>(
+                                        compress_ratio == 1
+                                            ? column
+                                            : column);
+    }
+    main_row[column] = value;
+  }
+  for (int64_t column = threadIdx.x; column < extra_topk;
+       column += blockDim.x) {
+    int32_t value = -1;
+    if (column < swa_count) {
+      value = swa_start + static_cast<int32_t>(column);
+    }
+    extra_row[column] = value;
+  }
+}
+
+__global__ void dsv4_local_sparse_prefill_metadata_kernel(
+    const int32_t* __restrict__ compressed_indices,
+    int32_t* __restrict__ combined_indices,
+    int32_t* __restrict__ topk_length,
+    int64_t q_len,
+    int64_t kv_len,
+    int64_t compressed_len,
+    int64_t compressed_topk,
+    int64_t combined_topk,
+    int64_t q_abs_start,
+    int64_t compress_ratio) {
+  constexpr int64_t kSwaTopk = 128;
+  const int64_t token = blockIdx.x;
+  if (token >= q_len) {
+    return;
+  }
+  const int64_t absolute_token = q_abs_start + token;
+  __shared__ int32_t main_count;
+  __shared__ int32_t swa_start;
+  __shared__ int32_t swa_count;
+  if (threadIdx.x == 0) {
+    main_count = 0;
+    if (compress_ratio == 4 && compressed_indices != nullptr) {
+      const int64_t causal_compressed_len =
+          min(compressed_len, (absolute_token + 1) / compress_ratio);
+      const int32_t* source = compressed_indices + token * compressed_topk;
+      while (main_count < compressed_topk &&
+             source[main_count] >= 0 &&
+             source[main_count] < causal_compressed_len) {
+        ++main_count;
+      }
+    } else if (compress_ratio == 128) {
+      main_count = static_cast<int32_t>(
+          min(compressed_len, (absolute_token + 1) / compress_ratio));
+    }
+    if (compress_ratio == 1) {
+      swa_start = 0;
+      swa_count = static_cast<int32_t>(min(absolute_token + 1, kv_len));
+    } else {
+      swa_start = static_cast<int32_t>(max(absolute_token - kSwaTopk + 1,
+                                           int64_t{0}));
+      swa_count = static_cast<int32_t>(
+          max(min(absolute_token + 1, kv_len) - swa_start, int64_t{0}));
+    }
+    topk_length[token] = main_count + swa_count;
+  }
+  __syncthreads();
+  int32_t* destination = combined_indices + token * combined_topk;
+  const int32_t* source =
+      compressed_indices == nullptr
+          ? nullptr
+          : compressed_indices + token * compressed_topk;
+  for (int64_t column = threadIdx.x; column < combined_topk;
+       column += blockDim.x) {
+    int32_t value = -1;
+    if (column < main_count) {
+      value = compress_ratio == 4 ? source[column]
+                                  : static_cast<int32_t>(column);
+    } else if (column < main_count + swa_count) {
+      value = static_cast<int32_t>(compressed_len) + swa_start +
+              static_cast<int32_t>(column) - main_count;
+    }
+    destination[column] = value;
+  }
+}
+
+Dsv4MateLocalSparsePrefillWorkspace&
+dsv4_mate_local_sparse_prefill_workspace(const torch::Tensor& q,
+                                          int64_t kv_len,
+                                          int64_t compressed_len,
+                                          int64_t main_topk,
+                                          int64_t extra_topk) {
+  constexpr int64_t kHeads = 64;
+  constexpr int64_t kHeadDim = 512;
+  thread_local Dsv4MateLocalSparsePrefillWorkspace workspace;
+  const int64_t q_len = q.size(0);
+  if (workspace.q_len == q_len && workspace.kv_len == kv_len &&
+      workspace.compressed_len == compressed_len &&
+      workspace.main_topk == main_topk && workspace.extra_topk == extra_topk &&
+      workspace.device == q.device().index()) {
+    return workspace;
+  }
+  workspace.q_len = q_len;
+  workspace.kv_len = kv_len;
+  workspace.compressed_len = compressed_len;
+  workspace.topk = main_topk;
+  workspace.main_topk = main_topk;
+  workspace.extra_topk = extra_topk;
+  workspace.device = q.device().index();
+  auto i32_options = q.options().dtype(torch::kInt32);
+  auto f32_options = q.options().dtype(torch::kFloat32);
+  // Keep separate streams for the main compressed candidates and the SWA
+  // candidates.  The combined_kv allocation remains for the legacy fallback.
+  workspace.combined_kv =
+      torch::empty({compressed_len + kv_len, 1, kHeadDim}, q.options());
+  workspace.main_kv = compressed_len > 0
+                         ? torch::empty({compressed_len, 1, kHeadDim},
+                                        q.options())
+                         : torch::empty({kv_len, 1, kHeadDim}, q.options());
+  workspace.extra_kv = torch::empty({kv_len, 1, kHeadDim}, q.options());
+  workspace.indices = torch::empty({q_len, 1, main_topk}, i32_options);
+  workspace.extra_indices = torch::empty({q_len, 1, extra_topk}, i32_options);
+  workspace.topk_length = torch::empty({q_len}, i32_options);
+  workspace.extra_topk_length = torch::empty({q_len}, i32_options);
+  workspace.empty_indices = torch::empty({q_len, 1, 0}, i32_options);
+  workspace.empty_lengths = torch::zeros({q_len}, i32_options);
+  workspace.sink = torch::empty({kHeads}, f32_options);
+  workspace.output = torch::empty_like(q);
+  workspace.max_logits = torch::empty({q_len, kHeads}, f32_options);
+  workspace.lse = torch::empty_like(workspace.max_logits);
+  return workspace;
+}
+
 __global__ void dsv4_c4_prefill_metadata_kernel(
     const int32_t* __restrict__ compressed_indices,
     int32_t* __restrict__ combined_indices,
@@ -1250,7 +1477,10 @@ torch::Tensor try_dsv4_mate_model1_sparse_decode(
     int64_t extra_topk_length,
     const torch::Tensor& attn_sink,
     double softmax_scale,
-    const std::optional<torch::Tensor>& output) {
+    const std::optional<torch::Tensor>& output,
+    const std::optional<torch::Tensor>& batched_topk_lengths = std::nullopt,
+    const std::optional<torch::Tensor>& batched_extra_topk_lengths =
+        std::nullopt) {
   constexpr int64_t kHeadDim = 512;
   constexpr int64_t kTopk = 512;
   constexpr int64_t kExtraTopk = 128;
@@ -1260,8 +1490,8 @@ torch::Tensor try_dsv4_mate_model1_sparse_decode(
   if (!dsv4_mate_fused_dsa_enabled() ||
       std::abs(softmax_scale - kCompiledSoftmaxScale) > 1.0e-8 ||
       q.scalar_type() != torch::kBFloat16 || q.dim() != 3 ||
-      (q.size(1) != 8 && q.size(1) != 16) || q.size(2) != kHeadDim ||
-      !q.is_contiguous() ||
+      (q.size(1) != 8 && q.size(1) != 16 && q.size(1) != 64) ||
+      q.size(2) != kHeadDim || !q.is_contiguous() ||
       (q.size(1) == 8 && !dsv4_mate_fused_dsa_h8_enabled())) {
     return torch::Tensor();
   }
@@ -1282,6 +1512,22 @@ torch::Tensor try_dsv4_mate_model1_sparse_decode(
 
   const int64_t batch = q.size(0);
   const int64_t heads = q.size(1);
+  const bool has_batched_lengths = batched_topk_lengths.has_value() ||
+                                   batched_extra_topk_lengths.has_value();
+  if (has_batched_lengths) {
+    if (!batched_topk_lengths.has_value() ||
+        !batched_extra_topk_lengths.has_value() ||
+        !batched_topk_lengths->defined() ||
+        !batched_extra_topk_lengths->defined() ||
+        batched_topk_lengths->dim() != 1 ||
+        batched_extra_topk_lengths->dim() != 1 ||
+        batched_topk_lengths->size(0) != batch ||
+        batched_extra_topk_lengths->size(0) != batch ||
+        batched_topk_lengths->device() != q.device() ||
+        batched_extra_topk_lengths->device() != q.device()) {
+      return torch::Tensor();
+    }
+  }
   std::string reason;
   const std::string uri = dsv4_mate_fused_dsa_uri(heads);
   auto function = try_get_dsv4_mate_fused_dsa_function(&reason, uri);
@@ -1327,11 +1573,26 @@ torch::Tensor try_dsv4_mate_model1_sparse_decode(
         std::min<int64_t>(topk_length, flat_indices.size(1));
     const int64_t effective_extra_topk_length =
         std::min<int64_t>(extra_topk_length, flat_extra_indices.size(1));
+    // Scalar decode can reuse metadata until the visible length crosses a
+    // boundary. Compact MTP has one dynamic prefix per row, so use the
+    // device-provided vectors and refresh once for the whole q batch. This
+    // preserves the Mate batch ABI while removing the old per-row host loop.
     const bool refresh_metadata =
-        !workspace.metadata_valid ||
+        has_batched_lengths || !workspace.metadata_valid ||
         workspace.cached_topk_length != effective_topk_length ||
         workspace.cached_extra_topk_length != effective_extra_topk_length;
-    if (refresh_metadata) {
+    if (has_batched_lengths) {
+      auto topk_lengths = batched_topk_lengths.value();
+      auto extra_topk_lengths = batched_extra_topk_lengths.value();
+      if (topk_lengths.scalar_type() != torch::kInt32) {
+        topk_lengths = topk_lengths.to(torch::kInt32);
+      }
+      if (extra_topk_lengths.scalar_type() != torch::kInt32) {
+        extra_topk_lengths = extra_topk_lengths.to(torch::kInt32);
+      }
+      workspace.topk_length.copy_(topk_lengths.contiguous());
+      workspace.extra_topk_length.copy_(extra_topk_lengths.contiguous());
+    } else if (refresh_metadata) {
       workspace.topk_length.fill_(effective_topk_length);
       workspace.extra_topk_length.fill_(effective_extra_topk_length);
     }
@@ -1341,8 +1602,18 @@ torch::Tensor try_dsv4_mate_model1_sparse_decode(
                           {heads},
                           -std::numeric_limits<float>::infinity(),
                           q.options().dtype(torch::kFloat32));
-    bind_musa_tvmffi_stream(q.device());
-    wait_musa_ffi_stream_for_current(q.device());
+    // Keep replicated h64 on the event-ordered FFI stream. Moving h64 to the
+    // current Torch stream caused a long-decode token duplication followed by
+    // a subsequent-request hang, while the FFI-stream path is the last
+    // configuration that passed the complete 2.5K+1.5K gate. The h8 kernel
+    // keeps its separately validated current-stream fast path.
+    const bool use_current_stream = heads == 8;
+    if (use_current_stream) {
+      bind_musa_tvmffi_current_stream(q.device());
+    } else {
+      bind_musa_tvmffi_stream(q.device());
+      wait_musa_ffi_stream_for_current(q.device());
+    }
     if (refresh_metadata &&
         !dsv4_model1_metadata(q4d,
                               heads,
@@ -1381,18 +1652,28 @@ torch::Tensor try_dsv4_mate_model1_sparse_decode(
                      to_ffi_tensor(workspace.output_partial),
                      to_ffi_tensor(workspace.output),
                      to_ffi_tensor(workspace.lse));
-    wait_current_musa_stream_for_ffi(q.device());
-    // The heads=8 AOT is compiled through the MUSA 5.1 compatibility copy
-    // path. Fence that path even when tracing is disabled; otherwise a later
-    // rank can enter the next FFI call before the robust async copy completes.
-    const bool force_h8_sync = heads == 8;
+    if (!use_current_stream) {
+      wait_current_musa_stream_for_ffi(q.device());
+    }
+    // Stream events above provide the normal producer/consumer ordering. Keep
+    // the old full-stream fence available only for runtime debugging because
+    // synchronizing every compressed layer dominates long-context decode.
+    const bool force_h8_sync =
+        heads == 8 && dsv4_mate_fused_dsa_h8_sync_enabled();
     if (force_h8_sync || dsv4_mate_fused_dsa_trace_enabled()) {
-      sync_musa_ffi_stream(q.device());
+      if (use_current_stream) {
+        sync_current_musa_stream(q.device());
+      } else {
+        sync_musa_ffi_stream(q.device());
+      }
       if (dsv4_mate_fused_dsa_trace_enabled()) {
         LOG(INFO) << "[DSV4_MATE_MODEL1] batch=" << batch
                   << " heads=" << heads
-                  << " topk_length=" << topk_length
-                  << " extra_topk_length=" << extra_topk_length;
+                  << " topk_length="
+                  << (has_batched_lengths ? -1 : topk_length)
+                  << " extra_topk_length="
+                  << (has_batched_lengths ? -1 : extra_topk_length)
+                  << " batched_lengths=" << has_batched_lengths;
       }
     }
     auto result = workspace.output.squeeze(1);
@@ -1785,6 +2066,258 @@ torch::Tensor try_dsv4_mate_model1_c4_sparse_prefill(
     static std::once_flag once;
     std::call_once(once, [&ex]() {
       LOG(WARNING) << "DeepSeek-V4 Mate C4 prefill exception: " << ex.what();
+    });
+    return torch::Tensor();
+  }
+}
+
+torch::Tensor try_dsv4_mate_model1_local_sparse_prefill(
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& compressed_indices,
+    const torch::Tensor& attn_sink,
+    int64_t q_abs_start,
+    int64_t compress_ratio,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  constexpr int64_t kHeads = 64;
+  constexpr int64_t kHeadDim = 512;
+  constexpr int64_t kCompressedTopk = 512;
+  constexpr int64_t kSwaTopk = 128;
+  constexpr double kCompiledSoftmaxScale = 0.044194173824159216;
+  const bool trace = env_enabled("XLLM_DSV4_MUSA_MATE_PREFILL_TRACE");
+  auto reject = [trace](const std::string& reason) {
+    if (trace) {
+      LOG(INFO) << "[DSV4_MATE_LOCAL_PREFILL_REJECT] " << reason;
+    }
+    return torch::Tensor();
+  };
+  if (std::abs(softmax_scale - kCompiledSoftmaxScale) > 1.0e-8) {
+    return reject("softmax_scale");
+  }
+  if (q.scalar_type() != torch::kBFloat16 || q.dim() != 3 ||
+      q.size(1) != kHeads || q.size(2) != kHeadDim || !q.is_contiguous()) {
+    return reject("q_layout");
+  }
+  if (kv.scalar_type() != torch::kBFloat16 || kv.dim() != 2 ||
+      kv.size(1) != kHeadDim || !kv.is_contiguous()) {
+    return reject("kv_layout");
+  }
+  if (q.size(0) <= 0 || kv.size(0) <= 0 || q_abs_start < 0 ||
+      q_abs_start + q.size(0) > kv.size(0)) {
+    return reject("query_range");
+  }
+  if (compress_ratio != 1 && compress_ratio != 4 && compress_ratio != 128) {
+    return reject("compress_ratio");
+  }
+  const int64_t compressed_len = compress_ratio == 1 ? 0 : compressed_kv.size(0);
+  if (compress_ratio != 1 &&
+      (compressed_kv.scalar_type() != torch::kBFloat16 ||
+       compressed_kv.dim() != 2 || compressed_kv.size(1) != kHeadDim ||
+       !compressed_kv.is_contiguous())) {
+    return reject("compressed_kv_layout");
+  }
+  if (compress_ratio == 4 &&
+      (compressed_indices.scalar_type() != torch::kInt32 ||
+       compressed_indices.dim() != 2 ||
+       compressed_indices.sizes() !=
+           torch::IntArrayRef({q.size(0), kCompressedTopk}) ||
+       !compressed_indices.is_contiguous())) {
+    return reject("compressed_indices_layout");
+  }
+  if (attn_sink.scalar_type() != torch::kFloat32 || attn_sink.dim() != 1 ||
+      attn_sink.size(0) != kHeads || !attn_sink.is_contiguous()) {
+    return reject("attn_sink_layout");
+  }
+
+  const int64_t last_absolute_token = q_abs_start + q.size(0) - 1;
+  int64_t max_candidates = 0;
+  if (compress_ratio == 1) {
+    max_candidates = std::min<int64_t>(last_absolute_token + 1, kv.size(0));
+  } else if (compress_ratio == 4) {
+    max_candidates = kCompressedTopk + kSwaTopk;
+  } else {
+    max_candidates =
+        std::min<int64_t>(compressed_len,
+                          (last_absolute_token + 1) / compress_ratio) +
+        std::min<int64_t>(kSwaTopk, last_absolute_token + 1);
+  }
+  const int64_t topk = std::max<int64_t>(
+      ((max_candidates + 63) / 64) * 64, int64_t{64});
+
+  std::string reason;
+  // Prefer the new has_extra=true artifact.  It receives compressed KV and
+  // the SWA KV stream independently, eliminating the legacy combined-KV
+  // staging copy.  If the artifact is not installed or throws, continue to
+  // the validated combined-KV path below.
+  auto split_function = try_get_dsv4_mate_fused_dsa_function(
+      &reason, "dsa_model1_local_prefill_h64_extra");
+  if (split_function.defined()) {
+    try {
+      const int64_t main_topk =
+          compress_ratio == 1
+              ? std::max<int64_t>(
+                    ((std::min<int64_t>(last_absolute_token + 1, kv.size(0)) +
+                      63) /
+                     64) *
+                        64,
+                    64)
+              : compress_ratio == 4
+                    ? kCompressedTopk
+                    : std::max<int64_t>(
+                          ((std::min<int64_t>(
+                                compressed_len,
+                                (last_absolute_token + 1) /
+                                    compress_ratio) +
+                            63) /
+                           64) *
+                              64,
+                          64);
+      // Keep a fixed 128-wide extra descriptor even for C1.  Its runtime
+      // length is zero for C1, which avoids zero-sized robust descriptors in
+      // the has_extra=true TileLang ABI.
+      constexpr int64_t extra_topk = kSwaTopk;
+      auto& workspace = dsv4_mate_local_sparse_prefill_workspace(
+          q, kv.size(0), compressed_len, main_topk, extra_topk);
+      if (compress_ratio == 1) {
+        workspace.main_kv.slice(/*dim=*/0, 0, kv.size(0)).copy_(
+            kv.view({kv.size(0), 1, kHeadDim}));
+      } else {
+        workspace.main_kv.slice(/*dim=*/0, 0, compressed_len).copy_(
+            compressed_kv.view({compressed_len, 1, kHeadDim}));
+      }
+      workspace.extra_kv.slice(/*dim=*/0, 0, kv.size(0)).copy_(
+          kv.view({kv.size(0), 1, kHeadDim}));
+      workspace.sink.copy_(attn_sink);
+      const int32_t* compressed_indices_ptr =
+          compress_ratio == 4 ? compressed_indices.data_ptr<int32_t>()
+                               : nullptr;
+      dsv4_local_sparse_prefill_split_metadata_kernel<<<
+          dim3(q.size(0)),
+          dim3(kMateCacheTransferBlockSize),
+          0,
+          c10::cuda::getCurrentCUDAStream()>>>(
+          compressed_indices_ptr,
+          workspace.indices.data_ptr<int32_t>(),
+          workspace.topk_length.data_ptr<int32_t>(),
+          workspace.extra_indices.data_ptr<int32_t>(),
+          workspace.extra_topk_length.data_ptr<int32_t>(),
+          q.size(0),
+          kv.size(0),
+          compressed_len,
+          compress_ratio == 4 ? compressed_indices.size(1) : 0,
+          main_topk,
+          extra_topk,
+          q_abs_start,
+          compress_ratio);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+      bind_musa_tvmffi_current_stream(q.device());
+      split_function.value()(to_ffi_tensor(q),
+                             to_ffi_tensor(workspace.main_kv),
+                             to_ffi_tensor(workspace.indices),
+                             to_ffi_tensor(workspace.topk_length),
+                             to_ffi_tensor(workspace.extra_kv),
+                             to_ffi_tensor(workspace.extra_indices),
+                             to_ffi_tensor(workspace.extra_topk_length),
+                             to_ffi_tensor(workspace.sink),
+                             to_ffi_tensor(workspace.output),
+                             to_ffi_tensor(workspace.max_logits),
+                             to_ffi_tensor(workspace.lse));
+      if (trace) {
+        LOG(INFO) << "[DSV4_MATE_LOCAL_PREFILL_SPLIT_OK] q=" << q.size(0)
+                  << " kv=" << kv.size(0) << " q_abs_start=" << q_abs_start
+                  << " ratio=" << compress_ratio << " main_topk="
+                  << main_topk << " extra_topk=" << extra_topk;
+      }
+      if (output.has_value()) {
+        CHECK_EQ(output.value().sizes(), q.sizes());
+        output.value().copy_(workspace.output);
+        return output.value();
+      }
+      return workspace.output;
+    } catch (const std::exception& ex) {
+      if (trace) {
+        LOG(WARNING) << "[DSV4_MATE_LOCAL_PREFILL_SPLIT_FALLBACK] "
+                     << ex.what();
+      }
+    }
+  }
+
+  // The legacy h16 URI was compiled with 64 heads. Keep using the validated
+  // binary until a correctly named H64 artifact can be rebuilt in the
+  // portable cache.
+  auto function = try_get_dsv4_mate_fused_dsa_function(
+      &reason, dsv4_mate_c4_prefill_uri(/*heads=*/16));
+  if (!function.defined()) {
+    static std::once_flag once;
+    std::call_once(once, [&reason]() {
+      LOG(WARNING) << "DeepSeek-V4 Mate local sparse prefill fallback: "
+                   << reason;
+    });
+    return torch::Tensor();
+  }
+
+  try {
+    auto& workspace = dsv4_mate_local_sparse_prefill_workspace(
+        q, kv.size(0), compressed_len, topk, 0);
+    if (compressed_len > 0) {
+      workspace.combined_kv
+          .slice(/*dim=*/0, 0, compressed_len)
+          .copy_(compressed_kv.view({compressed_len, 1, kHeadDim}));
+    }
+    workspace.combined_kv
+        .slice(/*dim=*/0, compressed_len, compressed_len + kv.size(0))
+        .copy_(kv.view({kv.size(0), 1, kHeadDim}));
+    workspace.sink.copy_(attn_sink);
+    const int32_t* compressed_indices_ptr =
+        compress_ratio == 4 ? compressed_indices.data_ptr<int32_t>() : nullptr;
+    dsv4_local_sparse_prefill_metadata_kernel<<<
+        dim3(q.size(0)),
+        dim3(kMateCacheTransferBlockSize),
+        0,
+        c10::cuda::getCurrentCUDAStream()>>>(
+        compressed_indices_ptr,
+        workspace.indices.data_ptr<int32_t>(),
+        workspace.topk_length.data_ptr<int32_t>(),
+        q.size(0),
+        kv.size(0),
+        compressed_len,
+        compress_ratio == 4 ? compressed_indices.size(1) : 0,
+        topk,
+        q_abs_start,
+        compress_ratio);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    bind_musa_tvmffi_current_stream(q.device());
+    function.value()(to_ffi_tensor(q),
+                     to_ffi_tensor(workspace.combined_kv),
+                     to_ffi_tensor(workspace.indices),
+                     to_ffi_tensor(workspace.topk_length),
+                     to_ffi_tensor(workspace.combined_kv),
+                     to_ffi_tensor(workspace.empty_indices),
+                     to_ffi_tensor(workspace.empty_lengths),
+                     to_ffi_tensor(workspace.sink),
+                     to_ffi_tensor(workspace.output),
+                     to_ffi_tensor(workspace.max_logits),
+                     to_ffi_tensor(workspace.lse));
+    if (trace) {
+      LOG(INFO) << "[DSV4_MATE_LOCAL_PREFILL_OK] q=" << q.size(0)
+                << " kv=" << kv.size(0) << " q_abs_start=" << q_abs_start
+                << " ratio=" << compress_ratio << " topk=" << topk;
+    }
+    if (output.has_value()) {
+      CHECK_EQ(output.value().sizes(), q.sizes());
+      output.value().copy_(workspace.output);
+      return output.value();
+    }
+    return workspace.output;
+  } catch (const std::exception& ex) {
+    static std::once_flag once;
+    std::call_once(once, [&ex]() {
+      LOG(WARNING) << "DeepSeek-V4 Mate local sparse prefill exception: "
+                   << ex.what();
     });
     return torch::Tensor();
   }
@@ -3030,6 +3563,32 @@ torch::Tensor deepseek_v4_mate_sparse_attention_decode(
                                            output);
 }
 
+torch::Tensor deepseek_v4_mate_sparse_attention_decode_batched(
+    const torch::Tensor& q,
+    const torch::Tensor& packed_cache,
+    const torch::Tensor& physical_indices,
+    const torch::Tensor& topk_lengths,
+    const torch::Tensor& extra_packed_cache,
+    const torch::Tensor& extra_physical_indices,
+    const torch::Tensor& extra_topk_lengths,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  return try_dsv4_mate_model1_sparse_decode(
+      q,
+      packed_cache,
+      physical_indices,
+      /*topk_length=*/0,
+      extra_packed_cache,
+      extra_physical_indices,
+      /*extra_topk_length=*/0,
+      attn_sink,
+      softmax_scale,
+      output,
+      topk_lengths,
+      extra_topk_lengths);
+}
+
 torch::Tensor deepseek_v4_mate_sparse_attention_prefill(
     const torch::Tensor& q,
     const torch::Tensor& kv,
@@ -3056,6 +3615,27 @@ torch::Tensor deepseek_v4_mate_c4_sparse_attention_prefill(
                                                 attn_sink,
                                                 softmax_scale,
                                                 output);
+}
+
+torch::Tensor deepseek_v4_mate_local_sparse_attention_prefill(
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& compressed_indices,
+    const torch::Tensor& attn_sink,
+    int64_t q_abs_start,
+    int64_t compress_ratio,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output) {
+  return try_dsv4_mate_model1_local_sparse_prefill(q,
+                                                   kv,
+                                                   compressed_kv,
+                                                   compressed_indices,
+                                                   attn_sink,
+                                                   q_abs_start,
+                                                   compress_ratio,
+                                                   softmax_scale,
+                                                   output);
 }
 
 }  // namespace xllm::kernel::cuda

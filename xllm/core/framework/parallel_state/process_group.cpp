@@ -113,6 +113,12 @@ c10::intrusive_ptr<c10d::Work> ProcessGroup::allreduce_async(
   return pg_->allreduce(input_tensors);
 }
 
+void ProcessGroup::barrier() {
+  CHECK(pg_ != nullptr) << "Process group is not initialized.";
+  c10d::BarrierOptions options;
+  pg_->barrier(options)->wait();
+}
+
 std::optional<torch::Tensor> ProcessGroup::allreduce_custom(
     torch::Tensor& input) {
   return std::nullopt;

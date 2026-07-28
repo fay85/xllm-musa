@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
+
 #include "param.h"
 
 namespace xllm::kernel {
@@ -44,6 +46,8 @@ torch::Tensor deepseek_v4_indexer_cache_gather(
 
 torch::Tensor deepseek_v4_indexer_topk(DeepseekV4IndexerTopkParams& params);
 
+void deepseek_v4_record_profile_event(uintptr_t event_handle);
+
 torch::Tensor deepseek_v4_logical_to_physical_topk(
     DeepseekV4LogicalToPhysicalTopkParams& params);
 
@@ -51,6 +55,9 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_prepare_mate_dsa_indices(
     DeepseekV4PrepareMateDsaIndicesParams& params);
 
 torch::Tensor deepseek_v4_compress_pool(DeepseekV4CompressPoolParams& params);
+
+torch::Tensor deepseek_v4_compress_decode(
+    DeepseekV4CompressDecodeParams& params);
 
 void reshape_from_cache(ReshapeFromCacheParams& params);
 
@@ -93,6 +100,9 @@ torch::Tensor deepseek_v4_mate_sparse_attention_prefill(
 torch::Tensor deepseek_v4_mate_c4_sparse_attention_prefill(
     DeepseekV4MateC4SparsePrefillParams& params);
 
+torch::Tensor deepseek_v4_mate_local_sparse_attention_prefill(
+    DeepseekV4MateLocalSparsePrefillParams& params);
+
 torch::Tensor deepseek_v4_gather_cache(DeepseekV4GatherCacheParams& params);
 
 torch::Tensor deepseek_v4_hc_pre_combine(DeepseekV4HcPreCombineParams& params);
@@ -101,7 +111,12 @@ torch::Tensor deepseek_v4_hc_post(DeepseekV4HcPostParams& params);
 
 torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params);
 
+torch::Tensor deepseek_v4_wo_a_m1(DeepseekV4WoAM1Params& params);
+
 torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params);
+
+torch::Tensor deepseek_v4_gate_bf16_fp32(
+    DeepseekV4GateBf16Fp32Params& params);
 
 torch::Tensor deepseek_v4_shared_expert_gate(
     DeepseekV4SharedExpertGateParams& params);

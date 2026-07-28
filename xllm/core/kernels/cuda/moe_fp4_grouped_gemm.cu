@@ -13,14 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <cuda_runtime_api.h>
 #include <torch/cuda.h>
 #include <tvm/ffi/extra/stl.h>
-
-#if defined(XLLM_TORCH_MUSA)
-#include <torch_musa/csrc/core/MUSAStream.h>
-#endif
 
 #include <cmath>
 #include <cstdlib>
@@ -42,11 +38,7 @@ namespace {
 constexpr int32_t kBlockSize = 256;
 
 cudaStream_t current_grouped_fp4_stream() {
-#if defined(XLLM_TORCH_MUSA)
-  return c10::musa::getCurrentMUSAStream().stream();
-#else
   return at::cuda::getCurrentCUDAStream();
-#endif
 }
 
 bool use_serial_grouped_fp4_reference() {
@@ -1876,7 +1868,7 @@ torch::Tensor moe_fp4_grouped_gemm(
   auto w2_packed_contig = w2_packed.contiguous();
   auto w2_scale_contig = w2_scale.contiguous();
   auto out_contig = out.contiguous();
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input_contig));
+  const XLLMOptionalDeviceGuard device_guard(device_of(input_contig));
 
   auto mate_output = try_mate_mutlass_fp4_moe(
       input_contig,

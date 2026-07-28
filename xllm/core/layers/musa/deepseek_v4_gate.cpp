@@ -33,7 +33,8 @@ namespace {
 torch::Tensor renormalize_topk_weights(const torch::Tensor& topk_weights) {
   auto denom = topk_weights.sum(-1, true);
   denom = torch::clamp_min(denom, 1e-20);
-  return topk_weights / denom;
+  // TorchMUSA 2.9 div.Tensor can silently miscompute broadcast division.
+  return topk_weights * denom.reciprocal();
 }
 
 torch::Tensor contiguous_if_needed(const torch::Tensor& tensor) {
@@ -161,6 +162,21 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4GateImpl::forward(
       output_shape.back() = n_routed_experts_;
       logits = logits_2d.reshape(output_shape);
       log_gate_gemv_once(num_tokens, hidden_size_, n_routed_experts_);
+    }
+  }
+  if (!logits.defined() && dsv4_musa_gate_gemv_enabled() &&
+      weight_bf16_.defined() &&
+      num_tokens > dsv4_musa_gate_gemv_max_tokens() &&
+      hidden_states.scalar_type() == torch::kBFloat16) {
+    auto input_2d = hidden_states.reshape({num_tokens, hidden_size_});
+    kernel::DeepseekV4GateBf16Fp32Params params;
+    params.input = input_2d;
+    params.weight = weight_bf16_;
+    auto logits_2d = kernel::deepseek_v4_gate_bf16_fp32(params);
+    if (logits_2d.defined()) {
+      auto output_shape = hidden_states.sizes().vec();
+      output_shape.back() = n_routed_experts_;
+      logits = logits_2d.reshape(output_shape);
     }
   }
   if (!logits.defined()) {

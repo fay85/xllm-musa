@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/all.h>
 
 #include "cuda_ops_api.h"
@@ -215,7 +215,7 @@ void rotary_embedding(
 
   dim3 grid(num_tokens);
   dim3 block(std::min<int64_t>(num_heads * rot_dim / 2, 512));
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(query));
+  const XLLMOptionalDeviceGuard device_guard(device_of(query));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   DISPATCH_FLOATING_TYPES(
       query.scalar_type(), "apply_rope_pos_ids_cos_sin_cache", [&] {

@@ -16,7 +16,7 @@
 // ref to:
 // https://github.com/vllm-project/vllm/blob/main/csrc/quantization/cutlass_w8a8/scaled_mm_entry.cu
 
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <cudaTypedefs.h>
 #include <torch/all.h>
 
@@ -74,7 +74,7 @@ void cutlass_scaled_mm(torch::Tensor& c,
                 bias->dim() == 1);
   }
 
-  at::cuda::OptionalCUDAGuard const device_guard(device_of(a));
+  XLLMOptionalDeviceGuard const device_guard(device_of(a));
   int32_t version_num = get_sm_version_num();
 
 #if defined ENABLE_SCALED_MM_SM120 && ENABLE_SCALED_MM_SM120

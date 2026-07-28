@@ -111,6 +111,9 @@ struct DSAMetadata {
   int64_t max_seq_len = 0;
 
   // Sequence length metadata
+  // Request-stable state slots. Unlike sliding-window block tables, these IDs
+  // do not change when an old SWA block is recycled during decode.
+  torch::Tensor linear_state_indices;
   // actual_seq_lengths_kv: (batch_size,) — per-seq kv context length
   torch::Tensor actual_seq_lengths_kv;
   // actual_seq_lengths_query: (batch_size+1,) — cumsum of per-seq query lengths

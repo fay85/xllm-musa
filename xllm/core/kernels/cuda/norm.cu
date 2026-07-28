@@ -13,13 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <c10/cuda/CUDAGuard.h>
 #include <torch/cuda.h>
 
 #include <cstdint>
 #include <cub/cub.cuh>
 
 #include "cuda_ops_api.h"
+#include "device_guard.h"
 #include "device_utils.cuh"
 #include "fp8_quant_utils.cuh"
 #include "type_convert.cuh"
@@ -441,7 +441,7 @@ void rms_norm(torch::Tensor output,  // [..., hidden_size]
 
   dim3 grid(num_tokens);
   dim3 block(std::min(hidden_size, 1024));
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const XLLMOptionalDeviceGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   DISPATCH_FLOATING_TYPES(input.scalar_type(), "rms_norm_kernel", [&] {
     rms_norm_kernel<scalar_t>
@@ -474,7 +474,7 @@ void fused_add_rms_norm(torch::Tensor& input,     // [..., hidden_size]
      hiding on global mem ops. */
   const int max_block_size = (num_tokens < 256) ? 1024 : 256;
   dim3 block(std::min(hidden_size, max_block_size));
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const XLLMOptionalDeviceGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   /*If the tensor types are FP16/BF16, try to use the optimized kernel
     with packed + vectorized ops.
@@ -525,7 +525,7 @@ void rms_norm_static_fp8_quant(torch::Tensor& out,    // [..., hidden_size], FP8
   dim3 grid(num_tokens);
   dim3 block(std::min(hidden_size, max_block_size));
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const XLLMOptionalDeviceGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   DISPATCH_FLOATING_TYPES(
@@ -566,7 +566,7 @@ void fused_add_rms_norm_static_fp8_quant(
   const int max_block_size = (num_tokens < 256) ? 1024 : 256;
   dim3 block(std::min(hidden_size, max_block_size));
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const XLLMOptionalDeviceGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   // Check alignment for vectorized kernel

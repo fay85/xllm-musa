@@ -20,6 +20,7 @@ limitations under the License.
 #include "attention_runner.h"
 #include "core/common/global_flags.h"
 #include "piecewise_graphs.h"
+#include "kernels/musa/piecewise_capture_hooks.h"
 
 namespace xllm::runtime::cuda {
 
@@ -72,7 +73,10 @@ std::unique_ptr<PiecewiseGraphs> GlobalCaptureInstance::end_capture() {
 
   LOG(INFO) << "GlobalCaptureInstance::end_capture(), total graphs: "
             << current_piecewise_graph_->size()
-            << ", total runners: " << current_piecewise_graph_->num_runners();
+            << ", attention runners: "
+            << current_piecewise_graph_->num_runners()
+            << ", eager runners: "
+            << current_piecewise_graph_->num_eager_runners();
 
   // Move the result before releasing the lock
   auto result = std::move(current_piecewise_graph_);
@@ -86,6 +90,11 @@ std::unique_ptr<PiecewiseGraphs> GlobalCaptureInstance::end_capture() {
 void GlobalCaptureInstance::temporarily_end_graph() {
   CHECK(is_capturing_) << "Not capturing, call begin_capture() first";
   temporarily_end_graph_locked();
+}
+
+void GlobalCaptureInstance::temporarily_end_graph_and_replay() {
+  CHECK(is_capturing_) << "Not capturing, call begin_capture() first";
+  temporarily_end_graph_and_replay_locked();
 }
 
 void GlobalCaptureInstance::temporarily_begin_graph() {
@@ -104,6 +113,24 @@ void GlobalCaptureInstance::temporarily_end_graph_locked() {
 
   VLOG(kGraphExecutorLogVerboseLevel)
       << "GlobalCaptureInstance::temporarily_end_graph(), total graphs: "
+      << current_piecewise_graph_->size();
+}
+
+void GlobalCaptureInstance::temporarily_end_graph_and_replay_locked() {
+  CHECK(current_graph_) << "Current graph is null, cannot end and replay. "
+                        << "Did you end the graph twice?";
+  CHECK(current_piecewise_graph_) << "Current piecewise graph is null";
+
+  // A captured segment records work but does not materialize its outputs.
+  // Replay it once before the following eager runner consumes those tensors.
+  current_graph_->capture_end();
+  current_graph_->replay();
+  at::cuda::getCurrentCUDAStream().synchronize();
+  current_piecewise_graph_->add_graph(std::move(current_graph_));
+
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "GlobalCaptureInstance::temporarily_end_graph_and_replay(), total "
+         "graphs: "
       << current_piecewise_graph_->size();
 }
 
@@ -129,6 +156,38 @@ void GlobalCaptureInstance::register_attention_runner(
   VLOG(kGraphExecutorLogVerboseLevel)
       << "GlobalCaptureInstance::register_attention_runner(), total runners: "
       << current_piecewise_graph_->num_runners();
+}
+
+void GlobalCaptureInstance::register_eager_runner(
+    std::function<void()>&& runner) {
+  CHECK(is_capturing_) << "Not capturing, call begin_capture() first";
+  CHECK(current_piecewise_graph_) << "Current piecewise graph is null";
+
+  current_piecewise_graph_->add_eager_runner(std::move(runner));
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "GlobalCaptureInstance::register_eager_runner(), total runners: "
+      << current_piecewise_graph_->num_eager_runners();
+}
+
+bool is_piecewise_capture_active() {
+  return GlobalCaptureInstance::get_instance().is_capturing();
+}
+
+void end_piecewise_capture_segment() {
+  GlobalCaptureInstance::get_instance().temporarily_end_graph_and_replay();
+}
+
+void begin_piecewise_capture_segment() {
+  GlobalCaptureInstance::get_instance().temporarily_begin_graph();
+}
+
+void synchronize_piecewise_capture_eager_work() {
+  at::cuda::getCurrentCUDAStream().synchronize();
+}
+
+void register_piecewise_eager_runner(std::function<void()>&& runner) {
+  GlobalCaptureInstance::get_instance().register_eager_runner(
+      std::move(runner));
 }
 
 }  // namespace xllm::runtime::cuda

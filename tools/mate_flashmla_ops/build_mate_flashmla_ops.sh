@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-MATE_ROOT="${MATE_ROOT:-/workspace/mate}"
+MATE_ROOT="${MATE_ROOT:-/data/nfs_shared/jiaming.wang/test/workspace_ds/mate}"
 OUT_ROOT="${FLASHINFER_OPS_PATH:-/workspace/mate_cached_ops}"
 OUT_DIR="${OUT_ROOT}/mla_ops"
 

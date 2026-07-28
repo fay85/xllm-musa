@@ -166,6 +166,14 @@ if (USE_MUSA)
 elseif(XLLM_TORCH_MUSA)
   target_link_libraries(xllm PUBLIC atomic musa_python torch_cpu c10)
 endif()
+if(USE_MUSA OR XLLM_TORCH_MUSA)
+  # torch_musa's bridge has a transitive `-ltorch_python` dependency.  The
+  # packaged Torch config supplies libtorch_python.so by absolute path but
+  # does not add its directory to all executable link lines; make the MUSA
+  # product target self-contained instead of relying on LD_LIBRARY_PATH at
+  # link time.
+  target_link_directories(xllm PUBLIC "${TORCH_INSTALL_PREFIX}/lib")
+endif()
 
 # install xllm
 install(TARGETS xllm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

@@ -67,6 +67,7 @@ static std::atomic<uint32_t> signal_received{0};
 
 static const std::unordered_set<std::string> prefill_sp_supported_model_set = {
     "deepseek_v32",
+    "deepseek_v4",
     "glm_moe_dsa"};
 
 namespace {

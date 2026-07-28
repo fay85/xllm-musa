@@ -23,7 +23,7 @@ limitations under the License.
 // expert_sizes  = per-expert token count [num_experts]  (preserved)
 // expert_offsets = exclusive prefix sum of counts       (scratch, reused)
 
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 
 #include <cub/block/block_scan.cuh>
 
@@ -121,8 +121,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_compute_index(
 
   auto expert_sizes = torch::zeros({num_experts}, opt_i32);
   auto expert_offsets = torch::empty({num_experts}, opt_i32);
-  auto dst_src = torch::empty({N}, opt_i32);
-  auto src_dst = torch::empty({N}, opt_i32);
+  // Keep non-local/unused routes explicit.  The grouped FP8 path consumes the
+  // sorted metadata directly and uses -1 rows as zero-work padding; leaving
+  // these rows uninitialized makes the result dependent on allocator state.
+  auto dst_src = torch::full({N}, -1, opt_i32);
+  auto src_dst = torch::full({N}, -1, opt_i32);
 
   int64_t grid = (N + kMoeIndexBlock - 1) / kMoeIndexBlock;
 

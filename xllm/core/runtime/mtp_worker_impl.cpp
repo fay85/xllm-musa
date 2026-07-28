@@ -541,6 +541,20 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
 
   if (impl_ != nullptr && impl_->get_status() == WorkerImpl::Status::LOADED) {
     context_ = impl_->context_;
+    const ModelArgs& target_args = context_.get_model_args();
+    if (util::is_target_model_type(target_args.model_type(),
+                                   /*target_model_type=*/"deepseek_v4",
+                                   /*match_mtp=*/true)) {
+      // DeepSeek-V4 MTP uses the flattened pre-HC-head lanes rather than the
+      // post-HC hidden vector.  The placeholder must have the same width so a
+      // bootstrap/fake context cannot silently select the legacy 4096-wide
+      // path.
+      embedding_size_ = static_cast<int32_t>(
+          target_args.hidden_size() * target_args.hc_mult());
+      LOG(INFO) << "[MTP][DSV4] target context width=" << embedding_size_
+                << " (hidden=" << target_args.hidden_size()
+                << ", hc_mult=" << target_args.hc_mult() << ")";
+    }
   }
 
   if (draft_impl_ != nullptr &&
@@ -589,6 +603,15 @@ std::tuple<int64_t, int64_t> MTPWorkerImpl::estimate_kv_cache_capacity() {
 
   const ModelArgs& target_model_args = impl_->context_.get_model_args();
   const ModelArgs& draft_model_args = draft_impl_->context_.get_model_args();
+  LOG(INFO) << "[MTP][DSV4] cache estimate target type="
+            << target_model_args.model_type()
+            << " n_layers=" << target_model_args.n_layers()
+            << " window=" << target_model_args.window_size()
+            << " draft type=" << draft_model_args.model_type()
+            << " n_layers=" << draft_model_args.n_layers()
+            << " window=" << draft_model_args.window_size()
+            << " max_seqs=" << options_.max_seqs_per_batch()
+            << " max_tokens=" << options_.max_tokens_per_batch();
   if (!util::is_target_model_type(target_model_args.model_type(),
                                   /*target_model_type=*/"deepseek_v4",
                                   /*match_mtp=*/true)) {
@@ -625,6 +648,15 @@ bool MTPWorkerImpl::use_qwen3_5_spec_verify_path() const {
          impl_->get_status() != WorkerImpl::Status::UNINITIALIZED &&
          is_qwen3_5_target_model_type(
              impl_->context_.get_model_args().model_type());
+}
+
+bool MTPWorkerImpl::use_deepseek_v4_spec_verify_path() const {
+  return impl_ != nullptr &&
+         impl_->get_status() != WorkerImpl::Status::UNINITIALIZED &&
+         util::is_target_model_type(
+             impl_->context_.get_model_args().model_type(),
+             /*target_model_type=*/"deepseek_v4",
+             /*match_mtp=*/true);
 }
 
 bool MTPWorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
@@ -1270,11 +1302,22 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   const bool use_atb_spec_kernel =
       ::xllm::SpeculativeConfig::get_instance().enable_atb_spec_kernel() ||
       use_qwen3_5_spec_verify_path();
+  // DeepSeek-V4 compressed attention owns one recurrent compressor/indexer
+  // state per request.  Expanding a k=1 verification step into two fake
+  // sequences makes the second row read an unrelated state slot and also
+  // prevents the single-sequence Mate DSA route.  Keep the validation tokens
+  // as one q_len=(k+1) sequence; the MUSA attention implementation executes
+  // the single-token DSA AOT once per position with the matching dynamic KV
+  // length.
+  const bool use_compact_dsv4_spec_verify =
+      use_deepseek_v4_spec_verify_path();
+  const bool use_compact_spec_layout =
+      use_atb_spec_kernel || use_compact_dsv4_spec_verify;
   specBuilder::DecodeBuildBuffers buf;
   buf.out_token_ids.reserve(total_num_val_tokens);
   buf.out_positions.reserve(total_num_val_tokens);
   buf.out_new_cache_slots.reserve(total_num_val_tokens);
-  if (!use_atb_spec_kernel) {
+  if (!use_compact_spec_layout) {
     buf.out_kv_seq_lens.reserve(total_num_val_tokens);
     buf.out_q_seq_lens.reserve(total_num_val_tokens);
     buf.out_q_cu_seq_lens.reserve(total_num_val_tokens);
@@ -1299,13 +1342,13 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
       row.seq_id = seq_id;
       row.token_id = val_idx == 0 ? token_ids[seq_id] : -val_idx;
       row.position_offset = val_idx;
-      row.append_kv_len = !use_atb_spec_kernel;
-      row.append_q_len_one = !use_atb_spec_kernel;
-      row.append_block_table = !use_atb_spec_kernel;
+      row.append_kv_len = !use_compact_spec_layout;
+      row.append_q_len_one = !use_compact_spec_layout;
+      row.append_block_table = !use_compact_spec_layout;
       specBuilder::append_decode_row(row_ctx, row, block_size, buf);
     }
 
-    if (use_atb_spec_kernel) {
+    if (use_compact_spec_layout) {
       const int32_t kv_len_after_validation = kv_len + num_speculative_tokens;
       specBuilder::update_kv_seq_lens_and_max(
           atb_kv_seq_lens_vec, kv_len_after_validation, atb_kv_max_seq_len);
@@ -1324,13 +1367,15 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
                              buf.out_positions,
                              token_options,
                              position_options);
-  if (!use_atb_spec_kernel) {
+  if (!use_compact_spec_layout) {
     input_params.meta.num_sequences = total_num_val_tokens;
+    input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+  } else if (use_compact_dsv4_spec_verify) {
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
   } else {
     input_params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   }
-  if (use_atb_spec_kernel) {
+  if (use_compact_spec_layout) {
     specBuilder::update_input_params(input_params,
                                      buf,
                                      num_val_tokens,
@@ -1356,7 +1401,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     token_num *= num_val_tokens;
   }
 
-  if (use_qwen3_5_spec_verify_path()) {
+  if (use_qwen3_5_spec_verify_path() || use_compact_dsv4_spec_verify) {
     input_params.embedding.input_embedding = torch::Tensor();
     input_params.is_spec_verify = true;
     if (!input_params.attention.host.q_seq_lens.empty()) {

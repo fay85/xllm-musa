@@ -32,6 +32,7 @@ limitations under the License.
 #include "musa/deepseek_v4_attention.h"
 #include "musa/deepseek_v4_gate.h"
 #include "musa/deepseek_v4_moe.h"
+#include "musa/deepseek_v4_sp_context.h"
 #else
 #include "npu_torch/deepseek_sparse_attention.h"
 #include "npu_torch/deepseek_v4_gate.h"
@@ -49,6 +50,13 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
 
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  void set_sequence_parallel_context(
+      const dsv4_musa_sp::DeepseekV4SPContext* context) {
+    sequence_parallel_context_ = context;
+  }
+#endif
+
   torch::Tensor forward(
       torch::Tensor& x,
       std::optional<torch::Tensor>& residual,
@@ -62,6 +70,7 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
   std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
       const torch::Tensor& x,
       const torch::Tensor& hc_fn,
+      const torch::Tensor& hc_fn_fp32,
       const torch::Tensor& hc_scale,
       const torch::Tensor& hc_base,
       const torch::Tensor& norm_weight,
@@ -74,6 +83,7 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
 
   DSAttention attention_{nullptr};
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  DSAttention prefill_attention_{nullptr};
   DeepseekV4MoE moe_mlp_{nullptr};
 #else
   FusedMoE moe_mlp_{nullptr};
@@ -87,6 +97,11 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
   int32_t layer_id_ = -1;
   double hc_eps_ = 0.0;
   double norm_eps_ = 1e-6;
+
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  const dsv4_musa_sp::DeepseekV4SPContext* sequence_parallel_context_ =
+      nullptr;
+#endif
 
   DEFINE_WEIGHT(hc_attn_fn);
   DEFINE_WEIGHT(hc_ffn_fn);

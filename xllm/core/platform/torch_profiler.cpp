@@ -15,6 +15,38 @@ limitations under the License.
 
 #include "platform/torch_profiler.h"
 
+#if defined(XLLM_TORCH_MUSA)
+
+#include <glog/logging.h>
+
+namespace xllm {
+
+TorchProfiler& TorchProfiler::get_instance() {
+  static TorchProfiler instance;
+  return instance;
+}
+
+TorchProfiler::~TorchProfiler() = default;
+
+bool TorchProfiler::start() {
+  LOG(WARNING) << "TorchProfiler is disabled for this MUSA build: the "
+                  "torch_musa profiler headers and libtorch ABI are not "
+                  "compatible in the current runtime image.";
+  return false;
+}
+
+bool TorchProfiler::stop(const std::string&, int32_t) {
+  return false;
+}
+
+bool TorchProfiler::is_running() const {
+  return false;
+}
+
+}  // namespace xllm
+
+#else
+
 #include <glog/logging.h>
 #include <torch/csrc/autograd/profiler.h>
 #include <unistd.h>
@@ -135,3 +167,5 @@ bool TorchProfiler::is_running() const {
 }
 
 }  // namespace xllm
+
+#endif  // defined(XLLM_TORCH_MUSA)

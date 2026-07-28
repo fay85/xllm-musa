@@ -19,6 +19,7 @@ limitations under the License.
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <glog/logging.h>
 
+#include <cstdint>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -125,6 +126,20 @@ torch::Tensor deepseek_v4_mate_sparse_attention_decode(
     double softmax_scale,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
+// Batched MODEL1 entry point.  The scalar entry above remains the stable
+// single-query ABI; this overload supplies one device length per query row.
+torch::Tensor deepseek_v4_mate_sparse_attention_decode_batched(
+    const torch::Tensor& q,
+    const torch::Tensor& packed_cache,
+    const torch::Tensor& physical_indices,
+    const torch::Tensor& topk_lengths,
+    const torch::Tensor& extra_packed_cache,
+    const torch::Tensor& extra_physical_indices,
+    const torch::Tensor& extra_topk_lengths,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
 torch::Tensor deepseek_v4_mate_sparse_attention_prefill(
     const torch::Tensor& q,
     const torch::Tensor& kv,
@@ -139,6 +154,17 @@ torch::Tensor deepseek_v4_mate_c4_sparse_attention_prefill(
     const torch::Tensor& compressed_kv,
     const torch::Tensor& compressed_indices,
     const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
+torch::Tensor deepseek_v4_mate_local_sparse_attention_prefill(
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& compressed_indices,
+    const torch::Tensor& attn_sink,
+    int64_t q_abs_start,
+    int64_t compress_ratio,
     double softmax_scale,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
@@ -159,6 +185,12 @@ torch::Tensor deepseek_v4_gate_gemv(
     const torch::Tensor& input,
     const torch::Tensor& weight,
     const std::optional<torch::Tensor>& output = std::nullopt);
+
+torch::Tensor deepseek_v4_shared_expert_gate(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& gate_weight,
+    const torch::Tensor& shared_output,
+    torch::Tensor routed_output);
 
 torch::Tensor deepseek_v4_hc_pre_combine(
     const torch::Tensor& x_hc,
@@ -192,6 +224,8 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                           double norm_eps,
                           double hc_eps,
                           const std::optional<torch::Tensor>& norm_weight =
+                              std::nullopt,
+                          const std::optional<torch::Tensor>& prefill_hc_fn =
                               std::nullopt);
 
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
@@ -210,6 +244,9 @@ torch::Tensor fp8_blockwise_linear(const torch::Tensor& input,
                                    const torch::Tensor& weight,
                                    const torch::Tensor& weight_scale,
                                    torch::ScalarType output_dtype);
+
+std::tuple<torch::Tensor, torch::Tensor> fp8_blockwise_quantize(
+    const torch::Tensor& input);
 
 void reshape_paged_cache(
     torch::Tensor slot_ids,   // [n_tokens]
@@ -255,7 +292,22 @@ torch::Tensor deepseek_v4_indexer_topk(
     int64_t topk,
     int64_t query_absolute_start,
     int64_t compress_ratio,
-    const std::optional<torch::Tensor>& output = std::nullopt);
+    const std::optional<torch::Tensor>& output = std::nullopt,
+    const torch::Tensor& mate_compressed_block_table = torch::Tensor(),
+    const torch::Tensor& mate_swa_block_table = torch::Tensor(),
+    int64_t mate_kv_len = 0,
+    int64_t mate_window_size = 0,
+    int64_t mate_block_size = 0,
+    const std::optional<torch::Tensor>& mate_physical_indices =
+        std::nullopt,
+    const std::optional<torch::Tensor>& mate_extra_physical_indices =
+        std::nullopt);
+
+// Profile-only bridge used by MUSA host translation units.  The event handle
+// is opaque here so host code does not have to include CUDA stream headers;
+// the CUDA-compatible backend records it on the same mapped current stream as
+// the custom kernels being measured.
+void deepseek_v4_record_profile_event(uintptr_t event_handle);
 
 torch::Tensor deepseek_v4_logical_to_physical_topk(
     const torch::Tensor& logical_indices,
@@ -282,6 +334,19 @@ torch::Tensor deepseek_v4_compress_pool(
     int64_t compress_ratio,
     int64_t head_dim,
     int64_t compressor_coeff,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
+torch::Tensor deepseek_v4_compress_decode(
+    torch::Tensor kv_state,
+    torch::Tensor score_state,
+    const torch::Tensor& kv_step,
+    const torch::Tensor& score_step,
+    const torch::Tensor& ape,
+    int64_t compress_ratio,
+    int64_t head_dim,
+    int64_t compressor_coeff,
+    int64_t absolute_position,
+    bool compute_boundary_output = true,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
 void block_copy(torch::Tensor key_cache_ptrs,

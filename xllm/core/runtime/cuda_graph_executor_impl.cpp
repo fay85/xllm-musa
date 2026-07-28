@@ -992,10 +992,29 @@ bool CudaGraph::capture(CausalLM* model,
     // Warmup: execute forward once without capture to initialize cuBLAS handles
     // and other CUDA resources. This is necessary because these resources
     // cannot be created during CUDA graph capture mode.
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+    if (needs_model_graph_metadata) {
+      // DeepSeek decode also initializes MegaMoE IPC buffers and issues MCCL
+      // collectives during this warmup.  Drain the capture stream before
+      // capture_begin(); c10d::Work::wait() only establishes stream ordering
+      // and can otherwise leave communication work outstanding when a
+      // piecewise capture starts.  Releasing unused prefill blocks before the
+      // warmup also lets the one-shot MegaMoE memory admission test observe the
+      // real steady-state headroom.
+      capture_stream.synchronize();
+      Device::empty_cache(device_index_);
+    }
+#endif
     model->forward(persistent_param_.persistent_tokens(padded_num_tokens_),
                    persistent_param_.persistent_positions(padded_num_tokens_),
                    kv_cache,
                    graph_params_opt.value());
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+    if (needs_model_graph_metadata) {
+      capture_stream.synchronize();
+      Device::empty_cache(device_index_);
+    }
+#endif
 
     // MemPoolContext has been deprecated in torch >= 2.8
 #if TORCH_VERSION_MAJOR <= 2 && TORCH_VERSION_MINOR <= 7
@@ -1043,7 +1062,9 @@ bool CudaGraph::capture(CausalLM* model,
     LOG(INFO) << "Piecewise graph capture end, bucket_num_tokens: "
               << bucket_num_tokens
               << ", num_graphs: " << piecewise_graph_.size()
-              << ", num_runners: " << piecewise_graph_.num_runners();
+              << ", attention_runners: " << piecewise_graph_.num_runners()
+              << ", eager_runners: "
+              << piecewise_graph_.num_eager_runners();
   } else {
     // Normal capture mode (for decode)
 
@@ -1159,8 +1180,8 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
       full_attention_cache ? full_attention_cache->second : torch::Tensor();
 
   if (is_piecewise_) {
-    // Piecewise replay mode (for prefill)
-    // Need to get updated params with attn_metadata for attention replay
+    // Piecewise replay mode. Prefill may provide eager attention runners;
+    // MUSA decode may instead provide eager MegaMoE/EP runners.
     auto updated_params_opt =
         persistent_param_.update(tokens,
                                  k_cache,
@@ -1174,27 +1195,28 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
     CHECK(updated_params_opt.has_value())
         << "update() should return ModelInputParams for piecewise replay";
 
-    const auto& updated_params = updated_params_opt.value();
-    CHECK(piecewise_graph_.num_runners() > 0)
-        << "Piecewise graph must have attention runners";
-    CHECK(updated_params.attn_metadata)
-        << "attn_metadata is required for piecewise replay";
-    CHECK(updated_params.attn_metadata->plan_info)
-        << "plan_info is required for piecewise replay";
+    auto& updated_params = updated_params_opt.value();
+    if (needs_model_graph_metadata) {
+      prepare_model_graph_metadata(
+          model,
+          persistent_param_.persistent_positions(padded_num_tokens_),
+          updated_params);
+    }
 
-    VLOG(kGraphExecutorLogVerboseLevel)
-        << "CudaGraph::replay() piecewise replay with uri="
-        << updated_params.attn_metadata->plan_info->uri
-        << ", plan_info.defined="
-        << updated_params.attn_metadata->plan_info->plan_info.defined();
-
-    // Build AttentionReplayParams from updated attn_metadata
-    ::xllm::kernel::cuda::AttentionReplayParams replay_params;
-    replay_params.actual_num_tokens = actual_num_tokens;
-    replay_params.plan_info =
-        updated_params.attn_metadata->plan_info->plan_info;
-    replay_params.q_cu_seq_lens = updated_params.attn_metadata->q_cu_seq_lens;
-    replay_params.kv_cu_seq_lens = updated_params.attn_metadata->kv_cu_seq_lens;
+    std::optional<::xllm::kernel::cuda::AttentionReplayParams> replay_params;
+    if (piecewise_graph_.num_runners() > 0) {
+      CHECK(updated_params.attn_metadata)
+          << "attn_metadata is required for piecewise attention replay";
+      CHECK(updated_params.attn_metadata->plan_info)
+          << "plan_info is required for piecewise attention replay";
+      replay_params.emplace();
+      replay_params->actual_num_tokens = actual_num_tokens;
+      replay_params->plan_info =
+          updated_params.attn_metadata->plan_info->plan_info;
+      replay_params->q_cu_seq_lens = updated_params.attn_metadata->q_cu_seq_lens;
+      replay_params->kv_cu_seq_lens =
+          updated_params.attn_metadata->kv_cu_seq_lens;
+    }
 
     // Replay piecewise graphs and attention runners
     piecewise_graph_.replay(replay_params);
@@ -1607,8 +1629,22 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
   const uint32_t bucket_num_tokens =
       get_bucket_num_tokens(n_tokens, is_prefill);
 
+  // The MUSA DeepSeek-V4 switch currently selects a decode-only isolation
+  // experiment. Its prefill path uses replicated-attention sequence
+  // parallelism and real single-request metadata; a generic padded prefill
+  // graph bucket instead presents N dummy one-token sequences and is neither
+  // a valid nor a useful capture shape. Keep that prefill eager while still
+  // allowing the same flag to exercise piecewise decode below. Other models
+  // and backends retain the existing prefill-piecewise behavior.
+  bool use_piecewise_prefill = enable_prefill_piecewise_graph_;
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  if (model_->requires_graph_forward_metadata()) {
+    use_piecewise_prefill = false;
+  }
+#endif
+
   // Prefill phase with piecewise graph
-  if (is_prefill && enable_prefill_piecewise_graph_) {
+  if (is_prefill && use_piecewise_prefill) {
     // Check if token count is within limit
     const bool graph_mode_supported = n_tokens <= max_tokens_for_graph_mode_;
 
@@ -1720,11 +1756,24 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
       return attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
     }
 
-    // Graph doesn't exist for this bucket num_tokens, try to create it lazily
-    auto graph =
-        std::make_unique<CudaGraph>(*persistent_param_,
-                                    device_.index(),
-                                    get_capture_stream(device_.index()));
+    // Graph doesn't exist for this bucket num_tokens, try to create it lazily.
+    bool use_piecewise_decode = false;
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+    // Isolation experiment: when the existing piecewise-graph switch is
+    // explicitly enabled, the capture-sensitive MegaMoE/EP stage executes
+    // eagerly between decode graph segments. DeepSeek attention/TP stays in
+    // Graph to avoid another 43 host boundaries. The default remains full
+    // Graph.
+    use_piecewise_decode =
+        model_->requires_graph_forward_metadata() &&
+        ::xllm::ExecutionConfig::get_instance()
+            .enable_prefill_piecewise_graph();
+#endif
+    auto graph = std::make_unique<CudaGraph>(
+        *persistent_param_,
+        device_.index(),
+        get_capture_stream(device_.index()),
+        use_piecewise_decode);
     VLOG(kGraphExecutorLogVerboseLevel)
         << "CudaGraphExecutorImpl::run() in decode capture mode";
 

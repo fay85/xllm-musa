@@ -16,7 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <ATen/DynamicLibrary.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <glog/logging.h>
 #include <torch/torch.h>
 #include <tvm/ffi/container/array.h>

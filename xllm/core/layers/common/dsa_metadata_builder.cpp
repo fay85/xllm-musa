@@ -181,7 +181,29 @@ void DSAMetadataBuilder::build_dsa_fields(
   const std::vector<int32_t> q_lens_vec =
       resolve_query_lengths(params, ctx_lens_vec, batch_size);
 
+  if (params.is_spec_verify && !q_lens_vec.empty()) {
+    const int32_t verify_width =
+        *std::max_element(q_lens_vec.begin(), q_lens_vec.end());
+    dsa.num_speculative_tokens = std::max<int32_t>(verify_width - 1, 0);
+  }
+
   dsa.input_positions = positions;
+  if (params.embedding.linear_state_indices.defined()) {
+    const torch::Device state_device =
+        positions.defined()
+            ? positions.device()
+            : params.embedding.linear_state_indices.device();
+    dsa.linear_state_indices =
+        params.embedding.linear_state_indices
+            .to(state_device, torch::kInt32, /*non_blocking=*/true)
+            .contiguous();
+  } else if (!params.embedding.linear_state_ids.empty()) {
+    const torch::Device state_device =
+        positions.defined() ? positions.device() : torch::Device(torch::kCPU);
+    dsa.linear_state_indices = torch::tensor(
+        params.embedding.linear_state_ids,
+        torch::TensorOptions().dtype(torch::kInt32).device(state_device));
+  }
   const bool is_acl_graph = params.enable_graph;
   const torch::Device metadata_device(torch::kCPU);
 

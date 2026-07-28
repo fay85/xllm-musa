@@ -58,10 +58,27 @@ def main() -> None:
             )
         ),
     )
-    parser.add_argument("--heads", type=int, choices=(8, 16), default=16)
+    # The scheduled MODEL1 kernel supports a replicated full-head decode
+    # shape as well as the TP-sharded h8/h16 shapes.  Keep h64 explicit so it
+    # is only built/deployed when the caller has validated the larger AOT.
+    parser.add_argument("--heads", type=int, choices=(8, 16, 64), default=16)
+    parser.add_argument(
+        "--max-num-splits",
+        type=int,
+        default=MAX_NUM_SPLITS,
+        help="Static upper bound for decode split metadata (smaller is faster for T=1).",
+    )
+    parser.add_argument(
+        "--uri",
+        type=str,
+        default="",
+        help="Optional output URI; defaults to the standard xLLM URI.",
+    )
     args = parser.parse_args()
     heads = args.heads
-    uri = f"dsa_model1_h{heads}_topk512_extra128_bs128"
+    uri = args.uri or f"dsa_model1_h{heads}_topk512_extra128_bs128"
+    if args.max_num_splits <= 0:
+        raise ValueError("--max-num-splits must be positive")
 
     os.environ.setdefault("MUSA_HOME", "/usr/local/musa")
     os.environ.setdefault("TILELANG_TARGET", "musa")
@@ -97,7 +114,7 @@ def main() -> None:
         sm_scale=1.0 / math.sqrt(HEAD_DIM),
         block_m=16 if heads == 8 else 64,
         threads=640,
-        max_nums_splits=MAX_NUM_SPLITS,
+        max_nums_splits=args.max_num_splits,
         has_attn_sink=True,
         page_block_size=PAGE_SIZE,
         extra_page_block_size=PAGE_SIZE,
@@ -113,6 +130,9 @@ def main() -> None:
     dlpack_candidates = [
         tvm_ffi_root.parents[2] / "3rdparty/dlpack/include",
         tvm_ffi_root.parent / "3rdparty/dlpack/include",
+        Path(os.environ["TVM_FFI_DLPACK_INCLUDE"])
+        if os.environ.get("TVM_FFI_DLPACK_INCLUDE")
+        else Path("/usr/local/lib/python3.10/dist-packages/tvm_ffi/include"),
     ]
     dlpack_include = next(
         (path for path in dlpack_candidates if (path / "dlpack/dlpack.h").is_file()),
@@ -144,7 +164,7 @@ def main() -> None:
         "page_size": PAGE_SIZE,
         "page_stride_bytes": page_stride,
         "softmax_scale": 1.0 / math.sqrt(HEAD_DIM),
-        "max_num_splits": MAX_NUM_SPLITS,
+        "max_num_splits": args.max_num_splits,
         "has_attn_sink": True,
     }
     (output_dir / "manifest.json").write_text(

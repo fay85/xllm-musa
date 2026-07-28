@@ -85,7 +85,8 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
                                      bool enable_graph_mode_decode_no_padding,
                                      bool enable_prefill_piecewise_graph,
                                      int32_t max_tokens_for_graph_mode,
-                                     int64_t max_encoder_cache_size) {
+                                     int64_t max_encoder_cache_size,
+                                     bool enable_schedule_overlap) {
   // TODO: pass whole xllm::runtime::Options here from main process.
   xllm::runtime::Options runner_options;
   const std::string backend = get_backend_from_worker_type(worker_type);
@@ -104,7 +105,7 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
       .enable_speculative_decode(enable_speculative_decode)
       .num_speculative_tokens(num_speculative_tokens)
       .speculative_algorithm(speculative_algorithm)
-      .enable_schedule_overlap(/*enable_schedule_overlap=*/false)
+      .enable_schedule_overlap(enable_schedule_overlap)
       .enable_offline_inference(/*enable_offline_inference=*/true)
       .master_node_addr(master_node_addr)
       .enable_shm(enable_shm)
@@ -121,7 +122,7 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
   SchedulerConfig::get_instance()
       .max_tokens_per_batch(max_tokens_per_batch)
       .max_seqs_per_batch(max_seqs_per_batch)
-      .enable_schedule_overlap(false);
+      .enable_schedule_overlap(enable_schedule_overlap);
   ParallelConfig::get_instance()
       .enable_prefill_sp(enable_prefill_sp)
       .communication_backend(communication_backend);

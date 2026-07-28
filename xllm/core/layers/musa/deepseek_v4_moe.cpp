@@ -24,18 +24,24 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "framework/parallel_state/parallel_state.h"
+#if defined(XLLM_MUSA_DEEP_EP)
+#include "layers/musa/deepseek_v4_deep_ep.h"
+#endif
+#include "kernels/musa/piecewise_capture_hooks.h"
 #include "kernels/ops_api.h"
 
 namespace xllm::kernel::musa {
@@ -43,6 +49,9 @@ tvm::ffi::Tensor to_ffi_tensor(const torch::Tensor& torch_tensor);
 tvm::ffi::Function get_function(const std::string& uri,
                                 const std::string& func_name);
 void bind_musa_tvmffi_current_stream(const torch::Device& device);
+void bind_musa_tvmffi_stream(const torch::Device& device);
+void wait_musa_ffi_stream_for_current(const torch::Device& device);
+void wait_current_musa_stream_for_ffi(const torch::Device& device);
 bool deepseek_v4_mega_moe_pre_dispatch(
     const torch::Tensor& input,
     const torch::Tensor& topk_ids,
@@ -75,16 +84,43 @@ torch::Tensor contiguous_if_needed(const torch::Tensor& tensor) {
   return tensor.is_contiguous() ? tensor : tensor.contiguous();
 }
 
-constexpr int64_t kMegaMoeMaxTokens = 32;
+// The Mate MegaMoE kernel fuses EP dispatch/combine with both FP8 expert
+// GEMMs.  Use the small mt32 AOT and matching symmetric-buffer layout for
+// decode, where the fixed mt512 launch otherwise carries a large low-M
+// scheduling/padding cost.  The common 2.5K/EP8 prefill shape has 313 local
+// rows; use a shape-specific mt320 AOT so it takes one collective epoch
+// instead of ten mt32 epochs, while retaining mt512 as the large-shape
+// fallback.  mt320 keeps the same block-32 native-L1 layout as the validated
+// mt256 path, unlike the numerically unstable broad mt512 prefill experiment.
+constexpr int64_t kMegaMoeMaxTokens = 512;
+constexpr int64_t kMegaMoePrefillMaxTokens = 320;
+constexpr int64_t kMegaMoeDecodeMaxTokens = 32;
 constexpr int64_t kMegaMoeBlockM = 32;
 constexpr int64_t kMegaMoeBufferAlignment = 128;
 constexpr int64_t kMegaMoeLogicSlotBytes = 64;
-constexpr size_t kMegaMoeMinimumFreeBytes = 1ULL * 1024 * 1024 * 1024;
+// This reserve is checked after the selected symmetric buffer has already
+// been allocated (22.5 MiB for mt32 or 260.4 MiB for mt512).  Weight
+// preparation aliases W13 and only materializes the block-scale permutation,
+// so reserving another full GiB unnecessarily disables MegaMoE when MTP keeps
+// an additional target/draft KV cache resident.
+constexpr size_t kMegaMoePostBufferReserveBytes = 128ULL * 1024 * 1024;
 
 const char* kMegaMoeStage1Uri =
-    "mate_jit_mega_moe_fp8_fp8_stage1_native_l1_r8_e256_mt32_topk6_"
+    "mate_jit_mega_moe_fp8_fp8_stage1_native_l1_r8_e256_mt512_topk6_"
     "h4096_ih2048_mps60_fm1";
 const char* kMegaMoeStage2Uri =
+    "mate_jit_mega_moe_fp8_fp8_stage2_r8_e256_mt512_topk6_h4096_"
+    "ih2048_mps60_fm1";
+const char* kMegaMoePrefillStage1Uri =
+    "mate_jit_mega_moe_fp8_fp8_stage1_native_l1_r8_e256_mt320_topk6_"
+    "h4096_ih2048_mps60_fm1";
+const char* kMegaMoePrefillStage2Uri =
+    "mate_jit_mega_moe_fp8_fp8_stage2_r8_e256_mt320_topk6_h4096_"
+    "ih2048_mps60_fm1";
+const char* kMegaMoeDecodeStage1Uri =
+    "mate_jit_mega_moe_fp8_fp8_stage1_native_l1_r8_e256_mt32_topk6_"
+    "h4096_ih2048_mps60_fm1";
+const char* kMegaMoeDecodeStage2Uri =
     "mate_jit_mega_moe_fp8_fp8_stage2_r8_e256_mt32_topk6_h4096_"
     "ih2048_mps60_fm1";
 
@@ -237,6 +273,11 @@ struct MegaMoeProfileState {
   }
 
   std::array<musaEvent_t, kMegaMoeProfileBoundaryCount> events{};
+  int64_t decode_samples_emitted = 0;
+  int32_t layer_id = -1;
+  int64_t rank_ready_us = 0;
+  int64_t stage1_done_us = 0;
+  bool active_decode_sample = false;
 };
 
 bool dsv4_musa_moe_prefill_profile_enabled() {
@@ -248,9 +289,114 @@ bool dsv4_musa_moe_prefill_profile_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_decode_profile_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_PROFILE_DECODE");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_moe_profile_layer_selected(int32_t layer_id) {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_PROFILE_DECODE_LAYERS");
+  if (env == nullptr || std::string(env).empty() || std::string(env) == "all" ||
+      std::string(env) == "ALL") {
+    return true;
+  }
+  const std::string value(env);
+  size_t start = 0;
+  while (start < value.size()) {
+    const size_t end = value.find(',', start);
+    const std::string item = value.substr(
+        start, end == std::string::npos ? std::string::npos : end - start);
+    char* parse_end = nullptr;
+    const long parsed = std::strtol(item.c_str(), &parse_end, 10);
+    if (parse_end != item.c_str() && *parse_end == '\0' && parsed == layer_id) {
+      return true;
+    }
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return false;
+}
+
+int64_t monotonic_time_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void log_mega_moe_route_profile(const torch::Tensor& topk_ids,
+                                const void* module,
+                                int32_t device_id) {
+  if (!dsv4_musa_moe_prefill_profile_enabled() || !topk_ids.defined() ||
+      topk_ids.numel() == 0 || topk_ids.size(0) <= 1) {
+    return;
+  }
+
+  // This CPU copy is intentionally profile-only.  It must never be placed on
+  // the normal MegaMoE path because it synchronizes the current MUSA stream.
+  torch::Tensor ids_cpu = topk_ids.to(torch::kLong).cpu().contiguous();
+  std::array<int64_t, 8> destination_counts{};
+  std::array<int64_t, 256> expert_counts{};
+  int64_t invalid_count = 0;
+  const int64_t* expert_ids = ids_cpu.data_ptr<int64_t>();
+  for (int64_t index = 0; index < ids_cpu.numel(); ++index) {
+    const int64_t expert_id = expert_ids[index];
+    if (expert_id < 0 || expert_id >= 256) {
+      ++invalid_count;
+      continue;
+    }
+    ++expert_counts[expert_id];
+    ++destination_counts[expert_id / 32];
+  }
+
+  int64_t hot_expert = 0;
+  int64_t hot_expert_routes = expert_counts[0];
+  int64_t touched_experts = 0;
+  for (int64_t expert_id = 0; expert_id < 256; ++expert_id) {
+    if (expert_counts[expert_id] > 0) {
+      ++touched_experts;
+    }
+    if (expert_counts[expert_id] > hot_expert_routes) {
+      hot_expert = expert_id;
+      hot_expert_routes = expert_counts[expert_id];
+    }
+  }
+
+  std::ostringstream destination_stream;
+  for (int64_t rank = 0; rank < 8; ++rank) {
+    if (rank > 0) {
+      destination_stream << ',';
+    }
+    destination_stream << destination_counts[rank];
+  }
+  LOG(INFO) << "[DSV4_MEGA_MOE_ROUTE_PROFILE] module=" << module
+            << " device=" << device_id << " tokens=" << topk_ids.size(0)
+            << " routes=" << ids_cpu.numel()
+            << " destination_counts=" << destination_stream.str()
+            << " touched_experts=" << touched_experts
+            << " hot_expert=" << hot_expert
+            << " hot_expert_routes=" << hot_expert_routes
+            << " invalid_routes=" << invalid_count;
+}
+
 MegaMoeProfileState* begin_mega_moe_profile(const void* module,
-                                            int32_t device_id) {
-  if (!dsv4_musa_moe_prefill_profile_enabled()) {
+                                            int32_t device_id,
+                                            int64_t tokens,
+                                            int32_t layer_id) {
+  const bool prefill_profile = dsv4_musa_moe_prefill_profile_enabled();
+  // Eager decode verifies exactly one row.  Prefill-SP can
+  // legitimately feed 8/16/32-token local chunks through the same mt32 AOT,
+  // so a generic <=32 test would consume the one-shot decode sample during
+  // prefill and mislabel it as decode.
+  const bool decode_profile = dsv4_musa_decode_profile_enabled() &&
+                              tokens == 1 &&
+                              dsv4_musa_moe_profile_layer_selected(layer_id);
+  if (!prefill_profile && !decode_profile) {
     return nullptr;
   }
   thread_local auto* states =
@@ -260,12 +406,54 @@ MegaMoeProfileState* begin_mega_moe_profile(const void* module,
   if (!state) {
     state = std::make_unique<MegaMoeProfileState>();
   }
+  // PROFILE_DECODE is deliberately low-volume: one device-event sample per
+  // MoE module is enough to separate quantize, stage1/EP, stage2 and handoff
+  // without synchronizing every decode step.  The dedicated prefill profile
+  // keeps its historical repeated-sample behavior.
+  if (!prefill_profile && state->decode_samples_emitted >= 1) {
+    return nullptr;
+  }
+  state->active_decode_sample = !prefill_profile && decode_profile;
+  state->layer_id = layer_id;
+  state->rank_ready_us = 0;
+  state->stage1_done_us = 0;
   const auto stream = c10::musa::getCurrentMUSAStream(device_id);
   const musaError_t status = musaEventRecord(state->events[0], stream);
   CHECK_EQ(status, musaSuccess)
       << "Failed to start DeepSeek-V4 MegaMoE profile: "
       << musaGetErrorString(status);
   return state.get();
+}
+
+void record_mega_moe_profile_ffi_boundary(MegaMoeProfileState* state,
+                                          size_t boundary,
+                                          const torch::Device& device);
+
+void prepare_mega_moe_profile_stage1(MegaMoeProfileState* state) {
+  if (state == nullptr || !state->active_decode_sample) {
+    return;
+  }
+  // This synchronization is profile-only and is limited by
+  // XLLM_DSV4_MUSA_PROFILE_DECODE_LAYERS.  It turns the event immediately
+  // before MegaMoE stage1 into a cross-process comparable rank-ready point.
+  const musaError_t status = musaEventSynchronize(state->events[2]);
+  CHECK_EQ(status, musaSuccess)
+      << "Failed to synchronize MegaMoE rank-ready event: "
+      << musaGetErrorString(status);
+  state->rank_ready_us = monotonic_time_us();
+}
+
+void finish_mega_moe_profile_stage1(MegaMoeProfileState* state,
+                                    const torch::Device& device) {
+  record_mega_moe_profile_ffi_boundary(state, 3, device);
+  if (state == nullptr || !state->active_decode_sample) {
+    return;
+  }
+  const musaError_t status = musaEventSynchronize(state->events[3]);
+  CHECK_EQ(status, musaSuccess)
+      << "Failed to synchronize MegaMoE stage1 completion event: "
+      << musaGetErrorString(status);
+  state->stage1_done_us = monotonic_time_us();
 }
 
 void record_mega_moe_profile_boundary(MegaMoeProfileState* state,
@@ -324,12 +512,22 @@ void finish_mega_moe_profile(MegaMoeProfileState* state,
   };
   LOG(INFO) << "[DSV4_MEGA_MOE_PROFILE] module=" << module
             << " device=" << device_id << " tokens=" << tokens
+            << " layer=" << state->layer_id
             << " quantize_ms=" << elapsed_ms(0, 1)
             << " input_copy_ms=" << elapsed_ms(1, 2)
             << " stage1_and_handoff_ms=" << elapsed_ms(2, 3)
             << " stage2_ms=" << elapsed_ms(3, 4)
             << " handoff_back_ms=" << elapsed_ms(4, 5)
-            << " total_ms=" << elapsed_ms(0, 5);
+            << " total_ms=" << elapsed_ms(0, 5)
+            << " rank_ready_us=" << state->rank_ready_us
+            << " stage1_done_us=" << state->stage1_done_us << " stage1_wall_us="
+            << (state->stage1_done_us > state->rank_ready_us
+                    ? state->stage1_done_us - state->rank_ready_us
+                    : 0);
+  if (state->active_decode_sample) {
+    ++state->decode_samples_emitted;
+    state->active_decode_sample = false;
+  }
 }
 
 MoePrefillProfileState* begin_moe_prefill_profile(
@@ -517,13 +715,13 @@ bool dsv4_musa_fp8_moe_reference_enabled() {
 
 bool mega_moe_memory_budget_available(const torch::Device& device) {
   static std::mutex admission_mutex;
-  static std::unordered_map<int32_t, bool> admission_by_device;
+  static std::unordered_map<int32_t, bool> admitted_by_device;
 
   const int32_t device_index = device.index();
   std::lock_guard<std::mutex> lock(admission_mutex);
-  const auto existing = admission_by_device.find(device_index);
-  if (existing != admission_by_device.end()) {
-    return existing->second;
+  const auto existing = admitted_by_device.find(device_index);
+  if (existing != admitted_by_device.end() && existing->second) {
+    return true;
   }
 
   c10::musa::MUSAGuard device_guard(device_index);
@@ -531,8 +729,12 @@ bool mega_moe_memory_budget_available(const torch::Device& device) {
   size_t total_bytes = 0;
   const musaError_t status = musaMemGetInfo(&free_bytes, &total_bytes);
   const bool admitted =
-      status == musaSuccess && free_bytes >= kMegaMoeMinimumFreeBytes;
-  admission_by_device.emplace(device_index, admitted);
+      status == musaSuccess && free_bytes >= kMegaMoePostBufferReserveBytes;
+  // Cache successful admission only.  A transient low-memory observation
+  // must not force every later request through the per-expert fallback.
+  if (admitted) {
+    admitted_by_device[device_index] = true;
+  }
   if (status != musaSuccess) {
     LOG(WARNING) << "[DSV4_MUSA_MEGA_MOE] memory admission failed on device="
                  << device_index << ": " << musaGetErrorString(status)
@@ -542,7 +744,7 @@ bool mega_moe_memory_budget_available(const torch::Device& device) {
               << " free_gib="
               << static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0)
               << " required_gib="
-              << static_cast<double>(kMegaMoeMinimumFreeBytes) /
+              << static_cast<double>(kMegaMoePostBufferReserveBytes) /
                      (1024.0 * 1024.0 * 1024.0)
               << " admitted=" << admitted;
   }
@@ -792,14 +994,16 @@ class DeepseekV4MegaMoeBuffer {
                           int64_t num_experts,
                           int64_t topk,
                           int64_t hidden,
-                          int64_t intermediate)
+                          int64_t intermediate,
+                          int64_t max_tokens)
       : process_group_(process_group),
         rank_(process_group->rank()),
         world_size_(process_group->world_size()),
         device_index_(process_group->device().index()),
+        max_tokens_(max_tokens),
         layout_(make_mega_moe_buffer_layout(world_size_,
                                             num_experts,
-                                            kMegaMoeMaxTokens,
+                                            max_tokens_,
                                             topk,
                                             hidden,
                                             intermediate)) {
@@ -811,19 +1015,19 @@ class DeepseekV4MegaMoeBuffer {
     buffer_ = torch::zeros({layout_.num_bytes}, byte_options);
     input_ = make_mega_moe_view(buffer_,
                                 layout_.input_token_offset,
-                                {kMegaMoeMaxTokens, hidden},
+                                {max_tokens_, hidden},
                                 torch::kFloat8_e4m3fn);
     input_scale_ = make_mega_moe_view(buffer_,
                                       layout_.input_sf_offset,
-                                      {kMegaMoeMaxTokens, hidden / 128},
+                                      {max_tokens_, hidden / 128},
                                       torch::kFloat32);
     topk_ids_ = make_mega_moe_view(buffer_,
                                    layout_.input_topk_idx_offset,
-                                   {kMegaMoeMaxTokens, topk},
+                                   {max_tokens_, topk},
                                    torch::kInt64);
     topk_weights_ = make_mega_moe_view(buffer_,
                                        layout_.input_topk_weights_offset,
-                                       {kMegaMoeMaxTokens, topk},
+                                       {max_tokens_, topk},
                                        torch::kFloat32);
     l1_acts_ = make_mega_moe_view(buffer_,
                                   layout_.l1_token_offset,
@@ -890,11 +1094,9 @@ class DeepseekV4MegaMoeBuffer {
 
     check_musa_status(musaDeviceSynchronize(),
                       "musaDeviceSynchronize(mega_moe_init)");
-    auto ready = torch::zeros({1},
-                              torch::TensorOptions()
-                                  .dtype(torch::kInt32)
-                                  .device(process_group_->device()));
-    process_group_->allreduce(ready);
+    process_group_->barrier();
+    check_musa_status(musaDeviceSynchronize(),
+                      "musaDeviceSynchronize(mega_moe_ready)");
     LOG(INFO) << "[DSV4_MUSA_MEGA_MOE] symmetric buffer ready rank=" << rank_
               << " bytes=" << layout_.num_bytes;
   }
@@ -906,6 +1108,7 @@ class DeepseekV4MegaMoeBuffer {
 
   int64_t rank() const { return rank_; }
   int64_t world_size() const { return world_size_; }
+  int64_t max_tokens() const { return max_tokens_; }
   const torch::Tensor& input() const { return input_; }
   const torch::Tensor& input_scale() const { return input_scale_; }
   const torch::Tensor& topk_ids() const { return topk_ids_; }
@@ -915,6 +1118,36 @@ class DeepseekV4MegaMoeBuffer {
   const torch::Tensor& l2_acts() const { return l2_acts_; }
   const torch::Tensor& l2_acts_scale() const { return l2_acts_scale_; }
   const torch::Tensor& ptrs() const { return ptrs_; }
+  bool is_first_kernel_launch() const { return !kernel_epoch_initialized_; }
+
+  void prepare_first_kernel_launch() {
+    if (kernel_epoch_initialized_) {
+      return;
+    }
+    // Mate's standalone benchmark and SGLang's warmup both close outstanding
+    // device work and rendezvous all ranks immediately before the first IPC
+    // kernel.  A constructor-time barrier is too early: a long grouped-FP8
+    // prefill can leave ranks at different stream epochs before decode starts.
+    check_musa_status(musaDeviceSynchronize(),
+                      "musaDeviceSynchronize(mega_moe_prelaunch)");
+    process_group_->barrier();
+    check_musa_status(musaDeviceSynchronize(),
+                      "musaDeviceSynchronize(mega_moe_prelaunch_barrier)");
+  }
+
+  void finish_first_kernel_launch() {
+    if (kernel_epoch_initialized_) {
+      return;
+    }
+    // Pay the host-visible completion cost only for the first process-wide
+    // launch.  Later layers remain fully asynchronous on the current stream.
+    check_musa_status(musaDeviceSynchronize(),
+                      "musaDeviceSynchronize(mega_moe_first_launch)");
+    process_group_->barrier();
+    check_musa_status(musaDeviceSynchronize(),
+                      "musaDeviceSynchronize(mega_moe_first_launch_barrier)");
+    kernel_epoch_initialized_ = true;
+  }
 
  private:
   void close_remote_handles() noexcept {
@@ -940,6 +1173,7 @@ class DeepseekV4MegaMoeBuffer {
   int64_t rank_ = 0;
   int64_t world_size_ = 0;
   int32_t device_index_ = 0;
+  int64_t max_tokens_ = 0;
   MegaMoeBufferLayout layout_;
   torch::Tensor buffer_;
   torch::Tensor input_;
@@ -952,6 +1186,7 @@ class DeepseekV4MegaMoeBuffer {
   torch::Tensor l2_acts_scale_;
   torch::Tensor ptrs_;
   std::vector<void*> remote_ptrs_;
+  bool kernel_epoch_initialized_ = false;
 };
 
 std::shared_ptr<DeepseekV4MegaMoeBuffer> get_mega_moe_buffer(
@@ -959,25 +1194,29 @@ std::shared_ptr<DeepseekV4MegaMoeBuffer> get_mega_moe_buffer(
     int64_t num_experts,
     int64_t topk,
     int64_t hidden,
-    int64_t intermediate) {
+    int64_t intermediate,
+    int64_t max_tokens) {
   static std::mutex mutex;
-  static std::unordered_map<ProcessGroup*,
-                            std::weak_ptr<DeepseekV4MegaMoeBuffer>>
+  static std::unordered_map<
+      ProcessGroup*,
+      std::unordered_map<int64_t, std::weak_ptr<DeepseekV4MegaMoeBuffer>>>
       buffers;
   std::lock_guard<std::mutex> lock(mutex);
-  if (auto existing = buffers[process_group].lock()) {
+  auto& by_max_tokens = buffers[process_group];
+  if (auto existing = by_max_tokens[max_tokens].lock()) {
     return existing;
   }
   auto buffer = std::make_shared<DeepseekV4MegaMoeBuffer>(
-      process_group, num_experts, topk, hidden, intermediate);
-  buffers[process_group] = buffer;
+      process_group, num_experts, topk, hidden, intermediate, max_tokens);
+  by_max_tokens[max_tokens] = buffer;
   return buffer;
 }
 
 DeepseekV4MoEImpl::DeepseekV4MoEImpl(const ModelArgs& model_args,
                                      const QuantArgs& quant_args,
                                      const ParallelArgs& parallel_args,
-                                     const torch::TensorOptions& options)
+                                     const torch::TensorOptions& options,
+                                     int32_t layer_id)
     : num_total_experts_(model_args.n_routed_experts()),
       topk_(model_args.n_activated_experts() > 0
                 ? model_args.n_activated_experts()
@@ -987,6 +1226,7 @@ DeepseekV4MoEImpl::DeepseekV4MoEImpl(const ModelArgs& model_args,
                              ? model_args.moe_intermediate_size()
                              : model_args.intermediate_size()),
       n_shared_experts_(model_args.n_shared_experts()),
+      layer_id_(layer_id),
       swiglu_limit_(static_cast<double>(model_args.swiglu_limit())),
       hidden_act_(model_args.hidden_act()),
       options_(options),
@@ -1607,27 +1847,54 @@ bool DeepseekV4MoEImpl::prepare_mega_moe_weights() {
 torch::Tensor DeepseekV4MoEImpl::forward_mega_moe(
     const torch::Tensor& input,
     const torch::Tensor& topk_ids,
-    const torch::Tensor& topk_weights) {
+    const torch::Tensor& topk_weights,
+    const std::optional<torch::Tensor>& output_buffer,
+    bool initialize_only,
+    bool allow_async_overlap) {
+  CHECK(!mega_moe_async_pending_)
+      << "MegaMoE async work from the previous invocation was not joined";
   if (mega_moe_failed_ || ep_pg_ == nullptr || ep_pg_->world_size() != 8 ||
       num_total_experts_ != 256 || topk_ != 6 || hidden_size_ != 4096 ||
       local_intermediate_size_ != 2048 ||
       input.scalar_type() != torch::kBFloat16 || input.size(0) <= 0 ||
-      input.size(0) > kMegaMoeMaxTokens ||
-      !mega_moe_memory_budget_available(input.device()) ||
-      !prepare_mega_moe_weights()) {
+      input.size(0) > kMegaMoeMaxTokens) {
     return torch::Tensor();
   }
 
   const char* stage = "buffer_init";
   try {
     const int32_t device_id = input.device().index();
-    auto* mega_moe_profile = begin_mega_moe_profile(this, device_id);
-    if (!mega_moe_buffer_) {
-      mega_moe_buffer_ = get_mega_moe_buffer(ep_pg_,
-                                             num_total_experts_,
-                                             topk_,
-                                             hidden_size_,
-                                             local_intermediate_size_);
+    log_mega_moe_route_profile(topk_ids, this, device_id);
+    auto* mega_moe_profile =
+        begin_mega_moe_profile(this, device_id, input.size(0), layer_id_);
+    const bool use_decode_aot = input.size(0) <= kMegaMoeDecodeMaxTokens;
+    const bool use_prefill_aot =
+        !use_decode_aot && input.size(0) <= kMegaMoePrefillMaxTokens;
+    auto& selected_buffer = use_decode_aot
+                                ? mega_moe_decode_buffer_
+                                : (use_prefill_aot
+                                       ? mega_moe_prefill_buffer_
+                                       : mega_moe_buffer_);
+    if (!selected_buffer) {
+      const int64_t max_tokens =
+          use_decode_aot
+              ? kMegaMoeDecodeMaxTokens
+              : (use_prefill_aot ? kMegaMoePrefillMaxTokens
+                                  : kMegaMoeMaxTokens);
+      selected_buffer = get_mega_moe_buffer(
+          ep_pg_,
+          num_total_experts_,
+          topk_,
+          hidden_size_,
+          local_intermediate_size_,
+          max_tokens);
+    }
+    if (initialize_only && !selected_buffer->is_first_kernel_launch()) {
+      return torch::Tensor();
+    }
+    if (!mega_moe_memory_budget_available(input.device()) ||
+        !prepare_mega_moe_weights()) {
+      return torch::Tensor();
     }
     const int64_t num_tokens = input.size(0);
     stage = "pre_dispatch";
@@ -1636,26 +1903,26 @@ torch::Tensor DeepseekV4MoEImpl::forward_mega_moe(
             input,
             topk_ids,
             topk_weights,
-            mega_moe_buffer_->input(),
-            mega_moe_buffer_->input_scale(),
-            mega_moe_buffer_->topk_ids(),
-            mega_moe_buffer_->topk_weights());
+            selected_buffer->input(),
+            selected_buffer->input_scale(),
+            selected_buffer->topk_ids(),
+            selected_buffer->topk_weights());
     if (!used_fused_pre_dispatch) {
       stage = "input_quantize";
       auto [input_fp8, input_scale] = kernel::fp8_blockwise_quantize(input);
       record_mega_moe_profile_boundary(mega_moe_profile, 1, device_id);
-      mega_moe_buffer_->input()
+      selected_buffer->input()
           .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
           .copy_(input_fp8);
-      mega_moe_buffer_->input_scale()
+      selected_buffer->input_scale()
           .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
           .copy_(input_scale);
-      mega_moe_buffer_->topk_ids()
+      selected_buffer->topk_ids()
           .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
           .copy_(topk_ids.scalar_type() == torch::kInt64
                      ? contiguous_if_needed(topk_ids)
                      : topk_ids.to(torch::kInt64));
-      mega_moe_buffer_->topk_weights()
+      selected_buffer->topk_weights()
           .narrow(/*dim=*/0, /*start=*/0, /*length=*/num_tokens)
           .copy_(topk_weights.scalar_type() == torch::kFloat32
                      ? contiguous_if_needed(topk_weights)
@@ -1668,53 +1935,171 @@ torch::Tensor DeepseekV4MoEImpl::forward_mega_moe(
     }
     record_mega_moe_profile_boundary(mega_moe_profile, 2, device_id);
 
-    auto output = torch::empty({num_tokens, hidden_size_}, input.options());
+    auto output =
+        output_buffer.has_value()
+            ? *output_buffer
+            : torch::empty({num_tokens, hidden_size_}, input.options());
+    CHECK_EQ(output.sizes(), (torch::IntArrayRef{num_tokens, hidden_size_}));
+    CHECK_EQ(output.scalar_type(), input.scalar_type());
+    CHECK_EQ(output.device(), input.device());
+    CHECK(output.is_contiguous());
     stage = "load_aot";
     // The MegaMoE URI is process-global and the runtime enforces one rank per
     // process/GPU.  Keep the resolved FFI handles for the lifetime of the
     // process instead of taking the global module-cache mutex and resolving
     // both symbols on every layer invocation.
-    static const tvm::ffi::Function stage1 =
+    static const tvm::ffi::Function stage1_512 =
         kernel::musa::get_function(kMegaMoeStage1Uri, kMegaMoeStage1Uri);
-    static const tvm::ffi::Function stage2 =
+    static const tvm::ffi::Function stage2_512 =
         kernel::musa::get_function(kMegaMoeStage2Uri, kMegaMoeStage2Uri);
-    stage = "stage1";
-    kernel::musa::bind_musa_tvmffi_current_stream(input.device());
-    stage1(kernel::musa::to_ffi_tensor(mega_moe_buffer_->l1_acts()),
-           kernel::musa::to_ffi_tensor(mega_moe_buffer_->l1_acts_scale()),
-           kernel::musa::to_ffi_tensor(mega_moe_buffer_->l2_acts()),
-           kernel::musa::to_ffi_tensor(mega_moe_buffer_->l2_acts_scale()),
-           kernel::musa::to_ffi_tensor(mega_w13_fp8_),
-           kernel::musa::to_ffi_tensor(mega_w13_fp8_scale_),
-           kernel::musa::to_ffi_tensor(mega_moe_buffer_->ptrs()),
-           mega_moe_buffer_->rank(),
-           num_tokens,
-           static_cast<float>(swiglu_limit_));
-    record_mega_moe_profile_ffi_boundary(mega_moe_profile, 3, input.device());
-    stage = "stage2";
-    stage2(kernel::musa::to_ffi_tensor(mega_moe_buffer_->l2_acts()),
-           kernel::musa::to_ffi_tensor(mega_moe_buffer_->l2_acts_scale()),
-           kernel::musa::to_ffi_tensor(w2_fp8_),
-           kernel::musa::to_ffi_tensor(w2_fp8_scale_),
-           kernel::musa::to_ffi_tensor(output),
-           kernel::musa::to_ffi_tensor(mega_moe_buffer_->ptrs()),
-           mega_moe_buffer_->rank(),
-           num_tokens);
+    static const tvm::ffi::Function stage1_320 = kernel::musa::get_function(
+        kMegaMoePrefillStage1Uri, kMegaMoePrefillStage1Uri);
+    static const tvm::ffi::Function stage2_320 = kernel::musa::get_function(
+        kMegaMoePrefillStage2Uri, kMegaMoePrefillStage2Uri);
+    static const tvm::ffi::Function stage1_32 = kernel::musa::get_function(
+        kMegaMoeDecodeStage1Uri, kMegaMoeDecodeStage1Uri);
+    static const tvm::ffi::Function stage2_32 = kernel::musa::get_function(
+        kMegaMoeDecodeStage2Uri, kMegaMoeDecodeStage2Uri);
+    const auto& stage1 =
+        use_decode_aot ? stage1_32 : (use_prefill_aot ? stage1_320 : stage1_512);
+    const auto& stage2 =
+        use_decode_aot ? stage2_32 : (use_prefill_aot ? stage2_320 : stage2_512);
+    // MegaMoE already fuses routed-expert dispatch, both GEMMs and combine.
+    // When shared experts are present, launch the routed branch on the
+    // process-local FFI stream and let Torch execute the independent shared
+    // branch on its current stream.  A device event is inserted before the
+    // final add/gate, so the host never waits.  Keep initialization, profile,
+    // chunked prefill and piecewise-graph paths serial: they either require
+    // host-visible completion or reuse the same symmetric input buffer.
+    const bool overlap_shared =
+        allow_async_overlap && !initialize_only && !output_buffer.has_value() &&
+        use_prefill_aot && input.size(0) > 1 &&
+        mega_moe_profile == nullptr && shared_experts_ &&
+        dsv4_musa_moe_overlap_allreduce_shared_enabled() &&
+        !::xllm::runtime::musa::is_piecewise_capture_active();
+    if (overlap_shared) {
+      kernel::musa::wait_musa_ffi_stream_for_current(input.device());
+      kernel::musa::bind_musa_tvmffi_stream(input.device());
+      mega_moe_async_pending_ = true;
+    } else {
+      kernel::musa::bind_musa_tvmffi_current_stream(input.device());
+    }
+
+    const bool first_kernel_launch = selected_buffer->is_first_kernel_launch();
+    if (first_kernel_launch) {
+      selected_buffer->prepare_first_kernel_launch();
+    }
+
+    const auto launch_mega_moe = [&](int64_t launch_tokens,
+                                     const torch::Tensor& launch_output,
+                                     bool profile_actual) {
+      stage = "stage1";
+      if (profile_actual) {
+        prepare_mega_moe_profile_stage1(mega_moe_profile);
+      }
+      stage1(kernel::musa::to_ffi_tensor(selected_buffer->l1_acts()),
+             kernel::musa::to_ffi_tensor(selected_buffer->l1_acts_scale()),
+             kernel::musa::to_ffi_tensor(selected_buffer->l2_acts()),
+             kernel::musa::to_ffi_tensor(selected_buffer->l2_acts_scale()),
+             kernel::musa::to_ffi_tensor(mega_w13_fp8_),
+             kernel::musa::to_ffi_tensor(mega_w13_fp8_scale_),
+             kernel::musa::to_ffi_tensor(selected_buffer->ptrs()),
+             selected_buffer->rank(),
+             launch_tokens,
+             static_cast<float>(swiglu_limit_));
+      if (profile_actual) {
+        finish_mega_moe_profile_stage1(mega_moe_profile, input.device());
+      }
+      stage = "stage2";
+      stage2(kernel::musa::to_ffi_tensor(selected_buffer->l2_acts()),
+             kernel::musa::to_ffi_tensor(selected_buffer->l2_acts_scale()),
+             kernel::musa::to_ffi_tensor(w2_fp8_),
+             kernel::musa::to_ffi_tensor(w2_fp8_scale_),
+             kernel::musa::to_ffi_tensor(launch_output),
+             kernel::musa::to_ffi_tensor(selected_buffer->ptrs()),
+             selected_buffer->rank(),
+             launch_tokens);
+    };
+
+    launch_mega_moe(num_tokens, output, /*profile_actual=*/true);
+    if (first_kernel_launch) {
+      selected_buffer->finish_first_kernel_launch();
+      LOG(INFO) << "[DSV4_MUSA_MEGA_MOE] first kernel epoch complete rank="
+                << selected_buffer->rank();
+    }
+    mega_moe_async_pending_ = overlap_shared && !first_kernel_launch;
+    if (overlap_shared && first_kernel_launch) {
+      // finish_first_kernel_launch() synchronized the device, so no event is
+      // needed; restore the FFI TLS binding for subsequent current-stream ops.
+      kernel::musa::bind_musa_tvmffi_current_stream(input.device());
+    }
+    if (mega_moe_async_pending_) {
+      LOG_FIRST_N(INFO, 1)
+          << "[DSV4_MUSA_MEGA_MOE] routed/shared dual-stream overlap active";
+    }
     record_mega_moe_profile_ffi_boundary(mega_moe_profile, 4, input.device());
     finish_mega_moe_profile(mega_moe_profile, this, device_id, num_tokens);
     LOG_FIRST_N(INFO, 1) << "[DSV4_MUSA_MEGA_MOE] fused FP8 EP active tokens="
                          << num_tokens;
     return output;
   } catch (const c10::Error& error) {
+    finish_mega_moe_async(input.device());
     LOG(WARNING) << "[DSV4_MUSA_MEGA_MOE] fallback at " << stage << ": "
                  << error.what_without_backtrace();
   } catch (const std::exception& error) {
+    finish_mega_moe_async(input.device());
     LOG(WARNING) << "[DSV4_MUSA_MEGA_MOE] fallback at " << stage << ": "
                  << error.what();
   }
   mega_moe_failed_ = true;
   return torch::Tensor();
 }
+
+void DeepseekV4MoEImpl::finish_mega_moe_async(const torch::Device& device) {
+  if (!mega_moe_async_pending_) {
+    return;
+  }
+  // Record completion on the pooled FFI stream and make only the current
+  // Torch stream wait.  This preserves overlap and avoids a device/host sync.
+  kernel::musa::wait_current_musa_stream_for_ffi(device);
+  kernel::musa::bind_musa_tvmffi_current_stream(device);
+  mega_moe_async_pending_ = false;
+}
+
+#if defined(XLLM_MUSA_DEEP_EP)
+torch::Tensor DeepseekV4MoEImpl::forward_deep_ep(
+    const torch::Tensor& input,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights) {
+  if (deep_ep_failed_ || ep_pg_ == nullptr || input.size(0) != 1 ||
+      !fp8_experts_loaded()) {
+    return torch::Tensor();
+  }
+  if (!deep_ep_buffer_) {
+    deep_ep_buffer_ = get_deepseek_v4_deep_ep_buffer(ep_pg_, input.device());
+    if (!deep_ep_buffer_) {
+      deep_ep_failed_ = true;
+      return torch::Tensor();
+    }
+  }
+
+  torch::Tensor output = deep_ep_buffer_->forward(input,
+                                                  topk_ids,
+                                                  topk_weights,
+                                                  w13_fp8_,
+                                                  w13_fp8_scale_,
+                                                  w2_fp8_,
+                                                  w2_fp8_scale_,
+                                                  swiglu_limit_);
+  if (!output.defined()) {
+    deep_ep_failed_ = true;
+    LOG(WARNING) << "[DSV4_MUSA_DEEPEP] pre-dispatch contract fallback";
+    return torch::Tensor();
+  }
+  LOG_FIRST_N(INFO, 1) << "[DSV4_MUSA_DEEPEP] low-latency routed MoE active";
+  return output;
+}
+#endif
 
 torch::Tensor DeepseekV4MoEImpl::forward_grouped_fp8(
     const torch::Tensor& input,
@@ -1788,12 +2173,11 @@ torch::Tensor DeepseekV4MoEImpl::forward_grouped_fp8(
       prepare_params.topk = topk_;
       prepare_params.alignment_m = kAlignmentM;
       prepare_params.max_padded_assignments = max_padded_assignments;
-      std::tie(
-          input_fp8,
-          input_scale,
-          sorted_assignment_padded,
-          padded_expert,
-          route_to_padded) =
+      std::tie(input_fp8,
+               input_scale,
+               sorted_assignment_padded,
+               padded_expert,
+               route_to_padded) =
           kernel::deepseek_v4_fp8_moe_quant_prepare(prepare_params);
       LOG_FIRST_N(INFO, 1)
           << "[DSV4_MUSA_FP8_MOE] fused quant-scatter prepare active";
@@ -1928,7 +2312,23 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   CHECK_EQ(ids_2d.size(0), input_2d.size(0))
       << "DeepseekV4MoE topk_ids token count mismatch.";
 
+#if defined(XLLM_MUSA_DEEP_EP)
+  // Initialize the process-wide low-latency data plane before MegaMoE runs
+  // its first collective. MTShmem initialization is not safe after another
+  // EP transport has already entered a collective epoch in the same worker.
+  if (!input_params.enable_graph && !deep_ep_failed_ && !deep_ep_buffer_ &&
+      ep_pg_ != nullptr && fp8_experts_loaded()) {
+    deep_ep_buffer_ = get_deepseek_v4_deep_ep_buffer(ep_pg_, input_2d.device());
+    if (!deep_ep_buffer_) {
+      deep_ep_failed_ = true;
+    }
+  }
+#endif
+
   torch::Tensor output;
+#if defined(XLLM_MUSA_DEEP_EP)
+  bool used_deep_ep = false;
+#endif
   bool used_mega_moe = false;
   bool used_grouped_fp4 = false;
   bool used_grouped_fp8 = false;
@@ -1936,8 +2336,89 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   const bool fp8_optimized_requested =
       fp8_experts_loaded() && dsv4_musa_mate_fp8_moe_enabled();
   if (fp8_optimized_requested) {
-    output = forward_mega_moe(input_2d, ids_2d, weights_2d);
+#if defined(XLLM_MUSA_DEEP_EP)
+    if (!input_params.enable_graph &&
+        input_params.meta.batch_forward_type.is_decode() &&
+        input_2d.size(0) == 1) {
+      output = forward_deep_ep(input_2d, ids_2d, weights_2d);
+      used_deep_ep = output.defined();
+    }
+#endif
+    // MegaMoE performs EP collectives inside every chunk, so every rank must
+    // enter the same AOT (mt32 or mt512) for the same collective epoch.  A
+    // previous implementation selected the chunk size from rank-local free
+    // memory; under MTP one rank could choose mt32 while another chose mt512
+    // and all ranks then waited forever.  Derive the prefill choice only from
+    // the common token shape and use the validated mt32 data plane on every
+    // rank.  DeepSeek prefill sequence parallelism limits a 2.5K prompt to
+    // about 313 local rows, while mt512 was both slower and produced an
+    // incorrect 512-token short-prompt result in the controlled A/B.
+    const int64_t mega_moe_chunk_tokens = kMegaMoePrefillMaxTokens;
+    if (!output.defined() && input_2d.size(0) > mega_moe_chunk_tokens &&
+        !::xllm::runtime::musa::is_piecewise_capture_active()) {
+      output = torch::empty_like(input_2d);
+      for (int64_t start = 0; start < input_2d.size(0);
+           start += mega_moe_chunk_tokens) {
+        const int64_t chunk_tokens =
+            std::min<int64_t>(mega_moe_chunk_tokens, input_2d.size(0) - start);
+        auto chunk_output = output.narrow(/*dim=*/0, start, chunk_tokens);
+        auto result =
+            forward_mega_moe(input_2d.narrow(/*dim=*/0, start, chunk_tokens),
+                             ids_2d.narrow(/*dim=*/0, start, chunk_tokens),
+                             weights_2d.narrow(/*dim=*/0, start, chunk_tokens),
+                             chunk_output,
+                             /*initialize_only=*/false,
+                             /*allow_async_overlap=*/false);
+        if (!result.defined()) {
+          output = torch::Tensor();
+          break;
+        }
+      }
+      if (output.defined()) {
+        LOG_FIRST_N(INFO, 1)
+            << "[DSV4_MUSA_MEGA_MOE] chunked prefill EP active tokens="
+            << input_2d.size(0) << " chunk_tokens=" << mega_moe_chunk_tokens;
+      }
+    } else if (!output.defined() &&
+               ::xllm::runtime::musa::is_piecewise_capture_active()) {
+      // MegaMoE stage1/stage2 contain EP communication and rank-arrival waits.
+      // Keep their tensor addresses stable but execute them eagerly between
+      // graph segments, following SGLang's breakable-graph ordering model.
+      ::xllm::runtime::musa::end_piecewise_capture_segment();
+      output = forward_mega_moe(input_2d,
+                                ids_2d,
+                                weights_2d,
+                                std::nullopt,
+                                /*initialize_only=*/false,
+                                /*allow_async_overlap=*/false);
+      if (output.defined()) {
+        auto stable_output = output;
+        ::xllm::runtime::musa::register_piecewise_eager_runner(
+            [this, input_2d, ids_2d, weights_2d, stable_output]() {
+              auto replay_output =
+                  forward_mega_moe(input_2d,
+                                   ids_2d,
+                                   weights_2d,
+                                   stable_output,
+                                   /*initialize_only=*/false,
+                                   /*allow_async_overlap=*/false);
+              CHECK(replay_output.defined())
+                  << "MegaMoE eager graph runner cannot fall back during "
+                     "replay";
+              CHECK_EQ(replay_output.data_ptr(), stable_output.data_ptr())
+                  << "MegaMoE eager graph runner changed its output address";
+            });
+      }
+      ::xllm::runtime::musa::synchronize_piecewise_capture_eager_work();
+      ::xllm::runtime::musa::begin_piecewise_capture_segment();
+    } else if (!output.defined()) {
+      output = forward_mega_moe(input_2d, ids_2d, weights_2d);
+    }
+#if defined(XLLM_MUSA_DEEP_EP)
+    used_mega_moe = output.defined() && !used_deep_ep;
+#else
     used_mega_moe = output.defined();
+#endif
   }
   if (fp4_experts_loaded() && dsv4_musa_grouped_fp4_gemm_enabled()) {
     const int64_t max_grouped_tokens = dsv4_musa_grouped_fp4_gemm_max_tokens();
@@ -2201,8 +2682,12 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   record_moe_prefill_profile_boundary(
       moe_prefill_profile, 1, profile_device_id);
 
-  const bool needs_ep_allreduce =
-      !used_mega_moe && ep_pg_ != nullptr && ep_pg_->world_size() > 1;
+  const bool needs_ep_allreduce = !used_mega_moe
+#if defined(XLLM_MUSA_DEEP_EP)
+                                  && !used_deep_ep
+#endif
+                                  && ep_pg_ != nullptr &&
+                                  ep_pg_->world_size() > 1;
   const bool overlap_ep_allreduce =
       needs_ep_allreduce && shared_experts_ &&
       dsv4_musa_moe_overlap_allreduce_shared_enabled();
@@ -2233,6 +2718,10 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_shared_begin";
     }
     auto shared_output = shared_experts_(input);
+    // The shared branch above is independent of the routed output.  Establish
+    // the pooled-FFI -> current-stream dependency only when both are ready to
+    // be combined.
+    finish_mega_moe_async(input_2d.device());
     if (ep_allreduce_work) {
       ep_allreduce_work->wait();
       maybe_sync_musa_tensor(output, "moe_ep_allreduce_overlap_after");
@@ -2283,6 +2772,8 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
     if (dsv4_musa_trace_enabled()) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_shared_end";
     }
+  } else {
+    finish_mega_moe_async(input_2d.device());
   }
 
   finish_moe_prefill_profile(
@@ -2290,14 +2781,20 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       this,
       profile_device_id,
       input_2d.size(0),
-      used_mega_moe || used_grouped_fp4 || used_grouped_fp8);
+      used_mega_moe || used_grouped_fp4 || used_grouped_fp8
+#if defined(XLLM_MUSA_DEEP_EP)
+          || used_deep_ep
+#endif
+  );
 
   if (dsv4_musa_trace_enabled()) {
     LOG(INFO) << "[DSV4_MUSA_TRACE] moe_forward_end";
   }
-  auto reshaped = output.reshape(hidden_states.sizes());
-  return used_fp8_reference ? reshaped.to(hidden_states.scalar_type())
-                            : reshaped;
+  auto reshaped = output.reshape(input.sizes());
+  if (used_fp8_reference) {
+    reshaped = reshaped.to(hidden_states.scalar_type());
+  }
+  return reshaped;
 }
 
 void DeepseekV4MoEImpl::load_experts(const StateDict& state_dict) {

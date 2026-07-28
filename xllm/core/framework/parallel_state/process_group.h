@@ -69,6 +69,10 @@ class ProcessGroup {
   // allreduce_async: enqueue allreduce and return an async work handle.
   virtual c10::intrusive_ptr<c10d::Work> allreduce_async(torch::Tensor& input);
 
+  // barrier: synchronize all ranks through the configured backend without
+  // routing the operation through an accelerator-specific custom all-reduce.
+  virtual void barrier();
+
   // Try an accelerator-specific all-reduce and return nullopt when the
   // tensor or process group is unsupported.
   virtual std::optional<torch::Tensor> allreduce_custom(torch::Tensor& input);

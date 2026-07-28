@@ -24,7 +24,7 @@ limitations under the License.
 // Grid:  num_tokens (N) blocks
 // Block: vectorized chunks along hidden dim
 
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 
 #include <algorithm>
 

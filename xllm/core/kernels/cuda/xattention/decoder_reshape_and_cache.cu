@@ -12,7 +12,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <cuda_runtime.h>
 #include <torch/cuda.h>
 
@@ -193,7 +193,7 @@ void decoder_reshape_and_cache(torch::Tensor proj_k,
   CHECK_EQ(unshared_v_cache.stride(3), head_dim)
       << "unshared_v_cache must satisfy stride(3)=head_dim";
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(proj_k));
+  const XLLMOptionalDeviceGuard device_guard(device_of(proj_k));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   const int64_t k_stride0 = proj_k.stride(0);

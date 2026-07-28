@@ -30,6 +30,7 @@ limitations under the License.
 #include "layers/common/attention_metadata.h"
 #include "layers/common/linear.h"
 #include "layers/common/rms_norm.h"
+#include "layers/musa/deepseek_v4_sp_context.h"
 
 namespace xllm {
 namespace layer {
@@ -64,6 +65,11 @@ class DSAttentionImpl : public torch::nn::Module {
   void load_state_dict(const StateDict& state_dict);
   int64_t non_registered_weight_bytes() const { return 0; }
 
+  void set_sequence_parallel_context(
+      const dsv4_musa_sp::DeepseekV4SPContext* context) {
+    sequence_parallel_context_ = context;
+  }
+
  private:
   std::vector<std::pair<int64_t, int64_t>> build_query_ranges(
       const DSAMetadata& attn_metadata,
@@ -95,7 +101,11 @@ class DSAttentionImpl : public torch::nn::Module {
       const torch::Tensor& extra_packed_cache,
       const torch::Tensor& swa_block_table,
       int64_t sequence_index,
-      int64_t kv_len) const;
+      int64_t kv_len,
+      const std::optional<torch::Tensor>& output = std::nullopt,
+      const torch::Tensor& precomputed_physical_indices = torch::Tensor(),
+      const torch::Tensor& precomputed_extra_physical_indices =
+          torch::Tensor()) const;
   torch::Tensor dense_attention(const torch::Tensor& q,
                                 const torch::Tensor& kv,
                                 const torch::Tensor& compressed_kv,
@@ -125,6 +135,8 @@ class DSAttentionImpl : public torch::nn::Module {
       size_t sequence_index);
   torch::Tensor build_indexer_topk(const torch::Tensor& qr,
                                    const torch::Tensor& hidden_states,
+                                   const torch::Tensor& precomputed_head_weights,
+                                   const torch::Tensor& precomputed_query,
                                    const torch::Tensor& cos,
                                    const torch::Tensor& sin,
                                    const torch::Tensor& index_kv,
@@ -133,7 +145,18 @@ class DSAttentionImpl : public torch::nn::Module {
                                    const torch::Tensor& index_block_table,
                                    int64_t sequence_index,
                                    int64_t index_len,
-                                   int64_t q_abs_start);
+                                   int64_t q_abs_start,
+                                   const torch::Tensor& mate_compressed_block_table =
+                                       torch::Tensor(),
+                                   const torch::Tensor& mate_swa_block_table =
+                                       torch::Tensor(),
+                                   int64_t mate_kv_len = 0,
+                                   int64_t mate_window_size = 0,
+                                   int64_t mate_block_size = 0,
+                                   torch::Tensor* mate_physical_indices =
+                                       nullptr,
+                                   torch::Tensor*
+                                       mate_extra_physical_indices = nullptr);
 
   int64_t num_heads_ = 0;
   int64_t hidden_dim_ = 0;
@@ -162,16 +185,33 @@ class DSAttentionImpl : public torch::nn::Module {
   ColumnParallelLinear q_b_proj_{nullptr};
   RMSNorm q_layernorm_{nullptr};
   ReplicatedLinear kv_proj_{nullptr};
+  // The DeepSeek-V4 FP8 checkpoint is materialized to BF16 on MUSA.  Once
+  // both replicated projection weights have loaded, keep them in one packed
+  // parameter.  C4 layers also append the tiny indexer head-weight projection
+  // when compatible.  Decode can issue one GEMM, while prefill still slices
+  // the packed rows and preserves the proven GEMM shapes.
+  torch::Tensor qkv_a_weight_;
+  bool qkv_a_weight_loaded_ = false;
+  bool qkv_a_indexer_weight_loaded_ = false;
+  // C4 main/indexer Q-B projections consume the same normalized low-rank
+  // query.  Keep compatible materialized weights packed so M=1 decode can
+  // issue one GEMM; M>1 uses the original row slices.
+  torch::Tensor q_indexer_b_weight_;
+  bool q_indexer_b_weight_loaded_ = false;
   RMSNorm kv_layernorm_{nullptr};
   ColumnParallelLinear o_a_proj_{nullptr};
   RowParallelLinear o_b_proj_{nullptr};
   ReplicatedLinear compressor_wkv_{nullptr};
   ReplicatedLinear compressor_wgate_{nullptr};
+  torch::Tensor compressor_wkv_gate_weight_;
+  bool compressor_wkv_gate_weight_loaded_ = false;
   RMSNorm compressor_norm_{nullptr};
   ReplicatedLinear indexer_wq_b_{nullptr};
   ReplicatedLinear indexer_weights_proj_{nullptr};
   ReplicatedLinear indexer_compressor_wkv_{nullptr};
   ReplicatedLinear indexer_compressor_wgate_{nullptr};
+  torch::Tensor indexer_compressor_wkv_gate_weight_;
+  bool indexer_compressor_wkv_gate_weight_loaded_ = false;
   RMSNorm indexer_compressor_norm_{nullptr};
 
   torch::Tensor q_rms_gamma_;
@@ -188,6 +228,8 @@ class DSAttentionImpl : public torch::nn::Module {
   bool attn_sink_loaded_ = false;
   bool compressor_ape_loaded_ = false;
   bool indexer_compressor_ape_loaded_ = false;
+  const dsv4_musa_sp::DeepseekV4SPContext* sequence_parallel_context_ =
+      nullptr;
 };
 TORCH_MODULE(DSAttention);
 

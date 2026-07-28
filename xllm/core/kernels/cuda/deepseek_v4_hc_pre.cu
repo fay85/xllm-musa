@@ -38,6 +38,9 @@ constexpr int32_t kHcRsqrtThreads = 256;
 constexpr int64_t kDeepseekV4HcMult = 4;
 constexpr int64_t kDeepseekV4MixHc = 24;
 constexpr int64_t kMateHcPrenormSplits = 32;
+constexpr char kMateHcPrefillPrenormUri[] =
+    "mate_jit_tf32_hc_prenorm_64x32x32_3stages";
+constexpr char kMateHcPrefillFuseUri[] = "mhc_pre_big_fuse_ops";
 
 bool env_flag_enabled(const char* name, bool default_value = false) {
   const char* value = std::getenv(name);
@@ -90,6 +93,38 @@ ffi::Optional<ffi::Function> try_get_mate_hc_prenorm(std::string* reason) {
   }
 }
 
+ffi::Optional<ffi::Function> try_get_mate_hc_prefill_function(
+    const char* uri,
+    const char* function_name,
+    std::string* reason) {
+  if (!env_flag_enabled("XLLM_DSV4_MUSA_MATE_HC_PRE")) {
+    *reason = "XLLM_DSV4_MUSA_MATE_HC_PRE is disabled";
+    return ffi::Optional<ffi::Function>();
+  }
+  const char* root = std::getenv("FLASHINFER_OPS_PATH");
+  if (root == nullptr || root[0] == '\0') {
+    *reason = "FLASHINFER_OPS_PATH is not set";
+    return ffi::Optional<ffi::Function>();
+  }
+  const std::string so_path = path_to_uri_so_lib(uri);
+  std::ifstream so_file(so_path);
+  if (!so_file.good()) {
+    *reason = "Mate HC prefill module is missing: " + so_path;
+    return ffi::Optional<ffi::Function>();
+  }
+  try {
+    auto function = get_module(uri)->GetFunction(function_name);
+    if (!function.defined()) {
+      *reason = "Mate HC prefill function is not exported by " + so_path;
+    }
+    return function;
+  } catch (const std::exception& error) {
+    *reason = "failed to load Mate HC prefill module: " +
+              std::string(error.what());
+    return ffi::Optional<ffi::Function>();
+  }
+}
+
 void log_mate_hc_fallback_once(const std::string& reason) {
   static std::once_flag once;
   std::call_once(once, [&]() {
@@ -106,12 +141,17 @@ struct MateHcWorkspace {
 MateHcWorkspace& get_mate_hc_workspace(const torch::Tensor& x,
                                        int64_t tokens,
                                        int64_t mix_hc) {
-  static thread_local std::unordered_map<int32_t, MateHcWorkspace> workspaces;
+  // The Mate AOT validates exact output shapes.  Keep one workspace per
+  // (device, token count), rather than a capacity-sized buffer whose stale
+  // larger shape makes the following T=1 decode fall back and synchronize.
+  static thread_local std::unordered_map<int64_t, MateHcWorkspace> workspaces;
   const int32_t device_index = x.device().index();
-  auto& workspace = workspaces[device_index];
+  const int64_t workspace_key =
+      (static_cast<int64_t>(device_index) << 32) ^ tokens;
+  auto& workspace = workspaces[workspace_key];
   const auto options = x.options().dtype(torch::kFloat32);
   if (!workspace.gemm_partials.defined() ||
-      workspace.gemm_partials.size(1) < tokens ||
+      workspace.gemm_partials.size(1) != tokens ||
       workspace.gemm_partials.size(2) != mix_hc) {
     workspace.gemm_partials = torch::empty(
         {kMateHcPrenormSplits, tokens, mix_hc}, options);
@@ -526,7 +566,8 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                           int64_t hc_sinkhorn_iters,
                           double norm_eps,
                           double hc_eps,
-                          const std::optional<torch::Tensor>& norm_weight) {
+                          const std::optional<torch::Tensor>& norm_weight,
+                          const std::optional<torch::Tensor>& prefill_hc_fn) {
   CHECK(x.defined() && hc_fn.defined() && hc_scale.defined() &&
         hc_base.defined());
   CHECK(x.is_contiguous() && hc_fn.is_contiguous() && hc_scale.is_contiguous() &&
@@ -573,6 +614,60 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
   auto comb_flat =
       torch::empty({tokens, hc_mult, hc_mult}, hc_scale.options());
   const auto stream = c10::cuda::getCurrentCUDAStream();
+
+  // Prefill uses a persistent BF16 projection for the Torch fallback.  Mate's
+  // split-K and big-fuse kernels intentionally consume the original FP32
+  // projection, so keep this path separate and leave the existing decode
+  // AOT/fused kernel untouched.  Missing or incompatible modules simply fall
+  // through to the xLLM correctness-first kernel below.
+  if (tokens > 1 && x.scalar_type() == torch::kBFloat16 &&
+      prefill_hc_fn.has_value() && prefill_hc_fn->defined()) {
+    std::string prenorm_reason;
+    std::string fuse_reason;
+    auto prenorm = try_get_mate_hc_prefill_function(
+        kMateHcPrefillPrenormUri, "tf32_hc_prenorm_gemm", &prenorm_reason);
+    auto fuse = try_get_mate_hc_prefill_function(
+        kMateHcPrefillFuseUri, "mhc_pre_big_fuse_kernel", &fuse_reason);
+    if (prenorm.defined() && fuse.defined()) {
+      try {
+        auto& workspace =
+            get_mate_hc_workspace(x, tokens, mix_hc);
+        auto x_flat = x.reshape({tokens, hc_mult * dim});
+        auto residual_flat = x.reshape({tokens, hc_mult, dim});
+        bind_musa_tvmffi_current_stream(x.device());
+        prenorm.value()(to_ffi_tensor(x_flat),
+                        to_ffi_tensor(*prefill_hc_fn),
+                        to_ffi_tensor(workspace.gemm_partials),
+                        to_ffi_tensor(workspace.sqr_sum_partials),
+                        kMateHcPrenormSplits);
+        fuse.value()(to_ffi_tensor(workspace.gemm_partials),
+                     to_ffi_tensor(workspace.sqr_sum_partials),
+                     to_ffi_tensor(hc_scale),
+                     to_ffi_tensor(hc_base),
+                     to_ffi_tensor(residual_flat),
+                     to_ffi_tensor(post_flat),
+                     to_ffi_tensor(comb_flat),
+                     to_ffi_tensor(output_flat));
+        static std::once_flag success_once;
+        std::call_once(success_once, []() {
+          LOG(INFO) << "[DSV4_MUSA_MATE_HC_PREFILL] enabled: Mate split-K "
+                       "TF32 prenorm + TileLang big-fuse";
+        });
+        return {output_flat.reshape(output_shape),
+                post_flat.reshape(post_shape),
+                comb_flat.reshape(comb_shape)};
+      } catch (const c10::Error& error) {
+        sync_current_musa_stream(x.device());
+        log_mate_hc_fallback_once(error.what_without_backtrace());
+      } catch (const std::exception& error) {
+        sync_current_musa_stream(x.device());
+        log_mate_hc_fallback_once(error.what());
+      }
+    } else {
+      log_mate_hc_fallback_once(prenorm.defined() ? fuse_reason
+                                                   : prenorm_reason);
+    }
+  }
 
   if (tokens == 1 && x.scalar_type() == torch::kBFloat16 &&
       env_flag_enabled("XLLM_DSV4_MUSA_MATE_HC_PRE")) {

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/cuda.h>
 
 #include <cmath>
@@ -200,7 +200,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
   CHECK_EQ(tid2eid_contig.device(), x_2d.device())
       << "MUSA hash gating tid2eid device mismatch.";
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(x_2d));
+  const XLLMOptionalDeviceGuard device_guard(device_of(x_2d));
   auto topk_weights = torch::empty({x_2d.size(0), k},
                                    x_2d.options().dtype(torch::kFloat32));
   auto topk_ids = torch::empty({x_2d.size(0), k},

@@ -12,7 +12,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <cuda_runtime.h>
 #include <glog/logging.h>
 #include <torch/cuda.h>
@@ -142,7 +142,7 @@ void prefill_reshape_and_cache(
         shared_v_cache.stride(0) == kv_heads * head_dim)
       << "shared caches must be contiguous on token stride";
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(proj_k));
+  const XLLMOptionalDeviceGuard device_guard(device_of(proj_k));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   const int64_t k_stride0 = proj_k.stride(0);

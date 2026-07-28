@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 #include <ATen/cuda/CUDAGraph.h>
 
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -44,11 +45,16 @@ class GlobalCaptureInstance {
   std::unique_ptr<PiecewiseGraphs> end_capture();
   // End current graph capture, add to current_piecewise_graph_
   void temporarily_end_graph();
+  // End and immediately replay the segment so a following eager runner sees
+  // the tensors produced by the captured kernels.
+  void temporarily_end_graph_and_replay();
   // Create new current_graph_ and begin capture
   void temporarily_begin_graph();
   // Register attention runner to current_piecewise_graph_
   void register_attention_runner(
       ::xllm::kernel::cuda::AttentionRunner&& runner);
+  // Register an eager operation to execute between captured graph segments.
+  void register_eager_runner(std::function<void()>&& runner);
 
   // Check if currently capturing
   bool is_capturing() const {
@@ -69,6 +75,7 @@ class GlobalCaptureInstance {
 
   // Internal versions without locking
   void temporarily_end_graph_locked();
+  void temporarily_end_graph_and_replay_locked();
   void temporarily_begin_graph_locked();
 
   // Global mutex to ensure only one instance can capture at a time

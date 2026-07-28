@@ -183,7 +183,10 @@ Dsv4KVCacheEstimateCost estimate_dsv4_kv_cache_cost(
             : 0));
   const int64_t swa_bytes_per_c128_layer =
       cache_cost.swa_count * (block_size * cache_head_dim * dtype_size +
-                              block_size * head_dim * float32_size * 2);
+                              block_size * head_dim * float32_size * 2 +
+                              (use_dsv4_musa_mate_fused_dsa_cache()
+                                   ? dsv4_mate_model1_page_stride(block_size)
+                                   : 0));
 
   cache_cost.constant_swa_bytes =
       n_c1_layers * swa_bytes_per_c1_layer +
@@ -202,7 +205,10 @@ Dsv4KVCacheEstimateCost estimate_dsv4_kv_cache_cost(
            ? dsv4_mate_model1_page_stride(block_size)
            : 0);
   const int64_t bytes_per_c128_block =
-      block_size * cache_head_dim * dtype_size;
+      block_size * cache_head_dim * dtype_size +
+      (use_dsv4_musa_mate_fused_dsa_cache()
+           ? dsv4_mate_model1_page_stride(block_size)
+           : 0);
 
   if (cache_cost.n_c4_layers > 0 && cache_cost.n_c128_layers > 0) {
     cache_cost.token_unit_bytes =
@@ -241,6 +247,14 @@ void init_dsv4_counts(const ModelArgs& model_args,
         *options.draft_model_args, *options.draft_options);
     const int64_t constant_bytes =
         cache_cost.constant_swa_bytes + draft_cost.constant_swa_bytes;
+    LOG(INFO) << "[MTP][DSV4] fixed cache target="
+              << readable_size(cache_cost.constant_swa_bytes)
+              << " draft=" << readable_size(draft_cost.constant_swa_bytes)
+              << " total=" << readable_size(constant_bytes)
+              << " target_layers=" << model_args.n_layers()
+              << " draft_layers=" << options.draft_model_args->n_layers()
+              << " target_swa_count=" << cache_cost.swa_count
+              << " draft_swa_count=" << draft_cost.swa_count;
     CHECK_GT(kv_cache_cap->cache_size_in_bytes(), constant_bytes)
         << "no memory left for mtp target/draft fixed kv cache allocation";
 

@@ -14,7 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <cuda_runtime.h>
 #include <torch/cuda.h>
 
@@ -443,7 +443,7 @@ void fused_qk_norm_rope(
   CHECK(qkv.size(1) == total_heads * head_dim)
       << "QKV tensor size must match total number of heads and head dimension";
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(qkv));
+  const XLLMOptionalDeviceGuard device_guard(device_of(qkv));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   DISPATCH_HALF_TYPES(qkv.scalar_type(), "fused_qk_norm_rope_kernel", [&] {

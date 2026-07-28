@@ -62,10 +62,11 @@ const MUSAHooksInterface& getMUSAHooks();
 // @dp_size
 // @ep_size
 // @cp_size
+// @enable_schedule_overlap
 int main(int argc, char* argv[]) {
-  if (argc < 31) {
+  if (argc < 32) {
     LOG(ERROR)
-        << "Spawn worker process receive wrong args. Need 31 args, receive "
+        << "Spawn worker process receive wrong args. Need 32 args, receive "
         << argc;
     return 1;
   }
@@ -112,6 +113,8 @@ int main(int argc, char* argv[]) {
   int32_t dp_size = static_cast<int32_t>(atoi(argv[28]));
   int32_t ep_size = static_cast<int32_t>(atoi(argv[29]));
   int32_t cp_size = static_cast<int32_t>(atoi(argv[30]));
+  bool enable_schedule_overlap =
+      static_cast<int32_t>(atoi(argv[31])) > 0;
 
   LOG(INFO) << "Spawn worker: "
             << "master_node_addr = " << master_node_addr
@@ -145,7 +148,9 @@ int main(int argc, char* argv[]) {
             << ", enable_prefill_piecewise_graph = "
             << enable_prefill_piecewise_graph
             << ", max_tokens_for_graph_mode = " << max_tokens_for_graph_mode
-            << ", max_encoder_cache_size = " << max_encoder_cache_size << "\n";
+            << ", max_encoder_cache_size = " << max_encoder_cache_size
+            << ", enable_schedule_overlap = " << enable_schedule_overlap
+            << "\n";
 
   xllm::SpawnWorkerServer worker(master_node_addr,
                                  local_rank,
@@ -176,7 +181,8 @@ int main(int argc, char* argv[]) {
                                  enable_graph_mode_decode_no_padding,
                                  enable_prefill_piecewise_graph,
                                  max_tokens_for_graph_mode,
-                                 max_encoder_cache_size);
+                                 max_encoder_cache_size,
+                                 enable_schedule_overlap);
 
   worker.run();
 

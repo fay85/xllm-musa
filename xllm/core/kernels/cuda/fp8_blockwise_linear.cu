@@ -16,7 +16,7 @@ limitations under the License.
 #include "cuda_ops_api.h"
 
 #include <ATen/cuda/Exceptions.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <tvm/ffi/extra/stl.h>
 
 #include <cstdlib>
@@ -191,6 +191,49 @@ void log_mate_fp8_fallback_once(const std::string& reason) {
 
 }  // namespace
 
+std::tuple<torch::Tensor, torch::Tensor> fp8_blockwise_quantize(
+    const torch::Tensor& input) {
+  CHECK(input.defined()) << "fp8_blockwise_quantize input is undefined.";
+  CHECK_EQ(input.dim(), 2)
+      << "fp8_blockwise_quantize input must be [M, K].";
+  CHECK(input.scalar_type() == torch::kBFloat16 ||
+        input.scalar_type() == torch::kFloat16 ||
+        input.scalar_type() == torch::kFloat32)
+      << "fp8_blockwise_quantize input must be bf16, fp16, or fp32.";
+
+  const int64_t rows = input.size(0);
+  const int64_t cols = input.size(1);
+  const int64_t scale_cols = ceil_div(cols, kQuantBlock);
+  auto& workspace = get_fp8_quant_workspace(input, rows, cols, scale_cols);
+  auto output = workspace.input_fp8.narrow(0, 0, rows);
+  auto scale = workspace.input_scale.narrow(0, 0, rows);
+  if (rows == 0 || cols == 0) {
+    return {output, scale};
+  }
+
+  auto input_contig = input.contiguous();
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(input_contig));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid(rows, scale_cols);
+  const dim3 block(kThreads);
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      torch::kHalf,
+      torch::kBFloat16,
+      input_contig.scalar_type(),
+      "blockwise_fp8_quant_kernel",
+      [&] {
+        blockwise_fp8_quant_kernel<scalar_t><<<grid, block, 0, stream>>>(
+            input_contig.data_ptr<scalar_t>(),
+            output.data_ptr<c10::Float8_e4m3fn>(),
+            scale.data_ptr<float>(),
+            rows,
+            cols,
+            scale_cols);
+      });
+  AT_CUDA_CHECK(cudaGetLastError());
+  return {output, scale};
+}
+
 torch::Tensor fp8_blockwise_linear(const torch::Tensor& input,
                                    const torch::Tensor& weight,
                                    const torch::Tensor& weight_scale,
@@ -244,7 +287,7 @@ torch::Tensor fp8_blockwise_linear(const torch::Tensor& input,
   auto input_fp8 = workspace.input_fp8.narrow(0, 0, m);
   auto input_scale = workspace.input_scale.narrow(0, 0, m);
 
-  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input_contig));
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(input_contig));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(m, k_blocks);
   const dim3 block(kThreads);
@@ -266,8 +309,14 @@ torch::Tensor fp8_blockwise_linear(const torch::Tensor& input,
 
   try {
 #if defined(XLLM_TORCH_MUSA)
-    bind_musa_tvmffi_stream(input.device());
-    wait_musa_ffi_stream_for_current(input.device());
+    // Mate's grouped FP8 GEMM is launched on the current Torch/MUSA stream.
+    // Using the pooled FFI stream here required two device events per linear
+    // projection (and a host-side handoff), which is especially expensive for
+    // the many prefill projections.  The current-stream binding keeps the
+    // quantization kernel and AOT GEMM in one ordered stream; the existing
+    // exception path still returns an undefined tensor so callers retain their
+    // correctness-first BF16 fallback.
+    bind_musa_tvmffi_current_stream(input.device());
 #else
     bind_tvmffi_stream_to_current_torch_stream(input.device());
 #endif
@@ -280,9 +329,6 @@ torch::Tensor fp8_blockwise_linear(const torch::Tensor& input,
                      std::make_tuple<int64_t, int64_t, int64_t>(1, 128, 128),
                      to_ffi_tensor(output),
                      std::string("mudnn"));
-#if defined(XLLM_TORCH_MUSA)
-    wait_current_musa_stream_for_ffi(input.device());
-#endif
     return output;
   } catch (const c10::Error& error) {
 #if defined(XLLM_TORCH_MUSA)

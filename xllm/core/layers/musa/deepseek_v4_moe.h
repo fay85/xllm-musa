@@ -34,6 +34,7 @@ namespace xllm {
 namespace layer {
 
 class DeepseekV4MegaMoeBuffer;
+class DeepseekV4DeepEpBuffer;
 
 class DeepseekV4MoEImpl : public torch::nn::Module {
  public:
@@ -41,7 +42,8 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   DeepseekV4MoEImpl(const ModelArgs& model_args,
                     const QuantArgs& quant_args,
                     const ParallelArgs& parallel_args,
-                    const torch::TensorOptions& options);
+                    const torch::TensorOptions& options,
+                    int32_t layer_id = -1);
 
   torch::Tensor forward_with_selected_experts(
       const torch::Tensor& hidden_states,
@@ -55,17 +57,25 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   void load_experts(const StateDict& state_dict);
   torch::Tensor apply_expert(const torch::Tensor& input,
                              int64_t local_expert_id) const;
-  torch::Tensor apply_fp8_expert_reference(
-      const torch::Tensor& input,
-      const torch::Tensor& expert_weight,
-      int64_t local_expert_id) const;
-  torch::Tensor forward_grouped_fp8(
-      const torch::Tensor& input,
-      const torch::Tensor& local_ids,
-      const torch::Tensor& topk_weights) const;
-  torch::Tensor forward_mega_moe(const torch::Tensor& input,
+  torch::Tensor apply_fp8_expert_reference(const torch::Tensor& input,
+                                           const torch::Tensor& expert_weight,
+                                           int64_t local_expert_id) const;
+  torch::Tensor forward_grouped_fp8(const torch::Tensor& input,
+                                    const torch::Tensor& local_ids,
+                                    const torch::Tensor& topk_weights) const;
+#if defined(XLLM_MUSA_DEEP_EP)
+  torch::Tensor forward_deep_ep(const torch::Tensor& input,
                                 const torch::Tensor& topk_ids,
                                 const torch::Tensor& topk_weights);
+#endif
+  torch::Tensor forward_mega_moe(
+      const torch::Tensor& input,
+      const torch::Tensor& topk_ids,
+      const torch::Tensor& topk_weights,
+      const std::optional<torch::Tensor>& output = std::nullopt,
+      bool initialize_only = false,
+      bool allow_async_overlap = true);
+  void finish_mega_moe_async(const torch::Device& device);
   bool prepare_mega_moe_weights();
   void ensure_dense_expert_storage();
   void ensure_fp8_expert_storage();
@@ -96,6 +106,7 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   int64_t num_experts_per_rank_ = 0;
   int64_t start_expert_id_ = 0;
   int64_t n_shared_experts_ = 0;
+  int32_t layer_id_ = -1;
   double swiglu_limit_ = 0.0;
   std::string hidden_act_ = "silu";
   torch::TensorOptions options_;
@@ -130,7 +141,22 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   torch::Tensor mega_w13_fp8_;
   torch::Tensor mega_w13_fp8_scale_;
   std::shared_ptr<DeepseekV4MegaMoeBuffer> mega_moe_buffer_;
+  // Medium-token prefill uses a dedicated mt320 AOT/buffer.  Keeping it
+  // separate from both mt32 decode and mt512 fallback guarantees that the
+  // symmetric IPC layout always matches the compiled kernel ABI.
+  std::shared_ptr<DeepseekV4MegaMoeBuffer> mega_moe_prefill_buffer_;
+  // Decode uses the smaller mt32 AOT ABI and a matching symmetric IPC
+  // buffer.  Keeping it separate from the mt512 prefill buffer avoids
+  // exposing a larger-than-necessary pool to every rank during decode.
+  std::shared_ptr<DeepseekV4MegaMoeBuffer> mega_moe_decode_buffer_;
+  // Keep the class layout independent of the target-private DeepEP feature
+  // macro. This header is consumed by both the MUSA layer target and generic
+  // model targets; conditional data members would violate the C++ ODR and
+  // corrupt heap allocations made by a translation unit with the other size.
+  std::shared_ptr<DeepseekV4DeepEpBuffer> deep_ep_buffer_;
+  bool deep_ep_failed_ = false;
   bool mega_moe_failed_ = false;
+  bool mega_moe_async_pending_ = false;
   bool w13_fp8_is_loaded_ = false;
   bool w2_fp8_is_loaded_ = false;
   std::vector<torch::Tensor> w1_fp8_list_;

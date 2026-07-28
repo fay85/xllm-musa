@@ -6,10 +6,12 @@ if(XLLM_TORCH_MUSA AND NOT USE_MUSA)
       deepseek_v4_musa_layers
     HDRS
       deepseek_v4_attention.h
+      $<$<BOOL:${XLLM_ENABLE_MUSA_DEEP_EP}>:deepseek_v4_deep_ep.h>
       deepseek_v4_gate.h
       deepseek_v4_moe.h
     SRCS
       deepseek_v4_attention.cpp
+      $<$<BOOL:${XLLM_ENABLE_MUSA_DEEP_EP}>:deepseek_v4_deep_ep.cpp>
       deepseek_v4_gate.cpp
       deepseek_v4_moe.cpp
     DEPS
@@ -19,8 +21,16 @@ if(XLLM_TORCH_MUSA AND NOT USE_MUSA)
       :model
       :parallel_state
       :kernels
+      $<$<BOOL:${XLLM_ENABLE_MUSA_DEEP_EP}>:${CMAKE_DL_LIBS}>
       torch
   )
+  if(XLLM_ENABLE_MUSA_DEEP_EP)
+    add_dependencies(deepseek_v4_musa_layers xllm_musa_deep_ep_plugin)
+    target_compile_definitions(deepseek_v4_musa_layers
+                               PRIVATE XLLM_MUSA_DEEP_EP=1)
+    target_include_directories(deepseek_v4_musa_layers
+                               PRIVATE "${XLLM_MUSA_DEEP_EP_INCLUDE_DIR}")
+  endif()
   return()
 endif()
 

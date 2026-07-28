@@ -7,7 +7,7 @@
  *     https://github.com/jd-opensource/xllm/blob/main/LICENSE
  */
 
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/BFloat16.h>
@@ -160,7 +160,7 @@ bool deepseek_v4_fp8_quantize_dequantize(torch::Tensor& tensor,
     return false;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(tensor));
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(tensor));
   switch (tensor.scalar_type()) {
     case at::ScalarType::BFloat16:
       launch_deepseek_v4_fp8_roundtrip<c10::BFloat16>(
@@ -195,7 +195,7 @@ bool deepseek_v4_int8_quantize_dequantize(const torch::Tensor& input,
     return false;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(input));
   switch (input.scalar_type()) {
     case at::ScalarType::BFloat16:
       output = torch::empty_like(input);

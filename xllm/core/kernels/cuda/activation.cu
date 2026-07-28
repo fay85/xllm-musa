@@ -12,7 +12,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/cuda.h>
 
 #include <cmath>
@@ -148,7 +148,7 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
     return;                                                                \
   }                                                                        \
   const float swiglu_limit_f = static_cast<float>(SWIGLU_LIMIT);           \
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));        \
+  const XLLMOptionalDeviceGuard device_guard(device_of(input));        \
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();            \
   DISPATCH_FLOATING_TYPES(input.scalar_type(), "act_and_mul_kernel", [&] { \
     act_and_mul_kernel<scalar_t, KERNEL<scalar_t>, ACT_FIRST>              \

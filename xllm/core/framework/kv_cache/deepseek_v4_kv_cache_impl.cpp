@@ -287,10 +287,18 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
     tensors.key_cache = torch::empty(
         dsv4_block_shape(c128_count, block_size, n_heads, cache_head_dim),
         cache_options);
+    if (use_dsv4_musa_mate_fused_dsa_cache()) {
+      tensors.mate_key_cache = create_mate_model1_cache(
+          c128_count, block_size, create_options.device());
+    }
     tensors.swa_cache =
         torch::empty(dsv4_block_shape(
                          swa_count, block_size, n_heads, cache_head_dim),
                      cache_options);
+    if (use_dsv4_musa_mate_fused_dsa_cache()) {
+      tensors.mate_extra_k_cache = create_mate_model1_cache(
+          swa_count, block_size, create_options.device());
+    }
     tensors.compress_kv_state =
         torch::empty({swa_count, block_size, head_dim}, state_options);
     tensors.compress_score_state =
@@ -343,7 +351,11 @@ std::string dsv4_shape_summary(const DeepSeekV4KVCacheTensors& tensors,
             << tensor_shape_string(tensors.compress_index_score_state);
   } else if (compress_ratio == 128) {
     summary << "key_cache=" << tensor_shape_string(tensors.key_cache)
+            << ", mate_key_cache="
+            << tensor_shape_string(tensors.mate_key_cache)
             << ", swa_cache=" << tensor_shape_string(tensors.swa_cache)
+            << ", mate_extra_k_cache="
+            << tensor_shape_string(tensors.mate_extra_k_cache)
             << ", compress_kv_state="
             << tensor_shape_string(tensors.compress_kv_state)
             << ", compress_score_state="

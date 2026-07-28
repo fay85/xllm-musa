@@ -55,6 +55,8 @@ constexpr int32_t kCompressPoolC128Warps =
 constexpr int32_t kCompressPoolC128DimsPerWarp = 4;
 constexpr int32_t kCompressPoolC128DimsPerBlock =
     kCompressPoolC128Warps * kCompressPoolC128DimsPerWarp;
+constexpr int32_t kCompressDecodeC4BlockSize = 256;
+constexpr int32_t kCompressDecodeC128BlockSize = 256;
 constexpr int64_t kModel1HeadDim = 512;
 constexpr int64_t kModel1NopeDim = 448;
 constexpr int64_t kModel1RopeDim = 64;
@@ -65,11 +67,14 @@ constexpr int64_t kModel1ScaleBytes = 8;
 constexpr int64_t kModel1BytesPerToken = 584;
 
 cudaStream_t current_dsv4_cache_stream() {
-#if defined(XLLM_TORCH_MUSA)
-  return c10::musa::getCurrentMUSAStream().stream();
-#else
+  // The MUSA build is compiled through musamapping, so CUDA stream APIs map
+  // to the caller's active MUSA stream.  Keep cache kernels on the same stream
+  // API as the surrounding attention, RoPE, HC and MoE kernels.  Mixing the
+  // native c10::musa accessor here with c10::cuda at every producer/consumer
+  // boundary selected a different stream in the service runtime: the 2.5K
+  // prefill regressed from about 2 s to 9.5 s and long decode became
+  // nondeterministic even with the experimental decode kernel disabled.
   return c10::cuda::getCurrentCUDAStream();
-#endif
 }
 
 bool env_enabled(const char* name, bool default_value) {
@@ -83,7 +88,11 @@ bool env_enabled(const char* name, bool default_value) {
 
 bool dsv4_musa_cache_gather_sync_enabled() {
 #if defined(USE_MUSA)
-  return env_enabled("XLLM_DSV4_MUSA_CACHE_GATHER_SYNC", true);
+  // The gather kernel is launched on the caller's stream. A device-wide
+  // synchronize after every layer prevents the following attention kernels
+  // from staying pipelined and was only needed by the original bring-up
+  // validation. Keep an explicit opt-in for debugging stale-cache issues.
+  return env_enabled("XLLM_DSV4_MUSA_CACHE_GATHER_SYNC", false);
 #else
   return env_enabled("XLLM_DSV4_MUSA_CACHE_GATHER_SYNC", false);
 #endif
@@ -237,6 +246,132 @@ __global__ void XLLM_KERNEL_ATTR(kCompressPoolC128BlockSize)
       output[compressed_row * head_dim + dim] =
           static_cast<scalar_t>(weighted_sum / denominator);
     }
+  }
+}
+
+// Decode counterpart of SGLang's DeepSeek-V4 C4 compression kernel. xLLM
+// keeps KV and gate projections in separate persistent state tensors, so the
+// packed donor ABI is expressed directly against those tensors here. One
+// thread owns one output dimension, which makes the state update, eight-way
+// softmax pooling, and four-row history rotation race-free without host-side
+// index_put/cat/softmax/mul/sum/copy launches.
+__global__ void XLLM_KERNEL_ATTR(kCompressDecodeC4BlockSize)
+    dsv4_compress_decode_c4_kernel(float* __restrict__ kv_state,
+                                   float* __restrict__ score_state,
+                                   const float* __restrict__ kv_step,
+                                   const float* __restrict__ score_step,
+                                   const float* __restrict__ ape,
+                                   float* __restrict__ output,
+                                   int64_t head_dim,
+                                   int64_t ratio_position,
+                                   bool at_boundary,
+                                   bool emit_output) {
+  constexpr int64_t kRatio = 4;
+  constexpr int64_t kCoeff = 2;
+  constexpr int64_t kStateRows = kRatio * kCoeff;
+  const int64_t width = kCoeff * head_dim;
+  for (int64_t dim = blockIdx.x * blockDim.x + threadIdx.x;
+       dim < head_dim;
+       dim += gridDim.x * blockDim.x) {
+    const int64_t current_row = kRatio + ratio_position;
+    const int64_t current_offset = current_row * width;
+    const int64_t ape_offset = ratio_position * width;
+    kv_state[current_offset + dim] = kv_step[dim];
+    kv_state[current_offset + head_dim + dim] = kv_step[head_dim + dim];
+    score_state[current_offset + dim] =
+        score_step[dim] + ape[ape_offset + dim];
+    score_state[current_offset + head_dim + dim] =
+        score_step[head_dim + dim] + ape[ape_offset + head_dim + dim];
+
+    // In state-only mode the caller still performs the exact Torch boundary
+    // pool and ring rotation after this launch. Do not rotate the ring before
+    // that pool, otherwise the four history rows would be overwritten before
+    // they are read.
+    if (!at_boundary || !emit_output) {
+      continue;
+    }
+
+    if (emit_output) {
+      float max_score = -INFINITY;
+      for (int64_t row = 0; row < kRatio; ++row) {
+        max_score = fmaxf(max_score, score_state[row * width + dim]);
+      }
+      for (int64_t row = kRatio; row < kStateRows; ++row) {
+        max_score =
+            fmaxf(max_score, score_state[row * width + head_dim + dim]);
+      }
+
+      float denominator = 0.0f;
+      float weighted_sum = 0.0f;
+      for (int64_t row = 0; row < kRatio; ++row) {
+        const float weight = expf(score_state[row * width + dim] - max_score);
+        denominator += weight;
+        weighted_sum += weight * kv_state[row * width + dim];
+      }
+      for (int64_t row = kRatio; row < kStateRows; ++row) {
+        const int64_t offset = row * width + head_dim + dim;
+        const float weight = expf(score_state[offset] - max_score);
+        denominator += weight;
+        weighted_sum += weight * kv_state[offset];
+      }
+      output[dim] = weighted_sum / denominator;
+    }
+
+    // Preserve the just-compressed four-token group as the history candidate
+    // for the next C4 boundary. Each thread owns both coefficient columns for
+    // its dimension, so these copies cannot race.
+    for (int64_t row = 0; row < kRatio; ++row) {
+      const int64_t dst = row * width;
+      const int64_t src = (kRatio + row) * width;
+      kv_state[dst + dim] = kv_state[src + dim];
+      kv_state[dst + head_dim + dim] = kv_state[src + head_dim + dim];
+      score_state[dst + dim] = score_state[src + dim];
+      score_state[dst + head_dim + dim] =
+          score_state[src + head_dim + dim];
+    }
+  }
+}
+
+// C128 is rare (one pool per 128 decode tokens) but the state write happens on
+// every token. Match SGLang's low-launch serial-per-dimension kernel here; the
+// more expensive 128-row loop only runs at a compression boundary.
+__global__ void XLLM_KERNEL_ATTR(kCompressDecodeC128BlockSize)
+    dsv4_compress_decode_c128_kernel(float* __restrict__ kv_state,
+                                     float* __restrict__ score_state,
+                                     const float* __restrict__ kv_step,
+                                     const float* __restrict__ score_step,
+                                     const float* __restrict__ ape,
+                                     float* __restrict__ output,
+                                     int64_t head_dim,
+                                     int64_t ratio_position,
+                                     bool at_boundary,
+                                     bool emit_output) {
+  constexpr int64_t kRatio = 128;
+  for (int64_t dim = blockIdx.x * blockDim.x + threadIdx.x;
+       dim < head_dim;
+       dim += gridDim.x * blockDim.x) {
+    const int64_t current_offset = ratio_position * head_dim + dim;
+    kv_state[current_offset] = kv_step[dim];
+    score_state[current_offset] =
+        score_step[dim] + ape[ratio_position * head_dim + dim];
+    if (!at_boundary || !emit_output) {
+      continue;
+    }
+
+    float max_score = -INFINITY;
+    for (int64_t row = 0; row < kRatio; ++row) {
+      max_score = fmaxf(max_score, score_state[row * head_dim + dim]);
+    }
+
+    float denominator = 0.0f;
+    float weighted_sum = 0.0f;
+    for (int64_t row = 0; row < kRatio; ++row) {
+      const int64_t offset = row * head_dim + dim;
+      const float weight = expf(score_state[offset] - max_score);
+      denominator += weight;
+      weighted_sum += weight * kv_state[offset];
+    }
+    output[dim] = weighted_sum / denominator;
   }
 }
 
@@ -1046,7 +1181,18 @@ __device__ void dsv4_indexer_radix_topk_device(
   }
 }
 
-template <typename scalar_t, typename block_index_t>
+template <typename block_index_t>
+__device__ int32_t dsv4_map_logical_to_physical(
+    int64_t logical,
+    const block_index_t* __restrict__ block_table,
+    int64_t sequence_index,
+    int64_t max_blocks_per_sequence,
+    int64_t block_size);
+
+template <typename scalar_t,
+          typename block_index_t,
+          typename mate_compressed_index_t,
+          typename mate_swa_index_t>
 __global__ void XLLM_KERNEL_ATTR(kIndexerRadixThreads)
     dsv4_indexer_paged_score_fused_radix_kernel(
         const scalar_t* __restrict__ query,
@@ -1063,7 +1209,20 @@ __global__ void XLLM_KERNEL_ATTR(kIndexerRadixThreads)
         int64_t head_dim,
         int64_t block_size,
         int64_t num_blocks,
-        int64_t max_blocks_per_sequence) {
+        int64_t max_blocks_per_sequence,
+        const mate_compressed_index_t* __restrict__
+            mate_compressed_block_table,
+        const mate_swa_index_t* __restrict__ mate_swa_block_table,
+        int32_t* __restrict__ mate_physical_indices,
+        int32_t* __restrict__ mate_extra_physical_indices,
+        int64_t mate_main_count,
+        int64_t mate_extra_count,
+        int64_t mate_kv_len,
+        int64_t mate_window_size,
+        int64_t mate_block_size,
+        int64_t mate_compressed_max_blocks,
+        int64_t mate_swa_max_blocks,
+        int64_t mate_sequence_index) {
   // Score one key with one warp per indexer head. The launch uses exactly the
   // number of warps needed by the model (subject to the radix minimum), rather
   // than a fixed 1024-thread block.
@@ -1135,10 +1294,44 @@ __global__ void XLLM_KERNEL_ATTR(kIndexerRadixThreads)
   if (is_last_block != 0) {
     dsv4_indexer_radix_topk_device(
         scores, indices, static_cast<int32_t>(valid_count));
+    if (mate_physical_indices != nullptr &&
+        mate_extra_physical_indices != nullptr) {
+      // Keep logical-to-physical mapping in the score/TopK launch for the
+      // hot C4 decode path. Other variants retain the prepare fallback.
+      __syncthreads();
+      for (int64_t index = threadIdx.x; index < mate_main_count;
+           index += blockDim.x) {
+        mate_physical_indices[index] =
+            dsv4_map_logical_to_physical<mate_compressed_index_t>(
+                static_cast<int64_t>(indices[index]),
+                mate_compressed_block_table,
+                mate_sequence_index,
+                mate_compressed_max_blocks,
+                mate_block_size);
+      }
+      for (int64_t index = threadIdx.x; index < mate_extra_count;
+           index += blockDim.x) {
+        const int64_t row_extra_len =
+            min(min(int64_t{128}, mate_window_size), mate_kv_len);
+        const int64_t logical = index < row_extra_len
+                                    ? mate_kv_len - row_extra_len + index
+                                    : -1;
+        mate_extra_physical_indices[index] =
+            dsv4_map_logical_to_physical<mate_swa_index_t>(
+                logical,
+                mate_swa_block_table,
+                mate_sequence_index,
+                mate_swa_max_blocks,
+                mate_block_size);
+      }
+    }
   }
 }
 
-template <typename scalar_t, typename block_index_t>
+template <typename scalar_t,
+          typename block_index_t,
+          typename mate_compressed_index_t,
+          typename mate_swa_index_t>
 bool dispatch_dsv4_indexer_paged_score_fused_radix(
     const torch::Tensor& query,
     const torch::Tensor& weights,
@@ -1149,7 +1342,15 @@ bool dispatch_dsv4_indexer_paged_score_fused_radix(
     torch::Tensor& indices,
     torch::Tensor& completion_counter,
     int64_t sequence_index,
-    int64_t valid_count) {
+    int64_t valid_count,
+    const torch::Tensor& mate_compressed_block_table,
+    const torch::Tensor& mate_swa_block_table,
+    const torch::Tensor& mate_physical_indices,
+    const torch::Tensor& mate_extra_physical_indices,
+    int64_t mate_kv_len,
+    int64_t mate_window_size,
+    int64_t mate_block_size,
+    int64_t mate_sequence_index) {
   cudaDeviceProp properties{};
   const cudaError_t properties_status =
       cudaGetDeviceProperties(&properties, query.device().index());
@@ -1170,8 +1371,11 @@ bool dispatch_dsv4_indexer_paged_score_fused_radix(
   const cudaError_t occupancy_status =
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(
           &blocks_per_sm,
-          dsv4_indexer_paged_score_fused_radix_kernel<scalar_t,
-                                                       block_index_t>,
+          dsv4_indexer_paged_score_fused_radix_kernel<
+              scalar_t,
+              block_index_t,
+              mate_compressed_index_t,
+              mate_swa_index_t>,
           launch_threads,
           kIndexerRadixSmemBytes);
   if (occupancy_status != cudaSuccess || blocks_per_sm <= 0) {
@@ -1193,12 +1397,33 @@ bool dispatch_dsv4_indexer_paged_score_fused_radix(
   float* scores_ptr = scores.data_ptr<float>();
   int32_t* indices_ptr = indices.data_ptr<int32_t>();
   int32_t* completion_counter_ptr = completion_counter.data_ptr<int32_t>();
+  const bool mate_mapping_enabled =
+      mate_compressed_block_table.defined() &&
+      mate_swa_block_table.defined() && mate_physical_indices.defined() &&
+      mate_extra_physical_indices.defined();
+  const mate_compressed_index_t* mate_compressed_block_table_ptr =
+      mate_mapping_enabled
+          ? mate_compressed_block_table.data_ptr<mate_compressed_index_t>()
+          : nullptr;
+  const mate_swa_index_t* mate_swa_block_table_ptr =
+      mate_mapping_enabled
+          ? mate_swa_block_table.data_ptr<mate_swa_index_t>()
+          : nullptr;
+  int32_t* mate_physical_indices_ptr =
+      mate_mapping_enabled ? mate_physical_indices.data_ptr<int32_t>()
+                            : nullptr;
+  int32_t* mate_extra_physical_indices_ptr =
+      mate_mapping_enabled ? mate_extra_physical_indices.data_ptr<int32_t>()
+                            : nullptr;
   int64_t num_heads = query.size(1);
   int64_t head_dim = query.size(2);
   int64_t block_size = cache.size(1);
   int64_t num_blocks = cache.size(0);
   int64_t max_blocks_per_sequence = block_table.size(1);
-  dsv4_indexer_paged_score_fused_radix_kernel<scalar_t, block_index_t>
+  dsv4_indexer_paged_score_fused_radix_kernel<scalar_t,
+                                              block_index_t,
+                                              mate_compressed_index_t,
+                                              mate_swa_index_t>
       <<<dim3(static_cast<unsigned int>(grid_blocks)),
          dim3(static_cast<unsigned int>(launch_threads)),
          kIndexerRadixSmemBytes,
@@ -1216,13 +1441,115 @@ bool dispatch_dsv4_indexer_paged_score_fused_radix(
                                               head_dim,
                                               block_size,
                                               num_blocks,
-                                              max_blocks_per_sequence);
+                                              max_blocks_per_sequence,
+                                              mate_compressed_block_table_ptr,
+                                              mate_swa_block_table_ptr,
+                                              mate_physical_indices_ptr,
+                                              mate_extra_physical_indices_ptr,
+                                              mate_mapping_enabled
+                                                  ? mate_physical_indices.numel()
+                                                  : int64_t{0},
+                                              mate_mapping_enabled
+                                                  ? mate_extra_physical_indices
+                                                        .numel()
+                                                  : int64_t{0},
+                                              mate_kv_len,
+                                              mate_window_size,
+                                              mate_block_size,
+                                              mate_mapping_enabled
+                                                  ? mate_compressed_block_table
+                                                        .size(1)
+                                                  : int64_t{0},
+                                              mate_mapping_enabled
+                                                  ? mate_swa_block_table.size(1)
+                                                  : int64_t{0},
+                                              mate_sequence_index);
   const cudaError_t launch_status = cudaGetLastError();
   if (launch_status != cudaSuccess) {
     cudaGetLastError();
     return false;
   }
   return true;
+}
+
+template <typename scalar_t, typename block_index_t>
+bool dispatch_dsv4_indexer_paged_score_fused_radix_mate_types(
+    const torch::Tensor& query,
+    const torch::Tensor& weights,
+    const torch::Tensor& cache,
+    const torch::Tensor& scale_cache,
+    const torch::Tensor& block_table,
+    torch::Tensor& scores,
+    torch::Tensor& indices,
+    torch::Tensor& completion_counter,
+    int64_t sequence_index,
+    int64_t valid_count,
+    const torch::Tensor& mate_compressed_block_table,
+    const torch::Tensor& mate_swa_block_table,
+    const torch::Tensor& mate_physical_indices,
+    const torch::Tensor& mate_extra_physical_indices,
+    int64_t mate_kv_len,
+    int64_t mate_window_size,
+    int64_t mate_block_size,
+    int64_t mate_sequence_index) {
+  if (!mate_compressed_block_table.defined()) {
+    return dispatch_dsv4_indexer_paged_score_fused_radix<scalar_t,
+                                                         block_index_t,
+                                                         int32_t,
+                                                         int32_t>(
+        query,
+        weights,
+        cache,
+        scale_cache,
+        block_table,
+        scores,
+        indices,
+        completion_counter,
+        sequence_index,
+        valid_count,
+        mate_compressed_block_table,
+        mate_swa_block_table,
+        mate_physical_indices,
+        mate_extra_physical_indices,
+        mate_kv_len,
+        mate_window_size,
+        mate_block_size,
+        mate_sequence_index);
+  }
+#define DISPATCH_DSV4_INDEXER_MATE_TYPES(COMPRESSED_T, SWA_T)             \
+  return dispatch_dsv4_indexer_paged_score_fused_radix<scalar_t,          \
+                                                       block_index_t,     \
+                                                       COMPRESSED_T,      \
+                                                       SWA_T>(            \
+      query,                                                               \
+      weights,                                                             \
+      cache,                                                               \
+      scale_cache,                                                         \
+      block_table,                                                         \
+      scores,                                                              \
+      indices,                                                             \
+      completion_counter,                                                  \
+      sequence_index,                                                      \
+      valid_count,                                                         \
+      mate_compressed_block_table,                                         \
+      mate_swa_block_table,                                                \
+      mate_physical_indices,                                               \
+      mate_extra_physical_indices,                                         \
+      mate_kv_len,                                                         \
+      mate_window_size,                                                    \
+      mate_block_size,                                                     \
+      mate_sequence_index)
+  if (mate_compressed_block_table.scalar_type() == torch::kInt32) {
+    if (mate_swa_block_table.scalar_type() == torch::kInt32) {
+      DISPATCH_DSV4_INDEXER_MATE_TYPES(int32_t, int32_t);
+    }
+    DISPATCH_DSV4_INDEXER_MATE_TYPES(int32_t, int64_t);
+  }
+  if (mate_swa_block_table.scalar_type() == torch::kInt32) {
+    DISPATCH_DSV4_INDEXER_MATE_TYPES(int64_t, int32_t);
+  }
+  DISPATCH_DSV4_INDEXER_MATE_TYPES(int64_t, int64_t);
+#undef DISPATCH_DSV4_INDEXER_MATE_TYPES
 }
 
 __global__ void XLLM_KERNEL_ATTR(kIndexerRadixThreads)
@@ -1512,11 +1839,12 @@ __global__ void XLLM_KERNEL_ATTR(kLogicalToPhysicalBlockSize)
         int32_t* __restrict__ extra_physical_indices,
         int64_t num_main_indices,
         int64_t num_extra_indices,
+        int64_t num_query_rows,
         int64_t sequence_index,
         int64_t compressed_max_blocks,
         int64_t swa_max_blocks,
         int64_t kv_len,
-        int64_t extra_len,
+        int64_t window_size,
         int64_t block_size) {
   const int64_t total_indices = num_main_indices + num_extra_indices;
   for (int64_t index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1533,9 +1861,19 @@ __global__ void XLLM_KERNEL_ATTR(kLogicalToPhysicalBlockSize)
       continue;
     }
     const int64_t extra_index = index - num_main_indices;
+    const int64_t query_row = extra_index / 128;
     const int64_t extra_column = extra_index % 128;
-    const int64_t logical = extra_column < extra_len
-                                ? kv_len - extra_len + extra_column
+    // Compact speculative verification stores current+proposal rows in one
+    // query range.  kv_len is the final visible length, while an earlier
+    // query row must not read the SWA entries belonging to a later proposal.
+    // Build each row's physical tail directly on device so the Mate MODEL1
+    // batch ABI can be used without a host metadata copy.
+    const int64_t row_kv_len =
+        max(kv_len - (num_query_rows - 1 - query_row), int64_t{0});
+    const int64_t row_extra_len =
+        min(min(int64_t{128}, window_size), row_kv_len);
+    const int64_t logical = extra_column < row_extra_len
+                                ? row_kv_len - row_extra_len + extra_column
                                 : -1;
     extra_physical_indices[extra_index] =
         dsv4_map_logical_to_physical<swa_index_t>(logical,
@@ -2118,7 +2456,14 @@ torch::Tensor deepseek_v4_indexer_topk(
     int64_t topk,
     int64_t query_absolute_start,
     int64_t compress_ratio,
-    const std::optional<torch::Tensor>& output) {
+    const std::optional<torch::Tensor>& output,
+    const torch::Tensor& mate_compressed_block_table,
+    const torch::Tensor& mate_swa_block_table,
+    int64_t mate_kv_len,
+    int64_t mate_window_size,
+    int64_t mate_block_size,
+    const std::optional<torch::Tensor>& mate_physical_indices,
+    const std::optional<torch::Tensor>& mate_extra_physical_indices) {
   CHECK(query.defined() && weights.defined() && cache.defined() &&
         scale_cache.defined() && block_table.defined());
   CHECK_EQ(query.dim(), 3);
@@ -2142,6 +2487,37 @@ torch::Tensor deepseek_v4_indexer_topk(
         cache.is_contiguous() && scale_cache.is_contiguous() &&
         block_table.is_contiguous());
 
+  const bool mate_mapping_requested =
+      mate_compressed_block_table.defined() ||
+      mate_swa_block_table.defined() || mate_physical_indices.has_value() ||
+      mate_extra_physical_indices.has_value();
+  torch::Tensor mate_main_output;
+  torch::Tensor mate_extra_output;
+  if (mate_mapping_requested) {
+    CHECK(mate_compressed_block_table.defined() &&
+          mate_swa_block_table.defined() && mate_physical_indices.has_value() &&
+          mate_extra_physical_indices.has_value());
+    CHECK(mate_compressed_block_table.scalar_type() == torch::kInt32 ||
+          mate_compressed_block_table.scalar_type() == torch::kInt64);
+    CHECK(mate_swa_block_table.scalar_type() == torch::kInt32 ||
+          mate_swa_block_table.scalar_type() == torch::kInt64);
+    CHECK(mate_compressed_block_table.is_contiguous());
+    CHECK(mate_swa_block_table.is_contiguous());
+    CHECK_EQ(mate_compressed_block_table.device(), query.device());
+    CHECK_EQ(mate_swa_block_table.device(), query.device());
+    CHECK_GE(mate_kv_len, 0);
+    CHECK_GE(mate_window_size, 0);
+    CHECK_GT(mate_block_size, 0);
+    mate_main_output = mate_physical_indices.value();
+    mate_extra_output = mate_extra_physical_indices.value();
+    CHECK_EQ(mate_main_output.scalar_type(), torch::kInt32);
+    CHECK_EQ(mate_extra_output.scalar_type(), torch::kInt32);
+    CHECK_EQ(mate_main_output.sizes(), torch::IntArrayRef({1, topk}));
+    CHECK_EQ(mate_extra_output.sizes(), torch::IntArrayRef({1, 128}));
+    CHECK(mate_main_output.is_contiguous());
+    CHECK(mate_extra_output.is_contiguous());
+  }
+
   const int64_t valid_count = std::clamp<int64_t>(
       (query_absolute_start + 1) / compress_ratio, 0, kv_len);
   const int64_t selected_count = std::min<int64_t>(topk, valid_count);
@@ -2156,7 +2532,22 @@ torch::Tensor deepseek_v4_indexer_topk(
                                  0xff,
                                  indices.numel() * sizeof(int32_t),
                                  c10::cuda::getCurrentCUDAStream()));
+  const auto prepare_mate_mapping = [&](bool mapping_already_fused) {
+    if (!mate_mapping_requested || mapping_already_fused) {
+      return;
+    }
+    deepseek_v4_prepare_mate_dsa_indices(indices,
+                                         mate_compressed_block_table,
+                                         mate_swa_block_table,
+                                         sequence_index,
+                                         mate_kv_len,
+                                         mate_window_size,
+                                         mate_block_size,
+                                         mate_main_output,
+                                         mate_extra_output);
+  };
   if (selected_count == 0) {
+    prepare_mate_mapping(/*mapping_already_fused=*/false);
     return indices;
   }
 
@@ -2171,6 +2562,7 @@ torch::Tensor deepseek_v4_indexer_topk(
           c10::cuda::getCurrentCUDAStream()>>>(
           indices.data_ptr<int32_t>(), selected_count, topk);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
+      prepare_mate_mapping(/*mapping_already_fused=*/false);
       return indices;
     }
     if (topk == kIndexerRadixTopk && selected_count == kIndexerRadixTopk &&
@@ -2189,8 +2581,9 @@ torch::Tensor deepseek_v4_indexer_topk(
             query.scalar_type(), "dsv4_indexer_paged_score_fused_radix", [&] {
               if (block_table.scalar_type() == torch::kInt32) {
                 fused_launched =
-                    dispatch_dsv4_indexer_paged_score_fused_radix<scalar_t,
-                                                                  int32_t>(
+                    dispatch_dsv4_indexer_paged_score_fused_radix_mate_types<
+                        scalar_t,
+                        int32_t>(
                         query,
                         weights,
                         cache,
@@ -2200,11 +2593,20 @@ torch::Tensor deepseek_v4_indexer_topk(
                         indices,
                         workspace.lock,
                         sequence_index,
-                        valid_count);
+                        valid_count,
+                        mate_compressed_block_table,
+                        mate_swa_block_table,
+                        mate_main_output,
+                        mate_extra_output,
+                        mate_kv_len,
+                        mate_window_size,
+                        mate_block_size,
+                        sequence_index);
               } else {
                 fused_launched =
-                    dispatch_dsv4_indexer_paged_score_fused_radix<scalar_t,
-                                                                  int64_t>(
+                    dispatch_dsv4_indexer_paged_score_fused_radix_mate_types<
+                        scalar_t,
+                        int64_t>(
                         query,
                         weights,
                         cache,
@@ -2214,10 +2616,20 @@ torch::Tensor deepseek_v4_indexer_topk(
                         indices,
                         workspace.lock,
                         sequence_index,
-                        valid_count);
+                        valid_count,
+                        mate_compressed_block_table,
+                        mate_swa_block_table,
+                        mate_main_output,
+                        mate_extra_output,
+                        mate_kv_len,
+                        mate_window_size,
+                        mate_block_size,
+                        sequence_index);
               }
             });
         if (fused_launched) {
+          prepare_mate_mapping(
+              /*mapping_already_fused=*/mate_mapping_requested);
           return indices;
         }
       }
@@ -2235,6 +2647,7 @@ torch::Tensor deepseek_v4_indexer_topk(
                                                         compress_ratio);
           });
       dispatch_dsv4_indexer_radix_topk(scores, indices, valid_count);
+      prepare_mate_mapping(/*mapping_already_fused=*/false);
       return indices;
     }
   }
@@ -2260,6 +2673,7 @@ torch::Tensor deepseek_v4_indexer_topk(
                                                            valid_count,
                                                            selected_count);
         });
+    prepare_mate_mapping(/*mapping_already_fused=*/false);
     return indices;
   }
 
@@ -2306,7 +2720,14 @@ torch::Tensor deepseek_v4_indexer_topk(
       c10::cuda::getCurrentCUDAStream(),
       /*sorted=*/true);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  prepare_mate_mapping(/*mapping_already_fused=*/false);
   return indices;
+}
+
+void deepseek_v4_record_profile_event(uintptr_t event_handle) {
+  CHECK_NE(event_handle, uintptr_t{0});
+  auto event = reinterpret_cast<cudaEvent_t>(event_handle);
+  C10_CUDA_CHECK(cudaEventRecord(event, current_dsv4_cache_stream()));
 }
 
 torch::Tensor deepseek_v4_logical_to_physical_topk(
@@ -2323,6 +2744,8 @@ torch::Tensor deepseek_v4_logical_to_physical_topk(
       << "DeepSeek-V4 block table must be int32/int64.";
   CHECK_EQ(block_table.dim(), 2);
   CHECK_GT(block_size, 0);
+  CHECK_GT(logical_indices.size(-1), 0);
+  CHECK_EQ(logical_indices.numel() % logical_indices.size(-1), 0);
   CHECK_GE(sequence_index, 0);
   CHECK_LT(sequence_index, block_table.size(0));
   CHECK_EQ(logical_indices.device(), block_table.device());
@@ -2428,8 +2851,8 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_prepare_mate_dsa_indices(
       (total_indices + kLogicalToPhysicalBlockSize - 1) /
           kLogicalToPhysicalBlockSize,
       65535));
-  const int64_t extra_len =
-      std::min<int64_t>({kExtraTopk, window_size, kv_len});
+  const int64_t num_query_rows =
+      logical_indices.numel() / logical_indices.size(-1);
   const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
 #define LAUNCH_DSV4_PREPARE_MATE_DSA(COMPRESSED_T, SWA_T)                  \
   dsv4_prepare_mate_dsa_indices_kernel<COMPRESSED_T, SWA_T>               \
@@ -2441,11 +2864,12 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_prepare_mate_dsa_indices(
           extra_output.data_ptr<int32_t>(),                               \
           main_output.numel(),                                            \
           extra_output.numel(),                                           \
+          num_query_rows,                                                  \
           sequence_index,                                                 \
           compressed_block_table.size(1),                                 \
           swa_block_table.size(1),                                        \
           kv_len,                                                         \
-          extra_len,                                                      \
+          window_size,                                                    \
           block_size)
   if (compressed_block_table.scalar_type() == torch::kInt32) {
     if (swa_block_table.scalar_type() == torch::kInt32) {
@@ -2534,6 +2958,93 @@ torch::Tensor deepseek_v4_compress_pool(
               compressor_coeff);
     }
   });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return result;
+}
+
+torch::Tensor deepseek_v4_compress_decode(
+    torch::Tensor kv_state,
+    torch::Tensor score_state,
+    const torch::Tensor& kv_step,
+    const torch::Tensor& score_step,
+    const torch::Tensor& ape,
+    int64_t compress_ratio,
+    int64_t head_dim,
+    int64_t compressor_coeff,
+    int64_t absolute_position,
+    bool compute_boundary_output,
+    const std::optional<torch::Tensor>& output) {
+  CHECK(kv_state.defined() && score_state.defined() && kv_step.defined() &&
+        score_step.defined() && ape.defined());
+  CHECK(compress_ratio == 4 || compress_ratio == 128);
+  CHECK((compress_ratio == 4 && compressor_coeff == 2) ||
+        (compress_ratio == 128 && compressor_coeff == 1));
+  CHECK_GT(head_dim, 0);
+  CHECK_GE(absolute_position, 0);
+  const int64_t state_rows = compress_ratio * compressor_coeff;
+  const int64_t width = compressor_coeff * head_dim;
+  CHECK_EQ(kv_state.sizes(), torch::IntArrayRef({state_rows, width}));
+  CHECK_EQ(score_state.sizes(), kv_state.sizes());
+  CHECK_EQ(kv_step.sizes(), torch::IntArrayRef({1, width}));
+  CHECK_EQ(score_step.sizes(), kv_step.sizes());
+  CHECK_EQ(ape.sizes(), torch::IntArrayRef({compress_ratio, width}));
+  CHECK(kv_state.is_contiguous() && score_state.is_contiguous() &&
+        kv_step.is_contiguous() && score_step.is_contiguous() &&
+        ape.is_contiguous());
+  CHECK_EQ(kv_state.scalar_type(), torch::kFloat32);
+  CHECK_EQ(score_state.scalar_type(), torch::kFloat32);
+  CHECK_EQ(kv_step.scalar_type(), torch::kFloat32);
+  CHECK_EQ(score_step.scalar_type(), torch::kFloat32);
+  CHECK_EQ(ape.scalar_type(), torch::kFloat32);
+  CHECK_EQ(kv_state.device(), score_state.device());
+  CHECK_EQ(kv_state.device(), kv_step.device());
+  CHECK_EQ(kv_state.device(), score_step.device());
+  CHECK_EQ(kv_state.device(), ape.device());
+
+  const bool at_boundary = (absolute_position + 1) % compress_ratio == 0;
+  torch::Tensor result;
+  float* output_ptr = nullptr;
+  if (at_boundary && compute_boundary_output) {
+    result = output.has_value()
+                 ? output.value()
+                 : torch::empty({1, head_dim}, kv_state.options());
+    CHECK_EQ(result.sizes(), torch::IntArrayRef({1, head_dim}));
+    CHECK_EQ(result.scalar_type(), torch::kFloat32);
+    CHECK_EQ(result.device(), kv_state.device());
+    CHECK(result.is_contiguous());
+    output_ptr = result.data_ptr<float>();
+  }
+
+  const int64_t ratio_position = absolute_position % compress_ratio;
+  const dim3 block(compress_ratio == 4 ? kCompressDecodeC4BlockSize
+                                       : kCompressDecodeC128BlockSize);
+  const dim3 grid((head_dim + block.x - 1) / block.x);
+  const cudaStream_t stream = current_dsv4_cache_stream();
+  if (compress_ratio == 4) {
+    dsv4_compress_decode_c4_kernel<<<grid, block, 0, stream>>>(
+        kv_state.data_ptr<float>(),
+        score_state.data_ptr<float>(),
+        kv_step.data_ptr<float>(),
+        score_step.data_ptr<float>(),
+        ape.data_ptr<float>(),
+        output_ptr,
+        head_dim,
+        ratio_position,
+        at_boundary,
+        compute_boundary_output);
+  } else {
+    dsv4_compress_decode_c128_kernel<<<grid, block, 0, stream>>>(
+        kv_state.data_ptr<float>(),
+        score_state.data_ptr<float>(),
+        kv_step.data_ptr<float>(),
+        score_step.data_ptr<float>(),
+        ape.data_ptr<float>(),
+        output_ptr,
+        head_dim,
+        ratio_position,
+        at_boundary,
+        compute_boundary_output);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return result;
 }

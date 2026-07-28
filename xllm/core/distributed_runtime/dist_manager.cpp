@@ -278,7 +278,18 @@ void DistManager::setup_multi_node_workers(
     // we use spawn process worker to launch a xllm instance
     // when start a offline inference task with multi-gpu/npu/mpu/...
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+    // torch_musa is compiled through the CUDA-compatible build branch, but
+    // MUSA AOT modules (notably Mate MegaMoE) keep process-global device
+    // contexts and require one rank per process.  Spawn rank 0 as well: keeping
+    // the driver worker inside the HTTP/scheduler process makes it fall behind
+    // the seven isolated ranks during decode, and every per-layer TP reduce
+    // then waits for rank 0.  Make the one-rank-per-process invariant part of
+    // the MUSA backend rather than relying on XLLM_FORCE_SPAWN_LOCAL_WORKERS.
+    const bool force_spawn_local = true;
+#else
     const bool force_spawn_local = force_spawn_local_workers() && i > 0;
+#endif
     bool use_spawn_worker = (options.enable_offline_inference() && i > 0) ||
                             force_spawn_for_numa_isolation[i] ||
                             force_spawn_local;
@@ -289,7 +300,7 @@ void DistManager::setup_multi_node_workers(
     } else if (force_spawn_local) {
       LOG(INFO) << "Force spawn worker for local rank " << i << " (device "
                 << static_cast<int32_t>(devices[i].index())
-                << ") by XLLM_FORCE_SPAWN_LOCAL_WORKERS";
+                << ") because the MUSA AOT runtime is process-global";
     }
 #else
     bool use_spawn_worker = options.enable_offline_inference() && i > 0;

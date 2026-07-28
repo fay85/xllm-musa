@@ -95,6 +95,7 @@ limitations under the License.
 #include "dit/pipelines/pipeline_longcat_image_edit.h"  // IWYU pragma: keep
 #if defined(XLLM_TORCH_MUSA)
 #include "llm/deepseek_v4.h"  // IWYU pragma: keep
+#include "llm/deepseek_v4_mtp.h"  // IWYU pragma: keep
 #endif
 #include "llm/mimo.h"                                   // IWYU pragma: keep
 #include "llm/qwen2.h"                                  // IWYU pragma: keep
@@ -109,6 +110,7 @@ limitations under the License.
 #include "vlm/qwen3_vl_moe.h"                           // IWYU pragma: keep
 #elif defined(USE_MUSA)
 #include "llm/deepseek_v4.h"  // IWYU pragma: keep
+#include "llm/deepseek_v4_mtp.h"  // IWYU pragma: keep
 #include "llm/musa/qwen3.h"   // IWYU pragma: keep
 #elif defined(USE_DCU)
 #include "llm/qwen2.h"

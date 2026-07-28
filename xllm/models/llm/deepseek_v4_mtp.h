@@ -53,24 +53,30 @@ class DeepseekV4MultiTokenPredictorLayerImpl
       : MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer>(context,
                                                                layer_index) {}
 
-  torch::Tensor forward(torch::Tensor inputs_embeds,
-                        torch::Tensor previous_hidden_states,
-                        torch::Tensor positions,
-                        layer::AttentionMetadata& attn_metadata,
-                        KVCache& kv_cache,
-                        const ModelInputParams& input_params,
-                        torch::Tensor tokens) {
+  ModelOutput forward(torch::Tensor inputs_embeds,
+                      torch::Tensor previous_hidden_states,
+                      torch::Tensor positions,
+                      layer::AttentionMetadata& attn_metadata,
+                      KVCache& kv_cache,
+                      const ModelInputParams& input_params,
+                      torch::Tensor tokens) {
     ModelInputParams modified_input_params = input_params;
     modified_input_params.embedding.input_embedding = previous_hidden_states;
     std::optional<torch::Tensor> residual;
-    return MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer>::forward(
+    torch::Tensor pre_hc_head;
+    torch::Tensor hidden_states =
+        MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer>::forward(
         inputs_embeds,
         residual,
         positions,
         attn_metadata,
         kv_cache,
         modified_input_params,
-        tokens);
+        tokens,
+        &pre_hc_head);
+    ModelOutput output(hidden_states);
+    output.aux_hidden_states = pre_hc_head;
+    return output;
   }
 };
 TORCH_MODULE(DeepseekV4MultiTokenPredictorLayer);
@@ -163,15 +169,20 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   }
 
   void load_state_dict(const StateDict& state_dict) {
-    for (size_t i = 0; i < mtp_layers_.size(); ++i) {
-      mtp_layers_[i]->load_state_dict(
-          state_dict.get_dict_with_prefix("layers." + std::to_string(i) + "."));
-    }
+    // DeepSeek-V4 checkpoints store the bundled predictor under mtp.0.*.
+    // The caller strips the mtp. prefix before reaching this method, so the
+    // predictor layer is exposed as 0.*. Keep the layers.0.* form for older
+    // converted checkpoints.
+    CHECK_EQ(mtp_layers_.size(), 1U)
+        << "DeepSeek-V4 MTP currently supports one predictor layer";
+    StateDict layer_state_dict = state_dict.get_dict_with_prefix(
+        std::vector<std::string>{"0.", "layers.0."});
+    CHECK_GT(layer_state_dict.size(), 0U)
+        << "Failed to find DeepSeek-V4 MTP layer weights";
+    mtp_layers_[0]->load_state_dict(layer_state_dict);
 
-    final_norm_->load_state_dict(
-        state_dict.get_dict_with_prefix("layers.0.norm."));
-    embed_tokens_->load_state_dict(
-        state_dict.get_dict_with_prefix("layers.0.emb.tok_emb."));
+    final_norm_->load_state_dict(state_dict.get_dict_with_prefix(
+        std::vector<std::string>{"0.norm.", "layers.0.norm."}));
   }
 
   void verify_loaded_weights(const std::string& prefix) const {
@@ -210,7 +221,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
                       const ModelInputParams& input_params) {
     torch::NoGradGuard no_grad;
 
-    const bool acl_graph_forward = deepseek_v4_uses_acl_graph(input_params);
+    const bool acl_graph_forward =
+        deepseek_v4_uses_device_graph(input_params);
     const bool is_graph_empty_dp_rank =
         acl_graph_forward && input_params.meta.actual_num_sequences == 0 &&
         input_params.meta.num_sequences > 0;
@@ -292,20 +304,26 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
              static_cast<int32_t>(mtp_layers_.size()))
         << "deepseek_v4_mtp requires kv_caches size >= mtp layer count";
 
+    torch::Tensor pre_hc_head;
     for (size_t i = 0; i < mtp_layers_.size(); ++i) {
       const int32_t layer_id = static_cast<int32_t>(i);
       prepare_for_layer(*modified_input_params.attn_metadata, layer_id);
-      hidden_states = mtp_layers_[i](hidden_states,
-                                     previous_hidden_states,
-                                     positions,
-                                     *modified_input_params.attn_metadata,
-                                     kv_caches[i],
-                                     modified_input_params,
-                                     tokens);
+      ModelOutput layer_output =
+          mtp_layers_[i](hidden_states,
+                         previous_hidden_states,
+                         positions,
+                         *modified_input_params.attn_metadata,
+                         kv_caches[i],
+                         modified_input_params,
+                         tokens);
+      hidden_states = layer_output.hidden_states;
+      pre_hc_head = layer_output.aux_hidden_states;
     }
 
     auto [output, _] = final_norm_(hidden_states, std::nullopt);
-    return ModelOutput(output, std::nullopt);
+    ModelOutput model_output(output, std::nullopt);
+    model_output.aux_hidden_states = pre_hc_head;
+    return model_output;
   }
 
   bool requires_graph_forward_metadata() { return true; }
@@ -720,6 +738,13 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       return;
     }
 
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+    // Match the target DeepSeek-V4 eager path. MUSA attention consumes the
+    // RoPE tensors and KV-cache tables directly; sparse_attn_sharedkv_metadata
+    // is an NPU-only helper and must not be called by the MTP draft model.
+    return;
+#endif
+
     const int64_t batch_size =
         std::max<int64_t>(dsa.actual_seq_lengths_kv.size(0), 1);
     const int64_t max_seqlen_q =
@@ -961,11 +986,22 @@ class DeepseekV4MtpForCausalLMImpl final
 
   void load_model(std::unique_ptr<ModelLoader> loader,
                   std::string prefix = "model.") override {
+    bool mtp_weights_loaded = false;
     for (const auto& state_dict : loader->get_state_dicts()) {
-      model_->load_state_dict(state_dict->get_dict_with_prefix(prefix));
-      lm_head_->load_state_dict(
-          state_dict->get_dict_with_prefix(prefix + "layers.0.head."));
+      auto mtp_state_dict = state_dict->get_dict_with_prefix(
+          std::vector<std::string>{"mtp.", "model.mtp."});
+      // Sharded checkpoints may keep all bundled MTP tensors in only the last
+      // shard.  Do not ask the model to load an empty sub-dict for the other
+      // shards: DeepseekV4MtpModel::load_state_dict intentionally treats an
+      // empty predictor layer as a malformed checkpoint.
+      if (mtp_state_dict.size() == 0U) {
+        continue;
+      }
+      model_->load_state_dict(mtp_state_dict);
+      mtp_weights_loaded = true;
     }
+    CHECK(mtp_weights_loaded)
+        << "Failed to find DeepSeek-V4 bundled MTP weights under mtp.*";
     model_->verify_loaded_weights(prefix);
   }
 

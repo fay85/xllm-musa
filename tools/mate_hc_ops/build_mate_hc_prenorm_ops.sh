@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-MATE_ROOT="${MATE_ROOT:-/data/nfs_shared/jiaming.wang/test/mate}"
+MATE_ROOT="${MATE_ROOT:-/data/nfs_shared/jiaming.wang/test/workspace_ds/mate}"
 OUT_ROOT="${FLASHINFER_OPS_PATH:-/workspace/mate_cached_ops}"
 OUT_DIR="${OUT_ROOT}/mhc_prenorm_ops"
 OUT_SO="${OUT_DIR}/mhc_prenorm_ops.so"

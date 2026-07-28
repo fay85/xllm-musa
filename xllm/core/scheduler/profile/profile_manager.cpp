@@ -946,6 +946,19 @@ void ProfileManager::warmup_prefill_for_graph() {
 
   int32_t prefill_tokens =
       std::min(options_.max_tokens_per_batch(), max_context_len);
+  // Graph execution only has buckets up to max_tokens_for_graph_mode.  The
+  // previous unified warmup used max_tokens_per_batch (10240 in the DeepSeek
+  // launch), even though that request could never enter the graph executor.
+  // DeepSeek's FP8 MoE prefill retains large temporary buffers across layers;
+  // warming up the unrepresentable 10K shape exhausted the device before the
+  // first decode graph was captured.  Keep the warmup inside the graph shape
+  // envelope so it initializes the same kernels without reserving scratch for
+  // a path that will be handled eagerly.
+  const int32_t graph_token_cap =
+      ::xllm::ExecutionConfig::get_instance().max_tokens_for_graph_mode();
+  if (graph_token_cap > 0) {
+    prefill_tokens = std::min(prefill_tokens, graph_token_cap);
+  }
   double prefill_latency =
       run_request(prefill_tokens, /*prefix_length=*/0, /*batch_size=*/1);
   LOG(INFO) << "Prefill warmup completed: tokens=" << prefill_tokens

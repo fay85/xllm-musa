@@ -37,7 +37,8 @@ DEFINE_bool(enable_prefill_piecewise_graph,
             "Whether to enable piecewise graph execution for prefill phase "
             "when graph mode is enabled. When enabled, attention operations "
             "use eager mode while other operations are captured in device "
-            "graphs.");
+            "graphs. On MUSA DeepSeek V4 this switch also enables the "
+            "experimental piecewise decode isolation path.");
 
 #if defined(USE_CUDA)
 DEFINE_bool(enable_mate_gdn_prefill,

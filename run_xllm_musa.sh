@@ -34,6 +34,7 @@ MUSA_VISIBLE_DEVICES="${MUSA_VISIBLE_DEVICES:-}"
 LOG_DIR="${LOG_DIR:-log}"
 BACKGROUND=0
 DRY_RUN=0
+DECODE_PIECEWISE_GRAPH=0
 MODEL_PATH="${MODEL_PATH:-}"
 
 usage() {
@@ -43,6 +44,8 @@ Usage: $0 [options]
 Options:
   --background              Run xLLM in the background (logs under LOG_DIR)
   --dry-run                 Print resolved command and exit without starting xLLM
+  --decode-piecewise-graph  Isolate DeepSeek attention/TP and MegaMoE/EP from
+                            decode Graph (experimental MUSA A/B switch)
   --model-path PATH         HuggingFace model directory
   --model-name NAME         Model folder name under MODEL_ROOT
                             (default: DeepSeek-V4-Flash-FP8)
@@ -140,6 +143,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --background) BACKGROUND=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --decode-piecewise-graph) DECODE_PIECEWISE_GRAPH=1; shift ;;
     --model-path) MODEL_PATH="$2"; shift 2 ;;
     --model-name) MODEL_NAME="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
@@ -272,7 +276,28 @@ resolve_musa_backend_init_so() {
 
 resolve_flashinfer_ops_path() {
   local head_dim="$1"
+  local model_type="${2:-}"
   local candidate
+
+  # DeepSeek-V4 uses the Mate 0.2.4 MegaMoE, DSA and mHC AOT bundle rather
+  # than the Qwen FlashInfer URI set.  Prefer a caller-provided bundle, then
+  # the standard local cache.  Requiring both the grouped GEMM and mHC entry
+  # points prevents silently selecting an incomplete cache left by a single-op
+  # build.
+  if [[ "$model_type" == "deepseek_v4" ]]; then
+    for candidate in \
+      "${FLASHINFER_OPS_PATH:-}" \
+      /root/.cache/mate/0.2.4/mp31/cached_ops \
+      /workspace/mate_cached_ops; do
+      [[ -n "$candidate" && -d "$candidate" ]] || continue
+      if [[ -f "${candidate}/gemm_ops/gemm_ops.so" &&
+            -f "${candidate}/mhc_prenorm_ops/mhc_prenorm_ops.so" ]]; then
+        echo "$candidate"
+        return
+      fi
+    done
+  fi
+
   for candidate in \
     "${FLASHINFER_OPS_PATH:-}" \
     /root/.cache/mate/0.2.2/mp31/cached_ops \
@@ -404,10 +429,30 @@ model_runtime_flags() {
     MAX_SEQS_PER_BATCH="${MAX_SEQS_PER_BATCH:-4}"
     MAX_CONCURRENT_REQUESTS="${MAX_CONCURRENT_REQUESTS:-1}"
     MAX_MEMORY_UTILIZATION="${MAX_MEMORY_UTILIZATION:-0.8}"
+    # DeepSeek prefill is replicated across TP ranks unless sequence
+    # parallelism is enabled.  The validated EP8 path partitions a 2.5K
+    # prompt into roughly 313 rows per rank; leaving this off regresses TTFT
+    # from seconds to tens of seconds without changing the model result.
+    ENABLE_PREFILL_SP="${ENABLE_PREFILL_SP:-true}"
     # The current DeepSeek-V4 MUSA compressed-attention fallback keeps
     # per-layer compressor history. Scheduler overlap can advance/release
     # sequence state one step out of phase and contaminate repeated requests.
     ENABLE_SCHEDULE_OVERLAP="${ENABLE_SCHEDULE_OVERLAP:-false}"
+    # The TP output projection is the largest decode stage on EP8.  The
+    # repo-local IPC all-reduce reduced the validated 64/32 warm TPOT from
+    # about 76 ms to 40-41 ms.  Enable it only for a single-node multi-rank
+    # DeepSeek launch; an explicit caller setting still wins and the runtime
+    # retains its MCCL fallback for unsupported shapes.
+    if [[ -z "${XLLM_USE_CUSTOM_ALLREDUCE+x}" ]]; then
+      if [[ "$NNODES" == "1" && "$EP_SIZE" -gt 1 &&
+            -f "${SCRIPT_DIR}/third_party/custom-all_reduce/build/libxllm_custom_ar.so" ]]; then
+        export XLLM_USE_CUSTOM_ALLREDUCE=1
+      else
+        export XLLM_USE_CUSTOM_ALLREDUCE=0
+      fi
+    fi
+    export XLLM_CUSTOM_ALLREDUCE_GROUPS="${XLLM_CUSTOM_ALLREDUCE_GROUPS:-tp}"
+    export XLLM_CUSTOM_ALLREDUCE_MAX_BYTES="${XLLM_CUSTOM_ALLREDUCE_MAX_BYTES:-8388608}"
     # Full device fences are debugging aids. They serialize every decoder stage
     # and the MoE collective, so keep them opt-in for normal inference.
     if [[ -z "${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-}" ]]; then
@@ -447,6 +492,14 @@ model_runtime_flags() {
     export XLLM_DSV4_MUSA_INDEXER="${XLLM_DSV4_MUSA_INDEXER:-1}"
     export XLLM_DSV4_MUSA_FUSED_INDEXER_TOPK="${XLLM_DSV4_MUSA_FUSED_INDEXER_TOPK:-1}"
     export XLLM_DSV4_MUSA_FUSED_COMPRESS_POOL="${XLLM_DSV4_MUSA_FUSED_COMPRESS_POOL:-1}"
+    # Decode compression uses a new fused state-update/pool kernel. Keep its
+    # main-attention and indexer consumers independently opt-in until the long
+    # decode gate passes; prefill compression remains controlled above.
+    # State-update-only fused C4/C128 decode is now the validated default.
+    # Boundary pooling remains the exact Torch path; the kernel is gated by
+    # dtype/contiguity and can still be disabled explicitly for A/B.
+    export XLLM_DSV4_MUSA_FUSED_COMPRESS_DECODE="${XLLM_DSV4_MUSA_FUSED_COMPRESS_DECODE:-1}"
+    export XLLM_DSV4_MUSA_FUSED_INDEXER_COMPRESS_DECODE="${XLLM_DSV4_MUSA_FUSED_INDEXER_COMPRESS_DECODE:-0}"
     if [[ -z "${XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK:-}" ]]; then
       export XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK="1"
     fi
@@ -479,7 +532,7 @@ model_runtime_flags() {
     # The h8 AOT passes isolated tolerance checks but changes long-decode
     # tokens end to end. Long h8 prefill is routed through the accurate h16
     # ABI instead of the unstable h8 long-sequence schedule.
-    export XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8="${XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8:-1}"
+    export XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8="${XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8:-0}"
     export XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8_SYNC="${XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8_SYNC:-0}"
     export XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_USE_H16="${XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_USE_H16:-1}"
     export XLLM_DSV4_MUSA_PREFILL_COMPRESSOR_OVERLAP="${XLLM_DSV4_MUSA_PREFILL_COMPRESSOR_OVERLAP:-0}"
@@ -501,7 +554,7 @@ model_runtime_flags() {
       export XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN="512"
     fi
     if [[ -z "${XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US:-}" ]]; then
-      export XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US="2000"
+      export XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US="0"
     fi
     if [[ -z "${XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS:-}" ]]; then
       if [[ "${XLLM_FP4_MOE_OPS_MATE_8BIT_T1_STATIC_ROUTE:-0}" == "1" ]]; then
@@ -522,9 +575,14 @@ model_runtime_flags() {
     # the HC reference test and the DeepSeek-V4 math smoke A/B; set 0 to
     # bisect against the separate MUSA RMSNorm path.
     export XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM="${XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM:-1}"
-    # Mate/Mutlass TF32 prenorm plus xLLM HC finish. Keep opt-in until the
-    # four-card service accuracy and latency A/B below the build is complete.
-    export XLLM_DSV4_MUSA_MATE_HC_PRE="${XLLM_DSV4_MUSA_MATE_HC_PRE:-0}"
+    # Mate/Mutlass TF32 prenorm is essential for T=1 decode.  A same-binary,
+    # same-service A/B on EP8 changed 64+32 TPOT from 181.951 ms with this
+    # disabled to 41.078 ms with it enabled.  The flag also selects the
+    # split-K + TileLang prefill path; missing or incompatible AOT artifacts
+    # retain the guarded xLLM fallback in deepseek_v4_hc_pre.cu.
+    if [[ -z "${XLLM_DSV4_MUSA_MATE_HC_PRE+x}" ]]; then
+      export XLLM_DSV4_MUSA_MATE_HC_PRE=1
+    fi
     if [[ -z "${XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS:-}" ]]; then
       export XLLM_DSV4_MUSA_GROUPED_FP4_DECODE_THREADS="128"
     fi
@@ -644,6 +702,7 @@ preflight() {
 	    echo "==> DSV4 compressed attn: ${XLLM_DSV4_MUSA_COMPRESS_FALLBACK:-0}"
 	    echo "==> DSV4 full indexer:    ${XLLM_DSV4_MUSA_INDEXER:-0} fused_topk=${XLLM_DSV4_MUSA_FUSED_INDEXER_TOPK:-0}"
 	    echo "==> DSV4 compress pool:   ${XLLM_DSV4_MUSA_FUSED_COMPRESS_POOL:-0} sync=${XLLM_DSV4_MUSA_COMPRESS_POOL_SYNC:-0}"
+	    echo "==> DSV4 decode compress: main=${XLLM_DSV4_MUSA_FUSED_COMPRESS_DECODE:-0} indexer=${XLLM_DSV4_MUSA_FUSED_INDEXER_COMPRESS_DECODE:-0}"
 	    echo "==> DSV4 indexer radix:   ${XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK:-1}"
 	    echo "==> DSV4 indexer score:   warp=${XLLM_DSV4_MUSA_INDEXER_WARP_SCORE:-1} fused_radix=${XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX:-0}"
 	    echo "==> DSV4 indexer query:   int8=${XLLM_DSV4_MUSA_INDEXER_QUERY_INT8:-1} topk_override=${XLLM_DSV4_MUSA_INDEXER_TOPK_OVERRIDE:-<unset>}"
@@ -739,6 +798,7 @@ run_xllm() {
     "--max_memory_utilization=${MAX_MEMORY_UTILIZATION}"
     "--enable_prefix_cache=false"
     "--enable_chunked_prefill=${ENABLE_CHUNKED_PREFILL:-false}"
+    "--enable_prefill_sp=${ENABLE_PREFILL_SP:-false}"
     "--enable_schedule_overlap=${ENABLE_SCHEDULE_OVERLAP:-true}"
   )
 
@@ -773,6 +833,10 @@ run_xllm() {
   #   ENABLE_GRAPH=1 ENABLE_GRAPH_VMM_POOL=0 bash run_xllm_musa.sh ...
   if [[ "${ENABLE_GRAPH:-0}" == "1" ]]; then
     cmd+=("--enable_graph=true")
+    if [[ "$DECODE_PIECEWISE_GRAPH" == "1" ]]; then
+      cmd+=("--enable_prefill_piecewise_graph=true")
+      echo "==> Decode graph: DeepSeek piecewise attention/MoE isolation enabled"
+    fi
     if [[ "${ENABLE_GRAPH_DECODE_NO_PADDING:-1}" == "1" ]]; then
       cmd+=("--enable_graph_mode_decode_no_padding=true")
     fi
@@ -871,7 +935,7 @@ main() {
   head_dim="$(detect_head_dim "$model_path")"
   model_type="$(detect_model_type "$model_path")"
   devices_arg="$(resolve_devices_arg)"
-  export FLASHINFER_OPS_PATH="$(resolve_flashinfer_ops_path "$head_dim")"
+  export FLASHINFER_OPS_PATH="$(resolve_flashinfer_ops_path "$head_dim" "$model_type")"
   xllm_bin="$(resolve_xllm_bin)"
   preflight "$model_path" "$xllm_bin" "$head_dim" "$model_type" "$devices_arg"
   log_slug="$(echo "$MODEL_NAME" | tr '/ ' '__')"

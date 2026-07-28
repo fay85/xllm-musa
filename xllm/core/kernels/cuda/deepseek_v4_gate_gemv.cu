@@ -16,7 +16,7 @@ limitations under the License.
 #include "cuda_ops_api.h"
 
 #include <ATen/cuda/Exceptions.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/cuda.h>
 
 #include <cstdlib>
@@ -132,7 +132,7 @@ torch::Tensor deepseek_v4_gate_gemv(
   auto input_contig = input.contiguous();
   auto weight_contig = weight.contiguous();
   auto result_contig = result.contiguous();
-  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input_contig));
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(input_contig));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(static_cast<unsigned int>(num_experts),
                   static_cast<unsigned int>(num_tokens));

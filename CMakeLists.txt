@@ -243,6 +243,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation")
 set(VCPKG_MANIFEST_INSTALL OFF CACHE BOOL "Disable vcpkg manifest install" FORCE)
 
 option(XLLM_TORCH_MUSA "Build USE_CUDA path with torch_musa (mcc_wrapper as CUDA compiler)" OFF)
+option(XLLM_ENABLE_MUSA_DEEP_EP
+       "Link the optional native MUSA DeepEP low-latency data plane" OFF)
+set(XLLM_MUSA_DEEP_EP_ROOT "" CACHE PATH
+    "DeepEP source/install root containing csrc/deep_ep_native.hpp and libdeep_ep_native.so")
 
 # mcc_wrapper must be set before project(). Late set() in add_subdirectory()
 # (e.g. Mooncake) invalidates the cache and drops USE_CUDA on reconfigure.
@@ -841,6 +845,104 @@ include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/minja)
 if(USE_MUSA)
   set(CMAKE_MUSA_FLAGS_DEBUG "-g -std=gnu++20 -fPIC --offload-arch=mp_31")
   set(CMAKE_MUSA_FLAGS_RELEASE "-O2 -DNDEBUG -std=gnu++20 -fPIC --offload-arch=mp_31")
+endif()
+
+if(XLLM_ENABLE_MUSA_DEEP_EP)
+  if(NOT (USE_MUSA OR XLLM_TORCH_MUSA))
+    message(FATAL_ERROR
+            "XLLM_ENABLE_MUSA_DEEP_EP requires USE_MUSA or XLLM_TORCH_MUSA")
+  endif()
+  if(NOT XLLM_MUSA_DEEP_EP_ROOT)
+    message(FATAL_ERROR
+            "XLLM_MUSA_DEEP_EP_ROOT must point to a native DeepEP build")
+  endif()
+  get_filename_component(_XLLM_MUSA_DEEP_EP_ABS_ROOT
+                         "${XLLM_MUSA_DEEP_EP_ROOT}" ABSOLUTE)
+  if(NOT "${XLLM_MUSA_DEEP_EP_RESOLVED_ROOT}" STREQUAL
+     "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}")
+    unset(XLLM_MUSA_DEEP_EP_INCLUDE_DIR CACHE)
+    unset(XLLM_MUSA_DEEP_EP_LIBRARY CACHE)
+    set(XLLM_MUSA_DEEP_EP_RESOLVED_ROOT
+        "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}" CACHE INTERNAL
+        "DeepEP root used for the cached native header/library" FORCE)
+  endif()
+  find_path(XLLM_MUSA_DEEP_EP_INCLUDE_DIR
+            NAMES deep_ep_native.hpp
+            PATHS "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}/include"
+                  "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}/csrc"
+            NO_DEFAULT_PATH)
+  find_library(XLLM_MUSA_DEEP_EP_LIBRARY
+               NAMES deep_ep_native
+               PATHS "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}/lib"
+                     "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}/build-native"
+               NO_DEFAULT_PATH)
+  if(NOT XLLM_MUSA_DEEP_EP_INCLUDE_DIR OR
+     NOT XLLM_MUSA_DEEP_EP_LIBRARY)
+    message(FATAL_ERROR
+            "Native DeepEP header/library not found under ${XLLM_MUSA_DEEP_EP_ROOT}")
+  endif()
+  if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set(XLLM_MUSA_DEEP_EP_PLUGIN_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+  else()
+    set(XLLM_MUSA_DEEP_EP_PLUGIN_DIR "${CMAKE_BINARY_DIR}/bin")
+  endif()
+  set(XLLM_MUSA_DEEP_EP_PLUGIN
+      "${XLLM_MUSA_DEEP_EP_PLUGIN_DIR}/libdeep_ep_native.so")
+  set(XLLM_MUSA_DEEP_EP_BOOTSTRAP_SOURCE
+      "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}/lib/nvshmem_bootstrap_uid.so.3")
+  set(XLLM_MUSA_DEEP_EP_BOOTSTRAP_PLUGIN
+      "${XLLM_MUSA_DEEP_EP_PLUGIN_DIR}/nvshmem_bootstrap_uid.so.3")
+  set(XLLM_MUSA_DEEP_EP_IBGDA_SOURCE
+      "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}/lib/nvshmem_transport_ibgda.so.3")
+  set(XLLM_MUSA_DEEP_EP_IBGDA_PLUGIN
+      "${XLLM_MUSA_DEEP_EP_PLUGIN_DIR}/nvshmem_transport_ibgda.so.3")
+  set(XLLM_MUSA_DEEP_EP_IBRC_SOURCE
+      "${_XLLM_MUSA_DEEP_EP_ABS_ROOT}/lib/nvshmem_transport_ibrc.so.3")
+  set(XLLM_MUSA_DEEP_EP_IBRC_PLUGIN
+      "${XLLM_MUSA_DEEP_EP_PLUGIN_DIR}/nvshmem_transport_ibrc.so.3")
+  if(NOT EXISTS "${XLLM_MUSA_DEEP_EP_BOOTSTRAP_SOURCE}")
+    message(FATAL_ERROR
+            "DeepEP bootstrap plugin not found: ${XLLM_MUSA_DEEP_EP_BOOTSTRAP_SOURCE}")
+  endif()
+  if(NOT EXISTS "${XLLM_MUSA_DEEP_EP_IBGDA_SOURCE}")
+    message(FATAL_ERROR
+            "DeepEP IBGDA transport plugin not found: ${XLLM_MUSA_DEEP_EP_IBGDA_SOURCE}")
+  endif()
+  if(NOT EXISTS "${XLLM_MUSA_DEEP_EP_IBRC_SOURCE}")
+    message(FATAL_ERROR
+            "DeepEP IBRC transport plugin not found: ${XLLM_MUSA_DEEP_EP_IBRC_SOURCE}")
+  endif()
+  add_custom_command(
+    OUTPUT "${XLLM_MUSA_DEEP_EP_PLUGIN}"
+           "${XLLM_MUSA_DEEP_EP_BOOTSTRAP_PLUGIN}"
+           "${XLLM_MUSA_DEEP_EP_IBGDA_PLUGIN}"
+           "${XLLM_MUSA_DEEP_EP_IBRC_PLUGIN}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+            "${XLLM_MUSA_DEEP_EP_PLUGIN_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${XLLM_MUSA_DEEP_EP_LIBRARY}"
+            "${XLLM_MUSA_DEEP_EP_PLUGIN}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${XLLM_MUSA_DEEP_EP_BOOTSTRAP_SOURCE}"
+            "${XLLM_MUSA_DEEP_EP_BOOTSTRAP_PLUGIN}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${XLLM_MUSA_DEEP_EP_IBGDA_SOURCE}"
+            "${XLLM_MUSA_DEEP_EP_IBGDA_PLUGIN}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${XLLM_MUSA_DEEP_EP_IBRC_SOURCE}"
+            "${XLLM_MUSA_DEEP_EP_IBRC_PLUGIN}"
+    DEPENDS "${XLLM_MUSA_DEEP_EP_LIBRARY}"
+            "${XLLM_MUSA_DEEP_EP_BOOTSTRAP_SOURCE}"
+            "${XLLM_MUSA_DEEP_EP_IBGDA_SOURCE}"
+            "${XLLM_MUSA_DEEP_EP_IBRC_SOURCE}"
+    COMMENT "Staging the MUSA DeepEP runtime plugin")
+  add_custom_target(xllm_musa_deep_ep_plugin
+                    DEPENDS "${XLLM_MUSA_DEEP_EP_PLUGIN}"
+                            "${XLLM_MUSA_DEEP_EP_BOOTSTRAP_PLUGIN}"
+                            "${XLLM_MUSA_DEEP_EP_IBGDA_PLUGIN}"
+                            "${XLLM_MUSA_DEEP_EP_IBRC_PLUGIN}")
+  message(STATUS
+          "MUSA DeepEP native plugin: ${XLLM_MUSA_DEEP_EP_LIBRARY}")
 endif()
 
 # add subdirectories

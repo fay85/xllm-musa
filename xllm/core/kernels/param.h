@@ -231,6 +231,16 @@ struct DeepseekV4IndexerTopkParams {
   int64_t query_absolute_start = 0;
   int64_t compress_ratio = 4;
   std::optional<torch::Tensor> output = std::nullopt;
+  // Optional Mate MODEL1 outputs. When all fields are defined, the fused
+  // score/radix path writes physical indices directly; unsupported TopK
+  // variants use the existing prepare kernel as a correctness fallback.
+  torch::Tensor mate_compressed_block_table;
+  torch::Tensor mate_swa_block_table;
+  int64_t mate_kv_len = 0;
+  int64_t mate_window_size = 0;
+  int64_t mate_block_size = 0;
+  std::optional<torch::Tensor> mate_physical_indices = std::nullopt;
+  std::optional<torch::Tensor> mate_extra_physical_indices = std::nullopt;
 };
 
 struct DeepseekV4LogicalToPhysicalTopkParams {
@@ -267,6 +277,29 @@ struct DeepseekV4CompressPoolParams {
   int64_t compress_ratio = 0;
   int64_t head_dim = 0;
   int64_t compressor_coeff = 0;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4CompressDecodeParams {
+  // Persistent per-sequence compressor state. C4 uses [8, 2 * head_dim]
+  // and C128 uses [128, head_dim]. Both tensors are updated in-place.
+  torch::Tensor kv_state;
+  torch::Tensor score_state;
+  // Projection output for the current decode token, [1, coeff * head_dim].
+  // score_step does not include APE; the fused kernel adds the matching row.
+  torch::Tensor kv_step;
+  torch::Tensor score_step;
+  torch::Tensor ape;
+  int64_t compress_ratio = 0;
+  int64_t head_dim = 0;
+  int64_t compressor_coeff = 0;
+  int64_t absolute_position = 0;
+  // When false, fuse only the exact state update. The caller can retain the
+  // Torch boundary softmax/reduction when bitwise-stable model output is more
+  // important than removing the boundary launches.
+  bool compute_boundary_output = true;
+  // Only compression boundaries produce [1, head_dim]. Other positions still
+  // update the ring state and return an undefined tensor.
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
@@ -579,6 +612,11 @@ struct DeepseekV4MateSparseAttentionParams {
   torch::Tensor extra_packed_cache;
   torch::Tensor extra_physical_indices;
   int64_t extra_topk_length = 0;
+  // Optional per-query lengths for compact speculative verification.  When
+  // present, each row may see a different visible KV prefix; the Mate
+  // MODEL1 device ABI consumes these vectors directly and avoids a host loop.
+  std::optional<torch::Tensor> topk_lengths = std::nullopt;
+  std::optional<torch::Tensor> extra_topk_lengths = std::nullopt;
   torch::Tensor attn_sink;
   double softmax_scale = 1.0;
   std::optional<torch::Tensor> output = std::nullopt;
@@ -605,6 +643,25 @@ struct DeepseekV4MateC4SparsePrefillParams {
   torch::Tensor compressed_kv;
   torch::Tensor compressed_indices;
   torch::Tensor attn_sink;
+  double softmax_scale = 1.0;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+// Replicated-attention prefill uses local query rows with global KV rows.
+// Mate's generic MODEL1 sparse-prefill AOT supports this layout as long as
+// every query row receives explicit absolute sparse indices.
+struct DeepseekV4MateLocalSparsePrefillParams {
+  // Local query rows: [local_seq_len, 64, 512], BF16.
+  torch::Tensor q;
+  // Global current-token KV rows: [global_seq_len, 512], BF16.
+  torch::Tensor kv;
+  // Optional global compressed rows for C4/C128.
+  torch::Tensor compressed_kv;
+  // Optional local-query C4 logical TopK: [local_seq_len, 512], int32.
+  torch::Tensor compressed_indices;
+  torch::Tensor attn_sink;
+  int64_t q_abs_start = 0;
+  int64_t compress_ratio = 1;
   double softmax_scale = 1.0;
   std::optional<torch::Tensor> output = std::nullopt;
 };
@@ -656,6 +713,15 @@ struct DeepseekV4HcHeadParams {
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
+struct DeepseekV4WoAM1Params {
+  // Exact TP8 decode input and weight views. Shape: [1, 1, 4096] and
+  // [1, 1024, 4096], BF16 and contiguous. Unsupported inputs return an
+  // undefined tensor so the caller can use torch::mm.
+  torch::Tensor input;
+  torch::Tensor weight;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
 struct DeepseekV4GateGemvParams {
   // Decode activations. Shape: [num_tokens, hidden_size], normally BF16.
   torch::Tensor input;
@@ -663,6 +729,21 @@ struct DeepseekV4GateGemvParams {
   torch::Tensor weight;
   // FP32 router logits. Shape: [num_tokens, num_experts].
   std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4GateBf16Fp32Params {
+  // Prefill activations. Shape: [num_tokens, hidden_size], BF16 and
+  // contiguous. The MUSA implementation dispatches Mate gemm_ops::bmm_fp16
+  // with an FP32 destination so the router keeps its checkpoint semantics
+  // without materializing FP32 copies of both operands.
+  torch::Tensor input;
+  // Original checkpoint Gate weight. Shape: [num_experts, hidden_size], BF16.
+  torch::Tensor weight;
+  // FP32 router logits. Shape: [num_tokens, num_experts].
+  std::optional<torch::Tensor> output = std::nullopt;
+  // Offline TVM-FFI bundle under FLASHINFER_OPS_PATH. Unsupported or missing
+  // artifacts return an undefined tensor and preserve the Torch fallback.
+  std::string uri = "gemm_ops";
 };
 
 struct DeepseekV4SharedExpertGateParams {
@@ -2169,6 +2250,10 @@ struct HcPreSinkhornParams {
 struct HcPreParams {
   torch::Tensor x;
   torch::Tensor hc_fn;
+  // Optional FP32 projection used by the MUSA/Mate prefill AOT path when the
+  // regular prefill projection is kept in BF16 for the Torch fallback.
+  // Decode and non-MUSA callers leave this undefined.
+  torch::Tensor hc_fn_fp32;
   torch::Tensor hc_scale;
   torch::Tensor hc_base;
   // Optional RMSNorm weight for the MUSA T=1 fused decode path. When the

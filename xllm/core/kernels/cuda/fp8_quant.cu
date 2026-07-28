@@ -15,7 +15,7 @@
 
 // clang-format off
 #include "fp8_quant_utils.cuh"
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <ATen/cuda/Exceptions.h>
 #include <torch/extension.h>
 // clang-format on
@@ -130,7 +130,7 @@ void static_scaled_fp8_quant(torch::Tensor& out,          // [..., d]
   const int64_t in_row_stride = input.stride(-2);
   const int64_t out_row_stride = out.stride(-2);
 
-  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   XLLM_DISPATCH_FLOATING_TYPES(

@@ -13,7 +13,9 @@ limitations under the License.
 #include <ATen/cuda/CUDAGraph.h>
 #include <glog/logging.h>
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "attention_runner.h"
@@ -24,7 +26,7 @@ namespace xllm::runtime::cuda {
 class PiecewiseGraphs {
  public:
   // Instruction type for replay sequence
-  enum class InstructionType { kGraph, kRunner };
+  enum class InstructionType { kGraph, kAttentionRunner, kEagerRunner };
 
   PiecewiseGraphs() = default;
   ~PiecewiseGraphs() = default;
@@ -35,19 +37,25 @@ class PiecewiseGraphs {
   void add_graph(std::unique_ptr<at::cuda::CUDAGraph>&& graph);
   // Add attention runner and record instruction
   void add_attention_runner(::xllm::kernel::cuda::AttentionRunner&& runner);
+  // Add an eager operation between graph segments. The closure owns stable
+  // tensor references captured during the model warmup/capture pass.
+  void add_eager_runner(std::function<void()>&& runner);
   // Replay all graphs and runners according to recorded instruction sequence
-  void replay(const ::xllm::kernel::cuda::AttentionReplayParams& runner_params);
+  void replay(const std::optional<
+              ::xllm::kernel::cuda::AttentionReplayParams>& runner_params);
   // Get number of graphs
   size_t size() const { return graphs_.size(); }
   // Check if empty
   bool empty() const { return graphs_.empty(); }
   // Get runner count
   size_t num_runners() const;
+  size_t num_eager_runners() const { return eager_runners_.size(); }
 
  private:
   std::vector<std::unique_ptr<at::cuda::CUDAGraph>> graphs_;
   std::vector<std::unique_ptr<::xllm::kernel::cuda::AttentionRunner>>
       attention_runners_;
+  std::vector<std::function<void()>> eager_runners_;
   // Recorded instruction sequence for replay
   std::vector<InstructionType> instructions_;
 };

@@ -294,6 +294,10 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   std::string max_encoder_cache_size_str =
       std::to_string(options.max_encoder_cache_size());
   const char* max_encoder_cache_size_ptr = max_encoder_cache_size_str.c_str();
+  std::string enable_schedule_overlap_str =
+      std::to_string(options.enable_schedule_overlap());
+  const char* enable_schedule_overlap_ptr =
+      enable_schedule_overlap_str.c_str();
   const char* worker_type_ptr = worker_type.to_string();
   std::string spawn_worker_root = options.spawn_worker_path();
   if (spawn_worker_root.empty()) {
@@ -338,6 +342,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         dp_size_ptr,
                         ep_size_ptr,
                         cp_size_ptr,
+                        enable_schedule_overlap_ptr,
                         nullptr};
   pid_t pid;
   int status = posix_spawnp(

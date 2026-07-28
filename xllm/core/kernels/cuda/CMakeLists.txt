@@ -157,9 +157,18 @@ set(CUDA_SOURCE_FILES
 
 if(XLLM_TORCH_MUSA)
   list(APPEND CUDA_SOURCE_FILES
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_gate_bf16_fp32.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_masked_fp8_moe_gemm.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_masked_swiglu_quant.cu
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_fp8_moe_metadata.cu
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_mega_moe_pre_dispatch.cu
-    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_hc_head.cu)
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_hc_head.cu
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_wo_a_m1.cu
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_q_rmsnorm_rope.cu
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_rope_hadamard.cu
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_compress_c4_prepare.cu
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/replace_token.cu
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_sp_pad.cu)
 endif()
 
 

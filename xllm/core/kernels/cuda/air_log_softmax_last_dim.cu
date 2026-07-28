@@ -15,7 +15,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <cuda_runtime.h>
 #include <glog/logging.h>
 
@@ -186,7 +186,7 @@ torch::Tensor air_log_softmax_last_dim(const torch::Tensor& input,
     temps = temps.contiguous();
   }
 
-  c10::cuda::CUDAGuard device_guard(input.device());
+  XLLMDeviceGuard device_guard(input.device());
   auto in = input.contiguous();
   auto out = torch::empty(
       {batch64, k64},

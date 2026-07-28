@@ -8,7 +8,7 @@
  */
 
 #include <ATen/Dispatch.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
@@ -135,7 +135,7 @@ bool deepseek_v4_partial_rope(const torch::Tensor& input,
     return false;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(at::device_of(input));
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(input));
   output = torch::empty(input.sizes(), input.options());
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half,

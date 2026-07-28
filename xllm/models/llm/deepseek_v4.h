@@ -604,6 +604,9 @@ class DeepseekV4ModelImpl
     device_ = options.device();
     trace_rank_ = parallel_args.rank();
     trace_world_size_ = parallel_args.world_size();
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    sequence_parallel_group_ = parallel_args.sp_group_;
+#endif
 
     layers_.reserve(model_args.n_layers());
     norm_ = register_module("norm", layer::RMSNorm(context));
@@ -969,6 +972,25 @@ class DeepseekV4ModelImpl
     }
 
     std::optional<torch::Tensor> residual;
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    auto sequence_parallel_context =
+        layer::dsv4_musa_sp::build_context(
+            tokens,
+            modified_input_params.meta.batch_forward_type,
+            sequence_parallel_group_);
+    if (sequence_parallel_context.has_value()) {
+      h = layer::dsv4_musa_sp::local_shard(
+          h, sequence_parallel_context.value());
+      tokens = layer::dsv4_musa_sp::local_shard(
+          tokens, sequence_parallel_context.value());
+      LOG_FIRST_N(INFO, 8)
+          << "[DSV4_MUSA_SP] prefill sequence parallel active rank="
+          << sequence_parallel_context->rank << "/"
+          << sequence_parallel_context->world_size
+          << " global_tokens=" << sequence_parallel_context->total_tokens
+          << " local_tokens=" << sequence_parallel_context->local_tokens;
+    }
+#endif
     for (size_t i = 0; i < layers_.size(); i++) {
       if (trace_model) {
         LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
@@ -1035,6 +1057,12 @@ class DeepseekV4ModelImpl
         }
       }
 
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+      layers_[i]->set_sequence_parallel_context(
+          sequence_parallel_context.has_value()
+              ? &sequence_parallel_context.value()
+              : nullptr);
+#endif
       h = layers_[i](h,
                      residual,
                      positions,
@@ -1048,6 +1076,19 @@ class DeepseekV4ModelImpl
                   << " h=" << deepseek_v4_tensor_shape_string(h);
       }
     }
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    if (sequence_parallel_context.has_value()) {
+      h = layer::dsv4_musa_sp::gather_global(
+          h, sequence_parallel_context.value());
+      for (auto& layer : layers_) {
+        layer->set_sequence_parallel_context(nullptr);
+      }
+    }
+#endif
+    // MTP consumes every HC lane before hc_head reduces them to one hidden
+    // vector.  Keep the flattened pre-HC representation as the speculative
+    // auxiliary state, matching DeepSeek-V4's reference implementation.
+    torch::Tensor pre_hc_head = h.flatten(/*start_dim=*/1);
     h = hc_head(h);
     auto [hidden_states, residual_out] = norm_(h, std::nullopt);
     if (trace_model) {
@@ -1055,7 +1096,9 @@ class DeepseekV4ModelImpl
                 << trace_world_size_ << " stage=forward_exit hidden_states="
                 << deepseek_v4_tensor_shape_string(hidden_states);
     }
-    return ModelOutput(hidden_states, residual_out);
+    ModelOutput output(hidden_states, residual_out);
+    output.aux_hidden_states = pre_hc_head;
+    return output;
   }
 
  private:
@@ -1840,6 +1883,9 @@ class DeepseekV4ModelImpl
   torch::Device device_{torch::kCPU};
   int32_t trace_rank_ = 0;
   int32_t trace_world_size_ = 1;
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  ProcessGroup* sequence_parallel_group_ = nullptr;
+#endif
 
   // DSA cache group info: built once at model init from compress_ratios
   // caches_info_[layer_id] = vector of DSACacheInfo for each cache in that

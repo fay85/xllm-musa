@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <c10/cuda/CUDAGuard.h>
+#include "device_guard.h"
 #include <torch/cuda.h>
 
 #include <algorithm>
@@ -172,7 +172,7 @@ moe_fp4_preformat(const torch::Tensor& w13_packed,
   auto w13_scale_out = torch::empty_like(w13_scale);
   auto w2_scale_out = torch::empty_like(w2_scale);
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(w13));
+  const XLLMOptionalDeviceGuard device_guard(device_of(w13));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   const auto launch_weight = [&](auto kernel, const torch::Tensor& in,
