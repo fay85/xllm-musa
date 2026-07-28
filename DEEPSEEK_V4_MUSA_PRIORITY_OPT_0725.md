@@ -5212,3 +5212,123 @@ matmul smoke 通过。由于官方 3.4.0 安装覆盖了版本查询工具和头
 模型路径上出现 hang，因此不作为默认运行时**。若要重新评估，必须使用与 muDNN 3.4.0
 匹配的 MUSA 5.2.x 容器/torch_musa ABI，并重新通过短数学题、2.5K+1.5K `1..750`、
 long-decode hang/stale allocation 全套精度门；不能在当前 5.1.0 环境中仅替换 muDNN 库。
+
+## 16.93 2.5K+1.5K 当前最佳性能、参数和实验汇总（2026-07-28 16:00--16:08）
+
+### 结论先行
+
+在相同权重、8 卡、eager、输出 `1..750` 的严格口径下，目前仓内**最好且已经完整通过
+精度的稳态记录**仍是：
+
+```text
+TTFT = 1974.372 ms
+TPOT = 48.489 ms/token
+TGS  = 20.623 tok/s
+accuracy = PASS (750/750)
+证据 = logs/exact_c4_prepare_0728/strict_2500_1500_2.json
+```
+
+同一已验证配置的另一轮为 TTFT=2362.528 ms、TPOT=48.688 ms、TGS=20.539 tok/s；两轮
+平均 TTFT=2168.450 ms、TPOT=48.589 ms、TGS=20.581 tok/s。TPOT 已低于 50 ms，但
+TTFT 仍约为目标 500 ms 的 3.95 倍，TGS 仍低于目标 25 tok/s，因此不能宣称整体目标达成。
+
+### 严格测试参数
+
+历史最佳 JSON 使用的有效运行配置与当前复现实验保持一致，关键参数如下。没有启用 CUDA
+Graph；所有输出均经过客户端连续数字检查。
+
+```bash
+USE_MUSA=1
+MODEL_PATH=/data/nfs_shared/models/DeepSeek-V4-Flash-FP8
+MODEL_NAME=DeepSeek-V4-Flash-FP8
+MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+EP_SIZE=8 DP_SIZE=1 CP_SIZE=1
+ENABLE_PREFILL_SP=true
+ENABLE_SCHEDULE_OVERLAP=true
+ENABLE_GRAPH=0
+XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8=1
+XLLM_DSV4_MUSA_FUSED_INDEXER_COMPRESS_DECODE=1
+XLLM_DSV4_MUSA_FUSED_C4_WEIGHTED_SUM=1
+XLLM_DSV4_MUSA_MATE_HC_PRE=1
+MUSA_BACKEND_INIT_SO=$PWD/local/libmusa_backend_init.so
+FLASHINFER_OPS_PATH=/root/.cache/mate/0.2.4/mp31/cached_ops
+```
+
+严格客户端命令：
+
+```bash
+python tools/deepseek_v4_stream_benchmark.py \
+  --url http://127.0.0.1:8010/v1/chat/completions \
+  --model DeepSeek-V4-Flash-FP8 \
+  --model-path /data/nfs_shared/models/DeepSeek-V4-Flash-FP8 \
+  --input-tokens 2500 --output-tokens 1500 --count-to 750 \
+  --timeout 600 --ignore-eos \
+  --output logs/current_best_0728/strict_2500_1500.json
+```
+
+`run_xllm_musa.sh` 还会将 8 个 rank 映射到 MCCL、EP=8、SP=8，并加载
+`third_party/custom-all_reduce/build/libxllm_custom_ar.so`。当前实际 `/proc/<worker>/maps`
+确认 muDNN 已回滚并加载 `/usr/local/musa-5.1.0/lib/libmudnn.so.3.3.0.0`，没有把 3.4
+版本化文件当作运行时证据。
+
+### 当前工作树的最新完整 A/B
+
+本轮在当前工作树（size-gate 改动未提交）先运行 64+32、检查 `1..16` 的 warmup，再重复
+两次完整 2.5K+1.5K。两次都输出 1500 token 且 `1..750` 通过：
+
+| sample | TTFT (ms) | TPOT (ms/token) | TGS (tok/s) | 1..750 | 说明 |
+|---|---:|---:|---:|---|---|
+| `logs/current_best_0728/strict_2500_1500.json` | 7252.661 | 48.025 | 20.823 | PASS | 本服务首个 2.5K shape，包含大 prefill/AOT lazy warmup |
+| `logs/current_best_0728/strict_2500_1500_hot.json` | 2523.845 | 49.099 | 20.367 | PASS | 同一服务第二个 2.5K shape，热态 |
+
+因此当前 size-gate 工作树尚未优于仓内历史最佳 `strict_2500_1500_2`；首个 shape 的
+TPOT/TGS 较好但 TTFT 不可用于热态比较。该差异也说明 2.5K 请求必须先做 shape warmup，
+否则首次 Mate/FP8/MegaMoE 初始化会被计入 TTFT；这不是模型精度失败。
+
+### 已接入并实际启用的主要优化点
+
+1. **Prefill/并行**：8 卡 EP=8、SP=8，MCCL 通信，schedule overlap；prefill 走 Mate DSA
+   H8、persistent compressor/indexer metadata，避免每层回到完整 Torch composite。
+2. **DSA/attention**：Mate local prefill、C4/C128 compressed attention、fused indexer
+   top-k/radix/score/query、int8 query 和 paged decode；主/indexer QKV、compress projection
+   使用 M=1 packed GEMM，WO_A 使用 TP8 split-K。
+3. **C4 state**：MUSA C4 exact prepare 保持原 Torch softmax/reduction 算术，只消除 cat/copy
+   临时张量；weighted-sum MUSA kernel 作为显式 opt-in，独立 H128/H512 数值和 microbenchmark
+   通过，但对完整 1.5K 关键路径没有可观测提升。
+4. **HC/mHC**：T=1 decode 采用 Mate TF32 prenorm + xLLM fused HC finish；长 prefill 的
+   Mate split-K/big-fuse 由于固定 32-way split 在 SP=8、大 local-M 上产生明显 dispatch 代价，
+   当前工作树增加 `hc_tokens <= 128` 的 size gate，超过阈值回到 BF16/native correctness
+   fallback。该 gate 当前尚未提交，需完成 A/B 后再决定是否保留。
+5. **MoE/量化**：decode T=1 internal FP4 route/dequant、Gate GEMV、Mate FP8 MoE prefill
+   fused prepare/SwiGLU quant、MegaMoE native FP8 weights；custom allreduce 通过正式的
+   local `.so` 接入。DeepEP 等价数据面仍未接入。
+6. **muDNN**：3.4.0.PH1 BF16 matmul smoke 通过，但 DeepSeek 长 prefill 模型级 hang；已回滚
+   到 3.3.0，不能将 muDNN 3.4 计为优化收益。
+
+### HC 阶段隔离与失败记录
+
+为定位 warmup 后的 HC 行为，使用未提交的诊断开关分别关闭 Mate HC prefill/decode；所有
+短测均通过 `1..16`，但短序列只有 7 个 decode 间隔，TPOT 仅作方向性参考：
+
+| 配置 | 64+32 TTFT/TPOT/TGS | 2.5K+8 TTFT/TPOT/TGS | 结论 |
+|---|---:|---:|---|
+| HC=0 | 9936.281/179.519/5.570 | 2582.556/175.163/5.709 | correctness fallback，decode 慢 |
+| 仅 decode HC | 10321.902/38.418/26.029 | 2623.590/114.278/8.751 | decode AOT 有收益，prefill 仍是主路径 |
+| 仅 prefill HC | 4965.471/179.759/5.563 | 7157.562/174.382/5.735；热 2331.917/183.148/5.460 | prefill AOT 固定 split-K 代价大 |
+| prefill+decode HC | 4539.304/52.911/18.900 | 7122.319/107.000/9.346 | 两段均正确，但首个大 shape 代价高 |
+
+此前 muDNN 安装/回滚后出现的 HC 首 decode hang 在 GPU subsystem reset 后可恢复；直接把
+2.5K 请求作为复位后首请求仍会卡住，先跑 64-token warmup 后可完成。该现象属于 lazy
+初始化/设备状态约束，不能当作算子数值正确性的证明；完整严格测试必须记录 warmup 顺序。
+
+### 未解决问题与下一步
+
+- TTFT 最佳仍约 1.97 s，主要缺口在 2.5K prefill critical path、SP/EP 等待和 host metadata，
+  不是 C4 weighted-sum 的边界算术。
+- 热态 TPOT 48.489--49.099 ms 已接近 50 ms，但 TGS 20.37--20.62，距离 25 tok/s 还需把
+  decode critical path 降至约 40 ms；attention/通信仍是首要瓶颈。
+- Graph 仍未作为本轮严格结果使用；Graph metadata/replay 的 stale/hang/重复输出问题尚未
+  完整修复，不能用 Graph 结果替代 eager 基线。
+- 当前分支 HEAD 为 `8479002b docs: record mudnn 3.4.0 performance trial`，size gate 和
+  本节新增的测试 JSON 尚未形成独立代码 commit；下一步应先完成该 gate 的冷/热 A/B 和
+  2.5K+1.5K 双轮复验，再拆分提交。
