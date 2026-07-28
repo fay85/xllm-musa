@@ -14,6 +14,9 @@ limitations under the License.
 ==============================================================================*/
 
 #include <gtest/gtest.h>
+#if defined(XLLM_TORCH_MUSA)
+#include <Python.h>
+#endif
 #include <c10/musa/MUSAFunctions.h>
 #include <torch/torch.h>
 
@@ -29,12 +32,30 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
+#if defined(XLLM_TORCH_MUSA)
+namespace at {
+struct MUSAHooksInterface;
+namespace detail {
+const MUSAHooksInterface& getMUSAHooks();
+}  // namespace detail
+}  // namespace at
+#endif
+
 namespace xllm::kernel {
 
 #if defined(XLLM_TORCH_MUSA)
 namespace musa {
 #else
 namespace cuda {
+#endif
+
+#if defined(XLLM_TORCH_MUSA)
+bool replace_token(torch::Tensor& dst, const torch::Tensor& src);
+torch::Tensor deepseek_v4_sp_pad_local(const torch::Tensor& input,
+                                       int64_t padded_rows);
+bool deepseek_v4_compress_c4_weighted_sum(const torch::Tensor& pooled_kv,
+                                          const torch::Tensor& weights,
+                                          torch::Tensor& output);
 #endif
 
 void deepseek_v4_scatter_cache(torch::Tensor cache,
@@ -70,7 +91,16 @@ torch::Tensor deepseek_v4_indexer_topk(
     int64_t topk,
     int64_t query_absolute_start,
     int64_t compress_ratio,
-    const std::optional<torch::Tensor>& output = std::nullopt);
+    const std::optional<torch::Tensor>& output = std::nullopt,
+    const torch::Tensor& mate_compressed_block_table = torch::Tensor(),
+    const torch::Tensor& mate_swa_block_table = torch::Tensor(),
+    int64_t mate_kv_len = 0,
+    int64_t mate_window_size = 0,
+    int64_t mate_block_size = 0,
+    const std::optional<torch::Tensor>& mate_physical_indices =
+        std::nullopt,
+    const std::optional<torch::Tensor>& mate_extra_physical_indices =
+        std::nullopt);
 
 torch::Tensor deepseek_v4_logical_to_physical_topk(
     const torch::Tensor& logical_indices,
@@ -99,6 +129,19 @@ torch::Tensor deepseek_v4_compress_pool(
     int64_t compressor_coeff,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
+torch::Tensor deepseek_v4_compress_decode(
+    torch::Tensor kv_state,
+    torch::Tensor score_state,
+    const torch::Tensor& kv_step,
+    const torch::Tensor& score_step,
+    const torch::Tensor& ape,
+    int64_t compress_ratio,
+    int64_t head_dim,
+    int64_t compressor_coeff,
+    int64_t absolute_position,
+    bool compute_boundary_output = true,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
 torch::Tensor deepseek_v4_mate_sparse_attention_decode(
     const torch::Tensor& q,
     const torch::Tensor& packed_cache,
@@ -107,6 +150,18 @@ torch::Tensor deepseek_v4_mate_sparse_attention_decode(
     const torch::Tensor& extra_packed_cache,
     const torch::Tensor& extra_physical_indices,
     int64_t extra_topk_length,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
+torch::Tensor deepseek_v4_mate_sparse_attention_decode_batched(
+    const torch::Tensor& q,
+    const torch::Tensor& packed_cache,
+    const torch::Tensor& physical_indices,
+    const torch::Tensor& topk_lengths,
+    const torch::Tensor& extra_packed_cache,
+    const torch::Tensor& extra_physical_indices,
+    const torch::Tensor& extra_topk_lengths,
     const torch::Tensor& attn_sink,
     double softmax_scale,
     const std::optional<torch::Tensor>& output = std::nullopt);
@@ -127,6 +182,8 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                           double norm_eps,
                           double hc_eps,
                           const std::optional<torch::Tensor>& norm_weight =
+                              std::nullopt,
+                          const std::optional<torch::Tensor>& prefill_hc_fn =
                               std::nullopt);
 
 torch::Tensor deepseek_v4_gather_cache(
@@ -137,6 +194,11 @@ torch::Tensor deepseek_v4_gather_cache(
     const std::optional<torch::Tensor>& output = std::nullopt);
 
 torch::Tensor deepseek_v4_gate_gemv(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
+torch::Tensor deepseek_v4_wo_a_m1(
     const torch::Tensor& input,
     const torch::Tensor& weight,
     const std::optional<torch::Tensor>& output = std::nullopt);
@@ -173,6 +235,12 @@ torch::Tensor moe_combine_result(const torch::Tensor& gemm2,
                                  int64_t N,
                                  int32_t topk);
 
+torch::Tensor deepseek_v4_shared_expert_gate(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& gate_weight,
+    const torch::Tensor& shared_output,
+    torch::Tensor routed_output);
+
 torch::Tensor deepseek_v4_hc_post(
     const torch::Tensor& x,
     const torch::Tensor& residual,
@@ -201,9 +269,37 @@ namespace backend = cuda;
 namespace test {
 namespace {
 
+#if defined(XLLM_TORCH_MUSA)
+bool initialize_musa_python_backend() {
+  if (!Py_IsInitialized()) {
+    Py_Initialize();
+  }
+  const PyGILState_STATE gil = PyGILState_Ensure();
+  const int rc = PyRun_SimpleString(
+      "import torch\n"
+      "import torch_musa\n"
+      "torch.manual_seed(20260717)\n");
+  PyGILState_Release(gil);
+  return rc == 0;
+}
+#endif
+
 class DeepseekV4CacheOpsTest : public ::testing::Test {
  protected:
   void SetUp() override {
+#if defined(XLLM_TORCH_MUSA)
+    static const bool musa_python_initialized =
+        initialize_musa_python_backend();
+    ASSERT_TRUE(musa_python_initialized)
+        << "failed to initialize torch_musa for standalone gtest";
+    if (!c10::is_privateuse1_backend_registered()) {
+      c10::register_privateuse1_backend("musa");
+    }
+    // The standalone binary does not pass through xllm.cpp's backend
+    // constructor.  Force the torch_musa hook object to be materialized before
+    // querying device_count, matching the working paged-attention gtest.
+    (void)at::detail::getMUSAHooks();
+#endif
     if (c10::musa::device_count() <= 0) {
       GTEST_SKIP() << "MUSA not available, skipping test.";
     }
@@ -838,7 +934,10 @@ TEST_F(DeepseekV4CacheOpsTest,
   constexpr int64_t kRows = 777;
   constexpr int64_t kNumPhysicalBlocks = 12;
   constexpr int64_t kIndexDim = 128;
-  constexpr int64_t kHeads = 16;
+  // The current workspace_fp8 Mate cache provides the validated TP8 MODEL1
+  // artifact; keep this standalone test aligned with the runtime ABI rather
+  // than depending on the retired H16 donor module.
+  constexpr int64_t kHeads = 8;
   constexpr int64_t kTopk = 512;
   constexpr int64_t kCompressRatio = 4;
   const std::array<int32_t, 7> physical_pages = {7, 1, 9, 0, 6, 3, 10};
@@ -961,6 +1060,159 @@ TEST_F(DeepseekV4CacheOpsTest,
   setenv("XLLM_DSV4_MUSA_INDEXER_WARP_SCORE", "0", 1);
   setenv("XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX", "0", 1);
 }
+
+TEST_F(DeepseekV4CacheOpsTest,
+       IndexerTopkMatePhysicalOutputsMatchPrepareFallback) {
+  constexpr int64_t kBlockSize = 128;
+  constexpr int64_t kRows = 777;
+  constexpr int64_t kNumPhysicalBlocks = 12;
+  constexpr int64_t kIndexDim = 128;
+  constexpr int64_t kHeads = 16;
+  constexpr int64_t kTopk = 512;
+  constexpr int64_t kCompressRatio = 4;
+  constexpr int64_t kFullKvLen = 2500;
+  constexpr int64_t kWindowSize = 128;
+  const std::array<int32_t, 7> index_pages = {7, 1, 9, 0, 6, 3, 10};
+  const std::array<int32_t, 7> compressed_pages = {4, 10, 1, 8, 3, 6, 0};
+  auto i8_opts = torch::TensorOptions().device(device_).dtype(torch::kInt8);
+  auto f16_opts =
+      torch::TensorOptions().device(device_).dtype(torch::kFloat16);
+  auto f32_opts =
+      torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  auto i32_opts = torch::TensorOptions().device(device_).dtype(torch::kInt32);
+
+  torch::manual_seed(20260727);
+  auto cache = torch::zeros(
+      {kNumPhysicalBlocks, kBlockSize, 1, kIndexDim}, i8_opts);
+  auto scale_cache = torch::zeros(
+      {kNumPhysicalBlocks, kBlockSize, 1}, f16_opts);
+  auto values = (torch::randn({kRows, kIndexDim}, f32_opts) * 0.75)
+                    .to(torch::kBFloat16)
+                    .contiguous();
+  auto query = (torch::randn({1, kHeads, kIndexDim}, f32_opts) * 0.25)
+                   .to(torch::kBFloat16)
+                   .contiguous();
+  auto weights = torch::linspace(0.25, 1.75, kHeads, f32_opts)
+                     .view({1, kHeads})
+                     .contiguous();
+  std::vector<int32_t> host_slots;
+  host_slots.reserve(kRows);
+  for (int64_t row = 0; row < kRows; ++row) {
+    host_slots.emplace_back(
+        index_pages[static_cast<size_t>(row / kBlockSize)] * kBlockSize +
+        static_cast<int32_t>(row % kBlockSize));
+  }
+  auto slots = torch::tensor(host_slots, i32_opts);
+  auto index_block_table =
+      torch::tensor(std::vector<int32_t>(index_pages.begin(),
+                                         index_pages.end()),
+                    i32_opts)
+          .view({1, -1})
+          .contiguous();
+  auto compressed_block_table =
+      torch::tensor(std::vector<int32_t>(compressed_pages.begin(),
+                                         compressed_pages.end()),
+                    i32_opts)
+          .view({1, -1})
+          .contiguous();
+  auto swa_block_table =
+      torch::arange(/*start=*/31, /*end=*/11, /*step=*/-1, i32_opts)
+          .view({1, -1})
+          .contiguous();
+  backend::deepseek_v4_indexer_cache_quant_scatter(
+      cache, scale_cache, slots, values);
+
+  setenv("XLLM_DSV4_MUSA_INDEXER_SINGLE_KERNEL_TOPK", "0", 1);
+  setenv("XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK", "1", 1);
+  setenv("XLLM_DSV4_MUSA_INDEXER_WARP_SCORE", "1", 1);
+  setenv("XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX", "1", 1);
+  const auto run_and_compare = [&](int64_t index_len,
+                                   int64_t query_absolute_start) {
+    auto logical = torch::empty({1, kTopk}, i32_opts);
+    auto fused_main = torch::empty({1, kTopk}, i32_opts);
+    auto fused_extra = torch::empty({1, 128}, i32_opts);
+    backend::deepseek_v4_indexer_topk(query,
+                                      weights,
+                                      cache,
+                                      scale_cache,
+                                      index_block_table,
+                                      /*sequence_index=*/0,
+                                      index_len,
+                                      kTopk,
+                                      query_absolute_start,
+                                      kCompressRatio,
+                                      logical,
+                                      compressed_block_table,
+                                      swa_block_table,
+                                      kFullKvLen,
+                                      kWindowSize,
+                                      kBlockSize,
+                                      fused_main,
+                                      fused_extra);
+    auto [expected_main, expected_extra] =
+        backend::deepseek_v4_prepare_mate_dsa_indices(
+            logical,
+            compressed_block_table,
+            swa_block_table,
+            /*sequence_index=*/0,
+            kFullKvLen,
+            kWindowSize,
+            kBlockSize);
+    c10::musa::device_synchronize();
+    EXPECT_TRUE(torch::equal(fused_main.cpu(), expected_main.cpu()));
+    EXPECT_TRUE(torch::equal(fused_extra.cpu(), expected_extra.cpu()));
+  };
+
+  // More than 512 valid keys exercises fused score/radix/map. Selecting the
+  // complete causal set exercises the explicit prepare fallback.
+  run_and_compare(kRows, kRows * kCompressRatio - 1);
+  run_and_compare(/*index_len=*/384,
+                  /*query_absolute_start=*/384 * kCompressRatio - 1);
+
+  setenv("XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK", "0", 1);
+  setenv("XLLM_DSV4_MUSA_INDEXER_WARP_SCORE", "0", 1);
+  setenv("XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX", "0", 1);
+}
+
+#if defined(XLLM_TORCH_MUSA)
+TEST_F(DeepseekV4CacheOpsTest,
+       ScheduleOverlapTokenReplacementStaysOnDevice) {
+  auto dst = torch::tensor(
+      {-1, 42, -3, -2},
+      torch::TensorOptions().device(device_).dtype(torch::kInt32));
+  auto src = torch::tensor(
+      {11, 22, 33},
+      torch::TensorOptions().device(device_).dtype(torch::kInt64));
+
+  EXPECT_TRUE(::xllm::kernel::musa::replace_token(dst, src));
+  c10::musa::device_synchronize();
+
+  const auto expected = torch::tensor({11, 42, 33, 22}, torch::kInt32);
+  EXPECT_TRUE(torch::equal(dst.cpu(), expected));
+
+  auto unsupported_dst = dst.to(torch::kInt64);
+  EXPECT_FALSE(
+      ::xllm::kernel::musa::replace_token(unsupported_dst, src));
+}
+
+TEST_F(DeepseekV4CacheOpsTest, SequenceParallelPadStaysOnDevice) {
+  auto options =
+      torch::TensorOptions().device(device_).dtype(torch::kBFloat16);
+  auto input = torch::arange(12, options).view({3, 4}).contiguous();
+  auto padded =
+      ::xllm::kernel::musa::deepseek_v4_sp_pad_local(input, /*rows=*/5);
+  auto empty = torch::empty({0, 4}, options);
+  auto padded_empty =
+      ::xllm::kernel::musa::deepseek_v4_sp_pad_local(empty, /*rows=*/2);
+  c10::musa::device_synchronize();
+
+  EXPECT_EQ(padded.sizes(), torch::IntArrayRef({5, 4}));
+  EXPECT_TRUE(torch::equal(padded.slice(0, 0, 3).cpu(), input.cpu()));
+  EXPECT_EQ(padded.slice(0, 3).abs().sum().item<float>(), 0.0f);
+  EXPECT_EQ(padded_empty.sizes(), torch::IntArrayRef({2, 4}));
+  EXPECT_EQ(padded_empty.abs().sum().item<float>(), 0.0f);
+}
+#endif
 
 TEST_F(DeepseekV4CacheOpsTest, IndexerPagedScoreTopkPerformanceAB) {
   const char* enabled = std::getenv("XLLM_DSV4_RUN_INDEXER_BENCHMARK");
@@ -1311,6 +1563,210 @@ TEST_F(DeepseekV4CacheOpsTest, CompressPoolMatchesTorchC4AndC128) {
   }
 }
 
+TEST_F(DeepseekV4CacheOpsTest,
+       CompressDecodeMatchesTorchStateAndBoundaryOutput) {
+  auto options = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  torch::manual_seed(20260726);
+  for (const auto& config :
+       std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>>{
+           {4, 2, 128, 12}, {128, 1, 128, 128}}) {
+    const auto [ratio, coeff, head_dim, steps] = config;
+    const int64_t width = coeff * head_dim;
+    const int64_t state_rows = ratio * coeff;
+    auto kv_state = torch::zeros({state_rows, width}, options).contiguous();
+    auto score_state =
+        torch::full({state_rows, width},
+                    -std::numeric_limits<float>::infinity(),
+                    options)
+            .contiguous();
+    auto expected_kv_state = kv_state.clone();
+    auto expected_score_state = score_state.clone();
+    auto update_only_kv_state = kv_state.clone();
+    auto update_only_score_state = score_state.clone();
+    auto kv_steps = torch::randn({steps, width}, options).contiguous();
+    auto score_steps =
+        (torch::randn({steps, width}, options) * 0.25).contiguous();
+    auto ape = (torch::randn({ratio, width}, options) * 0.1).contiguous();
+
+    for (int64_t position = 0; position < steps; ++position) {
+      auto kv_step = kv_steps.slice(/*dim=*/0, position, position + 1);
+      auto score_step = score_steps.slice(/*dim=*/0, position, position + 1);
+      const int64_t ratio_position = position % ratio;
+      const bool boundary = (position + 1) % ratio == 0;
+      auto score_with_ape =
+          score_step + ape.index({ratio_position}).unsqueeze(0);
+      if (ratio == 4) {
+        expected_kv_state.index_put_(
+            {ratio + ratio_position}, kv_step.squeeze(0));
+        expected_score_state.index_put_(
+            {ratio + ratio_position}, score_with_ape.squeeze(0));
+      } else {
+        expected_kv_state.index_put_({ratio_position}, kv_step.squeeze(0));
+        expected_score_state.index_put_(
+            {ratio_position}, score_with_ape.squeeze(0));
+      }
+
+      torch::Tensor expected;
+      if (boundary) {
+        torch::Tensor pooled_kv;
+        torch::Tensor pooled_score;
+        if (ratio == 4) {
+          pooled_kv = torch::cat(
+              {expected_kv_state.slice(0, 0, ratio).slice(1, 0, head_dim),
+               expected_kv_state.slice(0, ratio).slice(1, head_dim)},
+              0);
+          pooled_score = torch::cat(
+              {expected_score_state.slice(0, 0, ratio)
+                   .slice(1, 0, head_dim),
+               expected_score_state.slice(0, ratio).slice(1, head_dim)},
+              0);
+        } else {
+          pooled_kv = expected_kv_state;
+          pooled_score = expected_score_state;
+        }
+        expected =
+            (pooled_kv * torch::softmax(pooled_score, 0)).sum(0).unsqueeze(0);
+        if (ratio == 4) {
+          expected_kv_state.slice(0, 0, ratio)
+              .copy_(expected_kv_state.slice(0, ratio));
+          expected_score_state.slice(0, 0, ratio)
+              .copy_(expected_score_state.slice(0, ratio));
+        }
+      }
+
+      auto actual = backend::deepseek_v4_compress_decode(kv_state,
+                                                          score_state,
+                                                          kv_step,
+                                                          score_step,
+                                                          ape,
+                                                          ratio,
+                                                          head_dim,
+                                                          coeff,
+                                                          position);
+      auto update_only = backend::deepseek_v4_compress_decode(
+          update_only_kv_state,
+          update_only_score_state,
+          kv_step,
+          score_step,
+          ape,
+          ratio,
+          head_dim,
+          coeff,
+          position,
+          /*compute_boundary_output=*/false);
+      EXPECT_FALSE(update_only.defined());
+      if (boundary && ratio == 4) {
+        update_only_kv_state.slice(0, 0, ratio)
+            .copy_(update_only_kv_state.slice(0, ratio));
+        update_only_score_state.slice(0, 0, ratio)
+            .copy_(update_only_score_state.slice(0, ratio));
+      }
+      if (boundary) {
+        ASSERT_TRUE(actual.defined());
+        const float output_diff =
+            (actual - expected).abs().max().cpu().item<float>();
+        EXPECT_TRUE(torch::allclose(actual.cpu(),
+                                    expected.cpu(),
+                                    /*rtol=*/3e-5,
+                                    /*atol=*/3e-5))
+            << "decode output mismatch ratio=" << ratio
+            << " position=" << position << " max_abs=" << output_diff;
+      } else {
+        EXPECT_FALSE(actual.defined());
+      }
+    }
+    c10::musa::device_synchronize();
+    const float kv_diff =
+        (kv_state - expected_kv_state).abs().max().cpu().item<float>();
+    const float score_diff =
+        (score_state - expected_score_state).abs().max().cpu().item<float>();
+    EXPECT_TRUE(torch::allclose(kv_state.cpu(),
+                                expected_kv_state.cpu(),
+                                /*rtol=*/0.0,
+                                /*atol=*/0.0))
+        << "decode KV state mismatch ratio=" << ratio
+        << " max_abs=" << kv_diff;
+    EXPECT_TRUE(torch::allclose(score_state.cpu(),
+                                expected_score_state.cpu(),
+                                /*rtol=*/0.0,
+                                /*atol=*/0.0))
+        << "decode score state mismatch ratio=" << ratio
+        << " max_abs=" << score_diff;
+    EXPECT_TRUE(torch::equal(update_only_kv_state.cpu(),
+                             expected_kv_state.cpu()))
+        << "update-only decode KV state mismatch ratio=" << ratio;
+    EXPECT_TRUE(torch::equal(update_only_score_state.cpu(),
+                             expected_score_state.cpu()))
+        << "update-only decode score state mismatch ratio=" << ratio;
+  }
+}
+
+#if defined(XLLM_TORCH_MUSA)
+TEST_F(DeepseekV4CacheOpsTest, CompressC4WeightedSumMatchesTorch) {
+  auto options = torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  torch::manual_seed(20260728);
+  for (const int64_t head_dim : {128, 512}) {
+    auto pooled_kv = torch::randn({8, head_dim}, options).contiguous();
+    auto pooled_score =
+        (torch::randn({8, head_dim}, options) * 0.25).contiguous();
+    auto weights = torch::softmax(pooled_score, /*dim=*/0).contiguous();
+    auto expected =
+        (pooled_kv * weights).sum(/*dim=*/0).unsqueeze(0).contiguous();
+    auto actual = torch::empty({1, head_dim}, options).contiguous();
+    ASSERT_TRUE(backend::deepseek_v4_compress_c4_weighted_sum(
+        pooled_kv, weights, actual));
+    c10::musa::device_synchronize();
+    const float max_abs =
+        (actual - expected).abs().max().cpu().item<float>();
+    EXPECT_TRUE(torch::allclose(actual.cpu(),
+                                expected.cpu(),
+                                /*rtol=*/1e-6,
+                                /*atol=*/1e-7))
+        << "weighted sum mismatch head_dim=" << head_dim
+        << " max_abs=" << max_abs;
+
+    constexpr int64_t kWarmup = 100;
+    constexpr int64_t kIters = 2000;
+    for (int64_t i = 0; i < kWarmup; ++i) {
+      ASSERT_TRUE(backend::deepseek_v4_compress_c4_weighted_sum(
+          pooled_kv, weights, actual));
+    }
+    c10::musa::device_synchronize();
+    auto started = std::chrono::steady_clock::now();
+    for (int64_t i = 0; i < kIters; ++i) {
+      ASSERT_TRUE(backend::deepseek_v4_compress_c4_weighted_sum(
+          pooled_kv, weights, actual));
+    }
+    c10::musa::device_synchronize();
+    const double fused_us =
+        std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - started)
+            .count() /
+        kIters;
+
+    torch::Tensor generic;
+    for (int64_t i = 0; i < kWarmup; ++i) {
+      generic = (pooled_kv * weights).sum(/*dim=*/0).unsqueeze(0);
+    }
+    c10::musa::device_synchronize();
+    started = std::chrono::steady_clock::now();
+    for (int64_t i = 0; i < kIters; ++i) {
+      generic = (pooled_kv * weights).sum(/*dim=*/0).unsqueeze(0);
+    }
+    c10::musa::device_synchronize();
+    const double generic_us =
+        std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - started)
+            .count() /
+        kIters;
+    std::cout << "C4 weighted sum head_dim=" << head_dim
+              << " max_abs=" << max_abs << " fused_us=" << fused_us
+              << " generic_us=" << generic_us
+              << " speedup=" << generic_us / fused_us << std::endl;
+  }
+}
+#endif
+
 TEST_F(DeepseekV4CacheOpsTest, CompressPoolMatchesTorchLongBFloat16) {
   constexpr int64_t kSeqLen = 3815;
   constexpr int64_t kHeadDim = 512;
@@ -1520,6 +1976,40 @@ TEST_F(DeepseekV4CacheOpsTest,
   EXPECT_TRUE(torch::equal(extra_physical.cpu(), expected_extra));
 }
 
+TEST_F(DeepseekV4CacheOpsTest,
+       PrepareMateDsaIndicesUsesPerQueryCausalSwaTail) {
+  constexpr int64_t kBlockSize = 4;
+  constexpr int64_t kExtraTopk = 128;
+  auto i32_opts = torch::TensorOptions().device(device_).dtype(torch::kInt32);
+  auto compressed_table =
+      torch::tensor({{0, 1, 2, 3}, {7, 2, 9, 4}}, i32_opts).contiguous();
+  auto swa_table =
+      torch::tensor({{0, 1, 2, 3}, {5, 8, 1, 6}}, i32_opts).contiguous();
+  auto logical =
+      torch::tensor({{0, 3, 4, 7}, {8, 15, -1, 16}}, i32_opts).contiguous();
+
+  auto [physical, extra_physical] =
+      backend::deepseek_v4_prepare_mate_dsa_indices(
+          logical,
+          compressed_table,
+          swa_table,
+          /*sequence_index=*/1,
+          /*kv_len=*/14,
+          /*window_size=*/6,
+          kBlockSize);
+  c10::musa::device_synchronize();
+
+  auto expected_main =
+      torch::tensor({{28, 31, 8, 11}, {36, 19, -1, -1}}, torch::kInt32);
+  auto expected_extra = torch::full({2, kExtraTopk}, -1, torch::kInt32);
+  expected_extra[0].slice(/*dim=*/0, 0, 6)
+      .copy_(torch::tensor({35, 4, 5, 6, 7, 24}, torch::kInt32));
+  expected_extra[1].slice(/*dim=*/0, 0, 6)
+      .copy_(torch::tensor({4, 5, 6, 7, 24, 25}, torch::kInt32));
+  EXPECT_TRUE(torch::equal(physical.cpu(), expected_main));
+  EXPECT_TRUE(torch::equal(extra_physical.cpu(), expected_extra));
+}
+
 TEST_F(DeepseekV4CacheOpsTest, PrepareMateDsaIndicesPerformanceAB) {
   const char* enabled =
       std::getenv("XLLM_DSV4_RUN_DSA_MAPPING_BENCHMARK");
@@ -1614,7 +2104,10 @@ TEST_F(DeepseekV4CacheOpsTest,
   constexpr int64_t kPayloadBytes = 576;
   constexpr int64_t kBytesPerToken = 584;
   constexpr int64_t kHeadDim = 512;
-  constexpr int64_t kHeads = 16;
+  // The workspace_fp8 Mate cache currently ships the MODEL1 decode artifact
+  // for H8 (the H16 artifact is absent). Keep this bridge test aligned with
+  // the available AOT shape so it verifies execution rather than fallback.
+  constexpr int64_t kHeads = 8;
   constexpr int64_t kMainBlocks = 10;
   constexpr int64_t kExtraBlocks = 6;
   const int64_t page_stride =
@@ -1700,6 +2193,7 @@ TEST_F(DeepseekV4CacheOpsTest,
   auto extra_dequant = dequantize(extra_storage);
 
   setenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA", "1", 1);
+  setenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8", "1", 1);
   for (const auto& lengths :
        std::vector<std::pair<int64_t, int64_t>>{{64, 32}, {257, 65}, {512, 128}}) {
     const int64_t main_len = lengths.first;
@@ -1816,7 +2310,72 @@ TEST_F(DeepseekV4CacheOpsTest,
                               /*atol=*/2e-3))
       << "Mate MODEL1 xLLM batch=2 bridge mismatch max_abs="
       << (actual_batch_cpu - expected_batch_cpu).abs().max().item<float>();
+
+  // Compact speculative verification has different visible KV lengths for
+  // adjacent rows. Exercise the new device-length ABI with the same physical
+  // index storage but row lengths {257, 512}/{65, 128}.
+  auto dynamic_topk_lengths = torch::tensor({257, 512}, i32_opts);
+  auto dynamic_extra_lengths = torch::tensor({65, 128}, i32_opts);
+  auto actual_dynamic_batch =
+      backend::deepseek_v4_mate_sparse_attention_decode_batched(
+          q_batch,
+          main_cache,
+          main_physical_batch,
+          dynamic_topk_lengths,
+          extra_cache,
+          extra_physical_batch,
+          dynamic_extra_lengths,
+          sink,
+          scale);
+  c10::musa::device_synchronize();
+  ASSERT_TRUE(actual_dynamic_batch.defined())
+      << "Mate MODEL1 dynamic-length batch bridge returned fallback.";
+  std::vector<torch::Tensor> expected_dynamic_rows;
+  for (int64_t batch = 0; batch < 2; ++batch) {
+    const int64_t main_len = batch == 0 ? 257 : 512;
+    const int64_t extra_len = batch == 0 ? 65 : 128;
+    auto selected = torch::cat(
+        {main_dequant.index_select(
+             0,
+             main_physical_batch.index({batch})
+                 .slice(/*dim=*/0, 0, main_len)
+                 .cpu()
+                 .to(torch::kLong)),
+         extra_dequant.index_select(
+             0,
+             extra_physical_batch.index({batch})
+                 .slice(/*dim=*/0, 0, extra_len)
+                 .cpu()
+                 .to(torch::kLong))},
+        /*dim=*/0)
+                        .to(device_);
+    auto q_row = q_batch.slice(/*dim=*/0, batch, batch + 1);
+    auto logits = torch::matmul(
+                      q_row.to(torch::kFloat32),
+                      selected.transpose(0, 1).to(torch::kFloat32)) *
+                  scale;
+    auto lse = torch::logsumexp(logits, /*dim=*/-1);
+    auto expected = torch::matmul(torch::softmax(logits, /*dim=*/-1),
+                                  selected.to(torch::kFloat32));
+    expected.mul_(
+        torch::sigmoid(lse - sink.view({1, kHeads})).unsqueeze(-1));
+    expected_dynamic_rows.push_back(expected.to(torch::kBFloat16));
+  }
+  auto expected_dynamic_batch = torch::cat(expected_dynamic_rows, /*dim=*/0);
+  auto actual_dynamic_batch_cpu = actual_dynamic_batch.to(torch::kFloat32).cpu();
+  auto expected_dynamic_batch_cpu =
+      expected_dynamic_batch.to(torch::kFloat32).cpu();
+  EXPECT_TRUE(torch::allclose(actual_dynamic_batch_cpu,
+                              expected_dynamic_batch_cpu,
+                              /*rtol=*/2.01 / 128,
+                              /*atol=*/2e-3))
+      << "Mate MODEL1 dynamic-length batch mismatch max_abs="
+      << (actual_dynamic_batch_cpu - expected_dynamic_batch_cpu)
+             .abs()
+             .max()
+             .item<float>();
   unsetenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA");
+  unsetenv("XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8");
 }
 
 TEST_F(DeepseekV4CacheOpsTest, GateGemvMatchesFp32MatmulAndTopk) {
@@ -1854,6 +2413,85 @@ TEST_F(DeepseekV4CacheOpsTest, GateGemvMatchesFp32MatmulAndTopk) {
   auto actual_ids = std::get<1>(actual_scores.topk(kTopk, -1));
   EXPECT_TRUE(torch::equal(expected_ids.cpu(), actual_ids.cpu()))
       << "Gate GEMV changed selected TopK expert ids.";
+}
+
+TEST_F(DeepseekV4CacheOpsTest, WoAM1MatchesTorchMm) {
+  constexpr int64_t kInput = 4096;
+  constexpr int64_t kOutput = 1024;
+  auto f32_opts =
+      torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  torch::manual_seed(20260726);
+  auto input = (torch::randn({1, 1, kInput}, f32_opts) * 0.25)
+                   .to(torch::kBFloat16)
+                   .contiguous();
+  auto weight = (torch::randn({1, kOutput, kInput}, f32_opts) * 0.04)
+                    .to(torch::kBFloat16)
+                    .contiguous();
+  auto expected = torch::mm(input.view({1, kInput}),
+                            weight.view({kOutput, kInput}).transpose(0, 1))
+                      .view({1, 1, kOutput});
+  auto actual = backend::deepseek_v4_wo_a_m1(input, weight);
+  c10::musa::device_synchronize();
+  ASSERT_TRUE(actual.defined());
+  auto diff = (actual.to(torch::kFloat32) - expected.to(torch::kFloat32))
+                  .abs()
+                  .cpu();
+  EXPECT_LE(diff.mean().item<float>(), 5e-3f);
+  EXPECT_LE(diff.max().item<float>(), 2.0f);
+
+  auto unsupported = backend::deepseek_v4_wo_a_m1(
+      input.expand({2, 1, kInput}), weight);
+  EXPECT_FALSE(unsupported.defined());
+}
+
+TEST_F(DeepseekV4CacheOpsTest, WoAM1PerformanceAB) {
+  const char* enabled = std::getenv("XLLM_DSV4_RUN_WO_A_BENCHMARK");
+  if (enabled == nullptr || std::string(enabled) != "1") {
+    GTEST_SKIP() << "Set XLLM_DSV4_RUN_WO_A_BENCHMARK=1 to run.";
+  }
+  constexpr int64_t kInput = 4096;
+  constexpr int64_t kOutput = 1024;
+  constexpr int64_t kWarmup = 20;
+  constexpr int64_t kIterations = 200;
+  auto f32_opts =
+      torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+  torch::manual_seed(20260726);
+  auto input = (torch::randn({1, 1, kInput}, f32_opts) * 0.25)
+                   .to(torch::kBFloat16)
+                   .contiguous();
+  auto weight = (torch::randn({1, kOutput, kInput}, f32_opts) * 0.04)
+                    .to(torch::kBFloat16)
+                    .contiguous();
+  auto run_torch = [&]() {
+    return torch::mm(input.view({1, kInput}),
+                     weight.view({kOutput, kInput}).transpose(0, 1));
+  };
+  auto run_fused = [&]() {
+    return backend::deepseek_v4_wo_a_m1(input, weight);
+  };
+  torch::Tensor sink;
+  for (int64_t i = 0; i < kWarmup; ++i) {
+    sink = run_torch();
+    sink = run_fused();
+  }
+  c10::musa::device_synchronize();
+  auto measure = [&](auto&& run) {
+    const auto start = std::chrono::steady_clock::now();
+    for (int64_t i = 0; i < kIterations; ++i) {
+      sink = run();
+    }
+    c10::musa::device_synchronize();
+    return std::chrono::duration<double, std::micro>(
+               std::chrono::steady_clock::now() - start)
+               .count() /
+           static_cast<double>(kIterations);
+  };
+  const double torch_us = measure(run_torch);
+  const double fused_us = measure(run_fused);
+  std::cout << "wo_a M=1 K=4096 N=1024 torch_mm_us=" << torch_us
+            << " fused_us=" << fused_us
+            << " speedup=" << torch_us / fused_us << std::endl;
+  EXPECT_LT(fused_us, torch_us);
 }
 
 TEST_F(DeepseekV4CacheOpsTest, Fp8BlockwiseLinearMateMatchesDequantReference) {
@@ -1925,13 +2563,15 @@ TEST_F(DeepseekV4CacheOpsTest, Fp8BlockwiseLinearPerformanceAB) {
       {4096, 2048},
       {4096, 4096},
   };
+  const std::vector<int64_t> token_counts = {1, 8, 313};
   auto f32_opts =
       torch::TensorOptions().device(device_).dtype(torch::kFloat32);
   torch::manual_seed(20260717);
   for (const auto& [n, k] : shapes) {
-    auto input = (torch::randn({1, k}, f32_opts) * 0.25)
-                     .to(torch::kBFloat16)
-                     .contiguous();
+    for (const int64_t m : token_counts) {
+      auto input = (torch::randn({m, k}, f32_opts) * 0.25)
+                       .to(torch::kBFloat16)
+                       .contiguous();
     auto weight = (torch::randn({n, k}, f32_opts) * 0.25)
                       .to(torch::kFloat8_e4m3fn)
                       .contiguous();
@@ -1975,9 +2615,10 @@ TEST_F(DeepseekV4CacheOpsTest, Fp8BlockwiseLinearPerformanceAB) {
         << "Mate FP8 output mismatch for N=" << n << " K=" << k
         << " max_abs="
         << (expected - actual).abs().max().cpu().item<float>();
-    std::cout << "FP8 Linear T=1 N=" << n << " K=" << k
-              << " bf16_us=" << bf16_us << " mate_us=" << mate_us
-              << " speedup=" << bf16_us / mate_us << std::endl;
+      std::cout << "FP8 Linear M=" << m << " N=" << n << " K=" << k
+                << " bf16_us=" << bf16_us << " mate_us=" << mate_us
+                << " speedup=" << bf16_us / mate_us << std::endl;
+    }
   }
 }
 
@@ -2238,6 +2879,42 @@ TEST_F(DeepseekV4CacheOpsTest, MoeCombineMatchesTorchReference) {
     EXPECT_TRUE(torch::allclose(actual, expected, /*rtol=*/1e-3, atol))
         << "MoE combine mismatch for dtype=" << dtype
         << " max_abs=" << (actual - expected).abs().max().item<float>();
+  }
+}
+
+TEST_F(DeepseekV4CacheOpsTest, SharedExpertGateMatchesTorchReference) {
+  constexpr int64_t kHidden = 4096;
+  auto f32_opts =
+      torch::TensorOptions().device(device_).dtype(torch::kFloat32);
+
+  for (const int64_t tokens : {int64_t{1}, int64_t{7}}) {
+    torch::manual_seed(20260723 + tokens);
+    auto hidden = (torch::randn({tokens, kHidden}, f32_opts) * 0.25)
+                      .to(torch::kBFloat16)
+                      .contiguous();
+    auto gate_weight = (torch::randn({1, kHidden}, f32_opts) * 0.02)
+                           .to(torch::kBFloat16)
+                           .contiguous();
+    auto shared = (torch::randn({tokens, kHidden}, f32_opts) * 0.25)
+                      .to(torch::kBFloat16)
+                      .contiguous();
+    auto routed = (torch::randn({tokens, kHidden}, f32_opts) * 0.25)
+                      .to(torch::kBFloat16)
+                      .contiguous();
+    auto reference =
+        routed + shared * torch::sigmoid(torch::matmul(
+                              hidden, gate_weight.transpose(0, 1)));
+    auto actual = backend::deepseek_v4_shared_expert_gate(
+        hidden, gate_weight, shared, routed.clone());
+    c10::musa::device_synchronize();
+
+    auto expected_f32 = reference.to(torch::kFloat32).cpu();
+    auto actual_f32 = actual.to(torch::kFloat32).cpu();
+    EXPECT_TRUE(torch::allclose(
+        actual_f32, expected_f32, /*rtol=*/3e-2, /*atol=*/3e-2))
+        << "Shared expert gate mismatch for tokens=" << tokens
+        << " max_abs="
+        << (actual_f32 - expected_f32).abs().max().item<float>();
   }
 }
 

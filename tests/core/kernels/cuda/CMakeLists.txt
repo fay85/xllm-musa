@@ -101,6 +101,23 @@ cc_test(
     glog::glog
 )
 
+if(XLLM_TORCH_MUSA)
+  # Standalone tests must import torch_musa before creating PrivateUse1
+  # tensors; linking the Python bridge mirrors the paged-attention gtest.
+  target_link_libraries(deepseek_v4_cache_ops_test PRIVATE
+    musa_python
+    torch_python
+  )
+  # torch_musa's Python bridge carries a transitive `-ltorch_python` entry,
+  # while the Torch package in this container exposes the library below
+  # `${TORCH_INSTALL_PREFIX}/lib` but does not add that directory to the
+  # standalone test link search path.  Keep the fix scoped to the MUSA test;
+  # CUDA/NPU builds retain their existing dependency graph.
+  target_link_directories(deepseek_v4_cache_ops_test PRIVATE
+    "${TORCH_INSTALL_PREFIX}/lib"
+  )
+endif()
+
 cc_test(
   NAME
     deepseek_v4_flashmla_cache_layout_test

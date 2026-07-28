@@ -73,12 +73,16 @@ def _parse_stream(
     prompt: str,
     output_tokens: int,
     timeout: float,
+    ignore_eos: bool,
+    skip_special_tokens: bool,
 ) -> dict[str, Any]:
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": output_tokens,
         "temperature": 0,
+        "ignore_eos": ignore_eos,
+        "skip_special_tokens": skip_special_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -95,6 +99,7 @@ def _parse_stream(
     usage: dict[str, Any] = {}
     finish_reason: str | None = None
     chunk_count = 0
+    stream_errors: list[Any] = []
 
     with urllib.request.urlopen(request, timeout=timeout) as response:
         for raw_line in response:
@@ -105,6 +110,8 @@ def _parse_stream(
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
+            if chunk.get("error") is not None:
+                stream_errors.append(chunk["error"])
             if chunk.get("usage"):
                 usage = chunk["usage"]
             choices = chunk.get("choices") or []
@@ -128,7 +135,16 @@ def _parse_stream(
 
     ended = time.perf_counter()
     if first_content_at is None:
-        raise RuntimeError("stream completed without a content token")
+        details = {
+            "errors": stream_errors,
+            "usage": usage,
+            "finish_reason": finish_reason,
+            "nonempty_content_chunks": chunk_count,
+        }
+        raise RuntimeError(
+            "stream completed without a content token: "
+            + json.dumps(details, ensure_ascii=False)
+        )
 
     completion_tokens = int(usage.get("completion_tokens") or 0)
     if completion_tokens > 0:
@@ -172,6 +188,12 @@ def _validate_counting(content: str, count_to: int) -> dict[str, Any]:
         (index for index, pair in enumerate(zip(numbers, expected)) if pair[0] != pair[1]),
         None,
     )
+    if mismatch_index is None and len(numbers) != len(expected):
+        mismatch_index = min(len(numbers), len(expected))
+    window_start = max(0, (mismatch_index or 0) - 4)
+    window_end = min(
+        max(len(numbers), len(expected)), (mismatch_index or 0) + 5
+    )
     return {
         "passed": numbers == expected,
         "expected_count": count_to,
@@ -179,6 +201,22 @@ def _validate_counting(content: str, count_to: int) -> dict[str, Any]:
         "first_numbers": numbers[:10],
         "last_numbers": numbers[-10:],
         "mismatch_index": mismatch_index,
+        "mismatch_expected": (
+            expected[mismatch_index]
+            if mismatch_index is not None and mismatch_index < len(expected)
+            else None
+        ),
+        "mismatch_actual": (
+            numbers[mismatch_index]
+            if mismatch_index is not None and mismatch_index < len(numbers)
+            else None
+        ),
+        "mismatch_expected_window": (
+            expected[window_start:window_end] if mismatch_index is not None else []
+        ),
+        "mismatch_actual_window": (
+            numbers[window_start:window_end] if mismatch_index is not None else []
+        ),
     }
 
 
@@ -191,6 +229,16 @@ def main() -> int:
     parser.add_argument("--output-tokens", type=int, default=1500)
     parser.add_argument("--count-to", type=int, default=750)
     parser.add_argument("--timeout", type=float, default=1800.0)
+    parser.add_argument(
+        "--ignore-eos",
+        action="store_true",
+        help="Match throughput benchmarks that always decode max_tokens.",
+    )
+    parser.add_argument(
+        "--include-special-tokens",
+        action="store_true",
+        help="Keep special tokens in streamed text for correctness diagnosis.",
+    )
     parser.add_argument("--output")
     args = parser.parse_args()
 
@@ -208,6 +256,8 @@ def main() -> int:
         prompt,
         args.output_tokens,
         args.timeout,
+        args.ignore_eos,
+        not args.include_special_tokens,
     )
     content = result.pop("content")
     report = {
@@ -216,6 +266,8 @@ def main() -> int:
         "prompt_tokens_built": prompt_tokens,
         "output_tokens_requested": args.output_tokens,
         "count_to": args.count_to,
+        "ignore_eos": args.ignore_eos,
+        "skip_special_tokens": not args.include_special_tokens,
         "metrics": result,
         "accuracy": _validate_counting(content, args.count_to),
         "content_prefix": content[:256],

@@ -85,7 +85,7 @@ def main() -> None:
             "/usr/local/lib/python3.10/dist-packages/tilelang/lib/libtvm.so"
         ),
     )
-    parser.add_argument("--heads", type=int, choices=(8, 16), default=16)
+    parser.add_argument("--heads", type=int, choices=(8, 16, 64), default=16)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--input-scale", type=float, default=0.1)
     parser.add_argument("--main-length", type=int, default=TOPK)
