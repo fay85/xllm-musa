@@ -5332,3 +5332,99 @@ TPOT/TGS 较好但 TTFT 不可用于热态比较。该差异也说明 2.5K 请�
 - 当前分支 HEAD 为 `8479002b docs: record mudnn 3.4.0 performance trial`，size gate 和
   本节新增的测试 JSON 尚未形成独立代码 commit；下一步应先完成该 gate 的冷/热 A/B 和
   2.5K+1.5K 双轮复验，再拆分提交。
+
+## 16.94 serving 聚合吞吐脚本与 SGLang 单请求对比（2026-07-28）
+
+### 测试口径与脚本改动
+
+复制 `/data/nfs_shared/jiaming.wang/bench/benchmark_serving_parallel.py` 及其请求模块为：
+
+```text
+tools/benchmark_serving_parallel_xllm.py
+tools/benchmark_serving_parallel_xllm_backend.py
+```
+
+原文件保持不变。复制版保留其核心聚合公式：
+
+```text
+request_throughput = completed_requests / benchmark_wall_time
+input_throughput   = successful_input_tokens / benchmark_wall_time
+output_throughput  = successful_output_tokens / benchmark_wall_time
+```
+
+为避免原脚本将 HTTP chunk 当作 SSE/token，复制版改为 `requests.iter_lines()` 逐条解析 SSE，
+并优先使用服务端 `usage.completion_tokens`；增加 `counting` 数据集以复用严格测试的 2.5K
+prompt 和 `1..750` 正确性检查。原脚本的 Poisson/QPS 路径已经被注释，实际
+`Parallel(n_jobs=request_rate)` 把 `--request-rate` 当并发数，因此复制版显式限制其为正整数
+concurrency并打印这一语义。
+
+正式命令为：
+
+```bash
+python3 tools/benchmark_serving_parallel_xllm.py \
+  --backend openai-chat --host 127.0.0.1 --port 8010 \
+  --endpoint /v1/chat/completions --model DeepSeek-V4-Flash-FP8 \
+  --tokenizer /data/nfs_shared/models/DeepSeek-V4-Flash-FP8 \
+  --dataset-name counting --input-len 2500 --output-len 1500 \
+  --count-to 750 --num-prompts 1 --request-rate 1 \
+  --trust-remote-code --disable-tqdm --save-result \
+  --result-dir logs/aggregate_serving_parallel_0728_clean
+```
+
+服务使用本节16.93的当前最佳8卡配置，先运行64+32及2.5K+128 warmup；正式请求不启用
+profiler，Graph关闭，concurrency=1。
+
+### xLLM 最终有效结果
+
+证据：
+`logs/aggregate_serving_parallel_0728_clean/openai-chat-1.0qps-1prompts-DeepSeek-V4-Flash-FP8-20260728-175524.json`
+
+| 指标 | xLLM |
+|---|---:|
+| Successful requests | 1 |
+| Input/output tokens | 2500 / 1500 |
+| Benchmark wall time | 75.961 s |
+| E2E latency | 75,458.882 ms |
+| TTFT | 2,080.029 ms |
+| TPOT | 48.952 ms/token |
+| decode TGS (`1000/TPOT`) | 20.428 tok/s |
+| 聚合 output throughput (`1500/wall time`) | 19.747 tok/s |
+| `1..750` | PASS，750/750 |
+
+注意：聚合output throughput包含TTFT和客户端压测窗口开销；decode TGS只描述首token后的
+稳态decode，两者不是同一指标。
+
+### 与 SGLang 文档结果对比
+
+参考
+`/data/nfs_shared/jiaming.wang/test/DeepSeek-V4-Flash-FP8_8卡SGLang快速测试与Kernel分析_20260724.md`
+的同机8卡、2.5K+1.5K、concurrency=1、单请求、无profiler记录。该记录也是单样本，且
+SGLang使用random-ids、TP8/EP8/CP8、DeepEP和decode Graph；xLLM使用counting prompt、
+EP8/SP8、原有通信面和eager，因此只能作为快速同规格对照，不能等同严格同二进制A/B。
+
+| 指标 | xLLM | SGLang文档 | xLLM相对结果 |
+|---|---:|---:|---:|
+| TTFT | 2080.03 ms | 388.12 ms | 慢1691.91 ms，约5.36x |
+| TPOT | 48.95 ms | 53.65 ms | 快4.70 ms，约8.76% |
+| E2E | 75.46 s | 80.81 s | 快5.35 s，约6.62% |
+| 聚合output throughput | 19.747 tok/s | 18.56 tok/s | 高1.187 tok/s，约6.40% |
+| decode TGS | 20.428 tok/s | `1000/53.65=18.639` tok/s | 高约9.60% |
+
+SGLang服务日志另报约21.2--21.3 tok/s稳态速度，该口径不是客户端`1000/TPOT`，不能直接
+替换表中的18.639。总体判断是：当前xLLM在该单样本的长decode与总E2E上已不慢于文档
+SGLang结果，但TTFT仍落后约1.69秒，是最明显差距；不能由这个结果推断并发吞吐优于
+SGLang，因为xLLM本轮只验证concurrency=1且没有DeepEP数据面。
+
+### 失败实验与原因
+
+1. 首轮复制脚本保留`temperature=0.9/top_k/top_p`，random prompt的3个请求只生成
+   369/9/161 token，聚合15.411 tok/s；不是完整1.5K口径，废弃。
+2. 改为counting后运行3个连续请求，服务返回1472/1500/1360 completion token，数字序列
+   分别在365、343、290附近跳号/重复，聚合19.573 tok/s但正确性失败，不能作为性能结论。
+3. 干净实例的首个复制脚本正式请求仍保留`top_k=20/top_p=0.95`，虽然生成1500 token且
+   聚合19.724 tok/s，但数字在331后回退到32，正确性失败。严格客户端控制组随即以相同
+   服务完成1500 token且`1..750`通过，说明服务未整体损坏。删除复制脚本的top-k/top-p，
+   最终正式请求才通过精度门。
+4. 长时间连续请求后一次严格控制组退化到TTFT=7.502s、TPOT=72.434ms但精度通过，重启
+   干净服务后恢复到约49ms TPOT；这证明当前服务仍有长请求状态/设备稳态敏感性，后续若做
+   10--30请求统计，必须先解决该复用问题，不能只报告均值。
