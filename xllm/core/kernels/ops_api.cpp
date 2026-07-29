@@ -44,6 +44,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <string>
 
@@ -2028,12 +2029,25 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
           ? params.x.numel() / (params.hc_mult * params.x.size(-1))
           : 0;
   const int64_t fused_hc_max_tokens = dsv4_musa_fused_hc_pre_max_tokens();
+  // EP8/SP8 maps the fixed 2.5K validation prompt to at most 313 local rows.
+  // The Mate AOT has passed the full 2.5K+1.5K ordered-count gate at that
+  // shape, so cover it by default without requiring another runtime variable.
+  // The existing max-token knob can still extend the gate for controlled A/B.
+  // This must be part of try_mate_prefill (rather than only the outer fused
+  // path): the Mate ABI consumes the persistent FP32 projection, whereas the
+  // native fallback projection in params.hc_fn is intentionally BF16.
+  constexpr int64_t kMatePrefillValidatedMaxTokens = 320;
+  const int64_t mate_prefill_max_tokens =
+      fused_hc_max_tokens <= 0
+          ? std::numeric_limits<int64_t>::max()
+          : std::max<int64_t>(kMatePrefillValidatedMaxTokens,
+                              fused_hc_max_tokens);
   const bool try_mate_prefill =
-      // The split-K/big-fuse AOT is efficient for small local prefill batches,
-      // but its fixed 32-way split has a large launch/dispatch penalty once
-      // SP=8 produces hundreds of local tokens.  Until a large-M tile is
-      // available, keep long prefill on the existing BF16/native fallback.
-      hc_tokens > 1 && hc_tokens <= 128 && params.hc_fn_fp32.defined() &&
+      // Keep unsupported/larger shapes on the BF16/native fallback.  The
+      // threshold above is the largest local batch covered by the current
+      // model-level correctness and performance gate.
+      hc_tokens > 1 && hc_tokens <= mate_prefill_max_tokens &&
+      params.hc_fn_fp32.defined() &&
       params.hc_sinkhorn_iters == 20 &&
       dsv4_musa_mate_hc_prefill_available();
   if (dsv4_musa_fused_hc_pre_decode_enabled() && hc_tokens > 0 &&
