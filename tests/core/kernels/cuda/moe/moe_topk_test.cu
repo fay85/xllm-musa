@@ -14,6 +14,9 @@ limitations under the License.
 ==============================================================================*/
 
 #include <gtest/gtest.h>
+#if defined(XLLM_TORCH_MUSA)
+#include <Python.h>
+#endif
 #include <torch/all.h>
 
 #include <algorithm>
@@ -23,6 +26,15 @@ limitations under the License.
 #include <vector>
 
 #include "moe_topk.cuh"
+
+#if defined(XLLM_TORCH_MUSA)
+namespace at {
+struct MUSAHooksInterface;
+namespace detail {
+const MUSAHooksInterface& getMUSAHooks();
+}  // namespace detail
+}  // namespace at
+#endif
 
 namespace xllm::kernel::cuda {
 
@@ -309,6 +321,26 @@ struct DevBuf {
 class ReduceTopKDeviceTest : public ::testing::Test {
  protected:
   void SetUp() override {
+#if defined(XLLM_TORCH_MUSA)
+    static const bool musa_python_initialized = []() {
+      if (!Py_IsInitialized()) {
+        Py_Initialize();
+      }
+      const PyGILState_STATE gil = PyGILState_Ensure();
+      const int rc = PyRun_SimpleString(
+          "import torch\n"
+          "import torch_musa\n"
+          "torch.manual_seed(20260729)\n");
+      PyGILState_Release(gil);
+      return rc == 0;
+    }();
+    ASSERT_TRUE(musa_python_initialized)
+        << "failed to initialize torch_musa for standalone gtest";
+    if (!c10::is_privateuse1_backend_registered()) {
+      c10::register_privateuse1_backend("musa");
+    }
+    (void)at::detail::getMUSAHooks();
+#endif
     int deviceCount = 0;
     cudaGetDeviceCount(&deviceCount);
     if (deviceCount == 0) {

@@ -21,6 +21,9 @@ limitations under the License.
 #include "device_guard.h"
 #include <torch/all.h>
 
+#include <cstdlib>
+#include <string>
+
 #include <cub/util_type.cuh>
 #if !defined(USE_DCU)
 #include <cuda/functional>
@@ -31,6 +34,20 @@ limitations under the License.
 namespace {
 
 using namespace xllm::kernel::cuda;
+
+inline bool dsv4_musa_sqrtsoftplus_fast_math_enabled() {
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_SQRTSOFTPLUS_FAST_MATH");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
 
 #if defined(USE_DCU)
 static constexpr unsigned long long kSigmoidFullMask = 0xffffffffffffffffULL;
@@ -81,6 +98,24 @@ __device__ __forceinline__ float stable_softplus_for_topk(float x) {
     return expf(x);
   }
   return log1pf(expf(x));
+}
+
+__device__ __forceinline__ float fast_softplus_for_topk(float x) {
+  if (x > 20.0f) {
+    return x;
+  }
+  if (x < -20.0f) {
+#if defined(__CUDA_ARCH__)
+    return __expf(x);
+#else
+    return expf(x);
+#endif
+  }
+#if defined(__CUDA_ARCH__)
+  return __logf(1.0f + __expf(x));
+#else
+  return logf(1.0f + expf(x));
+#endif
 }
 
 template <typename T, int TPB>
@@ -202,7 +237,9 @@ template <typename T,
           int VPT,
           int NUM_EXPERTS,
           int WARPS_PER_CTA,
-          int BYTES_PER_LDG>
+          int BYTES_PER_LDG,
+          bool SQRT_SOFTPLUS = false,
+          bool FAST_SQRTSOFTPLUS = false>
 __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__
     void topk_gating_sigmoid(const T* input,
                              const bool* finished,
@@ -307,7 +344,13 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__
   // Note(Byron): upcast logits to float32
   for (int ii = 0; ii < VPT; ++ii) {
     float val = convert_to_float<T>(row_chunk_temp[ii]);
-    val = 1.0f / (1.0f + expf(-val));
+    if (SQRT_SOFTPLUS) {
+      val = sqrtf(fmaxf(FAST_SQRTSOFTPLUS ? fast_softplus_for_topk(val)
+                                          : stable_softplus_for_topk(val),
+                        0.0f));
+    } else {
+      val = 1.0f / (1.0f + expf(-val));
+    }
     // Apply correction bias if provided
     if (correction_bias != nullptr) {
       /*
@@ -422,7 +465,11 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__
   }
 }
 
-template <typename T, int EXPERTS, int WARPS_PER_TB>
+template <typename T,
+          int EXPERTS,
+          int WARPS_PER_TB,
+          bool SQRT_SOFTPLUS = false,
+          bool FAST_SQRTSOFTPLUS = false>
 void topk_gating_sigmoid_launcher_helper(const T* input,
                                          const bool* finished,
                                          float* output,
@@ -444,7 +491,13 @@ void topk_gating_sigmoid_launcher_helper(const T* input,
   const int num_blocks = (num_warps + WARPS_PER_TB - 1) / WARPS_PER_TB;
 
   dim3 block_dim(WARP_SIZE, WARPS_PER_TB);
-  topk_gating_sigmoid<T, kVpt, EXPERTS, WARPS_PER_TB, kBytesPerLdg>
+  topk_gating_sigmoid<T,
+                      kVpt,
+                      EXPERTS,
+                      WARPS_PER_TB,
+                      kBytesPerLdg,
+                      SQRT_SOFTPLUS,
+                      FAST_SQRTSOFTPLUS>
       <<<num_blocks, block_dim, 0, stream>>>(input,
                                              finished,
                                              output,
@@ -457,21 +510,27 @@ void topk_gating_sigmoid_launcher_helper(const T* input,
                                              correction_bias);
 }
 
-#define LAUNCH_SIGMOID(TYPE, NUM_EXPERTS, WARPS_PER_TB)                 \
-  topk_gating_sigmoid_launcher_helper<TYPE, NUM_EXPERTS, WARPS_PER_TB>( \
-      gating_output,                                                    \
-      nullptr,                                                          \
-      topk_weights,                                                     \
-      topk_indices,                                                     \
-      num_tokens,                                                       \
-      topk,                                                             \
-      0,                                                                \
-      num_experts,                                                      \
-      renormalize,                                                      \
-      correction_bias,                                                  \
+#define LAUNCH_SIGMOID(TYPE, NUM_EXPERTS, WARPS_PER_TB)          \
+  topk_gating_sigmoid_launcher_helper<TYPE,                      \
+                                      NUM_EXPERTS,               \
+                                      WARPS_PER_TB,              \
+                                      SQRT_SOFTPLUS,             \
+                                      FAST_SQRTSOFTPLUS>(        \
+      gating_output,                                             \
+      nullptr,                                                   \
+      topk_weights,                                              \
+      topk_indices,                                              \
+      num_tokens,                                                \
+      topk,                                                      \
+      0,                                                         \
+      num_experts,                                               \
+      renormalize,                                               \
+      correction_bias,                                           \
       stream);
 
-template <typename T>
+template <typename T,
+          bool SQRT_SOFTPLUS = false,
+          bool FAST_SQRTSOFTPLUS = false>
 void topk_gating_sigmoid_kernel_launcher(const T* gating_output,
                                          float* topk_weights,
                                          int* topk_indices,
@@ -533,6 +592,32 @@ void topk_gating_sigmoid_kernel_launcher(const T* gating_output,
                                                       correction_bias);
     }
   }
+}
+
+template <typename T>
+void topk_gating_sqrtsoftplus_fast_launcher(
+    const T* gating_output,
+    float* topk_weights,
+    int* topk_indices,
+    const int num_tokens,
+    const int num_experts,
+    const int topk,
+    const bool renormalize,
+    const float* correction_bias,
+    cudaStream_t stream) {
+  topk_gating_sigmoid_kernel_launcher<T,
+                                      /*SQRT_SOFTPLUS=*/true,
+                                      /*FAST_SQRTSOFTPLUS=*/true>(
+      gating_output,
+      topk_weights,
+      topk_indices,
+      /*sigmoid_workspace=*/nullptr,
+      num_tokens,
+      num_experts,
+      topk,
+      renormalize,
+      correction_bias,
+      stream);
 }
 }  // namespace
 
@@ -672,13 +757,8 @@ void topk_sqrtsoftplus(
   if (num_tokens == 0) {
     return;
   }
-  const int64_t workspace_size =
-      static_cast<int64_t>(num_tokens) * static_cast<int64_t>(num_experts);
-
   const XLLMOptionalDeviceGuard device_guard(device_of(gating_output));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  auto score_workspace = torch::empty(
-      {workspace_size}, gating_output.options().dtype(at::ScalarType::Float));
 
   const float* bias_ptr = nullptr;
   if (correction_bias.has_value()) {
@@ -691,6 +771,63 @@ void topk_sqrtsoftplus(
         << "correction_bias must be float32, got " << bias_tensor.scalar_type();
     bias_ptr = bias_tensor.data_ptr<float>();
   }
+
+  const bool is_pow_2 =
+      (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
+  const bool use_fast_math = dsv4_musa_sqrtsoftplus_fast_math_enabled() &&
+                             is_pow_2 && num_experts <= 256;
+  if (use_fast_math) {
+    static bool warned = false;
+    if (!warned) {
+      LOG(WARNING) << "[DSV4_MUSA_TOPK] using opt-in fast-math "
+                      "sqrtsoftplus fused topk";
+      warned = true;
+    }
+    const at::ScalarType dtype = gating_output.scalar_type();
+    if (dtype == at::ScalarType::Float) {
+      topk_gating_sqrtsoftplus_fast_launcher<float>(
+          gating_output.data_ptr<float>(),
+          topk_weights.data_ptr<float>(),
+          topk_indices.data_ptr<int>(),
+          num_tokens,
+          num_experts,
+          topk,
+          renormalize,
+          bias_ptr,
+          stream);
+    } else if (dtype == at::ScalarType::Half) {
+      topk_gating_sqrtsoftplus_fast_launcher<__half>(
+          reinterpret_cast<const __half*>(gating_output.data_ptr<at::Half>()),
+          topk_weights.data_ptr<float>(),
+          topk_indices.data_ptr<int>(),
+          num_tokens,
+          num_experts,
+          topk,
+          renormalize,
+          bias_ptr,
+          stream);
+    } else if (dtype == at::ScalarType::BFloat16) {
+      topk_gating_sqrtsoftplus_fast_launcher<BFloat16Type>(
+          reinterpret_cast<const BFloat16Type*>(
+              gating_output.data_ptr<at::BFloat16>()),
+          topk_weights.data_ptr<float>(),
+          topk_indices.data_ptr<int>(),
+          num_tokens,
+          num_experts,
+          topk,
+          renormalize,
+          bias_ptr,
+          stream);
+    } else {
+      LOG(FATAL) << "Unsupported gating_output dtype: " << dtype;
+    }
+    return;
+  }
+
+  const int64_t workspace_size =
+      static_cast<int64_t>(num_tokens) * static_cast<int64_t>(num_experts);
+  torch::Tensor score_workspace = torch::empty(
+      {workspace_size}, gating_output.options().dtype(at::ScalarType::Float));
 
   static constexpr int kTpb = 256;
   const at::ScalarType dtype = gating_output.scalar_type();

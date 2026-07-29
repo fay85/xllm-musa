@@ -17,6 +17,7 @@ limitations under the License.
 #else
 #include "kernels/cuda/cuda_ops_api.h"
 #endif
+// Contains both sigmoid and DeepSeek sqrt-softplus TopK implementations.
 #include "moe_topk_sigmoid_kernels.cuh"
 #include "moe_topk_softmax_kernels.cuh"
 
