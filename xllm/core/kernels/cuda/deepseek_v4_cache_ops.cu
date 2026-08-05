@@ -38,6 +38,8 @@ namespace {
 
 constexpr int32_t kGatherCacheBlockSize = 256;
 constexpr int32_t kHcPreCombineBlockSize = 256;
+constexpr int32_t kHcPost2DBlockSize = 256;
+constexpr int32_t kHcPost2DHiddenTile = 512;
 constexpr int32_t kHcMetadataBlockSize = 32;
 constexpr int32_t kHcMaxMult = 16;
 constexpr int32_t kScatterCacheBlockSize = 256;
@@ -2030,6 +2032,65 @@ __global__ void XLLM_KERNEL_ATTR(kHcPreCombineBlockSize)
   output[stream * hidden_size + hidden] = static_cast<scalar_t>(value);
 }
 
+// SGLang's MUSA MHC post maps one CTA to one token/hidden tile and computes
+// all four hyper-connection outputs together.  The former mapping launched a
+// CTA for every output stream and reloaded x plus all four residual streams
+// four times.  Sharing those values here cuts the 313x4x16384 prefill grid by
+// 8x (80128 -> 10016 CTAs) and reduces the BF16 input traffic by about 4x.
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kHcPost2DBlockSize)
+    dsv4_hc_post_2d_h4_kernel(const scalar_t* __restrict__ x,
+                              const scalar_t* __restrict__ residual,
+                              const float* __restrict__ post,
+                              const float* __restrict__ comb,
+                              scalar_t* __restrict__ output,
+                              int64_t hidden_size) {
+  __shared__ float shared_post[4];
+  __shared__ float shared_comb[16];
+
+  const int64_t token = blockIdx.x;
+  if (threadIdx.x < 4) {
+    shared_post[threadIdx.x] = post[token * 4 + threadIdx.x];
+  }
+  if (threadIdx.x < 16) {
+    shared_comb[threadIdx.x] = comb[token * 16 + threadIdx.x];
+  }
+  __syncthreads();
+
+  const int64_t hidden_begin = blockIdx.y * kHcPost2DHiddenTile;
+  const int64_t token_residual_base = token * 4 * hidden_size;
+  const int64_t token_output_base = token * 4 * hidden_size;
+  for (int64_t hidden_offset = threadIdx.x;
+       hidden_offset < kHcPost2DHiddenTile;
+       hidden_offset += blockDim.x) {
+    const int64_t hidden = hidden_begin + hidden_offset;
+    if (hidden >= hidden_size) {
+      continue;
+    }
+
+    const float x_value = static_cast<float>(x[token * hidden_size + hidden]);
+    float residual_values[4];
+#pragma unroll
+    for (int64_t input_stream = 0; input_stream < 4; ++input_stream) {
+      residual_values[input_stream] = static_cast<float>(
+          residual[token_residual_base + input_stream * hidden_size + hidden]);
+    }
+
+#pragma unroll
+    for (int64_t output_stream = 0; output_stream < 4; ++output_stream) {
+      float value = 0.0f;
+#pragma unroll
+      for (int64_t input_stream = 0; input_stream < 4; ++input_stream) {
+        value += shared_comb[output_stream * 4 + input_stream] *
+                 residual_values[input_stream];
+      }
+      value += x_value * shared_post[output_stream];
+      output[token_output_base + output_stream * hidden_size + hidden] =
+          static_cast<scalar_t>(value);
+    }
+  }
+}
+
 __global__ void XLLM_KERNEL_ATTR(kHcMetadataBlockSize)
     dsv4_hc_pre_metadata_kernel(const float* __restrict__ mixes,
                                 const float* __restrict__ hc_scale,
@@ -2730,6 +2791,13 @@ void deepseek_v4_record_profile_event(uintptr_t event_handle) {
   C10_CUDA_CHECK(cudaEventRecord(event, current_dsv4_cache_stream()));
 }
 
+bool deepseek_v4_profile_stream_is_capturing() {
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  C10_CUDA_CHECK(cudaStreamIsCapturing(current_dsv4_cache_stream(),
+                                       &capture_status));
+  return capture_status != cudaStreamCaptureStatusNone;
+}
+
 torch::Tensor deepseek_v4_logical_to_physical_topk(
     const torch::Tensor& logical_indices,
     const torch::Tensor& block_table,
@@ -3138,15 +3206,32 @@ torch::Tensor deepseek_v4_hc_post(
                       kHcPreCombineBlockSize);
   const dim3 block(kHcPreCombineBlockSize);
   DISPATCH_FLOATING_TYPES(residual.scalar_type(), "dsv4_hc_post", [&] {
-    dsv4_hc_post_kernel<scalar_t>
-        <<<grid, block, 0, current_dsv4_cache_stream()>>>(
-            x.data_ptr<scalar_t>(),
-            residual.data_ptr<scalar_t>(),
-            post.data_ptr<float>(),
-            comb.data_ptr<float>(),
-            out.data_ptr<scalar_t>(),
-            hc_mult,
-            hidden_size);
+    if (hc_mult == 4 &&
+        env_enabled("XLLM_DSV4_MUSA_HC_POST_2D", false)) {
+      const dim3 grid_2d(
+          num_tokens,
+          (hidden_size + kHcPost2DHiddenTile - 1) / kHcPost2DHiddenTile);
+      dsv4_hc_post_2d_h4_kernel<scalar_t>
+          <<<grid_2d,
+             kHcPost2DBlockSize,
+             0,
+             current_dsv4_cache_stream()>>>(x.data_ptr<scalar_t>(),
+                                             residual.data_ptr<scalar_t>(),
+                                             post.data_ptr<float>(),
+                                             comb.data_ptr<float>(),
+                                             out.data_ptr<scalar_t>(),
+                                             hidden_size);
+    } else {
+      dsv4_hc_post_kernel<scalar_t>
+          <<<grid, block, 0, current_dsv4_cache_stream()>>>(
+              x.data_ptr<scalar_t>(),
+              residual.data_ptr<scalar_t>(),
+              post.data_ptr<float>(),
+              comb.data_ptr<float>(),
+              out.data_ptr<scalar_t>(),
+              hc_mult,
+              hidden_size);
+    }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;

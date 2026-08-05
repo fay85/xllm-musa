@@ -21,8 +21,10 @@ On the client side, run:
 import argparse
 import asyncio
 import json
+import logging
 import os
 import random
+import re
 import time
 import warnings
 from dataclasses import dataclass
@@ -41,6 +43,8 @@ from copy import deepcopy
 from joblib import Parallel, delayed
 import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+logger = logging.getLogger(__name__)
 
 @dataclass
 class BenchmarkMetrics:
@@ -391,15 +395,37 @@ def sample_counting_requests(
     max_output_len: int,
     count_to: int,
     tokenizer: PreTrainedTokenizerBase,
-) -> List[Tuple[str, int, int]]:
+    prefix_cache_rate: float = 0.0,
+    start_index: int = 0,
+) -> tuple[List[Tuple[str, int, int]], dict[str, object] | None]:
     """Build the deterministic prompt used by the strict xLLM test."""
-    from deepseek_v4_stream_benchmark import _build_prompt
+    from deepseek_v4_stream_benchmark import (
+        _build_prompt,
+        _build_prompt_variants,
+    )
 
-    requests = []
-    for _ in range(num_requests):
-        prompt, prompt_len = _build_prompt(tokenizer, input_len, count_to)
-        requests.append((prompt, prompt_len, max_output_len))
-    return requests
+    if prefix_cache_rate > 0.0:
+        variants, metadata = _build_prompt_variants(
+            tokenizer,
+            input_len,
+            count_to,
+            prefix_cache_rate,
+            num_requests,
+            start_index=start_index,
+        )
+        requests = [
+            (prompt, prompt_len, max_output_len)
+            for prompt, prompt_len in variants
+        ]
+        return requests, metadata
+
+    # Every counting request deliberately uses the same deterministic prompt.
+    # Long prompts are expensive to construct because _build_prompt repeatedly
+    # tokenizes while finding an exact chat-template length. Build it once and
+    # reuse the immutable string instead of doing identical work N times.
+    prompt, prompt_len = _build_prompt(tokenizer, input_len, count_to)
+    request = (prompt, prompt_len, max_output_len)
+    return [request] * num_requests, None
 
 
 def sample_gsm_requests(
@@ -664,6 +690,9 @@ def benchmark(
     use_beam_search: bool,
     request_rate: float,
     disable_tqdm: bool,
+    counting_expected: int | None = None,
+    max_retries: int = 0,
+    retry_delay: float = 1.0,
 ):
     if backend in ASYNC_REQUEST_FUNCS:
         request_func = ASYNC_REQUEST_FUNCS.get(backend)
@@ -704,14 +733,39 @@ def benchmark(
     # if not disable_tqdm:
     #     pbar.close()
 
+    def request_with_retries(example):
+        request_input = RequestFuncInput(model=model_id,
+                                         prompt=example[0],
+                                         api_url=api_url,
+                                         prompt_len=example[1],
+                                         output_len=example[2],
+                                         best_of=best_of,
+                                         use_beam_search=use_beam_search)
+        retry_started = time.perf_counter()
+        output = None
+        for attempt in range(max_retries + 1):
+            output = request_func(request_func_input=request_input, pbar=None)
+            if output.success:
+                break
+            if attempt < max_retries:
+                time.sleep(retry_delay)
+        assert output is not None
+        retry_wait = max(0.0,
+                         time.perf_counter() - retry_started - output.latency)
+        if output.success:
+            # Preserve per-token decode time while reporting admission wait as
+            # user-visible TTFT/latency for a concurrent client.
+            output.ttft += retry_wait
+            output.latency += retry_wait
+        output.retry_attempts = attempt
+        output.retry_wait_s = retry_wait
+        if pbar:
+            pbar.update(1)
+        return output
+
     parallel_generator = Parallel(n_jobs=request_rate, backend='threading', return_as='generator')(
-        delayed(request_func)(RequestFuncInput(model=model_id,
-                                               prompt=example[0],
-                                               api_url=api_url,
-                                               prompt_len=example[1],
-                                               output_len=example[2],
-                                               best_of=best_of,
-                                               use_beam_search=use_beam_search),pbar) for example in tqdm(input_requests, desc='processing invoke request.'))
+        delayed(request_with_retries)(example)
+        for example in tqdm(input_requests, desc='processing invoke request.'))
 
 
     outputs = []
@@ -726,6 +780,31 @@ def benchmark(
         dur_s=benchmark_duration,
         tokenizer=tokenizer,
     )
+    counting_accuracy = None
+    if counting_expected is not None:
+        expected_numbers = list(range(1, counting_expected + 1))
+        counting_results = []
+        for output in outputs:
+            numbers = [int(value) for value in re.findall(r"\d+", output.generated_text)]
+            counting_results.append({
+                "passed": bool(output.success) and numbers == expected_numbers,
+                "actual_count": len(numbers),
+                "mismatch_index": next(
+                    (index for index, pair in enumerate(zip(numbers, expected_numbers))
+                     if pair[0] != pair[1]),
+                    min(len(numbers), len(expected_numbers))
+                    if len(numbers) != len(expected_numbers) else None,
+                ),
+                "first_numbers": numbers[:10],
+                "last_numbers": numbers[-10:],
+            })
+        counting_accuracy = {
+            "passed": all(item["passed"] for item in counting_results),
+            "passed_requests": sum(item["passed"] for item in counting_results),
+            "total_requests": len(counting_results),
+            "expected_count": counting_expected,
+            "results": counting_results,
+        }
 
     print("{s:{c}^{n}}".format(s=' Serving Benchmark Result ', n=50, c='='))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
@@ -770,6 +849,13 @@ def benchmark(
     print("{:<40} {:<10.2f}".format("P90 TPOT (ms):", metrics.p90_tpot_ms))
     print("{:<40} {:<10.2f}".format("P99 TPOT (ms):", metrics.p99_tpot_ms))
     print("=" * 50)
+    if counting_accuracy is not None:
+        print(
+            "Counting accuracy: "
+            f"{counting_accuracy['passed_requests']}/"
+            f"{counting_accuracy['total_requests']} "
+            f"strict 1..{counting_expected}"
+        )
 
     result = {
         "duration": benchmark_duration,
@@ -812,10 +898,13 @@ def benchmark(
                 "ttft_ms": output.ttft * 1000,
                 "latency_ms": output.latency * 1000,
                 "error": output.error,
+                "retry_attempts": getattr(output, "retry_attempts", 0),
+                "retry_wait_ms": getattr(output, "retry_wait_s", 0.0) * 1000,
             }
             for output in outputs
         ],
         "generated_texts": [output.generated_text for output in outputs],
+        "counting_accuracy": counting_accuracy,
     }
     #for output in outputs:
     #    print(output.generated_text)
@@ -838,6 +927,7 @@ def main(args: argparse.Namespace):
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_id,
                               trust_remote_code=args.trust_remote_code)
+    counting_prompt_metadata: dict[str, object] | None = None
 
     if args.dataset is not None:
         warnings.warn(
@@ -870,12 +960,14 @@ def main(args: argparse.Namespace):
         )
 
     elif args.dataset_name == "counting":
-        input_requests = sample_counting_requests(
+        input_requests, counting_prompt_metadata = sample_counting_requests(
             input_len=args.input_len,
             num_requests=args.num_prompts,
             max_output_len=args.output_len,
             count_to=args.count_to,
             tokenizer=tokenizer,
+            prefix_cache_rate=args.prefix_cache_rate,
+            start_index=args.counting_start_index,
         )
 
     elif args.dataset_name == "GSM":
@@ -952,7 +1044,15 @@ def main(args: argparse.Namespace):
             use_beam_search=args.use_beam_search,
             request_rate=args.request_rate,
             disable_tqdm=args.disable_tqdm,
+            counting_expected=(
+                args.count_to if args.dataset_name == "counting" else None
+            ),
+            max_retries=args.max_retries,
+            retry_delay=args.retry_delay,
         )
+    if counting_prompt_metadata is not None:
+        benchmark_result["counting_prompt_metadata"] = counting_prompt_metadata
+        logger.info("Counting prompt metadata: %s", counting_prompt_metadata)
 
     # Save config and results to json
     if args.save_result:
@@ -1118,6 +1218,18 @@ if __name__ == "__main__":
         help="Consecutive integer count for the counting dataset.",
     )
     parser.add_argument(
+        "--prefix-cache-rate",
+        type=float,
+        default=0.0,
+        help="Build counting prompts with this measured common-prefix rate.",
+    )
+    parser.add_argument(
+        "--counting-start-index",
+        type=int,
+        default=0,
+        help="First deterministic suffix variant for counting prompts.",
+    )
+    parser.add_argument(
         "--prefix-len",
         type=int,
         default=200,
@@ -1132,6 +1244,18 @@ if __name__ == "__main__":
         "then all the requests are sent at time 0. "
         "Otherwise, we use Poisson process to synthesize "
         "the request arrival times.",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=0,
+        help="Retry empty/rejected requests while preserving admission wait in TTFT.",
+    )
+    parser.add_argument(
+        "--retry-delay",
+        type=float,
+        default=1.0,
+        help="Seconds between retry attempts.",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(

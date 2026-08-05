@@ -48,6 +48,12 @@ DEFINE_bool(enable_in_batch_prefix_cache,
             "Whether to cache admitted prefill full blocks into the prefix "
             "cache so that later requests in the same batch can share them.");
 
+DEFINE_double(dsv4_prefix_cache_rate,
+              0.0,
+              "DeepSeek V4 prompt fraction to snapshot for Composite prefix "
+              "cache. 0 disables DSV4 snapshot publication; valid range is "
+              "(0, 1).");
+
 DEFINE_uint32(xxh3_128bits_seed, 1024, "Default XXH3 128-bits hash seed.");
 
 DEFINE_bool(
@@ -70,6 +76,7 @@ void KVCacheConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(kv_cache_dtype);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_prefix_cache);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_in_batch_prefix_cache);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dsv4_prefix_cache_rate);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(xxh3_128bits_seed);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_xtensor);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(phy_page_granularity_size);
@@ -82,6 +89,7 @@ void KVCacheConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(kv_cache_dtype);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_prefix_cache);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_in_batch_prefix_cache);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dsv4_prefix_cache_rate);
   XLLM_CONFIG_ASSIGN_FROM_JSON(xxh3_128bits_seed);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_xtensor);
   XLLM_CONFIG_ASSIGN_FROM_JSON(phy_page_granularity_size);
@@ -102,6 +110,8 @@ void KVCacheConfig::append_config_json(
       config_json, default_config, enable_prefix_cache);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_in_batch_prefix_cache);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dsv4_prefix_cache_rate);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, xxh3_128bits_seed);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

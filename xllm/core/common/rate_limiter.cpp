@@ -26,25 +26,32 @@ namespace xllm {
 bool RateLimiter::is_limited() {
   int32_t num_requests =
       num_concurrent_requests_.load(std::memory_order_relaxed);
+  const int32_t max_concurrent_requests =
+      ::xllm::ServiceConfig::get_instance().max_concurrent_requests();
 
-  // Check if sleeping.
-  if (num_requests == kSleeping) {
-    return true;
+  // Admission must be one atomic check-and-increment operation.  A separate
+  // load followed by fetch_add lets several request threads observe the same
+  // free slot and all exceed max_concurrent_requests.
+  while (true) {
+    if (num_requests == kSleeping) {
+      return true;
+    }
+    if (max_concurrent_requests > 0 &&
+        num_requests >= max_concurrent_requests) {
+      COUNTER_INC(server_request_total_limit);
+      return true;
+    }
+
+    const int32_t admitted_requests = num_requests + 1;
+    if (num_concurrent_requests_.compare_exchange_weak(
+            num_requests,
+            admitted_requests,
+            std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      GAUGE_SET(num_concurrent_requests, admitted_requests);
+      return false;
+    }
   }
-
-  // Check rate limit.
-  if (::xllm::ServiceConfig::get_instance().max_concurrent_requests() > 0 &&
-      num_requests >=
-          ::xllm::ServiceConfig::get_instance().max_concurrent_requests()) {
-    COUNTER_INC(server_request_total_limit);
-    return true;
-  }
-
-  num_concurrent_requests_.fetch_add(1, std::memory_order_relaxed);
-  GAUGE_SET(num_concurrent_requests,
-            num_concurrent_requests_.load(std::memory_order_relaxed));
-
-  return false;
 }
 
 void RateLimiter::decrease_one_request() {

@@ -66,6 +66,10 @@ class BlockManager {
 
   virtual void deallocate(const Slice<Block>& blocks) = 0;
 
+  // Mark prefix-cache aliases as effectively used by a live sequence. The
+  // default is a no-op for managers without logical usage accounting.
+  virtual void mark_shared_blocks_used(const Slice<Block>& blocks) {}
+
   virtual std::vector<Block> allocate(size_t num_blocks) = 0;
 
   virtual std::vector<Block> allocate_shared(

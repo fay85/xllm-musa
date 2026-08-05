@@ -70,9 +70,11 @@ class ProcessGroupImpl : public ProcessGroup {
   }
 
 #if defined(XLLM_TORCH_MUSA)
-  std::optional<torch::Tensor> allreduce_custom(torch::Tensor& input) override {
+  std::optional<torch::Tensor> allreduce_custom(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& output = std::nullopt) override {
     if (custom_all_reduce_) {
-      return custom_all_reduce_->allreduce(input);
+      return custom_all_reduce_->allreduce(input, output);
     }
     return std::nullopt;
   }

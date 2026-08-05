@@ -17,11 +17,38 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <cstdlib>
+#include <string>
+
 #include "kernels/ops_api.h"
 #include "platform/device.h"
 
 namespace xllm {
 namespace layer {
+
+namespace {
+
+bool dsv4_musa_shared_expert_m1_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_SHARED_EXPERT_M1");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_shared_expert_m1_gate_up_only() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_SHARED_EXPERT_M1_GATE_UP_ONLY");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+}  // namespace
 
 DenseMLPImpl::DenseMLPImpl(int64_t hidden_size,
                            int64_t intermediate_size,
@@ -33,10 +60,12 @@ DenseMLPImpl::DenseMLPImpl(int64_t hidden_size,
                            ProcessGroup* process_group,
                            const torch::TensorOptions& options,
                            const std::string& module_prefix,
-                           double swiglu_limit)
+                           double swiglu_limit,
+                           int64_t max_decode_tokens)
     : is_gated_(is_gated),
       intermediate_size_(intermediate_size),
       process_group_(process_group),
+      enable_result_reduction_(enable_result_reduction),
       hidden_act_(hidden_act),
       swiglu_limit_(swiglu_limit) {
   // Check if using w8a8 smoothquant quantization
@@ -91,11 +120,70 @@ DenseMLPImpl::DenseMLPImpl(int64_t hidden_size,
                                                  process_group_,
                                                  options,
                                                  down_proj_extra_args));
+
+  // Whole-model graph capture invokes the first decode forward while the
+  // stream is already capturing. TorchMUSA's regular mm path allocates its
+  // result, so reserve the single-token pipeline before capture begins.
+  if (Device::type_str() != "npu") {
+    const int64_t world_size = process_group_->world_size();
+    max_decode_tokens = std::max<int64_t>(1, max_decode_tokens);
+    gate_up_output_cache_ =
+        torch::empty({max_decode_tokens, out_feature / world_size}, options);
+    act_output_cache_ =
+        torch::empty({max_decode_tokens, intermediate_size_ / world_size},
+                     options);
+    down_output_cache_ =
+        torch::empty({max_decode_tokens, hidden_size}, options);
+  }
 }
 
 torch::Tensor DenseMLPImpl::forward(const torch::Tensor& hidden_states) {
   // input shape: [num_tokens, hidden_size]
-  auto gate_up = gate_up_proj_->forward(hidden_states);
+  const bool single_token = hidden_states.numel() == hidden_states.size(-1);
+  const int64_t num_tokens = hidden_states.numel() / hidden_states.size(-1);
+  const bool cached_low_tokens =
+      gate_up_output_cache_.defined() &&
+      gate_up_output_cache_.size(0) >= num_tokens;
+  if (single_token && dsv4_musa_shared_expert_m1_enabled() &&
+      hidden_act_ == "silu" && gate_up_output_cache_.defined() &&
+      act_output_cache_.defined() && down_output_cache_.defined()) {
+    kernel::DeepseekV4SharedExpertM1Params params;
+    params.input = hidden_states.reshape({1, hidden_states.size(-1)});
+    params.gate_up_weight = gate_up_proj_->weight();
+    params.down_weight = down_proj_->weight();
+    params.swiglu_limit = swiglu_limit_;
+    params.intermediate = act_output_cache_.narrow(
+        /*dim=*/0, /*start=*/0, /*length=*/1);
+    const bool gate_up_only =
+        dsv4_musa_shared_expert_m1_gate_up_only();
+    if (!gate_up_only) {
+      params.output = down_output_cache_.narrow(
+          /*dim=*/0, /*start=*/0, /*length=*/1);
+    }
+    auto optimized = kernel::deepseek_v4_shared_expert_m1(params);
+    if (optimized.defined()) {
+      if (gate_up_only) {
+        LOG_FIRST_N(INFO, 1)
+            << "[DSV4_MUSA_SHARED_EXPERT_M1] fused gate/up SwiGLU GEMV "
+               "+ original down GEMM active";
+        return down_proj_->forward_local(
+                   optimized,
+                   down_output_cache_.narrow(
+                       /*dim=*/0, /*start=*/0, /*length=*/1))
+            .reshape_as(hidden_states);
+      }
+      LOG_FIRST_N(INFO, 1)
+          << "[DSV4_MUSA_SHARED_EXPERT_M1] fused gate/up SwiGLU GEMV + "
+             "down GEMV active";
+      return optimized.reshape_as(hidden_states);
+    }
+  }
+  auto gate_up = gate_up_proj_->forward(
+      hidden_states,
+      cached_low_tokens
+          ? std::optional<torch::Tensor>(gate_up_output_cache_.narrow(
+                /*dim=*/0, /*start=*/0, /*length=*/num_tokens))
+          : std::nullopt);
 
   if (is_smoothquant_) {
     // For w8a8 quantization, the active operation is fused with the down_proj
@@ -127,6 +215,13 @@ torch::Tensor DenseMLPImpl::forward(const torch::Tensor& hidden_states) {
     }
 
     act_->forward(gate_up, output);
+    if (cached_low_tokens && down_output_cache_.defined() &&
+        !enable_result_reduction_) {
+      return down_proj_->forward_local(
+          output,
+          down_output_cache_.narrow(
+              /*dim=*/0, /*start=*/0, /*length=*/num_tokens));
+    }
     return down_proj_->forward(output);
   }
 }

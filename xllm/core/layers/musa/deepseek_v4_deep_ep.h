@@ -30,14 +30,27 @@ class DeepseekV4DeepEpBuffer final {
   DeepseekV4DeepEpBuffer(const DeepseekV4DeepEpBuffer&) = delete;
   DeepseekV4DeepEpBuffer& operator=(const DeepseekV4DeepEpBuffer&) = delete;
 
-  torch::Tensor forward(const torch::Tensor& input,
-                        const torch::Tensor& topk_ids,
-                        const torch::Tensor& topk_weights,
-                        const torch::Tensor& w13,
-                        const torch::Tensor& w13_scale,
-                        const torch::Tensor& w2,
-                        const torch::Tensor& w2_scale,
-                        double swiglu_limit);
+  // The normal/bulk data plane is deliberately split around expert compute:
+  // DeepEP owns layout/dispatch/combine while xLLM keeps using its validated
+  // grouped-FP8 expert kernels.  Once dispatch() succeeds every rank must call
+  // combine(); rank-local fallback would desynchronize the collective epoch.
+  std::shared_ptr<void> capture_current_event();
+  bool dispatch(const torch::Tensor& input,
+                const torch::Tensor& input_scale,
+                const torch::Tensor& topk_ids,
+                const torch::Tensor& topk_weights,
+                const std::shared_ptr<void>& input_ready_event,
+                torch::Tensor* recv_input,
+                torch::Tensor* recv_input_scale,
+                torch::Tensor* recv_topk_ids,
+                torch::Tensor* recv_topk_weights,
+                int64_t* padded_assignment_rows);
+  // Append the async dispatch completion dependency to the current compute
+  // stream.  Keeping this separate lets the caller enqueue independent shared
+  // expert work after DeepEP has completed its host/layout control plane but
+  // before routed expert compute consumes the dispatched tensors.
+  void wait_dispatch();
+  torch::Tensor combine(const torch::Tensor& expert_output);
 
  private:
   class Impl;
@@ -50,7 +63,7 @@ class DeepseekV4DeepEpBuffer final {
       const torch::Device& device);
 };
 
-// Initialize one process-global low-latency data plane for the EP group.
+// Initialize one process-global normal/bulk data plane for the EP group.
 // Returning nullptr is a safe pre-dispatch fallback; after dispatch begins,
 // failures are fatal because rank-local fallback would desynchronize the
 // distributed communication epoch.

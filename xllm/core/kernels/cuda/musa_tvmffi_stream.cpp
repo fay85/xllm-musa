@@ -24,7 +24,9 @@ limitations under the License.
 #include <torch_musa/csrc/core/MUSAStream.h>
 
 #include <array>
+#include <cstdlib>
 #include <optional>
+#include <string>
 
 namespace xllm::kernel::cuda {
 namespace {
@@ -38,7 +40,15 @@ c10::musa::MUSAStream& get_or_create_tvmffi_musa_stream(
   std::optional<c10::musa::MUSAStream>& slot =
       slots[static_cast<size_t>(device_index)];
   if (!slot.has_value()) {
-    slot = c10::musa::getStreamFromPool(/*isHighPriority=*/false, device_index);
+    static const bool high_priority = []() {
+      const char* env = std::getenv("XLLM_MUSA_TVMFFI_HIGH_PRIORITY");
+      return env != nullptr && std::string(env) != "0" &&
+             std::string(env) != "false" && std::string(env) != "FALSE";
+    }();
+    slot = c10::musa::getStreamFromPool(high_priority, device_index);
+    LOG_FIRST_N(INFO, 8) << "[tvmffi.stream] pooled MUSA stream created dev="
+                         << device_index
+                         << " high_priority=" << high_priority;
   }
   return slot.value();
 }
@@ -54,6 +64,12 @@ at::musa::MUSAEvent& get_or_create_stream_event(
     slot.emplace(musaEventDisableTiming);
   }
   return slot.value();
+}
+
+at::musa::MUSAEvent& get_or_create_ffi_completion_event(
+    c10::DeviceIndex device_index) {
+  static thread_local std::array<std::optional<at::musa::MUSAEvent>, 8> slots;
+  return get_or_create_stream_event(device_index, slots);
 }
 
 void set_tvmffi_stream_handle(c10::DeviceIndex device_index, void* stream) {
@@ -125,16 +141,28 @@ void wait_musa_ffi_stream_for_current(const torch::Device& device) {
   event.block(get_or_create_tvmffi_musa_stream(device.index()));
 }
 
-void wait_current_musa_stream_for_ffi(const torch::Device& device) {
+void record_musa_ffi_completion_event(const torch::Device& device) {
   if (!is_torch_musa_device(device)) {
     return;
   }
-  static thread_local std::array<std::optional<at::musa::MUSAEvent>, 8>
-      events;
   c10::musa::MUSAGuard device_guard(device.index());
-  auto& event = get_or_create_stream_event(device.index(), events);
+  auto& event = get_or_create_ffi_completion_event(device.index());
   event.record(get_or_create_tvmffi_musa_stream(device.index()));
+}
+
+void wait_current_musa_stream_for_recorded_ffi_event(
+    const torch::Device& device) {
+  if (!is_torch_musa_device(device)) {
+    return;
+  }
+  c10::musa::MUSAGuard device_guard(device.index());
+  auto& event = get_or_create_ffi_completion_event(device.index());
   event.block(c10::musa::getCurrentMUSAStream(device.index()));
+}
+
+void wait_current_musa_stream_for_ffi(const torch::Device& device) {
+  record_musa_ffi_completion_event(device);
+  wait_current_musa_stream_for_recorded_ffi_event(device);
 }
 
 void sync_current_musa_stream(const torch::Device& device) {
@@ -184,6 +212,11 @@ void* get_musa_tvmffi_stream_handle(const torch::Device& /*device*/) {
 }
 
 void wait_musa_ffi_stream_for_current(const torch::Device& /*device*/) {}
+
+void record_musa_ffi_completion_event(const torch::Device& /*device*/) {}
+
+void wait_current_musa_stream_for_recorded_ffi_event(
+    const torch::Device& /*device*/) {}
 
 void wait_current_musa_stream_for_ffi(const torch::Device& /*device*/) {}
 

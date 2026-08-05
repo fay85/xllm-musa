@@ -42,7 +42,8 @@ class DenseMLPImpl : public torch::nn::Module {
                ProcessGroup* process_group,
                const torch::TensorOptions& options,
                const std::string& module_prefix = "",
-               double swiglu_limit = 0.0);
+               double swiglu_limit = 0.0,
+               int64_t max_decode_tokens = 1);
 
   torch::Tensor forward(const torch::Tensor& hidden_states);
 
@@ -62,6 +63,7 @@ class DenseMLPImpl : public torch::nn::Module {
   RowParallelLinear down_proj_{nullptr};
   Activation act_{nullptr};
   bool is_smoothquant_;
+  bool enable_result_reduction_;
   std::string hidden_act_;
   double swiglu_limit_ = 0.0;
 
@@ -69,7 +71,9 @@ class DenseMLPImpl : public torch::nn::Module {
   // and down_proj. Cached on the layer so we (a) skip a `torch::empty` per
   // forward and (b) keep the activation output's device pointer stable across
   // CUDA-graph captures. Grown on demand (never shrunk) and unused on NPU.
+  torch::Tensor gate_up_output_cache_;
   torch::Tensor act_output_cache_;
+  torch::Tensor down_output_cache_;
 };
 TORCH_MODULE(DenseMLP);
 

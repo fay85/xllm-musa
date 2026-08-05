@@ -10,6 +10,7 @@ file(GLOB MUSA_LOCAL_CPP "${CMAKE_CURRENT_LIST_DIR}/*.cpp")
 file(GLOB MUSA_CUDA_CPP "${CMAKE_CURRENT_LIST_DIR}/../cuda/*.cpp")
 set(MUSA_SOURCE_FILES
   ${MUSA_LOCAL_CPP}
+  ${CMAKE_CURRENT_LIST_DIR}/deepseek_v4_fp8_moe_gemv.cu
   ${CMAKE_CURRENT_LIST_DIR}/deepseek_v4_masked_swiglu_quant.cu
   ${CMAKE_CURRENT_LIST_DIR}/deepseek_v4_fp8_moe_metadata.cu
   ${CMAKE_CURRENT_LIST_DIR}/deepseek_v4_mega_moe_pre_dispatch.cu

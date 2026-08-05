@@ -481,7 +481,6 @@ class Sequence final {
 
   // incremental decoder to decode the tokens
   IncrementalDecoder decoder_;
-
   // token ids generated for the sequence
   std::vector<int32_t> tokens_;
 

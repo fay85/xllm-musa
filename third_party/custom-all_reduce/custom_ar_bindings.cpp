@@ -17,6 +17,7 @@ void all_reduce(fptr_t _fa,
                 fptr_t _reg_buffer,
                 int64_t reg_buffer_sz_bytes);
 void dispose(fptr_t _fa);
+void set_algorithm(fptr_t _fa, int64_t algorithm);
 int64_t meta_size();
 void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs);
 std::tuple<std::vector<int64_t>, std::vector<int64_t>>
@@ -38,6 +39,7 @@ TORCH_LIBRARY_FRAGMENT(_C_custom_ar, custom_ar) {
       "all_reduce(int fa, Tensor inp, Tensor! out, int reg_buffer, "
       "int reg_buffer_sz_bytes) -> ()");
   custom_ar.def("dispose(int fa) -> ()");
+  custom_ar.def("set_algorithm(int fa, int algorithm) -> ()");
   custom_ar.def("meta_size() -> int");
   custom_ar.def("register_buffer(int fa, int[] ipc_tensors) -> ()");
   custom_ar.def("get_graph_buffer_ipc_meta(int fa) -> (int[], int[])");
@@ -59,6 +61,7 @@ TORCH_LIBRARY_IMPL(_C_custom_ar, CPU, custom_ar) {
 
 TORCH_LIBRARY_IMPL(_C_custom_ar, CompositeExplicitAutograd, custom_ar) {
   custom_ar.impl("dispose", &dispose);
+  custom_ar.impl("set_algorithm", &set_algorithm);
   custom_ar.impl("meta_size", &meta_size);
   custom_ar.impl("register_buffer", &register_buffer);
   custom_ar.impl("get_graph_buffer_ipc_meta", &get_graph_buffer_ipc_meta);

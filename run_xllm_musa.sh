@@ -36,6 +36,12 @@ BACKGROUND=0
 DRY_RUN=0
 DECODE_PIECEWISE_GRAPH=0
 MODEL_PATH="${MODEL_PATH:-}"
+ENABLE_PREFIX_CACHE="${ENABLE_PREFIX_CACHE:-false}"
+DSV4_PREFIX_CACHE_RATE="${DSV4_PREFIX_CACHE_RATE:-0.0}"
+ENABLE_IN_BATCH_PREFIX_CACHE="${ENABLE_IN_BATCH_PREFIX_CACHE:-false}"
+if [[ "${ENABLE_PREFIX_CACHE}" == "true" && "${DSV4_PREFIX_CACHE_RATE}" != "0.0" ]]; then
+  ENABLE_IN_BATCH_PREFIX_CACHE="true"
+fi
 
 usage() {
   cat <<EOF
@@ -86,6 +92,7 @@ Environment overrides:
   XLLM_DSV4_MUSA_OUTPUT_PROJ_CHUNK_TOKENS,
   XLLM_DSV4_MUSA_OUTPUT_PROJ_PREFILL_SYNC,
   XLLM_DSV4_MUSA_INDEXER_QUERY_INT8,
+  XLLM_DSV4_MUSA_INDEXER_QUERY_INT8_DECODE_ONLY,
   XLLM_DSV4_MUSA_INDEXER_INT8_ROUNDTRIP_FUSED,
   XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE,
   XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE_MAX_TOKENS,
@@ -119,22 +126,32 @@ Environment overrides:
   XLLM_DSV4_MUSA_FUSED_GATE_GEMV_MAX_TOKENS,
   XLLM_DSV4_MUSA_GATE_GEMV_THREADS,
   XLLM_DSV4_MUSA_MATE_FP8_LINEAR,
-  XLLM_DSV4_MUSA_MATE_FP8_MOE, XLLM_DSV4_MUSA_FP8_MOE_CAPACITY_FACTOR,
+  XLLM_DSV4_MUSA_MATE_FP8_MOE, XLLM_DSV4_MUSA_TP_GROUPED_FP8_DECODE,
+  XLLM_DSV4_MUSA_TP_MASKED_FP8_DECODE, XLLM_DSV4_MUSA_TP_FP8_GEMV_DECODE,
+  XLLM_DSV4_MUSA_FP8_MOE_CAPACITY_FACTOR,
   XLLM_DSV4_MUSA_FP8_MOE_FUSED_QUANT_PREPARE,
   XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT,
   XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT_MIN_ROWS,
   XLLM_DSV4_MUSA_FP8_MOE_FUSED_RESTORE_COMBINE,
   XLLM_DSV4_MUSA_MOE_OVERLAP_ALLREDUCE_SHARED,
+  XLLM_DSV4_MUSA_MOE_DECODE_OVERLAP_SHARED,
   XLLM_DSV4_MUSA_FP8_MOE_REFERENCE,
   XLLM_DSV4_MUSA_MATE_HC_PRE, XLLM_DSV4_MUSA_MATE_HC_PRE_URI,
+  XLLM_DSV4_MUSA_MATE_HC_FINISH_AOT,
   XLLM_DSV4_MUSA_FUSED_HC_PRE_DECODE, XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM,
   XLLM_DSV4_MUSA_MATE_FP8_LINEAR_SHAPE,
   XLLM_USE_CUSTOM_ALLREDUCE, XLLM_CUSTOM_ALLREDUCE_SO,
   XLLM_CUSTOM_ALLREDUCE_MAX_BYTES, XLLM_CUSTOM_ALLREDUCE_PCIE_ONLY,
-  XLLM_CUSTOM_ALLREDUCE_GROUPS,
+  XLLM_CUSTOM_ALLREDUCE_GROUPS, XLLM_CUSTOM_ALLREDUCE_1STAGE_GROUPS,
+  XLLM_CUSTOM_ALLREDUCE_SIZE_AWARE_GROUPS,
+  XLLM_CUSTOM_ALLREDUCE_1STAGE_MAX_BYTES,
+  XLLM_CUSTOM_ALLREDUCE_GRAPH_WARP8_EAGER_1STAGE_GROUPS,
   XLLM_DISABLE_NUMA_AFFINITY,
   XLLM_FORCE_SPAWN_LOCAL_WORKERS,
   ENABLE_ONLINE_PROFILE, PROFILE_BACKEND, PROFILE_DIR,
+  XLLM_DSV4_MUSA_PROFILE_DECODE, XLLM_DSV4_MUSA_PROFILE_DECODE_LAYERS,
+  XLLM_DSV4_MUSA_PROFILE_DECODE_STEPS,
+  XLLM_DSV4_MUSA_PROFILE_MOE_DECODE,
   XLLM_DISABLE_MUSA_BACKEND_INIT, LD_PRELOAD, LOG_DIR
 EOF
 }
@@ -280,22 +297,24 @@ resolve_flashinfer_ops_path() {
   local candidate
 
   # DeepSeek-V4 uses the Mate 0.2.4 MegaMoE, DSA and mHC AOT bundle rather
-  # than the Qwen FlashInfer URI set.  Prefer a caller-provided bundle, then
-  # the standard local cache.  Requiring both the grouped GEMM and mHC entry
-  # points prevents silently selecting an incomplete cache left by a single-op
-  # build.
+  # than the Qwen FlashInfer URI set. The hot path needs the mt32 decode and
+  # mt320 prefill MegaMoE stages in addition to the generic gemm/mHC bundles.
+  # Never pick a cache that only contains the generic ops, because that forces
+  # a slow fallback while still looking superficially valid.
   if [[ "$model_type" == "deepseek_v4" ]]; then
     for candidate in \
       "${FLASHINFER_OPS_PATH:-}" \
       /root/.cache/mate/0.2.4/mp31/cached_ops \
       /workspace/mate_cached_ops; do
       [[ -n "$candidate" && -d "$candidate" ]] || continue
-      if [[ -f "${candidate}/gemm_ops/gemm_ops.so" &&
-            -f "${candidate}/mhc_prenorm_ops/mhc_prenorm_ops.so" ]]; then
+      if check_deepseek_ops "$candidate"; then
         echo "$candidate"
         return
       fi
     done
+    echo "ERROR: no DeepSeek-V4 MegaMoE cache with mt32/mt320 AOT bundles was found." >&2
+    echo "       Set FLASHINFER_OPS_PATH to /root/.cache/mate/0.2.4/mp31/cached_ops or redeploy the required Mate ops." >&2
+    exit 1
   fi
 
   for candidate in \
@@ -418,6 +437,35 @@ check_flashinfer_ops() {
   fi
 }
 
+check_deepseek_ops() {
+  local ops_root="$1"
+  local missing=0
+
+  local required=(
+    "gemm_ops/gemm_ops.so"
+    "mhc_prenorm_ops/mhc_prenorm_ops.so"
+    "mate_jit_mega_moe_fp8_fp8_stage1_native_l1_r8_e256_mt32_topk6_h4096_ih2048_mps60_fm1/mate_jit_mega_moe_fp8_fp8_stage1_native_l1_r8_e256_mt32_topk6_h4096_ih2048_mps60_fm1.so"
+    "mate_jit_mega_moe_fp8_fp8_stage2_r8_e256_mt32_topk6_h4096_ih2048_mps60_fm1/mate_jit_mega_moe_fp8_fp8_stage2_r8_e256_mt32_topk6_h4096_ih2048_mps60_fm1.so"
+    "mate_jit_mega_moe_fp8_fp8_stage1_native_l1_r8_e256_mt320_topk6_h4096_ih2048_mps60_fm1/mate_jit_mega_moe_fp8_fp8_stage1_native_l1_r8_e256_mt320_topk6_h4096_ih2048_mps60_fm1.so"
+    "mate_jit_mega_moe_fp8_fp8_stage2_r8_e256_mt320_topk6_h4096_ih2048_mps60_fm1/mate_jit_mega_moe_fp8_fp8_stage2_r8_e256_mt320_topk6_h4096_ih2048_mps60_fm1.so"
+  )
+
+  for rel in "${required[@]}"; do
+    local so="${ops_root}/${rel}"
+    if [[ ! -f "$so" ]]; then
+      echo "WARNING: missing DeepSeek MegaMoE op: ${so}" >&2
+      missing=1
+    fi
+  done
+
+  if [[ "$missing" -eq 1 ]]; then
+    echo "         DeepSeek-V4 hot path needs mt32 decode and mt320 prefill AOT bundles." >&2
+    echo "         Rebuild or deploy the Mate cache that contains those URIs before benchmarking." >&2
+  fi
+
+  return "$missing"
+}
+
 model_runtime_flags() {
   local model_name="$1"
   local model_type="$2"
@@ -453,6 +501,19 @@ model_runtime_flags() {
     fi
     export XLLM_CUSTOM_ALLREDUCE_GROUPS="${XLLM_CUSTOM_ALLREDUCE_GROUPS:-tp}"
     export XLLM_CUSTOM_ALLREDUCE_MAX_BYTES="${XLLM_CUSTOM_ALLREDUCE_MAX_BYTES:-8388608}"
+    # The MUSA two-stage BF16 kernel reuses a two-slot IPC scratch buffer but
+    # has no terminal barrier after all-gather consumes that buffer.  During
+    # repeated Full-Graph replay a faster TP rank can overwrite an epoch that
+    # a slower rank still expects, leaving the latter in a permanent device
+    # spin.  The one-stage kernel reads peer inputs directly and has a terminal
+    # cross-rank barrier.  Select it only for the affected TP communicator;
+    # world/MoE communicators retain the faster two-stage path.
+    if [[ "${ENABLE_GRAPH:-0}" == "1" &&
+          "${XLLM_USE_CUSTOM_ALLREDUCE:-0}" == "1" &&
+          -z "${XLLM_CUSTOM_ALLREDUCE_SIZE_AWARE_GROUPS:-}" &&
+          -z "${XLLM_CUSTOM_ALLREDUCE_GRAPH_WARP8_EAGER_1STAGE_GROUPS:-}" ]]; then
+      export XLLM_CUSTOM_ALLREDUCE_1STAGE_GROUPS="${XLLM_CUSTOM_ALLREDUCE_1STAGE_GROUPS:-tp}"
+    fi
     # Full device fences are debugging aids. They serialize every decoder stage
     # and the MoE collective, so keep them opt-in for normal inference.
     if [[ -z "${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-}" ]]; then
@@ -508,6 +569,7 @@ model_runtime_flags() {
     fi
     export XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX="${XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX:-1}"
     export XLLM_DSV4_MUSA_INDEXER_QUERY_INT8="${XLLM_DSV4_MUSA_INDEXER_QUERY_INT8:-1}"
+    export XLLM_DSV4_MUSA_INDEXER_QUERY_INT8_DECODE_ONLY="${XLLM_DSV4_MUSA_INDEXER_QUERY_INT8_DECODE_ONLY:-0}"
     export XLLM_DSV4_MUSA_INDEXER_INT8_ROUNDTRIP_FUSED="${XLLM_DSV4_MUSA_INDEXER_INT8_ROUNDTRIP_FUSED:-1}"
     export XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE="${XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE:-1}"
     export XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE_MAX_TOKENS="${XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE_MAX_TOKENS:-4}"
@@ -611,12 +673,19 @@ model_runtime_flags() {
     # per-expert FP8/dequant path when its AOT library is unavailable or rejects
     # a shape, so enabling this is safe for the FP8 DeepSeek checkpoint.
     export XLLM_DSV4_MUSA_MATE_FP8_MOE="${XLLM_DSV4_MUSA_MATE_FP8_MOE:-1}"
+    export XLLM_DSV4_MUSA_TP_GROUPED_FP8_DECODE="${XLLM_DSV4_MUSA_TP_GROUPED_FP8_DECODE:-0}"
+    export XLLM_DSV4_MUSA_TP_MASKED_FP8_DECODE="${XLLM_DSV4_MUSA_TP_MASKED_FP8_DECODE:-0}"
+    export XLLM_DSV4_MUSA_TP_FP8_GEMV_DECODE="${XLLM_DSV4_MUSA_TP_FP8_GEMV_DECODE:-0}"
     export XLLM_DSV4_MUSA_FP8_MOE_CAPACITY_FACTOR="${XLLM_DSV4_MUSA_FP8_MOE_CAPACITY_FACTOR:-8.0}"
     export XLLM_DSV4_MUSA_FP8_MOE_FUSED_QUANT_PREPARE="${XLLM_DSV4_MUSA_FP8_MOE_FUSED_QUANT_PREPARE:-1}"
     export XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT="${XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT:-1}"
     export XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT_MIN_ROWS="${XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT_MIN_ROWS:-1024}"
     export XLLM_DSV4_MUSA_FP8_MOE_FUSED_RESTORE_COMBINE="${XLLM_DSV4_MUSA_FP8_MOE_FUSED_RESTORE_COMBINE:-0}"
     export XLLM_DSV4_MUSA_MOE_OVERLAP_ALLREDUCE_SHARED="${XLLM_DSV4_MUSA_MOE_OVERLAP_ALLREDUCE_SHARED:-0}"
+    # MegaMoE routed stages contain cross-rank progress waits. Running the
+    # shared branch concurrently on another stream has a reproducible first
+    # decode hang on EP8, so keep it opt-in for controlled experiments only.
+    export XLLM_DSV4_MUSA_MOE_DECODE_OVERLAP_SHARED="${XLLM_DSV4_MUSA_MOE_DECODE_OVERLAP_SHARED:-0}"
     return
   fi
 
@@ -645,11 +714,32 @@ preflight() {
   local model_type="$4"
   local devices_arg="$5"
 
+  # TP custom-AR is the fastest decode path, but repeated Full-Graph requests
+  # can cross a close-logit boundary after its final MoE reductions (for
+  # example, deterministic counting occasionally emits 440 as 40).  Keeping
+  # only the last four MoE layers on MCCL removed the failure in consecutive
+  # 8192+1024 and 2500+1500 gates with about a 5% TPOT cost.  Apply that
+  # measured safety tail by default only to the affected Graph/custom-AR path;
+  # callers can still override it explicitly, including 0 for diagnostics.
+  if [[ "$model_type" == "deepseek_v4" &&
+        "${ENABLE_GRAPH:-0}" == "1" &&
+        "${XLLM_DSV4_MUSA_MOE_TP_CUSTOM_AR_OUT_OF_PLACE:-0}" == "1" ]]; then
+    export XLLM_DSV4_MUSA_MOE_CUSTOM_AR_MCCL_LAST_N_LAYERS="${XLLM_DSV4_MUSA_MOE_CUSTOM_AR_MCCL_LAST_N_LAYERS:-4}"
+  fi
+
   model_runtime_flags "$MODEL_NAME" "$model_type"
 
   if [[ "${XLLM_USE_CUSTOM_ALLREDUCE:-0}" == "1" &&
         -z "${XLLM_CUSTOM_ALLREDUCE_SO:-}" ]]; then
-    export XLLM_CUSTOM_ALLREDUCE_SO="${SCRIPT_DIR}/third_party/custom-all_reduce/build/libxllm_custom_ar.so"
+    if [[ "$model_type" == "deepseek_v4" &&
+          "${ENABLE_GRAPH:-0}" == "1" ]]; then
+      # This backend exposes the per-communicator algorithm selector used by
+      # XLLM_CUSTOM_ALLREDUCE_1STAGE_GROUPS.  Keep the generic backend for
+      # models and execution modes that do not need the Graph workaround.
+      export XLLM_CUSTOM_ALLREDUCE_SO="${SCRIPT_DIR}/third_party/custom-all_reduce/build_sglang/libxllm_custom_ar_sglang.so"
+    else
+      export XLLM_CUSTOM_ALLREDUCE_SO="${SCRIPT_DIR}/third_party/custom-all_reduce/build/libxllm_custom_ar.so"
+    fi
   fi
   if [[ "${XLLM_USE_CUSTOM_ALLREDUCE:-0}" == "1" ]]; then
     if [[ -z "${XLLM_FORCE_SPAWN_LOCAL_WORKERS+x}" ]]; then
@@ -681,11 +771,12 @@ preflight() {
   echo "==> Devices:              ${devices_arg}"
   echo "==> Parallel:             dp=${DP_SIZE} ep=${EP_SIZE} cp=${CP_SIZE} nnodes=${NNODES} node_rank=${NODE_RANK}"
   echo "==> Communication:        ${COMMUNICATION_BACKEND} (torch_musa ProcessGroupMCCL)"
-  echo "==> Custom allreduce:      ${XLLM_USE_CUSTOM_ALLREDUCE:-0} so=${XLLM_CUSTOM_ALLREDUCE_SO:-<unset>} max_bytes=${XLLM_CUSTOM_ALLREDUCE_MAX_BYTES:-8388608} group=${XLLM_CUSTOM_ALLREDUCE_GROUPS:-tp}"
+  echo "==> Custom allreduce:      ${XLLM_USE_CUSTOM_ALLREDUCE:-0} so=${XLLM_CUSTOM_ALLREDUCE_SO:-<unset>} max_bytes=${XLLM_CUSTOM_ALLREDUCE_MAX_BYTES:-8388608} group=${XLLM_CUSTOM_ALLREDUCE_GROUPS:-tp} one_stage=${XLLM_CUSTOM_ALLREDUCE_1STAGE_GROUPS:-<none>} size_aware=${XLLM_CUSTOM_ALLREDUCE_SIZE_AWARE_GROUPS:-<none>} graph_warp8_eager_one_stage=${XLLM_CUSTOM_ALLREDUCE_GRAPH_WARP8_EAGER_1STAGE_GROUPS:-<none>} one_stage_max_bytes=${XLLM_CUSTOM_ALLREDUCE_1STAGE_MAX_BYTES:-65536}"
   echo "==> NUMA affinity:        $([[ ${XLLM_DISABLE_NUMA_AFFINITY:-0} == 1 ]] && echo disabled || echo enabled)"
   echo "==> Spawn local workers:  ${XLLM_FORCE_SPAWN_LOCAL_WORKERS:-0}"
   echo "==> Block size:           ${BLOCK_SIZE:-<auto>}"
   echo "==> Max batch tokens:     ${MAX_TOKENS_PER_BATCH:-<xLLM default>}"
+  echo "==> Prefix cache:         enabled=${ENABLE_PREFIX_CACHE} dsv4_rate=${DSV4_PREFIX_CACHE_RATE} in_batch=${ENABLE_IN_BATCH_PREFIX_CACHE}"
   echo "==> Schedule overlap:     ${ENABLE_SCHEDULE_OVERLAP:-true}"
 	  if [[ "$model_type" == "deepseek_v4" ]]; then
 	    echo "==> DSV4 layer sync:      ${XLLM_DSV4_MUSA_SYNC_LAYER_STAGES:-<disabled>}"
@@ -705,20 +796,22 @@ preflight() {
 	    echo "==> DSV4 decode compress: main=${XLLM_DSV4_MUSA_FUSED_COMPRESS_DECODE:-0} indexer=${XLLM_DSV4_MUSA_FUSED_INDEXER_COMPRESS_DECODE:-0}"
 	    echo "==> DSV4 indexer radix:   ${XLLM_DSV4_MUSA_INDEXER_RADIX_TOPK:-1}"
 	    echo "==> DSV4 indexer score:   warp=${XLLM_DSV4_MUSA_INDEXER_WARP_SCORE:-1} fused_radix=${XLLM_DSV4_MUSA_INDEXER_FUSED_SCORE_RADIX:-0}"
-	    echo "==> DSV4 indexer query:   int8=${XLLM_DSV4_MUSA_INDEXER_QUERY_INT8:-1} topk_override=${XLLM_DSV4_MUSA_INDEXER_TOPK_OVERRIDE:-<unset>}"
+	    echo "==> DSV4 indexer query:   int8=${XLLM_DSV4_MUSA_INDEXER_QUERY_INT8:-1} decode_only=${XLLM_DSV4_MUSA_INDEXER_QUERY_INT8_DECODE_ONLY:-0} topk_override=${XLLM_DSV4_MUSA_INDEXER_TOPK_OVERRIDE:-<unset>}"
 	    echo "==> DSV4 indexer int8:    fused=${XLLM_DSV4_MUSA_INDEXER_INT8_ROUNDTRIP_FUSED:-1}"
 	    echo "==> DSV4 partial RoPE:    fused=${XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE:-1} max_tokens=${XLLM_DSV4_MUSA_FUSED_PARTIAL_ROPE_MAX_TOKENS:-4}"
 	    echo "==> DSV4 q RMSNorm:       generic_cuda=${XLLM_DSV4_MUSA_CUDA_RMS_NORM:-1}"
 	    echo "==> DSV4 indexer batch:   sparse_prefill=${XLLM_DSV4_MUSA_MULTI_SEQUENCE_INDEXER_PREFILL:-0} persistent=${XLLM_DSV4_MUSA_PERSISTENT_INDEXER_STATE:-1}"
+    echo "==> DSV4 SP prefill:      packed_gather=${XLLM_DSV4_MUSA_SP_PACKED_COMPRESSOR_GATHER:-0} fused_projection=${XLLM_DSV4_MUSA_SP_FUSED_COMPRESSOR_PROJECTION:-0} reuse_ids=${XLLM_DSV4_MUSA_SP_REUSE_GLOBAL_INPUT_IDS:-0} moe_rs=${XLLM_DSV4_MUSA_SP_TP_MOE_REDUCE_SCATTER:-0} rs_direct=${XLLM_DSV4_MUSA_SP_TP_MOE_RS_DIRECT_OUTPUT:-0}"
     echo "==> DSV4 compressor state: persistent=${XLLM_DSV4_MUSA_PERSISTENT_COMPRESSOR_STATE:-1}"
     echo "==> DSV4 prefill overlap:  compressor/indexer=${XLLM_DSV4_MUSA_PREFILL_COMPRESSOR_OVERLAP:-0}"
 	    echo "==> DSV4 Mate prefill:    ${XLLM_DSV4_MUSA_MATE_PREFILL:-0} runs=${XLLM_DSV4_MUSA_MATE_PREFILL_REDUNDANT_RUNS:-1} max_seq=${XLLM_DSV4_MUSA_MATE_PREFILL_MAX_SEQ_LEN:-8192} sync=${XLLM_DSV4_MUSA_MATE_PREFILL_SYNC:-0} device_metadata=${XLLM_DSV4_MUSA_C128_DEVICE_METADATA:-1}"
     echo "==> DSV4 Mate C4 prefill: ${XLLM_DSV4_MUSA_MATE_C4_PREFILL:-0} h8_use_h16=${XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_USE_H16:-1} h8_max_seq=${XLLM_DSV4_MUSA_MATE_C4_PREFILL_H8_MAX_SEQ_LEN:-512} sync=${XLLM_DSV4_MUSA_MATE_C4_PREFILL_SYNC:-0}"
     echo "==> DSV4 Mate DSA:        ${XLLM_DSV4_MUSA_MATE_FUSED_DSA:-0} h8=${XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8:-0} h8_sync=${XLLM_DSV4_MUSA_MATE_FUSED_DSA_H8_SYNC:-0} multi_sequence=${XLLM_DSV4_MUSA_MATE_FUSED_DSA_MULTI_SEQUENCE:-0}"
-	    echo "==> DSV4 Mate FlashMLA:   ${XLLM_DSV4_MUSA_MATE_FLASHMLA:-0} layout=${XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT:-0} kv_range=${XLLM_DSV4_MUSA_MATE_FLASHMLA_MIN_KV_LEN:-192}..${XLLM_DSV4_MUSA_MATE_FLASHMLA_MAX_KV_LEN:-4096} zero_copy=${XLLM_DSV4_MUSA_MATE_FLASHMLA_ZERO_COPY:-0}"
+	    echo "==> DSV4 Mate FlashMLA:   ${XLLM_DSV4_MUSA_MATE_FLASHMLA:-0} direct=${XLLM_DSV4_MUSA_MATE_FLASHMLA_DIRECT:-1} layout=${XLLM_DSV4_MUSA_FLASHMLA_CACHE_LAYOUT:-0} kv_range=${XLLM_DSV4_MUSA_MATE_FLASHMLA_MIN_KV_LEN:-192}..${XLLM_DSV4_MUSA_MATE_FLASHMLA_MAX_KV_LEN:-4096} zero_copy=${XLLM_DSV4_MUSA_MATE_FLASHMLA_ZERO_COPY:-0}"
 	    echo "==> DSV4 fused HC pre:     ${XLLM_DSV4_MUSA_FUSED_HC_PRE_DECODE:-1} (T=1 decode; 0 disables)"
 	    echo "==> DSV4 fused HC+norm:   ${XLLM_DSV4_MUSA_FUSED_HC_PRE_NORM:-0} (experimental; 0 keeps MUSA RMSNorm)"
 	    echo "==> DSV4 Mate HC pre:     ${XLLM_DSV4_MUSA_MATE_HC_PRE:-0} uri=${XLLM_DSV4_MUSA_MATE_HC_PRE_URI:-mhc_prenorm_ops}"
+	    echo "==> DSV4 Mate HC finish:  ${XLLM_DSV4_MUSA_MATE_HC_FINISH_AOT:-0} (experimental T=1 big-fuse AOT)"
 	    echo "==> DSV4 paged decode:    ${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE:-0} max_total=${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_MAX_TOTAL_LEN:-0} warp=${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED:-0}/${XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_MAX_TOTAL_LEN:-0}"
 	    echo "==> DSV4 sync delay us:   ${XLLM_DSV4_MUSA_ATTENTION_SYNC_DELAY_US:-0}"
 	    echo "==> DSV4 FP4 MoE backend: ${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_BACKEND:-internal}"
@@ -733,7 +826,9 @@ preflight() {
 	    echo "==> DSV4 Gate GEMV:       ${XLLM_DSV4_MUSA_FUSED_GATE_GEMV:-1} max_tokens=${XLLM_DSV4_MUSA_FUSED_GATE_GEMV_MAX_TOKENS:-4} threads=${XLLM_DSV4_MUSA_GATE_GEMV_THREADS:-256}"
     echo "==> DSV4 Mate FP8 Linear: ${XLLM_DSV4_MUSA_MATE_FP8_LINEAR:-0}"
     echo "==> DSV4 Mate FP8 MoE:    ${XLLM_DSV4_MUSA_MATE_FP8_MOE:-1} capacity_factor=${XLLM_DSV4_MUSA_FP8_MOE_CAPACITY_FACTOR:-8.0} fused_prepare=${XLLM_DSV4_MUSA_FP8_MOE_FUSED_QUANT_PREPARE:-1} fused_swiglu_quant=${XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT:-1}@${XLLM_DSV4_MUSA_FP8_MOE_FUSED_SWIGLU_QUANT_MIN_ROWS:-1024} fused_restore_combine=${XLLM_DSV4_MUSA_FP8_MOE_FUSED_RESTORE_COMBINE:-0} reference=${XLLM_DSV4_MUSA_FP8_MOE_REFERENCE:-0}"
-    echo "==> DSV4 MoE overlap:     allreduce_shared=${XLLM_DSV4_MUSA_MOE_OVERLAP_ALLREDUCE_SHARED:-0}"
+    echo "==> DSV4 TP grouped MoE:  decode=${XLLM_DSV4_MUSA_TP_GROUPED_FP8_DECODE:-0} masked=${XLLM_DSV4_MUSA_TP_MASKED_FP8_DECODE:-0} gemv=${XLLM_DSV4_MUSA_TP_FP8_GEMV_DECODE:-0}"
+    echo "==> DSV4 MoE overlap:     prefill_shared=${XLLM_DSV4_MUSA_MOE_OVERLAP_ALLREDUCE_SHARED:-0} decode_shared=${XLLM_DSV4_MUSA_MOE_DECODE_OVERLAP_SHARED:-0}"
+    echo "==> DSV4 MoE TP custom AR: out_of_place=${XLLM_DSV4_MUSA_MOE_TP_CUSTOM_AR_OUT_OF_PLACE:-0} mccl_last_n=${XLLM_DSV4_MUSA_MOE_CUSTOM_AR_MCCL_LAST_N_LAYERS:-0}"
 	    echo "==> DSV4 FP4 MoE tokens:  max=${XLLM_DSV4_MUSA_GROUPED_FP4_GEMM_MAX_TOKENS:-1} fp8_min=${XLLM_FP4_MOE_OPS_MATE_8BIT_MIN_TOKENS:-0}"
 	  fi
   echo "==> MUSA_VISIBLE_DEVICES: ${MUSA_VISIBLE_DEVICES:-<unset>}"
@@ -760,7 +855,9 @@ preflight() {
   if [[ ! -d "${FLASHINFER_OPS_PATH}" ]]; then
     echo "WARNING: FLASHINFER_OPS_PATH does not exist: ${FLASHINFER_OPS_PATH}" >&2
   elif [[ "$model_type" == "deepseek_v4" ]]; then
-    echo "==> DeepSeek V4: skipping Qwen FlashInfer op preflight"
+    if ! check_deepseek_ops "$FLASHINFER_OPS_PATH"; then
+      return 1
+    fi
   else
     check_flashinfer_ops "$head_dim" "$FLASHINFER_OPS_PATH"
   fi
@@ -796,7 +893,9 @@ run_xllm() {
     "--communication_backend=${COMMUNICATION_BACKEND}"
     "--block_size=${BLOCK_SIZE}"
     "--max_memory_utilization=${MAX_MEMORY_UTILIZATION}"
-    "--enable_prefix_cache=false"
+    "--enable_prefix_cache=${ENABLE_PREFIX_CACHE}"
+    "--dsv4_prefix_cache_rate=${DSV4_PREFIX_CACHE_RATE}"
+    "--enable_in_batch_prefix_cache=${ENABLE_IN_BATCH_PREFIX_CACHE}"
     "--enable_chunked_prefill=${ENABLE_CHUNKED_PREFILL:-false}"
     "--enable_prefill_sp=${ENABLE_PREFILL_SP:-false}"
     "--enable_schedule_overlap=${ENABLE_SCHEDULE_OVERLAP:-true}"

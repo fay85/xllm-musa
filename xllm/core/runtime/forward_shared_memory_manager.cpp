@@ -798,6 +798,7 @@ inline void write_swap_blocks(char*& buffer,
   for (const auto& b : blocks) {
     write_data(buffer, b.src_block_id);
     write_data(buffer, b.dst_block_id);
+    write_data(buffer, b.cache_group_id);
   }
 }
 
@@ -807,6 +808,7 @@ inline void write_swap_blocks(RawInputSerializeContext& context,
   for (const auto& b : blocks) {
     write_data(context.descriptor, b.src_block_id);
     write_data(context.descriptor, b.dst_block_id);
+    write_data(context.descriptor, b.cache_group_id);
   }
 }
 
@@ -1666,10 +1668,12 @@ inline void read_swap_blocks(const char*& buffer,
 
   int32_t src_block_id;
   int32_t dst_block_id;
+  int32_t cache_group_id;
   for (int i = 0; i < size; i++) {
     read_data(buffer, src_block_id, device_buffer);
     read_data(buffer, dst_block_id, device_buffer);
-    blocks.emplace_back(src_block_id, dst_block_id);
+    read_data(buffer, cache_group_id, device_buffer);
+    blocks.emplace_back(src_block_id, dst_block_id, cache_group_id);
   }
 }
 
@@ -1681,10 +1685,12 @@ inline void read_swap_blocks(ReadContext& context,
 
   int32_t src_block_id;
   int32_t dst_block_id;
+  int32_t cache_group_id;
   for (uint64_t i = 0; i < size; ++i) {
     read_data(context, src_block_id);
     read_data(context, dst_block_id);
-    blocks.emplace_back(src_block_id, dst_block_id);
+    read_data(context, cache_group_id);
+    blocks.emplace_back(src_block_id, dst_block_id, cache_group_id);
   }
 }
 
@@ -2206,6 +2212,8 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.embedding.linear_state_ids);
   normalize_linear_state_ids(input_params.embedding.linear_state_ids,
                              input_params.meta.num_sequences);
+  read_vector(context, input_params.embedding.prefix_state_snapshot_ids);
+  read_vector(context, input_params.embedding.prefix_state_snapshot_tokens);
   read_string_vector(context, input_params.embedding.request_ids);
   read_vector(context, input_params.embedding.extra_token_ids);
   // Keep upstream's root mtp_shifted_token_ids serialization (consumed by
@@ -2535,6 +2543,10 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor, input_params.parallel.dp_is_decode);
   write_vector(context.descriptor, input_params.embedding.embedding_ids);
   write_vector(context.descriptor, input_params.embedding.linear_state_ids);
+  write_vector(context.descriptor,
+               input_params.embedding.prefix_state_snapshot_ids);
+  write_vector(context.descriptor,
+               input_params.embedding.prefix_state_snapshot_tokens);
   write_string_vector(context.descriptor, input_params.embedding.request_ids);
   write_vector(context.descriptor, input_params.embedding.extra_token_ids);
   // Mirror the read_* layout: write root + embedding mtp paths so the

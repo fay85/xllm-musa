@@ -21,9 +21,11 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "core/framework/state_dict/utils.h"
+#include "core/kernels/ops_api.h"
 #include "core/util/utils.h"
 #include "llm_model_base.h"
 
@@ -119,8 +121,42 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
       const ModelInputParams& input_params,
       const std::optional<torch::Tensor>& input_ids = std::nullopt,
       torch::Tensor* pre_hc_head = nullptr) {
+    GraphNormWorkspace* graph_norm_workspace = nullptr;
+    if (is_deepseek_v4_mtp_model(model_args_) && input_params.enable_graph) {
+      const int64_t num_tokens = embed.size(0);
+      auto& workspace = graph_norm_workspaces_[num_tokens];
+      const int64_t hidden_size = model_args_.hidden_size();
+      const int64_t hc_mult = model_args_.hc_mult();
+      if (!workspace.enorm_output.defined()) {
+        // CudaGraph::capture() runs one uncaptured model warmup first.  Keep
+        // the normalization outputs alive across that warmup so TorchMUSA
+        // does not need to call empty_like() after stream capture begins.
+        workspace.enorm_output =
+            torch::empty({num_tokens, hidden_size}, embed.options());
+        workspace.hnorm_output = torch::empty(
+            {num_tokens * hc_mult, hidden_size}, embed.options());
+        workspace.target_lanes_input = torch::empty(
+            {num_tokens, hc_mult * hidden_size}, embed.options());
+        workspace.e_proj_output =
+            torch::empty({num_tokens, hidden_size}, embed.options());
+        workspace.h_proj_output = torch::empty(
+            {num_tokens * hc_mult, hidden_size}, embed.options());
+        workspace.hc_head_output =
+            torch::empty({num_tokens, hidden_size}, embed.options());
+        workspace.hc_head_workspace = torch::empty(
+            {num_tokens, 32, 5}, embed.options().dtype(torch::kFloat32));
+      }
+      graph_norm_workspace = &workspace;
+    }
+
     // Layer norm on token inputs
-    auto enorm_out = std::get<0>(enorm_(embed));
+    auto enorm_out = std::get<0>(enorm_->forward(
+        embed,
+        std::nullopt,
+        graph_norm_workspace == nullptr
+            ? std::nullopt
+            : std::optional<torch::Tensor>(
+                  graph_norm_workspace->enorm_output)));
 
     torch::Tensor embedding_data = input_params.embedding.input_embedding;
     // for dummy data parallel run, we set a empty embedding
@@ -152,13 +188,43 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
       CHECK_EQ(embedding_data.size(1), hidden_size * hc_mult)
           << "DeepSeek-V4 MTP requires flattened pre-HC target lanes";
 
-      auto target_lanes =
-          embedding_data.reshape({num_tokens * hc_mult, hidden_size});
-      target_lanes = std::get<0>(hnorm_(target_lanes));
-      auto h_proj_out =
-          h_proj_(target_lanes).view({num_tokens, hc_mult, hidden_size});
-      auto e_proj_out = e_proj_(enorm_out).unsqueeze(1);
-      hidden_states = e_proj_out + h_proj_out;
+      torch::Tensor target_lanes;
+      if (graph_norm_workspace != nullptr) {
+        // The live target aux tensor can be a non-contiguous view even though
+        // the startup warmup tensor is contiguous. reshape() would therefore
+        // take its hidden clone/empty_like path only during the first lazy
+        // capture, which TorchMUSA rejects. Copy into bucket-owned contiguous
+        // storage first, then view it without allocating.
+        graph_norm_workspace->target_lanes_input.copy_(embedding_data);
+        target_lanes = graph_norm_workspace->target_lanes_input.view(
+            {num_tokens * hc_mult, hidden_size});
+      } else {
+        target_lanes =
+            embedding_data.reshape({num_tokens * hc_mult, hidden_size});
+      }
+      target_lanes = std::get<0>(hnorm_->forward(
+          target_lanes,
+          std::nullopt,
+          graph_norm_workspace == nullptr
+              ? std::nullopt
+              : std::optional<torch::Tensor>(
+                    graph_norm_workspace->hnorm_output)));
+      auto h_proj_out = h_proj_->forward(
+          target_lanes,
+          graph_norm_workspace == nullptr
+              ? std::nullopt
+              : std::optional<torch::Tensor>(
+                    graph_norm_workspace->h_proj_output));
+      h_proj_out = h_proj_out.view({num_tokens, hc_mult, hidden_size});
+      auto e_proj_out = e_proj_->forward(
+          enorm_out,
+          graph_norm_workspace == nullptr
+              ? std::nullopt
+              : std::optional<torch::Tensor>(
+                    graph_norm_workspace->e_proj_output));
+      // h_proj_output is overwritten by mm_out on every replay, so it is safe
+      // to accumulate the broadcast embedding projection in place.
+      hidden_states = h_proj_out.add_(e_proj_out.unsqueeze(1));
     } else {
       torch::Tensor previous_hidden_states =
           std::get<0>(hnorm_(embedding_data));
@@ -205,6 +271,27 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
       if (pre_hc_head != nullptr) {
         *pre_hc_head = hidden_states.flatten(/*start_dim=*/1);
       }
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+      if (hidden_states.dim() == 3 && hidden_states.size(0) > 0 &&
+          hidden_states.size(0) <= 64 && hidden_states.size(1) == 4 &&
+          hidden_states.size(2) == 4096 && hidden_states.is_contiguous() &&
+          hc_head_fn_.scalar_type() == torch::kFloat32 &&
+          hc_head_fn_.is_contiguous() && hc_head_scale_.is_contiguous() &&
+          hc_head_base_.is_contiguous()) {
+        kernel::DeepseekV4HcHeadParams params;
+        params.residual = hidden_states;
+        params.weight = hc_head_fn_;
+        params.scale = hc_head_scale_;
+        params.base = hc_head_base_;
+        params.norm_eps = model_args_.rms_norm_eps();
+        params.hc_eps = model_args_.hc_eps();
+        if (graph_norm_workspace != nullptr) {
+          params.output = graph_norm_workspace->hc_head_output;
+          params.workspace = graph_norm_workspace->hc_head_workspace;
+        }
+        return kernel::deepseek_v4_hc_head(params);
+      }
+#endif
       auto x_float = hidden_states.to(torch::kFloat32);
       auto x_flatten = x_float.flatten(-2, -1);
       auto rsqrt = torch::rsqrt(x_flatten.pow(2).mean(-1, true) +
@@ -249,6 +336,16 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
   virtual void update_expert_weight(int32_t layer_id) { return; }
 
  private:
+  struct GraphNormWorkspace {
+    torch::Tensor enorm_output;
+    torch::Tensor hnorm_output;
+    torch::Tensor target_lanes_input;
+    torch::Tensor e_proj_output;
+    torch::Tensor h_proj_output;
+    torch::Tensor hc_head_output;
+    torch::Tensor hc_head_workspace;
+  };
+
   layer::RMSNorm enorm_{nullptr};
   layer::RMSNorm hnorm_{nullptr};
   layer::ReplicatedLinear eh_proj_{nullptr};
@@ -262,6 +359,7 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
 
   MtpProjectionType projection_type_ = MtpProjectionType::CONCAT_EH_PROJ;
   ModelArgs model_args_;
+  std::unordered_map<int64_t, GraphNormWorkspace> graph_norm_workspaces_;
 };
 
 template <typename DecoderLayerType>

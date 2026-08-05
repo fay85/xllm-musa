@@ -41,7 +41,20 @@ def _parse_args() -> argparse.Namespace:
         default=0,
         help="Validate varying-value graph replay and report replay latency.",
     )
+    parser.add_argument(
+        "--graph-ops-per-replay",
+        type=int,
+        default=1,
+        help="Capture multiple all-reduces per replay to stress epoch ordering.",
+    )
     parser.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024)
+    parser.add_argument(
+        "--handle-algorithm",
+        type=int,
+        choices=(0, 1, 2, 3, 4),
+        default=0,
+        help="Per-handle algorithm passed to custom_ar.set_algorithm().",
+    )
     return parser.parse_args()
 
 
@@ -88,6 +101,17 @@ def _all_gather_int64_list(
     return [tensor.cpu().tolist() for tensor in gathered]
 
 
+def _expected_bf16_rank_sum(step: int, world_size: int) -> float:
+    # Inputs are stored to BF16 before the kernel reads them.  Model that
+    # per-rank rounding first (for example, 257 becomes 256), then match the
+    # kernel's FP32 accumulation and final BF16 store.
+    rank_values = torch.tensor(
+        [float(rank + 1 + step) for rank in range(world_size)],
+        dtype=torch.bfloat16,
+    )
+    return float(rank_values.float().sum().to(torch.bfloat16).float().item())
+
+
 def _validate_graph_replay(
     numel: int,
     device: torch.device,
@@ -96,6 +120,7 @@ def _validate_graph_replay(
     max_bytes: int,
     iters: int,
     use_registered_staging: bool,
+    ops_per_replay: int,
 ) -> dict:
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -107,13 +132,14 @@ def _validate_graph_replay(
     dist.barrier()
     torch.musa.synchronize()
     with torch.musa.graph(graph):
-        torch.ops._C_custom_ar.all_reduce(
-            custom_handle,
-            graph_input,
-            graph_output,
-            staging_ptr,
-            max_bytes,
-        )
+        for _ in range(ops_per_replay):
+            torch.ops._C_custom_ar.all_reduce(
+                custom_handle,
+                graph_input,
+                graph_output,
+                staging_ptr,
+                max_bytes,
+            )
     torch.musa.synchronize()
 
     # A registered xLLM staging buffer should need no new graph metadata. The
@@ -136,15 +162,56 @@ def _validate_graph_replay(
         graph_input.fill_(float(rank + 1 + step))
         graph.replay()
         torch.musa.synchronize()
-        expected = world_size * (world_size + 1) / 2 + world_size * step
+        expected = _expected_bf16_rank_sum(step, world_size)
         max_errors.append(
             float((graph_output.float() - expected).abs().max().cpu())
         )
-    if max(max_errors, default=0.0) != 0.0:
+    bad_steps = [(step, error) for step, error in enumerate(max_errors) if error != 0.0]
+    if bad_steps:
         raise RuntimeError(
             "custom all-reduce graph replay mismatch: "
             f"registered_staging={use_registered_staging}, "
-            f"max_errors={max_errors}"
+            f"first_bad_step={bad_steps[0][0]}, "
+            f"first_error={bad_steps[0][1]}, "
+            f"bad_step_count={len(bad_steps)}/{iters}, "
+            f"max_error={max(error for _, error in bad_steps)}"
+        )
+
+    # Validate the ordering that serving actually uses: enqueue many Graph
+    # replays back-to-back and synchronize only after the whole burst.  Keep a
+    # device-side copy of every replay's output so a later replay cannot hide
+    # an earlier stale/corrupt result by overwriting graph_output.
+    graph_history = torch.empty(
+        (iters, numel), dtype=graph_output.dtype, device=device
+    )
+    dist.barrier()
+    torch.musa.synchronize()
+    for step in range(iters):
+        graph_input.fill_(float(rank + 1 + step))
+        graph.replay()
+        graph_history[step].copy_(graph_output)
+    torch.musa.synchronize()
+    expected_history = torch.tensor(
+        [
+            _expected_bf16_rank_sum(step, world_size)
+            for step in range(iters)
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    burst_errors = (
+        graph_history.float() - expected_history.view(-1, 1)
+    ).abs().amax(dim=1)
+    burst_bad_steps = torch.nonzero(burst_errors != 0.0).view(-1).cpu().tolist()
+    if burst_bad_steps:
+        first_bad_step = burst_bad_steps[0]
+        raise RuntimeError(
+            "custom all-reduce back-to-back graph replay mismatch: "
+            f"registered_staging={use_registered_staging}, "
+            f"first_bad_step={first_bad_step}, "
+            f"first_error={float(burst_errors[first_bad_step].cpu())}, "
+            f"bad_step_count={len(burst_bad_steps)}/{iters}, "
+            f"max_error={float(burst_errors.max().cpu())}"
         )
 
     graph_input.zero_()
@@ -163,8 +230,10 @@ def _validate_graph_replay(
         "mode": "registered_staging" if use_registered_staging else "direct_input",
         "numel": numel,
         "captured_buffer_count": len(local_offsets),
+        "ops_per_replay": ops_per_replay,
         "varying_replays": iters,
         "max_error": max(max_errors, default=0.0),
+        "back_to_back_max_error": float(burst_errors.max().cpu()),
         "replay_us_max": float(values[:, 0].max()),
         "replay_us_mean": float(values[:, 0].mean()),
     }
@@ -262,6 +331,7 @@ def main() -> None:
         dist.get_rank(),
         True,
     )
+    torch.ops._C_custom_ar.set_algorithm(custom_handle, args.handle_algorithm)
     torch.ops._C_custom_ar.register_buffer(custom_handle, buffer_ptrs)
 
     results = [
@@ -287,6 +357,7 @@ def main() -> None:
                 args.max_bytes,
                 args.graph_iters,
                 use_registered_staging=True,
+                ops_per_replay=args.graph_ops_per_replay,
             ),
             _validate_graph_replay(
                 args.numel[0],
@@ -296,6 +367,7 @@ def main() -> None:
                 args.max_bytes,
                 args.graph_iters,
                 use_registered_staging=False,
+                ops_per_replay=args.graph_ops_per_replay,
             ),
         ]
     if dist.get_rank() == 0:
@@ -303,6 +375,7 @@ def main() -> None:
             json.dumps(
                 {
                     "world_size": dist.get_world_size(),
+                    "handle_algorithm": args.handle_algorithm,
                     "results": results,
                     "graph_replay": graph_results,
                 },

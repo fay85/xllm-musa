@@ -47,6 +47,7 @@ class KVCacheConfig final {
          "kv_cache_dtype",
          "enable_prefix_cache",
          "enable_in_batch_prefix_cache",
+         "dsv4_prefix_cache_rate",
          "xxh3_128bits_seed",
          "enable_xtensor",
          "phy_page_granularity_size"}};
@@ -64,6 +65,8 @@ class KVCacheConfig final {
   PROPERTY(bool, enable_prefix_cache) = true;
 
   PROPERTY(bool, enable_in_batch_prefix_cache) = false;
+
+  PROPERTY(double, dsv4_prefix_cache_rate) = 0.0;
 
   PROPERTY(uint32_t, xxh3_128bits_seed) = 1024;
 

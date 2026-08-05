@@ -4,6 +4,9 @@
 #include "torch_musa/csrc/core/MUSAStream.h"
 #include <torch/all.h>
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "custom_all_reduce.muh"
 
 // Fake pointer type, must match fptr_t type in ops.h.
@@ -63,7 +66,51 @@ void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, fptr_t _reg_
   TORCH_CHECK_EQ(inp.numel(), out.numel());
   TORCH_CHECK(_is_weak_contiguous(out));
   TORCH_CHECK(_is_weak_contiguous(inp));
-  auto input_size = inp.numel() * inp.element_size();
+  const auto input_size = inp.numel() * inp.element_size();
+
+  static const bool trace_capture_streams =
+      std::getenv("XLLM_CUSTOM_ALLREDUCE_TRACE_CAPTURE_STREAMS") != nullptr;
+  if (fa->algorithm_ == 3 || fa->algorithm_ == 4 ||
+      trace_capture_streams) {
+    // Decode collectives are small and need the Graph-safe one-stage kernel,
+    // while large prefill collectives are substantially faster with the
+    // optimized two-shot kernel.  Keep the historical unlimited behavior when
+    // the threshold is absent/invalid so existing launchers remain unchanged.
+    static const size_t graph_one_stage_max_bytes = []() {
+      const char* value =
+          std::getenv("SGLANG_CUSTOM_ALLREDUCE_GRAPH_1STAGE_MAX_BYTES");
+      if (value == nullptr) {
+        return std::numeric_limits<size_t>::max();
+      }
+      char* end = nullptr;
+      const unsigned long long parsed = std::strtoull(value, &end, 10);
+      if (end == value || *end != '\0' || parsed == 0) {
+        return std::numeric_limits<size_t>::max();
+      }
+      return static_cast<size_t>(std::min<unsigned long long>(
+          parsed, std::numeric_limits<size_t>::max()));
+    }();
+    musaStreamCaptureStatus capture_status;
+    AT_MUSA_CHECK(musaStreamIsCapturing(stream, &capture_status));
+    fa->graph_one_stage_current_call_ =
+        (fa->algorithm_ == 3 || fa->algorithm_ == 4) &&
+        capture_status == musaStreamCaptureStatusActive &&
+        static_cast<size_t>(input_size) <= graph_one_stage_max_bytes;
+    if (trace_capture_streams && fa->rank_ == 0 &&
+        capture_status == musaStreamCaptureStatusActive) {
+      std::fprintf(stderr,
+                   "[CUSTOM_AR_CAPTURE_STREAM] handle=%p graph_one_stage=%d "
+                   "round=%u stream=%p numel=%lld bytes=%lld max_bytes=%zu\n",
+                   static_cast<void*>(fa),
+                   fa->graph_one_stage_current_call_ ? 1 : 0,
+                   static_cast<unsigned int>(fa->round + 1),
+                   static_cast<void*>(stream),
+                   static_cast<long long>(inp.numel()),
+                   static_cast<long long>(input_size),
+                   graph_one_stage_max_bytes);
+    }
+  }
+
   auto reg_buffer = reinterpret_cast<void*>(_reg_buffer);
   if (reg_buffer) {
     TORCH_CHECK_LE(input_size, reg_buffer_sz_bytes);
@@ -99,6 +146,16 @@ void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, fptr_t _reg_
 
 void dispose(fptr_t _fa) {
   delete reinterpret_cast<sglang::CustomAllreduce*>(_fa);
+}
+
+void set_algorithm(fptr_t _fa, int64_t algorithm) {
+  TORCH_CHECK(
+      algorithm >= 0 && algorithm <= 4,
+      "custom allreduce algorithm must be 0 (auto), 1 (one-stage), "
+      "2 (optimized two-shot), 3 (Graph-only one-stage), or "
+      "4 (Graph warp8 one-stage with eager generic one-stage)");
+  reinterpret_cast<sglang::CustomAllreduce*>(_fa)->algorithm_ =
+      static_cast<int>(algorithm);
 }
 
 int64_t meta_size() {

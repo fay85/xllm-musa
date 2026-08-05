@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -37,6 +38,7 @@ limitations under the License.
 #include "framework/request/request_state.h"
 #include "scheduler/profile/graph_warmup.h"
 #include "util/rec_model_utils.h"
+#include "util/utils.h"
 
 namespace xllm {
 
@@ -689,8 +691,14 @@ std::shared_ptr<Request> ProfileManager::generate_single_decode_request(
   // per-token decode state. Inject a placeholder bootstrap embedding so the
   // synthetic warmup/profile request takes the same bootstrap path as a real
   // disagg PD decode request instead of reading stale recycled decode state.
+  int64_t target_context_size = model_args.hidden_size();
+  if (util::is_deepseek_v4_model_type(model_args.model_type())) {
+    CHECK_GT(model_args.hc_mult(), 0)
+        << "DeepSeek-V4 graph warmup requires a positive HC multiplier";
+    target_context_size *= model_args.hc_mult();
+  }
   prepare_warmup_decode_sequence(
-      sequence, model_args.hidden_size(), num_speculative_tokens);
+      sequence, target_context_size, num_speculative_tokens);
 
   CHECK(sequence->stage() == SequenceStage::DECODE)
       << "Decode profiling request is not in DECODE stage. total_length: "
@@ -975,6 +983,25 @@ void ProfileManager::warmup_decode_for_graph() {
   int32_t max_context_len = model_args.max_position_embeddings();
   int32_t max_seqs_per_batch = options_.max_seqs_per_batch();
   int32_t decode_seq_len = std::min(16, max_context_len);
+  // Speculative target verification captures a different graph topology from
+  // ordinary one-token decode: C4 must enter sparse TopK and C128 must have at
+  // least one compressed row.  Keep the established short warmup by default,
+  // but allow the MTP validation experiment to capture at its real context
+  // length instead of baking the 16-token materialized-cache fallback into the
+  // only (k+1)-token graph.
+  const int32_t num_speculative_tokens =
+      ::xllm::SpeculativeConfig::get_instance().num_speculative_tokens();
+  if (num_speculative_tokens > 0) {
+    const char* env = std::getenv("XLLM_MTP_GRAPH_WARMUP_DECODE_SEQ_LEN");
+    if (env != nullptr && *env != '\0') {
+      char* end = nullptr;
+      const long requested = std::strtol(env, &end, 10);
+      CHECK(end != env && *end == '\0' && requested > 1)
+          << "XLLM_MTP_GRAPH_WARMUP_DECODE_SEQ_LEN must be an integer > 1";
+      decode_seq_len = static_cast<int32_t>(
+          std::min<long>(requested, static_cast<long>(max_context_len)));
+    }
+  }
 
   std::vector<int32_t> decode_batch_sizes =
       graph_decode_buckets(max_seqs_per_batch, options_.dp_size());

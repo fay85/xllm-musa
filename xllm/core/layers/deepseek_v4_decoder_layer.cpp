@@ -19,6 +19,8 @@ limitations under the License.
 #include <c10/musa/MUSAGuard.h>
 #include <cuda_runtime_api.h>
 #include <musa_runtime_api.h>
+
+#include "kernels/musa/piecewise_capture_hooks.h"
 #endif
 
 #include <glog/logging.h>
@@ -29,6 +31,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "kernels/ops_api.h"
@@ -74,8 +77,8 @@ void trace_dsv4_musa_value(int32_t layer_id,
                            const char* stage,
                            const torch::Tensor& tensor) {
   if (!dsv4_musa_value_trace_enabled() ||
-      !dsv4_musa_value_trace_layer_selected(layer_id) ||
-      !tensor.defined() || tensor.numel() == 0 || tensor.device().is_cpu()) {
+      !dsv4_musa_value_trace_layer_selected(layer_id) || !tensor.defined() ||
+      tensor.numel() == 0 || tensor.device().is_cpu()) {
     return;
   }
   auto value = tensor.detach().to(torch::kFloat32);
@@ -95,8 +98,7 @@ void trace_dsv4_musa_value(int32_t layer_id,
 
 bool dsv4_musa_hc_prefill_bf16_gemm_enabled() {
   static const bool enabled = []() {
-    const char* env =
-        std::getenv("XLLM_DSV4_MUSA_HC_PREFILL_BF16_GEMM");
+    const char* env = std::getenv("XLLM_DSV4_MUSA_HC_PREFILL_BF16_GEMM");
     if (env == nullptr || std::string(env).empty()) {
       // FP32 HC prefill was the largest 2.5K prefill stage on MUSA.  Keeping a
       // persistent BF16 copy of the 24x16384 projection weight moves the GEMM
@@ -111,6 +113,32 @@ bool dsv4_musa_hc_prefill_bf16_gemm_enabled() {
 }
 
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+bool dsv4_musa_piecewise_graph_hc_workspace_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_PIECEWISE_GRAPH_HC_WORKSPACE");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+int64_t dsv4_musa_piecewise_graph_hc_max_tokens() {
+  static const int64_t max_tokens = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_PIECEWISE_GRAPH_HC_MAX_TOKENS");
+    if (env == nullptr || env[0] == '\0') {
+      return int64_t{4};
+    }
+    char* end = nullptr;
+    const long long parsed = std::strtoll(env, &end, 10);
+    return end != env && *end == '\0' && parsed > 0
+               ? static_cast<int64_t>(parsed)
+               : int64_t{4};
+  }();
+  return max_tokens;
+}
+
 constexpr size_t kDecodeProfileBoundaryCount = 7;
 
 struct DecodeProfileConfig {
@@ -119,6 +147,7 @@ struct DecodeProfileConfig {
   bool prefill_enabled = false;
   bool all_layers = true;
   int64_t steps = 1;
+  int64_t prefill_min_tokens = 1;
   std::vector<int32_t> layers;
 };
 
@@ -170,8 +199,7 @@ const DecodeProfileConfig& dsv4_musa_decode_profile_config() {
   static const DecodeProfileConfig config = []() {
     DecodeProfileConfig cfg;
     cfg.decode_enabled = env_enabled("XLLM_DSV4_MUSA_PROFILE_DECODE");
-    cfg.prefill_enabled =
-        env_enabled("XLLM_DSV4_MUSA_PROFILE_LAYER_PREFILL");
+    cfg.prefill_enabled = env_enabled("XLLM_DSV4_MUSA_PROFILE_LAYER_PREFILL");
     cfg.enabled = cfg.decode_enabled || cfg.prefill_enabled;
     if (!cfg.enabled) {
       return cfg;
@@ -186,11 +214,19 @@ const DecodeProfileConfig& dsv4_musa_decode_profile_config() {
       }
     }
 
+    if (const char* min_tokens_env = std::getenv(
+            "XLLM_DSV4_MUSA_PROFILE_LAYER_PREFILL_MIN_TOKENS")) {
+      char* end = nullptr;
+      const long long parsed = std::strtoll(min_tokens_env, &end, 10);
+      if (end != min_tokens_env && *end == '\0' && parsed > 0) {
+        cfg.prefill_min_tokens = parsed;
+      }
+    }
+
     const char* layers_env =
         std::getenv("XLLM_DSV4_MUSA_PROFILE_DECODE_LAYERS");
     if (layers_env == nullptr || std::string(layers_env).empty() ||
-        std::string(layers_env) == "all" ||
-        std::string(layers_env) == "ALL") {
+        std::string(layers_env) == "all" || std::string(layers_env) == "ALL") {
       return cfg;
     }
 
@@ -244,22 +280,20 @@ void emit_decode_profile(int32_t layer_id,
   const float ffn_post_ms = elapsed_ms(5, 6);
   const float total_ms = elapsed_ms(0, 6);
   LOG(INFO) << (state.is_prefill ? "[DSV4_MUSA_PREFILL_LAYER_PROFILE]"
-                                      : "[DSV4_MUSA_PROFILE]")
-            << " device=" << device_id
-            << " layer=" << layer_id << " sample=" << state.emitted
-            << " total_ms=" << total_ms
+                                 : "[DSV4_MUSA_PROFILE]")
+            << " device=" << device_id << " layer=" << layer_id
+            << " sample=" << state.emitted << " total_ms=" << total_ms
             << " attn_prep_ms=" << attn_prep_ms
             << " attention_ms=" << attention_ms
             << " ffn_prep_ms=" << ffn_prep_ms << " gate_ms=" << gate_ms
             << " moe_ms=" << moe_ms << " ffn_post_ms=" << ffn_post_ms;
-  if (state.ffn_prep_detail_recorded ==
-      state.ffn_prep_detail_events.size()) {
+  if (state.ffn_prep_detail_recorded == state.ffn_prep_detail_events.size()) {
     const auto detail_elapsed_ms = [&state](size_t begin, size_t end) {
       float value = 0.0f;
-      const musaError_t status = musaEventElapsedTime(
-          &value,
-          state.ffn_prep_detail_events[begin],
-          state.ffn_prep_detail_events[end]);
+      const musaError_t status =
+          musaEventElapsedTime(&value,
+                               state.ffn_prep_detail_events[begin],
+                               state.ffn_prep_detail_events[end]);
       CHECK_EQ(status, musaSuccess)
           << "Failed to read DeepSeek-V4 FFN-prep detail event: "
           << musaGetErrorString(status);
@@ -283,7 +317,16 @@ DecodeProfileState* begin_decode_profile(int32_t layer_id,
   const auto& cfg = dsv4_musa_decode_profile_config();
   if (!cfg.enabled || (is_prefill && !cfg.prefill_enabled) ||
       (!is_prefill && !cfg.decode_enabled) || !x.defined() || x.dim() == 0 ||
+      (is_prefill && x.size(0) < cfg.prefill_min_tokens) ||
       !dsv4_musa_decode_profile_layer_selected(layer_id)) {
+    return nullptr;
+  }
+
+  // Querying an event while the mapped MUSA stream is under Graph capture is
+  // forbidden by the runtime. The diagnostic warmup flushes its pending
+  // sample before capture; keep the captured production forward free of host
+  // event queries even if a caller requests more than one profile step.
+  if (::xllm::kernel::deepseek_v4_profile_stream_is_capturing()) {
     return nullptr;
   }
 
@@ -355,7 +398,8 @@ void record_decode_profile_boundary(DecodeProfileState* state,
       reinterpret_cast<uintptr_t>(state->events[boundary]));
   if (boundary + 1 == kDecodeProfileBoundaryCount) {
     if (state->synchronous) {
-      const musaError_t sync_status = musaEventSynchronize(state->events.back());
+      const musaError_t sync_status =
+          musaEventSynchronize(state->events.back());
       CHECK_EQ(sync_status, musaSuccess)
           << "Failed to synchronize DeepSeek-V4 prefill layer profile event: "
           << musaGetErrorString(sync_status);
@@ -384,8 +428,8 @@ LayerStageSyncConfig parse_layer_stage_config(const char* env_name) {
     return cfg;
   }
   cfg.enabled = true;
-  if (value == "1" || value == "true" || value == "TRUE" ||
-      value == "all" || value == "ALL") {
+  if (value == "1" || value == "true" || value == "TRUE" || value == "all" ||
+      value == "ALL") {
     cfg.all = true;
     return cfg;
   }
@@ -491,13 +535,12 @@ void trace_layer_stage(int32_t layer_id,
     return;
   }
   if (tensor.defined()) {
-    LOG(INFO) << "[DSV4_MUSA_TRACE] layer=" << layer_id
-              << " stage=" << stage << " shape=" << tensor.sizes()
+    LOG(INFO) << "[DSV4_MUSA_TRACE] layer=" << layer_id << " stage=" << stage
+              << " shape=" << tensor.sizes()
               << " dtype=" << tensor.scalar_type()
               << " device=" << tensor.device();
   } else {
-    LOG(INFO) << "[DSV4_MUSA_TRACE] layer=" << layer_id
-              << " stage=" << stage;
+    LOG(INFO) << "[DSV4_MUSA_TRACE] layer=" << layer_id << " stage=" << stage;
   }
 }
 
@@ -529,11 +572,8 @@ DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
     prefill_parallel_args.tp_group_ = parallel_args.single_rank_group_;
     prefill_attention_ = register_module(
         "prefill_attn",
-        DSAttention(args,
-                    quant_args,
-                    prefill_parallel_args,
-                    options,
-                    layer_id));
+        DSAttention(
+            args, quant_args, prefill_parallel_args, options, layer_id));
   }
 #endif
   attn_norm_ = register_module(
@@ -542,8 +582,7 @@ DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
       "ffn_norm", RMSNorm(hidden_size, args.rms_norm_eps(), options));
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
   moe_mlp_ = register_module(
-      "ffn",
-      DeepseekV4MoE(args, quant_args, parallel_args, options, layer_id));
+      "ffn", DeepseekV4MoE(args, quant_args, parallel_args, options, layer_id));
 #else
   FusedMoEArgs moe_args;
   moe_args.is_gated = true;
@@ -640,6 +679,25 @@ void DeepseekV4DecoderLayerImpl::load_state_dict(const StateDict& state_dict) {
     hc_attn_fn_prefill_ = hc_attn_fn_.to(prefill_dtype).contiguous();
     hc_ffn_fn_prefill_ = hc_ffn_fn_.to(prefill_dtype).contiguous();
   }
+  if (dsv4_musa_piecewise_graph_hc_workspace_enabled()) {
+    // The bs=1 decode graph is the performance-critical bucket.  Prepare its
+    // HC storage while weights are loaded because TorchMUSA cannot allocate a
+    // tensor after stream capture has begun.  Larger eager/piecewise buckets
+    // retain the existing on-demand path below.
+    constexpr int64_t graph_tokens = 1;
+    const int64_t hidden_size = attn_norm_->weight().numel();
+    auto& workspace = hc_graph_workspaces_[graph_tokens];
+    workspace.output = torch::empty({graph_tokens, hidden_size},
+                                    attn_norm_->weight().options());
+    workspace.post =
+        torch::empty({graph_tokens, hc_mult_}, hc_attn_scale_.options());
+    workspace.comb = torch::empty({graph_tokens, hc_mult_, hc_mult_},
+                                  hc_attn_scale_.options());
+    workspace.post_output = torch::empty({graph_tokens, hc_mult_, hidden_size},
+                                         attn_norm_->weight().options());
+    workspace.norm_output = torch::empty({graph_tokens, hidden_size},
+                                         attn_norm_->weight().options());
+  }
 #endif
 }
 
@@ -662,20 +720,30 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
 
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
   const int32_t profile_device_id = x.device().index();
+  // A prefix-cache hit resumes as CHUNKED_PREFILL because its query rows are
+  // only the uncached suffix.  It is still a prefill-shaped forward: keep the
+  // BF16 HC weights and prefill profiling instead of falling through to the
+  // FP32 decode HC path.  The latter costs two large FP32 projections per
+  // layer and made a 1.4K-token cache hit slower than the 2.5K cold prefill.
+  const bool is_prefill_like =
+      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
   auto* decode_profile =
-      begin_decode_profile(layer_id_, x, attn_metadata.is_prefill);
+      begin_decode_profile(layer_id_, x, is_prefill_like);
+#else
+  const bool is_prefill_like =
+      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
 #endif
   trace_layer_stage(layer_id_, "enter", x);
   auto residual_attn = x;
   bool attn_hc_output_is_normalized = false;
   const auto& attn_hc_fn =
-      attn_metadata.is_prefill && hc_attn_fn_prefill_.defined()
+      is_prefill_like && hc_attn_fn_prefill_.defined()
           ? hc_attn_fn_prefill_
           : hc_attn_fn_;
   auto [attn_input, post_attn, comb_attn] =
       hc_pre(x,
              attn_hc_fn,
-             attn_metadata.is_prefill ? hc_attn_fn_ : attn_hc_fn,
+             is_prefill_like ? hc_attn_fn_ : attn_hc_fn,
              hc_attn_scale_,
              hc_attn_base_,
              attn_norm_->weight(),
@@ -684,7 +752,20 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   trace_dsv4_musa_value(layer_id_, "after_attn_hc_pre", attn_input);
   maybe_sync_layer_stage(layer_id_, "after_attn_hc_pre", attn_input);
   if (!attn_hc_output_is_normalized) {
-    attn_input = std::get<0>(attn_norm_->forward(attn_input));
+    std::optional<torch::Tensor> graph_norm_output = std::nullopt;
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    if (dsv4_musa_piecewise_graph_hc_workspace_enabled() &&
+        attn_input.dim() == 2 && attn_input.size(0) > 0 &&
+        attn_input.size(0) <= dsv4_musa_piecewise_graph_hc_max_tokens()) {
+      auto workspace_it = hc_graph_workspaces_.find(attn_input.size(0));
+      CHECK(workspace_it != hc_graph_workspaces_.end() &&
+            workspace_it->second.norm_output.defined())
+          << "piecewise Graph attention RMSNorm workspace is missing";
+      graph_norm_output = workspace_it->second.norm_output;
+    }
+#endif
+    attn_input = std::get<0>(
+        attn_norm_->forward(attn_input, std::nullopt, graph_norm_output));
   }
   trace_layer_stage(layer_id_, "after_attn_norm", attn_input);
   trace_dsv4_musa_value(layer_id_, "after_attn_norm", attn_input);
@@ -712,7 +793,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
     prefill_attention_->set_sequence_parallel_context(
         sequence_parallel_context_);
     active_attention = prefill_attention_;
-  } else if (!attn_metadata.is_prefill && prefill_attention_ &&
+  } else if (!is_prefill_like && prefill_attention_ &&
              dsv4_musa_replicated_decode_attention_enabled()) {
     // SGLang's MUSA decode replicates all 64 attention heads on each EP rank.
     // Use the same already-loaded module here; its h64 MODEL1 AOT removes the
@@ -724,25 +805,89 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
 #else
   DSAttention active_attention = attention_;
 #endif
-  // Keep attention inside the piecewise graph. The normal decode-graph path
-  // already captures this exact attention/TP-allreduce sequence correctly;
-  // moving the whole module to eager created 43 extra graph boundaries per
-  // token. Piecewise isolation is now limited to MegaMoE/EP, whose AOT data
-  // plane contains the capture-sensitive rank-arrival waits.
-  std::tie(attn_output, attn_lse) =
-      active_attention->forward(dsa,
-                                attn_input,
-                                kv_cache,
-                                kv_state,
-                                attn_metadata.is_prefill,
-                                attn_metadata.is_chunked_prefill,
-                                compress_metadata);
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  if (::xllm::runtime::musa::is_piecewise_capture_active() &&
+      !::xllm::runtime::musa::piecewise_moe_only_enabled()) {
+    // TorchMUSA 2.7 rejects output allocation by ATen linear/mm while a
+    // stream is capturing. DSAttention still contains several such
+    // projections even though its custom decode kernels are capture-safe.
+    // Run the complete attention+TP collective eagerly and copy its result
+    // into the stable tensor consumed by the following graph segment.
+    ::xllm::runtime::musa::end_piecewise_capture_segment();
+    std::tie(attn_output, attn_lse) =
+        active_attention->forward(dsa,
+                                  attn_input,
+                                  kv_cache,
+                                  kv_state,
+                                  attn_metadata.is_prefill,
+                                  attn_metadata.is_chunked_prefill,
+                                  compress_metadata);
+    auto stable_attention = active_attention;
+    auto* stable_dsa = &dsa;
+    auto stable_input = attn_input;
+    auto* stable_kv_cache = &kv_cache;
+    auto stable_kv_state = kv_state;
+    const bool stable_is_prefill = attn_metadata.is_prefill;
+    const bool stable_is_chunked_prefill = attn_metadata.is_chunked_prefill;
+    auto stable_compress_metadata = compress_metadata;
+    auto stable_output = attn_output;
+    const std::optional<dsv4_musa_sp::DeepseekV4SPContext> stable_sp_context =
+        sequence_parallel_context_ != nullptr
+            ? std::make_optional(*sequence_parallel_context_)
+            : std::nullopt;
+    ::xllm::runtime::musa::register_piecewise_eager_runner(
+        [stable_attention,
+         stable_dsa,
+         stable_input,
+         stable_kv_cache,
+         stable_kv_state,
+         stable_is_prefill,
+         stable_is_chunked_prefill,
+         stable_compress_metadata,
+         stable_output,
+         stable_sp_context]() mutable {
+          // Model::forward owns the original SP context on its stack and
+          // clears the decoder-layer pointer after capture. Keep a value copy
+          // in this long-lived runner so replicated prefill attention never
+          // observes a dangling context during graph replay.
+          stable_attention->set_sequence_parallel_context(
+              stable_sp_context.has_value() ? &stable_sp_context.value()
+                                            : nullptr);
+          auto [replay_output, replay_lse] =
+              stable_attention->forward(*stable_dsa,
+                                        stable_input,
+                                        *stable_kv_cache,
+                                        stable_kv_state,
+                                        stable_is_prefill,
+                                        stable_is_chunked_prefill,
+                                        stable_compress_metadata);
+          (void)replay_lse;
+          CHECK_EQ(replay_output.sizes(), stable_output.sizes())
+              << "DSAttention eager graph runner changed output shape";
+          stable_output.copy_(replay_output);
+        });
+    ::xllm::runtime::musa::synchronize_piecewise_capture_eager_work();
+    ::xllm::runtime::musa::begin_piecewise_capture_segment();
+    LOG_FIRST_N(INFO, 1)
+        << "DeepSeek V4 attention piecewise eager runner active";
+  } else
+#endif
+  {
+    std::tie(attn_output, attn_lse) =
+        active_attention->forward(dsa,
+                                  attn_input,
+                                  kv_cache,
+                                  kv_state,
+                                  attn_metadata.is_prefill,
+                                  attn_metadata.is_chunked_prefill,
+                                  compress_metadata);
+  }
   (void)attn_lse;
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
   if (sequence_parallel_context_ != nullptr &&
       attn_output.size(0) == sequence_parallel_context_->local_valid_tokens) {
-    attn_output = dsv4_musa_sp::pad_local(
-        attn_output, *sequence_parallel_context_);
+    attn_output =
+        dsv4_musa_sp::pad_local(attn_output, *sequence_parallel_context_);
   }
 #endif
   trace_layer_stage(layer_id_, "after_attention", attn_output);
@@ -764,13 +909,13 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   auto residual_ffn = x;
   bool ffn_hc_output_is_normalized = false;
   const auto& ffn_hc_fn =
-      attn_metadata.is_prefill && hc_ffn_fn_prefill_.defined()
+      is_prefill_like && hc_ffn_fn_prefill_.defined()
           ? hc_ffn_fn_prefill_
           : hc_ffn_fn_;
   auto [ffn_input, post_ffn, comb_ffn] =
       hc_pre(x,
              ffn_hc_fn,
-             attn_metadata.is_prefill ? hc_ffn_fn_ : ffn_hc_fn,
+             is_prefill_like ? hc_ffn_fn_ : ffn_hc_fn,
              hc_ffn_scale_,
              hc_ffn_base_,
              ffn_norm_->weight(),
@@ -782,7 +927,20 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   trace_dsv4_musa_value(layer_id_, "after_ffn_hc_pre", ffn_input);
   maybe_sync_layer_stage(layer_id_, "after_ffn_hc_pre", ffn_input);
   if (!ffn_hc_output_is_normalized) {
-    ffn_input = std::get<0>(ffn_norm_->forward(ffn_input));
+    std::optional<torch::Tensor> graph_norm_output = std::nullopt;
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    if (dsv4_musa_piecewise_graph_hc_workspace_enabled() &&
+        ffn_input.dim() == 2 && ffn_input.size(0) > 0 &&
+        ffn_input.size(0) <= dsv4_musa_piecewise_graph_hc_max_tokens()) {
+      auto workspace_it = hc_graph_workspaces_.find(ffn_input.size(0));
+      CHECK(workspace_it != hc_graph_workspaces_.end() &&
+            workspace_it->second.norm_output.defined())
+          << "piecewise Graph FFN RMSNorm workspace is missing";
+      graph_norm_output = workspace_it->second.norm_output;
+    }
+#endif
+    ffn_input = std::get<0>(
+        ffn_norm_->forward(ffn_input, std::nullopt, graph_norm_output));
   }
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
   record_ffn_prep_detail_boundary(decode_profile, 3);
@@ -794,11 +952,77 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   record_decode_profile_boundary(decode_profile, 3, profile_device_id);
 #endif
 
+  // EP1 shards every expert's intermediate dimension across the TP group and
+  // DeepseekV4MoE finishes with a TP all-reduce.  A token-sharded tensor is
+  // not a valid input to that collective: rank r would reduce its local token
+  // rows with different token rows from every other rank.  Keep attention and
+  // the token-wise HC work sequence-parallel, but restore the global token
+  // order around TP-MoE. The opt-in reduce-scatter path reduces the TP partial
+  // sums directly back into rank-major local token rows; the control retains
+  // the established full all-reduce followed by a local view.
+  const bool sp_globalize_tp_moe =
+      sequence_parallel_context_ != nullptr &&
+      ffn_input.size(0) == sequence_parallel_context_->local_tokens;
+  const bool sp_tp_moe_reduce_scatter =
+      sp_globalize_tp_moe &&
+      env_enabled("XLLM_DSV4_MUSA_SP_TP_MOE_REDUCE_SCATTER") &&
+      !::xllm::runtime::musa::is_piecewise_capture_active();
+  const bool sp_local_gate_overlap =
+      sp_globalize_tp_moe &&
+      env_enabled("XLLM_DSV4_MUSA_SP_LOCAL_GATE_OVERLAP") &&
+      !::xllm::runtime::musa::is_piecewise_capture_active();
+  dsv4_musa_sp::GatherGlobalAsync sp_ffn_gather;
+  if (sp_globalize_tp_moe) {
+    if (sp_local_gate_overlap) {
+      sp_ffn_gather = dsv4_musa_sp::launch_gather_global(
+          ffn_input, *sequence_parallel_context_);
+    } else {
+      ffn_input =
+          dsv4_musa_sp::gather_global(ffn_input, *sequence_parallel_context_);
+      LOG_FIRST_N(INFO, 1)
+          << "[DSV4_MUSA_SP_TP_MOE] gathered global token rows before "
+             "TP-sharded MoE";
+    }
+  }
+
+  torch::Tensor sp_tp_moe_rs_output_buffer;
+  if (sp_tp_moe_reduce_scatter &&
+      env_enabled("XLLM_DSV4_MUSA_SP_TP_MOE_RS_DIRECT_OUTPUT")) {
+    const int64_t padded_global_tokens =
+        sequence_parallel_context_->local_tokens *
+        sequence_parallel_context_->world_size;
+    auto& workspace = sequence_parallel_context_->tp_moe_rs_output_workspace;
+    const std::vector<int64_t> expected_shape = {padded_global_tokens,
+                                                 ffn_input.size(-1)};
+    if (!workspace.defined() ||
+        workspace.sizes() != torch::IntArrayRef(expected_shape) ||
+        workspace.device() != ffn_input.device() ||
+        workspace.scalar_type() != ffn_input.scalar_type()) {
+      workspace = torch::empty(expected_shape, ffn_input.options());
+    }
+    sp_tp_moe_rs_output_buffer = workspace;
+  }
+
   auto ffn_input_2d = ffn_input.reshape({-1, ffn_input.size(-1)});
   std::optional<torch::Tensor> gate_input_ids = std::nullopt;
   if (input_ids.has_value() && input_ids.value().defined()) {
     auto flat_input_ids =
         input_ids.value().reshape({-1}).to(ffn_input.device());
+    if (sp_globalize_tp_moe && !sp_local_gate_overlap &&
+        flat_input_ids.size(0) == sequence_parallel_context_->local_tokens) {
+      if (env_enabled("XLLM_DSV4_MUSA_SP_REUSE_GLOBAL_INPUT_IDS") &&
+          sequence_parallel_context_->global_input_ids.defined() &&
+          sequence_parallel_context_->global_input_ids.numel() ==
+              sequence_parallel_context_->total_tokens) {
+        flat_input_ids =
+            sequence_parallel_context_->global_input_ids.reshape({-1});
+        LOG_FIRST_N(INFO, 1)
+            << "[DSV4_MUSA_SP_INPUT_IDS] reused model-owned global ids";
+      } else {
+        flat_input_ids = dsv4_musa_sp::gather_global(
+            flat_input_ids, *sequence_parallel_context_);
+      }
+    }
     const int64_t token_count = flat_input_ids.size(0);
     const int64_t hidden_rows = ffn_input_2d.size(0);
     if (token_count == hidden_rows) {
@@ -815,21 +1039,197 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
         << "DeepseekV4 hash gate requires input_ids for routing";
   }
   trace_layer_stage(layer_id_, "before_gate", ffn_input_2d);
-  auto [topk_weights, topk_ids] = gate_->forward(ffn_input_2d, gate_input_ids);
-  trace_layer_stage(layer_id_, "after_gate", topk_ids);
-  maybe_sync_layer_stage(layer_id_, "after_gate", topk_ids);
+  bool ran_piecewise_gate_moe = false;
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
-  record_decode_profile_boundary(decode_profile, 4, profile_device_id);
+  if (::xllm::runtime::musa::is_piecewise_capture_active() &&
+      !::xllm::runtime::musa::piecewise_moe_only_enabled()) {
+    // The decode Gate GEMV and fused TopK both allocate their outputs through
+    // ATen, which TorchMUSA 2.7 rejects while a stream is capturing. MegaMoE
+    // immediately following the Gate is already an eager-only EP collective.
+    // Treat the complete Gate+MoE region as one runner instead of creating an
+    // empty graph segment between two eager regions.
+    ::xllm::runtime::musa::end_piecewise_capture_segment();
+    auto [topk_weights, topk_ids] =
+        gate_->forward(ffn_input_2d, gate_input_ids);
+    trace_layer_stage(layer_id_, "after_gate", topk_ids);
+    maybe_sync_layer_stage(layer_id_, "after_gate", topk_ids);
+    record_decode_profile_boundary(decode_profile, 4, profile_device_id);
+    trace_layer_stage(layer_id_, "before_moe", ffn_input);
+    auto moe_output = moe_mlp_->forward_with_selected_experts(
+        ffn_input, topk_weights, topk_ids, input_params);
+    trace_layer_stage(layer_id_, "after_moe", moe_output);
+    trace_dsv4_musa_value(layer_id_, "after_moe", moe_output);
+    maybe_sync_layer_stage(layer_id_, "after_moe", moe_output);
+    record_decode_profile_boundary(decode_profile, 5, profile_device_id);
+
+    auto stable_gate = gate_;
+    auto stable_moe = moe_mlp_;
+    auto stable_ffn_input = ffn_input;
+    auto stable_ffn_input_2d = ffn_input_2d;
+    auto stable_gate_input_ids = gate_input_ids;
+    auto stable_input_params = input_params;
+    auto stable_moe_output = moe_output;
+    ::xllm::runtime::musa::register_piecewise_eager_runner(
+        [stable_gate,
+         stable_moe,
+         stable_ffn_input,
+         stable_ffn_input_2d,
+         stable_gate_input_ids,
+         stable_input_params,
+         stable_moe_output]() mutable {
+          auto [replay_topk_weights, replay_topk_ids] =
+              stable_gate->forward(stable_ffn_input_2d, stable_gate_input_ids);
+          auto replay_output =
+              stable_moe->forward_with_selected_experts(stable_ffn_input,
+                                                        replay_topk_weights,
+                                                        replay_topk_ids,
+                                                        stable_input_params);
+          CHECK(replay_output.defined())
+              << "Gate+MoE eager graph runner returned undefined output";
+          CHECK_EQ(replay_output.sizes(), stable_moe_output.sizes())
+              << "Gate+MoE eager graph runner changed output shape";
+          stable_moe_output.copy_(replay_output);
+        });
+    ::xllm::runtime::musa::synchronize_piecewise_capture_eager_work();
+    ::xllm::runtime::musa::begin_piecewise_capture_segment();
+    ffn_input = moe_output;
+    ran_piecewise_gate_moe = true;
+    LOG_FIRST_N(INFO, 1)
+        << "DeepSeek V4 Gate+MoE piecewise eager runner active";
+  }
 #endif
-  trace_layer_stage(layer_id_, "before_moe", ffn_input);
-  ffn_input = moe_mlp_->forward_with_selected_experts(
-      ffn_input, topk_weights, topk_ids, input_params);
-  trace_layer_stage(layer_id_, "after_moe", ffn_input);
-  trace_dsv4_musa_value(layer_id_, "after_moe", ffn_input);
-  maybe_sync_layer_stage(layer_id_, "after_moe", ffn_input);
+  if (!ran_piecewise_gate_moe) {
+    auto [topk_weights, topk_ids] =
+        gate_->forward(ffn_input_2d, gate_input_ids);
+    if (sp_local_gate_overlap) {
+      ffn_input = dsv4_musa_sp::finish_gather_global(
+          std::move(sp_ffn_gather), *sequence_parallel_context_);
+      ffn_input_2d = ffn_input.reshape({-1, ffn_input.size(-1)});
+      CHECK_EQ(topk_weights.scalar_type(), torch::kFloat32)
+          << "packed SP routing expects FP32 weights";
+      CHECK_EQ(topk_ids.scalar_type(), torch::kInt32)
+          << "packed SP routing expects int32 ids";
+      CHECK_EQ(topk_weights.sizes(), topk_ids.sizes());
+      const int64_t route_width = topk_weights.size(-1);
+      auto packed_local_routes =
+          torch::cat({topk_weights.contiguous(),
+                      topk_ids.contiguous().view(torch::kFloat32)},
+                     /*dim=*/-1);
+      auto packed_global_routes = dsv4_musa_sp::gather_global(
+          packed_local_routes, *sequence_parallel_context_);
+      topk_weights = packed_global_routes
+                         .slice(/*dim=*/-1,
+                                /*start=*/0,
+                                /*end=*/route_width)
+                         .contiguous();
+      topk_ids = packed_global_routes
+                     .slice(/*dim=*/-1,
+                            /*start=*/route_width,
+                            /*end=*/2 * route_width)
+                     .contiguous()
+                     .view(torch::kInt32);
+      LOG_FIRST_N(INFO, 1)
+          << "[DSV4_MUSA_SP_LOCAL_GATE] overlapped hidden all-gather with "
+             "local-token gate and gathered packed routes";
+    }
+    trace_layer_stage(layer_id_, "after_gate", topk_ids);
+    maybe_sync_layer_stage(layer_id_, "after_gate", topk_ids);
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
-  record_decode_profile_boundary(decode_profile, 5, profile_device_id);
+    record_decode_profile_boundary(decode_profile, 4, profile_device_id);
 #endif
+    trace_layer_stage(layer_id_, "before_moe", ffn_input);
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    if (::xllm::runtime::musa::is_piecewise_capture_active() &&
+        ::xllm::runtime::musa::piecewise_whole_moe_runner_enabled()) {
+      // Gate/TopK are graph-safe in the narrow EP8 configuration.  End the
+      // segment after them and run the complete MoE eagerly so routed and
+      // shared experts may overlap entirely inside this runner.  In
+      // particular, no event from an uncaptured stream is consumed by a
+      // captured graph, which MUSA ThreadLocal capture rejects.
+      ::xllm::runtime::musa::end_piecewise_capture_segment();
+      auto moe_output = moe_mlp_->forward_with_selected_experts(
+          ffn_input, topk_weights, topk_ids, input_params);
+      auto stable_moe = moe_mlp_;
+      auto stable_ffn_input = ffn_input;
+      auto stable_topk_weights = topk_weights;
+      auto stable_topk_ids = topk_ids;
+      auto stable_input_params = input_params;
+      auto stable_moe_output = moe_output;
+      ::xllm::runtime::musa::register_piecewise_eager_runner(
+          [stable_moe,
+           stable_ffn_input,
+           stable_topk_weights,
+           stable_topk_ids,
+           stable_input_params,
+           stable_moe_output]() mutable {
+            auto replay_output =
+                stable_moe->forward_with_selected_experts(stable_ffn_input,
+                                                          stable_topk_weights,
+                                                          stable_topk_ids,
+                                                          stable_input_params);
+            CHECK(replay_output.defined())
+                << "whole-MoE eager graph runner returned undefined output";
+            CHECK_EQ(replay_output.sizes(), stable_moe_output.sizes())
+                << "whole-MoE eager graph runner changed output shape";
+            stable_moe_output.copy_(replay_output);
+          });
+      ::xllm::runtime::musa::synchronize_piecewise_capture_eager_work();
+      ::xllm::runtime::musa::begin_piecewise_capture_segment();
+      ffn_input = moe_output;
+      LOG_FIRST_N(INFO, 1)
+          << "DeepSeek V4 whole-MoE piecewise eager runner active";
+    } else {
+      ffn_input =
+          moe_mlp_->forward_with_selected_experts(ffn_input,
+                                                  topk_weights,
+                                                  topk_ids,
+                                                  input_params,
+                                                  sp_tp_moe_reduce_scatter,
+                                                  sp_tp_moe_rs_output_buffer);
+    }
+#else
+    ffn_input = moe_mlp_->forward_with_selected_experts(
+        ffn_input, topk_weights, topk_ids, input_params);
+#endif
+    trace_layer_stage(layer_id_, "after_moe", ffn_input);
+    trace_dsv4_musa_value(layer_id_, "after_moe", ffn_input);
+    maybe_sync_layer_stage(layer_id_, "after_moe", ffn_input);
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    record_decode_profile_boundary(decode_profile, 5, profile_device_id);
+#endif
+  }
+  if (sp_globalize_tp_moe) {
+    if (sp_tp_moe_reduce_scatter) {
+      const int64_t padded_global_tokens =
+          sequence_parallel_context_->local_tokens *
+          sequence_parallel_context_->world_size;
+      auto reduce_input =
+          sp_tp_moe_rs_output_buffer.defined() &&
+                  ffn_input.data_ptr() == sp_tp_moe_rs_output_buffer.data_ptr()
+              ? sp_tp_moe_rs_output_buffer
+          : ffn_input.size(0) == padded_global_tokens
+              ? ffn_input.contiguous()
+              : dsv4_musa_sp::pad_local_piecewise_safe(ffn_input,
+                                                       padded_global_tokens);
+      auto output_shape = reduce_input.sizes().vec();
+      output_shape[0] = sequence_parallel_context_->local_tokens;
+      auto reduced_local = torch::empty(output_shape, reduce_input.options());
+      sequence_parallel_context_->process_group->reduce_scatter(reduce_input,
+                                                                reduced_local);
+      ffn_input = reduced_local;
+      LOG_FIRST_N(INFO, 1)
+          << "[DSV4_MUSA_SP_TP_MOE_RS] reduced TP partial MoE output "
+             "directly to the local token shard";
+      if (sp_tp_moe_rs_output_buffer.defined()) {
+        LOG_FIRST_N(INFO, 1)
+            << "[DSV4_MUSA_SP_TP_MOE_RS_DIRECT] fused restore wrote the "
+               "padded collective input without a full-tensor copy";
+      }
+    } else {
+      ffn_input =
+          dsv4_musa_sp::local_shard(ffn_input, *sequence_parallel_context_);
+    }
+  }
   x = hc_post(ffn_input, residual_ffn, post_ffn, comb_ffn);
   trace_layer_stage(layer_id_, "after_ffn_hc_post", x);
   trace_dsv4_musa_value(layer_id_, "after_ffn_hc_post", x);
@@ -860,6 +1260,29 @@ DeepseekV4DecoderLayerImpl::hc_pre(const torch::Tensor& x,
   params.hc_sinkhorn_iters = hc_sinkhorn_iters_;
   params.norm_eps = norm_eps_;
   params.hc_eps = hc_eps_;
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  const int64_t graph_tokens =
+      x.dim() == 3 && x.size(1) == hc_mult_ && x.size(2) > 0 ? x.size(0) : 0;
+  if (dsv4_musa_piecewise_graph_hc_workspace_enabled() && graph_tokens > 0 &&
+      graph_tokens <= dsv4_musa_piecewise_graph_hc_max_tokens()) {
+    auto [it, inserted] =
+        hc_graph_workspaces_.try_emplace(graph_tokens, HcGraphWorkspace{});
+    auto& workspace = it->second;
+    if (inserted || !workspace.output.defined()) {
+      workspace.output = torch::empty({graph_tokens, x.size(2)}, x.options());
+      workspace.post =
+          torch::empty({graph_tokens, hc_mult_}, hc_scale.options());
+      workspace.comb =
+          torch::empty({graph_tokens, hc_mult_, hc_mult_}, hc_scale.options());
+      workspace.post_output = torch::empty_like(x);
+      workspace.norm_output =
+          torch::empty({graph_tokens, x.size(2)}, x.options());
+    }
+    params.output = workspace.output;
+    params.post = workspace.post;
+    params.comb = workspace.comb;
+  }
+#endif
   auto output = kernel::hc_pre(params);
   if (output_is_normalized != nullptr) {
     *output_is_normalized = params.output_is_normalized;
@@ -872,12 +1295,33 @@ torch::Tensor DeepseekV4DecoderLayerImpl::hc_post(const torch::Tensor& x,
                                                   const torch::Tensor& post,
                                                   const torch::Tensor& comb) {
   kernel::HcPostParams params;
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  torch::Tensor graph_post_output;
+  const int64_t graph_tokens =
+      residual.dim() == 3 && residual.size(1) == hc_mult_ ? residual.size(0)
+                                                          : 0;
+  if (dsv4_musa_piecewise_graph_hc_workspace_enabled() && graph_tokens > 0 &&
+      graph_tokens <= dsv4_musa_piecewise_graph_hc_max_tokens()) {
+    auto it = hc_graph_workspaces_.find(graph_tokens);
+    CHECK(it != hc_graph_workspaces_.end() && it->second.post_output.defined())
+        << "piecewise Graph HC post workspace was not prepared by hc_pre";
+    graph_post_output = it->second.post_output;
+  }
+#endif
   if (x.dim() == 2 && residual.dim() == 3 && post.dim() == 2 &&
       comb.dim() == 3) {
     params.x = x.unsqueeze(0);
     params.residual = residual.unsqueeze(0);
     params.post = post.unsqueeze(0);
     params.comb = comb.unsqueeze(0);
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    if (graph_post_output.defined()) {
+      // kernel::hc_post flattens the wrapper dimension before calling the
+      // fused kernel, so its optional output must match the flattened
+      // [tokens, hc_mult, hidden] residual rather than the temporary 4-D view.
+      params.output = graph_post_output;
+    }
+#endif
     return kernel::hc_post(params).squeeze(0);
   }
 
@@ -885,6 +1329,11 @@ torch::Tensor DeepseekV4DecoderLayerImpl::hc_post(const torch::Tensor& x,
   params.residual = residual;
   params.post = post;
   params.comb = comb;
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+  if (graph_post_output.defined()) {
+    params.output = graph_post_output;
+  }
+#endif
   return kernel::hc_post(params);
 }
 

@@ -16,6 +16,7 @@ limitations under the License.
 #include "block_manager_pool.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 
 #include "block_manager_impl.h"
@@ -30,11 +31,18 @@ limitations under the License.
 
 namespace xllm {
 
+namespace {
+
+constexpr size_t kMaxCompositePrefixCacheEntries = 64;
+
+}  // namespace
+
 BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
     : options_(options) {
   CHECK(dp_size > 0) << "dp_size must be greater than 0";
   block_managers_.reserve(dp_size);
   single_block_managers_.reserve(dp_size);
+  composite_prefix_caches_.resize(dp_size);
 
   BlockManager::Options block_options;
   block_options.num_blocks(options_.num_blocks())
@@ -102,6 +110,16 @@ BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
   }
   swap_block_transfer_infos_.clear();
   swap_block_transfer_infos_.resize(block_managers_.size());
+}
+
+BlockManagerPool::~BlockManagerPool() {
+  // Composite prefix entries own shared Block handles backed by the
+  // sub-managers in block_managers_.  The declaration order otherwise tears
+  // down block_managers_ before composite_prefix_caches_, leaving both the
+  // logical usage accounting and Block::manager() lifetime invalid.  Release
+  // cache-owned KV and compressor-state blocks while both allocator families
+  // are still alive.
+  composite_prefix_caches_.clear();
 }
 
 int32_t BlockManagerPool::get_manager_with_max_free_blocks() const {
@@ -187,7 +205,7 @@ void BlockManagerPool::deallocate(Sequence* sequence) {
   int32_t dp_rank = get_dp_rank(sequence);
 
   if (block_managers_[dp_rank]->is_composite()) {
-    // TODO: not supporte prefix cache for composite manager yet.
+    discard_pending_composite_prefix(sequence, dp_rank);
     block_managers_[dp_rank]->deallocate_sequence(sequence);
     deallocate_single_block(sequence, dp_rank);
     sequence->reset();
@@ -200,6 +218,235 @@ void BlockManagerPool::deallocate(Sequence* sequence) {
   deallocate_single_block(sequence, dp_rank);
   // release the blocks after prefix cache insertion
   sequence->reset();
+}
+
+bool BlockManagerPool::evict_oldest_composite_prefix(int32_t dp_rank) {
+  CHECK_GE(dp_rank, 0);
+  CHECK_LT(static_cast<size_t>(dp_rank), composite_prefix_caches_.size());
+  CompositePrefixCache& cache = composite_prefix_caches_[dp_rank];
+  if (cache.empty()) {
+    return false;
+  }
+  auto oldest = cache.end();
+  for (auto iter = cache.begin(); iter != cache.end(); ++iter) {
+    if (!iter->second.ready) {
+      continue;
+    }
+    if (oldest == cache.end() ||
+        iter->second.last_access < oldest->second.last_access) {
+      oldest = iter;
+    }
+  }
+  if (oldest == cache.end()) {
+    return false;
+  }
+  cache.erase(oldest);
+  return true;
+}
+
+bool BlockManagerPool::try_restore_composite_prefix(Sequence* sequence,
+                                                    int32_t dp_rank) {
+  CHECK(sequence != nullptr);
+  if (!options_.enable_prefix_cache()) {
+    return false;
+  }
+  auto* manager =
+      dynamic_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
+  CHECK(manager != nullptr);
+
+  const size_t block_size = static_cast<size_t>(options_.block_size());
+  sequence->update_block_hashes(static_cast<uint32_t>(block_size),
+                                options_.hasher_type());
+  const size_t full_blocks =
+      std::min(sequence->tokens().size() / block_size,
+               sequence->block_hashes().size());
+  CompositePrefixCache& cache = composite_prefix_caches_[dp_rank];
+  for (size_t block_count = full_blocks; block_count > 0; --block_count) {
+    const size_t prefix_tokens = block_count * block_size;
+    if (prefix_tokens >= sequence->tokens().size()) {
+      continue;
+    }
+    const XXH3Key& key = sequence->block_hashes()[block_count - 1];
+    auto iter = cache.find(key);
+    if (iter == cache.end() || !iter->second.ready ||
+        iter->second.prefix_tokens != prefix_tokens ||
+        !iter->second.compressor_state_block.is_valid()) {
+      continue;
+    }
+
+    std::vector<BlockTransferInfo>& copy_infos =
+        swap_block_transfer_infos_[dp_rank];
+    const size_t original_copy_count = copy_infos.size();
+    if (!manager->restore_prefix_blocks(
+            sequence, prefix_tokens, iter->second.blocks, &copy_infos)) {
+      copy_infos.erase(copy_infos.begin() + original_copy_count,
+                       copy_infos.end());
+      continue;
+    }
+    CHECK(sequence->has_single_block_id());
+    copy_infos.emplace_back(iter->second.compressor_state_block.id(),
+                            sequence->get_single_block_id(),
+                            kDsv4CompressorStateGroup);
+    iter->second.last_access = ++composite_prefix_access_counter_;
+    COUNTER_ADD(prefix_cache_match_length_total, prefix_tokens);
+    LOG(INFO) << "DeepSeek V4 composite prefix cache hit: dp_rank=" << dp_rank
+              << ", prefix_tokens=" << prefix_tokens
+              << ", state_src_block="
+              << iter->second.compressor_state_block.id()
+              << ", state_dst_block=" << sequence->get_single_block_id();
+    return true;
+  }
+  return false;
+}
+
+void BlockManagerPool::prepare_composite_prefix(Sequence* sequence,
+                                                int32_t dp_rank,
+                                                size_t max_computed_tokens) {
+  CHECK(sequence != nullptr);
+  if (!options_.enable_prefix_cache() ||
+      sequence->kv_state().kv_cache_tokens_num() != 0 ||
+      sequence->kv_state().prefix_state_snapshot_block_id() >= 0) {
+    return;
+  }
+  const double prefix_rate =
+      KVCacheConfig::get_instance().dsv4_prefix_cache_rate();
+  if (!(prefix_rate > 0.0 && prefix_rate < 1.0)) {
+    return;
+  }
+
+  const size_t block_size = static_cast<size_t>(options_.block_size());
+  const size_t prompt_tokens = sequence->num_prompt_tokens();
+  // The state snapshot is derived inside the one-shot prefill compressor.
+  // Do not publish a target for chunked prefill: later chunks start with a
+  // non-zero KV offset and need a different state-snapshot protocol.
+  if (max_computed_tokens < prompt_tokens) {
+    return;
+  }
+  const size_t prefix_tokens =
+      static_cast<size_t>(static_cast<double>(prompt_tokens) * prefix_rate) /
+      block_size * block_size;
+  if (prefix_tokens == 0 || prefix_tokens >= prompt_tokens) {
+    return;
+  }
+  sequence->update_block_hashes(static_cast<uint32_t>(block_size),
+                                options_.hasher_type());
+  const size_t block_count = prefix_tokens / block_size;
+  if (sequence->block_hashes().size() < block_count) {
+    return;
+  }
+  const XXH3Key key = sequence->block_hashes()[block_count - 1];
+  CompositePrefixCache& cache = composite_prefix_caches_[dp_rank];
+  if (cache.find(key) != cache.end()) {
+    return;
+  }
+
+  auto* manager =
+      dynamic_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
+  CHECK(manager != nullptr);
+  std::vector<std::vector<Block>> snapshot;
+  if (!manager->snapshot_prefix_blocks(sequence, prefix_tokens, &snapshot)) {
+    return;
+  }
+  while ((cache.size() >= kMaxCompositePrefixCacheEntries ||
+          single_block_managers_[dp_rank]->num_free_blocks() == 0) &&
+         evict_oldest_composite_prefix(dp_rank)) {
+  }
+  std::vector<Block> state_blocks =
+      single_block_managers_[dp_rank]->allocate(/*num_blocks=*/1);
+  if (state_blocks.size() != 1) {
+    LOG(WARNING) << "Skip DeepSeek V4 prefix snapshot: no compressor-state "
+                    "block is available.";
+    return;
+  }
+
+  CompositePrefixCacheEntry entry;
+  entry.prefix_tokens = prefix_tokens;
+  entry.blocks = std::move(snapshot);
+  entry.compressor_state_block = std::move(state_blocks[0]);
+  entry.last_access = ++composite_prefix_access_counter_;
+  const int32_t state_block_id = entry.compressor_state_block.id();
+  cache.emplace(key, std::move(entry));
+  sequence->kv_state().set_prefix_state_snapshot(state_block_id,
+                                                 prefix_tokens);
+  LOG(INFO) << "Prepared DeepSeek V4 composite prefix snapshot: dp_rank="
+            << dp_rank << ", configured_rate=" << prefix_rate
+            << ", prompt_tokens=" << prompt_tokens
+            << ", aligned_prefix_tokens=" << prefix_tokens
+            << ", state_block=" << state_block_id;
+}
+
+void BlockManagerPool::cache_composite_prefix(Sequence* sequence,
+                                              int32_t dp_rank) {
+  CHECK(sequence != nullptr);
+  const int32_t state_block_id =
+      sequence->kv_state().prefix_state_snapshot_block_id();
+  const size_t prefix_tokens =
+      sequence->kv_state().prefix_state_snapshot_tokens();
+  if (!options_.enable_prefix_cache() || state_block_id < 0 ||
+      prefix_tokens == 0) {
+    return;
+  }
+  const size_t block_size = static_cast<size_t>(options_.block_size());
+  if (prefix_tokens % block_size != 0 ||
+      sequence->kv_state().kv_cache_tokens_num() < prefix_tokens) {
+    return;
+  }
+  sequence->update_block_hashes(static_cast<uint32_t>(block_size),
+                                options_.hasher_type());
+  const size_t block_count = prefix_tokens / block_size;
+  if (sequence->block_hashes().size() < block_count) {
+    return;
+  }
+  CompositePrefixCache& cache = composite_prefix_caches_[dp_rank];
+  const XXH3Key key = sequence->block_hashes()[block_count - 1];
+  auto iter = cache.find(key);
+  if (iter != cache.end() &&
+      iter->second.compressor_state_block.id() == state_block_id) {
+    iter->second.ready = true;
+    iter->second.last_access = ++composite_prefix_access_counter_;
+    LOG(INFO) << "Activated DeepSeek V4 composite prefix snapshot: dp_rank="
+              << dp_rank << ", prefix_tokens=" << prefix_tokens
+              << ", state_block=" << state_block_id;
+    sequence->kv_state().clear_prefix_state_snapshot();
+    return;
+  }
+  LOG(WARNING) << "Discarding unmatched DeepSeek V4 prefix snapshot: dp_rank="
+               << dp_rank << ", prefix_tokens=" << prefix_tokens
+               << ", state_block=" << state_block_id;
+  discard_pending_composite_prefix(sequence, dp_rank);
+}
+
+void BlockManagerPool::discard_pending_composite_prefix(Sequence* sequence,
+                                                        int32_t dp_rank) {
+  CHECK(sequence != nullptr);
+  const int32_t state_block_id =
+      sequence->kv_state().prefix_state_snapshot_block_id();
+  if (state_block_id < 0) {
+    return;
+  }
+  CompositePrefixCache& cache = composite_prefix_caches_[dp_rank];
+  for (auto iter = cache.begin(); iter != cache.end(); ++iter) {
+    if (!iter->second.ready &&
+        iter->second.compressor_state_block.id() == state_block_id) {
+      cache.erase(iter);
+      break;
+    }
+  }
+  sequence->kv_state().clear_prefix_state_snapshot();
+}
+
+size_t BlockManagerPool::composite_prefix_cache_blocks(int32_t dp_rank) const {
+  CHECK_GE(dp_rank, 0);
+  CHECK_LT(static_cast<size_t>(dp_rank), composite_prefix_caches_.size());
+  size_t blocks = 0;
+  const size_t block_size = static_cast<size_t>(options_.block_size());
+  for (const auto& item : composite_prefix_caches_[dp_rank]) {
+    if (!item.second.ready) {
+      continue;
+    }
+    blocks += item.second.prefix_tokens / block_size;
+  }
+  return blocks;
 }
 
 std::vector<std::vector<BlockTransferInfo>>*
@@ -227,16 +474,28 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
   AUTO_COUNTER(allocate_blocks_latency_seconds);
   DCHECK(sequence != nullptr);
   int32_t dp_rank = get_dp_rank(sequence);
-  const bool started_empty = sequence->kv_state().num_kv_blocks() == 0;
+  const bool is_composite = block_managers_[dp_rank]->is_composite();
+  const bool started_empty =
+      is_composite ? sequence->kv_state().composite_blocks().empty()
+                   : sequence->kv_state().num_kv_blocks() == 0;
   const bool needs_single_block = !sequence->has_single_block_id();
   if (needs_single_block && !allocate_single_block(sequence, dp_rank)) {
     return false;
   }
 
-  if (block_managers_[dp_rank]->is_composite()) {
-    // TODO: not supporte prefix cache for composite manager yet.
+  if (is_composite) {
+    const size_t original_copy_count =
+        swap_block_transfer_infos_[dp_rank].size();
+    if (started_empty) {
+      try_restore_composite_prefix(sequence, dp_rank);
+    }
     if (!block_managers_[dp_rank]->allocate_for_sequence(sequence,
                                                          num_tokens)) {
+      block_managers_[dp_rank]->deallocate_sequence(sequence);
+      sequence->kv_state().reset();
+      auto& copy_infos = swap_block_transfer_infos_[dp_rank];
+      copy_infos.erase(copy_infos.begin() + original_copy_count,
+                       copy_infos.end());
       if (needs_single_block) {
         deallocate_single_block(sequence, dp_rank);
       }
@@ -410,7 +669,7 @@ void BlockManagerPool::allocate_shared(Sequence* sequence) {
 void BlockManagerPool::cache(Sequence* sequence) {
   int32_t dp_rank = get_dp_rank(sequence);
   if (block_managers_[dp_rank]->is_composite()) {
-    // Prefix cache is not supported for CompositeBlockManager yet.
+    cache_composite_prefix(sequence, dp_rank);
     return;
   }
   sequence->update_block_hashes(static_cast<uint32_t>(options_.block_size()),
@@ -432,7 +691,7 @@ void BlockManagerPool::cache(Sequence* sequence, size_t num_tokens) {
   }
   int32_t dp_rank = get_dp_rank(sequence);
   if (block_managers_[dp_rank]->is_composite()) {
-    // Prefix cache is not supported for CompositeBlockManager yet.
+    prepare_composite_prefix(sequence, dp_rank, num_tokens);
     return;
   }
 
@@ -490,8 +749,8 @@ std::vector<size_t> BlockManagerPool::num_blocks_in_prefix_cache() const {
   }
   for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
     if (block_managers_[dp_rank]->is_composite()) {
-      // CompositeBlockManager does not support prefix-cache stats yet.
-      num_blocks_in_prefix_cache[dp_rank] = 0;
+      num_blocks_in_prefix_cache[dp_rank] =
+          composite_prefix_cache_blocks(static_cast<int32_t>(dp_rank));
       continue;
     }
     num_blocks_in_prefix_cache[dp_rank] =

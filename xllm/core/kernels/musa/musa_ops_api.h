@@ -29,15 +29,24 @@ limitations under the License.
 namespace xllm::kernel::musa {
 
 // Replace negative schedule-overlap token placeholders on the current MUSA
-// stream. Returns false when the tensor contract is unsupported so the caller
-// can retain its compatibility fallback.
-bool replace_token(torch::Tensor& dst, const torch::Tensor& src);
+// stream. An explicit stream may be supplied by the runtime when CUDA-compat
+// and native-MUSA current-stream state must not be assumed to match. Returns
+// false when the tensor contract is unsupported so the caller can retain its
+// compatibility fallback.
+bool replace_token(torch::Tensor& dst,
+                   const torch::Tensor& src,
+                   void* explicit_stream = nullptr);
 
 // Pad a contiguous local prefill-SP shard on the current MUSA stream without
 // routing through the MUDNN Fill composite. The prefix is copied byte-exactly
 // and all appended rows are zero.
 torch::Tensor deepseek_v4_sp_pad_local(const torch::Tensor& input,
                                        int64_t padded_rows);
+
+// Address-stable variant used by piecewise Graph eager runners. The caller
+// owns a contiguous output whose leading dimension is padded_rows.
+void deepseek_v4_sp_pad_local_out(const torch::Tensor& input,
+                                  torch::Tensor& output);
 
 // Port of SGLang's DeepSeek-V4 h512/r64 fused query RMSNorm + RoPE path.
 // The operation updates a contiguous BF16 [tokens, heads, 512] query in place
@@ -67,15 +76,14 @@ bool deepseek_v4_rope_hadamard_inplace(torch::Tensor& query,
 // Update the persistent C4 compressor state on the current MUSA stream. At a
 // compression boundary, pooled_kv/pooled_score receive the exact contiguous
 // candidates consumed by the existing Torch softmax/multiply/sum path.
-bool deepseek_v4_compress_c4_update_and_prepare(
-    torch::Tensor& kv_state,
-    torch::Tensor& score_state,
-    const torch::Tensor& kv_step,
-    const torch::Tensor& score_step,
-    const torch::Tensor& ape,
-    int64_t absolute_position,
-    torch::Tensor& pooled_kv,
-    torch::Tensor& pooled_score);
+bool deepseek_v4_compress_c4_update_and_prepare(torch::Tensor& kv_state,
+                                                torch::Tensor& score_state,
+                                                const torch::Tensor& kv_step,
+                                                const torch::Tensor& score_step,
+                                                const torch::Tensor& ape,
+                                                int64_t absolute_position,
+                                                torch::Tensor& pooled_kv,
+                                                torch::Tensor& pooled_score);
 
 // Compute the C4 boundary weighted reduction for exactly eight FP32 rows on
 // the current MUSA stream. The softmax remains in Torch so this helper only
@@ -149,6 +157,41 @@ deepseek_v4_fp8_moe_quant_prepare(const torch::Tensor& input,
                                   int64_t alignment_m,
                                   int64_t max_padded_assignments);
 
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+deepseek_v4_fp8_moe_scatter_prepare(const torch::Tensor& input_fp8,
+                                    const torch::Tensor& input_scale,
+                                    const torch::Tensor& sorted_assignment,
+                                    const torch::Tensor& expert_counts,
+                                    int64_t topk,
+                                    int64_t alignment_m,
+                                    int64_t max_padded_assignments);
+
+// Single-token TP MoE preparation for Mate's masked grouped GEMM. The input is
+// quantized once and scattered only to the selected expert slots. The returned
+// tensors have shapes [experts, 1, hidden], [experts, 1, hidden / 128], and
+// [experts], respectively.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v4_fp8_moe_masked_decode_prepare(const torch::Tensor& input,
+                                          const torch::Tensor& local_ids,
+                                          int64_t num_experts);
+
+torch::Tensor deepseek_v4_fp8_moe_gemv_decode(
+    const torch::Tensor& input,
+    const torch::Tensor& local_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& w13,
+    const torch::Tensor& w13_scale,
+    const torch::Tensor& w2,
+    const torch::Tensor& w2_scale,
+    const torch::Tensor& activated_workspace,
+    const torch::Tensor& routed_output_workspace,
+    const torch::Tensor& output_workspace,
+    double swiglu_limit);
+
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v4_fp8_moe_swiglu_quantize(
     const torch::Tensor& gate_up,
     const torch::Tensor& ragged_tokens_info,
@@ -162,7 +205,8 @@ torch::Tensor deepseek_v4_fp8_moe_restore(
 torch::Tensor deepseek_v4_fp8_moe_restore_combine(
     const torch::Tensor& sorted_output,
     const torch::Tensor& route_to_padded,
-    const torch::Tensor& topk_weights);
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& output);
 
 // Quantize low-token DeepSeek-V4 activations directly into the MegaMoE
 // symmetric buffer and copy routing metadata in the same launch. Returns false
@@ -183,7 +227,8 @@ torch::Tensor deepseek_v4_hc_head(
     const torch::Tensor& base,
     double norm_eps,
     double hc_eps,
-    const std::optional<torch::Tensor>& output = std::nullopt);
+    const std::optional<torch::Tensor>& output = std::nullopt,
+    const std::optional<torch::Tensor>& workspace = std::nullopt);
 
 // TP8 DeepSeek-V4 decode wo_a: [1, 1, 4096] x [1, 1024, 4096]^T.
 // Returns an undefined tensor when the exact MUSA/BF16 contract is not met so
@@ -191,6 +236,17 @@ torch::Tensor deepseek_v4_hc_head(
 torch::Tensor deepseek_v4_wo_a_m1(
     const torch::Tensor& input,
     const torch::Tensor& weight,
+    const torch::Tensor& head_scales,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
+// TP8 DeepSeek-V4 shared-expert M=1 path. Fuses gate/up GEMV with SwiGLU,
+// then uses a short-reduction GEMV for the local down projection.
+torch::Tensor deepseek_v4_shared_expert_m1(
+    const torch::Tensor& input,
+    const torch::Tensor& gate_up_weight,
+    const torch::Tensor& down_weight,
+    double swiglu_limit,
+    const std::optional<torch::Tensor>& intermediate = std::nullopt,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
 // BF16xBF16 -> FP32 router projection backed by Mate gemm_ops::bmm_fp16.

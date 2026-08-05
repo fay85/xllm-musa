@@ -41,6 +41,14 @@ void* get_musa_tvmffi_stream_handle(const torch::Device& device);
 
 void wait_musa_ffi_stream_for_current(const torch::Device& device);
 
+// Split form of wait_current_musa_stream_for_ffi().  Piecewise graph replay
+// records completion from its eager FFI runner, while the following captured
+// graph segment owns the current-stream wait node.
+void record_musa_ffi_completion_event(const torch::Device& device);
+
+void wait_current_musa_stream_for_recorded_ffi_event(
+    const torch::Device& device);
+
 void wait_current_musa_stream_for_ffi(const torch::Device& device);
 
 void sync_current_musa_stream(const torch::Device& device);

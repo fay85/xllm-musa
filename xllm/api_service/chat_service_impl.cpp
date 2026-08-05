@@ -254,7 +254,6 @@ bool send_delta_to_client_brpc(
   for (const auto& seq_output : output.outputs) {
     const auto& index = seq_output.index;
     std::string cur_text = seq_output.text;
-
     if (first_message_sent->find(index) == first_message_sent->end()) {
       response.Clear();
       response.set_object("chat.completion.chunk");

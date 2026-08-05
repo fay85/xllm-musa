@@ -100,6 +100,12 @@ DeepseekV4GateImpl::DeepseekV4GateImpl(const ModelArgs& args,
   score_func_ = args.scoring_func().empty() ? std::string("softmax")
                                             : args.scoring_func();
   hash_layer_ = layer_id >= 0 && layer_id < n_hash_layers_;
+  // The separately constructed MTP target model carries
+  // num_speculative_tokens=0 even though its whole-graph verify bucket has two
+  // rows (accepted token + one draft token).  Keep the target's decode routing
+  // workspaces large enough for that q2 capture as well as the normal model.
+  decode_workspace_tokens_ =
+      std::max<int64_t>(2, args.num_speculative_tokens() + 1);
 
   CHECK_GT(hidden_size_, 0)
       << "DeepseekV4Gate requires hidden_size > 0, got " << hidden_size_;
@@ -156,6 +162,11 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4GateImpl::forward(
     kernel::DeepseekV4GateGemvParams params;
     params.input = input_2d;
     params.weight = weight_bf16_;
+    if (num_tokens > 0 && decode_logits_output_.defined() &&
+        decode_logits_output_.size(0) >= num_tokens) {
+      params.output = decode_logits_output_.narrow(
+          /*dim=*/0, /*start=*/0, /*length=*/num_tokens);
+    }
     auto logits_2d = kernel::deepseek_v4_gate_gemv(params);
     if (logits_2d.defined()) {
       auto output_shape = hidden_states.sizes().vec();
@@ -231,6 +242,15 @@ DeepseekV4GateImpl::select_experts_fused_hash(
   params.out_flag = false;
   params.routed_scaling_factor = route_scale_;
   params.eps = 1e-20;
+  if (logits_2d.size(0) > 0 && decode_topk_weights_output_.defined() &&
+      decode_topk_ids_output_.defined() &&
+      decode_topk_weights_output_.size(0) >= logits_2d.size(0) &&
+      decode_topk_ids_output_.size(0) >= logits_2d.size(0)) {
+    params.topk_weights_output = decode_topk_weights_output_.narrow(
+        /*dim=*/0, /*start=*/0, /*length=*/logits_2d.size(0));
+    params.topk_ids_output = decode_topk_ids_output_.narrow(
+        /*dim=*/0, /*start=*/0, /*length=*/logits_2d.size(0));
+  }
 
   auto [topk_weights, topk_idx, score_out] =
       kernel::moe_gating_top_k_hash(params);
@@ -276,6 +296,16 @@ DeepseekV4GateImpl::select_experts_fused_topk(
       bias_.scalar_type() == torch::kFloat32
           ? contiguous_if_needed(bias_)
           : contiguous_if_needed(bias_.to(torch::kFloat32));
+  const int64_t router_tokens = router_logits.numel() / n_routed_experts_;
+  if (router_tokens > 0 && decode_topk_weights_output_.defined() &&
+      decode_topk_ids_output_.defined() &&
+      decode_topk_weights_output_.size(0) >= router_tokens &&
+      decode_topk_ids_output_.size(0) >= router_tokens) {
+    params.topk_weights_output = decode_topk_weights_output_.narrow(
+        /*dim=*/0, /*start=*/0, /*length=*/router_tokens);
+    params.topk_ids_output = decode_topk_ids_output_.narrow(
+        /*dim=*/0, /*start=*/0, /*length=*/router_tokens);
+  }
 
   return kernel::moe_active_topk(params);
 }
@@ -337,6 +367,14 @@ void DeepseekV4GateImpl::load_state_dict(const StateDict& state_dict) {
       weight_bf16_ = torch::Tensor();
     }
   }
+  const auto decode_options = weight_.options().dtype(torch::kFloat32);
+  decode_logits_output_ = torch::empty(
+      {decode_workspace_tokens_, n_routed_experts_}, decode_options);
+  decode_topk_weights_output_ =
+      torch::empty({decode_workspace_tokens_, topk_}, decode_options);
+  decode_topk_ids_output_ =
+      torch::empty({decode_workspace_tokens_, topk_},
+                   decode_options.dtype(torch::kInt32));
 
   if (hash_layer_) {
     auto tid2eid = state_dict.get_tensor("tid2eid");

@@ -66,6 +66,10 @@ bool dsv4_paged_decode_warp_fused_enabled() {
   return env_enabled("XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED");
 }
 
+bool dsv4_paged_decode_precompute_probs_enabled() {
+  return env_enabled("XLLM_DSV4_MUSA_PAGED_DECODE_PRECOMPUTE_PROBS");
+}
+
 bool dsv4_mate_flashmla_enabled() {
   return env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA");
 }
@@ -191,6 +195,7 @@ std::string dsv4_tilelang_library() {
 
 ffi::Optional<ffi::Function> try_get_dsv4_mate_flashmla_function(
     bool direct_mla,
+    bool native_leftpad,
     std::string* reason) {
   const char* ops_path = std::getenv("FLASHINFER_OPS_PATH");
   if (ops_path == nullptr || std::string(ops_path).empty()) {
@@ -211,8 +216,11 @@ ffi::Optional<ffi::Function> try_get_dsv4_mate_flashmla_function(
   }
 
   try {
-    const char* function_name =
-        direct_mla ? "mla" : "dispatch_mla_impl_for_fa_interface";
+    const char* function_name = native_leftpad
+                                    ? "mla_leftpad"
+                                    : (direct_mla
+                                           ? "mla"
+                                           : "dispatch_mla_impl_for_fa_interface");
     auto func = get_module(uri)->GetFunction(function_name);
     if (!func.defined()) {
       if (reason != nullptr) {
@@ -242,6 +250,21 @@ bool dsv4_mate_flashmla_zero_copy_enabled() {
   return env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_ZERO_COPY", false);
 }
 
+bool dsv4_mate_flashmla_graph_page_aligned_zero_copy_enabled() {
+  return env_enabled(
+      "XLLM_DSV4_MUSA_MATE_FLASHMLA_GRAPH_PAGE_ALIGNED_ZERO_COPY", false);
+}
+
+bool dsv4_mate_flashmla_graph_native_leftpad_enabled() {
+  return env_enabled(
+      "XLLM_DSV4_MUSA_MATE_FLASHMLA_GRAPH_NATIVE_LEFTPAD", false);
+}
+
+bool dsv4_mate_flashmla_fuse_compact_query_enabled() {
+  return env_enabled(
+      "XLLM_DSV4_MUSA_MATE_FLASHMLA_FUSE_COMPACT_QUERY", false);
+}
+
 int64_t dsv4_mate_flashmla_max_kv_len() {
   const char* value =
       std::getenv("XLLM_DSV4_MUSA_MATE_FLASHMLA_MAX_KV_LEN");
@@ -267,8 +290,10 @@ struct Dsv4MateFlashMlaWorkspace {
   int64_t page_capacity = 0;
   torch::Tensor page_table;
   torch::Tensor cache_seqlens;
+  torch::Tensor cache_leftpad;
   torch::Tensor q_latent;
   torch::Tensor q_rope;
+  torch::Tensor compact_cache;
   torch::Tensor output;
   torch::Tensor softmax_lse;
 };
@@ -296,14 +321,280 @@ Dsv4MateFlashMlaWorkspace& dsv4_mate_flashmla_workspace(
     workspace.cache_seqlens = torch::empty(
         {1},
         torch::TensorOptions().dtype(torch::kInt32).device(q.device()));
+    workspace.cache_leftpad = torch::empty(
+        {1},
+        torch::TensorOptions().dtype(torch::kInt32).device(q.device()));
   }
   if (workspace.page_capacity < mate_pages || shape_changed) {
     workspace.page_capacity = mate_pages;
     workspace.page_table = torch::empty(
         {1, mate_pages},
         torch::TensorOptions().dtype(torch::kInt32).device(q.device()));
+    workspace.page_table.copy_(
+        torch::arange(mate_pages,
+                      torch::TensorOptions()
+                          .dtype(torch::kInt32)
+                          .device(q.device()))
+            .view({1, mate_pages}));
+    workspace.compact_cache = torch::empty(
+        {mate_pages, 64, 1, 576}, q.options());
   }
   return workspace;
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
+    dsv4_compact_dynamic_mate_window_kernel(
+        const scalar_t* __restrict__ source,
+        scalar_t* __restrict__ destination,
+        const int32_t* __restrict__ block_table,
+        const int32_t* __restrict__ dynamic_kv_seq_lens,
+        const scalar_t* __restrict__ q,
+        scalar_t* __restrict__ q_latent,
+        scalar_t* __restrict__ q_rope,
+        int32_t* __restrict__ cache_seqlens,
+        int64_t block_table_sequence_index,
+        int64_t dynamic_sequence_index,
+        int64_t window_capacity,
+        int64_t source_page_size,
+        int64_t source_num_blocks,
+        int64_t max_blocks_per_seq,
+        int64_t output_rows,
+        int64_t row_width,
+        int64_t num_heads,
+        int32_t prepare_query) {
+  const int64_t output_row = blockIdx.x;
+  if (output_row >= output_rows) {
+    return;
+  }
+
+  const int64_t raw_kv_len =
+      static_cast<int64_t>(dynamic_kv_seq_lens[dynamic_sequence_index]);
+  const int64_t cache_capacity = max_blocks_per_seq * source_page_size;
+  const int64_t kv_len =
+      raw_kv_len > 0 ? min(raw_kv_len, cache_capacity) : int64_t{0};
+  const int64_t active_rows = min(kv_len, window_capacity);
+  const int64_t window_start = kv_len - active_rows;
+
+  // The compact cache is consumed by FlashMLA immediately after this kernel,
+  // so the same completion dependency can also publish its query views and
+  // active sequence length. This removes one graph node per dense-attention
+  // layer without changing the cache materialization semantics.
+  if (prepare_query != 0 && output_row < num_heads) {
+    for (int64_t dim = threadIdx.x; dim < 512; dim += blockDim.x) {
+      q_latent[output_row * 512 + dim] =
+          dim < 448 ? q[output_row * 512 + dim]
+                    : static_cast<scalar_t>(0);
+    }
+    for (int64_t dim = threadIdx.x; dim < 64; dim += blockDim.x) {
+      q_rope[output_row * 64 + dim] = q[output_row * 512 + 448 + dim];
+    }
+  }
+  if (prepare_query != 0 && output_row == 0 && threadIdx.x == 0) {
+    cache_seqlens[0] = static_cast<int32_t>(active_rows);
+  }
+
+  int64_t source_row = -1;
+  if (output_row < active_rows) {
+    const int64_t logical_row = window_start + output_row;
+    const int64_t logical_page = logical_row / source_page_size;
+    const int64_t page_offset = logical_row % source_page_size;
+    const int64_t physical_page = static_cast<int64_t>(
+        block_table[block_table_sequence_index * max_blocks_per_seq +
+                    logical_page]);
+    if (physical_page >= 0 && physical_page < source_num_blocks) {
+      source_row = physical_page * source_page_size + page_offset;
+    }
+  }
+
+  scalar_t* destination_row = destination + output_row * row_width;
+  constexpr int64_t kVectorBytes = sizeof(uint4);
+  const int64_t row_bytes = row_width * sizeof(scalar_t);
+  if (row_bytes % kVectorBytes == 0) {
+    auto* destination_vector = reinterpret_cast<uint4*>(destination_row);
+    const int64_t vectors_per_row = row_bytes / kVectorBytes;
+    if (source_row < 0) {
+      for (int64_t vector = threadIdx.x; vector < vectors_per_row;
+           vector += blockDim.x) {
+        destination_vector[vector] = make_uint4(0, 0, 0, 0);
+      }
+      return;
+    }
+    const auto* source_vector = reinterpret_cast<const uint4*>(
+        source + source_row * row_width);
+    for (int64_t vector = threadIdx.x; vector < vectors_per_row;
+         vector += blockDim.x) {
+      destination_vector[vector] = source_vector[vector];
+    }
+    return;
+  }
+  if (source_row < 0) {
+    for (int64_t col = threadIdx.x; col < row_width; col += blockDim.x) {
+      destination_row[col] = static_cast<scalar_t>(0);
+    }
+    return;
+  }
+  const scalar_t* source_row_ptr = source + source_row * row_width;
+  for (int64_t col = threadIdx.x; col < row_width; col += blockDim.x) {
+    destination_row[col] = source_row_ptr[col];
+  }
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
+    dsv4_prepare_dynamic_flashmla_query_kernel(
+        const scalar_t* __restrict__ q,
+        scalar_t* __restrict__ q_latent,
+        scalar_t* __restrict__ q_rope,
+        int32_t* __restrict__ cache_seqlens,
+        const int32_t* __restrict__ dynamic_kv_seq_lens,
+        int64_t sequence_index,
+        int64_t window_capacity,
+        int64_t num_heads) {
+  const int64_t head = blockIdx.x;
+  if (head < num_heads) {
+    for (int64_t dim = threadIdx.x; dim < 512; dim += blockDim.x) {
+      q_latent[head * 512 + dim] =
+          dim < 448 ? q[head * 512 + dim] : static_cast<scalar_t>(0);
+    }
+    for (int64_t dim = threadIdx.x; dim < 64; dim += blockDim.x) {
+      q_rope[head * 64 + dim] = q[head * 512 + 448 + dim];
+    }
+  }
+  if (head == 0 && threadIdx.x == 0) {
+    const int64_t raw_kv_len =
+        static_cast<int64_t>(dynamic_kv_seq_lens[sequence_index]);
+    cache_seqlens[0] = static_cast<int32_t>(
+        raw_kv_len > 0 ? min(raw_kv_len, window_capacity) : int64_t{0});
+  }
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
+    dsv4_prepare_dynamic_flashmla_page_table_kernel(
+        scalar_t* __restrict__ source_cache,
+        const int32_t* __restrict__ source_block_table,
+        const int32_t* __restrict__ dynamic_kv_seq_lens,
+        int32_t* __restrict__ mate_page_table,
+        int32_t* __restrict__ cache_seqlens,
+        int32_t* __restrict__ cache_leftpad,
+        int64_t sequence_index,
+        int64_t window_capacity,
+        int64_t source_page_size,
+        int64_t source_num_blocks,
+        int64_t max_blocks_per_seq,
+        int64_t mate_page_size,
+        int64_t mate_page_capacity,
+        int64_t row_width) {
+  const int64_t raw_kv_len =
+      static_cast<int64_t>(dynamic_kv_seq_lens[sequence_index]);
+  const int64_t cache_capacity = max_blocks_per_seq * source_page_size;
+  const int64_t kv_len =
+      raw_kv_len > 0 ? min(raw_kv_len, cache_capacity) : int64_t{0};
+  const int64_t active_rows = min(kv_len, window_capacity);
+  const int64_t window_start = kv_len - active_rows;
+  const int64_t first_mate_page = window_start / mate_page_size;
+  const int64_t leading_rows = window_start % mate_page_size;
+  const int64_t visible_rows = active_rows + leading_rows;
+  const int64_t visible_pages =
+      (visible_rows + mate_page_size - 1) / mate_page_size;
+  const int64_t source_mate_pages_per_block =
+      source_page_size / mate_page_size;
+
+  for (int64_t output_page = threadIdx.x;
+       output_page < mate_page_capacity;
+       output_page += blockDim.x) {
+    const int64_t visible_page =
+        visible_pages > 0 ? min(output_page, visible_pages - 1) : int64_t{0};
+    const int64_t logical_mate_page = first_mate_page + visible_page;
+    const int64_t logical_token = logical_mate_page * mate_page_size;
+    const int64_t logical_source_page = logical_token / source_page_size;
+    const int64_t source_mate_page_offset =
+        (logical_token % source_page_size) / mate_page_size;
+    int32_t physical_mate_page = 0;
+    if (logical_source_page >= 0 &&
+        logical_source_page < max_blocks_per_seq) {
+      const int32_t physical_source_page =
+          source_block_table[logical_source_page];
+      if (physical_source_page >= 0 &&
+          physical_source_page < source_num_blocks) {
+        physical_mate_page = static_cast<int32_t>(
+            static_cast<int64_t>(physical_source_page) *
+                source_mate_pages_per_block +
+            source_mate_page_offset);
+      }
+    }
+    mate_page_table[output_page] = physical_mate_page;
+  }
+  if (threadIdx.x == 0) {
+    // Expose the page-aligned prefix and publish the number of older rows in
+    // its first page.  Legacy MLA ignores cache_leftpad and uses the xLLM-side
+    // correction; the native-leftpad Mate entry masks them inside softmax.
+    cache_seqlens[0] = static_cast<int32_t>(visible_rows);
+    cache_leftpad[0] = static_cast<int32_t>(leading_rows);
+  }
+
+  // The compact bridge zero-fills the inactive tail of the last 64-row Mate
+  // page.  A direct view must preserve that contract: the non-ASM FlashMLA
+  // implementation can prefetch the whole last page before applying the
+  // sequence-length mask, so exposing uninitialized xLLM cache rows can
+  // contaminate an otherwise valid prefix with NaNs.  Clear only the partial
+  // tail (at most 63 rows); future decode steps write their row before the
+  // attention read, so this does not alter any live KV entry.
+  const int64_t tail_rows =
+      visible_rows > 0 && visible_rows % mate_page_size != 0
+          ? mate_page_size - visible_rows % mate_page_size
+          : int64_t{0};
+  const int64_t tail_elements = tail_rows * row_width;
+  for (int64_t element = threadIdx.x; element < tail_elements;
+       element += blockDim.x) {
+    const int64_t logical_token = kv_len + element / row_width;
+    const int64_t logical_source_page = logical_token / source_page_size;
+    const int64_t source_offset = logical_token % source_page_size;
+    if (logical_source_page < 0 ||
+        logical_source_page >= max_blocks_per_seq) {
+      continue;
+    }
+    const int32_t physical_source_page =
+        source_block_table[logical_source_page];
+    if (physical_source_page < 0 || physical_source_page >= source_num_blocks) {
+      continue;
+    }
+    source_cache[(static_cast<int64_t>(physical_source_page) *
+                      source_page_size +
+                  source_offset) *
+                     row_width +
+                 element % row_width] = static_cast<scalar_t>(0);
+  }
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
+    dsv4_apply_flashmla_attention_sink_kernel(
+        scalar_t* __restrict__ output,
+        const float* __restrict__ softmax_lse,
+        const float* __restrict__ attn_sink,
+        float* __restrict__ retained_mass_output,
+        int64_t num_heads,
+        int64_t head_dim) {
+  const int64_t head = blockIdx.x;
+  if (head >= num_heads) {
+    return;
+  }
+  const float retained_mass =
+      1.0f / (1.0f + expf(attn_sink[head] - softmax_lse[head]));
+  if (retained_mass_output != nullptr) {
+    if (threadIdx.x == 0) {
+      retained_mass_output[head] = retained_mass;
+    }
+    return;
+  }
+  scalar_t* head_output = output + head * head_dim;
+  for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
+    head_output[dim] =
+        static_cast<scalar_t>(static_cast<float>(head_output[dim]) *
+                              retained_mass);
+  }
 }
 
 template <typename scalar_t>
@@ -568,22 +859,27 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
     const torch::Tensor& block_table,
     int64_t sequence_index,
     int64_t kv_len,
+    const torch::Tensor& dynamic_kv_seq_lens,
+    int64_t dynamic_window_capacity,
     const torch::Tensor& attn_sink,
-    double softmax_scale) {
+    double softmax_scale,
+    const std::optional<torch::Tensor>& retained_mass_output,
+    const torch::Tensor& destination) {
   constexpr int64_t kModelHeadDim = 512;
   constexpr int64_t kNopeHeadDim = 448;
   constexpr int64_t kMateLatentHeadDim = 512;
   constexpr int64_t kMateCacheHeadDim = 576;
   constexpr int64_t kMatePageSize = 64;
   constexpr int64_t kXllmPageSize = 128;
-  constexpr int64_t kWorkspaceBytes = 16 * 1024 * 1024;
-
   if (!dsv4_mate_flashmla_enabled()) {
     return torch::Tensor();
   }
+  const bool dynamic_graph_window = dynamic_kv_seq_lens.defined();
   const int64_t min_kv_len = dsv4_mate_flashmla_min_kv_len();
   const int64_t max_kv_len = dsv4_mate_flashmla_max_kv_len();
-  if (max_kv_len <= 0 || kv_len < min_kv_len || kv_len > max_kv_len) {
+  if (max_kv_len <= 0 ||
+      (!dynamic_graph_window &&
+       (kv_len < min_kv_len || kv_len > max_kv_len))) {
     return torch::Tensor();
   }
   if (q.dim() != 3 || q.size(0) != 1 || q.size(-1) != kModelHeadDim ||
@@ -596,17 +892,43 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
                       q.scalar_type() != torch::kFloat16)) {
     return torch::Tensor();
   }
+  if (dynamic_graph_window &&
+      (dynamic_kv_seq_lens.scalar_type() != torch::kInt32 ||
+       !dynamic_kv_seq_lens.is_contiguous() ||
+       dynamic_window_capacity <= 0 ||
+       dynamic_window_capacity > max_kv_len)) {
+    return torch::Tensor();
+  }
+  CHECK(destination.defined() && destination.sizes() == q.sizes() &&
+        destination.scalar_type() == q.scalar_type() &&
+        destination.device() == q.device() && destination.is_contiguous());
+  const int64_t num_heads = q.size(1);
+  torch::Tensor retained_mass;
+  if (retained_mass_output.has_value() && retained_mass_output->defined()) {
+    retained_mass = *retained_mass_output;
+    CHECK(attn_sink.defined() && attn_sink.numel() == num_heads)
+        << "Deferred FlashMLA sink scaling requires per-head attention sink.";
+    CHECK(retained_mass.device() == q.device() &&
+          retained_mass.scalar_type() == torch::kFloat32 &&
+          retained_mass.is_contiguous() && retained_mass.dim() == 1 &&
+          retained_mass.size(0) == num_heads)
+        << "FlashMLA retained-mass output must be contiguous FP32 [num_heads].";
+  }
 
   std::string reason;
   const bool direct_mla = dsv4_mate_flashmla_direct_enabled();
-  auto func_opt = try_get_dsv4_mate_flashmla_function(direct_mla, &reason);
+  const bool native_leftpad =
+      dynamic_graph_window && direct_mla &&
+      dsv4_mate_flashmla_graph_page_aligned_zero_copy_enabled() &&
+      dsv4_mate_flashmla_graph_native_leftpad_enabled();
+  auto func_opt = try_get_dsv4_mate_flashmla_function(
+      direct_mla, native_leftpad, &reason);
   if (!func_opt.defined()) {
     warn_dsv4_mate_flashmla_fallback(reason);
     return torch::Tensor();
   }
 
   try {
-    const int64_t num_heads = q.size(1);
     auto source_block_table =
         block_table.slice(/*dim=*/0,
                           /*start=*/sequence_index,
@@ -617,20 +939,84 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
     const int64_t source_page_size = cache.size(1);
     const int64_t source_pages =
         (kv_len + source_page_size - 1) / source_page_size;
-    if (source_pages > source_block_table.size(1)) {
+    if (!dynamic_graph_window &&
+        source_pages > source_block_table.size(1)) {
       warn_dsv4_mate_flashmla_fallback(
           "full-prefix attention exceeds the source page table");
       return torch::Tensor();
     }
-    const int64_t mate_pages =
-        (kv_len + kMatePageSize - 1) / kMatePageSize;
+    const int64_t active_capacity =
+        dynamic_graph_window ? dynamic_window_capacity : kv_len;
+    const bool graph_page_aligned_zero_copy =
+        dynamic_graph_window && direct_mla &&
+        dsv4_mate_flashmla_graph_page_aligned_zero_copy_enabled();
+    const bool fuse_compact_query =
+        dynamic_graph_window && !graph_page_aligned_zero_copy &&
+        dsv4_mate_flashmla_fuse_compact_query_enabled();
+    const int64_t mate_pages = graph_page_aligned_zero_copy
+                                   ? (active_capacity + 2 * kMatePageSize - 2) /
+                                         kMatePageSize
+                                   : (active_capacity + kMatePageSize - 1) /
+                                         kMatePageSize;
+    const int64_t output_pages = mate_pages + 1;
     auto& flash_workspace =
-        dsv4_mate_flashmla_workspace(q, mate_pages + 1);
+        dsv4_mate_flashmla_workspace(q, output_pages);
     const bool zero_copy =
         direct_mla && dsv4_mate_flashmla_zero_copy_enabled();
     torch::Tensor mate_cache;
     torch::Tensor page_table;
-    if (zero_copy) {
+    if (graph_page_aligned_zero_copy) {
+      CHECK_EQ(source_page_size % kMatePageSize, 0)
+          << "Graph page-aligned FlashMLA requires the xLLM cache page size "
+             "to be divisible by 64.";
+      mate_cache = cache.view({cache.size(0) *
+                                   (source_page_size / kMatePageSize),
+                               kMatePageSize,
+                               1,
+                               kMateCacheHeadDim});
+      page_table = flash_workspace.page_table.narrow(
+          /*dim=*/1, /*start=*/0, /*length=*/output_pages);
+    } else if (dynamic_graph_window) {
+      mate_cache = flash_workspace.compact_cache.narrow(
+          /*dim=*/0, /*start=*/0, /*length=*/output_pages);
+      page_table = flash_workspace.page_table.narrow(
+          /*dim=*/1, /*start=*/0, /*length=*/output_pages);
+      const dim3 block(kMateCacheTransferBlockSize);
+        const dim3 cache_grid(output_pages * kMatePageSize);
+        DISPATCH_FLOATING_TYPES(
+            cache.scalar_type(), "dsv4_compact_dynamic_mate_window", [&] {
+              dsv4_compact_dynamic_mate_window_kernel<scalar_t>
+                  <<<cache_grid,
+                     block,
+                     0,
+                     c10::cuda::getCurrentCUDAStream()>>>(
+                      cache.data_ptr<scalar_t>(),
+                      mate_cache.data_ptr<scalar_t>(),
+                      source_block_table.data_ptr<int32_t>(),
+                      dynamic_kv_seq_lens.data_ptr<int32_t>(),
+                      fuse_compact_query ? q.data_ptr<scalar_t>() : nullptr,
+                      fuse_compact_query
+                          ? flash_workspace.q_latent.data_ptr<scalar_t>()
+                          : nullptr,
+                      fuse_compact_query
+                          ? flash_workspace.q_rope.data_ptr<scalar_t>()
+                          : nullptr,
+                      fuse_compact_query
+                          ? flash_workspace.cache_seqlens.data_ptr<int32_t>()
+                          : nullptr,
+                      /*block_table_sequence_index=*/0,
+                      /*dynamic_sequence_index=*/sequence_index,
+                      dynamic_window_capacity,
+                      source_page_size,
+                      cache.size(0),
+                      source_block_table.size(1),
+                      mate_cache.size(0) * mate_cache.size(1),
+                      cache.size(-1),
+                      num_heads,
+                      fuse_compact_query ? 1 : 0);
+            });
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else if (zero_copy) {
       std::tie(mate_cache, page_table) = dsv4_view_mate_cache(
           cache, source_block_table, q, flash_workspace, 0, kv_len);
     } else {
@@ -650,7 +1036,57 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
     auto q_latent = flash_workspace.q_latent;
     auto q_rope = flash_workspace.q_rope;
     auto cache_seqlens = flash_workspace.cache_seqlens;
-    if (!zero_copy) {
+    auto cache_leftpad = flash_workspace.cache_leftpad;
+    if (dynamic_graph_window) {
+      if (!fuse_compact_query) {
+        const dim3 grid(std::max<int64_t>(num_heads, 1));
+        const dim3 block(kMateCacheTransferBlockSize);
+        DISPATCH_FLOATING_TYPES(
+            q.scalar_type(), "dsv4_prepare_dynamic_flashmla_query", [&] {
+              dsv4_prepare_dynamic_flashmla_query_kernel<scalar_t>
+                  <<<grid,
+                     block,
+                     0,
+                     c10::cuda::getCurrentCUDAStream()>>>(
+                      q.data_ptr<scalar_t>(),
+                      q_latent.data_ptr<scalar_t>(),
+                      q_rope.data_ptr<scalar_t>(),
+                      cache_seqlens.data_ptr<int32_t>(),
+                      dynamic_kv_seq_lens.data_ptr<int32_t>(),
+                      sequence_index,
+                      dynamic_window_capacity,
+                      num_heads);
+            });
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      }
+      if (graph_page_aligned_zero_copy) {
+        DISPATCH_FLOATING_TYPES(
+            cache.scalar_type(),
+            "dsv4_prepare_dynamic_flashmla_page_table",
+            [&] {
+              dsv4_prepare_dynamic_flashmla_page_table_kernel<scalar_t>
+                  <<<1,
+                     kMateCacheTransferBlockSize,
+                     0,
+                     c10::cuda::getCurrentCUDAStream()>>>(
+                      cache.data_ptr<scalar_t>(),
+                      source_block_table.data_ptr<int32_t>(),
+                      dynamic_kv_seq_lens.data_ptr<int32_t>(),
+                      page_table.data_ptr<int32_t>(),
+                      cache_seqlens.data_ptr<int32_t>(),
+                      cache_leftpad.data_ptr<int32_t>(),
+                      sequence_index,
+                      dynamic_window_capacity,
+                      source_page_size,
+                      cache.size(0),
+                      source_block_table.size(1),
+                      kMatePageSize,
+                      output_pages,
+                      cache.size(-1));
+            });
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      }
+    } else if (!zero_copy) {
       q_latent.zero_();
       q_latent.slice(/*dim=*/-1, /*start=*/0, /*end=*/kNopeHeadDim)
           .copy_(q_4d.slice(
@@ -666,28 +1102,47 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
     auto kpe = mate_cache.slice(/*dim=*/-1,
                                 /*start=*/kMateLatentHeadDim,
                                 /*end=*/kMateCacheHeadDim);
-    auto output = flash_workspace.output;
+    auto output = destination.unsqueeze(1);
     auto softmax_lse = flash_workspace.softmax_lse;
     torch::Tensor workspace;
     if (!direct_mla) {
+      constexpr int64_t kWorkspaceBytes = 16 * 1024 * 1024;
       workspace = torch::empty(
           {kWorkspaceBytes},
           torch::TensorOptions().dtype(torch::kUInt8).device(q.device()));
     }
-    bind_musa_tvmffi_stream(q.device());
-    wait_musa_ffi_stream_for_current(q.device());
+    if (dynamic_graph_window) {
+      bind_musa_tvmffi_current_stream(q.device());
+    } else {
+      bind_musa_tvmffi_stream(q.device());
+      wait_musa_ffi_stream_for_current(q.device());
+    }
     auto func = func_opt.value();
     if (direct_mla) {
-      func(to_ffi_tensor(q_latent),
-           to_ffi_tensor(q_rope),
-           to_ffi_tensor(ckv),
-           to_ffi_tensor(kpe),
-           to_ffi_tensor(page_table),
-           to_ffi_tensor(cache_seqlens),
-           to_ffi_tensor(output),
-           to_ffi_tensor(softmax_lse),
-           softmax_scale,
-           /*is_causal=*/false);
+      if (native_leftpad) {
+        func(to_ffi_tensor(q_latent),
+             to_ffi_tensor(q_rope),
+             to_ffi_tensor(ckv),
+             to_ffi_tensor(kpe),
+             to_ffi_tensor(page_table),
+             to_ffi_tensor(cache_seqlens),
+             to_ffi_tensor(cache_leftpad),
+             to_ffi_tensor(output),
+             to_ffi_tensor(softmax_lse),
+             softmax_scale,
+             /*is_causal=*/false);
+      } else {
+        func(to_ffi_tensor(q_latent),
+             to_ffi_tensor(q_rope),
+             to_ffi_tensor(ckv),
+             to_ffi_tensor(kpe),
+             to_ffi_tensor(page_table),
+             to_ffi_tensor(cache_seqlens),
+             to_ffi_tensor(output),
+             to_ffi_tensor(softmax_lse),
+             softmax_scale,
+             /*is_causal=*/false);
+      }
     } else {
       func(to_ffi_tensor(q_latent),
            to_ffi_tensor(q_rope),
@@ -704,7 +1159,9 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
            to_ffi_tensor(workspace),
            /*is_inited=*/false);
     }
-    wait_current_musa_stream_for_ffi(q.device());
+    if (!dynamic_graph_window) {
+      wait_current_musa_stream_for_ffi(q.device());
+    }
 
     if (env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_SYNC")) {
       sync_musa_ffi_stream(q.device());
@@ -730,16 +1187,28 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
                 << " lse_max=" << lse_fp32.max().item<float>();
     }
 
-    auto model_output =
-        output.slice(/*dim=*/2, /*start=*/0, /*end=*/num_heads);
-    auto model_lse =
-        softmax_lse.slice(/*dim=*/2, /*start=*/0, /*end=*/num_heads);
     if (attn_sink.defined() && attn_sink.numel() == num_heads) {
-      auto sink = attn_sink.to(torch::kFloat32).view({1, 1, num_heads});
-      auto retained_mass = torch::sigmoid(model_lse - sink).unsqueeze(-1);
-      model_output.mul_(retained_mass.to(model_output.scalar_type()));
+      const dim3 grid(num_heads);
+      const dim3 block(kMateCacheTransferBlockSize);
+      DISPATCH_FLOATING_TYPES(
+          destination.scalar_type(), "dsv4_apply_flashmla_attention_sink", [&] {
+            dsv4_apply_flashmla_attention_sink_kernel<scalar_t>
+                <<<grid,
+                   block,
+                   0,
+                   c10::cuda::getCurrentCUDAStream()>>>(
+                    destination.data_ptr<scalar_t>(),
+                    softmax_lse.data_ptr<float>(),
+                    attn_sink.data_ptr<float>(),
+                    retained_mass.defined()
+                        ? retained_mass.data_ptr<float>()
+                        : nullptr,
+                    num_heads,
+                    kModelHeadDim);
+          });
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
-    return model_output.squeeze(1).contiguous();
+    return destination;
   } catch (const std::exception& ex) {
     warn_dsv4_mate_flashmla_fallback(ex.what());
     return torch::Tensor();
@@ -2570,7 +3039,8 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
         int64_t row_width,
         int64_t compressed_row_width,
         float softmax_scale,
-        bool has_attn_sink) {
+        bool has_attn_sink,
+        bool precompute_probs) {
   const int64_t head = blockIdx.x;
   const int64_t total_len =
       kv_window_len + paged_compressed_kv_len + dense_compressed_kv_len;
@@ -2668,6 +3138,18 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
   __syncthreads();
   denom = fmaxf(reduce[0], 1.0e-20f);
 
+  // Every output dimension uses the same softmax probability. Computing it
+  // inside the dimension-major context loop repeats total_len exponentials
+  // for every head dimension. Reuse the score workspace after the reduction
+  // so each token pays for expf and division only once.
+  if (precompute_probs) {
+    for (int64_t token = threadIdx.x; token < total_len;
+         token += blockDim.x) {
+      scores[token] = expf(scores[token] - max_score) / denom;
+    }
+    __syncthreads();
+  }
+
   scalar_t* out_head = output + head * head_dim;
   for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
     float acc = 0.0f;
@@ -2706,7 +3188,9 @@ __global__ void XLLM_KERNEL_ATTR(kDecodeAttentionBlockSize)
       if (!row_valid) {
         continue;
       }
-      const float prob = expf(scores[token] - max_score) / denom;
+      const float prob = precompute_probs
+                             ? scores[token]
+                             : expf(scores[token] - max_score) / denom;
       acc += prob * convert_to_float(row[dim]);
     }
     out_head[dim] = static_cast<scalar_t>(acc);
@@ -3010,7 +3494,7 @@ torch::Tensor deepseek_v4_dense_attention_decode(
   return out;
 }
 
-torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
+torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv_impl(
     const torch::Tensor& q,
     const torch::Tensor& cache,
     const torch::Tensor& block_table,
@@ -3025,6 +3509,7 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
     int64_t requested_compressed_kv_len,
     const torch::Tensor& attn_sink,
     double softmax_scale,
+    const std::optional<torch::Tensor>& retained_mass_output,
     const std::optional<torch::Tensor>& output) {
   CHECK(q.defined() && cache.defined() && block_table.defined())
       << "deepseek_v4_paged_attention_decode expects q/cache/block_table.";
@@ -3162,6 +3647,13 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
                            : int64_t{0};
   const int64_t total_len =
       kv_window_len + paged_compressed_kv_len + dense_compressed_kv_len;
+  if (retained_mass_output.has_value() && retained_mass_output->defined()) {
+    CHECK(has_dynamic_kv_len && paged_compressed_kv_len == 0 &&
+          dense_compressed_kv_len == 0 &&
+          env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA") &&
+          env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_STRICT"))
+        << "Deferred sink scaling requires strict dynamic Graph FlashMLA.";
+  }
 
   if (dsv4_paged_decode_trace_enabled()) {
     LOG(INFO) << "[DSV4_PAGED_DECODE] q=" << q.sizes()
@@ -3202,15 +3694,23 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
   torch::Tensor mate_output_for_compare;
 
 #if !defined(USE_DCU)
-  if (!has_dynamic_kv_len && kv_start == 0 && paged_compressed_kv_len == 0 &&
-      dense_compressed_kv_len == 0) {
+  if ((has_dynamic_kv_len || kv_start == 0) &&
+      paged_compressed_kv_len == 0 && dense_compressed_kv_len == 0) {
     auto mate_output = try_dsv4_mate_flashmla_decode(q,
                                                      cache,
                                                      block_table_contig,
                                                      sequence_index,
                                                      effective_kv_len,
+                                                     has_dynamic_kv_len
+                                                         ? kv_seq_lens
+                                                         : torch::Tensor(),
+                                                     has_dynamic_kv_len
+                                                         ? kv_window_len
+                                                         : int64_t{0},
                                                      attn_sink,
-                                                     softmax_scale);
+                                                     softmax_scale,
+                                                     retained_mass_output,
+                                                     out);
     if (mate_output.defined()) {
       if (dsv4_paged_decode_trace_enabled()) {
         LOG(INFO) << "[DSV4_PAGED_DECODE] Mate FlashMLA launch kv_len="
@@ -3219,7 +3719,6 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
       if (env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA_VERIFY")) {
         mate_output_for_compare = mate_output;
       } else {
-        out.copy_(mate_output);
         return out;
       }
     }
@@ -3244,8 +3743,13 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
            "XLLM_DSV4_MUSA_PAGED_DENSE_DECODE_WARP_FUSED_ALLOW_UNSAFE_LONG=1 "
            "to debug long fused decode";
   }
+  // Dynamic Graph replay cannot fall through to the allocation-based
+  // multi-kernel path below.  Keep the proven 512-row default, but honor the
+  // existing explicit unsafe-long opt-in for targeted validation of larger
+  // fixed-capacity Graphs (for example C4 at 2.5K: 128 SWA + 625 compressed).
   const bool use_graph_dynamic_fused =
-      has_dynamic_kv_len && total_len <= kWarpFusedSafeMaxTotalLen;
+      has_dynamic_kv_len && warp_fused_max_total_len > 0 &&
+      total_len <= warp_fused_max_total_len;
   CHECK(!has_dynamic_kv_len || use_graph_dynamic_fused)
       << "graph replay paged decode exceeds the safe fixed fused capacity: "
       << total_len;
@@ -3302,7 +3806,8 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
                     row_width,
                     compressed_row_width,
                     static_cast<float>(softmax_scale),
-                    has_sink);
+                    has_sink,
+                    dsv4_paged_decode_precompute_probs_enabled());
           });
     } else {
       DISPATCH_FLOATING_TYPES(
@@ -3339,7 +3844,8 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
                     row_width,
                     compressed_row_width,
                     static_cast<float>(softmax_scale),
-                    has_sink);
+                    has_sink,
+                    dsv4_paged_decode_precompute_probs_enabled());
           });
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -3511,6 +4017,42 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
   return out;
 }
 
+torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    int64_t sequence_index,
+    int64_t kv_len,
+    const torch::Tensor& kv_seq_lens,
+    int64_t window_size,
+    const torch::Tensor& compressed_kv,
+    const torch::Tensor& compressed_cache,
+    const torch::Tensor& compressed_block_table,
+    int64_t compressed_sequence_index,
+    int64_t compressed_kv_len,
+    const torch::Tensor& attn_sink,
+    double softmax_scale,
+    const std::optional<torch::Tensor>& retained_mass_output,
+    const std::optional<torch::Tensor>& output) {
+  return deepseek_v4_paged_attention_decode_with_paged_compressed_kv_impl(
+      q,
+      cache,
+      block_table,
+      sequence_index,
+      kv_len,
+      kv_seq_lens,
+      window_size,
+      compressed_kv,
+      compressed_cache,
+      compressed_block_table,
+      compressed_sequence_index,
+      compressed_kv_len,
+      attn_sink,
+      softmax_scale,
+      retained_mass_output,
+      output);
+}
+
 torch::Tensor deepseek_v4_paged_attention_decode(
     const torch::Tensor& q,
     const torch::Tensor& cache,
@@ -3537,6 +4079,7 @@ torch::Tensor deepseek_v4_paged_attention_decode(
       /*compressed_kv_len=*/0,
       attn_sink,
       softmax_scale,
+      std::nullopt,
       output);
 }
 

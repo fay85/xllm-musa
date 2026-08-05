@@ -990,6 +990,96 @@ void WorkerImpl::apply_kv_block_swaps(const ModelInputParams& input_params) {
 #endif
 
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_DCU)
+  const bool has_group_specific_copy =
+      std::any_of(input_params.block_copy.swap_blocks.begin(),
+                  input_params.block_copy.swap_blocks.end(),
+                  [](const BlockTransferInfo& block) {
+                    return block.cache_group_id != kAllKVCacheGroups;
+                  });
+  if (has_group_specific_copy) {
+    const std::vector<int32_t>& compress_ratios =
+        context_.get_model_args().compress_ratios();
+    auto copy_tensor_block = [this](const torch::Tensor& tensor,
+                                    int32_t src_block_id,
+                                    int32_t dst_block_id) {
+      if (!tensor.defined()) {
+        return;
+      }
+      auto index_options =
+          torch::TensorOptions().dtype(torch::kLong).device(device_);
+      torch::Tensor src = torch::tensor({src_block_id}, index_options);
+      torch::Tensor dst = torch::tensor({dst_block_id}, index_options);
+      torch::Tensor selected = torch::index_select(tensor, /*dim=*/0, src);
+      tensor.index_copy_(/*dim=*/0, dst, selected);
+    };
+
+    // Preserve insertion order. A prefix-state snapshot and a same-batch hit
+    // can form src->snapshot->request dependencies that a batched index_select
+    // would read before the first copy becomes visible.
+    for (const BlockTransferInfo& block :
+         input_params.block_copy.swap_blocks) {
+      if (block.cache_group_id == kAllKVCacheGroups) {
+        auto index_options =
+            torch::TensorOptions().dtype(torch::kLong).device(device_);
+        torch::Tensor src =
+            torch::tensor({block.src_block_id}, index_options);
+        torch::Tensor dst =
+            torch::tensor({block.dst_block_id}, index_options);
+        for (KVCache& kv_cache : kv_caches_) {
+          kv_cache.swap_blocks(src, dst);
+        }
+        continue;
+      }
+
+      for (size_t layer_id = 0; layer_id < kv_caches_.size(); ++layer_id) {
+        KVCache& kv_cache = kv_caches_[layer_id];
+        if (block.cache_group_id == kDsv4CompressorStateGroup) {
+          copy_tensor_block(kv_cache.get_compress_kv_state(),
+                            block.src_block_id,
+                            block.dst_block_id);
+          copy_tensor_block(kv_cache.get_compress_score_state(),
+                            block.src_block_id,
+                            block.dst_block_id);
+          copy_tensor_block(kv_cache.get_compress_index_kv_state(),
+                            block.src_block_id,
+                            block.dst_block_id);
+          copy_tensor_block(kv_cache.get_compress_index_score_state(),
+                            block.src_block_id,
+                            block.dst_block_id);
+          continue;
+        }
+        if (block.cache_group_id == kDsv4SwaCacheGroup) {
+          copy_tensor_block(kv_cache.get_swa_cache(),
+                            block.src_block_id,
+                            block.dst_block_id);
+          copy_tensor_block(kv_cache.get_mate_extra_k_cache(),
+                            block.src_block_id,
+                            block.dst_block_id);
+          continue;
+        }
+
+        const int32_t layer_ratio =
+            layer_id < compress_ratios.size() ? compress_ratios[layer_id] : 0;
+        if (layer_ratio != block.cache_group_id) {
+          continue;
+        }
+        copy_tensor_block(kv_cache.get_k_cache(),
+                          block.src_block_id,
+                          block.dst_block_id);
+        copy_tensor_block(kv_cache.get_mate_key_cache(),
+                          block.src_block_id,
+                          block.dst_block_id);
+        copy_tensor_block(kv_cache.get_index_cache(),
+                          block.src_block_id,
+                          block.dst_block_id);
+        copy_tensor_block(kv_cache.get_indexer_cache_scale(),
+                          block.src_block_id,
+                          block.dst_block_id);
+      }
+    }
+    return;
+  }
+
   std::vector<int64_t> src_indices, dst_indices;
   src_indices.reserve(input_params.block_copy.swap_blocks.size());
   dst_indices.reserve(input_params.block_copy.swap_blocks.size());

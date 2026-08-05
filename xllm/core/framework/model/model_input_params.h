@@ -631,15 +631,26 @@ enum class TransferType : uint8_t {
   G2D = 3   // global memory(KVCache store) to device memory(HBM)
 };
 
+// Cache-group selectors used by scheduler-side block copies. Generic KV cache
+// managers keep using kAllKVCacheGroups. DeepSeek V4 uses the compression ratio
+// as the token-cache group id, plus dedicated SWA and compressor-state groups.
+constexpr int32_t kAllKVCacheGroups = -1;
+constexpr int32_t kDsv4CompressorStateGroup = -2;
+constexpr int32_t kDsv4SwaCacheGroup = 0;
+
 struct BlockTransferInfo {
   int32_t src_block_id = -1;
   int32_t dst_block_id = -1;
+  int32_t cache_group_id = kAllKVCacheGroups;
   uint8_t hash_key[XXH3_128BITS_HASH_VALUE_LEN];
   TransferType transfer_type;
 
-  BlockTransferInfo(int32_t src_block_id, int32_t dst_block_id) {
+  BlockTransferInfo(int32_t src_block_id,
+                    int32_t dst_block_id,
+                    int32_t cache_group_id = kAllKVCacheGroups) {
     this->src_block_id = src_block_id;
     this->dst_block_id = dst_block_id;
+    this->cache_group_id = cache_group_id;
   }
 
   BlockTransferInfo(int32_t src_id,
@@ -653,6 +664,7 @@ struct BlockTransferInfo {
   BlockTransferInfo(const BlockTransferInfo& other)
       : src_block_id(other.src_block_id),
         dst_block_id(other.dst_block_id),
+        cache_group_id(other.cache_group_id),
         transfer_type(other.transfer_type) {
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
   }
@@ -660,6 +672,7 @@ struct BlockTransferInfo {
   BlockTransferInfo(BlockTransferInfo&& other)
       : src_block_id(other.src_block_id),
         dst_block_id(other.dst_block_id),
+        cache_group_id(other.cache_group_id),
         transfer_type(other.transfer_type) {
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
 
@@ -670,6 +683,7 @@ struct BlockTransferInfo {
   BlockTransferInfo& operator=(const BlockTransferInfo& other) {
     src_block_id = other.src_block_id;
     dst_block_id = other.dst_block_id;
+    cache_group_id = other.cache_group_id;
     transfer_type = other.transfer_type;
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
     return *this;
@@ -678,6 +692,7 @@ struct BlockTransferInfo {
   BlockTransferInfo& operator=(BlockTransferInfo&& other) {
     src_block_id = other.src_block_id;
     dst_block_id = other.dst_block_id;
+    cache_group_id = other.cache_group_id;
     transfer_type = other.transfer_type;
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
 
@@ -715,6 +730,11 @@ struct ModelEmbeddingInput {
   // linear state ids of each sequence
   std::vector<int32_t> linear_state_ids;
 
+  // DeepSeek V4 prefix snapshots written during the initial prefill. A value
+  // of -1/0 means that this batch row does not publish a snapshot.
+  std::vector<int32_t> prefix_state_snapshot_ids;
+  std::vector<int32_t> prefix_state_snapshot_tokens;
+
   // IntTensor: [n_seq]
   torch::Tensor linear_state_indices;
 
@@ -737,6 +757,8 @@ struct ModelEmbeddingInput {
     out.input_embedding = safe_to(input_embedding, device);
     out.embedding_ids = embedding_ids;
     out.linear_state_ids = linear_state_ids;
+    out.prefix_state_snapshot_ids = prefix_state_snapshot_ids;
+    out.prefix_state_snapshot_tokens = prefix_state_snapshot_tokens;
     out.linear_state_indices = safe_to(linear_state_indices, device, true);
     out.request_ids = request_ids;
     out.extra_token_ids = extra_token_ids;

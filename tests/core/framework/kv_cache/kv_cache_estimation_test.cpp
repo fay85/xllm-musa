@@ -156,6 +156,57 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV4Pools) {
 #endif
 }
 
+TEST(KVCacheEstimationTest, EstimatesDeepSeekV4MtpPools) {
+  std::vector<int32_t> target_ratios(43, 128);
+  target_ratios[0] = 1;
+  target_ratios[1] = 1;
+  for (int64_t layer = 2; layer < 23; ++layer) {
+    target_ratios[static_cast<size_t>(layer)] = 4;
+  }
+
+  ModelArgs target_args;
+  target_args.model_type("deepseek_v4")
+      .n_layers(43)
+      .head_dim(512)
+      .index_head_dim(128)
+      .window_size(128)
+      .max_seq_len(16384)
+      .compress_ratios(target_ratios);
+  ModelArgs draft_args;
+  draft_args.model_type("deepseek_v4_mtp")
+      .n_layers(1)
+      .head_dim(512)
+      .index_head_dim(128)
+      .window_size(128)
+      .max_seq_len(16384)
+      .compress_ratios({1});
+
+  KVCacheEstimateOptions target_options;
+  target_options.dtype = torch::kBFloat16;
+  target_options.kv_cache_dtype = "auto";
+  target_options.cache_size_in_bytes = 27LL * 1024 * 1024 * 1024;
+  target_options.block_size = 128;
+  target_options.world_size = 8;
+  target_options.max_seqs_per_batch = 1;
+  target_options.max_tokens_per_batch = 10240;
+  target_options.max_concurrent_requests = 1;
+  target_options.num_speculative_tokens = 1;
+
+  KVCacheEstimateOptions draft_options = target_options;
+  draft_options.is_draft_engine = true;
+  draft_options.draft_model_args = nullptr;
+  draft_options.draft_options = nullptr;
+  target_options.draft_model_args = &draft_args;
+  target_options.draft_options = &draft_options;
+
+  const KVCacheCapacity capacity =
+      estimate_kv_cache_capacity(target_args, target_options);
+  EXPECT_GT(capacity.swa_count(), 0);
+  EXPECT_GT(capacity.c4_count(), 0);
+  EXPECT_GT(capacity.c128_count(), 0);
+  EXPECT_EQ(capacity.c4_count(), 32 * capacity.c128_count());
+}
+
 #if defined(XLLM_TORCH_MUSA)
 TEST(KVCacheEstimationTest, AccountsForMateModel1PackedCaches) {
   ModelArgs model_args;

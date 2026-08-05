@@ -61,6 +61,12 @@ class GlobalCaptureInstance {
     // No lock needed - thread-local instance
     return is_capturing_;
   }
+  // A piecewise capture session remains open while an eager runner executes,
+  // but current_graph_ is intentionally null between the two graph segments.
+  // Nested operators must only try to split when a segment is actually live.
+  bool has_active_graph_segment() const {
+    return is_capturing_ && current_graph_ != nullptr;
+  }
   // Get current graph (for use in hooks)
   at::cuda::CUDAGraph* get_current_graph() { return current_graph_.get(); }
 

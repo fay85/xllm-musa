@@ -69,7 +69,10 @@ GatherAsyncCtx launch_gather(const torch::Tensor& input,
   return ctx;
 }
 
-ReduceAsyncCtx launch_reduce(torch::Tensor input, ProcessGroup* process_group) {
+ReduceAsyncCtx launch_reduce(
+    torch::Tensor input,
+    ProcessGroup* process_group,
+    const std::optional<torch::Tensor>& output) {
   ReduceAsyncCtx ctx;
   if (!process_group || process_group->world_size() <= 1) {
     ctx.tensor = std::move(input);
@@ -77,7 +80,7 @@ ReduceAsyncCtx launch_reduce(torch::Tensor input, ProcessGroup* process_group) {
   }
 
   ctx.tensor = input.contiguous();
-  if (auto custom_output = process_group->allreduce_custom(ctx.tensor)) {
+  if (auto custom_output = process_group->allreduce_custom(ctx.tensor, output)) {
     ctx.tensor = std::move(*custom_output);
     return ctx;
   }

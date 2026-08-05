@@ -19,6 +19,7 @@ limitations under the License.
 #include <vector>
 
 #include "block_manager.h"
+#include "framework/model/model_input_params.h"
 
 namespace xllm {
 
@@ -34,6 +35,16 @@ class CompositeBlockManager : public BlockManager {
   bool is_composite() const override { return true; }
   bool allocate_for_sequence(Sequence* seq, size_t num_tokens) override;
   void deallocate_sequence(Sequence* seq) override;
+
+  bool snapshot_prefix_blocks(
+      Sequence* seq,
+      size_t prefix_tokens,
+      std::vector<std::vector<Block>>* snapshot) const;
+  bool restore_prefix_blocks(
+      Sequence* seq,
+      size_t prefix_tokens,
+      const std::vector<std::vector<Block>>& snapshot,
+      std::vector<BlockTransferInfo>* copy_infos);
 
   void deallocate(const Slice<Block>& blocks) override;
   std::vector<Block> allocate(size_t num_blocks) override;

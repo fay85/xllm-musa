@@ -75,7 +75,9 @@ class ProcessGroup {
 
   // Try an accelerator-specific all-reduce and return nullopt when the
   // tensor or process group is unsupported.
-  virtual std::optional<torch::Tensor> allreduce_custom(torch::Tensor& input);
+  virtual std::optional<torch::Tensor> allreduce_custom(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& output = std::nullopt);
 
   // allgather: gather tensors from all processes and concatenate them.
   virtual void allgather(const torch::Tensor& input,

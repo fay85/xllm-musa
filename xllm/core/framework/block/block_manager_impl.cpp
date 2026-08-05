@@ -127,6 +127,17 @@ void BlockManagerImpl::deallocate(const Slice<Block>& blocks) {
   }
 }
 
+void BlockManagerImpl::mark_shared_blocks_used(const Slice<Block>& blocks) {
+  for (const Block& block : blocks) {
+    if (!block.is_valid()) {
+      continue;
+    }
+    if (mark_used(&usage_accounted_ids_, block.id())) {
+      num_used_blocks_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+}
+
 bool BlockManagerImpl::has_enough_blocks(uint32_t num_blocks) {
   if (num_blocks <= num_free_blocks_) {
     return true;

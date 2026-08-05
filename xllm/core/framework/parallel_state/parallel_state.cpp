@@ -180,7 +180,9 @@ torch::Tensor finish_reduce(ReduceAsyncCtx ctx) {
   return ctx.tensor;
 }
 
-torch::Tensor reduce(torch::Tensor& input, ProcessGroup* process_group) {
+torch::Tensor reduce(torch::Tensor& input,
+                     ProcessGroup* process_group,
+                     const std::optional<torch::Tensor>& output) {
   if (!process_group) {
     return input;
   }
@@ -188,7 +190,7 @@ torch::Tensor reduce(torch::Tensor& input, ProcessGroup* process_group) {
   if (world_size == 1) {
     return input;
   }
-  return finish_reduce(launch_reduce(input, process_group));
+  return finish_reduce(launch_reduce(input, process_group, output));
 }
 
 torch::Tensor reduce_scatter(const torch::Tensor& input,

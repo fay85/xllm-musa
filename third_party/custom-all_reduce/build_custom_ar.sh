@@ -67,6 +67,17 @@ for path in "${EXTRA_INCLUDE_DIRS[@]}" "${TORCH_INCLUDES[@]}"; do
   fi
 done
 
+# Binding code must compile against the real PyTorch C++ headers.  The MUSA
+# compatibility include tree intentionally shadows CUDA/PyTorch paths for .mu
+# sources, but using it for TORCH_LIBRARY registration can corrupt dispatcher
+# static initialization at dlopen time.
+BINDING_INCLUDE_FLAGS=()
+for path in "${TORCH_INCLUDES[@]}" "${TORCH_MUSA_DIR}" "${TORCH_MUSA_DIR}/.." "/usr/local/musa/include"; do
+  if [[ -d "${path}" ]]; then
+    BINDING_INCLUDE_FLAGS+=("-I${path}")
+  fi
+done
+
 LIB_DIR_FLAGS=()
 for path in "${TORCH_LIB_DIRS[@]}" "${TORCH_MUSA_DIR}/lib" "/usr/local/musa/lib"; do
   if [[ -d "${path}" ]]; then
@@ -110,7 +121,7 @@ esac
 
 "${CXX_BIN}" \
   "${COMMON_FLAGS[@]}" \
-  "${INCLUDE_FLAGS[@]}" \
+  "${BINDING_INCLUDE_FLAGS[@]}" \
   -c "${ROOT_DIR}/custom_ar_bindings.cpp" \
   -o "${OBJ_BINDINGS}"
 

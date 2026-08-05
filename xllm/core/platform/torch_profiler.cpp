@@ -15,38 +15,6 @@ limitations under the License.
 
 #include "platform/torch_profiler.h"
 
-#if defined(XLLM_TORCH_MUSA)
-
-#include <glog/logging.h>
-
-namespace xllm {
-
-TorchProfiler& TorchProfiler::get_instance() {
-  static TorchProfiler instance;
-  return instance;
-}
-
-TorchProfiler::~TorchProfiler() = default;
-
-bool TorchProfiler::start() {
-  LOG(WARNING) << "TorchProfiler is disabled for this MUSA build: the "
-                  "torch_musa profiler headers and libtorch ABI are not "
-                  "compatible in the current runtime image.";
-  return false;
-}
-
-bool TorchProfiler::stop(const std::string&, int32_t) {
-  return false;
-}
-
-bool TorchProfiler::is_running() const {
-  return false;
-}
-
-}  // namespace xllm
-
-#else
-
 #include <glog/logging.h>
 #include <torch/csrc/autograd/profiler.h>
 #include <unistd.h>
@@ -106,8 +74,16 @@ bool TorchProfiler::start() {
   }
 
   try {
-    const std::set<tp::ActivityType> activities = {tp::ActivityType::CPU,
-                                                   tp::ActivityType::CUDA};
+    const std::set<tp::ActivityType> activities = {
+        tp::ActivityType::CPU,
+#if defined(XLLM_TORCH_MUSA)
+        // torch_musa registers MUPTI/Kineto activity through PrivateUse1.
+        // Selecting CUDA records host operators but drops MUSA kernels.
+        tp::ActivityType::PrivateUse1,
+#else
+        tp::ActivityType::CUDA,
+#endif
+    };
     const tp::ProfilerConfig config(tp::ProfilerState::KINETO,
                                     /*report_input_shapes=*/false,
                                     /*profile_memory=*/false,
@@ -167,5 +143,3 @@ bool TorchProfiler::is_running() const {
 }
 
 }  // namespace xllm
-
-#endif  // defined(XLLM_TORCH_MUSA)

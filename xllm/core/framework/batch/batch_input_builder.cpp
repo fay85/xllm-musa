@@ -431,6 +431,14 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.linear_state_ids.insert(state_.linear_state_ids.end(),
                                    state.linear_state_ids.begin(),
                                    state.linear_state_ids.end());
+    state_.prefix_state_snapshot_ids.insert(
+        state_.prefix_state_snapshot_ids.end(),
+        state.prefix_state_snapshot_ids.begin(),
+        state.prefix_state_snapshot_ids.end());
+    state_.prefix_state_snapshot_tokens.insert(
+        state_.prefix_state_snapshot_tokens.end(),
+        state.prefix_state_snapshot_tokens.begin(),
+        state.prefix_state_snapshot_tokens.end());
     state_.request_ids.insert(state_.request_ids.end(),
                               state.request_ids.begin(),
                               state.request_ids.end());
@@ -622,6 +630,10 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
   // `linear_state_ids` is sequence-scoped metadata and must stay aligned with
   // logical batch rows even for non-terminal chunked-prefill slices.
   state.linear_state_ids.emplace_back(sequence->get_single_block_id());
+  state.prefix_state_snapshot_ids.emplace_back(
+      sequence->kv_state().prefix_state_snapshot_block_id());
+  state.prefix_state_snapshot_tokens.emplace_back(static_cast<int32_t>(
+      sequence->kv_state().prefix_state_snapshot_tokens()));
 
   // Add extra token id
   int32_t extra_token_id = -1;
@@ -950,6 +962,10 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
 
   input_params.embedding.embedding_ids = std::move(state_.embedding_ids);
   input_params.embedding.linear_state_ids = std::move(state_.linear_state_ids);
+  input_params.embedding.prefix_state_snapshot_ids =
+      std::move(state_.prefix_state_snapshot_ids);
+  input_params.embedding.prefix_state_snapshot_tokens =
+      std::move(state_.prefix_state_snapshot_tokens);
   if (!input_params.embedding.linear_state_ids.empty()) {
     input_params.embedding.linear_state_indices =
         torch::tensor(input_params.embedding.linear_state_ids, torch::kInt);
@@ -1006,21 +1022,31 @@ void BatchInputBuilder::process_swap_block_infos(ForwardInput& forward_input) {
 
   auto& input_params = forward_input.input_params;
   auto& swap_blocks = *swap_block_transfer_infos_;
+  const bool has_group_specific_copy =
+      std::any_of(swap_blocks.begin(),
+                  swap_blocks.end(),
+                  [](const BlockTransferInfo& block) {
+                    return block.cache_group_id != kAllKVCacheGroups;
+                  });
   if (::xllm::BeamSearchConfig::get_instance().enable_block_copy_kernel()) {
-    std::sort(swap_blocks.begin(),
-              swap_blocks.end(),
-              [](const BlockTransferInfo& a, const BlockTransferInfo& b) {
-                return a.src_block_id < b.src_block_id;
-              });
+    if (!has_group_specific_copy) {
+      std::sort(swap_blocks.begin(),
+                swap_blocks.end(),
+                [](const BlockTransferInfo& a, const BlockTransferInfo& b) {
+                  return a.src_block_id < b.src_block_id;
+                });
+    }
 #if defined(USE_CUDA)
     input_params.block_copy.swap_blocks.insert(
         input_params.block_copy.swap_blocks.end(),
         swap_blocks.begin(),
         swap_blocks.end());
     const BlockCopyKernelInputData kernel_input =
-        build_block_copy_kernel_input_data(swap_blocks,
-                                           /*detect_overlap=*/true);
-    if (!kernel_input.has_overlap) {
+        has_group_specific_copy
+            ? BlockCopyKernelInputData()
+            : build_block_copy_kernel_input_data(swap_blocks,
+                                                 /*detect_overlap=*/true);
+    if (!has_group_specific_copy && !kernel_input.has_overlap) {
       input_params.block_copy.src_block_indices =
           build_pinned_int_tensor(kernel_input.src_indices);
       input_params.block_copy.dst_block_indices =

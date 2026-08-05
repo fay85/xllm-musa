@@ -40,11 +40,9 @@ constexpr size_t kAllReduceLargeThreshold = 256 * 1024;  // 256KB
 using FlagType = uint32_t;
 struct Signal {
   alignas(128) FlagType self_counter[kMaxBlocks][8];
-  // Two sets of peer counters are needed for two syncs. The reason is that
-  // it's possible for peer GPU block to arrive at the second sync point while
-  // the current GPU block haven't passed the first sync point. Thus, peer GPU
-  // may write counter+1 while current GPU is busy waiting for counter. We use
-  // alternating counter array to avoid this possibility.
+  // Two sets of peer counters keep the start and data-ready barriers from
+  // overwriting the value that a slower rank is still observing.  The
+  // device-side epoch selects the active set on every Graph replay.
   alignas(128) FlagType peer_counter[2][kMaxBlocks][8];
 };
 
@@ -272,6 +270,46 @@ __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1) cross_device_reduce_1s
   multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
 }
 
+// Small TP reductions are latency-bound by the eight serial peer reads in the
+// generic one-stage kernel.  Give one eight-lane subgroup to each 16-byte
+// vector so all peer reads issue in parallel, then use the same fixed XOR tree
+// on every rank.  The start and terminal barriers intentionally match the
+// proven one-stage lifetime contract; this changes only the reduction body.
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
+    cross_device_reduce_1stage_warp8(RankData* _dp,
+                                     RankSignals sg,
+                                     Signal* self_sg,
+                                     T* __restrict__ result,
+                                     int rank,
+                                     int size) {
+  static_assert(ngpus == 8);
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  const auto dp = *_dp;
+  multi_gpu_barrier<ngpus, true>(sg, self_sg, rank);
+
+  constexpr int kSubgroup = 8;
+  const int lane = threadIdx.x & (kSubgroup - 1);
+  int idx = (blockIdx.x * blockDim.x + threadIdx.x) / kSubgroup;
+  const int stride = (gridDim.x * blockDim.x) / kSubgroup;
+  for (; idx < size; idx += stride) {
+    A reduced = upcast(((const P*)dp.ptrs[lane])[idx]);
+#pragma unroll
+    for (int delta = 1; delta < kSubgroup; delta <<= 1) {
+#pragma unroll
+      for (int component = 0; component < P::size; ++component) {
+        reduced.data[component] += __shfl_xor_sync(
+            0xffffffff, reduced.data[component], delta, kSubgroup);
+      }
+    }
+    if (lane == 0) {
+      ((P*)result)[idx] = downcast<P>(reduced);
+    }
+  }
+  multi_gpu_barrier<ngpus, false>(sg, self_sg, rank);
+}
+
 template <typename P>
 DINLINE P* get_tmp_buf(Signal* sg) {
   return (P*)(((Signal*)sg) + 1);
@@ -471,6 +509,13 @@ class CustomAllreduce {
   std::unordered_map<void*, RankData*> buffers_;
   Signal* self_sg_;
   FlagType round;
+  // Per-communicator algorithm selection used by xLLM:
+  //   0 auto, 1 one-stage, 2 optimized two-shot, 3 one-stage only for calls
+  //   captured into a Graph, 4 generic one-stage outside Graph and the same
+  //   Graph-only specialization inside capture. Algorithms 3/4 may additionally
+  //   use a host-side message-size threshold for the Graph specialization.
+  int algorithm_ = 0;
+  bool graph_one_stage_current_call_ = false;
 
   // Stores rank data from all ranks. This is mainly for cuda graph purposes.
   // For cuda graph to work, all kernel arguments must be fixed during graph
@@ -646,11 +691,21 @@ class CustomAllreduce {
     auto bytes = size * sizeof(typename packed_t<T>::P);
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
 
-    // Check environment variable once
+    // A per-handle choice takes precedence over the process-wide compatibility
+    // switch.  The latter remains useful for standalone microbenchmarks.
     const char* env_algo = std::getenv("SGLANG_CUSTOM_ALLREDUCE_ALGO");
-    bool force_1stage = false;
-    bool force_2stage = false;
-    if (env_algo != nullptr) {
+    const bool graph_eager_one_stage = algorithm_ == 3 && []() {
+      const char* value =
+          std::getenv("SGLANG_CUSTOM_ALLREDUCE_GRAPH_EAGER_1STAGE");
+      return value != nullptr && std::strcmp(value, "0") != 0 &&
+             std::strcmp(value, "false") != 0 &&
+             std::strcmp(value, "FALSE") != 0;
+    }();
+    bool force_1stage =
+        algorithm_ == 1 || algorithm_ == 4 || graph_eager_one_stage ||
+        graph_one_stage_current_call_;
+    bool force_2stage = algorithm_ == 2;
+    if (algorithm_ == 0 && env_algo != nullptr) {
       if (std::strcmp(env_algo, "1stage") == 0 || std::strcmp(env_algo, "oneshot") == 0) {
         force_1stage = true;
       } else if (std::strcmp(env_algo, "2stage") == 0 || std::strcmp(env_algo, "twoshot") == 0) {
@@ -708,8 +763,63 @@ class CustomAllreduce {
       REDUCE_CASE(6)
       case 8:
         if constexpr (!std::is_same<T, float>::value) {
-          custom_all_reduce_2shot<T, 8>
-              <<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, output, rank_, size, ++round);
+          if (force_1stage) {
+            // MUSA Full-Graph replay did not make forward progress reliably
+            // with 512 or 1024 threads in this peer-reading kernel.  The
+            // 256-thread launch passed the repeated-request service gate and
+            // also avoids an idle second half for the common 4096-BF16 case.
+            int one_stage_threads = std::min(threads, 256);
+            if (const char* configured_threads =
+                    std::getenv("SGLANG_CUSTOM_ALLREDUCE_1STAGE_THREADS")) {
+              const int parsed_threads = std::atoi(configured_threads);
+              if (parsed_threads == 64 || parsed_threads == 128 ||
+                  parsed_threads == 256 || parsed_threads == 512) {
+                one_stage_threads = std::min(threads, parsed_threads);
+              }
+            }
+            int one_stage_block_limit = block_limit;
+            if (const char* configured_blocks =
+                    std::getenv("SGLANG_CUSTOM_ALLREDUCE_1STAGE_BLOCK_LIMIT")) {
+              const int parsed_blocks = std::atoi(configured_blocks);
+              if (parsed_blocks >= 1 && parsed_blocks <= kMaxBlocks) {
+                one_stage_block_limit =
+                    std::min(one_stage_block_limit, parsed_blocks);
+              }
+            }
+            const int one_stage_blocks = std::min(
+                one_stage_block_limit,
+                (size + one_stage_threads - 1) / one_stage_threads);
+            const bool use_warp8_requested = []() {
+              const char* value =
+                  std::getenv("SGLANG_CUSTOM_ALLREDUCE_1STAGE_WARP8");
+              return value != nullptr && std::strcmp(value, "0") != 0 &&
+                     std::strcmp(value, "false") != 0 &&
+                     std::strcmp(value, "FALSE") != 0;
+            }();
+            // Mode 4 intentionally confines warp8 to captured Graph nodes.
+            // The eager/request-boundary path uses the established generic
+            // one-stage kernel, while never falling back to unsafe two-shot.
+            const bool use_warp8 = use_warp8_requested &&
+                ((!graph_eager_one_stage && algorithm_ != 4) ||
+                 graph_one_stage_current_call_);
+            if (use_warp8) {
+              const int vectors_per_block = one_stage_threads / 8;
+              const int warp8_blocks = std::min(
+                  one_stage_block_limit,
+                  (size + vectors_per_block - 1) / vectors_per_block);
+              cross_device_reduce_1stage_warp8<T, 8>
+                  <<<warp8_blocks, one_stage_threads, 0, stream>>>(
+                      ptrs, sg_, self_sg_, output, rank_, size);
+            } else {
+              cross_device_reduce_1stage<T, 8>
+                  <<<one_stage_blocks, one_stage_threads, 0, stream>>>(
+                      ptrs, sg_, self_sg_, output, rank_, size);
+            }
+          } else {
+            custom_all_reduce_2shot<T, 8>
+                <<<blocks, threads, 0, stream>>>(
+                ptrs, sg_, self_sg_, output, rank_, size, ++round);
+          }
         } else {
           if (bytes < 256 * 1024) {
             KL(8, cross_device_reduce_1stage);

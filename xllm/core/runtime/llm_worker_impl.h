@@ -97,6 +97,13 @@ class LLMWorkerImpl : public WorkerImpl {
 
  protected:
   std::unique_ptr<BeamSearcher> beam_searcher_;
+
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  // Tracks a completed decode request so the next prefill can drain the final
+  // Graph without adding a synchronization to the per-token decode path.
+  int64_t schedule_overlap_decode_step_ = 0;
+  bool schedule_overlap_seen_decode_ = false;
+#endif
 };
 
 }  // namespace xllm

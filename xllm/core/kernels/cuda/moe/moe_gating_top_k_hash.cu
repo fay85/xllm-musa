@@ -162,7 +162,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
     int64_t group_select_mode,
     int64_t renorm,
     int64_t norm_type,
-    bool out_flag) {
+    bool out_flag,
+    const std::optional<torch::Tensor>& topk_weights_output,
+    const std::optional<torch::Tensor>& topk_ids_output) {
   CHECK(x.defined()) << "moe_gating_top_k_hash expects x.";
   CHECK(input_ids.has_value() && input_ids.value().defined())
       << "MUSA hash gating requires input_ids.";
@@ -201,10 +203,29 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
       << "MUSA hash gating tid2eid device mismatch.";
 
   const XLLMOptionalDeviceGuard device_guard(device_of(x_2d));
-  auto topk_weights = torch::empty({x_2d.size(0), k},
-                                   x_2d.options().dtype(torch::kFloat32));
-  auto topk_ids = torch::empty({x_2d.size(0), k},
-                               x_2d.options().dtype(torch::kInt32));
+  torch::Tensor topk_weights;
+  if (topk_weights_output.has_value() &&
+      topk_weights_output.value().defined()) {
+    topk_weights = topk_weights_output.value();
+    CHECK_EQ(topk_weights.sizes(), torch::IntArrayRef({x_2d.size(0), k}));
+    CHECK_EQ(topk_weights.scalar_type(), torch::kFloat32);
+    CHECK_EQ(topk_weights.device(), x_2d.device());
+    CHECK(topk_weights.is_contiguous());
+  } else {
+    topk_weights = torch::empty({x_2d.size(0), k},
+                                x_2d.options().dtype(torch::kFloat32));
+  }
+  torch::Tensor topk_ids;
+  if (topk_ids_output.has_value() && topk_ids_output.value().defined()) {
+    topk_ids = topk_ids_output.value();
+    CHECK_EQ(topk_ids.sizes(), torch::IntArrayRef({x_2d.size(0), k}));
+    CHECK_EQ(topk_ids.scalar_type(), torch::kInt32);
+    CHECK_EQ(topk_ids.device(), x_2d.device());
+    CHECK(topk_ids.is_contiguous());
+  } else {
+    topk_ids = torch::empty({x_2d.size(0), k},
+                            x_2d.options().dtype(torch::kInt32));
+  }
   if (x_2d.size(0) > 0) {
     dispatch_moe_hash_sqrtsoftplus_topk(x_2d,
                                         input_ids_flat,

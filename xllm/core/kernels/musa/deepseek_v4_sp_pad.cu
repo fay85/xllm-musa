@@ -29,19 +29,18 @@ limitations under the License.
 
 namespace xllm::kernel::musa {
 
-torch::Tensor deepseek_v4_sp_pad_local(const torch::Tensor& input,
-                                       int64_t padded_rows) {
+void deepseek_v4_sp_pad_local_out(const torch::Tensor& input,
+                                  torch::Tensor& output) {
   CHECK(input.defined() && input.dim() > 0 && input.is_contiguous());
+  CHECK(output.defined() && output.dim() == input.dim() &&
+        output.is_contiguous());
   CHECK(!input.device().is_cpu());
-  CHECK(padded_rows >= input.size(0));
-
-  if (padded_rows == input.size(0)) {
-    return input;
+  CHECK(input.device() == output.device());
+  CHECK(input.scalar_type() == output.scalar_type());
+  CHECK(output.size(0) >= input.size(0));
+  for (int64_t dim = 1; dim < input.dim(); ++dim) {
+    CHECK(input.size(dim) == output.size(dim));
   }
-
-  auto output_shape = input.sizes().vec();
-  output_shape[0] = padded_rows;
-  auto output = torch::empty(output_shape, input.options());
 
   const at::cuda::OptionalCUDAGuard device_guard(input.device());
   const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -68,6 +67,22 @@ torch::Tensor deepseek_v4_sp_pad_local(const torch::Tensor& input,
   CHECK(zero_status == cudaSuccess)
       << "DeepSeek-V4 SP local padding failed: "
       << cudaGetErrorString(zero_status);
+}
+
+torch::Tensor deepseek_v4_sp_pad_local(const torch::Tensor& input,
+                                       int64_t padded_rows) {
+  CHECK(input.defined() && input.dim() > 0 && input.is_contiguous());
+  CHECK(!input.device().is_cpu());
+  CHECK(padded_rows >= input.size(0));
+
+  if (padded_rows == input.size(0)) {
+    return input;
+  }
+
+  auto output_shape = input.sizes().vec();
+  output_shape[0] = padded_rows;
+  auto output = torch::empty(output_shape, input.options());
+  deepseek_v4_sp_pad_local_out(input, output);
   return output;
 }
 

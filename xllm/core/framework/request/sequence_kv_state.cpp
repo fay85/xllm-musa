@@ -39,10 +39,38 @@ size_t KVCacheState::shared_kv_blocks_num() const {
 }
 
 size_t KVCacheState::shared_kv_tokens_num() const {
+  if (composite_shared_kv_tokens_num_ > 0) {
+    return composite_shared_kv_tokens_num_;
+  }
   if (blocks_.empty() || num_owned_shared_blocks_ == 0) {
     return 0;
   }
   return num_owned_shared_blocks_ * blocks_[0].size();
+}
+
+void KVCacheState::set_composite_shared_kv_tokens_num(size_t num_tokens) {
+  composite_shared_kv_tokens_num_ = num_tokens;
+}
+
+void KVCacheState::set_prefix_state_snapshot(int32_t block_id,
+                                             size_t prefix_tokens) {
+  CHECK_GE(block_id, 0);
+  CHECK_GT(prefix_tokens, 0u);
+  prefix_state_snapshot_block_id_ = block_id;
+  prefix_state_snapshot_tokens_ = prefix_tokens;
+}
+
+int32_t KVCacheState::prefix_state_snapshot_block_id() const {
+  return prefix_state_snapshot_block_id_;
+}
+
+size_t KVCacheState::prefix_state_snapshot_tokens() const {
+  return prefix_state_snapshot_tokens_;
+}
+
+void KVCacheState::clear_prefix_state_snapshot() {
+  prefix_state_snapshot_block_id_ = -1;
+  prefix_state_snapshot_tokens_ = 0;
 }
 
 size_t KVCacheState::kv_cache_tokens_num() const {
@@ -188,6 +216,8 @@ void KVCacheState::advance_transfer_block_idx(size_t idx) {
 void KVCacheState::reset() {
   kv_cache_tokens_num_ = 0;
   num_owned_shared_blocks_ = 0;
+  composite_shared_kv_tokens_num_ = 0;
+  clear_prefix_state_snapshot();
   pushed_local_block_count_ = 0;
   blocks_.clear();
   composite_blocks_.clear();

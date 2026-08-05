@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <unordered_map>
 
 #include "common/attention_metadata.h"
 #include "common/rms_norm.h"
@@ -67,6 +68,14 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
       const std::optional<torch::Tensor>& input_ids = std::nullopt);
 
  private:
+  struct HcGraphWorkspace {
+    torch::Tensor output;
+    torch::Tensor post;
+    torch::Tensor comb;
+    torch::Tensor post_output;
+    torch::Tensor norm_output;
+  };
+
   std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
       const torch::Tensor& x,
       const torch::Tensor& hc_fn,
@@ -101,6 +110,7 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
   const dsv4_musa_sp::DeepseekV4SPContext* sequence_parallel_context_ =
       nullptr;
+  std::unordered_map<int64_t, HcGraphWorkspace> hc_graph_workspaces_;
 #endif
 
   DEFINE_WEIGHT(hc_attn_fn);

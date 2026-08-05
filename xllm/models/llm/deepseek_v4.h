@@ -34,11 +34,15 @@ limitations under the License.
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/state_dict/utils.h"
 #include "core/kernels/ops_api.h"
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+#include "core/kernels/musa/piecewise_capture_hooks.h"
+#endif
 #include "core/layers/common/dsa_metadata.h"
 #include "core/layers/common/dsa_metadata_builder.h"
 #include "core/layers/common/rms_norm.h"
@@ -62,6 +66,32 @@ inline bool deepseek_v4_model_trace_enabled() {
   const char* env = std::getenv("XLLM_DSV4_MUSA_TRACE");
   return env != nullptr && std::string(env) != "0" &&
          std::string(env) != "false" && std::string(env) != "FALSE";
+}
+
+inline bool deepseek_v4_piecewise_graph_workspace_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_PIECEWISE_GRAPH_HC_WORKSPACE");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+inline int64_t deepseek_v4_piecewise_graph_model_max_tokens() {
+  static const int64_t max_tokens = []() {
+    const char* env = std::getenv(
+        "XLLM_DSV4_MUSA_PIECEWISE_GRAPH_MODEL_MAX_TOKENS");
+    if (env == nullptr || env[0] == '\0') {
+      return int64_t{4};
+    }
+    char* end = nullptr;
+    const long long parsed = std::strtoll(env, &end, 10);
+    return end != env && *end == '\0' && parsed > 0
+               ? static_cast<int64_t>(parsed)
+               : int64_t{4};
+  }();
+  return max_tokens;
 }
 
 inline std::string deepseek_v4_tensor_shape_string(
@@ -489,6 +519,16 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
     std::vector<size_t> packed_metadata_slot_to_spec;
     torch::Tensor attn_mask;
     torch::Tensor start_pos;
+    torch::Tensor cos;
+    torch::Tensor sin;
+    torch::Tensor c4_cos;
+    torch::Tensor c4_sin;
+    torch::Tensor c128_cos;
+    torch::Tensor c128_sin;
+    torch::Tensor c4_input_cos;
+    torch::Tensor c4_input_sin;
+    torch::Tensor c128_input_cos;
+    torch::Tensor c128_input_sin;
   };
 
   DSAMetadataPersistent dsa_metadata_persistent;
@@ -646,6 +686,17 @@ class DeepseekV4ModelImpl
     hc_head_scale_ = register_parameter("hc_head_scale",
                                         torch::empty({1}, hc_options),
                                         /*requires_grad=*/false);
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    // Preserve the established one-token allocation order for every decoder
+    // layer.  Mate prefill workspaces are address-sensitive, so the separate
+    // MTP buffer is allocated only after all layers below are constructed.
+    decode_hc_head_output_ = torch::empty({1, model_args.hidden_size()}, options);
+    decode_hc_head_workspace_ = torch::empty({1, 32, 5}, hc_options);
+    if (deepseek_v4_piecewise_graph_workspace_enabled()) {
+      final_norm_graph_outputs_.emplace(
+          1, torch::empty({1, model_args.hidden_size()}, options));
+    }
+#endif
 
     const int64_t rope_head_dim = model_args.rope_head_dim();
     const int64_t max_pos = model_args.max_position_embeddings();
@@ -688,6 +739,17 @@ class DeepseekV4ModelImpl
       auto layer = layer::DeepseekV4DecoderLayer(context, i);
       layers_.push_back(layer);
     }
+
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    const int64_t spec_hc_head_tokens =
+        std::max<int64_t>(1, model_args.num_speculative_tokens() + 1);
+    if (spec_hc_head_tokens > 1) {
+      decode_spec_hc_head_output_ = torch::empty(
+          {spec_hc_head_tokens, model_args.hidden_size()}, options);
+      decode_spec_hc_head_workspace_ =
+          torch::empty({spec_hc_head_tokens, 32, 5}, hc_options);
+    }
+#endif
 
     // Build DSA caches_info from compress_ratios
     const auto& compress_ratios = model_args.compress_ratios();
@@ -812,6 +874,30 @@ class DeepseekV4ModelImpl
       }
     }
     normalize_graph_metadata_input_params(modified_input_params);
+    // Compact speculative verification carries (k + 1) query tokens in each
+    // sequence. The generic graph normalization accepts both cumulative
+    // boundaries and per-sequence lengths; after a real lazy-capture update,
+    // a single sequence can otherwise be left as cumulative [0, 1]. DSA then
+    // interprets it as two lengths, downgrades max_query_len/spec width to 1,
+    // and drops the proposal row. is_spec_verify and q_max_seq_len are the
+    // stable contracts already used by the graph executor, so canonicalize
+    // the host vector to per-sequence widths before building all DSA tensors.
+    const int32_t graph_verify_width =
+        std::max<int32_t>(modified_input_params.meta.q_max_seq_len, 1);
+    if (modified_input_params.is_spec_verify && graph_verify_width > 1 &&
+        modified_input_params.meta.num_sequences > 0) {
+      const int32_t graph_sequence_rows =
+          modified_input_params.meta.num_sequences;
+      const int32_t actual_sequence_rows = std::min<int32_t>(
+          std::max<int32_t>(
+              modified_input_params.meta.actual_num_sequences, 0),
+          graph_sequence_rows);
+      modified_input_params.attention.host.q_seq_lens.assign(
+          static_cast<size_t>(graph_sequence_rows), 0);
+      std::fill_n(modified_input_params.attention.host.q_seq_lens.begin(),
+                  static_cast<size_t>(actual_sequence_rows),
+                  graph_verify_width);
+    }
     auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
@@ -831,7 +917,7 @@ class DeepseekV4ModelImpl
       prepare_dsa_metadata_for_forward(*attn_metadata,
                                        positions.device(),
                                        /*pack_metadata=*/false,
-                                       /*build_rope=*/false);
+                                       /*build_rope=*/true);
     }
     input_params.attn_metadata = persist_graph_attention_metadata(
         *deepseek_v4_state, std::move(attn_metadata));
@@ -948,7 +1034,9 @@ class DeepseekV4ModelImpl
                                         dsa.packed_metadata_buffer.defined() &&
                                         dsa.start_pos.defined();
 
-      if (metadata_prepared || graph_metadata_ready) {
+      if (acl_graph_forward && graph_metadata_ready) {
+        bind_precomputed_dsa_rope_metadata(dsa, input_rope_by_ratio);
+      } else if (metadata_prepared || graph_metadata_ready) {
         prepare_forward_dsa_runtime_metadata(
             dsa, modified_input_params, acl_graph_forward, input_rope_by_ratio);
       } else {
@@ -1090,7 +1178,26 @@ class DeepseekV4ModelImpl
     // auxiliary state, matching DeepSeek-V4's reference implementation.
     torch::Tensor pre_hc_head = h.flatten(/*start_dim=*/1);
     h = hc_head(h);
-    auto [hidden_states, residual_out] = norm_(h, std::nullopt);
+    std::optional<torch::Tensor> graph_final_norm_output = std::nullopt;
+#if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
+    if (deepseek_v4_piecewise_graph_workspace_enabled() && h.dim() == 2 &&
+        h.size(0) > 0 &&
+        h.size(0) <= deepseek_v4_piecewise_graph_model_max_tokens()) {
+      auto [it, inserted] =
+          final_norm_graph_outputs_.try_emplace(h.size(0), torch::Tensor());
+      if (inserted || !it->second.defined()) {
+        CHECK(!::xllm::runtime::musa::is_piecewise_capture_active())
+            << "DeepSeek V4 final RMSNorm workspace was not allocated during "
+               "Graph warmup";
+        it->second = torch::empty_like(h);
+      }
+      CHECK_EQ(it->second.sizes(), h.sizes())
+          << "DeepSeek V4 final RMSNorm Graph workspace shape changed";
+      graph_final_norm_output = it->second;
+    }
+#endif
+    auto [hidden_states, residual_out] =
+        norm_(h, std::nullopt, graph_final_norm_output);
     if (trace_model) {
       LOG(INFO) << "[DSV4_MUSA_MODEL] rank=" << trace_rank_ << "/"
                 << trace_world_size_ << " stage=forward_exit hidden_states="
@@ -1366,6 +1473,22 @@ class DeepseekV4ModelImpl
         copy_to_persistent_tensor(dsa.attn_mask, persistent.attn_mask);
     dsa.start_pos =
         copy_to_persistent_tensor(dsa.start_pos, persistent.start_pos);
+    dsa.cos = copy_to_persistent_tensor(dsa.cos, persistent.cos);
+    dsa.sin = copy_to_persistent_tensor(dsa.sin, persistent.sin);
+    dsa.c4_cos = copy_to_persistent_tensor(dsa.c4_cos, persistent.c4_cos);
+    dsa.c4_sin = copy_to_persistent_tensor(dsa.c4_sin, persistent.c4_sin);
+    dsa.c128_cos =
+        copy_to_persistent_tensor(dsa.c128_cos, persistent.c128_cos);
+    dsa.c128_sin =
+        copy_to_persistent_tensor(dsa.c128_sin, persistent.c128_sin);
+    dsa.c4_input_cos = copy_to_persistent_tensor(dsa.c4_input_cos,
+                                                 persistent.c4_input_cos);
+    dsa.c4_input_sin = copy_to_persistent_tensor(dsa.c4_input_sin,
+                                                 persistent.c4_input_sin);
+    dsa.c128_input_cos = copy_to_persistent_tensor(
+        dsa.c128_input_cos, persistent.c128_input_cos);
+    dsa.c128_input_sin = copy_to_persistent_tensor(
+        dsa.c128_input_sin, persistent.c128_input_sin);
 
     return metadata;
   }
@@ -1607,6 +1730,21 @@ class DeepseekV4ModelImpl
     }
   }
 
+  static void bind_precomputed_dsa_rope_metadata(
+      const layer::DSAMetadata& dsa,
+      std::unordered_map<int32_t, layer::DeepseekV4RotaryEmbedding::CosSinPair>&
+          input_rope_by_ratio) {
+    if (dsa.cos.defined() && dsa.sin.defined()) {
+      input_rope_by_ratio[1] = {dsa.cos, dsa.sin};
+    }
+    if (dsa.c4_input_cos.defined() && dsa.c4_input_sin.defined()) {
+      input_rope_by_ratio[4] = {dsa.c4_input_cos, dsa.c4_input_sin};
+    }
+    if (dsa.c128_input_cos.defined() && dsa.c128_input_sin.defined()) {
+      input_rope_by_ratio[128] = {dsa.c128_input_cos, dsa.c128_input_sin};
+    }
+  }
+
   void prepare_dsa_metadata_for_forward(layer::AttentionMetadata& attn_metadata,
                                         const torch::Device& runtime_device,
                                         bool pack_metadata = true,
@@ -1838,6 +1976,19 @@ class DeepseekV4ModelImpl
   }
 
   torch::Tensor hc_head(const torch::Tensor& x) {
+    const auto reference_hc_head = [this](const torch::Tensor& input) {
+      auto x_float = input.to(torch::kFloat32);
+      auto x_flatten = x_float.flatten(-2, -1);
+      auto rsqrt =
+          torch::rsqrt(x_flatten.pow(2).mean(-1, true) + norm_eps_);
+      auto mixes =
+          torch::matmul(x_flatten, hc_head_fn_.transpose(0, 1));
+      mixes = mixes * rsqrt;
+      auto pre =
+          torch::sigmoid(mixes * hc_head_scale_ + hc_head_base_) + hc_eps_;
+      auto y = (pre.unsqueeze(-1) * x_float).sum(-2);
+      return y.to(input.dtype());
+    };
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
     if (x.dim() == 3 && x.size(0) > 0 && x.size(0) <= 64 &&
         x.size(1) == 4 && x.size(2) == 4096 && x.is_contiguous() &&
@@ -1851,17 +2002,88 @@ class DeepseekV4ModelImpl
       params.base = hc_head_base_;
       params.norm_eps = norm_eps_;
       params.hc_eps = hc_eps_;
+      const auto hc_head_output =
+          x.size(0) > 1 && decode_spec_hc_head_output_.defined()
+              ? decode_spec_hc_head_output_
+              : decode_hc_head_output_;
+      const auto hc_head_workspace =
+          x.size(0) > 1 && decode_spec_hc_head_workspace_.defined()
+              ? decode_spec_hc_head_workspace_
+              : decode_hc_head_workspace_;
+      if (hc_head_output.defined() && hc_head_workspace.defined() &&
+          hc_head_output.size(0) >= x.size(0) &&
+          hc_head_workspace.size(0) >= x.size(0)) {
+        params.output = hc_head_output.narrow(
+            /*dim=*/0, /*start=*/0, /*length=*/x.size(0));
+        params.workspace = hc_head_workspace.narrow(
+            /*dim=*/0, /*start=*/0, /*length=*/x.size(0));
+      }
+      if (::xllm::runtime::musa::is_piecewise_capture_active() &&
+          !::xllm::runtime::musa::piecewise_moe_only_enabled()) {
+        // The HC-head kernel allocates an FP32 split-K partial internally,
+        // which TorchMUSA does not permit inside capture. Keep its stable
+        // producer/consumer tensors between graph segments and replay this one
+        // final-model kernel eagerly.
+        ::xllm::runtime::musa::end_piecewise_capture_segment();
+        auto output = kernel::deepseek_v4_hc_head(params);
+        auto stable_residual = x;
+        auto stable_weight = hc_head_fn_;
+        auto stable_scale = hc_head_scale_;
+        auto stable_base = hc_head_base_;
+        auto stable_workspace = params.workspace;
+        const double stable_norm_eps = norm_eps_;
+        const double stable_hc_eps = hc_eps_;
+        auto stable_output = output;
+        ::xllm::runtime::musa::register_piecewise_eager_runner(
+            [stable_residual,
+             stable_weight,
+             stable_scale,
+             stable_base,
+             stable_workspace,
+             stable_norm_eps,
+             stable_hc_eps,
+             stable_output]() mutable {
+              kernel::DeepseekV4HcHeadParams replay_params;
+              replay_params.residual = stable_residual;
+              replay_params.weight = stable_weight;
+              replay_params.scale = stable_scale;
+              replay_params.base = stable_base;
+              replay_params.norm_eps = stable_norm_eps;
+              replay_params.hc_eps = stable_hc_eps;
+              replay_params.output = stable_output;
+              replay_params.workspace = stable_workspace;
+              kernel::deepseek_v4_hc_head(replay_params);
+            });
+        ::xllm::runtime::musa::synchronize_piecewise_capture_eager_work();
+        ::xllm::runtime::musa::begin_piecewise_capture_segment();
+        LOG_FIRST_N(INFO, 1)
+            << "DeepSeek V4 HC head piecewise eager runner active";
+        return output;
+      }
       return kernel::deepseek_v4_hc_head(params);
     }
+
+    if (::xllm::runtime::musa::is_piecewise_capture_active()) {
+      // Large-prefill HC head uses the Torch reference composition, whose
+      // intermediate allocations are not legal during TorchMUSA capture.
+      // Execute it as one ordered eager runner and copy into a fixed tensor
+      // consumed by the final graph segment.
+      ::xllm::runtime::musa::end_piecewise_capture_segment();
+      auto output = reference_hc_head(x);
+      auto stable_input = x;
+      auto stable_output = output;
+      ::xllm::runtime::musa::register_piecewise_eager_runner(
+          [reference_hc_head, stable_input, stable_output]() mutable {
+            stable_output.copy_(reference_hc_head(stable_input));
+          });
+      ::xllm::runtime::musa::synchronize_piecewise_capture_eager_work();
+      ::xllm::runtime::musa::begin_piecewise_capture_segment();
+      LOG_FIRST_N(INFO, 1)
+          << "DeepSeek V4 prefill HC head piecewise eager runner active";
+      return output;
+    }
 #endif
-    auto x_float = x.to(torch::kFloat32);
-    auto x_flatten = x_float.flatten(-2, -1);
-    auto rsqrt = torch::rsqrt(x_flatten.pow(2).mean(-1, true) + norm_eps_);
-    auto mixes = torch::matmul(x_flatten, hc_head_fn_.transpose(0, 1));
-    mixes = mixes * rsqrt;
-    auto pre = torch::sigmoid(mixes * hc_head_scale_ + hc_head_base_) + hc_eps_;
-    auto y = (pre.unsqueeze(-1) * x_float).sum(-2);
-    return y.to(x.dtype());
+    return reference_hc_head(x);
   }
 
   torch::Tensor dsa_cos_sin_;
@@ -1885,6 +2107,11 @@ class DeepseekV4ModelImpl
   int32_t trace_world_size_ = 1;
 #if defined(XLLM_TORCH_MUSA) || defined(USE_MUSA)
   ProcessGroup* sequence_parallel_group_ = nullptr;
+  torch::Tensor decode_hc_head_output_;
+  torch::Tensor decode_hc_head_workspace_;
+  torch::Tensor decode_spec_hc_head_output_;
+  torch::Tensor decode_spec_hc_head_workspace_;
+  std::unordered_map<int64_t, torch::Tensor> final_norm_graph_outputs_;
 #endif
 
   // DSA cache group info: built once at model init from compress_ratios

@@ -55,7 +55,9 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
 
   ColumnParallelLinearImpl(const ModelContext& context);
 
-  torch::Tensor forward(torch::Tensor input);
+  torch::Tensor forward(
+      torch::Tensor input,
+      const std::optional<torch::Tensor>& output = std::nullopt);
 
   // load the weight from the checkpoint
   void load_state_dict(const StateDict& state_dict);
@@ -245,7 +247,9 @@ class RowParallelLinearImpl : public torch::nn::Module {
       const LinearExtraArgs& linear_extra_args = LinearExtraArgs());
 
   torch::Tensor forward(torch::Tensor input);
-  torch::Tensor forward_local(torch::Tensor input);
+  torch::Tensor forward_local(
+      torch::Tensor input,
+      const std::optional<torch::Tensor>& output = std::nullopt);
 
   // load the weight from the checkpoint
   void load_state_dict(const StateDict& state_dict);
@@ -326,7 +330,9 @@ class ReplicatedLinearImpl : public torch::nn::Module {
       const torch::TensorOptions& options,
       const LinearExtraArgs& linear_extra_args = LinearExtraArgs());
 
-  torch::Tensor forward(torch::Tensor input);
+  torch::Tensor forward(
+      torch::Tensor input,
+      const std::optional<torch::Tensor>& output = std::nullopt);
 
   // load the weight from the checkpoint
   void load_state_dict(const StateDict& state_dict);

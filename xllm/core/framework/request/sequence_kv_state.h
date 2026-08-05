@@ -34,6 +34,11 @@ class KVCacheState {
   // get the number of shared blocks.
   size_t shared_kv_blocks_num() const;
   size_t shared_kv_tokens_num() const;
+  void set_composite_shared_kv_tokens_num(size_t num_tokens);
+  void set_prefix_state_snapshot(int32_t block_id, size_t prefix_tokens);
+  int32_t prefix_state_snapshot_block_id() const;
+  size_t prefix_state_snapshot_tokens() const;
+  void clear_prefix_state_snapshot();
 
   void add_kv_blocks(const std::vector<Block>& new_blocks);
   void add_shared_kv_blocks(std::vector<Block>&& blocks,
@@ -110,6 +115,12 @@ class KVCacheState {
 
   // shared blocks number of the sequence.
   uint32_t num_owned_shared_blocks_ = 0;
+
+  // Composite caches have different physical block sizes per group, so a
+  // single shared-block count cannot represent their common logical prefix.
+  size_t composite_shared_kv_tokens_num_ = 0;
+  int32_t prefix_state_snapshot_block_id_ = -1;
+  size_t prefix_state_snapshot_tokens_ = 0;
 
   // blocks allocated per composite sub-manager index (used when BlockManager is
   // CompositeBlockManager). DeepSeek V4 leans on this so each per-manager

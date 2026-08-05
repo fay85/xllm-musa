@@ -49,7 +49,9 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
       const torch::Tensor& hidden_states,
       const torch::Tensor& topk_weights,
       const torch::Tensor& topk_ids,
-      const ModelInputParams& input_params);
+      const ModelInputParams& input_params,
+      bool skip_tp_allreduce = false,
+      const torch::Tensor& output_buffer = {});
 
   void load_state_dict(const StateDict& state_dict);
 
@@ -60,13 +62,23 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   torch::Tensor apply_fp8_expert_reference(const torch::Tensor& input,
                                            const torch::Tensor& expert_weight,
                                            int64_t local_expert_id) const;
-  torch::Tensor forward_grouped_fp8(const torch::Tensor& input,
-                                    const torch::Tensor& local_ids,
-                                    const torch::Tensor& topk_weights) const;
+  torch::Tensor forward_grouped_fp8(
+      const torch::Tensor& input,
+      const torch::Tensor& local_ids,
+      const torch::Tensor& topk_weights,
+      bool allow_small_tokens = false,
+      int64_t padded_assignment_rows = 0,
+      const torch::Tensor& input_scale = {},
+      const torch::Tensor& output_buffer = {}) const;
+  torch::Tensor forward_masked_fp8_decode(
+      const torch::Tensor& input,
+      const torch::Tensor& local_ids,
+      const torch::Tensor& topk_weights) const;
 #if defined(XLLM_MUSA_DEEP_EP)
   torch::Tensor forward_deep_ep(const torch::Tensor& input,
                                 const torch::Tensor& topk_ids,
-                                const torch::Tensor& topk_weights);
+                                const torch::Tensor& topk_weights,
+                                torch::Tensor* prefetched_shared_output);
 #endif
   torch::Tensor forward_mega_moe(
       const torch::Tensor& input,
@@ -106,7 +118,9 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   int64_t num_experts_per_rank_ = 0;
   int64_t start_expert_id_ = 0;
   int64_t n_shared_experts_ = 0;
+  int64_t n_layers_ = 0;
   int32_t layer_id_ = -1;
+  int64_t decode_workspace_tokens_ = 1;
   double swiglu_limit_ = 0.0;
   std::string hidden_act_ = "silu";
   torch::TensorOptions options_;
@@ -138,6 +152,16 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   torch::Tensor w13_fp8_scale_;
   torch::Tensor w2_fp8_;
   torch::Tensor w2_fp8_scale_;
+  // Stable low-M GEMV storage is allocated while weights are loaded, before
+  // CUDA/MUSA graph capture begins.  Allocating it lazily in forward is
+  // illegal on a capturing stream.
+  torch::Tensor fp8_gemv_activation_workspace_;
+  torch::Tensor fp8_gemv_routed_output_workspace_;
+  torch::Tensor fp8_gemv_output_workspace_;
+  // Optional single-token output for the MoE TP custom all-reduce. Returning
+  // this tensor directly avoids copying every custom-AR result back into the
+  // routed-output buffer inside ProcessGroup::allreduce().
+  torch::Tensor tp_custom_allreduce_output_workspace_;
   torch::Tensor mega_w13_fp8_;
   torch::Tensor mega_w13_fp8_scale_;
   std::shared_ptr<DeepseekV4MegaMoeBuffer> mega_moe_buffer_;
@@ -149,6 +173,10 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   // buffer.  Keeping it separate from the mt512 prefill buffer avoids
   // exposing a larger-than-necessary pool to every rank during decode.
   std::shared_ptr<DeepseekV4MegaMoeBuffer> mega_moe_decode_buffer_;
+  // Optional single-token decode path uses the cached mt1 AOT and its exact
+  // symmetric-buffer ABI.  It is deliberately separate from mt32 because the
+  // remote pointer table encodes offsets derived from max_tokens.
+  std::shared_ptr<DeepseekV4MegaMoeBuffer> mega_moe_single_decode_buffer_;
   // Keep the class layout independent of the target-private DeepEP feature
   // macro. This header is consumed by both the MUSA layer target and generic
   // model targets; conditional data members would violate the C++ ODR and

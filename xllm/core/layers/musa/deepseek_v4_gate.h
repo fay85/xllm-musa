@@ -63,11 +63,17 @@ class DeepseekV4GateImpl : public torch::nn::Module {
   double route_scale_ = 1.0;
   std::string score_func_ = "softmax";
   bool hash_layer_ = false;
+  int64_t decode_workspace_tokens_ = 1;
 
   torch::Tensor weight_;
   torch::Tensor weight_bf16_;
   torch::Tensor tid2eid_;
   torch::Tensor bias_;
+  // Stable decode/speculative-verify outputs used by whole-graph capture. The
+  // gate GEMV and both routing kernels otherwise allocate on every invocation.
+  torch::Tensor decode_logits_output_;
+  torch::Tensor decode_topk_weights_output_;
+  torch::Tensor decode_topk_ids_output_;
 };
 
 TORCH_MODULE(DeepseekV4Gate);

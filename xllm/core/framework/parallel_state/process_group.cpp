@@ -120,7 +120,10 @@ void ProcessGroup::barrier() {
 }
 
 std::optional<torch::Tensor> ProcessGroup::allreduce_custom(
-    torch::Tensor& input) {
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& output) {
+  (void)input;
+  (void)output;
   return std::nullopt;
 }
 

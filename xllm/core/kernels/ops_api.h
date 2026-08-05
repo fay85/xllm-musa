@@ -47,6 +47,7 @@ torch::Tensor deepseek_v4_indexer_cache_gather(
 torch::Tensor deepseek_v4_indexer_topk(DeepseekV4IndexerTopkParams& params);
 
 void deepseek_v4_record_profile_event(uintptr_t event_handle);
+bool deepseek_v4_profile_stream_is_capturing();
 
 torch::Tensor deepseek_v4_logical_to_physical_topk(
     DeepseekV4LogicalToPhysicalTopkParams& params);
@@ -112,6 +113,9 @@ torch::Tensor deepseek_v4_hc_post(DeepseekV4HcPostParams& params);
 torch::Tensor deepseek_v4_hc_head(DeepseekV4HcHeadParams& params);
 
 torch::Tensor deepseek_v4_wo_a_m1(DeepseekV4WoAM1Params& params);
+
+torch::Tensor deepseek_v4_shared_expert_m1(
+    DeepseekV4SharedExpertM1Params& params);
 
 torch::Tensor deepseek_v4_gate_gemv(DeepseekV4GateGemvParams& params);
 

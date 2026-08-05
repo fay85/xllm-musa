@@ -112,6 +112,7 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv(
     int64_t compressed_kv_len,
     const torch::Tensor& attn_sink,
     double softmax_scale,
+    const std::optional<torch::Tensor>& retained_mass_output = std::nullopt,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
 torch::Tensor deepseek_v4_mate_sparse_attention_decode(
@@ -226,6 +227,12 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                           const std::optional<torch::Tensor>& norm_weight =
                               std::nullopt,
                           const std::optional<torch::Tensor>& prefill_hc_fn =
+                              std::nullopt,
+                          const std::optional<torch::Tensor>& output =
+                              std::nullopt,
+                          const std::optional<torch::Tensor>& post =
+                              std::nullopt,
+                          const std::optional<torch::Tensor>& comb =
                               std::nullopt);
 
 torch::Tensor moe_fp8_blockwise_grouped_gemm(
@@ -308,6 +315,7 @@ torch::Tensor deepseek_v4_indexer_topk(
 // the CUDA-compatible backend records it on the same mapped current stream as
 // the custom kernels being measured.
 void deepseek_v4_record_profile_event(uintptr_t event_handle);
+bool deepseek_v4_profile_stream_is_capturing();
 
 torch::Tensor deepseek_v4_logical_to_physical_topk(
     const torch::Tensor& logical_indices,
@@ -566,7 +574,9 @@ std::tuple<torch::Tensor, torch::Tensor> moe_fused_topk(
     int64_t topk,
     bool renormalize,
     const std::optional<torch::Tensor>& correction_bias,
-    const std::string& scoring_func);
+    const std::string& scoring_func,
+    const std::optional<torch::Tensor>& topk_weights_output = std::nullopt,
+    const std::optional<torch::Tensor>& topk_ids_output = std::nullopt);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
     const torch::Tensor& x,
@@ -581,7 +591,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
     int64_t group_select_mode,
     int64_t renorm,
     int64_t norm_type,
-    bool out_flag);
+    bool out_flag,
+    const std::optional<torch::Tensor>& topk_weights_output = std::nullopt,
+    const std::optional<torch::Tensor>& topk_ids_output = std::nullopt);
 
 torch::Tensor random_sample(const torch::Tensor& probs);
 

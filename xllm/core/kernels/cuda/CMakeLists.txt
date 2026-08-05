@@ -160,6 +160,7 @@ if(XLLM_TORCH_MUSA)
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_gate_bf16_fp32.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_masked_fp8_moe_gemm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_masked_swiglu_quant.cu
+    ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_fp8_moe_gemv.cu
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_fp8_moe_metadata.cu
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_mega_moe_pre_dispatch.cu
     ${CMAKE_CURRENT_LIST_DIR}/../musa/deepseek_v4_hc_head.cu

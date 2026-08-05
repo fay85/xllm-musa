@@ -113,10 +113,15 @@ class DSAttentionImpl : public torch::nn::Module {
                                 bool causal,
                                 int64_t q_abs_start,
                                 bool use_full_kv) const;
-  torch::Tensor compress_prefill_sequence(const torch::Tensor& hidden_states,
-                                          const torch::Tensor& cos,
-                                          const torch::Tensor& sin,
-                                          size_t sequence_index);
+  torch::Tensor compress_prefill_sequence(
+      const torch::Tensor& hidden_states,
+      const torch::Tensor& cos,
+      const torch::Tensor& sin,
+      size_t sequence_index,
+      int64_t prefix_snapshot_tokens = 0,
+      int64_t cached_prefix_tokens = 0,
+      const torch::Tensor& projected_kv = {},
+      const torch::Tensor& projected_score = {});
   torch::Tensor compress_decode_step(const torch::Tensor& hidden_step,
                                      int64_t start_pos,
                                      const torch::Tensor& cos,
@@ -126,37 +131,38 @@ class DSAttentionImpl : public torch::nn::Module {
       const torch::Tensor& hidden_states,
       const torch::Tensor& cos,
       const torch::Tensor& sin,
-      size_t sequence_index);
-  torch::Tensor compress_indexer_decode_step(
-      const torch::Tensor& hidden_step,
-      int64_t start_pos,
+      size_t sequence_index,
+      int64_t prefix_snapshot_tokens = 0,
+      int64_t cached_prefix_tokens = 0,
+      const torch::Tensor& projected_kv = {},
+      const torch::Tensor& projected_score = {});
+  torch::Tensor compress_indexer_decode_step(const torch::Tensor& hidden_step,
+                                             int64_t start_pos,
+                                             const torch::Tensor& cos,
+                                             const torch::Tensor& sin,
+                                             size_t sequence_index);
+  torch::Tensor build_indexer_topk(
+      const torch::Tensor& qr,
+      const torch::Tensor& hidden_states,
+      const torch::Tensor& precomputed_head_weights,
+      const torch::Tensor& precomputed_query,
       const torch::Tensor& cos,
       const torch::Tensor& sin,
-      size_t sequence_index);
-  torch::Tensor build_indexer_topk(const torch::Tensor& qr,
-                                   const torch::Tensor& hidden_states,
-                                   const torch::Tensor& precomputed_head_weights,
-                                   const torch::Tensor& precomputed_query,
-                                   const torch::Tensor& cos,
-                                   const torch::Tensor& sin,
-                                   const torch::Tensor& index_kv,
-                                   const torch::Tensor& index_cache,
-                                   const torch::Tensor& index_scale_cache,
-                                   const torch::Tensor& index_block_table,
-                                   int64_t sequence_index,
-                                   int64_t index_len,
-                                   int64_t q_abs_start,
-                                   const torch::Tensor& mate_compressed_block_table =
-                                       torch::Tensor(),
-                                   const torch::Tensor& mate_swa_block_table =
-                                       torch::Tensor(),
-                                   int64_t mate_kv_len = 0,
-                                   int64_t mate_window_size = 0,
-                                   int64_t mate_block_size = 0,
-                                   torch::Tensor* mate_physical_indices =
-                                       nullptr,
-                                   torch::Tensor*
-                                       mate_extra_physical_indices = nullptr);
+      const torch::Tensor& index_kv,
+      const torch::Tensor& index_cache,
+      const torch::Tensor& index_scale_cache,
+      const torch::Tensor& index_block_table,
+      int64_t sequence_index,
+      int64_t index_len,
+      int64_t q_abs_start,
+      const torch::Tensor& mate_compressed_block_table = torch::Tensor(),
+      const torch::Tensor& mate_swa_block_table = torch::Tensor(),
+      int64_t mate_kv_len = 0,
+      int64_t mate_window_size = 0,
+      int64_t mate_block_size = 0,
+      torch::Tensor* mate_physical_indices = nullptr,
+      torch::Tensor* mate_extra_physical_indices = nullptr,
+      const torch::Tensor& fused_output = torch::Tensor());
 
   int64_t num_heads_ = 0;
   int64_t hidden_dim_ = 0;
@@ -173,6 +179,7 @@ class DSAttentionImpl : public torch::nn::Module {
   int64_t n_local_groups_ = 0;
   int64_t tp_rank_ = 0;
   int64_t tp_size_ = 1;
+  int64_t decode_workspace_tokens_ = 1;
   int64_t index_n_heads_ = 0;
   int64_t index_head_dim_ = 0;
   int64_t index_topk_ = 0;
@@ -193,11 +200,48 @@ class DSAttentionImpl : public torch::nn::Module {
   torch::Tensor qkv_a_weight_;
   bool qkv_a_weight_loaded_ = false;
   bool qkv_a_indexer_weight_loaded_ = false;
+  // Stable single-token decode storage for whole-graph capture.  Functional
+  // linear, contiguous slice materialization, and RMSNorm otherwise allocate
+  // during every forward call.
+  torch::Tensor decode_qkv_a_output_;
+  torch::Tensor decode_q_down_;
+  torch::Tensor decode_kv_down_;
+  torch::Tensor decode_qr_;
+  torch::Tensor decode_q_b_output_;
+  torch::Tensor decode_paged_attention_output_;
+  torch::Tensor decode_spec_attention_output_;
+  // Per-validation-token replay-time KV lengths (position + 1).  Compact MTP
+  // Graph metadata can retain a zero host KV carrier, while positions remain
+  // correctly updated in persistent device storage.
+  torch::Tensor decode_spec_kv_seq_lens_;
+  torch::Tensor decode_inverse_rope_output_;
+  torch::Tensor decode_flashmla_retained_mass_;
+  torch::Tensor decode_wo_a_output_;
+  torch::Tensor decode_o_b_output_;
+  torch::Tensor decode_o_b_reduce_output_;
+  // Stable prefill output for the TP custom all-reduce.  Without an explicit
+  // output tensor the custom-AR wrapper allocates an empty_like tensor for
+  // every layer and request; retaining one per layer avoids allocator/stream
+  // fences while preserving the established reduction semantics.
+  torch::Tensor prefill_o_b_reduce_output_;
   // C4 main/indexer Q-B projections consume the same normalized low-rank
   // query.  Keep compatible materialized weights packed so M=1 decode can
   // issue one GEMM; M>1 uses the original row slices.
   torch::Tensor q_indexer_b_weight_;
   bool q_indexer_b_weight_loaded_ = false;
+  torch::Tensor decode_q_indexer_b_output_;
+  torch::Tensor decode_q_main_output_;
+  torch::Tensor decode_spec_indices_output_;
+  // Compact MTP q2 needs one physical-index row per validation token.  Keep
+  // both arrays owned by the attention layer so Mate can consume precomputed
+  // indices during Graph replay without allocating its logical-to-physical
+  // staging tensors in the capture stream.
+  torch::Tensor decode_spec_mate_physical_indices_;
+  torch::Tensor decode_spec_mate_extra_physical_indices_;
+  // Packed MTP verification supplies BF16 indexer head weights.  Keep an
+  // FP32 workspace so the score scaling does not allocate a temporary tensor
+  // during CUDA/MUSA Graph capture.
+  torch::Tensor decode_indexer_head_weights_;
   RMSNorm kv_layernorm_{nullptr};
   ColumnParallelLinear o_a_proj_{nullptr};
   RowParallelLinear o_b_proj_{nullptr};
@@ -212,6 +256,7 @@ class DSAttentionImpl : public torch::nn::Module {
   ReplicatedLinear indexer_compressor_wgate_{nullptr};
   torch::Tensor indexer_compressor_wkv_gate_weight_;
   bool indexer_compressor_wkv_gate_weight_loaded_ = false;
+  torch::Tensor sp_joint_compressor_projection_weight_;
   RMSNorm indexer_compressor_norm_{nullptr};
 
   torch::Tensor q_rms_gamma_;
@@ -222,14 +267,17 @@ class DSAttentionImpl : public torch::nn::Module {
   std::vector<torch::Tensor> compressor_kv_history_;
   std::vector<torch::Tensor> compressor_kv_state_;
   std::vector<torch::Tensor> compressor_score_state_;
+  std::vector<torch::Tensor> prefix_compressor_kv_state_;
+  std::vector<torch::Tensor> prefix_compressor_score_state_;
   std::vector<torch::Tensor> indexer_kv_history_;
   std::vector<torch::Tensor> indexer_kv_state_;
   std::vector<torch::Tensor> indexer_score_state_;
+  std::vector<torch::Tensor> prefix_indexer_kv_state_;
+  std::vector<torch::Tensor> prefix_indexer_score_state_;
   bool attn_sink_loaded_ = false;
   bool compressor_ape_loaded_ = false;
   bool indexer_compressor_ape_loaded_ = false;
-  const dsv4_musa_sp::DeepseekV4SPContext* sequence_parallel_context_ =
-      nullptr;
+  const dsv4_musa_sp::DeepseekV4SPContext* sequence_parallel_context_ = nullptr;
 };
 TORCH_MODULE(DSAttention);
 

@@ -56,14 +56,20 @@ GatherAsyncCtx launch_gather(const torch::Tensor& input,
 
 torch::Tensor finish_gather(GatherAsyncCtx ctx);
 
-ReduceAsyncCtx launch_reduce(torch::Tensor input, ProcessGroup* process_group);
+ReduceAsyncCtx launch_reduce(
+    torch::Tensor input,
+    ProcessGroup* process_group,
+    const std::optional<torch::Tensor>& output = std::nullopt);
 
 torch::Tensor finish_reduce(ReduceAsyncCtx ctx);
 
 torch::Tensor all_gather_interleaved(const torch::Tensor& input,
                                      ProcessGroup* process_group);
 
-torch::Tensor reduce(torch::Tensor& input, ProcessGroup* process_group);
+torch::Tensor reduce(
+    torch::Tensor& input,
+    ProcessGroup* process_group,
+    const std::optional<torch::Tensor>& output = std::nullopt);
 
 torch::Tensor reduce_scatter(const torch::Tensor& input,
                              ProcessGroup* process_group);

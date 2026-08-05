@@ -92,6 +92,109 @@ CompositeBlockManager::CompositeBlockManager(
   }
 }
 
+bool CompositeBlockManager::snapshot_prefix_blocks(
+    Sequence* seq,
+    size_t prefix_tokens,
+    std::vector<std::vector<Block>>* snapshot) const {
+  if (seq == nullptr || snapshot == nullptr || prefix_tokens == 0 ||
+      prefix_tokens % static_cast<size_t>(options_.block_size()) != 0) {
+    return false;
+  }
+  const std::vector<std::vector<Block>>& composite =
+      seq->kv_state().composite_blocks();
+  if (composite.size() != sub_managers_.size()) {
+    return false;
+  }
+
+  std::vector<std::vector<Block>> candidate(sub_managers_.size());
+  for (size_t manager_id = 0; manager_id < sub_managers_.size();
+       ++manager_id) {
+    const size_t manager_block_size = sub_managers_[manager_id]->block_size();
+    const size_t blocks_needed =
+        (prefix_tokens + manager_block_size - 1) / manager_block_size;
+    if (composite[manager_id].size() < blocks_needed || blocks_needed == 0) {
+      return false;
+    }
+    candidate[manager_id].assign(composite[manager_id].begin(),
+                                 composite[manager_id].begin() + blocks_needed);
+
+    size_t first_required_block = 0;
+    if (manager_id == 0) {
+      const size_t window_tokens = std::max<size_t>(
+          sub_managers_[0]->options().sliding_window_size(), 1);
+      if (prefix_tokens > window_tokens) {
+        first_required_block =
+            (prefix_tokens - window_tokens) / manager_block_size;
+      }
+    }
+    for (size_t block_id = first_required_block; block_id < blocks_needed;
+         ++block_id) {
+      if (!candidate[manager_id][block_id].is_valid()) {
+        return false;
+      }
+    }
+  }
+  *snapshot = std::move(candidate);
+  return true;
+}
+
+bool CompositeBlockManager::restore_prefix_blocks(
+    Sequence* seq,
+    size_t prefix_tokens,
+    const std::vector<std::vector<Block>>& snapshot,
+    std::vector<BlockTransferInfo>* copy_infos) {
+  if (seq == nullptr || copy_infos == nullptr || prefix_tokens == 0 ||
+      prefix_tokens % static_cast<size_t>(options_.block_size()) != 0 ||
+      snapshot.size() != sub_managers_.size() ||
+      !seq->kv_state().composite_blocks().empty()) {
+    return false;
+  }
+
+  std::vector<std::vector<Block>> restored(sub_managers_.size());
+  std::vector<BlockTransferInfo> pending_copies;
+  for (size_t manager_id = 0; manager_id < sub_managers_.size();
+       ++manager_id) {
+    const size_t manager_block_size = sub_managers_[manager_id]->block_size();
+    const size_t blocks_needed =
+        (prefix_tokens + manager_block_size - 1) / manager_block_size;
+    if (snapshot[manager_id].size() < blocks_needed || blocks_needed == 0) {
+      return false;
+    }
+    restored[manager_id].assign(snapshot[manager_id].begin(),
+                                snapshot[manager_id].begin() + blocks_needed);
+
+    // SWA prefixes are aligned to the base block size. Compressed token groups
+    // can end inside a much larger physical page; copy that tail page before
+    // a new suffix writes it so concurrent suffixes never alias mutable rows.
+    if (manager_id > 0 && prefix_tokens % manager_block_size != 0) {
+      std::vector<Block> private_tail = sub_managers_[manager_id]->allocate(1);
+      if (private_tail.size() != 1) {
+        return false;
+      }
+      const Block& shared_tail = restored[manager_id].back();
+      if (!shared_tail.is_valid()) {
+        return false;
+      }
+      const int32_t cache_group_id =
+          static_cast<int32_t>(options_.compress_ratios()[manager_id]);
+      pending_copies.emplace_back(
+          shared_tail.id(), private_tail[0].id(), cache_group_id);
+      restored[manager_id].back() = std::move(private_tail[0]);
+    }
+  }
+
+  for (size_t manager_id = 0; manager_id < restored.size(); ++manager_id) {
+    sub_managers_[manager_id]->mark_shared_blocks_used(restored[manager_id]);
+  }
+  *seq->kv_state().mutable_composite_blocks() = std::move(restored);
+  seq->kv_state().set_composite_shared_kv_tokens_num(prefix_tokens);
+  seq->kv_state().set_kv_cache_tokens_num(prefix_tokens);
+  copy_infos->insert(copy_infos->end(),
+                     pending_copies.begin(),
+                     pending_copies.end());
+  return true;
+}
+
 bool CompositeBlockManager::allocate_for_sequence(Sequence* seq,
                                                   size_t num_tokens) {
   if (seq == nullptr) {

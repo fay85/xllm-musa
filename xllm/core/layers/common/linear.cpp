@@ -382,7 +382,8 @@ torch::Tensor musa_dynamic_fp8_linear_forward(
     bool weight_scale_is_loaded,
     const QuantArgs& quant_args,
     const std::optional<torch::Tensor>& bias,
-    at::ScalarType output_dtype) {
+    at::ScalarType output_dtype,
+    const std::optional<torch::Tensor>& output = std::nullopt) {
   if (musa_mate_fp8_linear_shape_enabled(weight) && !is_fp8_tensor(input) &&
       is_fp8_tensor(weight) && weight_scale_is_loaded &&
       weight_scale.defined() && weight.dim() == 2 &&
@@ -425,6 +426,7 @@ torch::Tensor musa_dynamic_fp8_linear_forward(
   matmul_params.a = matmul_input;
   matmul_params.b = matmul_weight;
   matmul_params.bias = bias;
+  matmul_params.c = output;
   return xllm::kernel::matmul(matmul_params);
 }
 
@@ -984,7 +986,9 @@ ColumnParallelLinearImpl::ColumnParallelLinearImpl(
   }
 }
 
-torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input) {
+torch::Tensor ColumnParallelLinearImpl::forward(
+    torch::Tensor input,
+    const std::optional<torch::Tensor>& output_workspace) {
   if (input.device() != device_) {
     input = input.to(device_);
   }
@@ -1043,7 +1047,8 @@ torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input) {
                                                weight_scale_is_loaded_,
                                                quant_args_,
                                                bias,
-                                               output_dtype_);
+                                               output_dtype_,
+                                               output_workspace);
     } else {
       CHECK(!quant_args_.activation_dynamic())
           << "FP8 quantization does not support activation_dynamic yet";
@@ -1843,7 +1848,9 @@ RowParallelLinearImpl::RowParallelLinearImpl(
   }
 }
 
-torch::Tensor RowParallelLinearImpl::forward_local(torch::Tensor input) {
+torch::Tensor RowParallelLinearImpl::forward_local(
+    torch::Tensor input,
+    const std::optional<torch::Tensor>& output_workspace) {
   auto bias = bias_.defined() && rank_ == 0
                   ? std::optional<torch::Tensor>(bias_)
                   : std::nullopt;
@@ -1909,7 +1916,8 @@ torch::Tensor RowParallelLinearImpl::forward_local(torch::Tensor input) {
                                                weight_scale_is_loaded_,
                                                quant_args_,
                                                bias,
-                                               output_dtype_);
+                                               output_dtype_,
+                                               output_workspace);
     } else {
       CHECK(!quant_args_.activation_dynamic())
           << "FP8 quantization does not support activation_dynamic yet";
@@ -2111,7 +2119,9 @@ ReplicatedLinearImpl::ReplicatedLinearImpl(
   }
 }
 
-torch::Tensor ReplicatedLinearImpl::forward(torch::Tensor input) {
+torch::Tensor ReplicatedLinearImpl::forward(
+    torch::Tensor input,
+    const std::optional<torch::Tensor>& output) {
   auto bias =
       bias_.defined() ? std::optional<torch::Tensor>(bias_) : std::nullopt;
   if (quant_args_.quant_method() == kQuantMethodFp8) {
@@ -2122,7 +2132,8 @@ torch::Tensor ReplicatedLinearImpl::forward(torch::Tensor input) {
                                              weight_scale_is_loaded_,
                                              quant_args_,
                                              bias,
-                                             output_dtype_);
+                                             output_dtype_,
+                                             output);
     }
     CHECK(!quant_args_.activation_dynamic())
         << "FP8 quantization does not support activation_dynamic yet";
@@ -2168,9 +2179,10 @@ torch::Tensor ReplicatedLinearImpl::forward(torch::Tensor input) {
   matmul_params.a = input;
   matmul_params.b = weight_;
   matmul_params.bias = bias;
+  matmul_params.c = output;
 
-  auto output = xllm::kernel::matmul(matmul_params);
-  return output;
+  torch::Tensor result = xllm::kernel::matmul(matmul_params);
+  return result;
 }
 
 bool ReplicatedLinearImpl::uses_w8a8_dynamic_quant() const {

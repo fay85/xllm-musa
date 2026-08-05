@@ -236,9 +236,27 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
           {0}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
     }
 
-    torch::Tensor hidden_states = embed_tokens_(tokens);
     torch::Tensor previous_hidden_states =
         input_params.embedding.input_embedding;
+    torch::Tensor hidden_states;
+    const int64_t hidden_size = model_args_.hidden_size();
+    const int64_t target_context_size = hidden_size * model_args_.hc_mult();
+    // Full Graph decode packs [pre-HC target context, token embedding] into
+    // one persistent input buffer. The token embedding is produced before
+    // capture because TorchMUSA's embedding/index_select allocates an output
+    // tensor and cannot execute while a stream is capturing.
+    if (acl_graph_forward && previous_hidden_states.defined() &&
+        previous_hidden_states.dim() == 2 &&
+        previous_hidden_states.size(1) == target_context_size + hidden_size) {
+      hidden_states = previous_hidden_states.slice(
+          /*dim=*/1,
+          /*start=*/target_context_size,
+          /*end=*/target_context_size + hidden_size);
+      previous_hidden_states = previous_hidden_states.slice(
+          /*dim=*/1, /*start=*/0, /*end=*/target_context_size);
+    } else {
+      hidden_states = embed_tokens_(tokens);
+    }
     if (!previous_hidden_states.defined() && is_empty_dp_rank) {
       previous_hidden_states = hidden_states;
     }
@@ -268,10 +286,12 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       positions = maybe_to_device(positions, runtime_device);
     }
 
-    auto mask = (positions == 0);
-    if (mask.any().item<bool>()) {
-      hidden_states.index_put_({mask},
-                               torch::zeros_like(hidden_states.index({mask})));
+    if (!acl_graph_forward) {
+      auto mask = (positions == 0);
+      if (mask.any().item<bool>()) {
+        hidden_states.index_put_(
+            {mask}, torch::zeros_like(hidden_states.index({mask})));
+      }
     }
 
     if (acl_graph_forward) {
@@ -288,17 +308,9 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
                                                modified_input_params);
     }
 
-    if (modified_input_params.attn_metadata &&
-        modified_input_params.attn_metadata->dsa_metadata) {
-      auto& dsa = *(modified_input_params.attn_metadata->dsa_metadata);
-      const bool graph_metadata_ready = acl_graph_forward &&
-                                        dsa.packed_metadata_buffer.defined() &&
-                                        dsa.start_pos.defined();
-      if (graph_metadata_ready) {
-        build_dsa_rope_metadata(dsa);
-        build_precomputed_metadata(dsa, modified_input_params);
-      }
-    }
+    // The graph metadata hook has already packed DSA metadata and materialized
+    // all RoPE/precomputed tensors on the runtime device. Rebuilding any of it
+    // here would introduce capture-time dtype/device allocations.
 
     CHECK_GE(static_cast<int32_t>(kv_caches.size()),
              static_cast<int32_t>(mtp_layers_.size()))
@@ -320,7 +332,17 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       pre_hc_head = layer_output.aux_hidden_states;
     }
 
-    auto [output, _] = final_norm_(hidden_states, std::nullopt);
+    std::optional<torch::Tensor> graph_final_norm_output = std::nullopt;
+    if (acl_graph_forward) {
+      const int64_t num_tokens = hidden_states.size(0);
+      auto& output = graph_final_norm_outputs_[num_tokens];
+      if (!output.defined()) {
+        output = torch::empty_like(hidden_states);
+      }
+      graph_final_norm_output = output;
+    }
+    auto [output, _] = final_norm_->forward(
+        hidden_states, std::nullopt, graph_final_norm_output);
     ModelOutput model_output(output, std::nullopt);
     model_output.aux_hidden_states = pre_hc_head;
     return model_output;
@@ -371,7 +393,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
                           positions.device(),
                           modified_input_params,
                           /*pack_metadata=*/false,
-                          /*build_rope=*/false);
+                          /*build_rope=*/true);
     }
     input_params.attn_metadata =
         persist_graph_attention_metadata(*dsa_state, std::move(attn_metadata));
@@ -971,6 +993,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
 
   ModelArgs model_args_;
   torch::Device device_{torch::kCPU};
+  std::unordered_map<int64_t, torch::Tensor> graph_final_norm_outputs_;
 
   layer::RMSNorm final_norm_{nullptr};
   layer::WordEmbedding embed_tokens_{nullptr};

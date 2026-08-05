@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <queue>
+#include <unordered_map>
 #include <vector>
 
 #include "block_manager.h"
@@ -57,7 +58,7 @@ class BlockManagerPool : public KVCacheManager {
 
   explicit BlockManagerPool(const Options& options, int32_t dp_size = 1);
 
-  ~BlockManagerPool() = default;
+  ~BlockManagerPool();
 
   virtual bool allocate(Sequence* sequence) override;
   virtual bool allocate(std::vector<Sequence*>& sequences) override;
@@ -112,8 +113,33 @@ class BlockManagerPool : public KVCacheManager {
   void deallocate_single_block(Sequence* sequence, int32_t dp_rank);
 
  private:
+  struct CompositePrefixCacheEntry {
+    size_t prefix_tokens = 0;
+    std::vector<std::vector<Block>> blocks;
+    Block compressor_state_block;
+    uint64_t last_access = 0;
+    bool ready = false;
+  };
+
+  using CompositePrefixCache =
+      std::unordered_map<XXH3Key,
+                         CompositePrefixCacheEntry,
+                         FixedStringKeyHash,
+                         FixedStringKeyEqual>;
+
+  bool try_restore_composite_prefix(Sequence* sequence, int32_t dp_rank);
+  void prepare_composite_prefix(Sequence* sequence,
+                                int32_t dp_rank,
+                                size_t max_computed_tokens);
+  void cache_composite_prefix(Sequence* sequence, int32_t dp_rank);
+  void discard_pending_composite_prefix(Sequence* sequence, int32_t dp_rank);
+  bool evict_oldest_composite_prefix(int32_t dp_rank);
+  size_t composite_prefix_cache_blocks(int32_t dp_rank) const;
+
   std::vector<std::vector<BlockTransferInfo>> swap_block_transfer_infos_;
   std::vector<std::unique_ptr<SingleBlockManager>> single_block_managers_;
+  std::vector<CompositePrefixCache> composite_prefix_caches_;
+  uint64_t composite_prefix_access_counter_ = 0;
 
  protected:
   // the options for the block manager

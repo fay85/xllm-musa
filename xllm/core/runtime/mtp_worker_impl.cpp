@@ -19,7 +19,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <memory>
+#include <sstream>
 
 #include "common/global_flags.h"
 #include "common/metrics.h"
@@ -257,6 +259,55 @@ torch::Tensor to_cpu_int_tensor_for_read(const torch::Tensor& values) {
                  torch::TensorOptions().dtype(torch::kInt).device(torch::kCPU),
                  false)
       .contiguous();
+}
+
+bool trace_mtp_validate_tokens_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("XLLM_MTP_TRACE_VALIDATE_TOKENS");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+std::string mtp_int_tensor_prefix(const torch::Tensor& values,
+                                  int64_t max_values = 16) {
+  if (!values.defined()) {
+    return "undefined";
+  }
+  torch::Tensor cpu = to_cpu_int_tensor_for_read(values);
+  const int64_t count = std::min<int64_t>(cpu.numel(), max_values);
+  std::ostringstream out;
+  out << "shape=" << values.sizes() << " values=[";
+  const int32_t* data = cpu.const_data_ptr<int32_t>();
+  for (int64_t i = 0; i < count; ++i) {
+    if (i > 0) {
+      out << ',';
+    }
+    out << data[i];
+  }
+  if (cpu.numel() > count) {
+    out << ",...";
+  }
+  out << ']';
+  return out.str();
+}
+
+std::string mtp_float_tensor_stats(const torch::Tensor& values) {
+  if (!values.defined()) {
+    return "undefined";
+  }
+  std::ostringstream out;
+  out << "shape=" << values.sizes();
+  if (values.numel() == 0) {
+    return out.str();
+  }
+  const bool finite = torch::isfinite(values).all().item<bool>();
+  const double abs_max = values.abs().max().item<double>();
+  const double mean = values.to(torch::kFloat32).mean().item<double>();
+  out << " finite=" << finite << " abs_max=" << abs_max
+      << " mean=" << mean;
+  return out.str();
 }
 
 bool has_mtp_prefill_placeholder_extra_token(
@@ -1119,6 +1170,28 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
               timer.elapsed_seconds());
 
   compute_stream_->synchronize();
+  if (trace_mtp_validate_tokens_enabled()) {
+    std::ostringstream draft_tokens;
+    for (size_t i = 0; i < draft_outputs.size(); ++i) {
+      if (i > 0) {
+        draft_tokens << ' ';
+      }
+      draft_tokens << "draft" << i << '='
+                   << mtp_int_tensor_prefix(
+                          draft_outputs[i].sample_output.next_tokens);
+    }
+    LOG(INFO) << "[DSV4_MTP_VALIDATE_TOKENS] " << draft_tokens.str()
+              << " target="
+              << mtp_int_tensor_prefix(
+                     target_output.sample_output.next_tokens)
+              << " accepted=" << mtp_int_tensor_prefix(val_output.next_tokens)
+              << " draft_logits="
+              << (draft_outputs.empty()
+                      ? std::string("none")
+                      : mtp_float_tensor_stats(draft_outputs[0].logits))
+              << " target_logits="
+              << mtp_float_tensor_stats(target_output.logits);
+  }
   val_output.next_tokens = val_output.next_tokens.to(torch::kCPU);
   write_target_context_to_cache(input, val_output);
 

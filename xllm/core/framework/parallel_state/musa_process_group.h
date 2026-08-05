@@ -53,9 +53,11 @@ class ProcessGroupImpl : public ProcessGroup {
         rank, rank_size, group_name, device, store);
   }
 
-  std::optional<torch::Tensor> allreduce_custom(torch::Tensor& input) override {
+  std::optional<torch::Tensor> allreduce_custom(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& output = std::nullopt) override {
     if (custom_all_reduce_) {
-      return custom_all_reduce_->allreduce(input);
+      return custom_all_reduce_->allreduce(input, output);
     }
     return std::nullopt;
   }

@@ -42,7 +42,14 @@ class PiecewiseGraphs {
   void add_eager_runner(std::function<void()>&& runner);
   // Replay all graphs and runners according to recorded instruction sequence
   void replay(const std::optional<
-              ::xllm::kernel::cuda::AttentionReplayParams>& runner_params);
+                  ::xllm::kernel::cuda::AttentionReplayParams>& runner_params,
+              bool enable_profile = false);
+#if defined(XLLM_TORCH_MUSA)
+  // Refresh captured graph executables after an online profiler starts so
+  // MUPTI can expose kernels inside every piecewise segment. This is only
+  // called from an active profiling window and never affects normal replay.
+  void reinstantiate_graphs();
+#endif
   // Get number of graphs
   size_t size() const { return graphs_.size(); }
   // Check if empty
@@ -58,6 +65,9 @@ class PiecewiseGraphs {
   std::vector<std::function<void()>> eager_runners_;
   // Recorded instruction sequence for replay
   std::vector<InstructionType> instructions_;
+#if defined(XLLM_TORCH_MUSA)
+  size_t replay_profile_samples_ = 0;
+#endif
 };
 
 }  // namespace xllm::runtime::cuda

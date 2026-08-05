@@ -28,15 +28,37 @@ std::tuple<torch::Tensor, torch::Tensor> moe_fused_topk(
     int64_t topk,
     bool renormalize,
     const std::optional<torch::Tensor>& correction_bias,
-    const std::string& scoring_func) {
+    const std::string& scoring_func,
+    const std::optional<torch::Tensor>& topk_weights_output,
+    const std::optional<torch::Tensor>& topk_ids_output) {
   int64_t num_tokens = gating_output.size(0);
 
-  torch::Tensor topk_weights = torch::empty(
-      {num_tokens, topk},
-      torch::dtype(torch::kFloat32).device(gating_output.device()));
-  torch::Tensor topk_ids =
-      torch::empty({num_tokens, topk},
-                   torch::dtype(torch::kInt32).device(gating_output.device()));
+  torch::Tensor topk_weights;
+  if (topk_weights_output.has_value() &&
+      topk_weights_output.value().defined()) {
+    topk_weights = topk_weights_output.value();
+    CHECK_EQ(topk_weights.sizes(),
+             torch::IntArrayRef({num_tokens, topk}));
+    CHECK_EQ(topk_weights.scalar_type(), torch::kFloat32);
+    CHECK_EQ(topk_weights.device(), gating_output.device());
+    CHECK(topk_weights.is_contiguous());
+  } else {
+    topk_weights = torch::empty(
+        {num_tokens, topk},
+        torch::dtype(torch::kFloat32).device(gating_output.device()));
+  }
+  torch::Tensor topk_ids;
+  if (topk_ids_output.has_value() && topk_ids_output.value().defined()) {
+    topk_ids = topk_ids_output.value();
+    CHECK_EQ(topk_ids.sizes(), torch::IntArrayRef({num_tokens, topk}));
+    CHECK_EQ(topk_ids.scalar_type(), torch::kInt32);
+    CHECK_EQ(topk_ids.device(), gating_output.device());
+    CHECK(topk_ids.is_contiguous());
+  } else {
+    topk_ids = torch::empty(
+        {num_tokens, topk},
+        torch::dtype(torch::kInt32).device(gating_output.device()));
+  }
 
   if (scoring_func == "softmax") {
     std::optional<torch::Tensor> none_correction_bias = std::nullopt;

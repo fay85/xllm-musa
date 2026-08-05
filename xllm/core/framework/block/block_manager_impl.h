@@ -34,6 +34,7 @@ class BlockManagerImpl : public BlockManager {
   std::vector<Block> allocate(size_t num_blocks) override;
 
   void deallocate(const Slice<Block>& blocks) override;
+  void mark_shared_blocks_used(const Slice<Block>& blocks) override;
 
   // allocate shared blocks when enable prefix cache
   std::vector<Block> allocate_shared(

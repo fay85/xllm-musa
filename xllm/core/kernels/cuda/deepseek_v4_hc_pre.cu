@@ -35,6 +35,8 @@ namespace {
 
 constexpr int32_t kHcPreDecodeThreads = 256;
 constexpr int32_t kHcRsqrtThreads = 256;
+constexpr int32_t kHcFinishSplitThreads = 256;
+constexpr int32_t kDefaultHcFinishHiddenTile = 512;
 constexpr int64_t kDeepseekV4HcMult = 4;
 constexpr int64_t kDeepseekV4MixHc = 24;
 constexpr int64_t kMateHcPrenormSplits = 32;
@@ -50,6 +52,22 @@ bool env_flag_enabled(const char* name, bool default_value = false) {
   const std::string normalized(value);
   return normalized != "0" && normalized != "false" &&
          normalized != "FALSE";
+}
+
+int32_t hc_finish_hidden_tile() {
+  static const int32_t tile = []() {
+    const char* value =
+        std::getenv("XLLM_DSV4_MUSA_MATE_HC_FINISH_HIDDEN_TILE");
+    if (value == nullptr || value[0] == '\0') {
+      return kDefaultHcFinishHiddenTile;
+    }
+    const int32_t parsed = static_cast<int32_t>(std::atoi(value));
+    return parsed == 256 || parsed == 512 || parsed == 1024 ||
+                   parsed == 2048 || parsed == 4096
+               ? parsed
+               : kDefaultHcFinishHiddenTile;
+  }();
+  return tile;
 }
 
 std::string mate_hc_prenorm_uri() {
@@ -136,6 +154,8 @@ void log_mate_hc_fallback_once(const std::string& reason) {
 struct MateHcWorkspace {
   torch::Tensor gemm_partials;
   torch::Tensor sqr_sum_partials;
+  torch::Tensor finish_sqr_partials;
+  torch::Tensor finish_counter;
 };
 
 MateHcWorkspace& get_mate_hc_workspace(const torch::Tensor& x,
@@ -150,6 +170,10 @@ MateHcWorkspace& get_mate_hc_workspace(const torch::Tensor& x,
       (static_cast<int64_t>(device_index) << 32) ^ tokens;
   auto& workspace = workspaces[workspace_key];
   const auto options = x.options().dtype(torch::kFloat32);
+  const int64_t hidden_size = x.size(-1);
+  const int32_t hidden_tile = hc_finish_hidden_tile();
+  const int64_t finish_tiles =
+      (hidden_size + hidden_tile - 1) / hidden_tile;
   if (!workspace.gemm_partials.defined() ||
       workspace.gemm_partials.size(1) != tokens ||
       workspace.gemm_partials.size(2) != mix_hc) {
@@ -157,6 +181,14 @@ MateHcWorkspace& get_mate_hc_workspace(const torch::Tensor& x,
         {kMateHcPrenormSplits, tokens, mix_hc}, options);
     workspace.sqr_sum_partials =
         torch::empty({kMateHcPrenormSplits, tokens}, options);
+  }
+  if (!workspace.finish_sqr_partials.defined() ||
+      workspace.finish_sqr_partials.size(0) != tokens ||
+      workspace.finish_sqr_partials.size(1) != finish_tiles) {
+    workspace.finish_sqr_partials =
+        torch::empty({tokens, finish_tiles}, options);
+    workspace.finish_counter =
+        torch::zeros({tokens}, x.options().dtype(torch::kInt32));
   }
   return workspace;
 }
@@ -528,6 +560,292 @@ __global__ void XLLM_KERNEL_ATTR(kHcPreDecodeThreads)
   }
 }
 
+// Decode only: split the 4096-wide residual combine across independent hidden
+// tiles.  The old finish kernel assigns the whole row to one block and, when
+// RMSNorm is fused, evaluates residual*pre twice.  This first stage evaluates
+// it once, stores the BF16/FP16 intermediate in place, and records its sum of
+// squares so the established AOT+in-place RMS boundary is preserved.
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kHcFinishSplitThreads)
+    dsv4_hc_pre_finish_split_kernel(
+        const scalar_t* __restrict__ x,
+        const float* __restrict__ gemm_partials,
+        const float* __restrict__ sqr_sum_partials,
+        const float* __restrict__ hc_scale,
+        const float* __restrict__ hc_base,
+        float* __restrict__ output_sqr_partials,
+        int32_t* __restrict__ finish_counter,
+        const scalar_t* __restrict__ norm_weight,
+        scalar_t* __restrict__ output,
+        float* __restrict__ post,
+        float* __restrict__ comb,
+        int64_t dim,
+        int32_t hidden_tile_size,
+        int32_t cooperative_rms,
+        int64_t sinkhorn_iters,
+        float norm_eps,
+        float hc_eps) {
+  __shared__ float shared[kDeepseekV4MixHc + kDeepseekV4HcMult +
+                          kDeepseekV4HcMult +
+                          kDeepseekV4HcMult * kDeepseekV4HcMult +
+                          kHcFinishSplitThreads + 1];
+  __shared__ int32_t is_last_tile;
+  __shared__ float output_inv_rms;
+  const int32_t tid = threadIdx.x;
+  const int64_t token = blockIdx.x;
+  const int32_t hidden_tile = blockIdx.y;
+  const int32_t num_hidden_tiles = gridDim.y;
+  const int64_t x_size = kDeepseekV4HcMult * dim;
+  const int64_t x_offset = token * x_size;
+  float* mixes = shared;
+  float* pre = mixes + kDeepseekV4MixHc;
+  float* post_shared = pre + kDeepseekV4HcMult;
+  float* comb_shared = post_shared + kDeepseekV4HcMult;
+  float* reduction =
+      comb_shared + kDeepseekV4HcMult * kDeepseekV4HcMult;
+  float* input_inv_rms = reduction + kHcFinishSplitThreads;
+
+  // Hidden tiles 1..N only consume the four pre coefficients.  Avoid reducing
+  // the remaining 20 split-K outputs redundantly in every tile.
+  const int32_t required_mixes =
+      hidden_tile == 0 ? kDeepseekV4MixHc : kDeepseekV4HcMult;
+  if (tid < required_mixes) {
+    float value = 0.0f;
+#pragma unroll
+    for (int64_t split = 0; split < kMateHcPrenormSplits; ++split) {
+      value += gemm_partials[(split * gridDim.x + token) *
+                                 kDeepseekV4MixHc +
+                             tid];
+    }
+    mixes[tid] = value;
+  }
+  if (tid == 0) {
+    float sqr_sum = 0.0f;
+#pragma unroll
+    for (int64_t split = 0; split < kMateHcPrenormSplits; ++split) {
+      sqr_sum += sqr_sum_partials[split * gridDim.x + token];
+    }
+    input_inv_rms[0] =
+        rsqrtf(sqr_sum / static_cast<float>(x_size) + norm_eps);
+  }
+  __syncthreads();
+
+  if (tid < required_mixes) {
+    mixes[tid] *= input_inv_rms[0];
+  }
+  __syncthreads();
+
+  if (tid < kDeepseekV4HcMult) {
+    pre[tid] = stable_sigmoid(mixes[tid] * hc_scale[0] + hc_base[tid]) +
+               hc_eps;
+    if (hidden_tile == 0) {
+      post_shared[tid] =
+          2.0f * stable_sigmoid(
+                     mixes[kDeepseekV4HcMult + tid] * hc_scale[1] +
+                     hc_base[kDeepseekV4HcMult + tid]);
+    }
+  }
+  __syncthreads();
+
+  // Keep the 4x4 Sinkhorn matrix in the first warp's registers.  Width-4
+  // shuffles reduce rows and width-16 shuffles reduce columns, eliminating the
+  // two shared-memory barriers that the previous parallel version needed per
+  // iteration.  Lanes 16..31 mirror lanes 0..15 so every lane named in the
+  // full-warp shuffle mask participates.
+  if (hidden_tile == 0 && tid < 32) {
+    constexpr unsigned int kFullWarpMask = 0xffffffffu;
+    const int32_t matrix_lane = tid & 15;
+    const int64_t comb_offset = 2 * kDeepseekV4HcMult;
+    float comb_value = mixes[comb_offset + matrix_lane] * hc_scale[2] +
+                       hc_base[comb_offset + matrix_lane];
+    float row_max = fmaxf(
+        comb_value,
+        __shfl_xor_sync(kFullWarpMask, comb_value, 1, kDeepseekV4HcMult));
+    row_max = fmaxf(
+        row_max,
+        __shfl_xor_sync(kFullWarpMask, row_max, 2, kDeepseekV4HcMult));
+    comb_value = expf(comb_value - row_max);
+    float row_sum =
+        comb_value +
+        __shfl_xor_sync(kFullWarpMask, comb_value, 1, kDeepseekV4HcMult);
+    row_sum +=
+        __shfl_xor_sync(kFullWarpMask, row_sum, 2, kDeepseekV4HcMult);
+    comb_value = comb_value / row_sum + hc_eps;
+
+    float col_sum =
+        comb_value + __shfl_xor_sync(kFullWarpMask, comb_value, 4, 16);
+    col_sum += __shfl_xor_sync(kFullWarpMask, col_sum, 8, 16);
+    comb_value /= col_sum + hc_eps;
+    for (int64_t iter = 1; iter < sinkhorn_iters; ++iter) {
+      row_sum =
+          comb_value +
+          __shfl_xor_sync(kFullWarpMask, comb_value, 1, kDeepseekV4HcMult);
+      row_sum +=
+          __shfl_xor_sync(kFullWarpMask, row_sum, 2, kDeepseekV4HcMult);
+      comb_value /= row_sum + hc_eps;
+      col_sum =
+          comb_value + __shfl_xor_sync(kFullWarpMask, comb_value, 4, 16);
+      col_sum += __shfl_xor_sync(kFullWarpMask, col_sum, 8, 16);
+      comb_value /= col_sum + hc_eps;
+    }
+    if (tid < kDeepseekV4HcMult * kDeepseekV4HcMult) {
+      comb_shared[tid] = comb_value;
+    }
+  }
+
+  const int64_t hidden_begin =
+      static_cast<int64_t>(hidden_tile) * hidden_tile_size;
+  const int64_t hidden_end = min(hidden_begin + hidden_tile_size, dim);
+  float output_norm_sum = 0.0f;
+  for (int64_t hidden = hidden_begin + tid; hidden < hidden_end;
+       hidden += blockDim.x) {
+    float value = 0.0f;
+#pragma unroll
+    for (int64_t row = 0; row < kDeepseekV4HcMult; ++row) {
+      value += convert_to_float(x[x_offset + row * dim + hidden]) * pre[row];
+    }
+    const scalar_t quantized = static_cast<scalar_t>(value);
+    output[token * dim + hidden] = quantized;
+    const float quantized_float = convert_to_float(quantized);
+    output_norm_sum += quantized_float * quantized_float;
+  }
+  reduction[tid] = output_norm_sum;
+  __syncthreads();
+  for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      reduction[tid] += reduction[tid + stride];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    output_sqr_partials[token * num_hidden_tiles + hidden_tile] = reduction[0];
+    if (hidden_tile == 0) {
+      for (int64_t row = 0; row < kDeepseekV4HcMult; ++row) {
+        post[token * kDeepseekV4HcMult + row] = post_shared[row];
+      }
+      for (int64_t index = 0;
+           index < kDeepseekV4HcMult * kDeepseekV4HcMult;
+           ++index) {
+        comb[token * kDeepseekV4HcMult * kDeepseekV4HcMult + index] =
+            comb_shared[index];
+      }
+    }
+    __threadfence();
+    if (cooperative_rms != 0) {
+      // All hidden-tile blocks are resident for the supported T=1 shapes.  Use
+      // the counter as an arrival/ready/completion barrier so every tile can
+      // normalize its own range instead of leaving the whole 4096-wide row to
+      // the last-arriving block.  ready=N+1 avoids exposing N (the value after
+      // the final arrival) before the global inverse RMS has been published.
+      const int32_t arrival = atomicAdd(finish_counter + token, 1);
+      if (arrival == num_hidden_tiles - 1) {
+        float sum = 0.0f;
+        for (int32_t tile = 0; tile < num_hidden_tiles; ++tile) {
+          sum += output_sqr_partials[token * num_hidden_tiles + tile];
+        }
+        output_sqr_partials[token * num_hidden_tiles] =
+            rsqrtf(sum / static_cast<float>(dim) + norm_eps);
+        __threadfence();
+        atomicExch(finish_counter + token, num_hidden_tiles + 1);
+      } else {
+        while (atomicAdd(finish_counter + token, 0) <
+               num_hidden_tiles + 1) {
+        }
+      }
+      is_last_tile = 0;
+    } else {
+      // A threadfence plus a wrapping arrival counter turns the last hidden
+      // tile into the normalization block.  The counter is reset atomically by
+      // the last arrival, so every subsequent graph replay starts from zero
+      // without a memset node.
+      const unsigned int ticket = atomicInc(
+          reinterpret_cast<unsigned int*>(finish_counter + token),
+          static_cast<unsigned int>(num_hidden_tiles - 1));
+      is_last_tile =
+          ticket == static_cast<unsigned int>(num_hidden_tiles - 1);
+    }
+  }
+  __syncthreads();
+  if (cooperative_rms != 0) {
+    const float inv_rms = output_sqr_partials[token * num_hidden_tiles];
+    for (int64_t hidden = hidden_begin + threadIdx.x; hidden < hidden_end;
+         hidden += blockDim.x) {
+      const int64_t offset = token * dim + hidden;
+      const scalar_t normalized = static_cast<scalar_t>(
+          convert_to_float(output[offset]) * inv_rms);
+      output[offset] = static_cast<scalar_t>(
+          convert_to_float(normalized) *
+          convert_to_float(norm_weight[hidden]));
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      const int32_t completion = atomicAdd(finish_counter + token, 1);
+      if (completion == 2 * num_hidden_tiles) {
+        atomicExch(finish_counter + token, 0);
+      }
+    }
+    return;
+  }
+  if (!is_last_tile) {
+    return;
+  }
+  if (threadIdx.x == 0) {
+    float sum = 0.0f;
+    for (int32_t tile = 0; tile < num_hidden_tiles; ++tile) {
+      sum += output_sqr_partials[token * num_hidden_tiles + tile];
+    }
+    output_inv_rms = rsqrtf(sum / static_cast<float>(dim) + norm_eps);
+  }
+  __syncthreads();
+  for (int64_t hidden = threadIdx.x; hidden < dim; hidden += blockDim.x) {
+    const int64_t offset = token * dim + hidden;
+    const scalar_t normalized =
+        static_cast<scalar_t>(convert_to_float(output[offset]) *
+                              output_inv_rms);
+    output[offset] = static_cast<scalar_t>(
+        convert_to_float(normalized) * convert_to_float(norm_weight[hidden]));
+  }
+}
+
+template <typename scalar_t>
+__global__ void XLLM_KERNEL_ATTR(kHcRsqrtThreads)
+    dsv4_hc_rms_norm_inplace_kernel(
+        scalar_t* __restrict__ x,
+        const scalar_t* __restrict__ norm_weight,
+        int64_t row_size,
+        float eps) {
+  __shared__ float reduction[kHcRsqrtThreads];
+  const int64_t row = blockIdx.x;
+  float sum = 0.0f;
+  for (int64_t col = threadIdx.x; col < row_size; col += blockDim.x) {
+    const float value = convert_to_float(x[row * row_size + col]);
+    sum += value * value;
+  }
+  reduction[threadIdx.x] = sum;
+  __syncthreads();
+  for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      reduction[threadIdx.x] += reduction[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    reduction[0] =
+        rsqrtf(reduction[0] / static_cast<float>(row_size) + eps);
+  }
+  __syncthreads();
+  const float inv_rms = reduction[0];
+  for (int64_t col = threadIdx.x; col < row_size; col += blockDim.x) {
+    const int64_t offset = row * row_size + col;
+    // Preserve the model's established BF16 rounding boundary: normalize the
+    // already-rounded HC output, round once more, then apply the BF16 weight.
+    const scalar_t normalized =
+        static_cast<scalar_t>(convert_to_float(x[offset]) * inv_rms);
+    x[offset] = static_cast<scalar_t>(convert_to_float(normalized) *
+                                      convert_to_float(norm_weight[col]));
+  }
+}
+
 template <typename scalar_t>
 __global__ void XLLM_KERNEL_ATTR(kHcRsqrtThreads)
     dsv4_hc_rsqrt_kernel(const scalar_t* __restrict__ x,
@@ -567,7 +885,10 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                           double norm_eps,
                           double hc_eps,
                           const std::optional<torch::Tensor>& norm_weight,
-                          const std::optional<torch::Tensor>& prefill_hc_fn) {
+                          const std::optional<torch::Tensor>& prefill_hc_fn,
+                          const std::optional<torch::Tensor>& output,
+                          const std::optional<torch::Tensor>& post,
+                          const std::optional<torch::Tensor>& comb) {
   CHECK(x.defined() && hc_fn.defined() && hc_scale.defined() &&
         hc_base.defined());
   CHECK(x.is_contiguous() && hc_fn.is_contiguous() && hc_scale.is_contiguous() &&
@@ -609,10 +930,24 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
   post_shape.push_back(hc_mult);
   auto comb_shape = post_shape;
   comb_shape.push_back(hc_mult);
-  auto output_flat = torch::empty({tokens, dim}, x.options());
-  auto post_flat = torch::empty({tokens, hc_mult}, hc_scale.options());
+  auto output_flat = output.has_value()
+                         ? output.value().reshape({tokens, dim})
+                         : torch::empty({tokens, dim}, x.options());
+  auto post_flat = post.has_value()
+                       ? post.value().reshape({tokens, hc_mult})
+                       : torch::empty({tokens, hc_mult}, hc_scale.options());
   auto comb_flat =
-      torch::empty({tokens, hc_mult, hc_mult}, hc_scale.options());
+      comb.has_value()
+          ? comb.value().reshape({tokens, hc_mult, hc_mult})
+          : torch::empty({tokens, hc_mult, hc_mult}, hc_scale.options());
+  CHECK_EQ(output_flat.scalar_type(), x.scalar_type());
+  CHECK_EQ(post_flat.scalar_type(), hc_scale.scalar_type());
+  CHECK_EQ(comb_flat.scalar_type(), hc_scale.scalar_type());
+  CHECK_EQ(output_flat.device(), x.device());
+  CHECK_EQ(post_flat.device(), x.device());
+  CHECK_EQ(comb_flat.device(), x.device());
+  CHECK(output_flat.is_contiguous() && post_flat.is_contiguous() &&
+        comb_flat.is_contiguous());
   const auto stream = c10::cuda::getCurrentCUDAStream();
 
   // Prefill uses a persistent BF16 projection for the Torch fallback.  Mate's
@@ -701,32 +1036,136 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                          to_ffi_tensor(workspace.sqr_sum_partials),
                          kMateHcPrenormSplits);
 #endif
-        AT_DISPATCH_FLOATING_TYPES_AND2(
-            torch::kHalf,
-            torch::kBFloat16,
-            x.scalar_type(),
-            "dsv4_mate_hc_pre_finish",
-            [&] {
-              dsv4_hc_pre_finish_kernel<scalar_t><<<
-                  static_cast<unsigned int>(tokens),
-                  kHcPreDecodeThreads,
-                  0,
-                  stream>>>(x.data_ptr<scalar_t>(),
-                            workspace.gemm_partials.data_ptr<float>(),
-                            workspace.sqr_sum_partials.data_ptr<float>(),
-                            hc_scale.data_ptr<float>(),
-                            hc_base.data_ptr<float>(),
-                            output_flat.data_ptr<scalar_t>(),
-                            post_flat.data_ptr<float>(),
-                            comb_flat.data_ptr<float>(),
-                            norm_weight.has_value()
-                                ? norm_weight->data_ptr<scalar_t>()
-                                : nullptr,
-                            dim,
-                            hc_sinkhorn_iters,
-                            static_cast<float>(norm_eps),
-                            static_cast<float>(hc_eps));
-            });
+        bool used_optimized_finish = false;
+        if (norm_weight.has_value() &&
+            env_flag_enabled("XLLM_DSV4_MUSA_MATE_HC_FINISH_SPLIT")) {
+          const int32_t hidden_tile = hc_finish_hidden_tile();
+          const bool cooperative_rms = env_flag_enabled(
+              "XLLM_DSV4_MUSA_MATE_HC_FINISH_COOPERATIVE_RMS");
+          const int32_t num_hidden_tiles = static_cast<int32_t>(
+              (dim + hidden_tile - 1) / hidden_tile);
+          AT_DISPATCH_FLOATING_TYPES_AND2(
+              torch::kHalf,
+              torch::kBFloat16,
+              x.scalar_type(),
+              "dsv4_mate_hc_pre_finish_split",
+              [&] {
+                dsv4_hc_pre_finish_split_kernel<scalar_t><<<
+                    dim3(static_cast<unsigned int>(tokens),
+                         static_cast<unsigned int>(num_hidden_tiles)),
+                    kHcFinishSplitThreads,
+                    0,
+                    stream>>>(x.data_ptr<scalar_t>(),
+                              workspace.gemm_partials.data_ptr<float>(),
+                              workspace.sqr_sum_partials.data_ptr<float>(),
+                              hc_scale.data_ptr<float>(),
+                              hc_base.data_ptr<float>(),
+                              workspace.finish_sqr_partials.data_ptr<float>(),
+                              workspace.finish_counter.data_ptr<int32_t>(),
+                              norm_weight->data_ptr<scalar_t>(),
+                              output_flat.data_ptr<scalar_t>(),
+                              post_flat.data_ptr<float>(),
+                              comb_flat.data_ptr<float>(),
+                              dim,
+                              hidden_tile,
+                              cooperative_rms ? 1 : 0,
+                              hc_sinkhorn_iters,
+                              static_cast<float>(norm_eps),
+                              static_cast<float>(hc_eps));
+              });
+          used_optimized_finish = true;
+          static std::once_flag split_finish_once;
+          std::call_once(split_finish_once, [hidden_tile, cooperative_rms]() {
+            LOG(INFO) << "[DSV4_MUSA_MATE_HC_FINISH_SPLIT] T=1 single-kernel "
+                         "2D hidden combine + last-tile RMSNorm active, "
+                         "hidden_tile="
+                      << hidden_tile
+                      << ", cooperative_rms=" << cooperative_rms;
+          });
+        }
+        if (!used_optimized_finish &&
+            env_flag_enabled("XLLM_DSV4_MUSA_MATE_HC_FINISH_AOT")) {
+          std::string finish_reason;
+          auto finish = try_get_mate_hc_prefill_function(
+              kMateHcPrefillFuseUri,
+              "mhc_pre_big_fuse_kernel",
+              &finish_reason);
+          if (finish.defined()) {
+            try {
+              auto residual_flat = x.reshape({tokens, hc_mult, dim});
+              finish.value()(to_ffi_tensor(workspace.gemm_partials),
+                             to_ffi_tensor(workspace.sqr_sum_partials),
+                             to_ffi_tensor(hc_scale),
+                             to_ffi_tensor(hc_base),
+                             to_ffi_tensor(residual_flat),
+                             to_ffi_tensor(post_flat),
+                             to_ffi_tensor(comb_flat),
+                             to_ffi_tensor(output_flat));
+              if (norm_weight.has_value()) {
+                AT_DISPATCH_FLOATING_TYPES_AND2(
+                    torch::kHalf,
+                    torch::kBFloat16,
+                    x.scalar_type(),
+                    "dsv4_mate_hc_aot_rms_norm",
+                    [&] {
+                      dsv4_hc_rms_norm_inplace_kernel<scalar_t><<<
+                          static_cast<unsigned int>(tokens),
+                          kHcRsqrtThreads,
+                          0,
+                          stream>>>(output_flat.data_ptr<scalar_t>(),
+                                    norm_weight->data_ptr<scalar_t>(),
+                                    dim,
+                                    static_cast<float>(norm_eps));
+                    });
+              }
+              used_optimized_finish = true;
+              static std::once_flag aot_finish_once;
+              std::call_once(aot_finish_once, []() {
+                LOG(INFO) << "[DSV4_MUSA_MATE_HC_FINISH] T=1 big-fuse AOT "
+                             "+ in-place RMSNorm active";
+              });
+            } catch (const std::exception& error) {
+#if defined(XLLM_TORCH_MUSA)
+              sync_current_musa_stream(x.device());
+#endif
+              LOG_FIRST_N(WARNING, 1)
+                  << "[DSV4_MUSA_MATE_HC_FINISH] AOT fallback: "
+                  << error.what();
+            }
+          } else {
+            LOG_FIRST_N(WARNING, 1)
+                << "[DSV4_MUSA_MATE_HC_FINISH] AOT unavailable: "
+                << finish_reason;
+          }
+        }
+        if (!used_optimized_finish) {
+          AT_DISPATCH_FLOATING_TYPES_AND2(
+              torch::kHalf,
+              torch::kBFloat16,
+              x.scalar_type(),
+              "dsv4_mate_hc_pre_finish",
+              [&] {
+                dsv4_hc_pre_finish_kernel<scalar_t><<<
+                    static_cast<unsigned int>(tokens),
+                    kHcPreDecodeThreads,
+                    0,
+                    stream>>>(x.data_ptr<scalar_t>(),
+                              workspace.gemm_partials.data_ptr<float>(),
+                              workspace.sqr_sum_partials.data_ptr<float>(),
+                              hc_scale.data_ptr<float>(),
+                              hc_base.data_ptr<float>(),
+                              output_flat.data_ptr<scalar_t>(),
+                              post_flat.data_ptr<float>(),
+                              comb_flat.data_ptr<float>(),
+                              norm_weight.has_value()
+                                  ? norm_weight->data_ptr<scalar_t>()
+                                  : nullptr,
+                              dim,
+                              hc_sinkhorn_iters,
+                              static_cast<float>(norm_eps),
+                              static_cast<float>(hc_eps));
+              });
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         static std::once_flag success_once;
         std::call_once(success_once, []() {

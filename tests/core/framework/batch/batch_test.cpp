@@ -1739,6 +1739,77 @@ TEST(BatchTest, OverlapMTPReplacementSkipsPreemptedSequenceWithoutKVBlocks) {
       old_enable_schedule_overlap);
 }
 
+TEST(BatchTest, OverlapMTPReplacementAcceptsCompositeKVBlocks) {
+  const bool old_enable_schedule_overlap =
+      SchedulerConfig::get_instance().enable_schedule_overlap();
+  SchedulerConfig::get_instance().enable_schedule_overlap(true);
+
+  torch::Device device(Device::type_torch(), 0);
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl manager(options);
+
+  RequestSamplingParam sampling_param;
+  StoppingChecker stopping_checker;
+  stopping_checker.set_max_generated_tokens(2);
+
+  SequenceParams seq_params;
+  seq_params.seq_capacity = 32;
+  seq_params.stopping_checker = &stopping_checker;
+  seq_params.sampling_param = &sampling_param;
+  seq_params.skip_special_tokens = true;
+  seq_params.echo = false;
+  seq_params.logprobs = false;
+  seq_params.enable_schedule_overlap = true;
+
+  torch::Tensor input_embedding;
+  MMData mm_data;
+  IncrementalDecoder decoder("", 1, false, false);
+  Sequence seq(/*index=*/0,
+               /*token_ids=*/{1, 10, 11},
+               input_embedding,
+               mm_data,
+               std::move(decoder),
+               seq_params);
+  seq.add_kv_blocks(manager.allocate(1));
+  seq.kv_state().incr_kv_cache_tokens_num(seq.num_prompt_tokens() - 1);
+
+  Batch batch({&seq});
+  batch.prepare_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_bach_size=*/0, ModelArgs());
+
+  RawForwardOutput fake_output;
+  fake_output.outputs.push_back(make_raw_sample_output(-1, std::nullopt));
+  batch.process_sample_output(fake_output, /*replace_fake_token=*/false);
+
+  // CompositeBlockManager keeps its pages outside the legacy block vector.
+  // Move the test block after input preparation so generic Batch construction
+  // remains unchanged while replacement observes the DeepSeek-V4 layout.
+  auto legacy_blocks = std::move(*seq.kv_state().mutable_kv_blocks());
+  seq.kv_state().mutable_kv_blocks()->clear();
+  seq.kv_state().mutable_composite_blocks()->resize(2);
+  seq.kv_state().mutable_composite_blocks()->at(1) =
+      std::move(legacy_blocks);
+  EXPECT_EQ(seq.kv_state().num_kv_blocks(), 0);
+  ASSERT_EQ(seq.kv_state().composite_blocks().size(), 2);
+  ASSERT_FALSE(seq.kv_state().composite_blocks()[1].empty());
+
+  RawSampleOutput real_sample_output;
+  real_sample_output.tokens.emplace_back().id = 101;
+  real_sample_output.tokens.emplace_back().id = 102;
+  RawForwardOutput real_output;
+  real_output.outputs.push_back(std::move(real_sample_output));
+
+  EXPECT_NO_FATAL_FAILURE(
+      batch.process_sample_output(real_output, /*replace_fake_token=*/true));
+  EXPECT_EQ(seq.num_generated_tokens(), 2);
+  EXPECT_EQ(seq.tokens()[seq.num_prompt_tokens()], 101);
+  EXPECT_EQ(seq.tokens()[seq.num_prompt_tokens() + 1], 102);
+
+  SchedulerConfig::get_instance().enable_schedule_overlap(
+      old_enable_schedule_overlap);
+}
+
 TEST(BatchTest, DPBalanceShuffle) {
   Batch batch;
   std::vector<uint32_t> kv_cache_tokens_num = {

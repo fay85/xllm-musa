@@ -12,9 +12,10 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <algorithm>
 #include <stdexcept>
 #include <unordered_set>
+
+#include "kernels/musa/piecewise_capture_hooks.h"
 #endif
 
 namespace xllm {
@@ -42,6 +43,46 @@ std::string env_string(const char* name) {
   return value == nullptr ? std::string() : std::string(value);
 }
 
+bool group_list_contains(std::string selected,
+                         const std::string& group_name) {
+  std::transform(selected.begin(), selected.end(), selected.begin(),
+                 [](unsigned char c) {
+                   return static_cast<char>(std::tolower(c));
+                 });
+  const std::string short_name =
+      group_name == "tp_group"       ? "tp"
+      : group_name == "world_group"  ? "world"
+      : group_name == "moe_tp_group" ? "moe_tp"
+      : group_name == "moe_ep_group" ? "moe_ep"
+                                      : group_name;
+  size_t start = 0;
+  while (start <= selected.size()) {
+    const size_t comma = selected.find(',', start);
+    const size_t end =
+        comma == std::string::npos ? selected.size() : comma;
+    size_t item_start = start;
+    size_t item_end = end;
+    while (item_start < item_end &&
+           std::isspace(static_cast<unsigned char>(selected[item_start]))) {
+      ++item_start;
+    }
+    while (item_end > item_start &&
+           std::isspace(static_cast<unsigned char>(selected[item_end - 1]))) {
+      --item_end;
+    }
+    const std::string item =
+        selected.substr(item_start, item_end - item_start);
+    if (item == "all" || item == short_name || item == group_name) {
+      return true;
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+  return false;
+}
+
 bool custom_group_selected(const std::string& group_name) {
   std::string selected = env_string("XLLM_CUSTOM_ALLREDUCE_GROUPS");
   if (selected.empty()) {
@@ -52,16 +93,75 @@ bool custom_group_selected(const std::string& group_name) {
                  [](unsigned char c) {
                    return static_cast<char>(std::tolower(c));
                  });
-  if (selected == "tp") {
-    return group_name == "tp_group";
-  }
-  if (selected == "moe_ep") {
-    return group_name == "moe_ep_group";
+  // DeepSeek-V4 uses tp_group for attention.  Its routed+shared expert
+  // reduction uses world_group at EP1 and moe_tp_group when EP is split.
+  // Accept an explicit comma-separated set so both collectives can use the
+  // same custom-AR backend. The graph-buffer finalizer sorts instances by
+  // group name, so all ranks enter the stores in a stable order after capture.
+  bool select_tp = false;
+  bool select_world = false;
+  bool select_moe_tp = false;
+  bool select_moe_ep = false;
+  bool saw_valid = false;
+  bool saw_invalid = false;
+  size_t start = 0;
+  while (start <= selected.size()) {
+    const size_t comma = selected.find(',', start);
+    const size_t end =
+        comma == std::string::npos ? selected.size() : comma;
+    size_t item_start = start;
+    size_t item_end = end;
+    while (item_start < item_end &&
+           std::isspace(static_cast<unsigned char>(selected[item_start]))) {
+      ++item_start;
+    }
+    while (item_end > item_start &&
+           std::isspace(static_cast<unsigned char>(selected[item_end - 1]))) {
+      --item_end;
+    }
+    const std::string item =
+        selected.substr(item_start, item_end - item_start);
+    if (item == "tp") {
+      select_tp = true;
+      saw_valid = true;
+    } else if (item == "world") {
+      select_world = true;
+      saw_valid = true;
+    } else if (item == "moe_tp") {
+      select_moe_tp = true;
+      saw_valid = true;
+    } else if (item == "moe_ep") {
+      select_moe_ep = true;
+      saw_valid = true;
+    } else if (item == "all") {
+      select_tp = true;
+      select_world = true;
+      select_moe_tp = true;
+      select_moe_ep = true;
+      saw_valid = true;
+    } else if (!item.empty()) {
+      saw_invalid = true;
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    start = comma + 1;
   }
 
-  LOG(WARNING) << "Invalid XLLM_CUSTOM_ALLREDUCE_GROUPS='" << selected
-               << "'; select exactly one of tp or moe_ep. Falling back to tp.";
-  return group_name == "tp_group";
+  if (saw_invalid) {
+    LOG(WARNING) << "XLLM_CUSTOM_ALLREDUCE_GROUPS='" << selected
+                 << "' contains an unknown group; supported values are "
+                    "tp, world, moe_tp, moe_ep, and all.";
+  }
+  if (!saw_valid) {
+    LOG(WARNING) << "Invalid XLLM_CUSTOM_ALLREDUCE_GROUPS='" << selected
+                 << "'; falling back to tp.";
+    select_tp = true;
+  }
+  return (select_tp && group_name == "tp_group") ||
+         (select_world && group_name == "world_group") ||
+         (select_moe_tp && group_name == "moe_tp_group") ||
+         (select_moe_ep && group_name == "moe_ep_group");
 }
 
 int64_t env_int64(const char* name, int64_t default_value) {
@@ -131,6 +231,14 @@ int64_t op_init_custom_ar(const std::vector<int64_t>& ipc_ptrs,
                          int64_t,
                          bool)>();
   return op.call(ipc_ptrs, rank_data, rank, fully_connected);
+}
+
+void op_set_algorithm(int64_t custom_ar_handle, int64_t algorithm) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::set_algorithm", "")
+          .typed<void(int64_t, int64_t)>();
+  op.call(custom_ar_handle, algorithm);
 }
 
 void op_register_buffer(int64_t custom_ar_handle,
@@ -311,6 +419,47 @@ void MusaCustomAllReduce::init(const std::string& so_path) {
                                 .device(device_));
   custom_ar_handle_ =
       op_init_custom_ar(meta_ptrs_, rank_data_, rank_, fully_connected_);
+  const std::string one_stage_groups =
+      env_string("XLLM_CUSTOM_ALLREDUCE_1STAGE_GROUPS");
+  const std::string size_aware_groups =
+      env_string("XLLM_CUSTOM_ALLREDUCE_SIZE_AWARE_GROUPS");
+  const std::string graph_one_stage_groups =
+      env_string("XLLM_CUSTOM_ALLREDUCE_GRAPH_1STAGE_GROUPS");
+  const std::string graph_warp8_eager_one_stage_groups =
+      env_string("XLLM_CUSTOM_ALLREDUCE_GRAPH_WARP8_EAGER_1STAGE_GROUPS");
+  if (!size_aware_groups.empty() &&
+      group_list_contains(size_aware_groups, group_name_)) {
+    size_aware_algorithm_ = true;
+    one_stage_max_bytes_ = env_int64(
+        "XLLM_CUSTOM_ALLREDUCE_1STAGE_MAX_BYTES", one_stage_max_bytes_);
+    // Start from the safe choice. allreduce() changes the host-side dispatch
+    // to two-shot only for messages above the threshold. During Graph capture
+    // the selected kernel launch is recorded in the graph, so replay does not
+    // depend on later host-side changes to this field.
+    selected_algorithm_ = 1;
+    op_set_algorithm(custom_ar_handle_, selected_algorithm_);
+    LOG(INFO) << "Custom all-reduce size-aware algorithm selected for group "
+              << group_name_ << ", rank=" << rank_
+              << ", one_stage_max_bytes=" << one_stage_max_bytes_;
+  } else if (!one_stage_groups.empty() &&
+      group_list_contains(one_stage_groups, group_name_)) {
+    selected_algorithm_ = 1;
+    op_set_algorithm(custom_ar_handle_, selected_algorithm_);
+    LOG(INFO) << "Custom all-reduce one-stage kernel selected for group "
+              << group_name_ << ", rank=" << rank_;
+  } else if (!graph_one_stage_groups.empty() &&
+             group_list_contains(graph_one_stage_groups, group_name_)) {
+    op_set_algorithm(custom_ar_handle_, 3);
+    LOG(INFO) << "Custom all-reduce Graph-only one-stage kernel selected for "
+              << "group " << group_name_ << ", rank=" << rank_;
+  } else if (!graph_warp8_eager_one_stage_groups.empty() &&
+             group_list_contains(graph_warp8_eager_one_stage_groups,
+                                 group_name_)) {
+    selected_algorithm_ = 4;
+    op_set_algorithm(custom_ar_handle_, selected_algorithm_);
+    LOG(INFO) << "Custom all-reduce Graph-warp8/eager-one-stage kernel "
+              << "selected for group " << group_name_ << ", rank=" << rank_;
+  }
   op_register_buffer(custom_ar_handle_, buffer_ptrs_);
   enabled_ = true;
   {
@@ -404,12 +553,68 @@ bool MusaCustomAllReduce::should_use(const torch::Tensor& input) const {
 }
 
 std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
-    torch::Tensor& input) {
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& output_workspace) {
 #if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
   if (!should_use(input)) {
     return std::nullopt;
   }
-  torch::Tensor output = torch::empty_like(input);
+  if (size_aware_algorithm_) {
+    const int64_t input_bytes = input.numel() * input.element_size();
+    const int32_t desired_algorithm =
+        input_bytes <= one_stage_max_bytes_ ? 1 : 2;
+    if (desired_algorithm != selected_algorithm_) {
+      op_set_algorithm(custom_ar_handle_, desired_algorithm);
+      selected_algorithm_ = desired_algorithm;
+      LOG_FIRST_N(INFO, 16)
+          << "Custom all-reduce switched group " << group_name_
+          << " to algorithm " << selected_algorithm_
+          << " for input_bytes=" << input_bytes;
+    }
+  }
+  torch::Tensor output;
+  if (output_workspace.has_value()) {
+    output = *output_workspace;
+    CHECK(output.defined());
+    CHECK_EQ(output.sizes(), input.sizes());
+    CHECK_EQ(output.scalar_type(), input.scalar_type());
+    CHECK_EQ(output.device(), input.device());
+    CHECK(is_weak_contiguous(output));
+    CHECK(!output.is_alias_of(input));
+  } else {
+    output = torch::empty_like(input);
+  }
+  if (::xllm::runtime::musa::is_piecewise_capture_active() &&
+      !::xllm::runtime::musa::piecewise_moe_only_enabled()) {
+    // MUSA Graph replay makes the spin-waiting custom-AR kernel orders of
+    // magnitude slower.  Materialize the producer segment once during
+    // capture, run the collective eagerly, and retain the stable graph-pool
+    // input/output tensors in an eager replay closure.  The ordinary eager
+    // path and full-Graph path are unchanged; this branch is reachable only
+    // through the explicit piecewise-Graph experiment.
+    ::xllm::runtime::musa::end_piecewise_capture_segment();
+    op_all_reduce(custom_ar_handle_,
+                  input,
+                  output,
+                  buffer_ptrs_[rank_],
+                  max_size_bytes_);
+    auto stable_input = input;
+    auto stable_output = output;
+    ::xllm::runtime::musa::register_piecewise_eager_runner(
+        [this, stable_input, stable_output]() mutable {
+          op_all_reduce(custom_ar_handle_,
+                        stable_input,
+                        stable_output,
+                        buffer_ptrs_[rank_],
+                        max_size_bytes_);
+        });
+    ::xllm::runtime::musa::synchronize_piecewise_capture_eager_work();
+    ::xllm::runtime::musa::begin_piecewise_capture_segment();
+    LOG_FIRST_N(INFO, 1)
+        << "Custom all-reduce piecewise eager runner active for group "
+        << group_name_ << ", rank=" << rank_;
+    return output;
+  }
   op_all_reduce(custom_ar_handle_,
                 input,
                 output,
@@ -418,6 +623,7 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
   return output;
 #else
   (void)input;
+  (void)output_workspace;
   return std::nullopt;
 #endif
 }

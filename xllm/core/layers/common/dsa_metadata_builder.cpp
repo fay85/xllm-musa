@@ -181,9 +181,37 @@ void DSAMetadataBuilder::build_dsa_fields(
   const std::vector<int32_t> q_lens_vec =
       resolve_query_lengths(params, ctx_lens_vec, batch_size);
 
-  if (params.is_spec_verify && !q_lens_vec.empty()) {
-    const int32_t verify_width =
-        *std::max_element(q_lens_vec.begin(), q_lens_vec.end());
+  // Model-owned MTP graphs are decode-like even when the scheduler carrier is
+  // MIXED (or the synthetic warmup carrier is EMPTY). The stable contract is
+  // that one metadata row owns more than one persistent token/position row.
+  // An ordinary batched decode has one position per metadata row, while a
+  // compact k-token verification pack has k + 1. Use that shape instead of
+  // requiring the transient BatchForwardType/is_spec_verify flags to survive
+  // the graph-persistent rebuild.
+  const int32_t graph_query_width =
+      params.enable_graph && batch_size > 0 && positions.defined() &&
+              positions.dim() > 0 && positions.size(0) % batch_size == 0
+          ? static_cast<int32_t>(positions.size(0) / batch_size)
+          : 0;
+  const bool compact_graph_spec_verify =
+      params.enable_graph && !params.meta.batch_forward_type.no_decode() &&
+      graph_query_width > 1;
+  if ((params.is_spec_verify || compact_graph_spec_verify) &&
+      !q_lens_vec.empty()) {
+    // Graph capture can carry a stale single-token host q-len while the
+    // persistent token/position tensors already have the compact (k + 1)
+    // verification width. q_max_seq_len is the shape contract established by
+    // MTP input preparation and is also what the graph executor uses to keep
+    // the validation tokens in one sequence. is_spec_verify is not part of
+    // every persistent Graph metadata carrier, so a multi-token decode Graph
+    // is the equivalent shape contract after capture/rebuild. Preserve that
+    // contract here so DSA does not silently downgrade q_len=2 to ordinary
+    // decode.
+    const int32_t verify_width = std::max<int32_t>(
+        graph_query_width,
+        std::max<int32_t>(
+            params.meta.q_max_seq_len,
+            *std::max_element(q_lens_vec.begin(), q_lens_vec.end())));
     dsa.num_speculative_tokens = std::max<int32_t>(verify_width - 1, 0);
   }
 
@@ -204,6 +232,10 @@ void DSAMetadataBuilder::build_dsa_fields(
         params.embedding.linear_state_ids,
         torch::TensorOptions().dtype(torch::kInt32).device(state_device));
   }
+  dsa.prefix_state_snapshot_ids =
+      params.embedding.prefix_state_snapshot_ids;
+  dsa.prefix_state_snapshot_tokens =
+      params.embedding.prefix_state_snapshot_tokens;
   const bool is_acl_graph = params.enable_graph;
   const torch::Device metadata_device(torch::kCPU);
 

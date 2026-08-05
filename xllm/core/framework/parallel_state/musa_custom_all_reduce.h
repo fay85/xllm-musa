@@ -25,7 +25,9 @@ class MusaCustomAllReduce {
 
   bool enabled() const { return enabled_; }
 
-  std::optional<torch::Tensor> allreduce(torch::Tensor& input);
+  std::optional<torch::Tensor> allreduce(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& output = std::nullopt);
   // Finalize the IPC metadata collected while a device graph was captured.
   // This must run after capture_end() and before the first graph replay.
   void finalize_graph_buffers();
@@ -57,6 +59,9 @@ class MusaCustomAllReduce {
   bool enabled_ = false;
   bool fully_connected_ = true;
   int64_t max_size_bytes_ = 8 * 1024 * 1024;
+  bool size_aware_algorithm_ = false;
+  int64_t one_stage_max_bytes_ = 64 * 1024;
+  int32_t selected_algorithm_ = -1;
   int64_t custom_ar_handle_ = 0;
   std::vector<int64_t> meta_ptrs_;
   std::vector<int64_t> buffer_ptrs_;

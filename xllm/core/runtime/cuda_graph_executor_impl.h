@@ -236,6 +236,17 @@ class CudaGraphPersistentParam {
   torch::Tensor persistent_chunked_prefill_qo_indptr_;
 };
 
+#if defined(XLLM_TORCH_MUSA)
+// TorchMUSA keeps the raw graph handle protected and its public debug_dump()
+// destroys that handle. Expose a non-destructive DOT dump for opt-in Graph
+// diagnostics so the same executable can still be replayed afterwards.
+class MusaInspectableGraph : public at::cuda::CUDAGraph {
+ public:
+  bool dump_dot(const std::string& path, size_t* num_nodes) const;
+  size_t disable_kernels_matching(const std::string& comma_separated_filters);
+};
+#endif
+
 // CUDA graph executor using libtorch CUDAGraph for memory management
 class CudaGraph {
  public:
@@ -283,7 +294,16 @@ class CudaGraph {
   void print_graph_tensors() const;
 
   // CUDA graph for capturing and replaying (decode mode)
+#if defined(XLLM_TORCH_MUSA)
+  MusaInspectableGraph graph_;
+#else
   at::cuda::CUDAGraph graph_;
+#endif
+#if defined(XLLM_TORCH_MUSA)
+  // MUPTI only expands an already captured MUSA Graph into kernel activities
+  // when its executable is instantiated while profiling is active.
+  bool profile_graph_reinstantiated_ = false;
+#endif
   // Piecewise graphs for prefill mode
   PiecewiseGraphs piecewise_graph_;
   // Whether this graph uses piecewise capture

@@ -22,10 +22,12 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -49,6 +51,15 @@ namespace {
 constexpr size_t kDecoderBosTokenCount = 1;
 constexpr size_t kDecoderMaxTokenCount = kRecTotalSteps + kDecoderBosTokenCount;
 constexpr char kEmptyLogprobsFinishReason[] = "empty_logprobs";
+
+bool trace_mtp_overlap_sequence_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("XLLM_TRACE_MTP_OVERLAP_SEQUENCE");
+    return value != nullptr && std::string(value) != "0" &&
+           std::string(value) != "false" && std::string(value) != "FALSE";
+  }();
+  return enabled;
+}
 
 std::vector<int64_t> normalize_rec_item_ids(const std::vector<int64_t>& raw_ids,
                                             size_t sequence_index) {
@@ -377,13 +388,30 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
   is_first_token_ = cur_generated_token_idx_ == num_prompt_tokens_;
   record_first_token(token);
 
+  if (trace_mtp_overlap_sequence_enabled()) {
+    LOG(INFO) << "[DSV4_MTP_OVERLAP_SEQUENCE] stage=replace_begin"
+              << " token=" << token.id << " offset=" << token_offset
+              << " num_tokens=" << num_tokens_
+              << " generated_cursor=" << cur_generated_token_idx_
+              << " decoder_offset=" << decoder_.output_offset();
+  }
+
   // for mtp, currently only support multi-nodes task.
   if (token_offset > 0) {
     // Skip MTP token processing if sequence has no KV cache blocks.
     // This happens when the sequence was preempted during schedule_request(),
     // causing its KV cache to be deallocated (reset), but it's still in
     // last_batch_ being processed by update_last_step_result().
-    if (kv_state_.num_kv_blocks() == 0) {
+    // DeepSeek-V4 uses CompositeBlockManager, which intentionally leaves the
+    // legacy `blocks_` vector empty and stores its physical pages in
+    // `composite_blocks_`.  Treating num_kv_blocks()==0 alone as preemption
+    // drops every accepted MTP token with offset > 0 for that model.
+    const auto& composite_blocks = kv_state_.composite_blocks();
+    const bool has_composite_kv_blocks = std::any_of(
+        composite_blocks.begin(),
+        composite_blocks.end(),
+        [](const auto& blocks) { return !blocks.empty(); });
+    if (kv_state_.num_kv_blocks() == 0 && !has_composite_kv_blocks) {
       return;
     }
     kv_state_.incr_kv_cache_tokens_num(1);
@@ -412,6 +440,22 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
   ++cur_generated_token_idx_;
   finish_status_invalidated_ = true;
   updated_since_last_beam_search_ = true;
+  if (trace_mtp_overlap_sequence_enabled()) {
+    const size_t tail_begin = num_tokens_ > 8 ? num_tokens_ - 8 : 0;
+    std::ostringstream tail;
+    for (size_t i = tail_begin; i < num_tokens_; ++i) {
+      if (i > tail_begin) {
+        tail << ',';
+      }
+      tail << tokens_[i];
+    }
+    LOG(INFO) << "[DSV4_MTP_OVERLAP_SEQUENCE] stage=replace_end"
+              << " token=" << token.id << " offset=" << token_offset
+              << " num_tokens=" << num_tokens_
+              << " generated_cursor=" << cur_generated_token_idx_
+              << " decoder_offset=" << decoder_.output_offset()
+              << " tail=[" << tail.str() << ']';
+  }
 }
 
 void Sequence::update_token(size_t index, const Token& token) {
@@ -480,6 +524,7 @@ void Sequence::update_mtp_bootstrap_embedding(const torch::Tensor& embedding) {
 std::optional<SequenceOutput> Sequence::generate_streaming_output(
     size_t size,
     const Tokenizer& tokenizer) {
+  const size_t requested_size = size;
   // figure out the valid generated token
   // because there might be fake token -1 if enable_schedule_overlap
   for (auto i = num_tokens_ - 1; i >= 0; --i) {
@@ -501,6 +546,23 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
   // record the start index of token ids
   const size_t start = decoder_.output_offset();
   auto delta = decoder_.decode(ids, tokenizer);
+  if (trace_mtp_overlap_sequence_enabled()) {
+    const size_t tail_begin = size > 8 ? size - 8 : 0;
+    std::ostringstream tail;
+    for (size_t i = tail_begin; i < size; ++i) {
+      if (i > tail_begin) {
+        tail << ',';
+      }
+      tail << tokens_[i];
+    }
+    LOG(INFO) << "[DSV4_MTP_OVERLAP_SEQUENCE] stage=stream"
+              << " requested_size=" << requested_size
+              << " effective_size=" << size << " num_tokens=" << num_tokens_
+              << " decoder_before=" << start
+              << " decoder_after=" << decoder_.output_offset()
+              << " tail=[" << tail.str() << ']'
+              << " delta=\"" << delta << '\"';
+  }
   // NOTE:
   // There is a incomprehensible logic here: we use a thread pool to handle
   // request callbacks in response handler, which means that the main thread and

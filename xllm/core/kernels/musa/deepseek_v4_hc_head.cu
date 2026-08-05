@@ -148,7 +148,8 @@ torch::Tensor deepseek_v4_hc_head(
     const torch::Tensor& base,
     double norm_eps,
     double hc_eps,
-    const std::optional<torch::Tensor>& output) {
+    const std::optional<torch::Tensor>& output,
+    const std::optional<torch::Tensor>& workspace) {
   CHECK(residual.defined() && residual.dim() == 3 &&
         residual.is_contiguous());
   CHECK(residual.size(1) == kHcMult && residual.size(2) == kHiddenSize);
@@ -172,9 +173,15 @@ torch::Tensor deepseek_v4_hc_head(
         result.scalar_type() == residual.scalar_type() &&
         result.is_contiguous() && result.size(0) == residual.size(0) &&
         result.size(1) == kHiddenSize);
-  torch::Tensor partial = torch::empty(
-      {residual.size(0), kSplitK, kPartialWidth},
-      residual.options().dtype(torch::kFloat32));
+  torch::Tensor partial =
+      workspace.has_value()
+          ? workspace.value()
+          : torch::empty({residual.size(0), kSplitK, kPartialWidth},
+                         residual.options().dtype(torch::kFloat32));
+  CHECK(partial.device() == residual.device() &&
+        partial.scalar_type() == torch::kFloat32 && partial.is_contiguous() &&
+        partial.size(0) == residual.size(0) && partial.size(1) == kSplitK &&
+        partial.size(2) == kPartialWidth);
 
   const XLLMOptionalDeviceGuard device_guard(at::device_of(residual));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();

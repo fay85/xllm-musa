@@ -50,9 +50,16 @@ namespace cuda {
 #endif
 
 #if defined(XLLM_TORCH_MUSA)
-bool replace_token(torch::Tensor& dst, const torch::Tensor& src);
+bool replace_token(torch::Tensor& dst,
+                   const torch::Tensor& src,
+                   void* explicit_stream = nullptr);
 torch::Tensor deepseek_v4_sp_pad_local(const torch::Tensor& input,
                                        int64_t padded_rows);
+std::tuple<torch::Tensor, torch::Tensor>
+deepseek_v4_fp8_moe_swiglu_quantize(
+    const torch::Tensor& gate_up,
+    const torch::Tensor& ragged_tokens_info,
+    double swiglu_limit);
 bool deepseek_v4_compress_c4_weighted_sum(const torch::Tensor& pooled_kv,
                                           const torch::Tensor& weights,
                                           torch::Tensor& output);
@@ -184,6 +191,12 @@ deepseek_v4_hc_pre_decode(const torch::Tensor& x,
                           const std::optional<torch::Tensor>& norm_weight =
                               std::nullopt,
                           const std::optional<torch::Tensor>& prefill_hc_fn =
+                              std::nullopt,
+                          const std::optional<torch::Tensor>& output =
+                              std::nullopt,
+                          const std::optional<torch::Tensor>& post =
+                              std::nullopt,
+                          const std::optional<torch::Tensor>& comb =
                               std::nullopt);
 
 torch::Tensor deepseek_v4_gather_cache(
@@ -201,6 +214,7 @@ torch::Tensor deepseek_v4_gate_gemv(
 torch::Tensor deepseek_v4_wo_a_m1(
     const torch::Tensor& input,
     const torch::Tensor& weight,
+    const torch::Tensor& head_scales = torch::Tensor(),
     const std::optional<torch::Tensor>& output = std::nullopt);
 
 torch::Tensor fp8_blockwise_linear(const torch::Tensor& input,
@@ -358,6 +372,80 @@ TEST_F(DeepseekV4CacheOpsTest, ScatterCacheRoundTripsThroughGatherCache) {
   EXPECT_TRUE(torch::allclose(gathered.cpu(), flat_expected.cpu()))
       << "gather-cache readback differs after scatter-cache write.";
 }
+
+#if defined(XLLM_TORCH_MUSA)
+TEST_F(DeepseekV4CacheOpsTest, WarpSwigluQuantMatchesEstablishedKernel) {
+  constexpr int64_t kRows = 36096;
+  constexpr int64_t kHidden = 4096;
+  auto bf16_options =
+      torch::TensorOptions().device(device_).dtype(torch::kBFloat16);
+  auto i32_options =
+      torch::TensorOptions().device(device_).dtype(torch::kInt32);
+  torch::manual_seed(20260803);
+  auto gate_up =
+      (torch::randn({kRows, 2 * kHidden}, bf16_options) * 0.5).contiguous();
+  std::vector<int32_t> ragged_host(kRows, -1);
+  std::vector<int64_t> active_host;
+  active_host.reserve(kRows / 2);
+  for (int64_t row = 0; row < kRows; ++row) {
+    // Model expert padding with active rows interleaved among inactive rows;
+    // the aggregate active density is close to 15000 / 36096.
+    if ((row % 7) < 3) {
+      ragged_host[row] = static_cast<int32_t>(row % 256);
+      active_host.push_back(row);
+    }
+  }
+  auto ragged =
+      torch::from_blob(ragged_host.data(), {kRows}, torch::kInt32)
+          .to(device_)
+          .contiguous();
+  auto active_rows =
+      torch::from_blob(active_host.data(),
+                       {static_cast<int64_t>(active_host.size())},
+                       torch::kInt64)
+          .clone()
+          .contiguous();
+
+  unsetenv("XLLM_DSV4_MUSA_FP8_MOE_WARP_SWIGLU_QUANT");
+  auto established =
+      backend::deepseek_v4_fp8_moe_swiglu_quantize(gate_up, ragged, 7.0);
+  auto established_output = std::get<0>(established).clone();
+  auto established_scale = std::get<1>(established).clone();
+
+  setenv("XLLM_DSV4_MUSA_FP8_MOE_WARP_SWIGLU_QUANT", "1", 1);
+  auto warp =
+      backend::deepseek_v4_fp8_moe_swiglu_quantize(gate_up, ragged, 7.0);
+  c10::musa::device_synchronize();
+  unsetenv("XLLM_DSV4_MUSA_FP8_MOE_WARP_SWIGLU_QUANT");
+
+  // TorchMUSA does not implement index_select for this FP8 tensor shape. Move
+  // the result to CPU before selecting valid padded rows; the compared kernel
+  // outputs and scales remain unchanged.
+  auto established_float = established_output.cpu()
+                               .to(torch::kFloat32)
+                               .index_select(/*dim=*/0, active_rows);
+  auto warp_float = std::get<0>(warp)
+                        .cpu()
+                        .to(torch::kFloat32)
+                        .index_select(/*dim=*/0, active_rows);
+  auto established_active_scale =
+      established_scale.cpu().index_select(/*dim=*/0, active_rows);
+  auto warp_active_scale =
+      std::get<1>(warp).cpu().index_select(/*dim=*/0, active_rows);
+  const float output_max_abs =
+      (established_float - warp_float).abs().max().cpu().item<float>();
+  const float scale_max_abs =
+      (established_active_scale - warp_active_scale)
+          .abs()
+          .max()
+          .cpu()
+          .item<float>();
+  EXPECT_TRUE(torch::equal(established_active_scale, warp_active_scale))
+      << "warp SwiGLU scales differ, max_abs=" << scale_max_abs;
+  EXPECT_TRUE(torch::equal(established_float, warp_float))
+      << "warp SwiGLU FP8 values differ, max_abs=" << output_max_abs;
+}
+#endif
 
 TEST_F(DeepseekV4CacheOpsTest, C128PrefillMetadataMatchesHostReference) {
   constexpr int64_t kTopk = 512;
@@ -612,8 +700,10 @@ TEST_F(DeepseekV4CacheOpsTest, HcPostMatchesTorchReference) {
       torch::softmax(torch::randn({kTokens, kMult, kMult}, fp32_options), -1)
           .contiguous();
 
+  setenv("XLLM_DSV4_MUSA_HC_POST_2D", "1", 1);
   auto output = backend::deepseek_v4_hc_post(x, residual, post, comb);
   c10::musa::device_synchronize();
+  unsetenv("XLLM_DSV4_MUSA_HC_POST_2D");
   auto reference = (torch::matmul(comb, residual.to(torch::kFloat32)) +
                     post.unsqueeze(-1) * x.to(torch::kFloat32).unsqueeze(1))
                        .to(torch::kBFloat16);

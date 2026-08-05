@@ -136,7 +136,14 @@ bool deepseek_v4_partial_rope(const torch::Tensor& input,
   }
 
   const XLLMOptionalDeviceGuard device_guard(at::device_of(input));
-  output = torch::empty(input.sizes(), input.options());
+  // Whole-graph decode cannot allocate while the stream is capturing.  Let
+  // callers provide stable storage, while preserving the original allocating
+  // behavior for all existing call sites.
+  if (!output.defined() || output.sizes() != input.sizes() ||
+      output.scalar_type() != input.scalar_type() ||
+      output.device() != input.device() || !output.is_contiguous()) {
+    output = torch::empty(input.sizes(), input.options());
+  }
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half,
       at::ScalarType::BFloat16,

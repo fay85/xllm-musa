@@ -599,6 +599,10 @@ struct DeepseekV4PagedAttentionDecodeParams {
   double softmax_scale = 1.0;
   // Optional output tensor. Shape: [1, num_heads, head_dim].
   std::optional<torch::Tensor> output = std::nullopt;
+  // Optional FP32 per-head retained mass produced by Mate FlashMLA. When
+  // supplied, the attention kernel defers sink scaling so WO_A can fuse it
+  // into the following single-token GEMV.
+  std::optional<torch::Tensor> retained_mass_output = std::nullopt;
 };
 
 struct DeepseekV4MateSparseAttentionParams {
@@ -711,6 +715,9 @@ struct DeepseekV4HcHeadParams {
   double norm_eps = 1e-6;
   double hc_eps = 1e-6;
   std::optional<torch::Tensor> output = std::nullopt;
+  // Optional FP32 split-K scratch. Shape: [num_tokens, 32, 5]. Supplying it
+  // avoids a Torch allocation while a decode Graph stream is capturing.
+  std::optional<torch::Tensor> workspace = std::nullopt;
 };
 
 struct DeepseekV4WoAM1Params {
@@ -719,6 +726,20 @@ struct DeepseekV4WoAM1Params {
   // undefined tensor so the caller can use torch::mm.
   torch::Tensor input;
   torch::Tensor weight;
+  // Optional FP32 scale for each of the eight contiguous 512-element heads.
+  torch::Tensor head_scales;
+  std::optional<torch::Tensor> output = std::nullopt;
+};
+
+struct DeepseekV4SharedExpertM1Params {
+  // Exact TP8 decode contract: [1, 4096] BF16.
+  torch::Tensor input;
+  // Fused gate/up rows: [512, 4096] BF16 (256 gate + 256 up).
+  torch::Tensor gate_up_weight;
+  // Row-parallel down projection: [4096, 256] BF16.
+  torch::Tensor down_weight;
+  double swiglu_limit = 0.0;
+  std::optional<torch::Tensor> intermediate = std::nullopt;
   std::optional<torch::Tensor> output = std::nullopt;
 };
 
@@ -832,6 +853,9 @@ struct DeepseekV4Fp8MoeRestoreCombineParams {
   torch::Tensor route_to_padded;
   // Router weights in token-major order. Shape: [tokens, topk].
   torch::Tensor topk_weights;
+  // Optional padded output storage. The valid [tokens, hidden] prefix is
+  // returned as a view and any tail rows are zeroed for reduce-scatter.
+  torch::Tensor output;
 };
 
 struct Fp8BlockwiseLinearParams {
@@ -1045,6 +1069,9 @@ struct MoeFusedTopkParams {
   // Dtype: float32, float16, or bfloat16.
   // Must be contiguous.
   std::optional<torch::Tensor> e_score_correction_bias;
+  // Optional persistent outputs for accelerator Graph capture.
+  std::optional<torch::Tensor> topk_weights_output;
+  std::optional<torch::Tensor> topk_ids_output;
 };
 
 struct MoeGenIdxParams {
@@ -2207,6 +2234,7 @@ struct HcPostParams {
   torch::Tensor residual;
   torch::Tensor post;
   torch::Tensor comb;
+  std::optional<torch::Tensor> output = std::nullopt;
 };
 
 struct QuantLightningIndexerParams {
@@ -2260,6 +2288,12 @@ struct HcPreParams {
   // backend accepts it, hc_pre returns the normalized output directly and
   // sets output_is_normalized.
   torch::Tensor norm_weight;
+  // Optional persistent outputs used by decode Graph capture. TorchMUSA does
+  // not permit allocator calls while a stream is capturing, so Graph warmup
+  // can materialize these buffers and captured kernels write them in place.
+  std::optional<torch::Tensor> output = std::nullopt;
+  std::optional<torch::Tensor> post = std::nullopt;
+  std::optional<torch::Tensor> comb = std::nullopt;
   bool output_is_normalized = false;
   int64_t hc_mult = 4;
   int64_t hc_sinkhorn_iters = 20;
@@ -2281,6 +2315,9 @@ struct MoeGatingTopKHashParams {
   bool out_flag = false;
   double routed_scaling_factor = 1.0;
   double eps = 1e-20;
+  // Optional persistent outputs for accelerator Graph capture.
+  std::optional<torch::Tensor> topk_weights_output;
+  std::optional<torch::Tensor> topk_ids_output;
 };
 
 struct SparseAttnSharedkvParams {

@@ -53,7 +53,9 @@ __global__ void replace_token_kernel(int32_t* __restrict__ dst,
 
 }  // namespace
 
-bool replace_token(torch::Tensor& dst, const torch::Tensor& src) {
+bool replace_token(torch::Tensor& dst,
+                   const torch::Tensor& src,
+                   void* explicit_stream) {
   const bool supported = dst.defined() && src.defined() &&
                          dst.scalar_type() == torch::kInt32 &&
                          src.scalar_type() == torch::kInt64 &&
@@ -72,7 +74,10 @@ bool replace_token(torch::Tensor& dst, const torch::Tensor& src) {
   const at::cuda::OptionalCUDAGuard device_guard(dst.device());
   const int32_t blocks = static_cast<int32_t>(
       (dst_count + kReplaceTokenThreads - 1) / kReplaceTokenThreads);
-  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const cudaStream_t stream =
+      explicit_stream != nullptr
+          ? reinterpret_cast<cudaStream_t>(explicit_stream)
+          : c10::cuda::getCurrentCUDAStream().stream();
   replace_token_kernel<<<blocks, kReplaceTokenThreads, 0, stream>>>(
       dst.data_ptr<int32_t>(),
       src.data_ptr<int64_t>(),

@@ -15,7 +15,9 @@ limitations under the License.
 
 #include "global_capture_instance.h"
 
+#include <cstdlib>
 #include <glog/logging.h>
+#include <string>
 
 #include "attention_runner.h"
 #include "core/common/global_flags.h"
@@ -170,7 +172,27 @@ void GlobalCaptureInstance::register_eager_runner(
 }
 
 bool is_piecewise_capture_active() {
-  return GlobalCaptureInstance::get_instance().is_capturing();
+  return GlobalCaptureInstance::get_instance().has_active_graph_segment();
+}
+
+bool piecewise_moe_only_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_PIECEWISE_MOE_ONLY");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool piecewise_whole_moe_runner_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_PIECEWISE_WHOLE_MOE_RUNNER");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
 }
 
 void end_piecewise_capture_segment() {
