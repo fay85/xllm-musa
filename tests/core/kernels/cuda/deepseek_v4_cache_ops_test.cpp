@@ -23,6 +23,7 @@ limitations under the License.
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -221,6 +222,13 @@ torch::Tensor fp8_blockwise_linear(const torch::Tensor& input,
                                    const torch::Tensor& weight,
                                    const torch::Tensor& weight_scale,
                                    torch::ScalarType output_dtype);
+
+torch::Tensor fp4_dequantize(
+    const torch::Tensor& packed,
+    const torch::Tensor& scale,
+    bool signed_int4,
+    torch::ScalarType output_dtype,
+    const std::optional<torch::Tensor>& output = std::nullopt);
 
 torch::Tensor moe_fp4_grouped_gemm(
     const torch::Tensor& input,
@@ -2939,6 +2947,45 @@ TEST_F(DeepseekV4CacheOpsTest, Fp4DecodePairDequantMatchesScalarTiled) {
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_SCALE_GROUP");
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_WARP_ROWS");
   unsetenv("XLLM_DSV4_MUSA_GROUPED_FP4_T1_ROUTE_LOOP");
+}
+
+TEST_F(DeepseekV4CacheOpsTest, Fp4DequantizeDecodesSignedInt4AndNvFp4) {
+  const std::vector<int8_t> packed_values = {
+      16, 50, 84, 118, -104, -70, -36, -2,
+      16, 50, 84, 118, -104, -70, -36, -2};
+  const std::vector<float> signed_int4_values = {
+      0.0f, 1.0f,  2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f,
+      -8.0f, -7.0f, -6.0f, -5.0f, -4.0f, -3.0f, -2.0f, -1.0f,
+      0.0f, 1.0f,  2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f,
+      -8.0f, -7.0f, -6.0f, -5.0f, -4.0f, -3.0f, -2.0f, -1.0f};
+  const std::vector<float> nvfp4_values = {
+      0.0f, 0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+      0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+      0.0f, 0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+      0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+
+  const torch::Tensor packed =
+      torch::tensor(packed_values, torch::TensorOptions().dtype(torch::kInt8))
+          .reshape({1, 16})
+          .to(device_);
+  const torch::Tensor scale = torch::ones(
+      {1, 1}, torch::TensorOptions().device(device_).dtype(torch::kFloat32));
+  const torch::Tensor expected_signed_int4 =
+      torch::tensor(signed_int4_values,
+                    torch::TensorOptions().dtype(torch::kFloat32))
+          .reshape({1, 32});
+  const torch::Tensor expected_nvfp4 =
+      torch::tensor(nvfp4_values,
+                    torch::TensorOptions().dtype(torch::kFloat32))
+          .reshape({1, 32});
+
+  const torch::Tensor signed_int4_output = backend::fp4_dequantize(
+      packed, scale, /*signed_int4=*/true, torch::kFloat32);
+  const torch::Tensor nvfp4_output = backend::fp4_dequantize(
+      packed, scale, /*signed_int4=*/false, torch::kFloat32);
+
+  EXPECT_TRUE(torch::equal(signed_int4_output.cpu(), expected_signed_int4));
+  EXPECT_TRUE(torch::equal(nvfp4_output.cpu(), expected_nvfp4));
 }
 
 TEST_F(DeepseekV4CacheOpsTest, MoeCombineMatchesTorchReference) {
