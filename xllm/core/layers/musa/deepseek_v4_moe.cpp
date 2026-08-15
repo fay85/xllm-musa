@@ -45,6 +45,7 @@ limitations under the License.
 #include "kernels/musa/musa_ops_api.h"
 #include "kernels/musa/piecewise_capture_hooks.h"
 #include "kernels/ops_api.h"
+#include "platform/device.h"
 
 namespace xllm::kernel::musa {
 tvm::ffi::Tensor to_ffi_tensor(const torch::Tensor& torch_tensor);
@@ -753,6 +754,75 @@ bool dsv4_musa_fused_shared_expert_gate_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_disable_shared_expert_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_DISABLE_SHARED_EXPERT");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_moe_value_trace_enabled(int32_t layer_id) {
+  if (layer_id != 0) {
+    return false;
+  }
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_TRACE_VALUES");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+void trace_dsv4_musa_moe_value(int32_t layer_id,
+                               const char* stage,
+                               const torch::Tensor& tensor) {
+  if (!dsv4_musa_moe_value_trace_enabled(layer_id) || !tensor.defined() ||
+      tensor.numel() == 0 || tensor.device().is_cpu()) {
+    return;
+  }
+  auto value = tensor.detach().to(torch::kFloat32);
+  auto finite = torch::isfinite(value);
+  const auto finite_count = finite.sum().item<int64_t>();
+  const auto total_count = value.numel();
+  const auto min_value = value.amin().item<float>();
+  const auto max_value = value.amax().item<float>();
+  const auto abs_max = value.abs().amax().item<float>();
+  const auto mean_value = value.mean().item<float>();
+  LOG(INFO) << "[DSV4_MUSA_MOE_VALUE] layer=" << layer_id
+            << " stage=" << stage << " shape=" << tensor.sizes()
+            << " dtype=" << tensor.scalar_type() << " finite=" << finite_count
+            << "/" << total_count << " min=" << min_value
+            << " max=" << max_value << " abs_max=" << abs_max
+            << " mean=" << mean_value;
+}
+
+void trace_dsv4_musa_moe_expert_value(int32_t layer_id,
+                                      int64_t local_expert_id,
+                                      const char* stage,
+                                      const torch::Tensor& tensor) {
+  if (!dsv4_musa_moe_value_trace_enabled(layer_id) || !tensor.defined() ||
+      tensor.numel() == 0 || tensor.device().is_cpu()) {
+    return;
+  }
+  auto value = tensor.detach().to(torch::kFloat32);
+  auto finite = torch::isfinite(value);
+  const auto finite_count = finite.sum().item<int64_t>();
+  const auto total_count = value.numel();
+  const auto min_value = value.amin().item<float>();
+  const auto max_value = value.amax().item<float>();
+  const auto abs_max = value.abs().amax().item<float>();
+  const auto mean_value = value.mean().item<float>();
+  LOG(INFO) << "[DSV4_MUSA_MOE_EXPERT_VALUE] layer=" << layer_id
+            << " expert=" << local_expert_id << " stage=" << stage
+            << " shape=" << tensor.sizes() << " dtype=" << tensor.scalar_type()
+            << " finite=" << finite_count << "/" << total_count
+            << " min=" << min_value << " max=" << max_value
+            << " abs_max=" << abs_max << " mean=" << mean_value;
+}
+
 bool dsv4_musa_fused_fp4_unpack_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_DSV4_MUSA_FUSED_FP4_UNPACK");
@@ -1133,6 +1203,116 @@ bool is_fp4_scale(const torch::Tensor& tensor,
          tensor.size(1) * 32 == logical_in_features;
 }
 
+// DeepSeek-V4 W4A8 checkpoints store one scale for each 128 input features
+// (weight_scale_inv: [out, in / 128]).  Keep that compact representation in
+// the persistent expert buffers and expand it only for the selected expert at
+// dequantization time.
+bool is_w4a8_scale(const torch::Tensor& tensor,
+                   int64_t logical_out_features,
+                   int64_t logical_in_features) {
+  return tensor.defined() && tensor.dim() == 2 &&
+         (tensor.scalar_type() == torch::kFloat32 ||
+          tensor.scalar_type() == torch::kBFloat16 ||
+          tensor.scalar_type() == torch::kUInt8) &&
+         tensor.size(0) == logical_out_features && logical_in_features % 128 == 0 &&
+         tensor.size(1) == logical_in_features / 128;
+}
+
+constexpr double kDsv4W4A8ScaleStorageDenom = 896.0;
+
+bool dsv4_musa_fp4_uint8_scale_storage_enabled() {
+  const char* value = std::getenv("XLLM_DSV4_MUSA_FP4_SCALE_STORAGE_UINT8");
+  if (value == nullptr || value[0] == '\0') {
+    return false;
+  }
+  std::string normalized(value);
+  std::transform(normalized.begin(),
+                 normalized.end(),
+                 normalized.begin(),
+                 [](unsigned char ch) {
+                   return static_cast<char>(std::tolower(ch));
+                 });
+  return normalized != "0" && normalized != "false" && normalized != "off";
+}
+
+bool dsv4_musa_fp4_expert_cpu_offload_enabled() {
+  const char* value =
+      std::getenv("XLLM_DSV4_MUSA_FP4_EXPERT_CPU_OFFLOAD");
+  if (value == nullptr || value[0] == '\0') {
+    return false;
+  }
+  std::string normalized(value);
+  std::transform(normalized.begin(),
+                 normalized.end(),
+                 normalized.begin(),
+                 [](unsigned char ch) {
+                   return static_cast<char>(std::tolower(ch));
+                 });
+  return normalized != "0" && normalized != "false" && normalized != "off";
+}
+
+torch::Tensor pack_w4a8_scale_storage(const torch::Tensor& scale,
+                                      torch::ScalarType storage_dtype) {
+  if (storage_dtype != torch::kUInt8) {
+    return scale;
+  }
+  auto encoded = torch::round(
+      scale.to(torch::kFloat32) * kDsv4W4A8ScaleStorageDenom);
+  CHECK(encoded.numel() == 0 ||
+        (encoded.min().item<double>() >= 0.0 &&
+         encoded.max().item<double>() <= 255.0))
+      << "DeepSeek-V4 W4A8 scale cannot fit compact uint8 storage; range="
+      << encoded.min().item<double>() << ".." << encoded.max().item<double>();
+  return encoded.to(torch::kUInt8).contiguous();
+}
+
+torch::Tensor expand_fp4_scale_for_dequant(
+    const torch::Tensor& scale,
+    int64_t logical_out_features,
+    int64_t logical_in_features) {
+  CHECK(is_fp4_scale(scale, logical_out_features, logical_in_features) ||
+        is_w4a8_scale(scale, logical_out_features, logical_in_features))
+      << "DeepseekV4 FP4 expert scale must be [out, in/32] or "
+         "DeepSeek-V4 W4A8 [out, in/128], got "
+      << scale.sizes();
+  auto scale_fp32 = scale.to(torch::kFloat32);
+  if (is_w4a8_scale(scale, logical_out_features, logical_in_features)) {
+    if (scale.scalar_type() == torch::kUInt8) {
+      scale_fp32 = scale_fp32.div(kDsv4W4A8ScaleStorageDenom);
+    }
+    scale_fp32 = scale_fp32.repeat_interleave(/*repeats=*/4, /*dim=*/1);
+  }
+  return scale_fp32.contiguous();
+}
+
+torch::Tensor get_packed_fp4_scale(const StateDict& state_dict,
+                                   const std::string& prefix,
+                                   int64_t dim,
+                                   int64_t rank,
+                                   int64_t world_size,
+                                   int64_t logical_out_features,
+                                   int64_t logical_in_features) {
+  auto scale = state_dict.get_sharded_tensor(
+      prefix + "scale", dim, rank, world_size);
+  if (!scale.defined()) {
+    // Hugging Face DeepSeek-V4 W4A8 checkpoints use the canonical
+    // `weight_scale_inv` suffix rather than xLLM's historical `scale` name.
+    scale = state_dict.get_sharded_tensor(
+        prefix + "weight_scale_inv", dim, rank, world_size);
+  }
+  CHECK(scale.defined())
+      << "DeepseekV4 packed FP4 expert scale is missing for "
+      << state_dict.prefix() << prefix;
+  if (is_fp4_scale(scale, logical_out_features, logical_in_features)) {
+    return scale.to(torch::kFloat32).contiguous();
+  }
+  CHECK(is_w4a8_scale(scale, logical_out_features, logical_in_features))
+      << "DeepseekV4 packed FP4 expert scale must be [out, in/32] or "
+         "DeepSeek-V4 W4A8 [out, in/128], got "
+      << scale.sizes();
+  return scale.to(torch::kFloat32).contiguous();
+}
+
 bool is_fp8_weight(const torch::Tensor& tensor,
                    int64_t logical_out_features,
                    int64_t logical_in_features) {
@@ -1189,6 +1369,7 @@ torch::Tensor byte_view_if_one_byte_dtype(const torch::Tensor& tensor) {
 
 torch::Tensor unpack_fp4_weight_torch(const torch::Tensor& packed,
                                       const torch::Tensor& scale,
+                                      bool signed_int4,
                                       torch::ScalarType dtype) {
   CHECK(is_packed_fp4_weight(packed, packed.size(0), packed.size(1) * 2))
       << "DeepseekV4 FP4 expert weight expects packed int8 [out, in/2].";
@@ -1201,30 +1382,37 @@ torch::Tensor unpack_fp4_weight_torch(const torch::Tensor& packed,
   auto high = torch::floor(byte_values_fp32 / 16);
   auto low = byte_values_fp32 - high * 16;
 
-  auto table = torch::tensor(
-      {0.0f,
-       0.5f,
-       1.0f,
-       1.5f,
-       2.0f,
-       3.0f,
-       4.0f,
-       6.0f,
-       0.0f,
-       -0.5f,
-       -1.0f,
-       -1.5f,
-       -2.0f,
-       -3.0f,
-       -4.0f,
-       -6.0f},
-      torch::TensorOptions().dtype(torch::kFloat32).device(packed.device()));
-  auto low_values =
-      table.index_select(/*dim=*/0, low.to(torch::kLong).view({-1}))
-          .view(low.sizes());
-  auto high_values =
-      table.index_select(/*dim=*/0, high.to(torch::kLong).view({-1}))
-          .view(high.sizes());
+  torch::Tensor low_values;
+  torch::Tensor high_values;
+  if (signed_int4) {
+    low_values = torch::where(low.ge(8), low - 16, low);
+    high_values = torch::where(high.ge(8), high - 16, high);
+  } else {
+    torch::Tensor table = torch::tensor(
+        {0.0f,
+         0.5f,
+         1.0f,
+         1.5f,
+         2.0f,
+         3.0f,
+         4.0f,
+         6.0f,
+         0.0f,
+         -0.5f,
+         -1.0f,
+         -1.5f,
+         -2.0f,
+         -3.0f,
+         -4.0f,
+         -6.0f},
+        torch::TensorOptions().dtype(torch::kFloat32).device(packed.device()));
+    low_values =
+        table.index_select(/*dim=*/0, low.to(torch::kLong).view({-1}))
+            .view(low.sizes());
+    high_values =
+        table.index_select(/*dim=*/0, high.to(torch::kLong).view({-1}))
+            .view(high.sizes());
+  }
   auto values = torch::stack({low_values, high_values}, /*dim=*/-1)
                     .flatten(/*start_dim=*/1);
   auto expanded_scale =
@@ -1234,18 +1422,21 @@ torch::Tensor unpack_fp4_weight_torch(const torch::Tensor& packed,
 
 torch::Tensor unpack_fp4_weight(const torch::Tensor& packed,
                                 const torch::Tensor& scale,
+                                bool signed_int4,
                                 torch::ScalarType dtype) {
   CHECK(is_packed_fp4_weight(packed, packed.size(0), packed.size(1) * 2))
       << "DeepseekV4 FP4 expert weight expects packed int8 [out, in/2].";
-  CHECK(is_fp4_scale(scale, packed.size(0), packed.size(1) * 2))
-      << "DeepseekV4 FP4 expert scale expects [out, in/32].";
+  auto expanded_scale = expand_fp4_scale_for_dequant(
+      scale, packed.size(0), packed.size(1) * 2);
   if (!dsv4_musa_fused_fp4_unpack_enabled() || packed.device().is_cpu()) {
-    return unpack_fp4_weight_torch(packed, scale, dtype);
+    return unpack_fp4_weight_torch(
+        packed, expanded_scale, signed_int4, dtype);
   }
 
   kernel::Fp4DequantizeParams params;
   params.packed = packed;
-  params.scale = scale.to(torch::kFloat32);
+  params.scale = expanded_scale;
+  params.signed_int4 = signed_int4;
   params.output_dtype = dtype;
   return kernel::fp4_dequantize(params).contiguous();
 }
@@ -1625,8 +1816,30 @@ void DeepseekV4MoEImpl::ensure_fp8_expert_storage() {
 }
 
 void DeepseekV4MoEImpl::ensure_packed_fp4_expert_storage() {
-  const auto packed_options = options_.dtype(torch::kInt8);
-  const auto scale_options = options_.dtype(torch::kFloat32);
+  const bool cpu_offload = dsv4_musa_fp4_expert_cpu_offload_enabled();
+  const auto packed_options =
+      cpu_offload
+          ? torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU)
+          : options_.dtype(torch::kInt8);
+  CHECK(packed_fp4_scale_group_size_ == 32 ||
+        packed_fp4_scale_group_size_ == 128)
+      << "DeepseekV4 packed FP4 scale group size is unresolved.";
+  // Native DeepSeek-V4 W4A8 checkpoints carry Group128 scales.  They are
+  // expanded to FP32 only for the selected-expert dequantization fallback.
+  // Group128 may optionally be kept in one-byte model-specific uint8 storage
+  // (q=round(scale*896)); the selected-expert fallback decodes q/896 before
+  // expanding to Group32. Preserve BF16 as the default and FP32 for the legacy
+  // Group32 path, whose grouped kernel requires that dtype.
+  const auto scale_dtype =
+      packed_fp4_scale_group_size_ == 128
+          ? (dsv4_musa_fp4_uint8_scale_storage_enabled()
+                 ? torch::kUInt8
+                 : torch::kBFloat16)
+          : torch::kFloat32;
+  const auto scale_options =
+      cpu_offload ? torch::TensorOptions().dtype(scale_dtype).device(torch::kCPU)
+                  : options_.dtype(scale_dtype);
+  const int64_t scale_group_size = packed_fp4_scale_group_size_;
   if (!w13_packed_.defined()) {
     w13_packed_ = register_parameter("w13_packed",
                                      torch::empty({num_experts_per_rank_,
@@ -1639,7 +1852,7 @@ void DeepseekV4MoEImpl::ensure_packed_fp4_expert_storage() {
     w13_scale_ = register_parameter("w13_scale",
                                     torch::empty({num_experts_per_rank_,
                                                   local_intermediate_size_ * 2,
-                                                  hidden_size_ / 32},
+                                                  hidden_size_ / scale_group_size},
                                                  scale_options),
                                     /*requires_grad=*/false);
   }
@@ -1655,7 +1868,8 @@ void DeepseekV4MoEImpl::ensure_packed_fp4_expert_storage() {
     w2_scale_ = register_parameter("w2_scale",
                                    torch::empty({num_experts_per_rank_,
                                                  hidden_size_,
-                                                 local_intermediate_size_ / 32},
+                                                 local_intermediate_size_ /
+                                                     scale_group_size},
                                                 scale_options),
                                    /*requires_grad=*/false);
   }
@@ -1711,6 +1925,26 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
   }
 
   bool saw_packed_tensor = false;
+  const auto record_scale_group_size = [&](const torch::Tensor& scale,
+                                           int64_t logical_in_features) {
+    CHECK(scale.defined() && scale.dim() == 2)
+        << "DeepseekV4 packed FP4 scale must be a 2D tensor.";
+    int64_t group_size = 0;
+    if (scale.size(1) * 32 == logical_in_features) {
+      group_size = 32;
+    } else if (scale.size(1) * 128 == logical_in_features) {
+      group_size = 128;
+    }
+    CHECK(group_size == 32 || group_size == 128)
+        << "DeepseekV4 packed FP4 scale has unsupported shape "
+        << scale.sizes() << " for logical input " << logical_in_features;
+    if (packed_fp4_scale_group_size_ == 0) {
+      packed_fp4_scale_group_size_ = group_size;
+    } else {
+      CHECK_EQ(packed_fp4_scale_group_size_, group_size)
+          << "DeepseekV4 packed FP4 experts use mixed scale group sizes.";
+    }
+  };
   for (int64_t idx = 0; idx < num_experts_per_rank_; ++idx) {
     const std::string expert_prefix =
         std::to_string(start_expert_id_ + idx) + ".";
@@ -1721,13 +1955,17 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
         if (!is_packed_fp4_weight(w1, local_intermediate_size_, hidden_size_)) {
           return false;
         }
-        auto scale = state_dict.get_sharded_tensor(
-            expert_prefix + w13_prefixes[0] + "scale", 0, rank, world_size);
-        CHECK(is_fp4_scale(scale, local_intermediate_size_, hidden_size_))
-            << "DeepseekV4 packed FP4 w1 scale size mismatch for "
-            << state_dict.prefix() << expert_prefix << w13_prefixes[0];
+        auto scale = get_packed_fp4_scale(
+            state_dict,
+            expert_prefix + w13_prefixes[0],
+            /*dim=*/0,
+            rank,
+            world_size,
+            local_intermediate_size_,
+            hidden_size_);
+        record_scale_group_size(scale, hidden_size_);
         w1_packed_list_[idx] = w1.contiguous();
-        w1_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        w1_scale_list_[idx] = scale;
         w1_scale_fp8_list_[idx] = byte_view_if_one_byte_dtype(scale);
         packed_fp4_experts_detected_ = true;
         saw_packed_tensor = true;
@@ -1740,13 +1978,17 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
         if (!is_packed_fp4_weight(w3, local_intermediate_size_, hidden_size_)) {
           return false;
         }
-        auto scale = state_dict.get_sharded_tensor(
-            expert_prefix + w13_prefixes[1] + "scale", 0, rank, world_size);
-        CHECK(is_fp4_scale(scale, local_intermediate_size_, hidden_size_))
-            << "DeepseekV4 packed FP4 w3 scale size mismatch for "
-            << state_dict.prefix() << expert_prefix << w13_prefixes[1];
+        auto scale = get_packed_fp4_scale(
+            state_dict,
+            expert_prefix + w13_prefixes[1],
+            /*dim=*/0,
+            rank,
+            world_size,
+            local_intermediate_size_,
+            hidden_size_);
+        record_scale_group_size(scale, hidden_size_);
         w3_packed_list_[idx] = w3.contiguous();
-        w3_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        w3_scale_list_[idx] = scale;
         w3_scale_fp8_list_[idx] = byte_view_if_one_byte_dtype(scale);
         packed_fp4_experts_detected_ = true;
         saw_packed_tensor = true;
@@ -1759,13 +2001,16 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
         if (!is_packed_fp4_weight(w2, hidden_size_, local_intermediate_size_)) {
           return false;
         }
-        auto scale = state_dict.get_sharded_tensor(
-            expert_prefix + w2_prefix + "scale", 1, rank, world_size);
-        CHECK(is_fp4_scale(scale, hidden_size_, local_intermediate_size_))
-            << "DeepseekV4 packed FP4 w2 scale size mismatch for "
-            << state_dict.prefix() << expert_prefix << w2_prefix;
+        auto scale = get_packed_fp4_scale(state_dict,
+                                          expert_prefix + w2_prefix,
+                                          /*dim=*/1,
+                                          rank,
+                                          world_size,
+                                          hidden_size_,
+                                          local_intermediate_size_);
+        record_scale_group_size(scale, local_intermediate_size_);
         w2_packed_list_[idx] = w2.contiguous();
-        w2_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        w2_scale_list_[idx] = scale;
         w2_scale_fp8_list_[idx] = byte_view_if_one_byte_dtype(scale);
         packed_fp4_experts_detected_ = true;
         saw_packed_tensor = true;
@@ -1777,6 +2022,14 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
       all_tensors_defined(w3_packed_list_) &&
       all_tensors_defined(w1_scale_list_) &&
       all_tensors_defined(w3_scale_list_)) {
+    if (packed_fp4_scale_group_size_ == 128 &&
+        options_.device().type() == torch::kMUSA) {
+      // Loading each expert layer leaves allocator blocks cached after the
+      // preceding dense/attention weights.  Release only unused blocks before
+      // the next persistent W4A8 allocation; this avoids a false OOM when a
+      // 504 MiB W13 buffer is requested with hundreds of MiB cached.
+      Device::empty_cache(options_.device().index());
+    }
     ensure_packed_fp4_expert_storage();
     std::vector<torch::Tensor> packed_vec;
     std::vector<torch::Tensor> scale_vec;
@@ -1788,8 +2041,21 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
       scale_vec.push_back(
           torch::cat({w1_scale_list_[idx], w3_scale_list_[idx]}, 0));
     }
-    w13_packed_.copy_(torch::stack(packed_vec).to(w13_packed_.device()));
-    w13_scale_.copy_(torch::stack(scale_vec).to(w13_scale_.device()));
+    // Keep the stacked source tensor on CPU.  Calling to(device) here creates
+    // a full per-layer MUSA staging allocation (about 504 MiB for W4A8 w13)
+    // in addition to the registered destination and can exhaust an 80 GiB
+    // device during the last layer.  Tensor::copy_ performs the CPU-to-MUSA
+    // transfer without materializing that second full GPU copy.
+    w13_packed_.copy_(torch::stack(packed_vec));
+    auto stacked_w13_scale = pack_w4a8_scale_storage(
+        torch::stack(scale_vec), w13_scale_.scalar_type());
+    if (stacked_w13_scale.scalar_type() != w13_scale_.scalar_type()) {
+      // Keep this conversion on the CPU; moving a full layer-sized tensor to
+      // MUSA before copy_ would recreate the transient allocation this path
+      // is designed to avoid.
+      stacked_w13_scale = stacked_w13_scale.to(w13_scale_.scalar_type());
+    }
+    w13_scale_.copy_(stacked_w13_scale);
     if (all_tensors_defined(w1_scale_fp8_list_) &&
         all_tensors_defined(w3_scale_fp8_list_)) {
       std::vector<torch::Tensor> scale_fp8_vec;
@@ -1812,9 +2078,21 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
 
   if (!w2_packed_is_loaded_ && all_tensors_defined(w2_packed_list_) &&
       all_tensors_defined(w2_scale_list_)) {
+    if (packed_fp4_scale_group_size_ == 128 &&
+        options_.device().type() == torch::kMUSA) {
+      Device::empty_cache(options_.device().index());
+    }
     ensure_packed_fp4_expert_storage();
-    w2_packed_.copy_(torch::stack(w2_packed_list_).to(w2_packed_.device()));
-    w2_scale_.copy_(torch::stack(w2_scale_list_).to(w2_scale_.device()));
+    // See the w13 copy above: avoid a full per-layer GPU staging tensor.
+    w2_packed_.copy_(torch::stack(w2_packed_list_));
+    auto stacked_w2_scale = pack_w4a8_scale_storage(
+        torch::stack(w2_scale_list_), w2_scale_.scalar_type());
+    if (stacked_w2_scale.scalar_type() != w2_scale_.scalar_type()) {
+      // See the w13 path above; perform dtype conversion before the device
+      // copy so no additional full-layer MUSA buffer is allocated.
+      stacked_w2_scale = stacked_w2_scale.to(w2_scale_.scalar_type());
+    }
+    w2_scale_.copy_(stacked_w2_scale);
     if (all_tensors_defined(w2_scale_fp8_list_)) {
       w2_scale_fp8_ =
           torch::stack(w2_scale_fp8_list_).to(w2_packed_.device()).contiguous();
@@ -1958,13 +2236,39 @@ torch::Tensor DeepseekV4MoEImpl::apply_expert(const torch::Tensor& input,
   torch::Tensor w13;
   torch::Tensor w2;
   torch::Tensor gate_up;
+  trace_dsv4_musa_moe_expert_value(
+      layer_id_, local_expert_id, "input", input);
   if (fp4_experts_loaded()) {
     auto w13_packed = w13_packed_.select(/*dim=*/0, local_expert_id);
     auto w13_scale = w13_scale_.select(/*dim=*/0, local_expert_id);
-    w13 = unpack_fp4_weight(w13_packed, w13_scale, input.scalar_type());
-    w2 = unpack_fp4_weight(w2_packed_.select(/*dim=*/0, local_expert_id),
-                           w2_scale_.select(/*dim=*/0, local_expert_id),
-                           input.scalar_type());
+    if (w13_packed.device().is_cpu()) {
+      CHECK(dsv4_musa_fp4_expert_cpu_offload_enabled())
+          << "DeepSeek-V4 packed FP4 weights unexpectedly reside on CPU; "
+             "enable XLLM_DSV4_MUSA_FP4_EXPERT_CPU_OFFLOAD for the eager "
+             "host-offload path.";
+      // Keep only the selected expert on the accelerator.  A full W13/W2
+      // tensor is roughly 45 GiB per rank for this model, while one selected
+      // expert is about 32 MiB packed.  This path is intentionally eager and
+      // is not compatible with graph capture; callers disable graph capture
+      // for the bring-up configuration.
+      w13_packed = w13_packed.to(input.device());
+      w13_scale = w13_scale.to(input.device());
+    }
+    const bool signed_int4 = packed_fp4_scale_group_size_ == 128;
+    w13 = unpack_fp4_weight(
+        w13_packed, w13_scale, signed_int4, input.scalar_type());
+    auto w2_packed = w2_packed_.select(/*dim=*/0, local_expert_id);
+    auto w2_scale = w2_scale_.select(/*dim=*/0, local_expert_id);
+    if (w2_packed.device().is_cpu()) {
+      CHECK(dsv4_musa_fp4_expert_cpu_offload_enabled())
+          << "DeepSeek-V4 packed FP4 weights unexpectedly reside on CPU; "
+             "enable XLLM_DSV4_MUSA_FP4_EXPERT_CPU_OFFLOAD for the eager "
+             "host-offload path.";
+      w2_packed = w2_packed.to(input.device());
+      w2_scale = w2_scale.to(input.device());
+    }
+    w2 = unpack_fp4_weight(
+        w2_packed, w2_scale, signed_int4, input.scalar_type());
   } else if (fp8_experts_loaded()) {
     const auto w13_fp8 = w13_fp8_.select(/*dim=*/0, local_expert_id);
     const auto w13_scale = w13_fp8_scale_.select(/*dim=*/0, local_expert_id);
@@ -2014,8 +2318,14 @@ torch::Tensor DeepseekV4MoEImpl::apply_expert(const torch::Tensor& input,
               << "local_expert=" << local_expert_id;
   }
   gate_up = torch::matmul(input, w13.transpose(0, 1)).to(torch::kFloat32);
+  trace_dsv4_musa_moe_expert_value(
+      layer_id_, local_expert_id, "gate_up", gate_up);
   auto activated = swiglu(gate_up, swiglu_limit_, input.scalar_type());
+  trace_dsv4_musa_moe_expert_value(
+      layer_id_, local_expert_id, "activated", activated);
   auto output = torch::matmul(activated, w2.transpose(0, 1));
+  trace_dsv4_musa_moe_expert_value(
+      layer_id_, local_expert_id, "output", output);
   if (dsv4_musa_trace_enabled()) {
     LOG(INFO) << "[DSV4_MUSA_TRACE] moe_apply_expert_end local_expert="
               << local_expert_id << " output=" << output.sizes();
@@ -2226,32 +2536,37 @@ torch::Tensor DeepseekV4MoEImpl::forward_mega_moe(
     // process/GPU.  Keep the resolved FFI handles for the lifetime of the
     // process instead of taking the global module-cache mutex and resolving
     // both symbols on every layer invocation.
-    static const tvm::ffi::Function stage1_512 =
-        kernel::musa::get_function(kMegaMoeStage1Uri, kMegaMoeStage1Uri);
-    static const tvm::ffi::Function stage2_512 =
-        kernel::musa::get_function(kMegaMoeStage2Uri, kMegaMoeStage2Uri);
-    static const tvm::ffi::Function stage1_320 = kernel::musa::get_function(
-        kMegaMoePrefillStage1Uri, kMegaMoePrefillStage1Uri);
-    static const tvm::ffi::Function stage2_320 = kernel::musa::get_function(
-        kMegaMoePrefillStage2Uri, kMegaMoePrefillStage2Uri);
-    static const tvm::ffi::Function stage1_32 = kernel::musa::get_function(
-        kMegaMoeDecodeStage1Uri, kMegaMoeDecodeStage1Uri);
-    static const tvm::ffi::Function stage2_32 = kernel::musa::get_function(
-        kMegaMoeDecodeStage2Uri, kMegaMoeDecodeStage2Uri);
-    static const tvm::ffi::Function stage1_1 = kernel::musa::get_function(
-        kMegaMoeSingleDecodeStage1Uri, kMegaMoeSingleDecodeStage1Uri);
-    static const tvm::ffi::Function stage2_1 = kernel::musa::get_function(
-        kMegaMoeSingleDecodeStage2Uri, kMegaMoeSingleDecodeStage2Uri);
-    const auto& stage1 =
-        use_single_decode_aot
-            ? stage1_1
-            : (use_decode_aot ? stage1_32
-                              : (use_prefill_aot ? stage1_320 : stage1_512));
-    const auto& stage2 =
-        use_single_decode_aot
-            ? stage2_1
-            : (use_decode_aot ? stage2_32
-                              : (use_prefill_aot ? stage2_320 : stage2_512));
+    const tvm::ffi::Function* stage1 = nullptr;
+    const tvm::ffi::Function* stage2 = nullptr;
+    if (use_single_decode_aot) {
+      static const tvm::ffi::Function stage1_1 = kernel::musa::get_function(
+          kMegaMoeSingleDecodeStage1Uri, kMegaMoeSingleDecodeStage1Uri);
+      static const tvm::ffi::Function stage2_1 = kernel::musa::get_function(
+          kMegaMoeSingleDecodeStage2Uri, kMegaMoeSingleDecodeStage2Uri);
+      stage1 = &stage1_1;
+      stage2 = &stage2_1;
+    } else if (use_decode_aot) {
+      static const tvm::ffi::Function stage1_32 = kernel::musa::get_function(
+          kMegaMoeDecodeStage1Uri, kMegaMoeDecodeStage1Uri);
+      static const tvm::ffi::Function stage2_32 = kernel::musa::get_function(
+          kMegaMoeDecodeStage2Uri, kMegaMoeDecodeStage2Uri);
+      stage1 = &stage1_32;
+      stage2 = &stage2_32;
+    } else if (use_prefill_aot) {
+      static const tvm::ffi::Function stage1_320 = kernel::musa::get_function(
+          kMegaMoePrefillStage1Uri, kMegaMoePrefillStage1Uri);
+      static const tvm::ffi::Function stage2_320 = kernel::musa::get_function(
+          kMegaMoePrefillStage2Uri, kMegaMoePrefillStage2Uri);
+      stage1 = &stage1_320;
+      stage2 = &stage2_320;
+    } else {
+      static const tvm::ffi::Function stage1_512 =
+          kernel::musa::get_function(kMegaMoeStage1Uri, kMegaMoeStage1Uri);
+      static const tvm::ffi::Function stage2_512 =
+          kernel::musa::get_function(kMegaMoeStage2Uri, kMegaMoeStage2Uri);
+      stage1 = &stage1_512;
+      stage2 = &stage2_512;
+    }
     // MegaMoE already fuses routed-expert dispatch, both GEMMs and combine.
     // When shared experts are present, launch the routed branch on the
     // process-local FFI stream and let Torch execute the independent shared
@@ -2291,28 +2606,28 @@ torch::Tensor DeepseekV4MoEImpl::forward_mega_moe(
       if (profile_actual) {
         prepare_mega_moe_profile_stage1(mega_moe_profile);
       }
-      stage1(kernel::musa::to_ffi_tensor(selected_buffer->l1_acts()),
-             kernel::musa::to_ffi_tensor(selected_buffer->l1_acts_scale()),
-             kernel::musa::to_ffi_tensor(selected_buffer->l2_acts()),
-             kernel::musa::to_ffi_tensor(selected_buffer->l2_acts_scale()),
-             kernel::musa::to_ffi_tensor(mega_w13_fp8_),
-             kernel::musa::to_ffi_tensor(mega_w13_fp8_scale_),
-             kernel::musa::to_ffi_tensor(selected_buffer->ptrs()),
-             selected_buffer->rank(),
-             launch_tokens,
-             static_cast<float>(swiglu_limit_));
+      (*stage1)(kernel::musa::to_ffi_tensor(selected_buffer->l1_acts()),
+                kernel::musa::to_ffi_tensor(selected_buffer->l1_acts_scale()),
+                kernel::musa::to_ffi_tensor(selected_buffer->l2_acts()),
+                kernel::musa::to_ffi_tensor(selected_buffer->l2_acts_scale()),
+                kernel::musa::to_ffi_tensor(mega_w13_fp8_),
+                kernel::musa::to_ffi_tensor(mega_w13_fp8_scale_),
+                kernel::musa::to_ffi_tensor(selected_buffer->ptrs()),
+                selected_buffer->rank(),
+                launch_tokens,
+                static_cast<float>(swiglu_limit_));
       if (profile_actual) {
         finish_mega_moe_profile_stage1(mega_moe_profile, input.device());
       }
       stage = "stage2";
-      stage2(kernel::musa::to_ffi_tensor(selected_buffer->l2_acts()),
-             kernel::musa::to_ffi_tensor(selected_buffer->l2_acts_scale()),
-             kernel::musa::to_ffi_tensor(w2_fp8_),
-             kernel::musa::to_ffi_tensor(w2_fp8_scale_),
-             kernel::musa::to_ffi_tensor(launch_output),
-             kernel::musa::to_ffi_tensor(selected_buffer->ptrs()),
-             selected_buffer->rank(),
-             launch_tokens);
+      (*stage2)(kernel::musa::to_ffi_tensor(selected_buffer->l2_acts()),
+                kernel::musa::to_ffi_tensor(selected_buffer->l2_acts_scale()),
+                kernel::musa::to_ffi_tensor(w2_fp8_),
+                kernel::musa::to_ffi_tensor(w2_fp8_scale_),
+                kernel::musa::to_ffi_tensor(launch_output),
+                kernel::musa::to_ffi_tensor(selected_buffer->ptrs()),
+                selected_buffer->rank(),
+                launch_tokens);
     };
 
     launch_mega_moe(num_tokens, output, /*profile_actual=*/true);
@@ -2940,9 +3255,11 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   torch::Tensor output;
   torch::Tensor prefetched_shared_output;
   TpPrefillSharedOverlapState* tp_prefill_shared_overlap_state = nullptr;
+  const bool use_shared_experts =
+      shared_experts_ && !dsv4_musa_disable_shared_expert_enabled();
   const bool overlap_tp_prefill_routed_shared =
       dsv4_musa_tp_prefill_routed_shared_overlap_enabled() &&
-      shared_experts_ && ep_pg_ == nullptr && tp_pg_ != nullptr &&
+      use_shared_experts && ep_pg_ == nullptr && tp_pg_ != nullptr &&
       tp_pg_->world_size() > 1 && input_2d.size(0) > 1 &&
       !input_params.meta.batch_forward_type.is_decode() &&
       !::xllm::runtime::musa::is_piecewise_capture_active();
@@ -3066,7 +3383,14 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
     used_mega_moe = output.defined();
 #endif
   }
-  if (fp4_experts_loaded() && dsv4_musa_grouped_fp4_gemm_enabled()) {
+  // The current grouped kernel consumes persistent Group-32 FP32 scales.
+  // DeepSeek-V4 W4A8 keeps compact Group-128 scales and expands them only in
+  // the selected-expert fallback below, so never dispatch the grouped kernel
+  // for that representation.
+  if (fp4_experts_loaded() && dsv4_musa_grouped_fp4_gemm_enabled() &&
+      packed_fp4_scale_group_size_ == 32 &&
+      w13_scale_.scalar_type() == torch::kFloat32 &&
+      !w13_packed_.device().is_cpu()) {
     const int64_t max_grouped_tokens = dsv4_musa_grouped_fp4_gemm_max_tokens();
     if (max_grouped_tokens <= 0 || input_2d.size(0) <= max_grouped_tokens) {
       if (dsv4_musa_trace_enabled()) {
@@ -3389,7 +3713,7 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
                                   && ep_pg_ != nullptr &&
                                   ep_pg_->world_size() > 1;
   const bool overlap_ep_allreduce =
-      needs_ep_allreduce && shared_experts_ &&
+      needs_ep_allreduce && use_shared_experts &&
       dsv4_musa_moe_overlap_allreduce_shared_enabled();
   c10::intrusive_ptr<c10d::Work> ep_allreduce_work;
   if (needs_ep_allreduce) {
@@ -3413,7 +3737,7 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
         moe_prefill_profile, 2, profile_device_id);
   }
 
-  if (shared_experts_) {
+  if (use_shared_experts) {
     if (dsv4_musa_trace_enabled()) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_shared_begin";
     }
@@ -3429,6 +3753,7 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
                    /*flags=*/0),
                musaSuccess);
     }
+    trace_dsv4_musa_moe_value(layer_id_, "shared_raw", shared_output);
     // The shared branch above is independent of the routed output.  Establish
     // the pooled-FFI -> current-stream dependency only when both are ready to
     // be combined.
@@ -3442,11 +3767,13 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
         LOG(INFO) << "[DSV4_MUSA_TRACE] moe_ep_allreduce_end overlap_shared=1";
       }
     }
+    trace_dsv4_musa_moe_value(layer_id_, "routed", output);
     if (shared_expert_gate_ && shared_expert_gate_is_loaded_) {
       auto shared_2d = shared_output.reshape_as(output);
       const auto gate_weight = shared_expert_gate_->weight;
       const bool can_fuse_shared_gate =
           dsv4_musa_fused_shared_expert_gate_enabled() &&
+          !dsv4_musa_moe_value_trace_enabled(layer_id_) &&
           input_2d.is_contiguous() && shared_2d.is_contiguous() &&
           output.is_contiguous() && gate_weight.is_contiguous() &&
           is_16byte_aligned(input_2d) && is_16byte_aligned(shared_2d) &&
@@ -3475,16 +3802,23 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       } else {
         auto gate = torch::sigmoid(shared_expert_gate_->forward(input));
         shared_output = shared_output * gate;
+        trace_dsv4_musa_moe_value(layer_id_, "shared_gated", shared_output);
       }
     }
     if (shared_output.defined()) {
       output.add_(shared_output.reshape_as(output));
     }
+    trace_dsv4_musa_moe_value(layer_id_, "combined", output);
     if (dsv4_musa_trace_enabled()) {
       LOG(INFO) << "[DSV4_MUSA_TRACE] moe_shared_end";
     }
   } else {
+    if (dsv4_musa_disable_shared_expert_enabled()) {
+      LOG_FIRST_N(WARNING, 1)
+          << "[DSV4_MUSA_SHARED_EXPERT] disabled by diagnostic environment";
+    }
     finish_mega_moe_async(input_2d.device());
+    trace_dsv4_musa_moe_value(layer_id_, "routed", output);
   }
 
   if (output_buffer.defined()) {

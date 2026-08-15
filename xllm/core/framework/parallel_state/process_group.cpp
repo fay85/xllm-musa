@@ -230,8 +230,18 @@ std::unique_ptr<ProcessGroup> create_process_group(
     const std::string& host,
     const std::string& group_name,
     const torch::Device& device) {
+  // Singleton groups are process-local. Using the global master address on a
+  // remote node would try to create that rank's local TCP store on rank 0.
+  const std::string store_host = rank_size == 1 ? "127.0.0.1" : host;
   return std::make_unique<ProcessGroupImpl>(
-      rank, world_size, rank_size, port, trans, host, group_name, device);
+      rank,
+      world_size,
+      rank_size,
+      port,
+      trans,
+      store_host,
+      group_name,
+      device);
 }
 
 #if defined(USE_NPU) || defined(USE_MLU)

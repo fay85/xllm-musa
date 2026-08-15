@@ -389,6 +389,19 @@ bool load_quant_cfg(const JsonReader& reader, QuantArgs& quant_args) {
   if (auto v = reader.value<std::string>("quantization_config.quant_method")) {
     quant_args.quant_method() = v.value();
   }
+  // DeepSeek-V4 W4A8-FP8 checkpoints use a mixed format: routed experts are
+  // packed FP4, while dense projections are block-wise FP8.  The model config
+  // names this format "w4afp8", but the common linear layers dispatch their
+  // FP8 storage/loading path by the canonical "fp8" quant method.  Normalize
+  // the name on MUSA so dense weights retain their FP8 scale tensors instead
+  // of being copied into BF16 without dequantization.  The MUSA DeepSeek-V4
+  // MoE loader still detects the packed expert tensors independently.
+  if (Device::type_str() == "musa" &&
+      boost::iequals(quant_args.quant_method(), "w4afp8")) {
+    quant_args.quant_method() = kQuantMethodFp8;
+    LOG(INFO) << "Normalized quant_method=w4afp8 to fp8 for MUSA dense "
+                 "projection loading.";
+  }
   // Only CUDA and DCU currently adapts this compressed-tensors JSON layout.
   // For other backends, skip this special parsing path and continue with the
   // generic quantization config parsing path.

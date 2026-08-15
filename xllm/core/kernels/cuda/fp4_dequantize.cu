@@ -26,7 +26,7 @@ namespace {
 
 constexpr int32_t kFp4DequantBlockSize = 256;
 
-__device__ __forceinline__ float fp4_value(uint8_t code) {
+__device__ __forceinline__ float nvfp4_value(uint8_t code) {
   const uint8_t mag = code & 0x7;
   float value = 0.0f;
   if (mag <= 4) {
@@ -41,12 +41,23 @@ __device__ __forceinline__ float fp4_value(uint8_t code) {
   return (code & 0x8) ? -value : value;
 }
 
+__device__ __forceinline__ float packed_4bit_value(uint8_t code,
+                                                    bool signed_int4) {
+  if (signed_int4) {
+    const int32_t value = code < 8 ? static_cast<int32_t>(code)
+                                   : static_cast<int32_t>(code) - 16;
+    return static_cast<float>(value);
+  }
+  return nvfp4_value(code);
+}
+
 template <typename scalar_t>
 __global__ void fp4_dequantize_kernel(const int8_t* __restrict__ packed,
                                       const float* __restrict__ scale,
                                       scalar_t* __restrict__ output,
                                       int64_t rows,
-                                      int64_t packed_cols) {
+                                      int64_t packed_cols,
+                                      bool signed_int4) {
   const int64_t packed_numel = rows * packed_cols;
   for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < packed_numel;
        idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
@@ -56,8 +67,8 @@ __global__ void fp4_dequantize_kernel(const int8_t* __restrict__ packed,
         static_cast<uint8_t>(packed[row * packed_cols + packed_col]);
     const int64_t logical_col = packed_col * 2;
     const float s = scale[row * (packed_cols / 16) + packed_col / 16];
-    const float low = fp4_value(byte & 0x0f) * s;
-    const float high = fp4_value(byte >> 4) * s;
+    const float low = packed_4bit_value(byte & 0x0f, signed_int4) * s;
+    const float high = packed_4bit_value(byte >> 4, signed_int4) * s;
     scalar_t* out = output + row * packed_cols * 2 + logical_col;
     out[0] = static_cast<scalar_t>(low);
     out[1] = static_cast<scalar_t>(high);
@@ -68,6 +79,7 @@ __global__ void fp4_dequantize_kernel(const int8_t* __restrict__ packed,
 
 torch::Tensor fp4_dequantize(const torch::Tensor& packed,
                              const torch::Tensor& scale,
+                             bool signed_int4,
                              torch::ScalarType output_dtype,
                              const std::optional<torch::Tensor>& output) {
   CHECK(packed.defined()) << "fp4_dequantize expects packed tensor.";
@@ -119,7 +131,8 @@ torch::Tensor fp4_dequantize(const torch::Tensor& packed,
             scale_contig.data_ptr<float>(),
             out.data_ptr<scalar_t>(),
             packed_contig.size(0),
-            packed_contig.size(1));
+            packed_contig.size(1),
+            signed_int4);
   });
 
   return out;

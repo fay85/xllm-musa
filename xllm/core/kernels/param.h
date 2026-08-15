@@ -484,6 +484,8 @@ struct Fp4DequantizeParams {
   torch::Tensor packed;
   // Per-32-logical-column scale tensor. Shape: [out, in / 32], dtype fp32.
   torch::Tensor scale;
+  // Decode each nibble as signed two's-complement INT4 instead of NVFP4 E2M1.
+  bool signed_int4 = false;
   // Output dtype, typically fp16/bf16/fp32.
   torch::ScalarType output_dtype = torch::kBFloat16;
   // Optional preallocated output. Shape: [out, in].

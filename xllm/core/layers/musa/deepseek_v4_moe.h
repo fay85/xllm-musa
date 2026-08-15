@@ -132,6 +132,9 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   bool shared_expert_gate_is_loaded_ = false;
 
   bool packed_fp4_experts_detected_ = false;
+  // Group size of the persistent packed-FP4 expert scales.  Historical xLLM
+  // checkpoints use Group-32; DeepSeek-V4 W4A8 uses Group-128.
+  int64_t packed_fp4_scale_group_size_ = 0;
   bool fp8_experts_detected_ = false;
   torch::Tensor w13_packed_;
   torch::Tensor w13_scale_;

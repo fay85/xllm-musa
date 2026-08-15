@@ -45,6 +45,7 @@ void act_and_mul(torch::Tensor out,
 torch::Tensor fp4_dequantize(
     const torch::Tensor& packed,
     const torch::Tensor& scale,
+    bool signed_int4,
     torch::ScalarType output_dtype,
     const std::optional<torch::Tensor>& output = std::nullopt);
 
