@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "process_group.h"
 
+#include <cstdlib>
+#include <sstream>
+
 #if defined(USE_NPU)
 #include "npu_process_group.h"
 #elif defined(USE_MLU)
@@ -28,6 +31,55 @@ limitations under the License.
 #endif
 
 namespace {
+std::string resolve_group_host(int32_t global_rank,
+                               int32_t world_size,
+                               int32_t rank_size,
+                               bool trans,
+                               const std::string& default_host) {
+  if (rank_size <= 1) {
+    return "127.0.0.1";
+  }
+  // The world group is created from the master store.  Its non-zero ranks
+  // must all connect to the same host; only child groups use per-node stores.
+  if (rank_size == world_size) {
+    return default_host;
+  }
+  const char* node_addrs_env = std::getenv("XLLM_DISTRIBUTED_NODE_ADDRS");
+  if (node_addrs_env == nullptr || *node_addrs_env == '\0') {
+    return default_host;
+  }
+
+  std::vector<std::string> node_addrs;
+  std::stringstream stream(node_addrs_env);
+  std::string node_addr;
+  while (std::getline(stream, node_addr, ',')) {
+    if (!node_addr.empty()) {
+      node_addrs.push_back(node_addr);
+    }
+  }
+  if (node_addrs.empty() ||
+      world_size % static_cast<int32_t>(node_addrs.size()) != 0) {
+    return default_host;
+  }
+
+  const int32_t ranks_per_node =
+      world_size / static_cast<int32_t>(node_addrs.size());
+  int32_t server_rank = global_rank;
+  if (world_size != rank_size) {
+    if (trans) {
+      const int32_t trans_group_size = world_size / rank_size;
+      server_rank = global_rank % trans_group_size;
+    } else {
+      server_rank = (global_rank / rank_size) * rank_size;
+    }
+  }
+  const int32_t node_index = server_rank / ranks_per_node;
+  if (node_index < 0 || node_index >= static_cast<int32_t>(node_addrs.size())) {
+    return default_host;
+  }
+  return node_addrs[node_index];
+}
+
 std::pair<int, std::vector<uint64_t>> get_trans_group_rank(int world_size,
                                                            int global_rank,
                                                            int split_size) {
@@ -230,9 +282,8 @@ std::unique_ptr<ProcessGroup> create_process_group(
     const std::string& host,
     const std::string& group_name,
     const torch::Device& device) {
-  // Singleton groups are process-local. Using the global master address on a
-  // remote node would try to create that rank's local TCP store on rank 0.
-  const std::string store_host = rank_size == 1 ? "127.0.0.1" : host;
+  const std::string store_host = resolve_group_host(
+      rank, world_size, rank_size, trans, host);
   return std::make_unique<ProcessGroupImpl>(
       rank,
       world_size,

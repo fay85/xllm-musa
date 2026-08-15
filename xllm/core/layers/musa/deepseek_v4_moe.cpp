@@ -42,6 +42,7 @@ limitations under the License.
 #if defined(XLLM_MUSA_DEEP_EP)
 #include "layers/musa/deepseek_v4_deep_ep.h"
 #endif
+#include "layers/common/dp_utils.h"
 #include "kernels/musa/musa_ops_api.h"
 #include "kernels/musa/piecewise_capture_hooks.h"
 #include "kernels/ops_api.h"
@@ -985,6 +986,25 @@ bool dsv4_musa_fp8_moe_reference_enabled() {
   return enabled;
 }
 
+bool dsv4_musa_fp8_moe_selected_expert_mate_enabled() {
+  static const bool enabled = []() {
+    const char* env =
+        std::getenv("XLLM_DSV4_MUSA_FP8_MOE_SELECTED_EXPERT_MATE");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
+bool dsv4_musa_dp_moe_gather_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV4_MUSA_DP_MOE_GATHER");
+    return env != nullptr && std::string(env) != "0" &&
+           std::string(env) != "false" && std::string(env) != "FALSE";
+  }();
+  return enabled;
+}
+
 bool mega_moe_memory_budget_available(const torch::Device& device) {
   static std::mutex admission_mutex;
   static std::unordered_map<int32_t, bool> admitted_by_device;
@@ -1690,6 +1710,7 @@ DeepseekV4MoEImpl::DeepseekV4MoEImpl(const ModelArgs& model_args,
           std::max<int64_t>(2, model_args.num_speculative_tokens() + 1)),
       swiglu_limit_(static_cast<double>(model_args.swiglu_limit())),
       hidden_act_(model_args.hidden_act()),
+      parallel_args_(parallel_args),
       options_(options),
       tp_pg_(parallel_args.moe_tp_group_ != nullptr
                  ? parallel_args.moe_tp_group_
@@ -2285,6 +2306,10 @@ torch::Tensor DeepseekV4MoEImpl::apply_expert(const torch::Tensor& input,
       w13_params.weight_scale = w13_scale;
       w13_params.output_dtype = input.scalar_type();
       gate_up = kernel::fp8_blockwise_linear(w13_params);
+      if (dsv4_musa_fp8_moe_selected_expert_mate_enabled()) {
+        CHECK(gate_up.defined())
+            << "Selected-expert Mate FP8 W13 kernel is unavailable.";
+      }
       if (gate_up.defined()) {
         auto activated = swiglu(gate_up, swiglu_limit_, input.scalar_type());
         kernel::Fp8BlockwiseLinearParams w2_params;
@@ -2293,7 +2318,16 @@ torch::Tensor DeepseekV4MoEImpl::apply_expert(const torch::Tensor& input,
         w2_params.weight_scale = w2_scale;
         w2_params.output_dtype = input.scalar_type();
         auto output = kernel::fp8_blockwise_linear(w2_params);
+        if (dsv4_musa_fp8_moe_selected_expert_mate_enabled()) {
+          CHECK(output.defined())
+              << "Selected-expert Mate FP8 W2 kernel is unavailable.";
+        }
         if (output.defined()) {
+          if (dsv4_musa_fp8_moe_selected_expert_mate_enabled()) {
+            LOG_FIRST_N(INFO, 1)
+                << "[DSV4_MUSA_FP8_MOE_SELECTED_EXPERT] Mate blockwise "
+                   "kernel active";
+          }
           if (dsv4_musa_trace_enabled()) {
             LOG(INFO) << "[DSV4_MUSA_TRACE] moe_mate_fp8_expert_end "
                       << "local_expert=" << local_expert_id;
@@ -3219,9 +3253,66 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       << "DeepseekV4MoE expert weights must be loaded before forward.";
 
   auto input = hidden_states;
+  auto routed_weights = topk_weights;
+  auto routed_ids = topk_ids;
+  const bool dp_moe_gather_requested =
+      dsv4_musa_dp_moe_gather_enabled() &&
+      dsv4_musa_fp8_moe_selected_expert_mate_enabled();
+  if (dp_moe_gather_requested) {
+    CHECK(dsv4_musa_mate_fp8_moe_enabled())
+        << "DeepSeek-V4 DP MoE gather requires the selected-expert Mate "
+           "path.";
+    CHECK(parallel_args_.has_value())
+        << "DeepSeek-V4 DP MoE gather requires parallel arguments.";
+  }
+  const bool dp_moe_topology =
+      parallel_args_.has_value() && parallel_args_->dp_size() > 1 &&
+      parallel_args_->ep_size() > 1;
+  if (dp_moe_gather_requested && dp_moe_topology) {
+    CHECK(need_dp_moe_gather(*parallel_args_, /*enable_moe_all2all=*/false))
+        << "DeepSeek-V4 DP MoE gather does not support MoE all-to-all.";
+  }
+  const bool has_dp_moe_group =
+      dp_moe_topology &&
+      parallel_args_->dp_local_process_group_ != nullptr &&
+      parallel_args_->dp_local_process_group_->world_size() ==
+          parallel_args_->dp_size();
+  const bool has_dp_moe_metadata =
+      has_dp_moe_group &&
+      input_params.parallel.dp_global_token_nums.size() ==
+          static_cast<size_t>(
+              parallel_args_->dp_local_process_group_->world_size());
+  const bool dp_moe_gather =
+      dp_moe_gather_requested && fp8_experts_loaded() && has_dp_moe_group &&
+      has_dp_moe_metadata &&
+      need_dp_moe_gather(*parallel_args_, /*enable_moe_all2all=*/false);
+  if (dp_moe_gather_requested && has_dp_moe_group &&
+      need_dp_moe_gather(*parallel_args_, /*enable_moe_all2all=*/false)) {
+    CHECK(fp8_experts_loaded())
+        << "DeepSeek-V4 DP MoE gather requires FP8 expert weights on every "
+           "rank.";
+    CHECK(has_dp_moe_metadata)
+        << "DeepSeek-V4 DP MoE gather requires one token-count entry per DP "
+           "rank.";
+  }
+  if (dp_moe_gather) {
+    CHECK(!input_params.enable_graph)
+        << "DeepSeek-V4 DP MoE gather is eager-only.";
+    CHECK(!::xllm::runtime::musa::is_piecewise_capture_active())
+        << "DeepSeek-V4 DP MoE gather is not graph-capture safe.";
+    CHECK(!output_buffer.defined())
+        << "DeepSeek-V4 DP MoE gather does not support a fixed output buffer.";
+    input = gather_dp_tokens(input, input_params, *parallel_args_);
+    routed_weights = gather_dp_tokens(
+        routed_weights, input_params, *parallel_args_);
+    routed_ids = gather_dp_tokens(routed_ids, input_params, *parallel_args_);
+    LOG_FIRST_N(INFO, 1)
+        << "[DSV4_MUSA_DP_MOE_GATHER] gathered routed input and metadata "
+           "before EP collective";
+  }
   auto input_2d = input.reshape({-1, input.size(-1)});
-  auto weights_2d = topk_weights.reshape({-1, topk_});
-  auto ids_2d = topk_ids.reshape({-1, topk_});
+  auto weights_2d = routed_weights.reshape({-1, topk_});
+  auto ids_2d = routed_ids.reshape({-1, topk_});
   auto* moe_prefill_profile =
       begin_moe_prefill_profile(this, input_2d, layer_id_);
   const int32_t profile_device_id = input_2d.device().index();
@@ -3294,8 +3385,20 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   bool used_grouped_fp4 = false;
   bool used_grouped_fp8 = false;
   bool used_fp8_reference = false;
+  const bool use_fp8_selected_expert_mate =
+      fp8_experts_loaded() && dsv4_musa_mate_fp8_moe_enabled() &&
+      dsv4_musa_fp8_moe_selected_expert_mate_enabled();
   const bool fp8_optimized_requested =
-      fp8_experts_loaded() && dsv4_musa_mate_fp8_moe_enabled();
+      fp8_experts_loaded() && dsv4_musa_mate_fp8_moe_enabled() &&
+      !use_fp8_selected_expert_mate;
+  if (use_fp8_selected_expert_mate) {
+    CHECK(!dsv4_musa_fp8_moe_reference_enabled())
+        << "Selected-expert Mate cannot be combined with the FP8 MoE "
+           "reference path.";
+    LOG_FIRST_N(INFO, 1)
+        << "[DSV4_MUSA_FP8_MOE_SELECTED_EXPERT] Mate blockwise fallback "
+           "requested";
+  }
   if (fp8_optimized_requested) {
 #if defined(XLLM_MUSA_DEEP_EP)
     if (!input_params.enable_graph && input_2d.size(0) > 1 &&
@@ -3918,6 +4021,9 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
     LOG(INFO) << "[DSV4_MUSA_TRACE] moe_forward_end";
   }
   auto reshaped = output.reshape(input.sizes());
+  if (dp_moe_gather) {
+    reshaped = get_dp_local_slice(reshaped, input_params, *parallel_args_);
+  }
   if (used_fp8_reference) {
     reshaped = reshaped.to(hidden_states.scalar_type());
   }

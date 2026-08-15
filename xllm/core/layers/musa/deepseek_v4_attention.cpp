@@ -2033,6 +2033,9 @@ DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
   }
 
   const int64_t hidden_size = args.hidden_size();
+  // DeepSeek-V4 Pro keeps wo_a dense BF16 while its other projections use
+  // block-wise FP8.  W4A8 checkpoints still provide an FP8 wo_a, so retain
+  // the quantized path by default and opt into the dense path explicitly.
   q_a_proj_ = register_module("q_a_proj",
                               ReplicatedLinear(hidden_size,
                                                q_lora_rank_,
@@ -2057,13 +2060,22 @@ DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
                                               options));
   kv_layernorm_ =
       register_module("kv_layernorm", RMSNorm(head_dim_, eps_, options));
+  const char* dense_wo_a_env =
+      std::getenv("XLLM_DSV4_MUSA_WO_A_DENSE");
+  const bool use_dense_wo_a =
+      dense_wo_a_env != nullptr && std::string(dense_wo_a_env) != "0" &&
+      std::string(dense_wo_a_env) != "false" &&
+      std::string(dense_wo_a_env) != "off";
+  const QuantArgs dense_wo_a_quant_args;
+  const QuantArgs& o_a_quant_args =
+      use_dense_wo_a ? dense_wo_a_quant_args : quant_args;
   o_a_proj_ =
       register_module("o_a_proj",
                       ColumnParallelLinear(num_heads_ * head_dim_ / o_groups_,
                                            o_groups_ * o_lora_rank_,
                                            false,
                                            true,
-                                           quant_args,
+                                           o_a_quant_args,
                                            parallel_args.tp_group_,
                                            options));
   o_b_proj_ = register_module("o_b_proj",

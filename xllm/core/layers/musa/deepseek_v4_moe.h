@@ -123,6 +123,7 @@ class DeepseekV4MoEImpl : public torch::nn::Module {
   int64_t decode_workspace_tokens_ = 1;
   double swiglu_limit_ = 0.0;
   std::string hidden_act_ = "silu";
+  std::optional<ParallelArgs> parallel_args_;
   torch::TensorOptions options_;
   ProcessGroup* tp_pg_ = nullptr;
   ProcessGroup* ep_pg_ = nullptr;
