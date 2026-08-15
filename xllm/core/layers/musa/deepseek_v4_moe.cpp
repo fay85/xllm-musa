@@ -3268,32 +3268,24 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   const bool dp_moe_topology =
       parallel_args_.has_value() && parallel_args_->dp_size() > 1 &&
       parallel_args_->ep_size() > 1;
+  bool dp_moe_gather = false;
   if (dp_moe_gather_requested && dp_moe_topology) {
     CHECK(need_dp_moe_gather(*parallel_args_, /*enable_moe_all2all=*/false))
         << "DeepSeek-V4 DP MoE gather does not support MoE all-to-all.";
-  }
-  const bool has_dp_moe_group =
-      dp_moe_topology &&
-      parallel_args_->dp_local_process_group_ != nullptr &&
-      parallel_args_->dp_local_process_group_->world_size() ==
-          parallel_args_->dp_size();
-  const bool has_dp_moe_metadata =
-      has_dp_moe_group &&
-      input_params.parallel.dp_global_token_nums.size() ==
-          static_cast<size_t>(
-              parallel_args_->dp_local_process_group_->world_size());
-  const bool dp_moe_gather =
-      dp_moe_gather_requested && fp8_experts_loaded() && has_dp_moe_group &&
-      has_dp_moe_metadata &&
-      need_dp_moe_gather(*parallel_args_, /*enable_moe_all2all=*/false);
-  if (dp_moe_gather_requested && has_dp_moe_group &&
-      need_dp_moe_gather(*parallel_args_, /*enable_moe_all2all=*/false)) {
+    CHECK(parallel_args_->dp_local_process_group_ != nullptr)
+        << "DeepSeek-V4 DP MoE gather requires a DP process group.";
+    CHECK_EQ(parallel_args_->dp_local_process_group_->world_size(),
+             parallel_args_->dp_size())
+        << "DeepSeek-V4 DP process group size does not match DP size.";
     CHECK(fp8_experts_loaded())
         << "DeepSeek-V4 DP MoE gather requires FP8 expert weights on every "
            "rank.";
-    CHECK(has_dp_moe_metadata)
+    CHECK_EQ(input_params.parallel.dp_global_token_nums.size(),
+             static_cast<size_t>(
+                 parallel_args_->dp_local_process_group_->world_size()))
         << "DeepSeek-V4 DP MoE gather requires one token-count entry per DP "
            "rank.";
+    dp_moe_gather = true;
   }
   if (dp_moe_gather) {
     CHECK(!input_params.enable_graph)
