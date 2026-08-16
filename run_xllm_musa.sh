@@ -894,12 +894,18 @@ run_xllm() {
     "--block_size=${BLOCK_SIZE}"
     "--max_memory_utilization=${MAX_MEMORY_UTILIZATION}"
     "--enable_prefix_cache=${ENABLE_PREFIX_CACHE}"
-    "--dsv4_prefix_cache_rate=${DSV4_PREFIX_CACHE_RATE}"
     "--enable_in_batch_prefix_cache=${ENABLE_IN_BATCH_PREFIX_CACHE}"
     "--enable_chunked_prefill=${ENABLE_CHUNKED_PREFILL:-false}"
     "--enable_prefill_sp=${ENABLE_PREFILL_SP:-false}"
     "--enable_schedule_overlap=${ENABLE_SCHEDULE_OVERLAP:-true}"
   )
+
+  # Older prelinked xLLM binaries do not expose the optional DSV4 prefix
+  # snapshot flag. Keep the launcher usable with those binaries while still
+  # passing the flag to builds that implement it.
+  if binary_supports_flag "$xllm_bin" "--dsv4_prefix_cache_rate"; then
+    cmd+=("--dsv4_prefix_cache_rate=${DSV4_PREFIX_CACHE_RATE}")
+  fi
 
   if [[ -n "$MAX_SEQS_PER_BATCH" ]]; then
     cmd+=("--max-seqs-per-batch=${MAX_SEQS_PER_BATCH}")
