@@ -19,6 +19,14 @@ This document records the four-node validation of
 was performed on 2026-08-16 (Asia/Shanghai) and did not reset any MUSA
 device.
 
+The validated source changes are already committed on the current topic
+branch. `b8012f94` adds mixed-BF16 `wo_a` loading, per-node process-group host
+resolution, and the opt-in DP MoE gather path; `d2f79afa` makes invalid DP
+MoE-gather topology fail fast. The unrelated dirty files in the worktree are
+not part of this validation. The runtime artifact is identified by the
+SHA256 recorded below; a later rebuild must reproduce that hash or record a
+new artifact and validation result.
+
 ## Validated topology
 
 | Host | Node rank (global worker ranks) | MUSA devices | Service |
@@ -135,6 +143,30 @@ Request-time logs on all four nodes included both of these markers:
 The same request wave had no `FP8_MOE_REFERENCE`, OOM, FATAL, segmentation
 fault, or MUSA launch-timeout entries. The HC-pre shape message that falls
 back to the xLLM HC kernel is a nonfatal warning for this configuration.
+
+## Attempt history
+
+The append-only experiment log records the following bring-up sequence:
+
+* The first `max_memory_utilization=0.80` run loaded the weights but left zero
+  KV-cache capacity. The successful baseline uses `0.90`.
+* A DP4/EP32 single-request run reached the first MoE collective with
+  different token counts on the DP replicas (`14` versus `1`) and eventually
+  hit a MUSA watchdog timeout. This is why the accepted topology uses DP2 and
+  the explicit DP MoE gather.
+* The first DP2/gather/selected-Mate launch preloaded the external backend-init
+  shim and segfaulted during Torch dispatcher registration, before model
+  loading. The accepted launch disables that shim and leaves only the binary's
+  built-in MUSA initialization enabled.
+* The final attempt loaded all 32 workers, emitted the gather and selected-Mate
+  kernel-active markers on all nodes, and passed the thinking-aware arithmetic
+  smoke test documented below.
+
+The corresponding append-only record is:
+
+```text
+/data/nfs_shared/jiaming.wang/dsv4_pro_fp8_4node_xllm_9092969496/experiment.log
+```
 
 ## Math smoke test
 
