@@ -14,6 +14,7 @@
 
 """Public interfaces for Python model weight loading."""
 
+from .parallel_load_context import ParallelLoadContext
 from .scoped_weight_loader import (
     ScopedWeightLoader,
     StateDictLike,
@@ -21,6 +22,7 @@ from .scoped_weight_loader import (
 )
 
 __all__ = [
+    "ParallelLoadContext",
     "ScopedWeightLoader",
     "StateDictLike",
     "copy_parameter",
