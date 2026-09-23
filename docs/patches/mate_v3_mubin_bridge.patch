@@ -1,0 +1,34 @@
+--- a/xllm/core/kernels/musa/musa_moe_gemm.cpp
++++ b/xllm/core/kernels/musa/musa_moe_gemm.cpp
+@@ -292,6 +292,32 @@
+   TvmffiStreamGuard stream_guard(input.device());
+   torch::Tensor output = torch::empty({input.size(0), weights.size(1)},
+                                       input.options().dtype(output_dtype));
++  static const bool kMateV3MubinEnabled =
++      util::get_int_env("XLLM_DSV4_MATE_V3_MUBIN", 0) != 0;
++  if (kMateV3MubinEnabled) {
++    CHECK_EQ(alignment, 128);
++    CHECK_EQ(output_dtype, torch::kBFloat16);
++    const bool cache_hint = input.size(0) <= weights.size(0) * 192;
++    const std::string module_name = cache_hint
++                                        ? "mate_v3_mubin_ragged128_hint1"
++                                        : "mate_v3_mubin_ragged128_hint0";
++    const std::string module_path = path_to_uri_so_lib(module_name);
++    const std::string kernel_path =
++        module_path.substr(0, module_path.find_last_of('/')) + "/kernel.mubin";
++    get_function(module_name, "run")(
++        kernel_path,
++        to_ffi_tensor_view(input),
++        to_ffi_tensor_view(weights),
++        to_ffi_tensor_view(output),
++        to_ffi_tensor_view(input_scale),
++        to_ffi_tensor_view(weight_scale),
++        to_ffi_optional_tensor(std::nullopt),
++        to_ffi_tensor_view(row_expert_ids),
++        to_ffi_optional_tensor(std::nullopt),
++        to_ffi_optional_tensor(std::nullopt),
++        ffi::Optional<int64_t>());
++    return output;
++  }
+   static const int64_t kMateV3TileM =
+       util::get_int_env("XLLM_DSV4_MATE_V3_MOE_TILE_M", 0);
