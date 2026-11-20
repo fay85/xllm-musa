@@ -893,6 +893,40 @@ bool DisaggPDScheduler::decode_recv_first_generation(
     }
 
     int32_t dst_dp_rank = sequence->dp_rank();
+    if (util::get_bool_env("XLLM_DSV4_PD_PARALLEL_PULL", false)) {
+      // Keep FirstGeneration synchronous so the prefill side does not release
+      // its source blocks before all decode TP workers finish the pull.  The
+      // engine-level async API still overlaps the per-rank pull RPCs.
+      bool pulled = false;
+      try {
+        pulled = engine_->pull_kv_blocks_async(src_dp_size,
+                                               src_dp_rank,
+                                               src_cluster_ids,
+                                               src_addrs,
+                                               src_block_ids,
+                                               dst_dp_rank,
+                                               dst_block_ids,
+                                               src_linear_state_ids,
+                                               dst_linear_state_ids)
+                      .get();
+      } catch (const std::exception& exception) {
+        LOG(ERROR) << "Parallel KV pull threw for request_id=" << req_id
+                   << ": " << exception.what();
+      }
+      if (!pulled) {
+        LOG(ERROR) << "Failed to pull KV blocks in parallel, request_id: "
+                   << req_id;
+        kv_cache_manager_->deallocate(request.get());
+        return false;
+      }
+      if (!request_queue_.write(request)) {
+        LOG(ERROR) << "Failed to enqueue decode request, request_id: " << req_id;
+        kv_cache_manager_->deallocate(request.get());
+        return false;
+      }
+      return true;
+    }
+
     const bool pulled = engine_->pull_kv_blocks(src_dp_size,
                                                 src_dp_rank,
                                                 src_cluster_ids,

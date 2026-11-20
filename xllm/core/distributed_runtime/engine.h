@@ -78,6 +78,22 @@ class Engine {
     return false;
   };
 
+  // Asynchronous P/D KV pull.  The default implementation keeps engines that
+  // do not support distributed KV transfer explicit and lets callers select
+  // the existing synchronous path.
+  virtual folly::SemiFuture<bool> pull_kv_blocks_async(
+      const int32_t /*src_dp_size*/,
+      const int32_t /*src_dp_rank*/,
+      const std::vector<uint64_t>& /*src_cluster_ids*/,
+      const std::vector<std::string>& /*src_addrs*/,
+      const std::vector<uint64_t>& /*src_blocks*/,
+      const int32_t /*dst_dp_rank*/,
+      const std::vector<uint64_t>& /*dst_blocks*/,
+      const std::vector<uint64_t>& /*src_linear_state_ids*/ = {},
+      const std::vector<uint64_t>& /*dst_linear_state_ids*/ = {}) {
+    return folly::makeSemiFuture(false);
+  };
+
   virtual std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
       const uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& block_transfer_info) {

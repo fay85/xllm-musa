@@ -634,6 +634,50 @@ bool LLMEngine::pull_kv_blocks(
   return true;
 }
 
+folly::SemiFuture<bool> LLMEngine::pull_kv_blocks_async(
+    const int32_t src_dp_size,
+    const int32_t src_dp_rank,
+    const std::vector<uint64_t>& src_cluster_ids,
+    const std::vector<std::string>& src_addrs,
+    const std::vector<uint64_t>& src_blocks,
+    const int32_t dst_dp_rank,
+    const std::vector<uint64_t>& dst_blocks,
+    const std::vector<uint64_t>& src_linear_state_ids,
+    const std::vector<uint64_t>& dst_linear_state_ids) {
+  const int32_t src_world_size =
+      static_cast<int32_t>(src_cluster_ids.size());
+  const int32_t src_tp_size = src_world_size / src_dp_size;
+  const int32_t dst_world_size = options_.nnodes();
+  const int32_t dst_tp_size = dst_world_size / dp_size_;
+
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(static_cast<size_t>(dst_tp_size));
+  for (int32_t tp_rank = 0; tp_rank < dst_tp_size; ++tp_rank) {
+    const int32_t dst_worker_rank = dst_dp_rank * dst_tp_size + tp_rank;
+    const int32_t src_dp_worker_rank = dst_worker_rank % src_tp_size;
+    const int32_t src_worker_rank = src_dp_rank * src_tp_size +
+                                    src_dp_worker_rank;
+    futures.emplace_back(worker_clients_[dst_worker_rank]
+                             ->pull_kv_blocks_async(
+                                 src_cluster_ids[src_worker_rank],
+                                 src_addrs[src_worker_rank],
+                                 src_blocks,
+                                 dst_blocks,
+                                 src_linear_state_ids,
+                                 dst_linear_state_ids));
+  }
+
+  return folly::collectAll(std::move(futures)).thenValue(
+      [](std::vector<folly::Try<bool>> results) {
+        for (const auto& result : results) {
+          if (result.hasException() || !result.value()) {
+            return false;
+          }
+        }
+        return true;
+      });
+}
+
 std::vector<folly::SemiFuture<uint32_t>> LLMEngine::transfer_kv_blocks(
     const uint32_t dp_rank,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
