@@ -48,10 +48,21 @@ void broadcast_rows(torch::Tensor& rows,
 
 void synchronize_peer_groups(const Context& context) {
   CHECK(context.global_group != nullptr);
-  CHECK_EQ(musaDeviceSynchronize(), musaSuccess);
-  // Diagnostic candidate: CP collectives run on the compute stream.
-  // Keep local producer completion and preallocated receive buffers; test
-  // whether the world host rendezvous remains necessary for this route.
+  const char* setting = std::getenv("XLLM_DSV4_PCP_EVENT_GATHER");
+  const bool event_gather_enabled =
+      setting != nullptr && std::string(setting) == "1";
+  if (!event_gather_enabled) {
+    CHECK_EQ(musaDeviceSynchronize(), musaSuccess);
+    return;
+  }
+
+  // The CP collectives are enqueued on the caller's compute stream by
+  // broadcast_on_compute_stream().  In this mode the collective work handle
+  // is still waited on by that wrapper, so the extra device-wide fence here
+  // is not needed.  Keep this switch opt-in: the legacy fence remains the
+  // default for producers that use an auxiliary stream.
+  LOG_FIRST_N(INFO, 4)
+      << "[DSV4_PCP_EVENT_GATHER] skip device-wide rendezvous fence";
 }
 
 bool pcp_env_enabled() {
