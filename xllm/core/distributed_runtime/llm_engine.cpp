@@ -977,6 +977,20 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
 
   std::vector<bool> results;
   results.reserve(static_cast<size_t>(dst_tp_size) * src_tp_size);
+  // The legacy path drains one destination TP worker before submitting the
+  // next one.  That serializes otherwise independent PULLs on a Decode
+  // instance.  Keep it as the default while the PCP handoff contract is being
+  // validated; the candidate below submits all destination-worker PULLs first
+  // and waits only after the complete wave has been queued.
+  const bool parallel_destination_pulls =
+      util::get_bool_env("XLLM_DSV4_PCP_PULL_PARALLEL_DST", false);
+  std::vector<folly::SemiFuture<bool>> destination_futures;
+  if (parallel_destination_pulls) {
+    destination_futures.reserve(static_cast<size_t>(dst_tp_size) * src_tp_size);
+    LOG_FIRST_N(INFO, 1)
+        << "[DSV4_PCP_PULL_PARALLEL_DST] enabled dst_tp_size="
+        << dst_tp_size << " src_tp_size=" << src_tp_size;
+  }
   // Pull the KV cache for all workers in the current DP rank.
   for (size_t tp_rank = 0; tp_rank < dst_tp_size; ++tp_rank) {
     int32_t dst_worker_rank = dst_dp_rank * dst_tp_size + tp_rank;
@@ -995,6 +1009,18 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
 #endif
     CHECK(!src_tp_ranks.empty())
         << "no source TP rank for dst tp_rank " << tp_rank;
+    if (parallel_destination_pulls) {
+      for (const int32_t src_dp_worker_rank : src_tp_ranks) {
+        const int32_t src_worker_rank =
+            src_dp_rank * src_tp_size + src_dp_worker_rank;
+        destination_futures.emplace_back(
+            worker_clients_[dst_worker_rank]->pull_kv_blocks_async(
+                src_cluster_ids[src_worker_rank],
+                src_addrs[src_worker_rank],
+                mappings));
+      }
+      continue;
+    }
     if (src_tp_ranks.size() == 1) {
       const int32_t src_worker_rank =
           src_dp_rank * src_tp_size + src_tp_ranks[0];
@@ -1017,6 +1043,12 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
               mappings));
     }
     for (auto& future : futures) {
+      results.push_back(std::move(future).get());
+    }
+  }
+
+  if (parallel_destination_pulls) {
+    for (auto& future : destination_futures) {
       results.push_back(std::move(future).get());
     }
   }
