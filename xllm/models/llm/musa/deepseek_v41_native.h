@@ -891,6 +891,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       CHECK(!pending_verification_);
       return;
     }
+    if (!params.is_spec_verify && params.embedding.request_ids.empty()) {
+      pending_verification_.reset();
+      return;
+    }
     CHECK_EQ(params.embedding.request_ids.size(), 1)
         << "Native DSpark requires explicit request identity for cache "
            "rollback";
