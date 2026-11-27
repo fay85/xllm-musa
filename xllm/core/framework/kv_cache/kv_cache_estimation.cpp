@@ -650,7 +650,8 @@ Dsv4KVCacheEstimateCost estimate_dsv41_kv_cache_cost(
 
   const int64_t swa_bytes_per_plain_block = block_size * head_dim * dtype_size;
   const int64_t swa_bytes_per_c2_block =
-      swa_bytes_per_plain_block + 2 * block_size * head_dim * float32_size;
+      swa_bytes_per_plain_block +
+      2 * kDsv41CompressStateRows * head_dim * float32_size;
   cache_cost.swa_bytes_per_block =
       (model_args.n_layers() - cache_cost.n_c2_layers) *
           swa_bytes_per_plain_block +
@@ -658,8 +659,14 @@ Dsv4KVCacheEstimateCost estimate_dsv41_kv_cache_cost(
   cache_cost.constant_swa_bytes =
       cache_cost.swa_count * cache_cost.swa_bytes_per_block;
 
+  const DeepSeekV4CachePolicy cache_policy =
+      get_dsv4_cache_policy(options.dtype, /*is_v41=*/true);
+  const int64_t index_scale_bytes =
+      cache_policy.has_indexer_cache_scale ? cache_policy.scale_dtype_size : 0;
   const int64_t bytes_per_token_block =
-      block_size * (head_dim + index_head_dim) * dtype_size;
+      block_size *
+      (head_dim * dtype_size + index_head_dim * cache_policy.index_dtype_size +
+       index_scale_bytes);
   cache_cost.manager_blocks_per_unit = 2;
   cache_cost.token_unit_bytes =
       cache_cost.n_c2_layers * (cache_cost.manager_blocks_per_unit / 2) *
