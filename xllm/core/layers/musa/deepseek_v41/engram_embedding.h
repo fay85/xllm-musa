@@ -75,6 +75,35 @@ class DeepseekV41EngramEmbedding final {
           hash_ids.narrow(1, head_start_, local_heads_)
               .to(torch::kCPU, torch::kInt64)
               .contiguous();
+      if (!aot_directory_.empty() && weight_.size(1) == 256) {
+        const int64_t total_rows = columns_cpu.numel();
+        const int64_t vocab_rows = weight_.size(0);
+        torch::Tensor ids_cpu =
+            torch::empty({total_rows}, columns_cpu.options());
+        torch::Tensor local_idx_cpu =
+            torch::empty({total_rows}, columns_cpu.options());
+        const int64_t* col_ptr = columns_cpu.data_ptr<int64_t>();
+        int64_t* ids_ptr = ids_cpu.data_ptr<int64_t>();
+        int64_t* local_ptr = local_idx_cpu.data_ptr<int64_t>();
+        for (int64_t i = 0; i < total_rows; ++i) {
+          const int64_t rel = col_ptr[i] - vocab_start_;
+          if (rel >= 0 && rel < vocab_rows) {
+            ids_ptr[i] = rel;
+            local_ptr[i] = i;
+          } else {
+            ids_ptr[i] = 0;
+            local_ptr[i] = -1;
+          }
+        }
+        const torch::Tensor w_gpu =
+            weight_.index_select(0, ids_cpu).contiguous().to(hash_ids.device());
+        const torch::Tensor s_gpu =
+            scales_.index_select(0, ids_cpu).contiguous().to(hash_ids.device());
+        const torch::Tensor idx_gpu = local_idx_cpu.to(hash_ids.device());
+        return kernel::musa::deepseek_v41_engram_gather(
+                   w_gpu, s_gpu, idx_gpu, /*row_lo=*/0, aot_directory_)
+            .view({hash_ids.size(0), local_heads_, weight_.size(1)});
+      }
       const torch::Tensor owned_cpu =
           columns_cpu.ge(vocab_start_)
               .logical_and(columns_cpu.lt(vocab_start_ + weight_.size(0)));
