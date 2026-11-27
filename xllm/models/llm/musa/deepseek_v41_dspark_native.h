@@ -173,13 +173,19 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                       std::vector<KVCache>& caches,
                       const ModelInputParams& params) override {
     CHECK(model_);
-    CHECK_EQ(params.execution_batch.num_reqs, 1);
+    const bool idle_dp_shard =
+        dp_size() > 1 && params.execution_batch.num_reqs == 0;
+    CHECK(idle_dp_shard || params.execution_batch.num_reqs == 1);
     CHECK(!params.enable_graph);
     CHECK(params.is_dflash_proposal);
-    const auto q =
-        layer::parse_deepseek_v41_c1_length(params.attention.host.q_seq_lens);
-    const auto kv =
-        layer::parse_deepseek_v41_c1_length(params.attention.host.kv_seq_lens);
+    const std::optional<int64_t> q =
+        idle_dp_shard ? std::optional<int64_t>(tokens.numel())
+                      : layer::parse_deepseek_v41_c1_length(
+                            params.attention.host.q_seq_lens);
+    const std::optional<int64_t> kv =
+        idle_dp_shard ? std::optional<int64_t>(tokens.numel())
+                      : layer::parse_deepseek_v41_c1_length(
+                            params.attention.host.kv_seq_lens);
     CHECK(q.has_value() && kv.has_value());
     CHECK_EQ(q.value(), tokens.numel());
     CHECK_GE(kv.value(), q.value());
@@ -189,17 +195,21 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     // compressed target tables remain target-owned and are never modified.
     const int64_t table_count =
         static_cast<int64_t>(params.multi_block_tables.size());
-    CHECK(table_count == 1 || table_count == 3)
+    CHECK(idle_dp_shard || table_count == 1 || table_count == 3)
         << "Native V4.1 draft expects [SWA] or target [SWA,C1,C2] tables";
-    CHECK_EQ(params.multi_block_tables[0].dim(), 2);
-    CHECK_EQ(params.multi_block_tables[0].size(0), 1);
+    if (!idle_dp_shard) {
+      CHECK_EQ(params.multi_block_tables[0].dim(), 2);
+      CHECK_EQ(params.multi_block_tables[0].size(0), 1);
+    }
     torch::DeviceGuard guard(device());
     std::optional<MusaModelComputeStream> stream;
     if (util::get_bool_env("XLLM_DSV41_MODEL_NONDEFAULT_STREAM", false)) {
       stream.emplace(device());
     }
     const torch::Tensor table =
-        params.multi_block_tables[0].to(device(), /*non_blocking=*/true);
+        idle_dp_shard
+            ? torch::zeros({1, 1}, options_.dtype(torch::kInt32))
+            : params.multi_block_tables[0].to(device(), /*non_blocking=*/true);
     std::vector<int32_t> dp_token_nums;
     bool dp_uniform_rows = false;
     std::optional<layer::DeepseekV41DpStepGuard> dp_guard;

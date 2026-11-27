@@ -203,6 +203,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         << "Query partition requires an exclusively PD Prefill role and H64 "
            "target library; draft H8 and auxiliary-state capture are unchanged";
     CHECK(!replicated_attention_ || !native_dspark_ || query_partition ||
+          dp_size() > 1 ||
           (selective_spec_commit_ && verify_custom_allreduce_ &&
            target_sparse_library != nullptr))
         << "Replicated speculative target requires selective cache commit, "
@@ -216,7 +217,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       sparse_path_ = sparse_library;
       CHECK(std::filesystem::is_regular_file(sparse_path_));
       CHECK_EQ(args_.n_heads() / attention_tp_size(),
-               replicated_attention_ ? 64 : 8);
+               (replicated_attention_ || attention_tp_size() == 1) ? 64 : 8);
       CHECK_EQ(args_.head_dim(), 512);
     }
     const char* mhc_directory = std::getenv("XLLM_DSV41_MATE_MHC_DIR");
@@ -401,6 +402,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                       const ModelInputParams& params) override {
     CHECK(model_);
     const int64_t requests = params.execution_batch.num_reqs;
+    const bool idle_dp_shard = dp_size() > 1 && requests == 0;
     const bool batched = requests > 1;
     CHECK(!batched || batched_decode_)
         << "Native V4.1 multi-request decode requires explicit batch policy";
@@ -411,7 +413,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     std::optional<std::vector<int64_t>> context_lengths;
     std::optional<int64_t> q_length;
     std::optional<int64_t> kv_length;
-    if (batched) {
+    if (idle_dp_shard) {
+      q_length = tokens.numel();
+      kv_length = tokens.numel();
+    } else if (batched) {
       context_lengths = layer::parse_deepseek_v41_decode_batch(
           params.attention.host.q_seq_lens,
           params.attention.host.kv_seq_lens,
@@ -440,7 +445,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK_EQ(kv_caches.size(), static_cast<size_t>(args_.n_layers()));
     const int64_t table_count = 1 + static_cast<int64_t>(ratio1_group_ >= 0) +
                                 static_cast<int64_t>(ratio2_group_ >= 0);
-    CHECK_EQ(params.multi_block_tables.size(), table_count);
+    CHECK(idle_dp_shard ||
+          static_cast<int64_t>(params.multi_block_tables.size()) == table_count);
     if (!replaying_ && !params.synchronize_all_layers()) {
       return ModelOutput();
     }
@@ -468,6 +474,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     // for the DSA metadata builder. This model consumes them in GPU indexing
     // in both Engram and Attention, so upload each table once per request step.
     const auto device_page_table = [&](int64_t group) {
+      if (idle_dp_shard) {
+        return torch::zeros({1, 1}, options_.dtype(torch::kInt32));
+      }
       const auto& host_table = params.multi_block_tables[group];
       CHECK(host_table.defined());
       CHECK_EQ(host_table.dim(), 2);
@@ -489,7 +498,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           defined(cache.get_compress_kv_state()),
           defined(cache.get_compress_score_state())});
     }
-    if (native_dspark_ && !replaying_) {
+    if (native_dspark_ && !replaying_ && !idle_dp_shard) {
       prepare_speculative_state(tokens,
                                 positions,
                                 kv_caches,
@@ -1393,7 +1402,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       }
     }
     if (replicated_attention_) {
-      CHECK_EQ(tp_size(), 8);
+      CHECK(tp_size() == 8 || (dp_size() == 8 && tp_size() == 1));
       CHECK_EQ(ep_size(), 8);
       CHECK_EQ(args_.n_heads(), 64);
       CHECK(expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT);
