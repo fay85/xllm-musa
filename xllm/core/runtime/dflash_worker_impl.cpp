@@ -65,6 +65,7 @@ limitations under the License.
 #include "util/json_reader.h"
 #include "util/model_config_utils.h"
 #include "util/timer.h"
+#include "core/util/env_var.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -576,6 +577,12 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
     context_ = impl_->context_;
     target_is_hybrid_recurrent_ =
         has_linear_attention_layers(impl_->context_.get_model_args());
+#if defined(USE_MUSA)
+    target_is_hybrid_recurrent_ |=
+        util::is_deepseek_v41_model_type(
+            impl_->context_.get_model_args().model_type()) &&
+        util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
+#endif
   }
 
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
@@ -693,13 +700,17 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
     const std::string config_path = model_weights_path + "/config.json";
     CHECK(reader.parse(config_path))
         << "Failed to parse block-diffusion draft config: " << config_path;
-    mask_token_id_ = reader.value_or<int32_t>({"dflash_config.mask_token_id",
-                                               "mask_token_id",
-                                               "dspark_noise_token_id"},
-                                              /*default=*/-1);
+    mask_token_id_ =
+        reader.value_or<int32_t>({"dflash_config.mask_token_id",
+                                  "mask_token_id",
+                                  "dspark_noise_token_id",
+                                  "text_config.dspark_noise_token_id",
+                                  "text_config.mask_token_id"},
+                                 /*default=*/-1);
     CHECK_GE(mask_token_id_, 0)
         << "Block-diffusion draft config requires mask_token_id, "
-           "dflash_config.mask_token_id, or dspark_noise_token_id.";
+           "dflash_config.mask_token_id, dspark_noise_token_id, "
+           "text_config.dspark_noise_token_id, or text_config.mask_token_id.";
 
     const int64_t draft_vocab_size = draft_args.vocab_size();
     CHECK_GT(draft_vocab_size, 0)
@@ -718,7 +729,7 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
           << "DFlash2 runtime block size must match the draft model's "
              "configured dflash_config.block_size.";
 #if defined(USE_NPU) || defined(USE_MUSA)
-      CHECK(!target_is_hybrid_recurrent_ ||
+      CHECK(!target_is_hybrid_recurrent_ || is_v41_dspark ||
             ::xllm::ExecutionConfig::get_instance().enable_graph())
           << "DFlash2 with a hybrid recurrent target requires graph mode: the "
              "expanded spec-verify replay path preserves the accepted GDN "
@@ -1841,7 +1852,9 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     // The MUSA spec-verify graph captures only when this cache is armed. MTP
     // does the same before validate; DFlash2's block width is num_speculative
     // tokens plus the anchor, which the t8 Mate checkpoint kernel accepts.
-    if (layer::use_mate_gdn_mtp_kernel()) {
+    if (!util::is_deepseek_v41_model_type(
+            impl_->context_.get_model_args().model_type()) &&
+        layer::use_mate_gdn_mtp_kernel()) {
       if (input_params.gdn_mtp_verify_cache == nullptr) {
         input_params.gdn_mtp_verify_cache =
             std::make_shared<GdnMtpVerifyCache>();
