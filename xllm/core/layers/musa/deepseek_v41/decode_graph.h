@@ -78,9 +78,8 @@ class DeepseekV41DecodeGraph final {
     const int64_t capacity = deepseek_v41_decode_capacity(
         input.context_length, enable_3072_bucket_, enable_21504_bucket_);
     const int64_t swa_block_size = input.caches.front().swa.size(1);
-    const int64_t swa_columns =
-        capacity > 4096 ? (capacity + swa_block_size - 1) / swa_block_size
-                        : input.swa_table.size(1);
+    const int64_t swa_cap = std::max<int64_t>(capacity, 512);
+    const int64_t swa_columns = (swa_cap + swa_block_size - 1) / swa_block_size;
     const Key key{capacity,
                   (input.context_length - input.tokens.numel()) % 2,
                   swa_columns,
@@ -108,9 +107,8 @@ class DeepseekV41DecodeGraph final {
     CHECK(!input.caches.empty());
     const int64_t swa_block_size = input.caches.front().swa.size(1);
     CHECK_GT(swa_block_size, 0);
-    const int64_t swa_columns =
-        capacity > 4096 ? (capacity + swa_block_size - 1) / swa_block_size
-                        : input.swa_table.size(1);
+    const int64_t swa_cap = std::max<int64_t>(capacity, 512);
+    const int64_t swa_columns = (swa_cap + swa_block_size - 1) / swa_block_size;
     const Key key{capacity,
                   (input.context_length - input.tokens.numel()) % 2,
                   swa_columns,
@@ -147,9 +145,8 @@ class DeepseekV41DecodeGraph final {
     CHECK(!input.caches.empty());
     const int64_t swa_block_size = input.caches.front().swa.size(1);
     CHECK_GT(swa_block_size, 0);
-    const int64_t swa_columns =
-        capacity > 4096 ? (capacity + swa_block_size - 1) / swa_block_size
-                        : input.swa_table.size(1);
+    const int64_t swa_cap = std::max<int64_t>(capacity, 512);
+    const int64_t swa_columns = (swa_cap + swa_block_size - 1) / swa_block_size;
     const Key key{capacity,
                   (input.context_length - input.tokens.numel()) % 2,
                   swa_columns,
@@ -201,11 +198,9 @@ class DeepseekV41DecodeGraph final {
         torch::empty({input.positions.numel()},
                      input.positions.options().dtype(torch::kInt64));
     buffers.caches = input.caches;
-    buffers.swa_table =
-        capacity > 4096
-            ? allocate_table(
-                  input.swa_table, capacity, input.caches.front().swa.size(1))
-            : torch::empty_like(input.swa_table);
+    buffers.swa_table = allocate_table(input.swa_table,
+                                       std::max<int64_t>(capacity, 512),
+                                       input.caches.front().swa.size(1));
     // Use each group's actual compressed block size, not the SWA block size.
     for (size_t index = 0; index < input.caches.size(); ++index) {
       const auto& cache = input.caches[index];
@@ -346,8 +341,10 @@ class DeepseekV41DecodeGraph final {
     std::unique_lock<std::shared_mutex> lock(
         cuda::DeviceCaptureLock::get_instance().get_write_lock(device_index));
     const auto original = c10::musa::getCurrentMUSAStream(device_index);
-    const auto capture_stream =
-        c10::musa::getStreamFromPool(false, device_index);
+    if (!capture_stream_.has_value()) {
+      capture_stream_ = c10::musa::getStreamFromPool(false, device_index);
+    }
+    const auto& capture_stream = capture_stream_.value();
     original.synchronize();
     capture_stream.synchronize();
     {
@@ -371,29 +368,36 @@ class DeepseekV41DecodeGraph final {
                                     musaStreamCaptureModeThreadLocal);
       torch::Tensor captured_output = forward(entry.input, capacity);
       captured_graph->capture_end();
-      if (!keep_existing) {
-        entry.graph = std::move(captured_graph);
-        entry.output = std::move(captured_output);
-      }
       capture_stream.synchronize();
       if (communication_capture_boundary_) {
         communication_capture_boundary_();
       }
       finalize_musa_custom_allreduce_graphs();
+      if (!keep_existing) {
+        entry.graph = std::move(captured_graph);
+        entry.output = std::move(captured_output);
+      } else {
+        captured_output = torch::Tensor();
+        captured_graph->reset();
+        captured_graph.reset();
+      }
       checkpoint->restore();
       capture_stream.synchronize();
     }
-    LOG(INFO)
-        << "Native V4.1 full decoder Graph captured; capacity=" << capacity
-        << ", rows=" << entry.input.tokens.numel() << ", parity="
-        << (entry.input.context_length - entry.input.tokens.numel()) % 2
-        << "; warmup/capture cache writes restored; Engram lookup/head outside";
+    if (!keep_existing) {
+      LOG(INFO)
+          << "Native V4.1 full decoder Graph captured; capacity=" << capacity
+          << ", rows=" << entry.input.tokens.numel() << ", parity="
+          << (entry.input.context_length - entry.input.tokens.numel()) % 2
+          << "; warmup/capture cache writes restored; Engram lookup/head outside";
+    }
   }
 
   std::function<void()> communication_capture_boundary_;
   std::vector<int64_t> ratios_;
   const bool enable_3072_bucket_;
   const bool enable_21504_bucket_;
+  std::optional<c10::musa::MUSAStream> capture_stream_;
   std::optional<c10::musa::MempoolId_t> pool_;
   std::map<Key, std::unique_ptr<Entry>> entries_;
 };

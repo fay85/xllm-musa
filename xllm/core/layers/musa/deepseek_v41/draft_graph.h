@@ -161,8 +161,10 @@ class DeepseekV41DraftGraph final {
     std::unique_lock<std::shared_mutex> lock(
         cuda::DeviceCaptureLock::get_instance().get_write_lock(device_index));
     const auto original = c10::musa::getCurrentMUSAStream(device_index);
-    const auto capture_stream =
-        c10::musa::getStreamFromPool(false, device_index);
+    if (!capture_stream_.has_value()) {
+      capture_stream_ = c10::musa::getStreamFromPool(false, device_index);
+    }
+    const auto& capture_stream = capture_stream_.value();
     original.synchronize();
     capture_stream.synchronize();
     {
@@ -179,19 +181,26 @@ class DeepseekV41DraftGraph final {
                                     musaStreamCaptureModeThreadLocal);
       torch::Tensor captured_output = forward(entry.input);
       captured_graph->capture_end();
+      capture_stream.synchronize();
+      finalize_musa_custom_allreduce_graphs();
       if (!keep_existing) {
         entry.graph = std::move(captured_graph);
         entry.output = std::move(captured_output);
+      } else {
+        captured_output = torch::Tensor();
+        captured_graph->reset();
+        captured_graph.reset();
       }
       capture_stream.synchronize();
-      finalize_musa_custom_allreduce_graphs();
-      capture_stream.synchronize();
     }
-    LOG(INFO) << "Native V4.1 read-only draft Graph captured, rows="
-              << entry.input.tokens.numel()
-              << "; context writes and vocabulary/Markov heads outside";
+    if (!keep_existing) {
+      LOG(INFO) << "Native V4.1 read-only draft Graph captured, rows="
+                << entry.input.tokens.numel()
+                << "; context writes and vocabulary/Markov heads outside";
+    }
   }
 
+  std::optional<c10::musa::MUSAStream> capture_stream_;
   std::optional<c10::musa::MempoolId_t> pool_;
   std::map<Key, std::unique_ptr<Entry>> entries_;
 };
