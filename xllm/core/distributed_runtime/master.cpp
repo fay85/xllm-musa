@@ -669,9 +669,10 @@ Master::Master(const Options& options, EngineType type)
       if (native_musa && model_impl == "native") {
         CHECK_GT(options_.num_speculative_tokens(), 0);
         CHECK_LE(options_.num_speculative_tokens(), 5);
-        CHECK_EQ(options_.dp_size(), 1);
+        CHECK(options_.dp_size() == 1 ||
+              options_.dp_size() == options_.ep_size());
         CHECK_EQ(options_.cp_size(), 1);
-        CHECK_EQ(options_.max_seqs_per_batch(), 1);
+        CHECK_LE(options_.max_seqs_per_batch(), options_.dp_size());
         CHECK(!options_.enable_graph());
       }
     }
