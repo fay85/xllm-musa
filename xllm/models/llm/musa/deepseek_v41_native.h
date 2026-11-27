@@ -1762,9 +1762,23 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         util::get_bool_env("XLLM_DSV41_PREFILL_CUSTOM_ALLREDUCE", false);
     config.attention.sparse_library_path = sparse_path_;
     config.attention.indexer_score_directory = indexer_aot_path_;
-    config.attention.indexer_max_select_width =
-        util::get_bool_env("XLLM_DSV41_INDEXER_LONG_RADIX", false) ? 16384
-                                                                   : 8192;
+    const bool has_select_32768 =
+        !indexer_aot_path_.empty() &&
+        std::filesystem::is_regular_file(std::filesystem::path(indexer_aot_path_) /
+                                         "select_32768_0.mubin");
+    const int64_t explicit_select_width =
+        util::get_int_env("XLLM_DSV41_INDEXER_MAX_SELECT_WIDTH", 0);
+    if (explicit_select_width > 0) {
+      config.attention.indexer_max_select_width =
+          (explicit_select_width == 32768 && !has_select_32768)
+              ? 16384
+              : explicit_select_width;
+    } else if (util::get_bool_env("XLLM_DSV41_INDEXER_LONG_RADIX", false)) {
+      config.attention.indexer_max_select_width =
+          has_select_32768 ? 32768 : 16384;
+    } else {
+      config.attention.indexer_max_select_width = 8192;
+    }
     auto& moe = config.moe;
     moe.decode_ep_custom_allreduce = decode_ep_custom_allreduce_;
     moe.verify_custom_allreduce = verify_custom_allreduce_;

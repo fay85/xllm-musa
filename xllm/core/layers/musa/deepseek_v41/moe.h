@@ -452,21 +452,28 @@ class DeepseekV41Moe final {
       CHECK_EQ(routed.scalar_type(), torch::kFloat32);
       const int64_t local_rows = input.size(0);
       std::optional<torch::Tensor> custom_reduced;
+      const bool custom_ar_bf16 =
+          util::get_bool_env("XLLM_DSV41_CUSTOM_AR_BF16", false);
       if (util::get_bool_env("XLLM_DSV41_DP_CUSTOM_AR_REDUCE", true) &&
           routed.size(0) <= 256) {
-        custom_reduced = musa_allreduce_custom(dp_group, routed);
+        torch::Tensor ar_in =
+            custom_ar_bf16 ? routed.to(torch::kBFloat16).contiguous() : routed;
+        custom_reduced = musa_allreduce_custom(dp_group, ar_in);
         if (!custom_reduced.has_value()) {
-          custom_reduced = musa_allreduce_tp_custom(ep_group_, routed);
+          custom_reduced = musa_allreduce_tp_custom(ep_group_, ar_in);
         }
       }
       if (custom_reduced.has_value()) {
         local_routed =
             custom_reduced
                 ->narrow(0, dp_group->rank() * local_rows, local_rows)
+                .to(torch::kFloat32)
                 .contiguous();
         LOG_FIRST_N(INFO, 1)
-            << "Native V4.1 DP8 MoE EP reduction backend=custom_ar_slice, "
-            << "rows=" << routed.size(0) << ", bytes=" << routed.nbytes();
+            << "Native V4.1 DP8 MoE EP reduction backend=custom_ar_slice"
+            << (custom_ar_bf16 ? "_bf16" : "_fp32")
+            << ", rows=" << routed.size(0)
+            << ", bytes=" << (custom_ar_bf16 ? routed.nbytes() / 2 : routed.nbytes());
       } else {
         local_routed = torch::empty(input.sizes(), routed.options());
         const DeepseekV41ProfileRange rs_range("V41/MoE/DP_reduce_scatter");
