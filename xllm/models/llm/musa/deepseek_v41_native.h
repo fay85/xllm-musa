@@ -511,25 +511,62 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                 ratio2_table,
                                 context_length);
     }
+    const int64_t orig_tokens_numel = tokens.numel();
+    torch::Tensor active_tokens = tokens;
+    torch::Tensor active_positions = positions;
+    int64_t active_context_length = context_length;
+    bool idle_dp_padded = false;
     std::vector<int32_t> dp_token_nums;
     bool dp_uniform_rows = false;
     if (dp_size() > 1) {
-      // Idle DP shards execute with dummy padded tokens (e.g. 1 token) while
-      // dp_global_token_nums reports 0. AllGather actual local tensor row
-      // counts (32 B total) so every rank agrees identically for Engram/MoE
-      // collectives and lockstep Graph eligibility (including C1-C7 sparse DP8).
-      const torch::Tensor local_n = torch::tensor(
-          {static_cast<int32_t>(tokens.numel())},
+      // AllGather {actual_rows, is_idle} (64 B total). When all active DP ranks
+      // share a uniform small row count (e.g. q=6 DSPARK verify), locally pad
+      // idle DP dummy shards up to that count so C1-C7 stay dp_uniform_rows=true
+      // and unlock Full Decode Graph + packed IPC AllGather + custom_ar_slice.
+      const torch::Tensor local_meta = torch::tensor(
+          {static_cast<int32_t>(tokens.numel()),
+           static_cast<int32_t>(idle_dp_shard ? 1 : 0)},
           options_.dtype(torch::kInt32));
-      const torch::Tensor all_n =
-          dp_group_->allgather_base_sync(local_n).to(torch::kCPU).contiguous();
-      const int32_t* ptr = all_n.data_ptr<int32_t>();
-      dp_token_nums.assign(ptr, ptr + dp_size());
+      const torch::Tensor all_meta =
+          dp_group_->allgather_base_sync(local_meta)
+              .to(torch::kCPU)
+              .contiguous();
+      const int32_t* ptr = all_meta.data_ptr<int32_t>();
+      dp_token_nums.resize(dp_size());
+      int32_t active_n = -1;
+      bool active_uniform = true;
+      for (int64_t r = 0; r < dp_size(); ++r) {
+        const int32_t n = ptr[r * 2];
+        const bool r_idle = ptr[r * 2 + 1] != 0;
+        dp_token_nums[r] = n;
+        if (!r_idle) {
+          if (active_n < 0) {
+            active_n = n;
+          } else if (active_n != n) {
+            active_uniform = false;
+          }
+        }
+      }
+      const bool pad_idle_to_active =
+          active_uniform && active_n > 1 && active_n <= 6;
+      if (pad_idle_to_active) {
+        for (int64_t r = 0; r < dp_size(); ++r) {
+          if (ptr[r * 2 + 1] != 0 && dp_token_nums[r] < active_n) {
+            dp_token_nums[r] = active_n;
+          }
+        }
+        if (idle_dp_shard && orig_tokens_numel < active_n) {
+          active_tokens = torch::zeros({active_n}, tokens.options());
+          active_positions = torch::arange(0, active_n, positions.options());
+          active_context_length = active_n;
+          idle_dp_padded = true;
+        }
+      }
       dp_uniform_rows =
-          tokens.numel() > 0 &&
+          active_tokens.numel() > 0 &&
           std::all_of(dp_token_nums.begin(),
                       dp_token_nums.end(),
-                      [&](int32_t n) { return n == tokens.numel(); });
+                      [&](int32_t n) { return n == active_tokens.numel(); });
     }
     std::vector<std::optional<torch::Tensor>> engram_rows(kv_caches.size());
     std::optional<torch::Tensor> mask;
@@ -618,11 +655,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         mask = torch::cat(mask_tiles, 0);
       } else {
         auto [single_hashes, gate_mask] =
-            engram_hash_->forward(tokens,
-                                  positions,
+            engram_hash_->forward(active_tokens,
+                                  active_positions,
                                   swa_table,
                                   swa.size(1),
-                                  context_length - tokens.numel(),
+                                  active_context_length - active_tokens.numel(),
                                   lookback_tensor);
         hashes = std::move(single_hashes);
         mask = std::move(gate_mask);
@@ -642,7 +679,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           engram_rows[layer] =
               engram_tables_[layer]
                   ->lookup(global_hashes.select(1, engram_indices_[layer]))
-                  .narrow(0, dp_row_start, tokens.numel())
+                  .narrow(0, dp_row_start, active_tokens.numel())
                   .flatten(1)
                   .contiguous();
         }
@@ -657,7 +694,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     }
     std::optional<torch::Tensor> prepared_embedding;
     if (owner_gather_outside_graph_) {
-      prepared_embedding = model_->prepare_embeddings(tokens);
+      prepared_embedding = model_->prepare_embeddings(active_tokens);
     }
     torch::Tensor hidden;
     using CacheOnly = layer::DeepseekV41CacheOnlyPrefillGuard;
@@ -681,9 +718,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     bool dp_any_needs_capture = false;
     const bool local_can_graph =
         decode_graph_ && !batched &&
-        decode_graph_->supports_length(context_length) &&
-        (tokens.numel() == 1 ||
-         (params.is_spec_verify && tokens.numel() <= 6));
+        decode_graph_->supports_length(active_context_length) &&
+        (active_tokens.numel() == 1 ||
+         ((params.is_spec_verify || idle_dp_shard) &&
+          active_tokens.numel() <= 6));
     if (dp_size() > 1) {
       dp_guard.emplace(layer::DeepseekV41DpStepContext{
           &parallel_args_, &dp_token_nums, dp_uniform_rows});
@@ -691,13 +729,13 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         const bool eligible = dp_uniform_rows && local_can_graph;
         bool captured = false;
         if (eligible && full_decode_graph_) {
-          layer::DeepseekV41DecodeInputs probe{tokens,
-                                               positions,
+          layer::DeepseekV41DecodeInputs probe{active_tokens,
+                                               active_positions,
                                                caches,
                                                swa_table,
                                                ratio1_table,
                                                ratio2_table,
-                                               context_length,
+                                               active_context_length,
                                                engram_rows,
                                                mask,
                                                prepared_embedding};
@@ -731,13 +769,13 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                               engram_rows,
                                               mask);
     } else if (use_decode_graph) {
-      layer::DeepseekV41DecodeInputs input{tokens,
-                                           positions,
+      layer::DeepseekV41DecodeInputs input{active_tokens,
+                                           active_positions,
                                            caches,
                                            swa_table,
                                            ratio1_table,
                                            ratio2_table,
-                                           context_length,
+                                           active_context_length,
                                            engram_rows,
                                            mask,
                                            prepared_embedding};
@@ -763,13 +801,13 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         hidden = decode_graph_->run(input, full_decode_graph_, run_fn);
       }
     } else {
-      hidden = model_->forward_with_capture(tokens,
-                                            positions,
+      hidden = model_->forward_with_capture(active_tokens,
+                                            active_positions,
                                             caches,
                                             swa_table,
                                             ratio1_table,
                                             ratio2_table,
-                                            context_length,
+                                            active_context_length,
                                             engram_rows,
                                             mask,
                                             auxiliary_.get(),
@@ -786,6 +824,15 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     }
     ModelOutput output =
         auxiliary_ ? auxiliary_->finalize(hidden) : ModelOutput(hidden);
+    if (idle_dp_padded) {
+      output.hidden_states =
+          output.hidden_states.narrow(0, 0, orig_tokens_numel);
+      if (output.aux_hidden_states.defined()) {
+        output.aux_hidden_states =
+            output.aux_hidden_states.narrow(0, 0, orig_tokens_numel);
+      }
+      hidden = output.hidden_states;
+    }
     if (bounded_replay_ && native_dspark_ && model_->output_row_offset() > 0) {
       CHECK(is_pd_prefill_mode() && !batched && !params.is_spec_verify);
       CHECK_EQ(hidden.size(0) + model_->output_row_offset(), tokens.numel());

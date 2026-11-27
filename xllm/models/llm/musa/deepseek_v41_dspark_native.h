@@ -210,35 +210,66 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         idle_dp_shard
             ? torch::zeros({1, 1}, options_.dtype(torch::kInt32))
             : params.multi_block_tables[0].to(device(), /*non_blocking=*/true);
+    const int64_t orig_tokens_numel = tokens.numel();
+    torch::Tensor active_tokens = tokens;
+    torch::Tensor active_positions = positions;
+    int64_t active_prev_context = kv.value() - q.value();
+    bool idle_dp_padded = false;
     std::vector<int32_t> dp_token_nums;
     bool dp_uniform_rows = false;
     std::optional<layer::DeepseekV41DpStepGuard> dp_guard;
     bool dp_all_can_graph = false;
     bool dp_any_needs_capture = false;
     if (dp_size() > 1) {
-      // Idle DP shards execute with dummy padded tokens (e.g. 1 token) while
-      // dp_global_token_nums reports 0. AllGather actual local tensor row
-      // counts (32 B total) so every rank agrees identically for Engram/MoE
-      // collectives and lockstep Graph eligibility (including C1-C7 sparse DP8).
-      const torch::Tensor local_n = torch::tensor(
-          {static_cast<int32_t>(tokens.numel())},
+      const torch::Tensor local_meta = torch::tensor(
+          {static_cast<int32_t>(tokens.numel()),
+           static_cast<int32_t>(idle_dp_shard ? 1 : 0)},
           options_.dtype(torch::kInt32));
-      const torch::Tensor all_n =
-          dp_group_->allgather_base_sync(local_n).to(torch::kCPU).contiguous();
-      const int32_t* ptr = all_n.data_ptr<int32_t>();
-      dp_token_nums.assign(ptr, ptr + dp_size());
+      const torch::Tensor all_meta =
+          dp_group_->allgather_base_sync(local_meta)
+              .to(torch::kCPU)
+              .contiguous();
+      const int32_t* ptr = all_meta.data_ptr<int32_t>();
+      dp_token_nums.resize(dp_size());
+      int32_t active_n = -1;
+      bool active_uniform = true;
+      for (int64_t r = 0; r < dp_size(); ++r) {
+        const int32_t n = ptr[r * 2];
+        const bool r_idle = ptr[r * 2 + 1] != 0;
+        dp_token_nums[r] = n;
+        if (!r_idle) {
+          if (active_n < 0) {
+            active_n = n;
+          } else if (active_n != n) {
+            active_uniform = false;
+          }
+        }
+      }
+      if (active_uniform && active_n > 1 && active_n <= 6) {
+        for (int64_t r = 0; r < dp_size(); ++r) {
+          if (ptr[r * 2 + 1] != 0 && dp_token_nums[r] < active_n) {
+            dp_token_nums[r] = active_n;
+          }
+        }
+        if (idle_dp_shard && orig_tokens_numel < active_n) {
+          active_tokens = torch::zeros({active_n}, tokens.options());
+          active_positions = torch::arange(0, active_n, positions.options());
+          active_prev_context = 0;
+          idle_dp_padded = true;
+        }
+      }
       dp_uniform_rows =
-          tokens.numel() > 0 &&
+          active_tokens.numel() > 0 &&
           std::all_of(dp_token_nums.begin(),
                       dp_token_nums.end(),
-                      [&](int32_t n) { return n == tokens.numel(); });
+                      [&](int32_t n) { return n == active_tokens.numel(); });
       dp_guard.emplace(layer::DeepseekV41DpStepContext{
           &parallel_args_, &dp_token_nums, dp_uniform_rows});
       if (static_draft_) {
-        const bool eligible = dp_uniform_rows && tokens.numel() <= 6;
+        const bool eligible = dp_uniform_rows && active_tokens.numel() <= 6;
         const bool captured =
             eligible && full_draft_graph_ &&
-            draft_graph_->has_captured(tokens, table);
+            draft_graph_->has_captured(active_tokens, table);
         const torch::Tensor vote = torch::tensor(
             {static_cast<int32_t>(eligible), static_cast<int32_t>(captured)},
             options_.dtype(torch::kInt32));
@@ -266,25 +297,31 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                                input.previous_context);
       };
       if (dp_size() > 1 && full_draft_graph_) {
-        hidden = draft_graph_->run_dp_lockstep(tokens,
-                                               positions,
+        hidden = draft_graph_->run_dp_lockstep(active_tokens,
+                                               active_positions,
                                                swa_caches(caches),
                                                table,
-                                               kv.value() - q.value(),
+                                               active_prev_context,
                                                dp_any_needs_capture,
                                                run_fn);
       } else {
-        hidden = draft_graph_->run(tokens,
-                                   positions,
+        hidden = draft_graph_->run(active_tokens,
+                                   active_positions,
                                    swa_caches(caches),
                                    table,
-                                   kv.value() - q.value(),
+                                   active_prev_context,
                                    full_draft_graph_,
                                    run_fn);
       }
     } else {
-      hidden = model_->forward(
-          tokens, positions, swa_caches(caches), table, kv.value() - q.value());
+      hidden = model_->forward(active_tokens,
+                               active_positions,
+                               swa_caches(caches),
+                               table,
+                               active_prev_context);
+    }
+    if (idle_dp_padded) {
+      hidden = hidden.narrow(0, 0, orig_tokens_numel);
     }
     if (stream.has_value()) {
       stream->record_output(hidden);
