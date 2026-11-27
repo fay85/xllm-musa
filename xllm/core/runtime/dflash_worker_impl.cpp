@@ -794,6 +794,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
       options_.num_speculative_tokens(), sample_from_anchor());
   const bool use_block_parallel_rows = draft_use_block_parallel_rows();
   ForwardInput query_input = input;
+  query_input.input_params.is_dflash_proposal = true;
   query_input.input_params.clear_linear_attention_state();
   dflash_detail::invalidate_draft_model_geometry(query_input.input_params);
   query_input.input_params.meta.batch_forward_type = draft_batch_forward_type();
@@ -826,6 +827,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
           *draft_impl_, query_input, *prepare_stream_, *compute_stream_);
 
   ForwardInput validate_input = input;
+  validate_input.input_params.is_dflash_proposal = false;
   // Idle decode joins the busy ranks' target validate. Mark the same spec
   // verify flag so every rank captures one expanded graph instead of a
   // separate width-1 graph on the dummy row.

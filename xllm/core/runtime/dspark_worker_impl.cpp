@@ -75,6 +75,7 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft(
   // block N-wide and every position predicts a draft token.
   ForwardInput query_input;
   prepare_query_inputs(input, query_input);
+  query_input.input_params.is_dflash_proposal = true;
 
   CHECK(input.token_ids_host.defined())
       << "DSpark requires host token ids for the anchor.";
