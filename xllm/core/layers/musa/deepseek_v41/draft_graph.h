@@ -157,8 +157,10 @@ class DeepseekV41DraftGraph final {
     auto it = entries_.find(key);
     if (it == entries_.end()) {
       auto entry = std::make_unique<Entry>();
-      entry->input.tokens = torch::empty_like(tokens);
-      entry->input.positions = torch::empty_like(positions);
+      entry->input.tokens =
+          torch::empty({tokens.numel()}, tokens.options().dtype(torch::kInt64));
+      entry->input.positions = torch::empty(
+          {positions.numel()}, positions.options().dtype(torch::kInt64));
       entry->input.table = torch::empty({num_reqs, bucket_cols}, table.options());
       entry->input.previous_context =
           torch::empty({num_reqs}, tokens.options().dtype(torch::kInt64));
@@ -167,8 +169,10 @@ class DeepseekV41DraftGraph final {
     }
     Entry& entry = *it->second;
     CHECK_EQ(entry.input.tokens.device(), tokens.device());
-    CHECK_EQ(entry.input.tokens.scalar_type(), tokens.scalar_type());
-    CHECK_EQ(entry.input.positions.scalar_type(), positions.scalar_type());
+    CHECK(tokens.scalar_type() == torch::kInt32 ||
+          tokens.scalar_type() == torch::kInt64);
+    CHECK(positions.scalar_type() == torch::kInt32 ||
+          positions.scalar_type() == torch::kInt64);
     CHECK_EQ(entry.input.table.scalar_type(), table.scalar_type());
     for (size_t index = 0; index < caches.size(); ++index) {
       CHECK_EQ(entry.input.caches[index].data_ptr(), caches[index].data_ptr());
