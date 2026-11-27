@@ -17,6 +17,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <string>
 #include <utility>
 
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/kernels/musa/deepseek_v41_engram_gather.h"
 
@@ -164,7 +165,20 @@ class DeepseekV41EngramEmbedding final {
     CHECK_EQ(hash_ids.size(1), local_heads_ * world_size);
     CHECK_EQ(head_start_,
              local_heads_ * (group_ == nullptr ? 0 : group_->rank()));
-    return parallel_state::gather(local(hash_ids), group_, /*dim=*/1);
+    torch::Tensor loc = local(hash_ids);
+    if (group_ != nullptr && world_size > 1) {
+      torch::Tensor loc_contig = loc.contiguous();
+      if (auto gathered = musa_allgather_custom(group_, loc_contig)) {
+        return gathered
+            ->view({world_size, loc_contig.size(0), local_heads_,
+                    weight_.size(1)})
+            .permute({1, 0, 2, 3})
+            .reshape({loc_contig.size(0), world_size * local_heads_,
+                      weight_.size(1)})
+            .contiguous();
+      }
+    }
+    return parallel_state::gather(loc, group_, /*dim=*/1);
   }
 
  private:

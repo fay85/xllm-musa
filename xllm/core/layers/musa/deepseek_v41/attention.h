@@ -365,8 +365,8 @@ class DeepseekV41Attention final {
       }
     }
     CHECK_EQ(runtime.size(), static_cast<size_t>(num_reqs));
-    auto [query, current_kv, qr] =
-        projection_.prepare(hidden, positions, rope_table);
+    auto [query, current_kv, qr] = projection_.prepare(
+        hidden, positions, rope_table, /*static_verify=*/runtime[0].decode_capacity > 0);
     const auto table_row = [](const torch::Tensor& table, int64_t row) {
       return table.defined() ? table.narrow(0, row, 1) : torch::Tensor{};
     };

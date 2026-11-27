@@ -123,7 +123,7 @@ class DeepseekV41AttentionProjection final {
     check_rotary(positions, table, hidden.size(0));
     torch::DeviceGuard guard(hidden.device());
     if (static_verify && verify_kv_overlap_ != nullptr && hidden.size(0) > 1 &&
-        hidden.size(0) <= 6 && verify_kv_overlap_->can_fork()) {
+        hidden.size(0) <= 24 && verify_kv_overlap_->can_fork()) {
       torch::Tensor key = verify_kv_overlap_->launch(hidden, [&]() {
         return prepare_context_kv(hidden, positions, table);
       });
@@ -296,7 +296,7 @@ class DeepseekV41AttentionProjection final {
     // Experimental Prefill opt-in is bounded to 512 rows and remains OFF
     // after its local numerical check failed. Larger/strided inputs use
     // the defined reference path; decode policy is independent.
-    const bool direct = (direct_rope_table_ && input.size(0) <= 6) ||
+    const bool direct = (direct_rope_table_ && input.size(0) <= 24) ||
                         (prefill_direct_rope_table_ && input.size(0) <= 512);
     if (direct && input.is_contiguous() && positions.is_contiguous() &&
         table.is_contiguous()) {

@@ -54,10 +54,10 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   // Both full-model shapes have an even number of K128 scale blocks. Reject
   // an unsupported shape before launch instead of silently changing strides.
   CHECK_EQ(weight_scale.size(2) % 2, 0);
-  torch::Tensor output =
-      torch::zeros({input.size(0), input.size(1), weight.size(1)},
-                   input.options().dtype(torch::kBFloat16));
   if (library_path.empty()) {
+    torch::Tensor output =
+        torch::zeros({input.size(0), input.size(1), weight.size(1)},
+                     input.options().dtype(torch::kBFloat16));
     // Pure-MUSA fallback when no external MATE W4A8 .so is provided:
     // decode signed INT4 nibbles (low=even, high=odd, two's complement) + K128
     // BF16 weight scales and FP8-E4M3 activations + FP32 group128/per-token scales.
@@ -93,6 +93,9 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
     }
     return output;
   }
+  torch::Tensor output =
+      torch::empty({input.size(0), input.size(1), weight.size(1)},
+                   input.options().dtype(torch::kBFloat16));
   musaDeviceProp properties;
   CHECK(musaGetDeviceProperties(&properties, input.get_device()) ==
         musaSuccess);
