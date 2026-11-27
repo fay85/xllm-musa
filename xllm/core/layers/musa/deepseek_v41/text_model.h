@@ -179,6 +179,61 @@ class DeepseekV41TextModel final {
     CHECK(!cache_only ||
           (bounded_replay_ && decode_capacity == 0 && !owner_attention_ &&
            input_ids.size(0) > replay_window_));
+    const int64_t world =
+        attention_group_ == nullptr ? 1 : attention_group_->world_size();
+    if (decode_capacity == 0 && !owner_attention_ && !cache_only &&
+        auxiliary == nullptr && !prepared_embedding.has_value() && world > 1 &&
+        input_ids.numel() > kDeepseekV41PrefillTileRows &&
+        input_ids.numel() % world != 0) {
+      const int64_t aligned = (input_ids.numel() / world) * world;
+      const int64_t rem = input_ids.numel() - aligned;
+      const int64_t prior = context_length - input_ids.numel();
+      auto slice_engram = [&](int64_t start, int64_t count) {
+        std::vector<std::optional<torch::Tensor>> sliced(engram_rows.size());
+        for (size_t i = 0; i < engram_rows.size(); ++i) {
+          if (engram_rows[i].has_value()) {
+            sliced[i] = engram_rows[i]->narrow(0, start, count);
+          }
+        }
+        return sliced;
+      };
+      const auto head_mask =
+          engram_mask.has_value()
+              ? std::make_optional(engram_mask->narrow(0, 0, aligned))
+              : std::nullopt;
+      const auto tail_mask =
+          engram_mask.has_value()
+              ? std::make_optional(engram_mask->narrow(0, aligned, rem))
+              : std::nullopt;
+      torch::Tensor head_out = forward_with_capture(
+          input_ids.narrow(0, 0, aligned),
+          positions.narrow(0, 0, aligned),
+          caches,
+          swa_table,
+          ratio1_table,
+          ratio2_table,
+          prior + aligned,
+          slice_engram(0, aligned),
+          head_mask,
+          nullptr,
+          /*decode_capacity=*/0);
+      const int64_t head_offset = last_output_row_offset_;
+      torch::Tensor tail_out = forward_with_capture(
+          input_ids.narrow(0, aligned, rem),
+          positions.narrow(0, aligned, rem),
+          caches,
+          swa_table,
+          ratio1_table,
+          ratio2_table,
+          context_length,
+          slice_engram(aligned, rem),
+          tail_mask,
+          nullptr,
+          /*decode_capacity=*/0);
+      CHECK_EQ(last_output_row_offset_, 0);
+      last_output_row_offset_ = head_offset;
+      return torch::cat({head_out, tail_out}, 0);
+    }
     if (prepared_embedding.has_value()) {
       CHECK(owner_attention_);
       CHECK_EQ(prepared_embedding->device(), embedding_.device());
