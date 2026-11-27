@@ -453,7 +453,7 @@ class DeepseekV41Moe final {
       const int64_t local_rows = input.size(0);
       std::optional<torch::Tensor> custom_reduced;
       if (util::get_bool_env("XLLM_DSV41_DP_CUSTOM_AR_REDUCE", true) &&
-          routed.size(0) <= 64) {
+          routed.size(0) <= 256) {
         custom_reduced = musa_allreduce_custom(dp_group, routed);
         if (!custom_reduced.has_value()) {
           custom_reduced = musa_allreduce_tp_custom(ep_group_, routed);

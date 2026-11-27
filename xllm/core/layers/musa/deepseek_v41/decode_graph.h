@@ -45,6 +45,7 @@ struct DeepseekV41DecodeInputs {
   std::vector<std::optional<torch::Tensor>> engram_rows;
   std::optional<torch::Tensor> engram_mask;
   std::optional<torch::Tensor> prepared_embedding;
+  std::vector<int64_t> context_lengths;
 };
 
 // C1 target decoder only. Engram hashing/lookup and the vocabulary head stay
@@ -59,31 +60,31 @@ class DeepseekV41DecodeGraph final {
       std::vector<int64_t> ratios,
       std::function<void()> communication_capture_boundary = {},
       bool enable_3072_bucket = false,
-      bool enable_21504_bucket = false)
+      bool enable_21504_bucket = false,
+      bool enable_41216_bucket = false)
       : communication_capture_boundary_(
             std::move(communication_capture_boundary)),
         ratios_(std::move(ratios)),
         enable_3072_bucket_(enable_3072_bucket),
-        enable_21504_bucket_(enable_21504_bucket) {}
+        enable_21504_bucket_(enable_21504_bucket),
+        enable_41216_bucket_(enable_41216_bucket) {}
 
   bool supports_length(int64_t length) const {
-    return deepseek_v41_decode_capacity(
-               length, enable_3072_bucket_, enable_21504_bucket_) > 0;
+    return deepseek_v41_decode_capacity(length,
+                                        enable_3072_bucket_,
+                                        enable_21504_bucket_,
+                                        enable_41216_bucket_) > 0;
   }
 
   bool has_captured(const DeepseekV41DecodeInputs& input) const {
     if (!supports_length(input.context_length) || input.caches.empty()) {
       return false;
     }
-    const int64_t capacity = deepseek_v41_decode_capacity(
-        input.context_length, enable_3072_bucket_, enable_21504_bucket_);
-    const int64_t swa_block_size = input.caches.front().swa.size(1);
-    const int64_t swa_cap = std::max<int64_t>(capacity, 512);
-    const int64_t swa_columns = (swa_cap + swa_block_size - 1) / swa_block_size;
-    const Key key{capacity,
-                  (input.context_length - input.tokens.numel()) % 2,
-                  swa_columns,
-                  input.tokens.numel()};
+    const int64_t capacity = deepseek_v41_decode_capacity(input.context_length,
+                                                          enable_3072_bucket_,
+                                                          enable_21504_bucket_,
+                                                          enable_41216_bucket_);
+    const Key key = make_key(input, capacity);
     const auto it = entries_.find(key);
     return it != entries_.end() && it->second->graph != nullptr;
   }
@@ -95,24 +96,21 @@ class DeepseekV41DecodeGraph final {
   torch::Tensor run_dp_lockstep(const DeepseekV41DecodeInputs& input,
                                 bool any_needs_capture,
                                 const Forward& forward) {
+    const int64_t num_reqs = effective_num_reqs(input);
     CHECK_GE(input.tokens.numel(), 1);
-    CHECK_LE(input.tokens.numel(), 6);
+    CHECK_LE(input.tokens.numel(), 24);
+    CHECK_EQ(input.tokens.numel() % num_reqs, 0);
+    CHECK_LE(input.tokens.numel() / num_reqs, 6);
     CHECK_EQ(input.positions.numel(), input.tokens.numel());
-    CHECK_GE(input.context_length, input.tokens.numel());
     CHECK_GT(input.context_length, 0);
     CHECK(supports_length(input.context_length));
     CHECK_EQ(input.caches.size(), ratios_.size());
-    const int64_t capacity = deepseek_v41_decode_capacity(
-        input.context_length, enable_3072_bucket_, enable_21504_bucket_);
+    const int64_t capacity = deepseek_v41_decode_capacity(input.context_length,
+                                                          enable_3072_bucket_,
+                                                          enable_21504_bucket_,
+                                                          enable_41216_bucket_);
     CHECK(!input.caches.empty());
-    const int64_t swa_block_size = input.caches.front().swa.size(1);
-    CHECK_GT(swa_block_size, 0);
-    const int64_t swa_cap = std::max<int64_t>(capacity, 512);
-    const int64_t swa_columns = (swa_cap + swa_block_size - 1) / swa_block_size;
-    const Key key{capacity,
-                  (input.context_length - input.tokens.numel()) % 2,
-                  swa_columns,
-                  input.tokens.numel()};
+    const Key key = make_key(input, capacity);
     auto it = entries_.find(key);
     if (it == entries_.end()) {
       auto entry = std::make_unique<Entry>();
@@ -133,24 +131,21 @@ class DeepseekV41DecodeGraph final {
   torch::Tensor run(const DeepseekV41DecodeInputs& input,
                     bool replay_graph,
                     const Forward& forward) {
+    const int64_t num_reqs = effective_num_reqs(input);
     CHECK_GE(input.tokens.numel(), 1);
-    CHECK_LE(input.tokens.numel(), 6);
+    CHECK_LE(input.tokens.numel(), 24);
+    CHECK_EQ(input.tokens.numel() % num_reqs, 0);
+    CHECK_LE(input.tokens.numel() / num_reqs, 6);
     CHECK_EQ(input.positions.numel(), input.tokens.numel());
-    CHECK_GE(input.context_length, input.tokens.numel());
     CHECK_GT(input.context_length, 0);
     CHECK(supports_length(input.context_length));
     CHECK_EQ(input.caches.size(), ratios_.size());
-    const int64_t capacity = deepseek_v41_decode_capacity(
-        input.context_length, enable_3072_bucket_, enable_21504_bucket_);
+    const int64_t capacity = deepseek_v41_decode_capacity(input.context_length,
+                                                          enable_3072_bucket_,
+                                                          enable_21504_bucket_,
+                                                          enable_41216_bucket_);
     CHECK(!input.caches.empty());
-    const int64_t swa_block_size = input.caches.front().swa.size(1);
-    CHECK_GT(swa_block_size, 0);
-    const int64_t swa_cap = std::max<int64_t>(capacity, 512);
-    const int64_t swa_columns = (swa_cap + swa_block_size - 1) / swa_block_size;
-    const Key key{capacity,
-                  (input.context_length - input.tokens.numel()) % 2,
-                  swa_columns,
-                  input.tokens.numel()};
+    const Key key = make_key(input, capacity);
     auto it = entries_.find(key);
     if (it == entries_.end()) {
       auto entry = std::make_unique<Entry>();
@@ -177,7 +172,37 @@ class DeepseekV41DecodeGraph final {
     // Destroy graph before its referenced inputs/output.
     std::unique_ptr<MusaGraphHandle> graph;
   };
-  using Key = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+  // {num_reqs, total_tokens, capacity, parity_key, swa_columns}
+  using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
+
+  static int64_t effective_num_reqs(const DeepseekV41DecodeInputs& input) {
+    return input.context_lengths.empty()
+               ? 1
+               : static_cast<int64_t>(input.context_lengths.size());
+  }
+
+  static Key make_key(const DeepseekV41DecodeInputs& input, int64_t capacity) {
+    const int64_t num_reqs = effective_num_reqs(input);
+    const int64_t total_tokens = input.tokens.numel();
+    const int64_t per_req_q = total_tokens / num_reqs;
+    const int64_t swa_block_size = input.caches.front().swa.size(1);
+    CHECK_GT(swa_block_size, 0);
+    const int64_t swa_cap = std::max<int64_t>(capacity, 512);
+    const int64_t swa_columns = (swa_cap + swa_block_size - 1) / swa_block_size;
+    // For even per_req_q (e.g. q=6 DSPARK verify), pair_pool groups = q/2
+    // regardless of begin parity, avoiding 2^B parity bucket explosion.
+    int64_t parity_key = 0;
+    if (per_req_q % 2 != 0) {
+      if (input.context_lengths.empty()) {
+        parity_key = (input.context_length - per_req_q) & 1;
+      } else {
+        for (int64_t r = 0; r < num_reqs; ++r) {
+          parity_key |= ((input.context_lengths[r] - per_req_q) & 1) << r;
+        }
+      }
+    }
+    return Key{num_reqs, total_tokens, capacity, parity_key, swa_columns};
+  }
 
   static torch::Tensor allocate_table(const torch::Tensor& source,
                                       int64_t capacity,
@@ -187,7 +212,7 @@ class DeepseekV41DecodeGraph final {
     }
     CHECK_GT(block_size, 0);
     const int64_t columns = (capacity + block_size - 1) / block_size;
-    return torch::full({1, columns}, -1, source.options());
+    return torch::full({source.size(0), columns}, -1, source.options());
   }
 
   DeepseekV41DecodeInputs allocate(const DeepseekV41DecodeInputs& input,
@@ -247,7 +272,7 @@ class DeepseekV41DecodeGraph final {
     if (!source.defined()) {
       return;
     }
-    CHECK_EQ(source.size(0), 1);
+    CHECK_EQ(source.size(0), target.size(0));
     CHECK_EQ(source.scalar_type(), target.scalar_type());
     const int64_t count = std::min(target.size(1), source.size(1));
     target.fill_(-1);
@@ -289,6 +314,7 @@ class DeepseekV41DecodeGraph final {
     copy_table(target.ratio1_table, source.ratio1_table);
     copy_table(target.ratio2_table, source.ratio2_table);
     target.context_length = source.context_length;
+    target.context_lengths = source.context_lengths;
     CHECK_EQ(target.engram_rows.size(), source.engram_rows.size());
     for (size_t index = 0; index < source.engram_rows.size(); ++index) {
       copy_optional(target.engram_rows[index], source.engram_rows[index]);
@@ -299,29 +325,39 @@ class DeepseekV41DecodeGraph final {
 
   std::unique_ptr<DeepseekV41StateCheckpoint> snapshot(
       const DeepseekV41DecodeInputs& input) const {
-    auto state = std::make_unique<DeepseekV41StateCheckpoint>(64 * 1024 * 1024);
-    const int64_t tokens = input.tokens.numel();
-    const int64_t position = input.context_length - tokens;
+    const int64_t num_reqs = effective_num_reqs(input);
+    const int64_t per_req_q = input.tokens.numel() / num_reqs;
+    auto state = std::make_unique<DeepseekV41StateCheckpoint>(
+        64 * 1024 * 1024 * num_reqs);
     for (size_t index = 0; index < input.caches.size(); ++index) {
       const auto& cache = input.caches[index];
-      state->add_paged(
-          cache.swa, input.swa_table, position, tokens, /*ring=*/true);
       const int64_t ratio = ratios_[index];
       const torch::Tensor& table =
           ratio == 1 ? input.ratio1_table : input.ratio2_table;
-      if (ratio > 0 && cache.key.defined() && cache.key.numel() > 0) {
-        state->add_paged(cache.key,
-                         table,
-                         position / ratio,
-                         input.context_length / ratio - position / ratio,
-                         /*ring=*/false);
-      }
-      if (ratio > 0 && cache.index.defined() && cache.index.numel() > 0) {
-        state->add_paged(cache.index,
-                         table,
-                         position / ratio,
-                         input.context_length / ratio - position / ratio,
-                         /*ring=*/false);
+      for (int64_t r = 0; r < num_reqs; ++r) {
+        const int64_t ctx = input.context_lengths.empty()
+                                ? input.context_length
+                                : input.context_lengths[r];
+        const int64_t position = ctx - per_req_q;
+        state->add_paged(cache.swa,
+                         input.swa_table.narrow(0, r, 1),
+                         position,
+                         per_req_q,
+                         /*ring=*/true);
+        if (ratio > 0 && cache.key.defined() && cache.key.numel() > 0) {
+          state->add_paged(cache.key,
+                           table.narrow(0, r, 1),
+                           position / ratio,
+                           ctx / ratio - position / ratio,
+                           /*ring=*/false);
+        }
+        if (ratio > 0 && cache.index.defined() && cache.index.numel() > 0) {
+          state->add_paged(cache.index,
+                           table.narrow(0, r, 1),
+                           position / ratio,
+                           ctx / ratio - position / ratio,
+                           /*ring=*/false);
+        }
       }
       if (cache.compressor_kv_state.has_value()) {
         const torch::Tensor blocks = input.swa_table.flatten().contiguous();
@@ -397,6 +433,7 @@ class DeepseekV41DecodeGraph final {
   std::vector<int64_t> ratios_;
   const bool enable_3072_bucket_;
   const bool enable_21504_bucket_;
+  const bool enable_41216_bucket_;
   std::optional<c10::musa::MUSAStream> capture_stream_;
   std::optional<c10::musa::MempoolId_t> pool_;
   std::map<Key, std::unique_ptr<Entry>> entries_;

@@ -348,31 +348,35 @@ class DeepseekV41Attention final {
       const std::vector<int64_t>& context_lengths,
       std::vector<DeepseekV41AttentionRuntime>& runtime) {
     const DeepseekV41ProfileRange range("V41/Attention/batched_decode");
-    const int64_t batch = hidden.size(0);
-    CHECK_GT(batch, 1);
-    CHECK_LE(batch, 64);
-    CHECK_EQ(positions.numel(), batch);
+    const int64_t num_reqs = static_cast<int64_t>(context_lengths.size());
+    CHECK_GT(num_reqs, 1);
+    CHECK_LE(num_reqs, 64);
+    CHECK_EQ(hidden.size(0) % num_reqs, 0);
+    const int64_t per_req_q = hidden.size(0) / num_reqs;
+    CHECK_GE(per_req_q, 1);
+    CHECK_LE(per_req_q, 6);
+    CHECK_EQ(positions.numel(), hidden.size(0));
     CHECK_EQ(swa_table.dim(), 2);
-    CHECK_EQ(swa_table.size(0), batch);
+    CHECK_EQ(swa_table.size(0), num_reqs);
     for (const auto& table : {key_table, index_table}) {
       if (table.defined()) {
         CHECK_EQ(table.dim(), 2);
-        CHECK_EQ(table.size(0), batch);
+        CHECK_EQ(table.size(0), num_reqs);
       }
     }
-    CHECK_EQ(context_lengths.size(), static_cast<size_t>(batch));
-    CHECK_EQ(runtime.size(), static_cast<size_t>(batch));
+    CHECK_EQ(runtime.size(), static_cast<size_t>(num_reqs));
     auto [query, current_kv, qr] =
         projection_.prepare(hidden, positions, rope_table);
     const auto table_row = [](const torch::Tensor& table, int64_t row) {
       return table.defined() ? table.narrow(0, row, 1) : torch::Tensor{};
     };
     std::vector<torch::Tensor> attention;
-    attention.reserve(batch);
-    for (int64_t row = 0; row < batch; ++row) {
-      CHECK_GT(context_lengths[row], 0);
-      attention.emplace_back(attend_prepared(hidden.narrow(0, row, 1),
-                                             positions.narrow(0, row, 1),
+    attention.reserve(num_reqs);
+    for (int64_t row = 0; row < num_reqs; ++row) {
+      CHECK_GE(context_lengths[row], per_req_q);
+      const int64_t off = row * per_req_q;
+      attention.emplace_back(attend_prepared(hidden.narrow(0, off, per_req_q),
+                                             positions.narrow(0, off, per_req_q),
                                              rope_table,
                                              cache,
                                              table_row(swa_table, row),
@@ -380,12 +384,52 @@ class DeepseekV41Attention final {
                                              table_row(index_table, row),
                                              context_lengths[row],
                                              runtime[row],
-                                             query.narrow(0, row, 1),
-                                             current_kv.narrow(0, row, 1),
-                                             qr.narrow(0, row, 1)));
+                                             query.narrow(0, off, per_req_q),
+                                             current_kv.narrow(0, off, per_req_q),
+                                             qr.narrow(0, off, per_req_q)));
     }
     return projection_.project_output(
         torch::cat(attention, 0), positions, rope_table);
+  }
+
+  torch::Tensor forward_draft_block(
+      const torch::Tensor& hidden,
+      const torch::Tensor& positions,
+      const torch::Tensor& rope_table,
+      const torch::Tensor& swa_cache,
+      const torch::Tensor& swa_table,
+      const std::vector<int64_t>& previous_contexts) {
+    CHECK(config_.mode == DeepseekV41AttentionMode::SWA);
+    CHECK_EQ(config_.ratio, 0);
+    const int64_t num_reqs = static_cast<int64_t>(previous_contexts.size());
+    CHECK_GT(num_reqs, 0);
+    CHECK_EQ(swa_table.size(0), num_reqs);
+    CHECK_EQ(hidden.size(0) % num_reqs, 0);
+    const int64_t per_req_q = hidden.size(0) / num_reqs;
+    auto [query, current_kv, ignored_qr] =
+        projection_.prepare(hidden, positions, rope_table);
+    DeepseekV41PagedAttention paged(swa_cache,
+                                    config_.window,
+                                    config_.scale,
+                                    config_.sparse_library_path);
+    if (num_reqs == 1) {
+      const torch::Tensor attention = paged.forward_draft_block(
+          query, current_kv, swa_table, previous_contexts[0], weights_.sink);
+      return projection_.project_output(attention, positions, rope_table);
+    }
+    std::vector<torch::Tensor> parts;
+    parts.reserve(num_reqs);
+    for (int64_t r = 0; r < num_reqs; ++r) {
+      const int64_t off = r * per_req_q;
+      parts.emplace_back(paged.forward_draft_block(
+          query.narrow(0, off, per_req_q),
+          current_kv.narrow(0, off, per_req_q),
+          swa_table.narrow(0, r, 1),
+          previous_contexts[r],
+          weights_.sink));
+    }
+    return projection_.project_output(
+        torch::cat(parts, 0), positions, rope_table);
   }
 
   torch::Tensor forward_draft_block(const torch::Tensor& hidden,
@@ -394,18 +438,12 @@ class DeepseekV41Attention final {
                                     const torch::Tensor& swa_cache,
                                     const torch::Tensor& swa_table,
                                     int64_t previous_context) {
-    CHECK(config_.mode == DeepseekV41AttentionMode::SWA);
-    CHECK_EQ(config_.ratio, 0);
-    auto [query, current_kv, ignored_qr] =
-        projection_.prepare(hidden, positions, rope_table);
-    const torch::Tensor attention =
-        DeepseekV41PagedAttention(swa_cache,
-                                  config_.window,
-                                  config_.scale,
-                                  config_.sparse_library_path)
-            .forward_draft_block(
-                query, current_kv, swa_table, previous_context, weights_.sink);
-    return projection_.project_output(attention, positions, rope_table);
+    return forward_draft_block(hidden,
+                               positions,
+                               rope_table,
+                               swa_cache,
+                               swa_table,
+                               std::vector<int64_t>{previous_context});
   }
 
   torch::Tensor forward_draft_block_static(
@@ -417,16 +455,35 @@ class DeepseekV41Attention final {
       const torch::Tensor& previous_context) {
     CHECK(config_.mode == DeepseekV41AttentionMode::SWA);
     CHECK_EQ(config_.ratio, 0);
+    const int64_t num_reqs = swa_table.size(0);
+    CHECK_GT(num_reqs, 0);
+    CHECK_EQ(previous_context.numel(), num_reqs);
+    CHECK_EQ(hidden.size(0) % num_reqs, 0);
+    const int64_t per_req_q = hidden.size(0) / num_reqs;
     auto [query, current_kv, ignored_qr] =
         projection_.prepare(hidden, positions, rope_table);
-    const torch::Tensor attention =
-        DeepseekV41PagedAttention(swa_cache,
-                                  config_.window,
-                                  config_.scale,
-                                  config_.sparse_library_path)
-            .forward_draft_block_static(
-                query, current_kv, swa_table, previous_context, weights_.sink);
-    return projection_.project_output(attention, positions, rope_table);
+    DeepseekV41PagedAttention paged(swa_cache,
+                                    config_.window,
+                                    config_.scale,
+                                    config_.sparse_library_path);
+    if (num_reqs == 1) {
+      const torch::Tensor attention = paged.forward_draft_block_static(
+          query, current_kv, swa_table, previous_context, weights_.sink);
+      return projection_.project_output(attention, positions, rope_table);
+    }
+    std::vector<torch::Tensor> parts;
+    parts.reserve(num_reqs);
+    for (int64_t r = 0; r < num_reqs; ++r) {
+      const int64_t off = r * per_req_q;
+      parts.emplace_back(paged.forward_draft_block_static(
+          query.narrow(0, off, per_req_q),
+          current_kv.narrow(0, off, per_req_q),
+          swa_table.narrow(0, r, 1),
+          previous_context.narrow(0, r, 1),
+          weights_.sink));
+    }
+    return projection_.project_output(
+        torch::cat(parts, 0), positions, rope_table);
   }
 
   void write_draft_context(const torch::Tensor& hidden,

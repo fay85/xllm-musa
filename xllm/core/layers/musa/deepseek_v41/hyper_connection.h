@@ -115,7 +115,7 @@ class DeepseekV41HyperConnection final {
           util::get_bool_env("XLLM_DSV41_MHC_SMALL_BATCH_FUSION", false);
       const int64_t rows = packed.size(0);
       const bool fuse_rows =
-          rows == 1 || (small_batch_fusion && rows > 1 && rows <= 8);
+          rows == 1 || (small_batch_fusion && rows > 1 && rows <= 32);
       if (rows > kDeepseekV41PrefillTileRows) {
         CHECK_LE(rows, kDeepseekV41PrefillMaxRows);
         const torch::Tensor flat = packed.flatten(1);

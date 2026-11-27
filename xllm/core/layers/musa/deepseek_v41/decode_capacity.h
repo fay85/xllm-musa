@@ -11,7 +11,8 @@ namespace xllm::layer {
 // Length already includes every verification row, not just committed tokens.
 constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
                                                bool middle,
-                                               bool long_context = false) {
+                                               bool long_context = false,
+                                               bool enable_41216 = false) {
   if (length <= 0) {
     return 0;
   }
@@ -23,7 +24,14 @@ constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
   }
   // 20000 input + 1024 output + up to six verification rows; aligned for
   // both compressed-cache ratios and 128-row physical pages.
-  return long_context && length <= 21504 ? 21504 : 0;
+  if (long_context && length <= 21504) {
+    return 21504;
+  }
+  // 32k+1k+6 = 33798 fits in 34816 (272*128); 41216 (322*128) covers up to 40k.
+  if (enable_41216 && length <= 34816) {
+    return 34816;
+  }
+  return enable_41216 && length <= 41216 ? 41216 : 0;
 }
 
 }  // namespace xllm::layer

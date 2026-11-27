@@ -100,16 +100,16 @@ class DeepseekV41DraftModel final {
     return projected;
   }
 
-  torch::Tensor forward(
+  torch::Tensor forward_batched(
       const torch::Tensor& tokens,
       const torch::Tensor& positions,
       const std::vector<torch::Tensor>& swa_caches,
       const torch::Tensor& table,
-      int64_t previous_context,
+      const std::vector<int64_t>& previous_contexts,
       const std::optional<torch::Tensor>& device_context = std::nullopt) {
     CHECK_EQ(tokens.dim(), 1);
     CHECK_GT(tokens.numel(), 0);
-    CHECK_LE(tokens.numel(), 8);
+    CHECK_LE(tokens.numel(), 32);
     CHECK_EQ(positions.numel(), tokens.numel());
     CHECK_EQ(swa_caches.size(), layers_.size());
     CHECK_EQ(tokens.device(), embedding_.device());
@@ -132,13 +132,28 @@ class DeepseekV41DraftModel final {
                                               rope_,
                                               swa_caches[index],
                                               table,
-                                              previous_context,
+                                              previous_contexts,
                                               tokens,
                                               device_context);
     }
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
         hidden.contiguous(), pre_mix.contiguous());
     return deepseek_v41_rms_norm(merged, output_norm_, epsilon_);
+  }
+
+  torch::Tensor forward(
+      const torch::Tensor& tokens,
+      const torch::Tensor& positions,
+      const std::vector<torch::Tensor>& swa_caches,
+      const torch::Tensor& table,
+      int64_t previous_context,
+      const std::optional<torch::Tensor>& device_context = std::nullopt) {
+    return forward_batched(tokens,
+                           positions,
+                           swa_caches,
+                           table,
+                           std::vector<int64_t>{previous_context},
+                           device_context);
   }
 
   torch::Tensor logits(const torch::Tensor& hidden) const {

@@ -25,6 +25,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -131,6 +132,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     decode_21504_bucket_ =
         util::get_bool_env("XLLM_DSV41_DECODE_21504_BUCKET", false);
     CHECK(!decode_21504_bucket_ || full_decode_graph_);
+    decode_41216_bucket_ =
+        util::get_bool_env("XLLM_DSV41_DECODE_41216_BUCKET", false);
+    CHECK(!decode_41216_bucket_ || full_decode_graph_);
     if (static_decode_) {
       CHECK(!native_dspark_ ||
             (selective_spec_commit_ &&
@@ -379,12 +383,14 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                  [this]() { deep_ep_ll_->reset_for_capture(); })
                            : std::function<void()>{},
           decode_3072_bucket_,
-          decode_21504_bucket_);
+          decode_21504_bucket_,
+          decode_41216_bucket_);
       CHECK(native_dspark_ || args_.layers_to_capture().empty());
-      LOG(INFO) << "Native V4.1 fixed-capacity C1 Decode/verify enabled, graph="
-                << full_decode_graph_ << ", rows=1..6, capacities="
+      LOG(INFO) << "Native V4.1 fixed-capacity Decode/verify enabled, graph="
+                << full_decode_graph_ << ", B=1..4, rows=1..24, capacities="
                 << (decode_3072_bucket_ ? "512/3072/4096" : "512/4096")
                 << (decode_21504_bucket_ ? "/21504" : "")
+                << (decode_41216_bucket_ ? "/34816/41216" : "")
                 << "; Prefill stays eager";
     }
     if (!args_.layers_to_capture().empty()) {
@@ -412,29 +418,38 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK(!params.is_spec_verify || native_dspark_);
     CHECK(!params.embedding.input_embedding.defined())
         << "Native V4.1 text only";
-    std::optional<std::vector<int64_t>> context_lengths;
+    std::vector<int64_t> context_lengths;
+    int64_t per_req_q = tokens.numel();
     std::optional<int64_t> q_length;
     std::optional<int64_t> kv_length;
     if (idle_dp_shard) {
       q_length = tokens.numel();
       kv_length = tokens.numel();
+      per_req_q = tokens.numel();
+      context_lengths = {tokens.numel()};
     } else if (batched) {
-      context_lengths = layer::parse_deepseek_v41_decode_batch(
+      auto parsed = layer::parse_deepseek_v41_uniform_batch(
           params.attention.host.q_seq_lens,
           params.attention.host.kv_seq_lens,
           requests,
           tokens.numel());
-      CHECK(context_lengths.has_value())
-          << "Only B2..B64 all-q1 decode is supported; mixed prefill rejected";
+      CHECK(parsed.has_value())
+          << "Only B2..B64 uniform q<=6 decode/verify is supported";
+      per_req_q = parsed->first;
+      context_lengths = std::move(parsed->second);
       q_length = tokens.numel();
       kv_length =
-          *std::max_element(context_lengths->begin(), context_lengths->end());
+          *std::max_element(context_lengths.begin(), context_lengths.end());
     } else {
       CHECK_EQ(requests, 1);
       q_length =
           layer::parse_deepseek_v41_c1_length(params.attention.host.q_seq_lens);
       kv_length = layer::parse_deepseek_v41_c1_length(
           params.attention.host.kv_seq_lens);
+      if (q_length.has_value() && kv_length.has_value()) {
+        per_req_q = q_length.value();
+        context_lengths = {kv_length.value()};
+      }
     }
     CHECK(q_length.has_value() && kv_length.has_value())
         << "Invalid C1 query/context host length metadata";
@@ -509,22 +524,33 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                 swa_table,
                                 ratio1_table,
                                 ratio2_table,
-                                context_length);
+                                requests,
+                                per_req_q,
+                                context_lengths);
     }
     const int64_t orig_tokens_numel = tokens.numel();
     torch::Tensor active_tokens = tokens;
     torch::Tensor active_positions = positions;
+    torch::Tensor active_swa_table = swa_table;
+    torch::Tensor active_ratio1_table = ratio1_table;
+    torch::Tensor active_ratio2_table = ratio2_table;
+    std::vector<int64_t> active_context_lengths = context_lengths;
+    int64_t active_reqs = idle_dp_shard ? 1 : requests;
+    int64_t active_per_req_q = per_req_q;
     int64_t active_context_length = context_length;
-    bool idle_dp_padded = false;
+    bool dp_padded = false;
     std::vector<int32_t> dp_token_nums;
     bool dp_uniform_rows = false;
     if (dp_size() > 1) {
-      // AllGather {actual_rows, is_idle} (64 B total). When all active DP ranks
-      // share a uniform small row count (e.g. q=6 DSPARK verify), locally pad
-      // idle DP dummy shards up to that count so C1-C7 stay dp_uniform_rows=true
-      // and unlock Full Decode Graph + packed IPC AllGather + custom_ar_slice.
+      // AllGather {requests, per_req_q, actual_tokens, is_idle} (128 B).
+      // When all active ranks share uniform active_q <= 6 and max_B <= 4,
+      // locally pad any rank with fewer requests up to max_B (onto reserved
+      // block 0) so C1-C32 stay dp_uniform_rows=true and unlock Full Decode
+      // Graph + packed IPC AllGather + custom_ar_slice.
       const torch::Tensor local_meta = torch::tensor(
-          {static_cast<int32_t>(tokens.numel()),
+          {static_cast<int32_t>(requests),
+           static_cast<int32_t>(per_req_q),
+           static_cast<int32_t>(tokens.numel()),
            static_cast<int32_t>(idle_dp_shard ? 1 : 0)},
           options_.dtype(torch::kInt32));
       const torch::Tensor all_meta =
@@ -533,33 +559,75 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               .contiguous();
       const int32_t* ptr = all_meta.data_ptr<int32_t>();
       dp_token_nums.resize(dp_size());
-      int32_t active_n = -1;
-      bool active_uniform = true;
+      int32_t active_q = -1;
+      int32_t max_b = 0;
+      bool active_uniform_q = true;
       for (int64_t r = 0; r < dp_size(); ++r) {
-        const int32_t n = ptr[r * 2];
-        const bool r_idle = ptr[r * 2 + 1] != 0;
-        dp_token_nums[r] = n;
+        const int32_t r_reqs = ptr[r * 4];
+        const int32_t r_q = ptr[r * 4 + 1];
+        const int32_t r_toks = ptr[r * 4 + 2];
+        const bool r_idle = ptr[r * 4 + 3] != 0;
+        dp_token_nums[r] = r_toks;
         if (!r_idle) {
-          if (active_n < 0) {
-            active_n = n;
-          } else if (active_n != n) {
-            active_uniform = false;
+          max_b = std::max(max_b, r_reqs);
+          if (active_q < 0) {
+            active_q = r_q;
+          } else if (active_q != r_q) {
+            active_uniform_q = false;
           }
         }
       }
-      const bool pad_idle_to_active =
-          active_uniform && active_n > 1 && active_n <= 6;
-      if (pad_idle_to_active) {
+      const bool pad_to_max_b =
+          active_uniform_q && active_q >= 1 && active_q <= 6 && max_b >= 1 &&
+          max_b <= 4 && (active_q > 1 || max_b > 1);
+      if (pad_to_max_b) {
+        const int32_t target_toks = max_b * active_q;
         for (int64_t r = 0; r < dp_size(); ++r) {
-          if (ptr[r * 2 + 1] != 0 && dp_token_nums[r] < active_n) {
-            dp_token_nums[r] = active_n;
-          }
+          dp_token_nums[r] = target_toks;
         }
-        if (idle_dp_shard && orig_tokens_numel < active_n) {
-          active_tokens = torch::zeros({active_n}, tokens.options());
-          active_positions = torch::arange(0, active_n, positions.options());
-          active_context_length = active_n;
-          idle_dp_padded = true;
+        auto pad_table_zeros = [](const torch::Tensor& t, int64_t extra_rows) {
+          if (!t.defined() || extra_rows <= 0) return t;
+          return torch::cat(
+              {t, torch::zeros({extra_rows, t.size(1)}, t.options())}, 0);
+        };
+        if (idle_dp_shard) {
+          active_tokens = torch::zeros({target_toks}, tokens.options());
+          active_positions =
+              torch::arange(0, active_q, positions.options()).repeat({max_b});
+          active_swa_table =
+              torch::zeros({max_b, 1}, options_.dtype(torch::kInt32));
+          if (ratio1_table.defined()) {
+            active_ratio1_table =
+                torch::zeros({max_b, 1}, options_.dtype(torch::kInt32));
+          }
+          if (ratio2_table.defined()) {
+            active_ratio2_table =
+                torch::zeros({max_b, 1}, options_.dtype(torch::kInt32));
+          }
+          active_context_lengths.assign(max_b, active_q);
+          active_reqs = max_b;
+          active_per_req_q = active_q;
+          active_context_length = active_q;
+          dp_padded = (orig_tokens_numel != target_toks);
+        } else if (requests < max_b) {
+          const int64_t pad_b = max_b - requests;
+          const int64_t pad_toks = pad_b * active_q;
+          active_tokens = torch::cat(
+              {tokens, torch::zeros({pad_toks}, tokens.options())}, 0);
+          active_positions = torch::cat(
+              {positions,
+               torch::arange(0, active_q, positions.options()).repeat({pad_b})},
+              0);
+          active_swa_table = pad_table_zeros(swa_table, pad_b);
+          active_ratio1_table = pad_table_zeros(ratio1_table, pad_b);
+          active_ratio2_table = pad_table_zeros(ratio2_table, pad_b);
+          active_context_lengths.insert(
+              active_context_lengths.end(), pad_b, active_q);
+          active_reqs = max_b;
+          active_per_req_q = active_q;
+          active_context_length = std::max(active_context_length,
+                                           static_cast<int64_t>(active_q));
+          dp_padded = true;
         }
       }
       dp_uniform_rows =
@@ -568,6 +636,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                       dp_token_nums.end(),
                       [&](int32_t n) { return n == active_tokens.numel(); });
     }
+    const bool active_batched = active_reqs > 1;
     std::vector<std::optional<torch::Tensor>> engram_rows(kv_caches.size());
     std::optional<torch::Tensor> mask;
     if (engram_hash_) {
@@ -603,25 +672,57 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                               .to(device());
       }
       torch::Tensor hashes;
-      if (batched) {
+      if (idle_dp_shard) {
+        auto [single_hashes, gate_mask] = engram_hash_->forward(
+            active_tokens.narrow(0, 0, active_per_req_q),
+            active_positions.narrow(0, 0, active_per_req_q),
+            active_swa_table.narrow(0, 0, 1),
+            swa.size(1),
+            0,
+            std::nullopt);
+        if (active_reqs > 1) {
+          const int64_t pad_rows = (active_reqs - 1) * active_per_req_q;
+          hashes = torch::cat(
+              {single_hashes,
+               torch::zeros({pad_rows, single_hashes.size(1),
+                             single_hashes.size(2)},
+                            single_hashes.options())},
+              0);
+          mask = torch::cat(
+              {gate_mask, torch::zeros({pad_rows}, gate_mask.options())}, 0);
+        } else {
+          hashes = std::move(single_hashes);
+          mask = std::move(gate_mask);
+        }
+      } else if (batched) {
         std::vector<torch::Tensor> per_request_hashes;
         std::vector<torch::Tensor> per_request_mask;
-        per_request_hashes.reserve(requests);
-        per_request_mask.reserve(requests);
+        per_request_hashes.reserve(requests + 1);
+        per_request_mask.reserve(requests + 1);
         for (int64_t row = 0; row < requests; ++row) {
           const std::optional<torch::Tensor> row_lookback =
               lookback_tensor.has_value()
                   ? std::make_optional(lookback_tensor->narrow(0, row, 1))
                   : std::nullopt;
+          const int64_t off = row * per_req_q;
           auto [row_hashes, row_mask] =
-              engram_hash_->forward(tokens.narrow(0, row, 1),
-                                    positions.narrow(0, row, 1),
+              engram_hash_->forward(tokens.narrow(0, off, per_req_q),
+                                    positions.narrow(0, off, per_req_q),
                                     swa_table.narrow(0, row, 1),
                                     swa.size(1),
-                                    context_lengths.value()[row] - 1,
+                                    context_lengths[row] - per_req_q,
                                     row_lookback);
           per_request_hashes.emplace_back(std::move(row_hashes));
           per_request_mask.emplace_back(std::move(row_mask));
+        }
+        if (active_reqs > requests) {
+          const int64_t pad_rows = (active_reqs - requests) * active_per_req_q;
+          const auto& ref_h = per_request_hashes.front();
+          const auto& ref_m = per_request_mask.front();
+          per_request_hashes.emplace_back(torch::zeros(
+              {pad_rows, ref_h.size(1), ref_h.size(2)}, ref_h.options()));
+          per_request_mask.emplace_back(
+              torch::zeros({pad_rows}, ref_m.options()));
         }
         hashes = torch::cat(per_request_hashes, 0);
         mask = torch::cat(per_request_mask, 0);
@@ -655,14 +756,26 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         mask = torch::cat(mask_tiles, 0);
       } else {
         auto [single_hashes, gate_mask] =
-            engram_hash_->forward(active_tokens,
-                                  active_positions,
+            engram_hash_->forward(tokens,
+                                  positions,
                                   swa_table,
                                   swa.size(1),
-                                  active_context_length - active_tokens.numel(),
+                                  context_length - tokens.numel(),
                                   lookback_tensor);
-        hashes = std::move(single_hashes);
-        mask = std::move(gate_mask);
+        if (active_reqs > 1) {
+          const int64_t pad_rows = (active_reqs - 1) * active_per_req_q;
+          hashes = torch::cat(
+              {single_hashes,
+               torch::zeros({pad_rows, single_hashes.size(1),
+                             single_hashes.size(2)},
+                            single_hashes.options())},
+              0);
+          mask = torch::cat(
+              {gate_mask, torch::zeros({pad_rows}, gate_mask.options())}, 0);
+        } else {
+          hashes = std::move(single_hashes);
+          mask = std::move(gate_mask);
+        }
       }
       if (dp_size() > 1) {
         const torch::Tensor global_hashes =
@@ -717,11 +830,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     bool dp_all_can_graph = false;
     bool dp_any_needs_capture = false;
     const bool local_can_graph =
-        decode_graph_ && !batched &&
+        decode_graph_ &&
         decode_graph_->supports_length(active_context_length) &&
-        (active_tokens.numel() == 1 ||
+        active_reqs >= 1 && active_reqs <= 4 &&
+        (active_per_req_q == 1 ||
          ((params.is_spec_verify || idle_dp_shard) &&
-          active_tokens.numel() <= 6));
+          active_per_req_q <= 6));
     if (dp_size() > 1) {
       dp_guard.emplace(layer::DeepseekV41DpStepContext{
           &parallel_args_, &dp_token_nums, dp_uniform_rows});
@@ -732,13 +846,16 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           layer::DeepseekV41DecodeInputs probe{active_tokens,
                                                active_positions,
                                                caches,
-                                               swa_table,
-                                               ratio1_table,
-                                               ratio2_table,
+                                               active_swa_table,
+                                               active_ratio1_table,
+                                               active_ratio2_table,
                                                active_context_length,
                                                engram_rows,
                                                mask,
-                                               prepared_embedding};
+                                               prepared_embedding,
+                                               active_batched
+                                                   ? active_context_lengths
+                                                   : std::vector<int64_t>{}};
           captured = decode_graph_->has_captured(probe);
         }
         const torch::Tensor vote = torch::tensor(
@@ -757,30 +874,37 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     }
     const bool use_decode_graph =
         dp_size() > 1 ? dp_all_can_graph : local_can_graph;
-    if (batched) {
-      CHECK(!auxiliary_) << "DSpark capture currently requires one request";
-      hidden = model_->forward_batched_decode(tokens,
-                                              positions,
-                                              caches,
-                                              swa_table,
-                                              ratio1_table,
-                                              ratio2_table,
-                                              context_lengths.value(),
-                                              engram_rows,
-                                              mask);
-    } else if (use_decode_graph) {
+    if (use_decode_graph) {
       layer::DeepseekV41DecodeInputs input{active_tokens,
                                            active_positions,
                                            caches,
-                                           swa_table,
-                                           ratio1_table,
-                                           ratio2_table,
+                                           active_swa_table,
+                                           active_ratio1_table,
+                                           active_ratio2_table,
                                            active_context_length,
                                            engram_rows,
                                            mask,
-                                           prepared_embedding};
-      auto run_fn = [this](const layer::DeepseekV41DecodeInputs& value,
-                           int64_t capacity) {
+                                           prepared_embedding,
+                                           active_batched
+                                               ? active_context_lengths
+                                               : std::vector<int64_t>{}};
+      auto run_fn = [this, active_per_req_q](
+                        const layer::DeepseekV41DecodeInputs& value,
+                        int64_t capacity) {
+        if (value.context_lengths.size() > 1) {
+          return model_->forward_batched_decode(value.tokens,
+                                                value.positions,
+                                                value.caches,
+                                                value.swa_table,
+                                                value.ratio1_table,
+                                                value.ratio2_table,
+                                                value.context_lengths,
+                                                value.engram_rows,
+                                                value.engram_mask,
+                                                active_per_req_q,
+                                                auxiliary_.get(),
+                                                capacity);
+        }
         return model_->forward_with_capture(value.tokens,
                                             value.positions,
                                             value.caches,
@@ -800,13 +924,26 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       } else {
         hidden = decode_graph_->run(input, full_decode_graph_, run_fn);
       }
+    } else if (active_batched) {
+      hidden = model_->forward_batched_decode(active_tokens,
+                                              active_positions,
+                                              caches,
+                                              active_swa_table,
+                                              active_ratio1_table,
+                                              active_ratio2_table,
+                                              active_context_lengths,
+                                              engram_rows,
+                                              mask,
+                                              active_per_req_q,
+                                              auxiliary_.get(),
+                                              /*decode_capacity=*/0);
     } else {
       hidden = model_->forward_with_capture(active_tokens,
                                             active_positions,
                                             caches,
-                                            swa_table,
-                                            ratio1_table,
-                                            ratio2_table,
+                                            active_swa_table,
+                                            active_ratio1_table,
+                                            active_ratio2_table,
                                             active_context_length,
                                             engram_rows,
                                             mask,
@@ -824,7 +961,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     }
     ModelOutput output =
         auxiliary_ ? auxiliary_->finalize(hidden) : ModelOutput(hidden);
-    if (idle_dp_padded) {
+    if (dp_padded) {
       output.hidden_states =
           output.hidden_states.narrow(0, 0, orig_tokens_numel);
       if (output.aux_hidden_states.defined()) {
@@ -919,6 +1056,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     ModelInputParams parameters;
     std::string request_id;
     int64_t begin = 0;
+    int64_t per_req_q = 0;
+    uint64_t step_id = 0;
   };
 
   void prepare_speculative_state(
@@ -930,72 +1069,88 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       const torch::Tensor& swa_table,
       const torch::Tensor& c1_table,
       const torch::Tensor& c2_table,
-      int64_t context) {
-    CHECK_EQ(params.execution_batch.num_reqs, 1);
-    if (!params.is_spec_verify && !pending_verification_) {
+      int64_t requests,
+      int64_t per_req_q,
+      const std::vector<int64_t>& context_lengths) {
+    CHECK_GE(requests, 1);
+    ++verify_step_counter_;
+    for (auto it = pending_verifications_.begin();
+         it != pending_verifications_.end();) {
+      if (verify_step_counter_ - it->second->step_id > 32) {
+        it = pending_verifications_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (!params.is_spec_verify && pending_verifications_.empty()) {
       return;
     }
     if (params.meta.is_graph_warmup) {
-      CHECK(!pending_verification_);
+      CHECK(pending_verifications_.empty());
       return;
     }
     if (!params.is_spec_verify && params.embedding.request_ids.empty()) {
-      pending_verification_.reset();
+      pending_verifications_.clear();
       return;
-    }
-    CHECK_EQ(params.embedding.request_ids.size(), 1)
-        << "Native DSpark requires explicit request identity for cache "
-           "rollback";
-    const std::string& request = params.embedding.request_ids.front();
-    const int64_t begin = context - tokens.numel();
-    if (pending_verification_) {
-      if (request != pending_verification_->request_id) {
-        // A P/D import or a new prefill may already own these physical pages.
-        // Never restore a previous request's snapshot over another request.
-        pending_verification_.reset();
-      } else {
-        CHECK(params.is_spec_verify)
-            << "Native DSpark does not support changing to eager mid-request";
-        const int64_t accepted = begin - pending_verification_->begin;
-        CHECK_GT(accepted, 0);
-        CHECK_LE(accepted, pending_verification_->tokens.numel());
-        CHECK_EQ(params.num_accepted_tokens_host.size(), 1);
-        CHECK_EQ(accepted, params.num_accepted_tokens_host.front())
-            << "Accepted scheduler length disagrees with next verification "
-               "position";
-        auto previous = std::move(pending_verification_);
-        if (previous->prefix_checkpoint) {
-          const layer::DeepseekV41ProfileRange range(
-              "V41/DSpark/restore_rejected_suffix");
-          previous->prefix_checkpoint->restore_suffix(accepted);
-        } else {
-          previous->checkpoint->restore();
-          ModelInputParams replay = previous->parameters;
-          replay.is_spec_verify = false;
-          replay.attention.host.q_seq_lens = {0,
-                                              static_cast<int32_t>(accepted)};
-          replay.attention.host.kv_seq_lens = {0, static_cast<int32_t>(begin)};
-          replay.attention.host.q_cu_seq_lens =
-              replay.attention.host.q_seq_lens;
-          replay.num_accepted_tokens_host.clear();
-          replay.num_accepted_tokens = torch::Tensor{};
-          replaying_ = true;
-          forward(previous->tokens.narrow(0, 0, accepted),
-                  previous->positions.narrow(0, 0, accepted),
-                  kv_caches,
-                  replay);
-          replaying_ = false;
-        }
-      }
     }
     if (!params.is_spec_verify) {
+      for (const std::string& req_id : params.embedding.request_ids) {
+        pending_verifications_.erase(req_id);
+      }
       return;
     }
-    CHECK_GT(tokens.numel(), 0);
-    CHECK_LE(tokens.numel(), 6);
+    CHECK_EQ(params.embedding.request_ids.size(), static_cast<size_t>(requests))
+        << "Native DSpark requires explicit request identity for cache "
+           "rollback";
+    CHECK_EQ(context_lengths.size(), static_cast<size_t>(requests));
+    CHECK_GT(per_req_q, 0);
+    CHECK_LE(per_req_q, 6);
+    CHECK(requests == 1 || selective_spec_commit_)
+        << "Batched Native DSpark requires selective_spec_commit";
     CHECK_EQ(caches.size(), static_cast<size_t>(args_.n_layers()));
-    // History uses the same physical SWA slots. It must be bound before the
-    // first checkpoint, and must be restored along with every cache write.
+
+    // 1. Restore rejected suffix for every request that has a pending snapshot.
+    for (int64_t r = 0; r < requests; ++r) {
+      const std::string& request = params.embedding.request_ids[r];
+      auto it = pending_verifications_.find(request);
+      if (it == pending_verifications_.end()) {
+        continue;
+      }
+      auto previous = std::move(it->second);
+      pending_verifications_.erase(it);
+      const int64_t begin = context_lengths[r] - per_req_q;
+      const int64_t accepted = begin - previous->begin;
+      CHECK_GT(accepted, 0);
+      CHECK_LE(accepted, previous->per_req_q);
+      CHECK_EQ(params.num_accepted_tokens_host.size(),
+               static_cast<size_t>(requests));
+      CHECK_EQ(accepted, params.num_accepted_tokens_host[r])
+          << "Accepted scheduler length disagrees with next verification "
+             "position for request=" << request;
+      if (previous->prefix_checkpoint) {
+        const layer::DeepseekV41ProfileRange range(
+            "V41/DSpark/restore_rejected_suffix");
+        previous->prefix_checkpoint->restore_suffix(accepted);
+      } else {
+        CHECK_EQ(requests, 1);
+        previous->checkpoint->restore();
+        ModelInputParams replay = previous->parameters;
+        replay.is_spec_verify = false;
+        replay.attention.host.q_seq_lens = {0, static_cast<int32_t>(accepted)};
+        replay.attention.host.kv_seq_lens = {0, static_cast<int32_t>(begin)};
+        replay.attention.host.q_cu_seq_lens = replay.attention.host.q_seq_lens;
+        replay.num_accepted_tokens_host.clear();
+        replay.num_accepted_tokens = torch::Tensor{};
+        replaying_ = true;
+        forward(previous->tokens.narrow(0, 0, accepted),
+                previous->positions.narrow(0, 0, accepted),
+                kv_caches,
+                replay);
+        replaying_ = false;
+      }
+    }
+
+    // 2. Bind Engram history once before snapshotting any request.
     if (engram_hash_ && (!history_swa_.defined() ||
                          history_swa_.data_ptr() != caches[0].swa.data_ptr() ||
                          history_swa_.sizes() != caches[0].swa.sizes())) {
@@ -1004,106 +1159,122 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                               options_.dtype(torch::kInt32)));
       history_swa_ = swa;
     }
-    auto pending = std::make_unique<PendingVerification>();
-    if (selective_spec_commit_) {
-      pending->prefix_checkpoint =
-          std::make_unique<layer::DeepseekV41PrefixCheckpoint>(
-              begin,
-              tokens.numel(),
-              /*max_bytes=*/64 * 1024 * 1024,
-              fused_spec_snapshot_);
-    } else {
-      pending->checkpoint = std::make_unique<layer::DeepseekV41StateCheckpoint>(
-          /*max_bytes=*/64 * 1024 * 1024);
-    }
+
+    // 3. Snapshot each request's speculative write region.
     const layer::DeepseekV41ProfileRange snapshot_range(
         "V41/DSpark/snapshot_target_state");
-    std::unordered_set<uintptr_t> saved;
-    const auto unique_tensor = [&](const torch::Tensor& value) {
-      return value.defined() && value.numel() > 0 &&
-             saved.insert(reinterpret_cast<uintptr_t>(value.data_ptr())).second;
-    };
-    const auto save_paged = [&](const torch::Tensor& cache,
-                                const torch::Tensor& table,
-                                int64_t ratio,
-                                bool ring) {
-      if (pending->prefix_checkpoint) {
-        pending->prefix_checkpoint->add_paged(cache, table, ratio, ring);
+    for (int64_t r = 0; r < requests; ++r) {
+      const std::string& request = params.embedding.request_ids[r];
+      const int64_t context = context_lengths[r];
+      const int64_t begin = context - per_req_q;
+      const torch::Tensor swa_r = swa_table.narrow(0, r, 1);
+      const torch::Tensor c1_r =
+          c1_table.defined() ? c1_table.narrow(0, r, 1) : torch::Tensor{};
+      const torch::Tensor c2_r =
+          c2_table.defined() ? c2_table.narrow(0, r, 1) : torch::Tensor{};
+      auto pending = std::make_unique<PendingVerification>();
+      if (selective_spec_commit_) {
+        pending->prefix_checkpoint =
+            std::make_unique<layer::DeepseekV41PrefixCheckpoint>(
+                begin,
+                per_req_q,
+                /*max_bytes=*/64 * 1024 * 1024,
+                fused_spec_snapshot_);
       } else {
-        const int64_t first = begin / ratio;
-        const int64_t count = context / ratio - first;
-        pending->checkpoint->add_paged(cache, table, first, count, ring);
+        pending->checkpoint =
+            std::make_unique<layer::DeepseekV41StateCheckpoint>(
+                /*max_bytes=*/64 * 1024 * 1024);
       }
-    };
-    torch::Tensor state_pages;
-    if (!selective_spec_commit_) {
-      const torch::Tensor rows =
-          torch::arange(tokens.numel(),
-                        swa_table.options().dtype(torch::kInt64)) +
-          begin;
-      const torch::Tensor columns =
-          torch::floor_divide(rows, caches[0].swa.size(1))
-              .remainder(swa_table.size(1));
-      state_pages =
-          swa_table.select(0, 0).index_select(0, columns).contiguous();
-    }
-    const auto save_recurrent = [&](const torch::Tensor& state) {
-      if (pending->prefix_checkpoint) {
-        pending->prefix_checkpoint->add_recurrent(
-            state, swa_table, caches[0].swa.size(1));
-      } else {
-        pending->checkpoint->add_blocks(state, state_pages);
-      }
-    };
-    for (size_t index = 0; index < caches.size(); ++index) {
-      const auto& cache = caches[index];
-      if (unique_tensor(cache.swa)) {
-        save_paged(cache.swa, swa_table, /*ratio=*/1, /*ring=*/true);
-      }
-      const int64_t ratio = args_.compress_ratios()[index];
-      if (ratio > 0) {
-        CHECK(ratio == 1 || ratio == 2);
-        const torch::Tensor& table = ratio == 1 ? c1_table : c2_table;
-        if (unique_tensor(cache.key)) {
-          save_paged(cache.key, table, ratio, /*ring=*/false);
+      std::unordered_set<uintptr_t> saved;
+      const auto unique_tensor = [&](const torch::Tensor& value) {
+        return value.defined() && value.numel() > 0 &&
+               saved.insert(reinterpret_cast<uintptr_t>(value.data_ptr()))
+                   .second;
+      };
+      const auto save_paged = [&](const torch::Tensor& cache,
+                                  const torch::Tensor& table,
+                                  int64_t ratio,
+                                  bool ring) {
+        if (pending->prefix_checkpoint) {
+          pending->prefix_checkpoint->add_paged(cache, table, ratio, ring);
+        } else {
+          const int64_t first = begin / ratio;
+          const int64_t count = context / ratio - first;
+          pending->checkpoint->add_paged(cache, table, first, count, ring);
         }
-        if (unique_tensor(cache.index)) {
-          save_paged(cache.index, table, ratio, /*ring=*/false);
+      };
+      torch::Tensor state_pages;
+      if (!selective_spec_commit_) {
+        const torch::Tensor rows =
+            torch::arange(per_req_q, swa_r.options().dtype(torch::kInt64)) +
+            begin;
+        const torch::Tensor columns =
+            torch::floor_divide(rows, caches[0].swa.size(1))
+                .remainder(swa_r.size(1));
+        state_pages = swa_r.select(0, 0).index_select(0, columns).contiguous();
+      }
+      const auto save_recurrent = [&](const torch::Tensor& state) {
+        if (pending->prefix_checkpoint) {
+          pending->prefix_checkpoint->add_recurrent(
+              state, swa_r, caches[0].swa.size(1));
+        } else {
+          pending->checkpoint->add_blocks(state, state_pages);
+        }
+      };
+      for (size_t index = 0; index < caches.size(); ++index) {
+        const auto& cache = caches[index];
+        if (unique_tensor(cache.swa)) {
+          save_paged(cache.swa, swa_r, /*ratio=*/1, /*ring=*/true);
+        }
+        const int64_t ratio = args_.compress_ratios()[index];
+        if (ratio > 0) {
+          CHECK(ratio == 1 || ratio == 2);
+          const torch::Tensor& table = ratio == 1 ? c1_r : c2_r;
+          if (unique_tensor(cache.key)) {
+            save_paged(cache.key, table, ratio, /*ring=*/false);
+          }
+          if (unique_tensor(cache.index)) {
+            save_paged(cache.index, table, ratio, /*ring=*/false);
+          }
+        }
+        if (cache.compressor_kv_state.has_value() &&
+            unique_tensor(cache.compressor_kv_state.value())) {
+          save_recurrent(cache.compressor_kv_state.value());
+        }
+        if (cache.compressor_score_state.has_value() &&
+            unique_tensor(cache.compressor_score_state.value())) {
+          save_recurrent(cache.compressor_score_state.value());
         }
       }
-      if (cache.compressor_kv_state.has_value() &&
-          unique_tensor(cache.compressor_kv_state.value())) {
-        save_recurrent(cache.compressor_kv_state.value());
+      if (engram_hash_) {
+        const torch::Tensor& swa = caches[0].swa;
+        save_paged(engram_hash_->history().view({swa.size(0), swa.size(1), 1}),
+                   swa_r,
+                   /*ratio=*/1,
+                   /*ring=*/true);
       }
-      if (cache.compressor_score_state.has_value() &&
-          unique_tensor(cache.compressor_score_state.value())) {
-        save_recurrent(cache.compressor_score_state.value());
+      if (!selective_spec_commit_) {
+        pending->tokens = tokens.clone();
+        pending->positions = positions.clone();
+        pending->parameters = params;
+        for (auto& table : pending->parameters.multi_block_tables) {
+          table = table.clone();
+        }
       }
+      pending->request_id = request;
+      pending->begin = begin;
+      pending->per_req_q = per_req_q;
+      pending->step_id = verify_step_counter_;
+      LOG_FIRST_N(INFO, 1) << "Native DSpark target checkpoint bytes="
+                           << (pending->prefix_checkpoint
+                                   ? pending->prefix_checkpoint->saved_bytes()
+                                   : pending->checkpoint->saved_bytes())
+                           << "; selective_commit=" << selective_spec_commit_
+                           << "; rejected writes restored, accepted prefix "
+                           << (selective_spec_commit_ ? "retained"
+                                                      : "replayed eagerly");
+      pending_verifications_[request] = std::move(pending);
     }
-    if (engram_hash_) {
-      const torch::Tensor& swa = caches[0].swa;
-      save_paged(engram_hash_->history().view({swa.size(0), swa.size(1), 1}),
-                 swa_table,
-                 /*ratio=*/1,
-                 /*ring=*/true);
-    }
-    pending->tokens = tokens.clone();
-    pending->positions = positions.clone();
-    pending->parameters = params;
-    for (auto& table : pending->parameters.multi_block_tables) {
-      table = table.clone();
-    }
-    pending->request_id = request;
-    pending->begin = begin;
-    LOG_FIRST_N(INFO, 1) << "Native DSpark target checkpoint bytes="
-                         << (pending->prefix_checkpoint
-                                 ? pending->prefix_checkpoint->saved_bytes()
-                                 : pending->checkpoint->saved_bytes())
-                         << "; selective_commit=" << selective_spec_commit_
-                         << "; rejected writes restored, accepted prefix "
-                         << (selective_spec_commit_ ? "retained"
-                                                    : "replayed eagerly");
-    pending_verification_ = std::move(pending);
   }
   void initialize_speculative_commit_policy() {
     const int32_t policy =
@@ -1989,12 +2160,15 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   bool selective_spec_commit_ = false;
   bool fused_spec_snapshot_ = false;
   bool replaying_ = false;
-  std::unique_ptr<PendingVerification> pending_verification_;
+  std::unordered_map<std::string, std::unique_ptr<PendingVerification>>
+      pending_verifications_;
+  uint64_t verify_step_counter_ = 0;
   std::unique_ptr<AuxHiddenCapture> auxiliary_;
   std::unique_ptr<layer::DeepseekV41TextModel> model_;
   bool static_decode_ = false;
   bool decode_3072_bucket_ = false;
   bool decode_21504_bucket_ = false;
+  bool decode_41216_bucket_ = false;
   bool full_decode_graph_ = false;
   bool replicated_attention_ = false;
   bool owner_attention_ = false;
