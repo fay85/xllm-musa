@@ -350,7 +350,7 @@ class DeepseekV41Attention final {
     const DeepseekV41ProfileRange range("V41/Attention/batched_decode");
     const int64_t batch = hidden.size(0);
     CHECK_GT(batch, 1);
-    CHECK_LE(batch, 8);
+    CHECK_LE(batch, 64);
     CHECK_EQ(positions.numel(), batch);
     CHECK_EQ(swa_table.dim(), 2);
     CHECK_EQ(swa_table.size(0), batch);

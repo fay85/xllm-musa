@@ -410,7 +410,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           requests,
           tokens.numel());
       CHECK(context_lengths.has_value())
-          << "Only B2..B8 all-q1 decode is supported; mixed prefill rejected";
+          << "Only B2..B64 all-q1 decode is supported; mixed prefill rejected";
       q_length = tokens.numel();
       kv_length =
           *std::max_element(context_lengths->begin(), context_lengths->end());

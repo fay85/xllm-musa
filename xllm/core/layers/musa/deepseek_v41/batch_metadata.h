@@ -16,7 +16,7 @@ inline std::optional<std::vector<int64_t>> parse_deepseek_v41_decode_batch(
     const std::vector<int32_t>& context,
     int64_t requests,
     int64_t tokens) {
-  if (requests < 2 || requests > 8 || tokens != requests ||
+  if (requests < 2 || requests > 64 || tokens != requests ||
       query.size() != static_cast<size_t>(requests + 1) ||
       context.size() != static_cast<size_t>(requests + 1) ||
       query.front() != 0 || context.front() != 0) {
