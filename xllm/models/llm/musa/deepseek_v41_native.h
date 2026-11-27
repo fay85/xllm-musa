@@ -509,6 +509,27 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                 ratio2_table,
                                 context_length);
     }
+    std::vector<int32_t> dp_token_nums;
+    bool dp_uniform_rows = false;
+    if (dp_size() > 1) {
+      if (static_cast<int64_t>(params.parallel.dp_global_token_nums.size()) ==
+          dp_size()) {
+        dp_token_nums = params.parallel.dp_global_token_nums;
+      } else {
+        const torch::Tensor local_n = torch::tensor(
+            {static_cast<int32_t>(tokens.numel())},
+            options_.dtype(torch::kInt32));
+        const torch::Tensor all_n =
+            dp_group_->allgather_base_sync(local_n).to(torch::kCPU).contiguous();
+        const int32_t* ptr = all_n.data_ptr<int32_t>();
+        dp_token_nums.assign(ptr, ptr + dp_size());
+      }
+      dp_uniform_rows =
+          tokens.numel() > 0 &&
+          std::all_of(dp_token_nums.begin(),
+                      dp_token_nums.end(),
+                      [&](int32_t n) { return n == tokens.numel(); });
+    }
     std::vector<std::optional<torch::Tensor>> engram_rows(kv_caches.size());
     std::optional<torch::Tensor> mask;
     if (engram_hash_) {
@@ -605,11 +626,32 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         hashes = std::move(single_hashes);
         mask = std::move(gate_mask);
       }
-      for (int64_t layer : args_.engram_layer_ids()) {
-        engram_rows[layer] =
-            engram_tables_[layer]
-                ->lookup(hashes.select(1, engram_indices_[layer]))
-                .flatten(1);
+      if (dp_size() > 1) {
+        const torch::Tensor global_hashes =
+            dp_uniform_rows
+                ? dp_group_->allgather_base_sync(hashes.contiguous())
+                      .flatten(0, 1)
+                : parallel_state::gather(
+                      hashes.contiguous(), dp_group_, dp_token_nums);
+        int64_t dp_row_start = 0;
+        for (int64_t r = 0; r < dp_group_->rank(); ++r) {
+          dp_row_start += dp_token_nums[r];
+        }
+        for (int64_t layer : args_.engram_layer_ids()) {
+          engram_rows[layer] =
+              engram_tables_[layer]
+                  ->lookup(global_hashes.select(1, engram_indices_[layer]))
+                  .narrow(0, dp_row_start, tokens.numel())
+                  .flatten(1)
+                  .contiguous();
+        }
+      } else {
+        for (int64_t layer : args_.engram_layer_ids()) {
+          engram_rows[layer] =
+              engram_tables_[layer]
+                  ->lookup(hashes.select(1, engram_indices_[layer]))
+                  .flatten(1);
+        }
       }
     }
     std::optional<torch::Tensor> prepared_embedding;
@@ -633,8 +675,6 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const bool cache_only = CacheOnly::active();
     CHECK(!cache_only ||
           (skip_intermediate_ced_ && !batched && !params.is_spec_verify));
-    std::vector<int32_t> dp_token_nums;
-    bool dp_uniform_rows = false;
     std::optional<layer::DeepseekV41DpStepGuard> dp_guard;
     bool dp_all_can_graph = false;
     bool dp_any_needs_capture = false;
@@ -644,23 +684,6 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         (tokens.numel() == 1 ||
          (params.is_spec_verify && tokens.numel() <= 6));
     if (dp_size() > 1) {
-      if (static_cast<int64_t>(params.parallel.dp_global_token_nums.size()) ==
-          dp_size()) {
-        dp_token_nums = params.parallel.dp_global_token_nums;
-      } else {
-        const torch::Tensor local_n = torch::tensor(
-            {static_cast<int32_t>(tokens.numel())},
-            options_.dtype(torch::kInt32));
-        const torch::Tensor all_n =
-            dp_group_->allgather_base_sync(local_n).to(torch::kCPU).contiguous();
-        const int32_t* ptr = all_n.data_ptr<int32_t>();
-        dp_token_nums.assign(ptr, ptr + dp_size());
-      }
-      dp_uniform_rows =
-          tokens.numel() > 0 &&
-          std::all_of(dp_token_nums.begin(),
-                      dp_token_nums.end(),
-                      [&](int32_t n) { return n == tokens.numel(); });
       dp_guard.emplace(layer::DeepseekV41DpStepContext{
           &parallel_args_, &dp_token_nums, dp_uniform_rows});
       if (decode_graph_) {
@@ -1781,11 +1804,17 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         state->get_tensor("offsets").to(device()),
         token_map[args_.engram_pad_token_id()].item<int64_t>(),
         engram_hash_aot_path_);
+    ProcessGroup* const engram_group = dp_size() > 1 ? dp_group_ : tp_group_;
+    const int64_t engram_world =
+        engram_group == nullptr ? 1 : engram_group->world_size();
+    const int64_t engram_rank =
+        engram_group == nullptr ? 0 : engram_group->rank();
+    const bool engram_cpu_offload =
+        util::get_bool_env("XLLM_DSV41_ENGRAM_CPU_OFFLOAD", dp_size() > 1);
     const int64_t columns = primes.size(1) * primes.size(2);
-    CHECK_EQ(columns % tp_size(), 0);
-    const int64_t local_heads = columns / tp_size();
-    const int64_t head_start =
-        (tp_group_ == nullptr ? 0 : tp_group_->rank()) * local_heads;
+    CHECK_EQ(columns % engram_world, 0);
+    const int64_t local_heads = columns / engram_world;
+    const int64_t head_start = engram_rank * local_heads;
     for (size_t i = 0; i < layers.size(); ++i) {
       const int64_t index = layers[i];
       CHECK_GE(index, 0);
@@ -1806,15 +1835,29 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       CHECK_EQ(weight.size(1), args_.engram_head_dim());
       CHECK_LE(first + count, weight.size(0));
       CHECK_LE(first + count, scale.size(0));
+      torch::Tensor local_w =
+          weight.narrow(0, first, count).view(torch::kUInt8);
+      torch::Tensor local_s =
+          scale.narrow(0, first, count).view(torch::kUInt8);
+      if (engram_cpu_offload) {
+        local_w = local_w.clone();
+        local_s = local_s.clone();
+      } else {
+        local_w = local_w.to(device());
+        local_s = local_s.to(device());
+      }
+      LOG(INFO) << "Native V4.1 Engram layer=" << index << " rows=" << count
+                << " local_heads=" << local_heads << " world=" << engram_world
+                << " storage=" << (engram_cpu_offload ? "CPU" : "MUSA");
       engram_tables_[index] =
           std::make_unique<layer::DeepseekV41EngramEmbedding>(
-              weight.narrow(0, first, count).view(torch::kUInt8).to(device()),
-              scale.narrow(0, first, count).view(torch::kUInt8).to(device()),
+              std::move(local_w),
+              std::move(local_s),
               first,
               head_start,
               local_heads,
-              tp_group_,
-              engram_aot_path_);
+              engram_group,
+              engram_cpu_offload ? std::string{} : engram_aot_path_);
     }
   }
 

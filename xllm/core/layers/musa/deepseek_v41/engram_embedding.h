@@ -42,7 +42,7 @@ class DeepseekV41EngramEmbedding final {
         group_(group),
         aot_directory_(std::move(aot_directory)) {
     CHECK(weight_.defined() && scales_.defined());
-    CHECK(weight_.device().type() == torch::kPrivateUse1);
+    CHECK(weight_.device().type() == torch::kPrivateUse1 || weight_.is_cpu());
     CHECK_EQ(scales_.device(), weight_.device());
     CHECK_EQ(weight_.scalar_type(), torch::kUInt8);
     CHECK_EQ(scales_.scalar_type(), torch::kUInt8);
@@ -60,31 +60,51 @@ class DeepseekV41EngramEmbedding final {
 
   torch::Tensor local(const torch::Tensor& hash_ids) const {
     CHECK(hash_ids.defined());
-    CHECK_EQ(hash_ids.device(), weight_.device());
+    CHECK(hash_ids.device().type() == torch::kPrivateUse1);
+    CHECK(weight_.is_cpu() || hash_ids.device() == weight_.device());
     CHECK(hash_ids.scalar_type() == torch::kInt32 ||
           hash_ids.scalar_type() == torch::kInt64);
     CHECK_EQ(hash_ids.dim(), 2);
     CHECK_GE(hash_ids.size(1), head_start_ + local_heads_);
-    torch::DeviceGuard guard(weight_.device());
-    const torch::Tensor columns =
-        hash_ids.narrow(1, head_start_, local_heads_).to(torch::kInt64);
-    if (!aot_directory_.empty()) {
-      return kernel::musa::deepseek_v41_engram_gather(weight_,
-                                                      scales_,
-                                                      columns.contiguous(),
-                                                      vocab_start_,
-                                                      aot_directory_)
-          .view({hash_ids.size(0), local_heads_, weight_.size(1)});
+    torch::DeviceGuard guard(hash_ids.device());
+    torch::Tensor owned;
+    torch::Tensor payload;
+    torch::Tensor raw_scale;
+    if (weight_.is_cpu()) {
+      const torch::Tensor columns_cpu =
+          hash_ids.narrow(1, head_start_, local_heads_)
+              .to(torch::kCPU, torch::kInt64)
+              .contiguous();
+      const torch::Tensor owned_cpu =
+          columns_cpu.ge(vocab_start_)
+              .logical_and(columns_cpu.lt(vocab_start_ + weight_.size(0)));
+      const torch::Tensor ids_cpu =
+          (columns_cpu - vocab_start_).clamp(0, weight_.size(0) - 1).flatten();
+      payload = weight_.index_select(0, ids_cpu)
+                    .to(hash_ids.device())
+                    .to(torch::kInt32);
+      raw_scale = scales_.index_select(0, ids_cpu)
+                      .to(hash_ids.device())
+                      .to(torch::kInt32);
+      owned = owned_cpu.to(hash_ids.device());
+    } else {
+      const torch::Tensor columns =
+          hash_ids.narrow(1, head_start_, local_heads_).to(torch::kInt64);
+      if (!aot_directory_.empty()) {
+        return kernel::musa::deepseek_v41_engram_gather(weight_,
+                                                        scales_,
+                                                        columns.contiguous(),
+                                                        vocab_start_,
+                                                        aot_directory_)
+            .view({hash_ids.size(0), local_heads_, weight_.size(1)});
+      }
+      owned = columns.ge(vocab_start_)
+                  .logical_and(columns.lt(vocab_start_ + weight_.size(0)));
+      const torch::Tensor ids =
+          (columns - vocab_start_).clamp(0, weight_.size(0) - 1).flatten();
+      payload = weight_.index_select(0, ids).to(torch::kInt32);
+      raw_scale = scales_.index_select(0, ids).to(torch::kInt32);
     }
-    const torch::Tensor owned =
-        columns.ge(vocab_start_)
-            .logical_and(columns.lt(vocab_start_ + weight_.size(0)));
-    const torch::Tensor ids =
-        (columns - vocab_start_).clamp(0, weight_.size(0) - 1).flatten();
-    const torch::Tensor payload =
-        weight_.index_select(0, ids).to(torch::kInt32);
-    const torch::Tensor raw_scale =
-        scales_.index_select(0, ids).to(torch::kInt32);
     const torch::Tensor magnitude = torch::bitwise_and(payload, 127);
     const torch::Tensor exponent =
         torch::bitwise_and(torch::bitwise_right_shift(magnitude, 3), 15);
