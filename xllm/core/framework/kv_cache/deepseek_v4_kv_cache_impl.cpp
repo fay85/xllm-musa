@@ -173,7 +173,8 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
     const KVCacheShape& kv_cache_shape,
     const KVCacheCreateOptions& create_options,
     BlockType type,
-    int64_t layer_count) {
+    int64_t layer_count)
+    : compressed_block_type_(type) {
   CHECK(kv_cache_shape.has_key_cache_shape())
       << "DeepSeek V4 host kv cache shape must contain pool counts.";
   const std::vector<int64_t>& pool_counts = kv_cache_shape.key_cache_shape();
@@ -204,8 +205,9 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       geometry.compressed_physical_dim(128, block_size);
   const int64_t n_heads = 1;
   const int64_t index_n_heads = 1;
-  const DeepSeekV4CachePolicy cache_policy =
-      get_dsv4_cache_policy(create_options.dtype());
+  const DeepSeekV4CachePolicy cache_policy = get_dsv4_cache_policy(
+      create_options.dtype(),
+      util::is_deepseek_v41_model_type(create_options.model_type()));
 
   // Host tensor shape: device per-block dims with a layer dimension inserted at
   // index 1, i.e. [host_block_count, layer_count, ...per_block_dims].
@@ -392,9 +394,12 @@ BlockTypeTensorMap DeepSeekV4KVCacheImpl::get_block_type_tensors(
         tensor_map.emplace(KVCacheTensorRole::SWA, swa_cache_);
       }
       break;
+    case BlockType::C1:
+    case BlockType::C2:
     case BlockType::C4:
-      if (key_cache_.defined() && key_cache_.numel() > 0 &&
-          index_cache_.defined() && index_cache_.numel() > 0) {
+      if (type == compressed_block_type_ && key_cache_.defined() &&
+          key_cache_.numel() > 0 && index_cache_.defined() &&
+          index_cache_.numel() > 0) {
         tensor_map.emplace(KVCacheTensorRole::KEY, key_cache_);
         tensor_map.emplace(KVCacheTensorRole::INDEX, index_cache_);
         if (indexer_cache_scale_.defined() &&
@@ -405,19 +410,10 @@ BlockTypeTensorMap DeepSeekV4KVCacheImpl::get_block_type_tensors(
       }
       break;
     case BlockType::C128:
-      if (key_cache_.defined() && key_cache_.numel() > 0 &&
+      if (type == compressed_block_type_ && key_cache_.defined() &&
+          key_cache_.numel() > 0 &&
           (!index_cache_.defined() || index_cache_.numel() == 0)) {
         tensor_map.emplace(KVCacheTensorRole::KEY, key_cache_);
-      }
-      break;
-    case BlockType::C1:
-    case BlockType::C2:
-      // V4.1 TOKEN groups: key + index (both model dtype, no index scale).
-      // Only reached by PD / kvcache-store transfer paths today.
-      if (key_cache_.defined() && key_cache_.numel() > 0 &&
-          index_cache_.defined() && index_cache_.numel() > 0) {
-        tensor_map.emplace(KVCacheTensorRole::KEY, key_cache_);
-        tensor_map.emplace(KVCacheTensorRole::INDEX, index_cache_);
       }
       break;
     default:
@@ -492,8 +488,14 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
           ? compress_ratios[static_cast<size_t>(layer_idx)]
           : 1;
 
+  const bool is_v41 =
+      util::is_deepseek_v41_model_type(create_options.model_type())
+#if defined(USE_MUSA)
+      || util::is_deepseek_v41_dspark_model_type(create_options.model_type())
+#endif
+      ;
   const DeepSeekV4CachePolicy cache_policy =
-      get_dsv4_cache_policy(create_options.dtype());
+      get_dsv4_cache_policy(create_options.dtype(), is_v41);
   const std::shared_ptr<KVCacheTensorAllocator> tensor_allocator =
       create_options.tensor_allocator();
 
@@ -501,9 +503,9 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
   const bool use_huge_page_allocator =
       create_options.enable_kv_cache_huge_page_allocator();
 #endif
-  auto allocate_tensor = [&](KVCacheTensorRole role,
-                             const std::vector<int64_t>& dims,
-                             torch::ScalarType dtype) {
+  auto allocate_raw = [&](KVCacheTensorRole role,
+                          const std::vector<int64_t>& dims,
+                          torch::ScalarType dtype) {
 #if defined(USE_NPU)
     if (use_huge_page_allocator) {
       return alloc_npu_huge_page_tensor(dims, dtype, ACL_FORMAT_ND);
@@ -517,13 +519,19 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
         dims, torch::dtype(dtype).device(create_options.device())));
   };
 
+  auto allocate_tensor = [&](KVCacheTensorRole role,
+                             const std::vector<int64_t>& dims,
+                             torch::ScalarType dtype) {
+    torch::Tensor tensor = allocate_raw(role, dims, dtype);
+    tensor.zero_();
+    return tensor;
+  };
+
   // DeepSeek V4.1 (contract §2): the pool vector is positional
   // [swa_count, c2_count, c1_count]; only kv-source layers allocate TOKEN
-  // group tensors (key + index, both in the model dtype — the V4.1 indexer
-  // cache is bf16, NOT cache_policy.index_dtype), all other layers are SWA
-  // only. Ratio-2 kv sources additionally own the fp32 compressor states,
-  // which live in the SWA group (ring slot = pos % block_size).
-  if (util::is_deepseek_v41_model_type(create_options.model_type())) {
+  // group tensors (key + index), all other layers are SWA only. Ratio-2 kv
+  // sources additionally own the fp32 compressor states (fixed 32-row ring).
+  if (is_v41) {
     const int64_t c2_count = pool_counts[1];
     const int64_t c1_count = pool_counts[2];
     const std::vector<int32_t>& kv_source_layer_ids =
@@ -543,18 +551,24 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
       tensors.index_cache = allocate_tensor(
           KVCacheTensorRole::INDEX,
           dsv4_block_shape(c2_count, block_size, index_n_heads, index_head_dim),
-          create_options.dtype());
+          cache_policy.index_dtype);
+      if (cache_policy.has_indexer_cache_scale) {
+        tensors.indexer_cache_scale =
+            allocate_tensor(KVCacheTensorRole::INDEX_SCALE,
+                            {c2_count, block_size, 1},
+                            cache_policy.scale_dtype);
+      }
       tensors.swa_cache = allocate_tensor(
           KVCacheTensorRole::WINDOW,
           dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
           create_options.dtype());
       tensors.compress_kv_state =
           allocate_tensor(KVCacheTensorRole::KV_STATE,
-                          {swa_count, block_size, head_dim},
+                          {swa_count, kDsv41CompressStateRows, head_dim},
                           torch::kFloat32);
       tensors.compress_score_state =
           allocate_tensor(KVCacheTensorRole::SCORE_STATE,
-                          {swa_count, block_size, head_dim},
+                          {swa_count, kDsv41CompressStateRows, head_dim},
                           torch::kFloat32);
     } else if (is_kv_source_layer && compress_ratio == 1) {
       tensors.compressed_block_type = BlockType::C1;
@@ -565,7 +579,13 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
       tensors.index_cache = allocate_tensor(
           KVCacheTensorRole::INDEX,
           dsv4_block_shape(c1_count, block_size, index_n_heads, index_head_dim),
-          create_options.dtype());
+          cache_policy.index_dtype);
+      if (cache_policy.has_indexer_cache_scale) {
+        tensors.indexer_cache_scale =
+            allocate_tensor(KVCacheTensorRole::INDEX_SCALE,
+                            {c1_count, block_size, 1},
+                            cache_policy.scale_dtype);
+      }
       tensors.swa_cache = allocate_tensor(
           KVCacheTensorRole::WINDOW,
           dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
@@ -723,6 +743,8 @@ std::string dsv4_shape_summary(const DeepSeekV4KVCacheTensors& tensors,
   if (tensors.compressed_block_type == BlockType::C2) {
     summary << "key_cache=" << tensor_shape_string(tensors.key_cache)
             << ", index_cache=" << tensor_shape_string(tensors.index_cache)
+            << ", indexer_cache_scale="
+            << tensor_shape_string(tensors.indexer_cache_scale)
             << ", swa_cache=" << tensor_shape_string(tensors.swa_cache)
             << ", compress_kv_state="
             << tensor_shape_string(tensors.compress_kv_state)
@@ -733,6 +755,8 @@ std::string dsv4_shape_summary(const DeepSeekV4KVCacheTensors& tensors,
   if (tensors.compressed_block_type == BlockType::C1) {
     summary << "key_cache=" << tensor_shape_string(tensors.key_cache)
             << ", index_cache=" << tensor_shape_string(tensors.index_cache)
+            << ", indexer_cache_scale="
+            << tensor_shape_string(tensors.indexer_cache_scale)
             << ", swa_cache=" << tensor_shape_string(tensors.swa_cache);
     return summary.str();
   }
