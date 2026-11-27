@@ -300,10 +300,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         util::get_bool_env("XLLM_DSV41_PREFILL_ALLOW_4096", false);
     const bool allow_8192 =
         util::get_bool_env("XLLM_DSV41_PREFILL_ALLOW_8192", false);
-    CHECK_LE(allow_2048 + allow_4096 + allow_8192, 1)
+    const bool allow_10240 =
+        util::get_bool_env("XLLM_DSV41_PREFILL_ALLOW_10240", false);
+    CHECK_LE(allow_2048 + allow_4096 + allow_8192 + allow_10240, 1)
         << "Select one opt-in prefill capacity";
-    const int64_t selected_rows =
-        2048 * allow_2048 + 4096 * allow_4096 + 8192 * allow_8192;
+    const int64_t selected_rows = 2048 * allow_2048 + 4096 * allow_4096 +
+                                  8192 * allow_8192 + 10240 * allow_10240;
     prefill_row_limit_ =
         std::max(selected_rows, layer::kDeepseekV41PrefillTileRows);
     CHECK(prefill_row_limit_ == layer::kDeepseekV41PrefillTileRows ||
@@ -1250,9 +1252,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       }
     }
     CHECK(!enabled ||
-          (tp_size() > 1 && ep_size() == tp_size() &&
+          (((tp_size() > 1 && ep_size() == tp_size()) ||
+            (dp_size() > 1 && ep_size() == dp_size())) &&
            util::get_bool_env("XLLM_MUSA_ENABLE_TP_CUSTOM_AR", true)))
-        << "Decode EP custom requires the enabled full-world TP communicator";
+        << "Decode EP custom requires the enabled full-world TP/DP communicator";
     decode_ep_custom_allreduce_ = enabled;
   }
 
@@ -1584,6 +1587,16 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     moe.prefill_compact_experts =
         !moe.dense &&
         util::get_bool_env("XLLM_DSV41_PREFILL_COMPACT_EXPERTS", false);
+    if (const char* p = std::getenv("XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR");
+        p != nullptr && p[0] != '\0') {
+      CHECK(moe.w4a8_static_activation)
+          << "XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR requires "
+             "XLLM_DSV41_W4A8_STATIC_ACTIVATION=1";
+      CHECK(std::filesystem::is_regular_file(std::filesystem::path(p) /
+                                             "provider-progress.json"))
+          << "Missing provider-progress.json under " << p;
+      moe.prefill_ragged_provider = p;
+    }
     moe.first_expert = (ep_group_ == nullptr ? 0 : ep_group_->rank()) *
                        (args_.n_routed_experts() / ep_size());
     moe.topk = args_.num_experts_per_tok();

@@ -74,6 +74,25 @@ class DeepseekV41W4A8Experts final {
                    prefill_parallel_swiglu_ && input.size(0) > 8);
   }
 
+  torch::Tensor forward_ragged(const torch::Tensor& input,
+                               const torch::Tensor& ids,
+                               const torch::Tensor& route_weights,
+                               const std::string& directory) const {
+    return kernel::musa::deepseek_v41_prefill_ragged_experts(
+        input.contiguous(),
+        ids.contiguous(),
+        route_weights.contiguous(),
+        gate_up_,
+        gate_up_scale_,
+        down_,
+        down_scale_,
+        first_expert_,
+        gate_up_input_scale_,
+        down_input_scale_,
+        limit_,
+        directory);
+  }
+
   torch::Tensor forward_compact(const torch::Tensor& input,
                                 const torch::Tensor& ids,
                                 const torch::Tensor& route_weights) const {
