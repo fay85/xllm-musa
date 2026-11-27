@@ -48,9 +48,11 @@ class ServiceConfig final {
          "max_reconnect_count",
          "num_threads",
          "max_concurrent_requests",
+         "api_key",
          "num_request_handling_threads",
          "num_response_handling_threads",
          "health_check_interval_ms",
+         "enable_native_service_adapter",
          "enable_json_object_output",
          "enable_verbose_trace_log",
          "verbose_trace_log_path",
@@ -73,11 +75,18 @@ class ServiceConfig final {
 
   PROPERTY(int32_t, max_concurrent_requests) = 200;
 
+  // Used only by public HTTP endpoints. Never include this secret in a
+  // startup-config dump or send it to worker nodes.
+  PROPERTY(std::string, api_key);
+
   PROPERTY(int32_t, num_request_handling_threads) = 4;
 
   PROPERTY(int32_t, num_response_handling_threads) = 4;
 
   PROPERTY(int32_t, health_check_interval_ms) = 3000;
+
+  // Off keeps the legacy InstanceMetaInfo registration.
+  PROPERTY(bool, enable_native_service_adapter) = false;
 
   PROPERTY(bool, enable_json_object_output) = true;
 

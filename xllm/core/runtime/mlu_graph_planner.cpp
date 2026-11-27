@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,7 +23,6 @@ limitations under the License.
 #include <functional>
 #include <numeric>
 #include <optional>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -32,7 +31,6 @@ limitations under the License.
 #include "core/runtime/decode_graph_bucket.h"
 
 namespace {
-using xllm::mlu::get_block_capacity;
 using xllm::mlu::GraphLayout;
 
 // Producer steps have no shared state and use the reserved empty schema. Reuse
@@ -94,9 +92,13 @@ bool allows_graph_mode(const xllm::runtime::Options& options,
   if (options.is_draft_engine()) {
     return params.meta.batch_forward_type.is_decode();
   }
-  if (options.enable_speculative_decode() &&
+  const bool supports_target_verify =
       xllm::SpeculativeConfig::is_mtp_algorithm(
-          options.speculative_algorithm()) &&
+          options.speculative_algorithm()) ||
+      (xllm::SpeculativeConfig::is_dflash2_algorithm(
+           options.speculative_algorithm()) &&
+       capabilities.replay_family == xllm::MtpReplayFamily::GLM5);
+  if (options.enable_speculative_decode() && supports_target_verify &&
       capabilities.supports_grouped_mtp_graph) {
     return params.is_spec_verify &&
            params.meta.batch_forward_type.is_chunked_prefill();
@@ -193,21 +195,6 @@ bool supports_grouped_graph(const xllm::runtime::Options& options,
          params.attention.device.new_cache_slots.defined();
 }
 
-bool supports_graph_history(const xllm::ModelInputParams& params,
-                            int64_t graph_max_kv_seq_len,
-                            int32_t block_size) {
-  if (!params.attention.device.block_tables.defined()) {
-    return true;
-  }
-  if (graph_max_kv_seq_len <= 0 || params.meta.kv_max_seq_len < 0 ||
-      params.meta.kv_max_seq_len > graph_max_kv_seq_len) {
-    return false;
-  }
-  return params.meta.kv_max_seq_len == 0 ||
-         params.attention.device.block_tables.size(1) >=
-             get_block_capacity(params.meta.kv_max_seq_len, block_size);
-}
-
 std::optional<GraphLayout> get_graph_layout(
     int64_t tokens,
     const xllm::ModelInputParams& params,
@@ -298,25 +285,14 @@ std::optional<GraphLayout> get_graph_layout(
 
 namespace xllm::mlu {
 
-int64_t get_block_capacity(int64_t max_kv_seq_len, int32_t block_size) {
-  CHECK_GT(max_kv_seq_len, 0);
-  CHECK_GT(block_size, 0);
-  return (max_kv_seq_len + block_size - 1) / block_size;
+std::size_t get_key_size(const GraphKey& key) {
+  std::size_t size = 0;
+  visit_graph_key(key, [&size](int64_t /*value*/) { ++size; });
+  return size;
 }
 
 bool operator==(const GraphKey& lhs, const GraphKey& rhs) {
-  return std::tie(lhs.padded_num_tokens,
-                  lhs.padded_num_reqs,
-                  lhs.attention_row_query_len,
-                  lhs.has_input_embedding,
-                  lhs.multi_block_table_column_counts,
-                  lhs.mtp_topk_schema) ==
-         std::tie(rhs.padded_num_tokens,
-                  rhs.padded_num_reqs,
-                  rhs.attention_row_query_len,
-                  rhs.has_input_embedding,
-                  rhs.multi_block_table_column_counts,
-                  rhs.mtp_topk_schema);
+  return get_key_fields(lhs) == get_key_fields(rhs);
 }
 
 std::size_t GraphKeyHash::operator()(const GraphKey& key) const {
@@ -325,25 +301,12 @@ std::size_t GraphKeyHash::operator()(const GraphKey& key) const {
     seed ^=
         std::hash<int64_t>{}(value) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
   };
-  hash_value(key.padded_num_tokens);
-  hash_value(key.padded_num_reqs);
-  hash_value(key.attention_row_query_len);
-  hash_value(key.has_input_embedding);
-  for (int64_t column_count : key.multi_block_table_column_counts) {
-    hash_value(column_count);
-  }
-  hash_value(key.multi_block_table_column_counts.size());
-  for (int64_t value : key.mtp_topk_schema) {
-    hash_value(value);
-  }
-  hash_value(key.mtp_topk_schema.size());
+  visit_graph_key(key, hash_value);
   return seed;
 }
 
 MluGraphPlanner::MluGraphPlanner(GraphPlannerConfig config)
-    : config_(std::move(config)) {
-  CHECK_GT(config_.options.block_size(), 0);
-}
+    : config_(std::move(config)) {}
 
 GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
   const ModelInputParams& params = step.params;
@@ -371,15 +334,8 @@ GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
   if (layout->padded_num_tokens > config_.max_tokens) {
     return EagerReason::TOKEN_LIMIT;
   }
-  if (config_.capabilities.graph_history ==
-      MtpGraphHistoryPolicy::QWEN_FULL_ATTENTION) {
-    layout->cache_pad_slot = -1;
-  }
-  const int64_t capacity = params.attention.device.block_tables.defined()
-                               ? config_.history_capacity
-                               : 0;
-  if (!supports_graph_history(params, capacity, options.block_size())) {
-    return EagerReason::HISTORY_LIMIT;
+  if (layout->cache_pad_slot == 0) {
+    layout->cache_pad_slot = config_.capabilities.graph_cache_pad_slot;
   }
   GraphKey key;
   key.padded_num_tokens = layout->padded_num_tokens;
@@ -392,18 +348,10 @@ GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
     CHECK_EQ(table.dim(), 2);
     key.multi_block_table_column_counts.push_back(table.size(1));
   }
-  if (key.multi_block_table_column_counts.size() + key.mtp_topk_schema.size() >
-      kMaxGraphKeyLayoutFields) {
+  if (get_key_size(key) > kMaxGraphKeyFields) {
     return EagerReason::UNSUPPORTED_INPUT;
   }
-  const int64_t main_columns =
-      capacity > 0 ? get_block_capacity(capacity, options.block_size()) +
-                         (config_.capabilities.graph_history ==
-                                  MtpGraphHistoryPolicy::QWEN_FULL_ATTENTION
-                              ? 1
-                              : 0)
-                   : 0;
-  return GraphPlan{*layout, std::move(key), capacity, main_columns};
+  return GraphPlan{*layout, std::move(key)};
 }
 
 }  // namespace xllm::mlu

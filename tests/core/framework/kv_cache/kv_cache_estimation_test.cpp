@@ -320,6 +320,9 @@ TEST(KVCacheEstimationTest, DecodePrefixCacheResolvesLinearStateSlots) {
   options.instance_role = InstanceRole::DECODE;
   options.enable_prefix_cache = true;
   options.max_linear_state_cache_slots = 0;
+  // 64 GiB keeps the proportional share above the 1.5x requests below, so
+  // the batch cap is the binding constraint.
+  options.cache_size_in_bytes = 64LL << 30;
 
   for (const auto& [max_seqs, expected_blocks] :
        std::vector<std::pair<int64_t, int64_t>>{{8, 14}, {9, 16}, {128, 194}}) {
@@ -334,6 +337,35 @@ TEST(KVCacheEstimationTest, DecodePrefixCacheResolvesLinearStateSlots) {
   const KVCacheCapacity explicit_capacity =
       estimate_kv_cache_capacity(model_args, options);
   EXPECT_EQ(explicit_capacity.num_linear_state_blocks(), 7);
+}
+
+TEST(KVCacheEstimationTest, DecodePrefixCacheTakesMinOfBatchAndRatio) {
+  ModelArgs model_args = make_linear_attention_args(1);
+  KVCacheEstimateOptions options = make_linear_attention_options();
+  options.instance_role = InstanceRole::DECODE;
+  options.enable_prefix_cache = true;
+  options.max_linear_state_cache_slots = 0;
+  options.cache_size_in_bytes = 1024 * 1024;
+
+  options.max_seqs_per_batch = 0;
+  const KVCacheCapacity ratio_capacity =
+      estimate_kv_cache_capacity(model_args, options);
+
+  // ceil(1.5 * 8) + 2 = 14, below the 1 MiB proportional share.
+  options.max_seqs_per_batch = 8;
+  const KVCacheCapacity small_batch =
+      estimate_kv_cache_capacity(model_args, options);
+  EXPECT_EQ(small_batch.num_linear_state_blocks(), 14);
+  EXPECT_LT(small_batch.num_linear_state_blocks(),
+            ratio_capacity.num_linear_state_blocks());
+
+  // ceil(1.5 * 100000) + 2 exceeds the proportional share, so the ratio wins.
+  options.max_seqs_per_batch = 100000;
+  const KVCacheCapacity large_batch =
+      estimate_kv_cache_capacity(model_args, options);
+  EXPECT_EQ(large_batch.num_linear_state_blocks(),
+            ratio_capacity.num_linear_state_blocks());
+  EXPECT_GT(large_batch.n_blocks(), 0);
 }
 
 #if defined(USE_MLU)
@@ -530,7 +562,12 @@ TEST(KVCacheEstimationTest, ClampsDerivedLinearStateSlotsToCacheBudget) {
 
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
+  options.max_seqs_per_batch = 0;
+  const KVCacheCapacity ratio_capacity =
+      estimate_kv_cache_capacity(model_args, options);
 
+  EXPECT_EQ(capacity.num_linear_state_blocks(),
+            ratio_capacity.num_linear_state_blocks());
   EXPECT_EQ(capacity.num_linear_state_blocks(), 229);
   EXPECT_GT(capacity.n_blocks(), 0);
 }
@@ -1256,14 +1293,37 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV41Pools) {
 
   // Cost model (see estimate_dsv41_kv_cache_cost): every layer pays
   // 128 * 16 * 4 = 8192 B of SWA window per block and the single ratio-2
-  // kv source adds 2 * 128 * 16 * 4 = 16384 B of fp32 kv/score state, so
-  // swa_bytes_per_block = 5 * 8192 + (8192 + 16384) = 65536 B. One TOKEN
-  // block is 128 * (16 + 8) * 4 = 12288 B; a 2-engine-block unit holds one
-  // c2 block plus two c1 blocks = 36864 B.
+  // kv source adds 2 * 32 * 16 * 4 = 4096 B of fp32 kv/score state (the
+  // ring is fixed to kDsv41CompressStateRows = 32 rows), so
+  // swa_bytes_per_block = 5 * 8192 + (8192 + 4096) = 53248 B. One TOKEN
+  // block is 128 * (16 * 4 + 8 * index_dtype_size + scale_bytes): the index
+  // plane follows the platform policy, so NPU keeps int8 codes plus a 2 B
+  // fp16 per-token scale while MLU keeps the model dtype with no scale
+  // (get_dsv4_cache_policy). A 2-engine-block unit holds one c2 block plus
+  // two c1 blocks = 3 * bytes_per_token_block.
   KVCacheEstimateOptions options;
   options.dtype = torch::kFloat32;
   options.kv_cache_dtype = "auto";
-  options.cache_size_in_bytes = /*swa=*/27 * 65536 + /*ten units=*/10 * 36864;
+
+  const DeepSeekV4CachePolicy cache_policy =
+      get_dsv4_cache_policy(options.dtype);
+  const int64_t index_scale_bytes =
+      cache_policy.has_indexer_cache_scale ? cache_policy.scale_dtype_size : 0;
+  const int64_t bytes_per_token_block =
+      128 * (16 * 4 + 8 * cache_policy.index_dtype_size + index_scale_bytes);
+  const int64_t token_unit_bytes = 3 * bytes_per_token_block;
+#if defined(USE_MLU)
+  EXPECT_FALSE(cache_policy.has_indexer_cache_scale);
+  EXPECT_EQ(bytes_per_token_block, 128 * (16 * 4 + 8 * 4));
+#else
+  EXPECT_TRUE(cache_policy.has_indexer_cache_scale);
+  EXPECT_EQ(cache_policy.index_dtype, torch::kInt8);
+  EXPECT_EQ(cache_policy.scale_dtype, torch::kFloat16);
+  EXPECT_EQ(bytes_per_token_block, 128 * (16 * 4 + 8 * 1 + 2));
+#endif
+
+  options.cache_size_in_bytes =
+      /*swa=*/27 * 53248 + /*ten units=*/10 * token_unit_bytes;
   options.block_size = 128;
   options.max_seqs_per_batch = 4;
   options.max_tokens_per_batch = 2176;
@@ -1322,7 +1382,7 @@ TEST(KVCacheEstimationTest, DeepSeekV41RejectsBudgetWithoutTokenCacheUnit) {
   KVCacheEstimateOptions options;
   options.dtype = torch::kFloat32;
   options.kv_cache_dtype = "auto";
-  options.cache_size_in_bytes = /*swa=*/27 * 65536 + /*remaining_bytes=*/1;
+  options.cache_size_in_bytes = /*swa=*/27 * 53248 + /*remaining_bytes=*/1;
   options.block_size = 128;
   options.max_seqs_per_batch = 4;
   options.max_tokens_per_batch = 2176;

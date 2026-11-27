@@ -59,14 +59,21 @@ LinearAttentionKVCacheImpl::LinearAttentionKVCacheImpl(
       << "Host LINEAR cache capacity requires the KV cache shape.";
   const int64_t host_kv_block_count = scale_host_block_count(
       kv_cache_shape.key_cache_shape()[0], create_options.host_blocks_factor());
-  const int64_t host_slot_count = linear_state_block_count(
-      host_kv_block_count,
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
-      create_options.block_size());
+
+  CHECK(!kv_cache_shape.conv_cache_shape().empty());
+  int64_t host_linear_count = 0;
+  if (create_options.is_decode()) {
+    host_linear_count = kv_cache_shape.conv_cache_shape()[0] * 2;
+  } else {
+    const int64_t chunk_size = static_cast<int64_t>(
+        SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill());
+    host_linear_count = prefill_host_linear_block_count(
+        host_kv_block_count, create_options.block_size(), chunk_size);
+  }
 
   host_page_aligned_regions_.reserve(2);
   std::vector<int64_t> host_conv_shape = device_conv_shape;
-  host_conv_shape[0] = host_slot_count;
+  host_conv_shape[0] = host_linear_count;
 #if defined(USE_MUSA)
   constexpr int64_t kConvHistoryAxis = 2;
 #else
@@ -85,7 +92,7 @@ LinearAttentionKVCacheImpl::LinearAttentionKVCacheImpl(
   std::vector<int64_t> host_ssm_shape = device_ssm_shape;
   host_ssm_shape[0] = 1;
   host_ssm_shape.insert(host_ssm_shape.begin(), layer_count);
-  host_ssm_shape.insert(host_ssm_shape.begin(), host_slot_count);
+  host_ssm_shape.insert(host_ssm_shape.begin(), host_linear_count);
   create_host_tensor(host_ssm_shape,
                      create_options.ssm_dtype(),
                      &ssm_cache_,

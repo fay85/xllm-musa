@@ -392,6 +392,25 @@ TEST(MtpAsyncInputBuilderTest, RejectsPageCountBeyondBlockTableWidth) {
                "Expanded KV length exceeds block-table capacity");
 }
 
+TEST(MtpAsyncInputBuilderTest, V41EngramLookbackViewOwnsRequestRows) {
+  if (!Py_IsInitialized()) {
+    setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0", /*overwrite=*/1);
+    Py_InitializeEx(/*initsigs=*/0);
+  }
+  py::gil_scoped_acquire gil;
+  auto metadata = std::make_shared<layer::AttentionMetadata>();
+  metadata->slot_mapping = torch::zeros({2}, torch::kInt32);
+  ModelInputParams params;
+  params.execution_batch.num_reqs = 2;
+  params.embedding.engram_lookback_token_ids = {24, 23, 34, 33};
+  PyAttentionMetadataView view(metadata, params);
+  params.embedding.engram_lookback_token_ids.clear();
+  const torch::Tensor history =
+      view.engram_lookback_token_ids().cast<torch::Tensor>();
+  EXPECT_TRUE(torch::equal(history,
+                           torch::tensor({{24, 23}, {34, 33}}, torch::kInt32)));
+}
+
 TEST(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
   if (!Py_IsInitialized()) {
     setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0", /*overwrite=*/1);
@@ -625,18 +644,24 @@ TEST(MtpAsyncInputBuilderTest, PybindViewDecodeStepStaysKvShardFree) {
 
 TEST(MtpAsyncInputBuilderTest, SharedModulesPointToTargetModel) {
   py::gil_scoped_acquire gil;
-  py::module_ types = py::module_::import("types");
-  py::object target_lm_head = py::module_::import("builtins").attr("object")();
-  py::object target_embedding =
-      py::module_::import("builtins").attr("object")();
-  py::object target_body =
-      types.attr("SimpleNamespace")(py::arg("embed_tokens") = target_embedding);
-  py::object target_model = types.attr("SimpleNamespace")(
-      py::arg("lm_head") = target_lm_head, py::arg("model") = target_body);
-  py::object draft_body =
-      types.attr("SimpleNamespace")(py::arg("embed_tokens") = py::none());
-  py::object draft_model = types.attr("SimpleNamespace")(
-      py::arg("lm_head") = py::none(), py::arg("model") = draft_body);
+  prepend_python_model_path();
+  py::module_ nn = py::module_::import("torch.nn");
+  py::object model_class =
+      py::module_::import("xllm.python.models.base").attr("PyModelBase");
+  py::object target_lm_head = nn.attr("Linear")(py::arg("in_features") = 2,
+                                                py::arg("out_features") = 2);
+  py::object target_embedding = nn.attr("Embedding")(
+      py::arg("num_embeddings") = 4, py::arg("embedding_dim") = 2);
+  py::object target_body = nn.attr("Module")();
+  target_body.attr("embed_tokens") = target_embedding;
+  py::object target_model = model_class();
+  target_model.attr("lm_head") = target_lm_head;
+  target_model.attr("model") = target_body;
+  py::object draft_body = nn.attr("Module")();
+  draft_body.attr("embed_tokens") = py::none();
+  py::object draft_model = model_class();
+  draft_model.attr("lm_head") = py::none();
+  draft_model.attr("model") = draft_body;
 
   ::xllm::detail::share_python_model_weights(draft_model, target_model);
 

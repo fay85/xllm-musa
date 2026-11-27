@@ -1,5 +1,5 @@
 /* Copyright 2025-2026 The xLLM Authors.
-Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
+Copyright 2024 The ScaleLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -30,8 +30,8 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
-#include "runtime/dflash2_worker_impl.h"
-#include "runtime/dflash_worker_impl.h"
+#include "runtime/dflash/dflash2_worker_impl.h"
+#include "runtime/dflash/dflash_worker_impl.h"
 #include "runtime/dit_worker_impl.h"
 #include "runtime/dspark_worker_impl.h"
 #include "runtime/eagle3_worker_impl.h"
@@ -194,12 +194,6 @@ uint32_t Worker::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   return impl_->transfer_kv_blocks(batch_id, std::move(block_transfer_info));
-}
-
-uint32_t Worker::transfer_kv_blocks(
-    const uint64_t batch_id,
-    Slice<BlockTransferInfo>& block_transfer_info) {
-  return impl_->transfer_kv_blocks(batch_id, block_transfer_info);
 }
 
 std::vector<uint8_t> Worker::prefetch_kv_blocks(

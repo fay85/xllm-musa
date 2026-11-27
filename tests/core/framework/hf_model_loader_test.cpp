@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/runtime/options.h"
 #include "core/util/model_config_utils.h"
+#include "models/llm/deepseek_v41.h"
 #include "models/llm/glm5_next_mtp_args.h"
 #if defined(USE_MLU)
 #include "models/llm/mlu/glm5_next_mtp.h"
@@ -993,6 +994,128 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
 }
 #endif
 
+TEST(HFModelLoaderTest, Qwen3DFlash2DraftModelArgsFromOrnithConfig) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3");
+  ASSERT_NE(loader, nullptr);
+
+  // Field subset of jzinno/Ornith-1.5-35B-A3B-DFlash2's draft config.json:
+  // a 6-layer draft whose fc fuses 8 captured target hidden states.
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "architectures": ["DFlash2DraftModel"],
+      "dflash_config": {
+        "block_size": 16,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "mask_token_id": 248077,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+        "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37]
+      },
+      "dtype": "bfloat16",
+      "hidden_size": 2048,
+      "model_type": "qwen3",
+      "num_attention_heads": 32,
+      "num_hidden_layers": 6,
+      "num_key_value_heads": 8,
+      "sliding_window": 4096,
+      "vocab_size": 248320
+    }
+  )json"));
+
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.model_type(), "qwen3");
+  EXPECT_EQ(args.n_layers(), 6);
+  EXPECT_EQ(args.hidden_size(), 2048);
+  EXPECT_EQ(args.dflash2_block_size(), 16);
+  ASSERT_EQ(args.dflash2_target_layer_ids().size(), 8U);
+  EXPECT_EQ(args.dflash2_target_layer_ids().front(), 1);
+  EXPECT_EQ(args.dflash2_target_layer_ids().back(), 37);
+  // Mirrors DFlash2Qwen3ModelImpl's fc in_features: hidden_size *
+  // len(target_layer_ids), not hidden_size * n_layers (6 draft layers vs 8
+  // fused target layers on this checkpoint).
+  EXPECT_EQ(args.hidden_size() *
+                static_cast<int64_t>(args.dflash2_target_layer_ids().size()),
+            16384);
+}
+
+TEST(HFModelLoaderTest, Qwen3DFlash2CaptureLayersKeepLegacyRootPrecedence) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3");
+  ASSERT_NE(loader, nullptr);
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "hidden_size": 2048,
+      "intermediate_size": 6144,
+      "num_attention_heads": 32,
+      "num_hidden_layers": 6,
+      "num_key_value_heads": 8,
+      "vocab_size": 248320,
+      "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37],
+      "dflash_config": {"target_layer_ids": [3]}
+    }
+  )json"));
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  const std::vector<int32_t> expected = {1, 6, 11, 16, 22, 27, 32, 37};
+  EXPECT_EQ(args.dflash2_target_layer_ids(), expected);
+}
+
+TEST(HFModelLoaderTest, Qwen3DFlash2CaptureLayersNormalizeBoundaryIndices) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3");
+  ASSERT_NE(loader, nullptr);
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "hidden_size": 2048,
+      "intermediate_size": 6144,
+      "num_attention_heads": 32,
+      "num_hidden_layers": 6,
+      "num_key_value_heads": 8,
+      "vocab_size": 248320,
+      "eagle_aux_hidden_state_layer_ids": [2, 7, 12, 17, 23, 28, 33, 38]
+    }
+  )json"));
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  const std::vector<int32_t> expected = {1, 6, 11, 16, 22, 27, 32, 37};
+  EXPECT_EQ(args.dflash2_target_layer_ids(), expected);
+}
+
+TEST(HFModelLoaderTest, ModelAndSharedParserHonorCaptureAliases) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3");
+  ASSERT_NE(loader, nullptr);
+  const std::vector<std::string> capture_configs = {
+      R"("dspark_target_layer_ids":[0,3])",
+      R"("target_layer_ids":[0,3])",
+      R"("dflash_config":{"target_layer_ids":[0,3]})",
+      R"("text_config":{"dspark_target_layer_ids":[0,3]})",
+      R"("text_config":{"target_layer_ids":[0,3]})",
+      R"("aux_hidden_state_layer_ids":[1,4])",
+      R"("eagle_aux_hidden_state_layer_ids":[1,4])",
+      R"("text_config":{"aux_hidden_state_layer_ids":[1,4]})",
+      R"("dspark_target_layer_ids":[0,3],"target_layer_ids":[2],
+         "dflash_config":{"target_layer_ids":[5]},
+         "aux_hidden_state_layer_ids":[0])"};
+  for (const std::string& capture_config : capture_configs) {
+    SCOPED_TRACE(capture_config);
+    const std::string json =
+        R"({"hidden_size":2048,"intermediate_size":6144,
+            "num_attention_heads":32,"num_key_value_heads":8,
+            "num_hidden_layers":6,"vocab_size":248320,)" +
+        capture_config + "}";
+    JsonReader reader;
+    ASSERT_TRUE(reader.parse_text(json));
+    ModelArgs args;
+    ASSERT_TRUE(loader(reader, &args));
+    const std::vector<int32_t> expected = {0, 3};
+    EXPECT_EQ(AuxHiddenCapture::read_capture_layer_ids(reader), expected);
+    EXPECT_EQ(args.dflash2_target_layer_ids(), expected);
+  }
+}
+
 TEST(HFModelLoaderTest, Qwen35MtpModelArgsFromDenseConfig) {
   auto loader = ModelRegistry::get_model_args_loader("qwen3_5_mtp");
   ASSERT_NE(loader, nullptr);
@@ -1672,6 +1795,57 @@ TEST(HFModelLoaderTest, RejectMixedPrecisionMalformedRegex) {
     QuantArgs args;
     EXPECT_FALSE(load_quant_cfg(reader, args));
   }
+}
+
+TEST(HFModelLoaderTest, DeepseekV41RejectsInvalidVisionArgs) {
+  auto make_args = [] {
+    ModelArgs args;
+    args.model_type("deepseek_v41");
+    args.n_layers(1);
+    args.compress_ratios({0});
+    args.window_size(128);
+    args.n_routed_experts(1);
+    args.n_activated_experts(1);
+    args.n_hash_layers(0);
+    args.routed_scaling_factor(1.0f);
+    args.swiglu_limit(1.0f);
+    args.scoring_func("softmax");
+    args.index_head_dim(1);
+    args.index_n_heads(1);
+    args.index_topk(1);
+    args.hc_mult(1);
+    args.hc_sinkhorn_iters(0);
+    args.hc_eps(1.0f);
+    args.factor(1.0f);
+    args.rope_scaling_attn_factor(1.0f);
+    args.rope_theta(1.0f);
+    args.compress_rope_theta(1.0f);
+    args.mm_num_hidden_layers(1);
+    args.image_token_id(129264);
+    return args;
+  };
+  const auto policy = build_deepseek_v41_args_policy();
+
+  auto missing_hidden = make_args();
+  EXPECT_DEATH(validate_deepseek_v41_args(missing_hidden, policy),
+               "mm_hidden_size");
+
+  auto missing_patch = make_args();
+  missing_patch.mm_hidden_size(1024);
+  missing_patch.mm_num_attention_heads(16);
+  missing_patch.mm_head_dim(64);
+  missing_patch.mm_intermediate_size(2816);
+  missing_patch.mm_num_channels(3);
+  missing_patch.mm_downsample_ratio(3);
+  missing_patch.mm_projection_dim(5120);
+  missing_patch.mm_rope_theta(10000.0f);
+  EXPECT_DEATH(validate_deepseek_v41_args(missing_patch, policy),
+               "mm_patch_size");
+
+  auto valid = missing_patch;
+  valid.mm_patch_size(14);
+  valid.mm_image_patch_size(14);
+  EXPECT_NO_FATAL_FAILURE(validate_deepseek_v41_args(valid, policy));
 }
 
 }  // namespace xllm

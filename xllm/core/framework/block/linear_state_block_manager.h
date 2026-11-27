@@ -37,12 +37,7 @@ std::optional<size_t> last_decode_step_checkpoint_row(const Sequence& sequence,
 
 class LinearStateBlockManager final : public BlockManagerImpl {
  public:
-  explicit LinearStateBlockManager(uint32_t num_slots,
-                                   int32_t chunk_stride,
-                                   bool enable_prefix_cache = true,
-                                   bool instance_is_decode = false,
-                                   uint32_t num_speculative_tokens = 0,
-                                   bool preserve_decode_checkpoint = false);
+  explicit LinearStateBlockManager(const Options& options);
   ~LinearStateBlockManager() override = default;
 
   std::optional<std::vector<Block>> allocate_for_sequence(
@@ -52,14 +47,6 @@ class LinearStateBlockManager final : public BlockManagerImpl {
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
 
-  using BlockManagerImpl::allocate;
-  Block allocate() override;
-
-  std::vector<Block> allocate_shared(
-      const Slice<int32_t>& token_ids,
-      const Slice<Block>& existed_shared_blocks = {},
-      const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
   void cache(const Slice<int32_t>& token_ids,
              std::vector<Block>& blocks,
              size_t existed_shared_blocks_num = 0,
@@ -68,17 +55,10 @@ class LinearStateBlockManager final : public BlockManagerImpl {
   using BlockManagerImpl::cache;
 
  private:
-  void cache_read_source(Sequence* seq, KVCacheState& kv_state);
-  void retain_read_source(KVCacheState& kv_state);
   std::optional<std::vector<Block>> allocate_prefill(Sequence* seq,
                                                      KVCacheState& kv_state);
   std::optional<std::vector<Block>> allocate_decode(Sequence* seq,
                                                     KVCacheState& kv_state);
-
-  // Host offload consumes a completed Decode checkpoint after both the HBM
-  // and Host leaves finish allocation. Keep the source in the rolling vector
-  // until HierarchyBlockManagerPool moves it into an OffloadBlockPair.
-  bool preserve_decode_checkpoint_ = false;
 
   friend class BlockManagerPoolTestPeer;
 };

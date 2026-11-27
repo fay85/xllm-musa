@@ -15,8 +15,29 @@ limitations under the License.
 
 #include "common/metrics.h"
 
+#include <absl/strings/str_join.h>
+#include <glog/logging.h>
+
 #include <algorithm>
+#include <initializer_list>
 #include <mutex>
+#include <string>
+
+namespace xllm {
+
+void set_multi_gauge_value(bvar::MultiDimension<bvar::Status<double>>& metric,
+                           std::initializer_list<std::string> labels,
+                           double value) {
+  bvar::Status<double>* gauge = metric.get_stats(labels);
+  if (gauge == nullptr) {
+    LOG_EVERY_N(WARNING, 100) << "Failed to update multi gauge for labels "
+                              << absl::StrJoin(labels, ", ");
+    return;
+  }
+  gauge->set_value(value);
+}
+
+}  // namespace xllm
 
 // llm server impl metrics
 DEFINE_COUNTER(request_status_total_ok, "Total number of request status OK");
@@ -74,6 +95,17 @@ DEFINE_GAUGE(prefix_cache_token_hit_rate_perc,
 
 DEFINE_COUNTER(allocate_blocks_latency_seconds,
                "Latency of blocks allocation in seconds");
+DEFINE_COUNTER(linear_prefill_private_write_alloc_failures,
+               "Failed LINEAR prefill private-write allocation attempts");
+DEFINE_COUNTER(
+    linear_decode_private_write_alloc_failures,
+    "Failed LINEAR shared-source decode private-write allocation attempts");
+DEFINE_COUNTER(
+    linear_decode_swap_private_write_alloc_failures,
+    "Failed LINEAR private-write allocation attempts before slot swap");
+DEFINE_COUNTER(linear_decode_shared_write_slot_failures,
+               "LINEAR decode attempts rejected for shared current-write state "
+               "rather than insufficient capacity");
 
 namespace {
 
@@ -167,7 +199,21 @@ DEFINE_COUNTER(json_object_mask_build_constrained_rows_target_total,
                "JSON object constrained rows in target mask builds");
 
 // scheduler metrics
-DEFINE_GAUGE(num_pending_requests, "Number of pending requests in scheduler");
+DEFINE_GAUGE(num_pending_requests,
+             "Requests queued or executing in master preprocessing, sampled "
+             "at scheduler reporting time");
+DEFINE_MULTI_GAUGE_2_LABELS(scheduler_queue_requests,
+                            "queue",
+                            "server_idx",
+                            "Scheduler-owned queue and preparation entries, "
+                            "excluding selected batch requests; asynchronous "
+                            "entries are sampled");
+DEFINE_MULTI_GAUGE(scheduler_waiting_requests,
+                   "server_idx",
+                   "Sampled queued scheduler entries, excluding active "
+                   "dispatch, resource preparation, master preprocessing and "
+                   "selected batches; "
+                   "asynchronous handoff samples are not transactional");
 DEFINE_GAUGE(num_running_requests, "Number of running requests in scheduler");
 DEFINE_GAUGE(num_waiting_requests, "Number of waiting requests in scheduler");
 DEFINE_GAUGE(num_preempted_requests,
@@ -184,11 +230,29 @@ DEFINE_GAUGE(num_online_decode_preempt_offline_requests,
 DEFINE_GAUGE(num_running_sequences, "Number of running sequences");
 
 DEFINE_GAUGE(kv_cache_utilization_perc,
-             "Utilization of the kv cache in percentage");
+             "Minimum DP admission pressure as an unscaled ratio: maximum "
+             "used / minimum capacity across admission leaves; may exceed 1, "
+             "not physical device memory occupancy");
+DEFINE_MULTI_GAUGE(kv_cache_dp_utilization_perc,
+                   "dp_rank",
+                   "DP admission pressure in percent: maximum used / minimum "
+                   "capacity across admission leaves; may exceed 100, not "
+                   "physical device memory occupancy");
+DEFINE_MULTI_GAUGE_2_LABELS(block_type_dp_utilization_perc,
+                            "block_type",
+                            "dp_rank",
+                            "Effective per-leaf block/slot utilization per DP "
+                            "in percent: evictable prefix-cache residents "
+                            "excluded, not physical slot or memory occupancy");
+DEFINE_GAUGE(kv_cache_max_utilization_perc,
+             "Maximum DP admission pressure in percent: maximum used / "
+             "minimum capacity across admission leaves; may exceed 100, not "
+             "physical device memory occupancy");
 DEFINE_GAUGE(num_blocks_in_prefix_cache,
              "Number of blocks in the prefix cache");
-DEFINE_GAUGE(num_free_blocks, "Number of free blocks in the block allocator");
-DEFINE_GAUGE(num_used_blocks, "Effective number of blocks in use");
+DEFINE_GAUGE(num_free_blocks, "Maximum free admission-cache blocks across DP");
+DEFINE_GAUGE(num_used_blocks,
+             "Minimum effective used admission-cache blocks across DP");
 
 DEFINE_COUNTER(scheduling_latency_seconds, "Latency of scheduling in seconds");
 
@@ -196,6 +260,11 @@ DEFINE_COUNTER(num_processing_tokens_total_prompt,
                "Total number of processing prompt tokens");
 DEFINE_COUNTER(num_processing_tokens_total_generated,
                "Total number of processing generated tokens");
+DEFINE_COUNTER(request_input_tokens_total,
+               "Prompt tokens counted once at online request admission");
+DEFINE_COUNTER(request_output_tokens_total,
+               "Confirmed generated tokens in accepted online response deltas, "
+               "including tokens hidden by decoding or stop rules");
 
 DEFINE_HISTOGRAM(num_prompt_tokens_per_request,
                  "Histogram of the prompt token number per request");
@@ -203,9 +272,50 @@ DEFINE_HISTOGRAM(num_prompt_tokens_per_request,
 DEFINE_HISTOGRAM(num_generated_tokens_per_request,
                  "Histogram of the generated token number per request");
 
-// ttft latency histogram
+// Preserve the legacy sequence-local TTFT alongside the request-level metric.
 DEFINE_HISTOGRAM(time_to_first_token_latency_milliseconds,
                  "Histogram of time to first token latency in milliseconds");
+DEFINE_HISTOGRAM(server_time_to_first_token_latency_milliseconds,
+                 "Time from preprocessing admission to scheduler first-token "
+                 "result readiness, or accepted PD ingress handoff ACK, once "
+                 "per request, in milliseconds; excludes detokenization and "
+                 "HTTP delivery");
+// Request-level phase latencies. Microseconds preserve sub-millisecond phases.
+// Only complete local single-output samples enter these recorders.
+DEFINE_HISTOGRAM(xllm_request_ttft_microseconds,
+                 "Request server time-to-first-token latency in microseconds");
+DEFINE_HISTOGRAM(xllm_request_queue_microseconds,
+                 "Request queue-wait latency in microseconds");
+DEFINE_HISTOGRAM(xllm_request_prefill_microseconds,
+                 "Request prefill latency in microseconds");
+DEFINE_HISTOGRAM(xllm_request_decode_microseconds,
+                 "Request decode latency in microseconds");
+DEFINE_HISTOGRAM(xllm_request_tpot_microseconds,
+                 "Request mean time-per-output-token in microseconds");
+// PD samples are separate from complete local requests. Imported upstream
+// Queue/Prefill samples are never re-recorded on Decode.
+DEFINE_MULTI_HISTOGRAM(xllm_pd_request_queue_microseconds,
+                       "role",
+                       "PD role-local admitted-to-first-batch wait in "
+                       "microseconds, independently for prefill and decode");
+DEFINE_MULTI_HISTOGRAM(xllm_pd_request_prefill_microseconds,
+                       "role",
+                       "PD Prefill first-batch-to-first-core-output latency "
+                       "in microseconds, recorded at stage completion");
+DEFINE_MULTI_HISTOGRAM(xllm_pd_request_decode_microseconds,
+                       "role",
+                       "Successful PD Decode local received-token-to-last-core-"
+                       "output latency in microseconds, including local "
+                       "preparation and scheduling waits; final local segment "
+                       "only for OOC migration");
+DEFINE_MULTI_HISTOGRAM(xllm_pd_request_tpot_microseconds,
+                       "role",
+                       "PD local Decode duration per newly committed local "
+                       "token in microseconds; received tokens excluded");
+bvar::MultiDimension<bvar::Adder<int64_t>>
+    MULTI_COUNTER_xllm_request_phase_skipped_total(
+        "xllm_request_phase_skipped_total",
+        {"phase", "reason"});
 // inter token latency histogram
 DEFINE_HISTOGRAM(inter_token_latency_milliseconds,
                  "Histogram of inter token latency in milliseconds");
@@ -231,6 +341,9 @@ DEFINE_COUNTER(server_request_total_limit,
                "Total number of limit request that server processed");
 DEFINE_COUNTER(server_request_total_fail,
                "Total number of fail request that server processed");
+DEFINE_MULTI_COUNTER(api_request_terminal_total,
+                     "outcome",
+                     "Terminal outcome of inference API entries");
 
 DEFINE_GAUGE(num_concurrent_requests,
              "Number of concurrent requests in server");

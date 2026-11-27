@@ -29,12 +29,68 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/speculative_config.h"
 
 namespace xllm {
 namespace {
+
+TEST(ModelConfigJsonTest, SwaBoundedReplayFlagAndHelp) {
+  google::FlagSaver flag_saver;
+  EXPECT_FALSE(ModelConfig().enable_swa_bounded_replay());
+  google::SetCommandLineOption("enable_swa_bounded_replay", "true");
+  ModelConfig enabled;
+  enabled.from_flags();
+  EXPECT_TRUE(enabled.enable_swa_bounded_replay());
+  google::SetCommandLineOption("enable_swa_bounded_replay", "false");
+  ModelConfig disabled;
+  disabled.from_flags();
+  EXPECT_FALSE(disabled.enable_swa_bounded_replay());
+  const auto& names = ModelConfig::option_category().option_names;
+  EXPECT_NE(std::find(names.begin(), names.end(), "enable_swa_bounded_replay"),
+            names.end());
+}
+
+TEST(ModelConfigJsonTest, SwaBoundedReplayIsExplicitOptIn) {
+  google::FlagSaver flag_saver;
+  EXPECT_FALSE(ModelConfig().enable_swa_bounded_replay());
+  {
+    google::FlagSaver enabled_flag_saver;
+    ModelConfig enabled;
+    enabled.from_json(config::parse_json_string(
+        R"json({"enable_swa_bounded_replay":true})json"));
+    EXPECT_TRUE(enabled.enable_swa_bounded_replay());
+    nlohmann::ordered_json output;
+    enabled.append_config_json(output);
+    EXPECT_TRUE(output.at("enable_swa_bounded_replay").get<bool>());
+  }
+  ModelConfig disabled;
+  disabled.from_json(config::parse_json_string(
+      R"json({"enable_swa_bounded_replay":false})json"));
+  EXPECT_FALSE(disabled.enable_swa_bounded_replay());
+}
+
+TEST(SpeculativeConfigValidationTest, AcceptsSupportedAlgorithms) {
+  for (const std::string algorithm :
+       {"MTP", "DFlash", "DFlash2", "DSpark", "Eagle3", "Suffix"}) {
+    SCOPED_TRACE(algorithm);
+    SpeculativeConfig config;
+    config.speculative_algorithm(algorithm);
+    EXPECT_NO_FATAL_FAILURE(config.validate());
+  }
+}
+
+TEST(SpeculativeConfigValidationTest,
+     AllowsProbabilisticSamplingForSupportedAlgorithms) {
+  for (const std::string algorithm : {"MTP", "DFlash2", "Eagle3", "DSpark"}) {
+    SCOPED_TRACE(algorithm);
+    SpeculativeConfig config;
+    config.speculative_algorithm(algorithm);
+    config.draft_sampling_mode("probabilistic");
+    EXPECT_NO_FATAL_FAILURE(config.validate());
+  }
+}
 
 inline constexpr std::string_view kInlineConfig = R"json({
   "block_size": 16,
@@ -43,7 +99,6 @@ inline constexpr std::string_view kInlineConfig = R"json({
   "max_tokens_per_batch": 8192,
   "max_seqs_per_batch": 64,
   "model_impl": "py",
-  "image_max_tokens_num": 384,
   "disable_graph_warmup": true,
   "python_graph_backend": "cudagraphs",
   "enable_fia_decode": true
@@ -140,7 +195,6 @@ class ConfigFlagGuard final {
         old_max_tokens_per_batch_(FLAGS_max_tokens_per_batch),
         old_max_seqs_per_batch_(FLAGS_max_seqs_per_batch),
         old_model_impl_(FLAGS_model_impl),
-        old_image_max_tokens_num_(FLAGS_image_max_tokens_num),
         old_python_model_path_(FLAGS_python_model_path),
         old_disable_graph_warmup_(FLAGS_disable_graph_warmup),
         old_python_graph_backend_(FLAGS_python_graph_backend),
@@ -153,7 +207,6 @@ class ConfigFlagGuard final {
     FLAGS_max_tokens_per_batch = old_max_tokens_per_batch_;
     FLAGS_max_seqs_per_batch = old_max_seqs_per_batch_;
     FLAGS_model_impl = old_model_impl_;
-    FLAGS_image_max_tokens_num = old_image_max_tokens_num_;
     FLAGS_python_model_path = old_python_model_path_;
     FLAGS_disable_graph_warmup = old_disable_graph_warmup_;
     FLAGS_python_graph_backend = old_python_graph_backend_;
@@ -167,7 +220,6 @@ class ConfigFlagGuard final {
   int32_t old_max_tokens_per_batch_;
   int32_t old_max_seqs_per_batch_;
   std::string old_model_impl_;
-  int32_t old_image_max_tokens_num_;
   std::string old_python_model_path_;
   bool old_disable_graph_warmup_;
   std::string old_python_graph_backend_;
@@ -178,12 +230,10 @@ class StartupConfigGuard final {
  public:
   StartupConfigGuard()
       : model_config_(ModelConfig::get_instance()),
-        mm_config_(MultimodalConfig::get_instance()),
         execution_config_(ExecutionConfig::get_instance()),
         kv_cache_config_(KVCacheConfig::get_instance()),
         scheduler_config_(SchedulerConfig::get_instance()),
         old_model_impl_(model_config_.model_impl()),
-        old_image_max_tokens_num_(mm_config_.image_max_tokens_num()),
         old_python_model_path_(model_config_.python_model_path()),
         old_python_graph_backend_(execution_config_.python_graph_backend()),
         old_enable_fia_decode_(execution_config_.enable_fia_decode()),
@@ -197,7 +247,6 @@ class StartupConfigGuard final {
   ~StartupConfigGuard() {
     model_config_.model_impl(old_model_impl_)
         .python_model_path(old_python_model_path_);
-    mm_config_.image_max_tokens_num(old_image_max_tokens_num_);
     execution_config_.python_graph_backend(old_python_graph_backend_)
         .enable_fia_decode(old_enable_fia_decode_);
     kv_cache_config_.block_size(old_block_size_)
@@ -209,12 +258,10 @@ class StartupConfigGuard final {
 
  private:
   ModelConfig& model_config_;
-  MultimodalConfig& mm_config_;
   ExecutionConfig& execution_config_;
   KVCacheConfig& kv_cache_config_;
   SchedulerConfig& scheduler_config_;
   std::string old_model_impl_;
-  int32_t old_image_max_tokens_num_;
   std::string old_python_model_path_;
   std::string old_python_graph_backend_;
   bool old_enable_fia_decode_;
@@ -252,20 +299,33 @@ std::filesystem::path config_test_file_path() {
   return std::filesystem::path("tests/core/framework/config/config_test.json");
 }
 
-TEST(ModelConfigValidationTest, RejectsQwen35PythonSpeculativeDecode) {
+TEST(ModelConfigValidationTest,
+     RejectsUnsupportedQwen35PythonSpeculativeDecode) {
   const std::optional<std::string> error =
       ModelConfig::validate_python_speculative_decode(
-          "python", "qwen3_5_moe_text", "MTP", 4);
+          "python", "qwen3_5_moe_text", "Eagle3", 4);
 
   ASSERT_TRUE(error.has_value());
   EXPECT_NE(error->find("does not support speculative decoding"),
             std::string::npos);
   EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                  "py", "qwen3_5_text", "MTP", 1)
+                  "py", "qwen3_5_text", "Eagle3", 1)
                   .has_value());
 }
 
 TEST(ModelConfigValidationTest, AcceptsSupportedPythonExecutionModes) {
+#if defined(USE_NPU)
+  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
+                   "python", "qwen3_5_moe_text", "MTP", 3)
+                   .has_value());
+  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
+                   "py", "qwen3_5_text", "MTP", 3)
+                   .has_value());
+#else
+  EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
+                  "python", "qwen3_5_text", "MTP", 3)
+                  .has_value());
+#endif
   EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
                    "python", "qwen3_5_text", "MTP", 0)
                    .has_value());
@@ -294,9 +354,6 @@ TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
   ModelConfig model_config;
   model_config.from_json(json);
 
-  MultimodalConfig mm_config;
-  mm_config.from_json(json);
-
   ExecutionConfig execution_config;
   execution_config.from_json(json);
 
@@ -317,7 +374,6 @@ TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
   // recognized via is_python_model_impl(). from_json still mirrors it into the
   // matching gflag.
   EXPECT_EQ(model_config.model_impl(), "py");
-  EXPECT_EQ(mm_config.image_max_tokens_num(), 384);
   EXPECT_TRUE(ModelConfig::is_python_model_impl(model_config.model_impl()));
   // model and python_model_path are command-line-only: from_json neither reads
   // them nor touches their gflags, so both keep their pre-call values.
@@ -468,6 +524,7 @@ TEST(ConfigJsonTest, LoadJsonFileReadsConfigFixture) {
   EXPECT_TRUE(scheduler_config.enable_schedule_overlap());
   EXPECT_DOUBLE_EQ(scheduler_config.prefill_scheduling_memory_usage_threshold(),
                    0.75);
+  EXPECT_EQ(scheduler_config.decode_reserved_tokens_per_request(), 256);
   EXPECT_FALSE(scheduler_config.enable_chunked_prefill());
   EXPECT_EQ(scheduler_config.max_tokens_per_chunk_for_prefill(), 512);
   EXPECT_EQ(scheduler_config.chunked_match_frequency(), 3);
@@ -712,7 +769,6 @@ TEST(ConfigJsonTest, DumpStartupConfigWritesNonDefaultValuesOnly) {
 
   ModelConfig::get_instance().model_impl("python").python_model_path(
       "/tmp/xllm-python-model");
-  MultimodalConfig::get_instance().image_max_tokens_num(384);
   ExecutionConfig::get_instance()
       .python_graph_backend("cudagraphs")
       .enable_fia_decode(true);
@@ -728,7 +784,6 @@ TEST(ConfigJsonTest, DumpStartupConfigWritesNonDefaultValuesOnly) {
   ASSERT_TRUE(std::filesystem::exists(dump_path));
   const nlohmann::ordered_json config_json = read_json_file(dump_path);
   EXPECT_EQ(config_json.at("model_impl").get<std::string>(), "python");
-  EXPECT_EQ(config_json.at("image_max_tokens_num").get<int32_t>(), 384);
   EXPECT_EQ(config_json.at("python_graph_backend").get<std::string>(),
             "cudagraphs");
   EXPECT_TRUE(config_json.at("enable_fia_decode").get<bool>());

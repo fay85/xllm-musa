@@ -51,6 +51,9 @@ struct Options {
   // the number of slots per block, default 128, value must be multiple of 16
   PROPERTY(int32_t, block_size) = 128;
 
+  // Global tokens covered by one main block-table column. Zero uses block_size.
+  PROPERTY(int64_t, block_table_token_span) = 0;
+
   // 0 means that cache size is calculated by available memory
   PROPERTY(int64_t, max_cache_size) = 0;
 
@@ -66,7 +69,9 @@ struct Options {
   // maximum processor cache item count (default 256; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 256;
 
-  // active linear-state slots. 0 derives capacity from the KV cache budget.
+  // Active linear-state slots. 0 uses min(ceil(1.5 * max_seqs_per_batch),
+  // proportional KV cache budget) for Decode with prefix cache, and the
+  // proportional budget otherwise.
   PROPERTY(int64_t, max_linear_state_cache_slots) = 0;
 
   // number of decoding tokens per sequence
@@ -237,6 +242,9 @@ struct Options {
   // Prefetch from kvcache store copy batch size
   PROPERTY(uint32_t, prefetch_batch_size) = 2;
 
+  // Valid LINEAR blocks placed in one prefetch batch.
+  PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
+
   // Maximum idle time for a Store prefetch stream. Zero disables the timeout.
   PROPERTY(uint32_t, prefetch_timeout) = 120000;
 
@@ -277,6 +285,9 @@ struct Options {
   // Index ID for internal server ID, which must be set different values
   // if the model supports multiple version or there are multiple models.
   PROPERTY(int64_t, server_idx) = 0;
+
+  // Rank-independent ATB cache namespace; reserve two offsets per model.
+  PROPERTY(int32_t, comm_buffer_offset) = 0;
 
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;

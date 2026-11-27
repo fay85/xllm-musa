@@ -18,6 +18,7 @@ limitations under the License.
 #include <absl/time/clock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <deque>
 #include <limits>
@@ -32,6 +33,7 @@ limitations under the License.
 #include "continuous_scheduler.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "distributed_runtime/engine.h"
@@ -521,6 +523,156 @@ TEST(SchedulerPolicyTest, AddNewRequestBase) {
   }
 }
 
+TEST(SchedulerPolicyTest, UnifiedDrainRejectsBeforeQueueingRequest) {
+  ContinuousScheduler::Options options =
+      create_scheduler_options(1024, 16, 0, 256, 1, "multi_slo_and_prio");
+  BatchMode mode{
+      .enable_mix_batch = true,
+      .enable_chunked_prefill = true,
+      .priority_strategy = "multi_slo_and_prio",
+  };
+  std::unique_ptr<SchedulerPolicy> policy =
+      create_scheduler_policy(mode, options);
+  FakeEngine engine(16, 128);
+  auto requests =
+      generate_request({16, 16}, {1, 1}, std::nullopt, std::nullopt, 10000);
+  DequeQueue prefill_queue;
+  DequeQueue chunk_queue;
+  DequeQueue decode_queue;
+  std::list<std::shared_ptr<Request>> unified_queue;
+  std::deque<DecodeRestoreEntry> decode_restore_waiting;
+  std::vector<std::shared_ptr<Request>> running_requests;
+  std::vector<Sequence*> running_sequences;
+  std::vector<size_t> running_sequence_budgets;
+  bool last_step_prefill = false;
+  ModelArgs model_args;
+  int32_t reject_calls = 0;
+  SchedulerState state{
+      .prefill_queue = prefill_queue,
+      .chunk_queue = chunk_queue,
+      .decode_queue = decode_queue,
+      .unified_queue = unified_queue,
+      .decode_restore_waiting = decode_restore_waiting,
+      .running_requests = running_requests,
+      .running_sequences = running_sequences,
+      .running_sequences_budgets = running_sequence_budgets,
+      .kv_cache_manager = engine.block_manager_pool(),
+      .profile_manager = nullptr,
+      .response_processor = nullptr,
+      .model_args = model_args,
+      .last_step_prefill = last_step_prefill,
+      .options = options,
+      .min_speculative_tokens_required = 0,
+      .enable_prefix_cache = false,
+      .reject_queued_request =
+          [&](const std::shared_ptr<Request>& request) {
+            ++reject_calls;
+            return request == requests[0];
+          },
+  };
+  folly::MPMCQueue<std::shared_ptr<Request>> request_queue(2);
+  ASSERT_TRUE(request_queue.write(requests[0]));
+  ASSERT_TRUE(request_queue.write(requests[1]));
+
+  state.ingress_request_count = 0;
+  policy->drain_request_queue(state, request_queue);
+  EXPECT_EQ(reject_calls, 0);
+  EXPECT_EQ(request_queue.size(), 2);
+  state.ingress_request_count = 1;
+  policy->drain_request_queue(state, request_queue);
+  EXPECT_EQ(reject_calls, 1);
+  EXPECT_TRUE(unified_queue.empty());
+  EXPECT_EQ(request_queue.size(), 1);
+
+  policy->drain_request_queue(state, request_queue);
+
+  EXPECT_EQ(reject_calls, 2);
+  ASSERT_EQ(unified_queue.size(), 1u);
+  EXPECT_EQ(unified_queue.front(), requests[1]);
+}
+
+TEST(SchedulerPolicyTest, FirstScheduledCarriesRoundStartNotSelectionTime) {
+  class RecordingScheduler final : public ContinuousScheduler {
+   public:
+    using ContinuousScheduler::ContinuousScheduler;
+    RequestTiming::TimePoint round_start() const {
+      return scheduled_timestamp_;
+    }
+    RequestTiming::TimePoint drained_at;
+    std::vector<std::shared_ptr<Request>> late_requests;
+    bool reject_queued_request(
+        const std::shared_ptr<Request>& /*request*/) override {
+      drained_at = RequestTiming::Clock::now();
+      // The real drain callback runs after the ingress/round-clock snapshot.
+      for (auto& request : late_requests) {
+        EXPECT_TRUE(add_request(request));
+      }
+      late_requests.clear();
+      return false;
+    }
+  };
+  for (const bool mix : {false, true}) {
+    ScopedConfigValue<bool> mix_guard(
+        SchedulerConfig::get_instance().enable_mix_batch(), mix);
+    for (const std::string& strategy : {"fcfs", "multi_slo_and_prio"}) {
+      for (const bool returning : {false, true}) {
+        auto options = create_scheduler_options(1024, 16, 0, 256, 1, strategy);
+        FakeEngine engine(64, 128);
+        RecordingScheduler scheduler(&engine, options);
+        auto request =
+            generate_request(
+                {16}, {returning ? 4 : 1}, std::nullopt, std::nullopt, 10000)
+                .front();
+        auto& timing = *request->state().timing;
+        if (returning) {
+          auto& sequence = *request->sequences().front();
+          ASSERT_TRUE(engine.block_manager_pool()->allocate(&sequence));
+          sequence.kv_state().set_kv_cache_tokens_num(16);
+          request->mark_first_scheduled(RequestTiming::TimePoint{});
+          timing.restore_pd(RequestTimingSnapshot{});
+          sequence.append_token(Token(65));
+          timing.record_pd_decode_start(
+              sequence.num_committed_generated_tokens());
+        }
+        const RequestTiming::TimePoint queued_at = RequestTiming::Clock::now();
+        timing.record_queued(queued_at);
+        ASSERT_TRUE(scheduler.add_request(request));
+        const auto late = generate_request(
+            {16, 16}, {1, 1}, std::nullopt, std::nullopt, 10000);
+        scheduler.late_requests = late;
+        const auto batches = scheduler.prepare_batch_test();
+        ASSERT_EQ(batches.front().size(), 1u);
+        const double expected = std::chrono::duration<double, std::milli>(
+                                    scheduler.round_start() - queued_at)
+                                    .count();
+        const auto snapshot = timing.snapshot();
+        const auto sample =
+            returning ? snapshot.pd_queued_time : snapshot.queued_time;
+        ASSERT_TRUE(sample.valid);
+        EXPECT_DOUBLE_EQ(*sample.milliseconds, expected);
+        EXPECT_FALSE(timing.needs_pd_scheduling());
+        EXPECT_GE(scheduler.drained_at, scheduler.round_start());
+        request->mark_first_scheduled(scheduler.round_start() +
+                                      std::chrono::seconds(1));
+        const auto repeated = timing.snapshot();
+        EXPECT_EQ((returning ? repeated.pd_queued_time : repeated.queued_time)
+                      .milliseconds,
+                  sample.milliseconds);
+        for (const auto& arrival : late) {
+          EXPECT_FALSE(arrival->state().timing->snapshot().queued_time.valid);
+        }
+        scheduler.prepare_batch_test();
+        for (const auto& arrival : late) {
+          const auto queue = arrival->state().timing->snapshot().queued_time;
+          ASSERT_TRUE(queue.valid);
+          ASSERT_TRUE(queue.milliseconds.has_value());
+          EXPECT_GE(*queue.milliseconds, 0.0);
+        }
+      }
+    }
+  }
+}
+
 TEST(SchedulerPolicyTest, UnifiedPrefixHitIncludesScheduledSuffixCapacity) {
   ScopedConfigValue<bool> mix_batch_guard(
       SchedulerConfig::get_instance().enable_mix_batch(), true);
@@ -586,6 +738,8 @@ TEST(SchedulerPolicyTest,
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(engine.block_manager_pool(),
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -603,6 +757,7 @@ TEST(SchedulerPolicyTest,
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = false,
+      .decode_admission = &decode_admission,
   };
   for (const bool enable_prefix_cache : {false, true}) {
     state.enable_prefix_cache = enable_prefix_cache;
@@ -660,6 +815,149 @@ TEST(SchedulerPolicyTest, LinearSchedulingPreservesReadSourceAcrossPolicies) {
           sequence->kv_state().set_kv_cache_tokens_num(cached_tokens);
         }
       }
+    }
+  }
+}
+
+TEST(SchedulerPolicyTest, LinearTailPrefillPreservesKvSplitBoundaries) {
+  constexpr int32_t kPhysicalBlockSize = 128;
+  constexpr int32_t kKvSplitSize = 2;
+  constexpr int32_t kEffectiveBlockSize = kPhysicalBlockSize * kKvSplitSize;
+  constexpr int32_t kChunkSize = 8192;
+  ScopedConfigValue<bool> chunked_guard(
+      SchedulerConfig::get_instance().enable_chunked_prefill(), true);
+  ScopedConfigValue<bool> prefix_guard(
+      KVCacheConfig::get_instance().enable_prefix_cache(), true);
+  ScopedConfigValue<bool> mix_guard(
+      SchedulerConfig::get_instance().enable_mix_batch(), false);
+  ScopedConfigValue<int32_t> chunk_guard(
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
+      kChunkSize);
+  ScopedConfigValue<int32_t> cp_guard(ParallelConfig::get_instance().cp_size(),
+                                      kKvSplitSize);
+  ScopedConfigValue<int32_t> split_guard(
+      ParallelConfig::get_instance().kv_split_size(), kKvSplitSize);
+
+  const std::vector<std::tuple<int32_t, std::vector<size_t>>> test_cases = {
+      {8191, {7936, 255}}, {16383, {8192, 7936, 255}}};
+  for (const std::string strategy : {"fcfs", "multi_slo_and_prio"}) {
+    SCOPED_TRACE(strategy);
+    for (const auto& [prompt_tokens, expected_chunks] : test_cases) {
+      SCOPED_TRACE(prompt_tokens);
+      ContinuousScheduler::Options options =
+          create_scheduler_options(kChunkSize, 16, 0, kChunkSize, 1, strategy);
+      // LLM initialization passes a logical block size that already includes
+      // KV split. The tail cap and LINEAR hash chain must use that same size.
+      FakeEngine engine(/*num_blocks=*/128,
+                        /*block_size=*/kEffectiveBlockSize,
+                        /*enable_prefix_cache=*/true,
+                        /*enable_linear_attention=*/true);
+      ContinuousScheduler scheduler(&engine, options);
+      auto requests = generate_request(
+          {prompt_tokens}, {1}, std::nullopt, std::nullopt, 32768);
+      Sequence* sequence = requests.front()->sequences().front().get();
+      scheduler.add_request(requests.front());
+
+      size_t cached_tokens = 0;
+      for (const size_t expected_tokens : expected_chunks) {
+        auto batches = scheduler.prepare_batch_test();
+        ASSERT_EQ(batches.size(), 1u);
+        ASSERT_EQ(batches.front().size(), 1u);
+        ASSERT_EQ(batches.front().get_allowed_max_tokens().front(),
+                  expected_tokens);
+        if (expected_tokens == 255) {
+          const Slice<Block> linear_blocks =
+              sequence->kv_state().blocks(BlockType::LINEAR);
+          ASSERT_EQ(linear_blocks.size(), 2u);
+          sequence->update_block_hashes(kEffectiveBlockSize,
+                                        BlockHasherType::TEXT);
+          const size_t hash_index = cached_tokens / kEffectiveBlockSize - 1;
+          const Slice<XXH3Key> hashes =
+              sequence->block_hashes(kEffectiveBlockSize);
+          ASSERT_LT(hash_index, hashes.size());
+          EXPECT_TRUE(
+              XXH3Key(linear_blocks.front().get_immutable_hash_value()) ==
+              hashes[hash_index]);
+        }
+        cached_tokens += expected_tokens;
+        if (cached_tokens < static_cast<size_t>(prompt_tokens)) {
+          EXPECT_EQ(cached_tokens % kEffectiveBlockSize, 0u);
+          EXPECT_EQ((cached_tokens / kKvSplitSize) % kPhysicalBlockSize, 0u);
+        }
+        sequence->kv_state().set_kv_cache_tokens_num(cached_tokens);
+      }
+      EXPECT_EQ(cached_tokens, static_cast<size_t>(prompt_tokens));
+    }
+  }
+}
+
+TEST(SchedulerPolicyTest, LinearWarmPrefixPrefillPreservesTailCheckpoint) {
+  constexpr int32_t kBlockSize = 128;
+  constexpr int32_t kChunkSize = 8192;
+  constexpr int32_t kPromptTokens = 9314;
+  constexpr size_t kTailCheckpoint = 9216;
+  ScopedConfigValue<bool> chunked_guard(
+      SchedulerConfig::get_instance().enable_chunked_prefill(), true);
+  ScopedConfigValue<bool> prefix_guard(
+      KVCacheConfig::get_instance().enable_prefix_cache(), true);
+  ScopedConfigValue<int32_t> chunk_guard(
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
+      kChunkSize);
+
+  for (const std::string strategy : {"fcfs", "multi_slo_and_prio"}) {
+    SCOPED_TRACE(strategy);
+    for (const bool mix_batch : {false, true}) {
+      SCOPED_TRACE(mix_batch);
+      ScopedConfigValue<bool> mix_guard(
+          SchedulerConfig::get_instance().enable_mix_batch(), mix_batch);
+      ContinuousScheduler::Options options =
+          create_scheduler_options(kChunkSize, 16, 0, kChunkSize, 1, strategy);
+      FakeEngine engine(/*num_blocks=*/128,
+                        kBlockSize,
+                        /*enable_prefix_cache=*/true,
+                        /*enable_linear_attention=*/true);
+
+      auto cached_requests = generate_request(
+          {kChunkSize}, {1}, std::nullopt, std::nullopt, 32768);
+      Sequence* cached_sequence =
+          cached_requests.front()->sequences().front().get();
+      ASSERT_TRUE(engine.block_manager_pool()->allocate(cached_sequence));
+      cached_sequence->kv_state().set_kv_cache_tokens_num(kChunkSize);
+      engine.block_manager_pool()->deallocate(cached_sequence);
+
+      ContinuousScheduler scheduler(&engine, options);
+      auto requests = generate_request(
+          {kPromptTokens}, {1}, std::nullopt, std::nullopt, 32768);
+      Sequence* sequence = requests.front()->sequences().front().get();
+      ASSERT_EQ(sequence->kv_cache_tokens_num(), 0u);
+      scheduler.add_request(requests.front());
+
+      // A deallocated full-stride checkpoint is not restored before the first
+      // chunk budget. That forward takes the whole stride. The next chunk
+      // must still stop at the tail checkpoint, leaving the final 98 tokens
+      // for a separate forward.
+      auto batches = scheduler.prepare_batch_test();
+      ASSERT_EQ(batches.size(), 1u);
+      ASSERT_EQ(batches.front().size(), 1u);
+      ASSERT_EQ(sequence->kv_cache_tokens_num(), 0u);
+      ASSERT_EQ(batches.front().get_allowed_max_tokens().front(),
+                static_cast<size_t>(kChunkSize));
+      sequence->kv_state().set_kv_cache_tokens_num(kChunkSize);
+
+      batches = scheduler.prepare_batch_test();
+      ASSERT_EQ(batches.size(), 1u);
+      ASSERT_EQ(batches.front().size(), 1u);
+      ASSERT_EQ(batches.front().get_allowed_max_tokens().front(), 1024u);
+      ASSERT_EQ(sequence->kv_state().current_max_tokens_capacity(),
+                kTailCheckpoint);
+      sequence->kv_state().set_kv_cache_tokens_num(kTailCheckpoint);
+
+      batches = scheduler.prepare_batch_test();
+      ASSERT_EQ(batches.size(), 1u);
+      ASSERT_EQ(batches.front().size(), 1u);
+      ASSERT_EQ(batches.front().get_allowed_max_tokens().front(), 98u);
+      sequence->kv_state().set_kv_cache_tokens_num(kPromptTokens);
+      engine.block_manager_pool()->deallocate(sequence);
     }
   }
 }
@@ -961,9 +1259,14 @@ TEST(SchedulerPolicyTest, LinearLatencySchedulingRespectsRemainingTokenBudget) {
         batches = scheduler.prepare_batch_test();
         ASSERT_EQ(batches.size(), 1u);
         ASSERT_EQ(batches.front().size(), 2u);
+        const std::vector<uint32_t> expected_second_step =
+            prefix_cache
+                ? (token_budget == 288 ? std::vector<uint32_t>{224, 64}
+                                       : std::vector<uint32_t>{128, 256})
+                : std::vector<uint32_t>{
+                      256, static_cast<uint32_t>(token_budget - 256)};
         EXPECT_EQ(batches.front().get_allowed_max_tokens(),
-                  (std::vector<uint32_t>{
-                      256, static_cast<uint32_t>(token_budget - 256)}));
+                  expected_second_step);
       }
     }
   }
@@ -1003,6 +1306,8 @@ TEST(SchedulerPolicyTest, KvlessCompositeReprobesAfterPartialAllocation) {
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1020,6 +1325,7 @@ TEST(SchedulerPolicyTest, KvlessCompositeReprobesAfterPartialAllocation) {
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = true,
+      .decode_admission = &decode_admission,
   };
 
   policy.allocate_shared_blocks_for_test(sequence, state);
@@ -1067,6 +1373,8 @@ TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1084,6 +1392,7 @@ TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = true,
+      .decode_admission = &decode_admission,
   };
   ScheduleBudget budget{
       .remaining_token_budget = 16384,
@@ -1127,8 +1436,9 @@ TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {
       .enable_chunked_prefill = true,
       .priority_strategy = "fcfs",
   };
-  DecodeFirstPolicy policy(mode, options);
   RetryRestoreBlockManagerPool block_manager_pool;
+  // Declared after the pool: the policy keeps restored requests alive.
+  DecodeFirstPolicy policy(mode, options);
   std::vector<std::shared_ptr<Request>> requests = generate_request(
       {40001}, {1}, std::nullopt, std::nullopt, /*max_context_len=*/50000);
   Sequence* sequence = requests.front()->sequences().front().get();
@@ -1153,6 +1463,8 @@ TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1170,6 +1482,7 @@ TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = true,
+      .decode_admission = &decode_admission,
   };
   ScheduleBudget budget{
       .remaining_token_budget = kChunkTokens,
@@ -1253,6 +1566,8 @@ TEST_P(AsyncBlockReleasePolicyTest, WaitsWithoutPreemptionThenRetries) {
   bool last_step_prefill = false;
   ModelArgs model_args;
   model_args.layer_types({"linear_attention"});
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1270,6 +1585,7 @@ TEST_P(AsyncBlockReleasePolicyTest, WaitsWithoutPreemptionThenRetries) {
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = false,
+      .decode_admission = &decode_admission,
   };
   ScheduleBudget budget{
       .remaining_token_budget = 1024,
@@ -1337,6 +1653,8 @@ TEST(SchedulerPolicyTest, DefersWhileAsyncBlockReleaseIsPending) {
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1354,6 +1672,7 @@ TEST(SchedulerPolicyTest, DefersWhileAsyncBlockReleaseIsPending) {
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = true,
+      .decode_admission = &decode_admission,
   };
   ScheduleBudget budget{
       .remaining_token_budget = 16384,
@@ -1387,13 +1706,13 @@ TEST(SchedulerPolicyTest,
       .enable_chunked_prefill = true,
       .priority_strategy = "fcfs",
   };
-  PrefillFirstPolicy policy(mode, options);
   RestoreWaitingBlockManagerPool block_manager_pool;
   BlockManagerPool::Options prefix_cache_options;
   prefix_cache_options.num_blocks_ = 4;
   prefix_cache_options.block_size_ = 128;
   prefix_cache_options.max_seqs_per_batch_ = 16;
   BlockManagerPool prefix_cache_pool(prefix_cache_options, /*dp_size=*/1);
+  PrefillFirstPolicy policy(mode, options);
 
   std::vector<std::shared_ptr<Request>> requests =
       generate_request({kPromptTokens},
@@ -1434,6 +1753,8 @@ TEST(SchedulerPolicyTest,
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1451,6 +1772,7 @@ TEST(SchedulerPolicyTest,
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = true,
+      .decode_admission = &decode_admission,
   };
   ScheduleBudget budget{
       .remaining_token_budget = 16384,
@@ -1527,6 +1849,8 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1544,6 +1868,7 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = true,
+      .decode_admission = &decode_admission,
   };
   ScheduleBudget budget{
       .remaining_token_budget = 16384,
@@ -1650,6 +1975,8 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1667,6 +1994,7 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = true,
+      .decode_admission = &decode_admission,
   };
   ScheduleBudget initial_budget{
       .remaining_token_budget = 16384,
@@ -1752,6 +2080,8 @@ TEST(SchedulerPolicyTest,
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  DecodeAdmission decode_admission(&block_manager_pool,
+                                   DecodeAdmission::Options{});
   SchedulerState state{
       .prefill_queue = prefill_queue,
       .chunk_queue = chunk_queue,
@@ -1769,6 +2099,7 @@ TEST(SchedulerPolicyTest,
       .options = options,
       .min_speculative_tokens_required = 0,
       .enable_prefix_cache = true,
+      .decode_admission = &decode_admission,
   };
   ScheduleBudget initial_budget{
       .remaining_token_budget = 16384,
@@ -2200,6 +2531,817 @@ TEST(SchedulerPolicyTest, FullFootprintAdmitsBothWhenFits) {
   auto batch = scheduler->prepare_batch_test();
   ASSERT_EQ(batch.size(), 1);
   EXPECT_EQ(batch[0].size(), 2);  // Both admitted.
+}
+
+namespace {
+
+// Real block accounting on a backend that permits Host restore. Device prefix
+// caching is off so requests with identical test tokens never share blocks.
+class HostRestoreBlockPool final : public BlockManagerPool {
+ public:
+  HostRestoreBlockPool(int32_t num_blocks, int32_t dp_size)
+      : BlockManagerPool(make_options(num_blocks), dp_size) {}
+
+  bool supports_host_cache_restore() const override { return true; }
+
+  using BlockManagerPool::cache;
+  void cache(Sequence* sequence) override {
+    ++cache_calls_;
+    BlockManagerPool::cache(sequence);
+  }
+
+  size_t cache_calls() const { return cache_calls_; }
+
+ private:
+  static BlockManagerPool::Options make_options(int32_t num_blocks) {
+    BlockManagerPool::Options options;
+    options.num_blocks_ = num_blocks;
+    options.block_size_ = 16;
+    options.max_seqs_per_batch_ = 16;
+    options.enable_prefix_cache_ = false;
+    return options;
+  }
+
+  size_t cache_calls_ = 0;
+};
+
+ContinuousScheduler::Options make_restore_options(int32_t token_budget,
+                                                  int32_t dp_size) {
+  ContinuousScheduler::Options options =
+      create_scheduler_options(token_budget,
+                               /*max_seqs_per_batch=*/16,
+                               /*num_speculative_tokens=*/0,
+                               token_budget,
+                               dp_size);
+  options.enable_disagg_pd() = true;
+  options.enable_pd_ooc() = false;
+  options.instance_role() = InstanceRole::DECODE;
+  options.enable_schedule_overlap() = false;
+  return options;
+}
+
+// Owns the queues a policy schedules against across steps.
+class RestoreHarness final {
+ public:
+  RestoreHarness(BlockManagerPool* block_manager_pool,
+                 const ContinuousScheduler::Options& options)
+      : options_(options),
+        admission_(block_manager_pool,
+                   DecodeAdmission::Options{
+                       .dp_size = options.dp_size(),
+                       .reserved_tokens_per_request =
+                           SchedulerConfig::get_instance()
+                               .decode_reserved_tokens_per_request(),
+                   }),
+        state_{
+            .prefill_queue = prefill_queue_,
+            .chunk_queue = chunk_queue_,
+            .decode_queue = decode_queue_,
+            .unified_queue = unified_queue_,
+            .decode_restore_waiting = waiting_,
+            .running_requests = running_requests_,
+            .running_sequences = running_sequences_,
+            .running_sequences_budgets = running_budgets_,
+            .kv_cache_manager = block_manager_pool,
+            .profile_manager = nullptr,
+            .response_processor = nullptr,
+            .model_args = model_args_,
+            .last_step_prefill = last_step_prefill_,
+            .options = options_,
+            .min_speculative_tokens_required = 0,
+            .enable_prefix_cache = true,
+            .decode_admission = &admission_,
+        } {}
+
+  void schedule(SchedulerPolicy& policy,
+                size_t token_budget,
+                size_t seq_budget = 16) {
+    ScheduleBudget budget{
+        .remaining_token_budget = token_budget,
+        .remaining_seq_budget = seq_budget,
+        .latency_budget = std::numeric_limits<double>::max(),
+        .estimate_latency = 0,
+        .num_preempted_requests = 0,
+    };
+    std::vector<std::shared_ptr<Request>> finished;
+    policy.schedule(state_, budget, finished);
+  }
+
+  // Applies the scheduled step: each sequence caches its budget of tokens.
+  void advance() {
+    for (size_t i = 0; i < running_sequences_.size(); ++i) {
+      running_sequences_[i]->kv_state().incr_kv_cache_tokens_num(
+          running_budgets_[i]);
+    }
+  }
+
+  void add_waiter(std::shared_ptr<Request> request) {
+    waiting_.emplace_back(DecodeRestoreEntry{.request = std::move(request),
+                                             .started_at = absl::Now()});
+  }
+
+  SchedulerState& state() { return state_; }
+  DecodeAdmission& admission() { return admission_; }
+  DequeQueue& decode_queue() { return decode_queue_; }
+  DequeQueue& chunk_queue() { return chunk_queue_; }
+  std::deque<DecodeRestoreEntry>& waiting() { return waiting_; }
+  const std::vector<Sequence*>& running_sequences() const {
+    return running_sequences_;
+  }
+
+ private:
+  ContinuousScheduler::Options options_;
+  DecodeAdmission admission_;
+  DequeQueue prefill_queue_;
+  DequeQueue chunk_queue_;
+  DequeQueue decode_queue_;
+  std::list<std::shared_ptr<Request>> unified_queue_;
+  std::deque<DecodeRestoreEntry> waiting_;
+  std::vector<std::shared_ptr<Request>> running_requests_;
+  std::vector<Sequence*> running_sequences_;
+  std::vector<size_t> running_budgets_;
+  bool last_step_prefill_ = false;
+  ModelArgs model_args_;
+  SchedulerState state_;
+};
+
+// A preempted decode: one generated token, no blocks, waiting for restore.
+std::shared_ptr<Request> make_restore_waiter(int32_t prompt_len,
+                                             int32_t max_tokens,
+                                             int32_t dp_rank) {
+  std::shared_ptr<Request> request = generate_request({prompt_len},
+                                                      {max_tokens},
+                                                      std::nullopt,
+                                                      std::nullopt,
+                                                      /*max_context_len=*/4096)
+                                         .front();
+  Sequence* sequence = request->sequences().front().get();
+  sequence->kv_state().set_kv_cache_tokens_num(prompt_len);
+  sequence->append_token(Token(1));
+  sequence->reset();
+  sequence->set_dp_rank(dp_rank);
+  request->set_preempted();
+  return request;
+}
+
+// A decode-stage request holding device blocks for its prompt.
+std::shared_ptr<Request> make_running_decode(BlockManagerPool& pool,
+                                             int32_t prompt_len,
+                                             int32_t max_tokens,
+                                             int32_t dp_rank) {
+  std::shared_ptr<Request> request = generate_request({prompt_len},
+                                                      {max_tokens},
+                                                      std::nullopt,
+                                                      std::nullopt,
+                                                      /*max_context_len=*/4096)
+                                         .front();
+  Sequence* sequence = request->sequences().front().get();
+  sequence->set_dp_rank(dp_rank);
+  EXPECT_TRUE(pool.BlockManagerPool::allocate(sequence, prompt_len));
+  sequence->kv_state().set_kv_cache_tokens_num(prompt_len);
+  sequence->append_token(Token(1));
+  return request;
+}
+
+// Holds `num_blocks` device blocks on `dp_rank` outside the scheduler, like a
+// PD reservation whose KV is still in transfer.
+std::shared_ptr<Request> hold_blocks(BlockManagerPool& pool,
+                                     int32_t num_blocks,
+                                     int32_t dp_rank) {
+  std::shared_ptr<Request> request = generate_request({num_blocks * 16},
+                                                      {1},
+                                                      std::nullopt,
+                                                      std::nullopt,
+                                                      /*max_context_len=*/4096)
+                                         .front();
+  Sequence* sequence = request->sequences().front().get();
+  sequence->set_dp_rank(dp_rank);
+  EXPECT_TRUE(pool.BlockManagerPool::allocate(sequence, num_blocks * 16));
+  return request;
+}
+
+BatchMode decode_first_mode() {
+  return BatchMode{.enable_mix_batch = true,
+                   .enable_chunked_prefill = true,
+                   .priority_strategy = "fcfs"};
+}
+
+class HostRestoreConfig final {
+ private:
+  ScopedConfigValue<double> host_blocks_factor_{
+      KVCacheStoreConfig::get_instance().host_blocks_factor(),
+      2.0};
+  ScopedConfigValue<int32_t> reserved_tokens_{
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(),
+      0};
+};
+
+std::shared_ptr<Request> make_pd_decode(BlockManagerPool& pool,
+                                        int32_t num_outputs = 1) {
+  StoppingChecker stopping;
+  stopping.set_max_generated_tokens(64);
+  stopping.set_max_context_len(4096);
+  stopping.set_ignore_eos(true);
+  RequestState state("prompt",
+                     std::vector<int32_t>(16, 0),
+                     RequestSamplingParam(),
+                     SchedulerParam(),
+                     stopping,
+                     /*seq_capacity=*/4096,
+                     /*n=*/num_outputs,
+                     /*best_of=*/num_outputs,
+                     /*logprobs=*/false,
+                     /*stream=*/false,
+                     /*echo=*/false,
+                     /*skip_special_tokens=*/false,
+                     /*enable_schedule_overlap=*/false,
+                     nullptr,
+                     nullptr);
+  auto request = std::make_shared<Request>("decode", "", "", std::move(state));
+  Sequence* sequence = request->sequences().front().get();
+  sequence->set_dp_rank(0);
+  EXPECT_TRUE(pool.BlockManagerPool::allocate(sequence, /*num_tokens=*/16));
+  sequence->kv_state().set_kv_cache_tokens_num(16);
+  sequence->append_token(Token(1));
+  return request;
+}
+
+class PdDecodeFcfsTest : public testing::TestWithParam<std::tuple<bool, bool>> {
+ protected:
+  std::unique_ptr<SchedulerPolicy> make_policy(
+      const ContinuousScheduler::Options& options) const {
+    BatchMode mode{.enable_mix_batch = std::get<0>(GetParam()),
+                   .enable_chunked_prefill = true,
+                   .priority_strategy = "fcfs"};
+    return create_scheduler_policy(mode, options);
+  }
+
+  void set_requeue_state(SchedulerState& state) const {
+    state.last_step_prefill = std::get<1>(GetParam());
+  }
+};
+
+}  // namespace
+
+TEST_P(PdDecodeFcfsTest, OlderWaiterIsNotStarvedByRepeatedPdArrivals) {
+  HostRestoreConfig config;
+  // Exclude memory pressure while arrivals continue until natural completion.
+  HostRestoreBlockPool pool(/*num_blocks=*/128, /*dp_size=*/1);
+  auto options = make_restore_options(/*token_budget=*/2, /*dp_size=*/1);
+  options.max_seqs_per_batch() = 2;
+  auto policy = make_policy(options);
+  RestoreHarness harness(&pool, options);
+  set_requeue_state(harness.state());
+  auto active = make_pd_decode(pool);
+  auto old_waiter = make_pd_decode(pool);
+  harness.state().running_requests.emplace_back(active);
+  harness.decode_queue().push(old_waiter);
+  folly::MPMCQueue<std::shared_ptr<Request>> incoming(2);
+
+  for (int32_t round = 0; round < 64 && !old_waiter->finished(); ++round) {
+    SCOPED_TRACE(round);
+    ASSERT_TRUE(incoming.write(make_pd_decode(pool)));
+    policy->drain_request_queue(harness.state(), incoming);
+    harness.schedule(*policy, /*token_budget=*/2, /*seq_budget=*/2);
+    ASSERT_EQ(harness.state().running_requests.size(), 2u);
+    EXPECT_NE(std::find(harness.state().running_requests.begin(),
+                        harness.state().running_requests.end(),
+                        old_waiter),
+              harness.state().running_requests.end());
+    EXPECT_NE(std::find(harness.state().running_requests.begin(),
+                        harness.state().running_requests.end(),
+                        active),
+              harness.state().running_requests.end());
+    EXPECT_EQ(harness.decode_queue().size(), static_cast<size_t>(round + 1));
+    update_requests(harness.state().running_requests);
+  }
+
+  ASSERT_TRUE(old_waiter->finished());
+  ASSERT_TRUE(active->finished());
+  EXPECT_EQ(policy->collect_finished(harness.state()).size(), 2u);
+  EXPECT_FALSE(old_waiter->sequences().front()->has_any_blocks());
+  EXPECT_FALSE(active->sequences().front()->has_any_blocks());
+  harness.schedule(*policy, /*token_budget=*/2, /*seq_budget=*/2);
+  EXPECT_EQ(std::find(harness.state().running_requests.begin(),
+                      harness.state().running_requests.end(),
+                      old_waiter),
+            harness.state().running_requests.end());
+}
+
+TEST_P(PdDecodeFcfsTest, TerminalHandoffsReleaseBlocksAtEveryAdmissionStage) {
+  for (bool enable_prefix_cache : {false, true}) {
+    // Terminate before drain, while staged, or at the decode queue's tail.
+    for (int32_t stage : {0, 1, 2}) {
+      SCOPED_TRACE(enable_prefix_cache);
+      SCOPED_TRACE(stage);
+      HostRestoreBlockPool pool(/*num_blocks=*/16, /*dp_size=*/1);
+      auto options = make_restore_options(/*token_budget=*/2, /*dp_size=*/1);
+      auto policy = make_policy(options);
+      RestoreHarness harness(&pool, options);
+      set_requeue_state(harness.state());
+      harness.state().enable_prefix_cache = enable_prefix_cache;
+      auto live = make_pd_decode(pool);
+      auto finished = make_pd_decode(pool);
+      auto cancelled = make_pd_decode(pool, /*num_outputs=*/2);
+      harness.decode_queue().push(live);
+      auto terminate = [&]() {
+        finished->sequences().front()->finish();
+        cancelled->set_cancel();
+      };
+      if (stage == 0) {
+        terminate();
+      }
+      folly::MPMCQueue<std::shared_ptr<Request>> incoming(2);
+      ASSERT_TRUE(incoming.write(finished));
+      ASSERT_TRUE(incoming.write(cancelled));
+      policy->drain_request_queue(harness.state(), incoming);
+      if (stage == 2) {
+        harness.schedule(*policy, /*token_budget=*/0, /*seq_budget=*/0);
+        ASSERT_EQ(harness.decode_queue().size(), 3u);
+      }
+      const size_t sequence_count = cancelled->sequences().size();
+      const size_t free_before = pool.num_free_blocks()[0];
+      terminate();
+      size_t release_calls = 0;
+      harness.state().release_failed_request =
+          [&release_calls](const std::shared_ptr<Request>& /*request*/) {
+            ++release_calls;
+          };
+
+      EXPECT_EQ(policy->collect_finished(harness.state()).size(), 2u);
+      EXPECT_EQ(release_calls, 2u);
+      EXPECT_EQ(pool.num_free_blocks()[0], free_before + 2);
+      EXPECT_FALSE(finished->sequences()[0]->has_any_blocks());
+      for (const auto& sequence : cancelled->sequences()) {
+        EXPECT_FALSE(sequence->has_any_blocks());
+      }
+      EXPECT_EQ(cancelled->sequences().size(), sequence_count);
+      EXPECT_TRUE(policy->collect_finished(harness.state()).empty());
+      EXPECT_EQ(release_calls, 2u);
+      harness.schedule(*policy, /*token_budget=*/0, /*seq_budget=*/0);
+      EXPECT_TRUE(harness.state().running_requests.empty());
+      EXPECT_TRUE(harness.state().prefill_queue.empty());
+      ASSERT_EQ(harness.decode_queue().size(), 1u);
+      EXPECT_EQ(harness.decode_queue().top(), live);
+      EXPECT_TRUE(live->sequences()[0]->has_any_blocks());
+    }
+  }
+}
+
+TEST_P(PdDecodeFcfsTest, PartiallyFinishedHandoffPreservesLiveBlocks) {
+  for (bool enable_prefix_cache : {false, true}) {
+    SCOPED_TRACE(enable_prefix_cache);
+    HostRestoreBlockPool pool(/*num_blocks=*/16, /*dp_size=*/1);
+    auto options = make_restore_options(/*token_budget=*/1, /*dp_size=*/1);
+    auto policy = make_policy(options);
+    RestoreHarness harness(&pool, options);
+    set_requeue_state(harness.state());
+    harness.state().enable_prefix_cache = enable_prefix_cache;
+    auto request = make_pd_decode(pool, /*num_outputs=*/2);
+    ASSERT_TRUE(request->expand_sequences());
+    Sequence* finished = request->sequences()[0].get();
+    Sequence* live = request->sequences()[1].get();
+    live->set_dp_rank(0);
+    ASSERT_TRUE(pool.BlockManagerPool::allocate(live, /*num_tokens=*/16));
+    live->kv_state().set_kv_cache_tokens_num(16);
+    live->append_token(Token(1));
+    const int32_t live_block_id =
+        live->kv_state().blocks(BlockType::KV)[0].id();
+    const size_t free_before = pool.num_free_blocks()[0];
+    finished->finish();
+    folly::MPMCQueue<std::shared_ptr<Request>> incoming(2);
+    ASSERT_TRUE(incoming.write(request));
+
+    policy->drain_request_queue(harness.state(), incoming);
+    EXPECT_TRUE(finished->has_any_blocks());
+    EXPECT_TRUE(policy->collect_finished(harness.state()).empty());
+    harness.schedule(*policy, /*token_budget=*/0, /*seq_budget=*/0);
+    EXPECT_FALSE(finished->has_any_blocks());
+    ASSERT_TRUE(live->has_any_blocks());
+    EXPECT_EQ(live->kv_state().blocks(BlockType::KV)[0].id(), live_block_id);
+    EXPECT_EQ(pool.num_free_blocks()[0], free_before + 1);
+    harness.schedule(*policy, /*token_budget=*/1, /*seq_budget=*/1);
+    EXPECT_EQ(harness.running_sequences(), (std::vector<Sequence*>{live}));
+    live->finish();
+    EXPECT_EQ(policy->collect_finished(harness.state()),
+              (std::vector<std::shared_ptr<Request>>{request}));
+    EXPECT_FALSE(live->has_any_blocks());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(AllBatchModes,
+                         PdDecodeFcfsTest,
+                         testing::Combine(testing::Bool(), testing::Bool()));
+
+TEST(SchedulerPolicyTest, PdHandoffsExpandOnceAndPreserveNonFcfsAdmission) {
+  for (bool mix_batch : {false, true}) {
+    for (const std::string strategy : {"fcfs", "priority", "deadline"}) {
+      for (bool enable_prefix_cache : {false, true}) {
+        SCOPED_TRACE(mix_batch);
+        SCOPED_TRACE(strategy);
+        SCOPED_TRACE(enable_prefix_cache);
+        HostRestoreBlockPool pool(/*num_blocks=*/16, /*dp_size=*/1);
+        auto options = make_restore_options(/*token_budget=*/2, /*dp_size=*/1);
+        BatchMode mode{.enable_mix_batch = mix_batch,
+                       .enable_chunked_prefill = true,
+                       .priority_strategy = strategy};
+        auto policy = create_scheduler_policy(mode, options);
+        RestoreHarness harness(&pool, options);
+        harness.state().enable_prefix_cache = enable_prefix_cache;
+        auto request = make_pd_decode(pool, /*num_outputs=*/2);
+        folly::MPMCQueue<std::shared_ptr<Request>> incoming(2);
+        ASSERT_TRUE(incoming.write(request));
+
+        policy->drain_request_queue(harness.state(), incoming);
+        EXPECT_TRUE(harness.decode_queue().empty());
+        EXPECT_EQ(harness.state().running_requests.size(),
+                  strategy == "fcfs" ? 0u : 1u);
+        EXPECT_EQ(request->sequences().size(), enable_prefix_cache ? 1u : 2u);
+        EXPECT_EQ(pool.cache_calls(), 0u);
+        harness.schedule(*policy, /*token_budget=*/0, /*seq_budget=*/0);
+        EXPECT_EQ(request->sequences().size(), 2u);
+        EXPECT_EQ(pool.cache_calls(), enable_prefix_cache ? 1u : 0u);
+        EXPECT_FALSE(request->expand_sequences());
+        ASSERT_EQ(harness.decode_queue().size(), 1u);
+        EXPECT_EQ(harness.decode_queue().top(), request);
+        EXPECT_EQ(request->queue_to_batch_latency_ms(), -1.0);
+        harness.schedule(*policy, /*token_budget=*/1, /*seq_budget=*/1);
+        const double first_batch_latency = request->queue_to_batch_latency_ms();
+        EXPECT_GE(first_batch_latency, 0.0);
+        harness.schedule(*policy, /*token_budget=*/2, /*seq_budget=*/2);
+        EXPECT_EQ(request->queue_to_batch_latency_ms(), first_batch_latency);
+      }
+    }
+  }
+}
+
+TEST(SchedulerPolicyTest, TerminalRequestsBypassExpansionAndAdmission) {
+  for (bool mix_batch : {false, true}) {
+    for (const std::string strategy :
+         {"fcfs", "priority", "deadline", "multi_slo_and_prio"}) {
+      for (bool enable_prefix_cache : {false, true}) {
+        SCOPED_TRACE(mix_batch);
+        SCOPED_TRACE(strategy);
+        SCOPED_TRACE(enable_prefix_cache);
+        HostRestoreBlockPool pool(/*num_blocks=*/16, /*dp_size=*/1);
+        const size_t free_initial = pool.num_free_blocks()[0];
+        auto options = make_restore_options(/*token_budget=*/2, /*dp_size=*/1);
+        BatchMode mode{.enable_mix_batch = mix_batch,
+                       .enable_chunked_prefill = true,
+                       .priority_strategy = strategy};
+        auto policy = create_scheduler_policy(mode, options);
+        RestoreHarness harness(&pool, options);
+        harness.state().enable_prefix_cache = enable_prefix_cache;
+        auto finished = make_pd_decode(pool);
+        auto cancelled = make_pd_decode(pool, /*num_outputs=*/2);
+        finished->sequences()[0]->kv_state().set_kv_cache_tokens_num(0);
+        cancelled->sequences()[0]->kv_state().set_kv_cache_tokens_num(0);
+        finished->sequences()[0]->finish();
+        cancelled->set_cancel();
+        folly::MPMCQueue<std::shared_ptr<Request>> incoming(2);
+        ASSERT_TRUE(incoming.write(finished));
+        ASSERT_TRUE(incoming.write(cancelled));
+        size_t release_calls = 0;
+        harness.state().release_failed_request =
+            [&release_calls](const std::shared_ptr<Request>& /*request*/) {
+              ++release_calls;
+            };
+
+        policy->drain_request_queue(harness.state(), incoming);
+
+        EXPECT_TRUE(harness.state().prefill_queue.empty());
+        EXPECT_TRUE(harness.decode_queue().empty());
+        EXPECT_TRUE(harness.state().unified_queue.empty());
+        EXPECT_EQ(cancelled->sequences().size(), 1u);
+        EXPECT_EQ(pool.cache_calls(), 0u);
+        EXPECT_EQ(policy->collect_finished(harness.state()).size(), 2u);
+        EXPECT_EQ(release_calls, 2u);
+        EXPECT_EQ(pool.num_free_blocks()[0], free_initial);
+        EXPECT_TRUE(policy->collect_finished(harness.state()).empty());
+        EXPECT_EQ(release_calls, 2u);
+      }
+    }
+  }
+}
+
+TEST(SchedulerPolicyTest, ChunkedAdmissionPreservesPrefetchDpRank) {
+  for (int32_t dp_rank : {0, 1}) {
+    SCOPED_TRACE(dp_rank);
+    HostRestoreBlockPool pool(/*num_blocks=*/16, /*dp_size=*/2);
+    HostRestoreBlockPool host_pool(/*num_blocks=*/16, /*dp_size=*/2);
+    ContinuousScheduler::Options options = create_scheduler_options(
+        /*max_tokens_per_batch=*/16,
+        /*max_seqs_per_batch=*/16,
+        /*num_speculative_tokens=*/0,
+        /*max_tokens_per_chunk_for_prefill=*/16,
+        /*dp_size=*/2);
+    options.enable_chunked_prefill() = true;
+    options.enable_disagg_pd() = true;
+    options.instance_role() = InstanceRole::PREFILL;
+    BatchMode mode{.enable_mix_batch = false,
+                   .enable_chunked_prefill = true,
+                   .priority_strategy = "fcfs"};
+    PrefillFirstPolicy policy(mode, options);
+    RestoreHarness harness(&pool, options);
+    auto held = hold_blocks(pool, /*num_blocks=*/1, dp_rank);
+    ASSERT_EQ(pool.select_dp_rank(), 1 - dp_rank);
+    auto request =
+        generate_request({32}, {1}, std::nullopt, std::nullopt, 4096).front();
+    Sequence* sequence = request->sequences().front().get();
+    sequence->set_dp_rank(dp_rank);
+    auto prefetched = hold_blocks(host_pool, /*num_blocks=*/1, dp_rank);
+    const auto host_blocks =
+        prefetched->sequences().front()->kv_state().blocks(BlockType::KV);
+    sequence->host_kv_state().add_blocks(
+        BlockType::KV,
+        std::vector<Block>(host_blocks.begin(), host_blocks.end()));
+    ASSERT_TRUE(sequence->host_kv_state().has_any_blocks());
+    ASSERT_FALSE(sequence->kv_state().has_any_blocks());
+    ASSERT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
+    harness.state().prefill_queue.push(request);
+
+    harness.schedule(policy, /*token_budget=*/16);
+
+    ASSERT_EQ(harness.running_sequences(), (std::vector<Sequence*>{sequence}));
+    EXPECT_EQ(sequence->dp_rank(), dp_rank);
+    EXPECT_EQ(pool.num_used_blocks()[dp_rank], 2u);
+    EXPECT_EQ(pool.num_used_blocks()[1 - dp_rank], 0u);
+    pool.deallocate(held.get());
+    pool.deallocate(request.get());
+  }
+}
+
+TEST(DecodeRestoreTest, BatchesRestoresAlongsideRunningDecodes) {
+  HostRestoreConfig config;
+  HostRestoreBlockPool pool(/*num_blocks=*/64, /*dp_size=*/1);
+  ContinuousScheduler::Options options =
+      make_restore_options(/*token_budget=*/256, /*dp_size=*/1);
+  DecodeFirstPolicy policy(decode_first_mode(), options);
+  RestoreHarness harness(&pool, options);
+  auto decode = make_running_decode(pool, 32, 64, /*dp_rank=*/0);
+  harness.decode_queue().push(decode);
+  std::vector<std::shared_ptr<Request>> waiters;
+  for (int32_t i = 0; i < 3; ++i) {
+    waiters.emplace_back(make_restore_waiter(32, 8, /*dp_rank=*/0));
+    harness.add_waiter(waiters.back());
+  }
+
+  harness.schedule(policy, 256);
+
+  EXPECT_EQ(harness.running_sequences(),
+            (std::vector<Sequence*>{decode->sequences()[0].get(),
+                                    waiters[0]->sequences()[0].get(),
+                                    waiters[1]->sequences()[0].get(),
+                                    waiters[2]->sequences()[0].get()}));
+  EXPECT_TRUE(harness.waiting().empty());
+  // Restores are still in prefill stage, so admission stays closed.
+  EXPECT_TRUE(harness.admission().paused());
+
+  harness.advance();
+  harness.schedule(policy, 256);
+
+  EXPECT_EQ(harness.running_sequences().size(), 4u);
+  EXPECT_FALSE(harness.admission().paused());
+}
+
+TEST(DecodeRestoreTest, PerRankFifoDoesNotBlockOtherRank) {
+  HostRestoreConfig config;
+  HostRestoreBlockPool pool(/*num_blocks=*/6, /*dp_size=*/2);
+  ContinuousScheduler::Options options =
+      make_restore_options(/*token_budget=*/256, /*dp_size=*/2);
+  DecodeFirstPolicy policy(decode_first_mode(), options);
+  RestoreHarness harness(&pool, options);
+  auto decode = make_running_decode(pool, 48, 64, /*dp_rank=*/0);
+  harness.decode_queue().push(decode);
+  auto blocked = make_restore_waiter(32, 8, /*dp_rank=*/0);
+  auto other = make_restore_waiter(32, 8, /*dp_rank=*/1);
+  harness.add_waiter(blocked);
+  harness.add_waiter(other);
+
+  harness.schedule(policy, 256);
+
+  // Rank 0 has one free block left after the decode grows; the rank-1 waiter
+  // behind the blocked head still restores in the same step.
+  EXPECT_EQ(harness.running_sequences(),
+            (std::vector<Sequence*>{decode->sequences()[0].get(),
+                                    other->sequences()[0].get()}));
+  ASSERT_EQ(harness.waiting().size(), 1u);
+  EXPECT_EQ(harness.waiting().front().request, blocked);
+  EXPECT_FALSE(blocked->sequences()[0]->kv_state().has_any_blocks());
+}
+
+TEST(DecodeRestoreTest, RestoreKeepsDecodeReserve) {
+  for (int32_t reserved_tokens : {0, 96}) {
+    HostRestoreConfig config;
+    ScopedConfigValue<int32_t> reserve(
+        SchedulerConfig::get_instance().decode_reserved_tokens_per_request(),
+        reserved_tokens);
+    HostRestoreBlockPool pool(/*num_blocks=*/11, /*dp_size=*/1);
+    ContinuousScheduler::Options options =
+        make_restore_options(/*token_budget=*/256, /*dp_size=*/1);
+    DecodeFirstPolicy policy(decode_first_mode(), options);
+    RestoreHarness harness(&pool, options);
+    auto decode = make_running_decode(pool, 32, 64, /*dp_rank=*/0);
+    harness.decode_queue().push(decode);
+    auto waiter = make_restore_waiter(32, 8, /*dp_rank=*/0);
+    harness.add_waiter(waiter);
+
+    harness.schedule(policy, 256);
+
+    // 7 free blocks: the waiter needs 3 for its tokens, plus 1 of its own
+    // reserve and 4 for the running decode when the reserve is enabled.
+    EXPECT_EQ(harness.waiting().empty(), reserved_tokens == 0)
+        << "reserved_tokens=" << reserved_tokens;
+  }
+}
+
+TEST(DecodeRestoreTest, PreemptedInflightRestoreReturnsToQueueFront) {
+  HostRestoreConfig config;
+  HostRestoreBlockPool pool(/*num_blocks=*/8, /*dp_size=*/1);
+  ContinuousScheduler::Options options =
+      make_restore_options(/*token_budget=*/17, /*dp_size=*/1);
+  options.max_tokens_per_chunk_for_prefill() = 16;
+  DecodeFirstPolicy policy(decode_first_mode(), options);
+  RestoreHarness harness(&pool, options);
+  auto decode = make_running_decode(pool, 47, 64, /*dp_rank=*/0);
+  harness.decode_queue().push(decode);
+  auto inflight = make_restore_waiter(48, 8, /*dp_rank=*/0);
+  harness.add_waiter(inflight);
+
+  harness.schedule(policy, 17);
+  ASSERT_EQ(harness.running_sequences().size(), 2u);
+  ASSERT_EQ(harness.running_sequences()[1], inflight->sequences()[0].get());
+  harness.advance();
+  ASSERT_TRUE(inflight->sequences()[0]->is_chunked_prefill_stage());
+
+  // The decode crosses into a new block while every free block is held.
+  decode->sequences()[0]->append_token(Token(2));
+  const int32_t free_blocks = static_cast<int32_t>(pool.num_free_blocks()[0]);
+  ASSERT_GT(free_blocks, 0);
+  auto held = hold_blocks(pool, free_blocks, /*dp_rank=*/0);
+  auto later = make_restore_waiter(32, 8, /*dp_rank=*/0);
+  harness.add_waiter(later);
+  harness.schedule(policy, 17);
+
+  EXPECT_EQ(harness.running_sequences(),
+            (std::vector<Sequence*>{decode->sequences()[0].get()}));
+  ASSERT_EQ(harness.waiting().size(), 2u);
+  EXPECT_EQ(harness.waiting()[0].request, inflight);
+  EXPECT_EQ(harness.waiting()[1].request, later);
+  EXPECT_TRUE(inflight->preempted());
+  EXPECT_FALSE(inflight->sequences()[0]->kv_state().has_any_blocks());
+  EXPECT_TRUE(harness.chunk_queue().empty());
+}
+
+TEST(DecodeRestoreTest, PrefillFirstContinuesInflightRestoreFirst) {
+  HostRestoreConfig config;
+  HostRestoreBlockPool pool(/*num_blocks=*/32, /*dp_size=*/1);
+  ContinuousScheduler::Options options =
+      make_restore_options(/*token_budget=*/16, /*dp_size=*/1);
+  options.max_tokens_per_chunk_for_prefill() = 16;
+  BatchMode mode{.enable_mix_batch = false,
+                 .enable_chunked_prefill = true,
+                 .priority_strategy = "fcfs"};
+  PrefillFirstPolicy policy(mode, options);
+  RestoreHarness harness(&pool, options);
+  auto first = make_restore_waiter(48, 8, /*dp_rank=*/0);
+  harness.add_waiter(first);
+  harness.schedule(policy, 16);
+  ASSERT_EQ(harness.running_sequences(),
+            (std::vector<Sequence*>{first->sequences()[0].get()}));
+  harness.advance();
+  auto next = make_restore_waiter(32, 8, /*dp_rank=*/0);
+  harness.add_waiter(next);
+
+  harness.schedule(policy, 16);
+
+  EXPECT_EQ(harness.running_sequences(),
+            (std::vector<Sequence*>{first->sequences()[0].get()}));
+  ASSERT_EQ(harness.waiting().size(), 1u);
+  EXPECT_EQ(harness.waiting().front().request, next);
+}
+
+TEST(DecodeRestoreTest, ServedBlockedDecodeNoLongerHoldsRestore) {
+  HostRestoreConfig config;
+  HostRestoreBlockPool pool(/*num_blocks=*/8, /*dp_size=*/1);
+  ContinuousScheduler::Options options =
+      make_restore_options(/*token_budget=*/256, /*dp_size=*/1);
+  BatchMode mode{.enable_mix_batch = false,
+                 .enable_chunked_prefill = true,
+                 .priority_strategy = "fcfs"};
+  PrefillFirstPolicy policy(mode, options);
+  RestoreHarness harness(&pool, options);
+  // `first` crosses into a third block; `victim` still fits in two.
+  auto first = make_running_decode(pool, 32, 64, /*dp_rank=*/0);
+  auto victim = make_running_decode(pool, 31, 64, /*dp_rank=*/0);
+  // push() inserts at the head: `first` is scheduled first, `victim` is the
+  // preemption candidate at the back.
+  harness.decode_queue().push(victim);
+  harness.decode_queue().push(first);
+  const int32_t free_blocks = static_cast<int32_t>(pool.num_free_blocks()[0]);
+  auto held = hold_blocks(pool, free_blocks, /*dp_rank=*/0);
+
+  harness.schedule(policy, 256);
+  ASSERT_EQ(harness.running_sequences(),
+            (std::vector<Sequence*>{first->sequences()[0].get()}));
+  ASSERT_EQ(harness.waiting().size(), 1u);
+  harness.advance();
+
+  // `first` got its block by preempting `victim`, so once room frees up the
+  // restore no longer waits behind it.
+  pool.deallocate(held.get());
+  harness.schedule(policy, 256);
+
+  EXPECT_EQ(harness.running_sequences(),
+            (std::vector<Sequence*>{victim->sequences()[0].get()}));
+  EXPECT_TRUE(harness.waiting().empty());
+}
+
+TEST(DecodeRestoreTest, ComputesDecodeRankLoad) {
+  HostRestoreBlockPool pool(/*num_blocks=*/32, /*dp_size=*/2);
+  ContinuousScheduler::Options options =
+      make_restore_options(/*token_budget=*/256, /*dp_size=*/2);
+  RestoreHarness harness(&pool, options);
+  // 63 tokens left, capped at 20: 2 blocks.
+  harness.decode_queue().push(make_running_decode(pool, 32, 64, 0));
+  // 1 token left: 1 block.
+  harness.decode_queue().push(make_running_decode(pool, 32, 2, 1));
+  // In-flight restore on rank 1 holding 1 of its 4 blocks: 3 blocks to grow
+  // plus min(20, 7) reserved tokens in 1 block.
+  auto inflight = make_restore_waiter(48, 8, /*dp_rank=*/1);
+  ASSERT_TRUE(
+      pool.BlockManagerPool::allocate(inflight->sequences()[0].get(), 16));
+  inflight->sequences()[0]->kv_state().set_kv_cache_tokens_num(16);
+  harness.chunk_queue().push(inflight);
+
+  const DecodeRankLoad load = compute_decode_rank_load(harness.state(), 20);
+  EXPECT_EQ(load.reserved_blocks, (std::vector<size_t>{2, 5}));
+  EXPECT_EQ(load.num_requests, (std::vector<size_t>{1, 2}));
+  EXPECT_EQ(load.requests.size(), 3u);
+  EXPECT_EQ(compute_decode_rank_load(harness.state(), 0).reserved_blocks,
+            (std::vector<size_t>{0, 3}));
+}
+
+TEST(DecodeRestoreTest, PrefillHandoffKeepsGrowthReserve) {
+  ScopedConfigValue<int32_t> reserve_guard(
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 16);
+  HostRestoreBlockPool pool(/*num_blocks=*/8, /*dp_size=*/1);
+  RestoreHarness harness(
+      &pool, make_restore_options(/*token_budget=*/256, /*dp_size=*/1));
+  auto request = generate_request({32},
+                                  {32},
+                                  std::nullopt,
+                                  std::nullopt,
+                                  /*max_context_len=*/4096)
+                     .front();
+  Sequence* sequence = request->sequences().front().get();
+  sequence->set_dp_rank(0);
+  ASSERT_EQ(harness.admission().admit(request),
+            DecodeAdmissionResult::ADMITTED);
+
+  // The request retains its prompt allocation while it needs local prefill.
+  sequence->kv_state().set_kv_cache_tokens_num(16);
+  ASSERT_TRUE(sequence->is_prefill_stage());
+  ASSERT_FALSE(request->preempted());
+  for (int32_t phase = 0; phase < 3; ++phase) {
+    SCOPED_TRACE(phase);
+    if (phase == 1) {
+      harness.chunk_queue().push(request);
+    }
+    if (phase == 2) {
+      harness.chunk_queue().pop_top();
+      sequence->kv_state().set_kv_cache_tokens_num(32);
+      sequence->append_token(Token(/*token_id=*/1));
+      ASSERT_FALSE(sequence->is_prefill_stage());
+      harness.decode_queue().push(request);
+    }
+    const DecodeRankLoad load = compute_decode_rank_load(harness.state(), 16);
+    harness.admission().publish(load);
+    EXPECT_EQ(load.reserved_blocks[0], phase == 0 ? 0u : 1u);
+    EXPECT_EQ(harness.admission().unscheduled_reserve_blocks(load)[0],
+              phase == 0 ? 1u : 0u);
+
+    // Seven usable blocks: two held, one reserved. A four-block arrival
+    // with its own reserve cannot fit; a three-block arrival fits exactly.
+    for (int32_t prompt_tokens : {64, 48}) {
+      auto probe = generate_request({prompt_tokens},
+                                    {32},
+                                    std::nullopt,
+                                    std::nullopt,
+                                    /*max_context_len=*/4096)
+                       .front();
+      probe->sequences().front()->set_dp_rank(0);
+      const DecodeAdmissionResult result = harness.admission().admit(probe);
+      EXPECT_EQ(result,
+                prompt_tokens == 64 ? DecodeAdmissionResult::RETRY_LATER
+                                    : DecodeAdmissionResult::ADMITTED);
+      probe->sequences().front()->reset();
+      probe.reset();
+      harness.admission().publish(load);
+      EXPECT_EQ(pool.num_used_blocks()[0], 2u);
+    }
+  }
+  sequence->reset();
 }
 
 }  // namespace xllm

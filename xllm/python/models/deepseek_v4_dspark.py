@@ -27,7 +27,10 @@ from xllm.python.attention.backend import LayerCacheInput, normalize_layer_cache
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.qlinear import QLinear
 from xllm.python.model_executor.forward_context import LayerSynchronizer
-from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
+from xllm.python.model_loader.module_loaders import (
+    load_block_projection_mxfp8,
+    load_w8a8_dynamic_projection,
+)
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
     DeepseekV4ForCausalLM,
@@ -35,9 +38,18 @@ from xllm.python.models.deepseek_v4 import (
     _expand_half_rope_cos_sin,
     _find_checkpoint_prefix,
     _require_checkpoint_key,
+    _require_mx_runtime,
 )
 from xllm.python.models.dspark import DSparkForCausalLMBase
 from xllm.python.models.weight_utils import W8A8WeightLoader
+
+# MXFP8 modules only exist for FP8 checkpoints; the guarded import keeps
+# W8A8-only deployments working when the MX dtypes or compiled kernels are
+# unavailable.
+try:
+    from xllm.python.layers.npu.deepseek_v4 import NpuDeepseekV4DynamicLinearMXFP8
+except Exception:  # pragma: no cover - MXFP unavailable on this build
+    NpuDeepseekV4DynamicLinearMXFP8 = None  # type: ignore[assignment,misc]
 
 
 class _DSparkQuantAwareLinear(QLinear):
@@ -130,14 +142,24 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
     ) -> None:
         super().__init__(cfg, dtype, device)
         self.cfg = cfg
-        self.main_proj = _DSparkQuantAwareLinear(
-            cfg.hidden_size * cfg.dspark_num_layers,
-            cfg.hidden_size,
-            tp_size=1,
-            gather_output=False,
-            dtype=dtype,
-            device=device,
-        )
+        if cfg.uses_mx_formats:
+            # Official FP8 drafts store main_proj as e4m3 + ue8m0 block
+            # scale; the MXFP8 linear handles its own transposition.
+            self.main_proj = NpuDeepseekV4DynamicLinearMXFP8(
+                cfg.hidden_size * cfg.dspark_num_layers,
+                cfg.hidden_size,
+                device,
+                transpose_weight_after_loading=False,
+            )
+        else:
+            self.main_proj = _DSparkQuantAwareLinear(
+                cfg.hidden_size * cfg.dspark_num_layers,
+                cfg.hidden_size,
+                tp_size=1,
+                gather_output=False,
+                dtype=dtype,
+                device=device,
+            )
         self.main_norm = RMSNorm(
             cfg.hidden_size,
             cfg.rms_norm_eps,
@@ -192,10 +214,22 @@ class DeepseekV4DSparkForCausalLM(
     def __init__(self, config: dict[str, Any]) -> None:
         cfg = DeepseekV4DSparkConfig.from_dict(config)
         cfg.validate()
+        if cfg.uses_mx_formats:
+            _require_mx_runtime()
         dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
         device = torch.device(config.get("device", "npu:0"))
         DSparkForCausalLMBase.__init__(
             self,
+            backbone=DeepseekV4DSparkModel(cfg, dtype, device),
+            lm_head=_DSparkQuantAwareLinear(
+                cfg.hidden_size,
+                cfg.vocab_size // cfg.tp_size,
+                tp_size=cfg.tp_size,
+                gather_output=True,
+                dtype=dtype,
+                device=device,
+            ),
+            query_width=int(config["draft_query_width"]),
             vocab_size=cfg.vocab_size,
             draft_vocab_size=cfg.vocab_size,
             markov_rank=cfg.markov_rank,
@@ -207,15 +241,6 @@ class DeepseekV4DSparkForCausalLM(
             confidence_head_bias=False,
         )
         self.cfg = cfg
-        self.model = DeepseekV4DSparkModel(cfg, dtype, device)
-        self.lm_head = _DSparkQuantAwareLinear(
-            cfg.hidden_size,
-            cfg.vocab_size // cfg.tp_size,
-            tp_size=cfg.tp_size,
-            gather_output=True,
-            dtype=dtype,
-            device=device,
-        )
 
     def write_context_kv(
         self,
@@ -225,7 +250,7 @@ class DeepseekV4DSparkForCausalLM(
         kv_caches: list[LayerCacheInput],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
-        return self.model.write_context_kv(
+        return self.model.backbone.write_context_kv(
             target_hidden,
             positions,
             cache_slots,
@@ -242,31 +267,48 @@ class DeepseekV4DSparkForCausalLM(
     ) -> None:
         """Load one draft decoder layer without requiring the target MTP model."""
 
-        def _w8a8(
-            checkpoint_module: str,
-            parameter_module: str,
-            shard_dims: dict[str, int] | None = None,
-        ) -> None:
-            load_w8a8_dynamic_projection(
-                loader,
-                checkpoint_module,
-                parameter_module,
-                shard_dims,
-                require_weight_and_scale=True,
-                fill_missing_offset=True,
-                description=f"DeepSeek-V4 DSpark {checkpoint_module}",
-            )
+        if self.cfg.uses_mx_formats:
+
+            def _projection(
+                checkpoint_module: str,
+                parameter_module: str,
+                shard_dims: dict[str, int] | None = None,
+            ) -> None:
+                load_block_projection_mxfp8(
+                    loader,
+                    checkpoint_module,
+                    parameter_module,
+                    shard_dims,
+                    description=f"DeepSeek-V4 DSpark FP8 projection {checkpoint_module}",
+                )
+
+        else:
+
+            def _projection(
+                checkpoint_module: str,
+                parameter_module: str,
+                shard_dims: dict[str, int] | None = None,
+            ) -> None:
+                load_w8a8_dynamic_projection(
+                    loader,
+                    checkpoint_module,
+                    parameter_module,
+                    shard_dims,
+                    require_weight_and_scale=True,
+                    fill_missing_offset=True,
+                    description=f"DeepSeek-V4 DSpark {checkpoint_module}",
+                )
 
         attention, _ = self._load_dsv4_attention(
             loader,
             checkpoint_prefix=checkpoint_prefix,
             parameter_prefix=parameter_prefix,
             layer_id=layer_id,
-            w8a8_loader=_w8a8,
+            projection_loader=_projection,
         )
         attention.process_weights_after_loading()
 
-        mlp = self.model.layers[layer_id].mlp
+        mlp = self.model.backbone.layers[layer_id].mlp
         if hasattr(mlp, "experts_w13"):
             moe_prefix = _find_checkpoint_prefix(
                 loader,
@@ -355,7 +397,7 @@ class DeepseekV4DSparkForCausalLM(
             self._load_dsv4_decoder_layer(
                 loader,
                 checkpoint_prefix,
-                f"model.layers.{layer_id}.",
+                f"model.backbone.layers.{layer_id}.",
                 layer_id,
             )
 
@@ -366,18 +408,28 @@ class DeepseekV4DSparkForCausalLM(
             (first_prefix + "main_proj.weight",),
             "DeepSeek-V4 DSpark main projection",
         )
-        self._load_quant_aware_linear(
-            loader,
-            main_proj_key.removesuffix(".weight"),
-            "model.main_proj",
-            self.model.main_proj,
-        )
+        if self.cfg.uses_mx_formats:
+            load_block_projection_mxfp8(
+                loader,
+                main_proj_key.removesuffix(".weight"),
+                "model.backbone.main_proj",
+                None,
+                description="DeepSeek-V4 DSpark FP8 main projection",
+            )
+            self.model.backbone.main_proj.process_weights_after_loading()
+        else:
+            self._load_quant_aware_linear(
+                loader,
+                main_proj_key.removesuffix(".weight"),
+                "model.backbone.main_proj",
+                self.model.backbone.main_proj,
+            )
         main_norm_key = _require_checkpoint_key(
             loader,
             (first_prefix + "main_norm.weight",),
             "DeepSeek-V4 DSpark main norm",
         )
-        loader.copy_in("model.main_norm.weight", loader.load_tensor(main_norm_key))
+        loader.copy_in("model.backbone.main_norm.weight", loader.load_tensor(main_norm_key))
 
         embed_key = _require_checkpoint_key(
             loader,
@@ -390,7 +442,7 @@ class DeepseekV4DSparkForCausalLM(
             "DeepSeek-V4 DSpark embedding weight",
         )
         loader.copy_in(
-            "model.embed_tokens.weight",
+            "model.backbone.embed_tokens.weight",
             loader.shard(loader.load_tensor(embed_key), dim=1),
         )
         norm_key = _require_checkpoint_key(
@@ -398,14 +450,14 @@ class DeepseekV4DSparkForCausalLM(
             (last_prefix + "norm.weight", "norm.weight", "final_layernorm.weight"),
             "DeepSeek-V4 DSpark final norm",
         )
-        loader.copy_in("model.norm.weight", loader.load_tensor(norm_key))
+        loader.copy_in("model.backbone.norm.weight", loader.load_tensor(norm_key))
         for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
             key = _require_checkpoint_key(
                 loader,
                 (last_prefix + name,),
                 f"DeepSeek-V4 DSpark {name}",
             )
-            loader.copy_in("model." + name, loader.load_tensor(key))
+            loader.copy_in("model.backbone." + name, loader.load_tensor(key))
 
         for name in ("markov_w1.weight", "markov_w2.weight"):
             key = _require_checkpoint_key(
@@ -413,14 +465,14 @@ class DeepseekV4DSparkForCausalLM(
                 (last_prefix + "markov_head." + name,),
                 f"DeepSeek-V4 DSpark Markov {name}",
             )
-            loader.copy_in("markov_head." + name, loader.load_tensor(key))
-        if self.confidence_head is not None:
+            loader.copy_in("model.markov_head." + name, loader.load_tensor(key))
+        if self.model.confidence_head is not None:
             confidence_key = _require_checkpoint_key(
                 loader,
                 (last_prefix + "confidence_head.proj.weight",),
                 "DeepSeek-V4 DSpark confidence projection",
             )
-            loader.copy_in("confidence_head.proj.weight", loader.load_tensor(confidence_key))
+            loader.copy_in("model.confidence_head.proj.weight", loader.load_tensor(confidence_key))
 
         head_key = _require_checkpoint_key(
             loader,
@@ -430,7 +482,7 @@ class DeepseekV4DSparkForCausalLM(
         self._load_quant_aware_linear(
             loader,
             head_key.removesuffix(".weight"),
-            "lm_head",
-            self.lm_head,
+            "model.lm_head",
+            self.model.lm_head,
             shard_dim=0,
         )

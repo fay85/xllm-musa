@@ -50,8 +50,8 @@ DECLARE_int32(capture_hidden_state_layer);
 DECLARE_bool(enable_return_embedding_modality_tags);
 
 DECLARE_int32(limit_image_per_prompt);
+DECLARE_string(mm_args);
 
-DECLARE_int32(image_max_tokens_num);
 DECLARE_int32(fps_min_frames);
 DECLARE_int32(fps_max_frames);
 DECLARE_int32(video_max_token_num);
@@ -59,6 +59,7 @@ DECLARE_int32(video_max_token_num);
 DECLARE_string(mm_download_headers);
 
 DECLARE_string(engram_config);
+DECLARE_bool(enable_swa_bounded_replay);
 
 // --- kvcache config ---
 DECLARE_int32(block_size);
@@ -255,6 +256,8 @@ DECLARE_uint32(prefetch_timeout);
 
 DECLARE_uint32(prefetch_batch_size);
 
+DECLARE_uint32(prefetch_valid_blocks_per_batch);
+
 DECLARE_uint32(layers_wise_copy_batchs);
 
 DECLARE_double(host_blocks_factor);
@@ -395,7 +398,9 @@ DECLARE_bool(dit_debug_print);
 
 DECLARE_bool(dit_enable_vae_tiling);
 
-DECLARE_bool(dit_enable_joyo_text_encoder);
+DECLARE_int64(dit_vae_tail_chunk_frames);
+
+DECLARE_bool(dit_enable_text_encoder);
 
 DECLARE_bool(dit_sparse_attention_enabled);
 

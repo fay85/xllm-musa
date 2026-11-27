@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -559,12 +560,19 @@ class MemoryAudioReader : public MemoryMediaReader {
   std::vector<float> pcm_;
 };
 
-bool OpenCVImageDecoder::decode(std::string_view raw_data, torch::Tensor& t) {
-  cv::Mat buffer(1, raw_data.size(), CV_8UC1, (void*)raw_data.data());
-  if (raw_data.empty()) {
-    LOG(ERROR) << "opencv image decode got empty data";
+bool OpenCVImageDecoder::decode(std::string_view raw_data,
+                                torch::Tensor& t,
+                                bool preserve_alpha) {
+  if (raw_data.empty() ||
+      raw_data.size() >
+          static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    LOG(ERROR) << "opencv image decode got empty or oversized data";
     return false;
   }
+  cv::Mat buffer(1,
+                 static_cast<int32_t>(raw_data.size()),
+                 CV_8UC1,
+                 const_cast<char*>(raw_data.data()));
   cv::Mat image = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
   if (image.empty()) {
     LOG(INFO) << "opencv image decode failed";
@@ -572,11 +580,28 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data, torch::Tensor& t) {
   }
 
   cv::Mat rgb_image;
-  convert_decoded_image_to_rgb(image, rgb_image);
+  if (preserve_alpha) {
+    if (image.channels() == 4) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_BGRA2RGBA);
+    } else if (image.channels() == 3) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_BGR2RGBA);
+    } else if (image.channels() == 1) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_GRAY2RGBA);
+    } else {
+      LOG(ERROR) << "Unsupported image channel count: " << image.channels();
+      return false;
+    }
+    if (rgb_image.depth() != CV_8U) {
+      LOG(ERROR) << "RGBA DiT inputs currently require 8-bit pixels";
+      return false;
+    }
+  } else {
+    convert_decoded_image_to_rgb(image, rgb_image);
+  }
 
   torch::Tensor tensor =
       torch::from_blob(rgb_image.data,
-                       {rgb_image.rows, rgb_image.cols, 3},
+                       {rgb_image.rows, rgb_image.cols, rgb_image.channels()},
                        torch::TensorOptions().dtype(torch::kUInt8));
 
   t = tensor.permute({2, 0, 1}).clone();  // [C, H, W]
@@ -589,13 +614,16 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
   }
 
   auto img = t.permute({1, 2, 0}).contiguous();
-  cv::Mat mat(img.size(0), img.size(1), CV_32FC3, img.data_ptr<float>());
+  const int32_t channels = static_cast<int32_t>(t.size(0));
+  cv::Mat mat(static_cast<int32_t>(img.size(0)),
+              static_cast<int32_t>(img.size(1)),
+              CV_MAKETYPE(CV_32F, channels),
+              img.data_ptr<float>());
 
   cv::Mat mat_8u;
-  mat.convertTo(mat_8u, CV_8UC3, 255.0);
-
-  // rgb -> bgr
-  cv::cvtColor(mat_8u, mat_8u, cv::COLOR_RGB2BGR);
+  mat.convertTo(mat_8u, CV_MAKETYPE(CV_8U, channels), 255.0);
+  cv::cvtColor(
+      mat_8u, mat_8u, channels == 4 ? cv::COLOR_RGBA2BGRA : cv::COLOR_RGB2BGR);
 
   std::vector<uchar> data;
   if (!cv::imencode(".png", mat_8u, data)) {
@@ -608,8 +636,8 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
 }
 
 bool OpenCVImageEncoder::valid(const torch::Tensor& t) {
-  if (t.dim() != 3 || t.size(0) != 3) {
-    LOG(ERROR) << "input tensor must be 3HW  tensor";
+  if (t.dim() != 3 || (t.size(0) != 3 && t.size(0) != 4)) {
+    LOG(ERROR) << "input tensor must be RGB/RGBA CHW tensor";
     return false;
   }
 
@@ -895,10 +923,18 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
                  << video.sizes();
       return false;
     }
-    if (video.scalar_type() != torch::kFloat32 || !video.device().is_cpu()) {
-      LOG(ERROR) << "MemoryVideoWriter: expects cpu float32 tensor";
+    if (!video.device().is_cpu() || (video.scalar_type() != torch::kUInt8 &&
+                                     video.scalar_type() != torch::kFloat32)) {
+      LOG(ERROR) << "MemoryVideoWriter: expects cpu float32 or uint8 tensor";
       return false;
     }
+    if (video.scalar_type() == torch::kUInt8 && !video.is_contiguous()) {
+      LOG(ERROR) << "MemoryVideoWriter: expects contiguous uint8 tensor";
+      return false;
+    }
+    const AVPixelFormat src_pix_fmt = video.scalar_type() == torch::kUInt8
+                                          ? AV_PIX_FMT_GBRP
+                                          : AV_PIX_FMT_RGB24;
 
     const int64_t T = video.size(0);
     const int64_t H = video.size(2);
@@ -923,10 +959,15 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
         codec_id = x264_codec->id;
         pix_fmt = AV_PIX_FMT_YUV420P;
         av_dict_set(&opts, "crf", "18", 0);
-        av_dict_set(&opts, "preset", "medium", 0);
+        av_dict_set(&opts, "preset", "veryfast", 0);
         av_dict_set(&opts, "profile", "high", 0);
         av_dict_set(&opts, "level", "4.1", 0);
-        LOG(INFO) << "Using libx264 H.264 encoder with CRF=18";
+        LOG(INFO) << "Using libx264 H.264 encoder with CRF=18 preset=veryfast"
+                  << " input_dtype="
+                  << (video.scalar_type() == torch::kUInt8 ? "uint8"
+                                                           : "float32")
+                  << " source_pix_fmt="
+                  << (video.scalar_type() == torch::kUInt8 ? "gbrp" : "rgb24");
       } else {
         codec_id = AV_CODEC_ID_MPEG4;
         pix_fmt = AV_PIX_FMT_YUV420P;
@@ -949,7 +990,7 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
 
     sws_ctx_ = sws_getContext(static_cast<int32_t>(W),
                               static_cast<int32_t>(H),
-                              AV_PIX_FMT_RGB24,
+                              src_pix_fmt,
                               static_cast<int32_t>(W),
                               static_cast<int32_t>(H),
                               pix_fmt,
@@ -973,43 +1014,67 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
       return false;
     }
 
-    auto video_acc = video.accessor<float, 4>();
-    const int64_t stride = W * 3;
-    std::vector<uint8_t> rgb_buf(static_cast<size_t>(H * stride));
-    int64_t pts = 0;
-
-    for (int64_t t = 0; t < T; ++t) {
-      for (int64_t y = 0; y < H; ++y) {
-        for (int64_t x = 0; x < W; ++x) {
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
-        }
-      }
-
-      const uint8_t* src_data[1] = {rgb_buf.data()};
-      int32_t src_linesize[1] = {static_cast<int32_t>(stride)};
-
+    const auto encode_frame = [this, H](const uint8_t* const* src_data,
+                                        const int32_t* src_linesize,
+                                        int64_t pts) -> bool {
       if (av_frame_make_writable(yuv_frame_) < 0) {
         return false;
       }
       sws_scale(sws_ctx_,
                 src_data,
                 src_linesize,
-                0,
+                /*src_slice_y=*/0,
                 static_cast<int32_t>(H),
                 yuv_frame_->data,
                 yuv_frame_->linesize);
-      yuv_frame_->pts = pts++;
+      yuv_frame_->pts = pts;
+      return send_frame(yuv_frame_);
+    };
 
-      if (!send_frame(yuv_frame_)) {
-        return false;
+    if (video.scalar_type() == torch::kUInt8) {
+      const int64_t plane_size = H * W;
+      const uint8_t* video_data = video.const_data_ptr<uint8_t>();
+      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+          static_cast<int32_t>(W),
+          static_cast<int32_t>(W),
+          static_cast<int32_t>(W),
+          0};
+      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {};
+      for (int64_t t = 0; t < T; ++t) {
+        const uint8_t* frame_data = video_data + t * 3 * plane_size;
+        // GBRP planes are G/B/R; the tensor channels are R/G/B.
+        src_data[0] = frame_data + plane_size;
+        src_data[1] = frame_data + 2 * plane_size;
+        src_data[2] = frame_data;
+        if (!encode_frame(src_data, src_linesize, t)) {
+          return false;
+        }
+      }
+    } else {
+      const auto video_acc = video.accessor<float, 4>();
+      const int64_t stride = W * 3;
+      std::vector<uint8_t> rgb_buf(static_cast<size_t>(H * stride));
+      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {
+          rgb_buf.data(), nullptr, nullptr, nullptr};
+      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+          static_cast<int32_t>(stride), 0, 0, 0};
+      for (int64_t t = 0; t < T; ++t) {
+        for (int64_t y = 0; y < H; ++y) {
+          for (int64_t x = 0; x < W; ++x) {
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
+          }
+        }
+        if (!encode_frame(src_data, src_linesize, t)) {
+          return false;
+        }
       }
     }
 

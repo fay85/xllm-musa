@@ -98,9 +98,14 @@ struct ModelArgs {
   PROPERTY(int32_t, dflash2_conv_kernel_size) = 0;
   PROPERTY(int32_t, dflash2_selector_rank) = 0;
   PROPERTY(int32_t, dflash2_selector_top_k) = 0;
+  // Target layers whose hidden states the DFlash2 fc fuses (draft config key
+  // dflash_config.target_layer_ids). Its length, not the draft's own
+  // num_hidden_layers, sizes the fused fc input width.
+  PROPERTY(std::vector<int32_t>, dflash2_target_layer_ids) = {};
 
   // Worker-stamped for block-diffusion drafts that must run eager.
   PROPERTY(bool, requires_eager_execution) = false;
+  PROPERTY(bool, draft_query_uses_decode) = false;
   // Minimum input rows an idle/empty shard must still materialize.
   PROPERTY(int32_t, dummy_token_count) = 1;
 
@@ -297,6 +302,7 @@ struct ModelArgs {
   PROPERTY(int32_t, shared_expert_intermediate_size) = 0;
   PROPERTY(float, partial_rotary_factor) = 0.0f;
   PROPERTY(std::vector<std::string>, layer_types) = {};
+  PROPERTY(std::string, jev_prompt_attention) = "causal";
 
   // Vision model's dropout
   PROPERTY(float, mm_dropout) = 0.0f;
@@ -357,6 +363,12 @@ struct ModelArgs {
 
   PROPERTY(int64_t, mm_spatial_merge_size) = 0;
   PROPERTY(int64_t, mm_spatial_patch_size) = 0;
+
+  // DeepSeek-V4.1 vision tower: spatial merge ratio + 2D-RoPE theta.
+  // Defaults mirror the vision_config fallbacks used by the loader
+  // (deepseek_v41.h) and the Python side (deepseek_v41.py).
+  PROPERTY(int64_t, mm_downsample_ratio) = 3;
+  PROPERTY(float, mm_rope_theta) = 10000.0f;
 
   // Vision model's mm_remove_invalid_values
   PROPERTY(bool, mm_remove_invalid_values) = false;
@@ -439,10 +451,13 @@ struct ModelArgs {
   PROPERTY(int64_t, mm_audio_n_window_infer) = 0;
   PROPERTY(int64_t, mm_audio_conv_chunksize) = 0;
   PROPERTY(int64_t, mm_audio_encoder_layers) = 0;
+  PROPERTY(int64_t, mm_audio_encoder_ffn_dim) = 0;
   PROPERTY(int64_t, mm_audio_output_dim) = 0;
 
   // VLM model projector's mm_projector_type
   PROPERTY(std::string, mm_projector_type);
+  // VLM model projector's mm_projector_bias
+  PROPERTY(bool, mm_projector_bias) = false;
 
   //
   PROPERTY(int64_t, mm_num_position_embeddings);
@@ -637,6 +652,12 @@ struct ModelArgs {
   PROPERTY(float, batch_norm_eps) = 1e-04f;
   PROPERTY(float, batch_norm_momentum) = 0.1f;
   PROPERTY(std::vector<int64_t>, ae_patch_size) = {};
+
+  // Qwen-Image-2.1 component-specific configuration.
+  PROPERTY(int64_t, context_in_dim) = 4096;
+  PROPERTY(bool, causal_condition) = true;
+  PROPERTY(bool, causal_block) = true;
+  PROPERTY(int64_t, decoder_base_dim) = 144;
 
   // dit related args
   PROPERTY(int64_t, joint_attention_dim) = 0;
@@ -940,6 +961,8 @@ inline std::ostream& operator<<(std::ostream& os, const ModelArgs& args) {
   os << ", mm_projection_dim: " << args.mm_projection_dim();
   os << ", mm_spatial_merge_size: " << args.mm_spatial_merge_size();
   os << ", mm_spatial_patch_size: " << args.mm_spatial_patch_size();
+  os << ", mm_downsample_ratio: " << args.mm_downsample_ratio();
+  os << ", mm_rope_theta: " << args.mm_rope_theta();
   os << ", mm_remove_invalid_values: " << args.mm_remove_invalid_values();
   os << ", mm_repetition_penalty: " << args.mm_repetition_penalty();
   os << ", mm_return_dict: " << args.mm_return_dict();

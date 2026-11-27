@@ -41,6 +41,7 @@ limitations under the License.
 #include "platform/dcu/dcu_layer_synchronizer.h"
 #endif
 
+#include "core/framework/model/model_sampling_input.h"
 #include "core/framework/model/mtp_topk_state.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "framework/batch/batch_forward_type.h"
@@ -51,6 +52,7 @@ limitations under the License.
 #include "util/tensor_helper.h"
 
 namespace xllm {
+class GraphEagerContext;
 namespace npu {
 struct AclGraphTaskUpdateContext;
 }  // namespace npu
@@ -767,13 +769,25 @@ struct BlockTransferInfo {
     return *this;
   }
 
-  std::string to_string() const {
-    std::string rt = ", has_key:";
-    for (int i = 0; i < 16; i++) {
-      rt += std::to_string(int64_t(hash_key[i])) + " ";
+  // Hex of the 16-byte XXH3 block hash, matching the hash suffix of a
+  // Store key. Decimal byte dumps are not comparable across Prefill GET and
+  // Decode PUT logs.
+  std::string hash_hex() const {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex(XXH3_128BITS_HASH_VALUE_LEN * 2, '0');
+    for (uint32_t i = 0; i < XXH3_128BITS_HASH_VALUE_LEN; ++i) {
+      hex[i * 2] = kHex[hash_key[i] >> 4];
+      hex[i * 2 + 1] = kHex[hash_key[i] & 0x0f];
     }
+    return hex;
+  }
+
+  std::string to_string() const {
     return std::to_string(src_block_id) + "->" + std::to_string(dst_block_id) +
-           ", " + std::to_string(uint32_t(transfer_type)) + rt;
+           ", type=" + std::to_string(static_cast<uint32_t>(block_type)) +
+           ", transfer=" +
+           std::to_string(static_cast<uint32_t>(transfer_type)) +
+           ", hash=" + hash_hex();
   }
 };
 
@@ -786,6 +800,13 @@ struct BatchInputMeta {
   uint64_t batch_id = 0;
   bool requires_host_restore = false;
   bool is_graph_warmup = false;
+  // Rows per logical sequence of a NON-expanded spec-verify batch (1 = not a
+  // packed verify). The validate builder that expands each sequence into
+  // num_speculative_tokens+1 q=1 decode rows sets this so the graph runner can
+  // tell such a batch apart from a plain decode whose token-row count happens
+  // to be the same; the chunked/expanded layout keeps 1 because its width is
+  // already carried by the per-sequence linear-state / query-chunk metadata.
+  int32_t spec_verify_width = 1;
 };
 
 // Stable, model-execution view of the logical batch. Unlike
@@ -821,9 +842,17 @@ struct ModelEmbeddingInput {
   // request ids of each sequence, used by suffix decoding request identity
   std::vector<std::string> request_ids;
 
+  // V4.1 Engram history, newest token first per request. Host KV restore
+  // does not restore the Python-side compressed-token slot cache.
+  std::vector<int32_t> engram_lookback_token_ids;
+
   // chunked prefill case of speculative decoding
   // extra token ids for each sequence, and -1 for last chunk
   std::vector<int32_t> extra_token_ids;
+
+  // Prompt-tail bootstrap pairs: [receiver-local SWA slot, token id].
+  // Engram history is Python-owned and is not part of the transferred KV.
+  std::vector<int32_t> engram_history;
 
   // Precomputed shifted token ids for MTP prefill, aligned with tokens.
   torch::Tensor mtp_shifted_token_ids;
@@ -843,7 +872,9 @@ struct ModelEmbeddingInput {
     out.linear_state_read_indices =
         safe_to(linear_state_read_indices, device, true);
     out.request_ids = request_ids;
+    out.engram_lookback_token_ids = engram_lookback_token_ids;
     out.extra_token_ids = extra_token_ids;
+    out.engram_history = engram_history;
     out.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
     out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
     out.mtp_bootstrap_embeddings =
@@ -986,6 +1017,9 @@ struct ExpertInput {
 };
 
 struct GraphInput {
+  GraphEagerContext* eager_context = nullptr;
+  // Stable upper bound for captured attention; zero uses the batch length.
+  int64_t kv_seq_len_capacity = 0;
   torch::Tensor attn_mask;
   torch::Tensor tiling_data;
   torch::Tensor num_valid_token_rows;
@@ -1019,6 +1053,7 @@ struct GraphInput {
 
   GraphInput to(const torch::Device& device) const {
     GraphInput out;
+    out.kv_seq_len_capacity = kv_seq_len_capacity;
     out.attn_mask = safe_to(attn_mask, device, true);
     out.tiling_data = safe_to(tiling_data, device, true);
     out.num_valid_token_rows = safe_to(num_valid_token_rows, device, true);
@@ -1074,6 +1109,7 @@ struct ModelInputParams {
     ModelInputParams params;
     params.meta = meta;
     params.execution_batch = execution_batch;
+    params.sampling = sampling;
     params.attention = attention.to(device);
     params.embedding = embedding.to(device);
     params.block_copy = block_copy.to(device);
@@ -1241,6 +1277,7 @@ struct ModelInputParams {
 
   BatchInputMeta meta;
   ExecutionBatchMetadata execution_batch;
+  std::optional<ModelSamplingInput> sampling;
   AttentionInput attention;
   ModelEmbeddingInput embedding;
   ParallelInput parallel;

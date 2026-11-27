@@ -749,6 +749,7 @@ def _shard_prepared_backend(nope_cache: torch.Tensor, metadata: SimpleNamespace)
     layout all come from the production preparation path.
     """
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend._prefix_bidir_enabled = False
     backend.device = torch.device("cpu")
     backend._is_mla = True
     backend._uses_sparse_mla = True
@@ -757,6 +758,7 @@ def _shard_prepared_backend(nope_cache: torch.Tensor, metadata: SimpleNamespace)
     # speculative checkpointing, and the logical-block fallback needs a page
     # size).
     backend._use_xfia_decode = False
+    backend._device_only_decode_inputs = False
     backend._linear_state_checkpoint_stride = None
     backend._page_size = 2
     backend._block_table_i32 = None
@@ -764,6 +766,7 @@ def _shard_prepared_backend(nope_cache: torch.Tensor, metadata: SimpleNamespace)
     backend._materialized_block_table = None
     backend._sfa_page_layout = None
     backend._mla_quant_indexer_metadata = {}
+    backend._mla_cp_quant_indexer_metadata = {}
     backend._mla_actual_seq_q = None
     backend._mla_actual_seq_kv = None
     backend._mla_actual_seq_q_host = None

@@ -11,6 +11,14 @@ set(_TORCH_MUSA_KERNEL_HDRS
   mrope.h
   musa_kernel_utils.h
   musa_fp8_quant_utils.cuh
+  deepseek_v41_attention_quant.h
+  deepseek_v41_swa_decode_read.h
+  deepseek_v41_decoder_graph_inputs.h
+  deepseek_v41_engram_gate.h
+  deepseek_v41_engram_gather.h
+  deepseek_v41_engram_hash.h
+  deepseek_v41_pair_pool.h
+  deepseek_v41_fp4_accum.cuh
   deepseek_v4_dsa_rope.h
   deepseek_v4_fp8_roundtrip.h
   deepseek_v4_indexer_metadata.h
@@ -33,6 +41,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   causal_conv1d.cu
   gemma_norm.cu
   activation.cu
+  custom_all_reduce_ops.cu
   rope.cu
   mrope.cu
   gdn_state_commit.cu
@@ -90,6 +99,26 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v4_dsa_rope.cu
   deepseek_v4_gate_gemv.cu
   deepseek_v4_gate_topk.cu
+  deepseek_v41_gate_topk.cu
+  deepseek_v41_engram_gate.cu
+  deepseek_v41_attention_quant.cu
+  deepseek_v41_swa_decode_read.cu
+  deepseek_v41_decoder_graph_inputs.cu
+  deepseek_v41_fp4.cu
+  deepseek_v41_partition_gemm.cpp
+  deepseek_v41_w4a8.cu
+  deepseek_v41_w4a8_gemm.cpp
+  deepseek_v41_mhc_prenorm.cpp
+  deepseek_v41_mhc_prenorm_reduce.cu
+  musa_aot_kernel.cpp
+  deepseek_v41_dense_block32.cpp
+  deepseek_v41_indexer_score.cpp
+  deepseek_v41_engram_gather.cpp
+  deepseek_v41_engram_hash.cpp
+  deepseek_v41_pair_pool.cu
+  deepseek_v41_prefix_restore.cu
+  deepseek_v41_sparse_attention.cpp
+  deepseek_v41_decode_moe.cu
   deepseek_v4_shared_expert_gate.cu
   deepseek_v4_fp8_roundtrip.cu
   deepseek_v4_dsa_cache_ops.cu
@@ -146,3 +175,9 @@ cc_library(
     musa
     musart
 )
+
+# The custom all-reduce registration lives in this library. parallel_state
+# calls it, and this directory is configured after parallel_state.
+if(TARGET parallel_state)
+  target_link_libraries(parallel_state PUBLIC cuda_kernels)
+endif()

@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <memory>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -33,9 +34,7 @@ namespace {
 GraphPlannerConfig qwen_config() {
   GraphPlannerConfig config;
   config.options.block_size(16).num_decoding_tokens(1);
-  config.capabilities.graph_history =
-      MtpGraphHistoryPolicy::QWEN_FULL_ATTENTION;
-  config.history_capacity = 32;
+  config.capabilities.graph_cache_pad_slot = -1;
   config.max_tokens = 64;
   return config;
 }
@@ -133,7 +132,6 @@ TEST(MtpTopkGraphBufferDeathTest, RejectsMissingBufferFromGraphContract) {
                                     tokens,
                                     params,
                                     layout,
-                                    /*graph_max_kv_seq_len=*/32,
                                     /*main_block_table_columns=*/2),
                "graph contract must return a buffer");
 }
@@ -148,7 +146,6 @@ TEST(MtpTopkGraphBufferDeathTest, RejectsProducerWithoutGraphContract) {
                                tokens,
                                grouped_input(),
                                layout,
-                               /*graph_max_kv_seq_len=*/32,
                                /*main_block_table_columns=*/2);
   const auto state = std::make_shared<PlannerTopkState>();
   EXPECT_DEATH(buffers.store_topk_output(state),
@@ -214,6 +211,42 @@ TEST(MluGraphPlannerTest, KeyLayoutBeyondAgreementPacketStaysEager) {
   params.mtp_topk_state = std::make_shared<PlannerGraphTopkState>(
       std::vector<int64_t>(kMaxGraphKeyLayoutFields + 1, /*value=*/8));
   expect_eager(planner, 3, params, EagerReason::UNSUPPORTED_INPUT);
+}
+
+TEST(MluGraphPlannerTest, MixedKeyFieldsKeepAgreementBudget) {
+  const MluGraphPlanner planner(topk_reuse_config());
+  ModelInputParams params = grouped_input();
+  params.multi_block_tables = {torch::zeros({3, 2}, torch::kInt32)};
+  params.mtp_topk_state = std::make_shared<PlannerGraphTopkState>(
+      std::vector<int64_t>(kMaxGraphKeyLayoutFields - 1, /*value=*/8));
+  EXPECT_TRUE(std::holds_alternative<GraphPlan>(planner.plan({3, params})));
+  params.multi_block_tables.emplace_back(torch::zeros({3, 4}, torch::kInt32));
+  expect_eager(planner, 3, params, EagerReason::UNSUPPORTED_INPUT);
+}
+
+TEST(MluGraphPlannerTest, KeyVectorsKeepFieldBoundariesAndOrder) {
+  const MluGraphPlanner planner(topk_reuse_config());
+  ModelInputParams params = grouped_input();
+  params.multi_block_tables = {torch::zeros({3, 2}, torch::kInt32)};
+  params.mtp_topk_state =
+      std::make_shared<PlannerGraphTopkState>(std::vector<int64_t>{3, 4});
+  const GraphKey first = std::get<GraphPlan>(planner.plan({3, params})).key;
+  const GraphKey copy = std::get<GraphPlan>(planner.plan({3, params})).key;
+  EXPECT_TRUE(first == copy);
+  EXPECT_EQ(GraphKeyHash{}(first), GraphKeyHash{}(copy));
+
+  params.multi_block_tables.emplace_back(torch::zeros({3, 3}, torch::kInt32));
+  params.mtp_topk_state =
+      std::make_shared<PlannerGraphTopkState>(std::vector<int64_t>{4});
+  const GraphKey split = std::get<GraphPlan>(planner.plan({3, params})).key;
+  params.multi_block_tables = {torch::zeros({3, 3}, torch::kInt32),
+                               torch::zeros({3, 2}, torch::kInt32)};
+  const GraphKey reordered = std::get<GraphPlan>(planner.plan({3, params})).key;
+  EXPECT_FALSE(first == split);
+  EXPECT_FALSE(split == reordered);
+  const std::unordered_set<GraphKey, GraphKeyHash> keys{
+      first, copy, split, reordered};
+  EXPECT_EQ(keys.size(), 3);
 }
 
 // The empty schema keys producer graphs, so a reuse step reporting it must not
@@ -435,7 +468,7 @@ TEST(MluGraphPlannerTest, GroupedPaddingKeepsRequestsAndTpAlignment) {
   EXPECT_EQ(std::get<GraphPlan>(no_padding).layout.padded_num_tokens, 12);
 }
 
-TEST(MluGraphPlannerTest, HistoryAtCapacityReusesLayoutAcrossSteps) {
+TEST(MluGraphPlannerTest, HistoryGrowthReusesLayoutAcrossSteps) {
   MluGraphPlanner planner(qwen_config());
   ModelInputParams first = decode_input(16);
   ModelInputParams boundary = decode_input(32);
@@ -443,8 +476,6 @@ TEST(MluGraphPlannerTest, HistoryAtCapacityReusesLayoutAcrossSteps) {
   GraphDecision boundary_decision = planner.plan({3, boundary});
   ASSERT_TRUE(std::holds_alternative<GraphPlan>(first_decision));
   ASSERT_TRUE(std::holds_alternative<GraphPlan>(boundary_decision));
-  EXPECT_EQ(std::get<GraphPlan>(first_decision).history_capacity, 32);
-  EXPECT_EQ(std::get<GraphPlan>(first_decision).main_block_table_columns, 3);
   EXPECT_TRUE(std::get<GraphPlan>(first_decision).key ==
               std::get<GraphPlan>(boundary_decision).key);
   EXPECT_EQ(std::get<GraphPlan>(first_decision).layout.padded_num_tokens, 4);
@@ -470,12 +501,11 @@ TEST(MluGraphPlannerTest, ExternalEmbeddingGetsSeparateGraphKey) {
               std::get<GraphPlan>(planner.plan({3, external})).key);
 }
 
-TEST(MluGraphPlannerTest, HistoryAboveCapacityFallsBackAndCanReturn) {
+TEST(MluGraphPlannerTest, HistoryDoesNotChangeAdmission) {
   MluGraphPlanner planner(qwen_config());
   ModelInputParams over = decode_input(33);
   ModelInputParams back = decode_input(16);
-  EXPECT_EQ(std::get<EagerReason>(planner.plan({3, over})),
-            EagerReason::HISTORY_LIMIT);
+  EXPECT_TRUE(std::holds_alternative<GraphPlan>(planner.plan({3, over})));
   EXPECT_TRUE(std::holds_alternative<GraphPlan>(planner.plan({3, back})));
 }
 
@@ -515,8 +545,7 @@ TEST(MluGraphPlannerTest, DraftAndVerifyUseCurrentStageMetadata) {
   params.attention.device.new_cache_slots = torch::zeros({3}, torch::kInt32);
   EXPECT_TRUE(std::holds_alternative<GraphPlan>(draft.plan({3, params})));
   params.meta.kv_max_seq_len = 33;
-  EXPECT_EQ(std::get<EagerReason>(draft.plan({3, params})),
-            EagerReason::HISTORY_LIMIT);
+  EXPECT_TRUE(std::holds_alternative<GraphPlan>(draft.plan({3, params})));
 
   GraphPlannerConfig verify_config = qwen_config();
   verify_config.options.enable_speculative_decode(true).speculative_algorithm(
@@ -565,6 +594,93 @@ TEST(MluGraphPlannerTest, NativeDraftSharingSeparatesProducerAndReuseGraphs) {
   config.options.is_draft_engine(false);
   expect_eager(
       MluGraphPlanner(config), 3, params, EagerReason::UNSUPPORTED_INPUT);
+}
+
+TEST(MluGraphPlannerTest, KvSplitHistoryReusesKeyAcrossLogicalBlocks) {
+  auto config = qwen_config();
+  config.capabilities.graph_block_table_extra_columns = 0;
+  MluGraphPlanner planner(config);
+  std::optional<GraphKey> first_key;
+  for (int64_t history : {46, 64, 65, 2049, 4097, 32768, 16}) {
+    auto params = decode_input(history);
+    params.attention.device.block_tables =
+        torch::zeros({3, (history + 63) / 64}, torch::kInt32);
+    const auto decision = planner.plan({3, params});
+    ASSERT_TRUE(std::holds_alternative<GraphPlan>(decision));
+    const auto& plan = std::get<GraphPlan>(decision);
+    if (first_key.has_value()) {
+      EXPECT_TRUE(*first_key == plan.key);
+    } else {
+      first_key = plan.key;
+    }
+  }
+  EXPECT_TRUE(std::holds_alternative<GraphPlan>(
+      planner.plan({3, decode_input(32769)})));
+}
+
+TEST(MluGraphPlannerTest, Dflash2VerifyPreservesB16GroupsAt64kHistory) {
+  GraphPlannerConfig config = qwen_config();
+  config.options.enable_speculative_decode(true)
+      .speculative_algorithm("DFlash2")
+      .num_decoding_tokens(4)
+      .world_size(8);
+  config.capabilities.supports_grouped_mtp_graph = true;
+  config.capabilities.replay_family = MtpReplayFamily::GLM5;
+  config.state_required = true;
+  config.max_tokens = 64;
+  ModelInputParams params = grouped_input(/*rows=*/16);
+  params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  params.meta.q_max_seq_len = 4;
+  params.meta.kv_max_seq_len = 65536;
+  params.is_spec_verify = true;
+  params.attention.host.q_seq_lens.clear();
+  for (int32_t row = 0; row <= 16; ++row) {
+    params.attention.host.q_seq_lens.emplace_back(row * 4);
+  }
+  params.attention.host.kpool_query_lens.assign(16, 4);
+  params.attention.device.q_seq_lens =
+      torch::tensor(params.attention.host.q_seq_lens, torch::kInt32);
+  params.attention.device.kv_seq_lens = torch::zeros({17}, torch::kInt32);
+  params.attention.device.new_cache_slots = torch::zeros({64}, torch::kInt32);
+  params.attention.device.block_tables =
+      torch::zeros({16, 4608}, torch::kInt32);
+  params.embedding.linear_state_ids.assign(16, 1);
+  params.num_accepted_tokens = torch::ones({16}, torch::kInt32);
+  params.parallel.dp_global_token_nums = {64};
+  const MluGraphPlanner planner(config);
+  const GraphDecision first = planner.plan({64, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(first));
+  const GraphPlan& plan = std::get<GraphPlan>(first);
+  EXPECT_EQ(plan.layout.num_reqs, 16);
+  EXPECT_EQ(plan.layout.tokens_per_request, 4);
+  EXPECT_EQ(plan.layout.padded_num_tokens, 64);
+  params.meta.kv_max_seq_len = 73728;
+  const GraphDecision boundary = planner.plan({64, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(boundary));
+  EXPECT_TRUE(plan.key == std::get<GraphPlan>(boundary).key);
+  params.meta.kv_max_seq_len = 73729;
+  EXPECT_TRUE(std::holds_alternative<GraphPlan>(planner.plan({64, params})));
+  params.meta.kv_max_seq_len = 65536;
+  params.num_accepted_tokens = torch::Tensor();
+  expect_eager(planner, 64, params, EagerReason::INVALID_LAYOUT);
+  params.num_accepted_tokens = torch::ones({16}, torch::kInt32);
+  params.embedding.linear_state_ids.clear();
+  expect_eager(planner, 64, params, EagerReason::INVALID_LAYOUT);
+  params.embedding.linear_state_ids.assign(16, 1);
+  params.attention.host.kpool_query_lens.assign(16, 1);
+  expect_eager(planner, 64, params, EagerReason::INVALID_LAYOUT);
+  params.attention.host.kpool_query_lens.assign(16, 4);
+  params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  expect_eager(planner, 64, params, EagerReason::NON_DECODE);
+  params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  config.capabilities.replay_family = MtpReplayFamily::QWEN35;
+  expect_eager(MluGraphPlanner(config), 64, params, EagerReason::NON_DECODE);
+  config.capabilities.replay_family = MtpReplayFamily::GLM5;
+  config.options.speculative_algorithm("DFlash");
+  expect_eager(MluGraphPlanner(config), 64, params, EagerReason::NON_DECODE);
+  config.options.speculative_algorithm("DFlash2").is_draft_engine(true);
+  params.is_spec_verify = false;
+  expect_eager(MluGraphPlanner(config), 64, params, EagerReason::NON_DECODE);
 }
 
 }  // namespace

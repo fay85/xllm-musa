@@ -53,9 +53,14 @@ class ExecutionConfig final {
          "use_contiguous_input_buffer",
          "input_shm_size",
          "output_shm_size",
+         "forward_execution_timeout_ms",
          "random_seed",
          "python_graph_backend",
-         "enable_fia_decode"}};
+         "enable_fia_decode",
+         "enable_graph_aux_hidden_states",
+         "musa_prefill_graph_token_stride",
+         "musa_prefill_graph_max_entries",
+         "musa_prefill_warmup_reserve_mb"}};
     return kOptionCategory;
   }
 
@@ -83,11 +88,26 @@ class ExecutionConfig final {
 
   PROPERTY(uint64_t, output_shm_size) = 128;
 
+  PROPERTY(int32_t, forward_execution_timeout_ms) = 300000;
+
   PROPERTY(int32_t, random_seed) = -1;
 
   PROPERTY(std::string, python_graph_backend) = "off";
 
   PROPERTY(bool, enable_fia_decode) = false;
+
+  // Allows a graph-captured Python target to publish its aux hidden states to
+  // the draft model instead of being forced onto the eager runner. Only the
+  // deepseek_v41 target is whitelisted; every other aux-capture target (and
+  // every draft) stays eager. Off by default so the runtime behaviour is
+  // unchanged until the graph path is validated on hardware.
+  PROPERTY(bool, enable_graph_aux_hidden_states) = false;
+
+  PROPERTY(int32_t, musa_prefill_graph_token_stride) = 64;
+
+  PROPERTY(int32_t, musa_prefill_graph_max_entries) = 32;
+
+  PROPERTY(int32_t, musa_prefill_warmup_reserve_mb) = 2048;
 };
 
 }  // namespace xllm

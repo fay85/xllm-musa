@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -25,6 +26,7 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/framework/chat_template/thinking_mode_resolver.h"
+#include "core/framework/chat_template/tool_call_arguments.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "framework/request/request_state.h"
@@ -35,6 +37,9 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+namespace {
+constexpr char kJevPromptSuffix[] = "<think>\n\n</think>\n\n";
+}  // namespace
 
 LLMRequestFactory::LLMRequestFactory(const Tokenizer* tokenizer,
                                      const ChatTemplate* chat_template,
@@ -83,7 +88,13 @@ std::optional<std::vector<int>> LLMRequestFactory::encode_and_validate_prompt(
     const OutputCallback& callback) {
   // A request is valid as long as it carries either text or pre-tokenized
   // prompt tokens; pure-token input (no text) is a first-class input.
-  const bool has_prompt_tokens = prompt_tokens.has_value();
+  // A present-but-empty token vector counts as absent: routed requests carry
+  // an empty token_ids whenever the dispatcher did not tokenize (no matching
+  // tokenizer on the service side), and the prompt text must then be
+  // tokenized locally -- forwarding an empty vector reached the stopping
+  // checker and aborted the whole process on CHECK(!token_ids.empty()).
+  const bool has_prompt_tokens =
+      prompt_tokens.has_value() && !prompt_tokens->empty();
   if (prompt.empty() && !has_prompt_tokens) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                         "Prompt is empty",
@@ -134,10 +145,11 @@ std::optional<std::vector<int>> LLMRequestFactory::encode_and_validate_prompt(
   }
   if (local_prompt_tokens.size() >= prompt_token_limit) {
     LOG(ERROR) << "Prompt is too long: " << local_prompt_tokens.size();
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Prompt is too long",
-                        sp.service_request_id,
-                        sp.source_xservice_addr);
+    callback({Status{StatusCode::INVALID_ARGUMENT,
+                     "Prompt is too long",
+                     FailureReason::PROMPT_TOO_LONG},
+              sp.service_request_id,
+              sp.source_xservice_addr});
     return std::nullopt;
   }
 
@@ -155,7 +167,8 @@ RequestSamplingParam LLMRequestFactory::build_sampling_param(
       sp.response_format == ResponseFormatType::JSON_OBJECT;
   // Enforces the beam-search logprob requirements; see
   // RequestSamplingParam::enable_beam_search.
-  sampling_param.enable_beam_search(sp.beam_width);
+  sampling_param.enable_beam_search(sp.logprob_token_ids.empty() ? sp.beam_width
+                                                                 : 0);
   // sampling_param.do_sample = sp.do_sample;
   return sampling_param;
 }
@@ -270,6 +283,16 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
+  if (!sp.logprob_token_ids.empty() &&
+      ModelConfig::get_instance().enable_qwen3_reranker()) {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        "logprob_token_ids is not supported when "
+                        "enable_qwen3_reranker is enabled",
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return nullptr;
+  }
+
   const int32_t max_context_len = model_args_->max_position_embeddings();
 
   std::optional<std::vector<int>> encoded = encode_and_validate_prompt(
@@ -278,6 +301,36 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     return nullptr;
   }
   std::vector<int> local_prompt_tokens = std::move(encoded.value());
+
+  if (model_args_->jev_prompt_attention() == "bidirectional") {
+    if (sp.streaming || sp.completion_stream_requested || sp.max_tokens != 1 ||
+        sp.n != 1 || sp.best_of.value_or(1) != 1 || sp.is_sample_request ||
+        sp.add_special_tokens || sp.logprob_token_ids.empty()) {
+      CALLBACK_WITH_ERROR(
+          StatusCode::INVALID_ARGUMENT,
+          "Bidirectional Jev requires a non-streaming single-step completion "
+          "with logprob_token_ids, max_tokens=1 and add_special_tokens=false",
+          sp.service_request_id,
+          sp.source_xservice_addr);
+      return nullptr;
+    }
+    std::vector<int> suffix_tokens;
+    if (!tokenizer_->encode(kJevPromptSuffix,
+                            &suffix_tokens,
+                            /*add_special_tokens=*/false) ||
+        suffix_tokens.empty() ||
+        local_prompt_tokens.size() < suffix_tokens.size() ||
+        !std::equal(suffix_tokens.rbegin(),
+                    suffix_tokens.rend(),
+                    local_prompt_tokens.rbegin())) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Bidirectional Jev prompt does not match the "
+                          "required token suffix",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
+  }
 
   uint32_t max_tokens = sp.max_tokens;
   if (max_tokens == 0) {
@@ -299,6 +352,21 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                     options_->num_speculative_tokens() + /*bouns_token*/ 1;
   if (options_->enable_schedule_overlap()) {
     capacity += options_->num_speculative_tokens() + 1;
+  }
+
+  if (!sp.logprob_token_ids.empty()) {
+    const int64_t vocab_size = model_args_->vocab_size();
+    for (int32_t token_id : sp.logprob_token_ids) {
+      if (vocab_size <= 0 || token_id < 0 || token_id >= vocab_size) {
+        CALLBACK_WITH_ERROR(
+            StatusCode::INVALID_ARGUMENT,
+            "logprob_token_ids contains an out-of-vocabulary ID: " +
+                std::to_string(token_id),
+            sp.service_request_id,
+            sp.source_xservice_addr);
+        return nullptr;
+      }
+    }
   }
 
   const size_t best_of = sp.best_of.value_or(sp.n);
@@ -367,16 +435,21 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     return nullptr;
   }
   req_state.sample_slots = sp.sample_slots;
+  req_state.timing = sp.timing;
 
   rate_limit_guard.dismiss();
   // add one sequence, rest will be added by scheduler
-  return std::make_shared<Request>(sp.request_id,
-                                   sp.x_request_id,
-                                   sp.x_request_time,
-                                   std::move(req_state),
-                                   sp.service_request_id,
-                                   sp.source_xservice_addr,
-                                   rate_limiter_);
+  auto request = std::make_shared<Request>(sp.request_id,
+                                           sp.x_request_id,
+                                           sp.x_request_time,
+                                           std::move(req_state),
+                                           sp.service_request_id,
+                                           sp.source_xservice_addr,
+                                           rate_limiter_);
+  if (sp.v2_attempt_seq.has_value()) {
+    request->set_v2_attempt_seq(*sp.v2_attempt_seq);
+  }
+  return request;
 }
 
 std::shared_ptr<Request> LLMRequestFactory::create(
@@ -392,7 +465,23 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
+  if (model_args_->jev_prompt_attention() == "bidirectional") {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        "Bidirectional Jev only supports completions requests",
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return nullptr;
+  }
+
   Timer timer;
+
+  Status arguments_status = validate_tool_call_arguments(messages);
+  if (!arguments_status.ok()) {
+    callback({std::move(arguments_status),
+              sp.service_request_id,
+              sp.source_xservice_addr});
+    return nullptr;
+  }
 
   const std::optional<ChatTemplateRenderResult> render_result =
       chat_template_->apply_with_generation_mode(

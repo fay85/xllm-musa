@@ -1,5 +1,33 @@
 include(cc_test)
 
+if(USE_NPU)
+  cc_test(
+    NAME py_runtime_module_test
+    CPU_ONLY
+    SRCS py_runtime_module_test.cpp
+    DEPS :runtime :models :state_dict torch_python Python::Python GTest::gtest_main
+    ENVIRONMENT "TORCH_DEVICE_BACKEND_AUTOLOAD=0"
+  )
+  target_link_libraries(py_runtime_module_test PRIVATE
+    torch_npu ascendcl hccl c_sec nnopbase)
+  target_link_options(py_runtime_module_test PRIVATE
+    "-Wl,--whole-archive"
+    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
+    "-Wl,--no-whole-archive")
+endif()
+
+# CPU tensors exercise the VLM/text-MTP dispatch in the MUSA runtime build.
+if(USE_MUSA)
+  cc_test(
+    NAME vlm_executor_eager_draft_test
+    CPU_ONLY
+    SRCS vlm_executor_eager_draft_test.cpp
+    DEPS :runtime :models :batch :block :platform torch glog::glog GTest::gtest_main
+  )
+  target_link_libraries(vlm_executor_eager_draft_test PRIVATE
+    musa_python torch_python Python::Python tvm_ffi)
+endif()
+
 cc_test(
   NAME
     encoder_executor_test
@@ -24,7 +52,7 @@ cc_test(
   DEPS
     :util
     :platform
-    $<$<BOOL:${USE_NPU}>:config>
+    :config
     torch
     glog::glog
     GTest::gtest_main
@@ -53,6 +81,30 @@ cc_test(
 )
 
 if(USE_NPU)
+  cc_test(
+    NAME llm_worker_output_test
+    SRCS llm_worker_output_test.cpp
+    DEPS :runtime :models :batch :block :platform GTest::gtest_main
+  )
+  target_link_libraries(llm_worker_output_test PRIVATE
+    torch_npu torch_python Python::Python ascendcl hccl c_sec nnopbase)
+  target_link_options(llm_worker_output_test PRIVATE
+    "-Wl,--whole-archive"
+    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
+    "-Wl,--no-whole-archive")
+
+  cc_test(
+    NAME dspark_decode_step_test
+    SRCS dspark_decode_step_test.cpp
+    DEPS :runtime :models :batch :block :platform GTest::gtest_main
+  )
+  target_link_libraries(dspark_decode_step_test PRIVATE
+    torch_npu torch_python Python::Python ascendcl hccl c_sec nnopbase)
+  target_link_options(dspark_decode_step_test PRIVATE
+    "-Wl,--whole-archive"
+    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
+    "-Wl,--no-whole-archive")
+
   cc_test(
     NAME dflash2_prelaunch_lifecycle_test
     SRCS dflash2_prelaunch_lifecycle_test.cpp
@@ -213,6 +265,18 @@ endif()
 if(USE_MLU)
   cc_test(
     NAME
+      mlu_dflash2_sampling_test
+    SRCS
+      mlu_dflash2_sampling_test.cpp
+    DEPS
+      :runtime
+      :platform
+      GTest::gtest_main
+      torch_mlu
+  )
+
+  cc_test(
+    NAME
       mlu_graph_executor_test
     SRCS
       mlu_graph_executor_test.cpp
@@ -250,6 +314,8 @@ if(USE_MLU)
     MluGraphDpCollectiveTest.AllRanksCaptureThenReplay
     MluGraphDpCollectiveTest.OneRankRejectsSoAllRunEager
     MluGraphDpCollectiveTest.DifferentPlansMakeAllRunEager
+    MluGraphDpCollectiveTest.DifferentStorageContextsStillCaptureAndReplay
+    MluGraphDpCollectiveTest.DifferentKeyFieldBoundariesMakeAllRunEager
     MluGraphDpCollectiveTest.DifferentEmbeddingPresenceMakesAllRunEager
     MluGraphDpCollectiveTest.PartialCacheHitRecapturesThenReplays
     MluGraphDpCollectiveTest.VlmAllRanksCaptureThenReplay
@@ -312,4 +378,26 @@ if(USE_DCU)
       torch
       hip::host
   )
+endif()
+
+if(USE_MUSA)
+  cc_test(
+    NAME xservice_client_lifecycle_test
+    CPU_ONLY
+    SRCS xservice_client_lifecycle_test.cpp
+    DEPS :runtime :models :batch :block :platform torch glog::glog GTest::gtest_main
+  )
+  target_link_libraries(xservice_client_lifecycle_test PRIVATE
+    musa_python torch_python Python::Python tvm_ffi)
+endif()
+
+if(USE_MUSA)
+  cc_test(
+    NAME native_provider_cache_groups_test
+    CPU_ONLY
+    SRCS native_provider_cache_groups_test.cpp
+    DEPS :runtime :models :batch :block :platform torch glog::glog GTest::gtest_main
+  )
+  target_link_libraries(native_provider_cache_groups_test PRIVATE
+    musa_python torch_python Python::Python tvm_ffi)
 endif()

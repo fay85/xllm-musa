@@ -39,9 +39,9 @@ DEFINE_string(
     "'vlm' for multimodal (text and images), 'dit' for diffusion models.");
 
 DEFINE_string(model_impl,
-              "",
-              "Model executor implementation. Empty/'native' uses the built-in "
-              "C++ model; 'python' runs the graph via the embedded Python "
+              "native",
+              "Model executor implementation. 'native' uses the built-in C++ "
+              "model; 'python' runs the graph via the embedded Python "
               "interpreter ('python' model package).");
 
 DEFINE_string(task,
@@ -68,6 +68,12 @@ DEFINE_string(tool_call_parser,
 
 DEFINE_bool(enable_qwen3_reranker, false, "Whether to enable qwen3 reranker.");
 
+DEFINE_bool(
+    enable_swa_bounded_replay,
+    false,
+    "Enable lossy DeepSeek-V4.1 SWA bounded replay during prefill. "
+    "Experimental approximate prefill optimization; disabled by default.");
+
 DEFINE_int32(flashinfer_workspace_buffer_size,
              128 * 1024 * 1024,
              "The user reserved workspace buffer used to store intermediate "
@@ -83,18 +89,20 @@ DEFINE_string(engram_config,
 
 // NOTE: This is an experimental flag,
 //       it needs to be removed after the function is stable.
-DEFINE_bool(use_cpp_chat_template,
-            true,
-            "Use native C++ chat template for supported models "
-            "(e.g. deepseek_v32, deepseek_v4, deepseek_v41) instead of "
-            "Jinja. Set to false to fallback to Jinja for debugging.");
+DEFINE_bool(
+    use_cpp_chat_template,
+    true,
+    "Use native C++ chat template for supported models "
+    "(e.g. deepseek_v32, deepseek_v4, deepseek_v41, kimi_k3) instead of "
+    "Jinja. Set to false to fallback to Jinja for debugging.");
 
 namespace xllm {
 namespace {
 
 bool is_cpp_chat_template_supported_model(const std::string& model_type) {
   return model_type == "deepseek_v32" || model_type == "deepseek_v4" ||
-         model_type == util::kDeepseekV41ModelType;
+         model_type == util::kDeepseekV41ModelType ||
+         model_type == util::kKimiK3ModelType;
 }
 
 bool is_qwen3_5_model_type(std::string_view model_type) {
@@ -117,6 +125,7 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(tool_call_parser);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_qwen3_reranker);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(engram_config);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_swa_bounded_replay);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(flashinfer_workspace_buffer_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_cpp_chat_template);
 }
@@ -126,6 +135,21 @@ bool ModelConfig::is_python_model_impl(std::string_view model_impl) {
   // their model_impl comparison through here, so the raw config value is never
   // normalized: no separate canonicalization step is needed.
   return model_impl == "python" || model_impl == "py";
+}
+
+std::optional<std::string> ModelConfig::normalize_model_impl(
+    std::string_view model_impl) {
+  // Owner of the accepted aliases and of the canonical values stored in this
+  // config: every writer (Master constructor, spawn worker argv parsing,
+  // pybind entry points) funnels through here so the aliases, the default and
+  // the error surface cannot drift apart.
+  if (model_impl.empty() || model_impl == "native") {
+    return std::string("native");
+  }
+  if (is_python_model_impl(model_impl)) {
+    return std::string("python");
+  }
+  return std::nullopt;
 }
 
 std::optional<std::string> ModelConfig::validate_python_speculative_decode(
@@ -138,11 +162,12 @@ std::optional<std::string> ModelConfig::validate_python_speculative_decode(
     return std::nullopt;
   }
 #if defined(USE_NPU)
-  if (speculative_algorithm == "DSpark") {
+  if (speculative_algorithm == "DSpark" || speculative_algorithm == "MTP") {
     return std::nullopt;
   }
   return "Qwen3.5 Python model executor does not support speculative decoding; "
-         "use speculative_algorithm=DSpark, set num_speculative_tokens=0, or "
+         "use speculative_algorithm=DSpark or MTP, set "
+         "num_speculative_tokens=0, or "
          "use the native model executor";
 #else
   (void)speculative_algorithm;
@@ -175,6 +200,7 @@ void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(tool_call_parser);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_qwen3_reranker);
   XLLM_CONFIG_ASSIGN_FROM_JSON(engram_config);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_swa_bounded_replay);
   XLLM_CONFIG_ASSIGN_FROM_JSON(flashinfer_workspace_buffer_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_cpp_chat_template);
 }
@@ -198,6 +224,8 @@ void ModelConfig::append_config_json(
       config_json, default_config, enable_qwen3_reranker);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, engram_config);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_swa_bounded_replay);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, flashinfer_workspace_buffer_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

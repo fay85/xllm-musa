@@ -25,7 +25,8 @@ namespace xllm {
 //     positions stay as invalid placeholders so DSA modulo indexing
 //     (`(pos/block_size) % semantic_cols`) remains stable.
 //   - Prefix cache is gap-tolerant (LinearStatePrefixCache backend); the
-//     tail-continuity check lives on the composite. TEXT hasher only.
+//     tail-continuity check lives on the composite. Supports TEXT, MTP_TEXT,
+//     and MM hashers; MTP_MM is rejected.
 class SlidingWindowBlockManager : public BlockManagerImpl {
  public:
   explicit SlidingWindowBlockManager(const Options& options);
@@ -38,30 +39,13 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
 
-  // Deallocate leading blocks that have slid out of the window; leaves
-  // invalid placeholders in their slots. Called by the composite after a
-  // successful allocate commit.
   void release_out_of_window(Sequence* seq, KVCacheState& kv_state) override;
-
-  // Gap-tolerant SWA probe. Delegates to LinearStatePrefixCache::match; see
-  // that class for the shape returned. Composite owns the tail-continuity
-  // check and the min-across-leaves clamp.
-  std::vector<Block> allocate_shared(
-      const Slice<int32_t>& token_ids,
-      const Slice<Block>& existed_shared_blocks = {},
-      const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
 
   uint32_t swa_blocks_per_seq() const { return options_.swa_blocks_per_seq(); }
 
  private:
   size_t num_out_of_window_blocks(const KVCacheState& kv_state,
                                   size_t cached_tokens) const;
-  size_t num_reclaimable_out_of_window_blocks(const KVCacheState& kv_state,
-                                              size_t cached_tokens) const;
-  void release_out_of_window(Sequence* seq,
-                             KVCacheState& kv_state,
-                             size_t cached_tokens);
 };
 
 }  // namespace xllm

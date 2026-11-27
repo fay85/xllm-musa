@@ -269,6 +269,36 @@ def _stage_mlu_triton_kernels(base_dir: str, extdir: str, device: str) -> None:
     logger.info(f"Staged {copied_count} MLU triton kernel(s) into {dest_dir}")
 
 
+def _stage_mlu_bangc_runtime(base_dir: str, extdir: str, device: str) -> None:
+    """Package the in-tree BangC library and its ordinary torch.ops loader."""
+    if device != "mlu":
+        return
+
+    library = os.path.join(extdir, "libxllm_mlu_ops.so")
+    if not os.path.isfile(library):
+        raise RuntimeError(
+            f"The xllm_mlu_ops CMake target did not produce {library}. "
+            "Build the in-tree BangC sources with --device mlu."
+        )
+    source_init = os.path.join(base_dir, "xllm", "core", "kernels", "mlu", "bangc", "__init__.py")
+    if not os.path.isfile(source_init):
+        raise RuntimeError(f"The BangC runtime loader is missing: {source_init}")
+    package_dir = os.path.join(extdir, "core", "kernels", "mlu", "bangc")
+    os.makedirs(package_dir, exist_ok=True)
+    shutil.copy2(source_init, os.path.join(package_dir, "__init__.py"))
+    marker = (
+        "# Copyright 2026 The xLLM Authors. All Rights Reserved.\n"
+        '# Licensed under the Apache License, Version 2.0 (the "License").\n'
+        '"""xllm internal package marker."""\n'
+    )
+    for parts in [("core",), ("core", "kernels"), ("core", "kernels", "mlu")]:
+        init_path = os.path.join(extdir, *parts, "__init__.py")
+        if not os.path.exists(init_path):
+            with open(init_path, "w", encoding="utf-8") as output:
+                output.write(marker)
+    logger.info("Staged BangC loader and in-tree library: %s", library)
+
+
 def _stage_triton_jit_scripts(base_dir: str, extdir: str) -> None:
     """Stage the triton_jit compile script as an importable package module.
 
@@ -509,6 +539,8 @@ class ExtBuild(build_ext):
             _maybe_compile_tilelang_kernels(self.device, self.tilelang_jobs)
         elif self.device == "mlu":
             cmake_args += ["-DUSE_MLU=ON"]
+            bangc_arch = os.environ.get("XLLM_MLU_ARCHITECTURES") or "mtp_592"
+            cmake_args += [f"-DXLLM_MLU_ARCHITECTURES={bangc_arch}"]
             set_mlu_envs()
         elif self.device == "musa":
             torch_cuda_architectures = os.getenv("TORCH_CUDA_ARCH_LIST")
@@ -645,6 +677,8 @@ class ExtBuild(build_ext):
         }
         if etcd_enabled:
             build_targets.append("stage_mooncake_etcd_runtime")
+        if self.device == "mlu":
+            build_targets.append("xllm_mlu_ops")
         build_args += ["--target", *build_targets]
         subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir, env=env)
 
@@ -654,6 +688,9 @@ class ExtBuild(build_ext):
             os.path.join(extdir, product),
             server_output_dir,
         )
+        _stage_mlu_bangc_runtime(self.base_dir, extdir, self.device)
+        if self.device == "mlu":
+            shutil.copy2(os.path.join(extdir, "libxllm_mlu_ops.so"), server_output_dir)
         if etcd_enabled:
             etcd_wrapper = os.path.join(extdir, "libetcd_wrapper.so")
             if not os.path.isfile(etcd_wrapper):
@@ -735,49 +772,19 @@ class ExtBuildSingleTest(ExtBuild):
         build_args += ["--target", self.test_name]
         subprocess.check_call(["cmake", "--build", ".", "--verbose"] + build_args, cwd=cmake_dir)
 
-        # Find test executable
-        # CMake usually places executables in CMAKE_RUNTIME_OUTPUT_DIRECTORY or build directory
-        test_executable: str | None = None
-        possible_paths: list[str] = [
-            os.path.join(cmake_dir, self.test_name),
-            os.path.join(extdir, self.test_name),
-            os.path.join(cmake_dir, "xllm", "core", self.test_name),
-        ]
-
-        # Check possible paths first
-        for path in possible_paths:
-            if os.path.exists(path) and os.access(path, os.X_OK):
-                test_executable = path
-                break
-
-        # If not found, try recursive search in build directory
-        if not test_executable:
-            for root, dirs, files in os.walk(cmake_dir):
-                if self.test_name in files:
-                    candidate = os.path.join(root, self.test_name)
-                    if os.access(candidate, os.X_OK):
-                        test_executable = candidate
-                        break
-
         env = prepare_test_environment(env, cmake_dir)
         logger.info(f"Test Torch extensions cache: {env['TORCH_EXTENSIONS_DIR']}")
-        if not test_executable:
-            # If not found, try using ctest to run
-            logger.warning(f"⚠️  Could not find test executable {self.test_name}, trying ctest...")
-            try:
-                subprocess.check_call(["ctest", "-R", self.test_name, "--verbose"], cwd=cmake_dir, env=env)
-                logger.info(f"✅ Test {self.test_name} passed!")
-            except subprocess.CalledProcessError:
-                logger.exception(f"❌ Failed to run test {self.test_name}")
-                raise
-        else:
-            logger.info(f"🚀 Running test: {test_executable}")
-            try:
-                subprocess.check_call([test_executable], cwd=os.path.dirname(test_executable), env=env)
-                logger.info(f"✅ Test {self.test_name} passed!")
-            except subprocess.CalledProcessError as e:
-                logger.exception(f"❌ Test {self.test_name} failed with exit code {e.returncode}")
-                raise
+        logger.info(f"Running CTest cases for target: {self.test_name}")
+        try:
+            subprocess.check_call(
+                ["ctest", "-L", f"^target:{re.escape(self.test_name)}$", "--no-tests=error", "--verbose"],
+                cwd=cmake_dir,
+                env=env,
+            )
+            logger.info(f"✅ Test {self.test_name} passed!")
+        except subprocess.CalledProcessError as e:
+            logger.exception(f"❌ Test {self.test_name} failed with exit code {e.returncode}")
+            raise
 
 
 class BuildDistWheel(bdist_wheel):
@@ -826,6 +833,22 @@ class BuildDistWheel(bdist_wheel):
 
         logger.info("🔨 build project...")
         self.run_command("build")
+
+        if BUILD_EXPORT and "SKIP_TEST" not in os.environ:
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    os.path.join(get_base_dir(), "tests", "pybind_runtime_registration_test.py"),
+                ],
+                env={
+                    **os.environ,
+                    "XLLM_EXPORT_PATH": os.path.abspath(build_ext_cmd.get_ext_fullpath("xllm.xllm_export")),
+                    "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+                },
+            )
 
         if "SKIP_TEST" in os.environ:
             logger.info("⏭️ skipping UT because SKIP_TEST is set")
@@ -935,7 +958,7 @@ class TestUT(Command):
         "AttentionMultiDeviceTest",
         "Glm5AttentionDcpTest",
         "FusedMoEAll2AllMultiDeviceTest",
-        "DeepseekV4SparseMoECollectiveTest",
+        "SparseMoECollectiveTest",
     ]
 
     def initialize_options(self) -> None:
@@ -1240,7 +1263,6 @@ if __name__ == "__main__":
             "xllm/pybind/params",
             "xllm/pybind/errors",
             "xllm/pybind/mm_utils",
-            "xllm/pybind/multimodal",
         ],
         python_requires=">=3.10",
     )

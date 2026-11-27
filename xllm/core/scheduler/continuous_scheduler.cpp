@@ -29,11 +29,14 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/metrics.h"
+#include "core/common/instance_role_util.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
@@ -56,14 +59,6 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
-
-namespace {
-
-constexpr absl::Duration kDecodeRestoreTimeout = absl::Seconds(60);
-constexpr char kDecodeRestoreTimeoutMessage[] =
-    "Decode request could not reacquire device KV cache within 60 seconds";
-
-}  // namespace
 
 void CancelRequestQueue::submit(std::shared_ptr<Request> request) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -102,18 +97,53 @@ BatchMode resolve_batch_mode(const ContinuousScheduler::Options& options) {
   }
 
   // PD PREFILL instance: always use exclusive batch (PrefillFirstPolicy).
-  // Prefill instances never have local decode requests, so mix batch is
-  // meaningless and PrefillFirstPolicy gives cleaner chunk_queue priority.
-  if (options.enable_disagg_pd() && options.instance_role().has_value() &&
-      options.instance_role().value() == InstanceRole::PREFILL) {
+  // Online decode for these requests runs on the decode instance, so mix batch
+  // buys nothing and PrefillFirstPolicy gives cleaner chunk_queue priority.
+  // This is a PD-topology gate, hence is_pd_prefill_role() and not
+  // is_pd_prefill_only(): under enable_pd_ooc the offline requests that do
+  // decode here keep the same exclusive batching.
+  if (is_pd_prefill_role(options)) {
     mode.enable_mix_batch = false;
   }
 
   return mode;
 }
 
+void report_kv_cache_metrics(const KVCacheManager& kv_cache_manager) {
+  const std::vector<double> dp_utilization =
+      kv_cache_manager.kv_cache_utilization_per_dp();
+  CHECK(!dp_utilization.empty()) << "KV cache manager must expose a DP pool";
+  const std::vector<std::unordered_map<BlockType, double>> type_utilization =
+      kv_cache_manager.block_utilization_by_type_per_dp();
+  CHECK_EQ(dp_utilization.size(), type_utilization.size());
+  // Process-global gauges assume one reporting manager with fixed DP/leaf
+  // topology per process. Replacing it requires separate series cleanup.
+  for (size_t dp_rank = 0; dp_rank < dp_utilization.size(); ++dp_rank) {
+    const std::string rank_label = std::to_string(dp_rank);
+    MULTI_GAUGE_SET(kv_cache_dp_utilization_perc,
+                    rank_label,
+                    dp_utilization[dp_rank] * 100.0);
+    for (const auto& [type, ratio] : type_utilization[dp_rank]) {
+      MULTI_GAUGE_SET_2_LABELS(block_type_dp_utilization_perc,
+                               block_type_label(type),
+                               rank_label,
+                               ratio * 100.0);
+    }
+  }
+  // Reuse the DP samples for the legacy least-loaded view instead of querying
+  // all managers a second time within the same report.
+  GAUGE_SET(kv_cache_utilization_perc, util::min(dp_utilization));
+  GAUGE_SET(kv_cache_max_utilization_perc, util::max(dp_utilization) * 100.0);
+  // Prefix residency keeps its historical minimum; it is not KV pressure.
+  GAUGE_SET(num_blocks_in_prefix_cache,
+            util::min(kv_cache_manager.num_blocks_in_prefix_cache()));
+  GAUGE_SET(num_free_blocks, util::max(kv_cache_manager.num_free_blocks()));
+  GAUGE_SET(num_used_blocks, util::min(kv_cache_manager.num_used_blocks()));
+}
+
 ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
     : options_(options),
+      server_label_(std::to_string(options.server_idx())),
       batch_mode_(resolve_batch_mode(options)),
       engine_(engine),
       request_queue_(::xllm::RecConfig::get_instance().request_queue_size()) {
@@ -178,6 +208,15 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
         cancel_request_queue->submit(std::move(request));
       });
   create_queues(options);
+  request_queue_samples_.reserve(12);
+  preprocessing_requests_metric_ =
+      std::make_unique<bvar::PassiveStatus<size_t>>(
+          "scheduler_preprocessing_requests_" + server_label_,
+          [](void* counter) {
+            return static_cast<std::atomic<size_t>*>(counter)->load(
+                std::memory_order_relaxed);
+          },
+          &pending_requests_);
   if (options_.enable_service_routing()) {
     // connect to master service
     xservice_client_ = XServiceClient::get_instance();
@@ -247,12 +286,30 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
 ContinuousScheduler::~ContinuousScheduler() {
   CHECK_EQ(prefetching_requests_.load(std::memory_order_acquire), 0u)
       << "ContinuousScheduler destroyed with pending prefetch callbacks";
+  if (options_.enable_schedule_overlap() && !is_first_step_ &&
+      std::any_of(last_batch_.begin(),
+                  last_batch_.end(),
+                  [](const Batch& batch) { return !batch.empty(); })) {
+    engine_->update_last_step_result(last_batch_);
+    last_batch_.clear();
+  }
   running_requests_.clear();
+  for (const auto& [queue_name, metric] : request_queue_metrics_) {
+    metric->set_value(0.0);
+  }
+  if (waiting_requests_metric_ != nullptr) {
+    waiting_requests_metric_->set_value(0.0);
+  }
 }
 
 bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
   CHECK(request != nullptr);
   CHECK(!request->sequences().empty());
+  if (options_.enable_disagg_pd()) {
+    // Role classification also applies to failed admission. Only record_queued
+    // below signals acceptance; rejected requests cannot emit complete metrics.
+    request->state().timing->mark_pd_local();
+  }
 
   if ((request->check_beam_search() || request->best_of() > 1) &&
       has_linear_attention_layers(engine_->model_args())) {
@@ -274,10 +331,20 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
     return false;
   }
 
+  // Input counts admission, including requests that later fail or cancel.
+  request->record_token_admission();
+  // Accepted into the scheduler's waiting domain, before asynchronous KV
+  // prefetch. Rejected admission is not a QUEUED event.
+  request->state().timing->record_queued();
   kv_cache_manager_->prefetch_from_storage(
       request, [this](std::shared_ptr<Request> completed) {
         const bool cancelled = completed->finished() || completed->cancelled();
-        if (!cancelled) {
+        if (cancelled) {
+          // A request can become terminal while storage prefetch is pending.
+          // Complete it through the same idempotent response/logging path;
+          // dropping it here would lose the response and terminal sample.
+          response_processor_->process_completed_request(completed);
+        } else {
           enqueue_ready_request(completed);
         }
         const size_t previous =
@@ -294,6 +361,62 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
 void ContinuousScheduler::enqueue_ready_request(
     std::shared_ptr<Request> request) {
   request_queue_.blockingWrite(std::move(request));
+}
+
+void ContinuousScheduler::report_request_queue_metrics() {
+  GAUGE_SET(num_pending_requests,
+            pending_requests_.load(std::memory_order_relaxed));
+  request_queue_samples_.clear();
+  request_queue_samples_.emplace_back(
+      scheduler_queue_metric::kIngress,
+      static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0)));
+  request_queue_samples_.emplace_back(scheduler_queue_metric::kPrefill,
+                                      prefill_queue_->size());
+  request_queue_samples_.emplace_back(scheduler_queue_metric::kChunk,
+                                      chunk_queue_->size());
+  request_queue_samples_.emplace_back(scheduler_queue_metric::kDecode,
+                                      decode_queue_->size());
+  request_queue_samples_.emplace_back(scheduler_queue_metric::kUnified,
+                                      unified_queue_.size());
+  request_queue_samples_.emplace_back(scheduler_queue_metric::kRestore,
+                                      decode_restore_waiting_.size());
+  request_queue_samples_.emplace_back(
+      scheduler_queue_metric::kPrefetch,
+      prefetching_requests_.load(std::memory_order_relaxed));
+  append_request_queue_metrics(request_queue_samples_);
+  size_t waiting_requests = 0;
+  for (const auto& [queue_name, count] : request_queue_samples_) {
+    if (queue_name != scheduler_queue_metric::kPdDispatchActive &&
+        queue_name != scheduler_queue_metric::kPdKvPrepare &&
+        queue_name != scheduler_queue_metric::kPrefetch) {
+      waiting_requests += count;
+    }
+    auto metric = request_queue_metrics_.find(queue_name);
+    if (metric == request_queue_metrics_.end()) {
+      bvar::Status<double>* gauge =
+          MULTI_GAUGE_scheduler_queue_requests.get_stats(
+              {queue_name, server_label_});
+      if (gauge == nullptr) {
+        LOG_EVERY_N(WARNING, 100)
+            << "Failed to register scheduler queue metric: " << queue_name
+            << ", server_idx=" << server_label_;
+        continue;
+      }
+      metric = request_queue_metrics_.emplace(queue_name, gauge).first;
+    }
+    metric->second->set_value(static_cast<double>(count));
+  }
+  if (waiting_requests_metric_ == nullptr) {
+    waiting_requests_metric_ =
+        MULTI_GAUGE_scheduler_waiting_requests.get_stats({server_label_});
+  }
+  if (waiting_requests_metric_ != nullptr) {
+    waiting_requests_metric_->set_value(static_cast<double>(waiting_requests));
+  } else {
+    LOG_EVERY_N(WARNING, 100)
+        << "Failed to register scheduler waiting metric, server_idx="
+        << server_label_;
+  }
 }
 
 void ContinuousScheduler::create_queues(const Options& options) {
@@ -325,36 +448,38 @@ void ContinuousScheduler::clear_mtp_bootstrap(Request* request) {
 
 void ContinuousScheduler::drain_decode_restore_waiting(
     std::vector<std::shared_ptr<Request>>& finished) {
-  const absl::Time now = absl::Now();
   for (auto it = decode_restore_waiting_.begin();
        it != decode_restore_waiting_.end();) {
     std::shared_ptr<Request>& request = it->request;
     CHECK(request != nullptr);
     request->update_connection_status();
-    if (request->finished() || request->cancelled()) {
-      clear_mtp_bootstrap(request.get());
-      kv_cache_manager_->deallocate(request.get());
-      finished.emplace_back(request);
-      it = decode_restore_waiting_.erase(it);
-      continue;
-    }
-    if (now - it->started_at < kDecodeRestoreTimeout) {
+    if (!request->finished() && !request->cancelled()) {
       ++it;
       continue;
     }
-
+    LOG(INFO) << "Decode restore waiter ended, request_id="
+              << request->request_id() << ", cancelled=" << request->cancelled()
+              << ", waiting_seconds="
+              << absl::ToDoubleSeconds(absl::Now() - it->started_at);
     clear_mtp_bootstrap(request.get());
     kv_cache_manager_->deallocate(request.get());
-    response_processor_->process_failed_request(
-        request,
-        {StatusCode::RESOURCE_EXHAUSTED, kDecodeRestoreTimeoutMessage});
+    finished.emplace_back(request);
     it = decode_restore_waiting_.erase(it);
   }
 }
 
+size_t ContinuousScheduler::begin_schedule_round() {
+  const size_t ingress_request_count =
+      static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0));
+  scheduled_timestamp_ = RequestTiming::Clock::now();
+  return ingress_request_count;
+}
+
 std::vector<Batch> ContinuousScheduler::prepare_batch() {
+  const size_t ingress_request_count = begin_schedule_round();
   Timer timer;
   auto state = make_state();
+  state.ingress_request_count = ingress_request_count;
 
   // Common phases (strategy-independent)
   policy_->drain_request_queue(state, request_queue_);
@@ -405,6 +530,7 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
 
   // Strategy-driven scheduling
   policy_->schedule(state, budget, finished);
+  policy_->publish_decode_load(state);
 
   // Finalize
   if (!finished.empty()) {
@@ -429,6 +555,7 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
 
   policy_->report_metrics(
       state, timer.elapsed_seconds(), budget.num_preempted_requests);
+  report_request_queue_metrics();
   return batches;
 }
 
@@ -454,6 +581,12 @@ SchedulerState ContinuousScheduler::make_state() {
           [this](const std::shared_ptr<Request>& request) {
             release_failed_request(request);
           },
+      .reject_queued_request =
+          [this](const std::shared_ptr<Request>& request) {
+            return reject_queued_request(request);
+          },
+      .decode_admission = decode_admission_.get(),
+      .scheduled_timestamp = scheduled_timestamp_,
   };
 }
 
@@ -480,7 +613,8 @@ std::vector<Batch> ContinuousScheduler::schedule_request(
       return batch;
     }
 
-    if (if_queue_not_empty()) {
+    // Restore waiters only progress once blocks free up; do not spin on them.
+    if (if_queue_not_empty() && decode_restore_waiting_.empty()) {
       continue;
     }
 
@@ -524,7 +658,9 @@ void ContinuousScheduler::apply_cancel_requests() {
   std::vector<std::shared_ptr<Request>> requests =
       cancel_request_queue_->take_all();
   for (const std::shared_ptr<Request>& request : requests) {
-    request->set_cancel();
+    if (!request->has_terminal_outcome()) {
+      request->set_cancel();
+    }
   }
 }
 
@@ -532,6 +668,7 @@ void ContinuousScheduler::apply_cancel_requests() {
 // may get blocked if there are no requests to process
 void ContinuousScheduler::step(const absl::Duration& timeout) {
   if (try_complete_pause()) {
+    report_request_queue_metrics();
     return;
   }
 
@@ -549,6 +686,7 @@ void ContinuousScheduler::step(const absl::Duration& timeout) {
   // engine is destroyed while paused. The timeout lets the loop periodically
   // fall through so the `stoped_` check in LLMMaster::run() can break the loop.
   if (pause_state_.load(std::memory_order_acquire) == PauseState::PAUSED) {
+    report_request_queue_metrics();
     std::unique_lock<std::mutex> lock(pause_mutex_);
     pause_cv_.wait_for(lock, std::chrono::milliseconds(100), [this] {
       return pause_state_.load(std::memory_order_acquire) != PauseState::PAUSED;
@@ -705,14 +843,18 @@ void ContinuousScheduler::update_token_latency_metrics(
     }
     // Read the committed-token count before tbt(), which resets it.
     const size_t committed_tokens = sequence->generated_tokens_since_latency();
+    if (committed_tokens == 0) {
+      continue;
+    }
     const int64_t tbt_microseconds = sequence->tbt_microseconds(now);
     const int64_t tbt_milliseconds =
         microseconds_to_milliseconds(tbt_microseconds);
     if (sequence->is_first_token()) {
-      HISTOGRAM_OBSERVE(time_to_first_token_latency_milliseconds,
-                        tbt_milliseconds);
+      // Preserve the legacy Sequence TTFT; Request server TTFT is separate.
       sequence->set_time_to_first_token_latency_seconds(
           static_cast<double>(tbt_milliseconds) / 1000);
+      HISTOGRAM_OBSERVE(time_to_first_token_latency_milliseconds,
+                        tbt_milliseconds);
     } else {
       int64_t inter_token_latency_us = tbt_microseconds;
       if (speculative_metrics_enabled && committed_tokens > 0) {
@@ -742,13 +884,21 @@ void ContinuousScheduler::process_batch_output(bool enable_schedule_overlap) {
   // update slot usage and activation metrics
   update_memory_metrics(to_be_processed_sequences);
 
+  // Match PR #2588: one result-batch time after scheduler metrics, before
+  // output dispatch/detokenization. Reuse it for every Request in this batch.
+  const RequestTiming::TimePoint output_time = RequestTiming::Clock::now();
   std::vector<std::shared_ptr<Request>> stream_requests;
   // process request output in batch
   for (auto request : to_be_processed_requests) {
-    if (request->cancelled()) {
-      continue;
+    // PD Prefill observes the accepted handoff on its original local clock.
+    // Decode has no ingress arrival and cannot emit a duplicate server TTFT.
+    if (request->state().decode_address.empty()) {
+      request->record_server_first_token(output_time);
     }
-    if (request->error_status().has_value()) {
+    request->update_timing_after_execution(
+        /*generation_terminal=*/!options_.enable_disagg_pd() ||
+        options_.instance_role() == InstanceRole::DECODE);
+    if (request->cancelled() || request->error_status().has_value()) {
       release_failed_request(request);
       continue;
     }
@@ -944,11 +1094,9 @@ bool ContinuousScheduler::try_complete_pause() {
           return one_batch.empty();
         });
     if (!last_batch_all_empty) {
-      // Drain the one in-flight step scheduled in advance.
       engine_->update_last_step_result(last_batch_);
       process_batch_output(true);
     }
-    // Reset overlap pipeline bookkeeping so resume starts clean.
     last_batch_.clear();
     last_batch_.resize(options_.dp_size());
     last_running_requests_.clear();

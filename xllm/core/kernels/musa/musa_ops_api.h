@@ -239,6 +239,14 @@ void fa3_decode_scheduler_metadata(const torch::Device& device,
                                    int64_t num_splits,
                                    torch::Tensor& metadata);
 
+// Ordinary weighted RMSNorm is implemented beside the Gemma kernel in
+// gemma_norm.cu. Its native MUSA declaration must not live only in the CUDA
+// compatibility namespace below.
+void rms_norm(torch::Tensor output,
+              torch::Tensor input,
+              torch::Tensor weight,
+              double eps);
+
 void gemma_rms_norm(torch::Tensor output,
                     torch::Tensor input,
                     torch::Tensor weight,
@@ -293,6 +301,13 @@ torch::Tensor matmul(torch::Tensor a,
                      std::optional<torch::Tensor> bias,
                      std::optional<torch::Tensor> output_buf = std::nullopt);
 
+// Opt-in V4.1 q4 verify projections measured against the generic GEMM.
+// Only BF16 [4, 5120] inputs with [288|512, 5120] weights are eligible.
+bool deepseek_v41_q4_projection_supported(const torch::Tensor& input,
+                                          const torch::Tensor& weight);
+torch::Tensor deepseek_v41_q4_projection(const torch::Tensor& input,
+                                         const torch::Tensor& weight);
+
 // output[M, N] = input[M, K] * weight[N, K]^T for BF16 projections with at
 // most 8 rows and 256 output columns, where muDNN launches too few blocks.
 bool skinny_bf16_gemm_supported(const torch::Tensor& input,
@@ -334,7 +349,12 @@ void rescore_top_logits(const torch::Tensor& input,
 // returns the first one, which muDNN does not guarantee.
 bool row_argmax_supported(const torch::Tensor& input);
 
-torch::Tensor row_argmax(const torch::Tensor& input);
+torch::Tensor row_argmax(const torch::Tensor& input,
+                         const torch::Tensor& column_ids = torch::Tensor());
+
+void register_compact_vocab_column_ids(const torch::Tensor& compact_logits,
+                                       const torch::Tensor& column_ids);
+torch::Tensor lookup_compact_vocab_column_ids(const torch::Tensor& logits);
 
 // [repair, current] first-draft rows of every sequence, built from the
 // accepted target tokens like the non-chunked decode path of
@@ -452,6 +472,15 @@ std::tuple<torch::Tensor, torch::Tensor> fused_gated_rms_norm_quant_fp8(
     const torch::Tensor& gate,
     const torch::Tensor& weight,
     double eps);
+
+bool fused_gemma_rms_norm_quant_supported(const torch::Tensor& input,
+                                          const torch::Tensor& weight);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+fused_gemma_rms_norm_quant_fp8(const torch::Tensor& input,
+                               const torch::Tensor& weight,
+                               double eps,
+                               bool write_normed);
 
 bool fused_add_gemma_rms_norm_quant_supported(const torch::Tensor& input,
                                               const torch::Tensor& residual,

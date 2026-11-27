@@ -50,7 +50,7 @@ import os
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 import torch.nn as nn
@@ -63,6 +63,8 @@ except ImportError:
 
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import MlaIndexContext
+from xllm.python.attention.kda_linear_attention import kda_cp_prefill_eligible
+from xllm.python.layers.moe import MoECore, clamped_silu_and_mul
 from xllm.python.layers.moe_parallel import Eplv2CommPolicy
 from xllm.python.layers.npu.glm5_next_metadata import Glm5NextEplv2Metadata
 from xllm.python.model_executor.cp_utils import (
@@ -130,6 +132,37 @@ from xllm.python.models.glm5_next_kpool import (
 )
 from xllm.python.npu_streams import shared_expert_stream
 
+# KDA context-parallel prefill (two-pass scheme): when enabled AND the shared
+# eligibility gate passes (prefill-shaped step under cp_size>1, not
+# spec-verify/mixed, every zigzag segment a whole 64-token KDA chunk, the
+# xllm CP ops available -- the standard custom_xllm_math vendor resolved by
+# the gate's probe), the KDA forward skips the cp_merge_rows of
+# mixed_qkv/g_raw/beta_raw and hands the backend LOCAL zigzag rows plus the
+# cp_context; the backend runs per-segment conv with halo exchange, WY-factor
+# summaries (from the standalone prepare op), one summary all-gather, a
+# causal-order fp32 merge, a local replay, and a final-state broadcast from
+# the causally-last segment owner so every rank still writes bit-identical
+# conv/ssm replicas (the invariant PD transfer, MTP checkpoints and the
+# prefix cache rely on). The output rows come back already local, so the
+# cp_shard_rows re-shard is skipped too.
+#
+# NUMERICS: the two-pass compose is NOT bit-exact against the merged path for
+# segments with >= 2 prior segments (~6.6e-4 rel_fro at toy shapes, task
+# research m1; acceptance budget 8e-3, the fla KDA recipe's bf16 tolerance —
+# every measurement sits >= 5x inside it), and since ma2-2 the prepare-only
+# summary factors differ from the fused emission at 1-ulp (hm shift ~1.7e-4
+# rel_fro, 4x inside that compose divergence), so no segment is bit-exact —
+# the flag-on oracle is tolerance-based (greedy text equality + logprobs
+# bound), unlike the indexer alpha partition's bit-exact gate. Every rank of
+# the CP group evaluates the same gate over the same rank-uniform metadata,
+# so gating cannot desynchronize the group; short/unaligned segments take the
+# legacy merged path on ALL ranks. The switch is the engine deployment gflag
+# --enable_kda_cp (bool, default true — the two-pass scheme is the ONLY
+# shipped KDA CP implementation, so the bounded divergence above is the
+# shipped behavior; KernelConfig, forwarded through the model config dict —
+# static and rank-uniform because gflags parse once per process).
+# --enable_kda_cp=false keeps the byte-identical legacy path.
+
 # xllm Attention base — present in the real engine (full xllm.python package).
 # Under the standalone stub-loader align path the package is not wired, so fall
 # back to a stub nn.Module that accepts (and ignores) the same __init__ kwargs;
@@ -147,14 +180,19 @@ except ImportError:  # pragma: no cover - stub-loader path
 # Paged pool cache: write-time incremental compression + direct pool read
 # (see glm5_next_kpool.py).
 
-# Indexer query-row partition under prefill CP (the alpha plan): when enabled, the
-# kPool indexer scores only this rank's real query rows instead of the full
-# merged stream. Key-side pool writes stay full-stream. ON by default
-# (bit-exact vs the full stream on the non-fused path and on the fixed
-# fused kernel, eager CP prefill, single-sequence, kv_split replicated);
-# set XLLM_INDEXER_CP_QUERY_PARTITION=0 to disable. The engine passes a
-# uniform env to every CP rank, so gating cannot desynchronize the group.
-_INDEXER_CP_QUERY_PARTITION = os.environ.get("XLLM_INDEXER_CP_QUERY_PARTITION", "1") != "0"
+# Indexer query-row partition under prefill CP: the kPool indexer scores only
+# this rank's real query rows instead of the full merged stream. Key-side pool
+# writes stay full-stream. Bit-exact vs the full stream on the non-fused path
+# and on the fixed fused kernel (eager CP prefill, single-sequence, kv_split
+# replicated).
+#
+# ALWAYS ON in a shipped build, and deliberately NOT an environment variable: a
+# process-wide knob that silently changes numerics is a footgun (it would also
+# let one rank of a CP group differ from its peers). The remaining terms of the
+# gate are correctness conditions, not toggles. This constant exists only as a
+# test seam so the CPU suite can exercise the byte-identical full-stream path --
+# nothing outside tests may assign it.
+_INDEXER_CP_QUERY_PARTITION = True
 
 
 class Glm5NextRMSNorm(nn.Module):
@@ -255,12 +293,18 @@ class Glm5NextConfig:
     expert_parallel_degree: int = 0
     enable_mega_moe: bool = False
     enable_fused_mc2: bool = False
+    # KDA context-parallel prefill switch (the --enable_kda_cp engine gflag,
+    # forwarded via the model config dict; the two-pass scheme is the only
+    # shipped implementation, so the default is true).
+    enable_kda_cp: bool = True
+    mega_moe_context: torch.Tensor | None = None
+    mega_moe_ccl_buffer_size: int = 0
+    mega_moe_num_max_tokens_per_rank: int = 0
     # 0-based post-layer indices threaded from the draft's target_layer_ids
     # (via ModelArgs). Empty => capture disabled (non-speculative serving).
     layers_to_capture: tuple[int, ...] = ()
     eplv2_sequence_parallel: bool = True
     eplv2_shared_overlap: bool = True
-    eplv2_comm_mode: str = "auto"
     eplv2_mc2_max_tokens_per_rank: int = 512
 
     def __post_init__(self) -> None:
@@ -360,9 +404,6 @@ class Glm5NextConfig:
             cp_rank=int(pick("cp_rank", default=0)),
             eplv2_sequence_parallel=bool(pick("eplv2_sequence_parallel", default=True)),
             eplv2_shared_overlap=bool(pick("eplv2_shared_overlap", default=True)),
-            eplv2_comm_mode=str(
-                pick("eplv2_comm_mode", default=os.getenv("XLLM_EPLV2_COMM_MODE", "auto") if degree == 2 else "auto")
-            ),
             eplv2_mc2_max_tokens_per_rank=int(
                 pick(
                     "eplv2_mc2_max_tokens_per_rank",
@@ -374,6 +415,10 @@ class Glm5NextConfig:
             expert_parallel_degree=degree,
             enable_mega_moe=bool(pick("enable_mega_moe", default=False)),
             enable_fused_mc2=bool(pick("enable_fused_mc2", default=False)),
+            enable_kda_cp=bool(pick("enable_kda_cp", default=True)),
+            mega_moe_context=pick("mega_moe_context", default=None),
+            mega_moe_ccl_buffer_size=int(pick("mega_moe_ccl_buffer_size", default=0)),
+            mega_moe_num_max_tokens_per_rank=int(pick("mega_moe_num_max_tokens_per_rank", default=0)),
             layers_to_capture=tuple(int(layer_id) for layer_id in pick("layers_to_capture", default=[])),
             # mHC fields: ModelArgs may emit a 0 default (un-plumbed); treat 0
             # /None as unset and fall back to the real 300B defaults.
@@ -389,7 +434,19 @@ class Glm5NextConfig:
         if self.expert_parallel_degree not in (0, 1, 2):
             raise ValueError("expert_parallel_degree must be 0, 1 or 2")
         if self.enable_mega_moe:
-            raise ValueError("GLM-5.3-Flash ordinary EP does not support enable_mega_moe")
+            if self.expert_parallel_degree != 2:
+                raise ValueError("GLM MegaMoE requires expert_parallel_degree=2")
+            if (
+                not isinstance(self.mega_moe_context, torch.Tensor)
+                or self.mega_moe_context.ndim != 1
+                or self.mega_moe_context.numel() == 0
+                or self.mega_moe_context.dtype != torch.int32
+            ):
+                raise ValueError("GLM MegaMoE requires a one-dimensional int32 communication context")
+            if self.mega_moe_ccl_buffer_size <= 0 or self.mega_moe_num_max_tokens_per_rank <= 0:
+                raise ValueError("GLM MegaMoE requires positive communication capacities")
+            if self.swiglu_limit > torch.finfo(torch.float32).max:
+                raise ValueError("GLM MegaMoE SwiGLU clamp limit must fit float32")
         if self.enable_fused_mc2:
             raise ValueError("GLM-5.3-Flash ordinary EP does not support enable_fused_mc2")
         for name in ("tp", "ep", "dp", "cp", "moe_tp"):
@@ -410,8 +467,6 @@ class Glm5NextConfig:
             self._validate_eplv2_parallelism()
 
     def _validate_eplv2_parallelism(self) -> None:
-        if self.eplv2_comm_mode not in ("auto", "mc2", "alltoall"):
-            raise ValueError("eplv2_comm_mode must be auto, mc2 or alltoall")
         if not 0 < self.eplv2_mc2_max_tokens_per_rank <= 512:
             raise ValueError("eplv2_mc2_max_tokens_per_rank must be in [1, 512]")
         if self.ep_size <= 1:
@@ -612,6 +667,18 @@ class Glm5NextKdaAttention(Attention):
         if self.activation not in ("identity", "silu"):
             raise ValueError(f"Unsupported KDA convolution activation: {self.activation}")
         self.eps = cfg.rms_norm_eps
+        # KDA context-parallel prefill switch (the --enable_kda_cp engine
+        # gflag via the model config dict). Static and rank-uniform: gflags
+        # parse once per process and every CP rank builds the same config
+        # dict from the same engine flags, so the switch cannot diverge
+        # mid-group. The two-pass scheme is the only shipped KDA CP
+        # implementation (the fused summary operator stayed out of the
+        # standard custom_xllm_math vendor per the G5 verdict), so the flag
+        # is a plain boolean with no value surface to validate; when the CP
+        # ops are unavailable, the shared eligibility gate's process-global
+        # probe declines on every rank alike and the legacy merged path
+        # runs (the designed graceful fallback).
+        self.enable_kda_cp = cfg.enable_kda_cp
 
         projection_sizes = tuple(getattr(self, size_attr) for _, size_attr, _ in _KDA_IN_PROJ)
         # Follow checkpoint row order; equal-sized f_a/g_a blocks must not be exchanged.
@@ -687,7 +754,17 @@ class Glm5NextKdaAttention(Attention):
                 "Glm5NextKdaAttention requires an attention backend with execute_linear; run inside the engine."
             )
         cp_context = getattr(ctx, "cp_context", None)
-        if cp_context is not None:
+        # KDA CP eligibility comes only from rank-uniform state (batch
+        # metadata + zigzag chunk arithmetic + the one-time CP-ops probe in
+        # the shared helper), so every CP rank takes the same branch here.
+        # The switch itself is the static, rank-uniform enable_kda_cp config
+        # (--enable_kda_cp; false keeps the byte-identical legacy path).
+        kda_cp_active = (
+            self.enable_kda_cp
+            and cp_context is not None
+            and kda_cp_prefill_eligible(cp_context, getattr(ctx, "metadata", None), self)
+        )
+        if cp_context is not None and not kda_cp_active:
             # Merging to global rows is also what makes the per-sequence conv/ssm
             # state safe to *replicate* across the CP ranks when KV is
             # owner-sharded (BlockType::LINEAR is not a kv-split block type):
@@ -702,9 +779,20 @@ class Glm5NextKdaAttention(Attention):
             ).unsqueeze(0)
             beta_raw = cp_merge_rows(beta_raw.reshape(-1, self.num_heads_local), cp_context).unsqueeze(0)
 
-        core_attn_out = backend.execute_linear(mixed_qkv, beta_raw, self, raw_gate_proj=g_raw)
+        # cp_context rides along ONLY on the CP branch: the backend then
+        # receives LOCAL zigzag rows (the merge above was skipped) and
+        # returns local rows directly, so the cp_shard_rows re-shard below
+        # is skipped as well. The legacy path passes None and stays
+        # byte-identical to the pre-flag behavior.
+        core_attn_out = backend.execute_linear(
+            mixed_qkv,
+            beta_raw,
+            self,
+            raw_gate_proj=g_raw,
+            cp_context=cp_context if kda_cp_active else None,
+        )
 
-        if cp_context is not None:
+        if cp_context is not None and not kda_cp_active:
             core_attn_out = cp_shard_rows(
                 core_attn_out.reshape(-1, self.num_heads_local, self.head_dim),
                 cp_context,
@@ -1345,7 +1433,7 @@ class Glm5NextIndexer(nn.Module):
         that happens inside the attention backend (see
         ``NpuPagedAttentionBackend._mla_cp_partitioned_query``).
 
-        Under ``XLLM_INDEXER_CP_QUERY_PARTITION=1`` (the alpha plan) the caller passes
+        Under the query-row partition the caller passes
         this rank's real merged-stream rows via ``query_rows``: the key-side
         pool write still runs on the full stream, while the query side scores
         only those rows -- bit-exact on the non-fused path, where each row's
@@ -1353,7 +1441,7 @@ class Glm5NextIndexer(nn.Module):
         selected rows back into the full-layout tensor, so every downstream
         consumer (backend row select, ``cp_shard_rows``, the shared-layer
         merge) keeps the exact legacy contract. On by default
-        (``XLLM_INDEXER_CP_QUERY_PARTITION=0`` disables). Active under
+        (a test-only seam can turn it off for the full-stream comparison). Active under
         ``kv_split_size > 1`` as long as the index write mode is the default
         replicated one (full per-rank index replica, per-sequence
         page-expanded read tables); the non-default sharded mode, acl_graph
@@ -2028,11 +2116,7 @@ class Glm5NextMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = self.gate_up_proj(x)
-        gate, up = gate_up.chunk(2, dim=-1)
-        # GLM-5.3-Flash SwiGLU clamp (matches HF Glm5NextTextMLP).
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        out = self.down_proj(F.silu(gate) * up)
+        out = self.down_proj(clamped_silu_and_mul(gate_up, self.swiglu_limit))
         if self.tp_size > 1 and not self.skip_tp_reduce:
             distributed.all_reduce_(out)
         return out
@@ -2100,11 +2184,7 @@ class Glm5NextExperts(nn.Module):
             expert_idx = expert_idx[0]
             top_k_pos, token_idx = torch.where(mask[expert_idx])
             gate_up = F.linear(hidden_states[token_idx], self.gate_up_proj[expert_idx])
-            gate, up = gate_up.chunk(2, dim=-1)
-            # GLM-5.3-Flash SwiGLU clamp (matches HF Glm5NextTextExperts).
-            gate = gate.clamp(min=None, max=self.swiglu_limit)
-            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-            current = F.linear(F.silu(gate) * up, self.down_proj[expert_idx])
+            current = F.linear(clamped_silu_and_mul(gate_up, self.swiglu_limit), self.down_proj[expert_idx])
             current = current * top_k_weights[token_idx, top_k_pos, None]
             final_f32[token_idx, top_k_pos] += current.float()
         return final_f32.sum(1).to(hidden_states.dtype)
@@ -2148,14 +2228,12 @@ class Glm5NextExperts(nn.Module):
             gate_up_w.transpose(1, 2),
         ).squeeze(1)  # [N, 2*inter_dim]
 
-        gate, up = gate_up.chunk(2, dim=-1)
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        activated = clamped_silu_and_mul(gate_up, self.swiglu_limit)
 
         # Batched down projection.
         # [N, 1, inter_dim] × [N, inter_dim, hidden] → [N, 1, hidden]
         current = torch.bmm(
-            (F.silu(gate) * up).unsqueeze(1),
+            activated.unsqueeze(1),
             down_w.transpose(1, 2),
         ).squeeze(1)  # [N, hidden]
 
@@ -2175,7 +2253,7 @@ def _eplv2_comm_policy(cfg: Glm5NextConfig) -> Eplv2CommPolicy | None:
         cfg.num_experts_per_tok,
         int(os.getenv("HCCL_BUFFSIZE", "200")),
         cfg.eplv2_mc2_max_tokens_per_rank,
-        cfg.eplv2_comm_mode,
+        mega_moe_capacity=cfg.mega_moe_num_max_tokens_per_rank if cfg.enable_mega_moe else 0,
     )
 
 
@@ -2250,7 +2328,7 @@ def _eplv2_token_layout(
     return replace(layout, routed_backend=backend), layout.shard(mask).to(torch.bool)
 
 
-class Glm5NextMoE(nn.Module):
+class Glm5NextMoE(MoECore, nn.Module):
     def __init__(
         self,
         cfg: Glm5NextConfig,
@@ -2279,6 +2357,12 @@ class Glm5NextMoE(nn.Module):
         assert self.moe_inter % tp == 0, f"moe_intermediate_size {self.moe_inter} not divisible by tp {tp}"
         self.inter_local = self.moe_inter // tp
         self.use_w8a8: bool = False  # set in load_weights via probe_quant
+        if cfg.enable_mega_moe:
+            if dtype != torch.bfloat16 or cfg.mega_moe_context.device != device:
+                raise ValueError("GLM MegaMoE requires BF16 hidden states and a context on the model device")
+            self.register_buffer("mega_moe_context", cfg.mega_moe_context, persistent=False)
+            self.register_buffer("mega_moe_w13_scale", None, persistent=False)
+            self.register_buffer("mega_moe_w2_scale", None, persistent=False)
 
         self.gate = nn.Linear(cfg.hidden_size, cfg.n_routed_experts, bias=False, dtype=torch.float32, device=device)
         self.register_buffer(
@@ -2311,6 +2395,8 @@ class Glm5NextMoE(nn.Module):
         """W8A8: transpose + NZ-format expert weights (ported from DeepseekV3MoE).
         bf16: no-op on int8 expert weights, only shared experts processed."""
         if not self.use_w8a8:
+            if self.cfg.enable_mega_moe:
+                raise ValueError("GLM MegaMoE requires W8A8 expert weights")
             # bf16 branch: int8 experts not loaded, leave untouched; shared goes through its own process
             _call_process_weights_after_loading(self.shared_experts)
             return
@@ -2335,6 +2421,13 @@ class Glm5NextMoE(nn.Module):
         self.experts_w13_offset.data = self.experts_w13_offset.data.view(self.num_local_experts, -1).contiguous()
         self.experts_w2_scale.data = self.experts_w2_scale.data.view(self.num_local_experts, -1).contiguous()
         self.experts_w2_offset.data = self.experts_w2_offset.data.view(self.num_local_experts, -1).contiguous()
+        if self.cfg.enable_mega_moe:
+            # W13 scales load as FP32. W2 scales retain the ordinary GMM2's
+            # BF16 loading-rounding before promotion to FP32 for encoding.
+            self.mega_moe_w13_scale = kernels.encode_mega_moe_scale(self.experts_w13_scale, self.experts_w13_offset)
+            self.mega_moe_w2_scale = kernels.encode_mega_moe_scale(
+                self.experts_w2_scale.float(), self.experts_w2_offset
+            )
         _call_process_weights_after_loading(self.shared_experts)
         if self.cfg.expert_parallel_degree == 2:
             # Resolve the communication name before graph capture, not on replay.
@@ -2344,30 +2437,13 @@ class Glm5NextMoE(nn.Module):
             if self.cfg.eplv2_shared_overlap and self.gate.weight.device.type in ("npu", "privateuseone"):
                 self._shared_stream = shared_expert_stream(self.gate.weight.device)
 
-    def _topk(self, hidden_states: torch.Tensor):
-        cfg = self.cfg
-        hidden_states = hidden_states.view(-1, cfg.hidden_size)
-        router_logits = F.linear(hidden_states.float(), self.gate.weight.float())
-        scores = router_logits.sigmoid()
-        scores_for_choice = scores + self.e_score_correction_bias
-        group_scores = (
-            scores_for_choice.view(-1, cfg.n_group, cfg.n_routed_experts // cfg.n_group).topk(2, dim=-1)[0].sum(dim=-1)
-        )
-        group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1, sorted=False)[1]
-        group_mask = torch.zeros_like(group_scores)
-        group_mask.scatter_(1, group_idx, 1)
-        score_mask = (
-            group_mask.unsqueeze(-1)
-            .expand(-1, cfg.n_group, cfg.n_routed_experts // cfg.n_group)
-            .reshape(-1, cfg.n_routed_experts)
-        )
-        scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
-        topk_indices = torch.topk(scores_for_choice, k=cfg.num_experts_per_tok, dim=-1, sorted=False)[1]
-        topk_weights = scores.gather(1, topk_indices)
-        if cfg.norm_topk_prob:
-            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
-        topk_weights = topk_weights * cfg.routed_scaling_factor
-        return router_logits, topk_weights, topk_indices
+    @property
+    def _ep_w2_scale(self) -> torch.Tensor:
+        return self.experts_w2_scale
+
+    @property
+    def _swiglu_limit(self) -> float:
+        return self.cfg.swiglu_limit
 
     def forward(
         self,
@@ -2461,75 +2537,12 @@ class Glm5NextMoE(nn.Module):
             out = cp_shard_rows(out, cp_context)
         return out.to(hidden_states.dtype).view(*orig_shape)
 
-    def _route_ep(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Match the FP32 router in _forward_w8a8 without changing expert inputs.
-        # Apply routed_scaling once after expert computation.
-        return kernels.moe_gate_routing(
-            self.gate(hidden.float()),
-            self.e_score_correction_bias,
-            self.topk,
-            self.topk_group,
-            self.n_group,
-            self.cfg.norm_topk_prob,
-            routed_scaling_factor=1.0,
-        )
-
     def _forward_ep(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Full-layout compatibility entry; use the same source-SP experts."""
         flat = hidden_states.reshape(-1, self.hidden)
         layout, mask = _eplv2_token_layout(self.cfg, flat, self._comm_policy)
         local = self._forward_sp(layout.shard(flat), layout, mask)
         return layout.gather(local).reshape(hidden_states.shape)
-
-    def _run_routed_sp(
-        self,
-        hidden: torch.Tensor,
-        layout: TokenParallelLayout,
-        mask: torch.Tensor,
-    ) -> torch.Tensor:
-        backend = layout.routed_backend
-        if backend not in ("mc2", "alltoall"):
-            raise ValueError(f"Unknown EPLv2 routed backend: {backend}")
-        if layout.valid_tokens:
-            weights, indices = self._route_ep(hidden)
-        else:
-            weights = hidden.new_zeros((layout.shard_tokens, self.topk), dtype=torch.float32)
-            indices = hidden.new_zeros((layout.shard_tokens, self.topk), dtype=torch.int32)
-        if backend == "alltoall":
-            return kernels.ep_moe_w8a8_alltoall(
-                hidden,
-                weights,
-                indices,
-                self.experts_w13,
-                self.experts_w2,
-                self.experts_w13_scale,
-                self.experts_w2_scale,
-                ep_size=self.cfg.ep_size,
-                ep_rank=self.cfg.ep_rank,
-                num_experts=self.num_experts,
-                x_active_mask=mask,
-                swiglu_limit=self.cfg.swiglu_limit,
-            )
-        group_info = self._ep_dispatch_group_info
-        if group_info is None:
-            raise RuntimeError("GLM EPLv2 communication group must be initialized before execution")
-        output = kernels.ep_moe_w8a8(
-            layout.pad_dispatch(hidden),
-            layout.pad_dispatch(weights),
-            layout.pad_dispatch(indices),
-            self.experts_w13,
-            self.experts_w2,
-            self.experts_w13_scale,
-            self.experts_w2_scale,
-            group_ep=group_info[0],
-            ep_size=self.cfg.ep_size,
-            ep_rank=self.cfg.ep_rank,
-            num_experts=self.num_experts,
-            global_bs=0,
-            x_active_mask=layout.pad_dispatch(mask),
-            swiglu_limit=self.cfg.swiglu_limit,
-        )
-        return output[: layout.shard_tokens]
 
     def _forward_sp(
         self,
@@ -2559,27 +2572,26 @@ class Glm5NextMoE(nn.Module):
             # before launching shared work on either stream.
             backend, _ = _select_eplv2_backend(self._comm_policy, context, layout.dispatch_tokens)
             layout = replace(layout, routed_backend=backend)
-        if not layout.valid_tokens:
-            shared = torch.zeros_like(flat)
-            routed = self._run_routed_sp(flat, layout, token_mask)
-        elif self._shared_stream is None or not self.cfg.eplv2_shared_overlap:
-            shared = self.shared_experts(flat)
-            routed = self._run_routed_sp(flat, layout, token_mask)
-        else:
-            current = torch.npu.current_stream(flat.device)
-            auxiliary = self._shared_stream
-            auxiliary.wait_stream(current)
-            flat.record_stream(auxiliary)
-            with torch.npu.stream(auxiliary):
-                shared = self.shared_experts(flat)
-            routed = self._run_routed_sp(flat, layout, token_mask)
-            current.wait_stream(auxiliary)
-            shared.record_stream(current)
-        # Scale before the final cast: BF16/FP16 scaling would otherwise round
-        # away small residuals when routed and shared contributions cancel.
-        output = torch.add(shared.float(), routed.float(), alpha=self.routed_scaling).to(flat.dtype)
-        output.masked_fill_(~token_mask[:, None], 0)
-        return output.reshape(hidden_states.shape)
+        stream = self._shared_stream if self.cfg.eplv2_shared_overlap else None
+        return self._forward_source(flat, layout, token_mask, shared_stream=stream).reshape(hidden_states.shape)
+
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from xllm.python.kernels_npu.hyper_connection import HcPreVaKernel
+
+
+def _get_hc_pre_va_op() -> HcPreVaKernel | None:
+    """Resolve the published ``hc_pre_va`` wrapper, or ``None`` when it is absent.
+
+    Imported lazily because the operator is registered when the NPU ops library
+    loads, which is not a stable import-order contract; the wrapper module itself
+    only needs ``torch``, so it imports on any host and simply yields ``None``
+    where the operator is not registered.  The operator contract is documented in
+    :mod:`xllm.python.kernels_npu.hyper_connection`.
+    """
+    from xllm.python.kernels_npu.hyper_connection import hc_pre_va
+
+    return hc_pre_va
 
 
 # ---------------------------------------------------------------------------
@@ -2598,8 +2610,11 @@ class Glm5NextHyperConnection(nn.Module):
 
     def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
-        if getattr(kernels, "hc_pre_fused", None) is None:
-            raise RuntimeError("GLM5.3 Flash requires native hc_pre_fused support")
+        hc_pre_va_op = _get_hc_pre_va_op()
+        if hc_pre_va_op is None:
+            raise RuntimeError("GLM5.3 Flash requires native hc_pre_va support")
+        # Bind once: forward() must not re-read the module-level cache.
+        self.hc_pre_va_op = hc_pre_va_op
         self.hc_mult = cfg.hc_mult
         self.hc_sinkhorn_iters = cfg.hc_sinkhorn_iters
         self.hc_eps = cfg.hc_eps
@@ -2641,11 +2656,16 @@ class Glm5NextHyperConnection(nn.Module):
 
         if self._fn_compute is None or self._scale_compute is None or self._base_compute is None:
             raise RuntimeError("Full HcPre requires prepared kernel parameters")
-        collapsed, post, comb = kernels.hc_pre_fused(
+        # Nine operands, ALL positional: the PrivateUse1 dispatch drops keyword
+        # arguments, so a keyword tail would silently lose the geometry/eps knobs.
+        # No external mix here, and GLM5.3 does not chain mixes between sub-blocks,
+        # so the fourth output (this block's own pre) is left unused.
+        collapsed, post, comb, _pre = self.hc_pre_va_op(
             hidden_streams,
             self._fn_compute,
             self._scale_compute,
             self._base_compute,
+            None,
             hc,
             self.hc_sinkhorn_iters,
             self.rms_norm_eps,

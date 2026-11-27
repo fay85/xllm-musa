@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -29,6 +29,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/config/model_config.h"
 #include "core/framework/kv_cache/kv_cache_capacity.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/model/model_args.h"
@@ -36,11 +37,12 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
-#include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/dflash/dflash_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/mtp_worker_impl.h"
 #include "core/runtime/options.h"
 #include "core/runtime/speculative_worker_impl.h"
+#include "core/util/scope_guard.h"
 #include "core/util/slice.h"
 #include "models/model_registry.h"
 
@@ -158,15 +160,6 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
     return transfer_result_;
   }
 
-  uint32_t transfer_kv_blocks(
-      uint64_t batch_id,
-      Slice<BlockTransferInfo>& block_transfer_info) override {
-    last_batch_id_ = batch_id;
-    last_transfer_size_ = block_transfer_info.size();
-    ++slice_transfer_count_;
-    return transfer_result_;
-  }
-
   std::vector<uint8_t> prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info,
       StoreGetStats* /*stats*/) override {
@@ -175,7 +168,6 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
   }
 
   uint32_t vector_transfer_count() const { return vector_transfer_count_; }
-  uint32_t slice_transfer_count() const { return slice_transfer_count_; }
   uint32_t prefetch_count() const { return prefetch_count_; }
   uint64_t last_batch_id() const { return last_batch_id_; }
   size_t last_transfer_size() const { return last_transfer_size_; }
@@ -183,7 +175,6 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
  private:
   uint32_t transfer_result_ = 0;
   uint32_t vector_transfer_count_ = 0;
-  uint32_t slice_transfer_count_ = 0;
   uint32_t prefetch_count_ = 0;
   uint64_t last_batch_id_ = 0;
   size_t last_transfer_size_ = 0;
@@ -528,6 +519,20 @@ class ContextPolicyMTPWorker final : public MTPWorkerImpl {
     prepare_draft_inputs(input, draft_input, /*position_offset=*/0);
     return draft_input;
   }
+
+  ForwardInput prepare_first_draft(const ForwardInput& input) {
+    std::vector<EmbeddingCache::DecodeState> states(1);
+    states.front().valid = true;
+    states.front().token_id = input.token_ids_host.item<int32_t>();
+    states.front().embedding = torch::zeros({2}, torch::kFloat32);
+    ForwardInput draft_input;
+    prepare_draft_extend_inputs(input,
+                                states,
+                                draft_input,
+                                /*force_two_rows=*/true,
+                                /*wait_for_compute_stream=*/false);
+    return draft_input;
+  }
 };
 
 class MTPContextPolicyTest : public MTPHostOffloadTest {
@@ -665,20 +670,26 @@ TEST_F(MTPContextPolicyTest, FullAttentionDraftDropsTargetState) {
   auto worker = make_worker(DraftContextUpdate::TAIL_EXTEND);
   ASSERT_TRUE(worker->init_model(
       model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
+  ASSERT_TRUE(worker->allocate_kv_cache(cache_shape()));
   const ForwardInput input = make_decode_input();
 
-  const ForwardInput draft = worker->prepare_next_draft(input);
-  const ModelInputParams& params = draft.input_params;
-  EXPECT_TRUE(params.embedding.linear_state_ids.empty());
-  EXPECT_FALSE(params.embedding.linear_state_indices.defined());
-  EXPECT_TRUE(params.embedding.linear_state_read_ids.empty());
-  EXPECT_FALSE(params.embedding.linear_state_read_indices.defined());
-  EXPECT_TRUE(params.linear_state_validity_mask.empty());
-  EXPECT_FALSE(params.linear_state_validity_mask_tensor.defined());
-  EXPECT_FALSE(params.num_accepted_tokens.defined());
-  EXPECT_TRUE(params.num_accepted_tokens_host.empty());
-  EXPECT_EQ(input.input_params.embedding.linear_state_ids,
-            (std::vector<int32_t>{5}));
+  for (bool first_draft : {false, true}) {
+    SCOPED_TRACE(first_draft);
+    const ForwardInput draft = first_draft ? worker->prepare_first_draft(input)
+                                           : worker->prepare_next_draft(input);
+    const ModelInputParams& params = draft.input_params;
+    EXPECT_EQ(draft.token_ids.numel(), first_draft ? 2 : 1);
+    EXPECT_TRUE(params.embedding.linear_state_ids.empty());
+    EXPECT_FALSE(params.embedding.linear_state_indices.defined());
+    EXPECT_TRUE(params.embedding.linear_state_read_ids.empty());
+    EXPECT_FALSE(params.embedding.linear_state_read_indices.defined());
+    EXPECT_TRUE(params.linear_state_validity_mask.empty());
+    EXPECT_FALSE(params.linear_state_validity_mask_tensor.defined());
+    EXPECT_FALSE(params.num_accepted_tokens.defined());
+    EXPECT_TRUE(params.num_accepted_tokens_host.empty());
+    EXPECT_EQ(input.input_params.embedding.linear_state_ids,
+              (std::vector<int32_t>{5}));
+  }
 }
 
 TEST_F(MTPContextPolicyTest, StatefulDraftRetainsRequestState) {
@@ -984,33 +995,6 @@ TEST_F(MTPHostOffloadTest, VectorTransferWithoutHierarchyIsNoop) {
   EXPECT_EQ(draft_ptr->vector_transfer_count(), 0);
 }
 
-TEST_F(MTPHostOffloadTest, SliceTransferWithoutHierarchyIsNoop) {
-  constexpr uint64_t kBatchId = 73;
-  const torch::Device device(Platform::type_torch(), /*index=*/0);
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(0.0);
-  TestMTPWorker worker(parallel_args, device, options);
-
-  const std::vector<BlockTransferInfo> transfer_info = {
-      BlockTransferInfo(/*src_block_id=*/5, /*dst_block_id=*/6)};
-  auto target = std::make_unique<RecordingTransferWorker>(
-      parallel_args, device, options, /*transfer_result=*/1);
-  auto draft = std::make_unique<RecordingTransferWorker>(
-      parallel_args, device, options, /*transfer_result=*/0);
-  RecordingTransferWorker* target_ptr = target.get();
-  RecordingTransferWorker* draft_ptr = draft.get();
-  worker.replace_transfer_workers(std::move(target), std::move(draft));
-  Slice<BlockTransferInfo> transfer_slice(transfer_info);
-
-  const uint32_t transferred =
-      worker.transfer_kv_blocks(kBatchId, transfer_slice);
-
-  EXPECT_EQ(transferred, 0);
-  EXPECT_EQ(target_ptr->slice_transfer_count(), 0);
-  EXPECT_EQ(draft_ptr->slice_transfer_count(), 0);
-}
-
 TEST_F(MTPHostOffloadTest, StorePrefetchWithoutHierarchyMisses) {
   const torch::Device device(Platform::type_torch(), /*index=*/0);
   const ParallelArgs parallel_args(
@@ -1202,6 +1186,49 @@ TEST_F(MTPHostOffloadTest, DeepseekV4StillAllowsContextParallelism) {
   EXPECT_NE(worker, nullptr);
 }
 
+// glm_moe_dsa (GLM-5.2/5.3) + cp_size>1 + DFlash2 must not CHECK-fail in
+// DFlashWorkerImpl's allow_cp gate. Model-level correctness of the
+// aux-hidden-buffer CP restore this relies on is proven separately in
+// tests/python/test_glm5_2_cp_ragged.py::
+// test_cp_aux_hidden_is_merged_with_target_in_capture_order.
+TEST_F(MTPHostOffloadTest, DFlash2AllowsGlmMoeDsaContextParallelism) {
+  if (!Platform::is_npu()) {
+    GTEST_SKIP() << "allow_cp's glm_moe_dsa exemption is NPU-only.";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  // cp_size=2, dp_size=1, ep_size=1: exercises the parallel_args.cp_size() > 1
+  // branch of DFlashWorkerImpl's allow_cp lambda.
+  const ParallelArgs parallel_args(
+      /*rank=*/0,
+      /*world_size=*/2,
+      /*dp_size=*/1,
+      /*cp_size=*/2,
+      /*process_group=*/nullptr,
+      /*ep_size=*/1);
+  runtime::Options options = make_runtime_options(2.0);
+  options.speculative_algorithm("DFlash2");
+  const ScopedModelTypeConfig model_config("glm_moe_dsa");
+  options.model_path(model_config.path().string());
+  // The glm_moe_dsa exemption is python-impl only; the ModelConfig singleton
+  // defaults elsewhere, so pin and restore it around the construction. The
+  // ScopeGuard keeps the restore on early returns and exceptions, so a
+  // construction failure cannot leak "python" into later tests.
+  ModelConfig& global_model_config = ModelConfig::get_instance();
+  const std::string original_model_impl = global_model_config.model_impl();
+  global_model_config.model_impl("python");
+  const ScopeGuard model_impl_guard(
+      [&] { global_model_config.model_impl(original_model_impl); });
+
+  // Construction must not CHECK-fail: allow_cp resolves true because
+  // model_type == "glm_moe_dsa" && is_dflash2_algorithm("DFlash2") under the
+  // python model impl.
+  auto worker = std::make_unique<TestDFlashWorker>(
+      parallel_args, device.unwrap(), options);
+  EXPECT_NE(worker, nullptr);
+}
+
 TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   constexpr uint64_t kBatchId = 91;
   constexpr int64_t kSourceBlockId = 0;
@@ -1273,57 +1300,6 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   ASSERT_TRUE(draft_input_params.synchronize_draft_layer());
   EXPECT_TRUE(target_ptr->blocks_equal(kSourceBlockId, kDestinationBlockId));
   EXPECT_TRUE(draft_ptr->blocks_equal(kSourceBlockId, kDestinationBlockId));
-}
-
-TEST_F(MTPHostOffloadTest, D2HUsesSpeculativeWorkerExecutor) {
-  constexpr uint64_t kBatchId = 84;
-  constexpr int64_t kSourceBlockId = 0;
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  runtime::Options options = make_runtime_options(2.0);
-  options.enable_schedule_overlap(true);
-  const ModelArgs target_model_args =
-      make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
-  const ModelArgs draft_model_args =
-      make_model_args("test_draft", /*layer_count=*/1, /*head_dim=*/4);
-  const KVCacheShape target_shape = make_cache_shape(target_model_args);
-  const KVCacheShape draft_shape = make_cache_shape(draft_model_args);
-  TestMTPWorker worker(parallel_args, device.unwrap(), options);
-  auto target = std::make_unique<ImmediateHierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, target_model_args);
-  auto draft = std::make_unique<HierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, draft_model_args);
-  ImmediateHierarchyTransferTestWorker* target_ptr = target.get();
-  HierarchyTransferTestWorker* draft_ptr = draft.get();
-  worker.replace_transfer_workers(std::move(target), std::move(draft));
-  worker.prepare_hierarchy_transfers();
-  target_ptr->initialize_hierarchy_cache(target_shape);
-  draft_ptr->initialize_hierarchy_cache(draft_shape);
-  worker.finalize_hierarchy_transfers();
-
-  std::promise<void> blocker_started;
-  std::future<void> blocker_started_future = blocker_started.get_future();
-  std::promise<void> release_blocker;
-  worker.block_outer_executor(&blocker_started,
-                              release_blocker.get_future().share());
-  blocker_started_future.get();
-
-  BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
-  offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
-  std::future<uint32_t> transfer_future =
-      std::async(std::launch::async, [&worker, offload_info]() {
-        return worker.transfer_kv_blocks(kBatchId, {offload_info});
-      });
-
-  EXPECT_EQ(transfer_future.wait_for(std::chrono::milliseconds(100)),
-            std::future_status::timeout);
-  release_blocker.set_value();
-  EXPECT_EQ(transfer_future.get(), 1U);
-  EXPECT_EQ(target_ptr->vector_transfer_count(), 0U);
 }
 
 TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {

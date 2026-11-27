@@ -70,6 +70,7 @@ class HierarchyKVCacheTransfer final {
     PROPERTY(int32_t, kv_split_rank) = 0;
     PROPERTY(uint32_t, layers);
     PROPERTY(double, host_blocks_factor) = 0.0;
+    PROPERTY(InstanceRole, instance_role) = InstanceRole::DEFAULT;
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
     PROPERTY(bool, enable_mla) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
@@ -101,8 +102,6 @@ class HierarchyKVCacheTransfer final {
   uint32_t transfer_kv_blocks(
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
-  uint32_t transfer_kv_blocks(uint64_t batch_id,
-                              Slice<BlockTransferInfo>& block_transfer_info);
   std::vector<uint8_t> prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info,
       StoreGetStats* stats);

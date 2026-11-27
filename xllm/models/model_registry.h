@@ -56,18 +56,11 @@ using ModelArgsLoader =
     std::function<bool(const JsonReader& json, ModelArgs* args)>;
 
 using MtpArgsAdapter = std::function<void(ModelArgs&, bool)>;
-using GraphHistoryCapacityAdapter = std::function<int64_t(const ModelArgs&)>;
 
 enum class MtpReplayFamily : int8_t {
   NONE,
   GLM5,
   QWEN35,
-};
-
-enum class MtpGraphHistoryPolicy : int8_t {
-  MAX_CONTEXT,
-  QWEN_FULL_ATTENTION,
-  KPOOL_FIXED,
 };
 
 struct MtpModelCapabilities {
@@ -80,7 +73,9 @@ struct MtpModelCapabilities {
   bool supports_causal_replay_target = false;
   bool supports_expanded_replay_target = false;
   bool supports_grouped_mtp_graph = false;
-  MtpGraphHistoryPolicy graph_history = MtpGraphHistoryPolicy::MAX_CONTEXT;
+  int64_t graph_block_table_extra_columns = 1;
+  int64_t graph_cache_pad_slot = 0;
+  bool enable_piecewise_graph = false;
   bool native_draft_owns_embedding_and_lm_head = false;
   bool python_draft_owns_embedding_and_lm_head = false;
 };
@@ -107,11 +102,11 @@ struct ModelMeta {
   MultimodalProcessorFactory multimodal_processor_factory;
   ModelArgsLoader model_args_loader;
   MtpArgsAdapter mtp_args_adapter;
-  GraphHistoryCapacityAdapter graph_history_capacity_adapter;
   MtpModelCapabilities mtp_capabilities;
   QuantArgsLoader quant_args_loader;
   TokenizerArgsLoader tokenizer_args_loader;
   CpShardingMode cp_sharding_mode = CpShardingMode::NONE;
+  bool preserve_image_alpha = false;
 };
 
 // Model registry is a singleton class that registers all models with the
@@ -132,6 +127,13 @@ class ModelRegistry {
   static void register_dit_model_factory(const std::string& name,
                                          DiTModelFactory factory);
 
+  // Register image decoding policy at startup; absent policies keep RGB.
+  static void register_preserve_image_alpha(const std::string& name,
+                                            bool enabled);
+
+  // Read-only query by the server's registered model type, not a public alias.
+  static bool get_preserve_image_alpha(const std::string& name);
+
   static void register_model_backend(const std::string& name,
                                      const std::string& backend);
 
@@ -145,12 +147,6 @@ class ModelRegistry {
                                         MtpModelCapabilities capabilities);
 
   static MtpModelCapabilities get_mtp_capabilities(const std::string& name);
-  static void register_graph_history_capacity(
-      const std::string& name,
-      GraphHistoryCapacityAdapter adapter);
-  static int64_t get_graph_history_capacity(const std::string& name,
-                                            const ModelArgs& args,
-                                            int64_t default_capacity);
 
   static void configure_mtp_args(ModelArgs& args,
                                  std::string_view algorithm,
@@ -289,6 +285,15 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context);
 
 #define REGISTER_DIT_MODEL(ModelType, ModelClass) \
   REGISTER_DIT_MODEL_WITH_VARNAME(ModelType, ModelType, ModelClass)
+
+#define REGISTER_IMAGE_ALPHA_POLICY(ModelType, PreserveAlpha)                  \
+  namespace {                                                                  \
+  [[maybe_unused]] const bool ModelType##_image_alpha_policy_registered = [] { \
+    ::xllm::ModelRegistry::register_preserve_image_alpha(#ModelType,           \
+                                                         PreserveAlpha);       \
+    return true;                                                               \
+  }();                                                                         \
+  }
 
 #define REGISTER_MODEL_BACKEND_WITH_VARNAME(VarName, ModelType, Backend) \
   const bool VarName##_backend_registered = []() {                       \

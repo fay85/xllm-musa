@@ -18,6 +18,7 @@ limitations under the License.
 #include <atomic>
 #include <map>
 #include <queue>
+#include <unordered_map>
 #include <vector>
 
 #include "core/framework/block/block_manager.h"
@@ -45,6 +46,9 @@ class BlockManagerPool : public KVCacheManager {
     PROPERTY(bool, enable_disagg_pd) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
     PROPERTY(uint32_t, prefetch_batch_size) = 2;
+    // Valid LINEAR blocks placed in one prefetch batch. Forwarded only to the
+    // host LINEAR leaf.
+    PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
     // Host prefix-cache offload (host_blocks_factor > 1). Wraps composite
     // leaves in ConcurrentBlockManagerImpl so the async D2H offload callback
     // can free blocks off-thread safely.
@@ -71,6 +75,8 @@ class BlockManagerPool : public KVCacheManager {
     // For CompositeBlockManager.
     PROPERTY(std::vector<uint32_t>, manager_types) = {};
     PROPERTY(std::vector<uint32_t>, compress_ratios) = {};
+    // Advertised in the Native V2 Provider Descriptor. Zero means unknown.
+    PROPERTY(uint64_t, logical_kv_bytes_per_token) = 0;
     PROPERTY(uint32_t, max_seqs_per_batch) = 0;
     // Hasher type bound to the engine (TEXT for LLM, MM for VLM).
     PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
@@ -81,6 +87,9 @@ class BlockManagerPool : public KVCacheManager {
     // cache participation goes through the shared predicate (see
     // composite_block_manager.cpp::leaf_participates_in_prefix_cache).
     PROPERTY(bool, instance_is_decode) = false;
+    // Decode schedule overlap. Forwarded to every composite leaf. LINEAR
+    // uses it to decide which slot holds the completed checkpoint.
+    PROPERTY(bool, enable_schedule_overlap) = false;
   };
 
   explicit BlockManagerPool(const Options& options, int32_t dp_size = 1);
@@ -119,6 +128,8 @@ class BlockManagerPool : public KVCacheManager {
   std::vector<std::vector<BlockTransferInfo>>* get_swap_block_transfer_infos()
       override;
 
+  // Legacy heartbeat field: arithmetic mean of DP-local admission-cache
+  // utilization ratios, not a physical device-memory percentage.
   virtual float get_gpu_cache_usage_perc() const;
 
   uint32_t num_blocks() const override;
@@ -126,8 +137,12 @@ class BlockManagerPool : public KVCacheManager {
   void reset_prefix_cache() override;
   std::vector<size_t> num_blocks_in_prefix_cache() const override;
   std::vector<size_t> num_free_blocks() const override;
+  std::vector<size_t> num_available_blocks() const override;
   std::vector<size_t> num_used_blocks() const override;
   double kv_cache_utilization() const override;
+  std::vector<double> kv_cache_utilization_per_dp() const override;
+  std::vector<std::unordered_map<BlockType, double>>
+  block_utilization_by_type_per_dp() const override;
 
   int32_t select_dp_rank() const override;
 

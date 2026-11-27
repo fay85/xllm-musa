@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <torch/nn/functional/normalization.h>
 
+#include "core/framework/config/scheduler_config.h"
+#include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/model_output.h"
 #include "core/util/rec_model_utils.h"
 #if defined(USE_NPU)
@@ -27,11 +29,14 @@ limitations under the License.
 
 namespace xllm {
 
-class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
+template <typename DecoderLayer>
+class QWen3ModelImplBase : public LlmModelImplBase<DecoderLayer> {
  public:
-  QWen3ModelImpl(const ModelContext& context)
-      : LlmModelImplBase<layer::Qwen3DecoderLayer>("qwen3",
-                                                   context.get_model_args()) {
+  explicit QWen3ModelImplBase(const ModelContext& context)
+      : LlmModelImplBase<DecoderLayer>("qwen3", context.get_model_args()),
+        aux_capture_(context.get_model_args(),
+                     context.get_tensor_options(),
+                     SchedulerConfig::get_instance().max_tokens_per_batch()) {
     // register submodules
     auto model_args = context.get_model_args();
     auto options = context.get_tensor_options();
@@ -45,15 +50,15 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
     }
 
     layers_.reserve(model_args.n_layers());
-    norm_ = register_module("norm", layer::RMSNorm(context));
+    norm_ = this->register_module("norm", layer::RMSNorm(context));
     // DFlash2 consumes the target model's embedding table.  Do not allocate a
     // draft-local copy here: set_word_embedding() binds the shared target
     // module after both workers finish loading.  Merely replacing the holder
-    // after register_module() would leave the original large-vocabulary module
-    // owned by torch::nn::Module and keep its device memory alive.
+    // after register_module() would leave the original large-vocabulary
+    // module owned by torch::nn::Module and keep its device memory alive.
     if (!is_dflash2_draft_model_type(model_args.model_type())) {
       embed_tokens_ =
-          register_module("embed_tokens", layer::WordEmbedding(context));
+          this->register_module("embed_tokens", layer::WordEmbedding(context));
     }
 #if defined(USE_NPU)
     attn_mask_ = layer::AttentionMask(
@@ -62,7 +67,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
         options.device(), options.dtype().toScalarType(), /*mask_value=*/1);
 #endif
     for (int32_t i = 0; i < model_args.n_layers(); i++) {
-      auto layer = layer::Qwen3DecoderLayer(context, i);
+      auto layer = DecoderLayer(context, i);
       layers_.push_back(layer);
     }
   }
@@ -183,12 +188,23 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
           h = h + deep_stacks[i];
         }
       }
+      if (aux_capture_.enabled()) {
+        aux_capture_.capture_layer(static_cast<int32_t>(i), h, residual);
+      }
     }
     auto [hidden_states, residual_out] = norm_(h, residual);
-    return ModelOutput(hidden_states, residual_out);
+    return aux_capture_.finalize(hidden_states, residual_out);
   }
 
  protected:
+  using LlmModelImplBase<DecoderLayer>::cos_sin_;
+  using LlmModelImplBase<DecoderLayer>::embed_tokens_;
+  using LlmModelImplBase<DecoderLayer>::layers_;
+  using LlmModelImplBase<DecoderLayer>::max_seq_len_;
+  using LlmModelImplBase<DecoderLayer>::model_args_;
+  using LlmModelImplBase<DecoderLayer>::mrope_section_;
+  using LlmModelImplBase<DecoderLayer>::norm_;
+
   virtual layer::AttentionMetadata get_attention_metadata(
       const ModelInputParams& params,
       const torch::Tensor& h) {
@@ -245,10 +261,17 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
 #endif
 
  private:
+  AuxHiddenCapture aux_capture_;
 #if defined(USE_NPU)
   layer::AttentionMask attn_mask_;
   layer::AttentionMask dense_attn_mask_;
 #endif
+};
+
+class QWen3ModelImpl : public QWen3ModelImplBase<layer::Qwen3DecoderLayer> {
+ public:
+  explicit QWen3ModelImpl(const ModelContext& context)
+      : QWen3ModelImplBase<layer::Qwen3DecoderLayer>(context) {}
 };
 TORCH_MODULE(QWen3Model);
 
@@ -311,6 +334,8 @@ REGISTER_MODEL_ARGS(qwen3, [&] {
   LOAD_ARG_OR(dflash2_conv_kernel_size, "dflash_config.conv_kernel_size", 0);
   LOAD_ARG_OR(dflash2_selector_rank, "dflash_config.selector_rank", 0);
   LOAD_ARG_OR(dflash2_selector_top_k, "dflash_config.selector_top_k", 0);
+  SET_ARG(dflash2_target_layer_ids,
+          AuxHiddenCapture::read_capture_layer_ids(json));
 
   LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
     return args->hidden_size() / args->n_heads();

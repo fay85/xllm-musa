@@ -36,8 +36,18 @@ void UnifiedPolicy::drain_request_queue(
     SchedulerState& state,
     folly::MPMCQueue<std::shared_ptr<Request>>& request_queue) {
   std::shared_ptr<Request> request;
-  while (request_queue.read(request)) {
+  for (size_t index = 0;
+       index < state.ingress_request_count && request_queue.read(request);
+       ++index) {
     CHECK(request);
+    if (state.reject_queued_request && state.reject_queued_request(request)) {
+      continue;
+    }
+    if (request->finished() || request->cancelled()) {
+      // prepare_batch collects terminal requests before policy requeue.
+      state.running_requests.emplace_back(std::move(request));
+      continue;
+    }
     if (!state.enable_prefix_cache) {
       request->expand_sequences(/*force=*/false);
     }
@@ -274,7 +284,11 @@ void UnifiedPolicy::schedule_from_unified_queue(
 
     if (!blocks_exhausted && !budget_exhausted) {
       unified.pop_front();
+      request->record_first_batched_time();
       request->record_num_prefix_cache_tokens();
+      if (!candidate_sequences.empty()) {
+        request->mark_first_scheduled(state.scheduled_timestamp);
+      }
       state.running_requests.emplace_back(request);
       state.running_sequences.insert(state.running_sequences.end(),
                                      candidate_sequences.begin(),
@@ -345,8 +359,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
     // No enough memory to preempt.
     if (candidate_sequences.empty() && state.running_sequences.empty()) {
       if (state.kv_cache_manager->has_pending_async_block_release()) {
-        VLOG(1) << "[HostCache][AdmissionDeferred] request="
-                << request->request_id()
+        VLOG(1) << "[AdmissionDeferred] request=" << request->request_id()
                 << " waiting for asynchronous block release";
       } else {
         LOG(ERROR)

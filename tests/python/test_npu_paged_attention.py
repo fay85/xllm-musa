@@ -27,7 +27,10 @@ from xllm.python.attention.backend import (  # noqa: E402
     LayerCache,
     build_speculative_ssm_state_indices,
 )
-from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend  # noqa: E402
+from xllm.python.attention.npu_paged_attention import (  # noqa: E402
+    NpuPagedAttentionBackend,
+    _pad_dense_mla_queries,
+)
 from xllm.python.model_executor.forward_context import (  # noqa: E402
     AclGraphExecutionState,
     ForwardContext,
@@ -44,6 +47,102 @@ def test_speculative_ssm_indices_keep_all_bootstrap_checkpoints() -> None:
 
 
 pytestmark = pytest.mark.usefixtures("causal_conv1d_reference")
+
+
+@pytest.mark.parametrize("heads,padded_heads", [(6, 8), (24, 32), (32, 32), (96, 128)])
+def test_dense_mla_padding_preserves_real_heads(heads: int, padded_heads: int) -> None:
+    query = torch.randn(2, heads, 512)
+    position = torch.randn(2, heads, 64)
+    padded_query, padded_position = _pad_dense_mla_queries(query, position)
+    assert padded_query.shape == (2, padded_heads, 512)
+    torch.testing.assert_close(padded_query[:, :heads], query)
+    torch.testing.assert_close(padded_position[:, :heads], position)
+    assert torch.count_nonzero(padded_query[:, heads:]) == 0
+    if heads == padded_heads:
+        assert padded_query is query and padded_position is position
+
+
+def test_dense_mla_padding_leaves_other_head_dimensions_unchanged() -> None:
+    query, position = torch.randn(2, 24, 128), torch.randn(2, 24, 64)
+    padded_query, padded_position = _pad_dense_mla_queries(query, position)
+    assert padded_query is query and padded_position is position
+
+
+def test_dense_mla_padding_reuses_one_eager_bucket_and_refreshes_inputs() -> None:
+    buffers: dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+    query, position = torch.randn(2, 24, 512), torch.randn(2, 24, 64)
+    first = _pad_dense_mla_queries(query, position, eager_buffers=buffers)
+    query.add_(1)
+    position.sub_(1)
+    second = _pad_dense_mla_queries(query, position, eager_buffers=buffers)
+    assert all(a.data_ptr() == b.data_ptr() for a, b in zip(first, second))
+    torch.testing.assert_close(second[0][:, :24], query)
+    torch.testing.assert_close(second[1][:, :24], position)
+    assert torch.count_nonzero(second[0][:, 24:]) == 0
+    assert torch.count_nonzero(second[1][:, 24:]) == 0
+    _pad_dense_mla_queries(query[:1], position[:1], eager_buffers=buffers)
+    assert len(buffers) == 1
+
+
+def test_dense_mla_padding_graph_storage_is_owned_by_entry_and_layer() -> None:
+    query, position = torch.randn(2, 24, 512), torch.randn(2, 24, 64)
+    states = [AclGraphExecutionState(persistent_buffers={}) for _ in range(2)]
+    storage: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for state in states:
+        context = ForwardContext(None, torch.device("cpu"), None, [], execution_state=state)
+        with forward_context(context):
+            first = _pad_dense_mla_queries(query, position, layer_id=0)
+            again = _pad_dense_mla_queries(query + 1, position + 1, layer_id=0)
+            other_layer = _pad_dense_mla_queries(query, position, layer_id=1)
+        assert first[0].data_ptr() == again[0].data_ptr()
+        assert first[0].data_ptr() != other_layer[0].data_ptr()
+        torch.testing.assert_close(first[0][:, :24], query + 1)
+        storage.append(first)
+    assert storage[0][0].data_ptr() != storage[1][0].data_ptr()
+
+
+@pytest.mark.parametrize("pad_query_heads", [False, True])
+def test_dense_mla_backend_preserves_queries_without_padding_opt_in(
+    monkeypatch: pytest.MonkeyPatch, pad_query_heads: bool
+) -> None:
+    backend = object.__new__(NpuPagedAttentionBackend)
+    backend._use_fia_v2 = True
+    backend._mla_actual_seq_q_host = [2]
+    backend._mla_actual_seq_kv_host = [2]
+    backend._mla_eager_query_buffers = {}
+    backend._metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
+    backend._causal_mask = None
+    backend.scale = 0.125
+    query, position = torch.randn(2, 6, 512), torch.randn(2, 6, 64)
+    seen: list[torch.Tensor] = []
+    kernel_outputs: list[torch.Tensor] = []
+
+    def attention(q: torch.Tensor, *args: object, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        seen.append(q)
+        assert kwargs["num_query_heads"] == q.shape[1]
+        result = q.clone()
+        kernel_outputs.append(result)
+        return result, torch.empty(0)
+
+    monkeypatch.setattr(torch.ops.npu, "npu_fused_infer_attention_score_v2", attention, raising=False)
+    # Omitting the argument exercises the default used by existing callers.
+    options = {"pad_query_heads": True} if pad_query_heads else {}
+    with forward_context(ForwardContext(backend, torch.device("cpu"), None, [])):
+        output = backend._mla_dense_fia_v2(
+            query,
+            position,
+            torch.empty(1, 128, 1, 512),
+            torch.empty(1, 128, 1, 64),
+            torch.zeros(1, 1, dtype=torch.int32),
+            0,
+            **options,
+        )
+    assert seen[0].shape[1] == (8 if pad_query_heads else 6)
+    if not pad_query_heads:
+        assert seen[0] is query
+        assert output is kernel_outputs[0]
+        assert not backend._mla_eager_query_buffers
+    torch.testing.assert_close(output, query, rtol=0, atol=0)
 
 
 def test_uses_first_nonempty_key_cache() -> None:
@@ -270,7 +369,8 @@ def test_xfia_single_token_decode_uses_actual_window(
 
 
 @pytest.mark.parametrize("sliding_window", [0, 2048])
-def test_xfia_dflash2_chunked_query_keeps_band_window(sliding_window: int) -> None:
+@pytest.mark.parametrize("proposal_width", [8, 15])
+def test_xfia_dflash2_chunked_query_keeps_band_window(sliding_window: int, proposal_width: int) -> None:
     backend = NpuPagedAttentionBackend(
         num_heads=4,
         num_kv_heads=1,
@@ -281,7 +381,7 @@ def test_xfia_dflash2_chunked_query_keeps_band_window(sliding_window: int) -> No
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
         use_xfia_decode=True,
-        xfia_query_width=8,
+        xfia_query_width=proposal_width,
     )
     cache = torch.empty(40, 128, 1, 128, dtype=torch.bfloat16)
     backend.bind_kv_caches([LayerCache(key=cache, value=cache)])
@@ -293,14 +393,18 @@ def test_xfia_dflash2_chunked_query_keeps_band_window(sliding_window: int) -> No
         is_dflash_proposal=True,
         block_table=table,
         kv_seq_lens=torch.tensor([2055, 2305], dtype=torch.int32),
-        slot_mapping=torch.arange(16),
+        slot_mapping=torch.arange(2 * proposal_width),
     )
     backend.prepare(metadata)
-    assert backend._xfia_query_ends.tolist() == list(range(1, 17))
-    assert backend._xfia_kv_lengths.tolist() == [2055] * 8 + [2305] * 8
-    expected_starts = list(range(8)) + list(range(250, 258)) if sliding_window else [0] * 16
+    assert backend._xfia_query_ends.tolist() == list(range(1, 2 * proposal_width + 1))
+    assert backend._xfia_kv_lengths.tolist() == [2055] * proposal_width + [2305] * proposal_width
+    expected_starts = [
+        max(0, length - proposal_width + offset - sliding_window + 1) if sliding_window else 0
+        for length in [2055, 2305]
+        for offset in range(proposal_width)
+    ]
     assert backend._xfia_kv_starts.tolist() == expected_starts
-    torch.testing.assert_close(backend._block_table_i32, table.repeat_interleave(8, dim=0))
+    torch.testing.assert_close(backend._block_table_i32, table.repeat_interleave(proposal_width, dim=0))
 
 
 def test_target_spec_verify_chunk_does_not_use_xfia(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -337,6 +441,91 @@ def test_target_spec_verify_chunk_does_not_use_xfia(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(backend, "_prepare_xfia_decode", forbid_xfia)
     backend.prepare(metadata)
     torch.testing.assert_close(backend._block_table_i32, table)
+
+
+def test_jev_prefix_bidir_uses_full_window_and_keeps_decode_causal(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = NpuPagedAttentionBackend(
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=4,
+        scale=0.5,
+        sliding_window=0,
+        is_mla=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    backend.enable_prefix_bidir()
+    cache = torch.empty(2, 128, 1, 4)
+    backend.bind_kv_caches([LayerCache(key=cache, value=torch.empty_like(cache))])
+    metadata = SimpleNamespace(
+        is_prefill=True,
+        is_chunked_prefill=False,
+        is_mixed=False,
+        is_spec_verify=False,
+        block_table=torch.tensor([[0], [1]], dtype=torch.int32),
+        kv_seq_lens=None,
+        kv_seq_lens_host_values=[2, 3],
+        q_cu_seq_lens_host_values=[2, 5],
+        q_cu_seq_lens=torch.tensor([2, 5], dtype=torch.int32),
+        slot_mapping=torch.arange(5),
+    )
+    backend.prepare(metadata)
+    module = sys.modules["xllm.python.attention.npu_paged_attention"]
+    cache_write = []
+    monkeypatch.setattr(module, "get_forward_context", lambda: SimpleNamespace(cp_context=None))
+    monkeypatch.setattr(module.kernels, "reshape_paged_cache", lambda *args: cache_write.append(args), raising=False)
+    calls = []
+
+    def fused_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **kwargs: object):
+        calls.append((key, kwargs))
+        return query.clone(), None
+
+    monkeypatch.setattr(torch.ops.npu, "npu_fused_infer_attention_score", fused_attention, raising=False)
+    query = torch.randn(5, 2, 4)
+    key = torch.randn(5, 1, 4)
+    bidir_layer = SimpleNamespace(layer_id=0, causal=False, attention_window=None)
+    causal_layer = SimpleNamespace(layer_id=0, causal=True, attention_window=None)
+    torch.testing.assert_close(backend.execute(query, key, key, bidir_layer), query.flatten(1))
+    assert len(cache_write) == 1
+    assert calls[0][0].shape == key.shape
+    assert calls[0][1]["actual_seq_lengths"] == [2, 5]
+    assert calls[0][1]["actual_seq_lengths_kv"] == [2, 5]
+    assert calls[0][1]["atten_mask"] is None
+    assert calls[0][1]["sparse_mode"] == 0
+    assert calls[0][1]["pre_tokens"] == calls[0][1]["next_tokens"] == 2147483647
+    assert "block_table" not in calls[0][1]
+
+    backend.execute(query, key, key, causal_layer)
+    assert calls[1][1]["atten_mask"] is backend._causal_mask
+    assert calls[1][1]["sparse_mode"] == 3
+    assert "block_table" in calls[1][1]
+
+    metadata.is_prefill = False
+    metadata.block_table = None
+    backend.prepare(metadata)
+    monkeypatch.setattr(backend, "_decode", lambda *args: query.flatten(1))
+    torch.testing.assert_close(backend.execute(query, key, key, bidir_layer), query.flatten(1))
+
+
+@pytest.mark.parametrize("bad_q,bad_kv", [([0, 2, 4], [2, 3]), ([1, 2, 5], [2, 3])])
+def test_jev_prefix_bidir_rejects_partial_prefill_before_cache_write(bad_q: list[int], bad_kv: list[int]) -> None:
+    backend = NpuPagedAttentionBackend(2, 1, 4, 0.5, 0, False, torch.device("cpu"), torch.float32)
+    backend.enable_prefix_bidir()
+    metadata = SimpleNamespace(
+        is_prefill=True,
+        is_chunked_prefill=False,
+        is_mixed=False,
+        is_spec_verify=False,
+        q_cu_seq_lens_host_values=bad_q,
+        kv_seq_lens_host_values=bad_kv,
+    )
+    with pytest.raises(ValueError, match="q_len == kv_len"):
+        backend.prepare(metadata)
+    assert backend._metadata is None
+    metadata.q_cu_seq_lens_host_values = [0, 2, 5]
+    metadata.is_chunked_prefill = True
+    with pytest.raises(ValueError, match="pure"):
+        backend.prepare(metadata)
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])

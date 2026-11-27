@@ -113,7 +113,10 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // self-description), so the tag MUST bump with every descriptor change --
 // a mixed-version master/worker pair now fails this check loudly instead of
 // misparsing the tail of every TransferKVInfo.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000002ULL;
+// v3: embedding.engram_history follows extra_token_ids and precedes the
+// root and embedding mtp_shifted_token_ids tensors.
+// v4: V4.1 request lookback ids precede extra_token_ids and engram_history.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000004ULL;
 
 struct RawInputLayoutHeader final {
   uint64_t format_tag = kRawInputFormatTag;
@@ -376,15 +379,15 @@ inline size_t get_dit_generation_params_size(
              4  // width, height, num_inference_steps, max_sequence_length
          + type_size<float> *
                4  // true_cfg_scale, guidance_scale, strength, cfg_renorm_min
-         + type_size<uint32_t>  // num_images_per_prompt
-         + type_size<int64_t>   // seed
-         + type_size<bool>      // enable_cfg_renorm
-         + type_size<int32_t>   // num_frames
-         + type_size<double>    // video_fps
-         + type_size<float> *   // guidance_scale_2, boundary_ratio, flow_shift
+         + type_size<int32_t>  // num_images_per_prompt
+         + type_size<int64_t>  // seed
+         + type_size<bool>     // enable_cfg_renorm
+         + type_size<int32_t>  // num_frames
+         + type_size<double>   // video_fps
+         + type_size<float> *  // guidance_scale_2, boundary_ratio, flow_shift
                3 +
          type_size<int32_t>        // seconds
-         + type_size<uint32_t>     // num_videos_per_prompt
+         + type_size<int32_t>      // num_videos_per_prompt
          + type_size<int32_t> * 2  // max_new_tokens, diffusion_steps
          + type_size<float> * 3    // temperature, top_p, repetition_penalty
          + type_size<int32_t>      // top_k
@@ -2416,15 +2419,22 @@ inline void initialize_device_buffer_session(ReadContext& context,
   auto& session = *context.device_session;
   // POSIX shared-memory pages are not pinned merely because TensorOptions says
   // so. Own a genuinely pinned staging copy and keep it alive with ForwardInput
-  // until the asynchronous H2D has completed.
-  forward_input.input_host_buffer =
-      torch::empty({static_cast<int64_t>(payload_size)},
-                   torch::TensorOptions()
-                       .dtype(torch::kUInt8)
-                       .device(torch::kCPU)
-                       .pinned_memory(/*pinned_memory=*/true));
-  std::memcpy(
-      forward_input.input_host_buffer.data_ptr(), payload_base, payload_size);
+  // until the asynchronous H2D has completed. When unpacking from an already
+  // pinned input_host_buffer (e.g. packed_proto_to_forward_input_impl), reuse
+  // it directly without a second pinned allocation and memcpy.
+  if (!forward_input.input_host_buffer.defined() ||
+      forward_input.input_host_buffer.data_ptr() != payload_base ||
+      static_cast<uint64_t>(forward_input.input_host_buffer.numel()) <
+          payload_size) {
+    forward_input.input_host_buffer =
+        torch::empty({static_cast<int64_t>(payload_size)},
+                     torch::TensorOptions()
+                         .dtype(torch::kUInt8)
+                         .device(torch::kCPU)
+                         .pinned_memory(/*pinned_memory=*/true));
+    std::memcpy(
+        forward_input.input_host_buffer.data_ptr(), payload_base, payload_size);
+  }
   const torch::Tensor& host_input_buffer = forward_input.input_host_buffer;
   context.tensor_cursor =
       static_cast<const char*>(host_input_buffer.data_ptr()) +
@@ -2433,25 +2443,27 @@ inline void initialize_device_buffer_session(ReadContext& context,
   auto device_options =
       torch::TensorOptions().dtype(torch::kUInt8).device(device);
 
-  if (stream != nullptr) {
 #if defined(USE_NPU)
+  if (stream != nullptr) {
     auto& capture_lock =
         ::xllm::npu::DeviceCaptureLock::get_instance().get_lock(device.index());
     session.capture_lock_guard.emplace(capture_lock);
+  }
 #elif defined(USE_CUDA) || defined(USE_MUSA)
-    if (::xllm::ExecutionConfig::get_instance().enable_graph()) {
-      auto& replay_lock =
-          ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
-              device.index());
-      session.capture_lock_guard.emplace(replay_lock);
-    }
+  if (::xllm::ExecutionConfig::get_instance().enable_graph()) {
+    auto& replay_lock =
+        ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
+            device.index());
+    session.capture_lock_guard.emplace(replay_lock);
+  }
 #endif
+  if (stream != nullptr) {
     c10::StreamGuard stream_guard = stream->set_stream_guard();
     forward_input.device_input_buffer =
         safe_to(host_input_buffer, device_options, /*non_blocking=*/true);
   } else {
     forward_input.device_input_buffer =
-        safe_to(host_input_buffer, device_options);
+        safe_to(host_input_buffer, device_options, /*non_blocking=*/true);
   }
 
   session.owner_buffer = forward_input.device_input_buffer;
@@ -2609,24 +2621,45 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.parallel.dp_global_json_object_active);
   read_vector(context, input_params.parallel.dp_is_decode);
   read_vector(context, input_params.embedding.embedding_ids);
-  read_vector(context, input_params.embedding.linear_state_ids);
-  read_vector(context, input_params.embedding.linear_state_read_ids);
+  read_tensor_and_vector(context,
+                         input_params.embedding.linear_state_indices,
+                         input_params.embedding.linear_state_ids,
+                         stream);
+  read_tensor_and_vector(context,
+                         input_params.embedding.linear_state_read_indices,
+                         input_params.embedding.linear_state_read_ids,
+                         stream);
   normalize_linear_state_ids(input_params.embedding.linear_state_ids,
                              input_params.meta.num_sequences);
   if (materialize_device_buffer &&
-      !input_params.embedding.linear_state_ids.empty()) {
+      !input_params.embedding.linear_state_ids.empty() &&
+      !input_params.embedding.linear_state_indices.defined()) {
+    torch::Tensor host_ids = detail::int_vector_to_cpu_tensor(
+        input_params.embedding.linear_state_ids);
+    forward_input.retained_device_tensors.push_back(host_ids);
     input_params.embedding.linear_state_indices =
-        torch::tensor(input_params.embedding.linear_state_ids, torch::kInt)
-            .to(device, /*non_blocking=*/true);
-    if (!input_params.embedding.linear_state_read_ids.empty()) {
+        safe_to(host_ids, device, /*non_blocking=*/true);
+  }
+  if (materialize_device_buffer &&
+      !input_params.embedding.linear_state_read_ids.empty() &&
+      !input_params.embedding.linear_state_read_indices.defined()) {
+    if (input_params.embedding.linear_state_read_ids ==
+            input_params.embedding.linear_state_ids &&
+        input_params.embedding.linear_state_indices.defined()) {
       input_params.embedding.linear_state_read_indices =
-          torch::tensor(input_params.embedding.linear_state_read_ids,
-                        torch::kInt)
-              .to(device, true);
+          input_params.embedding.linear_state_indices;
+    } else {
+      torch::Tensor host_read_ids = detail::int_vector_to_cpu_tensor(
+          input_params.embedding.linear_state_read_ids);
+      forward_input.retained_device_tensors.push_back(host_read_ids);
+      input_params.embedding.linear_state_read_indices =
+          safe_to(host_read_ids, device, /*non_blocking=*/true);
     }
   }
   read_string_vector(context, input_params.embedding.request_ids);
+  read_vector(context, input_params.embedding.engram_lookback_token_ids);
   read_vector(context, input_params.embedding.extra_token_ids);
+  read_vector(context, input_params.embedding.engram_history);
   // Keep upstream's root mtp_shifted_token_ids serialization (consumed by
   // non-CP MTP paths + minimax / qwen3-next models). The CP path additionally
   // reads embedding.mtp_shifted_token_ids below. shared_blocks_num was
@@ -2659,6 +2692,7 @@ inline void deserialize_forward_input_payload(
     read_tensor(context, sampling_params.temperatures, stream);
     read_tensor(context, sampling_params.top_p, stream);
     read_tensor(context, sampling_params.top_k, stream);
+    read_tensor(context, sampling_params.logprob_token_ids, stream);
     read_tensor(context, sampling_params.unique_token_ids, stream);
     read_tensor(context, sampling_params.unique_token_counts, stream);
     read_tensor(context, sampling_params.unique_token_ids_lens, stream);
@@ -3116,11 +3150,24 @@ inline void serialize_forward_input_sections(
                input_params.parallel.dp_global_json_object_active);
   write_vector(context.descriptor, input_params.parallel.dp_is_decode);
   write_vector(context.descriptor, input_params.embedding.embedding_ids);
-  write_vector(context.descriptor, input_params.embedding.linear_state_ids);
-  write_vector(context.descriptor,
-               input_params.embedding.linear_state_read_ids);
+  {
+    std::vector<int32_t> normalized_linear_state_ids =
+        input_params.embedding.linear_state_ids;
+    normalize_linear_state_ids(normalized_linear_state_ids,
+                               input_params.meta.num_sequences);
+    write_host_vector_or_tensor(context,
+                                normalized_linear_state_ids,
+                                input_params.embedding.linear_state_indices);
+    write_host_vector_or_tensor(
+        context,
+        input_params.embedding.linear_state_read_ids,
+        input_params.embedding.linear_state_read_indices);
+  }
   write_string_vector(context.descriptor, input_params.embedding.request_ids);
+  write_vector(context.descriptor,
+               input_params.embedding.engram_lookback_token_ids);
   write_vector(context.descriptor, input_params.embedding.extra_token_ids);
+  write_vector(context.descriptor, input_params.embedding.engram_history);
   // Mirror the read_* layout: write root + embedding mtp paths so the
   // deserializer sees both fields. Order MUST match the read_* sequence.
   write_tensor(context, input_params.mtp_shifted_token_ids);
@@ -3154,6 +3201,7 @@ inline void serialize_forward_input_sections(
     write_tensor(context, sampling_params.temperatures);
     write_tensor(context, sampling_params.top_p);
     write_tensor(context, sampling_params.top_k);
+    write_tensor(context, sampling_params.logprob_token_ids);
     write_tensor(context, sampling_params.unique_token_ids);
     write_tensor(context, sampling_params.unique_token_counts);
     write_tensor(context, sampling_params.unique_token_ids_lens);
@@ -3516,7 +3564,23 @@ std::string ForwardSharedMemoryManager::create_unique_name(
   return filename;
 }
 
+uint64_t ForwardSharedMemoryManager::input_size(const ForwardInput& input) {
+  return sizeof(ControlMetadata) + type_size<uint64_t> +
+         get_input_layout_size(calculate_forward_input_layout(input));
+}
+
+void ForwardSharedMemoryManager::cancel() {
+  __atomic_store_n(&control_ptr_->cancelled, uint64_t{1}, __ATOMIC_RELEASE);
+}
+
+bool ForwardSharedMemoryManager::cancelled() const {
+  return __atomic_load_n(&control_ptr_->cancelled, __ATOMIC_ACQUIRE) != 0;
+}
+
 bool ForwardSharedMemoryManager::input_write(const ForwardInput& input) {
+  if (cancelled()) {
+    return false;
+  }
   const RawInputLayoutHeader layout = calculate_forward_input_layout(input);
   const uint64_t payload_size = get_input_layout_size(layout);
   const uint64_t total_size =
@@ -3542,11 +3606,14 @@ bool ForwardSharedMemoryManager::input_write(const ForwardInput& input) {
   return true;
 }
 
-void ForwardSharedMemoryManager::input_read(
+bool ForwardSharedMemoryManager::input_read(
     ForwardInput& input,
     const torch::Device& device,
     InputDeviceMaterializationPolicy policy) {
   while (true) {
+    if (cancelled()) {
+      return false;
+    }
     if (control_ptr_->version != last_version_) {
       last_version_ = control_ptr_->version;
       std::atomic_thread_fence(std::memory_order_acquire);
@@ -3590,7 +3657,7 @@ void ForwardSharedMemoryManager::input_read(
                                     materialize_device_buffer,
                                     /*stabilize_dit_host_tensors=*/true);
 
-  return;
+  return true;
 }
 
 bool ForwardSharedMemoryManager::raw_output_write(
@@ -3659,12 +3726,24 @@ bool ForwardSharedMemoryManager::raw_output_write(
   return true;
 }
 
-void ForwardSharedMemoryManager::raw_output_read(RawForwardOutput& output) {
+bool ForwardSharedMemoryManager::raw_output_read(
+    RawForwardOutput& output,
+    std::chrono::milliseconds timeout,
+    const ForwardSharedMemoryManager* input_manager) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (true) {
+    if (cancelled() ||
+        (input_manager != nullptr && input_manager->cancelled())) {
+      return false;
+    }
     if (control_ptr_->version != last_version_) {
       last_version_ = control_ptr_->version;
       std::atomic_thread_fence(std::memory_order_acquire);
       break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      LOG(ERROR) << "Timed out waiting for worker shared memory output";
+      return false;
     }
     std::this_thread::sleep_for(std::chrono::nanoseconds(kNumWaitNanoseconds));
   }
@@ -3673,7 +3752,7 @@ void ForwardSharedMemoryManager::raw_output_read(RawForwardOutput& output) {
       static_cast<char*>(base_address()) + sizeof(ControlMetadata);
   deserialize_raw_forward_output(data_ptr, output);
 
-  return;
+  return true;
 }
 
 void ForwardSharedMemoryManager::clear() {

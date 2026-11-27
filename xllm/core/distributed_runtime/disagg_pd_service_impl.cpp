@@ -13,13 +13,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "disagg_pd_service_impl.h"
+#include "core/distributed_runtime/disagg_pd_service_impl.h"
 
 #include <glog/logging.h>
+
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "common/global_flags.h"
 #include "common/types.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/service_config.h"
+#include "core/framework/multimodal/mm_data.h"
 #include "core/framework/sampling/json_object_grammar.h"
 #include "distributed_runtime/llm_engine.h"
 #include "framework/request/request_output.h"
@@ -28,6 +37,57 @@ limitations under the License.
 
 namespace xllm {
 
+namespace {
+
+constexpr uint32_t kEnsureLinkContractVersion = 2;
+
+void set_ensure_link_rejection(proto::EnsureLinkDisposition disposition,
+                               const std::string& reason,
+                               proto::EnsureLinkResult* response) {
+  response->set_disposition(disposition);
+  response->set_link_generation(0);
+  response->set_replayed(false);
+  response->set_reason(reason);
+}
+
+std::string ensured_link_key(const proto::ProviderEngineKey& prefill) {
+  return prefill.engine_uid() + "\n" + prefill.incarnation_id();
+}
+
+bool local_decode_matches(const proto::ProviderDescriptor& local,
+                          const proto::EnsureLinkSpec& spec) {
+  return spec.decode().engine_uid() == local.identity().engine_uid() &&
+         spec.decode().incarnation_id() == local.identity().incarnation_id() &&
+         spec.decode().provider_id() == local.identity().provider_id();
+}
+
+bool supported_transfer_mode(proto::TransferMode mode) {
+  return mode == proto::TRANSFER_MODE_PULL ||
+         mode == proto::TRANSFER_MODE_LAYERWISE_PUSH;
+}
+
+void fill_absent_attempt(const proto::AttemptControlRequest* request,
+                         proto::AttemptControlResponse* response) {
+  if (response == nullptr) {
+    return;
+  }
+  response->Clear();
+  if (request == nullptr || !request->has_key() ||
+      request->key().request_uid().empty() ||
+      request->key().incarnation_id().empty()) {
+    response->set_ok(false);
+    response->set_reason(proto::ADMISSION_REASON_INVALID_REQUEST);
+    return;
+  }
+  response->set_ok(true);
+  response->set_reason(proto::ADMISSION_REASON_ATTEMPT_NOT_FOUND);
+  proto::AttemptStatus* status = response->mutable_status();
+  *status->mutable_key() = request->key();
+  status->set_state(proto::ATTEMPT_LIFECYCLE_STATE_ABSENT);
+  status->set_reason(proto::ADMISSION_REASON_ATTEMPT_NOT_FOUND);
+}
+
+}  // namespace
 DisaggPDServiceImpl::DisaggPDServiceImpl(DisaggPDScheduler* scheduler,
                                          Engine* engine)
     : scheduler_(scheduler), engine_(engine) {
@@ -74,6 +134,31 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
   std::string prompt = req.prompt();
   std::vector<int> prompt_tokens(req.prompt_tokens().begin(),
                                  req.prompt_tokens().end());
+  MMData mm_data;
+  mm_data.items<MMItemVec>().reserve(
+      static_cast<size_t>(req.multimodal_prefix_identities_size()));
+  for (const auto& identity : req.multimodal_prefix_identities()) {
+    const uint32_t modality = identity.modality();
+    const bool valid_modality =
+        modality == MMType::IMAGE || modality == MMType::VIDEO ||
+        modality == MMType::AUDIO || modality == MMType::EMBEDDING;
+    const int64_t end =
+        static_cast<int64_t>(identity.token_offset()) + identity.token_length();
+    if (!valid_modality || identity.token_offset() < 0 ||
+        identity.token_length() <= 0 ||
+        end > static_cast<int64_t>(prompt_tokens.size()) ||
+        identity.content_hash().size() != XXH3_128BITS_HASH_VALUE_LEN) {
+      LOG(ERROR) << "Invalid multimodal prefix identity, request_id="
+                 << req.req_id();
+      return nullptr;
+    }
+    MMDataItem& item = mm_data.add(static_cast<MMType::Value>(modality));
+    auto& state = item.mutable_state();
+    state.mutable_token_pos().offset = identity.token_offset();
+    state.mutable_token_pos().length = identity.token_length();
+    auto& key = state.mutable_schedule_data().key;
+    std::memcpy(key.data, identity.content_hash().data(), sizeof(key.data));
+  }
 
   RequestSamplingParam sampling_param;
   sampling_param.frequency_penalty = req.frequency_penalty();
@@ -152,17 +237,32 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
                          output_callback,
                          batch_output_callback);
   req_state.include_stop_str_in_output = req.include_stop_str_in_output();
+  req_state.mm_data = std::move(mm_data);
 
   if (json_object) {
-    std::string grammar_error;
-    req_state.json_object_grammar =
-        get_json_object_grammar(req.json_reasoning_enabled(), &grammar_error);
-    if (req_state.json_object_grammar == nullptr) {
-      LOG(ERROR) << "Failed to initialize json_object constraint: "
-                 << grammar_error << ", request_id=" << req.req_id();
-      return nullptr;
+    if (!ServiceConfig::get_instance().enable_json_object_output()) {
+      // Match the single-instance flag semantics: json_object requests are
+      // accepted without the constraint when this instance disables it.
+      // Without this gate the sequence-level grammar tracker would stay
+      // active while forward inputs carry no grammar masks (the batch input
+      // builder respects the same flag), surfacing as random mid-generation
+      // grammar violations.
+      LOG(WARNING)
+          << "json_object request " << req.req_id()
+          << " arrives at a decode instance with enable_json_object_output="
+             "false; accepting without the constraint. Enable the flag on "
+             "every PD instance for constrained decoding.";
+    } else {
+      std::string grammar_error;
+      req_state.json_object_grammar =
+          get_json_object_grammar(req.json_reasoning_enabled(), &grammar_error);
+      if (req_state.json_object_grammar == nullptr) {
+        LOG(ERROR) << "Failed to initialize json_object constraint: "
+                   << grammar_error << ", request_id=" << req.req_id();
+        return nullptr;
+      }
+      req_state.json_reasoning_enabled = req.json_reasoning_enabled();
     }
-    req_state.json_reasoning_enabled = req.json_reasoning_enabled();
   }
 
   req_state.pd_reservation_id = req.reservation_id();
@@ -172,9 +272,21 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
                                                std::move(req_state),
                                                req.service_req_id(),
                                                req.source_xservice_addr());
+  if (req.has_service_attempt_seq()) {
+    new_request->set_v2_attempt_seq(req.service_attempt_seq());
+  }
 
   // add one sequence, rest will be added by scheduler
+  if (req.request_token_accounting()) {
+    new_request->enable_forwarded_token_output();
+  }
   return new_request;
+}
+
+void DisaggPDServiceImpl::cancel_request(
+    const proto::CancelRequestRequest* request,
+    proto::CancelRequestResponse* response) {
+  response->set_result(scheduler_->cancel_request(*request));
 }
 
 void DisaggPDServiceImpl::release_reservation(
@@ -203,8 +315,10 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
     auto& sequences = new_request->sequences();
     Sequence* sequence = sequences[0].get();
 
-    if (!scheduler_->try_allocate(sequence)) {
-      if (scheduler_->exceeds_decode_capacity(sequence)) {
+    const DecodeAdmissionResult admission = scheduler_->try_admit(new_request);
+    if (admission != DecodeAdmissionResult::ADMITTED) {
+      if (admission == DecodeAdmissionResult::REJECTED &&
+          scheduler_->exceeds_decode_capacity(sequence)) {
         LOG(ERROR) << "Decode cannot fit request prompt at any load, "
                    << "request_id=" << req.req_id()
                    << ", prompt_tokens=" << sequence->num_prompt_tokens();
@@ -371,6 +485,7 @@ void DisaggPDServiceImpl::decode_recv_first_generation(
         gen.dp_rank(),
         mtp_bootstrap_embedding,
         gen.num_cached_tokens(),
+        gen.has_phase_timing() ? &gen.phase_timing() : nullptr,
         gen.mrope_position_delta());
     if (!success) {
       response->set_ok(false);
@@ -437,6 +552,200 @@ void DisaggPDServiceImpl::unlink_instance(
   }
 
   response->set_ok(true);
+}
+
+void DisaggPDServiceImpl::ensure_link(const proto::EnsureLinkRequest* request,
+                                      proto::EnsureLinkResult* response) {
+  if (response == nullptr) {
+    return;
+  }
+  response->Clear();
+  if (request == nullptr || !request->has_spec() ||
+      !request->has_prefill_cluster()) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_INVALID,
+                              "missing-ensure-link-request",
+                              response);
+    return;
+  }
+  const proto::EnsureLinkSpec& spec = request->spec();
+  const proto::InstanceClusterInfo& cluster = request->prefill_cluster();
+  if (spec.contract_version() != kEnsureLinkContractVersion ||
+      !supported_transfer_mode(spec.transfer_mode()) ||
+      spec.prefill().engine_uid().empty() ||
+      spec.prefill().incarnation_id().empty() ||
+      spec.decode().engine_uid().empty() ||
+      spec.decode().incarnation_id().empty() ||
+      cluster.instance_name() != spec.prefill().engine_uid() ||
+      cluster.incarnation_id() != spec.prefill().incarnation_id() ||
+      cluster.cluster_ids_size() == 0 ||
+      cluster.cluster_ids_size() != cluster.addrs_size() ||
+      cluster.cluster_ids_size() != cluster.ports_size() ||
+      cluster.dp_size() <= 0 || cluster.kv_split_size() <= 0 ||
+      cluster.cluster_ids_size() % cluster.dp_size() != 0 ||
+      (cluster.cluster_ids_size() / cluster.dp_size()) %
+              cluster.kv_split_size() !=
+          0) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_INVALID,
+                              "prefill-cluster-contract-mismatch",
+                              response);
+    return;
+  }
+
+  std::vector<uint16_t> ports;
+  ports.reserve(static_cast<size_t>(cluster.ports_size()));
+  for (uint32_t port : cluster.ports()) {
+    if (port == 0 || port > std::numeric_limits<uint16_t>::max()) {
+      set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_INVALID,
+                                "prefill-cluster-port-invalid",
+                                response);
+      return;
+    }
+    ports.emplace_back(static_cast<uint16_t>(port));
+  }
+  for (const std::string& address : cluster.addrs()) {
+    if (address.empty()) {
+      set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_INVALID,
+                                "prefill-cluster-address-empty",
+                                response);
+      return;
+    }
+  }
+
+  if (xservice_client_ == nullptr) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_INVALID,
+                              "local-provider-descriptor-unavailable",
+                              response);
+    return;
+  }
+  const std::optional<proto::ProviderDescriptor> local =
+      xservice_client_->get_provider_descriptor();
+  if (!local.has_value()) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_INVALID,
+                              "local-provider-descriptor-unavailable",
+                              response);
+    return;
+  }
+  if (!local_decode_matches(*local, spec)) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_FENCED,
+                              "decode-identity-mismatch",
+                              response);
+    return;
+  }
+
+  const std::string key = ensured_link_key(spec.prefill());
+  {
+    std::lock_guard<std::mutex> lock(ensured_links_mutex_);
+    const auto existing = ensured_links_.find(key);
+    if (existing != ensured_links_.end()) {
+      response->set_disposition(proto::ENSURE_LINK_DISPOSITION_READY);
+      response->set_link_generation(existing->second);
+      response->set_replayed(true);
+      response->set_reason("ready");
+      return;
+    }
+  }
+
+  // Record the prefill peer. On MUSA the Mooncake session is established by
+  // the existing PULL path, so a repeated handshake is not required.
+  std::vector<uint64_t> cluster_ids(cluster.cluster_ids().begin(),
+                                    cluster.cluster_ids().end());
+  std::vector<std::string> addrs(cluster.addrs().begin(),
+                                 cluster.addrs().end());
+  const bool linked = scheduler_->link_instance(cluster.instance_name(),
+                                                cluster_ids,
+                                                addrs,
+                                                ports,
+                                                cluster.dp_size(),
+                                                cluster.kv_split_size());
+  if (!linked) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_FAILED,
+                              "physical-link-failed",
+                              response);
+    return;
+  }
+
+  uint64_t generation = 0;
+  bool replayed = false;
+  {
+    std::lock_guard<std::mutex> lock(ensured_links_mutex_);
+    const auto existing = ensured_links_.find(key);
+    if (existing != ensured_links_.end()) {
+      generation = existing->second;
+      replayed = true;
+    } else {
+      generation = ++next_link_generation_;
+      if (generation == 0) {
+        generation = ++next_link_generation_;
+      }
+      ensured_links_.emplace(key, generation);
+    }
+  }
+  response->set_disposition(proto::ENSURE_LINK_DISPOSITION_READY);
+  response->set_link_generation(generation);
+  response->set_replayed(replayed);
+  response->set_reason("ready");
+  if (!replayed) {
+    LOG(INFO) << "ensure_link ready prefill=" << spec.prefill().engine_uid()
+              << " decode=" << spec.decode().engine_uid()
+              << " link_generation=" << generation;
+  }
+}
+
+void DisaggPDServiceImpl::drain_link(const proto::DrainLinkRequest* request,
+                                     proto::EnsureLinkResult* response) {
+  if (response == nullptr) {
+    return;
+  }
+  response->Clear();
+  if (request == nullptr || !request->has_spec()) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_INVALID,
+                              "missing-drain-link-request",
+                              response);
+    return;
+  }
+  const proto::EnsureLinkSpec& spec = request->spec();
+  if (xservice_client_ == nullptr) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_INVALID,
+                              "local-provider-descriptor-unavailable",
+                              response);
+    return;
+  }
+  const std::optional<proto::ProviderDescriptor> local =
+      xservice_client_->get_provider_descriptor();
+  if (!local.has_value() || !local_decode_matches(*local, spec)) {
+    set_ensure_link_rejection(proto::ENSURE_LINK_DISPOSITION_FENCED,
+                              "decode-identity-mismatch",
+                              response);
+    return;
+  }
+
+  // Drop the service-facing edge only. unlink_instance also clears in-flight
+  // decode requests, which would stall tokens already on this PULL path.
+  uint64_t generation = 1;
+  {
+    std::lock_guard<std::mutex> lock(ensured_links_mutex_);
+    const auto existing = ensured_links_.find(ensured_link_key(spec.prefill()));
+    if (existing != ensured_links_.end()) {
+      generation = existing->second;
+      ensured_links_.erase(existing);
+    }
+  }
+  response->set_disposition(proto::ENSURE_LINK_DISPOSITION_READY);
+  response->set_link_generation(generation);
+  response->set_replayed(false);
+  response->set_reason("drained");
+}
+
+void DisaggPDServiceImpl::query_request(
+    const proto::AttemptControlRequest* request,
+    proto::AttemptControlResponse* response) {
+  fill_absent_attempt(request, response);
+}
+
+void DisaggPDServiceImpl::cancel_request(
+    const proto::AttemptControlRequest* request,
+    proto::AttemptControlResponse* response) {
+  fill_absent_attempt(request, response);
 }
 
 }  // namespace xllm

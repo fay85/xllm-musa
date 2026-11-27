@@ -48,6 +48,14 @@ class BlockManagerPoolTestPeer final {
     return composite.leaf_of(type);
   }
 
+  static BlockManager* leaf_of(BlockManagerPool& pool,
+                               int32_t dp_rank,
+                               BlockType type) {
+    auto* composite = static_cast<CompositeBlockManager*>(
+        pool.block_managers_[dp_rank].get());
+    return composite->leaf_of(type);
+  }
+
   // Assert by-hash checkpoint presence/lookup directly against the LINEAR
   // leaf's inherited prefix_cache_. Production has no by-hash probe on the leaf
   // (restore sources are mounted through allocate_shared); the peer is a friend
@@ -56,11 +64,19 @@ class BlockManagerPoolTestPeer final {
   // (refcount+1, LRU-promoted); contains() only reports presence.
   static bool contains(const LinearStateBlockManager* leaf,
                        const XXH3Key& prefix_hash) {
-    return leaf->prefix_cache_->contains(prefix_hash);
+    const auto& cached = leaf->prefix_cache_->cached_blocks_;
+    return cached.find(prefix_hash) != cached.end();
   }
   static Block match(LinearStateBlockManager* leaf,
                      const XXH3Key& prefix_hash) {
-    return leaf->prefix_cache_->find(prefix_hash);
+    PrefixCache& cache = *leaf->prefix_cache_;
+    auto iter = cache.cached_blocks_.find(prefix_hash);
+    if (iter == cache.cached_blocks_.end()) {
+      return Block();
+    }
+    cache.claim_matched_block(iter->second);
+    cache.lru_lst_.move_back(iter->second);
+    return iter->second->block;
   }
 };
 

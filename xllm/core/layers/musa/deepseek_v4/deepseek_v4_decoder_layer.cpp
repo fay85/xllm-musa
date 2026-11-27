@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/kernels/musa/deepseek_v4_hc_policy.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/common/dsa_metadata.h"
+#include "core/layers/musa/deepseek_v4/deepseek_v4_execution_limits.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_gate_policy.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_hc_tiled_prefill.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_pd_reduce_scatter_policy.h"

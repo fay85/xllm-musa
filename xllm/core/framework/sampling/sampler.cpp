@@ -20,6 +20,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <limits>
 
 #include "common/global_flags.h"
 #include "core/framework/config/model_config.h"
@@ -31,6 +32,17 @@ limitations under the License.
 #include "sampling_params.h"
 
 namespace xllm {
+void Sampler::publish_logits(torch::Tensor& logits,
+                             const torch::Tensor& sample_logits,
+                             const torch::Tensor& sample_idxes,
+                             bool use_sample_indices) {
+  if (!use_sample_indices) {
+    logits = sample_logits;
+    return;
+  }
+  logits = logits.to(sample_logits.scalar_type());
+  logits.index_copy_(/*dim=*/0, sample_idxes.to(torch::kLong), sample_logits);
+}
 
 torch::Tensor Sampler::apply_logits_processors(
     torch::Tensor& logits,
@@ -86,7 +98,26 @@ torch::Tensor Sampler::apply_logits_processors(
 SampleOutput Sampler::forward(torch::Tensor& logits,
                               const SamplingParameters& params,
                               const torch::Tensor& filter_mask) const {
+  const torch::ScalarType prob_dtype = logits.scalar_type();
   SampleOutput output;
+  torch::Tensor queried_logprobs;
+  torch::Tensor query_ids;
+  torch::Tensor query_valid;
+  torch::Tensor query_rows;
+  if (params.logprob_token_ids.defined()) {
+    query_valid = params.logprob_token_ids.ge(0);
+    query_rows = query_valid.any(/*dim=*/1).nonzero().view({-1});
+    if (query_rows.numel() > 0) {
+      query_ids = params.logprob_token_ids.index_select(/*dim=*/0, query_rows);
+      query_valid = query_valid.index_select(/*dim=*/0, query_rows);
+      const torch::Tensor query_sample_idxes =
+          params.sample_idxes.index_select(/*dim=*/0, query_rows);
+      const torch::Tensor original_rows =
+          logits.index_select(/*dim=*/0, query_sample_idxes);
+      queried_logprobs = torch::log_softmax(
+          original_rows, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+    }
+  }
   torch::Tensor sample_logits =
       apply_logits_processors(logits, params, filter_mask);
 
@@ -111,6 +142,8 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
   if (params.all_greedy_sample && !params.logprobs && !params.return_probs &&
       !use_sample_indices && !filter_mask.defined()) {
     output.next_tokens = greedy_sample(sample_logits).to(torch::kLong);
+    publish_logits(
+        logits, sample_logits, params.sample_idxes, use_sample_indices);
     return output;
   }
 
@@ -126,15 +159,44 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
                                            /*dim=*/-1,
                                            /*keepdim=*/true);
     output.next_tokens = sample_indices;
-    output.probs = log_probs.exp().view({-1}).to(logits.dtype());
+    output.probs = log_probs.exp().view({-1}).to(prob_dtype);
+    publish_logits(
+        logits, sample_logits, params.sample_idxes, use_sample_indices);
     return output;
   }
 
   // apply temperatures, top-k and top-p
-  apply_top_k_top_p(
-      sample_logits, sample_temperatures, sample_top_k, sample_top_p);
+  TopKSampleWindow topk_window;
+  apply_top_k_top_p(sample_logits,
+                    sample_temperatures,
+                    sample_top_k,
+                    sample_top_p,
+                    &topk_window);
+  publish_logits(
+      logits, sample_logits, params.sample_idxes, use_sample_indices);
   if (use_sample_indices) {
     logits.index_copy_(/*dim=*/0, params.sample_idxes, sample_logits);
+  }
+
+  // top_k<=32 and no top_p: sample inside the window. Full-vocab softmax and
+  // cumsum only renormalize k finite logits. Scatter the window probs back so
+  // MTP rejection still sees a dense distribution.
+  if (topk_window.values.defined() && params.all_random_sample &&
+      !params.logprobs) {
+    auto window_probs = torch::softmax(
+        topk_window.values, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+    auto picks = random_sample(window_probs);
+    auto next_tokens =
+        topk_window.indices.gather(/*dim=*/-1, picks.view({-1, 1})).view({-1});
+    auto probs = torch::zeros(
+        {sample_logits.size(0), sample_logits.size(1)},
+        torch::TensorOptions()
+            .dtype(torch::kFloat32)
+            .device(sample_logits.device()));
+    probs.scatter_(/*dim=*/-1, /*index=*/topk_window.indices, /*src=*/window_probs);
+    output.probs = probs;
+    output.next_tokens = next_tokens.to(torch::kLong);
+    return output;
   }
 
   CHECK(params.do_sample.defined()) << "params.do_sample must be defined";
@@ -158,7 +220,9 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
     samples = torch::where(params.do_sample, random, greedy);
   }
   auto sample_indices = samples.to(torch::kLong);
-  output.probs = probs.to(logits.dtype());
+  // The MUSA top-k window path returns FP32 above. This fallback keeps the
+  // historical dtype used by the other backends.
+  output.probs = probs.to(prob_dtype);
   output.next_tokens = sample_indices;
 
   if (params.logprobs) {
@@ -193,6 +257,27 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
       const int64_t k =
           std::min<int64_t>(params.max_top_logprobs, logprobs.size(-1));
       auto [values, indices] = logprobs.topk(k, /*dim=*/-1);
+      if (params.logprob_token_ids.defined()) {
+        CHECK_LE(params.logprob_token_ids.size(1), k);
+      }
+      if (queried_logprobs.defined()) {
+        torch::Tensor requested = queried_logprobs.gather(
+            /*dim=*/1, query_ids.clamp_min(0).to(torch::kLong));
+        torch::Tensor query_values =
+            torch::full({query_rows.numel(), k},
+                        -std::numeric_limits<float>::infinity(),
+                        values.options());
+        torch::Tensor query_tokens =
+            torch::full({query_rows.numel(), k}, -1, indices.options());
+        query_values.slice(/*dim=*/1, /*start=*/0, /*end=*/query_ids.size(1))
+            .copy_(
+                requested.masked_fill(query_valid.logical_not(),
+                                      -std::numeric_limits<float>::infinity()));
+        query_tokens.slice(/*dim=*/1, /*start=*/0, /*end=*/query_ids.size(1))
+            .copy_(query_ids.to(torch::kLong));
+        values.index_copy_(/*dim=*/0, query_rows, query_values);
+        indices.index_copy_(/*dim=*/0, query_rows, query_tokens);
+      }
       output.top_logprobs = values;
       output.top_tokens = indices;
     }
@@ -203,8 +288,13 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
 
 torch::Tensor Sampler::greedy_sample(const torch::Tensor& probs) {
 #if defined(USE_MUSA)
+  const torch::Tensor column_ids =
+      xllm::kernel::musa::lookup_compact_vocab_column_ids(probs);
   if (xllm::kernel::musa::row_argmax_supported(probs)) {
-    return xllm::kernel::musa::row_argmax(probs);
+    return xllm::kernel::musa::row_argmax(probs, column_ids);
+  }
+  if (column_ids.defined()) {
+    return column_ids.index_select(/*dim=*/0, probs.argmax(/*dim=*/-1));
   }
 #endif
   return probs.argmax(/*dim=*/-1);

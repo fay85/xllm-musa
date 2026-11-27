@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -35,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/util/rec_model_utils.h"
+#include "core/util/scope_guard.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
@@ -46,6 +48,7 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+
 namespace {
 
 uint32_t get_sample_source_position(const SampleSlot& sample_slot) {
@@ -160,7 +163,7 @@ std::unordered_set<std::string> fail_kv_push_requests(
     if (!sequence->cancelled() &&
         matched_request_ids.find(sequence->request_id()) !=
             matched_request_ids.end()) {
-      sequence->fail(Status(StatusCode::UNKNOWN, "KV cache push failed"));
+      sequence->fail(Status(StatusCode::UNAVAILABLE, "KV cache push failed"));
     }
   }
   return matched_request_ids;
@@ -196,6 +199,26 @@ void Batch::add(Sequence* sequence, uint32_t allowed_max_token) {
     input_embeddings_vec_.emplace_back(input_embedding);
 
   update_forward_type(sequence);
+
+  std::vector<Block> blocks = sequence->get_inflight_blocks();
+  inflight_blocks_.insert(inflight_blocks_.end(),
+                          std::make_move_iterator(blocks.begin()),
+                          std::make_move_iterator(blocks.end()));
+}
+
+void Batch::add(SequencesGroup* sequence_group) {
+  sequence_groups_.push_back(sequence_group);
+  // BatchFactory adds active beam sequences first, already retaining their
+  // blocks; REC adds groups only and must retain their sequences here.
+  if (!sequences_.empty()) {
+    return;
+  }
+  for (const auto& sequence : sequence_group->sequences()) {
+    std::vector<Block> blocks = sequence->get_inflight_blocks();
+    inflight_blocks_.insert(inflight_blocks_.end(),
+                            std::make_move_iterator(blocks.begin()),
+                            std::make_move_iterator(blocks.end()));
+  }
 }
 
 void Batch::update_forward_type(Sequence* sequence) {
@@ -493,6 +516,69 @@ ForwardInput Batch::prepare_forward_input(const ModelArgs& args,
   return forward_input;
 }
 
+PreparedForwardInput Batch::prepare_forward_input_candidate(
+    const ModelArgs& args,
+    ThreadPool* thread_pool,
+    int32_t cp_size) {
+  dp_balance_shuffle_seqs();
+  refresh_output_targets();
+  BatchInputBuilder builder(sequences_,
+                            allowed_max_tokens_,
+                            input_embeddings_vec_,
+                            mm_data_vec_,
+                            &swap_block_transfer_infos_,
+                            batch_id_,
+                            &args,
+                            batch_forward_type_,
+                            cp_size,
+                            thread_pool,
+                            /*commit_sequence_state=*/false);
+  auto prepared = builder.build_prepared_forward_input();
+  prepared.input().input_params.meta.requires_host_restore =
+      requires_host_restore_;
+  if (has_partial_finished_beam_group()) {
+    prepared.input().sampling_params.acc_logprob = torch::Tensor();
+  }
+  return prepared;
+}
+
+ForwardInput Batch::commit_forward_input(PreparedForwardInput prepared) {
+  auto input = std::move(prepared).commit();
+  stamp_host_restore(input);
+  return input;
+}
+
+std::vector<Batch> Batch::split_by_request() const {
+  // Block-copy operations may depend on sources belonging to another request.
+  // Such a batch must remain atomic rather than replay its copies per split.
+  if (requires_host_restore_ || !swap_block_transfer_infos_.empty()) {
+    return {*this};
+  }
+  std::vector<Batch> parts;
+  parts.reserve(sequences_.size());
+  std::unordered_map<std::string, size_t> request_parts;
+  request_parts.reserve(sequences_.size());
+  for (size_t i = 0; i < sequences_.size(); ++i) {
+    const auto [iter, inserted] =
+        request_parts.try_emplace(sequences_[i]->request_id(), parts.size());
+    if (inserted) {
+      parts.emplace_back();
+      parts.back().batch_id_ = batch_id_;
+    }
+    parts[iter->second].add(sequences_[i], allowed_max_tokens_[i]);
+  }
+  for (SequencesGroup* group : sequence_groups_) {
+    if (group->sequences().empty()) {
+      continue;
+    }
+    const auto iter =
+        request_parts.find(group->sequences().front()->request_id());
+    CHECK(iter != request_parts.end());
+    parts[iter->second].add(group);
+  }
+  return parts;
+}
+
 void Batch::stamp_host_restore(ForwardInput& forward_input) {
   forward_input.input_params.meta.requires_host_restore =
       std::exchange(requires_host_restore_, false);
@@ -600,6 +686,7 @@ void Batch::refresh_onerec_prefill_output_targets() {
 void Batch::process_sample_output(const RawForwardOutput& raw_output,
                                   bool replace_fake_token,
                                   OptionalModelArgsRef model_args) {
+  ScopeGuard output_guard([this] { record_core_output(); });
   const std::vector<Sequence*> sequences = get_sequences();
   const std::unordered_set<std::string> failed_request_ids =
       collect_failed_request_ids(sequences, raw_output);
@@ -760,10 +847,20 @@ void Batch::process_beam_sequence_group(const ForwardOutput& output) {
 void Batch::process_sample_output(const SampleOutput& sample_output,
                                   bool replace_fake_token,
                                   bool force_requested_beam_result_size) {
-  const bool has_next_tokens = sample_output.next_tokens.defined() &&
-                               sample_output.next_tokens.numel() > 0;
+  ScopeGuard output_guard([this] { record_core_output(); });
+  // Bulk D2H once per step. Without this, build_token / per-token .item() on
+  // device tensors each call musaStreamSynchronize (smoke18 sync storm).
+  torch::Tensor next_tokens = sample_output.next_tokens;
+  torch::Tensor logprobs = sample_output.logprobs;
+  torch::Tensor top_tokens = sample_output.top_tokens;
+  torch::Tensor top_logprobs = sample_output.top_logprobs;
+  ensure_sample_token_tensors_on_cpu(
+      next_tokens, logprobs, top_tokens, top_logprobs);
+
+  const bool has_next_tokens =
+      next_tokens.defined() && next_tokens.numel() > 0;
   const bool next_tokens_are_spec_width =
-      has_next_tokens && sample_output.next_tokens.dim() == 2;
+      has_next_tokens && next_tokens.dim() == 2;
   if (sample_output.embeddings.defined() && !next_tokens_are_spec_width) {
     const int64_t num_seqs = sample_output.embeddings.size(0);
     int64_t output_idx = 0;
@@ -775,13 +872,13 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
   }
   if (sample_output.embeddings.defined() && next_tokens_are_spec_width) {
     const int64_t num_embedding_rows = sample_output.embeddings.size(0);
-    const int64_t num_token_rows = sample_output.next_tokens.size(0);
+    const int64_t num_token_rows = next_tokens.size(0);
     int64_t output_idx = 0;
     const auto sequences = get_sequences();
     for (auto* seq : sequences) {
       CHECK_LT(output_idx, num_token_rows);
       CHECK_LT(output_idx, num_embedding_rows);
-      const auto curr_next_tokens = sample_output.next_tokens[output_idx];
+      const auto curr_next_tokens = next_tokens[output_idx];
 
       int64_t last_token_idx = -1;
       const int64_t num_tokens = curr_next_tokens.size(0);
@@ -805,10 +902,10 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
     }
   }
 
-  // if sample_output.next_tokens not defined,
-  // sample_output.next_tokens.size(0) value is 0,
+  // if next_tokens not defined,
+  // next_tokens.size(0) value is 0,
   // this means all sequences are in prefill stage status.
-  const int64_t num_outputs = sample_output.next_tokens.size(0);
+  const int64_t num_outputs = has_next_tokens ? next_tokens.size(0) : 0;
   for (size_t pos = 0;
        pos < sample_output.mm_dict_vec.size() && pos < sequences_.size();
        ++pos) {
@@ -848,17 +945,17 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
     }
 
     if (next_tokens_are_spec_width) {
-      const auto curr_next_tokens = sample_output.next_tokens[output_idx];
-      const auto curr_logprobs = sample_output.logprobs.defined()
-                                     ? sample_output.logprobs[output_idx]
-                                     : sample_output.logprobs;
-      const auto curr_top_tokens = sample_output.top_tokens.defined()
-                                       ? sample_output.top_tokens[output_idx]
-                                       : sample_output.top_tokens;
+      const auto curr_next_tokens = next_tokens[output_idx];
+      const auto curr_logprobs = logprobs.defined()
+                                     ? logprobs[output_idx]
+                                     : logprobs;
+      const auto curr_top_tokens = top_tokens.defined()
+                                       ? top_tokens[output_idx]
+                                       : top_tokens;
       const auto curr_top_logprobs =
-          sample_output.top_logprobs.defined()
-              ? sample_output.top_logprobs[output_idx]
-              : sample_output.top_logprobs;
+          top_logprobs.defined()
+              ? top_logprobs[output_idx]
+              : top_logprobs;
 
       const int64_t num_tokens = curr_next_tokens.size(0);
       bool appended_token = false;
@@ -888,10 +985,10 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
     }
 
     const auto token = build_token(output_idx,
-                                   sample_output.next_tokens,
-                                   sample_output.logprobs,
-                                   sample_output.top_tokens,
-                                   sample_output.top_logprobs);
+                                   next_tokens,
+                                   logprobs,
+                                   top_tokens,
+                                   top_logprobs);
 
     // always append a token, maybe true or fake token
     append_token_for_sequence(seq, token, 0, replace_fake_token);
@@ -972,6 +1069,7 @@ void Batch::process_beam_search(bool force_requested_result_size) {
 
 void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
                                        bool replace_fake_token) {
+  ScopeGuard output_guard([this] { record_core_output(); });
   const std::vector<Sequence*> sequences = get_sequences();
   const std::unordered_set<std::string> failed_request_ids =
       collect_failed_request_ids(sequences, raw_output);
@@ -1081,6 +1179,31 @@ void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
        sequence_group_id < sequence_groups_.size();
        sequence_group_id++) {
     update_for_sequence_group(sequence_group_id);
+  }
+}
+
+void Batch::record_core_output(RequestTiming::TimePoint now) {
+  bool has_output = false;
+  const auto record = [&has_output, now](const Sequence* sequence) {
+    const auto& timing = sequence->request_timing();
+    if (timing && timing->record_core_output(now)) {
+      has_output = true;
+    }
+  };
+  // Beam search can replace sequences; use the group's current members.
+  if (sequence_groups_.empty()) {
+    for (const Sequence* sequence : sequences_) {
+      record(sequence);
+    }
+  } else {
+    for (SequencesGroup* group : sequence_groups_) {
+      for (const auto& sequence : group->sequences()) {
+        record(sequence.get());
+      }
+    }
+  }
+  if (has_output && output_observer_) {
+    output_observer_();
   }
 }
 

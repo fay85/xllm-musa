@@ -101,7 +101,7 @@ Glm5NextDecoderLayerImpl::Glm5NextDecoderLayerImpl(const ModelContext& context,
   if (role_.attention == Glm5NextAttentionRole::KDA) {
     kda_ = register_module("self_attn", Glm5NextKDA(context));
   } else {
-    dsa_ = register_module("self_attn", DeepseekV2Attention(context));
+    dsa_ = register_module("self_attn", DeepseekV32Attention(context));
   }
 
   if (role_.mlp == Glm5NextMlpRole::DENSE) {
@@ -123,15 +123,14 @@ Glm5NextDecoderLayerImpl::Glm5NextDecoderLayerImpl(const ModelContext& context,
         context.stream_registry();
     sparse_moe_ = register_module(
         "mlp",
-        DeepseekV4SparseMoEBlock(
-            args,
-            quant_args,
-            parallel_args,
-            options,
-            /*use_hash=*/false,
-            streams->get(ExecutionStreamRole::COMMUNICATION),
-            streams->get(ExecutionStreamRole::AUXILIARY_COMPUTE),
-            "model.layers." + std::to_string(layer_id) + ".mlp"));
+        SparseMoEBlock(args,
+                       quant_args,
+                       parallel_args,
+                       options,
+                       /*use_hash=*/false,
+                       streams->get(ExecutionStreamRole::COMMUNICATION),
+                       streams->get(ExecutionStreamRole::AUXILIARY_COMPUTE),
+                       "model.layers." + std::to_string(layer_id) + ".mlp"));
   }
 }
 

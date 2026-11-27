@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -24,6 +25,35 @@ import pytest
 import torch
 
 _PYTHON_ROOT = Path(__file__).parents[2] / "xllm" / "python"
+_SHARED_SOURCE_MODULES: dict[Path, types.ModuleType] = {}
+
+
+def load_source_module(path: str | Path, name: str) -> types.ModuleType:
+    """Load a source file once per resolved path and share that one instance.
+
+    Suites that need the real implementation behind the stubs below load it
+    straight from its file rather than importing it. ``distributed/collectives.py``
+    registers the global ``xllm_ops::*`` operators while it executes, so loading
+    it twice in one process silently re-registers them and hands dispatch to the
+    latest module object: monkeypatches made through the first instance stop
+    applying and the suites become order dependent. Keying the cache on the
+    resolved path, and reusing the module already registered under ``name``,
+    keeps every caller on the same instance.
+    """
+    resolved = Path(path).resolve()
+    module = _SHARED_SOURCE_MODULES.get(resolved)
+    if module is None:
+        registered = sys.modules.get(name)
+        if registered is not None and Path(getattr(registered, "__file__", "") or "").resolve() == resolved:
+            module = registered
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, resolved)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    _SHARED_SOURCE_MODULES[resolved] = module
+    return module
 
 
 def _rms_norm(
@@ -88,8 +118,13 @@ def _scatter_nd_update(
     value.index_copy_(0, flat_indices, updates.to(value.dtype))
 
 
+def _unmocked_platform_operation(*args: object, **kwargs: object) -> None:
+    raise RuntimeError("Platform operation requires an explicit test mock")
+
+
 def _install_python_package_stub() -> None:
     kernels = types.ModuleType("xllm.python.kernels")
+    kernels.update_decode_graph_metadata = _unmocked_platform_operation
     kernels.rms_norm = _rms_norm
     kernels.rms_norm_sigmoid_gated = _rms_norm_sigmoid_gated
     kernels.l2_norm = _l2_norm
@@ -108,6 +143,7 @@ def _install_python_package_stub() -> None:
     package.distributed = distributed
 
     distributed.tp_rank = lambda device: 0
+    distributed.tp_group = _unmocked_platform_operation
     distributed.moe_ep_all_reduce = lambda x: None
     distributed.moe_tp_all_reduce = lambda x: None
     # V4.1 runs tp_size == 1 in the pure-Python tests, so the TP ops are
@@ -131,6 +167,7 @@ def _install_python_package_stub() -> None:
     distributed.init_engram_dp_group = _init_engram_dp_group
     distributed.gather_dp_execution_tokens = lambda *args, **kwargs: None
     distributed.all_reduce_ = lambda *args, **kwargs: None
+    distributed.broadcast_ = _unmocked_platform_operation
 
     sys.modules["xllm.python"] = package
     sys.modules["xllm.python.kernels"] = kernels

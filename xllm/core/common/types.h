@@ -24,8 +24,8 @@ limitations under the License.
 #include <vector>
 
 #include "common.pb.h"
+#include "core/util/slice.h"
 #include "nlohmann/json.hpp"
-#include "util/slice.h"
 
 namespace xllm {
 
@@ -108,24 +108,57 @@ enum class StatusCode : uint8_t {
   UNAVAILABLE = 6,
 };
 
+// A stable cause is needed when one broad StatusCode covers failures with
+// different client actions (for example, a too-long prompt and temporary
+// capacity exhaustion). UNSPECIFIED preserves existing Status producers.
+enum class FailureReason : uint8_t {
+  UNSPECIFIED = 0,
+  INVALID_PARAMETER = 1,
+  MODEL_NOT_FOUND = 2,
+  PROMPT_TOO_LONG = 3,
+  TEMPORARY_OVERLOAD = 4,
+  CONCURRENCY_LIMIT_REACHED = 5,
+  UNAUTHENTICATED = 6,
+  PERMISSION_DENIED = 7,
+};
+
 class Status final {
  public:
   Status() = default;
 
   Status(StatusCode code) : code_(code) {}
 
-  Status(StatusCode code, std::string msg)
-      : code_(code), msg_(std::move(msg)) {}
+  static Status invalid_parameter(std::string message, std::string param) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  std::move(message),
+                  FailureReason::INVALID_PARAMETER,
+                  std::move(param));
+  }
+
+  Status(StatusCode code,
+         std::string msg,
+         FailureReason reason = FailureReason::UNSPECIFIED,
+         std::optional<std::string> param = std::nullopt)
+      : code_(code),
+        msg_(std::move(msg)),
+        reason_(reason),
+        param_(std::move(param)) {}
 
   StatusCode code() const { return code_; }
 
   const std::string& message() const { return msg_; }
+
+  FailureReason reason() const { return reason_; }
+
+  const std::optional<std::string>& param() const { return param_; }
 
   bool ok() const { return code_ == StatusCode::OK; }
 
  private:
   StatusCode code_ = StatusCode::OK;
   std::string msg_;
+  FailureReason reason_ = FailureReason::UNSPECIFIED;
+  std::optional<std::string> param_;
 };
 
 class InstanceRole {
@@ -222,10 +255,11 @@ struct WeightSegment {
 
 // Values of InstanceInfo.cp_index_write_mode (InstanceMetaInfo.
 // cp_index_write_mode on the wire): which pages of each INDEX resource a
-// CP/KV-split instance actually writes. Mirrors XLLM_CP_INDEX_WRITE_MODE
-// (xllm/python/model_executor/cp_utils.py) -- the mode decides INDEX page
-// validity semantics, so it is declared at registration and consulted by
-// plan_kv_split_widths before a PD link is admitted.
+// CP/KV-split instance actually writes. The local process fixes this to
+// replicated (xllm/python/model_executor/cp_utils.py); a peer may still
+// declare sharded. The mode decides INDEX page validity semantics, so it is
+// declared at registration and consulted by plan_kv_split_widths before a PD
+// link is admitted.
 inline constexpr int32_t kCpIndexWriteModeUnspecified = 0;
 inline constexpr int32_t kCpIndexWriteModeReplicated = 1;
 inline constexpr int32_t kCpIndexWriteModeSharded = 2;
@@ -237,6 +271,8 @@ struct InstanceInfo {
   uint64_t register_ts_ms = 0;
   // DEFAULT/PREFILL/DECODE/MIX
   std::string type = "";
+  // Empty opts out of cross super-node isolation.
+  std::string super_node_id = "";
   // remote kv cache info
   std::vector<uint64_t> cluster_ids;
   std::vector<std::string> addrs;
@@ -293,6 +329,9 @@ struct InstanceInfo {
     json_val["addrs"] = addrs;
     json_val["dp_size"] = dp_size;
     json_val["kv_split_size"] = kv_split_size;
+    if (!super_node_id.empty()) {
+      json_val["super_node_id"] = super_node_id;
+    }
     json_val["cp_index_write_mode"] = cp_index_write_mode;
     json_val["ports"] = ports;
     json_val["ttft_profiling_data"] = ttft_profiling_data;
@@ -444,6 +483,19 @@ class MasterStatus {
         LOG(FATAL) << "Unsupported master status: " << value_;
         return xllm::proto::MasterStatus::WAKEUP;  // unreachable, suppress
                                                    // warning
+    }
+  }
+
+  const char* to_string() const {
+    switch (value_) {
+      case WAKEUP:
+        return "WAKEUP";
+      case LIGHT_SLEEP:
+        return "LIGHT_SLEEP";
+      case DEEP_SLEEP:
+        return "DEEP_SLEEP";
+      default:
+        return "INVALID";
     }
   }
 

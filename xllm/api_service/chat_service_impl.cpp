@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "chat_service_impl.h"
+#include "api_service/chat_service_impl.h"
 
 #include <absl/strings/escaping.h>
 #include <absl/time/clock.h>
@@ -30,6 +30,7 @@ limitations under the License.
 #include <string_view>
 #include <unordered_set>
 
+#include "api_service/mm_service_utils.h"
 #include "api_service/request_admission.h"
 #include "api_service/stream_output_parser.h"
 #include "api_service/utils.h"
@@ -41,9 +42,9 @@ limitations under the License.
 #include "core/framework/request/rec_type.h"
 #include "core/framework/request/request_params.h"
 #include "core/runtime/xservice_client.h"
+#include "core/util/binary_payload.h"
 #include "core/util/utils.h"
 #include "core/util/uuid.h"
-#include "mm_service_utils.h"
 
 #ifdef unlikely
 #undef unlikely
@@ -225,12 +226,16 @@ bool send_delta_to_client_brpc(
     const RequestOutput& output,
     std::shared_ptr<StreamOutputParser> stream_parser = nullptr) {
   auto& response = call->response();
+  output.token_submission_tracked = true;
 
   if (stream_parser && output.outputs.size() > 0) {
     stream_parser->check_resize_for_index(output.outputs.size() - 1);
   }
   // send delta to client
   for (const auto& seq_output : output.outputs) {
+    auto submission = call->token_submission();
+    // Writes stage SSE here; checks still catch serialization/closed-stream
+    // failures. Transport submission is acknowledged only by commit().
     const auto& index = seq_output.index;
     std::string cur_text = seq_output.text;
 
@@ -262,12 +267,14 @@ bool send_delta_to_client_brpc(
           cur_text = "";
         }
         if (result.reasoning_text.has_value()) {
-          send_reasoning_text_chunk(call,
-                                    index,
-                                    result.reasoning_text.value(),
-                                    request_id,
-                                    created_time,
-                                    model);
+          if (!send_reasoning_text_chunk(call,
+                                         index,
+                                         result.reasoning_text.value(),
+                                         request_id,
+                                         created_time,
+                                         model)) {
+            return false;
+          }
         }
       }
     }
@@ -300,6 +307,11 @@ bool send_delta_to_client_brpc(
         }
       }
     }
+
+    if (!submission.commit()) {
+      return false;
+    }
+    seq_output.token_submission_confirmed = true;
 
     // Handle finish reason
     if (seq_output.finish_reason.has_value()) {
@@ -406,7 +418,8 @@ bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
     }
 
     // handle tool call output
-    if (!tools.empty() && !tool_call_parser_format.empty() &&
+    if (api_service::should_run_tool_call_parser(tools,
+                                                 tool_call_parser_format) &&
         !cur_text.empty()) {
       auto* arena = response.GetArena();
       auto result =
@@ -510,14 +523,15 @@ void ChatServiceImpl::process_rec_chat_request(std::shared_ptr<ChatCall> call) {
   }
 
   if (rec_master_->get_rate_limiter()->is_limited()) {
-    call->finish_with_error(
-        StatusCode::RESOURCE_EXHAUSTED,
-        "The number of concurrent requests has reached the limit.");
+    call->finish_with_error(api_service_internal::rate_limiter_rejection_status(
+        *rec_master_->get_rate_limiter()));
     return;
   }
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  request_params.timing = call->request_timing();
+  request_params.timing->record_arrival();
 
   // Build messages from rpc request (inline code, not extracted to helper)
   std::vector<Message> messages;
@@ -585,7 +599,7 @@ void ChatServiceImpl::process_rec_chat_request(std::shared_ptr<ChatCall> call) {
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 
@@ -606,6 +620,7 @@ void ChatServiceImpl::process_rec_chat_request(std::shared_ptr<ChatCall> call) {
 // chat_async for brpc with xllm_serice
 void ChatServiceImpl::process_async_rpc_impl(
     const proto::ChatRequest* request) {
+  const RequestTiming::TimePoint arrival_time = RequestTiming::Clock::now();
   const auto& service_request_id = request->service_request_id();
   const auto& target_xservice_addr = request->source_xservice_addr();
   auto callback = [master = master_](const RequestOutput& req_output) -> bool {
@@ -616,17 +631,18 @@ void ChatServiceImpl::process_async_rpc_impl(
   CHECK(master_ != nullptr);
   const auto& rpc_request = *request;
   const auto& model = rpc_request.model();
-  const Status admission_status = api_service_internal::admit_rpc_request(
+  Status admission_status = api_service_internal::admit_rpc_request(
       model, models_, master_->get_rate_limiter());
   if (unlikely(!admission_status.ok())) {
-    CALLBACK_WITH_ERROR(admission_status.code(),
-                        admission_status.message(),
-                        service_request_id,
-                        target_xservice_addr);
+    callback({std::move(admission_status),
+              service_request_id,
+              target_xservice_addr});
     return;
   }
 
   RequestParams request_params(rpc_request, "", "");
+  request_params.timing = std::make_shared<RequestTiming>();
+  request_params.timing->record_arrival(arrival_time);
   std::vector<Message> messages;
   messages.reserve(rpc_request.messages_size());
   for (const auto& message : rpc_request.messages()) {
@@ -669,7 +685,8 @@ void ChatServiceImpl::process_async_rpc_impl(
   // Preserve parser-relevant special tokens in decoded output
   // so tool call detectors can match their control markers.
   // Aligns with vLLM parser adjust_request behavior.
-  if (!tool_call_parser_format_.empty() && !request_params.tools.empty()) {
+  if (api_service::should_run_tool_call_parser(request_params.tools,
+                                               tool_call_parser_format_)) {
     request_params.skip_special_tokens = false;
   }
 
@@ -682,13 +699,16 @@ void ChatServiceImpl::process_async_rpc_impl(
 
 // chat_async for brpc
 void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
+  // Include API message preparation, not only Master/worker preprocessing.
+  call->request_timing()->record_arrival();
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
 
   // Route to RecMaster if configured
   if (rec_master_) {
     if (unlikely(!models_.contains(model))) {
-      call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+      call->finish_with_error(
+          api_service_internal::model_not_supported_status());
       return;
     }
     process_rec_chat_request(call);
@@ -697,26 +717,21 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
 
   LLMMaster* master = get_model_master(model);
   if (unlikely(master == nullptr)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+    call->finish_with_error(api_service_internal::model_not_supported_status());
     return;
   }
   // LLMMaster path (existing logic)
-  // Check if the request is being rate-limited or model is sleeping.
-  // is_limited() returns true if sleeping or rate-limited.
+  // The limiter distinguishes a sleeping model from an exhausted concurrency
+  // allowance; clients must not treat both failures as the same retry cause.
   if (unlikely(master->get_rate_limiter()->is_limited())) {
-    if (master->get_rate_limiter()->is_sleeping()) {
-      call->finish_with_error(StatusCode::UNAVAILABLE,
-                              "Model is currently in sleep state.");
-    } else {
-      call->finish_with_error(
-          StatusCode::RESOURCE_EXHAUSTED,
-          "The number of concurrent requests has reached the limit.");
-    }
+    call->finish_with_error(api_service_internal::rate_limiter_rejection_status(
+        *master->get_rate_limiter()));
     return;
   }
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  request_params.timing = call->request_timing();
   std::vector<Message> messages;
   messages.reserve(rpc_request.messages_size());
   for (const auto& message : rpc_request.messages()) {
@@ -761,7 +776,8 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     request_params.decode_address = rpc_request.routing().decode_name();
   }
 
-  if (!tool_call_parser_format_.empty() && !request_params.tools.empty()) {
+  if (api_service::should_run_tool_call_parser(request_params.tools,
+                                               tool_call_parser_format_)) {
     request_params.skip_special_tokens = false;
   }
 
@@ -806,7 +822,7 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 
@@ -880,11 +896,13 @@ MMChatServiceImpl::MMChatServiceImpl(VLMMaster* master,
 }
 
 void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
+  // Include build_messages() and its multimodal input preparation.
+  call->request_timing()->record_arrival();
   const auto& rpc_request = call->request();
   const auto& req_messages = rpc_request.messages();
   const auto& model = rpc_request.model();
   if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+    call->finish_with_error(api_service_internal::model_not_supported_status());
     return;
   }
 
@@ -896,14 +914,14 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
 
   // Check if the request is being rate-limited.
   if (master_->get_rate_limiter()->is_limited()) {
-    call->finish_with_error(
-        StatusCode::RESOURCE_EXHAUSTED,
-        "The number of concurrent requests has reached the limit.");
+    call->finish_with_error(api_service_internal::rate_limiter_rejection_status(
+        *master_->get_rate_limiter()));
     return;
   }
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  request_params.timing = call->request_timing();
 
   bool include_usage = false;
   if (rpc_request.has_stream_options()) {
@@ -928,7 +946,7 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
   auto saved_request_id = request_params.request_id;
   auto saved_tools = request_params.tools;
 
-  auto payload = call->take_request_payload();
+  BinaryPayload payload(call->take_request_iobuf());
 
   // schedule the request
   master_->handle_request(
@@ -953,7 +971,7 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 
@@ -1016,7 +1034,7 @@ void MMChatServiceImpl::process_async_rpc_impl(
   }
   master_->handle_request(std::move(messages),
                           std::move(request_params),
-                          /*payload=*/"",
+                          /*payload=*/BinaryPayload{},
                           callback);
 }
 

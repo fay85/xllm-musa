@@ -6,6 +6,9 @@ cc_library(
     runtime
   HDRS
     options.h
+    native_provider_contract.h
+    native_provider_runtime.h
+    deepseek_v41_execution_contract.h
     decode_graph_bucket.h
     forward_params.h
     dit_forward_params.h
@@ -25,9 +28,11 @@ cc_library(
     $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.h>
     $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.h>
     $<$<BOOL:${USE_MUSA}>:musa/graph_memory_policy.h>
+    $<$<BOOL:${USE_MUSA}>:musa/prefill_graph_policy.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_model_args.h>
     $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_block_copy.h>
     py_executor_impl.h
+    py_runtime_module.h
     py_multimodal_executor.h
     py_attention_metadata.h
     py_input_batch.h
@@ -49,9 +54,9 @@ cc_library(
     mtp_worker_impl.h
     suffix_worker_impl.h
     eagle3_worker_impl.h
-    dflash_worker_impl.h
+    dflash/dflash_worker_impl.h
     draft_model_config.h
-    dflash2_worker_impl.h
+    dflash/dflash2_worker_impl.h
     dspark_worker_impl.h
     forward_shared_memory_manager.h
     worker_rendezvous.h
@@ -72,6 +77,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:musa/musa_model_args.cpp>
     $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_block_copy.cpp>
     py_executor_impl.cpp
+    py_runtime_module.cpp
     py_multimodal_executor.cpp
     py_attention_metadata.cpp
     py_input_batch.cpp
@@ -89,6 +95,8 @@ cc_library(
     mm_embed_vlm_worker_impl.cpp
     worker_client.cpp
     xservice_client.cpp
+    native_provider_contract.cpp
+    native_provider_runtime.cpp
     params_utils.cpp
     draft_model_spec_worker_impl.cpp
     speculative_worker_impl.cpp
@@ -96,8 +104,10 @@ cc_library(
     mtp_worker_impl.cpp
     suffix_worker_impl.cpp
     eagle3_worker_impl.cpp
-    dflash_worker_impl.cpp
-    dflash2_worker_impl.cpp
+    dflash/dflash_worker_impl.cpp
+    dflash/dflash2_worker_impl.cpp
+    $<$<BOOL:${USE_MLU}>:dflash/mlu_fused_sampling.cpp>
+    $<$<NOT:$<BOOL:${USE_MLU}>>:dflash/default_fused_sampling.cpp>
     dspark_worker_impl.cpp
     forward_shared_memory_manager.cpp
   DEPS
@@ -137,6 +147,7 @@ cc_library(
     absl::synchronization
     absl::flat_hash_map
     proto::xllm_proto
+    OpenSSL::Crypto
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_MLU}>::triton_jit>
     $<$<BOOL:${USE_MUSA}>:torch_musa>

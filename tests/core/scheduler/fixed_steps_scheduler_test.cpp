@@ -19,6 +19,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
+#include <string>
 
 #include "common/metrics.h"
 #include "continuous_scheduler.h"
@@ -28,6 +31,17 @@ limitations under the License.
 #include "framework/request/rec_type.h"
 
 namespace xllm {
+
+class FixedStepsSchedulerTestPeer final {
+ public:
+  static void prefetch(FixedStepsScheduler& scheduler) {
+    scheduler.prefetch_request(std::chrono::steady_clock::now());
+  }
+
+  static void report_queues(FixedStepsScheduler& scheduler) {
+    scheduler.report_request_queue_metrics();
+  }
+};
 
 namespace {
 
@@ -195,6 +209,70 @@ TEST(FixedStepsSchedulerTest, AddRequestSuccess) {
   EXPECT_TRUE(scheduler.add_request(req));
 }
 
+TEST(FixedStepsSchedulerTest,
+     InternalRoundsAndRetainedBatchObserveAllRequests) {
+  class GeneratingEngine final : public FakeEngine {
+   public:
+    GeneratingEngine() : FakeEngine(32, 32) {}
+    std::vector<std::weak_ptr<Request>> requests;
+    std::optional<Batch> retained_batch;
+    ForwardOutput step(std::vector<Batch>& batches) override {
+      EXPECT_EQ(batches.front().size(), 2u);
+      for (int32_t round = 0; round < 2; ++round) {
+        for (Sequence* sequence : batches.front().get_sequences()) {
+          sequence->kv_state().set_kv_cache_tokens_num(sequence->num_tokens());
+          sequence->append_token(Token(65 + round));
+        }
+        batches.front().record_core_output();
+        for (const auto& weak : requests) {
+          const auto sample = weak.lock()->state().timing->snapshot();
+          EXPECT_TRUE(sample.server_ttft.valid);
+          EXPECT_FALSE(sample.terminal);
+        }
+      }
+      retained_batch.emplace(batches.front());
+      return {};
+    }
+  };
+  ScopedConfigValue<bool> prefix_cache(
+      KVCacheConfig::get_instance().enable_prefix_cache(), false);
+  for (bool stream : {false, true}) {
+    GeneratingEngine engine;
+    engine.requests.reserve(2);
+    {
+      FixedStepsScheduler scheduler(&engine, CreateOptions());
+      for (auto& request : GenRequests({16, 16}, {4, 4}, RecType::kLlmRec)) {
+        request->state().stream = stream;
+        request->state().timing->record_arrival();
+        request->state().output_func = [](const RequestOutput&) {
+          return true;
+        };
+        engine.requests.emplace_back(request);
+        ASSERT_TRUE(scheduler.add_request(request));
+      }
+      scheduler.step(absl::Milliseconds(100));
+    }
+    ASSERT_TRUE(engine.retained_batch.has_value());
+    for (const auto& weak : engine.requests) {
+      auto request = weak.lock();
+      ASSERT_NE(request, nullptr);
+      const auto first = request->state().timing->snapshot().server_ttft;
+      Sequence* sequence = request->sequences().front().get();
+      sequence->append_token(Token(67));
+      sequence->append_token(Token(68));
+      engine.retained_batch->record_core_output();
+      request->update_timing_after_execution(/*generation_terminal=*/true);
+      EXPECT_EQ(request->state().timing->snapshot().server_ttft.milliseconds,
+                first.milliseconds);
+      EXPECT_TRUE(request->state().timing->snapshot().decode_time.valid);
+    }
+    engine.retained_batch.reset();
+    for (const auto& weak : engine.requests) {
+      EXPECT_TRUE(weak.expired());
+    }
+  }
+}
+
 TEST(FixedStepsSchedulerTest, PrepareBatchEmptyWhenNoRequests) {
   ScopedConfigValue<bool> prefix_cache(
       KVCacheConfig::get_instance().enable_prefix_cache(), false);
@@ -206,6 +284,55 @@ TEST(FixedStepsSchedulerTest, PrepareBatchEmptyWhenNoRequests) {
   EXPECT_FALSE(batches.empty());
   EXPECT_TRUE(batches[0].empty());
 }
+
+class PrefetchedQueueMetricsTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(PrefetchedQueueMetricsTest, WaitingEndsOnSelectionOrCancellation) {
+  ScopedConfigValue<bool> prefix_cache(
+      KVCacheConfig::get_instance().enable_prefix_cache(), false);
+  FakeEngine engine(32, 32);
+  auto options = CreateOptions();
+  options.server_idx(431);
+  auto* ingress =
+      MULTI_GAUGE_scheduler_queue_requests.get_stats({"ingress", "431"});
+  auto* prefetched = MULTI_GAUGE_scheduler_queue_requests.get_stats(
+      {"fixed_prefetched", "431"});
+  auto* waiting = MULTI_GAUGE_scheduler_waiting_requests.get_stats({"431"});
+  ASSERT_NE(ingress, nullptr);
+  ASSERT_NE(prefetched, nullptr);
+  ASSERT_NE(waiting, nullptr);
+  {
+    FixedStepsScheduler scheduler(&engine, options);
+    auto requests = GenRequests({64}, {10}, RecType::kOneRec);
+    requests.front()->state().output_func = [](const RequestOutput&) {
+      return true;
+    };
+    ASSERT_TRUE(scheduler.add_request(requests.front()));
+    FixedStepsSchedulerTestPeer::report_queues(scheduler);
+    EXPECT_DOUBLE_EQ(ingress->get_value(), 1.0);
+    FixedStepsSchedulerTestPeer::prefetch(scheduler);
+    EXPECT_DOUBLE_EQ(ingress->get_value(), 0.0);
+    EXPECT_DOUBLE_EQ(prefetched->get_value(), 1.0);
+    EXPECT_DOUBLE_EQ(waiting->get_value(), 1.0);
+    if (GetParam()) {
+      requests.front()->set_cancel();
+    }
+    EXPECT_EQ(scheduler.prepare_batch_test().front().empty(), GetParam());
+    EXPECT_DOUBLE_EQ(prefetched->get_value(), 0.0);
+    EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
+    requests.front()->set_cancel();
+    scheduler.prepare_batch_test();
+    auto remaining = GenRequests({32}, {10}, RecType::kOneRec);
+    ASSERT_TRUE(scheduler.add_request(remaining.front()));
+    FixedStepsSchedulerTestPeer::prefetch(scheduler);
+  }
+  EXPECT_DOUBLE_EQ(prefetched->get_value(), 0.0);
+  EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(TerminalStates,
+                         PrefetchedQueueMetricsTest,
+                         ::testing::Bool());
 
 TEST(FixedStepsSchedulerTest, ReportsBlockCountsInsteadOfRankCount) {
   ScopedConfigValue<bool> prefix_cache(
@@ -238,6 +365,12 @@ TEST(FixedStepsSchedulerTest, ReportsBlockCountsInsteadOfRankCount) {
                    static_cast<double>(used_blocks[0]));
   EXPECT_DOUBLE_EQ(GAUGE_num_blocks_in_prefix_cache.get_value(),
                    static_cast<double>(prefix_blocks[0]));
+  EXPECT_DOUBLE_EQ(GAUGE_kv_cache_utilization_perc.get_value(),
+                   engine->block_manager_pool()->kv_cache_utilization());
+  EXPECT_DOUBLE_EQ(
+      GAUGE_kv_cache_max_utilization_perc.get_value(),
+      engine->block_manager_pool()->kv_cache_utilization_per_dp().front() *
+          100.0);
 }
 
 TEST(FixedStepsSchedulerTest, ReportsBlockCountsAcrossMultipleRanks) {
@@ -287,6 +420,21 @@ TEST(FixedStepsSchedulerTest, ReportsBlockCountsAcrossMultipleRanks) {
   EXPECT_LT(used_blocks[lightly_loaded_rank], used_blocks[heavily_loaded_rank]);
   EXPECT_EQ(prefix_blocks[lightly_loaded_rank], 0u);
   EXPECT_EQ(prefix_blocks[heavily_loaded_rank], 2u);
+  const std::vector<double> dp_utilization =
+      block_manager_pool->kv_cache_utilization_per_dp();
+  ASSERT_EQ(dp_utilization.size(), 2u);
+  EXPECT_GT(dp_utilization[heavily_loaded_rank],
+            block_manager_pool->kv_cache_utilization());
+  EXPECT_DOUBLE_EQ(GAUGE_kv_cache_utilization_perc.get_value(),
+                   block_manager_pool->kv_cache_utilization());
+  EXPECT_DOUBLE_EQ(GAUGE_kv_cache_max_utilization_perc.get_value(),
+                   dp_utilization[heavily_loaded_rank] * 100.0);
+  for (size_t dp_rank = 0; dp_rank < 2; ++dp_rank) {
+    auto* dp_gauge = MULTI_GAUGE_kv_cache_dp_utilization_perc.get_stats(
+        {std::to_string(dp_rank)});
+    ASSERT_NE(dp_gauge, nullptr);
+    EXPECT_DOUBLE_EQ(dp_gauge->get_value(), dp_utilization[dp_rank] * 100.0);
+  }
   EXPECT_DOUBLE_EQ(GAUGE_num_free_blocks.get_value(),
                    static_cast<double>(free_blocks[lightly_loaded_rank]));
   EXPECT_DOUBLE_EQ(GAUGE_num_used_blocks.get_value(),
@@ -295,6 +443,101 @@ TEST(FixedStepsSchedulerTest, ReportsBlockCountsAcrossMultipleRanks) {
                    static_cast<double>(prefix_blocks[lightly_loaded_rank]));
 
   block_manager_pool->reset_prefix_cache();
+}
+
+TEST(FixedStepsSchedulerTest, ReportsFullHotRankAsOneHundredPercent) {
+  ScopedConfigValue<bool> prefix_cache(
+      KVCacheConfig::get_instance().enable_prefix_cache(), false);
+  auto engine = std::make_unique<FakeEngine>(/*num_blocks=*/5,
+                                             /*block_size=*/1,
+                                             /*linear_state=*/false,
+                                             /*dp_size=*/2);
+  BlockManagerPool* pool = engine->block_manager_pool();
+  int32_t hot_rank = -1;
+  auto held_blocks = pool->allocate(/*num_tokens=*/4, hot_rank);
+  ASSERT_EQ(held_blocks.size(), 4u);
+  ASSERT_GE(hot_rank, 0);
+  ASSERT_LT(hot_rank, 2);
+  EXPECT_DOUBLE_EQ(pool->kv_cache_utilization(), 0.0);
+  EXPECT_DOUBLE_EQ(pool->kv_cache_utilization_per_dp()[hot_rank], 1.0);
+
+  auto options = CreateOptions(/*max_tokens_per_batch=*/10000,
+                               /*max_seqs_per_batch=*/256,
+                               /*dp_size=*/2);
+  FixedStepsScheduler scheduler(engine.get(), options);
+  ContinuousScheduler* base = &scheduler;
+  base->prepare_batch_test();
+
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(kv_cache_utilization_perc), 0.0);
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(kv_cache_max_utilization_perc), 100.0);
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(num_free_blocks), 4.0);
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(num_used_blocks), 0.0);
+  auto* hot_gauge = MULTI_GAUGE_kv_cache_dp_utilization_perc.get_stats(
+      {std::to_string(hot_rank)});
+  ASSERT_NE(hot_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(hot_gauge->get_value(), 100.0);
+  auto* idle_gauge = MULTI_GAUGE_kv_cache_dp_utilization_perc.get_stats(
+      {std::to_string(1 - hot_rank)});
+  ASSERT_NE(idle_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(idle_gauge->get_value(), 0.0);
+  auto* hot_kv_gauge = MULTI_GAUGE_block_type_dp_utilization_perc.get_stats(
+      {"kv", std::to_string(hot_rank)});
+  ASSERT_NE(hot_kv_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(hot_kv_gauge->get_value(), 100.0);
+  auto* idle_kv_gauge = MULTI_GAUGE_block_type_dp_utilization_perc.get_stats(
+      {"kv", std::to_string(1 - hot_rank)});
+  ASSERT_NE(idle_kv_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(idle_kv_gauge->get_value(), 0.0);
+}
+
+TEST(FixedStepsSchedulerTest, ReportsIndependentKvAndLinearUtilization) {
+  auto engine = std::make_unique<FakeEngine>(/*num_blocks=*/5,
+                                             /*block_size=*/1,
+                                             /*linear_state=*/true,
+                                             /*dp_size=*/2);
+  BlockManagerPool* pool = engine->block_manager_pool();
+  auto requests = GenRequests({2}, {2}, RecType::kNone);
+  Sequence* active = requests.front()->sequences().front().get();
+  active->set_dp_rank(0);
+  ASSERT_TRUE(pool->try_allocate(active));
+
+  report_kv_cache_metrics(*pool);
+  auto* kv_gauge =
+      MULTI_GAUGE_block_type_dp_utilization_perc.get_stats({"kv", "0"});
+  auto* linear_gauge =
+      MULTI_GAUGE_block_type_dp_utilization_perc.get_stats({"linear", "0"});
+  ASSERT_NE(kv_gauge, nullptr);
+  ASSERT_NE(linear_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(kv_gauge->get_value(), 50.0);
+  EXPECT_DOUBLE_EQ(linear_gauge->get_value(), 100.0 / 7.0);
+
+  pool->deallocate(active);
+}
+
+TEST(FixedStepsSchedulerTest, ReportsUpdatedUtilizationAcrossSteps) {
+  auto engine = std::make_unique<FakeEngine>(/*num_blocks=*/5,
+                                             /*block_size=*/1);
+  BlockManagerPool* pool = engine->block_manager_pool();
+  report_kv_cache_metrics(*pool);
+
+  auto requests = GenRequests({2}, {2}, RecType::kNone);
+  Sequence* active = requests.front()->sequences().front().get();
+  active->set_dp_rank(0);
+  ASSERT_TRUE(pool->try_allocate(active));
+  report_kv_cache_metrics(*pool);
+
+  auto* dp_gauge = MULTI_GAUGE_kv_cache_dp_utilization_perc.get_stats({"0"});
+  auto* kv_gauge =
+      MULTI_GAUGE_block_type_dp_utilization_perc.get_stats({"kv", "0"});
+  ASSERT_NE(dp_gauge, nullptr);
+  ASSERT_NE(kv_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(dp_gauge->get_value(), 50.0);
+  EXPECT_DOUBLE_EQ(kv_gauge->get_value(), 50.0);
+
+  pool->deallocate(active);
+  report_kv_cache_metrics(*pool);
+  EXPECT_DOUBLE_EQ(dp_gauge->get_value(), 0.0);
+  EXPECT_DOUBLE_EQ(kv_gauge->get_value(), 0.0);
 }
 
 TEST(FixedStepsSchedulerTest, PrepareBatchOneRecSchedulesRequest) {

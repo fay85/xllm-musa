@@ -20,11 +20,15 @@ limitations under the License.
 #include <algorithm>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 #include "common/metrics.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
+#include "core/platform/platform.h"
+#include "core/util/env_var.h"
 #include "framework/model/mtp_utils.h"
 #include "llm_engine.h"
 #include "util/utils.h"
@@ -163,8 +167,14 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
   // taking the C4/C128-only grouped accounting below. DeepSeek-V4.1 groups its
   // KV cache as TOKEN (C1/C2), which that accounting does not recognize.
   if (util::is_deepseek_v41_model_type(model_args_.model_type())) {
-    LOG(FATAL) << "DeepSeek-V4.1 grouped KV (C1/C2) is not supported in the "
-                  "speculative path";
+    const bool native_musa =
+        Platform::is_musa() &&
+        util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
+    CHECK(SpeculativeConfig::is_v41_dspark_spec(
+        ModelConfig::get_instance().model_impl(),
+        options_.speculative_algorithm(),
+        native_musa))
+        << "Unsupported V4.1 speculative model implementation/algorithm";
   }
 
   if (!use_draft_engine_) {
@@ -186,6 +196,16 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
     draft_kv_cache_cap.n_blocks() = target_kv_cache_cap.n_blocks();
     return engine_->allocate_kv_cache(target_kv_cache_cap) &&
            draft_engine_->allocate_kv_cache(draft_kv_cache_cap);
+  }
+
+  if (share_device_ && target_kv_cache_cap.kpool_tail_slot_size() > 0 &&
+      draft_kv_cache_cap.kpool_tail_slot_size() > 0) {
+    const SharedKPoolPlan plan =
+        plan_shared_kpool(std::move(target_kv_cache_cap),
+                          std::move(draft_kv_cache_cap),
+                          draft_engine_->model_args());
+    return engine_->allocate_kv_cache(plan.target) &&
+           draft_engine_->allocate_kv_cache(plan.draft);
   }
 
   const int64_t kv_cache_size =
@@ -250,12 +270,6 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
 
   const int64_t block_size = target_kv_cache_cap.block_size();
   CHECK_GT(block_size, 0) << "kv cache block size must be greater than 0";
-
-  if (target_kv_cache_cap.kpool_tail_slot_size() > 0 &&
-      draft_kv_cache_cap.kpool_tail_slot_size() > 0) {
-    return estimate_shared_kpool_blocks(
-        target_kv_cache_cap, draft_kv_cache_cap, draft_engine_->model_args());
-  }
 
   const int64_t cache_size_in_bytes =
       std::min(target_kv_cache_cap.cache_size_in_bytes(),

@@ -21,6 +21,7 @@ limitations under the License.
 #include <unordered_map>
 
 #include "anthropic_service_impl.h"
+#include "api_service/http_auth.h"
 #include "audio_generation_service_impl.h"
 #include "chat_service_impl.h"
 #include "completion_service_impl.h"
@@ -262,6 +263,18 @@ class APIService : public proto::XllmAPIService {
                   proto::HttpResponse* response,
                   ::google::protobuf::Closure* done) override;
 
+  void ExecuteProviderLifecycle(
+      ::google::protobuf::RpcController* controller,
+      const proto::ProviderLifecycleCommand* request,
+      proto::ProviderLifecycleResponse* response,
+      ::google::protobuf::Closure* done) override;
+
+  void QueryProviderLifecycle(
+      ::google::protobuf::RpcController* controller,
+      const proto::ProviderLifecycleCommand* request,
+      proto::ProviderLifecycleResponse* response,
+      ::google::protobuf::Closure* done) override;
+
  private:
   using ChatHttpHandler = std::function<void(ClosureGuard&,
                                              brpc::Controller*,
@@ -287,6 +300,7 @@ class APIService : public proto::XllmAPIService {
   bool do_wakeup(const proto::MasterInfos& request, std::string* error_message);
 
   Master* master_;
+  api_service::HttpBearerAuthenticator http_auth_;
   ChatHttpHandler chat_completions_handler_;
   mutable std::shared_mutex masters_mutex_;
   std::unordered_map<std::string, Master*> masters_;

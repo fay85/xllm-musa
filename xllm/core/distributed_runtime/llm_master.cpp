@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "llm_master.h"
+#include "core/distributed_runtime/llm_master.h"
 
 #include <gflags/gflags.h>
 #include <glog/logging.h>
@@ -27,18 +27,18 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/call.h"
-#include "common/metrics.h"
+#include "core/common/metrics.h"
+#include "core/distributed_runtime/speculative_engine.h"
+#include "core/framework/model/model_args.h"
+#include "core/framework/request/request.h"
 #include "core/platform/device_name_utils.h"
-#include "framework/model/model_args.h"
-#include "framework/request/request.h"
+#include "core/runtime/xservice_client.h"
+#include "core/scheduler/scheduler_factory.h"
+#include "core/util/net.h"
+#include "core/util/scope_guard.h"
+#include "core/util/timer.h"
 #include "models/model_registry.h"
-#include "runtime/xservice_client.h"
-#include "scheduler/scheduler_factory.h"
 #include "server/xllm_server_registry.h"
-#include "speculative_engine.h"
-#include "util/net.h"
-#include "util/scope_guard.h"
-#include "util/timer.h"
 
 namespace xllm {
 namespace {
@@ -66,6 +66,9 @@ LLMMaster::LLMMaster(const Options& options)
 
   if (options_.enable_service_routing()) {
     xservice_client_ = XServiceClient::get_instance();
+    // Registration builds the Native V2 descriptor only when this pointer is
+    // set.
+    xservice_client_->set_engine(engine_.get());
     if (!xservice_client_->init(options_.etcd_addr().value_or(""),
                                 options_.instance_name().value_or(""),
                                 engine_->block_manager_pool(),
@@ -122,11 +125,11 @@ LLMMaster::LLMMaster(const Options& options)
   // large tokenizer.json. Pay that while the pool starts, not on a request.
   threadpool_ = std::make_unique<ThreadPool>(
       /*num_threads=*/options_.num_request_handling_threads(),
-      /*init_func=*/[tokenizer = tokenizer_.get()]() {
-        (void)tokenizer->vocab_size();
-      },
+      /*init_func=*/
+      [tokenizer = tokenizer_.get()]() { (void)tokenizer->vocab_size(); },
       /*cpu_binding=*/false,
-      /*pool_name=*/"LLMMaster.request");
+      /*pool_name=*/"LLMMaster.request",
+      "master_request_pool_" + std::to_string(options_.server_idx()));
 
   request_factory_ = std::make_unique<LLMRequestFactory>(
       tokenizer_.get(),
@@ -141,6 +144,9 @@ LLMMaster::LLMMaster(const Options& options)
 }
 
 LLMMaster::~LLMMaster() {
+  if (xservice_client_ != nullptr) {
+    xservice_client_->stop_background_tasks();
+  }
   stoped_.store(true, std::memory_order_relaxed);
   LOG(INFO) << "LLMMaster stopping...";
 
@@ -207,6 +213,10 @@ void LLMMaster::handle_request(std::string prompt,
                                RequestParams sp,
                                std::optional<Call*> call,
                                OutputCallback callback) {
+  if (!sp.timing && call.has_value() && *call != nullptr) {
+    sp.timing = (*call)->request_timing();
+  }
+  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
   scheduler_->incr_pending_requests(1);
   // add into the queue
   threadpool_->schedule([this,
@@ -216,6 +226,11 @@ void LLMMaster::handle_request(std::string prompt,
                          callback = std::move(callback),
                          call]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_completion);
+    // Cover validation/factory failures and unwinding before scheduler
+    // ownership transfers; only successful admission dismisses this guard.
+    ScopeGuard timing_guard([timing = sp.timing] {
+      timing->update_from_finished_request(/*generation_complete=*/false);
+    });
 
     // remove the pending request after scheduling
     SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
@@ -240,10 +255,16 @@ void LLMMaster::handle_request(std::string prompt,
     }
 
     if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request",
-                          sp.service_request_id,
-                          sp.source_xservice_addr);
+      // Set the terminal outcome before the callback. The scope guard repeats
+      // this idempotent update on exit intentionally.
+      Status status(StatusCode::RESOURCE_EXHAUSTED,
+                    "No available resources to schedule request",
+                    FailureReason::TEMPORARY_OVERLOAD);
+      request->record_timing_failure(status);
+      callback(
+          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
+    } else {
+      timing_guard.dismiss();
     }
   });
 }
@@ -253,6 +274,10 @@ void LLMMaster::handle_request(std::vector<Message> messages,
                                RequestParams sp,
                                std::optional<Call*> call,
                                OutputCallback callback) {
+  if (!sp.timing && call.has_value() && *call != nullptr) {
+    sp.timing = (*call)->request_timing();
+  }
+  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
   scheduler_->incr_pending_requests(1);
   // add into the queue
   threadpool_->schedule([this,
@@ -262,6 +287,11 @@ void LLMMaster::handle_request(std::vector<Message> messages,
                          callback = std::move(callback),
                          call]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_chat);
+    // Cover validation/factory failures and unwinding before scheduler
+    // ownership transfers; only successful admission dismisses this guard.
+    ScopeGuard timing_guard([timing = sp.timing] {
+      timing->update_from_finished_request(/*generation_complete=*/false);
+    });
 
     // remove the pending request after scheduling
     SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
@@ -283,10 +313,16 @@ void LLMMaster::handle_request(std::vector<Message> messages,
     }
 
     if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request",
-                          sp.service_request_id,
-                          sp.source_xservice_addr);
+      // Set the terminal outcome before the callback. The scope guard repeats
+      // this idempotent update on exit intentionally.
+      Status status(StatusCode::RESOURCE_EXHAUSTED,
+                    "No available resources to schedule request",
+                    FailureReason::TEMPORARY_OVERLOAD);
+      request->record_timing_failure(status);
+      callback(
+          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
+    } else {
+      timing_guard.dismiss();
     }
   });
 }

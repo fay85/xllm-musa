@@ -26,7 +26,9 @@ limitations under the License.
 #include "concurrent_block_manager_impl.h"
 #include "core/framework/block/sliding_window_block_manager.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/util/utils.h"
 #include "embedding_block_manager.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/xtensor/xtensor_block_manager_impl.h"
@@ -39,8 +41,8 @@ namespace {
 constexpr uint32_t kManagerTypeBlockManagerImpl = 0;
 constexpr uint32_t kManagerTypeSlidingWindowBlockManager = 1;
 
-// KV completion bounds the block contents; confirmed tokens independently
-// provide the hasher's lookahead. The lookahead token needs no completed KV.
+// KV completion bounds the block contents. The hasher's lookahead token needs
+// no completed KV.
 size_t publishable_tokens(const Sequence& seq, const BlockManager& leaf) {
   const BlockHasherType type = leaf.options().hasher_type();
   const size_t token_count = seq.hash_tokens(type).size();
@@ -72,7 +74,7 @@ void publish_blocks(Sequence* seq,
              *blocks,
              begin,
              seq->mm_data(),
-             seq->block_hashes());
+             seq->block_hashes(static_cast<uint32_t>(block_size)));
   kv.set_num_cached_blocks(type, end);
 }
 
@@ -99,11 +101,13 @@ bool leaf_participates_in_prefix_cache(BlockType type,
       return !instance_is_decode;
     case BlockType::EMBEDDING:
       return false;
-    // TODO(V4.1): Enable only after C1/C2 composite classification and restore
-    // are implemented. Neither role may mount a partial TOKEN prefix.
+    // V4.1 TOKEN groups must be restored with SWA, which does not participate
+    // on DECODE instances. Unlike V4's full-history anchors, C1/C2 therefore
+    // stay disabled there until V4.1 disaggregated PD supports this restore.
+    // DEFAULT serving (including decode steps) still participates.
     case BlockType::C1:
     case BlockType::C2:
-      return false;
+      return !instance_is_decode;
   }
   // Fail loudly on unhandled BlockType. Falling back to false would silently
   // disable prefix cache for the new leaf across both P and D, and every
@@ -182,20 +186,18 @@ CompositeBlockManager::LeafMap build_composite_leaves(
   const bool kv_participates =
       leaf_participates_in_prefix_cache(BlockType::KV, is_decode);
 
-  // Prefix-cache support is a property of the cache groups themselves
-  // (leaf_participates_in_prefix_cache), not of the model type. A flat KV leaf
-  // anchors its own prefix; a grouped attention layout needs at least one
-  // full-history compressed group that participates. A grouped shape carrying
-  // only non-participating TOKEN groups (V4.1's C1/C2 today) would leave SWA as
-  // the only caching leaf and abort in classify_leaf_combination, so demote the
-  // whole composite to prefix-cache-off with a warning: enable_prefix_cache
-  // defaults to true and the default configuration must still start.
+  const bool is_v41_token =
+      util::is_deepseek_v41_model_type(options.model_type());
   bool prefix_cache_on = options.enable_prefix_cache();
+  if (is_v41_token && prefix_cache_on && !is_decode) {
+    CHECK(options.hasher_type() == BlockHasherType::TEXT ||
+          options.hasher_type() == BlockHasherType::MM)
+        << "V4.1 TOKEN prefix cache supports TEXT/MM hashers only";
+  }
   // Anchor the prefix cache only on cache groups this instance actually
   // registers. leaf_participates_in_prefix_cache reports C4/C128 as true
   // unconditionally, so probing them without checking registration would keep
-  // prefix cache on for a shape that registers only SWA + C1/C2 (V4.1) and then
-  // abort in classify_leaf_combination.
+  // prefix cache on for an unsupported shape and then abort classification.
   bool grouped_anchor_participates = false;
   for (size_t i = 0; i < options.manager_types().size(); ++i) {
     if (options.manager_types()[i] != kManagerTypeBlockManagerImpl) {
@@ -224,26 +226,37 @@ CompositeBlockManager::LeafMap build_composite_leaves(
   if (options.enable_linear_state()) {
     CHECK_GT(options.linear_state_num_slots(), 0)
         << "linear_state_num_slots must be set when linear state is enabled";
+    // PD Decode HBM never probes LINEAR prefix cache. Prefill follows the
+    // composite switch. Decode Host forces the switch on after this builder
+    // and then selects the KV block size itself.
     const bool linear_prefix_cache = prefix_cache_on && linear_participates;
+    CHECK_GT(options.block_size(), 0u)
+        << "KV block_size must be positive for linear state";
+    // Prefix cache matches on the KV block. Without it, one linear slot
+    // covers the larger of the KV block and the prefill chunk.
     int32_t chunk_stride =
         SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-    if (linear_prefix_cache) {
-      CHECK_GT(chunk_stride, 0) << "max_tokens_per_chunk_for_prefill must be "
-                                   "positive for linear state prefix cache";
-    } else if (chunk_stride <= 0) {
-      chunk_stride = 1;
+    if (chunk_stride <= 0) {
+      chunk_stride = static_cast<int32_t>(options.block_size());
     }
+    const int32_t linear_block_size =
+        linear_prefix_cache
+            ? static_cast<int32_t>(options.block_size())
+            : std::max(static_cast<int32_t>(options.block_size()),
+                       chunk_stride);
+    BlockManager::Options linear_options = options;
+    linear_options.num_blocks(
+        static_cast<uint32_t>(options.linear_state_num_slots()));
+    linear_options.block_size(linear_block_size);
+    linear_options.enable_prefix_cache(linear_prefix_cache);
+    linear_options.block_type(BlockType::LINEAR);
+    linear_options.preserve_decode_checkpoint(
+        is_decode && options.preserve_decode_checkpoint());
     leaves.emplace(
         BlockType::LINEAR,
         CompositeBlockManager::LeafEntry{
             maybe_concurrent(
-                std::make_unique<LinearStateBlockManager>(
-                    static_cast<uint32_t>(options.linear_state_num_slots()),
-                    chunk_stride,
-                    linear_prefix_cache,
-                    is_decode,
-                    options.num_speculative_tokens(),
-                    is_decode && options.preserve_decode_checkpoint()),
+                std::make_unique<LinearStateBlockManager>(linear_options),
                 options),
             /*participates_in_admission=*/false,
             /*supports_prefix_cache=*/linear_prefix_cache});
@@ -404,6 +417,8 @@ CompositeBlockManager::classify_leaf_combination(const LeafMap& leaves) {
   const bool has_swa = has_prefix(BlockType::SWA);
   const bool has_c4 = has_prefix(BlockType::C4);
   const bool has_c128 = has_prefix(BlockType::C128);
+  const bool has_c1 = has_prefix(BlockType::C1);
+  const bool has_c2 = has_prefix(BlockType::C2);
   const bool has_linear = has_prefix(BlockType::LINEAR);
 
   // SWA_COMPRESSED requires C4 + C128 to make sense (a compressed shape with
@@ -418,13 +433,25 @@ CompositeBlockManager::classify_leaf_combination(const LeafMap& leaves) {
         << "got C4=" << has_c4 << " C128=" << has_c128;
     CHECK(!has_kv) << "SWA_COMPRESSED must not carry a KV leaf";
     CHECK(!has_linear) << "SWA_COMPRESSED must not carry a LINEAR leaf";
+    CHECK(!has_c1 && !has_c2) << "V4 must not carry V4.1 TOKEN leaves";
+    return LeafCombination::SWA_COMPRESSED;
+  }
+  if (has_c1 || has_c2) {
+    CHECK(has_swa) << "V4.1 prefix cache requires the SWA restore window; "
+                   << "got SWA=" << has_swa << " C1=" << has_c1
+                   << " C2=" << has_c2
+                   << ". Register a prefix-capable SWA leaf or disable prefix "
+                      "cache with --enable_prefix_cache=false";
+    CHECK(!has_kv && !has_linear)
+        << "V4.1 prefix cache must not carry KV or LINEAR leaves";
     return LeafCombination::SWA_COMPRESSED;
   }
   if (has_swa) {
     // A prefix-cache-on SWA leaf paired with no compressed leaves is not a
     // shape we build; the classifier surfaces the misconfiguration loudly
     // instead of silently mounting garbage.
-    LOG(FATAL) << "SWA prefix cache is on but neither C4 nor C128 is present";
+    LOG(FATAL) << "SWA prefix cache requires a full-history TOKEN (C1/C2) or "
+                  "compressed (C4/C128) leaf, but none were found";
   }
   if (has_kv) {
     return has_linear ? LeafCombination::FLAT_KV_LINEAR
@@ -449,13 +476,23 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
       std::min(seq->kv_cache_tokens_num(), seq->tokens().size());
   size_t cache_unit_size = 0;
   if (combination_ == LeafCombination::SWA_COMPRESSED) {
-    BlockManager* c128_leaf = leaf_of(BlockType::C128);
-    CHECK(c128_leaf != nullptr);
-    cacheable_tokens = publishable_tokens(*seq, *c128_leaf);
-    cache_unit_size = c128_leaf->block_size();
+    BlockManager* anchor = nullptr;
+    for (const auto& [type, entry] : leaves_) {
+      if (!entry.supports_prefix_cache || type == BlockType::SWA ||
+          type == BlockType::EMBEDDING || type == BlockType::LINEAR) {
+        continue;
+      }
+      if (anchor == nullptr ||
+          entry.leaf->block_size() > anchor->block_size()) {
+        anchor = entry.leaf.get();
+      }
+    }
+    CHECK(anchor != nullptr);
+    cacheable_tokens = publishable_tokens(*seq, *anchor);
+    cache_unit_size = anchor->block_size();
     CHECK_GT(cache_unit_size, 0u);
 
-    // A DSV4 prefix is restorable only at a complete compressed-cache unit.
+    // V4/V4.1 prefixes restore only at a complete largest-block unit.
     // Cap the boundary by every participating leaf's allocated logical
     // capacity so no partially allocated composite unit can become visible.
     for (const auto& [type, entry] : leaves_) {
@@ -466,7 +503,7 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
       const size_t block_size = entry.leaf->block_size();
       CHECK_GT(block_size, 0u);
       CHECK_EQ(cache_unit_size % block_size, 0u)
-          << "DSV4 cache leaf block size must divide the compressed cache "
+          << "Cache leaf block size must divide the prefix cache "
              "unit";
       cacheable_tokens =
           std::min(cacheable_tokens, kv.num_blocks(type) * block_size);
@@ -507,7 +544,7 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
       CHECK_GT(blocks_per_unit, 0u);
       CHECK_GT(blocks_per_window, 0u);
 
-      // SWA only needs the window immediately preceding each restorable C128
+      // SWA only needs the window immediately preceding each restorable
       // checkpoint. Advance the cursor over earlier positions without
       // inserting them; LinearStatePrefixCache keeps those positions sparse.
       const size_t completed_units = cacheable_tokens / cache_unit_size;
@@ -576,33 +613,17 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
   // but the rolling SWA pool still needs this pre-growth reclamation.
   if (leaves_.find(BlockType::SWA) != leaves_.end()) {
     cache_full_blocks_for_sequence(seq);
-    release_out_of_window_for_sequence(seq);
+    release_out_of_window_for_sequence(seq, kv_state);
   }
 
   // Fan out growth. Each leaf returns its newly allocated blocks (or nullopt
   // on failure). Stage keyed by BlockType; commit only after every leaf
   // succeeds so a failure rolls back cleanly.
   std::map<BlockType, std::vector<Block>> staged;
-  auto release_staged = [&]() {
-    for (auto& [type, blocks] : staged) {
-      leaf_of(type)->deallocate(std::move(blocks));
-    }
-    staged.clear();
-  };
 
   for (auto& [type, entry] : leaves_) {
     auto blocks = entry.leaf->allocate_for_sequence(seq, kv_state, num_tokens);
     if (!blocks.has_value()) {
-      const char* barrier_env = std::getenv("XLLM_DSV4_DECODE_BATCH_BARRIER");
-      if (barrier_env != nullptr) {
-        LOG(INFO) << "[DSV4_DECODE_BATCH_BARRIER] leaf_allocate_failed type="
-                  << static_cast<int32_t>(type)
-                  << " requested_tokens=" << num_tokens
-                  << " held_blocks=" << seq->kv_state().num_blocks(type)
-                  << " leaf_total=" << entry.leaf->num_total_blocks()
-                  << " leaf_free=" << entry.leaf->num_free_blocks();
-      }
-      release_staged();
       return false;
     }
     if (!blocks->empty()) {
@@ -630,33 +651,15 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
         staged_it == staged.end() ? 0 : staged_it->second.size();
     const size_t total = kv_state.num_blocks(type) + staged_for_type;
     if (total < needed) {
-      const char* barrier_env = std::getenv("XLLM_DSV4_DECODE_BATCH_BARRIER");
-      if (barrier_env != nullptr) {
-        LOG(INFO) << "[DSV4_DECODE_BATCH_BARRIER] leaf_coverage_failed type="
-                  << static_cast<int32_t>(type)
-                  << " requested_tokens=" << num_tokens
-                  << " needed_blocks=" << needed
-                  << " held_blocks=" << seq->kv_state().num_blocks(type)
-                  << " staged_blocks=" << staged_for_type
-                  << " leaf_total=" << entry.leaf->num_total_blocks()
-                  << " leaf_free=" << entry.leaf->num_free_blocks();
-      }
-      release_staged();
       return false;
     }
   }
 
-  // Commit staged blocks before publishing the completed prefix. The token
-  // cursor bounds publication, so newly allocated compute blocks are not
-  // cached until their tokens have been forwarded.
   for (auto& [type, blocks] : staged) {
     kv_state.add_blocks(type, std::move(blocks));
   }
   staged.clear();
   cache_full_blocks_for_sequence(seq);
-
-  // Release slid-out SWA blocks only after they have had a chance to enter the
-  // prefix cache. Other leaves are no-ops here.
   release_out_of_window_for_sequence(seq, kv_state);
   return true;
 }
@@ -694,8 +697,9 @@ void CompositeBlockManager::deallocate_for_sequence(Sequence* seq,
   // Publish prefix cache first, then release blocks. seq->reset() belongs to
   // the pool caller.
   cache_for_sequence(seq);
-  for (auto& [type, entry] : leaves_) {
-    entry.leaf->deallocate(kv_state.take_blocks(type));
+  for (const auto& [type, entry] : leaves_) {
+    (void)entry;
+    kv_state.erase_blocks(type);
   }
 }
 
@@ -730,13 +734,10 @@ CompositeBlockManager::probe_prefix_cache(Sequence* seq,
     BlockManager& leaf = *entry.leaf;
     Slice<XXH3Key> hashes;
     Slice<Block> existed;
-    if (type == BlockType::LINEAR) {
-      seq->update_linear_state_hashes(static_cast<uint32_t>(leaf.block_size()));
-      hashes = seq->linear_state_hashes();
-    } else {
-      seq->update_block_hashes(static_cast<uint32_t>(leaf.block_size()),
-                               leaf.options().hasher_type());
-      hashes = seq->block_hashes();
+    seq->update_block_hashes(static_cast<uint32_t>(leaf.block_size()),
+                             leaf.options().hasher_type());
+    hashes = seq->block_hashes(static_cast<uint32_t>(leaf.block_size()));
+    if (type != BlockType::LINEAR) {
       existed = existing_state.blocks(type).slice(
           0, existing_state.shared_blocks_num(type));
     }
@@ -753,27 +754,12 @@ CompositeBlockManager::probe_prefix_cache(Sequence* seq,
   return probes;
 }
 
-void CompositeBlockManager::release_probes(std::vector<ProbeResult>* probes) {
-  if (probes == nullptr) {
-    return;
-  }
-  // Clear aliases immediately after returning them. Concurrent deallocate
-  // accounting depends on observing only the cache and current caller refs.
-  for (ProbeResult& probe : *probes) {
-    if (probe.blocks.empty()) {
-      continue;
-    }
-    probe.leaf->deallocate(std::move(probe.blocks));
-  }
-  probes->clear();
-}
-
 namespace {
 
 using ProbeResult = CompositeBlockManager::ProbeResult;
 
-// Trim outcome. `to_mount` feeds the shape's mount step; `to_drop` goes to
-// leaf->deallocate() (cache release, not physical free).
+// Trim outcome. `to_mount` feeds the shape's mount step; `to_drop` is
+// destroyed with the probe so its Block references fall on their own.
 struct TrimOutcome {
   std::vector<ProbeResult> to_mount;
   std::vector<ProbeResult> to_drop;
@@ -846,8 +832,11 @@ TrimOutcome trim_flat_kv_linear(std::vector<ProbeResult> probes) {
   if (linear.has_value()) {
     if (out.safe_hit_tokens > 0) {
       const size_t source_index = out.safe_hit_tokens / linear->block_size - 1;
-      std::vector<Block> source_blocks(source_index + 1);
-      source_blocks.back() = std::move(linear->blocks[source_index]);
+      // A linear model keeps only the deepest checkpoint. Logical placeholders
+      // before that checkpoint must not stay on the sequence: allocate_prefill
+      // allows at most two LINEAR blocks.
+      std::vector<Block> source_blocks(1);
+      source_blocks.front() = std::move(linear->blocks[source_index]);
       out.to_mount.emplace_back(ProbeResult{linear->type,
                                             linear->leaf,
                                             std::move(source_blocks),
@@ -858,50 +847,57 @@ TrimOutcome trim_flat_kv_linear(std::vector<ProbeResult> probes) {
   return out;
 }
 
-// SWA_COMPRESSED: cross-leaf min -> prompt/C128 clamp -> SWA tail-continuity
-// (fallback in C128 steps) -> per-leaf trim.
+// SWA_COMPRESSED: cross-leaf min -> largest-block clamp -> SWA tail-continuity
+// (fallback in complete compressed units) -> per-leaf trim.
 TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
-                                size_t prompt_tokens) {
+                                size_t max_prefix_tokens) {
   TrimOutcome out;
-  size_t c128_block_size = 0;
+  size_t cache_unit_size = 0;
+  bool token_groups = false;
   for (const auto& p : probes) {
-    if (p.type == BlockType::C128) {
-      c128_block_size = p.block_size;
+    if (p.type != BlockType::SWA) {
+      cache_unit_size = std::max(cache_unit_size, p.block_size);
     }
+    token_groups |= p.type == BlockType::C1 || p.type == BlockType::C2;
   }
-  CHECK_GT(c128_block_size, 0u)
-      << "SWA_COMPRESSED trim requires a C128 leaf with non-zero block_size";
+  CHECK_GT(cache_unit_size, 0u) << "SWA_COMPRESSED trim requires a compressed "
+                                   "leaf with non-zero block_size";
 
   size_t safe_hit_tokens = std::numeric_limits<size_t>::max();
   for (const auto& p : probes) {
     safe_hit_tokens = std::min(safe_hit_tokens, p.blocks.size() * p.block_size);
   }
-  safe_hit_tokens = (safe_hit_tokens / c128_block_size) * c128_block_size;
+  safe_hit_tokens = (safe_hit_tokens / cache_unit_size) * cache_unit_size;
 
-  // A forward pass must retain at least one C128 unit to compute. Clamp an
-  // exact prompt hit before validating the SWA window, because the window at
+  // A forward pass must retain at least one compressed unit to compute. Clamp
+  // an exact prompt hit before validating the SWA window, because the window at
   // the full-prompt boundary can be valid while the preceding window has
   // already been evicted.
-  const size_t max_prefix_tokens = prompt_tokens == 0 ? 0 : prompt_tokens - 1;
   safe_hit_tokens =
-      (std::min(safe_hit_tokens, max_prefix_tokens) / c128_block_size) *
-      c128_block_size;
+      (std::min(safe_hit_tokens, max_prefix_tokens) / cache_unit_size) *
+      cache_unit_size;
 
   // SWA attention reads the last `swa_blocks_per_seq` base blocks; a middle
-  // invalid placeholder in that tail means garbage KV. Fall back in C128
-  // steps until the tail is fully valid.
+  // invalid placeholder in that tail means garbage KV. Fall back in
+  // compressed-unit steps until the tail is fully valid.
   auto swa_it =
       std::find_if(probes.begin(), probes.end(), [](const ProbeResult& p) {
         return p.type == BlockType::SWA;
       });
   if (swa_it != probes.end() && safe_hit_tokens > 0) {
     const size_t swa_block_size = swa_it->block_size;
-    const size_t tail_required =
+    const size_t window_blocks =
         static_cast<size_t>(swa_it->leaf->options().swa_blocks_per_seq());
     const std::vector<Block>& swa_vector = swa_it->blocks;
-    if (swa_block_size > 0 && tail_required > 0) {
-      while (safe_hit_tokens >= c128_block_size) {
+    if (swa_block_size > 0 && window_blocks > 0) {
+      while (safe_hit_tokens >= cache_unit_size) {
         const size_t trimmed_len = safe_hit_tokens / swa_block_size;
+        // C1/C2 units can be shorter than SWA's window. Before the window
+        // fills, V4.1 needs every available history block, not a full window:
+        // positions before sequence start have no KV and attention masks them
+        // using the actual sequence length. Check every existing tail block.
+        const size_t tail_required =
+            token_groups ? std::min(trimmed_len, window_blocks) : window_blocks;
         bool tail_ok = trimmed_len >= tail_required;
         if (tail_ok) {
           for (size_t i = trimmed_len - tail_required; i < trimmed_len; ++i) {
@@ -914,9 +910,9 @@ TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
         if (tail_ok) {
           break;
         }
-        safe_hit_tokens -= c128_block_size;
+        safe_hit_tokens -= cache_unit_size;
       }
-      if (safe_hit_tokens < c128_block_size) {
+      if (safe_hit_tokens < cache_unit_size) {
         safe_hit_tokens = 0;
       }
     }
@@ -969,6 +965,13 @@ void CompositeBlockManager::allocate_shared_for_sequence(
       kv_state.prefix_cache_matched()) {
     return;
   }
+  // Unlike V4 compressed probes, TOKEN leaves append to existing aliases.
+  // A V4.1 continuation must use its mounted state rather than mount it again.
+  if (combination_ == LeafCombination::SWA_COMPRESSED &&
+      (leaves_.contains(BlockType::C1) || leaves_.contains(BlockType::C2)) &&
+      (kv_state.prefix_cache_matched() || kv_state.kv_cache_tokens_num() > 0)) {
+    return;
+  }
   std::vector<ProbeResult> probes = probe_prefix_cache(seq, leaves_, kv_state);
   if (probes.empty()) {
     kv_state.set_prefix_cache_matched();
@@ -983,14 +986,24 @@ void CompositeBlockManager::allocate_shared_for_sequence(
     case LeafCombination::FLAT_KV_LINEAR:
       trimmed = trim_flat_kv_linear(std::move(probes));
       break;
-    case LeafCombination::SWA_COMPRESSED:
-      trimmed = trim_swa_compressed(std::move(probes), seq->tokens().size());
+    case LeafCombination::SWA_COMPRESSED: {
+      size_t max_prefix_tokens =
+          seq->tokens().empty() ? 0 : seq->tokens().size() - 1;
+      // KV aliases do not retain hidden states needed by /v1/sample. Keep the
+      // earliest selector's preceding token in the next forward.
+      for (const SampleSlot& slot : seq->sample_slots()) {
+        const size_t source_position =
+            slot.token_position == 0 ? 0 : slot.token_position - 1;
+        max_prefix_tokens = std::min(max_prefix_tokens, source_position);
+      }
+      trimmed = trim_swa_compressed(std::move(probes), max_prefix_tokens);
       break;
+    }
     case LeafCombination::UNSUPPORTED:
       return;
   }
 
-  release_probes(&trimmed.to_drop);
+  trimmed.to_drop.clear();
 
   // FLAT_KV{,_LINEAR} let KVCacheState own replace and exact-repeat. Composite
   // layouts mount every leaf before advancing the sequence-level token count
@@ -1096,25 +1109,23 @@ std::vector<Block> CompositeBlockManager::allocate_blocks(BlockType type,
   return leaf->allocate(num_blocks);
 }
 
-void CompositeBlockManager::deallocate(std::vector<Block>&& blocks) {
-  // Route each block to its owning leaf while transferring ownership.
-  if (blocks.empty()) {
-    return;
-  }
-  std::unordered_map<BlockManager*, std::vector<Block>> grouped;
-  for (auto& block : blocks) {
-    if (!block.is_valid()) {
+size_t CompositeBlockManager::num_available_blocks() const {
+  size_t available = std::numeric_limits<size_t>::max();
+  bool any_leaf = false;
+  for (const auto& [type, entry] : leaves_) {
+    (void)type;
+    if (!entry.participates_in_admission || entry.leaf == nullptr) {
       continue;
     }
-    BlockManager* manager = block.manager();
-    CHECK(manager != nullptr)
-        << "CompositeBlockManager got a valid block without owner manager";
-    grouped[manager].emplace_back(std::move(block));
+    any_leaf = true;
+    CHECK_GT(options_.block_size(), 0);
+    CHECK_EQ(entry.leaf->block_size() % options_.block_size(), 0u);
+    const size_t scale = entry.leaf->block_size() / options_.block_size();
+    const size_t leaf_available =
+        entry.leaf->num_free_blocks() + entry.leaf->num_evictable_blocks();
+    available = std::min(available, leaf_available * scale);
   }
-  for (auto& [manager, owned_blocks] : grouped) {
-    manager->deallocate(std::move(owned_blocks));
-  }
-  blocks.clear();
+  return any_leaf ? available : 0;
 }
 
 std::vector<Block> CompositeBlockManager::allocate(size_t /*num_blocks*/) {
@@ -1208,13 +1219,23 @@ double CompositeBlockManager::kv_cache_utilization() const {
   return static_cast<double>(num_used_blocks()) / static_cast<double>(total);
 }
 
-void CompositeBlockManager::free(int32_t /*block_id*/) {
-  LOG(FATAL) << "CompositeBlockManager::free should not be called";
+std::unordered_map<BlockType, double>
+CompositeBlockManager::block_utilization_by_type() const {
+  std::unordered_map<BlockType, double> utilization;
+  utilization.reserve(leaves_.size());
+  for (const auto& [type, entry] : leaves_) {
+    // Leaf utilization counts effective used blocks, not evictable prefix
+    // residents. Retain a zero-capacity leaf's type with a zero sample;
+    // BlockManagerImpl does not guard against division by zero.
+    const size_t total = entry.leaf->num_total_blocks();
+    utilization.emplace(type,
+                        total == 0 ? 0.0 : entry.leaf->kv_cache_utilization());
+  }
+  return utilization;
 }
 
-Block CompositeBlockManager::allocate() {
-  LOG(FATAL) << "CompositeBlockManager::allocate should not be called";
-  return Block();
+void CompositeBlockManager::free(Block* /*block*/) {
+  LOG(FATAL) << "CompositeBlockManager::free should not be called";
 }
 
 size_t CompositeBlockManager::num_total_blocks() const {

@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 
+#include <glog/logging.h>
+
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
@@ -96,6 +98,11 @@ DEFINE_uint64(output_shm_size,
               128,
               "Output shared memory size, default is 128MB.");
 
+DEFINE_int32(forward_execution_timeout_ms,
+             300000,
+             "Deadline in milliseconds for a dispatched worker execution. "
+             "Must be positive; idle workers are not timed out.");
+
 DEFINE_int32(random_seed, -1, "Random seed for random number generator.");
 
 DEFINE_string(
@@ -113,6 +120,41 @@ DEFINE_bool(
     "Enable FIA for Qwen3.5 decode attention. Applies to both target and MTP "
     "draft models. Prefill attention is unaffected.");
 
+DEFINE_bool(
+    enable_graph_aux_hidden_states,
+    false,
+    "Let the deepseek_v41 target publish its transiently-incompatible aux "
+    "capture through a persistent graph buffer instead of staying eager. "
+    "The transient aux capture returns a (hidden, aux) tuple; the "
+    "deepseek_v41 graph path (CSA2 backend + fused ops) cannot replay that "
+    "tuple, so with this flag off that one target is pinned to eager. "
+    "Every other aux-capture target replays the transient tuple through "
+    "the graph fine (fixed-address pool allocation since #240) and is "
+    "never affected by this flag. When enabled the v41 capture buffer "
+    "becomes persistent (fixed address, graph-capturable) and the "
+    "executor re-attaches the aux slice to the graph output (gate chain: "
+    "py_causal_lm -> deepseek_v41.py AuxHiddenCapture -> "
+    "decode_acl_graph -> executor aux publish).");
+
+DEFINE_int32(
+    musa_prefill_graph_token_stride,
+    64,
+    "Token bucket stride for single-sequence MUSA Prefill graphs. "
+    "Decode buckets and exact multi-sequence GDN layouts are unchanged.");
+
+DEFINE_int32(musa_prefill_graph_max_entries,
+             32,
+             "Maximum retained Prefill graph keys per MUSA executor. Existing "
+             "keys replay at the limit; unseen keys execute eager before any "
+             "capture or VMM address-space allocation.");
+
+DEFINE_int32(musa_prefill_warmup_reserve_mb,
+             2048,
+             "Additional MiB excluded from the KV budget for MUSA piecewise "
+             "Prefill preparation peaks and graph overhead. Applies once to "
+             "the shared target/draft memory estimate, in addition to the "
+             "max_memory_utilization headroom.");
+
 namespace xllm {
 
 void ExecutionConfig::from_flags() {
@@ -128,9 +170,14 @@ void ExecutionConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_contiguous_input_buffer);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(input_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(output_shm_size);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(forward_execution_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(random_seed);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(python_graph_backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fia_decode);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph_aux_hidden_states);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_graph_token_stride);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_graph_max_entries);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_warmup_reserve_mb);
 }
 
 void ExecutionConfig::from_json(const JsonReader& json) {
@@ -146,9 +193,14 @@ void ExecutionConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_contiguous_input_buffer);
   XLLM_CONFIG_ASSIGN_FROM_JSON(input_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(output_shm_size);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(forward_execution_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(random_seed);
   XLLM_CONFIG_ASSIGN_FROM_JSON(python_graph_backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fia_decode);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph_aux_hidden_states);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_graph_token_stride);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_graph_max_entries);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_warmup_reserve_mb);
 }
 
 void ExecutionConfig::append_config_json(
@@ -179,11 +231,21 @@ void ExecutionConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, output_shm_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, forward_execution_timeout_ms);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, random_seed);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, python_graph_backend);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_fia_decode);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_graph_aux_hidden_states);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, musa_prefill_graph_token_stride);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, musa_prefill_graph_max_entries);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, musa_prefill_warmup_reserve_mb);
 }
 
 ExecutionConfig& ExecutionConfig::get_instance() {
@@ -196,6 +258,12 @@ void ExecutionConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  CHECK_GT(forward_execution_timeout_ms(), 0);
+  CHECK_GT(musa_prefill_graph_token_stride(), 0);
+  CHECK_EQ(musa_prefill_graph_token_stride() % 16, 0)
+      << "MUSA Prefill stride must be a multiple of 16";
+  CHECK_GT(musa_prefill_graph_max_entries(), 0);
+  CHECK_GE(musa_prefill_warmup_reserve_mb(), 0);
 }
 
 }  // namespace xllm

@@ -33,6 +33,18 @@ cc_test(
 
 cc_test(
   NAME
+    fused_moe_clamp_mlu_test
+  SRCS
+    fused_moe_clamp_test.cpp
+  DEPS
+    :mlu_kernels
+    torch
+    glog::glog
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     scaled_quantize_mlu_test
   SRCS
     scaled_quantize_test.cpp
@@ -46,8 +58,8 @@ cc_test(
 cc_test(
   NAME
     triton_jit_ops_test
+  RUN_SERIAL
   SRCS
-    fused_moe_clamp_test.cpp
     fused_gdn_gating_test.cpp
     causal_conv1d_update_decode_test.cpp
     fused_recurrent_gated_delta_rule_packed_decode_test.cpp
@@ -65,16 +77,20 @@ cc_test(
     glog::glog
     GTest::gtest_main
   ENVIRONMENT
-    "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH}"
-)
-
-# These 128K cases use multi-GiB device tensors and must not overlap other
-# device tests when CTest runs in parallel.
-set_tests_properties(
-  ChunkKDATest.LongContextProcessesAllWorkspaceGroupsAt128K
-  ChunkKDATest.Random128KMatchesEightKSegmentedStateChaining
-  PROPERTIES
-    RUN_SERIAL TRUE
+    "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH};OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
 )
 
 add_subdirectory(kpool)
+
+# The BangC library is built from the imported MLU sources, with no gen/ ELF.
+cc_test(
+  NAME
+    qwen4_ple_bangc_test
+  SRCS
+    qwen4_ple_bangc_test.cpp
+  DEPS
+    xllm_mlu_ops
+    torch
+    glog::glog
+    GTest::gtest_main
+)

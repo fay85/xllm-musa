@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "core/layers/common/dsa_topk_share_plan.h"
@@ -337,6 +338,31 @@ int64_t max_linear_state_blocks(int64_t cache_size_in_bytes,
   return std::max<int64_t>(max_linear_blocks, kPaddingLinearStateBlocks);
 }
 
+// ~47% of cache bytes (ratio 0.9 means linear fraction = 0.9 / 1.9), floored
+// at the padding baseline and capped so one full-attention block still fits.
+int64_t proportional_linear_state_blocks(
+    int64_t cache_size_in_bytes,
+    int64_t state_slot_bytes,
+    int64_t full_cache_block_size_in_bytes) {
+  if (state_slot_bytes <= 0) {
+    return kPaddingLinearStateBlocks;
+  }
+  constexpr double kLinearStateFullKvMemoryRatio = 0.9;
+  const double linear_memory_fraction =
+      kLinearStateFullKvMemoryRatio / (1.0 + kLinearStateFullKvMemoryRatio);
+  const double linear_memory_bytes =
+      static_cast<double>(cache_size_in_bytes) * linear_memory_fraction;
+  const int64_t auto_blocks = std::max<int64_t>(
+      static_cast<int64_t>(linear_memory_bytes / state_slot_bytes),
+      kPaddingLinearStateBlocks);
+  const int64_t max_blocks = max_linear_state_blocks(
+      cache_size_in_bytes, state_slot_bytes, full_cache_block_size_in_bytes);
+  // Both bounds already sit at or above kPaddingLinearStateBlocks (auto_blocks
+  // is floored above; max_blocks is floored in max_linear_state_blocks), so the
+  // min of the two cannot drop below it.
+  return std::min<int64_t>(auto_blocks, max_blocks);
+}
+
 int64_t calculate_linear_state_blocks(int64_t cache_size_in_bytes,
                                       int64_t state_slot_bytes,
                                       int64_t full_cache_block_size_in_bytes,
@@ -358,23 +384,8 @@ int64_t calculate_linear_state_blocks(int64_t cache_size_in_bytes,
     return requested_blocks;
   }
 
-  // Auto-size: allocate ~47% of cache bytes to linear-state slots (ratio 0.9
-  // means linear fraction = 0.9 / 1.9).
-  constexpr double kLinearStateFullKvMemoryRatio = 0.9;
-  int64_t auto_blocks = kPaddingLinearStateBlocks;
-  if (state_slot_bytes > 0) {
-    const double linear_memory_fraction =
-        kLinearStateFullKvMemoryRatio / (1.0 + kLinearStateFullKvMemoryRatio);
-    const double linear_memory_bytes =
-        static_cast<double>(cache_size_in_bytes) * linear_memory_fraction;
-    auto_blocks = std::max<int64_t>(
-        static_cast<int64_t>(linear_memory_bytes / state_slot_bytes),
-        kPaddingLinearStateBlocks);
-  }
-  // Both bounds already sit at or above kPaddingLinearStateBlocks (auto_blocks
-  // is floored above; max_blocks is floored in max_linear_state_blocks), so the
-  // min of the two cannot drop below it.
-  return std::min<int64_t>(auto_blocks, max_blocks);
+  return proportional_linear_state_blocks(
+      cache_size_in_bytes, state_slot_bytes, full_cache_block_size_in_bytes);
 }
 
 int64_t resolve_max_linear_state_cache_slots(
@@ -606,11 +617,11 @@ Dsv4KVCacheEstimateCost estimate_dsv4_kv_cache_cost(
 //   compress_kv_state / compress_score_state, each [swa_count, bs, head_dim]
 //   fp32 (ring slot = pos % bs), adding 2 * bs * head_dim * 4 bytes to the
 //   SWA-group per-block cost.
-// - A TOKEN block stores bs compressed rows of key [head_dim] plus index
-//   [index_head_dim], both in the MODEL dtype (the V4.1 indexer cache is
-//   bf16, unlike V4's int8 index cache), so
-//   bytes_per_token_block = bs * (head_dim + index_head_dim) * dtype_size
-//   for both ratios.
+// - A TOKEN block stores bs compressed rows of key [head_dim] in the MODEL
+//   dtype plus index [index_head_dim] in the platform policy's index dtype
+//   (NPU: int8 with an fp16 per-token scale; MLU: the model dtype, no scale),
+//   so bytes_per_token_block = bs * (head_dim * dtype_size
+//   + index_head_dim * index_dtype_size + scale_bytes) for both ratios.
 //
 // Allocation unit: one c2 block spans bs*2 tokens = 2 engine blocks, one c1
 // block spans bs*1 tokens = 1 engine block, so the common unit is
@@ -647,8 +658,14 @@ Dsv4KVCacheEstimateCost estimate_dsv41_kv_cache_cost(
   }
 
   const int64_t swa_bytes_per_plain_block = block_size * head_dim * dtype_size;
+  // The ratio-2 compressor parks at most the trailing partial group, so its
+  // fp32 kv/score ring is fixed to kDsv41CompressStateRows rows per block
+  // (matching vllm-ascend's STATE_RING_ROWS), independent of the engine block
+  // size. Keep this in lockstep with the V4.1 allocation in
+  // deepseek_v4_kv_cache_impl.cpp.
   const int64_t swa_bytes_per_c2_block =
-      swa_bytes_per_plain_block + 2 * block_size * head_dim * float32_size;
+      swa_bytes_per_plain_block +
+      2 * kDsv41CompressStateRows * head_dim * float32_size;
   cache_cost.swa_bytes_per_block =
       (model_args.n_layers() - cache_cost.n_c2_layers) *
           swa_bytes_per_plain_block +
@@ -656,8 +673,14 @@ Dsv4KVCacheEstimateCost estimate_dsv41_kv_cache_cost(
   cache_cost.constant_swa_bytes =
       cache_cost.swa_count * cache_cost.swa_bytes_per_block;
 
+  const DeepSeekV4CachePolicy cache_policy =
+      get_dsv4_cache_policy(options.dtype, /*is_v41=*/true);
+  const int64_t index_scale_bytes =
+      cache_policy.has_indexer_cache_scale ? cache_policy.scale_dtype_size : 0;
   const int64_t bytes_per_token_block =
-      block_size * (head_dim + index_head_dim) * dtype_size;
+      block_size *
+      (head_dim * dtype_size + index_head_dim * cache_policy.index_dtype_size +
+       index_scale_bytes);
   cache_cost.manager_blocks_per_unit = 2;
   cache_cost.token_unit_bytes =
       cache_cost.n_c2_layers * (cache_cost.manager_blocks_per_unit / 2) *
@@ -895,6 +918,19 @@ void init_standard_counts(const ModelArgs& model_args,
                                     total_state_bytes,
                                     full_cache_block_size_in_bytes,
                                     effective_max_linear_state_cache_slots);
+  // Decode with prefix cache asks for ceil(1.5 * max_seqs_per_batch) live
+  // slots. Keep that request only when it is smaller than the proportional
+  // share of the KV cache; a large batch must not outgrow the ratio.
+  if (auto_linear_state_slots &&
+      options.instance_role == InstanceRole::DECODE &&
+      options.enable_prefix_cache && options.max_seqs_per_batch > 0 &&
+      total_state_bytes > 0) {
+    const int64_t ratio_blocks =
+        proportional_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
+                                         total_state_bytes,
+                                         full_cache_block_size_in_bytes);
+    num_linear_state_blocks = std::min(num_linear_state_blocks, ratio_blocks);
+  }
 #if defined(USE_NPU)
   if (is_qwen3_5_target_model_type(model_args.model_type()) &&
       kv_cache_cap->num_linear_attention_layers() > 0) {
@@ -937,23 +973,27 @@ void init_standard_counts(const ModelArgs& model_args,
 
 }  // namespace
 
-int64_t estimate_shared_kpool_blocks(const KVCacheCapacity& target_cap,
-                                     const KVCacheCapacity& draft_cap,
-                                     const ModelArgs& draft_args) {
+SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
+                                  KVCacheCapacity draft_cap,
+                                  const ModelArgs& draft_args) {
   CHECK_EQ(target_cap.block_size(), draft_cap.block_size());
   CHECK_GT(target_cap.kpool_tail_slot_size(), 0);
   CHECK_GT(draft_cap.kpool_tail_slot_size(), 0);
   CHECK_EQ(draft_cap.num_linear_attention_layers(), 0);
-  // Draft request slots and the verify window are inherited from the target
-  // shape, rather than from the draft's standalone capacity estimate.
+  // Draft serves the target's requests and must retain the target's verify
+  // window, even when its standalone estimate needs fewer slots or tokens.
   const int64_t draft_tail_len =
       std::max<int64_t>(target_cap.kpool_tail_len(), draft_args.index_kpool());
-  const int64_t draft_state_bytes =
-      draft_cap.num_indexer_layers() * target_cap.num_linear_state_blocks() *
-      2 * static_cast<int64_t>(sizeof(uint16_t)) * draft_tail_len *
-      draft_args.index_head_dim();
-  const int64_t state_bytes =
-      target_cap.linear_cache_size_in_bytes() + draft_state_bytes;
+  const int64_t draft_slot_bytes = 2 * static_cast<int64_t>(sizeof(uint16_t)) *
+                                   draft_tail_len * draft_args.index_head_dim();
+  draft_cap.num_linear_state_blocks(target_cap.num_linear_state_blocks())
+      .kpool_tail_len(draft_tail_len)
+      .kpool_tail_slot_size(draft_slot_bytes)
+      .linear_cache_size_in_bytes(draft_cap.num_indexer_layers() *
+                                  target_cap.num_linear_state_blocks() *
+                                  draft_slot_bytes);
+  const int64_t state_bytes = target_cap.linear_cache_size_in_bytes() +
+                              draft_cap.linear_cache_size_in_bytes();
   const int64_t budget = std::min(target_cap.cache_size_in_bytes(),
                                   draft_cap.cache_size_in_bytes());
   CHECK_GT(budget, state_bytes)
@@ -963,7 +1003,9 @@ int64_t estimate_shared_kpool_blocks(const KVCacheCapacity& target_cap,
       standard_full_cache_block_size_in_bytes(draft_cap);
   const int64_t n_blocks = (budget - state_bytes) / block_bytes;
   CHECK_GT(n_blocks, 0) << "no memory for a shared KPool block";
-  return n_blocks;
+  target_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
+  draft_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
+  return {std::move(target_cap), std::move(draft_cap)};
 }
 
 std::vector<bool> resolve_indexer_cache_enabled_layers(

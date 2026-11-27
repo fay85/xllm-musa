@@ -35,6 +35,7 @@ limitations under the License.
 #include "framework/config/execution_config.h"
 #include "framework/model/model_input_params.h"
 #include "framework/sampling/beam_searcher.h"
+#include "framework/sampling/draft_proposal.h"
 #include "framework/sampling/json_object_grammar.h"
 #include "framework/sampling/sampling_params.h"
 #include "platform/device.h"
@@ -191,6 +192,7 @@ inline bool add_sampling_to_plan(const SamplingParameters& source,
          plan.add(source.temperatures, &target.temperatures) &&
          plan.add(source.top_p, &target.top_p) &&
          plan.add(source.top_k, &target.top_k) &&
+         plan.add(source.logprob_token_ids, &target.logprob_token_ids) &&
          plan.add(source.unique_token_ids, &target.unique_token_ids) &&
          plan.add(source.unique_token_counts, &target.unique_token_counts) &&
          plan.add(source.unique_token_ids_lens,
@@ -222,6 +224,7 @@ inline void clear_contiguous_input_buffer_tensor_targets(
     ModelInputParams& params) {
   params.embedding.input_embedding = torch::Tensor();
   params.embedding.linear_state_indices = torch::Tensor();
+  params.embedding.linear_state_read_indices = torch::Tensor();
   params.embedding.mtp_bootstrap_embeddings = torch::Tensor();
   params.block_copy.src_block_indices = torch::Tensor();
   params.block_copy.dst_block_indices = torch::Tensor();
@@ -268,6 +271,8 @@ inline bool add_model_tensors_to_plan(const ModelInputParams& source,
                   &target.embedding.input_embedding) &&
          plan.add(source.embedding.linear_state_indices,
                   &target.embedding.linear_state_indices) &&
+         plan.add(source.embedding.linear_state_read_indices,
+                  &target.embedding.linear_state_read_indices) &&
          plan.add(source.embedding.mtp_bootstrap_embeddings,
                   &target.embedding.mtp_bootstrap_embeddings) &&
          plan.add(source.block_copy.src_block_indices,
@@ -315,11 +320,15 @@ inline torch::Tensor int_vector_to_cpu_tensor(
   if (values.empty()) {
     return torch::Tensor();
   }
-  return torch::tensor(values,
-                       torch::TensorOptions()
-                           .dtype(torch::kInt)
-                           .device(torch::kCPU)
-                           .pinned_memory(true));
+  torch::Tensor tensor = torch::empty({static_cast<int64_t>(values.size())},
+                                      torch::TensorOptions()
+                                          .dtype(torch::kInt)
+                                          .device(torch::kCPU)
+                                          .pinned_memory(true));
+  std::memcpy(tensor.data_ptr<int32_t>(),
+              values.data(),
+              values.size() * sizeof(int32_t));
+  return tensor;
 }
 
 template <typename T>
@@ -655,10 +664,11 @@ struct ForwardOutput {
   // max number of top logprobs in the batch
   int64_t max_top_logprobs = 0;
   SampleOutput sample_output;
-  // The target sampler applies packed token masks in-place before returning
-  // sampled tokens. MTP validation uses this local contract to avoid applying
-  // the same mask to target logits a second time.
+  // The target sampler publishes masked logits before returning sampled tokens.
+  // MTP validation uses these local flags to enforce filtering without applying
+  // the same mask twice. Logits-only execution leaves both flags false.
   bool filter_bitmask_applied_to_logits = false;
+  bool filter_mask_applied_to_logits = false;
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<std::string> failed_request_ids;
   // Keep no-sync input tensor handles alive until downstream consumers finish
@@ -668,7 +678,13 @@ struct ForwardOutput {
   // Device-side readiness dependency for no-sync outputs. This local runtime
   // handle is intentionally not included in proto or shared-memory transport.
   StreamEventPtr ready_event;
+  bool requires_host_retirement = false;
+  bool defer_block_speculative_metrics = false;
+  // Sampling publishes processed logits, possibly with a promoted dtype.
+  // Logits-only execution returns raw model logits instead.
   torch::Tensor logits;
+  std::optional<DraftProposal> draft_proposal;
+  torch::Tensor draft_confidence_probs;
   torch::Tensor embedding;
   // Selected hidden states matching `logits` layout: [num_selected,
   // hidden_dim]. Populated when a speculative worker asks for the pre-lm_head

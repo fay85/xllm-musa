@@ -23,6 +23,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "core/runtime/json_object_output_rows.h"
 #if defined(USE_NPU)
@@ -34,7 +35,6 @@ limitations under the License.
 #include <c10/cuda/CUDACachingAllocator.h>
 #endif
 
-#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -51,6 +51,9 @@ limitations under the License.
 #include "core/framework/config/beam_search_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
+#if defined(USE_MUSA)
+#include "core/runtime/musa/prefill_graph_policy.h"
+#endif
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
@@ -81,6 +84,7 @@ limitations under the License.
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/runtime/draft_model_config.h"
+#include "core/runtime/py_runtime_module.h"
 #include "core/runtime/worker_rendezvous.h"
 #include "framework/eplb/eplb_utils.h"
 #include "framework/kv_cache/kv_cache.h"
@@ -96,6 +100,7 @@ limitations under the License.
 #include "framework/xtensor/xtensor_allocator.h"
 #include "layers/common/kv_shard_batch_metadata.h"
 #include "models/model_registry.h"
+#include "models/py_model_helper.h"
 #include "runtime/forward_params.h"
 #if defined(USE_MUSA)
 #include "runtime/musa/deepseek_v4_prefix_block_copy.h"
@@ -354,18 +359,42 @@ void disable_layerwise_split_for_draft(ParallelArgs* parallel_args) {
 void apply_idle_block_dummy_input(ModelInputParams& input_params,
                                   int32_t dummy_token_count,
                                   const torch::Device& device) {
-  input_params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
-  input_params.meta.q_max_seq_len = dummy_token_count;
-  input_params.meta.kv_max_seq_len = dummy_token_count;
+  const bool decode_rows = input_params.is_dflash_proposal &&
+                           input_params.meta.batch_forward_type.is_decode();
+  const int32_t row_count = decode_rows ? dummy_token_count : 1;
+  const int32_t query_len = decode_rows ? 1 : dummy_token_count;
+  if (!decode_rows) {
+    input_params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  }
+  input_params.meta.q_max_seq_len = query_len;
+  input_params.meta.kv_max_seq_len = query_len;
   input_params.embedding.input_embedding = torch::Tensor();
   input_params.attn_metadata.reset();
   input_params.attention = AttentionInput();
-  input_params.attention.host.q_seq_lens = {dummy_token_count};
-  input_params.attention.host.q_cu_seq_lens = {0, dummy_token_count};
-  input_params.attention.host.kv_seq_lens = {dummy_token_count};
-  input_params.attention.host.kv_cache_tokens_nums = {0};
+  input_params.attention.host.q_seq_lens.assign(row_count, query_len);
+  input_params.attention.host.q_cu_seq_lens.resize(row_count + 1);
+  for (int32_t row = 0; row <= row_count; ++row) {
+    input_params.attention.host.q_cu_seq_lens[row] = row * query_len;
+  }
+  input_params.attention.host.kv_seq_lens.assign(row_count, query_len);
+  input_params.attention.host.kv_cache_tokens_nums.assign(row_count, 0);
   input_params.attention.host.new_cache_slots.assign(dummy_token_count,
                                                      /*value=*/-1);
+  if (input_params.is_dflash_proposal) {
+    const auto options = torch::TensorOptions().dtype(torch::kInt32);
+    input_params.attention.host.block_tables =
+        torch::zeros({row_count, query_len}, options);
+    if (decode_rows) {
+      input_params.embedding.linear_state_indices =
+          input_params.embedding.linear_state_indices.expand({row_count});
+      input_params.attention.device.paged_kv_indptr =
+          torch::arange(row_count + 1, options);
+      input_params.attention.device.paged_kv_indices =
+          torch::zeros({row_count}, options);
+      input_params.attention.device.paged_kv_last_page_len =
+          torch::ones({row_count}, options);
+    }
+  }
   input_params.attention.rebuild_device_buffer(device);
 }
 
@@ -492,8 +521,22 @@ bool WorkerImpl::allocate_kv_cache_storage(
   // "int8": enables INT8 quantization
   const bool enable_kv_cache_quant = options_.kv_cache_dtype() == "int8";
 
-  const bool enable_indexer_cache_quant =
+  bool enable_indexer_cache_quant =
       ::xllm::KVCacheConfig::get_instance().indexer_cache_dtype() == "int8";
+  // DeepSeek V4.1 selects its index cache dtype from the platform cache policy
+  // (get_dsv4_cache_policy): NPU always uses int8 + an fp16 per-token scale,
+  // MLU keeps the model dtype. ``--indexer_cache_dtype`` is therefore a no-op
+  // there, and honouring it would only flip the flag against a pool shape that
+  // never sets ``has_index_cache_scale_shape``, tripping the consistency CHECK
+  // below. Ignore it explicitly with a warning instead of crashing.
+  if (enable_indexer_cache_quant &&
+      util::is_deepseek_v41_family_model_type(args.model_type())) {
+    LOG(WARNING)
+        << "--indexer_cache_dtype=int8 has no effect on DeepSeek V4.1: "
+           "its index cache dtype is chosen by the platform cache "
+           "policy (int8 + fp16 per-token scale on NPU). Ignoring it.";
+    enable_indexer_cache_quant = false;
+  }
   if (enable_lighting_indexer) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
              enable_indexer_cache_quant)
@@ -699,7 +742,26 @@ std::tuple<int64_t, int64_t> WorkerImpl::estimate_kv_cache_capacity() {
   DeviceMonitor::get_instance().set_total_memory(device_id, total_memory);
   DeviceMonitor::get_instance().set_weight_memory(
       device_id, total_memory - available_memory - torch_cache);
-  return {available_memory + torch_cache, total_memory};
+  int64_t kv_available_memory = available_memory + torch_cache;
+#if defined(USE_MUSA)
+  const auto& execution_config = ExecutionConfig::get_instance();
+  const int64_t warmup_reserve = runtime::musa::prefill_warmup_reserve_bytes(
+      execution_config.musa_prefill_warmup_reserve_mb(),
+      options_.enable_graph(),
+      execution_config.enable_prefill_piecewise_graph());
+  CHECK_GT(kv_available_memory, warmup_reserve)
+      << "Not enough free memory for the MUSA Prefill preparation reserve";
+  kv_available_memory -= warmup_reserve;
+  if (warmup_reserve > 0) {
+    // Target/draft estimates on a shared device are combined with min(), not
+    // summed, so both report the same reserve without charging it twice.
+    LOG(INFO) << "MUSA Prefill KV budget: physical_available="
+              << available_memory << " warmup_reserve_bytes=" << warmup_reserve
+              << " kv_available_before_utilization=" << kv_available_memory
+              << " is_draft=" << options_.is_draft_engine();
+  }
+#endif
+  return {kv_available_memory, total_memory};
 }
 
 void WorkerImpl::process_group_test() {
@@ -866,12 +928,34 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
     CHECK(params.synchronize_all_layers())
         << "failed to wait for Host cache load before LINEAR state restore";
   }
+  const std::vector<int32_t>& write_ids = params.embedding.linear_state_ids;
+  const std::vector<int32_t>& read_ids = params.embedding.linear_state_read_ids;
+  const int32_t kernel_dim = context_.get_model_args().linear_conv_kernel_dim();
+  const int64_t conv_history_len =
+      kernel_dim > 1 ? static_cast<int64_t>(kernel_dim - 1) : 0;
+  std::vector<int32_t> accepted_rows;
+  // An empty DP/EP shard gets a fabricated linear-state row that carries
+  // accepted-token counts without any host write id, so there is nothing to
+  // restore and no row for the counts to line up with.
+  if (!reads_distinct_state && !write_ids.empty()) {
+    accepted_rows.assign(write_ids.size(), 0);
+    if (!params.num_accepted_tokens_host.empty()) {
+      CHECK_EQ(params.num_accepted_tokens_host.size(), write_ids.size())
+          << "accepted token counts must match linear-state rows";
+      for (size_t row = 0; row < write_ids.size(); ++row) {
+        accepted_rows[row] =
+            static_cast<int32_t>(params.num_accepted_tokens_host[row] - 1);
+      }
+    }
+  }
   // TODO: need remove when all device support none D2D
   restore_linear_state_slots(kv_caches_,
-                             params.embedding.linear_state_ids,
-                             params.embedding.linear_state_read_ids,
+                             write_ids,
+                             read_ids,
                              params.linear_state_validity_mask,
-                             reads_distinct_state);
+                             reads_distinct_state,
+                             accepted_rows,
+                             conv_history_len);
 #endif
 }
 
@@ -917,8 +1001,15 @@ void WorkerImpl::update_json_object_states_by_last_step_output(
         << "JSON grammar overlap update requires a compute stream";
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     if (last_step_output_.ready_event != nullptr) {
-      CHECK(compute_stream_->wait_event(last_step_output_.ready_event))
-          << "failed to wait for last-step output before JSON grammar update";
+      if (last_step_output_.requires_host_retirement &&
+          last_step_output_.sample_output.next_tokens.device().is_cpu()) {
+        CHECK(last_step_output_.ready_event->synchronize())
+            << "failed to wait for accepted-token D2H before JSON grammar "
+               "update";
+      } else {
+        CHECK(compute_stream_->wait_event(last_step_output_.ready_event))
+            << "failed to wait for last-step output before JSON grammar update";
+      }
     }
     next_tokens =
         safe_to(last_step_output_.sample_output.next_tokens,
@@ -1623,6 +1714,14 @@ void WorkerImpl::execute_cuda_block_copy_kernel(
 
 folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
     const ForwardInput& input) {
+  const bool diagnostic_progress =
+      context_.get_model_args().model_type() == "deepseek_v41" &&
+      std::getenv("XLLM_DSV41_DIAGNOSTIC_PROGRESS") != nullptr &&
+      input.token_ids.numel() > 1;
+  if (diagnostic_progress) {
+    LOG(INFO) << "V41_DIAGNOSTIC prepare begin batch="
+              << input.input_params.meta.batch_id;
+  }
   ForwardInput input_on_device;
 
   prepare_work_before_execute(input, input_on_device);
@@ -1630,17 +1729,30 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
   folly::Promise<std::optional<ForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
+                        diagnostic_progress,
                         input = std::move(input_on_device),
                         promise = std::move(promise)]() mutable {
+    if (diagnostic_progress) {
+      LOG(INFO) << "V41_DIAGNOSTIC compute entered batch="
+                << input.input_params.meta.batch_id;
+    }
     set_hierarchy_layer_synchronizer(input.input_params);
 
     // run the model on the given input in working thread
     if (!enable_schedule_overlap()) {
       auto output = this->step(input);
+      if (diagnostic_progress) {
+        LOG(INFO) << "V41_DIAGNOSTIC compute returned batch="
+                  << input.input_params.meta.batch_id;
+      }
       if (output.has_value()) {
         output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
       }
       promise.setValue(std::move(output));
+      if (diagnostic_progress) {
+        LOG(INFO) << "V41_DIAGNOSTIC promise posted batch="
+                  << input.input_params.meta.batch_id;
+      }
     } else {
       if (input.token_ids.numel() > 0 &&
           input.input_params.meta.batch_forward_type.has_decode()) {
@@ -1678,19 +1790,17 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
 #if defined(USE_NPU)
           // Driver outputs are copied by GetLastStepResult, which waits for the
           // ready event before the retained no-sync inputs can be released.
-          // Non-driver ranks are not queried by LLMEngine. In eager DP MTP,
-          // overwriting their previous output can therefore release temporary
-          // DP/EP padding tensors while ATB still holds their device addresses.
-          // Keep one-step scheduler overlap, but retire the previous eager
-          // output only after its compute event has completed.
-          const bool wait_for_eager_dp_spec_input_lifetime =
+          // Non-driver ranks are not queried by LLMEngine. Retire the previous
+          // output after its ready event before releasing retained inputs,
+          // regardless of model execution mode.
+          const bool wait_for_previous_spec_input_lifetime =
               last_step_output_valid_ && options_.enable_speculative_decode() &&
-              parallel_args_.dp_size() > 1 &&
-              !::xllm::ExecutionConfig::get_instance().enable_graph() &&
+              (parallel_args_.dp_size() > 1 ||
+               last_step_output_.requires_host_retirement) &&
               last_step_output_.ready_event != nullptr;
-          if (wait_for_eager_dp_spec_input_lifetime) {
+          if (wait_for_previous_spec_input_lifetime) {
             CHECK(last_step_output_.ready_event->synchronize())
-                << "failed to retire previous eager DP speculative input";
+                << "failed to retire previous speculative input";
           }
 #endif
           update_last_step_output(output,
@@ -1698,6 +1808,11 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
                                   input.sample_sequence_ids);
         }
       } else {
+        if (last_step_output_.requires_host_retirement &&
+            last_step_output_.ready_event != nullptr) {
+          CHECK(last_step_output_.ready_event->synchronize())
+              << "failed to retire asynchronous output before clearing it";
+        }
         if (is_driver() || ::xllm::EPLBConfig::get_instance().enable_eplb()) {
           std::unique_lock<std::mutex> lock(mtx_);
           cv_.wait(lock, [this] { return !is_recorded_; });
@@ -2094,6 +2209,17 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
        is_glm5_next_target_model(args))) {
     args.num_speculative_tokens(options_.num_speculative_tokens());
   }
+  // Block-diffusion targets (DFlash2/DSpark) run spec-verify batches of
+  // (num_speculative_tokens + 1) rows per sequence. ModelArgs must carry the
+  // live width even for non-MTP algorithms: the Python MegaMoE capacity
+  // formula reads ModelArgs, not the runtime options, and a stale 0 caps
+  // the communication buffer below the real spec-verify width (glm_moe_dsa
+  // hits "token count exceeds the communication cap: 8 > 4"). C++ KV cache
+  // sizing reads the runtime options and is unaffected by this sync.
+  if (options_.enable_speculative_decode() && is_block_diffusion &&
+      !options_.is_draft_engine()) {
+    args.num_speculative_tokens(options_.num_speculative_tokens());
+  }
   if (is_block_diffusion) {
     configure_block_diffusion_model(args, options_);
   } else if (options_.enable_speculative_decode() &&
@@ -2208,6 +2334,9 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
   }
 #endif
 
+  options_.block_table_token_span(static_cast<int64_t>(options_.block_size()) *
+                                  parallel_args_.kv_split_size_effective());
+
   // create model context
   dtype_ = dtype;
   auto tensor_options = torch::dtype(dtype_).device(device_);
@@ -2231,6 +2360,12 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
   context_.set_flash_comm1_options(flash_comm1_options);
 
   // init model, create model executor
+  if (ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl())) {
+    ensure_python_interpreter();
+    ensure_xllm_runtime_module();
+  }
+
   bool status = this->init_model(context_);
   if (!status) {
     LOG(ERROR) << "init_model failed";
@@ -2397,37 +2532,8 @@ uint32_t WorkerImpl::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   if (hierarchy_kv_cache_transfer_ != nullptr) {
-    if (!block_transfer_info.empty() &&
-        block_transfer_info.front().transfer_type == TransferType::D2H2G) {
-      // Schedule-overlap can deliver the D2H RPC before the preceding forward
-      // task has enqueued its kernels. Queue D2H on the same single-threaded
-      // worker executor so it runs after that forward; the hierarchy transfer
-      // then makes its copy stream wait on compute_stream_. H2D must remain on
-      // the RPC thread because it is registered before the matching forward.
-      auto result = std::make_shared<std::promise<uint32_t>>();
-      std::future<uint32_t> future = result->get_future();
-      threadpool_.schedule(
-          [this, batch_id, block_transfer_info, result]() mutable {
-            try {
-              result->set_value(
-                  hierarchy_kv_cache_transfer_->transfer_kv_blocks(
-                      batch_id, block_transfer_info));
-            } catch (...) {
-              result->set_exception(std::current_exception());
-            }
-          });
-      return future.get();
-    }
-    return hierarchy_kv_cache_transfer_->transfer_kv_blocks(
-        batch_id, block_transfer_info);
-  }
-  return 0;
-}
-
-uint32_t WorkerImpl::transfer_kv_blocks(
-    const uint64_t batch_id,
-    Slice<BlockTransferInfo>& block_transfer_info) {
-  if (hierarchy_kv_cache_transfer_ != nullptr) {
+    // TransferBlocks is handled outside the model execution executor. Do not
+    // enqueue offload here: it would serialize forward work behind D2H/Store.
     return hierarchy_kv_cache_transfer_->transfer_kv_blocks(
         batch_id, block_transfer_info);
   }
@@ -2464,6 +2570,7 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
       .kv_split_rank(parallel_args.kv_split_rank())
       .layers(context_.get_model_args().n_layers())
       .host_blocks_factor(options_.host_blocks_factor())
+      .instance_role(options_.instance_role())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
       .enable_mla(options_.enable_mla())
       .enable_kvcache_store(options_.enable_kvcache_store())

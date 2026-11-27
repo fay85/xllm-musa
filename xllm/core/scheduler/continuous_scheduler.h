@@ -16,6 +16,8 @@ limitations under the License.
 #pragma once
 
 #include <absl/time/time.h>
+#include <bvar/passive_status.h>
+#include <bvar/status.h>
 #include <folly/MPMCQueue.h>
 #include <folly/futures/Future.h>
 
@@ -26,7 +28,10 @@ limitations under the License.
 #include <list>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "async_response_processor.h"
 #include "common/macros.h"
@@ -39,6 +44,7 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "runtime/xservice_client.h"
 #include "scheduler.h"
+#include "scheduler/decode_admission.h"
 #include "scheduler/profile/profile_manager.h"
 #include "scheduler/request_priority_queue.h"
 
@@ -291,9 +297,15 @@ class ContinuousScheduler : public Scheduler {
   void abort_all_running_requests();
 
  protected:
+  void report_request_queue_metrics();
+  virtual void append_request_queue_metrics(
+      std::vector<std::pair<std::string, size_t>>&) {}
   void clear_mtp_bootstrap(Request* request);
   virtual void enqueue_ready_request(std::shared_ptr<Request> request);
   virtual void release_failed_request(const std::shared_ptr<Request>& request) {
+  }
+  virtual bool reject_queued_request(const std::shared_ptr<Request>& request) {
+    return false;
   }
 
   static int64_t microseconds_to_milliseconds(int64_t microseconds);
@@ -301,6 +313,11 @@ class ContinuousScheduler : public Scheduler {
   static int64_t amortized_token_latency(int64_t latency, size_t num_tokens);
 
   const Options options_;
+
+  const std::string server_label_;
+  std::vector<std::pair<std::string, size_t>> request_queue_samples_;
+  std::unordered_map<std::string, bvar::Status<double>*> request_queue_metrics_;
+  bvar::Status<double>* waiting_requests_metric_ = nullptr;
 
   // BatchMode resolved from options/global config (subsumes old scheduler
   // hierarchy selection).
@@ -347,6 +364,7 @@ class ContinuousScheduler : public Scheduler {
 
   // the number of requests that are waiting to be scheduled
   std::atomic<size_t> pending_requests_{0};
+  std::unique_ptr<bvar::PassiveStatus<size_t>> preprocessing_requests_metric_;
 
   // Prefill queue: holds new prefill requests (kv_cache_tokens_num == 0).
   std::unique_ptr<RequestPriorityQueue> prefill_queue_;
@@ -357,6 +375,8 @@ class ContinuousScheduler : public Scheduler {
 
   // is last step handle prefill requests
   bool last_step_prefill_ = false;
+  // First SCHEDULED uses the start of the selecting scheduling round.
+  RequestTiming::TimePoint scheduled_timestamp_;
 
   // Decode queue: holds all decode-stage requests.
   std::unique_ptr<RequestPriorityQueue> decode_queue_;
@@ -364,6 +384,9 @@ class ContinuousScheduler : public Scheduler {
   // Decode victims that wait for D2H publication and device KV capacity before
   // re-entering the existing Prefill/H2D restore path.
   std::deque<DecodeRestoreEntry> decode_restore_waiting_;
+  // PD decode admission gate, set by DisaggPDScheduler. Host restore pauses
+  // it while decode_restore_waiting_ drains.
+  std::unique_ptr<DecodeAdmission> decode_admission_;
 
   // Unified queue: used by UnifiedPolicy only (all requests in one queue).
   std::list<std::shared_ptr<Request>> unified_queue_;
@@ -371,6 +394,11 @@ class ContinuousScheduler : public Scheduler {
   InstanceInfo instance_info_;
 
   int32_t min_speculative_tokens_required_ = 0;
+
+  // Freeze the ingress request count before reading the round clock, then
+  // return it. Draining only this many requests keeps a later arrival from
+  // acquiring a SCHEDULED stamp earlier than its own QUEUED event.
+  size_t begin_schedule_round();
 
   // build a batch of requests from the priority queue
   virtual std::vector<Batch> prepare_batch();
@@ -441,5 +469,12 @@ class ContinuousScheduler : public Scheduler {
 // Resolves the BatchMode from the scheduler options and global configs.
 // Maps the old scheduler-selection logic (factory) to a BatchMode value.
 BatchMode resolve_batch_mode(const ContinuousScheduler::Options& options);
+
+// Emits KV-cache monitoring gauges from the given manager. Maximum
+// utilization tracks the hottest DP rank; legacy free/used counts keep their
+// maximum-free/minimum-used semantics and may come from different ranks.
+// The legacy utilization gauge remains an unscaled least-loaded ratio.
+// Centralized so the three scheduler report sites cannot drift.
+void report_kv_cache_metrics(const KVCacheManager& kv_cache_manager);
 
 }  // namespace xllm

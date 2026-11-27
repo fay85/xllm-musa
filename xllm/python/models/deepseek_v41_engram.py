@@ -51,14 +51,14 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import unicodedata
 import weakref
+from functools import lru_cache
 from typing import Any, Callable, Sequence
 
 import torch
 import torch.nn as nn
 
+from xllm.python.attention.dsa_metadata import last_ring_writes
 from xllm.python.model_executor.forward_context import in_acl_graph
 from xllm.python.models.engram_shared_memory import SharedHostEngramStorage
 
@@ -67,10 +67,11 @@ ENGRAM_DEAD_ID = -1
 # Image sentinel / padding token ids that break an n-gram (mm_preprocess.py).
 ENGRAM_IMAGE_SENTINEL_BASE_ID = 129264
 ENGRAM_IMAGE_PAD_ID = 129265
+
+
 # Signed-sqrt clamp of the gate input (reference kernel clamp_value).
 _ENGRAM_GATE_CLAMP = 1e-6
 
-_WHITESPACE_RE = re.compile(r"[ \t\r\n]+")
 # Private-use char so a token that is exactly one space survives Strip().
 _SENTINEL = "\ue000"
 
@@ -234,6 +235,26 @@ def compute_hash_multipliers(
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=1)
+def _reference_text_normalizer() -> Callable[[str], str]:
+    """Use the training tokenizer's Unicode rules, not Python approximations."""
+    from tokenizers import Regex, normalizers
+
+    normalizer = normalizers.Sequence(
+        [
+            normalizers.NFKC(),
+            normalizers.NFD(),
+            normalizers.StripAccents(),
+            normalizers.Lowercase(),
+            normalizers.Replace(Regex(r"[ \t\r\n]+"), " "),
+            normalizers.Replace(Regex(r"^ $"), _SENTINEL),
+            normalizers.Strip(),
+            normalizers.Replace(_SENTINEL, " "),
+        ]
+    )
+    return normalizer.normalize_str
+
+
 def normalize_token_text(text: str) -> str:
     """The reference normalization chain (engram.py ``build_compressed_token_map``).
 
@@ -241,15 +262,7 @@ def normalize_token_text(text: str) -> str:
     space -> protect a lone space with a sentinel -> strip -> restore the
     space. Tokens that normalize alike collapse onto one compressed id.
     """
-    s = unicodedata.normalize("NFKC", text)
-    s = unicodedata.normalize("NFD", s)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = s.lower()
-    s = _WHITESPACE_RE.sub(" ", s)
-    if s == " ":
-        s = _SENTINEL
-    s = s.strip()
-    return s.replace(_SENTINEL, " ")
+    return _reference_text_normalizer()(text)
 
 
 def build_compressed_token_map_from_texts(
@@ -353,7 +366,9 @@ def build_engram_hash_state(
     if tokenizer_vocab != vocab_size:
         raise ValueError(f"tokenizer vocab size {tokenizer_vocab} does not match config vocab_size {vocab_size}")
 
-    token_texts = tokenizer.decode_batch([[token_id] for token_id in range(vocab_size)])
+    token_texts = tokenizer.decode_batch(
+        [[token_id] for token_id in range(vocab_size)], skip_special_tokens=False
+    )
     lookup, compressed = build_compressed_token_map_from_texts(token_texts, id_to_token=tokenizer.id_to_token)
     if compressed != compressed_vocab:
         raise ValueError(
@@ -470,6 +485,29 @@ class EngramHashState(nn.Module):
         del block_size
         return True
 
+    def restore_history(
+        self,
+        history: torch.Tensor,
+    ) -> None:
+        """Seed prompt-tail [receiver-local slot, token] pairs before decode."""
+        if self._cache is None:
+            raise RuntimeError("Engram history restore requires a bound cache")
+        if history.ndim != 2 or history.shape[1] != 2:
+            raise ValueError("Engram history must contain [slot, token] pairs")
+        history = history.to(device=self._cache.device, dtype=torch.int64)
+        slots, tokens = history.unbind(dim=1)
+        comp = self.token_map[tokens.clamp(0, self.token_map.numel() - 1)]
+        comp = torch.where(
+            image_sentinel_mask(tokens).reshape(-1),
+            ENGRAM_DEAD_ID,
+            comp,
+        ).to(torch.int64)
+        self._write_hash_cache(
+            comp,
+            slots,
+            deduplicate=not in_acl_graph(),
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -480,6 +518,8 @@ class EngramHashState(nn.Module):
         slot_mapping: torch.Tensor | None,
         block_table: torch.Tensor | None,
         swa_block_size: int,
+        *,
+        max_chunk_len: int | None = None,
     ) -> torch.Tensor:
         """Compute ``[T, n_engram_layers, n_hash_cols]`` int32 n-gram hashes.
 
@@ -497,9 +537,6 @@ class EngramHashState(nn.Module):
         output = torch.zeros(num_tokens, num_layers, self.layout.n_hash_cols, dtype=torch.int32, device=device)
         if num_tokens == 0:
             return output
-        if slot_mapping is not None and self._cache is not None:
-            self._write_hash_cache(input_ids, dead_mask, slot_mapping)
-
         pos = positions.reshape(-1).to(torch.int64)
         ids = input_ids.reshape(-1).to(torch.int64)
         req = self._sequence_index(pos, query_start_loc)
@@ -507,6 +544,23 @@ class EngramHashState(nn.Module):
 
         comp = self.token_map[ids.clamp(0, self.token_map.numel() - 1)]
         comp = torch.where(dead_mask.reshape(-1), ENGRAM_DEAD_ID, comp).to(torch.int64)
+        # Expanded verify presents each candidate as a one-token sequence, so
+        # later candidates must see earlier ones through the slot cache. A
+        # chunk longer than the ring must not overwrite its own pre-chunk
+        # history, so publish before hashing only chunks that fit
+        # (length + lookback depth <= ring); the rest publish after the loop.
+        early_slots = None
+        if slot_mapping is not None and self._cache is not None:
+            q_cu = query_start_loc.to(torch.int64).reshape(-1)
+            q_lens = q_cu[1:] - q_cu[:-1]
+            fits_ring = q_lens[req] + self.lookback_depth <= swa_block_size
+            slots = slot_mapping.reshape(-1).to(torch.int64)
+            early_slots = torch.where(fits_ring, slots, torch.full_like(slots, -1))
+            self._write_hash_cache(
+                comp,
+                early_slots,
+                deduplicate=not in_acl_graph(),
+            )
 
         rows = torch.arange(num_tokens, device=device)
         rolling = torch.zeros(num_tokens, num_layers, dtype=torch.int64, device=device)
@@ -536,18 +590,48 @@ class EngramHashState(nn.Module):
                 offset = self.offsets[:, lo : lo + n_heads]  # [L, n_heads]
                 hashed = rolling.unsqueeze(-1) % prime.unsqueeze(0) + offset.unsqueeze(0)
                 output[:, :, lo : lo + n_heads] = hashed.to(torch.int32)
+        # The first n-grams in a chunk may still read the previous ring tail.
+        # Publish the chunks that do not fit the ring only after those
+        # lookbacks have been consumed; the others were published up front so
+        # expanded-verify candidates could read each other.
+        # ``max_chunk_len`` is the host-side longest chunk
+        # (``dsa.max_query_len``); it uses the same criterion as the per-token
+        # ``fits_ring`` mask above without a device-to-host sync.
+        chunk_len_bound = num_tokens if max_chunk_len is None else max_chunk_len
+        all_chunks_fit_ring = chunk_len_bound + self.lookback_depth <= swa_block_size
+        if early_slots is not None and not all_chunks_fit_ring:
+            slots = slot_mapping.reshape(-1).to(torch.int64)
+            late_slots = torch.where(early_slots >= 0, torch.full_like(slots, -1), slots)
+            self._write_hash_cache(
+                comp,
+                late_slots,
+                # Eager chunks may revisit a physical ring slot, including
+                # mixed batches whose empty rows hide that fact from aggregate
+                # token counts. Graph decode/verify uses fixed row-aligned
+                # slots: active writes must be distinct; padded rows use -1.
+                deduplicate=not in_acl_graph(),
+            )
         return output
 
     def _write_hash_cache(
         self,
-        input_ids: torch.Tensor,
-        dead_mask: torch.Tensor,
+        comp: torch.Tensor,
         slot_mapping: torch.Tensor,
+        *,
+        deduplicate: bool = False,
     ) -> None:
+        """Publish resolved ids; graph callers supply distinct nonnegative slots.
+
+        Repeated padding slots are allowed: they write the same preserved
+        value to reserved slot 0. Arbitrary conflicting active slots are not
+        a supported graph input; eager chunks select their last valid writes.
+        """
         assert self._cache is not None
-        comp = self.token_map[input_ids.reshape(-1).to(torch.int64)]
-        comp = torch.where(dead_mask.reshape(-1), ENGRAM_DEAD_ID, comp).to(torch.int32)
+        # Reuse the resolved ids, including clamping and dead-token masking.
+        comp = comp.reshape(-1).to(torch.int32)
         slots = slot_mapping.reshape(-1).to(torch.int64)
+        if deduplicate:
+            slots, comp = last_ring_writes(slots, comp)
         valid = slots >= 0
         safe = torch.where(valid, slots, torch.zeros_like(slots))
         keep = self._cache.index_select(0, safe)
@@ -626,12 +710,23 @@ class EngramHashState(nn.Module):
         """
         assert self._cache is not None
         table_cols = block_table.shape[1]
-        clamped = lookback.clamp(0, table_cols * swa_block_size - 1)
+        # Lookbacks are absolute token positions; clamp only negative padding.
+        # An upper clamp would alias later positions to the final table column.
+        # Logical SWA tables retain placeholders, so modulo is normally a no-op.
+        # Bounded rings must match the C++ writer's rotation and table width.
+        clamped = lookback.clamp_min(0)
         col = torch.div(clamped, swa_block_size, rounding_mode="floor") % table_cols
         req_safe = req.clamp(0, block_table.shape[0] - 1)
         block = block_table.to(torch.int64)[req_safe, col]
-        slot = (block * swa_block_size + clamped % swa_block_size).clamp(0, self._cache.numel() - 1)
+        missing = block < 0
+        safe_block = torch.where(missing, torch.zeros_like(block), block)
+        slot = (safe_block * swa_block_size + clamped % swa_block_size).clamp(0, self._cache.numel() - 1)
         fallback = self._cache.index_select(0, slot).to(torch.int64)
+        fallback = torch.where(
+            missing,
+            torch.full_like(fallback, ENGRAM_DEAD_ID),
+            fallback,
+        )
         resolved = in_batch if known is None else (in_batch | known)
         return torch.where(resolved, source, fallback)
 
@@ -1656,6 +1751,10 @@ class Engram(nn.Module):
         # rotated (h_rot) while q/k/wkv-K are in the original basis, so the
         # gate dot uses h_rot @ Q.T. None on unrotated checkpoints.
         self.register_buffer("gate_unrotate", gate_unrotate, persistent=False)
+        from xllm.python.kernels_musa.engram import select_engram_gate
+
+        self._musa_gate = select_engram_gate(device, dtype, hidden_size, hc_mult,
+                                              rms_norm_eps, gate_unrotate is not None)
         self._staged_rows: torch.Tensor | None = None
         # Offload: this rank's host-gathered block, staged by the runner outside
         # the graph. The TP all-gather stays in-graph (gather_heads below).
@@ -1835,6 +1934,8 @@ class Engram(nn.Module):
         """
         rows = self.embed(hash_ids, num_tokens=hidden_states.shape[0]).to(self.wkv.weight.dtype)
         kv = self.wkv(rows.flatten(-2))
+        if self._musa_gate is not None:
+            return self._musa_gate(hidden_states, kv, self.q_weight, self.k_weight, token_mask)
         num_tokens, hc_mult, dim = hidden_states.shape
         keys = kv[:, : hc_mult * dim].view(num_tokens, hc_mult, dim).float()
         value = kv[:, hc_mult * dim :].float()

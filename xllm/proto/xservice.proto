@@ -19,6 +19,7 @@ package xllm_service.proto;
 option cc_generic_services = true;
 
 import "disagg_pd.proto";
+import "provider.proto";
 
 message Empty {}
 
@@ -67,6 +68,11 @@ message KvCacheEvent {
 
 message LoadMetrics {
   uint64 waiting_requests_num = 1;
+  // Legacy name: arithmetic mean of DP-local logical admission-cache usage
+  // ratios, not a percentage or physical device-memory usage. Composite
+  // managers count max(used) / min(total) across admission leaves, so a
+  // DP-local ratio may exceed 1 when leaf occupancies diverge.
+  // Used for service routing; unlike monitoring, not a DP maximum.
   float gpu_cache_usage_perc = 2;
 }
 
@@ -102,6 +108,7 @@ message HeartbeatRequest {
   LatencyMetrics latency_metrics = 4;
   XTensorHeartbeatInfo xtensor_info = 5;
   string incarnation_id = 6;
+  optional xllm.proto.EngineState engine_state = 7;
 }
 
 message InstanceID {

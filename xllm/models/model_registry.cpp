@@ -75,6 +75,7 @@ bool is_torch_only_model_type(const std::string& model_type) {
   static const std::unordered_set<std::string> kTorchOnlyModelTypes = {
       "deepseek_v4",
       "deepseek_v4_dspark",
+      "deepseek_v41_dspark",
       "deepseek_v4_mtp",
       "deepseek_v41",
       "glm5_next_mtp",
@@ -85,7 +86,8 @@ bool is_torch_only_model_type(const std::string& model_type) {
       "qwen3_5_mtp",
       "qwen3_5_moe_mtp",
       "qwen3_next",
-      "minimax_m2"};
+      "minimax_m2",
+      "kimi_k3"};
   return kTorchOnlyModelTypes.count(model_type) != 0 ||
          is_dflash2_draft_model_type(model_type);
 }
@@ -125,11 +127,9 @@ bool resolve_model_registration(const std::string& model_type,
   } else if (model_type == "qwen3" || model_type == "qwen3_moe" ||
              model_type == "deepseek_v32" || model_type == "glm_moe_dsa" ||
              model_type == "qwen3_vl" || model_type == "deepseek_v32_mtp" ||
-             model_type == "glm5_next" || model_type == "joyai_asr") {
-    // qwen3/qwen3_moe/deepseek_v32/glm_moe_dsa/qwen3_vl/deepseek_v32_mtp/glm5_next
-    // support both backends. glm5_next is served via --model_impl=python,
-    // which forces npu_kernel_backend=TORCH; the python graph owns all
-    // attention. joyai_asr likewise runs on the Python model executor.
+             model_type == "glm5_next" || model_type == "joyai_asr" ||
+             model_type == "joytalker") {
+    // Both-backend models; python-executor hosts force the TORCH backend.
   } else if (is_torch_only_model_type(model_type)) {
     if (backend != kTorchBackend) {
       if (error_message != nullptr) {
@@ -339,24 +339,6 @@ MtpModelCapabilities ModelRegistry::get_mtp_capabilities(
   return it->second.mtp_capabilities;
 }
 
-void ModelRegistry::register_graph_history_capacity(
-    const std::string& name,
-    GraphHistoryCapacityAdapter adapter) {
-  get_instance()->model_registry_[name].graph_history_capacity_adapter =
-      std::move(adapter);
-}
-
-int64_t ModelRegistry::get_graph_history_capacity(const std::string& name,
-                                                  const ModelArgs& args,
-                                                  int64_t default_capacity) {
-  const auto& registry = get_instance()->model_registry_;
-  const auto it = registry.find(name);
-  if (it == registry.end() || !it->second.graph_history_capacity_adapter) {
-    return default_capacity;
-  }
-  return it->second.graph_history_capacity_adapter(args);
-}
-
 void ModelRegistry::configure_mtp_args(ModelArgs& args,
                                        std::string_view algorithm,
                                        bool is_draft_engine,
@@ -397,6 +379,17 @@ void ModelRegistry::register_tokenizer_args_loader(const std::string& name,
   } else {
     instance->model_registry_[name].tokenizer_args_loader = loader;
   }
+}
+
+void ModelRegistry::register_preserve_image_alpha(const std::string& name,
+                                                  bool enabled) {
+  get_instance()->model_registry_[name].preserve_image_alpha = enabled;
+}
+
+bool ModelRegistry::get_preserve_image_alpha(const std::string& name) {
+  const auto& registry = get_instance()->model_registry_;
+  const auto it = registry.find(name);
+  return it != registry.end() && it->second.preserve_image_alpha;
 }
 
 void ModelRegistry::register_cp_sharding_mode(const std::string& name,
@@ -558,13 +551,14 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
   // Python model executor: build the graph via the embedded interpreter instead
   // of resolving a C++ model class from the registry.
   const auto& model_impl = context.get_model_impl();
-#if defined(USE_CUDA) || defined(USE_NPU)
+#if defined(USE_CUDA) || defined(USE_NPU) || defined(USE_MUSA)
   if (ModelConfig::is_python_model_impl(model_impl)) {
     return std::make_unique<PyCausalLM>(context, /*is_vlm=*/false);
   }
 #else
   if (ModelConfig::is_python_model_impl(model_impl)) {
-    LOG(ERROR) << "--model_impl=python is only supported on CUDA/NPU builds.";
+    LOG(ERROR)
+        << "--model_impl=python is only supported on CUDA/NPU/MUSA builds.";
     return nullptr;
   }
 #endif

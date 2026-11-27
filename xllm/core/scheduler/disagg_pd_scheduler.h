@@ -15,15 +15,18 @@ limitations under the License.
 
 #pragma once
 
+#include <absl/time/time.h>
 #include <brpc/channel.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "disagg_pd.pb.h"
@@ -129,14 +132,21 @@ class DisaggPDScheduler : public ContinuousScheduler {
       int32_t src_dp_rank,
       torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
       int32_t num_cached_tokens = 0,
+      const proto::RequestPhaseTiming* phase_timing = nullptr,
       int32_t mrope_position_delta = 0);
 
   // Only consumes a matching waiting reservation, never a running request.
   bool release_reservation(const std::string& req_id,
                            const std::string& reservation_id);
 
-  // decode allocate blocks with prefix cache.
-  bool try_allocate(Sequence* sequence);
+  // Only cancels Decode requests after KV restore/handoff, on the scheduler
+  // thread. Never frees a reservation that Prefill may still be writing.
+  proto::CancelRequestResponse::Result cancel_request(
+      const proto::CancelRequestRequest& request);
+
+  // Decode admits a request from Prefill and allocates its prompt blocks
+  // with prefix cache.
+  DecodeAdmissionResult try_admit(const std::shared_ptr<Request>& request);
 
   // Classifies a failed allocation as permanently oversized.
   // DSV4 multi-manager and XTensor layouts conservatively return false because
@@ -163,7 +173,12 @@ class DisaggPDScheduler : public ContinuousScheduler {
                        const int32_t src_kv_split_size);
 
  protected:
+  DisaggPDScheduler(Engine* engine,
+                    const Options& options,
+                    bool start_services);
+
   void release_failed_request(const std::shared_ptr<Request>& request) override;
+  bool reject_queued_request(const std::shared_ptr<Request>& request) override;
 
   // Fail a request whose kv_split pair resolve_kv_split_plan marked
   // UNRECONCILABLE. Shared by every dispatch path (the online dispatch
@@ -211,6 +226,11 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   // Caller holds received_request_map_mutex_. Deallocation stays outside it.
   std::shared_ptr<Request> take_waiting_request(const std::string& req_id);
+  // Caller holds received_request_map_mutex_.
+  void prune_cancelled_reservations(absl::Time now);
+  // Caller holds received_request_map_mutex_; check and insertion must be
+  // atomic with respect to release_reservation.
+  bool is_cancelled_reservation(const Request& request);
 
   void do_permanent_rejection(const std::shared_ptr<Request>& request);
 
@@ -271,6 +291,13 @@ class DisaggPDScheduler : public ContinuousScheduler {
       prefill_request_queue_;
   moodycamel::BlockingConcurrentQueue<std::shared_ptr<Request>>
       prefill_request_queue_offline_;
+  std::atomic<size_t> dispatch_waiting_requests_{0};
+  std::atomic<size_t> dispatch_active_requests_{0};
+  std::atomic<size_t> kv_preparing_requests_{0};
+  bool discard_cancelled_dispatch_request(
+      const std::shared_ptr<Request>& request);
+  void append_request_queue_metrics(
+      std::vector<std::pair<std::string, size_t>>& queues) override;
 
   // use threadpool to handle prefill-completed request
   ThreadPool prefill_threadpool_{/*num_threads=*/1,
@@ -290,9 +317,26 @@ class DisaggPDScheduler : public ContinuousScheduler {
   int current_decode_idx_ = 0;
 
   // for decode
-  // request_id -> Request object
+  // Waiting reservations only; removed before FirstGeneration restores KV.
   std::unordered_map<std::string, std::shared_ptr<Request>>
       received_request_map_;
+  struct DecodeCancellationEntry {
+    std::weak_ptr<Request> request;
+    bool ready = false;
+    bool cancel_requested = false;
+  };
+  // Covers waiting, restoring and handed-off requests under the same lock as
+  // received_request_map_. Taking a waiting request must preserve this entry:
+  // ready stays false through restore/enqueue, then becomes true after enqueue.
+  // Release/unlink retire only waiting entries; enqueue failure erases its
+  // entry. Weak entries do not retain finished requests and are pruned after
+  // expiry.
+  std::unordered_map<std::string, DecodeCancellationEntry>
+      decode_cancellation_entries_;
+  // A release can arrive before a timed-out AddNewRequests finishes on Decode.
+  std::unordered_map<std::string, absl::Time> cancelled_reservations_;
+  absl::Time next_cancellation_prune_ = absl::InfinitePast();
+  std::atomic<size_t> reservation_waiting_requests_{0};
   // prefill_instance_name -> set of request_ids.
   // Used for bulk cleanup when a prefill instance is unlinked.
   std::unordered_map<std::string, std::unordered_set<std::string>>
@@ -311,6 +355,12 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // Lock for multi-threaded read-write linked instances
   std::mutex linked_instances_mutex_;
   std::unordered_set<std::string> linked_instance_;
+  // Kept separate from linked_instances_mutex_: unlink_cluster waits for
+  // workers, but queue admission must observe the down event immediately.
+  std::mutex decode_availability_mutex_;
+  std::unordered_map<std::string, uint64_t> decode_link_epochs_;
+  std::unordered_set<std::string> unlinked_instances_;
+  std::unordered_map<std::string, size_t> pending_unlinks_;
 
   std::string server_name_;
 };

@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/request/request_timing.h"
 #include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "rec_type.h"
@@ -36,6 +37,10 @@ limitations under the License.
 namespace xllm {
 
 using OutputFunc = std::function<bool(const RequestOutput& output)>;
+// One submission result per input, in input order. Response processors CHECK
+// this contract because a size mismatch cannot be mapped safely to requests.
+// Custom callbacks must also return outputs.size() entries, using false for
+// individual failures rather than shortening the result vector.
 using OutputsFunc =
     std::function<std::vector<bool>(const std::vector<RequestOutput>& outputs)>;
 
@@ -173,6 +178,11 @@ class RequestState final {
   // populated only after Decode explicitly accepts the reservation.
   std::string pd_reservation_id;
   std::string decode_rpc_address;
+  // P-side link generation observed before requesting a Decode reservation.
+  uint64_t decode_link_epoch = 0;
+
+  // Persist the real RPC result across temporary local dispatch retries.
+  std::optional<DecodeAdmissionObservation> decode_admission;
 
   torch::Tensor input_embedding;
 
@@ -201,6 +211,7 @@ class RequestState final {
   bool handle_last_token_done = false;
 
   std::optional<Call*> call_;
+  std::shared_ptr<RequestTiming> timing;
 
   std::vector<SampleSlot> sample_slots;
 

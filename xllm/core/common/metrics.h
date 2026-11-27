@@ -19,6 +19,9 @@ limitations under the License.
 #include <bvar/multi_dimension.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <string>
 
 #include "common/macros.h"
 #include "util/timer.h"
@@ -26,6 +29,39 @@ limitations under the License.
 namespace xllm {
 
 using bvar::Adder;
+
+struct RequestTimingSnapshot;
+
+// Observe once at first output and generation completion, before response work.
+// Only complete local single-output samples enter these latency recorders.
+void observe_request_ttft_metric(const RequestTimingSnapshot& snapshot,
+                                 bool single_output);
+void observe_request_phase_metrics(const RequestTimingSnapshot& snapshot,
+                                   bool single_output,
+                                   uint64_t num_generation_tokens,
+                                   const char* exclusion = nullptr);
+// PD uses role-local boundaries, not complete-request or remote-clock spans.
+void observe_request_pd_prefill_metrics(const RequestTimingSnapshot& snapshot,
+                                        bool single_output,
+                                        const char* exclusion = nullptr);
+
+namespace scheduler_queue_metric {
+inline constexpr char kIngress[] = "ingress";
+inline constexpr char kPrefill[] = "prefill";
+inline constexpr char kChunk[] = "chunk";
+inline constexpr char kDecode[] = "decode";
+inline constexpr char kUnified[] = "unified";
+inline constexpr char kRestore[] = "restore";
+inline constexpr char kPrefetch[] = "prefetch";
+inline constexpr char kPdDispatch[] = "pd_dispatch";
+inline constexpr char kPdDispatchActive[] = "pd_dispatch_active";
+inline constexpr char kPdKvPrepare[] = "pd_kv_prepare";
+inline constexpr char kPdReservation[] = "pd_reservation";
+inline constexpr char kOfflinePrefill[] = "offline_prefill";
+inline constexpr char kOfflineDecode[] = "offline_decode";
+inline constexpr char kDiTDeferred[] = "dit_deferred";
+inline constexpr char kFixedPrefetched[] = "fixed_prefetched";
+}  // namespace scheduler_queue_metric
 
 class AutoCounter final {
  public:
@@ -47,11 +83,19 @@ class AutoCounter final {
 // Records one admitted request in the process-cumulative token hit rate.
 void record_prefix_cache_hit_metrics(size_t prompt_tokens, size_t hit_tokens);
 
+// Set a labeled gauge, reporting failures instead of silently dropping a
+// monitoring sample when bvar cannot create or retrieve the series.
+void set_multi_gauge_value(bvar::MultiDimension<bvar::Status<double>>& metric,
+                           std::initializer_list<std::string> labels,
+                           double value);
+
 }  // namespace xllm
 
 // define helpful macros to hide boilerplate code
 // NOLINTBEGIN(bugprone-macro-parentheses)
 
+// desc documents metrics in source only; these bvar constructors do not
+// export descriptions to monitoring consumers.
 // define gauge (using bvar::Status for single values)
 #define DEFINE_GAUGE(name, desc) bvar::Status<double> GAUGE_##name(#name, 0.0);
 
@@ -126,13 +170,19 @@ void record_prefix_cache_hit_metrics(size_t prompt_tokens, size_t hit_tokens);
   bvar::MultiDimension<bvar::Status<double>> MULTI_GAUGE_##name(#name, \
                                                                 {(label)});
 
-#define MULTI_GAUGE_SET(name, key, value)      \
-  do {                                         \
-    bvar::Status<double>* gauge_##name =       \
-        MULTI_GAUGE_##name.get_stats({(key)}); \
-    if (gauge_##name) {                        \
-      gauge_##name->set_value(value);          \
-    }                                          \
+#define DEFINE_MULTI_GAUGE_2_LABELS(name, label1, label2, desc)  \
+  bvar::MultiDimension<bvar::Status<double>> MULTI_GAUGE_##name( \
+      #name, {(label1), (label2)});
+
+#define MULTI_GAUGE_SET(name, key, value)                              \
+  do {                                                                 \
+    xllm::set_multi_gauge_value(MULTI_GAUGE_##name, {(key)}, (value)); \
+  } while (false)
+
+#define MULTI_GAUGE_SET_2_LABELS(name, key1, key2, value) \
+  do {                                                    \
+    xllm::set_multi_gauge_value(                          \
+        MULTI_GAUGE_##name, {(key1), (key2)}, (value));   \
   } while (false)
 
 // declare gauge
@@ -190,6 +240,14 @@ DECLARE_COUNTER(prefix_cache_prompt_tokens_total);
 DECLARE_COUNTER(prefix_cache_hit_tokens_total);
 DECLARE_COUNTER(allocate_blocks_latency_seconds);
 
+// Failed private-write allocation attempts, not failed requests.
+DECLARE_COUNTER(linear_prefill_private_write_alloc_failures);
+DECLARE_COUNTER(linear_decode_private_write_alloc_failures);
+DECLARE_COUNTER(linear_decode_swap_private_write_alloc_failures);
+
+// Decode attempts rejected for shared current-write state, not capacity.
+DECLARE_COUNTER(linear_decode_shared_write_slot_failures);
+
 // latency of detokenization operations in seconds
 DECLARE_COUNTER(detokenization_latency_seconds_stream);
 DECLARE_COUNTER(detokenization_latency_seconds_non_stream);
@@ -232,6 +290,8 @@ DECLARE_COUNTER(json_object_mask_build_constrained_rows_draft_total);
 DECLARE_COUNTER(json_object_mask_build_constrained_rows_target_total);
 
 DECLARE_GAUGE(num_pending_requests);
+DECLARE_MULTI_GAUGE(scheduler_queue_requests);
+DECLARE_MULTI_GAUGE(scheduler_waiting_requests);
 DECLARE_GAUGE(num_running_requests);
 DECLARE_GAUGE(num_waiting_requests);
 DECLARE_GAUGE(num_preempted_requests);
@@ -240,8 +300,17 @@ DECLARE_GAUGE(num_online_decode_preempt_online_requests);
 DECLARE_GAUGE(num_online_prefill_preempt_offline_requests);
 DECLARE_GAUGE(num_online_decode_preempt_offline_requests);
 DECLARE_GAUGE(num_running_sequences);
+// Legacy unscaled admission-pressure ratio of the least-loaded DP; unlike the
+// new per-DP and max gauges, this existing metric is not multiplied by 100.
+// Composite admission-leaf ratios can exceed 1.
 DECLARE_GAUGE(kv_cache_utilization_perc);
+DECLARE_MULTI_GAUGE(kv_cache_dp_utilization_perc);
+// Per-leaf effective block/slot usage (non-evictable), not physical occupancy.
+// Each series identifies one DP rank and one allocated block pool.
+DECLARE_MULTI_GAUGE(block_type_dp_utilization_perc);
+DECLARE_GAUGE(kv_cache_max_utilization_perc);
 DECLARE_GAUGE(num_blocks_in_prefix_cache);
+// Legacy least-loaded DP views: maximum free and minimum used block counts.
 DECLARE_GAUGE(num_free_blocks);
 DECLARE_GAUGE(num_used_blocks);
 DECLARE_COUNTER(scheduling_latency_seconds);
@@ -250,10 +319,28 @@ DECLARE_COUNTER(scheduling_latency_seconds);
 DECLARE_COUNTER(num_processing_tokens_total_prompt);
 DECLARE_COUNTER(num_processing_tokens_total_generated);
 
+// Online, non-warmup request tokens, not per-batch processing work. Count input
+// once and confirmed output in accepted response deltas (including hidden
+// tokens). PD instances hold separate counters; sum Prefill and Decode.
+DECLARE_COUNTER(request_input_tokens_total);
+DECLARE_COUNTER(request_output_tokens_total);
+
 DECLARE_HISTOGRAM(num_prompt_tokens_per_request);
 DECLARE_HISTOGRAM(num_generated_tokens_per_request);
 
 DECLARE_HISTOGRAM(time_to_first_token_latency_milliseconds);
+DECLARE_HISTOGRAM(server_time_to_first_token_latency_milliseconds);
+DECLARE_HISTOGRAM(xllm_request_ttft_microseconds);
+DECLARE_HISTOGRAM(xllm_request_queue_microseconds);
+DECLARE_HISTOGRAM(xllm_request_prefill_microseconds);
+DECLARE_HISTOGRAM(xllm_request_decode_microseconds);
+DECLARE_HISTOGRAM(xllm_request_tpot_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_request_queue_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_request_prefill_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_request_decode_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_request_tpot_microseconds);
+extern bvar::MultiDimension<bvar::Adder<int64_t>>
+    MULTI_COUNTER_xllm_request_phase_skipped_total;
 DECLARE_HISTOGRAM(inter_token_latency_milliseconds);
 DECLARE_HISTOGRAM(inter_token_latency_microseconds);
 
@@ -268,6 +355,9 @@ DECLARE_COUNTER(server_request_in_total);
 DECLARE_COUNTER(server_request_total_ok);
 DECLARE_COUNTER(server_request_total_limit);
 DECLARE_COUNTER(server_request_total_fail);
+// One terminal per inference API entry (including failures before Request).
+// PD hops and retries have separate entries; this is not a client success rate.
+DECLARE_MULTI_COUNTER(api_request_terminal_total);
 
 DECLARE_GAUGE(num_concurrent_requests);
 

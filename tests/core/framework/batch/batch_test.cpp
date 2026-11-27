@@ -19,11 +19,16 @@ limitations under the License.
 #include <absl/time/clock.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <nlohmann/json.hpp>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -39,6 +44,7 @@ limitations under the License.
 #include "framework/block/block_utils.h"
 #include "framework/block/composite_block_manager.h"
 #include "framework/block/hierarchy_block_manager_pool.h"
+#include "framework/block/sliding_window_block_manager.h"
 #include "framework/config/beam_search_config.h"
 #include "framework/config/service_config.h"
 #include "framework/config/speculative_config.h"
@@ -199,7 +205,8 @@ void release_linear_source_for_test(Sequence& sequence) {
 }
 
 Sequence make_basic_sequence(const std::vector<int32_t>& prompt_token_ids,
-                             size_t index = 0) {
+                             size_t index = 0,
+                             std::shared_ptr<RequestTiming> timing = nullptr) {
   static RequestSamplingParam sampling_param;
   static StoppingChecker stopping_checker;
 
@@ -211,6 +218,7 @@ Sequence make_basic_sequence(const std::vector<int32_t>& prompt_token_ids,
   seq_params.echo = false;
   seq_params.logprobs = false;
   seq_params.enable_schedule_overlap = false;
+  seq_params.request_timing = std::move(timing);
 
   IncrementalDecoder decoder(/*prompt=*/"",
                              /*num_prompt_tokens=*/prompt_token_ids.size(),
@@ -224,12 +232,14 @@ Sequence make_basic_sequence(const std::vector<int32_t>& prompt_token_ids,
                   seq_params);
 }
 
-Sequence make_overlap_sequence(const std::vector<int32_t>& prompt_token_ids,
-                               size_t seq_capacity,
-                               RequestSamplingParam* sampling_param,
-                               StoppingChecker* stopping_checker,
-                               const std::string& request_id = "",
-                               size_t sequence_index = 0) {
+Sequence make_overlap_sequence(
+    const std::vector<int32_t>& prompt_token_ids,
+    size_t seq_capacity,
+    RequestSamplingParam* sampling_param,
+    StoppingChecker* stopping_checker,
+    const std::string& request_id = "",
+    size_t sequence_index = 0,
+    std::shared_ptr<RequestTiming> timing = nullptr) {
   SequenceParams seq_params;
   seq_params.seq_capacity = seq_capacity;
   seq_params.stopping_checker = stopping_checker;
@@ -239,6 +249,7 @@ Sequence make_overlap_sequence(const std::vector<int32_t>& prompt_token_ids,
   seq_params.logprobs = false;
   seq_params.enable_schedule_overlap = true;
   seq_params.request_id = request_id;
+  seq_params.request_timing = std::move(timing);
 
   IncrementalDecoder decoder(/*prompt=*/"",
                              /*num_prompt_tokens=*/prompt_token_ids.size(),
@@ -690,6 +701,68 @@ TEST(BatchInputBuilderTest, RecordsPrefillStageBeforeAdvancingKvCount) {
             (std::vector<uint8_t>{1, 1}));
 }
 
+TEST(BatchInputBuilderTest, V41EngramHistoryComesFromRequestBeforeKvAdvance) {
+  for (const bool engram_enabled : {false, true}) {
+    BlockManager::Options options;
+    options.num_blocks(4).block_size(4);
+    BlockManagerImpl manager(options);
+    Sequence cold = make_basic_sequence({11, 12, 13, 14});
+    cold.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+    Sequence restored =
+        make_basic_sequence({21, 22, 23, 24, 25, 26, 27, 28}, 1);
+    restored.kv_state().add_blocks(BlockType::KV, manager.allocate(2));
+    restored.kv_state().incr_kv_cache_tokens_num(4);
+    ModelArgs args;
+    args.model_type("deepseek_v41")
+        .engram_layer_ids(engram_enabled ? std::vector<int32_t>{1}
+                                         : std::vector<int32_t>{})
+        .engram_max_ngram_size(3);
+    std::vector<Sequence*> sequences = {&cold, &restored};
+    std::vector<uint32_t> budgets = {4, 4};
+    BatchInputBuilder builder(sequences,
+                              budgets,
+                              {},
+                              {},
+                              nullptr,
+                              0,
+                              &args,
+                              BatchForwardType::PREFILL);
+    const ForwardInput input = builder.build_forward_input(1, 0);
+    EXPECT_EQ(input.input_params.embedding.engram_lookback_token_ids,
+              engram_enabled ? (std::vector<int32_t>{-1, -1, 24, 23})
+                             : std::vector<int32_t>{});
+    EXPECT_EQ(input.input_params.to(torch::Device(torch::kCPU))
+                  .embedding.engram_lookback_token_ids,
+              input.input_params.embedding.engram_lookback_token_ids);
+  }
+}
+
+TEST(BatchInputBuilderTest, V41EngramRejectsHistoryBeyondRequestTokens) {
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(4);
+  BlockManagerImpl manager(options);
+  Sequence sequence = make_basic_sequence({11, 12, 13, 14});
+  sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(2));
+  sequence.kv_state().set_kv_cache_tokens_num(5);
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .engram_layer_ids({1})
+      .engram_max_ngram_size(3);
+  const std::vector<Sequence*> sequences{&sequence};
+  const std::vector<uint32_t> budgets{1};
+  const std::vector<torch::Tensor> embeddings;
+  BatchInputBuilder builder(sequences,
+                            budgets,
+                            embeddings,
+                            {},
+                            nullptr,
+                            0,
+                            &args,
+                            BatchForwardType::PREFILL);
+  EXPECT_DEATH(builder.build_forward_input(1, 0),
+               "n_kv_cache_tokens.*n_tokens");
+}
+
 TEST(BatchInputBuilderTest, MultithreadedBuildMatchesSingleThreaded) {
   // The builder only parallelizes batches with at least thread-pool-size
   // sequences and 65536 query tokens, so build a prefill batch above both.
@@ -722,6 +795,10 @@ TEST(BatchInputBuilderTest, MultithreadedBuildMatchesSingleThreaded) {
       allowed_max_tokens.emplace_back(kNumTokens - cached_tokens);
     }
 
+    ModelArgs args;
+    args.model_type("deepseek_v41")
+        .engram_layer_ids({1})
+        .engram_max_ngram_size(3);
     std::vector<torch::Tensor> input_embeddings;
     std::vector<MMData> mm_data;
     BatchInputBuilder builder(sequence_ptrs,
@@ -730,7 +807,7 @@ TEST(BatchInputBuilderTest, MultithreadedBuildMatchesSingleThreaded) {
                               mm_data,
                               /*swap_block_transfer_infos=*/nullptr,
                               /*batch_id=*/0,
-                              /*args=*/nullptr,
+                              /*args=*/&args,
                               BatchForwardType::PREFILL,
                               /*cp_size=*/1,
                               thread_pool);
@@ -761,6 +838,10 @@ TEST(BatchInputBuilderTest, MultithreadedBuildMatchesSingleThreaded) {
             single_params.execution_batch.num_computed_tokens);
   EXPECT_EQ(multi_params.embedding.linear_state_ids,
             single_params.embedding.linear_state_ids);
+  EXPECT_EQ(multi_params.embedding.engram_lookback_token_ids,
+            (std::vector<int32_t>{-1, -1, 7, 7, 7, 7, 7, 7}));
+  EXPECT_EQ(multi_params.embedding.engram_lookback_token_ids,
+            single_params.embedding.engram_lookback_token_ids);
   EXPECT_TRUE(torch::equal(multi.token_ids, single.token_ids));
   EXPECT_TRUE(torch::equal(multi.positions, single.positions));
 }
@@ -889,7 +970,8 @@ TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
   options.num_blocks(8).block_size(4);
   BlockManagerImpl manager(options);
 
-  Sequence sequence = make_basic_sequence({1, 2, 3});
+  auto timing = std::make_shared<RequestTiming>();
+  Sequence sequence = make_basic_sequence({1, 2, 3}, /*index=*/0, timing);
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
 
   Batch batch(&sequence);
@@ -901,6 +983,7 @@ TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
   output.embeddings = torch::tensor({{3.0f, 4.0f}});
 
   batch.process_sample_output(output, /*replace_fake_token=*/false);
+  EXPECT_TRUE(timing->has_generated_token());
 
   torch::Tensor stored = sequence.get_mtp_bootstrap_embedding();
   ASSERT_TRUE(stored.defined());
@@ -950,7 +1033,7 @@ TEST(BatchTest, ProcessRawOutputFailsRequestForKVPushFailure) {
   batch.process_sample_output(raw_output, /*replace_fake_token=*/false);
 
   ASSERT_TRUE(sequence.error_status().has_value());
-  EXPECT_EQ(sequence.error_status()->code(), StatusCode::UNKNOWN);
+  EXPECT_EQ(sequence.error_status()->code(), StatusCode::UNAVAILABLE);
   EXPECT_EQ(sequence.error_status()->message(), "KV cache push failed");
 }
 
@@ -970,6 +1053,9 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
   seq_params.stopping_checker = &stopping_checker;
   seq_params.sampling_param = &sampling_param;
   seq_params.speculative_token_stats = request_stats;
+  seq_params.request_timing = std::make_shared<RequestTiming>();
+  const RequestTiming::TimePoint scheduled_at = RequestTiming::Clock::now();
+  seq_params.request_timing->record_scheduled(scheduled_at);
 
   IncrementalDecoder decoder("", 1, false, false);
   Sequence first(/*index=*/0,
@@ -991,7 +1077,18 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
   raw_output.outputs.back().speculative_token_stats = {2, 5};
   raw_output.outputs.push_back(make_raw_sample_output(202, std::nullopt));
   raw_output.outputs.back().speculative_token_stats = {1, 3};
+  const RequestTiming::TimePoint before = RequestTiming::Clock::now();
   batch.process_sample_output(raw_output, /*replace_fake_token=*/false);
+  const RequestTiming::TimePoint after = RequestTiming::Clock::now();
+  const auto sample = seq_params.request_timing->snapshot();
+  ASSERT_TRUE(sample.prefill_time.milliseconds.has_value());
+  EXPECT_GE(*sample.prefill_time.milliseconds,
+            (std::chrono::duration<double, std::milli>(before - scheduled_at)
+                 .count()));
+  EXPECT_LE(*sample.prefill_time.milliseconds,
+            (std::chrono::duration<double, std::milli>(after - scheduled_at)
+                 .count()));
+  EXPECT_EQ(sample.decode_time.milliseconds, 0.0);
 
   EXPECT_EQ(request_stats->accepted_tokens, 3);
   EXPECT_EQ(request_stats->proposed_tokens, 8);
@@ -1030,7 +1127,7 @@ TEST(SequenceTest, JsonObjectCommitAdvancesGrammarOnce) {
 
   EXPECT_EQ(sequence.num_tokens(), original_num_tokens + 1);
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens()], 0);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 2u);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2u);
   const JsonObjectGrammarState* state = sequence.json_object_state();
   ASSERT_NE(state, nullptr);
   EXPECT_EQ(state->snapshot().token_ids, std::vector<int32_t>({0}));
@@ -1076,7 +1173,7 @@ TEST(SequenceTest, JsonObjectOverlapCommitAdvancesGrammarOnce) {
 
   EXPECT_EQ(sequence.num_tokens(), placeholder_num_tokens);
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens()], 0);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 2u);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2u);
   const JsonObjectGrammarState* committed_state = sequence.json_object_state();
   ASSERT_NE(committed_state, nullptr);
   EXPECT_EQ(committed_state->snapshot().token_ids, std::vector<int32_t>({0}));
@@ -1151,7 +1248,7 @@ TEST(SequenceTest, JsonObjectCommitMismatchFailsBeforeTokenMutation) {
   EXPECT_NO_FATAL_FAILURE(sequence.append_token(Token(/*id=*/1)));
 
   EXPECT_EQ(sequence.num_tokens(), original_num_tokens);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 0u);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2u);
   ASSERT_TRUE(sequence.error_status().has_value());
   EXPECT_TRUE(sequence.finished());
   const JsonObjectGrammarState* state = sequence.json_object_state();
@@ -1195,7 +1292,9 @@ TEST(SequenceTest, JsonObjectOverlapMismatchKeepsPlaceholderToken) {
 
   EXPECT_EQ(sequence.num_tokens(), original_num_tokens);
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens()], -1);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 0u);
+  // The placeholder append already wrote the cache cursor. A rejected
+  // grammar token returns before update_last_step_token moves it again.
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2u);
   ASSERT_TRUE(sequence.error_status().has_value());
   EXPECT_TRUE(sequence.finished());
   const JsonObjectGrammarState* state = sequence.json_object_state();
@@ -2151,6 +2250,8 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
                                   /*min_decoding_batch_size=*/0);
   input.input_params.parallel.dp_global_batch_generations = {3, 7};
   input.input_params.embedding.mtp_bootstrap_row_idxes = {0};
+  input.input_params.embedding.engram_history = {129, 21, 130, 22, 131, 23};
+  input.input_params.embedding.engram_lookback_token_ids = {23, 22, 21};
   input.input_params.embedding.mtp_bootstrap_embeddings =
       torch::tensor({{3.0f, 4.0f}});
   input.sample_sequence_ids = {"req-packed#0"};
@@ -2193,6 +2294,10 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
       kCpIndexWriteModeSharded);
   EXPECT_EQ(round_trip.input_params.embedding.mtp_bootstrap_row_idxes,
             std::vector<int32_t>{0});
+  EXPECT_EQ(round_trip.input_params.embedding.engram_history,
+            (std::vector<int32_t>{129, 21, 130, 22, 131, 23}));
+  EXPECT_EQ(round_trip.input_params.embedding.engram_lookback_token_ids,
+            (std::vector<int32_t>{23, 22, 21}));
   EXPECT_EQ(round_trip.input_params.parallel.dp_global_batch_generations,
             (std::vector<uint64_t>{3, 7}));
   EXPECT_EQ(round_trip.sample_sequence_ids,
@@ -2296,7 +2401,8 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
                                               {"request-a", "request-b"}));
 
   RawForwardOutput round_trip;
-  reader_manager.raw_output_read(round_trip);
+  ASSERT_TRUE(
+      reader_manager.raw_output_read(round_trip, std::chrono::seconds(30)));
 
   ASSERT_EQ(round_trip.outputs.size(), 2u);
   EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.accepted_tokens, 1);
@@ -2535,6 +2641,9 @@ TEST(BatchTest, DecodeMinBatchSizeDoesNotPadTransportState) {
                std::move(decoder),
                seq_params);
   seq.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  seq.kv_state().add_blocks(BlockType::SWA, manager.allocate(1));
+  const int32_t swa_block_id =
+      seq.kv_state().blocks(BlockType::SWA).front().id();
   seq.kv_state().incr_kv_cache_tokens_num(/*size=*/3);
   seq.append_token(4);
 
@@ -2543,6 +2652,8 @@ TEST(BatchTest, DecodeMinBatchSizeDoesNotPadTransportState) {
   std::vector<torch::Tensor> input_embeddings_vec;
   std::vector<MMData> mm_data_vec;
   ModelArgs args;
+  args.engram_layer_ids({1});
+  args.engram_max_ngram_size(4);
   BatchInputBuilder builder(sequences,
                             allowed_max_tokens,
                             input_embeddings_vec,
@@ -2557,10 +2668,226 @@ TEST(BatchTest, DecodeMinBatchSizeDoesNotPadTransportState) {
                                   /*min_decoding_batch_size=*/3);
 
   EXPECT_EQ(forward_input.input_params.meta.num_sequences, 1);
+  EXPECT_EQ(forward_input.input_params.embedding.engram_history,
+            (std::vector<int32_t>{swa_block_id * 4,
+                                  1,
+                                  swa_block_id * 4 + 1,
+                                  2,
+                                  swa_block_id * 4 + 2,
+                                  3}));
   EXPECT_EQ(forward_input.input_params.embedding.linear_state_ids,
             std::vector<int32_t>({-1}));
   EXPECT_EQ(forward_input.input_params.embedding.embedding_ids,
             std::vector<int32_t>({-1}));
+}
+
+TEST(BatchTest, DecodeEngramHistoryPreservesSparseSwaColumns) {
+  const uint32_t block_size = 4;
+  BlockManager::Options options;
+  options.num_blocks(16).block_size(block_size).enable_prefix_cache(false);
+  BlockManagerImpl kv_manager(options);
+  options.block_type(BlockType::SWA)
+      .instance_is_decode(true)
+      .sliding_window_size(4)
+      .swa_blocks_per_seq(2);
+  SlidingWindowBlockManager swa_manager(options);
+
+  for (const uint32_t prompt_size : {11u, 12u, 13u}) {
+    SCOPED_TRACE(prompt_size);
+    std::vector<int32_t> tokens(prompt_size);
+    std::iota(tokens.begin(), tokens.end(), 1);
+    Sequence seq = make_basic_sequence(tokens);
+    seq.kv_state().add_blocks(
+        BlockType::KV,
+        kv_manager.allocate((prompt_size + block_size) / block_size));
+    auto swa_blocks = swa_manager.allocate_for_sequence(
+        &seq, seq.kv_state(), prompt_size + 1);
+    ASSERT_TRUE(swa_blocks.has_value());
+    seq.kv_state().add_blocks(BlockType::SWA, std::move(*swa_blocks));
+    const auto& swa_table = seq.kv_state().blocks(BlockType::SWA);
+    ASSERT_FALSE(swa_table.front().is_valid());
+    std::vector<int32_t> swa_block_ids;
+    swa_block_ids.reserve(swa_table.size());
+    for (const Block& block : swa_table) {
+      swa_block_ids.emplace_back(block.id());
+    }
+    seq.kv_state().incr_kv_cache_tokens_num(prompt_size);
+    seq.append_token(99);
+
+    std::vector<Sequence*> sequences = {&seq};
+    std::vector<uint32_t> allowed_max_tokens = {1};
+    std::vector<torch::Tensor> input_embeddings_vec;
+    std::vector<MMData> mm_data_vec;
+    ModelArgs args;
+    args.engram_layer_ids({1});
+    args.engram_max_ngram_size(4);
+    BatchInputBuilder builder(sequences,
+                              allowed_max_tokens,
+                              input_embeddings_vec,
+                              mm_data_vec,
+                              /*swap_block_transfer_infos=*/nullptr,
+                              /*batch_id=*/1,
+                              &args,
+                              BatchForwardType::DECODE);
+    const ForwardInput input = builder.build_forward_input(
+        /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
+
+    std::vector<int32_t> expected;
+    expected.reserve(6);
+    for (uint32_t position = prompt_size - 3; position < prompt_size;
+         ++position) {
+      const int32_t block_id = swa_block_ids[position / block_size];
+      ASSERT_GE(block_id, 0);
+      expected.emplace_back(block_id * block_size + position % block_size);
+      expected.emplace_back(tokens[position]);
+    }
+    EXPECT_EQ(input.input_params.embedding.engram_history, expected);
+
+    // Export real builder output after the production shared-memory codec.
+    const std::string shm_name = ForwardSharedMemoryManager::create_unique_name(
+        "engram_contract", 0, ForwardType::RAW_INPUT, 0);
+    bool writer_creator = false;
+    ForwardSharedMemoryManager writer(
+        shm_name, 1 << 20, writer_creator, ForwardType::RAW_INPUT);
+    bool reader_creator = false;
+    ForwardSharedMemoryManager reader(
+        shm_name, 1 << 20, reader_creator, ForwardType::RAW_INPUT);
+    ASSERT_TRUE(writer.input_write(input));
+    ForwardInput restored;
+    reader.input_read(restored, torch::Device(torch::kCPU));
+    EXPECT_EQ(restored.input_params.embedding.engram_history, expected);
+
+    const char* fixture_path = std::getenv("XLLM_ENGRAM_CONTRACT_OUTPUT");
+    if (fixture_path != nullptr) {
+      std::vector<int32_t> block_ids;
+      block_ids = swa_block_ids;
+      const nlohmann::json record = {
+          {"tokens", tokens},
+          {"next_token", restored.token_ids[0].item<int32_t>()},
+          {"block_size", block_size},
+          {"num_blocks", options.num_blocks()},
+          {"block_table", block_ids},
+          {"history", restored.input_params.embedding.engram_history}};
+      std::ofstream output(fixture_path, std::ios::app);
+      ASSERT_TRUE(output.is_open());
+      output << record.dump() << "\n";
+      ASSERT_TRUE(output.good());
+    }
+  }
+}
+
+TEST(BatchTest, DecodeEngramHistoryRestoresMigratedGeneratedPrefix) {
+  const uint32_t block_size = 4;
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(block_size).enable_prefix_cache(false);
+  BlockManagerImpl manager(options);
+
+  RequestSamplingParam sampling_param;
+  StoppingChecker stopping_checker;
+  stopping_checker.set_max_generated_tokens(20);
+  SequenceParams seq_params;
+  seq_params.seq_capacity = 32;
+  seq_params.stopping_checker = &stopping_checker;
+  seq_params.sampling_param = &sampling_param;
+
+  torch::Tensor input_embedding;
+  MMData mm_data;
+  IncrementalDecoder decoder("", 1, false, false);
+  Sequence seq(/*index=*/0,
+               /*token_ids=*/{1, 2, 3},
+               input_embedding,
+               mm_data,
+               std::move(decoder),
+               seq_params);
+  seq.kv_state().add_blocks(BlockType::KV, manager.allocate(2));
+  seq.kv_state().add_blocks(BlockType::SWA, manager.allocate(2));
+  seq.kv_state().incr_kv_cache_tokens_num(/*size=*/3);
+  seq.append_token(4);
+  seq.append_token(5);
+  seq.append_token(6);
+
+  const auto& swa_blocks = seq.kv_state().blocks(BlockType::SWA);
+  const int32_t first_block_id = swa_blocks.front().id();
+  std::vector<Sequence*> sequences = {&seq};
+  std::vector<uint32_t> allowed_max_tokens = {1};
+  std::vector<torch::Tensor> input_embeddings_vec;
+  std::vector<MMData> mm_data_vec;
+  ModelArgs args;
+  args.engram_layer_ids({1});
+  args.engram_max_ngram_size(4);
+  BatchInputBuilder builder(sequences,
+                            allowed_max_tokens,
+                            input_embeddings_vec,
+                            mm_data_vec,
+                            /*swap_block_transfer_infos=*/nullptr,
+                            /*batch_id=*/1,
+                            &args,
+                            BatchForwardType::DECODE);
+
+  const ForwardInput input = builder.build_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
+
+  EXPECT_EQ(input.input_params.embedding.engram_history,
+            (std::vector<int32_t>{first_block_id * 4 + 2,
+                                  3,
+                                  first_block_id * 4 + 3,
+                                  4,
+                                  swa_blocks[1].id() * 4,
+                                  5}));
+
+  seq.append_token(7);
+  BatchInputBuilder second_builder(sequences,
+                                   allowed_max_tokens,
+                                   input_embeddings_vec,
+                                   mm_data_vec,
+                                   /*swap_block_transfer_infos=*/nullptr,
+                                   /*batch_id=*/2,
+                                   &args,
+                                   BatchForwardType::DECODE);
+  const ForwardInput second_input = second_builder.build_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
+  EXPECT_TRUE(second_input.input_params.embedding.engram_history.empty());
+}
+
+TEST(BatchTest, DecodeEngramHistorySkipsInvalidSwaPlaceholder) {
+  const uint32_t block_size = 4;
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(block_size).enable_prefix_cache(false);
+  BlockManagerImpl kv_manager(options);
+  options.block_type(BlockType::SWA)
+      .instance_is_decode(true)
+      .sliding_window_size(4)
+      .swa_blocks_per_seq(2);
+  SlidingWindowBlockManager swa_manager(options);
+
+  Sequence seq = make_basic_sequence({1});
+  seq.kv_state().add_blocks(BlockType::KV, kv_manager.allocate(1));
+  auto swa_blocks =
+      swa_manager.allocate_for_sequence(&seq, seq.kv_state(), /*num_tokens=*/9);
+  ASSERT_TRUE(swa_blocks.has_value());
+  seq.kv_state().add_blocks(BlockType::SWA, std::move(*swa_blocks));
+  const auto& swa_table = seq.kv_state().blocks(BlockType::SWA);
+  ASSERT_FALSE(swa_table.front().is_valid());
+  seq.kv_state().incr_kv_cache_tokens_num(1);
+  seq.append_token(2);
+
+  ModelArgs args;
+  args.engram_layer_ids({1});
+  args.engram_max_ngram_size(4);
+  std::vector<Sequence*> sequences = {&seq};
+  std::vector<uint32_t> allowed_max_tokens = {1};
+  std::vector<torch::Tensor> input_embeddings_vec;
+  std::vector<MMData> mm_data_vec;
+  BatchInputBuilder builder(sequences,
+                            allowed_max_tokens,
+                            input_embeddings_vec,
+                            mm_data_vec,
+                            nullptr,
+                            1,
+                            &args,
+                            BatchForwardType::DECODE);
+  const ForwardInput input = builder.build_forward_input(1, 0);
+  EXPECT_TRUE(input.input_params.embedding.engram_history.empty());
 }
 
 TEST(BatchTest, DecodeEmbeddingAndLinearStateIdsAreIndependentSlots) {
@@ -2634,8 +2961,7 @@ TEST(BatchTest, DecodeEmbeddingAndLinearStateIdsAreIndependentSlots) {
 
 class LinearBatchLifetimeTest : public ::testing::TestWithParam<bool> {};
 
-TEST_P(LinearBatchLifetimeTest,
-       SequenceOwnsReadAndWriteSlotsWithoutBatchAliases) {
+TEST_P(LinearBatchLifetimeTest, BatchRetainsReadAndWriteSlotsUntilRetirement) {
   ScopedPrefillChunkStride chunk_stride(4);
   ScopedModelImpl model_impl("native");
   BlockManager::Options options;
@@ -2670,13 +2996,16 @@ TEST_P(LinearBatchLifetimeTest,
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR)[0].id(), source_id);
   EXPECT_TRUE(manager.allocate(1).empty());
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().ref_count(),
-            1u);
+            2u);
   release_linear_source_for_test(sequence);
+  EXPECT_TRUE(manager.allocate(1).empty());
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).back().ref_count(),
-            1u);
+            2u);
   sequence.kv_state().mutable_blocks(BlockType::LINEAR)->clear();
+  EXPECT_TRUE(manager.allocate(1).empty());
   std::optional<Batch> moved_batch(std::move(*batch));
   batch.reset();
+  EXPECT_TRUE(manager.allocate(1).empty());
   moved_batch.reset();
   std::vector<Block> reclaimed = manager.allocate(2);
   ASSERT_EQ(reclaimed.size(), 2u);
@@ -2738,9 +3067,12 @@ TEST(BatchTest, Glm53PrefillUsesCheckpointAsDirectReadSource) {
   ASSERT_EQ(remaining.size(), 1u);
   EXPECT_TRUE(manager.allocate(1).empty());
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().ref_count(),
-            1u);
+            2u);
   release_linear_source_for_test(sequence);
+  EXPECT_TRUE(manager.allocate(1).empty());
   batch.reset();
+  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().ref_count(),
+            1u);
   std::vector<Block> reclaimed = manager.allocate(1);
   ASSERT_EQ(reclaimed.size(), 1u);
   EXPECT_EQ(reclaimed.front().id(), source_id);
@@ -3037,7 +3369,7 @@ TEST(BatchTest, DecodeKeepsSingleTailWithoutRestore) {
             sequence.get_linear_state_slot_id());
 }
 
-TEST(BatchTest, DecodeDestinationIsOwnedOnlyBySequence) {
+TEST(BatchTest, DecodeDestinationIsHeldBySequenceAndBatch) {
   ScopedPrefillChunkStride chunk_stride(4);
   BlockManager::Options options;
   options.num_blocks(3).block_size(4);
@@ -3058,8 +3390,9 @@ TEST(BatchTest, DecodeDestinationIsOwnedOnlyBySequence) {
   EXPECT_EQ(input.input_params.embedding.linear_state_ids.front(), output_id);
   EXPECT_TRUE(manager.allocate(1).empty());
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).back().ref_count(),
-            1u);
+            2u);
   sequence.kv_state().mutable_blocks(BlockType::LINEAR)->clear();
+  EXPECT_TRUE(manager.allocate(1).empty());
   batch.reset();
   std::vector<Block> reclaimed = manager.allocate(1);
   ASSERT_EQ(reclaimed.size(), 1u);
@@ -3078,12 +3411,12 @@ TEST(BatchTest, ResultConfirmsForwardCacheProgress) {
   batch.add(&sequence, 3);
   batch.prepare_forward_input(1, 0, ModelArgs());
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 3u);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 0u);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
 
   RawForwardOutput output;
   output.outputs.emplace_back(make_raw_sample_output(8, std::nullopt));
   batch.process_sample_output(output, /*replace_fake_token=*/false);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 3u);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
 }
 
 TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
@@ -3102,8 +3435,14 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   RequestSamplingParam sampling;
   StoppingChecker stopping;
   stopping.set_max_generated_tokens(32);
-  Sequence sequence = make_overlap_sequence(
-      std::vector<int32_t>(2046, 7), 4096, &sampling, &stopping);
+  auto timing = std::make_shared<RequestTiming>();
+  Sequence sequence = make_overlap_sequence(std::vector<int32_t>(2046, 7),
+                                            4096,
+                                            &sampling,
+                                            &stopping,
+                                            /*request_id=*/"",
+                                            /*sequence_index=*/0,
+                                            timing);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, 2046));
   ModelArgs args;
   args.model_type("qwen3_5").layer_types({"linear_attention"});
@@ -3115,16 +3454,19 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   prefill.add(&sequence, 2046);
   prefill.prepare_forward_input(1, 0, args);
   prefill.process_sample_output(fake, false);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 0u);
+  EXPECT_FALSE(timing->has_generated_token());
+  // A placeholder does not move the HBM cache cursor.
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2046u);
   prefill.process_sample_output(first_token, true);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 2046u);
+  EXPECT_TRUE(timing->has_generated_token());
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2046u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   Batch first;
   first.add(&sequence, 1);
   first.prepare_forward_input(1, 0, args);
   const int32_t first_output_id = sequence.get_linear_state_slot_id();
   first.process_sample_output(fake, false);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 2046u);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2047u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   Batch second;
   second.add(&sequence, 1);
@@ -3135,7 +3477,7 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   EXPECT_NE(second_input.input_params.embedding.linear_state_ids.front(),
             first_output_id);
   second.process_sample_output(fake, false);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 2046u);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2048u);
   RawForwardOutput accepted;
   RawSampleOutput accepted_row;
   accepted_row.tokens.reserve(4);
@@ -3146,7 +3488,9 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   accepted.outputs.emplace_back(std::move(accepted_row));
   first.process_sample_output(accepted, true);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 2051u);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 2050u);
+  // Four committed tokens (offset 0..3) each advance the HBM cursor once
+  // from the placeholder cursor of 2047.
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2051u);
   EXPECT_EQ(sequence.accepted_length(), 3u);
   const int32_t source_id = sequence.get_linear_state_slot_id();
   EXPECT_NE(source_id, first_output_id);
@@ -3163,7 +3507,8 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   third.process_sample_output(fake, false);
   accepted.outputs.front().tokens.resize(2);
   second.process_sample_output(accepted, true);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 2052u);
+  // The resized row commits two tokens from the post-placeholder cursor 2051.
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2053u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(sequence.get_linear_state_slot_id(), source_id);
@@ -3184,10 +3529,18 @@ TEST(BatchTest, IntermediatePrefillAdvancesCacheProgress) {
       BlockManagerImpl manager(options);
       RequestSamplingParam sampling;
       StoppingChecker stopping;
+      auto timing = std::make_shared<RequestTiming>();
       Sequence sequence =
-          overlap ? make_overlap_sequence(
-                        std::vector<int32_t>(12, 7), 32, &sampling, &stopping)
-                  : make_basic_sequence(std::vector<int32_t>(12, 7));
+          overlap ? make_overlap_sequence(std::vector<int32_t>(12, 7),
+                                          32,
+                                          &sampling,
+                                          &stopping,
+                                          /*request_id=*/"",
+                                          /*sequence_index=*/0,
+                                          timing)
+                  : make_basic_sequence(std::vector<int32_t>(12, 7),
+                                        /*index=*/0,
+                                        timing);
       sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
       RawForwardOutput raw_output;
       SampleOutput sample_output;
@@ -3213,6 +3566,7 @@ TEST(BatchTest, IntermediatePrefillAdvancesCacheProgress) {
         complete(first, true);
         complete(second, true);
       }
+      EXPECT_FALSE(timing->has_generated_token());
       EXPECT_EQ(sequence.kv_cache_tokens_num(), 8u);
     }
   }
@@ -3269,8 +3623,15 @@ TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
 
       ASSERT_TRUE(
           manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
-      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
-      EXPECT_EQ(sequence.get_linear_state_slot_id(), source_id);
+      // The placeholder leaves HBM cached tokens on the prefill length, so
+      // cached + speculative width crosses the next KV block with or without
+      // prefix cache. The source stays in front and a second slot is the
+      // in-flight write.
+      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+      EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
+                source_id);
+      EXPECT_NE(sequence.get_linear_state_slot_id(), source_id);
+      const int32_t decode_slot_id = sequence.get_linear_state_slot_id();
       Batch first_decode;
       first_decode.add(&sequence, 1);
       first_decode.prepare_forward_input(1, 0, args);
@@ -3282,9 +3643,20 @@ TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
       ASSERT_TRUE(
           manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
       ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
-      EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
-                source_id);
-      EXPECT_NE(sequence.get_linear_state_slot_id(), source_id);
+      if (prefix_cache) {
+        // The confirmed block boundary retires the prefill source and opens a
+        // new slot. That slot may reuse the source id.
+        EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
+                  decode_slot_id);
+        EXPECT_EQ(sequence.get_linear_state_slot_id(), source_id);
+        EXPECT_NE(decode_slot_id, source_id);
+      } else {
+        // Without prefix cache the unconfirmed step keeps both slots and
+        // swaps them, so the prefill source is the live write again.
+        EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
+                  decode_slot_id);
+        EXPECT_EQ(sequence.get_linear_state_slot_id(), source_id);
+      }
       manager.deallocate_for_sequence(&sequence);
     }
   }
@@ -3304,6 +3676,7 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
           .enable_linear_state(linear_state)
           .linear_state_num_slots(5);
       BlockManagerPool pool(options, 1);
+      const size_t initial_free_blocks = pool.num_free_blocks().front();
       RequestSamplingParam sampling;
       StoppingChecker stopping;
       stopping.set_max_generated_tokens(16);
@@ -3334,10 +3707,8 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
       fake.outputs.emplace_back(make_raw_sample_output(-1, std::nullopt));
       batch.process_sample_output(fake, false);
       const std::vector<int32_t> cancelled_tokens(cancelled.tokens());
-      const size_t free_blocks_before_release = pool.num_free_blocks().front();
       cancelled.set_cancel();
-      pool.deallocate_without_cache(&cancelled);
-      EXPECT_GT(pool.num_free_blocks().front(), free_blocks_before_release);
+      cancelled.reset();
       EXPECT_FALSE(cancelled.has_any_blocks());
       EXPECT_FALSE(cancelled.has_linear_state_slot());
       if (tensor_output) {
@@ -3364,7 +3735,10 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
                                torch::tensor({3.0f, 4.0f})));
       EXPECT_EQ(stats->accepted_tokens, 2);
       EXPECT_EQ(stats->proposed_tokens, 3);
-      pool.deallocate_without_cache(&running);
+      running.reset();
+      EXPECT_LT(pool.num_free_blocks().front(), initial_free_blocks);
+      batches.clear();
+      EXPECT_EQ(pool.num_free_blocks().front(), initial_free_blocks);
     }
   }
 }
@@ -3398,10 +3772,11 @@ TEST(BatchTest, OverlapTensorAcceptanceUpdatesCacheProgress) {
   accepted.next_tokens = torch::tensor({{9, 10, 11, -1}}, torch::kInt64);
   first.process_sample_output(accepted, true);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 7u);
-  EXPECT_EQ(sequence.last_confirmed_cached_tokens_num(), 6u);
+  // Three committed tokens advance the HBM cursor from the placeholder value.
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 7u);
 }
 
-TEST(BatchTest, ThreadedInputBuildKeepsLinearOwnershipInSequences) {
+TEST(BatchTest, ThreadedInputBuildPreservesLinearBlockRefs) {
   ScopedPrefillChunkStride chunk_stride(/*chunk_stride=*/32768);
 
   constexpr size_t kQueryTokensPerSequence = 32768;
@@ -3471,14 +3846,15 @@ TEST(BatchTest, ThreadedInputBuildKeepsLinearOwnershipInSequences) {
   EXPECT_TRUE(manager.allocate(1).empty());
   EXPECT_EQ(
       first_sequence.kv_state().blocks(BlockType::LINEAR).front().ref_count(),
-      1u);
+      2u);
   EXPECT_EQ(
       second_sequence.kv_state().blocks(BlockType::LINEAR).front().ref_count(),
-      1u);
+      2u);
   release_linear_source_for_test(first_sequence);
   release_linear_source_for_test(second_sequence);
   first_sequence.kv_state().erase_blocks(BlockType::LINEAR);
   second_sequence.kv_state().erase_blocks(BlockType::LINEAR);
+  EXPECT_TRUE(manager.allocate(1).empty());
   batch.reset();
   std::vector<Block> reclaimed = manager.allocate(4);
   ASSERT_EQ(reclaimed.size(), 4u);
@@ -3645,6 +4021,7 @@ TEST(BatchTest, SampleRequestProcessesAllMatchedRawOutputs) {
   seq_params.stopping_checker = &stopping_checker;
   seq_params.sampling_param = &sampling_param;
   seq_params.sample_slots = &sample_slots;
+  seq_params.request_timing = std::make_shared<RequestTiming>();
   seq_params.skip_special_tokens = true;
   seq_params.echo = false;
   seq_params.logprobs = true;
@@ -3671,6 +4048,7 @@ TEST(BatchTest, SampleRequestProcessesAllMatchedRawOutputs) {
   raw_output.outputs.push_back(
       make_raw_sample_output(202, -0.20f, {202, 212}, {-0.20f, -2.0f}));
   batch.process_sample_output(raw_output, /*replace_fake_token=*/false);
+  EXPECT_FALSE(seq_params.request_timing->has_generated_token());
 
   const size_t prompt_tokens = seq.num_prompt_tokens();
   EXPECT_EQ(seq.num_generated_tokens(), 2);
@@ -3880,7 +4258,7 @@ TEST(BatchTest, KeepTargetsForOverlapReplacement) {
   fake_output.outputs.push_back(make_raw_sample_output(-1, std::nullopt));
   batch.process_sample_output(fake_output, /*replace_fake_token=*/false);
   EXPECT_EQ(seq.tokens()[seq.num_prompt_tokens()], -1);
-  EXPECT_EQ(seq.last_confirmed_cached_tokens_num(), 0u);
+  EXPECT_EQ(seq.kv_state().kv_cache_tokens_num(), seq.num_prompt_tokens());
   EXPECT_FALSE(seq.finished());
 
   RawForwardOutput real_output;
@@ -3888,7 +4266,7 @@ TEST(BatchTest, KeepTargetsForOverlapReplacement) {
   batch.process_sample_output(real_output, /*replace_fake_token=*/true);
 
   EXPECT_EQ(seq.tokens()[seq.num_prompt_tokens()], 101);
-  EXPECT_EQ(seq.last_confirmed_cached_tokens_num(), seq.num_prompt_tokens());
+  EXPECT_EQ(seq.kv_state().kv_cache_tokens_num(), seq.num_prompt_tokens());
   EXPECT_TRUE(seq.finished());
 
   SchedulerConfig::get_instance().enable_schedule_overlap(
@@ -4107,7 +4485,7 @@ TEST(BatchTest, OverlapMTPReplacementSkipsPreemptedSequenceWithoutKVBlocks) {
       batch.process_sample_output(real_output, /*replace_fake_token=*/true));
   EXPECT_EQ(seq.num_generated_tokens(), 1);
   EXPECT_EQ(seq.tokens()[seq.num_prompt_tokens()], 101);
-  EXPECT_EQ(seq.last_confirmed_cached_tokens_num(), 0u);
+  EXPECT_EQ(seq.kv_state().kv_cache_tokens_num(), 0u);
   EXPECT_EQ(seq.accepted_length(), 0u);
 
   SchedulerConfig::get_instance().enable_schedule_overlap(

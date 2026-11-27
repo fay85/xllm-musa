@@ -15,10 +15,13 @@ limitations under the License.
 
 #pragma once
 
+#include <torch_musa/csrc/core/MUSAStream.h>
 #include <torch_musa/csrc/distributed/ProcessGroupMCCL.h>
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
+#include "core/framework/parallel_state/musa/musa_native_collectives.h"
 #include "core/framework/parallel_state/process_group.h"
+#include "core/util/env_var.h"
 
 namespace xllm {
 
@@ -51,6 +54,7 @@ class ProcessGroupImpl : public ProcessGroup {
         store, rank, rank_size, pg_options);
     custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
         rank, rank_size, group_name, device, store);
+    init_native_collectives(rank, rank_size, group_name, device, store);
   }
 
   // The caller already resolved this rank's position inside group_ranks.
@@ -79,6 +83,7 @@ class ProcessGroupImpl : public ProcessGroup {
       custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
           local_rank, rank_size, group_name, device, store);
     }
+    init_native_collectives(local_rank, rank_size, group_name, device, store);
   }
 
   // Enqueue a blocking-call broadcast on the caller's compute stream.
@@ -108,7 +113,7 @@ class ProcessGroupImpl : public ProcessGroup {
   // Keep a dependent prefill gather on the caller's stream, without changing
   // the public asynchronous allgather contract or requiring a Work handle.
   void allgather_on_compute_stream(const torch::Tensor& input,
-                                  torch::Tensor& output) {
+                                   torch::Tensor& output) {
     CHECK(pg_ != nullptr);
     CHECK(input.defined() && output.defined());
     CHECK(input.is_contiguous() && output.is_contiguous());
@@ -160,6 +165,63 @@ class ProcessGroupImpl : public ProcessGroup {
     }
   }
 
+  // Work::wait first establishes the MCCL -> caller-stream dependency. A
+  // synchronous driver wait then enforces host completion without Work's
+  // optional 10-ms polling loop. Explicit opt-in; async APIs are unchanged.
+  void allreduce(torch::Tensor& input) override {
+    if (native_collectives_) {
+      native_collectives_->allreduce(input);
+    } else {
+      ProcessGroup::allreduce(input);
+    }
+    finish_sync_collective();
+  }
+
+  void allgather(const torch::Tensor& input,
+                 std::vector<torch::Tensor>& outputs) override {
+    if (native_collectives_) {
+      CHECK_EQ(outputs.size(), world_size());
+      for (const auto& output : outputs) {
+        CHECK_EQ(output.device(), input.device());
+        CHECK_EQ(output.scalar_type(), input.scalar_type());
+        CHECK_EQ(output.sizes(), input.sizes());
+      }
+      torch::DeviceGuard guard(device());
+      torch::Tensor gathered = native_collectives_->allgather(input);
+      for (int32_t rank = 0; rank < world_size(); ++rank) {
+        outputs[rank].copy_(gathered[rank]);
+      }
+    } else {
+      ProcessGroup::allgather(input, outputs);
+    }
+    finish_sync_collective();
+  }
+
+  torch::Tensor allgather_base_sync(const torch::Tensor& input) override {
+    torch::Tensor output = native_collectives_
+                               ? native_collectives_->allgather(input)
+                               : ProcessGroup::allgather_base_sync(input);
+    finish_sync_collective();
+    return output;
+  }
+
+  void broadcast(torch::Tensor& input, int32_t root_rank = 0) override {
+    if (native_collectives_) {
+      native_collectives_->broadcast(input, root_rank);
+    } else {
+      ProcessGroup::broadcast(input, root_rank);
+    }
+  }
+
+  void reduce_scatter(const torch::Tensor& input,
+                      torch::Tensor& output) override {
+    if (native_collectives_) {
+      native_collectives_->reduce_scatter(input, output);
+    } else {
+      ProcessGroup::reduce_scatter(input, output);
+    }
+  }
+
   std::optional<torch::Tensor> allreduce_custom(
       torch::Tensor& input,
       const std::optional<torch::Tensor>& output = std::nullopt) {
@@ -186,7 +248,37 @@ class ProcessGroupImpl : public ProcessGroup {
   }
 
  private:
+  void init_native_collectives(int32_t rank,
+                               int32_t world_size,
+                               const std::string& group_name,
+                               const torch::Device& device,
+                               const c10::intrusive_ptr<c10d::Store>& store) {
+    const bool enabled =
+        util::get_bool_env("XLLM_MUSA_NATIVE_SYNC_COLLECTIVES", false);
+    const bool tp_only =
+        util::get_bool_env("XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY", false);
+    CHECK(!tp_only || enabled)
+        << "TP-only native collectives require native collectives enabled";
+    // C1 V4.1 reuses its full-world TP communicator for routed EP reductions.
+    // Avoid initializing unused duplicate native world/EP communicators;
+    // those groups retain their explicitly selected ProcessGroupMCCL path.
+    if (enabled && (!tp_only || group_name == "tp_group")) {
+      CHECK(!sync_collective_stream_)
+          << "Native graph collectives cannot use host stream synchronization";
+      native_collectives_ = std::make_unique<MusaNativeCollectives>(
+          rank, world_size, group_name, device, store);
+    }
+  }
+  void finish_sync_collective() const {
+    if (sync_collective_stream_) {
+      torch::DeviceGuard guard(device());
+      c10::musa::getCurrentMUSAStream(device().index()).synchronize();
+    }
+  }
+  const bool sync_collective_stream_ =
+      util::get_bool_env("XLLM_MUSA_SYNC_COLLECTIVE_STREAM", false);
   std::unique_ptr<MusaCustomAllReduce> custom_all_reduce_;
+  std::unique_ptr<MusaNativeCollectives> native_collectives_;
 };
 
 }  // namespace xllm

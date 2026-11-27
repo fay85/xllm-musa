@@ -27,6 +27,7 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/common/message.h"
+#include "core/framework/chat_template/tool_call_arguments.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
@@ -92,7 +93,7 @@ std::optional<std::string> join_message_texts(
 }  // namespace
 
 VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
-                                     JinjaChatTemplate* chat_template,
+                                     ChatTemplate* chat_template,
                                      const Tokenizer* tokenizer,
                                      const ModelArgs* model_args,
                                      const Options* options,
@@ -162,7 +163,9 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   }
   if (prompt_tokens.size() >= static_cast<size_t>(prompt_token_limit)) {
     LOG(ERROR) << "Prompt is too long: " << prompt_tokens.size();
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, "Prompt is too long");
+    callback(Status{StatusCode::INVALID_ARGUMENT,
+                    "Prompt is too long",
+                    FailureReason::PROMPT_TOO_LONG});
     return nullptr;
   }
 
@@ -229,16 +232,21 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                          outputs_callback,
                          sp.decode_address);
   req_state.include_stop_str_in_output = sp.include_stop_str_in_output;
+  req_state.timing = sp.timing;
 
   rate_limit_guard.dismiss();
   // add one sequence, rest will be added by scheduler
-  return std::make_shared<Request>(sp.request_id,
-                                   sp.x_request_id,
-                                   sp.x_request_time,
-                                   std::move(req_state),
-                                   sp.service_request_id,
-                                   sp.source_xservice_addr,
-                                   rate_limiter_);
+  auto request = std::make_shared<Request>(sp.request_id,
+                                           sp.x_request_id,
+                                           sp.x_request_time,
+                                           std::move(req_state),
+                                           sp.service_request_id,
+                                           sp.source_xservice_addr,
+                                           rate_limiter_);
+  if (sp.v2_attempt_seq.has_value()) {
+    request->set_v2_attempt_seq(*sp.v2_attempt_seq);
+  }
+  return request;
 }
 
 std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(
@@ -278,7 +286,7 @@ std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(
 std::shared_ptr<Request> VLMRequestFactory::create(
     std::vector<Message> messages,
     const RequestParams& sp,
-    std::string payload,
+    BinaryPayload payload,
     OutputCallback callback,
     bool use_prompt_as_is) {
   // Guard the rate-limit slot acquired at the service entry. The next hop
@@ -288,6 +296,14 @@ std::shared_ptr<Request> VLMRequestFactory::create(
       [this] { rate_limiter_->decrease_one_request(); });
 
   static MMInputTransfer mm_input_transfer;
+
+  Status arguments_status = validate_tool_call_arguments(messages);
+  if (!arguments_status.ok()) {
+    callback({std::move(arguments_status),
+              sp.service_request_id,
+              sp.source_xservice_addr});
+    return nullptr;
+  }
 
   MMInput mm_inputs(std::move(payload));
   Timer load_timer;

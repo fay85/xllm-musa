@@ -7,6 +7,9 @@ cc_library(
     api_service.h
     api_service_impl.h
     call.h
+    http_auth.h
+    http_request_body.h
+    public_error.h
     request_id.h
     request_admission.h
     chat_json_parser.h
@@ -43,6 +46,7 @@ cc_library(
     call.cpp
     request_id.cpp
     request_admission.cpp
+    rpc_request_metrics.cpp
     completion_service_impl.cpp
     rec_completion_service_impl.cpp
     chat_service_impl.cpp
@@ -63,6 +67,7 @@ cc_library(
     embedding_output_builder.cpp
   DEPS
     :master
+    :request_timing
     :chat_template
     :chat_template_base
     :util

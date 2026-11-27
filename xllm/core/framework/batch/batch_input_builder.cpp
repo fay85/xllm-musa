@@ -24,6 +24,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,7 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
 #if defined(USE_MUSA)
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "layers/common/attention_metadata.h"
 #endif
 #include "models/vlm/mposition/mposition.h"
@@ -213,8 +215,10 @@ BatchInputBuilder::BatchInputBuilder(
     const ModelArgs* args,
     BatchForwardType batch_forward_type,
     int32_t cp_size,
-    ThreadPool* thread_pool)
-    : sequences_(sequences),
+    ThreadPool* thread_pool,
+    bool commit_sequence_state)
+    : commit_sequence_state_(commit_sequence_state),
+      sequences_(sequences),
       allowed_max_tokens_(allowed_max_tokens),
       input_embeddings_vec_(input_embeddings_vec),
       mm_data_vec_(mm_data_vec),
@@ -228,6 +232,9 @@ BatchInputBuilder::BatchInputBuilder(
       cp_size_(1) {
   // Reserve space for better performance
   const size_t reserve_size = 1024;
+  if (!commit_sequence_state_) {
+    state_.sequence_updates.reserve(sequences.size() * 4);
+  }
   state_.flatten_tokens_vec.reserve(reserve_size);
   state_.flatten_positions_vec.reserve(reserve_size);
   state_.mrope_positions_vec.reserve(sequences.size());
@@ -251,16 +258,56 @@ BatchInputBuilder::BatchInputBuilder(
   state_.mtp_bootstrap_row_idxes.reserve(sequences.size());
   if (args_ != nullptr) {
     use_mrope_ = (args_->rope_scaling_rope_type() == "mrope");
+    if (util::is_deepseek_v41_model_type(args_->model_type()) &&
+        !args_->engram_layer_ids().empty()) {
+      const size_t depth =
+          static_cast<size_t>(std::max(args_->engram_max_ngram_size() - 1, 0));
+      state_.engram_lookback_token_ids.reserve(sequences.size() * depth);
+    }
   }
   write_block_ids_.clear();
   state_.batch_forward_type = batch_forward_type;
+}
+
+ForwardInput PreparedForwardInput::commit() && {
+  CHECK(!committed_) << "Prepared input may only be committed once";
+  committed_ = true;
+  auto& mm_data = input_.input_params.multimodal.mm_data;
+  if (mm_data.valid()) {
+    mm_data.batch(mm_data.mm_data_vec());
+  }
+  for (auto& update : sequence_updates_) {
+    update();
+  }
+  sequence_updates_.clear();
+  return std::move(input_);
+}
+
+void BatchInputBuilder::apply_or_defer(BuilderState& state,
+                                       std::function<void()> update) {
+  if (commit_sequence_state_) {
+    update();
+  } else {
+    state.sequence_updates.emplace_back(std::move(update));
+  }
+}
+
+PreparedForwardInput BatchInputBuilder::build_prepared_forward_input() {
+  CHECK(!commit_sequence_state_);
+  PreparedForwardInput prepared;
+  prepared.input_ = build_forward_input(/*num_decoding_tokens=*/0,
+                                        /*min_decoding_batch_size=*/0);
+  prepared.sequence_updates_ = std::move(state_.sequence_updates);
+  return prepared;
 }
 
 TransferKVInfo BatchInputBuilder::build_step_transfer_info(
     const TransferKVInfo& full_info,
     Sequence* sequence,
     uint32_t seq_len,
-    uint32_t kv_split_size) {
+    uint32_t kv_split_size,
+    bool commit_sequence_state,
+    std::vector<std::function<void()>>* sequence_updates) {
   CHECK(sequence != nullptr);
 
   TransferKVInfo info;
@@ -356,11 +403,18 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
     const size_t stable_end = static_cast<size_t>(seq_len / block_size);
     const size_t advanced_transfer_idx =
         std::max(next_transfer_idx, std::min(stable_end, map_end));
-    if (is_flat_kv) {
-      sequence->kv_state().advance_transfer_block_idx(advanced_transfer_idx);
-    } else {
-      sequence->kv_state().advance_group_transfer_block_idx(
-          block_type.value(), advanced_transfer_idx);
+    auto update = [sequence, is_flat_kv, block_type, advanced_transfer_idx] {
+      if (is_flat_kv) {
+        sequence->kv_state().advance_transfer_block_idx(advanced_transfer_idx);
+      } else {
+        sequence->kv_state().advance_group_transfer_block_idx(
+            block_type.value(), advanced_transfer_idx);
+      }
+    };
+    if (commit_sequence_state) {
+      update();
+    } else if (sequence_updates != nullptr) {
+      sequence_updates->emplace_back(std::move(update));
     }
     if (next_transfer_idx >= map_end || map_end <= remote_origin) {
       info.mappings.emplace_back(std::move(step_mapping));
@@ -421,9 +475,53 @@ ForwardInput BatchInputBuilder::build_forward_input(
     uint32_t num_decoding_tokens,
     uint32_t min_decoding_batch_size) {
   process_sequences();
+  log_duplicate_linear_write_slots();
   padding_decode_batch_size(num_decoding_tokens, min_decoding_batch_size);
 
   return state_to_forward_input();
+}
+
+void BatchInputBuilder::log_duplicate_linear_write_slots() const {
+  if (!args_ || !has_linear_attention_layers(*args_)) {
+    return;
+  }
+  std::unordered_map<int32_t, size_t> first_row_by_slot;
+  for (size_t row = 0; row < state_.linear_state_ids.size(); ++row) {
+    const int32_t write_slot = state_.linear_state_ids[row];
+    if (write_slot < 0 || write_slot == kPaddingLinearStateId) {
+      continue;
+    }
+    const auto [first, inserted] = first_row_by_slot.emplace(write_slot, row);
+    if (inserted) {
+      continue;
+    }
+    const size_t first_row = first->second;
+    const Sequence* first_sequence = sequences_[first_row];
+    const Sequence* sequence = sequences_[row];
+    const Slice<Block> first_blocks =
+        first_sequence->kv_state().blocks(BlockType::LINEAR);
+    const Slice<Block> blocks = sequence->kv_state().blocks(BlockType::LINEAR);
+    LOG(ERROR)
+        << "Duplicate LINEAR write slot before forward: batch=" << batch_id_
+        << " write=" << write_slot << " first_row=" << first_row
+        << " first_request=" << first_sequence->request_id()
+        << " first_seq=" << first_sequence->seq_id()
+        << " first_read=" << state_.linear_state_read_ids[first_row]
+        << " first_blocks=" << first_blocks.size() << " first_read_refs="
+        << (first_blocks.empty() ? 0 : first_blocks.front().ref_count())
+        << " first_write_refs="
+        << (first_blocks.empty() ? 0 : first_blocks.back().ref_count())
+        << " first_cached_tokens=" << first_sequence->kv_cache_tokens_num()
+        << " first_prefill=" << first_sequence->is_prefill_stage()
+        << " row=" << row << " request=" << sequence->request_id()
+        << " seq=" << sequence->seq_id()
+        << " read=" << state_.linear_state_read_ids[row]
+        << " blocks=" << blocks.size()
+        << " read_refs=" << (blocks.empty() ? 0 : blocks.front().ref_count())
+        << " write_refs=" << (blocks.empty() ? 0 : blocks.back().ref_count())
+        << " cached_tokens=" << sequence->kv_cache_tokens_num()
+        << " prefill=" << sequence->is_prefill_stage();
+  }
 }
 
 void BatchInputBuilder::process_sequences() {
@@ -470,6 +568,9 @@ void BatchInputBuilder::process_sequences_multithreaded() {
 
   for (auto& thread_state : thread_builder_states) {
     thread_state.batch_forward_type = state_.batch_forward_type;
+    if (!commit_sequence_state_) {
+      thread_state.sequence_updates.reserve(sequences_per_thread * 4);
+    }
     // Reserve per-thread scratch so parallel processing does not repeatedly
     // reallocate (which serializes on the allocator and erodes the speedup).
     thread_state.block_tables_vec.reserve(sequences_per_thread);
@@ -487,6 +588,18 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     thread_state.linear_state_read_ids.reserve(sequences_per_thread);
     thread_state.request_ids.reserve(sequences_per_thread);
     thread_state.extra_token_ids.reserve(sequences_per_thread);
+    size_t max_engram_history_per_sequence = 0;
+    if (args_ && !args_->engram_layer_ids().empty()) {
+      const size_t depth =
+          static_cast<size_t>(std::max(args_->engram_max_ngram_size() - 1, 0));
+      max_engram_history_per_sequence = 2 * depth;
+      if (util::is_deepseek_v41_model_type(args_->model_type())) {
+        thread_state.engram_lookback_token_ids.reserve(sequences_per_thread *
+                                                       depth);
+      }
+    }
+    thread_state.engram_history.reserve(sequences_per_thread *
+                                        max_engram_history_per_sequence);
     thread_state.scheduled_mm_data_vec.reserve(sequences_per_thread);
   }
 
@@ -536,11 +649,15 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   size_t total_seqs = 0;
   size_t total_slots = 0;
   size_t total_paged_indices = 0;
+  size_t total_engram_history = 0;
+  size_t total_engram_lookback = 0;
   for (const auto& state : thread_builder_states) {
     total_tokens += state.flatten_tokens_vec.size();
     total_seqs += state.block_tables_vec.size();
     total_slots += state.new_token_slot_ids.size();
     total_paged_indices += state.paged_kv_indices.size();
+    total_engram_history += state.engram_history.size();
+    total_engram_lookback += state.engram_lookback_token_ids.size();
   }
   state_.flatten_tokens_vec.reserve(total_tokens);
   if (!use_mrope_) {
@@ -563,12 +680,22 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   state_.linear_state_read_ids.reserve(total_seqs);
   state_.request_ids.reserve(total_seqs);
   state_.extra_token_ids.reserve(total_seqs);
+  state_.engram_history.reserve(total_engram_history);
+  state_.engram_lookback_token_ids.reserve(total_engram_lookback);
   state_.paged_kv_indices.reserve(total_paged_indices);
   state_.paged_kv_indptr.reserve(total_seqs + 1);
   state_.paged_kv_last_page_len.reserve(total_seqs);
 
+  size_t total_updates = 0;
+  for (const auto& state : thread_builder_states) {
+    total_updates += state.sequence_updates.size();
+  }
+  state_.sequence_updates.reserve(total_updates);
   // Merge results from all threads
   for (auto& state : thread_builder_states) {
+    for (auto& update : state.sequence_updates) {
+      state_.sequence_updates.emplace_back(std::move(update));
+    }
     state_.flatten_tokens_vec.insert(state_.flatten_tokens_vec.end(),
                                      state.flatten_tokens_vec.begin(),
                                      state.flatten_tokens_vec.end());
@@ -632,6 +759,10 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.num_computed_tokens.insert(state_.num_computed_tokens.end(),
                                       state.num_computed_tokens.begin(),
                                       state.num_computed_tokens.end());
+    state_.engram_lookback_token_ids.insert(
+        state_.engram_lookback_token_ids.end(),
+        state.engram_lookback_token_ids.begin(),
+        state.engram_lookback_token_ids.end());
     state_.is_prefilling.insert(state_.is_prefilling.end(),
                                 state.is_prefilling.begin(),
                                 state.is_prefilling.end());
@@ -677,6 +808,9 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.extra_token_ids.insert(state_.extra_token_ids.end(),
                                   state.extra_token_ids.begin(),
                                   state.extra_token_ids.end());
+    state_.engram_history.insert(state_.engram_history.end(),
+                                 state.engram_history.begin(),
+                                 state.engram_history.end());
     state_.mtp_shifted_token_ids.insert(state_.mtp_shifted_token_ids.end(),
                                         state.mtp_shifted_token_ids.begin(),
                                         state.mtp_shifted_token_ids.end());
@@ -769,6 +903,18 @@ void BatchInputBuilder::process_single_sequence(
   state.num_scheduled_tokens.emplace_back(static_cast<int32_t>(q_seq_len));
   state.num_computed_tokens.emplace_back(
       static_cast<int32_t>(n_kv_cache_tokens));
+  if (args_ != nullptr &&
+      util::is_deepseek_v41_model_type(args_->model_type()) &&
+      !args_->engram_layer_ids().empty()) {
+    CHECK_LE(n_kv_cache_tokens, n_tokens);
+    const int32_t depth = std::max(args_->engram_max_ngram_size() - 1, 0);
+    for (int32_t shift = 1; shift <= depth; ++shift) {
+      state.engram_lookback_token_ids.emplace_back(
+          n_kv_cache_tokens >= static_cast<uint32_t>(shift)
+              ? token_ids[n_kv_cache_tokens - shift]
+              : -1);
+    }
+  }
   state.is_prefilling.emplace_back(
       static_cast<uint8_t>(sequence->is_prefill_stage()));
   state.kv_cache_tokens_nums.emplace_back(n_kv_cache_tokens);
@@ -819,13 +965,53 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
 
   const auto& token_ids = sequence->tokens();
   const uint32_t n_tokens = token_ids.size();
+  if (args_ && !args_->engram_layer_ids().empty() &&
+      !sequence->is_prefill_stage() &&
+      !sequence->is_engram_history_restored() &&
+      n_kv_cache_tokens >= sequence->num_prompt_tokens()) {
+    const int32_t depth = std::max(args_->engram_max_ngram_size() - 1, 0);
+    const uint32_t start =
+        n_kv_cache_tokens -
+        std::min(n_kv_cache_tokens, static_cast<uint32_t>(depth));
+    const Slice<Block> blocks = sequence->kv_state().blocks(BlockType::SWA);
+    const size_t history_begin = state.engram_history.size();
+    // Decode SWA tables retain invalid placeholders for expired prompt blocks.
+    const auto live_block =
+        std::find_if(blocks.begin(), blocks.end(), [](const Block& block) {
+          return block.is_valid();
+        });
+    if (live_block != blocks.end() && live_block->size() > 0) {
+      const uint32_t block_size = live_block->size();
+      for (uint32_t position = start; position < n_kv_cache_tokens;
+           ++position) {
+        CHECK_LT(position, n_tokens)
+            << "Engram history position exceeds sequence token count";
+        // Logical SWA columns retain placeholders; modulo is currently a no-op.
+        // A bounded ring must use identical rotation and table width in Python.
+        const Block& block = blocks[(position / block_size) % blocks.size()];
+        if (!block.is_valid()) {
+          // Missing history is resolved with the model's pad token.
+          continue;
+        }
+        const int64_t slot = static_cast<int64_t>(block.id()) * block_size +
+                             position % block_size;
+        CHECK_LE(slot, std::numeric_limits<int32_t>::max());
+        state.engram_history.emplace_back(static_cast<int32_t>(slot));
+        state.engram_history.emplace_back(token_ids[position]);
+      }
+    }
+    if (state.engram_history.size() > history_begin) {
+      apply_or_defer(state,
+                     [sequence] { sequence->mark_engram_history_restored(); });
+    }
+  }
   const auto& sample_slots = sequence->sample_slots();
   size_t sample_slot_idx = 0;
 
   // Handle MRope positions
   if (use_mrope_) {
     state.mrope_positions_vec.emplace_back(
-        get_mrope_positions(sequence, n_kv_cache_tokens, seq_len));
+        get_mrope_positions(sequence, n_kv_cache_tokens, seq_len, state));
   }
 
   // Process real tokens
@@ -966,12 +1152,15 @@ void BatchInputBuilder::handle_sampling_parameters(Sequence* sequence,
 
 torch::Tensor BatchInputBuilder::get_mrope_positions(Sequence* sequence,
                                                      uint32_t start,
-                                                     uint32_t end) {
+                                                     uint32_t end,
+                                                     BuilderState& state) {
   if (sequence->stage() == SequenceStage::DECODE) {
     // The prefill-stage positions cache is no longer needed once decoding
     // starts; release it to bound memory during long decodes.
     if (sequence->mrope_positions().defined()) {
-      sequence->set_mrope_positions(torch::Tensor());
+      apply_or_defer(state, [sequence] {
+        sequence->set_mrope_positions(torch::Tensor());
+      });
     }
     const int32_t mrope_position_delta = sequence->get_mrope_position_delta();
     const size_t num_tokens = sequence->num_tokens();
@@ -987,8 +1176,13 @@ torch::Tensor BatchInputBuilder::get_mrope_positions(Sequence* sequence,
               args_->model_type());
       std::tuple<torch::Tensor, int32_t> result =
           generator->generate(sequence->tokens(), sequence->mm_data(), *args_);
-      sequence->set_mrope_position_delta(std::get<1>(result));
-      sequence->set_mrope_positions(std::get<0>(result));
+      auto positions = std::get<0>(result);
+      const int32_t delta = std::get<1>(result);
+      apply_or_defer(state, [sequence, positions, delta] {
+        sequence->set_mrope_position_delta(delta);
+        sequence->set_mrope_positions(positions);
+      });
+      return positions.slice(/*dim=*/1, start, end);
     }
     return sequence->mrope_positions().slice(/*dim=*/1, start, end);
   }
@@ -1005,7 +1199,9 @@ void BatchInputBuilder::setup_kv_cache_info(
   std::unordered_set<int32_t>& write_block_ids =
       write_block_ids_ptr ? *write_block_ids_ptr : write_block_ids_;
 
-  sequence->kv_state().incr_kv_cache_tokens_num(/*size=*/q_seq_len);
+  apply_or_defer(state, [sequence, q_seq_len] {
+    sequence->kv_state().incr_kv_cache_tokens_num(/*size=*/q_seq_len);
+  });
 
   const auto blocks = sequence->kv_state().blocks(BlockType::KV);
   if (sequence->kv_state().has_multi_block_export()) {
@@ -1033,7 +1229,9 @@ void BatchInputBuilder::setup_kv_cache_info(
           transfer_kv_info.value(),
           sequence,
           seq_len,
-          static_cast<uint32_t>(util::kv_split_size_effective()));
+          static_cast<uint32_t>(util::kv_split_size_effective()),
+          commit_sequence_state_,
+          &state.sequence_updates);
       const bool has_transfer =
           std::any_of(step_info.mappings.begin(),
                       step_info.mappings.end(),
@@ -1087,7 +1285,9 @@ void BatchInputBuilder::setup_kv_cache_info(
         transfer_kv_info.value(),
         sequence,
         seq_len,
-        static_cast<uint32_t>(util::kv_split_size_effective()));
+        static_cast<uint32_t>(util::kv_split_size_effective()),
+        commit_sequence_state_,
+        &state.sequence_updates);
     const bool has_transfer = std::any_of(step_info.mappings.begin(),
                                           step_info.mappings.end(),
                                           [](const KVTransferMapping& mapping) {
@@ -1194,6 +1394,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
       input_params.execution_batch.query_start_loc.back();
   input_params.execution_batch.num_computed_tokens =
       std::move(state_.num_computed_tokens);
+  input_params.embedding.engram_lookback_token_ids =
+      std::move(state_.engram_lookback_token_ids);
   CHECK_EQ(input_params.execution_batch.num_computed_tokens.size(),
            static_cast<size_t>(num_reqs));
   input_params.execution_batch.is_prefilling = std::move(state_.is_prefilling);
@@ -1250,8 +1452,13 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   batch_mm_data_vec.insert(batch_mm_data_vec.end(),
                            state_.scheduled_mm_data_vec.begin(),
                            state_.scheduled_mm_data_vec.end());
-  input_params.multimodal.mm_data.batch(batch_mm_data_vec);
+  input_params.multimodal.mm_data.batch(
+      std::move(batch_mm_data_vec),
+      /*materialize_tensors=*/commit_sequence_state_);
 
+#if defined(USE_MUSA)
+  const MusaTpCaptureReadLock tp_capture_lock(Platform::current_device());
+#endif
   // Setup block tables
   // DFlash2 checks future capacity before prelaunch. Keep a missing page
   // distinct from the valid physical block 0.
@@ -1289,6 +1496,7 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   }
   input_params.embedding.request_ids = std::move(state_.request_ids);
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
+  input_params.embedding.engram_history = std::move(state_.engram_history);
   if (!state_.mtp_shifted_token_ids.empty()) {
     // Write both the upstream "root" path (consumed by non-CP MTP code paths
     // and by the existing shm serializer) and the CP-specific embedding path
@@ -1306,7 +1514,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
     input_params.embedding.mtp_bootstrap_embeddings =
         torch::cat(state_.mtp_bootstrap_embeddings, /*dim=*/0);
     for (Sequence* sequence : sequences_) {
-      sequence->clear_mtp_bootstrap_embedding();
+      apply_or_defer(state_,
+                     [sequence] { sequence->clear_mtp_bootstrap_embedding(); });
     }
   }
   input_params.meta.batch_id = batch_id_;
@@ -1401,7 +1610,9 @@ void BatchInputBuilder::process_swap_block_infos(ForwardInput& forward_input) {
   }
 
   auto& input_params = forward_input.input_params;
-  auto& swap_blocks = *swap_block_transfer_infos_;
+  // Only the generated kernel input needs sorted sources; no consumer relies
+  // on the Batch's original ordering. Keep it unchanged during previews.
+  auto swap_blocks = *swap_block_transfer_infos_;
   if (::xllm::BeamSearchConfig::get_instance().enable_block_copy_kernel()) {
     std::sort(swap_blocks.begin(),
               swap_blocks.end(),
@@ -1449,17 +1660,24 @@ void BatchInputBuilder::process_multi_modal_inputs(Sequence* sequence,
                                                    int32_t seq_index,
                                                    BuilderState* state_ptr) {
   BuilderState& state = state_ptr ? *state_ptr : state_;
-  MMData& mm_data = sequence->mutable_mm_data();
-  if ((sequence->stage() != SequenceStage::DECODE) && mm_data.valid()) {
-    UpdateMMItemScheduleStateVisitor visitor(
-        n_kv_cache_tokens, q_seq_len, seq_index);
-    mm_data.foreach (visitor);
-    if (visitor.mm_data_items_.empty()) {
-      return;
-    }
-    MMData scheduled_mm_data(visitor.scheduled_type_,
-                             std::move(visitor.mm_data_items_));
-    state.scheduled_mm_data_vec.emplace_back(std::move(scheduled_mm_data));
+  if (sequence->stage() == SequenceStage::DECODE ||
+      !sequence->mm_data().valid()) {
+    return;
   }
+  // The scheduling visitor updates item indices and ranges. Stage those
+  // updates on a shallow metadata copy, sharing the original tensor storage.
+  MMData mm_data = sequence->mm_data();
+  UpdateMMItemScheduleStateVisitor visitor(
+      n_kv_cache_tokens, q_seq_len, seq_index);
+  mm_data.foreach (visitor);
+  if (visitor.mm_data_items_.empty()) {
+    return;
+  }
+  apply_or_defer(state, [sequence, mm_data = std::move(mm_data)]() mutable {
+    sequence->mutable_mm_data() = std::move(mm_data);
+  });
+  MMData scheduled_mm_data(visitor.scheduled_type_,
+                           std::move(visitor.mm_data_items_));
+  state.scheduled_mm_data_vec.emplace_back(std::move(scheduled_mm_data));
 }
 }  // namespace xllm

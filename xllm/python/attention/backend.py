@@ -271,6 +271,15 @@ class MlaIndexContext:
     kpool_query_lens: Sequence[int] = ()
     kpool_query_lens_device: torch.Tensor | None = None
     kpool_cache_triton_compatible: bool = False
+    # Per-STEP cache for the CP per-segment quant tiling metadata. ``cp_context``
+    # is rebuilt per forward and the backend clears the cache in ``prepare()``,
+    # so one entry is live per prefill step: the per-segment seq lengths and
+    # their maxima are identical for every indexer layer in that step, and only
+    # a sliced (partitioned) call can build this metadata — the backend's
+    # full-stream ``get_quant_indexer_metadata`` describes the unpartitioned seq
+    # tensors and must not be reused here. ``None`` on backends that do not
+    # expose it; callers then fall back to the direct kernel call.
+    get_cp_quant_indexer_metadata: Callable[..., torch.Tensor] | None = None
     # True only when the index cache really needs shard-aware views (an
     # owner-sharded cache in sharded mode, a physically full replica that
     # still reads through page-expanded tables in replicated mode); the
@@ -317,7 +326,20 @@ class CsaIndexContext:
     qli_metadata: torch.Tensor | None
 
 
+@dataclass(frozen=True)
+class MlaUnabsorbedPrefill:
+    """Expanded MLA projections for a full prefill without cached prefix."""
+
+    query_nope: torch.Tensor
+    key_nope: torch.Tensor
+    value: torch.Tensor
+
+
 class AttentionBackend(ABC):
+    def set_device_only_decode_inputs(self, enabled: bool, query_width: int) -> None:
+        if enabled:
+            raise NotImplementedError("This attention backend does not support device-only decode inputs")
+
     def reset_forward(self, metadata: AttentionMetadata | None = None) -> None:
         """Reset request-owned state before a model attaches current inputs."""
         del metadata
@@ -369,6 +391,7 @@ class AttentionBackend(ABC):
         layer: Attention,
         topk: torch.Tensor | None = None,
         cache_is_preprocessed: bool = False,
+        unabsorbed_prefill: MlaUnabsorbedPrefill | None = None,
     ) -> torch.Tensor:
         """Absorbed-MLA attention over paged latent (nope) + rope caches.
 
@@ -376,6 +399,10 @@ class AttentionBackend(ABC):
         provided, dispatches to the sparse SFA path driven by an optional
         LightningIndexer; otherwise a dense MLA path is requested. Backends
         that do not implement MLA raise.
+
+        ``unabsorbed_prefill`` explicitly requests expanded K/V for full
+        prefill and returns ``[T, H, value_dim]`` instead; the caller must not
+        apply ``W_UV`` again. Existing callers leave this argument unset.
         """
         raise NotImplementedError(f"{type(self).__name__} does not support MLA")
 

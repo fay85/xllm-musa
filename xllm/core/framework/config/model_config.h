@@ -42,6 +42,11 @@ class ModelConfig final {
   void normalize_cpp_chat_template(const std::string& model_type);
 
   [[nodiscard]] static bool is_python_model_impl(std::string_view model_impl);
+  // Single normalization point for the model_impl option: maps ""/"native" to
+  // "native" and "python"/"py" to "python". Returns std::nullopt for anything
+  // else so callers can reject with their own error channel (CHECK, LOG, ...).
+  [[nodiscard]] static std::optional<std::string> normalize_model_impl(
+      std::string_view model_impl);
   [[nodiscard]] static std::optional<std::string>
   validate_python_speculative_decode(std::string_view model_impl,
                                      std::string_view model_type,
@@ -62,6 +67,7 @@ class ModelConfig final {
          "tool_call_parser",
          "enable_qwen3_reranker",
          "engram_config",
+         "enable_swa_bounded_replay",
          "flashinfer_workspace_buffer_size",
          "use_cpp_chat_template"}};
     return kOptionCategory;
@@ -92,6 +98,9 @@ class ModelConfig final {
   // Python executor verbatim; parsing/validation lives there
   // (xllm/python/models/engram_config.py). "{}" disables both switches.
   PROPERTY(std::string, engram_config) = "{}";
+
+  // Lossy V4.1 prefill experiment; enabled only by explicit runtime opt-in.
+  PROPERTY(bool, enable_swa_bounded_replay) = false;
 
   PROPERTY(int32_t, flashinfer_workspace_buffer_size) = 128 * 1024 * 1024;
 

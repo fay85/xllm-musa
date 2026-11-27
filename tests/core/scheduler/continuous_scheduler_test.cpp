@@ -3,6 +3,7 @@
 #include <absl/time/clock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <future>
@@ -14,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "api_service/call.h"
+#include "common/metrics.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/rec_config.h"
@@ -21,7 +24,9 @@
 #include "core/framework/config/speculative_config.h"
 #include "distributed_runtime/engine.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "scheduler/async_response_processor.h"
 #include "scheduler_factory.h"
+#include "util/scope_guard.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -105,7 +110,8 @@ class FakeEngine : public Engine {
              int32_t block_size,
              bool enable_prefix_cache = false,
              bool enable_linear_attention = false,
-             InstanceRole instance_role = InstanceRole::DEFAULT)
+             InstanceRole instance_role = InstanceRole::DEFAULT,
+             std::optional<int32_t> linear_state_num_slots = std::nullopt)
       : prefix_cache_config_(
             KVCacheConfig::get_instance().enable_prefix_cache(),
             enable_prefix_cache) {
@@ -117,9 +123,9 @@ class FakeEngine : public Engine {
     opt.instance_is_decode(instance_role == InstanceRole::DECODE);
     if (enable_linear_attention) {
       model_args_.layer_types({"linear_attention"});
-      // The unified linear-state slot pool needs a positive physical capacity;
-      // size it generously so tests never hit slot pressure.
-      opt.linear_state_num_slots_ = num_blocks + 2;
+      // Default to generous capacity unless a test exercises slot pressure.
+      opt.linear_state_num_slots_ =
+          linear_state_num_slots.value_or(num_blocks + 2);
     }
     runtime::Options options;
     options.enable_prefix_cache(enable_prefix_cache)
@@ -167,6 +173,11 @@ class TestContinuousScheduler final : public ContinuousScheduler {
   TestContinuousScheduler(Engine* engine, const Options& options)
       : ContinuousScheduler(engine, options) {}
 
+  void complete_request(const std::shared_ptr<Request>& request) {
+    response_processor_->process_completed_request(request);
+    response_processor_->wait_completion();
+  }
+
   void reject_stream(const std::shared_ptr<Request>& request) {
     response_processor_->process_stream_request(request);
     response_processor_->wait_completion();
@@ -179,6 +190,28 @@ class TestContinuousScheduler final : public ContinuousScheduler {
   }
 
   size_t scheduler_queue_size() { return request_queue_.size(); }
+
+  void report_queues() { report_request_queue_metrics(); }
+  void set_extra_queue(size_t count, bool report = true) {
+    extra_queue_size_ = count;
+    report_extra_queue_ = report;
+  }
+  void populate_observed_queues(
+      const std::vector<std::shared_ptr<Request>>& requests) {
+    prefill_queue_->push(requests[0]);
+    chunk_queue_->push(requests[1]);
+    decode_queue_->push(requests[2]);
+    unified_queue_.emplace_back(requests[3]);
+    decode_restore_waiting_.emplace_back(
+        DecodeRestoreEntry{requests[4], absl::Now()});
+  }
+  void clear_observed_queues() {
+    prefill_queue_->pop_top();
+    chunk_queue_->pop_top();
+    decode_queue_->pop_top();
+    unified_queue_.clear();
+    decode_restore_waiting_.clear();
+  }
 
   bool enqueue_direct(std::shared_ptr<Request> request) {
     return request_queue_.write(std::move(request));
@@ -199,6 +232,18 @@ class TestContinuousScheduler final : public ContinuousScheduler {
   int32_t reserved_speculative_tokens() const {
     return min_speculative_tokens_required_;
   }
+
+ protected:
+  void append_request_queue_metrics(
+      std::vector<std::pair<std::string, size_t>>& queues) override {
+    if (report_extra_queue_) {
+      queues.emplace_back("test_extension", extra_queue_size_);
+    }
+  }
+
+ private:
+  size_t extra_queue_size_ = 0;
+  bool report_extra_queue_ = false;
 };
 
 ContinuousScheduler::Options create_scheduler_options(
@@ -358,7 +403,8 @@ std::vector<std::shared_ptr<Request>> generate_request(
 std::shared_ptr<Request> generate_request_with_prompt_tokens(
     const std::vector<int32_t>& prompt_token_ids,
     int32_t max_tokens,
-    int32_t max_context_len) {
+    int32_t max_context_len,
+    const std::string& service_request_id = "1") {
   RequestSamplingParam sampling_param;
   SchedulerParam scheduler_param;
 
@@ -383,7 +429,51 @@ std::shared_ptr<Request> generate_request_with_prompt_tokens(
                          nullptr,
                          nullptr);
 
-  return std::make_shared<Request>("1", "1", "1", std::move(req_state), "1");
+  return std::make_shared<Request>(
+      "1", "1", "1", std::move(req_state), service_request_id);
+}
+
+TEST(AsyncResponseProcessorTest, MixedRequestsKeepTheirOwnRoutes) {
+  for (const bool stream : {false, true}) {
+    FakeTokenizer tokenizer;
+    AsyncResponseProcessor processor(
+        &tokenizer,
+        std::nullopt,
+        /*enable_service_routing=*/true,
+        /*disable_log_stats=*/true,
+        [](std::shared_ptr<Request> /*unused*/) {});
+    auto direct = generate_request_with_prompt_tokens(
+        {1, 2}, 1, 32, /*service_request_id=*/"");
+    auto service = generate_request_with_prompt_tokens(
+        {1, 2}, 1, 32, /*service_request_id=*/"service-1");
+    direct->state().stream = stream;
+    service->state().stream = stream;
+    direct->set_cancel();
+    service->set_cancel();
+    std::atomic<int32_t> direct_outputs{0};
+    std::atomic<int32_t> service_outputs{0};
+    direct->state().output_func = [&](const RequestOutput& output) {
+      EXPECT_TRUE(output.service_request_id.empty());
+      ++direct_outputs;
+      return true;
+    };
+    service->state().outputs_func =
+        [&](const std::vector<RequestOutput>& outputs) {
+          EXPECT_EQ(outputs.size(), 1u);
+          EXPECT_EQ(outputs.front().service_request_id, "service-1");
+          ++service_outputs;
+          return std::vector<bool>{true};
+        };
+    std::vector<std::shared_ptr<Request>> requests{direct, service};
+    if (stream) {
+      processor.process_stream_requests(requests);
+    } else {
+      processor.process_completed_requests(requests);
+    }
+    processor.wait_completion();
+    EXPECT_EQ(direct_outputs.load(), 1);
+    EXPECT_EQ(service_outputs.load(), 1);
+  }
 }
 
 std::shared_ptr<Request> generate_request_with_best_of(
@@ -391,8 +481,12 @@ std::shared_ptr<Request> generate_request_with_best_of(
     int32_t max_tokens,
     int32_t max_context_len,
     size_t n,
-    size_t best_of) {
+    size_t best_of,
+    bool stream = false,
+    bool overlap = false,
+    const OutputCallback& callback = nullptr) {
   RequestSamplingParam sampling_param;
+  sampling_param.logprobs = best_of > n;
   SchedulerParam scheduler_param;
 
   StoppingChecker stopping_checker;
@@ -409,11 +503,11 @@ std::shared_ptr<Request> generate_request_with_best_of(
                          n,
                          best_of,
                          false,
+                         stream,
                          false,
                          false,
-                         false,
-                         false,
-                         nullptr,
+                         overlap,
+                         callback,
                          nullptr);
 
   return std::make_shared<Request>("1", "1", "1", std::move(req_state), "1");
@@ -440,6 +534,233 @@ void make_request_decode_ready(const std::shared_ptr<Request>& request) {
     Token token(1);
     seq->append_token(token);
   }
+}
+
+namespace {
+class ResponseErrorCall final : public Call {
+ public:
+  explicit ResponseErrorCall(brpc::Controller* controller) : Call(controller) {
+    record_error(Status(StatusCode::UNKNOWN, "response serialization failed"));
+  }
+
+  bool is_disconnected() const override { return false; }
+};
+
+class RequestTokenResponseTest : public ::testing::Test {
+ protected:
+  FakeTokenizer tokenizer_;
+  AsyncResponseProcessor processor_{
+      &tokenizer_,
+      std::nullopt,
+      /*enable_service_routing=*/true,
+      /*disable_log_stats=*/true,
+      [](std::shared_ptr<Request> request) { request->set_cancel(); }};
+};
+}  // namespace
+
+TEST_F(RequestTokenResponseTest, CountsOnlySubmittedSelectedTokens) {
+  enum class Admission { ONLINE, WARMUP, OFFLINE };
+  struct TestCase {
+    bool stream;
+    size_t best_of;
+    bool submitted;
+    bool partial;
+    bool cancel;
+    uint64_t expected;
+    Admission admission = Admission::ONLINE;
+    bool response_error = false;
+  };
+  const TestCase cases[] = {
+      {false, 2, false, false, false, 0},
+      {false, 3, true, false, false, 6},
+      {true, 2, true, false, false, 6},
+      {true, 2, false, true, false, 3},
+      {true, 2, true, false, true, 6},
+      {false, 2, true, false, false, 0, Admission::WARMUP},
+      {false, 2, true, false, false, 0, Admission::OFFLINE},
+      {false, 2, true, false, false, 0, Admission::ONLINE, true}};
+  for (const TestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.expected);
+    // Use the production callback alias at the RequestState conversion
+    // boundary.
+    OutputCallback callback = [&test_case](const RequestOutput& output) {
+      if (test_case.partial && !output.outputs.empty()) {
+        output.token_submission_tracked = true;
+        output.outputs.front().token_submission_confirmed = true;
+      }
+      return test_case.submitted;
+    };
+    auto request = generate_request_with_best_of({1, 2, 3},
+                                                 /*max_tokens=*/64,
+                                                 /*max_context_len=*/128,
+                                                 /*n=*/2,
+                                                 test_case.best_of,
+                                                 test_case.stream,
+                                                 /*overlap=*/test_case.stream,
+                                                 callback);
+    brpc::Controller controller;
+    ResponseErrorCall error_call(&controller);
+    if (test_case.response_error) {
+      request->state().call_ = &error_call;
+    }
+    const double input_before = COUNTER_VALUE(request_input_tokens_total);
+    const double output_before = COUNTER_VALUE(request_output_tokens_total);
+    request->state().is_graph_warmup = test_case.admission == Admission::WARMUP;
+    request->state().scheduler_param.offline =
+        test_case.admission == Admission::OFFLINE;
+    request->record_token_admission();
+    request->reset();
+    request->record_token_admission();
+    request->expand_sequences(/*share_prefix=*/false);
+    for (int32_t i = 0; i < 3; ++i) {
+      make_request_decode_ready(request);
+    }
+    if (!test_case.cancel) {
+      for (const auto& sequence : request->sequences()) {
+        sequence->append_token(/*token_id=*/-1);
+        sequence->append_token(/*token_id=*/-1);
+      }
+    }
+    if (test_case.stream) {
+      processor_.process_stream_request(request);
+      processor_.wait_completion();
+      request->reset();
+      request->record_token_admission();
+      for (const auto& sequence : request->sequences()) {
+        EXPECT_EQ(sequence->num_committed_generated_tokens(), 3u);
+        // Simulate KV restoration before the next decode after preemption.
+        sequence->kv_state().set_kv_cache_tokens_num(sequence->num_tokens());
+      }
+    }
+    if (test_case.cancel) {
+      request->state().output_func = [](const RequestOutput&) { return false; };
+      for (const auto& sequence : request->sequences()) {
+        sequence->kv_state().set_kv_cache_tokens_num(sequence->num_tokens());
+        const Token token(/*token_id=*/1);
+        sequence->append_token(token);
+      }
+      processor_.process_stream_request(request);
+      processor_.wait_completion();
+      EXPECT_TRUE(request->cancelled());
+    }
+    for (const auto& sequence : request->sequences()) {
+      sequence->finish();
+    }
+    processor_.process_completed_request(request);
+    processor_.wait_completion();
+    EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before,
+              test_case.admission == Admission::ONLINE ? 3 : 0);
+    EXPECT_EQ(COUNTER_VALUE(request_output_tokens_total) - output_before,
+              test_case.expected);
+  }
+}
+
+TEST_F(RequestTokenResponseTest, BatchStreamingUsesEachSubmissionStatus) {
+  std::vector<std::shared_ptr<Request>> requests;
+  requests.reserve(2);
+  const double input_before = COUNTER_VALUE(request_input_tokens_total);
+  const double output_before = COUNTER_VALUE(request_output_tokens_total);
+  for (int32_t index = 0; index < 2; ++index) {
+    auto request = generate_request_with_best_of({1, 2, 3},
+                                                 /*max_tokens=*/64,
+                                                 /*max_context_len=*/128,
+                                                 /*n=*/1,
+                                                 /*best_of=*/1,
+                                                 /*stream=*/true);
+    request->record_token_admission();
+    for (int32_t token = 0; token < index + 2; ++token) {
+      make_request_decode_ready(request);
+    }
+    request->state().outputs_func =
+        [](const std::vector<RequestOutput>& outputs) {
+          EXPECT_EQ(outputs.size(), 2u);
+          for (const RequestOutput& output : outputs) {
+            EXPECT_FALSE(output.finished_on_prefill_instance);
+          }
+          return std::vector<bool>{true, false};
+        };
+    requests.emplace_back(std::move(request));
+  }
+  std::vector<std::shared_ptr<Request>> pending = requests;
+  processor_.batch_process_stream_requests(pending);
+  processor_.wait_completion();
+  EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before, 6);
+  EXPECT_EQ(COUNTER_VALUE(request_output_tokens_total) - output_before, 2);
+  EXPECT_FALSE(requests[0]->cancelled());
+  EXPECT_TRUE(requests[1]->cancelled());
+}
+
+TEST_F(RequestTokenResponseTest, PDCountsPromptAndCompletionOnce) {
+  for (const size_t n : {1u, 2u}) {
+    for (const bool stream : {false, true}) {
+      auto prefill = generate_request_with_best_of(
+          {1, 2, 3}, /*max_tokens=*/64, /*max_context_len=*/128, n, n, stream);
+      auto decode = generate_request_with_best_of(
+          {1, 2, 3}, /*max_tokens=*/64, /*max_context_len=*/128, n, n, stream);
+      prefill->state().output_func = decode->state().output_func =
+          [](const RequestOutput&) { return true; };
+      const double input_before = COUNTER_VALUE(request_input_tokens_total);
+      const double output_before = COUNTER_VALUE(request_output_tokens_total);
+      prefill->record_token_admission();
+      decode->enable_forwarded_token_output();
+      decode->record_token_admission();
+      // Prefill hands off index 0 only; Decode generates the other outputs.
+      ASSERT_EQ(prefill->sequences().size(), 1u);
+      decode->expand_sequences(/*share_prefix=*/false);
+      make_request_decode_ready(prefill);
+      for (int32_t i = 0; i < 6; ++i) {
+        make_request_decode_ready(decode);
+      }
+      if (stream) {
+        processor_.process_stream_request(prefill);
+        processor_.wait_completion();
+        decode->sequences()[0]->enable_checking_prefill_token();
+        processor_.process_stream_request(decode);
+      } else {
+        processor_.process_completed_request(prefill, /*terminal=*/false);
+        processor_.wait_completion();
+        for (const auto& sequence : decode->sequences()) {
+          sequence->finish();
+        }
+        processor_.process_completed_request(decode);
+      }
+      processor_.wait_completion();
+      EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before, 3);
+      EXPECT_EQ(COUNTER_VALUE(request_output_tokens_total) - output_before,
+                6 * n);
+    }
+  }
+}
+
+TEST_F(RequestTokenResponseTest, FilteredBatchUsesTheMatchingSubmissionStatus) {
+  auto requests = generate_request({3, 3, 3},
+                                   {64, 64, 64},
+                                   std::nullopt,
+                                   std::nullopt,
+                                   std::nullopt,
+                                   std::nullopt,
+                                   /*max_context_len=*/128);
+  // Distinct lengths expose status/index mixups after filtering.
+  make_request_decode_ready(requests[1]);
+  make_request_decode_ready(requests[2]);
+  make_request_decode_ready(requests[2]);
+  for (const auto& request : requests) {
+    make_request_decode_ready(request);
+    request->sequences()[0]->finish();
+    request->record_token_admission();
+  }
+  requests[0]->state().output_func = [](const RequestOutput&) { return true; };
+  requests[0]->state().outputs_func =
+      [](const std::vector<RequestOutput>& outputs) {
+        EXPECT_EQ(outputs.size(), 2u);
+        return std::vector<bool>{true, false};
+      };
+  processor_.process_completed_request(requests[0]);
+  processor_.wait_completion();
+  const double before = COUNTER_VALUE(request_output_tokens_total);
+  processor_.batch_process_completed_requests(requests);
+  processor_.wait_completion();
+  EXPECT_EQ(COUNTER_VALUE(request_output_tokens_total) - before, 2);
 }
 
 void set_chunk_kv(const std::shared_ptr<Request>& request, size_t kv_tokens) {
@@ -787,6 +1108,8 @@ TEST(ContinuousSchedulerTest, DecodeLinearEnablesInBatchPrefixReuse) {
   ScopedConfigValue<bool> xtensor(
       KVCacheConfig::get_instance().enable_xtensor(), false);
   FakeEngine engine(32, 4, true, true, InstanceRole::DECODE);
+  // Decode keeps KV prefix reuse. LINEAR checkpoints are not published on
+  // this role, and the prefill cap below stays off for DECODE.
   ContinuousScheduler::Options options =
       create_scheduler_options(16, 4, 0, 4, 1);
   options.instance_role(InstanceRole::DECODE).enable_disagg_pd(true);
@@ -862,7 +1185,7 @@ TEST(ContinuousSchedulerTest, CancelledOverlapRequestReleasesBeforeResult) {
 // M11.5 scheduler-overlap prework: block-lifecycle ordering when a request
 // finishes inside the deferred output processing of an overlapped step.
 //
-// The timeline this pins (step_with_schedule_overlap, one step scheduled in
+// The non-PD timeline (step_with_schedule_overlap, one step scheduled in
 // advance):
 //   step N    : batch B_N dispatched while B_{N-1} runs on the device; the
 //               deferred processing of B_{N-1} commits the request's last
@@ -874,16 +1197,6 @@ TEST(ContinuousSchedulerTest, CancelledOverlapRequestReleasesBeforeResult) {
 //               (copied at step N's tail) keeps the request object alive
 //               until this collection completes.
 //
-// The early block free is safe for a non-DFlash2 overlap step because every
-// device access to KV/LINEAR cache tensors is enqueued on the per-worker
-// compute stream in step-task order (single-threaded WorkerImpl task pool,
-// worker_impl.h; LLMWorkerImpl::step_for_schedule_overlap chains the deferred
-// linear-state restore and the step on compute_stream_), so a freed block
-// reallocated into the next batch is only written by device work ordered
-// after the in-flight step. DFlash2's prelaunch enqueues KV writes one
-// additional step ahead, outside this FIFO window, so finish_draft_prelaunch
-// retires those writes before returning accepted tokens. The real-device
-// fence and subsequent reuse are covered by dflash2_prelaunch_lifecycle_test.
 // ===========================================================================
 
 class OverlapFinishEngine final : public FakeEngine {
@@ -928,12 +1241,10 @@ class OverlapFinishEngine final : public FakeEngine {
       for (Sequence* sequence : batch.get_sequences()) {
         collected_blocks_[sequence->request_id()].emplace_back(
             block_ids(*sequence));
-        if (sequence->finished()) {
-          // collect_finished has freed the finished request's blocks. The
-          // scheduler snapshot must still keep the sequence object alive.
+        if (sequence->finished() || sequence->cancelled()) {
           dispatches_at_finished_collection_ = step_calls_;
-          EXPECT_EQ(sequence->kv_cache_tokens_num(), 0u);
           EXPECT_FALSE(sequence->has_any_blocks());
+          EXPECT_EQ(sequence->kv_cache_tokens_num(), 0);
         } else {
           EXPECT_TRUE(sequence->has_any_blocks());
         }
@@ -1045,14 +1356,23 @@ TEST(ContinuousSchedulerTest, OverlapFinishedRequestOutlivesInflightResult) {
             initial_free_blocks);
 }
 
-TEST(ContinuousSchedulerTest,
-     OverlapMixedBatchReusesFinishedBlocksBeforeInflightCollection) {
+class ContinuousSchedulerOverlapRetentionTest
+    : public ::testing::TestWithParam<std::pair<bool, bool>> {};
+
+TEST_P(ContinuousSchedulerOverlapRetentionTest,
+       MixedBatchRetainsBlocksUntilInflightCollection) {
+  const bool pd_decode = GetParam().first;
+  const bool cancel_request = GetParam().second;
   ScopedConfigValue<bool> overlap(
       SchedulerConfig::get_instance().enable_schedule_overlap(), true);
   OverlapFinishEngine engine(/*block_size=*/128);
   ContinuousScheduler::Options options =
       create_scheduler_options(16, 4, 0, 4, 1);
   options.enable_schedule_overlap(true);
+  if (pd_decode) {
+    options.enable_disagg_pd(true);
+    options.instance_role(InstanceRole::DECODE);
+  }
   TestContinuousScheduler scheduler(&engine, options);
   const auto make_request = [](const std::string& id, int32_t max_tokens) {
     const std::vector<int32_t> prompt{1, 2, 3, 4};
@@ -1078,8 +1398,8 @@ TEST(ContinuousSchedulerTest,
         /*outputs_func=*/nullptr);
     return std::make_shared<Request>(id, id, id, std::move(state), id);
   };
-  auto ending = make_request("ending", 1);
-  auto continuing = make_request("continuing", 3);
+  auto ending = make_request("ending", cancel_request ? 32 : 1);
+  auto continuing = make_request("continuing", 2);
   const std::weak_ptr<Request> ending_watch = ending;
   const std::weak_ptr<Request> continuing_watch = continuing;
   const size_t initial_free_blocks =
@@ -1096,12 +1416,13 @@ TEST(ContinuousSchedulerTest,
   scheduler.step(absl::ZeroDuration());
   ASSERT_FALSE(ending_watch.expired());
   ASSERT_FALSE(continuing_watch.expired());
+  if (cancel_request) {
+    ending_watch.lock()->set_cancel();
+  }
   auto replacement = make_request("replacement", 1);
   const std::weak_ptr<Request> replacement_watch = replacement;
   scheduler.add_request(replacement);
   replacement.reset();
-  // Reclaim the ending request's block and dispatch the replacement before
-  // collecting the old mixed batch. Its finished sequence remains readable.
   scheduler.step(absl::ZeroDuration());
 
   const auto& ending_dispatches = engine.dispatched_blocks("ending");
@@ -1110,10 +1431,8 @@ TEST(ContinuousSchedulerTest,
   ASSERT_EQ(ending_dispatches.size(), 2u);
   ASSERT_EQ(ending_dispatches.front().size(), 1u);
   ASSERT_EQ(replacement_dispatches.size(), 1u);
-  // The replacement's dispatch must already have happened when the finished
-  // row of the previous batch is collected.
   EXPECT_EQ(engine.dispatches_at_finished_collection(), 3u);
-  EXPECT_EQ(replacement_dispatches.front(), ending_dispatches.front());
+  EXPECT_NE(replacement_dispatches.front(), ending_dispatches.front());
   const auto& ending_collections = engine.collected_blocks("ending");
   ASSERT_EQ(ending_collections.size(), 2u);
   EXPECT_EQ(ending_collections.front(), ending_dispatches.front());
@@ -1143,6 +1462,13 @@ TEST(ContinuousSchedulerTest,
   EXPECT_EQ(engine.block_manager_pool()->num_free_blocks().front(),
             initial_free_blocks);
 }
+
+INSTANTIATE_TEST_SUITE_P(FinishedAndCancelled,
+                         ContinuousSchedulerOverlapRetentionTest,
+                         ::testing::Values(std::make_pair(false, false),
+                                           std::make_pair(false, true),
+                                           std::make_pair(true, false),
+                                           std::make_pair(true, true)));
 
 TEST(ContinuousSchedulerFactoryTest,
      ChunkedPrefillWithoutSPCreatesContinuousScheduler) {
@@ -1206,6 +1532,7 @@ TEST(ContinuousSchedulerTest,
 }
 
 TEST(ContinuousSchedulerTest, PrefetchCompletesBeforeSchedulerQueueAdmission) {
+  const double input_before = COUNTER_VALUE(request_input_tokens_total);
   ContinuousScheduler::Options options =
       create_scheduler_options(64, 4, 0, 64, 1);
   auto engine = std::make_unique<FakeEngine>(64, 32);
@@ -1222,6 +1549,15 @@ TEST(ContinuousSchedulerTest, PrefetchCompletesBeforeSchedulerQueueAdmission) {
                        /*max_context_len=*/30000)[0];
 
   ASSERT_TRUE(scheduler->add_request(request));
+  EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before, 8);
+  scheduler->report_queues();
+  auto* prefetch_gauge =
+      MULTI_GAUGE_scheduler_queue_requests.get_stats({"prefetch", "0"});
+  ASSERT_NE(prefetch_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(prefetch_gauge->get_value(), 1.0);
+  auto* waiting_gauge = MULTI_GAUGE_scheduler_waiting_requests.get_stats({"0"});
+  ASSERT_NE(waiting_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(waiting_gauge->get_value(), 0.0);
   EXPECT_EQ(engine->prefetch_calls(), 1u);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
@@ -1233,12 +1569,155 @@ TEST(ContinuousSchedulerTest, PrefetchCompletesBeforeSchedulerQueueAdmission) {
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
 
   engine->set_prefetch_ready(true);
+  scheduler->report_queues();
+  EXPECT_DOUBLE_EQ(prefetch_gauge->get_value(), 0.0);
+  auto* ingress =
+      MULTI_GAUGE_scheduler_queue_requests.get_stats({"ingress", "0"});
+  ASSERT_NE(ingress, nullptr);
+  EXPECT_DOUBLE_EQ(ingress->get_value(), 1.0);
   batches = scheduler->prepare_batch_test();
   ASSERT_EQ(batches.size(), 1u);
   ASSERT_EQ(batches.front().size(), 1u);
   EXPECT_EQ(batches.front()[0], request->sequences().front().get());
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
+  auto* waiting = MULTI_GAUGE_scheduler_waiting_requests.get_stats({"0"});
+  ASSERT_NE(waiting, nullptr);
+  EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
+}
+
+TEST(ContinuousSchedulerTest, ReportsQueuesAndIsolatesInstanceLifecycle) {
+  const double previous_waiting = GAUGE_VALUE(num_waiting_requests);
+  ScopeGuard restore_metrics(
+      [&] { GAUGE_SET(num_waiting_requests, previous_waiting); });
+  GAUGE_SET(num_waiting_requests, 17.0);
+  auto options = create_scheduler_options(64, 4, 0, 64, 1);
+  options.server_idx(410);
+  FakeEngine engine(64, 32);
+  TestContinuousScheduler other(&engine, options);
+  other.set_extra_queue(2);
+  other.report_queues();
+  auto* other_waiting =
+      MULTI_GAUGE_scheduler_waiting_requests.get_stats({"410"});
+  ASSERT_NE(other_waiting, nullptr);
+  options.server_idx(415);
+  auto* waiting = MULTI_GAUGE_scheduler_waiting_requests.get_stats({"415"});
+  auto* extra =
+      MULTI_GAUGE_scheduler_queue_requests.get_stats({"test_extension", "415"});
+  ASSERT_NE(waiting, nullptr);
+  ASSERT_NE(extra, nullptr);
+  {
+    TestContinuousScheduler scheduler(&engine, options);
+    auto requests = generate_request({8, 8, 8, 8, 8, 8},
+                                     {4, 4, 4, 4, 4, 4},
+                                     std::nullopt,
+                                     std::nullopt,
+                                     std::nullopt,
+                                     std::nullopt,
+                                     30000);
+    scheduler.populate_observed_queues(requests);
+    ASSERT_TRUE(scheduler.enqueue_direct(requests.back()));
+    scheduler.report_queues();
+    EXPECT_DOUBLE_EQ(waiting->get_value(), 6.0);
+    for (const std::string& queue :
+         {"ingress", "prefill", "chunk", "decode", "unified", "restore"}) {
+      auto* gauge =
+          MULTI_GAUGE_scheduler_queue_requests.get_stats({queue, "415"});
+      ASSERT_NE(gauge, nullptr);
+      EXPECT_DOUBLE_EQ(gauge->get_value(), 1.0);
+    }
+    scheduler.clear_observed_queues();
+    std::shared_ptr<Request> dequeued;
+    ASSERT_TRUE(scheduler.dequeue_direct(dequeued));
+    scheduler.report_queues();
+    EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
+    scheduler.set_extra_queue(3);
+    scheduler.report_queues();
+    EXPECT_DOUBLE_EQ(extra->get_value(), 3.0);
+    scheduler.set_extra_queue(0, false);
+    scheduler.report_queues();
+  }
+  EXPECT_DOUBLE_EQ(extra->get_value(), 0.0);
+  EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
+  EXPECT_DOUBLE_EQ(other_waiting->get_value(), 2.0);
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(num_waiting_requests), 17.0);
+}
+
+class DeferredQueueMetricsTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(DeferredQueueMetricsTest,
+       CancelledIngressAndDeferredRequestsFallBackToIdle) {
+  ScopedConfigValue<bool> mix_batch(
+      SchedulerConfig::get_instance().enable_mix_batch(), GetParam());
+  auto options = create_scheduler_options(8, 1, 0, 8, 1);
+  options.priority_strategy(GetParam() ? "multi_slo_and_prio" : "fcfs")
+      .enable_chunked_prefill(true)
+      .server_idx(417);
+  FakeEngine engine(64, 32);
+  TestContinuousScheduler scheduler(&engine, options);
+  auto requests = generate_request({8, 8, 8},
+                                   {4, 4, 4},
+                                   std::nullopt,
+                                   std::nullopt,
+                                   std::nullopt,
+                                   std::nullopt,
+                                   30000);
+  for (auto& request : requests) {
+    request->state().output_func = [](const RequestOutput&) { return true; };
+    ASSERT_TRUE(scheduler.add_request(request));
+  }
+  requests.front()->set_cancel();
+  auto batches = scheduler.prepare_batch_test();
+  ASSERT_EQ(batches.front().size(), 1u);
+  auto* deferred = MULTI_GAUGE_scheduler_queue_requests.get_stats(
+      {GetParam() ? "unified" : "prefill", "417"});
+  auto* waiting = MULTI_GAUGE_scheduler_waiting_requests.get_stats({"417"});
+  ASSERT_NE(deferred, nullptr);
+  ASSERT_NE(waiting, nullptr);
+  EXPECT_DOUBLE_EQ(deferred->get_value(), 1.0);
+  EXPECT_DOUBLE_EQ(waiting->get_value(), 1.0);
+  for (auto& request : requests) {
+    request->set_cancel();
+  }
+  EXPECT_TRUE(scheduler.prepare_batch_test().front().empty());
+  EXPECT_DOUBLE_EQ(deferred->get_value(), 0.0);
+  EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
+  scheduler.wait_for_responses();
+}
+
+INSTANTIATE_TEST_SUITE_P(Policies, DeferredQueueMetricsTest, ::testing::Bool());
+
+TEST(ContinuousSchedulerTest, PendingIsLiveWithoutPreparingBatches) {
+  const double previous_pending = GAUGE_VALUE(num_pending_requests);
+  ScopeGuard restore_metrics(
+      [&] { GAUGE_SET(num_pending_requests, previous_pending); });
+  ContinuousScheduler::Options options =
+      create_scheduler_options(64, 4, 0, 64, 1);
+  options.server_idx_ = 411;
+  auto engine = std::make_unique<FakeEngine>(64, 32);
+  {
+    TestContinuousScheduler scheduler(engine.get(), options);
+    const std::string metric = "scheduler_preprocessing_requests_411";
+    EXPECT_EQ(bvar::Variable::describe_exposed(metric), "0");
+    scheduler.incr_pending_requests(2);
+    EXPECT_EQ(bvar::Variable::describe_exposed(metric), "2");
+    scheduler.prepare_batch_test();
+    EXPECT_DOUBLE_EQ(GAUGE_VALUE(num_pending_requests), 2.0);
+    scheduler.pause();
+    scheduler.step(absl::ZeroDuration());
+    ASSERT_TRUE(scheduler.is_paused());
+    scheduler.decr_pending_requests();
+    EXPECT_EQ(bvar::Variable::describe_exposed(metric), "1");
+    scheduler.step(absl::ZeroDuration());
+    EXPECT_DOUBLE_EQ(GAUGE_VALUE(num_pending_requests), 1.0);
+    scheduler.decr_pending_requests();
+    EXPECT_EQ(bvar::Variable::describe_exposed(metric), "0");
+    scheduler.step(absl::ZeroDuration());
+    EXPECT_DOUBLE_EQ(GAUGE_VALUE(num_pending_requests), 0.0);
+  }
+  EXPECT_TRUE(
+      bvar::Variable::describe_exposed("scheduler_preprocessing_requests_411")
+          .empty());
 }
 
 TEST(ContinuousSchedulerTest,
@@ -1257,26 +1736,68 @@ TEST(ContinuousSchedulerTest,
                        std::nullopt,
                        std::nullopt,
                        /*max_context_len=*/30000)[0];
+  std::atomic<int32_t> terminal_outputs{0};
+  request->state().output_func = [&](const RequestOutput& output) {
+    EXPECT_TRUE(output.cancelled);
+    EXPECT_EQ(output.status->code(), StatusCode::CANCELLED);
+    ++terminal_outputs;
+    return true;
+  };
 
   ASSERT_TRUE(scheduler->add_request(request));
   ASSERT_EQ(scheduler->get_waiting_requests_num(), 1u);
   request->set_cancel();
 
+  auto completed = generate_request_with_prompt_tokens({1, 2}, 4, 32, "");
+  std::atomic<int32_t> completed_outputs{0};
+  completed->state().output_func = [&](const RequestOutput& output) {
+    EXPECT_TRUE(output.finished);
+    EXPECT_FALSE(output.cancelled);
+    EXPECT_EQ(output.status->code(), StatusCode::OK);
+    EXPECT_EQ(output.usage->num_generated_tokens, 0);
+    ++completed_outputs;
+    return true;
+  };
+  ASSERT_TRUE(scheduler->add_request(completed));
+  completed->sequences().front()->finish();
+
   std::vector<Batch> batches = scheduler->prepare_batch_test();
   ASSERT_EQ(batches.size(), 1u);
   EXPECT_TRUE(batches.front().empty());
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
+  EXPECT_EQ(scheduler->get_waiting_requests_num(), 2u);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
 
   engine->set_prefetch_ready(true);
+  scheduler->wait_for_responses();
+  EXPECT_EQ(terminal_outputs.load(), 1);
+  EXPECT_EQ(completed_outputs.load(), 1);
+  EXPECT_TRUE(request->has_terminal_outcome());
+  EXPECT_TRUE(completed->has_terminal_outcome());
+  for (const auto& terminal_request : {request, completed}) {
+    const auto timing = terminal_request->state().timing->snapshot();
+    EXPECT_TRUE(timing.terminal);
+    EXPECT_FALSE(timing.server_ttft.valid);
+    EXPECT_FALSE(timing.prefill_time.valid);
+    EXPECT_FALSE(timing.decode_time.milliseconds.has_value());
+  }
+  scheduler->complete_request(completed);
+  EXPECT_EQ(completed_outputs.load(), 1);
   batches = scheduler->prepare_batch_test();
   ASSERT_EQ(batches.size(), 1u);
   EXPECT_TRUE(batches.front().empty());
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
+  auto* waiting = MULTI_GAUGE_scheduler_waiting_requests.get_stats({"0"});
+  auto* prefetch =
+      MULTI_GAUGE_scheduler_queue_requests.get_stats({"prefetch", "0"});
+  ASSERT_NE(waiting, nullptr);
+  ASSERT_NE(prefetch, nullptr);
+  EXPECT_DOUBLE_EQ(waiting->get_value(), 0.0);
+  EXPECT_DOUBLE_EQ(prefetch->get_value(), 0.0);
 }
 
 TEST(ContinuousSchedulerTest, QueueCapacityRejectsBeforePrefetchStarts) {
+  const double input_before = COUNTER_VALUE(request_input_tokens_total);
   ScopedConfigValue<int32_t> request_queue_size(
       RecConfig::get_instance().request_queue_size(), 1);
   ContinuousScheduler::Options options =
@@ -1300,10 +1821,46 @@ TEST(ContinuousSchedulerTest, QueueCapacityRejectsBeforePrefetchStarts) {
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
 
   EXPECT_FALSE(scheduler->add_request(requests[1]));
+  EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before, 8);
   EXPECT_EQ(engine->prefetch_calls(), 1u);
   engine->set_prefetch_ready(true);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 1u);
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
+}
+
+TEST(ContinuousSchedulerTest, RejectedPdAdmissionCannotClaimQueuedOrValidTtft) {
+  ScopedConfigValue<int32_t> request_queue_size(
+      RecConfig::get_instance().request_queue_size(), 1);
+  auto options = create_scheduler_options(64, 4, 0, 64, 1);
+  options.enable_disagg_pd() = true;
+  auto engine = std::make_unique<FakeEngine>(64, 32);
+  TestContinuousScheduler scheduler(engine.get(), options);
+  auto requests = generate_request({8, 8},
+                                   {4, 4},
+                                   std::nullopt,
+                                   std::nullopt,
+                                   std::nullopt,
+                                   std::nullopt,
+                                   /*max_context_len=*/30000);
+  ASSERT_TRUE(scheduler.enqueue_direct(requests[0]));
+  requests[1]->state().timing->record_arrival();
+  requests[1]->state().output_func = [](const RequestOutput&) { return true; };
+  EXPECT_FALSE(scheduler.add_request(requests[1]));
+  EXPECT_EQ(engine->prefetch_calls(), 0u);
+  // The master owns the rejected-admission terminal update.
+  requests[1]->state().timing->update_from_finished_request(
+      /*generation_complete=*/false);
+  scheduler.complete_request(requests[1]);
+  const auto sample = requests[1]->state().timing->snapshot();
+  EXPECT_TRUE(sample.terminal);
+  EXPECT_TRUE(sample.pd_local);
+  EXPECT_FALSE(sample.pd_handoff_accepted);
+  EXPECT_FALSE(sample.queued_time.milliseconds.has_value());
+  EXPECT_FALSE(sample.server_ttft.valid);
+  EXPECT_FALSE(sample.prefill_time.valid);
+  EXPECT_FALSE(sample.decode_time.valid);
+  std::shared_ptr<Request> queued;
+  ASSERT_TRUE(scheduler.dequeue_direct(queued));
 }
 
 TEST(ContinuousSchedulerTest,
@@ -1563,6 +2120,248 @@ TEST(ContinuousSchedulerTest,
 }
 
 TEST(ContinuousSchedulerTest,
+     LinearPrivateWriteExhaustionDefersUntilSlotsAreReleased) {
+  ScopedConfigValue<double> memory_threshold(
+      SchedulerConfig::get_instance()
+          .prefill_scheduling_memory_usage_threshold(),
+      2.0);
+  ScopedConfigValue<bool> mix_batch(
+      SchedulerConfig::get_instance().enable_mix_batch(), false);
+  // Four physical LINEAR slots leave three usable slots after padding.
+  FakeEngine engine(/*num_blocks=*/32,
+                    /*block_size=*/4,
+                    /*enable_prefix_cache=*/false,
+                    /*enable_linear_attention=*/true,
+                    InstanceRole::DEFAULT,
+                    /*linear_state_num_slots=*/4);
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/16,
+                               /*max_seqs_per_batch=*/2,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/4,
+                               /*dp_size=*/1);
+  options.enable_chunked_prefill(true).enable_schedule_overlap(false);
+  int32_t callback_count = 0;
+  std::optional<Status> callback_status;
+  auto scheduled_request = generate_request_with_prompt_tokens(
+      {1, 2, 3, 4, 5, 6, 7, 8, 9}, /*max_tokens=*/1, /*max_context_len=*/32);
+  auto deferred_request =
+      generate_request_with_prompt_tokens({11, 12, 13, 14, 15, 16, 17, 18, 19},
+                                          /*max_tokens=*/1,
+                                          /*max_context_len=*/32);
+  scheduled_request->state().output_func = [](const RequestOutput&) {
+    return true;
+  };
+  deferred_request->state().output_func = [&](const RequestOutput& output) {
+    ++callback_count;
+    callback_status = output.status;
+    return true;
+  };
+  TestContinuousScheduler scheduler(&engine, options);
+  Sequence* scheduled_sequence = scheduled_request->sequences().front().get();
+  Sequence* deferred_sequence = deferred_request->sequences().front().get();
+  const double failures_before =
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value();
+  ASSERT_TRUE(scheduler.add_request(scheduled_request));
+  ASSERT_TRUE(scheduler.add_request(deferred_request));
+
+  std::vector<Batch> batches = scheduler.prepare_batch_test();
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches.front().size(), 2u);
+  EXPECT_EQ(batches.front()[0], scheduled_sequence);
+  EXPECT_EQ(batches.front()[1], deferred_sequence);
+  ASSERT_EQ(scheduled_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
+  ASSERT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
+  ASSERT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::KV), 1u);
+  const int32_t scheduled_source =
+      scheduled_sequence->get_linear_state_slot_id();
+  const int32_t deferred_source = deferred_sequence->get_linear_state_slot_id();
+  EXPECT_NE(scheduled_source, deferred_source);
+  EXPECT_DOUBLE_EQ(
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value() -
+          failures_before,
+      0.0);
+  set_chunk_kv(scheduled_request, /*kv_tokens=*/4);
+  set_chunk_kv(deferred_request, /*kv_tokens=*/4);
+
+  // A takes the last private write slot. B must retain its completed source
+  // without growing KV blocks or failing while this batch can still run A.
+  batches.clear();
+  batches = scheduler.prepare_batch_test();
+  scheduler.wait_for_responses();
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches.front().size(), 1u);
+  EXPECT_EQ(batches.front()[0], scheduled_sequence);
+  ASSERT_EQ(scheduled_sequence->kv_state().num_blocks(BlockType::LINEAR), 2u);
+  EXPECT_EQ(
+      scheduled_sequence->kv_state().blocks(BlockType::LINEAR).front().id(),
+      scheduled_source);
+  EXPECT_NE(scheduled_sequence->get_linear_state_slot_id(), scheduled_source);
+  EXPECT_NE(scheduled_sequence->get_linear_state_slot_id(), deferred_source);
+  EXPECT_EQ(scheduled_sequence->kv_state().num_blocks(BlockType::KV), 2u);
+  ASSERT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
+  EXPECT_EQ(deferred_sequence->get_linear_state_slot_id(), deferred_source);
+  EXPECT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::KV), 1u);
+  EXPECT_EQ(deferred_sequence->kv_cache_tokens_num(), 4u);
+  EXPECT_FALSE(deferred_request->finished());
+  EXPECT_FALSE(deferred_request->cancelled());
+  EXPECT_EQ(callback_count, 0);
+  EXPECT_FALSE(callback_status.has_value());
+  EXPECT_DOUBLE_EQ(
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value() -
+          failures_before,
+      1.0);
+
+  scheduled_request->set_cancel();
+  batches.clear();
+  batches = scheduler.prepare_batch_test();
+  scheduler.wait_for_responses();
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches.front().size(), 1u);
+  EXPECT_EQ(batches.front()[0], deferred_sequence);
+  EXPECT_FALSE(scheduled_sequence->has_any_blocks());
+  ASSERT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::LINEAR), 2u);
+  const Slice<Block> retried_blocks =
+      deferred_sequence->kv_state().blocks(BlockType::LINEAR);
+  EXPECT_EQ(retried_blocks.front().id(), deferred_source);
+  EXPECT_NE(retried_blocks.back().id(), deferred_source);
+  EXPECT_FALSE(retried_blocks.back().has_multiple_owners());
+  EXPECT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::KV), 2u);
+  EXPECT_EQ(deferred_sequence->kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(callback_count, 0);
+  EXPECT_FALSE(callback_status.has_value());
+  EXPECT_DOUBLE_EQ(
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value() -
+          failures_before,
+      1.0);
+
+  deferred_request->set_cancel();
+  batches.clear();
+  batches = scheduler.prepare_batch_test();
+  scheduler.wait_for_responses();
+  ASSERT_EQ(batches.size(), 1u);
+  EXPECT_TRUE(batches.front().empty());
+  EXPECT_FALSE(deferred_sequence->has_any_blocks());
+}
+
+TEST(ContinuousSchedulerTest,
+     LinearPrivateWriteExhaustionFailsIdleRetryExactlyOnce) {
+  ScopedConfigValue<double> memory_threshold(
+      SchedulerConfig::get_instance()
+          .prefill_scheduling_memory_usage_threshold(),
+      2.0);
+  ScopedConfigValue<bool> mix_batch(
+      SchedulerConfig::get_instance().enable_mix_batch(), false);
+  FakeEngine engine(/*num_blocks=*/32,
+                    /*block_size=*/4,
+                    /*enable_prefix_cache=*/false,
+                    /*enable_linear_attention=*/true,
+                    InstanceRole::DEFAULT,
+                    /*linear_state_num_slots=*/4);
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/16,
+                               /*max_seqs_per_batch=*/2,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/4,
+                               /*dp_size=*/1);
+  options.enable_chunked_prefill(true).enable_schedule_overlap(false);
+  int32_t callback_count = 0;
+  std::optional<Status> callback_status;
+  auto scheduled_request = generate_request_with_prompt_tokens(
+      {1, 2, 3, 4, 5, 6, 7, 8, 9}, /*max_tokens=*/1, /*max_context_len=*/32);
+  auto deferred_request =
+      generate_request_with_prompt_tokens({11, 12, 13, 14, 15, 16, 17, 18, 19},
+                                          /*max_tokens=*/1,
+                                          /*max_context_len=*/32);
+  scheduled_request->state().output_func = [](const RequestOutput&) {
+    return true;
+  };
+  deferred_request->state().output_func = [&](const RequestOutput& output) {
+    ++callback_count;
+    callback_status = output.status;
+    return true;
+  };
+  TestContinuousScheduler scheduler(&engine, options);
+  Sequence* scheduled_sequence = scheduled_request->sequences().front().get();
+  Sequence* deferred_sequence = deferred_request->sequences().front().get();
+  const double failures_before =
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value();
+  ASSERT_TRUE(scheduler.add_request(scheduled_request));
+  ASSERT_TRUE(scheduler.add_request(deferred_request));
+
+  std::vector<Batch> batches = scheduler.prepare_batch_test();
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches.front().size(), 2u);
+  EXPECT_EQ(batches.front()[0], scheduled_sequence);
+  EXPECT_EQ(batches.front()[1], deferred_sequence);
+  ASSERT_EQ(scheduled_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
+  ASSERT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
+  ASSERT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::KV), 1u);
+  const int32_t deferred_source = deferred_sequence->get_linear_state_slot_id();
+  EXPECT_DOUBLE_EQ(
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value() -
+          failures_before,
+      0.0);
+  set_chunk_kv(scheduled_request, /*kv_tokens=*/4);
+  set_chunk_kv(deferred_request, /*kv_tokens=*/4);
+
+  batches.clear();
+  batches = scheduler.prepare_batch_test();
+  scheduler.wait_for_responses();
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches.front().size(), 1u);
+  EXPECT_EQ(batches.front()[0], scheduled_sequence);
+  ASSERT_EQ(scheduled_sequence->kv_state().num_blocks(BlockType::LINEAR), 2u);
+  ASSERT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
+  EXPECT_EQ(deferred_sequence->get_linear_state_slot_id(), deferred_source);
+  EXPECT_EQ(deferred_sequence->kv_state().num_blocks(BlockType::KV), 1u);
+  EXPECT_EQ(deferred_sequence->kv_cache_tokens_num(), 4u);
+  EXPECT_FALSE(deferred_request->finished());
+  EXPECT_FALSE(deferred_request->cancelled());
+  EXPECT_EQ(callback_count, 0);
+  EXPECT_FALSE(callback_status.has_value());
+  EXPECT_DOUBLE_EQ(
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value() -
+          failures_before,
+      1.0);
+
+  // Keep A's real slots occupied after cancellation, so B's idle retry still
+  // cannot allocate a private destination. Owners must die before the engine.
+  const Slice<Block> scheduled_blocks =
+      scheduled_sequence->kv_state().blocks(BlockType::LINEAR);
+  std::vector<Block> held_slots(scheduled_blocks.begin(),
+                                scheduled_blocks.end());
+  scheduled_request->set_cancel();
+  batches.clear();
+  batches = scheduler.prepare_batch_test();
+  scheduler.wait_for_responses();
+  ASSERT_EQ(batches.size(), 1u);
+  EXPECT_TRUE(batches.front().empty());
+  EXPECT_FALSE(scheduled_sequence->has_any_blocks());
+  EXPECT_FALSE(deferred_sequence->has_any_blocks());
+  EXPECT_TRUE(scheduler.get_running_requests().empty());
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+  EXPECT_EQ(callback_count, 1);
+  ASSERT_TRUE(callback_status.has_value());
+  EXPECT_EQ(callback_status->code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_DOUBLE_EQ(
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value() -
+          failures_before,
+      2.0);
+
+  batches = scheduler.prepare_batch_test();
+  scheduler.wait_for_responses();
+  ASSERT_EQ(batches.size(), 1u);
+  EXPECT_TRUE(batches.front().empty());
+  EXPECT_EQ(callback_count, 1);
+  EXPECT_DOUBLE_EQ(
+      COUNTER_linear_prefill_private_write_alloc_failures.get_value() -
+          failures_before,
+      2.0);
+  held_slots.clear();
+}
+
+TEST(ContinuousSchedulerTest,
      PDDecodeBestOfNExpandsAndSharesPromptViaPrefixCache) {
   // Disagg PD decode instance flow:
   //   1. request arrives from the prefill instance with kv_cache_tokens_num
@@ -1645,7 +2444,7 @@ TEST(ContinuousSchedulerTest, PDDecodeBestOfOneSkipsExpansionAndShares) {
 
   // prepare_batch may allocate extra decode blocks; release them before engine
   // teardown (BlockManagerImpl checks all blocks are on the free list).
-  block_manager_pool->deallocate_without_cache(seq0);
+  seq0->reset();
   (void)engine.release();
 }
 
@@ -1670,6 +2469,8 @@ TEST(ContinuousSchedulerTest, RejectedStreamCancelsAtSchedulingBoundary) {
   ASSERT_EQ(batch[0].size(), 1u);
   EXPECT_LT(util::max(block_manager_pool->num_free_blocks()),
             initial_free_blocks);
+  const size_t free_blocks_before_cancel =
+      util::max(block_manager_pool->num_free_blocks());
 
   scheduler->reject_stream(request);
 
@@ -1680,6 +2481,9 @@ TEST(ContinuousSchedulerTest, RejectedStreamCancelsAtSchedulingBoundary) {
   EXPECT_TRUE(request->cancelled());
   EXPECT_TRUE(scheduler->get_running_requests().empty());
   EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
+            free_blocks_before_cancel);
+  batch.clear();
+  EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
             initial_free_blocks);
 
   scheduler->reject_stream(request);
@@ -1689,6 +2493,47 @@ TEST(ContinuousSchedulerTest, RejectedStreamCancelsAtSchedulingBoundary) {
   EXPECT_TRUE(scheduler->get_running_requests().empty());
   EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
             initial_free_blocks);
+}
+
+TEST(ContinuousSchedulerTest, EmptyOutputDoesNotPublishLegacyOrServerTtft) {
+  ContinuousScheduler::Options options =
+      create_scheduler_options(1024, 16, 0, 1024, 1);
+  auto engine = std::make_unique<FakeEngine>(32, 4);
+  TestContinuousScheduler scheduler(engine.get(), options);
+  auto request = generate_request_with_prompt_tokens({1, 2}, 4, 32);
+  request->state().output_func = [](const RequestOutput&) { return true; };
+  request->state().timing->record_arrival(RequestTiming::Clock::now() -
+                                          std::chrono::seconds(3));
+  ASSERT_TRUE(scheduler.add_request(request));
+  ASSERT_FALSE(scheduler.prepare_batch_test()[0].empty());
+  const int64_t count =
+      HISTOGRAM_server_time_to_first_token_latency_milliseconds.count();
+  const int64_t legacy_count =
+      HISTOGRAM_time_to_first_token_latency_milliseconds.count();
+  scheduler.process_batch_output_test(/*enable_schedule_overlap=*/false);
+  scheduler.process_batch_output_test(/*enable_schedule_overlap=*/false);
+  EXPECT_FALSE(request->state().timing->snapshot().server_ttft.valid);
+  EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
+            count);
+  EXPECT_EQ(HISTOGRAM_time_to_first_token_latency_milliseconds.count(),
+            legacy_count);
+  auto& sequence = request->sequences().front();
+  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  sequence->append_token(Token(65));
+  request->state().timing->record_core_output(RequestTiming::Clock::now());
+  scheduler.process_batch_output_test(/*enable_schedule_overlap=*/false);
+  const auto sample = request->state().timing->snapshot().server_ttft;
+  ASSERT_TRUE(sample.valid);
+  EXPECT_GE(*sample.milliseconds, 3000.0);
+  EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
+            count + 1);
+  EXPECT_EQ(HISTOGRAM_time_to_first_token_latency_milliseconds.count(),
+            legacy_count + 1);
+  scheduler.process_batch_output_test(/*enable_schedule_overlap=*/false);
+  EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
+            count + 1);
+  EXPECT_EQ(HISTOGRAM_time_to_first_token_latency_milliseconds.count(),
+            legacy_count + 1);
 }
 
 TEST(ContinuousSchedulerTest, FailedStreamReturnsStatusExactlyOnce) {
@@ -1739,6 +2584,8 @@ TEST(ContinuousSchedulerTest, BatchRejectedStreamsCancelAtSchedulingBoundary) {
   auto engine = std::make_unique<FakeEngine>(32, 4);
   auto scheduler = std::make_unique<TestContinuousScheduler>(engine.get(), opt);
   BlockManagerPool* block_manager_pool = engine->block_manager_pool();
+  const size_t initial_free_blocks =
+      util::max(block_manager_pool->num_free_blocks());
 
   std::vector<std::shared_ptr<Request>> requests =
       generate_request({4, 4},
@@ -1776,6 +2623,9 @@ TEST(ContinuousSchedulerTest, BatchRejectedStreamsCancelAtSchedulingBoundary) {
   EXPECT_FALSE(requests[1]->cancelled());
   ASSERT_EQ(scheduler->get_running_requests().size(), 1u);
   EXPECT_EQ(scheduler->get_running_requests()[0], requests[1]);
+  EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
+            free_blocks_before_cancel);
+  batch.clear();
   EXPECT_GT(util::max(block_manager_pool->num_free_blocks()),
             free_blocks_before_cancel);
 
@@ -1787,6 +2637,8 @@ TEST(ContinuousSchedulerTest, BatchRejectedStreamsCancelAtSchedulingBoundary) {
   scheduler->step(absl::ZeroDuration());
   EXPECT_TRUE(requests[1]->cancelled());
   EXPECT_TRUE(scheduler->get_running_requests().empty());
+  EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
+            initial_free_blocks);
 }
 // ============== Async RL training: Pause/Resume tests ==============
 
@@ -1841,15 +2693,19 @@ TEST(ContinuousSchedulerTest, PausePreemptsRunningAndFreesKVCache) {
   update_requests(running_requests);
 
   EXPECT_EQ(scheduler->get_running_requests().size(), 2);
-  int free_blocks_before = util::max(block_manager_pool->num_free_blocks());
+  const size_t free_blocks_before =
+      util::max(block_manager_pool->num_free_blocks());
 
   scheduler->pause();
   scheduler->preempt_all_running_requests_test();
 
-  int free_blocks_after = util::max(block_manager_pool->num_free_blocks());
-  EXPECT_GT(free_blocks_after, free_blocks_before);
+  EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
+            free_blocks_before);
   EXPECT_EQ(scheduler->get_running_requests().size(), 0);
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 2);
+  batch.clear();
+  EXPECT_GT(util::max(block_manager_pool->num_free_blocks()),
+            free_blocks_before);
 
   (void)engine.release();
 }
@@ -1928,14 +2784,18 @@ TEST(ContinuousSchedulerTest, PauseAbortCancelsRunningRequests) {
   update_requests(running_requests);
 
   EXPECT_EQ(scheduler->get_running_requests().size(), 2);
-  int free_blocks_before = util::max(block_manager_pool->num_free_blocks());
+  const size_t free_blocks_before =
+      util::max(block_manager_pool->num_free_blocks());
 
   scheduler->abort_all_running_requests_test();
 
-  int free_blocks_after = util::max(block_manager_pool->num_free_blocks());
-  EXPECT_GT(free_blocks_after, free_blocks_before);        // KV cache freed
+  EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
+            free_blocks_before);
   EXPECT_EQ(scheduler->get_running_requests().size(), 0);  // running cleared
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0);     // NOT requeued
+  batch.clear();
+  EXPECT_GT(util::max(block_manager_pool->num_free_blocks()),
+            free_blocks_before);
 
   (void)engine.release();
 }

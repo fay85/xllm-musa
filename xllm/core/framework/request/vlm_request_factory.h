@@ -25,7 +25,8 @@ limitations under the License.
 #include "common/options.h"
 #include "common/rate_limiter.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "framework/chat_template/jinja_chat_template.h"
+#include "core/util/binary_payload.h"
+#include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
 #include "framework/request/request_output.h"
@@ -51,7 +52,7 @@ class Tokenizer;
 class VLMRequestFactory final {
  public:
   VLMRequestFactory(MultimodalProcessorBase* processor,
-                    JinjaChatTemplate* chat_template,
+                    ChatTemplate* chat_template,
                     const Tokenizer* tokenizer,
                     const ModelArgs* model_args,
                     const Options* options,
@@ -67,7 +68,7 @@ class VLMRequestFactory final {
   // then delegates to the completion overload above.
   std::shared_ptr<Request> create(std::vector<Message> messages,
                                   const RequestParams& sp,
-                                  std::string payload,
+                                  BinaryPayload payload,
                                   OutputCallback callback,
                                   bool use_prompt_as_is = false);
 
@@ -88,7 +89,7 @@ class VLMRequestFactory final {
       const OutputCallback& callback);
 
   MultimodalProcessorBase* processor_ = nullptr;
-  JinjaChatTemplate* chat_template_ = nullptr;
+  ChatTemplate* chat_template_ = nullptr;
   const Tokenizer* tokenizer_ = nullptr;
   const ModelArgs* model_args_ = nullptr;
   const Options* options_ = nullptr;

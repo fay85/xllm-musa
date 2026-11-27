@@ -15,6 +15,10 @@ limitations under the License.
 
 #include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
 
+#if defined(USE_MUSA)
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
+#endif
+
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -24,6 +28,7 @@ limitations under the License.
 #include <sstream>
 #include <unordered_set>
 
+#include "absl/strings/str_join.h"
 #include "common/global_flags.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -253,6 +258,26 @@ void MooncakeKVCacheTransferBase::configure_cache_layout(
                 << geometry.logical_block_token_size(128, block_token_capacity)
                 << ":"
                 << geometry.compressed_physical_dim(128, block_token_capacity);
+  }
+  if (util::is_deepseek_v41_model_type(model_args.model_type())) {
+    // V4.1 grouped pools: the kv-source layer list and the per-kv-source
+    // compress ratios decide which layers export C2/C1 groups and the fp32
+    // compressor state ring (KV_STATE/SCORE_STATE under SWA). Like the V4
+    // physical dims above they are model-config derived, so peers built from
+    // the same weights agree; a peer running a different V4.1 layer plan now
+    // fails pairing here with an explicit fingerprint mismatch instead of a
+    // resource-semantics error at the first transfer.
+    auto append_list = [&fingerprint](const char* name, const auto& values) {
+      fingerprint << "|" << name << ":" << absl::StrJoin(values, ",");
+      if (!values.empty()) {
+        fingerprint << ",";
+      }
+    };
+    append_list("dsv41_grouped_geometry", model_args.kv_source_layer_ids());
+    append_list("dsv41_compress_ratios", model_args.compress_ratios());
+    append_list("dsv41_engram_layers", model_args.engram_layer_ids());
+    fingerprint << "|dsv41_engram_max_ngram_size:"
+                << model_args.engram_max_ngram_size();
   }
   if (!is_spec_draft && uses_npu_compressed_kpool_tail(model_args)) {
     fingerprint << "|compressed_kpool_tail:" << model_args.index_head_dim()
@@ -702,6 +727,7 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
     const std::string& src_addr,
     const std::vector<KVTransferMapping>& mappings) {
 #if defined(USE_MUSA)
+  const MusaTpCaptureReadLock tp_capture_lock(device_id_);
   // Keep ReshardPlan bind_incoming_regions, but submit one (or few) Mooncake
   // READ batches across all layers. Per-layer submit+wait was ~15ms * 64
   // layers ~= 950ms on same-host RDMA.
@@ -736,12 +762,15 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
   // Heterogeneous TP yields per-token head-shard regions (~1 KiB each); read
   // their remote-contiguous runs through a staging buffer instead.
   uint64_t region_bytes = 0;
+  uint64_t logical_regions = 0;
   for (const ByteRegion& region : all_regions) {
-    region_bytes += region.length;
+    const uint64_t repeats = byte_region_repeats(region);
+    logical_regions += repeats;
+    region_bytes += region.length * repeats;
   }
   const bool staged =
-      all_regions.size() >= 4096 &&
-      region_bytes / std::max<uint64_t>(all_regions.size(), 1) < 16384;
+      logical_regions >= 4096 &&
+      region_bytes / std::max<uint64_t>(logical_regions, 1) < 16384;
   const size_t remote_runs = 0;
   double staged_read_ms = 0.0;
   double staged_scatter_ms = 0.0;
@@ -768,7 +797,8 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
   LOG(INFO) << "[Mooncake][PDTransfer] direction=pull, cluster_id="
             << src_cluster_id << ", remote=" << src_addr
             << ", mapping_groups=" << mappings.size()
-            << ", layers=" << bind_layers << ", regions=" << all_regions.size()
+            << ", layers=" << bind_layers << ", regions=" << logical_regions
+            << ", packed_regions=" << all_regions.size()
             << ", bind_ms=" << bind_ms << ", move_ms=" << move_ms
             << ", success=true";
   return true;
@@ -858,6 +888,9 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
       continue;
     }
     for (const std::string& key : keys) {
+      if (failed_keys.find(key) != failed_keys.end()) {
+        continue;
+      }
       const KVCacheInfo& kv_info = merged_kv_infos.at(key);
       std::vector<ByteRegion> regions;
       const Status bind_status =
@@ -894,9 +927,9 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
     results.push_back(
         {merged_kv_infos.at(key).request_ids, KVTransferErrorCode::FAILED});
   }
-  VLOG(1) << "[Mooncake][PDTransfer] direction=push, destinations="
-          << keys.size() << ", layers=" << num_layers
-          << ", failed_tasks=" << results.size();
+  VLOG(10) << "[Mooncake][PDTransfer] direction=push, destinations="
+           << keys.size() << ", layers=" << num_layers
+           << ", failed_tasks=" << results.size();
   return results;
 }
 

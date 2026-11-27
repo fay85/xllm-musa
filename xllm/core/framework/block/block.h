@@ -112,16 +112,20 @@ inline constexpr bool is_prefetch_gate_block_type(BlockType type) {
     case BlockType::KV:
     case BlockType::C4:
     case BlockType::C128:
+    case BlockType::C1:
+    case BlockType::C2:
       return true;
     case BlockType::SWA:
     case BlockType::EMBEDDING:
     case BlockType::LINEAR:
-    case BlockType::C1:
-    case BlockType::C2:
-      return false;  // PD prefetch deferred for the V4.1 TOKEN groups.
+      return false;
   }
   return false;
 }
+
+// Canonical lowercase label for a block type, used as a monitoring-series key.
+// Declared beside the enum so every exporter shares one spelling.
+const char* block_type_label(BlockType type);
 
 inline constexpr std::optional<BlockType> block_type_from_cache_group_id(
     int32_t group_id) {
@@ -166,25 +170,43 @@ class Block final {
   // get the block size
   constexpr uint32_t size() const { return size_; }
 
-  // get the reference count, 0 if the block is invalid after move
+  // Shared refcount. 0 when the block was moved from, or when it has no
+  // manager. A manager-less block does not own a counter.
   uint32_t ref_count() const {
-    return ref_count_ == nullptr ? 0
-                                 : ref_count_->load(std::memory_order_acquire);
+    return ref_count_ == nullptr
+               ? 0
+               : ref_count_->total.load(std::memory_order_acquire);
   }
 
   // check if the block is shared
   bool is_shared() const { return ref_count() > 1; }
 
-  // check if the block is valid
-  bool is_valid() const { return id_ >= 0 && ref_count_ != nullptr; }
+  // Inflight references keep the block alive without adding a logical owner.
+  Block retain_for_inflight() const;
+
+  // Owners and total are updated independently, not as a joint snapshot.
+  // Only total controls reclamation; this query does not synchronize access.
+  uint32_t owner_count() const {
+    return ref_count_ == nullptr
+               ? 0
+               : ref_count_->owners.load(std::memory_order_acquire);
+  }
+
+  // This is not a lock or an exclusive-write grant. Callers making write
+  // decisions must serialize ownership changes and access through the existing
+  // scheduler/manager synchronization protocol, not this atomic observation.
+  bool has_multiple_owners() const { return owner_count() > 1; }
+
+  // Valid when this alias still owns an id. A manager-less block can be valid
+  // without a refcount. Move clears the id.
+  bool is_valid() const { return id_ >= 0; }
 
   // owner manager that allocated this block.
   BlockManager* manager() const { return manager_; }
 
-  // Reassign this block's owning manager. Used by concurrency wrappers (e.g.
-  // ConcurrentBlockManagerImpl) to route Block dtor -> free() through the
-  // wrapper layer so the wrapper's lock covers the free path too. Must not be
-  // used to transfer ownership across pools.
+  // Reassign this block's owning manager. Used by the concurrency wrapper to
+  // route Block dtor -> free() through the wrapper lock. The shared refcount
+  // stays with this alias; do not use this to move a block onto another leaf.
   void set_manager(BlockManager* manager) { manager_ = manager; }
 
   // NOTE: Below block `hash_value_` is used for prefix cache and
@@ -202,11 +224,33 @@ class Block final {
   }
 
  private:
-  // increase reference count
+  struct RefCounts {
+    // All references, including inflight keepalives. Reclaim only at zero.
+    // Creating an inflight reference increments total but not owners.
+    std::atomic<uint32_t> total{1};
+    // State owners, excluding inflight keepalives. LINEAR allocation uses
+    // multiple owners to decide write isolation; this count never reclaims.
+    // With owners == 0 and total > 0, only keepalives remain and the block
+    // must stay allocated until those references are released.
+    std::atomic<uint32_t> owners{1};
+  };
+
+  Block(const Block& other, bool inflight);
+
+  // Asks the manager to fetch_add the shared count. A null manager has no
+  // shared counter and returns without touching one.
   void inc_ref_count();
 
-  // decrease reference count
+  // Asks the manager to fetch_sub the shared count, then deletes the atomic
+  // when this alias was the last one. A null manager returns immediately.
   void dec_ref_count();
+
+  // With a manager, free() reads this alias and calls dec_ref_count() before
+  // returning. The concurrent wrapper holds its lock across that whole call.
+  // The padding block has no manager and does not enter free().
+  void release();
+
+  friend class BlockManager;
 
   // block id
   int32_t id_ = -1;
@@ -215,10 +259,10 @@ class Block final {
   uint32_t size_ = 0;
 
   // reference count, shared across Block aliases of the same physical block.
-  // Atomic because aliases are copied/destroyed across threads outside the
-  // owning BlockManager's lock (e.g. disagg-PD scheduler match vs. prefill
-  // threadpool sequence teardown), so inc/dec must not race.
-  std::atomic<uint32_t>* ref_count_ = nullptr;
+  // Atomic because aliases are copied and destroyed across threads.
+  RefCounts* ref_count_ = nullptr;
+
+  bool inflight_ = false;
 
   // manager that manages this block
   BlockManager* manager_ = nullptr;

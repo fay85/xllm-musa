@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -100,9 +101,11 @@ struct RequestParams {
   // request id
   std::string request_id;
   std::string service_request_id = "";
+  std::optional<uint64_t> v2_attempt_seq;
   std::string source_xservice_addr = "";
   std::string x_request_id;
   std::string x_request_time;
+  std::shared_ptr<RequestTiming> timing;
 
   bool streaming = false;
 
@@ -149,6 +152,10 @@ struct RequestParams {
 
   // number of top log probabilities to return. default = 0.
   int64_t top_logprobs = 0;
+
+  std::vector<int32_t> logprob_token_ids;
+  bool completion_stream_requested = false;
+  bool completion_logprobs_requested = false;
 
   // whether to skip special tokens in the output text. default = true.
   bool skip_special_tokens = true;

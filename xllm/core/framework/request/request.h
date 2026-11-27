@@ -21,10 +21,13 @@ limitations under the License.
 
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "common.pb.h"
+#include "core/framework/request/request_timing.h"
+#include "core/framework/request/request_token_accounting.h"
 #include "request_base.h"
 #include "request_state.h"
 #include "sequences_group.h"
@@ -35,6 +38,8 @@ namespace xllm {
 
 enum class Urgency { STARVED = 2, URGENT = 1, NORMAL = 0 };
 
+enum class RequestTerminalOutcome { NONE, SUCCESS, FAILURE, CANCELLED };
+
 class Request : public RequestBase {
  public:
   Request(const std::string& request_id,
@@ -44,6 +49,8 @@ class Request : public RequestBase {
           const std::string& service_request_id = "",
           const std::string& source_xservice_addr = "",
           RateLimiter* rate_limiter = nullptr);
+
+  ~Request() override;
 
   bool finished() const;
 
@@ -57,6 +64,20 @@ class Request : public RequestBase {
   void set_cancel();
 
   bool cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
+
+  // Drop blocks that never entered a forward. The Request stays alive.
+  void reset();
+
+  // Called after reserving ingress capacity, before publishing the request.
+  void record_token_admission();
+
+  // Response dispatch serializes callbacks and accounting for each Request.
+  void record_token_output(const RequestOutput& output, bool submitted);
+
+  // Only for Decode reconstructing an admitted PD request; no new input charge.
+  void enable_forwarded_token_output();
+
+  bool token_accounting_enabled() const { return request_tokens_.enabled(); }
 
   std::optional<Status> error_status() const;
 
@@ -73,14 +94,32 @@ class Request : public RequestBase {
 
   bool preempted() const { return state_.preempted; }
 
-  void log_statistic(double total_latency);
+  // The first terminal callback owns the request-level summary and response.
+  RequestTerminalOutcome claim_terminal_outcome(
+      const std::optional<Status>& status);
+
+  bool has_terminal_outcome() const {
+    return terminal_outcome_.load(std::memory_order_relaxed) !=
+           RequestTerminalOutcome::NONE;
+  }
+
+  void log_terminal_statistic(RequestTerminalOutcome outcome,
+                              const Status& status,
+                              double total_latency);
+
+  // PD Prefill's first token is a stage event, not a terminal success.
+  void log_prefill_statistic(double total_latency);
 
   // Rebase local elapsed time with cumulative upstream latency at handoff.
   void set_upstream_latency_seconds(double upstream_latency_seconds);
 
   double end_to_end_latency_seconds() const;
 
-  void log_error_statistic(Status status);
+  // Record first-token output readiness after scheduler metrics, before local
+  // detokenization, or after successful PD handoff. Repeated calls are
+  // idempotent.
+  bool record_server_first_token(
+      RequestTiming::TimePoint now = RequestTiming::Clock::now());
 
   absl::Time created_time() const { return created_time_; }
 
@@ -154,6 +193,22 @@ class Request : public RequestBase {
   bool is_starved() const { return starved_; }
 
   RequestState& state() { return state_; }
+  const RequestState& state() const { return state_; }
+  // Called after actual completion, before response-threadpool enqueueing.
+  void update_timing_after_execution(bool generation_terminal);
+  // Failed admission may have no Sequence terminal or core output callback.
+  void record_timing_failure(const Status& status);
+  void mark_first_scheduled(RequestTiming::TimePoint scheduled_at) {
+    if (!state_.timing->has_scheduled() ||
+        state_.timing->needs_pd_scheduling()) {
+      state_.timing->record_scheduled(scheduled_at);
+    }
+  }
+  // First compatibility cohort: one output, one candidate, generation only.
+  // Multi-Sequence Request aggregates remain diagnostic, not vLLM child
+  // samples.
+  bool supports_single_output_timing() const;
+
   size_t best_of() const { return state_.best_of; }
   void update_connection_status();
 
@@ -171,6 +226,14 @@ class Request : public RequestBase {
 
   size_t num_prefix_cache_tokens() const { return num_prefix_cache_tokens_; }
 
+  // First time this request is selected into a batch. Later steps and
+  // preemption restores keep the original timestamp.
+  void record_first_batched_time();
+
+  // Milliseconds from request creation to the first batch selection.
+  // Negative when the request never entered a batch.
+  double queue_to_batch_latency_ms() const;
+
   // Recorded by Mooncake Store prefetch admission when
   // XLLM_STORE_PREFETCH_STATS is enabled.
   void record_store_prefetch(size_t tokens, double latency_ms) {
@@ -179,6 +242,11 @@ class Request : public RequestBase {
   }
 
  private:
+  // Caller holds timing_metrics_mutex_; each phase records or skips once.
+  void observe_terminal_timing_locked(const char* exclusion);
+  RequestTokenAccounting request_tokens_;
+  // Reuse capacity across the serialized response deltas of this request.
+  std::vector<OutputTokenProgress> token_progress_buf_;
   RequestState state_;
   std::shared_ptr<RequestFailureState> failure_state_ =
       std::make_shared<RequestFailureState>();
@@ -190,6 +258,15 @@ class Request : public RequestBase {
   std::unique_ptr<SequencesGroup> sequences_group_;
 
   std::atomic<bool> cancelled_{false};
+
+  std::atomic<RequestTerminalOutcome> terminal_outcome_{
+      RequestTerminalOutcome::NONE};
+  std::atomic<bool> prefill_statistic_logged_{false};
+  // Serialize first/terminal sampling.
+  // Ordinary decode rounds retain the existing atomic fast path.
+  std::mutex timing_metrics_mutex_;
+  bool phase_metrics_observed_ = false;
+  std::atomic<bool> pd_prefill_metrics_observed_{false};
 
   int32_t elapsed_time_ms_ = 0;
 
@@ -209,7 +286,14 @@ class Request : public RequestBase {
 
   double end_to_end_latency_offset_seconds_ = 0.0;
 
+  // InfinitePast until the request is selected into a batch for the first
+  // time.
+  absl::Time first_batched_time_ = absl::InfinitePast();
+
   void create_sequences_group();
+
+  void log_statistic(double total_latency, bool prefill_stage);
+  void log_error_statistic(const Status& status, const char* outcome_name);
 };
 
 }  // namespace xllm

@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "core/framework/config/disagg_pd_config.h"
@@ -35,10 +36,10 @@ limitations under the License.
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/util/pybind_helper.h"
+#include "core/util/utils.h"
 #include "models/py_model_helper.h"
 
 #if defined(USE_NPU)
-#include "core/framework/config/eplb_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/parallel_state/mega_moe_comm_resource.h"
 #include "core/kernels/npu/npu_ops_api.h"
@@ -53,16 +54,7 @@ namespace detail {
 
 void share_python_model_weights(py::object& draft_model,
                                 const py::object& target_model) {
-  // Keep the draft's own head/embedding when the checkpoint ships them (DSpark
-  // carries a trained mask-token basis); borrow the target's only when None.
-  if (draft_model.attr("lm_head").is_none()) {
-    draft_model.attr("lm_head") = target_model.attr("lm_head");
-  }
-  py::object draft_body = draft_model.attr("model");
-  py::object target_body = target_model.attr("model");
-  if (draft_body.attr("embed_tokens").is_none()) {
-    draft_body.attr("embed_tokens") = target_body.attr("embed_tokens");
-  }
+  draft_model.attr("share_weights_from")(target_model);
 }
 
 int64_t python_mega_moe_max_num_tokens_per_rank(int64_t max_seqs_per_batch,
@@ -111,16 +103,29 @@ int64_t python_qwen3_5_mega_moe_max_num_tokens_per_rank(
 
 namespace {
 
+// Positional tuple form of a ``LayerCache`` (see
+// xllm/python/attention/backend.py::_LAYER_CACHE_SLOTS). The order is a
+// cross-language contract: every slot must be passed through, otherwise a model
+// that reads a trailing slot sees ``None`` and silently skips its cache (the
+// DSpark draft reads its SWA pool from slot 5). Getters a cache does not own
+// return an empty tensor, which ``optional_tensor`` maps back to ``None``, so
+// models using only the leading slots keep the exact same Python objects.
 py::list build_python_kv_caches(std::vector<KVCache>& kv_caches) {
   py::list python_caches;
   for (KVCache& kv_cache : kv_caches) {
-    python_caches.append(
-        py::make_tuple(optional_tensor(kv_cache.get_k_cache()),
-                       optional_tensor(kv_cache.get_v_cache()),
-                       optional_tensor(kv_cache.get_index_cache()),
-                       optional_tensor(kv_cache.get_conv_cache()),
-                       optional_tensor(kv_cache.get_ssm_cache()),
-                       optional_tensor(kv_cache.get_swa_cache())));
+    python_caches.append(py::make_tuple(
+        optional_tensor(kv_cache.get_k_cache()),
+        optional_tensor(kv_cache.get_v_cache()),
+        optional_tensor(kv_cache.get_index_cache()),
+        optional_tensor(kv_cache.get_conv_cache()),
+        optional_tensor(kv_cache.get_ssm_cache()),
+        optional_tensor(kv_cache.get_swa_cache()),
+        optional_tensor(kv_cache.get_compress_kv_state()),
+        optional_tensor(kv_cache.get_compress_score_state()),
+        optional_tensor(kv_cache.get_compress_index_kv_state()),
+        optional_tensor(kv_cache.get_compress_index_score_state()),
+        optional_tensor(kv_cache.get_indexer_cache_scale()),
+        optional_tensor(kv_cache.get_kpool_tail())));
   }
   return python_caches;
 }
@@ -131,7 +136,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
     : model_args_(context.get_model_args()),
       options_(context.get_tensor_options()),
       device_(context.get_tensor_options().device()),
-      enable_mla_(context.get_model_args().enable_mla()) {
+      enable_mla_(context.get_model_args().enable_mla()),
+      weight_quant_method_(context.get_quant_args().quant_method()) {
   ensure_python_interpreter();
 
   const ParallelArgs& parallel_args = context.get_parallel_args();
@@ -147,7 +153,15 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   // own group instead of carving CP back out of tp_group_. TP and CP are
   // orthogonal: a rank can shard both attention heads (TP) and sequence tokens
   // (CP) at once, so both dimensions may be > 1 simultaneously.
-  tp_size_ = (tp_group_ != nullptr) ? tp_group_->world_size() : 1;
+  tp_size_ = (tp_group_ != nullptr) ? tp_group_->world_size()
+                                    : parallel_args.tp_size();
+  if (tp_size_ <= 0) {
+    throw std::invalid_argument("Python model TP size must be positive");
+  }
+  if (tp_group_ == nullptr && tp_size_ > 1) {
+    throw std::invalid_argument(
+        "Python model TP requires a C++ TP group for backbone collectives");
+  }
   tp_rank_ = (tp_group_ != nullptr) ? tp_group_->rank() : 0;
   dp_group_ = parallel_args.dp_local_process_group_;
   dp_size_ = (dp_group_ != nullptr) ? dp_group_->world_size() : 1;
@@ -179,7 +193,24 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   const auto& kernel_config = KernelConfig::get_instance();
   const auto& eplb_config = EPLBConfig::get_instance();
   const auto& model_type = model_args_.model_type();
-  const bool is_glm_mega_moe_model = model_type == "glm_moe_dsa";
+  const bool is_glm_mega_moe_model = model_type == "glm_moe_dsa" ||
+                                     model_type == "glm5_next" ||
+                                     model_type == "glm5_next_text";
+  // GLM5.2 AllToAllV EPLv2 geometry admission (mirrors the Python-side
+  // validate_glm52_ep_config; fail at startup instead of computing wrong).
+  if (model_type == "glm_moe_dsa" &&
+      eplb_config.expert_parallel_degree() == 2) {
+    CHECK_GT(ep_size_, 1) << "GLM5.2 AllToAllV EPLv2 requires EP > 1.";
+    CHECK_EQ(ep_size_, parallel_args.world_size())
+        << "GLM5.2 AllToAllV EPLv2 requires EP == world size.";
+    CHECK_EQ(moe_tp_size_, 1) << "GLM5.2 AllToAllV EPLv2 requires MoE TP == 1.";
+    if (cp_size_ > 1) {
+      CHECK(!kernel_config.enable_mega_moe())
+          << "GLM5.2 CP AllToAllV EPLv2 does not support enable_mega_moe.";
+    }
+    CHECK(!eplb_config.enable_eplb())
+        << "GLM5.2 AllToAllV EPLv2 does not support EPLB.";
+  }
   const bool is_qwen3_5_mega_moe_model =
       model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text";
   const bool enable_glm_mega_moe = kernel_config.enable_mega_moe() &&
@@ -188,6 +219,14 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
                                    !eplb_config.enable_eplb();
   const bool enable_qwen3_5_mega_moe =
       kernel_config.enable_mega_moe() && is_qwen3_5_mega_moe_model;
+  if (kernel_config.enable_mega_moe() && !enable_glm_mega_moe &&
+      (model_type == "glm5_next" || model_type == "glm5_next_text")) {
+    LOG(WARNING) << "GLM-5.3 MegaMoE requested=true, effective=false: ep_size="
+                 << ep_size_ << ", expert_parallel_degree="
+                 << eplb_config.expert_parallel_degree()
+                 << ", enable_eplb=" << eplb_config.enable_eplb()
+                 << "; requires EP > 1, expert_parallel_degree=2 and EPLB off.";
+  }
   if (enable_qwen3_5_mega_moe) {
     CHECK_GT(tp_size_, 1)
         << "Qwen3.5 MegaMoe sequence parallelism requires attention TP > 1.";
@@ -219,6 +258,21 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
               static_cast<int64_t>(
                   SchedulerConfig::get_instance().max_seqs_per_batch()),
               static_cast<int64_t>(model_args_.num_speculative_tokens()));
+    } else if (model_type == "glm5_next" || model_type == "glm5_next_text") {
+      // One DP rank can own every scheduled sequence. TP then splits those
+      // rows, and MegaMoE is invoked on the padded per-TP-rank shard.
+      const int64_t max_seqs = static_cast<int64_t>(
+          SchedulerConfig::get_instance().max_seqs_per_batch());
+      CHECK_GT(max_seqs, 0);
+      const int64_t speculative_width =
+          static_cast<int64_t>(model_args_.num_speculative_tokens()) + 1;
+      const int64_t token_rows = max_seqs * speculative_width;
+      int64_t per_rank_rows = (token_rows + tp_size_ - 1) / tp_size_;
+      // PCP zigzag padding can make one local shard twice the global row count.
+      if (cp_size_ > 1) {
+        per_rank_rows *= 2;
+      }
+      comm_spec.max_num_tokens_per_rank = per_rank_rows;
     } else {
       const int64_t dp_factor =
           std::max(static_cast<int64_t>(dp_size_), int64_t{1});
@@ -238,9 +292,12 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
 
   py::gil_scoped_acquire gil;
   // deepseek_v4 and deepseek_v41 python models own their TP/moe_tp/EP splits
-  // internally, so PyCausalLM must not init those process groups here.
-  const bool is_deepseek_v4 = model_args_.model_type() == "deepseek_v4" ||
-                              model_args_.model_type() == "deepseek_v41";
+  // internally, so PyCausalLM must not init those process groups here. The
+  // DSpark drafts are V4-family drafts and own their splits the same way.
+  const bool is_deepseek_v4 =
+      model_args_.model_type() == "deepseek_v4" ||
+      model_args_.model_type() == "deepseek_v41" ||
+      util::is_deepseek_v4_dspark_model_type(model_args_.model_type());
   const bool needs_python_process_group =
       !is_deepseek_v4 || dp_size_ > 1 || cp_size_ > 1;
   if (needs_python_process_group) {
@@ -364,6 +421,13 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   py::object model_cls = registry.attr("get_model_class")(py::str(module_name));
   config_dict_ = build_config_dict(parallel_args,
                                    context.get_speculative_runtime_config());
+  // Publish the loader's authoritative quantization contract to Python models.
+  // Model construction must choose packed parameter dtypes before load_weights.
+  const auto& quant_args = context.get_quant_args();
+  config_dict_["quantize_type"] = quant_args.quantize_type();
+  config_dict_["quant_method"] = quant_args.quant_method();
+  config_dict_["quant_group_size"] = quant_args.group_size();
+  config_dict_["quant_version"] = quant_args.quant_version();
   config_dict_["is_multimodal"] = is_vlm;
   py_model_ = model_cls(config_dict_);
   py_model_.attr("eval")();
@@ -415,6 +479,9 @@ py::dict PyCausalLM::build_config_dict(
   visit_properties(model_args_, visitor);
   visit_properties(parallel_args, visitor);
   d["dtype"] = dtype_to_string(options_);
+  // quantization_config.quant_method from the shared quant-args load; Python
+  // models use it to select their weight-format path.
+  d["weight_quant_method"] = weight_quant_method_;
   d["device"] = c10::str(device_);
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
   if (is_qwen3_5_target_model_type(model_args_.model_type())) {
@@ -448,7 +515,32 @@ py::dict PyCausalLM::build_config_dict(
   // a derived member function, so pass it explicitly for the Python executor.
   d["cp_rank"] = cp_rank_;
   d["layerwise_split_rank"] = layerwise_split_rank_;
-  const bool requires_eager_execution = model_args_.requires_eager_execution();
+  // A *target* whose transient capture cannot ride the graph is pinned to
+  // eager: the plain capture returns a tuple, and that tuple has to survive
+  // the model's graph path. The opt-in flag lets such a target publish the
+  // capture through the runner's persistent aux buffer instead, so the graph
+  // can be captured.
+  const bool allow_graph_aux_hidden_states =
+      ExecutionConfig::get_instance().enable_graph_aux_hidden_states();
+  // That incompatibility is a per-model property, not a universal one: only
+  // the deepseek_v41 family (CSA2 backend + fused-ops graph-task-update path)
+  // fails to replay the transient tuple. Every other capture target - e.g.
+  // the glm5_next DFlash2 draft tap - allocates its fresh per-forward buffer
+  // inside the graph's private memory pool at fixed addresses, and the runner
+  // replays the tuple fine. Scope the aux-capture eager gate to the v41 family
+  // so the gate never spills onto models whose capture coexists with the
+  // graph; the flag alone (or an empty layer set) forces nothing. The family
+  // predicate (not a bare string) covers future v41-variant spellings that
+  // share the CSA2 stack.
+  bool requires_eager_execution =
+      model_args_.requires_eager_execution() ||
+      (!model_args_.layers_to_capture().empty() &&
+       util::is_deepseek_v41_family_model_type(model_args_.model_type()) &&
+       !allow_graph_aux_hidden_states);
+  // GLM5.2 degree-2 EPLv2 decode admits the fixed-capacity MC2 transport
+  // (graph-capturable) inside the HCCL window; the Python executor gates
+  // capture on the same policy and over-capacity steps stay on the
+  // variable-length AllToAllV transport, which remains eager-only.
   d["enable_graph"] = requires_eager_execution
                           ? false
                           : ExecutionConfig::get_instance().enable_graph();
@@ -456,9 +548,15 @@ py::dict PyCausalLM::build_config_dict(
       requires_eager_execution
           ? std::string("off")
           : ExecutionConfig::get_instance().python_graph_backend();
+  // Bridge the aux-capture graph opt-in to the Python model: the graph-capable
+  // target reads this to publish its capture through a persistent buffer
+  // instead of returning the tuple the graph runner cannot accept.
+  d["enable_graph_aux_hidden_states"] = allow_graph_aux_hidden_states;
   // Engram host-offload switches, forwarded as the raw JSON string; the Python
   // executor parses/validates it (xllm/python/models/engram_config.py).
   d["engram_config"] = ModelConfig::get_instance().engram_config();
+  d["enable_swa_bounded_replay"] =
+      ModelConfig::get_instance().enable_swa_bounded_replay();
   // Env-driven Python config fields the embedded executor reads. Pipeline
   // parallelism is not wired through for the Python model yet, so it is pinned
   // to 1 explicitly (engram requires PP=1). xllm loads .safetensors weights, so
@@ -472,9 +570,19 @@ py::dict PyCausalLM::build_config_dict(
   d["enable_fused_mc2"] = KernelConfig::get_instance().enable_fused_mc2() > 0;
   d["enable_dsa_cp"] = KernelConfig::get_instance().enable_dsa_cp() &&
                        !speculative_runtime_config.is_draft_engine;
+  // KDA CP prefill switch for glm5_next (the two-pass scheme is the only
+  // shipped implementation); the Python model gate reads it at build time.
+  // Missing key = true (non-NPU builds do not emit it; the Python gate then
+  // declines via the CP-ops availability branch and takes the legacy path).
+  d["enable_kda_cp"] = KernelConfig::get_instance().enable_kda_cp();
   const auto& eplb_config = EPLBConfig::get_instance();
-  if (model_args_.model_type() == "glm5_next" ||
-      model_args_.model_type() == "glm5_next_text") {
+  // Typed GLM5.2 EP metadata is registered from ep_size; degree-2 decode
+  // admits the graph-capturable MC2 transport inside the capacity window,
+  // while prefill and over-capacity steps stay on eager AllToAllV.
+  if (model_args_.model_type() == "glm_moe_dsa" ||
+      model_args_.model_type() == "glm5_next" ||
+      model_args_.model_type() == "glm5_next_text" ||
+      is_qwen3_5_target_model_type(model_args_.model_type())) {
     d["expert_parallel_degree"] = eplb_config.expert_parallel_degree();
     d["enable_eplb"] = eplb_config.enable_eplb();
   }
@@ -726,6 +834,21 @@ void PyCausalLM::moe_ep_all_reduce(torch::Tensor& tensor) {
   if (moe_ep_group_ != nullptr) {
     moe_ep_group_->allreduce(tensor);
   }
+}
+
+std::string PyCausalLM::moe_ep_comm_name() {
+  // Callers probe this to decide whether the MC2 all-to-all kernels can run;
+  // an absent group must read as "unavailable" (empty string), never throw.
+  if (moe_ep_group_ == nullptr) {
+    return std::string();
+  }
+  return moe_ep_group_->hccl_comm_name(/*init_comm=*/true);
+}
+
+int64_t PyCausalLM::moe_ep_rank() {
+  // Ranks are fixed when the parallel groups are built; probing this for the
+  // MC2 kernels must never throw, so an absent EP group reads as rank 0.
+  return ep_rank_;
 }
 
 void PyCausalLM::eplb_batch_isend_irecv(const py::list& operation_types,

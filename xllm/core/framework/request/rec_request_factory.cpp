@@ -575,7 +575,9 @@ std::shared_ptr<Request> RecRequestFactory::build_request_common(
   }
   if (prompt_tokens.size() >= max_context_len) {
     LOG(ERROR) << "Prompt is too long: " << prompt_tokens.size();
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, "Prompt is too long");
+    callback(Status{StatusCode::INVALID_ARGUMENT,
+                    "Prompt is too long",
+                    FailureReason::PROMPT_TOO_LONG});
     return nullptr;
   }
 
@@ -669,6 +671,7 @@ std::shared_ptr<Request> RecRequestFactory::build_request_common(
                          nullptr,
                          sp.decode_address);
   req_state.include_stop_str_in_output = sp.include_stop_str_in_output;
+  req_state.timing = sp.timing;
   req_state.rec_type = rec_type_;
   req_state.bos_token_id = model_args_->bos_token_id();
   rate_limit_guard.dismiss();

@@ -177,6 +177,44 @@ TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
   EvictPrefixCache(pool, options);
 }
 
+TEST(RequestCachedTokensTest, RestoredSequenceReportsAtMostPromptTokens) {
+  ScopedValue<int32_t> max_seqs_guard(
+      &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
+
+  BlockManagerPool::Options options;
+  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
+      true);
+  options.max_seqs_per_batch(1024);
+  BlockManagerPool pool(options, /*dp_size=*/1);
+
+  {
+    // Cache the 8-token prompt plus 5 generated tokens; full blocks cover 12.
+    Sequence cached = MakeSequence(
+        0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14});
+    ASSERT_TRUE(pool.allocate(&cached));
+    cached.kv_state().set_kv_cache_tokens_num(cached.num_prompt_tokens());
+    pool.cache(&cached);
+
+    // A preempted request re-matches its prompt and generated tokens.
+    auto request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8});
+    auto* seq = request->sequences()[0].get();
+    seq->kv_state().set_kv_cache_tokens_num(seq->num_prompt_tokens());
+    for (int32_t token_id : {9, 10, 11, 12, 13}) {
+      seq->append_token(Token(token_id));
+    }
+    seq->reset();
+    ASSERT_TRUE(pool.allocate(seq, seq->num_tokens()));
+    ASSERT_EQ(seq->kv_state().shared_tokens_num(), 12u);
+
+    EXPECT_EQ(seq->num_prefix_cache_tokens(), 8u);
+    request->record_num_prefix_cache_tokens();
+    EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
+    pool.deallocate(seq);
+  }
+
+  EvictPrefixCache(pool, options);
+}
+
 TEST(RequestCachedTokensTest, ZeroWhenPrefixCacheDisabled) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
@@ -246,6 +284,65 @@ TEST(RequestCachedTokensTest, AdmissionRecordsFinalMaximumOnlyOnce) {
                    prompt_before + 9.0);
   EXPECT_DOUBLE_EQ(COUNTER_VALUE(prefix_cache_hit_tokens_total),
                    hit_before + 6.0);
+}
+
+TEST(RequestCachedTokensTest, CancelledOutputPreservesUsageAndStatus) {
+  for (const int32_t generated_tokens : {0, 1}) {
+    SCOPED_TRACE(generated_tokens);
+    auto request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 9});
+    request->record_num_prefix_cache_tokens(/*num_prefix_cache_tokens=*/8);
+    auto& sequence = *request->sequences().front();
+    sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+    if (generated_tokens != 0) {
+      sequence.append_token(Token(10));
+    }
+    request->set_cancel();
+
+    const Tokenizer tokenizer;
+    const RequestOutput output = request->generate_output(tokenizer);
+    EXPECT_TRUE(output.cancelled);
+    ASSERT_TRUE(output.status.has_value());
+    EXPECT_EQ(output.status->code(), StatusCode::CANCELLED);
+    EXPECT_TRUE(output.outputs.empty());
+    ASSERT_TRUE(output.usage.has_value());
+    EXPECT_EQ(output.usage->num_prompt_tokens, 9);
+    EXPECT_EQ(output.usage->num_generated_tokens, generated_tokens);
+    EXPECT_EQ(output.usage->num_cached_tokens, 8);
+    EXPECT_EQ(output.usage->num_total_tokens, 9 + generated_tokens);
+
+    const double cancelled_before =
+        COUNTER_VALUE(request_status_total_cancelled);
+    const double ok_before = COUNTER_VALUE(request_status_total_ok);
+    output.log_request_status();
+    EXPECT_DOUBLE_EQ(COUNTER_VALUE(request_status_total_cancelled),
+                     cancelled_before + 1.0);
+    EXPECT_DOUBLE_EQ(COUNTER_VALUE(request_status_total_ok), ok_before);
+  }
+}
+
+TEST(RequestCachedTokensTest, RequestErrorTakesPrecedenceOverCancellation) {
+  auto request = MakeRequest({1, 2, 3});
+  request->record_num_prefix_cache_tokens(/*num_prefix_cache_tokens=*/2);
+  request->sequences().front()->fail(Status(StatusCode::INVALID_ARGUMENT));
+  request->set_cancel();
+
+  const Tokenizer tokenizer;
+  const RequestOutput output = request->generate_output(tokenizer);
+  EXPECT_TRUE(output.cancelled);
+  ASSERT_TRUE(output.status.has_value());
+  EXPECT_EQ(output.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_TRUE(output.outputs.empty());
+  ASSERT_TRUE(output.usage.has_value());
+  EXPECT_EQ(output.usage->num_cached_tokens, 2);
+}
+
+TEST(RequestCachedTokensTest, NonCancelledOutputKeepsOkStatus) {
+  auto request = MakeRequest({1, 2, 3});
+  const Tokenizer tokenizer;
+  const RequestOutput output = request->generate_output(tokenizer);
+  EXPECT_FALSE(output.cancelled);
+  ASSERT_TRUE(output.status.has_value());
+  EXPECT_EQ(output.status->code(), StatusCode::OK);
 }
 
 }  // namespace

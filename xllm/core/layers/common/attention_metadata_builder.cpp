@@ -279,10 +279,19 @@ void materialize_linear_state_validity(
     options = torch::TensorOptions().device(device.value());
   }
   options = options.dtype(torch::kBool);
-  attn_metadata.has_initial_states =
-      attn_metadata.is_dummy && mask_rows == 0
-          ? torch::zeros({1}, options)
-          : torch::tensor(params.linear_state_validity_mask, options);
+  if (attn_metadata.is_dummy && mask_rows == 0) {
+    attn_metadata.has_initial_states = torch::zeros({1}, options);
+    return;
+  }
+
+  torch::Tensor host_mask = torch::empty(
+      {mask_rows},
+      options.device(torch::kCPU).pinned_memory(!options.device().is_cpu()));
+  std::transform(params.linear_state_validity_mask.begin(),
+                 params.linear_state_validity_mask.end(),
+                 host_mask.data_ptr<bool>(),
+                 [](int64_t value) { return value != 0; });
+  attn_metadata.has_initial_states = host_mask.to(options, true);
 }
 
 AttentionMetadata build_attention_metadata(
@@ -315,7 +324,8 @@ AttentionMetadata build_attention_metadata(
   }
 #endif
   attn_metadata.max_query_len = params.meta.q_max_seq_len;
-  attn_metadata.max_seq_len = params.meta.kv_max_seq_len;
+  attn_metadata.max_seq_len = std::max<int64_t>(
+      params.meta.kv_max_seq_len, params.graph.kv_seq_len_capacity);
   if (!params.attention.host.kv_seq_lens.empty()) {
     const bool is_cu_seq_lens =
         params.attention.host.kv_seq_lens.size() ==
@@ -483,8 +493,10 @@ AttentionMetadata build_attention_metadata(
   }
 #endif
 
-  attn_metadata.is_dummy = (params.meta.q_max_seq_len == 0);
-  if (attn_metadata.is_dummy) {
+  attn_metadata.is_dummy =
+      params.meta.q_max_seq_len == 0 ||
+      (params.meta.num_sequences == 0 && params.execution_batch.num_tokens > 0);
+  if (params.meta.q_max_seq_len == 0) {
     torch::TensorOptions options =
         int32_options_like(params.attention.device.new_cache_slots,
                            params.attention.device.q_seq_lens);
@@ -495,24 +507,27 @@ AttentionMetadata build_attention_metadata(
              "undefined";
       options = options.device(device.value());
     }
-    attn_metadata.slot_mapping = torch::tensor({0}, options);
-    attn_metadata.q_cu_seq_lens = torch::tensor({0, 1}, options);
-    attn_metadata.kv_cu_seq_lens = torch::tensor({0, 1}, options);
-    attn_metadata.q_seq_lens = torch::tensor({1}, options);
-    attn_metadata.kv_seq_lens = torch::tensor({1}, options);
+    // Construct fixed dummy metadata on its destination device to avoid H2D
+    // copies from host initializer lists.
+    attn_metadata.slot_mapping = torch::zeros({1}, options);
+    attn_metadata.q_cu_seq_lens = torch::arange(2, options);
+    attn_metadata.kv_cu_seq_lens = torch::arange(2, options);
+    attn_metadata.q_seq_lens = torch::ones({1}, options);
+    attn_metadata.kv_seq_lens = torch::ones({1}, options);
+    attn_metadata.paged_kv_indptr = torch::arange(2, options);
+    attn_metadata.paged_kv_indices = torch::zeros({1}, options);
+    attn_metadata.paged_kv_last_page_len = torch::ones({1}, options);
 #if defined(USE_NPU)
     // NPU keeps these host vectors as one length per sequence.  Keep the
     // dummy row consistent with normal NPU batches; the *_cu_seq_lens tensors
     // above carry the cumulative representation.
     attn_metadata.q_seq_lens_vec = {1};
     attn_metadata.kv_seq_lens_vec = {1};
+    attn_metadata.q_cu_seq_lens_host_vec = {0, 1};
 #else
     attn_metadata.q_seq_lens_vec = {0, 1};
     attn_metadata.kv_seq_lens_vec = {0, 1};
 #endif
-    attn_metadata.paged_kv_indptr = torch::tensor({0, 1}, options);
-    attn_metadata.paged_kv_indices = torch::tensor({0}, options);
-    attn_metadata.paged_kv_last_page_len = torch::tensor({1}, options);
     attn_metadata.block_table = torch::zeros({1, 1}, options);
     attn_metadata.max_query_len = 1;
     attn_metadata.max_seq_len = std::max<int64_t>(attn_metadata.max_seq_len, 1);
@@ -627,7 +642,8 @@ AttentionMetadata AttentionMetadataBuilder::build(
 
 void AttentionMetadataBuilder::build_linear_prefill(
     AttentionMetadata& attn_metadata,
-    int64_t block_size) {
+    int64_t block_size,
+    bool build_chunk_indices) {
   if (attn_metadata.is_spec_verify ||
       (!attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill)) {
     return;
@@ -674,8 +690,10 @@ void AttentionMetadataBuilder::build_linear_prefill(
       .copy_(token_block_offsets);
 
   attn_metadata.chunk_indices =
-      torch::stack({batch.to(torch::kInt32), token_block_offsets}, /*dim=*/1)
-          .to(torch::kInt32);
+      build_chunk_indices
+          ? torch::stack({batch.to(torch::kInt32), token_block_offsets},
+                         /*dim=*/1)
+          : torch::Tensor();
   attn_metadata.batch = std::move(batch_ptr);
   attn_metadata.token_block_offset = std::move(token_block_offset_ptr);
   attn_metadata.tot = total_blocks;

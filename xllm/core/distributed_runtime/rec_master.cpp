@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "rec_master.h"
+#include "core/distributed_runtime/rec_master.h"
 
 #include <absl/time/time.h>
 #include <gflags/gflags.h>
@@ -23,18 +23,18 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "common/macros.h"
-#include "common/metrics.h"
-#include "common/types.h"
+#include "core/common/macros.h"
+#include "core/common/metrics.h"
+#include "core/common/types.h"
+#include "core/distributed_runtime/rec_engine.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/runtime/xservice_client.h"
+#include "core/scheduler/scheduler_factory.h"
+#include "core/util/rec_model_utils.h"
+#include "core/util/scope_guard.h"
+#include "core/util/threadpool.h"
+#include "core/util/timer.h"
 #include "models/model_registry.h"
-#include "rec_engine.h"
-#include "runtime/xservice_client.h"
-#include "scheduler/scheduler_factory.h"
-#include "util/rec_model_utils.h"
-#include "util/scope_guard.h"
-#include "util/threadpool.h"
-#include "util/timer.h"
 
 namespace xllm {
 
@@ -221,28 +221,30 @@ void RecMaster::handle_request(
     return;
   }
 
-  Timer timer;
-
-  std::optional<std::string> prompt;
-  prompt = chat_template_->apply(messages, sp.tools, sp.chat_template_kwargs);
-
-  if (!prompt.has_value()) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Failed to construct prompt from messages");
-    LOG(ERROR) << "Failed to construct prompt from messages";
-    return;
-  }
-
-  COUNTER_ADD(chat_template_latency_seconds, timer.elapsed_seconds());
-
   schedule_request(std::move(sp),
                    std::move(callback),
                    [this,
-                    prompt = std::move(prompt.value()),
+                    messages = std::move(messages),
                     prompt_tokens = std::move(prompt_tokens),
                     input_tensors = std::move(input_tensors)](
-                       const RequestParams& params, OutputCallback cb) mutable {
-                     return request_factory_->create(std::move(prompt),
+                       const RequestParams& params,
+                       OutputCallback cb) mutable -> std::shared_ptr<Request> {
+                     // The worker records input_start before template work,
+                     // matching the LLM/VLM preprocessing boundary.
+                     Timer timer;
+                     auto prompt = chat_template_->apply(
+                         messages, params.tools, params.chat_template_kwargs);
+                     if (!prompt.has_value()) {
+                       params.timing->update_from_finished_request(
+                           /*generation_complete=*/false);
+                       cb(Status(StatusCode::INVALID_ARGUMENT,
+                                 "Failed to construct prompt from messages"));
+                       LOG(ERROR) << "Failed to construct prompt from messages";
+                       return nullptr;
+                     }
+                     COUNTER_ADD(chat_template_latency_seconds,
+                                 timer.elapsed_seconds());
+                     return request_factory_->create(std::move(*prompt),
                                                      std::move(prompt_tokens),
                                                      std::move(input_tensors),
                                                      params,
@@ -276,6 +278,7 @@ void RecMaster::handle_request(const std::vector<int>& prompt_tokens,
 void RecMaster::schedule_request(RequestParams sp,
                                  OutputCallback callback,
                                  RequestBuilder build_request) {
+  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
   scheduler_->incr_pending_requests(1);
   auto cb = [callback = std::move(callback),
              scheduler = scheduler_.get()](const RequestOutput& output) {
@@ -287,6 +290,9 @@ void RecMaster::schedule_request(RequestParams sp,
                          callback = std::move(cb),
                          build_request = std::move(build_request)]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_completion);
+    ScopeGuard timing_guard([timing = sp.timing] {
+      timing->update_from_finished_request(/*generation_complete=*/false);
+    });
 
     SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
 
@@ -295,14 +301,21 @@ void RecMaster::schedule_request(RequestParams sp,
       return;
     }
 
-    auto request = build_request(sp, std::move(callback));
+    // Keep the callback alive for a queue-full rejection after construction.
+    auto request = build_request(sp, callback);
     if (!request) {
       return;
     }
 
     if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request");
+      // Freeze before the callback; the guard's repeated update is idempotent.
+      Status status(StatusCode::RESOURCE_EXHAUSTED,
+                    "No available resources to schedule request",
+                    FailureReason::TEMPORARY_OVERLOAD);
+      request->record_timing_failure(status);
+      callback(std::move(status));
+    } else {
+      timing_guard.dismiss();
     }
   });
 }

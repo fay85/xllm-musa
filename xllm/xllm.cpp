@@ -16,13 +16,7 @@ limitations under the License.
 #include <folly/init/Init.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
-#include <pybind11/embed.h>
-namespace py = pybind11;
 #include <torch/torch.h>
-
-#if defined(USE_NPU)
-#include <acl/acl.h>
-#endif
 
 #include <csignal>
 #include <cstdio>
@@ -65,6 +59,10 @@ namespace py = pybind11;
 #include "core/framework/xtensor/options.h"
 #include "core/framework/xtensor/xtensor_allocator.h"
 #include "core/platform/device_name_utils.h"
+#include "core/util/folly_bthread_compat.h"
+#if defined(USE_NPU)
+#include "core/platform/npu/npu_python_runtime.h"
+#endif
 #include "core/util/net.h"
 #include "core/util/utils.h"
 #include "core/util/verbose_trace_logger.h"
@@ -76,6 +74,87 @@ using namespace xllm;
 static std::atomic<uint32_t> signal_received{0};
 
 namespace {
+
+void validate_jev_config(const ModelArgs& model_args) {
+  const ModelConfig& model_config = ModelConfig::get_instance();
+  const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
+  const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
+  const SpeculativeConfig& speculative_config =
+      SpeculativeConfig::get_instance();
+  const DisaggPDConfig& disagg_pd_config = DisaggPDConfig::get_instance();
+  const ParallelConfig& parallel_config = ParallelConfig::get_instance();
+
+  if ((model_args.model_type() == "qwen3_5_text" ||
+       model_args.model_type() == "qwen3_5_moe_text") &&
+      model_args.jev_prompt_attention() == "bidirectional") {
+    CHECK(!model_config.enable_qwen3_reranker())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_qwen3_reranker=false; current value="
+        << model_config.enable_qwen3_reranker();
+#if !defined(USE_CUDA) && !defined(USE_NPU)
+    LOG(FATAL)
+        << "Bidirectional Jev prompt attention requires a CUDA or NPU build.";
+#endif
+    bool supported_impl =
+        ModelConfig::is_python_model_impl(model_config.model_impl());
+#if defined(USE_NPU) && !defined(USE_CUDA)
+    supported_impl = supported_impl || model_config.model_impl().empty() ||
+                     model_config.model_impl() == "native";
+#endif
+    CHECK_EQ(model_config.backend(), "llm")
+        << "Bidirectional Jev prompt attention requires --backend=llm.";
+    CHECK(supported_impl)
+        << "Bidirectional Jev prompt attention requires --model_impl=python "
+           "(or native/default on NPU); current model_impl='"
+        << model_config.model_impl() << "'.";
+    CHECK(!kv_cache_config.enable_prefix_cache())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_prefix_cache=false; current value="
+        << kv_cache_config.enable_prefix_cache();
+    CHECK(!kv_cache_config.enable_in_batch_prefix_cache())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_in_batch_prefix_cache=false; current value="
+        << kv_cache_config.enable_in_batch_prefix_cache();
+    CHECK(!scheduler_config.enable_chunked_prefill())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_chunked_prefill=false; current value="
+        << scheduler_config.enable_chunked_prefill();
+    CHECK_NE(scheduler_config.priority_strategy(), "multi_slo_and_prio")
+        << "Bidirectional Jev prompt attention requires a --priority_strategy "
+           "other than multi_slo_and_prio, which forces chunked prefill.";
+    CHECK(!scheduler_config.enable_mix_batch())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_mix_batch=false; current value="
+        << scheduler_config.enable_mix_batch();
+    CHECK(!scheduler_config.enable_schedule_overlap())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_schedule_overlap=false; current value="
+        << scheduler_config.enable_schedule_overlap();
+    CHECK(speculative_config.draft_model().empty())
+        << "Bidirectional Jev prompt attention does not support speculative "
+           "decoding; clear --draft_model. Current draft_model='"
+        << speculative_config.draft_model() << "'.";
+    CHECK_EQ(speculative_config.num_speculative_tokens(), 0)
+        << "Bidirectional Jev prompt attention requires "
+           "--num_speculative_tokens=0.";
+    CHECK(!disagg_pd_config.enable_disagg_pd())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_disagg_pd=false; current value="
+        << disagg_pd_config.enable_disagg_pd();
+    CHECK(!disagg_pd_config.enable_pd_ooc())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_pd_ooc=false; current value="
+        << disagg_pd_config.enable_pd_ooc();
+    CHECK_EQ(disagg_pd_config.instance_role(), "DEFAULT")
+        << "Bidirectional Jev prompt attention requires "
+           "--instance_role=DEFAULT.";
+    CHECK_EQ(parallel_config.cp_size(), 1)
+        << "Bidirectional Jev prompt attention requires --cp_size=1.";
+    CHECK_EQ(parallel_config.kv_split_size_effective(), 1)
+        << "Bidirectional Jev prompt attention does not support KV-sharded "
+           "attention; configure parallelism so kv_split_size_effective=1.";
+  }
+}
 
 void initialize_configs() {
   BeamSearchConfig::get_instance().initialize();
@@ -139,6 +218,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .task_type(model_config.task())
       .draft_model_path(speculative_config.draft_model())
       .backend(model_config.backend())
+      .model_impl(model_config.model_impl())
       .limit_image_per_prompt(mm_config.limit_image_per_prompt())
       .max_encoder_cache_size(mm_config.max_encoder_cache_size())
       .max_processor_cache_items(mm_config.max_processor_cache_items())
@@ -216,6 +296,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .enable_kvcache_store(kv_cache_store_config.enable_kvcache_store())
       .prefetch_timeout(kv_cache_store_config.prefetch_timeout())
       .prefetch_batch_size(kv_cache_store_config.prefetch_batch_size())
+      .prefetch_valid_blocks_per_batch(
+          kv_cache_store_config.prefetch_valid_blocks_per_batch())
       .layers_wise_copy_batchs(kv_cache_store_config.layers_wise_copy_batchs())
       .store_protocol(kv_cache_store_config.store_protocol())
       .store_rdma_devices(kv_cache_store_config.store_rdma_devices())
@@ -258,78 +340,22 @@ Options create_options(const std::string& instance_name, bool is_local) {
 
 #if defined(USE_NPU)
 namespace {
-// Initialize Python interpreter and torch_npu runtime early, before any NPU
-// tensor allocation. torch_npu (post4+) calls PyGILState_Ensure inside
-// empty_with_format(), so Python must be alive before the first NPU op.
-// All NPU processes go through this path for consistency — the build system
-// links against the pip-installed torch_npu .so directly.
-void init_npu_python_runtime() {
-  bool we_initialized_python = false;
-  if (!Py_IsInitialized()) {
-    py::initialize_interpreter(/*init_signal_handlers=*/false);
-    we_initialized_python = true;
-  }
 
-  // Select the same logical device this process's worker will run on. Multi-
-  // process single-card serving lets every process see all TP cards and picks
-  // its own via node_rank (see Master ctor). Using .front() here would pin an
-  // extra context on logical device 0 for every node_rank != 0 process, piling
-  // small allocations onto die0. Mirror master.cpp's get_device_idx instead.
+// Select the device this process's worker runs on. Multi-process serving gives
+// every process all visible cards and identifies its own through node_rank, so
+// resolving from node_rank keeps each process on a single card. Mirrors
+// master.cpp.
+int32_t resolve_python_runtime_device_index() {
   const auto& distributed_config = DistributedConfig::get_instance();
   const int32_t visible_device_count =
       DeviceNameUtils::parse_devices("auto").size();
-  const int32_t device_index =
-      DeviceNameUtils::get_device_idx(distributed_config.node_rank(),
-                                      distributed_config.nnodes(),
-                                      visible_device_count);
+  return DeviceNameUtils::get_device_idx(distributed_config.node_rank(),
+                                         distributed_config.nnodes(),
+                                         visible_device_count);
+}
 
-  // Register fla_npu's embedded AscendC opapi (libcust_opapi) + OPP vendor
-  // dir before aclInit. The KDA forward op (aclnnChunkKdaFwd) and its kernels
-  // live in fla_npu's embedded OPP; without this registration the opapi cannot
-  // locate the kernel binary and aclnnChunkKdaFwdGetWorkspaceSize returns
-  // ACLNN_ERR_INNER_NULLPTR (561103), breaking GLM-5.3-Flash's KDA layers.
-  // Guarded so non-KDA builds without fla_npu stay unaffected.
-  {
-    py::gil_scoped_acquire gil;
-    py::exec(
-        "try:\n"
-        "    import fla_npu\n"
-        "    fla_npu.load_ascendc_opapi_libraries()\n"
-        "except (ImportError, RuntimeError):\n"
-        "    pass\n");
-  }
-
-  auto acl_ret = aclInit(nullptr);
-  CHECK(acl_ret == ACL_SUCCESS || acl_ret == 500000)
-      << "aclInit failed with error " << acl_ret;
-
-  {
-    py::gil_scoped_acquire gil;
-    py::exec(
-        "import os, sys\n"
-        "os.environ['TORCH_DEVICE_BACKEND_AUTOLOAD'] = '0'\n"
-        "import torch\n"
-        "orig = torch._C._get_accelerator\n"
-        "try:\n"
-        "    torch._C._get_accelerator = lambda: torch.device('cpu')\n"
-        "    import torch_npu\n"
-        "finally:\n"
-        "    torch._C._get_accelerator = orig\n"
-        "import torch_npu.npu as _npu_mod\n"
-        "try:\n"
-        "    torch_npu._C._npu_init()\n"
-        "except RuntimeError as e:\n"
-        "    if 'already initialized' not in str(e).lower():\n"
-        "        raise\n"
-        "_npu_mod._initialized = True\n"
-        "_npu_mod._original_pid = os.getpid()\n"
-        "torch_npu._C._npu_setDevice(" +
-        std::to_string(device_index) + ")\n");
-  }
-
-  if (we_initialized_python) {
-    PyEval_SaveThread();
-  }
+void init_npu_python_runtime() {
+  npu::initialize_python_runtime(resolve_python_runtime_device_index());
 }
 
 }  // namespace
@@ -397,6 +423,8 @@ void validate_config(const std::string& model_type) {
         << "Failed to load model args for model type " << resolved_model_type;
   }
 
+  validate_jev_config(model_args);
+
   if (kv_cache_store_config.enable_kvcache_store()) {
     CHECK(kv_cache_config.enable_prefix_cache())
         << "KV cache Store requires --enable_prefix_cache=true.";
@@ -413,9 +441,6 @@ void validate_config(const std::string& model_type) {
   }
   if (mm_config.max_processor_cache_items() < 0) {
     LOG(FATAL) << "max_processor_cache_items must be >= 0.";
-  }
-  if (mm_config.image_max_tokens_num() < 0) {
-    LOG(FATAL) << "image_max_tokens_num must be >= 0.";
   }
   if (mm_config.fps_min_frames() < 0) {
     LOG(FATAL) << "fps_min_frames must be >= 0.";
@@ -699,6 +724,7 @@ void initialize_musa_backend() {
 #endif
 
 int main(int argc, char** argv) {
+  xllm::initialize_folly_bthread_compatibility();
   // Check for --help flag before parsing other flags
   for (int i = 1; i < argc; ++i) {
     std::string arg(argv[i]);

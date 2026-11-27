@@ -35,7 +35,9 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "common/types.h"
+#include "core/common/instance_role_util.h"
 #include "core/common/xllm_build_info.h"
+#include "core/framework/config/distributed_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
@@ -49,6 +51,7 @@ limitations under the License.
 #include "framework/parallel_state/npu_rank_table_env.h"
 #endif
 #include "core/platform/device_name_utils.h"
+#include "core/util/env_var.h"
 #include "framework/kv_cache/layerwise_split_layout.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
@@ -85,6 +88,7 @@ void apply_runtime_kv_cache_options(const Options& source,
       .store_metadata_server(source.store_metadata_server())
       .store_local_hostname(source.store_local_hostname())
       .prefetch_batch_size(source.prefetch_batch_size())
+      .prefetch_valid_blocks_per_batch(source.prefetch_valid_blocks_per_batch())
       .prefetch_timeout(source.prefetch_timeout())
       .layers_wise_copy_batchs(source.layers_wise_copy_batchs())
       .kv_cache_dtype(source.kv_cache_dtype());
@@ -201,14 +205,25 @@ std::optional<std::string> validate_model_cp(const Options& options,
     // DeepseekV4CpContext.gather_restore) and unit-tested
     // (test_glm5_next_cp.py's
     // test_layer_capture_restores_global_rows_with_context_parallelism).
-    // Eagle3/DFlash(1)/DSpark are not exempted here: their glm5_next-specific
+    // glm_moe_dsa is exempted for DFlash2 by the same mechanism, python
+    // model impl only (the native/ATB glm_moe_dsa has no aux capture):
+    // glm5_2.py merges the target output and the aux-hidden buffer with
+    // one cp_merge_rows permutation (unit-tested in
+    // test_glm5_2_cp_ragged.py's
+    // test_cp_aux_hidden_is_merged_with_target_in_capture_order).
+    // Eagle3/DFlash(1)/DSpark are not exempted here: their model-specific
     // dispatch paths were not individually verified (design.md §3.1 Gate B1).
     const bool is_glm5_next_dflash2 = SpeculativeConfig::is_glm5_next_dflash2(
         model_type, options.speculative_algorithm());
+    const bool is_glm_moe_dsa_dflash2 =
+        SpeculativeConfig::is_glm_moe_dsa_dflash2(
+            model_type,
+            options.speculative_algorithm(),
+            ModelConfig::get_instance().model_impl());
     if (engine_type == EngineType::SSM &&
         SpeculativeConfig::requires_aux_hidden_capture(
             options.speculative_algorithm()) &&
-        !is_dsv4_model && !is_glm5_next_dflash2) {
+        !is_dsv4_model && !is_glm5_next_dflash2 && !is_glm_moe_dsa_dflash2) {
       return "Current model-side CP does not support aux-hidden-capture "
              "speculative algorithms (Eagle3/DFlash/DSpark); run speculative "
              "decoding on a cp_size=1 Decode instance.";
@@ -323,10 +338,9 @@ std::optional<std::string> validate_model_cp(const Options& options,
         // a different mechanism this gate does not enable. A prefill-only
         // instance is the exact condition, not "role == PREFILL": with
         // enable_disagg_pd=false the continuous scheduler runs prefill and
-        // decode on the same instance whatever the role says.
-        if (kv_split > 1 &&
-            (!options.enable_disagg_pd() ||
-             options.instance_role() != InstanceRole::PREFILL)) {
+        // decode on the same instance whatever the role says
+        // (is_pd_prefill_role spells out that condition).
+        if (kv_split > 1 && !is_pd_prefill_role(options)) {
           return "Python GLM-5 Next CP with kv_split_size > 1 requires "
                  "disaggregated PD with the PREFILL role; set "
                  "enable_disagg_pd=true and instance_role=PREFILL";
@@ -352,8 +366,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
         // validate_host_cache_options requires prefix caching, so without
         // this shape a CP prefill could never set --host_blocks_factor > 1.
         if (KVCacheConfig::get_instance().enable_prefix_cache() &&
-            (!options.enable_disagg_pd() ||
-             options.instance_role() != InstanceRole::PREFILL)) {
+            !is_pd_prefill_role(options)) {
           return "Python GLM-5 Next CP with enable_prefix_cache=true "
                  "requires disaggregated PD with the PREFILL role; a "
                  "standalone CP instance must set enable_prefix_cache=false";
@@ -379,8 +392,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
                "positive divisor of cp_size";
       }
       if (model_type == "glm_moe_dsa" && kv_split > 1 &&
-          (!options.enable_disagg_pd() ||
-           options.instance_role() != InstanceRole::PREFILL)) {
+          !is_pd_prefill_role(options)) {
         return "Python GLM CP with kv_split_size > 1 requires disaggregated "
                "PD with the PREFILL role; set enable_disagg_pd=true and "
                "instance_role=PREFILL";
@@ -431,12 +443,16 @@ std::optional<std::string> validate_model_cp(const Options& options,
   }
 
   if (Platform::is_musa()) {
-    const bool llm_engine_target =
-        engine_type == EngineType::LLM || engine_type == EngineType::SSM ||
-        (engine_type == EngineType::VLMSSM && options.enable_disagg_pd());
+    // VLM+disagg_pd also runs under LLMEngine (see Master ctor), so CP is OK
+    // without speculative decoding when MTP is off.
+    const bool llm_engine_target = engine_type == EngineType::LLM ||
+                                   engine_type == EngineType::SSM ||
+                                   ((engine_type == EngineType::VLMSSM ||
+                                     engine_type == EngineType::VLM) &&
+                                    options.enable_disagg_pd());
     if (!llm_engine_target) {
-      return "MUSA CP supports only LLM-engine generation: text, or VLM with "
-             "speculative decoding under disaggregated PD";
+      return "MUSA CP supports only LLM-engine generation: text, or VLM under "
+             "disaggregated PD (with or without speculative decoding)";
     }
     if (options.task_type() != "generate") {
       return "MUSA CP supports only the generate task";
@@ -590,6 +606,13 @@ Master::Master(const Options& options, EngineType type)
     : options_(options),
       engine_type_(type),
       master_status_(options.master_status()) {
+  // Offline inference enters through pybind and never parses flags, so the
+  // option is the authoritative source here; the serving binary already filled
+  // it from --model_impl.
+  const std::optional<std::string> model_impl =
+      ModelConfig::normalize_model_impl(options_.model_impl());
+  CHECK(model_impl.has_value()) << "model_impl must be native, python, or py";
+  ModelConfig::get_instance().model_impl(model_impl.value());
   const auto model_path =
       std::filesystem::path(options_.model_path()).lexically_normal();
   if (options_.host_blocks_factor() > 1.0) {
@@ -601,16 +624,38 @@ Master::Master(const Options& options, EngineType type)
         << "Basic host KV cache offload supports the LLM engine and "
            "model-based speculative engines only.";
   }
-  // Multi-process serving runs one worker per process. Select one runtime
-  // logical device from the process-visible devices while keeping node_rank as
-  // the global distributed identity.
-  const int32_t visible_device_count = Platform::device_count();
-  const int32_t device_idx = DeviceNameUtils::get_device_idx(
-      options_.node_rank(), options_.nnodes(), visible_device_count);
   const auto visible_devices = DeviceNameUtils::parse_devices("auto");
-  const std::vector<torch::Device> devices = {visible_devices[device_idx]};
-  // World size is the node count (one worker per process).
-  const int32_t global_world_size = options_.nnodes();
+  // parse_devices("auto") answers {kCPU} on a host with no visible
+  // accelerator; serving still catches that inside get_device_idx, but the
+  // offline branch takes the set as-is, so require a real device for both
+  // paths here.
+  CHECK(!visible_devices.empty() && !visible_devices.front().is_cpu())
+      << "At least one accelerator device must be visible.";
+  CHECK(!(options_.enable_offline_inference() && options_.nnodes() > 1))
+      << "Offline inference drives every device of a single node through "
+         "spawned workers; multi-node offline inference is not supported. "
+         "Use online serving for nnodes > 1.";
+  std::vector<torch::Device> devices;
+  if (options_.enable_offline_inference()) {
+    // A single offline process drives every visible device: rank 0 runs here
+    // and the remaining ranks are spawned workers, so the device set is the
+    // whole visible set.
+    devices = visible_devices;
+  } else {
+    // Serving runs one worker per process: take this process's own device and
+    // keep node_rank as the distributed identity.
+    const int32_t visible_device_count =
+        static_cast<int32_t>(visible_devices.size());
+    const int32_t device_idx = DeviceNameUtils::get_device_idx(
+        options_.node_rank(), options_.nnodes(), visible_device_count);
+    devices = {visible_devices[device_idx]};
+  }
+  // Every device hosts one worker and every node contributes its own devices.
+  // Offline is pinned to nnodes == 1 by the CHECK above (spawned workers do
+  // not propagate the topology), so devices here is always the single node's
+  // visible set; revisit this product if multi-node offline ever lands.
+  const int32_t global_world_size =
+      static_cast<int32_t>(devices.size()) * options_.nnodes();
   const int32_t kv_split_size =
       ParallelConfig::get_instance().kv_split_size_effective();
   const bool npu_dcp_requested =
@@ -633,24 +678,32 @@ Master::Master(const Options& options, EngineType type)
        options_.num_speculative_tokens() > 0)) {
     model_type = util::get_model_type(model_path, options_.backend());
   }
-  // V4.1 does not support KV cache Store, speculative decoding, or
-  // disaggregated PD: the grouped KV (C1/C2) is not handled by the restore or
-  // draft-accounting paths. Reject the options before any engine/worker is
-  // built. Prefix-cache support is a property of the cache groups and is
-  // resolved in the block layer (leaf_participates_in_prefix_cache), not here.
+  // V4.1 speculative decoding is implemented
+  // only for the python-path DSpark draft; every other V4.1 speculative setup
+  // is rejected before any engine/worker is built. Prefix-cache support is a
+  // property of the cache groups and is resolved in the block layer
+  // (leaf_participates_in_prefix_cache), not here.
   if (util::is_deepseek_v41_model_type(model_type)) {
-    CHECK(!options_.enable_kvcache_store())
-        << "DeepSeek-V4.1 does not support KV cache Store: restore for the "
-           "grouped KV (C1/C2) is not implemented.";
     const bool v41_speculative_requested =
         options_.num_speculative_tokens() > 0 ||
         !options_.draft_model_path().value_or("").empty();
-    CHECK(!v41_speculative_requested)
-        << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "
-           "(C1/C2) is not implemented in the speculative path.";
-    CHECK(!options_.enable_disagg_pd())
-        << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
-           "TOKEN KV (C1/C2) transfer path is not implemented.";
+    if (v41_speculative_requested) {
+      const std::string model_impl = ModelConfig::get_instance().model_impl();
+      const bool native_musa =
+          Platform::is_musa() &&
+          util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
+      CHECK(SpeculativeConfig::is_v41_dspark_spec(
+          model_impl, options_.speculative_algorithm(), native_musa))
+          << "V4.1 requires Python DSpark or explicit native MUSA DSpark";
+      if (native_musa && model_impl == "native") {
+        CHECK_GT(options_.num_speculative_tokens(), 0);
+        CHECK_LE(options_.num_speculative_tokens(), 5);
+        CHECK_EQ(options_.dp_size(), 1);
+        CHECK_EQ(options_.cp_size(), 1);
+        CHECK_EQ(options_.max_seqs_per_batch(), 1);
+        CHECK(!options_.enable_graph());
+      }
+    }
   }
   const std::optional<std::string> speculative_error =
       ModelConfig::validate_python_speculative_decode(
@@ -791,6 +844,9 @@ Master::Master(const Options& options, EngineType type)
         .cp_size(options_.cp_size())
         .instance_role(options_.instance_role())
         .enable_disagg_pd(options_.enable_disagg_pd())
+        .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
+        .transfer_listen_port(options_.transfer_listen_port())
+        .enable_service_routing(options_.enable_service_routing())
         .npu_kernel_backend(options_.npu_kernel_backend())
         .enable_chunked_prefill(options_.enable_chunked_prefill())
         .enable_offline_inference(options_.enable_offline_inference())
@@ -817,8 +873,14 @@ Master::Master(const Options& options, EngineType type)
         .max_tokens_per_chunk_for_prefill(
             options_.max_tokens_per_chunk_for_prefill());
 
-    auto engine = std::make_unique<VLMEngine>(eng_options);
-    engine_ = std::move(engine);
+    // VLMEngine has no KV transfer (get_cache_info/link_cluster unimplemented).
+    // Disaggregated VLM serving runs VLM workers under LLMEngine, matching
+    // the VLMSSM+disagg_pd speculative path.
+    if (options_.enable_disagg_pd()) {
+      engine_ = std::make_unique<LLMEngine>(eng_options);
+    } else {
+      engine_ = std::make_unique<VLMEngine>(eng_options);
+    }
   } else if (type == EngineType::SSM || type == EngineType::VLMSSM) {
     if (type == EngineType::VLMSSM) {
       CHECK(!options_.enable_pd_ooc())

@@ -15,8 +15,10 @@
 """Python model support declared by implementation and platform."""
 
 MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
+    "kimi_k3": {"cuda": False, "npu": True},
     "qwen3": {"cuda": True, "npu": True},
     "qwen3_5": {"cuda": True, "npu": True},
+    "qwen3_5_mtp": {"cuda": False, "npu": True},
     "qwen3_dflash": {"cuda": False, "npu": True},
     "qwen3_dflash2": {"cuda": False, "npu": True},
     "qwen3_dspark": {"cuda": False, "npu": True},
@@ -25,14 +27,17 @@ MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
     "deepseek_v4": {"cuda": False, "npu": True},
     "deepseek_v4_mtp": {"cuda": False, "npu": True},
     "deepseek_v4_dspark": {"cuda": False, "npu": True},
-    # The V4.1 model and its CSA2 attention backend are NPU-only: the attention
-    # backend has no CPU fallback, so requesting v41 on a non-NPU platform
-    # fails fast at registry lookup.
-    "deepseek_v41": {"cuda": False, "npu": True},
+    # MUSA exposes the eager text path with packed MXFP4 experts. Graph,
+    # speculative and Ascend-export paths remain separate capabilities.
+    "deepseek_v41": {"cuda": False, "npu": True, "musa": True},
+    # The DSpark draft reuses the V4.1 decoder layers; it is eager-only and
+    # runs on CPU for unit tests and on NPU for serving.
+    "deepseek_v41_dspark": {"cuda": False, "npu": True, "cpu": True},
     "glm5_2": {"cuda": False, "npu": True},
     "glm5_next": {"cuda": False, "npu": True},
     "glm5_next_vl": {"cuda": False, "npu": True},
     "glm5_next_mtp": {"cuda": False, "npu": True},
     "deepseek_v32_mtp": {"cuda": False, "npu": True},
     "joyai_asr": {"cuda": False, "npu": True},
+    "joytalker": {"cuda": False, "npu": True},
 }

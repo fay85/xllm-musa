@@ -22,15 +22,19 @@ limitations under the License.
 #include <json2pb/pb_to_json.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
-#include <optional>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "anthropic.pb.h"
 #include "api_service/anthropic_json.h"
 #include "api_service/call.h"
+#include "api_service/public_error.h"
 #include "core/common/types.h"
+#include "core/util/scope_guard.h"
 #include "core/util/verbose_trace_logger.h"
 
 namespace xllm {
@@ -40,6 +44,58 @@ class StreamCall : public Call {
  public:
   using ReqType = Request;
   using ResType = Response;
+
+  // One model delta may become several SSE events after reasoning/tool parsing.
+  // Stage them until the entire delta is ready, then submit with one Write.
+  class TokenSubmission final {
+   public:
+    explicit TokenSubmission(StreamCall& call) : call_(call) {
+      CHECK(call_.active_token_submission_ == nullptr);
+      call_.active_token_submission_ = this;
+    }
+    ~TokenSubmission() {
+      if (call_.active_token_submission_ == this) {
+        call_.abort_token_submission();
+      }
+    }
+    // Scope-bound and intentionally immovable; C++20 guarantees return elision.
+    TokenSubmission(const TokenSubmission&) = delete;
+    TokenSubmission& operator=(const TokenSubmission&) = delete;
+
+    bool commit() {
+      CHECK(!commit_called_);
+      commit_called_ = true;
+      // An abort revokes ownership, even if this scope has not ended yet.
+      if (call_.active_token_submission_ != this) {
+        return false;
+      }
+      // Keep ownership through stream opening/publish; clear staged bytes on
+      // every exit, including exceptions, without swallowing the failure.
+      ScopeGuard submission_guard([this] {
+        if (call_.active_token_submission_ == this) {
+          call_.abort_token_submission();
+        }
+      });
+      if (call_.stream_finished_ || call_.is_disconnected() ||
+          call_.has_response_error()) {
+        return false;
+      }
+      if (call_.token_submission_buf_.empty()) {
+        // A delta with held-back/hidden text is accepted without an SSE write;
+        // acknowledgement tracks confirmed generation, not visible byte count.
+        return true;
+      }
+      call_.start_stream();
+      const bool connected = call_.publish(call_.token_submission_buf_);
+      return connected;
+    }
+
+   private:
+    StreamCall& call_;  // Non-owning; the call encloses the submission scope.
+    bool commit_called_ = false;
+  };
+
+  TokenSubmission token_submission() { return TokenSubmission(*this); }
 
   StreamCall(brpc::Controller* controller,
              ::google::protobuf::Closure* done,
@@ -53,20 +109,9 @@ class StreamCall : public Call {
         response_(response),
         use_arena_(use_arena) {
     stream_ = request_->stream();
-    if (stream_) {
-      pa_ = controller_->CreateProgressiveAttachment();
-
-      // Send the first SSE response
+    if (!stream_) {
       controller_->http_response().set_content_type(
-          "text/event-stream; charset=utf-8");
-      controller_->http_response().set_status_code(200);
-      controller_->http_response().SetHeader("Connection", "keep-alive");
-      controller_->http_response().SetHeader("Cache-Control", "no-cache");
-      // Done Run first for steam response
-      done_->Run();
-
-    } else {
-      controller_->http_response().set_content_type("application/json");
+          "application/json; charset=utf-8");
     }
 
     json_options_.bytes_to_base64 = false;
@@ -74,8 +119,15 @@ class StreamCall : public Call {
   }
 
   ~StreamCall() override {
-    // For non stream response, call brpc done Run
-    if (!stream_) {
+    const bool connected = stream_connected();
+    record_result(stream_started_
+                      ? connected
+                      : !controller_->Failed() && !controller_->IsCanceled(),
+                  !connected,
+                  stream_started_);
+    // A stream is opened only on the first successful event. A rejection before
+    // that point is a regular HTTP JSON response and still needs its done Run.
+    if (!stream_started_) {
       done_->Run();
     }
     if (!use_arena_) {
@@ -94,6 +146,7 @@ class StreamCall : public Call {
     }
     XLLM_VERBOSE_TRACE() << "event=response_serialized x-request-id="
                          << x_request_id_;
+    response_complete_ = true;
     return true;
   }
 
@@ -101,6 +154,7 @@ class StreamCall : public Call {
   bool write_text_and_finish(std::string_view text) {
     controller_->http_response().set_content_type("text/plain; charset=utf-8");
     controller_->response_attachment().append(text.data(), text.size());
+    response_complete_ = true;
     XLLM_VERBOSE_TRACE() << "event=response_serialized x-request-id="
                          << x_request_id_;
     return true;
@@ -108,24 +162,50 @@ class StreamCall : public Call {
 
   bool finish_with_error(const StatusCode& code,
                          const std::string& error_message) {
-    XLLM_VERBOSE_TRACE() << "event=request_error x-request-id=" << x_request_id_
-                         << " message=" << error_message;
-    if (!stream_) {
-      controller_->SetFailed(error_message);
+    return finish_with_error(Status(code, error_message));
+  }
 
-    } else {
-      io_buf_.clear();
-      io_buf_.append(error_message);
-      pa_->Write(io_buf_);
+  bool finish_with_error(const Status& status) {
+    abort_token_submission();
+    XLLM_VERBOSE_TRACE() << "event=request_error x-request-id=" << x_request_id_
+                         << " message=" << status.message();
+    if (stream_ && stream_finished_) {
+      return false;
+    }
+    record_error(status);
+    if (!is_http_request_) {
+      controller_->SetFailed(status.message());
+      return true;
     }
 
-    return true;
+    constexpr bool kAnthropic =
+        std::is_same_v<Request, proto::AnthropicMessagesRequest>;
+    if (!stream_ || !stream_started_) {
+      api_service::write_http_error(controller_, status, kAnthropic);
+    } else {
+      const api_service::PublicHttpError error =
+          api_service::public_error_from_status(status);
+      io_buf_.clear();
+      if constexpr (kAnthropic) {
+        io_buf_.append(api_service::anthropic_error_sse_event(error));
+      } else {
+        io_buf_.append(api_service::openai_error_sse_event(error));
+      }
+      publish();
+    }
+    stream_finished_ = stream_;
+    return stream_connected();
   }
 
   // Writes one SSE event ("data: {json}\n\n"). Stream chunks may use a
   // different proto type from the non-streaming response. Returns false on
-  // serialization failure or client disconnect.
+  // serialization failure or client disconnect. Inside TokenSubmission,
+  // success means staged; commit() acknowledges the entire response delta,
+  // including confirmed tokens whose text is held back or hidden.
   bool write(const google::protobuf::Message& message) {
+    if (stream_finished_) {
+      return false;
+    }
     io_buf_.clear();
     io_buf_.append("data: ");
     butil::IOBufAsZeroCopyOutputStream json_output(&io_buf_);
@@ -133,28 +213,35 @@ class StreamCall : public Call {
     if (!json2pb::ProtoMessageToJson(
             message, &json_output, json_options_, &err_msg)) {
       LOG(ERROR) << "Failed to convert proto to json: " << err_msg;
+      finish_with_error(StatusCode::UNKNOWN, err_msg);
       return false;
     }
     io_buf_.append("\n\n");
 
-    connection_status_ |= pa_->Write(io_buf_);
-    return connection_status_ == 0;
+    return write_sse_event();
   }
 
   // For stream response
   bool finish() {
+    if (stream_finished_) {
+      return stream_connected();
+    }
+    start_stream();
+    stream_finished_ = true;
     io_buf_.clear();
     io_buf_.append("data: [DONE]\n\n");
 
-    pa_->Write(io_buf_);
+    response_complete_ = publish();
     XLLM_VERBOSE_TRACE() << "event=stream_closed x-request-id="
                          << x_request_id_;
-    return true;
+    return response_complete_;
   }
 
   bool is_disconnected() const override {
     if (stream_) {
-      return connection_status_ != 0;
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      return !stream_connected() ||
+             (!stream_started_ && controller_->IsCanceled());
     } else {
       if (controller_) {
         return controller_->IsCanceled();
@@ -168,19 +255,76 @@ class StreamCall : public Call {
   ::google::protobuf::Closure* done() { return done_; }
 
  protected:
+  bool stream_connected() const {
+    return connection_status_.load(std::memory_order_relaxed) == 0;
+  }
+
+  // Writes the staged buffer to the progressive attachment and folds the
+  // result into the monotonic connection status. Callers must have opened the
+  // stream (pa_ is valid) via start_stream() first.
+  bool publish(butil::IOBuf& buf) {
+    connection_status_.fetch_or(pa_->Write(buf), std::memory_order_relaxed);
+    return stream_connected();
+  }
+
+  bool publish() { return publish(io_buf_); }
+
+  bool write_sse_event() {
+    if (active_token_submission_ != nullptr) {
+      token_submission_buf_.append(io_buf_);
+      return true;
+    }
+    start_stream();
+    return publish();
+  }
+
+  void abort_token_submission() {
+    token_submission_buf_.clear();
+    active_token_submission_ = nullptr;
+  }
+
+  void start_stream() {
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      if (stream_started_) {
+        return;
+      }
+      pa_ = controller_->CreateProgressiveAttachment();
+      controller_->http_response().set_content_type(
+          "text/event-stream; charset=utf-8");
+      controller_->http_response().set_status_code(200);
+      controller_->http_response().SetHeader("Connection", "keep-alive");
+      controller_->http_response().SetHeader("Cache-Control", "no-cache");
+      stream_started_ = true;
+    }
+    // The lock drains in-flight IsCanceled calls before done releases the
+    // Controller. Later checks see stream_started_ and never access it. Run
+    // done outside the lock so callbacks may re-enter is_disconnected().
+    done_->Run();
+  }
+
   ::google::protobuf::Closure* done_;
 
   Request* request_ = nullptr;
   Response* response_ = nullptr;
 
   bool stream_ = false;
+  // Output state is owned by the response worker. Only stream_started_ and
+  // connection_status_ are also read by the scheduler's disconnect polling.
+  mutable std::mutex stream_mutex_;
+  bool stream_started_ = false;
+  bool stream_finished_ = false;
   bool use_arena_ = false;
   butil::intrusive_ptr<brpc::ProgressiveAttachment> pa_;
   butil::IOBuf io_buf_;
+  butil::IOBuf token_submission_buf_;
+  // Non-owning; submissions are immovable and stay within this call's lifetime.
+  TokenSubmission* active_token_submission_ = nullptr;
 
   json2pb::Pb2JsonOptions json_options_;
 
-  int connection_status_ = 0;
+  // Monotonic write status; no other state is published through this atomic.
+  std::atomic<int32_t> connection_status_{0};
 };
 
 // Anthropic SSE stream call with custom event formatting
@@ -214,6 +358,7 @@ class AnthropicCall : public StreamCall<proto::AnthropicMessagesRequest,
       return this->finish_with_error(StatusCode::UNKNOWN, err_msg);
     }
     this->controller_->response_attachment().append(json);
+    this->response_complete_ = true;
     XLLM_VERBOSE_TRACE() << "event=response_serialized x-request-id="
                          << this->x_request_id_;
     return true;
@@ -221,6 +366,9 @@ class AnthropicCall : public StreamCall<proto::AnthropicMessagesRequest,
 
   // Write SSE event with Anthropic format: event: <type>\ndata: <json>\n\n
   bool write(const std::string& event_type, const std::string& json_data) {
+    if (this->stream_finished_) {
+      return false;
+    }
     this->io_buf_.clear();
     this->io_buf_.append("event: ");
     this->io_buf_.append(event_type);
@@ -228,13 +376,15 @@ class AnthropicCall : public StreamCall<proto::AnthropicMessagesRequest,
     this->io_buf_.append(json_data);
     this->io_buf_.append("\n\n");
 
-    this->connection_status_ |= this->pa_->Write(this->io_buf_);
-    return this->connection_status_ == 0;
+    return this->write_sse_event();
   }
 
   // Write SSE event with proto message
   template <typename ProtoMessage>
   bool write(const std::string& event_type, const ProtoMessage& message) {
+    if (this->stream_finished_) {
+      return false;
+    }
     this->io_buf_.clear();
     this->io_buf_.append("event: ");
     this->io_buf_.append(event_type);
@@ -244,12 +394,12 @@ class AnthropicCall : public StreamCall<proto::AnthropicMessagesRequest,
     if (!api_service::proto_to_anthropic_json(
             message, this->json_options_, &json, &err_msg)) {
       LOG(ERROR) << "Failed to convert proto to json: " << err_msg;
+      this->finish_with_error(StatusCode::UNKNOWN, err_msg);
       return false;
     }
     this->io_buf_.append(json);
     this->io_buf_.append("\n\n");
-    this->connection_status_ |= this->pa_->Write(this->io_buf_);
-    return this->connection_status_ == 0;
+    return this->write_sse_event();
   }
 };
 

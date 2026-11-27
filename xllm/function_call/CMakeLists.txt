@@ -11,8 +11,10 @@ cc_library (
         qwen25_detector.h
         qwen3_coder_detector.h
         kimik2_detector.h
+        kimi_k3_detector.h
         deepseekv3_detector.h
         deepseekv32_detector.h
+        deepseekv41_detector.h
         glm45_detector.h
         glm47_detector.h
         function_call_parser.h
@@ -23,8 +25,10 @@ cc_library (
         qwen25_detector.cpp
         qwen3_coder_detector.cpp
         kimik2_detector.cpp
+        kimi_k3_detector.cpp
         deepseekv3_detector.cpp
         deepseekv32_detector.cpp
+        deepseekv41_detector.cpp
         glm45_detector.cpp
         glm47_detector.cpp
         function_call_parser.cpp

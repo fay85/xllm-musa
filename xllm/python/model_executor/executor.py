@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 import torch
 import torch.nn as nn
 
@@ -40,12 +42,16 @@ from xllm.python.model_executor.input_batch import (
 )
 from xllm.python.model_executor.runners.base import ModelExecutionOutput
 from xllm.python.model_executor.runners.eager import EagerRunner
+from xllm.python.model_executor.sampling_metadata import ModelSamplingInput
 from xllm.python.models.multimodal import MultimodalInputs
 from xllm.python.platform import current_platform
 from xllm.python.registry import get_execution_metadata_builder_classes
 
 # Backend strings that mean "no graph execution" (matched case-insensitively).
 _DISABLED_GRAPH_BACKENDS = ("", "off", "none", "0")
+
+if TYPE_CHECKING:
+    from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 
 
 def _is_deepseek_v4_model_type(model_type: str) -> bool:
@@ -112,24 +118,31 @@ def _create_attention_backend(
 ) -> AttentionBackend:
     config = config or {}
     model_type = config.get("model_type", "")
-    # DeepSeek-V4.1 is NPU-only: reject on any other platform before the generic
-    # CUDA/NPU backend selection can return a backend it must not run on.
-    if model_type == "deepseek_v41" and not current_platform.is_npu():
+    musa_v41 = model_type == "deepseek_v41" and current_platform.is_musa()
+    if musa_v41 and (
+        acl_graph_enabled
+        or config.get("enable_graph", False)
+        or _resolve_graph_backend(config) not in _DISABLED_GRAPH_BACKENDS
+    ):
+        raise NotImplementedError("DeepSeek-V4.1 MUSA currently requires eager execution")
+    if model_type == "deepseek_v41" and not (current_platform.is_npu() or musa_v41):
         raise NotImplementedError(
-            f"DeepSeek-V4.1 runs on NPU only; no attention backend available for device type '{device.type}'"
+            f"DeepSeek-V4.1 has no attention backend for device type '{device.type}'"
         )
-    if _is_deepseek_v4_model_type(model_type) and current_platform.is_npu():
-        if model_type == "deepseek_v41":
-            # The V4.1 CSA2 backend is NPU-only; it runs eagerly on NPU until
-            # the kernel milestone replaces its internals.
+    if _is_deepseek_v4_model_type(model_type) and (current_platform.is_npu() or musa_v41):
+        # The DSpark draft is a V4.1-family model (its classes live in
+        # xllm/python/models/deepseek_v41_dspark.py and reuse the V4.1 decoder),
+        # so it needs the same CSA2 backend as the deepseek_v41 target. The C++
+        # side routes --model_impl=python drafts to this name.
+        if model_type in ("deepseek_v41", "deepseek_v41_dspark"):
+            # MUSA uses the pure-torch eager CSA2 path. The optional fused
+            # NPU QLI/SMLA operators and ACL graphs remain device-gated.
             from xllm.python.attention.csa2_attention import Csa2AttentionBackend
             from xllm.python.models.deepseek_v41 import _detect_v41_quant_mode
 
-            # Derive the served context length here so the backend can default
-            # its ACL-graph token-capacity granularity when the deployment does
-            # not set XLLM_V41_GRAPH_CAPACITY_GRANULARITY explicitly (an empty
-            # env value counts as unset). Same source as the decode graph
-            # runner's max_model_len below.
+            # Derive the served context length here so the backend can derive
+            # its ACL-graph token-capacity granularity. Same source as the
+            # decode graph runner's max_model_len below.
             serving_len = int(config.get("max_position_embeddings", 0) or 0)
             # Register the checkpoint's quantization mode so the backend can
             # reject the fp8/none torch MoE from ACL-graph capture (51361671).
@@ -157,6 +170,7 @@ def _create_attention_backend(
                 max_model_len=serving_len,
                 quant_mode=quant_mode,
                 acl_graph_enabled=acl_graph_enabled,
+                block_query_width=int(config.get("draft_query_width", 1)) if model_type == "deepseek_v41_dspark" else 0,
             )
         from xllm.python.attention.dsa_attention import DsaAttentionBackend
 
@@ -232,9 +246,12 @@ def _create_attention_backend(
             NpuPagedAttentionBackend,
         )
 
-        dflash2_block_size = int(config.get("dflash2_block_size", 0))
+        proposal_width = int(config.get("dflash2_block_size", 0))
+        dflash_xfia_enabled = bool(config.get("dflash_xfia_enabled", False))
+        if dflash_xfia_enabled:
+            proposal_width = int(config.get("draft_query_width", proposal_width))
         use_xfia_decode = False
-        if dflash2_block_size > 0 and bool(config.get("dflash_xfia_enabled", False)):
+        if proposal_width > 0 and dflash_xfia_enabled:
             import xllm_runtime
 
             # C++ enable_dflash_proposal_xfia already applied the prelaunch gate.
@@ -250,7 +267,7 @@ def _create_attention_backend(
             device=device,
             dtype=dtype,
             num_decoding_tokens=num_decoding_tokens,
-            xfia_query_width=max(dflash2_block_size, 1),
+            xfia_query_width=max(proposal_width, 1),
             use_xfia_decode=use_xfia_decode,
         )
     if current_platform.is_cuda():
@@ -280,8 +297,12 @@ class ModelExecutor:
         is_spec_draft: bool = False,
     ) -> None:
         self.model = model
+        # The model's Engram restore capability is fixed after construction;
+        # cache it so non-V4.1 models avoid an exception-based probe per step.
+        self._restore_engram_history = self._resolve_engram_restore(self.model)
         self._kv_bound = False
         self._is_spec_draft = is_spec_draft
+        self._draft_query_width = max(1, int(config.get("draft_query_width", 1) or 1))
         self._requires_framework_kpool_tail = bool(config.get("requires_framework_kpool_tail", False))
 
         attention_layers = [module for module in model.modules() if isinstance(module, Attention)]
@@ -298,6 +319,14 @@ class ModelExecutor:
         # import glm5_next (that import pulls KDA kernel transitive deps and
         # fails on builds without them).
         dsa_layers = [layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)]
+        # Hybrid models may declare attention_kind without GLM-specific tags.
+        # Existing untagged models retain the identical-configuration contract.
+        if not dsa_layers and any(getattr(layer, "attention_kind", None) == "linear" for layer in attention_layers):
+            dsa_layers = [layer for layer in attention_layers if getattr(layer, "attention_kind", None) == "mla"]
+            if dsa_layers:
+                expected_config = self._attention_config(dsa_layers[0])
+                if any(self._attention_config(layer) != expected_config for layer in dsa_layers[1:]):
+                    raise ValueError("Attention backend requires identical MLA configuration across hybrid layers")
         has_kda_layers = any(getattr(layer, "is_glm_next_kda", False) for layer in attention_layers)
         is_draft_engine = bool(config.get("is_draft_engine", False))
         adaptive_speculative_decode_enabled = bool(config.get("runtime_adaptive_speculative_decode_enabled", False))
@@ -319,7 +348,7 @@ class ModelExecutor:
         self._num_attention_layers = len(attention_layers)
         num_decoding_tokens = max(
             int(num_decoding_tokens),
-            int(config.get("num_speculative_tokens", 0)) + 1,
+            1 if is_spec_draft and self._draft_query_width > 1 else int(config.get("num_speculative_tokens", 0)) + 1,
         )
         # Resolve the graph backend before the attention backend so the V4.1
         # CSA2 backend can validate its ACL-graph capacity at startup (C of
@@ -334,6 +363,8 @@ class ModelExecutor:
             num_decoding_tokens=num_decoding_tokens,
             acl_graph_enabled=graph_backend == "aclgraph",
         )
+
+        self._configure_bidirectional_prompt_attention(config, device)
 
         execution_model = model.model
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)
@@ -354,8 +385,8 @@ class ModelExecutor:
             for builder_class in get_execution_metadata_builder_classes(model_type)
             if (builder := builder_class.from_config(config)) is not None
         )
-        self._execution_metadata_builders = execution_metadata_builders
         self.eager_runner.bind_execution_metadata_builders(execution_metadata_builders)
+        self._execution_metadata_builders = self.eager_runner.execution_metadata_builders
 
         if self.layerwise_split_size > 1 and graph_backend not in _DISABLED_GRAPH_BACKENDS:
             raise NotImplementedError(
@@ -388,15 +419,18 @@ class ModelExecutor:
                 DecodeAclGraphRunner,
             )
 
-            # EPLv2 uses MC2 only while the per-TP-rank dispatch fits the HCCL
-            # window. Larger batches must take the eager All-to-AllV path
-            # before graph capture, including expanded DFlash2 verify rows.
+            # Per-rank Graph-safe cap, times TP for the runner's pre-shard rows.
             eplv2_policy = getattr(execution_model, "_comm_policy", None)
             eplv2_graph_kwargs: dict[str, int] = {}
             if eplv2_policy is not None and int(config.get("expert_parallel_degree", 0)) == 2:
                 tp_size = int(config.get("tp_size", 1))
-                capacity = 0 if eplv2_policy.mode == "alltoall" else eplv2_policy.mc2_capacity * tp_size
-                eplv2_graph_kwargs["eplv2_graph_token_limit"] = capacity
+                per_rank_rows = eplv2_policy.graph_token_limit
+                eplv2_graph_kwargs["eplv2_graph_token_limit"] = per_rank_rows * tp_size
+            glm_eplv2 = (
+                config.get("model_type") in ("glm5_next", "glm5_next_text")
+                and int(config.get("expert_parallel_degree", 0)) == 2
+                and int(config.get("ep_size", 1)) > 1
+            )
             self.decode_graph_runner = DecodeAclGraphRunner(
                 execution_model,
                 self.attention_backend,
@@ -414,7 +448,7 @@ class ModelExecutor:
                 # width so a caller that passes num_decoding_tokens still wins
                 # (single source of truth, no param/config divergence).
                 num_decoding_tokens=num_decoding_tokens,
-                enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
+                enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False) and not glm_eplv2),
                 is_spec_draft=is_spec_draft,
                 draft_query_width=int(config.get("draft_query_width", 1) or 1),
                 **eplv2_graph_kwargs,
@@ -440,6 +474,35 @@ class ModelExecutor:
 
             self.inductor_runner = InductorRunner(execution_model, self.attention_backend, device, graph_backend)
             self.inductor_runner.bind_execution_metadata_builders(execution_metadata_builders)
+
+    def _configure_bidirectional_prompt_attention(self, config: dict, device: torch.device) -> None:
+        if not _is_qwen3_5_model_type(str(config.get("model_type", ""))):
+            return
+        if config.get("jev_prompt_attention") != "bidirectional":
+            return
+
+        if device.type == "cuda":
+            from xllm.python.attention.flashinfer import FlashInferBackend
+
+            if not isinstance(self.attention_backend, FlashInferBackend):
+                raise NotImplementedError("bidirectional prompt attention requires the CUDA FlashInfer backend")
+            self.attention_backend.enable_prefix_bidir(device)
+        elif device.type in ("npu", "privateuseone"):
+            from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+
+            if not isinstance(self.attention_backend, NpuPagedAttentionBackend):
+                raise NotImplementedError("bidirectional prompt attention requires the NPU paged backend")
+            self.attention_backend.enable_prefix_bidir()
+        else:
+            raise NotImplementedError("bidirectional prompt attention requires CUDA or NPU")
+
+    def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
+        return self.model.supports_device_only_decode_inputs(kv_page_size)
+
+    def set_device_only_decode_inputs(self, enabled: bool) -> None:
+        if self._kv_bound:
+            raise RuntimeError("Decode input mode must be selected before KV binding and graph warmup")
+        self.attention_backend.set_device_only_decode_inputs(enabled, self._draft_query_width)
 
     @staticmethod
     def _attention_config(layer: Attention) -> tuple[int, int, int, float, int]:
@@ -473,6 +536,72 @@ class ModelExecutor:
             self.inductor_runner.bind_layer_caches(layer_caches)
         self._kv_bound = True
 
+    @staticmethod
+    def _resolve_engram_restore(model: nn.Module) -> Any | None:
+        """Find the optional Engram hook on the model or its body wrapper."""
+        for candidate in (model, getattr(model, "model", None)):
+            hook = getattr(candidate, "restore_engram_history", None)
+            if hook is not None:
+                return hook
+        return None
+
+    @staticmethod
+    def _resolve_aux_hidden_capture(model: nn.Module) -> AuxHiddenCapture | None:
+        """Locate the target's aux-hidden capture, if the model owns one.
+
+        The executor holds the top-level ``...ForCausalLM`` bridge while the
+        capture lives on its ``.model`` body (``DeepseekV41Model``), so look
+        through the body when the wrapper does not expose it directly. Models
+        without a drafter capture return None.
+        """
+        for candidate in (model, getattr(model, "model", None)):
+            capture = getattr(candidate, "aux_hidden_capture", None)
+            if capture is not None:
+                return capture
+        return None
+
+    def _attach_persistent_aux_hidden_states(
+        self,
+        output: ModelExecutionOutput,
+        rows: int,
+        graph_rows: int | None = None,
+    ) -> ModelExecutionOutput:
+        """Publish a persistent aux-hidden capture as the output's second Tensor.
+
+        A graph-captured target must return a single Tensor, so the capture is
+        written into a persistent buffer as a side channel instead of riding in
+        the returned tuple. Hand it back to the C++ bridge here so both the
+        eager prefill/fallback and the graph replay expose the aux rows the
+        drafter's ``main_proj`` consumes.
+
+        Slice to the REAL local row count: the persistent buffer is sized by
+        the padded graph shape (or the captured forward's shape), whose tail
+        rows are scratch. A transient capture already returns its tuple, and a
+        model without capture keeps its output unchanged.
+
+        ``graph_rows`` is the row count of the buffer the ACL graph actually
+        captured. An interleaved 1-row forward (e.g. the empty DP shard's dummy
+        row) can replace ``capture.buffer`` with a SMALLER buffer while the
+        graph replay -- which does not re-run Python -- still produces a
+        ``rows``-row output. Slicing ``[:rows]`` off that smaller buffer clamps
+        to its row count and yields a 1-row source against a ``rows``-element
+        index (the gather_v3 range assertion). Pick the captured buffer for the
+        graph replay instead.
+        """
+        capture = self._resolve_aux_hidden_capture(getattr(self, "model", None))
+        if capture is None or not isinstance(output, torch.Tensor):
+            return output
+        if not capture.enabled or not capture.persistent_buffer:
+            return output
+        buffer = capture.buffer
+        if graph_rows is not None and graph_rows > 0:
+            graph_buffer = capture.persistent_buffer_for(graph_rows)
+            if graph_buffer is not None:
+                buffer = graph_buffer
+        if buffer is None:
+            return output
+        return output, buffer[:rows]
+
     @torch.inference_mode()
     def execute(
         self,
@@ -489,6 +618,7 @@ class ModelExecutor:
         layers_per_event: int = 1,
         draft_load_event_index: int | None = None,
         multimodal_inputs: MultimodalInputs | None = None,
+        sampling_input: ModelSamplingInput | None = None,
     ) -> ModelExecutionOutput:
         if not self._kv_bound:
             raise RuntimeError("KV caches are not bound")
@@ -504,7 +634,6 @@ class ModelExecutor:
                 decode_token_mask=eplb_decode_token_mask,
                 is_graph_warmup=is_graph_warmup,
             )
-
         input_batch = None
         if self._execution_metadata_builders:
             if input_batch_metadata is None:
@@ -514,6 +643,7 @@ class ModelExecutor:
                 positions,
                 input_batch_metadata,
                 is_dummy=bool(getattr(metadata, "is_dummy", False)),
+                sampling=sampling_input,
             )
 
         layer_load_context = (
@@ -525,12 +655,14 @@ class ModelExecutor:
             else:
                 layer_load_context.synchronize_event(draft_load_event_index)
             layer_load_context = None
+        rows = input_ids.numel()
+        restore_history = self._restore_engram_history
         graph_runner = self.decode_graph_runner
         if (
             graph_runner is not None
             and multimodal_inputs is None
             and (eplb is None or current_platform.is_npu())
-            and graph_runner.can_execute(input_ids, metadata, input_embedding)
+            and graph_runner.can_execute(input_ids, metadata, input_embedding, input_batch=input_batch)
         ):
             # Replay bypasses Python attention calls. Also protect first-capture
             # state snapshots and warmup before entering the graph runner.
@@ -542,7 +674,9 @@ class ModelExecutor:
                 metadata,
                 input_embedding,
             )
-            return graph_runner.execute(
+            if restore_history is not None:
+                restore_history(self.attention_backend, metadata)
+            output = graph_runner.execute(
                 input_ids,
                 positions,
                 metadata,
@@ -550,11 +684,18 @@ class ModelExecutor:
                 eplb=eplb,
                 input_batch=input_batch,
             )
+            return self._attach_persistent_aux_hidden_states(
+                output,
+                rows,
+                graph_rows=getattr(graph_runner, "last_padded_batch_size", None),
+            )
+        if restore_history is not None:
+            restore_history(self.attention_backend, metadata)
         if self.inductor_runner is not None:
             # Compiled execution must not capture request-specific Host events.
             if layer_load_context is not None:
                 layer_load_context.synchronize_all_layers()
-            return self.inductor_runner.execute(
+            output = self.inductor_runner.execute(
                 input_ids,
                 positions,
                 metadata,
@@ -564,7 +705,8 @@ class ModelExecutor:
                 input_batch=input_batch,
                 multimodal_inputs=multimodal_inputs,
             )
-        return self.eager_runner.execute(
+            return self._attach_persistent_aux_hidden_states(output, rows)
+        output = self.eager_runner.execute(
             input_ids,
             positions,
             metadata,
@@ -575,3 +717,4 @@ class ModelExecutor:
             layer_load_context=layer_load_context,
             multimodal_inputs=multimodal_inputs,
         )
+        return self._attach_persistent_aux_hidden_states(output, rows)

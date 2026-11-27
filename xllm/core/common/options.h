@@ -44,6 +44,10 @@ class Options {
   // model backend
   PROPERTY(std::string, backend);
 
+  // Model executor: "native" runs the built-in C++ models, "python"
+  // runs them through the embedded Python graph backend.
+  PROPERTY(std::string, model_impl) = "native";
+
   // max image num per prompt, default 8
   PROPERTY(int32_t, limit_image_per_prompt) = 8;
 
@@ -265,6 +269,9 @@ class Options {
 
   // Prefetch from kvcache store copy batch size
   PROPERTY(uint32_t, prefetch_batch_size) = 2;
+
+  // Valid LINEAR blocks placed in one prefetch batch.
+  PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
 
   // Host KV layer-wise copy batches.
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;

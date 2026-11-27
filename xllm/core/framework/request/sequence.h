@@ -27,12 +27,14 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/common/types.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/prefix_cache/block_hasher.h"
+#include "core/framework/request/request_timing.h"
 #include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/tokenizer/tokenizer.h"
@@ -126,6 +128,7 @@ struct SequenceParams {
   bool json_reasoning_enabled = false;
   std::shared_ptr<RequestFailureState> request_failure_state;
   std::shared_ptr<SpeculativeTokenStats> speculative_token_stats;
+  std::shared_ptr<RequestTiming> request_timing;
 };
 
 class Sequence final {
@@ -186,6 +189,11 @@ class Sequence final {
   bool is_first_token() const { return is_first_token_; }
   std::optional<RemoteToken>& first_token() { return first_token_; }
 
+  bool is_engram_history_restored() const {
+    return is_engram_history_restored_;
+  }
+  void mark_engram_history_restored() { is_engram_history_restored_ = true; }
+
   // get the total number of tokens
   size_t num_tokens() const { return num_tokens_; }
   // get the number of prompt tokens
@@ -195,16 +203,16 @@ class Sequence final {
   size_t num_generated_tokens() const {
     return num_tokens_ - num_prompt_tokens_;
   }
-  // Unlike the scheduler's token count, usage excludes only the pending
-  // overlap placeholders actually present. A speculative finish can leave
-  // zero, one, or two placeholders, so subtracting a constant is incorrect.
-  size_t num_committed_generated_tokens() const {
-    size_t committed_end = num_tokens_;
-    while (committed_end > num_prompt_tokens_ &&
-           tokens_[committed_end - 1] < 0) {
-      --committed_end;
+  // Overlap may leave zero, one, or more uncommitted placeholders at the end.
+  size_t num_valid_tokens() const {
+    size_t size = num_tokens_;
+    while (size > num_prompt_tokens_ && tokens_[size - 1] < 0) {
+      --size;
     }
-    return committed_end - num_prompt_tokens_;
+    return size;
+  }
+  size_t num_committed_generated_tokens() const {
+    return num_valid_tokens() - num_prompt_tokens_;
   }
   Slice<int32_t> tokens() const { return {tokens_, num_tokens_}; }
   // get tokens in kv cache
@@ -226,13 +234,6 @@ class Sequence final {
     return std::max({kv_state_.kv_cache_tokens_num(),
                      host_kv_state_.kv_cache_tokens_num(),
                      effective_restore_tokens_.value_or(0)});
-  }
-
-  size_t last_confirmed_cached_tokens_num() const {
-    return last_confirmed_cached_tokens_num_;
-  }
-  void set_last_confirmed_cached_tokens_num(size_t num_tokens) {
-    last_confirmed_cached_tokens_num_ = num_tokens;
   }
 
   size_t accepted_length() const { return accepted_length_; }
@@ -287,6 +288,9 @@ class Sequence final {
   // The request id already lives in sequence_params_; don't keep a second
   // copy per sequence (a heap allocation each for UUID-length ids).
   const std::string& request_id() const { return sequence_params_.request_id; }
+  const std::shared_ptr<RequestTiming>& request_timing() const {
+    return sequence_params_.request_timing;
+  }
   std::string sample_sequence_id() const {
     return sequence_params_.request_id + "#" + std::to_string(index_);
   }
@@ -297,38 +301,34 @@ class Sequence final {
 
   void add_shared_host_blocks(BlockType type, std::vector<Block>&& blocks);
 
+  std::vector<Block> get_inflight_blocks() const;
+
   // Precomputed chained block hashes used by the prefix cache. Covers all full
   // blocks with available token dependencies; reused by match()/insert() so the
   // hash is computed once per sequence instead of recomputed on every call.
-  // Returns the chain for the stride set by the most recent
-  // update_block_hashes() call.
-  Slice<XXH3Key> block_hashes() const;
+  // Returns the chain stored for `block_size`, including the LINEAR checkpoint
+  // chain when that leaf uses the same stride.
+  Slice<XXH3Key> block_hashes(uint32_t block_size) const;
 
   // MTP identity must never include overlap placeholders or unverified tokens.
   Slice<int32_t> hash_tokens(BlockHasherType hasher_type) const;
 
   // Extend the per-stride chain for `block_size` to cover any newly completed
-  // full blocks, and select it as the one block_hashes() returns. Cheap (no-op)
-  // when no new full block is available, so it is safe to call before every
-  // match()/cache(). DSV4 admission probes SWA / C4 / C128 back-to-back with
-  // different strides (base / 4*base / 128*base); each stride keeps its own
-  // chain so switching strides no longer discards and rebuilds the whole chain.
+  // full blocks. Cheap (no-op) when no new full block is available, so it is
+  // safe to call before every match()/cache(). DSV4 admission probes SWA / C4 /
+  // C128 back-to-back with different strides (base / 4*base / 128*base); each
+  // stride keeps its own chain so switching strides no longer discards and
+  // rebuilds the whole chain. LINEAR checkpoints use this same table.
   void update_block_hashes(uint32_t block_size, BlockHasherType hasher_type);
 
-  // Precomputed chained per-chunk hashes for the linear-state checkpoint index.
-  // Separate hash domain from the KV block-hash chains: the stride is one
-  // prefill chunk (a multiple of the KV block size), not a KV block, so a
-  // linear checkpoint is a sparse overlay on the per-block KV cache. Consumed
-  // by the batch builder (save/restore boundaries) and the LINEAR leaf's match
-  // probe.
-  Slice<XXH3Key> linear_state_hashes() const { return linear_state_hashes_; }
+  // Extend the chain for `block_size`, then return the hash at `block_index`.
+  // Empty when that block is not complete yet. The reference stays valid until
+  // this stride is invalidated or the hasher type changes.
+  const std::optional<const XXH3Key*> block_hash_at(BlockHasherType hasher_type,
+                                                    size_t block_index,
+                                                    uint32_t block_size);
 
-  // Extend `linear_state_hashes_` to cover any newly completed full chunks at
-  // the given stride. Cheap (no-op) when no new full chunk is available, so it
-  // is safe to call before every match()/save-boundary check.
-  void update_linear_state_hashes(uint32_t chunk_stride);
-
-  // whether the prefill stage has been cached.
+  // Whether the prefill stage has been cached.
   bool if_cache_block_for_prefill() {
     bool if_cache =
         !is_cache_block_for_prefill_ && num_tokens() > num_prompt_tokens();
@@ -418,6 +418,7 @@ class Sequence final {
   }
 
   KVCacheState& kv_state() { return kv_state_; }
+  const KVCacheState& kv_state() const { return kv_state_; }
 
   bool has_any_blocks() const {
     return kv_state_.has_any_blocks() || host_kv_state_.has_any_blocks();
@@ -483,6 +484,11 @@ class Sequence final {
     total_rounds_cached_ = total_rounds;
     beam_seq_group_flat_ = flat;
     beam_last_logprobs_ = last_logprobs;
+    // Device-internal rounds are returned together, without first/last local
+    // generation events. A prior single token cannot prove complete Decode.
+    if (sequence_params_.request_timing) {
+      sequence_params_.request_timing->mark_generation_events_incomplete();
+    }
   }
   bool has_beam_result() const {
     return beam_width_cached_ > 0 && total_rounds_cached_ > 0 &&
@@ -549,15 +555,17 @@ class Sequence final {
 
  private:
   void record_first_token(const Token& token);
+  // Sample-slot results and their positive-id placeholders are not generation.
+  bool counts_as_generated_event(int32_t token_id) const {
+    return token_id >= 0 && !cancelled() && sample_slots().empty() &&
+           !sequence_params_.sampling_param->is_embeddings &&
+           sequence_params_.request_timing;
+  }
   bool try_commit_json_object_token(int32_t token_id, int64_t token_offset);
 
   // Drop cached block hashes that may be stale after the token at
   // `token_index` was rewritten (beam search / speculative / disagg PD).
   void invalidate_block_hashes_from(size_t token_index);
-
-  // Same as above for the linear-state hash domain: drop cached chunk hashes
-  // from the chunk containing `token_index` onward.
-  void invalidate_linear_state_hashes_from(size_t token_index);
 
   // Number of tokens available to the decoder after applying stop-output
   // suppression and streaming buffering. The underlying sequence retains all
@@ -601,10 +609,6 @@ class Sequence final {
   std::optional<size_t> effective_restore_tokens_;
   size_t host_cache_copy_units_ = 0;
 
-  // Real-result cursor used by LINEAR decode rolling. Sequence result commits
-  // update it; builder pre-advancement and overlap placeholders do not.
-  size_t last_confirmed_cached_tokens_num_ = 0;
-
   // Maximum accepted draft offset in the most recent sample. A regular decode
   // target occupies offset zero, so it records zero here.
   size_t accepted_length_ = 0;
@@ -625,6 +629,8 @@ class Sequence final {
 
   // whether the added token is the first generated token
   bool is_first_token_ = false;
+  // Local batch construction has emitted the initial Engram history.
+  bool is_engram_history_restored_ = false;
 
   // whether the prefill stage has been cached.
   bool is_cache_block_for_prefill_ = false;
@@ -685,19 +691,7 @@ class Sequence final {
   // other strides.
   std::map<uint32_t, std::vector<XXH3Key>> block_hashes_by_stride_;
 
-  // Stride selected by the most recent update_block_hashes() call; keys
-  // block_hashes() into `block_hashes_by_stride_` (0 until first computed).
-  uint32_t hash_block_size_ = 0;
   BlockHasherType hash_type_ = BlockHasherType::TEXT;
-
-  // Precomputed chained per-chunk hashes for the linear-state checkpoint index
-  // (own hash domain, chunk-strided). Extended incrementally, invalidated on
-  // token rewrite; see linear_state_hashes()/update_linear_state_hashes().
-  std::vector<XXH3Key> linear_state_hashes_;
-
-  // Chunk stride used to compute `linear_state_hashes_` (0 until first
-  // computed).
-  uint32_t linear_hash_stride_ = 0;
 
   std::optional<OneRecState> onerec_state_;
 

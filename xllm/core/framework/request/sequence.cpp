@@ -327,13 +327,12 @@ Sequence::Sequence(const Sequence& other, size_t index)
       host_kv_state_(other.host_kv_state_),
       effective_restore_tokens_(other.effective_restore_tokens_),
       host_cache_copy_units_(other.host_cache_copy_units_),
-      last_confirmed_cached_tokens_num_(
-          other.last_confirmed_cached_tokens_num_),
       accepted_length_(other.accepted_length_),
       latest_generate_time_(other.latest_generate_time_),
       time_to_first_token_latency_seconds_(
           other.time_to_first_token_latency_seconds_),
       is_first_token_(other.is_first_token_),
+      is_engram_history_restored_(other.is_engram_history_restored_),
       is_cache_block_for_prefill_(other.is_cache_block_for_prefill_),
       sequence_params_(other.sequence_params_),
       decoder_(other.decoder_),
@@ -349,10 +348,7 @@ Sequence::Sequence(const Sequence& other, size_t index)
       token_to_count_map_(other.token_to_count_map_),
       num_prompt_tokens_(other.num_prompt_tokens_),
       block_hashes_by_stride_(other.block_hashes_by_stride_),
-      hash_block_size_(other.hash_block_size_),
       hash_type_(other.hash_type_),
-      linear_state_hashes_(other.linear_state_hashes_),
-      linear_hash_stride_(other.linear_hash_stride_),
       onerec_state_(other.onerec_state_),
       json_object_state_(other.json_object_state_),
       volatile_num_prompt_tokens_(other.volatile_num_prompt_tokens_),
@@ -509,9 +505,10 @@ void Sequence::append_token(const Token& token) {
     return;
   }
 
-  set_last_confirmed_cached_tokens_num(cur_idx);
-
   // A real token was committed (overlap-fake placeholders returned above).
+  if (counts_as_generated_event(token_id)) {
+    sequence_params_.request_timing->note_generated_token();
+  }
   ++generated_tokens_since_latency_;
   if (need_unique_tokens_) {
     token_to_count_map_[token_id]++;
@@ -561,10 +558,8 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
 
   // A real token is committed here (one per call, including the extra accepted
   // MTP token when token_offset > 0); preempted MTP steps returned above.
-  // kv_cache_tokens_num may already include later overlap placeholders, while
-  // cur_generated_token_idx_ identifies this result's confirmed cache cursor.
-  if (kv_state_.current_max_tokens_capacity() > 0) {
-    set_last_confirmed_cached_tokens_num(cur_generated_token_idx_);
+  if (counts_as_generated_event(token_id)) {
+    sequence_params_.request_timing->note_generated_token();
   }
   ++generated_tokens_since_latency_;
 
@@ -572,7 +567,6 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
   // Overlap/MTP may rewrite tokens at decode positions; drop any cached block
   // hash from this position onward so it is recomputed when next needed.
   invalidate_block_hashes_from(cur_generated_token_idx_);
-  invalidate_linear_state_hashes_from(cur_generated_token_idx_);
   if (need_unique_tokens_) {
     token_to_count_map_[token_id]++;
   }
@@ -599,7 +593,6 @@ void Sequence::update_token(size_t index, const Token& token) {
   // A rewritten token invalidates the cached hash of its block and all
   // subsequent blocks; recompute lazily on the next update_block_hashes().
   invalidate_block_hashes_from(index);
-  invalidate_linear_state_hashes_from(index);
   if (need_unique_tokens_) {
     --token_to_count_map_[origin_token_id];
     ++token_to_count_map_[token_id];
@@ -682,17 +675,13 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
     const Tokenizer& tokenizer) {
   // figure out the valid generated token
   // because there might be fake token -1 if enable_schedule_overlap
-  for (auto i = num_tokens_ - 1; i >= 0; --i) {
-    if (tokens_[i] >= 0) {
-      size = i + 1;
-      break;
-    }
-  }
+  size = num_valid_tokens();
   CHECK_LE(size, num_tokens_);
   AUTO_COUNTER(detokenization_latency_seconds_stream);
   const auto ids = Slice<int32_t>(tokens_, size);
 
   SequenceOutput output;
+  output.generated_token_count = num_committed_generated_tokens();
   if (is_onerec_model()) {
     generate_onerec_streaming_output(ids, size, output);
     return output;
@@ -793,6 +782,8 @@ void Sequence::generate_sample_outputs(std::vector<SequenceOutput>& outputs,
     }
 
     output.text = output.logprobs->front().token;
+    // Sample slots are one-shot outputs keyed by sample_id, not decode steps.
+    output.generated_token_count = 1;
     fill_ctc_output(tokenizer, output);
     outputs.push_back(std::move(output));
   }
@@ -874,13 +865,9 @@ SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
   // NOTE: enable_schedule_overlap will generate an extra '-1' token.
   // we need to ignore these '-1' tokens.
   const auto ids = tokens();
-  size_t size;
-  for (auto i = num_tokens_ - 1; i >= 0; --i) {
-    if (tokens_[i] >= 0) {
-      size = i + 1;
-      break;
-    }
-  }
+  const size_t size = num_valid_tokens();
+
+  output.generated_token_count = num_committed_generated_tokens();
 
   // 3. generate onerec output
   if (is_onerec_model()) {
@@ -964,7 +951,8 @@ void Sequence::fill_ctc_output(const Tokenizer& tokenizer,
   if (conf_it != mm_dict_.end()) {
     torch::Tensor confs;
     if (std::holds_alternative<std::vector<torch::Tensor>>(conf_it->second)) {
-      const auto& conf_vec = std::get<std::vector<torch::Tensor>>(conf_it->second);
+      const auto& conf_vec =
+          std::get<std::vector<torch::Tensor>>(conf_it->second);
       if (conf_vec.empty()) {
         return;
       }
@@ -978,11 +966,57 @@ void Sequence::fill_ctc_output(const Tokenizer& tokenizer,
   }
 }
 
+std::vector<Block> Sequence::get_inflight_blocks() const {
+  const size_t token_boundary =
+      std::min(kv_state_.kv_cache_tokens_num(), num_valid_tokens());
+  // Allow one token for overlap advancing the KV cursor past an in-flight
+  // write and one for MTP's preceding draft row; retain all future slots.
+  constexpr size_t kInflightTokenLookback = 2;
+  const size_t token_begin = token_boundary > kInflightTokenLookback
+                                 ? token_boundary - kInflightTokenLookback
+                                 : 0;
+  std::vector<Block> retained;
+  retained.reserve(kv_state_.blocks().size());
+  for (const auto& [type, blocks] : kv_state_.blocks()) {
+    size_t first_block = 0;
+    switch (type) {
+      case BlockType::KV:
+      case BlockType::SWA:
+      case BlockType::C1:
+      case BlockType::C2:
+      case BlockType::C4:
+      case BlockType::C128: {
+        const auto owned_block =
+            std::find_if(blocks.begin(), blocks.end(), [](const Block& block) {
+              return block.is_valid() && block.manager() != nullptr;
+            });
+        if (owned_block == blocks.end()) {
+          continue;
+        }
+        first_block = token_begin / owned_block->size();
+        break;
+      }
+      case BlockType::LINEAR:
+      case BlockType::EMBEDDING:
+        break;
+    }
+    for (size_t block_index = first_block; block_index < blocks.size();
+         ++block_index) {
+      const Block& block = blocks[block_index];
+      if (block.is_valid() && block.manager() != nullptr) {
+        retained.emplace_back(block.retain_for_inflight());
+      }
+    }
+  }
+  return retained;
+}
+
 size_t Sequence::num_prefix_cache_tokens() const {
-  size_t cached_tokens = std::max(kv_state_.shared_tokens_num(),
-                                  host_kv_state_.shared_tokens_num());
-  DCHECK_LE(cached_tokens, num_prompt_tokens_);
-  return cached_tokens;
+  const size_t cached_tokens = std::max(kv_state_.shared_tokens_num(),
+                                        host_kv_state_.shared_tokens_num());
+  // A restored preempted sequence also matches its generated tokens; usage
+  // only reports cached prompt tokens.
+  return std::min(cached_tokens, num_prompt_tokens_);
 }
 
 void Sequence::set_host_cache_match(size_t restore_tokens, size_t copy_units) {
@@ -1010,10 +1044,10 @@ void Sequence::clear_host_cache_match() {
 
 // release all cache blocks
 void Sequence::reset() {
+  is_engram_history_restored_ = false;
   kv_state_.reset();
   host_kv_state_.reset();
   clear_host_cache_match();
-  set_last_confirmed_cached_tokens_num(0);
   accepted_length_ = 0;
   volatile_num_prompt_tokens_ = num_tokens_;
 }
@@ -1023,8 +1057,8 @@ void Sequence::add_shared_host_blocks(BlockType type,
   host_kv_state_.add_shared_blocks(type, std::move(blocks), num_tokens_);
 }
 
-Slice<XXH3Key> Sequence::block_hashes() const {
-  const auto it = block_hashes_by_stride_.find(hash_block_size_);
+Slice<XXH3Key> Sequence::block_hashes(uint32_t block_size) const {
+  const auto it = block_hashes_by_stride_.find(block_size);
   if (it == block_hashes_by_stride_.end()) {
     return {};
   }
@@ -1032,8 +1066,7 @@ Slice<XXH3Key> Sequence::block_hashes() const {
 }
 
 Slice<int32_t> Sequence::hash_tokens(BlockHasherType hasher_type) const {
-  if (block_hash_lookahead(hasher_type) == 0 ||
-      !sequence_params_.enable_schedule_overlap) {
+  if (!sequence_params_.enable_schedule_overlap) {
     return tokens();
   }
   return tokens().slice(
@@ -1053,8 +1086,7 @@ void Sequence::update_block_hashes(uint32_t block_size,
   // (base / 4*base / 128*base). Each stride keeps its own chain in
   // `block_hashes_by_stride_`, so switching strides extends that stride's chain
   // incrementally instead of discarding and rebuilding the whole prompt chain
-  // every probe. Select this stride as the one block_hashes() returns.
-  hash_block_size_ = block_size;
+  // every probe.
   const Slice<int32_t> tokens = hash_tokens(hasher_type);
   extend_prefix_hashes(hasher_type,
                        mm_data_,
@@ -1062,6 +1094,21 @@ void Sequence::update_block_hashes(uint32_t block_size,
                        block_size,
                        num_hash_blocks(hasher_type, tokens.size(), block_size),
                        block_hashes_by_stride_[block_size]);
+}
+
+const std::optional<const XXH3Key*> Sequence::block_hash_at(
+    BlockHasherType hasher_type,
+    size_t block_index,
+    uint32_t block_size) {
+  if (block_size == 0) {
+    return std::nullopt;
+  }
+  update_block_hashes(block_size, hasher_type);
+  const auto it = block_hashes_by_stride_.find(block_size);
+  if (it == block_hashes_by_stride_.end() || block_index >= it->second.size()) {
+    return std::nullopt;
+  }
+  return &it->second[block_index];
 }
 
 void Sequence::invalidate_block_hashes_from(size_t token_index) {
@@ -1078,40 +1125,6 @@ void Sequence::invalidate_block_hashes_from(size_t token_index) {
     if (first_stale_block < hashes.size()) {
       hashes.resize(first_stale_block);
     }
-  }
-}
-
-void Sequence::update_linear_state_hashes(uint32_t chunk_stride) {
-  if (chunk_stride == 0) {
-    return;
-  }
-  linear_hash_stride_ = chunk_stride;
-  // Cover only whole chunks; the trailing partial chunk carries no checkpoint.
-  // Fold multimodal content into the chunk digest whenever this sequence
-  // carries it, so a linear-state checkpoint keyed on a chunk that spans image
-  // tokens cannot collide with a text-only chunk (or a different image) at the
-  // same token boundary. The digest is chosen from mm_data_ rather than an
-  // engine-bound type because the linear hash is only ever computed here, in
-  // the sequence's own context, where mm_data_ is in hand -- and with an empty
-  // mm_data_ the MM hasher is byte-identical to TEXT, so text-only sequences
-  // are unaffected.
-  const BlockHasherType hasher_type =
-      mm_data_.valid() ? BlockHasherType::MM : BlockHasherType::TEXT;
-  extend_prefix_hashes(hasher_type,
-                       mm_data_,
-                       this->tokens(),
-                       chunk_stride,
-                       /*boundary_blocks=*/num_tokens_ / chunk_stride,
-                       linear_state_hashes_);
-}
-
-void Sequence::invalidate_linear_state_hashes_from(size_t token_index) {
-  if (linear_state_hashes_.empty() || linear_hash_stride_ == 0) {
-    return;
-  }
-  const size_t first_stale_chunk = token_index / linear_hash_stride_;
-  if (first_stale_chunk < linear_state_hashes_.size()) {
-    linear_state_hashes_.resize(first_stale_chunk);
   }
 }
 
@@ -1207,7 +1220,8 @@ void Sequence::generate_output_tokens_logprobs(
       tokenizer,
       out_logprobs,
       sequence_params_.skip_special_tokens,
-      tokens_);
+      tokens_,
+      !sequence_params_.sampling_param->logprob_token_ids.empty());
 }
 
 Slice<int32_t> Sequence::get_generated_tokens() const {

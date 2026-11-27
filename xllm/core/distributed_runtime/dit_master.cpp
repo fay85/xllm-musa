@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "dit_master.h"
+#include "core/distributed_runtime/dit_master.h"
 
 #include <gflags/gflags.h>
 #include <glog/logging.h>
@@ -26,14 +26,14 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/call.h"
-#include "common/metrics.h"
+#include "core/common/metrics.h"
+#include "core/distributed_runtime/dit_engine.h"
+#include "core/framework/request/dit_request.h"
 #include "core/platform/device_name_utils.h"
-#include "dit_engine.h"
-#include "framework/request/dit_request.h"
+#include "core/scheduler/scheduler_factory.h"
+#include "core/util/scope_guard.h"
+#include "core/util/timer.h"
 #include "models/model_registry.h"
-#include "scheduler/scheduler_factory.h"
-#include "util/scope_guard.h"
-#include "util/timer.h"
 
 namespace xllm {
 DiTMaster::DiTMaster(const Options& options)
@@ -46,7 +46,8 @@ DiTMaster::DiTMaster(const Options& options)
 
   DiTScheduler::Options scheduler_options;
   scheduler_options.max_request_per_batch(options.max_requests_per_batch())
-      .disable_log_stats(options.disable_log_stats());
+      .disable_log_stats(options.disable_log_stats())
+      .server_idx(options.server_idx());
 
   scheduler_ = create_dit_scheduler(engine_.get(), scheduler_options);
   LOG(INFO) << "created dit scheduler in DiTMaster.";
@@ -92,17 +93,24 @@ void DiTMaster::handle_request(DiTRequestParams params,
         [this] { get_rate_limiter()->decrease_one_request(); });
 
     Timer timer;
-    // verify the prompt
-    if (!params.verify_params(callback)) {
+    Status parse_status;
+    const bool preserve_image_alpha = ModelRegistry::get_preserve_image_alpha(
+        engine_->model_args().model_type());
+    if (!params.parse_input_params(parse_status, preserve_image_alpha)) {
+      callback(DiTRequestOutput(std::move(parse_status)));
       return;
     }
-    DiTRequestState dit_state = DiTRequestState(params.input_params,
-                                                params.generation_params,
-                                                callback,
-                                                nullptr,
-                                                params.request_kind,
-                                                call);
-    rate_limit_guard.dismiss();
+    if (!params.verify_params(parse_status)) {
+      CALLBACK_WITH_ERROR(parse_status.code(), parse_status.message());
+      return;
+    }
+
+    DiTRequestState dit_state(std::move(params.input_params),
+                              std::move(params.generation_params),
+                              callback,
+                              nullptr,
+                              params.request_kind(),
+                              call);
     auto request = std::make_shared<DiTRequest>(params.request_id,
                                                 params.x_request_id,
                                                 params.x_request_time,
@@ -110,10 +118,12 @@ void DiTMaster::handle_request(DiTRequestParams params,
                                                 /*service_request_id=*/"",
                                                 /*source_xservice_addr=*/"",
                                                 get_rate_limiter());
+    rate_limit_guard.dismiss();
 
     if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request");
+      callback(Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "No available resources to schedule request",
+                      FailureReason::TEMPORARY_OVERLOAD));
     }
   });
 }
@@ -125,7 +135,6 @@ void DiTMaster::handle_batch_request(std::vector<DiTRequestParams> params_vec,
     handle_request(std::move(params_vec[i]),
                    std::nullopt,
                    [i, callback](const DiTRequestOutput& output) {
-                     output.log_request_status();
                      return callback(i, output);
                    });
   }

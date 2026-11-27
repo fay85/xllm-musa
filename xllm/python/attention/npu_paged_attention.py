@@ -15,7 +15,8 @@
 """NPU attention backend using Fused-Infer-Attention (FIA).
 
 Registers as the PrivateUse1 (NPU) backend for the Python model executor.
-Prefill uses FIA TND with causal mask; decode uses FIA TND with block_table.
+Prefill uses FIA TND; Jev full-attention can use a bidirectional prefix.
+Decode uses FIA TND with block_table.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from xllm.python.attention.backend import (
     LayerCache,
     MlaIndexContext,
     MlaPreprocessContext,
+    MlaUnabsorbedPrefill,
     build_speculative_ssm_state_indices,
     linear_state_checkpoint_stride,
     resolve_linear_state_io_indices,
@@ -60,6 +62,53 @@ if TYPE_CHECKING:
 from xllm.python.attention.kda_linear_attention import (
     KdaLinearAttentionMixin,
 )
+
+_DENSE_MLA_512_HEAD_COUNTS = (1, 2, 4, 8, 16, 32, 64, 128)
+
+
+def _pad_dense_mla_queries(
+    q_latent: torch.Tensor,
+    q_pe: torch.Tensor,
+    *,
+    layer_id: int = -1,
+    eager_buffers: dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor]] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad unsupported dense-512 head counts into reusable zero-tail buffers.
+
+    Captured inputs belong to their graph entry and layer: task-update closures
+    retain these tensors, so a backend-global scratch buffer cannot be shared
+    across captured layers or graph shapes. Eager calls reuse one shape bucket
+    on the execution stream; replacing it bounds retention for variable prefill.
+    """
+    heads = q_latent.shape[1]
+    if q_latent.shape[-1] != 512 or heads in _DENSE_MLA_512_HEAD_COUNTS:
+        return q_latent, q_pe
+    padded_heads = next((count for count in _DENSE_MLA_512_HEAD_COUNTS if count > heads), None)
+    if padded_heads is None:
+        raise ValueError(f"Dense MLA FIA does not support {heads} query heads")
+    shapes = ((q_latent.shape[0], padded_heads, q_latent.shape[2]), (q_pe.shape[0], padded_heads, q_pe.shape[2]))
+    key = (tuple(q_latent.shape), tuple(q_pe.shape), q_latent.dtype, q_pe.dtype, q_latent.device, q_pe.device)
+    context = get_forward_context_or_none()
+    if context is not None and context.execution_state is not None:
+        padded = tuple(
+            get_execution_buffer(
+                ("MLA_DENSE_QUERY_PADDING", layer_id, part, *key),
+                lambda source=source, shape=shape: source.new_zeros(shape),
+            )
+            for part, (source, shape) in enumerate(zip((q_latent, q_pe), shapes))
+        )
+    else:
+        padded = eager_buffers.get(key) if eager_buffers is not None else None
+        if padded is None:
+            padded = (q_latent.new_zeros(shapes[0]), q_pe.new_zeros(shapes[1]))
+            if eager_buffers is not None:
+                eager_buffers.clear()
+                eager_buffers[key] = padded
+    # FIA only reads the queries. Padding is zeroed once on allocation; copy
+    # just the real heads on each forward, leaving the tail initialized.
+    padded[0][:, :heads].copy_(q_latent)
+    padded[1][:, :heads].copy_(q_pe)
+    return padded
 
 
 def _is_dflash_proposal(metadata: object) -> bool:
@@ -233,6 +282,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self.dtype = dtype
         self.device = device
         self._use_xfia_decode = use_xfia_decode
+        self._device_only_decode_inputs = False
         self._xfia_query_width = xfia_query_width
         self._xfia_query_ends: torch.Tensor | None = None
         self._xfia_kv_lengths: torch.Tensor | None = None
@@ -251,6 +301,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._num_kv_blocks: int | None = None
         self._page_size: int | None = None
         self._metadata: AttentionMetadata | None = None
+        self._prefix_bidir_enabled = False
         self._graph_workspace: torch.Tensor | None = None
         self._graph_outputs: dict[int, torch.Tensor] = {}
         self._graph_lses: dict[int, torch.Tensor] = {}
@@ -276,7 +327,13 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._mla_graph_workspaces: dict[tuple[int, ...], torch.Tensor] = {}
         self._mla_graph_outputs: dict[tuple[int, ...], torch.Tensor] = {}
         self._mla_graph_lses: dict[tuple[int, ...], torch.Tensor] = {}
+        self._mla_eager_query_buffers: dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor]] = {}
         self._mla_quant_indexer_metadata: dict[tuple[int, int, int, int], torch.Tensor] = {}
+        # CP-partitioned sibling: the per-segment lengths (not just the padded
+        # width) shape this metadata, so the key carries the geometry, the two
+        # maxima and the live segment tensors' identity -- see
+        # _get_cp_quant_indexer_metadata.
+        self._mla_cp_quant_indexer_metadata: dict[tuple[object, ...], torch.Tensor] = {}
         self._mla_max_seqlen_q = 0
         self._mla_max_seqlen_k = 0
         self._kv_owner_representatives: torch.Tensor | None = None
@@ -290,6 +347,37 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._causal_mask = (
             torch.triu(torch.ones(2048, 2048, dtype=torch.float32), 1).to(torch.int8).contiguous().to(device)
         )
+
+    def enable_prefix_bidir(self) -> None:
+        if self._is_mla or self._use_xfia_decode:
+            raise NotImplementedError("bidirectional prompt attention requires the dense NPU text backend")
+        self._prefix_bidir_enabled = True
+
+    @staticmethod
+    def _validate_prefix_bidir(metadata: AttentionMetadata) -> None:
+        if not metadata.is_prefill or metadata.is_chunked_prefill or metadata.is_mixed or metadata.is_spec_verify:
+            raise ValueError("bidirectional prompt attention requires a pure, non-speculative full prefill")
+        q_cu_lens = metadata.q_cu_seq_lens_host_values
+        if q_cu_lens is None or len(q_cu_lens) == 0:
+            raise ValueError("bidirectional prompt attention requires non-empty host cumulative query lengths")
+        if q_cu_lens[0] != 0:
+            q_cu_lens = [0, *q_cu_lens]
+        kv_lens = metadata.kv_seq_lens_host_values
+        if (
+            not q_cu_lens
+            or q_cu_lens[0] != 0
+            or kv_lens is None
+            or len(q_cu_lens) != len(kv_lens) + 1
+            or any(q_cu_lens[i + 1] - q_cu_lens[i] != length or length <= 0 for i, length in enumerate(kv_lens))
+        ):
+            raise ValueError("bidirectional prompt attention requires every request to start at zero with q_len == kv_len")
+
+    def set_device_only_decode_inputs(self, enabled: bool, query_width: int) -> None:
+        if self._kv_caches or self._metadata is not None:
+            raise RuntimeError("Decode input mode must be selected before binding caches or preparing a forward")
+        self._use_xfia_decode = enabled
+        self._device_only_decode_inputs = enabled
+        self._xfia_query_width = query_width
 
     @property
     def num_kv_blocks(self) -> int:
@@ -445,7 +533,14 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         *,
         graph_mode: bool = False,
     ) -> None:
+        if self._prefix_bidir_enabled and (metadata.is_prefill or metadata.is_chunked_prefill or metadata.is_mixed):
+            self._validate_prefix_bidir(metadata)
         self._metadata = metadata
+        if self._device_only_decode_inputs and _is_dflash_proposal(metadata):
+            if metadata.is_prefill:
+                raise ValueError("Device-only draft proposals cannot use prefill metadata")
+            self._prepare_xfia_decode(metadata, graph_mode=graph_mode)
+            return
         if self._use_xfia_decode and (
             not (metadata.is_prefill or metadata.is_chunked_prefill)
             or (
@@ -596,6 +691,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         # for every model; the graph_mode sub-branches only swap the tensors
         # into static execution buffers and derive replay-stable bounds.
         self._mla_quant_indexer_metadata.clear()
+        self._mla_cp_quant_indexer_metadata.clear()
         if metadata.kv_seq_lens is not None:
             kv_seq_lens = metadata.kv_seq_lens
             mla_device = kv_seq_lens.device
@@ -763,6 +859,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
     ) -> torch.Tensor:
         metadata = self._metadata
         assert metadata is not None
+        if not layer.causal and self._prefix_bidir_enabled and (
+            metadata.is_chunked_prefill or metadata.is_mixed or metadata.is_spec_verify
+        ):
+            raise ValueError("bidirectional prompt attention does not support chunked, mixed or speculative prefill")
 
         layer_id = layer.layer_id
         layer_cache = self._kv_caches[layer_id]
@@ -791,6 +891,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             return self._prefill_cp(q_3d, k_3d, v_3d, metadata, cp_context, k_cache, v_cache)
 
         kernels.reshape_paged_cache(metadata.slot_mapping, k_3d, v_3d, k_cache, v_cache)
+
+        if self._device_only_decode_inputs and _is_dflash_proposal(metadata):
+            return self._xfia_decode(q_3d, k_cache, v_cache, layer_id)
 
         if metadata.is_prefill or metadata.is_chunked_prefill:
             if (
@@ -825,6 +928,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         layer: Attention,
         topk: torch.Tensor | None = None,
         cache_is_preprocessed: bool = False,
+        unabsorbed_prefill: MlaUnabsorbedPrefill | None = None,
     ) -> torch.Tensor:
         """Absorbed-MLA attention. Returns [T, H, kv_lora]; caller bmm's W_UV."""
         metadata = self._metadata
@@ -949,6 +1053,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 # alongside the sparse/KDA path so the non-sparse MLA config still
                 # works. Only models with rope (qk_rope_head_dim > 0) reach here.
                 if topk is None:
+                    if unabsorbed_prefill is not None:
+                        if not metadata.is_prefill or metadata.is_chunked_prefill:
+                            raise ValueError("Unabsorbed MLA requires full prefill without a cached prefix")
+                        return self._mla_unabsorbed_prefill(unabsorbed_prefill, q_pe, k_pe_3d, layer)
                     return self._mla_dense_fia_v2(
                         q_latent,
                         q_pe,
@@ -956,6 +1064,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                         rope_cache,
                         self._block_table_i32,
                         layer_id,
+                        pad_query_heads=bool(getattr(layer, "requires_dense_mla_head_padding", False)),
                     )
                 if c8_enabled:
                     return self._mla_sparse_c8(
@@ -1345,6 +1454,34 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 if index_write_replicated
                 else getattr(self, "_materialized_block_table", None)
             )
+        # The CP plan for this forward. The partitioned quant tiling metadata
+        # is keyed off its per-segment tensors, so the getter only exists when
+        # a plan does (the partition gate already requires a real CpContext;
+        # without one the model stays on the full-stream route).
+        cp_plan = get_forward_context().cp_context
+
+        def cp_quant_indexer_metadata(
+            num_heads_q: int,
+            num_heads_k: int,
+            head_dim: int,
+            max_seqlen_q: int,
+            max_seqlen_kv: int,
+            sparse_count: int,
+            cmp_ratio: int,
+        ) -> torch.Tensor:
+            assert cp_plan is not None
+            return self._get_cp_quant_indexer_metadata(
+                num_heads_q,
+                num_heads_k,
+                head_dim,
+                cp_plan.q_cu_seqlens_tensor,
+                cp_plan.segment_kv_seq_lens_tensor,
+                max_seqlen_q,
+                max_seqlen_kv,
+                sparse_count,
+                cmp_ratio,
+            )
+
         return MlaIndexContext(
             index_cache=index_cache,
             slot_mapping=slot_mapping,
@@ -1362,6 +1499,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     cmp_ratio,
                 )
             ),
+            # CP-partitioned sibling: same per-step cache, but built from THIS
+            # forward's per-segment lengths (the partition scores per-segment
+            # rows, so the full-stream metadata above would be wrong for it).
+            get_cp_quant_indexer_metadata=cp_quant_indexer_metadata,
             update_index_cache=lambda values, scales: self._update_mla_index_cache(
                 index_cache,
                 index_cache_scale,
@@ -1375,7 +1516,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 metadata,
                 get_forward_context().cp_context,
             ),
-            cp_context=get_forward_context().cp_context,
+            cp_context=cp_plan,
             kpool_tail=layer_cache.kpool_tail,
             kpool_tail_read_indices=kpool_tail_read_indices,
             kpool_tail_write_indices=kpool_tail_write_indices,
@@ -1431,6 +1572,67 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 cmp_ratio,
             )
             self._mla_quant_indexer_metadata[cache_key] = metadata
+        return metadata
+
+    def _get_cp_quant_indexer_metadata(
+        self,
+        num_heads_q: int,
+        num_heads_k: int,
+        head_dim: int,
+        q_cu_seqlens: torch.Tensor,
+        segment_kv_seq_lens: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_kv: int,
+        sparse_count: int,
+        cmp_ratio: int,
+    ) -> torch.Tensor:
+        """Per-step cache for the CP per-segment quant tiling metadata.
+
+        The CP query-row partition feeds ``quant_lightning_indexer`` per-segment
+        seq tensors instead of the backend's full-stream ones, so the metadata
+        cannot come from :meth:`_get_quant_indexer_metadata` (which is closed
+        over ``_mla_actual_seq_q``/``_mla_actual_seq_kv``). But within one step
+        every indexer layer sees the same ``CpContext`` -- the per-segment
+        lengths, their maxima and the fixed (heads, head_dim, sparse_count,
+        cmp_ratio) geometry are layer-independent -- while ``MlaIndexContext`` is
+        rebuilt per layer. Without this cache the default-on partition path would
+        pay the host-side tiling and its 1024-int32 allocation once per layer per
+        step, cancelling part of the query-partition win.
+
+        ``_mla_cp_quant_indexer_metadata`` is cleared in ``prepare()`` next to the
+        full-stream cache, so no entry can leak across steps.
+        """
+        # The segment tensors themselves are not hashable, but their shape,
+        # data pointers and maxima identify the live layout: the CpContext is
+        # rebuilt per forward and this cache is cleared per step, so an entry
+        # can only be reused by another layer of the SAME forward.
+        cache_key = (
+            num_heads_q,
+            num_heads_k,
+            head_dim,
+            sparse_count,
+            cmp_ratio,
+            max_seqlen_q,
+            max_seqlen_kv,
+            int(q_cu_seqlens.numel()),
+            int(segment_kv_seq_lens.numel()),
+            q_cu_seqlens.data_ptr(),
+            segment_kv_seq_lens.data_ptr(),
+        )
+        metadata = self._mla_cp_quant_indexer_metadata.get(cache_key)
+        if metadata is None:
+            metadata = kernels.quant_lightning_indexer_metadata(
+                num_heads_q,
+                num_heads_k,
+                head_dim,
+                q_cu_seqlens,
+                segment_kv_seq_lens,
+                max_seqlen_q,
+                max_seqlen_kv,
+                sparse_count,
+                cmp_ratio,
+            )
+            self._mla_cp_quant_indexer_metadata[cache_key] = metadata
         return metadata
 
     @staticmethod
@@ -1884,6 +2086,34 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             rope_head_dim=q_pe.shape[-1],
         )  # [T, H, kv_lora]
 
+    def _mla_unabsorbed_prefill(
+        self,
+        inputs: MlaUnabsorbedPrefill,
+        query_position: torch.Tensor,
+        key_position: torch.Tensor,
+        layer: Attention,
+    ) -> torch.Tensor:
+        """Keep expanded K/V rounding before attention for full MLA prefill."""
+        query = torch.cat((inputs.query_nope, query_position), dim=-1)
+        key = torch.cat((inputs.key_nope, key_position.expand(-1, layer.num_heads, -1)), dim=-1)
+        output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+            query.contiguous(),
+            key.contiguous(),
+            inputs.value.contiguous(),
+            num_heads=layer.num_heads,
+            num_key_value_heads=layer.num_heads,
+            input_layout="TND",
+            atten_mask=self._causal_mask,
+            sparse_mode=_SPARSE_MODE_RIGHT_DOWN_CAUSAL,
+            scale=layer.scale,
+            block_table=None,
+            block_size=0,
+            softmax_lse_flag=True,
+            actual_seq_lengths=self._mla_actual_seq_q_host,
+            actual_seq_lengths_kv=self._mla_actual_seq_q_host,
+        )
+        return output.reshape(query.shape[0], layer.num_heads, -1)
+
     def _mla_dense_fia_v2_out(
         self,
         q_latent: torch.Tensor,
@@ -1916,7 +2146,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             actual_seq_qlen=self._mla_actual_seq_q_host,
             actual_seq_kvlen=self._mla_actual_seq_kv_host,
             block_table=block_table,
-            num_query_heads=self.num_heads,
+            num_query_heads=q_latent.shape[1],
             num_key_value_heads=1,
             softmax_scale=self.scale,
             input_layout="TND",
@@ -1935,6 +2165,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         rope_cache: torch.Tensor,
         block_table: torch.Tensor,
         layer_id: int,
+        *,
+        pad_query_heads: bool = False,
     ) -> torch.Tensor:
         """Run dense absorbed MLA with FIA v2 and separate RoPE caches."""
         if not self._use_fia_v2:
@@ -1944,6 +2176,13 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         if self._mla_actual_seq_kv_host is None:
             raise RuntimeError("dense MLA requires KV sequence lengths")
 
+        original_heads = q_latent.shape[1]
+        # Preserve the mainline query layout unless the layer explicitly opts
+        # into head padding. Kimi's 96 heads need this for dense-512 FIA.
+        if pad_query_heads:
+            q_latent, q_pe = _pad_dense_mla_queries(
+                q_latent, q_pe, layer_id=layer_id, eager_buffers=self._mla_eager_query_buffers
+            )
         block_size = nope_cache.size(1)
         nope_flat = nope_cache.view(nope_cache.size(0), block_size, -1)
         rope_flat = rope_cache.view(rope_cache.size(0), block_size, -1)
@@ -1958,7 +2197,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "actual_seq_qlen": self._mla_actual_seq_q_host,
             "actual_seq_kvlen": self._mla_actual_seq_kv_host,
             "block_table": block_table,
-            "num_query_heads": self.num_heads,
+            "num_query_heads": q_latent.shape[1],
             "num_key_value_heads": 1,
             "softmax_scale": self.scale,
             "input_layout": "TND",
@@ -1975,7 +2214,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 nope_flat,
                 **common_kwargs,
             )
-            return output
+            return output[:, :original_heads] if pad_query_heads else output
 
         output_key = ("MLA_DENSE_OUTPUT", layer_id) + tuple(q_latent.shape)
         output = self._mla_graph_outputs.get(output_key)
@@ -2028,7 +2267,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             )
 
         graph_context.tasks.append(AclGraphTask(event, handle, _update_mla_fia_v2_args))
-        return output
+        return output[:, :original_heads] if pad_query_heads else output
 
     # ------------------------------------------------------------------
     # Prefill: packed TND with causal mask
@@ -2050,18 +2289,22 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         atten_mask = self._causal_mask if causal else None
         sparse_mode = _SPARSE_MODE_RIGHT_DOWN_CAUSAL if causal else _SPARSE_MODE_NONE
         window_args: dict[str, int] = {}
-        if attention_window is not None:
+        prefix_bidir = self._prefix_bidir_enabled and not causal
+        if prefix_bidir:
+            window_args = {"pre_tokens": 2147483647, "next_tokens": 2147483647}
+        elif attention_window is not None:
             atten_mask = self._causal_mask
             sparse_mode = _SPARSE_MODE_BAND
             window_args["pre_tokens"], window_args["next_tokens"] = attention_window
 
+        # Full bidirectional prefill uses current Q/K/V and still writes the paged cache for decode.
         # Prefix-cache hit (or chunked prefill with prior context): part of the
         # KV already lives in the paged cache, so this forward only carries the
         # new tokens (q_len < kv_len). Attend over the full paged KV via
         # block_table, mirroring _decode. Without this, the new query tokens
         # would only see their own KV (actual_seq_lengths_kv == q_len) and never
         # the cached prefix, diverging from a full recompute.
-        if metadata.block_table is not None:
+        if metadata.block_table is not None and not prefix_bidir:
             block_size = k_cache.size(1)
             k_flat = k_cache.view(k_cache.size(0), block_size, -1)
             v_flat = v_cache.view(v_cache.size(0), block_size, -1)

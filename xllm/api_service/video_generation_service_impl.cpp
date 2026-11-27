@@ -13,15 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "video_generation_service_impl.h"
+#include "api_service/video_generation_service_impl.h"
 
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "api_service/mm_service_utils.h"
+#include "api_service/request_admission.h"
 #include "api_service/utils.h"
+#include "core/distributed_runtime/dit_master.h"
 #include "core/framework/request/dit_request_params.h"
 #include "core/util/binary_payload.h"
-#include "distributed_runtime/dit_master.h"
 
 namespace xllm {
 
@@ -82,9 +83,11 @@ VideoGenerationServiceImpl::VideoGenerationServiceImpl(
 void VideoGenerationServiceImpl::process_async_impl(
     std::shared_ptr<VideoGenerationCall> call) {
   const auto& rpc_request = call->request();
-  const auto& model = rpc_request.model();
-  if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+  const std::string& model = rpc_request.model();
+  const Status admission_status = api_service_internal::admit_rpc_request(
+      model, models_, master_->get_rate_limiter());
+  if (!admission_status.ok()) {
+    call->finish_with_error(admission_status);
     return;
   }
 
@@ -94,7 +97,7 @@ void VideoGenerationServiceImpl::process_async_impl(
                                   BinaryPayload(call->take_request_iobuf()));
 
   std::string saved_request_id = request_params.request_id;
-  std::string output_type = request_params.output_type;
+  std::string output_type = request_params.generation_params.output_type;
   master_->handle_request(
       std::move(request_params),
       call.get(),
@@ -107,7 +110,7 @@ void VideoGenerationServiceImpl::process_async_impl(
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 

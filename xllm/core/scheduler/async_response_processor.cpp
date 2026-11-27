@@ -13,12 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "async_response_processor.h"
+#include "core/scheduler/async_response_processor.h"
 
 #include <absl/synchronization/notification.h>
 #include <absl/time/clock.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <memory>
 
 #include "common/global_flags.h"
@@ -31,6 +32,30 @@ limitations under the License.
 #include "util/env_var.h"
 
 namespace xllm {
+
+void assign_v2_output_identity(InstanceRole role,
+                               Request* request,
+                               RequestOutput* output,
+                               bool first_generated_token) {
+  if (output == nullptr || request == nullptr) {
+    return;
+  }
+  output->decode_admission = request->state().decode_admission;
+  if (request->service_request_id().empty() ||
+      !request->v2_attempt_seq().has_value()) {
+    if (first_generated_token) {
+      output->finished_on_prefill_instance = true;
+    }
+    return;
+  }
+  const bool prefill_event =
+      role == InstanceRole::PREFILL && first_generated_token;
+  if (prefill_event) {
+    output->finished_on_prefill_instance = true;
+  }
+  output->attempt_seq = request->v2_attempt_seq();
+  output->output_event_seq = request->allocate_output_event_seq(prefill_event);
+}
 
 AsyncResponseProcessor::AsyncResponseProcessor(
     const Tokenizer* tokenizer,
@@ -61,33 +86,88 @@ AsyncResponseProcessor::AsyncResponseProcessor(
 
 AsyncResponseProcessor::~AsyncResponseProcessor() { wait_completion(); }
 
+void AsyncResponseProcessor::schedule_on_response_thread(
+    Request& request,
+    ThreadPool::Runnable runnable) {
+  if (request.state().response_thread_id < 0) {
+    request.state().response_thread_id =
+        response_threadpool_.schedule(std::move(runnable));
+  } else {
+    response_threadpool_.schedule_with_tid(std::move(runnable),
+                                           request.state().response_thread_id);
+  }
+}
+
+bool AsyncResponseProcessor::claim_and_log_terminal(
+    Request& request,
+    const std::optional<Status>& status,
+    double total_latency) {
+  const RequestTerminalOutcome outcome = request.claim_terminal_outcome(status);
+  if (outcome == RequestTerminalOutcome::NONE) {
+    return false;
+  }
+  if (!disable_log_stats_) {
+    request.log_terminal_statistic(outcome, status.value(), total_latency);
+  }
+  return true;
+}
+
+bool AsyncResponseProcessor::prepare_completed_output(
+    Request& request,
+    bool terminal,
+    ThreadPool* generation_threadpool,
+    RequestOutput* output) {
+  if (terminal && request.has_terminal_outcome()) {
+    return false;
+  }
+  const double end_2_end_latency_seconds = request.end_to_end_latency_seconds();
+  *output = request.generate_output(*tokenizer_, generation_threadpool);
+  if (terminal && !claim_and_log_terminal(
+                      request, output->status, end_2_end_latency_seconds)) {
+    return false;
+  }
+  if (!terminal && output->status.has_value() && output->status->ok()) {
+    output->finished_on_prefill_instance = true;
+  }
+  HISTOGRAM_OBSERVE(end_2_end_latency_milliseconds,
+                    static_cast<int64_t>(end_2_end_latency_seconds * 1000.0));
+  return true;
+}
+
 void AsyncResponseProcessor::process_failed_request(
     std::shared_ptr<Request> request,
-    Status status) {
+    Status status,
+    bool send_response) {
+  request->record_timing_failure(status);
   // schedule the response handling
-  const bool disable_log_stats = disable_log_stats_;
-  auto runnable = [disable_log_stats, request = request, status = status]() {
-    if (!disable_log_stats) {
-      request->log_error_statistic(status);
+  auto runnable = [this, request, status = std::move(status), send_response]() {
+    if (!claim_and_log_terminal(
+            *request, status, request->end_to_end_latency_seconds())) {
+      return;
+    }
+    if (!send_response) {
+      return;
     }
     RequestOutput output;
     output.request_id = request->request_id();
     output.service_request_id = request->service_request_id();
     output.target_xservice_addr = request->source_xservice_addr();
     output.status = status;
+    assign_v2_output_identity(
+        role_, request.get(), &output, /*first_generated_token=*/false);
     request->state().output_func(output);
   };
-  if (request->state().response_thread_id < 0) {
-    request->state().response_thread_id =
-        response_threadpool_.schedule(runnable);
-  } else {
-    response_threadpool_.schedule_with_tid(runnable,
-                                           request->state().response_thread_id);
-  }
+  schedule_on_response_thread(*request, std::move(runnable));
 }
 
 void AsyncResponseProcessor::process_completed_request(
-    std::shared_ptr<Request> request) {
+    std::shared_ptr<Request> request,
+    bool terminal) {
+  if (terminal) {
+    // PD admission marks timing pd_local, so snapshot keeps Decode partial
+    // even if a handed-off PREFILL request reaches this completion path.
+    request->update_timing_after_execution(/*generation_terminal=*/true);
+  }
   // schedule the response handling
 
   // NOTE: Maybe refactor later.
@@ -105,95 +185,113 @@ void AsyncResponseProcessor::process_completed_request(
   // to be destructed. To prevent the scenario where the request is recycled
   // before the response is fully returned to the xLLM service, the Output
   // object must be detached to avoid premature destruction.
-  auto runnable = [this, request = request]() mutable {
+  auto runnable = [this, request, terminal]() mutable {
     AUTO_COUNTER(responsing_latency_seconds_non_stream);
 
-    double end_2_end_latency_seconds = request->end_to_end_latency_seconds();
-    // update the metrics for the request
-    HISTOGRAM_OBSERVE(end_2_end_latency_milliseconds,
-                      static_cast<int64_t>(end_2_end_latency_seconds * 1000.0));
-    RequestOutput req_output =
-        request->generate_output(*tokenizer_, &generate_output_threadpool_);
-    if (!disable_log_stats_) {
-      if (req_output.status.has_value() && !req_output.status->ok()) {
-        request->log_error_statistic(req_output.status.value());
-      } else {
-        request->log_statistic(end_2_end_latency_seconds);
-      }
+    RequestOutput req_output;
+    if (!prepare_completed_output(
+            *request, terminal, &generate_output_threadpool_, &req_output)) {
+      return;
     }
-    request->state().output_func(req_output);
+    const bool submitted = request->state().output_func(req_output);
+    request->record_token_output(req_output, submitted);
   };
-  if (request->state().response_thread_id < 0) {
-    request->state().response_thread_id =
-        response_threadpool_.schedule(runnable);
-  } else {
-    response_threadpool_.schedule_with_tid(runnable,
-                                           request->state().response_thread_id);
-  }
+  schedule_on_response_thread(*request, std::move(runnable));
 }
 
 void AsyncResponseProcessor::batch_process_completed_requests(
-    std::vector<std::shared_ptr<Request>>& requests) {
+    std::vector<std::shared_ptr<Request>>& requests,
+    bool terminal) {
   size_t requests_size = requests.size();
   auto counter = new BlockingCounter(requests_size);
   std::vector<RequestOutput> request_outputs;
   request_outputs.resize(requests_size);
-  for (int i = 0; i < requests_size; ++i) {
+  std::vector<uint8_t> valid_outputs(requests_size, 0);
+  for (size_t i = 0; i < requests_size; ++i) {
     auto& request = requests[i];
+    if (terminal) {
+      // As above, PD admission's pd_local marker prevents a complete Decode.
+      request->update_timing_after_execution(/*generation_terminal=*/true);
+    }
     auto runnable = [counter,
                      this,
                      request = request,
+                     terminal,
+                     valid_output = &valid_outputs[i],
                      request_output = &request_outputs[i]]() mutable {
       AUTO_COUNTER(responsing_latency_seconds_non_stream);
-      double end_2_end_latency_seconds = request->end_to_end_latency_seconds();
-      // update the metrics for the request
-      HISTOGRAM_OBSERVE(
-          end_2_end_latency_milliseconds,
-          static_cast<int64_t>(end_2_end_latency_seconds * 1000.0));
-      *request_output = std::move(request->generate_output(*tokenizer_));
-      if (!disable_log_stats_) {
-        if (request_output->status.has_value() &&
-            !request_output->status->ok()) {
-          request->log_error_statistic(request_output->status.value());
-        } else if (request->finished() || request->cancelled()) {
-          request->log_statistic(end_2_end_latency_seconds);
-        }
-      }
-      if (request->sequences()[0]->num_generated_tokens() == 1) {
-        // currently only support one sequence when enable_service_routing
-        request_output->finished_on_prefill_instance = true;
+      if (prepare_completed_output(*request,
+                                   terminal,
+                                   /*generation_threadpool=*/nullptr,
+                                   request_output)) {
+        assign_v2_output_identity(
+            role_,
+            request.get(),
+            request_output,
+            request->sequences()[0]->num_generated_tokens() == 1);
+        *valid_output = 1;
       }
       counter->decrement_count();
     };
-    if (request->state().response_thread_id < 0) {
-      request->state().response_thread_id =
-          response_threadpool_.schedule(runnable);
-    } else {
-      response_threadpool_.schedule_with_tid(
-          runnable, request->state().response_thread_id);
-    }
+    schedule_on_response_thread(*request, std::move(runnable));
   }
 
   rpc_threadpool_.schedule(
       [counter = std::unique_ptr<BlockingCounter>(counter),
        requests = std::move(requests),
-       request_outputs = std::move(request_outputs)]() mutable {
+       request_outputs = std::move(request_outputs),
+       valid_outputs = std::move(valid_outputs)]() mutable {
         counter->wait();
         auto& resp_callback = requests[0]->state().outputs_func;
-        resp_callback(request_outputs);
+        // Common case: no request was skipped, so forward in place and avoid
+        // re-moving every RequestOutput into a filtered vector.
+        if (std::all_of(valid_outputs.begin(),
+                        valid_outputs.end(),
+                        [](uint8_t valid) { return valid != 0; })) {
+          const std::vector<bool> submitted = resp_callback(request_outputs);
+          CHECK_EQ(submitted.size(), request_outputs.size());
+          for (size_t i = 0; i < requests.size(); ++i) {
+            requests[i]->record_token_output(request_outputs[i], submitted[i]);
+          }
+          return;
+        }
+        std::vector<RequestOutput> outputs;
+        outputs.reserve(request_outputs.size());
+        std::vector<size_t> request_indexes;
+        request_indexes.reserve(request_outputs.size());
+        for (size_t i = 0; i < request_outputs.size(); ++i) {
+          if (valid_outputs[i] != 0) {
+            outputs.emplace_back(std::move(request_outputs[i]));
+            request_indexes.emplace_back(i);
+          }
+        }
+        if (outputs.empty()) {
+          return;
+        }
+        const std::vector<bool> submitted = resp_callback(outputs);
+        CHECK_EQ(submitted.size(), outputs.size());
+        for (size_t i = 0; i < outputs.size(); ++i) {
+          requests[request_indexes[i]]->record_token_output(outputs[i],
+                                                            submitted[i]);
+        }
       });
 }
 
 // process non-stream requests
 void AsyncResponseProcessor::process_completed_requests(
-    std::vector<std::shared_ptr<Request>>& requests) {
-  if (!enable_batch_response_) {
-    for (size_t i = 0; i < requests.size(); ++i) {
-      process_completed_request(std::move(requests[i]));
+    std::vector<std::shared_ptr<Request>>& requests,
+    bool terminal) {
+  std::vector<std::shared_ptr<Request>> service_requests;
+  service_requests.reserve(enable_batch_response_ ? requests.size() : 0);
+  for (std::shared_ptr<Request>& request : requests) {
+    if (!enable_batch_response_ || request->service_request_id().empty()) {
+      process_completed_request(std::move(request), terminal);
+    } else {
+      service_requests.emplace_back(std::move(request));
     }
-  } else {
-    // send request response to xllm service in batch through rpc
-    batch_process_completed_requests(requests);
+  }
+  if (!service_requests.empty()) {
+    batch_process_completed_requests(service_requests, terminal);
   }
 }
 
@@ -245,17 +343,13 @@ void AsyncResponseProcessor::process_stream_request(
           req_output.outputs.push_back(std::move(seq_output.value()));
         }
       }
-      if (!request->state().output_func(req_output)) {
+      const bool submitted = request->state().output_func(req_output);
+      request->record_token_output(req_output, submitted);
+      if (!submitted) {
         cancel_request(request);
       }
     };
-    if (request->state().response_thread_id < 0) {
-      request->state().response_thread_id =
-          response_threadpool_.schedule(runnable);
-    } else {
-      response_threadpool_.schedule_with_tid(
-          runnable, request->state().response_thread_id);
-    }
+    schedule_on_response_thread(*request, std::move(runnable));
   }
 }
 
@@ -312,12 +406,10 @@ void AsyncResponseProcessor::batch_process_stream_requests(
         auto seq_output = seq->generate_streaming_output(size, *tokenizer_);
         if (seq_output.has_value()) {
           req_output->outputs.push_back(std::move(seq_output.value()));
-        }
-        if (seq->num_generated_tokens() == 1) {
-          // currently only support one sequence when enable_service_routing
-          // IMPROVE LATER: support enable_schedule_overlap in Default mode
-          // for stream request
-          req_output->finished_on_prefill_instance = true;
+          assign_v2_output_identity(role_,
+                                    request.get(),
+                                    req_output,
+                                    seq->num_generated_tokens() == 1);
         }
       }
       if (req_output->finished_on_prefill_instance) {
@@ -329,13 +421,7 @@ void AsyncResponseProcessor::batch_process_stream_requests(
       }
       counter->decrement_count();
     };
-    if (request->state().response_thread_id < 0) {
-      request->state().response_thread_id =
-          response_threadpool_.schedule(runnable);
-    } else {
-      response_threadpool_.schedule_with_tid(
-          runnable, request->state().response_thread_id);
-    }
+    schedule_on_response_thread(*request, std::move(runnable));
   }
 
   rpc_threadpool_.schedule([cancel_request = cancel_request_,
@@ -350,6 +436,7 @@ void AsyncResponseProcessor::batch_process_stream_requests(
         absl::ToDoubleMilliseconds(absl::Now() - wait_start_time);
     const absl::Time rpc_start_time = absl::Now();
     std::vector<bool> status_set = resp_callback(request_outputs);
+    CHECK_EQ(status_set.size(), request_outputs.size());
     if (!request_outputs.empty() &&
         request_outputs[0].finished_on_prefill_instance) {
       VLOG(1) << "Prefill response RPC request_id=" << requests[0]->request_id()
@@ -357,6 +444,7 @@ void AsyncResponseProcessor::batch_process_stream_requests(
               << absl::ToDoubleMilliseconds(absl::Now() - rpc_start_time);
     }
     for (size_t i = 0; i < requests.size(); ++i) {
+      requests[i]->record_token_output(request_outputs[i], status_set[i]);
       if (!status_set[i]) {
         cancel_request(requests[i]);
       }
@@ -367,14 +455,37 @@ void AsyncResponseProcessor::batch_process_stream_requests(
 // process stream requests
 void AsyncResponseProcessor::process_stream_requests(
     std::vector<std::shared_ptr<Request>>& requests) {
-  if (!enable_batch_response_) {
-    for (auto& req : requests) {
-      process_stream_request(req);
+  std::vector<std::shared_ptr<Request>> service_requests;
+  service_requests.reserve(enable_batch_response_ ? requests.size() : 0);
+  for (std::shared_ptr<Request>& request : requests) {
+    if (!enable_batch_response_ || request->service_request_id().empty()) {
+      process_stream_request(std::move(request));
+    } else {
+      service_requests.emplace_back(std::move(request));
     }
-  } else {
-    // send request response to xllm service in batch through rpc
-    batch_process_stream_requests(requests);
   }
+  if (!service_requests.empty()) {
+    batch_process_stream_requests(service_requests);
+  }
+}
+
+void AsyncResponseProcessor::schedule_after_stream_response(
+    const Request& request,
+    ThreadPool::Runnable runnable) {
+  if (enable_batch_response_ && !request.service_request_id().empty()) {
+    // process_stream_requests() has already queued the batch RPC. Its single
+    // FIFO worker finishes delivery before it runs this continuation.
+    rpc_threadpool_.schedule(std::move(runnable));
+    return;
+  }
+  const int32_t thread_id = request.state().response_thread_id;
+  if (thread_id >= 0) {
+    response_threadpool_.schedule_with_tid(std::move(runnable),
+                                           static_cast<size_t>(thread_id));
+    return;
+  }
+  // No direct response was queued for this request.
+  runnable();
 }
 
 // for batch generate, wait all response done.

@@ -364,10 +364,10 @@ void SpeculativeWorkerImpl::update_sampling_params(
     const int32_t num_val_tokens,
     const int32_t total_num_val_tokens,
     const bool repeat_unique_history) {
-  // sample_idxes equals to selected_token_idxes since only process decode batch
-  sampling_params.selected_token_idxes =
-      torch::arange(total_num_val_tokens,
-                    torch::TensorOptions().dtype(torch::kInt).device(device_));
+  // Build indices on-device to avoid a CPU construction and host-to-device
+  // copy on every validation step.
+  sampling_params.selected_token_idxes = torch::arange(
+      total_num_val_tokens, torch::dtype(torch::kLong).device(device_));
   sampling_params.sample_idxes = sampling_params.selected_token_idxes;
 
   TENSOR_REPEAT(sampling_params.frequency_penalties, num_val_tokens);
@@ -558,6 +558,16 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
   align_execution_batch_query_widths(
       input_params.execution_batch,
       std::vector<int32_t>(static_cast<size_t>(num_sequences), num_val_tokens));
+  if (!use_chunked_spec_verify) {
+    // The rows above were expanded to num_val_tokens per sequence, so this is a
+    // NON-expanded verify pack: its per-token-row paging metadata is shaped
+    // exactly like a plain decode of num_sequences*num_val_tokens rows. Export
+    // the true width here (and only here) as the graph runner's admission/key
+    // truth source. The chunked/expanded layout keeps the default 1 because its
+    // width is already expressed by the per-sequence linear-state / query-chunk
+    // metadata.
+    input_params.meta.spec_verify_width = num_val_tokens;
+  }
   validate_input.device_tensors_ready = true;
 }
 
