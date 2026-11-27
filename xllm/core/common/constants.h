@@ -34,4 +34,17 @@ inline constexpr int32_t kPaddingLinearStateId = 0;
 // so cache sizing and live-slot accounting keep a non-cacheable baseline.
 inline constexpr int64_t kPaddingLinearStateBlocks = 2;
 
+inline constexpr char kDeepseekV41ImagePlaceholder[] =
+    "<\xEF\xBD\x9C"
+    "deepseek_image\xEF\xBD\x9C>";
+inline constexpr char kDeepseekV41ImageAlias[] = "<image>";
+inline constexpr char kDeepseekV41ImageAliasEscape[] = "\\<image>";
+inline constexpr char kDeepseekV41ImageLiteralSentinel[] =
+    "\x1F"
+    "deepseek_v41_literal_image"
+    "\x1F";
+inline constexpr char kDeepseekV41ImagePadPlaceholder[] =
+    "<|place_holder_mm_span_0436|>";
+inline constexpr int32_t kDeepseekV41CompressPadTo = 4;
+
 }  // namespace xllm

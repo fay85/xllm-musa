@@ -259,6 +259,21 @@ void MooncakeKVCacheTransferBase::configure_cache_layout(
                 << ":"
                 << geometry.compressed_physical_dim(128, block_token_capacity);
   }
+  if (util::is_deepseek_v41_model_type(model_args.model_type())) {
+    const auto append_list = [&fingerprint](const char* key,
+                                            const std::vector<int32_t>& vals) {
+      fingerprint << "|" << key << ":";
+      for (size_t i = 0; i < vals.size(); ++i) {
+        if (i > 0) fingerprint << ",";
+        fingerprint << vals[i];
+      }
+    };
+    append_list("dsv41_grouped_geometry", model_args.kv_source_layer_ids());
+    append_list("dsv41_compress_ratios", model_args.compress_ratios());
+    append_list("dsv41_engram_layers", model_args.engram_layer_ids());
+    fingerprint << "|dsv41_engram_max_ngram_size:"
+                << model_args.engram_max_ngram_size();
+  }
   if (!is_spec_draft && uses_npu_compressed_kpool_tail(model_args)) {
     fingerprint << "|compressed_kpool_tail:" << model_args.index_head_dim()
                 << ":" << model_args.index_kpool() << ":"

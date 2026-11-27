@@ -821,9 +821,15 @@ struct ModelEmbeddingInput {
   // request ids of each sequence, used by suffix decoding request identity
   std::vector<std::string> request_ids;
 
+  // V4.1 Engram history, newest token first per request.
+  std::vector<int32_t> engram_lookback_token_ids;
+
   // chunked prefill case of speculative decoding
   // extra token ids for each sequence, and -1 for last chunk
   std::vector<int32_t> extra_token_ids;
+
+  // Prompt-tail bootstrap pairs: [receiver-local SWA slot, token id].
+  std::vector<int32_t> engram_history;
 
   // Precomputed shifted token ids for MTP prefill, aligned with tokens.
   torch::Tensor mtp_shifted_token_ids;
@@ -843,7 +849,9 @@ struct ModelEmbeddingInput {
     out.linear_state_read_indices =
         safe_to(linear_state_read_indices, device, true);
     out.request_ids = request_ids;
+    out.engram_lookback_token_ids = engram_lookback_token_ids;
     out.extra_token_ids = extra_token_ids;
+    out.engram_history = engram_history;
     out.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
     out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
     out.mtp_bootstrap_embeddings =
@@ -991,6 +999,8 @@ struct ExpertInput {
 };
 
 struct GraphInput {
+  // Stable upper bound for captured attention; zero uses the batch length.
+  int64_t kv_seq_len_capacity = 0;
   torch::Tensor attn_mask;
   torch::Tensor tiling_data;
   torch::Tensor num_valid_token_rows;
@@ -1024,6 +1034,7 @@ struct GraphInput {
 
   GraphInput to(const torch::Device& device) const {
     GraphInput out;
+    out.kv_seq_len_capacity = kv_seq_len_capacity;
     out.attn_mask = safe_to(attn_mask, device, true);
     out.tiling_data = safe_to(tiling_data, device, true);
     out.num_valid_token_rows = safe_to(num_valid_token_rows, device, true);

@@ -16,6 +16,7 @@ limitations under the License.
 #include "speculative_engine.h"
 
 #include <glog/logging.h>
+#include "core/util/env_var.h"
 
 #include <algorithm>
 #include <memory>
@@ -163,8 +164,14 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
   // taking the C4/C128-only grouped accounting below. DeepSeek-V4.1 groups its
   // KV cache as TOKEN (C1/C2), which that accounting does not recognize.
   if (util::is_deepseek_v41_model_type(model_args_.model_type())) {
-    LOG(FATAL) << "DeepSeek-V4.1 grouped KV (C1/C2) is not supported in the "
-                  "speculative path";
+    const bool native_musa =
+        Platform::is_musa() &&
+        util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
+    CHECK(SpeculativeConfig::is_v41_dspark_spec(
+        ModelConfig::get_instance().model_impl(),
+        options_.speculative_algorithm(),
+        native_musa))
+        << "Unsupported V4.1 speculative model implementation/algorithm";
   }
 
   if (!use_draft_engine_) {

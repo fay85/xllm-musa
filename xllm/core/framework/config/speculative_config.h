@@ -22,6 +22,7 @@ limitations under the License.
 #include <string_view>
 
 #include "core/common/macros.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/option_category.h"
 #include "core/framework/sampling/draft_sampling_mode.h"
 
@@ -72,6 +73,21 @@ class SpeculativeConfig final {
   // True for the DSpark block-diffusion draft.
   static bool is_dspark_algorithm(std::string_view algorithm) {
     return boost::iequals(algorithm, "DSpark");
+  }
+
+  static bool is_v41_python_dspark_spec(
+      std::string_view model_impl,
+      std::string_view speculative_algorithm) {
+    return ModelConfig::is_python_model_impl(model_impl) &&
+           is_dspark_algorithm(speculative_algorithm);
+  }
+
+  static bool is_v41_dspark_spec(std::string_view model_impl,
+                                 std::string_view algorithm,
+                                 bool enable_native_musa) {
+    return is_v41_python_dspark_spec(model_impl, algorithm) ||
+           (enable_native_musa && model_impl == "native" &&
+            is_dspark_algorithm(algorithm));
   }
 
   // True for the block-diffusion draft algorithms (DFlash, DSpark) that record

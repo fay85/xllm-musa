@@ -27,4 +27,9 @@ bool deepseek_v4_partial_rope_inplace(torch::Tensor& input,
                                       int64_t rope_head_dim,
                                       bool inverse);
 
+torch::Tensor deepseek_v41_rope_table(const torch::Tensor& input,
+                                      const torch::Tensor& positions,
+                                      const torch::Tensor& table,
+                                      bool inverse);
+
 }  // namespace xllm::kernel::musa
