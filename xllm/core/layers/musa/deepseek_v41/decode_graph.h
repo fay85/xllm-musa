@@ -218,7 +218,8 @@ class DeepseekV41DecodeGraph final {
   DeepseekV41DecodeInputs allocate(const DeepseekV41DecodeInputs& input,
                                    int64_t capacity) const {
     DeepseekV41DecodeInputs buffers;
-    buffers.tokens = torch::empty_like(input.tokens);
+    buffers.tokens = torch::empty(
+        {input.tokens.numel()}, input.tokens.options().dtype(torch::kInt64));
     buffers.positions =
         torch::empty({input.positions.numel()},
                      input.positions.options().dtype(torch::kInt64));
