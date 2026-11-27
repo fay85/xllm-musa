@@ -534,6 +534,12 @@ class DeepseekV41TextModel final {
     }
     CHECK(attention_group_ != nullptr);
     const int64_t world = attention_group_->world_size();
+    if (rows.size(0) == original_rows) {
+      // Non-multiple-of-world prefill kept full rows in early layers;
+      // late layers operate on replay_window_ (multiple of world).
+      return deepseek_v41_partition_prefill_tail(
+          rows, replay_window_, attention_group_->rank(), world);
+    }
     CHECK_EQ(rows.size(0) * world, original_rows);
     const DeepseekV41ProfileRange range("V41/CED/metadata_redistribution");
     const torch::Tensor full =
