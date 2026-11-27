@@ -37,6 +37,25 @@ limitations under the License.
 #include "core/framework/request/request_state.h"
 
 namespace xllm {
+
+StructuredOutputRoute resolve_structured_output_route(
+    StructuredOutputMode mode,
+    ResponseFormatType format) {
+  if (format == ResponseFormatType::NONE) {
+    return StructuredOutputRoute::NONE;
+  }
+  if (mode == StructuredOutputMode::XGRAMMAR) {
+    return StructuredOutputRoute::XGRAMMAR;
+  }
+  if (format == ResponseFormatType::JSON_OBJECT) {
+    return StructuredOutputRoute::BUILTIN;
+  }
+  if (mode == StructuredOutputMode::AUTO) {
+    return StructuredOutputRoute::XGRAMMAR;
+  }
+  return StructuredOutputRoute::NONE;
+}
+
 namespace {
 
 void initialize_speculative_metrics(RequestParams& params) {
@@ -391,7 +410,8 @@ void init_from_chat_request(RequestParams& params, const ChatRequest& request) {
                      << "; structured_output_backend=xgrammar, "
                         "enable_json_object_output=false";
         }
-      } else if (!ServiceConfig::get_instance().use_xgrammar()) {
+      } else if (!ServiceConfig::get_instance().use_xgrammar() &&
+                 !ServiceConfig::get_instance().use_auto_structured_output()) {
         params.response_format_error =
             "Unsupported response_format.type: " + type +
             "; only json_object is supported";

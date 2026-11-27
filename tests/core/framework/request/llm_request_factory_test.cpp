@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -28,6 +29,8 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/constraint/builtin_json_machine.h"
+#include "core/framework/constraint/xgrammar_machine.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request_output.h"
@@ -81,7 +84,10 @@ class FakeTokenizer final : public Tokenizer {
 
   bool get_constraint_vocab(std::vector<std::string>* pieces) const override {
     pieces->assign(static_cast<size_t>(vocab_size_), std::string());
-    for (int32_t id = 0; id < 256; ++id) {
+    // Only byte-range ids that exist in this vocabulary may be filled: a
+    // vocabulary smaller than 256 must not write past the vector.
+    const int32_t byte_ids = std::min<int32_t>(vocab_size_, 256);
+    for (int32_t id = 0; id < byte_ids; ++id) {
       (*pieces)[id] = std::string(1, static_cast<char>(id));
     }
     return true;
@@ -126,6 +132,23 @@ struct CallbackCapture {
   std::string target_xservice_addr;
 };
 
+// Restores a process-global config field on scope exit, so one case's toggles
+// cannot leak into the next one.
+template <typename T>
+class ScopedConfigValue final {
+ public:
+  ScopedConfigValue(T& field, T value) : field_(field), previous_(field) {
+    field_ = std::move(value);
+  }
+  ~ScopedConfigValue() { field_ = std::move(previous_); }
+  ScopedConfigValue(const ScopedConfigValue&) = delete;
+  ScopedConfigValue& operator=(const ScopedConfigValue&) = delete;
+
+ private:
+  T& field_;
+  T previous_;
+};
+
 OutputCallback make_capture_callback(CallbackCapture* capture) {
   return [capture](RequestOutput output) {
     capture->called = true;
@@ -168,7 +191,8 @@ class LLMRequestFactoryTest : public ::testing::Test {
     // enable_chunked_prefill defaults true; keep it so the prompt length limit
     // is exactly max_position_embeddings.
     options_.enable_service_routing(false).num_speculative_tokens(0);
-    if (ServiceConfig::get_instance().use_xgrammar()) {
+    if (ServiceConfig::get_instance().structured_output_mode() !=
+        StructuredOutputMode::BUILTIN) {
       model_args_.eos_token_id(256);
     }
     return std::make_unique<LLMRequestFactory>(
@@ -808,6 +832,210 @@ TEST_F(LLMRequestFactoryTest, InvalidHistoryReleasesSlot) {
   EXPECT_EQ(capture.status->reason(), FailureReason::INVALID_PARAMETER);
   EXPECT_EQ(capture.status->param(),
             "messages[0].tool_calls[0].function.arguments");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest, AutoServesBuiltinWhenXGrammarIsUnavailable) {
+  ServiceConfig::get_instance().structured_output_backend("auto");
+  ScopedConfigValue<std::string> unavailable_guard(
+      ServiceConfig::get_instance().xgrammar_unavailable_reason(),
+      "native topology is unsupported");
+  auto factory = make_factory();
+  {
+    RequestParams json;
+    json.response_format = ResponseFormatType::JSON_OBJECT;
+    CallbackCapture capture;
+    auto request = make_request(*factory, json, capture);
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(dynamic_cast<const BuiltinJsonConstraintMachine*>(
+                  request->state().constraint_machine.get()),
+              nullptr);
+    EXPECT_TRUE(request->state().xgrammar_spec.empty());
+  }
+
+  for (const ResponseFormatType format : {ResponseFormatType::JSON_SCHEMA,
+                                          ResponseFormatType::REGEX,
+                                          ResponseFormatType::EBNF}) {
+    rate_limiter_.is_limited();
+    RequestParams extended;
+    extended.response_format = format;
+    extended.response_format_schema = R"({"type":"object"})";
+    extended.response_format_regex = "yes";
+    extended.response_format_ebnf = "root ::= \"yes\"";
+    CallbackCapture capture;
+    EXPECT_EQ(make_request(*factory, extended, capture, "FAIL"), nullptr);
+    ASSERT_TRUE(capture.status.has_value());
+    EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_NE(capture.status->message().find("native topology"),
+              std::string::npos);
+    EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+  }
+}
+
+TEST_F(LLMRequestFactoryTest, AutoCompilerFailureStillServesBuiltin) {
+  ServiceConfig::get_instance().structured_output_backend("auto");
+  // XGrammar's GrammarCompiler constructor throws std::runtime_error for an
+  // invalid cache capacity. This exercises the factory's exception boundary,
+  // rather than only the earlier tokenizer-vocabulary validation.
+  ScopedConfigValue<int64_t> cache_guard(
+      ServiceConfig::get_instance().xgrammar_cache_max_memory_bytes(), -2);
+  auto factory = make_factory();
+  RequestParams json;
+  json.response_format = ResponseFormatType::JSON_OBJECT;
+  CallbackCapture json_capture;
+  auto request = make_request(*factory, json, json_capture);
+  ASSERT_NE(request, nullptr);
+  EXPECT_NE(dynamic_cast<const BuiltinJsonConstraintMachine*>(
+                request->state().constraint_machine.get()),
+            nullptr);
+  request.reset();
+  rate_limiter_.is_limited();
+
+  RequestParams regex;
+  regex.response_format = ResponseFormatType::REGEX;
+  regex.response_format_regex = "yes";
+  CallbackCapture capture;
+  EXPECT_EQ(make_request(*factory, regex, capture, "FAIL"), nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_FALSE(capture.status->message().empty());
+}
+
+TEST_F(LLMRequestFactoryTest, XGrammarCompilerFailureRejectsStructuredRequest) {
+  ServiceConfig::get_instance().structured_output_backend("xgrammar");
+  ScopedConfigValue<int64_t> cache_guard(
+      ServiceConfig::get_instance().xgrammar_cache_max_memory_bytes(), -2);
+  auto factory = make_factory();
+  ASSERT_NE(factory, nullptr)
+      << "explicit-xgrammar compiler construction failure must be nonfatal";
+
+  RequestParams regex;
+  regex.response_format = ResponseFormatType::REGEX;
+  regex.response_format_regex = "yes";
+  CallbackCapture capture;
+  EXPECT_EQ(make_request(*factory, regex, capture, "FAIL"), nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(capture.status->param(), "response_format");
+  EXPECT_FALSE(capture.status->message().empty());
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest, AutoFactoryMixesBuiltinXGrammarAndPlainRequests) {
+  ServiceConfig::get_instance().structured_output_backend("auto");
+  ScopedConfigValue<std::string> parser_guard(
+      ModelConfig::get_instance().reasoning_parser(), "");
+  auto factory = make_factory();
+  {
+    RequestParams json;
+    json.response_format = ResponseFormatType::JSON_OBJECT;
+    CallbackCapture capture;
+    auto request = make_request(*factory, json, capture);
+    ASSERT_NE(request, nullptr);
+    EXPECT_TRUE(request->state().sampling_param.json_object);
+    EXPECT_NE(dynamic_cast<const BuiltinJsonConstraintMachine*>(
+                  request->state().constraint_machine.get()),
+              nullptr);
+  }
+  {
+    rate_limiter_.is_limited();
+    RequestParams schema;
+    schema.response_format = ResponseFormatType::JSON_SCHEMA;
+    schema.response_format_schema = R"({"type":"object"})";
+    CallbackCapture capture;
+    auto request = make_request(*factory, schema, capture);
+    ASSERT_NE(request, nullptr);
+    EXPECT_FALSE(request->state().sampling_param.json_object);
+    EXPECT_NE(dynamic_cast<const XGrammarConstraintMachine*>(
+                  request->state().constraint_machine.get()),
+              nullptr);
+    EXPECT_EQ(request->state().xgrammar_spec.type,
+              GrammarSpec::Type::JSON_SCHEMA);
+    EXPECT_EQ(request->state().xgrammar_spec.source,
+              schema.response_format_schema);
+  }
+  rate_limiter_.is_limited();
+  CallbackCapture capture;
+  auto plain = make_request(*factory, RequestParams{}, capture);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(plain->state().constraint_machine, nullptr);
+}
+
+TEST_F(LLMRequestFactoryTest, XGrammarThinkingTransportsEffectiveEbnf) {
+  ServiceConfig::get_instance().structured_output_backend("auto");
+  ScopedConfigValue<std::string> parser_guard(
+      ModelConfig::get_instance().reasoning_parser(), "qwen3");
+  auto factory = make_factory();
+  RequestParams schema;
+  schema.response_format = ResponseFormatType::JSON_SCHEMA;
+  schema.response_format_schema = R"({"type":"object"})";
+  CallbackCapture capture;
+  auto request = factory->create("hello",
+                                 std::nullopt,
+                                 schema,
+                                 std::nullopt,
+                                 make_capture_callback(&capture),
+                                 ChatTemplateGenerationMode::REASONING);
+  ASSERT_NE(request, nullptr);
+  EXPECT_EQ(request->state().xgrammar_spec.type, GrammarSpec::Type::EBNF);
+  EXPECT_NE(request->state().xgrammar_spec.source.find("</think>"),
+            std::string::npos);
+  EXPECT_NE(request->state().xgrammar_spec.source,
+            schema.response_format_schema);
+}
+
+TEST_F(LLMRequestFactoryTest, XGrammarCompilesWhenGenerationModeIsUnknown) {
+  // Baseline parity: XGrammar routes never read the generation mode, so an
+  // unrecognizable chat template must still compile the plain response
+  // grammar. Only the thinking wrapper is skipped; the request must not fail.
+  ServiceConfig::get_instance().structured_output_backend("auto");
+  ScopedConfigValue<std::string> parser_guard(
+      ModelConfig::get_instance().reasoning_parser(), "qwen3");
+  auto factory = make_factory();
+  RequestParams sp;
+  sp.response_format = ResponseFormatType::REGEX;
+  sp.response_format_regex = "yes";
+  CallbackCapture capture;
+  auto request = factory->create("hello",
+                                 std::nullopt,
+                                 sp,
+                                 std::nullopt,
+                                 make_capture_callback(&capture),
+                                 ChatTemplateGenerationMode::UNKNOWN);
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_NE(dynamic_cast<const XGrammarConstraintMachine*>(
+                request->state().constraint_machine.get()),
+            nullptr);
+  // No thinking wrapper: the transported source is the bare response grammar.
+  EXPECT_EQ(request->state().xgrammar_spec.source, "yes");
+}
+
+TEST_F(LLMRequestFactoryTest,
+       BuiltinJsonObjectStillRequiresKnownGenerationMode) {
+  // The builtin json_object grammar consumes the generation mode, so this is
+  // the only route that keeps the baseline rejection (and its wording).
+  ServiceConfig::get_instance().structured_output_backend("builtin");
+  ServiceConfig::get_instance().enable_json_object_output(true);
+  auto factory = make_factory();
+  RequestParams sp;
+  sp.response_format = ResponseFormatType::JSON_OBJECT;
+  CallbackCapture capture;
+  auto request = factory->create("hello",
+                                 std::nullopt,
+                                 sp,
+                                 std::nullopt,
+                                 make_capture_callback(&capture),
+                                 ChatTemplateGenerationMode::UNKNOWN);
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_NE(
+      capture.status->message().find(
+          "JSON object constraint requires a recognizable chat generation "
+          "mode"),
+      std::string::npos)
+      << capture.status->message();
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 

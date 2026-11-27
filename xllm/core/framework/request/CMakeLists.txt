@@ -105,6 +105,7 @@ cc_library(
     :multimodal
     :encoder_result
     :embedding_receive_state
+    :reasoning
     :util
     :json_object_grammar
     :xgrammar_constraint

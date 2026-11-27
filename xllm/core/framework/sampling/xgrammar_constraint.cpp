@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -142,6 +143,73 @@ std::shared_ptr<const CompiledXGrammar> XGrammarCompiler::compile_ebnf(
         // "Failed to initialize XGrammar constraint: " request error.
         throw std::runtime_error(
             "the grammar admits no tokens at its root rule");
+      },
+      mutex_,
+      error);
+}
+
+std::shared_ptr<const CompiledXGrammar>
+XGrammarCompiler::compile_thinking_response(
+    const GrammarSpec& response_spec,
+    const std::string& reasoning_end_marker,
+    GrammarSpec& effective_spec,
+    std::string& error) {
+  if (reasoning_end_marker.empty()) {
+    error = "reasoning end marker is empty";
+    return nullptr;
+  }
+  if (!GrammarSpec::source_within_limit(response_spec.source)) {
+    error = "grammar source exceeds the packed transport limit";
+    return nullptr;
+  }
+  return compile_grammar(
+      [&]() -> CompiledXGrammar {
+        xgrammar::Grammar response_grammar = [&]() -> xgrammar::Grammar {
+          if (response_spec.type == GrammarSpec::Type::REGEX) {
+            return xgrammar::Grammar::FromRegex(response_spec.source);
+          }
+          if (response_spec.type == GrammarSpec::Type::EBNF) {
+            return xgrammar::Grammar::FromEBNF(response_spec.source);
+          }
+          if (response_spec.type == GrammarSpec::Type::JSON_SCHEMA) {
+            return xgrammar::Grammar::FromJSONSchema(response_spec.source,
+                                                     /*any_whitespace=*/true,
+                                                     std::nullopt,
+                                                     std::nullopt,
+                                                     response_spec.strict);
+          }
+          throw std::runtime_error("invalid response grammar spec type");
+        }();
+        if (response_spec.type == GrammarSpec::Type::EBNF) {
+          const CompiledXGrammar original =
+              compiler_->CompileGrammar(response_grammar);
+          const XGrammarState probe(original, /*grammar_id=*/1);
+          const std::vector<uint32_t> mask = probe.allowed_bitmask();
+          if (std::all_of(mask.begin(), mask.end(), [](const uint32_t word) {
+                return word == 0;
+              })) {
+            throw std::runtime_error(
+                "the grammar admits no tokens at its root rule");
+          }
+        }
+        const std::string marker = nlohmann::json(reasoning_end_marker).dump();
+        const xgrammar::Grammar thinking = xgrammar::Grammar::FromEBNF(
+            "root ::= TagDispatch(loop_after_dispatch=false, excludes=(" +
+            marker + "))");
+        const xgrammar::Grammar end_marker =
+            xgrammar::Grammar::FromEBNF("root ::= " + marker);
+        const xgrammar::Grammar separator =
+            xgrammar::Grammar::FromEBNF("root ::= [ \\t\\n\\r]*");
+        const xgrammar::Grammar effective = xgrammar::Grammar::Concat(
+            {thinking, end_marker, separator, response_grammar});
+        effective_spec.type = GrammarSpec::Type::EBNF;
+        effective_spec.strict = false;
+        effective_spec.source = effective.ToString();
+        if (!GrammarSpec::source_within_limit(effective_spec.source)) {
+          throw std::runtime_error(
+              "effective thinking grammar exceeds the packed transport limit");
+        }
+        return compiler_->CompileGrammar(effective);
       },
       mutex_,
       error);
@@ -297,6 +365,13 @@ std::shared_ptr<const CompiledXGrammar> XGrammarCompiler::compile_ebnf(
     std::string& error) {
   return compile_json_schema({}, false, error);
 }
+std::shared_ptr<const CompiledXGrammar>
+XGrammarCompiler::compile_thinking_response(const GrammarSpec&,
+                                            const std::string&,
+                                            GrammarSpec&,
+                                            std::string& error) {
+  return compile_json_schema({}, false, error);
+}
 XGrammarState::XGrammarState(const CompiledXGrammar&, uint64_t) {
   LOG(FATAL) << "Cannot construct a matcher without XGrammar support";
 }
@@ -362,11 +437,17 @@ std::unique_ptr<XGrammarCompiler> XGrammarCompiler::create(
       return nullptr;
     }
   }
-  return std::unique_ptr<XGrammarCompiler>(
-      new XGrammarCompiler(std::move(pieces),
-                           model_vocab_size,
-                           std::move(stops),
-                           cache_max_memory_bytes));
+  try {
+    return std::unique_ptr<XGrammarCompiler>(
+        new XGrammarCompiler(std::move(pieces),
+                             model_vocab_size,
+                             std::move(stops),
+                             cache_max_memory_bytes));
+  } catch (const std::runtime_error& exception) {
+    error = std::string("failed to initialize XGrammar compiler: ") +
+            exception.what();
+    return nullptr;
+  }
 #endif
 }
 

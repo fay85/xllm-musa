@@ -22,6 +22,8 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/constraint/snapshot.h"
+
 namespace xllm {
 namespace {
 
@@ -29,7 +31,8 @@ constexpr int32_t kStopTokenId = 5;
 
 std::unique_ptr<XGrammarCompiler> make_compiler() {
   return std::make_unique<XGrammarCompiler>(
-      std::vector<std::string>{"A", "B", "-", "1", "x", "", "{", "}"},
+      std::vector<std::string>{
+          "A", "B", "-", "1", "x", "", "{", "}", "<", "/", "think", ">", "\n"},
       /*model_vocab_size=*/32,
       std::vector<int32_t>{kStopTokenId},
       /*cache_max_memory_bytes=*/0);
@@ -67,6 +70,78 @@ TEST(XGrammarConstraintTest, JsonSchemaConstrainsAnObject) {
   EXPECT_TRUE(state.accept_token(/*token_id=*/6));
   EXPECT_TRUE(state.accept_token(/*token_id=*/7));
   EXPECT_TRUE(state.accept_token(kStopTokenId));
+}
+
+TEST(XGrammarConstraintTest, ThinkingWrapperFreesPrefixAndConstrainsSuffix) {
+  auto compiler = make_compiler();
+  const std::vector<GrammarSpec> specs = {
+      {GrammarSpec::Type::JSON_SCHEMA, R"({"type":"object"})", false},
+      {GrammarSpec::Type::REGEX, "AB", false},
+      {GrammarSpec::Type::EBNF, "root ::= \"A\"", false},
+  };
+  const std::vector<std::vector<int32_t>> suffixes = {{6, 7}, {0, 1}, {0}};
+  for (size_t index = 0; index < specs.size(); ++index) {
+    std::string error;
+    GrammarSpec effective;
+    auto grammar = compiler->compile_thinking_response(
+        specs[index], "</think>", effective, error);
+    ASSERT_NE(grammar, nullptr) << error;
+    EXPECT_EQ(effective.type, GrammarSpec::Type::EBNF);
+    EXPECT_NE(effective.source.find("</think>"), std::string::npos);
+    EXPECT_NE(effective.source, specs[index].source);
+
+    XGrammarState state(*grammar);
+    EXPECT_FALSE(state.accept_token(kStopTokenId))
+        << "EOS must not terminate before the reasoning marker";
+    ASSERT_TRUE(state.accept_token(/*token_id=*/4));  // arbitrary text
+    ASSERT_TRUE(state.accept_token(/*token_id=*/6));  // grammar-like text
+    EXPECT_FALSE(state.accept_token(kStopTokenId));
+    // "</think>" is deliberately split into four token pieces.
+    for (const int32_t token_id : {8, 9, 10, 11}) {
+      ASSERT_TRUE(state.accept_token(token_id)) << token_id;
+    }
+    EXPECT_FALSE(state.accept_token(kStopTokenId))
+        << "EOS after the marker must not bypass a required response suffix";
+    ASSERT_TRUE(state.accept_token(/*token_id=*/12))
+        << "separator whitespace after the marker must be consumed";
+    EXPECT_FALSE(state.accept_token(/*token_id=*/4))
+        << "the original response grammar must constrain the suffix";
+    for (const int32_t token_id : suffixes[index]) {
+      ASSERT_TRUE(state.accept_token(token_id)) << token_id;
+    }
+    EXPECT_TRUE(state.is_completed());
+    EXPECT_TRUE(state.accept_token(kStopTokenId));
+  }
+  std::string error;
+  GrammarSpec effective;
+  const GrammarSpec dead = {GrammarSpec::Type::EBNF, "root ::= root", false};
+  EXPECT_EQ(
+      compiler->compile_thinking_response(dead, "</think>", effective, error),
+      nullptr);
+  EXPECT_FALSE(error.empty());
+}
+
+TEST(XGrammarConstraintTest, ThinkingWrapperAllowsNullableAndEmptySuffix) {
+  auto compiler = make_compiler();
+  const std::vector<GrammarSpec> specs = {
+      {GrammarSpec::Type::REGEX, "A?", false},
+      {GrammarSpec::Type::REGEX, "", false},
+  };
+  for (const GrammarSpec& spec : specs) {
+    SCOPED_TRACE(spec.source);
+    std::string error;
+    GrammarSpec effective;
+    auto grammar =
+        compiler->compile_thinking_response(spec, "</think>", effective, error);
+    ASSERT_NE(grammar, nullptr) << error;
+    XGrammarState state(*grammar);
+    for (const int32_t token_id : {8, 9, 10, 11, 12}) {
+      ASSERT_TRUE(state.accept_token(token_id)) << token_id;
+    }
+    EXPECT_TRUE(state.is_completed())
+        << "a nullable or empty response suffix is already complete";
+    EXPECT_TRUE(state.accept_token(kStopTokenId));
+  }
 }
 
 TEST(XGrammarConstraintTest, FingerprintUsesContentHashNotObjectAddress) {

@@ -229,17 +229,16 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
 
   if (json_object && req.grammar_source().empty()) {
     if (!ServiceConfig::get_instance().enable_json_object_output()) {
-      // Match the single-instance flag semantics: json_object requests are
-      // accepted without the constraint when this instance disables it.
-      // Without this gate the sequence-level grammar tracker would stay
-      // active while forward inputs carry no grammar masks (the batch input
-      // builder respects the same flag), surfacing as random mid-generation
-      // grammar violations.
-      LOG(WARNING)
-          << "json_object request " << req.req_id()
-          << " arrives at a decode instance with enable_json_object_output="
-             "false; accepting without the constraint. Enable the flag on "
-             "every PD instance for constrained decoding.";
+      // A true json_object flag proves prefill admitted this request with a
+      // builtin constraint. Dropping that constraint on decode would change
+      // the request's output contract, so reject it permanently instead of
+      // generating unconstrained text. Requests originally admitted with the
+      // flag disabled carry json_object=false and skip this branch.
+      LOG(ERROR) << "Migrated builtin json_object constraint requires "
+                    "enable_json_object_output=true on the decode instance"
+                 << ", request_id=" << req.req_id();
+      note_constraint_rejection();
+      return nullptr;
     } else {
       std::string grammar_error;
       req_state.json_object_grammar =
@@ -247,6 +246,10 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
       if (req_state.json_object_grammar == nullptr) {
         LOG(ERROR) << "Failed to initialize json_object constraint: "
                    << grammar_error << ", request_id=" << req.req_id();
+        // Deterministic for a given tokenizer: retrying the same decode
+        // instance cannot succeed, so this is a permanent rejection rather
+        // than a retryable failure.
+        note_constraint_rejection();
         return nullptr;
       }
       req_state.json_reasoning_enabled = req.json_reasoning_enabled();
@@ -259,8 +262,15 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
   // the same grammar before that token arrives and is committed on decode.
   if (!req.grammar_source().empty()) {
 #if defined(USE_XGRAMMAR)
-    if (!ServiceConfig::get_instance().use_xgrammar()) {
-      LOG(ERROR) << "Migrated xgrammar constraint requires the xgrammar backend"
+    const ServiceConfig& service_config = ServiceConfig::get_instance();
+    if ((!service_config.use_xgrammar() &&
+         !service_config.use_auto_structured_output()) ||
+        !service_config.xgrammar_unavailable_reason().empty()) {
+      LOG(ERROR) << "Migrated xgrammar constraint is unavailable on this "
+                    "decode instance: "
+                 << (service_config.xgrammar_unavailable_reason().empty()
+                         ? "structured_output_backend=builtin"
+                         : service_config.xgrammar_unavailable_reason())
                  << ", request_id=" << req.req_id();
       note_constraint_rejection();
       return nullptr;

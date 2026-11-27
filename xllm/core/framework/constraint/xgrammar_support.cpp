@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/framework/constraint/xgrammar_support.h"
 
+#include "absl/strings/str_join.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/sampling/fnv1a.h"
@@ -24,6 +26,31 @@ namespace xllm {
 std::vector<std::string> xgrammar_unsupported_features(
     const XGrammarSupportInputs& inputs) {
   std::vector<std::string> unsupported;
+  if (!inputs.build_xgrammar) {
+    unsupported.emplace_back("build_without_USE_XGRAMMAR");
+  }
+  if (!inputs.build_npu) {
+    unsupported.emplace_back("build_without_USE_NPU");
+  }
+  if (inputs.cache_max_memory_bytes < -1) {
+    unsupported.emplace_back("invalid_xgrammar_cache_max_memory_bytes");
+  }
+  // Both the LLM and the VLM factories drive the same constraint channel, so
+  // both backends are admissible; only non-generate tasks stay gated.
+  if ((inputs.model_backend != "llm" && inputs.model_backend != "vlm") ||
+      inputs.model_task != "generate") {
+    unsupported.emplace_back("model_requires_llm_or_vlm_generate");
+  }
+  if (inputs.model_impl != "native" &&
+      !ModelConfig::is_python_model_impl(inputs.model_impl)) {
+    unsupported.emplace_back("model_impl_requires_native_or_python");
+  }
+  if (inputs.model_impl == "native" &&
+      (inputs.nnodes != 1 || inputs.node_rank != 0 || inputs.dp_size != 1 ||
+       inputs.cp_size != 1 || inputs.tp_size > 1 ||
+       inputs.visible_device_count != 1)) {
+    unsupported.emplace_back("native_topology_requires_single_device");
+  }
   if (inputs.num_speculative_tokens > 0 &&
       !SpeculativeConfig::drives_constraint_channel(
           inputs.speculative_algorithm)) {
@@ -180,6 +207,19 @@ std::shared_ptr<XGrammarConstraintMachine> XGrammarMachineCache::get(
   error = "build with USE_XGRAMMAR=ON to rebuild per-request grammars";
   return nullptr;
 #endif
+}
+
+std::string xgrammar_unavailable_reason_text(
+    const std::vector<std::string>& unsupported,
+    bool enable_json_object_output) {
+  const std::string advice =
+      enable_json_object_output
+          ? "use json_object (builtin), or enable a supported XGrammar "
+            "build/topology"
+          : "enable a supported XGrammar build/topology, or "
+            "enable_json_object_output";
+  return "XGrammar is unavailable: " + absl::StrJoin(unsupported, ", ") + "; " +
+         advice;
 }
 
 }  // namespace xllm

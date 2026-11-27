@@ -67,7 +67,7 @@ DEFINE_int32(health_check_interval_ms,
 DEFINE_bool(enable_json_object_output,
             true,
             "Enable response_format json_object constrained decoding. When "
-            "disabled, builtin accepts json_object requests without "
+            "disabled, builtin and auto accept json_object requests without "
             "constraints; xgrammar rejects them.");
 
 DEFINE_bool(enable_per_request_metrics,
@@ -89,10 +89,13 @@ DEFINE_string(per_request_spec_decode_metrics,
 
 DEFINE_string(
     structured_output_backend,
-    "builtin",
-    "Structured output backend: builtin (json_object only) or xgrammar "
-    "(json_object, json_schema and regex; requires USE_XGRAMMAR, NPU, and "
-    "the native or Python model implementation).");
+    "auto",
+    "Structured output backend: auto (default; json_object uses builtin, "
+    "json_schema, regex and EBNF use XGrammar), builtin (json_object only), or "
+    "xgrammar (json_object, json_schema, regex and EBNF). XGrammar requires "
+    "USE_XGRAMMAR, NPU, and the native or Python model implementation. When "
+    "XGrammar is unavailable the engine keeps serving: auto falls back to the "
+    "builtin json_object path and rejects only the other formats per request.");
 
 DEFINE_int64(xgrammar_cache_max_memory_bytes,
              64 * 1024 * 1024,

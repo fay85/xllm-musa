@@ -54,6 +54,8 @@ limitations under the License.
 #include "framework/block/sliding_window_block_manager.h"
 #include "framework/config/beam_search_config.h"
 #include "framework/config/service_config.h"
+#include "framework/constraint/builtin_json_machine.h"
+#include "framework/constraint/xgrammar_machine.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/prefix_cache/block_hasher.h"
@@ -353,6 +355,21 @@ class ScopedJsonObjectOutput final {
 
  private:
   bool previous_;
+};
+
+class ScopedStructuredBackend final {
+ public:
+  explicit ScopedStructuredBackend(const std::string& backend)
+      : previous_(ServiceConfig::get_instance().structured_output_backend()) {
+    ServiceConfig::get_instance().structured_output_backend(backend);
+  }
+
+  ~ScopedStructuredBackend() {
+    ServiceConfig::get_instance().structured_output_backend(previous_);
+  }
+
+ private:
+  std::string previous_;
 };
 
 }  // namespace
@@ -1827,6 +1844,96 @@ TEST(BatchTest, JsonObjectSampleSequenceIdsFollowSamplingRows) {
   EXPECT_EQ(next_input.sample_prior_output_rows, std::vector<int32_t>({0, 1}));
 }
 
+#if defined(USE_XGRAMMAR)
+TEST(BatchTest, AutoKeepsMixedConstraintRowsAligned) {
+  ScopedStructuredBackend auto_backend("auto");
+  ScopedJsonObjectOutput enabled(/*enabled=*/true);
+  BlockManager::Options options;
+  options.num_blocks(8).kv_block_size(16);
+  BlockManagerImpl manager(options);
+
+  const std::vector<std::string> vocab = {"{", "}", "A", "stop"};
+  auto builtin_grammar = std::make_shared<const JsonObjectGrammar>(
+      vocab, std::unordered_set<int32_t>{3});
+  XGrammarCompiler compiler(vocab,
+                            /*model_vocab_size=*/4,
+                            /*stop_token_ids=*/{3},
+                            /*cache_max_memory_bytes=*/0);
+  std::string error;
+  auto xgrammar = compiler.compile_regex("A", error);
+  ASSERT_NE(xgrammar, nullptr) << error;
+  GrammarSpec spec;
+  spec.type = GrammarSpec::Type::REGEX;
+  spec.source = "A";
+  auto xgrammar_machine = wrap_xgrammar_machine(xgrammar, spec);
+
+  RequestSamplingParam sampling_param;
+  StoppingChecker stopping_checker;
+  stopping_checker.set_max_generated_tokens(16);
+  SequenceParams params;
+  params.seq_capacity = 16;
+  params.stopping_checker = &stopping_checker;
+  params.sampling_param = &sampling_param;
+  params.enable_schedule_overlap = true;
+
+  SequenceParams builtin_params = params;
+  builtin_params.request_id = "builtin";
+  builtin_params.json_object_grammar = builtin_grammar;
+  SequenceParams xgrammar_params = params;
+  xgrammar_params.request_id = "xgrammar";
+  xgrammar_params.constraint_machine = xgrammar_machine;
+  xgrammar_params.xgrammar_constraint = xgrammar;
+  SequenceParams plain_params = params;
+  plain_params.request_id = "plain";
+
+  Sequence builtin(/*index=*/0,
+                   /*token_ids=*/{10, 11},
+                   torch::Tensor(),
+                   MMData(),
+                   IncrementalDecoder("", 2, false, false),
+                   builtin_params);
+  Sequence xg(/*index=*/1,
+              /*token_ids=*/{20, 21},
+              torch::Tensor(),
+              MMData(),
+              IncrementalDecoder("", 2, false, false),
+              xgrammar_params);
+  Sequence plain(/*index=*/2,
+                 /*token_ids=*/{30, 31},
+                 torch::Tensor(),
+                 MMData(),
+                 IncrementalDecoder("", 2, false, false),
+                 plain_params);
+  for (Sequence* sequence : {&builtin, &xg, &plain}) {
+    sequence->kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  }
+
+  Batch batch({&plain, &builtin, &xg});
+  const ForwardInput input = batch.prepare_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_bach_size=*/0, ModelArgs());
+  ASSERT_EQ(input.json_object_states.size(), 3u);
+  EXPECT_FALSE(input.json_object_states[0].initialized());
+  EXPECT_NE(dynamic_cast<const BuiltinJsonConstraintMachine*>(
+                input.json_object_states[1].machine()),
+            nullptr);
+  EXPECT_NE(dynamic_cast<const XGrammarConstraintMachine*>(
+                input.json_object_states[2].machine()),
+            nullptr);
+  EXPECT_EQ(input.sample_sequence_ids,
+            std::vector<std::string>({"plain#2", "builtin#0", "xgrammar#1"}));
+  ASSERT_TRUE(input.sampling_params.filter_bitmask.defined());
+  ASSERT_EQ(input.sampling_params.filter_bitmask.size(0), 3);
+  ASSERT_EQ(input.sampling_params.filter_bitmask.size(1), 1);
+  const torch::Tensor& bitmask = input.sampling_params.filter_bitmask;
+  EXPECT_EQ(bitmask.index({0, 0}).item<int32_t>(), -1)
+      << "the plain row must allow every token";
+  EXPECT_EQ(bitmask.index({1, 0}).item<int32_t>(), 1 << 0)
+      << "builtin JSON must permit '{' and reject the XGrammar-only 'A'";
+  EXPECT_EQ(bitmask.index({2, 0}).item<int32_t>(), 1 << 2)
+      << "XGrammar must permit 'A' and reject the builtin-only JSON tokens";
+}
+#endif
+
 TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
   ScopedJsonObjectOutput enabled(/*enabled=*/true);
   BlockManager::Options options;
@@ -1995,6 +2102,10 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
 }
 
 TEST(BatchTest, JsonObjectMetadataIsSkippedWhenDisabled) {
+  // Only the builtin backend can skip the per-row constraint bookkeeping when
+  // json_object is disabled; under auto the builder must keep it because a
+  // request may still use XGrammar.
+  ScopedStructuredBackend builtin_backend(/*backend=*/"builtin");
   ScopedJsonObjectOutput disabled(/*enabled=*/false);
   BlockManager::Options options;
   options.num_blocks(4).kv_block_size(4);

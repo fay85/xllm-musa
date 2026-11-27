@@ -466,13 +466,15 @@ void validate_config(const std::string& model_type) {
   SpeculativeConfig& speculative_config = SpeculativeConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
 
+  ServiceConfig& service_config = ServiceConfig::get_instance();
   const std::string& structured_output_backend =
-      ServiceConfig::get_instance().structured_output_backend();
+      service_config.structured_output_backend();
   const std::string& per_request_spec_decode_metrics =
-      ServiceConfig::get_instance().per_request_spec_decode_metrics();
+      service_config.per_request_spec_decode_metrics();
   CHECK(structured_output_backend == "builtin" ||
-        structured_output_backend == "xgrammar")
-      << "structured_output_backend must be builtin or xgrammar";
+        structured_output_backend == "xgrammar" ||
+        structured_output_backend == "auto")
+      << "structured_output_backend must be builtin, xgrammar or auto";
   if (per_request_spec_decode_metrics != "none") {
     CHECK(SpeculativeConfig::uses_ssm_engine(
         speculative_config.draft_model(),
@@ -485,60 +487,61 @@ void validate_config(const std::string& model_type) {
         << "per_request_spec_decode_metrics=" << per_request_spec_decode_metrics
         << " requires num_speculative_tokens > 0";
   }
-  if (ServiceConfig::get_instance().use_xgrammar()) {
-#if !defined(USE_XGRAMMAR) || !defined(USE_NPU)
-    LOG(FATAL)
-        << "XGrammar requires a build with USE_XGRAMMAR=ON and USE_NPU=ON";
-#else
-    CHECK_GE(ServiceConfig::get_instance().xgrammar_cache_max_memory_bytes(),
-             -1)
-        << "xgrammar_cache_max_memory_bytes must be >= 0 or -1 (unlimited)";
-    const DistributedConfig& distributed_config =
-        DistributedConfig::get_instance();
-    CHECK(
-        (model_config.backend() == "llm" || model_config.backend() == "vlm") &&
-        model_config.task() == "generate")
-        << "XGrammar requires backend=llm or vlm and task=generate";
-    CHECK(model_config.model_impl() == "native" ||
-          ModelConfig::is_python_model_impl(model_config.model_impl()))
-        << "XGrammar requires model_impl=native, python, or python_v2";
-    if (model_config.model_impl() == "native") {
-      // The native NPU lm_head uses column-parallel vocab shards and does not
-      // gather full-vocabulary logits before the framework sampler. Keep the
-      // native single-device guard until that gather exists. Python executors
-      // return full-vocabulary logits to the sampler, so their DP/CP/TP and
-      // multi-node topologies remain allowed.
-      CHECK(distributed_config.nnodes() == 1 &&
-            distributed_config.node_rank() == 0 &&
-            parallel_config.dp_size() == 1 && parallel_config.cp_size() == 1 &&
-            parallel_config.tp_size() <= 1 &&
-            DeviceNameUtils::parse_devices("auto").size() == 1)
-          << "Native XGrammar requires one visible NPU, nnodes=1, node_rank=0, "
-             "dp_size=1, cp_size=1 and tp_size<=1";
-    }
-    // The sampler enforces an explicit mask-vs-logits width check. Python
-    // model executors return full-vocabulary logits to that sampler, so their
-    // data, expert, context and tensor parallelism as well as multi-node
-    // topologies are allowed; the width guard remains the correctness net.
+  service_config.xgrammar_unavailable_reason("");
+  if (service_config.use_xgrammar() ||
+      service_config.use_auto_structured_output()) {
     XGrammarSupportInputs support_inputs;
+#if !defined(USE_XGRAMMAR)
+    support_inputs.build_xgrammar = false;
+#endif
+#if !defined(USE_NPU)
+    support_inputs.build_npu = false;
+#endif
+    support_inputs.cache_max_memory_bytes =
+        service_config.xgrammar_cache_max_memory_bytes();
+    support_inputs.model_backend = model_config.backend();
+    support_inputs.model_task = model_config.task();
+    support_inputs.model_impl = model_config.model_impl();
     support_inputs.num_speculative_tokens =
         speculative_config.num_speculative_tokens();
     support_inputs.speculative_algorithm =
         speculative_config.speculative_algorithm();
     support_inputs.enable_service_routing =
-        distributed_config.enable_service_routing();
+        DistributedConfig::get_instance().enable_service_routing();
     support_inputs.enable_prefix_cache = kv_cache_config.enable_prefix_cache();
+#if defined(USE_XGRAMMAR) && defined(USE_NPU)
+    const DistributedConfig& distributed_config =
+        DistributedConfig::get_instance();
+    support_inputs.nnodes = distributed_config.nnodes();
+    support_inputs.node_rank = distributed_config.node_rank();
+    support_inputs.dp_size = parallel_config.dp_size();
+    support_inputs.cp_size = parallel_config.cp_size();
+    support_inputs.tp_size = parallel_config.tp_size();
+    support_inputs.visible_device_count =
+        static_cast<int32_t>(DeviceNameUtils::parse_devices("auto").size());
+#endif
+    // Native NPU lm_head uses column-parallel vocab shards and does not gather
+    // full-vocabulary logits before the framework sampler. Python executors
+    // return full-vocabulary logits, so only native has the single-device gate.
     const std::vector<std::string> unsupported =
         xgrammar_unsupported_features(support_inputs);
-    // Speculative decoding, schedule overlap, graph, and prefill piecewise
-    // graph are supported since the constraint state-machine migration (the
-    // eager sampler applies the constraint mask outside the captured graph);
-    // the rest stay gated until verified.
-    CHECK(unsupported.empty())
-        << "XGrammar does not yet support these enabled features: "
-        << absl::StrJoin(unsupported, ", ")
-        << "; disable them or use structured_output_backend=builtin";
-#endif
+    if (service_config.use_xgrammar()) {
+      CHECK(unsupported.empty())
+          << "XGrammar does not support this configuration: "
+          << absl::StrJoin(unsupported, ", ")
+          << "; disable the unsupported features or use "
+             "structured_output_backend=builtin";
+    } else if (!unsupported.empty()) {
+      service_config.xgrammar_unavailable_reason(
+          xgrammar_unavailable_reason_text(
+              unsupported, service_config.enable_json_object_output()));
+      LOG(WARNING) << "structured_output_backend=auto; "
+                   << service_config.xgrammar_unavailable_reason();
+    } else {
+      LOG(INFO) << "structured_output_backend=auto; XGrammar static "
+                   "configuration checks passed; compiler initialization "
+                   "pending";
+    }
   }
 
   ModelArgs model_args;

@@ -17,11 +17,14 @@ limitations under the License.
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
+#include "core/framework/config/service_config.h"
 #include "core/framework/constraint/snapshot.h"
 #include "core/framework/sampling/xgrammar_constraint.h"
 #include "framework/request/request_output.h"
+#include "framework/request/request_params.h"
 #include "framework/request/request_state.h"
 #include "framework/sampling/json_object_grammar.h"
 
@@ -57,6 +60,7 @@ class StructuredOutputCompiler final {
   // protocol so the LLM and VLM factories stay in lockstep.
   bool build_response_format_constraint(
       const RequestParams& sp,
+      bool reasoning_enabled,
       const OutputCallback& callback,
       std::shared_ptr<const CompiledXGrammar>& constraint,
       GrammarSpec& spec);
@@ -96,8 +100,12 @@ class StructuredOutputCompiler final {
   // Compiles the per-request grammar; on success `spec` carries the exact
   // source the grammar was built from, so snapshot receivers rebuild an
   // equivalent grammar (G9).
+  StructuredOutputRoute route_for(const RequestParams& sp) const;
+
   std::shared_ptr<const CompiledXGrammar> compile_response_format(
       const RequestParams& sp,
+      StructuredOutputRoute route,
+      bool reasoning_enabled,
       GrammarSpec& spec,
       std::string& error);
 
@@ -109,7 +117,16 @@ class StructuredOutputCompiler final {
   const ModelArgs& model_args_;
   const Options& options_;
 
+  // Configured backend mode. `auto` keeps json_object on the builtin machine
+  // while routing json_schema/regex/ebnf to XGrammar, so the compiler is built
+  // whenever the configuration may need it, not only for explicit xgrammar.
+  const StructuredOutputMode mode_;
+  // True when some request may be compiled: explicit xgrammar, or auto.
   const bool enable_xgrammar_output_;
+  // Why the compiler is unusable: the startup capability check's reason when it
+  // already rejected XGrammar, otherwise the compiler creation error. Callers
+  // surface it verbatim so the request error names the actual cause.
+  std::string xgrammar_error_;
   std::unique_ptr<XGrammarCompiler> xgrammar_compiler_;
   std::mutex json_object_grammar_mutex_;
   std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;

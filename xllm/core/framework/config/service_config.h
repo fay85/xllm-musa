@@ -19,11 +19,14 @@ limitations under the License.
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <utility>
 
 #include "core/common/macros.h"
 #include "core/framework/config/option_category.h"
 
 namespace xllm {
+
+enum class StructuredOutputMode : int8_t { BUILTIN, XGRAMMAR, AUTO };
 
 class JsonReader;
 
@@ -42,6 +45,32 @@ class ServiceConfig final {
 
   bool use_xgrammar() const {
     return structured_output_backend() == "xgrammar";
+  }
+
+  bool use_auto_structured_output() const {
+    return structured_output_backend() == "auto";
+  }
+
+  StructuredOutputMode structured_output_mode() const {
+    if (use_xgrammar()) {
+      return StructuredOutputMode::XGRAMMAR;
+    }
+    if (use_auto_structured_output()) {
+      return StructuredOutputMode::AUTO;
+    }
+    return StructuredOutputMode::BUILTIN;
+  }
+
+  std::string& xgrammar_unavailable_reason() {
+    return xgrammar_unavailable_reason_;
+  }
+
+  const std::string& xgrammar_unavailable_reason() const {
+    return xgrammar_unavailable_reason_;
+  }
+
+  void xgrammar_unavailable_reason(std::string reason) {
+    xgrammar_unavailable_reason_ = std::move(reason);
   }
 
   [[nodiscard]] static const OptionCategory& option_category() {
@@ -116,7 +145,7 @@ class ServiceConfig final {
   // This is independent of timing metrics and matches the vLLM option shape.
   PROPERTY(std::string, per_request_spec_decode_metrics) = "none";
 
-  PROPERTY(std::string, structured_output_backend) = "builtin";
+  PROPERTY(std::string, structured_output_backend) = "auto";
 
   PROPERTY(int64_t, xgrammar_cache_max_memory_bytes) = 64 * 1024 * 1024;
 
@@ -132,6 +161,11 @@ class ServiceConfig final {
   // Cap trace detail for direct HTTP clients. Service RPCs carry their
   // already capped level. Zero disables additional direct-client detail.
   PROPERTY(uint32_t, max_trace_level) = 2;
+
+ private:
+  // Runtime capability is derived during startup; it is not user configuration
+  // and is intentionally excluded from config dumps and worker propagation.
+  std::string xgrammar_unavailable_reason_;
 };
 
 }  // namespace xllm

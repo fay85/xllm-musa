@@ -80,6 +80,23 @@ class XGrammarMachineCache final {
 // Runtime feature switches that gate the xgrammar structured-output backend.
 // Mirrors the engine config so the support check is a pure, testable function.
 struct XGrammarSupportInputs final {
+  bool build_xgrammar = true;
+  bool build_npu = true;
+  std::string model_backend = "llm";
+  std::string model_task = "generate";
+  std::string model_impl = "native";
+  int32_t nnodes = 1;
+  int32_t node_rank = 0;
+  int32_t dp_size = 1;
+  int32_t cp_size = 1;
+  int32_t tp_size = 1;
+  int32_t visible_device_count = 1;
+  int64_t cache_max_memory_bytes = -1;
+
+  // Regular disagg PD passed the real cross-instance verification (1P1D,
+  // production-aligned Mooncake: the grammar spec rides the KV first
+  // generation handoff and the decode side rebuilds the machine and applies
+  // the mask per token), so it is no longer gated.
   bool enable_service_routing = false;
   bool enable_prefix_cache = false;
   int32_t num_speculative_tokens = 0;
@@ -93,5 +110,15 @@ struct XGrammarSupportInputs final {
 // combinations are verified.
 std::vector<std::string> xgrammar_unsupported_features(
     const XGrammarSupportInputs& inputs);
+
+// Startup reason recorded for auto mode when static XGrammar checks fail.
+// The advice is capability-aware: when enable_json_object_output is disabled,
+// json_object requests are admitted without any constraint by documented flag
+// semantics, so the advice must not direct clients to json_object; it names
+// the flag instead. Keeping this pure makes the routing-affecting text
+// unit-testable without a live ServiceConfig.
+std::string xgrammar_unavailable_reason_text(
+    const std::vector<std::string>& unsupported,
+    bool enable_json_object_output);
 
 }  // namespace xllm

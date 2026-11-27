@@ -35,6 +35,23 @@ TEST(XGrammarSupportTest, PlainEagerDecodeIsSupported) {
   EXPECT_TRUE(xgrammar_unsupported_features(XGrammarSupportInputs{}).empty());
 }
 
+TEST(XGrammarSupportTest, BuildAndNativeTopologyFailuresShareTheSupportResult) {
+  XGrammarSupportInputs inputs;
+  inputs.build_xgrammar = false;
+  EXPECT_TRUE(contains(xgrammar_unsupported_features(inputs),
+                       "build_without_USE_XGRAMMAR"));
+
+  inputs = XGrammarSupportInputs{};
+  inputs.tp_size = 2;
+  inputs.visible_device_count = 2;
+  EXPECT_TRUE(contains(xgrammar_unsupported_features(inputs),
+                       "native_topology_requires_single_device"));
+
+  inputs.model_impl = "python";
+  EXPECT_FALSE(contains(xgrammar_unsupported_features(inputs),
+                        "native_topology_requires_single_device"));
+}
+
 TEST(XGrammarSupportTest, ChannelMigratedSpeculativeAlgorithmsAreSupported) {
   for (const char* algorithm :
        {"MTP", "dflash", "dflash2", "DSpark", "suffix"}) {
@@ -115,9 +132,10 @@ TEST(XGrammarSupportTest, RoutingCacheAndDFlash2StaySupportedTogether) {
 
 class CacheTestTokenizer final : public Tokenizer {
  public:
-  size_t vocab_size() const override { return 6; }
+  size_t vocab_size() const override { return 13; }
   bool get_constraint_vocab(std::vector<std::string>* pieces) const override {
-    *pieces = {"A", "B", "-", "1", "x", ""};
+    *pieces = {
+        "A", "B", "-", "1", "x", "", "{", "}", "<", "/", "think", ">", "\n"};
     return true;
   }
 };
@@ -214,6 +232,49 @@ TEST(XGrammarSupportTest, EbnfSpecsRebuildThroughTheMachineCache) {
   EXPECT_FALSE(error.empty());
 }
 
+TEST(XGrammarSupportTest, WrappedEffectiveEbnfRoundTripsThroughCacheAndReplay) {
+  CacheTestTokenizer tokenizer;
+  const ModelArgs args = cache_test_model_args();
+  std::string error;
+  auto compiler =
+      XGrammarCompiler::create(tokenizer, args, /*cache_bytes=*/0, error);
+  ASSERT_NE(compiler, nullptr) << error;
+  const GrammarSpec response = {GrammarSpec::Type::REGEX, "AB", false};
+  GrammarSpec effective;
+  ASSERT_NE(compiler->compile_thinking_response(
+                response, "</think>", effective, error),
+            nullptr)
+      << error;
+  ASSERT_EQ(effective.type, GrammarSpec::Type::EBNF);
+
+  XGrammarMachineCache cache(tokenizer, args);
+  auto machine = cache.get(effective, error);
+  ASSERT_NE(machine, nullptr) << error;
+  const std::vector<int32_t> history = {
+      4, 8, 9, 10, 11, 12, 0};  // thinking + marker + separator + "A"
+  ConstraintState state = machine->replay(history, /*reasoning_phase=*/false);
+  ASSERT_TRUE(machine->is_valid(state));
+  EXPECT_FALSE(machine->is_complete(state));
+  EXPECT_TRUE(machine->can_accept(state, /*token_id=*/1));   // "B"
+  EXPECT_FALSE(machine->can_accept(state, /*token_id=*/4));  // "x"
+  EXPECT_FALSE(machine->can_accept(state, /*token_id=*/5));  // EOS before "B"
+  ASSERT_TRUE(machine->advance(state, /*token_id=*/1, HaltPolicy::RESPECT));
+  ASSERT_TRUE(machine->is_complete(state));
+
+  const ConstraintSnapshot snapshot = machine->snapshot(state);
+  ASSERT_NE(snapshot.grammar_spec, nullptr);
+  EXPECT_EQ(snapshot.grammar_spec->type, GrammarSpec::Type::EBNF);
+  EXPECT_EQ(snapshot.grammar_spec->source, effective.source);
+  EXPECT_EQ(snapshot.token_ids,
+            std::vector<int32_t>({4, 8, 9, 10, 11, 12, 0, 1}));
+  ASSERT_EQ(cache.get(*snapshot.grammar_spec, error), machine) << error;
+  ConstraintState restored = machine->restore(snapshot);
+  EXPECT_TRUE(machine->is_valid(restored));
+  EXPECT_TRUE(machine->is_complete(restored));
+  EXPECT_EQ(machine->fingerprint(restored), machine->fingerprint(state));
+  EXPECT_TRUE(machine->can_accept(restored, /*token_id=*/5));
+}
+
 TEST(XGrammarSupportTest, HashCollidingSpecsAreCachedNotRecompiled) {
   CacheTestTokenizer tokenizer;
   // Force every spec onto one key so the two sources collide the way two
@@ -265,6 +326,49 @@ TEST(XGrammarSupportTest, CompilerRejectsOversizedSourcesAndVocabulary) {
             nullptr);
   EXPECT_FALSE(error.empty());
 }
+TEST(XGrammarSupportTest, CompilerFactoryFailureAlwaysReportsAReason) {
+  // The factory is the only producer of XGrammarCompiler handles and callers
+  // surface `error` verbatim to the client, so every nullptr return must carry
+  // a reason: the request-level message must never degrade to a generic one.
+  std::string error;
+
+  class NoVocabTokenizer final : public Tokenizer {
+   public:
+    size_t vocab_size() const override { return 13; }
+    bool get_constraint_vocab(std::vector<std::string>*) const override {
+      return false;
+    }
+  };
+  NoVocabTokenizer no_vocab;
+  error.clear();
+  EXPECT_EQ(XGrammarCompiler::create(no_vocab,
+                                     cache_test_model_args(),
+                                     /*cache_bytes=*/0,
+                                     error),
+            nullptr);
+  EXPECT_FALSE(error.empty());
+
+  CacheTestTokenizer tokenizer;
+  // Model vocabulary smaller than the tokenizer vocabulary.
+  ModelArgs small_args = cache_test_model_args();
+  small_args.vocab_size(5);
+  error.clear();
+  EXPECT_EQ(
+      XGrammarCompiler::create(tokenizer, small_args, /*cache_bytes=*/0, error),
+      nullptr);
+  EXPECT_FALSE(error.empty());
+
+  // Stop token outside the model vocabulary.
+  ModelArgs bad_stop_args = cache_test_model_args();
+  bad_stop_args.eos_token_id(99);
+  error.clear();
+  EXPECT_EQ(XGrammarCompiler::create(tokenizer,
+                                     bad_stop_args,
+                                     /*cache_bytes=*/0,
+                                     error),
+            nullptr);
+  EXPECT_FALSE(error.empty());
+}
 #else
 TEST(XGrammarSupportTest, CompilerFactoryFailsExplicitlyWithoutXgrammar) {
   CacheTestTokenizer tokenizer;
@@ -279,4 +383,23 @@ TEST(XGrammarSupportTest, CompilerFactoryFailsExplicitlyWithoutXgrammar) {
 #endif
 
 }  // namespace
+TEST(XGrammarSupportTest, UnavailableReasonAdviceFollowsJsonOutputCapability) {
+  // With the flag enabled, the advice may point clients at json_object.
+  const std::vector<std::string> unsupported = {
+      "native_topology_requires_"
+      "single_device"};
+  const std::string with_json =
+      xgrammar_unavailable_reason_text(unsupported,
+                                       /*enable_json_object_output=*/true);
+  EXPECT_NE(with_json.find("use json_object (builtin)"), std::string::npos);
+
+  // With the flag disabled, json_object requests are admitted unconstrained
+  // by documented flag semantics, so the advice must not direct clients at
+  // json_object; it names the flag instead.
+  const std::string without_json =
+      xgrammar_unavailable_reason_text(unsupported,
+                                       /*enable_json_object_output=*/false);
+  EXPECT_EQ(without_json.find("use json_object"), std::string::npos);
+  EXPECT_NE(without_json.find("enable_json_object_output"), std::string::npos);
+}
 }  // namespace xllm

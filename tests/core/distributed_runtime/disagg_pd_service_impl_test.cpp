@@ -33,6 +33,8 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/constraint/builtin_json_machine.h"
+#include "core/framework/constraint/xgrammar_machine.h"
 #include "core/scheduler/disagg_pd_scheduler.h"
 #include "core/scheduler/perf_model.h"
 #include "core/util/scope_guard.h"
@@ -48,6 +50,10 @@ namespace {
 
 class FakeTokenizer final : public Tokenizer {
  public:
+  // A zero vocabulary makes JsonObjectGrammar::create_from_tokenizer fail
+  // deterministically ("requires a non-empty tokenizer vocabulary").
+  explicit FakeTokenizer(size_t vocab_size = 14) : vocab_size_(vocab_size) {}
+
   bool encode(const std::string_view& /*text*/,
               std::vector<int32_t>* /*ids*/,
               bool /*add_special_tokens*/) const override {
@@ -68,15 +74,54 @@ class FakeTokenizer final : public Tokenizer {
     NOT_IMPLEMENTED();
   }
 
-  std::string id_to_token(int32_t /*token*/) const override {
-    NOT_IMPLEMENTED();
+  size_t vocab_size() const override { return vocab_size_; }
+
+  std::string id_to_token(int32_t id) const override {
+    static const std::vector<std::string> pieces = {"{",
+                                                    "}",
+                                                    "A",
+                                                    "B",
+                                                    "stop",
+                                                    "",
+                                                    "yes",
+                                                    "",
+                                                    "x",
+                                                    "<",
+                                                    "/",
+                                                    "think",
+                                                    ">",
+                                                    "\n"};
+    return id >= 0 && id < static_cast<int32_t>(pieces.size()) ? pieces[id]
+                                                               : "";
   }
 
-  size_t vocab_size() const override { NOT_IMPLEMENTED(); }
+  bool get_constraint_vocab(std::vector<std::string>* pieces) const override {
+    if (vocab_size_ == 0) {
+      return false;
+    }
+    *pieces = {"{",
+               "}",
+               "A",
+               "B",
+               "stop",
+               "",
+               "yes",
+               "",
+               "x",
+               "<",
+               "/",
+               "think",
+               ">",
+               "\n"};
+    return true;
+  }
 
   std::unique_ptr<Tokenizer> clone() const override {
-    return std::make_unique<FakeTokenizer>();
+    return std::make_unique<FakeTokenizer>(vocab_size_);
   }
+
+ private:
+  size_t vocab_size_;
 };
 
 // Minimal engine for the decode admission path: the failure classes under
@@ -95,7 +140,14 @@ class FakeEngine final : public Engine {
         .n_heads(2)
         .n_kv_heads(1);
     tokenizer_ = std::make_unique<FakeTokenizer>();
+    model_args_.vocab_size(14).eos_token_id(4);
     block_manager_ = std::make_unique<BlockManagerPool>(options);
+  }
+
+  // Replace the tokenizer after construction so a test can drive the
+  // deterministic grammar-initialization failure path.
+  void set_tokenizer(std::unique_ptr<Tokenizer> tokenizer) {
+    tokenizer_ = std::move(tokenizer);
   }
 
   ForwardOutput step(std::vector<Batch>& /*batch*/) override {
@@ -354,6 +406,174 @@ TEST_F(DisaggPDServiceImplTest, GroupedKvDistinguishesOversizeFromPressure) {
   release.set_reservation_id("temporarily-blocked");
   impl.release_reservation(&release, &released);
   EXPECT_EQ(released.result(), proto::ReleaseReservationResponse::RELEASED);
+}
+
+TEST_F(DisaggPDServiceImplTest, AutoReceivesBuiltinAndXGrammarConstraints) {
+  ScopedConfigValue<std::string> backend_guard(
+      ServiceConfig::get_instance().structured_output_backend(), "auto");
+  ScopedConfigValue<std::string> capability_guard(
+      ServiceConfig::get_instance().xgrammar_unavailable_reason(), "");
+  ScopedConfigValue<bool> json_output_guard(
+      ServiceConfig::get_instance().enable_json_object_output(),
+      /*value=*/true);
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::PREFILL)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest builtin;
+  builtin.set_req_id("auto-builtin");
+  builtin.set_prompt("prompt");
+  builtin.add_prompt_tokens(1);
+  builtin.set_n(1);
+  builtin.set_best_of(1);
+  builtin.set_max_tokens(16);
+  builtin.set_max_context_len(64);
+  builtin.set_seq_capacity(64);
+  builtin.set_eos_token_id(4);
+  builtin.set_offline(true);
+  builtin.set_json_object(true);
+  auto builtin_request = impl.generate_request(builtin);
+  ASSERT_NE(builtin_request, nullptr);
+  EXPECT_NE(dynamic_cast<const BuiltinJsonConstraintMachine*>(
+                builtin_request->state().constraint_machine.get()),
+            nullptr);
+
+#if defined(USE_XGRAMMAR)
+  std::string error;
+  auto compiler = XGrammarCompiler::create(*engine.tokenizer(),
+                                           engine.model_args(),
+                                           /*cache_max_memory_bytes=*/0,
+                                           error);
+  ASSERT_NE(compiler, nullptr) << error;
+  const GrammarSpec response_spec = {GrammarSpec::Type::REGEX, "AB", false};
+  GrammarSpec effective_spec;
+  ASSERT_NE(compiler->compile_thinking_response(
+                response_spec, "</think>", effective_spec, error),
+            nullptr)
+      << error;
+
+  proto::DisaggRequest xgrammar = builtin;
+  xgrammar.set_req_id("auto-xgrammar");
+  xgrammar.set_json_object(false);
+  xgrammar.set_grammar_type(static_cast<int32_t>(effective_spec.type));
+  xgrammar.set_grammar_source(effective_spec.source);
+  auto xgrammar_request = impl.generate_request(xgrammar);
+  ASSERT_NE(xgrammar_request, nullptr);
+  auto machine = std::dynamic_pointer_cast<XGrammarConstraintMachine>(
+      xgrammar_request->state().constraint_machine);
+  ASSERT_NE(machine, nullptr);
+  EXPECT_EQ(xgrammar_request->state().xgrammar_spec.type,
+            GrammarSpec::Type::EBNF);
+  EXPECT_EQ(xgrammar_request->state().xgrammar_spec.source,
+            effective_spec.source);
+
+  const std::vector<int32_t> history = {
+      8, 9, 10, 11, 12, 13, 2};  // thinking + marker + separator + "A"
+  ConstraintState state = machine->replay(history, /*reasoning_phase=*/false);
+  ASSERT_TRUE(machine->is_valid(state));
+  EXPECT_FALSE(machine->is_complete(state));
+  EXPECT_TRUE(machine->can_accept(state, /*token_id=*/3));   // "B"
+  EXPECT_FALSE(machine->can_accept(state, /*token_id=*/0));  // "{"
+  ASSERT_TRUE(machine->advance(state, /*token_id=*/3, HaltPolicy::RESPECT));
+  EXPECT_TRUE(machine->is_complete(state));
+#endif
+}
+
+TEST_F(DisaggPDServiceImplTest, AutoRejectsXGrammarWhenCapabilityUnavailable) {
+  ScopedConfigValue<std::string> backend_guard(
+      ServiceConfig::get_instance().structured_output_backend(), "auto");
+  ScopedConfigValue<std::string> capability_guard(
+      ServiceConfig::get_instance().xgrammar_unavailable_reason(),
+      "unsupported native topology");
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::PREFILL)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest request;
+  request.set_req_id("auto-unavailable");
+  request.set_prompt("prompt");
+  request.add_prompt_tokens(1);
+  request.set_n(1);
+  request.set_best_of(1);
+  request.set_max_tokens(16);
+  request.set_max_context_len(64);
+  request.set_seq_capacity(64);
+  request.set_eos_token_id(4);
+  request.set_offline(true);
+  request.set_grammar_type(static_cast<int32_t>(GrammarSpec::Type::REGEX));
+  request.set_grammar_source("A");
+  bool constraint_rejected = false;
+  EXPECT_EQ(impl.generate_request(request, &constraint_rejected), nullptr);
+  EXPECT_TRUE(constraint_rejected);
+}
+
+TEST_F(DisaggPDServiceImplTest,
+       BuiltinJsonFlagMismatchIsPermanentButOriginalDisabledIsUnconstrained) {
+  ScopedConfigValue<std::string> backend_guard(
+      ServiceConfig::get_instance().structured_output_backend(), "auto");
+  ScopedConfigValue<bool> json_output_guard(
+      ServiceConfig::get_instance().enable_json_object_output(),
+      /*value=*/false);
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::PREFILL)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest migrated;
+  migrated.set_req_id("prefill-enabled-decode-disabled");
+  migrated.set_prompt("prompt");
+  migrated.add_prompt_tokens(1);
+  migrated.set_n(1);
+  migrated.set_best_of(1);
+  migrated.set_max_tokens(16);
+  migrated.set_max_context_len(64);
+  migrated.set_seq_capacity(64);
+  migrated.set_eos_token_id(4);
+  migrated.set_offline(true);
+  // A true transported flag proves prefill admitted a constrained request.
+  migrated.set_json_object(true);
+  proto::DisaggRequests requests;
+  *requests.add_reqs() = migrated;
+  proto::DisaggResponses responses;
+  impl.decode_recv_new_requests(&requests, &responses);
+  ASSERT_EQ(responses.resps_size(), 1);
+  EXPECT_EQ(responses.resps(0).status_code(),
+            kDecodeConstraintRejectedStatusCode)
+      << "dropping a migrated builtin constraint must be permanently rejected";
+
+  proto::DisaggRequest originally_disabled = migrated;
+  originally_disabled.set_req_id("originally-disabled");
+  originally_disabled.set_json_object(false);
+  bool constraint_rejected = false;
+  auto accepted =
+      impl.generate_request(originally_disabled, &constraint_rejected);
+  ASSERT_NE(accepted, nullptr);
+  EXPECT_FALSE(constraint_rejected);
+  EXPECT_EQ(accepted->state().constraint_machine, nullptr);
+  EXPECT_FALSE(accepted->state().sampling_param.json_object);
 }
 
 TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
@@ -625,4 +845,55 @@ TEST_F(DisaggPDServiceImplTest,
 }
 
 }  // namespace
+TEST_F(DisaggPDServiceImplTest,
+       DeterministicGrammarInitFailureIsPermanentlyRejected) {
+  // A migrated json_object request whose builtin grammar fails to build for
+  // the local tokenizer is a deterministic failure: the prefill scheduler
+  // must see the permanent-rejection status instead of requeueing the
+  // request against the same decode instance forever.
+  ScopedConfigValue<std::string> backend_guard(
+      ServiceConfig::get_instance().structured_output_backend(), "auto");
+  ScopedConfigValue<bool> json_output_guard(
+      ServiceConfig::get_instance().enable_json_object_output(),
+      /*value=*/true);
+
+  // A zero-vocabulary FakeTokenizer makes JsonObjectGrammar::
+  // create_from_tokenizer fail deterministically
+  // ("requires a non-empty tokenizer vocabulary").
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  engine.set_tokenizer(std::make_unique<FakeTokenizer>(/*vocab_size=*/0));
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::PREFILL)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  DisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest migrated;
+  migrated.set_req_id("deterministic-init-failure");
+  migrated.set_prompt("prompt");
+  migrated.add_prompt_tokens(1);
+  migrated.set_n(1);
+  migrated.set_best_of(1);
+  migrated.set_max_tokens(16);
+  migrated.set_max_context_len(64);
+  migrated.set_seq_capacity(64);
+  migrated.set_eos_token_id(4);
+  migrated.set_offline(true);
+  migrated.set_json_object(true);
+  proto::DisaggRequests requests;
+  *requests.add_reqs() = migrated;
+  proto::DisaggResponses responses;
+  impl.decode_recv_new_requests(&requests, &responses);
+  ASSERT_EQ(responses.resps_size(), 1);
+  EXPECT_EQ(responses.resps(0).status_code(),
+            kDecodeConstraintRejectedStatusCode)
+      << "a deterministic grammar init failure must be a permanent "
+         "rejection, not a retryable error";
+}
+
 }  // namespace xllm

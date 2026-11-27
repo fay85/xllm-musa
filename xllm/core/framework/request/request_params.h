@@ -30,6 +30,7 @@ limitations under the License.
 #include "completion.pb.h"
 #include "core/common/macros.h"
 #include "core/common/types.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/observability/request_observation_collector.h"
 #include "embedding.pb.h"
 #include "multimodal.pb.h"
@@ -47,6 +48,14 @@ enum class ResponseFormatType : int8_t {
   REGEX = 3,
   EBNF = 4,
 };
+
+enum class StructuredOutputRoute : int8_t { NONE, BUILTIN, XGRAMMAR };
+
+// Pure per-request routing. Runtime capability is deliberately not an input:
+// auto never moves json_object between backends when XGrammar is unavailable.
+StructuredOutputRoute resolve_structured_output_route(
+    StructuredOutputMode mode,
+    ResponseFormatType format);
 
 // Defined in core/framework/sampling/sampling_params.h and
 // core/framework/request/request_state.h respectively. Forward-declared here so

@@ -476,10 +476,21 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
+  // Only a template that explicitly rendered the reasoning phase may leave the
+  // thinking region unconstrained. A multimodal template without a mode marker
+  // keeps the previous plain-grammar compilation: guessing the phase from the
+  // request switch here would change the constrained body of existing VLM
+  // requests.
+  const bool reasoning_for_compile =
+      generation_mode == ChatTemplateGenerationMode::REASONING;
   std::shared_ptr<const CompiledXGrammar> xgrammar_constraint;
   GrammarSpec response_format_spec;
   if (!structured_output_->build_response_format_constraint(
-          sp, callback, xgrammar_constraint, response_format_spec)) {
+          sp,
+          reasoning_for_compile,
+          callback,
+          xgrammar_constraint,
+          response_format_spec)) {
     return nullptr;
   }
 

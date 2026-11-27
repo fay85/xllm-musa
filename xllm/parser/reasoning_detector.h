@@ -41,6 +41,8 @@ class ReasoningDetector {
 
   ~ReasoningDetector() = default;
 
+  const std::string& think_end_token() const { return think_end_token_; }
+
   // Detects and parses reasoning sections in the provided text. Returns both
   // reasoning content and normal text separately.
   ReasoningResult detect_and_parse(std::string& text);

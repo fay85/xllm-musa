@@ -111,13 +111,24 @@ class LLMRequestFactory final {
                                     const RequestParams& sp,
                                     const OutputCallback& callback) const;
 
-  // Attaches the JSON-object grammar to req_state when requested. Returns
-  // false after firing an error callback on failure.
-  bool apply_json_object_grammar(
-      RequestState& req_state,
+  // Resolves whether generation runs in the thinking phase for this request.
+  // The rendered generation mode wins when the template declares one; without
+  // a template mode the request's thinking switch decides. A template that
+  // declares UNKNOWN is only fatal for the builtin json_object machine, which
+  // needs the phase to pick its grammar variant: every XGrammar route keeps
+  // compiling the plain response grammar instead, matching the baseline.
+  std::optional<bool> resolve_reasoning_enabled(
       const RequestParams& sp,
       std::optional<ChatTemplateGenerationMode> generation_mode,
-      const OutputCallback& callback);
+      bool require_known_mode,
+      std::string& error) const;
+
+  // Attaches the JSON-object grammar to req_state when requested. Returns
+  // false after firing an error callback on failure.
+  bool apply_json_object_grammar(RequestState& req_state,
+                                 const RequestParams& sp,
+                                 bool reasoning_enabled,
+                                 const OutputCallback& callback);
 
   const Tokenizer* tokenizer_ = nullptr;
   const ChatTemplate* chat_template_ = nullptr;

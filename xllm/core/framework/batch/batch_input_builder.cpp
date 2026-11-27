@@ -187,9 +187,11 @@ BatchInputBuilder::BatchInputBuilder(
       input_embeddings_vec_(input_embeddings_vec),
       mm_data_vec_(mm_data_vec),
       args_(args),
-      enable_xgrammar_output_(ServiceConfig::get_instance().use_xgrammar()),
+      enable_xgrammar_output_(
+          ServiceConfig::get_instance().use_xgrammar() ||
+          ServiceConfig::get_instance().use_auto_structured_output()),
       enable_json_object_output_(
-          !enable_xgrammar_output_ &&
+          !ServiceConfig::get_instance().use_xgrammar() &&
           ServiceConfig::get_instance().enable_json_object_output()),
       thread_pool_(thread_pool),
       num_sequences_(sequences.size()),

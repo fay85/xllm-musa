@@ -34,6 +34,7 @@ namespace xllm {
 
 class Tokenizer;
 class ModelArgs;
+struct GrammarSpec;
 
 // Upstream grammar handles share immutable compilation data.
 using CompiledXGrammar = xgrammar::CompiledGrammar;
@@ -67,6 +68,15 @@ class XGrammarCompiler final {
       std::string& error);
   std::shared_ptr<const CompiledXGrammar> compile_ebnf(const std::string& ebnf,
                                                        std::string& error);
+
+  // Wraps any response grammar in free thinking, the detector-provided end
+  // marker, separator whitespace, and the original suffix grammar. The
+  // effective EBNF is both the compiler input and the transported identity.
+  std::shared_ptr<const CompiledXGrammar> compile_thinking_response(
+      const GrammarSpec& response_spec,
+      const std::string& reasoning_end_marker,
+      GrammarSpec& effective_spec,
+      std::string& error);
 
  private:
   std::mutex mutex_;

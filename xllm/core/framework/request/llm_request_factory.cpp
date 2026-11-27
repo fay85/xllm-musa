@@ -214,29 +214,35 @@ bool LLMRequestFactory::validate_prompt_not_finished(
   return false;
 }
 
+std::optional<bool> LLMRequestFactory::resolve_reasoning_enabled(
+    const RequestParams& sp,
+    std::optional<ChatTemplateGenerationMode> generation_mode,
+    bool require_known_mode,
+    std::string& error) const {
+  if (generation_mode.has_value()) {
+    if (generation_mode == ChatTemplateGenerationMode::UNKNOWN) {
+      if (require_known_mode) {
+        error =
+            "JSON object constraint requires a recognizable chat generation "
+            "mode";
+        return std::nullopt;
+      }
+      // A route that does not read the mode keeps the baseline behavior: an
+      // unrecognizable template compiles the plain response grammar instead of
+      // failing the request. Only the thinking wrapper is skipped.
+      return false;
+    }
+    return generation_mode == ChatTemplateGenerationMode::REASONING;
+  }
+  return thinking_mode::is_enabled(
+      sp.chat_template_kwargs, ModelConfig::get_instance().reasoning_parser());
+}
+
 bool LLMRequestFactory::apply_json_object_grammar(
     RequestState& req_state,
     const RequestParams& sp,
-    std::optional<ChatTemplateGenerationMode> generation_mode,
+    bool reasoning_enabled,
     const OutputCallback& callback) {
-  bool reasoning_enabled = false;
-  if (generation_mode.has_value()) {
-    if (generation_mode == ChatTemplateGenerationMode::UNKNOWN) {
-      CALLBACK_WITH_ERROR(
-          StatusCode::INVALID_ARGUMENT,
-          "JSON object constraint requires a recognizable chat generation "
-          "mode",
-          sp.service_request_id,
-          sp.source_xservice_addr);
-      return false;
-    }
-    reasoning_enabled =
-        generation_mode == ChatTemplateGenerationMode::REASONING;
-  } else {
-    reasoning_enabled = thinking_mode::is_enabled(
-        sp.chat_template_kwargs,
-        ModelConfig::get_instance().reasoning_parser());
-  }
   return structured_output_->apply_json_object_grammar(
       req_state, sp, reasoning_enabled, callback);
 }
@@ -264,10 +270,42 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     return nullptr;
   }
 
+  // Resolve the thinking phase before compiling: the XGrammar thought-free
+  // wrapper is part of the grammar itself, so it must be chosen here rather
+  // than after the grammar has already been built.
+  const StructuredOutputRoute route = resolve_structured_output_route(
+      ServiceConfig::get_instance().structured_output_mode(),
+      sp.response_format);
+  // Only the builtin json_object machine consumes the generation mode, and it
+  // is applied exactly when the flag is on and the route is BUILTIN. Every
+  // other structured-output route must keep compiling when the chat template
+  // is unrecognizable.
+  const bool builtin_json_object =
+      route == StructuredOutputRoute::BUILTIN &&
+      ServiceConfig::get_instance().enable_json_object_output();
+  bool reasoning_enabled = false;
+  std::string reasoning_error;
+  if (route != StructuredOutputRoute::NONE) {
+    const std::optional<bool> resolved_reasoning = resolve_reasoning_enabled(
+        sp, generation_mode, builtin_json_object, reasoning_error);
+    if (!resolved_reasoning.has_value()) {
+      callback({Status::invalid_parameter(std::move(reasoning_error),
+                                          "response_format"),
+                sp.service_request_id,
+                sp.source_xservice_addr});
+      return nullptr;
+    }
+    reasoning_enabled = resolved_reasoning.value();
+  }
+
   std::shared_ptr<const CompiledXGrammar> xgrammar_constraint;
   GrammarSpec response_format_spec;
   if (!structured_output_->build_response_format_constraint(
-          sp, callback, xgrammar_constraint, response_format_spec)) {
+          sp,
+          reasoning_enabled,
+          callback,
+          xgrammar_constraint,
+          response_format_spec)) {
     return nullptr;
   }
 
@@ -410,7 +448,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   req_state.include_stop_str_in_output = sp.include_stop_str_in_output;
   req_state.publish_usage = sp.publish_usage;
   if (json_object &&
-      !apply_json_object_grammar(req_state, sp, generation_mode, callback)) {
+      !apply_json_object_grammar(req_state, sp, reasoning_enabled, callback)) {
     return nullptr;
   }
   structured_output_->attach_xgrammar_constraint(

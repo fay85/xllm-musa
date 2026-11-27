@@ -562,6 +562,9 @@ TEST_F(VLMRequestFactoryTest, AttachesBuiltinJsonObjectConstraint) {
 }
 
 TEST_F(VLMRequestFactoryTest, RejectsJsonSchemaOnBuiltinBackend) {
+  // auto is the default now, so the builtin premise must be stated: the case
+  // covers a backend that cannot serve json_schema.
+  ServiceConfig::get_instance().structured_output_backend("builtin");
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams sp;

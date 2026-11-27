@@ -39,6 +39,19 @@ class DetectorRegistry {
 
   bool has_detector(const std::string& parser_name) const;
 
+  // Think-end marker of a registered parser, or nullptr when the parser is
+  // unknown. Grammar composition only needs the boundary, so this reads the
+  // registry without constructing a ReasoningDetector.
+  const std::string* think_end_token(const std::string& parser_name) const;
+
+  // True when the parser's reasoning boundary is the standard </think>, the
+  // only shape the builtin json_object reasoning grammar understands.
+  bool uses_standard_reasoning_boundary(const std::string& parser_name) const;
+
+  // True when the parser forces the reasoning phase regardless of the request
+  // switch.
+  bool default_forces_reasoning(const std::string& parser_name) const;
+
   // Whether this format's generation prompt already opens the think block.
   bool prompt_opens_think(const std::string& parser_name) const;
 

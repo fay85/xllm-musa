@@ -220,6 +220,9 @@ TEST(RequestParamsTest, MultimodalChatPreservesServicePdRouting) {
 TEST(RequestParamsTest, ParsesJsonObjectResponseFormat) {
   const ServiceConfig default_config;
   EXPECT_TRUE(default_config.enable_json_object_output());
+  EXPECT_EQ(default_config.structured_output_backend(), "auto");
+  EXPECT_EQ(default_config.structured_output_mode(),
+            StructuredOutputMode::AUTO);
   ScopedJsonObjectOutput enabled(/*enabled=*/true);
   proto::ChatRequest request;
   request.mutable_response_format()->set_type("json_object");
@@ -707,4 +710,52 @@ TEST(RequestParamsTest, CompletionTokenLookupRejectsInvalidContracts) {
 }
 
 }  // namespace
+TEST(RequestParamsTest, JsonObjectDisablementFollowsBackendSemantics) {
+  ScopedJsonObjectOutput disabled(/*enabled=*/false);
+  for (const std::string backend : {"builtin", "auto", "xgrammar"}) {
+    ScopedBackend scoped(backend);
+    proto::ChatRequest request;
+    request.mutable_response_format()->set_type("json_object");
+
+    const RequestParams params(request, "", "");
+
+    EXPECT_EQ(params.response_format, ResponseFormatType::NONE) << backend;
+    if (backend == "xgrammar") {
+      EXPECT_FALSE(params.response_format_error.empty());
+    } else {
+      EXPECT_TRUE(params.response_format_error.empty()) << backend;
+    }
+  }
+}
+
+TEST(RequestParamsTest, StructuredOutputRoutingIsDeterministicPerRequest) {
+  for (const ResponseFormatType format : {ResponseFormatType::NONE,
+                                          ResponseFormatType::JSON_OBJECT,
+                                          ResponseFormatType::JSON_SCHEMA,
+                                          ResponseFormatType::REGEX,
+                                          ResponseFormatType::EBNF}) {
+    const StructuredOutputRoute builtin_expected =
+        format == ResponseFormatType::JSON_OBJECT
+            ? StructuredOutputRoute::BUILTIN
+            : StructuredOutputRoute::NONE;
+    const StructuredOutputRoute auto_expected =
+        format == ResponseFormatType::NONE ? StructuredOutputRoute::NONE
+        : format == ResponseFormatType::JSON_OBJECT
+            ? StructuredOutputRoute::BUILTIN
+            : StructuredOutputRoute::XGRAMMAR;
+    const StructuredOutputRoute xgrammar_expected =
+        format == ResponseFormatType::NONE ? StructuredOutputRoute::NONE
+                                           : StructuredOutputRoute::XGRAMMAR;
+    EXPECT_EQ(
+        resolve_structured_output_route(StructuredOutputMode::BUILTIN, format),
+        builtin_expected);
+    EXPECT_EQ(
+        resolve_structured_output_route(StructuredOutputMode::AUTO, format),
+        auto_expected);
+    EXPECT_EQ(
+        resolve_structured_output_route(StructuredOutputMode::XGRAMMAR, format),
+        xgrammar_expected);
+  }
+}
+
 }  // namespace xllm
