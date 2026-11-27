@@ -38,6 +38,30 @@ class DeepseekV41DraftGraph final {
  public:
   using Forward = std::function<torch::Tensor(const DeepseekV41DraftInputs&)>;
 
+  bool has_captured(const torch::Tensor& tokens,
+                    const torch::Tensor& table) const {
+    const Key key{tokens.numel(), table.size(1)};
+    const auto it = entries_.find(key);
+    return it != entries_.end() && it->second->graph != nullptr;
+  }
+
+  torch::Tensor run_dp_lockstep(const torch::Tensor& tokens,
+                                const torch::Tensor& positions,
+                                const std::vector<torch::Tensor>& caches,
+                                const torch::Tensor& table,
+                                int64_t previous_context,
+                                bool any_needs_capture,
+                                const Forward& forward) {
+    Entry& entry = prepare_entry(tokens, positions, caches, table, previous_context);
+    if (any_needs_capture) {
+      capture(entry, forward, /*keep_existing=*/entry.graph != nullptr);
+    }
+    CHECK(entry.graph != nullptr);
+    const DeepseekV41ProfileRange range("V41/DSpark/full_draft_graph_replay");
+    entry.graph->replay();
+    return entry.output;
+  }
+
   torch::Tensor run(const torch::Tensor& tokens,
                     const torch::Tensor& positions,
                     const std::vector<torch::Tensor>& caches,
@@ -97,7 +121,41 @@ class DeepseekV41DraftGraph final {
   };
   using Key = std::tuple<int64_t, int64_t>;
 
-  void capture(Entry& entry, const Forward& forward) {
+  Entry& prepare_entry(const torch::Tensor& tokens,
+                       const torch::Tensor& positions,
+                       const std::vector<torch::Tensor>& caches,
+                       const torch::Tensor& table,
+                       int64_t previous_context) {
+    CHECK_GT(tokens.numel(), 0);
+    CHECK_LE(tokens.numel(), 6);
+    CHECK_EQ(positions.numel(), tokens.numel());
+    CHECK_EQ(caches.size(), 3);
+    CHECK_GE(previous_context, 0);
+    CHECK_EQ(table.dim(), 2);
+    CHECK_EQ(table.size(0), 1);
+    const Key key{tokens.numel(), table.size(1)};
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      auto entry = std::make_unique<Entry>();
+      entry->input.tokens = torch::empty_like(tokens);
+      entry->input.positions = torch::empty_like(positions);
+      entry->input.table = torch::empty_like(table);
+      entry->input.previous_context =
+          torch::empty({1}, tokens.options().dtype(torch::kInt64));
+      entry->input.caches = caches;
+      it = entries_.emplace(key, std::move(entry)).first;
+    }
+    Entry& entry = *it->second;
+    entry.input.tokens.copy_(tokens);
+    entry.input.positions.copy_(positions);
+    entry.input.table.copy_(table);
+    entry.input.previous_context.fill_(previous_context);
+    return entry;
+  }
+
+  void capture(Entry& entry,
+               const Forward& forward,
+               bool keep_existing = false) {
     const DeepseekV41ProfileRange range("V41/DSpark/full_draft_graph_capture");
     const int32_t device_index = entry.input.tokens.get_device();
     std::unique_lock<std::shared_mutex> lock(
@@ -116,11 +174,15 @@ class DeepseekV41DraftGraph final {
       if (!pool_.has_value()) {
         pool_ = at::musa::graph_pool_handle();
       }
-      entry.graph = std::make_unique<MusaGraphHandle>();
-      entry.graph->capture_begin(pool_.value(),
-                                 musaStreamCaptureModeThreadLocal);
-      entry.output = forward(entry.input);
-      entry.graph->capture_end();
+      auto captured_graph = std::make_unique<MusaGraphHandle>();
+      captured_graph->capture_begin(pool_.value(),
+                                    musaStreamCaptureModeThreadLocal);
+      torch::Tensor captured_output = forward(entry.input);
+      captured_graph->capture_end();
+      if (!keep_existing) {
+        entry.graph = std::move(captured_graph);
+        entry.output = std::move(captured_output);
+      }
       capture_stream.synchronize();
       finalize_musa_custom_allreduce_graphs();
       capture_stream.synchronize();

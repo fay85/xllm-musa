@@ -42,6 +42,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/layers/common/rotary_embedding_util.h"
 #include "core/layers/musa/deepseek_v41/batch_metadata.h"
 #include "core/layers/musa/deepseek_v41/decode_graph.h"
+#include "core/layers/musa/deepseek_v41/dp_context.h"
 #include "core/layers/musa/deepseek_v41/engram_embedding.h"
 #include "core/layers/musa/deepseek_v41/engram_hash.h"
 #include "core/layers/musa/deepseek_v41/prefix_checkpoint.h"
@@ -65,13 +66,19 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   explicit DeepseekV41NativeCausalLM(const ModelContext& context)
       : args_(context.get_model_args()),
         options_(context.get_tensor_options()),
+        parallel_args_(context.get_parallel_args()),
         tp_group_(context.get_parallel_args().tp_group_),
-        ep_group_(context.get_parallel_args().moe_ep_group_) {
+        ep_group_(context.get_parallel_args().moe_ep_group_),
+        dp_group_(context.get_parallel_args().dp_local_process_group_) {
     CHECK_EQ(args_.model_type(), "deepseek_v41");
     CHECK(options_.device().type() == torch::kPrivateUse1);
     CHECK_EQ(options_.dtype().toScalarType(), torch::kBFloat16);
-    CHECK_EQ(context.get_parallel_args().cp_size(), 1);
-    CHECK_EQ(context.get_parallel_args().dp_size(), 1);
+    CHECK_EQ(parallel_args_.cp_size(), 1);
+    CHECK(dp_size() == 1 ||
+          (tp_size() == 1 && ep_size() == dp_size() && dp_group_ != nullptr &&
+           ep_group_ != nullptr && dp_group_->world_size() == dp_size() &&
+           dp_group_->rank() == ep_group_->rank()))
+        << "Native V4.1 supports DP1/TP8/EP8 or Pack #9-style DP8-Attn + EP8-MoE";
     CHECK(!ExecutionConfig::get_instance().enable_graph());
     replicated_attention_ =
         util::get_bool_env("XLLM_DSV41_REPLICATED_ATTENTION", false);
@@ -126,7 +133,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK(!decode_21504_bucket_ || full_decode_graph_);
     if (static_decode_) {
       CHECK(!native_dspark_ ||
-            (selective_spec_commit_ && verify_custom_allreduce_))
+            (selective_spec_commit_ &&
+             (verify_custom_allreduce_ || dp_size() > 1)))
           << "Static verification requires selective cache commit and "
              "the validated multirow TP/EP custom communicator";
       CHECK(util::get_bool_env("XLLM_DSV41_DECODE_FUSED_SWA_READ", false));
@@ -153,8 +161,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK_EQ(args_.n_heads() % tp_size(), 0);
     CHECK_EQ(args_.o_groups() % tp_size(), 0);
     CHECK_EQ(args_.n_routed_experts() % ep_size(), 0);
-    CHECK_EQ(ep_size(), context.get_parallel_args().ep_size());
-    CHECK_EQ(tp_size(), context.get_parallel_args().world_size());
+    CHECK_EQ(ep_size(), parallel_args_.ep_size());
+    CHECK_EQ(tp_size() * dp_size(), parallel_args_.world_size());
     const char* cache_mode = std::getenv("XLLM_DSV41_MUSA_ATTENTION_QUANT");
     CHECK(cache_mode != nullptr &&
           std::string_view(cache_mode) == "original_qdq")
@@ -298,7 +306,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     prefill_row_limit_ =
         std::max(selected_rows, layer::kDeepseekV41PrefillTileRows);
     CHECK(prefill_row_limit_ == layer::kDeepseekV41PrefillTileRows ||
-          (is_pd_prefill_mode() && bounded_replay_ && native_dspark_ &&
+          (is_pd_prefill_mode() && bounded_replay_ &&
            util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) &&
            !owner_attention_ && !deep_ep_ll_))
         << "Wide prefill requires the C1 PD P query-partition replay path";
@@ -382,8 +390,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     }
     LOG(INFO) << "Native V4.1 weights ready, expert_format="
               << (has_int4_experts ? "w4afp8_mt" : "original_fp4")
-              << ", layers=" << args_.n_layers() << ", tp=" << tp_size()
-              << ", ep=" << ep_size()
+              << ", layers=" << args_.n_layers() << ", dp=" << dp_size()
+              << ", tp=" << tp_size() << ", ep=" << ep_size()
               << ", engram_layers=" << args_.engram_layer_ids().size();
   }
 
@@ -616,6 +624,68 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const bool cache_only = CacheOnly::active();
     CHECK(!cache_only ||
           (skip_intermediate_ced_ && !batched && !params.is_spec_verify));
+    std::vector<int32_t> dp_token_nums;
+    bool dp_uniform_rows = false;
+    std::optional<layer::DeepseekV41DpStepGuard> dp_guard;
+    bool dp_all_can_graph = false;
+    bool dp_any_needs_capture = false;
+    const bool local_can_graph =
+        decode_graph_ && !batched &&
+        decode_graph_->supports_length(context_length) &&
+        (tokens.numel() == 1 ||
+         (params.is_spec_verify && tokens.numel() <= 6));
+    if (dp_size() > 1) {
+      if (static_cast<int64_t>(params.parallel.dp_global_token_nums.size()) ==
+          dp_size()) {
+        dp_token_nums = params.parallel.dp_global_token_nums;
+      } else {
+        const torch::Tensor local_n = torch::tensor(
+            {static_cast<int32_t>(tokens.numel())},
+            options_.dtype(torch::kInt32));
+        const torch::Tensor all_n =
+            dp_group_->allgather_base_sync(local_n).to(torch::kCPU).contiguous();
+        const int32_t* ptr = all_n.data_ptr<int32_t>();
+        dp_token_nums.assign(ptr, ptr + dp_size());
+      }
+      dp_uniform_rows =
+          tokens.numel() > 0 &&
+          std::all_of(dp_token_nums.begin(),
+                      dp_token_nums.end(),
+                      [&](int32_t n) { return n == tokens.numel(); });
+      dp_guard.emplace(layer::DeepseekV41DpStepContext{
+          &parallel_args_, &dp_token_nums, dp_uniform_rows});
+      if (decode_graph_) {
+        const bool eligible = dp_uniform_rows && local_can_graph;
+        bool captured = false;
+        if (eligible && full_decode_graph_) {
+          layer::DeepseekV41DecodeInputs probe{tokens,
+                                               positions,
+                                               caches,
+                                               swa_table,
+                                               ratio1_table,
+                                               ratio2_table,
+                                               context_length,
+                                               engram_rows,
+                                               mask,
+                                               prepared_embedding};
+          captured = decode_graph_->has_captured(probe);
+        }
+        const torch::Tensor vote = torch::tensor(
+            {static_cast<int32_t>(eligible), static_cast<int32_t>(captured)},
+            options_.dtype(torch::kInt32));
+        const torch::Tensor peers =
+            dp_group_->allgather_base_sync(vote).to(torch::kCPU).contiguous();
+        const int32_t* p = peers.data_ptr<int32_t>();
+        dp_all_can_graph = true;
+        dp_any_needs_capture = false;
+        for (int64_t r = 0; r < dp_size(); ++r) {
+          dp_all_can_graph &= (p[r * 2] != 0);
+          dp_any_needs_capture |= (p[r * 2 + 1] == 0);
+        }
+      }
+    }
+    const bool use_decode_graph =
+        dp_size() > 1 ? dp_all_can_graph : local_can_graph;
     if (batched) {
       CHECK(!auxiliary_) << "DSpark capture currently requires one request";
       hidden = model_->forward_batched_decode(tokens,
@@ -627,10 +697,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                               context_lengths.value(),
                                               engram_rows,
                                               mask);
-    } else if (decode_graph_ &&
-               decode_graph_->supports_length(context_length) &&
-               (tokens.numel() == 1 ||
-                (params.is_spec_verify && tokens.numel() <= 6))) {
+    } else if (use_decode_graph) {
       layer::DeepseekV41DecodeInputs input{tokens,
                                            positions,
                                            caches,
@@ -641,24 +708,27 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                            engram_rows,
                                            mask,
                                            prepared_embedding};
-      hidden = decode_graph_->run(
-          input,
-          full_decode_graph_,
-          [this](const layer::DeepseekV41DecodeInputs& value,
-                 int64_t capacity) {
-            return model_->forward_with_capture(value.tokens,
-                                                value.positions,
-                                                value.caches,
-                                                value.swa_table,
-                                                value.ratio1_table,
-                                                value.ratio2_table,
-                                                value.context_length,
-                                                value.engram_rows,
-                                                value.engram_mask,
-                                                auxiliary_.get(),
-                                                capacity,
-                                                value.prepared_embedding);
-          });
+      auto run_fn = [this](const layer::DeepseekV41DecodeInputs& value,
+                           int64_t capacity) {
+        return model_->forward_with_capture(value.tokens,
+                                            value.positions,
+                                            value.caches,
+                                            value.swa_table,
+                                            value.ratio1_table,
+                                            value.ratio2_table,
+                                            value.context_length,
+                                            value.engram_rows,
+                                            value.engram_mask,
+                                            auxiliary_.get(),
+                                            capacity,
+                                            value.prepared_embedding);
+      };
+      if (dp_size() > 1 && full_decode_graph_) {
+        hidden = decode_graph_->run_dp_lockstep(
+            input, dp_any_needs_capture, run_fn);
+      } else {
+        hidden = decode_graph_->run(input, full_decode_graph_, run_fn);
+      }
     } else {
       hidden = model_->forward_with_capture(tokens,
                                             positions,
@@ -1334,6 +1404,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     }
   }
 
+  int64_t dp_size() const { return parallel_args_.dp_size(); }
+
   int64_t tp_size() const {
     return tp_group_ == nullptr ? 1 : tp_group_->world_size();
   }
@@ -1461,6 +1533,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     moe.dense =
         index < args_.first_k_dense_replace() ||
         (args_.moe_layer_freq() > 1 && index % args_.moe_layer_freq() != 0);
+    moe.dp_moe = !moe.dense && dp_size() > 1;
     moe.shared_expert_tp_reduce = !moe.dense && shared_expert_tp_reduce_;
     moe.gate_cache_fp32_weight = !moe.dense && gate_cache_fp32_weight_;
     moe.gate_bf16_fp32_projection =
@@ -1764,9 +1837,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
 
   ModelArgs args_;
   torch::TensorOptions options_;
+  ParallelArgs parallel_args_;
   // Framework-owned groups live through the model worker.
   ProcessGroup* tp_group_;
   ProcessGroup* ep_group_;
+  ProcessGroup* dp_group_;
   bool decode_ep_custom_allreduce_ = false;
   bool verify_custom_allreduce_ = false;
   bool decode_ffn_tail_graph_ = false;

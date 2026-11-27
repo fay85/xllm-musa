@@ -19,6 +19,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model_context.h"
+#include "core/layers/musa/deepseek_v41/dp_context.h"
 #include "core/layers/musa/deepseek_v41/draft_graph.h"
 #include "core/layers/musa/deepseek_v41/draft_model.h"
 #include "core/layers/musa/deepseek_v41/markov_head.h"
@@ -34,8 +35,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
   explicit DeepseekV41NativeDraftCausalLM(const ModelContext& context)
       : args_(context.get_model_args()),
         options_(context.get_tensor_options()),
+        parallel_args_(context.get_parallel_args()),
         tp_group_(context.get_parallel_args().tp_group_),
-        ep_group_(context.get_parallel_args().moe_ep_group_) {
+        ep_group_(context.get_parallel_args().moe_ep_group_),
+        dp_group_(context.get_parallel_args().dp_local_process_group_) {
     CHECK(util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false));
     CHECK_EQ(args_.model_type(), "deepseek_v41_dspark");
     CHECK(context.get_speculative_runtime_config().is_draft_engine);
@@ -43,9 +46,15 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     CHECK_EQ(args_.n_routed_experts(), args_.dspark_n_routed_experts());
     CHECK_EQ(args_.num_experts_per_tok(), args_.dspark_num_experts_per_tok());
     CHECK_EQ(args_.n_routed_experts() % ep_size(), 0);
-    CHECK_EQ(args_.n_heads() / tp_size(), 8);
-    CHECK_EQ(context.get_parallel_args().cp_size(), 1);
-    CHECK_EQ(context.get_parallel_args().dp_size(), 1);
+    CHECK_EQ(args_.n_heads() % tp_size(), 0);
+    CHECK(args_.n_heads() / tp_size() == 8 ||
+          args_.n_heads() / tp_size() == 64);
+    CHECK_EQ(parallel_args_.cp_size(), 1);
+    CHECK(dp_size() == 1 ||
+          (tp_size() == 1 && ep_size() == dp_size() && dp_group_ != nullptr &&
+           ep_group_ != nullptr && dp_group_->world_size() == dp_size() &&
+           dp_group_->rank() == ep_group_->rank()))
+        << "Native V4.1 DSpark supports DP1/TP8/EP8 or DP8-Attn + EP8-MoE";
     CHECK_EQ(args_.hc_mult(), 4);
     CHECK_EQ(args_.markov_rank(), 256);
     CHECK(options_.device().type() == torch::kPrivateUse1);
@@ -77,7 +86,8 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     static_draft_ = util::get_bool_env("XLLM_DSV41_STATIC_DRAFT", false);
     full_draft_graph_ =
         util::get_bool_env("XLLM_DSV41_FULL_DRAFT_GRAPH", false);
-    CHECK(!full_draft_graph_ || (static_draft_ && draft_custom_allreduce_));
+    CHECK(!full_draft_graph_ ||
+          (static_draft_ && (draft_custom_allreduce_ || dp_size() > 1)));
     markov_fp32_logits_ =
         util::get_bool_env("XLLM_DSV41_MARKOV_FP32_LOGITS", false);
     draft_small_commit_ =
@@ -190,23 +200,79 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     }
     const torch::Tensor table =
         params.multi_block_tables[0].to(device(), /*non_blocking=*/true);
+    std::vector<int32_t> dp_token_nums;
+    bool dp_uniform_rows = false;
+    std::optional<layer::DeepseekV41DpStepGuard> dp_guard;
+    bool dp_all_can_graph = false;
+    bool dp_any_needs_capture = false;
+    if (dp_size() > 1) {
+      if (static_cast<int64_t>(params.parallel.dp_global_token_nums.size()) ==
+          dp_size()) {
+        dp_token_nums = params.parallel.dp_global_token_nums;
+      } else {
+        const torch::Tensor local_n = torch::tensor(
+            {static_cast<int32_t>(tokens.numel())},
+            options_.dtype(torch::kInt32));
+        const torch::Tensor all_n =
+            dp_group_->allgather_base_sync(local_n).to(torch::kCPU).contiguous();
+        const int32_t* ptr = all_n.data_ptr<int32_t>();
+        dp_token_nums.assign(ptr, ptr + dp_size());
+      }
+      dp_uniform_rows =
+          tokens.numel() > 0 &&
+          std::all_of(dp_token_nums.begin(),
+                      dp_token_nums.end(),
+                      [&](int32_t n) { return n == tokens.numel(); });
+      dp_guard.emplace(layer::DeepseekV41DpStepContext{
+          &parallel_args_, &dp_token_nums, dp_uniform_rows});
+      if (static_draft_) {
+        const bool eligible = dp_uniform_rows && tokens.numel() <= 6;
+        const bool captured =
+            eligible && full_draft_graph_ &&
+            draft_graph_->has_captured(tokens, table);
+        const torch::Tensor vote = torch::tensor(
+            {static_cast<int32_t>(eligible), static_cast<int32_t>(captured)},
+            options_.dtype(torch::kInt32));
+        const torch::Tensor peers =
+            dp_group_->allgather_base_sync(vote).to(torch::kCPU).contiguous();
+        const int32_t* p = peers.data_ptr<int32_t>();
+        dp_all_can_graph = true;
+        dp_any_needs_capture = false;
+        for (int64_t r = 0; r < dp_size(); ++r) {
+          dp_all_can_graph &= (p[r * 2] != 0);
+          dp_any_needs_capture |= (p[r * 2 + 1] == 0);
+        }
+      }
+    }
     torch::Tensor hidden;
-    if (static_draft_) {
-      hidden =
-          draft_graph_->run(tokens,
-                            positions,
-                            swa_caches(caches),
-                            table,
-                            kv.value() - q.value(),
-                            full_draft_graph_,
-                            [this](const layer::DeepseekV41DraftInputs& input) {
-                              return model_->forward(input.tokens,
-                                                     input.positions,
-                                                     input.caches,
-                                                     input.table,
-                                                     /*previous_context=*/0,
-                                                     input.previous_context);
-                            });
+    const bool use_draft_graph =
+        dp_size() > 1 ? dp_all_can_graph : static_draft_;
+    if (use_draft_graph) {
+      auto run_fn = [this](const layer::DeepseekV41DraftInputs& input) {
+        return model_->forward(input.tokens,
+                               input.positions,
+                               input.caches,
+                               input.table,
+                               /*previous_context=*/0,
+                               input.previous_context);
+      };
+      if (dp_size() > 1 && full_draft_graph_) {
+        hidden = draft_graph_->run_dp_lockstep(tokens,
+                                               positions,
+                                               swa_caches(caches),
+                                               table,
+                                               kv.value() - q.value(),
+                                               dp_any_needs_capture,
+                                               run_fn);
+      } else {
+        hidden = draft_graph_->run(tokens,
+                                   positions,
+                                   swa_caches(caches),
+                                   table,
+                                   kv.value() - q.value(),
+                                   full_draft_graph_,
+                                   run_fn);
+      }
     } else {
       hidden = model_->forward(
           tokens, positions, swa_caches(caches), table, kv.value() - q.value());
@@ -340,6 +406,8 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                     : std::filesystem::is_regular_file(value));
     return value;
   }
+  int64_t dp_size() const { return parallel_args_.dp_size(); }
+
   int64_t tp_size() const {
     return tp_group_ == nullptr ? 1 : tp_group_->world_size();
   }
@@ -386,6 +454,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     moe.w4a8_valid_prefix_swiglu =
         util::get_bool_env("XLLM_DSV41_W4A8_VALID_PREFIX_SWIGLU", false);
     moe.dense = false;
+    moe.dp_moe = dp_size() > 1;
     moe.first_expert = (ep_group_ == nullptr ? 0 : ep_group_->rank()) *
                        (args_.n_routed_experts() / ep_size());
     moe.topk = args_.num_experts_per_tok();
@@ -555,8 +624,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
 
   ModelArgs args_;
   torch::TensorOptions options_;
+  ParallelArgs parallel_args_;
   ProcessGroup* tp_group_;
   ProcessGroup* ep_group_;
+  ProcessGroup* dp_group_;
   std::string w4a8_path_;
   std::string dense_prequant_path_;
   std::string mhc_path_;
