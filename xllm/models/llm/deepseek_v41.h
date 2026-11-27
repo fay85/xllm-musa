@@ -33,9 +33,9 @@ namespace xllm {
 
 // DeepSeek V4.1 Flash config.json -> ModelArgs loader plus its args policy.
 //
-// deepseek_v41 is a TORCH-only, python-impl model (like glm5_next): this
-// header registers ONLY the args loader and the "llm" model backend; the
-// CausalLM is built by PyCausalLM via xllm.python.models.deepseek_v41.
+// Shared V4.1 arguments for PyCausalLM and the MUSA native CausalLM. This
+// header registers the args loader and backend; the native factory is
+// registered only for MUSA in models/llm/musa/deepseek_v41_native.h.
 //
 // The V4.1 HF config keeps model_type / dtype / token ids / image_token_id at
 // the root and nests every text-side field under "text_config" (verified
@@ -114,6 +114,17 @@ inline void validate_deepseek_v41_args(const ModelArgs& args,
   CHECK_GT(args.window_size(), 0)
       << "deepseek_v41 config window_size/sliding_window must be > 0, got "
       << args.window_size();
+  if (!args.engram_layer_ids().empty()) {
+    CHECK_GT(args.engram_max_ngram_size(), 0)
+        << "deepseek_v41 config engram_max_ngram_size must be > 0 when "
+           "engram_layer_ids is enabled, got "
+        << args.engram_max_ngram_size();
+    CHECK_LE(args.engram_max_ngram_size() - 1, args.window_size())
+        << "deepseek_v41 config engram_max_ngram_size - 1 must fit within "
+           "window_size/sliding_window; got engram_max_ngram_size="
+        << args.engram_max_ngram_size()
+        << ", window_size=" << args.window_size();
+  }
   // SWA group chunk width is taken from window_size while the device block
   // width is taken from block_size; anchoring the two (equality) is pending
   // confirmation of the online config's window_size, so only block_size is
@@ -182,6 +193,52 @@ inline void validate_deepseek_v41_args(const ModelArgs& args,
   CHECK_GT(args.compress_rope_theta(), 0.0f)
       << "deepseek_v41 requires positive compress_rope_theta, got "
       << args.compress_rope_theta();
+
+  // Vision is optional, but once the checkpoint declares vision layers every
+  // dimension needed to build the ViT/aligner must be present. Leaving one at
+  // its loader default would otherwise fail much later in the Python model or
+  // silently produce a zero-sized tower.
+  if (args.mm_num_hidden_layers() > 0) {
+    CHECK_GE(args.image_token_id(), 0)
+        << "deepseek_v41 vision requires image_token_id >= 0, got "
+        << args.image_token_id();
+    CHECK_GT(args.mm_hidden_size(), 0)
+        << "deepseek_v41 vision requires mm_hidden_size > 0, got "
+        << args.mm_hidden_size();
+    CHECK_GT(args.mm_num_attention_heads(), 0)
+        << "deepseek_v41 vision requires mm_num_attention_heads > 0, got "
+        << args.mm_num_attention_heads();
+    CHECK_GT(args.mm_head_dim(), 0)
+        << "deepseek_v41 vision requires mm_head_dim > 0, got "
+        << args.mm_head_dim();
+    CHECK_GT(args.mm_intermediate_size(), 0)
+        << "deepseek_v41 vision requires mm_intermediate_size > 0, got "
+        << args.mm_intermediate_size();
+    CHECK_GT(args.mm_patch_size(), 0)
+        << "deepseek_v41 vision requires mm_patch_size > 0, got "
+        << args.mm_patch_size();
+    CHECK_GT(args.mm_image_patch_size(), 0)
+        << "deepseek_v41 vision requires mm_image_patch_size > 0, got "
+        << args.mm_image_patch_size();
+    CHECK_GT(args.mm_num_channels(), 0)
+        << "deepseek_v41 vision requires mm_num_channels > 0, got "
+        << args.mm_num_channels();
+    CHECK_GT(args.mm_downsample_ratio(), 0)
+        << "deepseek_v41 vision requires mm_downsample_ratio > 0, got "
+        << args.mm_downsample_ratio();
+    CHECK_GT(args.mm_projection_dim(), 0)
+        << "deepseek_v41 vision requires mm_projection_dim > 0, got "
+        << args.mm_projection_dim();
+    CHECK_GT(args.mm_rope_theta(), 0.0f)
+        << "deepseek_v41 vision requires mm_rope_theta > 0, got "
+        << args.mm_rope_theta();
+    CHECK_GE(args.mm_image_min_pixels(), 0)
+        << "deepseek_v41 vision requires mm_image_min_pixels >= 0, got "
+        << args.mm_image_min_pixels();
+    CHECK_GE(args.mm_image_max_tokens(), 0)
+        << "deepseek_v41 vision requires mm_image_max_tokens >= 0, got "
+        << args.mm_image_max_tokens();
+  }
 }
 
 inline bool load_deepseek_v41_model_args(const JsonReader& json,
@@ -218,6 +275,8 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
               "text_config.num_experts_per_tok",
               args->n_activated_experts());
   LOAD_ARG_OR(n_shared_experts, "text_config.n_shared_experts", 1);
+  LOAD_ARG_OR(first_k_dense_replace, "text_config.first_k_dense_replace", 0);
+  LOAD_ARG_OR(moe_layer_freq, "text_config.moe_layer_freq", 1);
   LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 2304);
   LOAD_ARG_OR(routed_scaling_factor, "text_config.routed_scaling_factor", 1.5f);
   LOAD_ARG_OR(scoring_func, "text_config.scoring_func", "sqrtsoftplus");
@@ -341,14 +400,43 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   // -1 = no image tokens (text-only run); the released config sets 129264.
   LOAD_ARG_OR(image_token_id, "image_token_id", -1);
 
+  // --------------------------------------------------------------------------
+  // Vision tower (DeepSeek-V4.1-Flash vision). Read from vision_config.* so the
+  // Python vision model can build the ViT + aligner. All mm_* accessors are
+  // reflected into the Python config dict under the same names. Defaults keep
+  // mm_num_hidden_layers == 0 for text-only checkpoints, which disables vision.
+  // --------------------------------------------------------------------------
+  LOAD_ARG_OR(mm_num_hidden_layers, "vision_config.num_hidden_layers", 0);
+  LOAD_ARG_OR(mm_hidden_size, "vision_config.hidden_size", 0);
+  LOAD_ARG_OR(mm_num_attention_heads, "vision_config.num_attention_heads", 0);
+  LOAD_ARG_OR(mm_intermediate_size, "vision_config.intermediate_size", 0);
+  LOAD_ARG_OR(mm_patch_size, "vision_config.patch_size", 0);
+  // Image-preprocessor contract: patch size (also mirrored into the generic
+  // mm_image_patch_size the processor reads), pixel floor and LLM-token budget.
+  LOAD_ARG_OR(mm_image_patch_size, "vision_config.patch_size", 0);
+  LOAD_ARG_OR(mm_image_min_pixels, "vision_config.min_pixels", 0);
+  LOAD_ARG_OR(mm_image_max_tokens, "vision_config.max_image_tokens", 0);
+  // vision_config has no channel field; the patch-embed weight is
+  // [hidden, patch*patch*3], so 3 is the released contract.
+  LOAD_ARG_OR(mm_num_channels, "vision_config.num_channels", 3);
+  // Aligner output dim == text hidden (vision features are projected back to
+  // the language-model width, 5120 for the released config).
+  LOAD_ARG_OR(
+      mm_projection_dim, "text_config.hidden_size", args->hidden_size());
+  LOAD_ARG_OR(mm_rope_theta, "vision_config.rope_theta", 10000.0f);
+  LOAD_ARG_OR(mm_downsample_ratio, "vision_config.downsample_ratio", 3);
+  LOAD_ARG_OR_FUNC(mm_head_dim, "vision_config.head_dim", [&] {
+    return args->mm_num_attention_heads() > 0
+               ? args->mm_hidden_size() / args->mm_num_attention_heads()
+               : int64_t{0};
+  });
+
   process_deepseek_v41_args(args);
   validate_deepseek_v41_args(*args, build_deepseek_v41_args_policy());
   return true;
 }
 
-// Register the deepseek_v41 model backend ("llm"); no C++ CausalLM class is
-// registered because the model runs exclusively through the python executor
-// (--model_impl=python -> PyCausalLM -> xllm.python.models.deepseek_v41).
+// Register the shared deepseek_v41 model backend.
 REGISTER_MODEL_BACKEND(deepseek_v41, "llm");
 
 // register the model args

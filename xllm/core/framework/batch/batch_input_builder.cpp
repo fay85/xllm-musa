@@ -252,6 +252,12 @@ BatchInputBuilder::BatchInputBuilder(
   state_.mtp_bootstrap_row_idxes.reserve(sequences.size());
   if (args_ != nullptr) {
     use_mrope_ = (args_->rope_scaling_rope_type() == "mrope");
+    if (util::is_deepseek_v41_model_type(args_->model_type()) &&
+        !args_->engram_layer_ids().empty()) {
+      const size_t depth =
+          static_cast<size_t>(std::max(args_->engram_max_ngram_size() - 1, 0));
+      state_.engram_lookback_token_ids.reserve(sequences.size() * depth);
+    }
   }
   write_block_ids_.clear();
   state_.batch_forward_type = batch_forward_type;
@@ -675,9 +681,16 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.request_ids.insert(state_.request_ids.end(),
                               state.request_ids.begin(),
                               state.request_ids.end());
+    state_.engram_lookback_token_ids.insert(
+        state_.engram_lookback_token_ids.end(),
+        state.engram_lookback_token_ids.begin(),
+        state.engram_lookback_token_ids.end());
     state_.extra_token_ids.insert(state_.extra_token_ids.end(),
                                   state.extra_token_ids.begin(),
                                   state.extra_token_ids.end());
+    state_.engram_history.insert(state_.engram_history.end(),
+                                 state.engram_history.begin(),
+                                 state.engram_history.end());
     state_.mtp_shifted_token_ids.insert(state_.mtp_shifted_token_ids.end(),
                                         state.mtp_shifted_token_ids.begin(),
                                         state.mtp_shifted_token_ids.end());
@@ -770,6 +783,18 @@ void BatchInputBuilder::process_single_sequence(
   state.num_scheduled_tokens.emplace_back(static_cast<int32_t>(q_seq_len));
   state.num_computed_tokens.emplace_back(
       static_cast<int32_t>(n_kv_cache_tokens));
+  if (args_ != nullptr &&
+      util::is_deepseek_v41_model_type(args_->model_type()) &&
+      !args_->engram_layer_ids().empty()) {
+    CHECK_LE(n_kv_cache_tokens, n_tokens);
+    const int32_t depth = std::max(args_->engram_max_ngram_size() - 1, 0);
+    for (int32_t shift = 1; shift <= depth; ++shift) {
+      state.engram_lookback_token_ids.emplace_back(
+          n_kv_cache_tokens >= static_cast<uint32_t>(shift)
+              ? token_ids[n_kv_cache_tokens - shift]
+              : -1);
+    }
+  }
   state.is_prefilling.emplace_back(
       static_cast<uint8_t>(sequence->is_prefill_stage()));
   state.kv_cache_tokens_nums.emplace_back(n_kv_cache_tokens);
@@ -820,6 +845,41 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
 
   const auto& token_ids = sequence->tokens();
   const uint32_t n_tokens = token_ids.size();
+  if (args_ && !args_->engram_layer_ids().empty() &&
+      !sequence->is_prefill_stage() &&
+      !sequence->is_engram_history_restored() &&
+      n_kv_cache_tokens >= sequence->num_prompt_tokens()) {
+    const int32_t depth = std::max(args_->engram_max_ngram_size() - 1, 0);
+    const uint32_t start =
+        n_kv_cache_tokens -
+        std::min(n_kv_cache_tokens, static_cast<uint32_t>(depth));
+    const Slice<Block> blocks = sequence->kv_state().blocks(BlockType::SWA);
+    const size_t history_begin = state.engram_history.size();
+    const auto live_block =
+        std::find_if(blocks.begin(), blocks.end(), [](const Block& block) {
+          return block.is_valid();
+        });
+    if (live_block != blocks.end() && live_block->size() > 0) {
+      const uint32_t block_size = live_block->size();
+      for (uint32_t position = start; position < n_kv_cache_tokens;
+           ++position) {
+        CHECK_LT(position, n_tokens)
+            << "Engram history position exceeds sequence token count";
+        const Block& block = blocks[(position / block_size) % blocks.size()];
+        if (!block.is_valid()) {
+          continue;
+        }
+        const int64_t slot = static_cast<int64_t>(block.id()) * block_size +
+                             position % block_size;
+        CHECK_LE(slot, std::numeric_limits<int32_t>::max());
+        state.engram_history.emplace_back(static_cast<int32_t>(slot));
+        state.engram_history.emplace_back(token_ids[position]);
+      }
+    }
+    if (state.engram_history.size() > history_begin) {
+      sequence->mark_engram_history_restored();
+    }
+  }
   const auto& sample_slots = sequence->sample_slots();
   size_t sample_slot_idx = 0;
 
@@ -1292,7 +1352,10 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
         input_params.embedding.linear_state_read_ids, torch::kInt);
   }
   input_params.embedding.request_ids = std::move(state_.request_ids);
+  input_params.embedding.engram_lookback_token_ids =
+      std::move(state_.engram_lookback_token_ids);
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
+  input_params.embedding.engram_history = std::move(state_.engram_history);
   if (!state_.mtp_shifted_token_ids.empty()) {
     // Write both the upstream "root" path (consumed by non-CP MTP code paths
     // and by the existing shm serializer) and the CP-specific embedding path

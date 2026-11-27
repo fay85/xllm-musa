@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gflags/gflags.h>
 #include <glog/logging.h>
+#include "core/util/env_var.h"
 #include <unistd.h>
 
 #include <array>
@@ -657,12 +658,23 @@ Master::Master(const Options& options, EngineType type)
     const bool v41_speculative_requested =
         options_.num_speculative_tokens() > 0 ||
         !options_.draft_model_path().value_or("").empty();
-    CHECK(!v41_speculative_requested)
-        << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "
-           "(C1/C2) is not implemented in the speculative path.";
-    CHECK(!options_.enable_disagg_pd())
-        << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
-           "TOKEN KV (C1/C2) transfer path is not implemented.";
+    if (v41_speculative_requested) {
+      const std::string model_impl = ModelConfig::get_instance().model_impl();
+      const bool native_musa =
+          Platform::is_musa() &&
+          util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
+      CHECK(SpeculativeConfig::is_v41_dspark_spec(
+          model_impl, options_.speculative_algorithm(), native_musa))
+          << "V4.1 requires Python DSpark or explicit native MUSA DSpark";
+      if (native_musa && model_impl == "native") {
+        CHECK_GT(options_.num_speculative_tokens(), 0);
+        CHECK_LE(options_.num_speculative_tokens(), 5);
+        CHECK_EQ(options_.dp_size(), 1);
+        CHECK_EQ(options_.cp_size(), 1);
+        CHECK_EQ(options_.max_seqs_per_batch(), 1);
+        CHECK(!options_.enable_graph());
+      }
+    }
   }
   const std::optional<std::string> speculative_error =
       ModelConfig::validate_python_speculative_decode(

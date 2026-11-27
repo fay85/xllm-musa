@@ -328,6 +328,11 @@ class Sequence final {
   // is safe to call before every match()/save-boundary check.
   void update_linear_state_hashes(uint32_t chunk_stride);
 
+  bool is_engram_history_restored() const {
+    return is_engram_history_restored_;
+  }
+  void mark_engram_history_restored() { is_engram_history_restored_ = true; }
+
   // whether the prefill stage has been cached.
   bool if_cache_block_for_prefill() {
     bool if_cache =
@@ -625,6 +630,9 @@ class Sequence final {
 
   // whether the added token is the first generated token
   bool is_first_token_ = false;
+
+  // whether V4.1 decode has emitted the initial Engram history.
+  bool is_engram_history_restored_ = false;
 
   // whether the prefill stage has been cached.
   bool is_cache_block_for_prefill_ = false;

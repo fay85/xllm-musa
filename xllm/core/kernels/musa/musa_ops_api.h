@@ -263,6 +263,11 @@ void gemma_rms_norm(torch::Tensor output,
                     torch::Tensor weight,
                     double eps);
 
+void rms_norm(torch::Tensor output,
+              torch::Tensor input,
+              torch::Tensor weight,
+              double eps);
+
 void fused_add_gemma_rms_norm(torch::Tensor& input,
                               torch::Tensor& residual,
                               torch::Tensor& weight,
@@ -321,6 +326,12 @@ bool skinny_bf16_gemm_supported(const torch::Tensor& input,
 void skinny_bf16_gemm(const torch::Tensor& input,
                       const torch::Tensor& weight,
                       torch::Tensor& output);
+
+bool deepseek_v41_q4_projection_supported(const torch::Tensor& input,
+                                          const torch::Tensor& weight);
+
+torch::Tensor deepseek_v41_q4_projection(const torch::Tensor& input,
+                                         const torch::Tensor& weight);
 
 // out[rows, cols] = (a * a_scale) * (b * b_scale)^T for block-scaled FP8 with
 // at most 8 rows on MP31: a [rows, K] and b [cols, K] are float8_e4m3fn,

@@ -14,8 +14,10 @@ limitations under the License.
 ==============================================================================*/
 
 #include "core/runtime/native_provider_runtime.h"
+#include "core/runtime/deepseek_v41_execution_contract.h"
 
 #include <glog/logging.h>
+#include "core/util/utils.h"
 #include <torch/version.h>
 
 #include <algorithm>
@@ -114,6 +116,11 @@ std::string kv_layout_contract(const ModelArgs& args,
                                bool include_block_size) {
   std::string contract;
   append_contract_value(args.model_type(), &contract);
+  const std::string execution_contract = deepseek_v41_execution_contract(
+      util::is_deepseek_v41_model_type(args.model_type()));
+  if (!execution_contract.empty()) {
+    append_contract_value(execution_contract, &contract);
+  }
   append_contract_value(args.dtype(), &contract);
   append_numeric_contract_value(args.n_layers(), &contract);
   append_numeric_contract_value(args.n_heads(), &contract);

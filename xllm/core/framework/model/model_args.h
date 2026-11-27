@@ -101,6 +101,7 @@ struct ModelArgs {
 
   // Worker-stamped for block-diffusion drafts that must run eager.
   PROPERTY(bool, requires_eager_execution) = false;
+  PROPERTY(bool, draft_query_uses_decode) = false;
   // Minimum input rows an idle/empty shard must still materialize.
   PROPERTY(int32_t, dummy_token_count) = 1;
 
@@ -357,6 +358,8 @@ struct ModelArgs {
 
   PROPERTY(int64_t, mm_spatial_merge_size) = 0;
   PROPERTY(int64_t, mm_spatial_patch_size) = 0;
+  PROPERTY(int64_t, mm_downsample_ratio) = 3;
+  PROPERTY(float, mm_rope_theta) = 10000.0f;
 
   // Vision model's mm_remove_invalid_values
   PROPERTY(bool, mm_remove_invalid_values) = false;

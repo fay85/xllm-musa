@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/runtime/options.h"
 #include "core/util/json_reader.h"
 #include "core/util/utils.h"
+#include "core/util/env_var.h"
 #if defined(USE_NPU)
 #include "core/framework/config/kernel_config.h"
 #endif
@@ -61,7 +62,10 @@ int32_t read_block_size(const std::string& model_weights_path) {
   const std::string config_path = model_weights_path + "/config.json";
   CHECK(reader.parse(config_path))
       << "Failed to parse DSpark draft config: " << config_path;
-  return reader.value_or<int32_t>("dspark_block_size", 0);
+  return reader.value_or<int32_t>(
+      std::vector<std::string>{"dspark_block_size",
+                               "text_config.dspark_block_size"},
+      0);
 }
 
 void configure_deepseek_v4_dspark_args(ModelArgs& args,
@@ -134,6 +138,7 @@ std::vector<int32_t> read_capture_layer_ids(
   std::vector<int32_t> capture_layer_ids =
       reader.value_or<std::vector<int32_t>>(
           std::vector<std::string>{"dspark_target_layer_ids",
+                                   "text_config.dspark_target_layer_ids",
                                    "target_layer_ids",
                                    "dflash_config.target_layer_ids"},
           std::vector<int32_t>{});
@@ -200,8 +205,16 @@ void configure_block_diffusion_model(ModelArgs& args,
     CHECK_GT(args.dflash2_block_size(), 0);
     args.dummy_token_count(args.dflash2_block_size());
   }
+  const bool is_deepseek_v41_dspark =
+      is_deepseek_v4_dspark &&
+      util::is_deepseek_v41_model_type(args.model_type());
+  const bool native_v41_draft =
+      Platform::is_musa() && is_deepseek_v41_dspark &&
+      util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
   if (is_deepseek_v4_dspark) {
-    draft_model_type = std::string(util::kDeepseekV4DSparkModelType);
+    draft_model_type = native_v41_draft
+                           ? std::string(util::kDeepseekV41DSparkModelType)
+                           : std::string(util::kDeepseekV4DSparkModelType);
   }
   LOG(INFO) << "Overriding draft model_type from " << args.model_type()
             << " to " << draft_model_type
@@ -212,6 +225,20 @@ void configure_block_diffusion_model(ModelArgs& args,
 #if defined(USE_NPU) || defined(USE_MUSA)
   if (is_deepseek_v4_dspark) {
     configure_deepseek_v4_dspark_args(args, options);
+    if (native_v41_draft) {
+      args.kv_source_layer_ids({});
+      args.engram_layer_ids({});
+      args.engram_num_embeddings({});
+      args.compress_ratios(
+          std::vector<int32_t>(static_cast<size_t>(args.dspark_num_layers()),
+                               /*value=*/0));
+      CHECK_GT(args.dspark_n_routed_experts(), 0);
+      CHECK_GT(args.dspark_num_experts_per_tok(), 0);
+      args.dspark_use_native_sas(true);
+      args.draft_query_uses_decode(true);
+      args.n_routed_experts(args.dspark_n_routed_experts());
+      args.num_experts_per_tok(args.dspark_num_experts_per_tok());
+    }
   }
 #endif
 }

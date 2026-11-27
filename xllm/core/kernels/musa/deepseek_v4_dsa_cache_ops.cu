@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/Float8_e4m3fn.h>
+#include <cub/block/block_radix_sort.cuh>
 #include <glog/logging.h>
 #include <musa_runtime_api.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
@@ -30,6 +31,7 @@ limitations under the License.
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
+#include "core/util/env_var.h"
 #ifndef MUSART_INF_FP16
 #define MUSART_INF_FP16 __float2half_rn(INFINITY)
 #endif
@@ -114,6 +116,47 @@ constexpr int32_t kScatterCacheBlockSize = 256;
 constexpr int32_t kModel1PackBlockSize = 256;
 constexpr int32_t kIndexerCacheBlockSize = 256;
 constexpr int32_t kIndexerRadixTopk = 512;
+constexpr int32_t kVerifyIndexThreads = 128;
+constexpr int32_t kVerifyIndicesPerThread = 4;
+constexpr int32_t kVerifyIndexCount =
+    kVerifyIndexThreads * kVerifyIndicesPerThread;
+
+template <typename Visible>
+__global__ void dsv41_indexer_filter_selected_kernel(
+    const float* __restrict__ scores,
+    const int64_t* __restrict__ indices,
+    const Visible* __restrict__ visible,
+    int32_t* __restrict__ output,
+    int32_t width,
+    int64_t index_stride) {
+  using BlockSort = cub::
+      BlockRadixSort<uint32_t, kVerifyIndexThreads, kVerifyIndicesPerThread>;
+  __shared__ typename BlockSort::TempStorage sort_storage;
+  const int32_t row = blockIdx.x;
+  const int64_t limit = visible[row];
+  const int32_t start = threadIdx.x * kVerifyIndicesPerThread;
+  uint32_t keys[kVerifyIndicesPerThread];
+#pragma unroll
+  for (int32_t i = 0; i < kVerifyIndicesPerThread; ++i) {
+    keys[i] = static_cast<uint32_t>(
+        indices[static_cast<int64_t>(row) * index_stride + start + i]);
+  }
+  // The upstream selector returns valid columns in the 16-bit score row.
+  BlockSort(sort_storage).Sort(keys, /*begin_bit=*/0, /*end_bit=*/16);
+#pragma unroll
+  for (int32_t i = 0; i < kVerifyIndicesPerThread; ++i) {
+    const int32_t slot = row * kVerifyIndexCount + start + i;
+    const uint32_t ix = keys[i];
+    if (ix >= static_cast<uint32_t>(width) || ix >= limit) {
+      output[slot] = -1;
+      continue;
+    }
+    const float score = scores[static_cast<int64_t>(row) * width + ix];
+    output[slot] =
+        score > -INFINITY && score < INFINITY ? static_cast<int32_t>(ix) : -1;
+  }
+}
+
 constexpr int32_t kIndexerRadixThreads = 1024;
 constexpr int32_t kIndexerRadixBins = 256;
 constexpr int32_t kIndexerRadixSmemBytes = 32 * 1024;
@@ -611,6 +654,179 @@ __global__ void __launch_bounds__(kScatterCacheBlockSize, 1)
   for (int64_t idx = threadIdx.x; idx < vec_count; idx += blockDim.x) {
     dst[idx] = src[idx];
   }
+}
+
+template <typename Index>
+__global__ void __launch_bounds__(kScatterCacheBlockSize, 1)
+    dsv41_scatter_small_cache_kernel(const uint16_t* __restrict__ values,
+                                     uint16_t* __restrict__ cache,
+                                     const Index* __restrict__ slots,
+                                     int64_t rows,
+                                     int64_t cache_rows,
+                                     int64_t width) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t slot = static_cast<int64_t>(slots[row]);
+  if (slot < 0 || slot >= cache_rows) {
+    return;
+  }
+  // At most six rows: resolve duplicate destinations without a sort or
+  // dynamic output allocation. Only the last row can write a given slot.
+  for (int64_t later = row + 1; later < rows; ++later) {
+    if (static_cast<int64_t>(slots[later]) == slot) {
+      return;
+    }
+  }
+  for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+    cache[slot * width + column] = values[row * width + column];
+  }
+}
+
+// Resolve at most 512 destinations entirely on-device. One CTA owns an
+// input row; parallel duplicate detection preserves stable last-write wins.
+template <typename Index>
+__global__ void __launch_bounds__(kScatterCacheBlockSize, 1)
+    dsv41_scatter_prefill_cache_kernel(const uint16_t* __restrict__ values,
+                                       uint16_t* __restrict__ cache,
+                                       const Index* __restrict__ slots,
+                                       int64_t rows,
+                                       int64_t cache_rows,
+                                       int64_t width) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t slot = static_cast<int64_t>(slots[row]);
+  if (slot < 0 || slot >= cache_rows) {
+    return;  // Uniform for the whole CTA, before either barrier.
+  }
+  __shared__ int has_later;
+  if (threadIdx.x == 0) {
+    has_later = 0;
+  }
+  __syncthreads();
+  for (int64_t later = row + 1 + threadIdx.x; later < rows;
+       later += blockDim.x) {
+    if (static_cast<int64_t>(slots[later]) == slot) {
+      atomicExch(&has_later, 1);
+    }
+  }
+  __syncthreads();
+  if (has_later != 0) {
+    return;
+  }
+  for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+    cache[slot * width + column] = values[row * width + column];
+  }
+}
+
+template <typename Index>
+void launch_dsv41_scatter_prefill_cache(const torch::Tensor& cache,
+                                        const torch::Tensor& slots,
+                                        const torch::Tensor& values) {
+  const int64_t width = cache.size(-1);
+  dsv41_scatter_prefill_cache_kernel<Index>
+      <<<static_cast<uint32_t>(slots.numel()),
+         kScatterCacheBlockSize,
+         0,
+         c10::musa::getCurrentMUSAStream().stream()>>>(
+          reinterpret_cast<const uint16_t*>(values.data_ptr()),
+          reinterpret_cast<uint16_t*>(cache.data_ptr()),
+          slots.data_ptr<Index>(),
+          slots.numel(),
+          cache.numel() / width,
+          width);
+}
+
+// Claim each physical slot before copying any payload. The greatest row
+// preserves latest-wins semantics even when the table reuses physical blocks.
+template <typename Index, bool Claim>
+__global__ void dsv41_scatter_wide_prefill_cache_kernel(
+    const Index* __restrict__ table,
+    const uint16_t* __restrict__ values,
+    uint16_t* __restrict__ cache,
+    int32_t* __restrict__ owners,
+    int64_t start_position,
+    int32_t rows,
+    int64_t table_blocks,
+    int64_t cache_blocks,
+    int64_t block_rows,
+    int64_t width) {
+  const int32_t row = static_cast<int32_t>(
+      Claim ? blockIdx.x * blockDim.x + threadIdx.x : blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const int64_t position = start_position + row;
+  const int64_t block = table[(position / block_rows) % table_blocks];
+  if (block < 0 || block >= cache_blocks) {
+    return;
+  }
+  const int64_t slot = block * block_rows + position % block_rows;
+  if constexpr (Claim) {
+    atomicMax(owners + slot, row + 1);
+  } else if (owners[slot] == row + 1) {
+    for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+      cache[slot * width + column] = values[row * width + column];
+    }
+  }
+}
+
+template <typename Index>
+void launch_dsv41_scatter_wide_prefill_cache(const torch::Tensor& cache,
+                                             const torch::Tensor& table,
+                                             int64_t start_position,
+                                             const torch::Tensor& values) {
+  torch::Tensor owners = torch::zeros({cache.size(0) * cache.size(1)},
+                                      table.options().dtype(torch::kInt32));
+  const auto stream = c10::musa::getCurrentMUSAStream().stream();
+  const int32_t rows = static_cast<int32_t>(values.size(0));
+  constexpr int32_t kOwnerThreads = 128;
+  const Index* blocks = table.data_ptr<Index>();
+  const auto* input = reinterpret_cast<const uint16_t*>(values.data_ptr());
+  auto* output = reinterpret_cast<uint16_t*>(cache.data_ptr());
+  int32_t* owner = owners.data_ptr<int32_t>();
+  dsv41_scatter_wide_prefill_cache_kernel<Index, true>
+      <<<(rows + kOwnerThreads - 1) / kOwnerThreads,
+         kOwnerThreads,
+         0,
+         stream>>>(blocks,
+                   input,
+                   output,
+                   owner,
+                   start_position,
+                   rows,
+                   table.size(1),
+                   cache.size(0),
+                   cache.size(1),
+                   cache.size(2));
+  check_musa_kernel_launch("dsv41 wide prefill cache ownership");
+  dsv41_scatter_wide_prefill_cache_kernel<Index, false>
+      <<<rows, kScatterCacheBlockSize, 0, stream>>>(blocks,
+                                                    input,
+                                                    output,
+                                                    owner,
+                                                    start_position,
+                                                    rows,
+                                                    table.size(1),
+                                                    cache.size(0),
+                                                    cache.size(1),
+                                                    cache.size(2));
+  check_musa_kernel_launch("dsv41 wide prefill cache commit");
+}
+
+template <typename Index>
+void launch_dsv41_scatter_small_cache(const torch::Tensor& cache,
+                                      const torch::Tensor& slots,
+                                      const torch::Tensor& values) {
+  const int64_t width = cache.size(-1);
+  dsv41_scatter_small_cache_kernel<Index>
+      <<<static_cast<uint32_t>(slots.numel()),
+         kScatterCacheBlockSize,
+         0,
+         c10::musa::getCurrentMUSAStream().stream()>>>(
+          reinterpret_cast<const uint16_t*>(values.data_ptr()),
+          reinterpret_cast<uint16_t*>(cache.data_ptr()),
+          slots.data_ptr<Index>(),
+          slots.numel(),
+          cache.numel() / width,
+          width);
 }
 
 template <typename scalar_t, typename index_t>
@@ -2524,6 +2740,85 @@ __global__ void __launch_bounds__(kHcPost2DBlockSize, 1)
   }
 }
 
+// The 4x4 coefficients stay in registers. Warp shuffles preserve the old
+// row/column addition order without a CTA barrier at every normalization.
+__global__ void hc_metadata_warp_kernel(const float* mixes,
+                                        const float* scale,
+                                        const float* base,
+                                        float* pre,
+                                        float* post,
+                                        float* comb,
+                                        int64_t iterations,
+                                        float eps) {
+  const int32_t lane = threadIdx.x;
+  const int64_t token = blockIdx.x;
+  const float* input = mixes + token * 24;
+  float row[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (lane < 4) {
+    const float pre_value = input[lane] * scale[0] + base[lane];
+    const float post_value = input[4 + lane] * scale[1] + base[4 + lane];
+    pre[token * 4 + lane] = 1.0f / (1.0f + expf(-pre_value)) + eps;
+    post[token * 4 + lane] = 2.0f / (1.0f + expf(-post_value));
+    const int32_t offset = 8 + lane * 4;
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int32_t col = 0; col < 4; ++col) {
+      maximum =
+          fmaxf(maximum, input[offset + col] * scale[2] + base[offset + col]);
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int32_t col = 0; col < 4; ++col) {
+      row[col] =
+          expf(input[offset + col] * scale[2] + base[offset + col] - maximum);
+      sum += row[col];
+    }
+    const float reciprocal = 1.0f / sum;
+#pragma unroll
+    for (int32_t col = 0; col < 4; ++col) {
+      row[col] = row[col] * reciprocal + eps;
+    }
+  }
+  // All 32 lanes execute each shuffle; only lanes 0..3 own matrix rows.
+  // Preserve the original row-0, row-1, row-2, row-3 addition order.
+#pragma unroll
+  for (int32_t col = 0; col < 4; ++col) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int32_t source = 0; source < 4; ++source) {
+      sum += __shfl_sync(0xffffffffu, row[col], source, 32);
+    }
+    row[col] *= 1.0f / (sum + eps);
+  }
+  for (int64_t iteration = 1; iteration < iterations; ++iteration) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int32_t col = 0; col < 4; ++col) {
+      sum += row[col];
+    }
+    const float reciprocal = 1.0f / (sum + eps);
+#pragma unroll
+    for (int32_t col = 0; col < 4; ++col) {
+      row[col] *= reciprocal;
+    }
+#pragma unroll
+    for (int32_t col = 0; col < 4; ++col) {
+      float column_sum = 0.0f;
+#pragma unroll
+      for (int32_t source = 0; source < 4; ++source) {
+        column_sum += __shfl_sync(0xffffffffu, row[col], source, 32);
+      }
+      row[col] *= 1.0f / (column_sum + eps);
+    }
+  }
+  if (lane < 4) {
+#pragma unroll
+    for (int32_t col = 0; col < 4; ++col) {
+      comb[token * 16 + lane * 4 + col] = row[col];
+    }
+  }
+}
+
 __global__ void __launch_bounds__(kHcMetadataBlockSize, 1)
     dsv4_hc_pre_metadata_kernel(const float* __restrict__ mixes,
                                 const float* __restrict__ hc_scale,
@@ -2693,6 +2988,150 @@ torch::Tensor deepseek_v4_gather_cache(
                                          max_blocks_per_seq);
   });
   return out;
+}
+
+void deepseek_v4_scatter_single_cache_native(const torch::Tensor& cache,
+                                             const torch::Tensor& slot,
+                                             const torch::Tensor& value) {
+  CHECK(cache.defined() && slot.defined() && value.defined());
+  CHECK(cache.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(cache.device(), value.device());
+  CHECK_EQ(cache.device(), slot.device());
+  CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(value.scalar_type(), cache.scalar_type());
+  CHECK_EQ(slot.scalar_type(), torch::kInt64);
+  CHECK(cache.is_contiguous() && slot.is_contiguous() && value.is_contiguous());
+  CHECK_GE(cache.dim(), 2);
+  CHECK_EQ(value.dim(), 2);
+  CHECK_EQ(value.size(0), 1);
+  CHECK_EQ(slot.numel(), 1);
+  const int64_t width = cache.size(-1);
+  CHECK_GT(width, 0);
+  CHECK_EQ(value.size(1), width);
+  const int64_t row_bytes = width * cache.element_size();
+  CHECK_EQ(row_bytes % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(cache.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(value.data_ptr()) % 16, 0);
+  torch::DeviceGuard guard(cache.device());
+  // V4's eager wrapper intentionally uses the CUDA compatibility stream. V4.1
+  // producers/consumers use native MUSA streams, so select that stream here
+  // without changing V4's established ordering or adding a host synchronize.
+  dsv4_scatter_cache_kernel<int64_t, uint4>
+      <<<1,
+         kScatterCacheBlockSize,
+         0,
+         c10::musa::getCurrentMUSAStream().stream()>>>(
+          reinterpret_cast<const char*>(value.data_ptr()),
+          reinterpret_cast<char*>(cache.data_ptr()),
+          slot.data_ptr<int64_t>(),
+          /*update_rows=*/1,
+          cache.numel() / width,
+          row_bytes);
+  check_musa_kernel_launch("dsv4 native single-row cache scatter");
+}
+
+void deepseek_v41_scatter_small_cache_native(const torch::Tensor& cache,
+                                             const torch::Tensor& slots,
+                                             const torch::Tensor& values) {
+  CHECK(cache.defined() && slots.defined() && values.defined());
+  CHECK(cache.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(cache.device(), values.device());
+  CHECK_EQ(cache.device(), slots.device());
+  CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(values.scalar_type(), cache.scalar_type());
+  CHECK(slots.scalar_type() == torch::kInt32 ||
+        slots.scalar_type() == torch::kInt64);
+  CHECK(cache.is_contiguous() && slots.is_contiguous() &&
+        values.is_contiguous());
+  CHECK(!cache.is_alias_of(values) && !cache.is_alias_of(slots));
+  CHECK_GE(cache.dim(), 2);
+  CHECK_EQ(slots.dim(), 1);
+  CHECK_EQ(values.dim(), 2);
+  CHECK_EQ(values.size(0), slots.numel());
+  CHECK_LE(slots.numel(), 6);
+  const int64_t width = cache.size(-1);
+  CHECK_GT(width, 0);
+  CHECK_EQ(values.size(1), width);
+  if (slots.numel() == 0) {
+    return;
+  }
+  torch::DeviceGuard guard(cache.device());
+  if (slots.scalar_type() == torch::kInt32) {
+    launch_dsv41_scatter_small_cache<int32_t>(cache, slots, values);
+  } else {
+    launch_dsv41_scatter_small_cache<int64_t>(cache, slots, values);
+  }
+  check_musa_kernel_launch("dsv41 native small-row latest-wins cache scatter");
+}
+
+void deepseek_v41_scatter_prefill_cache_native(const torch::Tensor& cache,
+                                               const torch::Tensor& slots,
+                                               const torch::Tensor& values) {
+  CHECK(cache.defined() && slots.defined() && values.defined());
+  CHECK(cache.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(cache.device(), values.device());
+  CHECK_EQ(cache.device(), slots.device());
+  CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(values.scalar_type(), cache.scalar_type());
+  CHECK(slots.scalar_type() == torch::kInt32 ||
+        slots.scalar_type() == torch::kInt64);
+  CHECK(cache.is_contiguous() && slots.is_contiguous() &&
+        values.is_contiguous());
+  CHECK(!cache.is_alias_of(values) && !cache.is_alias_of(slots));
+  CHECK_GE(cache.dim(), 2);
+  CHECK_EQ(slots.dim(), 1);
+  CHECK_EQ(values.dim(), 2);
+  CHECK_EQ(values.size(0), slots.numel());
+  CHECK_LE(slots.numel(), 512);
+  const int64_t width = cache.size(-1);
+  CHECK_GT(width, 0);
+  CHECK_EQ(values.size(1), width);
+  if (slots.numel() == 0) {
+    return;
+  }
+  torch::DeviceGuard guard(cache.device());
+  if (slots.scalar_type() == torch::kInt32) {
+    launch_dsv41_scatter_prefill_cache<int32_t>(cache, slots, values);
+  } else {
+    launch_dsv41_scatter_prefill_cache<int64_t>(cache, slots, values);
+  }
+  check_musa_kernel_launch(
+      "dsv41 native prefill-row latest-wins cache scatter");
+}
+
+void deepseek_v41_scatter_wide_prefill_cache_native(
+    const torch::Tensor& cache,
+    const torch::Tensor& table,
+    int64_t start_position,
+    const torch::Tensor& values) {
+  CHECK(cache.defined() && table.defined() && values.defined());
+  CHECK(cache.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(cache.device(), values.device());
+  CHECK_EQ(cache.device(), table.device());
+  CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(values.scalar_type(), cache.scalar_type());
+  CHECK(table.scalar_type() == torch::kInt32 ||
+        table.scalar_type() == torch::kInt64);
+  CHECK(cache.is_contiguous() && table.is_contiguous() &&
+        values.is_contiguous());
+  CHECK(!cache.is_alias_of(values) && !cache.is_alias_of(table));
+  CHECK_EQ(cache.dim(), 3);
+  CHECK_EQ(table.dim(), 2);
+  CHECK_EQ(table.size(0), 1);
+  CHECK_GT(table.size(1), 0);
+  CHECK_EQ(values.dim(), 2);
+  CHECK_EQ(values.size(1), cache.size(2));
+  CHECK_GT(values.size(0), 512);
+  CHECK_LE(values.size(0), 8192);
+  CHECK_GE(start_position, 0);
+  torch::DeviceGuard guard(cache.device());
+  if (table.scalar_type() == torch::kInt32) {
+    launch_dsv41_scatter_wide_prefill_cache<int32_t>(
+        cache, table, start_position, values);
+  } else {
+    launch_dsv41_scatter_wide_prefill_cache<int64_t>(
+        cache, table, start_position, values);
+  }
 }
 
 void deepseek_v4_scatter_cache(torch::Tensor cache,
@@ -3253,6 +3692,64 @@ static torch::Tensor deepseek_v4_indexer_topk_impl(
       .copy_(std::get<1>(topk_result).to(torch::kInt32));
   prepare_mate_mapping(/*mapping_already_fused=*/false);
   return indices;
+}
+
+torch::Tensor deepseek_v41_indexer_filter_selected(
+    const torch::Tensor& scores,
+    const torch::Tensor& indices,
+    const torch::Tensor& visible) {
+  CHECK(scores.defined() && scores.device().is_privateuseone());
+  CHECK(indices.defined() && visible.defined());
+  CHECK_EQ(indices.device(), scores.device());
+  CHECK_EQ(visible.device(), scores.device());
+  CHECK_EQ(scores.scalar_type(), torch::kFloat32);
+  CHECK_EQ(indices.scalar_type(), torch::kInt64);
+  CHECK(visible.scalar_type() == torch::kInt64 ||
+        visible.scalar_type() == torch::kInt32);
+  CHECK_EQ(scores.dim(), 2);
+  CHECK_EQ(indices.dim(), 2);
+  CHECK_EQ(visible.dim(), 1);
+  CHECK_EQ(scores.size(0), indices.size(0));
+  CHECK_EQ(visible.size(0), indices.size(0));
+  CHECK_GT(indices.size(0), 0);
+  CHECK_LE(indices.size(0), 6);
+  CHECK_EQ(indices.size(1), kVerifyIndexCount);
+  CHECK_GE(scores.size(1), indices.size(1));
+  CHECK_LE(scores.size(1), 65536);
+  torch::DeviceGuard guard(scores.device());
+  const torch::Tensor contiguous_scores = scores.contiguous();
+  const torch::Tensor row_indices =
+      indices.stride(1) == 1 ? indices : indices.contiguous();
+  const torch::Tensor contiguous_visible = visible.contiguous();
+  torch::Tensor result =
+      torch::empty(indices.sizes(), indices.options().dtype(torch::kInt32));
+  const auto rows = static_cast<uint32_t>(indices.size(0));
+  const auto stream = current_dsv4_cache_stream();
+  if (visible.scalar_type() == torch::kInt64) {
+    dsv41_indexer_filter_selected_kernel<<<rows,
+                                           kVerifyIndexThreads,
+                                           0,
+                                           stream>>>(
+        contiguous_scores.data_ptr<float>(),
+        row_indices.data_ptr<int64_t>(),
+        contiguous_visible.data_ptr<int64_t>(),
+        result.data_ptr<int32_t>(),
+        scores.size(1),
+        row_indices.stride(0));
+  } else {
+    dsv41_indexer_filter_selected_kernel<<<rows,
+                                           kVerifyIndexThreads,
+                                           0,
+                                           stream>>>(
+        contiguous_scores.data_ptr<float>(),
+        row_indices.data_ptr<int64_t>(),
+        contiguous_visible.data_ptr<int32_t>(),
+        result.data_ptr<int32_t>(),
+        scores.size(1),
+        row_indices.stride(0));
+  }
+  check_musa_kernel_launch("V4.1 stable indexer verify filter");
+  return result;
 }
 
 torch::Tensor deepseek_v4_indexer_topk(
@@ -4124,19 +4621,36 @@ deepseek_v4_hc_pre_metadata(const torch::Tensor& mixes,
   if (num_tokens == 0) {
     return std::make_tuple(pre, post, comb);
   }
-  dsv4_hc_pre_metadata_kernel<<<dim3(num_tokens),
-                                dim3(kHcMetadataBlockSize),
-                                0,
-                                current_dsv4_cache_stream()>>>(
-      mixes.data_ptr<float>(),
-      hc_scale.data_ptr<float>(),
-      hc_base.data_ptr<float>(),
-      pre.data_ptr<float>(),
-      post.data_ptr<float>(),
-      comb.data_ptr<float>(),
-      hc_mult,
-      sinkhorn_iters,
-      static_cast<float>(eps));
+  static const bool warp_metadata =
+      util::get_bool_env("XLLM_DSV41_HC_METADATA_WARP", false);
+  if (warp_metadata && hc_mult == 4 && num_tokens <= 6) {
+    hc_metadata_warp_kernel<<<dim3(static_cast<uint32_t>(num_tokens)),
+                              dim3(32),
+                              0,
+                              current_dsv4_cache_stream()>>>(
+        mixes.data_ptr<float>(),
+        hc_scale.data_ptr<float>(),
+        hc_base.data_ptr<float>(),
+        pre.data_ptr<float>(),
+        post.data_ptr<float>(),
+        comb.data_ptr<float>(),
+        sinkhorn_iters,
+        static_cast<float>(eps));
+  } else {
+    dsv4_hc_pre_metadata_kernel<<<dim3(num_tokens),
+                                  dim3(kHcMetadataBlockSize),
+                                  0,
+                                  current_dsv4_cache_stream()>>>(
+        mixes.data_ptr<float>(),
+        hc_scale.data_ptr<float>(),
+        hc_base.data_ptr<float>(),
+        pre.data_ptr<float>(),
+        post.data_ptr<float>(),
+        comb.data_ptr<float>(),
+        hc_mult,
+        sinkhorn_iters,
+        static_cast<float>(eps));
+  }
   check_musa_kernel_launch("dsv4 kernel");
   return std::make_tuple(pre, post, comb);
 }
