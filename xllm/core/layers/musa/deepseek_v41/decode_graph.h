@@ -71,6 +71,67 @@ class DeepseekV41DecodeGraph final {
                length, enable_3072_bucket_, enable_21504_bucket_) > 0;
   }
 
+  bool has_captured(const DeepseekV41DecodeInputs& input) const {
+    if (!supports_length(input.context_length) || input.caches.empty()) {
+      return false;
+    }
+    const int64_t capacity = deepseek_v41_decode_capacity(
+        input.context_length, enable_3072_bucket_, enable_21504_bucket_);
+    const int64_t swa_block_size = input.caches.front().swa.size(1);
+    const int64_t swa_columns =
+        capacity > 4096 ? (capacity + swa_block_size - 1) / swa_block_size
+                        : input.swa_table.size(1);
+    const Key key{capacity,
+                  (input.context_length - input.tokens.numel()) % 2,
+                  swa_columns,
+                  input.tokens.numel()};
+    const auto it = entries_.find(key);
+    return it != entries_.end() && it->second->graph != nullptr;
+  }
+
+  // Under DP8-Attn + EP8-MoE, MCCL requires all DP ranks to enter graph capture
+  // simultaneously. When any rank misses its bucket cache, every rank runs the
+  // same 2 warmup passes + 1 capture pass (already-captured ranks capture into
+  // a temporary handle that is discarded) before all ranks replay in lockstep.
+  torch::Tensor run_dp_lockstep(const DeepseekV41DecodeInputs& input,
+                                bool any_needs_capture,
+                                const Forward& forward) {
+    CHECK_GE(input.tokens.numel(), 1);
+    CHECK_LE(input.tokens.numel(), 6);
+    CHECK_EQ(input.positions.numel(), input.tokens.numel());
+    CHECK_GE(input.context_length, input.tokens.numel());
+    CHECK_GT(input.context_length, 0);
+    CHECK(supports_length(input.context_length));
+    CHECK_EQ(input.caches.size(), ratios_.size());
+    const int64_t capacity = deepseek_v41_decode_capacity(
+        input.context_length, enable_3072_bucket_, enable_21504_bucket_);
+    CHECK(!input.caches.empty());
+    const int64_t swa_block_size = input.caches.front().swa.size(1);
+    CHECK_GT(swa_block_size, 0);
+    const int64_t swa_columns =
+        capacity > 4096 ? (capacity + swa_block_size - 1) / swa_block_size
+                        : input.swa_table.size(1);
+    const Key key{capacity,
+                  (input.context_length - input.tokens.numel()) % 2,
+                  swa_columns,
+                  input.tokens.numel()};
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      auto entry = std::make_unique<Entry>();
+      entry->input = allocate(input, capacity);
+      it = entries_.emplace(key, std::move(entry)).first;
+    }
+    Entry& entry = *it->second;
+    update(entry.input, input);
+    if (any_needs_capture) {
+      capture(entry, capacity, forward, /*keep_existing=*/entry.graph != nullptr);
+    }
+    CHECK(entry.graph != nullptr);
+    const DeepseekV41ProfileRange range("V41/full_decode_graph_replay");
+    entry.graph->replay();
+    return entry.output;
+  }
+
   torch::Tensor run(const DeepseekV41DecodeInputs& input,
                     bool replay_graph,
                     const Forward& forward) {
@@ -276,7 +337,10 @@ class DeepseekV41DecodeGraph final {
     return state;
   }
 
-  void capture(Entry& entry, int64_t capacity, const Forward& forward) {
+  void capture(Entry& entry,
+               int64_t capacity,
+               const Forward& forward,
+               bool keep_existing = false) {
     const DeepseekV41ProfileRange range("V41/full_decode_graph_capture");
     const int32_t device_index = entry.input.tokens.get_device();
     std::unique_lock<std::shared_mutex> lock(
@@ -302,11 +366,15 @@ class DeepseekV41DecodeGraph final {
       if (!pool_.has_value()) {
         pool_ = at::musa::graph_pool_handle();
       }
-      entry.graph = std::make_unique<MusaGraphHandle>();
-      entry.graph->capture_begin(pool_.value(),
-                                 musaStreamCaptureModeThreadLocal);
-      entry.output = forward(entry.input, capacity);
-      entry.graph->capture_end();
+      auto captured_graph = std::make_unique<MusaGraphHandle>();
+      captured_graph->capture_begin(pool_.value(),
+                                    musaStreamCaptureModeThreadLocal);
+      torch::Tensor captured_output = forward(entry.input, capacity);
+      captured_graph->capture_end();
+      if (!keep_existing) {
+        entry.graph = std::move(captured_graph);
+        entry.output = std::move(captured_output);
+      }
       capture_stream.synchronize();
       if (communication_capture_boundary_) {
         communication_capture_boundary_();

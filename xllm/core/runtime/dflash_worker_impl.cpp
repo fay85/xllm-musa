@@ -585,7 +585,11 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
     // them after load destroys proposal quality.
     const bool uses_own_head_and_embedding =
         util::is_deepseek_v4_dspark_model_type(draft_args.model_type());
-    if (uses_own_head_and_embedding && !Platform::is_musa()) {
+    const bool is_v41_dspark =
+        util::is_deepseek_v41_dspark_model_type(draft_args.model_type());
+    if (is_v41_dspark) {
+      // Native V4.1 DSpark loads its own mtp.0.embed and mtp.2.head.
+    } else if (uses_own_head_and_embedding && !Platform::is_musa()) {
       CHECK_EQ(parallel_args_.cp_size(), 1)
           << "DeepSeek-V4 DSpark does not support context parallelism yet.";
       LOG(INFO) << "Configured DeepSeek-V4 DSpark draft block size: "
@@ -636,8 +640,9 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
       const char* dflash_fp8_head_env =
           std::getenv("XLLM_DSV4_DFLASH_FP8_LM_HEAD");
       const bool enable_dflash_fp8_head =
-          dflash_fp8_head_env == nullptr ||
-          std::strcmp(dflash_fp8_head_env, "0") != 0;
+          !is_v41_dspark &&
+          (dflash_fp8_head_env == nullptr ||
+           std::strcmp(dflash_fp8_head_env, "0") != 0);
       if (enable_dflash_fp8_head) {
         const SpeculativeConfig& speculative_config =
             ::xllm::SpeculativeConfig::get_instance();
