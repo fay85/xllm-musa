@@ -280,7 +280,7 @@ class DeepseekV41Decoder final {
       const torch::Tensor& rope_table,
       const torch::Tensor& swa_cache,
       const torch::Tensor& swa_table,
-      int64_t previous_context,
+      const std::vector<int64_t>& previous_contexts,
       const torch::Tensor& input_ids,
       const std::optional<torch::Tensor>& device_context = std::nullopt) {
     CHECK(engram_ == nullptr);
@@ -303,9 +303,30 @@ class DeepseekV41Decoder final {
                                              rope_table,
                                              swa_cache,
                                              swa_table,
-                                             previous_context);
+                                             previous_contexts);
     return forward_tail(
         attn_output, hidden, attn_pre, attn_post, attn_comb, input_ids);
+  }
+
+  std::tuple<torch::Tensor, torch::Tensor> forward_draft_block(
+      const torch::Tensor& hidden,
+      const torch::Tensor& carried_pre,
+      const torch::Tensor& positions,
+      const torch::Tensor& rope_table,
+      const torch::Tensor& swa_cache,
+      const torch::Tensor& swa_table,
+      int64_t previous_context,
+      const torch::Tensor& input_ids,
+      const std::optional<torch::Tensor>& device_context = std::nullopt) {
+    return forward_draft_block(hidden,
+                               carried_pre,
+                               positions,
+                               rope_table,
+                               swa_cache,
+                               swa_table,
+                               std::vector<int64_t>{previous_context},
+                               input_ids,
+                               device_context);
   }
 
   void forward_empty_experts(int64_t owner_rows,

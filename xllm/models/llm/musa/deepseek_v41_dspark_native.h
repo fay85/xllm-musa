@@ -19,6 +19,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model_context.h"
+#include "core/layers/musa/deepseek_v41/batch_metadata.h"
 #include "core/layers/musa/deepseek_v41/dp_context.h"
 #include "core/layers/musa/deepseek_v41/draft_graph.h"
 #include "core/layers/musa/deepseek_v41/draft_model.h"
@@ -173,22 +174,41 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                       std::vector<KVCache>& caches,
                       const ModelInputParams& params) override {
     CHECK(model_);
-    const bool idle_dp_shard =
-        dp_size() > 1 && params.execution_batch.num_reqs == 0;
-    CHECK(idle_dp_shard || params.execution_batch.num_reqs == 1);
+    const int64_t requests = params.execution_batch.num_reqs;
+    const bool idle_dp_shard = dp_size() > 1 && requests == 0;
+    CHECK(idle_dp_shard || (requests >= 1 && requests <= 4))
+        << "Native V4.1 draft supports B=1..4 per DP rank, got " << requests;
     CHECK(!params.enable_graph);
     CHECK(params.is_dflash_proposal);
-    const std::optional<int64_t> q =
-        idle_dp_shard ? std::optional<int64_t>(tokens.numel())
-                      : layer::parse_deepseek_v41_c1_length(
-                            params.attention.host.q_seq_lens);
-    const std::optional<int64_t> kv =
-        idle_dp_shard ? std::optional<int64_t>(tokens.numel())
-                      : layer::parse_deepseek_v41_c1_length(
-                            params.attention.host.kv_seq_lens);
-    CHECK(q.has_value() && kv.has_value());
-    CHECK_EQ(q.value(), tokens.numel());
-    CHECK_GE(kv.value(), q.value());
+    int64_t per_req_q = tokens.numel();
+    std::vector<int64_t> prev_contexts;
+    if (idle_dp_shard) {
+      per_req_q = tokens.numel();
+      prev_contexts = {0};
+    } else if (requests == 1) {
+      const std::optional<int64_t> q = layer::parse_deepseek_v41_c1_length(
+          params.attention.host.q_seq_lens);
+      const std::optional<int64_t> kv = layer::parse_deepseek_v41_c1_length(
+          params.attention.host.kv_seq_lens);
+      CHECK(q.has_value() && kv.has_value());
+      CHECK_EQ(q.value(), tokens.numel());
+      CHECK_GE(kv.value(), q.value());
+      per_req_q = q.value();
+      prev_contexts = {kv.value() - q.value()};
+    } else {
+      auto parsed = layer::parse_deepseek_v41_uniform_batch(
+          params.attention.host.q_seq_lens,
+          params.attention.host.kv_seq_lens,
+          requests,
+          tokens.numel());
+      CHECK(parsed.has_value())
+          << "Native V4.1 batched draft requires uniform q<=6 per request";
+      per_req_q = parsed->first;
+      prev_contexts.reserve(requests);
+      for (int64_t kv : parsed->second) {
+        prev_contexts.emplace_back(kv - per_req_q);
+      }
+    }
     // The runtime builds proposal inputs from target inputs. V4.1 target
     // tables are [SWA,C1,C2], while a projected draft input can carry just
     // [SWA]. This pure-SWA drafter consumes only that same leading table;
@@ -199,30 +219,36 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         << "Native V4.1 draft expects [SWA] or target [SWA,C1,C2] tables";
     if (!idle_dp_shard) {
       CHECK_EQ(params.multi_block_tables[0].dim(), 2);
-      CHECK_EQ(params.multi_block_tables[0].size(0), 1);
+      CHECK_EQ(params.multi_block_tables[0].size(0), requests);
     }
     torch::DeviceGuard guard(device());
     std::optional<MusaModelComputeStream> stream;
     if (util::get_bool_env("XLLM_DSV41_MODEL_NONDEFAULT_STREAM", false)) {
       stream.emplace(device());
     }
-    const torch::Tensor table =
+    torch::Tensor active_table =
         idle_dp_shard
             ? torch::zeros({1, 1}, options_.dtype(torch::kInt32))
             : params.multi_block_tables[0].to(device(), /*non_blocking=*/true);
     const int64_t orig_tokens_numel = tokens.numel();
     torch::Tensor active_tokens = tokens;
     torch::Tensor active_positions = positions;
-    int64_t active_prev_context = kv.value() - q.value();
-    bool idle_dp_padded = false;
+    std::vector<int64_t> active_prev_contexts = prev_contexts;
+    bool dp_padded = false;
     std::vector<int32_t> dp_token_nums;
     bool dp_uniform_rows = false;
     std::optional<layer::DeepseekV41DpStepGuard> dp_guard;
     bool dp_all_can_graph = false;
     bool dp_any_needs_capture = false;
     if (dp_size() > 1) {
+      // AllGather {requests, per_req_q, actual_tokens, is_idle} (128 B).
+      // When all active ranks share uniform active_q <= 6 and max_B <= 4,
+      // pad any rank with fewer requests up to max_B (onto reserved block 0)
+      // so C1-C32 stay dp_uniform_rows=true for lockstep Draft Graph + IPC AR.
       const torch::Tensor local_meta = torch::tensor(
-          {static_cast<int32_t>(tokens.numel()),
+          {static_cast<int32_t>(requests),
+           static_cast<int32_t>(per_req_q),
+           static_cast<int32_t>(tokens.numel()),
            static_cast<int32_t>(idle_dp_shard ? 1 : 0)},
           options_.dtype(torch::kInt32));
       const torch::Tensor all_meta =
@@ -231,31 +257,55 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
               .contiguous();
       const int32_t* ptr = all_meta.data_ptr<int32_t>();
       dp_token_nums.resize(dp_size());
-      int32_t active_n = -1;
-      bool active_uniform = true;
+      int32_t active_q = -1;
+      int32_t max_b = 0;
+      bool active_uniform_q = true;
       for (int64_t r = 0; r < dp_size(); ++r) {
-        const int32_t n = ptr[r * 2];
-        const bool r_idle = ptr[r * 2 + 1] != 0;
-        dp_token_nums[r] = n;
+        const int32_t r_reqs = ptr[r * 4];
+        const int32_t r_q = ptr[r * 4 + 1];
+        const int32_t r_toks = ptr[r * 4 + 2];
+        const bool r_idle = ptr[r * 4 + 3] != 0;
+        dp_token_nums[r] = r_toks;
         if (!r_idle) {
-          if (active_n < 0) {
-            active_n = n;
-          } else if (active_n != n) {
-            active_uniform = false;
+          max_b = std::max(max_b, r_reqs);
+          if (active_q < 0) {
+            active_q = r_q;
+          } else if (active_q != r_q) {
+            active_uniform_q = false;
           }
         }
       }
-      if (active_uniform && active_n > 1 && active_n <= 6) {
+      const bool pad_to_max_b =
+          active_uniform_q && active_q >= 1 && active_q <= 6 && max_b >= 1 &&
+          max_b <= 4 && (active_q > 1 || max_b > 1);
+      if (pad_to_max_b) {
+        const int32_t target_toks = max_b * active_q;
         for (int64_t r = 0; r < dp_size(); ++r) {
-          if (ptr[r * 2 + 1] != 0 && dp_token_nums[r] < active_n) {
-            dp_token_nums[r] = active_n;
-          }
+          dp_token_nums[r] = target_toks;
         }
-        if (idle_dp_shard && orig_tokens_numel < active_n) {
-          active_tokens = torch::zeros({active_n}, tokens.options());
-          active_positions = torch::arange(0, active_n, positions.options());
-          active_prev_context = 0;
-          idle_dp_padded = true;
+        if (idle_dp_shard) {
+          active_tokens = torch::zeros({target_toks}, tokens.options());
+          active_positions =
+              torch::arange(0, active_q, positions.options()).repeat({max_b});
+          active_table = torch::zeros({max_b, 1}, options_.dtype(torch::kInt32));
+          active_prev_contexts.assign(max_b, 0);
+          dp_padded = (orig_tokens_numel != target_toks);
+        } else if (requests < max_b) {
+          const int64_t pad_b = max_b - requests;
+          const int64_t pad_toks = pad_b * active_q;
+          active_tokens = torch::cat(
+              {tokens, torch::zeros({pad_toks}, tokens.options())}, 0);
+          active_positions = torch::cat(
+              {positions,
+               torch::arange(0, active_q, positions.options()).repeat({pad_b})},
+              0);
+          active_table = torch::cat(
+              {active_table,
+               torch::zeros({pad_b, active_table.size(1)},
+                            active_table.options())},
+              0);
+          active_prev_contexts.insert(active_prev_contexts.end(), pad_b, 0);
+          dp_padded = true;
         }
       }
       dp_uniform_rows =
@@ -266,10 +316,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       dp_guard.emplace(layer::DeepseekV41DpStepContext{
           &parallel_args_, &dp_token_nums, dp_uniform_rows});
       if (static_draft_) {
-        const bool eligible = dp_uniform_rows && active_tokens.numel() <= 6;
+        const bool eligible = dp_uniform_rows && active_tokens.numel() <= 24;
         const bool captured =
             eligible && full_draft_graph_ &&
-            draft_graph_->has_captured(active_tokens, table);
+            draft_graph_->has_captured(active_tokens, active_table);
         const torch::Tensor vote = torch::tensor(
             {static_cast<int32_t>(eligible), static_cast<int32_t>(captured)},
             options_.dtype(torch::kInt32));
@@ -286,41 +336,42 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     }
     torch::Tensor hidden;
     const bool use_draft_graph =
-        dp_size() > 1 ? dp_all_can_graph : static_draft_;
+        dp_size() > 1 ? dp_all_can_graph : (static_draft_ && active_tokens.numel() <= 24);
     if (use_draft_graph) {
       auto run_fn = [this](const layer::DeepseekV41DraftInputs& input) {
-        return model_->forward(input.tokens,
-                               input.positions,
-                               input.caches,
-                               input.table,
-                               /*previous_context=*/0,
-                               input.previous_context);
+        return model_->forward_batched(
+            input.tokens,
+            input.positions,
+            input.caches,
+            input.table,
+            std::vector<int64_t>(input.table.size(0), 0),
+            input.previous_context);
       };
       if (dp_size() > 1 && full_draft_graph_) {
         hidden = draft_graph_->run_dp_lockstep(active_tokens,
                                                active_positions,
                                                swa_caches(caches),
-                                               table,
-                                               active_prev_context,
+                                               active_table,
+                                               active_prev_contexts,
                                                dp_any_needs_capture,
                                                run_fn);
       } else {
         hidden = draft_graph_->run(active_tokens,
                                    active_positions,
                                    swa_caches(caches),
-                                   table,
-                                   active_prev_context,
+                                   active_table,
+                                   active_prev_contexts,
                                    full_draft_graph_,
                                    run_fn);
       }
     } else {
-      hidden = model_->forward(active_tokens,
-                               active_positions,
-                               swa_caches(caches),
-                               table,
-                               active_prev_context);
+      hidden = model_->forward_batched(active_tokens,
+                                       active_positions,
+                                       swa_caches(caches),
+                                       active_table,
+                                       active_prev_contexts);
     }
-    if (idle_dp_padded) {
+    if (dp_padded) {
       hidden = hidden.narrow(0, 0, orig_tokens_numel);
     }
     if (stream.has_value()) {

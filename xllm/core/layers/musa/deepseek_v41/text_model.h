@@ -417,7 +417,10 @@ class DeepseekV41TextModel final {
       const torch::Tensor& ratio2_table,
       const std::vector<int64_t>& context_lengths,
       const std::vector<std::optional<torch::Tensor>>& engram_rows,
-      const std::optional<torch::Tensor>& engram_mask) {
+      const std::optional<torch::Tensor>& engram_mask,
+      int64_t per_req_q = 1,
+      AuxHiddenCapture* auxiliary = nullptr,
+      int64_t decode_capacity = 0) {
     CHECK(input_ids.defined() && positions.defined());
     CHECK_EQ(input_ids.device(), embedding_.device());
     CHECK_EQ(positions.device(), embedding_.device());
@@ -431,9 +434,12 @@ class DeepseekV41TextModel final {
     CHECK_EQ(caches.size(), layers_.size());
     CHECK_EQ(engram_rows.size(), layers_.size());
     CHECK(!owner_attention_) << "Owner DeepEP supports one request only";
-    CHECK_EQ(context_lengths.size(), static_cast<size_t>(input_ids.size(0)));
-    CHECK_GT(input_ids.size(0), 1);
-    CHECK_LE(input_ids.size(0), 64);
+    const int64_t num_reqs = static_cast<int64_t>(context_lengths.size());
+    CHECK_GT(num_reqs, 1);
+    CHECK_LE(num_reqs, 64);
+    CHECK_GE(per_req_q, 1);
+    CHECK_LE(per_req_q, 6);
+    CHECK_EQ(num_reqs * per_req_q, input_ids.size(0));
     torch::DeviceGuard guard(embedding_.device());
     torch::Tensor hidden =
         torch::embedding(embedding_, input_ids.to(torch::kInt64));
@@ -443,7 +449,11 @@ class DeepseekV41TextModel final {
     torch::Tensor pre_mix = torch::zeros(
         {input_ids.size(0), 4}, hidden.options().dtype(torch::kFloat32));
     pre_mix.select(1, 0).fill_(1.0);
-    std::vector<DeepseekV41AttentionRuntime> shared(input_ids.size(0));
+    std::vector<DeepseekV41AttentionRuntime> shared(num_reqs);
+    for (int64_t r = 0; r < num_reqs; ++r) {
+      shared[r].decode_capacity = decode_capacity;
+    }
+    last_output_row_offset_ = 0;
     const bool diagnostic_progress = false;
     for (size_t index = 0; index < layers_.size(); ++index) {
       if (diagnostic_progress) {
@@ -454,6 +464,11 @@ class DeepseekV41TextModel final {
                                                 static_cast<int64_t>(index));
       const torch::Tensor& table =
           source_ratios_[index] == 1 ? ratio1_table : ratio2_table;
+      if (auxiliary != nullptr &&
+          auxiliary->should_capture(static_cast<int32_t>(index))) {
+        auxiliary->capture_layer(
+            static_cast<int32_t>(index), hidden.mean(1), std::nullopt);
+      }
       std::tie(hidden, pre_mix) = layers_[index]->forward_batched_decode(
           hidden,
           pre_mix,

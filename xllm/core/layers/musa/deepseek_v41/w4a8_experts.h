@@ -69,7 +69,7 @@ class DeepseekV41W4A8Experts final {
     return combine(dispatched,
                    ids,
                    route_weights,
-                   (valid_prefix_swiglu_ && input.size(0) <= 8) ||
+                   (valid_prefix_swiglu_ && input.size(0) <= 256) ||
                        (prefill_valid_prefix_swiglu_ && input.size(0) > 8),
                    prefill_parallel_swiglu_ && input.size(0) > 8);
   }

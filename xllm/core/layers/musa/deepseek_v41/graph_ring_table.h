@@ -17,8 +17,8 @@ inline void deepseek_v41_copy_graph_ring_table(torch::Tensor& target,
                                                const torch::Tensor& source) {
   CHECK_EQ(source.dim(), 2);
   CHECK_EQ(target.dim(), 2);
-  CHECK_EQ(source.size(0), 1);
-  CHECK_EQ(target.size(0), 1);
+  CHECK_GT(source.size(0), 0);
+  CHECK_EQ(source.size(0), target.size(0));
   CHECK_GT(source.size(1), 0);
   CHECK_GT(target.size(1), 0);
   CHECK_EQ(source.device(), target.device());
