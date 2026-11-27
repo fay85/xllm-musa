@@ -396,7 +396,8 @@ class DeepseekV41Moe final {
 
   torch::Tensor forward_shared(const torch::Tensor& input) {
     const DeepseekV41ProfileRange range("V41/MoE/shared");
-    if (!config_.prefill_shared_row_partition || input.size(0) <= 8) {
+    if (!config_.prefill_shared_row_partition || input.size(0) <= 8 ||
+        (ep_group_ != nullptr && input.size(0) % ep_group_->world_size() != 0)) {
       return shared_.forward(input);
     }
     CHECK(ep_group_ != nullptr);

@@ -378,7 +378,7 @@ class DeepseekV41TextModel final {
     CHECK(!owner_attention_) << "Owner DeepEP supports one request only";
     CHECK_EQ(context_lengths.size(), static_cast<size_t>(input_ids.size(0)));
     CHECK_GT(input_ids.size(0), 1);
-    CHECK_LE(input_ids.size(0), 8);
+    CHECK_LE(input_ids.size(0), 64);
     torch::DeviceGuard guard(embedding_.device());
     torch::Tensor hidden =
         torch::embedding(embedding_, input_ids.to(torch::kInt64));

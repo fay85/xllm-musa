@@ -16,6 +16,17 @@ SPDX-License-Identifier: Apache-2.0
 namespace xllm::kernel::musa {
 namespace {
 
+int64_t tensor_byte_span(const torch::Tensor& tensor) {
+  if (tensor.numel() == 0) {
+    return 0;
+  }
+  int64_t element_span = 1;
+  for (int64_t dim = 0; dim < tensor.dim(); ++dim) {
+    element_span += (tensor.size(dim) - 1) * tensor.stride(dim);
+  }
+  return element_span * static_cast<int64_t>(tensor.element_size());
+}
+
 torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
                                         const torch::Tensor& kv,
                                         const torch::Tensor& indices,
@@ -92,7 +103,8 @@ torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
       to_ffi_tensor(lse),
       to_ffi_tensor(bias),
       scale * kLog2E,
-      /*persistent_blocks=*/int64_t{0});
+      /*persistent_blocks=*/int64_t{0},
+      /*kv_span_bytes=*/tensor_byte_span(keys));
   return output;
 }
 
