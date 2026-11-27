@@ -512,18 +512,17 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     std::vector<int32_t> dp_token_nums;
     bool dp_uniform_rows = false;
     if (dp_size() > 1) {
-      if (static_cast<int64_t>(params.parallel.dp_global_token_nums.size()) ==
-          dp_size()) {
-        dp_token_nums = params.parallel.dp_global_token_nums;
-      } else {
-        const torch::Tensor local_n = torch::tensor(
-            {static_cast<int32_t>(tokens.numel())},
-            options_.dtype(torch::kInt32));
-        const torch::Tensor all_n =
-            dp_group_->allgather_base_sync(local_n).to(torch::kCPU).contiguous();
-        const int32_t* ptr = all_n.data_ptr<int32_t>();
-        dp_token_nums.assign(ptr, ptr + dp_size());
-      }
+      // Idle DP shards execute with dummy padded tokens (e.g. 1 token) while
+      // dp_global_token_nums reports 0. AllGather actual local tensor row
+      // counts (32 B total) so every rank agrees identically for Engram/MoE
+      // collectives and lockstep Graph eligibility (including C1-C7 sparse DP8).
+      const torch::Tensor local_n = torch::tensor(
+          {static_cast<int32_t>(tokens.numel())},
+          options_.dtype(torch::kInt32));
+      const torch::Tensor all_n =
+          dp_group_->allgather_base_sync(local_n).to(torch::kCPU).contiguous();
+      const int32_t* ptr = all_n.data_ptr<int32_t>();
+      dp_token_nums.assign(ptr, ptr + dp_size());
       dp_uniform_rows =
           tokens.numel() > 0 &&
           std::all_of(dp_token_nums.begin(),
