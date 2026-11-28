@@ -35,4 +35,12 @@ torch::Tensor deepseek_v41_rope_fp4_quant(const torch::Tensor& input,
                                           int64_t group_size,
                                           bool e4m3_scale);
 
+// Quantize V4.1 indexer Q [Q, 32, 128] (folding per-head q_scale into
+// head_weights -> FP32 w_eff) and committed K [committed, 128] -> FP8 E4M3 +
+// FP32 kv_scale for MATE mp31_fp8_mqa_logits.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_indexer_quant_fp8(const torch::Tensor& query,
+                               const torch::Tensor& head_weights,
+                               const torch::Tensor& keys_committed);
+
 }  // namespace xllm::kernel::musa

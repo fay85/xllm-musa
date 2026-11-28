@@ -88,6 +88,25 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
 torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
                                            double input_scale);
 
+// Sender-side FP8-packed DP MoE AllGather (100% bit-exact with static_scale):
+// packs FP8 activations [hidden] + FP32 route_weights [topk] + INT64 ids [topk]
+// into 16-byte aligned rows (5200 B/row for H=5120, topk=6; 1.98x smaller than BF16).
+torch::Tensor deepseek_v41_dp_pack_moe_inputs_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& expert_ids,
+    double static_scale);
+
+// Fused unpack + expert dispatch directly from FP8-packed AllGather buffer
+// using vectorized uint4 copies (eliminates unpack kernel + 7x redundant quant).
+std::tuple<DeepseekV41W4A8Dispatch, torch::Tensor, torch::Tensor>
+deepseek_v41_w4a8_dispatch_packed_fp8(const torch::Tensor& packed_global,
+                                      int64_t hidden,
+                                      int64_t topk,
+                                      int64_t first_expert,
+                                      int64_t local_experts,
+                                      double static_scale);
+
 torch::Tensor deepseek_v41_prefill_ragged_experts(
     const torch::Tensor& input,
     const torch::Tensor& ids,

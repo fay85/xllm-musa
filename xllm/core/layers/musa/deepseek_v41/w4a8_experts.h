@@ -74,6 +74,27 @@ class DeepseekV41W4A8Experts final {
                    prefill_parallel_swiglu_ && input.size(0) > 8);
   }
 
+  torch::Tensor forward_packed_fp8(const torch::Tensor& packed_global,
+                                   int64_t hidden,
+                                   int64_t topk) const {
+    const DeepseekV41ProfileRange range("V41/MoE/W4A8_packed_fp8");
+    auto [dispatched, route_weights, ids] =
+        kernel::musa::deepseek_v41_w4a8_dispatch_packed_fp8(
+            packed_global.contiguous(),
+            hidden,
+            topk,
+            first_expert_,
+            gate_up_.size(0),
+            gate_up_input_scale_);
+    return combine(dispatched,
+                   ids,
+                   route_weights,
+                   (valid_prefix_swiglu_ && packed_global.size(0) <= 512) ||
+                       (prefill_valid_prefix_swiglu_ &&
+                        packed_global.size(0) > 8),
+                   prefill_parallel_swiglu_ && packed_global.size(0) > 8);
+  }
+
   torch::Tensor forward_ragged(const torch::Tensor& input,
                                const torch::Tensor& ids,
                                const torch::Tensor& route_weights,

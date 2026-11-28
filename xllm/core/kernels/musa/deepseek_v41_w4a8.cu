@@ -830,4 +830,201 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   return output;
 }
 
+
+namespace {
+
+constexpr int64_t align16_u8(int64_t x) { return (x + 15) & ~int64_t(15); }
+
+__global__ void dp_pack_moe_fp8_kernel(const c10::BFloat16* __restrict__ input,
+                                       const float* __restrict__ weights,
+                                       const int64_t* __restrict__ ids,
+                                       uint8_t* __restrict__ packed,
+                                       int32_t hidden,
+                                       int32_t topk,
+                                       int32_t w_off,
+                                       int32_t id_off,
+                                       int32_t row_stride,
+                                       float static_scale) {
+  const int32_t row = blockIdx.x;
+  const c10::BFloat16* src = input + static_cast<int64_t>(row) * hidden;
+  uint8_t* dst = packed + static_cast<int64_t>(row) * row_stride;
+  for (int32_t c = threadIdx.x; c < hidden; c += blockDim.x) {
+    const float v =
+        fminf(kFp8Max, fmaxf(-kFp8Max, static_cast<float>(src[c]) / static_scale));
+    dst[c] = c10::Float8_e4m3fn(v).x;
+  }
+  if (threadIdx.x < topk) {
+    reinterpret_cast<float*>(dst + w_off)[threadIdx.x] =
+        weights[static_cast<int64_t>(row) * topk + threadIdx.x];
+    reinterpret_cast<int64_t*>(dst + id_off)[threadIdx.x] =
+        ids[static_cast<int64_t>(row) * topk + threadIdx.x];
+  }
+}
+
+__global__ void dispatch_packed_fp8_kernel(
+    const uint8_t* __restrict__ packed_global,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t* __restrict__ counts,
+    int32_t* __restrict__ route_rows,
+    float* __restrict__ out_weights,
+    int64_t* __restrict__ out_ids,
+    int32_t hidden,
+    int32_t topk,
+    int32_t w_off,
+    int32_t id_off,
+    int32_t row_stride,
+    int32_t first_expert,
+    int32_t experts,
+    int32_t capacity,
+    float static_scale) {
+  const int32_t route = blockIdx.x;
+  const int32_t token = route / topk;
+  const int32_t k = route - token * topk;
+  const uint8_t* row_ptr =
+      packed_global + static_cast<int64_t>(token) * row_stride;
+  __shared__ int32_t s_row;
+  __shared__ int64_t s_expert;
+  if (threadIdx.x == 0) {
+    const int64_t id = reinterpret_cast<const int64_t*>(row_ptr + id_off)[k];
+    const float w = reinterpret_cast<const float*>(row_ptr + w_off)[k];
+    out_ids[route] = id;
+    out_weights[route] = w;
+    const int64_t expert = id - first_expert;
+    s_expert = expert;
+    if (expert < 0 || expert >= experts) {
+      route_rows[route] = -1;
+      s_row = -1;
+    } else {
+      const int32_t r = atomicAdd(counts + expert, 1);
+      route_rows[route] = r;
+      s_row = r;
+      scales[expert * capacity + r] = static_scale;
+    }
+  }
+  __syncthreads();
+  if (s_row < 0) return;
+  const int64_t target_row = s_expert * capacity + s_row;
+  const uint4* src_vec = reinterpret_cast<const uint4*>(row_ptr);
+  uint4* dst_vec = reinterpret_cast<uint4*>(output + target_row * hidden);
+  const int32_t vecs = hidden >> 4;
+  for (int32_t i = threadIdx.x; i < vecs; i += blockDim.x) {
+    dst_vec[i] = src_vec[i];
+  }
+}
+
+}  // namespace
+
+torch::Tensor deepseek_v41_dp_pack_moe_inputs_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& expert_ids,
+    double static_scale) {
+  CHECK(input.defined() && route_weights.defined() && expert_ids.defined());
+  CHECK(input.device().is_privateuseone());
+  check_gpu_contiguous(input, input.device(), torch::kBFloat16);
+  check_gpu_contiguous(route_weights, input.device(), torch::kFloat32);
+  check_gpu_contiguous(expert_ids, input.device(), torch::kInt64);
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(route_weights.dim(), 2);
+  CHECK_EQ(expert_ids.sizes(), route_weights.sizes());
+  CHECK_EQ(input.size(0), expert_ids.size(0));
+  CHECK_GT(input.size(1), 0);
+  CHECK_EQ(input.size(1) % 16, 0);
+  CHECK_GT(expert_ids.size(1), 0);
+  CHECK_LE(expert_ids.size(1), 32);
+  CHECK(static_scale > 0.0 && std::isfinite(static_scale));
+  const int64_t rows = input.size(0);
+  const int64_t hidden = input.size(1);
+  const int64_t topk = expert_ids.size(1);
+  const int64_t w_off = align16_u8(hidden);
+  const int64_t id_off = align16_u8(w_off + topk * 4);
+  const int64_t row_stride = align16_u8(id_off + topk * 8);
+  torch::DeviceGuard guard(input.device());
+  torch::Tensor packed =
+      torch::empty({rows, row_stride}, input.options().dtype(torch::kUInt8));
+  if (rows > 0) {
+    dp_pack_moe_fp8_kernel<<<static_cast<uint32_t>(rows),
+                             256,
+                             0,
+                             current_musa_stream(input.device())>>>(
+        input.data_ptr<c10::BFloat16>(),
+        route_weights.data_ptr<float>(),
+        expert_ids.data_ptr<int64_t>(),
+        packed.data_ptr<uint8_t>(),
+        static_cast<int32_t>(hidden),
+        static_cast<int32_t>(topk),
+        static_cast<int32_t>(w_off),
+        static_cast<int32_t>(id_off),
+        static_cast<int32_t>(row_stride),
+        static_cast<float>(static_scale));
+    check_musa_kernel_launch("V4.1 DP pack MoE FP8 inputs");
+  }
+  return packed;
+}
+
+std::tuple<DeepseekV41W4A8Dispatch, torch::Tensor, torch::Tensor>
+deepseek_v41_w4a8_dispatch_packed_fp8(const torch::Tensor& packed_global,
+                                      int64_t hidden,
+                                      int64_t topk,
+                                      int64_t first_expert,
+                                      int64_t local_experts,
+                                      double static_scale) {
+  CHECK(packed_global.defined() && packed_global.device().is_privateuseone());
+  check_gpu_contiguous(packed_global, packed_global.device(), torch::kUInt8);
+  CHECK_EQ(packed_global.dim(), 2);
+  const int64_t rows = packed_global.size(0);
+  CHECK_GT(rows, 0);
+  CHECK_LE(rows, 512);
+  CHECK_GT(hidden, 0);
+  CHECK_EQ(hidden % kGroupSize, 0);
+  CHECK_GT(topk, 0);
+  CHECK_LE(topk, 32);
+  CHECK(static_scale > 0.0 && std::isfinite(static_scale));
+  const int64_t w_off = align16_u8(hidden);
+  const int64_t id_off = align16_u8(w_off + topk * 4);
+  const int64_t row_stride = align16_u8(id_off + topk * 8);
+  CHECK_EQ(packed_global.size(1), row_stride);
+  torch::DeviceGuard guard(packed_global.device());
+  const int64_t capacity = (rows + 127) / 128 * 128;
+  const auto opts = packed_global.options();
+  torch::Tensor output =
+      torch::empty({local_experts, capacity, hidden},
+                   opts.dtype(torch::kFloat8_e4m3fn));
+  torch::Tensor scales =
+      torch::empty({local_experts, capacity, 1}, opts.dtype(torch::kFloat32));
+  torch::Tensor counts =
+      torch::zeros({local_experts}, opts.dtype(torch::kInt32));
+  torch::Tensor route_rows =
+      torch::empty({rows, topk}, opts.dtype(torch::kInt32));
+  torch::Tensor out_weights =
+      torch::empty({rows, topk}, opts.dtype(torch::kFloat32));
+  torch::Tensor out_ids =
+      torch::empty({rows, topk}, opts.dtype(torch::kInt64));
+  dispatch_packed_fp8_kernel<<<static_cast<uint32_t>(rows * topk),
+                               256,
+                               0,
+                               current_musa_stream(packed_global.device())>>>(
+      packed_global.data_ptr<uint8_t>(),
+      output.data_ptr<c10::Float8_e4m3fn>(),
+      scales.data_ptr<float>(),
+      counts.data_ptr<int32_t>(),
+      route_rows.data_ptr<int32_t>(),
+      out_weights.data_ptr<float>(),
+      out_ids.data_ptr<int64_t>(),
+      static_cast<int32_t>(hidden),
+      static_cast<int32_t>(topk),
+      static_cast<int32_t>(w_off),
+      static_cast<int32_t>(id_off),
+      static_cast<int32_t>(row_stride),
+      static_cast<int32_t>(first_expert),
+      static_cast<int32_t>(local_experts),
+      static_cast<int32_t>(capacity),
+      static_cast<float>(static_scale));
+  check_musa_kernel_launch("V4.1 W4A8 dispatch packed FP8");
+  return {DeepseekV41W4A8Dispatch{output, scales, counts, route_rows},
+          out_weights,
+          out_ids};
+}
+
 }  // namespace xllm::kernel::musa

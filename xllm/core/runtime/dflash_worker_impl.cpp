@@ -68,6 +68,11 @@ limitations under the License.
 #include "core/util/env_var.h"
 #include "util/utils.h"
 
+#if defined(USE_MUSA)
+#include "core/layers/musa/deepseek_v41/prefill_tail.h"
+#include "core/util/env_var.h"
+#endif
+
 namespace xllm {
 namespace {
 
@@ -981,13 +986,38 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
   Timer timer;
   dsv4_reset_initialized_requests(this, input);
   ForwardInput processed_target_input;
-  ForwardOutput output =
-      speculative_worker::run_worker_no_sync(*impl_,
-                                             input,
-                                             *prepare_stream_,
-                                             *compute_stream_,
-                                             &processed_target_input)
-          .value();
+  bool cache_only = false;
+  ForwardOutput output;
+  {
+#if defined(USE_MUSA)
+    const bool skip_ced =
+        util::get_bool_env("XLLM_DSV41_SKIP_INTERMEDIATE_CED", false);
+    const auto& ip = input.input_params;
+    const auto& next = ip.embedding.extra_token_ids;
+    const bool has_next = next.size() == 1 && next.front() >= 0;
+    const bool samples = input.sampling_params.selected_token_idxes.defined();
+    const bool eligible =
+        skip_ced &&
+        impl_->context_.get_model_args().model_type() == "deepseek_v41" &&
+        ip.meta.num_sequences == 1 && has_next && !samples &&
+        input.token_ids.numel() > 512;
+    const layer::DeepseekV41CacheOnlyPrefillGuard guard(eligible);
+#endif
+    output = speculative_worker::run_worker_no_sync(*impl_,
+                                                    input,
+                                                    *prepare_stream_,
+                                                    *compute_stream_,
+                                                    &processed_target_input)
+                 .value();
+#if defined(USE_MUSA)
+    cache_only = layer::DeepseekV41CacheOnlyPrefillGuard::active();
+    if (cache_only) {
+      LOG_FIRST_N(INFO, 4)
+          << "V41_CACHE_ONLY_PREFILL_GUARD active tokens="
+          << input.token_ids.numel();
+    }
+#endif
+  }
   COUNTER_ADD(speculative_execution_latency_seconds_target,
               timer.elapsed_seconds());
 
@@ -1049,7 +1079,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
   // replaced with the 1-row bootstrap slice below (required for phase-2 defer).
   torch::Tensor embeddings = output.sample_output.embeddings;
   const bool defer_context_kv = input.mtp_prefill_phase == 1;
-  if (!defer_context_kv && embeddings.defined()) {
+  if (!cache_only && !defer_context_kv && embeddings.defined()) {
     std::vector<std::string> failed_request_ids =
         run_prefill_context_kv(processed_target_input, embeddings);
     output.failed_request_ids.insert(

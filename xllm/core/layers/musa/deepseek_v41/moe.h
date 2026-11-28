@@ -115,7 +115,7 @@ class DeepseekV41Moe final {
            !config_.shared_expert_tp_reduce && !config_.deep_ep_ll));
     CHECK(!config_.prefill_gate_row_partition ||
           (ep_group_ != nullptr && ep_group_->world_size() == 8 &&
-           !config_.deep_ep_ll && !config_.prefill_gate_bf16_fp32_projection));
+           !config_.deep_ep_ll));
     CHECK_GE(config_.first_expert, 0);
     CHECK(weights_.gate.defined());
     CHECK_EQ(weights_.gate.dim(), 2);
@@ -161,6 +161,16 @@ class DeepseekV41Moe final {
         config_.gate_bf16_fp32_projection,
         config_.gate_simt_projection,
         config_.prefill_gate_bf16_fp32_projection);
+    if (ep_group_ != nullptr && ep_group_->world_size() > 1 &&
+        config_.w4a8_static_activation &&
+        weights_.expert_input_scale[0] > 0.0) {
+      const auto scale = torch::full(
+          {1},
+          weights_.expert_input_scale[0],
+          weights_.gate.options().dtype(torch::kFloat32));
+      const auto scales = ep_group_->allgather_base_sync(scale).reshape({-1});
+      common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
+    }
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
       w4a8_ = std::make_unique<DeepseekV41W4A8Experts>(
           weights_.expert[0],
@@ -461,18 +471,27 @@ class DeepseekV41Moe final {
           dp_group->world_size() == ep_group_->world_size());
     torch::Tensor local_routed;
     if (dp->uniform_rows) {
-      const bool use_packed =
-          util::get_bool_env("XLLM_DSV41_DP_PACKED_MOE_GATHER", true) &&
-          input.dim() == 2 &&
-          (input.size(1) * input.element_size()) % 16 == 0;
-      torch::Tensor global_input;
-      torch::Tensor global_weights;
-      torch::Tensor global_ids;
-      if (use_packed) {
-        torch::Tensor packed_local = kernel::musa::deepseek_v4_dp_pack_moe_inputs(
-            input, route_weights, indices);
+      static const bool dp_fp8_packed =
+          util::get_bool_env("XLLM_DSV41_DP_FP8_PACKED_GATHER", false);
+      static const bool dp_ipc_ag =
+          util::get_bool_env("XLLM_DSV41_DP_IPC_ALLGATHER", true);
+      const bool fp8_dp_eligible =
+          dp_fp8_packed && w4a8_ != nullptr && config_.w4a8_static_activation &&
+          weights_.expert_input_scale[0] > 0.0 && input.dim() == 2 &&
+          input.scalar_type() == torch::kBFloat16 && input.size(1) % 128 == 0 &&
+          route_weights.scalar_type() == torch::kFloat32 &&
+          indices.scalar_type() == torch::kInt64 &&
+          input.size(0) * dp_group->world_size() <= 512;
+      torch::Tensor routed;
+      if (fp8_dp_eligible && common_gather_scale_.value_or(false)) {
+        torch::Tensor packed_local =
+            kernel::musa::deepseek_v41_dp_pack_moe_inputs_fp8(
+                input.contiguous(),
+                route_weights.contiguous(),
+                indices.contiguous(),
+                weights_.expert_input_scale[0]);
         torch::Tensor packed_global;
-        if (util::get_bool_env("XLLM_DSV41_DP_IPC_ALLGATHER", true)) {
+        if (dp_ipc_ag) {
           if (auto custom_ag = musa_allgather_custom(dp_group, packed_local)) {
             packed_global = custom_ag->flatten(0, 1);
           }
@@ -481,25 +500,54 @@ class DeepseekV41Moe final {
           packed_global =
               dp_group->allgather_base_sync(packed_local).flatten(0, 1);
         }
-        std::tie(global_input, global_weights, global_ids) =
-            kernel::musa::deepseek_v4_dp_unpack_moe_inputs(
-                packed_global,
-                input.size(1),
-                input.scalar_type(),
-                route_weights.size(1),
-                route_weights.scalar_type(),
-                indices.scalar_type());
+        LOG_FIRST_N(INFO, 2)
+            << "Native V4.1 DP8 MoE sender-FP8 packed AG rows="
+            << packed_global.size(0)
+            << ", local_bytes=" << packed_local.nbytes();
+        routed = w4a8_->forward_packed_fp8(
+            packed_global, input.size(1), indices.size(1));
       } else {
-        global_input =
-            dp_group->allgather_base_sync(input.contiguous()).flatten(0, 1);
-        global_weights =
-            dp_group->allgather_base_sync(route_weights.contiguous())
-                .flatten(0, 1);
-        global_ids =
-            dp_group->allgather_base_sync(indices.contiguous()).flatten(0, 1);
+        const bool use_packed =
+            util::get_bool_env("XLLM_DSV41_DP_PACKED_MOE_GATHER", true) &&
+            input.dim() == 2 &&
+            (input.size(1) * input.element_size()) % 16 == 0;
+        torch::Tensor global_input;
+        torch::Tensor global_weights;
+        torch::Tensor global_ids;
+        if (use_packed) {
+          torch::Tensor packed_local =
+              kernel::musa::deepseek_v4_dp_pack_moe_inputs(
+                  input, route_weights, indices);
+          torch::Tensor packed_global;
+          if (dp_ipc_ag) {
+            if (auto custom_ag =
+                    musa_allgather_custom(dp_group, packed_local)) {
+              packed_global = custom_ag->flatten(0, 1);
+            }
+          }
+          if (!packed_global.defined()) {
+            packed_global =
+                dp_group->allgather_base_sync(packed_local).flatten(0, 1);
+          }
+          std::tie(global_input, global_weights, global_ids) =
+              kernel::musa::deepseek_v4_dp_unpack_moe_inputs(
+                  packed_global,
+                  input.size(1),
+                  input.scalar_type(),
+                  route_weights.size(1),
+                  route_weights.scalar_type(),
+                  indices.scalar_type());
+        } else {
+          global_input =
+              dp_group->allgather_base_sync(input.contiguous()).flatten(0, 1);
+          global_weights =
+              dp_group->allgather_base_sync(route_weights.contiguous())
+                  .flatten(0, 1);
+          global_ids =
+              dp_group->allgather_base_sync(indices.contiguous()).flatten(0, 1);
+        }
+        routed = compute_local_routed(global_input, global_ids, global_weights);
       }
-      torch::Tensor routed =
-          compute_local_routed(global_input, global_ids, global_weights);
       CHECK_EQ(routed.scalar_type(), torch::kFloat32);
       const int64_t local_rows = input.size(0);
       static const bool custom_rs_bf16 =
