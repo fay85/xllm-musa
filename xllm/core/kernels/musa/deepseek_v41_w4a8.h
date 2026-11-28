@@ -85,6 +85,9 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
                                              const std::string& directory,
                                              int64_t alignment);
 
+torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
+                                           double input_scale);
+
 torch::Tensor deepseek_v41_prefill_ragged_experts(
     const torch::Tensor& input,
     const torch::Tensor& ids,
@@ -97,6 +100,7 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     double input_scale,
     double activation_scale,
     double limit,
-    const std::string& directory);
+    const std::string& directory,
+    bool output_bf16 = false);
 
 }  // namespace xllm::kernel::musa

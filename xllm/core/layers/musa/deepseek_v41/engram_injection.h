@@ -54,12 +54,29 @@ class DeepseekV41EngramInjection final {
     CHECK_EQ(residual.dim(), 3);
     CHECK_EQ(residual.size(1), 4);
     CHECK_EQ(residual.size(2), 5120);
-    CHECK_LE(residual.size(0), 512);
     CHECK_EQ(gathered_embedding.dim(), 2);
     CHECK_EQ(gathered_embedding.size(0), residual.size(0));
-    const torch::Tensor kv = projection_.forward(gathered_embedding);
-    return kernel::musa::deepseek_v41_engram_gate(
-        residual, kv, query_weight_, key_weight_, token_mask);
+    const int64_t rows = residual.size(0);
+    if (rows <= 512) {
+      const torch::Tensor kv = projection_.forward(gathered_embedding);
+      return kernel::musa::deepseek_v41_engram_gate(
+          residual, kv, query_weight_, key_weight_, token_mask);
+    }
+    std::vector<torch::Tensor> parts;
+    parts.reserve((rows + 511) / 512);
+    for (int64_t start = 0; start < rows; start += 512) {
+      const int64_t count = std::min<int64_t>(512, rows - start);
+      const torch::Tensor kv =
+          projection_.forward(gathered_embedding.narrow(0, start, count));
+      const std::optional<torch::Tensor> sub_mask =
+          token_mask.has_value()
+              ? std::make_optional(token_mask->narrow(0, start, count))
+              : std::nullopt;
+      parts.emplace_back(kernel::musa::deepseek_v41_engram_gate(
+          residual.narrow(0, start, count), kv, query_weight_, key_weight_,
+          sub_mask));
+    }
+    return torch::cat(parts, 0);
   }
 
  private:

@@ -546,7 +546,27 @@ __global__ void ragged_offsets(const int32_t* counts,
   offsets[experts] = total;
 }
 
-__global__ void ragged_pack_static(const c10::BFloat16* input,
+__device__ __forceinline__ c10::Float8_e4m3fn route_value(c10::BFloat16 x,
+                                                          float scale) {
+  return c10::Float8_e4m3fn(
+      fminf(448.f, fmaxf(-448.f, static_cast<float>(x) / scale)));
+}
+
+__device__ __forceinline__ c10::Float8_e4m3fn route_value(uint8_t x, float) {
+  return c10::Float8_e4m3fn(x, c10::Float8_e4m3fn::from_bits());
+}
+
+__global__ void pack_gather_fp8_kernel(const c10::BFloat16* input,
+                                       uint8_t* packed,
+                                       int64_t n,
+                                       float scale) {
+  const int64_t index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index < n) packed[index] = route_value(input[index], scale).x;
+}
+
+template <typename Input>
+__global__ void ragged_pack_static(const Input* input,
                                    const int64_t* ids,
                                    const int32_t* offsets,
                                    int32_t* links,
@@ -557,8 +577,6 @@ __global__ void ragged_pack_static(const c10::BFloat16* input,
                                    int first,
                                    float scale) {
   const int route = blockIdx.x;
-  // Every thread must see the original local row before the shared link is
-  // updated.
   __shared__ int slot;
   if (threadIdx.x == 0) {
     const int local = links[route];
@@ -571,8 +589,7 @@ __global__ void ragged_pack_static(const c10::BFloat16* input,
   const int64_t in = static_cast<int64_t>(route / topk) * hidden;
   const int64_t out = static_cast<int64_t>(slot) * hidden;
   for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-    q[out + i] = c10::Float8_e4m3fn(
-        fminf(448.f, fmaxf(-448.f, static_cast<float>(input[in + i]) / scale)));
+    q[out + i] = route_value(input[in + i], scale);
   }
 }
 
@@ -616,7 +633,50 @@ __global__ void ragged_combine_fp32(const c10::BFloat16* expert,
   }
   output[static_cast<int64_t>(token) * width + col] = sum;
 }
+
+__global__ void ragged_combine_bf16(const c10::BFloat16* expert,
+                                    const int32_t* links,
+                                    const float* weights,
+                                    c10::BFloat16* output,
+                                    int width,
+                                    int topk) {
+  const int token = blockIdx.y;
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= width) return;
+  float sum = 0.f;
+  for (int k = 0; k < topk; ++k) {
+    const int route = token * topk + k;
+    const int row = links[route];
+    if (row >= 0)
+      sum +=
+          weights[route] *
+          static_cast<float>(expert[static_cast<int64_t>(row) * width + col]);
+  }
+  output[static_cast<int64_t>(token) * width + col] =
+      static_cast<c10::BFloat16>(sum);
+}
 }  // namespace
+
+torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
+                                           double input_scale) {
+  check_gpu_contiguous(input, input.device(), torch::kBFloat16);
+  CHECK(input.device().is_privateuseone());
+  CHECK(input_scale > 0 && std::isfinite(input_scale));
+  const torch::DeviceGuard guard(input.device());
+  auto bytes =
+      torch::empty(input.sizes(), input.options().dtype(torch::kUInt8));
+  if (input.numel() != 0) {
+    const int64_t blocks = (input.numel() + 255) / 256;
+    CHECK_LE(blocks, std::numeric_limits<int32_t>::max());
+    pack_gather_fp8_kernel<<<blocks, 256, 0, current_musa_stream(input.device())>>>(
+        input.data_ptr<c10::BFloat16>(),
+        bytes.data_ptr<uint8_t>(),
+        input.numel(),
+        static_cast<float>(input_scale));
+    check_musa_kernel_launch("V4.1 FP8 expert input before EP all-gather");
+  }
+  return bytes;
+}
 
 torch::Tensor deepseek_v41_prefill_ragged_experts(
     const torch::Tensor& input,
@@ -630,10 +690,13 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     double input_scale,
     double activation_scale,
     double limit,
-    const std::string& directory) {
+    const std::string& directory,
+    bool output_bf16) {
   const auto dev = input.device();
   CHECK(dev.is_privateuseone());
-  check_gpu_contiguous(input, dev, torch::kBFloat16);
+  CHECK(input.scalar_type() == torch::kBFloat16 ||
+        input.scalar_type() == torch::kUInt8);
+  check_gpu_contiguous(input, dev, input.scalar_type());
   check_gpu_contiguous(ids, dev, torch::kInt64);
   check_gpu_contiguous(weights, dev, torch::kFloat32);
   CHECK_EQ(input.dim(), 2);
@@ -684,20 +747,31 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   const int total = offsets.select(0, e).item<int32_t>();
   CHECK_GE(total, 0);
   CHECK_LE(total, ids.numel() + e * (alignment - 1));
-  if (!total) return torch::zeros(input.sizes(), f32);
+  if (!total) {
+    return torch::zeros(
+        input.sizes(),
+        output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
+  }
   auto labels = torch::full({total}, -1, i32);
   auto q = torch::zeros({total, width}, fp8);
-  ragged_pack_static<<<ids.numel(), 256, 0, stream>>>(
-      input.data_ptr<c10::BFloat16>(),
-      ids.data_ptr<int64_t>(),
-      offsets.data_ptr<int32_t>(),
-      links.data_ptr<int32_t>(),
-      labels.data_ptr<int32_t>(),
-      q.data_ptr<c10::Float8_e4m3fn>(),
-      width,
-      ids.size(1),
-      first,
-      static_cast<float>(input_scale));
+  auto copy_routes = [&](auto* values) {
+    ragged_pack_static<<<ids.numel(), 256, 0, stream>>>(
+        values,
+        ids.data_ptr<int64_t>(),
+        offsets.data_ptr<int32_t>(),
+        links.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        width,
+        ids.size(1),
+        first,
+        static_cast<float>(input_scale));
+  };
+  if (input.scalar_type() == torch::kUInt8) {
+    copy_routes(input.data_ptr<uint8_t>());
+  } else {
+    copy_routes(input.data_ptr<c10::BFloat16>());
+  }
   check_musa_kernel_launch("V4.1 segmented expert pack with checkpoint scale");
   auto up =
       deepseek_v41_ragged_s4fp8_gemm(q,
@@ -726,16 +800,30 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
       labels,
       directory,
       alignment);
-  auto output = torch::empty(input.sizes(), f32);
   const dim3 grid((width + 255) / 256, input.size(0));
-  ragged_combine_fp32<<<grid, 256, 0, stream>>>(
-      projected.data_ptr<c10::BFloat16>(),
-      links.data_ptr<int32_t>(),
-      weights.data_ptr<float>(),
-      output.data_ptr<float>(),
-      width,
-      ids.size(1));
-  check_musa_kernel_launch("V4.1 segmented expert FP32 weighted output");
+  torch::Tensor output;
+  if (output_bf16) {
+    output =
+        torch::empty(input.sizes(), input.options().dtype(torch::kBFloat16));
+    ragged_combine_bf16<<<grid, 256, 0, stream>>>(
+        projected.data_ptr<c10::BFloat16>(),
+        links.data_ptr<int32_t>(),
+        weights.data_ptr<float>(),
+        output.data_ptr<c10::BFloat16>(),
+        width,
+        ids.size(1));
+    check_musa_kernel_launch("V4.1 segmented expert BF16 weighted output");
+  } else {
+    output = torch::empty(input.sizes(), f32);
+    ragged_combine_fp32<<<grid, 256, 0, stream>>>(
+        projected.data_ptr<c10::BFloat16>(),
+        links.data_ptr<int32_t>(),
+        weights.data_ptr<float>(),
+        output.data_ptr<float>(),
+        width,
+        ids.size(1));
+    check_musa_kernel_launch("V4.1 segmented expert FP32 weighted output");
+  }
   LOG_FIRST_N(INFO, 4) << "V41_PREFILL_RAGGED_S4FP8 input=" << input.size(0)
                        << " local_experts=" << e << " padded_rows=" << total
                        << " inner=" << inner << " alignment=" << alignment;

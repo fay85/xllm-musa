@@ -317,8 +317,38 @@ class DeepseekV41Moe final {
     CHECK(w4a8_ != nullptr && ep_group_ != nullptr);
     CHECK(!config_.deep_ep_ll && !config_.shared_expert_tp_reduce &&
           !config_.prefill_custom_allreduce);
+    static const bool prefill_fp8_ep_gather =
+        util::get_bool_env("XLLM_DSV41_PREFILL_FP8_EP_GATHER", false);
+    static const bool prefill_bf16_ep_reduce =
+        util::get_bool_env("XLLM_DSV41_PREFILL_BF16_EP_REDUCE", false);
+    const int64_t rows = local.size(0) * ep_group_->world_size();
+    const bool fp8_eligible =
+        prefill_fp8_ep_gather && config_.prefill_gate_row_partition &&
+        ep_group_->world_size() == 8 && config_.w4a8_static_activation &&
+        !config_.prefill_ragged_provider.empty() &&
+        !weights_.expert_input_scale.empty() &&
+        weights_.expert_input_scale[0] > 0.0 && rows > 127 &&
+        rows <= kDeepseekV41PrefillMaxRows;
+    if (fp8_eligible && !common_gather_scale_.has_value()) {
+      const auto scale = torch::full({1},
+                                     weights_.expert_input_scale[0],
+                                     local.options().dtype(torch::kFloat32));
+      const auto scales = ep_group_->allgather_base_sync(scale).reshape({-1});
+      common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
+    }
+    const bool packed_fp8 = fp8_eligible && common_gather_scale_.value_or(false);
+    const torch::Tensor to_send =
+        packed_fp8 ? kernel::musa::deepseek_v41_pack_gather_fp8(
+                         local.contiguous(), weights_.expert_input_scale[0])
+                   : local;
     torch::Tensor input =
-        ep_group_->allgather_base_sync(local).reshape({-1, local.size(1)});
+        ep_group_->allgather_base_sync(to_send).reshape({-1, local.size(1)});
+    if (packed_fp8) {
+      LOG_FIRST_N(INFO, 4) << "V41_FP8_EP_GATHER rank=" << ep_group_->rank()
+                           << " rows=" << rows
+                           << " sent_bytes=" << to_send.nbytes()
+                           << " bf16_bytes=" << local.nbytes();
+    }
     torch::Tensor weights;
     torch::Tensor indices;
     {
@@ -329,11 +359,16 @@ class DeepseekV41Moe final {
               : gate_->forward(input, input_ids);
     }
     torch::Tensor routed;
-    if (!config_.prefill_ragged_provider.empty() && input.size(0) > 127 &&
-        input.size(0) <= kDeepseekV41PrefillMaxRows) {
+    const bool use_ragged =
+        !config_.prefill_ragged_provider.empty() && input.size(0) > 127 &&
+        input.size(0) <= kDeepseekV41PrefillMaxRows;
+    const bool direct_bf16 =
+        prefill_bf16_ep_reduce && use_ragged &&
+        local.scalar_type() == torch::kBFloat16;
+    if (use_ragged) {
       const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
       routed = w4a8_->forward_ragged(
-          input, indices, weights, config_.prefill_ragged_provider);
+          input, indices, weights, config_.prefill_ragged_provider, direct_bf16);
     } else if (config_.prefill_compact_experts &&
                input.size(0) > kDeepseekV41PrefillTileRows) {
       routed = w4a8_->forward_compact(input, indices, weights);
@@ -341,9 +376,25 @@ class DeepseekV41Moe final {
     if (!routed.defined()) {
       routed = forward_w4a8(input, indices, weights);
     }
-    CHECK_EQ(routed.scalar_type(), torch::kFloat32);
-    torch::Tensor output = torch::empty(local.sizes(), routed.options());
-    {
+    torch::Tensor output;
+    if (direct_bf16 ||
+        (prefill_bf16_ep_reduce && local.scalar_type() == torch::kBFloat16)) {
+      torch::Tensor rs_in =
+          routed.scalar_type() == torch::kBFloat16 ? routed
+                                                   : routed.to(torch::kBFloat16);
+      torch::Tensor reduced_bf16 = torch::empty_like(local);
+      {
+        const DeepseekV41ProfileRange reduction_range(
+            "V41/MoE/EP_reduce_scatter_bf16");
+        ep_group_->reduce_scatter(rs_in, reduced_bf16);
+      }
+      LOG_FIRST_N(INFO, 2)
+          << "Native V4.1 P BF16 EP reduce-scatter direct=" << direct_bf16
+          << " rows=" << rs_in.size(0) << " bytes=" << rs_in.nbytes();
+      output = reduced_bf16.to(torch::kFloat32);
+    } else {
+      CHECK_EQ(routed.scalar_type(), torch::kFloat32);
+      output = torch::empty(local.sizes(), routed.options());
       const DeepseekV41ProfileRange reduction_range(
           "V41/MoE/EP_reduce_scatter");
       ep_group_->reduce_scatter(routed, output);
@@ -451,33 +502,54 @@ class DeepseekV41Moe final {
           compute_local_routed(global_input, global_ids, global_weights);
       CHECK_EQ(routed.scalar_type(), torch::kFloat32);
       const int64_t local_rows = input.size(0);
-      std::optional<torch::Tensor> custom_reduced;
-      const bool custom_ar_bf16 =
+      static const bool custom_rs_bf16 =
+          util::get_bool_env("XLLM_DSV41_CUSTOM_RS_BF16", false);
+      static const bool custom_ar_bf16 =
           util::get_bool_env("XLLM_DSV41_CUSTOM_AR_BF16", false);
-      if (util::get_bool_env("XLLM_DSV41_DP_CUSTOM_AR_REDUCE", true) &&
-          routed.size(0) <= 256) {
-        torch::Tensor ar_in =
-            custom_ar_bf16 ? routed.to(torch::kBFloat16).contiguous() : routed;
-        custom_reduced = musa_allreduce_custom(dp_group, ar_in);
-        if (!custom_reduced.has_value()) {
-          custom_reduced = musa_allreduce_tp_custom(ep_group_, ar_in);
+      static const bool dp_custom_ar =
+          util::get_bool_env("XLLM_DSV41_DP_CUSTOM_AR_REDUCE", true);
+      std::optional<torch::Tensor> custom_scattered;
+      if (custom_rs_bf16 && dp_custom_ar && routed.size(0) <= 512) {
+        torch::Tensor rs_in = routed.to(torch::kBFloat16).contiguous();
+        custom_scattered = musa_reduce_scatter_custom(dp_group, rs_in);
+        if (!custom_scattered.has_value()) {
+          custom_scattered = musa_reduce_scatter_custom(ep_group_, rs_in);
         }
       }
-      if (custom_reduced.has_value()) {
-        local_routed =
-            custom_reduced
-                ->narrow(0, dp_group->rank() * local_rows, local_rows)
-                .to(torch::kFloat32)
-                .contiguous();
+      if (custom_scattered.has_value()) {
+        local_routed = custom_scattered->to(torch::kFloat32).contiguous();
         LOG_FIRST_N(INFO, 1)
-            << "Native V4.1 DP8 MoE EP reduction backend=custom_ar_slice"
-            << (custom_ar_bf16 ? "_bf16" : "_fp32")
+            << "Native V4.1 DP8 MoE EP reduction backend=custom_rs_bf16"
             << ", rows=" << routed.size(0)
-            << ", bytes=" << (custom_ar_bf16 ? routed.nbytes() / 2 : routed.nbytes());
+            << ", local_rows=" << local_rows
+            << ", in_bytes=" << (routed.nbytes() / 2);
       } else {
-        local_routed = torch::empty(input.sizes(), routed.options());
-        const DeepseekV41ProfileRange rs_range("V41/MoE/DP_reduce_scatter");
-        dp_group->reduce_scatter(routed, local_routed);
+        std::optional<torch::Tensor> custom_reduced;
+        if (dp_custom_ar && routed.size(0) <= 512) {
+          torch::Tensor ar_in =
+              custom_ar_bf16 ? routed.to(torch::kBFloat16).contiguous() : routed;
+          custom_reduced = musa_allreduce_custom(dp_group, ar_in);
+          if (!custom_reduced.has_value()) {
+            custom_reduced = musa_allreduce_tp_custom(ep_group_, ar_in);
+          }
+        }
+        if (custom_reduced.has_value()) {
+          local_routed =
+              custom_reduced
+                  ->narrow(0, dp_group->rank() * local_rows, local_rows)
+                  .to(torch::kFloat32)
+                  .contiguous();
+          LOG_FIRST_N(INFO, 1)
+              << "Native V4.1 DP8 MoE EP reduction backend=custom_ar_slice"
+              << (custom_ar_bf16 ? "_bf16" : "_fp32")
+              << ", rows=" << routed.size(0)
+              << ", bytes="
+              << (custom_ar_bf16 ? routed.nbytes() / 2 : routed.nbytes());
+        } else {
+          local_routed = torch::empty(input.sizes(), routed.options());
+          const DeepseekV41ProfileRange rs_range("V41/MoE/DP_reduce_scatter");
+          dp_group->reduce_scatter(routed, local_routed);
+        }
       }
     } else {
       SelectedMoeInputs gathered = gather_selected_moe_inputs(
@@ -622,6 +694,7 @@ class DeepseekV41Moe final {
   std::unique_ptr<DeepseekV41W4A8Experts> w4a8_;
   std::vector<DeepseekV41PartitionRoutedMlp> experts_;
   ProcessGroup* ep_group_;
+  std::optional<bool> common_gather_scale_;
 };
 
 }  // namespace xllm::layer

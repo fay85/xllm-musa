@@ -58,6 +58,10 @@ class MusaCustomAllReduce {
       torch::Tensor& input,
       const std::optional<torch::Tensor>& output = std::nullopt);
 
+  std::optional<torch::Tensor> reduce_scatter(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& output = std::nullopt);
+
   void finalize_graph_buffers();
   void long_prefill_host_barrier();
   friend void finalize_musa_custom_allreduce_graphs();
@@ -107,6 +111,11 @@ std::optional<torch::Tensor> musa_allreduce_tp_custom(
     torch::Tensor& input);
 
 std::optional<torch::Tensor> musa_allgather_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& output = std::nullopt);
+
+std::optional<torch::Tensor> musa_reduce_scatter_custom(
     ProcessGroup* process_group,
     torch::Tensor& input,
     const std::optional<torch::Tensor>& output = std::nullopt);

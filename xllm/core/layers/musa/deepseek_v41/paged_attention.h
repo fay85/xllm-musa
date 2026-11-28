@@ -240,7 +240,7 @@ class DeepseekV41PagedAttention final {
     if (query.size(0) <= kDeepseekV41PrefillTileRows) {
       result = attention_.forward(query, rows, picks, sink);
     } else {
-      CHECK(partitioned);
+      CHECK(!static_verify);
       // All slices read the same pre-commit SWA and compressed rows. The
       // original single cache commit remains below every attention launch.
       result = torch::empty_like(query);
@@ -359,7 +359,7 @@ class DeepseekV41PagedAttention final {
     CHECK_EQ(values.sizes(),
              torch::IntArrayRef({slots.size(0), cache_.size(2)}));
     torch::DeviceGuard guard(cache_.device());
-    if (fused_small_commit && slots.numel() > 1 && slots.numel() <= 24) {
+    if (fused_small_commit && slots.numel() > 1 && slots.numel() <= 48) {
       const DeepseekV41ProfileRange range("V41/DSpark/small_context_commit");
       kernel::musa::deepseek_v41_scatter_small_cache_native(
           cache_, slots, values);

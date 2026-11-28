@@ -13,6 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <torch/utils.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -30,6 +31,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
 #include "core/layers/musa/deepseek_v41/token_cache.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -365,29 +367,38 @@ class DeepseekV41Attention final {
       }
     }
     CHECK_EQ(runtime.size(), static_cast<size_t>(num_reqs));
-    auto [query, current_kv, qr] = projection_.prepare(
+    torch::Tensor query;
+    torch::Tensor current_kv;
+    torch::Tensor qr;
+    std::tie(query, current_kv, qr) = projection_.prepare(
         hidden, positions, rope_table, /*static_verify=*/runtime[0].decode_capacity > 0);
     const auto table_row = [](const torch::Tensor& table, int64_t row) {
       return table.defined() ? table.narrow(0, row, 1) : torch::Tensor{};
     };
-    std::vector<torch::Tensor> attention;
-    attention.reserve(num_reqs);
-    for (int64_t row = 0; row < num_reqs; ++row) {
-      CHECK_GE(context_lengths[row], per_req_q);
-      const int64_t off = row * per_req_q;
-      attention.emplace_back(attend_prepared(hidden.narrow(0, off, per_req_q),
-                                             positions.narrow(0, off, per_req_q),
-                                             rope_table,
-                                             cache,
-                                             table_row(swa_table, row),
-                                             table_row(key_table, row),
-                                             table_row(index_table, row),
-                                             context_lengths[row],
-                                             runtime[row],
-                                             query.narrow(0, off, per_req_q),
-                                             current_kv.narrow(0, off, per_req_q),
-                                             qr.narrow(0, off, per_req_q)));
-    }
+    std::vector<torch::Tensor> attention(num_reqs);
+    run_batched_streams(
+        hidden.device(),
+        num_reqs,
+        {&hidden, &positions, &rope_table, &query, &current_kv, &qr,
+         &swa_table, &key_table, &index_table, &cache.swa, &cache.key,
+         &cache.index},
+        [&](int64_t row) -> torch::Tensor {
+          CHECK_GE(context_lengths[row], per_req_q);
+          const int64_t off = row * per_req_q;
+          return attend_prepared(hidden.narrow(0, off, per_req_q),
+                                 positions.narrow(0, off, per_req_q),
+                                 rope_table,
+                                 cache,
+                                 table_row(swa_table, row),
+                                 table_row(key_table, row),
+                                 table_row(index_table, row),
+                                 context_lengths[row],
+                                 runtime[row],
+                                 query.narrow(0, off, per_req_q),
+                                 current_kv.narrow(0, off, per_req_q),
+                                 qr.narrow(0, off, per_req_q));
+        },
+        attention);
     return projection_.project_output(
         torch::cat(attention, 0), positions, rope_table);
   }
@@ -406,7 +417,10 @@ class DeepseekV41Attention final {
     CHECK_EQ(swa_table.size(0), num_reqs);
     CHECK_EQ(hidden.size(0) % num_reqs, 0);
     const int64_t per_req_q = hidden.size(0) / num_reqs;
-    auto [query, current_kv, ignored_qr] =
+    torch::Tensor query;
+    torch::Tensor current_kv;
+    torch::Tensor ignored_qr;
+    std::tie(query, current_kv, ignored_qr) =
         projection_.prepare(hidden, positions, rope_table);
     DeepseekV41PagedAttention paged(swa_cache,
                                     config_.window,
@@ -417,17 +431,21 @@ class DeepseekV41Attention final {
           query, current_kv, swa_table, previous_contexts[0], weights_.sink);
       return projection_.project_output(attention, positions, rope_table);
     }
-    std::vector<torch::Tensor> parts;
-    parts.reserve(num_reqs);
-    for (int64_t r = 0; r < num_reqs; ++r) {
-      const int64_t off = r * per_req_q;
-      parts.emplace_back(paged.forward_draft_block(
-          query.narrow(0, off, per_req_q),
-          current_kv.narrow(0, off, per_req_q),
-          swa_table.narrow(0, r, 1),
-          previous_contexts[r],
-          weights_.sink));
-    }
+    std::vector<torch::Tensor> parts(num_reqs);
+    run_batched_streams(
+        hidden.device(),
+        num_reqs,
+        {&query, &current_kv, &swa_table, &swa_cache, &weights_.sink},
+        [&](int64_t r) -> torch::Tensor {
+          const int64_t off = r * per_req_q;
+          return paged.forward_draft_block(
+              query.narrow(0, off, per_req_q),
+              current_kv.narrow(0, off, per_req_q),
+              swa_table.narrow(0, r, 1),
+              previous_contexts[r],
+              weights_.sink);
+        },
+        parts);
     return projection_.project_output(
         torch::cat(parts, 0), positions, rope_table);
   }
@@ -460,7 +478,10 @@ class DeepseekV41Attention final {
     CHECK_EQ(previous_context.numel(), num_reqs);
     CHECK_EQ(hidden.size(0) % num_reqs, 0);
     const int64_t per_req_q = hidden.size(0) / num_reqs;
-    auto [query, current_kv, ignored_qr] =
+    torch::Tensor query;
+    torch::Tensor current_kv;
+    torch::Tensor ignored_qr;
+    std::tie(query, current_kv, ignored_qr) =
         projection_.prepare(hidden, positions, rope_table);
     DeepseekV41PagedAttention paged(swa_cache,
                                     config_.window,
@@ -471,17 +492,22 @@ class DeepseekV41Attention final {
           query, current_kv, swa_table, previous_context, weights_.sink);
       return projection_.project_output(attention, positions, rope_table);
     }
-    std::vector<torch::Tensor> parts;
-    parts.reserve(num_reqs);
-    for (int64_t r = 0; r < num_reqs; ++r) {
-      const int64_t off = r * per_req_q;
-      parts.emplace_back(paged.forward_draft_block_static(
-          query.narrow(0, off, per_req_q),
-          current_kv.narrow(0, off, per_req_q),
-          swa_table.narrow(0, r, 1),
-          previous_context.narrow(0, r, 1),
-          weights_.sink));
-    }
+    std::vector<torch::Tensor> parts(num_reqs);
+    run_batched_streams(
+        hidden.device(),
+        num_reqs,
+        {&query, &current_kv, &swa_table, &previous_context, &swa_cache,
+         &weights_.sink},
+        [&](int64_t r) -> torch::Tensor {
+          const int64_t off = r * per_req_q;
+          return paged.forward_draft_block_static(
+              query.narrow(0, off, per_req_q),
+              current_kv.narrow(0, off, per_req_q),
+              swa_table.narrow(0, r, 1),
+              previous_context.narrow(0, r, 1),
+              weights_.sink);
+        },
+        parts);
     return projection_.project_output(
         torch::cat(parts, 0), positions, rope_table);
   }
@@ -870,10 +896,91 @@ class DeepseekV41Attention final {
     shared.topk_layer = -1;
   }
 
+  template <typename Fn>
+  void run_batched_streams(const torch::Device& device,
+                           int64_t num_reqs,
+                           std::initializer_list<const torch::Tensor*> inputs,
+                           Fn&& fn,
+                           std::vector<torch::Tensor>& outputs) {
+    static const bool enable_multi_stream =
+        util::get_bool_env("XLLM_DSV41_ATTENTION_MULTI_STREAM", false);
+    static const int64_t configured_streams = std::clamp<int64_t>(
+        util::get_int_env("XLLM_DSV41_ATTENTION_NUM_STREAMS", 4), 2, 4);
+    if (!enable_multi_stream || num_reqs <= 1) {
+      for (int64_t row = 0; row < num_reqs; ++row) {
+        outputs[row] = fn(row);
+      }
+      return;
+    }
+    const c10::Stream main =
+        c10::musa::getCurrentMUSAStream(device.index()).unwrap();
+    if (!multi_stream_fork_event_.has_value()) {
+      multi_stream_fork_event_.emplace(device.type());
+      side_streams_.reserve(3);
+      side_join_events_.reserve(3);
+      for (int i = 0; i < 3; ++i) {
+        c10::Stream s =
+            c10::musa::getStreamFromPool(/*isHighPriority=*/false,
+                                         device.index())
+                .unwrap();
+        if (s != main) {
+          side_streams_.push_back(s);
+          side_join_events_.emplace_back(device.type());
+        }
+      }
+    }
+    const int64_t max_side =
+        std::min<int64_t>(static_cast<int64_t>(side_streams_.size()),
+                          std::min<int64_t>(num_reqs, configured_streams) - 1);
+    if (max_side <= 0) {
+      for (int64_t row = 0; row < num_reqs; ++row) {
+        outputs[row] = fn(row);
+      }
+      return;
+    }
+    const int64_t n_workers = 1 + max_side;
+    LOG_FIRST_N(INFO, 2) << "Native V4.1 multi-stream batched attention: reqs="
+                         << num_reqs << " workers=" << n_workers;
+    const c10::impl::VirtualGuardImpl impl(device.type());
+    multi_stream_fork_event_->record(main);
+    for (int64_t w = 0; w < max_side; ++w) {
+      const c10::Stream& side = side_streams_[w];
+      multi_stream_fork_event_->block(side);
+      for (const torch::Tensor* t : inputs) {
+        if (t != nullptr && t->defined() && t->device() == device) {
+          impl.recordDataPtrOnStream(t->storage().data_ptr(), side);
+        }
+      }
+    }
+    // Dispatch side workers first (round-robin w = 1..n_workers-1), then main (w = 0).
+    for (int64_t w = 1; w < n_workers; ++w) {
+      const c10::Stream& side = side_streams_[w - 1];
+      c10::StreamGuard guard(side);
+      for (int64_t row = w; row < num_reqs; row += n_workers) {
+        outputs[row] = fn(row);
+      }
+      side_join_events_[w - 1].record(side);
+    }
+    for (int64_t row = 0; row < num_reqs; row += n_workers) {
+      outputs[row] = fn(row);
+    }
+    for (int64_t w = 1; w < n_workers; ++w) {
+      side_join_events_[w - 1].block(main);
+      for (int64_t row = w; row < num_reqs; row += n_workers) {
+        if (outputs[row].defined()) {
+          impl.recordDataPtrOnStream(outputs[row].storage().data_ptr(), main);
+        }
+      }
+    }
+  }
+
   DeepseekV41AttentionConfig config_;
   DeepseekV41AttentionWeights weights_;
   DeepseekV41AttentionProjection projection_;
   std::unique_ptr<DeepseekV41Indexer> indexer_;
+  std::optional<c10::Event> multi_stream_fork_event_;
+  std::vector<c10::Stream> side_streams_;
+  std::vector<c10::Event> side_join_events_;
 };
 
 }  // namespace xllm::layer

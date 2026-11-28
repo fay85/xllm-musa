@@ -390,7 +390,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                 << full_decode_graph_ << ", B=1..4, rows=1..24, capacities="
                 << (decode_3072_bucket_ ? "512/3072/4096" : "512/4096")
                 << (decode_21504_bucket_ ? "/21504" : "")
-                << (decode_41216_bucket_ ? "/34816/41216" : "")
+                << (decode_41216_bucket_ ? "/33792/34816/41216" : "")
                 << "; Prefill stays eager";
     }
     if (!args_.layers_to_capture().empty()) {
@@ -579,7 +579,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       }
       const bool pad_to_max_b =
           active_uniform_q && active_q >= 1 && active_q <= 6 && max_b >= 1 &&
-          max_b <= 4 && (active_q > 1 || max_b > 1);
+          max_b <= 8 && (active_q > 1 || max_b > 1);
       if (pad_to_max_b) {
         const int32_t target_toks = max_b * active_q;
         for (int64_t r = 0; r < dp_size(); ++r) {
@@ -832,7 +832,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const bool local_can_graph =
         decode_graph_ &&
         decode_graph_->supports_length(active_context_length) &&
-        active_reqs >= 1 && active_reqs <= 4 &&
+        active_reqs >= 1 && active_reqs <= 8 &&
         (active_per_req_q == 1 ||
          ((params.is_spec_verify || idle_dp_shard) &&
           active_per_req_q <= 6));

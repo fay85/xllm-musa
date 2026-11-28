@@ -43,6 +43,7 @@ class DeepseekV41DraftGraph final {
     if (raw_cols <= 4) return 4;
     if (raw_cols <= 32) return 32;
     if (raw_cols <= 168) return 168;
+    if (raw_cols <= 264) return 264;
     if (raw_cols <= 272) return 272;
     if (raw_cols <= 322) return 322;
     return ((raw_cols + 63) / 64) * 64;
@@ -142,7 +143,7 @@ class DeepseekV41DraftGraph final {
     const int64_t num_reqs = static_cast<int64_t>(previous_contexts.size());
     CHECK_GT(num_reqs, 0);
     CHECK_GT(tokens.numel(), 0);
-    CHECK_LE(tokens.numel(), 24);
+    CHECK_LE(tokens.numel(), 48);
     CHECK_EQ(tokens.numel() % num_reqs, 0);
     CHECK_LE(tokens.numel() / num_reqs, 6);
     CHECK_EQ(positions.numel(), tokens.numel());

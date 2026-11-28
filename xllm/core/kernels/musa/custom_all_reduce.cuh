@@ -37,6 +37,27 @@ __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
   barrier_at_end<ngpus, true>(sg, self_sg, rank);
 }
 
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
+    cross_device_reduce_scatter_1stage(RankData* _dp,
+                                       RankSignals sg,
+                                       Signal* self_sg,
+                                       T* __restrict__ result,
+                                       int rank,
+                                       int slice_vecs) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  auto dp = *_dp;
+  const int base = rank * slice_vecs;
+  barrier_at_start<ngpus>(sg, self_sg, rank);
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < slice_vecs;
+       idx += gridDim.x * blockDim.x) {
+    ((P*)result)[idx] =
+        packed_reduce<P, ngpus, A>((const P**)&dp.ptrs[0], base + idx);
+  }
+  barrier_at_end<ngpus, true>(sg, self_sg, rank);
+}
+
 template <int ngpus>
 __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
     cross_device_allgather_1stage(RankData* _dp,
@@ -459,9 +480,55 @@ class CustomAllreduce {
   void reduce_scatter(cudaStream_t stream,
                       T* input,
                       T* output,
-                      int size,
+                      int slice_size,
                       int threads = 512,
-                      int block_limit = defaultBlockLimit);
+                      int block_limit = defaultBlockLimit) {
+    auto d = packed_t<T>::P::size;
+    if (slice_size <= 0 || slice_size % d != 0) {
+      throw std::runtime_error(
+          "custom reduce_scatter currently requires 16-byte aligned slice");
+    }
+    if (block_limit > kMaxBlocks) {
+      throw std::runtime_error("max supported block limit is " +
+                               std::to_string(kMaxBlocks));
+    }
+    RankData* ptrs;
+    auto reg_it = buffers_.find(input);
+    if (reg_it != buffers_.end()) {
+      ptrs = reg_it->second;
+    } else {
+      cudaStreamCaptureStatus status;
+      CUDACHECK(cudaStreamIsCapturing(stream, &status));
+      if (status == cudaStreamCaptureStatusActive) {
+        ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
+        graph_unreg_buffers_.push_back(input);
+      } else {
+        throw std::runtime_error(
+            "buffer address " +
+            std::to_string(reinterpret_cast<uint64_t>(input)) +
+            " is not registered!");
+      }
+    }
+    const int slice_vecs = slice_size / d;
+    int blocks = std::min(block_limit, (slice_vecs + threads - 1) / threads);
+    if (blocks < 1) blocks = 1;
+#define RS_CASE(ngpus)                                                     \
+  case ngpus:                                                              \
+    cross_device_reduce_scatter_1stage<T, ngpus>                           \
+        <<<blocks, threads, 0, stream>>>(                                  \
+            ptrs, sg_, self_sg_, output, rank_, slice_vecs);               \
+    break;
+    switch (world_size_) {
+      RS_CASE(2)
+      RS_CASE(4)
+      RS_CASE(6)
+      RS_CASE(8)
+      default:
+        throw std::runtime_error(
+            "custom reduce_scatter is only supported for world_size in {2,4,6,8}");
+    }
+#undef RS_CASE
+  }
   template <typename T>
   void mnnvl_lamport_reduce_scatter(cudaStream_t stream,
                                     T* input,

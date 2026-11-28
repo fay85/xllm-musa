@@ -370,7 +370,7 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
   const bool block_gate =
       util::get_bool_env("XLLM_DSV41_PARALLEL_GATE_TOPK", false);
   const bool merge_routes =
-      block_gate && logits.size(0) > 1 && logits.size(0) <= 24 &&
+      block_gate && logits.size(0) > 1 && logits.size(0) <= 48 &&
       logits.size(1) == 384 && topk == 6 &&
       util::get_bool_env("XLLM_DSV41_VERIFY_MERGE_GATE_ROUTES", false);
   if (merge_routes) {
@@ -387,7 +387,7 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
         static_cast<float>(scale));
     LOG_FIRST_N(INFO, 1) << "Native V4.1 merges six verify gate routes: rows="
                          << logits.size(0);
-  } else if (block_gate && logits.size(0) <= 24 && logits.size(1) <= 512) {
+  } else if (block_gate && logits.size(0) <= 48 && logits.size(1) <= 512) {
     v41_gate_block_kernel<512><<<dim3(static_cast<uint32_t>(logits.size(0))),
                                  dim3(512),
                                  0,

@@ -400,7 +400,7 @@ class DeepseekV41Decoder final {
         residual =
             engram_->forward(hidden, engram_embedding.value(), engram_mask);
       } else {
-        CHECK(config_.prefill_query_partition && prefill);
+        CHECK(prefill);
         CHECK_LE(hidden.size(0), kDeepseekV41PrefillMaxRows);
         const auto inject = [&](int64_t start, int64_t count) {
           const auto mask =

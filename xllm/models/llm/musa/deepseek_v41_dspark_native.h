@@ -176,7 +176,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     CHECK(model_);
     const int64_t requests = params.execution_batch.num_reqs;
     const bool idle_dp_shard = dp_size() > 1 && requests == 0;
-    CHECK(idle_dp_shard || (requests >= 1 && requests <= 4))
+    CHECK(idle_dp_shard || (requests >= 1 && requests <= 8))
         << "Native V4.1 draft supports B=1..4 per DP rank, got " << requests;
     CHECK(!params.enable_graph);
     CHECK(params.is_dflash_proposal);
@@ -277,7 +277,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       }
       const bool pad_to_max_b =
           active_uniform_q && active_q >= 1 && active_q <= 6 && max_b >= 1 &&
-          max_b <= 4 && (active_q > 1 || max_b > 1);
+          max_b <= 8 && (active_q > 1 || max_b > 1);
       if (pad_to_max_b) {
         const int32_t target_toks = max_b * active_q;
         for (int64_t r = 0; r < dp_size(); ++r) {
@@ -316,7 +316,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       dp_guard.emplace(layer::DeepseekV41DpStepContext{
           &parallel_args_, &dp_token_nums, dp_uniform_rows});
       if (static_draft_) {
-        const bool eligible = dp_uniform_rows && active_tokens.numel() <= 24;
+        const bool eligible = dp_uniform_rows && active_tokens.numel() <= 48;
         const bool captured =
             eligible && full_draft_graph_ &&
             draft_graph_->has_captured(active_tokens, active_table);
@@ -336,7 +336,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     }
     torch::Tensor hidden;
     const bool use_draft_graph =
-        dp_size() > 1 ? dp_all_can_graph : (static_draft_ && active_tokens.numel() <= 24);
+        dp_size() > 1 ? dp_all_can_graph : (static_draft_ && active_tokens.numel() <= 48);
     if (use_draft_graph) {
       auto run_fn = [this](const layer::DeepseekV41DraftInputs& input) {
         return model_->forward_batched(

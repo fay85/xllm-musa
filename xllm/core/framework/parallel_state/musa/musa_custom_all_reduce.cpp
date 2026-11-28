@@ -136,6 +136,22 @@ void op_all_gather(int64_t custom_ar_handle,
           registered_buffer_size);
 }
 
+void op_reduce_scatter(int64_t custom_ar_handle,
+                       torch::Tensor& input,
+                       torch::Tensor& output,
+                       int64_t registered_buffer,
+                       int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::reduce_scatter", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, int64_t, int64_t)>();
+  op.call(custom_ar_handle,
+          input,
+          output,
+          registered_buffer,
+          registered_buffer_size);
+}
+
 void op_free_shared_buffer(int64_t ptr) {
   static auto op =
       c10::Dispatcher::singleton()
@@ -240,6 +256,18 @@ std::optional<torch::Tensor> musa_allgather_custom(
     return std::nullopt;
   }
   return musa_process_group->allgather_custom(input, output);
+}
+
+std::optional<torch::Tensor> musa_reduce_scatter_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& output) {
+  ProcessGroupImpl* musa_process_group =
+      dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (musa_process_group == nullptr) {
+    return std::nullopt;
+  }
+  return musa_process_group->reduce_scatter_custom(input, output);
 }
 
 MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
@@ -573,6 +601,36 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allgather(
     return std::nullopt;
   }
   op_all_gather(
+      custom_ar_handle_, input, output, buffer_ptrs_[rank_], max_size_bytes_);
+  return output;
+}
+
+std::optional<torch::Tensor> MusaCustomAllReduce::reduce_scatter(
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& output_workspace) {
+  if (!enabled_ || custom_ar_handle_ == 0 || !input.defined() ||
+      input.device() != device_ || !supported_dtype(input.scalar_type()) ||
+      !input.is_contiguous() || !is_16_byte_aligned(input) ||
+      input.dim() == 0 || input.size(0) % world_size_ != 0) {
+    return std::nullopt;
+  }
+  const int64_t bytes = static_cast<int64_t>(input.nbytes());
+  const int64_t slice_bytes = bytes / world_size_;
+  if (slice_bytes <= 0 || slice_bytes % 16 != 0 || bytes > max_size_bytes_) {
+    return std::nullopt;
+  }
+  auto out_shape = input.sizes().vec();
+  out_shape[0] /= world_size_;
+  torch::Tensor output = output_workspace.has_value()
+                             ? *output_workspace
+                             : torch::empty(out_shape, input.options());
+  if (!output.defined() || output.sizes() != torch::IntArrayRef(out_shape) ||
+      output.scalar_type() != input.scalar_type() ||
+      output.device() != device_ || !output.is_contiguous() ||
+      !is_16_byte_aligned(output) || output.is_alias_of(input)) {
+    return std::nullopt;
+  }
+  op_reduce_scatter(
       custom_ar_handle_, input, output, buffer_ptrs_[rank_], max_size_bytes_);
   return output;
 }
