@@ -3122,7 +3122,7 @@ void deepseek_v41_scatter_wide_prefill_cache_native(
   CHECK_EQ(values.dim(), 2);
   CHECK_EQ(values.size(1), cache.size(2));
   CHECK_GT(values.size(0), 512);
-  CHECK_LE(values.size(0), 10240);
+  CHECK_LE(values.size(0), 16384);
   CHECK_GE(start_position, 0);
   torch::DeviceGuard guard(cache.device());
   if (table.scalar_type() == torch::kInt32) {

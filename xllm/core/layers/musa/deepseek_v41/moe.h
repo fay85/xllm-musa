@@ -12,14 +12,23 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <torch/torch.h>
 #include <torch/utils.h>
 
+#include <c10/core/Event.h>
+#include <c10/core/Stream.h>
+#include <c10/core/StreamGuard.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "torch_musa/csrc/core/MUSAStream.h"
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
@@ -386,7 +395,29 @@ class DeepseekV41Moe final {
     if (!routed.defined()) {
       routed = forward_w4a8(input, indices, weights);
     }
-    torch::Tensor output;
+    static const bool overlap_shared_rs =
+        util::get_bool_env("XLLM_DSV41_PREFILL_SHARED_RS_OVERLAP", true);
+    torch::Tensor shared_out;
+    SharedOverlapStream* overlap_ctx = nullptr;
+    const c10::Stream main_stream =
+        c10::musa::getCurrentMUSAStream(local.device().index()).unwrap();
+    const c10::impl::VirtualGuardImpl stream_impl(local.device().type());
+    if (overlap_shared_rs && local.size(0) >= 64) {
+      SharedOverlapStream& ctx = shared_overlap_stream(local.device());
+      if (ctx.stream != main_stream) {
+        overlap_ctx = &ctx;
+        ctx.fork_event.record(main_stream);
+        ctx.fork_event.block(ctx.stream);
+        stream_impl.recordDataPtrOnStream(local.storage().data_ptr(),
+                                          ctx.stream);
+        {
+          const c10::StreamGuard guard(ctx.stream);
+          const DeepseekV41ProfileRange shared_range("V41/MoE/shared_overlap");
+          shared_out = shared_.forward(local);
+        }
+        ctx.join_event.record(ctx.stream);
+      }
+    }
     if (direct_bf16 ||
         (prefill_bf16_ep_reduce && local.scalar_type() == torch::kBFloat16)) {
       torch::Tensor rs_in =
@@ -400,19 +431,35 @@ class DeepseekV41Moe final {
       }
       LOG_FIRST_N(INFO, 2)
           << "Native V4.1 P BF16 EP reduce-scatter direct=" << direct_bf16
+          << " overlap_shared=" << (overlap_ctx != nullptr)
           << " rows=" << rs_in.size(0) << " bytes=" << rs_in.nbytes();
-      output = reduced_bf16.to(torch::kFloat32);
-    } else {
-      CHECK_EQ(routed.scalar_type(), torch::kFloat32);
-      output = torch::empty(local.sizes(), routed.options());
+      if (overlap_ctx != nullptr) {
+        overlap_ctx->join_event.block(main_stream);
+        stream_impl.recordDataPtrOnStream(shared_out.storage().data_ptr(),
+                                          main_stream);
+      } else {
+        const DeepseekV41ProfileRange shared_range("V41/MoE/shared");
+        shared_out = shared_.forward(local);
+      }
+      kernel::musa::deepseek_v41_bf16_add_fp32_inplace(reduced_bf16, shared_out);
+      return reduced_bf16;
+    }
+    CHECK_EQ(routed.scalar_type(), torch::kFloat32);
+    torch::Tensor output = torch::empty(local.sizes(), routed.options());
+    {
       const DeepseekV41ProfileRange reduction_range(
           "V41/MoE/EP_reduce_scatter");
       ep_group_->reduce_scatter(routed, output);
     }
-    {
+    if (overlap_ctx != nullptr) {
+      overlap_ctx->join_event.block(main_stream);
+      stream_impl.recordDataPtrOnStream(shared_out.storage().data_ptr(),
+                                        main_stream);
+    } else {
       const DeepseekV41ProfileRange shared_range("V41/MoE/shared");
-      output.add_(shared_.forward(local).to(torch::kFloat32));
+      shared_out = shared_.forward(local);
     }
+    output.add_(shared_out.to(torch::kFloat32));
     return output.to(local.scalar_type());
   }
 
@@ -731,6 +778,32 @@ class DeepseekV41Moe final {
       offset += count;
     }
     return output;
+  }
+
+  struct SharedOverlapStream {
+    c10::Stream stream;
+    c10::Event fork_event;
+    c10::Event join_event;
+
+    explicit SharedOverlapStream(const torch::Device& device)
+        : stream(c10::musa::getStreamFromPool(/*isHighPriority=*/false,
+                                              device.index())
+                     .unwrap()),
+          fork_event(device.type()),
+          join_event(device.type()) {}
+  };
+
+  static SharedOverlapStream& shared_overlap_stream(
+      const torch::Device& device) {
+    static std::mutex mu;
+    static std::unordered_map<int32_t, std::unique_ptr<SharedOverlapStream>>
+        pools;
+    std::lock_guard<std::mutex> lock(mu);
+    auto& slot = pools[device.index()];
+    if (!slot) {
+      slot = std::make_unique<SharedOverlapStream>(device);
+    }
+    return *slot;
   }
 
   DeepseekV41MoeConfig config_;

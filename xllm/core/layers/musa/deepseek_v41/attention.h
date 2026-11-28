@@ -163,6 +163,14 @@ class DeepseekV41Attention final {
     if (config_.mode == DeepseekV41AttentionMode::FULL) {
       CHECK_EQ(config_.source_layer, config_.layer);
       CHECK_EQ(weights_.indexer.size(), 4);
+      if (config_.ratio == 2 && weights_.compressor_kv.defined() &&
+          weights_.compressor_gate.has_value() &&
+          weights_.compressor_gate->defined()) {
+        compressor_kv_gate_weight_ =
+            torch::cat({weights_.compressor_kv, weights_.compressor_gate.value()},
+                       0)
+                .contiguous();
+      }
     } else {
       CHECK_LT(config_.source_layer, config_.layer);
     }
@@ -212,6 +220,107 @@ class DeepseekV41Attention final {
                                       rope_table);
   }
 
+  bool can_skip_normalized_allgather(int64_t total_rows,
+                                     const ProcessGroup* context_group) const {
+    if (context_group == nullptr || !config_.prefill_context_kv_partition) {
+      return false;
+    }
+    const int64_t world = context_group->world_size();
+    if (world <= 1 || total_rows <= 6 || total_rows % world != 0 ||
+        total_rows > kDeepseekV41PrefillMaxRows) {
+      return false;
+    }
+    if (config_.mode == DeepseekV41AttentionMode::FULL &&
+        !config_.prefill_compressor_projection_partition) {
+      return false;
+    }
+    return true;
+  }
+
+  // Zero-normalized-AllGather Query-only Prefill partition: accepts rank-local
+  // normalized rows [total/world, H], reuses local wkv for context_kv AG, and
+  // computes rank-local compressor projections without 1536 zero-padding.
+  torch::Tensor forward_query_partition_local(
+      const torch::Tensor& local_hidden,
+      const torch::Tensor& positions,
+      const torch::Tensor& rope_table,
+      const DeepseekV41AttentionCache& cache,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& key_table,
+      const torch::Tensor& index_table,
+      int64_t context_length,
+      DeepseekV41AttentionRuntime& shared,
+      int64_t rank,
+      int64_t world,
+      ProcessGroup* context_group) {
+    const DeepseekV41ProfileRange range("V41/Attention/query_partition_local");
+    CHECK(context_group != nullptr);
+    CHECK_GT(world, 1);
+    CHECK_EQ(context_group->rank(), rank);
+    CHECK_EQ(context_group->world_size(), world);
+    const int64_t count = local_hidden.size(0);
+    const int64_t total = count * world;
+    CHECK_EQ(positions.numel(), total);
+    CHECK_GT(total, 6);
+    CHECK_LE(total, kDeepseekV41PrefillMaxRows);
+    CHECK_EQ(shared.decode_capacity, 0);
+    CHECK(can_skip_normalized_allgather(total, context_group));
+    const int64_t offset = rank * count;
+    const torch::Tensor local_positions = positions.narrow(0, offset, count);
+    torch::Tensor query;
+    torch::Tensor qr;
+    torch::Tensor unused_kv;
+    {
+      const DeepseekV41ProfileRange query_range(
+          "V41/Attention/local_projection");
+      if (config_.prefill_query_only) {
+        std::tie(query, qr) = projection_.prepare_query(
+            local_hidden, local_positions, rope_table);
+      } else {
+        std::tie(query, unused_kv, qr) =
+            projection_.prepare(local_hidden, local_positions, rope_table);
+      }
+    }
+    LOG_FIRST_N(INFO, 2) << "V41_PREFILL_LOCAL_QUERY_PARTITION layer="
+                         << config_.layer << " total=" << total
+                         << " local=" << count
+                         << " reused_kv=" << unused_kv.defined();
+    torch::Tensor full_kv;
+    {
+      const DeepseekV41ProfileRange context_range("V41/Attention/context_kv");
+      full_kv = prepare_partitioned_context_kv_local(
+          local_hidden, local_positions, rope_table, unused_kv, *context_group);
+    }
+    if (config_.mode == DeepseekV41AttentionMode::FULL) {
+      const int64_t previous = context_length - total;
+      publish_partitioned_compressor_local(local_hidden,
+                                           rope_table,
+                                           cache,
+                                           swa_table,
+                                           key_table,
+                                           index_table,
+                                           previous,
+                                           shared,
+                                           *context_group);
+    }
+    const torch::Tensor attended = attend_prepared(local_hidden,
+                                                   local_positions,
+                                                   rope_table,
+                                                   cache,
+                                                   swa_table,
+                                                   key_table,
+                                                   index_table,
+                                                   context_length,
+                                                   shared,
+                                                   query,
+                                                   full_kv,
+                                                   qr,
+                                                   offset);
+    const DeepseekV41ProfileRange output_range(
+        "V41/Attention/output_projection");
+    return projection_.project_output(attended, local_positions, rope_table);
+  }
+
   // Query-only Prefill partition: each rank retains complete scheduler-owned
   // KV/compressor state but evaluates a disjoint query slice with H64 weights.
   // The decoder gathers completed output rows before mHC and MoE. This is not
@@ -258,7 +367,7 @@ class DeepseekV41Attention final {
     {
       const DeepseekV41ProfileRange context_range("V41/Attention/context_kv");
       if (config_.prefill_context_kv_partition && context_group != nullptr &&
-          hidden.size(0) > (world - 1) * kDeepseekV41PrefillTileRows) {
+          hidden.size(0) >= world) {
         CHECK_EQ(context_group->rank(), rank);
         CHECK_EQ(context_group->world_size(), world);
         full_kv = prepare_partitioned_context_kv(
@@ -282,7 +391,7 @@ class DeepseekV41Attention final {
       const int64_t previous = context_length - hidden.size(0);
       if (config_.prefill_compressor_projection_partition &&
           context_group != nullptr &&
-          hidden.size(0) > (world - 1) * kDeepseekV41PrefillTileRows) {
+          hidden.size(0) >= world) {
         CHECK_EQ(context_group->rank(), rank);
         CHECK_EQ(context_group->world_size(), world);
         publish_partitioned_compressor(hidden,
@@ -699,15 +808,60 @@ class DeepseekV41Attention final {
     return ((rows + world * tile - 1) / (world * tile)) * tile;
   }
 
+  torch::Tensor prepare_partitioned_context_kv_local(
+      const torch::Tensor& local_hidden,
+      const torch::Tensor& local_positions,
+      const torch::Tensor& rope_table,
+      const torch::Tensor& query_kv,
+      ProcessGroup& group) const {
+    const DeepseekV41ProfileRange range("V41/Attention/context_kv_partitioned");
+    const int64_t world = group.world_size();
+    const int64_t count = local_hidden.size(0);
+    const int64_t channels = weights_.projection[3].size(0);
+    torch::Tensor local;
+    if (query_kv.defined()) {
+      CHECK_EQ(query_kv.sizes(), torch::IntArrayRef({count, channels}));
+      local = query_kv;
+    } else if (count <= kDeepseekV41PrefillTileRows) {
+      local = projection_.prepare_context_kv(
+          local_hidden, local_positions, rope_table);
+    } else {
+      std::vector<torch::Tensor> values;
+      deepseek_v41_for_each_prefill_tile(
+          count, [&](int64_t offset, int64_t tile_rows) {
+            values.emplace_back(projection_.prepare_context_kv(
+                local_hidden.narrow(0, offset, tile_rows),
+                local_positions.narrow(0, offset, tile_rows),
+                rope_table));
+          });
+      local = values.size() == 1 ? std::move(values.front())
+                                 : torch::cat(values, 0);
+    }
+    CHECK_EQ(local.sizes(), torch::IntArrayRef({count, channels}));
+    const DeepseekV41ProfileRange gather("V41/Attention/context_kv_allgather");
+    return group.allgather_base_sync(local.contiguous())
+        .reshape({world * count, channels});
+  }
+
   torch::Tensor prepare_partitioned_context_kv(const torch::Tensor& hidden,
                                                const torch::Tensor& positions,
                                                const torch::Tensor& rope_table,
                                                const torch::Tensor& query_kv,
                                                ProcessGroup& group) const {
-    const DeepseekV41ProfileRange range("V41/Attention/context_kv_partitioned");
-    constexpr int64_t tile = kDeepseekV41PrefillTileRows;
     const int64_t world = group.world_size();
     const int64_t sequence_rows = hidden.size(0);
+    if (sequence_rows % world == 0) {
+      const int64_t count = sequence_rows / world;
+      const int64_t offset = group.rank() * count;
+      return prepare_partitioned_context_kv_local(
+          hidden.narrow(0, offset, count),
+          positions.narrow(0, offset, count),
+          rope_table,
+          query_kv,
+          group);
+    }
+    const DeepseekV41ProfileRange range("V41/Attention/context_kv_partitioned");
+    constexpr int64_t tile = kDeepseekV41PrefillTileRows;
     const int64_t rank_rows =
         prefill_projection_rank_rows(sequence_rows, world);
     const int64_t start = group.rank() * rank_rows;
@@ -760,6 +914,68 @@ class DeepseekV41Attention final {
                                  /*fused_pair_pool=*/true);
   }
 
+  void publish_partitioned_compressor_local(
+      const torch::Tensor& local_hidden,
+      const torch::Tensor& rope_table,
+      const DeepseekV41AttentionCache& cache,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& key_table,
+      const torch::Tensor& index_table,
+      int64_t start_position,
+      DeepseekV41AttentionRuntime& shared,
+      ProcessGroup& group) {
+    const DeepseekV41ProfileRange range(
+        "V41/Attention/compressor_partitioned_publish");
+    CHECK(indexer_ != nullptr);
+    CHECK_EQ(shared.decode_capacity, 0);
+    auto compressor = make_compressor(cache);
+    const int64_t world = group.world_size();
+    const int64_t count = local_hidden.size(0);
+    const int64_t total = count * world;
+    const int64_t channels = weights_.compressor_kv.size(0);
+    const bool paired = config_.ratio == 2;
+    const int64_t width = channels * (paired ? 2 : 1);
+    torch::Tensor local;
+    {
+      const DeepseekV41ProfileRange projection_range(
+          "V41/Attention/compressor_local_projection");
+      if (!paired) {
+        local = torch::linear(local_hidden, weights_.compressor_kv);
+      } else if (compressor_kv_gate_weight_.defined()) {
+        const torch::Tensor local_fp32 = local_hidden.to(torch::kFloat32);
+        local = torch::linear(local_fp32, compressor_kv_gate_weight_);
+      } else {
+        auto [values, scores] = compressor.project_prefill(local_hidden);
+        local = torch::cat({values, scores}, 1);
+      }
+    }
+    CHECK_EQ(local.sizes(), torch::IntArrayRef({count, width}));
+    torch::Tensor projected;
+    {
+      const DeepseekV41ProfileRange gather(
+          "V41/Attention/compressor_projection_allgather");
+      projected = group.allgather_base_sync(local.contiguous())
+                      .reshape({total, width});
+    }
+    deepseek_v41_for_each_prefill_tile(
+        total, [&](int64_t offset, int64_t tile_rows) {
+          const auto tile = projected.narrow(0, offset, tile_rows);
+          const auto values = tile.narrow(1, 0, channels).contiguous();
+          const auto scores =
+              paired ? tile.narrow(1, channels, channels).contiguous()
+                     : torch::Tensor{};
+          auto [latent, starts] = compressor.forward_projected_only(
+              values, scores, start_position + offset, swa_table);
+          publish_compressed(latent,
+                             starts,
+                             rope_table,
+                             cache,
+                             key_table,
+                             index_table,
+                             shared);
+        });
+  }
+
   void publish_partitioned_compressor(const torch::Tensor& hidden,
                                       const torch::Tensor& rope_table,
                                       const DeepseekV41AttentionCache& cache,
@@ -769,13 +985,27 @@ class DeepseekV41Attention final {
                                       int64_t start_position,
                                       DeepseekV41AttentionRuntime& shared,
                                       ProcessGroup& group) {
+    const int64_t world = group.world_size();
+    const int64_t total = hidden.size(0);
+    if (total % world == 0) {
+      const int64_t count = total / world;
+      publish_partitioned_compressor_local(
+          hidden.narrow(0, group.rank() * count, count),
+          rope_table,
+          cache,
+          swa_table,
+          key_table,
+          index_table,
+          start_position,
+          shared,
+          group);
+      return;
+    }
     const DeepseekV41ProfileRange range(
         "V41/Attention/compressor_partitioned_publish");
     CHECK(indexer_ != nullptr);
     CHECK_EQ(shared.decode_capacity, 0);
     auto compressor = make_compressor(cache);
-    const int64_t world = group.world_size();
-    const int64_t total = hidden.size(0);
     const int64_t rank_rows = prefill_projection_rank_rows(total, world);
     const int64_t start = group.rank() * rank_rows;
     const int64_t rows = std::clamp<int64_t>(total - start, 0, rank_rows);
@@ -1008,6 +1238,7 @@ class DeepseekV41Attention final {
   DeepseekV41AttentionWeights weights_;
   DeepseekV41AttentionProjection projection_;
   std::unique_ptr<DeepseekV41Indexer> indexer_;
+  torch::Tensor compressor_kv_gate_weight_;
 };
 
 }  // namespace xllm::layer

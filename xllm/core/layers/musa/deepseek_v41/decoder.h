@@ -154,7 +154,8 @@ class DeepseekV41Decoder final {
           context_length,
           shared,
           prefill_query_group_->rank(),
-          prefill_query_group_->world_size());
+          prefill_query_group_->world_size(),
+          prefill_query_group_);
       const DeepseekV41ProfileRange gather_range(
           "V41/Attention/query_allgather");
       attn_output =
@@ -209,25 +210,41 @@ class DeepseekV41Decoder final {
     auto [attn_input, attn_pre, attn_post, attn_comb] =
         attention_hc_.prepare(residual, carried_pre);
     const torch::Tensor local = norm(attn_input, weights_.input_norm);
-    torch::Tensor normalized;
-    {
-      const DeepseekV41ProfileRange range("V41/Attention/normalized_allgather");
-      normalized =
-          group.allgather_base_sync(local).reshape({-1, local.size(1)});
+    torch::Tensor attn_output;
+    if (attention_.can_skip_normalized_allgather(rows * group.world_size(),
+                                                 &group)) {
+      attn_output = attention_.forward_query_partition_local(local,
+                                                             positions,
+                                                             rope_table,
+                                                             cache,
+                                                             swa_table,
+                                                             key_table,
+                                                             index_table,
+                                                             context_length,
+                                                             shared,
+                                                             group.rank(),
+                                                             group.world_size(),
+                                                             &group);
+    } else {
+      torch::Tensor normalized;
+      {
+        const DeepseekV41ProfileRange range("V41/Attention/normalized_allgather");
+        normalized =
+            group.allgather_base_sync(local).reshape({-1, local.size(1)});
+      }
+      attn_output = attention_.forward_query_partition(normalized,
+                                                       positions,
+                                                       rope_table,
+                                                       cache,
+                                                       swa_table,
+                                                       key_table,
+                                                       index_table,
+                                                       context_length,
+                                                       shared,
+                                                       group.rank(),
+                                                       group.world_size(),
+                                                       &group);
     }
-    const torch::Tensor attn_output =
-        attention_.forward_query_partition(normalized,
-                                           positions,
-                                           rope_table,
-                                           cache,
-                                           swa_table,
-                                           key_table,
-                                           index_table,
-                                           context_length,
-                                           shared,
-                                           group.rank(),
-                                           group.world_size(),
-                                           &group);
     residual =
         attention_hc_.combine(attn_output, residual, attn_post, attn_comb);
     auto [ffn_input, ffn_pre, ffn_post, ffn_comb] =
