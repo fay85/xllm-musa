@@ -8,6 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include "core/kernels/musa/deepseek_v41_w4a8.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
@@ -253,7 +254,7 @@ std::optional<DeepseekV41W4A8Dispatch> dispatch(const torch::Tensor& input,
   CHECK_EQ(expert_ids.dim(), 2);
   CHECK_EQ(input.size(0), expert_ids.size(0));
   CHECK_GT(input.size(0), 0);
-  CHECK_LE(input.size(0), compact ? 10240 : 512);
+  CHECK_LE(input.size(0), compact ? 16384 : 512);
   CHECK_GT(input.size(1), 0);
   CHECK_EQ(input.size(1) % kGroupSize, 0);
   CHECK_GT(expert_ids.size(1), 0);
@@ -706,7 +707,7 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   CHECK_GT(ids.size(1), 0);
   CHECK_LE(ids.size(1), 32);
   CHECK_GT(input.size(0), 0);
-  CHECK_LE(input.size(0), 10240);
+  CHECK_LE(input.size(0), 16384);
   CHECK(input_scale > 0 && std::isfinite(input_scale) && activation_scale > 0 &&
         std::isfinite(activation_scale));
   const int64_t e = gate_up.size(0), width = input.size(1),
@@ -1025,6 +1026,85 @@ deepseek_v41_w4a8_dispatch_packed_fp8(const torch::Tensor& packed_global,
   return {DeepseekV41W4A8Dispatch{output, scales, counts, route_rows},
           out_weights,
           out_ids};
+}
+
+namespace {
+
+__global__ void bf16_add_fp32_inplace_vec8_kernel(
+    c10::BFloat16* __restrict__ dst,
+    const c10::BFloat16* __restrict__ addend,
+    int64_t vec_count) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= vec_count) {
+    return;
+  }
+  uint4 a_raw = reinterpret_cast<const uint4*>(dst)[idx];
+  uint4 b_raw = reinterpret_cast<const uint4*>(addend)[idx];
+  c10::BFloat16 a_vals[8];
+  c10::BFloat16 b_vals[8];
+  memcpy(a_vals, &a_raw, sizeof(uint4));
+  memcpy(b_vals, &b_raw, sizeof(uint4));
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    a_vals[i] = static_cast<c10::BFloat16>(
+        static_cast<float>(a_vals[i]) + static_cast<float>(b_vals[i]));
+  }
+  memcpy(&a_raw, a_vals, sizeof(uint4));
+  reinterpret_cast<uint4*>(dst)[idx] = a_raw;
+}
+
+__global__ void bf16_add_fp32_inplace_scalar_kernel(
+    c10::BFloat16* __restrict__ dst,
+    const c10::BFloat16* __restrict__ addend,
+    int64_t count) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= count) {
+    return;
+  }
+  dst[idx] = static_cast<c10::BFloat16>(
+      static_cast<float>(dst[idx]) + static_cast<float>(addend[idx]));
+}
+
+}  // namespace
+
+void deepseek_v41_bf16_add_fp32_inplace(torch::Tensor& dst,
+                                        const torch::Tensor& addend) {
+  CHECK(dst.defined() && addend.defined());
+  CHECK(dst.device().is_privateuseone());
+  CHECK_EQ(dst.device(), addend.device());
+  CHECK_EQ(dst.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(addend.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(dst.sizes(), addend.sizes());
+  CHECK(dst.is_contiguous());
+  const torch::Tensor rhs = addend.contiguous();
+  const int64_t n = dst.numel();
+  if (n == 0) {
+    return;
+  }
+  torch::DeviceGuard guard(dst.device());
+  const auto stream = current_musa_stream(dst.device());
+  auto* dst_ptr = dst.data_ptr<c10::BFloat16>();
+  const auto* rhs_ptr = rhs.data_ptr<c10::BFloat16>();
+  const bool aligned16 =
+      (reinterpret_cast<uintptr_t>(dst_ptr) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(rhs_ptr) % 16 == 0);
+  if (aligned16 && (n % 8 == 0)) {
+    const int64_t vec_count = n / 8;
+    const int64_t blocks = (vec_count + 255) / 256;
+    bf16_add_fp32_inplace_vec8_kernel<<<static_cast<uint32_t>(blocks),
+                                        256,
+                                        0,
+                                        stream>>>(dst_ptr, rhs_ptr, vec_count);
+  } else {
+    const int64_t blocks = (n + 255) / 256;
+    bf16_add_fp32_inplace_scalar_kernel<<<static_cast<uint32_t>(blocks),
+                                          256,
+                                          0,
+                                          stream>>>(dst_ptr, rhs_ptr, n);
+  }
+  check_musa_kernel_launch("V4.1 BF16 add FP32 accum inplace");
 }
 
 }  // namespace xllm::kernel::musa

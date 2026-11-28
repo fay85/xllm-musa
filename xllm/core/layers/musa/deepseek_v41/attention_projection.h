@@ -23,6 +23,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/kernels/musa/deepseek_v4_dsa_rope.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/feed_forward.h"
+#include "core/layers/musa/deepseek_v41/prefill_tail.h"
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
 #include "core/util/env_var.h"
 
@@ -293,7 +294,7 @@ class DeepseekV41AttentionProjection final {
     static const bool prefill_rope_qdq =
         util::get_bool_env("XLLM_DSV41_PREFILL_ROPE_QDQ", false);
     if (!prefill_rope_qdq || !original_fp8_activation_ || input.size(0) <= 48 ||
-        input.size(0) > 10240 || input.scalar_type() != torch::kBFloat16 ||
+        input.size(0) > kDeepseekV41PrefillMaxRows || input.scalar_type() != torch::kBFloat16 ||
         input.size(-1) != 512 || table.size(1) != 64 ||
         !input.is_contiguous() || !positions.is_contiguous() ||
         !table.is_contiguous()) {
@@ -314,7 +315,7 @@ class DeepseekV41AttentionProjection final {
       return input.clone();
     }
     const bool direct = (direct_rope_table_ && input.size(0) <= 48) ||
-                        (prefill_direct_rope_table_ && input.size(0) <= 10240);
+                        (prefill_direct_rope_table_ && input.size(0) <= kDeepseekV41PrefillMaxRows);
     if (direct && input.is_contiguous() && positions.is_contiguous() &&
         table.is_contiguous()) {
       return kernel::musa::deepseek_v41_rope_table(

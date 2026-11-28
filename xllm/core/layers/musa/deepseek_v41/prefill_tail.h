@@ -13,7 +13,7 @@ SPDX-License-Identifier: Apache-2.0
 namespace xllm::layer {
 
 inline constexpr int64_t kDeepseekV41PrefillTileRows = 512;
-inline constexpr int64_t kDeepseekV41PrefillMaxRows = 10240;
+inline constexpr int64_t kDeepseekV41PrefillMaxRows = 16384;
 
 // An intermediate chunk can omit CED replay only when the next chunk has
 // more than one window of rows. Move a full window past a short final cut,

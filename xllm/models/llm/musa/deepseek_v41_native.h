@@ -306,10 +306,13 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         util::get_bool_env("XLLM_DSV41_PREFILL_ALLOW_8192", false);
     const bool allow_10240 =
         util::get_bool_env("XLLM_DSV41_PREFILL_ALLOW_10240", false);
-    CHECK_LE(allow_2048 + allow_4096 + allow_8192 + allow_10240, 1)
+    const bool allow_16384 =
+        util::get_bool_env("XLLM_DSV41_PREFILL_ALLOW_16384", false);
+    CHECK_LE(allow_2048 + allow_4096 + allow_8192 + allow_10240 + allow_16384, 1)
         << "Select one opt-in prefill capacity";
     const int64_t selected_rows = 2048 * allow_2048 + 4096 * allow_4096 +
-                                  8192 * allow_8192 + 10240 * allow_10240;
+                                  8192 * allow_8192 + 10240 * allow_10240 +
+                                  16384 * allow_16384;
     prefill_row_limit_ =
         std::max(selected_rows, layer::kDeepseekV41PrefillTileRows);
     CHECK(prefill_row_limit_ == layer::kDeepseekV41PrefillTileRows ||

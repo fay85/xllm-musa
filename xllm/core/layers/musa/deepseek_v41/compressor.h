@@ -90,8 +90,55 @@ class DeepseekV41Compressor final {
     if (ratio_ == 1) {
       return {torch::linear(input, kv_weight_), torch::Tensor{}};
     }
-    return {torch::linear(input.to(torch::kFloat32), kv_weight_),
-            torch::linear(input.to(torch::kFloat32), gate_weight_.value())};
+    const torch::Tensor input_fp32 = input.to(torch::kFloat32);
+    return {torch::linear(input_fp32, kv_weight_),
+            torch::linear(input_fp32, gate_weight_.value())};
+  }
+
+  std::tuple<torch::Tensor, torch::Tensor> forward_projected_only(
+      const torch::Tensor& values,
+      const torch::Tensor& scores,
+      int64_t start_position,
+      const torch::Tensor& swa_block_table) {
+    const DeepseekV41ProfileRange range("V41/Attention/compressor");
+    CHECK(values.defined() && swa_block_table.defined());
+    CHECK_EQ(values.device(), kv_weight_.device());
+    CHECK_EQ(values.dim(), 2);
+    CHECK_EQ(values.size(1), kv_weight_.size(0));
+    CHECK_EQ(values.scalar_type(), kv_weight_.scalar_type());
+    CHECK_EQ(scores.defined(), ratio_ == 2);
+    CHECK_GE(start_position, 0);
+    CHECK_EQ(swa_block_table.device(), values.device());
+    CHECK_EQ(swa_block_table.dim(), 2);
+    CHECK_EQ(swa_block_table.size(0), 1);
+    CHECK_GT(swa_block_table.size(1), 0);
+    CHECK(swa_block_table.scalar_type() == torch::kInt32 ||
+          swa_block_table.scalar_type() == torch::kInt64);
+    torch::DeviceGuard guard(values.device());
+    const auto index_options =
+        torch::TensorOptions().device(values.device()).dtype(torch::kInt64);
+    if (values.size(0) == 0) {
+      return {torch::empty({0, kv_weight_.size(0)},
+                           values.options().dtype(torch::kBFloat16)),
+              torch::empty({0}, index_options)};
+    }
+    if (ratio_ == 1) {
+      return {norm(values),
+              torch::arange(values.size(0), index_options) + start_position};
+    }
+    CHECK(fused_pair_pool_);
+    CHECK_EQ(scores.sizes(), values.sizes());
+    CHECK_EQ(scores.device(), values.device());
+    CHECK_EQ(scores.scalar_type(), torch::kFloat32);
+    auto [pooled, starts] =
+        kernel::musa::deepseek_v41_pair_pool(values,
+                                             scores,
+                                             swa_block_table,
+                                             kv_state_.value(),
+                                             score_state_.value(),
+                                             start_position,
+                                             swa_block_size_);
+    return {norm(pooled), starts};
   }
 
   std::tuple<torch::Tensor, torch::Tensor> forward_projected(

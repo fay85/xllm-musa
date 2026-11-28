@@ -122,4 +122,9 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     const std::string& directory,
     bool output_bf16 = false);
 
+// Bitwise-exact in-place BF16 + BF16 -> BF16 with FP32 register accumulation:
+// dst[i] = bf16(float(dst[i]) + float(addend[i])).
+void deepseek_v41_bf16_add_fp32_inplace(torch::Tensor& dst,
+                                        const torch::Tensor& addend);
+
 }  // namespace xllm::kernel::musa
