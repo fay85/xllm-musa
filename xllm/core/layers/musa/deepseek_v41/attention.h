@@ -16,6 +16,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <initializer_list>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -896,6 +898,37 @@ class DeepseekV41Attention final {
     shared.topk_layer = -1;
   }
 
+  struct SharedSideStreamPool {
+    std::vector<c10::Stream> streams;
+    c10::Event fork_event;
+    std::vector<c10::Event> join_events;
+
+    explicit SharedSideStreamPool(const torch::Device& device)
+        : fork_event(device.type()) {
+      streams.reserve(3);
+      join_events.reserve(3);
+      for (int i = 0; i < 3; ++i) {
+        streams.push_back(
+            c10::musa::getStreamFromPool(/*isHighPriority=*/false,
+                                         device.index())
+                .unwrap());
+        join_events.emplace_back(device.type());
+      }
+    }
+  };
+
+  static SharedSideStreamPool& shared_side_pool(const torch::Device& device) {
+    static std::mutex mu;
+    static std::unordered_map<int32_t, std::unique_ptr<SharedSideStreamPool>>
+        pools;
+    std::lock_guard<std::mutex> lock(mu);
+    auto& slot = pools[device.index()];
+    if (!slot) {
+      slot = std::make_unique<SharedSideStreamPool>(device);
+    }
+    return *slot;
+  }
+
   template <typename Fn>
   void run_batched_streams(const torch::Device& device,
                            int64_t num_reqs,
@@ -905,7 +938,7 @@ class DeepseekV41Attention final {
     static const bool enable_multi_stream =
         util::get_bool_env("XLLM_DSV41_ATTENTION_MULTI_STREAM", false);
     static const int64_t configured_streams = std::clamp<int64_t>(
-        util::get_int_env("XLLM_DSV41_ATTENTION_NUM_STREAMS", 4), 2, 4);
+        util::get_int_env("XLLM_DSV41_ATTENTION_NUM_STREAMS", 2), 2, 4);
     if (!enable_multi_stream || num_reqs <= 1) {
       for (int64_t row = 0; row < num_reqs; ++row) {
         outputs[row] = fn(row);
@@ -914,24 +947,20 @@ class DeepseekV41Attention final {
     }
     const c10::Stream main =
         c10::musa::getCurrentMUSAStream(device.index()).unwrap();
-    if (!multi_stream_fork_event_.has_value()) {
-      multi_stream_fork_event_.emplace(device.type());
-      side_streams_.reserve(3);
-      side_join_events_.reserve(3);
-      for (int i = 0; i < 3; ++i) {
-        c10::Stream s =
-            c10::musa::getStreamFromPool(/*isHighPriority=*/false,
-                                         device.index())
-                .unwrap();
-        if (s != main) {
-          side_streams_.push_back(s);
-          side_join_events_.emplace_back(device.type());
-        }
+    SharedSideStreamPool& pool = shared_side_pool(device);
+    const int64_t want_side =
+        std::min<int64_t>(num_reqs, configured_streams) - 1;
+    std::vector<size_t> active_side;
+    active_side.reserve(want_side);
+    for (size_t i = 0;
+         i < pool.streams.size() &&
+         static_cast<int64_t>(active_side.size()) < want_side;
+         ++i) {
+      if (pool.streams[i] != main) {
+        active_side.push_back(i);
       }
     }
-    const int64_t max_side =
-        std::min<int64_t>(static_cast<int64_t>(side_streams_.size()),
-                          std::min<int64_t>(num_reqs, configured_streams) - 1);
+    const int64_t max_side = static_cast<int64_t>(active_side.size());
     if (max_side <= 0) {
       for (int64_t row = 0; row < num_reqs; ++row) {
         outputs[row] = fn(row);
@@ -942,30 +971,31 @@ class DeepseekV41Attention final {
     LOG_FIRST_N(INFO, 2) << "Native V4.1 multi-stream batched attention: reqs="
                          << num_reqs << " workers=" << n_workers;
     const c10::impl::VirtualGuardImpl impl(device.type());
-    multi_stream_fork_event_->record(main);
+    pool.fork_event.record(main);
     for (int64_t w = 0; w < max_side; ++w) {
-      const c10::Stream& side = side_streams_[w];
-      multi_stream_fork_event_->block(side);
+      const c10::Stream& side = pool.streams[active_side[w]];
+      pool.fork_event.block(side);
       for (const torch::Tensor* t : inputs) {
         if (t != nullptr && t->defined() && t->device() == device) {
           impl.recordDataPtrOnStream(t->storage().data_ptr(), side);
         }
       }
     }
-    // Dispatch side workers first (round-robin w = 1..n_workers-1), then main (w = 0).
     for (int64_t w = 1; w < n_workers; ++w) {
-      const c10::Stream& side = side_streams_[w - 1];
+      const size_t idx = active_side[w - 1];
+      const c10::Stream& side = pool.streams[idx];
       c10::StreamGuard guard(side);
       for (int64_t row = w; row < num_reqs; row += n_workers) {
         outputs[row] = fn(row);
       }
-      side_join_events_[w - 1].record(side);
+      pool.join_events[idx].record(side);
     }
     for (int64_t row = 0; row < num_reqs; row += n_workers) {
       outputs[row] = fn(row);
     }
     for (int64_t w = 1; w < n_workers; ++w) {
-      side_join_events_[w - 1].block(main);
+      const size_t idx = active_side[w - 1];
+      pool.join_events[idx].block(main);
       for (int64_t row = w; row < num_reqs; row += n_workers) {
         if (outputs[row].defined()) {
           impl.recordDataPtrOnStream(outputs[row].storage().data_ptr(), main);
@@ -978,9 +1008,6 @@ class DeepseekV41Attention final {
   DeepseekV41AttentionWeights weights_;
   DeepseekV41AttentionProjection projection_;
   std::unique_ptr<DeepseekV41Indexer> indexer_;
-  std::optional<c10::Event> multi_stream_fork_event_;
-  std::vector<c10::Stream> side_streams_;
-  std::vector<c10::Event> side_join_events_;
 };
 
 }  // namespace xllm::layer
