@@ -672,7 +672,7 @@ Master::Master(const Options& options, EngineType type)
         CHECK(options_.dp_size() == 1 ||
               options_.dp_size() == options_.ep_size());
         CHECK_EQ(options_.cp_size(), 1);
-        CHECK_LE(options_.max_seqs_per_batch(), options_.dp_size() * 4);
+        CHECK_LE(options_.max_seqs_per_batch(), options_.dp_size() * 8);
         CHECK(!options_.enable_graph());
       }
     }

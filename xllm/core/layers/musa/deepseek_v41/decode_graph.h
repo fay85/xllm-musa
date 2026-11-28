@@ -98,7 +98,7 @@ class DeepseekV41DecodeGraph final {
                                 const Forward& forward) {
     const int64_t num_reqs = effective_num_reqs(input);
     CHECK_GE(input.tokens.numel(), 1);
-    CHECK_LE(input.tokens.numel(), 24);
+    CHECK_LE(input.tokens.numel(), 48);
     CHECK_EQ(input.tokens.numel() % num_reqs, 0);
     CHECK_LE(input.tokens.numel() / num_reqs, 6);
     CHECK_EQ(input.positions.numel(), input.tokens.numel());
@@ -133,7 +133,7 @@ class DeepseekV41DecodeGraph final {
                     const Forward& forward) {
     const int64_t num_reqs = effective_num_reqs(input);
     CHECK_GE(input.tokens.numel(), 1);
-    CHECK_LE(input.tokens.numel(), 24);
+    CHECK_LE(input.tokens.numel(), 48);
     CHECK_EQ(input.tokens.numel() % num_reqs, 0);
     CHECK_LE(input.tokens.numel() / num_reqs, 6);
     CHECK_EQ(input.positions.numel(), input.tokens.numel());

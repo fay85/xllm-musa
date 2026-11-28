@@ -203,6 +203,70 @@ void all_gather(int64_t handle,
       stream, collective_input, output.data_ptr(), input_bytes);
 }
 
+void reduce_scatter(int64_t handle,
+                    torch::Tensor& input,
+                    torch::Tensor& output,
+                    int64_t registered_buffer,
+                    int64_t registered_buffer_size) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const c10::cuda::CUDAGuard guard(input.device());
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const int64_t input_bytes = input.numel() * input.element_size();
+  const int64_t output_bytes = output.numel() * output.element_size();
+  TORCH_CHECK(output_bytes > 0 && output_bytes % 16 == 0);
+  TORCH_CHECK(input_bytes == output_bytes * collective->world_size_);
+  TORCH_CHECK(input.scalar_type() == output.scalar_type());
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  CUDACHECK(cudaStreamIsCapturing(stream, &capture_status));
+  const bool graph_capture = capture_status == cudaStreamCaptureStatusActive;
+  const char* static_buf_env =
+      std::getenv("XLLM_MUSA_CUSTOM_AR_STATIC_GRAPH_BUF");
+  const bool use_static_graph_buf =
+      static_buf_env == nullptr || std::strcmp(static_buf_env, "0") != 0;
+  const bool stage_to_registered =
+      buffer != nullptr &&
+      (!graph_capture ||
+       (use_static_graph_buf && input_bytes <= registered_buffer_size));
+  if (stage_to_registered) {
+    TORCH_CHECK(input_bytes <= registered_buffer_size);
+    CUDACHECK(cudaMemcpyAsync(buffer,
+                              input.data_ptr(),
+                              static_cast<size_t>(input_bytes),
+                              cudaMemcpyDeviceToDevice,
+                              stream));
+  } else if (buffer == nullptr) {
+    buffer = input.data_ptr();
+  }
+  void* collective_input = stage_to_registered ? buffer : input.data_ptr();
+  const int slice_numel = static_cast<int>(output.numel());
+  switch (input.scalar_type()) {
+    case at::kFloat:
+      collective->reduce_scatter<float>(
+          stream,
+          reinterpret_cast<float*>(collective_input),
+          reinterpret_cast<float*>(output.data_ptr()),
+          slice_numel);
+      break;
+    case at::kHalf:
+      collective->reduce_scatter<half>(
+          stream,
+          reinterpret_cast<half*>(collective_input),
+          reinterpret_cast<half*>(output.data_ptr()),
+          slice_numel);
+      break;
+    case at::kBFloat16:
+      collective->reduce_scatter<nv_bfloat16>(
+          stream,
+          reinterpret_cast<nv_bfloat16*>(collective_input),
+          reinterpret_cast<nv_bfloat16*>(output.data_ptr()),
+          slice_numel);
+      break;
+    default:
+      TORCH_CHECK(false, "custom reduce-scatter dtype is not supported");
+  }
+}
+
 void dispose(int64_t handle) {
   delete reinterpret_cast<vllm::CustomAllreduce*>(handle);
 }
@@ -247,6 +311,9 @@ TORCH_LIBRARY(_C_custom_ar, m) {
   m.def(
       "all_gather(int fa, Tensor inp, Tensor! out, int reg_buffer, "
       "int reg_buffer_sz_bytes) -> ()");
+  m.def(
+      "reduce_scatter(int fa, Tensor inp, Tensor! out, int reg_buffer, "
+      "int reg_buffer_sz_bytes) -> ()");
   m.def("dispose(int fa) -> ()");
   m.def("meta_size() -> int");
   m.def("register_buffer(int fa, int[] ipc_tensors) -> ()");
@@ -263,6 +330,7 @@ TORCH_LIBRARY_IMPL(_C_custom_ar, PrivateUse1, m) {
   m.impl("init_custom_ar", init_custom_ar);
   m.impl("all_reduce", all_reduce);
   m.impl("all_gather", all_gather);
+  m.impl("reduce_scatter", reduce_scatter);
 }
 
 TORCH_LIBRARY_IMPL(_C_custom_ar, CPU, m) {

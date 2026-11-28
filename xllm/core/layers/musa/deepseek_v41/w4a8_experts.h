@@ -69,7 +69,7 @@ class DeepseekV41W4A8Experts final {
     return combine(dispatched,
                    ids,
                    route_weights,
-                   (valid_prefix_swiglu_ && input.size(0) <= 256) ||
+                   (valid_prefix_swiglu_ && input.size(0) <= 512) ||
                        (prefill_valid_prefix_swiglu_ && input.size(0) > 8),
                    prefill_parallel_swiglu_ && input.size(0) > 8);
   }
@@ -77,7 +77,8 @@ class DeepseekV41W4A8Experts final {
   torch::Tensor forward_ragged(const torch::Tensor& input,
                                const torch::Tensor& ids,
                                const torch::Tensor& route_weights,
-                               const std::string& directory) const {
+                               const std::string& directory,
+                               bool output_bf16 = false) const {
     return kernel::musa::deepseek_v41_prefill_ragged_experts(
         input.contiguous(),
         ids.contiguous(),
@@ -90,7 +91,8 @@ class DeepseekV41W4A8Experts final {
         gate_up_input_scale_,
         down_input_scale_,
         limit_,
-        directory);
+        directory,
+        output_bf16);
   }
 
   torch::Tensor forward_compact(const torch::Tensor& input,

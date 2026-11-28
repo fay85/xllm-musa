@@ -32,4 +32,11 @@ torch::Tensor deepseek_v41_rope_table(const torch::Tensor& input,
                                       const torch::Tensor& table,
                                       bool inverse);
 
+// Original RoPE -> BF16 rounding -> block32 E4M3 QDQ, fused for 512-dim
+// heads. The intermediate BF16 rounding and scale rule are not elided.
+torch::Tensor deepseek_v41_rope_table_qdq(const torch::Tensor& input,
+                                          const torch::Tensor& positions,
+                                          const torch::Tensor& table,
+                                          bool inverse);
+
 }  // namespace xllm::kernel::musa

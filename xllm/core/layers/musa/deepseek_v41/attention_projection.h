@@ -123,7 +123,7 @@ class DeepseekV41AttentionProjection final {
     check_rotary(positions, table, hidden.size(0));
     torch::DeviceGuard guard(hidden.device());
     if (static_verify && verify_kv_overlap_ != nullptr && hidden.size(0) > 1 &&
-        hidden.size(0) <= 24 && verify_kv_overlap_->can_fork()) {
+        hidden.size(0) <= 48 && verify_kv_overlap_->can_fork()) {
       torch::Tensor key = verify_kv_overlap_->launch(hidden, [&]() {
         return prepare_context_kv(hidden, positions, table);
       });
@@ -145,7 +145,7 @@ class DeepseekV41AttentionProjection final {
       key = norm(kv_.forward(hidden), weights_[4]);
     }
     return {project_query(qr, positions, table),
-            quantize(rope(key, positions, table, /*inverse=*/false)),
+            rope_qdq(key, positions, table, /*inverse=*/false),
             qr};
   }
 
@@ -173,7 +173,7 @@ class DeepseekV41AttentionProjection final {
     check_rotary(positions, table, hidden.size(0));
     torch::DeviceGuard guard(hidden.device());
     const torch::Tensor key = norm(kv_.forward(hidden), weights_[4]);
-    return quantize(rope(key, positions, table, /*inverse=*/false));
+    return rope_qdq(key, positions, table, /*inverse=*/false);
   }
 
   torch::Tensor project_output(const torch::Tensor& attention,
@@ -191,7 +191,7 @@ class DeepseekV41AttentionProjection final {
       return torch::empty({0, weights_[0].size(1)}, attention.options());
     }
     const torch::Tensor value =
-        quantize(rope(attention, positions, table, /*inverse=*/true))
+        rope_qdq(attention, positions, table, /*inverse=*/true)
             .view({attention.size(0), groups_, heads_ * head_dim_ / groups_});
     const torch::Tensor grouped_weight =
         weights_[5].view({groups_, output_rank_, heads_ * head_dim_ / groups_});
@@ -286,6 +286,26 @@ class DeepseekV41AttentionProjection final {
         .reshape(input.sizes());
   }
 
+  torch::Tensor rope_qdq(const torch::Tensor& input,
+                         const torch::Tensor& positions,
+                         const torch::Tensor& table,
+                         bool inverse) const {
+    static const bool prefill_rope_qdq =
+        util::get_bool_env("XLLM_DSV41_PREFILL_ROPE_QDQ", false);
+    if (!prefill_rope_qdq || !original_fp8_activation_ || input.size(0) <= 48 ||
+        input.size(0) > 10240 || input.scalar_type() != torch::kBFloat16 ||
+        input.size(-1) != 512 || table.size(1) != 64 ||
+        !input.is_contiguous() || !positions.is_contiguous() ||
+        !table.is_contiguous()) {
+      return quantize(rope(input, positions, table, inverse));
+    }
+    LOG_FIRST_N(INFO, 4) << "V41_PREFILL_ROPE_QDQ rows=" << input.size(0)
+                         << " heads=" << input.numel() / (512 * input.size(0))
+                         << " inverse=" << inverse;
+    return kernel::musa::deepseek_v41_rope_table_qdq(
+        input, positions, table, inverse);
+  }
+
   torch::Tensor rope(const torch::Tensor& input,
                      const torch::Tensor& positions,
                      const torch::Tensor& table,
@@ -293,11 +313,8 @@ class DeepseekV41AttentionProjection final {
     if (input.size(0) == 0) {
       return input.clone();
     }
-    // Experimental Prefill opt-in is bounded to 512 rows and remains OFF
-    // after its local numerical check failed. Larger/strided inputs use
-    // the defined reference path; decode policy is independent.
-    const bool direct = (direct_rope_table_ && input.size(0) <= 24) ||
-                        (prefill_direct_rope_table_ && input.size(0) <= 512);
+    const bool direct = (direct_rope_table_ && input.size(0) <= 48) ||
+                        (prefill_direct_rope_table_ && input.size(0) <= 10240);
     if (direct && input.is_contiguous() && positions.is_contiguous() &&
         table.is_contiguous()) {
       return kernel::musa::deepseek_v41_rope_table(

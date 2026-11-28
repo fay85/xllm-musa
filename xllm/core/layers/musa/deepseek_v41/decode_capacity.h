@@ -27,7 +27,10 @@ constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
   if (long_context && length <= 21504) {
     return 21504;
   }
-  // 32k+1k+6 = 33798 fits in 34816 (272*128); 41216 (322*128) covers up to 40k.
+  // 32k+1k+6 <= 33792 (264*128); 34816 (272*128); 41216 (322*128) covers 40k.
+  if (enable_41216 && length <= 33792) {
+    return 33792;
+  }
   if (enable_41216 && length <= 34816) {
     return 34816;
   }
