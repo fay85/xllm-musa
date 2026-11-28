@@ -538,20 +538,20 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     int64_t active_reqs = idle_dp_shard ? 1 : requests;
     int64_t active_per_req_q = per_req_q;
     int64_t active_context_length = context_length;
+    int64_t dp_max_context_length = context_length;
     bool dp_padded = false;
     std::vector<int32_t> dp_token_nums;
     bool dp_uniform_rows = false;
     if (dp_size() > 1) {
-      // AllGather {requests, per_req_q, actual_tokens, is_idle} (128 B).
-      // When all active ranks share uniform active_q <= 6 and max_B <= 4,
-      // locally pad any rank with fewer requests up to max_B (onto reserved
-      // block 0) so C1-C32 stay dp_uniform_rows=true and unlock Full Decode
-      // Graph + packed IPC AllGather + custom_ar_slice.
+      // AllGather {requests, per_req_q, actual_tokens, is_idle, ctx_len} (160 B).
+      // Unifies DP8 batch size up to max_B <= 8 AND capacity bucket via
+      // dp_max_context_length so idle-padded ranks never capture redundant 512 graphs.
       const torch::Tensor local_meta = torch::tensor(
           {static_cast<int32_t>(requests),
            static_cast<int32_t>(per_req_q),
            static_cast<int32_t>(tokens.numel()),
-           static_cast<int32_t>(idle_dp_shard ? 1 : 0)},
+           static_cast<int32_t>(idle_dp_shard ? 1 : 0),
+           static_cast<int32_t>(idle_dp_shard ? 0 : active_context_length)},
           options_.dtype(torch::kInt32));
       const torch::Tensor all_meta =
           dp_group_->allgather_base_sync(local_meta)
@@ -561,21 +561,27 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       dp_token_nums.resize(dp_size());
       int32_t active_q = -1;
       int32_t max_b = 0;
+      int32_t max_ctx = 0;
       bool active_uniform_q = true;
       for (int64_t r = 0; r < dp_size(); ++r) {
-        const int32_t r_reqs = ptr[r * 4];
-        const int32_t r_q = ptr[r * 4 + 1];
-        const int32_t r_toks = ptr[r * 4 + 2];
-        const bool r_idle = ptr[r * 4 + 3] != 0;
+        const int32_t r_reqs = ptr[r * 5];
+        const int32_t r_q = ptr[r * 5 + 1];
+        const int32_t r_toks = ptr[r * 5 + 2];
+        const bool r_idle = ptr[r * 5 + 3] != 0;
+        const int32_t r_ctx = ptr[r * 5 + 4];
         dp_token_nums[r] = r_toks;
         if (!r_idle) {
           max_b = std::max(max_b, r_reqs);
+          max_ctx = std::max(max_ctx, r_ctx);
           if (active_q < 0) {
             active_q = r_q;
           } else if (active_q != r_q) {
             active_uniform_q = false;
           }
         }
+      }
+      if (max_ctx > 0) {
+        dp_max_context_length = max_ctx;
       }
       const bool pad_to_max_b =
           active_uniform_q && active_q >= 1 && active_q <= 6 && max_b >= 1 &&
@@ -829,9 +835,16 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     std::optional<layer::DeepseekV41DpStepGuard> dp_guard;
     bool dp_all_can_graph = false;
     bool dp_any_needs_capture = false;
+    const int64_t unified_cap_length =
+        dp_size() > 1 ? std::max(active_context_length, dp_max_context_length)
+                      : active_context_length;
+    const int64_t dp_capacity_override =
+        (dp_size() > 1 && decode_graph_)
+            ? decode_graph_->capacity_for(unified_cap_length)
+            : 0;
     const bool local_can_graph =
         decode_graph_ &&
-        decode_graph_->supports_length(active_context_length) &&
+        decode_graph_->supports_length(unified_cap_length) &&
         active_reqs >= 1 && active_reqs <= 8 &&
         (active_per_req_q == 1 ||
          ((params.is_spec_verify || idle_dp_shard) &&
@@ -855,7 +868,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                                prepared_embedding,
                                                active_batched
                                                    ? active_context_lengths
-                                                   : std::vector<int64_t>{}};
+                                                   : std::vector<int64_t>{},
+                                               dp_capacity_override};
           captured = decode_graph_->has_captured(probe);
         }
         const torch::Tensor vote = torch::tensor(
@@ -887,7 +901,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                            prepared_embedding,
                                            active_batched
                                                ? active_context_lengths
-                                               : std::vector<int64_t>{}};
+                                               : std::vector<int64_t>{},
+                                           dp_capacity_override};
       auto run_fn = [this, active_per_req_q](
                         const layer::DeepseekV41DecodeInputs& value,
                         int64_t capacity) {

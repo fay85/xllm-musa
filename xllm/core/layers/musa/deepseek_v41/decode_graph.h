@@ -46,6 +46,9 @@ struct DeepseekV41DecodeInputs {
   std::optional<torch::Tensor> engram_mask;
   std::optional<torch::Tensor> prepared_embedding;
   std::vector<int64_t> context_lengths;
+  // Optional DP8-unified capacity bucket override (preserves actual local
+  // context_length / context_lengths so idle-padded ranks never read past block 0).
+  int64_t capacity_override = 0;
 };
 
 // C1 target decoder only. Engram hashing/lookup and the vocabulary head stay
@@ -69,21 +72,36 @@ class DeepseekV41DecodeGraph final {
         enable_21504_bucket_(enable_21504_bucket),
         enable_41216_bucket_(enable_41216_bucket) {}
 
-  bool supports_length(int64_t length) const {
+  int64_t capacity_for(int64_t length) const {
     return deepseek_v41_decode_capacity(length,
                                         enable_3072_bucket_,
                                         enable_21504_bucket_,
-                                        enable_41216_bucket_) > 0;
+                                        enable_41216_bucket_);
+  }
+
+  bool supports_length(int64_t length) const {
+    return capacity_for(length) > 0;
+  }
+
+  int64_t resolve_capacity(const DeepseekV41DecodeInputs& input) const {
+    if (input.capacity_override > 0) {
+      CHECK_GE(input.capacity_override, input.context_length);
+      return input.capacity_override;
+    }
+    return deepseek_v41_decode_capacity(input.context_length,
+                                        enable_3072_bucket_,
+                                        enable_21504_bucket_,
+                                        enable_41216_bucket_);
   }
 
   bool has_captured(const DeepseekV41DecodeInputs& input) const {
     if (!supports_length(input.context_length) || input.caches.empty()) {
       return false;
     }
-    const int64_t capacity = deepseek_v41_decode_capacity(input.context_length,
-                                                          enable_3072_bucket_,
-                                                          enable_21504_bucket_,
-                                                          enable_41216_bucket_);
+    const int64_t capacity = resolve_capacity(input);
+    if (capacity <= 0) {
+      return false;
+    }
     const Key key = make_key(input, capacity);
     const auto it = entries_.find(key);
     return it != entries_.end() && it->second->graph != nullptr;
@@ -105,10 +123,7 @@ class DeepseekV41DecodeGraph final {
     CHECK_GT(input.context_length, 0);
     CHECK(supports_length(input.context_length));
     CHECK_EQ(input.caches.size(), ratios_.size());
-    const int64_t capacity = deepseek_v41_decode_capacity(input.context_length,
-                                                          enable_3072_bucket_,
-                                                          enable_21504_bucket_,
-                                                          enable_41216_bucket_);
+    const int64_t capacity = resolve_capacity(input);
     CHECK(!input.caches.empty());
     const Key key = make_key(input, capacity);
     auto it = entries_.find(key);
@@ -140,10 +155,7 @@ class DeepseekV41DecodeGraph final {
     CHECK_GT(input.context_length, 0);
     CHECK(supports_length(input.context_length));
     CHECK_EQ(input.caches.size(), ratios_.size());
-    const int64_t capacity = deepseek_v41_decode_capacity(input.context_length,
-                                                          enable_3072_bucket_,
-                                                          enable_21504_bucket_,
-                                                          enable_41216_bucket_);
+    const int64_t capacity = resolve_capacity(input);
     CHECK(!input.caches.empty());
     const Key key = make_key(input, capacity);
     auto it = entries_.find(key);
@@ -422,10 +434,11 @@ class DeepseekV41DecodeGraph final {
       capture_stream.synchronize();
     }
     if (!keep_existing) {
+      const Key logged_key = make_key(entry.input, capacity);
       LOG(INFO)
           << "Native V4.1 full decoder Graph captured; capacity=" << capacity
           << ", rows=" << entry.input.tokens.numel() << ", parity="
-          << (entry.input.context_length - entry.input.tokens.numel()) % 2
+          << std::get<3>(logged_key)
           << "; warmup/capture cache writes restored; Engram lookup/head outside";
     }
   }
