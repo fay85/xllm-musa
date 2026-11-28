@@ -11,7 +11,11 @@ SPDX-License-Identifier: Apache-2.0
 #include <array>
 #include <limits>
 
+#include <cstdlib>
+
+#include "core/kernels/musa/deepseek_v41_attention_quant.h"
 #include "core/kernels/musa/musa_aot_kernel.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 
 namespace xllm::kernel::musa {
 
@@ -60,6 +64,46 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
                                     .clamp(0, committed)
                                     .to(torch::kInt32)
                                     .contiguous();
+  static const std::string mate_indexer_so = []() {
+    const char* p = std::getenv("XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO");
+    return (p != nullptr && p[0] != 0) ? std::string(p) : std::string();
+  }();
+  if (!mate_indexer_so.empty() && query.size(0) > 64) {
+    const ffi::Function mqa_fn =
+        get_function_from_file(mate_indexer_so, "fp8_mqa_logits_out");
+    const torch::Tensor keys_valid = keys.narrow(0, 0, committed).contiguous();
+    auto [q_fp8, w_eff, k_fp8, kv_scale] =
+        deepseek_v41_indexer_quant_fp8(query, weights, keys_valid);
+    const torch::Tensor ks =
+        torch::zeros({query.size(0)}, query.options().dtype(torch::kInt32));
+    const int64_t aligned_q = ((query.size(0) + 3) / 4) * 4;
+    const int64_t logits_stride = ((committed + 128 + 7) / 8) * 8;
+    torch::Tensor logits_storage =
+        torch::empty({aligned_q, logits_stride},
+                     query.options().dtype(torch::kFloat32));
+    {
+      TvmffiStreamGuard stream_guard(query.device());
+      mqa_fn(to_ffi_tensor(q_fp8),
+             to_ffi_tensor(k_fp8),
+             to_ffi_tensor(w_eff),
+             to_ffi_tensor(ks),
+             to_ffi_tensor(visible),
+             to_ffi_tensor(kv_scale),
+             to_ffi_tensor(logits_storage),
+             true);
+    }
+    output.narrow(1, 0, committed)
+        .copy_(logits_storage.narrow(0, 0, query.size(0)).narrow(1, 0, committed));
+    if (committed < keys.size(0)) {
+      output.narrow(1, committed, keys.size(0) - committed)
+          .fill_(-std::numeric_limits<float>::infinity());
+    }
+    LOG_FIRST_N(INFO, 4) << "V41_PREFILL_MATE_FP8_INDEXER q=" << query.size(0)
+                         << " committed=" << committed
+                         << " total_keys=" << keys.size(0)
+                         << " so=" << mate_indexer_so;
+    return output;
+  }
   int32_t number_keys = static_cast<int32_t>(keys.size(0));
   int32_t committed_rows = static_cast<int32_t>(committed);
   void* keys_pointer = keys.data_ptr();

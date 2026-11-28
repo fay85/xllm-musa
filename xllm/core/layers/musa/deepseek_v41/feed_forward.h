@@ -591,7 +591,7 @@ class DeepseekV41Gate final {
                input.scalar_type() == torch::kBFloat16 &&
                ((use_bf16_fp32_projection_ && input.size(0) <= 48) ||
                 (prefill_bf16_fp32_projection_ && input.size(0) > 48 &&
-                 input.size(0) <= 512))) {
+                 input.size(0) <= 2048))) {
       // Reuse the V4 MATE BF16-input / FP32-output projection. The guard
       // orders eager pool-stream producers/consumers and preserves capture.
       {

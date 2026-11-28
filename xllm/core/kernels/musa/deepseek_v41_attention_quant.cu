@@ -249,3 +249,125 @@ torch::Tensor deepseek_v41_rope_fp4_quant(const torch::Tensor& input,
 }
 
 }  // namespace xllm::kernel::musa
+
+namespace xllm::kernel::musa {
+namespace {
+
+__device__ __forceinline__ float indexer_warp_max(float v) {
+#pragma unroll
+  for (int delta = 16; delta > 0; delta >>= 1) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, delta));
+  }
+  return v;
+}
+
+__global__ void v41_indexer_quant_q_kernel(const c10::BFloat16* __restrict__ q,
+                                           const c10::BFloat16* __restrict__ w,
+                                           c10::Float8_e4m3fn* __restrict__ q_out,
+                                           float* __restrict__ w_out,
+                                           int64_t num_q) {
+  const int64_t q_row = static_cast<int64_t>(blockIdx.y);
+  const int32_t warp = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t head = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+  if (q_row >= num_q || head >= 32) return;
+  const int64_t base = (q_row * 32 + head) * 128;
+  float vals[4];
+  float mx = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    vals[i] = static_cast<float>(q[base + lane + i * 32]);
+    mx = fmaxf(mx, fabsf(vals[i]));
+  }
+  const float scale = fmaxf(indexer_warp_max(mx), 1.0e-4f) * (1.0f / 448.0f);
+  const float inv = 1.0f / scale;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float v = fminf(448.0f, fmaxf(-448.0f, vals[i] * inv));
+    q_out[base + lane + i * 32] = c10::Float8_e4m3fn(v);
+  }
+  if (lane == 0) {
+    w_out[q_row * 32 + head] = static_cast<float>(w[q_row * 32 + head]) * scale;
+  }
+}
+
+__global__ void v41_indexer_quant_k_kernel(const c10::BFloat16* __restrict__ k,
+                                           c10::Float8_e4m3fn* __restrict__ k_out,
+                                           float* __restrict__ s_out,
+                                           int64_t committed) {
+  const int32_t warp = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+  if (row >= committed) return;
+  const int64_t base = row * 128;
+  float vals[4];
+  float mx = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    vals[i] = static_cast<float>(k[base + lane + i * 32]);
+    mx = fmaxf(mx, fabsf(vals[i]));
+  }
+  const float scale = fmaxf(indexer_warp_max(mx), 1.0e-4f) * (1.0f / 448.0f);
+  const float inv = 1.0f / scale;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float v = fminf(448.0f, fmaxf(-448.0f, vals[i] * inv));
+    k_out[base + lane + i * 32] = c10::Float8_e4m3fn(v);
+  }
+  if (lane == 0) {
+    s_out[row] = scale;
+  }
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_indexer_quant_fp8(const torch::Tensor& query,
+                               const torch::Tensor& head_weights,
+                               const torch::Tensor& keys_committed) {
+  CHECK(query.defined() && head_weights.defined() && keys_committed.defined());
+  CHECK(query.device().is_privateuseone());
+  CHECK_EQ(query.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(head_weights.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(keys_committed.scalar_type(), torch::kBFloat16);
+  CHECK(query.is_contiguous() && head_weights.is_contiguous() &&
+        keys_committed.is_contiguous());
+  CHECK_EQ(query.dim(), 3);
+  CHECK_EQ(query.size(1), 32);
+  CHECK_EQ(query.size(2), 128);
+  CHECK_EQ(keys_committed.dim(), 2);
+  CHECK_EQ(keys_committed.size(1), 128);
+  CHECK_EQ(head_weights.sizes(), torch::IntArrayRef({query.size(0), 32}));
+  torch::DeviceGuard guard(query.device());
+  const auto stream = current_musa_stream(query.device());
+  const auto fp8 = query.options().dtype(torch::kFloat8_e4m3fn);
+  const auto f32 = query.options().dtype(torch::kFloat32);
+  const int64_t num_q = query.size(0);
+  const int64_t committed = keys_committed.size(0);
+  torch::Tensor q_fp8 = torch::empty({num_q, 32, 128}, fp8);
+  torch::Tensor w_eff = torch::empty({num_q, 32}, f32);
+  torch::Tensor k_fp8 = torch::empty({committed, 128}, fp8);
+  torch::Tensor k_scale = torch::empty({committed}, f32);
+  if (num_q > 0) {
+    const dim3 q_grid(4u, static_cast<uint32_t>(num_q));
+    v41_indexer_quant_q_kernel<<<q_grid, 256, 0, stream>>>(
+        query.data_ptr<c10::BFloat16>(),
+        head_weights.data_ptr<c10::BFloat16>(),
+        q_fp8.data_ptr<c10::Float8_e4m3fn>(),
+        w_eff.data_ptr<float>(),
+        num_q);
+    check_musa_kernel_launch("V4.1 indexer Q FP8 quant");
+  }
+  if (committed > 0) {
+    const uint32_t k_blocks = static_cast<uint32_t>((committed + 7) / 8);
+    v41_indexer_quant_k_kernel<<<k_blocks, 256, 0, stream>>>(
+        keys_committed.data_ptr<c10::BFloat16>(),
+        k_fp8.data_ptr<c10::Float8_e4m3fn>(),
+        k_scale.data_ptr<float>(),
+        committed);
+    check_musa_kernel_launch("V4.1 indexer K FP8 quant");
+  }
+  return {q_fp8, w_eff, k_fp8, k_scale};
+}
+
+}  // namespace xllm::kernel::musa

@@ -182,6 +182,70 @@ class DeepseekV41TextModel final {
     const int64_t world =
         attention_group_ == nullptr ? 1 : attention_group_->world_size();
     if (decode_capacity == 0 && !owner_attention_ && !cache_only &&
+        auxiliary != nullptr && bounded_replay_ &&
+        !prepared_embedding.has_value() && world > 1 &&
+        replay_window_ > 0 && replay_window_ % world == 0 &&
+        input_ids.numel() % world != 0) {
+      const int64_t total_n = input_ids.numel();
+      const int64_t rem = total_n % world;
+      const int64_t tail_n = replay_window_ + rem;
+      const int64_t head_n = total_n - tail_n;
+      if (head_n >= kDeepseekV41PrefillTileRows && head_n > replay_window_ &&
+          head_n % world == 0) {
+        const int64_t prior = context_length - total_n;
+        auto slice_engram = [&](int64_t start, int64_t count) {
+          std::vector<std::optional<torch::Tensor>> sliced(engram_rows.size());
+          for (size_t i = 0; i < engram_rows.size(); ++i) {
+            if (engram_rows[i].has_value()) {
+              sliced[i] = engram_rows[i]->narrow(0, start, count);
+            }
+          }
+          return sliced;
+        };
+        const auto head_mask =
+            engram_mask.has_value()
+                ? std::make_optional(engram_mask->narrow(0, 0, head_n))
+                : std::nullopt;
+        const auto tail_mask =
+            engram_mask.has_value()
+                ? std::make_optional(engram_mask->narrow(0, head_n, tail_n))
+                : std::nullopt;
+        LOG_FIRST_N(INFO, 4)
+            << "V41_NON_MULT8_SPLIT total=" << total_n << " head=" << head_n
+            << " (cache_only, partitioned) + tail=" << tail_n;
+        (void)forward_with_capture(input_ids.narrow(0, 0, head_n),
+                                   positions.narrow(0, 0, head_n),
+                                   caches,
+                                   swa_table,
+                                   ratio1_table,
+                                   ratio2_table,
+                                   prior + head_n,
+                                   slice_engram(0, head_n),
+                                   head_mask,
+                                   nullptr,
+                                   /*decode_capacity=*/0,
+                                   /*prepared_embedding=*/std::nullopt,
+                                   /*cache_only=*/true);
+        torch::Tensor tail_out =
+            forward_with_capture(input_ids.narrow(0, head_n, tail_n),
+                                 positions.narrow(0, head_n, tail_n),
+                                 caches,
+                                 swa_table,
+                                 ratio1_table,
+                                 ratio2_table,
+                                 context_length,
+                                 slice_engram(head_n, tail_n),
+                                 tail_mask,
+                                 auxiliary,
+                                 /*decode_capacity=*/0,
+                                 /*prepared_embedding=*/std::nullopt,
+                                 /*cache_only=*/false);
+        CHECK_EQ(tail_out.size(0), replay_window_);
+        last_output_row_offset_ = total_n - replay_window_;
+        return tail_out;
+      }
+    }
+    if (decode_capacity == 0 && !owner_attention_ && !cache_only &&
         auxiliary == nullptr && !prepared_embedding.has_value() && world > 1 &&
         input_ids.numel() > kDeepseekV41PrefillTileRows &&
         input_ids.numel() % world != 0) {
