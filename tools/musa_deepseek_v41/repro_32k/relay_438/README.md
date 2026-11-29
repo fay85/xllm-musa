@@ -2,12 +2,12 @@
 
 | 场景 | 指南负载 | 实测 F 均值 | 距严格目标 |
 | --- | --- | --- | --- |
-| A | 32000/1，最大并发 1，4 暖＋128 条，rate inf，暖机后 flush | TTFT 1427.970557 ms | 高于 1100 ms 327.970557 ms |
+| A | 32000/1，最大并发 1，4 暖＋128 条，rate inf，暖机后 flush | TTFT 1324.096226 ms | 高于 1100 ms 224.096226 ms |
 | B | 32000/1000，最大并发 48，1 暖＋480 条，rate 2.8 | TPOT 24.310840 ms/token | 高于 20 ms/token 4.310840 ms/token |
 
-两轮分别使用各自的 xLLM 1P1D 实现，P 和 D 各八张卡，宿主 MUSA 为 4.3.8，权重为 W4AFP8-mt1017。各场景均完成完整指南 F 轮。表里的两套实载均待同配置独立 R。原客户端计分保留 128 条。A 的 124 条有正文样本均值为 1474.002640 ms，最慢为 1579.812861 ms。其余四条是经服务原生记录核实的 EOS-only 请求，真实首正文无可用时间。A 输出 1 token，TPOT 为 N/A。B 实际客户端峰值为 48，D 稳定生成峰值为 2。
+两轮分别使用各自的 xLLM 1P1D 实现，P 和 D 各八张卡，宿主 MUSA 为 4.3.8，权重为 W4AFP8-mt1017。各场景均完成完整指南 F 轮。表里的两套实载均待同配置独立 R。原客户端计分保留 128 条。A 的 124 条有正文样本均值为 1366.591645 ms，最慢为 1472.120672 ms。其余四条是经服务原生记录核实的 EOS-only 请求，真实首正文无可用时间。A 输出 1 token，TPOT 为 N/A。B 实际客户端峰值为 48，D 稳定生成峰值为 2。
 
-[角色摘要](measured_roles.json)记录四个实测 ELF 哈希、关键启动参数和若干生效开关。A 的最新因果 scorer 与上一完整 F 在 128 条中逐条保持正文一致，原客户端均值下降 2.831483 ms。B 使用 pointwise mHC 和 MATE BF16→FP32 Gate。
+[角色摘要](measured_roles.json)记录四个实测 ELF 哈希、关键启动参数和若干生效开关。A 的输出 RoPE、全块 Indexer 与 16K 发送端 FP8 组合与先前完整 F 在 128 条中逐条保持正文和 native token ID 一致，原客户端均值下降 103.874331 ms。全部 124 条有正文样本均改善，仍超过 1100 ms。见 [正式逐条记录](prefill_formal_f_samples.json)。B 使用 pointwise mHC 和 MATE BF16→FP32 Gate。
 
 ## 复原 P 与 D 源码
 
@@ -16,7 +16,7 @@
 ```bash
 repo=$(git rev-parse --show-toplevel)
 pkg="$repo/tools/musa_deepseek_v41/repro_32k/relay_438"
-python3 "$pkg/replay_sources.py" "$repo" prefill_16k_inplace_rope "$output_root/a-p-source"
+python3 "$pkg/replay_sources.py" "$repo" prefill_16k_fp8_ep_sender "$output_root/a-p-source"
 python3 "$pkg/replay_sources.py" "$repo" decode_mhc_pointwise "$output_root/b-d-source"
 python3 "$pkg/../build.py" G32DRING1 "$output_root/a-d-source"
 python3 "$pkg/../build.py" G32RAGP1 "$output_root/b-p-source"
