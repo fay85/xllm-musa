@@ -1,0 +1,10 @@
+{
+  "source_path": "tools/musa_deepseek_v41/build_indexer_aot.py",
+  "base_source_sha256": "d7dfd1154b1de85ec5ad994ae08b18ab7a179ee71f914a8f900ddff80f2251ed",
+  "causal_extension_sha256": "77b162f2a3733142e24aff84e530e9cd5221ab0cc68383df786ddc2b6352591c",
+  "runtime_expected_files_sha256": {
+    "manifest.json": "bd48871566d48f212169c7b4c003058fcd402f5ed16622b20396718a8fadee98",
+    "indexer_score.mubin": "adb54028157de387582ff73498512f7477bc3a981d8a8ef629733e48babb1f77"
+  },
+  "patch_sha256": "dcd728bfb75e00ddcda20d9017caad1e89a0650cca0311749573953c7e188027"
+}

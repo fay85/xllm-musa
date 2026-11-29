@@ -1,0 +1,3178 @@
+diff --git a/tests/core/framework/request/request_params_test.cpp b/tests/core/framework/request/request_params_test.cpp
+--- a/tests/core/framework/request/request_params_test.cpp
++++ b/tests/core/framework/request/request_params_test.cpp
+@@ -221,6 +221,24 @@
+ }
+ 
+ }  // namespace
++
++TEST(RequestParamsTest, CompletionParsesRouterWireIdentity) {
++  // Router field 43 contains a length-delimited RequestCorrelation. Its field
++  // 4 is an optional uint64 attempt sequence. Explicit zero is a valid value.
++  const std::string wire("\xda\x02\x02\x20\x00", 5);
++  proto::CompletionRequest request;
++  ASSERT_TRUE(request.ParseFromString(wire));
++  RequestParams params(request, "", "");
++  EXPECT_EQ(params.v2_attempt_seq, 0u);
++  EXPECT_TRUE(params.logprob_token_ids.empty());
++  request.mutable_correlation()->set_attempt_seq(17);
++  request.add_logprob_token_ids(7);
++  RequestParams both(request, "", "");
++  EXPECT_EQ(both.v2_attempt_seq, 17u);
++  EXPECT_EQ(both.logprob_token_ids, std::vector<int32_t>{7});
++  request.clear_correlation();
++  EXPECT_FALSE(RequestParams(request, "", "").v2_attempt_seq.has_value());
++}
+ 
+ TEST(RequestParamsTest, CompletionParameterErrorPreservesRoutingMetadata) {
+   proto::CompletionRequest request;
+diff --git a/tests/core/kernels/musa/v41_verify_graph_inputs_test_module.cpp b/tests/core/kernels/musa/v41_verify_graph_inputs_test_module.cpp
+--- a/tests/core/kernels/musa/v41_verify_graph_inputs_test_module.cpp
++++ b/tests/core/kernels/musa/v41_verify_graph_inputs_test_module.cpp
+@@ -3,10 +3,145 @@
+ ==============================================================================*/
+ #include <torch/extension.h>
+ 
++#include "core/kernels/musa/deepseek_v41_w4a8.h"
+ #include "core/layers/musa/deepseek_v41/attention.h"
+ #include "core/layers/musa/deepseek_v41/engram_hash.h"
++#include "core/layers/musa/deepseek_v41/graph_ring_table.h"
++#include "core/layers/musa/deepseek_v41/hyper_connection.h"
++#include "core/layers/musa/deepseek_v41/prefill_tail.h"
+ #include "core/layers/musa/deepseek_v41/prefix_checkpoint.h"
+ PYBIND11_MODULE(v41_verify_graph_inputs_test_module, module) {
++  module.def("pad_prefill_tail", &xllm::layer::deepseek_v41_pad_prefill_tail);
++  module.def("tail_collective_input",
++             &xllm::layer::deepseek_v41_tail_collective_input);
++  module.def("partition_prefill_tail",
++             &xllm::layer::deepseek_v41_partition_prefill_tail);
++  module.def(
++      "gate_projection",
++      [](const torch::Tensor& input, const torch::Tensor& weight) {
++        xllm::kernel::musa::TvmffiStreamGuard stream_guard(input.device());
++        return xllm::kernel::musa::deepseek_v4_gate_bf16_fp32(
++            input, weight, std::nullopt);
++      });
++  module.def("gate_routes",
++             [](const torch::Tensor& input,
++                const torch::Tensor& weight,
++                const torch::Tensor& bias,
++                bool prefill) {
++               const xllm::layer::DeepseekV41Gate gate(
++                   weight,
++                   bias,
++                   std::nullopt,
++                   129264,
++                   6,
++                   true,
++                   1.5,
++                   /*cache_fp32_weight=*/true,
++                   /*use_bf16_fp32_projection=*/false,
++                   /*use_simt_projection=*/false,
++                   prefill);
++               return gate.forward(input, std::nullopt);
++             });
++  using SharedMlp = xllm::layer::DeepseekV41SharedMlp;
++  pybind11::class_<SharedMlp>(module, "SharedMlp")
++      .def(
++          pybind11::
++              init<torch::Tensor, torch::Tensor, torch::Tensor, double, bool>())
++      .def("forward", &SharedMlp::forward);
++  module.def("swiglu", &xllm::kernel::musa::deepseek_v41_w4a8_swiglu_quant);
++  module.def("direct_rope_table", &xllm::kernel::musa::deepseek_v41_rope_table);
++  module.def(
++      "reference_rope_table",
++      [](const torch::Tensor& input,
++         const torch::Tensor& positions,
++         const torch::Tensor& table,
++         bool inverse) {
++        const int64_t width = table.size(1);
++        const torch::Tensor rows =
++            table.index_select(0, positions.to(torch::kInt64));
++        const torch::Tensor cosine =
++            rows.narrow(1, 0, width / 2).repeat_interleave(2, -1).contiguous();
++        const torch::Tensor sine = rows.narrow(1, width / 2, width / 2)
++                                       .repeat_interleave(2, -1)
++                                       .contiguous();
++        const torch::Tensor value =
++            input.to(torch::kFloat32)
++                .reshape({input.size(0), -1, input.size(-1)})
++                .contiguous();
++        torch::Tensor output;
++        CHECK(
++            xllm::kernel::musa::deepseek_v4_partial_rope(value,
++                                                         cosine,
++                                                         sine,
++                                                         input.size(-1) - width,
++                                                         width,
++                                                         inverse,
++                                                         output));
++        return output.reshape(input.sizes()).to(input.scalar_type());
++      });
++  module.def("copy_graph_ring_table",
++             &xllm::layer::deepseek_v41_copy_graph_ring_table);
++  module.def("scatter_prefill",
++             &xllm::kernel::musa::deepseek_v41_scatter_prefill_cache_native);
++  module.def(
++      "prefill_mhc_prepare",
++      [](const torch::Tensor& fn,
++         const torch::Tensor& scale,
++         const torch::Tensor& base,
++         const torch::Tensor& residual,
++         const torch::Tensor& carried_pre,
++         const std::string& directory,
++         bool fused) {
++        xllm::layer::DeepseekV41HyperConnection hc(
++            fn, scale, base, 20, 1e-20, 1e-6, directory, false, {}, fused);
++        return hc.prepare(residual, carried_pre);
++      });
++  module.def(
++      "paged_prefill_partition",
++      [](torch::Tensor cache,
++         const torch::Tensor& query,
++         const torch::Tensor& current_kv,
++         const torch::Tensor& table,
++         int64_t context,
++         const torch::Tensor& sink,
++         const std::optional<torch::Tensor>& compressed,
++         const std::optional<torch::Tensor>& picks,
++         const torch::Tensor& positions,
++         int64_t offset,
++         const std::string& library,
++         int64_t window_floor) {
++        xllm::layer::DeepseekV41PagedAttention attention(cache,
++                                                         128,
++                                                         std::pow(512., -.5),
++                                                         library,
++                                                         true,
++                                                         false,
++                                                         false,
++                                                         false);
++        return attention.forward_with_window_floor(query,
++                                                   current_kv,
++                                                   table,
++                                                   context,
++                                                   sink,
++                                                   compressed,
++                                                   picks,
++                                                   positions,
++                                                   window_floor,
++                                                   false,
++                                                   offset);
++      },
++      pybind11::arg("cache"),
++      pybind11::arg("query"),
++      pybind11::arg("current_kv"),
++      pybind11::arg("table"),
++      pybind11::arg("context"),
++      pybind11::arg("sink"),
++      pybind11::arg("compressed"),
++      pybind11::arg("picks"),
++      pybind11::arg("positions"),
++      pybind11::arg("offset"),
++      pybind11::arg("library"),
++      pybind11::arg("window_floor") = 0);
+   using NativeIndexer = xllm::layer::DeepseekV41Indexer;
+   module.def("v41_select_all_visible", &NativeIndexer::select_all_visible);
+   pybind11::class_<NativeIndexer>(module, "NativeV41Indexer")
+@@ -16,6 +151,13 @@
+                           double,
+                           bool,
+                           std::string>())
++      .def(pybind11::init<std::vector<torch::Tensor>,
++                          int64_t,
++                          int64_t,
++                          double,
++                          bool,
++                          std::string,
++                          int64_t>())
+       .def("select", &NativeIndexer::select)
+       .def("candidates", &NativeIndexer::candidates);
+ 
+@@ -42,10 +184,16 @@
+                      &NativeAttentionConfig::indexer_score_directory)
+       .def_readwrite("decode_cache_read_reuse",
+                      &NativeAttentionConfig::decode_cache_read_reuse)
++      .def_readwrite("prefill_cache_read_reuse",
++                     &NativeAttentionConfig::prefill_cache_read_reuse)
++      .def_readwrite("prefill_fused_swa_commit",
++                     &NativeAttentionConfig::prefill_fused_swa_commit)
+       .def_readwrite("short_context_indexer",
+                      &NativeAttentionConfig::short_context_indexer)
+       .def_readwrite("decode_fused_swa_read",
+                      &NativeAttentionConfig::decode_fused_swa_read)
++      .def_readwrite("prefill_direct_rope_table",
++                     &NativeAttentionConfig::prefill_direct_rope_table)
+       .def_readwrite("layer", &NativeAttentionConfig::layer)
+       .def_readwrite("source_layer", &NativeAttentionConfig::source_layer)
+       .def_readwrite("ratio", &NativeAttentionConfig::ratio)
+@@ -65,7 +213,8 @@
+       .def_readwrite("epsilon", &NativeAttentionConfig::epsilon)
+       .def_readwrite("scale", &NativeAttentionConfig::scale)
+       .def_readwrite("original_fp8_activation",
+-                     &NativeAttentionConfig::original_fp8_activation);
++                     &NativeAttentionConfig::original_fp8_activation)
++      .def_readwrite("prefill_query_only", &NativeAttentionConfig::prefill_query_only);
+   using NativeAttentionWeights = xllm::layer::DeepseekV41AttentionWeights;
+   pybind11::class_<NativeAttentionWeights>(module, "NativeV41AttentionWeights")
+       .def(pybind11::init<>())
+@@ -92,6 +241,8 @@
+       .def(pybind11::init<>())
+       .def_readwrite("decode_capacity",
+                      &NativeAttentionRuntime::decode_capacity)
++      .def_readwrite("swa_replay_start",
++                     &NativeAttentionRuntime::swa_replay_start)
+       .def_readwrite("source_layer", &NativeAttentionRuntime::source_layer)
+       .def_readwrite("ratio", &NativeAttentionRuntime::ratio)
+       .def_readwrite("key", &NativeAttentionRuntime::key)
+@@ -106,6 +257,9 @@
+   using NativeAttention = xllm::layer::DeepseekV41Attention;
+   pybind11::class_<NativeAttention>(module, "NativeV41Attention")
+       .def(pybind11::init<NativeAttentionConfig, NativeAttentionWeights>())
++      .def("forward_query_partition",
++           &NativeAttention::forward_query_partition,
++           pybind11::call_guard<pybind11::gil_scoped_release>())
+       .def("forward_draft_block",
+            &NativeAttention::forward_draft_block,
+            pybind11::call_guard<pybind11::gil_scoped_release>())
+diff --git a/xllm/core/framework/kv_cache/kv_cache_estimation.cpp b/xllm/core/framework/kv_cache/kv_cache_estimation.cpp
+--- a/xllm/core/framework/kv_cache/kv_cache_estimation.cpp
++++ b/xllm/core/framework/kv_cache/kv_cache_estimation.cpp
+@@ -35,6 +35,7 @@
+ #include "framework/kv_cache/musa/deepseek_v4_kv_cache_impl.h"
+ #endif
+ #include "framework/model/model_args.h"
++#include "util/env_var.h"
+ #include "util/pretty_print.h"
+ #include "util/tensor_helper.h"
+ #include "util/utils.h"
+@@ -471,7 +472,26 @@
+   }
+   const int64_t burst_blocks =
+       std::max(util::ceil_div(burst_budget, block_size), publish_unit_blocks);
+-  return swa_blocks_per_seq * max_seqs + burst_blocks + max_seqs + 2;
++  int64_t handoff_reserve_blocks = 0;
++#if defined(USE_MUSA)
++  // A completed P request can retain its SWA pages until D's PULL completes.
++  // Reserve one additional chunk only for the qualified, cache-disabled C1 P.
++  if (options.enable_disagg_pd && options.instance_role == InstanceRole::PREFILL &&
++      !options.is_draft_engine && !options.enable_prefix_cache &&
++      options.dp_size == 1 && max_seqs == 1 && options.enable_chunked_prefill &&
++      options.max_tokens_per_chunk_for_prefill == 16384 &&
++      options.max_tokens_per_batch == 16384 &&
++      util::is_deepseek_v41_model_type(model_args.model_type()) &&
++      util::get_bool_env("XLLM_DSV41_PD_PREFILL_SWA_HANDOFF_RESERVE", false)) {
++    handoff_reserve_blocks = util::ceil_div(
++        options.max_tokens_per_chunk_for_prefill, block_size);
++    LOG(INFO) << "[DSV41_P_SWA_HANDOFF_RESERVE] blocks="
++              << handoff_reserve_blocks << ", chunk="
++              << options.max_tokens_per_chunk_for_prefill;
++  }
++#endif
++  return swa_blocks_per_seq * max_seqs + burst_blocks + max_seqs + 2 +
++         handoff_reserve_blocks;
+ }
+ 
+ void set_dsv4_compressed_counts(const Dsv4KVCacheEstimateCost& cache_cost,
+diff --git a/xllm/core/framework/request/request.cpp b/xllm/core/framework/request/request.cpp
+--- a/xllm/core/framework/request/request.cpp
++++ b/xllm/core/framework/request/request.cpp
+@@ -654,6 +654,13 @@
+              << "ms";
+       store_prefetch_log = stream.str();
+     }
++    if (prefill_stage &&
++        std::getenv("XLLM_GUIDE_OBSERVE_OUTPUT_ID") != nullptr &&
++        gen_tokens == 1 && seq->num_valid_tokens() > seq->num_prompt_tokens()) {
++      LOG(INFO) << "GUIDE_REAL_OUTPUT_ID request=" << request_id_
++                << " client=" << x_request_id_
++                << " token=" << seq->tokens()[seq->num_prompt_tokens()];
++    }
+     const std::string finish_reason =
+         seq->finish_reason().to_string().value_or("");
+     LOG(INFO) << "record_type: "
+diff --git a/xllm/core/framework/request/request_params.cpp b/xllm/core/framework/request/request_params.cpp
+--- a/xllm/core/framework/request/request_params.cpp
++++ b/xllm/core/framework/request/request_params.cpp
+@@ -137,6 +137,9 @@
+                              const std::string& x_rid,
+                              const std::string& x_rtime) {
+   request_id = generate_completion_request_id();
++  if (request.has_correlation() && request.correlation().has_attempt_seq()) {
++    v2_attempt_seq = request.correlation().attempt_seq();
++  }
+   x_request_id = x_rid;
+   x_request_time = x_rtime;
+   if (x_request_id.empty() && request.has_x_request_id()) {
+diff --git a/xllm/core/kernels/musa/deepseek_v41_w4a8.cu b/xllm/core/kernels/musa/deepseek_v41_w4a8.cu
+--- a/xllm/core/kernels/musa/deepseek_v41_w4a8.cu
++++ b/xllm/core/kernels/musa/deepseek_v41_w4a8.cu
+@@ -8,9 +8,11 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <limits>
+ 
+ #include "core/kernels/musa/deepseek_v41_w4a8.h"
+ #include "core/kernels/musa/musa_kernel_utils.h"
++#include "core/util/env_var.h"
+ 
+ namespace xllm::kernel::musa {
+ namespace {
+@@ -488,6 +490,26 @@
+                                         const torch::Tensor& route_rows,
+                                         const torch::Tensor& route_weights,
+                                         int64_t first_expert) {
++  CHECK_EQ(expert_output.dim(), 3);
++  CHECK_EQ(expert_ids.dim(), 2);
++  torch::Tensor output =
++      torch::empty({expert_ids.size(0), expert_output.size(2)},
++                   expert_output.options().dtype(torch::kFloat32));
++  deepseek_v41_w4a8_combine_into(expert_output,
++                                 expert_ids,
++                                 route_rows,
++                                 route_weights,
++                                 first_expert,
++                                 output);
++  return output;
++}
++
++void deepseek_v41_w4a8_combine_into(const torch::Tensor& expert_output,
++                                    const torch::Tensor& expert_ids,
++                                    const torch::Tensor& route_rows,
++                                    const torch::Tensor& route_weights,
++                                    int64_t first_expert,
++                                    const torch::Tensor& output) {
+   CHECK(expert_output.defined() &&
+         expert_output.device().type() == torch::kPrivateUse1);
+   check_gpu_contiguous(expert_output, expert_output.device(), torch::kBFloat16);
+@@ -500,10 +522,10 @@
+   CHECK_EQ(expert_ids.sizes(), route_weights.sizes());
+   CHECK_GT(expert_ids.size(0), 0);
+   CHECK_GT(expert_output.size(2), 0);
++  check_gpu_contiguous(output, expert_output.device(), torch::kFloat32);
++  CHECK_EQ(output.sizes(),
++           torch::IntArrayRef({expert_ids.size(0), expert_output.size(2)}));
+   torch::DeviceGuard guard(expert_output.device());
+-  torch::Tensor output =
+-      torch::empty({expert_ids.size(0), expert_output.size(2)},
+-                   expert_output.options().dtype(torch::kFloat32));
+   const dim3 grid(static_cast<uint32_t>((expert_output.size(2) + 255) / 256),
+                   static_cast<uint32_t>(expert_ids.size(0)));
+   combine_kernel<<<grid, 256, 0, current_musa_stream(expert_output.device())>>>(
+@@ -517,6 +539,287 @@
+       static_cast<int32_t>(first_expert),
+       static_cast<int32_t>(expert_output.size(1)));
+   check_musa_kernel_launch("V4.1 W4A8 weighted combine");
++}
++
++namespace {
++__global__ void ragged_route_counts(const int64_t* ids,
++                                    int32_t* counts,
++                                    int32_t* links,
++                                    int routes,
++                                    int first,
++                                    int experts) {
++  const int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= routes) return;
++  const int64_t e = ids[i] - first;
++  links[i] = e < 0 || e >= experts ? -1 : atomicAdd(counts + e, 1);
++}
++
++__global__ void ragged_offsets(const int32_t* counts,
++                               int32_t* offsets,
++                               int experts,
++                               int alignment) {
++  int total = 0;
++  for (int e = 0; e < experts; ++e) {
++    offsets[e] = total;
++    total += (counts[e] + alignment - 1) / alignment * alignment;
++  }
++  offsets[experts] = total;
++}
++
++__device__ __forceinline__ c10::Float8_e4m3fn route_value(c10::BFloat16 x,
++                                                          float scale) {
++  return c10::Float8_e4m3fn(
++      fminf(448.f, fmaxf(-448.f, static_cast<float>(x) / scale)));
++}
++
++__device__ __forceinline__ c10::Float8_e4m3fn route_value(uint8_t x, float) {
++  return c10::Float8_e4m3fn(x, c10::Float8_e4m3fn::from_bits());
++}
++
++__global__ void pack_gather_fp8(const c10::BFloat16* input,
++                                uint8_t* packed,
++                                int64_t n,
++                                float scale) {
++  const int64_t index =
++      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++  if (index < n) packed[index] = route_value(input[index], scale).x;
++}
++
++template <typename Input>
++__global__ void ragged_pack_static(const Input* input,
++                                   const int64_t* ids,
++                                   const int32_t* offsets,
++                                   int32_t* links,
++                                   int32_t* labels,
++                                   c10::Float8_e4m3fn* q,
++                                   int hidden,
++                                   int topk,
++                                   int first,
++                                   float scale) {
++  const int route = blockIdx.x;
++  // Every thread must see the original local row before the shared link is
++  // updated.
++  __shared__ int slot;
++  if (threadIdx.x == 0) {
++    const int local = links[route];
++    slot = local < 0 ? -1 : offsets[ids[route] - first] + local;
++    links[route] = slot;
++    if (slot >= 0) labels[slot] = static_cast<int32_t>(ids[route] - first);
++  }
++  __syncthreads();
++  if (slot < 0) return;
++  const int64_t in = static_cast<int64_t>(route / topk) * hidden;
++  const int64_t out = static_cast<int64_t>(slot) * hidden;
++  for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
++    q[out + i] = route_value(input[in + i], scale);
++  }
++}
++
++__global__ void ragged_swiglu_static(const c10::BFloat16* source,
++                                     const int32_t* labels,
++                                     c10::Float8_e4m3fn* q,
++                                     int width,
++                                     float limit,
++                                     float inverse) {
++  const int row = blockIdx.x;
++  if (labels[row] < 0) return;
++  const int64_t start = static_cast<int64_t>(row) * width;
++  for (int col = threadIdx.x; col < width; col += blockDim.x) {
++    const float gate =
++        fminf(static_cast<float>(source[2 * start + col]), limit);
++    const float up = fminf(
++        limit,
++        fmaxf(-limit, static_cast<float>(source[2 * start + width + col])));
++    q[start + col] = c10::Float8_e4m3fn(fminf(
++        448.f, fmaxf(-448.f, (gate / (1.f + __expf(-gate))) * up * inverse)));
++  }
++}
++
++__global__ void ragged_combine_fp32(const c10::BFloat16* expert,
++                                    const int32_t* links,
++                                    const float* weights,
++                                    float* output,
++                                    int width,
++                                    int topk) {
++  const int token = blockIdx.y;
++  const int col = blockIdx.x * blockDim.x + threadIdx.x;
++  if (col >= width) return;
++  float sum = 0.f;
++  for (int k = 0; k < topk; ++k) {
++    const int route = token * topk + k;
++    const int row = links[route];
++    if (row >= 0)
++      sum +=
++          weights[route] *
++          static_cast<float>(expert[static_cast<int64_t>(row) * width + col]);
++  }
++  output[static_cast<int64_t>(token) * width + col] = sum;
++}
++}  // namespace
++
++torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
++                                           double input_scale) {
++  check_gpu_contiguous(input, input.device(), torch::kBFloat16);
++  CHECK(input.device().is_privateuseone());
++  CHECK(input_scale > 0 && std::isfinite(input_scale));
++  const torch::DeviceGuard guard(input.device());
++  auto bytes =
++      torch::empty(input.sizes(), input.options().dtype(torch::kUInt8));
++  if (input.numel() != 0) {
++    const int64_t blocks = (input.numel() + 255) / 256;
++    CHECK_LE(blocks, std::numeric_limits<int32_t>::max());
++    pack_gather_fp8<<<blocks, 256, 0, current_musa_stream(input.device())>>>(
++        input.data_ptr<c10::BFloat16>(),
++        bytes.data_ptr<uint8_t>(),
++        input.numel(),
++        static_cast<float>(input_scale));
++    check_musa_kernel_launch("V4.1 FP8 expert input before EP all-gather");
++  }
++  return bytes;
++}
++
++torch::Tensor deepseek_v41_prefill_ragged_experts(
++    const torch::Tensor& input,
++    const torch::Tensor& ids,
++    const torch::Tensor& weights,
++    const torch::Tensor& gate_up,
++    const torch::Tensor& gate_scale,
++    const torch::Tensor& down,
++    const torch::Tensor& down_scale,
++    int64_t first,
++    double input_scale,
++    double activation_scale,
++    double limit,
++    const std::string& directory,
++    torch::Tensor output) {
++  const auto dev = input.device();
++  CHECK(dev.is_privateuseone());
++  CHECK(input.scalar_type() == torch::kBFloat16 ||
++        input.scalar_type() == torch::kUInt8);
++  check_gpu_contiguous(input, dev, input.scalar_type());
++  check_gpu_contiguous(ids, dev, torch::kInt64);
++  check_gpu_contiguous(weights, dev, torch::kFloat32);
++  CHECK_EQ(input.dim(), 2);
++  CHECK_EQ(ids.dim(), 2);
++  CHECK_EQ(weights.sizes(), ids.sizes());
++  CHECK_EQ(ids.size(0), input.size(0));
++  CHECK_GT(ids.size(1), 0);
++  CHECK_LE(ids.size(1), 32);
++  CHECK_GT(input.size(0), 0);
++  CHECK_LE(input.size(0), 8192);
++  CHECK(input_scale > 0 && std::isfinite(input_scale) && activation_scale > 0 &&
++        std::isfinite(activation_scale));
++  const int64_t e = gate_up.size(0), width = input.size(1),
++                inner = gate_up.size(1) / 2;
++  CHECK_GT(e, 0);
++  CHECK_LE(e, 1024);
++  CHECK_EQ(gate_up.size(1), 2 * inner);
++  CHECK_EQ(width, 2 * gate_up.size(2));
++  CHECK_EQ(down.size(0), e);
++  CHECK_EQ(down.size(1), width);
++  CHECK_EQ(2 * down.size(2), inner);
++  torch::DeviceGuard guard(dev);
++  const auto stream = current_musa_stream(dev);
++  const auto i32 = input.options().dtype(torch::kInt32);
++  const auto f32 = input.options().dtype(torch::kFloat32);
++  const auto fp8 = input.options().dtype(torch::kFloat8_e4m3fn);
++  torch::Tensor counts = torch::zeros({e}, i32),
++                offsets = torch::empty({e + 1}, i32);
++  torch::Tensor links = torch::empty(ids.sizes(), i32);
++  ragged_route_counts<<<(ids.numel() + 255) / 256, 256, 0, stream>>>(
++      ids.data_ptr<int64_t>(),
++      counts.data_ptr<int32_t>(),
++      links.data_ptr<int32_t>(),
++      ids.numel(),
++      first,
++      e);
++  check_musa_kernel_launch("V4.1 segmented expert route counts");
++  // Same input geometry and packed expert width as the guide's normal MoE.
++  static const bool use_m256 =
++      util::get_bool_env("XLLM_DSV41_PREFILL_RAGGED_M256", false);
++  const int alignment = use_m256 && input.size(0) >= 1024 && e == 48 &&
++                                inner == 2304 && width == 5120 &&
++                                ids.size(1) == 6
++                            ? 256
++                            : 128;
++  ragged_offsets<<<1, 1, 0, stream>>>(
++      counts.data_ptr<int32_t>(), offsets.data_ptr<int32_t>(), e, alignment);
++  check_musa_kernel_launch("V4.1 segmented expert offsets");
++  const int total = offsets.select(0, e).item<int32_t>();
++  CHECK_GE(total, 0);
++  CHECK_LE(total, ids.numel() + e * (alignment - 1));
++  if (output.defined()) {
++    check_gpu_contiguous(output, dev, torch::kFloat32);
++    CHECK_EQ(output.sizes(), input.sizes());
++    CHECK(!output.is_alias_of(input) && !output.is_alias_of(ids) &&
++          !output.is_alias_of(weights));
++  }
++  if (!total) {
++    return output.defined() ? output.zero_() : torch::zeros(input.sizes(), f32);
++  }
++  auto labels = torch::full({total}, -1, i32);
++  auto q = torch::zeros({total, width}, fp8);
++  auto copy_routes = [&](auto* values) {
++    ragged_pack_static<<<ids.numel(), 256, 0, stream>>>(
++        values,
++        ids.data_ptr<int64_t>(),
++        offsets.data_ptr<int32_t>(),
++        links.data_ptr<int32_t>(),
++        labels.data_ptr<int32_t>(),
++        q.data_ptr<c10::Float8_e4m3fn>(),
++        width,
++        ids.size(1),
++        first,
++        static_cast<float>(input_scale));
++  };
++  if (input.scalar_type() == torch::kUInt8) {
++    copy_routes(input.data_ptr<uint8_t>());
++  } else {
++    copy_routes(input.data_ptr<c10::BFloat16>());
++  }
++  check_musa_kernel_launch("V4.1 segmented expert pack with checkpoint scale");
++  auto up =
++      deepseek_v41_ragged_s4fp8_gemm(q,
++                                     torch::full({total, 1}, input_scale, f32),
++                                     gate_up,
++                                     gate_scale,
++                                     labels,
++                                     directory,
++                                     alignment);
++  q = torch::Tensor();
++  auto activated = torch::zeros({total, inner}, fp8);
++  ragged_swiglu_static<<<total, 256, 0, stream>>>(
++      up.data_ptr<c10::BFloat16>(),
++      labels.data_ptr<int32_t>(),
++      activated.data_ptr<c10::Float8_e4m3fn>(),
++      inner,
++      static_cast<float>(limit),
++      1.f / static_cast<float>(activation_scale));
++  check_musa_kernel_launch("V4.1 segmented expert static SwiGLU");
++  up = torch::Tensor();
++  auto projected = deepseek_v41_ragged_s4fp8_gemm(
++      activated,
++      torch::full({total, 1}, activation_scale, f32),
++      down,
++      down_scale,
++      labels,
++      directory,
++      alignment);
++  if (!output.defined()) {
++    output = torch::empty(input.sizes(), f32);
++  }
++  const dim3 grid((width + 255) / 256, input.size(0));
++  ragged_combine_fp32<<<grid, 256, 0, stream>>>(
++      projected.data_ptr<c10::BFloat16>(),
++      links.data_ptr<int32_t>(),
++      weights.data_ptr<float>(),
++      output.data_ptr<float>(),
++      width,
++      ids.size(1));
++  check_musa_kernel_launch("V4.1 segmented expert FP32 weighted output");
++  LOG_FIRST_N(INFO, 4) << "V41_PREFILL_RAGGED_S4FP8 input=" << input.size(0)
++                       << " local_experts=" << e << " padded_rows=" << total
++                       << " inner=" << inner << " alignment=" << alignment;
+   return output;
+ }
+ 
+diff --git a/xllm/core/kernels/musa/deepseek_v41_w4a8.h b/xllm/core/kernels/musa/deepseek_v41_w4a8.h
+--- a/xllm/core/kernels/musa/deepseek_v41_w4a8.h
++++ b/xllm/core/kernels/musa/deepseek_v41_w4a8.h
+@@ -62,6 +62,13 @@
+                                         const torch::Tensor& route_weights,
+                                         int64_t first_expert);
+ 
++void deepseek_v41_w4a8_combine_into(const torch::Tensor& expert_output,
++                                    const torch::Tensor& expert_ids,
++                                    const torch::Tensor& route_rows,
++                                    const torch::Tensor& route_weights,
++                                    int64_t first_expert,
++                                    const torch::Tensor& output);
++
+ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
+                                             const torch::Tensor& input_scale,
+                                             const torch::Tensor& weight,
+@@ -70,4 +77,39 @@
+                                             const std::string& library_path,
+                                             bool per_token_scale = false);
+ 
++torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
++                                             const torch::Tensor& input_scale,
++                                             const torch::Tensor& weight,
++                                             const torch::Tensor& weight_scale,
++                                             const torch::Tensor& labels,
++                                             const std::string& directory);
++
++torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
++                                             const torch::Tensor& input_scale,
++                                             const torch::Tensor& weight,
++                                             const torch::Tensor& weight_scale,
++                                             const torch::Tensor& labels,
++                                             const std::string& directory,
++                                             int64_t alignment);
++
++// The gathered byte tensor contains exactly the bytes consumed by the
++// ragged W4AFP8 up projection with this layer's calibrated scale.
++torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
++                                           double input_scale);
++
++torch::Tensor deepseek_v41_prefill_ragged_experts(
++    const torch::Tensor& input,
++    const torch::Tensor& ids,
++    const torch::Tensor& weights,
++    const torch::Tensor& gate_up,
++    const torch::Tensor& gate_scale,
++    const torch::Tensor& down,
++    const torch::Tensor& down_scale,
++    int64_t first,
++    double input_scale,
++    double activation_scale,
++    double limit,
++    const std::string& directory,
++    torch::Tensor output = {});
++
+ }  // namespace xllm::kernel::musa
+diff --git a/xllm/core/kernels/musa/deepseek_v41_w4a8_gemm.cpp b/xllm/core/kernels/musa/deepseek_v41_w4a8_gemm.cpp
+--- a/xllm/core/kernels/musa/deepseek_v41_w4a8_gemm.cpp
++++ b/xllm/core/kernels/musa/deepseek_v41_w4a8_gemm.cpp
+@@ -5,6 +5,10 @@
+ #include <glog/logging.h>
+ #include <musa_runtime_api.h>
+ #include <torch/utils.h>
++
++#include <array>
++#include <fstream>
++#include <nlohmann/json.hpp>
+ 
+ #include "core/kernels/musa/deepseek_v41_w4a8.h"
+ #include "core/kernels/musa/musa_tvmffi_stream.h"
+@@ -74,4 +78,92 @@
+   return output;
+ }
+ 
++torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
++                                             const torch::Tensor& input_scale,
++                                             const torch::Tensor& weight,
++                                             const torch::Tensor& weight_scale,
++                                             const torch::Tensor& labels,
++                                             const std::string& directory) {
++  return deepseek_v41_ragged_s4fp8_gemm(
++      input, input_scale, weight, weight_scale, labels, directory, 128);
++}
++torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
++                                             const torch::Tensor& input_scale,
++                                             const torch::Tensor& weight,
++                                             const torch::Tensor& weight_scale,
++                                             const torch::Tensor& labels,
++                                             const std::string& directory,
++                                             int64_t alignment) {
++  CHECK_EQ(input.dim(), 2);
++  CHECK_EQ(weight.dim(), 3);
++  CHECK_EQ(labels.dim(), 1);
++  CHECK_EQ(input.size(0), labels.numel());
++  CHECK(alignment == 128 || alignment == 256);
++  CHECK_EQ(input.size(0) % alignment, 0);
++  CHECK_EQ(input.size(1), weight.size(2) * 2);
++  CHECK_EQ(input_scale.size(0), input.size(0));
++  CHECK_EQ(input_scale.dim(), 2);
++  CHECK_EQ(input_scale.size(1), 1);
++  CHECK_EQ(weight_scale.dim(), 3);
++  CHECK_EQ(weight_scale.size(0), weight.size(0));
++  CHECK_EQ(weight_scale.size(1), weight.size(1));
++  CHECK_EQ(weight_scale.size(2) * 128, input.size(1));
++  CHECK_EQ(input.scalar_type(), torch::kFloat8_e4m3fn);
++  CHECK_EQ(weight.scalar_type(), torch::kInt8);
++  CHECK_EQ(input_scale.scalar_type(), torch::kFloat32);
++  CHECK_EQ(weight_scale.scalar_type(), torch::kBFloat16);
++  CHECK_EQ(labels.scalar_type(), torch::kInt32);
++  for (const auto& t : {input, input_scale, weight, weight_scale, labels}) {
++    CHECK_EQ(t.device(), input.device());
++    CHECK(t.is_contiguous());
++  }
++  struct Provider {
++    std::string root;
++    int64_t alignment;
++    std::array<std::string, 2> symbol;
++    explicit Provider(const std::string& path, int64_t m)
++        : root(path), alignment(m) {
++      std::ifstream stream(root + "/provider-progress.json");
++      CHECK(stream.good());
++      const auto record = nlohmann::json::parse(stream);
++      for (int i = 0; i < 2; ++i)
++        symbol[i] = record
++                        .at("m" + std::to_string(alignment) + "-hint" +
++                            std::to_string(i))
++                        .at("launch")
++                        .get<std::string>();
++    }
++  };
++  // Load a width only when its real row layout is selected.
++  const auto& provider = [&]() -> const Provider& {
++    if (alignment == 256) {
++      static const Provider wide(directory, 256);
++      return wide;
++    }
++    static const Provider ordinary(directory, 128);
++    return ordinary;
++  }();
++  CHECK_EQ(provider.root, directory);
++  const int hint = (input.size(0) <= 192 * weight.size(0)) ? 1 : 0;
++  const auto base = directory + "/provider/m" + std::to_string(alignment) +
++                    "-hint" + std::to_string(hint);
++  const auto run =
++      get_function_from_file(base + "/launcher.so", provider.symbol[hint]);
++  auto out = torch::empty({input.size(0), weight.size(1)},
++                          input.options().dtype(torch::kBFloat16));
++  TvmffiStreamGuard stream(input.device());
++  run(ffi::String(base + "/kernel.mubin"),
++      to_ffi_tensor(input),
++      to_ffi_tensor(weight),
++      to_ffi_tensor(out),
++      to_ffi_tensor(input_scale),
++      to_ffi_tensor(weight_scale),
++      nullptr,
++      to_ffi_tensor(labels),
++      nullptr,
++      nullptr,
++      nullptr);
++  return out;
++}
++
+ }  // namespace xllm::kernel::musa
+diff --git a/xllm/core/kernels/musa/deepseek_v4_dsa_cache_ops.cu b/xllm/core/kernels/musa/deepseek_v4_dsa_cache_ops.cu
+--- a/xllm/core/kernels/musa/deepseek_v4_dsa_cache_ops.cu
++++ b/xllm/core/kernels/musa/deepseek_v4_dsa_cache_ops.cu
+@@ -15,7 +15,6 @@
+ 
+ #include <c10/cuda/CUDAStream.h>
+ #include <c10/util/Float8_e4m3fn.h>
+-#include <cub/block/block_radix_sort.cuh>
+ #include <glog/logging.h>
+ #include <musa_runtime_api.h>
+ #include <torch_musa/csrc/core/MUSAStream.h>
+@@ -24,6 +23,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
++#include <cub/block/block_radix_sort.cuh>
+ #include <string>
+ #include <type_traits>
+ #include <unordered_map>
+@@ -3157,7 +3157,7 @@
+   CHECK_EQ(values.dim(), 2);
+   CHECK_EQ(values.size(1), cache.size(2));
+   CHECK_GT(values.size(0), 512);
+-  CHECK_LE(values.size(0), 8192);
++  CHECK_LE(values.size(0), 65536);
+   CHECK_GE(start_position, 0);
+   torch::DeviceGuard guard(cache.device());
+   if (table.scalar_type() == torch::kInt32) {
+diff --git a/xllm/core/kernels/musa/deepseek_v4_dsa_rope.cu b/xllm/core/kernels/musa/deepseek_v4_dsa_rope.cu
+--- a/xllm/core/kernels/musa/deepseek_v4_dsa_rope.cu
++++ b/xllm/core/kernels/musa/deepseek_v4_dsa_rope.cu
+@@ -15,6 +15,7 @@
+ #include <limits>
+ 
+ #include "core/kernels/musa/deepseek_v4_dsa_rope.h"
++#include "core/kernels/musa/musa_fp8_quant_utils.cuh"
+ #include "core/kernels/musa/musa_kernel_utils.h"
+ #include "core/kernels/musa/musa_ops_api.h"
+ 
+@@ -274,3 +275,130 @@
+ }
+ 
+ }  // namespace xllm::kernel::musa
++
++namespace xllm::kernel::musa {
++namespace {
++
++template <typename Position>
++__global__ void __launch_bounds__(256) deepseek_v41_rope_table_qdq_kernel(
++    const torch::BFloat16* __restrict__ input,
++    const Position* __restrict__ positions,
++    const float* __restrict__ table,
++    torch::BFloat16* __restrict__ output,
++    int64_t heads,
++    int64_t rotary,
++    int64_t table_rows,
++    bool inverse) {
++  constexpr int32_t kHidden = 512;
++  __shared__ torch::BFloat16 intermediate[kHidden];
++  const int64_t row = static_cast<int64_t>(blockIdx.x);
++  const int64_t position = static_cast<int64_t>(positions[row / heads]);
++  CUDA_KERNEL_ASSERT(position >= 0 && position < table_rows);
++  const int64_t start = kHidden - rotary;
++  const float* values = table + position * rotary;
++  const torch::BFloat16* input_row = input + row * kHidden;
++  for (int64_t column = threadIdx.x; column < kHidden; column += 256) {
++    if (column < start) {
++      intermediate[column] = input_row[column];
++      continue;
++    }
++    const int64_t local = column - start;
++    if ((local & 1) != 0) {
++      continue;
++    }
++    const int64_t pair = local / 2;
++    const float x = static_cast<float>(input_row[column]);
++    const float y = static_cast<float>(input_row[column + 1]);
++    const float c = values[pair];
++    const float s =
++        inverse ? -values[rotary / 2 + pair] : values[rotary / 2 + pair];
++    // The BF16 intermediate is required by the original quantization order.
++    intermediate[column] = static_cast<torch::BFloat16>(x * c - y * s);
++    intermediate[column + 1] = static_cast<torch::BFloat16>(y * c + x * s);
++  }
++  __syncthreads();
++  for (int32_t column = threadIdx.x; column < kHidden; column += 256) {
++    const float value = static_cast<float>(intermediate[column]);
++    float maximum = fabsf(value);
++#pragma unroll
++    for (int32_t delta = 16; delta > 0; delta /= 2) {
++      maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
++    }
++    const float raw_scale = fmaxf(maximum, 1.0e-4f) * (1.0f / 448.0f);
++    const uint32_t bits = __float_as_uint(raw_scale);
++    const int32_t exponent = static_cast<int32_t>((bits >> 23) & 255u) - 127 +
++                             ((bits & 0x7fffffu) != 0);
++    const float scale = ldexpf(1.0f, exponent);
++    const torch::Float8_e4m3fn quantized =
++        scaled_fp8_conversion<false, torch::Float8_e4m3fn>(value, scale);
++    output[row * kHidden + column] =
++        static_cast<torch::BFloat16>(static_cast<float>(quantized) * scale);
++  }
++}
++
++template <typename Position>
++void launch_deepseek_v41_rope_table_qdq(const torch::Tensor& input,
++                                        const torch::Tensor& positions,
++                                        const torch::Tensor& table,
++                                        bool inverse,
++                                        torch::Tensor& output) {
++  const int64_t heads = input.dim() == 3 ? input.size(1) : 1;
++  deepseek_v41_rope_table_qdq_kernel<Position>
++      <<<static_cast<uint32_t>(input.size(0) * heads),
++         256,
++         0,
++         current_musa_stream(input.device())>>>(
++          input.data_ptr<torch::BFloat16>(),
++          positions.data_ptr<Position>(),
++          table.data_ptr<float>(),
++          output.data_ptr<torch::BFloat16>(),
++          heads,
++          table.size(1),
++          table.size(0),
++          inverse);
++}
++
++}  // namespace
++
++torch::Tensor deepseek_v41_rope_table_qdq(const torch::Tensor& input,
++                                          const torch::Tensor& positions,
++                                          const torch::Tensor& table,
++                                          bool inverse) {
++  CHECK(input.defined() && positions.defined() && table.defined());
++  CHECK(input.device().type() == torch::kPrivateUse1);
++  CHECK_EQ(input.scalar_type(), torch::kBFloat16);
++  CHECK(input.dim() == 2 || input.dim() == 3);
++  CHECK_EQ(input.size(-1), 512);
++  CHECK(input.is_contiguous() && positions.is_contiguous() &&
++        table.is_contiguous());
++  CHECK_EQ(input.device(), positions.device());
++  CHECK_EQ(input.device(), table.device());
++  CHECK_EQ(positions.dim(), 1);
++  CHECK_EQ(positions.numel(), input.size(0));
++  CHECK(positions.scalar_type() == torch::kInt32 ||
++        positions.scalar_type() == torch::kInt64);
++  CHECK_EQ(table.scalar_type(), torch::kFloat32);
++  CHECK_EQ(table.dim(), 2);
++  CHECK_GT(table.size(0), 0);
++  CHECK_GT(table.size(1), 0);
++  CHECK_EQ(table.size(1) % 32, 0);
++  CHECK_LE(table.size(1), input.size(-1));
++  CHECK_LE(input.numel() / 512, std::numeric_limits<uint32_t>::max());
++  torch::DeviceGuard guard(input.device());
++  torch::Tensor output = torch::empty_like(input);
++  if (input.numel() == 0) {
++    return output;
++  }
++  if (positions.scalar_type() == torch::kInt32) {
++    launch_deepseek_v41_rope_table_qdq<int32_t>(
++        input, positions, table, inverse, output);
++  } else {
++    launch_deepseek_v41_rope_table_qdq<int64_t>(
++        input, positions, table, inverse, output);
++  }
++  check_musa_kernel_launch(
++      "V4.1 direct RoPE and original block32 QDQ candidate");
++  return output;
++}
++
++}  // namespace xllm::kernel::musa
+diff --git a/xllm/core/kernels/musa/deepseek_v4_dsa_rope.h b/xllm/core/kernels/musa/deepseek_v4_dsa_rope.h
+--- a/xllm/core/kernels/musa/deepseek_v4_dsa_rope.h
++++ b/xllm/core/kernels/musa/deepseek_v4_dsa_rope.h
+@@ -28,4 +28,11 @@
+                                       const torch::Tensor& table,
+                                       bool inverse);
+ 
++// Original RoPE -> BF16 rounding -> block32 E4M3 QDQ, fused for 512-dim
++// heads. The intermediate BF16 rounding and scale rule are not elided.
++torch::Tensor deepseek_v41_rope_table_qdq(const torch::Tensor& input,
++                                          const torch::Tensor& positions,
++                                          const torch::Tensor& table,
++                                          bool inverse);
++
+ }  // namespace xllm::kernel::musa
+diff --git a/xllm/core/layers/musa/deepseek_v41/attention.h b/xllm/core/layers/musa/deepseek_v41/attention.h
+--- a/xllm/core/layers/musa/deepseek_v41/attention.h
++++ b/xllm/core/layers/musa/deepseek_v41/attention.h
+@@ -55,6 +55,7 @@
+   bool original_fp8_activation = true;
+   bool decode_cache_read_reuse = false;
+   bool prefill_cache_read_reuse = false;
++  bool prefill_tiled_index_selection = false;
+   bool prefill_fused_swa_commit = false;
+   bool prefill_wide_swa_commit = false;
+   bool short_context_indexer = false;
+@@ -64,7 +65,10 @@
+   bool direct_rope_table = false;
+   bool prefill_direct_rope_table = false;
+   bool prefill_sliced_rope = false;
++  bool prefill_rope_qdq = false;
++  bool check_prefill_rope_qdq = false;
+   bool prefill_query_only = false;
++  bool prefill_striped_query = false;
+   bool prefill_context_kv_partition = false;
+   bool prefill_compressor_projection_partition = false;
+   bool verify_skinny_projection = false;
+@@ -100,6 +104,7 @@
+   // Nonzero only for fixed-capacity C1 decode. Real visibility is positions+1.
+   int64_t decode_capacity = 0;
+   int64_t swa_replay_start = 0;
++  bool prefill_query_is_striped = false;
+   int64_t source_layer = -1;
+   int64_t ratio = 0;
+   torch::Tensor key;
+@@ -137,7 +142,9 @@
+                     config_.dense_prequant_directory,
+                     config_.direct_rope_table,
+                     config_.prefill_direct_rope_table,
+-                    config_.prefill_sliced_rope) {
++                    config_.prefill_sliced_rope,
++                    config_.prefill_rope_qdq,
++                    config_.check_prefill_rope_qdq) {
+     CHECK_GE(config_.layer, 0);
+     CHECK_GT(config_.window, 0);
+     CHECK(weights_.sink.defined());
+@@ -234,8 +241,21 @@
+     CHECK_EQ(shared.decode_capacity, 0);
+     const int64_t count = hidden.size(0) / world;
+     const int64_t offset = rank * count;
+-    const torch::Tensor local_hidden = hidden.narrow(0, offset, count);
+-    const torch::Tensor local_positions = positions.narrow(0, offset, count);
++    const bool striped =
++        config_.prefill_striped_query && world == 8 && count % world == 0;
++    shared.prefill_query_is_striped = striped;
++    const auto select_queries = [&](const torch::Tensor& tensor) {
++      return striped ? tensor.slice(0, rank, hidden.size(0), world).contiguous()
++                     : tensor.narrow(0, offset, count);
++    };
++    const torch::Tensor local_hidden = select_queries(hidden);
++    const torch::Tensor local_positions = select_queries(positions);
++    if (striped) {
++      LOG_FIRST_N(INFO, 16)
++          << "V41_PREFILL_QUERY_STRIPE rank=" << rank
++          << " query_first=" << context_length - hidden.size(0) + rank
++          << " query_stride=" << world << " query_rows=" << count;
++    }
+     torch::Tensor query;
+     torch::Tensor qr;
+     torch::Tensor unused_kv;
+@@ -258,7 +278,11 @@
+         CHECK_EQ(context_group->rank(), rank);
+         CHECK_EQ(context_group->world_size(), world);
+         full_kv = prepare_partitioned_context_kv(
+-            hidden, positions, rope_table, unused_kv, *context_group);
++            hidden,
++            positions,
++            rope_table,
++            striped ? torch::Tensor{} : unused_kv,
++            *context_group);
+       } else if (hidden.size(0) <= kDeepseekV41PrefillTileRows) {
+         full_kv = projection_.prepare_context_kv(hidden, positions, rope_table);
+       } else {
+@@ -444,6 +468,78 @@
+   }
+ 
+  private:
++  void select_index_rows(const torch::Tensor& query,
++                         const torch::Tensor& keys,
++                         const torch::Tensor& weights,
++                         const torch::Tensor& positions,
++                         int64_t committed,
++                         DeepseekV41AttentionRuntime& shared) {
++    constexpr int64_t kScoreRows = 512;
++    const int64_t rows = query.size(0);
++    const bool tiled = config_.prefill_tiled_index_selection &&
++                       shared.decode_capacity == 0 && rows > kScoreRows;
++    const bool source_layer = config_.layer == config_.candidate_source;
++    const bool use_mask = config_.candidate_source >= 0 &&
++                          config_.layer > config_.candidate_source;
++    if (use_mask) {
++      CHECK_EQ(shared.candidates_layer, config_.candidate_source);
++      CHECK(shared.candidates.has_value());
++    }
++    if (tiled) {
++      LOG_FIRST_N(INFO, 2) << "V41_PREFILL_TILED_INDEX rows=" << rows
++                           << " tile_rows=" << kScoreRows
++                           << " keys=" << keys.size(0);
++      shared.topk =
++          torch::empty({rows, std::min(config_.index_topk, keys.size(0))},
++                       positions.options().dtype(torch::kInt32));
++      if (source_layer) {
++        shared.candidates = torch::empty(
++            {rows, keys.size(0)}, positions.options().dtype(torch::kBool));
++      }
++    }
++    const int64_t step = tiled ? kScoreRows : rows;
++    CHECK_GT(step, 0);
++    for (int64_t start = 0; start < rows; start += step) {
++      const int64_t count = std::min(step, rows - start);
++      const auto slice = [=](const torch::Tensor& tensor) {
++        return tiled ? tensor.narrow(0, start, count) : tensor;
++      };
++      const torch::Tensor row_positions = slice(positions);
++      const torch::Tensor scores = indexer_->score(slice(query),
++                                                   keys,
++                                                   slice(weights),
++                                                   row_positions,
++                                                   committed,
++                                                   config_.ratio);
++      const torch::Tensor visible =
++          torch::floor_divide(row_positions + 1, config_.ratio);
++      if (source_layer) {
++        torch::Tensor candidates =
++            indexer_->candidates(scores,
++                                 visible,
++                                 config_.candidate_blocks,
++                                 config_.candidate_block_size);
++        if (tiled) {
++          slice(*shared.candidates).copy_(candidates);
++        } else {
++          shared.candidates = std::move(candidates);
++        }
++        shared.candidates_layer = config_.layer;
++      }
++      std::optional<torch::Tensor> pool;
++      if (use_mask) {
++        pool = slice(*shared.candidates);
++      }
++      torch::Tensor selected =
++          indexer_->select(scores, visible, config_.index_topk, pool);
++      if (tiled) {
++        slice(shared.topk).copy_(selected);
++      } else {
++        shared.topk = std::move(selected);
++      }
++    }
++  }
++
+   torch::Tensor attend_prepared(const torch::Tensor& hidden,
+                                 const torch::Tensor& positions,
+                                 const torch::Tensor& rope_table,
+@@ -539,31 +635,8 @@
+                   ? shared.index_read->materialize()
+                   : DeepseekV41TokenCache(shared.index)
+                         .gather(shared.index_table, committed, committed);
+-          const torch::Tensor scores = indexer_->score(index_query,
+-                                                       keys,
+-                                                       head_weights,
+-                                                       positions,
+-                                                       committed,
+-                                                       config_.ratio);
+-          const torch::Tensor visible =
+-              torch::floor_divide(positions + 1, config_.ratio);
+-          if (config_.layer == config_.candidate_source) {
+-            shared.candidates =
+-                indexer_->candidates(scores,
+-                                     visible,
+-                                     config_.candidate_blocks,
+-                                     config_.candidate_block_size);
+-            shared.candidates_layer = config_.layer;
+-          }
+-          std::optional<torch::Tensor> pool;
+-          if (config_.layer > config_.candidate_source &&
+-              config_.candidate_source >= 0) {
+-            CHECK_EQ(shared.candidates_layer, config_.candidate_source);
+-            CHECK(shared.candidates.has_value());
+-            pool = shared.candidates;
+-          }
+-          shared.topk =
+-              indexer_->select(scores, visible, config_.index_topk, pool);
++          select_index_rows(
++              index_query, keys, head_weights, positions, committed, shared);
+         }
+         shared.topk_layer = config_.layer;
+       } else {
+diff --git a/xllm/core/layers/musa/deepseek_v41/attention_projection.h b/xllm/core/layers/musa/deepseek_v41/attention_projection.h
+--- a/xllm/core/layers/musa/deepseek_v41/attention_projection.h
++++ b/xllm/core/layers/musa/deepseek_v41/attention_projection.h
+@@ -47,7 +47,9 @@
+       const std::string& prequant_directory = {},
+       bool direct_rope_table = false,
+       bool prefill_direct_rope_table = false,
+-      bool prefill_sliced_rope = false)
++      bool prefill_sliced_rope = false,
++      bool prefill_rope_qdq = false,
++      bool check_prefill_rope_qdq = false)
+       : weights_(check_weights(std::move(weights), fp8_scales)),
+         q_a_(weights_[0],
+              original_fp8_activation,
+@@ -76,7 +78,9 @@
+         original_fp8_activation_(original_fp8_activation),
+         direct_rope_table_(direct_rope_table),
+         prefill_direct_rope_table_(prefill_direct_rope_table),
+-        prefill_sliced_rope_(prefill_sliced_rope) {
++        prefill_sliced_rope_(prefill_sliced_rope),
++        prefill_rope_qdq_(prefill_rope_qdq),
++        check_prefill_rope_qdq_(check_prefill_rope_qdq) {
+     CHECK_GT(heads_, 0);
+     CHECK_GT(groups_, 0);
+     CHECK_EQ(heads_ % groups_, 0);
+@@ -145,7 +149,7 @@
+       key = norm(kv_.forward(hidden), weights_[4]);
+     }
+     return {project_query(qr, positions, table),
+-            quantize(rope(key, positions, table, /*inverse=*/false)),
++            quantized_rope(key, positions, table, false),
+             qr};
+   }
+ 
+@@ -173,7 +177,26 @@
+     check_rotary(positions, table, hidden.size(0));
+     torch::DeviceGuard guard(hidden.device());
+     const torch::Tensor key = norm(kv_.forward(hidden), weights_[4]);
+-    return quantize(rope(key, positions, table, /*inverse=*/false));
++    return quantized_rope(key, positions, table, false);
++  }
++
++  // The PD Prefill draft needs the same KV path without proposal weights.
++  static torch::Tensor prepare_draft_context_kv(
++      const DeepseekV41Dense& projection,
++      const torch::Tensor& norm_weight,
++      const torch::Tensor& hidden,
++      const torch::Tensor& positions,
++      const torch::Tensor& table,
++      double epsilon,
++      bool direct_rope_table) {
++    const auto key =
++        deepseek_v41_rms_norm(projection.forward(hidden), norm_weight, epsilon);
++    return quantize_block32(apply_rope(key,
++                                       positions,
++                                       table,
++                                       /*inverse=*/false,
++                                       direct_rope_table && key.size(0) <= 6,
++                                       /*prefill_sliced_rope=*/false));
+   }
+ 
+   torch::Tensor project_output(const torch::Tensor& attention,
+@@ -191,7 +214,7 @@
+       return torch::empty({0, weights_[0].size(1)}, attention.options());
+     }
+     const torch::Tensor value =
+-        quantize(rope(attention, positions, table, /*inverse=*/true))
++        quantized_rope(attention, positions, table, true)
+             .view({attention.size(0), groups_, heads_ * head_dim_ / groups_});
+     const torch::Tensor grouped_weight =
+         weights_[5].view({groups_, output_rank_, heads_ * head_dim_ / groups_});
+@@ -281,23 +304,80 @@
+     if (!original_fp8_activation_) {
+       return input;
+     }
++    return quantize_block32(input);
++  }
++
++  static torch::Tensor quantize_block32(const torch::Tensor& input) {
+     return std::get<0>(kernel::musa::deepseek_v41_block32_qdq(
+                            input.reshape({-1, input.size(-1)}).contiguous()))
+         .reshape(input.sizes());
++  }
++
++  torch::Tensor quantized_rope(const torch::Tensor& input,
++                               const torch::Tensor& positions,
++                               const torch::Tensor& table,
++                               bool inverse) const {
++    if (!prefill_rope_qdq_ || !original_fp8_activation_ || input.size(0) <= 6 ||
++        input.size(0) > 8192 || input.scalar_type() != torch::kBFloat16 ||
++        input.size(-1) != 512 || table.size(1) != 64 ||
++        !input.is_contiguous() || !positions.is_contiguous() ||
++        !table.is_contiguous()) {
++      return quantize(rope(input, positions, table, inverse));
++    }
++    auto output = kernel::musa::deepseek_v41_rope_table_qdq(
++        input, positions, table, inverse);
++    LOG_FIRST_N(INFO, 8) << "V41_PREFILL_ROPE_QDQ rows=" << input.size(0)
++                         << " heads=" << input.numel() / (512 * input.size(0))
++                         << " inverse=" << inverse;
++    if (check_prefill_rope_qdq_) {
++      static thread_local std::array<int32_t, 2> seen = {0, 0};
++      if (seen[inverse ? 1 : 0]++ < 8) {
++        const int64_t take = std::min<int64_t>(47, input.size(0));
++        const int64_t start = input.size(0) - take;
++        auto ref = quantize(rope(input.narrow(0, start, take),
++                                 positions.narrow(0, start, take),
++                                 table,
++                                 inverse));
++        auto res = output.narrow(0, start, take);
++        const bool prefix_equal =
++            ref.narrow(-1, 0, 448).equal(res.narrow(-1, 0, 448));
++        auto expected = ref.to(torch::kFloat32),
++             delta = res.to(torch::kFloat32) - expected;
++        const double rms =
++            (delta.square().sum() / expected.square().sum().clamp_min(1e-20))
++                .sqrt()
++                .item<double>();
++        LOG(INFO) << "V41_PREFILL_ROPE_QDQ_PARITY rows=" << input.size(0)
++                  << " checked=" << take << " inverse=" << inverse
++                  << " prefix_equal=" << prefix_equal << " rms=" << rms;
++        CHECK(prefix_equal && rms < 0.003);
++      }
++    }
++    return output;
+   }
+ 
+   torch::Tensor rope(const torch::Tensor& input,
+                      const torch::Tensor& positions,
+                      const torch::Tensor& table,
+                      bool inverse) const {
+-    if (input.size(0) == 0) {
+-      return input.clone();
+-    }
+     // Experimental Prefill opt-in is bounded to 512 rows and remains OFF
+     // after its local numerical check failed. Larger/strided inputs use
+     // the defined reference path; decode policy is independent.
+     const bool direct = (direct_rope_table_ && input.size(0) <= 6) ||
+                         (prefill_direct_rope_table_ && input.size(0) <= 512);
++    return apply_rope(
++        input, positions, table, inverse, direct, prefill_sliced_rope_);
++  }
++
++  static torch::Tensor apply_rope(const torch::Tensor& input,
++                                  const torch::Tensor& positions,
++                                  const torch::Tensor& table,
++                                  bool inverse,
++                                  bool direct,
++                                  bool prefill_sliced_rope) {
++    if (input.size(0) == 0) {
++      return input.clone();
++    }
+     if (direct && input.is_contiguous() && positions.is_contiguous() &&
+         table.is_contiguous()) {
+       return kernel::musa::deepseek_v41_rope_table(
+@@ -311,8 +391,8 @@
+     const torch::Tensor sine = rows.narrow(1, width / 2, width / 2)
+                                    .repeat_interleave(2, -1)
+                                    .contiguous();
+-    const int64_t start = head_dim_ - width;
+-    const bool sliced = prefill_sliced_rope_ && input.size(0) > 6 && start > 0;
++    const int64_t start = input.size(-1) - width;
++    const bool sliced = prefill_sliced_rope && input.size(0) > 6 && start > 0;
+     // The reference kernel takes FP32 input. Convert only the rotated tail
+     // so the unmodified prefix stays in its original BF16 carrier.
+     const torch::Tensor rotary_input =
+@@ -347,6 +427,8 @@
+   bool direct_rope_table_ = false;
+   bool prefill_direct_rope_table_ = false;
+   bool prefill_sliced_rope_ = false;
++  bool prefill_rope_qdq_ = false;
++  bool check_prefill_rope_qdq_ = false;
+ };
+ 
+ }  // namespace xllm::layer
+diff --git a/xllm/core/layers/musa/deepseek_v41/decoder.h b/xllm/core/layers/musa/deepseek_v41/decoder.h
+--- a/xllm/core/layers/musa/deepseek_v41/decoder.h
++++ b/xllm/core/layers/musa/deepseek_v41/decoder.h
+@@ -141,8 +141,8 @@
+     const torch::Tensor normalized = norm(attn_input, weights_.input_norm);
+     torch::Tensor attn_output;
+     if (config_.prefill_query_partition && normalized.size(0) > 6 &&
+-        shared.decode_capacity == 0) {
+-      CHECK_EQ(normalized.size(0) % prefill_query_group_->world_size(), 0);
++        shared.decode_capacity == 0 &&
++        normalized.size(0) % prefill_query_group_->world_size() == 0) {
+       torch::Tensor local = attention_.forward_query_partition(
+           normalized,
+           positions,
+@@ -157,10 +157,24 @@
+           prefill_query_group_->world_size());
+       const DeepseekV41ProfileRange gather_range(
+           "V41/Attention/query_allgather");
+-      attn_output =
+-          prefill_query_group_->allgather_base_sync(local.contiguous())
+-              .reshape({normalized.size(0), normalized.size(1)});
++      const torch::Tensor gathered =
++          prefill_query_group_->allgather_base_sync(local.contiguous());
++      const torch::Tensor ordered =
++          shared.prefill_query_is_striped
++              ? gathered
++                    .reshape({prefill_query_group_->world_size(),
++                              local.size(0),
++                              local.size(1)})
++                    .transpose(0, 1)
++                    .contiguous()
++              : gathered;
++      attn_output = ordered.reshape({normalized.size(0), normalized.size(1)});
+     } else {
++      // The real short tail can end between rank boundaries. Every rank
++      // already holds its residual rows and replicated H64 attention weights.
++      CHECK(!config_.prefill_query_partition ||
++            normalized.size(0) <= kDeepseekV41PrefillTileRows);
++      shared.prefill_query_is_striped = false;
+       attn_output = attention_.forward(normalized,
+                                        positions,
+                                        rope_table,
+@@ -206,30 +220,51 @@
+           hidden, engram_embedding->narrow(0, start, rows), mask, true);
+     }
+     CHECK_EQ(engram_embedding.has_value(), engram_ != nullptr);
+-    auto [attn_input, attn_pre, attn_post, attn_comb] =
+-        attention_hc_.prepare(residual, carried_pre);
+-    const torch::Tensor local = norm(attn_input, weights_.input_norm);
+-    torch::Tensor normalized;
++    torch::Tensor attn_pre;
+     {
+-      const DeepseekV41ProfileRange range("V41/Attention/normalized_allgather");
+-      normalized =
+-          group.allgather_base_sync(local).reshape({-1, local.size(1)});
+-    }
+-    const torch::Tensor attn_output =
+-        attention_.forward_query_partition(normalized,
+-                                           positions,
+-                                           rope_table,
+-                                           cache,
+-                                           swa_table,
+-                                           key_table,
+-                                           index_table,
+-                                           context_length,
+-                                           shared,
+-                                           group.rank(),
+-                                           group.world_size(),
+-                                           &group);
+-    residual =
+-        attention_hc_.combine(attn_output, residual, attn_post, attn_comb);
++      // The full normalized input is needed by attention only. Release that
++      // allocation before preparing the independent routed MoE workspace.
++      auto [attn_input, next_pre, attn_post, attn_comb] =
++          attention_hc_.prepare(residual, carried_pre);
++      const torch::Tensor local = norm(attn_input, weights_.input_norm);
++      torch::Tensor normalized;
++      {
++        const DeepseekV41ProfileRange range(
++            "V41/Attention/normalized_allgather");
++        normalized =
++            group.allgather_base_sync(local).reshape({-1, local.size(1)});
++      }
++      torch::Tensor attn_output =
++          attention_.forward_query_partition(normalized,
++                                             positions,
++                                             rope_table,
++                                             cache,
++                                             swa_table,
++                                             key_table,
++                                             index_table,
++                                             context_length,
++                                             shared,
++                                             group.rank(),
++                                             group.world_size(),
++                                             &group);
++      if (shared.prefill_query_is_striped) {
++        const int64_t world = group.world_size();
++        CHECK_EQ(rows % world, 0);
++        // Each peer receives the stripe segment belonging to its contiguous
++        // residual.
++        const DeepseekV41ProfileRange reorder(
++            "V41/Attention/query_to_residual");
++        torch::Tensor received = torch::empty_like(attn_output);
++        group.all_to_all_single(received, attn_output.contiguous());
++        attn_output = received.reshape({world, rows / world, received.size(1)})
++                          .transpose(0, 1)
++                          .contiguous()
++                          .reshape({rows, received.size(1)});
++      }
++      residual =
++          attention_hc_.combine(attn_output, residual, attn_post, attn_comb);
++      attn_pre = std::move(next_pre);
++    }
+     auto [ffn_input, ffn_pre, ffn_post, ffn_comb] =
+         ffn_hc_.prepare(residual, attn_pre);
+     const auto ffn_output = moe_.forward_partitioned_prefill(
+diff --git a/xllm/core/layers/musa/deepseek_v41/deep_ep_ll_runtime.h b/xllm/core/layers/musa/deepseek_v41/deep_ep_ll_runtime.h
+--- a/xllm/core/layers/musa/deepseek_v41/deep_ep_ll_runtime.h
++++ b/xllm/core/layers/musa/deepseek_v41/deep_ep_ll_runtime.h
+@@ -11,6 +11,7 @@
+ #include <string>
+ 
+ #include "core/layers/musa/deepseek_v41/deep_ep_ll_bridge.h"
++#include "core/layers/musa/deepseek_v41/normal_transport.h"
+ 
+ namespace xllm::layer {
+ 
+@@ -26,7 +27,8 @@
+                              int64_t capacity,
+                              int64_t hidden,
+                              int64_t experts,
+-                             const std::string& init_method)
++                             const std::string& init_method,
++                             bool normal_mode = false)
+       : capacity_(capacity), hidden_(hidden), experts_(experts) {
+     CHECK_GT(world_size, 0);
+     CHECK_GE(rank, 0);
+@@ -59,6 +61,12 @@
+             pybind11::module_::import("datetime")
+                 .attr("timedelta")(pybind11::arg("seconds") = 180));
+     group_ = distributed_.attr("group").attr("WORLD");
++    if (normal_mode) {
++      normal_ = std::make_unique<DeepseekV41NormalTransport>(
++          group_, world_size, hidden_, experts_);
++      barrier();
++      return;
++    }
+     pybind11::object buffer_type =
+         pybind11::module_::import("deep_ep").attr("Buffer");
+     const int64_t rdma_bytes = buffer_type
+@@ -81,6 +89,7 @@
+ 
+   ~DeepseekV41DeepEpLlRuntime() {
+     pybind11::gil_scoped_acquire gil;
++    normal_.reset();
+     bridge_.reset();
+     buffer_ = pybind11::object();
+     group_ = pybind11::object();
+@@ -94,6 +103,10 @@
+       delete;
+ 
+   DeepseekV41DeepEpLlBridge& bridge() { return *bridge_; }
++  DeepseekV41NormalTransport& normal() {
++    CHECK(normal_ != nullptr);
++    return *normal_;
++  }
+   int64_t capacity() const { return capacity_; }
+ 
+   // Only outside capture, with every EP rank participating. The local vendor
+@@ -130,6 +143,7 @@
+   pybind11::object group_;
+   pybind11::object buffer_;
+   std::unique_ptr<DeepseekV41DeepEpLlBridge> bridge_;
++  std::unique_ptr<DeepseekV41NormalTransport> normal_;
+ };
+ 
+ }  // namespace xllm::layer
+diff --git a/xllm/core/layers/musa/deepseek_v41/draft_model.h b/xllm/core/layers/musa/deepseek_v41/draft_model.h
+--- a/xllm/core/layers/musa/deepseek_v41/draft_model.h
++++ b/xllm/core/layers/musa/deepseek_v41/draft_model.h
+@@ -7,18 +7,93 @@
+ #include <glog/logging.h>
+ #include <torch/torch.h>
+ 
++#include <array>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+ #include "core/framework/parallel_state/parallel_state.h"
++#include "core/layers/musa/deepseek_v41/attention_projection.h"
+ #include "core/layers/musa/deepseek_v41/decoder.h"
+ #include "core/layers/musa/deepseek_v41/feed_forward.h"
+ #include "core/layers/musa/deepseek_v41/gather_bits.h"
++#include "core/layers/musa/deepseek_v41/paged_attention.h"
+ #include "core/layers/musa/deepseek_v41/rms_norm.h"
+ namespace xllm::layer {
++
++// The PD P endpoint writes the draft's SWA context. Proposal-only weights
++// are needed by D, where the full draft model remains responsible.
++class DeepseekV41DraftContextWriter final {
++ public:
++  DeepseekV41DraftContextWriter(torch::Tensor main_projection,
++                                torch::Tensor main_norm,
++                                torch::Tensor rope,
++                                std::vector<DeepseekV41Dense> projections,
++                                std::array<torch::Tensor, 3> norms,
++                                double epsilon,
++                                int64_t window,
++                                double scale,
++                                bool direct_rope_table,
++                                bool small_commit,
++                                std::string sparse_library_path)
++      : main_(std::move(main_projection), /*original_fp8_activation=*/true),
++        main_norm_(std::move(main_norm)),
++        rope_(std::move(rope)),
++        projections_(std::move(projections)),
++        norms_(std::move(norms)),
++        epsilon_(epsilon),
++        window_(window),
++        scale_(scale),
++        direct_rope_table_(direct_rope_table),
++        small_commit_(small_commit),
++        sparse_library_path_(std::move(sparse_library_path)) {
++    CHECK_EQ(projections_.size(), norms_.size());
++  }
++
++  torch::Tensor write_context_kv(const torch::Tensor& captured,
++                                 const torch::Tensor& positions,
++                                 const torch::Tensor& slots,
++                                 const std::vector<torch::Tensor>& caches) {
++    CHECK_EQ(captured.dim(), 2);
++    CHECK_EQ(captured.size(1), 3 * main_norm_.numel());
++    CHECK_EQ(captured.size(0), positions.numel());
++    CHECK_EQ(captured.size(0), slots.numel());
++    CHECK_EQ(caches.size(), norms_.size());
++    const auto projected =
++        deepseek_v41_rms_norm(main_.forward(captured), main_norm_, epsilon_);
++    for (size_t layer = 0; layer < caches.size(); ++layer) {
++      const auto keys =
++          DeepseekV41AttentionProjection::prepare_draft_context_kv(
++              projections_[layer],
++              norms_[layer],
++              projected,
++              positions,
++              rope_,
++              epsilon_,
++              direct_rope_table_);
++      DeepseekV41PagedAttention(
++          caches[layer], window_, scale_, sparse_library_path_)
++          .commit_draft_context(slots, keys, small_commit_);
++    }
++    return projected;
++  }
++
++ private:
++  DeepseekV41Dense main_;
++  torch::Tensor main_norm_;
++  torch::Tensor rope_;
++  std::vector<DeepseekV41Dense> projections_;
++  std::array<torch::Tensor, 3> norms_;
++  double epsilon_;
++  int64_t window_;
++  double scale_;
++  bool direct_rope_table_;
++  bool small_commit_;
++  std::string sparse_library_path_;
++};
+ 
+ // Native DSpark domain object. The CausalLM adapter owns checkpoint loading,
+ // proposal selection, target verification and accepted-length/cache rollback.
+diff --git a/xllm/core/layers/musa/deepseek_v41/indexer.h b/xllm/core/layers/musa/deepseek_v41/indexer.h
+--- a/xllm/core/layers/musa/deepseek_v41/indexer.h
++++ b/xllm/core/layers/musa/deepseek_v41/indexer.h
+@@ -26,6 +26,7 @@
+ #include "core/kernels/musa/deepseek_v41_indexer_score.h"
+ #include "core/kernels/musa/musa_dsv4_ops_api.h"
+ #include "core/layers/musa/deepseek_v41/feed_forward.h"
++#include "core/layers/musa/deepseek_v41/profile_range.h"
+ #include "core/layers/musa/deepseek_v41/rms_norm.h"
+ #include "core/util/env_var.h"
+ 
+@@ -196,8 +197,21 @@
+     check_scores(scores, visible);
+     CHECK_GT(topk, 0);
+     torch::DeviceGuard guard(scores.device());
+-    if (!score_aot_directory_.empty() && scores.size(1) > 0 &&
+-        scores.size(1) <= max_select_width_) {
++    const bool use_aot = !score_aot_directory_.empty() && scores.size(1) > 0 &&
++                         scores.size(1) <= max_select_width_;
++    if (scores.size(0) > 6 && scores.size(1) > 16384) {
++      LOG_FIRST_N(INFO, 4) << "V4.1 prefill index selection rows="
++                           << scores.size(0) << " columns=" << scores.size(1)
++                           << " limit=" << max_select_width_
++                           << " provider=" << (use_aot ? "aot" : "stable_sort");
++    }
++    if (use_aot) {
++      const DeepseekV41ProfileRange range("V41/Attention/indexer_radix_select");
++      if (max_select_width_ == 32768 && scores.size(1) > 16384) {
++        LOG_FIRST_N(INFO, 1)
++            << "V41_PREFILL_LONG_INDEX_SELECT rows=" << scores.size(0)
++            << " width=" << scores.size(1) << " topk=" << topk;
++      }
+       return kernel::musa::deepseek_v41_indexer_select(
+           scores, visible, topk, candidates, score_aot_directory_);
+     }
+diff --git a/xllm/core/layers/musa/deepseek_v41/moe.h b/xllm/core/layers/musa/deepseek_v41/moe.h
+--- a/xllm/core/layers/musa/deepseek_v41/moe.h
++++ b/xllm/core/layers/musa/deepseek_v41/moe.h
+@@ -36,11 +36,17 @@
+ 
+ struct DeepseekV41MoeConfig {
+   std::shared_ptr<DeepseekV41DeepEpLlRuntime> deep_ep_ll;
++  std::shared_ptr<DeepseekV41DeepEpLlRuntime> normal_ep;
+   DeepseekV41ExpertFormat expert_format = DeepseekV41ExpertFormat::ORIGINAL_FP4;
+   bool dense = false;
+   bool gate_cache_fp32_weight = false;
+   bool prefill_gate_row_partition = false;
++  bool prefill_bf16_ep_reduce = false;
++  bool check_bf16_ep_reduce = false;
++  bool prefill_fp8_gather = false;
+   bool prefill_compact_experts = false;
++  std::string prefill_ragged_provider;
++  bool prefill_direct_combine = false;
+   bool gate_bf16_fp32_projection = false;
+   bool gate_simt_projection = false;
+   bool prefill_gate_bf16_fp32_projection = false;
+@@ -66,6 +72,7 @@
+   std::string w4a8_so_path;
+   std::string dense_prequant_directory;
+   int64_t max_partial_bytes = 512 * 1024 * 1024;
++  int64_t routed_expert_tp = 1;
+ };
+ 
+ struct DeepseekV41MoeWeights {
+@@ -112,6 +119,11 @@
+           (ep_group_ != nullptr && ep_group_->world_size() == 8 &&
+            !config_.deep_ep_ll && !config_.prefill_gate_bf16_fp32_projection));
+     CHECK_GE(config_.first_expert, 0);
++    CHECK(!config_.normal_ep ||
++          (config_.routed_expert_tp == 1 && !config_.deep_ep_ll &&
++           !config_.shared_expert_tp_reduce &&
++           config_.prefill_gate_row_partition));
++
+     CHECK(weights_.gate.defined());
+     CHECK_EQ(weights_.gate.dim(), 2);
+     if (config_.shared_expert_tp_reduce && config_.verify_custom_allreduce &&
+@@ -125,12 +137,19 @@
+     CHECK_GT(count, 0);
+     CHECK_LE(config_.first_expert + count, weights_.gate.size(0));
+     if (ep_group_ == nullptr) {
++      CHECK_EQ(config_.routed_expert_tp, 1);
+       CHECK_EQ(config_.first_expert, 0);
+       CHECK_EQ(count, weights_.gate.size(0))
+           << "A partial expert slice requires its native EP process group";
+     } else {
+-      CHECK_EQ(count * ep_group_->world_size(), weights_.gate.size(0));
+-      CHECK_EQ(config_.first_expert, count * ep_group_->rank());
++      const int64_t parts = config_.routed_expert_tp;
++      CHECK_GT(parts, 0);
++      CHECK_EQ(ep_group_->world_size() % parts, 0);
++      CHECK_EQ(count * (ep_group_->world_size() / parts),
++               weights_.gate.size(0));
++      CHECK_EQ(config_.first_expert, count * (ep_group_->rank() / parts));
++      CHECK(parts == 1 ||
++            (!config_.deep_ep_ll && !config_.verify_custom_allreduce));
+     }
+     for (int32_t index = 0; index < 3; ++index) {
+       if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
+@@ -302,8 +321,43 @@
+     CHECK(w4a8_ != nullptr && ep_group_ != nullptr);
+     CHECK(!config_.deep_ep_ll && !config_.shared_expert_tp_reduce &&
+           !config_.prefill_custom_allreduce);
++    torch::Tensor normal;
++    if (config_.normal_ep && local.size(0) > 0 && local.size(0) <= 1024) {
++      normal = forward_normal_transport(local, input_ids);
++      if (!util::get_bool_env("XLLM_DSV41_CHECK_NORMAL_EP", false) ||
++          normal_checks_ >= 3)
++        return normal;
++    }
++    const int64_t rows = local.size(0) * ep_group_->world_size();
++    const bool eligible =
++        config_.prefill_fp8_gather && config_.prefill_gate_row_partition &&
++        config_.routed_expert_tp == 1 && ep_group_->world_size() == 8 &&
++        config_.w4a8_static_activation &&
++        !config_.prefill_ragged_provider.empty() && !config_.normal_ep &&
++        rows > 127 && rows <= 8192;
++    if (eligible && !common_gather_scale_.has_value()) {
++      // Agree once per layer on all eight checkpoint-derived scales. A
++      // different checkpoint can select the original BF16 transport safely.
++      const auto scale = torch::full({1},
++                                     weights_.expert_input_scale[0],
++                                     local.options().dtype(torch::kFloat32));
++      const auto scales = ep_group_->allgather_base_sync(scale).reshape({-1});
++      common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
++    }
++    const bool packed = eligible && common_gather_scale_.value_or(false);
++    const auto to_send =
++        packed ? kernel::musa::deepseek_v41_pack_gather_fp8(
++                     local.contiguous(), weights_.expert_input_scale[0])
++               : local;
+     torch::Tensor input =
+-        ep_group_->allgather_base_sync(local).reshape({-1, local.size(1)});
++        ep_group_->allgather_base_sync(to_send).reshape({-1, local.size(1)});
++    if (packed) {
++      LOG_FIRST_N(INFO, 8) << "V41_FP8_EP_GATHER rank=" << ep_group_->rank()
++                           << " rows=" << rows
++                           << " sent_bytes=" << to_send.nbytes()
++                           << " bf16_bytes=" << local.nbytes()
++                           << " scale=" << weights_.expert_input_scale[0];
++    }
+     torch::Tensor weights;
+     torch::Tensor indices;
+     {
+@@ -314,25 +368,86 @@
+               : gate_->forward(input, input_ids);
+     }
+     torch::Tensor routed;
+-    if (config_.prefill_compact_experts &&
+-        input.size(0) > kDeepseekV41PrefillTileRows) {
++    if (!config_.prefill_ragged_provider.empty() && input.size(0) > 127) {
++      const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
++      routed = w4a8_->forward_ragged(
++          input, indices, weights, config_.prefill_ragged_provider);
++      if (packed && !checked_fp8_gather_ &&
++          util::get_bool_env("XLLM_DSV41_CHECK_FP8_EP_GATHER", false)) {
++        const auto full =
++            ep_group_->allgather_base_sync(local).reshape_as(input);
++        const auto reference = w4a8_->forward_ragged(
++            full, indices, weights, config_.prefill_ragged_provider);
++        const auto delta = reference - routed;
++        const double rms =
++            (delta.square().sum() / reference.square().sum().clamp_min(1e-20))
++                .sqrt()
++                .item<double>();
++        LOG(INFO) << "V41_FP8_EP_OUTPUT rank=" << ep_group_->rank()
++                  << " rows=" << rows << " rms=" << rms;
++        CHECK_LT(rms, 0.001);
++        checked_fp8_gather_ = true;
++      }
++    } else if (config_.prefill_compact_experts &&
++               input.size(0) > kDeepseekV41PrefillTileRows) {
+       routed = w4a8_->forward_compact(input, indices, weights);
+     }
+     if (!routed.defined()) {
+-      routed = forward_w4a8(input, indices, weights);
++      routed =
++          forward_w4a8(input, indices, weights, config_.prefill_direct_combine);
+     }
+     CHECK_EQ(routed.scalar_type(), torch::kFloat32);
+     torch::Tensor output = torch::empty(local.sizes(), routed.options());
+     {
+       const DeepseekV41ProfileRange reduction_range(
+           "V41/MoE/EP_reduce_scatter");
+-      ep_group_->reduce_scatter(routed, output);
++      if (config_.prefill_bf16_ep_reduce) {
++        CHECK_EQ(local.scalar_type(), torch::kBFloat16);
++        torch::Tensor packed = routed.to(torch::kBFloat16);
++        torch::Tensor reduced = torch::empty_like(local);
++        ep_group_->reduce_scatter(packed, reduced);
++        output.copy_(reduced);
++        if (config_.check_bf16_ep_reduce && !checked_ep_reduce_) {
++          torch::Tensor reference = torch::empty_like(output);
++          ep_group_->reduce_scatter(routed, reference);
++          const torch::Tensor delta = output - reference;
++          const double relative_rms =
++              (delta.square().sum() / reference.square().sum().clamp_min(1e-20))
++                  .sqrt()
++                  .item<double>();
++          const double max_abs = delta.abs().max().item<double>();
++          LOG(INFO) << "V41_BF16_EP_REDUCE rank=" << ep_group_->rank()
++                    << " rows=" << routed.size(0) << " rms=" << relative_rms
++                    << " max_abs=" << max_abs << " bytes=" << packed.nbytes();
++          CHECK_LT(relative_rms, 0.012);
++          checked_ep_reduce_ = true;
++        }
++        LOG_FIRST_N(INFO, 2)
++            << "Native V4.1 P BF16 EP reduce-scatter rows=" << routed.size(0)
++            << " elements=" << packed.numel();
++      } else {
++        ep_group_->reduce_scatter(routed, output);
++      }
+     }
+     {
+       const DeepseekV41ProfileRange shared_range("V41/MoE/shared");
+       output.add_(shared_.forward(local).to(torch::kFloat32));
+     }
+-    return output.to(local.scalar_type());
++    auto reference = output.to(local.scalar_type());
++    if (normal.defined()) {
++      ++normal_checks_;
++      const auto baseline = reference.to(torch::kFloat32);
++      const auto delta = normal.to(torch::kFloat32) - baseline;
++      const double rms =
++          (delta.square().sum() / baseline.square().sum().clamp_min(1e-20))
++              .sqrt()
++              .item<double>();
++      LOG(INFO) << "V41_NORMAL_EP_PARITY rank=" << ep_group_->rank()
++                << " rows=" << local.size(0) << " rms=" << rms;
++      CHECK_LT(rms, 0.008);
++      return normal;
++    }
++    return reference;
+   }
+ 
+   void forward_empty(int64_t owner_rows, const torch::TensorOptions& options) {
+@@ -351,6 +466,53 @@
+   }
+ 
+  private:
++  torch::Tensor forward_normal_transport(
++      const torch::Tensor& local,
++      const std::optional<torch::Tensor>& input_ids) {
++    const DeepseekV41ProfileRange range("V41/MoE/DeepEP_normal");
++    const int64_t rows = local.size(0);
++    std::optional<torch::Tensor> local_ids;
++    if (input_ids.has_value() && input_ids->defined()) {
++      CHECK_EQ(input_ids->numel(), rows * ep_group_->world_size());
++      local_ids =
++          input_ids->reshape({-1}).narrow(0, ep_group_->rank() * rows, rows);
++    }
++    auto [weights, ids] = gate_->forward(local, local_ids);
++    auto& bridge = config_.normal_ep->normal();
++    auto [received, local_experts, received_weights] = bridge.dispatch(
++        local.contiguous(), ids.contiguous(), weights.contiguous());
++    CHECK_LE(received.size(0), rows * ep_group_->world_size());
++    // The vendor maps nonlocal routes to -1, valid routes to local expert
++    // index. Both expert providers filter by this rank's global first_expert.
++    auto global = torch::where(local_experts.ge(0),
++                               local_experts + config_.first_expert,
++                               local_experts)
++                      .contiguous();
++    torch::Tensor contribution;
++    if (received.size(0) == 0)
++      contribution = torch::empty_like(received);
++    else if (!config_.prefill_ragged_provider.empty() &&
++             received.size(0) > 127) {
++      contribution = w4a8_
++                         ->forward_ragged(received,
++                                          global,
++                                          received_weights,
++                                          config_.prefill_ragged_provider)
++                         .to(torch::kBFloat16);
++    } else {
++      contribution =
++          forward_w4a8(received, global, received_weights).to(torch::kBFloat16);
++    }
++    auto reduced = bridge.combine(contribution);
++    CHECK_EQ(reduced.sizes(), local.sizes());
++    LOG_FIRST_N(INFO, 8) << "V41_NORMAL_EP_ROUTE rank=" << ep_group_->rank()
++                         << " rows=" << rows << " received=" << received.size(0)
++                         << " topk=" << ids.size(1);
++    return (reduced.to(torch::kFloat32) +
++            shared_.forward(local).to(torch::kFloat32))
++        .to(local.scalar_type());
++  }
++
+   std::tuple<torch::Tensor, torch::Tensor> forward_gate_partition(
+       const torch::Tensor& local,
+       const std::optional<torch::Tensor>& input_ids) const {
+@@ -378,11 +540,26 @@
+ 
+   torch::Tensor forward_w4a8(const torch::Tensor& input,
+                              const torch::Tensor& indices,
+-                             const torch::Tensor& weights) const {
++                             const torch::Tensor& weights,
++                             bool direct_combine = false) const {
+     if (input.size(0) <= kDeepseekV41PrefillTileRows) {
+       return w4a8_->forward(input, indices, weights);
+     }
+     CHECK_LE(input.size(0), kDeepseekV41PrefillMaxRows);
++    if (direct_combine) {
++      LOG_FIRST_N(INFO, 1) << "V41_PREFILL_W4A8_DIRECT_COMBINE rows="
++                           << input.size(0) << " hidden=" << input.size(1);
++      auto output =
++          torch::empty(input.sizes(), input.options().dtype(torch::kFloat32));
++      deepseek_v41_for_each_prefill_tile(
++          input.size(0), [&](int64_t start, int64_t count) {
++            w4a8_->forward(input.narrow(0, start, count),
++                           indices.narrow(0, start, count),
++                           weights.narrow(0, start, count),
++                           output.narrow(0, start, count));
++          });
++      return output;
++    }
+     std::vector<torch::Tensor> expert_tiles;
+     deepseek_v41_for_each_prefill_tile(
+         input.size(0), [&](int64_t start, int64_t count) {
+@@ -477,6 +654,10 @@
+     return output;
+   }
+ 
++  int32_t normal_checks_ = 0;
++  bool checked_ep_reduce_ = false;
++  std::optional<bool> common_gather_scale_;
++  bool checked_fp8_gather_ = false;
+   DeepseekV41MoeConfig config_;
+   DeepseekV41MoeWeights weights_;
+   DeepseekV41SharedMlp shared_;
+diff --git a/xllm/core/layers/musa/deepseek_v41/normal_transport.h b/xllm/core/layers/musa/deepseek_v41/normal_transport.h
+new file mode 100644
+--- /dev/null
++++ b/xllm/core/layers/musa/deepseek_v41/normal_transport.h
+@@ -0,0 +1,104 @@
++/* Copyright 2026 The xLLM Authors. All Rights Reserved.
++SPDX-License-Identifier: Apache-2.0
++==============================================================================*/
++#pragma once
++
++#include <pybind11/embed.h>
++#include <torch/torch.h>
++#include <torch/utils.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <tuple>
++
++namespace xllm::layer {
++
++// The vendor normal-mode transport returns one received row per destination
++// rank, with local expert IDs and -1 for routes processed by other ranks.
++// The rank's FP32 local contributions are packed to BF16 for normal combine.
++class DeepseekV41NormalTransport final {
++ public:
++  DeepseekV41NormalTransport(const pybind11::object& group,
++                             int64_t world,
++                             int64_t hidden,
++                             int64_t experts)
++      : experts_(experts) {
++    CHECK_EQ(world, 8);
++    const auto ep = pybind11::module_::import("deep_ep");
++    const auto config = ep.attr("Config");
++    dispatch_config_ =
++        config(pybind11::arg("num_sms") = 32,
++               pybind11::arg("num_max_nvl_chunked_send_tokens") = 26);
++    combine_config_ =
++        config(pybind11::arg("num_sms") = 32,
++               pybind11::arg("num_max_nvl_chunked_send_tokens") = 16);
++    const auto bytes = [&](const char* method) {
++      return std::max(
++          dispatch_config_.attr(method)(hidden * 2, world).cast<int64_t>(),
++          combine_config_.attr(method)(hidden * 2, world).cast<int64_t>());
++    };
++    const int64_t nvl = bytes("get_nvl_buffer_size_hint");
++    const int64_t rdma = bytes("get_rdma_buffer_size_hint");
++    CHECK_GT(nvl, 0);
++    buffer_ = ep.attr("Buffer")(group,
++                                pybind11::arg("num_nvl_bytes") = nvl,
++                                pybind11::arg("num_rdma_bytes") = rdma,
++                                pybind11::arg("num_qps_per_rank") = 32);
++    LOG(INFO) << "V41_NORMAL_EP_BUFFER nvl_bytes=" << nvl
++              << " rdma_bytes=" << rdma;
++  }
++
++  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dispatch(
++      const torch::Tensor& x,
++      const torch::Tensor& ids,
++      const torch::Tensor& weights) {
++    CHECK(!handle_ && x.is_contiguous() && ids.is_contiguous() &&
++          weights.is_contiguous());
++    CHECK_EQ(x.dim(), 2);
++    CHECK_EQ(ids.dim(), 2);
++    CHECK_EQ(x.size(0), ids.size(0));
++    CHECK_EQ(ids.sizes(), weights.sizes());
++    CHECK_EQ(x.scalar_type(), torch::kBFloat16);
++    CHECK_EQ(ids.scalar_type(), torch::kInt64);
++    CHECK_EQ(weights.scalar_type(), torch::kFloat32);
++    pybind11::gil_scoped_acquire gil;
++    const pybind11::tuple layout =
++        buffer_.attr("get_dispatch_layout")(ids, experts_);
++    CHECK_EQ(layout.size(), 5);
++    const pybind11::tuple recv = buffer_.attr("dispatch")(
++        x,
++        pybind11::arg("topk_idx") = ids,
++        pybind11::arg("topk_weights") = weights,
++        pybind11::arg("num_tokens_per_rank") = layout[0],
++        pybind11::arg("num_tokens_per_rdma_rank") = layout[1],
++        pybind11::arg("num_tokens_per_expert") = layout[2],
++        pybind11::arg("is_token_in_rank") = layout[3],
++        pybind11::arg("expert_alignment") = 1,
++        pybind11::arg("config") = dispatch_config_);
++    CHECK_EQ(recv.size(), 6);
++    handle_ = recv[4];
++    return {recv[0].cast<torch::Tensor>(),
++            recv[1].cast<torch::Tensor>(),
++            recv[2].cast<torch::Tensor>()};
++  }
++
++  torch::Tensor combine(const torch::Tensor& contribution) {
++    CHECK(handle_ && contribution.is_contiguous());
++    CHECK_EQ(contribution.scalar_type(), torch::kBFloat16);
++    pybind11::gil_scoped_acquire gil;
++    const pybind11::tuple output = buffer_.attr("combine")(
++        contribution, handle_, pybind11::arg("config") = combine_config_);
++    CHECK_EQ(output.size(), 3);
++    torch::Tensor local = output[0].cast<torch::Tensor>();
++    handle_ = pybind11::object();
++    return local;
++  }
++
++ private:
++  int64_t experts_;
++  pybind11::object buffer_;
++  pybind11::object handle_;
++  pybind11::object dispatch_config_;
++  pybind11::object combine_config_;
++};
++}  // namespace xllm::layer
+diff --git a/xllm/core/layers/musa/deepseek_v41/prefill_tail.h b/xllm/core/layers/musa/deepseek_v41/prefill_tail.h
+--- a/xllm/core/layers/musa/deepseek_v41/prefill_tail.h
++++ b/xllm/core/layers/musa/deepseek_v41/prefill_tail.h
+@@ -13,7 +13,7 @@
+ namespace xllm::layer {
+ 
+ inline constexpr int64_t kDeepseekV41PrefillTileRows = 512;
+-inline constexpr int64_t kDeepseekV41PrefillMaxRows = 8192;
++inline constexpr int64_t kDeepseekV41PrefillMaxRows = 65536;
+ 
+ // An intermediate chunk can omit CED replay only when the next chunk has
+ // more than one window of rows. Move a full window past a short final cut,
+@@ -28,6 +28,24 @@
+   if (remaining != 0 && remaining <= window) {
+     CHECK_GT(target - computed, 2 * window);
+     return target - window;
++  }
++  return target;
++}
++
++// Keep the large partitioned part on a window boundary and leave the
++// nondivisible final rows to the replicated attention path. Logical prompt
++// positions and the prefix of KV already committed by the scheduler stay exact.
++inline size_t deepseek_v41_bound_ragged_chunk(size_t computed,
++                                              size_t target,
++                                              size_t sequence,
++                                              size_t window,
++                                              size_t group_size) {
++  CHECK_GT(group_size, 0);
++  CHECK_GT(window, 0);
++  CHECK_EQ(window % group_size, 0);
++  const size_t count = target - computed;
++  if (target == sequence && count > 2 * window && count % group_size != 0) {
++    return computed + ((count - window) / window) * window;
+   }
+   return target;
+ }
+diff --git a/xllm/core/layers/musa/deepseek_v41/text_model.h b/xllm/core/layers/musa/deepseek_v41/text_model.h
+--- a/xllm/core/layers/musa/deepseek_v41/text_model.h
++++ b/xllm/core/layers/musa/deepseek_v41/text_model.h
+@@ -77,6 +77,7 @@
+     CHECK_EQ(head_.size(0) * tp, embedding_.size(0));
+     norm_epsilon_ = configs[0].attention.epsilon;
+     prefill_query_partition_ = configs[0].prefill_query_partition;
++    prefill_striped_query_ = configs[0].attention.prefill_striped_query;
+     bounded_replay_ = bounded_replay;
+     prefill_residual_partition_ = prefill_residual_partition;
+     CHECK(!prefill_residual_partition_ ||
+@@ -277,12 +278,14 @@
+             positions.narrow(0, last_output_row_offset_, replay_window_);
+         shared.swa_replay_start = context_length - replay_window_;
+         if (shared.topk.defined()) {
+-          shared.topk =
+-              repartition_tail_metadata(shared.topk, input_ids.size(0));
++          shared.topk = repartition_tail_metadata(
++              shared.topk, input_ids.size(0), shared.prefill_query_is_striped);
+         }
+         if (shared.candidates.has_value()) {
+-          shared.candidates = repartition_tail_metadata(
+-              shared.candidates.value(), input_ids.size(0));
++          shared.candidates =
++              repartition_tail_metadata(shared.candidates.value(),
++                                        input_ids.size(0),
++                                        shared.prefill_query_is_striped);
+         }
+         if (active_engram_mask.has_value()) {
+           active_engram_mask = active_engram_mask->narrow(
+@@ -470,7 +473,8 @@
+ 
+  private:
+   torch::Tensor repartition_tail_metadata(const torch::Tensor& rows,
+-                                          int64_t original_rows) const {
++                                          int64_t original_rows,
++                                          bool original_striped) const {
+     CHECK_EQ(rows.dim(), 2);
+     if (!prefill_query_partition_) {
+       CHECK_EQ(rows.size(0), original_rows);
+@@ -479,6 +483,34 @@
+     }
+     CHECK(attention_group_ != nullptr);
+     const int64_t world = attention_group_->world_size();
++    const int64_t rank = attention_group_->rank();
++    if (prefill_striped_query_ && world == 8 &&
++        replay_window_ % (world * world) == 0) {
++      const int64_t replay_rows = replay_window_ / world;
++      if (original_striped) {
++        CHECK_GE(rows.size(0), replay_rows);
++        return rows.narrow(0, rows.size(0) - replay_rows, replay_rows)
++            .contiguous();
++      }
++      const torch::Tensor ordered =
++          rows.size(0) == original_rows
++              ? rows
++              : attention_group_
++                    ->allgather_base_sync(
++                        deepseek_v41_tail_collective_input(rows))
++                    .view(rows.scalar_type())
++                    .reshape({original_rows, rows.size(1)});
++      return ordered
++          .slice(0, original_rows - replay_window_ + rank, original_rows, world)
++          .contiguous();
++    }
++    CHECK(!original_striped);
++    if (rows.size(0) == original_rows) {
++      // The uneven eager tail produced the full ordered candidate mask on
++      // each rank. The following 128-row CED replay is partitioned again.
++      return deepseek_v41_partition_prefill_tail(
++          rows, replay_window_, attention_group_->rank(), world);
++    }
+     CHECK_EQ(rows.size(0) * world, original_rows);
+     const DeepseekV41ProfileRange range("V41/CED/metadata_redistribution");
+     const torch::Tensor full =
+@@ -500,6 +532,7 @@
+   bool gather_bf16_bits_ = false;
+   bool bounded_replay_ = false;
+   bool prefill_query_partition_ = false;
++  bool prefill_striped_query_ = false;
+   bool prefill_residual_partition_ = false;
+   int64_t replay_window_ = 0;
+   int64_t late_layer_start_ = 0;
+diff --git a/xllm/core/layers/musa/deepseek_v41/w4a8_experts.h b/xllm/core/layers/musa/deepseek_v41/w4a8_experts.h
+--- a/xllm/core/layers/musa/deepseek_v41/w4a8_experts.h
++++ b/xllm/core/layers/musa/deepseek_v41/w4a8_experts.h
+@@ -2,16 +2,17 @@
+ SPDX-License-Identifier: Apache-2.0
+ ==============================================================================*/
+ #pragma once
+-
+ #include <glog/logging.h>
+ #include <torch/torch.h>
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <string>
+ #include <utility>
+ 
+ #include "core/kernels/musa/deepseek_v41_w4a8.h"
+ #include "core/layers/musa/deepseek_v41/profile_range.h"
++#include "core/util/env_var.h"
+ 
+ namespace xllm::layer {
+ 
+@@ -59,7 +60,8 @@
+ 
+   torch::Tensor forward(const torch::Tensor& input,
+                         const torch::Tensor& ids,
+-                        const torch::Tensor& route_weights) const {
++                        const torch::Tensor& route_weights,
++                        const torch::Tensor& output = {}) const {
+     const DeepseekV41ProfileRange range("V41/MoE/W4A8_routed");
+     auto dispatched =
+         kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
+@@ -72,7 +74,63 @@
+                    route_weights,
+                    (valid_prefix_swiglu_ && input.size(0) <= 8) ||
+                        (prefill_valid_prefix_swiglu_ && input.size(0) > 8),
+-                   prefill_parallel_swiglu_ && input.size(0) > 8);
++                   prefill_parallel_swiglu_ && input.size(0) > 8,
++                   output);
++  }
++
++  torch::Tensor forward_ragged(const torch::Tensor& input,
++                               const torch::Tensor& ids,
++                               const torch::Tensor& route_weights,
++                               const std::string& directory) const {
++    constexpr int64_t kExpertTileRows = 8192;
++    const auto run_tile = [&](const torch::Tensor& values,
++                              const torch::Tensor& experts,
++                              const torch::Tensor& weights,
++                              torch::Tensor output = {}) {
++      return kernel::musa::deepseek_v41_prefill_ragged_experts(
++          values.contiguous(),
++          experts.contiguous(),
++          weights.contiguous(),
++          gate_up_,
++          gate_up_scale_,
++          down_,
++          down_scale_,
++          first_expert_,
++          gate_up_input_scale_,
++          down_input_scale_,
++          limit_,
++          directory,
++          std::move(output));
++    };
++    if (input.size(0) <= kExpertTileRows) {
++      return run_tile(input, ids, route_weights);
++    }
++    // Expert projections and weighted combination are row-local here.
++    // Keep the native provider workspace within its verified 8192-row cap.
++    auto routed =
++        torch::empty(input.sizes(), input.options().dtype(torch::kFloat32));
++    LOG_FIRST_N(INFO, 2) << "V41_WIDE_RAGGED_EP rows=" << input.size(0)
++                         << " expert_tile=" << kExpertTileRows;
++    static const bool direct_output =
++        util::get_bool_env("XLLM_DSV41_PREFILL_RAGGED_DIRECT_OUTPUT", false);
++    if (direct_output) {
++      LOG_FIRST_N(INFO, 1) << "V41_PREFILL_RAGGED_DIRECT_OUTPUT rows="
++                           << input.size(0);
++    }
++    for (int64_t offset = 0; offset < input.size(0);
++         offset += kExpertTileRows) {
++      const int64_t count = std::min(kExpertTileRows, input.size(0) - offset);
++      auto destination = routed.narrow(0, offset, count);
++      auto values = input.narrow(0, offset, count);
++      auto experts = ids.narrow(0, offset, count);
++      auto weights = route_weights.narrow(0, offset, count);
++      if (direct_output) {
++        run_tile(values, experts, weights, destination);
++      } else {
++        destination.copy_(run_tile(values, experts, weights));
++      }
++    }
++    return routed;
+   }
+ 
+   torch::Tensor forward_compact(const torch::Tensor& input,
+@@ -80,6 +138,10 @@
+                                 const torch::Tensor& route_weights) const {
+     const DeepseekV41ProfileRange range("V41/MoE/W4A8_compact");
+     CHECK_GT(input.size(0), 512);
++    // Compact dispatch has a smaller row limit than the tiled path.
++    if (input.size(0) > 8192) {
++      return {};
++    }
+     auto dispatched =
+         kernel::musa::deepseek_v41_w4a8_dispatch_compact(input.contiguous(),
+                                                          ids.contiguous(),
+@@ -122,10 +184,20 @@
+                         const torch::Tensor& ids,
+                         const torch::Tensor& route_weights,
+                         bool valid_prefix,
+-                        bool parallel_prefill) const {
++                        bool parallel_prefill,
++                        const torch::Tensor& output = {}) const {
+     const auto& [dispatched, input_scale, counts, route_rows] = routes;
+     const torch::Tensor down = project_dispatched(
+         dispatched, input_scale, counts, valid_prefix, parallel_prefill);
++    if (output.defined()) {
++      kernel::musa::deepseek_v41_w4a8_combine_into(down,
++                                                   ids.contiguous(),
++                                                   route_rows,
++                                                   route_weights.contiguous(),
++                                                   first_expert_,
++                                                   output);
++      return output;
++    }
+     return kernel::musa::deepseek_v41_w4a8_combine(down,
+                                                    ids.contiguous(),
+                                                    route_rows,
+diff --git a/xllm/core/runtime/dflash/dflash_worker_impl.cpp b/xllm/core/runtime/dflash/dflash_worker_impl.cpp
+--- a/xllm/core/runtime/dflash/dflash_worker_impl.cpp
++++ b/xllm/core/runtime/dflash/dflash_worker_impl.cpp
+@@ -703,11 +703,9 @@
+         input_params.execution_batch.num_reqs == 1 && has_next && !samples;
+     const layer::DeepseekV41CacheOnlyPrefillGuard guard(eligible);
+ #endif
+-    output = speculative_worker::run_worker_no_sync(*impl_,
+-                                                    input,
+-                                                    *prepare_stream_,
+-                                                    *compute_stream_,
+-                                                    &processed_target_input)
++    output = speculative_worker::run_worker_no_sync(
++                 *impl_, input, *prepare_stream_, *compute_stream_,
++                 &processed_target_input)
+                  .value();
+ #if defined(USE_MUSA)
+     cache_only = layer::DeepseekV41CacheOnlyPrefillGuard::active();
+@@ -754,10 +752,8 @@
+ 
+     timer.reset();
+     std::vector<std::string> failed_request_ids =
+-        write_context_kv(processed_target_input,
+-                         embeddings,
+-                         processed_target_input.positions,
+-                         context_cache_slots);
++        write_context_kv(processed_target_input, embeddings,
++                         processed_target_input.positions, context_cache_slots);
+     output.failed_request_ids.insert(
+         output.failed_request_ids.end(),
+         std::make_move_iterator(failed_request_ids.begin()),
+@@ -770,8 +766,7 @@
+     embedding_cache_->write_prefill_target_context(
+         input.input_params.embedding.embedding_ids,
+         input.input_params.embedding.request_ids,
+-        output.sample_output.next_tokens,
+-        embeddings,
++        output.sample_output.next_tokens, embeddings,
+         input.sampling_params.selected_token_idxes);
+     // PD handoff: the decode instance requires get_mtp_bootstrap_embedding()
+     // defined before it accepts the request (disagg_pd_scheduler). Compress the
+diff --git a/xllm/core/runtime/dflash_worker_impl.cpp b/xllm/core/runtime/dflash_worker_impl.cpp
+--- a/xllm/core/runtime/dflash_worker_impl.cpp
++++ b/xllm/core/runtime/dflash_worker_impl.cpp
+@@ -44,6 +44,7 @@
+ #include "framework/sampling/sampling_params.h"
+ #if defined(USE_MUSA)
+ #include "core/kernels/musa/musa_dsv4_ops_api.h"
++#include "core/util/env_var.h"
+ #endif
+ #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
+ #include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
+@@ -864,10 +865,30 @@
+         << "DFlash prefill hidden/cache slot count mismatch.";
+ 
+     timer.reset();
++    torch::Tensor context_embeddings = embeddings;
++    torch::Tensor context_positions = processed_target_input.positions;
++#if defined(USE_MUSA)
++    if (util::get_bool_env("XLLM_DSV41_BOUNDED_PREFILL_REPLAY", false)) {
++      const ModelArgs& target_args = impl_->context_.get_model_args();
++      CHECK_EQ(target_args.model_type(), "deepseek_v41");
++      CHECK_EQ(target_args.window_size(), 128);
++      CHECK_EQ(draft_impl_->context_.get_model_args().window_size(), 128);
++      CHECK_EQ(processed_target_input.input_params.meta.num_sequences, 1);
++      const int64_t rows = std::min<int64_t>(128, embeddings.size(0));
++      const int64_t offset = embeddings.size(0) - rows;
++      // Earlier external rows are only padding that preserves selected-token
++      // indices. Never write them into the draft's accepted context history.
++      context_embeddings = embeddings.narrow(0, offset, rows).contiguous();
++      context_positions =
++          context_positions.narrow(0, offset, rows).contiguous();
++      context_cache_slots =
++          context_cache_slots.narrow(0, offset, rows).contiguous();
++    }
++#endif
+     std::vector<std::string> failed_request_ids =
+         write_context_kv(processed_target_input,
+-                         embeddings,
+-                         processed_target_input.positions,
++                         context_embeddings,
++                         context_positions,
+                          context_cache_slots);
+     output.failed_request_ids.insert(
+         output.failed_request_ids.end(),
+diff --git a/xllm/core/runtime/llm_worker_impl.cpp b/xllm/core/runtime/llm_worker_impl.cpp
+--- a/xllm/core/runtime/llm_worker_impl.cpp
++++ b/xllm/core/runtime/llm_worker_impl.cpp
+@@ -39,6 +39,9 @@
+ #include "framework/state_dict/state_dict.h"
+ #if defined(USE_CUDA) || defined(USE_ILU) || defined(USE_MUSA)
+ #include "layers/cuda/flashinfer_workspace.h"
++#endif
++#if defined(USE_MUSA)
++#include "core/layers/musa/deepseek_v41/prefill_tail.h"
+ #endif
+ #include "models/model_registry.h"
+ #include "runtime/params_utils.h"
+@@ -298,9 +301,45 @@
+     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
+   }
+ 
+-  // call model executor forward to get hidden states
++  // An intermediate V4.1 prefill chunk can commit its target cache
++  // without returning sampled hidden states.
++#if defined(USE_MUSA)
++  using CacheOnly = layer::DeepseekV41CacheOnlyPrefillGuard;
++  const auto& params = input.input_params;
++  const auto& next_tokens = params.embedding.extra_token_ids;
++  static const bool enable_target_only_cache_commit =
++      util::get_bool_env("XLLM_DSV41_TARGET_ONLY_INTERMEDIATE_CED", false);
++  const bool cache_only_target_prefill =
++      enable_target_only_cache_commit &&
++      params.meta.batch_forward_type.no_decode() &&
++      !ModelConfig::is_python_model_impl(
++          ModelConfig::get_instance().model_impl()) &&
++      options_.instance_role() == InstanceRole::PREFILL &&
++      !options_.enable_speculative_decode() && !CacheOnly::active() &&
++      !input.return_selected_hidden &&
++      context_.get_model_args().model_type() == "deepseek_v41" &&
++      util::get_bool_env("XLLM_DSV41_SKIP_INTERMEDIATE_CED", false) &&
++      !params.is_spec_verify && params.execution_batch.num_reqs == 1 &&
++      next_tokens.size() == 1 && next_tokens.front() >= 0 &&
++      input.token_ids.numel() > context_.get_model_args().window_size() &&
++      !sampling_params.selected_token_idxes.defined();
++  std::optional<CacheOnly> target_prefill_guard;
++  if (cache_only_target_prefill) {
++    target_prefill_guard.emplace(true);
++  }
++#endif
+   auto model_output = model_executor_->forward(
+       input.token_ids, input.positions, kv_caches_, input.input_params);
++#if defined(USE_MUSA)
++  if (target_prefill_guard && CacheOnly::active()) {
++    CHECK(model_output.hidden_states.defined());
++    CHECK_EQ(model_output.hidden_states.size(0), 0);
++    CHECK(!model_output.draft_proposal.has_value());
++    LOG_FIRST_N(INFO, 1) << "V41_TARGET_ONLY_INTERMEDIATE_CED rows="
++                         << input.token_ids.numel();
++  }
++  target_prefill_guard.reset();
++#endif
+   if (eplb_executor_ != nullptr) {
+     eplb_executor_->finish_eplb_step();
+   }
+diff --git a/xllm/core/scheduler/scheduler_policy.cpp b/xllm/core/scheduler/scheduler_policy.cpp
+--- a/xllm/core/scheduler/scheduler_policy.cpp
++++ b/xllm/core/scheduler/scheduler_policy.cpp
+@@ -721,11 +721,19 @@
+     if (util::get_bool_env("XLLM_DSV41_SKIP_INTERMEDIATE_CED", false) &&
+         state.model_args.model_type() == "deepseek_v41" &&
+         DisaggPDConfig::get_instance().instance_role() == "PREFILL") {
++      const size_t window = state.model_args.window_size();
++      // A terminal limit of 20000 can accept the complete prompt. Preserve
++      // full SWA windows if a longer prompt needs an intermediate cut.
++      if (options_.max_tokens_per_chunk_for_prefill() % window != 0 &&
++          target_tokens < seq->num_tokens()) {
++        target_tokens -= target_tokens % window;
++      }
+       target_tokens = layer::deepseek_v41_rebalance_final_prefill_tail(
+-          cached_tokens,
+-          target_tokens,
+-          seq->num_tokens(),
+-          static_cast<size_t>(state.model_args.window_size()));
++          cached_tokens, target_tokens, seq->num_tokens(), window);
++      if (util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false)) {
++        target_tokens = layer::deepseek_v41_bound_ragged_chunk(
++            cached_tokens, target_tokens, seq->num_tokens(), window, 8);
++      }
+     }
+ #endif
+     CHECK_GT(target_tokens, cached_tokens);
+diff --git a/xllm/models/llm/musa/deepseek_v41_checkpoint.h b/xllm/models/llm/musa/deepseek_v41_checkpoint.h
+--- a/xllm/models/llm/musa/deepseek_v41_checkpoint.h
++++ b/xllm/models/llm/musa/deepseek_v41_checkpoint.h
+@@ -180,7 +180,9 @@
+       const std::string& prefix,
+       const std::vector<std::string>& projections,
+       int64_t first,
+-      int64_t count) const {
++      int64_t count,
++      int64_t intermediate_rank = 0,
++      int64_t intermediate_parts = 1) const {
+     CHECK_GE(first, 0);
+     CHECK_GT(count, 0);
+     CHECK(!projections.empty());
+@@ -195,15 +197,34 @@
+     CHECK_EQ(first_scale.dim(), 2);
+     CHECK_EQ(first_scale.size(0), first_weight.size(0));
+     CHECK_EQ(first_scale.size(1) * 64, first_weight.size(1));
+-    const int64_t rows = first_weight.size(0);
++    CHECK(intermediate_parts == 1 || intermediate_parts == 2);
++    CHECK_GE(intermediate_rank, 0);
++    CHECK_LT(intermediate_rank, intermediate_parts);
++    const bool down = projections.size() == 1 && projections.front() == "w2";
++    const int64_t intermediate =
++        down ? first_weight.size(1) * 2 : first_weight.size(0);
++    int64_t shard_width = intermediate;
++    int64_t shard_offset = 0;
++    if (intermediate_parts == 2) {
++      // MATE's S4FP8 down projection reads K128 scale blocks in pairs.
++      constexpr int64_t kDownAlignment = 256;
++      CHECK_EQ(intermediate % kDownAlignment, 0);
++      const int64_t first_width =
++          intermediate / (2 * kDownAlignment) * kDownAlignment;
++      CHECK_GT(first_width, 0);
++      shard_offset = intermediate_rank * first_width;
++      shard_width =
++          intermediate_rank == 0 ? first_width : intermediate - first_width;
++    }
++    const int64_t rows = down ? first_weight.size(0) : shard_width;
++    const int64_t columns = down ? shard_width / 2 : first_weight.size(1);
++    const int64_t scale_columns = columns / 64;
+     const int64_t combined_rows =
+         rows * static_cast<int64_t>(projections.size());
+-    torch::Tensor weights =
+-        torch::empty({count, combined_rows, first_weight.size(1)},
+-                     options_.dtype(torch::kInt8));
+-    torch::Tensor scales =
+-        torch::empty({count, combined_rows, first_scale.size(1)},
+-                     options_.dtype(torch::kBFloat16));
++    torch::Tensor weights = torch::empty({count, combined_rows, columns},
++                                         options_.dtype(torch::kInt8));
++    torch::Tensor scales = torch::empty({count, combined_rows, scale_columns},
++                                        options_.dtype(torch::kBFloat16));
+     for (int64_t index = 0; index < count; ++index) {
+       for (size_t projection = 0; projection < projections.size();
+            ++projection) {
+@@ -216,8 +237,12 @@
+         CHECK_EQ(weight.sizes(), first_weight.sizes());
+         CHECK_EQ(scale.sizes(), first_scale.sizes());
+         const int64_t start = static_cast<int64_t>(projection) * rows;
+-        weights.select(0, index).narrow(0, start, rows).copy_(weight);
+-        scales.select(0, index).narrow(0, start, rows).copy_(scale);
++        const auto w = down ? weight.narrow(1, shard_offset / 2, columns)
++                            : weight.narrow(0, shard_offset, rows);
++        const auto s = down ? scale.narrow(1, shard_offset / 128, scale_columns)
++                            : scale.narrow(0, shard_offset, rows);
++        weights.select(0, index).narrow(0, start, rows).copy_(w);
++        scales.select(0, index).narrow(0, start, rows).copy_(s);
+       }
+     }
+     return {weights, scales};
+diff --git a/xllm/models/llm/musa/deepseek_v41_dspark_native.h b/xllm/models/llm/musa/deepseek_v41_dspark_native.h
+--- a/xllm/models/llm/musa/deepseek_v41_dspark_native.h
++++ b/xllm/models/llm/musa/deepseek_v41_dspark_native.h
+@@ -17,6 +17,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "core/framework/config/disagg_pd_config.h"
+ #include "core/framework/model/causal_lm.h"
+ #include "core/framework/model_context.h"
+ #include "core/layers/musa/deepseek_v41/draft_graph.h"
+@@ -82,10 +83,17 @@
+         util::get_bool_env("XLLM_DSV41_MARKOV_FP32_LOGITS", false);
+     draft_small_commit_ =
+         util::get_bool_env("XLLM_DSV41_DRAFT_SMALL_COMMIT", false);
++    prefill_kv_only_ =
++        util::get_bool_env("XLLM_DSV41_PREFILL_DRAFT_KV_ONLY", false);
++    if (prefill_kv_only_) {
++      const auto& pd = DisaggPDConfig::get_instance();
++      CHECK(pd.enable_disagg_pd() && pd.instance_role() == "PREFILL");
++      CHECK(!static_draft_ && !full_draft_graph_);
++    }
+   }
+ 
+   void load_model(std::unique_ptr<ModelLoader> loader) override {
+-    CHECK(loader != nullptr && !model_);
++    CHECK(loader != nullptr && !model_ && !context_writer_);
+     torch::DeviceGuard guard(device());
+     torch::NoGradGuard no_grad;
+     initialize_draft_collective_policy();
+@@ -94,6 +102,11 @@
+         options_,
+         tp_group_ == nullptr ? 0 : tp_group_->rank(),
+         tp_size());
++    const torch::Tensor rope = rope_table();
++    if (prefill_kv_only_) {
++      load_context_writer(checkpoint, rope);
++      return;
++    }
+     std::vector<layer::DeepseekV41DecoderConfig> configs;
+     std::vector<layer::DeepseekV41DecoderWeights> weights;
+     configs.reserve(3);
+@@ -109,18 +122,6 @@
+     const std::string head = checkpoint.has("mtp.2.head.weight")
+                                  ? "mtp.2.head.weight"
+                                  : "head.weight";
+-    const int64_t rotary = args_.qk_rope_head_dim();
+-    const int64_t length = args_.max_position_embeddings();
+-    const auto rope_options = options_.dtype(torch::kFloat32);
+-    const torch::Tensor exponents =
+-        torch::arange(0, rotary, 2, rope_options) / rotary;
+-    const torch::Tensor frequencies =
+-        torch::pow(args_.rope_theta(), -exponents);
+-    const torch::Tensor angles =
+-        torch::arange(length, rope_options).unsqueeze(1) *
+-        frequencies.unsqueeze(0);
+-    const torch::Tensor rope =
+-        torch::cat({torch::cos(angles), torch::sin(angles)}, 1).contiguous();
+     model_ = std::make_unique<layer::DeepseekV41DraftModel>(
+         std::move(configs),
+         std::move(weights),
+@@ -223,14 +224,17 @@
+                                const torch::Tensor& slots,
+                                std::vector<KVCache>& caches,
+                                const ModelInputParams& /*params*/) override {
+-    CHECK(model_);
++    CHECK(model_ || context_writer_);
+     torch::DeviceGuard guard(device());
+     std::optional<MusaModelComputeStream> stream;
+     if (util::get_bool_env("XLLM_DSV41_MODEL_NONDEFAULT_STREAM", false)) {
+       stream.emplace(device());
+     }
++    const auto swa = swa_caches(caches);
+     torch::Tensor projected =
+-        model_->write_context_kv(hidden, positions, slots, swa_caches(caches));
++        context_writer_
++            ? context_writer_->write_context_kv(hidden, positions, slots, swa)
++            : model_->write_context_kv(hidden, positions, slots, swa);
+     if (stream.has_value()) {
+       stream->record_output(projected);
+       stream->finish();
+@@ -250,6 +254,7 @@
+   torch::Tensor logits(const torch::Tensor& hidden,
+                        const torch::Tensor& selected,
+                        torch::Tensor& output) override {
++    CHECK(model_);
+     output = selected.defined() && selected.numel() > 0
+                  ? hidden.index_select(0, selected.to(torch::kInt64))
+                  : hidden;
+@@ -286,6 +291,55 @@
+   }
+ 
+  private:
++  torch::Tensor rope_table() const {
++    const int64_t rotary = args_.qk_rope_head_dim();
++    const auto rope_options = options_.dtype(torch::kFloat32);
++    const auto exponents = torch::arange(0, rotary, 2, rope_options) / rotary;
++    const auto frequencies = torch::pow(args_.rope_theta(), -exponents);
++    const auto angles =
++        torch::arange(args_.max_position_embeddings(), rope_options)
++            .unsqueeze(1) *
++        frequencies.unsqueeze(0);
++    return torch::cat({torch::cos(angles), torch::sin(angles)}, 1).contiguous();
++  }
++
++  void load_context_writer(const DeepseekV41Checkpoint& checkpoint,
++                           const torch::Tensor& rope) {
++    std::vector<layer::DeepseekV41Dense> projections;
++    std::array<torch::Tensor, 3> norms;
++    projections.reserve(norms.size());
++    for (size_t index = 0; index < norms.size(); ++index) {
++      const auto attn = "mtp." + std::to_string(index) + ".attn.";
++      torch::Tensor weight;
++      torch::Tensor scales;
++      if (dense_prequant_path_.empty()) {
++        weight = checkpoint.dense(attn + "wkv");
++      } else {
++        std::tie(weight, scales) = checkpoint.dense_fp8(attn + "wkv");
++      }
++      projections.emplace_back(std::move(weight),
++                               /*original_fp8_activation=*/true,
++                               /*verify_skinny_projection=*/false,
++                               std::move(scales),
++                               dense_prequant_path_);
++      norms[index] = checkpoint.copy(attn + "kv_norm.weight", torch::kBFloat16);
++    }
++    context_writer_ = std::make_unique<layer::DeepseekV41DraftContextWriter>(
++        checkpoint.dense("mtp.0.main_proj"),
++        checkpoint.copy("mtp.0.main_norm.weight", torch::kBFloat16),
++        rope,
++        std::move(projections),
++        std::move(norms),
++        args_.rms_norm_eps(),
++        args_.window_size(),
++        std::pow(static_cast<double>(args_.head_dim()), -.5),
++        direct_rope_table_,
++        draft_small_commit_,
++        sparse_path_);
++    LOG(INFO) << "Native V4.1 PD Prefill draft: loaded context projection and "
++                 "three KV writers";
++  }
++
+   ProcessGroup* draft_expert_reduction_group() const {
+     if (!draft_custom_allreduce_) {
+       return ep_group_;
+@@ -562,6 +616,7 @@
+   bool draft_custom_allreduce_ = false;
+   bool static_draft_ = false;
+   bool full_draft_graph_ = false;
++  bool prefill_kv_only_ = false;
+   bool markov_fp32_logits_ = false;
+   bool gather_bf16_bits_ = false;
+   bool direct_rope_table_ = false;
+@@ -570,6 +625,7 @@
+   torch::Tensor markov_head_;
+   torch::Tensor confidence_weight_;
+   std::unique_ptr<layer::DeepseekV41DraftModel> model_;
++  std::unique_ptr<layer::DeepseekV41DraftContextWriter> context_writer_;
+   std::unique_ptr<layer::DeepseekV41DraftGraph> draft_graph_;
+ };
+ inline const bool kDeepseekV41NativeDraftRegistered = []() {
+diff --git a/xllm/models/llm/musa/deepseek_v41_native.h b/xllm/models/llm/musa/deepseek_v41_native.h
+--- a/xllm/models/llm/musa/deepseek_v41_native.h
++++ b/xllm/models/llm/musa/deepseek_v41_native.h
+@@ -52,6 +52,7 @@
+ #include "core/util/env_var.h"
+ #include "models/llm/musa/deepseek_v41_checkpoint.h"
+ #include "models/model_registry.h"
++#include "torch_musa/csrc/core/MUSACachingAllocator.h"
+ 
+ namespace xllm {
+ 
+@@ -167,6 +168,15 @@
+       CHECK_EQ(args_.index_n_heads(), 32);
+       CHECK_EQ(args_.index_head_dim(), 128);
+     }
++    prefill_tiled_index_selection_ =
++        util::get_bool_env("XLLM_DSV41_PREFILL_TILED_INDEX_SELECTION", false);
++    CHECK(!prefill_tiled_index_selection_ ||
++          (is_pd_prefill_mode() && !indexer_aot_path_.empty()));
++    prefill_indexer_radix_32768_ =
++        util::get_bool_env("XLLM_DSV41_PREFILL_INDEXER_RADIX_32768", false);
++    CHECK(!prefill_indexer_radix_32768_ ||
++          (is_pd_prefill_mode() && !indexer_aot_path_.empty() &&
++           !util::get_bool_env("XLLM_DSV41_INDEXER_LONG_RADIX", false)));
+     const char* engram_directory = std::getenv("XLLM_DSV41_ENGRAM_AOT_DIR");
+     const char* hash_directory = std::getenv("XLLM_DSV41_ENGRAM_HASH_AOT_DIR");
+     if (hash_directory != nullptr) {
+@@ -277,10 +287,23 @@
+         util::get_bool_env("XLLM_DSV41_PREFILL_ALLOW_4096", false);
+     const bool allow_8192 =
+         util::get_bool_env("XLLM_DSV41_PREFILL_ALLOW_8192", false);
+-    CHECK_LE(allow_2048 + allow_4096 + allow_8192, 1)
++    const int64_t wide_rows =
++        util::get_int_env("XLLM_DSV41_PREFILL_WIDE_ROWS", 0);
++    CHECK(wide_rows == 0 || wide_rows == 12288 || wide_rows == 16384 ||
++          wide_rows == 20000 || wide_rows == 32768 ||
++          wide_rows == layer::kDeepseekV41PrefillMaxRows)
++        << "Unsupported V4.1 wide prefill capacity";
++    CHECK_LE(allow_2048 + allow_4096 + allow_8192 + (wide_rows != 0), 1)
+         << "Select one opt-in prefill capacity";
+     const int64_t selected_rows =
+-        2048 * allow_2048 + 4096 * allow_4096 + 8192 * allow_8192;
++        2048 * allow_2048 + 4096 * allow_4096 + 8192 * allow_8192 + wide_rows;
++    if (wide_rows != 0) {
++      const auto& scheduler = SchedulerConfig::get_instance();
++      CHECK(scheduler.enable_chunked_prefill());
++      CHECK_EQ(scheduler.max_seqs_per_batch(), 1);
++      CHECK_EQ(scheduler.max_tokens_per_chunk_for_prefill(), wide_rows);
++      CHECK_EQ(scheduler.max_tokens_per_batch(), wide_rows);
++    }
+     prefill_row_limit_ =
+         std::max(selected_rows, layer::kDeepseekV41PrefillTileRows);
+     CHECK(prefill_row_limit_ == layer::kDeepseekV41PrefillTileRows ||
+@@ -298,6 +321,19 @@
+     CHECK_EQ(has_int4_experts,
+              expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT)
+         << "Checkpoint expert encoding does not match XLLM_DSV41_EXPERT_FORMAT";
++    prefill_expert_tp_ = util::get_int_env("XLLM_DSV41_PREFILL_EXPERT_TP", 1);
++    CHECK(prefill_expert_tp_ == 1 ||
++          (prefill_expert_tp_ == 2 && is_pd_prefill_mode() &&
++           has_int4_experts && ep_size() == 8 && !owner_attention_ &&
++           !full_decode_graph_ && !verify_custom_allreduce_ &&
++           !util::get_bool_env("XLLM_DSV41_W4A8_STATIC_ACTIVATION", false)));
++    if (prefill_expert_tp_ == 2) {
++      const int64_t rank = ep_group_->rank();
++      const int64_t experts = args_.n_routed_experts() / 4;
++      LOG(INFO) << "V41_PREFILL_EXPERT_TP rank=" << rank
++                << " first_expert=" << (rank / 2) * experts
++                << " experts=" << experts << " lane=" << rank % 2;
++    }
+     std::vector<layer::DeepseekV41DecoderConfig> configs;
+     std::vector<layer::DeepseekV41DecoderWeights> weights;
+     configs.reserve(args_.n_layers());
+@@ -423,6 +459,13 @@
+       return ModelOutput();
+     }
+     torch::DeviceGuard guard(device());
++    const bool prefill_memory_probe =
++        !replaying_ && is_pd_prefill_mode() && !params.is_spec_verify &&
++        tokens.numel() > 1 &&
++        util::get_bool_env("XLLM_DSV41_PREFILL_MEMORY_PROBE", false);
++    if (prefill_memory_probe) {
++      record_prefill_memory("begin", tokens.numel(), context_length);
++    }
+     std::optional<MusaModelComputeStream> model_stream;
+     if (!replaying_ &&
+         util::get_bool_env("XLLM_DSV41_MODEL_NONDEFAULT_STREAM", false)) {
+@@ -665,21 +708,27 @@
+       if (model_stream.has_value()) {
+         model_stream->finish();
+       }
++      if (prefill_memory_probe) {
++        record_prefill_memory("end", tokens.numel(), context_length);
++      }
+       return ModelOutput(hidden);
+     }
+     ModelOutput output =
+         auxiliary_ ? auxiliary_->finalize(hidden) : ModelOutput(hidden);
+     if (bounded_replay_ && native_dspark_ && model_->output_row_offset() > 0) {
+       CHECK(is_pd_prefill_mode() && !batched && !params.is_spec_verify);
+-      CHECK_EQ(hidden.size(0) + model_->output_row_offset(), tokens.numel());
+-      CHECK(output.aux_hidden_states.defined());
+-      CHECK_EQ(output.aux_hidden_states.size(0), hidden.size(0));
+-      // Preserve scheduler/bootstrap row indices. Only the tail contains
+-      // model values; step_prefill slices before projecting draft context KV.
++      const int64_t tail_rows = hidden.size(0);
++      CHECK_EQ(tail_rows + model_->output_row_offset(), tokens.numel());
++      // Preserve scheduler row indices for the target output, including when
++      // speculative decoding is disabled for a single-token completion.
+       hidden = layer::deepseek_v41_pad_prefill_tail(hidden, tokens.numel());
+       output.hidden_states = hidden;
+-      output.aux_hidden_states = layer::deepseek_v41_pad_prefill_tail(
+-          output.aux_hidden_states, tokens.numel());
++      if (auxiliary_) {
++        CHECK(output.aux_hidden_states.defined());
++        CHECK_EQ(output.aux_hidden_states.size(0), tail_rows);
++        output.aux_hidden_states = layer::deepseek_v41_pad_prefill_tail(
++            output.aux_hidden_states, tokens.numel());
++      }
+     }
+     if (owner_attention_) {
+       // Target head and draft are still TP8. Only owner computed these values;
+@@ -695,6 +744,9 @@
+         model_stream->record_output(output.aux_hidden_states);
+       }
+       model_stream->finish();
++    }
++    if (prefill_memory_probe) {
++      record_prefill_memory("end", tokens.numel(), context_length);
+     }
+     return output;
+   }
+@@ -938,7 +990,17 @@
+     pending_verification_ = std::move(pending);
+   }
+   void initialize_speculative_commit_policy() {
++    const bool bf16_reduce =
++        util::get_bool_env("XLLM_DSV41_PREFILL_BF16_EP_REDUCE", false);
++    const bool check_bf16 =
++        util::get_bool_env("XLLM_DSV41_CHECK_BF16_EP_REDUCE", false);
++    CHECK(!check_bf16 || bf16_reduce);
++    CHECK(!bf16_reduce ||
++          (is_pd_prefill_mode() && ep_size() == 8 &&
++           util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false)));
+     const int32_t policy =
++        (static_cast<int32_t>(bf16_reduce) << 22) |
++        (static_cast<int32_t>(check_bf16) << 23) |
+         static_cast<int32_t>(native_dspark_) |
+         (static_cast<int32_t>(selective_spec_commit_) << 1) |
+         (static_cast<int32_t>(verify_custom_allreduce_) << 2) |
+@@ -989,6 +1051,11 @@
+         (static_cast<int32_t>(util::get_bool_env(
+              "XLLM_DSV41_PREFILL_CONTEXT_KV_PARTITION", false))
+          << 21) |
++        (static_cast<int32_t>(prefill_indexer_radix_32768_) << 22) |
++        (static_cast<int32_t>(prefill_tiled_index_selection_) << 30) |
++        (static_cast<int32_t>(
++             std::getenv("XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR") != nullptr)
++         << 30) |
+         (static_cast<int32_t>(
+              util::get_bool_env("XLLM_DSV41_PREFILL_COMPACT_EXPERTS", false))
+          << 24) |
+@@ -1138,9 +1205,33 @@
+   }
+ 
+   void initialize_owner_deepep_policy() {
++    const bool normal_prefill =
++        util::get_bool_env("XLLM_DSV41_PREFILL_NORMAL_EP", false);
++    const bool send_fp8 =
++        util::get_bool_env("XLLM_DSV41_PREFILL_FP8_EP_GATHER", false);
++    const bool check_fp8 =
++        util::get_bool_env("XLLM_DSV41_CHECK_FP8_EP_GATHER", false);
++    CHECK(!check_fp8 || send_fp8);
++    CHECK(!send_fp8 ||
++          (is_pd_prefill_mode() && ep_size() == 8 &&
++           util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false)));
++    const bool striped_query =
++        util::get_bool_env("XLLM_DSV41_PREFILL_STRIPED_QUERY", false);
++    CHECK(!striped_query ||
++          (is_pd_prefill_mode() && !owner_attention_ && tp_size() == 8 &&
++           util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) &&
++           util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false)));
+     const int64_t policy =
++        (static_cast<int64_t>(prefill_indexer_radix_32768_) << 7) |
++        (static_cast<int64_t>(striped_query) << 6) |
++        (static_cast<int64_t>(send_fp8) << 4) |
++        (static_cast<int64_t>(check_fp8) << 5) |
+         static_cast<int64_t>(owner_attention_) |
+-        (static_cast<int64_t>(owner_gather_outside_graph_) << 1);
++        (static_cast<int64_t>(owner_gather_outside_graph_) << 1) |
++        (static_cast<int64_t>(normal_prefill) << 2) |
++        (static_cast<int64_t>(
++             util::get_bool_env("XLLM_DSV41_PREFILL_RAGGED_M256", false))
++         << 3);
+     if (tp_group_ != nullptr && tp_size() > 1) {
+       const torch::Tensor local =
+           torch::tensor({policy}, options_.dtype(torch::kInt64));
+@@ -1148,6 +1239,25 @@
+           tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+       CHECK(peers.eq(policy).all().item<bool>())
+           << "Owner/empty-rank DeepEP policy must agree on every rank";
++    }
++    if (normal_prefill) {
++      CHECK(is_pd_prefill_mode() && !owner_attention_ &&
++            !shared_expert_tp_reduce_);
++      CHECK(util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false));
++      CHECK_EQ(tp_size(), 8);
++      CHECK_EQ(ep_size(), 8);
++      const char* endpoint = std::getenv("XLLM_DSV41_DEEPEP_INIT_METHOD");
++      CHECK(endpoint && endpoint[0]);
++      normal_ep_ = std::make_shared<layer::DeepseekV41DeepEpLlRuntime>(
++          tp_group_->rank(),
++          tp_size(),
++          device().index(),
++          1,
++          args_.hidden_size(),
++          args_.n_routed_experts(),
++          endpoint,
++          true);
++      return;
+     }
+     if (!owner_attention_) {
+       return;
+@@ -1208,6 +1318,25 @@
+       }
+     }
+     batched_decode_ = enabled;
++  }
++
++  void record_prefill_memory(const char* boundary,
++                             int64_t query_rows,
++                             int64_t context_rows) const {
++    const auto stats =
++        c10::musa::MUSACachingAllocator::getDeviceStats(device().index());
++    constexpr auto aggregate =
++        static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
++    size_t free = 0;
++    size_t total = 0;
++    CHECK_EQ(musaMemGetInfo(&free, &total), musaSuccess);
++    LOG(INFO) << "V41_PREFILL_MEMORY " << boundary << " q=" << query_rows
++              << " kv=" << context_rows << " free=" << free
++              << " total=" << total
++              << " allocated=" << stats.allocated_bytes[aggregate].current
++              << " allocated_peak=" << stats.allocated_bytes[aggregate].peak
++              << " reserved=" << stats.reserved_bytes[aggregate].current
++              << " reserved_peak=" << stats.reserved_bytes[aggregate].peak;
+   }
+ 
+   void initialize_bounded_replay_policy() {
+@@ -1232,8 +1361,12 @@
+       CHECK_EQ(args_.window_size(), 128);
+       CHECK_GT(sched.max_tokens_per_chunk_for_prefill(),
+                2 * args_.window_size());
+-      CHECK_EQ(sched.max_tokens_per_chunk_for_prefill() % args_.window_size(),
+-               0);
++      const auto chunk_rows = sched.max_tokens_per_chunk_for_prefill();
++      CHECK(
++          chunk_rows % args_.window_size() == 0 ||
++          (chunk_rows == 20000 &&
++           util::get_int_env("XLLM_DSV41_PREFILL_WIDE_ROWS", 0) == chunk_rows))
++          << "CED requires non-terminal prefill cuts to be window-aligned";
+       CHECK_GE(sched.max_tokens_per_batch(),
+                sched.max_tokens_per_chunk_for_prefill());
+     }
+@@ -1371,8 +1504,16 @@
+     attention.direct_rope_table = direct_rope_table_;
+     attention.prefill_direct_rope_table =
+         util::get_bool_env("XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE", false);
++    attention.prefill_rope_qdq =
++        is_pd_prefill_mode() &&
++        util::get_bool_env("XLLM_DSV41_PREFILL_ROPE_QDQ", false);
++    attention.check_prefill_rope_qdq =
++        attention.prefill_rope_qdq &&
++        util::get_bool_env("XLLM_DSV41_CHECK_PREFILL_ROPE_QDQ", false);
+     attention.prefill_sliced_rope =
+         util::get_bool_env("XLLM_DSV41_PREFILL_SLICED_ROPE", false);
++    attention.prefill_striped_query =
++        util::get_bool_env("XLLM_DSV41_PREFILL_STRIPED_QUERY", false);
+     attention.prefill_query_only =
+         is_pd_prefill_mode() &&
+         util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_ONLY", false);
+@@ -1420,9 +1561,15 @@
+         util::get_bool_env("XLLM_DSV41_PREFILL_CUSTOM_ALLREDUCE", false);
+     config.attention.sparse_library_path = sparse_path_;
+     config.attention.indexer_score_directory = indexer_aot_path_;
+-    config.attention.indexer_max_select_width =
+-        util::get_bool_env("XLLM_DSV41_INDEXER_LONG_RADIX", false) ? 16384
+-                                                                   : 8192;
++    config.attention.prefill_tiled_index_selection =
++        prefill_tiled_index_selection_;
++    if (prefill_indexer_radix_32768_) {
++      config.attention.indexer_max_select_width = 32768;
++    } else {
++      config.attention.indexer_max_select_width =
++          util::get_bool_env("XLLM_DSV41_INDEXER_LONG_RADIX", false) ? 16384
++                                                                     : 8192;
++    }
+     auto& moe = config.moe;
+     moe.decode_ep_custom_allreduce = decode_ep_custom_allreduce_;
+     moe.verify_custom_allreduce = verify_custom_allreduce_;
+@@ -1431,6 +1578,7 @@
+     moe.w4a8_so_path = w4a8_path_;
+     moe.dense_prequant_directory = dense_prequant_path_;
+     moe.deep_ep_ll = deep_ep_ll_;
++    moe.normal_ep = normal_ep_;
+     moe.w4a8_static_activation =
+         util::get_bool_env("XLLM_DSV41_W4A8_STATIC_ACTIVATION", false);
+     moe.w4a8_valid_prefix_swiglu =
+@@ -1456,14 +1604,34 @@
+     moe.prefill_gate_bf16_fp32_projection =
+         !moe.dense &&
+         util::get_bool_env("XLLM_DSV41_PREFILL_GATE_BF16_FP32", false);
++    moe.prefill_fp8_gather =
++        util::get_bool_env("XLLM_DSV41_PREFILL_FP8_EP_GATHER", false);
+     moe.prefill_gate_row_partition =
+         !moe.dense &&
+         util::get_bool_env("XLLM_DSV41_PREFILL_GATE_ROW_PARTITION", false);
+     moe.prefill_compact_experts =
+         !moe.dense &&
+         util::get_bool_env("XLLM_DSV41_PREFILL_COMPACT_EXPERTS", false);
+-    moe.first_expert = (ep_group_ == nullptr ? 0 : ep_group_->rank()) *
+-                       (args_.n_routed_experts() / ep_size());
++    moe.prefill_bf16_ep_reduce =
++        util::get_bool_env("XLLM_DSV41_PREFILL_BF16_EP_REDUCE", false);
++    moe.check_bf16_ep_reduce =
++        util::get_bool_env("XLLM_DSV41_CHECK_BF16_EP_REDUCE", false);
++    moe.routed_expert_tp = prefill_expert_tp_;
++    if (const char* p = std::getenv("XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR")) {
++      CHECK(is_pd_prefill_mode() && moe.w4a8_static_activation &&
++            prefill_expert_tp_ == 1 &&
++            util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false));
++      CHECK(std::filesystem::is_regular_file(std::filesystem::path(p) /
++                                             "provider-progress.json"));
++      moe.prefill_ragged_provider = p;
++    }
++    const int64_t experts_in_group =
++        args_.n_routed_experts() / (ep_size() / moe.routed_expert_tp);
++    moe.first_expert = (ep_group_ == nullptr ? 0 : ep_group_->rank()) /
++                       moe.routed_expert_tp * experts_in_group;
++    moe.prefill_direct_combine =
++        !moe.dense && is_pd_prefill_mode() &&
++        util::get_bool_env("XLLM_DSV41_PREFILL_W4A8_DIRECT_COMBINE", false);
+     moe.topk = args_.num_experts_per_tok();
+     moe.normalize = args_.norm_topk_prob();
+     moe.scale = args_.routed_scaling_factor();
+@@ -1592,6 +1760,14 @@
+       }
+       if (config.moe.expert_format ==
+           layer::DeepseekV41ExpertFormat::W4AFP8_MT) {
++        const int64_t parts = config.moe.routed_expert_tp;
++        const int64_t lane =
++            ep_group_ == nullptr ? 0 : ep_group_->rank() % parts;
++        // Both lanes cover the same experts. Alternate the larger aligned
++        // shard between layers to keep resident weights balanced across ranks.
++        const int64_t intermediate_rank = (lane + index) % parts;
++        const int64_t experts_in_group =
++            args_.n_routed_experts() / (ep_size() / parts);
+         if (config.moe.w4a8_static_activation) {
+           moe.expert_input_scale = {
+               checkpoint.int4_input_scale(ffn + "experts",
+@@ -1608,12 +1784,22 @@
+             checkpoint.int4_experts(ffn + "experts",
+                                     {"w1", "w3"},
+                                     config.moe.first_expert,
+-                                    args_.n_routed_experts() / ep_size());
++                                    experts_in_group,
++                                    intermediate_rank,
++                                    parts);
+         std::tie(moe.expert[1], moe.scale[1]) =
+             checkpoint.int4_experts(ffn + "experts",
+                                     {"w2"},
+                                     config.moe.first_expert,
+-                                    args_.n_routed_experts() / ep_size());
++                                    experts_in_group,
++                                    intermediate_rank,
++                                    parts);
++        if (parts == 2) {
++          LOG(INFO) << "V41_PREFILL_EXPERT_TP_ALIGNED layer=" << index
++                    << " shard=" << intermediate_rank
++                    << " width=" << moe.expert[1].size(2) * 2
++                    << " k128_groups=" << moe.scale[1].size(2);
++        }
+       } else {
+         constexpr std::array<const char*, 3> kExpertProjection = {
+             "w1", "w3", "w2"};
+@@ -1757,6 +1943,7 @@
+   bool shared_expert_tp_reduce_ = false;
+   bool bounded_replay_ = false;
+   bool skip_intermediate_ced_ = false;
++  bool prefill_indexer_radix_32768_ = false;
+   int64_t prefill_row_limit_ = layer::kDeepseekV41PrefillTileRows;
+   bool gate_cache_fp32_weight_ = false;
+   bool batched_decode_ = false;
+@@ -1767,6 +1954,7 @@
+   std::string mhc_dot_sinkhorn_path_;
+   std::string sparse_path_;
+   std::string indexer_aot_path_;
++  bool prefill_tiled_index_selection_ = false;
+   std::string engram_aot_path_;
+   std::string engram_hash_aot_path_;
+   layer::DeepseekV41ExpertFormat expert_format_ =
+@@ -1791,10 +1979,12 @@
+   bool full_decode_graph_ = false;
+   bool replicated_attention_ = false;
+   bool owner_attention_ = false;
++  int64_t prefill_expert_tp_ = 1;
+   bool owner_gather_outside_graph_ = false;
+   bool gather_bf16_bits_ = false;
+   bool direct_rope_table_ = false;
+   std::shared_ptr<layer::DeepseekV41DeepEpLlRuntime> deep_ep_ll_;
++  std::shared_ptr<layer::DeepseekV41DeepEpLlRuntime> normal_ep_;
+   // Graphs retain weight/cache pointers; destroy before model and Engram
+   // assets.
+   std::unique_ptr<layer::DeepseekV41DecodeGraph> decode_graph_;
+diff --git a/xllm/proto/completion.proto b/xllm/proto/completion.proto
+--- a/xllm/proto/completion.proto
++++ b/xllm/proto/completion.proto
+@@ -20,8 +20,9 @@
+ 
+ import "common.proto";
+ import "rec.proto";
+-
+-// Next ID: 44
++import "provider.proto";
++
++// Next ID: 50
+ message CompletionRequest {
+   // ID of the model to use. (required)
+   // You can use the ListModels endpoint to list available models.
+@@ -142,8 +143,16 @@
+   // default = false
+   optional bool include_stop_str_in_output = 42;
+ 
++  // Match the xLLM Service V2 CompletionRequest wire contract.
++  RequestCorrelation correlation = 43;
++  optional uint64 remaining_deadline_ms = 44;
++  optional uint64 first_event_retry_budget_ms = 45;
++  optional uint64 first_event_dispatch_margin_ms = 46;
++  ExecutionPlan execution_plan = 47;
++  string kv_namespace = 48;
++
+   // Request full-vocabulary log probabilities for token IDs at one generation step.
+-  repeated int32 logprob_token_ids = 43;
++  repeated int32 logprob_token_ids = 49;
+ }
+ 
+ message LogProbs {

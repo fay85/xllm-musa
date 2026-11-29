@@ -1,0 +1,24 @@
+--- a/xllm/core/layers/musa/deepseek_v41/attention_projection.h
++++ b/xllm/core/layers/musa/deepseek_v41/attention_projection.h
+@@ -239,6 +239,21 @@
+                               const torch::Tensor& table) const {
+     const torch::Tensor query =
+         q_b_.forward(qr).view({qr.size(0), heads_, head_dim_});
++    // The projection owns a fresh output. Rotate just its tail using the
++    // original FP32 kernel and the original Torch BF16 cast.
++    if (query.size(0) >= 1024 && query.size(0) <= 4096 &&
++        query.is_contiguous() && !query.requires_grad() &&
++        query.scalar_type() == torch::kBFloat16 &&
++        query.device().type() == torch::kPrivateUse1 && head_dim_ == 512 &&
++        table.size(1) == 64 &&
++        util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_ROPE_INPLACE_TAIL", false)) {
++      auto tail = query.narrow(-1, head_dim_ - table.size(1), table.size(1));
++      tail.copy_(apply_rope(tail, positions, table, /*inverse=*/false,
++                            /*direct=*/false, /*prefill_sliced_rope=*/false));
++      LOG_FIRST_N(INFO, 2) << "V41_PREFILL_QUERY_ROPE_INPLACE_TAIL rows="
++                           << query.size(0) << " heads=" << heads_;
++      return query;
++    }
+     return rope(query, positions, table, /*inverse=*/false);
+   }
+ 
