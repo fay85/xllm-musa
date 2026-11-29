@@ -1,5 +1,18 @@
 # DeepSeek V4.1 Flash 32k 双机场景的 4.3.8 实测配置
 
+## 新一对八卡主机的指南实测
+
+| 场景 | 指南负载 | 完整 F 未舍入均值 | 距严格线 |
+| --- | --- | --- | --- |
+| A | 32000/1，C1，4 暖＋128 条，rate inf，暖机后 flush | TTFT 1228.8004756710507 ms | +128.80047567105066 ms |
+| B | 32000/1000，最大并发 48，1 暖＋480 条，rate 2.8 | TPOT 23.5089074719968 ms/token | +3.5089074719967996 ms/token |
+
+两项均为 4.3.8、P8＋D8 的独立 F。A 使用同一稀疏索引 P ELF 的 Gate 权重缓存配置，B 使用逐点 mHC 和 q6 线性输出投影 D。B 客户端峰值为 48，实际 D 同时生成峰值为 2，按原客户端单列暖机。两项均未过严格线。A 在本机对的上一个完整 F 为 1229.9481738755276 ms。两轮原输入、正文散列和 native token 一致，缓存组本轮均值下降约 1.15 ms，暖后最小空闲显存下降 401 MiB，独立同配置重复证据仍缺。
+
+[A 的逐条匿名数据](prefill_gate_cache_guide_f_samples.json) · [B 的逐条匿名数据](decode_migrated_guide_f_samples.json)
+
+## 上一对主机的指南参考
+
 | 场景 | 指南负载 | 实测 F 均值 | 距严格目标 |
 | --- | --- | --- | --- |
 | A | 32000/1，最大并发 1，4 暖＋128 条，rate inf，暖机后 flush | TTFT 1249.807883 ms | 距 1100 ms +149.807883 ms |
@@ -7,7 +20,7 @@
 
 两轮分别使用各自的 xLLM 1P1D 实现，P 和 D 各八张卡，宿主 MUSA 为 4.3.8，权重为 W4AFP8-mt1017。各场景均完成完整指南 F 轮。表里的两套实载均待同配置独立 R。原客户端计分保留 128 条。A 的 124 条有正文样本均值为 1289.907974 ms，最慢为 1408.885655 ms。其余四条是经服务原生记录核实的 EOS-only 请求，真实首正文无可用时间。A 输出 1 token，TPOT 为 N/A。B 实际客户端峰值为 48，D 稳定生成峰值为 2。
 
-[角色摘要](measured_roles.json)记录最新实测角色的 ELF、启动参数和开关。A 在原 FP8 发送与 Indexer 的基础上启用查询 RoPE 的原位 warp 旋转，并修正奇数分量舍入。精确 32000/1 快筛中，相同 ELF 开启后平均减少 82.439330 ms。完整指南 F 与上一完整 F 的所有正文及 native token 一致，未舍入均值变化 -74.288343 ms。见 [A 正式逐条记录](prefill_formal_f_samples.json)。B 使用 pointwise mHC、MATE BF16→FP32 Gate 和 q6 线性输出投影。与此前完整 F 的 480 条同原序配对，正文和原生投机计数全部一致。平均 TPOT 从 24.310840 降到 23.597927 ms/token。其中首二正文间隔折合减少 0.208335 ms/token，第二正文后减少 0.504577 ms/token。B 原样负载中实际输入恰为 32000 的有 358 条，实际输出均为 1000 token。见 [B 正式逐条记录](decode_formal_f_samples.json)。
+[角色摘要](measured_roles.json)记录上一个窗口实测角色的 ELF、启动参数和开关。A 在原 FP8 发送与 Indexer 的基础上启用查询 RoPE 的原位 warp 旋转，并修正奇数分量舍入。精确 32000/1 快筛中，相同 ELF 开启后平均减少 82.439330 ms。完整指南 F 与上一完整 F 的所有正文及 native token 一致，未舍入均值变化 -74.288343 ms。见 [A 正式逐条记录](prefill_formal_f_samples.json)。B 使用 pointwise mHC、MATE BF16→FP32 Gate 和 q6 线性输出投影。与此前完整 F 的 480 条同原序配对，正文和原生投机计数全部一致。平均 TPOT 从 24.310840 降到 23.597927 ms/token。其中首二正文间隔折合减少 0.208335 ms/token，第二正文后减少 0.504577 ms/token。B 原样负载中实际输入恰为 32000 的有 358 条，实际输出均为 1000 token。见 [B 正式逐条记录](decode_formal_f_samples.json)。
 
 ## 复原 P 与 D 源码
 
@@ -126,3 +139,16 @@ python3 "$output_root/a-indexer-source/tools/musa_deepseek_v41/build_indexer_aot
 开启配置另完成 4 暖、128 条、C1、rate inf 和暖后 flush 的完整指南 F。原客户端均值 **1228.80047567 ms**，对应严格线差额 **+128.800475671 ms**。124 条有 SSE 正文，其中 122 条含可见字符。正文计时均值 1268.405631 ms，最慢 1376.298314 ms。4 条原生 EOS-only 的真实首正文仍为缺失。[逐条匿名数据](prefill_gate_cache_guide_f_samples.json)
 
 沿用 `prefill_16k_query_rope_sparse_picks` 同一编译产物，P 运行配置选 `A_P_QUERY_ROPE_SPARSE_GATECACHE`，D 用 `A_D`。
+
+## 24 卡 2P1D 前缀对照
+
+| 正测条数 | 1P1D TPOT | 2P1D TPOT | P1／P2 处理条数 |
+| --- | --- | --- | --- |
+| 6 | 20.196899 ms/token | 19.523833 ms/token | 3／3 |
+| 48 | 23.538735 ms/token | 24.157003 ms/token | 25／23 |
+
+每组独立一暖。两台 P 各用八张卡，D 保持一台八卡。同源 1P1D 的冻结文本、顺序与到达保持一致。按两个 P 的原生请求记录、D 原生终态和客户端 SSE 进行核对。
+48 条组实际客户端峰值 48，实际 D 同时生成峰值 2.0。
+
+本段的 24 卡对照与十六卡 480 条正式指南 F 分列。
+[同样本逐条匿名结果](decode_two_prefills_prefix_pairs.json)
