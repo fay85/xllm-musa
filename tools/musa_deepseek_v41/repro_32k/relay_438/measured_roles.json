@@ -114,8 +114,8 @@
           }
         },
         "d": {
-          "source_variant": "decode_mhc_pointwise",
-          "measured_elf_sha256": "e9889c0b81acac94aa41c9e4e1e81f92c1b6a9d64afbcf14fc2015d7efc208b9",
+          "source_variant": "decode_mhc_q6_linear_output",
+          "measured_elf_sha256": "0d5ec642606b7b8d798bc67cdd5f047a9e83c3d94d556d15ba97968f1ef0940b",
           "rank_count": 8,
           "arguments": {
             "enable_chunked_prefill": "true",
@@ -132,20 +132,29 @@
             "XLLM_DSV41_VERIFY_MHC_POINTWISE": "1",
             "XLLM_DSV41_PREFILL_QUERY_ONLY": "0",
             "XLLM_DSV41_DSPARK_NATIVE": "1",
-            "XLLM_DSV41_DS_REQUEST_GRAPH": "1"
+            "XLLM_DSV41_DS_REQUEST_GRAPH": "1",
+            "XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK": "1"
           }
         }
       },
-      "run": "SG438BFORMMHCPOINTF",
+      "run": "SG438BFORMWOAQ6F2",
       "phase": "F",
       "clean_independent_R_in_same_variant_verified": false,
       "measured": 480,
       "warmup": 1,
       "client_peak": 48,
       "decode_active_peak": 2,
-      "tpot_mean_ms_per_token": 24.31083954920518,
+      "tpot_mean_ms_per_token": 23.597926881209148,
       "TPOT_target_ms_per_token": 20,
-      "TPOT_diff_ms_per_token": 4.3108395492051805
+      "TPOT_diff_ms_per_token": 3.5979268812091476,
+      "previous_complete_F": {
+        "case": "SG438BFORMMHCPOINTF",
+        "source_variant": "decode_mhc_pointwise",
+        "D_ELF_sha256": "e9889c0b81acac94aa41c9e4e1e81f92c1b6a9d64afbcf14fc2015d7efc208b9",
+        "mean_TPOT_ms_per_token": 24.31083954920518
+      },
+      "paired_mean_delta_ms_per_token": -0.7129126679960331,
+      "actual_input_32000_count": 358
     }
   }
 }
