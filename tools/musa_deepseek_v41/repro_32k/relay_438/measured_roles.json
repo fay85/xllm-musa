@@ -1,0 +1,141 @@
+{
+  "measured_release": "4.3.8",
+  "model": "DeepSeek V4.1 Flash W4AFP8-mt1017",
+  "layout": "1P1D, eight devices per role",
+  "recorded_container_image_id": "sha256:1612b9c34896d7efb631975bf49542693c4c6d129554c63f32a31b13edc37337",
+  "scenarios": {
+    "A": {
+      "roles": {
+        "p": {
+          "source_variant": "prefill_16k_inplace_rope",
+          "measured_elf_sha256": "096e3d9b4eedcc7564860feeb0502d16643d6c819d777a1f6ebc46e59df89961",
+          "rank_count": 8,
+          "arguments": {
+            "enable_chunked_prefill": "true",
+            "max_tokens_per_chunk_for_prefill": "16384",
+            "max_tokens_per_batch": "16384",
+            "max_seqs_per_batch": "1",
+            "max_cache_size": "1795162112",
+            "num_speculative_tokens": "0",
+            "block_size": "128"
+          },
+          "selected_environment": {
+            "XLLM_DSV41_PREFILL_WIDE_ROWS": "16384",
+            "XLLM_DSV41_PD_PREFILL_SWA_HANDOFF_RESERVE": "1",
+            "XLLM_DSV41_PREFILL_QUERY_ROPE_INPLACE_TAIL": "1",
+            "XLLM_DSV41_GATE_BF16_FP32": "0",
+            "XLLM_DSV41_GATE_SIMT": "0",
+            "XLLM_DSV41_TARGET_ONLY_INTERMEDIATE_CED": "1",
+            "XLLM_DSV41_PREFILL_RAGGED_DIRECT_OUTPUT": "1",
+            "XLLM_DSV41_PREFILL_RAGGED_M256": "1",
+            "XLLM_DSV41_PREFILL_QUERY_ONLY": "1",
+            "XLLM_DSV41_PREFILL_TILED_INDEX_SELECTION": "1",
+            "XLLM_DSV41_PREFILL_INDEXER_RADIX_32768": "1",
+            "XLLM_DSV41_DSPARK_NATIVE": "1"
+          }
+        },
+        "d": {
+          "source_variant": "G32DRING1",
+          "measured_elf_sha256": "978ff27fae311cdf77b31c4ef55457f78692ef28d52fa237d1c066dc4cbb266f",
+          "rank_count": 8,
+          "arguments": {
+            "enable_chunked_prefill": "true",
+            "max_tokens_per_chunk_for_prefill": "256",
+            "max_tokens_per_batch": "13312",
+            "max_seqs_per_batch": "1",
+            "max_cache_size": "6442450944",
+            "num_speculative_tokens": "0",
+            "block_size": "128"
+          },
+          "selected_environment": {
+            "XLLM_DSV41_GATE_BF16_FP32": "0",
+            "XLLM_DSV41_GATE_SIMT": "1",
+            "XLLM_DSV41_PREFILL_QUERY_ONLY": "0",
+            "XLLM_DSV41_DSPARK_NATIVE": "0"
+          }
+        }
+      },
+      "run": "SG438ACAUSAL16FORMF",
+      "phase": "F",
+      "clean_independent_R_in_same_variant_verified": false,
+      "measured": 128,
+      "warmup": 4,
+      "client_peak": 1,
+      "ttft_mean_ms": 1427.970557204162,
+      "TTFT_target_ms": 1100,
+      "TTFT_diff_ms": 327.9705572041621,
+      "text_count": 124,
+      "text_statistics_ms": {
+        "mean": 1474.0026402751907,
+        "p50": 1463.2139204913983,
+        "p95": 1561.6082519030897,
+        "maximum": 1579.8128609894775
+      },
+      "eos_only_ordinals": [
+        57,
+        64,
+        84,
+        120
+      ],
+      "identical_text_in_comparison": 128,
+      "compared_prior_F_delta_ms": -2.831482937153851,
+      "tpot": null
+    },
+    "B": {
+      "roles": {
+        "p": {
+          "source_variant": "G32RAGP1",
+          "measured_elf_sha256": "6d73861f0da39b7f0e29157531d00420f953cf36daaa193a9bfecabb8576f417",
+          "rank_count": 8,
+          "arguments": {
+            "enable_chunked_prefill": "true",
+            "max_tokens_per_chunk_for_prefill": "8192",
+            "max_tokens_per_batch": "16384",
+            "max_seqs_per_batch": "1",
+            "max_cache_size": "1073741824",
+            "num_speculative_tokens": "5",
+            "block_size": "128"
+          },
+          "selected_environment": {
+            "XLLM_DSV41_GATE_BF16_FP32": "0",
+            "XLLM_DSV41_GATE_SIMT": "0",
+            "XLLM_DSV41_PREFILL_QUERY_ONLY": "0",
+            "XLLM_DSV41_DSPARK_NATIVE": "1"
+          }
+        },
+        "d": {
+          "source_variant": "decode_mhc_pointwise",
+          "measured_elf_sha256": "e9889c0b81acac94aa41c9e4e1e81f92c1b6a9d64afbcf14fc2015d7efc208b9",
+          "rank_count": 8,
+          "arguments": {
+            "enable_chunked_prefill": "true",
+            "max_tokens_per_chunk_for_prefill": "256",
+            "max_tokens_per_batch": "13312",
+            "max_seqs_per_batch": "2",
+            "max_cache_size": "6442450944",
+            "num_speculative_tokens": "5",
+            "block_size": "128"
+          },
+          "selected_environment": {
+            "XLLM_DSV41_GATE_BF16_FP32": "1",
+            "XLLM_DSV41_GATE_SIMT": "0",
+            "XLLM_DSV41_VERIFY_MHC_POINTWISE": "1",
+            "XLLM_DSV41_PREFILL_QUERY_ONLY": "0",
+            "XLLM_DSV41_DSPARK_NATIVE": "1",
+            "XLLM_DSV41_DS_REQUEST_GRAPH": "1"
+          }
+        }
+      },
+      "run": "SG438BFORMMHCPOINTF",
+      "phase": "F",
+      "clean_independent_R_in_same_variant_verified": false,
+      "measured": 480,
+      "warmup": 1,
+      "client_peak": 48,
+      "decode_active_peak": 2,
+      "tpot_mean_ms_per_token": 24.31083954920518,
+      "TPOT_target_ms_per_token": 20,
+      "TPOT_diff_ms_per_token": 4.3108395492051805
+    }
+  }
+}

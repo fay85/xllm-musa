@@ -1,0 +1,68 @@
+--- a/tools/musa_deepseek_v41/build_indexer_aot.py
++++ b/tools/musa_deepseek_v41/build_indexer_aot.py
+@@ -40,30 +40,35 @@
+     inner = tl.arange(0, 128)
+     valid_query_heads = query_heads < number_queries * 32
+     valid_keys = (key_columns < number_keys) & (key_columns < committed)
+-    query_tile = tl.load(
+-        query + query_heads[:, None] * 128 + inner[None, :],
+-        valid_query_heads[:, None],
+-        0.0,
+-    )
+-    key_tile = tl.load(
+-        keys + key_columns[None, :] * 128 + inner[:, None],
+-        valid_keys[None, :],
+-        0.0,
+-    )
+-    scores = tl.dot(query_tile, key_tile).to(tl.bfloat16).to(tl.float32)
+-    head_weights = tl.load(weights + query_heads, valid_query_heads, 0.0).to(tl.float32)
+-    weighted = (
+-        (tl.maximum(scores, 0.0) * head_weights[:, None]).to(tl.bfloat16).to(tl.float32)
+-    )
+-    reduced = (
+-        tl.sum(tl.reshape(weighted, (2, 32, 128)), axis=1)
+-        .to(tl.bfloat16)
+-        .to(tl.float32)
+-    )
+     rows = tl.program_id(0) * 2 + tl.arange(0, 2)
+     valid_rows = rows < number_queries
+     visible = tl.load(visible_lengths + rows, valid_rows, 0)
+-    reduced = tl.where(key_columns[None, :] < visible[:, None], reduced, float("-inf"))
++
++    # An entire CTA beyond both query rows' visible prefix has no valid score.
++    # Keep the full output ABI and the same arithmetic inside visible tiles.
++    reduced = tl.full((2, 128), float("-inf"), tl.float32)
++    if tl.program_id(1) * 128 < tl.max(visible, axis=0):
++        query_tile = tl.load(
++            query + query_heads[:, None] * 128 + inner[None, :],
++            valid_query_heads[:, None],
++            0.0,
++        )
++        key_tile = tl.load(
++            keys + key_columns[None, :] * 128 + inner[:, None],
++            valid_keys[None, :],
++            0.0,
++        )
++        scores = tl.dot(query_tile, key_tile).to(tl.bfloat16).to(tl.float32)
++        head_weights = tl.load(weights + query_heads, valid_query_heads, 0.0).to(tl.float32)
++        weighted = (
++            (tl.maximum(scores, 0.0) * head_weights[:, None]).to(tl.bfloat16).to(tl.float32)
++        )
++        reduced = (
++            tl.sum(tl.reshape(weighted, (2, 32, 128)), axis=1)
++            .to(tl.bfloat16)
++            .to(tl.float32)
++        )
++        reduced = tl.where(key_columns[None, :] < visible[:, None], reduced, float("-inf"))
+     tl.store(
+         output + rows[:, None] * number_keys + key_columns[None, :],
+         reduced,
+@@ -87,7 +92,7 @@
+     compiled = triton.compile(
+         ASTSource(indexer_score, signature=signature),
+         target=GPUTarget("musa", 31, 32),
+-        options={"num_warps": 8, "num_stages": 1},
++        options={"num_warps": 16, "num_stages": 1},
+     )
+     binary = compiled.asm["mubin"]
+     if isinstance(binary, tuple):
