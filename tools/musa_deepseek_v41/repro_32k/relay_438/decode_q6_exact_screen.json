@@ -40,5 +40,411 @@
       "every_body_and_native_spec_count_equal": true
     }
   ],
-  "internally_archived_comparison_sha256": "f618f9d8597e22eb5e36adf82ca4f6e8e8c37cb37df5bfaaa4f242c2ba0eb3b1"
+  "internally_archived_comparison_sha256": "f618f9d8597e22eb5e36adf82ca4f6e8e8c37cb37df5bfaaa4f242c2ba0eb3b1",
+  "longer_matched_prefix": {
+    "warm": 1,
+    "scored": 48,
+    "offered_client_peak": 48,
+    "active_decode_peak": 2,
+    "request_rate": 2.8,
+    "same_sse_body_and_native_spec_counters": true,
+    "formal": false,
+    "TPOT_before_after_ms_per_token": [
+      24.06913943670754,
+      23.630811911473973
+    ],
+    "steady_before_after_ms_per_token": [
+      17.939810758383384,
+      17.635520687437438
+    ],
+    "mean_TPOT_delta_ms_per_token": -0.43832752523356694,
+    "slowest_TPOT_on_ms_per_token": 31.7713637967968,
+    "internal_comparison_sha256": "8863e3e54e0b122b965f0ae5eb0a4938feb12fc3336aa810512f1d7217bf2508",
+    "samples": [
+      {
+        "ordinal": 1,
+        "actual_input": 32000,
+        "TPOT_off_ms": 20.896858785785785,
+        "TPOT_on_ms": 20.074025293293293,
+        "after_second_off_ms_per_token": 20.819614103103103,
+        "after_second_on_ms_per_token": 19.998188246246247
+      },
+      {
+        "ordinal": 2,
+        "actual_input": 32000,
+        "TPOT_off_ms": 15.789380036036036,
+        "TPOT_on_ms": 15.32296571971972,
+        "after_second_off_ms_per_token": 15.643357182182182,
+        "after_second_on_ms_per_token": 15.155414092092093
+      },
+      {
+        "ordinal": 3,
+        "actual_input": 31690,
+        "TPOT_off_ms": 28.936394252252253,
+        "TPOT_on_ms": 27.63803121121121,
+        "after_second_off_ms_per_token": 15.576859713713713,
+        "after_second_on_ms_per_token": 14.73053936036036
+      },
+      {
+        "ordinal": 4,
+        "actual_input": 32000,
+        "TPOT_off_ms": 25.883383854854856,
+        "TPOT_on_ms": 18.049194528528528,
+        "after_second_off_ms_per_token": 12.837015682682683,
+        "after_second_on_ms_per_token": 14.940040020020021
+      },
+      {
+        "ordinal": 5,
+        "actual_input": 32000,
+        "TPOT_off_ms": 25.135110521521522,
+        "TPOT_on_ms": 20.23081867767768,
+        "after_second_off_ms_per_token": 15.217058532532533,
+        "after_second_on_ms_per_token": 14.749523875875877
+      },
+      {
+        "ordinal": 6,
+        "actual_input": 32000,
+        "TPOT_off_ms": 26.943161517517517,
+        "TPOT_on_ms": 28.618352868868868,
+        "after_second_off_ms_per_token": 19.271337881881884,
+        "after_second_on_ms_per_token": 18.404806835835835
+      },
+      {
+        "ordinal": 7,
+        "actual_input": 32581,
+        "TPOT_off_ms": 22.373685625625626,
+        "TPOT_on_ms": 15.03432455055055,
+        "after_second_off_ms_per_token": 15.230116088088089,
+        "after_second_on_ms_per_token": 14.914965405405406
+      },
+      {
+        "ordinal": 8,
+        "actual_input": 31158,
+        "TPOT_off_ms": 18.09688706106106,
+        "TPOT_on_ms": 24.60206483083083,
+        "after_second_off_ms_per_token": 15.12733858958959,
+        "after_second_on_ms_per_token": 14.766374010010011
+      },
+      {
+        "ordinal": 9,
+        "actual_input": 31585,
+        "TPOT_off_ms": 25.90101998998999,
+        "TPOT_on_ms": 22.383170074074073,
+        "after_second_off_ms_per_token": 15.406481293293295,
+        "after_second_on_ms_per_token": 15.220533069069068
+      },
+      {
+        "ordinal": 10,
+        "actual_input": 32000,
+        "TPOT_off_ms": 24.941374567567568,
+        "TPOT_on_ms": 19.935163492492492,
+        "after_second_off_ms_per_token": 20.454437150150152,
+        "after_second_on_ms_per_token": 19.821237713713714
+      },
+      {
+        "ordinal": 11,
+        "actual_input": 32000,
+        "TPOT_off_ms": 28.03066738138138,
+        "TPOT_on_ms": 28.802992485485486,
+        "after_second_off_ms_per_token": 18.476872367367367,
+        "after_second_on_ms_per_token": 16.299751324324326
+      },
+      {
+        "ordinal": 12,
+        "actual_input": 31849,
+        "TPOT_off_ms": 28.876643214214216,
+        "TPOT_on_ms": 26.45335326826827,
+        "after_second_off_ms_per_token": 21.525483420420418,
+        "after_second_on_ms_per_token": 21.28272637137137
+      },
+      {
+        "ordinal": 13,
+        "actual_input": 32000,
+        "TPOT_off_ms": 28.22042511911912,
+        "TPOT_on_ms": 21.0989255015015,
+        "after_second_off_ms_per_token": 15.13438983983984,
+        "after_second_on_ms_per_token": 15.02150715015015
+      },
+      {
+        "ordinal": 14,
+        "actual_input": 31915,
+        "TPOT_off_ms": 19.999886136136137,
+        "TPOT_on_ms": 20.22780605905906,
+        "after_second_off_ms_per_token": 19.87795552152152,
+        "after_second_on_ms_per_token": 19.33718295095095
+      },
+      {
+        "ordinal": 15,
+        "actual_input": 32000,
+        "TPOT_off_ms": 16.27630374874875,
+        "TPOT_on_ms": 16.029377952952952,
+        "after_second_off_ms_per_token": 16.183881066066068,
+        "after_second_on_ms_per_token": 15.940964998998998
+      },
+      {
+        "ordinal": 16,
+        "actual_input": 32000,
+        "TPOT_off_ms": 24.223956623623625,
+        "TPOT_on_ms": 20.5074455975976,
+        "after_second_off_ms_per_token": 19.629851392392393,
+        "after_second_on_ms_per_token": 19.388478326326325
+      },
+      {
+        "ordinal": 17,
+        "actual_input": 31972,
+        "TPOT_off_ms": 32.943551992992994,
+        "TPOT_on_ms": 25.029733342342343,
+        "after_second_off_ms_per_token": 20.26464993893894,
+        "after_second_on_ms_per_token": 21.610550864864866
+      },
+      {
+        "ordinal": 18,
+        "actual_input": 32000,
+        "TPOT_off_ms": 18.37040334034034,
+        "TPOT_on_ms": 24.303966606606608,
+        "after_second_off_ms_per_token": 15.313244857857859,
+        "after_second_on_ms_per_token": 15.141972647647647
+      },
+      {
+        "ordinal": 19,
+        "actual_input": 32000,
+        "TPOT_off_ms": 17.52025649149149,
+        "TPOT_on_ms": 22.66086223123123,
+        "after_second_off_ms_per_token": 17.356576646646648,
+        "after_second_on_ms_per_token": 17.171517223223223
+      },
+      {
+        "ordinal": 20,
+        "actual_input": 31954,
+        "TPOT_off_ms": 23.59569047747748,
+        "TPOT_on_ms": 26.705587982982983,
+        "after_second_off_ms_per_token": 18.260709992992993,
+        "after_second_on_ms_per_token": 17.853762243243242
+      },
+      {
+        "ordinal": 21,
+        "actual_input": 32000,
+        "TPOT_off_ms": 32.35768423123123,
+        "TPOT_on_ms": 23.82242372972973,
+        "after_second_off_ms_per_token": 17.439316075075073,
+        "after_second_on_ms_per_token": 19.595913357357357
+      },
+      {
+        "ordinal": 22,
+        "actual_input": 32000,
+        "TPOT_off_ms": 21.34938592092092,
+        "TPOT_on_ms": 25.570217846846848,
+        "after_second_off_ms_per_token": 20.4982687997998,
+        "after_second_on_ms_per_token": 20.08155367967968
+      },
+      {
+        "ordinal": 23,
+        "actual_input": 32000,
+        "TPOT_off_ms": 21.447404484484483,
+        "TPOT_on_ms": 25.327070927927927,
+        "after_second_off_ms_per_token": 15.285464615615616,
+        "after_second_on_ms_per_token": 15.028379674674675
+      },
+      {
+        "ordinal": 24,
+        "actual_input": 31921,
+        "TPOT_off_ms": 20.951757656656657,
+        "TPOT_on_ms": 25.856809304304303,
+        "after_second_off_ms_per_token": 18.634343445445445,
+        "after_second_on_ms_per_token": 18.28367787987988
+      },
+      {
+        "ordinal": 25,
+        "actual_input": 31901,
+        "TPOT_off_ms": 19.75392801001001,
+        "TPOT_on_ms": 21.789365462462463,
+        "after_second_off_ms_per_token": 19.63194560960961,
+        "after_second_on_ms_per_token": 19.276374755755757
+      },
+      {
+        "ordinal": 26,
+        "actual_input": 32000,
+        "TPOT_off_ms": 24.26911004804805,
+        "TPOT_on_ms": 22.871772981981984,
+        "after_second_off_ms_per_token": 15.197472657657658,
+        "after_second_on_ms_per_token": 15.237947378378378
+      },
+      {
+        "ordinal": 27,
+        "actual_input": 32000,
+        "TPOT_off_ms": 27.02075402202202,
+        "TPOT_on_ms": 19.695948167167167,
+        "after_second_off_ms_per_token": 19.889609352352355,
+        "after_second_on_ms_per_token": 19.55964648848849
+      },
+      {
+        "ordinal": 28,
+        "actual_input": 32000,
+        "TPOT_off_ms": 18.574397707707707,
+        "TPOT_on_ms": 26.191787178178178,
+        "after_second_off_ms_per_token": 15.39961586886887,
+        "after_second_on_ms_per_token": 14.899453805805805
+      },
+      {
+        "ordinal": 29,
+        "actual_input": 31823,
+        "TPOT_off_ms": 27.017813975975976,
+        "TPOT_on_ms": 30.1678891001001,
+        "after_second_off_ms_per_token": 20.969483326326326,
+        "after_second_on_ms_per_token": 20.602129066066066
+      },
+      {
+        "ordinal": 30,
+        "actual_input": 32000,
+        "TPOT_off_ms": 23.014445027027026,
+        "TPOT_on_ms": 25.997986685685685,
+        "after_second_off_ms_per_token": 15.207773428428428,
+        "after_second_on_ms_per_token": 15.057472622622623
+      },
+      {
+        "ordinal": 31,
+        "actual_input": 32000,
+        "TPOT_off_ms": 20.142439104104103,
+        "TPOT_on_ms": 25.061654508508507,
+        "after_second_off_ms_per_token": 15.085724207207209,
+        "after_second_on_ms_per_token": 14.612024613613613
+      },
+      {
+        "ordinal": 32,
+        "actual_input": 32000,
+        "TPOT_off_ms": 23.075688777777778,
+        "TPOT_on_ms": 20.194013484484483,
+        "after_second_off_ms_per_token": 20.405323100100098,
+        "after_second_on_ms_per_token": 20.079411705705706
+      },
+      {
+        "ordinal": 33,
+        "actual_input": 32000,
+        "TPOT_off_ms": 28.594368048048047,
+        "TPOT_on_ms": 25.053321085085084,
+        "after_second_off_ms_per_token": 22.188285376376378,
+        "after_second_on_ms_per_token": 21.52006649149149
+      },
+      {
+        "ordinal": 34,
+        "actual_input": 32000,
+        "TPOT_off_ms": 31.78757635935936,
+        "TPOT_on_ms": 31.291960948948947,
+        "after_second_off_ms_per_token": 20.026150391391393,
+        "after_second_on_ms_per_token": 21.354640896896896
+      },
+      {
+        "ordinal": 35,
+        "actual_input": 32000,
+        "TPOT_off_ms": 30.772380274274273,
+        "TPOT_on_ms": 27.344174336336337,
+        "after_second_off_ms_per_token": 21.441288699699697,
+        "after_second_on_ms_per_token": 20.9957057967968
+      },
+      {
+        "ordinal": 36,
+        "actual_input": 32000,
+        "TPOT_off_ms": 27.50508536036036,
+        "TPOT_on_ms": 21.83235492992993,
+        "after_second_off_ms_per_token": 19.938230815815814,
+        "after_second_on_ms_per_token": 19.653853707707707
+      },
+      {
+        "ordinal": 37,
+        "actual_input": 32000,
+        "TPOT_off_ms": 30.16110514914915,
+        "TPOT_on_ms": 22.366560447447448,
+        "after_second_off_ms_per_token": 22.265194384384383,
+        "after_second_on_ms_per_token": 21.887463682682682
+      },
+      {
+        "ordinal": 38,
+        "actual_input": 32000,
+        "TPOT_off_ms": 21.61065933733734,
+        "TPOT_on_ms": 31.113519883883885,
+        "after_second_off_ms_per_token": 21.492158944944947,
+        "after_second_on_ms_per_token": 21.11555364964965
+      },
+      {
+        "ordinal": 39,
+        "actual_input": 32000,
+        "TPOT_off_ms": 28.174583741741742,
+        "TPOT_on_ms": 31.7713637967968,
+        "after_second_off_ms_per_token": 18.034088217217217,
+        "after_second_on_ms_per_token": 17.63104379279279
+      },
+      {
+        "ordinal": 40,
+        "actual_input": 32000,
+        "TPOT_off_ms": 30.435100321321322,
+        "TPOT_on_ms": 22.704596002002003,
+        "after_second_off_ms_per_token": 15.231992417417418,
+        "after_second_on_ms_per_token": 14.991627855855855
+      },
+      {
+        "ordinal": 41,
+        "actual_input": 31955,
+        "TPOT_off_ms": 21.13376283783784,
+        "TPOT_on_ms": 21.607402620620622,
+        "after_second_off_ms_per_token": 17.678637473473476,
+        "after_second_on_ms_per_token": 17.252605224224226
+      },
+      {
+        "ordinal": 42,
+        "actual_input": 32000,
+        "TPOT_off_ms": 18.876178918918917,
+        "TPOT_on_ms": 22.153028722722723,
+        "after_second_off_ms_per_token": 15.330454819819819,
+        "after_second_on_ms_per_token": 14.915309921921923
+      },
+      {
+        "ordinal": 43,
+        "actual_input": 32000,
+        "TPOT_off_ms": 25.922341250250252,
+        "TPOT_on_ms": 29.241926697697696,
+        "after_second_off_ms_per_token": 17.32875225825826,
+        "after_second_on_ms_per_token": 17.102676731731734
+      },
+      {
+        "ordinal": 44,
+        "actual_input": 32000,
+        "TPOT_off_ms": 19.92134187187187,
+        "TPOT_on_ms": 24.086427844844845,
+        "after_second_off_ms_per_token": 19.780141603603603,
+        "after_second_on_ms_per_token": 19.38465581781782
+      },
+      {
+        "ordinal": 45,
+        "actual_input": 32000,
+        "TPOT_off_ms": 25.804468383383384,
+        "TPOT_on_ms": 25.085447655655656,
+        "after_second_off_ms_per_token": 18.82775634934935,
+        "after_second_on_ms_per_token": 18.255885074074072
+      },
+      {
+        "ordinal": 46,
+        "actual_input": 32000,
+        "TPOT_off_ms": 16.972206023023023,
+        "TPOT_on_ms": 21.48816475075075,
+        "after_second_off_ms_per_token": 15.143998851851853,
+        "after_second_on_ms_per_token": 14.83569377077077
+      },
+      {
+        "ordinal": 47,
+        "actual_input": 31904,
+        "TPOT_off_ms": 28.637156386386387,
+        "TPOT_on_ms": 22.651611138138136,
+        "after_second_off_ms_per_token": 20.031785736736737,
+        "after_second_on_ms_per_token": 16.698832584584586
+      },
+      {
+        "ordinal": 48,
+        "actual_input": 29091,
+        "TPOT_off_ms": 17.080528994994996,
+        "TPOT_on_ms": 18.232009237237236,
+        "after_second_off_ms_per_token": 15.120428314314315,
+        "after_second_on_ms_per_token": 14.845356240240239
+      }
+    ]
+  }
 }
