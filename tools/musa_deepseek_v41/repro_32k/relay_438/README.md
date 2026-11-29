@@ -2,12 +2,12 @@
 
 | 场景 | 指南负载 | 实测 F 均值 | 距严格目标 |
 | --- | --- | --- | --- |
-| A | 32000/1，最大并发 1，4 暖＋128 条，rate inf，暖机后 flush | TTFT 1324.096226 ms | 高于 1100 ms 224.096226 ms |
+| A | 32000/1，最大并发 1，4 暖＋128 条，rate inf，暖机后 flush | TTFT 1249.807883 ms | 距 1100 ms +149.807883 ms |
 | B | 32000/1000，最大并发 48，1 暖＋480 条，rate 2.8 | TPOT 23.597927 ms/token | 高于 20 ms/token 3.597927 ms/token |
 
-两轮分别使用各自的 xLLM 1P1D 实现，P 和 D 各八张卡，宿主 MUSA 为 4.3.8，权重为 W4AFP8-mt1017。各场景均完成完整指南 F 轮。表里的两套实载均待同配置独立 R。原客户端计分保留 128 条。A 的 124 条有正文样本均值为 1366.591645 ms，最慢为 1472.120672 ms。其余四条是经服务原生记录核实的 EOS-only 请求，真实首正文无可用时间。A 输出 1 token，TPOT 为 N/A。B 实际客户端峰值为 48，D 稳定生成峰值为 2。
+两轮分别使用各自的 xLLM 1P1D 实现，P 和 D 各八张卡，宿主 MUSA 为 4.3.8，权重为 W4AFP8-mt1017。各场景均完成完整指南 F 轮。表里的两套实载均待同配置独立 R。原客户端计分保留 128 条。A 的 124 条有正文样本均值为 1289.907974 ms，最慢为 1408.885655 ms。其余四条是经服务原生记录核实的 EOS-only 请求，真实首正文无可用时间。A 输出 1 token，TPOT 为 N/A。B 实际客户端峰值为 48，D 稳定生成峰值为 2。
 
-[角色摘要](measured_roles.json)记录四个实测 ELF 哈希、关键启动参数和若干生效开关。A 的输出 RoPE、全块 Indexer 与 16K 发送端 FP8 组合与先前完整 F 在 128 条中逐条保持正文和 native token ID 一致，原客户端均值下降 103.874331 ms。全部 124 条有正文样本均改善，仍超过 1100 ms。见 [正式逐条记录](prefill_formal_f_samples.json)。B 使用 pointwise mHC、MATE BF16→FP32 Gate 和 q6 线性输出投影。与此前完整 F 的 480 条同原序配对，正文和原生投机计数全部一致。平均 TPOT 从 24.310840 降到 23.597927 ms/token。其中首二正文间隔折合减少 0.208335 ms/token，第二正文后减少 0.504577 ms/token。B 原样负载中实际输入恰为 32000 的有 358 条，实际输出均为 1000 token。见 [B 正式逐条记录](decode_formal_f_samples.json)。
+[角色摘要](measured_roles.json)记录最新实测角色的 ELF、启动参数和开关。A 在原 FP8 发送与 Indexer 的基础上启用查询 RoPE 的原位 warp 旋转，并修正奇数分量舍入。精确 32000/1 快筛中，相同 ELF 开启后平均减少 82.439330 ms。完整指南 F 与上一完整 F 的所有正文及 native token 一致，未舍入均值变化 -74.288343 ms。见 [A 正式逐条记录](prefill_formal_f_samples.json)。B 使用 pointwise mHC、MATE BF16→FP32 Gate 和 q6 线性输出投影。与此前完整 F 的 480 条同原序配对，正文和原生投机计数全部一致。平均 TPOT 从 24.310840 降到 23.597927 ms/token。其中首二正文间隔折合减少 0.208335 ms/token，第二正文后减少 0.504577 ms/token。B 原样负载中实际输入恰为 32000 的有 358 条，实际输出均为 1000 token。见 [B 正式逐条记录](decode_formal_f_samples.json)。
 
 ## 复原 P 与 D 源码
 
@@ -16,7 +16,7 @@
 ```bash
 repo=$(git rev-parse --show-toplevel)
 pkg="$repo/tools/musa_deepseek_v41/repro_32k/relay_438"
-python3 "$pkg/replay_sources.py" "$repo" prefill_16k_fp8_ep_sender "$output_root/a-p-source"
+python3 "$pkg/replay_sources.py" "$repo" prefill_16k_query_rope_r2 "$output_root/a-p-source"
 python3 "$pkg/replay_sources.py" "$repo" decode_mhc_q6_linear_output "$output_root/b-d-source"
 python3 "$pkg/../build.py" G32DRING1 "$output_root/a-d-source"
 python3 "$pkg/../build.py" G32RAGP1 "$output_root/b-p-source"
@@ -27,16 +27,16 @@ A 的 16384 P 和 B 的 mHC／q6 线性投影 D 使用固定 amd64 镜像内的 
 源码重放后，在任意本机复核记录的文件：
 
 ```bash
-python3 "$pkg/rebuild_verified.py" prefill_16k_fp8_ep_sender \
+python3 "$pkg/rebuild_verified.py" prefill_16k_query_rope_r2 \
   --mode sources --source "$output_root/a-p-source"
 ```
 
 实际编译需要原归档 CMake/Ninja 图、生成代码、vcpkg 依赖及兼容层。先把它们放进隔离副本，路径沿用归档图。将已复原源码放到副本的对应位置，在固定镜像内把它挂载为 `/workspace/xllm-mt-main`。依赖归档还提供 PyTorch/torch_musa 和 tvm_ffi 的历史 Ninja 路径绑定、MUSA 映射器及编译包装器。容器按 CPU 构建配置启动，不映射设备。按顺序使用新输出目录做 dry-run 和实际编译：
 
 ```bash
-/opt/venv/bin/python "$pkg/rebuild_verified.py" prefill_16k_fp8_ep_sender \
+/opt/venv/bin/python "$pkg/rebuild_verified.py" prefill_16k_query_rope_r2 \
   --mode dry-run --compatibility-header "$compat_header" --output "$dry_output"
-/opt/venv/bin/python "$pkg/rebuild_verified.py" prefill_16k_fp8_ep_sender \
+/opt/venv/bin/python "$pkg/rebuild_verified.py" prefill_16k_query_rope_r2 \
   --mode build --compatibility-header "$compat_header" --output "$build_output"
 ```
 
@@ -46,7 +46,7 @@ B 分别使用 `decode_mhc_pointwise` 或 `decode_mhc_q6_linear_output`。脚本
 
 ## 复原八 rank 启动参数
 
-[角色模板](verified_role_templates.json)保留实测 argv、并行与容量参数、全部环境开关和逐 rank 端口。A 用 `A_P`、`A_D`，当前 B 完整 F 用 `B_P`、`B_D_Q6_LINEAR`。历史 mHC 完整 F 用同一个 `B_P` 和 `B_D`。同一轮两端配置同一模型版本和 etcd namespace，分别填写现场地址、接口、容器内挂载及各自的 ELF。每次独立启动使用新的 namespace 和日志目录。
+[角色模板](verified_role_templates.json)保留实测 argv、并行与容量参数、全部环境开关和逐 rank 端口。A 最新正式 F 用 `A_P_QUERY_ROPE_R2`、`A_D`，上一完整 F 用 `A_P`、`A_D`，当前 B 完整 F 用 `B_P`、`B_D_Q6_LINEAR`。历史 mHC 完整 F 用同一个 `B_P` 和 `B_D`。同一轮两端配置同一模型版本和 etcd namespace，分别填写现场地址、接口、容器内挂载及各自的 ELF。每次独立启动使用新的 namespace 和日志目录。
 
 ```bash
 python3 "$pkg/render_verified_role.py" A_P --describe-bindings

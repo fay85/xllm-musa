@@ -2709,6 +2709,72 @@
         "xllm/models/llm/musa/deepseek_v41_dspark_native.h": "162e1e12fab479f68705718814c58ccef4a8fc17132a0c4c2ffb35de31411b35",
         "xllm/models/llm/musa/deepseek_v41_native.h": "eda0119407e5a0983eddb6c49577b2c88bd3b9ecaa484f0b518f7d09ede17cb0"
       }
+    },
+    "prefill_16k_query_rope_r2": {
+      "measured_ELF_sha256": "b4c0147e25f86d2da635ab898efca147845b8f2c796bda18abd9b273baa2d395",
+      "measured_builder_image_id": "sha256:1612b9c34896d7efb631975bf49542693c4c6d129554c63f32a31b13edc37337",
+      "patches": [
+        {
+          "file": "A_P_16K.patch",
+          "sha256": "44b308f229fae6ef2aaa095437667cf3294b29c90e26f5047517c2463bb11faf"
+        },
+        {
+          "file": "A_query_rope_inplace_tail.patch",
+          "sha256": "bcc5dfd0ec8160caba1356dd18ecff879d614abe66f7daa02236d3dca3891b02"
+        },
+        {
+          "file": "A_indexer_all_blocks.patch",
+          "sha256": "df05d2fa35afec0d7af33c7fa0bc346cb2cb5e90e828860afbf9f4727d8ecf35"
+        },
+        {
+          "file": "A_output_rope_warp.patch",
+          "sha256": "53d24bb6c10373660ce7d94068da82654f39b9269cfad18e0ec7806da74a9670"
+        },
+        {
+          "file": "A_16k_fp8_ep_sender.patch",
+          "sha256": "5173f8a2e1c0b02f9ea6461c1b8e6486b394bda68bfc35ae9437ec3ad61187e3"
+        },
+        {
+          "file": "A_query_rope_warp_rounding_r2.patch",
+          "sha256": "a598499572a2f375b3531b226aa7e5a1d53e11676195449b8b720a65010925a8"
+        }
+      ],
+      "source_count": 2471,
+      "source_tree": "918a674e7ae05130a743bdac1ddc85b3cefa1b7b",
+      "variant_source_sha256": {
+        "xllm/core/distributed_runtime/master.cpp": "be2319f89297350d484b8ee1f64684743bb0d362e3b2dcad9dd2a7acf3e66135",
+        "xllm/core/framework/kv_cache/kv_cache_estimation.cpp": "3fa288d3fa4e4adbe6d1030f9a81dcfb94bd4dc7b3a10a41330243160d7c7b8b",
+        "xllm/core/framework/request/request.cpp": "ee2d64657e9f02b47ccdbc71cf1a582afb32e8827daaee9341c26678f8b1737e",
+        "xllm/core/kernels/musa/deepseek_v41_mhc_prenorm.cpp": "8bf94ec8cf93879553e1129801797d926901cbec86a7be3161ea6bc32f2b8787",
+        "xllm/core/kernels/musa/deepseek_v41_mhc_prenorm_reduce.cu": "18f4d722cc0b198d27be6cc382ecac0637d6d41d1041c9c1a1a7fbc8f40ab4a6",
+        "xllm/core/kernels/musa/deepseek_v41_w4a8.cu": "19fb973cfb0fd8d4c64305d0972975364fe08062b6744faea3f04a09e629d37c",
+        "xllm/core/kernels/musa/deepseek_v41_w4a8.h": "5c9d4c2604b47f8d2982f85df08e5822c6458aa938135a9ac608fe94a62b37f1",
+        "xllm/core/kernels/musa/deepseek_v41_w4a8_gemm.cpp": "86726f8973712ce46748492daafed196c16f9dfcede2c78fd401b47696c50077",
+        "xllm/core/kernels/musa/deepseek_v4_dsa_cache_ops.cu": "3886443c308adbd6dfbd65a22c17967b404d62495fca7ac15798c4ba639c91e4",
+        "xllm/core/kernels/musa/deepseek_v4_dsa_rope.cu": "d657ea7b7d3c631208401c205f36a04fd6e6b8b08d6615b69bc4a8cc838235e8",
+        "xllm/core/kernels/musa/deepseek_v4_dsa_rope.h": "b2968886ac3c0c7f7268b7001646ddda94881940e9d0636af1b76ad0524c69a0",
+        "xllm/core/layers/musa/deepseek_v41/attention.h": "8c8f675d1374ec4e69c8db2ba9b7855756c35df3fdfbd3706cf99b0f52a73fae",
+        "xllm/core/layers/musa/deepseek_v41/attention_projection.h": "67e90c44a921c53b583487ad80640b092101db08250f45abd45c18142706e7bc",
+        "xllm/core/layers/musa/deepseek_v41/decode_capacity.h": "814d25f8472b3e75ad65f082184367248c55f52a9be6f4c8e8a3671d4cd50533",
+        "xllm/core/layers/musa/deepseek_v41/decode_graph.h": "0b04a3cdead1da365fd90b47b411341858a5588a9a949b282cc29c0cb809436a",
+        "xllm/core/layers/musa/deepseek_v41/decoder.h": "a97f8abd151d2dbc12027c06f1308926f8bb8afead579b75b7e0d079a28092a7",
+        "xllm/core/layers/musa/deepseek_v41/deep_ep_ll_runtime.h": "dce799dfac86f4f2c8720b705f82fd52bd736a1ac9d4bb3b10652124b887c83b",
+        "xllm/core/layers/musa/deepseek_v41/draft_graph.h": "222b5c898de09678d4707517463492c57f77bd9c1879857485fc8e54e99bf969",
+        "xllm/core/layers/musa/deepseek_v41/draft_model.h": "2e74d2e0afab4ebc011a844852a8791c13ccdf535a96a74c925fa91ee8e9e5b7",
+        "xllm/core/layers/musa/deepseek_v41/indexer.h": "09da41b402fdfdb98b7e3aec22366e542806bd76ebb72d83048418d2d466a5d0",
+        "xllm/core/layers/musa/deepseek_v41/moe.h": "7b1d5f78d0cc91cb611551f442fad0b254fa560af451efe4ad24ffa8a62bbc00",
+        "xllm/core/layers/musa/deepseek_v41/normal_transport.h": "0938ee4dd353a32667b231924592a06b1a646c333ea460cc0a7d3fd4460b14da",
+        "xllm/core/layers/musa/deepseek_v41/prefill_tail.h": "7a090e6bd8bc9484d6ba52f54cba94b3cc337dfd2606b3644384d80be81e7133",
+        "xllm/core/layers/musa/deepseek_v41/text_model.h": "c2e58f6fcdea46df1bd5bf5f8606e4741990f67dc9acbbba9b90c69a6d0a5490",
+        "xllm/core/layers/musa/deepseek_v41/w4a8_experts.h": "2f7de4b2ebe0cf091a8fd53ea5edd4ed7b0e9e7d6f8988141b8d0a51bfa1aaf0",
+        "xllm/core/runtime/dflash/dflash_worker_impl.cpp": "c224fdeb9c58028351a802558b73aecae8482133270143f28a4b65a252a0593b",
+        "xllm/core/runtime/llm_worker_impl.cpp": "b52b860a586cd25408b65198ff15ba9e7384f96da64aa6c3233b1b37998d94b4",
+        "xllm/core/runtime/worker_impl.h": "667b37e61b53918cf4346c0e35fe85f218c21ab500193e160bd1526d32ca8d28",
+        "xllm/core/scheduler/scheduler_policy.cpp": "70f50351d705f4dcbe741c0ed487ca56963c4c849ecba9be1ad277d5705b5e6a",
+        "xllm/models/llm/musa/deepseek_v41_checkpoint.h": "ffdfdcc5201fd182cc2e8a29d678e534114ac4194c2a0169b447d839cb8e564f",
+        "xllm/models/llm/musa/deepseek_v41_dspark_native.h": "162e1e12fab479f68705718814c58ccef4a8fc17132a0c4c2ffb35de31411b35",
+        "xllm/models/llm/musa/deepseek_v41_native.h": "8355fde9511fce5ff5a9116f70b89b633ed9814016f494ea7b5939f59c5efe56"
+      }
     }
   }
 }
