@@ -55,6 +55,28 @@ python3 "$pkg/render_verified_role.py" A_P --bindings "$a_p_assets_json" --outpu
 
 按第一条命令列出的键填写每角色的 JSON 绑定。容器内可加 `--verify-assets`，核对 ELF、tokenizer、Router 预初始化库和相关挂载。对已单独验收的重编 ELF，可用 `--rebuilt-elf-sha256` 记录它的实载哈希。`COMPILE_CACHE` 是编译缓存，模型请求仍用模板中的零 prefix 配置。渲染文件供相应 4.3.8 归档角色启动器读取。各场景 Router 的原始配置及启动器在当轮归档中提供。
 
+## 启动已记录的 1P1D 角色
+
+A 用 `A_P_QUERY_ROPE_R2` 和 `A_D`。B 用 `B_P` 和 `B_D_Q6_LINEAR`。先以相同 `NAMESPACE`、P/D 地址和对应模板分别渲染角色。每台在已核验的固定镜像内挂载角色绑定列出的模型、动态库和工作目录。在 D 容器另提供归档控制面目录，A 另提供 legacy Router 构建目录。目录内保留原来的 `bin` 和 `lib` 层级。B 的 Router、A 的 legacy Router、两者使用的 etcd 和 tokenizer 相关文件会在启动前验 SHA。
+
+在 D 的独立 CPU 控制面容器运行，A 另外传入 `--legacy-root "$legacy_router_root"`。
+
+```bash
+python3 "$pkg/run_verified_role.py" control --config "$decode_config" \
+  --control-root "$control_root" --output "$control_log_dir" --stop-at "$lease_end"
+```
+
+然后分别在 P 和 D 各自的八卡角色容器运行。将 `role_config` 分别设为该机的 P 或 D 绑定，给各机使用自己的新日志目录。进程会先等对应控制面就绪，再启动八个 rank。
+
+```bash
+python3 "$pkg/run_verified_role.py" ranks --config "$role_config" \
+  --output "$role_log_dir" --stop-at "$lease_end"
+```
+
+`lease_end` 为带时区的 ISO 时间。到期或收到退出信号时，启动器只收口自己创建的进程。B 使用归档里 6000000 ms 的 Router 时间限制，应给控制面预留足够启动、测试和正常退出时间。加 `--plan-only` 可在起任何进程前检查 argv、环境和资产哈希。新入口已与 A、B 正式原件中的控制面 argv 和每机八 rank 的 argv、环境逐字段离线对照。本轮正式成绩来自原现场控制器。
+
+正式测试需用交付时冻结的文本、顺序及客户端。A 为 32000/1 C1，4 暖＋128 条，rate inf，暖机后 flush，保留原 EOS 处理。B 为 32000/1000，1 暖＋480 条，rate 2.8，最大并发 48。父目录旧 `benchmark.py` 用于它所记录的短组负载。原正式客户端、数据集和实载资产按交付渠道获取。见本目录逐条样本及角色摘要。
+
 ## 复原 A 的因果 Indexer
 
 ```bash
