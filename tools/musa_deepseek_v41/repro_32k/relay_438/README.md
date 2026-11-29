@@ -45,4 +45,6 @@ python3 "$output_root/a-indexer-source/tools/musa_deepseek_v41/build_indexer_aot
 
 在 mHC D 的同一 ELF 上，D2/q6 的线性输出投影开启以后，既有冻结六条的平均 TPOT 从 20.744475 降至 19.708955 ms/token。正文及原生投机次数均保持一致。关闭与开启各有一条暖机和六条实测。此短组的 [逐条记录](decode_q6_exact_screen.json) 单列，完整指南仍按 480 条与实际并发计分。
 
+相同 D ELF 上的冻结 48 条配对，平均 TPOT 从 24.069139 降到 23.630812 ms/token。客户端并发峰值为 48，D 真正重叠生成峰值为 2。逐条正文和投机计数一致。完整指南仍沿用上表中的已验证成绩。
+
 使用复原脚本时，D 源码变体为 decode_mhc_q6_linear_output。维持 B 使用的 mHC、MATE Gate 和逐请求 Graph，然后通过 XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK 选择相同 ELF 的关闭或开启路径。
