@@ -34,3 +34,9 @@ python3 "$output_root/a-indexer-source/tools/musa_deepseek_v41/build_indexer_aot
 ```
 
 核对 [Indexer 绑定](indexer-binding.json)记录的 indexer_score.mubin 和 manifest.json，然后将生成目录绑定至 A 的 XLLM_DSV41_INDEXER_AOT_DIR。启动后在 P 八个 rank 核实该目录及所加载的 ELF。A 使用 16384 分块和 SWA 交接预留。B 延续实际 D2/q6 配置。测速使用固定指南客户端和相同 ShareGPT 原样文本、顺序、长度审计及到达节奏。采集设备 trace 和性能计分使用不同服务窗口。
+
+## 32000/1 精确短组的后续候选
+
+两项均在同一可执行内做关闭／开启配对，各臂含一条暖机和两条正测。输出 RoPE 寄存器路径的配对均值从 1454.099499 降到 1390.279157 ms。以此版本为父版，16K 分块的发送端 FP8 将均值从 1391.013350 降到 1356.4774365 ms。八个 P rank 的 16384 和 15616 两段都命中，载荷字节减半。逐条和源绑定见 [精确短组记录](prefill_exact_screens.json)。上表按完整指南计分，短组有独立口径。
+
+使用上面的复原脚本，分别用 prefill_16k_warp_output_rope 和 prefill_16k_fp8_ep_sender 作为变体名复原两个 P 源码目录。启动时保留原因果 Indexer provider，为两版开启 XLLM_DSV41_PREFILL_INDEXER_ALL_BLOCKS 和 XLLM_DSV41_PREFILL_OUTPUT_ROPE_WARP_LOCAL。FP8 版本再开启 XLLM_DSV41_PREFILL_WIDE_FP8_EP_GATHER。在每个配对的关闭臂将相应单项开关设为 0。

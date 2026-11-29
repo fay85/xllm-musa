@@ -1,0 +1,104 @@
+--- a/xllm/core/kernels/musa/deepseek_v4_dsa_rope.cu
++++ b/xllm/core/kernels/musa/deepseek_v4_dsa_rope.cu
+@@ -12,6 +12,7 @@
+ #include <torch/extension.h>
+ 
+ #include <cstdint>
++#include <cstdlib>
+ #include <limits>
+ 
+ #include "core/kernels/musa/deepseek_v4_dsa_rope.h"
+@@ -336,6 +337,67 @@
+   }
+ }
+ 
++// Each warp keeps its 32-element quantization group in registers.
++// Tile ownership and the block32 scale computation match the original kernel.
++template <typename Position>
++__global__ void __launch_bounds__(256) deepseek_v41_output_rope_warp_kernel(
++    const torch::BFloat16* __restrict__ input,
++    const Position* __restrict__ positions,
++    const float* __restrict__ table,
++    torch::BFloat16* __restrict__ output,
++    int64_t table_rows) {
++  constexpr int32_t kHidden = 512;
++  constexpr int32_t kHeads = 64;
++  constexpr int32_t kRotary = 64;
++  constexpr int32_t kThreads = 256;
++  constexpr uint32_t kFullWarp = 0xffffffffu;
++  const int64_t row = static_cast<int64_t>(blockIdx.x);
++  const int64_t position = static_cast<int64_t>(positions[row / kHeads]);
++  CUDA_KERNEL_ASSERT(position >= 0 && position < table_rows);
++  const float* values = table + position * kRotary;
++  const torch::BFloat16* input_row = input + row * kHidden;
++  torch::BFloat16* output_row = output + row * kHidden;
++  const int32_t lane = threadIdx.x % 32;
++#pragma unroll
++  for (int32_t column = threadIdx.x; column < kHidden; column += kThreads) {
++    float value = static_cast<float>(input_row[column]);
++    if (column >= kHidden - kRotary) {
++      const float neighbor = __shfl_xor_sync(kFullWarp, value, 1);
++      const bool odd = (lane & 1) != 0;
++      float rotated_even = 0.0f;
++      float rotated_odd = 0.0f;
++      if (!odd) {
++        const int32_t pair = (column - (kHidden - kRotary)) / 2;
++        const float x = value;
++        const float y = neighbor;
++        const float c = values[pair];
++        const float s = -values[kRotary / 2 + pair];
++        // Match the original single-lane evaluation of the two expressions.
++        const auto even_value = static_cast<torch::BFloat16>(x * c - y * s);
++        const auto odd_value = static_cast<torch::BFloat16>(y * c + x * s);
++        rotated_even = static_cast<float>(even_value);
++        rotated_odd = static_cast<float>(odd_value);
++      }
++      const float odd_from_even = __shfl_xor_sync(kFullWarp, rotated_odd, 1);
++      value = odd ? odd_from_even : rotated_even;
++    }
++    float maximum = fabsf(value);
++#pragma unroll
++    for (int32_t delta = 16; delta > 0; delta /= 2) {
++      maximum = fmaxf(maximum, __shfl_xor_sync(kFullWarp, maximum, delta));
++    }
++    const float raw_scale = fmaxf(maximum, 1.0e-4f) * (1.0f / 448.0f);
++    const uint32_t bits = __float_as_uint(raw_scale);
++    const int32_t exponent = static_cast<int32_t>((bits >> 23) & 255u) - 127 +
++                             ((bits & 0x7fffffu) != 0);
++    const float scale = ldexpf(1.0f, exponent);
++    const torch::Float8_e4m3fn quantized =
++        scaled_fp8_conversion<false, torch::Float8_e4m3fn>(value, scale);
++    output_row[column] =
++        static_cast<torch::BFloat16>(static_cast<float>(quantized) * scale);
++  }
++}
++
+ template <typename Position>
+ void launch_deepseek_v41_rope_table_qdq(const torch::Tensor& input,
+                                         const torch::Tensor& positions,
+@@ -343,6 +405,25 @@
+                                         bool inverse,
+                                         torch::Tensor& output) {
+   const int64_t heads = input.dim() == 3 ? input.size(1) : 1;
++  const char* warp_local =
++      std::getenv("XLLM_DSV41_PREFILL_OUTPUT_ROPE_WARP_LOCAL");
++  if (inverse && heads == 64 && table.size(1) == 64 && input.size(0) >= 1024 &&
++      input.size(0) <= 4096 && warp_local != nullptr && warp_local[0] == '1' &&
++      warp_local[1] == '\0') {
++    deepseek_v41_output_rope_warp_kernel<Position>
++        <<<static_cast<uint32_t>(input.size(0) * heads),
++           256,
++           0,
++           current_musa_stream(input.device())>>>(
++            input.data_ptr<torch::BFloat16>(),
++            positions.data_ptr<Position>(),
++            table.data_ptr<float>(),
++            output.data_ptr<torch::BFloat16>(),
++            table.size(0));
++    LOG_FIRST_N(INFO, 8) << "V41_PREFILL_OUTPUT_ROPE_WARP_LOCAL rows="
++                         << input.size(0) << " heads=" << heads;
++    return;
++  }
+   deepseek_v41_rope_table_qdq_kernel<Position>
+       <<<static_cast<uint32_t>(input.size(0) * heads),
+          256,

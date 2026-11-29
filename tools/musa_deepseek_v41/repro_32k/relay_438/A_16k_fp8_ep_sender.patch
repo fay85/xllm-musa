@@ -1,0 +1,73 @@
+--- a/xllm/core/layers/musa/deepseek_v41/moe.h
++++ b/xllm/core/layers/musa/deepseek_v41/moe.h
+@@ -44,6 +44,7 @@
+   bool prefill_bf16_ep_reduce = false;
+   bool check_bf16_ep_reduce = false;
+   bool prefill_fp8_gather = false;
++  bool prefill_wide_fp8_gather = false;
+   bool prefill_compact_experts = false;
+   std::string prefill_ragged_provider;
+   bool prefill_direct_combine = false;
+@@ -334,7 +335,7 @@
+         config_.routed_expert_tp == 1 && ep_group_->world_size() == 8 &&
+         config_.w4a8_static_activation &&
+         !config_.prefill_ragged_provider.empty() && !config_.normal_ep &&
+-        rows > 127 && rows <= 8192;
++        rows > 127 && rows <= (config_.prefill_wide_fp8_gather ? 16384 : 8192);
+     if (eligible && !common_gather_scale_.has_value()) {
+       // Agree once per layer on all eight checkpoint-derived scales. A
+       // different checkpoint can select the original BF16 transport safely.
+@@ -351,6 +352,17 @@
+                : local;
+     torch::Tensor input =
+         ep_group_->allgather_base_sync(to_send).reshape({-1, local.size(1)});
++    if (packed && rows == 16384) {
++      LOG_FIRST_N(INFO, 1) << "V41_WIDE_FP8_EP_GATHER rank="
++                           << ep_group_->rank() << " rows=" << rows
++                           << " sent_bytes=" << to_send.nbytes()
++                           << " bf16_bytes=" << local.nbytes();
++    } else if (packed && rows > 8192) {
++      LOG_FIRST_N(INFO, 1) << "V41_WIDE_FP8_EP_GATHER rank="
++                           << ep_group_->rank() << " rows=" << rows
++                           << " sent_bytes=" << to_send.nbytes()
++                           << " bf16_bytes=" << local.nbytes();
++    }
+     if (packed) {
+       LOG_FIRST_N(INFO, 8) << "V41_FP8_EP_GATHER rank=" << ep_group_->rank()
+                            << " rows=" << rows
+--- a/xllm/models/llm/musa/deepseek_v41_native.h
++++ b/xllm/models/llm/musa/deepseek_v41_native.h
+@@ -1211,6 +1211,9 @@
+         util::get_bool_env("XLLM_DSV41_PREFILL_FP8_EP_GATHER", false);
+     const bool check_fp8 =
+         util::get_bool_env("XLLM_DSV41_CHECK_FP8_EP_GATHER", false);
++    prefill_wide_fp8_gather_ =
++        util::get_bool_env("XLLM_DSV41_PREFILL_WIDE_FP8_EP_GATHER", false);
++    CHECK(!prefill_wide_fp8_gather_ || (send_fp8 && !normal_prefill));
+     CHECK(!check_fp8 || send_fp8);
+     CHECK(!send_fp8 ||
+           (is_pd_prefill_mode() && ep_size() == 8 &&
+@@ -1222,6 +1225,7 @@
+            util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) &&
+            util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false)));
+     const int64_t policy =
++        (static_cast<int64_t>(prefill_wide_fp8_gather_) << 9) |
+         (static_cast<int64_t>(prefill_indexer_radix_32768_) << 7) |
+         (static_cast<int64_t>(striped_query) << 6) |
+         (static_cast<int64_t>(send_fp8) << 4) |
+@@ -1606,6 +1610,7 @@
+         util::get_bool_env("XLLM_DSV41_PREFILL_GATE_BF16_FP32", false);
+     moe.prefill_fp8_gather =
+         util::get_bool_env("XLLM_DSV41_PREFILL_FP8_EP_GATHER", false);
++    moe.prefill_wide_fp8_gather = prefill_wide_fp8_gather_;
+     moe.prefill_gate_row_partition =
+         !moe.dense &&
+         util::get_bool_env("XLLM_DSV41_PREFILL_GATE_ROW_PARTITION", false);
+@@ -1944,6 +1949,7 @@
+   bool bounded_replay_ = false;
+   bool skip_intermediate_ced_ = false;
+   bool prefill_indexer_radix_32768_ = false;
++  bool prefill_wide_fp8_gather_ = false;
+   int64_t prefill_row_limit_ = layer::kDeepseekV41PrefillTileRows;
+   bool gate_cache_fp32_weight_ = false;
+   bool batched_decode_ = false;
