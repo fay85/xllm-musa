@@ -1,0 +1,45 @@
+{
+  "protocol": {
+    "input_tokens": 32000,
+    "output_tokens": 1,
+    "client_concurrency": 1,
+    "warm": 1,
+    "scored": 2,
+    "formal": false
+  },
+  "model": "DeepSeek V4.1 Flash W4AFP8-mt1017",
+  "drivers": "4.3.8",
+  "image_id": "sha256:1612b9c34896d7efb631975bf49542693c4c6d129554c63f32a31b13edc37337",
+  "measurements": [
+    {
+      "source_variant": "prefill_16k_warp_output_rope",
+      "change": "XLLM_DSV41_PREFILL_OUTPUT_ROPE_WARP_LOCAL",
+      "role_elf_sha256": "8092c9bcbc23a141f8fa171e181d1a7751952a8220d6bc000f7df936bd567d3b",
+      "off_ttft_ms": [
+        1462.959428,
+        1445.23957
+      ],
+      "on_ttft_ms": [
+        1403.247955,
+        1377.310359
+      ],
+      "mean_delta_ms": -63.82034199999987,
+      "internal_pair_decision_sha256": "fb01f545c5dcd774e2d004aead04e4d3ccfccd19bdc1fa767b1b5db63035cd18"
+    },
+    {
+      "source_variant": "prefill_16k_fp8_ep_sender",
+      "change": "XLLM_DSV41_PREFILL_WIDE_FP8_EP_GATHER",
+      "role_elf_sha256": "9ba456922896c24d508df85724b9c478b6abaf963c03affd26bc9d0d14693aa9",
+      "off_ttft_ms": [
+        1401.662073,
+        1380.364627
+      ],
+      "on_ttft_ms": [
+        1372.810109,
+        1340.144764
+      ],
+      "mean_delta_ms": -34.53591349999999,
+      "internal_pair_decision_sha256": "d2b7af8ffb9eb7d58501aea9635eb8c1122f135e88812326b61791885dc45f9a"
+    }
+  ]
+}
