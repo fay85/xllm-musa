@@ -109,3 +109,12 @@ python3 "$output_root/a-indexer-source/tools/musa_deepseek_v41/build_indexer_aot
 同一开启配置的独立完整指南 F 按 4 暖、128 条、rate inf、C1 和暖后 flush 实测。原客户端均值 **1229.9481738755276 ms**，距 <1100 ms 门槛 +129.94817387552757 ms。124 条有正文的请求均值 1269.5891148900807 ms，P50 1261.7828744696453 ms，P95 1348.9054853853304 ms，最慢 1369.3628649925813 ms。其中 2 条正文仅含空白，可见正文为 122 条。另有四条由原生记录确认为 EOS-only，首正文为缺失。93 条实际输入恰好 32000，真实范围 29091–32581。全部实际生成 1 token，TPOT 为 N/A。[逐条匿名数据](prefill_sparse_guide_f_samples.json)
 
 用 `prefill_16k_query_rope_sparse_picks` 重放 P 源码，再用同名构建变体核验。运行使用 `A_P_QUERY_ROPE_SPARSE_PICKS` 和 `A_D` 角色模板。P 的实际 ELF 和 Indexer 资产均需核对。与上表 A 的跨机差异保留为历史参考。同机双臂的差值来自上段精确短组。
+
+
+## 迁入双机的完整 B 指南 F
+
+固定 SGLang 镜像、宿主 MUSA 4.3.8 和原生 C++ xLLM，在第二组八卡 P＋八卡 D 接续。原顺序、1 暖、480 条、rate 2.8、最大并发 48。客户端峰值 48，D 实际重叠生成峰值 2.0。
+
+平均 TPOT 为 **23.508907472 ms/token**，距严格目标 20 ms/token 的差为 +3.508907472。TPOT P50 23.358873，P95 31.242060，最慢 91.203017 ms/token。保留全部计分样本、实际输入和原终态，暖机单列。[逐条匿名数据](decode_migrated_guide_f_samples.json)
+
+角色使用现有的 `B_P` 和 `B_D_Q6_LINEAR` 偏好配置，绑定当前主机、设备和实载资产。跨机差异按各自实际配置披露。
