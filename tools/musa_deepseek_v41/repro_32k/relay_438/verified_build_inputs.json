@@ -16,6 +16,7 @@
     "prefill_16k_fp8_ep_sender",
     "decode_mhc_pointwise",
     "decode_mhc_q6_linear_output",
-    "prefill_16k_query_rope_r2"
+    "prefill_16k_query_rope_r2",
+    "prefill_16k_query_rope_sparse_picks"
   ]
 }

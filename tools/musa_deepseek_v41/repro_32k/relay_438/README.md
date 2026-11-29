@@ -101,3 +101,11 @@ python3 "$output_root/a-indexer-source/tools/musa_deepseek_v41/build_indexer_aot
 相同 D ELF 上的冻结 48 条配对，平均 TPOT 从 24.069139 降到 23.630812 ms/token。客户端并发峰值为 48，D 真正重叠生成峰值为 2。逐条正文和投机计数一致。上表中的 B 完整 F 已独立完成 480 条。
 
 使用复原脚本时，D 源码变体为 decode_mhc_q6_linear_output。维持 B 使用的 mHC、MATE Gate 和逐请求 Graph，然后通过 XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK 选择相同 ELF 的关闭或开启路径。
+
+## 稀疏选择器 4.3.8 独立 A 指南 F
+
+使用相同 P ELF、相同 D、真实精确 32000/1 的关闭／开启配对，正测均值由 1267.5769045 降到 1253.031323 ms，两条分别缩短 16.803167 和 12.287996 ms。两臂各一暖两测，保留实际选路与正文一致性。
+
+同一开启配置的独立完整指南 F 按 4 暖、128 条、rate inf、C1 和暖后 flush 实测。原客户端均值 **1229.9481738755276 ms**，距 <1100 ms 门槛 +129.94817387552757 ms。124 条有正文的请求均值 1269.5891148900807 ms，P50 1261.7828744696453 ms，P95 1348.9054853853304 ms，最慢 1369.3628649925813 ms。其中 2 条正文仅含空白，可见正文为 122 条。另有四条由原生记录确认为 EOS-only，首正文为缺失。93 条实际输入恰好 32000，真实范围 29091–32581。全部实际生成 1 token，TPOT 为 N/A。[逐条匿名数据](prefill_sparse_guide_f_samples.json)
+
+用 `prefill_16k_query_rope_sparse_picks` 重放 P 源码，再用同名构建变体核验。运行使用 `A_P_QUERY_ROPE_SPARSE_PICKS` 和 `A_D` 角色模板。P 的实际 ELF 和 Indexer 资产均需核对。与上表 A 的跨机差异保留为历史参考。同机双臂的差值来自上段精确短组。
