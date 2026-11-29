@@ -7,8 +7,8 @@
     "A": {
       "roles": {
         "p": {
-          "source_variant": "prefill_16k_fp8_ep_sender",
-          "measured_elf_sha256": "9ba456922896c24d508df85724b9c478b6abaf963c03affd26bc9d0d14693aa9",
+          "source_variant": "prefill_16k_query_rope_r2",
+          "measured_elf_sha256": "b4c0147e25f86d2da635ab898efca147845b8f2c796bda18abd9b273baa2d395",
           "rank_count": 8,
           "arguments": {
             "enable_chunked_prefill": "true",
@@ -34,7 +34,8 @@
             "XLLM_DSV41_DSPARK_NATIVE": "1",
             "XLLM_DSV41_PREFILL_INDEXER_ALL_BLOCKS": "1",
             "XLLM_DSV41_PREFILL_OUTPUT_ROPE_WARP_LOCAL": "1",
-            "XLLM_DSV41_PREFILL_WIDE_FP8_EP_GATHER": "1"
+            "XLLM_DSV41_PREFILL_WIDE_FP8_EP_GATHER": "1",
+            "XLLM_DSV41_PREFILL_QUERY_ROPE_WARP_INPLACE": "1"
           }
         },
         "d": {
@@ -58,21 +59,21 @@
           }
         }
       },
-      "run": "SG438A16KIMPROVEDFORMF",
+      "run": "SG438AQUERYROPEREPAIREDFORMF",
       "phase": "F",
       "clean_independent_R_in_same_variant_verified": false,
       "measured": 128,
       "warmup": 4,
       "client_peak": 1,
-      "ttft_mean_ms": 1324.0962262032099,
+      "ttft_mean_ms": 1249.8078828991765,
       "TTFT_target_ms": 1100,
-      "TTFT_diff_ms": 224.09622620320988,
+      "TTFT_diff_ms": 149.80788289917655,
       "text_count": 124,
       "text_statistics_ms": {
-        "mean": 1366.5916448460907,
-        "p50": 1358.9449174905894,
-        "p95": 1451.0243288168567,
-        "maximum": 1472.1206719987094
+        "mean": 1289.9079735479093,
+        "p50": 1279.87393650983,
+        "p95": 1376.1799123021774,
+        "maximum": 1408.885655022459
       },
       "eos_only_ordinals": [
         57,
@@ -81,15 +82,20 @@
         120
       ],
       "identical_text_in_comparison": 128,
-      "compared_prior_F_delta_ms": -103.87433100095222,
+      "compared_prior_F_delta_ms": -74.28834330403333,
       "tpot": null,
       "ttft_ge_1100_with_text": 124,
       "ttft_over_1000_with_text": 124,
-      "prior_formal_F_case": "SG438ACAUSAL16FORMF",
+      "prior_formal_F_case": "SG438A16KIMPROVEDFORMF",
       "formal_pass": false,
       "comparison_scope": "different P implementations, independent F",
-      "internal_closure_sha256": "2147be5aa311dc64425144ea0e6957d1820e094566cdbec31603718e9fed58d8",
-      "service_identity_sha256": "1c66f6ae8b2e0d597e39f21491b625a5746092603776055c107875206c943ace"
+      "internal_closure_sha256": "244a521f456dd8341b9ed20410a27bfb5785bc7c19e5d96ca06c4f6adc497028",
+      "service_identity_sha256": "490a5ba8d67750d1799f9c77c5d4656b112232465f82c778353e7a167633bf91",
+      "previous_complete_F": {
+        "case": "SG438A16KIMPROVEDFORMF",
+        "TTFT_ms": 1324.0962262032099,
+        "P_ELF_sha256": "9ba456922896c24d508df85724b9c478b6abaf963c03affd26bc9d0d14693aa9"
+      }
     },
     "B": {
       "roles": {
