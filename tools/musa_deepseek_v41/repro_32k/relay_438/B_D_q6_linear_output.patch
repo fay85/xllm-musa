@@ -1,0 +1,16 @@
+--- a/xllm/core/layers/musa/deepseek_v41/attention_projection.h
++++ b/xllm/core/layers/musa/deepseek_v41/attention_projection.h
+@@ -203,6 +203,13 @@
+       low = kernel::musa::deepseek_v4_wo_a_m1(
+           value.contiguous(), grouped_weight, torch::Tensor{});
+       CHECK(low.defined()) << "Validated V4.1 wo_a M1 contract was rejected";
++    } else if (value.size(0) == 6 && groups_ == 1 && value.size(2) == 4096 &&
++               output_rank_ == 1024 &&
++               util::get_bool_env("XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK",
++                                  false)) {
++      low = torch::linear(value.squeeze(1), weights_[5])
++                .view({value.size(0), 1, output_rank_});
++      LOG_FIRST_N(INFO, 8) << "V41_VERIFY_WOA_Q6_NO_REPACK backend=linear";
+     } else {
+       low = torch::einsum("tgd,grd->tgr", {value, grouped_weight});
+     }

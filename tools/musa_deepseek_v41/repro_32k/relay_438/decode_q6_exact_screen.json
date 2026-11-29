@@ -1,0 +1,44 @@
+{
+  "protocol": {
+    "warm": 1,
+    "scored": 6,
+    "output_tokens": 1000,
+    "request_rate": 2.8,
+    "device_generation_overlap": 2,
+    "formal": false
+  },
+  "variant": "decode_mhc_q6_linear_output",
+  "D_ELF_sha256": "0d5ec642606b7b8d798bc67cdd5f047a9e83c3d94d556d15ba97968f1ef0940b",
+  "switch": "XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK",
+  "sides": [
+    {
+      "switch_value": 0,
+      "TPOT_ms_per_token": 20.744474808141476,
+      "second_body_to_done_ms_per_token": 16.601479918084753,
+      "measured_request_TPOT_ms_per_token": [
+        21.069748307307307,
+        16.04195987187187,
+        29.054681133133133,
+        15.853259285285285,
+        26.106738031031032,
+        16.34046222022022
+      ],
+      "every_body_and_native_spec_count_equal": true
+    },
+    {
+      "switch_value": 1,
+      "TPOT_ms_per_token": 19.708954697030364,
+      "second_body_to_done_ms_per_token": 15.779648024190857,
+      "measured_request_TPOT_ms_per_token": [
+        20.14070584884885,
+        15.338859710710711,
+        27.80761085085085,
+        14.922657344344344,
+        24.657144057057057,
+        15.38675037037037
+      ],
+      "every_body_and_native_spec_count_equal": true
+    }
+  ],
+  "internally_archived_comparison_sha256": "f618f9d8597e22eb5e36adf82ca4f6e8e8c37cb37df5bfaaa4f242c2ba0eb3b1"
+}
