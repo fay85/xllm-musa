@@ -1883,6 +1883,330 @@
         "RUN_DIRECTORY": "directory",
         "TARGET_MATE_SPARSE_SO": "file"
       }
+    },
+    "A_P_QUERY_ROPE_SPARSE_PICKS": {
+      "driver_release": "4.3.8",
+      "image": "sha256:1612b9c34896d7efb631975bf49542693c4c6d129554c63f32a31b13edc37337",
+      "role": "PREFILL",
+      "rank_binary_sha256": "aa6f65c56385eb89526a9379fd386098d0581e89fac7c781fc5c9132e4736b74",
+      "control_ports": {
+        "etcd": 37479,
+        "etcd_peer": 37480,
+        "router_http": 37481,
+        "router_rpc": 37482
+      },
+      "legacy_router_sha256": "3d70ce68ca2d107365c8d3694813bf7fcef2b0177f53cb83d31558200d52acb8",
+      "legacy_rust_tokenizer_sha256": "affab8906387c943e89b52367575bbe1bc0a070ed5d24d34c455cf432853095d",
+      "profile_name": "A_P_QUERY_ROPE_SPARSE_PICKS",
+      "rank_binary": "@RANK_ELF@",
+      "model": "@MODEL@",
+      "namespace": "@NAMESPACE@",
+      "control_host": "@D_IP@",
+      "control_router_preinit": {
+        "so": "@ROUTER_PREINIT_SO@",
+        "sha256": "ecac7d3feecfccae1d70b75a802152471e59c2635ef5f64b9cec1b122dbb53af",
+        "tokenizer_sha256": "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+        "rust_sha256": "b26878b681bfd6280e031509fd01a39c64a6adf623fa304a771bdc64bc03d456"
+      },
+      "rank_template": {
+        "argv": [
+          "@RANK_ELF@",
+          "--model=@MODEL@",
+          "--model_id=deepseek-v4.1-flash-1017-w4afp8-mt",
+          "--backend=llm",
+          "--model_impl=native",
+          "--host=@P_IP@",
+          "--port=22000",
+          "--master_node_addr=@P_IP@:22100",
+          "--nnodes=8",
+          "--node_rank=0",
+          "--dp_size=1",
+          "--ep_size=8",
+          "--cp_size=1",
+          "--kv_split_size=1",
+          "--enable_graph=false",
+          "--enable_schedule_overlap=false",
+          "--enable_prefix_cache=false",
+          "--enable_in_batch_prefix_cache=false",
+          "--enable_chunked_prefill=true",
+          "--max_tokens_per_chunk_for_prefill=16384",
+          "--max_tokens_per_batch=16384",
+          "--max_seqs_per_batch=1",
+          "--communication_backend=mccl",
+          "--max_cache_size=1795162112",
+          "--max_memory_utilization=0.98",
+          "--random_seed=1105",
+          "--logtostderr=true",
+          "--enable_dump_config_json=true",
+          "--dump_config_json_file=@RUN_DIRECTORY@/resolved-rank0.json",
+          "--enable_disagg_pd=true",
+          "--instance_role=PREFILL",
+          "--kv_cache_transfer_mode=PULL",
+          "--enable_native_service_adapter=false",
+          "--etcd_addr=@D_IP@:37479",
+          "--etcd_namespace=@NAMESPACE@",
+          "--disagg_pd_port=22200",
+          "--transfer_listen_port=22300",
+          "--num_speculative_tokens=0",
+          "--block_size=128",
+          "--use_cpp_chat_template=true",
+          "--enable_online_profile=false",
+          "--profile_backend=torch",
+          "--profile_dir=@RUN_DIRECTORY@/profile"
+        ],
+        "env": {
+          "PYTHONPATH": "@PYTHON_ASSET_DIRECTORY@",
+          "XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS": "120",
+          "XLLM_MUSA_ENABLE_TP_CUSTOM_AR": "0",
+          "OMP_NUM_THREADS": "2",
+          "MKL_NUM_THREADS": "2",
+          "OPENBLAS_NUM_THREADS": "1",
+          "MAX_JOBS": "2",
+          "MC_MIN_RPC_PORT": "42400",
+          "MC_MAX_RPC_PORT": "42409",
+          "ENABLE_DECODE_RESPONSE_TO_SERVICE": "true",
+          "MCCL_TIMEOUT": "120",
+          "MUSA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
+          "MTHREADS_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
+          "MC_TE_FILTERS": "@MC_TE_FILTERS@",
+          "MCCL_SOCKET_IFNAME": "@MCCL_SOCKET_IFNAME@",
+          "GLOO_SOCKET_IFNAME": "@GLOO_SOCKET_IFNAME@",
+          "XLLM_DSV41_MUSA_SHARED_SWIGLU": "v4_fused",
+          "XLLM_DSV41_MUSA_HC_POST": "v4_fused",
+          "XLLM_DSV41_MUSA_HC_PRE": "v4_fused",
+          "XLLM_DSV41_MUSA_HC_METADATA": "v4_fused",
+          "PYTHONDONTWRITEBYTECODE": "1",
+          "XLLM_DSV41_MUSA_ATTENTION_QUANT": "original_qdq",
+          "XLLM_DSV41_MUSA_GATE": "v41_fused",
+          "XLLM_DSV41_MUSA_ROPE": "v4_fused",
+          "XLLM_TILELANG_LIB": "/opt/venv/lib/python3.10/site-packages/tilelang/lib/libtilelang.so",
+          "XLLM_DSV41_MUSA_DENSE_QUANT": "original_qdq",
+          "XLLM_DSV41_MUSA_ENGRAM_GATE": "sglang_fused",
+          "XLLM_DSV41_EXPERT_FORMAT": "w4afp8_mt",
+          "XLLM_DSV41_MATE_W4A8_SO": "@MATE_W4A8_SO@",
+          "XLLM_DSV41_MATE_MHC_DIR": "@MATE_MHC_DIR@",
+          "XLLM_DSV41_INDEXER_AOT_DIR": "@INDEXER_AOT_DIR@",
+          "XLLM_DSV41_MATE_SPARSE_SO": "@MATE_SPARSE_SO@",
+          "XLLM_DSV41_ENGRAM_AOT_DIR": "@ENGRAM_AOT_DIR@",
+          "XLLM_DSV41_ENGRAM_HASH_AOT_DIR": "@ENGRAM_HASH_AOT_DIR@",
+          "TORCH_MCCL_TRACE_BUFFER_SIZE": "65536",
+          "TORCH_MCCL_DUMP_ON_TIMEOUT": "1",
+          "TORCH_MCCL_DESYNC_DEBUG": "1",
+          "XLLM_DSV41_DECODE_EP_CUSTOM_AR": "0",
+          "XLLM_DSV41_DECODE_CACHE_READ_REUSE": "0",
+          "XLLM_DSV41_DECODE_MHC_FUSED_REDUCE": "0",
+          "XLLM_DSV41_PREFILL_FFI_SYNC": "1",
+          "XLLM_DSV41_DECODE_FUSED_SWA_READ": "0",
+          "XLLM_DSV41_SHARED_EXPERT_TP": "0",
+          "XLLM_DSV41_MODEL_NONDEFAULT_STREAM": "1",
+          "TORCH_MCCL_BLOCKING_WAIT": "0",
+          "XLLM_MUSA_SYNC_COLLECTIVE_STREAM": "0",
+          "XLLM_DSV41_GATE_CACHE_FP32_WEIGHT": "0",
+          "XLLM_DSV41_DECODE_PACKED_SHARED_GATE_UP": "0",
+          "XLLM_DSV41_DECODE_PACKED_QKV": "0",
+          "XLLM_DSV41_DSPARK_NATIVE": "1",
+          "XLLM_DSV41_BOUNDED_PREFILL_REPLAY": "1",
+          "XLLM_DSV41_BATCHED_DECODE": "0",
+          "XLLM_DSV41_DECODE_FFN_TAIL_GRAPH": "0",
+          "XLLM_DSV41_MHC_SMALL_BATCH_FUSION": "0",
+          "LD_LIBRARY_PATH": "/driver:@RUNTIME_LIB_DIRECTORY@:/opt/venv/lib/python3.10/site-packages/torch_musa/lib:/opt/venv/lib/python3.10/site-packages/torch/lib:/opt/venv/lib/python3.10/site-packages/tvm_ffi/lib:/opt/venv/lib/python3.10/site-packages/tilelang/lib:/opt/venv/lib/python3.10/site-packages/z3/lib:/usr/local/musa/lib:/usr/local/lib:/usr/lib/x86_64-linux-gnu",
+          "XLLM_DSV41_STATIC_DECODE": "0",
+          "XLLM_DSV41_FULL_DECODE_GRAPH": "0",
+          "XLLM_DSV41_SPEC_SELECTIVE_COMMIT": "0",
+          "XLLM_DSV41_REPLICATED_ATTENTION": "1",
+          "XLLM_DSV41_VERIFY_CUSTOM_AR": "0",
+          "XLLM_DSV41_FUSED_SPEC_SNAPSHOT": "0",
+          "XLLM_DSV41_DRAFT_CUSTOM_AR": "0",
+          "XLLM_DSV41_STATIC_DRAFT": "0",
+          "XLLM_DSV41_FULL_DRAFT_GRAPH": "0",
+          "XLLM_DSV41_W4A8_STATIC_ACTIVATION": "1",
+          "XLLM_DSV41_W4A8_VALID_PREFIX_SWIGLU": "1",
+          "XLLM_DSV41_VERIFY_SKINNY_PROJECTION": "0",
+          "XLLM_DSV41_SHORT_CONTEXT_INDEXER": "0",
+          "XLLM_MUSA_PROFILE_REFRESH_GRAPHS": "1",
+          "XLLM_DSV41_PARALLEL_GATE_TOPK": "0",
+          "XLLM_DSV41_HC_METADATA_WARP": "0",
+          "XLLM_DSV41_MARKOV_FP32_LOGITS": "0",
+          "XLLM_DSV41_VERIFY_FUSED_SWA_READ": "0",
+          "XLLM_DSV41_GATE_BF16_FP32": "0",
+          "XLLM_MUSA_NATIVE_SYNC_COLLECTIVES": "1",
+          "XLLM_DSV41_GATE_SIMT": "0",
+          "XLLM_DSV41_GATHER_BF16_BITS": "0",
+          "XLLM_DSV41_DIRECT_ROPE_TABLE": "0",
+          "XLLM_DSV41_DECODE_21504_BUCKET": "0",
+          "XLLM_DSV41_DECODE_3072_BUCKET": "0",
+          "XLLM_DSV41_DRAFT_SMALL_COMMIT": "0",
+          "XLLM_DSV41_INDEXER_LONG_RADIX": "0",
+          "XLLM_DSV41_PREFILL_CACHE_READ_REUSE": "1",
+          "XLLM_DSV41_PREFILL_CUSTOM_ALLREDUCE": "0",
+          "XLLM_DSV41_PREFILL_FUSED_SWA_COMMIT": "0",
+          "XLLM_DSV41_PREFILL_MHC_FUSED_REDUCE": "0",
+          "XLLM_DSV41_PREFILL_QUERY_PARTITION": "1",
+          "XLLM_DSV41_TARGET_MATE_SPARSE_SO": "@TARGET_MATE_SPARSE_SO@",
+          "XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE": "0",
+          "XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY": "1",
+          "XLLM_DSV41_PREFILL_VALID_PREFIX_SWIGLU": "0",
+          "XLLM_DSV41_PREFILL_SHARED_ROW_PARTITION": "0",
+          "XLLM_DSV41_PREFILL_GATE_BF16_FP32": "0",
+          "XLLM_DSV41_INDEXER_PARTIAL_TOPK": "0",
+          "XLLM_DSV41_PREFILL_QUERY_ONLY": "1",
+          "XLLM_DSV41_PREFILL_ALLOW_8192": "0",
+          "XLLM_DSV41_PREFILL_RESIDUAL_PARTITION": "1",
+          "XLLM_DSV41_PREFILL_GATE_ROW_PARTITION": "1",
+          "XLLM_DSV41_PREFILL_CONTEXT_KV_PARTITION": "1",
+          "XLLM_DSV41_PREFILL_COMPACT_EXPERTS": "0",
+          "XLLM_DSV41_SKIP_INTERMEDIATE_CED": "1",
+          "XLLM_DSV41_PREFILL_PARALLEL_SWIGLU": "1",
+          "XLLM_DSV41_PREFILL_EP_ROUND_ROBIN": "0",
+          "XLLM_DSV41_PREFILL_COMPRESSOR_PROJECTION_PARTITION": "1",
+          "XLLM_DSV41_PREFILL_SLICED_ROPE": "0",
+          "XLLM_DSV41_PREFILL_WIDE_SWA_COMMIT": "1",
+          "XLLM_DSV41_PREFILL_EXPERT_TP": "1",
+          "XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR": "@PREFILL_RAGGED_S4FP8_DIR@",
+          "XLLM_DSV41_PREFILL_RAGGED_M256": "1",
+          "LD_PRELOAD": "/driver/libmusa.so.1:@RUNTIME_LIB_DIRECTORY@/libmusa_backend_init.so",
+          "XDG_CACHE_HOME": "@COMPILE_CACHE@",
+          "XLLM_TTFT20_NATIVE_TERMINAL": "1",
+          "XLLM_DSV41_PREFILL_ROPE_QDQ": "1",
+          "XLLM_DSV41_CHECK_PREFILL_ROPE_QDQ": "0",
+          "XLLM_DSV41_PREFILL_BF16_EP_REDUCE": "0",
+          "XLLM_DSV41_PREFILL_FP8_EP_GATHER": "1",
+          "XLLM_DSV41_PREFILL_STRIPED_QUERY": "0",
+          "XLLM_DSV41_PREFILL_INDEXER_RADIX_32768": "1",
+          "XLLM_DSV41_PREFILL_WIDE_ROWS": "16384",
+          "XLLM_DSV41_PREFILL_TILED_INDEX_SELECTION": "1",
+          "XLLM_DSV41_TARGET_ONLY_INTERMEDIATE_CED": "1",
+          "XLLM_DSV41_PREFILL_RAGGED_DIRECT_OUTPUT": "1",
+          "XLLM_DSV41_PD_PREFILL_SWA_HANDOFF_RESERVE": "1",
+          "XLLM_DSV41_PREFILL_QUERY_ROPE_INPLACE_TAIL": "1",
+          "XLLM_DSV41_PREFILL_INDEXER_ALL_BLOCKS": "1",
+          "XLLM_DSV41_PREFILL_OUTPUT_ROPE_WARP_LOCAL": "1",
+          "XLLM_DSV41_PREFILL_WIDE_FP8_EP_GATHER": "1",
+          "XLLM_DSV41_PREFILL_QUERY_ROPE_WARP_INPLACE": "1",
+          "XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS": "1"
+        }
+      },
+      "rank_slots": [
+        {
+          "rank": 0,
+          "argv": {},
+          "env": {}
+        },
+        {
+          "rank": 1,
+          "argv": {
+            "6": "--port=22001",
+            "9": "--node_rank=1",
+            "28": "--dump_config_json_file=@RUN_DIRECTORY@/resolved-rank1.json",
+            "36": "--transfer_listen_port=22301"
+          },
+          "env": {
+            "MC_MIN_RPC_PORT": "42410",
+            "MC_MAX_RPC_PORT": "42419"
+          }
+        },
+        {
+          "rank": 2,
+          "argv": {
+            "6": "--port=22002",
+            "9": "--node_rank=2",
+            "28": "--dump_config_json_file=@RUN_DIRECTORY@/resolved-rank2.json",
+            "36": "--transfer_listen_port=22302"
+          },
+          "env": {
+            "MC_MIN_RPC_PORT": "42420",
+            "MC_MAX_RPC_PORT": "42429"
+          }
+        },
+        {
+          "rank": 3,
+          "argv": {
+            "6": "--port=22003",
+            "9": "--node_rank=3",
+            "28": "--dump_config_json_file=@RUN_DIRECTORY@/resolved-rank3.json",
+            "36": "--transfer_listen_port=22303"
+          },
+          "env": {
+            "MC_MIN_RPC_PORT": "42430",
+            "MC_MAX_RPC_PORT": "42439"
+          }
+        },
+        {
+          "rank": 4,
+          "argv": {
+            "6": "--port=22004",
+            "9": "--node_rank=4",
+            "28": "--dump_config_json_file=@RUN_DIRECTORY@/resolved-rank4.json",
+            "36": "--transfer_listen_port=22304"
+          },
+          "env": {
+            "MC_MIN_RPC_PORT": "42440",
+            "MC_MAX_RPC_PORT": "42449"
+          }
+        },
+        {
+          "rank": 5,
+          "argv": {
+            "6": "--port=22005",
+            "9": "--node_rank=5",
+            "28": "--dump_config_json_file=@RUN_DIRECTORY@/resolved-rank5.json",
+            "36": "--transfer_listen_port=22305"
+          },
+          "env": {
+            "MC_MIN_RPC_PORT": "42450",
+            "MC_MAX_RPC_PORT": "42459"
+          }
+        },
+        {
+          "rank": 6,
+          "argv": {
+            "6": "--port=22006",
+            "9": "--node_rank=6",
+            "28": "--dump_config_json_file=@RUN_DIRECTORY@/resolved-rank6.json",
+            "36": "--transfer_listen_port=22306"
+          },
+          "env": {
+            "MC_MIN_RPC_PORT": "42460",
+            "MC_MAX_RPC_PORT": "42469"
+          }
+        },
+        {
+          "rank": 7,
+          "argv": {
+            "6": "--port=22007",
+            "9": "--node_rank=7",
+            "28": "--dump_config_json_file=@RUN_DIRECTORY@/resolved-rank7.json",
+            "36": "--transfer_listen_port=22307"
+          },
+          "env": {
+            "MC_MIN_RPC_PORT": "42470",
+            "MC_MAX_RPC_PORT": "42479"
+          }
+        }
+      ],
+      "required_bindings": {
+        "COMPILE_CACHE": "directory",
+        "D_IP": "IPv4",
+        "ENGRAM_AOT_DIR": "directory",
+        "ENGRAM_HASH_AOT_DIR": "directory",
+        "GLOO_SOCKET_IFNAME": "text",
+        "INDEXER_AOT_DIR": "directory",
+        "MATE_MHC_DIR": "directory",
+        "MATE_SPARSE_SO": "file",
+        "MATE_W4A8_SO": "file",
+        "MCCL_SOCKET_IFNAME": "text",
+        "MC_TE_FILTERS": "text",
+        "MODEL": "directory",
+        "NAMESPACE": "text",
+        "PREFILL_RAGGED_S4FP8_DIR": "directory",
+        "PYTHON_ASSET_DIRECTORY": "directory",
+        "P_IP": "IPv4",
+        "RANK_ELF": "file",
+        "ROUTER_PREINIT_SO": "file",
+        "RUNTIME_LIB_DIRECTORY": "directory",
+        "RUN_DIRECTORY": "directory",
+        "TARGET_MATE_SPARSE_SO": "file"
+      }
     }
   }
 }

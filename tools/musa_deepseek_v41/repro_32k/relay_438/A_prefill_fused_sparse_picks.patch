@@ -1,0 +1,225 @@
+diff --git a/xllm/core/kernels/musa/deepseek_v41_swa_decode_read.cu b/xllm/core/kernels/musa/deepseek_v41_swa_decode_read.cu
+index 7c0d97698..33fa8b2d6 100644
+--- a/xllm/core/kernels/musa/deepseek_v41_swa_decode_read.cu
++++ b/xllm/core/kernels/musa/deepseek_v41_swa_decode_read.cu
+@@ -192,6 +192,38 @@ __global__ void swa_verify_read_kernel(const c10::BFloat16* cache,
+   }
+ }
+ 
++template <typename Pick>
++__global__ void swa_prefill_sparse_picks_kernel(
++    const int64_t* __restrict__ positions,
++    const Pick* __restrict__ compressed,
++    int32_t* __restrict__ output,
++    int64_t floor,
++    int64_t previous,
++    int32_t window,
++    int32_t columns,
++    int32_t compressed_start,
++    int32_t compressed_rows,
++    int32_t output_width) {
++  const int32_t row = blockIdx.x;
++  const int64_t first = positions[row] - window + 1;
++  for (int32_t col = threadIdx.x; col < output_width; col += blockDim.x) {
++    int32_t selected = -1;
++    if (col < window) {
++      const int64_t desired = first + col;
++      const int64_t slot = desired - previous + window;
++      if (desired >= floor && slot >= 0 && slot < compressed_start + compressed_rows) {
++        selected = static_cast<int32_t>(slot);
++      }
++    } else if (col < window + columns) {
++      const int64_t key = compressed[row * columns + col - window];
++      if (key >= 0 && key < compressed_rows) {
++        selected = compressed_start + static_cast<int32_t>(key);
++      }
++    }
++    output[row * output_width + col] = selected;
++  }
++}
++
+ }  // namespace
+ 
+ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_draft_read(
+@@ -396,4 +428,66 @@ deepseek_v41_swa_decode_read(const torch::Tensor& cache,
+       cache, current_kv, table, positions, window, compressed, extra);
+ }
+ 
++torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
++    const torch::Tensor& positions,
++    const std::optional<torch::Tensor>& extra,
++    int64_t previous,
++    int64_t floor,
++    int64_t window,
++    int64_t compressed_start,
++    int64_t compressed_rows) {
++  CHECK(positions.is_contiguous());
++  CHECK_EQ(positions.dim(), 1);
++  CHECK_EQ(positions.scalar_type(), torch::kInt64);
++  CHECK_EQ(positions.device().type(), torch::kPrivateUse1);
++  CHECK_GT(positions.numel(), 0);
++  CHECK_LE(positions.numel(), 4096);
++  CHECK_GE(previous, floor);
++  CHECK_GE(floor, 0);
++  CHECK_GT(window, 0);
++  CHECK_LE(window, 4096);
++  CHECK_GE(compressed_start, window);
++  CHECK_GE(compressed_rows, 0);
++  CHECK_LT(compressed_start + compressed_rows, (1 << 22));
++  const int64_t columns = extra.has_value() ? extra->size(1) : 0;
++  const int64_t output_width = (window + columns + 63) / 64 * 64;
++  CHECK_LE(output_width, 4096);
++  if (extra.has_value()) {
++    CHECK_EQ(extra->device(), positions.device());
++    CHECK(extra->is_contiguous() && extra->dim() == 2);
++    CHECK_EQ(extra->size(0), positions.numel());
++    CHECK(extra->scalar_type() == torch::kInt32 ||
++          extra->scalar_type() == torch::kInt64);
++  } else {
++    CHECK_EQ(compressed_rows, 0);
++  }
++  torch::DeviceGuard guard(positions.device());
++  auto output = torch::empty({positions.numel(), output_width},
++                             positions.options().dtype(torch::kInt32));
++  const auto launch = [&](const auto* view) {
++    swa_prefill_sparse_picks_kernel<<<positions.numel(),
++                                      256,
++                                      0,
++                                      current_musa_stream(
++                                          positions.device())>>>(
++        positions.data_ptr<int64_t>(),
++        view,
++        output.data_ptr<int32_t>(),
++        floor,
++        previous,
++        window,
++        columns,
++        compressed_start,
++        compressed_rows,
++        output_width);
++  };
++  if (extra.has_value() && extra->scalar_type() == torch::kInt32) {
++    launch(extra->data_ptr<int32_t>());
++  } else {
++    launch(extra.has_value() ? extra->data_ptr<int64_t>() : nullptr);
++  }
++  check_musa_kernel_launch("V4.1 partition prefill sparse picks");
++  return output;
++}
++
+ }  // namespace xllm::kernel::musa
+diff --git a/xllm/core/kernels/musa/deepseek_v41_swa_decode_read.h b/xllm/core/kernels/musa/deepseek_v41_swa_decode_read.h
+index a42e505eb..d3502acc0 100644
+--- a/xllm/core/kernels/musa/deepseek_v41_swa_decode_read.h
++++ b/xllm/core/kernels/musa/deepseek_v41_swa_decode_read.h
+@@ -50,4 +50,14 @@ deepseek_v41_swa_verify_read(const torch::Tensor& cache,
+                              const std::optional<torch::Tensor>& compressed,
+                              const std::optional<torch::Tensor>& extra);
+ 
++// MATE sparse indices in final int32, padded and masked form.
++torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
++    const torch::Tensor& positions,
++    const std::optional<torch::Tensor>& extra,
++    int64_t previous,
++    int64_t floor,
++    int64_t window,
++    int64_t compressed_start,
++    int64_t compressed_rows);
++
+ }  // namespace xllm::kernel::musa
+diff --git a/xllm/core/layers/musa/deepseek_v41/paged_attention.h b/xllm/core/layers/musa/deepseek_v41/paged_attention.h
+index ff2b45979..6a6a190f9 100644
+--- a/xllm/core/layers/musa/deepseek_v41/paged_attention.h
++++ b/xllm/core/layers/musa/deepseek_v41/paged_attention.h
+@@ -23,6 +23,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ #include "core/layers/musa/deepseek_v41/csa2_attention.h"
+ #include "core/layers/musa/deepseek_v41/prefill_tail.h"
+ #include "core/layers/musa/deepseek_v41/profile_range.h"
++#include "core/util/env_var.h"
+ 
+ namespace xllm::layer {
+ 
+@@ -208,12 +209,31 @@ class DeepseekV41PagedAttention final {
+         (static_verify || partitioned)
+             ? query_positions
+             : torch::arange(query.size(0), indices_options) + previous;
+-    const torch::Tensor desired = positions.unsqueeze(-1) - window_ + 1 +
+-                                  torch::arange(window_, indices_options);
+-    const torch::Tensor relative = static_verify
+-                                       ? desired - dynamic_previous + window_
+-                                       : desired - previous + window_;
+-    torch::Tensor picks = torch::where(desired.ge(window_floor), relative, -1);
++    const bool fused_prefill_picks =
++        partitioned && !static_verify && positions.is_contiguous() &&
++        query.size(0) >= 1024 && query.size(0) <= 4096 &&
++        (!compressed_picks.has_value() || compressed_picks->is_contiguous()) &&
++        util::get_bool_env("XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS", false);
++    torch::Tensor picks;
++    if (fused_prefill_picks) {
++      picks = kernel::musa::deepseek_v41_swa_prefill_sparse_picks(
++          positions,
++          compressed_picks,
++          previous,
++          window_floor,
++          window_,
++          rows.size(0),
++          compressed_kv.has_value() ? compressed_kv->size(0) : 0);
++      LOG_FIRST_N(INFO, 3) << "V41_PREFILL_MATE_FUSED_SPARSE_PICKS rows="
++                           << query.size(0) << " columns=" << picks.size(1);
++    } else {
++      const torch::Tensor desired = positions.unsqueeze(-1) - window_ + 1 +
++                                    torch::arange(window_, indices_options);
++      const torch::Tensor relative = static_verify
++                                         ? desired - dynamic_previous + window_
++                                         : desired - previous + window_;
++      picks = torch::where(desired.ge(window_floor), relative, -1);
++    }
+     if (compressed_kv.has_value()) {
+       const torch::Tensor& compressed = compressed_kv.value();
+       const torch::Tensor& extra = compressed_picks.value();
+@@ -227,18 +247,26 @@ class DeepseekV41PagedAttention final {
+       CHECK_EQ(compressed.size(1), cache_.size(2));
+       CHECK_EQ(extra.dim(), 2);
+       CHECK_EQ(extra.size(0), query.size(0));
+-      const torch::Tensor valid =
+-          extra.ge(0).logical_and(extra.lt(compressed.size(0)));
+-      const torch::Tensor mapped =
+-          torch::where(valid, extra.to(torch::kInt64) + rows.size(0), -1);
+-      picks = torch::cat({picks, mapped}, -1);
++      if (!fused_prefill_picks) {
++        const torch::Tensor valid =
++            extra.ge(0).logical_and(extra.lt(compressed.size(0)));
++        const torch::Tensor mapped =
++            torch::where(valid, extra.to(torch::kInt64) + rows.size(0), -1);
++        picks = torch::cat({picks, mapped}, -1);
++      }
+       rows = torch::cat({rows, compressed}, 0);
+     }
+     // Always read before committing this chunk, including M=1. The oldest
+     // ring candidate overwritten by a decode token is outside its window.
++    const auto run_sparse = [&](const torch::Tensor& q,
++                                const torch::Tensor& indices) {
++      return fused_prefill_picks
++                 ? attention_.forward_prepared(q, rows, indices, sink)
++                 : attention_.forward(q, rows, indices, sink);
++    };
+     torch::Tensor result;
+     if (query.size(0) <= kDeepseekV41PrefillTileRows) {
+-      result = attention_.forward(query, rows, picks, sink);
++      result = run_sparse(query, picks);
+     } else {
+       CHECK(partitioned);
+       // All slices read the same pre-commit SWA and compressed rows. The
+@@ -247,10 +275,8 @@ class DeepseekV41PagedAttention final {
+       deepseek_v41_for_each_prefill_tile(
+           query.size(0), [&](int64_t start, int64_t count) {
+             result.narrow(0, start, count)
+-                .copy_(attention_.forward(query.narrow(0, start, count),
+-                                          rows,
+-                                          picks.narrow(0, start, count),
+-                                          sink));
++                .copy_(run_sparse(query.narrow(0, start, count),
++                                  picks.narrow(0, start, count)));
+           });
+     }
+     if (static_verify) {
