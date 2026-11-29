@@ -22,7 +22,38 @@ python3 "$pkg/../build.py" G32DRING1 "$output_root/a-d-source"
 python3 "$pkg/../build.py" G32RAGP1 "$output_root/b-p-source"
 ```
 
-A 的 16384 P 和 B 的 mHC D 使用固定镜像内的 PyTorch/torch_musa 构建原生 xLLM C++。重编须提供原兼容编译器、依赖和归档 CMake/Ninja 图。将对应复原源码交给经校验的原 CPU 构建流程。运行需要四个角色所用的权重视图、tokenizer、量化侧车、Engram、动态算子库、Router 和实际角色完整配置。仓库中的哈希及参数摘要可用于核对内部归档。父目录的 run_role.py 参数属于 4.3.10 病例，4.3.8 接力启动使用各自归档配置。
+A 的 16384 P 和 B 的 mHC D 使用固定 amd64 镜像内的 Python 3.10、PyTorch 和 torch_musa 构建原生 xLLM C++。B 的 q6 线性投影复用同一构建环境。归档 Ninja 图和规则、MUSA 编译器、Python wheel 及设备 placement-new 兼容头的实测哈希见 [构建输入绑定](verified_build_inputs.json)。
+
+源码重放后，在任意本机复核记录的文件：
+
+```bash
+python3 "$pkg/rebuild_verified.py" prefill_16k_fp8_ep_sender \
+  --mode sources --source "$output_root/a-p-source"
+```
+
+实际编译需要原归档 CMake/Ninja 图、生成代码、vcpkg 依赖及兼容层。先把它们放进隔离副本，路径沿用归档图。将已复原源码放到副本的对应位置，在固定镜像内把它挂载为 `/workspace/xllm-mt-main`。依赖归档还提供 PyTorch/torch_musa 和 tvm_ffi 的历史 Ninja 路径绑定、MUSA 映射器及编译包装器。容器按 CPU 构建配置启动，不映射设备。按顺序使用新输出目录做 dry-run 和实际编译：
+
+```bash
+/opt/venv/bin/python "$pkg/rebuild_verified.py" prefill_16k_fp8_ep_sender \
+  --mode dry-run --compatibility-header "$compat_header" --output "$dry_output"
+/opt/venv/bin/python "$pkg/rebuild_verified.py" prefill_16k_fp8_ep_sender \
+  --mode build --compatibility-header "$compat_header" --output "$build_output"
+```
+
+B 分别使用 `decode_mhc_pointwise` 或 `decode_mhc_q6_linear_output`。脚本保存计划、编译和动态依赖记录，给出 ELF SHA 及是否与原实测 ELF 相同。若输入依赖变化，先查对应哈希和原布局。仓库提供源码和验证入口，重编所需的专有依赖由原归档提供。
+
+运行需要四角色的权重视图、tokenizer、量化侧车、Engram、动态算子库、Router 和实际角色完整配置。仓库中的哈希及参数摘要可用于核对内部归档。父目录的 `run_role.py` 对应早期 4.3.10 方案。4.3.8 接力中，A 使用保留 EOS 原始语义的 Router，B 使用允许长队列等待的 Router，各自以本场景归档生效配置启动。
+
+## 复原八 rank 启动参数
+
+[角色模板](verified_role_templates.json)保留实测 argv、并行与容量参数、全部环境开关和逐 rank 端口。A 用 `A_P`、`A_D`，当前 B 完整 F 基线用 `B_P`、`B_D`。q6 线性投影版本用同一个 `B_P` 和 `B_D_Q6_LINEAR`。同一轮两端配置同一模型版本和 etcd namespace，分别填写现场地址、接口、容器内挂载及各自的 ELF。每次独立启动使用新的 namespace 和日志目录。
+
+```bash
+python3 "$pkg/render_verified_role.py" A_P --describe-bindings
+python3 "$pkg/render_verified_role.py" A_P --bindings "$a_p_assets_json" --output "$a_p_config"
+```
+
+按第一条命令列出的键填写每角色的 JSON 绑定。容器内可加 `--verify-assets`，核对 ELF、tokenizer、Router 预初始化库和相关挂载。对已单独验收的重编 ELF，可用 `--rebuilt-elf-sha256` 记录它的实载哈希。`COMPILE_CACHE` 是编译缓存，模型请求仍用模板中的零 prefix 配置。渲染文件供相应 4.3.8 归档角色启动器读取。各场景 Router 的原始配置及启动器在当轮归档中提供。
 
 ## 复原 A 的因果 Indexer
 

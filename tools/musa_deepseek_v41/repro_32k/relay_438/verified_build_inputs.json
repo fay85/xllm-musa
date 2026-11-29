@@ -1,0 +1,20 @@
+{
+  "driver_release": "4.3.8",
+  "image_id": "sha256:1612b9c34896d7efb631975bf49542693c4c6d129554c63f32a31b13edc37337",
+  "image_manifest": "sha256:df97856006bf521c7174dfb007d3ef7e80398570214a0cf2ac66a9b70be92669",
+  "ninja_graph_sha256": "c58f6a22edac1986c7e770b93b4e8c453cbe4bdbbe7e9267d2e8418b148569a0",
+  "ninja_rules_sha256": "b2e6cd3cce427e9a5de7e7aba9172177234ed93487a1426660a3772ab4ca3fea",
+  "native_objects_in_graph": 555,
+  "sdk_mcc_sha256": "0d222c2f82dd840f5c647572beaac8d4f8df6fd8fce381121f2301325ec7a97e",
+  "torch_config_sha256": "c98ebe5f9ef3dd4de2674771f9077c81f24b8b5a506c35f78361cd901d6de360",
+  "torch_cpu_so_sha256": "55ea977eb1b5c6b26ab563b28d0edf0e541f1adaef5e929a2af23e40926fb95b",
+  "torch_musa_so_sha256": "e71047cc0479943635c1c5a1271686787a8afe593ccaa5aa5b2a10b2de6e6761",
+  "tvm_ffi_so_sha256": "4419d50f9ac326505029038a796fc4f6cd98903919bc14c264be5088910c604f",
+  "compatibility_header_sha256": "437b3a965fe1e0b4127e2f7642ebffa1038e07890a23299770e4cefcd416ee18",
+  "sdk_cuda_new_header_sha256": "5a04f8a86e6b9018066ebfd85b7323c11ea9d17cae9923637246b6e46c850a73",
+  "variants": [
+    "prefill_16k_fp8_ep_sender",
+    "decode_mhc_pointwise",
+    "decode_mhc_q6_linear_output"
+  ]
+}
