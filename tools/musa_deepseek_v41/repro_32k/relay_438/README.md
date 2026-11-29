@@ -118,3 +118,11 @@ python3 "$output_root/a-indexer-source/tools/musa_deepseek_v41/build_indexer_aot
 平均 TPOT 为 **23.508907472 ms/token**，距严格目标 20 ms/token 的差为 +3.508907472。TPOT P50 23.358873，P95 31.242060，最慢 91.203017 ms/token。保留全部计分样本、实际输入和原终态，暖机单列。[逐条匿名数据](decode_migrated_guide_f_samples.json)
 
 角色使用现有的 `B_P` 和 `B_D_Q6_LINEAR` 偏好配置，绑定当前主机、设备和实载资产。跨机差异按各自实际配置披露。
+
+## 同一 P ELF 的 Gate 权重缓存
+
+两次独立服务各执行一暖两测，输入实为 32000 token，输出实为 1 token。缓存关闭／开启的平均 TTFT 分别为 1264.200194 ms 和 1249.2723115 ms，逐条正文相同。开启后 P 涉及的最小暖后空闲显存由 1422 MiB 降至 1021 MiB，KV 池规格相同。
+
+开启配置另完成 4 暖、128 条、C1、rate inf 和暖后 flush 的完整指南 F。原客户端均值 **1228.80047567 ms**，对应严格线差额 **+128.800475671 ms**。124 条有 SSE 正文，其中 122 条含可见字符。正文计时均值 1268.405631 ms，最慢 1376.298314 ms。4 条原生 EOS-only 的真实首正文仍为缺失。[逐条匿名数据](prefill_gate_cache_guide_f_samples.json)
+
+沿用 `prefill_16k_query_rope_sparse_picks` 同一编译产物，P 运行配置选 `A_P_QUERY_ROPE_SPARSE_GATECACHE`，D 用 `A_D`。
