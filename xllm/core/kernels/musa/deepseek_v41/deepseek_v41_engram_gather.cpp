@@ -2,7 +2,7 @@
 SPDX-License-Identifier: Apache-2.0
 ==============================================================================*/
 
-#include "core/kernels/musa/deepseek_v41_engram_gather.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gather.h"
 
 #include <glog/logging.h>
 #include <torch/utils.h>

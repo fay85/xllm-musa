@@ -14,7 +14,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <cmath>
 #include <cstdint>
 
-#include "core/kernels/musa/deepseek_v41_engram_gate.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gate.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
 namespace xllm::kernel::musa {

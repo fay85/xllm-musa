@@ -2,7 +2,7 @@
 SPDX-License-Identifier: Apache-2.0
 ==============================================================================*/
 
-#include "core/kernels/musa/deepseek_v41_dense_block32.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_dense_block32.h"
 
 #include <glog/logging.h>
 

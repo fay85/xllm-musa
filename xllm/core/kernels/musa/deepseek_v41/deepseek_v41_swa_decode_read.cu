@@ -17,7 +17,7 @@ limitations under the License.
 #include <limits>
 #include <type_traits>
 
-#include "core/kernels/musa/deepseek_v41_swa_decode_read.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_swa_decode_read.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
 namespace xllm::kernel::musa {

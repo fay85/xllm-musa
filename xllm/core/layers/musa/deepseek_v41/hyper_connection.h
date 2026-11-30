@@ -19,7 +19,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <tuple>
 #include <utility>
 
-#include "core/kernels/musa/deepseek_v41_mhc_prenorm.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_mhc_prenorm.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"

@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <cmath>
 #include <cstdint>
 
-#include "core/kernels/musa/deepseek_v41_pair_pool.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_pair_pool.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
 namespace xllm::kernel::musa {

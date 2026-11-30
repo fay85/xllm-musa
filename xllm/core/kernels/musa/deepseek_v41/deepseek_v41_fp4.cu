@@ -19,7 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 
-#include "core/kernels/musa/deepseek_v41_fp4_accum.cuh"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_fp4_accum.cuh"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_fp8_quant_utils.cuh"
 #include "core/kernels/musa/musa_kernel_utils.h"
