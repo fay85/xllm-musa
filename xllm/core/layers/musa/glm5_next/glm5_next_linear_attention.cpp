@@ -446,7 +446,8 @@ std::shared_ptr<const MusaKdaBatchMetadata> prepare_musa_kda_batch(
     int64_t tokens,
     int64_t state_capacity,
     const torch::Tensor& host_indices,
-    const torch::Tensor& host_cu) {
+    const torch::Tensor& host_cu,
+    const torch::Tensor& verify_slots) {
   CHECK_EQ(indices.dim(), 1);
   CHECK_EQ(indices.scalar_type(), torch::kInt32);
   CHECK_EQ(cu_seqlens.dim(), 1);
@@ -473,7 +474,16 @@ std::shared_ptr<const MusaKdaBatchMetadata> prepare_musa_kda_batch(
   }
   auto result = std::make_shared<MusaKdaBatchMetadata>();
   result->state_indices = indices.contiguous();
-  result->state_indices_long = indices.to(torch::kLong).contiguous();
+  if (verify_slots.defined()) {
+    CHECK_EQ(verify_slots.device(), indices.device());
+    CHECK_EQ(verify_slots.scalar_type(), torch::kInt32);
+    CHECK_EQ(verify_slots.dim(), 2);
+    CHECK_EQ(verify_slots.size(0), indices.numel());
+    CHECK_EQ(verify_slots.numel(), tokens);
+    result->verify_slots = verify_slots;
+  } else {
+    result->state_indices_long = indices.to(torch::kLong).contiguous();
+  }
   result->state_capacity = state_capacity;
   result->num_tokens = tokens;
   return result;

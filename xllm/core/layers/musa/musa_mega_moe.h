@@ -40,7 +40,8 @@ class MusaMegaMoe final {
                         double clamp,
                         const torch::Tensor& output_buffer = {},
                         bool partition_replicated_input = true,
-                        bool force_prefill = false);
+                        bool force_prefill = false,
+                        int64_t decode_rows = 0);
   torch::Tensor forward_local_shard(const torch::Tensor& input,
                                     const torch::Tensor& ids,
                                     const torch::Tensor& weights,

@@ -57,9 +57,8 @@ void fill_native_engine_state(NativeEngineStateBuilder& builder,
   const uint32_t dp_count = std::max<uint32_t>(descriptor.topology().dp(), 1);
   const std::vector<size_t> free_blocks = block_manager_pool.num_free_blocks();
   const std::vector<size_t> used_blocks = block_manager_pool.num_used_blocks();
-  // Prefix-cache blocks are not free, but the allocator can evict them.
-  // Reporting them as reclaimable lets the service admit the next request
-  // instead of waiting out the queue and returning 503.
+  const std::vector<size_t> total_blocks =
+      block_manager_pool.num_total_blocks();
   const std::vector<size_t> prefix_cache_blocks =
       block_manager_pool.num_blocks_in_prefix_cache();
   NativeEngineStateSnapshot snapshot;
@@ -78,11 +77,7 @@ void fill_native_engine_state(NativeEngineStateBuilder& builder,
     const uint64_t used = rank < used_blocks.size()
                               ? static_cast<uint64_t>(used_blocks[rank])
                               : 0;
-    uint64_t total = free + used;
-    if (dp_count == 1 &&
-        static_cast<uint64_t>(block_manager_pool.num_blocks()) > total) {
-      total = block_manager_pool.num_blocks();
-    }
+    const uint64_t total = rank < total_blocks.size() ? total_blocks[rank] : 0;
     snapshot.kv_free_blocks[rank] = std::min(free, total);
     snapshot.kv_used_blocks[rank] =
         std::min(used, total - snapshot.kv_free_blocks[rank]);
@@ -91,8 +86,11 @@ void fill_native_engine_state(NativeEngineStateBuilder& builder,
         rank < prefix_cache_blocks.size()
             ? static_cast<uint64_t>(prefix_cache_blocks[rank])
             : 0;
-    const uint64_t occupied = total - snapshot.kv_free_blocks[rank];
-    snapshot.prefix_cache_reclaimable_blocks[rank] = std::min(cached, occupied);
+    // Cached blocks still referenced by a running sequence cannot be evicted.
+    const uint64_t evictable =
+        total - snapshot.kv_free_blocks[rank] - snapshot.kv_used_blocks[rank];
+    snapshot.prefix_cache_reclaimable_blocks[rank] =
+        std::min(cached, evictable);
   }
   std::string error;
   const std::optional<proto::EngineState> state =

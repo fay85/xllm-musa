@@ -50,6 +50,10 @@ class Glm5NextMtpDecoderLayerImpl final
                                        int32_t layer_index)
       : MtpDecoderLayerImplBase<layer::Glm5NextDecoderLayer>(context,
                                                              layer_index) {}
+  void run_idle_experts(const torch::Tensor& empty,
+                        const ModelInputParams& params) {
+    decoder_block()->run_idle_experts(empty, params);
+  }
 };
 TORCH_MODULE(Glm5NextMtpDecoderLayer);
 
@@ -149,6 +153,16 @@ class Glm5NextMtpModelImpl final
                       const ModelInputParams& params) {
     using Base = MtpModelImplBase<Glm5NextMtpDecoderLayer,
                                   Glm5NextMtpLayerForwardAdapter>;
+    if (params.meta.num_sequences == 0 &&
+        params.parallel.dp_global_token_nums.size() > 1) {
+      kernel::musa::TvmffiComputeStreamGuard guard(tokens.device());
+      auto empty = torch::empty({0, get_word_embedding()->weight().size(1)},
+                                tokens.options().dtype(torch::kBFloat16));
+      for (auto& block : decoder_layers()) {
+        block->run_idle_experts(empty, params);
+      }
+      return ModelOutput(empty);
+    }
     if (!params.attn_metadata && !params.enable_graph &&
         !params.attention.host.kpool_query_lens.empty()) {
       // Accepted-span replay and recursive GLM5 drafts consume the device

@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -48,13 +49,19 @@ class RoutedMoeSharedExpertImpl final : public torch::nn::Module {
                             double swiglu_limit = 0.0);
 
   torch::Tensor forward(const torch::Tensor& hidden_states);
-
+  torch::Tensor start_verify(const torch::Tensor& input);
+  torch::Tensor finish_verify(const torch::Tensor& partial,
+                              const torch::Tensor& input);
   void load_state_dict(const StateDict& state_dict);
   void load_state_dict(const StateDict& state_dict,
                        const std::vector<std::string>& gate_up_names,
                        const std::string& down_name);
 
  private:
+  bool can_split_fp8(const torch::Tensor& input) const;
+  torch::Tensor forward_up(const torch::Tensor& input);
+  torch::Tensor forward_down(const torch::Tensor& activated);
+
   bool fp8_decode_ready() const;
   void load_down_scale(const StateDict& state_dict,
                        const std::string& down_name);
@@ -100,6 +107,12 @@ class RoutedMoeImpl final : public torch::nn::Module {
                 const torch::TensorOptions& options,
                 int32_t layer_id = 0);
 
+  void run_idle_experts(const torch::Tensor& empty,
+                        const ModelInputParams& params);
+  std::future<torch::Tensor> enqueue_verify_shared_expert(
+      const torch::Tensor& input,
+      const ModelInputParams& params);
+
   torch::Tensor forward_with_selected_experts(
       const torch::Tensor& hidden_states,
       const torch::Tensor& topk_weights,
@@ -107,12 +120,14 @@ class RoutedMoeImpl final : public torch::nn::Module {
       const ModelInputParams& input_params,
       bool skip_tp_allreduce = false,
       const torch::Tensor& output_buffer = {},
-      const RoutedMoeTokenShard* token_shard = nullptr);
+      const RoutedMoeTokenShard* token_shard = nullptr,
+      std::future<torch::Tensor> pending_shared = {});
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights(const std::string& prefix = "") const;
 
  private:
+  torch::Tensor launch_shared_expert(const torch::Tensor& input);
   void load_experts(const StateDict& state_dict);
   torch::Tensor apply_expert(const torch::Tensor& input,
                              int64_t local_expert_id) const;
@@ -181,6 +196,7 @@ class RoutedMoeImpl final : public torch::nn::Module {
   ProcessGroup* tp_pg_ = nullptr;
   ProcessGroup* ep_pg_ = nullptr;
   bool ep_dispatch_enabled_ = false;
+  bool attention_dp_ = false;
   std::shared_ptr<MusaMegaMoe> mega_moe_;
 
   RoutedMoeSharedExpert shared_experts_{nullptr};

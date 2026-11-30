@@ -583,6 +583,15 @@ std::vector<size_t> BlockManagerPool::num_blocks_in_prefix_cache() const {
   return num_blocks_in_prefix_cache;
 }
 
+std::vector<size_t> BlockManagerPool::num_total_blocks() const {
+  std::vector<size_t> totals;
+  totals.reserve(block_managers_.size());
+  for (const auto& manager : block_managers_) {
+    totals.push_back(manager->num_total_blocks());
+  }
+  return totals;
+}
+
 std::vector<size_t> BlockManagerPool::num_free_blocks() const {
   std::vector<size_t> num_free_blocks(block_managers_.size());
   for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {

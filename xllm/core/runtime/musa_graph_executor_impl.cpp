@@ -72,6 +72,21 @@ namespace {
 
 std::atomic<uint32_t> s_completed_musa_graph_captures{0};
 
+bool uses_local_glm_decode_graph(const ModelArgs& args,
+                                 const runtime::Options& options) {
+  return layer::uses_glm5_next_graph(args.model_type()) &&
+         options.instance_role() == InstanceRole::DECODE &&
+         options.cp_size() == 1 && options.dp_size() > 1 &&
+         options.world_size() == options.dp_size() &&
+         options.ep_size() == options.dp_size();
+}
+
+int32_t glm_expert_exchange_width(const ModelInputParams& params) {
+  const auto& counts = params.parallel.dp_global_token_nums;
+  CHECK(!counts.empty());
+  return *std::max_element(counts.begin(), counts.end());
+}
+
 bool s_enable_graph_timing() {
   static const bool val = [] {
     const char* env = std::getenv("XLLM_GRAPH_TIMING");
@@ -2439,6 +2454,7 @@ bool MusaGraph::capture(CausalLM* model,
                         const c10::musa::MempoolId_t& pool,
                         std::unique_ptr<MusaMemPool> pool_owner) {
   model_ = model;
+  const bool local_glm_graph = uses_local_glm_decode_graph(args, options);
   is_glm_graph_ = layer::uses_glm5_next_graph(args.model_type());
   is_glm_prefill_ =
       is_glm_graph_ && (params.meta.batch_forward_type.is_prefill() ||
@@ -2690,6 +2706,7 @@ bool MusaGraph::capture(CausalLM* model,
     for (int warmup_iter = 0; warmup_iter < num_warmup_iters; ++warmup_iter) {
       capture_stream.synchronize();
       {
+        layer::Glm5LocalGraphWarmup local_warmup(local_glm_graph);
         xllm::kernel::musa::TvmffiPreparationSyncGuard ffi_sync_guard;
         auto warmup_output = forward();
         if (should_capture_graph_aux_hidden_states(args, options) &&
@@ -2733,6 +2750,7 @@ bool MusaGraph::capture(CausalLM* model,
     if (!is_piecewise_ && !skip_graph_warmup) {
       xllm::kernel::musa::begin_ffi_alloc_record();
       {
+        layer::Glm5LocalGraphWarmup local_warmup(local_glm_graph);
         xllm::kernel::musa::TvmffiPreparationSyncGuard ffi_sync_guard;
         forward();
       }
@@ -2856,7 +2874,11 @@ bool MusaGraph::capture(CausalLM* model,
 
   // The external custom-allreduce backend records graph buffer addresses
   // during capture. Exchange and register their IPC metadata before replay.
-  finalize_musa_custom_allreduce_graphs();
+  // TP1 has no custom all-reduce buffers. Its DP peers can already be in
+  // the real expert exchange while this rank finishes an independent capture.
+  if (!local_glm_graph) {
+    finalize_musa_custom_allreduce_graphs();
+  }
 
   // Explicitly restore stream after capture before replay logic.
   stream_guard.reset();
@@ -3606,6 +3628,13 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
   torch::NoGradGuard no_grad;
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode();
+  const bool local_glm_graph = uses_local_glm_decode_graph(args_, options_);
+  if (local_glm_graph && params.meta.num_sequences == 0) {
+    // Idle attention ranks have no attention/KV metadata. Participate once
+    // in the model's EP-only forward for the peers' real replay.
+    COUNTER_INC(num_model_execution_total_eager);
+    return model_->forward(tokens, positions, kv_caches, params);
+  }
   if (layer::uses_glm5_next_graph(args_.model_type())) {
     bool supported_forward =
         (is_decode || is_prefill ||
@@ -3749,7 +3778,8 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
   // spec-verify conv / Mate GDN checkpoint kernel, captured per
   // (num_tokens, q_len). No padding: num_tokens = batch * (K+1).
   const bool spec_verify_graph = [&]() {
-    if (!(params.is_spec_verify &&
+    if (local_glm_graph ||
+        !(params.is_spec_verify &&
           params.meta.batch_forward_type.is_chunked_prefill() &&
           params.gdn_mtp_verify_cache != nullptr &&
           params.gdn_mtp_verify_cache->enabled &&
@@ -3966,7 +3996,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
           });
       bucket_num_tokens = sequences * width;
     }
-    uint32_t graph_shape_key =
+    uint64_t graph_shape_key =
         layer::uses_glm5_next_graph(args_.model_type())
             ? layer::glm5_next_graph_key(bucket_num_tokens,
                                          params.meta.kv_max_seq_len)
@@ -3979,6 +4009,11 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
       graph_shape_key |= static_cast<uint32_t>(chain->steps) << 24;
     }
     // Check if captured graph exists for this bucket num_tokens
+    // MegaMoE records the maximum peer row count as a launch argument.
+    if (local_glm_graph) {
+      graph_shape_key |=
+          static_cast<uint64_t>(glm_expert_exchange_width(params)) << 32;
+    }
     auto it = graphs_.find(graph_shape_key);
     if (it != graphs_.end()) {
       CHECK(!reuse_existing_graph || it->second->captured_without_padding());
@@ -4160,6 +4195,9 @@ std::vector<int32_t> MusaGraphExecutorImpl::get_prefill_graph_key(
   const std::vector<int32_t>& q_seq_lens = params.attention.host.q_seq_lens;
   std::vector<int32_t> key;
   key.reserve(q_seq_lens.size() + 4);
+  if (uses_local_glm_decode_graph(args_, options_)) {
+    key.emplace_back(glm_expert_exchange_width(params));
+  }
   key.emplace_back(
       static_cast<int32_t>(get_prefill_graph_num_tokens(num_tokens, params)));
   key.emplace_back(params.meta.batch_forward_type.is_chunked_prefill() ? 1 : 0);

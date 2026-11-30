@@ -20,6 +20,7 @@ BASE_PORT="${GLM5_PORT:-18901}"
 MASTER_ADDR="${GLM5_MASTER_ADDR:-127.0.0.1:29888}"
 NNODES="${GLM5_NNODES:-8}"
 EP_SIZE="${GLM5_EP_SIZE:-8}"
+DP_SIZE="${GLM5_DP_SIZE:-1}"
 CP_SIZE="${GLM5_CP_SIZE:-8}"
 MAX_MEMORY_UTILIZATION="${GLM5_MAX_MEMORY_UTILIZATION:-0.80}"
 MAX_TOKENS_PER_BATCH="${GLM5_MAX_TOKENS_PER_BATCH:-32768}"
@@ -113,7 +114,7 @@ PY_GEMM
 ensure_ops_cache() {
   ensure_sparse_ops_cache
   if (( NUM_SPECULATIVE_TOKENS > 0 )); then
-    local heads=$((64 / NNODES))
+    local heads=$((64 * DP_SIZE / NNODES))
     local verify_module="glm5_kda_verify_bf16_h${heads}"
     if [[ ! -f "${FLASHINFER_OPS_PATH}/${verify_module}/${verify_module}.so" ]]; then
       python3 "${SCRIPT_DIR}/compile_musa_kda.py" --verify-heads "${heads}" --ops-path "${FLASHINFER_OPS_PATH}"
@@ -291,7 +292,10 @@ if [[ "$ENABLE_DISAGG_PD" == true ]]; then
     --vmodule=disagg_pd_scheduler=1,mooncake_kv_cache_transfer=1 --usercode_in_pthread=true)
 fi
 if [[ $INSTANCE_ROLE == DECODE && $ENABLE_GRAPH == true ]]; then
-  PD_ARGS+=(--enable_graph_vmm_pool=false)
+  # With DP8, three usable per-rank slots cover two requests and a prefix
+  # checkpoint. Leave the rest of the cache budget for their attention KV.
+  PD_ARGS+=(--enable_graph_vmm_pool=false
+    --max_linear_state_cache_slots="${GLM5_MAX_LINEAR_STATE_CACHE_SLOTS:-3}")
 fi
 SPECULATIVE_ARGS=()
 if [[ "${NUM_SPECULATIVE_TOKENS}" -gt 0 ]]; then
@@ -342,6 +346,7 @@ for ((r = 0; r < NNODES; ++r)); do
     --port="${RANK_PORT}" \
     --nnodes="${NNODES}" \
     --node_rank="${r}" \
+    --dp_size="${DP_SIZE}" \
     --ep_size="${EP_SIZE}" \
     --cp_size="${CP_SIZE}" \
     --kv_split_size=1 \

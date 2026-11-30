@@ -66,10 +66,13 @@ limitations under the License.
 #include "core/framework/speculative/speculative_profile_registry.h"
 #include "core/layers/common/dsa_topk_share_plan.h"
 #if defined(USE_MUSA)
+#include "core/framework/kv_cache/linear_state_restore.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
+#include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/lm_head.h"
 #include "core/layers/musa/glm5_next/glm5_next_graph_policy.h"
+#include "core/layers/musa/glm5_next/glm5_next_linear_attention.h"
 #include "core/layers/musa/qwen3_gated_delta_net_base.h"
 #include "core/runtime/glm5_draft_chain.h"
 #endif
@@ -668,6 +671,66 @@ class MtpInputUpload final {
   bool pack_;
   std::vector<AttentionInput::PackedTensorInput> pending_;
 };
+
+#if defined(USE_MUSA)
+// Publish KDA checkpoint slots and the attention metadata for the same verify
+// batch on the prepare stream. Only the token IDs depend on the final draft.
+void upload_glm5_eager_verify(ModelInputParams& params,
+                              MtpInputUpload& upload,
+                              std::vector<AttentionInput::PackedIntInput> extra,
+                              const std::vector<KVCache>& caches,
+                              bool enable_mla,
+                              int32_t width,
+                              const torch::Device& device) {
+  const auto& ids = params.embedding.linear_state_ids;
+  const int64_t sequences = static_cast<int64_t>(ids.size());
+  const auto& cu = params.attention.host.q_seq_lens;
+  CHECK_EQ(cu.size(), ids.size() + 1);
+  auto slots = torch::empty({sequences, width}, torch::kInt32);
+  int32_t* dst = slots.data_ptr<int32_t>();
+  for (int32_t id : ids) {
+    CHECK_GE(id, 0);
+    const int64_t first = static_cast<int64_t>(id) * width;
+    CHECK_LE(first + width - 1, std::numeric_limits<int32_t>::max());
+    for (int32_t step = 0; step < width; ++step) {
+      *dst++ = static_cast<int32_t>(first + step);
+    }
+  }
+  torch::Tensor device_slots;
+  extra.push_back({&ids, nullptr, &params.embedding.linear_state_indices});
+  upload.stage(slots, slots.options().device(device), device_slots);
+  upload.upload(params.attention, device, extra);
+
+  // Eager verify builds metadata before the target worker prepares its inputs.
+  params.linear_state_validity_mask = build_linear_state_mask(
+      params.attention.host.kv_cache_tokens_nums, sequences);
+  layer::AttentionMetadataBuildOptions options;
+  options.materialize_linear_state_validity = false;
+  options.allow_single_sequence_length_view = true;
+  auto metadata = std::make_shared<layer::AttentionMetadata>(
+      layer::AttentionMetadataBuilder::build(
+          params, enable_mla, "half", std::nullopt, device, options));
+  int64_t capacity = std::numeric_limits<int64_t>::max();
+  for (const auto& cache : caches) {
+    const auto conv = cache.get_conv_cache();
+    if (conv.defined()) {
+      capacity = std::min(capacity, conv.size(0));
+    }
+  }
+  if (capacity != std::numeric_limits<int64_t>::max()) {
+    CHECK(metadata->q_cu_seq_lens.is_same(params.attention.device.q_seq_lens));
+    metadata->musa_kda_batch =
+        layer::prepare_musa_kda_batch(params.embedding.linear_state_indices,
+                                      metadata->q_cu_seq_lens,
+                                      slots.numel(),
+                                      capacity,
+                                      specBuilder::make_cpu_int_tensor(ids),
+                                      specBuilder::make_cpu_int_tensor(cu),
+                                      device_slots);
+  }
+  params.attn_metadata = std::move(metadata);
+}
+#endif
 
 runtime::Options mtp_target_options(const runtime::Options& options) {
   auto opts = options;
@@ -1731,6 +1794,13 @@ bool MTPWorkerImpl::owns_npu_parallel_input_prepare() const { return false; }
 
 std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
     const ForwardInput& input) {
+  // Empty attention-DP ranks only run the expert exchange. No sampled token
+  // reaches the output RPC, so retire their retained inputs on the compute
+  // stream before publishing the empty step.
+  const bool allow_async_output =
+      enable_schedule_overlap() &&
+      !(Platform::is_musa() && parallel_args_.dp_size() > 1 &&
+        is_glm5_next_target_model_type(context_.get_model_args().model_type()));
   const bool use_prelaunched_first_draft =
       input.input_params.meta.batch_forward_type.is_decode() &&
       can_use_combined_first_draft(input) &&
@@ -1758,8 +1828,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
       append_failed_request_ids(*output, draft_output.value());
     }
     clear_all_output_embeddings(*output);
-    finalize_output_on_stream(
-        *output, *compute_stream_, enable_schedule_overlap());
+    finalize_output_on_stream(*output, *compute_stream_, allow_async_output);
     return output;
   } else {
     ForwardInput draft_extend_prepared;
@@ -1818,8 +1887,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
       append_failed_request_ids(output, draft_output);
     }
     clear_all_output_embeddings(output);
-    finalize_output_on_stream(
-        output, *compute_stream_, enable_schedule_overlap());
+    finalize_output_on_stream(output, *compute_stream_, allow_async_output);
     if (can_prelaunch_next_first_draft(input)) {
       ForwardInput next_first_draft_input = input;
       for (int32_t& token_num :
@@ -4423,7 +4491,28 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
                                   nullptr,
                                   &input_params.num_accepted_tokens});
     }
-    upload.upload(input_params.attention, device_, extra_int_inputs);
+#if defined(USE_MUSA)
+    const auto& state_ids = input_params.embedding.linear_state_ids;
+    if (is_glm5_next_target_model_type(
+            context_.get_model_args().model_type()) &&
+        use_chunked_prefill_spec_verify_path() &&
+        !supports_expanded_spec_verify() &&
+        !ExecutionConfig::get_instance().enable_graph() &&
+        !input_params.enable_graph && input_params.is_spec_verify &&
+        record_ready_event && num_sequences > 0 &&
+        static_cast<int64_t>(state_ids.size()) == num_sequences) {
+      upload_glm5_eager_verify(input_params,
+                               upload,
+                               std::move(extra_int_inputs),
+                               impl_->kv_caches(),
+                               context_.get_model_args().enable_mla(),
+                               num_val_tokens,
+                               device_);
+    } else
+#endif
+    {
+      upload.upload(input_params.attention, device_, extra_int_inputs);
+    }
   }
   if (builds_expanded_spec_verify_attention()) {
     build_expanded_spec_verify_graph_input(

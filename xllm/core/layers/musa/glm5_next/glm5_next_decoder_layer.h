@@ -65,6 +65,8 @@ class Glm5NextDecoderLayerImpl final : public torch::nn::Module {
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
+  void run_idle_experts(const torch::Tensor& empty,
+                        const ModelInputParams& params);
 
   torch::Tensor forward(
       torch::Tensor& hidden_states,

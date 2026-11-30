@@ -5,7 +5,7 @@
 | 执行位置 | 命令 | 作用 |
 |---|---|---|
 | sj7 | `bash start_prefill.sh start` | 启动专用 etcd、router、coordinator 和 CP8/EP8 Prefill；P 产生第 1 个 token |
-| sj8 | `bash start_decode.sh start` | 启动 Attention TP8、CP1 的 Decode（框架 EP1，routed experts 在 8 卡上分片）；D 从 sj7 用 Mooncake RDMA PULL 读取状态并续算 |
+| sj8 | `bash start_decode.sh start` | 启动 Attention DP8、TP1、CP1 和 Expert EP8 的 eager Decode。请求所属 rank 从 sj7 拉取 KV/KDA 状态，每张卡持有 36 个 routed experts |
 | 任一容器 | `curl -fsS http://10.121.34.85:28888/readyz` | 确认路由已发现可接单的 P/D 对；新注册后允许几秒收敛 |
 | sj7 | `bash bench.sh pd 1 --out pd_logs/result.json` | 同一请求在两端的日志和客户端 20,000/16 指标；默认一次、并发 1、纯文本、无预热 |
 | 任一容器 | `tail -F pd_logs/{prefill,decode}/rank_0.log` | 同时查看两台服务器的实时日志，NFS 可有短暂延迟 |

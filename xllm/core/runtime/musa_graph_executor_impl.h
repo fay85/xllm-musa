@@ -510,7 +510,7 @@ class MusaGraphExecutorImpl final : public ExecutorImpl {
   runtime::Options options_;
 
   // Lazy-loaded MUSA graphs for decode phase (by bucket_num_tokens).
-  absl::flat_hash_map<uint32_t, std::unique_ptr<MusaGraph>> graphs_;
+  absl::flat_hash_map<uint64_t, std::unique_ptr<MusaGraph>> graphs_;
   // Spec-verify (target validate) graphs keyed by (num_tokens, q_len).
   absl::flat_hash_map<uint64_t, std::unique_ptr<MusaGraph>> spec_verify_graphs_;
   // Piecewise prefill graphs keyed by get_prefill_graph_key().

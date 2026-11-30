@@ -43,7 +43,8 @@ std::shared_ptr<const MusaKdaBatchMetadata> prepare_musa_kda_batch(
     int64_t tokens,
     int64_t state_capacity,
     const torch::Tensor& host_indices = {},
-    const torch::Tensor& host_cu = {});
+    const torch::Tensor& host_cu = {},
+    const torch::Tensor& verify_slots = {});
 
 // Packs the four head-sharded projections and two replicated low-rank
 // projections into one local GEMM. Checkpoint shards may arrive in any order.

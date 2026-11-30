@@ -981,6 +981,21 @@ void WorkerService::GetLastStepResult(
         if (forward_outputs) {
           const ForwardOutput& forward_output = forward_outputs.value();
           const auto& sample_output = forward_output.sample_output;
+          // get_last_step_result returns a default output for an idle DP rank.
+          // There is no device copy or completion event for this RPC to wait
+          // on.
+          if (!sample_output.next_tokens.defined() &&
+              !forward_output.ready_event &&
+              forward_output.retained_inputs.empty() &&
+              forward_output.dit_forward_output.tensors.empty() &&
+              forward_output.dit_forward_output.text_output.empty() &&
+              forward_output.dit_forward_output.audio_tensors.empty() &&
+              forward_output.json_object_errors.empty() &&
+              forward_output.failed_request_ids.empty() &&
+              sample_output.mm_dict_vec.empty() &&
+              !::xllm::EPLBConfig::get_instance().enable_eplb()) {
+            return;
+          }
           int64_t prepared_token = forward_output.prepared_token;
           const auto& beam_search_output = forward_output.beam_search_output;
           torch::Tensor expert_load_data;
@@ -1062,18 +1077,15 @@ void WorkerService::GetLastStepResult(
 
           if (use_default_stream) {
             copy_output_to_host();
-          } else {
-            c10::StreamGuard stream_guard = stream_->set_stream_guard();
-            if (forward_outputs.value().ready_event != nullptr) {
-              CHECK(stream_->wait_event(forward_outputs.value().ready_event))
-                  << "wait forward output ready event failed.";
-            }
-            copy_output_to_host();
-          }
-          if (use_default_stream) {
             device_.synchronize_default_stream();
           } else {
-            stream_->synchronize();
+            c10::StreamGuard stream_guard = stream_->set_stream_guard();
+            if (!options_.enable_schedule_overlap() &&
+                forward_output.ready_event) {
+              CHECK(stream_->wait_event(forward_output.ready_event));
+            }
+            copy_output_to_host();
+            CHECK_EQ(stream_->synchronize(), 0);
 #if defined(USE_NPU)
             DeviceMonitor::get_instance().update_active_activation_memory(
                 device_.index());

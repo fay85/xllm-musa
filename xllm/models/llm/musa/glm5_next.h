@@ -135,6 +135,16 @@ class Glm5NextModelImpl final
     RECORD_USER_SCOPE("nn.Module: Glm5NextModel_0");
     torch::NoGradGuard no_grad;
     CHECK_EQ(kv_caches.size(), layers_.size());
+    if (input_params.meta.num_sequences == 0 &&
+        input_params.parallel.dp_global_token_nums.size() > 1) {
+      kernel::musa::TvmffiComputeStreamGuard guard(device_);
+      auto empty = torch::empty({0, model_args_.hidden_size()},
+                                norm_->weight().options());
+      for (auto& block : layers_) {
+        block->run_idle_experts(empty, input_params);
+      }
+      return ModelOutput(empty);
+    }
     const bool use_prefill_cp =
         prefill_cp_enabled_ && !input_params.is_spec_verify &&
         (input_params.meta.batch_forward_type.is_prefill() ||
@@ -195,8 +205,16 @@ class Glm5NextModelImpl final
         host_table = attention.host.block_tables;
       }
     }
-    if (!modified_input_params.attn_metadata->enable_cuda_graph ||
-        !modified_input_params.attn_metadata->musa_kda_batch) {
+    // The eager MTP worker publishes this batch with the verify input event.
+    const bool prepared_verify =
+        modified_input_params.is_spec_verify && !batch.enable_cuda_graph &&
+        batch.musa_kda_batch && batch.musa_kda_batch->verify_slots.defined() &&
+        batch.musa_kda_batch->state_indices.is_same(
+            embedding.linear_state_indices) &&
+        batch.q_cu_seq_lens.is_same(attention.device.q_seq_lens) &&
+        batch.musa_kda_batch->num_tokens == global_rows;
+    if (!prepared_verify &&
+        (!batch.enable_cuda_graph || !batch.musa_kda_batch)) {
       // Own a fresh batch descriptor even when the scheduler reuses metadata.
       if (!modified_input_params.attn_metadata->enable_cuda_graph) {
         modified_input_params.attn_metadata =
@@ -232,7 +250,8 @@ class Glm5NextModelImpl final
     }
     const layer::AttentionMetadata& attn_metadata =
         *modified_input_params.attn_metadata;
-    if (modified_input_params.is_spec_verify && attn_metadata.musa_kda_batch) {
+    if (!prepared_verify && modified_input_params.is_spec_verify &&
+        attn_metadata.musa_kda_batch) {
       // All KDA layers verify the same rows. Build this once inside forward
       // so replay reads the live state indices from the persistent input.
       auto kda = std::make_shared<layer::MusaKdaBatchMetadata>(

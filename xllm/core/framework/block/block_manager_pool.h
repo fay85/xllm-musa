@@ -127,6 +127,7 @@ class BlockManagerPool : public KVCacheManager {
   int32_t block_size() const override;
   void reset_prefix_cache() override;
   std::vector<size_t> num_blocks_in_prefix_cache() const override;
+  std::vector<size_t> num_total_blocks() const;
   std::vector<size_t> num_free_blocks() const override;
   std::vector<size_t> num_used_blocks() const override;
   double kv_cache_utilization() const override;

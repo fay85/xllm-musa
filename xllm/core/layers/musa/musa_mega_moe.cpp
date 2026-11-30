@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
+#include "core/layers/musa/glm5_next/glm5_next_graph_policy.h"
 
 namespace xllm::layer {
 namespace {
@@ -188,6 +189,11 @@ torch::Tensor MusaMegaMoe::forward_local_shard(
   CHECK_GE(max_rank_rows, rows);
   auto output = output_buffer.defined() ? output_buffer.narrow(0, 0, rows)
                                         : torch::empty_like(input);
+  // Lazy graph preparation is rank-local. Its outputs are discarded; only
+  // the recorded graph's replay may exchange expert rows with peers.
+  if (Glm5LocalGraphWarmup::active()) {
+    return output.zero_();
+  }
   // Every rank must enter the same IPC rounds. Split proportionally so a
   // one-row CP imbalance also stays balanced at a capacity boundary.
   const int64_t rounds =
@@ -205,7 +211,9 @@ torch::Tensor MusaMegaMoe::forward_local_shard(
             clamp,
             output.narrow(0, begin, count),
             /*partition_replicated_input=*/false,
-            /*force_prefill=*/is_prefill);
+            /*force_prefill=*/is_prefill || max_rank_rows > 128,
+            /*decode_rows=*/!is_prefill && max_rank_rows <= 128 ? max_rank_rows
+                                                                : 0);
   }
   return output;
 }
@@ -220,7 +228,8 @@ torch::Tensor MusaMegaMoe::forward(const torch::Tensor& input,
                                    double clamp,
                                    const torch::Tensor& output_buffer,
                                    bool partition_replicated_input,
-                                   bool force_prefill) {
+                                   bool force_prefill,
+                                   int64_t decode_rows) {
   CHECK_EQ(input.size(1), kHidden);
   CHECK_EQ(input.scalar_type(), torch::kBFloat16);
   CHECK_EQ(weights.scalar_type(), torch::kFloat32);
@@ -237,9 +246,10 @@ torch::Tensor MusaMegaMoe::forward(const torch::Tensor& input,
                             : tokens;
   // Invalid rows carry no routes. In particular C1 is owned by rank zero,
   // not dispatched eight times from replicated attention outputs.
-  if (count < local_rows) {
-    views_[2].narrow(0, count, local_rows - count).fill_(-1);
-    views_[3].narrow(0, count, local_rows - count).zero_();
+  const int64_t padded_rows = std::max(local_rows, decode_rows);
+  if (count < padded_rows) {
+    views_[2].narrow(0, count, padded_rows - count).fill_(-1);
+    views_[3].narrow(0, count, padded_rows - count).zero_();
   }
   if (count > 0) {
     CHECK(km::deepseek_v4_mega_moe_pre_dispatch(input.narrow(0, start, count),
@@ -254,7 +264,7 @@ torch::Tensor MusaMegaMoe::forward(const torch::Tensor& input,
   // Do not feed artificial -1 routes to its persistent dispatch schedule.
   // Decode still needs a sentinel row on ranks with no owned tokens.
   const bool use_prefill = force_prefill || local_rows > 128;
-  const int64_t execution_rows = use_prefill ? count : local_rows;
+  const int64_t execution_rows = use_prefill ? count : padded_rows;
   auto output =
       output_buffer.defined() ? output_buffer : torch::empty_like(input);
   CHECK_EQ(output.sizes(), input.sizes());
@@ -265,8 +275,8 @@ torch::Tensor MusaMegaMoe::forward(const torch::Tensor& input,
   // A partially padded shard still needs scratch for its sentinel rows.
   torch::Tensor local_output = output;
   const bool padded_shard = count < execution_rows;
-  if (partition_replicated_input) {
-    if (count < tokens) {
+  if (partition_replicated_input || padded_shard) {
+    if (partition_replicated_input && count < tokens) {
       output.zero_();
     }
     local_output = padded_shard ? local_output_.narrow(0, 0, execution_rows)
@@ -332,7 +342,7 @@ torch::Tensor MusaMegaMoe::forward(const torch::Tensor& input,
   }
   // Decode custom all-reduce exports its input through legacy MUSA IPC.
   // Use the caller's persistent allocation, outside the graph VMM pool.
-  if (partition_replicated_input && padded_shard && count > 0) {
+  if (padded_shard && count > 0) {
     output.narrow(0, start, count).copy_(local_output.narrow(0, 0, count));
   }
   // The caller adds its TP-sharded shared expert, then one TP all-reduce

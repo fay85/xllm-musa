@@ -18,6 +18,9 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/csrc/autograd/profiler.h>
 #include <unistd.h>
+#if defined(USE_MUSA)
+#include <musa_runtime_api.h>
+#endif
 
 #include <chrono>
 #include <filesystem>
@@ -90,6 +93,12 @@ bool TorchProfiler::start() {
                                     /*with_stack=*/true,
                                     /*with_flops=*/false,
                                     /*with_modules=*/false);
+#if defined(USE_MUSA)
+    // An idle attention-DP rank may have queued EP work in the preceding
+    // scheduling step. Switch the process-wide MUPTI recorder at a device
+    // boundary, including the RPC result-copy stream.
+    CHECK_EQ(musaDeviceSynchronize(), musaSuccess);
+#endif
     ap::prepareProfiler(config, activities);
     ap::enableProfiler(config, activities);
   } catch (const std::exception& e) {
@@ -121,6 +130,9 @@ bool TorchProfiler::stop(const std::string& profile_dir, int32_t rank) {
                      << "': " << ec.message();
       }
     }
+#if defined(USE_MUSA)
+    CHECK_EQ(musaDeviceSynchronize(), musaSuccess);
+#endif
     auto result = ap::disableProfiler();
     if (result == nullptr) {
       LOG(ERROR) << "disableProfiler returned no result; no trace written.";

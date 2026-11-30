@@ -41,6 +41,8 @@ limitations under the License.
 #include "models/model_registry.h"
 #include "runtime/params_utils.h"
 #if defined(USE_MUSA)
+#include "core/framework/config/execution_config.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/runtime/glm5_greedy_head.h"
 #endif
 #include "util/threadpool.h"
@@ -204,8 +206,19 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     return ForwardOutput{};
   }
 
-  // TODO guojinrong, to adapt multi stream parallel later
-  // call model executor forward to get hidden states
+#if defined(USE_MUSA)
+  // The GLM verify head consumes the decoder output on the concrete FFI
+  // stream. Hand the tokens and selected hidden rows back together.
+  std::optional<kernel::musa::TvmffiComputeStreamGuard> verify_stream;
+  if (sync_policy == ForwardSyncPolicy::NO_SYNC &&
+      options_.instance_role() == InstanceRole::DECODE &&
+      input.input_params.is_spec_verify &&
+      is_glm5_next_target_model_type(context_.get_model_args().model_type()) &&
+      !ExecutionConfig::get_instance().enable_graph()) {
+    verify_stream.emplace(device_.unwrap());
+  }
+#endif
+
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, input.input_params);
   auto& sampling_params = input.sampling_params;

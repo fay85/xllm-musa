@@ -24,6 +24,25 @@ limitations under the License.
 
 namespace xllm::layer {
 
+// Extra graph preparation forwards run on the capturing rank alone. Their
+// expert outputs are consumed only to establish shapes and record scratch.
+class Glm5LocalGraphWarmup final {
+ public:
+  explicit Glm5LocalGraphWarmup(bool enabled) : previous_(active_) {
+    active_ = enabled;
+  }
+  ~Glm5LocalGraphWarmup() { active_ = previous_; }
+
+  Glm5LocalGraphWarmup(const Glm5LocalGraphWarmup&) = delete;
+  Glm5LocalGraphWarmup& operator=(const Glm5LocalGraphWarmup&) = delete;
+
+  static bool active() { return active_; }
+
+ private:
+  inline static thread_local bool active_ = false;
+  bool previous_;
+};
+
 inline bool uses_glm5_next_graph(std::string_view model_type) {
   return model_type == "glm5_next" || model_type == "glm5_next_mtp";
 }

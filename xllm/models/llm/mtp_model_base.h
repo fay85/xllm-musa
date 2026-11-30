@@ -431,6 +431,9 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
 
   virtual void update_expert_weight(int32_t layer_id) { return; }
 
+ protected:
+  DecoderLayerType& decoder_block() { return mtp_block_; }
+
  private:
   static constexpr int64_t kHcHeadSplitK = 32;
   static constexpr int64_t kHcHeadPartialWidth = 5;
@@ -636,6 +639,9 @@ class MtpModelImplBase : public torch::nn::Module {
   void set_word_embedding(layer::WordEmbedding& word_embedding) {
     embed_tokens_ = word_embedding;
   }
+
+ protected:
+  std::vector<DecoderLayerType>& decoder_layers() { return mtp_layers_; }
 
  private:
   ModelArgs model_args_;

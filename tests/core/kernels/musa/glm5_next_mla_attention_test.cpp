@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/layers/musa/glm5_next/glm5_next_mla_attention.h"
 
+#include <ATen/ThreadLocalState.h>
 #include <c10/core/StreamGuard.h>
 #include <gtest/gtest.h>
 #include <musa_runtime_api.h>
@@ -25,6 +26,7 @@ limitations under the License.
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <future>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -1827,6 +1829,67 @@ TEST_F(GlmSparseTest, GlmFp8RouterAppliesBiasOnlyToSelection) {
   }
 }
 
+TEST_F(GlmSparseTest, AttentionDpReturnsUnequalRowsToExpertSenders) {
+  const char* rank_text = std::getenv("XLLM_GLM_MEGA_RANK");
+  if (!rank_text) {
+    GTEST_SKIP() << "Requires eight-process MegaMoE launcher";
+  }
+  const int32_t rank = std::stoi(rank_text);
+  const torch::Device device(torch::kPrivateUse1, rank);
+  c10::musa::MUSAGuard device_guard(device);
+  const auto stream = c10::musa::getStreamFromPool(false, rank);
+  c10::StreamGuard stream_guard(stream.unwrap());
+  auto group = create_process_group(rank,
+                                    rank,
+                                    {0, 1, 2, 3, 4, 5, 6, 7},
+                                    8,
+                                    8,
+                                    29963,
+                                    "127.0.0.1",
+                                    "glm_attention_dp",
+                                    device);
+  auto workspace = MusaMegaMoe::acquire(group.get());
+  kernel::musa::TvmffiStreamOverrideGuard ffi_stream(
+      device, reinterpret_cast<void*>(stream.stream()));
+  auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  auto fp8 = opts.dtype(torch::kFloat8_e4m3fn);
+  auto fp32 = opts.dtype(torch::kFloat32);
+  auto w13 = torch::ones({36, 4096, 4096}, fp8);
+  auto s13 = torch::ones({36, 32, 32}, fp32);
+  s13.narrow(1, 0, 16).fill_(1.0 / 256);
+  s13.narrow(1, 16, 16).fill_(1.0 / 1024);
+  std::tie(w13, s13) = MusaMegaMoe::transform_gate_up(w13, s13);
+  auto w2 = torch::ones({36, 4096, 2048}, fp8);
+  auto s2 = torch::full(
+      {36, 32, 16}, static_cast<float>(rank + 1) / (8 * 2048), fp32);
+  for (int32_t round = 0; round < 3; ++round) {
+    const int32_t rows = round == 0 ? (rank == 3 ? 6 : 0) : (rank + round) % 8;
+    const int32_t max_rows = round == 0 ? 6 : 7;
+    // Vary the input per source rank and row. All eight expert ranks
+    // contribute, but each sender must receive only its own rows in order.
+    auto values = (torch::arange(rows, fp32) + rank + 1) / 16;
+    auto input = values.to(torch::kBFloat16)
+                     .unsqueeze(1)
+                     .expand({rows, 4096})
+                     .contiguous();
+    auto ids = (torch::arange(8, opts.dtype(torch::kInt32)) * 36)
+                   .unsqueeze(0)
+                   .repeat({rows, 1});
+    auto weights = torch::full({rows, 8}, 2.5 / 8, fp32);
+    auto actual = workspace->forward_local_shard(
+        input, ids, weights, w13, s13, w2, s2, 10.0, max_rows, false, {});
+    auto gate = (values * 16).clamp_max(10);
+    auto expected = ((gate * gate.sigmoid()) * (values * 4) * (2.5 * 4.5 / 8))
+                        .unsqueeze(1)
+                        .expand({rows, 4096});
+    EXPECT_EQ(actual.sizes(), input.sizes());
+    EXPECT_TRUE(torch::allclose(
+        actual.to(torch::kFloat32).cpu(), expected.cpu(), 0.04, 0.02))
+        << "rank=" << rank << " round=" << round;
+  }
+  ASSERT_EQ(musaStreamSynchronize(stream.stream()), musaSuccess);
+}
+
 TEST_F(GlmSparseTest, MegaMoeEp8WorkerPreservesClampOwnershipAndReplay) {
   const char* rank_text = std::getenv("XLLM_GLM_MEGA_RANK");
   if (rank_text == nullptr) {
@@ -2482,6 +2545,71 @@ TEST(GlmDsaCpTest, McclContextParallelWorker) {
   }
   EXPECT_GT(counted.pool_gathers, 0);
   ASSERT_EQ(musaDeviceSynchronize(), musaSuccess);
+}
+
+TEST_F(GlmSparseTest, VerifySharedExpertMatchesUnsplitForwardAcrossStreams) {
+  const auto opts =
+      torch::TensorOptions().device(device_).dtype(torch::kBFloat16);
+  ProcessGroup one(0, 1, device_);
+  QuantArgs quant;
+  quant.quant_method("fp8").weight_block_size({128, 128});
+  RoutedMoeSharedExpert shared(4096, 256, "silu", quant, &one, opts, 10.0);
+  Weights weights;
+  for (const std::string projection : {"gate_proj", "up_proj", "down_proj"}) {
+    const int32_t rows = projection == "down_proj" ? 4096 : 256;
+    const int32_t cols = projection == "down_proj" ? 256 : 4096;
+    weights[projection + ".weight"] =
+        (torch::randn({rows, cols}, torch::kFloat32) * 5)
+            .to(torch::kFloat8_e4m3fn);
+    weights[projection + ".weight_scale_inv"] =
+        torch::full({rows / 128, cols / 128}, 0.001, torch::kFloat32);
+  }
+  shared->load_state_dict(StateDict(weights));
+  const auto side =
+      c10::musa::getStreamFromPool(/*isHighPriority=*/false, /*device=*/0);
+  ASSERT_NE(side.stream(), stream_.stream());
+  musaEvent_t ready, done;
+  ASSERT_EQ(musaEventCreateWithFlags(&ready, musaEventDisableTiming),
+            musaSuccess);
+  ASSERT_EQ(musaEventCreateWithFlags(&done, musaEventDisableTiming),
+            musaSuccess);
+  for (int32_t rows : {6, 1, 12, 6}) {
+    auto input = torch::randn({rows, 4096}, torch::kBFloat16).to(device_);
+    auto expected = shared->forward(input).clone();
+    ASSERT_EQ(musaEventRecord(ready, stream_.stream()), musaSuccess);
+    ASSERT_EQ(musaStreamWaitEvent(side.stream(), ready, 0), musaSuccess);
+    torch::Tensor partial;
+    {
+      c10::StreamGuard side_guard(side.unwrap());
+      partial = shared->start_verify(input);
+      ASSERT_EQ(musaEventRecord(done, side.stream()), musaSuccess);
+    }
+    ASSERT_EQ(musaStreamWaitEvent(stream_.stream(), done, 0), musaSuccess);
+    const auto actual = shared->finish_verify(partial, input);
+    EXPECT_TRUE(torch::equal(actual.cpu(), expected.cpu())) << "rows=" << rows;
+
+    // Exercise the eager verify fork/join with the complete shared MLP on
+    // the auxiliary stream and an independent result on the caller.
+    auto next_input = input.neg();
+    auto reference = shared->forward(next_input).clone();
+    ASSERT_EQ(musaEventRecord(ready, stream_.stream()), musaSuccess);
+    auto pending = std::async(
+        std::launch::async, at::wrapPropagateTLSState([&] {
+          c10::StreamGuard side_guard(side.unwrap());
+          EXPECT_EQ(musaStreamWaitEvent(side.stream(), ready, 0), musaSuccess);
+          auto output = shared->forward(next_input);
+          EXPECT_EQ(musaEventRecord(done, side.stream()), musaSuccess);
+          return output;
+        }));
+    auto routed = next_input.mul(0.5);
+    auto side_output = pending.get();
+    ASSERT_EQ(musaStreamWaitEvent(stream_.stream(), done, 0), musaSuccess);
+    EXPECT_TRUE(
+        torch::equal((routed + side_output).cpu(), (routed + reference).cpu()))
+        << "rows=" << rows;
+  }
+  EXPECT_EQ(musaEventDestroy(done), musaSuccess);
+  EXPECT_EQ(musaEventDestroy(ready), musaSuccess);
 }
 
 TEST_F(GlmSparseTest, CpLocalOperationsAtModelDimensions) {

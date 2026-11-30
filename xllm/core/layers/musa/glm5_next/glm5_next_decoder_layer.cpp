@@ -190,6 +190,14 @@ void Glm5NextDecoderLayerImpl::verify_loaded_weights() const {
   }
 }
 
+void Glm5NextDecoderLayerImpl::run_idle_experts(
+    const torch::Tensor& empty,
+    const ModelInputParams& params) {
+  if (sparse_moe_) {
+    sparse_moe_->run_idle_experts(empty, params);
+  }
+}
+
 torch::Tensor Glm5NextDecoderLayerImpl::forward(
     torch::Tensor& hidden_states,
     std::optional<torch::Tensor>& residual,
@@ -296,10 +304,9 @@ torch::Tensor Glm5NextDecoderLayerImpl::forward(
       torch::Tensor ffn_input_2d = ffn_input.reshape({-1, ffn_input.size(-1)});
       const bool is_prefill =
           attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
-      RECORD_USER_SCOPE("nn.Module: MoEGate");
-      auto [topk_weights, topk_ids] =
-          sparse_gate_->forward(ffn_input_2d, is_prefill);
       ModelInputParams moe_input_params;
+      moe_input_params.parallel.dp_global_token_nums =
+          input_params.parallel.dp_global_token_nums;
       moe_input_params.attn_metadata = input_params.attn_metadata;
       moe_input_params.is_spec_verify = input_params.is_spec_verify;
       moe_input_params.meta.batch_forward_type =
@@ -314,10 +321,22 @@ torch::Tensor Glm5NextDecoderLayerImpl::forward(
           moe_input_params.meta.batch_forward_type = BatchForwardType::DECODE;
         }
       }
+      auto pending_shared = sparse_moe_->enqueue_verify_shared_expert(
+          ffn_input_2d, moe_input_params);
+      RECORD_USER_SCOPE("nn.Module: MoEGate");
+      auto [topk_weights, topk_ids] =
+          sparse_gate_->forward(ffn_input_2d, is_prefill);
       {
         RECORD_USER_SCOPE("nn.Module: DeepEPMoE");
         ffn_output = sparse_moe_->forward_with_selected_experts(
-            ffn_input_2d, topk_weights, topk_ids, moe_input_params);
+            ffn_input_2d,
+            topk_weights,
+            topk_ids,
+            moe_input_params,
+            /*skip_tp_allreduce=*/false,
+            /*output_buffer=*/{},
+            /*token_shard=*/nullptr,
+            std::move(pending_shared));
       }
       ffn_output = ffn_output.reshape(ffn_input.sizes());
     }

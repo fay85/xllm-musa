@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/layers/musa/routed_moe.h"
 
+#include <ATen/ThreadLocalState.h>
+#include <c10/core/thread_pool.h>
 #include <cuda_runtime_api.h>
 #include <glog/logging.h>
 
@@ -35,6 +37,7 @@ limitations under the License.
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/layers/common/attention_metadata.h"
+#include "core/layers/musa/glm5_next/glm5_next_graph_policy.h"
 #include "core/layers/musa/musa_fp8_linear.h"
 #include "core/layers/musa/musa_mega_moe.h"
 #include "core/util/env_var.h"
@@ -93,7 +96,8 @@ bool all_tensors_defined(const std::vector<torch::Tensor>& tensors) {
   });
 }
 
-struct SharedExpertOverlapState {
+class SharedExpertOverlapState final {
+ public:
   explicit SharedExpertOverlapState(int32_t device_id)
       : stream(
             c10::musa::getStreamFromPool(/*isHighPriority=*/false, device_id)) {
@@ -101,6 +105,22 @@ struct SharedExpertOverlapState {
              musaSuccess);
     CHECK_EQ(musaEventCreateWithFlags(&shared_ready, musaEventDisableTiming),
              musaSuccess);
+  }
+
+  void record_input() const {
+    const auto producer =
+        c10::musa::getCurrentMUSAStream(stream.device_index());
+    CHECK_EQ(musaEventRecord(input_ready, producer.stream()), musaSuccess);
+  }
+
+  template <typename Forward>
+  torch::Tensor run(Forward&& forward) {
+    c10::StreamGuard guard(stream.unwrap());
+    CHECK_EQ(musaStreamWaitEvent(stream.stream(), input_ready, /*flags=*/0),
+             musaSuccess);
+    auto output = forward();
+    CHECK_EQ(musaEventRecord(shared_ready, stream.stream()), musaSuccess);
+    return output;
   }
 
   c10::musa::MUSAStream stream;
@@ -353,6 +373,81 @@ bool RoutedMoeSharedExpertImpl::fp8_decode_ready() const {
          down_weight_scale_.size(1) == local_intermediate_size_ / 128;
 }
 
+bool RoutedMoeSharedExpertImpl::can_split_fp8(
+    const torch::Tensor& input) const {
+  return input.dim() == 2 && input.size(0) > 0 &&
+         input.size(0) <= kFp8GemvWorkspaceTokens && input.is_contiguous() &&
+         fp8_decode_ready();
+}
+
+torch::Tensor RoutedMoeSharedExpertImpl::forward_up(
+    const torch::Tensor& input) {
+  const int64_t num_tokens = input.size(0);
+  torch::Tensor gate_up = musa::fp8_linear_forward(
+      input,
+      gate_up_proj_->weight(),
+      gate_up_proj_->weight_scale(),
+      std::nullopt,
+      std::nullopt,
+      input.scalar_type(),
+      decode_gate_up_workspace_.narrow(
+          /*dim=*/0, /*start=*/0, /*length=*/num_tokens));
+  torch::Tensor activated = kernel::musa::deepseek_v4_shared_swiglu(
+      gate_up,
+      swiglu_limit_,
+      decode_activation_workspace_.narrow(
+          /*dim=*/0, /*start=*/0, /*length=*/num_tokens));
+  CHECK(activated.defined())
+      << "RoutedMoe shared-expert decode SwiGLU contract failed.";
+  return activated;
+}
+
+torch::Tensor RoutedMoeSharedExpertImpl::forward_down(
+    const torch::Tensor& activated) {
+  const int64_t num_tokens = activated.size(0);
+  torch::Tensor output = musa::fp8_linear_forward(
+      activated,
+      down_proj_->weight(),
+      down_weight_scale_,
+      std::nullopt,
+      std::nullopt,
+      activated.scalar_type(),
+      decode_output_workspace_.narrow(
+          /*dim=*/0, /*start=*/0, /*length=*/num_tokens));
+  return output;
+}
+
+torch::Tensor RoutedMoeSharedExpertImpl::start_verify(
+    const torch::Tensor& input) {
+  return can_split_fp8(input) ? forward_up(input)
+                              : gate_up_proj_->forward(input);
+}
+
+torch::Tensor RoutedMoeSharedExpertImpl::finish_verify(
+    const torch::Tensor& partial,
+    const torch::Tensor& input) {
+  if (can_split_fp8(input)) {
+    return forward_down(partial);
+  }
+  if (input.size(0) > kFp8GemvWorkspaceTokens && fused_shared_swiglu_ &&
+      down_proj_->supports_block_fp8_quantized_input()) {
+    auto [quantized, scales] =
+        kernel::musa::quantize_shared_swiglu_fp8(partial, swiglu_limit_);
+    return down_proj_->forward_block_fp8_quantized(quantized, scales);
+  }
+  torch::Tensor activated = torch::empty(
+      {input.size(0), local_intermediate_size_}, partial.options());
+  if (fused_shared_swiglu_) {
+    CHECK(kernel::musa::deepseek_v4_shared_swiglu(
+              partial, swiglu_limit_, activated)
+              .defined());
+  } else {
+    torch::Tensor gate_up = partial;
+    act_->forward(gate_up, activated);
+  }
+  return down_proj_->forward(activated);
+}
+
 torch::Tensor RoutedMoeSharedExpertImpl::forward(
     const torch::Tensor& hidden_states) {
   torch::Tensor input = hidden_states.reshape({-1, hidden_size_});
@@ -360,54 +455,8 @@ torch::Tensor RoutedMoeSharedExpertImpl::forward(
   if (num_tokens == 0) {
     return torch::empty_like(hidden_states);
   }
-  if (num_tokens > 0 && num_tokens <= kFp8GemvWorkspaceTokens &&
-      input.is_contiguous() && fp8_decode_ready()) {
-    torch::Tensor gate_up = musa::fp8_linear_forward(
-        input,
-        gate_up_proj_->weight(),
-        gate_up_proj_->weight_scale(),
-        std::nullopt,
-        std::nullopt,
-        input.scalar_type(),
-        decode_gate_up_workspace_.narrow(
-            /*dim=*/0, /*start=*/0, /*length=*/num_tokens));
-    torch::Tensor activated = kernel::musa::deepseek_v4_shared_swiglu(
-        gate_up,
-        swiglu_limit_,
-        decode_activation_workspace_.narrow(
-            /*dim=*/0, /*start=*/0, /*length=*/num_tokens));
-    CHECK(activated.defined())
-        << "RoutedMoe shared-expert decode SwiGLU contract failed.";
-    torch::Tensor output = musa::fp8_linear_forward(
-        activated,
-        down_proj_->weight(),
-        down_weight_scale_,
-        std::nullopt,
-        std::nullopt,
-        input.scalar_type(),
-        decode_output_workspace_.narrow(
-            /*dim=*/0, /*start=*/0, /*length=*/num_tokens));
-    return output.reshape(hidden_states.sizes());
-  }
-
-  torch::Tensor gate_up = gate_up_proj_->forward(input);
-  if (num_tokens > kFp8GemvWorkspaceTokens && fused_shared_swiglu_ &&
-      down_proj_->supports_block_fp8_quantized_input()) {
-    auto [quantized, scales] =
-        kernel::musa::quantize_shared_swiglu_fp8(gate_up, swiglu_limit_);
-    return down_proj_->forward_block_fp8_quantized(quantized, scales)
-        .reshape(hidden_states.sizes());
-  }
-  torch::Tensor activated =
-      torch::empty({num_tokens, local_intermediate_size_}, gate_up.options());
-  if (fused_shared_swiglu_) {
-    CHECK(kernel::musa::deepseek_v4_shared_swiglu(
-              gate_up, swiglu_limit_, activated)
-              .defined());
-  } else {
-    act_->forward(gate_up, activated);
-  }
-  return down_proj_->forward(activated).reshape(hidden_states.sizes());
+  auto partial = start_verify(input);
+  return finish_verify(partial, input).reshape(hidden_states.sizes());
 }
 
 void RoutedMoeSharedExpertImpl::load_down_scale(const StateDict& state_dict,
@@ -489,7 +538,11 @@ RoutedMoeImpl::RoutedMoeImpl(const ModelArgs& model_args,
   if (ep_size > 1) {
     CHECK(ep_pg_ != nullptr)
         << "RoutedMoe EP requires a moe_ep_group when ep_size > 1";
-    CHECK(env_flag_enabled("XLLM_GLM5_PREFILL_EP"))
+    attention_dp_ = parallel_args.dp_size() == ep_size &&
+                    parallel_args.cp_size() == 1 &&
+                    parallel_args.tp_group_ != nullptr &&
+                    parallel_args.tp_group_->world_size() == 1;
+    CHECK(attention_dp_ || env_flag_enabled("XLLM_GLM5_PREFILL_EP"))
         << "RoutedMoe EP1 requires XLLM_GLM5_PREFILL_EP=1";
     CHECK_EQ(ep_pg_->world_size(), ep_size)
         << "RoutedMoe EP group size must equal ep_size";
@@ -1245,6 +1298,65 @@ torch::Tensor RoutedMoeImpl::forward_generic_experts(
   return output;
 }
 
+torch::Tensor RoutedMoeImpl::launch_shared_expert(const torch::Tensor& input) {
+  auto* state = get_shared_expert_overlap_state(input.device().index());
+  state->record_input();
+  return state->run([&] {
+    auto output = shared_experts_(input);
+    if (shared_expert_gate_ && shared_expert_gate_is_loaded_) {
+      output.mul_(torch::sigmoid(shared_expert_gate_->forward(input)));
+    }
+    return output;
+  });
+}
+
+void RoutedMoeImpl::run_idle_experts(const torch::Tensor& empty,
+                                     const ModelInputParams& params) {
+  CHECK(attention_dp_ && mega_moe_);
+  CHECK(!params.parallel.dp_global_token_nums.empty());
+  const auto& counts = params.parallel.dp_global_token_nums;
+  const int64_t width = *std::max_element(counts.begin(), counts.end());
+  auto ids = torch::empty({0, topk_}, empty.options().dtype(torch::kInt32));
+  auto weights =
+      torch::empty({0, topk_}, empty.options().dtype(torch::kFloat32));
+  mega_moe_->forward_local_shard(empty,
+                                 ids,
+                                 weights,
+                                 w13_fp8_,
+                                 w13_fp8_scale_,
+                                 w2_fp8_,
+                                 w2_fp8_scale_,
+                                 swiglu_limit_,
+                                 width,
+                                 /*is_prefill=*/false,
+                                 {});
+}
+
+std::future<torch::Tensor> RoutedMoeImpl::enqueue_verify_shared_expert(
+    const torch::Tensor& input,
+    const ModelInputParams& params) {
+  // Start the independent shared branch while this thread submits routing
+  // and EP. The consumer joins the device event only when adding the outputs.
+  if (Glm5LocalGraphWarmup::active() || !attention_dp_ ||
+      !params.is_spec_verify || !shared_experts_ || !mega_moe_ ||
+      shared_expert_gate_is_loaded_ || input.size(0) == 0 ||
+      input.size(0) > kFp8GemvWorkspaceTokens || prefill_cp_enabled_ ||
+      params.meta.batch_forward_type.is_decode() ||
+      kernel::musa::is_stream_capturing()) {
+    return {};
+  }
+  auto* state = get_shared_expert_overlap_state(input.device().index());
+  state->record_input();
+  static thread_local c10::ThreadPool submitter(/*pool_size=*/1);
+  auto task = std::make_shared<std::packaged_task<torch::Tensor()>>(
+      at::wrapPropagateTLSState([state, expert = shared_experts_.ptr(), input] {
+        return state->run([&] { return expert->forward(input); });
+      }));
+  auto pending = task->get_future();
+  submitter.run([task = std::move(task)] { (*task)(); });
+  return pending;
+}
+
 torch::Tensor RoutedMoeImpl::forward_with_selected_experts(
     const torch::Tensor& hidden_states,
     const torch::Tensor& topk_weights,
@@ -1252,7 +1364,9 @@ torch::Tensor RoutedMoeImpl::forward_with_selected_experts(
     const ModelInputParams& input_params,
     bool skip_tp_allreduce,
     const torch::Tensor& output_buffer,
-    const RoutedMoeTokenShard* token_shard) {
+    const RoutedMoeTokenShard* token_shard,
+    std::future<torch::Tensor> pending_shared) {
+  torch::Tensor shared_output;
   const bool is_prefill = !input_params.meta.batch_forward_type.is_decode();
   const bool use_prefill_cp = prefill_cp_enabled_ && is_prefill;
 
@@ -1292,7 +1406,6 @@ torch::Tensor RoutedMoeImpl::forward_with_selected_experts(
       input_2d.device().is_privateuseone() &&
       ((overlap_verify && input_params.is_spec_verify && mega_moe_) ||
        !kernel::musa::is_stream_capturing());
-  torch::Tensor shared_output;
   SharedExpertOverlapState* shared_overlap_state = nullptr;
   if (use_prefill_cp && mega_moe_ && shared_experts_) {
     shared_output = shared_experts_(input);
@@ -1302,27 +1415,9 @@ torch::Tensor RoutedMoeImpl::forward_with_selected_experts(
   } else if (use_shared_expert_overlap) {
     shared_overlap_state = get_shared_expert_overlap_state(
         static_cast<int32_t>(input_2d.device().index()));
-    const c10::musa::MUSAStream current_stream =
-        c10::musa::getCurrentMUSAStream(input_2d.device().index());
-    CHECK_EQ(musaEventRecord(shared_overlap_state->input_ready,
-                             current_stream.stream()),
-             musaSuccess);
-    CHECK_EQ(musaStreamWaitEvent(shared_overlap_state->stream.stream(),
-                                 shared_overlap_state->input_ready,
-                                 /*flags=*/0),
-             musaSuccess);
-    {
-      c10::StreamGuard stream_guard(shared_overlap_state->stream.unwrap());
-      shared_output = shared_experts_(input);
-      if (shared_expert_gate_ && shared_expert_gate_is_loaded_) {
-        torch::Tensor gate =
-            torch::sigmoid(shared_expert_gate_->forward(input));
-        shared_output.mul_(gate);
-      }
+    if (!pending_shared.valid()) {
+      shared_output = launch_shared_expert(input);
     }
-    CHECK_EQ(musaEventRecord(shared_overlap_state->shared_ready,
-                             shared_overlap_state->stream.stream()),
-             musaSuccess);
   }
 
   CHECK_EQ(weights_2d.size(0), input_2d.size(0))
@@ -1334,6 +1429,11 @@ torch::Tensor RoutedMoeImpl::forward_with_selected_experts(
   if (mega_moe_ && ep_dispatch_enabled_) {
     CHECK(fp8_experts_loaded());
     int64_t max_rows = input_2d.size(0);
+    if (attention_dp_) {
+      const auto& counts = input_params.parallel.dp_global_token_nums;
+      CHECK(!counts.empty());
+      max_rows = *std::max_element(counts.begin(), counts.end());
+    }
     if (use_prefill_cp && input_params.attn_metadata &&
         input_params.attn_metadata->glm5_prefill_cp_enabled) {
       const int64_t total =
@@ -1349,7 +1449,7 @@ torch::Tensor RoutedMoeImpl::forward_with_selected_experts(
                                             w2_fp8_scale_,
                                             swiglu_limit_,
                                             max_rows,
-                                            is_prefill,
+                                            is_prefill && !attention_dp_,
                                             output_buffer);
   } else if (mega_moe_) {
     CHECK(fp8_experts_loaded());
@@ -1371,6 +1471,9 @@ torch::Tensor RoutedMoeImpl::forward_with_selected_experts(
         input_2d, ids_2d, weights_2d, input_params.meta.batch_forward_type);
   }
 
+  if (pending_shared.valid()) {
+    shared_output = pending_shared.get();
+  }
   if (shared_experts_ && !shared_output.defined()) {
     torch::Tensor serial_shared_output = shared_experts_(input);
     if (shared_expert_gate_ && shared_expert_gate_is_loaded_) {
