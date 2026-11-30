@@ -483,16 +483,83 @@ class DeepseekV41Attention final {
     torch::Tensor qr;
     std::tie(query, current_kv, qr) = projection_.prepare(
         hidden, positions, rope_table, /*static_verify=*/runtime[0].decode_capacity > 0);
+    static const bool enable_batched_hoist =
+        util::get_bool_env("XLLM_DSV41_BATCHED_DECODE_HOIST", true);
+    torch::Tensor pre_comp_values;
+    torch::Tensor pre_comp_scores;
+    torch::Tensor pre_index_query;
+    torch::Tensor pre_head_weights;
+    if (enable_batched_hoist) {
+      if (config_.mode == DeepseekV41AttentionMode::FULL) {
+        if (config_.ratio == 1) {
+          pre_comp_values =
+              torch::linear(hidden, weights_.compressor_kv).contiguous();
+        } else if (compressor_kv_gate_weight_.defined()) {
+          const torch::Tensor hidden_fp32 = hidden.to(torch::kFloat32);
+          const torch::Tensor fused =
+              torch::linear(hidden_fp32, compressor_kv_gate_weight_);
+          const auto chunks = fused.chunk(2, 1);
+          pre_comp_values = chunks[0].contiguous();
+          pre_comp_scores = chunks[1].contiguous();
+        } else {
+          const torch::Tensor hidden_fp32 = hidden.to(torch::kFloat32);
+          pre_comp_values =
+              torch::linear(hidden_fp32, weights_.compressor_kv).contiguous();
+          pre_comp_scores =
+              torch::linear(hidden_fp32, weights_.compressor_gate.value())
+                  .contiguous();
+        }
+      }
+      if (config_.mode != DeepseekV41AttentionMode::SWA &&
+          indexer_ != nullptr) {
+        bool any_needs_indexer = false;
+        for (int64_t row = 0; row < num_reqs; ++row) {
+          const bool static_decode = runtime[row].decode_capacity > 0;
+          const int64_t committed =
+              (static_decode ? runtime[row].decode_capacity
+                             : context_lengths[row]) /
+              config_.ratio;
+          const bool all_fit =
+              config_.short_context_indexer && static_decode &&
+              committed <= config_.index_topk &&
+              (committed + config_.candidate_block_size - 1) /
+                      config_.candidate_block_size <=
+                  config_.candidate_blocks;
+          if (!all_fit) {
+            any_needs_indexer = true;
+            break;
+          }
+        }
+        if (any_needs_indexer) {
+          std::tie(pre_index_query, pre_head_weights) =
+              indexer_->prepare_query(hidden, qr, positions, rope_table);
+        }
+      }
+      if (pre_comp_values.defined() || pre_index_query.defined()) {
+        LOG_FIRST_N(INFO, 2)
+            << "Native V4.1 batched decode hoist active: layer="
+            << config_.layer << " reqs=" << num_reqs
+            << " per_req_q=" << per_req_q
+            << " comp=" << pre_comp_values.defined()
+            << " idx_q=" << pre_index_query.defined();
+      }
+    }
     const auto table_row = [](const torch::Tensor& table, int64_t row) {
       return table.defined() ? table.narrow(0, row, 1) : torch::Tensor{};
+    };
+    const auto opt_slice = [](const torch::Tensor& tensor,
+                              int64_t off,
+                              int64_t len) {
+      return tensor.defined() ? tensor.narrow(0, off, len) : torch::Tensor{};
     };
     std::vector<torch::Tensor> attention(num_reqs);
     run_batched_streams(
         hidden.device(),
         num_reqs,
         {&hidden, &positions, &rope_table, &query, &current_kv, &qr,
-         &swa_table, &key_table, &index_table, &cache.swa, &cache.key,
-         &cache.index},
+         &pre_comp_values, &pre_comp_scores, &pre_index_query,
+         &pre_head_weights, &swa_table, &key_table, &index_table, &cache.swa,
+         &cache.key, &cache.index},
         [&](int64_t row) -> torch::Tensor {
           CHECK_GE(context_lengths[row], per_req_q);
           const int64_t off = row * per_req_q;
@@ -507,7 +574,12 @@ class DeepseekV41Attention final {
                                  runtime[row],
                                  query.narrow(0, off, per_req_q),
                                  current_kv.narrow(0, off, per_req_q),
-                                 qr.narrow(0, off, per_req_q));
+                                 qr.narrow(0, off, per_req_q),
+                                 /*prefill_query_offset=*/-1,
+                                 opt_slice(pre_index_query, off, per_req_q),
+                                 opt_slice(pre_head_weights, off, per_req_q),
+                                 opt_slice(pre_comp_values, off, per_req_q),
+                                 opt_slice(pre_comp_scores, off, per_req_q));
         },
         attention);
     return projection_.project_output(
@@ -650,7 +722,11 @@ class DeepseekV41Attention final {
                                 const torch::Tensor& query,
                                 const torch::Tensor& current_kv,
                                 const torch::Tensor& qr,
-                                int64_t prefill_query_offset = -1) {
+                                int64_t prefill_query_offset = -1,
+                                const torch::Tensor& pre_index_query = {},
+                                const torch::Tensor& pre_head_weights = {},
+                                const torch::Tensor& pre_comp_values = {},
+                                const torch::Tensor& pre_comp_scores = {}) {
     if (config_.mode == DeepseekV41AttentionMode::FULL &&
         prefill_query_offset < 0) {
       publish(hidden,
@@ -661,7 +737,9 @@ class DeepseekV41Attention final {
               key_table,
               index_table,
               context_length - hidden.size(0),
-              shared);
+              shared,
+              pre_comp_values,
+              pre_comp_scores);
     }
     std::optional<torch::Tensor> compressed;
     std::optional<torch::Tensor> picks;
@@ -726,8 +804,15 @@ class DeepseekV41Attention final {
             shared.candidates_layer = config_.layer;
           }
         } else {
-          auto [index_query, head_weights] =
-              indexer_->prepare_query(hidden, qr, positions, rope_table);
+          torch::Tensor index_query;
+          torch::Tensor head_weights;
+          if (pre_index_query.defined() && pre_head_weights.defined()) {
+            index_query = pre_index_query;
+            head_weights = pre_head_weights;
+          } else {
+            std::tie(index_query, head_weights) =
+                indexer_->prepare_query(hidden, qr, positions, rope_table);
+          }
           const torch::Tensor keys =
               reuse_read
                   ? shared.index_read->materialize()
@@ -1080,14 +1165,30 @@ class DeepseekV41Attention final {
                const torch::Tensor& key_table,
                const torch::Tensor& index_table,
                int64_t start_position,
-               DeepseekV41AttentionRuntime& shared) {
+               DeepseekV41AttentionRuntime& shared,
+               const torch::Tensor& pre_comp_values = {},
+               const torch::Tensor& pre_comp_scores = {}) {
     CHECK(indexer_ != nullptr);
     auto compressor = make_compressor(cache);
     auto [latent, starts] =
-        shared.decode_capacity > 0
-            ? compressor.forward_static(
-                  hidden, positions, start_position % 2 == 1, swa_table)
-            : compressor.forward(hidden, start_position, swa_table);
+        pre_comp_values.defined()
+            ? (shared.decode_capacity > 0
+                   ? compressor.forward_static_projected(
+                         hidden,
+                         pre_comp_values,
+                         pre_comp_scores,
+                         positions,
+                         start_position % 2 == 1,
+                         swa_table)
+                   : compressor.forward_projected(hidden,
+                                                  pre_comp_values,
+                                                  pre_comp_scores,
+                                                  start_position,
+                                                  swa_table))
+            : (shared.decode_capacity > 0
+                   ? compressor.forward_static(
+                         hidden, positions, start_position % 2 == 1, swa_table)
+                   : compressor.forward(hidden, start_position, swa_table));
     publish_compressed(
         latent, starts, rope_table, cache, key_table, index_table, shared);
   }
@@ -1135,9 +1236,9 @@ class DeepseekV41Attention final {
 
     explicit SharedSideStreamPool(const torch::Device& device)
         : fork_event(device.type()) {
-      streams.reserve(3);
-      join_events.reserve(3);
-      for (int i = 0; i < 3; ++i) {
+      streams.reserve(7);
+      join_events.reserve(7);
+      for (int i = 0; i < 7; ++i) {
         streams.push_back(
             c10::musa::getStreamFromPool(/*isHighPriority=*/false,
                                          device.index())
@@ -1168,7 +1269,7 @@ class DeepseekV41Attention final {
     static const bool enable_multi_stream =
         util::get_bool_env("XLLM_DSV41_ATTENTION_MULTI_STREAM", false);
     static const int64_t configured_streams = std::clamp<int64_t>(
-        util::get_int_env("XLLM_DSV41_ATTENTION_NUM_STREAMS", 2), 2, 4);
+        util::get_int_env("XLLM_DSV41_ATTENTION_NUM_STREAMS", 2), 2, 8);
     if (!enable_multi_stream || num_reqs <= 1) {
       for (int64_t row = 0; row < num_reqs; ++row) {
         outputs[row] = fn(row);

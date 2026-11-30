@@ -390,7 +390,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           decode_41216_bucket_);
       CHECK(native_dspark_ || args_.layers_to_capture().empty());
       LOG(INFO) << "Native V4.1 fixed-capacity Decode/verify enabled, graph="
-                << full_decode_graph_ << ", B=1..4, rows=1..24, capacities="
+                << full_decode_graph_ << ", B=1..8, rows=1..48, capacities="
                 << (decode_3072_bucket_ ? "512/3072/4096" : "512/4096")
                 << (decode_21504_bucket_ ? "/21504" : "")
                 << (decode_41216_bucket_ ? "/33792/34816/41216" : "")
@@ -2122,7 +2122,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       }
       LOG(INFO) << "Native V4.1 Engram layer=" << index << " rows=" << count
                 << " local_heads=" << local_heads << " world=" << engram_world
-                << " storage=" << (engram_cpu_offload ? "CPU" : "MUSA");
+                << " storage=" << (engram_cpu_offload ? "CPU" : "MUSA")
+                << " aot=" << (engram_aot_path_.empty() ? "off" : "on");
       engram_tables_[index] =
           std::make_unique<layer::DeepseekV41EngramEmbedding>(
               std::move(local_w),
@@ -2131,7 +2132,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               head_start,
               local_heads,
               engram_group,
-              engram_cpu_offload ? std::string{} : engram_aot_path_);
+              engram_aot_path_);
     }
   }
 

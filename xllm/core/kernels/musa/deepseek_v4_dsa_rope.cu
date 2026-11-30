@@ -581,7 +581,7 @@ void launch_deepseek_v41_rope_table_qdq(const torch::Tensor& input,
     if (env == nullptr) return true;
     return !(env[0] == '0' && env[1] == '\0');
   }();
-  if (inverse && heads == 64 && table.size(1) == 64 && input.size(0) > 48 &&
+  if (inverse && heads == 64 && table.size(1) == 64 && input.size(0) >= 6 &&
       input.size(0) <= 16384 && warp_local) {
     deepseek_v41_output_rope_warp_kernel<Position>
         <<<static_cast<uint32_t>(input.size(0) * heads),

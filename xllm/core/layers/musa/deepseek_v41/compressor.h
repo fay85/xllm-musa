@@ -187,6 +187,36 @@ class DeepseekV41Compressor final {
     return forward_impl(input, starts_odd ? 1 : 0, swa_block_table, position);
   }
 
+  std::tuple<torch::Tensor, torch::Tensor> forward_static_projected(
+      const torch::Tensor& input,
+      const torch::Tensor& values,
+      const torch::Tensor& scores,
+      const torch::Tensor& position,
+      bool starts_odd,
+      const torch::Tensor& swa_block_table) {
+    CHECK_GE(input.size(0), 1);
+    CHECK_LE(input.size(0), 6);
+    CHECK(position.defined() && position.is_contiguous());
+    CHECK_EQ(position.device(), input.device());
+    CHECK_EQ(position.scalar_type(), torch::kInt64);
+    CHECK_EQ(position.numel(), input.size(0));
+    CHECK_EQ(values.sizes(),
+             torch::IntArrayRef({input.size(0), kv_weight_.size(0)}));
+    CHECK_EQ(values.device(), input.device());
+    CHECK_EQ(values.scalar_type(), kv_weight_.scalar_type());
+    CHECK_EQ(scores.defined(), ratio_ == 2);
+    if (scores.defined()) {
+      CHECK_EQ(scores.sizes(), values.sizes());
+      CHECK_EQ(scores.device(), values.device());
+      CHECK_EQ(scores.scalar_type(), torch::kFloat32);
+    }
+    return forward_impl(input,
+                        starts_odd ? 1 : 0,
+                        swa_block_table,
+                        position,
+                        std::make_pair(values, scores));
+  }
+
  private:
   std::tuple<torch::Tensor, torch::Tensor> forward_impl(
       const torch::Tensor& input,

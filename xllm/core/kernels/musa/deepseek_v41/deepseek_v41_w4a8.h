@@ -60,7 +60,8 @@ torch::Tensor deepseek_v41_w4a8_combine(const torch::Tensor& expert_output,
                                         const torch::Tensor& expert_ids,
                                         const torch::Tensor& route_rows,
                                         const torch::Tensor& route_weights,
-                                        int64_t first_expert);
+                                        int64_t first_expert,
+                                        bool output_bf16 = false);
 
 torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& input_scale,

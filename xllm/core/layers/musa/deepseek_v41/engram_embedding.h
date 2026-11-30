@@ -12,8 +12,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <torch/torch.h>
 #include <torch/utils.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -57,6 +60,10 @@ class DeepseekV41EngramEmbedding final {
     CHECK_GE(vocab_start_, 0);
     CHECK_GE(head_start_, 0);
     CHECK_GT(local_heads_, 0);
+    if (weight_.is_cpu()) {
+      weight_ = weight_.contiguous();
+      scales_ = scales_.contiguous();
+    }
   }
 
   torch::Tensor local(const torch::Tensor& hash_ids) const {
@@ -78,29 +85,68 @@ class DeepseekV41EngramEmbedding final {
               .contiguous();
       if (!aot_directory_.empty() && weight_.size(1) == 256) {
         const int64_t total_rows = columns_cpu.numel();
+        if (total_rows == 0) {
+          return torch::empty({hash_ids.size(0), local_heads_, weight_.size(1)},
+                              hash_ids.options().dtype(torch::kBFloat16));
+        }
         const int64_t vocab_rows = weight_.size(0);
-        torch::Tensor ids_cpu =
-            torch::empty({total_rows}, columns_cpu.options());
-        torch::Tensor local_idx_cpu =
-            torch::empty({total_rows}, columns_cpu.options());
+        const int64_t cols = weight_.size(1);
+        const int64_t scale_cols = scales_.size(1);
         const int64_t* col_ptr = columns_cpu.data_ptr<int64_t>();
-        int64_t* ids_ptr = ids_cpu.data_ptr<int64_t>();
-        int64_t* local_ptr = local_idx_cpu.data_ptr<int64_t>();
+        const uint8_t* w_src = weight_.data_ptr<uint8_t>();
+        const uint8_t* s_src = scales_.data_ptr<uint8_t>();
+        // Synchronous D2H on columns_cpu above guarantees all prior async H2D
+        // DMA copies from our pinned staging buffers on this stream have
+        // finished before we refill them.
+        std::lock_guard<std::mutex> lock(pin_mu_);
+        if (!idx_pin_.defined() || idx_pin_.size(0) < total_rows) {
+          const int64_t cap = std::max<int64_t>(total_rows, 512);
+          const auto pin_u8 = torch::TensorOptions()
+                                  .device(torch::kCPU)
+                                  .dtype(torch::kUInt8)
+                                  .pinned_memory(true);
+          const auto pin_i64 = torch::TensorOptions()
+                                   .device(torch::kCPU)
+                                   .dtype(torch::kInt64)
+                                   .pinned_memory(true);
+          w_pin_ = torch::empty({cap, cols}, pin_u8);
+          s_pin_ = torch::empty({cap, scale_cols}, pin_u8);
+          idx_pin_ = torch::empty({cap}, pin_i64);
+        }
+        uint8_t* w_dst = w_pin_.data_ptr<uint8_t>();
+        uint8_t* s_dst = s_pin_.data_ptr<uint8_t>();
+        int64_t* local_ptr = idx_pin_.data_ptr<int64_t>();
+        int64_t n_owned = 0;
         for (int64_t i = 0; i < total_rows; ++i) {
           const int64_t rel = col_ptr[i] - vocab_start_;
           if (rel >= 0 && rel < vocab_rows) {
-            ids_ptr[i] = rel;
-            local_ptr[i] = i;
+            std::memcpy(w_dst + n_owned * cols, w_src + rel * cols, cols);
+            std::memcpy(s_dst + n_owned * scale_cols,
+                        s_src + rel * scale_cols,
+                        scale_cols);
+            local_ptr[i] = n_owned++;
           } else {
-            ids_ptr[i] = 0;
             local_ptr[i] = -1;
           }
         }
+        int64_t xfer_rows = n_owned;
+        if (xfer_rows == 0) {
+          std::memset(w_dst, 0, cols);
+          std::memset(s_dst, 0, scale_cols);
+          xfer_rows = 1;
+        }
         const torch::Tensor w_gpu =
-            weight_.index_select(0, ids_cpu).contiguous().to(hash_ids.device());
+            w_pin_.narrow(0, 0, xfer_rows)
+                .to(hash_ids.device(), /*non_blocking=*/true);
         const torch::Tensor s_gpu =
-            scales_.index_select(0, ids_cpu).contiguous().to(hash_ids.device());
-        const torch::Tensor idx_gpu = local_idx_cpu.to(hash_ids.device());
+            s_pin_.narrow(0, 0, xfer_rows)
+                .to(hash_ids.device(), /*non_blocking=*/true);
+        const torch::Tensor idx_gpu =
+            idx_pin_.narrow(0, 0, total_rows)
+                .to(hash_ids.device(), /*non_blocking=*/true);
+        LOG_FIRST_N(INFO, 2)
+            << "Native V4.1 Engram CPU pinned compact AOT gather: total_rows="
+            << total_rows << " owned_rows=" << n_owned;
         return kernel::musa::deepseek_v41_engram_gather(
                    w_gpu, s_gpu, idx_gpu, /*row_lo=*/0, aot_directory_)
             .view({hash_ids.size(0), local_heads_, weight_.size(1)});
@@ -189,6 +235,10 @@ class DeepseekV41EngramEmbedding final {
   int64_t local_heads_;
   ProcessGroup* group_;
   std::string aot_directory_;
+  mutable std::mutex pin_mu_;
+  mutable torch::Tensor w_pin_;
+  mutable torch::Tensor s_pin_;
+  mutable torch::Tensor idx_pin_;
 };
 
 }  // namespace xllm::layer
