@@ -31,6 +31,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -277,6 +278,18 @@ class DeepseekV41SharedMlp final {
       return fp8_down_->forward(activation);
     }
     const torch::Tensor value = quantize(input);
+    if (original_fp8_activation_ && input.size(0) >= 128 &&
+        util::get_bool_env("XLLM_DSV41_PREFILL_SHARED_SWIGLU_QDQ", true)) {
+      const torch::Tensor gate =
+          DeepseekV41Dense::project(value, gate_, verify_skinny_projection_);
+      const torch::Tensor up =
+          DeepseekV41Dense::project(value, up_, verify_skinny_projection_);
+      const torch::Tensor activation =
+          kernel::musa::deepseek_v41_shared_swiglu_qdq(gate, up, limit_);
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_SHARED_SWIGLU_QDQ rows="
+                           << gate.size(0) << " columns=" << gate.size(1);
+      return torch::linear(activation, down_);
+    }
     torch::Tensor packed;
     if (packed_gate_up_.defined() && input.size(0) == 1) {
       packed = torch::linear(value, packed_gate_up_);

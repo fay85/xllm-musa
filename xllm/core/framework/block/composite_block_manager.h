@@ -58,11 +58,15 @@ class CompositeBlockManager : public BlockManager {
   //                  budget and select its deepest checkpoint.
   //   SWA_COMPRESSED SWA + C4 + C128. Cross-leaf min, C128-stride clamp,
   //                  SWA tail-continuity, exact-repeat pop.
+  //   SWA_TOKEN      SWA + C1 + C2 (DeepSeek-V4.1). Cross-leaf min, C2-stride
+  //                  clamp (256 tokens, zero partial pair-pool state), SWA
+  //                  tail-continuity, bounded-replay tail margin.
   //   UNSUPPORTED    Prefix cache off (xtensor / --enable_prefix_cache=false).
   enum class LeafCombination : int8_t {
     FLAT_KV,
     FLAT_KV_LINEAR,
     SWA_COMPRESSED,
+    SWA_TOKEN,
     UNSUPPORTED,
   };
 

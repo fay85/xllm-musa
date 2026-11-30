@@ -34,6 +34,7 @@ limitations under the License.
 #include "framework/kv_cache/musa/deepseek_v4_kv_cache_impl.h"
 #endif
 #include "framework/model/model_args.h"
+#include "util/env_var.h"
 #include "util/pretty_print.h"
 #include "util/tensor_helper.h"
 #include "util/utils.h"
@@ -462,7 +463,25 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
   }
   const int64_t burst_blocks =
       std::max(util::ceil_div(burst_budget, block_size), publish_unit_blocks);
-  return swa_blocks_per_seq * max_seqs + burst_blocks + max_seqs + 2;
+  int64_t handoff_reserve_blocks = 0;
+#if defined(USE_MUSA)
+  // A completed P request can retain its SWA pages until D's PULL completes.
+  if (options.enable_disagg_pd &&
+      options.instance_role == InstanceRole::PREFILL &&
+      !options.is_draft_engine && options.dp_size == 1 &&
+      options.enable_chunked_prefill &&
+      options.max_tokens_per_chunk_for_prefill >= 8192 &&
+      util::is_deepseek_v41_model_type(model_args.model_type()) &&
+      util::get_bool_env("XLLM_DSV41_PD_PREFILL_SWA_HANDOFF_RESERVE", false)) {
+    handoff_reserve_blocks = util::ceil_div(
+        options.max_tokens_per_chunk_for_prefill, block_size);
+    LOG(INFO) << "[DSV41_P_SWA_HANDOFF_RESERVE] blocks="
+              << handoff_reserve_blocks
+              << ", chunk=" << options.max_tokens_per_chunk_for_prefill;
+  }
+#endif
+  return swa_blocks_per_seq * max_seqs + burst_blocks + max_seqs + 2 +
+         handoff_reserve_blocks;
 }
 
 void set_dsv4_compressed_counts(const Dsv4KVCacheEstimateCost& cache_cost,

@@ -192,6 +192,39 @@ __global__ void swa_verify_read_kernel(const c10::BFloat16* cache,
   }
 }
 
+template <typename Pick>
+__global__ void swa_prefill_sparse_picks_kernel(
+    const int64_t* __restrict__ positions,
+    const Pick* __restrict__ compressed,
+    int32_t* __restrict__ output,
+    int64_t floor,
+    int64_t previous,
+    int32_t window,
+    int32_t columns,
+    int32_t compressed_start,
+    int32_t compressed_rows,
+    int32_t output_width) {
+  const int32_t row = blockIdx.x;
+  const int64_t first = positions[row] - window + 1;
+  for (int32_t col = threadIdx.x; col < output_width; col += blockDim.x) {
+    int32_t selected = -1;
+    if (col < window) {
+      const int64_t desired = first + col;
+      const int64_t slot = desired - previous + window;
+      if (desired >= floor && slot >= 0 &&
+          slot < compressed_start + compressed_rows) {
+        selected = static_cast<int32_t>(slot);
+      }
+    } else if (col < window + columns) {
+      const int64_t key = compressed[row * columns + col - window];
+      if (key >= 0 && key < compressed_rows) {
+        selected = compressed_start + static_cast<int32_t>(key);
+      }
+    }
+    output[row * output_width + col] = selected;
+  }
+}
+
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_draft_read(
@@ -394,6 +427,68 @@ deepseek_v41_swa_decode_read(const torch::Tensor& cache,
   CHECK_EQ(current_kv.size(0), 1);
   return deepseek_v41_swa_verify_read(
       cache, current_kv, table, positions, window, compressed, extra);
+}
+
+torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
+    const torch::Tensor& positions,
+    const std::optional<torch::Tensor>& extra,
+    int64_t previous,
+    int64_t floor,
+    int64_t window,
+    int64_t compressed_start,
+    int64_t compressed_rows) {
+  CHECK(positions.is_contiguous());
+  CHECK_EQ(positions.dim(), 1);
+  CHECK_EQ(positions.scalar_type(), torch::kInt64);
+  CHECK_EQ(positions.device().type(), torch::kPrivateUse1);
+  CHECK_GT(positions.numel(), 0);
+  CHECK_LE(positions.numel(), 16384);
+  CHECK_GE(previous, floor);
+  CHECK_GE(floor, 0);
+  CHECK_GT(window, 0);
+  CHECK_LE(window, 4096);
+  CHECK_GE(compressed_start, window);
+  CHECK_GE(compressed_rows, 0);
+  CHECK_LT(compressed_start + compressed_rows, (1 << 22));
+  const int64_t columns = extra.has_value() ? extra->size(1) : 0;
+  const int64_t output_width = (window + columns + 63) / 64 * 64;
+  CHECK_LE(output_width, 4096);
+  if (extra.has_value()) {
+    CHECK_EQ(extra->device(), positions.device());
+    CHECK(extra->is_contiguous() && extra->dim() == 2);
+    CHECK_EQ(extra->size(0), positions.numel());
+    CHECK(extra->scalar_type() == torch::kInt32 ||
+          extra->scalar_type() == torch::kInt64);
+  } else {
+    CHECK_EQ(compressed_rows, 0);
+  }
+  torch::DeviceGuard guard(positions.device());
+  auto output = torch::empty({positions.numel(), output_width},
+                             positions.options().dtype(torch::kInt32));
+  const auto launch = [&](const auto* view) {
+    swa_prefill_sparse_picks_kernel<<<static_cast<uint32_t>(positions.numel()),
+                                      256,
+                                      0,
+                                      current_musa_stream(
+                                          positions.device())>>>(
+        positions.data_ptr<int64_t>(),
+        view,
+        output.data_ptr<int32_t>(),
+        floor,
+        previous,
+        window,
+        columns,
+        compressed_start,
+        compressed_rows,
+        output_width);
+  };
+  if (extra.has_value() && extra->scalar_type() == torch::kInt32) {
+    launch(extra->data_ptr<int32_t>());
+  } else {
+    launch(extra.has_value() ? extra->data_ptr<int64_t>() : nullptr);
+  }
+  check_musa_kernel_launch("V4.1 partition prefill sparse picks");
+  return output;
 }
 
 }  // namespace xllm::kernel::musa

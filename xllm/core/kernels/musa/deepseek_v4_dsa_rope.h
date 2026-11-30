@@ -39,4 +39,9 @@ torch::Tensor deepseek_v41_rope_table_qdq(const torch::Tensor& input,
                                           const torch::Tensor& table,
                                           bool inverse);
 
+// Rotate only the tail of a fresh BF16 P query allocation in place.
+void deepseek_v41_query_tail_inplace(const torch::Tensor& query,
+                                     const torch::Tensor& positions,
+                                     const torch::Tensor& table);
+
 }  // namespace xllm::kernel::musa

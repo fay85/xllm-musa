@@ -675,6 +675,8 @@ void BlockManagerPool::allocate_shared(Sequence* sequence) {
   if ((composite->leaf_combination() ==
            CompositeBlockManager::LeafCombination::SWA_COMPRESSED ||
        composite->leaf_combination() ==
+           CompositeBlockManager::LeafCombination::SWA_TOKEN ||
+       composite->leaf_combination() ==
            CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) &&
       sequence->kv_state().prefix_cache_matched()) {
     return;
