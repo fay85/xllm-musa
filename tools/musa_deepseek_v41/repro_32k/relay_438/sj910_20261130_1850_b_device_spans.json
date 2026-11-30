@@ -1,0 +1,489 @@
+{
+  "mode": "bounded_native_events",
+  "scoring": false,
+  "case": "SG438B910TARGETHEADEVENTSRUN",
+  "scope": "phase spans on the outer compute stream. May include wait and cannot establish GPU busy time.",
+  "source_sha256": "b41e14e3f7a21d96ac9f2d4f6647a6875c2d8a1f4b80f3ce0c897f31302c9773",
+  "per_rank": {
+    "0": {
+      "samples": 12,
+      "phase_medians": {
+        "commit_pending_done": {
+          "stream_ms": 0.0025599999353289604,
+          "host_ms": 0.016413999999999998,
+          "samples": 12
+        },
+        "prepare_decode_done": {
+          "stream_ms": 0.002539999899454415,
+          "host_ms": 0.013058,
+          "samples": 12
+        },
+        "draft_done": {
+          "stream_ms": 8.016800165176392,
+          "host_ms": 7.911697,
+          "samples": 12
+        },
+        "target_inputs_ready": {
+          "stream_ms": 0.013120000250637531,
+          "host_ms": 0.056440500000000005,
+          "samples": 12
+        },
+        "target_body_done": {
+          "stream_ms": 77.44923782348633,
+          "host_ms": 77.4723175,
+          "samples": 12
+        },
+        "target_output_projection_done": {
+          "stream_ms": 0.5064200162887573,
+          "host_ms": 0.22317900000000002,
+          "samples": 12
+        },
+        "target_forward_head_done": {
+          "stream_ms": 0.036159999668598175,
+          "host_ms": 0.054377499999999995,
+          "samples": 12
+        },
+        "rejection_done": {
+          "stream_ms": 0.108559999614954,
+          "host_ms": 0.35042,
+          "samples": 12
+        },
+        "accepted_host_ready": {
+          "stream_ms": 0.126740001142025,
+          "host_ms": 0.144616,
+          "samples": 12
+        },
+        "context_cache_done": {
+          "stream_ms": 3.002540111541748,
+          "host_ms": 3.030373,
+          "samples": 12
+        },
+        "step_end": {
+          "stream_ms": 0.11634000018239021,
+          "host_ms": 0.075517,
+          "samples": 12
+        }
+      }
+    },
+    "1": {
+      "samples": 12,
+      "phase_medians": {
+        "commit_pending_done": {
+          "stream_ms": 0.002539999899454415,
+          "host_ms": 0.017294999999999998,
+          "samples": 12
+        },
+        "prepare_decode_done": {
+          "stream_ms": 0.0026400000788271427,
+          "host_ms": 0.0135345,
+          "samples": 12
+        },
+        "draft_done": {
+          "stream_ms": 7.913100242614746,
+          "host_ms": 7.9161325,
+          "samples": 12
+        },
+        "target_inputs_ready": {
+          "stream_ms": 0.03978000208735466,
+          "host_ms": 0.0662845,
+          "samples": 12
+        },
+        "target_body_done": {
+          "stream_ms": 77.25452041625977,
+          "host_ms": 77.2473225,
+          "samples": 12
+        },
+        "target_output_projection_done": {
+          "stream_ms": 0.49643999338150024,
+          "host_ms": 0.2719125,
+          "samples": 12
+        },
+        "target_forward_head_done": {
+          "stream_ms": 0.03633999824523926,
+          "host_ms": 0.0613075,
+          "samples": 12
+        },
+        "rejection_done": {
+          "stream_ms": 0.23677999526262283,
+          "host_ms": 0.45207949999999997,
+          "samples": 12
+        },
+        "accepted_host_ready": {
+          "stream_ms": 0.12060000374913216,
+          "host_ms": 0.111319,
+          "samples": 12
+        },
+        "context_cache_done": {
+          "stream_ms": 3.3437399864196777,
+          "host_ms": 3.3416875,
+          "samples": 12
+        },
+        "step_end": {
+          "stream_ms": 0.1316400021314621,
+          "host_ms": 0.118584,
+          "samples": 12
+        }
+      }
+    },
+    "2": {
+      "samples": 12,
+      "phase_medians": {
+        "commit_pending_done": {
+          "stream_ms": 0.0026400000788271427,
+          "host_ms": 0.014421,
+          "samples": 12
+        },
+        "prepare_decode_done": {
+          "stream_ms": 0.0025199998635798693,
+          "host_ms": 0.011807000000000002,
+          "samples": 12
+        },
+        "draft_done": {
+          "stream_ms": 7.81596040725708,
+          "host_ms": 7.647855,
+          "samples": 12
+        },
+        "target_inputs_ready": {
+          "stream_ms": 0.01336000021547079,
+          "host_ms": 0.051238,
+          "samples": 12
+        },
+        "target_body_done": {
+          "stream_ms": 77.56067657470703,
+          "host_ms": 77.6831335,
+          "samples": 12
+        },
+        "target_output_projection_done": {
+          "stream_ms": 0.47247999906539917,
+          "host_ms": 0.214511,
+          "samples": 12
+        },
+        "target_forward_head_done": {
+          "stream_ms": 0.03678000159561634,
+          "host_ms": 0.051108,
+          "samples": 12
+        },
+        "rejection_done": {
+          "stream_ms": 0.1110600009560585,
+          "host_ms": 0.3378925,
+          "samples": 12
+        },
+        "accepted_host_ready": {
+          "stream_ms": 0.09968000277876854,
+          "host_ms": 0.14717550000000001,
+          "samples": 12
+        },
+        "context_cache_done": {
+          "stream_ms": 2.7591999769210815,
+          "host_ms": 2.7807565,
+          "samples": 12
+        },
+        "step_end": {
+          "stream_ms": 0.1256200075149536,
+          "host_ms": 0.093814,
+          "samples": 12
+        }
+      }
+    },
+    "3": {
+      "samples": 12,
+      "phase_medians": {
+        "commit_pending_done": {
+          "stream_ms": 0.002579999971203506,
+          "host_ms": 0.01731,
+          "samples": 12
+        },
+        "prepare_decode_done": {
+          "stream_ms": 0.0026400000788271427,
+          "host_ms": 0.012858999999999999,
+          "samples": 12
+        },
+        "draft_done": {
+          "stream_ms": 7.6356201171875,
+          "host_ms": 7.4513945,
+          "samples": 12
+        },
+        "target_inputs_ready": {
+          "stream_ms": 0.012500000186264515,
+          "host_ms": 0.054042,
+          "samples": 12
+        },
+        "target_body_done": {
+          "stream_ms": 77.5587158203125,
+          "host_ms": 77.6221415,
+          "samples": 12
+        },
+        "target_output_projection_done": {
+          "stream_ms": 0.509459987282753,
+          "host_ms": 0.20362550000000001,
+          "samples": 12
+        },
+        "target_forward_head_done": {
+          "stream_ms": 0.03532000072300434,
+          "host_ms": 0.050572,
+          "samples": 12
+        },
+        "rejection_done": {
+          "stream_ms": 0.10412000119686127,
+          "host_ms": 0.31879,
+          "samples": 12
+        },
+        "accepted_host_ready": {
+          "stream_ms": 0.10641999915242195,
+          "host_ms": 0.18001699999999998,
+          "samples": 12
+        },
+        "context_cache_done": {
+          "stream_ms": 2.462319850921631,
+          "host_ms": 2.4932065,
+          "samples": 12
+        },
+        "step_end": {
+          "stream_ms": 0.12634000182151794,
+          "host_ms": 0.095416,
+          "samples": 12
+        }
+      }
+    },
+    "4": {
+      "samples": 12,
+      "phase_medians": {
+        "commit_pending_done": {
+          "stream_ms": 0.002620000042952597,
+          "host_ms": 0.0150965,
+          "samples": 12
+        },
+        "prepare_decode_done": {
+          "stream_ms": 0.002680000150576234,
+          "host_ms": 0.011897,
+          "samples": 12
+        },
+        "draft_done": {
+          "stream_ms": 7.869420289993286,
+          "host_ms": 7.702062,
+          "samples": 12
+        },
+        "target_inputs_ready": {
+          "stream_ms": 0.012020000256597996,
+          "host_ms": 0.05609,
+          "samples": 12
+        },
+        "target_body_done": {
+          "stream_ms": 77.40471649169922,
+          "host_ms": 77.5002325,
+          "samples": 12
+        },
+        "target_output_projection_done": {
+          "stream_ms": 0.5247800052165985,
+          "host_ms": 0.228145,
+          "samples": 12
+        },
+        "target_forward_head_done": {
+          "stream_ms": 0.035179998725652695,
+          "host_ms": 0.0577125,
+          "samples": 12
+        },
+        "rejection_done": {
+          "stream_ms": 0.10575999692082405,
+          "host_ms": 0.367279,
+          "samples": 12
+        },
+        "accepted_host_ready": {
+          "stream_ms": 0.12191999703645706,
+          "host_ms": 0.1251735,
+          "samples": 12
+        },
+        "context_cache_done": {
+          "stream_ms": 3.0527600049972534,
+          "host_ms": 3.056655,
+          "samples": 12
+        },
+        "step_end": {
+          "stream_ms": 0.11168000102043152,
+          "host_ms": 0.10507,
+          "samples": 12
+        }
+      }
+    },
+    "5": {
+      "samples": 12,
+      "phase_medians": {
+        "commit_pending_done": {
+          "stream_ms": 0.002579999971203506,
+          "host_ms": 0.016989,
+          "samples": 12
+        },
+        "prepare_decode_done": {
+          "stream_ms": 0.002579999971203506,
+          "host_ms": 0.0133495,
+          "samples": 12
+        },
+        "draft_done": {
+          "stream_ms": 7.8348000049591064,
+          "host_ms": 7.689009,
+          "samples": 12
+        },
+        "target_inputs_ready": {
+          "stream_ms": 0.010940000414848328,
+          "host_ms": 0.055388999999999994,
+          "samples": 12
+        },
+        "target_body_done": {
+          "stream_ms": 77.47784423828125,
+          "host_ms": 77.568675,
+          "samples": 12
+        },
+        "target_output_projection_done": {
+          "stream_ms": 0.5165000259876251,
+          "host_ms": 0.23085450000000002,
+          "samples": 12
+        },
+        "target_forward_head_done": {
+          "stream_ms": 0.03562000021338463,
+          "host_ms": 0.0591495,
+          "samples": 12
+        },
+        "rejection_done": {
+          "stream_ms": 0.11410000175237656,
+          "host_ms": 0.371735,
+          "samples": 12
+        },
+        "accepted_host_ready": {
+          "stream_ms": 0.11155999824404716,
+          "host_ms": 0.1002985,
+          "samples": 12
+        },
+        "context_cache_done": {
+          "stream_ms": 2.5975000858306885,
+          "host_ms": 2.6204575,
+          "samples": 12
+        },
+        "step_end": {
+          "stream_ms": 0.11851999908685684,
+          "host_ms": 0.08973300000000001,
+          "samples": 12
+        }
+      }
+    },
+    "6": {
+      "samples": 12,
+      "phase_medians": {
+        "commit_pending_done": {
+          "stream_ms": 0.0024999999441206455,
+          "host_ms": 0.014911,
+          "samples": 12
+        },
+        "prepare_decode_done": {
+          "stream_ms": 0.002680000150576234,
+          "host_ms": 0.0118315,
+          "samples": 12
+        },
+        "draft_done": {
+          "stream_ms": 7.849560022354126,
+          "host_ms": 7.727618,
+          "samples": 12
+        },
+        "target_inputs_ready": {
+          "stream_ms": 0.012039999943226576,
+          "host_ms": 0.0590645,
+          "samples": 12
+        },
+        "target_body_done": {
+          "stream_ms": 77.41547775268555,
+          "host_ms": 77.45526849999999,
+          "samples": 12
+        },
+        "target_output_projection_done": {
+          "stream_ms": 0.5347999930381775,
+          "host_ms": 0.2315205,
+          "samples": 12
+        },
+        "target_forward_head_done": {
+          "stream_ms": 0.03579999879002571,
+          "host_ms": 0.0613775,
+          "samples": 12
+        },
+        "rejection_done": {
+          "stream_ms": 0.1064399965107441,
+          "host_ms": 0.37034849999999997,
+          "samples": 12
+        },
+        "accepted_host_ready": {
+          "stream_ms": 0.10635999590158463,
+          "host_ms": 0.146494,
+          "samples": 12
+        },
+        "context_cache_done": {
+          "stream_ms": 2.6095800399780273,
+          "host_ms": 2.6282145,
+          "samples": 12
+        },
+        "step_end": {
+          "stream_ms": 0.13496000319719315,
+          "host_ms": 0.1036025,
+          "samples": 12
+        }
+      }
+    },
+    "7": {
+      "samples": 12,
+      "phase_medians": {
+        "commit_pending_done": {
+          "stream_ms": 0.0026400000788271427,
+          "host_ms": 0.015006499999999999,
+          "samples": 12
+        },
+        "prepare_decode_done": {
+          "stream_ms": 0.0026400000788271427,
+          "host_ms": 0.012628,
+          "samples": 12
+        },
+        "draft_done": {
+          "stream_ms": 7.879540205001831,
+          "host_ms": 7.8011685,
+          "samples": 12
+        },
+        "target_inputs_ready": {
+          "stream_ms": 0.018200000748038292,
+          "host_ms": 0.06442200000000001,
+          "samples": 12
+        },
+        "target_body_done": {
+          "stream_ms": 77.36471939086914,
+          "host_ms": 77.3774675,
+          "samples": 12
+        },
+        "target_output_projection_done": {
+          "stream_ms": 0.5527600049972534,
+          "host_ms": 0.233073,
+          "samples": 12
+        },
+        "target_forward_head_done": {
+          "stream_ms": 0.03593999892473221,
+          "host_ms": 0.0589285,
+          "samples": 12
+        },
+        "rejection_done": {
+          "stream_ms": 0.10700000077486038,
+          "host_ms": 0.37246650000000003,
+          "samples": 12
+        },
+        "accepted_host_ready": {
+          "stream_ms": 0.10592000186443329,
+          "host_ms": 0.15704400000000002,
+          "samples": 12
+        },
+        "context_cache_done": {
+          "stream_ms": 2.7376599311828613,
+          "host_ms": 2.7625260000000003,
+          "samples": 12
+        },
+        "step_end": {
+          "stream_ms": 0.12742000073194504,
+          "host_ms": 0.09726850000000001,
+          "samples": 12
+        }
+      }
+    }
+  }
+}

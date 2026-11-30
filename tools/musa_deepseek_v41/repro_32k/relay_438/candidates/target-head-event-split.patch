@@ -1,0 +1,32 @@
+--- a/xllm/core/runtime/llm_worker_impl.cpp
++++ b/xllm/core/runtime/llm_worker_impl.cpp
+@@ -41,6 +41,7 @@
+ #include "layers/cuda/flashinfer_workspace.h"
+ #endif
+ #include "models/model_registry.h"
++#include "runtime/musa_spec_step_timing.h"
+ #include "runtime/params_utils.h"
+ #include "runtime/speculative_worker_utils.h"
+ #include "util/env_var.h"
+@@ -301,6 +302,10 @@
+   // call model executor forward to get hidden states
+   auto model_output = model_executor_->forward(
+       input.token_ids, input.positions, kv_caches_, input.input_params);
++  const bool timed_verify = input.input_params.is_spec_verify && !is_spec_draft_;
++  if (timed_verify) {
++    MusaSpecStepTiming::mark_active("target_body_done");
++  }
+   if (eplb_executor_ != nullptr) {
+     eplb_executor_->finish_eplb_step();
+   }
+@@ -373,6 +378,10 @@
+         logits =
+             model_->logits(model_output.hidden_states, selected_token_idxes);
+       }
++    }
++
++    if (timed_verify) {
++      MusaSpecStepTiming::mark_active("target_output_projection_done");
+     }
+ 
+     if (!enable_schedule_overlap() && !driver_ && !dp_driver_ &&
