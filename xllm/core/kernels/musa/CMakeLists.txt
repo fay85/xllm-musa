@@ -125,6 +125,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   musa_aot_kernel.cpp
   deepseek_v41/deepseek_v41_dense_block32.cpp
   deepseek_v41/deepseek_v41_indexer_score.cpp
+  deepseek_v41/deepseek_v41_indexer_topk.cu
   deepseek_v41/deepseek_v41_engram_gather.cpp
   deepseek_v41/deepseek_v41_engram_hash.cpp
   deepseek_v41/deepseek_v41_pair_pool.cu

@@ -40,8 +40,10 @@ size_t BlockManagerPool::reclaim_completed_pd_prefill_swa(Sequence* sequence) {
   auto* composite =
       static_cast<CompositeBlockManager*>(block_managers_[rank].get());
   const auto& leaves = composite->leaf_entries();
-  if (!leaves.contains(BlockType::SWA) || !leaves.contains(BlockType::C4) ||
-      !leaves.contains(BlockType::C128)) {
+  const bool has_compressed =
+      (leaves.contains(BlockType::C4) && leaves.contains(BlockType::C128)) ||
+      (leaves.contains(BlockType::C1) && leaves.contains(BlockType::C2));
+  if (!leaves.contains(BlockType::SWA) || !has_compressed) {
     return 0;
   }
   const auto count_valid = [&]() -> size_t {
