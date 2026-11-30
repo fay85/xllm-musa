@@ -519,6 +519,9 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
     std::vector<size_t> packed_metadata_slot_to_spec;
     torch::Tensor attn_mask;
     torch::Tensor start_pos;
+    // Per-sequence KV lengths are consumed by Graph-safe dynamic Mate index
+    // mapping. Persist the storage so replay never captures a temporary row.
+    torch::Tensor actual_seq_lengths_kv;
     torch::Tensor cos;
     torch::Tensor sin;
     torch::Tensor c4_cos;
@@ -1035,6 +1038,15 @@ class DeepseekV4ModelImpl
                                         dsa.start_pos.defined();
 
       if (acl_graph_forward && graph_metadata_ready) {
+        // Graph replay updates the persistent sequence lengths through the
+        // packed metadata buffer. start_pos is a derived tensor and is not
+        // part of that packed slot list, so recompute it before attention;
+        // otherwise compressor/indexer state keeps the capture-time offset.
+        if (dsa.actual_seq_lengths_kv.defined() &&
+            dsa.seq_lens_q.defined() && dsa.start_pos.defined()) {
+          dsa.start_pos.copy_(
+              (dsa.actual_seq_lengths_kv - dsa.seq_lens_q).to(torch::kInt32));
+        }
         bind_precomputed_dsa_rope_metadata(dsa, input_rope_by_ratio);
       } else if (metadata_prepared || graph_metadata_ready) {
         prepare_forward_dsa_runtime_metadata(
@@ -1473,6 +1485,8 @@ class DeepseekV4ModelImpl
         copy_to_persistent_tensor(dsa.attn_mask, persistent.attn_mask);
     dsa.start_pos =
         copy_to_persistent_tensor(dsa.start_pos, persistent.start_pos);
+    dsa.actual_seq_lengths_kv = copy_to_persistent_tensor(
+        dsa.actual_seq_lengths_kv, persistent.actual_seq_lengths_kv);
     dsa.cos = copy_to_persistent_tensor(dsa.cos, persistent.cos);
     dsa.sin = copy_to_persistent_tensor(dsa.sin, persistent.sin);
     dsa.c4_cos = copy_to_persistent_tensor(dsa.c4_cos, persistent.c4_cos);

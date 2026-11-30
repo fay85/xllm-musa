@@ -20,11 +20,21 @@ limitations under the License.
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <set>
 
 namespace xllm {
 namespace {
+
+// Optional capture detail for the online torch profiler. Off by default
+// because shapes/stacks add capture overhead and trace size; enable per
+// capture by exporting e.g. XLLM_PROFILE_REPORT_SHAPES=1 before the server
+// starts (read on /start_profile, applies to every rank's process env).
+bool env_flag_enabled(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
 
 namespace tp = torch::profiler::impl;
 namespace ap = torch::autograd::profiler;
@@ -84,12 +94,13 @@ bool TorchProfiler::start() {
         tp::ActivityType::CUDA,
 #endif
     };
-    const tp::ProfilerConfig config(tp::ProfilerState::KINETO,
-                                    /*report_input_shapes=*/false,
-                                    /*profile_memory=*/false,
-                                    /*with_stack=*/false,
-                                    /*with_flops=*/false,
-                                    /*with_modules=*/false);
+    const tp::ProfilerConfig config(
+        tp::ProfilerState::KINETO,
+        /*report_input_shapes=*/env_flag_enabled("XLLM_PROFILE_REPORT_SHAPES"),
+        /*profile_memory=*/false,
+        /*with_stack=*/env_flag_enabled("XLLM_PROFILE_WITH_STACK"),
+        /*with_flops=*/false,
+        /*with_modules=*/false);
     ap::prepareProfiler(config, activities);
     ap::enableProfiler(config, activities);
   } catch (const std::exception& e) {

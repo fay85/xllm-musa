@@ -298,7 +298,14 @@ void AsyncResponseProcessor::batch_process_stream_requests(
         auto seq_output = seq->generate_streaming_output(size, *tokenizer_);
         if (seq_output.has_value()) {
           req_output->outputs.push_back(std::move(seq_output.value()));
-          if (seq->num_generated_tokens() == 1) {
+          // Only a request that was created on the prefill side should mark
+          // the first streamed generation as prefill-complete.  Decode-side
+          // requests receive that first token through FirstGeneration and
+          // have an empty decode address; marking them here makes the
+          // upstream service treat the decode stream as finished after the
+          // bootstrap token.
+          if (seq->num_generated_tokens() == 1 &&
+              !request->state().decode_address.empty()) {
             // currently only support one sequence when enable_service_routing
             // IMPROVE LATER: support enable_schedule_overlap in Default mode
             // for stream request

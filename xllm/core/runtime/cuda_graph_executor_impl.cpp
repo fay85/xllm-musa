@@ -1201,6 +1201,10 @@ bool CudaGraph::capture(CausalLM* model,
       model,
       persistent_param_.persistent_positions(padded_num_tokens_),
       graph_params_opt.value());
+  // RoPE and DSA metadata are rebuilt from replay positions on the current
+  // stream. The graph reads the persistent buffers through its captured
+  // addresses; establish the producer-to-graph dependency before capture.
+  synchronize_model_graph_metadata(device_index_);
 
   LOG(INFO) << "CUDA graph capture begin, bucket_num_tokens: "
             << bucket_num_tokens << ", actual_num_tokens: " << actual_num_tokens
@@ -1468,6 +1472,7 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
           model,
           persistent_param_.persistent_positions(padded_num_tokens_),
           updated_params);
+      synchronize_model_graph_metadata(device_index_);
     }
 
     std::optional<::xllm::kernel::cuda::AttentionReplayParams> replay_params;
@@ -1526,6 +1531,9 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
           model,
           persistent_param_.persistent_positions(padded_num_tokens_),
           updated_params_opt.value());
+      // The model hook refreshes persistent cos/sin and packed DSA metadata.
+      // Do not let graph replay observe the previous step's RoPE rows.
+      synchronize_model_graph_metadata(device_index_);
     }
 #if defined(XLLM_TORCH_MUSA)
     // TorchMUSA's MUSAGraph::reinstantiate_graph() makes MUPTI aware of the
@@ -1566,6 +1574,14 @@ void CudaGraph::prepare_model_graph_metadata(CausalLM* model,
       model_graph_metadata_state_.get(), positions, params);
   CHECK(params.attn_metadata)
       << "model graph metadata preparation did not populate attn_metadata";
+}
+
+void synchronize_model_graph_metadata(c10::DeviceIndex device_index) {
+  const cudaError_t status = cudaStreamSynchronize(
+      c10::cuda::getCurrentCUDAStream(device_index).stream());
+  CHECK_EQ(status, cudaSuccess)
+      << "Graph metadata update did not complete before replay: "
+      << cudaGetErrorString(status);
 }
 
 // CudaGraphExecutorImpl implementation

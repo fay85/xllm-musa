@@ -140,9 +140,11 @@ void SamplingParameters::init(
   do_sample.reserve(sample_idxes.size());
   for (const auto idx : sample_idxes) {
     const auto* p = req_sampling_params[idx];
-    // need to do sample if any of following is true
-    const bool sample = p->do_sample || p->temperature != 0.0 ||
-                        p->top_p != 1.0 || p->top_k > 0;
+    // Temperature zero is the greedy contract used by OpenAI-compatible
+    // clients and SGLang. Ignore top_p/top_k in that mode; treating
+    // top_p=0.95 as sampling makes DSpark rejection sampling random even
+    // when the request explicitly asks for temperature=0.
+    const bool sample = p->do_sample || p->temperature != 0.0;
     do_sample.push_back(sample ? 1 : 0);
   }
   this->sample_idxes = torch::tensor(sample_idxes, int_tensor_options);

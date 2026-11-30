@@ -2369,10 +2369,16 @@ void deepseek_v4_pack_fp8_cache(torch::Tensor cache,
         slot_ids.scalar_type() == torch::kInt64)
       << "DeepSeek-V4 MODEL1 slot mapping must be int32/int64.";
 
-  auto value_2d = values.reshape({-1, values.size(-1)}).contiguous();
+  auto value_2d = values.reshape({-1, values.size(-1)});
+  if (!value_2d.is_contiguous()) {
+    value_2d = value_2d.contiguous();
+  }
   CHECK_EQ(value_2d.size(1), kModel1HeadDim)
       << "DeepSeek-V4 MODEL1 pack expects 512-dimensional latent rows.";
-  auto slots = slot_ids.reshape({-1}).contiguous();
+  auto slots = slot_ids.reshape({-1});
+  if (!slots.is_contiguous()) {
+    slots = slots.contiguous();
+  }
   const int64_t update_rows =
       std::min<int64_t>(slots.size(0), value_2d.size(0));
   if (update_rows <= 0) {

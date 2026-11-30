@@ -584,8 +584,7 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
   } else {
     output = torch::empty_like(input);
   }
-  if (::xllm::runtime::musa::is_piecewise_capture_active() &&
-      !::xllm::runtime::musa::piecewise_moe_only_enabled()) {
+  if (::xllm::runtime::musa::is_piecewise_capture_active()) {
     // MUSA Graph replay makes the spin-waiting custom-AR kernel orders of
     // magnitude slower.  Materialize the producer segment once during
     // capture, run the collective eagerly, and retain the stable graph-pool

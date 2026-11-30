@@ -43,7 +43,9 @@ limitations under the License.
 #if defined(USE_DCU)
 #include "platform/dcu/dcu_tensor_alloc.h"
 #endif
+#if defined(USE_MLU)
 #include "platform/mlu/mlu_tensor_alloc.h"
+#endif
 #include "util/net.h"
 
 namespace xllm {
@@ -305,6 +307,29 @@ void MooncakeKVCacheTransferDefault::allocate_kv_cache_impl(
     torch::Tensor value_cache =
         dcu::alloc_zero_tensor(value_cache_shape, dtype, device_);
     kv_caches.emplace_back(KVCacheTensors{key_cache, value_cache});
+  }
+#elif defined(USE_MUSA)
+  for (int64_t i = 0; i < num_layers; ++i) {
+    torch::Tensor key_cache = torch::zeros(
+        key_cache_shape, torch::TensorOptions().dtype(dtype).device(device_));
+    torch::Tensor value_cache;
+    torch::Tensor index_cache;
+    if (kv_cache_shape.has_value_cache_shape()) {
+      value_cache = torch::zeros(
+          value_cache_shape,
+          torch::TensorOptions().dtype(dtype).device(device_));
+    }
+    if (kv_cache_shape.has_index_cache_shape()) {
+      index_cache = torch::zeros(
+          kv_cache_shape.index_cache_shape(),
+          torch::TensorOptions().dtype(dtype).device(device_));
+    }
+    if (index_cache.defined()) {
+      kv_caches.emplace_back(IndexedKVCacheTensors{
+          KVCacheTensors{key_cache, value_cache}, index_cache});
+    } else {
+      kv_caches.emplace_back(KVCacheTensors{key_cache, value_cache});
+    }
   }
 #else
   // Original mode: allocate device memory using aclrtMalloc

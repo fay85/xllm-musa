@@ -14,13 +14,66 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "sampling_params.h"
+#include "core/framework/sampling/sampling_params.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
 namespace xllm {
+
+TEST(SamplingParamsTest, ZeroTemperatureRemainsGreedyWithTopFilters) {
+  RequestSamplingParam request;
+  request.temperature = 0.0f;
+  request.top_p = 0.95f;
+  request.top_k = 20;
+
+  SamplingParameters params;
+  params.init({&request}, {0}, {0}, {}, {}, {});
+
+  EXPECT_TRUE(params.all_greedy_sample);
+  EXPECT_FALSE(params.all_random_sample);
+  EXPECT_FALSE(params.do_sample[0].item<bool>());
+}
+
+TEST(SamplingParamsTest, PositiveTemperatureUsesSampling) {
+  RequestSamplingParam request;
+  request.temperature = 0.7f;
+  request.top_p = 0.95f;
+
+  SamplingParameters params;
+  params.init({&request}, {0}, {0}, {}, {}, {});
+
+  EXPECT_FALSE(params.all_greedy_sample);
+  EXPECT_TRUE(params.all_random_sample);
+  EXPECT_TRUE(params.do_sample[0].item<bool>());
+}
+
+TEST(SamplingParamsTest, ExplicitSamplingRemainsSupported) {
+  RequestSamplingParam request;
+  request.do_sample = true;
+
+  SamplingParameters params;
+  params.init({&request}, {0}, {0}, {}, {}, {});
+
+  EXPECT_FALSE(params.all_greedy_sample);
+  EXPECT_TRUE(params.all_random_sample);
+}
+
+TEST(SamplingParamsTest, MixedBatchKeepsGreedyAndRandomRowsSeparate) {
+  RequestSamplingParam greedy;
+  greedy.top_p = 0.95f;
+  RequestSamplingParam random;
+  random.temperature = 0.7f;
+
+  SamplingParameters params;
+  params.init({&greedy, &random}, {0, 1}, {1, 0}, {}, {}, {});
+
+  EXPECT_FALSE(params.all_greedy_sample);
+  EXPECT_FALSE(params.all_random_sample);
+  EXPECT_TRUE(params.do_sample[0].item<bool>());
+  EXPECT_FALSE(params.do_sample[1].item<bool>());
+}
 
 TEST(SamplingParamsTest, NormalConcat) {
   // construct sampling_parameters_1

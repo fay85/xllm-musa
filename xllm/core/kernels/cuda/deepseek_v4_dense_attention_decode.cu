@@ -74,6 +74,14 @@ bool dsv4_mate_flashmla_enabled() {
   return env_enabled("XLLM_DSV4_MUSA_MATE_FLASHMLA");
 }
 
+// Dynamic Graph FlashMLA uses a per-replay page table and stream handoff that
+// must remain identical to the Graph capture contract. Keep it opt-in until
+// that contract is validated; eager FlashMLA remains controlled by the
+// XLLM_DSV4_MUSA_MATE_FLASHMLA switch above.
+bool dsv4_mate_flashmla_graph_enabled() {
+  return env_enabled("XLLM_DSV4_GRAPH_FLASHMLA", false);
+}
+
 std::string dsv4_mate_flashmla_uri() {
   const char* value = std::getenv("XLLM_DSV4_MUSA_MATE_FLASHMLA_URI");
   return value == nullptr || std::string(value).empty() ? "mla_ops"
@@ -394,9 +402,21 @@ __global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
     cache_seqlens[0] = static_cast<int32_t>(active_rows);
   }
 
+  int64_t logical_row = window_start + output_row;
+  bool copy_row = output_row < active_rows;
+  // Keep the compatibility bridge identical to the eager compact path.  The
+  // non-ASM Mate kernel may prefetch one page beyond an exact prefix boundary;
+  // zero-filling that page changes the result during Graph replay.  Duplicate
+  // the last active Mate page when the dynamic window ends on a page boundary.
+  if (!copy_row && active_rows > 0 && active_rows % kMatePageSize == 0 &&
+      output_row / kMatePageSize == active_rows / kMatePageSize) {
+    logical_row = window_start + active_rows - kMatePageSize +
+                  output_row % kMatePageSize;
+    copy_row = true;
+  }
+
   int64_t source_row = -1;
-  if (output_row < active_rows) {
-    const int64_t logical_row = window_start + output_row;
+  if (copy_row) {
     const int64_t logical_page = logical_row / source_page_size;
     const int64_t page_offset = logical_row % source_page_size;
     const int64_t physical_page = static_cast<int64_t>(
@@ -514,8 +534,8 @@ __global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
     int32_t physical_mate_page = 0;
     if (logical_source_page >= 0 &&
         logical_source_page < max_blocks_per_seq) {
-      const int32_t physical_source_page =
-          source_block_table[logical_source_page];
+      const int32_t physical_source_page = source_block_table[
+          sequence_index * max_blocks_per_seq + logical_source_page];
       if (physical_source_page >= 0 &&
           physical_source_page < source_num_blocks) {
         physical_mate_page = static_cast<int32_t>(
@@ -555,8 +575,8 @@ __global__ void XLLM_KERNEL_ATTR(kMateCacheTransferBlockSize)
         logical_source_page >= max_blocks_per_seq) {
       continue;
     }
-    const int32_t physical_source_page =
-        source_block_table[logical_source_page];
+    const int32_t physical_source_page = source_block_table[
+        sequence_index * max_blocks_per_seq + logical_source_page];
     if (physical_source_page < 0 || physical_source_page >= source_num_blocks) {
       continue;
     }
@@ -875,6 +895,9 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
     return torch::Tensor();
   }
   const bool dynamic_graph_window = dynamic_kv_seq_lens.defined();
+  if (dynamic_graph_window && !dsv4_mate_flashmla_graph_enabled()) {
+    return torch::Tensor();
+  }
   const int64_t min_kv_len = dsv4_mate_flashmla_min_kv_len();
   const int64_t max_kv_len = dsv4_mate_flashmla_max_kv_len();
   if (max_kv_len <= 0 ||
@@ -929,13 +952,28 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
   }
 
   try {
-    auto source_block_table =
-        block_table.slice(/*dim=*/0,
-                          /*start=*/sequence_index,
-                          /*end=*/sequence_index + 1)
-            .to(q.device())
-            .to(torch::kInt32)
-            .contiguous();
+    torch::Tensor source_block_table;
+    int64_t block_table_sequence_index = 0;
+    if (dynamic_graph_window) {
+      // Graph replay must read the replay-owned block table directly.  A
+      // slice().to().contiguous() temporary created during capture freezes the
+      // capture-time page mapping and becomes stale as the request grows.
+      CHECK(block_table.device() == q.device() &&
+            block_table.scalar_type() == torch::kInt32 &&
+            block_table.is_contiguous())
+          << "dynamic Graph FlashMLA requires a contiguous device int32 "
+             "block table";
+      source_block_table = block_table;
+      block_table_sequence_index = sequence_index;
+    } else {
+      source_block_table =
+          block_table.slice(/*dim=*/0,
+                            /*start=*/sequence_index,
+                            /*end=*/sequence_index + 1)
+              .to(q.device())
+              .to(torch::kInt32)
+              .contiguous();
+    }
     const int64_t source_page_size = cache.size(1);
     const int64_t source_pages =
         (kv_len + source_page_size - 1) / source_page_size;
@@ -1004,7 +1042,7 @@ torch::Tensor try_dsv4_mate_flashmla_decode(
                       fuse_compact_query
                           ? flash_workspace.cache_seqlens.data_ptr<int32_t>()
                           : nullptr,
-                      /*block_table_sequence_index=*/0,
+                      /*block_table_sequence_index=*/block_table_sequence_index,
                       /*dynamic_sequence_index=*/sequence_index,
                       dynamic_window_capacity,
                       source_page_size,
@@ -3684,7 +3722,16 @@ torch::Tensor deepseek_v4_paged_attention_decode_with_paged_compressed_kv_impl(
     return out;
   }
 
-  auto block_table_contig = block_table.to(cache.device()).contiguous();
+  torch::Tensor block_table_contig;
+  if (has_dynamic_kv_len && block_table.device() == cache.device() &&
+      block_table.scalar_type() == torch::kInt32 &&
+      block_table.is_contiguous()) {
+    // Keep the graph-owned metadata pointer.  Copying the table here creates a
+    // capture-time snapshot and loses page allocations on later replays.
+    block_table_contig = block_table;
+  } else {
+    block_table_contig = block_table.to(cache.device()).contiguous();
+  }
   auto compressed_block_table_contig =
       has_paged_compressed ? compressed_block_table.to(cache.device())
                                  .to(block_table.scalar_type())

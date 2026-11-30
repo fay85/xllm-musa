@@ -71,6 +71,7 @@ DeepseekV4RotaryEmbedding::DeepseekV4RotaryEmbedding(
   CHECK_GT(max_position_embeddings_, 0)
       << "max_position_embeddings must be > 0";
 
+  // Pure sliding-window layers use base RoPE. Only compressed groups use YaRN.
   cos_sin_cache_by_group_[kDefaultGroup] =
       create_cos_sin_cache(rope_theta,
                            scaling_factor,
@@ -80,7 +81,7 @@ DeepseekV4RotaryEmbedding::DeepseekV4RotaryEmbedding(
                            attn_factor,
                            mscale,
                            mscale_all_dim,
-                           original_max_position_embeddings);
+                           /*original_max_position_embeddings=*/0);
 
   cos_sin_cache_by_group_[kC4Group] =
       create_cos_sin_cache(compress_rope_theta,
