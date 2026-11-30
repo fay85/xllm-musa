@@ -4710,10 +4710,14 @@ void MTPWorkerImpl::prepare_draft_replay_inputs(
   auto& rows = plan.rows;
   const int32_t num_rows = static_cast<int32_t>(rows.out_positions.size());
   MtpInputUpload upload(packed_replay && plan.mrope_positions.empty());
+  torch::TensorOptions replay_position_options = base_input.positions.options();
+  if (uses_eager_glm5_decode_draft()) {
+    replay_position_options = replay_position_options.dtype(torch::kLong);
+  }
   upload.set_rows(extend_input,
                   rows,
                   base_input.token_ids.options(),
-                  base_input.positions.options());
+                  replay_position_options);
   if (!plan.mrope_positions.empty()) {
     CHECK_EQ(plan.mrope_positions.size(), static_cast<size_t>(num_rows));
     std::vector<int32_t> rotary(3 * num_rows);
@@ -4725,8 +4729,11 @@ void MTPWorkerImpl::prepare_draft_replay_inputs(
     torch::Tensor rotary_host =
         specBuilder::make_cpu_int_tensor(rotary).reshape({3, num_rows});
     extend_input.positions_host = rotary_host;
-    extend_input.positions =
-        safe_to(rotary_host, base_input.positions.options(), true);
+    torch::TensorOptions rotary_options = base_input.positions.options();
+    if (uses_eager_glm5_decode_draft()) {
+      rotary_options = rotary_options.dtype(torch::kLong);
+    }
+    extend_input.positions = safe_to(rotary_host, rotary_options, true);
   }
   input_params.is_spec_verify = false;
   input_params.attn_metadata.reset();
@@ -4853,6 +4860,9 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
       specBuilder::make_decode_row_context(base_input);
   torch::TensorOptions token_options = extend_input.token_ids.options();
   torch::TensorOptions position_options = extend_input.positions.options();
+  if (uses_eager_glm5_decode_draft()) {
+    position_options = position_options.dtype(torch::kLong);
+  }
   Slice<int32_t> token_ids = {
       base_input.token_ids_host.data_ptr<int32_t>(),
       static_cast<size_t>(base_input.token_ids_host.numel())};
@@ -5204,8 +5214,11 @@ void MTPWorkerImpl::prepare_draft_inputs(const ForwardInput& input,
   extra.reserve(2 * (drafts.size() - 1));
   for (auto& draft : drafts) {
     build_draft_input(input, draft, first_offset++);
-    upload.stage(
-        draft.positions_host, input.positions.options(), draft.positions);
+    torch::TensorOptions position_options = input.positions.options();
+    if (uses_eager_glm5_decode_draft()) {
+      position_options = position_options.dtype(torch::kLong);
+    }
+    upload.stage(draft.positions_host, position_options, draft.positions);
   }
 
   auto& first = drafts.front();
