@@ -82,17 +82,23 @@ void fill_native_engine_state(NativeEngineStateBuilder& builder,
     if (static_cast<uint64_t>(block_manager_pool.num_blocks()) > total) {
       total = block_manager_pool.num_blocks();
     }
-    snapshot.kv_free_blocks[rank] = std::min(free, total);
-    snapshot.kv_used_blocks[rank] =
-        std::min(used, total - snapshot.kv_free_blocks[rank]);
-    snapshot.kv_total_blocks[rank] = total;
+    const uint64_t clamped_free = std::min(free, total);
+    const uint64_t clamped_used = std::min(used, total - clamped_free);
     const uint64_t cached =
         rank < prefix_cache_blocks.size()
             ? static_cast<uint64_t>(prefix_cache_blocks[rank])
             : 0;
-    const uint64_t occupied =
-        total - snapshot.kv_free_blocks[rank] - snapshot.kv_used_blocks[rank];
-    snapshot.prefix_cache_reclaimable_blocks[rank] = std::min(cached, occupied);
+    const uint64_t occupied = total - clamped_free - clamped_used;
+    const uint64_t reclaimable = std::min(cached, occupied);
+    // xllm_service BatchCreditCoordinator treats kv_free_blocks as
+    // num_available_blocks (free + evictable prefix cache) and ignores
+    // prefix_cache_reclaimable_blocks. Folding idle reclaimable prefix-cache
+    // blocks into kv_free_blocks prevents router credit starvation once prefix
+    // cache fills up while keeping kv_used_blocks / kv_used_ratio exact.
+    snapshot.kv_free_blocks[rank] = clamped_free + reclaimable;
+    snapshot.kv_used_blocks[rank] = clamped_used;
+    snapshot.kv_total_blocks[rank] = total;
+    snapshot.prefix_cache_reclaimable_blocks[rank] = 0;
   }
   std::string error;
   const std::optional<proto::EngineState> state =
