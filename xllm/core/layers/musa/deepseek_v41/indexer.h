@@ -102,6 +102,25 @@ class DeepseekV41Indexer final {
     return rope_quantize(normalized, positions, table);
   }
 
+  bool has_score_aot() const { return !score_aot_directory_.empty(); }
+
+  torch::Tensor score_batched(const torch::Tensor& query,
+                              const std::vector<torch::Tensor>& keys_views,
+                              const torch::Tensor& head_weights,
+                              const torch::Tensor& positions,
+                              int64_t committed,
+                              int64_t ratio) const {
+    CHECK(!score_aot_directory_.empty());
+    return kernel::musa::deepseek_v41_indexer_score_batched(
+        query,
+        keys_views,
+        head_weights,
+        positions,
+        committed,
+        ratio,
+        score_aot_directory_);
+  }
+
   torch::Tensor score(const torch::Tensor& query,
                       const torch::Tensor& keys,
                       const torch::Tensor& head_weights,

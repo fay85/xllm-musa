@@ -137,9 +137,20 @@ __global__ void swa_verify_read_kernel(const c10::BFloat16* cache,
       source = compressed + selected * width;
     }
   }
-  for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
-    rows[row * width + column] =
-        source == nullptr ? static_cast<c10::BFloat16>(0.0f) : source[column];
+  c10::BFloat16* dst_row = rows + row * width;
+  if ((width & 7) == 0) {
+    const int64_t vec_width = width >> 3;
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
+    const uint4* src_vec = reinterpret_cast<const uint4*>(source);
+    const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+    for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+      dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
+    }
+  } else {
+    for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+      dst_row[column] =
+          source == nullptr ? static_cast<c10::BFloat16>(0.0f) : source[column];
+    }
   }
   const int64_t stride = window + extra_columns;
   if constexpr (std::is_same_v<Pick, int32_t>) {
@@ -259,9 +270,19 @@ __global__ void swa_verify_read_batched_kernel(
   }
 
   c10::BFloat16* dst_row = rows_out + (row_base + row) * width;
-  for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
-    dst_row[column] =
-        source == nullptr ? static_cast<c10::BFloat16>(0.0f) : source[column];
+  if ((width & 7) == 0) {
+    const int64_t vec_width = width >> 3;
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
+    const uint4* src_vec = reinterpret_cast<const uint4*>(source);
+    const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+    for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+      dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
+    }
+  } else {
+    for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+      dst_row[column] =
+          source == nullptr ? static_cast<c10::BFloat16>(0.0f) : source[column];
+    }
   }
 
   if (row >= queries) {
@@ -330,14 +351,25 @@ __global__ void swa_draft_read_batched_kernel(
   }
 
   c10::BFloat16* dst_row = rows_out + (row_base + row) * width;
-  for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
-    c10::BFloat16 value = static_cast<c10::BFloat16>(0.0f);
-    if (row >= window) {
-      value = current[(q_base + (row - window)) * width + column];
-    } else if (position >= 0) {
-      value = cache[slot * width + column];
+  const c10::BFloat16* src_row = nullptr;
+  if (row >= window) {
+    src_row = current + (q_base + (row - window)) * width;
+  } else if (position >= 0) {
+    src_row = cache + slot * width;
+  }
+  if ((width & 7) == 0) {
+    const int64_t vec_width = width >> 3;
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
+    const uint4* src_vec = reinterpret_cast<const uint4*>(src_row);
+    const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+    for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+      dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
     }
-    dst_row[column] = value;
+  } else {
+    for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+      dst_row[column] =
+          src_row == nullptr ? static_cast<c10::BFloat16>(0.0f) : src_row[column];
+    }
   }
 
   if (row < queries) {

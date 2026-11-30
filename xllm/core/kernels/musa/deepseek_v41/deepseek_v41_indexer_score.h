@@ -8,6 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace xllm::kernel::musa {
 
@@ -18,6 +19,18 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
                                          int64_t committed,
                                          int64_t ratio,
                                          const std::string& aot_directory);
+
+// Single-launch batched decode indexer scorer across B (1..8) requests with
+// per_req_q (1..6) queries each. Reuses each 128-key HBM load across all
+// per_req_q queries of a request and early-exits beyond device-side max_vis.
+torch::Tensor deepseek_v41_indexer_score_batched(
+    const torch::Tensor& query,
+    const std::vector<torch::Tensor>& keys_views,
+    const torch::Tensor& weights,
+    const torch::Tensor& positions,
+    int64_t committed,
+    int64_t ratio,
+    const std::string& aot_directory);
 
 torch::Tensor deepseek_v41_indexer_select(
     const torch::Tensor& scores,
