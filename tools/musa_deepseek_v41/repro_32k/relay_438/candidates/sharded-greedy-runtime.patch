@@ -1,0 +1,241 @@
+--- a/xllm/core/framework/model/causal_lm.h
++++ b/xllm/core/framework/model/causal_lm.h
+@@ -130,6 +130,14 @@
+     return torch::Tensor();
+   }
+ 
++  // Local target-verify path. An undefined result keeps the regular logits
++  // path.
++  virtual torch::Tensor project_greedy_verify_ids(
++      const torch::Tensor& /*hidden_states*/,
++      const torch::Tensor& /*selected_indices*/) {
++    return {};
++  }
++
+   virtual void load_model(std::unique_ptr<ModelLoader> loader) = 0;
+ 
+   virtual torch::Device device() const = 0;
+--- a/xllm/core/layers/musa/deepseek_v41/text_model.h
++++ b/xllm/core/layers/musa/deepseek_v41/text_model.h
+@@ -22,6 +22,7 @@
+ 
+ #include "core/framework/model/aux_hidden_capture.h"
+ #include "core/framework/parallel_state/parallel_state.h"
++#include "core/kernels/musa/dsv41_verify_argmax.h"
+ #include "core/layers/musa/deepseek_v41/decoder.h"
+ #include "core/layers/musa/deepseek_v41/gather_bits.h"
+ #include "core/layers/musa/deepseek_v41/prefill_tail.h"
+@@ -476,6 +477,27 @@
+         local, attention_group_, gather_bf16_bits_);
+   }
+ 
++  torch::Tensor project_greedy_verify_ids(const torch::Tensor& input) const {
++    constexpr int32_t kWorldSize = 8;
++    constexpr int32_t kVerifyRows = 12;
++    const int64_t shard_width = head_.size(0);
++    if (attention_group_ == nullptr ||
++        attention_group_->world_size() != kWorldSize || input.dim() != 2 ||
++        input.size(0) != kVerifyRows ||
++        input.scalar_type() != torch::kBFloat16 || shard_width % 8 != 0) {
++      return {};
++    }
++    const torch::Tensor local_scores = torch::linear(input, head_);
++    const int32_t offset =
++        static_cast<int32_t>(attention_group_->rank() * shard_width);
++    const torch::Tensor candidates =
++        xllm::kernel::musa::dsv41_verify_shard_candidates(local_scores, offset);
++    const torch::Tensor all_candidates =
++        attention_group_->allgather_base_sync(candidates);
++    return xllm::kernel::musa::dsv41_verify_merge_shards(all_candidates,
++                                                         kVerifyRows);
++  }
++
+  private:
+   torch::Tensor repartition_tail_metadata(const torch::Tensor& rows,
+                                           int64_t original_rows) const {
+--- a/xllm/models/llm/musa/deepseek_v41_native.h
++++ b/xllm/models/llm/musa/deepseek_v41_native.h
+@@ -888,6 +888,18 @@
+                     : hidden;
+     out_hidden = model_->select_hidden(computed, defined(selected));
+     return model_->project_logits(out_hidden);
++  }
++
++  torch::Tensor project_greedy_verify_ids(
++      const torch::Tensor& hidden,
++      const torch::Tensor& selected) override {
++    CHECK(model_);
++    if (!native_dspark_ || is_pd_prefill_mode() ||
++        model_->output_row_offset() != 0) {
++      return {};
++    }
++    return model_->project_greedy_verify_ids(
++        model_->select_hidden(hidden, defined(selected)));
+   }
+ 
+   torch::Device device() const override { return options_.device(); }
+--- a/xllm/core/runtime/forward_params.h
++++ b/xllm/core/runtime/forward_params.h
+@@ -546,6 +546,7 @@
+     inputs.step_decode = step_decode;
+     inputs.skip_sampling_for_logits_only = skip_sampling_for_logits_only;
+     inputs.return_selected_hidden = return_selected_hidden;
++    inputs.allow_dsv41_greedy_verify_ids = allow_dsv41_greedy_verify_ids;
+     inputs.kv_slot_layout = kv_slot_layout;
+     inputs.metadata_ready_event = metadata_ready_event;
+     inputs.retained_device_tensors = retained_device_tensors;
+@@ -625,6 +626,9 @@
+   // the `logits` selection layout. Used by DSpark ConfidenceHead which needs
+   // pre-lm_head hidden states of the draft tokens.
+   bool return_selected_hidden = false;
++  // Set by the local DSpark validator only after confirming token-only greedy
++  // proposals with a dense uniform validation block.
++  bool allow_dsv41_greedy_verify_ids = false;
+ 
+   // kv info for disaggregated prefill/decode
+   std::vector<TransferKVInfo> transfer_kv_infos;
+@@ -683,6 +687,8 @@
+   // Sampling publishes processed logits, possibly with a promoted dtype.
+   // Logits-only execution returns raw model logits instead.
+   torch::Tensor logits;
++  // This local target result carries exact verify IDs instead of full logits.
++  bool has_dsv41_greedy_verify_ids = false;
+   std::optional<DraftProposal> draft_proposal;
+   torch::Tensor draft_confidence_probs;
+   torch::Tensor embedding;
+--- a/xllm/core/runtime/llm_worker_impl.cpp
++++ b/xllm/core/runtime/llm_worker_impl.cpp
+@@ -328,6 +328,7 @@
+     torch::Tensor logits;
+     torch::Tensor lm_head_selected_token_idxes;
+     torch::Tensor selected_hidden;
++    torch::Tensor verify_ids;
+     if (sampling_params.selected_token_idxes.defined()) {
+       torch::Tensor selected_token_idxes = choose_lm_head_selected_token_idxes(
+           sampling_params.selected_token_idxes,
+@@ -370,8 +371,53 @@
+               /*dim=*/0, selected_token_idxes.to(torch::kLong));
+         }
+       } else {
+-        logits =
+-            model_->logits(model_output.hidden_states, selected_token_idxes);
++#if defined(USE_MUSA)
++        if (input.allow_dsv41_greedy_verify_ids && !is_spec_draft_ &&
++            input.input_params.is_spec_verify &&
++            !input.input_params.meta.is_graph_warmup &&
++            !input.skip_sampling_for_logits_only &&
++            parallel_args_.cp_size() == 1 && parallel_args_.dp_size() == 1 &&
++            sampling_params.all_greedy_sample &&
++            !sampling_params.return_probs && !sampling_params.logprobs &&
++            !sampling_params.is_embeddings &&
++            !sampling_params.use_beam_search &&
++            !sampling_params.filter_mask.defined() &&
++            !sampling_params.filter_bitmask.defined() &&
++            !sampling_params.frequency_penalties.defined() &&
++            !sampling_params.presence_penalties.defined() &&
++            !sampling_params.repetition_penalties.defined() &&
++            selected_token_idxes.numel() == 12 &&
++            sampling_params.sample_idxes.defined() &&
++            sampling_params.sample_idxes.numel() == 12) {
++          verify_ids = model_->project_greedy_verify_ids(
++              model_output.hidden_states, selected_token_idxes);
++          if (verify_ids.defined()) {
++            LOG_FIRST_N(INFO, 24) << "V41_DSPARK_SHARDED_GREEDY rows=12";
++            if (util::get_bool_env("XLLM_DSV41_DSPARK_SHARDED_GREEDY_AUDIT",
++                                   false)) {
++              const torch::Tensor reference_logits = model_->logits(
++                  model_output.hidden_states, selected_token_idxes);
++              const torch::Tensor expected =
++                  Sampler::greedy_sample(reference_logits).to(torch::kLong);
++              CHECK(torch::equal(verify_ids, expected))
++                  << "Sharded verification disagrees with full-vocabulary IDs";
++              const torch::Tensor draft_reference =
++                  Sampler::greedy_sample(
++                      reference_logits.view({2, 6, reference_logits.size(-1)})
++                          .slice(1, 0, 5))
++                      .to(torch::kLong);
++              CHECK(torch::equal(verify_ids.view({2, 6}).slice(1, 0, 5),
++                                 draft_reference));
++              LOG_FIRST_N(INFO, 24)
++                  << "V41_DSPARK_SHARDED_GREEDY_EXACT rows=12";
++            }
++          }
++        }
++#endif
++        if (!verify_ids.defined()) {
++          logits =
++              model_->logits(model_output.hidden_states, selected_token_idxes);
++        }
+       }
+     }
+ 
+@@ -398,7 +444,10 @@
+       output.do_sample = sampling_params.do_sample;
+       output.logprobs = sampling_params.logprobs;
+       output.max_top_logprobs = sampling_params.max_top_logprobs;
+-      if (!input.skip_sampling_for_logits_only) {
++      if (verify_ids.defined()) {
++        output.sample_output.next_tokens = std::move(verify_ids);
++        output.has_dsv41_greedy_verify_ids = true;
++      } else if (!input.skip_sampling_for_logits_only) {
+         auto sample_output = sampler_->forward(logits, sampling_params);
+         // Stochastic sampling under schedule overlap needs a CP-wide
+         // consensus: the overlapped decode replacement
+--- a/xllm/core/runtime/dflash/dflash_worker_impl.cpp
++++ b/xllm/core/runtime/dflash/dflash_worker_impl.cpp
+@@ -38,6 +38,7 @@
+ #include "core/framework/speculative/speculative_profile_registry.h"
+ #include "core/layers/common/kv_shard_batch_metadata.h"
+ #include "framework/model/model_args.h"
++#include "framework/sampling/rejection_sampler.h"
+ #include "framework/sampling/sampling_params.h"
+ #if defined(USE_NPU) || defined(USE_MLU)
+ #include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
+@@ -1132,6 +1133,17 @@
+   }
+   const bool prelaunch =
+       !async_output && !did_prune && prepare_draft_prelaunch(input);
++#if defined(USE_MUSA)
++  validate_input.allow_dsv41_greedy_verify_ids =
++      !has_json_states && !did_prune && !prelaunch && !async_output &&
++      !enable_schedule_overlap() &&
++      options_.speculative_algorithm() == "DSpark" && default_val_tokens == 6 &&
++      batch_size == 2 && input.sampling_params.all_greedy_sample &&
++      !draft_block.proposal.draft_probs().has_value() &&
++      util::is_deepseek_v41_model_type(
++          context_.get_model_args().model_type()) &&
++      util::get_bool_env("XLLM_DSV41_DSPARK_SHARDED_GREEDY", false);
++#endif
+   MusaSpecStepTiming::mark_active("target_inputs_ready");
+   ForwardOutput target_output =
+       speculative_worker::run_worker_no_sync(
+@@ -1320,6 +1332,29 @@
+     int32_t effective_val_tokens,
+     const std::vector<int32_t>& per_seq_val_tokens) {
+   const int32_t num_val_tokens = effective_val_tokens;
++  if (target_output.has_dsv41_greedy_verify_ids) {
++    constexpr int32_t kBatchSize = 2;
++    CHECK_EQ(num_val_tokens, 6);
++    CHECK(per_seq_val_tokens.empty() && sampling_params.all_greedy_sample &&
++          !target_output.logprobs && !target_output.logits.defined() &&
++          !draft_proposal.draft_probs().has_value());
++    draft_proposal.validate(
++        kBatchSize, context_.get_model_args().vocab_size(), num_val_tokens - 1);
++    const torch::Tensor ids = target_output.sample_output.next_tokens.view(
++        {kBatchSize, num_val_tokens});
++    const torch::Tensor bonus_ids = ids.slice(1, num_val_tokens - 1);
++    SampleOutput output;
++    output.next_tokens =
++        std::get<1>(RejectionSampler::greedy_sample_from_token_ids(
++            draft_proposal.coerce_to(bonus_ids).token_ids(),
++            ids.slice(1, 0, num_val_tokens - 1),
++            bonus_ids,
++            /*mask_out_rejected_tokens=*/true));
++    const torch::Tensor& embeddings = target_output.sample_output.embeddings;
++    output.embeddings =
++        embeddings.view({kBatchSize, num_val_tokens, embeddings.size(-1)});
++    return output;
++  }
+   // Derive batch_size from the target logits rows rather than next_tokens so
+   // the reshape stays valid regardless of how the target was sampled.
+   const int32_t num_logits_rows =
