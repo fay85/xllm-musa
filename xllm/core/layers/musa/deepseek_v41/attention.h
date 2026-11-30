@@ -574,97 +574,284 @@ class DeepseekV41Attention final {
       std::vector<torch::Tensor> comp_views;
       std::optional<torch::Tensor> all_extra;
       if (config_.mode != DeepseekV41AttentionMode::SWA) {
-        if (config_.mode == DeepseekV41AttentionMode::FULL ||
-            indexer_ != nullptr) {
-          std::vector<torch::Tensor> dummy(num_reqs);
-          run_batched_streams(
-              hidden.device(),
-              num_reqs,
-              {&hidden, &positions, &rope_table, &qr, &pre_comp_values,
-               &pre_comp_scores, &pre_index_query, &pre_head_weights,
-               &swa_table, &key_table, &index_table, &cache.swa, &cache.key,
-               &cache.index},
-              [&](int64_t row) -> torch::Tensor {
-                CHECK_GE(context_lengths[row], per_req_q);
-                const int64_t off = row * per_req_q;
-                prepare_compressed_for_request(
-                    hidden.narrow(0, off, per_req_q),
-                    positions.narrow(0, off, per_req_q),
-                    rope_table,
-                    cache,
-                    table_row(swa_table, row),
-                    table_row(key_table, row),
-                    table_row(index_table, row),
-                    context_lengths[row],
-                    runtime[row],
-                    qr.narrow(0, off, per_req_q),
-                    opt_slice(pre_index_query, off, per_req_q),
-                    opt_slice(pre_head_weights, off, per_req_q),
-                    opt_slice(pre_comp_values, off, per_req_q),
-                    opt_slice(pre_comp_scores, off, per_req_q));
-                return runtime[row].topk;
-              },
-              dummy);
-          const c10::Stream main_stream =
-              c10::musa::getCurrentMUSAStream(hidden.device().index()).unwrap();
-          const c10::impl::VirtualGuardImpl stream_impl(hidden.device().type());
+        static const bool enable_batched_indexer =
+            util::get_bool_env("XLLM_DSV41_BATCHED_INDEXER_SCORE", true);
+        const int64_t uniform_cap = runtime[0].decode_capacity;
+        bool all_same_cap = true;
+        for (int64_t row = 1; row < num_reqs; ++row) {
+          if (runtime[row].decode_capacity != uniform_cap) {
+            all_same_cap = false;
+            break;
+          }
+        }
+        const bool can_batch_indexer =
+            enable_batched_indexer && all_same_cap && num_reqs <= 8 &&
+            per_req_q <= 6 &&
+            (indexer_ == nullptr ||
+             (indexer_->has_score_aot() && pre_index_query.defined() &&
+              pre_head_weights.defined()));
+        if (can_batch_indexer) {
+          // 1) Source layers publish new compressed KV/Index rows on main_stream.
+          if (config_.mode == DeepseekV41AttentionMode::FULL) {
+            for (int64_t row = 0; row < num_reqs; ++row) {
+              CHECK_GE(context_lengths[row], per_req_q);
+              const int64_t off = row * per_req_q;
+              publish(hidden.narrow(0, off, per_req_q),
+                      positions.narrow(0, off, per_req_q),
+                      rope_table,
+                      cache,
+                      table_row(swa_table, row),
+                      table_row(key_table, row),
+                      table_row(index_table, row),
+                      context_lengths[row] - per_req_q,
+                      runtime[row],
+                      opt_slice(pre_comp_values, off, per_req_q),
+                      opt_slice(pre_comp_scores, off, per_req_q));
+            }
+          }
+          // 2) Ensure materialized read views exist for all requests.
+          const int64_t committed = uniform_cap / config_.ratio;
+          std::vector<torch::Tensor> index_views;
+          if (indexer_ != nullptr) {
+            index_views.reserve(num_reqs);
+          }
+          comp_views.reserve(num_reqs);
           for (int64_t row = 0; row < num_reqs; ++row) {
             auto& rt = runtime[row];
-            if (rt.key_read.has_value()) {
-              const torch::Tensor km = rt.key_read->materialize();
-              if (km.defined()) {
-                stream_impl.recordDataPtrOnStream(km.storage().data_ptr(),
-                                                  main_stream);
+            CHECK_EQ(rt.source_layer, config_.source_layer);
+            CHECK_EQ(rt.ratio, config_.ratio);
+            if (!rt.key_read.has_value()) {
+              const int64_t off = row * per_req_q;
+              const std::optional<torch::Tensor> dynamic_visible =
+                  std::make_optional(torch::floor_divide(
+                      positions.narrow(0, off + per_req_q - 1, 1) + 1,
+                      config_.ratio));
+              rt.key_read.emplace(
+                  rt.key, rt.key_table, committed, committed, dynamic_visible);
+              rt.index_read.emplace(rt.index,
+                                    rt.index_table,
+                                    committed,
+                                    committed,
+                                    dynamic_visible);
+              rt.materialized_committed = committed;
+            }
+            CHECK_EQ(rt.materialized_committed, committed);
+            comp_views.push_back(rt.key_read->materialize());
+            if (indexer_ != nullptr) {
+              index_views.push_back(rt.index_read->materialize());
+            }
+          }
+          // 3) Single-launch batched indexer score + candidates + radix topk!
+          if (indexer_ != nullptr) {
+            const torch::Tensor visible_all =
+                torch::floor_divide(positions + 1, config_.ratio);
+            const bool all_fit =
+                config_.short_context_indexer &&
+                committed <= config_.index_topk &&
+                (committed + config_.candidate_block_size - 1) /
+                        config_.candidate_block_size <=
+                    config_.candidate_blocks;
+            torch::Tensor batched_topk;
+            if (all_fit) {
+              std::optional<torch::Tensor> pool;
+              if (config_.layer > config_.candidate_source &&
+                  config_.candidate_source >= 0) {
+                std::vector<torch::Tensor> cands;
+                cands.reserve(num_reqs);
+                for (int64_t row = 0; row < num_reqs; ++row) {
+                  CHECK_EQ(runtime[row].candidates_layer,
+                           config_.candidate_source);
+                  CHECK(runtime[row].candidates.has_value());
+                  cands.push_back(*runtime[row].candidates);
+                }
+                pool = torch::cat(cands, 0);
+              }
+              auto [indices, cands_out] =
+                  DeepseekV41Indexer::select_all_visible(
+                      visible_all,
+                      committed,
+                      config_.candidate_block_size,
+                      pool);
+              batched_topk = std::move(indices);
+              if (config_.layer == config_.candidate_source) {
+                for (int64_t row = 0; row < num_reqs; ++row) {
+                  runtime[row].candidates =
+                      cands_out.narrow(0, row * per_req_q, per_req_q);
+                  runtime[row].candidates_layer = config_.layer;
+                }
+              }
+            } else {
+              const torch::Tensor batched_scores = indexer_->score_batched(
+                  pre_index_query,
+                  index_views,
+                  pre_head_weights,
+                  positions,
+                  committed,
+                  config_.ratio);
+              if (config_.layer == config_.candidate_source) {
+                const torch::Tensor cands_out = indexer_->candidates(
+                    batched_scores,
+                    visible_all,
+                    config_.candidate_blocks,
+                    config_.candidate_block_size);
+                for (int64_t row = 0; row < num_reqs; ++row) {
+                  runtime[row].candidates =
+                      cands_out.narrow(0, row * per_req_q, per_req_q);
+                  runtime[row].candidates_layer = config_.layer;
+                }
+              }
+              std::optional<torch::Tensor> pool;
+              if (config_.layer > config_.candidate_source &&
+                  config_.candidate_source >= 0) {
+                std::vector<torch::Tensor> cands;
+                cands.reserve(num_reqs);
+                for (int64_t row = 0; row < num_reqs; ++row) {
+                  CHECK_EQ(runtime[row].candidates_layer,
+                           config_.candidate_source);
+                  CHECK(runtime[row].candidates.has_value());
+                  cands.push_back(*runtime[row].candidates);
+                }
+                pool = torch::cat(cands, 0);
+              }
+              batched_topk = indexer_->select(
+                  batched_scores, visible_all, config_.index_topk, pool);
+            }
+            for (int64_t row = 0; row < num_reqs; ++row) {
+              runtime[row].topk =
+                  batched_topk.narrow(0, row * per_req_q, per_req_q);
+              runtime[row].topk_layer = config_.layer;
+            }
+            const int64_t padding = config_.index_topk - batched_topk.size(1);
+            CHECK_GE(padding, 0);
+            all_extra =
+                padding == 0
+                    ? batched_topk
+                    : torch::cat(
+                          {batched_topk,
+                           torch::full({hidden.size(0), padding},
+                                       -1,
+                                       batched_topk.options())},
+                          -1);
+          } else {
+            std::vector<torch::Tensor> per_req_picks;
+            per_req_picks.reserve(num_reqs);
+            for (int64_t row = 0; row < num_reqs; ++row) {
+              const auto& rt = runtime[row];
+              CHECK_GE(rt.topk_layer, config_.source_layer);
+              CHECK_LT(rt.topk_layer, config_.layer);
+              CHECK(rt.topk.defined());
+              const int64_t padding = config_.index_topk - rt.topk.size(1);
+              CHECK_GE(padding, 0);
+              if (padding == 0) {
+                per_req_picks.push_back(rt.topk);
+              } else {
+                per_req_picks.push_back(torch::cat(
+                    {rt.topk,
+                     torch::full({per_req_q, padding}, -1, rt.topk.options())},
+                    -1));
               }
             }
-            if (rt.index_read.has_value()) {
-              const torch::Tensor im = rt.index_read->materialize();
-              if (im.defined()) {
-                stream_impl.recordDataPtrOnStream(im.storage().data_ptr(),
-                                                  main_stream);
-              }
-            }
-            if (rt.candidates.has_value() && rt.candidates->defined()) {
-              stream_impl.recordDataPtrOnStream(
-                  rt.candidates->storage().data_ptr(), main_stream);
-            }
+            all_extra = torch::cat(per_req_picks, 0);
           }
         } else {
-          for (int64_t row = 0; row < num_reqs; ++row) {
-            CHECK_GE(context_lengths[row], per_req_q);
-            const int64_t off = row * per_req_q;
-            prepare_compressed_for_request(
-                hidden.narrow(0, off, per_req_q),
-                positions.narrow(0, off, per_req_q),
-                rope_table,
-                cache,
-                table_row(swa_table, row),
-                table_row(key_table, row),
-                table_row(index_table, row),
-                context_lengths[row],
-                runtime[row],
-                qr.narrow(0, off, per_req_q));
-          }
-        }
-        comp_views.reserve(num_reqs);
-        std::vector<torch::Tensor> per_req_picks;
-        per_req_picks.reserve(num_reqs);
-        for (int64_t row = 0; row < num_reqs; ++row) {
-          auto& rt = runtime[row];
-          CHECK(rt.key_read.has_value());
-          comp_views.push_back(rt.key_read->materialize());
-          const int64_t padding = config_.index_topk - rt.topk.size(1);
-          CHECK_GE(padding, 0);
-          if (padding == 0) {
-            per_req_picks.push_back(rt.topk);
+          if (config_.mode == DeepseekV41AttentionMode::FULL ||
+              indexer_ != nullptr) {
+            std::vector<torch::Tensor> dummy(num_reqs);
+            run_batched_streams(
+                hidden.device(),
+                num_reqs,
+                {&hidden, &positions, &rope_table, &qr, &pre_comp_values,
+                 &pre_comp_scores, &pre_index_query, &pre_head_weights,
+                 &swa_table, &key_table, &index_table, &cache.swa, &cache.key,
+                 &cache.index},
+                [&](int64_t row) -> torch::Tensor {
+                  CHECK_GE(context_lengths[row], per_req_q);
+                  const int64_t off = row * per_req_q;
+                  prepare_compressed_for_request(
+                      hidden.narrow(0, off, per_req_q),
+                      positions.narrow(0, off, per_req_q),
+                      rope_table,
+                      cache,
+                      table_row(swa_table, row),
+                      table_row(key_table, row),
+                      table_row(index_table, row),
+                      context_lengths[row],
+                      runtime[row],
+                      qr.narrow(0, off, per_req_q),
+                      opt_slice(pre_index_query, off, per_req_q),
+                      opt_slice(pre_head_weights, off, per_req_q),
+                      opt_slice(pre_comp_values, off, per_req_q),
+                      opt_slice(pre_comp_scores, off, per_req_q));
+                  return runtime[row].topk;
+                },
+                dummy);
+            const c10::Stream main_stream =
+                c10::musa::getCurrentMUSAStream(hidden.device().index())
+                    .unwrap();
+            const c10::impl::VirtualGuardImpl stream_impl(
+                hidden.device().type());
+            for (int64_t row = 0; row < num_reqs; ++row) {
+              auto& rt = runtime[row];
+              if (rt.topk.defined()) {
+                stream_impl.recordDataPtrOnStream(rt.topk.storage().data_ptr(),
+                                                  main_stream);
+              }
+              if (rt.key_read.has_value()) {
+                const torch::Tensor km = rt.key_read->materialize();
+                if (km.defined()) {
+                  stream_impl.recordDataPtrOnStream(km.storage().data_ptr(),
+                                                    main_stream);
+                }
+              }
+              if (rt.index_read.has_value()) {
+                const torch::Tensor im = rt.index_read->materialize();
+                if (im.defined()) {
+                  stream_impl.recordDataPtrOnStream(im.storage().data_ptr(),
+                                                    main_stream);
+                }
+              }
+              if (rt.candidates.has_value() && rt.candidates->defined()) {
+                stream_impl.recordDataPtrOnStream(
+                    rt.candidates->storage().data_ptr(), main_stream);
+              }
+            }
           } else {
-            per_req_picks.push_back(torch::cat(
-                {rt.topk,
-                 torch::full({per_req_q, padding}, -1, rt.topk.options())},
-                -1));
+            for (int64_t row = 0; row < num_reqs; ++row) {
+              CHECK_GE(context_lengths[row], per_req_q);
+              const int64_t off = row * per_req_q;
+              prepare_compressed_for_request(
+                  hidden.narrow(0, off, per_req_q),
+                  positions.narrow(0, off, per_req_q),
+                  rope_table,
+                  cache,
+                  table_row(swa_table, row),
+                  table_row(key_table, row),
+                  table_row(index_table, row),
+                  context_lengths[row],
+                  runtime[row],
+                  qr.narrow(0, off, per_req_q));
+            }
           }
+          comp_views.reserve(num_reqs);
+          std::vector<torch::Tensor> per_req_picks;
+          per_req_picks.reserve(num_reqs);
+          for (int64_t row = 0; row < num_reqs; ++row) {
+            auto& rt = runtime[row];
+            CHECK(rt.key_read.has_value());
+            comp_views.push_back(rt.key_read->materialize());
+            const int64_t padding = config_.index_topk - rt.topk.size(1);
+            CHECK_GE(padding, 0);
+            if (padding == 0) {
+              per_req_picks.push_back(rt.topk);
+            } else {
+              per_req_picks.push_back(torch::cat(
+                  {rt.topk,
+                   torch::full({per_req_q, padding}, -1, rt.topk.options())},
+                  -1));
+            }
+          }
+          all_extra = torch::cat(per_req_picks, 0);
         }
-        all_extra = torch::cat(per_req_picks, 0);
       }
       auto [all_rows, all_picks, all_slots] =
           kernel::musa::deepseek_v41_swa_verify_read_batched(cache.swa,
@@ -1535,8 +1722,10 @@ class DeepseekV41Attention final {
                            std::vector<torch::Tensor>& outputs) {
     static const bool enable_multi_stream =
         util::get_bool_env("XLLM_DSV41_ATTENTION_MULTI_STREAM", false);
+    // Clamp <= 2: MUSA 5.1.0 Graph capture races when >1 side stream fans out
+    // from a single shared fork_event.
     static const int64_t configured_streams = std::clamp<int64_t>(
-        util::get_int_env("XLLM_DSV41_ATTENTION_NUM_STREAMS", 2), 2, 8);
+        util::get_int_env("XLLM_DSV41_ATTENTION_NUM_STREAMS", 2), 2, 2);
     if (!enable_multi_stream || num_reqs <= 1) {
       for (int64_t row = 0; row < num_reqs; ++row) {
         outputs[row] = fn(row);

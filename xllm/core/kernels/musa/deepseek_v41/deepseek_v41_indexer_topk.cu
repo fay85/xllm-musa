@@ -15,12 +15,15 @@ SPDX-License-Identifier: Apache-2.0
 namespace xllm::kernel::musa {
 namespace {
 
-constexpr int32_t kThreads = 256;
+constexpr int32_t kThreads = 512;
+constexpr int32_t kWarps = kThreads / 32;
 constexpr int32_t kMaxTopK = 1024;
 constexpr int32_t kMaxCandidateBlocks = 4096;
+constexpr uint32_t kFullWarp = 0xFFFFFFFFu;
 
 __device__ __forceinline__ bool float_to_desc_key_finite(float v,
-                                                         uint32_t& desc) {
+                                                         uint32_t& desc,
+                                                         uint32_t& low16) {
   if (!isfinite(v)) {
     return false;
   }
@@ -28,6 +31,7 @@ __device__ __forceinline__ bool float_to_desc_key_finite(float v,
     v = 0.0f;
   }
   const uint32_t u = __float_as_uint(v);
+  low16 = u & 0xFFFFu;
   const uint32_t asc = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
   desc = ~asc;
   return true;
@@ -35,8 +39,10 @@ __device__ __forceinline__ bool float_to_desc_key_finite(float v,
 
 // Includes +inf as strictly highest valid key (desc=0x007FFFFF < all finite),
 // rejects -inf and NaN.
-__device__ __forceinline__ bool float_to_desc_key_allow_posinf(float v,
-                                                               uint32_t& desc) {
+__device__ __forceinline__ bool float_to_desc_key_allow_posinf(
+    float v,
+    uint32_t& desc,
+    uint32_t& low16) {
   if (isnan(v) || (isinf(v) && v < 0.0f)) {
     return false;
   }
@@ -44,9 +50,32 @@ __device__ __forceinline__ bool float_to_desc_key_allow_posinf(float v,
     v = 0.0f;
   }
   const uint32_t u = __float_as_uint(v);
+  low16 = u & 0xFFFFu;
   const uint32_t asc = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
   desc = ~asc;
   return true;
+}
+
+__device__ __forceinline__ void warp_collect_unordered(bool pred,
+                                                       int32_t col,
+                                                       int32_t lane,
+                                                       uint32_t* s_out_count,
+                                                       int32_t* selected,
+                                                       uint32_t count) {
+  const uint32_t wmask = __ballot_sync(kFullWarp, pred);
+  const int32_t wcount = __popc(wmask);
+  uint32_t wbase = 0u;
+  if (lane == 0 && wcount > 0) {
+    wbase = atomicAdd(s_out_count, static_cast<uint32_t>(wcount));
+  }
+  wbase = __shfl_sync(kFullWarp, wbase, 0);
+  if (pred) {
+    const uint32_t lane_mask = lane == 0 ? 0u : ((1u << lane) - 1u);
+    const uint32_t pos = wbase + static_cast<uint32_t>(__popc(wmask & lane_mask));
+    if (pos < count) {
+      selected[pos] = col;
+    }
+  }
 }
 
 template <typename VisibleT>
@@ -60,6 +89,8 @@ __global__ void __launch_bounds__(kThreads) indexer_select_native_kernel(
     int32_t sort_len) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp_id = tid >> 5;
+  const int32_t lane = tid & 31;
 
   const float* score_row = scores + static_cast<int64_t>(row) * width;
   const bool* cand_row =
@@ -74,12 +105,16 @@ __global__ void __launch_bounds__(kThreads) indexer_select_native_kernel(
 
   __shared__ uint32_t hist[256];
   __shared__ int32_t selected[kMaxTopK];
-  __shared__ uint8_t tile_tie[kThreads];
+  __shared__ uint32_t warp_counts[kWarps];
+  __shared__ uint32_t warp_offsets[kWarps];
   __shared__ uint32_t s_prefix;
   __shared__ uint32_t s_mask;
   __shared__ uint32_t s_remaining;
   __shared__ uint32_t s_mode;  // 0: normal, 1: all_valid, 2: include_bin_all
   __shared__ uint32_t s_out_count;
+  __shared__ uint32_t s_low16_nonzero;
+  __shared__ uint32_t s_tile_base;
+  __shared__ uint32_t s_tile_total;
 
   if (tid == 0) {
     s_prefix = 0u;
@@ -87,6 +122,7 @@ __global__ void __launch_bounds__(kThreads) indexer_select_native_kernel(
     s_remaining = static_cast<uint32_t>(count);
     s_mode = 0u;
     s_out_count = 0u;
+    s_low16_nonzero = 0u;
   }
   __syncthreads();
 
@@ -98,22 +134,39 @@ __global__ void __launch_bounds__(kThreads) indexer_select_native_kernel(
   }
 
   for (int32_t pass = 0; pass < 4; ++pass) {
+    if (pass == 2 && s_low16_nonzero == 0u) {
+      // All valid scores are BF16-rounded (low 16 mantissa bits == 0):
+      // 2 passes (16 bits) already uniquely determine the exact threshold!
+      break;
+    }
     const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
     const uint32_t prefix = s_prefix;
     const uint32_t mask = s_mask;
-    hist[tid] = 0u;
+    if (tid < 256) {
+      hist[tid] = 0u;
+    }
     __syncthreads();
 
+    uint32_t local_low16 = 0u;
     for (int32_t col = tid; col < valid_len; col += kThreads) {
       if (cand_row != nullptr && !cand_row[col]) {
         continue;
       }
-      uint32_t desc;
-      if (!float_to_desc_key_finite(score_row[col], desc)) {
+      uint32_t desc, low16;
+      if (!float_to_desc_key_finite(score_row[col], desc, low16)) {
         continue;
+      }
+      if (pass == 0) {
+        local_low16 |= low16;
       }
       if ((desc & mask) == prefix) {
         atomicAdd(&hist[(desc >> shift) & 0xFFu], 1u);
+      }
+    }
+    if (pass == 0) {
+      const uint32_t any_low = __any_sync(kFullWarp, local_low16 != 0u);
+      if (lane == 0 && any_low != 0u) {
+        atomicOr(&s_low16_nonzero, 1u);
       }
     }
     __syncthreads();
@@ -155,86 +208,93 @@ __global__ void __launch_bounds__(kThreads) indexer_select_native_kernel(
   const uint32_t mode = s_mode;
   const uint32_t thresh = s_prefix;
   const uint32_t mask = s_mask;
+  const uint32_t ucount = static_cast<uint32_t>(count);
 
   if (mode == 1u) {
-    // All valid elements fit in count.
-    for (int32_t col = tid; col < valid_len; col += kThreads) {
-      if (cand_row != nullptr && !cand_row[col]) {
-        continue;
+    for (int32_t base = 0; base < valid_len; base += kThreads) {
+      const int32_t col = base + tid;
+      bool pred = false;
+      if (col < valid_len && (cand_row == nullptr || cand_row[col])) {
+        uint32_t desc, low16;
+        pred = float_to_desc_key_finite(score_row[col], desc, low16);
       }
-      uint32_t desc;
-      if (float_to_desc_key_finite(score_row[col], desc)) {
-        const uint32_t pos = atomicAdd(&s_out_count, 1u);
-        if (pos < static_cast<uint32_t>(count)) {
-          selected[pos] = col;
-        }
-      }
+      warp_collect_unordered(pred, col, lane, &s_out_count, selected, ucount);
     }
     __syncthreads();
   } else if (mode == 2u) {
-    // All elements with (desc & mask) <= thresh fit exactly in count.
-    for (int32_t col = tid; col < valid_len; col += kThreads) {
-      if (cand_row != nullptr && !cand_row[col]) {
-        continue;
-      }
-      uint32_t desc;
-      if (float_to_desc_key_finite(score_row[col], desc) &&
-          (desc & mask) <= thresh) {
-        const uint32_t pos = atomicAdd(&s_out_count, 1u);
-        if (pos < static_cast<uint32_t>(count)) {
-          selected[pos] = col;
+    for (int32_t base = 0; base < valid_len; base += kThreads) {
+      const int32_t col = base + tid;
+      bool pred = false;
+      if (col < valid_len && (cand_row == nullptr || cand_row[col])) {
+        uint32_t desc, low16;
+        if (float_to_desc_key_finite(score_row[col], desc, low16) &&
+            (desc & mask) <= thresh) {
+          pred = true;
         }
       }
+      warp_collect_unordered(pred, col, lane, &s_out_count, selected, ucount);
     }
     __syncthreads();
   } else {
-    // Pass A: collect all strictly better elements (desc < thresh).
-    for (int32_t col = tid; col < valid_len; col += kThreads) {
-      if (cand_row != nullptr && !cand_row[col]) {
-        continue;
-      }
-      uint32_t desc;
-      if (float_to_desc_key_finite(score_row[col], desc) && desc < thresh) {
-        const uint32_t pos = atomicAdd(&s_out_count, 1u);
-        if (pos < static_cast<uint32_t>(count)) {
-          selected[pos] = col;
+    // Pass A: collect all strictly better elements ((desc & mask) < thresh).
+    for (int32_t base = 0; base < valid_len; base += kThreads) {
+      const int32_t col = base + tid;
+      bool pred = false;
+      if (col < valid_len && (cand_row == nullptr || cand_row[col])) {
+        uint32_t desc, low16;
+        if (float_to_desc_key_finite(score_row[col], desc, low16) &&
+            (desc & mask) < thresh) {
+          pred = true;
         }
       }
+      warp_collect_unordered(pred, col, lane, &s_out_count, selected, ucount);
     }
     __syncthreads();
 
-    // Pass B: collect ties (desc == thresh) in exact ascending column order.
+    // Pass B: warp-ballot ascending-index tie collection ((desc & mask) == thresh).
     for (int32_t base = 0; base < valid_len; base += kThreads) {
-      if (s_out_count >= static_cast<uint32_t>(count)) {
+      if (s_out_count >= ucount) {
         break;
       }
       const int32_t col = base + tid;
-      uint8_t is_tie = 0u;
+      bool is_tie = false;
       if (col < valid_len && (cand_row == nullptr || cand_row[col])) {
-        uint32_t desc;
-        if (float_to_desc_key_finite(score_row[col], desc) && desc == thresh) {
-          is_tie = 1u;
+        uint32_t desc, low16;
+        if (float_to_desc_key_finite(score_row[col], desc, low16) &&
+            (desc & mask) == thresh) {
+          is_tie = true;
         }
       }
-      tile_tie[tid] = is_tie;
+      const uint32_t wmask = __ballot_sync(kFullWarp, is_tie);
+      if (lane == 0) {
+        warp_counts[warp_id] = static_cast<uint32_t>(__popc(wmask));
+      }
       __syncthreads();
       if (tid == 0) {
-        uint32_t out_c = s_out_count;
-        const int32_t tile_n = min(kThreads, valid_len - base);
-        for (int32_t j = 0; j < tile_n && out_c < static_cast<uint32_t>(count);
-             ++j) {
-          if (tile_tie[j]) {
-            selected[out_c++] = base + j;
-          }
+        uint32_t acc = 0u;
+        for (int32_t w = 0; w < kWarps; ++w) {
+          warp_offsets[w] = acc;
+          acc += warp_counts[w];
         }
-        s_out_count = out_c;
+        s_tile_base = s_out_count;
+        s_tile_total = acc;
+        s_out_count = min(ucount, s_tile_base + acc);
+      }
+      __syncthreads();
+      if (s_tile_total > 0u && is_tie) {
+        const uint32_t lane_mask = lane == 0 ? 0u : ((1u << lane) - 1u);
+        const uint32_t pos =
+            s_tile_base + warp_offsets[warp_id] +
+            static_cast<uint32_t>(__popc(wmask & lane_mask));
+        if (pos < ucount) {
+          selected[pos] = col;
+        }
       }
       __syncthreads();
     }
   }
 
-  const int32_t n_sel =
-      min(static_cast<int32_t>(s_out_count), count);
+  const int32_t n_sel = min(static_cast<int32_t>(s_out_count), count);
   for (int32_t i = tid; i < sort_len; i += kThreads) {
     if (i >= n_sel) {
       selected[i] = INT32_MAX;
@@ -277,6 +337,7 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
     int32_t num_blocks) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
 
   const float* score_row = scores + static_cast<int64_t>(row) * width;
   bool* out_row = output + static_cast<int64_t>(row) * width;
@@ -288,7 +349,6 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
   const int32_t valid_len = static_cast<int32_t>(vis_clamped);
   const int32_t active_blocks =
       valid_len > 0 ? (valid_len + block_size - 1) / block_size : 0;
-  // Matches torch::floor_divide(visible - 1, block_size):
   const int64_t latest_blk =
       vis_raw > 0 ? (vis_raw - 1) / block_size
                   : -((block_size - (vis_raw - 1) - 1) / block_size);
@@ -300,6 +360,7 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
   __shared__ uint32_t s_mask;
   __shared__ uint32_t s_remaining;
   __shared__ uint32_t s_mode;
+  __shared__ uint32_t s_low16_nonzero;
 
   // Step 1: compute per-block amax over [0, active_blocks).
   for (int32_t b = tid; b < active_blocks; b += kThreads) {
@@ -336,21 +397,38 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
       s_mask = 0u;
       s_remaining = static_cast<uint32_t>(count);
       s_mode = 0u;
+      s_low16_nonzero = 0u;
     }
     __syncthreads();
 
     for (int32_t pass = 0; pass < 4; ++pass) {
+      if (pass == 2 && s_low16_nonzero == 0u) {
+        break;
+      }
       const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
       const uint32_t prefix = s_prefix;
       const uint32_t mask = s_mask;
-      hist[tid] = 0u;
+      if (tid < 256) {
+        hist[tid] = 0u;
+      }
       __syncthreads();
 
+      uint32_t local_low16 = 0u;
       for (int32_t b = tid; b < active_blocks; b += kThreads) {
-        uint32_t desc;
-        if (float_to_desc_key_allow_posinf(blk_max[b], desc) &&
-            (desc & mask) == prefix) {
-          atomicAdd(&hist[(desc >> shift) & 0xFFu], 1u);
+        uint32_t desc, low16;
+        if (float_to_desc_key_allow_posinf(blk_max[b], desc, low16)) {
+          if (pass == 0) {
+            local_low16 |= low16;
+          }
+          if ((desc & mask) == prefix) {
+            atomicAdd(&hist[(desc >> shift) & 0xFFu], 1u);
+          }
+        }
+      }
+      if (pass == 0) {
+        const uint32_t any_low = __any_sync(kFullWarp, local_low16 != 0u);
+        if (lane == 0 && any_low != 0u) {
+          atomicOr(&s_low16_nonzero, 1u);
         }
       }
       __syncthreads();
@@ -395,23 +473,24 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
 
     if (mode == 1u) {
       for (int32_t b = tid; b < active_blocks; b += kThreads) {
-        uint32_t desc;
-        if (float_to_desc_key_allow_posinf(blk_max[b], desc)) {
+        uint32_t desc, low16;
+        if (float_to_desc_key_allow_posinf(blk_max[b], desc, low16)) {
           blk_keep[b] = 1u;
         }
       }
     } else if (mode == 2u) {
       for (int32_t b = tid; b < active_blocks; b += kThreads) {
-        uint32_t desc;
-        if (float_to_desc_key_allow_posinf(blk_max[b], desc) &&
+        uint32_t desc, low16;
+        if (float_to_desc_key_allow_posinf(blk_max[b], desc, low16) &&
             (desc & mask) <= thresh) {
           blk_keep[b] = 1u;
         }
       }
     } else {
       for (int32_t b = tid; b < active_blocks; b += kThreads) {
-        uint32_t desc;
-        if (float_to_desc_key_allow_posinf(blk_max[b], desc) && desc < thresh) {
+        uint32_t desc, low16;
+        if (float_to_desc_key_allow_posinf(blk_max[b], desc, low16) &&
+            (desc & mask) < thresh) {
           blk_keep[b] = 1u;
         }
       }
@@ -419,9 +498,9 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
       if (tid == 0) {
         uint32_t ties_left = s_remaining;
         for (int32_t b = 0; b < active_blocks && ties_left > 0u; ++b) {
-          uint32_t desc;
-          if (float_to_desc_key_allow_posinf(blk_max[b], desc) &&
-              desc == thresh) {
+          uint32_t desc, low16;
+          if (float_to_desc_key_allow_posinf(blk_max[b], desc, low16) &&
+              (desc & mask) == thresh) {
             blk_keep[b] = 1u;
             --ties_left;
           }
@@ -507,7 +586,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
             count,
             sort_len);
   }
-  check_musa_kernel_launch("V4.1 native radix indexer select");
+  check_musa_kernel_launch("V4.1 native 2-pass radix indexer select");
   return output;
 }
 
@@ -566,7 +645,7 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
             static_cast<int32_t>(block_size),
             static_cast<int32_t>(num_blocks));
   }
-  check_musa_kernel_launch("V4.1 native fused candidate mask expand");
+  check_musa_kernel_launch("V4.1 native 2-pass fused candidate mask expand");
   return output;
 }
 
