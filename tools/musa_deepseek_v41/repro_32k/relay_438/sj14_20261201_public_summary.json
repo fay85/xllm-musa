@@ -1,0 +1,74 @@
+{
+  "rounds": {
+    "AF": {
+      "score": 1201.1534331013536,
+      "gap": 101.15343310135358,
+      "passed": false,
+      "p50": 1233.7535665137693,
+      "p95": 1319.7212420520373,
+      "max": 1339.263638947159,
+      "exact_32000": 93,
+      "at_or_over_target": 124,
+      "over_1s": 124,
+      "body_missing": 4,
+      "client_peak": 1,
+      "D_peak": null,
+      "service_identity": "1e03cd57c7c2eb24406231b6bf323d506285e1f3755d722829c70838a6326173"
+    },
+    "AR": {
+      "score": 1204.1269180190284,
+      "gap": 104.12691801902838,
+      "passed": false,
+      "p50": 1234.1383175225928,
+      "p95": 1324.9084887327626,
+      "max": 1339.0317761804909,
+      "exact_32000": 93,
+      "at_or_over_target": 124,
+      "over_1s": 124,
+      "body_missing": 4,
+      "client_peak": 1,
+      "D_peak": null,
+      "service_identity": "1e03cd57c7c2eb24406231b6bf323d506285e1f3755d722829c70838a6326173"
+    },
+    "BF": {
+      "score": 23.047034605111495,
+      "gap": 3.047034605111495,
+      "passed": false,
+      "p50": 23.020592367475118,
+      "p95": 30.497520767968965,
+      "max": 98.0748757146657,
+      "exact_32000": 358,
+      "at_or_over_target": 349,
+      "over_1s": null,
+      "body_missing": 0,
+      "client_peak": 48,
+      "D_peak": 2.0,
+      "service_identity": "9dcac787353cb23c676ea9eb365bc50a6471bcb503882800b8e69980d799a75c"
+    },
+    "BR": {
+      "score": 23.05973243968951,
+      "gap": 3.0597324396895083,
+      "passed": false,
+      "p50": 23.245086747657943,
+      "p95": 30.771750383145704,
+      "max": 96.92571965862882,
+      "exact_32000": 358,
+      "at_or_over_target": 339,
+      "over_1s": null,
+      "body_missing": 0,
+      "client_peak": 48,
+      "D_peak": 2.0,
+      "service_identity": "9dcac787353cb23c676ea9eb365bc50a6471bcb503882800b8e69980d799a75c"
+    }
+  },
+  "sample_files": {
+    "AF": "sj14_20261201_a_f_samples.json",
+    "AR": "sj14_20261201_a_r_samples.json",
+    "BF": "sj14_20261201_b_f_samples.json",
+    "BR": "sj14_20261201_b_r_samples.json"
+  },
+  "formal_gate": {
+    "A": false,
+    "B": false
+  }
+}

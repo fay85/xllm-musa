@@ -8,6 +8,10 @@
 
 A 使用四行 Indexer 加共享专家 SwiGLU/QDQ，B 复用 D2/q6。完整 A 的 F/R 和 B 的 F，实际长度、逐请求分布与维护中断见本次报告。 [正式报告](SJ910_GUIDE_RESULTS_20261130.md) · [A 的源码、构建与运行](SJ910_REPLAY_20261130.md)
 
+## 2026-12-01 SJ1/SJ4 结果
+
+[2026-12-01 SJ1/SJ4 的 A/B 独立指南复验](SJ14_GUIDE_RESULTS_20261201.md)包含原始统计口径、逐条匿名样本和两侧候选取舍。
+
 ## 新一对八卡主机的指南实测
 
 | 场景 | 指南负载 | 完整 F 未舍入均值 | 距严格线 |
@@ -42,6 +46,8 @@ python3 "$pkg/replay_sources.py" "$repo" decode_mhc_q6_linear_output "$output_ro
 python3 "$pkg/../build.py" G32DRING1 "$output_root/a-d-source"
 python3 "$pkg/../build.py" G32RAGP1 "$output_root/b-p-source"
 ```
+
+若源码仓库是 Git 的 blobless partial clone，在上述 `replay_sources.py` 命令加上 `--hydrate-remote origin`，按实际远端名替换 `origin`。命令按清单和补丁读取必需的基础 blob，并核验最终 Git 树与全部导出文件 SHA。编译所需的原依赖归档和镜像仍按下文绑定。
 
 A 的 16384 P 和 B 的 mHC／q6 线性投影 D 使用固定 amd64 镜像内的 Python 3.10、PyTorch 和 torch_musa 构建原生 xLLM C++。归档 Ninja 图和规则、MUSA 编译器、Python wheel 及设备 placement-new 兼容头的实测哈希见 [构建输入绑定](verified_build_inputs.json)。
 

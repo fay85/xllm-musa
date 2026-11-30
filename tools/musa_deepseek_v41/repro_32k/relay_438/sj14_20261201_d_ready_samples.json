@@ -1,0 +1,97 @@
+{
+  "load": {
+    "original_offers": 6,
+    "rate": 2.8,
+    "max_concurrency": 48,
+    "actual_client_peak": 6,
+    "actual_decode_peak": 2
+  },
+  "scope": "SJ4 rank0 scheduler VLOG on the unchanged D2/q6 role, no formal score.",
+  "mean_kv_pull_ms": 47.55658333333333,
+  "rows": [
+    {
+      "sequence": 1,
+      "first_to_second_ms": 76.20716094970703,
+      "restored_relative_first_ms": 23.6053466796875,
+      "ready_relative_first_ms": 23.676395416259766,
+      "ready_to_second_ms": 52.530765533447266,
+      "pull_ms": 23.2986,
+      "prepare_ms": 0.038665,
+      "enqueue_ms": 0.009503,
+      "D_receive_total_ms": 23.3812,
+      "done_after_callback_ms": 0.6315708160400391,
+      "previous_other_callback_after_ready": false,
+      "previous_other_callback_to_second_ms": 131238.91162872314
+    },
+    {
+      "sequence": 2,
+      "first_to_second_ms": 144.4857120513916,
+      "restored_relative_first_ms": 45.01986503601074,
+      "ready_relative_first_ms": 45.053958892822266,
+      "ready_to_second_ms": 99.43175315856934,
+      "pull_ms": 44.8333,
+      "prepare_ms": 0.032026,
+      "enqueue_ms": 0.005628,
+      "D_receive_total_ms": 44.8922,
+      "done_after_callback_ms": 0.6666183471679688,
+      "previous_other_callback_after_ready": false,
+      "previous_other_callback_to_second_ms": 133593.19972991943
+    },
+    {
+      "sequence": 3,
+      "first_to_second_ms": 12771.012783050537,
+      "restored_relative_first_ms": 22.5374698638916,
+      "ready_relative_first_ms": 22.570371627807617,
+      "ready_to_second_ms": 12748.44241142273,
+      "pull_ms": 22.1694,
+      "prepare_ms": 0.035861,
+      "enqueue_ms": 0.004847,
+      "D_receive_total_ms": 22.2311,
+      "done_after_callback_ms": 0.6201267242431641,
+      "previous_other_callback_after_ready": true,
+      "previous_other_callback_to_second_ms": 95.17741203308105
+    },
+    {
+      "sequence": 4,
+      "first_to_second_ms": 9725.529432296753,
+      "restored_relative_first_ms": 57.37137794494629,
+      "ready_relative_first_ms": 57.42835998535156,
+      "ready_to_second_ms": 9668.101072311401,
+      "pull_ms": 56.9668,
+      "prepare_ms": 0.036842,
+      "enqueue_ms": 0.008362,
+      "D_receive_total_ms": 57.0469,
+      "done_after_callback_ms": 0.6823539733886719,
+      "previous_other_callback_after_ready": true,
+      "previous_other_callback_to_second_ms": 91.07589721679688
+    },
+    {
+      "sequence": 5,
+      "first_to_second_ms": 3734.147310256958,
+      "restored_relative_first_ms": 56.68950080871582,
+      "ready_relative_first_ms": 56.75649642944336,
+      "ready_to_second_ms": 3677.3908138275146,
+      "pull_ms": 55.8877,
+      "prepare_ms": 0.045214,
+      "enqueue_ms": 0.029792,
+      "D_receive_total_ms": 55.9871,
+      "done_after_callback_ms": 0.4000663757324219,
+      "previous_other_callback_after_ready": true,
+      "previous_other_callback_to_second_ms": 91.18890762329102
+    },
+    {
+      "sequence": 6,
+      "first_to_second_ms": 263.88025283813477,
+      "restored_relative_first_ms": 82.59701728820801,
+      "ready_relative_first_ms": 82.66305923461914,
+      "ready_to_second_ms": 181.21719360351562,
+      "pull_ms": 82.1837,
+      "prepare_ms": 0.039697,
+      "enqueue_ms": 0.010285,
+      "D_receive_total_ms": 82.2718,
+      "done_after_callback_ms": 0.5421638488769531,
+      "previous_other_callback_after_ready": true,
+      "previous_other_callback_to_second_ms": 90.76523780822754
+    }
+  ]
+}
