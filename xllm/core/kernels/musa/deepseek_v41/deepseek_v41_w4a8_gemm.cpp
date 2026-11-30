@@ -10,7 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <fstream>
 #include <nlohmann/json.hpp>
 
-#include "core/kernels/musa/deepseek_v41_w4a8.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 
 namespace xllm::kernel::musa {

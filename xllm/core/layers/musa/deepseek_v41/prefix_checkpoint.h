@@ -10,7 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <utility>
 #include <vector>
 
-#include "core/kernels/musa/deepseek_v41_prefix_restore.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_prefix_restore.h"
 namespace xllm::layer {
 struct DeepseekV41PrefixSavedRows {
   torch::Tensor target;

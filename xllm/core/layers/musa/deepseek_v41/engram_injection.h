@@ -14,7 +14,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <optional>
 #include <utility>
 
-#include "core/kernels/musa/deepseek_v41_engram_gate.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gate.h"
 #include "core/layers/musa/deepseek_v41/feed_forward.h"
 
 namespace xllm::layer {

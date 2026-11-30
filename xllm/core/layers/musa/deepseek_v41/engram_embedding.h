@@ -19,7 +19,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/parallel_state.h"
-#include "core/kernels/musa/deepseek_v41_engram_gather.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gather.h"
 
 namespace xllm::layer {
 

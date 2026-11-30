@@ -25,7 +25,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <vector>
 
 #include "core/framework/parallel_state/process_group.h"
-#include "core/kernels/musa/deepseek_v41_attention_quant.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
 #include "core/layers/musa/deepseek_v41/attention_projection.h"
 #include "core/layers/musa/deepseek_v41/compressor.h"
 #include "core/layers/musa/deepseek_v41/indexer.h"

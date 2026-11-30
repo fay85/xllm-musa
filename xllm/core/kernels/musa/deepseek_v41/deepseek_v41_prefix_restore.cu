@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <cstdint>
 #include <utility>
 
-#include "core/kernels/musa/deepseek_v41_prefix_restore.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_prefix_restore.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 namespace xllm::kernel::musa {
 namespace {

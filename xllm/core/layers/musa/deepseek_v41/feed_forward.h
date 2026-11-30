@@ -27,7 +27,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <utility>
 #include <vector>
 
-#include "core/kernels/musa/deepseek_v41_dense_block32.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_dense_block32.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"

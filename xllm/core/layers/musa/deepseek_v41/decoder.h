@@ -27,7 +27,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
-#include "core/kernels/musa/deepseek_v41_decoder_graph_inputs.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_decoder_graph_inputs.h"
 #include "core/layers/musa/deepseek_v41/attention.h"
 #include "core/layers/musa/deepseek_v41/engram_injection.h"
 #include "core/layers/musa/deepseek_v41/hyper_connection.h"

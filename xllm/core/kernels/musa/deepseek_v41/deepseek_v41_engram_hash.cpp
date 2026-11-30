@@ -1,7 +1,7 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved.
 SPDX-License-Identifier: Apache-2.0
 ==============================================================================*/
-#include "core/kernels/musa/deepseek_v41_engram_hash.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_hash.h"
 
 #include <glog/logging.h>
 #include <torch/utils.h>

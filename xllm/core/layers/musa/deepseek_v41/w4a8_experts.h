@@ -10,7 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <string>
 #include <utility>
 
-#include "core/kernels/musa/deepseek_v41_w4a8.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
 
 namespace xllm::layer {

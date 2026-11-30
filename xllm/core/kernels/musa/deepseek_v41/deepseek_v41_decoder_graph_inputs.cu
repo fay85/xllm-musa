@@ -12,7 +12,7 @@ limitations under the License.
 
 #include <cstdint>
 
-#include "core/kernels/musa/deepseek_v41_decoder_graph_inputs.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_decoder_graph_inputs.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 namespace xllm::kernel::musa {
 namespace {
