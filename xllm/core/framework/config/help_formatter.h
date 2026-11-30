@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/option_category.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/profile_config.h"
@@ -56,7 +55,6 @@ class HelpFormatter {
         kConfigOptionCategory,
         ServiceConfig::option_category(),
         ModelConfig::option_category(),
-        MultimodalConfig::option_category(),
         LoadConfig::option_category(),
         KVCacheConfig::option_category(),
         KVCacheStoreConfig::option_category(),
@@ -77,6 +75,8 @@ class HelpFormatter {
 
   static std::string generate_help() {
     std::ostringstream oss;
+
+    oss << "USAGE: xllm --model <PATH> [OPTIONS]\n\n";
 
     oss << "REQUIRED OPTIONS:\n";
     oss << "  --model <PATH>: Path to the model directory. This is "
@@ -108,7 +108,7 @@ class HelpFormatter {
     }
 
     oss << "For more information and all available options, visit:\n";
-    oss << "  https://github.com/xLLM-AI/xllm/blob/main/xllm/core/"
+    oss << "  https://github.com/jd-opensource/xllm/blob/main/xllm/core/"
            "framework/config/\n";
     oss << "Documentation: "
            "https://docs.xllm-ai.com/en/cli_reference/\n";

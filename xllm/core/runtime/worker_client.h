@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,13 +18,9 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/torch.h>
 
-#include <limits>
-
 #include "common/types.h"
-#include "core/framework/speculative/speculative_profile_registry.h"
 #include "forward_params.h"
 #include "framework/kv_cache/kv_cache_shape.h"
-#include "framework/kv_cache_transfer/prefetch_result.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
@@ -40,10 +36,6 @@ namespace xllm {
 // which just a wrapper of worker instance.
 class WorkerClient {
  public:
-  virtual uint64_t forward_input_limit() const {
-    return std::numeric_limits<uint64_t>::max();
-  }
-  virtual void cancel_execution() {}
   WorkerClient() = default;
   explicit WorkerClient(Worker* w) : worker_(w) {}
   virtual ~WorkerClient() = default;
@@ -57,9 +49,6 @@ class WorkerClient {
 
   virtual folly::SemiFuture<bool> wakeup_async(const WakeupOptions& options);
 
-  virtual folly::SemiFuture<bool> update_weights_async(
-      const std::string& weights_path);
-
   // Start/stop online timeline profiling on the underlying worker.
   virtual folly::SemiFuture<bool> start_profile_async();
 
@@ -69,9 +58,6 @@ class WorkerClient {
 
   // allocate kv cache. blocking call
   virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
-
-  virtual bool set_speculative_validate_time_predictor(
-      const SpeculativeProfileRegistry::ValidateTimePredictor& predictor);
 
   virtual void get_cache_info(uint64_t& cluster_id,
                               std::string& addr,
@@ -89,9 +75,13 @@ class WorkerClient {
   virtual bool link_p2p(const std::string& remote_addr);
   virtual bool unlink_p2p(const std::string& remote_addr);
 
-  virtual bool pull_kv_blocks(const uint64_t src_cluster_id,
-                              const std::string& src_addr,
-                              const std::vector<KVTransferMapping>& mappings);
+  virtual bool pull_kv_blocks(
+      const uint64_t src_cluster_id,
+      const std::string& src_addr,
+      const std::vector<uint64_t>& src_blocks,
+      const std::vector<uint64_t>& dst_blocks,
+      const std::vector<uint64_t>& src_linear_state_ids = {},
+      const std::vector<uint64_t>& dst_linear_state_ids = {});
 
   // prepare input for execution
   virtual ForwardInput prepare_inputs(Batch& batch);
@@ -118,7 +108,10 @@ class WorkerClient {
   virtual folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
       const std::string& src_addr,
-      const std::vector<KVTransferMapping>& mappings);
+      const std::vector<uint64_t>& src_blocks,
+      const std::vector<uint64_t>& dst_blocks,
+      const std::vector<uint64_t>& src_linear_state_ids = {},
+      const std::vector<uint64_t>& dst_linear_state_ids = {});
 
   virtual folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info);
@@ -128,12 +121,12 @@ class WorkerClient {
       const std::vector<BlockTransferInfo>& block_transfer_info);
 
   virtual void prefetch_from_storage(
-      const std::shared_ptr<const StoragePrefetchRequest>& request,
-      std::shared_ptr<PrefetchResult> result,
-      size_t worker_index);
+      const std::vector<BlockTransferInfo>& block_transfer_info,
+      std::shared_ptr<std::atomic<int32_t>> flag,
+      std::shared_ptr<std::atomic<uint32_t>> success_cnt);
 
   // Run the model on the given input. async call
-  // the future returns a successful status with no meaningful value
+  // the future returns a successfull status with no meaningful value
   virtual folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const ForwardInput& inputs);
 

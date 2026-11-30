@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,21 +15,17 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/futures/Future.h>
 #include <torch/torch.h>
-
-#include <string>
-#include <vector>
 
 #include "executor.h"
 #include "forward_params.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
-#include "framework/parallel_state/parallel_args.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
 #include "options.h"
-#include "platform/device.h"
 #include "runtime/worker_impl.h"
 
 namespace xllm {
@@ -52,73 +48,62 @@ class LLMWorkerImpl : public WorkerImpl {
 
   std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
-  virtual std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const ForwardInput& input,
-      Stream& compute_stream) override;
-
+  std::optional<ForwardOutput> step_no_sync(const ForwardInput& input);
   std::optional<ForwardOutput> execute_no_sync_on_stream(
       const ForwardInput& input,
-      Stream& compute_stream,
-      bool record_ready_event);
+      Stream& compute_stream);
+
+  folly::SemiFuture<std::optional<ForwardOutput>> step_async_no_sync(
+      const ForwardInput& input);
 
   std::optional<ForwardOutput> step_internal(
       const ForwardInput& input,
-      ForwardSyncPolicy sync_policy = ForwardSyncPolicy::LEGACY,
-      bool record_ready_event = true);
+      ForwardSyncPolicy sync_policy = ForwardSyncPolicy::LEGACY);
 
  protected:
   std::optional<ForwardOutput> step_for_schedule_overlap(
-      ForwardInput& input) override;
+      const ForwardInput& input) override;
   ForwardInput update_input_by_last_step_output_for_schedule_overlap(
       ForwardInput& input) override;
 
  public:
 #if defined(USE_NPU)
-  bool prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
-                                      const Stream& signal_stream);
+  layer::NpuLmHead get_npu_lm_head() { return model_->get_npu_lm_head(); };
+
+  void set_npu_lm_head(layer::NpuLmHead& head) {
+    model_->set_npu_lm_head(head);
+  };
+
+  layer::NpuWordEmbedding get_npu_word_embedding() {
+    return model_->get_npu_word_embedding();
+  };
+
+  void set_npu_word_embedding(layer::NpuWordEmbedding& embedding) {
+    model_->set_npu_word_embedding(embedding);
+  };
+
 #endif
+  layer::LmHead get_lm_head() { return model_->get_lm_head(); };
 
-  torch::Tensor dspark_markov_bias(const torch::Tensor& previous_token_ids) {
-    return model_->dspark_markov_bias(previous_token_ids);
-  }
+  void set_lm_head(layer::LmHead& head) { model_->set_lm_head(head); };
 
-  torch::Tensor dspark_confidence_probs(const torch::Tensor& hidden_all,
-                                        const torch::Tensor& prev_matrix) {
-    return model_->dspark_confidence_probs(hidden_all, prev_matrix);
-  }
-  bool has_dspark_confidence_head() const {
-    return model_->has_dspark_confidence_head();
-  }
+  layer::WordEmbedding get_word_embedding() {
+    return model_->get_word_embedding();
+  };
 
-  bool supports_device_only_decode_inputs() const {
-    return model_executor_->supports_device_only_decode_inputs();
-  }
-
-  void set_device_only_decode_inputs(bool enabled) {
-    model_executor_->set_device_only_decode_inputs(enabled);
-  }
-
-  DFlash2CandidateOutput dflash2_candidates(
-      const torch::Tensor& hidden_states,
-      const torch::Tensor& unary_logits,
-      const torch::Tensor& anchor_token_ids) {
-    return model_->dflash2_candidates(
-        hidden_states, unary_logits, anchor_token_ids);
-  }
-
-  // DFlash-specific delegate: eagerly project target hidden into the draft's
-  // per-layer KV cache. Runs outside the executor because the pass has no
-  // attention and its shape doesn't match the decode graph. See CausalLM.
-  ModelOutput write_context_kv(const torch::Tensor& target_hidden,
-                               const torch::Tensor& positions,
-                               const torch::Tensor& device_cache_slots,
-                               const ModelInputParams& input_params) {
-    return model_->write_context_kv(
-        target_hidden, positions, device_cache_slots, kv_caches_, input_params);
-  }
+  void set_word_embedding(layer::WordEmbedding& embedding) {
+    model_->set_word_embedding(embedding);
+  };
 
  protected:
   std::unique_ptr<BeamSearcher> beam_searcher_;
+
+#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
+  // Tracks a completed decode request so the next prefill can drain the final
+  // Graph without adding a synchronization to the per-token decode path.
+  int64_t schedule_overlap_decode_step_ = 0;
+  bool schedule_overlap_seen_decode_ = false;
+#endif
 };
 
 }  // namespace xllm

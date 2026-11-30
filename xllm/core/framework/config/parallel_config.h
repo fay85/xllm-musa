@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -44,14 +44,12 @@ class ParallelConfig final {
         {"dp_size",
          "ep_size",
          "cp_size",
-         "layerwise_split_size",
-         "kv_split_size",
          "tp_size",
          "sp_size",
          "cfg_size",
-         "vae_size",
-         "text_encoder_tp_size",
          "communication_backend",
+         "enable_prefill_sp",
+         "enable_mm_encoder_dp",
          "enable_multi_stream_parallel",
          "micro_batch_num",
          "enable_dp_balance"}};
@@ -64,10 +62,7 @@ class ParallelConfig final {
 
   PROPERTY(int32_t, cp_size) = 1;
 
-  PROPERTY(int32_t, layerwise_split_size) = 1;
-
-  // 0 follows cp_size. With cp_size == 1, values greater than 1 request a
-  // standalone decode-context-parallel group on the supported runtime.
+  // 0 means follow cp_size (legacy KV-split width).
   PROPERTY(int32_t, kv_split_size) = 1;
 
   PROPERTY(int64_t, tp_size) = 1;
@@ -76,11 +71,11 @@ class ParallelConfig final {
 
   PROPERTY(int64_t, cfg_size) = 1;
 
-  PROPERTY(int64_t, vae_size) = 1;
-
-  PROPERTY(int64_t, text_encoder_tp_size) = 1;
-
   PROPERTY(std::string, communication_backend) = "hccl";
+
+  PROPERTY(bool, enable_prefill_sp) = false;
+
+  PROPERTY(bool, enable_mm_encoder_dp) = false;
 
   PROPERTY(bool, enable_multi_stream_parallel) = false;
 

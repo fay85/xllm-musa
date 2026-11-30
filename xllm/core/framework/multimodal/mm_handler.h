@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -25,8 +25,8 @@ limitations under the License.
 namespace xllm {
 
 struct MMInputItem;
-class BinaryPayload;
-class MMInput;
+struct MMPayload;
+struct MMInput;
 
 class MMHandlerBase {
  public:
@@ -35,18 +35,18 @@ class MMHandlerBase {
 
   MMErrCode process(const MMContent& content,
                     MMInputItem& input,
-                    const BinaryPayload& payload);
+                    MMPayload& payload);
 
   virtual MMErrCode load(const MMContent& content,
                          MMInputItem& input,
-                         const BinaryPayload& payload) = 0;
+                         MMPayload& payload) = 0;
 
   virtual MMErrCode decode(MMInputItem& input) = 0;
 
  protected:
   MMErrCode load_from_dataurl(const std::string& url,
                               std::string& data,
-                              const BinaryPayload& payload);
+                              MMPayload& payload);
 
   MMErrCode load_from_local(const std::string& url, std::string& data);
 
@@ -66,7 +66,7 @@ class ImageHandler : public MMHandlerBase {
 
   MMErrCode load(const MMContent& content,
                  MMInputItem& input,
-                 const BinaryPayload& payload) override;
+                 MMPayload& payload) override;
   MMErrCode decode(MMInputItem& input) override;
 
  private:
@@ -80,7 +80,7 @@ class VideoHandler : public MMHandlerBase {
 
   MMErrCode load(const MMContent& content,
                  MMInputItem& input,
-                 const BinaryPayload& payload) override;
+                 MMPayload& payload) override;
   MMErrCode decode(MMInputItem& input) override;
 
  private:
@@ -94,7 +94,7 @@ class AudioHandler : public MMHandlerBase {
 
   MMErrCode load(const MMContent& content,
                  MMInputItem& input,
-                 const BinaryPayload& payload) override;
+                 MMPayload& payload) override;
   MMErrCode decode(MMInputItem& input) override;
 
  private:
@@ -109,7 +109,7 @@ class MMHandlerSet {
   MMErrCode process(const std::string& type,
                     const MMContent& content,
                     MMInputItem& input,
-                    const BinaryPayload& payload);
+                    MMPayload& payload);
 
  private:
   std::unordered_map<std::string, std::unique_ptr<MMHandlerBase>> handlers_;

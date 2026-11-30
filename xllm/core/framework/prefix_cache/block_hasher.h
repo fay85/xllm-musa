@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,11 +15,8 @@ limitations under the License.
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string_view>
-#include <vector>
 
 #include "core/framework/multimodal/mm_data.h"
 #include "util/hash_util.h"
@@ -36,26 +33,11 @@ void mm_xxh3_128bits_hash(const std::vector<const uint8_t*>& mm_hash_values,
                           const Slice<int32_t>& token_ids,
                           uint8_t* hash_value);
 
-// Engine-bound identity policy. MTP variants cover the next confirmed token
-// as well as the block itself.
+// Type tag bound to the engine: LLM uses TEXT, VLM uses MM.
 enum class BlockHasherType {
   TEXT,
   MM,
-  MTP_TEXT,
-  MTP_MM,
 };
-
-// Select the MTP identity variant only when MTP speculation is enabled.
-BlockHasherType mtp_hasher_type(BlockHasherType base,
-                                int32_t num_speculative_tokens,
-                                std::string_view algorithm);
-
-size_t block_hash_lookahead(BlockHasherType type);
-
-// Number of complete blocks whose token dependencies are available.
-size_t num_hash_blocks(BlockHasherType type,
-                       size_t num_tokens,
-                       size_t block_size);
 
 class BlockHasher {
  public:
@@ -104,22 +86,5 @@ class MMBlockHasher : public BlockHasher {
   const MMData& mm_data_;
   int32_t next_item_idx_;
 };
-
-// Incrementally extend a chained prefix hash shared by both hash domains: KV
-// hashes one entry per KV block, linear-state one entry per prefill chunk. The
-// only real difference is the digest, so the chaining loop lives here once and
-// the per-block digest is delegated to the engine-bound hasher (TEXT vs MM)
-// built from |type| and |mm_data|. Hashes already present in |hashes| are kept;
-// only blocks from hashes.size() up to |boundary_blocks| are appended, resuming
-// the chain from the last present hash. A no-op when nothing new is covered, so
-// it is safe to call before every match()/save. |boundary_blocks| *
-// |block_size| plus the policy's lookahead must be within |token_ids|;
-// boundary_blocks is capped to that available range.
-void extend_prefix_hashes(BlockHasherType type,
-                          const MMData& mm_data,
-                          const Slice<int32_t>& token_ids,
-                          size_t block_size,
-                          size_t boundary_blocks,
-                          std::vector<XXH3Key>& hashes);
 
 }  // namespace xllm

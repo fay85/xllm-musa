@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -59,9 +59,9 @@ DEFINE_bool(enable_forward_interruption,
 DEFINE_bool(enable_online_profile,
             false,
             "Whether to enable the online timeline profiling endpoints "
-            "(/start_profile and /stop_profile). For CUDA, pair with "
+            "(/start_profile and /stop_profile). CUDA only for now; pair with "
             "launching the server under nsys "
-            "--capture-range=cudaProfilerApi. Also supported on NPU.");
+            "--capture-range=cudaProfilerApi.");
 
 DEFINE_string(
     profile_backend,
@@ -70,11 +70,7 @@ DEFINE_string(
     "activities in-process and writes a Chrome trace on "
     "/stop_profile, no external profiler needed; 2: 'cuda' only toggles "
     "the CUDA profiler capture range and requires launching under "
-    "nsys --capture-range=cudaProfilerApi. "
-    "On NPU, 'torch' instead drives torch_npu.profiler.profile so "
-    "/stop_profile lands a *_ascend_pt/ directory with "
-    "ASCEND_PROFILER_OUTPUT/*.csv that "
-    "torch_npu.profiler.profiler.analyse() consumes.");
+    "nsys --capture-range=cudaProfilerApi.");
 
 DEFINE_string(profile_dir,
               "",

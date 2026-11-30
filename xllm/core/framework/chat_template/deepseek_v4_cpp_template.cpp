@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -27,8 +27,6 @@ limitations under the License.
 #include <utility>
 #include <variant>
 #include <vector>
-
-#include "core/framework/chat_template/deepseek_v4_thinking_mode.h"
 
 namespace xllm {
 namespace {
@@ -127,9 +125,7 @@ constexpr const char* kToolCallTemplate =
 constexpr const char* kToolOutputTemplate =
     "<tool_result>{content}</tool_result>";
 
-// Prompt prefixes for the reasoning effort tiers the encoder understands,
-// mirroring vLLM's REASONING_EFFORT_PROMPTS. The "low" tier renders nothing.
-constexpr const char* kReasoningEffortPromptHigh =
+constexpr const char* kReasoningEffortMax =
     "Reasoning Effort: Absolute maximum with no "
     "shortcuts permitted.\n"
     "You MUST be very thorough in your thinking "
@@ -144,30 +140,8 @@ constexpr const char* kReasoningEffortPromptHigh =
     "hypothesis to ensure absolutely no assumption "
     "is left unchecked.\n\n";
 
-constexpr const char* kReasoningEffortPromptMax =
-    "Reasoning Effort: Beyond maximum — "
-    "exhaustive, relentless, and "
-    "uncompromising.\n"
-    "You MUST reason with the utmost depth and "
-    "rigor, leaving absolutely nothing to chance: "
-    "exhaustively decompose the problem into its "
-    "most fundamental components, trace every "
-    "causal chain to its root, and resolve the "
-    "underlying cause rather than any surface "
-    "symptom.\n"
-    "Do not stop reasoning until you have "
-    "independently verified the solution from "
-    "multiple angles and are certain that no "
-    "assumption remains unchecked and no error "
-    "remains undiscovered.\n\n";
-
-// Reasoning effort tiers understood by the prompt encoder. Request-level values
-// are collapsed onto these by resolve_reasoning_effort().
-using deepseek_v4::kReasoningEffortNone;
-using deepseek_v4::kThinkingModeThinking;
-constexpr const char* kReasoningEffortLowTier = "low";
-constexpr const char* kReasoningEffortHighTier = "high";
-constexpr const char* kReasoningEffortMaxTier = "max";
+constexpr const char* kThinkingModeThinking = "thinking";
+constexpr const char* kThinkingModeChat = "chat";
 
 constexpr const char* kRoleSystem = "system";
 constexpr const char* kRoleDeveloper = "developer";
@@ -214,47 +188,29 @@ nlohmann::ordered_json parse_json_object_or_empty(const std::string& text) {
   }
 }
 
+bool get_thinking_enabled(const nlohmann::ordered_json& kwargs) {
+  if (kwargs.contains("thinking") && kwargs["thinking"].is_boolean()) {
+    return kwargs["thinking"].get<bool>();
+  }
+  if (kwargs.contains("enable_thinking") &&
+      kwargs["enable_thinking"].is_boolean()) {
+    return kwargs["enable_thinking"].get<bool>();
+  }
+  return false;
+}
+
+std::string get_thinking_mode(const nlohmann::ordered_json& kwargs) {
+  if (kwargs.contains("thinking_mode") && kwargs["thinking_mode"].is_string()) {
+    return kwargs["thinking_mode"].get<std::string>();
+  }
+  return get_thinking_enabled(kwargs) ? kThinkingModeThinking
+                                      : kThinkingModeChat;
+}
+
 std::string get_reasoning_effort(const nlohmann::ordered_json& kwargs) {
   if (kwargs.contains("reasoning_effort") &&
       kwargs["reasoning_effort"].is_string()) {
     return kwargs["reasoning_effort"].get<std::string>();
-  }
-  return "";
-}
-
-// Collapse a request-level reasoning effort onto the tiers the prompt encoder
-// understands. DeepSeek-V4-Flash-0731 widened the accepted set to
-// none/minimal/low/medium/high/xhigh/max; this mirrors the mapping in vLLM's
-// DeepSeek-V4 tokenizer wrapper and Rust renderer:
-//   "none"                        -> "" (and forces chat mode, see
-//                                        deepseek_v4::resolve_thinking_mode)
-//   "minimal" / "low" / "medium"  -> "low"  (renders no prefix)
-//   "max"                         -> "max"
-//   "high" / "xhigh" / absent /
-//   anything unrecognized         -> "high"
-std::string resolve_reasoning_effort(const std::string& reasoning_effort) {
-  if (reasoning_effort == kReasoningEffortNone) {
-    return "";
-  }
-  if (reasoning_effort == kReasoningEffortMaxTier) {
-    return kReasoningEffortMaxTier;
-  }
-  if (reasoning_effort == "minimal" ||
-      reasoning_effort == kReasoningEffortLowTier ||
-      reasoning_effort == "medium") {
-    return kReasoningEffortLowTier;
-  }
-  return kReasoningEffortHighTier;
-}
-
-// Prefix for an already-resolved tier. Unknown tiers degrade to "low", matching
-// vLLM's DEFAULT_REASONING_EFFORT.
-const char* reasoning_effort_prompt(const std::string& resolved_effort) {
-  if (resolved_effort == kReasoningEffortMaxTier) {
-    return kReasoningEffortPromptMax;
-  }
-  if (resolved_effort == kReasoningEffortHighTier) {
-    return kReasoningEffortPromptHigh;
   }
   return "";
 }
@@ -569,10 +525,10 @@ std::string render_message(const nlohmann::ordered_json& messages,
     response_format = msg["response_format"];
   }
 
-  // Reasoning effort prefix at index 0. reasoning_effort is already collapsed
-  // to a tier by resolve_reasoning_effort(); the "low" tier renders nothing.
-  if (index == 0 && thinking_mode == kThinkingModeThinking) {
-    prompt += reasoning_effort_prompt(reasoning_effort);
+  // Reasoning effort prefix at index 0
+  if (index == 0 && thinking_mode == kThinkingModeThinking &&
+      reasoning_effort == "max") {
+    prompt += kReasoningEffortMax;
   }
 
   if (role == kRoleSystem) {
@@ -734,10 +690,8 @@ std::optional<std::string> DeepseekV4CppTemplate::apply(
   try {
     nlohmann::ordered_json normalized =
         normalize_messages(messages, json_tools);
-    std::string thinking_mode =
-        deepseek_v4::resolve_thinking_mode(chat_template_kwargs);
-    std::string reasoning_effort =
-        resolve_reasoning_effort(get_reasoning_effort(chat_template_kwargs));
+    std::string thinking_mode = get_thinking_mode(chat_template_kwargs);
+    std::string reasoning_effort = get_reasoning_effort(chat_template_kwargs);
 
     // Preprocess: merge tool + sort
     normalized = merge_tool_messages(normalized);

@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,6 +21,7 @@ limitations under the License.
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -33,11 +34,12 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/rec_config.h"
-#include "framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "framework/model/model_input_params.h"
 #include "util/rec_model_utils.h"
 #if defined(USE_CUDA)
+#if !defined(XLLM_TORCH_MUSA)
 #include "kernels/cuda/cuda_ops_api.h"
+#endif
 #include "kernels/cuda/xattention/xattention_ops_api.h"
 #include "layers/cuda/flashinfer_workspace.h"
 #include "layers/cuda/xattention_workspace.h"
@@ -442,20 +444,10 @@ void RecWorkerImpl::RecWorkPipeline::prepare_work_before_execute(
             .device(torch::kCPU)
             .dtype(torch::kInt32)
             .pinned_memory(true));
-    const auto& raw_dp_token_nums =
-        processed_inputs.input_params.parallel.raw_dp_global_token_nums;
-    torch::Tensor raw_token_size_per_dp_group =
-        raw_dp_token_nums.empty() ? torch::Tensor()
-                                  : torch::tensor(raw_dp_token_nums,
-                                                  torch::TensorOptions()
-                                                      .device(torch::kCPU)
-                                                      .dtype(torch::kInt32)
-                                                      .pinned_memory(true));
     bool is_prefill =
         processed_inputs.input_params.meta.batch_forward_type.is_prefill();
     DpEpPadding dp_ep_padding(
         token_size_per_dp_group,
-        raw_token_size_per_dp_group,
         runtime_.context->get_model_args().num_experts_per_tok(),
         runtime_.context->get_parallel_args().mapping_data(),
         runtime_.worker.device(),
@@ -476,16 +468,7 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
   Timer timer;
   auto& sampling_params = input.sampling_params;
 
-  KVTransferCompletion kv_transfers;
-  auto wait_kv_push = [&]() {
-    return finalize_kv_push_failures(
-        kv_transfers,
-        input.transfer_kv_infos,
-        runtime_.worker.options_.kv_cache_transfer_mode(),
-        runtime_.worker.options_.instance_role(),
-        runtime_.context->get_parallel_args(),
-        runtime_.worker.device_);
-  };
+  std::vector<folly::SemiFuture<bool>> futures;
 
   if (runtime_.worker.options_.kv_cache_transfer_mode() == "PUSH" &&
       !input.transfer_kv_infos.empty()) {
@@ -502,18 +485,17 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
     const_cast<ModelInputParams*>(&(input.input_params))
         ->parallel.layer_synchronizer = layer_synchronizer;
 
-    kv_transfers.add(runtime_.worker.kv_cache_transfer_->push_kv_blocks_async(
-                         input.transfer_kv_infos,
-                         runtime_.context->get_parallel_args(),
-                         layer_synchronizer,
-                         runtime_.worker.is_spec_draft_),
-                     unique_transfer_request_ids(input.transfer_kv_infos));
+    futures.emplace_back(
+        runtime_.worker.kv_cache_transfer_->push_kv_blocks_async(
+            input.transfer_kv_infos,
+            runtime_.context->get_parallel_args(),
+            layer_synchronizer,
+            runtime_.worker.is_spec_draft_));
 #endif
   }
 
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
-    runtime_.eplb_executor->start_eplb_step(
-        input.input_params.expert.eplb_info);
+    runtime_.eplb_executor->eplb_execute(input.input_params.expert.eplb_info);
   }
 
   // temporarily use [0], will be adapted in next pr
@@ -522,14 +504,7 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
                                                  input.positions,
                                                  runtime_.worker.kv_caches_,
                                                  input.input_params);
-  if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
-    runtime_.eplb_executor->finish_eplb_step();
-  }
   if (!model_output.hidden_states.defined()) {
-    std::vector<std::string> failed_request_ids = wait_kv_push();
-    if (!failed_request_ids.empty()) {
-      return make_failed_output(std::move(failed_request_ids));
-    }
     return std::nullopt;
   }
 
@@ -542,18 +517,33 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
   ForwardOutput output;
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
     output.expert_load_data = runtime_.expert_load_data;
-    output.prepared_token =
-        runtime_.eplb_executor->consume_ready_prepare_token();
+    output.prepared_layer_id = runtime_.eplb_executor->get_ready_layer_id();
+    if (output.prepared_layer_id != -1) {
+      runtime_.eplb_executor->reset_ready_layer_id();
+    }
   }
 
   if (!runtime_.worker.driver_ && !runtime_.worker.dp_driver_ &&
       !runtime_.worker.options_.enable_speculative_decode()) {
     auto ret = runtime_.stream->synchronize();
-    std::vector<std::string> failed_request_ids = wait_kv_push();
-    return make_non_driver_forward_output(
-        std::move(output),
-        std::move(failed_request_ids),
-        ::xllm::EPLBConfig::get_instance().enable_eplb());
+    // in p-d disaggregation scene, all micro batches should be in same
+    // prefill/decode stage, so, to judge transfer_kv_infos.empty,
+    if (runtime_.worker.options_.kv_cache_transfer_mode() == "PUSH" &&
+        !input.transfer_kv_infos.empty()) {
+      auto results =
+          folly::collectAll(futures).within(std::chrono::seconds(60)).get();
+      for (const auto& result : results) {
+        // TODO: Add error handling
+        if (!result.value()) {
+          LOG(ERROR) << "kv_cache_transfer_ failed";
+          break;
+        }
+      }
+    }
+    if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
+      return output;
+    }
+    return std::nullopt;
   }
 
   // driver prepare model output
@@ -596,8 +586,18 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
 
   auto ret = runtime_.stream->synchronize();
 
-  std::vector<std::string> failed_request_ids = wait_kv_push();
-  output.failed_request_ids = std::move(failed_request_ids);
+  if (runtime_.worker.options_.kv_cache_transfer_mode() == "PUSH" &&
+      !input.transfer_kv_infos.empty()) {
+    auto results =
+        folly::collectAll(futures).within(std::chrono::seconds(60)).get();
+    for (const auto& result : results) {
+      // TODO: Add error handling
+      if (!result.value()) {
+        LOG(ERROR) << "kv_cache_transfer_ failed";
+        break;
+      }
+    }
+  }
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
   DeviceMonitor::get_instance().update_active_activation_memory(
@@ -3031,7 +3031,7 @@ bool RecWorkerImpl::init_model(ModelContext& context) {
 
     if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
       runtime.eplb_executor = std::make_unique<EplbExecutor>(
-          *runtime.model, runtime.worker.device());
+          runtime.model.get(), runtime.worker.device());
     }
 
     work_pipelines_.emplace_back(create_pipeline(pipeline_type, runtime));
@@ -3088,7 +3088,7 @@ bool RecWorkerImpl::init_onerec_model(ModelContext& context) {
       model_.get(), context.get_model_args(), device_, options_);
 
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
-    eplb_executor_ = std::make_unique<EplbExecutor>(*model_, device_);
+    eplb_executor_ = std::make_unique<EplbExecutor>(model_.get(), device_);
   }
   return true;
 }
@@ -3171,11 +3171,10 @@ folly::SemiFuture<std::optional<ForwardOutput>> RecWorkerImpl::step_async(
         work_pipelines_[index]->prepare_work_before_execute(input,
                                                             input_on_device);
 
-        // hierarchy temporarily disabled during the block-manager refactor
-        // if (hierarchy_kv_cache_transfer_ != nullptr) {
-        //   hierarchy_kv_cache_transfer_->set_layer_synchronizer(
-        //       input_on_device.input_params);
-        // }
+        if (hierarchy_kv_cache_transfer_ != nullptr) {
+          hierarchy_kv_cache_transfer_->set_layer_synchronizer(
+              input_on_device.input_params);
+        }
 
         const auto output = work_pipelines_[index]->step(input_on_device);
         promise.setValue(output);

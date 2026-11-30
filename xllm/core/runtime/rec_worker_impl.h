@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -24,7 +24,6 @@ limitations under the License.
 #include <vector>
 
 #include "runtime/llm_worker_impl.h"
-#include "util/blockingconcurrentqueue.h"
 #include "util/rec_model_utils.h"
 #include "util/threadpool.h"
 
@@ -42,7 +41,7 @@ class RecWorkerImpl : public LLMWorkerImpl {
                 const torch::Device& device,
                 const runtime::Options& options);
 
-  ~RecWorkerImpl() override;
+  virtual ~RecWorkerImpl();
 
   bool init_model(const std::string& model_weights_path,
                   int32_t random_seed,
@@ -62,7 +61,7 @@ class RecWorkerImpl : public LLMWorkerImpl {
   std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(
-      const ForwardInput& input) override;
+      const ForwardInput& input);
 
  protected:
   std::shared_ptr<MPMCThreadPool> input_builder_thread_pool_;

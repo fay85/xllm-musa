@@ -1,4 +1,8 @@
+<<<<<<<< HEAD:xllm/core/layers/minimax_m2_decoder_layer.h
 /* Copyright 2025-2026 The xLLM Authors.
+========
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+>>>>>>>> multibatch:xllm/core/layers/musa/musa_qwen3_decoder_layer_impl.h
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -17,6 +21,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+<<<<<<<< HEAD:xllm/core/layers/minimax_m2_decoder_layer.h
 #if defined(USE_MLU)
 #include "layers/mlu/fused_moe.h"
 #elif defined(USE_NPU)
@@ -43,6 +48,25 @@ class MiniMaxM2DecoderLayerImpl : public torch::nn::Module {
  public:
   MiniMaxM2DecoderLayerImpl() = default;
   MiniMaxM2DecoderLayerImpl(const ModelContext& context, int32_t layer_id);
+========
+#include "framework/kv_cache/kv_cache.h"
+#include "framework/model/model_input_params.h"
+#include "framework/model_context.h"
+#include "framework/state_dict/state_dict.h"
+#include "framework/state_dict/utils.h"
+#include "layers/common/attention_metadata.h"
+#include "musa_layer_base.h"
+
+namespace xllm {
+namespace layer {
+class Qwen3DecoderLayerImpl : public torch::nn::Module {
+ public:
+  explicit Qwen3DecoderLayerImpl(const ModelContext& context);
+
+  ~Qwen3DecoderLayerImpl() {};
+
+  void load_state_dict(const StateDict& state_dict);
+>>>>>>>> multibatch:xllm/core/layers/musa/musa_qwen3_decoder_layer_impl.h
 
   torch::Tensor forward(torch::Tensor& x,
                         std::optional<torch::Tensor>& residual,
@@ -54,12 +78,19 @@ class MiniMaxM2DecoderLayerImpl : public torch::nn::Module {
   void load_state_dict(const StateDict& state_dict);
 
  private:
+<<<<<<<< HEAD:xllm/core/layers/minimax_m2_decoder_layer.h
   MiniMaxM2Attention attention_{nullptr};
   RMSNorm input_norm_{nullptr};
   RMSNorm post_norm_{nullptr};
   FusedMoE moe_{nullptr};
 };
 TORCH_MODULE(MiniMaxM2DecoderLayer);
+========
+  std::vector<std::shared_ptr<MUSALayerBaseImpl>> layers_;
+  // ParallelArgs parallel_args_;
+};
+TORCH_MODULE(Qwen3DecoderLayer);
+>>>>>>>> multibatch:xllm/core/layers/musa/musa_qwen3_decoder_layer_impl.h
 
 }  // namespace layer
 }  // namespace xllm

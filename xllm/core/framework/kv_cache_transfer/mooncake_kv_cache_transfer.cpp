@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,32 +15,38 @@ limitations under the License.
 
 #include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
 
-#if defined(USE_MUSA)
-#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
-#endif
-
 #include <glog/logging.h>
 
-#include <algorithm>
-#include <iterator>
-#include <limits>
+#include <chrono>
 #include <numeric>
-#include <sstream>
 #include <unordered_set>
 
-#include "absl/strings/str_join.h"
 #include "common/global_flags.h"
 #include "core/framework/config/disagg_pd_config.h"
+
+#if defined(USE_NPU)
+#ifdef TORCH_HIGHER_THAN_PTA6
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
+#include <torch_npu/csrc/framework/OpCommand.h>
+#else
+#include <torch_npu/csrc/aten/NPUNativeFunctions.h>
+#include <torch_npu/csrc/framework/utils/OpPreparation.h>
+#endif
+#endif
+
+#include "common/global_flags.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/push_route.h"
 #include "framework/xtensor/global_xtensor.h"
 #include "framework/xtensor/xtensor_allocator.h"
+#if defined(USE_DCU)
+#include "platform/dcu/dcu_tensor_alloc.h"
+#endif
+#if defined(USE_MLU)
+#include "platform/mlu/mlu_tensor_alloc.h"
+#endif
 #include "util/net.h"
-#include "util/timer.h"
-#include "util/utils.h"
-#include "util/uuid.h"
 
 namespace xllm {
 
@@ -77,36 +83,9 @@ void merge_xtensor_offsets(
   }
 }
 
-std::vector<KVCacheTensor> get_mooncake_tensors(const KVCache& cache) {
-  return cache.get_cache_tensors();
-}
-
-void append_mappings(std::vector<KVTransferMapping>& dst,
-                     const std::vector<KVTransferMapping>& src) {
-  for (const KVTransferMapping& src_mapping : src) {
-    auto it = std::find_if(dst.begin(),
-                           dst.end(),
-                           [&src_mapping](const KVTransferMapping& mapping) {
-                             return mapping.group_id == src_mapping.group_id;
-                           });
-    if (it == dst.end()) {
-      dst.emplace_back(src_mapping);
-      continue;
-    }
-    it->local_ids.insert(it->local_ids.end(),
-                         src_mapping.local_ids.begin(),
-                         src_mapping.local_ids.end());
-    it->remote_ids.insert(it->remote_ids.end(),
-                          src_mapping.remote_ids.begin(),
-                          src_mapping.remote_ids.end());
-  }
-}
-
 void merge_kv_info(
     std::unordered_map<std::string, KVCacheTransfer::KVCacheInfo>&
         merged_kv_infos,
-    std::unordered_map<std::string, std::unordered_set<std::string>>&
-        seen_request_ids,
     const TransferKVInfo& info,
     const int32_t dst_rank) {
   uint64_t dst_cluster_id = info.remote_instance_info.cluster_ids[dst_rank];
@@ -118,18 +97,31 @@ void merge_kv_info(
     KVCacheTransfer::KVCacheInfo kv_info;
     kv_info.dst_cluster_id = dst_cluster_id;
     kv_info.dst_addr = dst_addr;
-    append_mappings(kv_info.mappings, info.mappings);
-    append_unique_request_id(
-        seen_request_ids, key, kv_info.request_ids, info.request_id);
+    kv_info.src_blocks.reserve(info.local_blocks_ids.size());
+    kv_info.src_blocks.insert(kv_info.src_blocks.end(),
+                              info.local_blocks_ids.begin(),
+                              info.local_blocks_ids.end());
+    kv_info.dst_blocks.reserve(info.remote_blocks_ids.size());
+    kv_info.dst_blocks.insert(kv_info.dst_blocks.end(),
+                              info.remote_blocks_ids.begin(),
+                              info.remote_blocks_ids.end());
     merge_xtensor_offsets(kv_info.dst_xtensor_layer_offsets,
                           info.dst_xtensor_layer_offsets);
     merged_kv_infos.emplace(key, std::move(kv_info));
     return;
   }
 
-  append_mappings(it->second.mappings, info.mappings);
-  append_unique_request_id(
-      seen_request_ids, key, it->second.request_ids, info.request_id);
+  std::vector<uint64_t>& src_blocks = it->second.src_blocks;
+  src_blocks.reserve(src_blocks.size() + info.local_blocks_ids.size());
+  src_blocks.insert(src_blocks.end(),
+                    info.local_blocks_ids.begin(),
+                    info.local_blocks_ids.end());
+
+  std::vector<uint64_t>& dst_blocks = it->second.dst_blocks;
+  dst_blocks.reserve(dst_blocks.size() + info.remote_blocks_ids.size());
+  dst_blocks.insert(dst_blocks.end(),
+                    info.remote_blocks_ids.begin(),
+                    info.remote_blocks_ids.end());
   merge_xtensor_offsets(it->second.dst_xtensor_layer_offsets,
                         info.dst_xtensor_layer_offsets);
 }
@@ -151,144 +143,11 @@ MooncakeKVCacheTransferBase::MooncakeKVCacheTransferBase(
       mooncake_te_(std::move(engine)) {
   std::string instance_ip = net::get_local_ip_addr();
   cluster_id_ = net::convert_ip_port_to_uint64(instance_ip, listen_port_);
-  ShortUUID uuid;
-  incarnation_id_ = uuid.random();
 }
 
 void MooncakeKVCacheTransferBase::initialize(int32_t device_id) {
   (void)device_id;
   addr_ = mooncake_te_->initialize();
-  // A failed transfer-engine init returns "" here -- most often because the
-  // BRPC listen port is already bound by another rank process. Fail at the
-  // source, where the cause is still known: letting the empty address through
-  // reports it much later as "Failed to publish cache layout: cache layout
-  // identity and compatibility fields are required", which blames the layout
-  // fields and cost real debugging time on the 26000-port collision.
-  CHECK(!addr_.empty()) << "Mooncake transfer engine failed to initialize "
-                           "(listen port "
-                        << listen_port_ << " may already be in use)";
-}
-
-void MooncakeKVCacheTransferBase::configure_cache_layout(
-    const ParallelArgs& parallel_args,
-    const ModelArgs& model_args,
-    int32_t block_token_capacity,
-    bool is_spec_draft) {
-  CHECK_GT(parallel_args.dp_size(), 0);
-  CHECK_GT(parallel_args.cp_size(), 0);
-  CHECK_GT(parallel_args.world_size(), 0);
-  CHECK_EQ(parallel_args.world_size() % parallel_args.dp_size(), 0);
-  CHECK_EQ(parallel_args.world_size() %
-               (parallel_args.dp_size() * parallel_args.cp_size()),
-           0);
-
-  CacheRegistrationContext context;
-  context.cache_namespace =
-      is_spec_draft ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
-  // The attention/model TP width. llm_engine.cpp derives the same value
-  // independently as `dp_local_tp_size_ = dp_local_size_ / cp_size_`; the two
-  // agree only by this arithmetic, so
-  // MooncakeKVCacheTransferLayoutTest.PublishedTpWidthAndRankAlwaysAgree pins
-  // the published (width, rank) pair for the settled shapes.
-  const int32_t tp_size = parallel_args.world_size() / parallel_args.dp_size() /
-                          parallel_args.cp_size();
-  const int32_t rank_in_dp =
-      parallel_args.rank() % (parallel_args.cp_size() * tp_size);
-  context.coordinates.dp_rank =
-      parallel_args.rank() / (parallel_args.cp_size() * tp_size);
-  context.coordinates.dp_size = parallel_args.dp_size();
-  context.coordinates.tp_rank = rank_in_dp % tp_size;
-  context.coordinates.tp_size = tp_size;
-  context.coordinates.cp_rank = rank_in_dp / tp_size;
-  context.coordinates.cp_size = parallel_args.cp_size();
-  context.coordinates.kv_split_rank = parallel_args.kv_split_rank();
-  context.coordinates.kv_split_size = parallel_args.kv_split_size_effective();
-#if defined(USE_MUSA)
-  // MUSA prefill context parallelism leaves the full KV cache and recurrent
-  // state on the last CP rank, which alone serves transfer as a CP1 worker.
-  if (context.coordinates.cp_size > 1 &&
-      context.coordinates.kv_split_size == 1) {
-    context.coordinates.cp_rank = 0;
-    context.coordinates.cp_size = 1;
-  }
-#endif
-
-  CacheTensorLayoutContext& tensor_layout = context.tensor_layout;
-  tensor_layout.tp_rank = context.coordinates.tp_rank;
-  tensor_layout.tp_size = context.coordinates.tp_size;
-  tensor_layout.block_token_capacity = block_token_capacity;
-  tensor_layout.kv_head_count =
-      model_args.n_kv_heads().value_or(model_args.n_heads());
-  tensor_layout.index_head_count = model_args.index_n_heads();
-  tensor_layout.linear_key_head_count = model_args.linear_num_key_heads();
-  tensor_layout.linear_value_head_count = model_args.linear_num_value_heads();
-  tensor_layout.linear_key_head_dim = model_args.linear_key_head_dim();
-  tensor_layout.enable_mla = model_args.enable_mla();
-#if defined(USE_MLU) || defined(USE_ILU)
-  tensor_layout.head_major_layout = true;
-  context.layout_family = "head_token_dim";
-#else
-  tensor_layout.head_major_layout = false;
-  context.layout_family = "token_head_dim";
-#endif
-
-#if defined(USE_NPU)
-  context.backend = "npu";
-#elif defined(USE_MLU)
-  context.backend = "mlu";
-#elif defined(USE_DCU)
-  context.backend = "dcu";
-#elif defined(USE_MUSA)
-  context.backend = "musa";
-#else
-  context.backend = "cpu";
-#endif
-  std::ostringstream fingerprint;
-  fingerprint << model_args.model_type() << ":" << model_args.n_layers() << ":"
-              << tensor_layout.kv_head_count << ":" << model_args.head_dim()
-              << ":" << tensor_layout.index_head_count;
-  if (util::is_deepseek_v4_model_type(model_args.model_type())) {
-    const Dsv4CacheGeometry& geometry =
-        KVCacheConfig::get_instance().dsv4_cache_geometry();
-    fingerprint << "|dsv4_compressed_geometry:"
-                << geometry.logical_block_token_size(4, block_token_capacity)
-                << ":"
-                << geometry.compressed_physical_dim(4, block_token_capacity)
-                << ":"
-                << geometry.logical_block_token_size(128, block_token_capacity)
-                << ":"
-                << geometry.compressed_physical_dim(128, block_token_capacity);
-  }
-  if (util::is_deepseek_v41_model_type(model_args.model_type())) {
-    // V4.1 grouped pools: the kv-source layer list and the per-kv-source
-    // compress ratios decide which layers export C2/C1 groups and the fp32
-    // compressor state ring (KV_STATE/SCORE_STATE under SWA). Like the V4
-    // physical dims above they are model-config derived, so peers built from
-    // the same weights agree; a peer running a different V4.1 layer plan now
-    // fails pairing here with an explicit fingerprint mismatch instead of a
-    // resource-semantics error at the first transfer.
-    auto append_list = [&fingerprint](const char* name, const auto& values) {
-      fingerprint << "|" << name << ":" << absl::StrJoin(values, ",");
-      if (!values.empty()) {
-        fingerprint << ",";
-      }
-    };
-    append_list("dsv41_grouped_geometry", model_args.kv_source_layer_ids());
-    append_list("dsv41_compress_ratios", model_args.compress_ratios());
-    append_list("dsv41_engram_layers", model_args.engram_layer_ids());
-    fingerprint << "|dsv41_engram_max_ngram_size:"
-                << model_args.engram_max_ngram_size();
-  }
-  if (!is_spec_draft && uses_npu_compressed_kpool_tail(model_args)) {
-    fingerprint << "|compressed_kpool_tail:" << model_args.index_head_dim()
-                << ":" << model_args.index_kpool() << ":"
-                << block_token_capacity;
-  }
-  context.fingerprint = fingerprint.str();
-  context.cluster_id = cluster_id_;
-  context.addr = addr_;
-  context.listen_port = listen_port_;
-  pending_registration_context_ = std::move(context);
 }
 
 void MooncakeKVCacheTransferBase::get_cache_info(uint64_t& cluster_id,
@@ -300,15 +159,13 @@ void MooncakeKVCacheTransferBase::get_cache_info(uint64_t& cluster_id,
             << ", addr=" << addr_;
 }
 
-bool MooncakeKVCacheTransferBase::link_clusters(
-    const std::vector<uint64_t>& cluster_ids,
-    const std::vector<std::string>& remote_addrs,
-    const std::vector<uint16_t>& ports) {
-  if (cluster_ids.size() != ports.size()) {
-    LOG(ERROR) << "MoonCake link endpoint and port counts differ.";
-    return false;
-  }
-  return mooncake_te_->link_sessions(cluster_ids, remote_addrs);
+bool MooncakeKVCacheTransferBase::link_cluster(const uint64_t cluster_id,
+                                               const std::string& remote_addr,
+                                               const uint16_t port) {
+  LOG(INFO) << "link_cluster, cluster_id=" << cluster_id
+            << ", remote_addr=" << remote_addr;
+
+  return mooncake_te_->open_session(cluster_id, remote_addr);
 }
 
 bool MooncakeKVCacheTransferBase::unlink_cluster(const uint64_t& cluster_id,
@@ -334,21 +191,24 @@ MooncakeKVCacheTransferDefault::MooncakeKVCacheTransferDefault(
           device_id,
           listen_port,
           device,
-          std::make_unique<MooncakeTransferEngine>(listen_port, device)) {
-  (void)model_type;
+          std::make_unique<MooncakeTransferEngine>(listen_port, device)),
+      model_type_(model_type) {}
+
+void MooncakeKVCacheTransferDefault::allocate_kv_cache(
+    std::vector<xllm::KVCache>& kv_caches,
+    const int64_t num_layers,
+    const KVCacheShape& kv_cache_shape,
+    torch::ScalarType dtype) {
+  num_layers_ = num_layers;
+  allocate_kv_cache_impl(kv_caches, num_layers, kv_cache_shape, dtype);
 }
 
-MooncakeKVCacheTransferDefault::MooncakeKVCacheTransferDefault(
-    const int32_t device_id,
-    const uint16_t listen_port,
-    const torch::Device& device,
-    const std::string& model_type,
-    std::unique_ptr<MooncakeTransferEngine> engine)
-    : MooncakeKVCacheTransferBase(device_id,
-                                  listen_port,
-                                  device,
-                                  std::move(engine)) {
-  (void)model_type;
+void MooncakeKVCacheTransferDefault::allocate_kv_cache_spec(
+    std::vector<xllm::KVCache>& kv_caches,
+    const int64_t num_layers,
+    const KVCacheShape& kv_cache_shape,
+    torch::ScalarType dtype) {
+  allocate_kv_cache_impl(kv_caches, num_layers, kv_cache_shape, dtype);
 }
 
 void MooncakeKVCacheTransferDefault::register_kv_cache(
@@ -360,149 +220,38 @@ void MooncakeKVCacheTransferDefault::register_kv_cache(
       << "Spec draft kv cache is already registered.";
 
   const int64_t num_layers = static_cast<int64_t>(kv_caches.size());
+  const std::vector<int64_t>& key_cache_shape =
+      kv_cache_shape.key_cache_shape();
   bool has_v_cache = true;
+  bool has_index_cache = false;
   if (!kv_caches.empty()) {
     torch::Tensor value_cache = kv_caches[0].get_v_cache();
+    torch::Tensor index_cache = kv_caches[0].get_index_cache();
     has_v_cache = value_cache.defined() && value_cache.numel() > 0;
+    has_index_cache = index_cache.defined() && index_cache.numel() > 0;
   }
+  const int64_t buf_cnt_per_layer = 1 + static_cast<int64_t>(has_v_cache) +
+                                    static_cast<int64_t>(has_index_cache);
 
-  (void)dtype;
-
-  const int64_t ssm_checkpoint_stride =
-      kv_cache_shape.linear_ssm_checkpoint_stride();
-  if (pending_registration_context_.has_value()) {
-    CacheTensorLayoutContext& tensor_layout =
-        pending_registration_context_->tensor_layout;
-    tensor_layout.linear_ssm_checkpoint_stride = ssm_checkpoint_stride;
-    // The shape carries the actual producer layout, including compressed KPool
-    // and replicated draft caches. K/V blocks still cover the original token
-    // capacity.
-    tensor_layout.replicated_block_pages =
-        std::max<int64_t>(kv_cache_shape.replicated_block_pages(), 1);
-    tensor_layout.index_block_capacity = 0;
-    if (kv_cache_shape.kpool_layout() ==
-            KPoolCacheLayout::COMPRESSED_WITH_TAIL &&
-        kv_cache_shape.has_index_cache_shape()) {
-      const int64_t token_axis = tensor_layout.head_major_layout ? 2 : 1;
-      tensor_layout.index_block_capacity =
-          kv_cache_shape.index_cache_shape().at(token_axis);
-    }
-    // Typed-block pools (e.g. DSV4 compressed caches) allocate each pool at
-    // its own physical token span; record the spans from the actual tensors
-    // so descriptors and manifests validate against pool geometry.
-    record_group_block_capacities(kv_caches, &tensor_layout);
-    // Typed-pool spans change the manifest capacities published on the wire.
-    // Fold them into the layout fingerprint so a peer built without
-    // per-pool spans fails pairing with an explicit fingerprint mismatch
-    // instead of a per-tensor resource-semantics error. Recorded spans
-    // always deviate from the uniform block capacity, so every entry joins;
-    // uniform registrations keep a byte-identical fingerprint and
-    // mixed-version peers of untyped models still pair.
-    std::vector<std::pair<int32_t, int64_t>> pool_spans;
-    pool_spans.reserve(tensor_layout.group_block_capacities.size());
-    for (const auto& entry : tensor_layout.group_block_capacities) {
-      pool_spans.emplace_back(entry.first, entry.second);
-    }
-    if (!pool_spans.empty()) {
-      std::sort(pool_spans.begin(), pool_spans.end());
-      std::string& fingerprint = pending_registration_context_->fingerprint;
-      fingerprint += "|pool_token_spans:";
-      for (const auto& [group_id, span] : pool_spans) {
-        fingerprint += std::to_string(group_id);
-        fingerprint += ":";
-        fingerprint += std::to_string(span);
-        fingerprint += ";";
-      }
-    }
+  int64_t data_size = torch::scalarTypeToTypeMeta(dtype).itemsize();
+  int64_t count_per_block = 1;
+  for (size_t i = 1; i < key_cache_shape.size(); ++i) {
+    count_per_block *= key_cache_shape[i];
+  }
+  const int64_t size_per_block = count_per_block * data_size;
+  if (size_per_block_ == 0) {
+    size_per_block_ = size_per_block;
+  } else {
+    CHECK_EQ(size_per_block_, size_per_block)
+        << "Spec draft kv block size mismatch.";
   }
 
   BufLayout layout;
   layout.num_layers = num_layers;
-  layout.layers.resize(static_cast<size_t>(num_layers));
+  layout.buf_cnt = buf_cnt_per_layer;
   if (is_spec_draft) {
-    layout.offset = main_layout_.offset + main_layout_.total_buf_cnt;
-  }
-  std::vector<CacheTensorManifest> tensor_manifests;
-  for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-    const std::vector<KVCacheTensor> transfer_tensors =
-        get_mooncake_tensors(kv_caches[static_cast<size_t>(layer_id)]);
-    std::vector<RegisteredBufferDesc>& layer_buffers =
-        layout.layers[static_cast<size_t>(layer_id)];
-    layer_buffers.reserve(transfer_tensors.size());
-    for (const KVCacheTensor& cache_tensor : transfer_tensors) {
-      const torch::Tensor& tensor = cache_tensor.tensor;
-      CHECK(tensor.defined() && tensor.numel() > 0)
-          << "Mooncake cache tensor must be allocated, layer=" << layer_id
-          << ", role=" << cache_tensor.role.to_string();
-      CHECK_GT(tensor.dim(), 0);
-      const int64_t physical_row_count = tensor.size(0);
-      CHECK_GT(physical_row_count, 0);
-      const int64_t rows_per_resource =
-          physical_rows_per_resource(cache_tensor.role,
-                                     kv_cache_shape.replicated_block_pages(),
-                                     ssm_checkpoint_stride);
-      CHECK_EQ(physical_row_count % rows_per_resource, 0)
-          << "Cache tensor physical rows must be divisible by its logical "
-             "resource geometry, role="
-          << cache_tensor.role.to_string();
-      const int64_t resource_count = physical_row_count / rows_per_resource;
-      const uint64_t logical_bytes = static_cast<uint64_t>(tensor.nbytes());
-      CHECK_EQ(logical_bytes % static_cast<uint64_t>(resource_count), 0);
-
-      RegisteredBufferDesc desc{
-          layout.offset + layout.total_buf_cnt,
-          cache_tensor.role,
-          cache_tensor.group_id,
-          logical_bytes / static_cast<uint64_t>(resource_count)};
-      layer_buffers.emplace_back(std::move(desc));
-      if (pending_registration_context_.has_value()) {
-        KVCacheTensor described_tensor = cache_tensor;
-        std::string descriptor_error;
-        CHECK(
-            describe_cache_tensor(pending_registration_context_->tensor_layout,
-                                  &described_tensor,
-                                  &descriptor_error))
-            << "Failed to describe cache tensor, layer=" << layer_id
-            << ", role=" << cache_tensor.role.to_string() << ": "
-            << descriptor_error;
-        CHECK(described_tensor.shard_descriptor.has_value());
-        CacheTensorManifest tensor_manifest;
-        tensor_manifest.cache_namespace =
-            pending_registration_context_->cache_namespace;
-        tensor_manifest.layer_id = layer_id;
-        tensor_manifest.role = static_cast<int32_t>(
-            static_cast<KVCacheTensorRole::Value>(cache_tensor.role));
-        tensor_manifest.group_id = cache_tensor.group_id;
-        tensor_manifest.mooncake_buffer_id =
-            layout.offset + layout.total_buf_cnt;
-        tensor_manifest.scalar_type =
-            static_cast<int32_t>(tensor.scalar_type());
-        tensor_manifest.element_bytes = tensor.element_size();
-        tensor_manifest.shape = tensor.sizes().vec();
-        tensor_manifest.stride = tensor.strides().vec();
-        tensor_manifest.storage_offset_bytes = 0;
-        tensor_manifest.contiguous = tensor.is_contiguous();
-        tensor_manifest.resource_count = static_cast<uint64_t>(resource_count);
-        tensor_manifest.physical_rows_per_resource =
-            static_cast<uint64_t>(rows_per_resource);
-        tensor_manifest.resource_stride_bytes =
-            static_cast<uint64_t>(tensor.stride(0)) * tensor.element_size() *
-            static_cast<uint64_t>(rows_per_resource);
-        tensor_manifest.buffer_bytes = static_cast<uint64_t>(tensor.nbytes());
-        tensor_manifest.block_token_capacity = static_cast<uint64_t>(
-            std::max<int64_t>(effective_block_token_capacity(
-                                  pending_registration_context_->tensor_layout,
-                                  cache_tensor.group_id),
-                              0));
-        tensor_manifest.explicit_resource_offsets = false;
-        tensor_manifest.shard =
-            std::move(described_tensor.shard_descriptor.value());
-        tensor_manifests.emplace_back(std::move(tensor_manifest));
-      }
-      ++layout.total_buf_cnt;
-    }
-    CHECK(!layer_buffers.empty())
-        << "No Mooncake cache tensor registered at layer " << layer_id;
+    layout.offset =
+        main_layout_.offset + main_layout_.num_layers * main_layout_.buf_cnt;
   }
   layout.registered = true;
 
@@ -514,141 +263,160 @@ void MooncakeKVCacheTransferDefault::register_kv_cache(
     spec_layout_ = layout;
   }
 
-  register_kv_cache_impl(kv_caches,
-                         ssm_checkpoint_stride,
-                         kv_cache_shape.replicated_block_pages());
-  if (pending_registration_context_.has_value()) {
-    publish_cache_layout(tensor_manifests, *pending_registration_context_);
-    pending_registration_context_.reset();
-  }
+  register_kv_cache_impl(kv_caches);
 }
 
-void MooncakeKVCacheTransferBase::publish_cache_layout(
-    const std::vector<CacheTensorManifest>& tensor_manifests,
-    const CacheRegistrationContext& registration_context) {
-  CHECK(!tensor_manifests.empty());
-  if (registration_context.cache_namespace == CacheNamespace::MAIN) {
-    local_cache_layout_.tensors.clear();
-    local_cache_layout_.schema_version = kCacheLayoutSchemaVersion;
-    local_cache_layout_.incarnation_id = incarnation_id_;
-    local_cache_layout_.fingerprint = registration_context.fingerprint;
-    local_cache_layout_.backend = registration_context.backend;
-    local_cache_layout_.layout_family = registration_context.layout_family;
-    local_cache_layout_.cluster_id = registration_context.cluster_id;
-    local_cache_layout_.addr = registration_context.addr;
-    local_cache_layout_.listen_port = registration_context.listen_port;
-    local_cache_layout_.coordinates = registration_context.coordinates;
-  } else {
-    CHECK(!local_cache_layout_.tensors.empty())
-        << "Main cache layout must be published before SPEC_DRAFT.";
-    CHECK_EQ(local_cache_layout_.backend, registration_context.backend);
-    CHECK_EQ(local_cache_layout_.layout_family,
-             registration_context.layout_family);
-    // Worker coordinates describe the MAIN cache topology. SPEC_DRAFT tensors
-    // carry their independent logical TP placement in each shard descriptor,
-    // which permits a replicated TP1 MTP draft body beside a sharded target.
-    local_cache_layout_.fingerprint.append("|spec:");
-    local_cache_layout_.fingerprint.append(registration_context.fingerprint);
-  }
-  local_cache_layout_.tensors.reserve(local_cache_layout_.tensors.size() +
-                                      tensor_manifests.size());
-  local_cache_layout_.tensors.insert(local_cache_layout_.tensors.end(),
-                                     tensor_manifests.begin(),
-                                     tensor_manifests.end());
-  local_cache_layout_.layout_generation = ++layout_generation_;
-  const Status status =
-      mooncake_te_->set_local_cache_layout(local_cache_layout_);
-  CHECK(status.ok()) << "Failed to publish cache layout: " << status.message();
-}
-
-void MooncakeKVCacheTransferDefault::register_kv_cache_spec(
+void MooncakeKVCacheTransferDefault::allocate_kv_cache_impl(
     std::vector<xllm::KVCache>& kv_caches,
+    int64_t num_layers,
     const KVCacheShape& kv_cache_shape,
     torch::ScalarType dtype) {
-  CHECK(main_layout_.registered)
-      << "Main KV cache must be registered before spec draft KV cache.";
-  register_kv_cache(kv_caches, kv_cache_shape, dtype);
+  const std::vector<int64_t>& key_cache_shape =
+      kv_cache_shape.key_cache_shape();
+  const std::vector<int64_t>& value_cache_shape =
+      kv_cache_shape.value_cache_shape();
+#if defined(USE_MLU)
+  for (int64_t i = 0; i < num_layers; ++i) {
+    torch::Tensor key_cache =
+        mlu::alloc_zero_tensor(key_cache_shape, dtype, device_);
+    torch::Tensor value_cache;
+    torch::Tensor index_cache;
+    if (kv_cache_shape.has_value_cache_shape()) {
+      value_cache = mlu::alloc_zero_tensor(value_cache_shape, dtype, device_);
+    }
+    if (kv_cache_shape.has_index_cache_shape()) {
+      index_cache = mlu::alloc_zero_tensor(
+          kv_cache_shape.index_cache_shape(), dtype, device_);
+    }
+    if (index_cache.defined()) {
+      kv_caches.emplace_back(IndexedKVCacheTensors{
+          KVCacheTensors{key_cache, value_cache}, index_cache});
+    } else {
+      kv_caches.emplace_back(KVCacheTensors{key_cache, value_cache});
+    }
+  }
+#elif defined(USE_DCU)
+  CHECK(kv_cache_shape.has_value_cache_shape())
+      << "DCU Mooncake KV transfer requires a value cache shape.";
+  CHECK(!kv_cache_shape.has_index_cache_shape())
+      << "DCU Mooncake KV transfer does not support index cache yet.";
+
+  for (int64_t i = 0; i < num_layers; ++i) {
+    torch::Tensor key_cache =
+        dcu::alloc_zero_tensor(key_cache_shape, dtype, device_);
+    torch::Tensor value_cache =
+        dcu::alloc_zero_tensor(value_cache_shape, dtype, device_);
+    kv_caches.emplace_back(KVCacheTensors{key_cache, value_cache});
+  }
+#elif defined(USE_MUSA)
+  for (int64_t i = 0; i < num_layers; ++i) {
+    torch::Tensor key_cache = torch::zeros(
+        key_cache_shape, torch::TensorOptions().dtype(dtype).device(device_));
+    torch::Tensor value_cache;
+    torch::Tensor index_cache;
+    if (kv_cache_shape.has_value_cache_shape()) {
+      value_cache = torch::zeros(
+          value_cache_shape,
+          torch::TensorOptions().dtype(dtype).device(device_));
+    }
+    if (kv_cache_shape.has_index_cache_shape()) {
+      index_cache = torch::zeros(
+          kv_cache_shape.index_cache_shape(),
+          torch::TensorOptions().dtype(dtype).device(device_));
+    }
+    if (index_cache.defined()) {
+      kv_caches.emplace_back(IndexedKVCacheTensors{
+          KVCacheTensors{key_cache, value_cache}, index_cache});
+    } else {
+      kv_caches.emplace_back(KVCacheTensors{key_cache, value_cache});
+    }
+  }
+#else
+  // Original mode: allocate device memory using aclrtMalloc
+  // calculate the size of kv cache for each layer
+  auto data_size = torch::elementSize(dtype);
+  int64_t k_cache_size_per_layer = data_size;
+  for (int64_t i = 0; i < key_cache_shape.size(); ++i) {
+    k_cache_size_per_layer *= key_cache_shape[i];
+  }
+  int64_t v_cache_size_per_layer = data_size;
+  for (int64_t i = 0; i < value_cache_shape.size(); ++i) {
+    v_cache_size_per_layer *= value_cache_shape[i];
+  }
+
+  // allocate device memory for kv cache
+  std::vector<uint64_t> k_cache_addrs;
+  std::vector<uint64_t> v_cache_addrs;
+  k_cache_addrs.reserve(num_layers);
+  v_cache_addrs.reserve(num_layers);
+
+  std::vector<uintptr_t> k_tensor_addrs;
+  std::vector<uintptr_t> v_tensor_addrs;
+  k_tensor_addrs.reserve(num_layers);
+  v_tensor_addrs.reserve(num_layers);
+  for (int64_t i = 0; i < num_layers; ++i) {
+    void* k_cache_buffer = nullptr;
+    void* v_cache_buffer = nullptr;
+    auto acl_ret = aclrtMalloc(
+        &k_cache_buffer, k_cache_size_per_layer, ACL_MEM_MALLOC_HUGE_ONLY);
+    CHECK(acl_ret == ACL_SUCCESS) << "aclrtMalloc k cache failed.";
+    acl_ret = aclrtMalloc(
+        &v_cache_buffer, v_cache_size_per_layer, ACL_MEM_MALLOC_HUGE_ONLY);
+    CHECK(acl_ret == ACL_SUCCESS) << "aclrtMalloc v cache failed.";
+
+    k_cache_addrs.emplace_back(reinterpret_cast<uint64_t>(k_cache_buffer));
+    v_cache_addrs.emplace_back(reinterpret_cast<uint64_t>(v_cache_buffer));
+
+    k_tensor_addrs.emplace_back(reinterpret_cast<uintptr_t>(k_cache_buffer));
+    v_tensor_addrs.emplace_back(reinterpret_cast<uintptr_t>(v_cache_buffer));
+  }
+
+  // convert memory addrs to torch tensors
+  aclFormat npu_format_type = get_npu_kv_cache_format(model_type_);
+  auto k_torch_tensors = convert_to_torch_tensor(
+      key_cache_shape, dtype, k_tensor_addrs, npu_format_type);
+  auto v_torch_tensors = convert_to_torch_tensor(
+      value_cache_shape, dtype, v_tensor_addrs, npu_format_type);
+
+  torch::Tensor key_cache, value_cache;
+  for (int64_t i = 0; i < num_layers; ++i) {
+    key_cache = k_torch_tensors[i];
+    value_cache = v_torch_tensors[i];
+    kv_caches.emplace_back(
+        KVCacheTensors{std::move(key_cache), std::move(value_cache)});
+  }
+#endif
 }
 
-void MooncakeKVCacheTransferDefault::add_buf(const torch::Tensor& tensor,
-                                             std::vector<void*>& addrs,
-                                             std::vector<size_t>& lens,
-                                             std::vector<uint64_t>& buf_bytes,
-                                             int64_t rows_per_resource) const {
+void MooncakeKVCacheTransferDefault::add_buf(
+    const torch::Tensor& tensor,
+    std::vector<void*>& addrs,
+    std::vector<size_t>& lens,
+    std::vector<uint64_t>& buf_bytes) const {
   if (!tensor.defined() || tensor.numel() == 0) {
     return;
   }
 
   CHECK_GT(tensor.dim(), 0) << "cache tensor dim must be positive";
-  CHECK(tensor.is_contiguous())
-      << "Mooncake registration requires a contiguous cache tensor";
-  const int64_t block_count = tensor.size(0);
-  CHECK_GT(block_count, 0) << "cache tensor block dim must be positive";
-  CHECK_GT(rows_per_resource, 0);
-  CHECK_EQ(block_count % rows_per_resource, 0)
-      << "cache tensor rows must be divisible by physical rows per resource";
-  const int64_t resource_count = block_count / rows_per_resource;
-
-  const int64_t storage_offset = tensor.storage_offset();
-  CHECK_GE(storage_offset, 0) << "tensor storage offset must be non-negative";
-  const size_t element_size = tensor.element_size();
-  CHECK_GT(element_size, static_cast<size_t>(0))
-      << "tensor element byte size must be positive";
-  CHECK_LE(static_cast<size_t>(storage_offset),
-           std::numeric_limits<size_t>::max() / element_size)
-      << "tensor storage offset byte size overflow";
-  const size_t storage_offset_bytes =
-      static_cast<size_t>(storage_offset) * element_size;
-  const size_t storage_bytes = tensor.storage().nbytes();
-  CHECK_LE(storage_offset_bytes, storage_bytes)
-      << "tensor storage offset exceeds storage capacity";
-  const size_t available_bytes = storage_bytes - storage_offset_bytes;
-
-  const size_t logical_bytes = static_cast<size_t>(tensor.nbytes());
-  CHECK_EQ(logical_bytes % static_cast<size_t>(resource_count),
-           static_cast<size_t>(0))
-      << "cache tensor bytes must be divisible by resource count";
-  const size_t block_bytes =
-      logical_bytes / static_cast<size_t>(resource_count);
-  CHECK_GT(block_bytes, static_cast<size_t>(0))
-      << "cache tensor block byte size must be positive";
-
-  CHECK_GE(available_bytes, logical_bytes)
-      << "Mooncake registration exceeds tensor storage capacity: "
-      << "logical_bytes=" << logical_bytes
-      << ", available_bytes=" << available_bytes
-      << ", block_bytes=" << block_bytes;
+  int64_t block_cnt = tensor.size(0);
+  CHECK_GT(block_cnt, 0) << "cache tensor block dim must be positive";
 
   addrs.emplace_back(tensor.data_ptr());
-  lens.emplace_back(logical_bytes);
-  buf_bytes.emplace_back(static_cast<uint64_t>(block_bytes));
+  lens.emplace_back(static_cast<size_t>(tensor.nbytes()));
+  buf_bytes.emplace_back(static_cast<uint64_t>(tensor.nbytes() / block_cnt));
 }
 
-bool MooncakeKVCacheTransferDefault::append_buffer_mappings(
-    const BufLayout& layout,
+std::vector<int64_t> MooncakeKVCacheTransferDefault::get_buf_ids(
     const std::vector<int64_t>& layer_ids,
-    const std::vector<KVTransferMapping>& mappings,
-    std::vector<MooncakeTransferEngine::BufferTransferMapping>* buffer_mappings)
-    const {
-  CHECK(buffer_mappings != nullptr);
-  CHECK(layout.registered) << "KV cache is not registered.";
-  CHECK_EQ(layout.layers.size(), static_cast<size_t>(layout.num_layers));
+    bool is_spec_draft) const {
+  const BufLayout& layout = is_spec_draft ? spec_layout_ : main_layout_;
+  return get_buf_ids(layer_ids, layout);
+}
 
-  std::unordered_map<int32_t, const KVTransferMapping*> mappings_by_group;
-  mappings_by_group.reserve(mappings.size());
-  for (const KVTransferMapping& mapping : mappings) {
-    if (mapping.local_ids.size() != mapping.remote_ids.size()) {
-      LOG(ERROR) << "KV cache mapping size mismatch, group_id="
-                 << mapping.group_id << ", local=" << mapping.local_ids.size()
-                 << ", remote=" << mapping.remote_ids.size();
-      return false;
-    }
-    if (!mappings_by_group.emplace(mapping.group_id, &mapping).second) {
-      LOG(ERROR) << "Duplicate KV cache transfer mapping, group_id="
-                 << mapping.group_id;
-      return false;
-    }
-  }
+std::vector<int64_t> MooncakeKVCacheTransferDefault::get_buf_ids(
+    const std::vector<int64_t>& layer_ids,
+    const BufLayout& layout) const {
+  CHECK(layout.registered) << "KV cache is not registered.";
 
   std::vector<int64_t> active_layer_ids;
   if (layer_ids.empty()) {
@@ -658,60 +426,34 @@ bool MooncakeKVCacheTransferDefault::append_buffer_mappings(
     active_layer_ids = layer_ids;
   }
 
+  std::vector<int64_t> buf_ids;
+  buf_ids.reserve(active_layer_ids.size() *
+                  static_cast<size_t>(layout.buf_cnt));
   for (int64_t layer_id : active_layer_ids) {
     CHECK_GE(layer_id, 0) << "layer_id must be non-negative";
     CHECK_LT(layer_id, layout.num_layers) << "layer_id out of range";
-  }
 
-  for (int64_t layer_id : active_layer_ids) {
-    const std::vector<RegisteredBufferDesc>& layer_buffers =
-        layout.layers[static_cast<size_t>(layer_id)];
-    for (const RegisteredBufferDesc& buffer : layer_buffers) {
-      const auto mapping_it = mappings_by_group.find(buffer.group_id);
-      if (mapping_it == mappings_by_group.end()) {
-        LOG(ERROR) << "Missing KV cache transfer mapping, layer=" << layer_id
-                   << ", buf_id=" << buffer.buf_id
-                   << ", role=" << buffer.role.to_string()
-                   << ", group_id=" << buffer.group_id;
-        return false;
-      }
-      const KVTransferMapping& mapping = *mapping_it->second;
-      if (mapping.local_ids.empty()) {
-        continue;
-      }
-      MooncakeTransferEngine::BufferTransferMapping buffer_mapping;
-      buffer_mapping.buf_id = buffer.buf_id;
-      buffer_mapping.local_ids = mapping.local_ids;
-      buffer_mapping.remote_ids = mapping.remote_ids;
-      buffer_mappings->emplace_back(std::move(buffer_mapping));
+    int64_t buf_id = layout.offset + layer_id * layout.buf_cnt;
+    for (int64_t buf_idx = 0; buf_idx < layout.buf_cnt; ++buf_idx) {
+      buf_ids.emplace_back(buf_id++);
     }
   }
-  return true;
+  return buf_ids;
 }
 
 void MooncakeKVCacheTransferDefault::register_kv_cache_impl(
-    const std::vector<xllm::KVCache>& kv_caches,
-    int64_t ssm_checkpoint_stride,
-    int64_t replicated_block_pages) {
+    const std::vector<xllm::KVCache>& kv_caches) {
   std::vector<void*> addrs;
   std::vector<size_t> lens;
   std::vector<uint64_t> buf_bytes;
-  addrs.reserve(kv_caches.size() * 4);
-  lens.reserve(kv_caches.size() * 4);
-  buf_bytes.reserve(kv_caches.size() * 4);
+  addrs.reserve(kv_caches.size() * 3);
+  lens.reserve(kv_caches.size() * 3);
+  buf_bytes.reserve(kv_caches.size() * 3);
 
-  for (const KVCache& cache : kv_caches) {
-    const std::vector<KVCacheTensor> transfer_tensors =
-        get_mooncake_tensors(cache);
-    for (const KVCacheTensor& cache_tensor : transfer_tensors) {
-      add_buf(cache_tensor.tensor,
-              addrs,
-              lens,
-              buf_bytes,
-              physical_rows_per_resource(cache_tensor.role,
-                                         replicated_block_pages,
-                                         ssm_checkpoint_stride));
-    }
+  for (int64_t i = 0; i < static_cast<int64_t>(kv_caches.size()); ++i) {
+    add_buf(kv_caches[i].get_k_cache(), addrs, lens, buf_bytes);
+    add_buf(kv_caches[i].get_v_cache(), addrs, lens, buf_bytes);
+    add_buf(kv_caches[i].get_index_cache(), addrs, lens, buf_bytes);
   }
 
   if (!mooncake_te_->register_memory(addrs, lens, buf_bytes)) {
@@ -725,141 +467,72 @@ void MooncakeKVCacheTransferDefault::register_kv_cache_impl(
 bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
-#if defined(USE_MUSA)
-  const MusaTpCaptureReadLock tp_capture_lock(device_id_);
-  // Keep ReshardPlan bind_incoming_regions, but submit one (or few) Mooncake
-  // READ batches across all layers. Per-layer submit+wait was ~15ms * 64
-  // layers ~= 950ms on same-host RDMA.
-  CHECK(main_layout_.registered) << "Main KV cache is not registered.";
-  std::vector<ByteRegion> all_regions;
-  size_t bind_layers = 0;
-  Timer bind_timer;
-  for (CacheNamespace cache_namespace :
-       {CacheNamespace::MAIN, CacheNamespace::SPEC_DRAFT}) {
-    const BufLayout& layout =
-        cache_namespace == CacheNamespace::MAIN ? main_layout_ : spec_layout_;
-    if (!layout.registered) {
-      continue;
-    }
-    for (int64_t layer_id = 0; layer_id < layout.num_layers; ++layer_id) {
-      std::vector<ByteRegion> layer_regions;
-      const Status status = mooncake_te_->bind_incoming_regions(
-          src_addr, mappings, cache_namespace, layer_id, &layer_regions);
-      if (!status.ok()) {
-        LOG(ERROR) << "Bind incoming KV regions failed, layer=" << layer_id
-                   << ": " << status.message();
-        return false;
-      }
-      all_regions.insert(all_regions.end(),
-                         std::make_move_iterator(layer_regions.begin()),
-                         std::make_move_iterator(layer_regions.end()));
-      ++bind_layers;
-    }
-  }
-  const double bind_ms = bind_timer.elapsed_seconds() * 1000.0;
-  Timer move_timer;
-  // Heterogeneous TP yields per-token head-shard regions (~1 KiB each); read
-  // their remote-contiguous runs through a staging buffer instead.
-  uint64_t region_bytes = 0;
-  uint64_t logical_regions = 0;
-  for (const ByteRegion& region : all_regions) {
-    const uint64_t repeats = byte_region_repeats(region);
-    logical_regions += repeats;
-    region_bytes += region.length * repeats;
-  }
-  const bool staged =
-      logical_regions >= 4096 &&
-      region_bytes / std::max<uint64_t>(logical_regions, 1) < 16384;
-  const size_t remote_runs = 0;
-  double staged_read_ms = 0.0;
-  double staged_scatter_ms = 0.0;
-  const bool moved =
-      all_regions.empty() ||
-      (staged ? mooncake_te_->move_memory_regions_staged(
-                    src_addr, all_regions, &staged_read_ms, &staged_scatter_ms)
-              : mooncake_te_->move_memory_regions(
-                    src_addr,
-                    all_regions,
-                    MooncakeTransferEngine::MoveOpcode::READ));
-  if (!moved) {
-    LOG(ERROR) << "Pull KV byte regions failed, layers=" << bind_layers
-               << ", regions=" << all_regions.size() << ", staged=" << staged;
-    return false;
-  }
-  const double move_ms = move_timer.elapsed_seconds() * 1000.0;
-  if (staged) {
-    (void)remote_runs;
-    LOG(INFO) << "[Mooncake][PDTransfer] staged pull, regions="
-              << all_regions.size() << ", read_ms=" << staged_read_ms
-              << ", scatter_ms=" << staged_scatter_ms;
-  }
-  LOG(INFO) << "[Mooncake][PDTransfer] direction=pull, cluster_id="
-            << src_cluster_id << ", remote=" << src_addr
-            << ", mapping_groups=" << mappings.size()
-            << ", layers=" << bind_layers << ", regions=" << logical_regions
-            << ", packed_regions=" << all_regions.size()
-            << ", bind_ms=" << bind_ms << ", move_ms=" << move_ms
-            << ", success=true";
-  return true;
-#else
+    const std::vector<uint64_t>& src_blocks,
+    const std::vector<uint64_t>& dst_blocks,
+    const std::vector<uint64_t>& src_linear_state_ids,
+    const std::vector<uint64_t>& dst_linear_state_ids) {
+  (void)src_cluster_id;
+  (void)src_linear_state_ids;
+  (void)dst_linear_state_ids;
   std::vector<int64_t> layer_ids;
-  std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
-  if (!append_buffer_mappings(
-          main_layout_, layer_ids, mappings, &buffer_mappings)) {
+  // Pull path is used by target/main KV cache blocks, not spec draft blocks.
+  const bool is_spec_draft = false;
+  std::vector<int64_t> buf_ids = get_buf_ids(layer_ids, is_spec_draft);
+  auto ret = mooncake_te_->pull_memory_blocks(
+      src_addr, src_blocks, dst_blocks, buf_ids);
+  if (!ret) {
+    LOG(ERROR) << "Pull kv cache blocks failed, ret = " << ret;
     return false;
   }
-  if (spec_layout_.registered &&
-      !append_buffer_mappings(
-          spec_layout_, layer_ids, mappings, &buffer_mappings)) {
-    return false;
-  }
-  const bool success = mooncake_te_->move_memory_groups(
-      src_addr, buffer_mappings, MooncakeTransferEngine::MoveOpcode::READ);
-  if (!success) {
-    LOG(ERROR) << "Pull KV cache mappings failed.";
-    return false;
-  }
-  VLOG(1) << "[Mooncake][PDTransfer] direction=pull, cluster_id="
-          << src_cluster_id << ", remote=" << src_addr
-          << ", mapping_groups=" << mappings.size()
-          << ", buffers=" << buffer_mappings.size() << ", success=true";
   return true;
-#endif
 }
 
-void MooncakeKVCacheTransferBase::merge_kv_blocks(
+void MooncakeKVCacheTransferDefault::merge_kv_blocks(
     std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
     const std::vector<TransferKVInfo>& transfer_kv_infos,
     const ParallelArgs& parallel_args) {
-  (void)parallel_args;
-  std::unordered_map<std::string, std::unordered_set<std::string>>
-      seen_request_ids;
+#if !defined(USE_MLU)
+  KVCacheTransfer::merge_kv_blocks(
+      merged_kv_infos, transfer_kv_infos, parallel_args);
+#else
+  if (has_v_cache_) {
+    KVCacheTransfer::merge_kv_blocks(
+        merged_kv_infos, transfer_kv_infos, parallel_args);
+    return;
+  }
+
+  int32_t src_rank = parallel_args.rank();
+  int32_t src_dp_size = parallel_args.dp_size();
+  int32_t src_world_size = parallel_args.world_size();
+  int32_t src_tp_size = src_world_size / src_dp_size;
+  int32_t src_tp_rank = src_rank % src_tp_size;
+
   for (const TransferKVInfo& info : transfer_kv_infos) {
-    const int32_t dst_dp_size = info.remote_instance_info.dp_size;
-    const int32_t dst_world_size =
+    int32_t dst_dp_rank = info.dp_rank;
+    int32_t dst_dp_size = info.remote_instance_info.dp_size;
+    int32_t dst_world_size =
         static_cast<int32_t>(info.remote_instance_info.cluster_ids.size());
-    if (dst_dp_size <= 0 || dst_world_size <= 0 ||
-        dst_world_size % dst_dp_size != 0 || info.dp_rank < 0 ||
-        info.dp_rank >= dst_dp_size ||
-        info.remote_instance_info.addrs.size() !=
-            info.remote_instance_info.cluster_ids.size()) {
-      LOG(ERROR) << "Invalid destination topology while merging KV regions.";
+    int32_t dst_tp_size = dst_world_size / dst_dp_size;
+
+    std::unordered_set<int32_t> linked_dp_ranks;
+    for (int32_t i = src_tp_rank; i < dst_world_size; i += src_tp_size) {
+      int32_t linked_dp_rank = i / dst_tp_size;
+      linked_dp_ranks.emplace(linked_dp_rank);
+    }
+    if (linked_dp_ranks.find(dst_dp_rank) == linked_dp_ranks.end()) {
       continue;
     }
-    const int32_t dst_tp_size = dst_world_size / dst_dp_size;
-    const int32_t begin = info.dp_rank * dst_tp_size;
-    const int32_t end = begin + dst_tp_size;
-    for (int32_t dst_rank = begin; dst_rank < end; ++dst_rank) {
-      merge_kv_info(merged_kv_infos, seen_request_ids, info, dst_rank);
+
+    std::vector<int32_t> dst_ranks =
+        get_dst_ranks(src_tp_rank, src_tp_size, dst_tp_size, dst_dp_rank);
+    for (int32_t dst_rank : dst_ranks) {
+      merge_kv_info(merged_kv_infos, info, dst_rank);
     }
   }
+#endif
 }
 
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
-    defined(USE_MUSA)
-std::vector<KVTransferTaskResult>
-MooncakeKVCacheTransferDefault::push_kv_blocks(
+bool MooncakeKVCacheTransferDefault::push_kv_blocks(
     std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
     std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
     bool is_spec_draft,
@@ -878,59 +551,28 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
     keys = rotate_dst_rank(keys, kv_split_rank);
   }
 
-  std::unordered_set<std::string> failed_keys;
-  const CacheNamespace cache_namespace =
-      is_spec_draft ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
   for (int64_t layer_index = 0; layer_index < num_layers; ++layer_index) {
-    if (!layer_synchronizer->synchronize_layer(layer_index)) {
-      LOG(ERROR) << "Synchronize KV cache layer failed, layer=" << layer_index;
-      failed_keys.insert(keys.begin(), keys.end());
-      continue;
-    }
+    layer_synchronizer->synchronize_layer(layer_index);
+    std::vector<int64_t> layer_ids = {layer_index};
+    std::vector<int64_t> buf_ids = get_buf_ids(layer_ids, is_spec_draft);
+
     for (const std::string& key : keys) {
-      if (failed_keys.find(key) != failed_keys.end()) {
-        continue;
-      }
       const KVCacheInfo& kv_info = merged_kv_infos.at(key);
-      std::vector<ByteRegion> regions;
-      const Status bind_status =
-          mooncake_te_->bind_outgoing_regions(kv_info.dst_addr,
-                                              kv_info.mappings,
-                                              cache_namespace,
-                                              layer_index,
-                                              &regions);
-      if (!bind_status.ok()) {
-        LOG(ERROR) << "Bind KV byte regions failed, layer=" << layer_index
-                   << ", destination=" << kv_info.dst_addr << ": "
-                   << bind_status.message();
-        failed_keys.insert(key);
+      if (kv_info.src_blocks.empty()) {
         continue;
       }
-      if (regions.empty()) {
-        continue;
-      }
-      const bool success = mooncake_te_->move_memory_regions(
-          kv_info.dst_addr, regions, MooncakeTransferEngine::MoveOpcode::WRITE);
-      if (!success) {
-        LOG(ERROR) << "Push KV byte regions failed, layer=" << layer_index
-                   << ", destination=" << kv_info.dst_addr;
-        failed_keys.insert(key);
+
+      const auto step_start = std::chrono::steady_clock::now();
+      auto ret = mooncake_te_->push_memory_blocks(
+          kv_info.dst_addr, kv_info.src_blocks, kv_info.dst_blocks, buf_ids);
+      if (!ret) {
+        LOG(ERROR) << "Push kv blocks failed, layer = " << layer_index
+                   << ", ret = " << ret;
+        return false;
       }
     }
   }
-  std::vector<KVTransferTaskResult> results;
-  results.reserve(failed_keys.size());
-  for (const std::string& key : keys) {
-    if (failed_keys.find(key) == failed_keys.end()) {
-      continue;
-    }
-    results.push_back(
-        {merged_kv_infos.at(key).request_ids, KVTransferErrorCode::FAILED});
-  }
-  VLOG(10) << "[Mooncake][PDTransfer] direction=push, destinations="
-           << keys.size() << ", layers=" << num_layers
-           << ", failed_tasks=" << results.size();
-  return results;
+  return true;
 }
 
 // ============================================================================
@@ -947,95 +589,64 @@ MooncakeKVCacheTransferXTensor::MooncakeKVCacheTransferXTensor(
           device,
           std::make_unique<MooncakeTransferEngine>(listen_port, device)) {}
 
+void MooncakeKVCacheTransferXTensor::allocate_kv_cache(
+    std::vector<xllm::KVCache>& kv_caches,
+    const int64_t num_layers,
+    const KVCacheShape& kv_cache_shape,
+    torch::ScalarType dtype) {
+  num_layers_ = num_layers;
+  allocate_kv_cache_impl(kv_caches, num_layers, kv_cache_shape, dtype);
+}
+
 void MooncakeKVCacheTransferXTensor::register_kv_cache(
     std::vector<xllm::KVCache>& kv_caches,
     const KVCacheShape& kv_cache_shape,
     torch::ScalarType dtype) {
-  num_layers_ = static_cast<int64_t>(kv_caches.size());
+  num_layers_ = kv_caches.size();
   const std::vector<int64_t>& key_cache_shape =
       kv_cache_shape.key_cache_shape();
 
-  CHECK(!key_cache_shape.empty());
-  const int64_t data_size =
-      static_cast<int64_t>(torch::scalarTypeToTypeMeta(dtype).itemsize());
+  int64_t data_size = torch::scalarTypeToTypeMeta(dtype).itemsize();
   int64_t count_per_block = 1;
   for (size_t i = 1; i < key_cache_shape.size(); ++i) {
-    CHECK_GT(key_cache_shape[i], 0);
-    CHECK_LE(count_per_block,
-             std::numeric_limits<int64_t>::max() / key_cache_shape[i]);
     count_per_block *= key_cache_shape[i];
   }
-  CHECK_LE(count_per_block, std::numeric_limits<int64_t>::max() / data_size);
   size_per_block_ = count_per_block * data_size;
 
-  std::vector<CacheTensorManifest> tensor_manifests;
-  std::optional<CacheRegistrationContext> registration_context;
-  if (pending_registration_context_.has_value()) {
-    registration_context = *pending_registration_context_;
-    registration_context->layout_family.append("_xtensor");
-    const auto& global_xtensor = GlobalXTensor::get_instance();
-    tensor_manifests.reserve(kv_caches.size() * 2);
-    for (int64_t layer_id = 0; layer_id < num_layers_; ++layer_id) {
-      const std::vector<KVCacheTensor> transfer_tensors =
-          get_mooncake_tensors(kv_caches[static_cast<size_t>(layer_id)]);
-      for (const KVCacheTensor& cache_tensor : transfer_tensors) {
-        CHECK(cache_tensor.role == KVCacheTensorRole::KEY ||
-              cache_tensor.role == KVCacheTensorRole::VALUE)
-            << "XTensor MoonCake transfer supports only K/V tensors, role="
-            << cache_tensor.role.to_string();
-        const torch::Tensor& tensor = cache_tensor.tensor;
-        CHECK(tensor.defined() && tensor.numel() > 0);
-        CHECK(tensor.is_contiguous());
-        CHECK_GT(tensor.dim(), 0);
-        const int64_t resource_count = tensor.size(0);
-        CHECK_GT(resource_count, 0);
-        const uint64_t tensor_bytes = static_cast<uint64_t>(tensor.nbytes());
-        CHECK_EQ(tensor_bytes % static_cast<uint64_t>(resource_count), 0);
-        const uint64_t resource_stride =
-            tensor_bytes / static_cast<uint64_t>(resource_count);
-        CHECK_EQ(resource_stride, static_cast<uint64_t>(size_per_block_))
-            << "XTensor K/V resources must use the allocator block size";
-
-        KVCacheTensor described_tensor = cache_tensor;
-        std::string descriptor_error;
-        CHECK(describe_cache_tensor(registration_context->tensor_layout,
-                                    &described_tensor,
-                                    &descriptor_error))
-            << "Failed to describe XTensor cache tensor, layer=" << layer_id
-            << ", role=" << cache_tensor.role.to_string() << ": "
-            << descriptor_error;
-        CHECK(described_tensor.shard_descriptor.has_value());
-
-        CacheTensorManifest manifest;
-        manifest.cache_namespace = registration_context->cache_namespace;
-        manifest.layer_id = layer_id;
-        manifest.role = static_cast<int32_t>(
-            static_cast<KVCacheTensorRole::Value>(cache_tensor.role));
-        manifest.group_id = cache_tensor.group_id;
-        manifest.mooncake_buffer_id = 0;
-        manifest.scalar_type = static_cast<int32_t>(tensor.scalar_type());
-        manifest.element_bytes = tensor.element_size();
-        manifest.shape = tensor.sizes().vec();
-        manifest.stride = tensor.strides().vec();
-        manifest.contiguous = true;
-        manifest.resource_count = static_cast<uint64_t>(resource_count);
-        manifest.resource_stride_bytes = resource_stride;
-        manifest.buffer_bytes =
-            static_cast<uint64_t>(global_xtensor.total_size());
-        manifest.block_token_capacity = static_cast<uint64_t>(std::max<int64_t>(
-            registration_context->tensor_layout.block_token_capacity, 0));
-        manifest.explicit_resource_offsets = true;
-        manifest.shard = std::move(described_tensor.shard_descriptor.value());
-        tensor_manifests.emplace_back(std::move(manifest));
-      }
-    }
-  }
-
   register_kv_cache_impl();
-  if (registration_context.has_value()) {
-    publish_cache_layout(tensor_manifests, *registration_context);
-    pending_registration_context_.reset();
+}
+
+void MooncakeKVCacheTransferXTensor::allocate_kv_cache_impl(
+    std::vector<xllm::KVCache>& kv_caches,
+    int64_t num_layers,
+    const KVCacheShape& kv_cache_shape,
+    torch::ScalarType dtype) {
+  auto& allocator = XTensorAllocator::get_instance();
+  CHECK(!model_id_.empty()) << "model_id must be set for XTensor mode";
+  const std::vector<int64_t>& key_cache_shape =
+      kv_cache_shape.key_cache_shape();
+  const std::vector<int64_t>& value_cache_shape =
+      kv_cache_shape.value_cache_shape();
+
+  auto k_tensors =
+      allocator.create_k_tensors(model_id_, key_cache_shape, dtype, num_layers);
+  auto v_tensors = allocator.create_v_tensors(
+      model_id_, value_cache_shape, dtype, num_layers);
+
+  for (int64_t i = 0; i < num_layers; ++i) {
+#if defined(USE_NPU)
+    auto k_tensor =
+        at_npu::native::npu_format_cast(k_tensors[i], ACL_FORMAT_ND);
+    auto v_tensor =
+        at_npu::native::npu_format_cast(v_tensors[i], ACL_FORMAT_ND);
+    kv_caches.emplace_back(KVCacheTensors{k_tensor, v_tensor});
+#else
+    kv_caches.emplace_back(KVCacheTensors{k_tensors[i], v_tensors[i]});
+#endif
   }
+
+  LOG(INFO) << "MooncakeKVCacheTransferXTensor: KV cache allocated"
+            << ", model_id=" << model_id_ << ", num_layers=" << num_layers;
 }
 
 void MooncakeKVCacheTransferXTensor::register_kv_cache_impl() {
@@ -1068,31 +679,17 @@ void MooncakeKVCacheTransferXTensor::register_kv_cache_impl() {
 bool MooncakeKVCacheTransferXTensor::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
+    const std::vector<uint64_t>& src_blocks,
+    const std::vector<uint64_t>& dst_blocks,
+    const std::vector<uint64_t>& src_linear_state_ids,
+    const std::vector<uint64_t>& dst_linear_state_ids) {
   (void)src_cluster_id;
-  const auto mapping_it = std::find_if(
-      mappings.begin(), mappings.end(), [](const KVTransferMapping& mapping) {
-        return mapping.group_id == cache_group_id(BlockType::KV);
-      });
-  if (mapping_it == mappings.end()) {
-    LOG(ERROR) << "Missing XTensor KV transfer mapping.";
-    return false;
-  }
-  if (mapping_it->local_ids.size() != mapping_it->remote_ids.size()) {
-    LOG(ERROR) << "XTensor KV transfer mapping size mismatch, local="
-               << mapping_it->local_ids.size()
-               << ", remote=" << mapping_it->remote_ids.size();
-    return false;
-  }
-  if (!pull_kv_blocks_impl(
-          src_addr, mapping_it->remote_ids, mapping_it->local_ids)) {
-    return false;
-  }
-  return true;
+  (void)src_linear_state_ids;
+  (void)dst_linear_state_ids;
+  return pull_kv_blocks_impl(src_addr, src_blocks, dst_blocks);
 }
 
-std::vector<KVTransferTaskResult>
-MooncakeKVCacheTransferXTensor::push_kv_blocks(
+bool MooncakeKVCacheTransferXTensor::push_kv_blocks(
     std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
     std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
     bool is_spec_draft,
@@ -1148,9 +745,8 @@ bool MooncakeKVCacheTransferXTensor::pull_kv_blocks_impl(
       dst_offsets.push_back(dst_v_off);
     }
 
-    auto* transfer_engine =
-        static_cast<MooncakeTransferEngine*>(mooncake_te_.get());
-    auto ret = transfer_engine->move_memory_by_global_offsets(
+    auto* te = static_cast<MooncakeTransferEngine*>(mooncake_te_.get());
+    auto ret = te->move_memory_by_global_offsets(
         src_addr,
         src_offsets,
         dst_offsets,
@@ -1167,21 +763,14 @@ bool MooncakeKVCacheTransferXTensor::pull_kv_blocks_impl(
   return true;
 }
 
-std::vector<KVTransferTaskResult>
-MooncakeKVCacheTransferXTensor::push_kv_blocks_impl(
+bool MooncakeKVCacheTransferXTensor::push_kv_blocks_impl(
     std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
     std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
     int32_t kv_split_rank,
     int32_t kv_split_size) {
   if (model_id_.empty()) {
     LOG(ERROR) << "model_id not set for XTensor mode push";
-    std::vector<KVTransferTaskResult> results;
-    results.reserve(merged_kv_infos.size());
-    for (const auto& [key, kv_info] : merged_kv_infos) {
-      (void)key;
-      results.push_back({kv_info.request_ids, KVTransferErrorCode::FAILED});
-    }
-    return results;
+    return false;
   }
 
   std::vector<std::string> keys;
@@ -1195,40 +784,12 @@ MooncakeKVCacheTransferXTensor::push_kv_blocks_impl(
 
   auto& allocator = XTensorAllocator::get_instance();
 
-  std::unordered_set<std::string> failed_keys;
   for (int64_t layer_index = 0; layer_index < num_layers_; ++layer_index) {
-    if (!layer_synchronizer->synchronize_layer(layer_index)) {
-      LOG(ERROR) << "Synchronize XTensor KV cache layer failed, layer="
-                 << layer_index;
-      failed_keys.insert(keys.begin(), keys.end());
-      continue;
-    }
+    layer_synchronizer->synchronize_layer(layer_index);
 
     for (const std::string& key : keys) {
-      if (failed_keys.find(key) != failed_keys.end()) {
-        continue;
-      }
       const KVCacheInfo& kv_info = merged_kv_infos.at(key);
-      const auto mapping_it = std::find_if(
-          kv_info.mappings.begin(),
-          kv_info.mappings.end(),
-          [](const KVTransferMapping& mapping) {
-            return mapping.group_id == cache_group_id(BlockType::KV);
-          });
-      if (mapping_it == kv_info.mappings.end()) {
-        LOG(ERROR) << "Missing XTensor KV transfer mapping.";
-        failed_keys.insert(key);
-        continue;
-      }
-      if (mapping_it->local_ids.size() != mapping_it->remote_ids.size()) {
-        LOG(ERROR) << "XTensor KV transfer mapping size mismatch, local="
-                   << mapping_it->local_ids.size()
-                   << ", remote=" << mapping_it->remote_ids.size();
-        failed_keys.insert(key);
-        continue;
-      }
-      const std::vector<uint64_t>& src_blocks = mapping_it->local_ids;
-      if (src_blocks.empty()) {
+      if (kv_info.src_blocks.empty()) {
         continue;
       }
 
@@ -1239,20 +800,17 @@ MooncakeKVCacheTransferXTensor::push_kv_blocks_impl(
 
       std::vector<uint64_t> src_offsets;
       std::vector<uint64_t> dst_offsets;
-      src_offsets.reserve(src_blocks.size() * 2);
-      dst_offsets.reserve(src_blocks.size() * 2);
-      bool offsets_valid = true;
+      src_offsets.reserve(kv_info.src_blocks.size() * 2);
+      dst_offsets.reserve(kv_info.src_blocks.size() * 2);
 
-      for (size_t i = 0; i < src_blocks.size(); ++i) {
+      for (size_t i = 0; i < kv_info.src_blocks.size(); ++i) {
         // Source block -> GlobalXTensor offsets (calculate locally on P-node)
         auto [src_k_off, src_v_off] = allocator.get_global_offsets_for_block(
-            model_id_, layer_index, src_blocks[i], size_per_block_);
+            model_id_, layer_index, kv_info.src_blocks[i], size_per_block_);
         if (src_k_off == UINT64_MAX || src_v_off == UINT64_MAX) {
           LOG(ERROR) << "Failed to get source offsets for block "
-                     << src_blocks[i] << " at layer " << layer_index;
-          failed_keys.insert(key);
-          offsets_valid = false;
-          break;
+                     << kv_info.src_blocks[i] << " at layer " << layer_index;
+          return false;
         }
 
         // Destination offsets: use offsets from D-node if available
@@ -1267,16 +825,12 @@ MooncakeKVCacheTransferXTensor::push_kv_blocks_impl(
           } else {
             LOG(ERROR) << "XTensor offset index out of range for block " << i
                        << " at layer " << layer_index;
-            failed_keys.insert(key);
-            offsets_valid = false;
-            break;
+            return false;
           }
         } else {
           LOG(ERROR) << "No XTensor destination offsets from D-node for layer "
                      << layer_index;
-          failed_keys.insert(key);
-          offsets_valid = false;
-          break;
+          return false;
         }
 
         // K cache offsets
@@ -1286,74 +840,25 @@ MooncakeKVCacheTransferXTensor::push_kv_blocks_impl(
         src_offsets.push_back(src_v_off);
         dst_offsets.push_back(dst_v_off);
       }
-      if (!offsets_valid) {
-        continue;
-      }
       auto* xtensor_te =
           static_cast<MooncakeTransferEngine*>(mooncake_te_.get());
-      ExplicitResourceMapping key_mapping;
-      key_mapping.group_id = mapping_it->group_id;
-      key_mapping.role = static_cast<int32_t>(KVCacheTensorRole::KEY);
-      key_mapping.local_ids = mapping_it->local_ids;
-      key_mapping.remote_ids = mapping_it->remote_ids;
-      key_mapping.local_offsets.reserve(src_blocks.size());
-      key_mapping.remote_offsets.reserve(src_blocks.size());
 
-      ExplicitResourceMapping value_mapping;
-      value_mapping.group_id = mapping_it->group_id;
-      value_mapping.role = static_cast<int32_t>(KVCacheTensorRole::VALUE);
-      value_mapping.local_ids = mapping_it->local_ids;
-      value_mapping.remote_ids = mapping_it->remote_ids;
-      value_mapping.local_offsets.reserve(src_blocks.size());
-      value_mapping.remote_offsets.reserve(src_blocks.size());
-      for (size_t offset_index = 0; offset_index < src_offsets.size();
-           offset_index += 2) {
-        key_mapping.local_offsets.emplace_back(src_offsets[offset_index]);
-        key_mapping.remote_offsets.emplace_back(dst_offsets[offset_index]);
-        value_mapping.local_offsets.emplace_back(src_offsets[offset_index + 1]);
-        value_mapping.remote_offsets.emplace_back(
-            dst_offsets[offset_index + 1]);
-      }
-
-      std::vector<ByteRegion> regions;
-      const Status bind_status = xtensor_te->bind_outgoing_regions_explicit(
+      const auto step_start = std::chrono::steady_clock::now();
+      auto ret = xtensor_te->move_memory_by_global_offsets(
           kv_info.dst_addr,
-          {key_mapping, value_mapping},
-          CacheNamespace::MAIN,
-          layer_index,
-          &regions);
-      if (!bind_status.ok()) {
-        LOG(ERROR) << "Bind XTensor KV byte regions failed, layer="
-                   << layer_index << ", destination=" << kv_info.dst_addr
-                   << ": " << bind_status.message();
-        failed_keys.insert(key);
-        continue;
-      }
-      const bool ret =
-          regions.empty() || xtensor_te->move_memory_regions(
-                                 kv_info.dst_addr,
-                                 regions,
-                                 MooncakeTransferEngine::MoveOpcode::WRITE);
+          src_offsets,
+          dst_offsets,
+          size_per_block_,
+          MooncakeTransferEngine::MoveOpcode::WRITE);
       if (!ret) {
         LOG(ERROR) << "push_kv_blocks_impl failed at layer " << layer_index;
-        failed_keys.insert(key);
+        return false;
       }
     }
   }
 
-  std::vector<KVTransferTaskResult> results;
-  results.reserve(failed_keys.size());
-  for (const std::string& key : keys) {
-    if (failed_keys.find(key) != failed_keys.end()) {
-      results.push_back(
-          {merged_kv_infos.at(key).request_ids, KVTransferErrorCode::FAILED});
-    }
-  }
-  VLOG(1) << "push_kv_blocks_impl completed, num_layers=" << num_layers_
-          << ", failed_tasks=" << results.size();
-  return results;
+  VLOG(1) << "push_kv_blocks_impl success, num_layers=" << num_layers_;
+  return true;
 }
-
-#endif
 
 }  // namespace xllm

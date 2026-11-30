@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -45,36 +45,27 @@ class SchedulerConfig final {
          "max_seqs_per_batch",
          "enable_schedule_overlap",
          "prefill_scheduling_memory_usage_threshold",
-         "decode_reserved_tokens_per_request",
          "enable_chunked_prefill",
          "max_tokens_per_chunk_for_prefill",
          "chunked_match_frequency",
-         "prefill_batch_wait_ms",
-         "decode_priority_max_wait_ms",
          "use_zero_evict",
          "max_decode_token_per_sequence",
          "priority_strategy",
-         "enable_mix_batch",
+         "use_mix_scheduler",
          "enable_online_preempt_offline",
          "aggressive_coeff",
          "starve_threshold",
-         "enable_starve_prevent",
-         "enable_dp_fair_token_budget"}};
+         "enable_starve_prevent"}};
     return kOptionCategory;
   }
 
   PROPERTY(int32_t, max_tokens_per_batch) = 10240;
 
-  PROPERTY(int32_t, max_seqs_per_batch) = 200;
+  PROPERTY(int32_t, max_seqs_per_batch) = 1024;
 
   PROPERTY(bool, enable_schedule_overlap) = false;
 
   PROPERTY(double, prefill_scheduling_memory_usage_threshold) = 0.95;
-
-  // PD DECODE only. Tokens of growth kept free per admitted decode request
-  // when admitting new requests or restoring preempted ones; 0 disables it.
-  // Linear-state and embedding slots are not counted.
-  PROPERTY(int32_t, decode_reserved_tokens_per_request) = 512;
 
   PROPERTY(bool, enable_chunked_prefill) = true;
 
@@ -82,22 +73,13 @@ class SchedulerConfig final {
 
   PROPERTY(int32_t, chunked_match_frequency) = 2;
 
-  // Upper bound on how long an idle engine waits for requests that are still
-  // being tokenized, so that a burst of arrivals is prefilled in one batch.
-  PROPERTY(int32_t, prefill_batch_wait_ms) = 0;
-
-  // In exclusive prefill/decode batching, keep new prefills out while decode
-  // requests are running until one of them has waited this long. 0 keeps the
-  // prefill-first behavior.
-  PROPERTY(int32_t, decode_priority_max_wait_ms) = 0;
-
   PROPERTY(bool, use_zero_evict) = false;
 
   PROPERTY(int32_t, max_decode_token_per_sequence) = 256;
 
   PROPERTY(std::string, priority_strategy) = "fcfs";
 
-  PROPERTY(bool, enable_mix_batch) = true;
+  PROPERTY(bool, use_mix_scheduler) = false;
 
   PROPERTY(bool, enable_online_preempt_offline) = true;
 
@@ -106,13 +88,6 @@ class SchedulerConfig final {
   PROPERTY(double, starve_threshold) = 1.0;
 
   PROPERTY(bool, enable_starve_prevent) = true;
-
-  // Fair per-DP-group token budget for prefill scheduling on disagg PD
-  // PREFILL instances. Each DP group can receive at most
-  // max_tokens_per_batch / dp_size tokens per scheduling round (floored at
-  // one prefill chunk), which also bounds the DSV4 SWA burst on any single
-  // rank to the per-group share.
-  PROPERTY(bool, enable_dp_fair_token_budget) = true;
 };
 
 }  // namespace xllm

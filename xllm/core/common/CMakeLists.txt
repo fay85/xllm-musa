@@ -8,31 +8,25 @@ cc_library(
     etcd_client.h
     global_flags.h
     instance_name.h
-    instance_role_util.h
     macros.h
     message.h
     metrics.h
     $<$<BOOL:${USE_NPU}>:mspti_helper.h>
     options.h
-    public_error.h
     rate_limiter.h
     types.h
     device_monitor.h
     version_singleton.h
-    flash_comm1_context.h
   SRCS
     etcd_client.cpp
     metrics.cpp
     $<$<BOOL:${USE_NPU}>:mspti_helper.cpp>
     options.cpp
-    public_error.cpp
     rate_limiter.cpp
     device_monitor.cpp
-    flash_comm1_context.cpp
   DEPS
     :config
     util
-    parallel_state
     absl::random_random
     absl::strings
     torch

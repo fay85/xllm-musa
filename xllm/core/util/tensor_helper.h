@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,7 +20,6 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
-#include <cstring>
 #include <fstream>
 #include <optional>
 #include <string>
@@ -44,19 +43,13 @@ inline torch::Tensor create_2d_tensor(const std::vector<std::vector<T> >& vec,
                        .dtype(dtype)
                        .device(torch::kCPU)
                        .pinned_memory(true));
-  // Fill the contiguous pinned buffer row-by-row with a plain memcpy. The
-  // element type T must match `dtype`'s storage; every current caller pairs
-  // int32_t with kInt and int64_t with kInt64. Copying directly avoids a
-  // per-row pinned allocation plus an autograd-aware `tensor[i] = ...`
-  // indexed assignment, which dominated large-batch input building.
-  CHECK_EQ(
-      torch::empty({0}, torch::TensorOptions().dtype(dtype)).element_size(),
-      sizeof(T))
-      << "create_2d_tensor element type does not match dtype storage size";
-  auto* dst = static_cast<T*>(tensor.data_ptr());
-  for (size_t i = 0; i < n_rows; ++i) {
+  for (int64_t i = 0; i < n_rows; ++i) {
     CHECK_EQ(vec[i].size(), n_cols);
-    std::memcpy(dst + i * n_cols, vec[i].data(), n_cols * sizeof(T));
+    tensor[i] = torch::tensor(vec[i],
+                              torch::TensorOptions()
+                                  .dtype(dtype)
+                                  .device(torch::kCPU)
+                                  .pinned_memory(true));
   }
   return tensor;
 };
@@ -65,12 +58,6 @@ inline torch::Tensor safe_to(const torch::Tensor& t,
                              const torch::TensorOptions& options,
                              bool non_blocking = false) {
   return t.defined() ? t.to(options, non_blocking) : t;
-};
-
-// Creates an independent contiguous tensor that is detached from autograd.
-inline torch::Tensor clone_contiguous_detached_tensor(
-    const torch::Tensor& tensor) {
-  return tensor.contiguous().clone().detach();
 };
 
 inline std::vector<char> get_the_bytes(std::string filename) {
@@ -98,7 +85,9 @@ inline void print_tensor(
     const char* file = __builtin_FILE(),
     int line = __builtin_LINE()) {
   auto& log_stream =
-      google::LogMessage(file, line, google::GLOG_INFO).stream();
+      google::LogMessage(
+          file, line, google::GLOG_INFO)
+          .stream();
   if (!tensor.defined()) {
     log_stream << tensor_name << ", Undefined tensor." << std::endl;
     return;
@@ -140,23 +129,6 @@ inline bool file_exists(const std::string& path) {
   return file.good();
 }
 
-inline bool tensor_batch_signature_matches(const torch::Tensor& lhs,
-                                           const torch::Tensor& rhs) {
-  if (!lhs.defined() || !rhs.defined()) {
-    return lhs.defined() == rhs.defined();
-  }
-  if (lhs.scalar_type() != rhs.scalar_type() || lhs.device() != rhs.device() ||
-      lhs.dim() != rhs.dim()) {
-    return false;
-  }
-  for (int64_t i = 0; i < lhs.dim(); ++i) {
-    if (lhs.size(i) != rhs.size(i)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 inline torch::Tensor safe_concat(const torch::Tensor& t1,
                                  const torch::Tensor& t2,
                                  const uint32_t dim) {
@@ -169,62 +141,49 @@ inline torch::Tensor safe_concat(const torch::Tensor& t1,
   }
 }
 
-// Shared compatibility check for materialized concatenation and size previews.
-inline bool can_concat_tensors(const std::vector<torch::Tensor>& vec,
-                               int64_t dim = 0) {
-  if (vec.empty()) {
-    return false;
-  }
-
-  const auto& ref = vec[0];
-  if (!ref.defined()) {
-    return false;
-  }
-
-  const int64_t ndim = ref.dim();
-  if (ndim == 0) {
-    return false;
-  }
-
-  if (dim < 0) {
-    dim += ndim;
-  }
-
-  if (dim < 0 || dim >= ndim) {
-    return false;
-  }
-
-  for (size_t i = 1; i < vec.size(); ++i) {
-    const auto& t = vec[i];
-    if (!t.defined()) {
-      return false;
-    }
-
-    if (t.dtype() != ref.dtype() || t.device() != ref.device() ||
-        t.dim() != ref.dim()) {
-      return false;
-    }
-
-    for (int64_t d = 0; d < ndim; ++d) {
-      if (d == dim) {
-        continue;
-      }
-      if (t.size(d) != ref.size(d)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 inline bool safe_concat(const std::vector<torch::Tensor>& vec,
                         torch::Tensor& tar,
                         int64_t dim = 0) {
-  if (!can_concat_tensors(vec, dim)) {
+  auto check = [](const std::vector<torch::Tensor>& vec, int64_t dim) {
+    if (vec.empty()) return false;
+
+    const auto& ref = vec[0];
+    if (!ref.defined()) return false;
+
+    const int64_t ndim = ref.dim();
+    if (ndim == 0) return false;
+
+    if (dim < 0) dim += ndim;
+
+    if (dim >= ndim) return false;
+
+    for (size_t i = 1; i < vec.size(); ++i) {
+      const auto& t = vec[i];
+      if (!t.defined()) {
+        return false;
+      }
+
+      if (t.dtype() != ref.dtype() || t.device() != ref.device() ||
+          t.dim() != ref.dim()) {
+        return false;
+      }
+
+      for (int64_t d = 0; d < ndim; ++d) {
+        if (d == dim) continue;
+        if (t.size(d) != ref.size(d)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  if (check(vec, dim)) {
+    tar = torch::cat(vec, dim);
+    return true;
+  } else {
     return false;
   }
-  tar = torch::cat(vec, dim);
-  return true;
 }
 
 // save torch tensor to .pt file as pickle format, which is same as torch.save
@@ -396,11 +355,10 @@ inline torch::Tensor get_tensor_from_blob(const std::vector<int64_t>& dims,
 
   tensor.set_(storage, 0, dims);
   return tensor;
-#elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MLU) || \
-    defined(USE_DCU)
+#elif defined(USE_CUDA) || defined(USE_MLU)
   auto options = torch::TensorOptions()
                      .dtype(dtype)
-#if defined(USE_CUDA) || defined(USE_DCU)
+#if defined(USE_CUDA) && !defined(XLLM_TORCH_MUSA)
                      .device(torch::kCUDA)
 #else
                      .device(torch::kPrivateUse1)
@@ -409,8 +367,7 @@ inline torch::Tensor get_tensor_from_blob(const std::vector<int64_t>& dims,
                          /*requires_grad=*/false);
   return torch::from_blob(const_cast<void*>(dev_addr), dims, options);
 #else
-  LOG(FATAL)
-      << "get_tensor_from_blob only supports NPU, CUDA, MUSA, MLU and DCU";
+  LOG(FATAL) << "get_tensor_from_blob only supports NPU, CUDA and MLU devices";
 #endif
 }
 
@@ -418,14 +375,13 @@ inline torch::Tensor get_tensor_from_blob(const std::vector<int64_t>& dims,
                                           const torch::ScalarType dtype,
                                           const void* dev_addr,
                                           const torch::Tensor& owner) {
-#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MLU) || \
-    defined(USE_DCU)
+#if defined(USE_CUDA) || defined(USE_MLU)
   CHECK(owner.defined())
       << "get_tensor_from_blob requires a valid owner tensor";
 
   auto options = torch::TensorOptions()
                      .dtype(dtype)
-#if defined(USE_CUDA) || defined(USE_DCU)
+#if defined(USE_CUDA) && !defined(XLLM_TORCH_MUSA)
                      .device(torch::kCUDA)
 #else
                      .device(torch::kPrivateUse1)

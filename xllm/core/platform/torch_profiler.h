@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
 #include <mutex>
 #include <string>
 
@@ -24,8 +23,7 @@ namespace xllm {
 // TorchProfiler drives online timeline collection through libtorch's in-process
 // Kineto profiler (the C++ equivalent of torch.profiler.profile). Unlike the
 // CUDA-profiler capture-range path (see CudaProfiler), this backend records CPU
-// and device activities (CUDA or MUSA PrivateUse1) itself and, on stop(),
-// writes a Chrome trace JSON to disk
+// and CUDA activities itself and, on stop(), writes a Chrome trace JSON to disk
 // without needing an external profiler such as nsys attached. This mirrors
 // vLLM's default TorchProfilerWrapper so that simply launching the server with
 // --enable_online_profile=true and driving /start_profile and /stop_profile
@@ -65,8 +63,6 @@ class TorchProfiler {
 
   mutable std::mutex mutex_;
   bool running_ = false;
-  bool native_stack_running_ = false;
-  bool refresh_musa_graphs_ = false;
 };
 
 }  // namespace xllm

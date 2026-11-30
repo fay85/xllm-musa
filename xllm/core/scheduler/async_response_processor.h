@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,9 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
 #include <cstdint>
-#include <functional>
 
 #include "common/macros.h"
 #include "common/types.h"
@@ -26,30 +24,23 @@ namespace xllm {
 
 class BlockManager;
 class Request;
-struct RequestOutput;
 class Sequence;
 class Tokenizer;
 class AsyncResponseProcessor final {
  public:
-  AsyncResponseProcessor(
-      const Tokenizer* tokenizer,
-      const std::optional<InstanceRole>& role,
-      bool enable_service_routing,
-      bool disable_log_stats,
-      std::function<void(std::shared_ptr<Request>)> cancel_request);
-  ~AsyncResponseProcessor();
+  AsyncResponseProcessor(const Tokenizer* tokenizer,
+                         const std::optional<InstanceRole>& role,
+                         bool enable_service_routing,
+                         bool disable_log_stats);
+  virtual ~AsyncResponseProcessor() = default;
 
-  void process_completed_request(std::shared_ptr<Request> request,
-                                 bool terminal = true);
+  void process_completed_request(std::shared_ptr<Request> request);
 
-  void process_failed_request(std::shared_ptr<Request> request,
-                              Status status,
-                              bool send_response = true);
+  void process_failed_request(std::shared_ptr<Request> request, Status status);
 
   // in disagg pd mode, decode send requests' responses to prefill
   void process_completed_requests(
-      std::vector<std::shared_ptr<Request>>& requests,
-      bool terminal = true);
+      std::vector<std::shared_ptr<Request>>& requests);
 
   void process_stream_request(std::shared_ptr<Request> request);
 
@@ -60,38 +51,12 @@ class AsyncResponseProcessor final {
       std::vector<std::shared_ptr<Request>>& requests);
 
   void batch_process_completed_requests(
-      std::vector<std::shared_ptr<Request>>& requests,
-      bool terminal = true);
-
-  // Enqueue work after this request's already queued stream response. Batched
-  // responses complete on the RPC worker; direct responses on their own worker.
-  void schedule_after_stream_response(const Request& request,
-                                      ThreadPool::Runnable runnable);
-
+      std::vector<std::shared_ptr<Request>>& requests);
   // wait for all responses in queue to be handled
   void wait_completion();
 
  private:
   DISALLOW_COPY_AND_ASSIGN(AsyncResponseProcessor);
-
-  // Claim the request's single terminal outcome and, unless logging is
-  // disabled, emit its terminal statistic. Returns false when another callback
-  // already claimed the outcome, so the caller skips the rest of its response.
-  bool claim_and_log_terminal(Request& request,
-                              const std::optional<Status>& status,
-                              double total_latency);
-
-  // Returns false when a terminal response cannot be emitted.
-  bool prepare_completed_output(Request& request,
-                                bool terminal,
-                                ThreadPool* generation_threadpool,
-                                RequestOutput* output);
-
-  // Schedule on the request's pinned response thread, assigning the thread on
-  // first use so later tasks for the same request stay ordered behind it.
-  void schedule_on_response_thread(Request& request,
-                                   ThreadPool::Runnable runnable);
-
   // the threadpool to handle responses
   ThreadPool response_threadpool_;
 
@@ -112,8 +77,6 @@ class AsyncResponseProcessor final {
   bool enable_batch_response_ = false;
 
   bool disable_log_stats_ = false;
-
-  std::function<void(std::shared_ptr<Request>)> cancel_request_;
 };
 
 }  // namespace xllm

@@ -7,21 +7,18 @@ cc_library(
     concurrent_queue.h
     blocking_counter.h
     blockingconcurrentqueue.h
-    binary_payload.h
     closure_guard.h
     concurrentqueue.h
     cpu_affinity.h
+    double_buffer.h
     env_var.h
-    folly_bthread_compat.h
     hash_util.h
     http_downloader.h
     json_reader.h
-    dit_model_discovery.h
     model_config_utils.h
     lightweightsemaphore.h
     net.h
     pretty_print.h
-    pybind_helper.h
     rec_model_utils.h
     scope_guard.h
     slice.h
@@ -37,17 +34,14 @@ cc_library(
     type_traits.h
     utils.h
     uuid.h
-    verbose_trace_logger.h
     shared_memory_manager.h
   SRCS
-    binary_payload.cpp
     cpu_affinity.cpp
     env_var.cpp
     hash_util.cpp
     http_downloader.cpp
     # TODO. add following at next pr.
     json_reader.cpp
-    dit_model_discovery.cpp
     linalg.cpp
     model_config_utils.cpp
     net.cpp
@@ -58,7 +52,6 @@ cc_library(
     timer.cpp
     utils.cpp
     uuid.cpp
-    verbose_trace_logger.cpp
     shared_memory_manager.cpp
   DEPS
     Folly::folly

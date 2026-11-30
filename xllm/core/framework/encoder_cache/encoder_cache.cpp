@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -47,24 +47,16 @@ void EncoderCache::insert(const XXH3Key& key, torch::Tensor embedding) {
 
   torch::Tensor owned = embedding.clone();
   const int64_t size = static_cast<int64_t>(owned.nbytes());
-  if (!engine_managed_) {
-    if (size > max_size_) {
-      return;
-    }
-    evict_until_fit(size);
+  if (size > max_size_) {
+    return;
   }
+
+  evict_until_fit(size);
 
   lru_keys_.push_back(key);
   entries_.emplace(key,
                    Entry{std::move(owned), size, std::prev(lru_keys_.end())});
   current_size_ += size;
-}
-
-void EncoderCache::erase(const XXH3Key& key) {
-  EntryMap::iterator it = entries_.find(key);
-  if (it != entries_.end()) {
-    erase(it);
-  }
 }
 
 void EncoderCache::clear() {
@@ -90,59 +82,6 @@ void EncoderCache::evict_until_fit(int64_t size) {
     CHECK(it != entries_.end());
     erase(it);
   }
-}
-
-MMSideOutputCache::MMSideOutputCache(int64_t max_size) : max_size_(max_size) {
-  CHECK_GE(max_size, 0) << "MMSideOutputCache max_size must be non-negative";
-}
-
-std::optional<MMSideOutputCache::SideOutput> MMSideOutputCache::lookup(
-    const XXH3Key& key) {
-  auto it = entries_.find(key);
-  if (it == entries_.end()) {
-    return std::nullopt;
-  }
-  lru_keys_.splice(lru_keys_.end(), lru_keys_, it->second.lru_it);
-  return it->second.output;
-}
-
-void MMSideOutputCache::insert(const XXH3Key& key,
-                              torch::Tensor ids,
-                              torch::Tensor conf) {
-  // Empty but defined IDs are valid for all-blank CTC output.
-  if (!ids.defined() || !conf.defined() || max_size_ == 0) {
-    return;
-  }
-  if (entries_.find(key) != entries_.end()) {
-    return;
-  }
-
-  int64_t size = static_cast<int64_t>(ids.nbytes() + conf.nbytes());
-  if (size > max_size_) {
-    return;
-  }
-  // Own the tensors even when the incoming tensors are already on CPU.
-  ids = ids.cpu().contiguous().clone();
-  conf = conf.cpu().contiguous().clone();
-  while (!lru_keys_.empty() && current_size_ + size > max_size_) {
-    auto it = entries_.find(lru_keys_.front());
-    CHECK(it != entries_.end());
-    current_size_ -= it->second.size;
-    entries_.erase(it);
-    lru_keys_.pop_front();
-  }
-  lru_keys_.push_back(key);
-  entries_.emplace(key,
-                   Entry{SideOutput{std::move(ids), std::move(conf)},
-                         size,
-                         std::prev(lru_keys_.end())});
-  current_size_ += size;
-}
-
-void MMSideOutputCache::clear() {
-  entries_.clear();
-  lru_keys_.clear();
-  current_size_ = 0;
 }
 
 }  // namespace xllm

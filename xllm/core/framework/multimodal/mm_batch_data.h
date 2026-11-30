@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -32,7 +32,7 @@ namespace xllm {
 class MMBatchData {
  public:
   MMBatchData() = default;
-  MMBatchData(const std::vector<MMData>& data);
+  MMBatchData(const std::vector<MMData>& datas);
   MMBatchData(uint32_t type, const MMDict& items);
 
   bool has(uint32_t type) const { return (type & type_) != 0; }
@@ -48,8 +48,7 @@ class MMBatchData {
   static MMBatchData to(const MMBatchData& mm_data,
                         const torch::Device& device);
 
-  // Size-only previews may use meta tensors; they must never be dispatched.
-  void batch(std::vector<MMData> mm_datas, bool materialize_tensors = true);
+  void batch(const std::vector<MMData>& mm_datas);
 
   template <typename T>
   std::optional<T> get(const MMKey& key) const {

@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,11 +18,8 @@ limitations under the License.
 #include <brpc/channel.h>
 
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <functional>
 #include <mutex>
-#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -34,12 +31,9 @@ limitations under the License.
 #include "forward_params.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/request/request_output.h"
-#include "provider.pb.h"
 #include "scheduler/scheduler.h"
 #include "xservice.pb.h"
 namespace xllm {
-
-class NativeEngineStateBuilder;
 
 class XServiceClient {
  public:
@@ -49,15 +43,12 @@ class XServiceClient {
   }
 
   ~XServiceClient();
-  // Join telemetry before the owning scheduler/engine is destroyed.
-  void stop_background_tasks();
   bool init(const std::string& etcd_addr,
             const std::string& instance_name = "",
             const BlockManagerPool* block_manager_pool = nullptr,
             const std::string& etcd_namespace = "");
   void set_scheduler(Scheduler* scheduler);
   void set_engine(Engine* engine);
-  std::optional<proto::ProviderDescriptor> get_provider_descriptor() const;
   bool initialize_done() { return initialize_done_; }
 
   std::string get_instance_name();
@@ -74,8 +65,6 @@ class XServiceClient {
   std::vector<bool> generations(const std::vector<RequestOutput>& outputs);
 
  private:
-  friend class XServiceClientLifecycleTest;
-  bool wait_for_stop(std::chrono::milliseconds interval);
   bool register_instance_with_retry(const std::string& key,
                                     const std::string& value);
   bool reconcile_registration();
@@ -106,16 +95,11 @@ class XServiceClient {
 
   std::atomic_bool exited_{false};
   std::atomic_bool register_done_{false};
-  std::mutex stop_mutex_;
-  std::mutex wait_mutex_;
-  std::condition_variable stop_cv_;
   bool initialize_done_ = false;
   std::string instance_name_;
   std::string incarnation_id_;
   std::string registration_key_;
   std::string registration_value_;
-  std::optional<proto::ProviderDescriptor> provider_descriptor_;
-  std::shared_ptr<NativeEngineStateBuilder> engine_state_builder_;
 
   std::string master_xservice_addr_;
   std::unordered_map<std::string, std::unique_ptr<brpc::Channel>>
@@ -127,23 +111,12 @@ class XServiceClient {
   std::unique_ptr<std::thread> reconcile_thread_;
 
   std::shared_mutex mutex_;
-  mutable std::mutex registration_mutex_;
+  std::mutex registration_mutex_;
   brpc::ChannelOptions chan_options_;
   std::unique_ptr<EtcdClient> etcd_client_;
   const BlockManagerPool* block_manager_pool_ = nullptr;  // not own
   Scheduler* scheduler_ = nullptr;                        // not own
   Engine* engine_ = nullptr;  // not own, for xtensor info
 };
-
-// Builds the in-process instance record from a GetInstanceInfo response.
-//
-// `kv_split_size` is copied verbatim so that proto3's 0 -- "the field was not
-// present" -- stays distinguishable from a declared 1. Collapsing the two is a
-// silent mis-addressing risk: the transfer plan keys on the peer's DECLARED
-// width, and a peer that never declared one must be refused, not assumed to be
-// 1. See plan_kv_split_widths(). `cp_index_write_mode` follows the same
-// verbatim contract for the write mode.
-InstanceInfo instance_info_from_proto(
-    const xllm_service::proto::InstanceMetaInfo& response);
 
 }  // namespace xllm

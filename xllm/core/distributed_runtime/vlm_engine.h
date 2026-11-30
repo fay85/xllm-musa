@@ -1,11 +1,11 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "core/distributed_runtime/dist_manager.h"
-#include "core/framework/batch/batch_input_builder.h"
 #include "engine.h"
 #include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
@@ -47,9 +46,7 @@ class VLMEngine : public Engine {
 
   const runtime::Options& options() const { return options_; }
 
-  runtime::DecodeGraphWarmupConfig decode_graph_warmup_config() const override;
-
-  bool init(MasterStatus master_status) override;
+  bool init() override;
 
   void update_last_step_result(std::vector<Batch>& batch) override;
 
@@ -57,17 +54,10 @@ class VLMEngine : public Engine {
   std::vector<int64_t> get_active_activation_memory() const override;
 
  private:
-  template <typename TargetEngine>
-  friend class SpeculativeEngineBase;
-  bool init_model(MasterStatus master_status);
+  bool init_model();
   KVCacheCapacity estimate_kv_cache_capacity();
   bool allocate_kv_cache(const KVCacheCapacity& kv_cache_cap);
-  std::vector<PreparedForwardInput> prepare_inputs(std::vector<Batch>& batch);
-  void execute_batch(std::vector<Batch>& batch,
-                     std::vector<PreparedForwardInput> prepared_inputs);
-  std::vector<uint64_t> forward_input_sizes(
-      const std::vector<PreparedForwardInput>& inputs) const;
-  [[noreturn]] void abort_execution(const std::string& reason);
+  std::vector<ForwardInput> prepare_inputs(std::vector<Batch>& batch);
   void setup_workers(const runtime::Options& options);
   void process_group_test();
 

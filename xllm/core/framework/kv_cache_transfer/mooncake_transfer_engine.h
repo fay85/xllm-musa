@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,15 +20,11 @@ limitations under the License.
 #include <brpc/server.h>
 
 #include <cstdint>
-#include <memory>
 #include <mutex>
-#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
-#include "framework/kv_cache_transfer/cache_layout.h"
-#include "framework/kv_cache_transfer/reshard_planner.h"
 #include "mooncake_transfer_engine.pb.h"
 #include "platform/device.h"
 
@@ -37,12 +33,6 @@ namespace xllm {
 using namespace mooncake;
 
 class MooncakeTransferEngineService;
-
-enum class CachePeerMode : int8_t {
-  ACTIVE = 0,
-  PLAN_ONLY = 1,
-  ABSENT = 2,
-};
 
 // Singleton core that holds the actual TransferEngine and brpc Server.
 // Multiple MooncakeTransferEngine instances share this core.
@@ -62,36 +52,9 @@ class MooncakeTransferEngineCore {
   const std::string& host_ip() const { return host_ip_; }
 
   // Session state is shared across all MooncakeTransferEngine instances.
-  bool open_session(const uint64_t cluster_id,
-                    const std::string& remote_addr,
-                    bool increment_existing = true);
+  bool open_session(const uint64_t cluster_id, const std::string& remote_addr);
   bool close_session(const uint64_t cluster_id, const std::string& remote_addr);
   SegmentHandle get_handle(const std::string& remote_addr);
-
-  Status set_local_cache_layout(const WorkerCacheLayoutManifest& manifest);
-  std::optional<WorkerCacheLayoutManifest> local_cache_layout() const;
-  // Receivers may keep an ACTIVE session without a reverse outgoing plan.
-  // RPC callers retain the default requirement for a non-empty send plan.
-  Status set_cache_peer(const WorkerCacheLayoutManifest& peer_manifest,
-                        CachePeerMode mode,
-                        bool require_outgoing_plan = true);
-  bool has_outgoing_plan(const std::string& remote_addr,
-                         CacheNamespace cache_namespace) const;
-  bool has_reshard_plan(const std::string& remote_addr) const;
-  bool is_cache_peer_current(const WorkerCacheLayoutManifest& local_manifest,
-                             const WorkerCacheLayoutManifest& peer_manifest,
-                             CachePeerMode mode) const;
-  Status bind_outgoing_regions(const std::string& remote_addr,
-                               const std::vector<KVTransferMapping>& mappings,
-                               CacheNamespace cache_namespace,
-                               int64_t layer_id,
-                               std::vector<ByteRegion>* regions) const;
-  Status bind_outgoing_regions_explicit(
-      const std::string& remote_addr,
-      const std::vector<ExplicitResourceMapping>& mappings,
-      CacheNamespace cache_namespace,
-      int64_t layer_id,
-      std::vector<ByteRegion>* regions) const;
 
   // Lazily create and cache the RPC stub for a remote cluster.
   proto::MooncakeTransferEngineService_Stub* get_or_create_stub(
@@ -102,8 +65,6 @@ class MooncakeTransferEngineCore {
  private:
   proto::MooncakeTransferEngineService_Stub* get_or_create_stub_locked(
       uint64_t cluster_id);
-  bool acquire_session_locked(const std::string& remote_addr);
-  void release_session_locked(const std::string& remote_addr);
 
   MooncakeTransferEngineCore() = default;
   ~MooncakeTransferEngineCore();
@@ -111,7 +72,7 @@ class MooncakeTransferEngineCore {
   MooncakeTransferEngineCore& operator=(const MooncakeTransferEngineCore&) =
       delete;
 
-  mutable std::mutex mutex_;
+  std::mutex mutex_;
   bool initialized_ = false;
 
   std::string addr_;
@@ -128,31 +89,14 @@ class MooncakeTransferEngineCore {
     SegmentHandle handle = static_cast<SegmentHandle>(-1);
     int32_t ref_count = 0;
   };
-  // PLAN_ONLY stores identity only; ACTIVE also owns a plan and session.
-  // The plan may be empty for a receiving peer with no reverse transfer.
-  struct CachePeerLink {
-    std::string destination_incarnation;
-    uint64_t destination_layout_generation = 0;
-    CachePeerMode mode = CachePeerMode::PLAN_ONLY;
-    std::optional<ReshardPlanTemplate> plan;
-    bool holds_session = false;
-  };
   std::unordered_map<std::string, SessionInfo> handles_;
-  std::optional<WorkerCacheLayoutManifest> local_cache_layout_;
-  std::unordered_map<std::string, CachePeerLink> cache_peer_links_;
   std::unordered_map<uint64_t, proto::MooncakeTransferEngineService_Stub*>
       stub_map_;
 };
 
-class MooncakeTransferEngine {
+class MooncakeTransferEngine final {
  public:
   enum class MoveOpcode { READ = 0, WRITE = 1 };
-
-  struct BufferTransferMapping {
-    int64_t buf_id = 0;
-    std::vector<uint64_t> local_ids;
-    std::vector<uint64_t> remote_ids;
-  };
 
   MooncakeTransferEngine(const uint16_t listen_port,
                          const torch::Device& device);
@@ -160,9 +104,9 @@ class MooncakeTransferEngine {
 
   std::string initialize();
 
-  virtual bool register_memory(std::vector<void*> addrs,
-                               std::vector<size_t> lens,
-                               std::vector<uint64_t> buf_bytes);
+  bool register_memory(std::vector<void*> addrs,
+                       std::vector<size_t> lens,
+                       std::vector<uint64_t> buf_bytes);
 
   bool move_memory_blocks(const std::string& remote_addr,
                           const std::vector<uint64_t>& src_blocks,
@@ -170,61 +114,15 @@ class MooncakeTransferEngine {
                           const std::vector<int64_t>& buf_ids,
                           MoveOpcode move_opcode);
 
-  virtual bool move_memory_groups(
-      const std::string& remote_addr,
-      const std::vector<BufferTransferMapping>& mappings,
-      MoveOpcode move_opcode);
+  bool pull_memory_blocks(const std::string& remote_addr,
+                          const std::vector<uint64_t>& src_blocks,
+                          const std::vector<uint64_t>& dst_blocks,
+                          const std::vector<int64_t>& buf_ids);
 
-  virtual bool move_memory_regions(const std::string& remote_addr,
-                                   const std::vector<ByteRegion>& regions,
-                                   MoveOpcode move_opcode);
-
-  // Heterogeneous-TP PULL produces many small, destination-strided regions
-  // whose source bytes are contiguous (one source block holds its whole head
-  // shard). Read the remote-contiguous runs into a registered device staging
-  // buffer with few large requests, then scatter on device.
-  bool move_memory_regions_staged(const std::string& remote_addr,
-                                  const std::vector<ByteRegion>& regions,
-                                  double* read_ms,
-                                  double* scatter_ms);
-  static size_t count_remote_runs(const std::vector<ByteRegion>& regions);
-
-  bool link_sessions(const std::vector<uint64_t>& cluster_ids,
-                     const std::vector<std::string>& remote_addrs);
-
-  Status set_local_cache_layout(const WorkerCacheLayoutManifest& manifest);
-
-  bool has_outgoing_plan(const std::string& remote_addr,
-                         CacheNamespace cache_namespace) const;
-  virtual bool has_reshard_plan(const std::string& remote_addr) const;
-
-  Status bind_outgoing_regions(const std::string& remote_addr,
-                               const std::vector<KVTransferMapping>& mappings,
-                               CacheNamespace cache_namespace,
-                               int64_t layer_id,
-                               std::vector<ByteRegion>* regions) const;
-  virtual Status bind_incoming_regions(
-      const std::string& remote_addr,
-      const std::vector<KVTransferMapping>& mappings,
-      CacheNamespace cache_namespace,
-      int64_t layer_id,
-      std::vector<ByteRegion>* regions);
-  Status bind_outgoing_regions_explicit(
-      const std::string& remote_addr,
-      const std::vector<ExplicitResourceMapping>& mappings,
-      CacheNamespace cache_namespace,
-      int64_t layer_id,
-      std::vector<ByteRegion>* regions) const;
-
-  virtual bool pull_memory_blocks(const std::string& remote_addr,
-                                  const std::vector<uint64_t>& src_blocks,
-                                  const std::vector<uint64_t>& dst_blocks,
-                                  const std::vector<int64_t>& buf_ids);
-
-  virtual bool push_memory_blocks(const std::string& remote_addr,
-                                  const std::vector<uint64_t>& src_blocks,
-                                  const std::vector<uint64_t>& dst_blocks,
-                                  const std::vector<int64_t>& buf_ids);
+  bool push_memory_blocks(const std::string& remote_addr,
+                          const std::vector<uint64_t>& src_blocks,
+                          const std::vector<uint64_t>& dst_blocks,
+                          const std::vector<int64_t>& buf_ids);
 
   // XTensor mode uses raw offsets in the GlobalXTensor region in buffer[0].
   bool move_memory_by_global_offsets(const std::string& remote_addr,
@@ -240,40 +138,11 @@ class MooncakeTransferEngine {
   proto::MooncakeTransferEngineService_Stub* create_rpc_channel(
       uint64_t cluster_id);
 
- protected:
-  virtual bool fetch_cache_layout(uint64_t cluster_id,
-                                  const std::string& remote_addr,
-                                  WorkerCacheLayoutManifest* manifest);
-  virtual bool set_remote_peer(uint64_t cluster_id,
-                               const std::string& remote_addr,
-                               const WorkerCacheLayoutManifest& manifest,
-                               CachePeerMode mode);
-  virtual bool set_local_peer(const WorkerCacheLayoutManifest& manifest,
-                              CachePeerMode mode);
-  virtual bool is_cache_peer_current(
-      const WorkerCacheLayoutManifest& local_manifest,
-      const WorkerCacheLayoutManifest& peer_manifest,
-      CachePeerMode mode) const;
-
  private:
-  // Preserve the exact identity used by idempotent ABSENT requests.
-  struct LocalCachePeer {
-    WorkerCacheLayoutManifest local_manifest;
-    WorkerCacheLayoutManifest remote_manifest;
-    CachePeerMode mode = CachePeerMode::ABSENT;
-    std::shared_ptr<const ReshardPlanTemplate> incoming_plan;
-  };
-
   uint16_t listen_port_;
   std::vector<uint64_t> buf_bytes_;
   Device device_;
-  std::mutex staging_mutex_;
-  torch::Tensor staging_;
-  uint64_t staging_buf_id_ = 0;
   MooncakeTransferEngineCore& core_;
-  std::mutex session_mutex_;
-  std::unordered_map<std::string, int32_t> session_ref_counts_;
-  std::unordered_map<std::string, LocalCachePeer> cache_peers_;
 };
 
 class MooncakeTransferEngineService
@@ -281,27 +150,17 @@ class MooncakeTransferEngineService
  public:
   MooncakeTransferEngineService() = default;
 
-  ~MooncakeTransferEngineService() override = default;
+  virtual ~MooncakeTransferEngineService() = default;
 
-  void OpenSession(google::protobuf::RpcController* controller,
-                   const proto::SessionInfo* request,
-                   proto::Status* response,
-                   google::protobuf::Closure* done) override;
+  virtual void OpenSession(google::protobuf::RpcController* controller,
+                           const proto::SessionInfo* request,
+                           proto::Status* response,
+                           google::protobuf::Closure* done) override;
 
-  void CloseSession(google::protobuf::RpcController* controller,
-                    const proto::SessionInfo* request,
-                    proto::Status* response,
-                    google::protobuf::Closure* done) override;
-
-  void SetCachePeer(google::protobuf::RpcController* controller,
-                    const proto::CachePeerRequest* request,
-                    proto::Status* response,
-                    google::protobuf::Closure* done) override;
-
-  void GetCacheLayoutManifest(google::protobuf::RpcController* controller,
-                              const proto::Empty* request,
-                              proto::WorkerCacheLayoutManifest* response,
-                              google::protobuf::Closure* done) override;
+  virtual void CloseSession(google::protobuf::RpcController* controller,
+                            const proto::SessionInfo* request,
+                            proto::Status* response,
+                            google::protobuf::Closure* done) override;
 };
 
 }  // namespace xllm

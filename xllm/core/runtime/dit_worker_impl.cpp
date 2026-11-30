@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -137,7 +137,7 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
   dit_model_executor_ =
       std::make_unique<DiTExecutor>(dit_model_.get(), options_);
 
-  DiTCache::get_instance().init(cache_config, parallel_args_);
+  DiTCache::get_instance().init(cache_config);
 
   return true;
 }
@@ -163,22 +163,13 @@ folly::SemiFuture<bool> DiTWorkerImpl::init_model_async(
 std::optional<ForwardOutput> DiTWorkerImpl::step(const ForwardInput& inputs) {
   torch::DeviceGuard device_guard(device_);
   Timer timer;
-  ForwardInput input_on_device = inputs.to(device_, dtype_);
-  CHECK(input_on_device.input_params.dit_forward_input.has_value());
-  DiTForwardOutput output = dit_model_executor_->forward(
-      *input_on_device.input_params.dit_forward_input);
+  auto output = dit_model_executor_->forward(
+      inputs.input_params.dit_forward_input.to(device_, dtype_));
 
-  const int32_t ret = device_.synchronize_default_stream();
-  CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+  auto ret = device_.synchronize_default_stream();
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
-
-  // DiT currently does not support DP, so is_driver() identifies global rank 0.
-  if (!is_driver()) {
-    return std::nullopt;
-  }
-
   ForwardOutput forward_output;
-  forward_output.dit_forward_output = std::move(output);
+  forward_output.dit_forward_output = output;
   return forward_output;
 }
 

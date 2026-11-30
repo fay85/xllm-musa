@@ -15,11 +15,16 @@ limitations under the License.
 
 #pragma once
 
+<<<<<<<< HEAD:xllm/core/layers/common/fused_moe_base.h
 #include <string>
+========
+#include "qwen2_5_vision_layer.h"
+>>>>>>>> multibatch:xllm/core/layers/qwen2_vision_layer.h
 
 namespace xllm {
 namespace layer {
 
+<<<<<<<< HEAD:xllm/core/layers/common/fused_moe_base.h
 struct FusedMoEArgs {
   bool is_gated = true;
   bool enable_result_reduction = true;
@@ -27,6 +32,14 @@ struct FusedMoEArgs {
   bool use_hash = false;
   std::string module_prefix;
 };
+========
+class Qwen2_VisionLayerImpl : public Qwen2_5_VisionLayerImpl {
+ public:
+  Qwen2_VisionLayerImpl(const ModelContext& context);
+  void load_state_dict(const StateDict& state_dict);
+};
+TORCH_MODULE(Qwen2_VisionLayer);
+>>>>>>>> multibatch:xllm/core/layers/qwen2_vision_layer.h
 
 }  // namespace layer
 }  // namespace xllm

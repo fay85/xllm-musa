@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,7 +21,6 @@ limitations under the License.
 
 #include "core/common/macros.h"
 #include "core/framework/config/option_category.h"
-#include "core/framework/kv_cache/deepseek_v4_cache_geometry.h"
 
 namespace xllm {
 
@@ -38,7 +37,6 @@ class KVCacheConfig final {
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
-  void validate() const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
@@ -47,10 +45,9 @@ class KVCacheConfig final {
          "max_cache_size",
          "max_memory_utilization",
          "kv_cache_dtype",
-         "indexer_cache_dtype",
          "enable_prefix_cache",
          "enable_in_batch_prefix_cache",
-         "max_linear_state_cache_slots",
+         "dsv4_prefix_cache_rate",
          "xxh3_128bits_seed",
          "enable_xtensor",
          "phy_page_granularity_size"}};
@@ -59,32 +56,23 @@ class KVCacheConfig final {
 
   PROPERTY(int32_t, block_size) = 128;
 
-  [[nodiscard]] const Dsv4CacheGeometry& dsv4_cache_geometry() const {
-    return dsv4_cache_geometry_;
-  }
-
   PROPERTY(int64_t, max_cache_size) = 0;
 
   PROPERTY(double, max_memory_utilization) = 0.8;
 
   PROPERTY(std::string, kv_cache_dtype) = "auto";
 
-  PROPERTY(std::string, indexer_cache_dtype) = "auto";
-
   PROPERTY(bool, enable_prefix_cache) = true;
 
   PROPERTY(bool, enable_in_batch_prefix_cache) = false;
 
-  PROPERTY(int64_t, max_linear_state_cache_slots) = 0;
+  PROPERTY(double, dsv4_prefix_cache_rate) = 0.0;
 
   PROPERTY(uint32_t, xxh3_128bits_seed) = 1024;
 
   PROPERTY(bool, enable_xtensor) = false;
 
   PROPERTY(int64_t, phy_page_granularity_size) = 2 * 1024 * 1024;
-
- private:
-  Dsv4CacheGeometry dsv4_cache_geometry_;
 };
 
 }  // namespace xllm

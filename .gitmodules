@@ -6,10 +6,6 @@
 	path = third_party/cpprestsdk
 	url = https://gitcode.com/xLLM-AI/cpprestsdk.git
 	fetchRecurseSubmodules = false
-[submodule "third_party/minja"]
-	path = third_party/minja
-	url = https://gitcode.com/xLLM-AI/minja.git
-	fetchRecurseSubmodules = false
 [submodule "third_party/sentencepiece"]
 	path = third_party/sentencepiece
 	url = https://gitcode.com/xLLM-AI/sentencepiece.git
@@ -18,10 +14,6 @@
 	path = third_party/smhasher
 	url = https://gitcode.com/xLLM-AI/smhasher.git
 	fetchRecurseSubmodules = false
-[submodule "third_party/xllm_ops"]
-	path = third_party/xllm_ops
-	url = https://gitcode.com/xLLM-AI/xllm_ops.git
-	fetchRecurseSubmodules = true
 [submodule "third_party/etcd_cpp_apiv3"]
 	path = third_party/etcd_cpp_apiv3
 	url = https://gitcode.com/xLLM-AI/etcd-cpp-apiv3.git
@@ -29,10 +21,6 @@
 [submodule "third_party/spdlog"]
 	path = third_party/spdlog
 	url = https://gitcode.com/xLLM-AI/spdlog.git
-	fetchRecurseSubmodules = false
-[submodule "third_party/Mooncake"]
-	path = third_party/Mooncake
-	url = https://gitcode.com/xLLM-AI/Mooncake.git
 	fetchRecurseSubmodules = false
 [submodule "third_party/torch_npu_ops"]
 	path = third_party/torch_npu_ops

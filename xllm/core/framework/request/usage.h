@@ -16,6 +16,24 @@ limitations under the License.
 
 #pragma once
 
+<<<<<<<< HEAD:xllm/core/util/model_config_utils.h
+#include <filesystem>
+#include <optional>
+#include <string>
+
+namespace xllm {
+
+class JsonReader;
+
+namespace util {
+
+std::string get_model_type(const JsonReader& reader,
+                           const std::filesystem::path& model_path,
+                           std::optional<std::string> backend = std::nullopt);
+
+std::string get_model_type(const std::filesystem::path& model_path,
+                           std::optional<std::string> backend = std::nullopt);
+========
 #include <cstdint>
 
 namespace xllm {
@@ -33,5 +51,7 @@ struct Usage {
   // the number of prompt tokens served from prefix cache.
   int32_t num_cached_tokens = 0;
 };
+>>>>>>>> multibatch:xllm/core/framework/request/usage.h
 
+}  // namespace util
 }  // namespace xllm

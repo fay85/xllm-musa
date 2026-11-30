@@ -13,34 +13,27 @@ cc_library(
 )
 
 cc_library(
-  NAME
+  NAME 
     block
   HDRS
     block.h
     block_manager.h
-    embedding_block_manager.h
+    single_block_manager.h
     block_manager_pool.h
-    linear_state_block_manager.h
     block_manager_impl.h
     concurrent_block_manager_impl.h
     hierarchy_block_manager_pool.h
     sliding_window_block_manager.h
     composite_block_manager.h
-    $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_cache_policy.h>
-    $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_transfer.h>
-  SRCS
+  SRCS 
     block.cpp
-    embedding_block_manager.cpp
+    single_block_manager.cpp
     block_manager_pool.cpp
-    $<$<BOOL:${USE_MUSA}>:block_manager_pool_pd.cpp>
-    linear_state_block_manager.cpp
     concurrent_block_manager_impl.cpp
     block_manager_impl.cpp
     hierarchy_block_manager_pool.cpp
     sliding_window_block_manager.cpp
     composite_block_manager.cpp
-    $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_cache_policy.cpp>
-    $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_transfer.cpp>
   DEPS
     :block_utils
     $<$<BOOL:${USE_NPU}>:torch_npu>
@@ -48,8 +41,6 @@ cc_library(
     :request
     :common
     :prefix_cache
-    :kv_cache
-    :kv_transfer_completion
     glog::glog
     Boost::serialization
     SMHasherSupport

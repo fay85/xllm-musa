@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -32,7 +32,7 @@ SequencesGroup::SequencesGroup(const std::string& prompt,
                                const std::vector<int32_t>& prompt_tokens,
                                const torch::Tensor& input_embedding,
                                const MMData& mm_data,
-                               SequenceParams sequence_params)
+                               const SequenceParams& sequence_params)
     : prompt_(prompt),
       prompt_tokens_(prompt_tokens),
       input_embedding_(input_embedding),
@@ -244,12 +244,6 @@ void SequencesGroup::process_beam_search(bool force_requested_result_size) {
 
   std::vector<BeamSourceInfo> source_infos;
   source_infos.reserve(sequences_.size());
-  const bool restore_json_states =
-      sequences_.front()->json_object_state() != nullptr;
-  std::vector<JsonObjectGrammarSnapshot> source_json_states;
-  if (restore_json_states) {
-    source_json_states.reserve(sequences_.size());
-  }
 
   auto build_source_info = [&](Sequence* seq) {
     BeamSourceInfo source_info;
@@ -267,16 +261,10 @@ void SequencesGroup::process_beam_search(bool force_requested_result_size) {
       source_info.generated_token_ids.push_back(token_ids[token_idx]);
       source_info.generated_logprobs.push_back(log_probs[token_idx]);
     }
-    source_info.src_blocks.assign(seq->kv_state().blocks(BlockType::KV).begin(),
-                                  seq->kv_state().blocks(BlockType::KV).end());
+    source_info.src_blocks.assign(seq->kv_state().kv_blocks().begin(),
+                                  seq->kv_state().kv_blocks().end());
 
     source_infos.emplace_back(std::move(source_info));
-    if (restore_json_states) {
-      const JsonObjectGrammarState* json_state = seq->json_object_state();
-      CHECK(json_state != nullptr)
-          << "beam sequences in one request must share JSON grammar state";
-      source_json_states.emplace_back(json_state->snapshot());
-    }
   };
 
   for (size_t seq_index = 0; seq_index < sequences_.size(); ++seq_index) {
@@ -374,11 +362,11 @@ void SequencesGroup::process_beam_search(bool force_requested_result_size) {
     CHECK_LT(candidate.source_index, sequences_.size());
     CHECK(sequences_[candidate.source_index] != nullptr);
     if (i < existing_size) {
-      replacement_sequences[i] = std::make_unique<Sequence>(
-          *sequences_[candidate.source_index], /*index=*/i);
+      replacement_sequences[i] =
+          std::make_unique<Sequence>(*sequences_[candidate.source_index]);
     } else {
-      tail_sequences.emplace_back(std::make_unique<Sequence>(
-          *sequences_[candidate.source_index], /*index=*/i));
+      tail_sequences.emplace_back(
+          std::make_unique<Sequence>(*sequences_[candidate.source_index]));
     }
   }
 
@@ -420,18 +408,6 @@ void SequencesGroup::process_beam_search(bool force_requested_result_size) {
                                 : 0.0f;
       }
       next_seq->update_token(token_idx, new_token);
-    }
-    if (restore_json_states) {
-      JsonObjectGrammarSnapshot final_json_state =
-          source_json_states[candidate.source_index];
-      if (candidate.override_last_token) {
-        CHECK(!final_json_state.token_ids.empty())
-            << "beam JSON state has no token for candidate replacement";
-        final_json_state.token_ids.back() = candidate.last_token_id;
-      }
-      if (!next_seq->restore_json_object_state(final_json_state)) {
-        continue;
-      }
     }
     next_seq->logprob_state()->set_acc_logprob(candidate.logprob_sum);
     next_seq->logprob_state()->set_last_acc_token_idx(next_seq->num_tokens());
@@ -483,7 +459,6 @@ void SequencesGroup::generate_multi_round_output(
     out.text = tokenizer.decode(Slice<int32_t>{gen_ids.data(), gen_ids.size()},
                                 sequence_params_.skip_special_tokens);
     out.token_ids = std::move(gen_ids);
-    out.generated_token_count = out.token_ids.size();
     std::vector<LogProb> log_probs;
     log_probs.resize(1);
     log_probs[0].logprob = rank[i].first;

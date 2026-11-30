@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -37,45 +37,27 @@ DECLARE_string(model);
 
 DECLARE_string(backend);
 
-DECLARE_string(model_impl);
-
-DECLARE_bool(use_ctc);
-
-DECLARE_string(python_model_path);
-
 DECLARE_string(task);
 
-DECLARE_int32(capture_hidden_state_layer);
+DECLARE_string(devices);
 
-DECLARE_bool(enable_return_embedding_modality_tags);
+DECLARE_int32(device_id);
 
 DECLARE_int32(limit_image_per_prompt);
-DECLARE_string(mm_args);
-
-DECLARE_int32(fps_min_frames);
-DECLARE_int32(fps_max_frames);
-DECLARE_int32(video_max_token_num);
 
 DECLARE_string(mm_download_headers);
-
-DECLARE_string(engram_config);
-DECLARE_bool(enable_swa_bounded_replay);
 
 // --- kvcache config ---
 DECLARE_int32(block_size);
 DECLARE_int64(max_cache_size);
 DECLARE_double(max_memory_utilization);
 DECLARE_string(kv_cache_dtype);
-DECLARE_string(indexer_cache_dtype);
-DECLARE_int64(max_linear_state_cache_slots);
 
 DECLARE_bool(enable_prefix_cache);
 
 DECLARE_bool(enable_in_batch_prefix_cache);
 
 DECLARE_int64(max_encoder_cache_size);
-
-DECLARE_int64(max_processor_cache_items);
 
 DECLARE_uint32(xxh3_128bits_seed);
 
@@ -88,16 +70,13 @@ DECLARE_int32(max_tokens_per_chunk_for_prefill);
 // --- speculative inference config ---
 DECLARE_string(draft_model);
 
+DECLARE_string(draft_devices);
+
 DECLARE_int32(num_speculative_tokens);
 
 DECLARE_string(speculative_algorithm);
 
-DECLARE_string(draft_sampling_mode);
-
-DECLARE_bool(enable_mtp_draft_body_tp1);
-DECLARE_bool(enable_adaptive_speculative_decode);
-
-DECLARE_double(adaptive_speculative_min_gain);
+DECLARE_bool(enable_opt_validate_probs);
 
 DECLARE_int32(speculative_suffix_cache_max_depth);
 
@@ -124,19 +103,13 @@ DECLARE_int32(ep_size);
 
 DECLARE_int32(cp_size);
 
-DECLARE_int32(layerwise_split_size);
-
-DECLARE_int32(kv_split_size);
-
 DECLARE_int64(tp_size);
 
 DECLARE_int64(sp_size);
 
 DECLARE_int64(cfg_size);
 
-DECLARE_int64(vae_size);
-
-DECLARE_int64(text_encoder_tp_size);
+DECLARE_bool(enable_prefill_sp);
 
 DECLARE_bool(enable_mm_encoder_dp);
 
@@ -153,11 +126,7 @@ DECLARE_int32(redundant_experts_num);
 
 DECLARE_int64(eplb_update_interval);
 
-DECLARE_double(eplb_min_peak_load_improvement);
-
-DECLARE_string(eplb_policy_kind);
-
-DECLARE_bool(eplb_use_decode_only_load);
+DECLARE_double(eplb_update_threshold);
 
 DECLARE_int32(expert_parallel_degree);
 
@@ -167,23 +136,23 @@ constexpr int32_t kGraphExecutorLogVerboseLevel = 50;
 
 DECLARE_bool(enable_graph);
 
-DECLARE_bool(disable_graph_warmup);
-
-DECLARE_bool(enable_graph_double_buffer);
-
 DECLARE_bool(enable_graph_mode_decode_no_padding);
 
 DECLARE_bool(enable_prefill_piecewise_graph);
+
+#if defined(USE_CUDA)
+DECLARE_bool(enable_mate_gdn_prefill);
+
+DECLARE_bool(enable_mate_gdn_decode);
+
+DECLARE_bool(enable_fused_gdn_decode);
+#endif
 
 DECLARE_bool(enable_graph_vmm_pool);
 
 DECLARE_int32(max_tokens_for_graph_mode);
 
 DECLARE_int32(acl_graph_decode_batch_size_limit);
-
-DECLARE_string(python_graph_backend);
-
-DECLARE_bool(enable_fia_decode);
 
 DECLARE_bool(enable_chunked_prefill);
 
@@ -199,6 +168,8 @@ DECLARE_bool(enable_pd_ooc);
 DECLARE_int32(disagg_pd_port);
 
 DECLARE_string(instance_role);
+
+DECLARE_string(kv_cache_transfer_type);
 
 DECLARE_string(kv_cache_transfer_mode);
 
@@ -240,7 +211,7 @@ DECLARE_int32(max_decode_token_per_sequence);
 
 DECLARE_string(priority_strategy);
 
-DECLARE_bool(enable_mix_batch);
+DECLARE_bool(use_mix_scheduler);
 
 DECLARE_bool(enable_online_preempt_offline);
 
@@ -256,17 +227,15 @@ DECLARE_uint32(prefetch_timeout);
 
 DECLARE_uint32(prefetch_batch_size);
 
-DECLARE_uint32(prefetch_valid_blocks_per_batch);
-
 DECLARE_uint32(layers_wise_copy_batchs);
 
 DECLARE_double(host_blocks_factor);
 
 DECLARE_bool(enable_kvcache_store);
 
-DECLARE_string(store_protocol);
+DECLARE_bool(enable_cache_upload);
 
-DECLARE_string(store_rdma_devices);
+DECLARE_string(store_protocol);
 
 DECLARE_string(store_master_server_address);
 
@@ -388,35 +357,13 @@ DECLARE_int64(dit_cache_start_blocks);
 
 DECLARE_int64(dit_cache_end_blocks);
 
-DECLARE_bool(dit_sp_communication_overlap);
+DECLARE_int64(dit_sp_communication_overlap);
 
 DECLARE_int64(dit_generation_image_area_max);
 
 DECLARE_int64(dit_vae_image_size);
 
 DECLARE_bool(dit_debug_print);
-
-DECLARE_bool(dit_enable_vae_tiling);
-
-DECLARE_int64(dit_vae_tail_chunk_frames);
-
-DECLARE_bool(dit_enable_text_encoder);
-
-DECLARE_bool(dit_sparse_attention_enabled);
-
-DECLARE_double(dit_sparse_attention_sparsity);
-
-DECLARE_int64(dit_sparse_attention_pool_size);
-
-DECLARE_int64(dit_sparse_attention_sparse_start_step);
-
-DECLARE_string(dit_sparse_attention_version);
-
-DECLARE_int64(dit_sparse_attention_mask_refresh_steps);
-
-DECLARE_bool(dit_laser_attention_enabled);
-
-DECLARE_string(dit_h3_task_type);
 
 DECLARE_bool(use_audio_in_video);
 
@@ -433,39 +380,9 @@ DECLARE_int32(enable_fused_mc2);
 DECLARE_bool(enable_interlayer_addnorm);
 
 DECLARE_bool(enable_split_rmsnorm_rope);
-
-DECLARE_bool(enable_split_rmsnorm_rope_prefill);
-
-DECLARE_bool(enable_aclnn_matmul);
-
-DECLARE_bool(enable_aclnn_swiglu);
-
-DECLARE_bool(enable_dspark_native_sas);
-
-DECLARE_bool(enable_flashcomm1);
-
-DECLARE_int32(flashcomm1_min_prefill_tokens);
-
-DECLARE_bool(enable_mmrs_fusion);
-
-DECLARE_string(mmrs_comm_mode);
 #endif
 
 // --- chat template config ---
 DECLARE_bool(use_cpp_chat_template);
 
 DECLARE_int32(health_check_interval_ms);
-
-DECLARE_bool(enable_json_object_output);
-
-// --- verbose trace logging config ---
-DECLARE_bool(enable_verbose_trace_log);
-
-DECLARE_string(verbose_trace_log_path);
-
-DECLARE_int32(verbose_trace_log_max_size_mb);
-
-DECLARE_int32(verbose_trace_log_max_files);
-
-// --- flux2 text encoder tokenizer config ---
-DECLARE_int32(max_sequence_length);

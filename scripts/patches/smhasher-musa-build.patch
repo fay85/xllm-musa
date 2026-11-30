@@ -1,0 +1,21 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 354c3ee..b5d9e54 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ project(SMHasher)
+ 
+-cmake_minimum_required(VERSION 2.4)
++cmake_minimum_required(VERSION 3.5)
+ 
+ set(CMAKE_BUILD_TYPE Release)
+ 
+@@ -48,3 +48,8 @@ target_link_libraries(
+   SMHasher
+   SMHasherSupport
+ )
++
++if(USE_CUDA AND XLLM_TORCH_MUSA)
++  target_compile_options(SMHasherSupport PRIVATE -Wno-register)
++  target_compile_options(SMHasher PRIVATE -Wno-register)
++endif()

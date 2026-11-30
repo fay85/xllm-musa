@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,8 +20,6 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "core/common/types.h"
-
 namespace xllm {
 
 class WorkerServer;
@@ -32,16 +30,19 @@ class SpawnWorkerServer final {
                              int32_t local_rank,
                              int32_t global_rank,
                              int32_t world_size,
+                             int32_t dp_size,
+                             int32_t ep_size,
+                             int32_t cp_size,
                              int32_t device_idx,
                              int32_t num_decoding_tokens,
                              int32_t block_size,
-                             const std::string& indexer_cache_dtype,
                              int32_t max_tokens_per_batch,
                              int32_t max_seqs_per_batch,
                              bool enable_shm,
                              uint64_t input_shm_size,
                              uint64_t output_shm_size,
                              bool is_local,
+                             bool enable_prefill_sp,
                              const std::string& task_type,
                              const std::string& worker_type,
                              bool enable_speculative_decode,
@@ -55,18 +56,7 @@ class SpawnWorkerServer final {
                              bool enable_prefill_piecewise_graph,
                              int32_t max_tokens_for_graph_mode,
                              int64_t max_encoder_cache_size,
-                             int32_t dp_size,
-                             int32_t tp_size,
-                             int32_t sp_size,
-                             int32_t cfg_size,
-                             int32_t text_encoder_tp_size,
-                             int32_t cp_size,
-                             int32_t ep_size,
-                             const InstanceRole& instance_role,
-                             bool enable_mtp_draft_body_tp1,
-                             const std::string& draft_sampling_mode,
-                             int32_t kv_split_size,
-                             int32_t comm_buffer_offset = 0);
+                             bool enable_schedule_overlap);
 
   ~SpawnWorkerServer();
 

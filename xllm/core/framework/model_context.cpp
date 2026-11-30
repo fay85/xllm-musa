@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,7 +20,6 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "core/framework/config/execution_config.h"
 #include "platform/device.h"
-#include "platform/platform.h"
 #include "util/env_var.h"
 #if defined(USE_NPU)
 #ifdef TORCH_HIGHER_THAN_PTA6
@@ -56,9 +55,7 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
     : parallel_args_(input_parallel_args),
       model_args_(model_args),
       quant_args_(quant_args),
-      tensor_options_(tensor_options),
-      stream_registry_(
-          std::make_shared<ModelStreamRegistry>(tensor_options.device())) {
+      tensor_options_(tensor_options) {
 #if defined(USE_NPU)
   int32_t device_id = tensor_options.device().index();
   aclError ret = aclrtSetDevice(device_id);
@@ -83,8 +80,6 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
       model_args_(model_args),
       quant_args_(quant_args),
       tensor_options_(tensor_options),
-      stream_registry_(
-          std::make_shared<ModelStreamRegistry>(tensor_options.device())),
       context_(context) {}
 #endif
 
@@ -100,25 +95,6 @@ ModelContext ModelContext::with_parallel_args(
 #endif
   derived.model_id_ = model_id_;
   derived.optimization_config_ = optimization_config_;
-  derived.speculative_runtime_config_ = speculative_runtime_config_;
-  derived.flash_comm1_options_ = flash_comm1_options_;
-  derived.stream_registry_ = stream_registry_;
-  return derived;
-}
-
-ModelContext ModelContext::with_quant_args(const QuantArgs& quant_args) const {
-#if defined(USE_NPU)
-  ModelContext derived(
-      parallel_args_, model_args_, quant_args, tensor_options_, context_);
-  derived.atb_workspace_ = atb_workspace_;
-#else
-  ModelContext derived(
-      parallel_args_, model_args_, quant_args, tensor_options_);
-#endif
-  derived.model_id_ = model_id_;
-  derived.speculative_runtime_config_ = speculative_runtime_config_;
-  derived.stream_registry_ = stream_registry_;
-  derived.derive_optimization_config();
   return derived;
 }
 
@@ -127,17 +103,10 @@ void ModelContext::derive_optimization_config() {
   optimization_config_.enable_fused_spec_kernel = false;
   optimization_config_.enable_fused_mla_kernel = false;
   optimization_config_.enable_fused_indexer_qk = false;
-  optimization_config_.enable_spec_token_broadcast = false;
 
   // determine whether to enable fused kernel based on backend
-  if (Platform::is_npu()) {
-    // Unify speculative sampling results across TP ranks to guard against
-    // per-rank RNG divergence under enable_schedule_overlap.
-    optimization_config_.enable_spec_token_broadcast = true;
-  } else if (Platform::is_dcu()) {
-    // DCU currently uses the unfused speculative sampling path.
-    optimization_config_.enable_fused_spec_kernel = false;
-  } else if (Platform::is_mlu()) {
+  std::string backend = Device::type_str();
+  if (backend == "mlu") {
     // TODO: enable fused spec kernel for mlu backend
     // The current implementation of fused spec kernel is not stable.
     optimization_config_.enable_fused_spec_kernel = false;
@@ -147,9 +116,6 @@ void ModelContext::derive_optimization_config() {
     // The current implementation of fused indexer qk is missing the
     //  weights and bias loading.
     optimization_config_.enable_fused_indexer_qk = true;
-    // Unify speculative sampling results across TP ranks to guard against
-    // per-rank RNG divergence.
-    optimization_config_.enable_spec_token_broadcast = true;
   }
 }
 

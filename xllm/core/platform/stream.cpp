@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -35,52 +35,18 @@ PlatformStream get_stream_from_pool() {
 }
 #elif defined(USE_MLU)
 PlatformStream get_stream_from_pool() { return torch_mlu::getStreamFromPool(); }
-#elif defined(USE_CUDA) || defined(USE_ILU)
+#elif (defined(USE_CUDA) || defined(USE_ILU)) && !defined(XLLM_TORCH_MUSA)
 PlatformStream get_stream_from_pool() { return c10::cuda::getStreamFromPool(); }
-#elif defined(USE_MUSA)
+#elif defined(USE_CUDA) || defined(USE_MUSA)
 PlatformStream get_stream_from_pool() { return c10::musa::getStreamFromPool(); }
 #elif defined(USE_DCU)
 PlatformStream get_stream_from_pool() { return c10::hip::getStreamFromPool(); }
 #endif
 
-PlatformStream get_stream_from_pool(const c10::Device& device) {
-#if defined(USE_MLU)
-  return torch_mlu::getStreamFromPool(
-      /*isHighPriority=*/false, device.index());
-#else
-  static_cast<void>(device);
-  return get_stream_from_pool();
-#endif
-}
-
 }  // namespace
-
-bool StreamEvent::synchronize() {
-#if defined(USE_NPU)
-  const aclError ret = aclrtSynchronizeEvent(npu_event_);
-  if (ret != ACL_SUCCESS) {
-    LOG(ERROR) << "Failed to synchronize NPU event: " << ret;
-    return false;
-  }
-  return true;
-#else
-  try {
-    c10_event_.synchronize();
-    return true;
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "Failed to synchronize event: " << e.what();
-  } catch (...) {
-    LOG(ERROR) << "Failed to synchronize event: unknown exception";
-  }
-  return false;
-#endif
-}
 
 Stream::Stream(const int32_t timeout)
     : stream_(get_stream_from_pool()), timeout_(timeout) {}
-
-Stream::Stream(const c10::Device& device, const int32_t timeout)
-    : stream_(get_stream_from_pool(device)), timeout_(timeout) {}
 
 Stream::Stream(PlatformStream stream, const int32_t timeout)
     : stream_(stream), timeout_(timeout) {}
@@ -96,15 +62,6 @@ int Stream::synchronize() const {
 
 c10::StreamGuard Stream::set_stream_guard() const {
   return c10::StreamGuard(to_c10_stream(stream_));
-}
-
-void Stream::wait_event(const c10::Event& event) {
-#if defined(USE_CUDA) || defined(USE_ILU) || defined(USE_MUSA)
-  const c10::Stream& current_c10_stream = stream_;
-#else
-  c10::Stream current_c10_stream = stream_.unwrap();
-#endif
-  event.block(current_c10_stream);
 }
 
 void Stream::wait_stream(const Stream& other_stream) {
@@ -150,14 +107,6 @@ StreamEventPtr Stream::record_event() const {
   }
   return nullptr;
 #endif
-}
-
-StreamEventPtr Stream::record_event_or_sync() const {
-  StreamEventPtr event = record_event();
-  if (event == nullptr) {
-    synchronize();
-  }
-  return event;
 }
 
 bool Stream::wait_event(const StreamEventPtr& event) const {
@@ -210,8 +159,10 @@ std::ostream& operator<<(std::ostream& os, const Stream& stream) {
   // MLUStream output: device index and stream id
   os << "MLUStream[device=" << stream.stream_.device_index()
      << ", stream_id=" << stream.stream_.id() << "]";
-#elif defined(USE_MUSA) || defined(USE_CUDA) || defined(USE_ILU) || \
-    defined(USE_DCU)
+#elif (defined(USE_CUDA) || defined(USE_ILU)) && !defined(XLLM_TORCH_MUSA)
+  // For CUDA, use the existing operator<< from c10::cuda::CUDAStream
+  os << stream.stream_;
+#elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   os << stream.stream_;
 #else
   os << "UnknownStream";

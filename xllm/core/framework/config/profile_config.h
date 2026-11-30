@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -76,7 +76,7 @@ class ProfileConfig final {
   PROPERTY(bool, enable_forward_interruption) = false;
 
   // Whether to enable the online timeline profiling endpoints
-  // (/start_profile and /stop_profile). Supported on CUDA and NPU.
+  // (/start_profile and /stop_profile). CUDA only for now.
   PROPERTY(bool, enable_online_profile) = false;
 
   // Online profiling backend. "torch" (default) records CPU+CUDA activities
@@ -85,10 +85,6 @@ class ProfileConfig final {
   // "cuda" only toggles the CUDA profiler capture range
   // (cudaProfilerStart/Stop) and requires launching the server under nsys with
   // --capture-range=cudaProfilerApi to record a trace.
-  // On NPU, "torch" instead drives torch_npu.profiler.profile so /stop_profile
-  // lands a *_ascend_pt/ directory under profile_dir containing
-  // ASCEND_PROFILER_OUTPUT/*.csv that torch_npu.profiler.profiler.analyse()
-  // consumes.
   PROPERTY(std::string, profile_backend) = "torch";
 
   // Directory the "torch" backend writes timeline traces to. Empty means the

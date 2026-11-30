@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,19 +15,13 @@ limitations under the License.
 
 #pragma once
 
-#include <memory>
-#include <mutex>
 #include <string>
-#include <vector>
 
-#include "core/framework/multimodal/mm_data_item.h"
 #include "runtime/forward_shared_memory_manager.h"
 #include "runtime/worker.h"
 #include "worker.pb.h"
 
 namespace xllm {
-
-class WorkerPrefetchSession;
 
 class WorkerService : public proto::DistributeWorker {
  public:
@@ -70,12 +64,6 @@ class WorkerService : public proto::DistributeWorker {
                        proto::Status* response,
                        ::google::protobuf::Closure* done) override;
 
-  void SetSpeculativeValidateTimePredictor(
-      ::google::protobuf::RpcController* controller,
-      const proto::SpeculativeValidateTimePredictor* request,
-      proto::Status* response,
-      ::google::protobuf::Closure* done) override;
-
   void AllocateKVCacheWithTransfer(
       ::google::protobuf::RpcController* controller,
       const proto::AllocateKVCacheRequest* req,
@@ -93,7 +81,7 @@ class WorkerService : public proto::DistributeWorker {
                       ::google::protobuf::Closure* done) override;
 
   void PrefetchFromStorage(google::protobuf::RpcController* controller,
-                           const proto::PrefetchRequest* req,
+                           const proto::BlockTransferInfos* req,
                            proto::Status* resp,
                            google::protobuf::Closure* done) override;
 
@@ -137,11 +125,6 @@ class WorkerService : public proto::DistributeWorker {
                                  proto::ActivationMemory* resp,
                                  ::google::protobuf::Closure* done) override;
 
-  void UpdateWeights(::google::protobuf::RpcController* controller,
-                     const proto::UpdateWeightsRequest* req,
-                     proto::Status* resp,
-                     ::google::protobuf::Closure* done);
-
   void Sleep(::google::protobuf::RpcController* controller,
              const proto::SleepRequest* req,
              proto::Status* resp,
@@ -163,38 +146,24 @@ class WorkerService : public proto::DistributeWorker {
                    ::google::protobuf::Closure* done) override;
 
  private:
-  friend class WorkerServiceTestPeer;
-
   void step(ForwardInput& fwd_input,
             torch::Tensor& next_tokens,
             torch::Tensor& logprobs,
             torch::Tensor& top_tokens,
             torch::Tensor& top_logprobs,
             torch::Tensor& embeddings,
-            std::vector<std::vector<torch::Tensor>>& mm_embeddings,
-            std::vector<SpeculativeTokenStats>& speculative_token_stats,
+            std::vector<torch::Tensor>& mm_embeddings,
             std::vector<torch::Tensor>& dit_images,
-            std::vector<std::string>& dit_text_output,
-            std::vector<torch::Tensor>& dit_audio,
             torch::Tensor& expert_load_data,
-            int64_t& prepared_token,
+            int32_t& prepared_layer_id,
             torch::Tensor& src_seq_idxes,
             torch::Tensor& out_tokens,
-            torch::Tensor& out_logprobs,
-            std::vector<JsonObjectOutputError>& json_object_errors,
-            std::vector<std::string>& failed_request_ids,
-            std::vector<MMDict>& mm_dict_vec);
-  std::vector<SpeculativeTokenStats> record_speculative_metrics_from_output(
-      const torch::Tensor& next_tokens,
-      const std::vector<SpeculativeTokenStats>& output_stats,
-      bool is_graph_warmup,
-      bool defer_block_metrics = false);
+            torch::Tensor& out_logprobs);
   DISALLOW_COPY_AND_ASSIGN(WorkerService);
 
  private:
   // runtime options
   runtime::Options options_;
-  std::vector<std::string> speculative_position_labels_;
 
   bool initialized_;
 
@@ -206,17 +175,11 @@ class WorkerService : public proto::DistributeWorker {
 
   std::unique_ptr<std::thread> polling_thread_;
 
-  std::mutex prefetch_mutex_;
-  std::vector<std::weak_ptr<WorkerPrefetchSession>> prefetch_sessions_;
-
-  // Producers drain before the stats pool; all pools drain before worker_.
-  // Null unless XLLM_STORE_PREFETCH_STATS is enabled.
-  std::unique_ptr<ThreadPool> prefetch_stats_threadpool_;
-  std::unique_ptr<ThreadPool> copy_threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/5,
-      /*cpu_binding=*/false,
-      /*pool_name=*/"WorkerService.copy");
   std::unique_ptr<ThreadPool> threadpool_;
+
+  ThreadPool copy_threadpool_{/*num_threads=*/5,
+                              /*cpu_binding=*/false,
+                              /*pool_name=*/"WorkerService.copy"};
 };
 
 }  // namespace xllm

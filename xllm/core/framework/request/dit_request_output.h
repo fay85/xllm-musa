@@ -1,11 +1,11 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -31,17 +31,11 @@ struct DiTGenerationOutput {
   // the index of the sequence in the request.
   size_t index;
 
-  // the generated image as encoded image bytes.
+  // the generated image/video as base64-encoded data.
   std::string image;
-
-  // the generated video as encoded video bytes.
-  std::string video;
 
   // the generated audio as raw WAV bytes (audio models only).
   std::string audio;
-
-  // the generated text (text diffusion models like Cola-DLM).
-  std::string text;
 
   // the height of the generated image/video.
   int32_t height;
@@ -49,12 +43,8 @@ struct DiTGenerationOutput {
   // the width of the generated image/video.
   int32_t width;
 
-  // seed used for generation (only valid when seed_is_set is true).
-  int64_t seed = 0;
-
-  // True when the client explicitly requested a seed (omit in API response when
-  // false so stochastic runs are not reported as seed=0).
-  bool seed_is_set = false;
+  // seed used for generation.
+  int64_t seed;
 
   // number of video frames
   int32_t num_frames = 0;

@@ -1,11 +1,11 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -25,7 +25,6 @@ limitations under the License.
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/execution_config.h"
 #include "core/platform/device.h"
-#include "core/util/model_config_utils.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "runtime/worker.h"
@@ -85,9 +84,6 @@ bool DiTEngine::init() {
 
 bool DiTEngine::init_model() {
   const std::string& model_path = options_.model_path();
-  // The engine only stores the top-level pipeline identity. Component args
-  // remain in each worker's DiTModelContext.
-  args_.model_type() = util::get_model_type(model_path, "dit");
 
   // init model for each worker in parallel
   // multiple workers, call async init
@@ -121,9 +117,9 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
   }
 
   Timer timer;
+  auto dit_forward_input = batches[0].prepare_forward_input();
   ForwardInput forward_input;
-  forward_input.input_params.dit_forward_input.emplace(
-      batches[0].prepare_forward_input());
+  forward_input.input_params.dit_forward_input = dit_forward_input;
   COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());
 
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
@@ -138,12 +134,10 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
   auto results = folly::collectAll(futures).get();
 
   // return the result from the driver
-  CHECK(results.front().hasValue()) << "DiT driver execution failed";
-  auto forward_output = std::move(results.front().value());
-  CHECK(forward_output.has_value()) << "DiT driver returned no output";
-  DiTForwardOutput output = std::move(forward_output->dit_forward_output);
-  batches[0].process_forward_output(output);
-  return output;
+  auto forward_output = results.front().value();
+  DCHECK(forward_output.has_value()) << "Failed to execute model";
+  batches[0].process_forward_output(forward_output.value().dit_forward_output);
+  return forward_output.value().dit_forward_output;
 }
 
 std::vector<int64_t> DiTEngine::get_active_activation_memory() const {

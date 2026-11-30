@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -53,26 +53,14 @@ class DiTConfig final {
          "dit_cache_end_blocks",
          "dit_sp_communication_overlap",
          "dit_debug_print",
-         "dit_laser_attention_enabled",
-         "dit_h3_task_type",
          "dit_generation_image_area_max",
-         "dit_vae_image_size",
-         "dit_enable_vae_tiling",
-         "dit_vae_tail_chunk_frames",
-         "dit_enable_text_encoder",
-         "dit_sparse_attention_enabled",
-         "dit_sparse_attention_sparsity",
-         "dit_sparse_attention_pool_size",
-         "dit_sparse_attention_sparse_start_step",
-         "dit_sparse_attention_version",
-         "dit_sparse_attention_mask_refresh_steps",
-         "max_sequence_length"}};
+         "dit_vae_image_size"}};
     return kOptionCategory;
   }
 
   PROPERTY(int32_t, max_requests_per_batch) = 1;
 
-  PROPERTY(std::string, dit_cache_policy) = "None";
+  PROPERTY(std::string, dit_cache_policy) = "TaylorSeer";
 
   PROPERTY(int64_t, dit_cache_warmup_steps) = 0;
 
@@ -90,37 +78,13 @@ class DiTConfig final {
 
   PROPERTY(int64_t, dit_cache_end_blocks) = 5;
 
-  PROPERTY(bool, dit_sp_communication_overlap) = true;
+  PROPERTY(int64_t, dit_sp_communication_overlap) = 1;
 
   PROPERTY(bool, dit_debug_print) = false;
-
-  PROPERTY(bool, dit_laser_attention_enabled) = false;
-
-  PROPERTY(std::string, dit_h3_task_type) = "fl2va";
 
   PROPERTY(int64_t, dit_generation_image_area_max) = 0;
 
   PROPERTY(int64_t, dit_vae_image_size) = 1048576;
-
-  PROPERTY(bool, dit_enable_vae_tiling) = false;
-
-  PROPERTY(int64_t, dit_vae_tail_chunk_frames) = 0;
-
-  PROPERTY(bool, dit_enable_text_encoder) = true;
-
-  PROPERTY(bool, dit_sparse_attention_enabled) = false;
-
-  PROPERTY(double, dit_sparse_attention_sparsity) = 0.5;
-
-  PROPERTY(int64_t, dit_sparse_attention_pool_size) = 128;
-
-  PROPERTY(int64_t, dit_sparse_attention_sparse_start_step) = 0;
-
-  PROPERTY(std::string, dit_sparse_attention_version) = "rain_fusion";
-
-  PROPERTY(int64_t, dit_sparse_attention_mask_refresh_steps) = 1;
-
-  PROPERTY(int32_t, max_sequence_length) = 0;
 };
 
 }  // namespace xllm

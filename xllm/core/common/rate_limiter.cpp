@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -24,27 +24,31 @@ limitations under the License.
 namespace xllm {
 
 bool RateLimiter::is_limited() {
-  const int32_t max =
+  int32_t num_requests =
+      num_concurrent_requests_.load(std::memory_order_relaxed);
+  const int32_t max_concurrent_requests =
       ::xllm::ServiceConfig::get_instance().max_concurrent_requests();
-  int32_t expected = num_concurrent_requests_.load(std::memory_order_relaxed);
+
+  // Admission must be one atomic check-and-increment operation.  A separate
+  // load followed by fetch_add lets several request threads observe the same
+  // free slot and all exceed max_concurrent_requests.
   while (true) {
-    // Check if sleeping.
-    if (expected == kSleeping) {
+    if (num_requests == kSleeping) {
       return true;
     }
-    // Check rate limit.
-    if (max > 0 && expected >= max) {
+    if (max_concurrent_requests > 0 &&
+        num_requests >= max_concurrent_requests) {
       COUNTER_INC(server_request_total_limit);
       return true;
     }
-    // Atomic check+increment. On CAS failure, `expected` is refreshed and we
-    // retry (re-checking the sleep/limit conditions above with the new value).
+
+    const int32_t admitted_requests = num_requests + 1;
     if (num_concurrent_requests_.compare_exchange_weak(
-            expected,
-            expected + 1,
+            num_requests,
+            admitted_requests,
             std::memory_order_acq_rel,
             std::memory_order_relaxed)) {
-      GAUGE_SET(num_concurrent_requests, expected + 1);
+      GAUGE_SET(num_concurrent_requests, admitted_requests);
       return false;
     }
   }
@@ -52,6 +56,13 @@ bool RateLimiter::is_limited() {
 
 void RateLimiter::decrease_one_request() {
   num_concurrent_requests_.fetch_sub(1, std::memory_order_relaxed);
+  GAUGE_SET(num_concurrent_requests,
+            num_concurrent_requests_.load(std::memory_order_relaxed));
+}
+
+void RateLimiter::decrease_requests(size_t decrease_requests_num) {
+  num_concurrent_requests_.fetch_sub(decrease_requests_num,
+                                     std::memory_order_relaxed);
   GAUGE_SET(num_concurrent_requests,
             num_concurrent_requests_.load(std::memory_order_relaxed));
 }

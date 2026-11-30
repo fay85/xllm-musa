@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -27,7 +27,6 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/multimodal_config.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
@@ -67,18 +66,11 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
   auto flatten_positions = input.positions.to(device_);
   auto params = input.input_params.to(device_);
   auto sampling_params = input.sampling_params.to(device_, dtype_);
+
   // call model executor forward to get hidden states
   auto model_output = model_executor_->forward(
       flatten_tokens, flatten_positions, kv_caches_, params);
-  torch::Tensor hidden_states;
-  if (ModelConfig::get_instance().capture_hidden_state_layer() >= 0) {
-    CHECK(model_output.aux_hidden_states.defined())
-        << "Captured hidden states are required but the model did not return "
-           "aux_hidden_states";
-    hidden_states = model_output.aux_hidden_states;
-  } else {
-    hidden_states = model_output.hidden_states;
-  }
+  auto hidden_states = model_output.hidden_states;
   ret = device_.synchronize_default_stream();
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
@@ -91,26 +83,26 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
   SampleOutput sample_output;
   if (sampling_params.selected_token_idxes.defined() &&
       input.sampling_params.is_embeddings) {
+    auto embeddings =
+        model_->pooler(hidden_states, sampling_params.selected_token_idxes);
+    sample_output.embeddings = embeddings;
     // split full embeddings and add them to mm_embeddings
     // so that the user could receive embeddings of images and texts
-    if (::xllm::MultimodalConfig::get_instance()
+    if (::xllm::ModelConfig::get_instance()
             .enable_return_mm_full_embeddings()) {
       auto q_seq_len_vec = input.input_params.attention.host.q_seq_lens;
-      torch::Tensor embeddings = hidden_states;
       sample_output.mm_embeddings.reserve(q_seq_len_vec.size());
       int32_t token_start_idx = 0;
       for (auto seq_len : q_seq_len_vec) {
-        auto seq_embed =
+        auto image_embed =
             embeddings.slice(0, token_start_idx, token_start_idx + seq_len);
-        sample_output.mm_embeddings.push_back({seq_embed});
+        sample_output.mm_embeddings.emplace_back(image_embed);
         token_start_idx += seq_len;
       }
-    } else {
-      torch::Tensor embeddings =
-          model_->pooler(hidden_states, sampling_params.selected_token_idxes);
-      sample_output.embeddings = embeddings;
     }
+
     output.sample_output = sample_output;
+    output.embedding = embeddings;
   }
   ret = device_.synchronize_default_stream();
   return output;

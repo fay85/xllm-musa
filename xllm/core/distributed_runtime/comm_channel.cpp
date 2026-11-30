@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,70 +16,24 @@ limitations under the License.
 #include "comm_channel.h"
 
 #include <brpc/controller.h>
-#include <brpc/policy/baidu_rpc_meta.pb.h>
 #include <glog/logging.h>
-#include <google/protobuf/io/coded_stream.h>
-#include <google/protobuf/wire_format_lite.h>
 
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <limits>
+#include <cstdlib>
+#include <future>
 
 #include "common/global_flags.h"
-#include "core/common/health_check_manager.h"
-#include "core/framework/config/execution_config.h"
 
 namespace xllm {
 namespace {
 
-uint64_t forward_rpc_envelope_size(uint64_t max_body_size) {
-  // ExecuteModel uses baidu_std without authentication, attachments, streams,
-  // or user fields. Bound every optional field its controller/BRPC can add,
-  // including tracing and baidu_std_protocol_deliver_timeout_ms.
-  brpc::policy::RpcMeta meta;
-  auto* request = meta.mutable_request();
-  const auto* service = proto::DistributeWorker::descriptor();
-  request->set_service_name(service->full_name());
-  request->set_method_name(service->FindMethodByName("ExecuteModel")->name());
-  request->set_trace_id(std::numeric_limits<int64_t>::min());
-  request->set_span_id(std::numeric_limits<int64_t>::min());
-  request->set_parent_span_id(std::numeric_limits<int64_t>::min());
-  request->set_timeout_ms(std::numeric_limits<int32_t>::max());
-  meta.set_correlation_id(std::numeric_limits<int64_t>::min());
-  meta.set_compress_type(brpc::COMPRESS_TYPE_NONE);
-
-  // ForwardInput wraps PackedForwardInput, which wraps the raw payload. Each
-  // length prefix is bounded by the body limit. The 12-byte PRPC header is
-  // outside BRPC's body_size and must not be included here.
-  using WireFormat = google::protobuf::internal::WireFormatLite;
-  const uint64_t length_size =
-      google::protobuf::io::CodedOutputStream::VarintSize64(max_body_size);
-  return meta.ByteSizeLong() +
-         WireFormat::TagSize(proto::ForwardInput::kPackedInputFieldNumber,
-                             WireFormat::TYPE_MESSAGE) +
-         WireFormat::TagSize(proto::PackedForwardInput::kPayloadFieldNumber,
-                             WireFormat::TYPE_BYTES) +
-         2 * length_size;
+bool dsv4_musa_model_trace_enabled() {
+  const char* env = std::getenv("XLLM_DSV4_MUSA_MODEL_TRACE");
+  return env != nullptr && std::string(env) != "0";
 }
 
 }  // namespace
 
 bool CommChannel::init_brpc(const std::string& server_address) {
-  // Transport capacity is fixed for this channel's lifetime, after flags have
-  // been parsed. Unknown capacity must fail before any input is dispatched.
-  std::string value;
-  CHECK(gflags::GetCommandLineOption("max_body_size", &value))
-      << "BRPC max_body_size must be registered before channel initialization";
-  // gflags has already validated the registered uint64 value. Protobuf's
-  // serialized message size must also fit its signed 32-bit size limit.
-  const uint64_t max_body_size = std::min<uint64_t>(
-      std::stoull(value), std::numeric_limits<int32_t>::max());
-  const uint64_t envelope_size = forward_rpc_envelope_size(max_body_size);
-  // input_size includes SHM control bytes absent from RPC, so retaining them
-  // in this budget leaves a small additional safety margin.
-  forward_input_limit_ =
-      max_body_size > envelope_size ? max_body_size - envelope_size : 0;
   options_.connection_type = "pooled";
   options_.timeout_ms = -1;
   options_.connect_timeout_ms = -1;
@@ -143,24 +97,6 @@ bool CommChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
     return false;
   }
 
-  return true;
-}
-
-bool CommChannel::set_speculative_validate_time_predictor(
-    const SpeculativeProfileRegistry::ValidateTimePredictor& predictor) {
-  proto::SpeculativeValidateTimePredictor request;
-  request.set_intercept_ms(predictor.intercept_ms);
-  request.set_query_token_ms(predictor.query_token_ms);
-  request.set_query_prefix_ms(predictor.query_prefix_ms);
-
-  proto::Status s;
-  brpc::Controller cntl;
-  stub_->SetSpeculativeValidateTimePredictor(&cntl, &request, &s, nullptr);
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "SetSpeculativeValidateTimePredictor failed: "
-               << cntl.ErrorText();
-    return false;
-  }
   return true;
 }
 
@@ -317,18 +253,20 @@ bool CommChannel::estimate_kv_cache_capacity(int64_t& available_memory,
 bool CommChannel::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
+    const std::vector<uint64_t>& src_blocks,
+    const std::vector<uint64_t>& dst_blocks,
+    const std::vector<uint64_t>& src_linear_state_ids,
+    const std::vector<uint64_t>& dst_linear_state_ids) {
   proto::PullKVCacheRequest request;
   request.set_cluster_id(src_cluster_id);
   request.set_addr(src_addr);
 
-  for (const KVTransferMapping& mapping : mappings) {
-    proto::KVTransferMapping* proto_mapping = request.add_mappings();
-    proto_mapping->set_group_id(mapping.group_id);
-    ADD_VECTOR_TO_PROTO(proto_mapping->mutable_local_ids(), mapping.local_ids);
-    ADD_VECTOR_TO_PROTO(proto_mapping->mutable_remote_ids(),
-                        mapping.remote_ids);
-  }
+  ADD_VECTOR_TO_PROTO(request.mutable_src_blocks(), src_blocks);
+  ADD_VECTOR_TO_PROTO(request.mutable_dst_blocks(), dst_blocks);
+  ADD_VECTOR_TO_PROTO(request.mutable_src_linear_state_ids(),
+                      src_linear_state_ids);
+  ADD_VECTOR_TO_PROTO(request.mutable_dst_linear_state_ids(),
+                      dst_linear_state_ids);
 
   proto::Status s;
   brpc::Controller cntl;
@@ -399,17 +337,15 @@ void CommChannel::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   proto::BlockTransferInfos pb_block_transfer_info;
-  CHECK(block_transfer_info_to_proto(
-      batch_id, block_transfer_info, &pb_block_transfer_info))
-      << "Failed to serialize H2D transfer for batch_id=" << batch_id;
+  if (!block_transfer_info_to_proto(
+          batch_id, block_transfer_info, &pb_block_transfer_info)) {
+    LOG(ERROR) << "transfer_kv_blocks with batch id " << batch_id
+               << " fail: create proto fail!";
+    return;
+  }
   brpc::Controller cntl;
   proto::TransferStatus response;
   stub_->TransferBlocks(&cntl, &pb_block_transfer_info, &response, nullptr);
-  CHECK(!cntl.Failed()) << "H2D transfer registration RPC failed for batch_id="
-                        << batch_id << ": " << cntl.ErrorText();
-  CHECK_EQ(response.success_cnt(), block_transfer_info.size())
-      << "H2D transfer registration was not acknowledged for batch_id="
-      << batch_id;
 }
 
 bool CommChannel::sleep(MasterStatus master_status) {
@@ -421,20 +357,6 @@ bool CommChannel::sleep(MasterStatus master_status) {
   stub_->Sleep(&cntl, &req, &s, nullptr);
   if (cntl.Failed() || !s.ok()) {
     LOG(ERROR) << "Sleep failed: " << cntl.ErrorText();
-    return false;
-  }
-  return true;
-}
-
-bool CommChannel::update_weights(const std::string& weights_path) {
-  proto::UpdateWeightsRequest req;
-  proto::Status s;
-  brpc::Controller cntl;
-
-  req.set_weights_path(weights_path);
-  stub_->UpdateWeights(&cntl, &req, &s, nullptr);
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "UpdateWeights failed: " << cntl.ErrorText();
     return false;
   }
   return true;
@@ -493,120 +415,92 @@ bool CommChannel::stop_profile() {
   return true;
 }
 
-class ClientStreamReceiver final : public brpc::StreamInputHandler {
+class ClientStreamReceiver : public brpc::StreamInputHandler {
  private:
-  std::shared_ptr<PrefetchResult> result_;
-  size_t worker_index_ = 0;
-
-  void fail_and_close(brpc::StreamId id) {
-    result_->mark_worker_failed();
-    brpc::StreamClose(id);
-  }
-
-  bool send_control(brpc::StreamId id, PrefetchControl control) {
-    const uint8_t control_byte = static_cast<uint8_t>(control);
-    butil::IOBuf response;
-    response.append(&control_byte, sizeof(control_byte));
-    if (brpc::StreamWrite(id, response) == 0) {
-      return true;
-    }
-    LOG(ERROR) << "Failed to write Mooncake prefetch decision: worker="
-               << worker_index_;
-    result_->mark_worker_failed();
-    brpc::StreamClose(id);
-    return false;
-  }
+  std::shared_ptr<std::atomic<int32_t>> termination_flag_;
+  std::shared_ptr<std::atomic<uint32_t>> success_cnt_;
+  std::promise<void> close_promise_;
+  std::atomic<bool> promise_set_{false};
 
  public:
-  ClientStreamReceiver(std::shared_ptr<PrefetchResult> result,
-                       size_t worker_index)
-      : result_(std::move(result)), worker_index_(worker_index) {
-    CHECK(result_ != nullptr);
-    CHECK_LT(worker_index_, result_->worker_count());
+  ClientStreamReceiver(std::shared_ptr<std::atomic<int32_t>> termination_flag,
+                       std::shared_ptr<std::atomic<uint32_t>> success_cnt)
+      : termination_flag_(termination_flag), success_cnt_(success_cnt) {}
+
+  ~ClientStreamReceiver() {
+    if (!promise_set_.exchange(true)) {
+      close_promise_.set_value();
+    }
   }
+
+  std::future<void> get_close_future() { return close_promise_.get_future(); }
 
   int on_received_messages(brpc::StreamId id,
                            butil::IOBuf* const messages[],
                            size_t size) override {
-    const size_t batch_size = result_->batch_wire_size();
-    // The worker pads a short final batch to the configured batch size. The
-    // result object validates the configured size and ignores padding units.
-    const size_t expected_bytes = batch_size * 2;
-    if (size != 1 || messages[0]->length() != expected_bytes) {
-      LOG(ERROR) << "Invalid Mooncake prefetch result frame: worker="
-                 << worker_index_ << ", messages=" << size
-                 << ", bytes=" << (size == 1 ? messages[0]->length() : 0)
-                 << ", expected_bytes=" << expected_bytes;
-      fail_and_close(id);
-      return -1;
-    }
+    for (size_t i = 0; i < size; ++i) {
+      std::string msg_str = messages[i]->to_string();
+      int32_t success_cnt = std::stoi(msg_str);
 
-    std::vector<uint8_t> gated_hits(batch_size);
-    std::vector<uint8_t> non_gated_hits(batch_size);
-    messages[0]->copy_to(gated_hits.data(), gated_hits.size());
-    messages[0]->copy_to(
-        non_gated_hits.data(), non_gated_hits.size(), gated_hits.size());
-    const std::optional<PrefetchControl> control =
-        result_->record_batch_result(worker_index_, gated_hits, non_gated_hits);
-    if (!control.has_value()) {
-      LOG(ERROR) << "Unexpected Mooncake prefetch result: worker="
-                 << worker_index_;
-      fail_and_close(id);
-      return -1;
-    }
-    if (!send_control(id, *control)) {
-      return -1;
+      if (success_cnt > 0 &&
+          termination_flag_->load(std::memory_order_acquire) > 0) {
+        success_cnt_->fetch_add(success_cnt, std::memory_order_relaxed);
+      } else {
+        termination_flag_->fetch_sub(1, std::memory_order_release);
+        if (!promise_set_.exchange(true)) {
+          close_promise_.set_value();
+        }
+        break;
+      }
     }
     return 0;
   }
 
-  void on_idle_timeout(brpc::StreamId id) override { fail_and_close(id); }
-
-  void on_failed(brpc::StreamId /*id*/,
-                 int /*error_code*/,
-                 const std::string& /*error_text*/) override {
-    result_->mark_worker_failed();
+  virtual void on_idle_timeout(brpc::StreamId id) override {
+    if (!promise_set_.exchange(true)) {
+      close_promise_.set_value();
+    }
   }
 
-  void on_closed(brpc::StreamId /*id*/) override {
-    result_->mark_worker_ended(worker_index_);
-    delete this;
+  virtual void on_closed(brpc::StreamId id) override {
+    if (!promise_set_.exchange(true)) {
+      close_promise_.set_value();
+    }
   }
 };
 
-void CommChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
-                                        std::shared_ptr<PrefetchResult> result,
-                                        size_t worker_index) {
-  CHECK(result != nullptr);
-  CHECK(request.valid());
-  proto::PrefetchRequest proto_request;
-  if (!storage_prefetch_request_to_proto(request, &proto_request)) {
-    LOG(ERROR) << "Failed to serialize Mooncake prefetch request.";
-    result->mark_worker_ended(worker_index, /*worker_ok=*/false);
+void CommChannel::prefetch_from_storage(
+    const std::vector<BlockTransferInfo>& block_transfer_info,
+    std::shared_ptr<std::atomic<int32_t>> flag,
+    std::shared_ptr<std::atomic<uint32_t>> success_cnt) {
+  proto::BlockTransferInfos pb_block_transfer_info;
+  if (!block_transfer_info_to_proto(block_transfer_info,
+                                    &pb_block_transfer_info)) {
+    LOG(ERROR) << "prefetch_from_storage fail: create proto fail!";
     return;
   }
-
-  auto* receiver = new ClientStreamReceiver(result, worker_index);
+  ClientStreamReceiver receiver(flag, success_cnt);
   brpc::Controller cntl;
   brpc::StreamOptions stream_options;
   brpc::StreamId stream_id;
   proto::Status response;
-  stream_options.handler = receiver;
-  stream_options.idle_timeout_ms = result->stream_idle_timeout_ms();
+  stream_options.handler = &receiver;
+  stream_options.idle_timeout_ms = 30;
   if (brpc::StreamCreate(&stream_id, cntl, &stream_options) != 0) {
-    LOG(ERROR) << "Failed to create Mooncake prefetch stream.";
-    delete receiver;
-    result->mark_worker_ended(worker_index, /*worker_ok=*/false);
+    LOG(ERROR) << "Failed to create stream";
     return;
   }
 
-  stub_->PrefetchFromStorage(&cntl, &proto_request, &response, nullptr);
+  stub_->PrefetchFromStorage(
+      &cntl, &pb_block_transfer_info, &response, nullptr);
+
   if (cntl.Failed() || !response.ok()) {
-    LOG(ERROR) << "Failed to connect Mooncake prefetch stream: "
-               << cntl.ErrorText();
-    result->mark_worker_failed();
-    brpc::StreamClose(stream_id);
+    LOG(ERROR) << "Fail to connect stream, " << cntl.ErrorText();
+    return;
   }
+
+  receiver.get_close_future().wait();
+  brpc::StreamClose(stream_id);
 }
 
 bool CommChannel::get_last_step_result_async(
@@ -614,15 +508,10 @@ bool CommChannel::get_last_step_result_async(
   proto::Empty req;
   proto::ForwardOutput pb_output;
   brpc::Controller cntl;
-  cntl.set_timeout_ms(
-      ExecutionConfig::get_instance().forward_execution_timeout_ms());
-  cntl.set_max_retry(0);
   stub_->GetLastStepResult(&cntl, &req, &pb_output, nullptr);
   if (cntl.Failed()) {
     LOG(ERROR) << "Get last step model output result failed, "
                << cntl.ErrorText();
-    HealthCheckManager::instance().set_unhealthy(cntl.ErrorText());
-    promise.setValue(std::nullopt);
     return false;
   }
 
@@ -669,6 +558,15 @@ bool CommChannel::get_active_activation_memory_async(
 bool CommChannel::execute_model_with_brpc(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise) {
+  const bool trace = dsv4_musa_model_trace_enabled();
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=pack_begin tokens="
+              << (input.token_ids.defined() ? input.token_ids.numel() : -1)
+              << " positions="
+              << (input.positions.defined() ? input.positions.numel() : -1)
+              << " host_buffer_has_layout="
+              << input.input_host_buffer_has_layout;
+  }
   proto::ForwardInput pb_forward_input;
   auto* packed_input = pb_forward_input.mutable_packed_input();
   if (!forward_input_to_packed_proto(input, packed_input)) {
@@ -676,26 +574,34 @@ bool CommChannel::execute_model_with_brpc(
     promise.setValue(std::optional<RawForwardOutput>(std::nullopt));
     return false;
   }
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=pack_end payload_bytes="
+              << packed_input->payload().size();
+  }
 
   auto done = new ExecuteModelClosure();
-  done->cntl.set_timeout_ms(
-      ExecutionConfig::get_instance().forward_execution_timeout_ms());
-  // Execution may have reached other ranks; replaying one rank is unsafe.
-  done->cntl.set_max_retry(0);
   done->promise = std::move(promise);
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=stub_execute_begin payload_bytes="
+              << packed_input->payload().size();
+  }
   stub_->ExecuteModel(&done->cntl, &pb_forward_input, &done->pb_output, done);
+  if (trace) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=stub_execute_dispatched";
+  }
   return true;
 }
 
 void ExecuteModelClosure::Run() {
   std::unique_ptr<ExecuteModelClosure> self_guard(this);
+  if (dsv4_musa_model_trace_enabled()) {
+    LOG(INFO) << "[DSV4_MUSA_COMM] stage=execute_closure_run failed="
+              << cntl.Failed();
+  }
 
   if (cntl.Failed()) {
     LOG(ERROR) << "Execute_model_async failed. Error code : "
                << cntl.ErrorCode() << ", error message : " << cntl.ErrorText();
-    HealthCheckManager::instance().set_unhealthy(cntl.ErrorText());
-    promise.setValue(std::nullopt);
-    return;
   }
 
   RawForwardOutput raw_forward_output;

@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -45,19 +45,7 @@ class KernelConfig final {
          "enable_intralayer_addnorm",
          "enable_fused_mc2",
          "enable_interlayer_addnorm",
-         "enable_split_rmsnorm_rope",
-         "enable_split_rmsnorm_rope_prefill",
-         "enable_aclnn_matmul",
-         "enable_aclnn_swiglu",
-         "enable_mega_moe",
-         "enable_dspark_native_sas",
-         "enable_flashcomm1",
-         "enable_dsa_cp",
-         "enable_kda_cp",
-         "flashcomm1_min_prefill_tokens",
-         "enable_mmrs_fusion",
-         "mmrs_comm_mode",
-         "enable_musa_fp8_skinny_gemm"}};
+         "enable_split_rmsnorm_rope"}};
     return kOptionCategory;
   }
 
@@ -73,32 +61,6 @@ class KernelConfig final {
   PROPERTY(bool, enable_interlayer_addnorm) = false;
 
   PROPERTY(bool, enable_split_rmsnorm_rope) = false;
-
-  PROPERTY(bool, enable_split_rmsnorm_rope_prefill) = false;
-
-  PROPERTY(bool, enable_aclnn_matmul) = false;
-
-  PROPERTY(bool, enable_aclnn_swiglu) = false;
-
-  PROPERTY(bool, enable_mega_moe) = false;
-
-  PROPERTY(bool, enable_dspark_native_sas) = false;
-
-  PROPERTY(bool, enable_flashcomm1) = false;
-
-  PROPERTY(bool, enable_dsa_cp) = false;
-
-  PROPERTY(bool, enable_kda_cp) = true;
-
-  PROPERTY(int32_t, flashcomm1_min_prefill_tokens) = 8192;
-
-  PROPERTY(bool, enable_mmrs_fusion) = false;
-
-  PROPERTY(std::string, mmrs_comm_mode) = "aiv";
-#endif
-
-#if defined(USE_MUSA)
-  PROPERTY(bool, enable_musa_fp8_skinny_gemm) = false;
 #endif
 };
 

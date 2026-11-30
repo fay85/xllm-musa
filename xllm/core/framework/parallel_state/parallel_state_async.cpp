@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,12 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/parallel_state/parallel_state.h"
 #include "core/util/utils.h"
-
-#if defined(USE_MUSA)
-#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
-#endif
+#include "parallel_state.h"
 
 namespace xllm {
 namespace parallel_state {
@@ -73,7 +69,10 @@ GatherAsyncCtx launch_gather(const torch::Tensor& input,
   return ctx;
 }
 
-ReduceAsyncCtx launch_reduce(torch::Tensor input, ProcessGroup* process_group) {
+ReduceAsyncCtx launch_reduce(
+    torch::Tensor input,
+    ProcessGroup* process_group,
+    const std::optional<torch::Tensor>& output) {
   ReduceAsyncCtx ctx;
   if (!process_group || process_group->world_size() <= 1) {
     ctx.tensor = std::move(input);
@@ -81,17 +80,10 @@ ReduceAsyncCtx launch_reduce(torch::Tensor input, ProcessGroup* process_group) {
   }
 
   ctx.tensor = input.contiguous();
-#if defined(USE_MUSA)
-  std::optional<torch::Tensor> custom_output =
-      musa_allreduce_tp_custom(process_group, ctx.tensor);
-  if (custom_output.has_value()) {
-    // Custom AR enqueues on the producer/consumer stream and returns separate
-    // output storage. Preserve that tensor instead of changing the in-place
-    // ProcessGroup API or waiting for an unrelated MCCL work handle.
-    ctx.tensor = std::move(custom_output.value());
+  if (auto custom_output = process_group->allreduce_custom(ctx.tensor, output)) {
+    ctx.tensor = std::move(*custom_output);
     return ctx;
   }
-#endif
   ctx.work = process_group->allreduce_async(ctx.tensor);
   return ctx;
 }

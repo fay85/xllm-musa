@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,15 +17,12 @@ limitations under the License.
 
 #include <cstddef>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "core/framework/multimodal/embedding_output.h"
-#include "core/util/binary_payload.h"
-#include "core/util/hash_util.h"
 #include "mm_type.h"
 
 namespace xllm {
@@ -39,7 +36,10 @@ struct MMInputItem {
     virtual bool visit(const MMInputItem& item) = 0;
   };
 
-  void clear() { *this = MMInputItem(); }
+  void clear() {
+    type = MMType::NONE;
+    raw_data.clear();
+  }
 
   std::optional<torch::Tensor> get_decode_data(MMType type_) const {
     if (type_ == MMType::IMAGE) {
@@ -60,7 +60,6 @@ struct MMInputItem {
   uint32_t type = MMType::NONE;
 
   std::string raw_data;  // binary
-  std::optional<XXH3Key> hash_key;
 
   torch::Tensor decode_image;  // image: rgb, [c,h,w], uint8
   torch::Tensor decode_video;  // video: rgb, [t,c,h,w], uint8
@@ -71,10 +70,35 @@ struct MMInputItem {
   EmbeddingInput embedding;
 };
 
+struct MMPayload {
+  MMPayload() = default;
+  explicit MMPayload(std::string data, size_t offset = 0)
+      : data(std::move(data)), offset(offset) {}
+
+  bool get(std::string& value, size_t len) {
+    if (len == data.size()) {
+      value = std::move(data);
+      return true;
+    }
+
+    if (data.size() - offset < len) {
+      return false;
+    }
+
+    value = data.substr(offset, len);
+    offset += len;
+
+    return true;
+  }
+
+  std::string data;
+  size_t offset;
+};
+
 class MMInput {
  public:
   MMInput() = default;
-  explicit MMInput(BinaryPayload payload) : payload_(std::move(payload)) {}
+  explicit MMInput(std::string payload) : payload_(std::move(payload)) {}
 
   bool empty() const { return items_.empty(); }
   void clear() { items_.clear(); }
@@ -105,10 +129,11 @@ class MMInput {
 
   bool foreach (MMInputItem::IVisitor& v) const;
 
-  const BinaryPayload& payload() const { return payload_; }
+  MMPayload& payload() { return payload_; }
+  const MMPayload& payload() const { return payload_; }
 
  private:
-  BinaryPayload payload_;
+  MMPayload payload_;
   std::vector<MMInputItem> items_;
 };
 
@@ -157,10 +182,10 @@ class MMInputTransfer {
  private:
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
-                           const BinaryPayload& payload);
+                           MMPayload& payload);
   MMErrCode trans(const MMContentVec& mmc,
                   std::vector<MMInputItem>& inputs,
-                  const BinaryPayload& payload);
+                  MMPayload& payload);
 
   std::unique_ptr<MMHandlerSet> mm_handlers_;
   std::unique_ptr<ThreadPool> threadpool_;

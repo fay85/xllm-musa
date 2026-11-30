@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -34,10 +34,9 @@ DEFINE_bool(enable_intralayer_addnorm,
 
 DEFINE_int32(enable_fused_mc2,
              -1,
-             "Fused MC2 mode for NPU. -1 uses auto default, 0 disables fused "
-             "MC2, positive values enable dense matmul-allreduce, 1 uses "
-             "DispatchFFNCombine for MoE, 2 uses DispatchGmmCombineDecode for "
-             "MoE.");
+             "Fused MC2 mode for NPU EP MoE. -1 uses auto default, 0 "
+             "disables fused MC2, 1 uses DispatchFFNCombine, 2 uses "
+             "DispatchGmmCombineDecode.");
 DEFINE_bool(enable_interlayer_addnorm,
             false,
             "enable fused interlayer addnorm ops.");
@@ -45,77 +44,6 @@ DEFINE_bool(enable_interlayer_addnorm,
 DEFINE_bool(enable_split_rmsnorm_rope,
             false,
             "enable fused split rmsnorm rope ops.");
-
-DEFINE_bool(enable_split_rmsnorm_rope_prefill,
-            false,
-            "allow the fused split rmsnorm rope path on prefill in the Qwen3 "
-            "MoE decoder layer. Only read when enable_split_rmsnorm_rope=true; "
-            "decode always takes the fused path once it is enabled. Off by "
-            "default because prefill regresses long-prompt TTFT.");
-
-DEFINE_bool(enable_aclnn_matmul,
-            false,
-            "enable ACLNN matmul backend for supported NPU ATB layers.");
-
-DEFINE_bool(enable_aclnn_swiglu,
-            false,
-            "enable ACLNN SwiGLU backend for supported NPU ATB layers.");
-
-DEFINE_bool(enable_mega_moe,
-            false,
-            "enable mega_moe fused operator for MoE expert parallel.");
-
-DEFINE_bool(enable_dspark_native_sas,
-            false,
-            "Enable native NPU DSpark SparseAttnSharedkv semantics with a "
-            "gamma-wide query block, non-empty ori_sparse_indices, and an "
-            "expanded SWA window. Older operators that reject non-empty "
-            "ori_sparse_indices may terminate during tiling; keep this false "
-            "to use q_len=1 compatibility mode.");
-
-DEFINE_bool(enable_flashcomm1,
-            false,
-            "Enable Flash Communication 1 sequence-parallel optimization.");
-
-DEFINE_bool(enable_dsa_cp,
-            false,
-            "Enable TP-group DSA query parallelism for Python DeepSeek-V4.1 "
-            "prefill and chunked prefill. Requires cp_size=1; decode keeps "
-            "the original TP path.");
-
-DEFINE_bool(enable_kda_cp,
-            true,
-            "Enable the two-pass KDA context-parallel prefill for the Python "
-            "glm5_next model over the CP group. The two-pass scheme is the "
-            "only shipped KDA CP implementation, hence the default true; "
-            "when the shared eligibility gate declines (cp_size=1, decode, "
-            "spec-verify/mixed batches, non-64-multiple zigzag segments, or "
-            "the standard custom_xllm_math vendor unavailable) every rank "
-            "takes the legacy merged full-stream prefill. Set false to force "
-            "the byte-identical legacy path. Only read on NPU; rank-uniform "
-            "by construction (gflags parse once per process).");
-
-DEFINE_int32(flashcomm1_min_prefill_tokens,
-             8192,
-             "Minimum prefill token count to activate FC1.");
-
-DEFINE_bool(enable_mmrs_fusion,
-            false,
-            "Enable Matmul+ReduceScatter (MMRS) fusion for FlashComm1. Only "
-            "read when enable_flashcomm1=true. Currently off by default "
-            "because the fused kernel can fail on some shapes.");
-
-DEFINE_string(mmrs_comm_mode,
-              "aiv",
-              "Communication mode for torch_npu MMRS: ai_cpu, aiv, or none.");
-#endif
-
-#if defined(USE_MUSA)
-DEFINE_bool(enable_musa_fp8_skinny_gemm,
-            true,
-            "Run block-scaled FP8 linears with at most 8 input rows and at "
-            "least 65536 output columns (LM heads) on the MP31 skinny FP8 "
-            "GEMM; other shapes keep the muDNN GEMM.");
 #endif
 
 namespace xllm {
@@ -146,20 +74,6 @@ void KernelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fused_mc2);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_interlayer_addnorm);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_split_rmsnorm_rope);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_split_rmsnorm_rope_prefill);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_aclnn_matmul);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_aclnn_swiglu);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mega_moe);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_dspark_native_sas);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_flashcomm1);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_dsa_cp);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_kda_cp);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(flashcomm1_min_prefill_tokens);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mmrs_fusion);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(mmrs_comm_mode);
-#endif
-#if defined(USE_MUSA)
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_musa_fp8_skinny_gemm);
 #endif
 }
 
@@ -171,39 +85,13 @@ void KernelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fused_mc2);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_interlayer_addnorm);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_split_rmsnorm_rope);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_split_rmsnorm_rope_prefill);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_aclnn_matmul);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_aclnn_swiglu);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mega_moe);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_dspark_native_sas);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_flashcomm1);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_dsa_cp);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_kda_cp);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(flashcomm1_min_prefill_tokens);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mmrs_fusion);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(mmrs_comm_mode);
-#else
-  CHECK(!json.value_or<bool>("enable_dspark_native_sas", false))
-      << "enable_dspark_native_sas is only supported on NPU.";
-  CHECK(!json.value_or<bool>("enable_dsa_cp", false))
-      << "enable_dsa_cp is only supported on NPU.";
-  CHECK(!json.value_or<bool>("enable_kda_cp", false))
-      << "enable_kda_cp is only supported on NPU.";
-#endif
-#if defined(USE_MUSA)
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_musa_fp8_skinny_gemm);
-#endif
-#if defined(USE_MUSA)
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_musa_fp8_skinny_gemm);
 #endif
 }
 
 void KernelConfig::append_config_json(
     nlohmann::ordered_json& config_json) const {
-#if defined(USE_NPU) || defined(USE_MUSA)
-  const KernelConfig default_config;
-#endif
 #if defined(USE_NPU)
+  const KernelConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_customize_mla_kernel);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -212,36 +100,6 @@ void KernelConfig::append_config_json(
       config_json, default_config, enable_intralayer_addnorm);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_fused_mc2);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_interlayer_addnorm);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_split_rmsnorm_rope);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_split_rmsnorm_rope_prefill);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_aclnn_matmul);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_aclnn_swiglu);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_mega_moe);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_dspark_native_sas);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_flashcomm1);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_dsa_cp);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_kda_cp);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, flashcomm1_min_prefill_tokens);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_mmrs_fusion);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, mmrs_comm_mode);
-#endif
-#if defined(USE_MUSA)
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_musa_fp8_skinny_gemm);
 #endif
 }
 

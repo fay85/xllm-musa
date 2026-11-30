@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,87 +17,15 @@ limitations under the License.
 
 #include <torch/torch.h>
 
-#include <variant>
-
 #include "common/global_flags.h"
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/multimodal/mm_batch_data.h"
-#include "util/tensor_helper.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
 namespace xllm {
-torch::Tensor choose_lm_head_selected_token_idxes(
-    const torch::Tensor& selected_token_idxes,
-    const ModelInputParams& input_params,
-    const ParallelArgs& parallel_args,
-    int64_t hidden_num_rows,
-    const torch::Device& device) {
-  const auto& mapping = parallel_args.mapping_data();
-  if (!selected_token_idxes.defined() || selected_token_idxes.numel() == 0 ||
-      mapping.empty() || !mapping.contains("attnDp") ||
-      !mapping["attnDp"].contains("rank") ||
-      input_params.parallel.dp_global_token_nums.size() <= 1 ||
-      hidden_num_rows <= 0) {
-    return selected_token_idxes;
-  }
-
-  const int64_t dp_rank = mapping["attnDp"]["rank"].get<int64_t>();
-  CHECK_GE(dp_rank, 0) << "invalid attnDp rank";
-  CHECK_LT(
-      dp_rank,
-      static_cast<int64_t>(input_params.parallel.dp_global_token_nums.size()))
-      << "attnDp rank exceeds dp_global_token_nums";
-
-  const int64_t local_selected_rows = selected_token_idxes.numel();
-  const int64_t local_token_count =
-      input_params.parallel.dp_global_token_nums.at(dp_rank);
-  if (hidden_num_rows == local_token_count ||
-      hidden_num_rows == local_selected_rows) {
-    return selected_token_idxes;
-  }
-
-  int64_t dp_offset = 0;
-  for (int64_t i = 0; i < dp_rank; ++i) {
-    dp_offset += input_params.parallel.dp_global_token_nums[i];
-  }
-
-  torch::Tensor selected_cpu =
-      selected_token_idxes.to(torch::dtype(torch::kLong).device(torch::kCPU));
-  torch::Tensor logical_selected_cpu = selected_cpu + dp_offset;
-
-  const auto& padding_idx = input_params.parallel.dp_ep_padding_data
-                                .lm_head_skip_padding_token_indices();
-  if (padding_idx.defined() && padding_idx.numel() > 0 &&
-      hidden_num_rows > padding_idx.numel()) {
-    torch::Tensor padding_cpu =
-        padding_idx.to(torch::dtype(torch::kLong).device(torch::kCPU));
-    const int64_t max_logical_selected =
-        logical_selected_cpu.max().item<int64_t>();
-    if (max_logical_selected < padding_cpu.numel()) {
-      return padding_cpu.index_select(/*dim=*/0, logical_selected_cpu)
-          .to(torch::dtype(selected_token_idxes.scalar_type()).device(device),
-              /*non_blocking=*/false)
-          .contiguous();
-    }
-  }
-
-  if (dp_offset == 0) {
-    return selected_token_idxes;
-  }
-
-  const int64_t max_selected_idx = selected_cpu.max().item<int64_t>();
-  if (max_selected_idx + dp_offset >= hidden_num_rows) {
-    return selected_token_idxes;
-  }
-
-  torch::Tensor remapped =
-      selected_token_idxes.to(device, /*non_blocking=*/false).contiguous();
-  return (remapped + dp_offset).to(remapped.scalar_type()).contiguous();
-}
-
 void proto_to_forward_output(const proto::ForwardOutput& pb_output,
                              RawForwardOutput& raw_forward_output) {
   Timer timer;
@@ -116,17 +44,7 @@ void proto_to_forward_output(const proto::ForwardOutput& pb_output,
   raw_forward_output.out_logprobs.reserve(pb_output.out_logprobs().size());
   raw_forward_output.out_logprobs.assign(pb_output.out_logprobs().begin(),
                                          pb_output.out_logprobs().end());
-  raw_forward_output.json_object_errors.reserve(
-      pb_output.json_object_errors_size());
-  for (const proto::JsonObjectOutputError& pb_error :
-       pb_output.json_object_errors()) {
-    raw_forward_output.json_object_errors.push_back(
-        {pb_error.sample_sequence_id(), pb_error.message()});
-  }
-  raw_forward_output.failed_request_ids.assign(
-      pb_output.failed_request_ids().begin(),
-      pb_output.failed_request_ids().end());
-  raw_forward_output.prepared_token = pb_output.prepared_token();
+  raw_forward_output.prepared_layer_id = pb_output.prepared_layer_id();
   for (size_t i = 0; i < seq_nums; ++i) {
     proto::SquenceOutput pb_seq_out = pb_output.outputs()[i];
     RawSampleOutput s;
@@ -152,79 +70,34 @@ void proto_to_forward_output(const proto::ForwardOutput& pb_output,
                           pb_seq_out.tokens()[j].embeddings().vals().end());
       s.tokens.emplace_back(t);
     }
-    s.mm_embeddings.reserve(pb_seq_out.mm_embeddings().tensors_size());
-    for (const auto& pb_tensor : pb_seq_out.mm_embeddings().tensors()) {
-      s.mm_embeddings.emplace_back(util::proto_to_torch(pb_tensor));
-    }
-    s.speculative_token_stats.accepted_tokens =
-        pb_seq_out.speculative_token_stats().accepted_tokens();
-    s.speculative_token_stats.proposed_tokens =
-        pb_seq_out.speculative_token_stats().proposed_tokens();
     raw_forward_output.outputs.emplace_back(s);
-  }
-  raw_forward_output.mm_dict_vec.resize(pb_output.mm_dict_vec_size());
-  for (int32_t pos = 0; pos < pb_output.mm_dict_vec_size(); ++pos) {
-    MMDict dict;
-    for (const auto& [key, pb_value] : pb_output.mm_dict_vec(pos).mm_dict()) {
-      std::vector<torch::Tensor> vec;
-      vec.reserve(pb_value.tensor_list().tensors_size());
-      for (const auto& pb_tensor : pb_value.tensor_list().tensors()) {
-        vec.push_back(util::proto_to_torch(pb_tensor));
-      }
-      dict[key] = std::move(vec);
-    }
-    raw_forward_output.mm_dict_vec[pos] = std::move(dict);
   }
   proto_to_dit_forward_output(pb_output.dit_forward_output(),
                               raw_forward_output.dit_forward_output);
   COUNTER_ADD(proto_latency_seconds_proto2o, timer.elapsed_seconds());
 }
 
-void forward_output_to_proto(
-    const torch::Tensor& next_tokens_in,
-    const torch::Tensor& logprobs_in,
-    const torch::Tensor& top_tokens_in,
-    const torch::Tensor& top_logprobs_in,
-    const torch::Tensor& embeddings,
-    const std::vector<std::vector<torch::Tensor>>& mm_embeddings,
-    const std::vector<SpeculativeTokenStats>& speculative_token_stats,
-    const torch::Tensor& expert_load_data,
-    int64_t prepared_token,
-    const torch::Tensor& src_seq_idxes,
-    const torch::Tensor& out_tokens,
-    const torch::Tensor& out_logprobs,
-    const std::vector<torch::Tensor>& dit_images,
-    const std::vector<std::string>& dit_text_output,
-    const std::vector<torch::Tensor>& dit_audio,
-    const std::vector<JsonObjectOutputError>& json_object_errors,
-    const std::vector<std::string>& failed_request_ids,
-    proto::ForwardOutput* pb_forward_output,
-    const std::vector<MMDict>& mm_dict_vec) {
+void forward_output_to_proto(const torch::Tensor& next_tokens,
+                             const torch::Tensor& logprobs,
+                             const torch::Tensor& top_tokens,
+                             const torch::Tensor& top_logprobs,
+                             const torch::Tensor& embeddings,
+                             const torch::Tensor& expert_load_data,
+                             int32_t prepared_layer_id,
+                             const torch::Tensor& src_seq_idxes,
+                             const torch::Tensor& out_tokens,
+                             const torch::Tensor& out_logprobs,
+                             const std::vector<torch::Tensor>& dit_images,
+                             proto::ForwardOutput* pb_forward_output) {
   Timer timer;
-  // One bulk D2H for token ids / logprobs so build_token .item() stays on CPU.
-  torch::Tensor next_tokens = next_tokens_in;
-  torch::Tensor logprobs = logprobs_in;
-  torch::Tensor top_tokens = top_tokens_in;
-  torch::Tensor top_logprobs = top_logprobs_in;
-  ensure_sample_token_tensors_on_cpu(
-      next_tokens, logprobs, top_tokens, top_logprobs);
-  // LLM decode fills next_tokens; DiT text diffusion (e.g. Cola-DLM) may leave
-  // it undefined and only populate dit_text_output. Guard before
-  // .size()/.dim().
-  int32_t num_seqs =
-      next_tokens.defined() ? static_cast<int32_t>(next_tokens.size(0)) : 0;
+  int32_t num_seqs = next_tokens.size(0);
   if (embeddings.defined() && embeddings.numel() > 0) {
     num_seqs = std::max(num_seqs, static_cast<int32_t>(embeddings.size(0)));
   }
-  if (!mm_embeddings.empty()) {
-    num_seqs = std::max(num_seqs, static_cast<int32_t>(mm_embeddings.size()));
-  }
-  CHECK(speculative_token_stats.empty() ||
-        speculative_token_stats.size() == static_cast<size_t>(num_seqs))
-      << "speculative token stats must match forward output rows.";
+  int32_t output_idx = 0;
   pb_forward_output->mutable_outputs()->Reserve(num_seqs);
   for (int32_t output_idx = 0; output_idx < num_seqs; ++output_idx) {
-    if (next_tokens.defined() && next_tokens.dim() == 2) {
+    if (next_tokens.dim() == 2) {
       const auto curr_idx = output_idx;
       const auto curr_next_tokens = next_tokens[curr_idx];
       const auto curr_logprobs =
@@ -327,43 +200,16 @@ void forward_output_to_proto(
                             embedding_slice);
       }
       *pb_seq_out.mutable_tokens()->Add() = pb_token;
-      if (output_idx < static_cast<int32_t>(mm_embeddings.size())) {
-        for (const auto& tensor : mm_embeddings[output_idx]) {
-          torch_tensor_to_proto_tensor(
-              tensor, pb_seq_out.mutable_mm_embeddings()->add_tensors());
-        }
-      }
       *pb_forward_output->mutable_outputs()->Add() = pb_seq_out;
-    }
-    if (!speculative_token_stats.empty()) {
-      const SpeculativeTokenStats& stats =
-          speculative_token_stats[static_cast<size_t>(output_idx)];
-      proto::SpeculativeTokenStats* pb_stats =
-          pb_forward_output->mutable_outputs(output_idx)
-              ->mutable_speculative_token_stats();
-      pb_stats->set_accepted_tokens(stats.accepted_tokens);
-      pb_stats->set_proposed_tokens(stats.proposed_tokens);
-    }
-  }
-
-  // Dense batch-position alignment, including non-final prefill chunks.
-  for (size_t pos = 0; pos < mm_dict_vec.size(); ++pos) {
-    auto* pb_map = pb_forward_output->add_mm_dict_vec()->mutable_mm_dict();
-    for (const auto& [key, value] : mm_dict_vec[pos]) {
-      auto& pb_value = (*pb_map)[key];
-      for (const auto& t : std::get<std::vector<torch::Tensor>>(value)) {
-        torch_tensor_to_proto_tensor(
-            t.to(torch::kCPU), pb_value.mutable_tensor_list()->add_tensors());
-      }
     }
   }
 
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
-    pb_forward_output->set_prepared_token(prepared_token);
+    pb_forward_output->set_prepared_layer_id(prepared_layer_id);
 
-    if (expert_load_data.defined()) {
-      torch::Tensor expert_load_data_flattened =
-          expert_load_data.view({-1}).contiguous();
+    torch::Tensor expert_load_data_flattened =
+        expert_load_data.view({-1}).contiguous();
+    if (expert_load_data_flattened.defined()) {
       Slice<int64_t> expert_load_data_flattened_slice = {
           expert_load_data_flattened.data_ptr<int64_t>(),
           static_cast<size_t>(expert_load_data_flattened.size(0))};
@@ -397,46 +243,8 @@ void forward_output_to_proto(
         pb_forward_output->mutable_dit_forward_output()->mutable_tensors(),
         dit_images);
   }
-  if (!dit_text_output.empty()) {
-    // DiT text-only path: serialized even when next_tokens is undefined above.
-    auto* pb_dit_output = pb_forward_output->mutable_dit_forward_output();
-    for (const auto& text : dit_text_output) {
-      pb_dit_output->add_text_output(text);
-    }
-  }
-  if (!dit_audio.empty()) {
-    TORCH_TENSOR_VEC_TO_PROTO_TENSOR_LIST(
-        pb_forward_output->mutable_dit_forward_output()
-            ->mutable_audio_tensors(),
-        dit_audio);
-  }
-  for (const JsonObjectOutputError& error : json_object_errors) {
-    proto::JsonObjectOutputError* pb_error =
-        pb_forward_output->add_json_object_errors();
-    pb_error->set_sample_sequence_id(error.sample_sequence_id);
-    pb_error->set_message(error.message);
-  }
-  for (const std::string& request_id : failed_request_ids) {
-    pb_forward_output->add_failed_request_ids(request_id);
-  }
   COUNTER_ADD(proto_latency_seconds_o2proto, timer.elapsed_seconds());
   return;
-}
-
-void ensure_sample_token_tensors_on_cpu(torch::Tensor& next_tokens,
-                                        torch::Tensor& logprobs,
-                                        torch::Tensor& top_tokens,
-                                        torch::Tensor& top_logprobs) {
-  auto bring = [](torch::Tensor& t) {
-    if (t.defined() && !t.is_cpu()) {
-      // Blocking D2H: one stream sync for the whole tensor, not per .item().
-      t = safe_to(t, torch::kCPU, /*non_blocking=*/false);
-    }
-  };
-  bring(next_tokens);
-  bring(logprobs);
-  bring(top_tokens);
-  bring(top_logprobs);
 }
 
 Token build_token(int64_t index,
@@ -444,22 +252,6 @@ Token build_token(int64_t index,
                   torch::Tensor logprobs,
                   torch::Tensor top_tokens,
                   torch::Tensor top_logprobs) {
-  // Callers should bulk-D2H via ensure_sample_token_tensors_on_cpu first.
-  // Defensive: if a tensor is still on device, move it once here (still far
-  // cheaper than per-index .item() sync when the whole row is moved).
-  if (token_ids.defined() && !token_ids.is_cpu()) {
-    token_ids = safe_to(token_ids, torch::kCPU, /*non_blocking=*/false);
-  }
-  if (logprobs.defined() && !logprobs.is_cpu()) {
-    logprobs = safe_to(logprobs, torch::kCPU, /*non_blocking=*/false);
-  }
-  if (top_tokens.defined() && !top_tokens.is_cpu()) {
-    top_tokens = safe_to(top_tokens, torch::kCPU, /*non_blocking=*/false);
-  }
-  if (top_logprobs.defined() && !top_logprobs.is_cpu()) {
-    top_logprobs = safe_to(top_logprobs, torch::kCPU, /*non_blocking=*/false);
-  }
-
   Token token(token_ids[index].item<int64_t>());
   if (logprobs.defined()) {
     token.logprob = logprobs[index].item<float>();
@@ -485,11 +277,7 @@ uint64_t proto_to_block_transfer_info(
         pb_block_transfer_info.transfer_infos(i).dst_block_id(),
         reinterpret_cast<const uint8_t*>(
             pb_block_transfer_info.transfer_infos(i).hash_key().data()),
-        TransferType(pb_block_transfer_info.transfer_type()),
-        static_cast<BlockType>(
-            pb_block_transfer_info.transfer_infos(i).block_type()));
-    block_transfer_info.back().checkpoint_row =
-        pb_block_transfer_info.transfer_infos(i).checkpoint_row();
+        TransferType(pb_block_transfer_info.transfer_type()));
   }
 
   return pb_block_transfer_info.batch_id();
@@ -514,9 +302,6 @@ bool block_transfer_info_to_proto(
     pb_cache.set_src_block_id(info.src_block_id);
     pb_cache.set_dst_block_id(info.dst_block_id);
     pb_cache.set_hash_key(info.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
-    pb_cache.set_block_type(
-        static_cast<proto::BlockType>(static_cast<int8_t>(info.block_type)));
-    pb_cache.set_checkpoint_row(info.checkpoint_row);
 
     *pb_block_transfer_info->mutable_transfer_infos()->Add() =
         std::move(pb_cache);
@@ -538,159 +323,6 @@ bool block_transfer_info_to_proto(
   return true;
 }
 
-bool storage_prefetch_request_to_proto(const StoragePrefetchRequest& request,
-                                       proto::PrefetchRequest* proto_request) {
-  if (proto_request == nullptr || !request.valid()) {
-    return false;
-  }
-
-  auto append = [](const BlockTransferInfo& info,
-                   proto::BlockTransferInfo* proto_info) {
-    proto_info->set_src_block_id(info.src_block_id);
-    proto_info->set_dst_block_id(info.dst_block_id);
-    proto_info->set_hash_key(info.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
-    proto_info->set_block_type(
-        static_cast<proto::BlockType>(static_cast<int8_t>(info.block_type)));
-    proto_info->set_checkpoint_row(info.checkpoint_row);
-  };
-  proto_request->set_request_id(request.request_id);
-  proto_request->mutable_units()->Reserve(request.units.size());
-  for (const PrefetchUnit& unit : request.units) {
-    proto::PrefetchUnit* proto_unit = proto_request->add_units();
-    proto_unit->set_has_non_gated(unit.has_non_gated);
-    for (const BlockTransferInfo& info : unit.gated_blocks) {
-      append(info, proto_unit->add_gated_blocks());
-    }
-    for (const BlockTransferInfo& info : unit.non_gated_blocks) {
-      append(info, proto_unit->add_non_gated_blocks());
-    }
-  }
-  return true;
-}
-
-bool proto_to_storage_prefetch_request(
-    const proto::PrefetchRequest& proto_request,
-    StoragePrefetchRequest* request) {
-  if (request == nullptr) {
-    return false;
-  }
-
-  request->request_id = proto_request.request_id();
-  request->units.clear();
-  auto parse = [](const proto::BlockTransferInfo& proto_info,
-                  BlockTransferInfo* info) {
-    if (proto_info.hash_key().size() != XXH3_128BITS_HASH_VALUE_LEN) {
-      return false;
-    }
-    *info = BlockTransferInfo(
-        proto_info.src_block_id(),
-        proto_info.dst_block_id(),
-        reinterpret_cast<const uint8_t*>(proto_info.hash_key().data()),
-        TransferType::G2H,
-        static_cast<BlockType>(proto_info.block_type()));
-    info->checkpoint_row = proto_info.checkpoint_row();
-    return true;
-  };
-  request->units.reserve(proto_request.units_size());
-  for (const proto::PrefetchUnit& proto_unit : proto_request.units()) {
-    PrefetchUnit unit;
-    unit.has_non_gated = proto_unit.has_non_gated();
-    unit.gated_blocks.reserve(proto_unit.gated_blocks_size());
-    unit.non_gated_blocks.reserve(proto_unit.non_gated_blocks_size());
-    for (const proto::BlockTransferInfo& proto_info :
-         proto_unit.gated_blocks()) {
-      BlockTransferInfo info(/*src_block_id=*/-1, /*dst_block_id=*/-1);
-      if (!parse(proto_info, &info)) {
-        return false;
-      }
-      unit.gated_blocks.emplace_back(std::move(info));
-    }
-    for (const proto::BlockTransferInfo& proto_info :
-         proto_unit.non_gated_blocks()) {
-      BlockTransferInfo info(/*src_block_id=*/-1, /*dst_block_id=*/-1);
-      if (!parse(proto_info, &info)) {
-        return false;
-      }
-      unit.non_gated_blocks.emplace_back(std::move(info));
-    }
-    request->units.emplace_back(std::move(unit));
-  }
-  return request->valid();
-}
-
-namespace {
-
-bool tensor_parameters_to_proto(const TensorParameters& parameters,
-                                proto::Tensor* proto_tensor) {
-  auto* proto_parameters = proto_tensor->mutable_parameters();
-  for (const auto& [name, value] : parameters) {
-    proto::Parameter& proto_parameter = (*proto_parameters)[name];
-    if (const bool* typed_value = std::get_if<bool>(&value)) {
-      proto_parameter.set_bool_param(*typed_value);
-    } else if (const int64_t* typed_value = std::get_if<int64_t>(&value)) {
-      proto_parameter.set_int64_param(*typed_value);
-    } else if (const std::string* typed_value =
-                   std::get_if<std::string>(&value)) {
-      proto_parameter.set_string_param(*typed_value);
-    } else if (const double* typed_value = std::get_if<double>(&value)) {
-      proto_parameter.set_double_param(*typed_value);
-    } else if (const uint64_t* typed_value = std::get_if<uint64_t>(&value)) {
-      proto_parameter.set_uint64_param(*typed_value);
-    } else if (const std::vector<int64_t>* typed_value =
-                   std::get_if<std::vector<int64_t>>(&value)) {
-      proto_parameter.mutable_int64_tensor_param()->Reserve(
-          static_cast<int32_t>(typed_value->size()));
-      for (const int64_t item : *typed_value) {
-        proto_parameter.add_int64_tensor_param(item);
-      }
-    } else {
-      LOG(ERROR) << "Unsupported tensor parameter: " << name;
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
-
-std::optional<TensorParameters> proto_to_tensor_parameters(
-    const proto::Tensor& proto_tensor) {
-  TensorParameters parameters;
-  for (const auto& [name, proto_parameter] : proto_tensor.parameters()) {
-    if (name == "is_binary" || name == "offset" || name == "len") {
-      continue;
-    }
-    const int32_t value_count =
-        static_cast<int32_t>(proto_parameter.has_bool_param()) +
-        static_cast<int32_t>(proto_parameter.has_int64_param()) +
-        static_cast<int32_t>(proto_parameter.has_string_param()) +
-        static_cast<int32_t>(proto_parameter.has_double_param()) +
-        static_cast<int32_t>(proto_parameter.has_uint64_param()) +
-        static_cast<int32_t>(proto_parameter.int64_tensor_param_size() > 0);
-    if (value_count != 1) {
-      LOG(ERROR) << "Tensor parameter must contain exactly one value: " << name;
-      return std::nullopt;
-    }
-    if (proto_parameter.has_bool_param()) {
-      parameters.emplace(name, proto_parameter.bool_param());
-    } else if (proto_parameter.has_int64_param()) {
-      parameters.emplace(name, proto_parameter.int64_param());
-    } else if (proto_parameter.has_string_param()) {
-      parameters.emplace(name, proto_parameter.string_param());
-    } else if (proto_parameter.has_double_param()) {
-      parameters.emplace(name, proto_parameter.double_param());
-    } else if (proto_parameter.has_uint64_param()) {
-      parameters.emplace(name, proto_parameter.uint64_param());
-    } else {
-      parameters.emplace(
-          name,
-          std::vector<int64_t>(proto_parameter.int64_tensor_param().begin(),
-                               proto_parameter.int64_tensor_param().end()));
-    }
-  }
-  return parameters;
-}
-
 bool dit_forward_input_to_proto(const DiTForwardInput& dit_inputs,
                                 proto::DiTForwardInput* pb_dit_inputs) {
   pb_dit_inputs->set_batch_size(dit_inputs.batch_size);
@@ -705,47 +337,44 @@ bool dit_forward_input_to_proto(const DiTForwardInput& dit_inputs,
   ADD_VECTOR_TO_PROTO(pb_dit_inputs->mutable_negative_prompts_2(),
                       dit_inputs.negative_prompts_2);
 
-  const auto serialize_named_tensors =
-      [](const std::vector<NamedTensor>& sources, auto* pb_sources) {
-        pb_sources->Reserve(static_cast<int32_t>(sources.size()));
-        for (const NamedTensor& source : sources) {
-          proto::NamedTensor* pb_source = pb_sources->Add();
-          pb_source->set_name(source.name);
-          if (!torch_tensor_to_proto_tensor(source.tensor,
-                                            pb_source->mutable_tensor())) {
-            LOG(ERROR) << "Failed to serialize named tensor: " << source.name;
-            return false;
-          }
-          if (!tensor_parameters_to_proto(source.parameters,
-                                          pb_source->mutable_tensor())) {
-            return false;
-          }
-        }
-        return true;
-      };
+  torch_tensor_to_proto_tensor(dit_inputs.images,
+                               pb_dit_inputs->mutable_images());
 
-  pb_dit_inputs->mutable_media_sources()->Reserve(
-      static_cast<int32_t>(dit_inputs.media_sources.size()));
-  for (const MediaNamedTensor& source : dit_inputs.media_sources.entries()) {
-    proto::MediaNamedTensor* pb_source =
-        pb_dit_inputs->mutable_media_sources()->Add();
-    pb_source->set_name(source.name);
-    pb_source->set_modality(source.modality);
-    if (!torch_tensor_to_proto_tensor(source.tensor,
-                                      pb_source->mutable_tensor())) {
-      LOG(ERROR) << "Failed to serialize media tensor: " << source.name;
-      return false;
-    }
-    if (!tensor_parameters_to_proto(source.parameters,
-                                    pb_source->mutable_tensor())) {
-      return false;
-    }
+  auto* pb_images_list =
+      pb_dit_inputs->mutable_images_list()->mutable_tensors();
+  for (const auto& tensor : dit_inputs.images_list) {
+    torch_tensor_to_proto_tensor(tensor, pb_images_list->Add());
   }
 
-  if (!serialize_named_tensors(dit_inputs.tensor_sources.entries(),
-                               pb_dit_inputs->mutable_tensor_sources())) {
-    return false;
-  }
+  torch_tensor_to_proto_tensor(dit_inputs.mask_images,
+                               pb_dit_inputs->mutable_mask_images());
+
+  torch_tensor_to_proto_tensor(dit_inputs.control_image,
+                               pb_dit_inputs->mutable_control_image());
+
+  torch_tensor_to_proto_tensor(dit_inputs.masked_image_latents,
+                               pb_dit_inputs->mutable_masked_image_latents());
+
+  torch_tensor_to_proto_tensor(dit_inputs.prompt_embeds,
+                               pb_dit_inputs->mutable_prompt_embeds());
+
+  torch_tensor_to_proto_tensor(dit_inputs.pooled_prompt_embeds,
+                               pb_dit_inputs->mutable_pooled_prompt_embeds());
+
+  torch_tensor_to_proto_tensor(dit_inputs.negative_prompt_embeds,
+                               pb_dit_inputs->mutable_negative_prompt_embeds());
+
+  torch_tensor_to_proto_tensor(
+      dit_inputs.negative_pooled_prompt_embeds,
+      pb_dit_inputs->mutable_negative_pooled_prompt_embeds());
+
+  torch_tensor_to_proto_tensor(dit_inputs.latents,
+                               pb_dit_inputs->mutable_latents());
+  torch_tensor_to_proto_tensor(dit_inputs.last_images,
+                               pb_dit_inputs->mutable_last_images());
+
+  torch_tensor_to_proto_tensor(dit_inputs.prompt_audio,
+                               pb_dit_inputs->mutable_prompt_audio());
 
   if (!dit_inputs.audio_prompt_text.empty()) {
     pb_dit_inputs->set_audio_prompt_text(dit_inputs.audio_prompt_text);
@@ -773,10 +402,7 @@ bool generation_params_to_proto(
       dit_generation_params.guidance_scale);
   pb_dit_generation_params->set_num_images_per_prompt(
       dit_generation_params.num_images_per_prompt);
-  pb_dit_generation_params->set_seed_is_set(dit_generation_params.seed_is_set);
-  if (dit_generation_params.seed_is_set) {
-    pb_dit_generation_params->set_seed(dit_generation_params.seed);
-  }
+  pb_dit_generation_params->set_seed(dit_generation_params.seed);
   pb_dit_generation_params->set_max_sequence_length(
       dit_generation_params.max_sequence_length);
   pb_dit_generation_params->set_strength(dit_generation_params.strength);
@@ -785,6 +411,8 @@ bool generation_params_to_proto(
   pb_dit_generation_params->set_cfg_renorm_min(
       dit_generation_params.cfg_renorm_min);
   pb_dit_generation_params->set_num_frames(dit_generation_params.num_frames);
+  pb_dit_generation_params->set_force_video_output(
+      dit_generation_params.force_video_output);
   pb_dit_generation_params->set_video_fps(dit_generation_params.video_fps);
   pb_dit_generation_params->set_guidance_scale_2(
       dit_generation_params.guidance_scale_2);
@@ -794,27 +422,6 @@ bool generation_params_to_proto(
   pb_dit_generation_params->set_flow_shift(dit_generation_params.flow_shift);
   pb_dit_generation_params->set_num_videos_per_prompt(
       dit_generation_params.num_videos_per_prompt);
-  // Text diffusion params
-  if (dit_generation_params.max_new_tokens > 0) {
-    pb_dit_generation_params->set_max_new_tokens(
-        dit_generation_params.max_new_tokens);
-  }
-  if (dit_generation_params.diffusion_steps > 0) {
-    pb_dit_generation_params->set_diffusion_steps(
-        dit_generation_params.diffusion_steps);
-  }
-  pb_dit_generation_params->set_temperature(dit_generation_params.temperature);
-  pb_dit_generation_params->set_top_k(dit_generation_params.top_k);
-  pb_dit_generation_params->set_top_p(dit_generation_params.top_p);
-  pb_dit_generation_params->set_repetition_penalty(
-      dit_generation_params.repetition_penalty);
-  pb_dit_generation_params->set_audio_duration_frames(
-      dit_generation_params.audio_duration_frames);
-  pb_dit_generation_params->set_audio_steps(dit_generation_params.audio_steps);
-  pb_dit_generation_params->set_audio_guidance_method(
-      dit_generation_params.audio_guidance_method);
-  pb_dit_generation_params->set_audio_sampling_rate(
-      dit_generation_params.audio_sampling_rate);
   return true;
 }
 
@@ -840,37 +447,57 @@ bool proto_to_dit_forward_input(const proto::DiTForwardInput& pb_dit_inputs,
 
   dit_inputs.negative_prompts_2 = std::move(negative_prompts_2);
 
-  for (const proto::MediaNamedTensor& pb_source :
-       pb_dit_inputs.media_sources()) {
-    torch::Tensor tensor = util::proto_to_torch(pb_source.tensor());
-    if (!tensor.defined()) {
-      LOG(ERROR) << "Failed to convert media tensor";
-      return false;
-    }
-    std::optional<TensorParameters> parameters =
-        proto_to_tensor_parameters(pb_source.tensor());
-    if (!parameters.has_value()) {
-      return false;
-    }
-    dit_inputs.media_sources.add(pb_source.name(),
-                                 pb_source.modality(),
-                                 std::move(tensor),
-                                 std::move(*parameters));
+  if (pb_dit_inputs.has_images()) {
+    dit_inputs.images = util::proto_to_torch(pb_dit_inputs.images());
   }
 
-  for (const proto::NamedTensor& pb_source : pb_dit_inputs.tensor_sources()) {
-    torch::Tensor tensor = util::proto_to_torch(pb_source.tensor());
-    if (!tensor.defined()) {
-      LOG(ERROR) << "Failed to convert named Tensor: " << pb_source.name();
-      return false;
+  if (pb_dit_inputs.has_images_list()) {
+    dit_inputs.images_list.reserve(
+        pb_dit_inputs.images_list().tensors().size());
+    for (const auto& pb_tensor : pb_dit_inputs.images_list().tensors()) {
+      dit_inputs.images_list.emplace_back(util::proto_to_torch(pb_tensor));
     }
-    std::optional<TensorParameters> parameters =
-        proto_to_tensor_parameters(pb_source.tensor());
-    if (!parameters.has_value()) {
-      return false;
-    }
-    dit_inputs.tensor_sources.add(
-        pb_source.name(), std::move(tensor), std::move(*parameters));
+  }
+
+  if (pb_dit_inputs.has_mask_images()) {
+    dit_inputs.mask_images = util::proto_to_torch(pb_dit_inputs.mask_images());
+  }
+
+  if (pb_dit_inputs.has_control_image()) {
+    dit_inputs.control_image =
+        util::proto_to_torch(pb_dit_inputs.control_image());
+  }
+
+  if (pb_dit_inputs.has_masked_image_latents()) {
+    dit_inputs.masked_image_latents =
+        util::proto_to_torch(pb_dit_inputs.masked_image_latents());
+  }
+
+  if (pb_dit_inputs.has_prompt_embeds()) {
+    dit_inputs.prompt_embeds =
+        util::proto_to_torch(pb_dit_inputs.prompt_embeds());
+  }
+
+  if (pb_dit_inputs.has_pooled_prompt_embeds()) {
+    dit_inputs.pooled_prompt_embeds =
+        util::proto_to_torch(pb_dit_inputs.pooled_prompt_embeds());
+  }
+
+  if (pb_dit_inputs.has_negative_prompt_embeds()) {
+    dit_inputs.negative_prompt_embeds =
+        util::proto_to_torch(pb_dit_inputs.negative_prompt_embeds());
+  }
+
+  if (pb_dit_inputs.has_negative_pooled_prompt_embeds()) {
+    dit_inputs.negative_pooled_prompt_embeds =
+        util::proto_to_torch(pb_dit_inputs.negative_pooled_prompt_embeds());
+  }
+
+  if (pb_dit_inputs.has_latents()) {
+    dit_inputs.latents = util::proto_to_torch(pb_dit_inputs.latents());
+  }
+  if (pb_dit_inputs.has_last_images()) {
+    dit_inputs.last_images = util::proto_to_torch(pb_dit_inputs.last_images());
   }
 
   if (!proto_to_generation_params(pb_dit_inputs.generation_params(),
@@ -879,9 +506,14 @@ bool proto_to_dit_forward_input(const proto::DiTForwardInput& pb_dit_inputs,
     return false;
   }
 
+  if (pb_dit_inputs.has_prompt_audio()) {
+    dit_inputs.prompt_audio =
+        util::proto_to_torch(pb_dit_inputs.prompt_audio());
+  }
   if (pb_dit_inputs.has_audio_prompt_text()) {
     dit_inputs.audio_prompt_text = pb_dit_inputs.audio_prompt_text();
   }
+
   return true;
 }
 
@@ -899,18 +531,7 @@ bool proto_to_generation_params(
       pb_dit_generation_params.guidance_scale();
   dit_generation_params.num_images_per_prompt =
       pb_dit_generation_params.num_images_per_prompt();
-  if (pb_dit_generation_params.seed_is_set()) {
-    dit_generation_params.seed_is_set = true;
-    if (pb_dit_generation_params.has_seed()) {
-      dit_generation_params.seed = pb_dit_generation_params.seed();
-    }
-  } else if (pb_dit_generation_params.has_seed()) {
-    // Backward compat: messages sent before seed_is_set existed.
-    dit_generation_params.seed = pb_dit_generation_params.seed();
-    dit_generation_params.seed_is_set = true;
-  } else {
-    dit_generation_params.seed_is_set = false;
-  }
+  dit_generation_params.seed = pb_dit_generation_params.seed();
   dit_generation_params.max_sequence_length =
       pb_dit_generation_params.max_sequence_length();
   dit_generation_params.strength = pb_dit_generation_params.strength();
@@ -919,6 +540,8 @@ bool proto_to_generation_params(
   dit_generation_params.cfg_renorm_min =
       pb_dit_generation_params.cfg_renorm_min();
   dit_generation_params.num_frames = pb_dit_generation_params.num_frames();
+  dit_generation_params.force_video_output =
+      pb_dit_generation_params.force_video_output();
   dit_generation_params.video_fps = pb_dit_generation_params.video_fps();
   dit_generation_params.guidance_scale_2 =
       pb_dit_generation_params.guidance_scale_2();
@@ -928,43 +551,6 @@ bool proto_to_generation_params(
   dit_generation_params.flow_shift = pb_dit_generation_params.flow_shift();
   dit_generation_params.num_videos_per_prompt =
       pb_dit_generation_params.num_videos_per_prompt();
-  // Text diffusion params
-  if (pb_dit_generation_params.has_max_new_tokens()) {
-    dit_generation_params.max_new_tokens =
-        pb_dit_generation_params.max_new_tokens();
-  }
-  if (pb_dit_generation_params.has_diffusion_steps()) {
-    dit_generation_params.diffusion_steps =
-        pb_dit_generation_params.diffusion_steps();
-  }
-  if (pb_dit_generation_params.has_temperature()) {
-    dit_generation_params.temperature = pb_dit_generation_params.temperature();
-  }
-  if (pb_dit_generation_params.has_top_k()) {
-    dit_generation_params.top_k = pb_dit_generation_params.top_k();
-  }
-  if (pb_dit_generation_params.has_top_p()) {
-    dit_generation_params.top_p = pb_dit_generation_params.top_p();
-  }
-  if (pb_dit_generation_params.has_repetition_penalty()) {
-    dit_generation_params.repetition_penalty =
-        pb_dit_generation_params.repetition_penalty();
-  }
-  if (pb_dit_generation_params.has_audio_duration_frames()) {
-    dit_generation_params.audio_duration_frames =
-        pb_dit_generation_params.audio_duration_frames();
-  }
-  if (pb_dit_generation_params.has_audio_steps()) {
-    dit_generation_params.audio_steps = pb_dit_generation_params.audio_steps();
-  }
-  if (pb_dit_generation_params.has_audio_guidance_method()) {
-    dit_generation_params.audio_guidance_method =
-        pb_dit_generation_params.audio_guidance_method();
-  }
-  if (pb_dit_generation_params.has_audio_sampling_rate()) {
-    dit_generation_params.audio_sampling_rate =
-        pb_dit_generation_params.audio_sampling_rate();
-  }
   return true;
 }
 
@@ -982,22 +568,6 @@ bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
     torch_tensor_vec.emplace_back(std::move(torch_tensor));
   }
   dit_outputs.tensors = std::move(torch_tensor_vec);
-
-  // Deserialize text_output for text diffusion models
-  dit_outputs.text_output.assign(pb_dit_outputs.text_output().begin(),
-                                 pb_dit_outputs.text_output().end());
-
-  const auto& pb_audio_tensor_list = pb_dit_outputs.audio_tensors();
-  dit_outputs.audio_tensors.reserve(pb_audio_tensor_list.tensors_size());
-  for (const proto::Tensor& pb_tensor : pb_audio_tensor_list.tensors()) {
-    torch::Tensor tensor = util::proto_to_torch(pb_tensor);
-    if (!tensor.defined()) {
-      LOG(ERROR) << "Failed to convert audio Tensor list item";
-      return false;
-    }
-    dit_outputs.audio_tensors.emplace_back(std::move(tensor));
-  }
-
   return true;
 }
 

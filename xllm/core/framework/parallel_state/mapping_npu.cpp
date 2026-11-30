@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/parallel_state/mapping_npu.h"
+#include "mapping_npu.h"
 
 #include <glog/logging.h>
 
@@ -56,13 +56,19 @@ int32_t get_hccl_buffer_size_or_default(int32_t default_buffer_size) {
 
 namespace xllm {
 
+// HACK: Static counter for auto-assigning buffer_offset in multi-model
+// scenarios. This is a hack solution and should be refactored later.
+int32_t MappingNPU::s_buffer_offset_counter_ = 0;
+
 MappingNPU::MappingNPU(const std::string rank_table_file,
                        const int32_t world_size,
                        const int32_t rank,
                        const Options& options)
     : rank_table_file_(rank_table_file), rank_(rank), options_(options) {
-  buffer_offset_ = options.buffer_offset();
-  CHECK_GE(buffer_offset_, 0);
+  // HACK: Auto-assign buffer_offset for multi-model scenarios.
+  // Increments for each MappingNPU instance. This is a hack and should be
+  // refactored later.
+  buffer_offset_ = s_buffer_offset_counter_++;
   num_nodes_ = get_num_nodes();
   world_size_ = world_size;
   local_world_size_ = world_size / num_nodes_;
@@ -73,7 +79,6 @@ MappingNPU::MappingNPU(const std::string rank_table_file,
   get_tp_group(word_embed_tp_);
   get_dp_group(word_embed_dp_);
   get_tp_group(attn_tp_);
-  get_layerwise_split_group(attn_layerwise_split_);
   get_tp_group(attn_o_proj_tp_);
   get_dp_group(attn_dp_);
   get_dp_group(attn_o_proj_dp_);
@@ -137,7 +142,6 @@ MappingNPU::MappingNPU(const std::string rank_table_file,
   lm_head_tp_.buffer_size(unified_buffer);
   lm_head_dp_.buffer_size(unified_buffer);
   attn_cp_.buffer_size(unified_buffer);
-  attn_layerwise_split_.buffer_size(unified_buffer);
   attn_inner_sp_.domain(attn_tp_.domain());
 }
 
@@ -205,9 +209,6 @@ void MappingNPU::parse_parallel_info() {
     attn_cp_.group_size(options_.cp_size());
   }
 
-  attn_layerwise_split_.group_size(options_.layerwise_split_size());
-  attn_layerwise_split_.backend("hccl");
-
   const int32_t cp_group_size =
       attn_cp_.group_size() > 0 ? attn_cp_.group_size() : 1;
   const int32_t kv_split_group_size =
@@ -215,19 +216,13 @@ void MappingNPU::parse_parallel_info() {
   attn_kv_split_.group_size(kv_split_group_size);
   attn_kv_split_.backend("hccl");
 
-  // Embed/LMHead use dp-local TP (cp*tp), not attn_tp (CP-local).
-  const int32_t dp_local_tp_group_size =
-      attn_dp_.group_size() > 0 ? world_size_ / attn_dp_.group_size()
-                                : world_size_;
   // word embed
   word_embed_tp_ = ParallelInfo(attn_tp_);
-  word_embed_tp_.group_size(dp_local_tp_group_size);
   word_embed_dp_ = ParallelInfo(attn_dp_);
   // lm_head
   if (ENV_enable_dp_partition_up) {
     if (!ENV_lm_head_local_tp) {
       lm_head_tp_ = ParallelInfo(attn_tp_);
-      lm_head_tp_.group_size(dp_local_tp_group_size);
       lm_head_dp_ = ParallelInfo(attn_dp_);
     }
   } else {
@@ -253,7 +248,11 @@ void MappingNPU::validate() {
     CHECK(attn_dp_.group_size() == 1) << "DP size should be 1 if CP size > 1";
   }
 
-  // kv_split_size must be 1 or a divisor of cp_size (<= cp_size).
+  // KV split must either match cp_size (legacy) or be a divisor of it. The
+  // > cp_size case is rejected on purpose - it would force a mapping across
+  // attnCp boundaries (intersecting TP/EP) which is out of scope for this
+  // refactor. kv_split_size == 1 is allowed and means each CP rank owns a
+  // full KV replica.
   const int32_t kv_split = attn_kv_split_.group_size();
   const int32_t cp_sz = std::max(1, attn_cp_.group_size());
   CHECK(kv_split >= 1) << "kv_split size must be >= 1, got " << kv_split;
@@ -263,15 +262,6 @@ void MappingNPU::validate() {
   CHECK(cp_sz % kv_split == 0)
       << "cp_size (" << cp_sz << ") must be divisible by kv_split_size ("
       << kv_split << ").";
-
-  const int32_t layerwise_split_size = attn_layerwise_split_.group_size();
-  const int32_t attn_tp_size = attn_tp_.group_size();
-  CHECK(layerwise_split_size >= 1)
-      << "layerwise_split_size must be >= 1, got " << layerwise_split_size;
-  CHECK(attn_tp_size % layerwise_split_size == 0)
-      << "attention tp size (" << attn_tp_size
-      << ") must be divisible by layerwise_split_size (" << layerwise_split_size
-      << ").";
 
   CHECK(attn_tp_.group_size() * attn_dp_.group_size() * attn_cp_.group_size() ==
         world_size_)
@@ -406,32 +396,6 @@ void MappingNPU::get_kv_split_group(ParallelInfo& parallel_info) {
   get_dp_group(parallel_info);
 }
 
-void MappingNPU::get_layerwise_split_group(ParallelInfo& parallel_info) {
-  const int32_t split_size = parallel_info.group_size();
-  std::vector<std::vector<int32_t>> rank_per_group;
-  for (const std::vector<int32_t>& tp_group : attn_tp_.rank_per_group()) {
-    if (tp_group.empty() || tp_group.front() >= world_size_) {
-      continue;
-    }
-    CHECK_EQ(tp_group.size(), static_cast<size_t>(attn_tp_.group_size()));
-    for (size_t begin = 0; begin < tp_group.size();
-         begin += static_cast<size_t>(split_size)) {
-      const size_t end = begin + static_cast<size_t>(split_size);
-      rank_per_group.emplace_back(tp_group.begin() + begin,
-                                  tp_group.begin() + end);
-    }
-  }
-
-  parallel_info.num_group(static_cast<int32_t>(rank_per_group.size()));
-  parallel_info.rank_per_group(rank_per_group);
-  auto [current_group_id, local_rank] =
-      get_current_group_id(rank_per_group, rank_);
-  CHECK(current_group_id >= 0 && local_rank >= 0)
-      << "Failed to get layerwise split group for rank " << rank_;
-  parallel_info.current_group_id(current_group_id);
-  parallel_info.rank(local_rank);
-}
-
 void MappingNPU::get_domain(ParallelInfo& src,
                             ParallelInfo& dst,
                             const int32_t start_idx) {
@@ -458,10 +422,7 @@ nlohmann::json MappingNPU::to_json() {
   // when enable lmhead, the data is output in
   // the form of a data parallel (DP) strategy.
   if (ENV_enable_dp_partition_up) {
-    // Emit the dp-local-TP group (lm_head_tp_, size cp*tp) — not attn_tp_ (size
-    // tp) — so the LM head shards across the full TP within a DP and does not
-    // replicate weights across CP ranks. See parse_parallel_info().
-    lmhead_tp = lm_head_tp_.to_json(buffer_offset_);
+    lmhead_tp = attn_tp_.to_json(buffer_offset_);
     lmhead_dp = attn_dp_.to_json(buffer_offset_);
   } else {
     lmhead_tp = mlp_tp_.to_json(buffer_offset_);
@@ -493,7 +454,6 @@ nlohmann::json MappingNPU::to_json() {
   data["lmHeadDp"] = lmhead_dp;
   data["lcocAttnTp"] = attn_tp_.to_json(buffer_offset_);
   data["attnCp"] = attn_cp_.to_json(buffer_offset_);
-  data["attnLayerwiseSplit"] = attn_layerwise_split_.to_json(buffer_offset_);
   // KV split metadata. ATB layers that consume `kvSplit` use it to size the
   // prefix AllGather (or to skip it entirely when group_size == 1).
   // Older ATB versions ignore the unknown key, preserving backward

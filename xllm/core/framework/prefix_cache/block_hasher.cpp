@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,77 +13,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/prefix_cache/block_hasher.h"
+#include "block_hasher.h"
 
 #include <string.h>
 #include <xxHash/xxhash.h>
 
-#include <algorithm>
-#include <utility>
-
+#include "common/global_flags.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/speculative_config.h"
 
 namespace xllm {
-
-namespace {
-
-class MtpBlockHasher final : public BlockHasher {
- public:
-  explicit MtpBlockHasher(std::unique_ptr<BlockHasher> hasher)
-      : hasher_(std::move(hasher)) {}
-
-  void compute(const Slice<int32_t>& token_ids,
-               int32_t start_token_idx,
-               int32_t end_token_idx,
-               const uint8_t* pre_hash_value,
-               XXH3Key& hash_key) override {
-    CHECK_LT(static_cast<size_t>(end_token_idx), token_ids.size());
-    hasher_->compute(token_ids,
-                     start_token_idx,
-                     end_token_idx + 1,
-                     pre_hash_value,
-                     hash_key);
-  }
-
- private:
-  std::unique_ptr<BlockHasher> hasher_;
-};
-
-}  // namespace
-
-BlockHasherType mtp_hasher_type(BlockHasherType base,
-                                int32_t num_speculative_tokens,
-                                std::string_view algorithm) {
-  if (num_speculative_tokens <= 0 ||
-      !SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-    return base;
-  }
-  switch (base) {
-    case BlockHasherType::TEXT:
-      return BlockHasherType::MTP_TEXT;
-    case BlockHasherType::MM:
-      return BlockHasherType::MTP_MM;
-    default:
-      return base;
-  }
-}
-
-size_t block_hash_lookahead(BlockHasherType type) {
-  return type == BlockHasherType::MTP_TEXT || type == BlockHasherType::MTP_MM
-             ? 1
-             : 0;
-}
-
-size_t num_hash_blocks(BlockHasherType type,
-                       size_t num_tokens,
-                       size_t block_size) {
-  const size_t lookahead = block_hash_lookahead(type);
-  if (block_size == 0 || num_tokens <= lookahead) {
-    return 0;
-  }
-  return (num_tokens - lookahead) / block_size;
-}
 
 void xxh3_128bits_hash(const uint8_t* pre_hash_value,
                        const Slice<int32_t>& token_ids,
@@ -138,59 +76,13 @@ void mm_xxh3_128bits_hash(const std::vector<const uint8_t*>& mm_hash_values,
   XXH128_hash_t mm_hash =
       XXH3_128bits_withSeed(reinterpret_cast<const void*>(key_buffer.data()),
                             key_buffer.size(),
-                            KVCacheConfig::get_instance().xxh3_128bits_seed());
+                            FLAGS_xxh3_128bits_seed);
   std::memcpy(hash_value, &mm_hash, sizeof(mm_hash));
-}
-
-void extend_prefix_hashes(BlockHasherType type,
-                          const MMData& mm_data,
-                          const Slice<int32_t>& token_ids,
-                          size_t block_size,
-                          size_t boundary_blocks,
-                          std::vector<XXH3Key>& hashes) {
-  boundary_blocks = std::min(
-      boundary_blocks, num_hash_blocks(type, token_ids.size(), block_size));
-  if (block_size == 0 || boundary_blocks <= hashes.size()) {
-    return;
-  }
-  const size_t start_block = hashes.size();
-  std::unique_ptr<BlockHasher> hasher = BlockHasher::create(
-      type, mm_data, static_cast<int32_t>(start_block * block_size));
-  hashes.reserve(boundary_blocks);
-  // Keep the parent hash in a stable local rather than a pointer into `hashes`:
-  // the emplace_back below may reallocate the vector and invalidate any
-  // interior pointer. A null pointer (not a zero hash) marks the first block,
-  // since an all-zero hash is itself a valid digest.
-  XXH3Key previous_hash{};
-  const uint8_t* previous_hash_ptr = nullptr;
-  if (start_block > 0) {
-    previous_hash = hashes.back();
-    previous_hash_ptr = previous_hash.data;
-  }
-  for (size_t block_idx = start_block; block_idx < boundary_blocks;
-       ++block_idx) {
-    XXH3Key key;
-    hasher->compute(token_ids,
-                    static_cast<int32_t>(block_idx * block_size),
-                    static_cast<int32_t>((block_idx + 1) * block_size),
-                    previous_hash_ptr,
-                    key);
-    hashes.emplace_back(key);
-    previous_hash = key;
-    previous_hash_ptr = previous_hash.data;
-  }
 }
 
 std::unique_ptr<BlockHasher> BlockHasher::create(BlockHasherType type,
                                                  const MMData& mm_data,
                                                  int32_t start_token_idx) {
-  if (type == BlockHasherType::MTP_TEXT || type == BlockHasherType::MTP_MM) {
-    const BlockHasherType base_type = type == BlockHasherType::MTP_TEXT
-                                          ? BlockHasherType::TEXT
-                                          : BlockHasherType::MM;
-    return std::make_unique<MtpBlockHasher>(
-        create(base_type, mm_data, start_token_idx));
-  }
   if (type == BlockHasherType::MM) {
     return std::make_unique<MMBlockHasher>(mm_data, start_token_idx);
   }
@@ -245,28 +137,24 @@ std::vector<const uint8_t*> MMBlockHasher::get_block_mm_hash_values(
   const auto& mm_items = mm_data_.items<MMItemVec>();
   std::vector<const uint8_t*> mm_hash_values;
   const int32_t num_mm_items = mm_data_.size();
-  mm_hash_values.reserve(num_mm_items - next_item_idx_);
-  int32_t item_idx = next_item_idx_;
-  while (item_idx < num_mm_items) {
-    const auto& pos = mm_items[item_idx].state().token_pos();
+  while (next_item_idx_ < num_mm_items) {
+    const auto& pos = mm_items[next_item_idx_].state().token_pos();
     const int32_t item_start_token_idx = pos.offset;
     const int32_t item_end_token_idx = item_start_token_idx + pos.length;
     if (end_token_idx <= item_start_token_idx) {
       break;
     }
     if (start_token_idx >= item_end_token_idx) {
-      next_item_idx_ = ++item_idx;
+      ++next_item_idx_;
       continue;
     }
-    const auto& schedule_data = mm_items[item_idx].state().schedule_data();
-    mm_hash_values.emplace_back(schedule_data.key.data);
+    const auto& schedule_data =
+        mm_items[next_item_idx_].state().schedule_data();
+    mm_hash_values.push_back(schedule_data.key.data);
     if (item_end_token_idx > end_token_idx) {
       break;
     }
-    // Retire an item only when the next block starts past it. MTP blocks
-    // overlap by one token, so consuming through end_token_idx here would
-    // drop the boundary item's identity from the following block.
-    ++item_idx;
+    ++next_item_idx_;
   }
   return mm_hash_values;
 }

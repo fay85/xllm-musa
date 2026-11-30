@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -42,11 +42,6 @@ bool WorkerClient::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return worker_->allocate_kv_cache(kv_cache_shape);
 }
 
-bool WorkerClient::set_speculative_validate_time_predictor(
-    const SpeculativeProfileRegistry::ValidateTimePredictor& predictor) {
-  return worker_->set_speculative_validate_time_predictor(predictor);
-}
-
 void WorkerClient::get_cache_info(uint64_t& cluster_id,
                                   std::string& addr,
                                   uint16_t& port) {
@@ -80,9 +75,16 @@ std::tuple<int64_t, int64_t> WorkerClient::estimate_kv_cache_capacity() {
 bool WorkerClient::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
-  auto future =
-      worker_->pull_kv_blocks_async(src_cluster_id, src_addr, mappings);
+    const std::vector<uint64_t>& src_blocks,
+    const std::vector<uint64_t>& dst_blocks,
+    const std::vector<uint64_t>& src_linear_state_ids,
+    const std::vector<uint64_t>& dst_linear_state_ids) {
+  auto future = worker_->pull_kv_blocks_async(src_cluster_id,
+                                              src_addr,
+                                              src_blocks,
+                                              dst_blocks,
+                                              src_linear_state_ids,
+                                              dst_linear_state_ids);
   return std::move(future).get();
 }
 
@@ -137,8 +139,16 @@ folly::SemiFuture<bool> WorkerClient::allocate_kv_cache_with_transfer_async(
 folly::SemiFuture<bool> WorkerClient::pull_kv_blocks_async(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
-  return worker_->pull_kv_blocks_async(src_cluster_id, src_addr, mappings);
+    const std::vector<uint64_t>& src_blocks,
+    const std::vector<uint64_t>& dst_blocks,
+    const std::vector<uint64_t>& src_linear_state_ids,
+    const std::vector<uint64_t>& dst_linear_state_ids) {
+  return worker_->pull_kv_blocks_async(src_cluster_id,
+                                       src_addr,
+                                       src_blocks,
+                                       dst_blocks,
+                                       src_linear_state_ids,
+                                       dst_linear_state_ids);
 }
 
 folly::SemiFuture<uint32_t> WorkerClient::transfer_kv_blocks(
@@ -150,9 +160,9 @@ folly::SemiFuture<uint32_t> WorkerClient::transfer_kv_blocks(
 }
 
 void WorkerClient::prefetch_from_storage(
-    const std::shared_ptr<const StoragePrefetchRequest>& request,
-    std::shared_ptr<PrefetchResult> result,
-    size_t worker_index) {
+    const std::vector<BlockTransferInfo>& block_transfer_info,
+    std::shared_ptr<std::atomic<int32_t>> flag,
+    std::shared_ptr<std::atomic<uint32_t>> success_cnt) {
   NOT_IMPLEMENTED();
 }
 
@@ -169,11 +179,6 @@ folly::SemiFuture<bool> WorkerClient::sleep_async(MasterStatus master_status) {
 folly::SemiFuture<bool> WorkerClient::wakeup_async(
     const WakeupOptions& options) {
   return worker_->wakeup_async(options);
-}
-
-folly::SemiFuture<bool> WorkerClient::update_weights_async(
-    const std::string& /*weights_path*/) {
-  LOG(FATAL) << "WorkerClient Method update_weights is UnImplemented.";
 }
 
 folly::SemiFuture<bool> WorkerClient::start_profile_async() {

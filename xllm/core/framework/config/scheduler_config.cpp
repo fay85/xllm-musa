@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,27 +20,15 @@ limitations under the License.
 
 DEFINE_int32(max_tokens_per_batch, 10240, "Max number of tokens per batch.");
 
-DEFINE_int32(max_seqs_per_batch, 200, "Max number of sequences per batch.");
-
-#if defined(USE_MUSA)
-constexpr bool kMusaDefault_enable_schedule_overlap = true;
-#else
-constexpr bool kMusaDefault_enable_schedule_overlap = false;
-#endif
+DEFINE_int32(max_seqs_per_batch, 1024, "Max number of sequences per batch.");
 
 DEFINE_bool(enable_schedule_overlap,
-            kMusaDefault_enable_schedule_overlap,
+            false,
             "Whether to enable schedule overlap.");
 
 DEFINE_double(prefill_scheduling_memory_usage_threshold,
               0.95,
               "The memory usage threshold during prefill scheduling.");
-
-DEFINE_int32(decode_reserved_tokens_per_request,
-             512,
-             "PD decode only: tokens of growth kept free per admitted decode "
-             "request when admitting new requests or restoring preempted "
-             "ones. 0 disables the reserve.");
 
 DEFINE_bool(enable_chunked_prefill, true, "Whether to enable chunked prefill.");
 
@@ -51,25 +39,6 @@ DEFINE_int32(max_tokens_per_chunk_for_prefill,
 DEFINE_int32(chunked_match_frequency,
              2,
              "Number of sequence prefix cache match frequency.");
-
-DEFINE_int32(prefill_batch_wait_ms,
-             0,
-             "When the engine is idle, wait up to this many milliseconds for "
-             "requests that have been accepted but are still being "
-             "tokenized, so that requests arriving together are prefilled in "
-             "one batch. 0 disables the wait.");
-
-DEFINE_int32(decode_priority_max_wait_ms,
-             0,
-             "When prefill and decode run in separate batches, defer new "
-             "prefill requests while decode requests are running, until one "
-             "of them has waited this many milliseconds. Trades TTFT for "
-             "TPOT. 0 keeps the prefill-first behavior.");
-
-DEFINE_bool(enable_mix_batch,
-            true,
-            "Enable mixed batch (prefill + decode in same batch). "
-            "Forced to false when CP or MTP is active.");
 
 DEFINE_bool(use_zero_evict,
             false,
@@ -83,6 +52,10 @@ DEFINE_int32(
 DEFINE_string(priority_strategy,
               "fcfs",
               "Priority strategy for requests(e.g. fcfs, priority, deadline).");
+
+DEFINE_bool(use_mix_scheduler,
+            false,
+            "Use MixScheduler for handling prefill and decode uniformly.");
 
 DEFINE_bool(enable_online_preempt_offline,
             true,
@@ -100,12 +73,6 @@ DEFINE_bool(enable_starve_prevent,
             true,
             "Whether to enable anti-starvation in MixScheduler.");
 
-DEFINE_bool(enable_dp_fair_token_budget,
-            true,
-            "Fair per-DP-group token budget for prefill scheduling on disagg "
-            "PD PREFILL instances. Caps each DP group at "
-            "max_tokens_per_batch / dp_size tokens per scheduling round.");
-
 namespace xllm {
 
 void SchedulerConfig::from_flags() {
@@ -113,21 +80,17 @@ void SchedulerConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_seqs_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_schedule_overlap);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_scheduling_memory_usage_threshold);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(decode_reserved_tokens_per_request);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_chunked_prefill);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_tokens_per_chunk_for_prefill);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(chunked_match_frequency);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_batch_wait_ms);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(decode_priority_max_wait_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_zero_evict);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_decode_token_per_sequence);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(priority_strategy);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mix_batch);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(use_mix_scheduler);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_online_preempt_offline);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(aggressive_coeff);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(starve_threshold);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_starve_prevent);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_dp_fair_token_budget);
 }
 
 void SchedulerConfig::from_json(const JsonReader& json) {
@@ -135,21 +98,17 @@ void SchedulerConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_seqs_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_schedule_overlap);
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_scheduling_memory_usage_threshold);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(decode_reserved_tokens_per_request);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_chunked_prefill);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_tokens_per_chunk_for_prefill);
   XLLM_CONFIG_ASSIGN_FROM_JSON(chunked_match_frequency);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_batch_wait_ms);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(decode_priority_max_wait_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_zero_evict);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_decode_token_per_sequence);
   XLLM_CONFIG_ASSIGN_FROM_JSON(priority_strategy);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mix_batch);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(use_mix_scheduler);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_online_preempt_offline);
   XLLM_CONFIG_ASSIGN_FROM_JSON(aggressive_coeff);
   XLLM_CONFIG_ASSIGN_FROM_JSON(starve_threshold);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_starve_prevent);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_dp_fair_token_budget);
 }
 
 void SchedulerConfig::append_config_json(
@@ -164,17 +123,11 @@ void SchedulerConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, prefill_scheduling_memory_usage_threshold);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, decode_reserved_tokens_per_request);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_chunked_prefill);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, max_tokens_per_chunk_for_prefill);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, chunked_match_frequency);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, prefill_batch_wait_ms);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, decode_priority_max_wait_ms);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, use_zero_evict);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -182,7 +135,7 @@ void SchedulerConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, priority_strategy);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_mix_batch);
+      config_json, default_config, use_mix_scheduler);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_online_preempt_offline);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -191,8 +144,6 @@ void SchedulerConfig::append_config_json(
       config_json, default_config, starve_threshold);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_starve_prevent);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_dp_fair_token_budget);
 }
 
 SchedulerConfig& SchedulerConfig::get_instance() {

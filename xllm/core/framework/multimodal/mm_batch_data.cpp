@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "mm_batch_data.h"
 
-#include <algorithm>
 #include <cstring>
 
 #include "core/util/tensor_helper.h"
@@ -24,7 +23,9 @@ limitations under the License.
 
 namespace xllm {
 
-MMBatchData::MMBatchData(const std::vector<MMData>& data) { this->batch(data); }
+MMBatchData::MMBatchData(const std::vector<MMData>& datas) {
+  this->batch(datas);
+}
 
 MMBatchData::MMBatchData(uint32_t type, const MMDict& items)
     : type_(type), data_(std::move(items)) {}
@@ -50,67 +51,28 @@ void MMBatchData::get(const MMKey& key, std::vector<torch::Tensor>& vec) const {
   }
 }
 
-namespace {
-bool concat_metadata(const std::vector<torch::Tensor>& tensors,
-                     torch::Tensor& output) {
-  if (tensors.empty() || !tensors.front().defined()) {
-    return false;
-  }
-  const auto device = tensors.front().device();
-  const bool can_use_meta = std::all_of(
-      tensors.begin(), tensors.end(), [&device](const torch::Tensor& tensor) {
-        return tensor.defined() && tensor.device() == device &&
-               tensor.layout() == torch::kStrided;
-      });
-  if (!can_use_meta) {
-    // Preserve safe_concat's original device/layout compatibility semantics.
-    return safe_concat(tensors, output);
-  }
-
-  if (!can_concat_tensors(tensors)) {
-    return false;
-  }
-  auto sizes = tensors.front().sizes().vec();
-  sizes.front() = 0;
-  for (const auto& tensor : tensors) {
-    sizes.front() += tensor.size(0);
-  }
-  // Do not run cat on meta tensors: its Python kernel can wait for the GIL
-  // while the serving thread is waiting for this C++ input-building task.
-  output = torch::empty(sizes, tensors.front().options().device(torch::kMeta));
-  return true;
-}
-
-void move_dict_to_device(MMDict& dict, const torch::Device& device) {
-  for (auto& [key, value] : dict) {
-    if (std::holds_alternative<torch::Tensor>(value)) {
-      value = safe_to(std::get<torch::Tensor>(value), device, true);
-    } else if (std::holds_alternative<std::vector<torch::Tensor>>(value)) {
-      for (auto& tensor : std::get<std::vector<torch::Tensor>>(value)) {
-        tensor = safe_to(tensor, device, true);
-      }
-    }
-  }
-}
-}  // namespace
-
 void MMBatchData::to(const torch::Device& device) {
-  move_dict_to_device(data_, device);
+  MMDict dict;
 
-  // Move per-item tensors (raw inputs and user-supplied embeddings) too. The
-  // executor re-gathers inputs from per-item MMDataItem data() before running
-  // the encoder, so a move limited to the top-level data_ dict would be
-  // clobbered by that gather. Normalizing here keeps device movement in the
-  // single input_params.to path instead of scattered per-visitor safe_to calls.
-  for (auto& mm_data : mm_datas_) {
-    if (mm_data.hold<MMItemVec>()) {
-      for (auto& item : mm_data.items<MMItemVec>()) {
-        move_dict_to_device(item.mutable_data(), device);
+  for (const auto& pair : data_) {
+    if (std::holds_alternative<torch::Tensor>(pair.second)) {
+      dict[pair.first] =
+          safe_to(std::get<torch::Tensor>(pair.second), device, true);
+    } else if (std::holds_alternative<std::vector<torch::Tensor>>(
+                   pair.second)) {
+      const auto& lst = std::get<std::vector<torch::Tensor>>(pair.second);
+
+      std::vector<torch::Tensor> vec;
+      vec.reserve(lst.size());
+
+      for (const auto& item : lst) {
+        vec.emplace_back(safe_to(item, device, true));
       }
-    } else if (mm_data.hold<MMDict>()) {
-      move_dict_to_device(mm_data.items<MMDict>(), device);
+      dict[pair.first] = std::move(vec);
     }
   }
+
+  data_ = std::move(dict);
 }
 
 MMBatchData MMBatchData::to(const MMBatchData& mm_data,
@@ -120,20 +82,16 @@ MMBatchData MMBatchData::to(const MMBatchData& mm_data,
   return new_mm_data;
 }
 
-void MMBatchData::batch(std::vector<MMData> mm_datas,
-                        bool materialize_tensors) {
+void MMBatchData::batch(const std::vector<MMData>& mm_datas) {
   mm_datas_ = std::move(mm_datas);
   CollectMMDataTensorVisitor visitor;
   this->foreach (static_cast<MMData::IVisitor&>(visitor));
 
   MMDict dict;
-  for (auto& pair : visitor.datas_) {
+  for (const auto& pair : visitor.datas_) {
     torch::Tensor tar;
-    const bool concatenated = materialize_tensors
-                                  ? safe_concat(pair.second, tar)
-                                  : concat_metadata(pair.second, tar);
-    if (concatenated) {
-      dict[pair.first] = std::move(tar);
+    if (safe_concat(pair.second, tar)) {
+      dict[pair.first] = tar;
     } else {
       dict[pair.first] = std::move(pair.second);
     }

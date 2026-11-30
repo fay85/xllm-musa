@@ -1,11 +1,11 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -72,7 +72,7 @@ class VersionSingleton {
   }
 
   static std::vector<std::string> GetVersions() {
-    std::lock_guard<std::shared_mutex> lock(instance_map_mutex_);
+    std::shared_lock<std::shared_mutex> lock(instance_map_mutex_);
     std::vector<std::string> versions;
     for (const auto& pair : instance_map_) {
       versions.push_back(pair.first);
@@ -81,7 +81,7 @@ class VersionSingleton {
   }
 
   static void DestroyAllInstances() {
-    std::lock_guard<std::shared_mutex> lock(instance_map_mutex_);
+    std::unique_lock<std::shared_mutex> lock(instance_map_mutex_);
     instance_map_.clear();
     instance_version_list_.clear();
   }

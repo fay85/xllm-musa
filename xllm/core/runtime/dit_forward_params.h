@@ -1,11 +1,11 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -27,6 +27,16 @@ namespace xllm {
 
 // dit related forward input params
 struct DiTForwardInput {
+  bool valid() const {
+    return prompts.size() > 0 || prompt_embeds.defined() ||
+           pooled_prompt_embeds.defined();
+  }
+
+  void save_with_prefix(std::string prefix) const {
+    torch::save(images, prefix + "images_cpp.pt");
+    torch::save(prompt_embeds, prefix + "prompt_embeds_cpp.pt");
+    torch::save(negative_prompt_embeds, prefix + "neg_prompt_embeds_cpp.pt");
+  }
   void debug_print(std::ostream& os = std::cout) const {
     os << "=== DiTForwardInput Debug Info ===" << std::endl;
 
@@ -65,25 +75,86 @@ struct DiTForwardInput {
     // Print tensor shapes
     os << "\n--- Tensor Shapes ---" << std::endl;
 
-    os << "media_sources: [";
-    for (size_t index = 0; index < media_sources.size(); ++index) {
-      const MediaNamedTensor& source = media_sources.at(index);
-      os << source.name << ":" << source.tensor.sizes();
-      if (index + 1 < media_sources.size()) {
-        os << ", ";
+    os << "images: ";
+    if (images.defined()) {
+      os << images.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
+
+    os << "images_list: [";
+    for (size_t i = 0; i < images_list.size(); ++i) {
+      if (images_list[i].defined()) {
+        os << images_list[i].sizes();
+      } else {
+        os << "undefined";
       }
+      if (i < images_list.size() - 1) os << ", ";
     }
     os << "]" << std::endl;
 
-    os << "tensor_sources: [";
-    for (size_t index = 0; index < tensor_sources.size(); ++index) {
-      const NamedTensor& tensor_input = tensor_sources.entries()[index];
-      os << tensor_input.name << ":" << tensor_input.tensor.sizes();
-      if (index + 1 < tensor_sources.size()) {
-        os << ", ";
-      }
+    os << "mask_images: ";
+    if (mask_images.defined()) {
+      os << mask_images.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
     }
-    os << "]" << std::endl;
+
+    os << "control_image: ";
+    if (control_image.defined()) {
+      os << control_image.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
+
+    os << "masked_image_latents: ";
+    if (masked_image_latents.defined()) {
+      os << masked_image_latents.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
+
+    os << "prompt_embeds: ";
+    if (prompt_embeds.defined()) {
+      os << prompt_embeds.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
+
+    os << "pooled_prompt_embeds: ";
+    if (pooled_prompt_embeds.defined()) {
+      os << pooled_prompt_embeds.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
+
+    os << "negative_prompt_embeds: ";
+    if (negative_prompt_embeds.defined()) {
+      os << negative_prompt_embeds.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
+
+    os << "negative_pooled_prompt_embeds: ";
+    if (negative_pooled_prompt_embeds.defined()) {
+      os << negative_pooled_prompt_embeds.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
+
+    os << "latents: ";
+    if (latents.defined()) {
+      os << latents.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
+
+    os << "last_images: ";
+    if (last_images.defined()) {
+      os << last_images.sizes() << std::endl;
+    } else {
+      os << "undefined" << std::endl;
+    }
 
     // Print generation_params
     os << "\n--- Generation Parameters ---" << std::endl;
@@ -107,8 +178,53 @@ struct DiTForwardInput {
                      torch::ScalarType dtype = torch::kBFloat16) const {
     DiTForwardInput input = *this;
 
-    input.tensor_sources = tensor_sources.to(device, dtype);
-    input.media_sources = media_sources.to(device);
+    if (prompt_embeds.defined()) {
+      input.prompt_embeds = prompt_embeds.to(device, dtype);
+    }
+
+    if (pooled_prompt_embeds.defined()) {
+      input.pooled_prompt_embeds = pooled_prompt_embeds.to(device, dtype);
+    }
+
+    if (negative_prompt_embeds.defined()) {
+      input.negative_prompt_embeds = negative_prompt_embeds.to(device, dtype);
+    }
+
+    if (negative_pooled_prompt_embeds.defined()) {
+      input.negative_pooled_prompt_embeds =
+          negative_pooled_prompt_embeds.to(device, dtype);
+    }
+
+    if (latents.defined()) {
+      input.latents = latents.to(device, dtype);
+    }
+
+    if (masked_image_latents.defined()) {
+      input.masked_image_latents = masked_image_latents.to(device, dtype);
+    }
+
+    if (images.defined()) {
+      input.images = images.to(device, dtype);
+    }
+
+    if (mask_images.defined()) {
+      input.mask_images = mask_images.to(device, dtype);
+    }
+
+    for (auto& img : input.images_list) {
+      img = img.to(device, dtype);
+    }
+
+    if (control_image.defined()) {
+      input.control_image = control_image.to(device, dtype);
+    }
+
+    if (last_images.defined()) {
+      input.last_images = last_images.to(device, dtype);
+    }
+    if (prompt_audio.defined()) {
+      input.prompt_audio = prompt_audio.to(device, torch::kFloat32);
+    }
     return input;
   }
 
@@ -126,9 +242,32 @@ struct DiTForwardInput {
   // Secondary negative prompt to exclude additional unwanted features
   std::vector<std::string> negative_prompts_2;
 
-  DiTMediaSources media_sources;
+  torch::Tensor images;
 
-  DiTTensorSources tensor_sources;
+  std::vector<torch::Tensor> images_list;
+
+  torch::Tensor mask_images;
+
+  torch::Tensor control_image;
+
+  torch::Tensor masked_image_latents;
+
+  torch::Tensor prompt_embeds;
+
+  torch::Tensor pooled_prompt_embeds;
+
+  torch::Tensor negative_prompt_embeds;
+
+  torch::Tensor negative_pooled_prompt_embeds;
+
+  torch::Tensor latents;
+
+  // Last images for video generation
+  torch::Tensor last_images;
+
+  // Optional prompt audio for voice cloning (LongCat-AudioDiT)
+  // Shape: (batch, 1, num_samples) at 24kHz
+  torch::Tensor prompt_audio;
 
   // Transcript of the prompt audio — used for duration estimation only.
   std::string audio_prompt_text;
@@ -139,12 +278,11 @@ struct DiTForwardInput {
 
 // dit related forward output params
 struct DiTForwardOutput {
-  // generated tensor (for image/audio models)
+  void save_with_prefix(std::string prefix) const {
+    torch::save(tensors[0], prefix + "dit_images_cpp.pt");
+  }
+  // generated tensor
   std::vector<torch::Tensor> tensors;
-  // Optional generated audio tensors for video+audio models.
-  std::vector<torch::Tensor> audio_tensors;
-  // generated text (for text diffusion models like Cola-DLM)
-  std::vector<std::string> text_output;
 };
 
 }  // namespace xllm

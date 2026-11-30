@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "platform/torch_profiler.h"
 
-#include <dlfcn.h>
 #include <glog/logging.h>
 #include <torch/csrc/autograd/profiler.h>
 #include <unistd.h>
@@ -25,32 +24,20 @@ limitations under the License.
 #include <filesystem>
 #include <set>
 
-#if defined(USE_MUSA)
-#include "core/platform/musa_graph_handle.h"
-#include "core/util/env_var.h"
-#endif
-
 namespace xllm {
 namespace {
 
+// Optional capture detail for the online torch profiler. Off by default
+// because shapes/stacks add capture overhead and trace size; enable per
+// capture by exporting e.g. XLLM_PROFILE_REPORT_SHAPES=1 before the server
+// starts (read on /start_profile, applies to every rank's process env).
+bool env_flag_enabled(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
 namespace tp = torch::profiler::impl;
 namespace ap = torch::autograd::profiler;
-
-using NativeStackStart = int32_t (*)(const char*);
-using NativeStackStop = int32_t (*)();
-
-NativeStackStop native_stack_stop() {
-  return reinterpret_cast<NativeStackStop>(
-      ::dlsym(RTLD_DEFAULT, "xllm_cpp_stack_stop"));
-}
-
-tp::ActivityType gpu_activity_type() {
-#if defined(USE_MUSA)
-  return tp::ActivityType::PrivateUse1;
-#else
-  return tp::ActivityType::CUDA;
-#endif
-}
 
 // Build the destination path for a worker's Chrome trace. Mirrors the
 // ".pt.trace.json" suffix produced by torch.profiler's tensorboard handler so
@@ -80,13 +67,6 @@ TorchProfiler::~TorchProfiler() {
   if (running_) {
     // Best-effort: drop the trace rather than write it during teardown.
     try {
-      if (native_stack_running_) {
-        const NativeStackStop stop = native_stack_stop();
-        if (stop != nullptr) {
-          stop();
-        }
-        native_stack_running_ = false;
-      }
       ap::disableProfiler();
     } catch (const std::exception& e) {
       LOG(WARNING) << "disableProfiler during shutdown failed: " << e.what();
@@ -103,53 +83,31 @@ bool TorchProfiler::start() {
     return true;
   }
 
-  const char* stack_directory = std::getenv("XLLM_CPP_STACK_DIR");
-  NativeStackStart stack_start = nullptr;
-  if (stack_directory != nullptr && stack_directory[0] != '\0') {
-    stack_start = reinterpret_cast<NativeStackStart>(
-        ::dlsym(RTLD_DEFAULT, "xllm_cpp_stack_start"));
-    if (stack_start == nullptr || native_stack_stop() == nullptr) {
-      LOG(ERROR)
-          << "XLLM_CPP_STACK_DIR requires the native-stack preload helper";
-      return false;
-    }
-  }
   try {
-    const std::set<tp::ActivityType> activities = {tp::ActivityType::CPU,
-                                                   gpu_activity_type()};
-    const tp::ProfilerConfig config(tp::ProfilerState::KINETO,
-                                    /*report_input_shapes=*/false,
-                                    /*profile_memory=*/false,
-                                    /*with_stack=*/true,
-                                    /*with_flops=*/false,
-                                    /*with_modules=*/false);
+    const std::set<tp::ActivityType> activities = {
+        tp::ActivityType::CPU,
+#if defined(XLLM_TORCH_MUSA)
+        // torch_musa registers MUPTI/Kineto activity through PrivateUse1.
+        // Selecting CUDA records host operators but drops MUSA kernels.
+        tp::ActivityType::PrivateUse1,
+#else
+        tp::ActivityType::CUDA,
+#endif
+    };
+    const tp::ProfilerConfig config(
+        tp::ProfilerState::KINETO,
+        /*report_input_shapes=*/env_flag_enabled("XLLM_PROFILE_REPORT_SHAPES"),
+        /*profile_memory=*/false,
+        /*with_stack=*/env_flag_enabled("XLLM_PROFILE_WITH_STACK"),
+        /*with_flops=*/false,
+        /*with_modules=*/false);
     ap::prepareProfiler(config, activities);
     ap::enableProfiler(config, activities);
-    if (stack_start != nullptr) {
-      if (stack_start(stack_directory) != 0) {
-        ap::disableProfiler();
-        LOG(ERROR) << "Native-stack collector did not start; profile rejected";
-        return false;
-      }
-      native_stack_running_ = true;
-    }
   } catch (const std::exception& e) {
     LOG(ERROR) << "Failed to start torch profiler: " << e.what();
     return false;
   }
 
-#if defined(USE_MUSA)
-  refresh_musa_graphs_ =
-      util::get_bool_env("XLLM_MUSA_PROFILE_REFRESH_GRAPHS", false);
-  if (refresh_musa_graphs_) {
-    // Unexpected graph/device failures propagate: do not silently keep serving
-    // from a partially refreshed graph set or claim a complete trace.
-    const int64_t count =
-        MusaGraphHandle::reinstantiate_current_thread_graphs();
-    LOG(INFO) << "Refreshed " << count
-              << " native MUSA graphs for profiler kernel visibility";
-  }
-#endif
   running_ = true;
   LOG(INFO) << "Torch profiler started (in-process Kineto). The trace will be "
                "written on /stop_profile; no external profiler is required.";
@@ -165,7 +123,6 @@ bool TorchProfiler::stop(const std::string& profile_dir, int32_t rank) {
   running_ = false;
 
   const std::string path = make_trace_path(profile_dir, rank);
-  bool stack_saved = true;
   try {
     if (!profile_dir.empty()) {
       std::error_code ec;
@@ -173,14 +130,6 @@ bool TorchProfiler::stop(const std::string& profile_dir, int32_t rank) {
       if (ec) {
         LOG(WARNING) << "Failed to create profile dir '" << profile_dir
                      << "': " << ec.message();
-      }
-    }
-    if (native_stack_running_) {
-      const NativeStackStop stop = native_stack_stop();
-      stack_saved = stop != nullptr && stop() == 0;
-      native_stack_running_ = false;
-      if (!stack_saved) {
-        LOG(ERROR) << "Native-stack sidecar did not finish; profile incomplete";
       }
     }
     auto result = ap::disableProfiler();
@@ -194,18 +143,9 @@ bool TorchProfiler::stop(const std::string& profile_dir, int32_t rank) {
     return false;
   }
 
-#if defined(USE_MUSA)
-  if (refresh_musa_graphs_) {
-    const int64_t count =
-        MusaGraphHandle::reinstantiate_current_thread_graphs();
-    LOG(INFO) << "Restored " << count
-              << " native MUSA graph execs after profiling";
-    refresh_musa_graphs_ = false;
-  }
-#endif
   LOG(INFO) << "Torch profiler stopped. Trace written to: "
             << std::filesystem::absolute(path).string();
-  return stack_saved;
+  return true;
 }
 
 bool TorchProfiler::is_running() const {

@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,43 +15,19 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 
-#include <glog/logging.h>
-
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
-#if defined(USE_MUSA)
-constexpr bool kMusaDefault_enable_graph = true;
-#else
-constexpr bool kMusaDefault_enable_graph = false;
-#endif
-
 DEFINE_bool(
     enable_graph,
-    kMusaDefault_enable_graph,
+    false,
     "Whether to enable graph execution for decode phase. When enabled, "
     "the engine uses graph mode (CUDA Graph for GPU, ACL Graph for NPU, "
     "MLU Graph, or DCU Graph) to optimize decode performance by reducing "
     "kernel launch overhead and device idle time.");
 
-DEFINE_bool(disable_graph_warmup,
-            false,
-            "Whether to skip synthetic graph warmup during engine startup. "
-            "When enabled, graphs are captured lazily by real requests.");
-
-DEFINE_bool(enable_graph_double_buffer,
-            true,
-            "Whether to enable double-buffered ACL graph persistent params "
-            "and graph instances for NPU schedule-overlap decode.");
-
-#if defined(USE_MUSA)
-constexpr bool kMusaDefault_enable_graph_mode_decode_no_padding = true;
-#else
-constexpr bool kMusaDefault_enable_graph_mode_decode_no_padding = false;
-#endif
-
 DEFINE_bool(enable_graph_mode_decode_no_padding,
-            kMusaDefault_enable_graph_mode_decode_no_padding,
+            false,
             "Whether to enable graph execution for decode phase without "
             "padding. If true, graph will be captured with every actual num "
             "tokens, as stride is 1.");
@@ -61,7 +37,37 @@ DEFINE_bool(enable_prefill_piecewise_graph,
             "Whether to enable piecewise graph execution for prefill phase "
             "when graph mode is enabled. When enabled, attention operations "
             "use eager mode while other operations are captured in device "
-            "graphs.");
+            "graphs. On MUSA DeepSeek V4 this switch also enables the "
+            "experimental piecewise decode isolation path.");
+
+#if defined(USE_CUDA)
+DEFINE_bool(enable_mate_gdn_prefill,
+            false,
+            "Use MATE TileLang GDN prefill kernels from FLASHINFER_OPS_PATH "
+            "instead of chunk_gated_delta_rule. Default off; xllm_0526 uses "
+            "chunk_gated_delta_rule for prefill and only enables mate decode.");
+
+DEFINE_bool(enable_mate_gdn_decode,
+            false,
+            "Use MATE TileLang GDN decode kernels from FLASHINFER_OPS_PATH "
+            "instead of the torch reference path. Enable explicitly on the "
+            "command line for Qwen3.5 MUSA serving (see run_xllm_musa.sh).");
+
+DEFINE_bool(enable_fused_gdn_decode,
+            true,
+            "Use the in-house single-launch fused GDN decode CUDA kernel "
+            "(xllm::kernel::cuda::fused_gated_delta_rule_decode), which fuses "
+            "QKV split from mixed_qkv, sigmoid/softplus gating, QK L2-norm, Q "
+            "scale, the recurrent delta-rule step, and the fp32 state I/O. "
+            "Default on -- this is the production decode path for Qwen3.5-"
+            "style hybrid GDN models, and a no-op for models that do not take "
+            "the GDN decode path. Takes precedence over enable_mate_gdn_decode "
+            "when both are set; pass --noenable_fused_gdn_decode to fall back "
+            "to the mate FFI decode kernel for A/B testing or rollback. "
+            "Decode-only (single-token); the layer falls back to mate or the "
+            "torch reference path when the kernel's prerequisites are not "
+            "met.");
+#endif
 
 constexpr bool kEnableGraphVmmPoolDefault = true;
 
@@ -98,69 +104,12 @@ DEFINE_uint64(output_shm_size,
               128,
               "Output shared memory size, default is 128MB.");
 
-DEFINE_int32(forward_execution_timeout_ms,
-             300000,
-             "Deadline in milliseconds for a dispatched worker execution. "
-             "Must be positive; idle workers are not timed out.");
-
 DEFINE_int32(random_seed, -1, "Random seed for random number generator.");
-
-DEFINE_string(
-    python_graph_backend,
-    "off",
-    "Graph backend for the Python model executor. "
-    "Defaults to aclgraph on NPU when --enable_graph is enabled. "
-    "Values: off (eager), cudagraphs (CUDA decode graph with eager prefill), "
-    "aclgraph (NPU decode graph with eager prefill), "
-    "or any torch.compile backend name.");
-
-DEFINE_bool(
-    enable_fia_decode,
-    false,
-    "Enable FIA for Qwen3.5 decode attention. Applies to both target and MTP "
-    "draft models. Prefill attention is unaffected.");
-
-DEFINE_bool(
-    enable_graph_aux_hidden_states,
-    false,
-    "Let the deepseek_v41 target publish its transiently-incompatible aux "
-    "capture through a persistent graph buffer instead of staying eager. "
-    "The transient aux capture returns a (hidden, aux) tuple; the "
-    "deepseek_v41 graph path (CSA2 backend + fused ops) cannot replay that "
-    "tuple, so with this flag off that one target is pinned to eager. "
-    "Every other aux-capture target replays the transient tuple through "
-    "the graph fine (fixed-address pool allocation since #240) and is "
-    "never affected by this flag. When enabled the v41 capture buffer "
-    "becomes persistent (fixed address, graph-capturable) and the "
-    "executor re-attaches the aux slice to the graph output (gate chain: "
-    "py_causal_lm -> deepseek_v41.py AuxHiddenCapture -> "
-    "decode_acl_graph -> executor aux publish).");
-
-DEFINE_int32(
-    musa_prefill_graph_token_stride,
-    64,
-    "Token bucket stride for single-sequence MUSA Prefill graphs. "
-    "Decode buckets and exact multi-sequence GDN layouts are unchanged.");
-
-DEFINE_int32(musa_prefill_graph_max_entries,
-             32,
-             "Maximum retained Prefill graph keys per MUSA executor. Existing "
-             "keys replay at the limit; unseen keys execute eager before any "
-             "capture or VMM address-space allocation.");
-
-DEFINE_int32(musa_prefill_warmup_reserve_mb,
-             2048,
-             "Additional MiB excluded from the KV budget for MUSA piecewise "
-             "Prefill preparation peaks and graph overhead. Applies once to "
-             "the shared target/draft memory estimate, in addition to the "
-             "max_memory_utilization headroom.");
 
 namespace xllm {
 
 void ExecutionConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(disable_graph_warmup);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph_double_buffer);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph_mode_decode_no_padding);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_prefill_piecewise_graph);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph_vmm_pool);
@@ -170,20 +119,11 @@ void ExecutionConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_contiguous_input_buffer);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(input_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(output_shm_size);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(forward_execution_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(random_seed);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(python_graph_backend);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fia_decode);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph_aux_hidden_states);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_graph_token_stride);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_graph_max_entries);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_warmup_reserve_mb);
 }
 
 void ExecutionConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(disable_graph_warmup);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph_double_buffer);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph_mode_decode_no_padding);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_prefill_piecewise_graph);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph_vmm_pool);
@@ -193,14 +133,7 @@ void ExecutionConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_contiguous_input_buffer);
   XLLM_CONFIG_ASSIGN_FROM_JSON(input_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(output_shm_size);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(forward_execution_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(random_seed);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(python_graph_backend);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fia_decode);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph_aux_hidden_states);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_graph_token_stride);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_graph_max_entries);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_warmup_reserve_mb);
 }
 
 void ExecutionConfig::append_config_json(
@@ -208,10 +141,6 @@ void ExecutionConfig::append_config_json(
   const ExecutionConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_graph);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, disable_graph_warmup);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_graph_double_buffer);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_graph_mode_decode_no_padding);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -231,21 +160,7 @@ void ExecutionConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, output_shm_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, forward_execution_timeout_ms);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, random_seed);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, python_graph_backend);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_fia_decode);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_graph_aux_hidden_states);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, musa_prefill_graph_token_stride);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, musa_prefill_graph_max_entries);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, musa_prefill_warmup_reserve_mb);
 }
 
 ExecutionConfig& ExecutionConfig::get_instance() {
@@ -258,12 +173,6 @@ void ExecutionConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
-  CHECK_GT(forward_execution_timeout_ms(), 0);
-  CHECK_GT(musa_prefill_graph_token_stride(), 0);
-  CHECK_EQ(musa_prefill_graph_token_stride() % 16, 0)
-      << "MUSA Prefill stride must be a multiple of 16";
-  CHECK_GT(musa_prefill_graph_max_entries(), 0);
-  CHECK_GE(musa_prefill_warmup_reserve_mb(), 0);
 }
 
 }  // namespace xllm

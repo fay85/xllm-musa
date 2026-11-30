@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -34,10 +34,6 @@ class DiTMapping final {
     PROPERTY(int32_t, dit_sp_size) = -1;
     // dp size
     PROPERTY(int32_t, dit_dp_size) = -1;
-    // vae size
-    PROPERTY(int32_t, dit_vae_size) = -1;
-    // text encoder tensor parallel size
-    PROPERTY(int32_t, dit_text_encoder_tp_size) = -1;
   };
 
   DiTMapping(const int32_t world_size,
@@ -50,10 +46,8 @@ class DiTMapping final {
 
   void validate();
 
-  void set_group_by_type(
-      ParallelInfo& parallel_info,
-      const std::string& group_type,
-      const std::vector<std::vector<int32_t>>& rank_per_group);
+  void set_group_by_type(ParallelInfo& parallel_info,
+                         const std::string& group_type);
 
   std::tuple<int32_t, int32_t> get_current_group_id(
       const std::vector<std::vector<int>>& rank_per_group,
@@ -73,7 +67,6 @@ class DiTMapping final {
   ParallelInfo tp_ = ParallelInfo();
   ParallelInfo cfg_ = ParallelInfo();
   ParallelInfo dp_ = ParallelInfo();
-  ParallelInfo vae_ = ParallelInfo();
-  ParallelInfo text_encoder_tp_ = ParallelInfo();
+  std::unique_ptr<RankGenerator> rank_generator_{nullptr};
 };
 }  // namespace xllm

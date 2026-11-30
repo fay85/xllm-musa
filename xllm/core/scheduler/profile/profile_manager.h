@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
-#include <tuple>
 #include <vector>
 
 #include "common/macros.h"
@@ -27,21 +26,10 @@ limitations under the License.
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
 #include "runtime/xservice_client.h"
-#include "scheduler/profile/decode_graph_warmup_plan.h"
 #include "time_predictor.h"
 
 namespace xllm {
 class Engine;
-
-std::vector<int32_t> build_step_time_profile_batch_sizes(
-    int32_t max_seqs_per_batch);
-
-// Returns the decode sequence length bound used to measure graph-mode decode
-// capacity during warmup. FIA decode replays refresh dynamic host parameters,
-// so the FIA path measures with the larger FIA warmup bound instead of the
-// default 16 to keep measured memory aligned with real captures.
-int32_t warmup_decode_seq_len(bool fia_enabled, int32_t max_context_len);
-
 class ProfileManager {
  public:
   struct Options {
@@ -106,8 +94,7 @@ class ProfileManager {
   double run_request(int32_t token_length,
                      int32_t prefix_length,
                      int32_t batch_size = 1,
-                     int32_t extra_token_length = 0,
-                     bool is_graph_warmup = true);
+                     int32_t extra_token_length = 0);
   double run_request(const std::vector<int32_t>& token_length_vec,
                      const std::vector<int32_t>& prefix_length_vec);
 
@@ -126,10 +113,6 @@ class ProfileManager {
 
   void train_prefill_time_predictor(
       std::vector<std::pair<int32_t, double>> time_profiling_data);
-
-  void train_speculative_validate_time_predictor(
-      const std::vector<std::tuple<int32_t, int32_t, int32_t, double>>&
-          time_profiling_data);
 
   double get_constant_overhead();
 
@@ -150,18 +133,10 @@ class ProfileManager {
       bool is_prefill);
 
   std::shared_ptr<Request> generate_single_request(int32_t token_length,
-                                                   int32_t prefix_length,
-                                                   bool is_graph_warmup = true);
+                                                   int32_t prefix_length);
   std::shared_ptr<Request> generate_single_decode_request(
       int32_t total_length,
-      std::optional<int32_t> dp_rank = std::nullopt,
-      bool is_graph_warmup = true);
-  std::shared_ptr<Request> try_generate_single_decode_request(
-      int32_t total_length,
-      std::optional<int32_t> dp_rank = std::nullopt,
-      bool is_graph_warmup = true);
-  int32_t measure_graph_decode_capacity(int32_t configured_max_seqs,
-                                        int32_t total_length);
+      std::optional<int32_t> dp_rank = std::nullopt);
 
   std::string generate_filename(const std::string& file_suffix);
 
@@ -170,16 +145,6 @@ class ProfileManager {
   void eval_batch_latency_prediction(const std::string mode);
 
   void profile_token_budget();
-
-  // True when the validate-time predictor should be profiled: adaptive
-  // speculative decode enabled, SL > 1, and a supported algorithm. The
-  // predictor has no consumer otherwise.
-  bool should_profile_speculative_validate() const;
-
-  void profile_speculative_validate_time();
-
-  // Warm up eager NPU operators before the service becomes ready.
-  void warmup_for_eager();
 
   // Warmup ACL graph executor according to the instance role.
   void warmup_for_graph();
@@ -217,13 +182,10 @@ class ProfileManager {
 
   std::unique_ptr<TimePredictor> prefill_time_predictor_;
   std::unique_ptr<TimePredictor> decode_time_predictor_;
-  std::unique_ptr<TimePredictor> speculative_validate_time_predictor_;
 
   const Options options_;
 
   Engine* engine_;
-
-  DecodeGraphWarmupPlan decode_graph_warmup_plan_;
 
   BlockManagerPool* block_manager_pool_;
 

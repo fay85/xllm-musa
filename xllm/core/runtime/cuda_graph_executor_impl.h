@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -73,7 +73,8 @@ class CudaGraphPersistentParam {
                                          const torch::Tensor& positions,
                                          const ModelInputParams& params,
                                          uint32_t padded_num_tokens = 0,
-                                         bool return_capture_params = false);
+                                         bool return_capture_params = false,
+                                         bool update_attention_plan = true);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens) const {
@@ -235,6 +236,17 @@ class CudaGraphPersistentParam {
   torch::Tensor persistent_chunked_prefill_qo_indptr_;
 };
 
+#if defined(XLLM_TORCH_MUSA)
+// TorchMUSA keeps the raw graph handle protected and its public debug_dump()
+// destroys that handle. Expose a non-destructive DOT dump for opt-in Graph
+// diagnostics so the same executable can still be replayed afterwards.
+class MusaInspectableGraph : public at::cuda::CUDAGraph {
+ public:
+  bool dump_dot(const std::string& path, size_t* num_nodes) const;
+  size_t disable_kernels_matching(const std::string& comma_separated_filters);
+};
+#endif
+
 // CUDA graph executor using libtorch CUDAGraph for memory management
 class CudaGraph {
  public:
@@ -265,7 +277,8 @@ class CudaGraph {
   ModelOutput replay(const torch::Tensor& tokens,
                      const torch::Tensor& positions,
                      std::vector<KVCache>& kv_cache,
-                     const ModelInputParams& params);
+                     const ModelInputParams& params,
+                     CausalLM* model);
 
   // Get the hidden states from the last capture
   torch::Tensor get_hidden_states(uint32_t actual_num_tokens) const {
@@ -273,11 +286,24 @@ class CudaGraph {
   }
 
  private:
+  void prepare_model_graph_metadata(CausalLM* model,
+                                    const torch::Tensor& positions,
+                                    ModelInputParams& params);
+
   // Print graph held tensors for debugging
   void print_graph_tensors() const;
 
   // CUDA graph for capturing and replaying (decode mode)
+#if defined(XLLM_TORCH_MUSA)
+  MusaInspectableGraph graph_;
+#else
   at::cuda::CUDAGraph graph_;
+#endif
+#if defined(XLLM_TORCH_MUSA)
+  // MUPTI only expands an already captured MUSA Graph into kernel activities
+  // when its executable is instantiated while profiling is active.
+  bool profile_graph_reinstantiated_ = false;
+#endif
   // Piecewise graphs for prefill mode
   PiecewiseGraphs piecewise_graph_;
   // Whether this graph uses piecewise capture
@@ -292,6 +318,11 @@ class CudaGraph {
   // CUDA stream for graph capture (reference, owned by CudaGraphExecutorImpl)
   at::cuda::CUDAStream capture_stream_;
   at::DeviceIndex device_index_;
+
+  // Per-captured-shape storage owned by models whose metadata must be rebuilt
+  // before every replay (for example DeepSeek V4 DSA sequence lengths and
+  // multi-cache tables).
+  std::unique_ptr<ModelGraphMetadataState> model_graph_metadata_state_;
 };
 
 // Executor implementation using CUDA graph optimization
@@ -403,6 +434,5 @@ class CudaGraphExecutorImpl : public ExecutorImpl {
   static c10::cuda::CUDAStream get_capture_stream(
       c10::DeviceIndex device_index);
 };
-REGISTER_EXECUTOR("cuda", CudaGraphExecutorImpl);
 
 }  // namespace xllm::runtime::cuda

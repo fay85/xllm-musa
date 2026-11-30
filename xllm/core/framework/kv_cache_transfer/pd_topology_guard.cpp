@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -31,17 +31,16 @@ bool fail_topo(const std::string& msg, std::string* reason) {
   return false;
 }
 
-PdTopoResult check_hetero_pd_req(const std::string& kv_mode) {
-#if defined(USE_MUSA)
-  // MUSA PD uses PULL: each Decode worker reads every Prefill shard that
-  // covers it through the per-peer ReshardPlan built in link_sessions.
-  if (kv_mode == "PULL") {
-    return PdTopoResult{PdTopoStatus::ALLOW_HETERO, ""};
-  }
-#endif
+PdTopoResult check_hetero_pd_req(const std::string& kv_mode, bool enable_mla) {
   if (kv_mode != "PUSH") {
     return PdTopoResult{PdTopoStatus::DENY_HETERO,
                         "hetero pd requires kv_mode=PUSH"};
+  }
+  // Non-MLA KV cache still shards KV heads by TP. Hetero TP needs separate
+  // head-dimension split/merge support, so this path is limited to MLA.
+  if (!enable_mla) {
+    return PdTopoResult{PdTopoStatus::DENY_HETERO,
+                        "hetero pd requires enable_mla=true"};
   }
 
   return PdTopoResult{PdTopoStatus::ALLOW_HETERO, ""};
@@ -73,7 +72,6 @@ bool try_get_pd_topo(const InstanceInfo& info,
   }
 
   topo->dp_size = info.dp_size;
-  // PD routing only needs the aggregate worker width per DP partition.
   topo->tp_size = static_cast<int32_t>(cluster_num / dp_size);
   if (reason != nullptr) {
     reason->clear();
@@ -90,7 +88,8 @@ PdTopo get_pd_topo(const InstanceInfo& info) {
 
 PdTopoResult check_pd_topo(const InstanceInfo& local,
                            const InstanceInfo& remote,
-                           const std::string& kv_mode) {
+                           const std::string& kv_mode,
+                           bool enable_mla) {
   PdTopo local_topo;
   std::string reason;
   if (!try_get_pd_topo(local, &local_topo, &reason)) {
@@ -110,7 +109,7 @@ PdTopoResult check_pd_topo(const InstanceInfo& local,
     return PdTopoResult{PdTopoStatus::ALLOW_HOMO, ""};
   }
 
-  return check_hetero_pd_req(kv_mode);
+  return check_hetero_pd_req(kv_mode, enable_mla);
 }
 
 }  // namespace xllm

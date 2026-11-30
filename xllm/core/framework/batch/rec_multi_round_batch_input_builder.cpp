@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -261,17 +261,15 @@ void RecMultiRoundBatchInputBuilder::extract_tokens_and_positions(
   }
 
   // `linear_state_ids` is consumed per sequence, so preserve one entry per
-  // logical batch row even when this slice is not the last prefill chunk. The
-  // slot is drawn from the dedicated LinearStateBlockManager and is -1 when
-  // linear state is disabled.
-  base_state.linear_state_ids.push_back(sequence->get_linear_state_slot_id());
+  // logical batch row even when this slice is not the last prefill chunk.
+  base_state.linear_state_ids.push_back(sequence->get_single_block_id());
 
   // Add extra token id
   if (n_tokens == seq_len) {
     // last chunk of prefill and decode
     // add -1 as extra token id
     base_state.extra_token_ids.push_back(-1);
-    base_state.embedding_ids.push_back(sequence->get_embedding_block_id());
+    base_state.embedding_ids.push_back(sequence->get_single_block_id());
   } else {
     base_state.extra_token_ids.push_back(token_ids[seq_len]);
   }
@@ -314,7 +312,7 @@ void RecMultiRoundBatchInputBuilder::setup_kv_cache_info(
 #if defined(USE_NPU)
   (void)write_block_ids_ptr;
   BuilderState& state = *state_ptr;
-  const auto blocks = sequence->kv_state().blocks(BlockType::KV);
+  const auto blocks = sequence->kv_state().kv_blocks();
   std::vector<int32_t> block_ids;
   block_ids.reserve(blocks.size());
   for (const auto& block : blocks) {

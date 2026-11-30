@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -38,7 +38,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/profile_config.h"
 #include "core/framework/config/rec_config.h"
@@ -120,7 +119,6 @@ nlohmann::ordered_json build_startup_config_json() {
 
   ServiceConfig::get_instance().append_config_json(config_json);
   ModelConfig::get_instance().append_config_json(config_json);
-  MultimodalConfig::get_instance().append_config_json(config_json);
   LoadConfig::get_instance().append_config_json(config_json);
   KVCacheConfig::get_instance().append_config_json(config_json);
   KVCacheStoreConfig::get_instance().append_config_json(config_json);

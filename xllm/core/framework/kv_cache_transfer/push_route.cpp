@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -49,31 +49,6 @@ std::vector<int32_t> get_dst_ranks(const int32_t src_tp_rank,
     dst_ranks.emplace_back(i);
   }
   return dst_ranks;
-}
-
-std::vector<int32_t> get_src_tp_ranks(const int32_t dst_tp_rank,
-                                      const int32_t src_tp_size,
-                                      const int32_t dst_tp_size) {
-  std::vector<int32_t> src_tp_ranks;
-  if (src_tp_size <= 0 || dst_tp_size <= 0 || dst_tp_rank < 0 ||
-      dst_tp_rank >= dst_tp_size) {
-    return src_tp_ranks;
-  }
-
-  if (src_tp_size <= dst_tp_size) {
-    src_tp_ranks.reserve(1);
-    src_tp_ranks.emplace_back(dst_tp_rank % src_tp_size);
-    return src_tp_ranks;
-  }
-
-  const size_t src_rank_num =
-      static_cast<size_t>((src_tp_size - 1 - dst_tp_rank) / dst_tp_size + 1);
-  src_tp_ranks.reserve(src_rank_num);
-  for (int32_t src_tp_rank = dst_tp_rank; src_tp_rank < src_tp_size;
-       src_tp_rank += dst_tp_size) {
-    src_tp_ranks.emplace_back(src_tp_rank);
-  }
-  return src_tp_ranks;
 }
 
 }  // namespace xllm

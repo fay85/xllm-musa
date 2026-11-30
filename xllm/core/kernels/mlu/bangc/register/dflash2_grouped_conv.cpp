@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+<<<<<<<< HEAD:xllm/core/kernels/mlu/bangc/register/dflash2_grouped_conv.cpp
 #include "kernels/mlu/bangc/include/dflash2_grouped_conv.h"
 
 #include <torch/library.h>
@@ -25,3 +26,19 @@ TORCH_LIBRARY_IMPL(xllm_mlu, PrivateUse1, m) {
   m.impl("dflash2_grouped_conv",
          TORCH_FN(xllm::kernel::mlu::bangc::dflash2_grouped_conv));
 }
+========
+#include "mlu_ops_api.h"
+
+namespace xllm::kernel::mlu {
+
+void gather_split(const torch::Tensor& input,
+                  const torch::Tensor& gather_index,
+                  const torch::Tensor& valid_token_num,
+                  const torch::Tensor& output_head,
+                  const torch::Tensor& output_tail) {
+  tmo::torch_api::gather_split(
+      output_head, output_tail, input, gather_index, valid_token_num);
+}
+
+}  // namespace xllm::kernel::mlu
+>>>>>>>> multibatch:xllm/core/kernels/mlu/gather_split.cpp

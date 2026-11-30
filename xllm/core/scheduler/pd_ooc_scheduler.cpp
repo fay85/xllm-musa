@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,211 +19,32 @@ limitations under the License.
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <brpc/server.h>
-#include <butil/endpoint.h>
 
 #include <chrono>
-#include <future>
 #include <random>
-#include <string>
-#include <vector>
 
 #include "common/global_flags.h"
 #include "common/interruption_bus.h"
 #include "common/macros.h"
 #include "core/distributed_runtime/pd_ooc_service.h"
-#include "core/framework/block/block.h"
 #include "core/framework/config/disagg_pd_config.h"
-#include "core/framework/config/scheduler_config.h"
-#include "core/framework/request/request_timing_proto.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/engine.h"
 #include "framework/batch/batch_factory.h"
-#include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "framework/request/request.h"
 #include "framework/request/request_state.h"
 #include "framework/request/sequence.h"
 #include "pd_ooc_scheduler.h"
 #include "runtime/xservice_client.h"
+#include "scheduler/chunked_prefill_scheduler.h"
 #include "scheduler/continuous_scheduler.h"
 #include "util/env_var.h"
-#include "util/scope_guard.h"
 #include "util/utils.h"
-#include "util/uuid.h"
 
 namespace xllm {
 
-namespace {
-
-size_t estimate_decode_extra_blocks(Sequence* sequence,
-                                    size_t updated_num_tokens,
-                                    size_t block_size) {
-  const size_t num_blocks = sequence->kv_state().num_blocks(BlockType::KV);
-  const size_t num_blocks_needed =
-      (updated_num_tokens + block_size - 1) / block_size;
-  if (num_blocks_needed > num_blocks) {
-    return num_blocks_needed - num_blocks;
-  }
-
-  // Beam swap may still require one extra block when reusing source blocks.
-  if (sequence->check_beam_search() &&
-      !sequence->kv_state().src_blocks().empty() &&
-      sequence->kv_state().need_swap()) {
-    return 1;
-  }
-  return 0;
-}
-
-size_t get_sequence_free_blocks_for_rank(KVCacheManager* kv_cache_manager,
-                                         int32_t dp_rank) {
-  const auto free_blocks = kv_cache_manager->num_free_blocks();
-  if (free_blocks.empty()) {
-    return 0;
-  }
-  if (dp_rank >= 0 && static_cast<size_t>(dp_rank) < free_blocks.size()) {
-    return free_blocks[dp_rank];
-  }
-  return util::max(free_blocks);
-}
-
-inline size_t maybe_align_cp_prefill_tokens(const Sequence* sequence,
-                                            size_t num_tokens,
-                                            int32_t cp_size) {
-  if (sequence == nullptr || cp_size <= 1 || num_tokens == 0) {
-    return num_tokens;
-  }
-  if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
-    return num_tokens;
-  }
-  if (!sequence->is_prefill_stage()) {
-    return num_tokens;
-  }
-  const size_t alignment = static_cast<size_t>(cp_size) * 2;
-  return xllm::util::align_up(num_tokens, alignment);
-}
-
-}  // namespace
-
-void PDOOCScheduler::cache_in_batch_prefix(
-    const std::vector<Sequence*>& sequences,
-    const std::vector<size_t>& current_step_token_budgets) {
-  if (!enable_prefix_cache_ || !enable_in_batch_prefix_cache_ ||
-      sequences.empty()) {
-    return;
-  }
-  CHECK_EQ(sequences.size(), current_step_token_budgets.size());
-  for (size_t i = 0; i < sequences.size(); ++i) {
-    Sequence* sequence = sequences[i];
-    if (sequence == nullptr || !sequence->is_prefill_stage()) {
-      continue;
-    }
-    const size_t max_handle_num_tokens =
-        sequence->kv_state().kv_cache_tokens_num() +
-        current_step_token_budgets[i];
-    kv_cache_manager_->cache(sequence, max_handle_num_tokens);
-  }
-}
-
-void PDOOCScheduler::handle_abnormal_request(
-    RequestPriorityQueue* running_queue,
-    const std::vector<Sequence*>& candidate_sequences,
-    const std::vector<size_t>& candidate_token_budgets,
-    const size_t& allocated_tokens,
-    const size_t& allocated_seqs,
-    double& allocated_estimate_latency,
-    size_t& remaining_token_budget,
-    size_t& remaining_seq_budget,
-    double& estimate_latency,
-    bool budget_exhausted,
-    bool blocks_exhausted) {
-  std::shared_ptr<Request> request = running_queue->top();
-  if (candidate_sequences.empty()) {
-    if (!running_sequences_.empty()) {
-      return;
-    }
-
-    // unknown case, maybe a schedule bug.
-    if (!budget_exhausted && !blocks_exhausted) {
-      LOG(FATAL) << "Unknown case, budget and blocks are not exhausted, but "
-                    "there are no running sequences."
-                 << " budget_exhausted = " << budget_exhausted
-                 << " blocks_exhausted = " << blocks_exhausted
-                 << " candidate_sequences.size = " << candidate_sequences.size()
-                 << ", running_sequences.size = " << running_sequences_.size();
-    }
-
-    // budget exhausted
-    if (budget_exhausted) {
-      LOG(ERROR) << "Request prompt is too long, please set a larger "
-                    "max_tokens value via --max_tokens_per_batch.";
-    } else {
-      CHECK(running_queue->size() == 1)
-          << "Running queue size is not 1, there maybe a bug of request "
-             "preemption logic. decode_queue_.size ="
-          << running_queue->size();
-      if (util::sum(kv_cache_manager_->num_used_blocks()) !=
-          request->total_num_blocks()) {
-        // blocks_exhausted is true.
-        // NOTE: consider dp > 1, here we need get all num blocks in use.
-        // Total num blocks in use not equal request->total_num_blocks() means
-        // some sequences are not scheduled but hold blocks in disagg PD mode.
-        return;
-      }
-      LOG(ERROR) << "Request prompt is too long, no enough memory to schedule "
-                 << "a single sequence.";
-    }
-
-    // request is too long, budget or memory no enough.
-    running_queue->pop_top();
-    clear_mtp_bootstrap(request.get());
-    kv_cache_manager_->deallocate(request.get());
-    response_processor_->process_failed_request(
-        request,
-        {StatusCode::RESOURCE_EXHAUSTED,
-         "No enough resource to schedule a single sequence"});
-  } else {
-    // partially schedule the sequences in request
-    if (!request->check_beam_search()) {
-      running_queue->pop_top();
-      running_requests_.emplace_back(request);
-      request->mark_first_scheduled(scheduled_timestamp_);
-      running_sequences_.insert(running_sequences_.end(),
-                                candidate_sequences.begin(),
-                                candidate_sequences.end());
-      running_sequences_budgets_.insert(running_sequences_budgets_.end(),
-                                        candidate_token_budgets.begin(),
-                                        candidate_token_budgets.end());
-      remaining_token_budget -= allocated_tokens;
-      remaining_seq_budget -= allocated_seqs;
-      estimate_latency += allocated_estimate_latency;
-    }
-  }
-}
-
-void PDOOCScheduler::handle_running_requests(std::shared_ptr<Request> request) {
-  if (request->finished() || request->cancelled()) {
-    LOG(FATAL) << "Unknown error, finished/cancelled request have be handled "
-                  "before. request_id is "
-               << request->request_id();
-  }
-
-  // check if the request can be expanded
-  if (request->expand_sequences()) {
-    // cache the blocks to share among the sequences
-    kv_cache_manager_->cache(request->sequences()[0].get());
-  }
-
-  // release blocks for finished sequences here
-  for (auto& sequence : request->sequences()) {
-    if (sequence->finished()) {
-      kv_cache_manager_->deallocate(sequence.get());
-    }
-  }
-}
-
-PDOOCScheduler::PDOOCScheduler(Engine* engine,
-                               const Options& options,
-                               bool start_services)
-    : DisaggPDScheduler(engine, options, start_services),
+PDOOCScheduler::PDOOCScheduler(Engine* engine, const Options& options)
+    : DisaggPDScheduler(engine, options),
       llm_flops_(engine->model_args().n_layers(),
                  engine->model_args().vocab_size(),
                  engine->model_args().hidden_size(),
@@ -262,31 +83,6 @@ PDOOCScheduler::PDOOCScheduler(Engine* engine,
 
   LOG(INFO) << "LLM linear saturation batch size: " << linear_saturation_bs_;
 
-  // Create offline queues for online/offline batch exclusivity.
-  prefill_queue_offline_ = std::make_unique<DequeQueue>();
-  decode_queue_offline_ = std::make_unique<DequeQueue>();
-
-  if (!start_services) {
-    return;
-  }
-
-  server_name_.append(std::to_string(options.server_idx()));
-
-  // Start RPC server thread (must be done in subclass constructor to ensure
-  // PDOOCScheduler::start_rpc_server is called, not the base class version),
-  // and register this instance's real ParallelConfig BEFORE any dispatch
-  // thread exists: the width/write-mode gates in dispatch_requests and
-  // dispatch_offline_requests read instance_info_, which only
-  // register_instance_info fills. Reading the default-constructed record
-  // (kv_split_size=1) would let a real width-2 prefill pass a width-1
-  // decode as RANK_LOCAL -- the exact mis-mapping the gate exists to
-  // refuse -- and dispatch-thread reads racing this thread's writes to
-  // instance_info_ are a data race besides.
-  rpc_server_thread_ =
-      std::make_unique<std::thread>(&PDOOCScheduler::start_rpc_server, this);
-  initialize_rpc_server(server_name_);
-  register_instance_info(server_name_, engine);
-
   // OOC-specific threads based on instance role
   if (options_.instance_role().value() == InstanceRole::PREFILL) {
     VLOG(1) << "Running dispatch_thread_";
@@ -302,6 +98,15 @@ PDOOCScheduler::PDOOCScheduler(Engine* engine,
     send_pull_signal_thread_ = std::make_unique<std::thread>(
         &PDOOCScheduler::decode_send_pull_signal, this);
   }
+
+  server_name_.append(std::to_string(options.server_idx()));
+
+  // Start RPC server thread (must be done in subclass constructor to ensure
+  // PDOOCScheduler::start_rpc_server is called, not the base class version)
+  rpc_server_thread_ =
+      std::make_unique<std::thread>(&PDOOCScheduler::start_rpc_server, this);
+  initialize_rpc_server(server_name_);
+  register_instance_info(server_name_, engine);
 }
 
 PDOOCScheduler::~PDOOCScheduler() {
@@ -315,14 +120,6 @@ PDOOCScheduler::~PDOOCScheduler() {
   if (send_pull_signal_thread_ && send_pull_signal_thread_->joinable()) {
     send_pull_signal_thread_->join();
   }
-
-  // Response continuations may still enqueue handoffs. Drain them, then the
-  // FIFO handoff worker, while this scheduler and its RPC server remain alive.
-  response_processor_->wait_completion();
-  std::promise<void> handoffs_done;
-  auto handoffs_completed = handoffs_done.get_future();
-  prefill_threadpool_.schedule([&handoffs_done] { handoffs_done.set_value(); });
-  handoffs_completed.get();
 
   LOG(INFO) << "Stop scheduler rpc server " << server_name_ << ".";
   auto rpc_server = ServerRegistry::get_instance().get_server(server_name_);
@@ -358,10 +155,10 @@ void PDOOCScheduler::prefill_step(const absl::Duration& timeout) {
     prepare_offline_dispatch_queue();
     /*
     WIP Determine the status of current step
-    If request_queue_ has online requests or prefill_queue_ is not
-    empty, set current status to ONLINE_PREFILL If decode_queue_ is not
+    If request_queue_ has online requests or waiting_priority_queue_ is not
+    empty, set current status to ONLINE_PREFILL If running_queue_offline_ is not
     empty, set current status to OFFLINE_PREFILL If request_queue_ has offline
-    requests or prefill_queue_ is not empty, set current status
+    requests or waiting_priority_queue_offline_ is not empty, set current status
     to OFFLINE_PREFILL
     */
     InterruptionBus::get_instance().publish(false);
@@ -371,23 +168,20 @@ void PDOOCScheduler::prefill_step(const absl::Duration& timeout) {
     prefill_send_first_generation();
     prefill_send_multi_generations();
   } catch (const ForwardInterruptedException& e) {
-    VLOG(1) << "PDOOCScheduler caught a ForwardInterruptedException";
+    VLOG(1) << "PDOOCScheduler catched a ForwardInterruptedException";
     handle_prefill_interruption();
   }
 }
 
 std::vector<Batch> PDOOCScheduler::prepare_batch() {
-  const size_t ingress_request_count = begin_schedule_round();
   Timer timer;
-  // propagate new requests to prefill_queue_
+  // propogate new requests to waiting_priority_queue_
   // Include those requests that are preempted by others.
   std::shared_ptr<Request> request;
   // read from request queue then push to waiting priority queue
 
   std::vector<std::shared_ptr<xllm::Request>> deferred_reqs;
-  for (size_t index = 0;
-       index < ingress_request_count && request_queue_.read(request);
-       ++index) {
+  while (request_queue_.read(request)) {
     CHECK(request);
 
     // In disagg PD, expansion of best_of_n sequences is always handled
@@ -398,21 +192,20 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
     if (request->sequences()[0]->kv_state().kv_cache_tokens_num() == 0) {
       if (request->offline()) {
         int current_offline_decode_bs =
-            running_requests_.size() + prefill_queue_offline_->size();
+            running_requests_.size() + waiting_priority_queue_offline_->size();
         VLOG(1) << "Current offline decode batch size: "
                 << current_offline_decode_bs
                 << ", linear_saturation_bs_: " << linear_saturation_bs_;
         if (current_offline_decode_bs < linear_saturation_bs_) {
-          prefill_queue_offline_->push(request);
+          waiting_priority_queue_offline_->push(request);
         } else {
           deferred_reqs.emplace_back(request);
         }
       } else {
-        prefill_queue_->push(request);
+        waiting_priority_queue_->push(request);
       }
     } else {
       // request from prefill instance in disagge pd mode.
-      request->record_first_batched_time();
       running_requests_.emplace_back(request);
     }
   }
@@ -442,11 +235,11 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
 
   if (options_.priority_strategy() == "fcfs") {
     if (last_step_prefill_) {
-      // insert all requests to the back of decode_queue_
+      // insert all requests to the back of running_queue_
       // 1. last step is prefill step:
       // new prefill has high priority, but these requests has lower priority
-      // then existed requests in decode_queue_ in decoding stage.
-      // so we need to push them to the back of decode_queue_.
+      // then existed requests in running_queue_ in decoding stage.
+      // so we need to push them to the back of running_queue_.
       for (auto it = running_requests_.cbegin(); it != running_requests_.cend();
            ++it) {
         // finished request is set to nullptr
@@ -455,17 +248,17 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
         }
         handle_running_requests(*it);
         if ((*it)->offline()) {
-          decode_queue_offline_->push(*it, last_step_prefill_);
+          running_queue_offline_->push(*it, last_step_prefill_);
         } else {
-          decode_queue_->push(*it, last_step_prefill_);
+          running_queue_->push(*it, last_step_prefill_);
         }
       }
     } else {
-      // insert all requests to the front of decode_queue_
+      // insert all requests to the front of running_queue_
       // 2. last step is decode step:
       // We need to traverse running_requests_ array in reverse order.
       // Because there may be some unexecuted requests with
-      // lower priorities remaining in the decode_queue_.
+      // lower priorities remaining in the running_queue_.
       // For the requests in running_requests_,
       // their priorities are all higher than those of the
       // remaining requests. Therefore, the `push_front`
@@ -480,9 +273,9 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
         }
         handle_running_requests(*it);
         if ((*it)->offline()) {
-          decode_queue_offline_->push(*it, last_step_prefill_);
+          running_queue_offline_->push(*it, last_step_prefill_);
         } else {
-          decode_queue_->push(*it, last_step_prefill_);
+          running_queue_->push(*it, last_step_prefill_);
         }
       }
     }
@@ -494,9 +287,9 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
       }
       handle_running_requests(*it);
       if ((*it)->offline()) {
-        decode_queue_offline_->push(*it);
+        running_queue_offline_->push(*it);
       } else {
-        decode_queue_->push(*it);
+        running_queue_->push(*it);
       }
     }
   }
@@ -523,28 +316,34 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
   size_t num_online_decode_preempt_offline_requests = 0;
   // TO IMPROVE?: handle online decode request before prefill offline request
   bool previous_idle = (step_status_ == StepStatus::IDLE);
-  // PD-OOC has its own budgeting and never goes through the chunked-prefill
-  // helper; use own handle_prefill_requests_impl directly.
-  handle_prefill_requests_impl(latency_budget,
-                               estimate_latency,
-                               remaining_token_budget,
-                               remaining_seq_budget,
-                               prefill_queue_.get(),
-                               num_online_prefill_preempt_offline_requests,
-                               finished_requests);
+  // The CP PR makes DisaggPDScheduler inherit ChunkedPrefillScheduler so the
+  // chunked-prefill code path is shared across all PD-disagg subclasses. That
+  // private 11-arg ChunkedPrefillScheduler::handle_prefill_requests in turn
+  // name-hides the 7-arg virtual one defined on ContinuousScheduler. We need
+  // the latter here (PD-OOC has its own budgeting and never goes through the
+  // chunked-prefill helper), so call it through the base class explicitly.
+  ContinuousScheduler::handle_prefill_requests(
+      latency_budget,
+      estimate_latency,
+      remaining_token_budget,
+      remaining_seq_budget,
+      waiting_priority_queue_.get(),
+      num_online_prefill_preempt_offline_requests,
+      finished_requests);
   if (!running_sequences_.empty()) {
     step_status_ = StepStatus::ONLINE_PREFILL;
     VLOG(1) << "Set step status to ONLINE PREFILL";
   } else {
     // In PD OOC mode, a batch can only consist entirely of online requests or
     // entirely of offline requests
-    handle_prefill_requests_impl(latency_budget,
-                                 estimate_latency,
-                                 remaining_token_budget,
-                                 remaining_seq_budget,
-                                 prefill_queue_offline_.get(),
-                                 num_online_prefill_preempt_offline_requests,
-                                 finished_requests);
+    ContinuousScheduler::handle_prefill_requests(
+        latency_budget,
+        estimate_latency,
+        remaining_token_budget,
+        remaining_seq_budget,
+        waiting_priority_queue_offline_.get(),
+        num_online_prefill_preempt_offline_requests,
+        finished_requests);
     if (!running_sequences_.empty()) {
       step_status_ = StepStatus::OFFLINE_PREFILL;
       VLOG(1) << "Set step status to OFFLINE PREFILL";
@@ -560,7 +359,7 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
                              num_offline_decode_preempt_offline_requests,
                              num_online_decode_preempt_online_requests,
                              num_online_decode_preempt_offline_requests,
-                             decode_queue_.get());
+                             running_queue_.get());
       handle_decode_requests(latency_budget,
                              estimate_latency,
                              remaining_token_budget,
@@ -568,7 +367,7 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
                              num_offline_decode_preempt_offline_requests,
                              num_online_decode_preempt_online_requests,
                              num_online_decode_preempt_offline_requests,
-                             decode_queue_offline_.get());
+                             running_queue_offline_.get());
       if (!running_sequences_.empty()) {
         step_status_ = StepStatus::DECODE;
         VLOG(1) << "Set step status to DECODE";
@@ -601,14 +400,13 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
   if (!is_batches_empty) {
     // only update the scheduling latency when there are requests to process
     COUNTER_ADD(scheduling_latency_seconds, timer.elapsed_seconds());
-    kv_cache_manager_->transfer_blocks(batches);
-  } else {
-    kv_cache_manager_->transfer_blocks();
   }
 
+  GAUGE_SET(num_pending_requests,
+            pending_requests_.load(std::memory_order_relaxed));
   GAUGE_SET(num_running_requests, running_requests_.size());
   GAUGE_SET(num_waiting_requests,
-            prefill_queue_->size() + decode_queue_->size());
+            waiting_priority_queue_->size() + running_queue_->size());
 
   GAUGE_ADD(num_preempted_requests, num_preempted_requests);
   GAUGE_ADD(num_offline_decode_preempt_offline_requests,
@@ -622,18 +420,13 @@ std::vector<Batch> PDOOCScheduler::prepare_batch() {
 
   GAUGE_SET(num_running_sequences, running_sequences_.size());
 
-  report_kv_cache_metrics(*kv_cache_manager_);
-  report_request_queue_metrics();
+  GAUGE_SET(kv_cache_utilization_perc,
+            kv_cache_manager_->kv_cache_utilization());
+  GAUGE_SET(num_blocks_in_prefix_cache,
+            util::min(kv_cache_manager_->num_blocks_in_prefix_cache()));
+  GAUGE_SET(num_free_blocks, util::max(kv_cache_manager_->num_free_blocks()));
+  GAUGE_SET(num_used_blocks, util::min(kv_cache_manager_->num_used_blocks()));
   return batches;
-}
-
-void PDOOCScheduler::append_request_queue_metrics(
-    std::vector<std::pair<std::string, size_t>>& queues) {
-  DisaggPDScheduler::append_request_queue_metrics(queues);
-  queues.emplace_back(scheduler_queue_metric::kOfflinePrefill,
-                      prefill_queue_offline_->size());
-  queues.emplace_back(scheduler_queue_metric::kOfflineDecode,
-                      decode_queue_offline_->size());
 }
 
 void PDOOCScheduler::handle_prefill_interruption() {
@@ -659,9 +452,9 @@ void PDOOCScheduler::handle_prefill_interruption() {
     // Add back to offline waiting queue for rescheduling
     VLOG(1) << "Preempting offline request due to interruption: "
             << request->request_id();
-    VLOG(1) << "prefill_queue_offline_->size() before push: "
-            << prefill_queue_offline_->size();
-    prefill_queue_offline_->push(request);
+    VLOG(1) << "waiting_priority_queue_offline_->size() before push: "
+            << waiting_priority_queue_offline_->size();
+    waiting_priority_queue_offline_->push(request);
 
     VLOG(1) << "Preempted offline request due to interruption: "
             << request->request_id();
@@ -690,454 +483,6 @@ void PDOOCScheduler::decode_step(const absl::Duration& timeout) {
   last_decode_step_global_batch_req_lens_ = decode_step_global_batch_req_lens_;
 }
 
-void PDOOCScheduler::handle_prefill_requests_impl(
-    double& latency_budget,
-    double& estimate_latency,
-    size_t& remaining_token_budget,
-    size_t& remaining_seq_budget,
-    RequestPriorityQueue* waiting_priority_queue,
-    size_t& num_online_prefill_preempt_offline_requests,
-    std::vector<std::shared_ptr<Request>>& finished_requests) {
-  // Handle new request prompt first.
-  // Include those requests that are preempted by others.
-  //
-  // schedule the prefill requests in the waiting priority queue until budgets
-  // are exhausted.
-  // When the KV Cache usage reaches the threshold, prefill requests will no
-  // longer be scheduled to avoid frequent preemption.
-  //
-  // NOTE: preempted requests will be pushed in waiting_priority_queue,
-  // they may contain many sequences, so we should check here.
-
-  bool budget_exhausted = false;
-  bool blocks_exhausted = false;
-  while (!waiting_priority_queue->empty() && remaining_seq_budget > 0 &&
-         remaining_token_budget > 0 && latency_budget > estimate_latency) {
-    if (!options_.enable_disagg_pd() &&
-        kv_cache_manager_->kv_cache_utilization() >=
-            ::xllm::SchedulerConfig::get_instance()
-                .prefill_scheduling_memory_usage_threshold()) {
-      blocks_exhausted = true;
-      break;
-    }
-
-    std::shared_ptr<Request> request(waiting_priority_queue->top());
-    if (request->finished() || request->cancelled()) {
-      clear_mtp_bootstrap(request.get());
-      kv_cache_manager_->deallocate(request.get());
-      // release the ownership of the request
-      finished_requests.emplace_back(request);
-      // remove the request from the request priority queue
-      waiting_priority_queue->pop_top();
-      continue;
-    }
-
-    const size_t num_sequences = request->sequences().size();
-    if (!request->preempted()) {
-      CHECK(num_sequences == 1 || num_sequences == request->best_of())
-          << "Waiting request should have either 1 or best_of("
-          << request->best_of() << ") sequences, got " << num_sequences;
-    }
-
-    // TODO: FIXME later
-    // Optimization of the scheduling algorithm under multiple sequences
-    // TODO: can refactor like handle_decode otherwise request with multiple
-    // long sequences may stuck when n>1
-    size_t allocated_tokens = 0;
-    size_t allocated_seqs = 0;
-    double allocated_estimate_latency = 0;
-    bool can_schedule = true;
-    std::vector<Sequence*> prefill_sequences;
-    std::vector<size_t> prefill_sequences_budget;
-    prefill_sequences.reserve(request->sequences().size());
-    prefill_sequences_budget.reserve(request->sequences().size());
-    for (auto& prefill_sequence : request->sequences()) {
-      if (prefill_sequence->finished()) {
-        continue;
-      }
-
-      // FIXME: use actual num_tokens to handle
-      // Currently overestimating the number of tokens actually processed when
-      // enable prefix cache
-      size_t num_tokens = prefill_sequence->num_need_compute_tokens();
-      num_tokens = maybe_align_cp_prefill_tokens(
-          prefill_sequence.get(), num_tokens, options_.cp_size());
-      const size_t target_num_tokens =
-          prefill_sequence->kv_cache_tokens_num() + num_tokens;
-      if (remaining_token_budget < allocated_tokens + num_tokens ||
-          remaining_seq_budget < allocated_seqs + 1) {
-        can_schedule = false;
-        budget_exhausted = true;
-        break;
-      }
-
-      // preempt offline decode
-      if (!kv_cache_manager_->allocate(prefill_sequence.get(),
-                                       target_num_tokens)) {
-        can_schedule = false;
-        kv_cache_manager_->deallocate(prefill_sequence.get());
-        blocks_exhausted = true;
-        break;
-      }
-
-      // OPTIMIZE for multi-slo requests
-      // for prefill requests, check latency after prefix cache match
-      double seq_estimate_latency = 0;
-      if (options_.enable_latency_aware_schedule()) {
-        seq_estimate_latency =
-            profile_manager_->predict_step_time(prefill_sequence.get(), false);
-        if ((estimate_latency + allocated_estimate_latency +
-                 seq_estimate_latency >
-             latency_budget) &&
-            (!running_sequences_.empty())) {
-          // release shared prefix blocks
-          kv_cache_manager_->deallocate(prefill_sequence.get());
-          can_schedule = false;
-          budget_exhausted = true;
-          break;
-        }
-      }
-
-      prefill_sequences_budget.emplace_back(num_tokens);
-      prefill_sequences.emplace_back(prefill_sequence.get());
-      allocated_tokens += num_tokens;
-      allocated_seqs += 1;
-      allocated_estimate_latency += seq_estimate_latency;
-    }
-
-    if (!can_schedule) {
-      for (auto& seq : prefill_sequences) {
-        // release shared blocks
-        kv_cache_manager_->deallocate(seq);
-      }
-      break;
-    }
-
-    remaining_token_budget -= allocated_tokens;
-    remaining_seq_budget -= allocated_seqs;
-    estimate_latency += allocated_estimate_latency;
-    waiting_priority_queue->pop_top();
-    request->record_first_batched_time();
-    running_requests_.emplace_back(request);
-    request->record_num_prefix_cache_tokens();
-    request->mark_first_scheduled(scheduled_timestamp_);
-    running_sequences_.insert(running_sequences_.end(),
-                              prefill_sequences.begin(),
-                              prefill_sequences.end());
-    running_sequences_budgets_.insert(running_sequences_budgets_.end(),
-                                      prefill_sequences_budget.begin(),
-                                      prefill_sequences_budget.end());
-    cache_in_batch_prefix(prefill_sequences, prefill_sequences_budget);
-  }
-  // maybe can pre-compute if prompt beyond length
-  if (running_sequences_.empty() && !waiting_priority_queue->empty() &&
-      decode_queue_->empty()) {
-    std::shared_ptr<Request> request(waiting_priority_queue->top());
-    waiting_priority_queue->pop_top();
-    clear_mtp_bootstrap(request.get());
-    kv_cache_manager_->deallocate(request.get());
-    if (blocks_exhausted) {
-      LOG(ERROR) << "Request prompt is too long, no enough memory to schedule "
-                    "a single sequence.";
-      // no enough memory to schedule single sequence, just finish the request
-      response_processor_->process_failed_request(
-          request,
-          {StatusCode::RESOURCE_EXHAUSTED,
-           "No enough memory to schedule single sequence"});
-    } else if (budget_exhausted) {
-      LOG(ERROR) << "Request prompt is too long, no enough budget to schedule "
-                    "a single sequence. Please set a larger budegt.";
-      // no enough memory to schedule single sequence, just finish the request
-      response_processor_->process_failed_request(
-          request,
-          {StatusCode::RESOURCE_EXHAUSTED,
-           "No enough budget to schedule single sequence."});
-    } else {
-      LOG(INFO) << "latency budegt: " << latency_budget
-                << ", estimate latency: " << estimate_latency;
-      LOG(FATAL) << "Unexpected error: blocks and budget are enough but can "
-                    "not schedule.";
-    }
-  }
-
-  if (!running_sequences_.empty()) {
-    last_step_prefill_ = true;
-  }
-}
-
-void PDOOCScheduler::handle_decode_requests_impl(
-    double& latency_budget,
-    double& estimate_latency,
-    size_t& remaining_token_budget,
-    size_t& remaining_seq_budget,
-    size_t& num_offline_decode_preempt_offline_requests,
-    size_t& num_online_decode_preempt_online_requests,
-    size_t& num_online_decode_preempt_offline_requests,
-    RequestPriorityQueue* running_queue) {
-  std::vector<Sequence*> candidate_sequences;
-  std::vector<size_t> candidate_token_budgets;
-
-  while (!running_queue->empty() &&
-         remaining_token_budget > min_speculative_tokens_required_ &&
-         latency_budget > estimate_latency && remaining_seq_budget > 0) {
-    std::shared_ptr<Request> request = running_queue->top();
-    // TODO: check if request is timeout
-
-    const size_t num_sequences = request->sequences().size();
-    candidate_sequences.clear();
-    candidate_token_budgets.clear();
-    candidate_sequences.reserve(num_sequences);
-    candidate_token_budgets.reserve(num_sequences);
-
-    bool has_enough_budget = true;
-    bool has_enough_blocks = true;
-    size_t allocated_tokens = 0;
-    size_t allocated_seqs = 0;
-    double allocated_estimate_latency = 0;
-
-    if (request->check_beam_search()) {
-      std::vector<Sequence*> active_sequences;
-      active_sequences.reserve(num_sequences);
-      for (auto& seq : request->sequences()) {
-        if (!seq->finished()) {
-          active_sequences.emplace_back(seq.get());
-        }
-      }
-      if (active_sequences.empty()) {
-        running_queue->pop_top();
-        continue;
-      }
-
-      const size_t decode_step_tokens = min_speculative_tokens_required_ + 1;
-      if (decode_step_tokens * active_sequences.size() >
-              remaining_token_budget ||
-          active_sequences.size() > remaining_seq_budget) {
-        has_enough_budget = false;
-      }
-
-      if (has_enough_budget && options_.enable_latency_aware_schedule() &&
-          !(options_.instance_role().has_value() &&
-            options_.instance_role().value() == InstanceRole::PREFILL)) {
-        for (auto* sequence : active_sequences) {
-          const double seq_estimate_latency =
-              profile_manager_->predict_step_time(sequence, false);
-          if (estimate_latency + allocated_estimate_latency +
-                  seq_estimate_latency >
-              latency_budget) {
-            has_enough_budget = false;
-            break;
-          }
-          allocated_estimate_latency += seq_estimate_latency;
-        }
-      }
-
-      // Reset estimation value. It will be recomputed on successful allocation.
-      allocated_estimate_latency = 0.0;
-
-      if (has_enough_budget) {
-        const size_t block_size = kv_cache_manager_->block_size();
-        size_t needed_blocks = 0;
-        for (auto* sequence : active_sequences) {
-          const size_t updated_num_tokens =
-              sequence->num_tokens() + min_speculative_tokens_required_;
-          needed_blocks += estimate_decode_extra_blocks(
-              sequence, updated_num_tokens, block_size);
-        }
-
-        const int32_t dp_rank = active_sequences.front()->dp_rank();
-        const size_t free_blocks =
-            get_sequence_free_blocks_for_rank(kv_cache_manager_, dp_rank);
-        if (needed_blocks > free_blocks) {
-          has_enough_blocks = false;
-        }
-      }
-
-      if (has_enough_budget && has_enough_blocks) {
-        bool allocate_failed = false;
-        for (auto* sequence : active_sequences) {
-          const size_t updated_num_tokens =
-              sequence->num_tokens() + min_speculative_tokens_required_;
-          if (!kv_cache_manager_->allocate(sequence, updated_num_tokens)) {
-            allocate_failed = true;
-            break;
-          }
-          if (sequence->if_cache_block_for_prefill()) {
-            kv_cache_manager_->cache(sequence);
-          }
-          candidate_sequences.emplace_back(sequence);
-          candidate_token_budgets.emplace_back(decode_step_tokens);
-          allocated_tokens += decode_step_tokens;
-          allocated_seqs += 1;
-        }
-
-        if (allocate_failed) {
-          LOG(ERROR) << "Beam strict scheduling allocation failed. "
-                     << "request_id=" << request->request_id()
-                     << ", beam=" << request->check_beam_search();
-          // Fallback to full request deallocation to avoid inconsistent
-          // per-sequence states.
-          clear_mtp_bootstrap(request.get());
-          kv_cache_manager_->deallocate(request.get());
-          running_queue->pop_top();
-          request->set_preempted();
-          if (request->offline()) {
-            prefill_queue_offline_->push(request);
-          } else {
-            prefill_queue_->push(request);
-          }
-          continue;
-        }
-
-        if (options_.enable_latency_aware_schedule() &&
-            !(options_.instance_role().has_value() &&
-              options_.instance_role().value() == InstanceRole::PREFILL)) {
-          for (auto* sequence : candidate_sequences) {
-            allocated_estimate_latency +=
-                profile_manager_->predict_step_time(sequence, false);
-          }
-        }
-      }
-    } else {
-      for (auto& sequence : request->sequences()) {
-        if (sequence->finished()) {
-          continue;
-        }
-        // no budget left
-        double seq_estimate_latency = 0;
-        if (options_.enable_latency_aware_schedule()
-            // force not enabled on prefill node (only offline req decode here)
-            && !(options_.instance_role().has_value() &&
-                 options_.instance_role().value() == InstanceRole::PREFILL)) {
-          seq_estimate_latency =
-              profile_manager_->predict_step_time(sequence.get(), false);
-          if (estimate_latency + allocated_estimate_latency +
-                  seq_estimate_latency >
-              latency_budget) {
-            has_enough_budget = false;
-            break;
-          }
-        }
-        if (allocated_tokens + min_speculative_tokens_required_ >=
-                remaining_token_budget ||
-            allocated_seqs >= remaining_seq_budget) {
-          has_enough_budget = false;
-          break;
-        }
-        // sequence token already appended
-        size_t updated_num_tokens =
-            sequence->num_tokens() + min_speculative_tokens_required_;
-        // no blocks left
-        if (!kv_cache_manager_->allocate(sequence.get(), updated_num_tokens)) {
-          has_enough_blocks = false;
-          break;
-        }
-
-        if (sequence->if_cache_block_for_prefill()) {
-          kv_cache_manager_->cache(sequence.get());
-        }
-
-        // update the allocated tokens for the sequence
-        allocated_tokens += min_speculative_tokens_required_ + 1;
-        allocated_seqs += 1;
-        allocated_estimate_latency += seq_estimate_latency;
-        candidate_sequences.emplace_back(sequence.get());
-        candidate_token_budgets.emplace_back(min_speculative_tokens_required_ +
-                                             1);
-      }
-    }
-    CHECK(allocated_tokens <= remaining_token_budget);
-    CHECK(allocated_seqs <= remaining_seq_budget);
-
-    // schedule candidates in the request if there are enough blocks
-    if (has_enough_budget && has_enough_blocks) {
-      // remove the request from the priority queue
-      running_queue->pop_top();
-      // add the request to the batch
-      running_requests_.emplace_back(request);
-      request->mark_first_scheduled(scheduled_timestamp_);
-      running_sequences_.insert(running_sequences_.end(),
-                                candidate_sequences.begin(),
-                                candidate_sequences.end());
-      running_sequences_budgets_.insert(running_sequences_budgets_.end(),
-                                        candidate_token_budgets.begin(),
-                                        candidate_token_budgets.end());
-      remaining_token_budget -= allocated_tokens;
-      remaining_seq_budget -= allocated_seqs;
-      estimate_latency += allocated_estimate_latency;
-
-      continue;
-    }
-
-    // budget exhausted, do partially schedule the request
-    if (!has_enough_budget) {
-      handle_abnormal_request(running_queue,
-                              candidate_sequences,
-                              candidate_token_budgets,
-                              allocated_tokens,
-                              allocated_seqs,
-                              allocated_estimate_latency,
-                              remaining_token_budget,
-                              remaining_seq_budget,
-                              estimate_latency,
-                              true, /*budget_exhausted*/
-                              false /*blocks_exhausted*/);
-      break;
-    }
-
-    // memory exhausted, try to preempt lowest priority request
-    // continue to evict blocks until enough or no other requests that can be
-    // preempted
-    if (options_.enable_online_preempt_offline() && !request->offline() &&
-        !decode_queue_->empty()) {
-      std::shared_ptr<Request> request_to_preempt = decode_queue_->back();
-      ++num_online_decode_preempt_offline_requests;
-      clear_mtp_bootstrap(request_to_preempt.get());
-      kv_cache_manager_->deallocate(request_to_preempt.get());
-      decode_queue_->pop_back();
-      // add preemptible request to waiting priority queue
-      request_to_preempt->set_preempted();
-      prefill_queue_offline_->push(request_to_preempt);
-      continue;
-    } else if (running_queue->size() > 1) {
-      std::shared_ptr<Request> request_to_preempt = running_queue->back();
-      if (request_to_preempt.get() != request.get()) {
-        // TO IMPROVE: kv cache offload to cpu
-        clear_mtp_bootstrap(request_to_preempt.get());
-        kv_cache_manager_->deallocate(request_to_preempt.get());
-        running_queue->pop_back();
-        // add preemptible request to waiting priority queue
-        request_to_preempt->set_preempted();
-        if (request_to_preempt->offline()) {
-          ++num_offline_decode_preempt_offline_requests;
-          prefill_queue_offline_->push(request_to_preempt);
-        } else {
-          ++num_online_decode_preempt_online_requests;
-          prefill_queue_->push(request_to_preempt);
-        }
-
-      } else {
-        LOG(FATAL) << "Unexpected error: preempting the candidate itself.";
-      }
-
-      continue;
-    }
-
-    // no requests left to preempt
-    handle_abnormal_request(running_queue,
-                            candidate_sequences,
-                            candidate_token_budgets,
-                            allocated_tokens,
-                            allocated_seqs,
-                            allocated_estimate_latency,
-                            remaining_token_budget,
-                            remaining_seq_budget,
-                            estimate_latency,
-                            false, /*budget_exhausted*/
-                            true /*blocks_exhausted*/);
-    break;
-  }
-}
-
 // copy+modify from ContinuousScheduler::handle_decode_requests
 // Due to limitations in superclass' implementation, manual maintenance of
 // decode_step_global_batch_req_lens_ is required
@@ -1152,7 +497,7 @@ void PDOOCScheduler::handle_decode_requests(
     RequestPriorityQueue* running_queue) {
   // only used in decode step
   if (options_.instance_role().value() != InstanceRole::DECODE) {
-    return handle_decode_requests_impl(
+    return ContinuousScheduler::handle_decode_requests(
         latency_budget,
         estimate_latency,
         remaining_token_budget,
@@ -1272,7 +617,6 @@ void PDOOCScheduler::handle_decode_requests(
       running_queue->pop_top();
       // add the request to the batch
       running_requests_.emplace_back(request);
-      request->mark_first_scheduled(scheduled_timestamp_);
       running_sequences_.insert(running_sequences_.end(),
                                 candidate_sequences.begin(),
                                 candidate_sequences.end());
@@ -1311,14 +655,15 @@ void PDOOCScheduler::handle_decode_requests(
     // continue to evict blocks until enough or no other requests that can be
     // preempted
     if (options_.enable_online_preempt_offline() && !request->offline() &&
-        !decode_queue_->empty()) {
-      std::shared_ptr<Request> request_to_preempt = decode_queue_->back();
+        !running_queue_offline_->empty()) {
+      std::shared_ptr<Request> request_to_preempt =
+          running_queue_offline_->back();
       ++num_online_decode_preempt_offline_requests;
       kv_cache_manager_->deallocate(request_to_preempt.get());
-      decode_queue_->pop_back();
-      // add preemptible request to waiting priority queue
+      running_queue_offline_->pop_back();
+      // add preemptable request to waiting priority queue
       request_to_preempt->set_preempted();
-      prefill_queue_offline_->push(request_to_preempt);
+      waiting_priority_queue_offline_->push(request_to_preempt);
       continue;
     } else if (running_queue->size() > 1) {
       std::shared_ptr<Request> request_to_preempt = running_queue->back();
@@ -1326,14 +671,14 @@ void PDOOCScheduler::handle_decode_requests(
         // TO IMPROVE: kv cache offload to cpu
         kv_cache_manager_->deallocate(request_to_preempt.get());
         running_queue->pop_back();
-        // add preemptible request to waiting priority queue
+        // add preemptable request to waiting priority queue
         request_to_preempt->set_preempted();
         if (request_to_preempt->offline()) {
           ++num_offline_decode_preempt_offline_requests;
-          prefill_queue_offline_->push(request_to_preempt);
+          waiting_priority_queue_offline_->push(request_to_preempt);
         } else {
           ++num_online_decode_preempt_online_requests;
-          prefill_queue_->push(request_to_preempt);
+          waiting_priority_queue_->push(request_to_preempt);
         }
 
       } else {
@@ -1450,15 +795,6 @@ void PDOOCScheduler::dispatch_requests() {
       break;
     }
 
-    dispatch_active_requests_.fetch_add(1, std::memory_order_relaxed);
-    dispatch_waiting_requests_.fetch_sub(1, std::memory_order_relaxed);
-    ScopeGuard dispatch_guard([this] {
-      dispatch_active_requests_.fetch_sub(1, std::memory_order_relaxed);
-    });
-    if (discard_cancelled_dispatch_request(request)) {
-      continue;
-    }
-
     if (request->offline()) {
       // Handle offline requests locally. No need to dispatch them to decoding
       // instances.
@@ -1490,29 +826,6 @@ void PDOOCScheduler::dispatch_requests() {
       }
     }
 
-    // The destination's DECLARED KV split width decides which block mapping
-    // a push may use, resolved exactly as the non-OOC dispatch does
-    // (resolve_kv_split_plan): without this gate an equal-width pair (decode
-    // declaring kv_split_size > 1) silently fell back to strided remapping
-    // and was mis-addressed by kv_split_rank + k * kv_split_size, and
-    // unreconcilable pairs were never rejected. create_rpc_channel normally
-    // populates remote_instances_info_ for the selected instance, but that
-    // is not a structural guarantee (a cached channel returns before
-    // registration; unlink erases the record), so take ONE locked snapshot
-    // per request and fail closed when it is missing -- an operator[] read
-    // here would race the RPC thread's concurrent insert AND fabricate a
-    // default width-1 record for a missing key, flipping the gate's
-    // failure direction to "admit". The snapshot is carried through the
-    // response handling below so the push defense sees exactly the record
-    // the gate validated.
-    const std::optional<InstanceInfo> remote_record =
-        admit_kv_split_request(request,
-                               selected_instance,
-                               /*release_prefill_blocks=*/false);
-    if (!remote_record.has_value()) {
-      continue;
-    }
-
     {
       std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
       for (auto& req : requests) {
@@ -1538,80 +851,28 @@ void PDOOCScheduler::dispatch_requests() {
     for (size_t i = 0; i < requests.size(); ++i) {
       CHECK(!requests[i]->offline());
       if (resps.resps()[i].status_code() != 200) {
-        if (discard_cancelled_dispatch_request(requests[i])) {
-          continue;
-        }
-        if (is_permanent_rejection(resps.resps()[i].status_code())) {
-          LOG(ERROR) << "Decode rejected an oversized prompt, request_id="
-                     << requests[i]->request_id() << ", prompt_tokens="
-                     << requests[i]->state().prompt_tokens.size()
-                     << ", selected_instance=" << selected_instance;
-          do_permanent_rejection(requests[i]);
-          continue;
-        }
         // push back to prefill_request_queue_
-        enqueue_ready_request(requests[i]);
+        if (requests[i]->offline()) {
+          prefill_request_queue_offline_.enqueue(requests[i]);
+        } else {
+          prefill_request_queue_.enqueue(requests[i]);
+        }
 
       } else {
-        requests[i]->state().decode_rpc_address =
-            butil::endpoint2str(cntl.remote_side()).c_str();
-        if (discard_cancelled_dispatch_request(requests[i])) {
-          continue;
-        }
         for (auto& sequence : requests[i]->sequences()) {
           TransferKVInfo info;
           info.request_id = requests[i]->request_id();
-          const proto::DisaggResponse& resp = resps.resps()[i];
-          // Resolve with the allocation response at hand, exactly as the
-          // non-OOC dispatch does: without the rank_local_mapping claim the
-          // push path treats every mapping as strided and an equal-width
-          // pair would be mis-addressed by the kv_split stride. The record
-          // is the locked snapshot taken at the width gate above, so the
-          // claim and the push defense agree on one record even if the
-          // registration changes underneath.
-          const KvSplitDispatchPlan resolved =
-              resolve_kv_split_plan(instance_info_.kv_split_size,
-                                    instance_info_.cp_index_write_mode,
-                                    *remote_record,
-                                    &resp);
-          info.rank_local_mapping = resolved.rank_local_mapping;
-          info.mappings.reserve(resp.groups_size());
-          for (const proto::KVTransferGroup& proto_group : resp.groups()) {
-            KVTransferMapping mapping;
-            mapping.group_id = proto_group.group_id();
-            mapping.remote_ids.assign(proto_group.ids().begin(),
-                                      proto_group.ids().end());
-            mapping.remote_shared_num = proto_group.remote_shared_num();
-            info.mappings.emplace_back(std::move(mapping));
+          for (auto& bid : resps.resps()[i].blocks_ids()) {
+            info.remote_blocks_ids.emplace_back(bid);
           }
-          info.dp_rank = resp.dp_rank();
-          info.remote_instance_info = *remote_record;
+          if (resps.resps()[i].linear_state_id() >= 0) {
+            info.remote_linear_state_ids.emplace_back(
+                resps.resps()[i].linear_state_id());
+          }
+          info.dp_rank = resps.resps()[i].dp_rank();
+          // TODO: remote_instances_info_ is not multi-thread safe.
+          info.remote_instance_info = remote_instances_info_[selected_instance];
           sequence->kv_state().set_transfer_kv_info(std::move(info));
-
-          // Compress per-group transfer cursors to the D-side shared count.
-          // Monotonic max; no-op when a group's remote_shared_num is 0.
-          const auto& mappings =
-              sequence->kv_state().transfer_kv_info()->mappings;
-          for (const KVTransferMapping& mapping : mappings) {
-            if (mapping.remote_shared_num == 0) {
-              continue;
-            }
-            const std::optional<BlockType> block_type =
-                block_type_from_cache_group_id(mapping.group_id);
-            if (!block_type.has_value()) {
-              LOG(ERROR) << "Unknown KV cache transfer group_id: "
-                         << mapping.group_id;
-              continue;
-            }
-            if (block_type.value() == BlockType::KV) {
-              sequence->kv_state().advance_transfer_block_idx(
-                  static_cast<size_t>(mapping.remote_shared_num));
-            } else {
-              sequence->kv_state().advance_group_transfer_block_idx(
-                  block_type.value(),
-                  static_cast<size_t>(mapping.remote_shared_num));
-            }
-          }
         }
 
         // push to request_queue_, and will be executed by engine.
@@ -1628,19 +889,6 @@ void PDOOCScheduler::dispatch_requests() {
         // VLOG(1) << "Interruption disabled";
       }
     }
-  }
-}
-
-void PDOOCScheduler::schedule_prefill_handoff(const Request& request,
-                                              ThreadPool::Runnable runnable) {
-  auto enqueue_handoff = [this, runnable = std::move(runnable)]() mutable {
-    prefill_threadpool_.schedule(std::move(runnable));
-  };
-  if (request.state().stream) {
-    response_processor_->schedule_after_stream_response(
-        request, std::move(enqueue_handoff));
-  } else {
-    enqueue_handoff();
   }
 }
 
@@ -1682,11 +930,11 @@ void PDOOCScheduler::prefill_send_first_generation() {
     return;
   }
 
-  // step() has already queued each stream response. Only enqueue its handoff
-  // once that response completes; a blocked callback must not occupy Prefill's
-  // single handoff worker while unrelated responses are ready.
-  for (auto& request : requests) {
-    schedule_prefill_handoff(*request, [this, request] {
+  prefill_threadpool_.schedule([this,
+                                requests = std::move(requests)]() mutable {
+    // send request first token to remote instance
+    // TODO: here we only support one sequence for now.
+    for (auto& request : requests) {
       // TODO: support batch request later
       proto::DisaggGenerationsRequests gens;
       auto gen = gens.mutable_multi_gens()->Add();
@@ -1722,25 +970,17 @@ void PDOOCScheduler::prefill_send_first_generation() {
                             instance_info_.cluster_ids);
         ADD_VECTOR_TO_PROTO(gen->mutable_addrs(), instance_info_.addrs);
 
-        Sequence* sequence = request->sequences()[0].get();
-        const Slice<Block> blocks = sequence->kv_state().blocks(BlockType::KV);
-        proto::KVTransferGroup* group = gen->add_source_groups();
-        group->set_group_id(cache_group_id(BlockType::KV));
-        group->mutable_ids()->Reserve(blocks.size());
-        for (const Block& block : blocks) {
-          CHECK(block.is_valid());
-          group->add_ids(static_cast<uint64_t>(block.id()));
+        const auto blocks = request->sequences()[0]->kv_state().kv_blocks();
+        std::vector<uint64_t> block_ids;
+        block_ids.reserve(blocks.size());
+        for (const auto& block : blocks) {
+          block_ids.push_back(block.id());
         }
-        if (has_linear_attention_layers(engine_->model_args())) {
-          const int32_t linear_state_id = sequence->get_linear_state_slot_id();
-          CHECK_GE(linear_state_id, 0)
-              << "PD-OOC source did not allocate a linear-state slot.";
-          proto::KVTransferGroup* linear_group = gen->add_source_groups();
-          linear_group->set_group_id(cache_group_id(BlockType::LINEAR));
-          linear_group->add_ids(static_cast<uint64_t>(linear_state_id));
-        }
+        ADD_VECTOR_TO_PROTO(gen->mutable_block_ids(), block_ids);
+        gen->set_linear_state_id(
+            request->sequences()[0]->get_single_block_id());
         gen->set_dp_size(instance_info_.dp_size);
-        gen->set_dp_rank(sequence->dp_rank());
+        gen->set_dp_rank(request->sequences()[0]->dp_rank());
       }
 
       // send first gens to remote instance
@@ -1754,15 +994,11 @@ void PDOOCScheduler::prefill_send_first_generation() {
       // TODO: Async call later
       proto::Status resp;
       brpc::Controller cntl;
-      // Cumulative upstream wall time includes response delivery and queuing.
-      gen->set_upstream_elapsed_seconds(request->end_to_end_latency_seconds());
-      request_timing_to_proto(request->state().timing->snapshot(),
-                              gen->mutable_phase_timing());
       stub->FirstGeneration(&cntl, &gens, &resp, nullptr);
 
       if (cntl.Failed() || !resp.ok()) {
         LOG(ERROR) << "Failed to send first generation, " << cntl.ErrorText()
-                   << ", status: " << resp.ok();
+                   << ", staus: " << resp.ok();
       }
       {
         std::lock_guard<std::mutex> lock(remote_requests_map_mutex_);
@@ -1773,8 +1009,8 @@ void PDOOCScheduler::prefill_send_first_generation() {
         req_to_channel_map_.erase(request->request_id());
       }
       kv_cache_manager_->deallocate(request.get());
-    });
-  }
+    }
+  });
 }
 
 // request is received from prefill
@@ -1787,28 +1023,18 @@ bool PDOOCScheduler::decode_schedule(std::shared_ptr<Request>& request,
   if (!stub) {
     LOG(ERROR) << "Failed to create rpc channel for prefill instance: "
                << prefill_instance_name;
-    request->reset();
+    kv_cache_manager_->deallocate(request.get());
     return false;
   }
 
+  // TODO: check request_id, duplicate ids are not allowed
   {
-    std::unique_lock<std::mutex> lock(received_request_map_mutex_);
-    const bool cancelled = is_cancelled_reservation(*request);
-    const bool duplicate =
-        received_request_map_.contains(request->request_id());
-    if (cancelled || duplicate) {
-      if (duplicate) {
-        // A retried RPC may reuse the ID; keep the accepted reservation.
-        LOG(ERROR) << "Decode receive duplicate request_id from prefill: "
-                   << request->request_id();
-      }
-      lock.unlock();
-      request->reset();
-      return false;
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    if (received_request_map_.find(request->request_id()) !=
+        received_request_map_.end()) {
+      LOG(FATAL) << "Decode receive same request_id from prefill.";
     }
     received_request_map_[request->request_id()] = request;
-    reservation_waiting_requests_.store(received_request_map_.size(),
-                                        std::memory_order_relaxed);
   }
 
   {
@@ -1826,14 +1052,13 @@ bool PDOOCScheduler::decode_schedule(std::shared_ptr<Request>& request,
 bool PDOOCScheduler::decode_recv_multi_generations(
     const std::string& req_id,
     const std::vector<proto::RemoteToken>& migration_tokens,
-    double upstream_elapsed_seconds,
     const std::string& kv_cache_transfer_mode,
     std::vector<uint64_t> src_cluster_ids,
     std::vector<std::string> src_addrs,
-    std::vector<KVTransferMapping> source_mappings,
+    std::vector<uint64_t> src_block_ids,
+    int32_t src_linear_state_id,
     int32_t src_dp_size,
-    int32_t src_dp_rank,
-    const proto::RequestPhaseTiming* phase_timing) {
+    int32_t src_dp_rank) {
   // push to request_queue_, and will be executed by engine.
   std::shared_ptr<Request> request = nullptr;
   {
@@ -1845,34 +1070,21 @@ bool PDOOCScheduler::decode_recv_multi_generations(
     }
     request = it->second;
     received_request_map_.erase(it);
-    reservation_waiting_requests_.store(received_request_map_.size(),
-                                        std::memory_order_relaxed);
   }
-  request->state().timing->restore_pd(request_timing_from_proto(phase_timing));
-  kv_preparing_requests_.fetch_add(1, std::memory_order_relaxed);
-  ScopeGuard prepare_guard([this] {
-    kv_preparing_requests_.fetch_sub(1, std::memory_order_relaxed);
-  });
 
   // Enable checking whether to skip the prefill token
   if (request->state().stream) {
     request->sequences()[0]->enable_checking_prefill_token();
   }
 
-  double time_to_first_token_latency_seconds = 0.0;
-  for (const auto& remote_token : migration_tokens) {
-    if (remote_token.time_to_first_token_latency_seconds() > 0) {
-      time_to_first_token_latency_seconds =
-          remote_token.time_to_first_token_latency_seconds();
-      break;
-    }
-  }
-  restore_disaggregated_latency(request.get(),
-                                time_to_first_token_latency_seconds,
-                                upstream_elapsed_seconds);
-
   // Add all migration tokens to the sequence
   for (const auto& remote_token : migration_tokens) {
+    if (remote_token.time_to_first_token_latency_seconds() > 0 &&
+        request->sequences()[0]->time_to_first_token_latency_seconds() <= 0) {
+      request->sequences()[0]->set_time_to_first_token_latency_seconds(
+          remote_token.time_to_first_token_latency_seconds());
+    }
+
     Token token(remote_token.token_id());
     if (remote_token.has_logprob()) {
       token.logprob = remote_token.logprob();
@@ -1897,58 +1109,34 @@ bool PDOOCScheduler::decode_recv_multi_generations(
       request->sequences()[0]->append_token(token);
     }
   }
-  // Start a fresh local segment and exclude every received/previous token
-  // from its TPOT denominator, including a return to the same physical node.
-  request->state().timing->record_pd_decode_start(
-      request->sequences()[0]->num_committed_generated_tokens());
 
   // pull kv cache (only needed once for the entire request)
   if (kv_cache_transfer_mode == "PULL") {
-    Sequence* sequence = request->sequences()[0].get();
-    for (KVTransferMapping& mapping : source_mappings) {
-      const std::optional<BlockType> block_type =
-          block_type_from_cache_group_id(mapping.group_id);
-      if (!block_type.has_value()) {
-        LOG(ERROR) << "Unknown PD-OOC KV transfer group, req_id=" << req_id
-                   << ", group_id=" << mapping.group_id;
-        kv_cache_manager_->deallocate(request.get());
-        return false;
-      }
-      if (block_type.value() == BlockType::LINEAR ||
-          block_type.value() == BlockType::EMBEDDING) {
-        const int32_t local_id = block_type.value() == BlockType::LINEAR
-                                     ? sequence->get_linear_state_slot_id()
-                                     : sequence->get_embedding_block_id();
-        if (local_id >= 0) {
-          mapping.local_ids.emplace_back(static_cast<uint64_t>(local_id));
-        }
-      } else {
-        const Slice<Block> blocks =
-            sequence->kv_state().blocks(block_type.value());
-        mapping.local_ids.reserve(blocks.size());
-        for (const Block& block : blocks) {
-          if (block.is_valid()) {
-            mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
-          }
-        }
-      }
-      if (mapping.local_ids.size() != mapping.remote_ids.size()) {
-        LOG(ERROR) << "PD-OOC PULL mapping size mismatch, req_id=" << req_id
-                   << ", group_id=" << mapping.group_id
-                   << ", local=" << mapping.local_ids.size()
-                   << ", remote=" << mapping.remote_ids.size();
-        kv_cache_manager_->deallocate(request.get());
-        return false;
-      }
+    const auto blocks = request->sequences()[0]->kv_state().kv_blocks();
+    std::vector<uint64_t> dst_block_ids;
+    dst_block_ids.reserve(blocks.size());
+    for (const auto& block : blocks) {
+      dst_block_ids.push_back(block.id());
+    }
+    std::vector<uint64_t> src_linear_state_ids;
+    std::vector<uint64_t> dst_linear_state_ids;
+    if (src_linear_state_id >= 0 &&
+        request->sequences()[0]->get_single_block_id() >= 0) {
+      src_linear_state_ids.emplace_back(src_linear_state_id);
+      dst_linear_state_ids.emplace_back(
+          request->sequences()[0]->get_single_block_id());
     }
 
-    int32_t dst_dp_rank = sequence->dp_rank();
+    int32_t dst_dp_rank = request->sequences()[0]->dp_rank();
     if (!engine_->pull_kv_blocks(src_dp_size,
                                  src_dp_rank,
                                  src_cluster_ids,
                                  src_addrs,
+                                 src_block_ids,
                                  dst_dp_rank,
-                                 source_mappings)) {
+                                 dst_block_ids,
+                                 src_linear_state_ids,
+                                 dst_linear_state_ids)) {
       LOG(ERROR) << "Failed to pull KV blocks for offline migration, req_id: "
                  << req_id;
       kv_cache_manager_->deallocate(request.get());
@@ -1956,7 +1144,6 @@ bool PDOOCScheduler::decode_recv_multi_generations(
     }
   }
 
-  request->state().timing->record_queued();
   request_queue_.write(request);
   return true;
 }
@@ -2058,37 +1245,13 @@ void PDOOCScheduler::dispatch_offline_requests() {
     }
 
     // Create a RPC stub with the target decoding instance
-    if (discard_cancelled_dispatch_request(request)) {
-      continue;
-    }
     proto::DisaggPDService_Stub* stub = create_rpc_channel(target_instance);
     if (!stub) {
       LOG(ERROR) << "Failed to create RPC channel to target instance: "
                  << target_instance;
-      if (discard_cancelled_dispatch_request(request)) {
-        continue;
-      }
       // Put the request back to dispatch queue for retry
       offline_requests_to_dispatch_.enqueue(dispatch_pair);
       absl::SleepFor(absl::Milliseconds(100));
-      continue;
-    }
-
-    // Same KV-split width resolution as the online dispatches
-    // (resolve_kv_split_plan): the pulled request must not be handed to a
-    // decode instance whose declared width or the source's write mode makes
-    // the pair inexpressible. create_rpc_channel normally populates
-    // remote_instances_info_ for the target instance, but that is not a
-    // structural guarantee, so take ONE locked snapshot and fail closed
-    // when missing -- an operator[] read would race the RPC thread's
-    // concurrent insert AND fabricate a default width-1 record for a
-    // missing key, flipping the gate's failure direction to "admit". The
-    // snapshot is carried through the response handling below.
-    const std::optional<InstanceInfo> remote_record =
-        admit_kv_split_request(request,
-                               target_instance,
-                               /*release_prefill_blocks=*/true);
-    if (!remote_record.has_value()) {
       continue;
     }
 
@@ -2109,22 +1272,6 @@ void PDOOCScheduler::dispatch_offline_requests() {
     stub->AddNewRequests(&cntl, &reqs, &resps, nullptr);
 
     // Check response and handle accordingly
-    if ((cntl.Failed() || resps.resps().empty() ||
-         resps.resps()[0].status_code() != 200) &&
-        discard_cancelled_dispatch_request(request)) {
-      continue;
-    }
-    const bool prompt_too_long =
-        !cntl.Failed() && !resps.resps().empty() &&
-        is_permanent_rejection(resps.resps()[0].status_code());
-    if (prompt_too_long) {
-      LOG(ERROR) << "Decode rejected an oversized offline prompt, request_id="
-                 << request->request_id()
-                 << ", prompt_tokens=" << request->state().prompt_tokens.size()
-                 << ", target_instance=" << target_instance;
-      do_permanent_rejection(request);
-      continue;
-    }
     if (cntl.Failed() || resps.resps().empty() ||
         resps.resps()[0].status_code() != 200) {
       LOG(ERROR) << "Failed to dispatch offline request "
@@ -2136,64 +1283,19 @@ void PDOOCScheduler::dispatch_offline_requests() {
       offline_requests_to_dispatch_.enqueue(dispatch_pair);
     } else {
       // Successfully dispatched, set up KV transfer info
-      request->state().decode_rpc_address =
-          butil::endpoint2str(cntl.remote_side()).c_str();
-      if (discard_cancelled_dispatch_request(request)) {
-        continue;
-      }
       for (auto& sequence : request->sequences()) {
         TransferKVInfo info;
         info.request_id = request->request_id();
-        const proto::DisaggResponse& resp = resps.resps()[0];
-        // Resolve with the allocation response at hand, exactly as the
-        // online dispatch paths do, so an equal-width pair claims the
-        // rank-local mapping instead of the strided one. The record is the
-        // locked snapshot taken at the width gate above, so the claim and
-        // the push defense agree on one record even if the registration
-        // changes underneath.
-        const KvSplitDispatchPlan resolved =
-            resolve_kv_split_plan(instance_info_.kv_split_size,
-                                  instance_info_.cp_index_write_mode,
-                                  *remote_record,
-                                  &resp);
-        info.rank_local_mapping = resolved.rank_local_mapping;
-        info.mappings.reserve(resp.groups_size());
-        for (const proto::KVTransferGroup& proto_group : resp.groups()) {
-          KVTransferMapping mapping;
-          mapping.group_id = proto_group.group_id();
-          mapping.remote_ids.assign(proto_group.ids().begin(),
-                                    proto_group.ids().end());
-          mapping.remote_shared_num = proto_group.remote_shared_num();
-          info.mappings.emplace_back(std::move(mapping));
+        for (auto& bid : resps.resps()[0].blocks_ids()) {
+          info.remote_blocks_ids.emplace_back(bid);
         }
-        info.dp_rank = resp.dp_rank();
-        info.remote_instance_info = *remote_record;
+        if (resps.resps()[0].linear_state_id() >= 0) {
+          info.remote_linear_state_ids.emplace_back(
+              resps.resps()[0].linear_state_id());
+        }
+        info.dp_rank = resps.resps()[0].dp_rank();
+        info.remote_instance_info = remote_instances_info_[target_instance];
         sequence->kv_state().set_transfer_kv_info(std::move(info));
-
-        // Compress per-group / flat transfer cursors to the D-side shared
-        // counts; see the online dispatch path above for the rationale.
-        const auto& mappings =
-            sequence->kv_state().transfer_kv_info()->mappings;
-        for (const KVTransferMapping& mapping : mappings) {
-          if (mapping.remote_shared_num == 0) {
-            continue;
-          }
-          const std::optional<BlockType> block_type =
-              block_type_from_cache_group_id(mapping.group_id);
-          if (!block_type.has_value()) {
-            LOG(ERROR) << "Unknown KV cache transfer group_id: "
-                       << mapping.group_id;
-            continue;
-          }
-          if (block_type.value() == BlockType::KV) {
-            sequence->kv_state().advance_transfer_block_idx(
-                static_cast<size_t>(mapping.remote_shared_num));
-          } else {
-            sequence->kv_state().advance_group_transfer_block_idx(
-                block_type.value(),
-                static_cast<size_t>(mapping.remote_shared_num));
-          }
-        }
       }
 
       // Move to transfer queue for KV cache transfer
@@ -2260,27 +1362,27 @@ void PDOOCScheduler::prefill_send_multi_generations() {
     return;
   }
 
-  // Migration resumes an existing offline sequence. Any queued P stream
-  // chunks must complete before D can produce the following chunks as well.
-  {
-    std::lock_guard<std::mutex> lock(remote_requests_map_mutex_);
-    for (auto& pair : transfer_pairs) {
-      auto& request = pair.first;
-      if (remote_requests_map_.find(request->request_id()) !=
-          remote_requests_map_.end()) {
-        LOG(FATAL)
-            << "Two request has the same request_id, check the requests map.";
+  prefill_threadpool_.schedule([this,
+                                transfer_pairs =
+                                    std::move(transfer_pairs)]() mutable {
+    // Add requests to remote_requests_map_ for response handling
+    {
+      std::lock_guard<std::mutex> lock(remote_requests_map_mutex_);
+      for (auto& pair : transfer_pairs) {
+        auto& request = pair.first;
+        if (remote_requests_map_.find(request->request_id()) !=
+            remote_requests_map_.end()) {
+          LOG(FATAL)
+              << "Two request has the same request_id, check the requests map.";
+        }
+        remote_requests_map_[request->request_id()] = request;
       }
-      remote_requests_map_[request->request_id()] = request;
     }
-  }
 
-  for (auto& pair : transfer_pairs) {
-    auto request = std::move(pair.first);
-    std::string target_instance = std::move(pair.second);
-    auto send_migration = [this,
-                           request,
-                           target_instance = std::move(target_instance)] {
+    // send multiple tokens to remote instance
+    for (auto& pair : transfer_pairs) {
+      auto request = pair.first;
+      auto target_instance = pair.second;
       proto::DisaggGenerationsRequests multi_reqs;
       auto multi_req = multi_reqs.mutable_multi_gens()->Add();
       multi_req->set_req_id(request->request_id());
@@ -2304,9 +1406,8 @@ void PDOOCScheduler::prefill_send_multi_generations() {
       auto kv_cache_transfer_mode = options_.kv_cache_transfer_mode();
 #if defined(USE_DCU)
       if (kv_cache_transfer_mode == "PUSH") {
-        // Offline migration happens after prefill forward has produced
-        // tokens. Use decode-side pull so KV is copied before the request
-        // continues.
+        // Offline migration happens after prefill forward has produced tokens.
+        // Use decode-side pull so KV is copied before the request continues.
         kv_cache_transfer_mode = "PULL";
       }
 #endif
@@ -2320,22 +1421,11 @@ void PDOOCScheduler::prefill_send_multi_generations() {
           multi_req->add_addrs(addr);
         }
 
-        const auto blocks = sequence->kv_state().blocks(BlockType::KV);
-        proto::KVTransferGroup* group = multi_req->add_source_groups();
-        group->set_group_id(cache_group_id(BlockType::KV));
-        group->mutable_ids()->Reserve(blocks.size());
-        for (const Block& block : blocks) {
-          CHECK(block.is_valid());
-          group->add_ids(static_cast<uint64_t>(block.id()));
+        const auto blocks = sequence->kv_state().kv_blocks();
+        for (const auto& block : blocks) {
+          multi_req->mutable_block_ids()->Add(block.id());
         }
-        if (has_linear_attention_layers(engine_->model_args())) {
-          const int32_t linear_state_id = sequence->get_linear_state_slot_id();
-          CHECK_GE(linear_state_id, 0)
-              << "PD-OOC source did not allocate a linear-state slot.";
-          proto::KVTransferGroup* linear_group = multi_req->add_source_groups();
-          linear_group->set_group_id(cache_group_id(BlockType::LINEAR));
-          linear_group->add_ids(static_cast<uint64_t>(linear_state_id));
-        }
+        multi_req->set_linear_state_id(sequence->get_single_block_id());
         multi_req->set_dp_size(instance_info_.dp_size);
         multi_req->set_dp_rank(sequence->dp_rank());
       }
@@ -2345,18 +1435,12 @@ void PDOOCScheduler::prefill_send_multi_generations() {
       if (!stub) {
         LOG(ERROR) << "Failed to create RPC channel to target instance: "
                    << target_instance;
-        return;
+        continue;
       }
 
       // TODO: Async call later
       proto::Status resp;
       brpc::Controller cntl;
-      // Preserve cumulative wall time across migration, including response
-      // delivery.
-      multi_req->set_upstream_elapsed_seconds(
-          request->end_to_end_latency_seconds());
-      request_timing_to_proto(request->state().timing->snapshot(),
-                              multi_req->mutable_phase_timing());
       stub->MultiGenerations(&cntl, &multi_reqs, &resp, nullptr);
       if (cntl.Failed() || !resp.ok()) {
         LOG(ERROR) << "Failed to send multi generations, " << cntl.ErrorText()
@@ -2371,9 +1455,8 @@ void PDOOCScheduler::prefill_send_multi_generations() {
         req_to_channel_map_.erase(request->request_id());
       }
       kv_cache_manager_->deallocate(request.get());
-    };
-    schedule_prefill_handoff(*request, std::move(send_migration));
-  }
+    }
+  });
 }
 
 void PDOOCScheduler::build_disagg_requests(
@@ -2387,11 +1470,6 @@ void PDOOCScheduler::build_disagg_requests(
   for (size_t i = 0; i < requests.size(); ++i) {
     auto req = reqs.mutable_reqs()->Add();
     req->set_req_id(requests[i]->request_id());
-    req->set_request_token_accounting(requests[i]->token_accounting_enabled());
-    if (requests[i]->state().pd_reservation_id.empty()) {
-      requests[i]->state().pd_reservation_id = ShortUUID().random();
-    }
-    req->set_reservation_id(requests[i]->state().pd_reservation_id);
     req->set_service_req_id(requests[i]->service_request_id());
     req->set_source_xservice_addr(requests[i]->source_xservice_addr());
     req->set_tokens_num(requests[i]->state().prompt_tokens.size());
@@ -2437,11 +1515,6 @@ void PDOOCScheduler::build_disagg_requests(
     req->set_is_embeddings(requests[i]->state().sampling_param.is_embeddings);
     req->set_echo(requests[i]->state().echo);
     req->set_skip_special_tokens(requests[i]->state().skip_special_tokens);
-    req->set_include_stop_str_in_output(
-        requests[i]->state().include_stop_str_in_output);
-    req->set_json_object(requests[i]->state().sampling_param.json_object);
-    req->set_json_reasoning_enabled(
-        requests[i]->state().json_reasoning_enabled);
     req->set_offline(requests[i]->offline());
   }
 

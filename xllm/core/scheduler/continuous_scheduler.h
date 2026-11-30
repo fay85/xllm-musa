@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,22 +16,15 @@ limitations under the License.
 #pragma once
 
 #include <absl/time/time.h>
-#include <bvar/passive_status.h>
-#include <bvar/status.h>
 #include <folly/MPMCQueue.h>
 #include <folly/futures/Future.h>
 
 #include <atomic>
 #include <condition_variable>
-#include <deque>
 #include <limits>
-#include <list>
 #include <memory>
 #include <mutex>
-#include <string>
 #include <unordered_map>
-#include <utility>
-#include <vector>
 
 #include "async_response_processor.h"
 #include "common/macros.h"
@@ -44,54 +37,12 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "runtime/xservice_client.h"
 #include "scheduler.h"
-#include "scheduler/decode_admission.h"
 #include "scheduler/profile/profile_manager.h"
 #include "scheduler/request_priority_queue.h"
 
 namespace xllm {
 class Engine;
 class RequestPriorityQueue;
-class SchedulerPolicy;
-struct SchedulerState;
-
-struct DecodeRestoreEntry {
-  std::shared_ptr<Request> request;
-  absl::Time started_at;
-};
-
-// BatchMode captures the scheduling policy configuration.
-// The concrete SchedulerPolicy subclass is selected based on these fields:
-//   - enable_mix_batch=false → PrefillFirstPolicy (exclusive batch)
-//   - enable_mix_batch=true + priority_strategy!="multi_slo_and_prio" →
-//   DecodeFirstPolicy
-//   - enable_mix_batch=true + priority_strategy=="multi_slo_and_prio" →
-//   UnifiedPolicy
-//
-// Mapping from old scheduler classes:
-//   {false, false, "fcfs"}              → PrefillFirstPolicy (original
-//   ContinuousScheduler) {true,  true,  "fcfs"}              →
-//   DecodeFirstPolicy  (original ChunkedPrefillScheduler) {false, true, "fcfs"}
-//   → PrefillFirstPolicy (original PrefillOnlyScheduler) {true,  true,
-//   "multi_slo_and_prio"}   → UnifiedPolicy      (original MixScheduler)
-struct BatchMode {
-  bool enable_mix_batch = false;
-  bool enable_chunked_prefill = false;
-  // "fcfs": first-come-first-served
-  // "multi_slo_and_prio": multi-priority multi-SLO aware scheduling (ProSched)
-  // "priority": static priority weight
-  // "deadline": earliest-deadline-first
-  std::string priority_strategy = "fcfs";
-};
-
-class CancelRequestQueue final {
- public:
-  void submit(std::shared_ptr<Request> request);
-  std::vector<std::shared_ptr<Request>> take_all();
-
- private:
-  std::mutex mutex_;
-  std::vector<std::shared_ptr<Request>> requests_;
-};
 
 class ContinuousScheduler : public Scheduler {
  public:
@@ -175,12 +126,15 @@ class ContinuousScheduler : public Scheduler {
     // if the model supports multiple version or there are multiple models.
     PROPERTY(int64_t, server_idx) = 0;
 
+    // Prefetch timeout for prefetch from kv cache store
+    PROPERTY(uint32_t, prefetch_timeout) = 0;
+
     // max concurrency for rec worker
     PROPERTY(int32_t, rec_worker_max_concurrency) = 1;
   };
 
   ContinuousScheduler(Engine* engine, const Options& options);
-  ~ContinuousScheduler() override;
+  virtual ~ContinuousScheduler();
 
   bool add_request(std::shared_ptr<Request>& request) override;
 
@@ -198,21 +152,17 @@ class ContinuousScheduler : public Scheduler {
     CHECK_GT(old_value, 0) << "pending requests underflow";
   }
 
-  size_t num_pending_requests() override {
+  size_t num_pending_requests() {
     return pending_requests_.load(std::memory_order_relaxed);
   }
 
   uint32_t get_waiting_requests_num() const override {
-    return prefill_queue_->size() + chunk_queue_->size() +
-           decode_restore_waiting_.size() +
-           prefetching_requests_.load(std::memory_order_relaxed);
+    return waiting_priority_queue_->size() +
+           waiting_priority_queue_offline_->size();
   }
 
   // for test only
   std::vector<Batch> prepare_batch_test() { return prepare_batch(); }
-  void process_batch_output_test(bool enable_schedule_overlap) {
-    process_batch_output(enable_schedule_overlap);
-  }
   std::vector<std::shared_ptr<Request>> get_running_requests() {
     return running_requests_;
   }
@@ -221,19 +171,15 @@ class ContinuousScheduler : public Scheduler {
   }
   std::vector<std::shared_ptr<Request>> get_waiting_requests() {
     std::vector<std::shared_ptr<Request>> result;
-    if (prefill_queue_ == nullptr) {
+    if (waiting_priority_queue_ == nullptr) {
       return result;
     }
 
-    auto copied_waiting_queue = prefill_queue_->clone();
+    auto copied_waiting_queue = waiting_priority_queue_->clone();
     result.reserve(copied_waiting_queue->size());
     while (!copied_waiting_queue->empty()) {
       result.emplace_back(copied_waiting_queue->top());
       copied_waiting_queue->pop_top();
-    }
-    result.reserve(result.size() + decode_restore_waiting_.size());
-    for (const DecodeRestoreEntry& entry : decode_restore_waiting_) {
-      result.emplace_back(entry.request);
     }
 
     return result;
@@ -241,10 +187,10 @@ class ContinuousScheduler : public Scheduler {
 
   ProfileManager* get_profile_manager() { return profile_manager_.get(); }
 
-  void get_latency_metrics(std::vector<int64_t>& ttft,
-                           std::vector<int64_t>& tbt) override {}
+  virtual void get_latency_metrics(std::vector<int64_t>& ttft,
+                                   std::vector<int64_t>& tbt) {}
 
-  const InstanceInfo& get_instance_info() override { return instance_info_; }
+  const InstanceInfo& get_instance_info() { return instance_info_; }
 
   std::vector<int> last_batch_lengths_;
 
@@ -265,8 +211,6 @@ class ContinuousScheduler : public Scheduler {
   };
 
   // Pause the scheduler. See PauseMode for in-flight request handling.
-  void reset_prefix_cache() override;
-
   void pause(PauseMode mode = PauseMode::KEEP);
 
   // Block until the scheduler has fully transitioned to PAUSED (i.e. running
@@ -296,35 +240,10 @@ class ContinuousScheduler : public Scheduler {
   // ABORT mode: cancel all running requests; they are not rescheduled.
   void abort_all_running_requests();
 
- protected:
-  void report_request_queue_metrics();
-  virtual void append_request_queue_metrics(
-      std::vector<std::pair<std::string, size_t>>&) {}
   void clear_mtp_bootstrap(Request* request);
-  virtual void enqueue_ready_request(std::shared_ptr<Request> request);
-  virtual void release_failed_request(const std::shared_ptr<Request>& request) {
-  }
-  virtual bool reject_queued_request(const std::shared_ptr<Request>& request) {
-    return false;
-  }
 
-  static int64_t microseconds_to_milliseconds(int64_t microseconds);
-  // i.e. round(latency / num_tokens). num_tokens must be > 0.
-  static int64_t amortized_token_latency(int64_t latency, size_t num_tokens);
-
+ protected:
   const Options options_;
-
-  const std::string server_label_;
-  std::vector<std::pair<std::string, size_t>> request_queue_samples_;
-  std::unordered_map<std::string, bvar::Status<double>*> request_queue_metrics_;
-  bvar::Status<double>* waiting_requests_metric_ = nullptr;
-
-  // BatchMode resolved from options/global config (subsumes old scheduler
-  // hierarchy selection).
-  BatchMode batch_mode_;
-
-  // Policy object that encapsulates all batch-assembly logic.
-  std::unique_ptr<SchedulerPolicy> policy_;
 
   // the engine to run the batch
   Engine* engine_;
@@ -335,8 +254,6 @@ class ContinuousScheduler : public Scheduler {
   // ::xllm::RecConfig::get_instance().request_queue_size() the schedule
   // owns the requests and manages their lifetimes.
   folly::MPMCQueue<std::shared_ptr<Request>> request_queue_;
-
-  std::atomic<size_t> prefetching_requests_{0};
 
   // a batch of requests in running state, sorted by priority from high to low.
   // This may include decoding requests and prefill requests in chunked prefill
@@ -349,64 +266,99 @@ class ContinuousScheduler : public Scheduler {
   // token budget for each running sequence
   std::vector<size_t> running_sequences_budgets_;
 
-  // preemptible requests that hold cache slots, sorted by priority from high to
+  // preemptable requests that hold cache slots, sorted by priority from high to
   // low.
   std::deque<std::shared_ptr<Request>> preemptable_requests_;
-
-  std::shared_ptr<CancelRequestQueue> cancel_request_queue_;
 
   std::unique_ptr<AsyncResponseProcessor> response_processor_;
 
   std::unique_ptr<ProfileManager> profile_manager_;
 
   bool enable_prefix_cache_ = false;
+
   bool enable_in_batch_prefix_cache_ = false;
 
   // the number of requests that are waiting to be scheduled
   std::atomic<size_t> pending_requests_{0};
-  std::unique_ptr<bvar::PassiveStatus<size_t>> preprocessing_requests_metric_;
 
-  // Prefill queue: holds new prefill requests (kv_cache_tokens_num == 0).
-  std::unique_ptr<RequestPriorityQueue> prefill_queue_;
+  // keep all new requests, generally speaking, they do not have any kv cache.
+  std::unique_ptr<RequestPriorityQueue> waiting_priority_queue_;
+  std::unique_ptr<RequestPriorityQueue> waiting_priority_queue_offline_;
 
-  // Chunk queue: chunked prefill continuations (has partial KV cache,
-  // can be preempted to free blocks when decode needs memory).
-  std::unique_ptr<RequestPriorityQueue> chunk_queue_;
+  // keep all running request from high priority to low.
+  // NOTE: Maybe not all requests are scheduled in one step,
+  // this is decided by the kv blocks usage.
+  // This contain all decoding requests and requests that have been
+  // popped from waiting_priority_queue_ but remain in prefill stage,
+  // these requests have already allocated some kv caches,
+  // so they can be preemeted in scheduler.
 
   // is last step handle prefill requests
   bool last_step_prefill_ = false;
-  // First SCHEDULED uses the start of the selecting scheduling round.
-  RequestTiming::TimePoint scheduled_timestamp_;
 
-  // Decode queue: holds all decode-stage requests.
-  std::unique_ptr<RequestPriorityQueue> decode_queue_;
-
-  // Decode victims that wait for D2H publication and device KV capacity before
-  // re-entering the existing Prefill/H2D restore path.
-  std::deque<DecodeRestoreEntry> decode_restore_waiting_;
-  // PD decode admission gate, set by DisaggPDScheduler. Host restore pauses
-  // it while decode_restore_waiting_ drains.
-  std::unique_ptr<DecodeAdmission> decode_admission_;
-
-  // Unified queue: used by UnifiedPolicy only (all requests in one queue).
-  std::list<std::shared_ptr<Request>> unified_queue_;
+  // std::deque<std::shared_ptr<Request>> running_queue_;
+  // std::deque<std::shared_ptr<Request>> running_queue_offline_;
+  std::unique_ptr<RequestPriorityQueue> running_queue_;
+  std::unique_ptr<RequestPriorityQueue> running_queue_offline_;
 
   InstanceInfo instance_info_;
 
   int32_t min_speculative_tokens_required_ = 0;
 
-  // Freeze the ingress request count before reading the round clock, then
-  // return it. Draining only this many requests keeps a later arrival from
-  // acquiring a SCHEDULED stamp earlier than its own QUEUED event.
-  size_t begin_schedule_round();
+  virtual void handle_prefill_requests(
+      double& latency_budget,
+      double& estimate_latency,
+      size_t& remaining_token_budget,
+      size_t& remaining_seq_budget,
+      RequestPriorityQueue* waiting_priority_queue,
+      size_t& num_online_prefill_preempt_offline_requests,
+      std::vector<std::shared_ptr<Request>>& finished_requests);
+  virtual void handle_decode_requests(
+      double& latency_budget,
+      double& estimate_latency,
+      size_t& remaining_token_budget,
+      size_t& remaining_seq_budget,
+      size_t& num_offline_decode_preempt_offline_requests,
+      size_t& num_online_decode_preempt_online_requests,
+      size_t& num_online_decode_preempt_offline_requests,
+      RequestPriorityQueue* running_queue);
+  void get_latency_budget_and_request_order(
+      RequestPriorityQueue* request_priority_queue,
+      double& latency_budget,
+      bool for_prefill);
+
+  void handle_abnormal_request(
+      RequestPriorityQueue* running_queue,
+      const std::vector<Sequence*>& candidate_sequences,
+      const std::vector<size_t>& candidate_token_budgets,
+      const size_t& allocated_tokens,
+      const size_t& allocated_seqs,
+      double& allocated_estimate_latency,
+      size_t& remaining_token_budget,
+      size_t& remaining_seq_budget,
+      double& estimate_latency,
+      bool budget_exhausted,
+      bool block_exhausted);
+  void handle_running_requests(std::shared_ptr<Request> request);
+
+  bool check_if_enough_to_evict(RequestPriorityQueue* running_queue_to_evict,
+                                Sequence* prefill_sequence,
+                                size_t max_handle_num_tokens,
+                                size_t& num_request_to_evict);
+
+  // Publish the full prefill blocks admitted in this scheduling step into the
+  // prefix cache, so later requests in the same batch can share them.
+  void cache_in_batch_prefix(
+      const std::vector<Sequence*>& sequences,
+      const std::vector<size_t>& current_step_token_budgets);
 
   // build a batch of requests from the priority queue
   virtual std::vector<Batch> prepare_batch();
 
   virtual bool if_queue_not_empty() {
-    return !prefill_queue_->empty() || !chunk_queue_->empty() ||
-           !decode_queue_->empty() || !decode_restore_waiting_.empty() ||
-           !unified_queue_.empty();
+    return !waiting_priority_queue_->empty() || !running_queue_->empty() ||
+           !waiting_priority_queue_offline_->empty() ||
+           !running_queue_offline_->empty();
   }
 
   // tokenizer
@@ -431,19 +383,7 @@ class ContinuousScheduler : public Scheduler {
   std::condition_variable pause_cv_;
 
  private:
-  // Construct a SchedulerState snapshot for the policy.
-  SchedulerState make_state();
-
-  void apply_cancel_requests();
-
-  void drain_decode_restore_waiting(
-      std::vector<std::shared_ptr<Request>>& finished);
-
   std::vector<Batch> schedule_request(const absl::Duration& timeout);
-
-  // On an idle engine, give requests that are still being tokenized a short
-  // window to reach request_queue_ so that their prefills share one batch.
-  void wait_for_inflight_requests_when_idle();
 
   virtual void update_token_latency_metrics(std::vector<Sequence*>& sequences);
 
@@ -463,18 +403,8 @@ class ContinuousScheduler : public Scheduler {
   std::vector<int64_t> get_active_activation_in_bytes();
   void update_memory_metrics(std::vector<Sequence*>& sequences);
 
-  void create_queues(const Options& options);
+  void create_waiting_queue(const Options& options);
+  void create_running_queue(const Options& options);
 };
-
-// Resolves the BatchMode from the scheduler options and global configs.
-// Maps the old scheduler-selection logic (factory) to a BatchMode value.
-BatchMode resolve_batch_mode(const ContinuousScheduler::Options& options);
-
-// Emits KV-cache monitoring gauges from the given manager. Maximum
-// utilization tracks the hottest DP rank; legacy free/used counts keep their
-// maximum-free/minimum-used semantics and may come from different ranks.
-// The legacy utilization gauge remains an unscaled least-loaded ratio.
-// Centralized so the three scheduler report sites cannot drift.
-void report_kv_cache_metrics(const KVCacheManager& kv_cache_manager);
 
 }  // namespace xllm

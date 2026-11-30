@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2025 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/distributed_runtime/disagg_pd_service.h"
+#include "disagg_pd_service.h"
 
 #include <brpc/closure_guard.h>
 #include <glog/logging.h>
@@ -23,24 +23,6 @@ namespace xllm {
 DisaggPDService::DisaggPDService(DisaggPDScheduler* scheduler, Engine* engine) {
   disagg_pd_service_impl_ =
       std::make_unique<DisaggPDServiceImpl>(scheduler, engine);
-}
-
-void DisaggPDService::ReleaseReservation(
-    ::google::protobuf::RpcController* /*controller*/,
-    const proto::ReleaseReservationRequest* request,
-    proto::ReleaseReservationResponse* response,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->release_reservation(request, response);
-}
-
-void DisaggPDService::CancelRequest(
-    ::google::protobuf::RpcController* /*controller*/,
-    const proto::CancelRequestRequest* request,
-    proto::CancelRequestResponse* response,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->cancel_request(request, response);
 }
 
 void DisaggPDService::AddNewRequests(
@@ -96,40 +78,6 @@ void DisaggPDService::UnlinkInstance(
     ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
   disagg_pd_service_impl_->unlink_instance(request, response);
-}
-
-void DisaggPDService::EnsureLink(::google::protobuf::RpcController* controller,
-                                 const proto::EnsureLinkRequest* request,
-                                 proto::EnsureLinkResult* response,
-                                 ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->ensure_link(request, response);
-}
-
-void DisaggPDService::DrainLink(::google::protobuf::RpcController* controller,
-                                const proto::DrainLinkRequest* request,
-                                proto::EnsureLinkResult* response,
-                                ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->drain_link(request, response);
-}
-
-void DisaggPDService::QueryRequest(
-    ::google::protobuf::RpcController* controller,
-    const proto::AttemptControlRequest* request,
-    proto::AttemptControlResponse* response,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->query_request(request, response);
-}
-
-void DisaggPDService::CancelAttempt(
-    ::google::protobuf::RpcController* controller,
-    const proto::AttemptControlRequest* request,
-    proto::AttemptControlResponse* response,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->cancel_request(request, response);
 }
 
 }  // namespace xllm

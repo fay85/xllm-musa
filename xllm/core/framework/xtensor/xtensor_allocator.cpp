@@ -1,10 +1,10 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -690,12 +690,12 @@ void XTensorAllocator::record_weight_fallback_allocation(
       if (sorted_pages[i] == sorted_pages[i - 1] + 1) {
         seg_size += page_size;
       } else {
-        tensors.weight_segments.emplace_back(WeightSegment{seg_offset, seg_size});
+        tensors.weight_segments.emplace_back(seg_offset, seg_size);
         seg_offset = static_cast<uint64_t>(sorted_pages[i]) * page_size;
         seg_size = page_size;
       }
     }
-    tensors.weight_segments.emplace_back(WeightSegment{seg_offset, seg_size});
+    tensors.weight_segments.emplace_back(seg_offset, seg_size);
   }
 
   LOG(INFO) << "XTensorAllocator: recorded XTensor allocation for model "
