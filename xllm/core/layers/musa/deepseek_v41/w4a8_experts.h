@@ -58,7 +58,8 @@ class DeepseekV41W4A8Experts final {
 
   torch::Tensor forward(const torch::Tensor& input,
                         const torch::Tensor& ids,
-                        const torch::Tensor& route_weights) const {
+                        const torch::Tensor& route_weights,
+                        bool output_bf16 = false) const {
     const DeepseekV41ProfileRange range("V41/MoE/W4A8_routed");
     auto dispatched =
         kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
@@ -71,12 +72,14 @@ class DeepseekV41W4A8Experts final {
                    route_weights,
                    (valid_prefix_swiglu_ && input.size(0) <= 512) ||
                        (prefill_valid_prefix_swiglu_ && input.size(0) > 8),
-                   prefill_parallel_swiglu_ && input.size(0) > 8);
+                   prefill_parallel_swiglu_ && input.size(0) > 8,
+                   output_bf16);
   }
 
   torch::Tensor forward_packed_fp8(const torch::Tensor& packed_global,
                                    int64_t hidden,
-                                   int64_t topk) const {
+                                   int64_t topk,
+                                   bool output_bf16 = false) const {
     const DeepseekV41ProfileRange range("V41/MoE/W4A8_packed_fp8");
     auto [dispatched, route_weights, ids] =
         kernel::musa::deepseek_v41_w4a8_dispatch_packed_fp8(
@@ -92,7 +95,8 @@ class DeepseekV41W4A8Experts final {
                    (valid_prefix_swiglu_ && packed_global.size(0) <= 512) ||
                        (prefill_valid_prefix_swiglu_ &&
                         packed_global.size(0) > 8),
-                   prefill_parallel_swiglu_ && packed_global.size(0) > 8);
+                   prefill_parallel_swiglu_ && packed_global.size(0) > 8,
+                   output_bf16);
   }
 
   torch::Tensor forward_ragged(const torch::Tensor& input,
@@ -163,7 +167,8 @@ class DeepseekV41W4A8Experts final {
                         const torch::Tensor& ids,
                         const torch::Tensor& route_weights,
                         bool valid_prefix,
-                        bool parallel_prefill) const {
+                        bool parallel_prefill,
+                        bool output_bf16 = false) const {
     const auto& [dispatched, input_scale, counts, route_rows] = routes;
     const torch::Tensor down = project_dispatched(
         dispatched, input_scale, counts, valid_prefix, parallel_prefill);
@@ -171,7 +176,8 @@ class DeepseekV41W4A8Experts final {
                                                    ids.contiguous(),
                                                    route_rows,
                                                    route_weights.contiguous(),
-                                                   first_expert_);
+                                                   first_expert_,
+                                                   output_bf16);
   }
 
   torch::Tensor project_dispatched(const torch::Tensor& dispatched,

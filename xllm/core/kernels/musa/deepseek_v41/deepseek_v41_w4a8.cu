@@ -231,6 +231,34 @@ __global__ void combine_kernel(const c10::BFloat16* expert_output,
   output[token * hidden + column] = value;
 }
 
+__global__ void combine_kernel_bf16(const c10::BFloat16* expert_output,
+                                    const int64_t* expert_ids,
+                                    const int32_t* route_rows,
+                                    const float* route_weights,
+                                    c10::BFloat16* output,
+                                    int32_t hidden,
+                                    int32_t topk,
+                                    int32_t first_expert,
+                                    int32_t capacity) {
+  const int32_t token = blockIdx.y;
+  const int32_t column = blockIdx.x * blockDim.x + threadIdx.x;
+  if (column >= hidden) {
+    return;
+  }
+  float value = 0.0f;
+  for (int32_t selected = 0; selected < topk; ++selected) {
+    const int32_t route = token * topk + selected;
+    const int32_t row = route_rows[route];
+    if (row < 0) {
+      continue;
+    }
+    const int64_t expert = expert_ids[route] - first_expert;
+    const int64_t offset = (expert * capacity + row) * hidden + column;
+    value += static_cast<float>(expert_output[offset]) * route_weights[route];
+  }
+  output[token * hidden + column] = static_cast<c10::BFloat16>(value);
+}
+
 void check_gpu_contiguous(const torch::Tensor& tensor,
                           const torch::Device& device,
                           torch::ScalarType dtype) {
@@ -489,7 +517,8 @@ torch::Tensor deepseek_v41_w4a8_combine(const torch::Tensor& expert_output,
                                         const torch::Tensor& expert_ids,
                                         const torch::Tensor& route_rows,
                                         const torch::Tensor& route_weights,
-                                        int64_t first_expert) {
+                                        int64_t first_expert,
+                                        bool output_bf16) {
   CHECK(expert_output.defined() &&
         expert_output.device().type() == torch::kPrivateUse1);
   check_gpu_contiguous(expert_output, expert_output.device(), torch::kBFloat16);
@@ -503,11 +532,31 @@ torch::Tensor deepseek_v41_w4a8_combine(const torch::Tensor& expert_output,
   CHECK_GT(expert_ids.size(0), 0);
   CHECK_GT(expert_output.size(2), 0);
   torch::DeviceGuard guard(expert_output.device());
+  const dim3 grid(static_cast<uint32_t>((expert_output.size(2) + 255) / 256),
+                  static_cast<uint32_t>(expert_ids.size(0)));
+  if (output_bf16) {
+    torch::Tensor output =
+        torch::empty({expert_ids.size(0), expert_output.size(2)},
+                     expert_output.options().dtype(torch::kBFloat16));
+    combine_kernel_bf16<<<grid,
+                          256,
+                          0,
+                          current_musa_stream(expert_output.device())>>>(
+        expert_output.data_ptr<c10::BFloat16>(),
+        expert_ids.data_ptr<int64_t>(),
+        route_rows.data_ptr<int32_t>(),
+        route_weights.data_ptr<float>(),
+        output.data_ptr<c10::BFloat16>(),
+        static_cast<int32_t>(expert_output.size(2)),
+        static_cast<int32_t>(expert_ids.size(1)),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(expert_output.size(1)));
+    check_musa_kernel_launch("V4.1 W4A8 weighted combine BF16");
+    return output;
+  }
   torch::Tensor output =
       torch::empty({expert_ids.size(0), expert_output.size(2)},
                    expert_output.options().dtype(torch::kFloat32));
-  const dim3 grid(static_cast<uint32_t>((expert_output.size(2) + 255) / 256),
-                  static_cast<uint32_t>(expert_ids.size(0)));
   combine_kernel<<<grid, 256, 0, current_musa_stream(expert_output.device())>>>(
       expert_output.data_ptr<c10::BFloat16>(),
       expert_ids.data_ptr<int64_t>(),

@@ -522,13 +522,26 @@ class DeepseekV41Moe final {
           util::get_bool_env("XLLM_DSV41_DP_FP8_PACKED_GATHER", false);
       static const bool dp_ipc_ag =
           util::get_bool_env("XLLM_DSV41_DP_IPC_ALLGATHER", true);
+      static const bool custom_rs_bf16 =
+          util::get_bool_env("XLLM_DSV41_CUSTOM_RS_BF16", false);
+      static const bool custom_ar_bf16 =
+          util::get_bool_env("XLLM_DSV41_CUSTOM_AR_BF16", false);
+      static const bool dp_custom_ar =
+          util::get_bool_env("XLLM_DSV41_DP_CUSTOM_AR_REDUCE", true);
+      static const bool direct_bf16_combine =
+          util::get_bool_env("XLLM_DSV41_DIRECT_BF16_COMBINE", true);
+      const int64_t total_dp_rows = input.size(0) * dp_group->world_size();
+      const bool want_direct_bf16_rs =
+          direct_bf16_combine && custom_rs_bf16 && dp_custom_ar &&
+          config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
+          w4a8_ != nullptr && input.scalar_type() == torch::kBFloat16 &&
+          total_dp_rows <= 512;
       const bool fp8_dp_eligible =
           dp_fp8_packed && w4a8_ != nullptr && config_.w4a8_static_activation &&
           weights_.expert_input_scale[0] > 0.0 && input.dim() == 2 &&
           input.scalar_type() == torch::kBFloat16 && input.size(1) % 128 == 0 &&
           route_weights.scalar_type() == torch::kFloat32 &&
-          indices.scalar_type() == torch::kInt64 &&
-          input.size(0) * dp_group->world_size() <= 512;
+          indices.scalar_type() == torch::kInt64 && total_dp_rows <= 512;
       torch::Tensor routed;
       if (fp8_dp_eligible && common_gather_scale_.value_or(false)) {
         torch::Tensor packed_local =
@@ -552,7 +565,7 @@ class DeepseekV41Moe final {
             << packed_global.size(0)
             << ", local_bytes=" << packed_local.nbytes();
         routed = w4a8_->forward_packed_fp8(
-            packed_global, input.size(1), indices.size(1));
+            packed_global, input.size(1), indices.size(1), want_direct_bf16_rs);
       } else {
         const bool use_packed =
             util::get_bool_env("XLLM_DSV41_DP_PACKED_MOE_GATHER", true) &&
@@ -593,32 +606,48 @@ class DeepseekV41Moe final {
           global_ids =
               dp_group->allgather_base_sync(indices.contiguous()).flatten(0, 1);
         }
-        routed = compute_local_routed(global_input, global_ids, global_weights);
+        routed = compute_local_routed(
+            global_input, global_ids, global_weights, want_direct_bf16_rs);
       }
-      CHECK_EQ(routed.scalar_type(), torch::kFloat32);
       const int64_t local_rows = input.size(0);
-      static const bool custom_rs_bf16 =
-          util::get_bool_env("XLLM_DSV41_CUSTOM_RS_BF16", false);
-      static const bool custom_ar_bf16 =
-          util::get_bool_env("XLLM_DSV41_CUSTOM_AR_BF16", false);
-      static const bool dp_custom_ar =
-          util::get_bool_env("XLLM_DSV41_DP_CUSTOM_AR_REDUCE", true);
       std::optional<torch::Tensor> custom_scattered;
       if (custom_rs_bf16 && dp_custom_ar && routed.size(0) <= 512) {
-        torch::Tensor rs_in = routed.to(torch::kBFloat16).contiguous();
+        torch::Tensor rs_in =
+            routed.scalar_type() == torch::kBFloat16
+                ? routed.contiguous()
+                : routed.to(torch::kBFloat16).contiguous();
         custom_scattered = musa_reduce_scatter_custom(dp_group, rs_in);
         if (!custom_scattered.has_value()) {
           custom_scattered = musa_reduce_scatter_custom(ep_group_, rs_in);
         }
       }
       if (custom_scattered.has_value()) {
+        if (direct_bf16_combine &&
+            custom_scattered->scalar_type() == torch::kBFloat16 &&
+            input.scalar_type() == torch::kBFloat16) {
+          torch::Tensor out_bf16 = custom_scattered->contiguous();
+          torch::Tensor shared_out = shared_.forward(input).contiguous();
+          kernel::musa::deepseek_v41_bf16_add_fp32_inplace(out_bf16,
+                                                           shared_out);
+          LOG_FIRST_N(INFO, 1)
+              << "Native V4.1 DP8 MoE EP reduction backend=custom_rs_bf16_direct"
+              << ", rows=" << routed.size(0)
+              << ", local_rows=" << local_rows
+              << ", in_bytes=" << routed.nbytes();
+          return out_bf16;
+        }
         local_routed = custom_scattered->to(torch::kFloat32).contiguous();
         LOG_FIRST_N(INFO, 1)
             << "Native V4.1 DP8 MoE EP reduction backend=custom_rs_bf16"
             << ", rows=" << routed.size(0)
             << ", local_rows=" << local_rows
-            << ", in_bytes=" << (routed.nbytes() / 2);
+            << ", in_bytes="
+            << (routed.scalar_type() == torch::kBFloat16 ? routed.nbytes()
+                                                         : routed.nbytes() / 2);
       } else {
+        if (routed.scalar_type() != torch::kFloat32) {
+          routed = routed.to(torch::kFloat32).contiguous();
+        }
         std::optional<torch::Tensor> custom_reduced;
         if (dp_custom_ar && routed.size(0) <= 512) {
           torch::Tensor ar_in =
@@ -668,9 +697,10 @@ class DeepseekV41Moe final {
 
   torch::Tensor compute_local_routed(const torch::Tensor& input,
                                      const torch::Tensor& indices,
-                                     const torch::Tensor& route_weights) {
+                                     const torch::Tensor& route_weights,
+                                     bool output_bf16 = false) {
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
-      return forward_w4a8(input, indices, route_weights);
+      return forward_w4a8(input, indices, route_weights, output_bf16);
     }
     if (input.size(0) <= 8) {
       return decode_->forward(input, indices, route_weights);
@@ -680,9 +710,10 @@ class DeepseekV41Moe final {
 
   torch::Tensor forward_w4a8(const torch::Tensor& input,
                              const torch::Tensor& indices,
-                             const torch::Tensor& weights) const {
+                             const torch::Tensor& weights,
+                             bool output_bf16 = false) const {
     if (input.size(0) <= kDeepseekV41PrefillTileRows) {
-      return w4a8_->forward(input, indices, weights);
+      return w4a8_->forward(input, indices, weights, output_bf16);
     }
     CHECK_LE(input.size(0), kDeepseekV41PrefillMaxRows);
     std::vector<torch::Tensor> expert_tiles;
@@ -691,7 +722,8 @@ class DeepseekV41Moe final {
           expert_tiles.emplace_back(
               w4a8_->forward(input.narrow(0, start, count),
                              indices.narrow(0, start, count),
-                             weights.narrow(0, start, count)));
+                             weights.narrow(0, start, count),
+                             output_bf16));
         });
     return torch::cat(expert_tiles, 0);
   }

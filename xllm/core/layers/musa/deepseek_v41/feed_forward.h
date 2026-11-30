@@ -169,16 +169,16 @@ class DeepseekV41Dense final {
     const int64_t rows = flat.size(0);
     // Small decode/verify runs one graph-compatible projection. Larger D-side
     // CED replay is explicitly tiled; it never retains a BF16 weight replica.
-    if (rows <= 32) {
+    if (rows <= 48) {
       return kernel::musa::deepseek_v41_dense_prequant_block32(
                  flat, weight_, fp8_scale_, splits, prequant_directory_)
           .reshape(shape);
     }
     std::vector<torch::Tensor> output;
-    output.reserve((rows + 31) / 32);
-    for (int64_t start = 0; start < rows; start += 32) {
+    output.reserve((rows + 47) / 48);
+    for (int64_t start = 0; start < rows; start += 48) {
       output.emplace_back(kernel::musa::deepseek_v41_dense_prequant_block32(
-          flat.narrow(0, start, std::min<int64_t>(32, rows - start)),
+          flat.narrow(0, start, std::min<int64_t>(48, rows - start)),
           weight_,
           fp8_scale_,
           splits,

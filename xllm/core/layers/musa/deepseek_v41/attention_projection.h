@@ -317,14 +317,19 @@ class DeepseekV41AttentionProjection final {
                          bool inverse) const {
     static const bool prefill_rope_qdq =
         util::get_bool_env("XLLM_DSV41_PREFILL_ROPE_QDQ", false);
-    if (!prefill_rope_qdq || !original_fp8_activation_ || input.size(0) <= 48 ||
-        input.size(0) > kDeepseekV41PrefillMaxRows || input.scalar_type() != torch::kBFloat16 ||
-        input.size(-1) != 512 || table.size(1) != 64 ||
-        !input.is_contiguous() || !positions.is_contiguous() ||
-        !table.is_contiguous()) {
+    static const bool decode_rope_qdq =
+        util::get_bool_env("XLLM_DSV41_DECODE_ROPE_QDQ", true);
+    const bool use_fused =
+        (decode_rope_qdq && input.size(0) >= 6 && input.size(0) <= 48) ||
+        (prefill_rope_qdq && input.size(0) > 48 &&
+         input.size(0) <= kDeepseekV41PrefillMaxRows);
+    if (!use_fused || !original_fp8_activation_ ||
+        input.scalar_type() != torch::kBFloat16 || input.size(-1) != 512 ||
+        table.size(1) != 64 || !input.is_contiguous() ||
+        !positions.is_contiguous() || !table.is_contiguous()) {
       return quantize(rope(input, positions, table, inverse));
     }
-    LOG_FIRST_N(INFO, 4) << "V41_PREFILL_ROPE_QDQ rows=" << input.size(0)
+    LOG_FIRST_N(INFO, 4) << "V41_ROPE_QDQ rows=" << input.size(0)
                          << " heads=" << input.numel() / (512 * input.size(0))
                          << " inverse=" << inverse;
     return kernel::musa::deepseek_v41_rope_table_qdq(
