@@ -1,0 +1,208 @@
+--- a/xllm/core/kernels/musa/row_argmax.cu
++++ b/xllm/core/kernels/musa/row_argmax.cu
+@@ -121,12 +121,15 @@
+ }
+ 
+ // One block merges the chunk winners of one row.
++template <bool ReturnShardCandidate>
+ __global__ void __launch_bounds__(kThreads)
+     merge_argmax_kernel(const float* __restrict__ chunk_values,
+                         const int64_t* __restrict__ chunk_indices,
+                         int32_t chunks,
+                         const int64_t* __restrict__ column_ids,
+-                        int64_t* __restrict__ output) {
++                        int64_t* __restrict__ output,
++                        int32_t* __restrict__ shard_pair,
++                        int32_t vocab_offset) {
+   __shared__ float values[kThreads];
+   __shared__ int64_t indices[kThreads];
+   const int64_t row = blockIdx.x;
+@@ -139,14 +142,76 @@
+   reduce_block_best(value, index, values, indices);
+   if (threadIdx.x == 0) {
+     const int64_t winner = indices[0];
+-    output[row] =
+-        (column_ids != nullptr && winner != kNoIndex) ? column_ids[winner]
+-                                                      : winner;
+-  }
++    if constexpr (ReturnShardCandidate) {
++      shard_pair[2 * row] = __float_as_int(values[0]);
++      shard_pair[2 * row + 1] = static_cast<int32_t>(winner) + vocab_offset;
++    } else {
++      output[row] = (column_ids != nullptr && winner != kNoIndex)
++                        ? column_ids[winner]
++                        : winner;
++    }
++  }
++}
++
++__global__ void merge_verify_shards_kernel(const int32_t* pairs,
++                                           int64_t* output,
++                                           int32_t rows,
++                                           int32_t ranks) {
++  const int32_t row = blockIdx.x * blockDim.x + threadIdx.x;
++  if (row >= rows) {
++    return;
++  }
++  float value = -INFINITY;
++  int64_t index = kNoIndex;
++  for (int32_t rank = 0; rank < ranks; ++rank) {
++    const int64_t offset = (static_cast<int64_t>(rank) * rows + row) * 2;
++    const float next_value = __int_as_float(pairs[offset]);
++    const int64_t next_index = pairs[offset + 1];
++    if (ranks_before(next_value, next_index, value, index)) {
++      value = next_value;
++      index = next_index;
++    }
++  }
++  output[row] = index;
+ }
+ 
+ bool is_16b_aligned(const torch::Tensor& tensor) {
+   return reinterpret_cast<uintptr_t>(tensor.data_ptr()) % alignof(uint4) == 0;
++}
++
++struct VerifyArgmaxChunks {
++  torch::Tensor values;
++  torch::Tensor indices;
++  int32_t count;
++};
++
++VerifyArgmaxChunks make_argmax_chunks(const torch::Tensor& input,
++                                      int64_t rows,
++                                      int64_t cols,
++                                      cudaStream_t stream) {
++  const int64_t vectors = cols / kBf16PerVector;
++  const int64_t wanted_chunks =
++      std::clamp<int64_t>(kTargetBlocks / rows, 1, kThreads);
++  const int64_t chunk_vectors = (vectors + wanted_chunks - 1) / wanted_chunks;
++  const int64_t chunks = (vectors + chunk_vectors - 1) / chunk_vectors;
++  torch::Tensor chunk_values =
++      torch::empty({rows, chunks}, input.options().dtype(torch::kFloat));
++  torch::Tensor chunk_indices =
++      torch::empty({rows, chunks}, input.options().dtype(torch::kLong));
++
++  chunk_argmax_bf16_kernel<<<dim3(static_cast<uint32_t>(chunks),
++                                  static_cast<uint32_t>(rows)),
++                             kThreads,
++                             0,
++                             stream>>>(
++      reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
++      cols,
++      chunk_vectors,
++      chunk_values.data_ptr<float>(),
++      chunk_indices.data_ptr<int64_t>());
++  return {std::move(chunk_values),
++          std::move(chunk_indices),
++          static_cast<int32_t>(chunks)};
+ }
+ 
+ struct CompactVocabEntry {
+@@ -207,36 +272,63 @@
+                                           input.sizes().end() - 1);
+   torch::Tensor output =
+       torch::empty(output_sizes, input.options().dtype(torch::kLong));
+-  const int64_t vectors = cols / kBf16PerVector;
+-  const int64_t wanted_chunks =
+-      std::clamp<int64_t>(kTargetBlocks / rows, 1, kThreads);
+-  const int64_t chunk_vectors = (vectors + wanted_chunks - 1) / wanted_chunks;
+-  const int64_t chunks = (vectors + chunk_vectors - 1) / chunk_vectors;
+-  torch::Tensor chunk_values =
+-      torch::empty({rows, chunks}, input.options().dtype(torch::kFloat));
+-  torch::Tensor chunk_indices =
+-      torch::empty({rows, chunks}, input.options().dtype(torch::kLong));
+-
+   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+-  chunk_argmax_bf16_kernel<<<dim3(static_cast<uint32_t>(chunks),
+-                                  static_cast<uint32_t>(rows)),
+-                             kThreads,
+-                             0,
+-                             stream>>>(
+-      reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
+-      cols,
+-      chunk_vectors,
+-      chunk_values.data_ptr<float>(),
+-      chunk_indices.data_ptr<int64_t>());
+-  merge_argmax_kernel<<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+-      chunk_values.data_ptr<float>(),
+-      chunk_indices.data_ptr<int64_t>(),
+-      static_cast<int32_t>(chunks),
+-      column_ids_ptr,
+-      output.data_ptr<int64_t>());
++  const auto chunks = make_argmax_chunks(input, rows, cols, stream);
++  merge_argmax_kernel<false>
++      <<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
++          chunks.values.data_ptr<float>(),
++          chunks.indices.data_ptr<int64_t>(),
++          chunks.count,
++          column_ids_ptr,
++          output.data_ptr<int64_t>(),
++          nullptr,
++          0);
+   C10_CUDA_CHECK(cudaGetLastError());
+   return output;
+ }
+ 
++torch::Tensor dsv41_verify_shard_candidates(const torch::Tensor& input,
++                                            int32_t vocab_offset) {
++  CHECK(input.defined() && !input.is_cpu() && input.dim() == 2 &&
++        input.scalar_type() == torch::kBFloat16 && input.is_contiguous() &&
++        input.size(0) > 0 && input.size(0) <= 32 && input.size(1) > 0 &&
++        input.size(1) % kBf16PerVector == 0 && is_16b_aligned(input));
++  CHECK_GE(vocab_offset, 0);
++  CHECK_LE(input.size(1) + vocab_offset, std::numeric_limits<int32_t>::max());
++  const int32_t rows = static_cast<int32_t>(input.size(0));
++  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
++  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++  const auto chunks = make_argmax_chunks(input, rows, input.size(1), stream);
++  torch::Tensor out =
++      torch::empty({rows, 2}, input.options().dtype(torch::kInt32));
++  merge_argmax_kernel<true>
++      <<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
++          chunks.values.data_ptr<float>(),
++          chunks.indices.data_ptr<int64_t>(),
++          chunks.count,
++          nullptr,
++          nullptr,
++          out.data_ptr<int32_t>(),
++          vocab_offset);
++  C10_CUDA_CHECK(cudaGetLastError());
++  return out;
++}
++
++torch::Tensor dsv41_verify_merge_shards(const torch::Tensor& pairs,
++                                        int32_t rows) {
++  constexpr int32_t kRanks = 8;
++  CHECK(pairs.defined() && !pairs.is_cpu() &&
++        pairs.scalar_type() == torch::kInt32 && pairs.is_contiguous() &&
++        rows > 0 && rows <= 32 &&
++        pairs.numel() == static_cast<int64_t>(kRanks) * rows * 2);
++  const at::cuda::OptionalCUDAGuard device_guard(device_of(pairs));
++  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++  torch::Tensor out = torch::empty({rows}, pairs.options().dtype(torch::kLong));
++  merge_verify_shards_kernel<<<1, 32, 0, stream>>>(
++      pairs.data_ptr<int32_t>(), out.data_ptr<int64_t>(), rows, kRanks);
++  C10_CUDA_CHECK(cudaGetLastError());
++  return out;
++}
++
+ }  // namespace xllm::kernel::musa
+--- /dev/null
++++ b/xllm/core/kernels/musa/dsv41_verify_argmax.h
+@@ -0,0 +1,15 @@
++/* Copyright 2026 The xLLM Authors. All Rights Reserved.
++SPDX-License-Identifier: Apache-2.0
++==============================================================================*/
++#pragma once
++
++#include <torch/torch.h>
++
++#include <cstdint>
++
++namespace xllm::kernel::musa {
++torch::Tensor dsv41_verify_shard_candidates(const torch::Tensor& input,
++                                            int32_t vocab_offset);
++torch::Tensor dsv41_verify_merge_shards(const torch::Tensor& pairs,
++                                        int32_t rows);
++}  // namespace xllm::kernel::musa

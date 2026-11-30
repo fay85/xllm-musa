@@ -1,0 +1,106 @@
+--- a/xllm/core/layers/musa/deepseek_v41/moe.h
++++ b/xllm/core/layers/musa/deepseek_v41/moe.h
+@@ -346,6 +346,36 @@
+       common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
+     }
+     const bool packed = eligible && common_gather_scale_.value_or(false);
++    torch::Tensor local_gate_payload;
++    const bool allow_overlap =
++        packed &&
++        (!input_ids.has_value() || !input_ids->defined() ||
++         input_ids->device() == local.device()) &&
++        util::get_bool_env("XLLM_DSV41_PREFILL_GATE_ACTIVE_OVERLAP", false);
++    if (allow_overlap) {
++      const auto main = c10::musa::getCurrentMUSAStream(local.device().index());
++      musaStreamCaptureStatus capture = musaStreamCaptureStatusNone;
++      if (musaStreamIsCapturing(main.stream(), &capture) == musaSuccess &&
++          capture == musaStreamCaptureStatusNone) {
++        if (!prefill_gate_overlap_) {
++          prefill_gate_overlap_ =
++              std::make_unique<DeepseekV41VerifyOverlap>(local.device());
++        }
++        if (prefill_gate_overlap_->can_fork()) {
++          local_gate_payload = prefill_gate_overlap_->launch(local, [&] {
++            const DeepseekV41ProfileRange gate_range("V41/MoE/gate_local_side");
++            if (input_ids.has_value() && input_ids->defined()) {
++              const auto side =
++                  c10::musa::getCurrentMUSAStream(local.device().index())
++                      .unwrap();
++              const c10::impl::VirtualGuardImpl impl(side.device_type());
++              impl.recordDataPtrOnStream(input_ids->storage().data_ptr(), side);
++            }
++            return pack_gate_partition(local, input_ids);
++          });
++        }
++      }
++    }
+     const auto to_send =
+         packed ? kernel::musa::deepseek_v41_pack_gather_fp8(
+                      local.contiguous(), weights_.expert_input_scale[0])
+@@ -374,10 +404,26 @@
+     torch::Tensor indices;
+     {
+       const DeepseekV41ProfileRange gate_range("V41/MoE/gate");
+-      std::tie(weights, indices) =
+-          config_.prefill_gate_row_partition
+-              ? forward_gate_partition(local, input_ids)
+-              : gate_->forward(input, input_ids);
++      if (local_gate_payload.defined()) {
++        prefill_gate_overlap_->join(local_gate_payload);
++        if (util::get_bool_env("XLLM_DSV41_PREFILL_GATE_ACTIVE_OVERLAP_VERIFY",
++                               false)) {
++          CHECK(torch::equal(local_gate_payload,
++                             pack_gate_partition(local, input_ids)));
++          LOG(INFO) << "V41_PREFILL_GATE_ACTIVE_OVERLAP_BITWISE rank="
++                    << ep_group_->rank() << " local_rows=" << local.size(0);
++        }
++        std::tie(weights, indices) =
++            gather_gate_partition(local_gate_payload, rows);
++        LOG_FIRST_N(INFO, 8)
++            << "V41_PREFILL_GATE_ACTIVE_OVERLAP rank=" << ep_group_->rank()
++            << " local_rows=" << local.size(0) << " global_rows=" << rows;
++      } else if (config_.prefill_gate_row_partition) {
++        std::tie(weights, indices) =
++            gather_gate_partition(pack_gate_partition(local, input_ids), rows);
++      } else {
++        std::tie(weights, indices) = gate_->forward(input, input_ids);
++      }
+     }
+     torch::Tensor routed;
+     if (!config_.prefill_ragged_provider.empty() && input.size(0) > 127) {
+@@ -525,7 +571,7 @@
+         .to(local.scalar_type());
+   }
+ 
+-  std::tuple<torch::Tensor, torch::Tensor> forward_gate_partition(
++  torch::Tensor pack_gate_partition(
+       const torch::Tensor& local,
+       const std::optional<torch::Tensor>& input_ids) const {
+     const int64_t rows = local.size(0);
+@@ -539,10 +585,15 @@
+     const auto [weights, indices] = gate_->forward(local, local_ids);
+     CHECK_EQ(weights.scalar_type(), torch::kFloat32);
+     CHECK_EQ(indices.scalar_type(), torch::kInt64);
+-    const int64_t topk = weights.size(1);
+     // Keep FP32 route weights bitwise and carry the bounded expert IDs as i32.
+-    const torch::Tensor packed =
+-        torch::cat({weights.view(torch::kInt32), indices.to(torch::kInt32)}, 1);
++    return torch::cat({weights.view(torch::kInt32), indices.to(torch::kInt32)},
++                      1);
++  }
++
++  std::tuple<torch::Tensor, torch::Tensor> gather_gate_partition(
++      const torch::Tensor& packed,
++      int64_t total) const {
++    const int64_t topk = packed.size(1) / 2;
+     const DeepseekV41ProfileRange range("V41/MoE/gate_rows_allgather");
+     const torch::Tensor all =
+         ep_group_->allgather_base_sync(packed).reshape({total, 2 * topk});
+@@ -669,6 +720,7 @@
+   int32_t normal_checks_ = 0;
+   bool checked_ep_reduce_ = false;
+   std::optional<bool> common_gather_scale_;
++  std::unique_ptr<DeepseekV41VerifyOverlap> prefill_gate_overlap_;
+   bool checked_fp8_gather_ = false;
+   DeepseekV41MoeConfig config_;
+   DeepseekV41MoeWeights weights_;

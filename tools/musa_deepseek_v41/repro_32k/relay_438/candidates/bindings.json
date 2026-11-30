@@ -1,0 +1,65 @@
+{
+  "gate-activation-overlap": {
+    "parent_variant": "prefill_16k_four_rows_shared_qdq",
+    "patches": {
+      "gate-activation-overlap.patch": "0d3f257e7ace85abb01ad3ae1f929e42c30ed8f131858452ad6b1f96b9667c2a"
+    },
+    "source_overlay": {
+      "xllm/core/layers/musa/deepseek_v41/moe.h": {
+        "old_sha256": "7b1d5f78d0cc91cb611551f442fad0b254fa560af451efe4ad24ffa8a62bbc00",
+        "new_sha256": "73f2f2ba6346b16c7c2946eed84966e0055e8a5b444cc618d8baeac666479faf"
+      }
+    },
+    "elf_markers": [
+      "XLLM_DSV41_PREFILL_GATE_ACTIVE_OVERLAP",
+      "V41_PREFILL_GATE_ACTIVE_OVERLAP_BITWISE"
+    ]
+  },
+  "sharded-greedy": {
+    "parent_variant": "decode_mhc_q6_linear_output",
+    "patches": {
+      "sharded-greedy-kernels.patch": "0c5a8e370cec2cdc8a055a16c26c07d8ee3dbf51c3048ffa2f8cbc03b21cca1f",
+      "sharded-greedy-runtime.patch": "69d511535a6903f5b99105f8b4b8cc0e08291b8faf3e2392098e1b85bd7be549"
+    },
+    "source_overlay": {
+      "xllm/core/kernels/musa/row_argmax.cu": {
+        "old_sha256": "904a2be89268e780d3188c120d4a6dfa0d91564b5f8cf07e9a320d5ba48deafc",
+        "new_sha256": "20ab902d6cabf642ab099d97644cd801ca16e20b32e52dd3cbc1db24aaa81d96"
+      },
+      "xllm/core/kernels/musa/dsv41_verify_argmax.h": {
+        "old_sha256": null,
+        "new_sha256": "961bd370e7153bb37530ef66262259befaa128e0f127cf39f8b0c53a43b19ec7"
+      },
+      "xllm/core/framework/model/causal_lm.h": {
+        "old_sha256": "ddac0b3cc7646cd5d3939c501c222106b03128b3ae3876c90024d76e7dd45071",
+        "new_sha256": "e4d4d6bf0ec6c40c1bf396c68a975a05eef886ee6f8699f6c3b11f753dcd245b"
+      },
+      "xllm/core/layers/musa/deepseek_v41/text_model.h": {
+        "old_sha256": "0612eb4b688e8d4276106eb561d056c7aafe8e86a87afcb31c83efc64c840f1f",
+        "new_sha256": "b32abd38cd5a2d3dc79135ff367ee17e955d96ec670ed490a30419d1ae783538"
+      },
+      "xllm/models/llm/musa/deepseek_v41_native.h": {
+        "old_sha256": "2604eafa3bc65de2f6373ebe44559c1734da4bb6e8bf1e153655ff3cd0ee6641",
+        "new_sha256": "fc2a90e9e1fac746155cff3ef34a51c35fe941ff45272415700c5bc299056ba4"
+      },
+      "xllm/core/runtime/forward_params.h": {
+        "old_sha256": "c4da62645b08ac3f288cf454ae607098085d3fb5b46dd6e1460f5cdb45ac1730",
+        "new_sha256": "feb4d33131fd7327be6ba39c330f492be5e02dddad3aff428be477b450ee65db"
+      },
+      "xllm/core/runtime/llm_worker_impl.cpp": {
+        "old_sha256": "3e3dbcf0a66c9428e4817393f7f3ac8db2b230e178d5f6ba81220f78e3e84b55",
+        "new_sha256": "3e16e5db094fc53c93fa3501d2b03b4656134bc1a7bfd43b7d769eb9848a80ab"
+      },
+      "xllm/core/runtime/dflash/dflash_worker_impl.cpp": {
+        "old_sha256": "14dc185cfb0024feabed60d0639aca57256aabcc538ccd5d88f6816362939deb",
+        "new_sha256": "b462a77e00c18f5bbbe984d1cc766718a01e197036da2103ec8e7bbc93a61166"
+      }
+    },
+    "elf_markers": [
+      "XLLM_DSV41_DSPARK_SHARDED_GREEDY",
+      "V41_DSPARK_SHARDED_GREEDY_EXACT rows=12",
+      "dsv41_verify_shard_candidates",
+      "dsv41_verify_merge_shards"
+    ]
+  }
+}

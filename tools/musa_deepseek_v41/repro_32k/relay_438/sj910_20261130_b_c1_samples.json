@@ -1,0 +1,59 @@
+{
+  "workload": "Exact 32000/1000, C1, one warmup and two scored requests",
+  "roles": [
+    "B_P",
+    "B_D_Q6_LINEAR"
+  ],
+  "metrics": {
+    "ttft_ms": 2557.779802,
+    "e2e_ms": 12110.3884105,
+    "tpot_ms": 9.56217077927928,
+    "slowest_ttft_ms": 2748.950636,
+    "ttft_ge_1100_count": 2,
+    "ttft_gt_1000_count": 2
+  },
+  "rows": [
+    {
+      "sequence": 0,
+      "warm": true,
+      "actual_input": 32000,
+      "actual_output": 1000,
+      "cache": 0,
+      "native_reasoning_tokens": null,
+      "speculative_proposed": 1220,
+      "speculative_accepted": 758,
+      "ttft_ms": 8736.174608,
+      "e2e_ms": 40368.772884,
+      "tpot_ms": 31.664262538538537,
+      "eligible": true
+    },
+    {
+      "sequence": 1,
+      "warm": false,
+      "actual_input": 32000,
+      "actual_output": 1000,
+      "cache": 0,
+      "native_reasoning_tokens": null,
+      "speculative_proposed": 1220,
+      "speculative_accepted": 758,
+      "ttft_ms": 2748.950636,
+      "e2e_ms": 14118.886728,
+      "tpot_ms": 11.381317409409409,
+      "eligible": true
+    },
+    {
+      "sequence": 2,
+      "warm": false,
+      "actual_input": 32000,
+      "actual_output": 1000,
+      "cache": 0,
+      "native_reasoning_tokens": null,
+      "speculative_proposed": 835,
+      "speculative_accepted": 835,
+      "ttft_ms": 2366.608968,
+      "e2e_ms": 10101.890093,
+      "tpot_ms": 7.743024149149149,
+      "eligible": true
+    }
+  ]
+}
