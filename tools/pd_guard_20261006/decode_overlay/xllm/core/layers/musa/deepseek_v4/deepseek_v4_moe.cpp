@@ -37,11 +37,6 @@ limitations under the License.
 // musa_ops_api.h retains the historical CUDA namespace declaration. Keep the
 // MUSA declaration local to this implementation so the grouped FP8 path can
 // link against the actual MUSA archive symbol.
-#include <string_view>
-
-#include "core/layers/musa/deepseek_v4/deepseek_v4_execution_limits.h"
-#include "core/layers/musa/deepseek_v4/deepseek_v4_runtime_options.h"
-
 namespace xllm::kernel::musa {
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_compute_index(
     const torch::Tensor& expert_id,
@@ -89,8 +84,7 @@ bool all_tensors_defined(const std::vector<torch::Tensor>& tensors) {
 // those rows on the fused FP8 GEMV path; falling back to ids_2d.to(kCPU)
 // invokes the scalar expert loop and is illegal during MUSA Graph capture.
 constexpr int64_t kFp8GemvWorkspaceTokens = 128;
-constexpr int64_t kPrefillCustomAllreduceWorkspaceTokens =
-    kDsv4PrefillAllreduceWorkspaceRows;
+constexpr int64_t kPrefillCustomAllreduceWorkspaceTokens = 1024;
 
 struct SharedExpertOverlapState {
   explicit SharedExpertOverlapState(int32_t device_id)
@@ -409,15 +403,13 @@ DeepseekV4MoEImpl::DeepseekV4MoEImpl(const ModelArgs& model_args,
   // model can opt into the separately measured large-row grouped FP8 path.
   if (model_args.model_type() == "deepseek_v4") {
     const char* minimum =
-        dsv4_runtime_option<DeepseekV4Env::GROUPED_FP8_DECODE_MIN_TOKENS>()
-            .c_str();
+        std::getenv("XLLM_DSV4_GROUPED_FP8_DECODE_MIN_TOKENS");
     if (minimum != nullptr) {
       char* end = nullptr;
       const int64_t value =
           static_cast<int64_t>(std::strtoll(minimum, &end, 10));
-      CHECK(end != minimum && *end == '\0' &&
-            dsv4_grouped_verify_minimum_supported(value))
-          << "Grouped FP8 decode threshold must be 77 or 112";
+      CHECK(end != minimum && *end == '\0' && (value == 77 || value == 112))
+          << "Grouped FP8 decode threshold must be77 or112";
       grouped_fp8_decode_min_tokens_ = value;
     }
   }
@@ -566,12 +558,113 @@ bool DeepseekV4MoEImpl::try_load_packed_fp4_experts(
     const std::string& w2_prefix,
     int64_t rank,
     int64_t world_size) {
-  return try_load_quantized_experts(state_dict,
-                                    w13_prefixes,
-                                    w2_prefix,
-                                    rank,
-                                    world_size,
-                                    /*packed_fp4=*/true);
+  CHECK_EQ(w13_prefixes.size(), 2)
+      << "DeepseekV4 packed FP4 fused load expects two prefixes.";
+
+  if (w1_packed_list_.size() < static_cast<size_t>(num_experts_per_rank_)) {
+    w1_packed_list_.resize(num_experts_per_rank_);
+    w3_packed_list_.resize(num_experts_per_rank_);
+    w1_scale_list_.resize(num_experts_per_rank_);
+    w3_scale_list_.resize(num_experts_per_rank_);
+    w2_packed_list_.resize(num_experts_per_rank_);
+    w2_scale_list_.resize(num_experts_per_rank_);
+  }
+
+  bool saw_packed_tensor = false;
+  for (int64_t idx = 0; idx < num_experts_per_rank_; ++idx) {
+    const std::string expert_prefix =
+        std::to_string(start_expert_id_ + idx) + ".";
+    if (!w1_packed_list_[idx].defined()) {
+      auto w1 = state_dict.get_sharded_tensor(
+          expert_prefix + w13_prefixes[0] + "weight", 0, rank, world_size);
+      if (w1.defined()) {
+        if (!is_packed_fp4_weight(w1, local_intermediate_size_, hidden_size_)) {
+          return false;
+        }
+        auto scale = state_dict.get_sharded_tensor(
+            expert_prefix + w13_prefixes[0] + "scale", 0, rank, world_size);
+        CHECK(is_fp4_scale(scale, local_intermediate_size_, hidden_size_))
+            << "DeepseekV4 packed FP4 w1 scale size mismatch for "
+            << state_dict.prefix() << expert_prefix << w13_prefixes[0];
+        w1_packed_list_[idx] = w1.contiguous();
+        w1_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        packed_fp4_experts_detected_ = true;
+        saw_packed_tensor = true;
+      }
+    }
+    if (!w3_packed_list_[idx].defined()) {
+      auto w3 = state_dict.get_sharded_tensor(
+          expert_prefix + w13_prefixes[1] + "weight", 0, rank, world_size);
+      if (w3.defined()) {
+        if (!is_packed_fp4_weight(w3, local_intermediate_size_, hidden_size_)) {
+          return false;
+        }
+        auto scale = state_dict.get_sharded_tensor(
+            expert_prefix + w13_prefixes[1] + "scale", 0, rank, world_size);
+        CHECK(is_fp4_scale(scale, local_intermediate_size_, hidden_size_))
+            << "DeepseekV4 packed FP4 w3 scale size mismatch for "
+            << state_dict.prefix() << expert_prefix << w13_prefixes[1];
+        w3_packed_list_[idx] = w3.contiguous();
+        w3_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        packed_fp4_experts_detected_ = true;
+        saw_packed_tensor = true;
+      }
+    }
+    if (!w2_packed_list_[idx].defined()) {
+      auto w2 = state_dict.get_sharded_tensor(
+          expert_prefix + w2_prefix + "weight", 1, rank, world_size);
+      if (w2.defined()) {
+        if (!is_packed_fp4_weight(w2, hidden_size_, local_intermediate_size_)) {
+          return false;
+        }
+        auto scale = state_dict.get_sharded_tensor(
+            expert_prefix + w2_prefix + "scale", 1, rank, world_size);
+        CHECK(is_fp4_scale(scale, hidden_size_, local_intermediate_size_))
+            << "DeepseekV4 packed FP4 w2 scale size mismatch for "
+            << state_dict.prefix() << expert_prefix << w2_prefix;
+        w2_packed_list_[idx] = w2.contiguous();
+        w2_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        packed_fp4_experts_detected_ = true;
+        saw_packed_tensor = true;
+      }
+    }
+  }
+
+  if (!w13_packed_is_loaded_ && all_tensors_defined(w1_packed_list_) &&
+      all_tensors_defined(w3_packed_list_) &&
+      all_tensors_defined(w1_scale_list_) &&
+      all_tensors_defined(w3_scale_list_)) {
+    ensure_packed_fp4_expert_storage();
+    std::vector<torch::Tensor> packed_vec;
+    std::vector<torch::Tensor> scale_vec;
+    packed_vec.reserve(num_experts_per_rank_);
+    scale_vec.reserve(num_experts_per_rank_);
+    for (int64_t idx = 0; idx < num_experts_per_rank_; ++idx) {
+      packed_vec.push_back(
+          torch::cat({w1_packed_list_[idx], w3_packed_list_[idx]}, 0));
+      scale_vec.push_back(
+          torch::cat({w1_scale_list_[idx], w3_scale_list_[idx]}, 0));
+    }
+    w13_packed_.copy_(torch::stack(packed_vec).to(w13_packed_.device()));
+    w13_scale_.copy_(torch::stack(scale_vec).to(w13_scale_.device()));
+    w13_packed_is_loaded_ = true;
+    w1_packed_list_.clear();
+    w3_packed_list_.clear();
+    w1_scale_list_.clear();
+    w3_scale_list_.clear();
+  }
+
+  if (!w2_packed_is_loaded_ && all_tensors_defined(w2_packed_list_) &&
+      all_tensors_defined(w2_scale_list_)) {
+    ensure_packed_fp4_expert_storage();
+    w2_packed_.copy_(torch::stack(w2_packed_list_).to(w2_packed_.device()));
+    w2_scale_.copy_(torch::stack(w2_scale_list_).to(w2_scale_.device()));
+    w2_packed_is_loaded_ = true;
+    w2_packed_list_.clear();
+    w2_scale_list_.clear();
+  }
+
+  return saw_packed_tensor || fp4_experts_loaded();
 }
 
 bool DeepseekV4MoEImpl::try_load_fp8_experts(
@@ -580,150 +673,114 @@ bool DeepseekV4MoEImpl::try_load_fp8_experts(
     const std::string& w2_prefix,
     int64_t rank,
     int64_t world_size) {
-  return try_load_quantized_experts(state_dict,
-                                    w13_prefixes,
-                                    w2_prefix,
-                                    rank,
-                                    world_size,
-                                    /*packed_fp4=*/false);
-}
-
-bool DeepseekV4MoEImpl::try_load_quantized_experts(
-    const StateDict& state_dict,
-    const std::vector<std::string>& w13_prefixes,
-    const std::string& w2_prefix,
-    int64_t rank,
-    int64_t world_size,
-    bool packed_fp4) {
-  // Select storage and format validation once. Sharding, shard accumulation,
-  // and publication order are common to both checkpoint representations.
-  auto& w1_list = packed_fp4 ? w1_packed_list_ : w1_fp8_list_;
-  auto& w3_list = packed_fp4 ? w3_packed_list_ : w3_fp8_list_;
-  auto& w2_list = packed_fp4 ? w2_packed_list_ : w2_fp8_list_;
-  auto& s1_list = packed_fp4 ? w1_scale_list_ : w1_fp8_scale_list_;
-  auto& s3_list = packed_fp4 ? w3_scale_list_ : w3_fp8_scale_list_;
-  auto& s2_list = packed_fp4 ? w2_scale_list_ : w2_fp8_scale_list_;
-  auto& w13 = packed_fp4 ? w13_packed_ : w13_fp8_;
-  auto& s13 = packed_fp4 ? w13_scale_ : w13_fp8_scale_;
-  auto& w2_storage = packed_fp4 ? w2_packed_ : w2_fp8_;
-  auto& s2 = packed_fp4 ? w2_scale_ : w2_fp8_scale_;
-  bool& w13_loaded = packed_fp4 ? w13_packed_is_loaded_ : w13_fp8_is_loaded_;
-  bool& w2_loaded = packed_fp4 ? w2_packed_is_loaded_ : w2_fp8_is_loaded_;
-  bool& detected =
-      packed_fp4 ? packed_fp4_experts_detected_ : fp8_experts_detected_;
-  const auto valid_weight = packed_fp4 ? is_packed_fp4_weight : is_fp8_weight;
-  const auto valid_scale = packed_fp4 ? is_fp4_scale : is_fp8_block_scale;
-  auto ensure_storage = [this, packed_fp4]() {
-    if (packed_fp4) {
-      ensure_packed_fp4_expert_storage();
-    } else {
-      ensure_fp8_expert_storage();
-    }
-  };
   CHECK_EQ(w13_prefixes.size(), 2)
-      << "DeepseekV4 quantized fused load expects two prefixes.";
+      << "DeepseekV4 FP8 fused load expects two prefixes.";
 
-  if (w1_list.size() < static_cast<size_t>(num_experts_per_rank_)) {
-    w1_list.resize(num_experts_per_rank_);
-    w3_list.resize(num_experts_per_rank_);
-    s1_list.resize(num_experts_per_rank_);
-    s3_list.resize(num_experts_per_rank_);
-    w2_list.resize(num_experts_per_rank_);
-    s2_list.resize(num_experts_per_rank_);
+  if (w1_fp8_list_.size() < static_cast<size_t>(num_experts_per_rank_)) {
+    w1_fp8_list_.resize(num_experts_per_rank_);
+    w3_fp8_list_.resize(num_experts_per_rank_);
+    w1_fp8_scale_list_.resize(num_experts_per_rank_);
+    w3_fp8_scale_list_.resize(num_experts_per_rank_);
+    w2_fp8_list_.resize(num_experts_per_rank_);
+    w2_fp8_scale_list_.resize(num_experts_per_rank_);
   }
 
-  bool saw_tensor = false;
+  bool saw_fp8_tensor = false;
   for (int64_t idx = 0; idx < num_experts_per_rank_; ++idx) {
     const std::string expert_prefix =
         std::to_string(start_expert_id_ + idx) + ".";
-    if (!w1_list[idx].defined()) {
+    if (!w1_fp8_list_[idx].defined()) {
       auto w1 = state_dict.get_sharded_tensor(
           expert_prefix + w13_prefixes[0] + "weight", 0, rank, world_size);
       if (w1.defined()) {
-        if (!valid_weight(w1, local_intermediate_size_, hidden_size_)) {
+        if (!is_fp8_weight(w1, local_intermediate_size_, hidden_size_)) {
           return false;
         }
         auto scale = state_dict.get_sharded_tensor(
             expert_prefix + w13_prefixes[0] + "scale", 0, rank, world_size);
-        CHECK(valid_scale(scale, local_intermediate_size_, hidden_size_))
-            << "DeepseekV4 quantized w1 scale size mismatch for "
+        CHECK(is_fp8_block_scale(scale, local_intermediate_size_, hidden_size_))
+            << "DeepseekV4 FP8 w1 scale size mismatch for "
             << state_dict.prefix() << expert_prefix << w13_prefixes[0];
-        w1_list[idx] = w1.contiguous();
-        s1_list[idx] = scale.to(torch::kFloat32).contiguous();
-        detected = true;
-        saw_tensor = true;
+        w1_fp8_list_[idx] = w1.contiguous();
+        w1_fp8_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        fp8_experts_detected_ = true;
+        saw_fp8_tensor = true;
       }
     }
-    if (!w3_list[idx].defined()) {
+    if (!w3_fp8_list_[idx].defined()) {
       auto w3 = state_dict.get_sharded_tensor(
           expert_prefix + w13_prefixes[1] + "weight", 0, rank, world_size);
       if (w3.defined()) {
-        if (!valid_weight(w3, local_intermediate_size_, hidden_size_)) {
+        if (!is_fp8_weight(w3, local_intermediate_size_, hidden_size_)) {
           return false;
         }
         auto scale = state_dict.get_sharded_tensor(
             expert_prefix + w13_prefixes[1] + "scale", 0, rank, world_size);
-        CHECK(valid_scale(scale, local_intermediate_size_, hidden_size_))
-            << "DeepseekV4 quantized w3 scale size mismatch for "
+        CHECK(is_fp8_block_scale(scale, local_intermediate_size_, hidden_size_))
+            << "DeepseekV4 FP8 w3 scale size mismatch for "
             << state_dict.prefix() << expert_prefix << w13_prefixes[1];
-        w3_list[idx] = w3.contiguous();
-        s3_list[idx] = scale.to(torch::kFloat32).contiguous();
-        detected = true;
-        saw_tensor = true;
+        w3_fp8_list_[idx] = w3.contiguous();
+        w3_fp8_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        fp8_experts_detected_ = true;
+        saw_fp8_tensor = true;
       }
     }
-    if (!w2_list[idx].defined()) {
+    if (!w2_fp8_list_[idx].defined()) {
       auto w2 = state_dict.get_sharded_tensor(
           expert_prefix + w2_prefix + "weight", 1, rank, world_size);
       if (w2.defined()) {
-        if (!valid_weight(w2, hidden_size_, local_intermediate_size_)) {
+        if (!is_fp8_weight(w2, hidden_size_, local_intermediate_size_)) {
           return false;
         }
         auto scale = state_dict.get_sharded_tensor(
             expert_prefix + w2_prefix + "scale", 1, rank, world_size);
-        CHECK(valid_scale(scale, hidden_size_, local_intermediate_size_))
-            << "DeepseekV4 quantized w2 scale size mismatch for "
+        CHECK(is_fp8_block_scale(scale, hidden_size_, local_intermediate_size_))
+            << "DeepseekV4 FP8 w2 scale size mismatch for "
             << state_dict.prefix() << expert_prefix << w2_prefix;
-        w2_list[idx] = w2.contiguous();
-        s2_list[idx] = scale.to(torch::kFloat32).contiguous();
-        detected = true;
-        saw_tensor = true;
+        w2_fp8_list_[idx] = w2.contiguous();
+        w2_fp8_scale_list_[idx] = scale.to(torch::kFloat32).contiguous();
+        fp8_experts_detected_ = true;
+        saw_fp8_tensor = true;
       }
     }
   }
 
-  if (!w13_loaded && all_tensors_defined(w1_list) &&
-      all_tensors_defined(w3_list) && all_tensors_defined(s1_list) &&
-      all_tensors_defined(s3_list)) {
-    ensure_storage();
-    std::vector<torch::Tensor> packed_vec;
+  if (!w13_fp8_is_loaded_ && all_tensors_defined(w1_fp8_list_) &&
+      all_tensors_defined(w3_fp8_list_) &&
+      all_tensors_defined(w1_fp8_scale_list_) &&
+      all_tensors_defined(w3_fp8_scale_list_)) {
+    ensure_fp8_expert_storage();
+    std::vector<torch::Tensor> weight_vec;
     std::vector<torch::Tensor> scale_vec;
-    packed_vec.reserve(num_experts_per_rank_);
+    weight_vec.reserve(num_experts_per_rank_);
     scale_vec.reserve(num_experts_per_rank_);
     for (int64_t idx = 0; idx < num_experts_per_rank_; ++idx) {
-      packed_vec.emplace_back(torch::cat({w1_list[idx], w3_list[idx]}, 0));
-      scale_vec.emplace_back(torch::cat({s1_list[idx], s3_list[idx]}, 0));
+      weight_vec.push_back(
+          torch::cat({w1_fp8_list_[idx], w3_fp8_list_[idx]}, 0));
+      scale_vec.push_back(
+          torch::cat({w1_fp8_scale_list_[idx], w3_fp8_scale_list_[idx]}, 0));
     }
-    w13.copy_(torch::stack(packed_vec).to(w13.device()));
-    s13.copy_(torch::stack(scale_vec).to(s13.device()));
-    w13_loaded = true;
-    w1_list.clear();
-    w3_list.clear();
-    s1_list.clear();
-    s3_list.clear();
+    w13_fp8_.copy_(torch::stack(weight_vec).to(w13_fp8_.device()));
+    w13_fp8_scale_.copy_(torch::stack(scale_vec).to(w13_fp8_scale_.device()));
+    w13_fp8_is_loaded_ = true;
+    w1_fp8_list_.clear();
+    w3_fp8_list_.clear();
+    w1_fp8_scale_list_.clear();
+    w3_fp8_scale_list_.clear();
   }
 
-  if (!w2_loaded && all_tensors_defined(w2_list) &&
-      all_tensors_defined(s2_list)) {
-    ensure_storage();
-    w2_storage.copy_(torch::stack(w2_list).to(w2_storage.device()));
-    s2.copy_(torch::stack(s2_list).to(s2.device()));
-    w2_loaded = true;
-    w2_list.clear();
-    s2_list.clear();
+  if (!w2_fp8_is_loaded_ && all_tensors_defined(w2_fp8_list_) &&
+      all_tensors_defined(w2_fp8_scale_list_)) {
+    ensure_fp8_expert_storage();
+    w2_fp8_.copy_(torch::stack(w2_fp8_list_).to(w2_fp8_.device()));
+    w2_fp8_scale_.copy_(
+        torch::stack(w2_fp8_scale_list_).to(w2_fp8_scale_.device()));
+    w2_fp8_is_loaded_ = true;
+    w2_fp8_list_.clear();
+    w2_fp8_scale_list_.clear();
   }
 
-  return saw_tensor || (w13_loaded && w2_loaded);
+  return saw_fp8_tensor || fp8_experts_loaded();
 }
 
 torch::Tensor DeepseekV4MoEImpl::apply_expert(const torch::Tensor& input,
@@ -818,7 +875,7 @@ torch::Tensor DeepseekV4MoEImpl::forward_grouped_fp8(
   const int64_t ep_world_size =
       ep_pg_ == nullptr ? 1 : std::max<int64_t>(ep_pg_->world_size(), 1);
   CHECK(!compact_rows || (ep_world_size == 1 && start_expert_id_ == 0 &&
-                          num_experts_per_rank_ == num_total_experts_))
+                         num_experts_per_rank_ == num_total_experts_))
       << "Compact grouped FP8 requires all EP1 routes on this rank";
   // With EP, each rank only consumes its local expert routes.  Reserve a
   // 2x overload budget for routing skew, then add the per-active-expert
@@ -829,12 +886,10 @@ torch::Tensor DeepseekV4MoEImpl::forward_grouped_fp8(
           : num_assignments;
   const int64_t max_active_experts =
       std::min<int64_t>(num_experts_per_rank_, route_capacity);
-  const int64_t max_padded_assignments =
-      compact_rows ? num_assignments
-                   : ((route_capacity + max_active_experts * (kAlignmentM - 1) +
-                       kAlignmentM - 1) /
-                      kAlignmentM) *
-                         kAlignmentM;
+  const int64_t max_padded_assignments = compact_rows
+      ? num_assignments
+      : ((route_capacity + max_active_experts * (kAlignmentM - 1) +
+          kAlignmentM - 1) / kAlignmentM) * kAlignmentM;
 
   torch::Tensor sorted_input_fp8;
   torch::Tensor sorted_input_scale;
@@ -846,28 +901,27 @@ torch::Tensor DeepseekV4MoEImpl::forward_grouped_fp8(
            padded_assignment,
            padded_expert,
            route_to_padded) =
-      kernel::musa::deepseek_v4_fp8_moe_quant_prepare(
-          input,
-          dst_to_src,
-          expert_counts,
-          topk_,
-          compact_rows ? 1 : kAlignmentM,
-          max_padded_assignments);
+      kernel::musa::deepseek_v4_fp8_moe_quant_prepare(input,
+                                                      dst_to_src,
+                                                      expert_counts,
+                                                      topk_,
+                                                      compact_rows ? 1 : kAlignmentM,
+                                                      max_padded_assignments);
 
-  auto gate_up =
-      compact_rows ? kernel::musa::contiguous_moe_gemm_fp8(sorted_input_fp8,
-                                                           sorted_input_scale,
-                                                           w13_fp8_,
-                                                           w13_fp8_scale_,
-                                                           expert_counts,
-                                                           input.scalar_type())
-                   : kernel::musa::ragged_moe_gemm_fp8(sorted_input_fp8,
-                                                       sorted_input_scale,
-                                                       w13_fp8_,
-                                                       w13_fp8_scale_,
-                                                       padded_expert,
-                                                       input.scalar_type(),
-                                                       kAlignmentM);
+  auto gate_up = compact_rows
+      ? kernel::musa::contiguous_moe_gemm_fp8(sorted_input_fp8,
+                                              sorted_input_scale,
+                                              w13_fp8_,
+                                              w13_fp8_scale_,
+                                              expert_counts,
+                                              input.scalar_type())
+      : kernel::musa::ragged_moe_gemm_fp8(sorted_input_fp8,
+                                                   sorted_input_scale,
+                                                   w13_fp8_,
+                                                   w13_fp8_scale_,
+                                                   padded_expert,
+                                                   input.scalar_type(),
+                                                   kAlignmentM);
   if (!gate_up.defined()) {
     return torch::Tensor();
   }
@@ -879,97 +933,24 @@ torch::Tensor DeepseekV4MoEImpl::forward_grouped_fp8(
     return torch::Tensor();
   }
   auto down = compact_rows
-                  ? kernel::musa::contiguous_moe_gemm_fp8(activated_fp8,
-                                                          activated_scale,
-                                                          w2_fp8_,
-                                                          w2_fp8_scale_,
-                                                          expert_counts,
-                                                          input.scalar_type())
-                  : kernel::musa::ragged_moe_gemm_fp8(activated_fp8,
-                                                      activated_scale,
-                                                      w2_fp8_,
-                                                      w2_fp8_scale_,
-                                                      padded_expert,
-                                                      input.scalar_type(),
-                                                      kAlignmentM);
+      ? kernel::musa::contiguous_moe_gemm_fp8(activated_fp8,
+                                              activated_scale,
+                                              w2_fp8_,
+                                              w2_fp8_scale_,
+                                              expert_counts,
+                                              input.scalar_type())
+      : kernel::musa::ragged_moe_gemm_fp8(activated_fp8,
+                                                activated_scale,
+                                                w2_fp8_,
+                                                w2_fp8_scale_,
+                                                padded_expert,
+                                                input.scalar_type(),
+                                                kAlignmentM);
   if (!down.defined()) {
     return torch::Tensor();
   }
   return kernel::musa::deepseek_v4_fp8_moe_restore_combine(
       down, route_to_padded, topk_weights.contiguous(), /*output=*/{});
-}
-
-torch::Tensor DeepseekV4MoEImpl::forward_fp8_gemv(
-    const torch::Tensor& input_2d,
-    const torch::Tensor& ids_2d,
-    const torch::Tensor& weights_2d) {
-  const int64_t num_tokens = input_2d.size(0);
-  const int64_t num_assignments = num_tokens * topk_;
-  auto local_ids = ids_2d.scalar_type() == torch::kInt32
-                       ? ids_2d.contiguous()
-                       : ids_2d.to(torch::kInt32).contiguous();
-  if (start_expert_id_ != 0 || num_experts_per_rank_ != num_total_experts_) {
-    const auto valid_ids = local_ids.ge(start_expert_id_)
-                               .logical_and(local_ids.lt(
-                                   start_expert_id_ + num_experts_per_rank_));
-    local_ids = torch::where(valid_ids,
-                             local_ids - start_expert_id_,
-                             torch::full_like(local_ids, -1));
-  }
-  return kernel::musa::deepseek_v4_fp8_moe_gemv_decode(
-      input_2d.contiguous(),
-      local_ids,
-      weights_2d.contiguous(),
-      w13_fp8_,
-      w13_fp8_scale_,
-      w2_fp8_,
-      w2_fp8_scale_,
-      fp8_gemv_activation_workspace_.narrow(
-          /*dim=*/0, /*start=*/0, /*length=*/num_assignments),
-      fp8_gemv_routed_output_workspace_.narrow(
-          /*dim=*/0, /*start=*/0, /*length=*/num_assignments),
-      fp8_gemv_output_workspace_.narrow(
-          /*dim=*/0, /*start=*/0, /*length=*/num_tokens),
-      swiglu_limit_);
-}
-
-torch::Tensor DeepseekV4MoEImpl::forward_reference_experts(
-    const torch::Tensor& input_2d,
-    const torch::Tensor& ids_2d,
-    const torch::Tensor& weights_2d) {
-  auto output = torch::zeros_like(input_2d);
-  auto ids_cpu = ids_2d.to(torch::kLong).to(torch::kCPU).contiguous();
-  std::vector<std::vector<int64_t>> token_indices(num_experts_per_rank_);
-  std::vector<std::vector<int64_t>> topk_indices(num_experts_per_rank_);
-  for (int64_t token = 0; token < ids_cpu.size(0); ++token) {
-    for (int64_t k = 0; k < ids_cpu.size(1); ++k) {
-      const int64_t global_expert = ids_cpu.index({token, k}).item<int64_t>();
-      if (global_expert < start_expert_id_ ||
-          global_expert >= start_expert_id_ + num_experts_per_rank_) {
-        continue;
-      }
-      const int64_t local_expert = global_expert - start_expert_id_;
-      token_indices[local_expert].push_back(token);
-      topk_indices[local_expert].push_back(k);
-    }
-  }
-  for (int64_t local_expert = 0; local_expert < num_experts_per_rank_;
-       ++local_expert) {
-    if (token_indices[local_expert].empty()) {
-      continue;
-    }
-    auto index_options =
-        torch::TensorOptions().dtype(torch::kLong).device(input_2d.device());
-    auto token_idx = torch::tensor(token_indices[local_expert], index_options);
-    auto topk_idx = torch::tensor(topk_indices[local_expert], index_options);
-    auto expert_input = input_2d.index_select(/*dim=*/0, token_idx);
-    auto expert_output = apply_expert(expert_input, local_expert);
-    auto expert_weight = weights_2d.index({token_idx, topk_idx})
-                             .unsqueeze(-1)
-                             .to(output.dtype());
-    output.index_add_(/*dim=*/0, token_idx, expert_output * expert_weight);
-  }
-  return output;
 }
 
 torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
@@ -984,7 +965,7 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
       << "DeepseekV4MoE expert weights must be loaded before forward.";
   const bool trace_decode_moe =
       input_params.meta.batch_forward_type.is_decode() &&
-      dsv4_runtime_option<DeepseekV4Env::MUSA_TRACE>().present();
+      std::getenv("XLLM_DSV4_MUSA_TRACE") != nullptr;
   if (trace_decode_moe) {
     LOG_FIRST_N(INFO, 1) << "[DSV4_MOE_TRACE] begin tokens="
                          << hidden_states.size(0) << " topk=" << topk_;
@@ -1024,22 +1005,22 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
                              shared_overlap_state->stream.stream()),
              musaSuccess);
   }
-
+  const char* disable_fp8_gemv_env =
+      std::getenv("XLLM_DSV4_DISABLE_MOE_FP8_GEMV");
   const bool disable_fp8_gemv =
-      dsv4_runtime_option<DeepseekV4Env::DISABLE_MOE_FP8_GEMV>().is_one();
+      disable_fp8_gemv_env != nullptr &&
+      std::string(disable_fp8_gemv_env) == "1";
   const bool grouped_fp8_verify = dsv4_grouped_fp8_verify_eligible(
-      grouped_fp8_decode_min_tokens_,
-      input_2d.size(0),
-      input_params.meta.q_max_seq_len,
-      input_params.is_spec_verify,
+      grouped_fp8_decode_min_tokens_, input_2d.size(0),
+      input_params.meta.q_max_seq_len, input_params.is_spec_verify,
       input_params.meta.batch_forward_type.is_decode(),
       start_expert_id_ == 0 && num_experts_per_rank_ == num_total_experts_,
       fp8_experts_loaded());
-  const bool use_fp8_gemv = !disable_fp8_gemv && !grouped_fp8_verify &&
-                            input_params.meta.batch_forward_type.is_decode() &&
-                            input_2d.size(0) > 0 &&
-                            input_2d.size(0) <= kFp8GemvWorkspaceTokens &&
-                            fp8_experts_loaded();
+  const bool use_fp8_gemv =
+      !disable_fp8_gemv && !grouped_fp8_verify &&
+      input_params.meta.batch_forward_type.is_decode() &&
+      input_2d.size(0) > 0 && input_2d.size(0) <= kFp8GemvWorkspaceTokens &&
+      fp8_experts_loaded();
   if (!use_fp8_gemv && !grouped_fp8_verify &&
       weights_2d.scalar_type() != input_2d.scalar_type()) {
     weights_2d = weights_2d.to(input_2d.dtype());
@@ -1049,8 +1030,35 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   CHECK_EQ(ids_2d.size(0), input_2d.size(0))
       << "DeepseekV4MoE topk_ids token count mismatch.";
   torch::Tensor output;
-  if (use_fp8_gemv) {
-    output = forward_fp8_gemv(input_2d, ids_2d, weights_2d);
+  if (!output.defined() && use_fp8_gemv) {
+    const int64_t num_tokens = input_2d.size(0);
+    const int64_t num_assignments = num_tokens * topk_;
+    auto local_ids = ids_2d.scalar_type() == torch::kInt32
+                         ? ids_2d.contiguous()
+                         : ids_2d.to(torch::kInt32).contiguous();
+    if (start_expert_id_ != 0 || num_experts_per_rank_ != num_total_experts_) {
+      const auto valid_ids = local_ids.ge(start_expert_id_)
+                                 .logical_and(local_ids.lt(
+                                     start_expert_id_ + num_experts_per_rank_));
+      local_ids = torch::where(valid_ids,
+                               local_ids - start_expert_id_,
+                               torch::full_like(local_ids, -1));
+    }
+    output = kernel::musa::deepseek_v4_fp8_moe_gemv_decode(
+        input_2d.contiguous(),
+        local_ids,
+        weights_2d.contiguous(),
+        w13_fp8_,
+        w13_fp8_scale_,
+        w2_fp8_,
+        w2_fp8_scale_,
+        fp8_gemv_activation_workspace_.narrow(
+            /*dim=*/0, /*start=*/0, /*length=*/num_assignments),
+        fp8_gemv_routed_output_workspace_.narrow(
+            /*dim=*/0, /*start=*/0, /*length=*/num_assignments),
+        fp8_gemv_output_workspace_.narrow(
+            /*dim=*/0, /*start=*/0, /*length=*/num_tokens),
+        swiglu_limit_);
   }
 
   if (!output.defined() && grouped_fp8_verify) {
@@ -1058,24 +1066,22 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
     // is a deliberate experimental change and requires model accuracy gates.
     // Only the already-qualified target-q7 branch may switch row layout.
     // Prefill, B1, draft, ordinary Decode and the default path stay unchanged.
-
-    const bool compact_rows =
-        dsv4_runtime_option<DeepseekV4Env::COMPACT_GROUPED_FP8>().is_one();
+    const char* compact_env = std::getenv("XLLM_DSV4_COMPACT_GROUPED_FP8");
+    const bool compact_rows = compact_env != nullptr && compact_env[0] == '1' &&
+                              compact_env[1] == '\0';
     output = forward_grouped_fp8(
         input_2d.contiguous(), ids_2d, weights_2d, compact_rows);
     if (compact_rows) {
       LOG_FIRST_N(INFO, 1) << "[DSV4_COMPACT_GROUPED_FP8_VERIFY] rows="
-                           << input_2d.size(0)
-                           << " assignments=" << input_2d.size(0) * topk_
-                           << " query_width="
-                           << input_params.meta.q_max_seq_len;
+                         << input_2d.size(0)
+                         << " assignments=" << input_2d.size(0) * topk_
+                         << " query_width=" << input_params.meta.q_max_seq_len;
     }
     CHECK(output.defined())
         << "Grouped FP8 verify cannot fall back to host routing in Graph";
-    LOG_FIRST_N(INFO, 1) << "[DSV4_GROUPED_FP8_VERIFY] rows="
-                         << input_2d.size(0)
-                         << " minimum=" << grouped_fp8_decode_min_tokens_
-                         << " query_width=" << input_params.meta.q_max_seq_len;
+    LOG_FIRST_N(INFO, 1) << "[DSV4_GROUPED_FP8_VERIFY] rows=" << input_2d.size(0)
+                       << " minimum=" << grouped_fp8_decode_min_tokens_
+                       << " query_width=" << input_params.meta.q_max_seq_len;
   }
   if (!output.defined() && !input_params.meta.batch_forward_type.is_decode() &&
       fp8_experts_loaded()) {
@@ -1083,7 +1089,39 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   }
 
   if (!output.defined()) {
-    output = forward_reference_experts(input_2d, ids_2d, weights_2d);
+    output = torch::zeros_like(input_2d);
+    auto ids_cpu = ids_2d.to(torch::kLong).to(torch::kCPU).contiguous();
+    std::vector<std::vector<int64_t>> token_indices(num_experts_per_rank_);
+    std::vector<std::vector<int64_t>> topk_indices(num_experts_per_rank_);
+    for (int64_t token = 0; token < ids_cpu.size(0); ++token) {
+      for (int64_t k = 0; k < ids_cpu.size(1); ++k) {
+        const int64_t global_expert = ids_cpu.index({token, k}).item<int64_t>();
+        if (global_expert < start_expert_id_ ||
+            global_expert >= start_expert_id_ + num_experts_per_rank_) {
+          continue;
+        }
+        const int64_t local_expert = global_expert - start_expert_id_;
+        token_indices[local_expert].push_back(token);
+        topk_indices[local_expert].push_back(k);
+      }
+    }
+    for (int64_t local_expert = 0; local_expert < num_experts_per_rank_;
+         ++local_expert) {
+      if (token_indices[local_expert].empty()) {
+        continue;
+      }
+      auto index_options =
+          torch::TensorOptions().dtype(torch::kLong).device(input_2d.device());
+      auto token_idx =
+          torch::tensor(token_indices[local_expert], index_options);
+      auto topk_idx = torch::tensor(topk_indices[local_expert], index_options);
+      auto expert_input = input_2d.index_select(/*dim=*/0, token_idx);
+      auto expert_output = apply_expert(expert_input, local_expert);
+      auto expert_weight = weights_2d.index({token_idx, topk_idx})
+                               .unsqueeze(-1)
+                               .to(output.dtype());
+      output.index_add_(/*dim=*/0, token_idx, expert_output * expert_weight);
+    }
   }
 
   if (ep_pg_ != nullptr && ep_pg_->world_size() > 1) {
@@ -1091,35 +1129,35 @@ torch::Tensor DeepseekV4MoEImpl::forward_with_selected_experts(
   }
 
   if (shared_experts_ && !shared_output.defined()) {
-    auto serial_shared_output = shared_experts_(input);
+    auto shared_output = shared_experts_(input);
     if (shared_expert_gate_ && shared_expert_gate_is_loaded_) {
-      auto serial_shared_output_2d =
-          serial_shared_output.reshape({-1, hidden_size_}).contiguous();
+      auto shared_output_2d =
+          shared_output.reshape({-1, hidden_size_}).contiguous();
       const auto gate_weight = shared_expert_gate_->weight;
       const auto is_aligned = [](const torch::Tensor& tensor) {
         return tensor.defined() &&
                reinterpret_cast<std::uintptr_t>(tensor.data_ptr()) % 16 == 0;
       };
       const bool use_fused_shared_gate =
-          input_2d.is_contiguous() && serial_shared_output_2d.is_contiguous() &&
+          input_2d.is_contiguous() && shared_output_2d.is_contiguous() &&
           output.is_contiguous() &&
           (input_2d.scalar_type() == torch::kBFloat16 ||
            input_2d.scalar_type() == torch::kFloat16) &&
           gate_weight.scalar_type() == input_2d.scalar_type() &&
-          serial_shared_output_2d.scalar_type() == input_2d.scalar_type() &&
+          shared_output_2d.scalar_type() == input_2d.scalar_type() &&
           output.scalar_type() == input_2d.scalar_type() &&
           is_aligned(input_2d) && is_aligned(gate_weight) &&
-          is_aligned(serial_shared_output_2d) && is_aligned(output);
+          is_aligned(shared_output_2d) && is_aligned(output);
       if (use_fused_shared_gate) {
         output = kernel::musa::deepseek_v4_shared_expert_gate(
-            input_2d, gate_weight, serial_shared_output_2d, output);
+            input_2d, gate_weight, shared_output_2d, output);
       } else {
         auto gate = torch::sigmoid(shared_expert_gate_->forward(input));
-        serial_shared_output.mul_(gate);
-        output.add_(serial_shared_output.reshape_as(output));
+        shared_output.mul_(gate);
+        output.add_(shared_output.reshape_as(output));
       }
     } else {
-      output.add_(serial_shared_output.reshape_as(output));
+      output.add_(shared_output.reshape_as(output));
     }
   }
 

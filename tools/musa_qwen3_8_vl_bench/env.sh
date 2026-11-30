@@ -9,7 +9,7 @@ REPO_DIR=$(cd "$KIT_DIR/../.." && pwd)
 
 PROFILE=${VL_PROFILE:-large_kv_rr}
 case "$PROFILE" in
-  large_kv_rr|baseline|d1029_unified) source "$KIT_DIR/profiles/$PROFILE.env" ;;
+  large_kv_rr|baseline) source "$KIT_DIR/profiles/$PROFILE.env" ;;
   *) echo "ERROR: unsupported VL_PROFILE=$PROFILE" >&2; return 1 ;;
 esac
 
@@ -18,8 +18,8 @@ HOST=${VL_HOST:-$(hostname -I | awk '{print $1}')}
 MODEL=${VL_MODEL:-/data/nfs_shared/models/Qwen3.8-27B-FP8}
 MODEL_ID=${VL_MODEL_ID:-Qwen3.8-27B-FP8}
 
-XLLM_BIN=${VL_XLLM_BIN:-/opt/xllm/releases/musa-prefill-bounded-20261026/bin/xllm}
-XLLM_LIB_DIR=${VL_XLLM_LIB_DIR:-/opt/xllm/releases/musa-prefill-bounded-20261026/lib:$REPO_DIR/build/cmake.linux-x86_64-cpython-310/mooncake-common}
+XLLM_BIN=${VL_XLLM_BIN:-$REPO_DIR/build/lib.linux-x86_64-cpython-310/xllm/xllm}
+XLLM_LIB_DIR=${VL_XLLM_LIB_DIR:-$REPO_DIR/build/cmake.linux-x86_64-cpython-310/mooncake-common}
 
 MASTER_BIN=${VL_MASTER_BIN:-$PROFILE_MASTER_BIN}
 RUST_TOKENIZERS_LIB=${VL_RUST_TOKENIZERS_LIB:-/opt/xllm_service/lib/librust_tokenizers.so}
@@ -31,9 +31,7 @@ MUSA_OPS_DIR=${VL_MUSA_OPS_DIR:-/opt/mate027_cache/mp31/cached_ops_jd_k8d}
 DATA_DIR=${VL_DATA_DIR:-/workspace/xllm_vl_bench_ref}
 WORK_DIR=${VL_WORK_DIR:-$HOME/xllm_vl_bench}
 MASTER_TOKENIZER=${VL_MASTER_TOKENIZER:-$WORK_DIR/master_tokenizer}
-# Prompt set. bench.sh auto-reads isl/shared from this JSON (or filename);
-# export VL_PROMPTS=.../vl_prompts_text20k_pm1k.json is enough for 20k.
-PROMPTS=${VL_PROMPTS:-$WORK_DIR/vl_prompts_text20k_img50.json}
+PROMPTS=${VL_PROMPTS:-$WORK_DIR/vl_prompts_isl40960_n68.json}
 RUNS_DIR=${VL_RUNS_DIR:-$WORK_DIR/runs}
 RESULTS_DIR=${VL_RESULTS_DIR:-$WORK_DIR/results}
 
@@ -41,7 +39,7 @@ PREFILL_GPUS=${VL_PREFILL_GPUS:-"0,1 2,3 4,5"}
 DECODE_GPUS=${VL_DECODE_GPUS:-"6 7"}
 
 CONC=${VL_CONC:-16}
-MTP_K=${VL_MTP_K:-${PROFILE_MTP_K:-3}}
+MTP_K=${VL_MTP_K:-3}
 ENABLE_MTP=${VL_ENABLE_MTP:-true}
 
 MAX_MEMORY_UTILIZATION=${VL_MAX_MEMORY_UTILIZATION:-$PROFILE_MEMORY_UTILIZATION}

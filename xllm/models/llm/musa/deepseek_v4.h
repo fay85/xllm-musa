@@ -23,7 +23,9 @@ limitations under the License.
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -47,6 +49,7 @@ limitations under the License.
 #include "core/layers/musa/deepseek_v4/deepseek_v4_decoder_layer.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_graph_sequence.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_pcp_context.h"
+#include "core/layers/musa/deepseek_v4/deepseek_v4_pcp_layout.h"
 #include "core/layers/musa/deepseek_v4/dsa_metadata_builder_musa.h"
 #include "core/util/tensor_helper.h"
 #include "models/llm/llm_model_base.h"
@@ -963,6 +966,85 @@ class DeepseekV4ModelImpl
         modified_input_params.attention.device.new_cache_slots.defined()
             ? modified_input_params.attention.device.new_cache_slots.numel()
             : -1;
+    const char* batch_pcp_env = std::getenv("XLLM_DSV4_PCP_PER_SEQUENCE");
+    const bool batch_pcp_enabled =
+        batch_pcp_env != nullptr && std::string(batch_pcp_env) == "1";
+    const bool batch_prompt_lane =
+        batch_pcp_enabled && layer::dsv4_musa_pcp::enabled() &&
+        parallel_args_.cp_size() == 2 &&
+        modified_input_params.meta.num_sequences == 2 &&
+        !modified_input_params.is_spec_verify && !acl_graph_forward &&
+        !modified_input_params.meta.is_graph_warmup &&
+        model_args_.dspark_block_size() == 0 &&
+        modified_input_params.meta.batch_forward_type.no_decode() &&
+        tokens.numel() > 2 * (model_args_.num_speculative_tokens() + 1);
+    if (batch_prompt_lane) {
+      // Admission must have rejected incompatible requests before forming the
+      // batch. Never reinterpret a malformed two-request input as one prompt.
+      // MUSA q_seq_lens retains the leading zero; q_cu_seq_lens contains
+      // only cumulative ends. See BatchInputBuilder::build_q_cu_seq_lens_vec.
+      const auto& q_cu = modified_input_params.attention.host.q_seq_lens;
+      const auto& kv_cu = modified_input_params.attention.host.kv_seq_lens;
+      CHECK_EQ(q_cu.size(), 3);
+      CHECK_EQ(kv_cu.size(), 3);
+      CHECK_EQ(q_cu.front(), 0);
+      CHECK_EQ(kv_cu.front(), 0);
+      CHECK_EQ(q_cu.back(), tokens.numel());
+      CHECK_GE(slot_count, 0);
+      if (slot_count > 0) {
+        CHECK_EQ(slot_count, tokens.numel());
+      }
+      // Composite KV exports intentionally leave generic new_cache_slots
+      // empty. The Attention consumer uses the per-layer DSA SWA slots.
+      CHECK(attn_metadata.dsa_metadata != nullptr);
+      const auto& batch_dsa = *attn_metadata.dsa_metadata;
+      CHECK(batch_dsa.input_positions.defined());
+      CHECK_EQ(batch_dsa.input_positions.numel(), tokens.numel());
+      size_t checked_swa_layers = 0;
+      for (size_t layer_idx = 0; layer_idx < caches_info_.size(); ++layer_idx) {
+        const auto& layer_caches = caches_info_[layer_idx];
+        const auto swa = std::find_if(
+            layer_caches.begin(), layer_caches.end(), [](const auto& info) {
+              return info.type == DSACacheType::SLIDING_WINDOW;
+            });
+        CHECK(swa != layer_caches.end());
+        const size_t cache_idx =
+            static_cast<size_t>(std::distance(layer_caches.begin(), swa));
+        CHECK_LT(layer_idx, batch_dsa.slot_mappings.size());
+        CHECK_LT(layer_idx, batch_dsa.block_tables.size());
+        CHECK_LT(cache_idx, batch_dsa.slot_mappings[layer_idx].size());
+        CHECK_LT(cache_idx, batch_dsa.block_tables[layer_idx].size());
+        const auto& slots = batch_dsa.slot_mappings[layer_idx][cache_idx];
+        const auto& blocks = batch_dsa.block_tables[layer_idx][cache_idx];
+        CHECK(slots.defined());
+        CHECK(slots.scalar_type() == torch::kInt32 ||
+              slots.scalar_type() == torch::kInt64);
+        CHECK_EQ(slots.dim(), 1);
+        CHECK_EQ(slots.numel(), tokens.numel());
+        CHECK(blocks.defined());
+        CHECK_EQ(blocks.dim(), 2);
+        CHECK_EQ(blocks.size(0), 2);
+        ++checked_swa_layers;
+      }
+      CHECK_EQ(checked_swa_layers, layers_.size());
+      const std::vector<int64_t> query_offsets(q_cu.begin(), q_cu.end());
+      const std::vector<int64_t> kv_offsets(kv_cu.begin(), kv_cu.end());
+      const auto layout =
+          layer::dsv4_musa_pcp::SequenceLayout::build_from_cumulative(
+              query_offsets, kv_offsets, /*enable_microbatch=*/true);
+      CHECK(layout.has_value()) << "PCP microbatch admission contract violated";
+      layer::dsv4_musa_pcp::build_batch_context(
+          layout.value(), parallel_args_, tokens, &pcp_context);
+      CHECK(pcp_context.has_value());
+      LOG(INFO) << "[DSV4_PCP_BATCH_FORWARD] batch_id="
+                << modified_input_params.meta.batch_id
+                << " num_sequences=2 rows=" << layout->total_rows()
+                << " q_each=" << layout->spans().front().length
+                << " cached_each=" << layout->spans().front().cached
+                << " request_ids="
+                << absl::StrJoin(modified_input_params.embedding.request_ids,
+                                 ",");
+    }
     // Chunked prefill can expose only the current chunk's cache slots, so
     // slot_count is not required to equal the request's token tensor length.
     // The batch type and single-sequence prefill metadata identify the real
@@ -1098,8 +1180,10 @@ class DeepseekV4ModelImpl
               pcp_context.has_value() && pcp_context->global_sp.has_value()
                   ? pcp_context->global_sp.value()
                   : sequence_parallel_context.value();
-          auxiliary_hidden = layer::dsv4_musa_sp::gather_global(
-              auxiliary_hidden, gather_context);
+          auxiliary_hidden =
+              pcp_context.has_value() && layer::dsv4_musa_pcp::is_batch(*pcp_context)
+                  ? layer::dsv4_musa_pcp::gather_batch_group(auxiliary_hidden, *pcp_context)
+                  : layer::dsv4_musa_sp::gather_global(auxiliary_hidden, gather_context);
         }
         if (pcp_context.has_value()) {
           // Each TP group has only its own CP rows after the SP gather.
@@ -1119,8 +1203,9 @@ class DeepseekV4ModelImpl
     }
     if (sequence_parallel_context.has_value()) {
       if (!pcp_context.has_value() || !pcp_context->global_sp.has_value()) {
-        h = layer::dsv4_musa_sp::gather_global(
-            h, sequence_parallel_context.value());
+        h = pcp_context.has_value() && layer::dsv4_musa_pcp::is_batch(*pcp_context)
+                ? layer::dsv4_musa_pcp::gather_batch_group(h, *pcp_context)
+                : layer::dsv4_musa_sp::gather_global(h, sequence_parallel_context.value());
       }
       for (layer::DeepseekV4DecoderLayer& layer : layers_) {
         layer->set_sequence_parallel_context(nullptr);

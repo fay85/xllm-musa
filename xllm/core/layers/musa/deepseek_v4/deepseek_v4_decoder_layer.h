@@ -60,9 +60,12 @@ class DeepseekV4DecoderLayerImpl final : public torch::nn::Module {
 
   void set_pcp_context(dsv4_musa_pcp::Context* context) {
     pcp_context_ = context;
-    attention_->set_pcp_context(context);
-    if (prefill_attention_) {
+    if (context != nullptr) {
+      attention_->set_pcp_context(context);
       prefill_attention_->set_pcp_context(context);
+    } else {
+      attention_->set_pcp_context(nullptr);
+      prefill_attention_->set_pcp_context(nullptr);
     }
   }
 

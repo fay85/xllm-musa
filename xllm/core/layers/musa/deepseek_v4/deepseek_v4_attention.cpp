@@ -38,6 +38,9 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
+#define TORCH_MUSA_CSRC_CORE_MUSAGUARD_H_
+#include "core/framework/parallel_state/musa_process_group.h"
+#undef TORCH_MUSA_CSRC_CORE_MUSAGUARD_H_
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/kernels/musa/musa_dsv4_compat.h"
 #include "core/kernels/musa/musa_ops_api.h"
@@ -2396,7 +2399,8 @@ torch::Tensor DeepseekV4AttentionImpl::compress_prefill_sequence(
   if (!(compress_ratio_ == 4 || compress_ratio_ == 128) || !compressor_wkv_ ||
       !compressor_wgate_ || !compressor_norm_ || !compressor_ape_loaded_ ||
       !hidden_states.defined() ||
-      (hidden_states.numel() == 0 && !zero_local_sp_shard)) {
+      (hidden_states.numel() == 0 && !zero_local_sp_shard &&
+       !projected_kv.defined())) {
     return torch::Tensor();
   }
   CHECK_EQ(projected_kv.defined(), projected_score.defined());
@@ -2832,7 +2836,8 @@ torch::Tensor DeepseekV4AttentionImpl::compress_indexer_prefill_sequence(
   if (compress_ratio_ != kCompressRatio || !indexer_compressor_wkv_ ||
       !indexer_compressor_wgate_ || !indexer_compressor_norm_ ||
       !indexer_compressor_ape_loaded_ || !hidden_states.defined() ||
-      (hidden_states.numel() == 0 && !zero_local_sp_shard)) {
+      (hidden_states.numel() == 0 && !zero_local_sp_shard &&
+       !projected_kv.defined())) {
     return torch::Tensor();
   }
 
@@ -3563,12 +3568,18 @@ torch::Tensor DeepseekV4AttentionImpl::build_indexer_topk(
                                   (kv_tokens + std::min(index_topk_, kv_tokens))
                            << " per_call=1 unchanged_score_topk=1";
     }
+    // Preserve the original 64 MiB dispatch boundary and numeric path.
+    // Only the checked BF16-input/FP32-score Prefill path uses larger tiles.
+    constexpr int64_t kPrefillIndexerWorkspaceBytes = 256 * 1024 * 1024;
+    const int64_t workspace_bytes = prefill_bf16_fp32
+                                        ? kPrefillIndexerWorkspaceBytes
+                                        : max_reference_score_bytes;
     return dsv4_tiled_indexer_topk(query,
                                    active_index_kv,
                                    head_weights,
                                    q_abs_start,
                                    index_topk_,
-                                   max_reference_score_bytes,
+                                   workspace_bytes,
                                    prefill_bf16_fp32,
                                    prepare_masks_once);
   }
@@ -4113,6 +4124,14 @@ DeepseekV4AttentionImpl::forward_current_impl(
 
   const dsv4_musa_sp::DeepseekV4SPContext* sp_context =
       (is_prefill || is_chunked_prefill) ? sequence_parallel_context_ : nullptr;
+  const bool pcp_batch =
+      pcp_context_ != nullptr && dsv4_musa_pcp::is_batch(*pcp_context_);
+  if (pcp_batch) {
+    CHECK(sp_context != nullptr);
+    CHECK(is_prefill || is_chunked_prefill);
+    CHECK(!attn_metadata.is_acl_graph && !kernel::musa::is_stream_capturing())
+        << "Per-sequence PCP is eager Prefill only";
+  }
   if (sp_context != nullptr) {
     CHECK_EQ(hidden_states.size(0), sp_context->local_tokens)
         << "DeepSeek-V4 replicated prefill attention expects padded local "
@@ -4261,16 +4280,26 @@ DeepseekV4AttentionImpl::forward_current_impl(
                 : std::get<0>(q_layernorm_->forward(
                       q_down, std::nullopt, q_a_norm_output));
   maybe_sync_attention_stage(layer_id_, "q_layernorm", qr);
-  const int64_t rope_token_count = sp_context == nullptr
-                                       ? projection_hidden_states.size(0)
-                                       : sp_context->total_tokens;
+  const int64_t rope_token_count =
+      pcp_batch ? pcp_context_->batch_layout->total_rows()
+      : sp_context == nullptr ? projection_hidden_states.size(0)
+                              : sp_context->total_tokens;
   const auto rope_tables =
       select_rope_tables(attn_metadata, compress_ratio_, rope_token_count);
   const torch::Tensor& global_cos = rope_tables.first;
   const torch::Tensor& global_sin = rope_tables.second;
   torch::Tensor active_cos = global_cos;
   torch::Tensor active_sin = global_sin;
-  if (sp_context != nullptr) {
+  if (pcp_batch) {
+    active_cos = dsv4_musa_pcp::local_rows_from_global(
+        global_cos, *pcp_context_, /*pad_to_capacity=*/false);
+    active_sin = dsv4_musa_pcp::local_rows_from_global(
+        global_sin, *pcp_context_, /*pad_to_capacity=*/false);
+    if (zero_local_sp_shard) {
+      active_cos = global_cos.narrow(/*dim=*/0, /*start=*/0, /*length=*/1);
+      active_sin = global_sin.narrow(/*dim=*/0, /*start=*/0, /*length=*/1);
+    }
+  } else if (sp_context != nullptr) {
     // Absolute prompt row of this shard's rows (RoPE tables cover the full
     // prompt); plain TP+SP has global_row_start == 0 so behavior is
     // unchanged there.
@@ -4496,8 +4525,40 @@ DeepseekV4AttentionImpl::forward_current_impl(
         pcp_context_ != nullptr && pcp_context_->global_sp.has_value()
             ? pcp_context_->global_sp.value()
             : *sp_context;
-    kv = dsv4_musa_sp::gather_global(
-        dsv4_musa_sp::pad_local(kv, gather_context), gather_context);
+    constexpr int64_t kShortPcpKvGatherMinRows = 2048;
+    constexpr int64_t kShortPcpKvGatherMaxRows = 4096;
+    const bool short_pcp_kv_gather =
+        pcp_context_ != nullptr && pcp_context_->global_sp.has_value() &&
+        gather_context.world_size == 8 &&
+        gather_context.total_tokens >= kShortPcpKvGatherMinRows &&
+        gather_context.total_tokens < kShortPcpKvGatherMaxRows &&
+        gather_context.local_tokens * gather_context.world_size ==
+            gather_context.total_tokens &&
+        gather_context.local_valid_tokens == gather_context.local_tokens &&
+        kv.scalar_type() == torch::kBFloat16 &&
+        !kernel::musa::is_stream_capturing();
+    if (pcp_batch) {
+      kv = dsv4_musa_pcp::gather_batch_global(
+          dsv4_musa_sp::pad_local(kv, *sp_context), *pcp_context_);
+    } else if (short_pcp_kv_gather) {
+      auto* musa_group =
+          dynamic_cast<ProcessGroupImpl*>(gather_context.process_group);
+      CHECK(musa_group != nullptr);
+      torch::Tensor local_kv = dsv4_musa_sp::pad_local(kv, gather_context);
+      std::vector<int64_t> gathered_shape = local_kv.sizes().vec();
+      gathered_shape.insert(gathered_shape.begin(), gather_context.world_size);
+      torch::Tensor gathered =
+          torch::empty(gathered_shape, local_kv.options());
+      musa_group->allgather_on_compute_stream(local_kv, gathered);
+      kv = gathered.flatten(/*start_dim=*/0, /*end_dim=*/1)
+               .narrow(/*dim=*/0, /*start=*/0, gather_context.total_tokens);
+      LOG_FIRST_N(INFO, 2)
+          << "[DSV4_SHORT_KV_GATHER_COMPUTE_STREAM] rows="
+          << gather_context.total_tokens;
+    } else {
+      kv = dsv4_musa_sp::gather_global(
+          dsv4_musa_sp::pad_local(kv, gather_context), gather_context);
+    }
     maybe_sync_attention_stage(layer_id_, "sp_kv_all_gather", kv);
   }
 
@@ -4521,7 +4582,8 @@ DeepseekV4AttentionImpl::forward_current_impl(
               << " bt_shape=" << tensor_sizes_string(swa_block_table)
               << " bt_prefix=" << tensor_i64_prefix(swa_block_table);
   }
-  if (pcp_context_ != nullptr && !pcp_context_->global_sp.has_value() &&
+  if (pcp_context_ != nullptr && !pcp_batch &&
+      !pcp_context_->global_sp.has_value() &&
       ori_kv.defined() && (is_prefill || is_chunked_prefill)) {
     kv = dsv4_musa_pcp::relay_kv(kv, *pcp_context_);
   }
@@ -4569,15 +4631,42 @@ DeepseekV4AttentionImpl::forward_current_impl(
         /*dim=*/0, /*start=*/0, /*length=*/total_tokens));
     graph_decode_kv_seq_lens.add_(1);
   }
-  auto query_ranges = build_query_ranges(attn_metadata, total_tokens);
-  if (sp_context != nullptr) {
-    // Scheduler metadata still describes the global prefill.  Attention on
-    // each TP rank only owns the valid (unpadded) rows of its local shard.
-    query_ranges = {{0, sp_context->local_valid_tokens}};
+  std::vector<std::pair<int64_t, int64_t>> query_ranges;
+  std::vector<int64_t> pcp_query_absolute_starts;
+  if (pcp_batch) {
+    const auto& layout = *pcp_context_->batch_layout;
+    query_ranges.assign(layout.spans().size(), {0, 0});
+    pcp_query_absolute_starts.resize(layout.spans().size(), 0);
+    const auto local_spans = layout.rank_spans(pcp_context_->cp_rank,
+                                               sp_context->rank);
+    CHECK(local_spans.has_value());
+    for (const auto& span : *local_spans) {
+      const size_t sequence = static_cast<size_t>(span.sequence_id);
+      query_ranges[sequence] = {span.local_begin,
+                                span.local_begin + span.length};
+      pcp_query_absolute_starts[sequence] = span.absolute_begin;
+    }
+  } else {
+    query_ranges = build_query_ranges(attn_metadata, total_tokens);
+    if (sp_context != nullptr) {
+      // Scheduler metadata still describes the global prefill. Attention on
+      // each TP rank only owns the valid (unpadded) rows of its local shard.
+      query_ranges = {{0, sp_context->local_valid_tokens}};
+    }
   }
   std::vector<std::pair<int64_t, int64_t>> compression_query_ranges =
       query_ranges;
-  if (sp_context != nullptr) {
+  if (pcp_batch) {
+    compression_query_ranges.clear();
+    compression_query_ranges.reserve(pcp_context_->batch_layout->spans().size());
+    const size_t cp_rank = static_cast<size_t>(pcp_context_->cp_rank);
+    for (const auto& span : pcp_context_->batch_layout->spans()) {
+      const int64_t rows = cp_rank == 0 ? span.front_rows
+                                       : span.length - span.front_rows;
+      compression_query_ranges.emplace_back(span.group_offsets[cp_rank],
+                                              span.group_offsets[cp_rank] + rows);
+    }
+  } else if (sp_context != nullptr) {
     compression_query_ranges = {{0, sp_context->total_tokens}};
   }
   const bool graph_has_one_sequence_kv =
@@ -4613,6 +4702,13 @@ DeepseekV4AttentionImpl::forward_current_impl(
       compact_spec_verify_single || compact_spec_verify_multi;
   auto kv_lens =
       build_kv_lens(attn_metadata, query_ranges.size(), query_ranges);
+  if (pcp_batch) {
+    CHECK_EQ(kv_lens.size(), pcp_context_->batch_layout->spans().size());
+    for (const auto& span : pcp_context_->batch_layout->spans()) {
+      CHECK_EQ(kv_lens[static_cast<size_t>(span.sequence_id)],
+               span.cached + span.length);
+    }
+  }
 
   if (compact_spec_verify_multi &&
       dsv4_runtime_option<DeepseekV4Env::DYNAMIC_SHORT_GRAPH_KEYS>().is_one()) {
@@ -4717,7 +4813,7 @@ DeepseekV4AttentionImpl::forward_current_impl(
         compact_spec_verify && total_tokens > 1);
   const bool apply_sparse_indexer_attention =
       effective_use_indexer_attention &&
-      (!is_prefill || query_ranges.size() <= 1 ||
+      (!is_prefill || query_ranges.size() <= 1 || pcp_batch ||
        dsv4_musa_multi_sequence_indexer_prefill_enabled());
   if (compress_ratio_ == 4 && dsv4_musa_mate_fused_dsa_trace_enabled()) {
     LOG(INFO) << "[DSV4_MATE_ROUTE] layer=" << layer_id_
@@ -5378,7 +5474,7 @@ DeepseekV4AttentionImpl::forward_current_impl(
   const bool use_joint_sp_compressor_projection =
       use_compressed_attention && effective_use_indexer_attention &&
       (is_prefill || is_chunked_prefill) && sp_context != nullptr &&
-      query_ranges.size() == 1 &&
+      (query_ranges.size() == 1 || pcp_batch) &&
       sp_joint_compressor_projection_weight_.defined();
   if (use_joint_sp_compressor_projection) {
     const int64_t main_width = compressor_coff_ * head_dim_;
@@ -5395,8 +5491,11 @@ DeepseekV4AttentionImpl::forward_current_impl(
                       sp_joint_compressor_projection_weight_.scalar_type()))
             : kernel::matmul(params);
     CHECK_EQ(packed_local.size(1), 2 * main_width + 2 * indexer_width);
-    auto packed_global = dsv4_musa_sp::gather_global(
-        dsv4_musa_sp::pad_local(packed_local, *sp_context), *sp_context);
+    auto padded_local = dsv4_musa_sp::pad_local(packed_local, *sp_context);
+    auto packed_global =
+        pcp_batch
+            ? dsv4_musa_pcp::gather_batch_group(padded_local, *pcp_context_)
+            : dsv4_musa_sp::gather_global(padded_local, *sp_context);
     joint_main_kv_projection = packed_global.slice(
         /*dim=*/1, /*start=*/0, /*end=*/main_width);
     joint_main_score_projection = packed_global.slice(
@@ -5413,6 +5512,29 @@ DeepseekV4AttentionImpl::forward_current_impl(
         << "DeepSeek-V4 MUSA SP main/indexer compressor projections share "
            "one GEMM and one collective.";
   }
+  if (pcp_batch && use_compressed_attention &&
+      !use_joint_sp_compressor_projection) {
+    // Project each rank's own rows once, then gather the projections in CP
+    // group order. Every rank compresses each sequence's full group half,
+    // including sequences for which that rank owns no Attention query rows.
+    // Supplying projected slices below avoids per-sequence SP collectives.
+    const auto project_group = [&](auto& projection) {
+      torch::Tensor local =
+          zero_local_sp_shard
+              ? torch::empty({0, projection->weight().size(0)},
+                             compression_hidden_states.options().dtype(
+                                 projection->weight().scalar_type()))
+              : projection->forward(compression_hidden_states);
+      return dsv4_musa_pcp::gather_batch_group(
+          dsv4_musa_sp::pad_local(local, *sp_context), *pcp_context_);
+    };
+    joint_main_kv_projection = project_group(compressor_wkv_);
+    joint_main_score_projection = project_group(compressor_wgate_);
+    if (effective_use_indexer_attention) {
+      joint_indexer_kv_projection = project_group(indexer_compressor_wkv_);
+      joint_indexer_score_projection = project_group(indexer_compressor_wgate_);
+    }
+  }
   if (use_compressed_attention && (is_prefill || is_chunked_prefill)) {
     // A new request can enter through chunked prefill (DSpark requires the
     // chunked flag). Detect its first chunk from the global compression span:
@@ -5424,7 +5546,9 @@ DeepseekV4AttentionImpl::forward_current_impl(
       starts_new_chunked_prefill = true;
       for (size_t seq_idx = 0; seq_idx < kv_lens.size(); ++seq_idx) {
         const auto& range = compression_query_ranges[seq_idx];
-        const int64_t compression_tokens = range.second - range.first;
+        const int64_t compression_tokens =
+            pcp_batch ? pcp_context_->batch_layout->spans()[seq_idx].length
+                      : range.second - range.first;
         if (compression_tokens <= 0 || kv_lens[seq_idx] != compression_tokens) {
           starts_new_chunked_prefill = false;
           break;
@@ -5477,15 +5601,25 @@ DeepseekV4AttentionImpl::forward_current_impl(
     int64_t rope_offset = pcp_context_ != nullptr && pcp_context_->cp_rank == 1
                               ? pcp_context_->front_rows / compress_ratio_
                               : 0;
+    const auto batch_compressed_spans =
+        pcp_batch ? pcp_context_->batch_layout->compressed_spans(compress_ratio_)
+                  : std::nullopt;
+    if (pcp_batch) {
+      CHECK(batch_compressed_spans.has_value());
+    }
     for (size_t seq_idx = 0; seq_idx < query_ranges.size(); ++seq_idx) {
       const int64_t q_start = compression_query_ranges[seq_idx].first;
       const int64_t q_end = compression_query_ranges[seq_idx].second;
       const int64_t q_len = std::max<int64_t>(q_end - q_start, 0);
       const int64_t global_chunk_rows =
-          pcp_context_ != nullptr ? pcp_context_->total_rows : q_len;
+          pcp_batch ? pcp_context_->batch_layout->spans()[seq_idx].length
+          : pcp_context_ != nullptr ? pcp_context_->total_rows : q_len;
+      const int64_t sequence_front_rows =
+          pcp_batch ? pcp_context_->batch_layout->spans()[seq_idx].front_rows
+          : pcp_context_ != nullptr ? pcp_context_->front_rows : 0;
       const int64_t group_row_start =
           pcp_context_ != nullptr && pcp_context_->cp_rank == 1
-              ? pcp_context_->front_rows
+              ? sequence_front_rows
               : 0;
       const int64_t cached_prefix_tokens =
           (is_chunked_prefill && seq_idx < kv_lens.size()
@@ -5494,6 +5628,17 @@ DeepseekV4AttentionImpl::forward_current_impl(
           group_row_start;
       const int64_t compressed_blocks = dsv4_prefill_compressed_rows(
           cached_prefix_tokens, q_len, compress_ratio_);
+      if (pcp_batch) {
+        const auto& span = batch_compressed_spans->at(seq_idx);
+        rope_offset = span.output_offset +
+                      (pcp_context_->cp_rank == 0
+                           ? 0
+                           : span.split_block - span.first_block);
+        const int64_t expected_blocks =
+            pcp_context_->cp_rank == 0 ? span.split_block - span.first_block
+                                       : span.end_block - span.split_block;
+        CHECK_EQ(compressed_blocks, expected_blocks);
+      }
       torch::Tensor cos_slice;
       torch::Tensor sin_slice;
       if (compressed_blocks > 0 && compressed_cos.defined() &&
@@ -5509,15 +5654,31 @@ DeepseekV4AttentionImpl::forward_current_impl(
             /*start=*/rope_offset,
             /*end=*/rope_offset + compressed_blocks);
       }
+      if (pcp_batch && compressed_blocks > 0) {
+        CHECK(cos_slice.defined() && sin_slice.defined())
+            << "Per-sequence PCP needs the exact compressed RoPE row slice";
+      }
       rope_offset += compressed_blocks;
       if (q_end <= q_start) {
         continue;
       }
       torch::Tensor hidden_seq =
-          sp_context == nullptr
+          pcp_batch
+              ? compression_hidden_states.slice(
+                    /*dim=*/0,
+                    /*start=*/query_ranges[seq_idx].first,
+                    /*end=*/query_ranges[seq_idx].second)
+          : sp_context == nullptr
               ? compression_hidden_states.slice(
                     /*dim=*/0, /*start=*/q_start, /*end=*/q_end)
               : compression_hidden_states;
+      const auto sequence_projection = [&](const torch::Tensor& projection) {
+        if (!pcp_batch || !projection.defined()) {
+          return projection;
+        }
+        return projection.narrow(/*dim=*/0, /*start=*/q_start,
+                                  /*length=*/q_len);
+      };
       int32_t prefix_snapshot_state_id = -1;
       int64_t prefix_snapshot_tokens = 0;
       if (seq_idx < prefix_snapshot_rows) {
@@ -5531,8 +5692,8 @@ DeepseekV4AttentionImpl::forward_current_impl(
                                     seq_idx,
                                     prefix_snapshot_tokens,
                                     cached_prefix_tokens,
-                                    joint_main_kv_projection,
-                                    joint_main_score_projection);
+                                    sequence_projection(joint_main_kv_projection),
+                                    sequence_projection(joint_main_score_projection));
       if (cmp_seq.defined() && cmp_seq.numel() > 0) {
         maybe_sync_attention_stage(layer_id_, "prefill_compress_seq", cmp_seq);
         prefill_compressed_by_seq[seq_idx] = cmp_seq;
@@ -5552,8 +5713,8 @@ DeepseekV4AttentionImpl::forward_current_impl(
                                               seq_idx,
                                               prefix_snapshot_tokens,
                                               cached_prefix_tokens,
-                                              joint_indexer_kv_projection,
-                                              joint_indexer_score_projection);
+                                              sequence_projection(joint_indexer_kv_projection),
+                                              sequence_projection(joint_indexer_score_projection));
         if (use_paged_indexer_cache) {
           if (index_seq.defined() && index_seq.numel() > 0) {
             indexer_to_cache.push_back(index_seq);
@@ -5570,11 +5731,11 @@ DeepseekV4AttentionImpl::forward_current_impl(
       if (prefix_snapshot_state_id >= 0) {
         if (pcp_context_ != nullptr) {
           const int64_t chunk_start =
-              kv_lens[seq_idx] - pcp_context_->total_rows;
+              kv_lens[seq_idx] - global_chunk_rows;
           CHECK_GT(prefix_snapshot_tokens, chunk_start);
           CHECK_LE(prefix_snapshot_tokens, kv_lens[seq_idx]);
           const int32_t snapshot_owner =
-              prefix_snapshot_tokens <= chunk_start + pcp_context_->front_rows
+              prefix_snapshot_tokens <= chunk_start + sequence_front_rows
                   ? 0
                   : 1;
           // Only the group containing the retained boundary produces this
@@ -5644,7 +5805,23 @@ DeepseekV4AttentionImpl::forward_current_impl(
                                    /*start=*/0,
                                    /*end=*/cmp_all.size(0))
                              : cmp_slot_mapping;
-      if (pcp_context_ != nullptr) {
+      if (pcp_batch) {
+        cmp_all = dsv4_musa_pcp::exchange_batch_compressed_rows(
+            cmp_all, valid_slots, compress_ratio_, *pcp_context_);
+        const auto spans =
+            pcp_context_->batch_layout->compressed_spans(compress_ratio_);
+        CHECK(spans.has_value());
+        for (const auto& span : *spans) {
+          const size_t sequence = static_cast<size_t>(span.sequence_id);
+          torch::Tensor sequence_compressed = cmp_all.narrow(
+              /*dim=*/0, /*start=*/span.output_offset,
+              /*length=*/span.end_block - span.first_block);
+          prefill_compressed_by_seq[sequence] = sequence_compressed;
+          if (retain_compressed_history) {
+            compressor_kv_history_[sequence] = sequence_compressed;
+          }
+        }
+      } else if (pcp_context_ != nullptr) {
         cmp_all = dsv4_musa_pcp::exchange_rows_global_slots(
             cmp_all, valid_slots, *pcp_context_);
         CHECK_EQ(prefill_compressed_by_seq.size(), 1);
@@ -5671,7 +5848,10 @@ DeepseekV4AttentionImpl::forward_current_impl(
                                          /*start=*/0,
                                          /*end=*/index_all.size(0))
                                    : index_slot_mapping;
-      if (pcp_context_ != nullptr) {
+      if (pcp_batch) {
+        index_all = dsv4_musa_pcp::exchange_batch_compressed_rows(
+            index_all, valid_index_slots, /*ratio=*/4, *pcp_context_);
+      } else if (pcp_context_ != nullptr) {
         index_all = dsv4_musa_pcp::exchange_rows_global_slots(
             index_all, valid_index_slots, *pcp_context_);
       }
@@ -6182,7 +6362,7 @@ DeepseekV4AttentionImpl::forward_current_impl(
           return dsv4_runtime_option<DeepseekV4Env::FUSED_PAGED_SAS>().is_one();
         }();
     const bool use_paged_decode_attention =
-        dspark_block_size_ == 0 && !use_current_prefill_kv &&
+        !pcp_batch && dspark_block_size_ == 0 && !use_current_prefill_kv &&
         !effective_use_indexer_attention &&
         dsv4_musa_paged_dense_decode_enabled() &&
         dsv4_musa_fused_dense_decode_enabled();
@@ -6190,16 +6370,21 @@ DeepseekV4AttentionImpl::forward_current_impl(
     // materializing the complete dense SWA history unless a fallback path
     // actually needs it.
     const bool defer_swa_gather_for_mate =
-        !use_current_prefill_kv && effective_use_indexer_attention &&
+        !pcp_batch && !use_current_prefill_kv && effective_use_indexer_attention &&
         (query_ranges.size() <= 1 ||
          dsv4_musa_mate_fused_dsa_multi_sequence_enabled()) &&
         mate_cmp_cache.defined() && mate_swa_cache.defined() &&
         cmp_block_table.defined() && swa_block_table.defined();
     if (use_current_prefill_kv) {
-      kv_seq =
-          sp_context == nullptr
+      if (pcp_batch) {
+        const auto& span = pcp_context_->batch_layout->spans()[seq_idx];
+        kv_seq = kv.narrow(/*dim=*/0, /*start=*/span.packed_start,
+                           /*length=*/span.length).squeeze(1);
+      } else {
+        kv_seq = sp_context == nullptr
               ? kv.slice(/*dim=*/0, /*start=*/q_start, /*end=*/q_end).squeeze(1)
               : kv.squeeze(1);
+      }
     } else if (!use_paged_decode_attention && !defer_swa_gather_for_mate &&
                !use_fused_paged_sas) {
       kv_seq = gather_cache(ori_kv,
@@ -6208,6 +6393,9 @@ DeepseekV4AttentionImpl::forward_current_impl(
                             kv_lens[seq_idx]);
       maybe_sync_attention_stage(layer_id_, "gather_swa_cache", kv_seq);
       if (!kv_seq.defined()) {
+        CHECK(!pcp_batch)
+            << "Per-sequence PCP cannot replace missing cached history with "
+               "only the current rank's query rows";
         kv_seq =
             kv.slice(/*dim=*/0, /*start=*/q_start, /*end=*/q_end).squeeze(1);
       }
@@ -6929,7 +7117,8 @@ DeepseekV4AttentionImpl::forward_current_impl(
     torch::Tensor cmp_extra_physical_indices;
     const int64_t seq_q_len = q_end - q_start;
     const int64_t q_abs_start =
-        use_current_prefill_kv
+        pcp_batch ? pcp_query_absolute_starts[seq_idx]
+        : use_current_prefill_kv
             ? (sp_context == nullptr
                    ? 0
                    : sp_context->global_row_start + sp_context->local_offset)
@@ -7198,9 +7387,16 @@ DeepseekV4AttentionImpl::forward_current_impl(
                 << " cmp_block_table=" << cmp_block_table.defined()
                 << " swa_block_table=" << swa_block_table.defined();
     }
+    // A PCP rank can own an early/interior slice of a request, even a single
+    // row at a rank boundary. The scalar decode ABI derives SWA from the final
+    // request KV length, not q_abs_start. Until a per-row causal prefill ABI is
+    // wired, keep this batch on the existing causal local-prefill path below.
+    // This can cost performance, but must not expose future SWA rows merely
+    // because a newly split sequence happens to fit a decode kernel shape.
     const bool allow_mate_sparse_attention =
-        query_ranges.size() <= 1 ||
-        dsv4_musa_mate_fused_dsa_multi_sequence_enabled();
+        !pcp_batch &&
+        (query_ranges.size() <= 1 ||
+         dsv4_musa_mate_fused_dsa_multi_sequence_enabled());
     // MATE has no causal mask between rows of a compact speculative verify
     // block. Recompute each row independently with its effective KV length;
     // otherwise a later proposal can affect an earlier target token.
@@ -7669,6 +7865,8 @@ DeepseekV4AttentionImpl::forward_current_impl(
                               kv_lens[seq_idx]);
         maybe_sync_attention_stage(layer_id_, "gather_swa_cache", kv_seq);
         if (!kv_seq.defined()) {
+          CHECK(!pcp_batch)
+              << "Per-sequence PCP requires this request's complete KV view";
           kv_seq =
               kv.slice(/*dim=*/0, /*start=*/q_start, /*end=*/q_end).squeeze(1);
         }

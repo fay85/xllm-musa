@@ -193,6 +193,9 @@ void KernelConfig::from_json(const JsonReader& json) {
 #if defined(USE_MUSA)
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_musa_fp8_skinny_gemm);
 #endif
+#if defined(USE_MUSA)
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_musa_fp8_skinny_gemm);
+#endif
 }
 
 void KernelConfig::append_config_json(

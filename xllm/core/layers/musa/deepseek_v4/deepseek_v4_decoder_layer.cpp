@@ -22,9 +22,11 @@ limitations under the License.
 #include <string_view>
 
 #include "core/common/flash_comm1_context.h"
+#include "core/framework/parallel_state/musa_process_group.h"
 #include "core/kernels/musa/deepseek_v4_hc_policy.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/common/dsa_metadata.h"
+#include "core/layers/musa/deepseek_v4/deepseek_v4_execution_limits.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_gate_policy.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_hc_tiled_prefill.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_pd_reduce_scatter_policy.h"
@@ -32,6 +34,10 @@ limitations under the License.
 
 namespace xllm {
 namespace layer {
+
+namespace {
+constexpr int64_t kShortMoeGatherMaxRows = 4096;
+}  // namespace
 
 DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
     const ModelContext& context,
@@ -264,7 +270,26 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   const bool skip_sp_moe_gather =
       dsv4_runtime_option<DeepseekV4Env::SP_SKIP_MOE_ALLGATHER>().is_one() &&
       sequence_parallel_context_ != nullptr;
-  if (sequence_parallel_context_ != nullptr && !skip_sp_moe_gather) {
+  const bool batch_pcp =
+      pcp_context_ != nullptr && dsv4_musa_pcp::is_batch(*pcp_context_);
+  const bool batch_moe_reduce_scatter =
+      batch_pcp && pcp_context_->batch_moe_rank_sp.has_value() &&
+      (input_params.meta.batch_forward_type.is_prefill() ||
+       input_params.meta.batch_forward_type.is_chunked_prefill()) &&
+      ffn_input.scalar_type() == torch::kBFloat16;
+  if (batch_moe_reduce_scatter) {
+    CHECK(!skip_sp_moe_gather);
+    const auto& sp = pcp_context_->group_sp.value();
+    // HC padding may be nonzero. Only real rows participate as input; the
+    // gather pads again with zeros before running the token-wise MoE.
+    ffn_input = dsv4_musa_pcp::gather_batch_rank_major(
+        ffn_input.narrow(/*dim=*/0, /*start=*/0, sp.local_valid_tokens),
+        *pcp_context_);
+  } else if (batch_pcp) {
+    CHECK(!skip_sp_moe_gather);
+    // All expert shards must consume the same sequence-major token order.
+    ffn_input = dsv4_musa_pcp::gather_batch_global(ffn_input, *pcp_context_);
+  } else if (sequence_parallel_context_ != nullptr && !skip_sp_moe_gather) {
     const dsv4_musa_sp::DeepseekV4SPContext& sp = *sequence_parallel_context_;
     CHECK_EQ(ffn_input.size(0), sp.local_tokens)
         << "DeepSeek-V4 SP MoE input has unexpected local token rows";
@@ -272,13 +297,39 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
         pcp_context_ != nullptr && pcp_context_->global_sp.has_value()
             ? pcp_context_->global_sp.value()
             : sp;
-    ffn_input = dsv4_musa_sp::gather_global(ffn_input, gather_context);
+    // Match the qualified short-row PCP path. Long/chunked rendezvous and
+    // other model or asynchronous gather callers retain their old contract.
+    const bool short_pcp_gather =
+        pcp_context_ != nullptr && pcp_context_->global_sp.has_value() &&
+        gather_context.world_size == kDsv4PrefillReduceWorldSize &&
+        gather_context.total_tokens >= kDsv4PrefillReduceMinRows &&
+        gather_context.total_tokens < kShortMoeGatherMaxRows &&
+        gather_context.local_tokens * gather_context.world_size ==
+            gather_context.total_tokens &&
+        ffn_input.scalar_type() == torch::kBFloat16;
+    if (short_pcp_gather) {
+      auto* musa_group =
+          dynamic_cast<ProcessGroupImpl*>(gather_context.process_group);
+      CHECK(musa_group != nullptr);
+      torch::Tensor local_input = ffn_input.contiguous();
+      auto gathered_shape = local_input.sizes().vec();
+      gathered_shape.insert(gathered_shape.begin(), gather_context.world_size);
+      torch::Tensor gathered =
+          torch::empty(gathered_shape, local_input.options());
+      musa_group->allgather_on_compute_stream(local_input, gathered);
+      ffn_input = gathered.flatten(/*start_dim=*/0, /*end_dim=*/1);
+      LOG_FIRST_N(INFO, 2)
+          << "[DSV4_SHORT_MOE_GATHER_COMPUTE_STREAM] rows="
+          << gather_context.total_tokens;
+    } else {
+      ffn_input = dsv4_musa_sp::gather_global(ffn_input, gather_context);
+    }
   }
   if (pcp_context_ != nullptr) {
     CHECK(!skip_sp_moe_gather);
     // Experts remain sharded over the full eight-rank world. All expert
     // groups must reduce the same global token rows, not different CP halves.
-    if (!pcp_context_->global_sp.has_value()) {
+    if (!batch_pcp && !pcp_context_->global_sp.has_value()) {
       ffn_input = dsv4_musa_pcp::relay_kv(ffn_input, *pcp_context_);
     }
   }
@@ -299,9 +350,14 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
                            : global_input_ids.reshape({-1});
     }
     if (pcp_context_ != nullptr) {
-      flat_input_ids = pcp_context_->global_input_ids;
+      flat_input_ids = batch_moe_reduce_scatter
+                           ? pcp_context_->batch_moe_rank_sp->global_input_ids
+                           : pcp_context_->global_input_ids;
       CHECK(flat_input_ids.defined());
-      CHECK_EQ(flat_input_ids.numel(), pcp_context_->total_rows);
+      CHECK_EQ(flat_input_ids.numel(),
+               batch_moe_reduce_scatter
+                   ? pcp_context_->batch_moe_rank_sp->total_tokens
+                   : pcp_context_->total_rows);
     }
     const int64_t token_count = flat_input_ids.size(0);
     const int64_t hidden_rows = ffn_input_2d.size(0);
@@ -329,6 +385,15 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
       gate_->forward(ffn_input_2d, gate_input_ids, batch_gate_verify);
   std::optional<dsv4_musa_sp::DeepseekV4SPContext> global_moe_context;
   const dsv4_musa_sp::DeepseekV4SPContext* reduce_scatter_context = nullptr;
+  if (batch_moe_reduce_scatter) {
+    reduce_scatter_context = &pcp_context_->batch_moe_rank_sp.value();
+    CHECK_EQ(ffn_input_2d.size(0), reduce_scatter_context->total_tokens);
+    LOG_FIRST_N(INFO, 4)
+        << "[DSV4_PCP_BATCH_MOE_RANK_RS] valid_rows=" << pcp_context_->total_rows
+        << " transport_rows=" << reduce_scatter_context->total_tokens
+        << " local_rows=" << reduce_scatter_context->local_tokens
+        << " rank=" << reduce_scatter_context->rank;
+  }
   if (sequence_parallel_context_ != nullptr && pcp_context_ == nullptr &&
       dsv4_pd_reduce_scatter_enabled()) {
     const auto& sp = *sequence_parallel_context_;
@@ -344,7 +409,8 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
       reduce_scatter_context = &sp;
     }
   }
-  if (pcp_context_ != nullptr && sequence_parallel_context_ != nullptr &&
+  if (pcp_context_ != nullptr && !batch_pcp &&
+      sequence_parallel_context_ != nullptr &&
       dsv4_pd_reduce_scatter_enabled()) {
     const auto& sp = *sequence_parallel_context_;
     ProcessGroup* group = pcp_context_->moe_group;
