@@ -79,7 +79,7 @@ def verify_assets(rendered, bindings):
     require_sha(Path(rendered["rank_binary"]), rendered["rank_binary_sha256"])
     require_sha(Path(preinit["so"]), preinit["sha256"])
     require_sha(Path(rendered["model"]) / "tokenizer.json", preinit["tokenizer_sha256"])
-    if rendered["profile_name"] == "A_P_16K_FOUR_ROWS":
+    if rendered["profile_name"] in {"A_P_16K_FOUR_ROWS", "A_P_16K_FOUR_ROWS_SHARED_QDQ"}:
         record = json.loads((HERE / "four_row_indexer_binding.json").read_text())
         provider = Path(bindings["INDEXER_AOT_DIR"])
         for name, expected in record["combined_provider_sha256"].items():
