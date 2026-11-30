@@ -204,6 +204,18 @@ class DeepseekV41AttentionProjection final {
       low = kernel::musa::deepseek_v4_wo_a_m1(
           value.contiguous(), grouped_weight, torch::Tensor{});
       CHECK(low.defined()) << "Validated V4.1 wo_a M1 contract was rejected";
+    } else if (value.size(0) > 1 && groups_ == 1 &&
+               util::get_bool_env("XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK", true)) {
+      low = torch::linear(value.squeeze(1), weights_[5])
+                .view({value.size(0), 1, output_rank_});
+      LOG_FIRST_N(INFO, 4) << "V41_VERIFY_WOA_Q6_NO_REPACK backend=linear rows="
+                           << value.size(0);
+    } else if (value.size(0) > 1 && groups_ > 1 &&
+               util::get_bool_env("XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK", true)) {
+      low = torch::bmm(value.transpose(0, 1), grouped_weight.transpose(1, 2))
+                .transpose(0, 1);
+      LOG_FIRST_N(INFO, 4) << "V41_VERIFY_WOA_Q6_NO_REPACK backend=bmm rows="
+                           << value.size(0) << " groups=" << groups_;
     } else {
       low = torch::einsum("tgd,grd->tgr", {value, grouped_weight});
     }
@@ -217,6 +229,18 @@ class DeepseekV41AttentionProjection final {
                               const torch::Tensor& table) const {
     const torch::Tensor query =
         q_b_.forward(qr).view({qr.size(0), heads_, head_dim_});
+    static const bool query_rope_warp_inplace =
+        util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_ROPE_WARP_INPLACE", true);
+    if (query_rope_warp_inplace && query.size(0) > 48 &&
+        query.size(0) <= kDeepseekV41PrefillMaxRows && heads_ == 64 &&
+        head_dim_ == 512 && table.size(1) == 64 && query.is_contiguous() &&
+        positions.is_contiguous() && table.is_contiguous() &&
+        query.scalar_type() == torch::kBFloat16) {
+      kernel::musa::deepseek_v41_query_tail_inplace(query, positions, table);
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_QUERY_ROPE_WARP_INPLACE rows="
+                           << query.size(0) << " heads=" << heads_;
+      return query;
+    }
     return rope(query, positions, table, /*inverse=*/false);
   }
 

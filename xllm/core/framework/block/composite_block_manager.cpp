@@ -100,11 +100,11 @@ bool leaf_participates_in_prefix_cache(BlockType type,
       return !instance_is_decode;
     case BlockType::EMBEDDING:
       return false;
-    // TODO(V4.1): Enable only after C1/C2 composite classification and restore
-    // are implemented. Neither role may mount a partial TOKEN prefix.
+    // V4.1 TOKEN prefix cache (SWA + C1 + C2): enabled on PREFILL/MIX only so
+    // PD DECODE never mounts stale local prefix blocks before P's RDMA PULL.
     case BlockType::C1:
     case BlockType::C2:
-      return false;
+      return !instance_is_decode;
   }
   // Fail loudly on unhandled BlockType. Falling back to false would silently
   // disable prefix cache for the new leaf across both P and D, and every
@@ -406,9 +406,20 @@ CompositeBlockManager::classify_leaf_combination(const LeafMap& leaves) {
   };
   const bool has_kv = has_prefix(BlockType::KV);
   const bool has_swa = has_prefix(BlockType::SWA);
+  const bool has_c1 = has_prefix(BlockType::C1);
+  const bool has_c2 = has_prefix(BlockType::C2);
   const bool has_c4 = has_prefix(BlockType::C4);
   const bool has_c128 = has_prefix(BlockType::C128);
   const bool has_linear = has_prefix(BlockType::LINEAR);
+
+  if (has_c1 || has_c2) {
+    CHECK(has_c1 && has_c2)
+        << "SWA_TOKEN requires both C1 and C2 with prefix cache on; "
+        << "got C1=" << has_c1 << " C2=" << has_c2;
+    CHECK(!has_kv && !has_linear && !has_c4 && !has_c128)
+        << "SWA_TOKEN must carry only SWA + C1 + C2 prefix-cache leaves";
+    return LeafCombination::SWA_TOKEN;
+  }
 
   // SWA_COMPRESSED requires C4 + C128 to make sense (a compressed shape with
   // only one granularity is not a shape we ship). SWA is optional here on
@@ -452,11 +463,17 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
   size_t cacheable_tokens =
       std::min(seq->kv_cache_tokens_num(), seq->tokens().size());
   size_t cache_unit_size = 0;
-  if (combination_ == LeafCombination::SWA_COMPRESSED) {
-    BlockManager* c128_leaf = leaf_of(BlockType::C128);
-    CHECK(c128_leaf != nullptr);
-    cacheable_tokens = publishable_tokens(*seq, *c128_leaf);
-    cache_unit_size = c128_leaf->block_size();
+  const bool is_swa_grouped =
+      combination_ == LeafCombination::SWA_COMPRESSED ||
+      combination_ == LeafCombination::SWA_TOKEN;
+  if (is_swa_grouped) {
+    BlockManager* coarse_leaf =
+        combination_ == LeafCombination::SWA_TOKEN
+            ? leaf_of(BlockType::C2)
+            : leaf_of(BlockType::C128);
+    CHECK(coarse_leaf != nullptr);
+    cacheable_tokens = publishable_tokens(*seq, *coarse_leaf);
+    cache_unit_size = coarse_leaf->block_size();
     CHECK_GT(cache_unit_size, 0u);
 
     // A DSV4 prefix is restorable only at a complete compressed-cache unit.
@@ -494,7 +511,7 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
     if (blocks == nullptr || blocks->empty()) {
       continue;
     }
-    const size_t num_full = combination_ == LeafCombination::SWA_COMPRESSED
+    const size_t num_full = is_swa_grouped
                                 ? cacheable_tokens / block_size
                                 : publishable_tokens(*seq, leaf) / block_size;
     size_t cached = kv.num_cached_blocks(type);
@@ -503,8 +520,7 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
       continue;
     }
 
-    if (combination_ == LeafCombination::SWA_COMPRESSED &&
-        type == BlockType::SWA) {
+    if (is_swa_grouped && type == BlockType::SWA) {
       const size_t blocks_per_unit = cache_unit_size / block_size;
       const size_t blocks_per_window =
           static_cast<size_t>(leaf.options().swa_blocks_per_seq());
@@ -864,19 +880,21 @@ TrimOutcome trim_flat_kv_linear(std::vector<ProbeResult> probes) {
   return out;
 }
 
-// SWA_COMPRESSED: cross-leaf min -> prompt/C128 clamp -> SWA tail-continuity
-// (fallback in C128 steps) -> per-leaf trim.
+// SWA_COMPRESSED / SWA_TOKEN: cross-leaf min -> prompt/unit clamp -> SWA
+// tail-continuity (fallback in coarse-unit steps) -> per-leaf trim.
 TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
-                                size_t prompt_tokens) {
+                                size_t prompt_tokens,
+                                BlockType coarse_type = BlockType::C128,
+                                size_t min_uncached_tokens = 1) {
   TrimOutcome out;
   size_t c128_block_size = 0;
   for (const auto& p : probes) {
-    if (p.type == BlockType::C128) {
+    if (p.type == coarse_type) {
       c128_block_size = p.block_size;
     }
   }
   CHECK_GT(c128_block_size, 0u)
-      << "SWA_COMPRESSED trim requires a C128 leaf with non-zero block_size";
+      << "SWA grouped trim requires coarse leaf with non-zero block_size";
 
   size_t safe_hit_tokens = std::numeric_limits<size_t>::max();
   for (const auto& p : probes) {
@@ -884,11 +902,13 @@ TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
   }
   safe_hit_tokens = (safe_hit_tokens / c128_block_size) * c128_block_size;
 
-  // A forward pass must retain at least one C128 unit to compute. Clamp an
-  // exact prompt hit before validating the SWA window, because the window at
-  // the full-prompt boundary can be valid while the preceding window has
-  // already been evicted.
-  const size_t max_prefix_tokens = prompt_tokens == 0 ? 0 : prompt_tokens - 1;
+  // Retain at least `min_uncached_tokens` to compute (1 for SWA_COMPRESSED;
+  // 512 for V4.1 SWA_TOKEN when bounded prefill replay skips late layers
+  // 21..39 on intermediate chunks, guaranteeing late layers never read skipped
+  // pre-hit SWA slots).
+  const size_t guard_tail = std::max<size_t>(1, min_uncached_tokens);
+  const size_t max_prefix_tokens =
+      prompt_tokens > guard_tail ? prompt_tokens - guard_tail : 0;
   safe_hit_tokens =
       (std::min(safe_hit_tokens, max_prefix_tokens) / c128_block_size) *
       c128_block_size;
@@ -983,6 +1003,15 @@ size_t CompositeBlockManager::probe_hit_tokens_for_sequence(Sequence* seq) {
     case LeafCombination::SWA_COMPRESSED:
       trimmed = trim_swa_compressed(std::move(probes), seq->tokens().size());
       break;
+    case LeafCombination::SWA_TOKEN: {
+      const char* br = std::getenv("XLLM_DSV41_BOUNDED_PREFILL_REPLAY");
+      const size_t min_tail = (br != nullptr && br[0] == '1' && br[1] == '\0')
+                                  ? 512u
+                                  : 1u;
+      trimmed = trim_swa_compressed(
+          std::move(probes), seq->tokens().size(), BlockType::C2, min_tail);
+      break;
+    }
     case LeafCombination::UNSUPPORTED:
       return 0;
   }
@@ -1021,6 +1050,15 @@ void CompositeBlockManager::allocate_shared_for_sequence(
     case LeafCombination::SWA_COMPRESSED:
       trimmed = trim_swa_compressed(std::move(probes), seq->tokens().size());
       break;
+    case LeafCombination::SWA_TOKEN: {
+      const char* br = std::getenv("XLLM_DSV41_BOUNDED_PREFILL_REPLAY");
+      const size_t min_tail = (br != nullptr && br[0] == '1' && br[1] == '\0')
+                                  ? 512u
+                                  : 1u;
+      trimmed = trim_swa_compressed(
+          std::move(probes), seq->tokens().size(), BlockType::C2, min_tail);
+      break;
+    }
     case LeafCombination::UNSUPPORTED:
       return;
   }
@@ -1043,7 +1081,8 @@ void CompositeBlockManager::allocate_shared_for_sequence(
       }
       break;
     }
-    case LeafCombination::SWA_COMPRESSED: {
+    case LeafCombination::SWA_COMPRESSED:
+    case LeafCombination::SWA_TOKEN: {
       for (ProbeResult& probe : trimmed.to_mount) {
         kv_state.mount_composite_shared(probe.type, std::move(probe.blocks));
       }
@@ -1093,6 +1132,7 @@ void CompositeBlockManager::cache_for_sequence(Sequence* seq,
       break;
     }
     case LeafCombination::SWA_COMPRESSED:
+    case LeafCombination::SWA_TOKEN:
     case LeafCombination::UNSUPPORTED:
       break;
   }

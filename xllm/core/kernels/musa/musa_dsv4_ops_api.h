@@ -53,6 +53,10 @@ torch::Tensor deepseek_v41_partition_linear(const torch::Tensor& input,
                                             const std::string& bmm_so_path,
                                             int64_t max_partial_bytes);
 
+torch::Tensor deepseek_v41_shared_swiglu_qdq(const torch::Tensor& gate,
+                                             const torch::Tensor& up,
+                                             double limit);
+
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_block32_qdq(
     const torch::Tensor& input);
 

@@ -23,6 +23,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/layers/musa/deepseek_v41/csa2_attention.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -208,12 +209,31 @@ class DeepseekV41PagedAttention final {
         (static_verify || partitioned)
             ? query_positions
             : torch::arange(query.size(0), indices_options) + previous;
-    const torch::Tensor desired = positions.unsqueeze(-1) - window_ + 1 +
-                                  torch::arange(window_, indices_options);
-    const torch::Tensor relative = static_verify
-                                       ? desired - dynamic_previous + window_
-                                       : desired - previous + window_;
-    torch::Tensor picks = torch::where(desired.ge(window_floor), relative, -1);
+    const bool fused_prefill_picks =
+        partitioned && !static_verify && positions.is_contiguous() &&
+        query.size(0) > 48 && query.size(0) <= kDeepseekV41PrefillMaxRows &&
+        (!compressed_picks.has_value() || compressed_picks->is_contiguous()) &&
+        util::get_bool_env("XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS", true);
+    torch::Tensor picks;
+    if (fused_prefill_picks) {
+      picks = kernel::musa::deepseek_v41_swa_prefill_sparse_picks(
+          positions,
+          compressed_picks,
+          previous,
+          window_floor,
+          window_,
+          rows.size(0),
+          compressed_kv.has_value() ? compressed_kv->size(0) : 0);
+      LOG_FIRST_N(INFO, 3) << "V41_PREFILL_MATE_FUSED_SPARSE_PICKS rows="
+                           << query.size(0) << " columns=" << picks.size(1);
+    } else {
+      const torch::Tensor desired = positions.unsqueeze(-1) - window_ + 1 +
+                                    torch::arange(window_, indices_options);
+      const torch::Tensor relative = static_verify
+                                         ? desired - dynamic_previous + window_
+                                         : desired - previous + window_;
+      picks = torch::where(desired.ge(window_floor), relative, -1);
+    }
     if (compressed_kv.has_value()) {
       const torch::Tensor& compressed = compressed_kv.value();
       const torch::Tensor& extra = compressed_picks.value();
@@ -227,18 +247,26 @@ class DeepseekV41PagedAttention final {
       CHECK_EQ(compressed.size(1), cache_.size(2));
       CHECK_EQ(extra.dim(), 2);
       CHECK_EQ(extra.size(0), query.size(0));
-      const torch::Tensor valid =
-          extra.ge(0).logical_and(extra.lt(compressed.size(0)));
-      const torch::Tensor mapped =
-          torch::where(valid, extra.to(torch::kInt64) + rows.size(0), -1);
-      picks = torch::cat({picks, mapped}, -1);
+      if (!fused_prefill_picks) {
+        const torch::Tensor valid =
+            extra.ge(0).logical_and(extra.lt(compressed.size(0)));
+        const torch::Tensor mapped =
+            torch::where(valid, extra.to(torch::kInt64) + rows.size(0), -1);
+        picks = torch::cat({picks, mapped}, -1);
+      }
       rows = torch::cat({rows, compressed}, 0);
     }
     // Always read before committing this chunk, including M=1. The oldest
     // ring candidate overwritten by a decode token is outside its window.
+    const auto run_sparse = [&](const torch::Tensor& q,
+                                const torch::Tensor& indices) {
+      return fused_prefill_picks
+                 ? attention_.forward_prepared(q, rows, indices, sink)
+                 : attention_.forward(q, rows, indices, sink);
+    };
     torch::Tensor result;
     if (query.size(0) <= kDeepseekV41PrefillTileRows) {
-      result = attention_.forward(query, rows, picks, sink);
+      result = run_sparse(query, picks);
     } else {
       CHECK(!static_verify);
       // All slices read the same pre-commit SWA and compressed rows. The
@@ -247,10 +275,8 @@ class DeepseekV41PagedAttention final {
       deepseek_v41_for_each_prefill_tile(
           query.size(0), [&](int64_t start, int64_t count) {
             result.narrow(0, start, count)
-                .copy_(attention_.forward(query.narrow(0, start, count),
-                                          rows,
-                                          picks.narrow(0, start, count),
-                                          sink));
+                .copy_(run_sparse(query.narrow(0, start, count),
+                                  picks.narrow(0, start, count)));
           });
     }
     if (static_verify) {

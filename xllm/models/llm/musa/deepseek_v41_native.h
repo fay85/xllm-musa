@@ -202,7 +202,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         std::getenv("XLLM_DSV41_TARGET_MATE_SPARSE_SO");
     const bool query_partition =
         util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false);
-    CHECK(!query_partition || (is_pd_prefill_mode() && replicated_attention_ &&
+    CHECK(!query_partition || (is_prefill_role_mode() && replicated_attention_ &&
                                target_sparse_library != nullptr))
         << "Query partition requires an exclusively PD Prefill role and H64 "
            "target library; draft H8 and auxiliary-state capture are unchanged";
@@ -316,7 +316,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     prefill_row_limit_ =
         std::max(selected_rows, layer::kDeepseekV41PrefillTileRows);
     CHECK(prefill_row_limit_ == layer::kDeepseekV41PrefillTileRows ||
-          (is_pd_prefill_mode() && bounded_replay_ &&
+          (is_prefill_role_mode() && bounded_replay_ &&
            util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) &&
            !owner_attention_ && !deep_ep_ll_))
         << "Wide prefill requires the C1 PD P query-partition replay path";
@@ -989,7 +989,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       hidden = output.hidden_states;
     }
     if (bounded_replay_ && native_dspark_ && model_->output_row_offset() > 0) {
-      CHECK(is_pd_prefill_mode() && !batched && !params.is_spec_verify);
+      CHECK(is_prefill_role_mode() && !batched && !params.is_spec_verify);
       CHECK_EQ(hidden.size(0) + model_->output_row_offset(), tokens.numel());
       CHECK(output.aux_hidden_states.defined());
       CHECK_EQ(output.aux_hidden_states.size(0), hidden.size(0));
@@ -1064,6 +1064,14 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const auto& config = DisaggPDConfig::get_instance();
     return config.enable_disagg_pd() && !config.enable_pd_ooc() &&
            config.instance_role() == "PREFILL";
+  }
+
+  static bool is_single_node_prefill_only() {
+    return util::get_bool_env("XLLM_DSV41_SINGLE_NODE_PREFILL_ONLY", false);
+  }
+
+  static bool is_prefill_role_mode() {
+    return is_pd_prefill_mode() || is_single_node_prefill_only();
   }
 
   struct PendingVerification {
@@ -1365,28 +1373,28 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
              util::get_bool_env("XLLM_DSV41_PREFILL_WIDE_SWA_COMMIT", false))
          << 26);
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_SLICED_ROPE", false) ||
-          (is_pd_prefill_mode() &&
+          (is_prefill_role_mode() &&
            !util::get_bool_env("XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE", false)));
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_PARALLEL_SWIGLU", false) ||
-          is_pd_prefill_mode());
+          is_prefill_role_mode());
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_WIDE_SWA_COMMIT", false) ||
-          (is_pd_prefill_mode() &&
+          (is_prefill_role_mode() &&
            util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false)));
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_GATE_BF16_FP32", false) ||
-          is_pd_prefill_mode())
+          is_prefill_role_mode())
         << "Prefill gate projection is an independent P-only policy";
     CHECK(
         !util::get_bool_env("XLLM_DSV41_PREFILL_SHARED_ROW_PARTITION", false) ||
-        (is_pd_prefill_mode() && tp_size() == 8 && ep_size() == 8 &&
+        (is_prefill_role_mode() && tp_size() == 8 && ep_size() == 8 &&
          !owner_attention_ &&
          !util::get_bool_env("XLLM_DSV41_SHARED_EXPERT_TP", false)))
         << "Shared token partition requires P TP8/EP8 with full shared weights";
     CHECK(
         !util::get_bool_env("XLLM_DSV41_PREFILL_VALID_PREFIX_SWIGLU", false) ||
-        is_pd_prefill_mode())
+        is_prefill_role_mode())
         << "Prefill valid-prefix SwiGLU is an independent P-only policy";
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false) ||
-          (is_pd_prefill_mode() && tp_size() == 8 && ep_size() == 8 &&
+          (is_prefill_role_mode() && tp_size() == 8 && ep_size() == 8 &&
            expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT &&
            util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) &&
            util::get_bool_env("XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY", false) &&
@@ -1402,23 +1410,23 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false))
         << "P context KV partition requires partitioned prefill residuals";
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_COMPACT_EXPERTS", false) ||
-          (is_pd_prefill_mode() &&
+          (is_prefill_role_mode() &&
            util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false)))
         << "P compact expert dispatch requires partitioned prefill residuals";
     CHECK(!util::get_bool_env(
               "XLLM_DSV41_PREFILL_COMPRESSOR_PROJECTION_PARTITION", false) ||
-          (is_pd_prefill_mode() &&
+          (is_prefill_role_mode() &&
            util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false)))
         << "P compressor projection partition requires partitioned residuals";
     CHECK(!util::get_bool_env("XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY", false) ||
-          (is_pd_prefill_mode() && tp_size() == 8 && ep_size() == 8))
+          (is_prefill_role_mode() && tp_size() == 8 && ep_size() == 8))
         << "TP-only native communicator candidate requires P TP8/EP8";
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE", false) ||
-          is_pd_prefill_mode())
+          is_prefill_role_mode())
         << "Prefill RoPE table kernel is an independent P-only policy";
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) ||
           (replicated_attention_ && tp_size() == 8 && ep_size() == 8 &&
-           !owner_attention_ && !full_decode_graph_ && is_pd_prefill_mode()))
+           !owner_attention_ && !full_decode_graph_ && is_prefill_role_mode()))
         << "Query partition is Prefill-only, replicated H64, TP8/EP8; "
            "D target/draft and KV ownership remain unchanged";
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_CUSTOM_ALLREDUCE", false) ||
@@ -1577,15 +1585,15 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       const auto& pd = DisaggPDConfig::get_instance();
       const auto& sched = SchedulerConfig::get_instance();
       const auto& cache = KVCacheConfig::get_instance();
-      CHECK(enabled && is_pd_prefill_mode() && native_dspark_ &&
+      CHECK(enabled && is_prefill_role_mode() && native_dspark_ &&
             !owner_attention_ && !full_decode_graph_ && tp_group_ != nullptr &&
-            tp_size() == 8 && pd.kv_cache_transfer_mode() == "PULL");
+            tp_size() == 8 &&
+            (!is_pd_prefill_mode() || pd.kv_cache_transfer_mode() == "PULL"));
       CHECK(sched.enable_chunked_prefill() &&
             !sched.enable_schedule_overlap() &&
             sched.max_seqs_per_batch() == 1 &&
             !ProfileConfig::get_instance().enable_profile_token_budget());
-      CHECK(!cache.enable_prefix_cache() &&
-            !cache.enable_in_batch_prefix_cache());
+      CHECK(!cache.enable_in_batch_prefix_cache());
       CHECK_LE(ParallelConfig::get_instance().kv_split_size_effective(), 1);
       CHECK_EQ(args_.window_size(), 128);
       CHECK_GT(sched.max_tokens_per_chunk_for_prefill(),
@@ -1608,7 +1616,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       }
     }
     if (enabled && !args_.layers_to_capture().empty()) {
-      CHECK(is_pd_prefill_mode() && native_dspark_ && !owner_attention_ &&
+      CHECK(is_prefill_role_mode() && native_dspark_ && !owner_attention_ &&
             !full_decode_graph_);
       CHECK_EQ(args_.window_size(), 128);
       CHECK(args_.layers_to_capture() == std::vector<int32_t>({37, 38, 39}))
@@ -1734,7 +1742,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     attention.prefill_sliced_rope =
         util::get_bool_env("XLLM_DSV41_PREFILL_SLICED_ROPE", false);
     attention.prefill_query_only =
-        is_pd_prefill_mode() &&
+        is_prefill_role_mode() &&
         util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_ONLY", false);
     attention.prefill_context_kv_partition =
         util::get_bool_env("XLLM_DSV41_PREFILL_CONTEXT_KV_PARTITION", false);

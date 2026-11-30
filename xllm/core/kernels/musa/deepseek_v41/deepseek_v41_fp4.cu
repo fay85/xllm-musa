@@ -28,6 +28,22 @@ namespace xllm::kernel::musa {
 namespace {
 
 // Official act_quant: max(abs(x), 1e-4) / 448, then ceil to a power of two.
+__device__ __forceinline__ c10::BFloat16 qdq_group32(float value, float& scale) {
+  float maximum = fabsf(value);
+#pragma unroll
+  for (int32_t delta = 16; delta > 0; delta /= 2) {
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
+  }
+  const float raw_scale = fmaxf(maximum, 1.0e-4f) * (1.0f / 448.0f);
+  const uint32_t bits = __float_as_uint(raw_scale);
+  const int32_t exponent = static_cast<int32_t>((bits >> 23) & 255u) - 127 +
+                           ((bits & 0x7fffffu) != 0);
+  scale = ldexpf(1.0f, exponent);
+  const c10::Float8_e4m3fn quantized =
+      scaled_fp8_conversion<false, c10::Float8_e4m3fn>(value, scale);
+  return static_cast<c10::BFloat16>(static_cast<float>(quantized) * scale);
+}
+
 // V4's group128 quantizer clamps AFTER division, so it cannot be reused as is.
 __global__ void block32_qdq_kernel(const c10::BFloat16* input,
                                    c10::BFloat16* output,
@@ -40,23 +56,32 @@ __global__ void block32_qdq_kernel(const c10::BFloat16* input,
   }
   const int64_t index = group * 32 + lane;
   const float value = static_cast<float>(input[index]);
-  float maximum = fabsf(value);
-#pragma unroll
-  for (int32_t delta = 16; delta > 0; delta /= 2) {
-    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
-  }
-  const float raw_scale = fmaxf(maximum, 1.0e-4f) * (1.0f / 448.0f);
-  const uint32_t bits = __float_as_uint(raw_scale);
-  const int32_t exponent = static_cast<int32_t>((bits >> 23) & 255u) - 127 +
-                           ((bits & 0x7fffffu) != 0);
-  const float scale = ldexpf(1.0f, exponent);
-  const c10::Float8_e4m3fn quantized =
-      scaled_fp8_conversion<false, c10::Float8_e4m3fn>(value, scale);
-  output[index] =
-      static_cast<c10::BFloat16>(static_cast<float>(quantized) * scale);
+  float scale;
+  output[index] = qdq_group32(value, scale);
   if (lane == 0) {
     scales[group] = scale;
   }
+}
+
+__global__ void shared_swiglu_qdq_kernel(const c10::BFloat16* gate,
+                                         const c10::BFloat16* up,
+                                         c10::BFloat16* output,
+                                         int64_t groups,
+                                         float limit) {
+  const int64_t group = static_cast<int64_t>(blockIdx.x) * 4 + threadIdx.y;
+  if (group >= groups) {
+    return;
+  }
+  const int64_t index = group * 32 + threadIdx.x;
+  float gate_value = static_cast<float>(gate[index]);
+  float up_value = static_cast<float>(up[index]);
+  gate_value = gate_value > limit ? limit : gate_value;
+  up_value = up_value < -limit ? -limit : up_value;
+  up_value = up_value > limit ? limit : up_value;
+  const c10::BFloat16 activation = static_cast<c10::BFloat16>(
+      gate_value / (1.0f + expf(-gate_value)) * up_value);
+  float scale;
+  output[index] = qdq_group32(static_cast<float>(activation), scale);
 }
 
 __device__ __forceinline__ float fp4_value(uint8_t nibble) {
@@ -225,6 +250,33 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_block32_qdq(
       groups);
   check_musa_kernel_launch("V4.1 block32 activation QDQ");
   return {output, scales};
+}
+
+torch::Tensor deepseek_v41_shared_swiglu_qdq(const torch::Tensor& gate,
+                                             const torch::Tensor& up,
+                                             double limit) {
+  check_input(gate);
+  check_input(up);
+  CHECK_EQ(gate.device(), up.device());
+  CHECK_EQ(gate.sizes(), up.sizes());
+  CHECK_GT(limit, 0.0);
+  CHECK(std::isfinite(limit));
+  const torch::DeviceGuard guard(gate.device());
+  torch::Tensor output = torch::empty_like(gate);
+  const int64_t groups = gate.numel() / 32;
+  if (groups != 0) {
+    shared_swiglu_qdq_kernel<<<static_cast<uint32_t>((groups + 3) / 4),
+                               dim3(32, 4),
+                               0,
+                               current_musa_stream(gate.device())>>>(
+        gate.data_ptr<c10::BFloat16>(),
+        up.data_ptr<c10::BFloat16>(),
+        output.data_ptr<c10::BFloat16>(),
+        groups,
+        static_cast<float>(limit));
+    check_musa_kernel_launch("V4.1 shared SwiGLU block32 QDQ");
+  }
+  return output;
 }
 
 torch::Tensor deepseek_v41_packed_fp4_gemv(const torch::Tensor& input,

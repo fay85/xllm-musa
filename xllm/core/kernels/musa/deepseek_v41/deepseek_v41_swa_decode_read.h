@@ -50,4 +50,14 @@ deepseek_v41_swa_verify_read(const torch::Tensor& cache,
                              const std::optional<torch::Tensor>& compressed,
                              const std::optional<torch::Tensor>& extra);
 
+// MATE sparse indices in final int32, padded and masked form.
+torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
+    const torch::Tensor& positions,
+    const std::optional<torch::Tensor>& extra,
+    int64_t previous,
+    int64_t floor,
+    int64_t window,
+    int64_t compressed_start,
+    int64_t compressed_rows);
+
 }  // namespace xllm::kernel::musa

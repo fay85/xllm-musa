@@ -132,6 +132,8 @@ size_t prefetch_unit_size(CompositeBlockManager::LeafCombination combination,
   BlockType unit_type = BlockType::KV;
   if (combination == CompositeBlockManager::LeafCombination::SWA_COMPRESSED) {
     unit_type = BlockType::C128;
+  } else if (combination == CompositeBlockManager::LeafCombination::SWA_TOKEN) {
+    unit_type = BlockType::C2;
   } else if (combination ==
              CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) {
     unit_type = BlockType::LINEAR;
@@ -338,6 +340,7 @@ StoragePrefetchRequest build_prefetch_request(
     case CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR:
       return build_flat_kv_linear_prefetch_request(sequence);
     case CompositeBlockManager::LeafCombination::SWA_COMPRESSED:
+    case CompositeBlockManager::LeafCombination::SWA_TOKEN:
       return build_swa_compressed_prefetch_request(
           sequence,
           leaves.at(BlockType::SWA).leaf->options().swa_blocks_per_seq());
@@ -446,6 +449,7 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
       case CompositeBlockManager::LeafCombination::FLAT_KV:
       case CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR:
       case CompositeBlockManager::LeafCombination::SWA_COMPRESSED:
+      case CompositeBlockManager::LeafCombination::SWA_TOKEN:
         break;
       case CompositeBlockManager::LeafCombination::UNSUPPORTED:
         CHECK(!options_.enable_prefix_cache())
@@ -856,7 +860,9 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
   // D2H, then publish it to Host/Store. FLAT_KV_LINEAR remains unsupported by
   // the hierarchy manager until that ownership and transfer protocol exists.
   if (composite->leaf_combination() ==
-      CompositeBlockManager::LeafCombination::SWA_COMPRESSED) {
+          CompositeBlockManager::LeafCombination::SWA_COMPRESSED ||
+      composite->leaf_combination() ==
+          CompositeBlockManager::LeafCombination::SWA_TOKEN) {
     composite->cache_full_blocks_for_sequence(sequence);
     collect_offload_pairs(sequence);
   }
@@ -1041,11 +1047,16 @@ HostCacheRestorePoint HierarchyBlockManagerPool::select_host_cache_restore(
   const int32_t dp_rank = BlockManagerPool::get_dp_rank(sequence);
   const auto* composite =
       static_cast<const CompositeBlockManager*>(block_managers_[dp_rank].get());
+  const auto comb = composite->leaf_combination();
   const bool is_swa_compressed =
-      composite->leaf_combination() ==
-      CompositeBlockManager::LeafCombination::SWA_COMPRESSED;
+      comb == CompositeBlockManager::LeafCombination::SWA_COMPRESSED ||
+      comb == CompositeBlockManager::LeafCombination::SWA_TOKEN;
   const BlockType unit_type =
-      is_swa_compressed ? BlockType::C128 : BlockType::KV;
+      comb == CompositeBlockManager::LeafCombination::SWA_COMPRESSED
+          ? BlockType::C128
+          : (comb == CompositeBlockManager::LeafCombination::SWA_TOKEN
+                 ? BlockType::C2
+                 : BlockType::KV);
   const auto unit_leaf = composite->leaf_entries().find(unit_type);
   CHECK(unit_leaf != composite->leaf_entries().end());
   const size_t copy_unit_tokens = unit_leaf->second.leaf->block_size();

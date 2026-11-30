@@ -274,6 +274,16 @@ class DeepseekV41Indexer final {
     blocks.masked_fill_(block_ids.eq(latest.unsqueeze(-1)),
                         std::numeric_limits<float>::infinity());
     const int64_t count = std::min(topk_blocks, blocks.size(1));
+    if (scores.size(0) > 6 && count == blocks.size(1) &&
+        util::get_bool_env("XLLM_DSV41_PREFILL_INDEXER_ALL_BLOCKS", true)) {
+      LOG_FIRST_N(INFO, 2) << "V41_PREFILL_INDEXER_ALL_BLOCKS rows="
+                           << scores.size(0) << " blocks=" << count;
+      return blocks.gt(-std::numeric_limits<float>::infinity())
+          .unsqueeze(-1)
+          .expand({scores.size(0), blocks.size(1), block_size})
+          .reshape({scores.size(0), -1})
+          .narrow(-1, 0, width);
+    }
     const torch::Tensor indices =
         torch::argsort(blocks, /*stable=*/true, /*dim=*/-1, /*descending=*/true)
             .narrow(-1, 0, count);
