@@ -15,6 +15,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 namespace xllm::kernel::musa {
 
@@ -49,6 +50,30 @@ deepseek_v41_swa_verify_read(const torch::Tensor& cache,
                              int64_t window,
                              const std::optional<torch::Tensor>& compressed,
                              const std::optional<torch::Tensor>& extra);
+
+// Single-launch batched verification reader across B requests (1..64) with
+// per_req_q (1..6) consecutive positions each. Produces contiguous packed rows
+// [B * rows_per_req, width], prepared int32 picks [B * per_req_q, padded_stride]
+// with per-request row offsets baked in, and commit slots [B * per_req_q].
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_swa_verify_read_batched(
+    const torch::Tensor& cache,
+    const torch::Tensor& current_kv,
+    const torch::Tensor& table,
+    const torch::Tensor& positions,
+    int64_t window,
+    const std::vector<torch::Tensor>& compressed_views,
+    const std::optional<torch::Tensor>& extra_batched);
+
+// Single-launch batched noncausal draft reader across B requests (1..64).
+// Produces packed rows [B * (window + q), width] and prepared int32 picks
+// [B * q, padded_stride] with per-request row offsets baked in.
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_draft_read_batched(
+    const torch::Tensor& cache,
+    const torch::Tensor& current_kv,
+    const torch::Tensor& table,
+    const torch::Tensor& previous_context,
+    int64_t window);
 
 // MATE sparse indices in final int32, padded and masked form.
 torch::Tensor deepseek_v41_swa_prefill_sparse_picks(

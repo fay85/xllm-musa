@@ -956,16 +956,34 @@ TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
   out.to_mount.reserve(probes.size());
   for (auto& p : probes) {
     const size_t target_len = safe_hit_tokens / p.block_size;
+    ProbeResult drop = {p.type,
+                        p.leaf,
+                        /*blocks=*/{},
+                        /*block_size=*/p.block_size};
     if (p.blocks.size() > target_len) {
-      ProbeResult drop = {p.type,
-                          p.leaf,
-                          /*blocks=*/{},
-                          /*block_size=*/p.block_size};
       drop.blocks.reserve(p.blocks.size() - target_len);
       for (size_t i = target_len; i < p.blocks.size(); ++i) {
         drop.blocks.emplace_back(std::move(p.blocks[i]));
       }
       p.blocks.resize(target_len);
+    }
+    // For SWA, only the trailing sliding-window blocks are ever read after a
+    // prefix hit; drop earlier out-of-window aliases immediately so they stay
+    // evictable (ref_count==1) in LinearStatePrefixCache while keeping logical
+    // positions sparse with invalid placeholders.
+    if (p.type == BlockType::SWA && p.leaf != nullptr) {
+      const size_t tail_required =
+          static_cast<size_t>(p.leaf->options().swa_blocks_per_seq());
+      if (tail_required > 0 && target_len > tail_required) {
+        const size_t drop_end = target_len - tail_required;
+        for (size_t i = 0; i < drop_end; ++i) {
+          if (p.blocks[i].is_valid()) {
+            drop.blocks.emplace_back(std::move(p.blocks[i]));
+          }
+        }
+      }
+    }
+    if (!drop.blocks.empty()) {
       out.to_drop.emplace_back(std::move(drop));
     }
     out.to_mount.emplace_back(std::move(p));

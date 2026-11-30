@@ -24,6 +24,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_score.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_topk.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/feed_forward.h"
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
@@ -196,6 +197,15 @@ class DeepseekV41Indexer final {
     check_scores(scores, visible);
     CHECK_GT(topk, 0);
     torch::DeviceGuard guard(scores.device());
+    static const bool enable_native_radix_topk =
+        util::get_bool_env("XLLM_DSV41_NATIVE_RADIX_TOPK", true);
+    if (enable_native_radix_topk && scores.size(1) > 0 && topk <= 1024) {
+      LOG_FIRST_N(INFO, 2) << "V41_NATIVE_RADIX_TOPK queries=" << scores.size(0)
+                           << " width=" << scores.size(1) << " topk=" << topk
+                           << " has_cand=" << candidates.has_value();
+      return kernel::musa::deepseek_v41_indexer_select_native(
+          scores, visible, topk, candidates);
+    }
     if (!score_aot_directory_.empty() && scores.size(1) > 0 &&
         scores.size(1) <= max_select_width_) {
       return kernel::musa::deepseek_v41_indexer_select(
@@ -252,6 +262,17 @@ class DeepseekV41Indexer final {
     const int64_t width = scores.size(1);
     if (width == 0) {
       return torch::empty_like(scores, scores.options().dtype(torch::kBool));
+    }
+    static const bool enable_native_candidates =
+        util::get_bool_env("XLLM_DSV41_NATIVE_CANDIDATES", true);
+    if (enable_native_candidates &&
+        (width + block_size - 1) / block_size <= 4096) {
+      LOG_FIRST_N(INFO, 2) << "V41_NATIVE_CANDIDATES queries=" << scores.size(0)
+                           << " width=" << width
+                           << " topk_blocks=" << topk_blocks
+                           << " block_size=" << block_size;
+      return kernel::musa::deepseek_v41_indexer_candidates_native(
+          scores, visible, topk_blocks, block_size);
     }
     const int64_t padding = (block_size - width % block_size) % block_size;
     const torch::Tensor padded =

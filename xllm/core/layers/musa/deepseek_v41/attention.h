@@ -552,6 +552,139 @@ class DeepseekV41Attention final {
                               int64_t len) {
       return tensor.defined() ? tensor.narrow(0, off, len) : torch::Tensor{};
     };
+    static const bool enable_batched_sparse_attn =
+        util::get_bool_env("XLLM_DSV41_BATCHED_SPARSE_ATTN", true);
+    bool all_static_zero_floor =
+        enable_batched_sparse_attn && config_.verify_fused_swa_read &&
+        !config_.sparse_library_path.empty() && hidden.size(0) <= 512;
+    if (all_static_zero_floor) {
+      for (int64_t row = 0; row < num_reqs; ++row) {
+        if (runtime[row].decode_capacity <= 0 ||
+            runtime[row].swa_replay_start != 0) {
+          all_static_zero_floor = false;
+          break;
+        }
+      }
+    }
+    if (all_static_zero_floor) {
+      LOG_FIRST_N(INFO, 2)
+          << "V41_BATCHED_SPARSE_ATTN layer=" << config_.layer
+          << " mode=" << static_cast<int>(config_.mode)
+          << " reqs=" << num_reqs << " per_req_q=" << per_req_q;
+      std::vector<torch::Tensor> comp_views;
+      std::optional<torch::Tensor> all_extra;
+      if (config_.mode != DeepseekV41AttentionMode::SWA) {
+        if (config_.mode == DeepseekV41AttentionMode::FULL ||
+            indexer_ != nullptr) {
+          std::vector<torch::Tensor> dummy(num_reqs);
+          run_batched_streams(
+              hidden.device(),
+              num_reqs,
+              {&hidden, &positions, &rope_table, &qr, &pre_comp_values,
+               &pre_comp_scores, &pre_index_query, &pre_head_weights,
+               &swa_table, &key_table, &index_table, &cache.swa, &cache.key,
+               &cache.index},
+              [&](int64_t row) -> torch::Tensor {
+                CHECK_GE(context_lengths[row], per_req_q);
+                const int64_t off = row * per_req_q;
+                prepare_compressed_for_request(
+                    hidden.narrow(0, off, per_req_q),
+                    positions.narrow(0, off, per_req_q),
+                    rope_table,
+                    cache,
+                    table_row(swa_table, row),
+                    table_row(key_table, row),
+                    table_row(index_table, row),
+                    context_lengths[row],
+                    runtime[row],
+                    qr.narrow(0, off, per_req_q),
+                    opt_slice(pre_index_query, off, per_req_q),
+                    opt_slice(pre_head_weights, off, per_req_q),
+                    opt_slice(pre_comp_values, off, per_req_q),
+                    opt_slice(pre_comp_scores, off, per_req_q));
+                return runtime[row].topk;
+              },
+              dummy);
+          const c10::Stream main_stream =
+              c10::musa::getCurrentMUSAStream(hidden.device().index()).unwrap();
+          const c10::impl::VirtualGuardImpl stream_impl(hidden.device().type());
+          for (int64_t row = 0; row < num_reqs; ++row) {
+            auto& rt = runtime[row];
+            if (rt.key_read.has_value()) {
+              const torch::Tensor km = rt.key_read->materialize();
+              if (km.defined()) {
+                stream_impl.recordDataPtrOnStream(km.storage().data_ptr(),
+                                                  main_stream);
+              }
+            }
+            if (rt.index_read.has_value()) {
+              const torch::Tensor im = rt.index_read->materialize();
+              if (im.defined()) {
+                stream_impl.recordDataPtrOnStream(im.storage().data_ptr(),
+                                                  main_stream);
+              }
+            }
+            if (rt.candidates.has_value() && rt.candidates->defined()) {
+              stream_impl.recordDataPtrOnStream(
+                  rt.candidates->storage().data_ptr(), main_stream);
+            }
+          }
+        } else {
+          for (int64_t row = 0; row < num_reqs; ++row) {
+            CHECK_GE(context_lengths[row], per_req_q);
+            const int64_t off = row * per_req_q;
+            prepare_compressed_for_request(
+                hidden.narrow(0, off, per_req_q),
+                positions.narrow(0, off, per_req_q),
+                rope_table,
+                cache,
+                table_row(swa_table, row),
+                table_row(key_table, row),
+                table_row(index_table, row),
+                context_lengths[row],
+                runtime[row],
+                qr.narrow(0, off, per_req_q));
+          }
+        }
+        comp_views.reserve(num_reqs);
+        std::vector<torch::Tensor> per_req_picks;
+        per_req_picks.reserve(num_reqs);
+        for (int64_t row = 0; row < num_reqs; ++row) {
+          auto& rt = runtime[row];
+          CHECK(rt.key_read.has_value());
+          comp_views.push_back(rt.key_read->materialize());
+          const int64_t padding = config_.index_topk - rt.topk.size(1);
+          CHECK_GE(padding, 0);
+          if (padding == 0) {
+            per_req_picks.push_back(rt.topk);
+          } else {
+            per_req_picks.push_back(torch::cat(
+                {rt.topk,
+                 torch::full({per_req_q, padding}, -1, rt.topk.options())},
+                -1));
+          }
+        }
+        all_extra = torch::cat(per_req_picks, 0);
+      }
+      auto [all_rows, all_picks, all_slots] =
+          kernel::musa::deepseek_v41_swa_verify_read_batched(cache.swa,
+                                                             current_kv,
+                                                             swa_table,
+                                                             positions,
+                                                             config_.window,
+                                                             comp_views,
+                                                             all_extra);
+      const torch::Tensor attended =
+          kernel::musa::deepseek_v41_mate_sparse_attention_prepared(
+              query,
+              all_rows,
+              all_picks,
+              weights_.sink,
+              config_.scale,
+              config_.sparse_library_path);
+      kernel::musa::deepseek_v4_scatter_cache(cache.swa, all_slots, current_kv);
+      return projection_.project_output(attended, positions, rope_table);
+    }
     std::vector<torch::Tensor> attention(num_reqs);
     run_batched_streams(
         hidden.device(),
@@ -675,6 +808,26 @@ class DeepseekV41Attention final {
           query, current_kv, swa_table, previous_context, weights_.sink);
       return projection_.project_output(attention, positions, rope_table);
     }
+    static const bool enable_batched_sparse_attn =
+        util::get_bool_env("XLLM_DSV41_BATCHED_SPARSE_ATTN", true);
+    if (enable_batched_sparse_attn && !config_.sparse_library_path.empty() &&
+        hidden.size(0) <= 512) {
+      auto [all_rows, all_picks] =
+          kernel::musa::deepseek_v41_swa_draft_read_batched(swa_cache,
+                                                            current_kv,
+                                                            swa_table,
+                                                            previous_context,
+                                                            config_.window);
+      const torch::Tensor attended =
+          kernel::musa::deepseek_v41_mate_sparse_attention_prepared(
+              query,
+              all_rows,
+              all_picks,
+              weights_.sink,
+              config_.scale,
+              config_.sparse_library_path);
+      return projection_.project_output(attended, positions, rope_table);
+    }
     std::vector<torch::Tensor> parts(num_reqs);
     run_batched_streams(
         hidden.device(),
@@ -710,6 +863,120 @@ class DeepseekV41Attention final {
   }
 
  private:
+  void prepare_compressed_for_request(
+      const torch::Tensor& hidden,
+      const torch::Tensor& positions,
+      const torch::Tensor& rope_table,
+      const DeepseekV41AttentionCache& cache,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& key_table,
+      const torch::Tensor& index_table,
+      int64_t context_length,
+      DeepseekV41AttentionRuntime& shared,
+      const torch::Tensor& qr,
+      const torch::Tensor& pre_index_query = {},
+      const torch::Tensor& pre_head_weights = {},
+      const torch::Tensor& pre_comp_values = {},
+      const torch::Tensor& pre_comp_scores = {}) {
+    if (config_.mode == DeepseekV41AttentionMode::FULL) {
+      publish(hidden,
+              positions,
+              rope_table,
+              cache,
+              swa_table,
+              key_table,
+              index_table,
+              context_length - hidden.size(0),
+              shared,
+              pre_comp_values,
+              pre_comp_scores);
+    }
+    CHECK_EQ(shared.source_layer, config_.source_layer);
+    CHECK_EQ(shared.ratio, config_.ratio);
+    const bool static_decode = shared.decode_capacity > 0;
+    CHECK(static_decode && hidden.size(0) > 0 && hidden.size(0) <= 6);
+    const int64_t committed = shared.decode_capacity / config_.ratio;
+    const std::optional<torch::Tensor> dynamic_visible =
+        std::make_optional(torch::floor_divide(
+            positions.narrow(0, positions.numel() - 1, 1) + 1, config_.ratio));
+    if (!shared.key_read.has_value()) {
+      shared.key_read.emplace(shared.key,
+                              shared.key_table,
+                              committed,
+                              committed,
+                              dynamic_visible);
+      shared.index_read.emplace(shared.index,
+                                shared.index_table,
+                                committed,
+                                committed,
+                                dynamic_visible);
+      shared.materialized_committed = committed;
+    }
+    CHECK_EQ(shared.materialized_committed, committed);
+    if (indexer_) {
+      const bool all_fit =
+          config_.short_context_indexer && committed <= config_.index_topk &&
+          (committed + config_.candidate_block_size - 1) /
+                  config_.candidate_block_size <=
+              config_.candidate_blocks;
+      if (all_fit) {
+        const torch::Tensor visible =
+            torch::floor_divide(positions + 1, config_.ratio);
+        std::optional<torch::Tensor> pool;
+        if (config_.layer > config_.candidate_source &&
+            config_.candidate_source >= 0) {
+          CHECK_EQ(shared.candidates_layer, config_.candidate_source);
+          CHECK(shared.candidates.has_value());
+          pool = shared.candidates;
+        }
+        auto [indices, candidates] = DeepseekV41Indexer::select_all_visible(
+            visible, committed, config_.candidate_block_size, pool);
+        shared.topk = std::move(indices);
+        if (config_.layer == config_.candidate_source) {
+          shared.candidates = std::move(candidates);
+          shared.candidates_layer = config_.layer;
+        }
+      } else {
+        torch::Tensor index_query;
+        torch::Tensor head_weights;
+        if (pre_index_query.defined() && pre_head_weights.defined()) {
+          index_query = pre_index_query;
+          head_weights = pre_head_weights;
+        } else {
+          std::tie(index_query, head_weights) =
+              indexer_->prepare_query(hidden, qr, positions, rope_table);
+        }
+        const torch::Tensor keys = shared.index_read->materialize();
+        const torch::Tensor scores = indexer_->score(
+            index_query, keys, head_weights, positions, committed, config_.ratio);
+        const torch::Tensor visible =
+            torch::floor_divide(positions + 1, config_.ratio);
+        if (config_.layer == config_.candidate_source) {
+          shared.candidates = indexer_->candidates(scores,
+                                                   visible,
+                                                   config_.candidate_blocks,
+                                                   config_.candidate_block_size);
+          shared.candidates_layer = config_.layer;
+        }
+        std::optional<torch::Tensor> pool;
+        if (config_.layer > config_.candidate_source &&
+            config_.candidate_source >= 0) {
+          CHECK_EQ(shared.candidates_layer, config_.candidate_source);
+          CHECK(shared.candidates.has_value());
+          pool = shared.candidates;
+        }
+        shared.topk =
+            indexer_->select(scores, visible, config_.index_topk, pool);
+      }
+      shared.topk_layer = config_.layer;
+    } else {
+      CHECK_GE(shared.topk_layer, config_.source_layer);
+      CHECK_LT(shared.topk_layer, config_.layer);
+      CHECK(shared.topk.defined());
+    }
+    CHECK_EQ(shared.topk.size(0), hidden.size(0));
+  }
+
   torch::Tensor attend_prepared(const torch::Tensor& hidden,
                                 const torch::Tensor& positions,
                                 const torch::Tensor& rope_table,
