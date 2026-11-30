@@ -189,7 +189,9 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
       draft_engine_->estimate_kv_cache_capacity();
 
   if (target_kv_cache_cap.c4_count() > 0 ||
-      target_kv_cache_cap.c128_count() > 0) {
+      target_kv_cache_cap.c128_count() > 0 ||
+      target_kv_cache_cap.c1_count() > 0 ||
+      target_kv_cache_cap.c2_count() > 0) {
     draft_kv_cache_cap.n_blocks() = target_kv_cache_cap.n_blocks();
     return engine_->allocate_kv_cache(target_kv_cache_cap) &&
            draft_engine_->allocate_kv_cache(draft_kv_cache_cap);
