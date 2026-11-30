@@ -1,0 +1,29 @@
+{
+  "provider_base_manifest_sha256": "bd48871566d48f212169c7b4c003058fcd402f5ed16622b20396718a8fadee98",
+  "generated_four_row_manifest_sha256": "ff1fe064981ac8d2909e7ba0af6d41a6edb11d9976a6c569be305cd9fcc38498",
+  "combined_provider_sha256": {
+    "indexer_score.mubin": "adb54028157de387582ff73498512f7477bc3a981d8a8ef629733e48babb1f77",
+    "indexer_score_four_rows.mubin": "1d5737f25855d1d392943de68231158be6627922271712bbee4a2a6759eb3aae",
+    "manifest.json": "dbbf709b40ea5d40b213a94b32ba17ba127a7acecb2edd8dbc2045fd39439542",
+    "select_1024_0.mubin": "c82e76182d3d30e2b7c197c83913b91d2b87ee8ddbb2b0e0462584f3e23cede7",
+    "select_1024_1.mubin": "f2642f896a298ab73986e1207f5f37f173199efd7aa265d0ab0fe55567f480bc",
+    "select_128_0.mubin": "21c2dbbb1aee57b316e2b6f6b05d9f5726bd689714d10dbfeebe944f416e77b7",
+    "select_128_1.mubin": "18fa9ec6caaa162de63126cbcdd275a69210456cce893b36dc126ab177711ecb",
+    "select_16384_0.mubin": "f0afa4b30014d46953722b6f4561491a7a00adceec2e614497313e5de3ed3424",
+    "select_16384_1.mubin": "a2656ffe05f2e5e5248183a6ea7bf7a52aed77e385cca0839313f3ed0d720e19",
+    "select_2048_0.mubin": "a53ec64f83187a772261aac76623b638e88de862b4b87a815e6a5fcd5018db8d",
+    "select_2048_1.mubin": "8eea79c679095b01ce50f857ea2dd869a8f6bd7b264e302f1d6afb57c8f3e9ba",
+    "select_256_0.mubin": "ca06811ad658ae86e25a9ee14808ed13ff441fab3ad8dc187e88201570fc9b39",
+    "select_256_1.mubin": "14acca1922cf9428659dc551db15fcaf6134a0537c87ecdecb5c921bdd40a903",
+    "select_32768_0.mubin": "5e410f8833d46d29271bcafa18aa38924bdf42d9dcfb8621d3ea52ec445cd7d2",
+    "select_32768_1.mubin": "258483eddb8e7a8062ca6e7081b34ae2f9d3de5897e79b3f379bd932859f7bae",
+    "select_4096_0.mubin": "418ba83940989a22b1ae8a08567c1dce09e24498766340d45bd81df1869716a7",
+    "select_4096_1.mubin": "fc14a9720a89eac00169f41bb1bd0dea6220ed63b3a8acd996952b996d100c89",
+    "select_512_0.mubin": "d68f51d7e361726c7faaabb6a30deb30270e232e090de94e8198da8734640f9f",
+    "select_512_1.mubin": "345f4d083f3391662d6ab794088703838cb9ddc0b34b50a1a2803f70458418a4",
+    "select_8192_0.mubin": "157021a7bcd623f704271d4e925af71d854cdb07d8e14eec3c8abd5410889135",
+    "select_8192_1.mubin": "5ca99a517e9ac334c27939474d1f392707ada85752043b5ee9ef382d059e5ac3"
+  },
+  "score_source_sha256": "6d7abf76a2001eecb135fca77273aaa4035b25312f8c2082f4d20a3b40921357",
+  "role_binary_sha256": "332520a0d6755550a509dc9bd56ded8e4d74d7b2a29d9cde29772ea4f8f6a3b0"
+}

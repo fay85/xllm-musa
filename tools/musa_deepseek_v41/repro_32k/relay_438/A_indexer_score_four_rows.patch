@@ -1,0 +1,38 @@
+--- a/xllm/core/kernels/musa/deepseek_v41_indexer_score.cpp
++++ b/xllm/core/kernels/musa/deepseek_v41_indexer_score.cpp
+@@ -12,6 +12,7 @@
+ #include <limits>
+ 
+ #include "core/kernels/musa/musa_aot_kernel.h"
++#include "core/util/env_var.h"
+ 
+ namespace xllm::kernel::musa {
+ 
+@@ -66,6 +67,16 @@
+   // Preserve the original kernel's query tile. Each launch reads the same
+   // committed keys and writes only its contiguous range of output rows.
+   constexpr int64_t kRowsPerScoreLaunch = 512;
++  const bool four_rows = ratio == 2 && query.size(0) >= 128 &&
++      util::get_bool_env("XLLM_DSV41_PREFILL_INDEXER_SCORE_FOUR_ROWS", false);
++  const char* symbol = four_rows ? "indexer_score_four_rows" : "indexer_score";
++  const uint32_t query_tile = four_rows ? 4 : 2;
++  if (four_rows) {
++    LOG_FIRST_N(INFO, 4)
++        << "V41_PREFILL_INDEXER_SCORE_FOUR_ROWS rows=" << query.size(0)
++        << " keys=" << number_keys;
++  }
++
+   for (int64_t start = 0; start < query.size(0); start += kRowsPerScoreLaunch) {
+     const int64_t rows = std::min(kRowsPerScoreLaunch, query.size(0) - start);
+     int32_t number_queries = static_cast<int32_t>(rows);
+@@ -83,8 +94,8 @@
+                                       &committed_rows};
+     launch_musa_aot_kernel(query.device(),
+                            aot_directory,
+-                           "indexer_score",
+-                           {static_cast<uint32_t>((number_queries + 1) / 2),
++                           symbol,
++                           {(number_queries + query_tile - 1) / query_tile,
+                             static_cast<uint32_t>((number_keys + 127) / 128),
+                             1},
+                            arguments.data());

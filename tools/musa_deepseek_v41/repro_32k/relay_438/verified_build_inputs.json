@@ -17,6 +17,7 @@
     "decode_mhc_pointwise",
     "decode_mhc_q6_linear_output",
     "prefill_16k_query_rope_r2",
-    "prefill_16k_query_rope_sparse_picks"
+    "prefill_16k_query_rope_sparse_picks",
+    "prefill_16k_four_rows"
   ]
 }
