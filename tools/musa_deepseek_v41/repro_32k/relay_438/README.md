@@ -1,5 +1,9 @@
 # DeepSeek V4.1 Flash 32k 双机场景的 4.3.8 实测配置
 
+## 2026-11-30 的十六卡 1P1D 对照
+
+A 使用四行 Indexer 加共享专家 SwiGLU/QDQ，B 复用 D2/q6。完整 A 的 F/R 和 B 的 F，实际长度、逐请求分布与维护中断见本次报告。 [正式报告](SJ910_GUIDE_RESULTS_20261130.md) · [A 的源码、构建与运行](SJ910_REPLAY_20261130.md)
+
 ## 新一对八卡主机的指南实测
 
 | 场景 | 指南负载 | 完整 F 未舍入均值 | 距严格线 |
@@ -59,7 +63,7 @@ B 分别使用 `decode_mhc_pointwise` 或 `decode_mhc_q6_linear_output`。脚本
 
 ## 复原八 rank 启动参数
 
-[角色模板](verified_role_templates.json)保留实测 argv、并行与容量参数、全部环境开关和逐 rank 端口。A 最新正式 F 用 `A_P_QUERY_ROPE_R2`、`A_D`，上一完整 F 用 `A_P`、`A_D`，当前 B 完整 F 用 `B_P`、`B_D_Q6_LINEAR`。历史 mHC 完整 F 用同一个 `B_P` 和 `B_D`。同一轮两端配置同一模型版本和 etcd namespace，分别填写现场地址、接口、容器内挂载及各自的 ELF。每次独立启动使用新的 namespace 和日志目录。
+[角色模板](verified_role_templates.json)保留实测 argv、并行与容量参数、全部环境开关和逐 rank 端口。旧窗口 A 正式 F 用 `A_P_QUERY_ROPE_R2`、`A_D`，上一完整 F 用 `A_P`、`A_D`，当前 B 完整 F 用 `B_P`、`B_D_Q6_LINEAR`。历史 mHC 完整 F 用同一个 `B_P` 和 `B_D`。同一轮两端配置同一模型版本和 etcd namespace，分别填写现场地址、接口、容器内挂载及各自的 ELF。每次独立启动使用新的 namespace 和日志目录。
 
 ```bash
 python3 "$pkg/render_verified_role.py" A_P --describe-bindings
