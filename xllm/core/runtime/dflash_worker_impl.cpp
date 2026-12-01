@@ -1863,6 +1863,18 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   prepared_input.input_params.is_spec_verify = use_linear_spec_verify;
   SpeculativeWorkerImpl::prepare_validate_inputs(prepared_input,
                                                  validate_input);
+  // XLLM_DSV41_STEP_META_CACHE: re-stamp the engine's DP step signature
+  // (LLMEngine::prepare_inputs publishes it in params.parallel) after the
+  // validate-input rebuild chain, so the native V4.1 target's step-meta /
+  // graph-vote caches see the same per-step signature the draft path gets.
+  validate_input.input_params.parallel.dp_global_token_nums =
+      prepared_input.input_params.parallel.dp_global_token_nums;
+  validate_input.input_params.parallel.dp_global_batch_generations =
+      prepared_input.input_params.parallel.dp_global_batch_generations;
+  validate_input.input_params.parallel.dp_global_kv_max_seq_lens =
+      prepared_input.input_params.parallel.dp_global_kv_max_seq_lens;
+  validate_input.input_params.parallel.dp_is_decode =
+      prepared_input.input_params.parallel.dp_is_decode;
   validate_input.input_params.embedding.input_embedding = torch::Tensor();
   if (use_linear_spec_verify) {
     ModelInputParams& input_params = validate_input.input_params;

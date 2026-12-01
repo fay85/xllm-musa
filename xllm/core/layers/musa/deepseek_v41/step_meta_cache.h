@@ -52,11 +52,22 @@ inline bool dsv41_dp_step_stamps_usable(const ModelInputParams& params,
           static_cast<size_t>(dp_size) ||
       parallel.dp_global_kv_max_seq_lens.size() != static_cast<size_t>(dp_size) ||
       parallel.dp_is_decode.size() != static_cast<size_t>(dp_size)) {
+    LOG_FIRST_N(WARNING, 2)
+        << "DSV41 step-meta cache: engage gate failed, stamp sizes t/g/k/d="
+        << parallel.dp_global_token_nums.size() << "/"
+        << parallel.dp_global_batch_generations.size() << "/"
+        << parallel.dp_global_kv_max_seq_lens.size() << "/"
+        << parallel.dp_is_decode.size() << " dp_size=" << dp_size;
     return false;
   }
   for (int64_t rank = 0; rank < dp_size; ++rank) {
     if (parallel.dp_is_decode[rank] != 1 &&
         parallel.dp_global_token_nums[rank] != 0) {
+      LOG_FIRST_N(WARNING, 2)
+          << "DSV41 step-meta cache: engage gate failed, rank " << rank
+          << " not decode-shaped (is_decode="
+          << parallel.dp_is_decode[rank] << " tokens="
+          << parallel.dp_global_token_nums[rank] << ")";
       return false;
     }
   }
@@ -129,6 +140,11 @@ struct Dsv41DpStepCache {
     if (parallel.dp_global_token_nums != key_token_nums ||
         parallel.dp_global_batch_generations != key_generations ||
         parallel.dp_global_kv_max_seq_lens.size() != key_kv_pinned.size()) {
+      LOG_FIRST_N(WARNING, 2)
+          << "DSV41 step-meta cache: key changed (tokens="
+          << (parallel.dp_global_token_nums != key_token_nums)
+          << " generations="
+          << (parallel.dp_global_batch_generations != key_generations) << ")";
       return false;
     }
     for (size_t rank = 0; rank < key_kv_pinned.size(); ++rank) {
@@ -137,6 +153,10 @@ struct Dsv41DpStepCache {
       const int64_t mid = bucket(stamp);
       const int64_t high = bucket(stamp + kKvSlack);
       if (low != mid || mid != high || mid != key_kv_pinned[rank]) {
+        LOG_FIRST_N(WARNING, 2)
+            << "DSV41 step-meta cache: kv bucket moved/unpinned (rank "
+            << rank << " stamp=" << stamp << " lo/mid/hi=" << low << "/"
+            << mid << "/" << high << " pinned=" << key_kv_pinned[rank] << ")";
         return false;
       }
     }
