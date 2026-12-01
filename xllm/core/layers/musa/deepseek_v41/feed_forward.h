@@ -167,12 +167,34 @@ class DeepseekV41Dense final {
     }
     const torch::Tensor flat = input.reshape({-1, hidden}).contiguous();
     const int64_t rows = flat.size(0);
-    // Small decode/verify runs one graph-compatible projection. Larger D-side
-    // CED replay is explicitly tiled; it never retains a BF16 weight replica.
-    if (rows <= 48) {
+    // Small decode/verify runs one graph-compatible projection when the
+    // static-shape m-dir export exists. Everything else — larger D-side CED
+    // replay and the P-side prefill shapes, which have no m-dirs — runs the
+    // shape-generic fused split/reduce AOT pair (inline activation
+    // quantization), tiled at the carrier's 512-row limit. An asset tree
+    // without a root manifest.json (the legacy static-shape exports) keeps
+    // the m-dir tiling below.
+    if (rows <= 48 &&
+        kernel::musa::deepseek_v41_dense_prequant_shape_exported(
+            rows, columns, hidden, splits, prequant_directory_)) {
       return kernel::musa::deepseek_v41_dense_prequant_block32(
                  flat, weight_, fp8_scale_, splits, prequant_directory_)
           .reshape(shape);
+    }
+    if (kernel::musa::deepseek_v41_dense_block32_fused_available(
+            prequant_directory_)) {
+      constexpr int64_t kFusedTileRows = 512;
+      std::vector<torch::Tensor> output;
+      output.reserve((rows + kFusedTileRows - 1) / kFusedTileRows);
+      for (int64_t start = 0; start < rows; start += kFusedTileRows) {
+        output.emplace_back(kernel::musa::deepseek_v41_dense_block32(
+            flat.narrow(0, start,
+                        std::min<int64_t>(kFusedTileRows, rows - start)),
+            weight_,
+            fp8_scale_,
+            prequant_directory_));
+      }
+      return torch::cat(output, 0).reshape(shape);
     }
     std::vector<torch::Tensor> output;
     output.reserve((rows + 47) / 48);

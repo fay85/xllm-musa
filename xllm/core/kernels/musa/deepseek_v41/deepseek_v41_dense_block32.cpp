@@ -8,13 +8,87 @@ SPDX-License-Identifier: Apache-2.0
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 
 #include "core/kernels/musa/musa_aot_kernel.h"
 #include "torch_musa/csrc/core/MUSAGuard.h"
 
 namespace xllm::kernel::musa {
+namespace {
+
+std::string prequant_shape_directory(const std::string& directory,
+                                     int64_t rows,
+                                     int64_t columns,
+                                     int64_t hidden,
+                                     int64_t splits) {
+  return directory + "/m" + std::to_string(rows) + "_n" +
+         std::to_string(columns) + "_k" + std::to_string(hidden) + "_s" +
+         std::to_string(splits);
+}
+
+}  // namespace
+
+bool deepseek_v41_dense_prequant_shape_exported(int64_t rows,
+                                                int64_t columns,
+                                                int64_t hidden,
+                                                int64_t splits,
+                                                const std::string& directory) {
+  if (directory.empty() || rows <= 0 || rows > 48) {
+    return false;
+  }
+  const std::string shape_directory =
+      prequant_shape_directory(directory, rows, columns, hidden, splits);
+  // The asset layout is static for a process lifetime, so both outcomes are
+  // memoized: the hot decode path must not issue filesystem probes (NFS).
+  static std::mutex mutex;
+  static std::unordered_set<std::string> exported;
+  static std::unordered_set<std::string> missing;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (exported.count(shape_directory) != 0) {
+      return true;
+    }
+    if (missing.count(shape_directory) != 0) {
+      return false;
+    }
+  }
+  const bool present = std::filesystem::is_directory(
+      std::filesystem::path(shape_directory));
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    (present ? exported : missing).insert(shape_directory);
+  }
+  return present;
+}
+
+bool deepseek_v41_dense_block32_fused_available(const std::string& directory) {
+  if (directory.empty()) {
+    return false;
+  }
+  static std::mutex mutex;
+  static std::unordered_set<std::string> available;
+  static std::unordered_set<std::string> absent;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (available.count(directory) != 0) {
+      return true;
+    }
+    if (absent.count(directory) != 0) {
+      return false;
+    }
+  }
+  const bool present = std::filesystem::is_regular_file(
+      std::filesystem::path(directory) / "manifest.json");
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    (present ? available : absent).insert(directory);
+  }
+  return present;
+}
 
 torch::Tensor deepseek_v41_dense_block32(const torch::Tensor& input,
                                          const torch::Tensor& weight,
@@ -41,6 +115,12 @@ torch::Tensor deepseek_v41_dense_block32(const torch::Tensor& input,
   CHECK_EQ(weight_scale.size(1), weight.size(1) / 32);
   CHECK_LE(input.size(0) * weight.size(0), std::numeric_limits<int32_t>::max());
   CHECK(!directory.empty());
+  // Offline Triton compilation uses the same pointer alignment
+  // specialization as the reference JIT. Contiguity alone does not guarantee
+  // an aligned view.
+  CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(weight_scale.data_ptr()) % 16, 0);
   c10::musa::MUSAGuard guard(input.device().index());
   const int32_t splits = weight.size(1) % 512 == 0 ? 16 : 4;
   int32_t rows = static_cast<int32_t>(input.size(0));
@@ -120,9 +200,8 @@ torch::Tensor deepseek_v41_dense_prequant_block32(
   const int64_t rows = input.size(0);
   const int64_t columns = weight.size(0);
   const int64_t hidden = weight.size(1);
-  const std::string shape_directory =
-      directory + "/m" + std::to_string(rows) + "_n" + std::to_string(columns) +
-      "_k" + std::to_string(hidden) + "_s" + std::to_string(splits);
+  const std::string shape_directory = prequant_shape_directory(
+      directory, rows, columns, hidden, splits);
   const torch::Tensor quantized =
       torch::empty_like(input, input.options().dtype(torch::kFloat8_e4m3fn));
   const torch::Tensor input_scale =
