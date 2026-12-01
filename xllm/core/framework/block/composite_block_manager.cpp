@@ -885,7 +885,8 @@ TrimOutcome trim_flat_kv_linear(std::vector<ProbeResult> probes) {
 TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
                                 size_t prompt_tokens,
                                 BlockType coarse_type = BlockType::C128,
-                                size_t min_uncached_tokens = 1) {
+                                size_t min_uncached_tokens = 1,
+                                bool drop_out_of_window_swa = false) {
   TrimOutcome out;
   size_t c128_block_size = 0;
   for (const auto& p : probes) {
@@ -971,7 +972,8 @@ TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
     // prefix hit; drop earlier out-of-window aliases immediately so they stay
     // evictable (ref_count==1) in LinearStatePrefixCache while keeping logical
     // positions sparse with invalid placeholders.
-    if (p.type == BlockType::SWA && p.leaf != nullptr) {
+    if (drop_out_of_window_swa && p.type == BlockType::SWA &&
+        p.leaf != nullptr) {
       const size_t tail_required =
           static_cast<size_t>(p.leaf->options().swa_blocks_per_seq());
       if (tail_required > 0 && target_len > tail_required) {
@@ -1057,6 +1059,11 @@ void CompositeBlockManager::allocate_shared_for_sequence(
     return;
   }
 
+  // Only drop earlier out-of-window SWA aliases when mounting directly onto
+  // device HBM (AUTOMATIC). EXPLICIT (Host L2) must retain earlier SWA blocks
+  // so select_host_cache_restore() can validate shorter restore prefixes.
+  const bool drop_out_of_window_swa =
+      (publish_mode_ == PrefixCachePublishMode::AUTOMATIC);
   TrimOutcome trimmed;
   switch (combination_) {
     case LeafCombination::FLAT_KV:
@@ -1066,15 +1073,22 @@ void CompositeBlockManager::allocate_shared_for_sequence(
       trimmed = trim_flat_kv_linear(std::move(probes));
       break;
     case LeafCombination::SWA_COMPRESSED:
-      trimmed = trim_swa_compressed(std::move(probes), seq->tokens().size());
+      trimmed = trim_swa_compressed(std::move(probes),
+                                    seq->tokens().size(),
+                                    BlockType::C128,
+                                    /*min_uncached_tokens=*/1,
+                                    drop_out_of_window_swa);
       break;
     case LeafCombination::SWA_TOKEN: {
       const char* br = std::getenv("XLLM_DSV41_BOUNDED_PREFILL_REPLAY");
       const size_t min_tail = (br != nullptr && br[0] == '1' && br[1] == '\0')
                                   ? 512u
                                   : 1u;
-      trimmed = trim_swa_compressed(
-          std::move(probes), seq->tokens().size(), BlockType::C2, min_tail);
+      trimmed = trim_swa_compressed(std::move(probes),
+                                    seq->tokens().size(),
+                                    BlockType::C2,
+                                    min_tail,
+                                    drop_out_of_window_swa);
       break;
     }
     case LeafCombination::UNSUPPORTED:

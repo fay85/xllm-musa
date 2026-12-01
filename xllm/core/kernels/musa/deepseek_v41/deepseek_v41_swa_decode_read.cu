@@ -138,7 +138,10 @@ __global__ void swa_verify_read_kernel(const c10::BFloat16* cache,
     }
   }
   c10::BFloat16* dst_row = rows + row * width;
-  if ((width & 7) == 0) {
+  if ((width & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(dst_row) |
+        reinterpret_cast<uintptr_t>(source)) &
+       15u) == 0u) {
     const int64_t vec_width = width >> 3;
     uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
     const uint4* src_vec = reinterpret_cast<const uint4*>(source);
@@ -270,7 +273,10 @@ __global__ void swa_verify_read_batched_kernel(
   }
 
   c10::BFloat16* dst_row = rows_out + (row_base + row) * width;
-  if ((width & 7) == 0) {
+  if ((width & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(dst_row) |
+        reinterpret_cast<uintptr_t>(source)) &
+       15u) == 0u) {
     const int64_t vec_width = width >> 3;
     uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
     const uint4* src_vec = reinterpret_cast<const uint4*>(source);
@@ -357,7 +363,10 @@ __global__ void swa_draft_read_batched_kernel(
   } else if (position >= 0) {
     src_row = cache + slot * width;
   }
-  if ((width & 7) == 0) {
+  if ((width & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(dst_row) |
+        reinterpret_cast<uintptr_t>(src_row)) &
+       15u) == 0u) {
     const int64_t vec_width = width >> 3;
     uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
     const uint4* src_vec = reinterpret_cast<const uint4*>(src_row);
