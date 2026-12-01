@@ -25,6 +25,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include "core/layers/musa/deepseek_v41/draft_model.h"
 #include "core/layers/musa/deepseek_v41/markov_head.h"
 #include "core/layers/musa/deepseek_v41/request_metadata.h"
+#include "core/layers/musa/deepseek_v41/step_meta_cache.h"
 #include "core/platform/musa_model_compute_stream.h"
 #include "core/util/env_var.h"
 #include "models/llm/musa/deepseek_v41_checkpoint.h"
@@ -245,17 +246,78 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       // When all active ranks share uniform active_q <= 6 and max_B <= 4,
       // pad any rank with fewer requests up to max_B (onto reserved block 0)
       // so C1-C32 stay dp_uniform_rows=true for lockstep Draft Graph + IPC AR.
-      const torch::Tensor local_meta = torch::tensor(
-          {static_cast<int32_t>(requests),
-           static_cast<int32_t>(per_req_q),
-           static_cast<int32_t>(tokens.numel()),
-           static_cast<int32_t>(idle_dp_shard ? 1 : 0)},
-          options_.dtype(torch::kInt32));
-      const torch::Tensor all_meta =
-          dp_group_->allgather_base_sync(local_meta)
-              .to(torch::kCPU)
-              .contiguous();
-      const int32_t* ptr = all_meta.data_ptr<int32_t>();
+      // XLLM_DSV41_STEP_META_CACHE: while the engine-stamped DP step signature
+      // (params.parallel: per-rank anchor token counts, kv max lens,
+      // composition generation counters, is-decode flags — identical on every
+      // rank) proves the gathered tuple unchanged, reuse the cached gather and
+      // skip the AllGather rendezvous + blocking D2H before the draft graph
+      // replay. The stamp kv bucket also pins each rank's draft table-column
+      // bucket away from boundaries, keeping the cached vote's captured bit
+      // exact. The hit/miss decision is identical on every rank, keeping any
+      // executed AllGather in lockstep.
+      const int64_t swa_block_size =
+          caches.empty()
+              ? 0
+              : layer::deepseek_v41_cache_view(
+                    caches.front().get_swa_cache())
+                    .size(1);
+      const auto table_bucket = [swa_block_size](int64_t length) {
+        return layer::DeepseekV41DraftGraph::bucket_table_cols(
+            (length + swa_block_size - 1) / swa_block_size);
+      };
+      const bool meta_cache_step =
+          layer::dsv41_step_meta_cache_enabled() && swa_block_size > 0 &&
+          layer::dsv41_dp_step_stamps_usable(params, dp_size());
+      bool meta_cache_hit = false;
+      if (meta_cache_step) {
+        meta_cache_hit =
+            dp_step_cache_.meta_matches(params, table_bucket);
+      }
+      std::vector<int32_t> dp_meta_flat;
+      if (meta_cache_hit) {
+        const int32_t* self_row =
+            dp_step_cache_.meta.data() + dp_group_->rank() * 4;
+        CHECK_EQ(self_row[0], static_cast<int32_t>(requests))
+            << "XLLM_DSV41_STEP_META_CACHE: DP signature matched but the "
+               "draft forward request count changed; disable "
+               "XLLM_DSV41_STEP_META_CACHE";
+        CHECK_EQ(self_row[1], static_cast<int32_t>(per_req_q))
+            << "XLLM_DSV41_STEP_META_CACHE: DP signature matched but the "
+               "draft forward per_req_q changed; disable "
+               "XLLM_DSV41_STEP_META_CACHE";
+        CHECK_EQ(self_row[2], static_cast<int32_t>(tokens.numel()))
+            << "XLLM_DSV41_STEP_META_CACHE: DP signature matched but the "
+               "draft forward token count changed; disable "
+               "XLLM_DSV41_STEP_META_CACHE";
+        CHECK_EQ(self_row[3], static_cast<int32_t>(idle_dp_shard ? 1 : 0))
+            << "XLLM_DSV41_STEP_META_CACHE: DP signature matched but the "
+               "draft forward idle state changed; disable "
+               "XLLM_DSV41_STEP_META_CACHE";
+        dp_meta_flat = dp_step_cache_.meta;
+        ++dp_step_cache_.meta_hits;
+      } else {
+        const torch::Tensor local_meta = torch::tensor(
+            {static_cast<int32_t>(requests),
+             static_cast<int32_t>(per_req_q),
+             static_cast<int32_t>(tokens.numel()),
+             static_cast<int32_t>(idle_dp_shard ? 1 : 0)},
+            options_.dtype(torch::kInt32));
+        const torch::Tensor all_meta =
+            dp_group_->allgather_base_sync(local_meta)
+                .to(torch::kCPU)
+                .contiguous();
+        const int32_t* gathered = all_meta.data_ptr<int32_t>();
+        dp_meta_flat.assign(gathered, gathered + dp_size() * 4);
+        if (meta_cache_step) {
+          dp_step_cache_.meta_prime(dp_meta_flat, params, table_bucket);
+        } else {
+          dp_step_cache_.meta_valid = false;
+        }
+        dp_step_cache_.invalidate_vote();
+        ++dp_step_cache_.meta_misses;
+      }
+      layer::dsv41_dp_step_cache_log(dp_step_cache_, meta_cache_hit, "draft");
+      const int32_t* ptr = dp_meta_flat.data();
       dp_token_nums.resize(dp_size());
       int32_t active_q = -1;
       int32_t max_b = 0;
@@ -320,18 +382,49 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         const bool captured =
             eligible && full_draft_graph_ &&
             draft_graph_->has_captured(active_tokens, active_table);
-        const torch::Tensor vote = torch::tensor(
-            {static_cast<int32_t>(eligible), static_cast<int32_t>(captured)},
-            options_.dtype(torch::kInt32));
-        const torch::Tensor peers =
-            dp_group_->allgather_base_sync(vote).to(torch::kCPU).contiguous();
-        const int32_t* p = peers.data_ptr<int32_t>();
-        dp_all_can_graph = true;
-        dp_any_needs_capture = false;
-        for (int64_t r = 0; r < dp_size(); ++r) {
-          dp_all_can_graph &= (p[r * 2] != 0);
-          dp_any_needs_capture |= (p[r * 2 + 1] == 0);
+        // XLLM_DSV41_STEP_META_CACHE: cache the vote aggregate while the
+        // metadata key is unchanged and no lockstep capture ran. The draft
+        // graph key carries no parity, so no parity gate is needed. The hit
+        // re-derives the local bits and CHECKs them against the cached
+        // aggregate so a stale entry fails loudly.
+        const bool vote_cache_step = meta_cache_step;
+        bool vote_cache_hit = false;
+        if (vote_cache_step && dp_step_cache_.vote_valid) {
+          CHECK_EQ(dp_step_cache_.vote_local_eligible, eligible)
+              << "XLLM_DSV41_STEP_META_CACHE: stale draft vote (eligible); "
+                 "disable XLLM_DSV41_STEP_META_CACHE";
+          CHECK_EQ(dp_step_cache_.vote_local_captured, captured)
+              << "XLLM_DSV41_STEP_META_CACHE: stale draft vote (captured); "
+                 "disable XLLM_DSV41_STEP_META_CACHE";
+          dp_all_can_graph = dp_step_cache_.vote_all_can_graph;
+          dp_any_needs_capture = dp_step_cache_.vote_any_needs_capture;
+          vote_cache_hit = true;
+          ++dp_step_cache_.vote_hits;
+        } else {
+          const torch::Tensor vote = torch::tensor(
+              {static_cast<int32_t>(eligible),
+               static_cast<int32_t>(captured)},
+              options_.dtype(torch::kInt32));
+          const torch::Tensor peers =
+              dp_group_->allgather_base_sync(vote).to(torch::kCPU).contiguous();
+          const int32_t* p = peers.data_ptr<int32_t>();
+          dp_all_can_graph = true;
+          dp_any_needs_capture = false;
+          for (int64_t r = 0; r < dp_size(); ++r) {
+            dp_all_can_graph &= (p[r * 2] != 0);
+            dp_any_needs_capture |= (p[r * 2 + 1] == 0);
+          }
+          if (vote_cache_step) {
+            dp_step_cache_.vote_all_can_graph = dp_all_can_graph;
+            dp_step_cache_.vote_any_needs_capture = dp_any_needs_capture;
+            dp_step_cache_.vote_local_eligible = eligible;
+            dp_step_cache_.vote_local_captured = captured;
+            dp_step_cache_.vote_valid = true;
+          }
+          ++dp_step_cache_.vote_misses;
         }
+        layer::dsv41_dp_vote_cache_log(dp_step_cache_, vote_cache_hit,
+                                       "draft");
       }
     }
     torch::Tensor hidden;
@@ -355,6 +448,11 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                                                active_prev_contexts,
                                                dp_any_needs_capture,
                                                run_fn);
+        if (dp_any_needs_capture) {
+          // Lockstep capture just (re)populated draft graph entries on every
+          // rank; the cached vote aggregate is stale for the next step.
+          dp_step_cache_.invalidate_vote();
+        }
       } else {
         hidden = draft_graph_->run(active_tokens,
                                    active_positions,
@@ -741,6 +839,9 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
   torch::Tensor confidence_weight_;
   std::unique_ptr<layer::DeepseekV41DraftModel> model_;
   std::unique_ptr<layer::DeepseekV41DraftGraph> draft_graph_;
+  // XLLM_DSV41_STEP_META_CACHE state for the per-step DP control-plane
+  // AllGathers (draft metadata tuple + draft graph vote).
+  layer::Dsv41DpStepCache dp_step_cache_;
 };
 inline const bool kDeepseekV41NativeDraftRegistered = []() {
   ModelRegistry::register_causallm_factory(
