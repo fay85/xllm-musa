@@ -261,6 +261,7 @@ struct GdnHostSlab {
 struct GdnInt8CheckpointPool {
   c10::Device device = c10::Device(c10::kPrivateUse1, 0);
   int64_t num_active_slots = 0;
+  int64_t ssm_checkpoint_stride = 1;
   int64_t num_ckpt_slots = 0;
   int64_t num_host_ckpt_slots = 0;
   int64_t num_layers = 0;
@@ -627,6 +628,7 @@ void init_gdn_int8_checkpoint_pool(
   std::vector<uint64_t> ssm_ptrs;
   std::vector<uint64_t> conv_ptrs;
   int64_t num_active_slots = 0;
+  int64_t ssm_checkpoint_stride = 1;
   int64_t num_heads = 0;
   int64_t head_v_dim = 0;
   int64_t head_k_dim = 0;
@@ -649,11 +651,13 @@ void init_gdn_int8_checkpoint_pool(
     CHECK_EQ(conv.dim(), 3);
     CHECK_EQ(conv.element_size(), 2)
         << "GDN conv cache must have 2-byte elements";
-    CHECK_EQ(ssm.size(0), conv.size(0))
-        << "Int8 checkpointing requires checkpoint_stride == 1";
+    CHECK_EQ(ssm.size(0) % conv.size(0), 0)
+        << "SSM physical rows must be divisible by logical Conv slots";
+    const int64_t layer_stride = ssm.size(0) / conv.size(0);
     if (!dev.has_value()) {
       dev = ssm.device();
-      num_active_slots = ssm.size(0);
+      num_active_slots = conv.size(0);
+      ssm_checkpoint_stride = layer_stride;
       num_heads = ssm.size(1);
       head_v_dim = ssm.size(2);
       head_k_dim = ssm.size(3);
@@ -663,7 +667,8 @@ void init_gdn_int8_checkpoint_pool(
       CHECK_EQ(torch::elementSize(conv_dtype), 2u)
           << "conv_cache expected 16-bit dtype, got " << conv_dtype;
     } else {
-      CHECK_EQ(ssm.size(0), num_active_slots);
+      CHECK_EQ(conv.size(0), num_active_slots);
+      CHECK_EQ(layer_stride, ssm_checkpoint_stride);
       CHECK_EQ(ssm.size(1), num_heads);
       CHECK_EQ(ssm.size(2), head_v_dim);
       CHECK_EQ(ssm.size(3), head_k_dim);
@@ -682,6 +687,7 @@ void init_gdn_int8_checkpoint_pool(
   auto pool = std::make_shared<GdnInt8CheckpointPool>();
   pool->device = *dev;
   pool->num_active_slots = num_active_slots;
+  pool->ssm_checkpoint_stride = ssm_checkpoint_stride;
   pool->num_ckpt_slots = num_ckpt_slots;
   pool->num_layers = static_cast<int64_t>(ssm_ptrs.size());
   pool->num_heads = num_heads;
@@ -766,9 +772,10 @@ void init_gdn_int8_checkpoint_pool(
                               pool->conv_ckpt.nbytes();
   LOG(INFO) << "Initialized MUSA GDN Int8 Checkpoint Pool: layers="
             << pool->num_layers << ", active_slots=" << pool->num_active_slots
+            << ", ssm_checkpoint_stride=" << pool->ssm_checkpoint_stride
             << ", hbm_ckpt_slots=" << pool->num_ckpt_slots
-            << ", host_l2_ckpt_slots=" << pool->num_host_ckpt_slots
-            << " (lazy " << kGdnHostSlabSlots << "-slot pinned slabs)"
+            << ", host_l2_ckpt_slots=" << pool->num_host_ckpt_slots << " (lazy "
+            << kGdnHostSlabSlots << "-slot pinned slabs)"
             << ", hbm_bytes=" << (total_bytes / (1024.0 * 1024.0)) << " MB";
 }
 
@@ -801,42 +808,42 @@ void store_gdn_int8_checkpoint(const std::vector<::xllm::KVCache>& kv_caches,
   __mt_bfloat16* scales =
       reinterpret_cast<__mt_bfloat16*>(pool->scale.data_ptr());
 
+  // Speculative verification uses the other SSM rows as scratch.
+  const int64_t ssm_row =
+      static_cast<int64_t>(active_slot_id) * pool->ssm_checkpoint_stride;
   if (pool->ssm_dtype == torch::kFloat32) {
     quantize_ssm_to_int8_kernel<float>
-        <<<quant_grid, kQuantThreads, 0, stream>>>(
-            ssm_ptrs,
-            qdata,
-            scales,
-            pool->num_ckpt_slots,
-            pool->num_heads,
-            pool->head_v_dim,
-            pool->head_k_dim,
-            active_slot_id,
-            ckpt_slot);
+        <<<quant_grid, kQuantThreads, 0, stream>>>(ssm_ptrs,
+                                                   qdata,
+                                                   scales,
+                                                   pool->num_ckpt_slots,
+                                                   pool->num_heads,
+                                                   pool->head_v_dim,
+                                                   pool->head_k_dim,
+                                                   ssm_row,
+                                                   ckpt_slot);
   } else if (pool->ssm_dtype == torch::kBFloat16) {
     quantize_ssm_to_int8_kernel<__mt_bfloat16>
-        <<<quant_grid, kQuantThreads, 0, stream>>>(
-            ssm_ptrs,
-            qdata,
-            scales,
-            pool->num_ckpt_slots,
-            pool->num_heads,
-            pool->head_v_dim,
-            pool->head_k_dim,
-            active_slot_id,
-            ckpt_slot);
+        <<<quant_grid, kQuantThreads, 0, stream>>>(ssm_ptrs,
+                                                   qdata,
+                                                   scales,
+                                                   pool->num_ckpt_slots,
+                                                   pool->num_heads,
+                                                   pool->head_v_dim,
+                                                   pool->head_k_dim,
+                                                   ssm_row,
+                                                   ckpt_slot);
   } else if (pool->ssm_dtype == torch::kFloat16) {
     quantize_ssm_to_int8_kernel<__half>
-        <<<quant_grid, kQuantThreads, 0, stream>>>(
-            ssm_ptrs,
-            qdata,
-            scales,
-            pool->num_ckpt_slots,
-            pool->num_heads,
-            pool->head_v_dim,
-            pool->head_k_dim,
-            active_slot_id,
-            ckpt_slot);
+        <<<quant_grid, kQuantThreads, 0, stream>>>(ssm_ptrs,
+                                                   qdata,
+                                                   scales,
+                                                   pool->num_ckpt_slots,
+                                                   pool->num_heads,
+                                                   pool->head_v_dim,
+                                                   pool->head_k_dim,
+                                                   ssm_row,
+                                                   ckpt_slot);
   } else {
     LOG(FATAL) << "Unsupported GDN SSM dtype for Int8 checkpoint: "
                << pool->ssm_dtype;
@@ -1246,42 +1253,41 @@ void restore_gdn_int8_checkpoint(std::vector<::xllm::KVCache>& kv_caches,
   const uint64_t* ssm_ptrs =
       reinterpret_cast<const uint64_t*>(pool->d_ssm_ptrs.data_ptr<int64_t>());
 
+  const int64_t ssm_row =
+      static_cast<int64_t>(active_write_id) * pool->ssm_checkpoint_stride;
   if (pool->ssm_dtype == torch::kFloat32) {
     dequantize_ssm_from_int8_kernel<float>
-        <<<quant_grid, kQuantThreads, 0, stream>>>(
-            ssm_ptrs,
-            qdata,
-            scales,
-            effective_num_slots,
-            pool->num_heads,
-            pool->head_v_dim,
-            pool->head_k_dim,
-            active_write_id,
-            effective_slot);
+        <<<quant_grid, kQuantThreads, 0, stream>>>(ssm_ptrs,
+                                                   qdata,
+                                                   scales,
+                                                   effective_num_slots,
+                                                   pool->num_heads,
+                                                   pool->head_v_dim,
+                                                   pool->head_k_dim,
+                                                   ssm_row,
+                                                   effective_slot);
   } else if (pool->ssm_dtype == torch::kBFloat16) {
     dequantize_ssm_from_int8_kernel<__mt_bfloat16>
-        <<<quant_grid, kQuantThreads, 0, stream>>>(
-            ssm_ptrs,
-            qdata,
-            scales,
-            effective_num_slots,
-            pool->num_heads,
-            pool->head_v_dim,
-            pool->head_k_dim,
-            active_write_id,
-            effective_slot);
+        <<<quant_grid, kQuantThreads, 0, stream>>>(ssm_ptrs,
+                                                   qdata,
+                                                   scales,
+                                                   effective_num_slots,
+                                                   pool->num_heads,
+                                                   pool->head_v_dim,
+                                                   pool->head_k_dim,
+                                                   ssm_row,
+                                                   effective_slot);
   } else if (pool->ssm_dtype == torch::kFloat16) {
     dequantize_ssm_from_int8_kernel<__half>
-        <<<quant_grid, kQuantThreads, 0, stream>>>(
-            ssm_ptrs,
-            qdata,
-            scales,
-            effective_num_slots,
-            pool->num_heads,
-            pool->head_v_dim,
-            pool->head_k_dim,
-            active_write_id,
-            effective_slot);
+        <<<quant_grid, kQuantThreads, 0, stream>>>(ssm_ptrs,
+                                                   qdata,
+                                                   scales,
+                                                   effective_num_slots,
+                                                   pool->num_heads,
+                                                   pool->head_v_dim,
+                                                   pool->head_k_dim,
+                                                   ssm_row,
+                                                   effective_slot);
   } else {
     LOG(FATAL) << "Unsupported GDN SSM dtype for Int8 checkpoint: "
                << pool->ssm_dtype;

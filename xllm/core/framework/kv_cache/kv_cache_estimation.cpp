@@ -898,7 +898,7 @@ void init_standard_counts(const ModelArgs& model_args,
       options.is_draft_engine,
       kv_cache_cap->num_linear_attention_layers() > 0,
       kv_cache_cap->kpool_tail_slot_size() > 0);
-  if (use_musa_int8_ckpt && kv_cache_cap->linear_ssm_checkpoint_stride() == 1) {
+  if (use_musa_int8_ckpt) {
     const int64_t active_slots =
         resolve_musa_gdn_active_slots(options.max_seqs_per_batch);
     int64_t ckpt_slots = resolve_musa_gdn_int8_ckpt_slots(

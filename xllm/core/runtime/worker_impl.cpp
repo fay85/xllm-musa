@@ -587,8 +587,7 @@ bool WorkerImpl::allocate_kv_cache_storage(
   // sleep()/wake_up() can release / re-acquire it.
   allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
 #if defined(USE_MUSA)
-  if (enable_linear_attention &&
-      kv_cache_shape.linear_ssm_checkpoint_stride() == 1) {
+  if (enable_linear_attention) {
     const int64_t gdn_ckpt_slots = resolve_musa_gdn_int8_ckpt_slots(
         ::xllm::KVCacheConfig::get_instance().enable_prefix_cache(),
         options_.instance_role(),
