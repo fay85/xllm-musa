@@ -1,11 +1,11 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <filesystem>
 
+#include "core/util/dit_model_discovery.h"
 #include "core/util/json_reader.h"
 
 namespace xllm::util {
@@ -34,6 +35,12 @@ std::string get_model_type(const JsonReader& reader,
       reader.value<std::string>("model_type");
   if (!model_type.has_value()) {
     model_type = reader.value<std::string>("model_name");
+  }
+  if (!model_type.has_value()) {
+    // Speculators-format draft configs nest model_type under
+    // transformer_layer_config.
+    model_type =
+        reader.value<std::string>("transformer_layer_config.model_type");
   }
   if (!model_type.has_value()) {
     LOG(FATAL) << "Please check config.json file in model path: " << model_path
@@ -62,10 +69,21 @@ std::string get_model_type(const JsonReader& reader,
 std::string get_model_type(const std::filesystem::path& model_path,
                            std::optional<std::string> backend) {
   JsonReader reader;
-  // for llm, vlm and rec models, the config.json file is in the model path
-  const std::filesystem::path config_json_path = model_path / "config.json";
+  const std::filesystem::path model_index_path =
+      model_path / "model_index.json";
+  if (std::filesystem::exists(model_index_path)) {
+    if (reader.parse(model_index_path.string())) {
+      if (auto value = reader.value<std::string>("_class_name")) {
+        return value.value();
+      }
+    }
+  }
 
+  const std::filesystem::path config_json_path = model_path / "config.json";
   if (!std::filesystem::exists(config_json_path)) {
+    if (auto layout = discover_dit_model_layout(model_path)) {
+      return layout->pipeline_type;
+    }
     LOG(FATAL) << "Please check config.json or model_index.json file, one of "
                   "them should exist in the model path: "
                << model_path;

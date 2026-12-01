@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -37,7 +37,7 @@ class DiTWorkerImpl : public WorkerImpl {
                 const torch::Device& device,
                 const runtime::Options& options);
 
-  ~DiTWorkerImpl() = default;
+  ~DiTWorkerImpl() override = default;
 
   // initialize model, cache manager. blocking call
   bool init_model(const std::string& model_weights_path,
@@ -54,14 +54,11 @@ class DiTWorkerImpl : public WorkerImpl {
   std::optional<ForwardOutput> step(const ForwardInput& inputs) override;
 
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(
-      const ForwardInput& inputs);
+      const ForwardInput& inputs) override;
 
-  folly::SemiFuture<std::optional<DiTForwardOutput>> step_async(
-      const DiTForwardInput& inputs);
+  void process_group_test() override;
 
-  void process_group_test();
-
-  folly::SemiFuture<folly::Unit> process_group_test_async();
+  folly::SemiFuture<folly::Unit> process_group_test_async() override;
 
   // prepare input for execution
   DiTForwardInput prepare_inputs(DiTBatch& batch);

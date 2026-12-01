@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,31 +21,82 @@ limitations under the License.
 #include <iostream>
 #include <thread>
 
-#include "common/metrics.h"
 #include "core/framework/multimodal/mm_data.h"
 
 namespace xllm {
+
+PrefixCache::~PrefixCache() {
+  Node* node = lru_lst_.get_first();
+  while (!lru_lst_.is_last(node)) {
+    Node* next = lru_lst_.remove_node(node);
+    if (node->block.is_valid() && node->block.ref_count() == 1) {
+      release_evictable_slot();
+    }
+    if (node->block.is_valid()) {
+      blocks_by_id_.erase(node->block.id());
+    }
+    delete node;
+    node = next;
+  }
+  cached_blocks_.clear();
+  blocks_by_id_.clear();
+  num_blocks_ = 0;
+}
+
+void PrefixCache::check_cached_block_count() const {
+  CHECK_EQ(blocks_by_id_.size(), cached_blocks_.size());
+}
+
+bool PrefixCache::update_evictable(const Block* block) {
+  if (block == nullptr || block->id() < 0) {
+    return false;
+  }
+  const bool resident = blocks_by_id_.find(block->id()) != blocks_by_id_.end();
+  if (resident && block->ref_count() == 1) {
+    ++num_evictable_;
+  }
+  return resident;
+}
+
+void PrefixCache::release_evictable_slot() {
+  // update_evictable() counts a resident only after the owning manager drops
+  // the last external alias. Unit tests that construct a PrefixCache beside
+  // the manager never make that call, so the counter stays zero and there is
+  // no slot to release.
+  if (num_evictable_ == 0) {
+    return;
+  }
+  --num_evictable_;
+}
+
+void PrefixCache::claim_matched_block(Node* node) {
+  if (node == nullptr || !node->block.is_valid() ||
+      node->block.ref_count() != 1) {
+    return;
+  }
+  release_evictable_slot();
+}
 
 std::vector<Block> PrefixCache::match(const Slice<int32_t>& token_ids,
                                       const Slice<Block>& existed_shared_blocks,
                                       const MMData& mm_data,
                                       const Slice<XXH3Key>& block_hashes) {
-  // allign tokens to block boundary
-  const size_t n_tokens = round_down(token_ids.size(), block_size_);
-  if (n_tokens == 0) {
+  const size_t n_blocks =
+      num_hash_blocks(hasher_type_, token_ids.size(), block_size_);
+  if (n_blocks == 0) {
     return std::vector<Block>();
   }
 
-  const size_t n_blocks = n_tokens / block_size_;
   total_blocks_.fetch_add(n_blocks);
 
   std::vector<Block> blocks;
   blocks.reserve(n_blocks);
-  blocks.insert(
-      blocks.end(), existed_shared_blocks.begin(), existed_shared_blocks.end());
+  const size_t start_block = std::min(existed_shared_blocks.size(), n_blocks);
+  blocks.insert(blocks.end(),
+                existed_shared_blocks.begin(),
+                existed_shared_blocks.begin() + start_block);
 
   DNodeList node_list;
-  const size_t start_block = existed_shared_blocks.size();
 
   // Look up one block by its chained hash; on hit, record the block and move
   // its LRU node to the front of the working list. Returns false on miss.
@@ -54,6 +105,7 @@ std::vector<Block> PrefixCache::match(const Slice<int32_t>& token_ids,
     if (iter == cached_blocks_.end()) {
       return false;
     }
+    claim_matched_block(iter->second);
     blocks.emplace_back(iter->second->block);
     lru_lst_.remove_node(iter->second);
     node_list.push_front(iter->second);
@@ -95,11 +147,6 @@ std::vector<Block> PrefixCache::match(const Slice<int32_t>& token_ids,
 
   matched_blocks_.fetch_add(blocks.size());
 
-  int64_t int_rate_percent = static_cast<int64_t>(
-      static_cast<double>(blocks.size()) * 100.0 / n_blocks);
-  HISTOGRAM_OBSERVE(prefix_cache_block_matched_rate, int_rate_percent);
-  HISTOGRAM_OBSERVE(prefix_cache_block_matched_num, blocks.size());
-
   return blocks;
 }
 
@@ -108,51 +155,27 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
                            size_t existed_shared_blocks_num,
                            const MMData& mm_data,
                            const Slice<XXH3Key>& block_hashes) {
-  std::vector<XXH3Key> insert_keys;
-  return insert(token_ids,
-                blocks,
-                existed_shared_blocks_num,
-                mm_data,
-                block_hashes,
-                &insert_keys);
-}
-
-size_t PrefixCache::insert(const std::vector<Block>& blocks) {
-  Slice<Block> slice(blocks);
-  return insert(slice);
-}
-
-size_t PrefixCache::insert(Slice<Block>& blocks) {
-  std::vector<XXH3Key> insert_keys;
-  return insert(blocks, &insert_keys);
-}
-
-size_t PrefixCache::evict(size_t n_blocks) {
-  std::vector<XXH3Key> evict_keys;
-  return evict(n_blocks, &evict_keys);
-}
-
-size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
-                           std::vector<Block>& blocks,
-                           size_t existed_shared_blocks_num,
-                           const MMData& mm_data,
-                           const Slice<XXH3Key>& block_hashes,
-                           std::vector<XXH3Key>* insert_keys) {
+  check_cached_block_count();
   const int64_t now = absl::ToUnixMicros(absl::Now());
-  // allign tokens to block boundary
+  // align tokens to block boundary
   const size_t n_blocks =
-      std::min(token_ids.size() / block_size_, blocks.size());
+      std::min(num_hash_blocks(hasher_type_, token_ids.size(), block_size_),
+               blocks.size());
 
-  if (n_blocks == 0) {
-    return 0;
+  if (n_blocks <= existed_shared_blocks_num) {
+    check_cached_block_count();
+    return n_blocks * block_size_;
   }
-  CHECK_GE(n_blocks, existed_shared_blocks_num);
   // truncate the token ids and blocks to boundary
 
   DNodeList node_list;
 
   // Fill `token_hash_key` with the chained hash of block `block_idx`, reusing
   // the precomputed hash when it covers all blocks, otherwise computing it.
+  // The KV / C4 / C128 prefix is solid (no placeholders), so the compute path
+  // seeds the chain in O(1) from the previous block's stamped hash. SWA's
+  // slid-out placeholders are handled by LinearStatePrefixCache::insert, which
+  // overrides this.
   const bool use_precomputed = block_hashes.size() >= n_blocks;
   XXH3Key token_hash_key = existed_shared_blocks_num == 0
                                ? XXH3Key{}
@@ -175,7 +198,6 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
         token_ids, i, i + block_size_, pre_hash_value, token_hash_key);
   };
 
-  insert_keys->reserve(n_blocks);
   for (size_t block_idx = existed_shared_blocks_num; block_idx < n_blocks;
        ++block_idx) {
     fill_block_hash(block_idx);
@@ -188,6 +210,10 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
       lru_lst_.remove_node(iter->second);
       node_list.push_front(iter->second);
     } else {
+      // A new hash must name a block that is not already registered under
+      // another hash. One physical block, one chain key.
+      CHECK(blocks_by_id_.find(blocks[block_idx].id()) == blocks_by_id_.end())
+          << "Duplicate block id " << blocks[block_idx].id();
       Node* new_node = new Node();
 
       new_node->block = blocks[block_idx];
@@ -196,10 +222,9 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
       node_list.push_front(new_node);
 
       cached_blocks_.emplace(std::make_pair(token_hash_key, new_node));
+      blocks_by_id_.insert(new_node->block.id());
 
       num_blocks_++;
-
-      insert_keys->emplace_back(token_hash_key.data);
     }
   }
 
@@ -209,16 +234,21 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
     lru_lst_.push_back(node);
   }
 
+  check_cached_block_count();
   return n_tokens;
 }
 
-size_t PrefixCache::insert(Slice<Block>& blocks,
-                           std::vector<XXH3Key>* insert_keys) {
+size_t PrefixCache::insert(const std::vector<Block>& blocks) {
+  Slice<Block> slice(blocks);
+  return insert(slice);
+}
+
+size_t PrefixCache::insert(Slice<Block>& blocks) {
+  check_cached_block_count();
   const int64_t now = absl::ToUnixMicros(absl::Now());
   DNodeList node_list;
   XXH3Key token_hash_key;
 
-  insert_keys->reserve(blocks.size());
   for (size_t i = 0; i < blocks.size(); i++) {
     if (!blocks[i].is_valid()) {
       continue;
@@ -232,6 +262,10 @@ size_t PrefixCache::insert(Slice<Block>& blocks,
       lru_lst_.remove_node(iter->second);
       node_list.push_front(iter->second);
     } else {
+      // A new hash must name a block that is not already registered under
+      // another hash. One physical block, one chain key.
+      CHECK(blocks_by_id_.find(blocks[i].id()) == blocks_by_id_.end())
+          << "Duplicate block id " << blocks[i].id();
       Node* new_node = new Node();
 
       new_node->block = blocks[i];
@@ -240,10 +274,9 @@ size_t PrefixCache::insert(Slice<Block>& blocks,
       node_list.push_front(new_node);
 
       cached_blocks_.emplace(std::make_pair(token_hash_key, new_node));
+      blocks_by_id_.insert(new_node->block.id());
 
       num_blocks_++;
-
-      insert_keys->emplace_back(token_hash_key.data);
     }
   }
 
@@ -252,17 +285,19 @@ size_t PrefixCache::insert(Slice<Block>& blocks,
     lru_lst_.push_back(node);
   }
 
+  check_cached_block_count();
   return blocks.size() * block_size_;
 }
 
-size_t PrefixCache::evict(size_t n_blocks, std::vector<XXH3Key>* evict_keys) {
+size_t PrefixCache::evict(size_t n_blocks) {
+  check_cached_block_count();
   if (num_blocks_ == 0 || lru_lst_.is_empty()) {
+    check_cached_block_count();
     return 0;
   }
 
   size_t evict_count = 0;
   Node* iter_node = lru_lst_.get_first();
-  evict_keys->reserve(n_blocks);
   while (evict_count < n_blocks) {
     if (lru_lst_.is_last(iter_node)) {
       break;
@@ -280,15 +315,16 @@ size_t PrefixCache::evict(size_t n_blocks, std::vector<XXH3Key>* evict_keys) {
 
     XXH3Key token_hash_key(del_node->block.get_immutable_hash_value());
 
+    release_evictable_slot();
+    blocks_by_id_.erase(del_node->block.id());
     cached_blocks_.erase(token_hash_key);
 
     delete del_node;
     ++evict_count;
     --num_blocks_;
-
-    evict_keys->emplace_back(std::move(token_hash_key));
   }
 
+  check_cached_block_count();
   return evict_count;
 }
 

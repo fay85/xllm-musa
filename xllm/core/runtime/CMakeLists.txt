@@ -1,54 +1,41 @@
 include(cc_library)
-
-if(USE_CUDA AND XLLM_TORCH_MUSA)
-  cc_library(
-    NAME
-      cuda_graph_executor
-    HDRS
-      cuda_graph_executor_impl.h
-    SRCS
-      cuda_graph_executor_impl.cpp
-    COPTS
-      ${_XLLM_MUSIFY_COPTS}
-    DEPS
-      torch
-      glog::glog
-      absl::flat_hash_map
-      :common
-      :platform
-      :util
-      :cuda_kernels
-      :kv_cache
-      :model
-      :layers
-      :request
-      :parallel_state
-      :model_context
-      :sampler
-  )
-endif()
-
 include(cc_binary)
-
 
 cc_library(
   NAME
     runtime
   HDRS
     options.h
+    native_provider_contract.h
+    native_provider_runtime.h
+    deepseek_v41_execution_contract.h
+    decode_graph_bucket.h
     forward_params.h
     dit_forward_params.h
     params_utils.h
     executor.h
+    encoder_executor.h
     executor_impl.h
     executor_impl_factory.h
     vlm_executor_impl.h
     base_executor_impl.h
     dit_executor.h
+    $<$<BOOL:${USE_NPU}>:acl_graph_bucket_policy.h>
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.h>
     $<$<BOOL:${USE_NPU}>:acl_graph_persistent_param.h>
     $<$<BOOL:${USE_MLU}>:mlu_graph_executor_impl.h>
+    $<$<BOOL:${USE_MLU}>:mlu_graph_planner.h>
     $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.h>
+    $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.h>
+    $<$<BOOL:${USE_MUSA}>:musa/graph_memory_policy.h>
+    $<$<BOOL:${USE_MUSA}>:musa/prefill_graph_policy.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_model_args.h>
+    $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_block_copy.h>
+    py_executor_impl.h
+    py_runtime_module.h
+    py_multimodal_executor.h
+    py_attention_metadata.h
+    py_input_batch.h
     $<$<BOOL:${USE_DCU}>:dcu_graph_executor_impl.h>
     worker.h
     worker_impl.h
@@ -61,16 +48,22 @@ cc_library(
     mm_embed_vlm_worker_impl.h
     worker_client.h
     xservice_client.h
+    draft_model_spec_worker_impl.h
     speculative_worker_impl.h
+    speculative_worker_utils.h
     mtp_worker_impl.h
     suffix_worker_impl.h
     eagle3_worker_impl.h
-    spec_input_builder.h
+    dflash/dflash_worker_impl.h
+    draft_model_config.h
+    dflash/dflash2_worker_impl.h
+    dspark_worker_impl.h
     forward_shared_memory_manager.h
     worker_rendezvous.h
-    cp_input_partition.h
   SRCS
+    decode_graph_bucket.cpp
     executor.cpp
+    encoder_executor.cpp
     executor_impl_factory.cpp
     base_executor_impl.cpp
     vlm_executor_impl.cpp
@@ -78,10 +71,20 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.cpp>
     $<$<BOOL:${USE_NPU}>:acl_graph_persistent_param.cpp>
     $<$<BOOL:${USE_MLU}>:mlu_graph_executor_impl.cpp>
-    $<$<AND:$<BOOL:${USE_CUDA}>,$<NOT:$<BOOL:${XLLM_TORCH_MUSA}>>>:cuda_graph_executor_impl.cpp>
+    $<$<BOOL:${USE_MLU}>:mlu_graph_planner.cpp>
+    $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.cpp>
+    $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.cpp>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_model_args.cpp>
+    $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_block_copy.cpp>
+    py_executor_impl.cpp
+    py_runtime_module.cpp
+    py_multimodal_executor.cpp
+    py_attention_metadata.cpp
+    py_input_batch.cpp
     $<$<BOOL:${USE_DCU}>:dcu_graph_executor_impl.cpp>
     worker.cpp
     worker_impl.cpp
+    draft_model_config.cpp
     worker_rendezvous.cpp
     llm_worker_impl.cpp
     vlm_worker_impl.cpp
@@ -92,14 +95,21 @@ cc_library(
     mm_embed_vlm_worker_impl.cpp
     worker_client.cpp
     xservice_client.cpp
+    native_provider_contract.cpp
+    native_provider_runtime.cpp
     params_utils.cpp
+    draft_model_spec_worker_impl.cpp
     speculative_worker_impl.cpp
+    speculative_worker_utils.cpp
     mtp_worker_impl.cpp
     suffix_worker_impl.cpp
     eagle3_worker_impl.cpp
-    spec_input_builder.cpp
+    dflash/dflash_worker_impl.cpp
+    dflash/dflash2_worker_impl.cpp
+    $<$<BOOL:${USE_MLU}>:dflash/mlu_fused_sampling.cpp>
+    $<$<NOT:$<BOOL:${USE_MLU}>>:dflash/default_fused_sampling.cpp>
+    dspark_worker_impl.cpp
     forward_shared_memory_manager.cpp
-    cp_input_partition.cpp
   DEPS
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
@@ -107,13 +117,19 @@ cc_library(
     :platform
     :model_context
     :request
+    :speculative
     :encoder_cache
+    :multimodal
     :state_dict
     :dit_cache
     :model
     :parallel_state
     :kv_cache
+    :kv_cache_estimation
     :kv_cache_transfer
+    :linear_state_restore
+    :kv_transfer_completion
+    :kv_transfer_failure
     :models
     :sampler
     :tokenizer
@@ -121,7 +137,6 @@ cc_library(
     :util
     :worker_service
     :xllm_server
-    $<$<AND:$<BOOL:${USE_CUDA}>,$<BOOL:${XLLM_TORCH_MUSA}>>:cuda_graph_executor>
     $<$<BOOL:${USE_NPU}>:xllm_ops>
     $<$<BOOL:${USE_NPU}>:atb_customize>
     $<$<BOOL:${USE_NPU}>:platform_npu>
@@ -132,6 +147,9 @@ cc_library(
     absl::synchronization
     absl::flat_hash_map
     proto::xllm_proto
+    OpenSSL::Crypto
     $<$<BOOL:${USE_MLU}>:torch_mlu>
+    $<$<BOOL:${USE_MLU}>::triton_jit>
+    $<$<BOOL:${USE_MUSA}>:torch_musa>
     $<$<BOOL:${USE_DCU}>:hip::host>
 )

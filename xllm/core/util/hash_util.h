@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,6 +18,8 @@ limitations under the License.
 #include <torch/torch.h>
 #include <xxHash/xxhash.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -32,7 +34,8 @@ constexpr uint32_t XXH3_128BITS_HASH_VALUE_LEN = sizeof(XXH128_hash_t);
 struct XXH3Key {
   uint8_t data[XXH3_128BITS_HASH_VALUE_LEN];
 
-  XXH3Key() {}
+  // Zero-init: unset keys are a deterministic all-zero, rejectable downstream.
+  XXH3Key() { std::memset(data, 0, XXH3_128BITS_HASH_VALUE_LEN); }
   XXH3Key(const uint8_t* const input_data) {
     std::memcpy(data, input_data, XXH3_128BITS_HASH_VALUE_LEN);
   }
@@ -53,6 +56,16 @@ struct XXH3Key {
 
     return rt;
   }
+
+  std::string to_hex() const {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex(XXH3_128BITS_HASH_VALUE_LEN * 2, '0');
+    for (uint32_t i = 0; i < XXH3_128BITS_HASH_VALUE_LEN; ++i) {
+      hex[i * 2] = kHex[data[i] >> 4];
+      hex[i * 2 + 1] = kHex[data[i] & 0x0f];
+    }
+    return hex;
+  }
 };
 
 struct FixedStringKeyHash {
@@ -70,5 +83,12 @@ struct FixedStringKeyEqual {
 
 XXH3Key hash_tensor(const torch::Tensor& tensor);
 XXH3Key hash_string(const std::string& str);
+
+using PrefixHash = std::array<uint8_t, XXH3_128BITS_HASH_VALUE_LEN>;
+
+inline bool is_zero_prefix_hash(const PrefixHash& prefix_hash) {
+  return std::all_of(
+      prefix_hash.begin(), prefix_hash.end(), [](uint8_t v) { return v == 0; });
+}
 
 }  // namespace xllm

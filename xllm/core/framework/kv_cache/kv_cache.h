@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -36,7 +37,12 @@ class KVCache final {
   explicit KVCache(const DeepSeekV4KVCacheTensors& tensors);
   KVCache(const KVCacheShape& kv_cache_shape,
           const KVCacheCreateOptions& create_options,
-          int64_t layer_id);
+          int64_t layer_id,
+          bool owns_layer_cache = true);
+  KVCache(const KVCacheShape& kv_cache_shape,
+          const KVCacheCreateOptions& create_options,
+          BlockType type,
+          int64_t layer_count);
   KVCache(const KVCache&) = delete;
   KVCache& operator=(const KVCache&) = delete;
   KVCache(KVCache&&) noexcept = default;
@@ -46,29 +52,47 @@ class KVCache final {
   torch::Tensor get_k_cache() const;
   torch::Tensor get_v_cache() const;
   torch::Tensor get_index_cache() const;
-  torch::Tensor get_mate_key_cache() const;
-  torch::Tensor get_mate_extra_k_cache() const;
+  torch::Tensor get_kpool_tail() const;
+
+  // True when this cache owns recurrent request state.
+  bool has_request_state() const;
 
   std::optional<torch::Tensor> get_k_cache_scale() const;
   std::optional<torch::Tensor> get_v_cache_scale() const;
+  std::optional<torch::Tensor> get_indexer_cache_scale() const;
 
   torch::Tensor get_conv_cache() const;
   torch::Tensor get_ssm_cache() const;
   std::vector<KVCacheTensor> get_cache_tensors() const;
-  torch::Tensor get_indexer_cache_scale() const;
   torch::Tensor get_swa_cache() const;
   torch::Tensor get_compress_kv_state() const;
   torch::Tensor get_compress_score_state() const;
   torch::Tensor get_compress_index_kv_state() const;
   torch::Tensor get_compress_index_score_state() const;
+  torch::Tensor get_compress_state() const;
+  torch::Tensor get_compress_index_state() const;
+  BlockTypeTensorMap get_block_type_tensors(BlockType type) const;
+  BlockTypeTensorMap get_block_type_tensors(BlockType type,
+                                            size_t checkpoint_row) const;
   std::vector<std::vector<int64_t>> get_shapes();
 
   bool empty() const;
 
+  [[nodiscard]] bool owns_layer_cache() const noexcept {
+    return owns_layer_cache_;
+  }
+
   void swap_blocks(torch::Tensor& src_tensor, torch::Tensor& dst_tensor);
 
  private:
-  std::unique_ptr<KVCacheImpl> impl_;
+  [[nodiscard]] KVCache create_shared_view() const;
+
+  bool owns_layer_cache_ = true;
+  std::shared_ptr<KVCacheImpl> impl_;
+
+  friend void allocate_kv_caches(std::vector<KVCache>& kv_caches,
+                                 const KVCacheShape& kv_cache_shape,
+                                 const KVCacheCreateOptions& create_options);
 };
 
 void allocate_kv_caches(std::vector<KVCache>& kv_caches,

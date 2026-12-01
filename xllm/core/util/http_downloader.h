@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -48,6 +48,10 @@ class HttpDownloader {
 class BRpcDownloader : public HttpDownloader {
  public:
   BRpcDownloader() = default;
+  // `default_headers` are applied before per-request headers, so a
+  // per-request header with the same name overrides the default one.
+  explicit BRpcDownloader(
+      std::unordered_map<std::string, std::string> default_headers);
   ~BRpcDownloader() = default;
 
   bool download(const std::string& host,
@@ -60,6 +64,8 @@ class BRpcDownloader : public HttpDownloader {
   std::shared_ptr<brpc::Channel> get_channel(const std::string& host);
 
  private:
+  std::unordered_map<std::string, std::string> default_headers_;
+
   inline static bthread::RWLock rw_lock_;
   inline static std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>
       channels_;
@@ -70,8 +76,5 @@ class BRpcDownloader : public HttpDownloader {
 // Exposed for testing.
 std::unordered_map<std::string, std::string> parse_headers_json(
     const std::string& raw);
-
-// Parse the --mm_download_headers gflag. Cached after first call.
-std::unordered_map<std::string, std::string> parse_global_headers();
 
 }  // namespace xllm

@@ -13,7 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-<<<<<<<< HEAD:xllm/core/kernels/npu/xllm_ops/scatter_nd_update.cpp
 #include <torch/library.h>
 
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
@@ -29,20 +28,3 @@ void scatter_nd_update(torch::Tensor& var,
 }
 
 }  // namespace xllm::kernel::npu
-========
-#include <glog/logging.h>
-#include <torch_npu/csrc/aten/CustomFunctions.h>
-
-#include "npu_ops_api.h"
-#include "ops_npu/npu_ops.h"
-
-namespace xllm::kernel::npu {
-
-torch::Tensor active(const torch::Tensor& input, const std::string& act_mode) {
-  if (act_mode != "silu" && act_mode != "swiglu") {
-    LOG(FATAL) << "Only swiglu activation is supported in NPU active";
-  }
-  return at_npu::native::custom_ops::npu_swiglu(input);
-}
-}  // namespace xllm::kernel::npu
->>>>>>>> multibatch:xllm/core/kernels/npu/active.cpp

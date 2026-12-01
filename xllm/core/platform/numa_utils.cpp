@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,10 +15,10 @@ limitations under the License.
 
 #include "numa_utils.h"
 
-#if defined(USE_CUDA) && !defined(XLLM_TORCH_MUSA)
-#include <cuda_runtime.h>
-#elif defined(USE_CUDA)
+#if defined(USE_MUSA)
 #include <musa_runtime.h>
+#elif defined(USE_CUDA)
+#include <cuda_runtime.h>
 #elif defined(USE_MLU)
 #include <cnrt.h>
 #elif defined(USE_DCU)
@@ -82,8 +82,7 @@ int32_t get_numa_node_from_sysfs(const std::string& backend,
 
 bool build_cpu_set_for_numa_node(int32_t numa_node,
                                  cpu_set_t* cpu_set,
-                                 int32_t* nr_cpus,
-                                 bool respect_current_affinity = true) {
+                                 int32_t* nr_cpus) {
   if (cpu_set == nullptr || nr_cpus == nullptr) {
     return false;
   }
@@ -105,11 +104,9 @@ bool build_cpu_set_for_numa_node(int32_t numa_node,
 
   cpu_set_t current_affinity;
   CPU_ZERO(&current_affinity);
-  const bool got_current_affinity =
-      sched_getaffinity(0, sizeof(cpu_set_t), &current_affinity) == 0;
   const bool has_affinity_constraint =
-      respect_current_affinity && got_current_affinity;
-  if (respect_current_affinity && !got_current_affinity) {
+      (sched_getaffinity(0, sizeof(cpu_set_t), &current_affinity) == 0);
+  if (!has_affinity_constraint) {
     LOG(WARNING) << "Failed to get current process affinity: "
                  << strerror(errno) << ". Falling back to NUMA node CPU list.";
   }
@@ -186,18 +183,7 @@ int32_t get_device_numa_node(int32_t device_index) {
     return -1;
   }
 
-#if defined(USE_CUDA) && !defined(XLLM_TORCH_MUSA)
-  char pci_bus_id[32] = {0};
-  cudaError_t ret =
-      cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), device_index);
-  if (ret == cudaSuccess) {
-    return get_numa_node_from_sysfs("CUDA", device_index, pci_bus_id);
-  }
-
-  LOG(WARNING) << "Failed to query PCI bus ID for CUDA device " << device_index
-               << " via cudaDeviceGetPCIBusId: " << cudaGetErrorString(ret)
-               << ", skipping NUMA binding";
-#elif defined(USE_CUDA)
+#if defined(USE_MUSA)
   char pci_bus_id[32] = {0};
   musaError_t ret =
       musaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), device_index);
@@ -207,6 +193,17 @@ int32_t get_device_numa_node(int32_t device_index) {
 
   LOG(WARNING) << "Failed to query PCI bus ID for MUSA device " << device_index
                << " via musaDeviceGetPCIBusId: " << musaGetErrorString(ret)
+               << ", skipping NUMA binding";
+#elif defined(USE_CUDA)
+  char pci_bus_id[32] = {0};
+  cudaError_t ret =
+      cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), device_index);
+  if (ret == cudaSuccess) {
+    return get_numa_node_from_sysfs("CUDA", device_index, pci_bus_id);
+  }
+
+  LOG(WARNING) << "Failed to query PCI bus ID for CUDA device " << device_index
+               << " via cudaDeviceGetPCIBusId: " << cudaGetErrorString(ret)
                << ", skipping NUMA binding";
 #elif defined(USE_MLU)
   char pci_bus_id[32] = {0};
@@ -254,17 +251,9 @@ int32_t bind_process_to_numa_node(int32_t numa_node) {
   cpu_set_t cpu_set;
   int32_t nr_cpus = 0;
   if (!build_cpu_set_for_numa_node(numa_node, &cpu_set, &nr_cpus)) {
-    // A spawned worker inherits the engine's NUMA-local CPU mask. For a
-    // device on another NUMA node that inherited mask has no overlap with the
-    // target node. Retry from the node's raw CPU mask; the kernel still
-    // applies any enclosing cpuset/cgroup restrictions in sched_setaffinity.
-    LOG(WARNING) << "Current affinity has no CPUs on NUMA node " << numa_node
-                 << "; retrying with the node CPU mask for a spawned worker";
-    if (!build_cpu_set_for_numa_node(
-            numa_node, &cpu_set, &nr_cpus, /*respect_current_affinity=*/false)) {
-      LOG(ERROR) << "No CPUs available on NUMA node " << numa_node;
-      return -1;
-    }
+    LOG(ERROR) << "No CPUs available on NUMA node " << numa_node
+               << " after applying affinity constraints";
+    return -1;
   }
 
   pid_t pid = getpid();
@@ -299,13 +288,9 @@ int32_t bind_thread_to_numa_node(int32_t numa_node) {
   cpu_set_t cpu_set;
   int32_t nr_cpus = 0;
   if (!build_cpu_set_for_numa_node(numa_node, &cpu_set, &nr_cpus)) {
-    LOG(WARNING) << "Current affinity has no CPUs on NUMA node " << numa_node
-                 << "; retrying with the node CPU mask";
-    if (!build_cpu_set_for_numa_node(
-            numa_node, &cpu_set, &nr_cpus, /*respect_current_affinity=*/false)) {
-      LOG(ERROR) << "No CPUs available on NUMA node " << numa_node;
-      return -1;
-    }
+    LOG(ERROR) << "No CPUs available on NUMA node " << numa_node
+               << " after applying affinity constraints";
+    return -1;
   }
 
   pthread_t thread = pthread_self();

@@ -141,8 +141,8 @@ class DeepseekV41Decoder final {
     const torch::Tensor normalized = norm(attn_input, weights_.input_norm);
     torch::Tensor attn_output;
     if (config_.prefill_query_partition && normalized.size(0) > 6 &&
-        shared.decode_capacity == 0) {
-      CHECK_EQ(normalized.size(0) % prefill_query_group_->world_size(), 0);
+        shared.decode_capacity == 0 &&
+        normalized.size(0) % prefill_query_group_->world_size() == 0) {
       torch::Tensor local = attention_.forward_query_partition(
           normalized,
           positions,
@@ -509,7 +509,7 @@ class DeepseekV41Decoder final {
   torch::Tensor norm(const torch::Tensor& value,
                      const torch::Tensor& weight) const {
     return deepseek_v41_rms_norm(value, weight, config_.attention.epsilon);
-  }
+}
 
   DeepseekV41DecoderConfig config_;
   DeepseekV41DecoderWeights weights_;

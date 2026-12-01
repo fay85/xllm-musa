@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,9 +20,11 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "core/framework/multimodal/mm_data.h"
@@ -34,6 +36,29 @@ namespace xllm {
 
 class BatchInputBuilderTestPeer;
 struct ModelArgs;
+
+// A transport candidate owns its input and deferred sequence updates. Dropping
+// it leaves sequences untouched; committing materializes only the MM payload.
+// Sequence pointers in deferred updates are non-owning. Keep their owners alive
+// and commit before any result processing can replace the Sequence objects.
+class PreparedForwardInput final {
+ public:
+  PreparedForwardInput() = default;
+  PreparedForwardInput(PreparedForwardInput&&) = default;
+  PreparedForwardInput& operator=(PreparedForwardInput&&) = default;
+  PreparedForwardInput(const PreparedForwardInput&) = delete;
+  PreparedForwardInput& operator=(const PreparedForwardInput&) = delete;
+
+  ForwardInput& input() { return input_; }
+  const ForwardInput& input() const { return input_; }
+  ForwardInput commit() &&;
+
+ private:
+  friend class BatchInputBuilder;
+  ForwardInput input_;
+  std::vector<std::function<void()>> sequence_updates_;
+  bool committed_ = false;
+};
 
 class BatchInputBuilder {
  public:
@@ -48,37 +73,40 @@ class BatchInputBuilder {
       const ModelArgs* args,
       BatchForwardType batch_forward_type,
       int32_t cp_size = 1,
-      ThreadPool* thread_pool = nullptr);
+      ThreadPool* thread_pool = nullptr,
+      bool commit_sequence_state = true);
 
   ForwardInput build_forward_input(uint32_t num_decoding_tokens,
                                    uint32_t min_decoding_batch_size);
 
+  PreparedForwardInput build_prepared_forward_input();
+
  private:
   friend class BatchInputBuilderTestPeer;
+
+  bool commit_sequence_state_ = true;
 
   // Core building methods
   void process_sequences();
   void process_sequences_multithreaded();
-  void process_multi_modal_inputs(Sequence* sequence,
-                                  uint32_t n_kv_cache_tokens,
-                                  uint32_t q_seq_len,
-                                  int32_t seq_index);
+  void log_duplicate_linear_write_slots() const;
   ForwardInput state_to_forward_input();
   void padding_decode_batch_size(uint32_t num_decoding_tokens,
                                  uint32_t min_decoding_batch_size);
 
   static TransferKVInfo build_step_transfer_info(
       const TransferKVInfo& full_info,
-      const std::vector<uint64_t>& local_block_ids,
-      size_t next_transfer_block_idx,
+      Sequence* sequence,
       uint32_t seq_len,
-      uint32_t block_size,
-      size_t* advanced_transfer_block_idx);
+      uint32_t kv_split_size,
+      bool commit_sequence_state = true,
+      std::vector<std::function<void()>>* sequence_updates = nullptr);
 
   void process_swap_block_infos(ForwardInput& forward_input);
 
   // State management
   struct BuilderState {
+    std::vector<std::function<void()>> sequence_updates;
     // Token and position data
     std::vector<int32_t> flatten_tokens_vec;
     std::vector<int32_t> flatten_positions_vec;
@@ -86,6 +114,9 @@ class BatchInputBuilder {
 
     // Sampling data
     std::vector<const RequestSamplingParam*> sampling_params;
+    std::vector<JsonObjectGrammarState> json_object_states;
+    std::vector<std::string> sample_sequence_ids;
+    std::vector<int32_t> sample_prior_output_rows;
     std::vector<int32_t> selected_token_idxes;
     std::vector<int32_t> sample_idxes;
 
@@ -98,8 +129,13 @@ class BatchInputBuilder {
     BatchForwardType batch_forward_type;
     uint32_t max_seq_len = 0;
     uint32_t q_max_seq_len = 0;
-    // Tracking token counts in KV cache，only used for deepseek chunked prefill
-    // ops on npu device
+    // Authoritative request-scoped execution counts. Keep these independent
+    // from backend-specific attention layouts such as q_seq_lens.
+    std::vector<int32_t> num_scheduled_tokens;
+    std::vector<int32_t> num_computed_tokens;
+    std::vector<int32_t> engram_lookback_token_ids;
+    std::vector<uint8_t> is_prefilling;
+    // Tracking token counts in KV cache for linear-attention state setup.
     std::vector<int32_t> kv_cache_tokens_nums;
 #if defined(USE_NPU)
     std::vector<int32_t> seq_lens;
@@ -113,7 +149,7 @@ class BatchInputBuilder {
     // Cache and block data
     std::vector<int32_t> new_token_slot_ids;
     std::vector<std::vector<int32_t>> block_tables_vec;
-    // multi block manager support for DeepSeek V4
+    // Grouped cache block tables.
     // [manager_num][batch_size][block_ids]
     std::vector<std::vector<std::vector<int32_t>>> multi_block_tables;
 
@@ -123,14 +159,16 @@ class BatchInputBuilder {
     // Additional data
     std::vector<int32_t> embedding_ids;
     std::vector<int32_t> linear_state_ids;
-    std::vector<int32_t> prefix_state_snapshot_ids;
-    std::vector<int32_t> prefix_state_snapshot_tokens;
+    std::vector<int32_t> linear_state_read_ids;
     std::vector<std::string> request_ids;
     std::vector<int32_t> extra_token_ids;
+    std::vector<int32_t> engram_history;
     std::vector<int32_t> mtp_shifted_token_ids;
+    std::vector<int32_t> eplb_decode_token_mask;
     std::vector<int32_t> mtp_bootstrap_row_idxes;
     std::vector<torch::Tensor> mtp_bootstrap_embeddings;
     std::vector<TransferKVInfo> transfer_kv_infos;
+    std::vector<MMData> scheduled_mm_data_vec;
 
     // for continuous kvcache
     std::vector<int64_t> new_cache_slot_offsets;  //[n_tokens]
@@ -142,19 +180,27 @@ class BatchInputBuilder {
     std::vector<int32_t> paged_kv_last_page_len;
   };
 
+  void apply_or_defer(BuilderState& state, std::function<void()> update);
+
   // Helper methods for sequence processing
   void process_single_sequence(
       int32_t seq_index,
       BuilderState* state_ptr = nullptr,
       std::unordered_set<int32_t>* write_block_ids_ptr = nullptr);
+  void process_multi_modal_inputs(Sequence* sequence,
+                                  uint32_t n_kv_cache_tokens,
+                                  uint32_t q_seq_len,
+                                  int32_t seq_index,
+                                  BuilderState* state_ptr = nullptr);
   void extract_tokens_and_positions(Sequence* sequence,
                                     uint32_t n_kv_cache_tokens,
                                     uint32_t seq_len,
-                                    uint32_t padded_seq_len,
                                     BuilderState* state_ptr = nullptr);
+  void append_linear_state_row(Sequence* sequence, BuilderState& state);
   torch::Tensor get_mrope_positions(Sequence* sequence,
                                     uint32_t start,
-                                    uint32_t end);
+                                    uint32_t end,
+                                    BuilderState& state);
 
   void handle_sampling_parameters(Sequence* sequence,
                                   BuilderState* state_ptr = nullptr);
@@ -177,9 +223,12 @@ class BatchInputBuilder {
   BuilderState state_;
 
   // Configuration
+  bool enable_json_object_output_ = true;
   bool use_mrope_ = false;
   uint32_t num_sequences_ = 0;
   bool need_unique_tokens_ = true;
+  bool build_eplb_decode_token_mask_ = false;
+  bool is_graph_warmup_ = false;
   int32_t cp_size_ = 1;
 
   // copy in and out cache contents

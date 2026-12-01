@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,10 +15,13 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace xllm {
 
 int64_t get_swa_blocks_per_seq(int64_t window_size, int64_t block_size);
+
+size_t swa_tail_blocks(size_t available_blocks, size_t blocks_per_window);
 
 }  // namespace xllm

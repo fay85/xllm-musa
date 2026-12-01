@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -22,18 +22,12 @@ limitations under the License.
 
 DEFINE_string(draft_model, "", "draft hf model path to the model file.");
 
-DEFINE_string(draft_devices,
-              "",
-              "Devices to run the draft model on, e.g. npu:0, npu:0,npu:1. "
-              "If omitted, uses the target model devices when speculative "
-              "decoding is enabled.");
-
 DEFINE_int32(num_speculative_tokens, 0, "Number of speculative tokens.");
 
 DEFINE_string(speculative_algorithm,
               "MTP",
               "Speculative decoding algorithm. Supported options: MTP, Eagle3, "
-              "Suffix. Default is MTP.");
+              "Suffix, DFlash, DFlash2 (NPU/MLU), DSpark. Default is MTP.");
 
 DEFINE_int32(speculative_suffix_cache_max_depth,
              64,
@@ -61,25 +55,81 @@ DEFINE_bool(speculative_suffix_use_tree_spec,
             "Whether to use tree-based suffix speculation instead of path "
             "speculation.");
 
-DEFINE_bool(enable_opt_validate_probs,
+DEFINE_string(draft_sampling_mode,
+              "greedy",
+              "Draft proposal sampling mode: greedy or probabilistic.");
+
+DEFINE_bool(enable_mtp_draft_body_tp1,
             false,
-            "Whether validate uses selected-only draft_probs [B,S] directly. "
-            "If false, selected-only cache values are restored to dense "
-            "[B,S,V].");
+            "Whether to run the MTP draft body with tensor-parallel size 1 "
+            "while keeping the draft LMHead on the target TP group.");
+
+#if defined(USE_MUSA)
+constexpr bool kMusaDefault_enable_mtp_draft_fp8_lm_head = true;
+#else
+constexpr bool kMusaDefault_enable_mtp_draft_fp8_lm_head = false;
+#endif
+
+DEFINE_bool(enable_mtp_draft_fp8_lm_head,
+            kMusaDefault_enable_mtp_draft_fp8_lm_head,
+            "MUSA only. Let the MTP draft propose tokens with a 128x128 "
+            "block-FP8 copy of the target LMHead. Target verification keeps "
+            "the original LMHead; only the draft proposals and their "
+            "acceptance rate change.");
+
+DEFINE_string(mtp_draft_vocab_path,
+              "",
+              "MUSA only. File listing one token id per line. The MTP draft "
+              "LMHead scores only these tokens with a 128x128 block-FP8 copy "
+              "of their target LMHead rows and gives every other token a -inf "
+              "logit. Target verification keeps the full LMHead; only the "
+              "draft proposals and their acceptance rate change.");
+
+#if defined(USE_MUSA)
+constexpr bool kMusaDefault_enable_mtp_target_fp8_lm_head = true;
+#else
+constexpr bool kMusaDefault_enable_mtp_target_fp8_lm_head = false;
+#endif
+
+DEFINE_bool(enable_mtp_target_fp8_lm_head,
+            kMusaDefault_enable_mtp_target_fp8_lm_head,
+            "MUSA only. Run the MTP target LMHead on a 128x128 block-FP8 "
+            "copy of its weight, halving the bytes read per verify, and "
+            "recompute the best logits of every token with the original "
+            "weight. Greedy outputs match the original LMHead except near "
+            "exact ties; other logits are approximate.");
+
+#if defined(USE_MUSA)
+constexpr bool kMusaDefault_enable_mtp_packed_verify_attention = true;
+#else
+constexpr bool kMusaDefault_enable_mtp_packed_verify_attention = false;
+#endif
+
+DEFINE_bool(enable_mtp_packed_verify_attention,
+            kMusaDefault_enable_mtp_packed_verify_attention,
+            "MUSA only. MTP target verification runs one causal FA3 decode "
+            "call per sequence over all of its verify tokens instead of "
+            "expanding every verify token into its own decode row, so each "
+            "KV page is read once per sequence.");
 
 DEFINE_bool(enable_atb_spec_kernel,
             false,
             "Whether to use ATB speculative kernel.");
 
+DEFINE_bool(enable_adaptive_speculative_decode,
+            false,
+            "Whether to enable adaptive speculative length for MTP decode.");
+
+DEFINE_double(
+    adaptive_speculative_min_gain,
+    0.0,
+    "Minimum relative throughput gain required to include a draft token in "
+    "adaptive speculative validation.");
+
 namespace xllm {
 
 void SpeculativeConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(draft_model);
-  if (config::is_flag_specified("draft_devices")) {
-    LOG(WARNING) << "--draft_devices is deprecated and will be removed in a "
-                    "future release. Because it's same as --devices.";
-  }
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(draft_devices);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(num_speculative_tokens);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(speculative_algorithm);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(speculative_suffix_cache_max_depth);
@@ -88,14 +138,19 @@ void SpeculativeConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(speculative_suffix_min_token_prob);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(speculative_suffix_max_cached_requests);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(speculative_suffix_use_tree_spec);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_opt_validate_probs);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(draft_sampling_mode);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mtp_draft_body_tp1);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mtp_draft_fp8_lm_head);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(mtp_draft_vocab_path);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mtp_target_fp8_lm_head);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mtp_packed_verify_attention);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_atb_spec_kernel);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_adaptive_speculative_decode);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(adaptive_speculative_min_gain);
 }
 
 void SpeculativeConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(draft_model);
-  // don't read rank-related config
-  // XLLM_CONFIG_ASSIGN_FROM_JSON(draft_devices);
   XLLM_CONFIG_ASSIGN_FROM_JSON(num_speculative_tokens);
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_algorithm);
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_cache_max_depth);
@@ -104,8 +159,15 @@ void SpeculativeConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_min_token_prob);
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_max_cached_requests);
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_use_tree_spec);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_opt_validate_probs);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(draft_sampling_mode);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mtp_draft_body_tp1);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mtp_draft_fp8_lm_head);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(mtp_draft_vocab_path);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mtp_target_fp8_lm_head);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mtp_packed_verify_attention);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_atb_spec_kernel);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_adaptive_speculative_decode);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(adaptive_speculative_min_gain);
 }
 
 void SpeculativeConfig::append_config_json(
@@ -113,9 +175,6 @@ void SpeculativeConfig::append_config_json(
   const SpeculativeConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, draft_model);
-  // don't dump rank-related config
-  //  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-  //      config_json, default_config, draft_devices);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, num_speculative_tokens);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -133,9 +192,23 @@ void SpeculativeConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, speculative_suffix_use_tree_spec);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_opt_validate_probs);
+      config_json, default_config, draft_sampling_mode);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_mtp_draft_body_tp1);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_mtp_draft_fp8_lm_head);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, mtp_draft_vocab_path);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_mtp_target_fp8_lm_head);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_mtp_packed_verify_attention);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_atb_spec_kernel);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_adaptive_speculative_decode);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, adaptive_speculative_min_gain);
 }
 
 SpeculativeConfig& SpeculativeConfig::get_instance() {
@@ -147,6 +220,19 @@ void SpeculativeConfig::initialize() {
   from_flags();
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
+  }
+  validate();
+}
+
+void SpeculativeConfig::validate() const {
+  const DraftSamplingMode mode =
+      parse_draft_sampling_mode(draft_sampling_mode());
+  const std::string& algorithm = speculative_algorithm();
+  if (mode == DraftSamplingMode::PROBABILISTIC) {
+    CHECK(is_probabilistic_draft_sampling_supported(algorithm))
+        << algorithm << " does not support draft_sampling_mode="
+        << kDraftSamplingModeProbabilistic
+        << ". Supported: MTP, DSpark, Eagle3.";
   }
 }
 

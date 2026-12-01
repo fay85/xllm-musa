@@ -1,11 +1,11 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,53 +19,37 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <cstdlib>
+#include <algorithm>
 #include <limits>
-#include <string>
 
 #include "common/global_flags.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/sampling/json_object_grammar.h"
 #include "logits_utils.h"
+#if defined(USE_MUSA)
+#include "core/kernels/musa/musa_ops_api.h"
+#endif
 #include "sampling_params.h"
 
 namespace xllm {
-namespace {
-
-bool should_suppress_deepseek_v4_bos() {
-  static const bool disabled = []() {
-    const char* env = std::getenv("XLLM_DSV4_ALLOW_BOS_GENERATION");
-    return env != nullptr && std::string(env) != "0" &&
-           std::string(env) != "false" && std::string(env) != "FALSE";
-  }();
-  if (disabled) {
-    return false;
-  }
-
-  const auto& config = ::xllm::ModelConfig::get_instance();
-  const std::string model_id = config.model_id();
-  const std::string model_path = config.model();
-  return model_id.find("DeepSeek-V4") != std::string::npos ||
-         model_id.find("deepseek-v4") != std::string::npos ||
-         model_path.find("DeepSeek-V4") != std::string::npos ||
-         model_path.find("deepseek-v4") != std::string::npos;
-}
-
-void suppress_deepseek_v4_bos(torch::Tensor& logits) {
-  static const bool enabled = should_suppress_deepseek_v4_bos();
-  if (!enabled || !logits.defined() || logits.dim() != 2 ||
-      logits.size(1) <= 0) {
+void Sampler::publish_logits(torch::Tensor& logits,
+                             const torch::Tensor& sample_logits,
+                             const torch::Tensor& sample_idxes,
+                             bool use_sample_indices) {
+  if (!use_sample_indices) {
+    logits = sample_logits;
     return;
   }
-  logits.index_put_({torch::indexing::Slice(), 0},
-                    -std::numeric_limits<float>::infinity());
+  logits = logits.to(sample_logits.scalar_type());
+  logits.index_copy_(/*dim=*/0, sample_idxes.to(torch::kLong), sample_logits);
 }
 
-}  // namespace
-
-SampleOutput Sampler::forward(torch::Tensor& logits,
-                              const SamplingParameters& params,
-                              const torch::Tensor& filter_mask) const {
-  SampleOutput output;
+torch::Tensor Sampler::apply_logits_processors(
+    torch::Tensor& logits,
+    const SamplingParameters& params,
+    const torch::Tensor& filter_mask) {
+  const torch::Tensor& effective_filter_mask =
+      filter_mask.defined() ? filter_mask : params.filter_mask;
   // apply frequency and presence penalties
   if (params.frequency_penalties.defined()) {
     apply_frequency_presence_penalties(logits,
@@ -82,13 +66,67 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
   }
 
   torch::Tensor sample_logits = logits;
+  torch::Tensor sample_filter_bitmask = params.filter_bitmask;
+  const bool use_sample_indices =
+      params.selected_token_idxes.numel() != params.sample_idxes.numel();
+  if (use_sample_indices) {
+    sample_logits = logits.index_select(/*dim=*/0, params.sample_idxes);
+    if (sample_filter_bitmask.defined()) {
+      sample_filter_bitmask =
+          sample_filter_bitmask.index_select(/*dim=*/0, params.sample_idxes);
+    }
+  }
+
+  if (sample_filter_bitmask.defined()) {
+    apply_token_bitmask_inplace(sample_logits, sample_filter_bitmask);
+  } else if (effective_filter_mask.defined()) {
+    CHECK_EQ(effective_filter_mask.dim(), 2)
+        << "filter_mask must be 2-D, dim=" << effective_filter_mask.dim();
+    CHECK_EQ(effective_filter_mask.size(0), sample_logits.size(0))
+        << "filter_mask batch mismatch, filter_mask.size(0)="
+        << effective_filter_mask.size(0)
+        << ", sample_logits.size(0)=" << sample_logits.size(0);
+    CHECK_EQ(effective_filter_mask.size(1), sample_logits.size(1))
+        << "filter_mask vocab mismatch, filter_mask.size(1)="
+        << effective_filter_mask.size(1)
+        << ", sample_logits.size(1)=" << sample_logits.size(1);
+    sample_logits = sample_logits + effective_filter_mask;
+  }
+  return sample_logits;
+}
+
+SampleOutput Sampler::forward(torch::Tensor& logits,
+                              const SamplingParameters& params,
+                              const torch::Tensor& filter_mask) const {
+  const torch::ScalarType prob_dtype = logits.scalar_type();
+  SampleOutput output;
+  torch::Tensor queried_logprobs;
+  torch::Tensor query_ids;
+  torch::Tensor query_valid;
+  torch::Tensor query_rows;
+  if (params.logprob_token_ids.defined()) {
+    query_valid = params.logprob_token_ids.ge(0);
+    query_rows = query_valid.any(/*dim=*/1).nonzero().view({-1});
+    if (query_rows.numel() > 0) {
+      query_ids = params.logprob_token_ids.index_select(/*dim=*/0, query_rows);
+      query_valid = query_valid.index_select(/*dim=*/0, query_rows);
+      const torch::Tensor query_sample_idxes =
+          params.sample_idxes.index_select(/*dim=*/0, query_rows);
+      const torch::Tensor original_rows =
+          logits.index_select(/*dim=*/0, query_sample_idxes);
+      queried_logprobs = torch::log_softmax(
+          original_rows, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+    }
+  }
+  torch::Tensor sample_logits =
+      apply_logits_processors(logits, params, filter_mask);
+
   torch::Tensor sample_temperatures = params.temperatures;
   torch::Tensor sample_top_k = params.top_k;
   torch::Tensor sample_top_p = params.top_p;
   const bool use_sample_indices =
       params.selected_token_idxes.numel() != params.sample_idxes.numel();
   if (use_sample_indices) {
-    sample_logits = logits.index_select(/*dim=*/0, params.sample_idxes);
     if (params.temperatures.defined()) {
       sample_temperatures =
           params.temperatures.index_select(/*dim=*/0, params.sample_idxes);
@@ -101,27 +139,64 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
     }
   }
 
-  if (filter_mask.defined()) {
-    CHECK_EQ(filter_mask.dim(), 2)
-        << "filter_mask must be 2-D, dim=" << filter_mask.dim();
-    CHECK_EQ(filter_mask.size(0), sample_logits.size(0))
-        << "filter_mask batch mismatch, filter_mask.size(0)="
-        << filter_mask.size(0)
-        << ", sample_logits.size(0)=" << sample_logits.size(0);
-    CHECK_EQ(filter_mask.size(1), sample_logits.size(1))
-        << "filter_mask vocab mismatch, filter_mask.size(1)="
-        << filter_mask.size(1)
-        << ", sample_logits.size(1)=" << sample_logits.size(1);
-    sample_logits = sample_logits + filter_mask;
+  if (params.all_greedy_sample && !params.logprobs && !params.return_probs &&
+      !use_sample_indices && !filter_mask.defined()) {
+    output.next_tokens = greedy_sample(sample_logits).to(torch::kLong);
+    publish_logits(
+        logits, sample_logits, params.sample_idxes, use_sample_indices);
+    return output;
   }
 
-  suppress_deepseek_v4_bos(sample_logits);
+  if (params.all_greedy_sample && !params.logprobs && params.return_probs &&
+      !use_sample_indices && !filter_mask.defined()) {
+    torch::Tensor sample_indices =
+        greedy_sample(sample_logits).to(torch::kLong);
+    torch::Tensor selected_logits =
+        sample_logits.gather(/*dim=*/-1, sample_indices.view({-1, 1}))
+            .to(torch::kFloat32);
+    torch::Tensor log_probs =
+        selected_logits - torch::logsumexp(sample_logits,
+                                           /*dim=*/-1,
+                                           /*keepdim=*/true);
+    output.next_tokens = sample_indices;
+    output.probs = log_probs.exp().view({-1}).to(prob_dtype);
+    publish_logits(
+        logits, sample_logits, params.sample_idxes, use_sample_indices);
+    return output;
+  }
 
   // apply temperatures, top-k and top-p
-  apply_top_k_top_p(
-      sample_logits, sample_temperatures, sample_top_k, sample_top_p);
+  TopKSampleWindow topk_window;
+  apply_top_k_top_p(sample_logits,
+                    sample_temperatures,
+                    sample_top_k,
+                    sample_top_p,
+                    &topk_window);
+  publish_logits(
+      logits, sample_logits, params.sample_idxes, use_sample_indices);
   if (use_sample_indices) {
     logits.index_copy_(/*dim=*/0, params.sample_idxes, sample_logits);
+  }
+
+  // top_k<=32 and no top_p: sample inside the window. Full-vocab softmax and
+  // cumsum only renormalize k finite logits. Scatter the window probs back so
+  // MTP rejection still sees a dense distribution.
+  if (topk_window.values.defined() && params.all_random_sample &&
+      !params.logprobs) {
+    auto window_probs = torch::softmax(
+        topk_window.values, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+    auto picks = random_sample(window_probs);
+    auto next_tokens =
+        topk_window.indices.gather(/*dim=*/-1, picks.view({-1, 1})).view({-1});
+    auto probs = torch::zeros(
+        {sample_logits.size(0), sample_logits.size(1)},
+        torch::TensorOptions()
+            .dtype(torch::kFloat32)
+            .device(sample_logits.device()));
+    probs.scatter_(/*dim=*/-1, /*index=*/topk_window.indices, /*src=*/window_probs);
+    output.probs = probs;
+    output.next_tokens = next_tokens.to(torch::kLong);
+    return output;
   }
 
   CHECK(params.do_sample.defined()) << "params.do_sample must be defined";
@@ -145,7 +220,9 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
     samples = torch::where(params.do_sample, random, greedy);
   }
   auto sample_indices = samples.to(torch::kLong);
-  output.probs = probs.to(logits.dtype());
+  // The MUSA top-k window path returns FP32 above. This fallback keeps the
+  // historical dtype used by the other backends.
+  output.probs = probs.to(prob_dtype);
   output.next_tokens = sample_indices;
 
   if (params.logprobs) {
@@ -170,8 +247,37 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
     output.logprobs = selected_logprobs.view({-1});
 
     if (params.max_top_logprobs > 0) {
-      auto [values, indices] =
-          logprobs.topk(params.max_top_logprobs, /*dim=*/-1);
+      // max_top_logprobs is the batch-wide max, so one request asking for more
+      // than the vocabulary would make topk throw and fail every request in the
+      // batch. The factories reject such requests up front
+      // (RequestSamplingParam::top_logprobs_vocab_error); clamp here as the
+      // last line of defense so the sampler can never be the failure point.
+      // Every consumer sizes by the returned row width, so a shorter row is
+      // safe.
+      const int64_t k =
+          std::min<int64_t>(params.max_top_logprobs, logprobs.size(-1));
+      auto [values, indices] = logprobs.topk(k, /*dim=*/-1);
+      if (params.logprob_token_ids.defined()) {
+        CHECK_LE(params.logprob_token_ids.size(1), k);
+      }
+      if (queried_logprobs.defined()) {
+        torch::Tensor requested = queried_logprobs.gather(
+            /*dim=*/1, query_ids.clamp_min(0).to(torch::kLong));
+        torch::Tensor query_values =
+            torch::full({query_rows.numel(), k},
+                        -std::numeric_limits<float>::infinity(),
+                        values.options());
+        torch::Tensor query_tokens =
+            torch::full({query_rows.numel(), k}, -1, indices.options());
+        query_values.slice(/*dim=*/1, /*start=*/0, /*end=*/query_ids.size(1))
+            .copy_(
+                requested.masked_fill(query_valid.logical_not(),
+                                      -std::numeric_limits<float>::infinity()));
+        query_tokens.slice(/*dim=*/1, /*start=*/0, /*end=*/query_ids.size(1))
+            .copy_(query_ids.to(torch::kLong));
+        values.index_copy_(/*dim=*/0, query_rows, query_values);
+        indices.index_copy_(/*dim=*/0, query_rows, query_tokens);
+      }
       output.top_logprobs = values;
       output.top_tokens = indices;
     }
@@ -181,11 +287,23 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
 }
 
 torch::Tensor Sampler::greedy_sample(const torch::Tensor& probs) {
+#if defined(USE_MUSA)
+  const torch::Tensor column_ids =
+      xllm::kernel::musa::lookup_compact_vocab_column_ids(probs);
+  if (xllm::kernel::musa::row_argmax_supported(probs)) {
+    return xllm::kernel::musa::row_argmax(probs, column_ids);
+  }
+  if (column_ids.defined()) {
+    return column_ids.index_select(/*dim=*/0, probs.argmax(/*dim=*/-1));
+  }
+#endif
   return probs.argmax(/*dim=*/-1);
 }
 
 torch::Tensor Sampler::random_sample(const torch::Tensor& probs) {
-#if defined(USE_MLU) || defined(USE_CUDA) || defined(USE_DCU)
+#if defined(USE_MUSA)
+  return xllm::kernel::musa::random_sample(probs);
+#elif defined(USE_MLU) || defined(USE_CUDA) || defined(USE_DCU)
   xllm::kernel::RandomSampleParams params;
   params.logits = probs;
   return xllm::kernel::random_sample(params);

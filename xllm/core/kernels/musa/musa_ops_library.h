@@ -15,27 +15,11 @@ limitations under the License.
 
 #pragma once
 
-<<<<<<<< HEAD:xllm/core/kernels/musa/musa_ops_library.h
 namespace xllm {
 
 // MUSA kernels in this tree are called through their native C++ and TVM-FFI
 // interfaces. There is currently no static TORCH_LIBRARY translation unit that
 // needs a linker anchor.
 inline void ensure_xllm_ops_registered() {}
-========
-#include <cstdint>
-
-namespace xllm {
-
-// REC model execution step constants
-constexpr size_t kRecDecodeSteps = 2;  // Number of decode iterations
-constexpr size_t kRecTotalSteps = kRecDecodeSteps + 1;  // 1 prefill + N decode
-
-enum class RecType : uint8_t {
-  kNone = 0,
-  kOneRec = 1,
-  kLlmRec = 2,
-};
->>>>>>>> multibatch:xllm/core/framework/request/rec_type.h
 
 }  // namespace xllm

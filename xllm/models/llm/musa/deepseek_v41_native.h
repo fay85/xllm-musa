@@ -124,6 +124,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     decode_21504_bucket_ =
         util::get_bool_env("XLLM_DSV41_DECODE_21504_BUCKET", false);
     CHECK(!decode_21504_bucket_ || full_decode_graph_);
+    decode_41216_bucket_ =
+        util::get_bool_env("XLLM_DSV41_DECODE_41216_BUCKET", false);
+    CHECK(!decode_41216_bucket_ || full_decode_graph_);
     if (static_decode_) {
       CHECK(!native_dspark_ ||
             (selective_spec_commit_ && verify_custom_allreduce_))
@@ -354,12 +357,14 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                  [this]() { deep_ep_ll_->reset_for_capture(); })
                            : std::function<void()>{},
           decode_3072_bucket_,
-          decode_21504_bucket_);
+          decode_21504_bucket_,
+          decode_41216_bucket_);
       CHECK(native_dspark_ || args_.layers_to_capture().empty());
       LOG(INFO) << "Native V4.1 fixed-capacity C1 Decode/verify enabled, graph="
                 << full_decode_graph_ << ", rows=1..6, capacities="
                 << (decode_3072_bucket_ ? "512/3072/4096" : "512/4096")
                 << (decode_21504_bucket_ ? "/21504" : "")
+                << (decode_41216_bucket_ ? "/41216" : "")
                 << "; Prefill stays eager";
     }
     if (!args_.layers_to_capture().empty()) {
@@ -947,6 +952,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         (static_cast<int32_t>(direct_rope_table_) << 5) |
         (static_cast<int32_t>(decode_3072_bucket_) << 6) |
         (static_cast<int32_t>(decode_21504_bucket_) << 7) |
+        (static_cast<int32_t>(decode_41216_bucket_) << 23) |
         (static_cast<int32_t>(
              util::get_bool_env("XLLM_DSV41_PREFILL_CUSTOM_ALLREDUCE", false))
          << 8) |
@@ -1140,7 +1146,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   void initialize_owner_deepep_policy() {
     const int64_t policy =
         static_cast<int64_t>(owner_attention_) |
-        (static_cast<int64_t>(owner_gather_outside_graph_) << 1);
+        (static_cast<int64_t>(owner_gather_outside_graph_) << 1) |
+        (static_cast<int64_t>(normal_prefill) << 2) |
+        (static_cast<int64_t>(
+             util::get_bool_env("XLLM_DSV41_PREFILL_RAGGED_M256", false))
+         << 3);
     if (tp_group_ != nullptr && tp_size() > 1) {
       const torch::Tensor local =
           torch::tensor({policy}, options_.dtype(torch::kInt64));
@@ -1462,8 +1472,23 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     moe.prefill_compact_experts =
         !moe.dense &&
         util::get_bool_env("XLLM_DSV41_PREFILL_COMPACT_EXPERTS", false);
-    moe.first_expert = (ep_group_ == nullptr ? 0 : ep_group_->rank()) *
-                       (args_.n_routed_experts() / ep_size());
+    prefill_expert_tp_ = util::get_int_env("XLLM_DSV41_PREFILL_EXPERT_TP", 1);
+    CHECK(prefill_expert_tp_ == 1 || (is_pd_prefill_mode() &&
+          !moe.deep_ep_ll && !moe.shared_expert_tp_reduce &&
+          moe.prefill_gate_row_partition));
+    moe.routed_expert_tp = prefill_expert_tp_;
+    if (const char* p = std::getenv("XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR")) {
+      CHECK(is_pd_prefill_mode() && moe.w4a8_static_activation &&
+            prefill_expert_tp_ == 1 &&
+            util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false));
+      CHECK(std::filesystem::is_regular_file(std::filesystem::path(p) /
+                                             "provider-progress.json"));
+      moe.prefill_ragged_provider = p;
+    }
+    const int64_t experts_in_group =
+        args_.n_routed_experts() / (ep_size() / moe.routed_expert_tp);
+    moe.first_expert = (ep_group_ == nullptr ? 0 : ep_group_->rank()) /
+                       moe.routed_expert_tp * experts_in_group;
     moe.topk = args_.num_experts_per_tok();
     moe.normalize = args_.norm_topk_prob();
     moe.scale = args_.routed_scaling_factor();
@@ -1604,16 +1629,33 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                   config.moe.first_expert,
                   args_.n_routed_experts() / ep_size())};
         }
+        const int64_t experts_in_group =
+            args_.n_routed_experts() /
+            (ep_size() / std::max<int64_t>(config.moe.routed_expert_tp, 1));
+        const int64_t parts =
+            std::max<int64_t>(config.moe.routed_expert_tp, 1);
+        const int64_t intermediate_rank =
+            ep_group_ == nullptr ? 0 : ep_group_->rank() % parts;
         std::tie(moe.expert[0], moe.scale[0]) =
             checkpoint.int4_experts(ffn + "experts",
                                     {"w1", "w3"},
                                     config.moe.first_expert,
-                                    args_.n_routed_experts() / ep_size());
+                                    experts_in_group,
+                                    intermediate_rank,
+                                    parts);
         std::tie(moe.expert[1], moe.scale[1]) =
             checkpoint.int4_experts(ffn + "experts",
                                     {"w2"},
                                     config.moe.first_expert,
-                                    args_.n_routed_experts() / ep_size());
+                                    experts_in_group,
+                                    intermediate_rank,
+                                    parts);
+        if (parts == 2) {
+          LOG(INFO) << "V41_PREFILL_EXPERT_TP_ALIGNED layer=" << index
+                    << " shard=" << intermediate_rank
+                    << " width=" << moe.expert[1].size(2) * 2
+                    << " k128_groups=" << moe.scale[1].size(2);
+        }
       } else {
         constexpr std::array<const char*, 3> kExpertProjection = {
             "w1", "w3", "w2"};
@@ -1779,6 +1821,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   std::unique_ptr<layer::DeepseekV41EngramHash> engram_hash_;
   torch::Tensor history_swa_;
   bool native_dspark_ = false;
+  bool normal_prefill = false;
+  int64_t prefill_expert_tp_ = 1;
   bool selective_spec_commit_ = false;
   bool fused_spec_snapshot_ = false;
   bool replaying_ = false;
@@ -1788,6 +1832,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   bool static_decode_ = false;
   bool decode_3072_bucket_ = false;
   bool decode_21504_bucket_ = false;
+  bool decode_41216_bucket_ = false;
   bool full_decode_graph_ = false;
   bool replicated_attention_ = false;
   bool owner_attention_ = false;

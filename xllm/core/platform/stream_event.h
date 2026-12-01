@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -44,6 +44,11 @@ class StreamEvent final {
 
   c10::Event& c10_event() { return c10_event_; }
 #endif
+
+  // Block the calling host thread until the recorded device work completes.
+  // This is intentionally different from Stream::wait_event(), which only
+  // installs a device-stream dependency and returns immediately on the host.
+  bool synchronize();
 
   DISALLOW_COPY_AND_ASSIGN(StreamEvent);
 

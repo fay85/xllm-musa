@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -22,10 +22,8 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <chrono>
-#include <cstdlib>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <utility>
 
 #include "common/global_flags.h"
@@ -38,30 +36,6 @@ limitations under the License.
 #include "util/hash_util.h"
 
 namespace xllm {
-namespace {
-
-bool dsv4_musa_model_trace_enabled() {
-  const char* env = std::getenv("XLLM_DSV4_MUSA_MODEL_TRACE");
-  return env != nullptr && std::string(env) != "0";
-}
-
-std::string tensor_shape_string(const torch::Tensor& tensor) {
-  if (!tensor.defined()) {
-    return "<undef>";
-  }
-  std::ostringstream os;
-  os << "[";
-  for (int64_t i = 0; i < tensor.dim(); ++i) {
-    if (i > 0) {
-      os << ",";
-    }
-    os << tensor.size(i);
-  }
-  os << "]";
-  return os.str();
-}
-
-}  // namespace
 
 RemoteWorker::RemoteWorker(int32_t global_rank,
                            const std::string& server_address,
@@ -102,6 +76,11 @@ bool RemoteWorker::wait_for_server_ready(const std::string& server_address) {
 
 bool RemoteWorker::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return channel_->allocate_kv_cache(kv_cache_shape);
+}
+
+bool RemoteWorker::set_speculative_validate_time_predictor(
+    const SpeculativeProfileRegistry::ValidateTimePredictor& predictor) {
+  return channel_->set_speculative_validate_time_predictor(predictor);
 }
 
 void RemoteWorker::get_cache_info(uint64_t& cluster_id,
@@ -151,16 +130,8 @@ std::tuple<int64_t, int64_t> RemoteWorker::estimate_kv_cache_capacity() {
 bool RemoteWorker::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<uint64_t>& src_blocks,
-    const std::vector<uint64_t>& dst_blocks,
-    const std::vector<uint64_t>& src_linear_state_ids,
-    const std::vector<uint64_t>& dst_linear_state_ids) {
-  return channel_->pull_kv_blocks(src_cluster_id,
-                                  src_addr,
-                                  src_blocks,
-                                  dst_blocks,
-                                  src_linear_state_ids,
-                                  dst_linear_state_ids);
+    const std::vector<KVTransferMapping>& mappings) {
+  return channel_->pull_kv_blocks(src_cluster_id, src_addr, mappings);
 }
 
 ForwardInput RemoteWorker::prepare_inputs(Batch& batch) {
@@ -200,28 +171,11 @@ folly::SemiFuture<std::optional<ForwardOutput>> RemoteWorker::step_async(
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
 RemoteWorker::step_remote_async(const ForwardInput& input) {
-  const bool trace = dsv4_musa_model_trace_enabled();
-  if (trace) {
-    LOG(INFO) << "[DSV4_MUSA_REMOTE] rank=" << global_rank_
-              << " stage=step_remote_async_enter device=" << device_.str()
-              << " tokens=" << tensor_shape_string(input.token_ids)
-              << " positions=" << tensor_shape_string(input.positions)
-              << " host_buffer_has_layout="
-              << input.input_host_buffer_has_layout;
-  }
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
       [this, input = std::move(input), promise = std::move(promise)]() mutable {
-        if (dsv4_musa_model_trace_enabled()) {
-          LOG(INFO) << "[DSV4_MUSA_REMOTE] rank=" << global_rank_
-                    << " stage=execute_model_async_begin";
-        }
         channel_->execute_model_async(input, promise);
-        if (dsv4_musa_model_trace_enabled()) {
-          LOG(INFO) << "[DSV4_MUSA_REMOTE] rank=" << global_rank_
-                    << " stage=execute_model_async_dispatched";
-        }
       });
   return future;
 }
@@ -289,26 +243,15 @@ folly::SemiFuture<bool> RemoteWorker::allocate_kv_cache_with_transfer_async(
 folly::SemiFuture<bool> RemoteWorker::pull_kv_blocks_async(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<uint64_t>& src_blocks,
-    const std::vector<uint64_t>& dst_blocks,
-    const std::vector<uint64_t>& src_linear_state_ids,
-    const std::vector<uint64_t>& dst_linear_state_ids) {
+    const std::vector<KVTransferMapping>& mappings) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
                         src_cluster_id,
                         src_addr,
-                        src_blocks,
-                        dst_blocks,
-                        src_linear_state_ids,
-                        dst_linear_state_ids,
+                        mappings,
                         promise = std::move(promise)]() mutable {
-    if (!channel_->pull_kv_blocks(src_cluster_id,
-                                  src_addr,
-                                  src_blocks,
-                                  dst_blocks,
-                                  src_linear_state_ids,
-                                  dst_linear_state_ids)) {
+    if (!channel_->pull_kv_blocks(src_cluster_id, src_addr, mappings)) {
       LOG(ERROR) << "PullKVCache failed";
       promise.setValue(false);
     } else {
@@ -334,7 +277,7 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
 void RemoteWorker::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
-  copy_threadpool_.schedule(
+  threadpool_.schedule(
       [this,
        batch_id = batch_id,
        block_transfer_info = std::move(block_transfer_info)]() mutable {
@@ -343,15 +286,13 @@ void RemoteWorker::transfer_kv_blocks(
 }
 
 void RemoteWorker::prefetch_from_storage(
-    const std::vector<BlockTransferInfo>& block_transfer_info,
-    std::shared_ptr<std::atomic<int32_t>> flag,
-    std::shared_ptr<std::atomic<uint32_t>> success_cnt) {
+    const std::shared_ptr<const StoragePrefetchRequest>& request,
+    std::shared_ptr<PrefetchResult> result,
+    size_t worker_index) {
   copy_threadpool_.schedule(
-      [this,
-       block_transfer_info = std::move(block_transfer_info),
-       flag = flag,
-       success_cnt = success_cnt]() mutable {
-        channel_->prefetch_from_storage(block_transfer_info, flag, success_cnt);
+      [this, request, result = std::move(result), worker_index]() mutable {
+        channel_->prefetch_from_storage(
+            *request, std::move(result), worker_index);
       });
 }
 
@@ -414,6 +355,22 @@ folly::SemiFuture<bool> RemoteWorker::wakeup_async(
       promise.setValue(true);
     }
   });
+  return future;
+}
+
+folly::SemiFuture<bool> RemoteWorker::update_weights_async(
+    const std::string& weights_path) {
+  folly::Promise<bool> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule(
+      [this, weights_path, promise = std::move(promise)]() mutable {
+        if (!channel_->update_weights(weights_path)) {
+          LOG(ERROR) << "UpdateWeights failed";
+          promise.setValue(false);
+        } else {
+          promise.setValue(true);
+        }
+      });
   return future;
 }
 

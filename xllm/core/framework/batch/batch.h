@@ -1,11 +1,11 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,7 +20,10 @@ limitations under the License.
 #include <absl/time/time.h>
 #include <torch/torch.h>
 
+#include <functional>
 #include <limits>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "core/framework/multimodal/mm_data.h"
@@ -34,6 +37,7 @@ limitations under the License.
 namespace xllm {
 
 struct ModelArgs;
+class PreparedForwardInput;
 
 static uint64_t batch_counter_ = 1;
 constexpr uint64_t UNINITIALIZED_BATCH_ID = 0x0;
@@ -50,9 +54,7 @@ class Batch {
 
   void add(const std::vector<Sequence*>& sequences);
 
-  void add(SequencesGroup* sequence_group) {
-    sequence_groups_.push_back(sequence_group);
-  }
+  void add(SequencesGroup* sequence_group);
 
   void update_forward_type(Sequence* sequence);
 
@@ -74,6 +76,8 @@ class Batch {
   }
 
   uint64_t batch_id() const { return batch_id_; }
+
+  void require_host_restore() { requires_host_restore_ = true; }
 
   // get the number of sequences in the batch
   size_t size() const { return sequences_.size(); }
@@ -97,6 +101,17 @@ class Batch {
                                      ThreadPool* thread_pool,
                                      int32_t cp_size = 1);
 
+  // Prepare on a candidate Batch; commit only after all ranks pass capacity.
+  // This updates the candidate's ordering/output targets. Its input may contain
+  // metadata-only multimodal tensors and must not be dispatched before commit.
+  PreparedForwardInput prepare_forward_input_candidate(const ModelArgs& args,
+                                                       ThreadPool* thread_pool,
+                                                       int32_t cp_size = 1);
+  ForwardInput commit_forward_input(PreparedForwardInput prepared);
+
+  // Preserve each request (including its beams) as one scheduling unit.
+  std::vector<Batch> split_by_request() const;
+
   // process output
   //
   // replace_fake_token:
@@ -111,7 +126,8 @@ class Batch {
                              bool force_requested_beam_result_size = false);
 
   void process_sample_output(const RawForwardOutput& raw_output,
-                             bool replace_fake_token);
+                             bool replace_fake_token,
+                             OptionalModelArgsRef model_args = std::nullopt);
 
   // process output for beam search kernel
   void process_beam_search_output(const RawForwardOutput& raw_output,
@@ -121,6 +137,14 @@ class Batch {
   void process_beam_sequence_group(const ForwardOutput& output);
   // mark all sequences as finished (used by rec model multi-round decoding)
   void finish();
+
+  // Finalize confirmed tokens using the core output batch event, after all
+  // sequence mutations. Explicit timestamps support deterministic tests.
+  void record_core_output(
+      RequestTiming::TimePoint now = RequestTiming::Clock::now());
+  void set_output_observer(std::function<void()> observer) {
+    output_observer_ = std::move(observer);
+  }
 
   // Refresh sequences_ from sequence_groups_ after beam search processing.
   // This is needed for RecEngine because SequencesGroup::process_beam_search()
@@ -140,6 +164,7 @@ class Batch {
   // Get all sequences from either sequences_ or sequence_groups_
   // Used by RecEngine to access sequences for stopping checker evaluation
   std::vector<Sequence*> get_sequences();
+  std::vector<Sequence*> get_sequences() const;
 
  private:
   struct OutputTarget {
@@ -148,6 +173,7 @@ class Batch {
     bool from_sample_slot = false;
   };
 
+  void stamp_host_restore(ForwardInput& forward_input);
   void refresh_output_targets();
   void refresh_onerec_prefill_output_targets();
   bool update_sequence_state(Sequence* seq, bool replace_fake_token);
@@ -166,6 +192,9 @@ class Batch {
   void dp_balance_shuffle_seqs();
 
   std::vector<Sequence*> sequences_;
+  std::vector<Block> inflight_blocks_;
+  // FixedSteps exposes each internal result batch to the frontend observer.
+  std::function<void()> output_observer_;
   std::vector<SequencesGroup*> sequence_groups_;
   std::vector<BlockTransferInfo> swap_block_transfer_infos_;
 
@@ -186,6 +215,7 @@ class Batch {
   BatchForwardType batch_forward_type_;
 
   uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
+  bool requires_host_restore_ = false;
 };
 
 }  // namespace xllm

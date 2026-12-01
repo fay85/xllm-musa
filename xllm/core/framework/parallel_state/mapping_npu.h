@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -90,6 +90,7 @@ class MappingNPU final {
   struct Options {
     PROPERTY(int32_t, num_lccl_comm_shards) = 1;
     PROPERTY(int32_t, lccl_comm_shard_id) = 0;
+    PROPERTY(int32_t, buffer_offset) = 0;
     // dp size
     PROPERTY(int32_t, dp_size) = -1;
     // tp size
@@ -104,6 +105,7 @@ class MappingNPU final {
     PROPERTY(int32_t, sp_size) = -1;
     // cp size
     PROPERTY(int32_t, cp_size) = -1;
+    PROPERTY(int32_t, layerwise_split_size) = 1;
     // kv split size: number of ranks across which KV cache is sharded.
     // -1 means "follow cp_size" (legacy: KV split width == CP size).
     // 1 means no KV split (each CP rank holds a full KV replica, ATB prefix
@@ -136,6 +138,10 @@ class MappingNPU final {
   // "full-replica / skip prefix AllGather" mode.
   void get_kv_split_group(ParallelInfo& parallel_info);
 
+  // Split every attention TP group into ordered contiguous layerwise-split
+  // subgroups.
+  void get_layerwise_split_group(ParallelInfo& parallel_info);
+
   void get_domain(ParallelInfo& src,
                   ParallelInfo& dst,
                   const int32_t start_idx);
@@ -147,10 +153,6 @@ class MappingNPU final {
   nlohmann::json to_json();
 
  private:
-  // HACK: Static counter for auto-assigning buffer_offset in multi-model
-  // scenarios. Increments for each MappingNPU instance. This is a hack and
-  // should be refactored later.
-  static int32_t s_buffer_offset_counter_;
   int32_t buffer_offset_ = 0;
   Options options_;
   std::string rank_table_file_;
@@ -173,6 +175,7 @@ class MappingNPU final {
   ParallelInfo attn_inner_sp_ = ParallelInfo();
   ParallelInfo attn_cp_ = ParallelInfo();
   ParallelInfo attn_kv_split_ = ParallelInfo();
+  ParallelInfo attn_layerwise_split_ = ParallelInfo();
 
   int32_t lccl_comm_domain_lower_bound_;
   int32_t lccl_comm_domain_upper_bound_;

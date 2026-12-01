@@ -1,11 +1,11 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -26,6 +26,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/types.h"
@@ -34,9 +35,13 @@ limitations under the License.
 #include "framework/config/execution_config.h"
 #include "framework/model/model_input_params.h"
 #include "framework/sampling/beam_searcher.h"
+#include "framework/sampling/draft_proposal.h"
+#include "framework/sampling/json_object_grammar.h"
 #include "framework/sampling/sampling_params.h"
-#include "platform/stream_event.h"
+#include "platform/device.h"
+#include "platform/platform.h"
 #include "runtime/dit_forward_params.h"
+#include "runtime/json_object_output_rows.h"
 
 namespace xllm {
 
@@ -57,7 +62,7 @@ inline bool supports_contiguous_forward_input_buffer(
     const torch::Device& device) {
 #if defined(USE_CUDA)
   return device.type() == torch::kCUDA;
-#elif defined(USE_MLU)
+#elif defined(USE_MLU) || defined(USE_MUSA)
   return device.type() == torch::kPrivateUse1;
 #elif defined(USE_NPU)
   (void)device;
@@ -148,7 +153,7 @@ struct ForwardInputBufferPlan {
         continue;
       }
       const void* ptr = base + entry.offset;
-#if defined(USE_CUDA)
+#if defined(USE_CUDA) || defined(USE_DCU)
       if (device.type() == torch::kCUDA) {
         *entry.target = get_tensor_from_blob(entry.host_tensor.sizes().vec(),
                                              entry.host_tensor.scalar_type(),
@@ -157,7 +162,7 @@ struct ForwardInputBufferPlan {
         continue;
       }
 #endif
-#if defined(USE_MLU)
+#if defined(USE_MLU) || defined(USE_MUSA)
       if (device.type() == torch::kPrivateUse1) {
         *entry.target = get_tensor_from_blob(entry.host_tensor.sizes().vec(),
                                              entry.host_tensor.scalar_type(),
@@ -187,29 +192,31 @@ inline bool add_sampling_to_plan(const SamplingParameters& source,
          plan.add(source.temperatures, &target.temperatures) &&
          plan.add(source.top_p, &target.top_p) &&
          plan.add(source.top_k, &target.top_k) &&
+         plan.add(source.logprob_token_ids, &target.logprob_token_ids) &&
          plan.add(source.unique_token_ids, &target.unique_token_ids) &&
          plan.add(source.unique_token_counts, &target.unique_token_counts) &&
          plan.add(source.unique_token_ids_lens,
                   &target.unique_token_ids_lens) &&
          plan.add(source.sample_idxes, &target.sample_idxes) &&
          plan.add(source.do_sample, &target.do_sample) &&
+         plan.add(source.filter_mask, &target.filter_mask) &&
+         plan.add(source.filter_bitmask, &target.filter_bitmask) &&
          plan.add(source.acc_logprob, &target.acc_logprob);
 }
 
 inline torch::Tensor normalize_positions_for_device(
     const torch::Tensor& positions) {
-#if defined(USE_CUDA) || defined(USE_ILU) || defined(USE_MUSA)
-  if (positions.defined() && positions.scalar_type() != torch::kInt64) {
+  if ((Platform::is_cuda() || Platform::is_ilu() || Platform::is_musa()) &&
+      positions.defined() && positions.scalar_type() != torch::kInt64) {
     return positions.to(torch::kInt64);
   }
-#endif
   return positions;
 }
 
 inline bool has_contiguous_input_buffer_exclusions(
     const ModelInputParams& params) {
   return params.multimodal.mm_data.valid() || params.has_onerec_params() ||
-         params.has_llmrec_params() || params.dit_forward_input.valid() ||
+         params.has_llmrec_params() || params.dit_forward_input.has_value() ||
          !params.multimodal.deep_stacks.empty();
 }
 
@@ -217,6 +224,7 @@ inline void clear_contiguous_input_buffer_tensor_targets(
     ModelInputParams& params) {
   params.embedding.input_embedding = torch::Tensor();
   params.embedding.linear_state_indices = torch::Tensor();
+  params.embedding.linear_state_read_indices = torch::Tensor();
   params.embedding.mtp_bootstrap_embeddings = torch::Tensor();
   params.block_copy.src_block_indices = torch::Tensor();
   params.block_copy.dst_block_indices = torch::Tensor();
@@ -263,6 +271,8 @@ inline bool add_model_tensors_to_plan(const ModelInputParams& source,
                   &target.embedding.input_embedding) &&
          plan.add(source.embedding.linear_state_indices,
                   &target.embedding.linear_state_indices) &&
+         plan.add(source.embedding.linear_state_read_indices,
+                  &target.embedding.linear_state_read_indices) &&
          plan.add(source.embedding.mtp_bootstrap_embeddings,
                   &target.embedding.mtp_bootstrap_embeddings) &&
          plan.add(source.block_copy.src_block_indices,
@@ -287,8 +297,7 @@ inline torch::Tensor gather_tensor_by_indices(
   if (cpu_tensor.dim() <= 1) {
     return cpu_tensor.index_select(0, gather_indices);
   }
-  CHECK_EQ(cpu_tensor.dim(), 2)
-      << "Expected 1-D or 2-D tensor for CP partition";
+  CHECK_EQ(cpu_tensor.dim(), 2) << "Expected 1-D or 2-D tensor for CP shard";
   return cpu_tensor.index_select(1, gather_indices);
 }
 
@@ -311,11 +320,15 @@ inline torch::Tensor int_vector_to_cpu_tensor(
   if (values.empty()) {
     return torch::Tensor();
   }
-  return torch::tensor(values,
-                       torch::TensorOptions()
-                           .dtype(torch::kInt)
-                           .device(torch::kCPU)
-                           .pinned_memory(true));
+  torch::Tensor tensor = torch::empty({static_cast<int64_t>(values.size())},
+                                      torch::TensorOptions()
+                                          .dtype(torch::kInt)
+                                          .device(torch::kCPU)
+                                          .pinned_memory(true));
+  std::memcpy(tensor.data_ptr<int32_t>(),
+              values.data(),
+              values.size() * sizeof(int32_t));
+  return tensor;
 }
 
 template <typename T>
@@ -403,6 +416,12 @@ class WorkerType {
   Value value_;
 };
 
+// Worker-local KV slot layout for NPU CP (not transported).
+enum class KvSlotLayout : int8_t {
+  LOGICAL_REAL = 0,  // Builder slots; input to prepare_cache_slots.
+  NPU_CP_RECOVERED_PHYSICAL = 1,  // Already CP-expanded; skip re-prepare.
+};
+
 // Step-level decode metadata for Rec multi-round (device loop).
 struct StepDecodeMeta {
   int32_t batch_size = 0;
@@ -463,7 +482,7 @@ struct ForwardInput {
     inputs.device_input_buffer = device_input_buffer;
     inputs.input_host_buffer_has_layout = input_host_buffer_has_layout;
     inputs.device_tensors_ready = true;
-    inputs.cp_partitioned = cp_partitioned;
+    inputs.kv_slot_layout = kv_slot_layout;
     return inputs;
   }
 
@@ -526,7 +545,14 @@ struct ForwardInput {
     inputs.transfer_kv_infos = transfer_kv_infos;
     inputs.step_decode = step_decode;
     inputs.skip_sampling_for_logits_only = skip_sampling_for_logits_only;
-    inputs.cp_partitioned = cp_partitioned;
+    inputs.return_selected_hidden = return_selected_hidden;
+    inputs.kv_slot_layout = kv_slot_layout;
+    inputs.metadata_ready_event = metadata_ready_event;
+    inputs.retained_device_tensors = retained_device_tensors;
+    inputs.sample_sequence_ids = sample_sequence_ids;
+    inputs.sample_prior_output_rows = sample_prior_output_rows;
+    inputs.json_object_states = json_object_states;
+    inputs.json_object_state_snapshots = json_object_state_snapshots;
   }
 
   void set_host_views(ForwardInput& inputs) const {
@@ -581,11 +607,24 @@ struct ForwardInput {
   ModelInputParams input_params;
   SamplingParameters sampling_params;
   SamplingParameters decoder_sampling_params;
+  std::vector<std::string> sample_sequence_ids;
+  std::vector<int32_t> sample_prior_output_rows;
+  std::vector<JsonObjectGrammarState> json_object_states;
+  std::vector<JsonObjectGrammarSnapshot> json_object_state_snapshots;
+  // Flattened [sequence][draft position] flags produced during MTP
+  // validation. This is execution-local metadata and is not transported.
+  std::vector<uint8_t> json_object_invalid_draft;
+  // Errors detected while aligning prior overlap output with grammar rows.
+  std::vector<JsonObjectOutputError> json_object_errors;
 
   // step-level decode metadata
   std::optional<StepDecodeMeta> step_decode;
   // If true, skip sampler forward and only keep logits.
   bool skip_sampling_for_logits_only = false;
+  // If true, populate ForwardOutput.selected_hidden with hidden states matching
+  // the `logits` selection layout. Used by DSpark ConfidenceHead which needs
+  // pre-lm_head hidden states of the draft tokens.
+  bool return_selected_hidden = false;
 
   // kv info for disaggregated prefill/decode
   std::vector<TransferKVInfo> transfer_kv_infos;
@@ -601,303 +640,23 @@ struct ForwardInput {
   // then skip rebuilding/H2D in ForwardInput::to().
   bool device_tensors_ready = false;
 
-  // True once cp::cp_partition_inplace has produced the per-CP-rank slice.
-  bool cp_partitioned = false;
+  // new_cache_slots layout; flip after one-shot CP remap.
+  KvSlotLayout kv_slot_layout = KvSlotLayout::LOGICAL_REAL;
 
   // Device-side readiness dependencies for inputs prepared on a different
   // stream. These are local runtime handles and are intentionally not included
   // in proto or shared-memory transport.
   StreamEventPtr metadata_ready_event;
+
+  // Keep cross-stream metadata sources alive through no-sync execution. These
+  // handles are local runtime state and are not serialized.
+  std::vector<torch::Tensor> retained_device_tensors;
 };
-
-#if 0  // Legacy engine-side CP partition; superseded by
-       // cp::cp_partition_inplace.
-inline ForwardInput cp_partition_forward_input(const ForwardInput& input,
-                                               int32_t cp_rank,
-                                               int32_t cp_size) {
-  if (cp_size <= 1 || !input.host_token_ids().defined() ||
-      !input.input_params.meta.batch_forward_type.is_prefill()) {
-    return input;
-  }
-
-  CHECK_GT(cp_size, 0);
-  CHECK_GE(cp_rank, 0);
-  CHECK_LT(cp_rank, cp_size);
-  CHECK_GT(input.input_params.meta.num_sequences, 0);
-
-  ForwardInput output = input;
-  output.set_host_views(output);
-
-  auto host_vector_or_tensor = [](const std::vector<int32_t>& host_values,
-                                  const torch::Tensor& tensor) {
-    if (!host_values.empty()) {
-      return host_values;
-    }
-    return detail::tensor_to_vector<int32_t>(tensor);
-  };
-
-  const std::vector<int32_t> seq_lens =
-      host_vector_or_tensor(input.input_params.attention.host.kv_seq_lens,
-                            input.input_params.attention.device.kv_seq_lens);
-  const std::vector<int32_t> q_seq_lens =
-      host_vector_or_tensor(input.input_params.attention.host.q_seq_lens,
-                            input.input_params.attention.device.q_seq_lens);
-  const int32_t num_sequences = input.input_params.meta.num_sequences;
-
-  auto to_seq_lens =
-      [&](const std::vector<int32_t>& lens) -> std::vector<int32_t> {
-    if (lens.empty()) {
-      return std::vector<int32_t>(num_sequences, 0);
-    }
-    const bool is_cumsum =
-        lens.size() == static_cast<size_t>(num_sequences + 1) &&
-        lens.front() == 0;
-    std::vector<int32_t> result;
-    result.reserve(num_sequences);
-    if (is_cumsum) {
-      for (int32_t i = 0; i < num_sequences; ++i) {
-        result.push_back(std::max(0, lens[i + 1] - lens[i]));
-      }
-    } else {
-      CHECK_GE(lens.size(), static_cast<size_t>(num_sequences));
-      for (int32_t i = 0; i < num_sequences; ++i) {
-        result.push_back(std::max(0, lens[i]));
-      }
-    }
-    return result;
-  };
-
-  const std::vector<int32_t> input_lens =
-      !q_seq_lens.empty() ? to_seq_lens(q_seq_lens) : to_seq_lens(seq_lens);
-
-  const int32_t num_chunks = cp_size * 2;
-  const int64_t token_num = input.host_token_ids().numel();
-  std::vector<int32_t> cp_q_lens;
-  cp_q_lens.reserve(num_sequences);
-  std::vector<int64_t> gather_indices;
-  gather_indices.reserve(static_cast<size_t>(token_num));
-  int32_t cp_global_max_seq_len = 0;
-
-  std::vector<int64_t> old_seq_offsets;
-  old_seq_offsets.reserve(num_sequences + 1);
-  old_seq_offsets.push_back(0);
-
-  for (int32_t seq_idx = 0; seq_idx < num_sequences; ++seq_idx) {
-    const int32_t input_len = std::max(0, input_lens[seq_idx]);
-    const int64_t seq_start = old_seq_offsets.back();
-    const int64_t chunk_len =
-        (input_len + num_chunks - 1) / static_cast<int64_t>(num_chunks);
-
-    auto range_len = [&](int64_t local_start, int64_t local_end) -> int64_t {
-      local_start = std::max<int64_t>(0, local_start);
-      local_end = std::max<int64_t>(0, local_end);
-      local_start = std::min<int64_t>(local_start, input_len);
-      local_end = std::min<int64_t>(local_end, input_len);
-      return std::max<int64_t>(0, local_end - local_start);
-    };
-
-    int64_t local_len = 0;
-    auto append_range = [&](int64_t local_start, int64_t local_end) {
-      const int64_t valid_len = range_len(local_start, local_end);
-      if (valid_len <= 0) {
-        return;
-      }
-      const int64_t start =
-          std::max<int64_t>(0, std::min<int64_t>(local_start, input_len));
-      for (int64_t i = 0; i < valid_len; ++i) {
-        gather_indices.push_back(seq_start + start + i);
-      }
-      local_len += valid_len;
-    };
-
-    append_range(chunk_len * cp_rank, chunk_len * (cp_rank + 1));
-    append_range(chunk_len * (num_chunks - 1 - cp_rank),
-                 chunk_len * (num_chunks - cp_rank));
-
-    cp_q_lens.push_back(static_cast<int32_t>(local_len));
-    old_seq_offsets.push_back(seq_start + input_len);
-
-    int64_t seq_cp_max = 0;
-    for (int32_t rank = 0; rank < cp_size; ++rank) {
-      const int64_t former_len =
-          range_len(chunk_len * rank, chunk_len * (rank + 1));
-      const int64_t latter_len = range_len(chunk_len * (num_chunks - 1 - rank),
-                                           chunk_len * (num_chunks - rank));
-      seq_cp_max = std::max(seq_cp_max, former_len + latter_len);
-    }
-    cp_global_max_seq_len =
-        std::max(cp_global_max_seq_len, static_cast<int32_t>(seq_cp_max));
-  }
-  CHECK_EQ(old_seq_offsets.back(), token_num);
-
-  output.token_ids_host =
-      detail::gather_tensor_by_indices(input.host_token_ids(), gather_indices);
-  output.token_ids = output.token_ids_host;
-  output.positions_host =
-      detail::gather_tensor_by_indices(input.host_positions(), gather_indices);
-  output.positions = output.positions_host;
-  output.input_params.attention.host.new_cache_slots = host_vector_or_tensor(
-      input.input_params.attention.host.new_cache_slots,
-      input.input_params.attention.device.new_cache_slots);
-  if (!output.input_params.attention.host.new_cache_slots.empty() &&
-      output.input_params.attention.host.new_cache_slots.size() ==
-          static_cast<size_t>(token_num)) {
-    std::vector<int32_t> cp_new_cache_slots;
-    cp_new_cache_slots.reserve(gather_indices.size());
-    for (int64_t idx : gather_indices) {
-      cp_new_cache_slots.push_back(
-          output.input_params.attention.host
-              .new_cache_slots[static_cast<size_t>(idx)]);
-    }
-    output.input_params.attention.host.new_cache_slots =
-        std::move(cp_new_cache_slots);
-    output.input_params.attention.device.new_cache_slots =
-        detail::int_vector_to_cpu_tensor(
-            output.input_params.attention.host.new_cache_slots);
-  }
-  if (input.input_params.embedding.input_embedding.defined() &&
-      input.input_params.embedding.input_embedding.size(0) == token_num) {
-    output.input_params.embedding.input_embedding =
-        detail::gather_tensor_by_indices_on_dim(
-            input.input_params.embedding.input_embedding,
-            gather_indices,
-            /*dim=*/0);
-  }
-  if (input.input_params.attention.device.new_cache_slot_offsets.defined() &&
-      input.input_params.attention.device.new_cache_slot_offsets.size(0) ==
-          token_num) {
-    output.input_params.attention.device.new_cache_slot_offsets =
-        detail::gather_tensor_by_indices_on_dim(
-            input.input_params.attention.device.new_cache_slot_offsets,
-            gather_indices,
-            /*dim=*/0);
-  }
-
-  auto build_seq_lens = [&](const std::vector<int32_t>& original,
-                            const std::vector<int32_t>& lengths) {
-    const bool is_cumsum =
-        original.size() == static_cast<size_t>(num_sequences + 1) &&
-        !original.empty() && original.front() == 0;
-    std::vector<int32_t> result;
-    if (is_cumsum) {
-      result.reserve(num_sequences + 1);
-      result.push_back(0);
-      for (const int32_t len : lengths) {
-        result.push_back(result.back() + len);
-      }
-    } else {
-      result.assign(lengths.begin(), lengths.end());
-    }
-    return result;
-  };
-
-  std::vector<int32_t> cp_q_seq_lens = build_seq_lens(q_seq_lens, cp_q_lens);
-  std::vector<int32_t> cp_seq_lens = build_seq_lens(seq_lens, cp_q_lens);
-  std::vector<int32_t> cp_q_cu_seq_lens(cp_q_lens.size());
-  std::partial_sum(
-      cp_q_lens.begin(), cp_q_lens.end(), cp_q_cu_seq_lens.begin());
-
-  output.input_params.attention.host.q_seq_lens = cp_q_seq_lens;
-  output.input_params.attention.host.kv_seq_lens = cp_seq_lens;
-  output.input_params.attention.host.q_cu_seq_lens = cp_q_cu_seq_lens;
-  output.input_params.attention.device.q_seq_lens =
-      detail::int_vector_to_cpu_tensor(cp_q_seq_lens);
-  output.input_params.attention.device.kv_seq_lens =
-      detail::int_vector_to_cpu_tensor(cp_seq_lens);
-  output.input_params.attention.device.q_cu_seq_lens =
-      detail::int_vector_to_cpu_tensor(cp_q_cu_seq_lens);
-  output.input_params.meta.q_max_seq_len = cp_global_max_seq_len;
-  output.input_params.meta.kv_max_seq_len = cp_global_max_seq_len;
-
-  if (input.sampling_params.selected_token_idxes.defined() &&
-      input.sampling_params.selected_token_idxes.numel() > 0) {
-    std::vector<int32_t> selected_token_idxes =
-        detail::tensor_to_vector<int32_t>(
-            input.sampling_params.selected_token_idxes);
-    const int64_t selected_num =
-        static_cast<int64_t>(selected_token_idxes.size());
-    std::vector<int64_t> remapped_idxes;
-    remapped_idxes.reserve(static_cast<size_t>(selected_num));
-
-    const int64_t num_chunks_i64 = static_cast<int64_t>(cp_size) * 2;
-    std::vector<int64_t> seq_context_lens(num_sequences, 0);
-    std::vector<int64_t> selected_seq_idx(static_cast<size_t>(selected_num), 0);
-
-    for (int64_t i = 0; i < selected_num; ++i) {
-      const int64_t old_idx = selected_token_idxes[static_cast<size_t>(i)];
-      auto upper = std::upper_bound(
-          old_seq_offsets.begin(), old_seq_offsets.end(), old_idx);
-      int64_t seq_idx =
-          static_cast<int64_t>(upper - old_seq_offsets.begin()) - 1;
-      seq_idx = std::max<int64_t>(
-          0,
-          std::min<int64_t>(seq_idx, static_cast<int64_t>(num_sequences) - 1));
-      selected_seq_idx[static_cast<size_t>(i)] = seq_idx;
-
-      const int64_t seq_start = old_seq_offsets[static_cast<size_t>(seq_idx)];
-      const int64_t seq_end = old_seq_offsets[static_cast<size_t>(seq_idx + 1)];
-      const int64_t seq_len = std::max<int64_t>(0, seq_end - seq_start);
-      const int64_t context_len = std::max<int64_t>(
-          1, std::min<int64_t>(old_idx - seq_start + 1, seq_len));
-      seq_context_lens[static_cast<size_t>(seq_idx)] =
-          std::max(seq_context_lens[static_cast<size_t>(seq_idx)], context_len);
-    }
-
-    std::vector<int64_t> chunk_lens(num_sequences, 1);
-    std::vector<int64_t> seq_prefix_per_rank(num_sequences, 0);
-    int64_t token_num_per_rank = 0;
-    for (int32_t seq_idx = 0; seq_idx < num_sequences; ++seq_idx) {
-      int64_t chunk_len = (seq_context_lens[static_cast<size_t>(seq_idx)] +
-                           num_chunks_i64 - 1) /
-                          num_chunks_i64;
-      chunk_len = std::max<int64_t>(1, chunk_len);
-      chunk_lens[static_cast<size_t>(seq_idx)] = chunk_len;
-      seq_prefix_per_rank[static_cast<size_t>(seq_idx)] = token_num_per_rank;
-      token_num_per_rank += (chunk_len * num_chunks_i64) / cp_size;
-    }
-
-    for (int64_t i = 0; i < selected_num; ++i) {
-      const int64_t old_idx = selected_token_idxes[static_cast<size_t>(i)];
-      const int64_t seq_idx = selected_seq_idx[static_cast<size_t>(i)];
-      const int64_t seq_start = old_seq_offsets[static_cast<size_t>(seq_idx)];
-      const int64_t seq_context_len =
-          seq_context_lens[static_cast<size_t>(seq_idx)];
-      const int64_t chunk_len = chunk_lens[static_cast<size_t>(seq_idx)];
-
-      int64_t token_pos = old_idx - seq_start;
-      token_pos = std::max<int64_t>(
-          0, std::min<int64_t>(token_pos, seq_context_len - 1));
-      const int64_t chunk_id = token_pos / chunk_len;
-      const int64_t offset = token_pos % chunk_len;
-      const int64_t rank_id =
-          chunk_id >= cp_size ? static_cast<int64_t>(2 * cp_size) - chunk_id - 1
-                              : chunk_id;
-      const int64_t remap_idx =
-          token_num_per_rank * rank_id +
-          seq_prefix_per_rank[static_cast<size_t>(seq_idx)] +
-          (chunk_id / cp_size) * chunk_len + offset;
-      remapped_idxes.push_back(remap_idx);
-    }
-
-    std::vector<int32_t> remapped_selected_token_idxes;
-    remapped_selected_token_idxes.reserve(remapped_idxes.size());
-    for (int64_t idx : remapped_idxes) {
-      remapped_selected_token_idxes.push_back(static_cast<int32_t>(idx));
-    }
-    output.sampling_params.selected_token_idxes =
-        detail::int_vector_to_cpu_tensor(remapped_selected_token_idxes);
-  }
-
-  output.input_host_buffer = torch::Tensor();
-  output.device_input_buffer = torch::Tensor();
-  output.input_host_buffer_has_layout = false;
-  output.device_tensors_ready = false;
-  return output;
-}
-#endif
 
 // output after forward execution
 struct ForwardOutput {
+  // Local runtime handle, not in proto/shm; metrics recording skips warmup.
+  bool is_graph_warmup = false;
   // sample parameters for speculative decoding
   torch::Tensor do_sample;
   // whether to return logprobs
@@ -905,21 +664,40 @@ struct ForwardOutput {
   // max number of top logprobs in the batch
   int64_t max_top_logprobs = 0;
   SampleOutput sample_output;
+  // The target sampler publishes masked logits before returning sampled tokens.
+  // MTP validation uses these local flags to enforce filtering without applying
+  // the same mask twice. Logits-only execution leaves both flags false.
+  bool filter_bitmask_applied_to_logits = false;
+  bool filter_mask_applied_to_logits = false;
+  std::vector<JsonObjectOutputError> json_object_errors;
+  std::vector<std::string> failed_request_ids;
   // Keep no-sync input tensor handles alive until downstream consumers finish
-  // using outputs on the same compute stream.
-  std::shared_ptr<ForwardInput> retained_input;
+  // using outputs on the same compute stream. Composite workers append child
+  // outputs' retained inputs here. Local runtime handles; not in proto/shm.
+  std::vector<std::shared_ptr<ForwardInput>> retained_inputs;
   // Device-side readiness dependency for no-sync outputs. This local runtime
   // handle is intentionally not included in proto or shared-memory transport.
   StreamEventPtr ready_event;
+  bool requires_host_retirement = false;
+  bool defer_block_speculative_metrics = false;
+  // Sampling publishes processed logits, possibly with a promoted dtype.
+  // Logits-only execution returns raw model logits instead.
   torch::Tensor logits;
+  std::optional<DraftProposal> draft_proposal;
+  torch::Tensor draft_confidence_probs;
   torch::Tensor embedding;
-  torch::Tensor dsa_topk_indices;
+  // Selected hidden states matching `logits` layout: [num_selected,
+  // hidden_dim]. Populated when a speculative worker asks for the pre-lm_head
+  // hidden (e.g. DSpark's ConfidenceHead needs the draft-step hidden). Only
+  // computed when `input.return_selected_hidden` is true.
+  torch::Tensor selected_hidden;
+  // Backend-neutral state for the next MTP draft step.
+  MtpTopkStatePtr mtp_topk_state;
 
   // for eplb, collect the tokens load of experts on each worker.
   torch::Tensor expert_load_data;
-  // for eplb, indicates that the specified layer on the worker
-  // has completed the asynchronous loading of new weight.
-  int32_t prepared_layer_id;
+  // EPLB prepare-attempt token completed by this worker.
+  int64_t prepared_token = -1;
 
   BeamSearchOutput beam_search_output;
   torch::Tensor beam_sequence_group;
@@ -928,14 +706,62 @@ struct ForwardOutput {
   DiTForwardOutput dit_forward_output;
 };
 
+inline ForwardOutput make_failed_output(
+    std::vector<std::string> failed_request_ids) {
+  ForwardOutput output;
+  output.failed_request_ids = std::move(failed_request_ids);
+  return output;
+}
+
+inline std::optional<ForwardOutput> make_non_driver_forward_output(
+    ForwardOutput output,
+    std::vector<std::string> failed_request_ids,
+    bool eplb_enabled) {
+  output.failed_request_ids = std::move(failed_request_ids);
+  if (eplb_enabled || !output.failed_request_ids.empty()) {
+    return output;
+  }
+  return std::nullopt;
+}
+
+inline void copy_retained_inputs(ForwardOutput& destination,
+                                 const ForwardOutput& source) {
+  destination.retained_inputs.insert(destination.retained_inputs.end(),
+                                     source.retained_inputs.begin(),
+                                     source.retained_inputs.end());
+}
+
+inline void transfer_retained_inputs(ForwardOutput& destination,
+                                     ForwardOutput& source) {
+  CHECK_NE(&destination, &source)
+      << "transfer_retained_inputs cannot alias source and destination";
+  destination.retained_inputs.insert(
+      destination.retained_inputs.end(),
+      std::make_move_iterator(source.retained_inputs.begin()),
+      std::make_move_iterator(source.retained_inputs.end()));
+  source.retained_inputs.clear();
+}
+
+inline std::vector<std::shared_ptr<ForwardInput>> take_retained_inputs(
+    ForwardOutput& source) {
+  return std::exchange(source.retained_inputs, {});
+}
+
 struct RawSampleOutput {
   std::vector<RawToken> tokens;  // num tokens
+  // multimodal embedding output for this sequence
+  std::vector<torch::Tensor> mm_embeddings;
+  SpeculativeTokenStats speculative_token_stats;
 };
 
 struct RawForwardOutput {
   std::vector<RawSampleOutput> outputs;  // num seqs
+  // CTC outputs indexed by batch position, independent of sampled rows.
+  std::vector<MMDict> mm_dict_vec;
+  std::vector<JsonObjectOutputError> json_object_errors;
+  std::vector<std::string> failed_request_ids;
   std::vector<int64_t> expert_load_data;
-  int32_t prepared_layer_id;
+  int64_t prepared_token = -1;
   // beam search kernel output
   std::vector<int32_t> src_seq_idxes;
   std::vector<int32_t> out_tokens;
@@ -943,8 +769,6 @@ struct RawForwardOutput {
 
   // batch-level beam output for Rec multi-round mode
   std::vector<int32_t> beam_sequence_group;  // flattened 2D
-  // multimodal embedding output
-  std::vector<torch::Tensor> mm_embeddings;
   // dit output data
   DiTForwardOutput dit_forward_output;
 };

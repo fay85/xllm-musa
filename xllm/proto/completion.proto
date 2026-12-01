@@ -20,8 +20,9 @@ package xllm.proto;
 
 import "common.proto";
 import "rec.proto";
+import "provider.proto";
 
-// Next ID: 44
+// Next ID: 50
 message CompletionRequest {
   // ID of the model to use. (required)
   // You can use the ListModels endpoint to list available models.
@@ -142,8 +143,16 @@ message CompletionRequest {
   // default = false
   optional bool include_stop_str_in_output = 42;
 
+  // Match the xLLM Service V2 CompletionRequest wire contract.
+  RequestCorrelation correlation = 43;
+  optional uint64 remaining_deadline_ms = 44;
+  optional uint64 first_event_retry_budget_ms = 45;
+  optional uint64 first_event_dispatch_margin_ms = 46;
+  ExecutionPlan execution_plan = 47;
+  string kv_namespace = 48;
+
   // Request full-vocabulary log probabilities for token IDs at one generation step.
-  repeated int32 logprob_token_ids = 43;
+  repeated int32 logprob_token_ids = 49;
 }
 
 message LogProbs {

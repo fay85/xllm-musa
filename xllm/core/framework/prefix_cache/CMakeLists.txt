@@ -3,21 +3,35 @@ include(cc_library)
 
 cc_library(
   NAME
-    prefix_cache
+    block_hasher
   HDRS
     block_hasher.h
-    prefix_cache.h
-    prefix_cache_with_upload.h
-    prefix_cache_factory.h
   SRCS
     block_hasher.cpp
+  DEPS
+    :config
+    :multimodal
+    glog::glog
+    torch
+    xxHash
+)
+
+cc_library(
+  NAME
+    prefix_cache
+  HDRS
+    prefix_cache.h
+    linear_state_prefix_cache.h
+    prefix_cache_factory.h
+  SRCS
     prefix_cache.cpp
-    prefix_cache_with_upload.cpp
+    linear_state_prefix_cache.cpp
     prefix_cache_factory.cpp
   DEPS
     $<$<BOOL:${USE_NPU}>:torch_npu>
     $<$<BOOL:${USE_NPU}>:graph>
     :request
+    :block_hasher
     :common
     glog::glog
     Boost::serialization

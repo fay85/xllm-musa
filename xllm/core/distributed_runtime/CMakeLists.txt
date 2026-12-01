@@ -1,6 +1,4 @@
-include(cc_library)
-
-if(USE_NPU OR USE_CUDA OR USE_MLU)
+if(USE_NPU OR USE_CUDA OR USE_MUSA OR USE_MLU OR USE_DCU)
   include_directories(
     ${CMAKE_SOURCE_DIR}/third_party/spdlog/include
   )
@@ -13,6 +11,7 @@ cc_library(
     distributed_runtime
   HDRS
     engine.h
+    engine_utils.h
     master.h
     dit_engine.h
     dit_master.h
@@ -31,10 +30,12 @@ cc_library(
     remote_worker.h
     worker_server.h
     worker_service.h
+    worker_prefetch_session.h
     comm_channel.h
     shm_channel.h
   SRCS
     master.cpp
+    engine_utils.cpp
     dit_engine.cpp
     dit_master.cpp
     llm_engine.cpp
@@ -66,6 +67,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:unified_dlog>
     :collective_service
     :xtensor
+    :worker_prefetch_session
 )
 
 cc_library(
@@ -81,6 +83,21 @@ cc_library(
     glog::glog
     proto::xllm_proto
     :platform
+    :worker_prefetch_session
+)
+
+cc_library(
+  NAME
+    worker_prefetch_session
+  HDRS
+    worker_prefetch_session.h
+  SRCS
+    worker_prefetch_session.cpp
+  DEPS
+    :util
+    torch
+    brpc
+    glog::glog
 )
 
 cc_library(

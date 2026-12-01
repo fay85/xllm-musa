@@ -9,34 +9,49 @@ cc_library(
     platform
   HDRS
     stream.h
+    model_stream_registry.h
     device.h
+    platform.h
     device_name_utils.h
     vmm_api.h
     shared_vmm_allocator.h
     vmm_torch_allocator.h
+    graph_pool_ref.h
+    $<$<BOOL:${USE_MUSA}>:musa_graph_handle.h>
+    $<$<BOOL:${USE_MUSA}>:musa_vmm_capture_pool.h>
+    sleepable_allocator.h
+    batch_memcpy.h
+    layer_synchronizer.h
+    $<$<BOOL:${USE_MLU}>:mlu/mlu_batch_memcpy.h>
+    $<$<BOOL:${USE_MLU}>:mlu/mlu_host_memory.h>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_layer_synchronizer.h>
-    $<$<BOOL:${USE_MLU}>:mlu/mlu_tensor_alloc.h>
     $<$<BOOL:${USE_DCU}>:dcu/dcu_layer_synchronizer.h>
     $<$<BOOL:${USE_DCU}>:dcu/dcu_tensor_alloc.h>
-    $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.h>
     $<$<BOOL:${USE_CUDA}>:cuda/cuda_utils.h>
-    $<$<AND:$<BOOL:${USE_CUDA}>,$<NOT:$<BOOL:${XLLM_TORCH_MUSA}>>>:cuda_profiler.h>
-    $<$<BOOL:${USE_CUDA}>:torch_profiler.h>
-    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>>:numa_utils.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_csrc_guards.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_utils.h>
+    $<$<BOOL:${USE_CUDA}>:cuda_profiler.h>
+    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:torch_profiler.h>
+    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MUSA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>>:numa_utils.h>
   SRCS
     stream.cpp
+    model_stream_registry.cpp
     device.cpp
+    platform.cpp
     device_name_utils.cpp
     vmm_api.cpp
     shared_vmm_allocator.cpp
-    $<$<BOOL:${XLLM_TORCH_MUSA}>:musa/torch_abi_compat.cpp>
+    sleepable_allocator.cpp
+    batch_memcpy.cpp
+    layer_synchronizer.cpp
+    $<$<BOOL:${USE_MLU}>:mlu/mlu_batch_memcpy.cpp>
+    $<$<BOOL:${USE_MLU}>:mlu/mlu_host_memory.cpp>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_layer_synchronizer.cpp>
-    $<$<BOOL:${USE_MLU}>:mlu/mlu_tensor_alloc.cpp>
-    $<$<AND:$<BOOL:${USE_CUDA}>,$<NOT:$<BOOL:${XLLM_TORCH_MUSA}>>>:cuda_profiler.cpp>
-    $<$<BOOL:${USE_CUDA}>:torch_profiler.cpp>
+    $<$<BOOL:${USE_CUDA}>:cuda_profiler.cpp>
+    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:torch_profiler.cpp>
     $<$<BOOL:${USE_DCU}>:dcu/dcu_layer_synchronizer.cpp>
     $<$<BOOL:${USE_DCU}>:dcu/dcu_tensor_alloc.cpp>
-    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>>:numa_utils.cpp>
+    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MUSA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>>:numa_utils.cpp>
   DEPS
     :config
     absl::strings
@@ -48,11 +63,9 @@ cc_library(
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_MLU}>:cnrt>
     $<$<BOOL:${USE_MLU}>:cndrv>
-    $<$<AND:$<BOOL:${USE_CUDA}>,$<NOT:$<BOOL:${XLLM_TORCH_MUSA}>>>:cuda>
-    $<$<AND:$<BOOL:${USE_CUDA}>,$<NOT:$<BOOL:${XLLM_TORCH_MUSA}>>>:cudart>
-    $<$<BOOL:${XLLM_TORCH_MUSA}>:musa>
-    $<$<BOOL:${XLLM_TORCH_MUSA}>:musart>
-    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_ILU}>,$<BOOL:${USE_DCU}>>:numa>
+    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_ILU}>>:cuda>
+    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_ILU}>>:cudart>
+    $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MUSA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_ILU}>,$<BOOL:${USE_DCU}>>:numa>
     $<$<BOOL:${USE_MUSA}>:musa>
     $<$<BOOL:${USE_MUSA}>:musart>
     $<$<BOOL:${USE_NPU}>:platform_npu>

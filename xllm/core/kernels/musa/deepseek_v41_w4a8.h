@@ -70,4 +70,32 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const std::string& library_path,
                                             bool per_token_scale = false);
 
+torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
+                                             const torch::Tensor& input_scale,
+                                             const torch::Tensor& weight,
+                                             const torch::Tensor& weight_scale,
+                                             const torch::Tensor& labels,
+                                             const std::string& directory);
+
+torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
+                                             const torch::Tensor& input_scale,
+                                             const torch::Tensor& weight,
+                                             const torch::Tensor& weight_scale,
+                                             const torch::Tensor& labels,
+                                             const std::string& directory,
+                                             int64_t alignment);
+
+torch::Tensor deepseek_v41_prefill_ragged_experts(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory);
 }  // namespace xllm::kernel::musa

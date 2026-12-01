@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -189,7 +189,8 @@ SampleOutput RecSampler::OneRecConstrainedSamplingStrategy::forward(
     const SamplingParameters& params,
     const torch::Tensor& filter_mask,
     const RecSamplingContext* context) const {
-  if (context != nullptr && context->device_constrained_sampler) {
+  if (context != nullptr && context->device_constrained_sampler &&
+      !params.filter_mask.defined()) {
     auto sampled = context->device_constrained_sampler(logits,
                                                        params,
                                                        context->sequence_group,
@@ -218,6 +219,7 @@ SampleOutput RecSampler::OneRecConstrainedSamplingStrategy::forward(
         logits, params.unique_token_ids, params.repetition_penalties);
   }
 
+  const torch::ScalarType prob_dtype = logits.scalar_type();
   torch::Tensor sample_logits = logits;
   torch::Tensor sample_temperatures = params.temperatures;
   torch::Tensor sample_top_k = params.top_k;
@@ -254,9 +256,8 @@ SampleOutput RecSampler::OneRecConstrainedSamplingStrategy::forward(
 
   apply_top_k_top_p(
       sample_logits, sample_temperatures, sample_top_k, sample_top_p);
-  if (use_sample_indices) {
-    logits.index_copy_(/*dim=*/0, params.sample_idxes, sample_logits);
-  }
+  Sampler::publish_logits(
+      logits, sample_logits, params.sample_idxes, use_sample_indices);
 
   CHECK(params.do_sample.defined()) << "params.do_sample must be defined";
   CHECK_EQ(params.do_sample.dim(), 1)
@@ -267,7 +268,7 @@ SampleOutput RecSampler::OneRecConstrainedSamplingStrategy::forward(
   SampleOutput output;
   auto probs =
       torch::softmax(sample_logits, /*dim=*/-1, /*dtype=*/torch::kFloat32);
-  output.probs = probs.to(logits.dtype());
+  output.probs = probs.to(prob_dtype);
   auto logprobs =
       torch::log_softmax(sample_logits, /*dim=*/-1, /*dtype=*/torch::kFloat32);
 

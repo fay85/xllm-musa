@@ -23,19 +23,11 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
-<<<<<<<< HEAD:xllm/core/layers/npu/loader/qwen3_audio_encoder_loader.h
 class Qwen3AudioEncoderLoader : public BaseLoader {
  public:
   Qwen3AudioEncoderLoader(uint64_t weight_count,
                           const ModelContext& context,
                           LoadMode mode = LoadMode::kEager);
-========
-class Qwen2DecoderLoader : public BaseLoader {
- public:
-  Qwen2DecoderLoader(uint64_t weight_count,
-                     const ModelContext& context,
-                     LoadMode mode = LoadMode::kEager);
->>>>>>>> multibatch:xllm/core/layers/npu/loader/qwen2_decoder_loader.h
 
   void load_state_dict(const StateDict& state_dict) override;
   void verify_loaded_weights() const override;
@@ -43,15 +35,11 @@ class Qwen2DecoderLoader : public BaseLoader {
  protected:
   void merge_host_at_weights() override;
 
-<<<<<<<< HEAD:xllm/core/layers/npu/loader/qwen3_audio_encoder_loader.h
  private:
   void get_weights_col_packed_qkv();
 
   int encode_param_rank_ = 0;
   int encode_param_world_size_ = 1;
-========
-  int device_id_ = 0;
->>>>>>>> multibatch:xllm/core/layers/npu/loader/qwen2_decoder_loader.h
 };
 
 }  // namespace layer

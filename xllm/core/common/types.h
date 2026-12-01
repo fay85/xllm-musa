@@ -1,11 +1,11 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,11 +20,12 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common.pb.h"
+#include "core/util/slice.h"
 #include "nlohmann/json.hpp"
-#include "util/slice.h"
 
 namespace xllm {
 
@@ -36,6 +37,7 @@ class EngineType {
     VLM = 2,
     DIT = 3,
     REC = 4,
+    VLMSSM = 5,
     INVALID = -1,
   };
 
@@ -47,6 +49,8 @@ class EngineType {
       value_ = SSM;
     } else if (str == "VLM" || str == "vlm") {
       value_ = VLM;
+    } else if (str == "VLMSSM" || str == "vlmssm") {
+      value_ = VLMSSM;
     } else if (str == "DIT" || str == "dit") {
       value_ = DIT;
     } else if (str == "REC" || str == "rec") {
@@ -73,6 +77,8 @@ class EngineType {
       return "SSM";
     } else if (this->value_ == VLM) {
       return "VLM";
+    } else if (this->value_ == VLMSSM) {
+      return "VLMSSM";
     } else if (this->value_ == DIT) {
       return "DIT";
     } else if (this->value_ == REC) {
@@ -102,24 +108,57 @@ enum class StatusCode : uint8_t {
   UNAVAILABLE = 6,
 };
 
+// A stable cause is needed when one broad StatusCode covers failures with
+// different client actions (for example, a too-long prompt and temporary
+// capacity exhaustion). UNSPECIFIED preserves existing Status producers.
+enum class FailureReason : uint8_t {
+  UNSPECIFIED = 0,
+  INVALID_PARAMETER = 1,
+  MODEL_NOT_FOUND = 2,
+  PROMPT_TOO_LONG = 3,
+  TEMPORARY_OVERLOAD = 4,
+  CONCURRENCY_LIMIT_REACHED = 5,
+  UNAUTHENTICATED = 6,
+  PERMISSION_DENIED = 7,
+};
+
 class Status final {
  public:
   Status() = default;
 
   Status(StatusCode code) : code_(code) {}
 
-  Status(StatusCode code, std::string msg)
-      : code_(code), msg_(std::move(msg)) {}
+  static Status invalid_parameter(std::string message, std::string param) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  std::move(message),
+                  FailureReason::INVALID_PARAMETER,
+                  std::move(param));
+  }
+
+  Status(StatusCode code,
+         std::string msg,
+         FailureReason reason = FailureReason::UNSPECIFIED,
+         std::optional<std::string> param = std::nullopt)
+      : code_(code),
+        msg_(std::move(msg)),
+        reason_(reason),
+        param_(std::move(param)) {}
 
   StatusCode code() const { return code_; }
 
   const std::string& message() const { return msg_; }
+
+  FailureReason reason() const { return reason_; }
+
+  const std::optional<std::string>& param() const { return param_; }
 
   bool ok() const { return code_ == StatusCode::OK; }
 
  private:
   StatusCode code_ = StatusCode::OK;
   std::string msg_;
+  FailureReason reason_ = FailureReason::UNSPECIFIED;
+  std::optional<std::string> param_;
 };
 
 class InstanceRole {
@@ -210,12 +249,20 @@ struct RecItemInfo {
 // Weight segment info for P2P transfer (supports non-contiguous allocation)
 // Forward declaration needed by InstanceInfo
 struct WeightSegment {
-  uint64_t offset = 0;  // Offset from GlobalXTensor base address
-  uint64_t size = 0;    // Segment size in bytes
-
-  WeightSegment() = default;
-  WeightSegment(uint64_t off, uint64_t sz) : offset(off), size(sz) {}
+  uint64_t offset;  // Offset from GlobalXTensor base address
+  uint64_t size;    // Segment size in bytes
 };
+
+// Values of InstanceInfo.cp_index_write_mode (InstanceMetaInfo.
+// cp_index_write_mode on the wire): which pages of each INDEX resource a
+// CP/KV-split instance actually writes. The local process fixes this to
+// replicated (xllm/python/model_executor/cp_utils.py); a peer may still
+// declare sharded. The mode decides INDEX page validity semantics, so it is
+// declared at registration and consulted by plan_kv_split_widths before a PD
+// link is admitted.
+inline constexpr int32_t kCpIndexWriteModeUnspecified = 0;
+inline constexpr int32_t kCpIndexWriteModeReplicated = 1;
+inline constexpr int32_t kCpIndexWriteModeSharded = 2;
 
 struct InstanceInfo {
   std::string name = "";
@@ -224,11 +271,25 @@ struct InstanceInfo {
   uint64_t register_ts_ms = 0;
   // DEFAULT/PREFILL/DECODE/MIX
   std::string type = "";
+  // Empty opts out of cross super-node isolation.
+  std::string super_node_id = "";
   // remote kv cache info
   std::vector<uint64_t> cluster_ids;
   std::vector<std::string> addrs;
-  int32_t dp_size;
-  int32_t kv_split_size;
+  int32_t dp_size = 1;
+  // Direct construction defaults this to 1, but instance_info_from_proto
+  // copies the wire value verbatim: a peer registered before the field
+  // existed (or served by a service that never carried it) arrives as the
+  // proto3 zero, which means "width never declared" -- a state the KV-split
+  // width gate treats differently from an explicit 1 (see
+  // plan_kv_split_widths: an undeclared destination width refuses a split
+  // source). Do not "normalize" the zero here; the distinction is load-bearing.
+  int32_t kv_split_size = 1;
+  // Which pages of each INDEX resource this instance writes; see the
+  // kCpIndexWriteMode* constants above. 0 (the default) means the instance
+  // predates the field or never declared a mode, in which case link
+  // admission keeps the legacy behavior.
+  int32_t cp_index_write_mode = kCpIndexWriteModeUnspecified;
   // transfer listen ports
   std::vector<uint16_t> ports;
   // ttft profiling data
@@ -268,6 +329,10 @@ struct InstanceInfo {
     json_val["addrs"] = addrs;
     json_val["dp_size"] = dp_size;
     json_val["kv_split_size"] = kv_split_size;
+    if (!super_node_id.empty()) {
+      json_val["super_node_id"] = super_node_id;
+    }
+    json_val["cp_index_write_mode"] = cp_index_write_mode;
     json_val["ports"] = ports;
     json_val["ttft_profiling_data"] = ttft_profiling_data;
     json_val["tpot_profiling_data"] = tpot_profiling_data;
@@ -294,21 +359,48 @@ struct XTensorLayerOffsets {
   std::vector<uint64_t> v_offsets;  // V cache offsets in GlobalXTensor
 };
 
+// Transfer mapping for one cache group. group_id is an opaque, stable
+// identifier shared by the P/D cache layouts; transfer code does not interpret
+// model semantics such as compression ratios.
+struct KVTransferMapping {
+  int32_t group_id = 0;
+  std::vector<uint64_t> local_ids;
+  std::vector<uint64_t> remote_ids;
+  // Number of leading blocks D already has from its own device-side prefix
+  // cache under this group. P uses this to compress its per-group transfer
+  // cursor to the first block D actually needs (no shared -> zero, no-op).
+  uint32_t remote_shared_num = 0;
+};
+
 struct TransferKVInfo {
   std::string request_id;
-  // Before batch build this may carry the full logical block table length as a
-  // hint. BatchInputBuilder overwrites it with the current step local blocks.
-  std::vector<uint64_t> local_blocks_ids;
-  std::vector<uint64_t> remote_blocks_ids;
-  std::vector<uint64_t> local_linear_state_ids;
-  std::vector<uint64_t> remote_linear_state_ids;
-  int32_t dp_rank;
+  // True when mappings are scoped to the current KV rank and remote_ids maps
+  // one-to-one to local_ids. False means remote_ids is expanded across all
+  // KV-split ranks and must be filtered before transfer.
+  bool rank_local_mapping = false;
+  int32_t dp_rank = 0;
   InstanceInfo remote_instance_info;
 
   // XTensor mode: destination offsets from D-node (per-layer)
   // Only populated when KVCacheConfig::enable_xtensor is true.
   std::vector<XTensorLayerOffsets> dst_xtensor_layer_offsets;
+
+  // One entry per cache id space. group_id is unique within one request.
+  std::vector<KVTransferMapping> mappings;
 };
+
+inline std::vector<std::string> unique_transfer_request_ids(
+    const std::vector<TransferKVInfo>& transfer_kv_infos) {
+  std::unordered_set<std::string> seen_request_ids;
+  std::vector<std::string> request_ids;
+  request_ids.reserve(transfer_kv_infos.size());
+  for (const TransferKVInfo& info : transfer_kv_infos) {
+    if (seen_request_ids.emplace(info.request_id).second) {
+      request_ids.emplace_back(info.request_id);
+    }
+  }
+  return request_ids;
+}
 
 // in bytes
 struct DeviceStats {
@@ -341,21 +433,6 @@ struct JsonTool {
   JsonTool(const std::string& tool_type, const JsonFunction& func)
       : type(tool_type), function(func) {}
 };
-// Experts update the required information
-struct EplbInfo {
-  // Target layer ID for new expert weight pre-loading (-1 = no pending load)
-  // Values >=0 indicate the layer ID that should start loading new expert
-  // weights
-  int32_t prepare_layer_id = -1;
-  // Expert IDs requiring updates, ordered by device shard assignment
-  // Contains per-device expert indices for distributed weight updates
-  std::vector<int32_t> expert_ids;
-  // Layer ID ready for expert weight activation (-1 = no pending update)
-  // Values >=0 indicate the layer ID whose pre-loaded weights are ready for
-  // deployment
-  int32_t update_layer_id = -1;
-};
-
 class MasterStatus {
  public:
   enum Value : int32_t {
@@ -406,6 +483,19 @@ class MasterStatus {
         LOG(FATAL) << "Unsupported master status: " << value_;
         return xllm::proto::MasterStatus::WAKEUP;  // unreachable, suppress
                                                    // warning
+    }
+  }
+
+  const char* to_string() const {
+    switch (value_) {
+      case WAKEUP:
+        return "WAKEUP";
+      case LIGHT_SLEEP:
+        return "LIGHT_SLEEP";
+      case DEEP_SLEEP:
+        return "DEEP_SLEEP";
+      default:
+        return "INVALID";
     }
   }
 

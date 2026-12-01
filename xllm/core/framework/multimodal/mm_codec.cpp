@@ -1,11 +1,11 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -27,6 +28,8 @@ extern "C" {
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
+
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 
@@ -196,6 +199,15 @@ class MemoryMediaReader {
       return false;
     }
 
+    for (uint32_t i = 0; i < fmt_ctx_->nb_streams; ++i) {
+      AVStream* stream = fmt_ctx_->streams[i];
+      if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+          !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+        has_video_stream_ = true;
+        break;
+      }
+    }
+
     stream_index_ = av_find_best_stream(fmt_ctx_, type, -1, -1, nullptr, 0);
     if (stream_index_ < 0) {
       return false;
@@ -269,6 +281,7 @@ class MemoryMediaReader {
   AVFrame* frm_ = nullptr;
   MemCtx mc_{nullptr, 0, 0};
   int32_t stream_index_ = -1;
+  bool has_video_stream_ = false;
 };
 
 class MemoryVideoReader : public MemoryMediaReader {
@@ -395,9 +408,13 @@ class MemoryVideoReader : public MemoryMediaReader {
 
 class MemoryAudioReader : public MemoryMediaReader {
  public:
-  MemoryAudioReader(const uint8_t* data, size_t size, int64_t target_sr = 16000)
+  MemoryAudioReader(const uint8_t* data,
+                    size_t size,
+                    int64_t target_sr = 16000,
+                    int32_t target_channels = 1)
       : MemoryMediaReader(data, size) {
     target_sr_ = target_sr;
+    target_ch_ = target_channels;
   }
 
   ~MemoryAudioReader() {
@@ -445,9 +462,10 @@ class MemoryAudioReader : public MemoryMediaReader {
     av_channel_layout_uninit(&out_layout);
     av_channel_layout_uninit(&in_layout);
 
-    // if downmixing stereo -> mono, use customized remix matrix (L+R)/2
+    // Preserve explicit averaging for standalone audio; use FFmpeg for video
+    // audio.
     int32_t in_ch = codec_ctx_->ch_layout.nb_channels;
-    if (target_ch_ == 1 && in_ch == 2) {
+    if (target_ch_ == 1 && in_ch == 2 && !has_video_stream_) {
       constexpr double matrix[2] = {0.5, 0.5};
       if (swr_set_matrix(swr_ctx_, matrix, in_ch) < 0) {
         return false;
@@ -484,23 +502,17 @@ class MemoryAudioReader : public MemoryMediaReader {
       return false;
     }
 
-    // build output tensor and compute metadata
-    if (target_ch_ == 1) {
-      tensor = torch::from_blob(pcm_.data(),
-                                {static_cast<int32_t>(pcm_.size())},
-                                torch::TensorOptions().dtype(torch::kFloat32))
-                   .clone();
-      metadata.duration = static_cast<double>(pcm_.size()) / target_sr_;
-    } else {
-      int32_t T =
-          static_cast<int32_t>(pcm_.size() / static_cast<size_t>(target_ch_));
-      tensor = torch::from_blob(pcm_.data(),
-                                {T, target_ch_},
-                                torch::TensorOptions().dtype(torch::kFloat32))
-                   .permute({1, 0})
-                   .clone();
-      metadata.duration = static_cast<double>(T) / target_sr_;
-    }
+    // Keep decoded audio uniformly shaped as [channels, samples].
+    CHECK_EQ(pcm_.size() % static_cast<size_t>(target_ch_), 0);
+    const int64_t sample_count =
+        static_cast<int64_t>(pcm_.size() / static_cast<size_t>(target_ch_));
+    tensor = torch::from_blob(pcm_.data(),
+                              {sample_count, target_ch_},
+                              torch::TensorOptions().dtype(torch::kFloat32))
+                 .permute({1, 0})
+                 .clone()
+                 .contiguous();
+    metadata.duration = static_cast<double>(sample_count) / target_sr_;
     metadata.sample_rate = target_sr_;
     metadata.num_channels = target_ch_;
     return true;
@@ -548,12 +560,19 @@ class MemoryAudioReader : public MemoryMediaReader {
   std::vector<float> pcm_;
 };
 
-bool OpenCVImageDecoder::decode(const std::string& raw_data, torch::Tensor& t) {
-  cv::Mat buffer(1, raw_data.size(), CV_8UC1, (void*)raw_data.data());
-  if (raw_data.empty()) {
-    LOG(ERROR) << "opencv image decode got empty data";
+bool OpenCVImageDecoder::decode(std::string_view raw_data,
+                                torch::Tensor& t,
+                                bool preserve_alpha) {
+  if (raw_data.empty() ||
+      raw_data.size() >
+          static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    LOG(ERROR) << "opencv image decode got empty or oversized data";
     return false;
   }
+  cv::Mat buffer(1,
+                 static_cast<int32_t>(raw_data.size()),
+                 CV_8UC1,
+                 const_cast<char*>(raw_data.data()));
   cv::Mat image = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
   if (image.empty()) {
     LOG(INFO) << "opencv image decode failed";
@@ -561,11 +580,28 @@ bool OpenCVImageDecoder::decode(const std::string& raw_data, torch::Tensor& t) {
   }
 
   cv::Mat rgb_image;
-  convert_decoded_image_to_rgb(image, rgb_image);
+  if (preserve_alpha) {
+    if (image.channels() == 4) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_BGRA2RGBA);
+    } else if (image.channels() == 3) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_BGR2RGBA);
+    } else if (image.channels() == 1) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_GRAY2RGBA);
+    } else {
+      LOG(ERROR) << "Unsupported image channel count: " << image.channels();
+      return false;
+    }
+    if (rgb_image.depth() != CV_8U) {
+      LOG(ERROR) << "RGBA DiT inputs currently require 8-bit pixels";
+      return false;
+    }
+  } else {
+    convert_decoded_image_to_rgb(image, rgb_image);
+  }
 
   torch::Tensor tensor =
       torch::from_blob(rgb_image.data,
-                       {rgb_image.rows, rgb_image.cols, 3},
+                       {rgb_image.rows, rgb_image.cols, rgb_image.channels()},
                        torch::TensorOptions().dtype(torch::kUInt8));
 
   t = tensor.permute({2, 0, 1}).clone();  // [C, H, W]
@@ -578,17 +614,20 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
   }
 
   auto img = t.permute({1, 2, 0}).contiguous();
-  cv::Mat mat(img.size(0), img.size(1), CV_32FC3, img.data_ptr<float>());
+  const int32_t channels = static_cast<int32_t>(t.size(0));
+  cv::Mat mat(static_cast<int32_t>(img.size(0)),
+              static_cast<int32_t>(img.size(1)),
+              CV_MAKETYPE(CV_32F, channels),
+              img.data_ptr<float>());
 
   cv::Mat mat_8u;
-  mat.convertTo(mat_8u, CV_8UC3, 255.0);
-
-  // rgb -> bgr
-  cv::cvtColor(mat_8u, mat_8u, cv::COLOR_RGB2BGR);
+  mat.convertTo(mat_8u, CV_MAKETYPE(CV_8U, channels), 255.0);
+  cv::cvtColor(
+      mat_8u, mat_8u, channels == 4 ? cv::COLOR_RGBA2BGRA : cv::COLOR_RGB2BGR);
 
   std::vector<uchar> data;
   if (!cv::imencode(".png", mat_8u, data)) {
-    LOG(ERROR) << "image encode faild";
+    LOG(ERROR) << "image encode failed";
     return false;
   }
 
@@ -597,8 +636,8 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
 }
 
 bool OpenCVImageEncoder::valid(const torch::Tensor& t) {
-  if (t.dim() != 3 || t.size(0) != 3) {
-    LOG(ERROR) << "input tensor must be 3HW  tensor";
+  if (t.dim() != 3 || (t.size(0) != 3 && t.size(0) != 4)) {
+    LOG(ERROR) << "input tensor must be RGB/RGBA CHW tensor";
     return false;
   }
 
@@ -610,29 +649,31 @@ bool OpenCVImageEncoder::valid(const torch::Tensor& t) {
   return true;
 }
 
-bool FFmpegVideoDecoder::decode(const std::string& raw_data,
+bool FFmpegVideoDecoder::decode(std::string_view raw_data,
                                 torch::Tensor& t,
                                 VideoMetadata& metadata) {
   MemoryVideoReader reader(reinterpret_cast<const uint8_t*>(raw_data.data()),
                            raw_data.size());
 
   if (!reader.init(metadata) || !reader.read(t, metadata)) {
-    LOG(INFO) << "video decode faild";
+    LOG(INFO) << "video decode failed";
     return false;
   }
   return true;
 }
 
-bool FFmpegAudioDecoder::decode(const std::string& raw_data,
+bool FFmpegAudioDecoder::decode(std::string_view raw_data,
                                 torch::Tensor& t,
                                 AudioMetadata& metadata,
-                                int64_t target_sr) {
+                                int64_t target_sr,
+                                int32_t target_channels) {
   MemoryAudioReader reader(reinterpret_cast<const uint8_t*>(raw_data.data()),
                            raw_data.size(),
-                           target_sr);
+                           target_sr,
+                           target_channels);
 
   if (!reader.init(metadata) || !reader.read(t, metadata)) {
-    LOG(INFO) << "audio decode faild";
+    LOG(INFO) << "audio decode failed";
     return false;
   }
   return true;
@@ -712,6 +753,45 @@ class MemoryMediaWriter {
   }
 
  protected:
+  // Initializes the output format context and in-memory AVIO writer.
+  bool init_memory_output_context(const char* format) {
+    constexpr int32_t kAvioBufferSize = 1 << 16;
+    uint8_t* avio_buffer =
+        static_cast<uint8_t*>(av_malloc(static_cast<size_t>(kAvioBufferSize)));
+    if (avio_buffer == nullptr) {
+      return false;
+    }
+
+    avio_ctx_ = avio_alloc_context(avio_buffer,
+                                   kAvioBufferSize,
+                                   1,
+                                   &write_ctx_,
+                                   nullptr,
+                                   &Writer::write,
+                                   &Writer::seek);
+    if (avio_ctx_ == nullptr) {
+      av_freep(reinterpret_cast<void**>(&avio_buffer));
+      return false;
+    }
+    avio_ctx_->seekable = AVIO_SEEKABLE_NORMAL;
+
+    const AVOutputFormat* output_format =
+        av_guess_format(format, nullptr, nullptr);
+    if (output_format == nullptr) {
+      LOG(ERROR) << "MemoryMediaWriter: no muxer for " << format;
+      return false;
+    }
+
+    if (avformat_alloc_output_context2(
+            &fmt_ctx_, output_format, nullptr, nullptr) < 0 ||
+        fmt_ctx_ == nullptr) {
+      return false;
+    }
+    fmt_ctx_->pb = avio_ctx_;
+    fmt_ctx_->flags |= AVFMT_FLAG_CUSTOM_IO;
+    return true;
+  }
+
   bool init(const char* format,
             AVCodecID codec_id,
             int32_t width,
@@ -726,38 +806,9 @@ class MemoryMediaWriter {
       return false;
     }
 
-    constexpr int32_t avio_buf_sz = 1 << 16;
-    uint8_t* avio_buf =
-        static_cast<uint8_t*>(av_malloc(static_cast<size_t>(avio_buf_sz)));
-    if (!avio_buf) {
+    if (!init_memory_output_context(format)) {
       return false;
     }
-
-    avio_ctx_ = avio_alloc_context(avio_buf,
-                                   avio_buf_sz,
-                                   1,
-                                   &write_ctx_,
-                                   nullptr,
-                                   &Writer::write,
-                                   &Writer::seek);
-    if (!avio_ctx_) {
-      av_freep(reinterpret_cast<void**>(&avio_buf));
-      return false;
-    }
-    avio_ctx_->seekable = AVIO_SEEKABLE_NORMAL;
-
-    const AVOutputFormat* fmt = av_guess_format(format, nullptr, nullptr);
-    if (!fmt) {
-      LOG(ERROR) << "MemoryMediaWriter: no muxer for " << format;
-      return false;
-    }
-
-    if (avformat_alloc_output_context2(&fmt_ctx_, fmt, nullptr, nullptr) < 0 ||
-        !fmt_ctx_) {
-      return false;
-    }
-    fmt_ctx_->pb = avio_ctx_;
-    fmt_ctx_->flags |= AVFMT_FLAG_CUSTOM_IO;
 
     codec_ctx_ = avcodec_alloc_context3(codec);
     if (!codec_ctx_) {
@@ -872,10 +923,18 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
                  << video.sizes();
       return false;
     }
-    if (video.scalar_type() != torch::kFloat32 || !video.device().is_cpu()) {
-      LOG(ERROR) << "MemoryVideoWriter: expects cpu float32 tensor";
+    if (!video.device().is_cpu() || (video.scalar_type() != torch::kUInt8 &&
+                                     video.scalar_type() != torch::kFloat32)) {
+      LOG(ERROR) << "MemoryVideoWriter: expects cpu float32 or uint8 tensor";
       return false;
     }
+    if (video.scalar_type() == torch::kUInt8 && !video.is_contiguous()) {
+      LOG(ERROR) << "MemoryVideoWriter: expects contiguous uint8 tensor";
+      return false;
+    }
+    const AVPixelFormat src_pix_fmt = video.scalar_type() == torch::kUInt8
+                                          ? AV_PIX_FMT_GBRP
+                                          : AV_PIX_FMT_RGB24;
 
     const int64_t T = video.size(0);
     const int64_t H = video.size(2);
@@ -900,10 +959,15 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
         codec_id = x264_codec->id;
         pix_fmt = AV_PIX_FMT_YUV420P;
         av_dict_set(&opts, "crf", "18", 0);
-        av_dict_set(&opts, "preset", "medium", 0);
+        av_dict_set(&opts, "preset", "veryfast", 0);
         av_dict_set(&opts, "profile", "high", 0);
         av_dict_set(&opts, "level", "4.1", 0);
-        LOG(INFO) << "Using libx264 H.264 encoder with CRF=18";
+        LOG(INFO) << "Using libx264 H.264 encoder with CRF=18 preset=veryfast"
+                  << " input_dtype="
+                  << (video.scalar_type() == torch::kUInt8 ? "uint8"
+                                                           : "float32")
+                  << " source_pix_fmt="
+                  << (video.scalar_type() == torch::kUInt8 ? "gbrp" : "rgb24");
       } else {
         codec_id = AV_CODEC_ID_MPEG4;
         pix_fmt = AV_PIX_FMT_YUV420P;
@@ -926,7 +990,7 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
 
     sws_ctx_ = sws_getContext(static_cast<int32_t>(W),
                               static_cast<int32_t>(H),
-                              AV_PIX_FMT_RGB24,
+                              src_pix_fmt,
                               static_cast<int32_t>(W),
                               static_cast<int32_t>(H),
                               pix_fmt,
@@ -950,43 +1014,67 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
       return false;
     }
 
-    auto video_acc = video.accessor<float, 4>();
-    const int64_t stride = W * 3;
-    std::vector<uint8_t> rgb_buf(static_cast<size_t>(H * stride));
-    int64_t pts = 0;
-
-    for (int64_t t = 0; t < T; ++t) {
-      for (int64_t y = 0; y < H; ++y) {
-        for (int64_t x = 0; x < W; ++x) {
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
-        }
-      }
-
-      const uint8_t* src_data[1] = {rgb_buf.data()};
-      int32_t src_linesize[1] = {static_cast<int32_t>(stride)};
-
+    const auto encode_frame = [this, H](const uint8_t* const* src_data,
+                                        const int32_t* src_linesize,
+                                        int64_t pts) -> bool {
       if (av_frame_make_writable(yuv_frame_) < 0) {
         return false;
       }
       sws_scale(sws_ctx_,
                 src_data,
                 src_linesize,
-                0,
+                /*src_slice_y=*/0,
                 static_cast<int32_t>(H),
                 yuv_frame_->data,
                 yuv_frame_->linesize);
-      yuv_frame_->pts = pts++;
+      yuv_frame_->pts = pts;
+      return send_frame(yuv_frame_);
+    };
 
-      if (!send_frame(yuv_frame_)) {
-        return false;
+    if (video.scalar_type() == torch::kUInt8) {
+      const int64_t plane_size = H * W;
+      const uint8_t* video_data = video.const_data_ptr<uint8_t>();
+      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+          static_cast<int32_t>(W),
+          static_cast<int32_t>(W),
+          static_cast<int32_t>(W),
+          0};
+      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {};
+      for (int64_t t = 0; t < T; ++t) {
+        const uint8_t* frame_data = video_data + t * 3 * plane_size;
+        // GBRP planes are G/B/R; the tensor channels are R/G/B.
+        src_data[0] = frame_data + plane_size;
+        src_data[1] = frame_data + 2 * plane_size;
+        src_data[2] = frame_data;
+        if (!encode_frame(src_data, src_linesize, t)) {
+          return false;
+        }
+      }
+    } else {
+      const auto video_acc = video.accessor<float, 4>();
+      const int64_t stride = W * 3;
+      std::vector<uint8_t> rgb_buf(static_cast<size_t>(H * stride));
+      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {
+          rgb_buf.data(), nullptr, nullptr, nullptr};
+      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+          static_cast<int32_t>(stride), 0, 0, 0};
+      for (int64_t t = 0; t < T; ++t) {
+        for (int64_t y = 0; y < H; ++y) {
+          for (int64_t x = 0; x < W; ++x) {
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
+          }
+        }
+        if (!encode_frame(src_data, src_linesize, t)) {
+          return false;
+        }
       }
     }
 
@@ -1008,12 +1096,430 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
   AVFrame* yuv_frame_ = nullptr;
 };
 
+class MemoryAudioWriter {
+ public:
+  MemoryAudioWriter() = default;
+
+  ~MemoryAudioWriter() {
+    av_frame_free(&frame_);
+    swr_free(&swr_ctx_);
+    avcodec_free_context(&codec_ctx_);
+  }
+
+  // Set up the AAC encoder and a FLTP -> codec-format resampler for
+  // `channels` planar-float input at `sample_rate`.
+  bool open(int32_t sample_rate, int32_t channels, bool global_header) {
+    const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    if (!codec) {
+      LOG(ERROR) << "MemoryAudioWriter: AAC encoder not available";
+      return false;
+    }
+    codec_ctx_ = avcodec_alloc_context3(codec);
+    if (!codec_ctx_) {
+      return false;
+    }
+    codec_ctx_->bit_rate = 192000;
+    codec_ctx_->sample_rate = sample_rate;
+    codec_ctx_->time_base = {1, sample_rate};
+    codec_ctx_->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    if (codec->sample_fmts) {
+      codec_ctx_->sample_fmt = codec->sample_fmts[0];
+      for (const AVSampleFormat* sample_fmt = codec->sample_fmts;
+           *sample_fmt != AV_SAMPLE_FMT_NONE;
+           ++sample_fmt) {
+        if (*sample_fmt == AV_SAMPLE_FMT_FLTP) {
+          codec_ctx_->sample_fmt = *sample_fmt;
+          break;
+        }
+      }
+    }
+    av_channel_layout_default(&codec_ctx_->ch_layout, channels);
+    if (global_header) {
+      codec_ctx_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+    if (avcodec_open2(codec_ctx_, codec, nullptr) < 0) {
+      LOG(ERROR) << "MemoryAudioWriter: failed to open AAC encoder";
+      return false;
+    }
+
+    AVChannelLayout input_layout;
+    av_channel_layout_default(&input_layout, channels);
+    const bool swr_ok = swr_alloc_set_opts2(&swr_ctx_,
+                                            &codec_ctx_->ch_layout,
+                                            codec_ctx_->sample_fmt,
+                                            sample_rate,
+                                            &input_layout,
+                                            AV_SAMPLE_FMT_FLTP,
+                                            sample_rate,
+                                            0,
+                                            nullptr) >= 0 &&
+                        swr_ctx_ && swr_init(swr_ctx_) >= 0;
+    av_channel_layout_uninit(&input_layout);
+    if (!swr_ok) {
+      LOG(ERROR) << "MemoryAudioWriter: failed to initialize audio resampler";
+      return false;
+    }
+
+    frame_size_ = codec_ctx_->frame_size > 0 ? codec_ctx_->frame_size : 1024;
+    frame_ = av_frame_alloc();
+    if (!frame_) {
+      return false;
+    }
+    frame_->format = codec_ctx_->sample_fmt;
+    frame_->sample_rate = sample_rate;
+    frame_->nb_samples = frame_size_;
+    if (av_channel_layout_copy(&frame_->ch_layout, &codec_ctx_->ch_layout) <
+            0 ||
+        av_frame_get_buffer(frame_, 0) < 0) {
+      return false;
+    }
+    channels_ = channels;
+    return true;
+  }
+
+  // Create the output audio stream in `out` from the opened encoder.
+  AVStream* add_stream(AVFormatContext* out) {
+    AVStream* stream = avformat_new_stream(out, nullptr);
+    if (!stream) {
+      return nullptr;
+    }
+    stream->time_base = codec_ctx_->time_base;
+    if (avcodec_parameters_from_context(stream->codecpar, codec_ctx_) < 0) {
+      return nullptr;
+    }
+    return stream;
+  }
+
+  // Encode a [channels, samples] float32 CPU tensor into AAC packets rescaled
+  // to `stream_tb` and tagged with `stream_index`.
+  bool encode(const torch::Tensor& audio,
+              AVRational stream_tb,
+              int32_t stream_index,
+              std::vector<AVPacket*>& packets) {
+    const int64_t samples = audio.size(1);
+    const float* audio_ptr = audio.data_ptr<float>();
+    AVPacket* packet = av_packet_alloc();
+    if (!packet) {
+      return false;
+    }
+    bool encoding_succeeded = true;
+    auto drain = [&]() {
+      while (avcodec_receive_packet(codec_ctx_, packet) == 0) {
+        AVPacket* out_packet = av_packet_clone(packet);
+        av_packet_unref(packet);
+        if (!out_packet) {
+          encoding_succeeded = false;
+          return;
+        }
+        av_packet_rescale_ts(out_packet, codec_ctx_->time_base, stream_tb);
+        out_packet->stream_index = stream_index;
+        packets.push_back(out_packet);
+      }
+    };
+
+    int64_t sample_offset = 0;
+    int64_t audio_pts = 0;
+    while (sample_offset < samples) {
+      if (av_frame_make_writable(frame_) < 0 ||
+          av_samples_set_silence(
+              frame_->data, 0, frame_size_, channels_, codec_ctx_->sample_fmt) <
+              0) {
+        encoding_succeeded = false;
+        break;
+      }
+      const int32_t valid_samples = static_cast<int32_t>(
+          std::min<int64_t>(frame_size_, samples - sample_offset));
+      const uint8_t* input_data[AV_NUM_DATA_POINTERS] = {};
+      for (int32_t channel = 0; channel < channels_; ++channel) {
+        input_data[channel] = reinterpret_cast<const uint8_t*>(
+            audio_ptr + channel * samples + sample_offset);
+      }
+      if (swr_convert(
+              swr_ctx_, frame_->data, frame_size_, input_data, valid_samples) <
+          0) {
+        LOG(ERROR) << "MemoryAudioWriter: audio conversion failed";
+        encoding_succeeded = false;
+        break;
+      }
+      frame_->nb_samples = frame_size_;
+      frame_->pts = audio_pts;
+      if (avcodec_send_frame(codec_ctx_, frame_) < 0) {
+        encoding_succeeded = false;
+        break;
+      }
+      drain();
+      if (!encoding_succeeded) {
+        break;
+      }
+      sample_offset += valid_samples;
+      audio_pts += frame_size_;
+    }
+
+    if (encoding_succeeded && sample_offset >= samples &&
+        avcodec_send_frame(codec_ctx_, nullptr) >= 0) {
+      drain();
+    } else {
+      encoding_succeeded = false;
+    }
+    av_packet_free(&packet);
+    return encoding_succeeded && !packets.empty();
+  }
+
+ private:
+  AVCodecContext* codec_ctx_ = nullptr;
+  SwrContext* swr_ctx_ = nullptr;
+  AVFrame* frame_ = nullptr;
+  int32_t frame_size_ = 1024;
+  int32_t channels_ = 0;
+};
+
+class MemoryVideoAudioWriter final : public MemoryMediaWriter {
+ public:
+  MemoryVideoAudioWriter() = default;
+
+  bool write(const torch::Tensor& video,
+             const torch::Tensor& audio_in,
+             double fps,
+             int32_t sample_rate,
+             const std::string& format,
+             std::string& raw_data) {
+    // Normalize audio to planar [channels, samples].
+    torch::Tensor audio = audio_in.cpu().to(torch::kFloat32).contiguous();
+    if (audio.dim() == 1) {
+      audio = audio.unsqueeze(0);
+    }
+    if (audio.dim() != 2 || audio.size(0) <= 0 ||
+        audio.size(0) > AV_NUM_DATA_POINTERS || audio.size(1) <= 0 ||
+        sample_rate <= 0) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: invalid audio tensor "
+                 << audio.sizes();
+      return false;
+    }
+    const int32_t channels = static_cast<int32_t>(audio.size(0));
+
+    std::string video_data;
+    {
+      MemoryVideoWriter video_writer;
+      if (!video_writer.write(video, fps, format, video_data)) {
+        return false;
+      }
+    }
+
+    if (!init_memory_output_context(format.c_str())) {
+      return false;
+    }
+
+    AVStream* out_video_stream = nullptr;
+    std::vector<AVPacket*> video_packets;
+    if (!copy_video_packets(video_data, out_video_stream, video_packets)) {
+      free_packets(video_packets);
+      return false;
+    }
+
+    MemoryAudioWriter audio_writer;
+    const bool global_header =
+        (fmt_ctx_->oformat->flags & AVFMT_GLOBALHEADER) != 0;
+    if (!audio_writer.open(sample_rate, channels, global_header)) {
+      free_packets(video_packets);
+      return false;
+    }
+    AVStream* out_audio_stream = audio_writer.add_stream(fmt_ctx_);
+    if (!out_audio_stream || avformat_write_header(fmt_ctx_, nullptr) < 0) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: failed to initialize mux";
+      free_packets(video_packets);
+      return false;
+    }
+
+    std::vector<AVPacket*> audio_packets;
+    if (!audio_writer.encode(audio,
+                             out_audio_stream->time_base,
+                             out_audio_stream->index,
+                             audio_packets)) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: AAC encoder produced no packets";
+      free_packets(video_packets);
+      free_packets(audio_packets);
+      return false;
+    }
+
+    const bool mux_succeeded = interleave_and_write(
+        out_video_stream, out_audio_stream, video_packets, audio_packets);
+    free_packets(video_packets);
+    free_packets(audio_packets);
+    if (!mux_succeeded) {
+      return false;
+    }
+
+    auto out = take_output();
+    raw_data.assign(out.begin(), out.end());
+    finished_ = true;
+    return !raw_data.empty();
+  }
+
+ private:
+  static void free_packets(std::vector<AVPacket*>& packets) {
+    for (AVPacket*& packet : packets) {
+      if (packet) {
+        av_packet_free(&packet);
+      }
+    }
+    packets.clear();
+  }
+
+  // Demux the already-encoded video bytestream, create a matching output video
+  // stream (parameter copy) in fmt_ctx_, and collect its packets rescaled to
+  // that stream. Reuses the in-memory read helpers (MemCtx/Reader).
+  bool copy_video_packets(const std::string& video_data,
+                          AVStream*& out_video_stream,
+                          std::vector<AVPacket*>& packets) {
+    MemCtx input_mem{reinterpret_cast<const uint8_t*>(video_data.data()),
+                     static_cast<int64_t>(video_data.size()),
+                     0};
+    constexpr int32_t kAvioBufferSize = 1 << 16;
+    uint8_t* input_buffer =
+        static_cast<uint8_t*>(av_malloc(static_cast<size_t>(kAvioBufferSize)));
+    if (input_buffer == nullptr) {
+      return false;
+    }
+
+    AVIOContext* input_io = avio_alloc_context(input_buffer,
+                                               kAvioBufferSize,
+                                               0,
+                                               &input_mem,
+                                               &Reader::read,
+                                               nullptr,
+                                               &Reader::seek);
+    if (input_io == nullptr) {
+      av_free(input_buffer);
+      return false;
+    }
+    ScopeGuard input_io_guard([&input_io] {
+      av_freep(&input_io->buffer);
+      avio_context_free(&input_io);
+    });
+
+    AVFormatContext* input_format = avformat_alloc_context();
+    if (input_format == nullptr) {
+      return false;
+    }
+    ScopeGuard input_format_guard(
+        [&input_format] { avformat_close_input(&input_format); });
+
+    input_format->pb = input_io;
+    input_format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    if (avformat_open_input(&input_format, nullptr, nullptr, nullptr) < 0 ||
+        avformat_find_stream_info(input_format, nullptr) < 0) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: failed to open encoded video";
+      return false;
+    }
+
+    const int32_t input_video_index = av_find_best_stream(
+        input_format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (input_video_index < 0) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: encoded video stream not found";
+      return false;
+    }
+    AVStream* input_video_stream = input_format->streams[input_video_index];
+
+    out_video_stream = avformat_new_stream(fmt_ctx_, nullptr);
+    if (out_video_stream == nullptr ||
+        avcodec_parameters_copy(out_video_stream->codecpar,
+                                input_video_stream->codecpar) < 0) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: failed to copy video parameters";
+      return false;
+    }
+    out_video_stream->codecpar->codec_tag = 0;
+    out_video_stream->time_base = input_video_stream->time_base;
+
+    AVPacket* packet = av_packet_alloc();
+    if (packet == nullptr) {
+      return false;
+    }
+    ScopeGuard packet_guard([&packet] { av_packet_free(&packet); });
+
+    while (av_read_frame(input_format, packet) >= 0) {
+      if (packet->stream_index != input_video_index) {
+        av_packet_unref(packet);
+        continue;
+      }
+
+      AVPacket* video_packet = av_packet_clone(packet);
+      av_packet_unref(packet);
+      if (video_packet == nullptr) {
+        LOG(ERROR) << "MemoryVideoAudioWriter: failed to clone video packet";
+        return false;
+      }
+      av_packet_rescale_ts(video_packet,
+                           input_video_stream->time_base,
+                           out_video_stream->time_base);
+      video_packet->stream_index = out_video_stream->index;
+      packets.push_back(video_packet);
+    }
+
+    if (packets.empty()) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: encoded video has no packets";
+      return false;
+    }
+    return true;
+  }
+
+  static int64_t packet_timestamp(const AVPacket* packet) {
+    return packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
+  }
+
+  // Merge the pre-collected video/audio packets in timestamp order and write
+  // them to fmt_ctx_, then finalize the container.
+  bool interleave_and_write(AVStream* video_stream,
+                            AVStream* audio_stream,
+                            std::vector<AVPacket*>& video_packets,
+                            std::vector<AVPacket*>& audio_packets) {
+    size_t video_index = 0;
+    size_t audio_index = 0;
+    while (video_index < video_packets.size() ||
+           audio_index < audio_packets.size()) {
+      bool use_video = audio_index >= audio_packets.size();
+      if (!use_video && video_index < video_packets.size()) {
+        const AVPacket* video_packet = video_packets[video_index];
+        const AVPacket* audio_packet = audio_packets[audio_index];
+        use_video = av_compare_ts(packet_timestamp(video_packet),
+                                  video_stream->time_base,
+                                  packet_timestamp(audio_packet),
+                                  audio_stream->time_base) <= 0;
+      }
+      AVPacket*& next_packet = use_video ? video_packets[video_index++]
+                                         : audio_packets[audio_index++];
+      const int32_t write_result =
+          av_interleaved_write_frame(fmt_ctx_, next_packet);
+      av_packet_free(&next_packet);
+      if (write_result < 0) {
+        LOG(ERROR) << "MemoryVideoAudioWriter: failed to write muxed MP4";
+        return false;
+      }
+    }
+    if (av_write_trailer(fmt_ctx_) < 0) {
+      LOG(ERROR) << "MemoryVideoAudioWriter: failed to write muxed MP4";
+      return false;
+    }
+    avio_flush(avio_ctx_);
+    return true;
+  }
+};
+
 bool FFmpegVideoEncoder::encode(const torch::Tensor& video,
                                 double fps,
                                 const std::string& format,
                                 std::string& raw_data) {
   MemoryVideoWriter writer;
   return writer.write(video, fps, format, raw_data);
+}
+
+bool FFmpegVideoEncoder::encode(const torch::Tensor& video,
+                                const torch::Tensor& audio,
+                                double fps,
+                                int32_t sample_rate,
+                                const std::string& format,
+                                std::string& raw_data) {
+  MemoryVideoAudioWriter writer;
+  return writer.write(video, audio, fps, sample_rate, format, raw_data);
 }
 
 }  // namespace xllm

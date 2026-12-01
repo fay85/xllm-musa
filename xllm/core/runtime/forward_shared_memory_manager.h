@@ -1,9 +1,9 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -15,7 +15,9 @@ limitations under the License.
 
 #include <stddef.h>
 
+#include <chrono>
 #include <memory>
+#include <type_traits>
 
 #include "dit_forward_params.h"
 #include "forward_params.h"
@@ -30,7 +32,16 @@ constexpr int64_t kNumWaitNanoseconds = 1000;  // 1us
 
 struct ControlMetadata {
   volatile uint64_t version;
+  uint64_t cancelled;
 };
+
+static_assert(std::is_standard_layout_v<ControlMetadata>);
+static_assert(sizeof(ControlMetadata) == 16);
+static_assert(offsetof(ControlMetadata, version) == 0);
+static_assert(offsetof(ControlMetadata, cancelled) == 8);
+static_assert(alignof(ControlMetadata) >= alignof(uint64_t));
+static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr),
+              "SHM cancellation requires lock-free cross-process atomics");
 
 struct PbMetadata {
   uint64_t pb_size;
@@ -41,6 +52,11 @@ enum class ForwardType : int8_t {
   PB_OUTPUT = 2,
   RAW_INPUT = 3,
   RAW_OUTPUT = 4,
+};
+
+enum class InputDeviceMaterializationPolicy : int8_t {
+  MATERIALIZE_ON_READ = 0,
+  DEFER_TO_WORKER_PREPARE,
 };
 
 class ForwardSharedMemoryManager : public SharedMemoryManager {
@@ -104,20 +120,39 @@ class ForwardSharedMemoryManager : public SharedMemoryManager {
   };
 
   bool input_write(const ForwardInput& input);
-  void input_read(ForwardInput& input, const torch::Device& device);
-  bool raw_output_write(const torch::Tensor& next_tokens,
-                        const torch::Tensor& logprobs,
-                        const torch::Tensor& top_tokens,
-                        const torch::Tensor& top_logprobs,
-                        const torch::Tensor& embeddings,
-                        const std::vector<torch::Tensor>& mm_embeddings,
-                        const std::vector<torch::Tensor>& dit_images,
-                        const torch::Tensor& expert_load_data,
-                        int32_t prepared_layer_id,
-                        const torch::Tensor& src_seq_idxes,
-                        const torch::Tensor& out_tokens,
-                        const torch::Tensor& out_logprobs);
-  void raw_output_read(RawForwardOutput& outputs);
+  // Includes the control header and payload length used by input_write.
+  static uint64_t input_size(const ForwardInput& input);
+
+  void cancel();
+  bool cancelled() const;
+
+  bool input_read(ForwardInput& input,
+                  const torch::Device& device,
+                  InputDeviceMaterializationPolicy policy =
+                      InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ);
+  bool raw_output_write(
+      const torch::Tensor& next_tokens,
+      const torch::Tensor& logprobs,
+      const torch::Tensor& top_tokens,
+      const torch::Tensor& top_logprobs,
+      const torch::Tensor& embeddings,
+      const std::vector<std::vector<torch::Tensor>>& mm_embeddings,
+      const std::vector<SpeculativeTokenStats>& speculative_token_stats,
+      const std::vector<torch::Tensor>& dit_images,
+      const std::vector<std::string>& dit_text_output,
+      const std::vector<torch::Tensor>& dit_audio,
+      const torch::Tensor& expert_load_data,
+      int64_t prepared_token,
+      const torch::Tensor& src_seq_idxes,
+      const torch::Tensor& out_tokens,
+      const torch::Tensor& out_logprobs,
+      const std::vector<JsonObjectOutputError>& json_object_errors,
+      const std::vector<std::string>& failed_request_ids,
+      const std::vector<MMDict>& mm_dict_vec = {});
+  bool raw_output_read(
+      RawForwardOutput& outputs,
+      std::chrono::milliseconds timeout,
+      const ForwardSharedMemoryManager* input_manager = nullptr);
 
   void clear();
 
@@ -126,6 +161,6 @@ class ForwardSharedMemoryManager : public SharedMemoryManager {
   uint64_t last_version_ = 0;
   void* metadata_addr_ = nullptr;
   ControlMetadata* control_ptr_ = nullptr;
-  std::unique_ptr<Stream> stream_;
+  std::unique_ptr<Stream> stream_ = nullptr;
 };
 }  // namespace xllm

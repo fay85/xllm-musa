@@ -4,6 +4,7 @@ SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <pybind11/embed.h>
+#include "core/layers/musa/deepseek_v41/normal_transport.h"
 
 #include <cstdint>
 #include <memory>
@@ -26,7 +27,8 @@ class DeepseekV41DeepEpLlRuntime final {
                              int64_t capacity,
                              int64_t hidden,
                              int64_t experts,
-                             const std::string& init_method)
+                             const std::string& init_method,
+                             bool normal_mode = false)
       : capacity_(capacity), hidden_(hidden), experts_(experts) {
     CHECK_GT(world_size, 0);
     CHECK_GE(rank, 0);
@@ -77,7 +79,14 @@ class DeepseekV41DeepEpLlRuntime final {
     LOG(INFO) << "Native V4.1 DeepEP LL initialized, rank=" << rank
               << ", world=" << world_size << ", capacity=" << capacity_
               << ", experts=" << experts_ << ", rdma_bytes=" << rdma_bytes;
-  }
+      if (normal_mode) {
+      normal_ = std::make_unique<DeepseekV41NormalTransport>(
+          group_, world_size, hidden, experts);
+      barrier();
+      return;
+    }
+    normal_.reset();
+}
 
   ~DeepseekV41DeepEpLlRuntime() {
     pybind11::gil_scoped_acquire gil;
@@ -130,6 +139,12 @@ class DeepseekV41DeepEpLlRuntime final {
   pybind11::object group_;
   pybind11::object buffer_;
   std::unique_ptr<DeepseekV41DeepEpLlBridge> bridge_;
+ public:
+  DeepseekV41NormalTransport& normal() {
+    CHECK(normal_ != nullptr);
+    return *normal_;
+  }
+  std::unique_ptr<DeepseekV41NormalTransport> normal_;
 };
 
 }  // namespace xllm::layer

@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,6 +19,7 @@ limitations under the License.
 #include <folly/MPMCQueue.h>
 #include <folly/futures/Future.h>
 
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <queue>
@@ -49,15 +50,20 @@ struct ScheduleResult {
 class FixedStepsScheduler final : public ContinuousScheduler {
  public:
   FixedStepsScheduler(Engine* engine, const Options& options);
-  virtual ~FixedStepsScheduler() = default;
-
-  bool add_request(std::shared_ptr<Request>& request) override;
+  ~FixedStepsScheduler() override = default;
 
   // step the scheduler forward by one step
   // may get blocked if there are no requests to process
   void step(const absl::Duration& timeout) override;
 
  private:
+  friend class FixedStepsSchedulerTestPeer;
+
+  void append_request_queue_metrics(
+      std::vector<std::pair<std::string, size_t>>& queues) override;
+
+  void prefetch_request(const std::chrono::steady_clock::time_point& deadline);
+
   // Scheduler pipeline for different rec types
   class SchedulerPipeline {
    public:
@@ -118,7 +124,7 @@ class FixedStepsScheduler final : public ContinuousScheduler {
   ScheduleResult schedule_request(const absl::Duration& timeout);
 
   // build a batch of requests from the priority queue
-  virtual std::vector<Batch> prepare_batch();
+  std::vector<Batch> prepare_batch() override;
 
   void handle_prefill_requests(
       size_t& remaining_token_budget,

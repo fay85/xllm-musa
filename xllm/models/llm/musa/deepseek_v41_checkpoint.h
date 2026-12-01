@@ -136,7 +136,9 @@ class DeepseekV41Checkpoint final {
   std::pair<torch::Tensor, torch::Tensor> experts(const std::string& prefix,
                                                   const std::string& projection,
                                                   int64_t first,
-                                                  int64_t count) const {
+      int64_t count,
+      int64_t intermediate_rank = 0,
+      int64_t intermediate_parts = 1) const {
     CHECK_GE(first, 0);
     CHECK_GT(count, 0);
     const std::string initial =
@@ -180,7 +182,9 @@ class DeepseekV41Checkpoint final {
       const std::string& prefix,
       const std::vector<std::string>& projections,
       int64_t first,
-      int64_t count) const {
+      int64_t count,
+      int64_t intermediate_rank = 0,
+      int64_t intermediate_parts = 1) const {
     CHECK_GE(first, 0);
     CHECK_GT(count, 0);
     CHECK(!projections.empty());
@@ -195,15 +199,34 @@ class DeepseekV41Checkpoint final {
     CHECK_EQ(first_scale.dim(), 2);
     CHECK_EQ(first_scale.size(0), first_weight.size(0));
     CHECK_EQ(first_scale.size(1) * 64, first_weight.size(1));
-    const int64_t rows = first_weight.size(0);
+    CHECK(intermediate_parts == 1 || intermediate_parts == 2);
+    CHECK_GE(intermediate_rank, 0);
+    CHECK_LT(intermediate_rank, intermediate_parts);
+    const bool down = projections.size() == 1 && projections.front() == "w2";
+    const int64_t intermediate =
+        down ? first_weight.size(1) * 2 : first_weight.size(0);
+    int64_t shard_width = intermediate;
+    int64_t shard_offset = 0;
+    if (intermediate_parts == 2) {
+      // MATE's S4FP8 down projection reads K128 scale blocks in pairs.
+      constexpr int64_t kDownAlignment = 256;
+      CHECK_EQ(intermediate % kDownAlignment, 0);
+      const int64_t first_width =
+          intermediate / (2 * kDownAlignment) * kDownAlignment;
+      CHECK_GT(first_width, 0);
+      shard_offset = intermediate_rank * first_width;
+      shard_width =
+          intermediate_rank == 0 ? first_width : intermediate - first_width;
+    }
+    const int64_t rows = down ? first_weight.size(0) : shard_width;
+    const int64_t columns = down ? shard_width / 2 : first_weight.size(1);
+    const int64_t scale_columns = columns / 64;
     const int64_t combined_rows =
         rows * static_cast<int64_t>(projections.size());
-    torch::Tensor weights =
-        torch::empty({count, combined_rows, first_weight.size(1)},
-                     options_.dtype(torch::kInt8));
-    torch::Tensor scales =
-        torch::empty({count, combined_rows, first_scale.size(1)},
-                     options_.dtype(torch::kBFloat16));
+    torch::Tensor weights = torch::empty({count, combined_rows, columns},
+                                         options_.dtype(torch::kInt8));
+    torch::Tensor scales = torch::empty({count, combined_rows, scale_columns},
+                                        options_.dtype(torch::kBFloat16));
     for (int64_t index = 0; index < count; ++index) {
       for (size_t projection = 0; projection < projections.size();
            ++projection) {
@@ -216,8 +239,12 @@ class DeepseekV41Checkpoint final {
         CHECK_EQ(weight.sizes(), first_weight.sizes());
         CHECK_EQ(scale.sizes(), first_scale.sizes());
         const int64_t start = static_cast<int64_t>(projection) * rows;
-        weights.select(0, index).narrow(0, start, rows).copy_(weight);
-        scales.select(0, index).narrow(0, start, rows).copy_(scale);
+        const auto w = down ? weight.narrow(1, shard_offset / 2, columns)
+                            : weight.narrow(0, shard_offset, rows);
+        const auto s = down ? scale.narrow(1, shard_offset / 128, scale_columns)
+                            : scale.narrow(0, shard_offset, rows);
+        weights.select(0, index).narrow(0, start, rows).copy_(w);
+        scales.select(0, index).narrow(0, start, rows).copy_(s);
       }
     }
     return {weights, scales};
@@ -229,7 +256,9 @@ class DeepseekV41Checkpoint final {
   double int4_input_scale(const std::string& prefix,
                           const std::vector<std::string>& projections,
                           int64_t first,
-                          int64_t count) const {
+                          int64_t count,
+      int64_t intermediate_rank = 0,
+      int64_t intermediate_parts = 1) const {
     CHECK_GE(first, 0);
     CHECK_GT(count, 0);
     CHECK(!projections.empty());

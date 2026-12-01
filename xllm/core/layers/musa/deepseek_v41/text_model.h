@@ -488,7 +488,13 @@ class DeepseekV41TextModel final {
             .reshape({original_rows, rows.size(1)});
     return deepseek_v41_partition_prefill_tail(
         full, replay_window_, attention_group_->rank(), world);
-  }
+      if (rows.size(0) == original_rows) {
+      // The uneven eager tail produced the full ordered candidate mask on
+      // each rank. The following 128-row CED replay is partitioned again.
+      return deepseek_v41_partition_prefill_tail(
+          rows, replay_window_, attention_group_->rank(), world);
+    }
+}
 
   torch::Tensor embedding_;
   torch::Tensor norm_;

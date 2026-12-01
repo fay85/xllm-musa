@@ -21,6 +21,8 @@ SPDX-License-Identifier: Apache-2.0
 #include "core/layers/musa/deepseek_v41/profile_range.h"
 #include "core/platform/cuda/device_capture_lock.h"
 #include "core/platform/musa_graph_handle.h"
+#include "core/layers/musa/deepseek_v41/graph_ring_table.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -52,13 +54,26 @@ class DeepseekV41DraftGraph final {
     CHECK_GE(previous_context, 0);
     CHECK_EQ(table.dim(), 2);
     CHECK_EQ(table.size(0), 1);
-    const Key key{tokens.numel(), table.size(1)};
+    // Draft history uses table[(position / block_size) % columns]. Extend
+    // the logical mapping over the whole replay domain before capturing. The
+    // real previous_context and positions stay dynamic on every replay.
+    constexpr int64_t kLongCapacity = 41216;
+    const bool fixed_ring = bound_long_ring_ && replay_graph &&
+                            previous_context > 4096 &&
+                            previous_context + tokens.numel() <= kLongCapacity;
+    CHECK_GT(caches.front().size(1), 0);
+    const auto block_size = caches.front().size(1);
+    for (const auto& cache : caches) CHECK_EQ(cache.size(1), block_size);
+    const int64_t columns = fixed_ring
+                                ? (kLongCapacity + block_size - 1) / block_size
+                                : table.size(1);
+    const Key key{tokens.numel(), columns};
     auto it = entries_.find(key);
     if (it == entries_.end()) {
       auto entry = std::make_unique<Entry>();
       entry->input.tokens = torch::empty_like(tokens);
       entry->input.positions = torch::empty_like(positions);
-      entry->input.table = torch::empty_like(table);
+      entry->input.table = torch::empty({1, columns}, table.options());
       entry->input.previous_context =
           torch::empty({1}, tokens.options().dtype(torch::kInt64));
       entry->input.caches = caches;
@@ -76,7 +91,11 @@ class DeepseekV41DraftGraph final {
     }
     entry.input.tokens.copy_(tokens);
     entry.input.positions.copy_(positions);
-    entry.input.table.copy_(table);
+    if (fixed_ring) {
+      deepseek_v41_copy_graph_ring_table(entry.input.table, table);
+    } else {
+      entry.input.table.copy_(table);
+    }
     entry.input.previous_context.fill_(previous_context);
     if (!replay_graph) {
       return forward(entry.input);
@@ -127,11 +146,14 @@ class DeepseekV41DraftGraph final {
     }
     LOG(INFO) << "Native V4.1 read-only draft Graph captured, rows="
               << entry.input.tokens.numel()
+              << ", table_columns=" << entry.input.table.size(1)
               << "; context writes and vocabulary/Markov heads outside";
   }
 
   std::optional<c10::musa::MempoolId_t> pool_;
   std::map<Key, std::unique_ptr<Entry>> entries_;
+  const bool bound_long_ring_ =
+      util::get_bool_env("XLLM_DSV41_DRAFT_BOUND_GRAPH_RING", false);
 };
 
 }  // namespace xllm::layer

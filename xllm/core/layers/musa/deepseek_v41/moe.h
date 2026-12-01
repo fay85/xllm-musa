@@ -66,6 +66,9 @@ struct DeepseekV41MoeConfig {
   std::string w4a8_so_path;
   std::string dense_prequant_directory;
   int64_t max_partial_bytes = 512 * 1024 * 1024;
+  std::shared_ptr<DeepseekV41DeepEpLlRuntime> normal_ep;
+  std::string prefill_ragged_provider;
+  int64_t routed_expert_tp = 1;
 };
 
 struct DeepseekV41MoeWeights {
@@ -129,8 +132,14 @@ class DeepseekV41Moe final {
       CHECK_EQ(count, weights_.gate.size(0))
           << "A partial expert slice requires its native EP process group";
     } else {
-      CHECK_EQ(count * ep_group_->world_size(), weights_.gate.size(0));
-      CHECK_EQ(config_.first_expert, count * ep_group_->rank());
+      const int64_t parts = config_.routed_expert_tp;
+      CHECK_GT(parts, 0);
+      CHECK_EQ(ep_group_->world_size() % parts, 0);
+      CHECK_EQ(count * (ep_group_->world_size() / parts),
+               weights_.gate.size(0));
+      CHECK_EQ(config_.first_expert, count * (ep_group_->rank() / parts));
+      CHECK(parts == 1 ||
+            (!config_.deep_ep_ll && !config_.verify_custom_allreduce));
     }
     for (int32_t index = 0; index < 3; ++index) {
       if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
@@ -199,6 +208,7 @@ class DeepseekV41Moe final {
 
   torch::Tensor forward(const torch::Tensor& input,
                         const std::optional<torch::Tensor>& input_ids) {
+
     const DeepseekV41ProfileRange range("V41/MoE");
     if (config_.dense) {
       return shared_.forward(input);
@@ -314,8 +324,13 @@ class DeepseekV41Moe final {
               : gate_->forward(input, input_ids);
     }
     torch::Tensor routed;
-    if (config_.prefill_compact_experts &&
-        input.size(0) > kDeepseekV41PrefillTileRows) {
+    if (!config_.prefill_ragged_provider.empty() && input.size(0) > 127 &&
+        input.size(0) <= 8192) {
+      const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
+      routed = w4a8_->forward_ragged(
+          input, indices, weights, config_.prefill_ragged_provider);
+    } else if (config_.prefill_compact_experts &&
+               input.size(0) > kDeepseekV41PrefillTileRows) {
       routed = w4a8_->forward_compact(input, indices, weights);
     }
     if (!routed.defined()) {
@@ -332,7 +347,34 @@ class DeepseekV41Moe final {
       const DeepseekV41ProfileRange shared_range("V41/MoE/shared");
       output.add_(shared_.forward(local).to(torch::kFloat32));
     }
-    return output.to(local.scalar_type());
+    CHECK(!config_.normal_ep ||
+          (config_.routed_expert_tp == 1 && !config_.deep_ep_ll &&
+           !config_.shared_expert_tp_reduce &&
+           config_.prefill_gate_row_partition));
+
+      CHECK_EQ(config_.routed_expert_tp, 1);
+    torch::Tensor normal;
+    if (config_.normal_ep && local.size(0) > 0 && local.size(0) <= 1024) {
+      normal = forward_normal_transport(local, input_ids);
+      if (!util::get_bool_env("XLLM_DSV41_CHECK_NORMAL_EP", false) ||
+          normal_checks_ >= 3)
+        return normal;
+    }
+    auto reference = output.to(local.scalar_type());
+    if (normal.defined()) {
+      ++normal_checks_;
+      const auto baseline = reference.to(torch::kFloat32);
+      const auto delta = normal.to(torch::kFloat32) - baseline;
+      const double rms =
+          (delta.square().sum() / baseline.square().sum().clamp_min(1e-20))
+              .sqrt()
+              .item<double>();
+      LOG(INFO) << "V41_NORMAL_EP_PARITY rank=" << ep_group_->rank()
+                << " rows=" << local.size(0) << " rms=" << rms;
+      CHECK_LT(rms, 0.008);
+      return normal;
+    }
+    return reference;
   }
 
   void forward_empty(int64_t owner_rows, const torch::TensorOptions& options) {
@@ -486,6 +528,53 @@ class DeepseekV41Moe final {
   std::unique_ptr<DeepseekV41W4A8Experts> w4a8_;
   std::vector<DeepseekV41PartitionRoutedMlp> experts_;
   ProcessGroup* ep_group_;
+  int32_t normal_checks_ = 0;
+  torch::Tensor forward_normal_transport(
+      const torch::Tensor& local,
+      const std::optional<torch::Tensor>& input_ids) {
+    const DeepseekV41ProfileRange range("V41/MoE/DeepEP_normal");
+    const int64_t rows = local.size(0);
+    std::optional<torch::Tensor> local_ids;
+    if (input_ids.has_value() && input_ids->defined()) {
+      CHECK_EQ(input_ids->numel(), rows * ep_group_->world_size());
+      local_ids =
+          input_ids->reshape({-1}).narrow(0, ep_group_->rank() * rows, rows);
+    }
+    auto [weights, ids] = gate_->forward(local, local_ids);
+    auto& bridge = config_.normal_ep->normal();
+    auto [received, local_experts, received_weights] = bridge.dispatch(
+        local.contiguous(), ids.contiguous(), weights.contiguous());
+    CHECK_LE(received.size(0), rows * ep_group_->world_size());
+    // The vendor maps nonlocal routes to -1, valid routes to local expert
+    // index. Both expert providers filter by this rank's global first_expert.
+    auto global = torch::where(local_experts.ge(0),
+                               local_experts + config_.first_expert,
+                               local_experts)
+                      .contiguous();
+    torch::Tensor contribution;
+    if (received.size(0) == 0)
+      contribution = torch::empty_like(received);
+    else if (!config_.prefill_ragged_provider.empty() &&
+             received.size(0) > 127) {
+      contribution = w4a8_
+                         ->forward_ragged(received,
+                                          global,
+                                          received_weights,
+                                          config_.prefill_ragged_provider)
+                         .to(torch::kBFloat16);
+    } else {
+      contribution =
+          forward_w4a8(received, global, received_weights).to(torch::kBFloat16);
+    }
+    auto reduced = bridge.combine(contribution);
+    CHECK_EQ(reduced.sizes(), local.sizes());
+    LOG_FIRST_N(INFO, 8) << "V41_NORMAL_EP_ROUTE rank=" << ep_group_->rank()
+                         << " rows=" << rows << " received=" << received.size(0)
+                         << " topk=" << ids.size(1);
+    return (reduced.to(torch::kFloat32) +
+            shared_.forward(local).to(torch::kFloat32))
+        .to(local.scalar_type());
+  }
 };
 
 }  // namespace xllm::layer

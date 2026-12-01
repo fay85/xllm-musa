@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -34,6 +34,7 @@ limitations under the License.
 #include "master.h"  // For MasterStatus::WAKEUP constant
 #include "runtime/params_utils.h"
 #include "util/env_var.h"
+#include "util/model_config_utils.h"
 #include "util/net.h"
 #include "util/pretty_print.h"
 #include "util/rec_model_utils.h"
@@ -62,6 +63,42 @@ RecEngine::RecEngine(const runtime::Options& options,
   for (const auto device : devices) {
     CHECK_EQ(device.type(), device_type)
         << "All devices should be the same type";
+  }
+}
+
+void RecEngine::validate_multi_node_support() const {
+  // Single-node runs are always local; every REC pipeline is supported.
+  if (options_.nnodes() <= 1) {
+    return;
+  }
+
+  // Only the single-round LlmRec pipeline drives workers through DistManager.
+  // OneRec runs on local workers, and LlmRec multi-round mode selects
+  // RecMultiRoundEnginePipeline whose setup_workers() is local-only. For those
+  // kinds secondary ranks would spawn workers that rank 0 never collects, so
+  // fail fast instead of serving from an incomplete cluster.
+  const std::string model_type =
+      util::get_model_type(options_.model_path(), options_.backend());
+  const RecModelKind rec_model_kind = get_rec_model_kind(model_type);
+  CHECK(rec_model_kind == RecModelKind::kLlmRec)
+      << "Multi-node REC serving is only supported for LlmRec models, "
+         "got model_type: "
+      << model_type;
+  CHECK(!is_rec_multi_round_mode())
+      << "Multi-node REC serving is not supported in multi-round mode "
+         "(--max_decode_rounds > 0); RecMultiRoundEnginePipeline runs on "
+         "local workers only.";
+}
+
+void RecEngine::setup_distributed_workers() {
+  validate_multi_node_support();
+
+#if defined(USE_NPU)
+  FLAGS_enable_atb_comm_multiprocess =
+      options_.enable_offline_inference() || (options_.nnodes() > 1);
+#endif
+  if (!dist_manager_) {
+    dist_manager_ = std::make_shared<DistManager>(options_);
   }
 }
 
@@ -95,6 +132,9 @@ bool RecEngine::init_model() {
   rec_model_kind_ = get_rec_model_kind(args_.model_type());
   CHECK(rec_model_kind_ != RecModelKind::kNone)
       << "Unsupported rec model_type: " << args_.model_type();
+  // Reject unsupported multi-node REC configurations before selecting a
+  // pipeline, so the leader fails fast too (not only secondary ranks).
+  validate_multi_node_support();
   auto pipeline_type = get_rec_pipeline_type(rec_model_kind_);
   pipeline_ = create_pipeline(pipeline_type, *this);
   // LlmRec-specific initialization
@@ -224,7 +264,9 @@ bool RecEngine::allocate_kv_cache(const KVCacheCapacity& kv_cache_cap) {
       .block_size(block_size)
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
-      .enable_cache_upload(options_.enable_cache_upload());
+      .max_seqs_per_batch(options_.max_seqs_per_batch())
+      .model_type(args_.model_type())
+      .enable_schedule_overlap(options_.enable_schedule_overlap());
   kv_cache_manager_ = std::make_unique<BlockManagerPool>(options, dp_size_);
 
   return pipeline_->allocate_kv_cache(kv_cache_shape);
@@ -250,9 +292,7 @@ RecEngine::LlmRecEnginePipeline::LlmRecEnginePipeline(RecEngine& engine)
     : RecEnginePipeline(engine) {}
 
 void RecEngine::LlmRecEnginePipeline::setup_workers() {
-  if (!engine_.dist_manager_) {
-    engine_.dist_manager_ = std::make_shared<DistManager>(engine_.options_);
-  }
+  engine_.setup_distributed_workers();
   engine_.worker_clients_ = engine_.dist_manager_->get_worker_clients();
   engine_.dp_size_ = engine_.options_.dp_size();
   engine_.worker_clients_num_ = engine_.worker_clients_.size();
@@ -390,6 +430,8 @@ std::vector<ForwardInput> RecEngine::LlmRecEnginePipeline::prepare_inputs(
   for (int32_t dp_rank = 0; dp_rank < engine_.dp_size_; ++dp_rank) {
     batched_inputs[dp_rank].input_params.parallel.dp_global_token_nums =
         dp_global_token_nums;
+    batched_inputs[dp_rank].input_params.parallel.raw_dp_global_token_nums =
+        dp_global_token_nums;
     batched_inputs[dp_rank].input_params.parallel.dp_is_decode = dp_is_decode;
     if (batched_inputs[dp_rank]
             .input_params.meta.batch_forward_type.is_empty()) {
@@ -414,8 +456,8 @@ ForwardOutput RecEngine::LlmRecEnginePipeline::step(
   auto run_one_step = [this, &batches](int step_idx) -> bool {
     Timer timer;
     auto forward_inputs = prepare_inputs(batches);
-    COUNTER_ADD(prepare_input_latency_microseconds,
-                timer.elapsed_microseconds());
+    HISTOGRAM_OBSERVE(prepare_input_latency_microseconds,
+                      static_cast<int64_t>(timer.elapsed_microseconds()));
 
     const bool all_empty = std::all_of(forward_inputs.begin(),
                                        forward_inputs.end(),
@@ -441,14 +483,14 @@ ForwardOutput RecEngine::LlmRecEnginePipeline::step(
     auto results = folly::collectAll(futures).get();
 
     if (step_idx == 0) {
-      COUNTER_ADD(rec_first_token_latency_microseconds,
-                  timer.elapsed_microseconds());
+      HISTOGRAM_OBSERVE(rec_first_token_latency_microseconds,
+                        timer.elapsed_microseconds());
     } else if (step_idx == 1) {
-      COUNTER_ADD(rec_second_token_latency_microseconds,
-                  timer.elapsed_microseconds());
+      HISTOGRAM_OBSERVE(rec_second_token_latency_microseconds,
+                        timer.elapsed_microseconds());
     } else if (step_idx == 2) {
-      COUNTER_ADD(rec_third_token_latency_microseconds,
-                  timer.elapsed_microseconds());
+      HISTOGRAM_OBSERVE(rec_third_token_latency_microseconds,
+                        timer.elapsed_microseconds());
     }
 
     timer.reset();
@@ -479,8 +521,8 @@ ForwardOutput RecEngine::LlmRecEnginePipeline::step(
       batches[dp_rank].refresh_sequences_from_groups();
       ++dp_rank;
     }
-    COUNTER_ADD(rec_sampling_latency_microseconds,
-                timer.elapsed_microseconds());
+    HISTOGRAM_OBSERVE(rec_sampling_latency_microseconds,
+                      timer.elapsed_microseconds());
     return true;
   };
 
@@ -704,7 +746,8 @@ ForwardOutput RecEngine::OneRecPrefillOnlyEnginePipeline::step(
   Timer timer_total;
   // OneRec does not need refresh_forward_type
   auto forward_inputs = engine_.workers_[0]->prepare_inputs(batches[0]);
-  COUNTER_ADD(prepare_input_latency_microseconds, timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(prepare_input_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   if (!forward_inputs.token_ids.defined()) {
     return {};
@@ -712,29 +755,30 @@ ForwardOutput RecEngine::OneRecPrefillOnlyEnginePipeline::step(
 
   timer.reset();
   const auto& prefill_output = get_model_output(forward_inputs);
-  COUNTER_ADD(rec_first_token_latency_microseconds,
-              timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(rec_first_token_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   timer.reset();
   batches[0].process_sample_output(prefill_output.sample_output, false);
-  COUNTER_ADD(rec_sampling_latency_microseconds, timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(rec_sampling_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   ForwardOutput decode_output;
   for (size_t i = 0; i < kRecDecodeSteps; ++i) {
     timer.reset();
     // OneRec does not need refresh_forward_type
     forward_inputs = engine_.workers_[0]->prepare_inputs(batches[0]);
-    COUNTER_ADD(prepare_input_latency_microseconds,
-                timer.elapsed_microseconds());
+    HISTOGRAM_OBSERVE(prepare_input_latency_microseconds,
+                      timer.elapsed_microseconds());
 
     timer.reset();
     decode_output = get_model_output(forward_inputs);
     if (i == 0) {
-      COUNTER_ADD(rec_second_token_latency_microseconds,
-                  timer.elapsed_microseconds());
+      HISTOGRAM_OBSERVE(rec_second_token_latency_microseconds,
+                        timer.elapsed_microseconds());
     } else if (i == 1) {
-      COUNTER_ADD(rec_third_token_latency_microseconds,
-                  timer.elapsed_microseconds());
+      HISTOGRAM_OBSERVE(rec_third_token_latency_microseconds,
+                        timer.elapsed_microseconds());
     }
 
     timer.reset();
@@ -742,8 +786,8 @@ ForwardOutput RecEngine::OneRecPrefillOnlyEnginePipeline::step(
         decode_output.sample_output,
         false,
         /*force_requested_beam_result_size=*/i + 1 == kRecDecodeSteps);
-    COUNTER_ADD(rec_sampling_latency_microseconds,
-                timer.elapsed_microseconds());
+    HISTOGRAM_OBSERVE(rec_sampling_latency_microseconds,
+                      timer.elapsed_microseconds());
   }
 
   batches[0].finish();
@@ -846,7 +890,8 @@ ForwardOutput RecEngine::OneRecXAttentionEnginePipeline::step(
 
   Timer timer;
   auto forward_inputs = engine_.workers_[0]->prepare_inputs(batches[0]);
-  COUNTER_ADD(prepare_input_latency_microseconds, timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(prepare_input_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   if (!forward_inputs.token_ids.defined()) {
     return {};
@@ -854,8 +899,8 @@ ForwardOutput RecEngine::OneRecXAttentionEnginePipeline::step(
 
   timer.reset();
   const auto& output = get_model_output(forward_inputs);
-  COUNTER_ADD(rec_first_token_latency_microseconds,
-              timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(rec_first_token_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   timer.reset();
   if (output.beam_sequence_group.defined() &&
@@ -864,7 +909,8 @@ ForwardOutput RecEngine::OneRecXAttentionEnginePipeline::step(
   } else {
     batches[0].process_sample_output(output.sample_output, false);
   }
-  COUNTER_ADD(rec_sampling_latency_microseconds, timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(rec_sampling_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   batches[0].finish();
   return output;
@@ -1136,7 +1182,8 @@ ForwardOutput RecEngine::RecMultiRoundEnginePipeline::step(
   Timer timer;
   // Call worker's prepare_inputs (multi-round logic is inside worker)
   auto forward_inputs = engine_.workers_[0]->prepare_inputs(batches[0]);
-  COUNTER_ADD(prepare_input_latency_microseconds, timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(prepare_input_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   if (!forward_inputs.token_ids.defined()) {
     return {};
@@ -1145,14 +1192,15 @@ ForwardOutput RecEngine::RecMultiRoundEnginePipeline::step(
   timer.reset();
   // Execute model inference (only one step, multi-round handled by worker)
   const auto& output = get_model_output(forward_inputs);
-  COUNTER_ADD(rec_first_token_latency_microseconds,
-              timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(rec_first_token_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   timer.reset();
   // Use process_beam_sequence_group for multi-round beam search results
   // instead of process_sample_output which would call append_token()
   batches[0].process_beam_sequence_group(output);
-  COUNTER_ADD(rec_sampling_latency_microseconds, timer.elapsed_microseconds());
+  HISTOGRAM_OBSERVE(rec_sampling_latency_microseconds,
+                    timer.elapsed_microseconds());
 
   batches[0].finish();
   return output;

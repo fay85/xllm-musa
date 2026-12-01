@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <sstream>
+#include <utility>
 
 #if defined(USE_NPU)
 #ifdef TORCH_HIGHER_THAN_PTA6
@@ -30,8 +31,16 @@ limitations under the License.
 #endif
 #endif
 
+#include "framework/config/kv_cache_config.h"
+#include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/deepseek_v4_cache_policy.h"
 #include "framework/kv_cache/kv_cache_shape.h"
+#if defined(USE_MUSA)
+#include "framework/kv_cache/musa/deepseek_v4_kv_cache_impl.h"
+#endif
+#include "framework/kv_cache/kv_cache_utils.h"
+#include "platform/platform.h"
+#include "util/utils.h"
 
 namespace xllm {
 namespace {
@@ -73,28 +82,6 @@ std::vector<int64_t> dsv4_block_shape(int64_t block_count,
 #endif
 }
 
-torch::Tensor create_mate_model1_cache(int64_t block_count,
-                                       int64_t block_size,
-                                       const torch::Device& device) {
-#if defined(XLLM_TORCH_MUSA)
-  const int64_t page_stride = dsv4_mate_model1_page_stride(block_size);
-  auto storage = torch::empty(
-      {block_count * page_stride},
-      torch::TensorOptions().dtype(torch::kUInt8).device(device));
-  return storage.as_strided(
-      {block_count, block_size, 1, kDsv4MateModel1BytesPerToken},
-      {page_stride,
-       kDsv4MateModel1BytesPerToken,
-       kDsv4MateModel1BytesPerToken,
-       1});
-#else
-  (void)block_count;
-  (void)block_size;
-  (void)device;
-  return torch::Tensor();
-#endif
-}
-
 std::string tensor_shape_string(const torch::Tensor& tensor) {
   if (!tensor.defined()) {
     return "undefined";
@@ -106,18 +93,224 @@ std::string tensor_shape_string(const torch::Tensor& tensor) {
 
 }  // namespace
 
+Dsv4StateCache Dsv4StateCache::from_split(torch::Tensor kv,
+                                          torch::Tensor score) {
+  Dsv4StateCache state;
+  state.kv_ = std::move(kv);
+  state.score_ = std::move(score);
+  return state;
+}
+
+Dsv4StateCache Dsv4StateCache::from_packed(torch::Tensor packed,
+                                           torch::Tensor fallback_kv,
+                                           torch::Tensor fallback_score) {
+  Dsv4StateCache state;
+  state.packed_layout_ = true;
+  if (packed.defined()) {
+    state.packed_ = std::move(packed);
+  } else {
+    state.kv_ = std::move(fallback_kv);
+    state.score_ = std::move(fallback_score);
+  }
+  return state;
+}
+
+torch::Tensor Dsv4StateCache::kv() const {
+  if (!packed_.defined()) {
+    return kv_;
+  }
+  const int64_t state_width = packed_.size(2) / 2;
+  return packed_.narrow(/*dim=*/2, /*start=*/0, /*length=*/state_width);
+}
+
+torch::Tensor Dsv4StateCache::score() const {
+  if (!packed_.defined()) {
+    return score_;
+  }
+  const int64_t state_width = packed_.size(2) / 2;
+  return packed_.narrow(
+      /*dim=*/2, /*start=*/state_width, /*length=*/state_width);
+}
+
+torch::Tensor Dsv4StateCache::packed() const { return packed_; }
+
+void Dsv4StateCache::swap_blocks(const torch::Tensor& src,
+                                 const torch::Tensor& dst) {
+  if (packed_layout_) {
+    packed_ = swap_tensor_blocks(packed_, src, dst);
+    return;
+  }
+  kv_ = swap_tensor_blocks(kv_, src, dst);
+  score_ = swap_tensor_blocks(score_, src, dst);
+}
+
 DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
     const DeepSeekV4KVCacheTensors& tensors)
     : key_cache_(tensors.key_cache),
-      mate_key_cache_(tensors.mate_key_cache),
       index_cache_(tensors.index_cache),
       indexer_cache_scale_(tensors.indexer_cache_scale),
       swa_cache_(tensors.swa_cache),
-      mate_extra_k_cache_(tensors.mate_extra_k_cache),
-      compress_kv_state_(tensors.compress_kv_state),
-      compress_score_state_(tensors.compress_score_state),
-      compress_index_kv_state_(tensors.compress_index_kv_state),
-      compress_index_score_state_(tensors.compress_index_score_state) {}
+#if defined(USE_MLU)
+      compress_state_(
+          Dsv4StateCache::from_packed(tensors.compress_state,
+                                      tensors.compress_kv_state,
+                                      tensors.compress_score_state)),
+      index_state_(
+          Dsv4StateCache::from_packed(tensors.compress_index_state,
+                                      tensors.compress_index_kv_state,
+                                      tensors.compress_index_score_state)),
+#else
+      compress_state_(Dsv4StateCache::from_split(tensors.compress_kv_state,
+                                                 tensors.compress_score_state)),
+      index_state_(
+          Dsv4StateCache::from_split(tensors.compress_index_kv_state,
+                                     tensors.compress_index_score_state)),
+#endif
+      compressed_block_type_(tensors.compressed_block_type) {
+}
+
+DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
+    const KVCacheShape& kv_cache_shape,
+    const KVCacheCreateOptions& create_options,
+    BlockType type,
+    int64_t layer_count)
+    : compressed_block_type_(type) {
+  // HierarchyKVCacheTransfer creates one Host cache per BlockType; C1/C2
+  // use separate instances, so this identity must not match another group.
+  CHECK(kv_cache_shape.has_key_cache_shape())
+      << "DeepSeek V4 host kv cache shape must contain pool counts.";
+  // Shape contract: V4 [SWA, C4, C128]; V4.1 [SWA, C2, C1].
+  const std::vector<int64_t>& pool_counts = kv_cache_shape.key_cache_shape();
+  CHECK_GE(pool_counts.size(), 3) << "DeepSeek V4 host kv cache shape must be "
+                                  << "[swa_count, c4_count, c128_count].";
+  CHECK_GT(create_options.block_size(), 0)
+      << "DeepSeek V4 block_size must be positive.";
+  CHECK_GT(create_options.head_dim(), 0)
+      << "DeepSeek V4 head_dim must be positive.";
+  CHECK_GT(layer_count, 0)
+      << "DeepSeek V4 host prefix cache layer count must be positive.";
+
+  const bool is_v41 =
+      util::is_deepseek_v41_model_type(create_options.model_type());
+  const double factor = create_options.host_blocks_factor();
+  const int64_t block_size = create_options.block_size();
+  const int64_t head_dim = create_options.head_dim();
+#if defined(USE_MUSA)
+  const int64_t cache_head_dim = musa_dsv4_flashmla_cache_head_dim(head_dim);
+#else
+  const int64_t cache_head_dim = head_dim;
+#endif
+  const int64_t index_head_dim =
+      std::max<int64_t>(create_options.index_head_dim(), 1);
+  const Dsv4CacheGeometry& geometry =
+      KVCacheConfig::get_instance().dsv4_cache_geometry();
+  // V4.1 C1/C2 each store block_size entries. C2 covers twice as many
+  // source tokens, not a larger physical tensor. Both reuse the C4 branch
+  // below; V4 keeps its geometry-defined physical dimension.
+  const int64_t indexed_physical_dim =
+      is_v41 ? block_size : geometry.c4_physical_dim();
+  const int64_t c128_physical_dim = geometry.c128_physical_dim();
+  const int64_t n_heads = 1;
+  const int64_t index_n_heads = 1;
+  const DeepSeekV4CachePolicy cache_policy = get_dsv4_cache_policy(
+      create_options.dtype(),
+      util::is_deepseek_v41_model_type(create_options.model_type()));
+
+  // Host tensor shape: device per-block dims with a layer dimension inserted at
+  // index 1, i.e. [host_block_count, layer_count, ...per_block_dims].
+  auto host_group_shape = [&](int64_t block_count,
+                              int64_t group_block_size,
+                              int64_t heads,
+                              int64_t dim) {
+    std::vector<int64_t> shape =
+        dsv4_block_shape(block_count, group_block_size, heads, dim);
+    shape.insert(shape.begin() + 1, layer_count);
+    return shape;
+  };
+
+  // Host H2D resumes only at a complete compressed-cache boundary.
+  // Compressor/index state represents partial compression within the current
+  // C4/C128 group and is regenerated after such a boundary, so the SWA host
+  // group stores the persistent window for every DSV4 layer but no compressor
+  // scratch tensors.
+  switch (type) {
+    case BlockType::SWA: {
+      // Host restore resumes at a C128 boundary, so every stored C128 unit
+      // needs exactly one corresponding persistent SWA window. MTP drafts
+      // without compressed layers still offload their standalone SWA cache.
+      // V4.1 checkpoints use the largest registered TOKEN span (C2/C1).
+      const int64_t swa_source_count =
+          is_v41 && pool_counts[1] > 0 ? pool_counts[1] : pool_counts[2];
+      int64_t host_swa_count = create_options.host_swa_block_count();
+      if (host_swa_count <= 0) {
+        host_swa_count =
+            swa_source_count > 0
+                ? dsv4_host_swa_block_count(
+                      swa_source_count,
+                      factor,
+                      create_options.window_size(),
+                      block_size,
+                      dsv41_cache_unit_tokens(
+                          is_v41, block_size, create_options.compress_ratios()))
+                : scale_host_block_count(pool_counts[0], factor);
+      }
+      host_page_aligned_regions_.reserve(1);
+      create_host_tensor(
+          host_group_shape(host_swa_count, block_size, n_heads, cache_head_dim),
+          create_options.dtype(),
+          &swa_cache_,
+          nullptr);
+      break;
+    }
+    case BlockType::C1:
+    case BlockType::C2:
+    case BlockType::C4: {
+      const int64_t host_indexed_count = scale_host_block_count(
+          pool_counts[type == BlockType::C1 ? 2 : 1], factor);
+      host_page_aligned_regions_.reserve(3);
+      create_host_tensor(
+          host_group_shape(
+              host_indexed_count, indexed_physical_dim, n_heads, head_dim),
+          create_options.dtype(),
+          &key_cache_,
+          nullptr);
+      create_host_tensor(host_group_shape(host_indexed_count,
+                                          indexed_physical_dim,
+                                          index_n_heads,
+                                          index_head_dim),
+                         cache_policy.index_dtype,
+                         &index_cache_,
+                         nullptr);
+      // Quantized index values and their per-token scale must travel together
+      // for correct dequantization on H2D restore.
+      if (cache_policy.has_indexer_cache_scale) {
+        std::vector<int64_t> scale_shape = {
+            host_indexed_count, indexed_physical_dim, 1};
+        scale_shape.insert(scale_shape.begin() + 1, layer_count);
+        create_host_tensor(scale_shape,
+                           cache_policy.scale_dtype,
+                           &indexer_cache_scale_,
+                           nullptr);
+      }
+      break;
+    }
+    case BlockType::C128: {
+      const int64_t host_c128_count =
+          scale_host_block_count(pool_counts[2], factor);
+      host_page_aligned_regions_.reserve(1);
+      create_host_tensor(
+          host_group_shape(
+              host_c128_count, c128_physical_dim, n_heads, cache_head_dim),
+          create_options.dtype(),
+          &key_cache_,
+          nullptr);
+      break;
+    }
+    default:
+      LOG(FATAL) << "Unsupported DeepSeek V4 host block type: "
+                 << static_cast<int32_t>(type);
+  }
+}
 
 torch::Tensor DeepSeekV4KVCacheImpl::get_k_cache() const { return key_cache_; }
 
@@ -125,16 +318,12 @@ torch::Tensor DeepSeekV4KVCacheImpl::get_index_cache() const {
   return index_cache_;
 }
 
-torch::Tensor DeepSeekV4KVCacheImpl::get_mate_key_cache() const {
-  return mate_key_cache_;
-}
-
-torch::Tensor DeepSeekV4KVCacheImpl::get_mate_extra_k_cache() const {
-  return mate_extra_k_cache_;
-}
-
-torch::Tensor DeepSeekV4KVCacheImpl::get_indexer_cache_scale() const {
-  return indexer_cache_scale_;
+std::optional<torch::Tensor> DeepSeekV4KVCacheImpl::get_indexer_cache_scale()
+    const {
+  if (indexer_cache_scale_.defined() && indexer_cache_scale_.numel() > 0) {
+    return indexer_cache_scale_;
+  }
+  return std::nullopt;
 }
 
 torch::Tensor DeepSeekV4KVCacheImpl::get_swa_cache() const {
@@ -142,19 +331,104 @@ torch::Tensor DeepSeekV4KVCacheImpl::get_swa_cache() const {
 }
 
 torch::Tensor DeepSeekV4KVCacheImpl::get_compress_kv_state() const {
-  return compress_kv_state_;
+  return compress_state_.kv();
 }
 
 torch::Tensor DeepSeekV4KVCacheImpl::get_compress_score_state() const {
-  return compress_score_state_;
+  return compress_state_.score();
 }
 
 torch::Tensor DeepSeekV4KVCacheImpl::get_compress_index_kv_state() const {
-  return compress_index_kv_state_;
+  return index_state_.kv();
 }
 
 torch::Tensor DeepSeekV4KVCacheImpl::get_compress_index_score_state() const {
-  return compress_index_score_state_;
+  return index_state_.score();
+}
+
+torch::Tensor DeepSeekV4KVCacheImpl::get_compress_state() const {
+  return compress_state_.packed();
+}
+
+torch::Tensor DeepSeekV4KVCacheImpl::get_compress_index_state() const {
+  return index_state_.packed();
+}
+
+std::vector<KVCacheTensor> DeepSeekV4KVCacheImpl::get_cache_tensors() const {
+  std::vector<KVCacheTensor> tensors;
+  tensors.reserve(8);
+  auto add_tensor = [&tensors](KVCacheTensorRole role,
+                               const torch::Tensor& tensor,
+                               BlockType block_type) {
+    if (tensor.defined() && tensor.numel() > 0) {
+      tensors.emplace_back(
+          KVCacheTensor{role, tensor, cache_group_id(block_type)});
+    }
+  };
+
+  add_tensor(KVCacheTensorRole::WINDOW, swa_cache_, BlockType::SWA);
+  add_tensor(KVCacheTensorRole::KEY, key_cache_, compressed_block_type_);
+  add_tensor(KVCacheTensorRole::INDEX, index_cache_, compressed_block_type_);
+  add_tensor(KVCacheTensorRole::INDEX_SCALE,
+             indexer_cache_scale_,
+             compressed_block_type_);
+  if (Platform::is_mlu()) {
+    add_tensor(KVCacheTensorRole::COMPRESS_STATE,
+               compress_state_.packed(),
+               BlockType::SWA);
+    add_tensor(KVCacheTensorRole::COMPRESS_INDEX_STATE,
+               index_state_.packed(),
+               BlockType::SWA);
+  } else {
+    add_tensor(
+        KVCacheTensorRole::KV_STATE, compress_state_.kv(), BlockType::SWA);
+    add_tensor(KVCacheTensorRole::SCORE_STATE,
+               compress_state_.score(),
+               BlockType::SWA);
+    add_tensor(
+        KVCacheTensorRole::INDEX_KV_STATE, index_state_.kv(), BlockType::SWA);
+    add_tensor(KVCacheTensorRole::INDEX_SCORE_STATE,
+               index_state_.score(),
+               BlockType::SWA);
+  }
+  return tensors;
+}
+
+BlockTypeTensorMap DeepSeekV4KVCacheImpl::get_block_type_tensors(
+    BlockType type) const {
+  BlockTypeTensorMap tensor_map;
+  switch (type) {
+    case BlockType::SWA:
+      if (swa_cache_.defined() && swa_cache_.numel() > 0) {
+        tensor_map.emplace(KVCacheTensorRole::SWA, swa_cache_);
+      }
+      break;
+    case BlockType::C1:
+    case BlockType::C2:
+    case BlockType::C4:
+      if (type == compressed_block_type_ && key_cache_.defined() &&
+          key_cache_.numel() > 0 && index_cache_.defined() &&
+          index_cache_.numel() > 0) {
+        tensor_map.emplace(KVCacheTensorRole::KEY, key_cache_);
+        tensor_map.emplace(KVCacheTensorRole::INDEX, index_cache_);
+        if (indexer_cache_scale_.defined() &&
+            indexer_cache_scale_.numel() > 0) {
+          tensor_map.emplace(KVCacheTensorRole::INDEX_SCALE,
+                             indexer_cache_scale_);
+        }
+      }
+      break;
+    case BlockType::C128:
+      if (type == compressed_block_type_ && key_cache_.defined() &&
+          key_cache_.numel() > 0 &&
+          (!index_cache_.defined() || index_cache_.numel() == 0)) {
+        tensor_map.emplace(KVCacheTensorRole::KEY, key_cache_);
+      }
+      break;
+    default:
+      break;
+  }
+  return tensor_map;
 }
 
 bool DeepSeekV4KVCacheImpl::empty() const { return !swa_cache_.defined(); }
@@ -165,17 +439,11 @@ std::vector<std::vector<int64_t>> DeepSeekV4KVCacheImpl::get_shapes() const {
   if (key_cache_.defined()) {
     shapes.emplace_back(key_cache_.sizes().vec());
   }
-  if (mate_key_cache_.defined()) {
-    shapes.emplace_back(mate_key_cache_.sizes().vec());
-  }
   if (index_cache_.defined()) {
     shapes.emplace_back(index_cache_.sizes().vec());
   }
   if (swa_cache_.defined()) {
     shapes.emplace_back(swa_cache_.sizes().vec());
-  }
-  if (mate_extra_k_cache_.defined()) {
-    shapes.emplace_back(mate_extra_k_cache_.sizes().vec());
   }
   return shapes;
 }
@@ -183,22 +451,12 @@ std::vector<std::vector<int64_t>> DeepSeekV4KVCacheImpl::get_shapes() const {
 void DeepSeekV4KVCacheImpl::swap_blocks(torch::Tensor& src_tensor,
                                         torch::Tensor& dst_tensor) {
   key_cache_ = swap_tensor_blocks(key_cache_, src_tensor, dst_tensor);
-  mate_key_cache_ =
-      swap_tensor_blocks(mate_key_cache_, src_tensor, dst_tensor);
   index_cache_ = swap_tensor_blocks(index_cache_, src_tensor, dst_tensor);
   indexer_cache_scale_ =
       swap_tensor_blocks(indexer_cache_scale_, src_tensor, dst_tensor);
   swa_cache_ = swap_tensor_blocks(swa_cache_, src_tensor, dst_tensor);
-  mate_extra_k_cache_ =
-      swap_tensor_blocks(mate_extra_k_cache_, src_tensor, dst_tensor);
-  compress_kv_state_ =
-      swap_tensor_blocks(compress_kv_state_, src_tensor, dst_tensor);
-  compress_score_state_ =
-      swap_tensor_blocks(compress_score_state_, src_tensor, dst_tensor);
-  compress_index_kv_state_ =
-      swap_tensor_blocks(compress_index_kv_state_, src_tensor, dst_tensor);
-  compress_index_score_state_ =
-      swap_tensor_blocks(compress_index_score_state_, src_tensor, dst_tensor);
+  compress_state_.swap_blocks(src_tensor, dst_tensor);
+  index_state_.swap_blocks(src_tensor, dst_tensor);
 }
 
 DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
@@ -209,7 +467,8 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
       << "DeepSeek V4 cache shape must contain cache pool counts.";
   const std::vector<int64_t>& pool_counts = kv_cache_shape.key_cache_shape();
   CHECK_GE(pool_counts.size(), 3)
-      << "DeepSeek V4 cache shape must be [swa_count, c4_count, c128_count].";
+      << "DeepSeek V4/V4.1 cache shape must be [swa_count, c4_count, "
+         "c128_count] (V4) or [swa_count, c2_count, c1_count] (V4.1).";
   CHECK_GT(create_options.block_size(), 0)
       << "DeepSeek V4 block_size must be positive.";
   CHECK_GT(create_options.head_dim(), 0)
@@ -218,11 +477,13 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
       << "DeepSeek V4 window_size must be positive.";
 
   const int64_t swa_count = pool_counts[0];
-  const int64_t c4_count = pool_counts[1];
-  const int64_t c128_count = pool_counts[2];
   const int64_t block_size = create_options.block_size();
   const int64_t head_dim = create_options.head_dim();
-  const int64_t cache_head_dim = dsv4_cache_head_dim(head_dim);
+#if defined(USE_MUSA)
+  const int64_t cache_head_dim = musa_dsv4_flashmla_cache_head_dim(head_dim);
+#else
+  const int64_t cache_head_dim = head_dim;
+#endif
   const int64_t index_head_dim =
       std::max<int64_t>(create_options.index_head_dim(), 1);
   const int64_t n_heads = 1;
@@ -234,113 +495,314 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
           ? compress_ratios[static_cast<size_t>(layer_idx)]
           : 1;
 
-  const torch::TensorOptions cache_options =
-      torch::dtype(create_options.dtype()).device(create_options.device());
+  // A dedicated V4.1 MUSA drafter also stores a 512-value latent row.
+  // V4 FlashMLA's additional 64-value RoPE view is not part of that row.
+  const bool is_v41 =
+      util::is_deepseek_v41_model_type(create_options.model_type())
+#if defined(USE_MUSA)
+      || util::is_deepseek_v41_dspark_model_type(create_options.model_type())
+#endif
+      ;
   const DeepSeekV4CachePolicy cache_policy =
-      get_dsv4_cache_policy(create_options.dtype());
-  const torch::TensorOptions index_options =
-      torch::dtype(cache_policy.index_dtype).device(create_options.device());
-  const torch::TensorOptions state_options =
-      torch::dtype(torch::kFloat32).device(create_options.device());
-  const torch::TensorOptions scale_options =
-      torch::dtype(cache_policy.scale_dtype).device(create_options.device());
+      get_dsv4_cache_policy(create_options.dtype(), is_v41);
+  const std::shared_ptr<KVCacheTensorAllocator> tensor_allocator =
+      create_options.tensor_allocator();
+
+#if defined(USE_NPU)
+  const bool use_huge_page_allocator =
+      create_options.enable_kv_cache_huge_page_allocator();
+#endif
+  auto allocate_raw = [&](KVCacheTensorRole role,
+                          const std::vector<int64_t>& dims,
+                          torch::ScalarType dtype) {
+#if defined(USE_NPU)
+    if (use_huge_page_allocator) {
+      return alloc_npu_huge_page_tensor(dims, dtype, ACL_FORMAT_ND);
+    }
+#endif
+    if (tensor_allocator != nullptr) {
+      return cast_to_nd_format(tensor_allocator->allocate(
+          role, dims, dtype, create_options.device()));
+    }
+    return cast_to_nd_format(torch::empty(
+        dims, torch::dtype(dtype).device(create_options.device())));
+  };
+
+  // Zero-initialize every KV group tensor.  A slot that a sequence never wrote
+  // must read as 0: an empty/padded DP shard carries a context length but no
+  // SWA history, so without this its ring gather reads uninitialized HBM and
+  // feeds NaN/Inf (or huge finite garbage) into the softmax, which then
+  // poisons the DP-gathered MoE and the decode logits.  Real slots are written
+  // before use, so zeroing only affects never-written rows.
+  auto allocate_tensor = [&](KVCacheTensorRole role,
+                             const std::vector<int64_t>& dims,
+                             torch::ScalarType dtype) {
+    torch::Tensor tensor = allocate_raw(role, dims, dtype);
+    tensor.zero_();
+    return tensor;
+  };
+
+  // DeepSeek V4.1 (contract §2): the pool vector is positional
+  // [swa_count, c2_count, c1_count]; only kv-source layers allocate TOKEN
+  // group tensors (key + index), all other layers are SWA only. The key plane
+  // stays in the model dtype; the index plane and its optional per-token scale
+  // come from the platform policy (cache_policy), NOT from the DSA-side
+  // --indexer_cache_dtype switch: on NPU the index plane is int8 plus an fp16
+  // INDEX_SCALE, on MLU it stays the model dtype with no scale. Ratio-2 kv
+  // sources additionally own the fp32 compressor states, which live in the SWA
+  // group (ring slot = pos % block_size).
+  if (is_v41) {
+    const int64_t c2_count = pool_counts[1];
+    const int64_t c1_count = pool_counts[2];
+    const std::vector<int32_t>& kv_source_layer_ids =
+        create_options.kv_source_layer_ids();
+    const bool is_kv_source_layer =
+        std::find(kv_source_layer_ids.begin(),
+                  kv_source_layer_ids.end(),
+                  static_cast<int32_t>(layer_idx)) != kv_source_layer_ids.end();
+
+    DeepSeekV4KVCacheTensors tensors;
+    if (is_kv_source_layer && compress_ratio == 2) {
+      tensors.compressed_block_type = BlockType::C2;
+      tensors.key_cache = allocate_tensor(
+          KVCacheTensorRole::KEY,
+          dsv4_block_shape(c2_count, block_size, n_heads, head_dim),
+          create_options.dtype());
+      tensors.index_cache = allocate_tensor(
+          KVCacheTensorRole::INDEX,
+          dsv4_block_shape(c2_count, block_size, index_n_heads, index_head_dim),
+          cache_policy.index_dtype);
+      if (cache_policy.has_indexer_cache_scale) {
+        tensors.indexer_cache_scale =
+            allocate_tensor(KVCacheTensorRole::INDEX_SCALE,
+                            {c2_count, block_size, 1},
+                            cache_policy.scale_dtype);
+      }
+      tensors.swa_cache = allocate_tensor(
+          KVCacheTensorRole::WINDOW,
+          dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
+          create_options.dtype());
+      // V4.1 compressor state ring is fixed to kDsv41CompressStateRows rows
+      // (vllm-ascend STATE_RING_ROWS / Triton CACHE_SIZE), not the engine
+      // block size: only the trailing partial group can be re-read. Keep the
+      // byte model in estimate_dsv41_kv_cache_cost in lockstep.
+      tensors.compress_kv_state =
+          allocate_tensor(KVCacheTensorRole::KV_STATE,
+                          {swa_count, kDsv41CompressStateRows, head_dim},
+                          torch::kFloat32);
+      tensors.compress_score_state =
+          allocate_tensor(KVCacheTensorRole::SCORE_STATE,
+                          {swa_count, kDsv41CompressStateRows, head_dim},
+                          torch::kFloat32);
+    } else if (is_kv_source_layer && compress_ratio == 1) {
+      tensors.compressed_block_type = BlockType::C1;
+      tensors.key_cache = allocate_tensor(
+          KVCacheTensorRole::KEY,
+          dsv4_block_shape(c1_count, block_size, n_heads, head_dim),
+          create_options.dtype());
+      tensors.index_cache = allocate_tensor(
+          KVCacheTensorRole::INDEX,
+          dsv4_block_shape(c1_count, block_size, index_n_heads, index_head_dim),
+          cache_policy.index_dtype);
+      if (cache_policy.has_indexer_cache_scale) {
+        tensors.indexer_cache_scale =
+            allocate_tensor(KVCacheTensorRole::INDEX_SCALE,
+                            {c1_count, block_size, 1},
+                            cache_policy.scale_dtype);
+      }
+      tensors.swa_cache = allocate_tensor(
+          KVCacheTensorRole::WINDOW,
+          dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
+          create_options.dtype());
+    } else {
+      tensors.swa_cache = allocate_tensor(
+          KVCacheTensorRole::WINDOW,
+          dsv4_block_shape(swa_count, block_size, n_heads, head_dim),
+          create_options.dtype());
+    }
+    return tensors;
+  }
+
+  const int64_t c4_count = pool_counts[1];
+  const int64_t c128_count = pool_counts[2];
 
   DeepSeekV4KVCacheTensors tensors;
   if (compress_ratio == 1) {
-    tensors.swa_cache =
-        torch::empty(dsv4_block_shape(
-                         swa_count, block_size, n_heads, cache_head_dim),
-                     cache_options);
+    tensors.swa_cache = allocate_tensor(
+        KVCacheTensorRole::WINDOW,
+        dsv4_block_shape(swa_count, block_size, n_heads, cache_head_dim),
+        create_options.dtype());
   } else if (compress_ratio == 4) {
-    tensors.key_cache =
-        torch::empty(dsv4_block_shape(
-                         c4_count, block_size, n_heads, cache_head_dim),
-                     cache_options);
-    if (use_dsv4_musa_mate_fused_dsa_cache()) {
-      tensors.mate_key_cache =
-          create_mate_model1_cache(c4_count, block_size, create_options.device());
-    }
-    tensors.index_cache = torch::empty(
-        dsv4_block_shape(c4_count, block_size, index_n_heads, index_head_dim),
-        index_options);
+    const int64_t compressed_physical_dim =
+        KVCacheConfig::get_instance()
+            .dsv4_cache_geometry()
+            .compressed_physical_dim(compress_ratio, block_size);
+    tensors.compressed_block_type = BlockType::C4;
+    tensors.key_cache = allocate_tensor(
+        KVCacheTensorRole::KEY,
+        dsv4_block_shape(
+            c4_count, compressed_physical_dim, n_heads, cache_head_dim),
+        create_options.dtype());
+#if defined(USE_MUSA)
+    tensors.mate_key_cache = create_musa_dsv4_model1_cache(
+        c4_count, block_size, create_options.device());
+#endif
+    tensors.index_cache = allocate_tensor(
+        KVCacheTensorRole::INDEX,
+        dsv4_block_shape(
+            c4_count, compressed_physical_dim, index_n_heads, index_head_dim),
+        cache_policy.index_dtype);
     if (cache_policy.has_indexer_cache_scale) {
       tensors.indexer_cache_scale =
-          torch::empty({c4_count, block_size, 1}, scale_options);
+          allocate_tensor(KVCacheTensorRole::INDEX_SCALE,
+                          {c4_count, compressed_physical_dim, 1},
+                          cache_policy.scale_dtype);
     }
-    tensors.swa_cache =
-        torch::empty(dsv4_block_shape(
-                         swa_count, block_size, n_heads, cache_head_dim),
-                     cache_options);
-    if (use_dsv4_musa_mate_fused_dsa_cache()) {
-      tensors.mate_extra_k_cache = create_mate_model1_cache(
-          swa_count, block_size, create_options.device());
-    }
+    tensors.swa_cache = allocate_tensor(
+        KVCacheTensorRole::WINDOW,
+        dsv4_block_shape(swa_count, block_size, n_heads, cache_head_dim),
+        create_options.dtype());
+#if defined(USE_MUSA)
+    tensors.mate_extra_k_cache = create_musa_dsv4_model1_cache(
+        swa_count, block_size, create_options.device());
+#endif
+#if defined(USE_MLU)
+    // coff_dim = 2 * head_dim for ratio==4; merged dim = 2 * coff_dim. The
+    // owning compress_state backs the narrow-view getters and is passed
+    // directly to fused_compress_*_kv (which requires a contiguous
+    // state_cache).
+    const int64_t cmp_coff_dim = 2 * head_dim;
+    tensors.compress_state =
+        allocate_tensor(KVCacheTensorRole::COMPRESS_STATE,
+                        {swa_count, block_size, 2 * cmp_coff_dim},
+                        torch::kFloat32);
+    tensors.compress_kv_state = tensors.compress_state.narrow(
+        /*dim=*/2, /*start=*/0, /*length=*/cmp_coff_dim);
+    tensors.compress_score_state = tensors.compress_state.narrow(
+        /*dim=*/2, /*start=*/cmp_coff_dim, /*length=*/cmp_coff_dim);
+    const int64_t idx_coff_dim = 2 * index_head_dim;
+    tensors.compress_index_state =
+        allocate_tensor(KVCacheTensorRole::COMPRESS_INDEX_STATE,
+                        {swa_count, block_size, 2 * idx_coff_dim},
+                        torch::kFloat32);
+    tensors.compress_index_kv_state = tensors.compress_index_state.narrow(
+        /*dim=*/2, /*start=*/0, /*length=*/idx_coff_dim);
+    tensors.compress_index_score_state = tensors.compress_index_state.narrow(
+        /*dim=*/2, /*start=*/idx_coff_dim, /*length=*/idx_coff_dim);
+#else
     tensors.compress_kv_state =
-        torch::empty({swa_count, block_size, 2 * head_dim}, state_options);
+        allocate_tensor(KVCacheTensorRole::KV_STATE,
+                        {swa_count, block_size, 2 * head_dim},
+                        torch::kFloat32);
     tensors.compress_score_state =
-        torch::empty({swa_count, block_size, 2 * head_dim}, state_options);
-    tensors.compress_index_kv_state = torch::empty(
-        {swa_count, block_size, 2 * index_head_dim}, state_options);
-    tensors.compress_index_score_state = torch::empty(
-        {swa_count, block_size, 2 * index_head_dim}, state_options);
+        allocate_tensor(KVCacheTensorRole::SCORE_STATE,
+                        {swa_count, block_size, 2 * head_dim},
+                        torch::kFloat32);
+    tensors.compress_index_kv_state =
+        allocate_tensor(KVCacheTensorRole::INDEX_KV_STATE,
+                        {swa_count, block_size, 2 * index_head_dim},
+                        torch::kFloat32);
+    tensors.compress_index_score_state =
+        allocate_tensor(KVCacheTensorRole::INDEX_SCORE_STATE,
+                        {swa_count, block_size, 2 * index_head_dim},
+                        torch::kFloat32);
+#endif
   } else if (compress_ratio == 128) {
-    tensors.key_cache = torch::empty(
-        dsv4_block_shape(c128_count, block_size, n_heads, cache_head_dim),
-        cache_options);
-    if (use_dsv4_musa_mate_fused_dsa_cache()) {
-      tensors.mate_key_cache = create_mate_model1_cache(
-          c128_count, block_size, create_options.device());
-    }
-    tensors.swa_cache =
-        torch::empty(dsv4_block_shape(
-                         swa_count, block_size, n_heads, cache_head_dim),
-                     cache_options);
-    if (use_dsv4_musa_mate_fused_dsa_cache()) {
-      tensors.mate_extra_k_cache = create_mate_model1_cache(
-          swa_count, block_size, create_options.device());
-    }
+    const int64_t compressed_physical_dim =
+        KVCacheConfig::get_instance()
+            .dsv4_cache_geometry()
+            .compressed_physical_dim(compress_ratio, block_size);
+    tensors.compressed_block_type = BlockType::C128;
+    tensors.key_cache = allocate_tensor(
+        KVCacheTensorRole::KEY,
+        dsv4_block_shape(
+            c128_count, compressed_physical_dim, n_heads, cache_head_dim),
+        create_options.dtype());
+#if defined(USE_MUSA)
+    tensors.mate_key_cache = create_musa_dsv4_model1_cache(
+        c128_count, block_size, create_options.device());
+#endif
+    tensors.swa_cache = allocate_tensor(
+        KVCacheTensorRole::WINDOW,
+        dsv4_block_shape(swa_count, block_size, n_heads, cache_head_dim),
+        create_options.dtype());
+#if defined(USE_MUSA)
+    tensors.mate_extra_k_cache = create_musa_dsv4_model1_cache(
+        swa_count, block_size, create_options.device());
+#endif
+#if defined(USE_MLU)
+    // coff_dim = head_dim for ratio==128; merged dim = 2 * coff_dim.
+    const int64_t cmp_coff_dim = head_dim;
+    tensors.compress_state =
+        allocate_tensor(KVCacheTensorRole::COMPRESS_STATE,
+                        {swa_count, block_size, 2 * cmp_coff_dim},
+                        torch::kFloat32);
+    tensors.compress_kv_state = tensors.compress_state.narrow(
+        /*dim=*/2, /*start=*/0, /*length=*/cmp_coff_dim);
+    tensors.compress_score_state = tensors.compress_state.narrow(
+        /*dim=*/2, /*start=*/cmp_coff_dim, /*length=*/cmp_coff_dim);
+#else
     tensors.compress_kv_state =
-        torch::empty({swa_count, block_size, head_dim}, state_options);
+        allocate_tensor(KVCacheTensorRole::KV_STATE,
+                        {swa_count, block_size, head_dim},
+                        torch::kFloat32);
     tensors.compress_score_state =
-        torch::empty({swa_count, block_size, head_dim}, state_options);
+        allocate_tensor(KVCacheTensorRole::SCORE_STATE,
+                        {swa_count, block_size, head_dim},
+                        torch::kFloat32);
+#endif
   } else {
-    tensors.swa_cache =
-        torch::empty(dsv4_block_shape(
-                         swa_count, block_size, n_heads, cache_head_dim),
-                     cache_options);
+    tensors.swa_cache = allocate_tensor(
+        KVCacheTensorRole::WINDOW,
+        dsv4_block_shape(swa_count, block_size, n_heads, cache_head_dim),
+        create_options.dtype());
   }
 
-  tensors.key_cache = cast_to_nd_format(tensors.key_cache);
-  tensors.mate_key_cache = cast_to_nd_format(tensors.mate_key_cache);
-  tensors.index_cache = cast_to_nd_format(tensors.index_cache);
-  tensors.indexer_cache_scale = cast_to_nd_format(tensors.indexer_cache_scale);
-  tensors.swa_cache = cast_to_nd_format(tensors.swa_cache);
-  tensors.mate_extra_k_cache = cast_to_nd_format(tensors.mate_extra_k_cache);
-  tensors.compress_kv_state = cast_to_nd_format(tensors.compress_kv_state);
-  tensors.compress_score_state =
-      cast_to_nd_format(tensors.compress_score_state);
-  tensors.compress_index_kv_state =
-      cast_to_nd_format(tensors.compress_index_kv_state);
-  tensors.compress_index_score_state =
-      cast_to_nd_format(tensors.compress_index_score_state);
   return tensors;
 }
 
 std::string dsv4_shape_summary(const DeepSeekV4KVCacheTensors& tensors,
                                int32_t compress_ratio) {
   std::ostringstream summary;
-  if (compress_ratio == 1) {
-    summary << "swa_cache=" << tensor_shape_string(tensors.swa_cache);
-  } else if (compress_ratio == 4) {
+  // V4.1: the compressed_block_type tag (C1/C2) identifies a kv-source
+  // layer's TOKEN-group tensors; the compress ratio alone cannot distinguish
+  // kv-source from reuse layers.
+  if (tensors.compressed_block_type == BlockType::C2) {
     summary << "key_cache=" << tensor_shape_string(tensors.key_cache)
-            << ", mate_key_cache="
-            << tensor_shape_string(tensors.mate_key_cache)
             << ", index_cache=" << tensor_shape_string(tensors.index_cache)
             << ", indexer_cache_scale="
             << tensor_shape_string(tensors.indexer_cache_scale)
             << ", swa_cache=" << tensor_shape_string(tensors.swa_cache)
+            << ", compress_kv_state="
+            << tensor_shape_string(tensors.compress_kv_state)
+            << ", compress_score_state="
+            << tensor_shape_string(tensors.compress_score_state);
+    return summary.str();
+  }
+  if (tensors.compressed_block_type == BlockType::C1) {
+    summary << "key_cache=" << tensor_shape_string(tensors.key_cache)
+            << ", index_cache=" << tensor_shape_string(tensors.index_cache)
+            << ", indexer_cache_scale="
+            << tensor_shape_string(tensors.indexer_cache_scale)
+            << ", swa_cache=" << tensor_shape_string(tensors.swa_cache);
+    return summary.str();
+  }
+  if (compress_ratio == 1) {
+    summary << "swa_cache=" << tensor_shape_string(tensors.swa_cache);
+  } else if (compress_ratio == 4) {
+    summary << "key_cache=" << tensor_shape_string(tensors.key_cache)
+#if defined(USE_MUSA)
+            << ", mate_key_cache="
+            << tensor_shape_string(tensors.mate_key_cache)
+#endif
+            << ", index_cache=" << tensor_shape_string(tensors.index_cache)
+            << ", indexer_cache_scale="
+            << tensor_shape_string(tensors.indexer_cache_scale)
+            << ", swa_cache=" << tensor_shape_string(tensors.swa_cache)
+#if defined(USE_MUSA)
             << ", mate_extra_k_cache="
             << tensor_shape_string(tensors.mate_extra_k_cache)
+#endif
             << ", compress_kv_state="
             << tensor_shape_string(tensors.compress_kv_state)
             << ", compress_score_state="
@@ -351,11 +813,15 @@ std::string dsv4_shape_summary(const DeepSeekV4KVCacheTensors& tensors,
             << tensor_shape_string(tensors.compress_index_score_state);
   } else if (compress_ratio == 128) {
     summary << "key_cache=" << tensor_shape_string(tensors.key_cache)
+#if defined(USE_MUSA)
             << ", mate_key_cache="
             << tensor_shape_string(tensors.mate_key_cache)
+#endif
             << ", swa_cache=" << tensor_shape_string(tensors.swa_cache)
+#if defined(USE_MUSA)
             << ", mate_extra_k_cache="
             << tensor_shape_string(tensors.mate_extra_k_cache)
+#endif
             << ", compress_kv_state="
             << tensor_shape_string(tensors.compress_kv_state)
             << ", compress_score_state="

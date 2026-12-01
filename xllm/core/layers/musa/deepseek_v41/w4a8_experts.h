@@ -175,6 +175,25 @@ class DeepseekV41W4A8Experts final {
   // The dispatcher enforces input <= 512 before selecting this kernel.
   bool prefill_valid_prefix_swiglu_ = false;
   bool prefill_parallel_swiglu_ = false;
+ public:
+  torch::Tensor forward_ragged(const torch::Tensor& input,
+                               const torch::Tensor& ids,
+                               const torch::Tensor& route_weights,
+                               const std::string& directory) const {
+    return kernel::musa::deepseek_v41_prefill_ragged_experts(
+        input.contiguous(),
+        ids.contiguous(),
+        route_weights.contiguous(),
+        gate_up_,
+        gate_up_scale_,
+        down_,
+        down_scale_,
+        first_expert_,
+        gate_up_input_scale_,
+        down_input_scale_,
+        limit_,
+        directory);
+  }
 };
 
 }  // namespace xllm::layer

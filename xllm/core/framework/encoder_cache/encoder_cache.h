@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,6 +21,7 @@ limitations under the License.
 #include <list>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 #include "util/hash_util.h"
 
@@ -33,7 +34,12 @@ class EncoderCache {
 
   std::optional<torch::Tensor> lookup(const XXH3Key& key);
   void insert(const XXH3Key& key, torch::Tensor embedding);
+  void erase(const XXH3Key& key);
   void clear();
+
+  // An engine-managed cache keeps every inserted output until the engine
+  // erases it; the engine tracks the capacity instead.
+  void set_engine_managed() { engine_managed_ = true; }
 
  private:
   using LruList = std::list<XXH3Key>;
@@ -50,6 +56,35 @@ class EncoderCache {
   void touch(EntryMap::iterator it);
   void erase(EntryMap::iterator it);
   void evict_until_fit(int64_t size);
+
+  int64_t max_size_ = 0;
+  int64_t current_size_ = 0;
+  bool engine_managed_ = false;
+  LruList lru_keys_;
+  EntryMap entries_;
+};
+
+// Stores CTC side outputs independently of the encoder embedding cache.
+class MMSideOutputCache final {
+ public:
+  using SideOutput = std::pair<torch::Tensor, torch::Tensor>;
+
+  explicit MMSideOutputCache(int64_t max_size);
+  std::optional<SideOutput> lookup(const XXH3Key& key);
+  void insert(const XXH3Key& key, torch::Tensor ids, torch::Tensor conf);
+  void clear();
+
+ private:
+  using LruList = std::list<XXH3Key>;
+
+  struct Entry {
+    SideOutput output;
+    int64_t size = 0;
+    LruList::iterator lru_it;
+  };
+
+  using EntryMap = std::
+      unordered_map<XXH3Key, Entry, FixedStringKeyHash, FixedStringKeyEqual>;
 
   int64_t max_size_ = 0;
   int64_t current_size_ = 0;

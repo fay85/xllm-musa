@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -48,9 +48,16 @@ class ServiceConfig final {
          "max_reconnect_count",
          "num_threads",
          "max_concurrent_requests",
+         "api_key",
          "num_request_handling_threads",
          "num_response_handling_threads",
-         "health_check_interval_ms"}};
+         "health_check_interval_ms",
+         "enable_native_service_adapter",
+         "enable_json_object_output",
+         "enable_verbose_trace_log",
+         "verbose_trace_log_path",
+         "verbose_trace_log_max_size_mb",
+         "verbose_trace_log_max_files"}};
     return kOptionCategory;
   }
 
@@ -68,11 +75,28 @@ class ServiceConfig final {
 
   PROPERTY(int32_t, max_concurrent_requests) = 200;
 
+  // Used only by public HTTP endpoints. Never include this secret in a
+  // startup-config dump or send it to worker nodes.
+  PROPERTY(std::string, api_key);
+
   PROPERTY(int32_t, num_request_handling_threads) = 4;
 
   PROPERTY(int32_t, num_response_handling_threads) = 4;
 
   PROPERTY(int32_t, health_check_interval_ms) = 3000;
+
+  // Off keeps the legacy InstanceMetaInfo registration.
+  PROPERTY(bool, enable_native_service_adapter) = false;
+
+  PROPERTY(bool, enable_json_object_output) = true;
+
+  PROPERTY(bool, enable_verbose_trace_log) = false;
+
+  PROPERTY(std::string, verbose_trace_log_path);
+
+  PROPERTY(int32_t, verbose_trace_log_max_size_mb) = 1024;
+
+  PROPERTY(int32_t, verbose_trace_log_max_files) = 1000;
 };
 
 }  // namespace xllm

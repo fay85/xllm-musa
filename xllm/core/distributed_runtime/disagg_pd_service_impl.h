@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,7 +15,14 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
 #include "disagg_pd.pb.h"
+#include "framework/sampling/json_object_grammar.h"
 #include "runtime/xservice_client.h"
 
 namespace xllm {
@@ -43,12 +50,40 @@ class DisaggPDServiceImpl {
   virtual void unlink_instance(const proto::InstanceClusterInfo* request,
                                proto::Status* response);
 
+  virtual void ensure_link(const proto::EnsureLinkRequest* request,
+                           proto::EnsureLinkResult* response);
+
+  virtual void drain_link(const proto::DrainLinkRequest* request,
+                          proto::EnsureLinkResult* response);
+
+  virtual void query_request(const proto::AttemptControlRequest* request,
+                             proto::AttemptControlResponse* response);
+
+  virtual void cancel_request(const proto::AttemptControlRequest* request,
+                              proto::AttemptControlResponse* response);
+
+  void release_reservation(const proto::ReleaseReservationRequest* request,
+                           proto::ReleaseReservationResponse* response);
+
+  void cancel_request(const proto::CancelRequestRequest* request,
+                      proto::CancelRequestResponse* response);
+
  protected:
   std::shared_ptr<Request> generate_request(const proto::DisaggRequest& req);
+
+  std::shared_ptr<const JsonObjectGrammar> get_json_object_grammar(
+      bool reasoning_enabled,
+      std::string* error);
 
   DisaggPDScheduler* scheduler_;  // not owned
   Engine* engine_;                // not owned
   XServiceClient* xservice_client_ = nullptr;
+  std::mutex json_object_grammar_mutex_;
+  std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;
+  std::shared_ptr<const JsonObjectGrammar> json_reasoning_grammar_;
+  std::mutex ensured_links_mutex_;
+  std::unordered_map<std::string, uint64_t> ensured_links_;
+  uint64_t next_link_generation_ = 0;
 };
 
 }  // namespace xllm

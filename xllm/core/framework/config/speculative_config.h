@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,12 +15,16 @@ limitations under the License.
 
 #pragma once
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 
 #include "core/common/macros.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/option_category.h"
+#include "core/framework/sampling/draft_sampling_mode.h"
 
 namespace xllm {
 
@@ -28,21 +32,155 @@ class JsonReader;
 
 class SpeculativeConfig final {
  public:
+  inline static constexpr std::string_view kDFlash2Algorithm = "DFlash2";
+
   SpeculativeConfig() = default;
   ~SpeculativeConfig() = default;
 
   static SpeculativeConfig& get_instance();
 
+  // Whether a speculative algorithm requires the target model to capture
+  // intermediate-layer aux hidden states to drive the draft (Eagle3 and
+  // DFlash). Centralizes the algorithm-string classification in one place. The
+  // worker consults it to decide whether to populate the target's
+  // layers_to_capture; the model then keys off that list alone, never the
+  // algorithm string. Takes the algorithm explicitly so a spawned worker
+  // process, which reads its own Options rather than this global config, can
+  // classify without an initialized singleton.
+  static bool requires_aux_hidden_capture(std::string_view algorithm) {
+    return algorithm == "Eagle3" || algorithm == "DFlash" ||
+           is_dflash2_algorithm(algorithm) || algorithm == "DSpark";
+  }
+
+  static bool is_dflash2_algorithm(std::string_view algorithm) {
+    return boost::iequals(algorithm, kDFlash2Algorithm);
+  }
+
+  // The glm5_next + DFlash2 pairing this whitelist admits is proven correct
+  // (aux-hidden capture restores global rows under CP, unit-tested in
+  // test_glm5_next_cp.py). Both the master admission gate and the draft
+  // worker gate consume this predicate so the whitelist cannot drift when
+  // further algorithms or models are cleared.
+  static bool is_glm5_next_dflash2(std::string_view model_type,
+                                   std::string_view algorithm) {
+    return model_type == "glm5_next" && is_dflash2_algorithm(algorithm);
+  }
+
+  // The glm_moe_dsa (GLM-5.2/5.3) + DFlash2 pairing, the mirror of
+  // is_glm5_next_dflash2: glm5_2.py restores the aux-hidden buffer to
+  // global row order under CP by cp_merge_rows on the concatenated
+  // (hidden, aux_hidden_buffer) pair, unit-tested in
+  // test_glm5_2_cp_ragged.py::
+  // test_cp_aux_hidden_is_merged_with_target_in_capture_order. Consumed by
+  // the same master admission and draft worker gates. Unlike
+  // is_glm5_next_dflash2 the admission is python-impl only (the native/ATB
+  // glm_moe_dsa has no aux capture and keeps the startup-time rejection),
+  // so the impl restriction is folded into the predicate itself: leaving it
+  // in the gates would let the two whitelists drift apart. The impl stays
+  // an explicit argument rather than a singleton read so a spawned worker
+  // can classify from its own Options, matching the convention of
+  // requires_aux_hidden_capture.
+  static bool is_glm_moe_dsa_dflash2(std::string_view model_type,
+                                     std::string_view algorithm,
+                                     std::string_view model_impl) {
+    return model_type == "glm_moe_dsa" && is_dflash2_algorithm(algorithm) &&
+           ModelConfig::is_python_model_impl(model_impl);
+  }
+
+  static bool is_mtp_algorithm(std::string_view algorithm) {
+    return boost::iequals(algorithm, "MTP");
+  }
+
+  // True for the DSpark block-diffusion draft.
+  static bool is_dspark_algorithm(std::string_view algorithm) {
+    return boost::iequals(algorithm, "DSpark");
+  }
+
+  // True for the only DeepSeek-V4.1 speculative setup the grouped KV (C1/C2)
+  // paths support: the DSpark draft on the python model implementation. The
+  // master admission gate and the speculative engine's defense-in-depth gate
+  // both consume this predicate so the pairing cannot drift. Both values are
+  // taken explicitly, mirroring requires_aux_hidden_capture: callers keep the
+  // ModelConfig singleton lookup at their own call sites.
+  static bool is_v41_python_dspark_spec(
+      std::string_view model_impl,
+      std::string_view speculative_algorithm) {
+    return ModelConfig::is_python_model_impl(model_impl) &&
+           is_dspark_algorithm(speculative_algorithm);
+  }
+
+  // Native MUSA V4.1 is an explicit experimental implementation with its own
+  // target state checkpoint/replay and dedicated three-stage drafter. Keep
+  // native opt-in separate from the already supported Python pairing.
+  static bool is_v41_dspark_spec(std::string_view model_impl,
+                                 std::string_view algorithm,
+                                 bool enable_native_musa) {
+    return is_v41_python_dspark_spec(model_impl, algorithm) ||
+           (enable_native_musa && model_impl == "native" &&
+            is_dspark_algorithm(algorithm));
+  }
+
+  // True for the block-diffusion draft algorithms (DFlash, DSpark) that record
+  // validate metrics inline per-seq and drive the adaptive per-seq varlen
+  // prune. Case-insensitive so it matches however the flag was cased. MTP is
+  // classified separately via is_mtp_algorithm; callers that also accept MTP
+  // must OR the two.
+  static bool is_block_diffusion_algorithm(std::string_view algorithm) {
+    return boost::iequals(algorithm, "dflash") ||
+           is_dflash2_algorithm(algorithm) ||
+           boost::iequals(algorithm, "dspark");
+  }
+
+  // Standalone drafters own a full-attention KV pool built from their own
+  // architecture instead of running inside the target's KV. GLM-5.3-Flash's
+  // DFlash2 draft is a Qwen3-style block-diffusion model, so it cannot follow
+  // the target's kv_split sharding and keeps a complete replica of the context
+  // on every kv_split rank (one logical block = kv_split physical pages).
+  //
+  // Drafters that share the target's architecture (MTP, Eagle3, DeepSeek-V4
+  // DSpark) inherit the target's sharding and must return false here.
+  static bool owns_replicated_kv_cache(std::string_view algorithm) {
+    return boost::iequals(algorithm, "DFlash") ||
+           is_dflash2_algorithm(algorithm);
+  }
+
+  // Physical pages one logical block occupies in the drafter's KV pool. 1
+  // means the draft follows the target's kv_split sharding.
+  static int32_t draft_replicated_block_pages(std::string_view algorithm,
+                                              int32_t kv_split_size) {
+    return kv_split_size > 1 && owns_replicated_kv_cache(algorithm)
+               ? kv_split_size
+               : 1;
+  }
+
+  static bool supports_host_kv_cache(std::string_view algorithm) {
+    return is_mtp_algorithm(algorithm) ||
+           is_block_diffusion_algorithm(algorithm) ||
+           boost::iequals(algorithm, "Eagle3");
+  }
+
+  // True for the algorithms whose draft path can emit dense per-token
+  // probabilities for probabilistic rejection sampling; greedy acceptance is
+  // always available, so DFlash/Suffix are gated out here. DFlash2 samples
+  // selector paths from a temperature-softmax distribution and always carries
+  // the dense proposal, so it is probabilistic-capable.
+  static bool is_probabilistic_draft_sampling_supported(
+      std::string_view algorithm) {
+    return is_mtp_algorithm(algorithm) || boost::iequals(algorithm, "DSpark") ||
+           is_dflash2_algorithm(algorithm) ||
+           boost::iequals(algorithm, "Eagle3");
+  }
+
   void from_flags();
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
+  void validate() const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
         "SPECULATIVE OPTIONS",
         {"draft_model",
-         "draft_devices",
          "num_speculative_tokens",
          "speculative_algorithm",
          "speculative_suffix_cache_max_depth",
@@ -51,14 +189,19 @@ class SpeculativeConfig final {
          "speculative_suffix_min_token_prob",
          "speculative_suffix_max_cached_requests",
          "speculative_suffix_use_tree_spec",
-         "enable_opt_validate_probs",
-         "enable_atb_spec_kernel"}};
+         "draft_sampling_mode",
+         "enable_mtp_draft_body_tp1",
+         "enable_mtp_draft_fp8_lm_head",
+         "mtp_draft_vocab_path",
+         "enable_mtp_target_fp8_lm_head",
+         "enable_mtp_packed_verify_attention",
+         "enable_atb_spec_kernel",
+         "enable_adaptive_speculative_decode",
+         "adaptive_speculative_min_gain"}};
     return kOptionCategory;
   }
 
   PROPERTY(std::string, draft_model);
-
-  PROPERTY(std::string, draft_devices) = "";
 
   PROPERTY(int32_t, num_speculative_tokens) = 0;
 
@@ -76,9 +219,31 @@ class SpeculativeConfig final {
 
   PROPERTY(bool, speculative_suffix_use_tree_spec) = false;
 
-  PROPERTY(bool, enable_opt_validate_probs) = false;
+  PROPERTY(std::string, draft_sampling_mode) = "greedy";
+
+  PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
+
+  // MUSA only: the MTP draft proposes tokens with a 128x128 block-FP8 copy of
+  // the target LM head; target verification keeps the original LM head.
+  PROPERTY(bool, enable_mtp_draft_fp8_lm_head) = false;
+
+  // MUSA only: file with one token id per line. The MTP draft LM head scores
+  // only these tokens; target verification keeps the full LM head.
+  PROPERTY(std::string, mtp_draft_vocab_path);
+
+  // MUSA only: the MTP target LM head runs on a 128x128 block-FP8 copy of its
+  // weight and recomputes the best logits of every token exactly.
+  PROPERTY(bool, enable_mtp_target_fp8_lm_head) = false;
+
+  // MUSA only: MTP verification attends over all verify tokens of a sequence
+  // in one causal FA3 call instead of one expanded decode row per token.
+  PROPERTY(bool, enable_mtp_packed_verify_attention) = false;
 
   PROPERTY(bool, enable_atb_spec_kernel) = false;
+
+  PROPERTY(bool, enable_adaptive_speculative_decode) = false;
+
+  PROPERTY(double, adaptive_speculative_min_gain) = 0.0;
 };
 
 }  // namespace xllm

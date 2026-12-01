@@ -1,11 +1,11 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
-Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
+Copyright 2024 The ScaleLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -26,10 +26,14 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
+#include "core/framework/config/speculative_config.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
+#include "runtime/dflash/dflash2_worker_impl.h"
+#include "runtime/dflash/dflash_worker_impl.h"
 #include "runtime/dit_worker_impl.h"
+#include "runtime/dspark_worker_impl.h"
 #include "runtime/eagle3_worker_impl.h"
 #include "runtime/embed_vlm_worker_impl.h"
 #include "runtime/embed_worker_impl.h"
@@ -47,15 +51,26 @@ Worker::Worker(const ParallelArgs& parallel_args,
                const runtime::Options& options,
                WorkerType worker_type) {
   if (options.enable_speculative_decode()) {
-    auto algo = options.speculative_algorithm();
-    LOG(INFO) << "Speculative decode is enabled, algorithm: " << algo;
-    if (algo == "Eagle3") {
-      impl_ = new Eagle3WorkerImpl(parallel_args, device, options);
-    } else if (algo == "Suffix") {
-      impl_ = new SuffixWorkerImpl(parallel_args, device, options);
+    const std::string& algorithm = options.speculative_algorithm();
+    LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
+    if (algorithm == "Eagle3") {
+      impl_ = new Eagle3WorkerImpl(parallel_args, device, options, worker_type);
+    } else if (algorithm == "DFlash") {
+      impl_ = new DFlashWorkerImpl(parallel_args, device, options);
+    } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
+#if !defined(USE_NPU) && !defined(USE_MLU)
+      LOG(FATAL)
+          << "DFlash2 speculative decoding is only supported on NPU and MLU.";
+#endif
+      impl_ = new DFlash2WorkerImpl(parallel_args, device, options);
+    } else if (algorithm == "DSpark") {
+      impl_ = new DSparkWorkerImpl(parallel_args, device, options);
+    } else if (algorithm == "Suffix") {
+      impl_ = new SuffixWorkerImpl(parallel_args, device, options, worker_type);
+    } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
+      impl_ = new MTPWorkerImpl(parallel_args, device, options, worker_type);
     } else {
-      // Default: MTP
-      impl_ = new MTPWorkerImpl(parallel_args, device, options);
+      LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
   } else if (worker_type == WorkerType::LLM) {
     impl_ = new LLMWorkerImpl(parallel_args, device, options);
@@ -86,6 +101,13 @@ bool Worker::init_model(const std::string& model_weights_path,
 
 bool Worker::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return impl_->allocate_kv_cache(kv_cache_shape);
+}
+
+bool Worker::set_speculative_validate_time_predictor(
+    const SpeculativeProfileRegistry::ValidateTimePredictor& predictor) {
+  SpeculativeProfileRegistry::get_instance().set_validate_time_predictor(
+      predictor);
+  return true;
 }
 
 void Worker::get_cache_info(uint64_t& cluster_id,
@@ -164,16 +186,8 @@ folly::SemiFuture<bool> Worker::allocate_kv_cache_with_transfer_async(
 folly::SemiFuture<bool> Worker::pull_kv_blocks_async(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<uint64_t>& src_blocks,
-    const std::vector<uint64_t>& dst_blocks,
-    const std::vector<uint64_t>& src_linear_state_ids,
-    const std::vector<uint64_t>& dst_linear_state_ids) {
-  return impl_->pull_kv_blocks_async(src_cluster_id,
-                                     src_addr,
-                                     src_blocks,
-                                     dst_blocks,
-                                     src_linear_state_ids,
-                                     dst_linear_state_ids);
+    const std::vector<KVTransferMapping>& mappings) {
+  return impl_->pull_kv_blocks_async(src_cluster_id, src_addr, mappings);
 }
 
 uint32_t Worker::transfer_kv_blocks(
@@ -182,10 +196,15 @@ uint32_t Worker::transfer_kv_blocks(
   return impl_->transfer_kv_blocks(batch_id, std::move(block_transfer_info));
 }
 
-uint32_t Worker::transfer_kv_blocks(
-    const uint64_t batch_id,
+std::vector<uint8_t> Worker::prefetch_kv_blocks(
+    Slice<BlockTransferInfo>& block_transfer_info,
+    StoreGetStats* stats) {
+  return impl_->prefetch_kv_blocks(block_transfer_info, stats);
+}
+
+std::vector<uint8_t> Worker::probe_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info) {
-  return impl_->transfer_kv_blocks(batch_id, block_transfer_info);
+  return impl_->probe_kv_blocks(block_transfer_info);
 }
 
 const torch::Device& Worker::device() const { return impl_->device(); }
@@ -219,6 +238,10 @@ bool Worker::sleep(MasterStatus master_status) {
 
 bool Worker::wakeup(const WakeupOptions& options) {
   return impl_->wakeup(options);
+}
+
+bool Worker::update_weights(const std::string& weights_path) {
+  return impl_->update_weights(weights_path);
 }
 
 folly::SemiFuture<bool> Worker::wakeup_async(const WakeupOptions& options) {

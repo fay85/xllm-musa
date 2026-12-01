@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -50,8 +50,8 @@ class DisaggPDConfig final {
          "enable_pd_ooc",
          "disagg_pd_port",
          "instance_role",
-         "kv_cache_transfer_type",
          "kv_cache_transfer_mode",
+         "super_node_id",
          "transfer_listen_port"}};
     return kOptionCategory;
   }
@@ -64,9 +64,10 @@ class DisaggPDConfig final {
 
   PROPERTY(std::string, instance_role) = "DEFAULT";
 
-  PROPERTY(std::string, kv_cache_transfer_type) = "LlmDataDist";
-
   PROPERTY(std::string, kv_cache_transfer_mode) = "PUSH";
+
+  // Empty opts out of cross super-node isolation.
+  PROPERTY(std::string, super_node_id);
 
   PROPERTY(int32_t, transfer_listen_port) = 26000;
 

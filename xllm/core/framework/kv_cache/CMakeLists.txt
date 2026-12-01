@@ -7,12 +7,15 @@ cc_library(
     deepseek_v4_cache_policy.h
   DEPS
     torch
+    glog::glog
 )
 
 cc_library(
   NAME
     kv_cache_estimation
   HDRS
+    cache_layout_types.h
+    kv_cache_capacity.h
     kv_cache_estimation.h
   SRCS
     kv_cache_estimation.cpp
@@ -20,6 +23,7 @@ cc_library(
     :common
     :deepseek_v4_cache_policy
     :block_utils
+    :platform
     glog::glog
     proto::xllm_proto
     torch
@@ -29,33 +33,59 @@ cc_library(
   NAME
     kv_cache
   HDRS
+    cache_layout_builder.h
+    cache_layout_types.h
     deepseek_v4_kv_cache_impl.h
-    embedding_cache.h
     indexed_kv_cache_impl.h
     kv_cache.h
-    kv_cache_event.h
     kv_cache_impl.h
     kv_cache_shape.h
+    kv_shard_layout.h
+    kv_cache_tensor_allocator.h
     kv_cache_tensor_role.h
     kv_cache_utils.h
+    layerwise_split_layout.h
     linear_attention_kv_cache_impl.h
     quantized_kv_cache_impl.h
+    $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_kv_cache_impl.h>
   SRCS
+    cache_layout_builder.cpp
     deepseek_v4_kv_cache_impl.cpp
-    embedding_cache.cpp 
     indexed_kv_cache_impl.cpp
     kv_cache.cpp
     kv_cache_impl.cpp
     kv_cache_shape.cpp
+    kv_shard_layout.cpp
+    kv_cache_tensor_allocator.cpp
     kv_cache_utils.cpp
     linear_attention_kv_cache_impl.cpp
     quantized_kv_cache_impl.cpp
+    $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_kv_cache_impl.cpp>
   DEPS
     :block_utils
     :common
     :deepseek_v4_cache_policy
     :kv_cache_estimation
     :xtensor
+    glog::glog
+    torch
+    $<$<BOOL:${USE_MLU}>:cndrv>
+    $<$<BOOL:${USE_NPU}>:ascendcl>
+    $<$<BOOL:${USE_NPU}>:torch_npu>
+)
+
+cc_library(
+  NAME
+    linear_state_restore
+  HDRS
+    linear_state_restore.h
+  SRCS
+    linear_state_restore.cpp
+  DEPS
+    :common
+    :kv_cache
+    :platform
+    :util
     glog::glog
     torch
     $<$<BOOL:${USE_NPU}>:ascendcl>

@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,8 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <cstdlib>
-#include <string>
+#include <limits>
 
 #include "comm_channel.h"
 #include "common/health_check_manager.h"
@@ -67,26 +66,6 @@ DistManager::~DistManager() {
 }
 
 namespace {
-bool numa_affinity_disabled() {
-  const char* value = std::getenv("XLLM_DISABLE_NUMA_AFFINITY");
-  if (value == nullptr || std::string(value).empty()) {
-    return false;
-  }
-  const std::string normalized(value);
-  return normalized != "0" && normalized != "false" &&
-         normalized != "FALSE";
-}
-
-bool force_spawn_local_workers() {
-  const char* value = std::getenv("XLLM_FORCE_SPAWN_LOCAL_WORKERS");
-  if (value == nullptr || std::string(value).empty()) {
-    return false;
-  }
-  const std::string normalized(value);
-  return normalized != "0" && normalized != "false" &&
-         normalized != "FALSE";
-}
-
 std::unique_ptr<CommChannel> create_channel(const std::string& worker_addrs,
                                             int r,
                                             int dp_local_tp_size,
@@ -173,15 +152,8 @@ void DistManager::setup_multi_node_workers(
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
   std::vector<int32_t> device_numa_nodes;
   std::vector<bool> force_spawn_for_numa_isolation;
-  if (numa_affinity_disabled()) {
-    device_numa_nodes.assign(devices.size(), -1);
-    force_spawn_for_numa_isolation.assign(devices.size(), false);
-    LOG(WARNING) << "NUMA process affinity and cross-NUMA worker isolation "
-                    "disabled by XLLM_DISABLE_NUMA_AFFINITY";
-  } else {
-    setup_numa_affinity_and_isolation(
-        options, device_numa_nodes, force_spawn_for_numa_isolation);
-  }
+  setup_numa_affinity_and_isolation(
+      options, device_numa_nodes, force_spawn_for_numa_isolation);
 #endif
 
   // Process/Thread Worker Mode, we use it in multi-nodes serving.
@@ -218,12 +190,15 @@ void DistManager::setup_multi_node_workers(
     const int32_t tp_size = options.tp_size();
     const int32_t sp_size = options.sp_size();
     const int32_t cfg_size = options.cfg_size();
+    const int32_t vae_size = options.vae_size();
+    const int32_t text_encoder_tp_size = options.text_encoder_tp_size();
     LOG(INFO) << "Multi-node serving world_size = " << world_size
               << ", each_node_ranks = " << each_node_ranks
               << ", current node rank = " << options.node_rank()
               << ", nnodes = " << options.nnodes() << ", dp_size = " << dp_size
               << ", tp_size = " << tp_size << ", sp_size = " << sp_size
-              << ", cfg_size = " << cfg_size;
+              << ", cfg_size = " << cfg_size << ", vae_size = " << vae_size
+              << ", text_encoder_tp_size = " << text_encoder_tp_size;
   } else {
     LOG(INFO) << "Multi-node serving world_size = " << world_size
               << ", each_node_ranks = " << each_node_ranks
@@ -239,6 +214,11 @@ void DistManager::setup_multi_node_workers(
 
   runtime::Options worker_server_options = options;
   worker_server_options.world_size(world_size);
+  CHECK_GE(options.server_idx(), 0);
+  CHECK_LE(options.server_idx(), (std::numeric_limits<int32_t>::max() - 1) / 2);
+  // Preserve the model namespace before server_idx becomes a local rank.
+  worker_server_options.comm_buffer_offset(
+      static_cast<int32_t>(options.server_idx() * 2));
   WorkerType worker_type("LLM");
   if (model_backend == "llm") {
     if (options.task_type() == "generate") {
@@ -278,29 +258,12 @@ void DistManager::setup_multi_node_workers(
     // we use spawn process worker to launch a xllm instance
     // when start a offline inference task with multi-gpu/npu/mpu/...
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
-#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
-    // torch_musa is compiled through the CUDA-compatible build branch, but
-    // MUSA AOT modules (notably Mate MegaMoE) keep process-global device
-    // contexts and require one rank per process.  Spawn rank 0 as well: keeping
-    // the driver worker inside the HTTP/scheduler process makes it fall behind
-    // the seven isolated ranks during decode, and every per-layer TP reduce
-    // then waits for rank 0.  Make the one-rank-per-process invariant part of
-    // the MUSA backend rather than relying on XLLM_FORCE_SPAWN_LOCAL_WORKERS.
-    const bool force_spawn_local = true;
-#else
-    const bool force_spawn_local = force_spawn_local_workers() && i > 0;
-#endif
     bool use_spawn_worker = (options.enable_offline_inference() && i > 0) ||
-                            force_spawn_for_numa_isolation[i] ||
-                            force_spawn_local;
+                            force_spawn_for_numa_isolation[i];
     if (force_spawn_for_numa_isolation[i]) {
       LOG(INFO) << "Force spawn worker for local rank " << i << " (device "
                 << devices[i].index() << ", NUMA " << device_numa_nodes[i]
                 << ") to keep each process within a single NUMA region";
-    } else if (force_spawn_local) {
-      LOG(INFO) << "Force spawn worker for local rank " << i << " (device "
-                << static_cast<int32_t>(devices[i].index())
-                << ") because the MUSA AOT runtime is process-global";
     }
 #else
     bool use_spawn_worker = options.enable_offline_inference() && i > 0;

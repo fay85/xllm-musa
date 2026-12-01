@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,19 +13,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xservice_client.h"
+#include "core/runtime/xservice_client.h"
 
 #include <absl/strings/str_split.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <glog/logging.h>
+#include <google/protobuf/util/json_util.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <nlohmann/json.hpp>
 #include <unordered_map>
 
+#include "core/common/public_error.h"
 #include "core/framework/config/distributed_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/runtime/native_provider_runtime.h"
 #include "util/env_var.h"
 #include "util/hash_util.h"
 #include "util/net.h"
@@ -35,7 +40,7 @@ namespace xllm {
 namespace {
 static std::string ETCD_MASTER_SERVICE_KEY = "XLLM:SERVICE:MASTER";
 static std::string ETCD_XSERVICES_KEY_PREFIX =
-    "XLLM:SERVICE:";  // all xllm_service registeration prefix
+    "XLLM:SERVICE:";  // all xllm_service registration prefix
 constexpr const char* kEtcdUsernameEnvVar = "ETCD_USERNAME";
 constexpr const char* kEtcdPasswordEnvVar = "ETCD_PASSWORD";
 static std::unordered_map<xllm_service::proto::InstanceType, std::string>
@@ -45,6 +50,94 @@ static std::unordered_map<xllm_service::proto::InstanceType, std::string>
         {xllm_service::proto::InstanceType::DECODE, "XLLM:DECODE:"},
         {xllm_service::proto::InstanceType::MIX, "XLLM:MIX:"},
 };
+
+void fill_native_engine_state(NativeEngineStateBuilder& builder,
+                              const proto::ProviderDescriptor& descriptor,
+                              const BlockManagerPool& block_manager_pool,
+                              xllm_service::proto::HeartbeatRequest* request) {
+  const uint32_t dp_count = std::max<uint32_t>(descriptor.topology().dp(), 1);
+  const std::vector<size_t> free_blocks = block_manager_pool.num_free_blocks();
+  const std::vector<size_t> used_blocks = block_manager_pool.num_used_blocks();
+  // Prefix-cache blocks are not free, but the allocator can evict them.
+  // Reporting them as reclaimable lets the service admit the next request
+  // instead of waiting out the queue and returning 503.
+  const std::vector<size_t> prefix_cache_blocks =
+      block_manager_pool.num_blocks_in_prefix_cache();
+  NativeEngineStateSnapshot snapshot;
+  snapshot.observed_at_unix_ms =
+      static_cast<uint64_t>(absl::ToUnixMillis(absl::Now()));
+  snapshot.lifecycle = proto::ENGINE_LIFECYCLE_READY;
+  snapshot.kv_free_blocks.assign(dp_count, 0);
+  snapshot.kv_used_blocks.assign(dp_count, 0);
+  snapshot.prefix_cache_reclaimable_blocks.assign(dp_count, 0);
+  snapshot.kv_total_blocks.assign(dp_count, 0);
+  snapshot.admission_reserve_blocks.assign(dp_count, 0);
+  for (uint32_t rank = 0; rank < dp_count; ++rank) {
+    const uint64_t free = rank < free_blocks.size()
+                              ? static_cast<uint64_t>(free_blocks[rank])
+                              : 0;
+    const uint64_t used = rank < used_blocks.size()
+                              ? static_cast<uint64_t>(used_blocks[rank])
+                              : 0;
+    uint64_t total = free + used;
+    if (dp_count == 1 &&
+        static_cast<uint64_t>(block_manager_pool.num_blocks()) > total) {
+      total = block_manager_pool.num_blocks();
+    }
+    snapshot.kv_free_blocks[rank] = std::min(free, total);
+    snapshot.kv_used_blocks[rank] =
+        std::min(used, total - snapshot.kv_free_blocks[rank]);
+    snapshot.kv_total_blocks[rank] = total;
+    const uint64_t cached =
+        rank < prefix_cache_blocks.size()
+            ? static_cast<uint64_t>(prefix_cache_blocks[rank])
+            : 0;
+    const uint64_t occupied = total - snapshot.kv_free_blocks[rank];
+    snapshot.prefix_cache_reclaimable_blocks[rank] = std::min(cached, occupied);
+  }
+  std::string error;
+  const std::optional<proto::EngineState> state =
+      builder.build(snapshot, &error);
+  if (!state.has_value()) {
+    LOG(ERROR) << "Failed to build Native EngineState: " << error;
+    return;
+  }
+  *request->mutable_engine_state() = *state;
+}
+
+bool add_provider_descriptor_to_registration(
+    const proto::ProviderDescriptor& descriptor,
+    nlohmann::json* registration,
+    std::string* error) {
+  std::string descriptor_text;
+  google::protobuf::util::JsonPrintOptions options;
+  options.preserve_proto_field_names = true;
+  const google::protobuf::util::Status status =
+      google::protobuf::util::MessageToJsonString(
+          descriptor, &descriptor_text, options);
+  if (!status.ok()) {
+    if (error != nullptr) {
+      *error =
+          "Failed to encode Native Provider Descriptor: " + status.ToString();
+    }
+    return false;
+  }
+  nlohmann::json descriptor_json =
+      nlohmann::json::parse(descriptor_text, nullptr, false);
+  if (descriptor_json.is_discarded()) {
+    if (error != nullptr) {
+      *error = "Native Provider Descriptor JSON is invalid";
+    }
+    return false;
+  }
+  (*registration)["provider_id"] =
+      static_cast<int32_t>(descriptor.identity().provider_id());
+  (*registration)["provider_contract_version"] = descriptor.contract_version();
+  (*registration)["provider_profile_digest"] = descriptor.profile_digest();
+  (*registration)["backend_type"] = "xllm";
+  (*registration)["provider_descriptor"] = std::move(descriptor_json);
+  return true;
+}
 
 std::string parse_instance_name(const std::string& name) {
   if (name.empty()) return "";
@@ -176,14 +269,36 @@ void XServiceClient::set_scheduler(Scheduler* scheduler) {
 
 void XServiceClient::set_engine(Engine* engine) { engine_ = engine; }
 
-XServiceClient::~XServiceClient() {
-  exited_.store(true);
+std::optional<proto::ProviderDescriptor>
+XServiceClient::get_provider_descriptor() const {
+  std::lock_guard<std::mutex> lock(registration_mutex_);
+  return provider_descriptor_;
+}
+
+XServiceClient::~XServiceClient() { stop_background_tasks(); }
+
+bool XServiceClient::wait_for_stop(std::chrono::milliseconds interval) {
+  std::unique_lock<std::mutex> lock(wait_mutex_);
+  return stop_cv_.wait_for(lock, interval, [this]() { return exited_.load(); });
+}
+
+void XServiceClient::stop_background_tasks() {
+  std::lock_guard<std::mutex> stop_lock(stop_mutex_);
+  {
+    std::lock_guard<std::mutex> wait_lock(wait_mutex_);
+    exited_.store(true);
+  }
+  stop_cv_.notify_all();
   if (heartbeat_thread_ && heartbeat_thread_->joinable()) {
     heartbeat_thread_->join();
   }
   if (reconcile_thread_ && reconcile_thread_->joinable()) {
     reconcile_thread_->join();
   }
+  register_done_.store(false);
+  scheduler_ = nullptr;
+  engine_ = nullptr;
+  block_manager_pool_ = nullptr;
 }
 
 std::string XServiceClient::get_instance_name() { return instance_name_; }
@@ -191,18 +306,23 @@ std::string XServiceClient::get_instance_name() { return instance_name_; }
 bool XServiceClient::register_instance_with_retry(const std::string& key,
                                                   const std::string& value) {
   int retry_cnt = 0;
-  while (!etcd_client_->register_instance(
-      key, value, ::xllm::DistributedConfig::get_instance().etcd_ttl())) {
+  while (!exited_.load()) {
+    if (etcd_client_->register_instance(
+            key, value, ::xllm::DistributedConfig::get_instance().etcd_ttl())) {
+      return true;
+    }
     if (retry_cnt >= 30) {
       LOG(ERROR) << "Register instance failed! key: " << key;
       return false;
     }
 
     LOG(WARNING) << "Register instance failed, wait 2s! key: " << key;
-    sleep(2);
+    if (wait_for_stop(std::chrono::seconds(2))) {
+      return false;
+    }
     retry_cnt++;
   }
-  return true;
+  return false;
 }
 
 bool XServiceClient::reconcile_registration() {
@@ -231,11 +351,12 @@ bool XServiceClient::reconcile_registration() {
 }
 
 void XServiceClient::reconcile_registration_loop() {
-  while (!exited_.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(
-        ::xllm::DistributedConfig::get_instance().heart_beat_interval() *
-        1000)));
-    if (!register_done_.load()) continue;
+  const std::chrono::milliseconds interval(static_cast<int64_t>(
+      ::xllm::DistributedConfig::get_instance().heart_beat_interval() * 1000));
+  while (!wait_for_stop(interval)) {
+    if (!register_done_.load()) {
+      continue;
+    }
 
     if (!reconcile_registration()) {
       LOG(ERROR) << "Failed to reconcile instance registration in etcd.";
@@ -269,7 +390,36 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
   }
 
   const std::string key = key_prefix + registered_info.name;
-  const std::string value = registered_info.serialize_to_json().dump();
+  nlohmann::json registration = registered_info.serialize_to_json();
+  if (engine_ != nullptr && block_manager_pool_ != nullptr) {
+    std::string error;
+    const std::optional<NativeProviderDescriptorConfig> config =
+        collect_native_provider_descriptor_config(
+            registered_info, *engine_, *block_manager_pool_, &error);
+    if (config.has_value()) {
+      const std::optional<proto::ProviderDescriptor> descriptor =
+          build_native_provider_descriptor(*config, &error);
+      if (!descriptor.has_value() || !add_provider_descriptor_to_registration(
+                                         *descriptor, &registration, &error)) {
+        LOG(FATAL) << "Failed to build Native V2 registration: " << error;
+        return;
+      }
+      LOG(INFO) << "Attached Native Provider Descriptor, engine="
+                << descriptor->identity().engine_uid()
+                << ", model=" << descriptor->model().model_revision()
+                << ", connector=" << descriptor->kv().connector();
+      {
+        std::lock_guard<std::mutex> lock(registration_mutex_);
+        provider_descriptor_ = *descriptor;
+        engine_state_builder_ =
+            std::make_shared<NativeEngineStateBuilder>(*descriptor);
+      }
+    } else if (!error.empty()) {
+      LOG(FATAL) << "Native V2 registration is malformed: " << error;
+      return;
+    }
+  }
+  const std::string value = registration.dump();
   {
     std::lock_guard<std::mutex> lock(registration_mutex_);
     instance_name_ = registered_info.name;
@@ -284,6 +434,51 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
 
   register_done_.store(true);
   LOG(INFO) << "Success register instance to etcd.";
+}
+
+InstanceInfo instance_info_from_proto(
+    const xllm_service::proto::InstanceMetaInfo& response) {
+  InstanceInfo result;
+  result.name = response.name();
+  result.rpc_address = response.rpc_address();
+  result.incarnation_id = response.incarnation_id();
+  result.register_ts_ms = response.register_ts_ms();
+  if (response.type() == xllm_service::proto::InstanceType::PREFILL) {
+    result.type = "PREFILL";
+  } else if (response.type() == xllm_service::proto::InstanceType::DECODE) {
+    result.type = "DECODE";
+  } else if (response.type() == xllm_service::proto::InstanceType::MIX) {
+    result.type = "MIX";
+  } else {
+    result.type = "DEFAULT";
+  }
+  // parse kv cache info
+  result.cluster_ids.reserve(static_cast<size_t>(response.cluster_ids_size()));
+  for (auto& cluster_id : response.cluster_ids()) {
+    result.cluster_ids.emplace_back(cluster_id);
+  }
+  result.addrs.reserve(static_cast<size_t>(response.addrs_size()));
+  for (auto& addr : response.addrs()) {
+    result.addrs.emplace_back(addr);
+  }
+  result.dp_size = response.dp_size();
+  // Copied verbatim, including proto3's 0 for "the field was not present": a
+  // peer that never declared a width must stay distinguishable from one that
+  // declares 1, because the PUSH transfer plan keys on the DECLARED width.
+  // Folding 0 into the record's 1 default is what made a decode intending
+  // dcp=4 (behind a service that does not carry InstanceMetaInfo.kv_split_size)
+  // silently take the 1:1 mapping path. See plan_kv_split_widths().
+  result.kv_split_size = response.kv_split_size();
+  // Same verbatim contract for the CP index write mode: 0 is an instance
+  // (or a serving master) that predates the field, and admission keeps the
+  // legacy behavior for it rather than guessing a mode.
+  result.cp_index_write_mode = response.cp_index_write_mode();
+  result.ports.reserve(static_cast<size_t>(response.ports_size()));
+  for (auto& port : response.ports()) {
+    result.ports.emplace_back(port);
+  }
+
+  return result;
 }
 
 InstanceInfo XServiceClient::get_instance_info(
@@ -308,45 +503,16 @@ InstanceInfo XServiceClient::get_instance_info(
                << master_addr << ", error text: " << cntl.ErrorText();
     return result;
   }
-  result.name = resp.name();
-  result.rpc_address = resp.rpc_address();
-  result.incarnation_id = resp.incarnation_id();
-  result.register_ts_ms = resp.register_ts_ms();
-  if (resp.type() == xllm_service::proto::InstanceType::PREFILL) {
-    result.type = "PREFILL";
-  } else if (resp.type() == xllm_service::proto::InstanceType::DECODE) {
-    result.type = "DECODE";
-  } else if (resp.type() == xllm_service::proto::InstanceType::MIX) {
-    result.type = "MIX";
-  } else {
-    result.type = "DEFAULT";
-  }
-  // parse kv cache info
-  for (auto& cluster_id : resp.cluster_ids()) {
-    result.cluster_ids.emplace_back(cluster_id);
-  }
-  for (auto& addr : resp.addrs()) {
-    result.addrs.emplace_back(addr);
-  }
-  result.dp_size = resp.dp_size();
-  if (resp.kv_split_size() > 0) {
-    result.kv_split_size = resp.kv_split_size();
-  }
-  for (auto& port : resp.ports()) {
-    result.ports.emplace_back(port);
-  }
-
-  return result;
+  return instance_info_from_proto(resp);
 }
 
 void XServiceClient::heartbeat() {
-  KvCacheEvent event;
-  while (!exited_.load()) {
-    event.clear();
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(
-        ::xllm::DistributedConfig::get_instance().heart_beat_interval() *
-        1000)));
-    if (!register_done_.load()) continue;
+  const std::chrono::milliseconds interval(static_cast<int64_t>(
+      ::xllm::DistributedConfig::get_instance().heart_beat_interval() * 1000));
+  while (!wait_for_stop(interval)) {
+    if (!register_done_.load()) {
+      continue;
+    }
 
     if (block_manager_pool_ == nullptr || scheduler_ == nullptr) continue;
 
@@ -354,24 +520,6 @@ void XServiceClient::heartbeat() {
     xllm_service::proto::HeartbeatRequest req;
     req.set_name(instance_name_);
     req.set_incarnation_id(incarnation_id_);
-    if (block_manager_pool_->options().enable_prefix_cache()) {
-      block_manager_pool_->get_merged_kvcache_event(&event);
-      auto cache_event = req.mutable_cache_event();
-      if (event.stored_cache.size()) {
-        cache_event->mutable_stored_cache()->Reserve(event.stored_cache.size());
-        for (auto& hash_key : event.stored_cache) {
-          cache_event->add_stored_cache(hash_key.data, sizeof(hash_key.data));
-        }
-      }
-
-      if (event.removed_cache.size()) {
-        cache_event->mutable_removed_cache()->Reserve(
-            event.removed_cache.size());
-        for (auto& hash_key : event.removed_cache) {
-          cache_event->add_removed_cache(hash_key.data, sizeof(hash_key.data));
-        }
-      }
-    }
 
     req.mutable_load_metrics()->set_gpu_cache_usage_perc(
         block_manager_pool_->get_gpu_cache_usage_perc());
@@ -392,8 +540,23 @@ void XServiceClient::heartbeat() {
       req.mutable_latency_metrics()->set_recent_max_tbt(*max_tbt);
     }
 
-    // Collect XTensor info (worker free pages, model weight segments)
-    if (engine_ != nullptr) {
+    std::shared_ptr<NativeEngineStateBuilder> engine_state_builder;
+    std::optional<proto::ProviderDescriptor> provider_descriptor;
+    {
+      std::lock_guard<std::mutex> state_lock(registration_mutex_);
+      engine_state_builder = engine_state_builder_;
+      provider_descriptor = provider_descriptor_;
+    }
+    if (engine_state_builder != nullptr && provider_descriptor.has_value()) {
+      fill_native_engine_state(*engine_state_builder,
+                               *provider_descriptor,
+                               *block_manager_pool_,
+                               &req);
+    }
+
+    // The engine pointer is also set for Native V2 registration. XTensor page
+    // reporting is a separate path and its default implementation aborts.
+    if (engine_ != nullptr && KVCacheConfig::get_instance().enable_xtensor()) {
       std::vector<size_t> worker_free_phy_pages;
       std::unordered_map<std::string, std::vector<WeightSegment>>
           model_weight_segments;
@@ -517,6 +680,17 @@ std::vector<bool> XServiceClient::generations(
 
   for (size_t i = 0; i < outputs.size(); ++i) {
     const auto& output = outputs[i];
+    // Chunked prefill schedules the request before any token exists. Those
+    // ticks carry no sequence output. A V2 service rejects them for a missing
+    // attempt, so acknowledge them locally and wait for the real token.
+    const bool progress_without_output =
+        output.outputs.empty() && !output.status.has_value() &&
+        !output.finished && !output.finished_on_prefill_instance &&
+        !output.cancelled;
+    if (progress_without_output) {
+      results[i] = true;
+      continue;
+    }
     std::string target_service = master_addr;
     if (!output.target_xservice_addr.empty()) {
       target_service = output.target_xservice_addr;
@@ -540,9 +714,48 @@ std::vector<bool> XServiceClient::generations(
       gen_status->set_status_code(
           static_cast<int32_t>(output.status.value().code()));
       gen_status->set_status_msg(output.status.value().message());
+      if (output.status.value().reason() != FailureReason::UNSPECIFIED) {
+        gen_status->set_failure_reason(
+            static_cast<int32_t>(output.status.value().reason()));
+      }
+      if (output.status.value().param().has_value()) {
+        gen_status->set_param(*output.status.value().param());
+      }
+      if (!output.status->ok()) {
+        const PublicHttpError error = public_error_from_status(*output.status);
+        auto* public_error = gen_status->mutable_error();
+        public_error->set_http_status_code(error.status_code);
+        public_error->set_type(error.type);
+        public_error->set_code(error.code);
+        public_error->set_message(error.message);
+        public_error->set_retryable(error.retryable);
+        if (error.param.has_value()) {
+          public_error->set_param(*error.param);
+        }
+      }
+    }
+    if (output.decode_admission.has_value()) {
+      const DecodeAdmissionObservation& observed = *output.decode_admission;
+      req->set_decode_admission_disposition(observed.disposition);
+      req->set_decode_admission_reason(observed.reason);
+      req->set_decode_admission_attempts(observed.attempts);
+      req->set_decode_admission_rpc_duration_ns(observed.rpc_duration_ns);
     }
     req->set_finished(output.finished);
     req->set_finished_on_prefill_instance(output.finished_on_prefill_instance);
+    if (output.output_event_seq.has_value()) {
+      req->set_output_event_seq(*output.output_event_seq);
+    }
+    if (output.attempt_seq.has_value()) {
+      req->set_attempt_seq(*output.attempt_seq);
+    }
+    req->set_sender_engine_uid(instance_name_);
+    req->set_sender_incarnation_id(incarnation_id_);
+    if (!output.service_request_id.empty() && !output.attempt_seq.has_value()) {
+      LOG(ERROR) << "V2 output missing attempt_seq, service_req="
+                 << output.service_request_id
+                 << " outputs=" << output.outputs.size();
+    }
     if (output.usage.has_value()) {
       proto::OutputUsage* proto_usage = req->mutable_usage();
       proto_usage->set_num_prompt_tokens(

@@ -59,16 +59,20 @@ class DeepseekV41DecodeGraph final {
       std::vector<int64_t> ratios,
       std::function<void()> communication_capture_boundary = {},
       bool enable_3072_bucket = false,
-      bool enable_21504_bucket = false)
+      bool enable_21504_bucket = false,
+      bool enable_41216_bucket = false)
       : communication_capture_boundary_(
             std::move(communication_capture_boundary)),
         ratios_(std::move(ratios)),
         enable_3072_bucket_(enable_3072_bucket),
-        enable_21504_bucket_(enable_21504_bucket) {}
+        enable_21504_bucket_(enable_21504_bucket),
+        enable_41216_bucket_(enable_41216_bucket) {}
 
   bool supports_length(int64_t length) const {
-    return deepseek_v41_decode_capacity(
-               length, enable_3072_bucket_, enable_21504_bucket_) > 0;
+    return deepseek_v41_decode_capacity(length,
+                                        enable_3072_bucket_,
+                                        enable_21504_bucket_,
+                                        enable_41216_bucket_) > 0;
   }
 
   torch::Tensor run(const DeepseekV41DecodeInputs& input,
@@ -82,7 +86,10 @@ class DeepseekV41DecodeGraph final {
     CHECK(supports_length(input.context_length));
     CHECK_EQ(input.caches.size(), ratios_.size());
     const int64_t capacity = deepseek_v41_decode_capacity(
-        input.context_length, enable_3072_bucket_, enable_21504_bucket_);
+        input.context_length,
+        enable_3072_bucket_,
+        enable_21504_bucket_,
+        enable_41216_bucket_);
     CHECK(!input.caches.empty());
     const int64_t swa_block_size = input.caches.front().swa.size(1);
     CHECK_GT(swa_block_size, 0);
@@ -326,6 +333,7 @@ class DeepseekV41DecodeGraph final {
   std::vector<int64_t> ratios_;
   const bool enable_3072_bucket_;
   const bool enable_21504_bucket_;
+  const bool enable_41216_bucket_;
   std::optional<c10::musa::MempoolId_t> pool_;
   std::map<Key, std::unique_ptr<Entry>> entries_;
 };

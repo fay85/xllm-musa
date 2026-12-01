@@ -1,11 +1,11 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,11 +21,14 @@ limitations under the License.
 #include <unistd.h>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "common/macros.h"
 #include "core/distributed_runtime/master.h"
+#include "core/framework/multimodal/mm_visitor.h"
 #include "dist_manager.h"
 #include "engine.h"
 #include "framework/batch/batch.h"
@@ -56,7 +59,13 @@ class LLMEngine : public Engine {
 
   const runtime::Options& options() const { return options_; }
 
+  runtime::DecodeGraphWarmupConfig decode_graph_warmup_config() const override;
+
   bool init(MasterStatus master_status) override;
+
+  bool set_speculative_validate_time_predictor(
+      const SpeculativeProfileRegistry::ValidateTimePredictor& predictor)
+      override;
 
   void update_last_step_result(std::vector<Batch>& batch) override;
 
@@ -64,27 +73,16 @@ class LLMEngine : public Engine {
   std::vector<int64_t> get_active_activation_memory() const override;
 
   // P/D
-  bool pull_kv_blocks(
-      const int32_t src_dp_size,
-      const int32_t src_dp_rank,
-      const std::vector<uint64_t>& src_cluster_ids,
-      const std::vector<std::string>& src_addrs,
-      const std::vector<uint64_t>& src_blocks,
-      const int32_t dst_dp_rank,
-      const std::vector<uint64_t>& dst_blocks,
-      const std::vector<uint64_t>& src_linear_state_ids = {},
-      const std::vector<uint64_t>& dst_linear_state_ids = {}) override;
+  bool pull_kv_blocks(const int32_t src_dp_size,
+                      const int32_t src_dp_rank,
+                      const std::vector<uint64_t>& src_cluster_ids,
+                      const std::vector<std::string>& src_addrs,
+                      const int32_t dst_dp_rank,
+                      const std::vector<KVTransferMapping>& mappings) override;
 
-  folly::SemiFuture<bool> pull_kv_blocks_async(
-      const int32_t src_dp_size,
-      const int32_t src_dp_rank,
-      const std::vector<uint64_t>& src_cluster_ids,
-      const std::vector<std::string>& src_addrs,
-      const std::vector<uint64_t>& src_blocks,
-      const int32_t dst_dp_rank,
-      const std::vector<uint64_t>& dst_blocks,
-      const std::vector<uint64_t>& src_linear_state_ids = {},
-      const std::vector<uint64_t>& dst_linear_state_ids = {}) override;
+  uint32_t host_transfer_worker_count() const override {
+    return dp_local_size_;
+  }
 
   std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
       const uint32_t dp_rank,
@@ -97,10 +95,9 @@ class LLMEngine : public Engine {
 
   void prefetch_from_storage(
       const uint32_t dp_rank,
-      const std::vector<BlockTransferInfo>& block_transfer_info,
-      std::shared_ptr<std::atomic<int32_t>> flag,
-      std::vector<std::shared_ptr<std::atomic<uint32_t>>>* prefetch_results)
-      override;
+      std::shared_ptr<const StoragePrefetchRequest> request,
+      PrefetchResult::StopPredicate stop_requested,
+      PrefetchResult::DoneCallback done) override;
 
   void get_cache_info(std::vector<uint64_t>& cluster_ids,
                       std::vector<std::string>& addrs,
@@ -134,6 +131,8 @@ class LLMEngine : public Engine {
 
   bool wakeup(const WakeupOptions& options) override;
 
+  bool update_weights(const std::string& weights_path) override;
+
   bool start_profile() override;
 
   bool stop_profile() override;
@@ -147,10 +146,22 @@ class LLMEngine : public Engine {
           layer_offsets) override;
 
  private:
-  friend class SpeculativeEngine;
+  // ---- RL deep-sleep path (SleepableAllocator), isolated from the xtensor
+  // ---- (PageAllocator) sleep/wakeup path. ----
+  // True when the engine uses the RL SleepableAllocator path (enable_sleep_mode
+  // with xtensor disabled) rather than the xtensor PageAllocator path.
+  bool rl_sleep_mode() const;
+  bool rl_sleep(MasterStatus master_status);
+  bool rl_wakeup(const WakeupOptions& options);
+  bool xtensor_sleep(MasterStatus master_status);
+  bool xtensor_wakeup(const WakeupOptions& options);
+
+  template <typename TargetEngine>
+  friend class SpeculativeEngineBase;
   // setup workers internal
   void setup_workers(const runtime::Options& options);
   bool init_model(MasterStatus master_status = MasterStatus::WAKEUP);
+  void init_eplb_manager();
   int64_t get_effective_xtensor_weight_size(
       const ModelLoader& model_loader) const;
   KVCacheCapacity estimate_kv_cache_capacity();
@@ -159,6 +170,11 @@ class LLMEngine : public Engine {
   void process_group_test();
 
  protected:
+  // Inject already-created clients without starting model workers.
+  LLMEngine(runtime::Options options,
+            std::vector<std::shared_ptr<WorkerClient>> worker_clients);
+  void init_worker_topology();
+
   // options
   runtime::Options options_;
 
@@ -185,8 +201,14 @@ class LLMEngine : public Engine {
   uint32_t dp_size_ = 1;
   uint32_t cp_size_ = 1;
   uint32_t worker_clients_num_;
+  // Effective TP width (MLU=dp_local; NPU=dp_local/cp).
   uint32_t dp_local_tp_size_;
   uint32_t dp_local_size_;
+  std::vector<std::vector<int32_t>> dp_batch_embedding_ids_;
+  std::vector<std::vector<std::string>> dp_batch_request_ids_;
+  std::vector<uint64_t> dp_batch_generations_;
+  // Encoder outputs the workers of each DP group cache, for VLM backends.
+  std::vector<EncoderCacheDirectory> encoder_cache_directories_;
 
   // For multi-node serving
   // engine brpc server, all workers connect to engine_server_,
@@ -198,8 +220,10 @@ class LLMEngine : public Engine {
 
   torch::Tensor expert_load_data_;
   std::unique_ptr<EplbManager> eplb_manager_ = nullptr;
+  std::deque<int64_t> pending_eplb_activation_tokens_;
   void process_eplb_data(
-      const std::vector<folly::Try<std::optional<RawForwardOutput>>>& results);
+      const std::vector<folly::Try<std::optional<RawForwardOutput>>>& results,
+      int64_t completed_activation_token);
 
   // threadpool for handle forward_input in parallel.
   // Since the batch is created in every step,

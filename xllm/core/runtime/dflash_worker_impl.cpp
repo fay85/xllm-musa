@@ -920,8 +920,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     timer.reset();
     std::vector<std::string> failed_request_ids =
         write_context_kv(processed_target_input,
-                         embeddings,
-                         processed_target_input.positions,
+                         context_embeddings,
+                         context_positions,
                          context_cache_slots);
     output.failed_request_ids.insert(
         output.failed_request_ids.end(),
@@ -2144,3 +2144,24 @@ void DFlashWorkerImpl::record_validate_metrics(
 }
 
 }  // namespace xllm
+#include "core/util/env_var.h"
+    torch::Tensor context_embeddings = embeddings;
+    torch::Tensor context_positions = processed_target_input.positions;
+#if defined(USE_MUSA)
+    if (util::get_bool_env("XLLM_DSV41_BOUNDED_PREFILL_REPLAY", false)) {
+      const ModelArgs& target_args = impl_->context_.get_model_args();
+      CHECK_EQ(target_args.model_type(), "deepseek_v41");
+      CHECK_EQ(target_args.window_size(), 128);
+      CHECK_EQ(draft_impl_->context_.get_model_args().window_size(), 128);
+      CHECK_EQ(processed_target_input.input_params.meta.num_sequences, 1);
+      const int64_t rows = std::min<int64_t>(128, embeddings.size(0));
+      const int64_t offset = embeddings.size(0) - rows;
+      // Earlier external rows are only padding that preserves selected-token
+      // indices. Never write them into the draft's accepted context history.
+      context_embeddings = embeddings.narrow(0, offset, rows).contiguous();
+      context_positions =
+          context_positions.narrow(0, offset, rows).contiguous();
+      context_cache_slots =
+          context_cache_slots.narrow(0, offset, rows).contiguous();
+    }
+#endif

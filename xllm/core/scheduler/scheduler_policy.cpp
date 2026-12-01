@@ -856,6 +856,15 @@ bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
     CHECK_GT(target_tokens, cached_tokens);
     *actual_tokens = target_tokens - cached_tokens;
   }
+
+      if (util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false)) {
+        target_tokens = layer::deepseek_v41_bound_ragged_chunk(
+            cached_tokens,
+            target_tokens,
+            seq->num_tokens(),
+            static_cast<size_t>(state.model_args.window_size()),
+            8);
+      }
   return state.kv_cache_manager->allocate(seq, target_tokens);
 }
 

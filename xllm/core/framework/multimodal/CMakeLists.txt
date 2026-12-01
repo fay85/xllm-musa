@@ -28,8 +28,11 @@ cc_library(
   DEPS
     common
     util
+    :config
     encoder_cache
+    :processor_cache
     glog::glog
+    OpenSSL::Crypto
     absl::strings
     absl::time
     proto::xllm_proto

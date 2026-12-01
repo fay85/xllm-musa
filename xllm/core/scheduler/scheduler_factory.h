@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -27,12 +27,8 @@ namespace xllm {
 
 enum class SchedulerKind : int8_t {
   CONTINUOUS = 0,
-  CHUNKED_PREFILL = 1,
-  PREFILL_ONLY = 2,
-  MIX = 3,
   ZERO_EVICTION = 4,
   DISAGG_PD = 5,
-  DISAGG_PD_CHUNKED_PREFILL = 6,
   PD_OOC = 7
 };
 

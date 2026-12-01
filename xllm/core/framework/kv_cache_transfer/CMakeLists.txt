@@ -2,6 +2,32 @@ include(cc_library)
 
 cc_library(
   NAME
+    cache_layout
+  HDRS
+    cache_layout.h
+  SRCS
+    cache_layout.cpp
+  DEPS
+    :common
+    glog::glog
+    proto::xllm_proto
+)
+
+cc_library(
+  NAME
+    reshard_planner
+  HDRS
+    reshard_planner.h
+  SRCS
+    reshard_planner.cpp
+  DEPS
+    :cache_layout
+    :common
+    glog::glog
+)
+
+cc_library(
+  NAME
     push_route
   HDRS
     push_route.h
@@ -17,8 +43,37 @@ cc_library(
   SRCS
     pd_topology_guard.cpp
   DEPS
+    :cache_layout
     :common
     glog::glog
+)
+
+cc_library(
+  NAME
+    kv_transfer_completion
+  HDRS
+    kv_transfer_completion.h
+  SRCS
+    kv_transfer_completion.cpp
+  DEPS
+    glog::glog
+    Folly::folly
+)
+
+cc_library(
+  NAME
+    kv_transfer_failure
+  HDRS
+    kv_transfer_completion.h
+  SRCS
+    kv_transfer_failure.cpp
+  DEPS
+    :common
+    :kv_transfer_completion
+    :parallel_state
+    :platform
+    glog::glog
+    torch
 )
 
 cc_library(
@@ -26,30 +81,45 @@ cc_library(
     kv_cache_transfer
   HDRS
     kv_cache_transfer.h
-    $<$<BOOL:${USE_NPU}>:llm_data_dist_transfer.h>
-    $<$<BOOL:${USE_NPU}>:spec_kv_cache_transfer.h>
     kv_cache_store.h
+    kv_cache_store_transport.h
+    mooncake_store_backend.h
+    host_transfer/layout.h
+    host_transfer/transfer.h
+    host_transfer/basic_transfer.h
+    host_transfer/compact_transfer.h
+    prefetch_result.h
+    prefetch_tail_probe.h
     hierarchy_kv_cache_transfer.h
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_transfer_engine.h>
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_kv_cache_transfer.h>
     $<$<BOOL:${USE_NPU}>:mooncake_weight_transfer.h>
   SRCS
     kv_cache_transfer.cpp
-    $<$<BOOL:${USE_NPU}>:llm_data_dist_transfer.cpp>
-    $<$<BOOL:${USE_NPU}>:spec_kv_cache_transfer.cpp>
     kv_cache_store.cpp
+    mooncake_store_backend.cpp
+    host_transfer/layout.cpp
+    host_transfer/transfer.cpp
+    host_transfer/transfer_utils.cpp
+    host_transfer/basic_transfer.cpp
+    host_transfer/compact_transfer.cpp
+    host_transfer/compact_load_executor.cpp
+    host_transfer/compact_offload_executor.cpp
     hierarchy_kv_cache_transfer.cpp
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_transfer_engine.cpp>
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_kv_cache_transfer.cpp>
     $<$<BOOL:${USE_NPU}>:mooncake_weight_transfer.cpp>
   DEPS
+    :cache_layout
     :common
     :kv_cache
     :push_route
+    :reshard_planner
     :xtensor
+    :util
+    :platform
     $<$<BOOL:${USE_NPU}>:graph>
     glog::glog
-    $<$<BOOL:${USE_NPU}>:llm_datadist>
     $<$<BOOL:${USE_NPU}>:c_sec>
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
@@ -57,4 +127,5 @@ cc_library(
     proto::xllm_proto
     $<$<BOOL:${USE_NPU}>:platform_npu>
     $<$<BOOL:${USE_DCU}>:hip::host>
+    $<$<BOOL:${USE_MLU}>:mlu_kernels>
 )

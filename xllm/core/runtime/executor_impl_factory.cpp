@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,32 +15,25 @@ limitations under the License.
 
 #include "executor_impl_factory.h"
 
+#include "platform/device.h"
 #include "runtime/base_executor_impl.h"
+#include "runtime/py_executor_impl.h"
 #include "runtime/vlm_executor_impl.h"
 #if defined(USE_NPU)
 #include "runtime/acl_graph_executor_impl.h"
 #elif defined(USE_MLU)
 #include "runtime/mlu_graph_executor_impl.h"
+#elif defined(USE_CUDA)
+#include "runtime/cuda_graph_executor_impl.h"
+#elif defined(USE_MUSA)
+#include "runtime/musa_graph_executor_impl.h"
 #elif defined(USE_DCU)
 #include "runtime/dcu_graph_executor_impl.h"
-#endif
-
-#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
-// This TU is compiled as host C++, while the MUSA mapping build rewrites the
-// graph implementation namespace from cuda to musa.
-namespace xllm::runtime::musa {
-void ensure_cuda_graph_executor_linked();
-}  // namespace xllm::runtime::musa
 #endif
 
 namespace xllm {
 
 ExecutorImplFactory& ExecutorImplFactory::get_instance() {
-#if defined(USE_MUSA) || defined(XLLM_TORCH_MUSA)
-  // Pull the graph executor object into the executable so its static backend
-  // registration is not discarded from the static library.
-  runtime::musa::ensure_cuda_graph_executor_linked();
-#endif
   static ExecutorImplFactory instance;
   return instance;
 }

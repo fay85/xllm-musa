@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,12 +16,15 @@ limitations under the License.
 #pragma once
 
 #include <absl/time/time.h>
+#include <bvar/status.h>
 #include <folly/MPMCQueue.h>
 #include <folly/futures/Future.h>
 
+#include <deque>
 #include <limits>
 #include <memory>
 #include <queue>
+#include <string>
 #include <unordered_map>
 
 #include "common/macros.h"
@@ -37,22 +40,23 @@ namespace xllm {
 
 class DiTAsyncResponseProcessor final {
  public:
-  explicit DiTAsyncResponseProcessor(bool disable_log_stats = false)
-      : disable_log_stats_(disable_log_stats) {}
-  ~DiTAsyncResponseProcessor() = default;
+  explicit DiTAsyncResponseProcessor(bool disable_log_stats = false);
+  ~DiTAsyncResponseProcessor();
 
   void process_completed_request(std::shared_ptr<DiTRequest> request);
   void process_failed_request(std::shared_ptr<DiTRequest> request,
                               Status status);
 
+  // Wait for all previously scheduled response tasks to complete.
+  void wait_completion();
+
  private:
   DISALLOW_COPY_AND_ASSIGN(DiTAsyncResponseProcessor);
 
-  // the threadpool to handle responses
-  ThreadPool response_threadpool_{
-      /*num_threads=*/1,
-      /*cpu_binding=*/false,
-      /*pool_name=*/"DiTAsyncResponseProcessor.response"};
+  // The thread pool handles output generation and the corresponding callback
+  // in one task. Different requests can run concurrently, while each request
+  // keeps generate_output() -> output_func() ordering.
+  ThreadPool response_threadpool_;
 
   bool disable_log_stats_ = false;
 };
@@ -63,9 +67,10 @@ class DiTScheduler : public SchedulerBase {
     // the request per batch
     PROPERTY(int32_t, max_request_per_batch) = 4;
     PROPERTY(bool, disable_log_stats) = false;
+    PROPERTY(int64_t, server_idx) = 0;
   };
 
-  virtual ~DiTScheduler() = default;
+  ~DiTScheduler() override = default;
 
   // add a new request to scheduler.
   virtual bool add_request(std::shared_ptr<DiTRequest>& request) = 0;
@@ -74,7 +79,7 @@ class DiTScheduler : public SchedulerBase {
 class DiTDynamicBatchScheduler : public DiTScheduler {
  public:
   DiTDynamicBatchScheduler(Engine* engine, const Options& options);
-  virtual ~DiTDynamicBatchScheduler();
+  ~DiTDynamicBatchScheduler() override;
 
   bool add_request(std::shared_ptr<DiTRequest>& request) override;
 
@@ -93,7 +98,7 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
     CHECK_GT(old_value, 0) << "pending requests underflow";
   }
 
-  size_t num_pending_requests() {
+  size_t num_pending_requests() override {
     return pending_requests_.load(std::memory_order_relaxed);
   }
 
@@ -102,10 +107,14 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   }
 
  protected:
+  explicit DiTDynamicBatchScheduler(const Options& options);
+
+  void report_request_queue_metrics();
+
   const Options options_;
 
   // the engine to run the batch
-  DiTEngine* engine_;
+  DiTEngine* engine_ = nullptr;
 
   // a thread safe queue of requests, bounded by kRequestQueueSize
   // the schedule owns the requests and manages their lifetimes.
@@ -113,6 +122,10 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
 
   // a batch of requests in running state
   std::vector<std::shared_ptr<DiTRequest>> running_requests_;
+
+  // requests popped from request_queue_ but deferred because they are not
+  // compatible with the current DiT batch.
+  std::deque<std::shared_ptr<DiTRequest>> deferred_requests_;
 
   // response handler
   std::unique_ptr<DiTAsyncResponseProcessor> response_handler_;
@@ -124,10 +137,18 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   virtual std::vector<DiTBatch> prepare_batch();
 
  private:
+  const std::string server_label_;
+  bvar::Status<double>* ingress_requests_metric_ = nullptr;
+  bvar::Status<double>* deferred_requests_metric_ = nullptr;
+  bvar::Status<double>* waiting_requests_metric_ = nullptr;
+
   std::vector<DiTBatch> schedule_request(const absl::Duration& timeout);
 
   // process the batch output
   void process_batch_output();
+
+  // Cancel queued/deferred/running requests and notify their callbacks.
+  void abort_all_requests();
 };
 
 }  // namespace xllm

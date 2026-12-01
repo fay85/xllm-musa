@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,25 +15,39 @@ limitations under the License.
 
 #include "speculative_engine.h"
 
-#include <gflags/gflags_declare.h>
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <memory>
+#include <type_traits>
+#include <utility>
 
 #include "common/metrics.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/parallel_config.h"
+#include "core/framework/config/speculative_config.h"
+#include "core/framework/kv_cache/kv_cache_estimation.h"
+#include "core/platform/platform.h"
+#include "core/util/env_var.h"
+#include "framework/model/mtp_utils.h"
 #include "llm_engine.h"
-#include "runtime/forward_params.h"
-#include "util/timer.h"
 #include "util/utils.h"
+#include "vlm_engine.h"
 
 namespace xllm {
 
-SpeculativeEngine::SpeculativeEngine(const runtime::Options& options)
-    : SpeculativeEngine(options, /*use_draft_engine=*/true) {}
+template <typename TargetEngine>
+SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
+    const runtime::Options& options)
+    : SpeculativeEngineBase(options, /*use_draft_engine=*/true) {}
 
-SpeculativeEngine::SpeculativeEngine(const runtime::Options& options,
-                                     bool use_draft_engine)
+template <typename TargetEngine>
+SpeculativeEngineBase<TargetEngine>::~SpeculativeEngineBase() = default;
+
+template <typename TargetEngine>
+SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
+    const runtime::Options& options,
+    bool use_draft_engine)
     : options_(options), use_draft_engine_(use_draft_engine) {
   CHECK_GT(options.num_speculative_tokens(), 0)
       << "speculative tokens should not be zero";
@@ -46,13 +60,17 @@ SpeculativeEngine::SpeculativeEngine(const runtime::Options& options,
   runtime::Options target_engine_options = options_;
   target_engine_options.num_decoding_tokens(options.num_speculative_tokens() +
                                             1);
-  engine_ = std::make_unique<LLMEngine>(target_engine_options, dist_manager_);
+  engine_ =
+      std::make_unique<TargetEngine>(target_engine_options, dist_manager_);
 
   if (use_draft_engine_) {
     // draft engine
+    // In vlm mtp case, we'd like to use llm backend instead of vlm backend for
+    // draft engine.
     runtime::Options draft_engine_options = options_;
     draft_engine_options.model_path(options_.draft_model_path().value_or(""))
         .devices(options.draft_devices())
+        .backend("llm")
         .num_decoding_tokens(1)
         .enable_speculative_decode(/*enable_speculative_decode=*/false)
         .enable_graph(/*enable_graph=*/false)
@@ -71,10 +89,21 @@ SpeculativeEngine::SpeculativeEngine(const runtime::Options& options,
 
 SuffixSpeculativeEngine::SuffixSpeculativeEngine(
     const runtime::Options& options)
-    : SpeculativeEngine(options, /*use_draft_engine=*/false) {}
+    : SpeculativeEngineBase<LLMEngine>(options, /*use_draft_engine=*/false) {}
 
-bool SpeculativeEngine::init(MasterStatus master_status) {
-  if (!init_model()) {
+SuffixVLMSpeculativeEngine::SuffixVLMSpeculativeEngine(
+    const runtime::Options& options)
+    : SpeculativeEngineBase<VLMEngine>(options, /*use_draft_engine=*/false) {}
+
+template <typename TargetEngine>
+runtime::DecodeGraphWarmupConfig
+SpeculativeEngineBase<TargetEngine>::decode_graph_warmup_config() const {
+  return engine_->decode_graph_warmup_config();
+}
+
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::init(MasterStatus master_status) {
+  if (!init_model(master_status)) {
     return false;
   }
 
@@ -85,8 +114,10 @@ bool SpeculativeEngine::init(MasterStatus master_status) {
   return true;
 }
 
-bool SpeculativeEngine::init_model() {
-  if (!engine_->init_model()) {
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::init_model(
+    MasterStatus master_status) {
+  if (!engine_->init_model(master_status)) {
     return false;
   }
 
@@ -97,27 +128,9 @@ bool SpeculativeEngine::init_model() {
       return false;
     }
 
-    // check if the tokenizers are compatible
-    const auto* draft_tokenizer = draft_engine_->tokenizer();
-    const auto* target_tokenizer = engine_->tokenizer();
-    if (draft_tokenizer->vocab_size() != target_tokenizer->vocab_size()) {
-      LOG(ERROR) << "draft and target tokenizers have different vocab sizes, "
-                    "draft vocab_size: "
-                 << draft_tokenizer->vocab_size()
-                 << ", target vocab_size: " << target_tokenizer->vocab_size();
-      return false;
-    }
-
-    const std::string test_text = "hello from xllm!";
-    std::vector<int32_t> draft_token_ids;
-    std::vector<int32_t> target_token_ids;
-    if (!draft_tokenizer->encode(test_text, &draft_token_ids) ||
-        !target_tokenizer->encode(test_text, &target_token_ids)) {
-      if (draft_token_ids != target_token_ids) {
-        LOG(ERROR) << "draft and target tokenizers are not compatible";
-        return false;
-      }
-    }
+    // Draft tokens are detokenized by the target, so the draft engine needs no
+    // tokenizer and no draft/target vocab-compatibility check (not universal;
+    // see llm_engine.cpp).
 
     // check if the max context length are the same
     const auto& draft_model_args = draft_engine_->model_args();
@@ -135,19 +148,66 @@ bool SpeculativeEngine::init_model() {
     }
   }
 
+  if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
+    engine_->init_eplb_manager();
+  }
   dtype_ = util::parse_dtype(model_args_.dtype(), options_.devices()[0]);
   return true;
 }
 
-bool SpeculativeEngine::allocate_kv_cache() {
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
   KVCacheCapacity target_kv_cache_cap = engine_->estimate_kv_cache_capacity();
+
+  // Defense-in-depth. The primary gate is in Master::Master, which rejects
+  // V4.1 speculative options before any engine is built; a library caller that
+  // constructs this engine directly still fails fast here. The check sits ahead
+  // of every early return so it covers all three speculative branches --
+  // external-draft MTP, embedded-eagle3, and Suffix -- instead of silently
+  // taking the C4/C128-only grouped accounting below. DeepSeek-V4.1 groups its
+  // KV cache as TOKEN (C1/C2), which that accounting does not recognize.
+  if (util::is_deepseek_v41_model_type(model_args_.model_type())) {
+    const bool native_musa =
+        Platform::is_musa() &&
+        util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
+    CHECK(SpeculativeConfig::is_v41_dspark_spec(
+        ModelConfig::get_instance().model_impl(),
+        options_.speculative_algorithm(),
+        native_musa))
+        << "Unsupported V4.1 speculative model implementation/algorithm";
+  }
 
   if (!use_draft_engine_) {
     return engine_->allocate_kv_cache(target_kv_cache_cap);
   }
 
+  // Some MLA Eagle3 targets keep the draft worker inside the target engine and
+  // allocate its full-attention KV cache with a separate shape. Do not compare
+  // that shape with the target MLA cache or allocate the external draft here.
+  if (should_skip_external_draft_kv_cache()) {
+    return engine_->allocate_kv_cache(target_kv_cache_cap);
+  }
+
   KVCacheCapacity draft_kv_cache_cap =
       draft_engine_->estimate_kv_cache_capacity();
+
+  if (target_kv_cache_cap.c4_count() > 0 ||
+      target_kv_cache_cap.c128_count() > 0) {
+    draft_kv_cache_cap.n_blocks() = target_kv_cache_cap.n_blocks();
+    return engine_->allocate_kv_cache(target_kv_cache_cap) &&
+           draft_engine_->allocate_kv_cache(draft_kv_cache_cap);
+  }
+
+  if (share_device_ && target_kv_cache_cap.kpool_tail_slot_size() > 0 &&
+      draft_kv_cache_cap.kpool_tail_slot_size() > 0) {
+    const SharedKPoolPlan plan =
+        plan_shared_kpool(std::move(target_kv_cache_cap),
+                          std::move(draft_kv_cache_cap),
+                          draft_engine_->model_args());
+    return engine_->allocate_kv_cache(plan.target) &&
+           draft_engine_->allocate_kv_cache(plan.draft);
+  }
+
   const int64_t kv_cache_size =
       std::min(target_kv_cache_cap.cache_size_in_bytes(),
                draft_kv_cache_cap.cache_size_in_bytes());
@@ -173,12 +233,32 @@ bool SpeculativeEngine::allocate_kv_cache() {
          draft_engine_->allocate_kv_cache(draft_kv_cache_cap);
 }
 
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::should_skip_external_draft_kv_cache()
+    const {
+  if (!use_draft_engine_ || draft_engine_ == nullptr) {
+    return false;
+  }
+  return uses_embedded_eagle3_draft(options_.speculative_algorithm(),
+                                    model_args_);
+}
+
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::
+    set_speculative_validate_time_predictor(
+        const SpeculativeProfileRegistry::ValidateTimePredictor& predictor) {
+  return engine_->set_speculative_validate_time_predictor(predictor);
+}
+
 // TODO: support dp batches later
-ForwardOutput SpeculativeEngine::step(std::vector<Batch>& batches) {
+template <typename TargetEngine>
+ForwardOutput SpeculativeEngineBase<TargetEngine>::step(
+    std::vector<Batch>& batches) {
   return engine_->step(batches);
 }
 
-int64_t SpeculativeEngine::calculate_kv_cache(
+template <typename TargetEngine>
+int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
     const KVCacheCapacity& target_kv_cache_cap,
     const KVCacheCapacity& draft_kv_cache_cap) const {
   CHECK_GT(target_kv_cache_cap.cache_size_in_bytes(), 0)
@@ -208,17 +288,9 @@ int64_t SpeculativeEngine::calculate_kv_cache(
   const int64_t draft_full_attention_slot_size =
       draft_kv_cache_cap.slot_size() + draft_kv_cache_cap.index_slot_size() +
       draft_kv_cache_cap.scale_slot_size();
-  CHECK_LE(draft_full_attention_slot_size, target_full_attention_slot_size)
-      << "draft full-attention kv cache slot size must not exceed target slot "
-         "size because the current speculative worker allocates draft KV "
-         "tensors with the target KVCacheShape";
-  // The current speculative worker allocates draft KV tensors with the
-  // target KVCacheShape, so draft physical allocation uses target slot size.
-  const int64_t draft_allocated_full_attention_slot_size =
-      target_full_attention_slot_size;
   CHECK_GT(target_full_attention_slot_size, 0)
       << "target full-attention kv cache slot size must be greater than 0";
-  CHECK_GT(draft_allocated_full_attention_slot_size, 0)
+  CHECK_GT(draft_full_attention_slot_size, 0)
       << "draft full-attention kv cache slot size must be greater than 0";
 
   const int64_t target_full_attention_layers =
@@ -226,11 +298,41 @@ int64_t SpeculativeEngine::calculate_kv_cache(
   // Draft model has no linear-attention layers in the current MTP/Eagle path.
   const int64_t draft_full_attention_layers = draft_kv_cache_cap.n_layers();
   const int64_t target_full_attention_block_size_in_bytes =
-      block_size * target_full_attention_layers *
-      target_full_attention_slot_size;
+      block_size * (target_full_attention_layers *
+                    (target_kv_cache_cap.slot_size() +
+                     target_kv_cache_cap.scale_slot_size())) +
+      target_kv_cache_cap.num_indexer_layers() *
+          target_kv_cache_cap.index_block_size();
+  // The draft KV cache is allocated from the draft's own KVCacheShape, so its
+  // per-block cost uses the draft's own slot size, which may exceed the
+  // target's (e.g. a full-attention draft against an MLA target). A standalone
+  // drafter replicates the whole context on every kv_split rank, so one logical
+  // draft block costs that many physical pages. Kept in lockstep with
+  // DraftModelSpecWorkerImpl::draft_replicated_block_pages() through the same
+  // SpeculativeConfig predicate.
+  const int32_t replicated_block_pages =
+      SpeculativeConfig::draft_replicated_block_pages(
+          options_.speculative_algorithm(),
+          ParallelConfig::get_instance().kv_split_size_effective());
   const int64_t draft_full_attention_block_size_in_bytes =
-      block_size * draft_full_attention_layers *
-      draft_allocated_full_attention_slot_size;
+      replicated_block_pages *
+      (block_size * (draft_full_attention_layers *
+                     (draft_kv_cache_cap.slot_size() +
+                      draft_kv_cache_cap.scale_slot_size())) +
+       draft_kv_cache_cap.num_indexer_layers() *
+           draft_kv_cache_cap.index_block_size());
+  const int32_t layerwise_split_size =
+      options_.is_draft_engine()
+          ? 1
+          : ParallelConfig::get_instance().layerwise_split_size();
+  if (layerwise_split_size > 1) {
+    return estimate_layerwise_split_block_count(
+        model_args_,
+        layerwise_split_size,
+        target_kv_cache_cap,
+        cache_size_in_bytes - linear_cache_size_in_bytes,
+        draft_full_attention_block_size_in_bytes);
+  }
   const int64_t full_attention_block_size_in_bytes =
       target_full_attention_block_size_in_bytes +
       draft_full_attention_block_size_in_bytes;
@@ -241,56 +343,77 @@ int64_t SpeculativeEngine::calculate_kv_cache(
          full_attention_block_size_in_bytes;
 }
 
-void SpeculativeEngine::update_last_step_result(std::vector<Batch>& batch) {
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::update_last_step_result(
+    std::vector<Batch>& batch) {
   engine_->update_last_step_result(batch);
 }
 
-std::vector<int64_t> SpeculativeEngine::get_active_activation_memory() const {
+template <typename TargetEngine>
+std::vector<int64_t>
+SpeculativeEngineBase<TargetEngine>::get_active_activation_memory() const {
   return engine_->get_active_activation_memory();
 }
 
-bool SpeculativeEngine::pull_kv_blocks(
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::pull_kv_blocks(
     const int32_t src_dp_size,
     const int32_t src_dp_rank,
     const std::vector<uint64_t>& src_cluster_ids,
     const std::vector<std::string>& src_addrs,
-    const std::vector<uint64_t>& src_blocks,
     const int32_t dst_dp_rank,
-    const std::vector<uint64_t>& dst_blocks,
-    const std::vector<uint64_t>& src_linear_state_ids,
-    const std::vector<uint64_t>& dst_linear_state_ids) {
+    const std::vector<KVTransferMapping>& mappings) {
   return engine_->pull_kv_blocks(src_dp_size,
                                  src_dp_rank,
                                  src_cluster_ids,
                                  src_addrs,
-                                 src_blocks,
                                  dst_dp_rank,
-                                 dst_blocks,
-                                 src_linear_state_ids,
-                                 dst_linear_state_ids);
+                                 mappings);
 };
 
-void SpeculativeEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,
-                                       std::vector<std::string>& addrs,
-                                       std::vector<uint16_t>& ports) {
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::get_cache_info(
+    std::vector<uint64_t>& cluster_ids,
+    std::vector<std::string>& addrs,
+    std::vector<uint16_t>& ports) {
   engine_->get_cache_info(cluster_ids, addrs, ports);
 };
 
-bool SpeculativeEngine::link_cluster(const std::vector<uint64_t>& cluster_ids,
-                                     const std::vector<std::string>& addrs,
-                                     const std::vector<uint16_t>& ports,
-                                     const int32_t src_dp_size,
-                                     const int32_t src_kv_split_size) {
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::link_cluster(
+    const std::vector<uint64_t>& cluster_ids,
+    const std::vector<std::string>& addrs,
+    const std::vector<uint16_t>& ports,
+    const int32_t src_dp_size,
+    const int32_t src_kv_split_size) {
   return engine_->link_cluster(
       cluster_ids, addrs, ports, src_dp_size, src_kv_split_size);
 };
 
-bool SpeculativeEngine::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
-                                       const std::vector<std::string>& addrs,
-                                       const std::vector<uint16_t>& ports,
-                                       const int32_t src_dp_size,
-                                       const int32_t src_kv_split_size) {
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::unlink_cluster(
+    const std::vector<uint64_t>& cluster_ids,
+    const std::vector<std::string>& addrs,
+    const std::vector<uint16_t>& ports,
+    const int32_t src_dp_size,
+    const int32_t src_kv_split_size) {
   return engine_->unlink_cluster(
       cluster_ids, addrs, ports, src_dp_size, src_kv_split_size);
 };
+
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::start_profile() {
+  CHECK(engine_ != nullptr) << "target engine is not initialized";
+  return engine_->start_profile();
+}
+
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::stop_profile() {
+  CHECK(engine_ != nullptr) << "target engine is not initialized";
+  return engine_->stop_profile();
+}
+
+template class SpeculativeEngineBase<LLMEngine>;
+template class SpeculativeEngineBase<VLMEngine>;
+
 }  // namespace xllm

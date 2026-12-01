@@ -1,11 +1,11 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -24,6 +24,7 @@ limitations under the License.
 #include <cstring>
 #include <opencv2/opencv.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "api_service/call.h"
@@ -95,15 +96,17 @@ void encode_wav(const torch::Tensor& samples,
 DiTRequest::DiTRequest(const std::string& request_id,
                        const std::string& x_request_id,
                        const std::string& x_request_time,
-                       const DiTRequestState& state,
+                       DiTRequestState state,
                        const std::string& service_request_id,
-                       const std::string& source_xservice_addr)
+                       const std::string& source_xservice_addr,
+                       RateLimiter* rate_limiter)
     : RequestBase(request_id,
                   x_request_id,
                   x_request_time,
                   service_request_id,
-                  source_xservice_addr),
-      state_(state) {}
+                  source_xservice_addr,
+                  rate_limiter),
+      state_(std::move(state)) {}
 
 bool DiTRequest::finished() const { return true; }
 
@@ -114,15 +117,143 @@ void DiTRequest::log_statistic(double total_latency) {
             << "total_latency: " << total_latency * 1000 << "ms";
 }
 
-void DiTRequest::handle_forward_output(torch::Tensor output) {
-  // Pipeline already chunks by batch size along dim 0 before calling here.
-  // For image models, also split by num_images_per_prompt.
-  // For video models, split by num_images_per_prompt * num_videos_per_prompt.
-  // For audio models, num_images_per_prompt defaults to 1 so this is a no-op.
-  const int32_t count =
-      static_cast<int32_t>(state_.generation_params().num_images_per_prompt *
-                           state_.generation_params().num_videos_per_prompt);
-  output_.tensors = torch::chunk(output, count);
+void DiTRequest::update_connection_status() {
+  if (!state_.call().has_value()) {
+    return;
+  }
+  Call* call = state_.call().value();
+  if (call == nullptr || !call->is_disconnected()) {
+    return;
+  }
+  set_cancel();
+}
+
+void DiTRequest::handle_forward_output(torch::Tensor output,
+                                       torch::Tensor audio_output) {
+  int32_t output_count = 1;
+  switch (state_.request_kind()) {
+    case DiTRequestKind::kImage:
+      output_count = state_.generation_params().num_images_per_prompt;
+      break;
+    case DiTRequestKind::kVideo:
+      output_count = state_.generation_params().num_videos_per_prompt;
+      break;
+    case DiTRequestKind::kAudio:
+      break;
+    case DiTRequestKind::kText:
+      LOG(FATAL) << "Text request must not contain tensor output";
+  }
+  output_.tensors = torch::chunk(output, output_count);
+  if (audio_output.defined()) {
+    output_.audio_tensors = torch::chunk(
+        audio_output, static_cast<int32_t>(output_.tensors.size()));
+  }
+}
+
+void DiTRequest::handle_forward_text_output(const std::string& text) {
+  output_.text_output.push_back(text);
+}
+
+std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
+  const DiTGenerationParams& params = state_.generation_params();
+  CHECK_EQ(output_.tensors.size(), params.num_images_per_prompt);
+
+  std::vector<DiTGenerationOutput> outputs;
+  outputs.reserve(output_.tensors.size());
+  OpenCVImageEncoder encoder;
+  for (size_t index = 0; index < output_.tensors.size(); ++index) {
+    torch::Tensor tensor = output_.tensors[index]
+                               .squeeze(0)
+                               .cpu()
+                               .to(torch::kFloat32)
+                               .contiguous();
+    CHECK_EQ(tensor.dim(), 3);
+    DiTGenerationOutput output;
+    output.index = index;
+    output.seed = params.seed;
+    output.seed_is_set = params.seed_is_set;
+    output.height = params.height;
+    output.width = params.width;
+    CHECK(encoder.encode(tensor, output.image));
+    outputs.emplace_back(std::move(output));
+  }
+  return outputs;
+}
+
+std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
+  const DiTGenerationParams& params = state_.generation_params();
+  CHECK_EQ(output_.tensors.size(), params.num_videos_per_prompt);
+  CHECK(output_.audio_tensors.empty() ||
+        output_.audio_tensors.size() == output_.tensors.size());
+
+  std::vector<DiTGenerationOutput> outputs;
+  outputs.reserve(output_.tensors.size());
+  for (size_t index = 0; index < output_.tensors.size(); ++index) {
+    torch::Tensor tensor = output_.tensors[index].squeeze(0).cpu();
+    if (tensor.scalar_type() != torch::kUInt8) {
+      tensor = tensor.to(torch::kFloat32);
+    }
+    tensor = tensor.contiguous();
+    CHECK_EQ(tensor.dim(), 4);
+    DiTGenerationOutput output;
+    output.index = index;
+    output.seed = params.seed;
+    output.seed_is_set = params.seed_is_set;
+    output.height = static_cast<int32_t>(tensor.size(2));
+    output.width = static_cast<int32_t>(tensor.size(3));
+    output.num_frames = static_cast<int32_t>(tensor.size(0));
+    output.video_fps = params.video_fps;
+    FFmpegVideoEncoder encoder;
+    if (output_.audio_tensors.empty()) {
+      CHECK(encoder.encode(tensor, params.video_fps, "mp4", output.video));
+    } else {
+      torch::Tensor audio = output_.audio_tensors[index]
+                                .squeeze(0)
+                                .cpu()
+                                .to(torch::kFloat32)
+                                .contiguous();
+      CHECK(encoder.encode(tensor,
+                           audio,
+                           params.video_fps,
+                           params.audio_sampling_rate,
+                           "mp4",
+                           output.video));
+    }
+    outputs.emplace_back(std::move(output));
+  }
+  return outputs;
+}
+
+std::vector<DiTGenerationOutput> DiTRequest::generate_audio_outputs() const {
+  CHECK_EQ(output_.tensors.size(), 1u);
+  const DiTGenerationParams& params = state_.generation_params();
+  torch::Tensor samples = output_.tensors[0]
+                              .squeeze(0)
+                              .cpu()
+                              .to(torch::kFloat32)
+                              .flatten()
+                              .contiguous();
+  DiTGenerationOutput output;
+  output.index = 0;
+  output.seed = params.seed;
+  output.seed_is_set = params.seed_is_set;
+  encode_wav(samples, params.audio_sampling_rate, output.audio);
+  return {std::move(output)};
+}
+
+std::vector<DiTGenerationOutput> DiTRequest::generate_text_outputs() const {
+  const DiTGenerationParams& params = state_.generation_params();
+  std::vector<DiTGenerationOutput> outputs;
+  outputs.reserve(output_.text_output.size());
+  for (size_t index = 0; index < output_.text_output.size(); ++index) {
+    DiTGenerationOutput output;
+    output.index = index;
+    output.seed = params.seed;
+    output.seed_is_set = params.seed_is_set;
+    output.text = output_.text_output[index];
+    outputs.emplace_back(std::move(output));
+  }
+  return outputs;
 }
 
 const DiTRequestOutput DiTRequest::generate_output() {
@@ -131,47 +262,22 @@ const DiTRequestOutput DiTRequest::generate_output() {
   output.service_request_id = service_request_id_;
   output.status = Status(StatusCode::OK);
   output.finished = finished();
-  output.cancelled = false;
+  output.cancelled = cancelled();
 
-  const bool is_audio =
-      !output_.tensors.empty() && output_.tensors[0].dim() <= 2;
-
-  DiTGenerationOutput result;
-  result.seed = state_.generation_params().seed;
-  if (!is_audio) {
-    result.height = state_.generation_params().height;
-    result.width = state_.generation_params().width;
+  switch (state_.request_kind()) {
+    case DiTRequestKind::kImage:
+      output.outputs = generate_image_outputs();
+      break;
+    case DiTRequestKind::kVideo:
+      output.outputs = generate_video_outputs();
+      break;
+    case DiTRequestKind::kAudio:
+      output.outputs = generate_audio_outputs();
+      break;
+    case DiTRequestKind::kText:
+      output.outputs = generate_text_outputs();
+      break;
   }
-
-  const int32_t count =
-      static_cast<int32_t>(state_.generation_params().num_images_per_prompt *
-                           state_.generation_params().num_videos_per_prompt);
-  OpenCVImageEncoder image_encoder;
-  FFmpegVideoEncoder video_encoder;
-  for (size_t idx = 0; idx < count; ++idx) {
-    torch::Tensor output_tensor =
-        output_.tensors[idx].squeeze(0).cpu().to(torch::kFloat32).contiguous();
-    if (is_audio) {
-      torch::Tensor samples = output_tensor.flatten().contiguous();
-      encode_wav(samples,
-                 state_.generation_params().audio_sampling_rate,
-                 result.audio);
-    } else if (output_tensor.dim() == 4 ||
-               state_.generation_params().force_video_output) {
-      video_encoder.encode(output_tensor,
-                           state_.generation_params().video_fps,
-                           "mp4",
-                           result.image);
-      result.num_frames = output_tensor.dim() == 4
-                              ? static_cast<int32_t>(output_tensor.size(0))
-                              : 0;
-      result.video_fps = state_.generation_params().video_fps;
-    } else {
-      image_encoder.encode(output_tensor, result.image);
-    }
-    output.outputs.push_back(result);
-  }
-
   return output;
 }
 

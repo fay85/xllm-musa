@@ -1,10 +1,10 @@
-/* Copyright 2025 The xLLM Authors. All Rights Reserved.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,7 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -33,27 +33,110 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/mtp_utils.h"
+#include "core/framework/speculative/speculative_profile_registry.h"
 #include "framework/batch/batch_factory.h"
 #include "framework/request/request_state.h"
+#include "platform/platform.h"
+#include "runtime/acl_graph_bucket_policy.h"
 #include "scheduler/profile/graph_warmup.h"
 #include "util/rec_model_utils.h"
 #include "util/utils.h"
 
 namespace xllm {
 
+std::vector<int32_t> build_step_time_profile_batch_sizes(
+    int32_t max_seqs_per_batch) {
+  CHECK_GT(max_seqs_per_batch, 0);
+  constexpr int32_t kLegacyMaxProfileBatchSize = 23;
+  const int32_t max_profile_batch_size =
+      std::min(max_seqs_per_batch, kLegacyMaxProfileBatchSize);
+  std::vector<int32_t> batch_sizes;
+  batch_sizes.reserve(max_profile_batch_size / 2 + 2);
+  for (int32_t batch_size = 1; batch_size <= max_profile_batch_size;
+       batch_size += 2) {
+    batch_sizes.push_back(batch_size);
+  }
+  if (batch_sizes.back() != max_profile_batch_size) {
+    batch_sizes.push_back(max_profile_batch_size);
+  }
+  return batch_sizes;
+}
+
+int32_t warmup_decode_seq_len(bool fia_enabled, int32_t max_context_len) {
+  // FIA decode graphs refresh dynamic host parameters before every replay and
+  // run captures beyond the default 16 decode sequence lengths, so warmup
+  // measures capacity with the FIA warmup bound to keep measured memory and
+  // the final warmup batch capacity consistent with real captures.
+  constexpr int32_t kDefaultWarmupDecodeSeqLen = 16;
+  constexpr int32_t kFiaWarmupDecodeSeqLen = 2048;
+  return std::min(
+      fia_enabled ? kFiaWarmupDecodeSeqLen : kDefaultWarmupDecodeSeqLen,
+      max_context_len);
+}
+
+namespace {
+
+int32_t decode_warmup_token_bucket(const DecodeGraphWarmupPlan& plan,
+                                   int32_t global_batch_size,
+                                   int32_t dp_size) {
+  CHECK_GT(global_batch_size, 0);
+  CHECK_GT(dp_size, 0);
+  CHECK_GT(plan.warmup_config.num_decoding_tokens, 0);
+  const int32_t local_sequence_batch_size =
+      (global_batch_size + dp_size - 1) / dp_size;
+  const int64_t num_token_rows =
+      static_cast<int64_t>(local_sequence_batch_size) *
+      plan.warmup_config.num_decoding_tokens;
+  return static_cast<int32_t>(runtime::get_decode_graph_token_bucket(
+      num_token_rows, plan.warmup_config.enable_graph_mode_decode_no_padding));
+}
+
+}  // namespace
+
 ProfileManager::ProfileManager(Engine* engine, const Options& options)
     : options_(options), engine_(engine) {
   CHECK(engine_ != nullptr);
+  int32_t max_decode_batch_size = options_.max_seqs_per_batch();
+  const int32_t max_concurrent_requests =
+      ::xllm::ServiceConfig::get_instance().max_concurrent_requests();
+  if (max_concurrent_requests > 0) {
+    max_decode_batch_size =
+        std::min(max_decode_batch_size, max_concurrent_requests);
+  }
+  if (Platform::is_npu()) {
+    max_decode_batch_size =
+        static_cast<int32_t>(npu::acl_graph_max_global_batch_size(
+            static_cast<uint32_t>(std::max<int32_t>(1, max_decode_batch_size)),
+            static_cast<uint32_t>(
+                std::max<int32_t>(1,
+                                  ::xllm::ExecutionConfig::get_instance()
+                                      .acl_graph_decode_batch_size_limit())),
+            static_cast<uint32_t>(std::max<int32_t>(1, options_.dp_size()))));
+  }
+  decode_graph_warmup_plan_ =
+      build_decode_graph_warmup_plan(engine_->decode_graph_warmup_config(),
+                                     max_decode_batch_size,
+                                     options_.dp_size());
   block_manager_pool_ = engine_->block_manager_pool();
   CHECK(block_manager_pool_ != nullptr);
   prefill_time_predictor_ = std::make_unique<TimePredictor>(
       options.enable_profile_kv_blocks(), true /*is_prefill*/);
   decode_time_predictor_ = std::make_unique<TimePredictor>(
       options.enable_profile_kv_blocks(), false /*is_prefill*/);
+  speculative_validate_time_predictor_ = std::make_unique<TimePredictor>(
+      options.enable_profile_kv_blocks(), false /*is_prefill*/);
   if (options.enable_profile_step_time()) {
     LOG(INFO) << "Starting profiliing step time.";
     profile_step_time(false);
+    // The validate-time predictor is only consumed by the adaptive
+    // speculative controller, so skip the whole prefix/query/batch sweep
+    // unless adaptive speculative decode is actually enabled.
+    if (should_profile_speculative_validate()) {
+      profile_speculative_validate_time();
+    }
     // test accuracy
     // eval_sequence_latency_prediction();
     // eval_batch_latency_prediction("only_prefill");
@@ -68,10 +151,21 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
   // prediction.
 
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU)
-  // Warmup ACL graph executor if enabled
-  if (::xllm::ExecutionConfig::get_instance().enable_graph()) {
-    if (!is_rec_multi_round_mode()) {
-      warmup_for_graph();
+  if (!is_rec_multi_round_mode()) {
+    const auto& execution_config = ::xllm::ExecutionConfig::get_instance();
+    if (execution_config.enable_graph()) {
+      if (execution_config.disable_graph_warmup()) {
+        LOG(INFO) << "Graph warmup disabled by execution config; graphs will "
+                     "be captured lazily from real requests";
+      } else {
+        warmup_for_graph();
+      }
+#if defined(USE_NPU)
+    } else if (options_.instance_role() == InstanceRole::DECODE) {
+      LOG(INFO) << "Skipping eager warmup for decode-only instance";
+    } else {
+      warmup_for_eager();
+#endif
     }
   }
 #endif
@@ -339,12 +433,13 @@ void ProfileManager::profile_step_time(bool if_dump_to_file) {
   // decode time profile
 
   std::vector<std::tuple<int32_t, int32_t, double>> time_profiling_data;
-  int32_t max_batch_size = 25;
   // for (int32_t token_length = profile_max_prompt_length; token_length >
   // 1;token_length >>= 1)
+  const std::vector<int32_t> profile_batch_sizes =
+      build_step_time_profile_batch_sizes(options_.max_seqs_per_batch());
   for (int32_t token_length = 2; token_length < profile_max_prompt_length;
        token_length += profile_length_step_) {
-    for (int32_t batch_size = 1; batch_size < max_batch_size; batch_size += 2) {
+    for (int32_t batch_size : profile_batch_sizes) {
       double latency_mean = 0;
       for (int32_t k = 0; k < profile_count_per_step_; k++) {
         latency_mean += run_request(token_length, token_length - 1, batch_size);
@@ -370,6 +465,162 @@ void ProfileManager::train_prefill_time_predictor(
 void ProfileManager::train_decode_time_predictor(
     std::vector<std::tuple<int32_t, int32_t, double>> time_profiling_data) {
   decode_time_predictor_->fit_for_decode(time_profiling_data);
+}
+
+void ProfileManager::train_speculative_validate_time_predictor(
+    const std::vector<std::tuple<int32_t, int32_t, int32_t, double>>&
+        time_profiling_data) {
+  if (time_profiling_data.empty()) {
+    return;
+  }
+
+  // The least-squares fit + error metrics + coefficient sanitization live in
+  // TimePredictor (shared with the prefill/decode predictors). Here we only
+  // map the fitted coefficients into the registry struct and publish them.
+  speculative_validate_time_predictor_->fit_for_speculative_validate(
+      time_profiling_data);
+  const std::vector<double> coefficients =
+      speculative_validate_time_predictor_->get_coefficients();
+  CHECK_EQ(coefficients.size(), 3u)
+      << "speculative validate predictor must have 3 coefficients";
+
+  SpeculativeProfileRegistry::ValidateTimePredictor predictor;
+  predictor.intercept_ms = coefficients[0];
+  predictor.query_token_ms = coefficients[1];
+  predictor.query_prefix_ms = coefficients[2];
+  // Broadcast to workers FIRST, then commit locally. Workers gate the
+  // adaptive path on their own SpeculativeProfileRegistry, so any rank
+  // that misses the predictor will diverge from ranks that received it:
+  // one side runs adaptive (per-seq variable validate width), the other
+  // runs static, which corrupts collectives and shape assumptions.
+  // Treat broadcast failure as fatal for the adaptive path and leave the
+  // registry unset so every rank consistently falls back to static.
+  if (!engine_->set_speculative_validate_time_predictor(predictor)) {
+    LOG(ERROR)
+        << "Failed to broadcast speculative validate predictor to workers. "
+        << "Disabling adaptive speculative decode on all ranks to avoid "
+        << "cross-rank divergence.";
+    SpeculativeProfileRegistry::get_instance().reset_validate_time_predictor();
+    return;
+  }
+  SpeculativeProfileRegistry::get_instance().set_validate_time_predictor(
+      predictor);
+}
+
+bool ProfileManager::should_profile_speculative_validate() const {
+  // The validate-time predictor is only consumed by the adaptive speculative
+  // controller: it needs adaptive explicitly enabled, more than one
+  // speculative token to prune, and a supported algorithm
+  // (MTP / DFlash / DSpark). Otherwise the prefix/query/batch sweep is wasted
+  // startup time.
+  const SpeculativeConfig& speculative_config =
+      ::xllm::SpeculativeConfig::get_instance();
+  const std::string& speculative_algorithm =
+      speculative_config.speculative_algorithm();
+  const bool is_supported_algo =
+      SpeculativeConfig::is_mtp_algorithm(speculative_algorithm) ||
+      SpeculativeConfig::is_block_diffusion_algorithm(speculative_algorithm);
+  return speculative_config.enable_adaptive_speculative_decode() &&
+         speculative_config.num_speculative_tokens() > 1 && is_supported_algo;
+}
+
+void ProfileManager::profile_speculative_validate_time() {
+  // The adaptive gate lives at the call site (should_profile_speculative_
+  // validate); guard here too so a direct call cannot profile a config the
+  // adaptive controller would never consume.
+  if (!should_profile_speculative_validate()) {
+    return;
+  }
+  const SpeculativeConfig& speculative_config =
+      ::xllm::SpeculativeConfig::get_instance();
+  const std::string& speculative_algorithm =
+      speculative_config.speculative_algorithm();
+  LOG(INFO) << "Starting speculative validate profile for "
+            << speculative_algorithm << ", "
+            << "adaptive_enabled="
+            << speculative_config.enable_adaptive_speculative_decode();
+
+  auto& model_args = engine_->model_args();
+  const int32_t max_context_len = model_args.max_position_embeddings();
+  const int32_t profile_max_prompt_length =
+      std::min(max_context_len, options_.profile_max_prompt_length());
+  if (profile_max_prompt_length <= 16) {
+    LOG(WARNING)
+        << "Skip speculative validate profile because prompt length is too "
+        << "small: " << profile_max_prompt_length;
+    return;
+  }
+
+  const int32_t max_query_len =
+      std::min<int32_t>(speculative_config.num_speculative_tokens() + 1, 10);
+  const int32_t max_batch_size =
+      std::min<int32_t>(options_.max_seqs_per_batch(), 256);
+  std::vector<int32_t> query_lens;
+  query_lens.push_back(1);
+  if (max_query_len > 2) {
+    query_lens.push_back((max_query_len + 1) / 2);
+  }
+  if (max_query_len > 1) {
+    query_lens.push_back(max_query_len);
+  }
+  query_lens.erase(std::unique(query_lens.begin(), query_lens.end()),
+                   query_lens.end());
+
+  constexpr int32_t kMaxProfileBatchSize = 32;
+  std::vector<int32_t> candidate_batch_sizes = {1, 16, 32};
+  std::vector<int32_t> batch_sizes;
+  for (const int32_t batch_size : candidate_batch_sizes) {
+    if (batch_size <= max_batch_size && batch_size <= kMaxProfileBatchSize) {
+      batch_sizes.push_back(batch_size);
+    }
+  }
+  if (batch_sizes.empty()) {
+    batch_sizes.push_back(std::min<int32_t>(
+        std::max<int32_t>(max_batch_size, 1), kMaxProfileBatchSize));
+  }
+
+  std::vector<int32_t> prefix_lens;
+  prefix_lens.push_back(profile_max_prompt_length);
+  if (profile_max_prompt_length >= 64) {
+    prefix_lens.push_back(profile_max_prompt_length / 4);
+  }
+  prefix_lens.push_back(16);
+  for (int32_t& prefix_len : prefix_lens) {
+    prefix_len = std::clamp(prefix_len, 16, profile_max_prompt_length);
+  }
+  std::sort(prefix_lens.begin(), prefix_lens.end());
+  prefix_lens.erase(std::unique(prefix_lens.begin(), prefix_lens.end()),
+                    prefix_lens.end());
+
+  std::vector<std::tuple<int32_t, int32_t, int32_t, double>>
+      time_profiling_data;
+  const int32_t total_blocks =
+      static_cast<int32_t>(block_manager_pool_->num_blocks());
+  const auto block_size = block_manager_pool_->options().block_size();
+  for (const int32_t prefix_len : prefix_lens) {
+    for (const int32_t query_len : query_lens) {
+      for (const int32_t batch_size : batch_sizes) {
+        const int32_t token_length = prefix_len + query_len;
+        const int32_t blocks_per_seq =
+            (prefix_len + block_size - 1) / block_size +
+            (token_length + block_size - 1) / block_size;
+        if (batch_size * blocks_per_seq > total_blocks * 9 / 10) {
+          continue;
+        }
+        double latency_mean = 0.0;
+        for (int32_t k = 0; k < profile_count_per_step_; ++k) {
+          latency_mean += run_request(token_length, prefix_len, batch_size);
+        }
+        latency_mean /= static_cast<double>(profile_count_per_step_);
+        LOG(INFO) << "[spec_validate_profile] batch=" << batch_size
+                  << " query_len=" << query_len << " prefix_len=" << prefix_len
+                  << " latency_ms=" << latency_mean;
+        time_profiling_data.emplace_back(
+            batch_size, query_len, prefix_len, latency_mean);
+      }
+    }
+  }
+  train_speculative_validate_time_predictor(time_profiling_data);
 }
 
 // ----------------------predict step time-----------------------
@@ -583,7 +834,8 @@ double ProfileManager::predict_copy_blocks_time(
 
 std::shared_ptr<Request> ProfileManager::generate_single_request(
     int32_t token_length,
-    int32_t prefix_length) {
+    int32_t prefix_length,
+    bool is_graph_warmup) {
   auto& model_args = engine_->model_args();
   int32_t vocab_size = model_args.vocab_size();
   int32_t eos_token_id = model_args.eos_token_id();
@@ -603,11 +855,12 @@ std::shared_ptr<Request> ProfileManager::generate_single_request(
 
   RequestState req_state(token_ids);
   req_state.enable_schedule_overlap = options_.enable_schedule_overlap();
+  req_state.is_graph_warmup = is_graph_warmup;
   auto request = std::make_shared<Request>(
       /*request_id=*/next_warmup_request_id(),
       /*x_request_id=*/"",
       /*x_request_time=*/"",
-      req_state);
+      std::move(req_state));
 
   // TODO: better disable prefix cache
   if (prefix_length > 0) {
@@ -630,7 +883,22 @@ std::shared_ptr<Request> ProfileManager::generate_single_request(
 
 std::shared_ptr<Request> ProfileManager::generate_single_decode_request(
     int32_t total_length,
-    std::optional<int32_t> dp_rank) {
+    std::optional<int32_t> dp_rank,
+    bool is_graph_warmup) {
+  std::shared_ptr<Request> request = try_generate_single_decode_request(
+      total_length, dp_rank, is_graph_warmup);
+  if (request == nullptr) {
+    LOG(FATAL) << "Profiling decode step time failed! Not enough blocks, total "
+                  "length: "
+               << total_length;
+  }
+  return request;
+}
+
+std::shared_ptr<Request> ProfileManager::try_generate_single_decode_request(
+    int32_t total_length,
+    std::optional<int32_t> dp_rank,
+    bool is_graph_warmup) {
   CHECK_GT(total_length, 1) << "Decode profiling requires total_length > 1.";
 
   auto& model_args = engine_->model_args();
@@ -653,19 +921,23 @@ std::shared_ptr<Request> ProfileManager::generate_single_decode_request(
 
   RequestState req_state(prompt_token_ids);
   req_state.enable_schedule_overlap = options_.enable_schedule_overlap();
+  req_state.is_graph_warmup = is_graph_warmup;
   const int32_t num_speculative_tokens =
-      ::xllm::SpeculativeConfig::get_instance().num_speculative_tokens();
+      decode_graph_warmup_plan_.warmup_config.num_speculative_tokens;
+  const int64_t num_decoding_tokens =
+      decode_graph_warmup_plan_.warmup_config.num_decoding_tokens;
+  CHECK_GT(num_decoding_tokens, 0);
   size_t seq_capacity = static_cast<size_t>(total_length) +
-                        static_cast<size_t>(num_speculative_tokens) + 1;
+                        static_cast<size_t>(num_decoding_tokens);
   if (options_.enable_schedule_overlap()) {
-    seq_capacity += static_cast<size_t>(num_speculative_tokens) + 1;
+    seq_capacity += static_cast<size_t>(num_decoding_tokens);
   }
   req_state.seq_capacity = seq_capacity;
   auto request = std::make_shared<Request>(
       /*request_id=*/next_warmup_request_id(),
       /*x_request_id=*/"",
       /*x_request_time=*/"",
-      req_state);
+      std::move(req_state));
 
   auto* sequence = request->sequences()[0].get();
   if (dp_rank.has_value()) {
@@ -675,9 +947,7 @@ std::shared_ptr<Request> ProfileManager::generate_single_decode_request(
   }
   if (!block_manager_pool_->BlockManagerPool::allocate(sequence,
                                                        seq_capacity)) {
-    LOG(FATAL) << "Profiling decode step time failed! Not enough blocks, total "
-                  "length: "
-               << total_length;
+    return nullptr;
   }
   sequence->kv_state().incr_kv_cache_tokens_num(prompt_length);
 
@@ -691,14 +961,9 @@ std::shared_ptr<Request> ProfileManager::generate_single_decode_request(
   // per-token decode state. Inject a placeholder bootstrap embedding so the
   // synthetic warmup/profile request takes the same bootstrap path as a real
   // disagg PD decode request instead of reading stale recycled decode state.
-  int64_t target_context_size = model_args.hidden_size();
-  if (util::is_deepseek_v4_model_type(model_args.model_type())) {
-    CHECK_GT(model_args.hc_mult(), 0)
-        << "DeepSeek-V4 graph warmup requires a positive HC multiplier";
-    target_context_size *= model_args.hc_mult();
-  }
+  const int64_t bootstrap_width = mtp_hidden_state_width(model_args);
   prepare_warmup_decode_sequence(
-      sequence, target_context_size, num_speculative_tokens);
+      sequence, bootstrap_width, num_speculative_tokens);
 
   CHECK(sequence->stage() == SequenceStage::DECODE)
       << "Decode profiling request is not in DECODE stage. total_length: "
@@ -711,11 +976,38 @@ std::shared_ptr<Request> ProfileManager::generate_single_decode_request(
   return request;
 }
 
+int32_t ProfileManager::measure_graph_decode_capacity(
+    int32_t configured_max_seqs,
+    int32_t total_length) {
+  CHECK_GT(configured_max_seqs, 0);
+  CHECK_GT(total_length, 1);
+  CHECK_GT(options_.dp_size(), 0);
+
+  std::vector<std::shared_ptr<Request>> requests;
+  requests.reserve(static_cast<size_t>(configured_max_seqs));
+  for (int32_t index = 0; index < configured_max_seqs; ++index) {
+    const int32_t dp_rank = index % options_.dp_size();
+    std::shared_ptr<Request> request =
+        try_generate_single_decode_request(total_length, dp_rank);
+    if (request == nullptr) {
+      break;
+    }
+    requests.emplace_back(std::move(request));
+  }
+
+  const int32_t allocatable_sequences = static_cast<int32_t>(requests.size());
+  for (const std::shared_ptr<Request>& request : requests) {
+    request->sequences()[0]->reset();
+  }
+  return allocatable_sequences;
+}
+
 // collect the latency of each step
 double ProfileManager::run_request(int32_t token_length,
                                    int32_t prefix_length,
                                    int32_t batch_size,
-                                   int32_t extra_token_length) {
+                                   int32_t extra_token_length,
+                                   bool is_graph_warmup) {
   CHECK(token_length >= prefix_length);
   std::vector<Sequence*> sequences;
   std::vector<size_t> sequences_budget;
@@ -724,11 +1016,11 @@ double ProfileManager::run_request(int32_t token_length,
   sequences_budget.reserve(batch_size);
   requests.reserve(batch_size);
 
-  // batch sequences with the same kv cahce and token length
+  // batch sequences with the same kv cache and token length
   for (int32_t i = 0; i < batch_size; i++) {
     // generate random token ids and request
     std::shared_ptr<Request> request =
-        generate_single_request(token_length, prefix_length);
+        generate_single_request(token_length, prefix_length, is_graph_warmup);
     requests.emplace_back(request);
     sequences.emplace_back(request->sequences()[0].get());
     sequences_budget.emplace_back(token_length - prefix_length);
@@ -737,7 +1029,7 @@ double ProfileManager::run_request(int32_t token_length,
   // budget profiling
   if (extra_token_length > 0) {
     std::shared_ptr<Request> request =
-        generate_single_request(token_length, prefix_length);
+        generate_single_request(token_length, prefix_length, is_graph_warmup);
     requests.emplace_back(request);
     sequences.emplace_back(request->sequences()[0].get());
     sequences_budget.emplace_back(token_length - prefix_length);
@@ -753,8 +1045,7 @@ double ProfileManager::run_request(int32_t token_length,
   }
   double latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
   for (auto& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
+    request->sequences()[0]->reset();
   }
 
   return latency;
@@ -772,7 +1063,7 @@ double ProfileManager::run_request(
   sequences_budget.reserve(token_length_vec.size());
   requests.reserve(token_length_vec.size());
 
-  // batch sequences with the same kv cahce and token length
+  // batch sequences with the same kv cache and token length
   for (int32_t i = 0; i < token_length_vec.size(); i++) {
     // generate random token ids and request
     int32_t token_length = token_length_vec[i];
@@ -796,8 +1087,7 @@ double ProfileManager::run_request(
   }
   double latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
   for (auto& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
+    request->sequences()[0]->reset();
   }
 
   return latency;
@@ -828,8 +1118,7 @@ double ProfileManager::run_decode_request(
   }
   double latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
   for (auto& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
+    request->sequences()[0]->reset();
   }
 
   return latency;
@@ -848,8 +1137,8 @@ double ProfileManager::run_graph_decode_request(
 
   for (size_t i = 0; i < total_length_vec.size(); ++i) {
     int32_t dp_rank = static_cast<int32_t>(i % options_.dp_size());
-    std::shared_ptr<Request> request =
-        generate_single_decode_request(total_length_vec[i], dp_rank);
+    std::shared_ptr<Request> request = generate_single_decode_request(
+        total_length_vec[i], dp_rank, /*is_graph_warmup=*/true);
     requests.emplace_back(request);
     sequences.emplace_back(request->sequences()[0].get());
     sequences_budget.emplace_back(1);
@@ -866,8 +1155,7 @@ double ProfileManager::run_graph_decode_request(
   }
   double latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
   for (auto& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
+    request->sequences()[0]->reset();
   }
 
   return latency;
@@ -932,6 +1220,28 @@ void ProfileManager::generate_random_decode_batch(
   }
 }
 
+void ProfileManager::warmup_for_eager() {
+  constexpr int32_t kMaxEagerWarmupTokens = 256;
+  const int32_t max_context_len =
+      engine_->model_args().max_position_embeddings();
+  const int32_t prefill_tokens = std::min({options_.max_tokens_per_batch(),
+                                           max_context_len,
+                                           kMaxEagerWarmupTokens});
+  if (prefill_tokens <= 0 || engine_->model_args().vocab_size() <= 2) {
+    LOG(INFO) << "Skipping eager warmup because model metadata is incomplete: "
+              << "tokens=" << prefill_tokens
+              << ", vocab_size=" << engine_->model_args().vocab_size();
+    return;
+  }
+  const double prefill_latency = run_request(prefill_tokens,
+                                             0,
+                                             1,
+                                             /*extra_token_length=*/0,
+                                             /*is_graph_warmup=*/true);
+  LOG(INFO) << "Eager warmup completed: tokens=" << prefill_tokens
+            << ", latency=" << prefill_latency << " ms";
+}
+
 void ProfileManager::warmup_for_graph() {
   const GraphWarmupPlan plan = graph_warmup_plan(options_.instance_role());
   if (plan == GraphWarmupPlan::PREFILL_ONLY) {
@@ -954,21 +1264,32 @@ void ProfileManager::warmup_prefill_for_graph() {
 
   int32_t prefill_tokens =
       std::min(options_.max_tokens_per_batch(), max_context_len);
-  // Graph execution only has buckets up to max_tokens_for_graph_mode.  The
-  // previous unified warmup used max_tokens_per_batch (10240 in the DeepSeek
-  // launch), even though that request could never enter the graph executor.
-  // DeepSeek's FP8 MoE prefill retains large temporary buffers across layers;
-  // warming up the unrepresentable 10K shape exhausted the device before the
-  // first decode graph was captured.  Keep the warmup inside the graph shape
-  // envelope so it initializes the same kernels without reserving scratch for
-  // a path that will be handled eagerly.
-  const int32_t graph_token_cap =
-      ::xllm::ExecutionConfig::get_instance().max_tokens_for_graph_mode();
-  if (graph_token_cap > 0) {
-    prefill_tokens = std::min(prefill_tokens, graph_token_cap);
+  if (::xllm::SchedulerConfig::get_instance().enable_dp_fair_token_budget() &&
+      options_.dp_size() > 1 &&
+      options_.instance_role() == InstanceRole::PREFILL) {
+    // The fair per-group budget caps any single sequence's prefill at
+    // max_tokens_per_batch / dp_size tokens per scheduling round (floored
+    // at one prefill chunk), so warming up at the per-group cap covers the
+    // largest real prefill shape.
+    const int32_t dp_size = options_.dp_size();
+    int32_t per_group_cap =
+        (options_.max_tokens_per_batch() + dp_size - 1) / dp_size;
+    if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
+      const int32_t max_chunk_tokens = ::xllm::SchedulerConfig::get_instance()
+                                           .max_tokens_per_chunk_for_prefill();
+      per_group_cap =
+          std::max(per_group_cap,
+                   std::min(max_chunk_tokens, options_.max_tokens_per_batch()));
+    } else {
+      per_group_cap = options_.max_tokens_per_batch();
+    }
+    prefill_tokens = std::min(prefill_tokens, per_group_cap);
   }
-  double prefill_latency =
-      run_request(prefill_tokens, /*prefix_length=*/0, /*batch_size=*/1);
+  double prefill_latency = run_request(prefill_tokens,
+                                       /*prefix_length=*/0,
+                                       /*batch_size=*/1,
+                                       /*extra_token_length=*/0,
+                                       /*is_graph_warmup=*/true);
   LOG(INFO) << "Prefill warmup completed: tokens=" << prefill_tokens
             << ", latency=" << prefill_latency << " ms";
 }
@@ -981,34 +1302,43 @@ void ProfileManager::warmup_unified_for_graph() {
 void ProfileManager::warmup_decode_for_graph() {
   auto& model_args = engine_->model_args();
   int32_t max_context_len = model_args.max_position_embeddings();
-  int32_t max_seqs_per_batch = options_.max_seqs_per_batch();
-  int32_t decode_seq_len = std::min(16, max_context_len);
-  // Speculative target verification captures a different graph topology from
-  // ordinary one-token decode: C4 must enter sparse TopK and C128 must have at
-  // least one compressed row.  Keep the established short warmup by default,
-  // but allow the MTP validation experiment to capture at its real context
-  // length instead of baking the 16-token materialized-cache fallback into the
-  // only (k+1)-token graph.
-  const int32_t num_speculative_tokens =
-      ::xllm::SpeculativeConfig::get_instance().num_speculative_tokens();
-  if (num_speculative_tokens > 0) {
-    const char* env = std::getenv("XLLM_MTP_GRAPH_WARMUP_DECODE_SEQ_LEN");
-    if (env != nullptr && *env != '\0') {
-      char* end = nullptr;
-      const long requested = std::strtol(env, &end, 10);
-      CHECK(end != env && *end == '\0' && requested > 1)
-          << "XLLM_MTP_GRAPH_WARMUP_DECODE_SEQ_LEN must be an integer > 1";
-      decode_seq_len = static_cast<int32_t>(
-          std::min<long>(requested, static_cast<long>(max_context_len)));
-    }
+  int32_t max_decode_batch_size = options_.max_seqs_per_batch();
+  const int32_t max_concurrent_requests =
+      ::xllm::ServiceConfig::get_instance().max_concurrent_requests();
+  if (max_concurrent_requests > 0) {
+    max_decode_batch_size =
+        std::min(max_decode_batch_size, max_concurrent_requests);
   }
+  if (Platform::is_npu()) {
+    max_decode_batch_size =
+        static_cast<int32_t>(npu::acl_graph_max_global_batch_size(
+            static_cast<uint32_t>(std::max<int32_t>(1, max_decode_batch_size)),
+            static_cast<uint32_t>(
+                std::max<int32_t>(1,
+                                  ::xllm::ExecutionConfig::get_instance()
+                                      .acl_graph_decode_batch_size_limit())),
+            static_cast<uint32_t>(std::max<int32_t>(1, options_.dp_size()))));
+  }
+  const int32_t decode_seq_len = warmup_decode_seq_len(
+      Platform::is_npu() &&
+          ::xllm::ExecutionConfig::get_instance().enable_fia_decode(),
+      max_context_len);
 
-  std::vector<int32_t> decode_batch_sizes =
-      graph_decode_buckets(max_seqs_per_batch, options_.dp_size());
+  const int32_t allocatable_sequences =
+      measure_graph_decode_capacity(max_decode_batch_size, decode_seq_len);
+  const int32_t warmup_capacity =
+      std::min(max_decode_batch_size, allocatable_sequences);
+  decode_graph_warmup_plan_ =
+      build_decode_graph_warmup_plan(engine_->decode_graph_warmup_config(),
+                                     warmup_capacity,
+                                     options_.dp_size());
+  const std::vector<int32_t>& decode_batch_sizes =
+      decode_graph_warmup_plan_.batch_sizes;
   const int32_t decode_bucket_count =
       static_cast<int32_t>(decode_batch_sizes.size());
-
   LOG(INFO) << "Graph warmup started: bucket_count=" << decode_bucket_count
+            << ", configured_max_batch_size=" << max_decode_batch_size
+            << ", allocatable_sequences=" << allocatable_sequences
             << ", decode_seq_len=" << decode_seq_len;
 
   // Capture from the largest bucket down to the smallest so every smaller
@@ -1019,21 +1349,32 @@ void ProfileManager::warmup_decode_for_graph() {
   double decode_total_latency = 0.0;
   for (int32_t bucket_index = decode_bucket_count - 1; bucket_index >= 0;
        --bucket_index) {
-    const int32_t batch_size =
+    const int32_t sequence_batch_size =
         decode_batch_sizes[static_cast<size_t>(bucket_index)];
-    std::vector<int32_t> total_length_vec(batch_size, decode_seq_len);
+    const int32_t token_bucket = decode_warmup_token_bucket(
+        decode_graph_warmup_plan_, sequence_batch_size, options_.dp_size());
+    std::vector<int32_t> total_length_vec(sequence_batch_size, decode_seq_len);
     const double decode_latency = run_graph_decode_request(total_length_vec);
     decode_total_latency += decode_latency;
     LOG(INFO) << graph_warmup_progress(
-        /*completed=*/decode_bucket_count - bucket_index,
-        /*total=*/decode_bucket_count,
-        /*bucket=*/batch_size,
-        /*latency_ms=*/decode_latency);
+                     /*completed=*/decode_bucket_count - bucket_index,
+                     /*total=*/decode_bucket_count,
+                     /*token_bucket=*/token_bucket,
+                     /*latency_ms=*/decode_latency)
+              << ", sequence_batch=" << sequence_batch_size;
   }
 
+  const int32_t max_sequence_batch_size =
+      decode_batch_sizes.empty() ? 0 : decode_batch_sizes.back();
+  const int32_t max_token_bucket =
+      max_sequence_batch_size == 0
+          ? 0
+          : decode_warmup_token_bucket(decode_graph_warmup_plan_,
+                                       max_sequence_batch_size,
+                                       options_.dp_size());
   LOG(INFO) << "Decode warmup completed: bucket_count=" << decode_bucket_count
-            << ", decode_max_batch_size="
-            << (decode_batch_sizes.empty() ? 0 : decode_batch_sizes.back())
+            << ", decode_max_token_bucket=" << max_token_bucket
+            << ", decode_max_sequence_batch=" << max_sequence_batch_size
             << ", decode_seq_len=" << decode_seq_len
             << ", decode_total_latency=" << decode_total_latency << " ms";
 }

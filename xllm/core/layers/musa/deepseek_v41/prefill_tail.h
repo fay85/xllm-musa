@@ -108,4 +108,22 @@ inline torch::Tensor deepseek_v41_partition_prefill_tail(
       .contiguous();
 }
 
+// Keep the large partitioned part on a window boundary and leave the
+// nondivisible final rows to the replicated attention path. Logical prompt
+// positions and the prefix of KV already committed by the scheduler stay exact.
+inline size_t deepseek_v41_bound_ragged_chunk(size_t computed,
+                                              size_t target,
+                                              size_t sequence,
+                                              size_t window,
+                                              size_t group_size) {
+  CHECK_GT(group_size, 0);
+  CHECK_GT(window, 0);
+  CHECK_EQ(window % group_size, 0);
+  const size_t count = target - computed;
+  if (target == sequence && count > 2 * window && count % group_size != 0) {
+    return computed + ((count - window) / window) * window;
+  }
+  return target;
+}
+
 }  // namespace xllm::layer
