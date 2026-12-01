@@ -6,15 +6,24 @@ SPDX-License-Identifier: Apache-2.0
 
 #include <glog/logging.h>
 
+#include <unistd.h>
+
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
+#include <utility>
+
+#include <nlohmann/json.hpp>
 
 #include "core/kernels/musa/musa_aot_kernel.h"
+#include "core/kernels/musa/musa_ops_api.h"
 #include "torch_musa/csrc/core/MUSAGuard.h"
 
 namespace xllm::kernel::musa {
@@ -29,6 +38,19 @@ std::string prequant_shape_directory(const std::string& directory,
          std::to_string(columns) + "_k" + std::to_string(hidden) + "_s" +
          std::to_string(splits);
 }
+
+// The shipped Mate 0.2.7 contiguous gm1-nt FP8 ssgemm objects (the same
+// artifact the MoE path launches in musa_moe_gemm.cpp).
+constexpr const char* kMateGemmArtifactId =
+    "fbd1a6df72047350033cb4c524dd8145b8f18698";
+constexpr std::array<const char*, 3> kMateGemmKernels = {
+    "e4m3e4m3bf16bf16ssgemm_gm1_nt_tce_512_256x256B128_"
+    "epilogue_group_block_128_persis_stage2_stable",
+    "e4m3e4m3bf16bf16ssgemm_gm1_nt_tce_256_128x256B128_"
+    "epilogue_group_block_128_persis_stage4_stable",
+    "e4m3e4m3bf16bf16ssgemm_gm1_nt_tce_256_256x128B128_"
+    "epilogue_group_block_128_persis_stage4_stable",
+};
 
 }  // namespace
 
@@ -88,6 +110,154 @@ bool deepseek_v41_dense_block32_fused_available(const std::string& directory) {
     (present ? available : absent).insert(directory);
   }
   return present;
+}
+
+bool deepseek_v41_dense_mate_available(const std::string& directory) {
+  if (directory.empty()) {
+    return false;
+  }
+  static std::mutex mutex;
+  static std::unordered_set<std::string> available;
+  static std::unordered_set<std::string> absent;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (available.count(directory) != 0) {
+      return true;
+    }
+    if (absent.count(directory) != 0) {
+      return false;
+    }
+  }
+  bool present = false;
+  try {
+    const char* ops = std::getenv("FLASHINFER_OPS_PATH");
+    const char* mubin = std::getenv("MATE_MUBIN_DIR");
+    if (ops != nullptr && *ops != '\0' && mubin != nullptr &&
+        *mubin != '\0') {
+      std::ifstream file(directory + "/manifest.json");
+      if (file.good()) {
+        nlohmann::json manifest;
+        file >> manifest;
+        present = manifest.contains("kernels") &&
+                  manifest.at("kernels").contains("quant128");
+        if (present) {
+          for (const char* name : kMateGemmKernels) {
+            const std::string launcher =
+                std::string(ops) + "/run_" + name + "/run_" + name + ".so";
+            const std::string object =
+                std::string(mubin) + "/gemm/" + kMateGemmArtifactId +
+                "/mubin/" + name + ".o";
+            if (::access(launcher.c_str(), R_OK) != 0 ||
+                ::access(object.c_str(), R_OK) != 0) {
+              present = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+  } catch (const std::exception&) {
+    present = false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    (present ? available : absent).insert(directory);
+  }
+  return present;
+}
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+deepseek_v41_dense_mate_requantize(const torch::Tensor& weight,
+                                   const torch::Tensor& weight_scale) {
+  CHECK(weight.defined() && weight_scale.defined());
+  CHECK_EQ(weight.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(weight_scale.scalar_type(), torch::kFloat32);
+  CHECK_EQ(weight.dim(), 2);
+  CHECK_EQ(weight_scale.dim(), 2);
+  const int64_t n = weight.size(0);
+  const int64_t k = weight.size(1);
+  if (n % 128 != 0 || k % 128 != 0) {
+    return std::nullopt;
+  }
+  CHECK_EQ(weight_scale.size(0), n / 32);
+  CHECK_EQ(weight_scale.size(1), k / 32);
+  CHECK(weight.is_contiguous() && weight_scale.is_contiguous());
+  // The MATE kernel computes (a * a_scale) @ (wq * s128)^T, so wq * s128
+  // must equal the true weight w_orig * s32: dequantize per 32-block first,
+  // then divide by the 128-window max scale. All scales are powers of two,
+  // so the composite ratio is exact; s128 is the max of the 16 sub-scales,
+  // so values only shrink (the clamp is a safety net, never hit in
+  // practice).
+  const torch::Tensor values =
+      weight.to(torch::kFloat32).view({n / 128, 4, 32, k / 128, 4, 32});
+  const torch::Tensor blocks =
+      weight_scale.view({n / 128, 4, 1, k / 128, 4, 1});
+  const torch::Tensor scale128 =
+      weight_scale.view({n / 128, 4, k / 128, 4})
+          .amax(c10::IntArrayRef({1, 3}), /*keepdim=*/true);
+  const torch::Tensor requantized =
+      ((values * blocks) / scale128.unsqueeze(2).unsqueeze(-1))
+          .clamp(-448.0, 448.0);
+  return std::make_pair(
+      requantized.view({n, k}).to(torch::kFloat8_e4m3fn).contiguous(),
+      scale128.view({n / 128, k / 128}).contiguous());
+}
+
+torch::Tensor deepseek_v41_dense_mate_block32(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const std::string& directory) {
+  CHECK(input.defined() && weight.defined() && weight_scale.defined());
+  CHECK_EQ(input.device().type(), torch::kPrivateUse1);
+  CHECK_EQ(input.device(), weight.device());
+  CHECK_EQ(input.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(weight.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(weight_scale.scalar_type(), torch::kFloat32);
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(weight.dim(), 2);
+  CHECK_EQ(input.size(1), weight.size(1));
+  CHECK_GT(input.size(0), 0);
+  CHECK_EQ(weight.size(0) % 128, 0);
+  CHECK_EQ(weight.size(1) % 128, 0);
+  CHECK_EQ(weight_scale.size(0), weight.size(0) / 128);
+  CHECK_EQ(weight_scale.size(1), weight.size(1) / 128);
+  CHECK(input.is_contiguous() && weight.is_contiguous() &&
+         weight_scale.is_contiguous());
+  CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
+  CHECK(!directory.empty());
+  c10::musa::MUSAGuard guard(input.device().index());
+  const int64_t rows = input.size(0);
+  const int64_t hidden = input.size(1);
+  const torch::Tensor quantized = torch::empty(
+      {rows, hidden}, input.options().dtype(torch::kFloat8_e4m3fn));
+  const torch::Tensor input_scale = torch::empty(
+      {rows, hidden / 128}, input.options().dtype(torch::kFloat32));
+  void* input_pointer = input.data_ptr();
+  void* quantized_pointer = quantized.data_ptr();
+  void* scale_pointer = input_scale.data_ptr();
+  int32_t hidden_i32 = static_cast<int32_t>(hidden);
+  std::array<void*, 4> quant_arguments = {&input_pointer,
+                                          &quantized_pointer,
+                                          &scale_pointer,
+                                          &hidden_i32};
+  launch_musa_aot_kernel(
+      input.device(),
+      directory,
+      "quant128",
+      {static_cast<uint32_t>(rows), static_cast<uint32_t>(hidden / 128), 1},
+      quant_arguments.data());
+  const torch::Tensor tokens =
+      torch::full({1}, static_cast<int64_t>(rows),
+                  torch::TensorOptions()
+                      .dtype(torch::kInt32)
+                      .device(input.device()));
+  return contiguous_moe_gemm_fp8(quantized,
+                                 input_scale,
+                                 weight.unsqueeze(0),
+                                 weight_scale.unsqueeze(0),
+                                 tokens,
+                                 torch::kBFloat16);
 }
 
 torch::Tensor deepseek_v41_dense_block32(const torch::Tensor& input,

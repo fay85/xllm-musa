@@ -117,6 +117,20 @@ class DeepseekV41Dense final {
     } else {
       CHECK(prequant_directory_.empty());
     }
+    if (fp8_scale_.defined() &&
+        kernel::musa::deepseek_v41_dense_mate_available(prequant_directory_)) {
+      // Round 10: the MATE mubin route takes this projection over. The
+      // weights/scales move to the 128-block contract in place (power-of-two
+      // exact requantization; no weight replica is retained) and fp8_forward
+      // routes to the shipped gm1-nt ssgemm kernels via tvm_ffi.
+      auto requantized = kernel::musa::deepseek_v41_dense_mate_requantize(
+          weight_, fp8_scale_);
+      if (requantized.has_value()) {
+        weight_ = std::move(requantized->first);
+        fp8_scale_ = std::move(requantized->second);
+        mate_active_ = true;
+      }
+    }
   }
 
   torch::Tensor forward(const torch::Tensor& input) const {
@@ -181,6 +195,15 @@ class DeepseekV41Dense final {
                  flat, weight_, fp8_scale_, splits, prequant_directory_)
           .reshape(shape);
     }
+    // Round 10: the MATE mubin route — 128-block scales, any row count in
+    // one launch, no split-K partials. Preferred over the fused split/reduce
+    // path whenever the constructor moved this projection to the MATE
+    // contract (the 32-block fallback paths no longer apply to it).
+    if (mate_active_) {
+      return kernel::musa::deepseek_v41_dense_mate_block32(
+                 flat, weight_, fp8_scale_, prequant_directory_)
+          .reshape(shape);
+    }
     if (kernel::musa::deepseek_v41_dense_block32_fused_available(
             prequant_directory_)) {
       constexpr int64_t kFusedTileRows = 512;
@@ -214,6 +237,9 @@ class DeepseekV41Dense final {
   bool verify_skinny_projection_;
   torch::Tensor fp8_scale_;
   std::string prequant_directory_;
+  // Round 10: true when the weights/scales were moved to the MATE 128-block
+  // contract at construction (deepseek_v41_dense_mate_requantize).
+  bool mate_active_ = false;
 };
 
 // Shared/dense expert with BF16 or explicit FP8 projections. Both paths use

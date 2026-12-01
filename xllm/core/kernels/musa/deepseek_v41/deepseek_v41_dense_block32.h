@@ -6,9 +6,34 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 
 namespace xllm::kernel::musa {
+
+// Round 10: the MATE mubin route for the dense prequant GEMM — the shipped
+// Mate 0.2.7 gm1-nt FP8 ssgemm kernels (128-block scales) launched through
+// the engine's existing tvm_ffi path (contiguous_moe_gemm_fp8). Preferred
+// over the fused split/reduce route when the asset directory exports the
+// "quant128" kernel and the pack's MATE GEMM objects are reachable.
+bool deepseek_v41_dense_mate_available(const std::string& directory);
+
+// Requantizes the checkpoint's 32-block FP8 weight/scale pair to the MATE
+// 128-block contract. Power-of-two exact: per 128x128 window the scale is
+// the max of the 16 sub-scales, so fp8 mantissas only shift exponents.
+// Returns nullopt when N or K is not divisible by 128.
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+deepseek_v41_dense_mate_requantize(const torch::Tensor& weight,
+                                   const torch::Tensor& weight_scale);
+
+// Dense FP8 GEMM on the MATE route: per-(row, 128-block) activation
+// quantization (the AOT "quant128" kernel) followed by the 1-group
+// contiguous gm1-nt ssgemm. Any row count; no split-K, no partials.
+torch::Tensor deepseek_v41_dense_mate_block32(const torch::Tensor& input,
+                                              const torch::Tensor& weight,
+                                              const torch::Tensor& weight_scale,
+                                              const std::string& directory);
 
 // True when the static-shape m-dir for (rows, columns, hidden, splits) exists
 // under the prequant asset tree (memoized, negatives cached too; the asset
