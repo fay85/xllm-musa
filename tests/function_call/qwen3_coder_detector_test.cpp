@@ -796,5 +796,41 @@ TEST_F(Qwen3CoderDetectorTest, DetectIsolatedParameterIsNotAToolCall) {
   EXPECT_TRUE(result.calls.empty());
 }
 
+TEST_F(Qwen3CoderDetectorTest, FinishPendingTextReleasesPossibleTagSuffix) {
+  Qwen3CoderDetector detector;
+  auto result = detector.parse_streaming_increment("tail \074fun", {});
+  EXPECT_EQ(result.normal_text, "tail ");
+  EXPECT_TRUE(result.calls.empty());
+  EXPECT_EQ(detector.finish_pending_text(), "\074fun");
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen3CoderDetectorTest, FinishPendingTextKeepsOpenToolCallBuffered) {
+  Qwen3CoderDetector detector;
+  detector.parse_streaming_increment(
+      "\074tool_call\076\074function=get_current_weather\076"
+      "\074parameter=location\076Bos",
+      tools_);
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen3CoderDetectorTest, FinishPendingTextWithoutBufferIsEmpty) {
+  Qwen3CoderDetector detector;
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen3CoderDetectorTest,
+       FinishPendingTextAfterCompletedToolCallReleasesOnlyResidualText) {
+  Qwen3CoderDetector detector;
+  auto result = detector.parse_streaming_increment(
+      "\074tool_call\076\074function=get_current_weather\076"
+      "\074parameter=location\076Boston\074/parameter\076"
+      "\074/function\076\074/tool_call\076 tail \074fun",
+      tools_);
+  EXPECT_EQ(result.normal_text, " tail ");
+  EXPECT_FALSE(result.calls.empty());
+  EXPECT_EQ(detector.finish_pending_text(), "\074fun");
+}
+
 }  // namespace function_call
 }  // namespace xllm

@@ -432,9 +432,6 @@ StreamingParseResult Qwen3CoderDetector::detect_and_parse(
 StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
     const std::string& new_text,
     const std::vector<JsonTool>& tools) {
-  if (tools.empty() && !is_inside_tool_call_ && parsed_pos_ >= buffer_.length()) {
-    return StreamingParseResult(new_text);
-  }
   buffer_ += new_text;
   if (buffer_.empty()) {
     return StreamingParseResult();
@@ -575,10 +572,8 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
     }
 
     if (next_open_angle == 0) {
-      // Only <tool_call and <function= can open a call. Parameter and end
-      // tags are structural only after that function is open, so a split
-      // fragment of those tags stays ordinary text outside a function and
-      // stays one tag inside it.
+      // Parameter and closing tags are structural only after a function is
+      // open; outside that context they remain ordinary streamed text.
       bool is_potential_tag =
           starts_with(tool_call_start_token_, current_slice) ||
           starts_with(tool_call_prefix_, current_slice);
@@ -622,7 +617,7 @@ std::string Qwen3CoderDetector::finish_pending_text() {
       buffer_.empty()) {
     return "";
   }
-  std::string pending = std::move(buffer_);
+  std::string pending = buffer_.substr(parsed_pos_);
   buffer_.clear();
   parsed_pos_ = 0;
   return pending;
