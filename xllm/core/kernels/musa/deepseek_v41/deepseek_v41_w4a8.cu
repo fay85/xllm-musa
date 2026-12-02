@@ -705,6 +705,123 @@ __global__ void ragged_combine_bf16(const c10::BFloat16* expert,
   output[static_cast<int64_t>(token) * width + col] =
       static_cast<c10::BFloat16>(sum);
 }
+
+// Round 14: token-block geometry for the pack/combine. The per-route
+// (128K blocks, 7/8 early-returning on EP8) and per-(token, col-chunk)
+// (320K ~1KB blocks) grids measured 4-5x below the memory limit — the
+// block dispatch dominates. One block per token (with the topk loop and
+// the route resolution in shared memory) keeps the access pattern and
+// semantics identical and restores the memory-bound rate.
+template <typename Input>
+__global__ void ragged_pack_tokens(const Input* input,
+                                    const int64_t* ids,
+                                    const int32_t* offsets,
+                                    int32_t* links,
+                                    int32_t* labels,
+                                    c10::Float8_e4m3fn* q,
+                                    int hidden,
+                                    int topk,
+                                    int first,
+                                    float scale) {
+  const int token = blockIdx.x;
+  __shared__ int s_slot;
+  for (int k = 0; k < topk; ++k) {
+    const int route = token * topk + k;
+    if (threadIdx.x == 0) {
+      const int local = links[route];
+      const int slot =
+          local < 0 ? -1 : offsets[ids[route] - first] + local;
+      links[route] = slot;
+      if (slot >= 0) {
+        labels[slot] = static_cast<int32_t>(ids[route] - first);
+      }
+      s_slot = slot;
+    }
+    __syncthreads();
+    const int slot = s_slot;
+    if (slot >= 0) {
+      const int64_t in = static_cast<int64_t>(token) * hidden;
+      const int64_t out = static_cast<int64_t>(slot) * hidden;
+      for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        q[out + i] = route_value(input[in + i], scale);
+      }
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void ragged_combine_tokens_bf16(const c10::BFloat16* expert,
+                                           const int32_t* links,
+                                           const float* weights,
+                                           c10::BFloat16* output,
+                                           int width,
+                                           int topk) {
+  const int token = blockIdx.x;
+  __shared__ int s_rows[32];
+  __shared__ float s_w[32];
+  __shared__ int s_n;
+  if (threadIdx.x == 0) {
+    int n = 0;
+    for (int k = 0; k < topk; ++k) {
+      const int route = token * topk + k;
+      const int row = links[route];
+      if (row >= 0) {
+        s_w[n] = weights[route];
+        s_rows[n] = row;
+        ++n;
+      }
+    }
+    s_n = n;
+  }
+  __syncthreads();
+  const int n = s_n;
+  for (int col = threadIdx.x; col < width; col += blockDim.x) {
+    float sum = 0.f;
+    for (int j = 0; j < n; ++j) {
+      sum += s_w[j] *
+             static_cast<float>(
+                 expert[static_cast<int64_t>(s_rows[j]) * width + col]);
+    }
+    output[static_cast<int64_t>(token) * width + col] =
+        static_cast<c10::BFloat16>(sum);
+  }
+}
+
+__global__ void ragged_combine_tokens_fp32(const c10::BFloat16* expert,
+                                           const int32_t* links,
+                                           const float* weights,
+                                           float* output,
+                                           int width,
+                                           int topk) {
+  const int token = blockIdx.x;
+  __shared__ int s_rows[32];
+  __shared__ float s_w[32];
+  __shared__ int s_n;
+  if (threadIdx.x == 0) {
+    int n = 0;
+    for (int k = 0; k < topk; ++k) {
+      const int route = token * topk + k;
+      const int row = links[route];
+      if (row >= 0) {
+        s_w[n] = weights[route];
+        s_rows[n] = row;
+        ++n;
+      }
+    }
+    s_n = n;
+  }
+  __syncthreads();
+  const int n = s_n;
+  for (int col = threadIdx.x; col < width; col += blockDim.x) {
+    float sum = 0.f;
+    for (int j = 0; j < n; ++j) {
+      sum += s_w[j] *
+             static_cast<float>(
+                 expert[static_cast<int64_t>(s_rows[j]) * width + col]);
+    }
+    output[static_cast<int64_t>(token) * width + col] = sum;
+  }
+}
 }  // namespace
 
 torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
@@ -804,6 +921,13 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   }
   auto labels = torch::full({total}, -1, i32);
   auto q = torch::zeros({total, width}, fp8);
+  // Round 14: token-block geometry for the COMBINE only (measured: the
+  // combine 70.7ms -> 25.1ms per request, 2.8x). The token-block PACK
+  // variant (ragged_pack_tokens above) measured 14% SLOWER than the
+  // route-block original (the topk loop's per-iteration syncs outweigh the
+  // dead-block elimination), so the pack keeps the original geometry.
+  static const bool ragged_token_blocks = util::get_bool_env(
+      "XLLM_DSV41_PREFILL_RAGGED_TOKEN_BLOCKS", true);
   auto copy_routes = [&](auto* values) {
     ragged_pack_static<<<ids.numel(), 256, 0, stream>>>(
         values,
@@ -855,23 +979,43 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   if (output_bf16) {
     output =
         torch::empty(input.sizes(), input.options().dtype(torch::kBFloat16));
-    ragged_combine_bf16<<<grid, 256, 0, stream>>>(
-        projected.data_ptr<c10::BFloat16>(),
-        links.data_ptr<int32_t>(),
-        weights.data_ptr<float>(),
-        output.data_ptr<c10::BFloat16>(),
-        width,
-        ids.size(1));
+    if (ragged_token_blocks) {
+      ragged_combine_tokens_bf16<<<input.size(0), 256, 0, stream>>>(
+          projected.data_ptr<c10::BFloat16>(),
+          links.data_ptr<int32_t>(),
+          weights.data_ptr<float>(),
+          output.data_ptr<c10::BFloat16>(),
+          width,
+          ids.size(1));
+    } else {
+      ragged_combine_bf16<<<grid, 256, 0, stream>>>(
+          projected.data_ptr<c10::BFloat16>(),
+          links.data_ptr<int32_t>(),
+          weights.data_ptr<float>(),
+          output.data_ptr<c10::BFloat16>(),
+          width,
+          ids.size(1));
+    }
     check_musa_kernel_launch("V4.1 segmented expert BF16 weighted output");
   } else {
     output = torch::empty(input.sizes(), f32);
-    ragged_combine_fp32<<<grid, 256, 0, stream>>>(
-        projected.data_ptr<c10::BFloat16>(),
-        links.data_ptr<int32_t>(),
-        weights.data_ptr<float>(),
-        output.data_ptr<float>(),
-        width,
-        ids.size(1));
+    if (ragged_token_blocks) {
+      ragged_combine_tokens_fp32<<<input.size(0), 256, 0, stream>>>(
+          projected.data_ptr<c10::BFloat16>(),
+          links.data_ptr<int32_t>(),
+          weights.data_ptr<float>(),
+          output.data_ptr<float>(),
+          width,
+          ids.size(1));
+    } else {
+      ragged_combine_fp32<<<grid, 256, 0, stream>>>(
+          projected.data_ptr<c10::BFloat16>(),
+          links.data_ptr<int32_t>(),
+          weights.data_ptr<float>(),
+          output.data_ptr<float>(),
+          width,
+          ids.size(1));
+    }
     check_musa_kernel_launch("V4.1 segmented expert FP32 weighted output");
   }
   LOG_FIRST_N(INFO, 4) << "V41_PREFILL_RAGGED_S4FP8 input=" << input.size(0)
