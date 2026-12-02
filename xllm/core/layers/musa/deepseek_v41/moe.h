@@ -301,7 +301,7 @@ class DeepseekV41Moe final {
           /*context=*/-1,
           /*payload_bytes=*/static_cast<int64_t>(routed.nbytes()),
           /*group_size=*/ep_group_->world_size());
-      const int64_t custom_rows = config_.verify_custom_allreduce ? 6 : 1;
+      const int64_t custom_rows = config_.verify_custom_allreduce ? 96 : 16;
       if ((config_.decode_ep_custom_allreduce && input.size(0) > 0 &&
            input.size(0) <= custom_rows) ||
           (config_.prefill_custom_allreduce && input.size(0) > 6 &&

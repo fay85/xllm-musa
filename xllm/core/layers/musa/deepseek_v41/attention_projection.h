@@ -124,7 +124,7 @@ class DeepseekV41AttentionProjection final {
     check_rotary(positions, table, hidden.size(0));
     torch::DeviceGuard guard(hidden.device());
     if (static_verify && verify_kv_overlap_ != nullptr && hidden.size(0) > 1 &&
-        hidden.size(0) <= 48 && verify_kv_overlap_->can_fork()) {
+        hidden.size(0) <= 96 && verify_kv_overlap_->can_fork()) {
       torch::Tensor key = verify_kv_overlap_->launch(hidden, [&]() {
         return prepare_context_kv(hidden, positions, table);
       });
@@ -320,8 +320,8 @@ class DeepseekV41AttentionProjection final {
     static const bool decode_rope_qdq =
         util::get_bool_env("XLLM_DSV41_DECODE_ROPE_QDQ", true);
     const bool use_fused =
-        (decode_rope_qdq && input.size(0) >= 6 && input.size(0) <= 48) ||
-        (prefill_rope_qdq && input.size(0) > 48 &&
+        (decode_rope_qdq && input.size(0) >= 6 && input.size(0) <= 96) ||
+        (prefill_rope_qdq && input.size(0) > 96 &&
          input.size(0) <= kDeepseekV41PrefillMaxRows);
     if (!use_fused || !original_fp8_activation_ ||
         input.scalar_type() != torch::kBFloat16 || input.size(-1) != 512 ||
@@ -343,7 +343,7 @@ class DeepseekV41AttentionProjection final {
     if (input.size(0) == 0) {
       return input.clone();
     }
-    const bool direct = (direct_rope_table_ && input.size(0) <= 48) ||
+    const bool direct = (direct_rope_table_ && input.size(0) <= 96) ||
                         (prefill_direct_rope_table_ && input.size(0) <= kDeepseekV41PrefillMaxRows);
     if (direct && input.is_contiguous() && positions.is_contiguous() &&
         table.is_contiguous()) {

@@ -338,13 +338,38 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           dp_any_needs_capture |= (p[r * 2 + 1] == 0);
         }
       }
+    } else if (static_draft_ &&
+               util::get_bool_env("XLLM_DSV41_DP1_GRAPH_BUCKET_PAD", true) &&
+               requests >= 2 && requests <= 16 && per_req_q >= 1 &&
+               per_req_q <= 6) {
+      // Snap DP1 draft batch size up to {2, 4, 8, 12, 16} onto reserved
+      // block 0 to match DecodeGraph buckets and avoid lazy capture storms.
+      const int64_t target_b =
+          requests <= 2 ? 2 : (requests <= 4 ? 4 : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
+      if (target_b > requests && target_b * per_req_q <= 96) {
+        const int64_t pad_b = target_b - requests;
+        const int64_t pad_toks = pad_b * per_req_q;
+        active_tokens = torch::cat(
+            {tokens, torch::zeros({pad_toks}, tokens.options())}, 0);
+        active_positions = torch::cat(
+            {positions,
+             torch::arange(0, per_req_q, positions.options()).repeat({pad_b})},
+            0);
+        active_table = torch::cat(
+            {active_table,
+             torch::zeros({pad_b, active_table.size(1)},
+                          active_table.options())},
+            0);
+        active_prev_contexts.insert(active_prev_contexts.end(), pad_b, 0);
+        dp_padded = true;
+      }
     }
     torch::Tensor hidden;
     const int64_t max_chunk_reqs = std::max<int64_t>(
-        1, std::min<int64_t>(8, 48 / std::max<int64_t>(1, per_req_q)));
+        1, std::min<int64_t>(16, 96 / std::max<int64_t>(1, per_req_q)));
     const bool chunk_dp1 =
         dp_size() == 1 &&
-        (requests > max_chunk_reqs || active_tokens.numel() > 48);
+        (requests > max_chunk_reqs || active_tokens.numel() > 96);
     auto run_fn = [this](const layer::DeepseekV41DraftInputs& input) {
       return model_->forward_batched(
           input.tokens,
@@ -355,8 +380,8 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           input.previous_context);
     };
     if (chunk_dp1) {
-      CHECK_LE(per_req_q, 48)
-          << "Native V4.1 draft single-request query exceeds 48: " << per_req_q;
+      CHECK_LE(per_req_q, 96)
+          << "Native V4.1 draft single-request query exceeds 96: " << per_req_q;
       std::vector<torch::Tensor> swa_cache_views = swa_caches(caches);
       torch::Tensor hidden_out;
       for (int64_t req_start = 0; req_start < requests;
@@ -375,7 +400,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             active_prev_contexts.begin() + req_start,
             active_prev_contexts.begin() + req_start + chunk_reqs);
         torch::Tensor chunk_hidden;
-        if (static_draft_ && chunk_toks <= 48) {
+        if (static_draft_ && chunk_toks <= 96) {
           chunk_hidden = draft_graph_->run(chunk_tokens,
                                            chunk_positions,
                                            swa_cache_views,
@@ -401,7 +426,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     } else {
       const bool use_draft_graph =
           dp_size() > 1 ? dp_all_can_graph
-                        : (static_draft_ && active_tokens.numel() <= 48);
+                        : (static_draft_ && active_tokens.numel() <= 96);
       if (use_draft_graph) {
         if (dp_size() > 1 && full_draft_graph_) {
           hidden = draft_graph_->run_dp_lockstep(active_tokens,

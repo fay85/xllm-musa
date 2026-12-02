@@ -503,7 +503,7 @@ class DeepseekV41Decoder final {
           /*context=*/-1,
           /*payload_bytes=*/static_cast<int64_t>(attn_output.nbytes()),
           /*group_size=*/attention_group_->world_size());
-      const int64_t custom_rows = config_.verify_custom_allreduce ? 6 : 1;
+      const int64_t custom_rows = config_.verify_custom_allreduce ? 96 : 16;
       if ((config_.decode_tp_custom_allreduce && attn_output.size(0) > 0 &&
            attn_output.size(0) <= custom_rows) ||
           (config_.prefill_custom_allreduce && attn_output.size(0) > 6 &&

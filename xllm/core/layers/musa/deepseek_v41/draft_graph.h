@@ -143,7 +143,7 @@ class DeepseekV41DraftGraph final {
     const int64_t num_reqs = static_cast<int64_t>(previous_contexts.size());
     CHECK_GT(num_reqs, 0);
     CHECK_GT(tokens.numel(), 0);
-    CHECK_LE(tokens.numel(), 48);
+    CHECK_LE(tokens.numel(), 96);
     CHECK_EQ(tokens.numel() % num_reqs, 0);
     CHECK_LE(tokens.numel() / num_reqs, 6);
     CHECK_EQ(positions.numel(), tokens.numel());

@@ -406,7 +406,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           decode_41216_bucket_);
       CHECK(native_dspark_ || args_.layers_to_capture().empty());
       LOG(INFO) << "Native V4.1 fixed-capacity Decode/verify enabled, graph="
-                << full_decode_graph_ << ", B=1..8, rows=1..48, capacities="
+                << full_decode_graph_ << ", B=1.." << (dp_size() > 1 ? 8 : 16)
+                << ", rows=1.." << (dp_size() > 1 ? 48 : 96) << ", capacities="
                 << (decode_3072_bucket_ ? "512/3072/4096" : "512/4096")
                 << (decode_21504_bucket_ ? "/21504" : "")
                 << (decode_41216_bucket_ ? "/33792/34816/41216" : "")
@@ -682,6 +683,40 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           std::all_of(dp_token_nums.begin(),
                       dp_token_nums.end(),
                       [&](int32_t n) { return n == active_tokens.numel(); });
+    } else if (decode_graph_ &&
+               util::get_bool_env("XLLM_DSV41_DP1_GRAPH_BUCKET_PAD", true) &&
+               !(params.embedding.input_embedding.defined() &&
+                 params.embedding.input_embedding.numel() > 0) &&
+               requests >= 2 && requests <= 16 &&
+               (per_req_q == 1 || (params.is_spec_verify && per_req_q <= 6)) &&
+               decode_graph_->supports_length(active_context_length)) {
+      // Snap DP1 decode/verify batch size up to {2, 4, 8, 12, 16} onto
+      // reserved block 0 so Host 4.3.10/5.3.0 capture far fewer graph buckets.
+      const int64_t target_b =
+          requests <= 2 ? 2 : (requests <= 4 ? 4 : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
+      if (target_b > requests && target_b * per_req_q <= 96) {
+        auto pad_table_zeros = [](const torch::Tensor& t, int64_t extra_rows) {
+          if (!t.defined() || extra_rows <= 0) return t;
+          return torch::cat(
+              {t, torch::zeros({extra_rows, t.size(1)}, t.options())}, 0);
+        };
+        const int64_t pad_b = target_b - requests;
+        const int64_t pad_toks = pad_b * per_req_q;
+        active_tokens = torch::cat(
+            {tokens, torch::zeros({pad_toks}, tokens.options())}, 0);
+        active_positions = torch::cat(
+            {positions,
+             torch::arange(0, per_req_q, positions.options()).repeat({pad_b})},
+            0);
+        active_swa_table = pad_table_zeros(swa_table, pad_b);
+        active_ratio1_table = pad_table_zeros(ratio1_table, pad_b);
+        active_ratio2_table = pad_table_zeros(ratio2_table, pad_b);
+        active_context_lengths.insert(
+            active_context_lengths.end(), pad_b, per_req_q);
+        active_reqs = target_b;
+        active_context_length = std::max(active_context_length, per_req_q);
+        dp_padded = true;
+      }
     }
     const bool active_batched = active_reqs > 1;
     std::vector<std::optional<torch::Tensor>> engram_rows(kv_caches.size());
@@ -902,10 +937,13 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         (dp_size() > 1 && decode_graph_)
             ? decode_graph_->capacity_for(unified_cap_length)
             : 0;
+    const int64_t max_graph_reqs = dp_size() > 1 ? 8 : 16;
+    const int64_t max_graph_tokens = dp_size() > 1 ? 48 : 96;
     const bool local_can_graph =
         !has_vlm_input_embedding && decode_graph_ &&
         decode_graph_->supports_length(unified_cap_length) &&
-        active_reqs >= 1 && active_reqs <= 8 &&
+        active_reqs >= 1 && active_reqs <= max_graph_reqs &&
+        active_tokens.numel() <= max_graph_tokens &&
         (active_per_req_q == 1 ||
          ((params.is_spec_verify || idle_dp_shard) &&
           active_per_req_q <= 6));

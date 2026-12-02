@@ -109,7 +109,7 @@ class DeepseekV41DraftModel final {
       const std::optional<torch::Tensor>& device_context = std::nullopt) {
     CHECK_EQ(tokens.dim(), 1);
     CHECK_GT(tokens.numel(), 0);
-    CHECK_LE(tokens.numel(), 48);
+    CHECK_LE(tokens.numel(), 96);
     CHECK_EQ(positions.numel(), tokens.numel());
     CHECK_EQ(swa_caches.size(), layers_.size());
     CHECK_EQ(tokens.device(), embedding_.device());

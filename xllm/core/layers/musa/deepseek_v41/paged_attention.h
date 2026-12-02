@@ -385,7 +385,7 @@ class DeepseekV41PagedAttention final {
     CHECK_EQ(values.sizes(),
              torch::IntArrayRef({slots.size(0), cache_.size(2)}));
     torch::DeviceGuard guard(cache_.device());
-    if (fused_small_commit && slots.numel() > 1 && slots.numel() <= 48) {
+    if (fused_small_commit && slots.numel() > 1 && slots.numel() <= 96) {
       const DeepseekV41ProfileRange range("V41/DSpark/small_context_commit");
       kernel::musa::deepseek_v41_scatter_small_cache_native(
           cache_, slots, values);
