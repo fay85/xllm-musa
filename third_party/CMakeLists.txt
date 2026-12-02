@@ -39,6 +39,15 @@ if(USE_NPU)
 endif()
 add_subdirectory(Mooncake)
 
+foreach(_mc_target mooncake_store mooncake_master mooncake_client)
+  if(TARGET ${_mc_target})
+    # Ensure Mooncake's own utils.h resolves ahead of torch_musa's SYSTEM utils.h.
+    target_include_directories(${_mc_target} BEFORE PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-store/include
+    )
+  endif()
+endforeach()
+
 target_include_directories(mooncake_store PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-transfer-engine/include
 )
