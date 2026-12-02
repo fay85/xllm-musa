@@ -28,7 +28,6 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "core/distributed_runtime/master.h"
-#include "core/framework/multimodal/mm_visitor.h"
 #include "dist_manager.h"
 #include "engine.h"
 #include "framework/batch/batch.h"
@@ -57,14 +56,6 @@ class LLMEngine : public Engine {
   virtual ~LLMEngine() = default;
 
   ForwardOutput step(std::vector<Batch>& batch) override;
-
-  bool take_mtp_prefill_draft_pending() override;
-
-  void finish_mtp_prefill_draft() override;
-
-  bool supports_async_dp_step() const override;
-
-  ForwardOutput step_dp_group(uint32_t dp_rank, Batch& batch) override;
 
   const runtime::Options& options() const { return options_; }
 
@@ -179,7 +170,6 @@ class LLMEngine : public Engine {
   KVCacheCapacity estimate_kv_cache_capacity();
   bool allocate_kv_cache(const KVCacheCapacity& kv_cache_cap);
   std::vector<ForwardInput> prepare_inputs(std::vector<Batch>& batch);
-  ForwardInput prepare_dp_group_input(uint32_t dp_rank, Batch& batch);
   void process_group_test();
 
  protected:
@@ -221,8 +211,6 @@ class LLMEngine : public Engine {
   std::vector<std::vector<int32_t>> dp_batch_embedding_ids_;
   std::vector<std::vector<std::string>> dp_batch_request_ids_;
   std::vector<uint64_t> dp_batch_generations_;
-  // Encoder outputs the workers of each DP group cache, for VLM backends.
-  std::vector<EncoderCacheDirectory> encoder_cache_directories_;
 
   // For multi-node serving
   // engine brpc server, all workers connect to engine_server_,
@@ -247,12 +235,9 @@ class LLMEngine : public Engine {
   std::unique_ptr<ThreadPool> threadpool_ = nullptr;
 
   bool layer_forward_interrupted_ = false;
-  bool mtp_prefill_draft_pending_ = false;
 
   // threadpool for link cluster
   std::unique_ptr<ThreadPool> link_threadpool_;
-
-  mutable std::mutex dp_step_meta_mutex_;
 };
 
 }  // namespace xllm

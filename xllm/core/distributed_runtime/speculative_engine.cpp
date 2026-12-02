@@ -16,7 +16,6 @@ limitations under the License.
 #include "speculative_engine.h"
 
 #include <glog/logging.h>
-#include "core/util/env_var.h"
 
 #include <algorithm>
 #include <memory>
@@ -209,11 +208,7 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
   }
 
   if (target_kv_cache_cap.swa_count() > 0 ||
-      draft_kv_cache_cap.swa_count() > 0 ||
-      target_kv_cache_cap.c4_count() > 0 ||
-      target_kv_cache_cap.c128_count() > 0 ||
-      target_kv_cache_cap.c1_count() > 0 ||
-      target_kv_cache_cap.c2_count() > 0) {
+      draft_kv_cache_cap.swa_count() > 0) {
     draft_kv_cache_cap.n_blocks() = target_kv_cache_cap.n_blocks();
     return engine_->allocate_kv_cache(target_kv_cache_cap) &&
            draft_engine_->allocate_kv_cache(draft_kv_cache_cap);
@@ -396,18 +391,6 @@ bool SpeculativeEngineBase<TargetEngine>::unlink_cluster(
   return engine_->unlink_cluster(
       cluster_ids, addrs, ports, src_dp_size, src_kv_split_size);
 };
-
-template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::start_profile() {
-  CHECK(engine_ != nullptr) << "target engine is not initialized";
-  return engine_->start_profile();
-}
-
-template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::stop_profile() {
-  CHECK(engine_ != nullptr) << "target engine is not initialized";
-  return engine_->stop_profile();
-}
 
 template class SpeculativeEngineBase<LLMEngine>;
 template class SpeculativeEngineBase<VLMEngine>;

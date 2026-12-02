@@ -414,7 +414,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   if (empty_shard) {
     wait_kv_push();
     if (!failed_request_ids.empty()) {
-      return make_failed_output(std::move(failed_request_ids));
+      return make_failed_output(std::move(failed_request_ids),
+                                std::move(unsafe_request_ids));
     }
     ForwardOutput output;
     if (sync_policy == ForwardSyncPolicy::NO_SYNC && record_ready_event &&

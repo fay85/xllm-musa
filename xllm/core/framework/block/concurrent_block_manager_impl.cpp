@@ -112,14 +112,6 @@ void ConcurrentBlockManagerImpl::trim_prefetch_blocks(Sequence* seq,
   inner_->trim_prefetch_blocks(seq, max_hit_tokens);
 }
 
-void ConcurrentBlockManagerImpl::publish_linear_checkpoint(
-    Sequence* seq,
-    KVCacheState& kv_state,
-    std::vector<BlockTransferInfo>* swap_transfers) {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  inner_->publish_linear_checkpoint(seq, kv_state, swap_transfers);
-}
-
 void ConcurrentBlockManagerImpl::reset_prefix_cache() {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   inner_->reset_prefix_cache();

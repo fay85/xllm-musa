@@ -30,7 +30,8 @@ void DisaggPDService::ReleaseReservation(
     const proto::ReleaseReservationRequest* request,
     proto::ReleaseReservationResponse* response,
     ::google::protobuf::Closure* done) {
-  disagg_pd_service_impl_->release_reservation_async(request, response, done);
+  brpc::ClosureGuard done_guard(done);
+  disagg_pd_service_impl_->release_reservation(request, response);
 }
 
 void DisaggPDService::CancelRequest(
@@ -58,36 +59,25 @@ void DisaggPDService::FirstGeneration(
     const proto::DisaggGenerationsRequests* request,
     proto::Status* response,
     ::google::protobuf::Closure* done) {
-  // Receive first token from Prefill asynchronously on multi-lane Decode pull pool
-  disagg_pd_service_impl_->decode_recv_first_generation_async(
-      request, response, done);
+  // Receive first token from Prefill, schedule the request to running queue
+  brpc::ClosureGuard done_guard(done);
+  disagg_pd_service_impl_->decode_recv_first_generation(request, response);
 }
 
 void DisaggPDService::MultiGenerations(
-    ::google::protobuf::RpcController* /*controller*/,
+    ::google::protobuf::RpcController* controller,
     const proto::DisaggGenerationsRequests* request,
     proto::Status* response,
     ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  const int gens_count = request != nullptr ? request->multi_gens_size() : 0;
-  LOG(WARNING) << "Rejecting unsupported legacy MultiGenerations RPC in "
-               << "DisaggPDService, multi_gens_size=" << gens_count;
-  if (response != nullptr) {
-    response->set_ok(false);
-  }
+  LOG(FATAL) << "MultiGenerations is not supported in DisaggPDService";
 }
 
 void DisaggPDService::SendPullSignal(
-    ::google::protobuf::RpcController* /*controller*/,
-    const proto::PullSignal* /*request*/,
+    ::google::protobuf::RpcController* controller,
+    const proto::PullSignal* request,
     proto::Status* response,
     ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  LOG(WARNING)
-      << "Rejecting unsupported legacy SendPullSignal RPC in DisaggPDService";
-  if (response != nullptr) {
-    response->set_ok(false);
-  }
+  LOG(FATAL) << "SendPullSignal is not supported in DisaggPDService";
 }
 
 void DisaggPDService::LinkInstance(
@@ -106,42 +96,6 @@ void DisaggPDService::UnlinkInstance(
     ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
   disagg_pd_service_impl_->unlink_instance(request, response);
-}
-
-void DisaggPDService::EnsureLink(
-    ::google::protobuf::RpcController* controller,
-    const proto::EnsureLinkRequest* request,
-    proto::EnsureLinkResult* response,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->ensure_link(request, response);
-}
-
-void DisaggPDService::DrainLink(
-    ::google::protobuf::RpcController* controller,
-    const proto::DrainLinkRequest* request,
-    proto::EnsureLinkResult* response,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->drain_link(request, response);
-}
-
-void DisaggPDService::QueryRequest(
-    ::google::protobuf::RpcController* controller,
-    const proto::AttemptControlRequest* request,
-    proto::AttemptControlResponse* response,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->query_request(request, response);
-}
-
-void DisaggPDService::CancelRequest(
-    ::google::protobuf::RpcController* controller,
-    const proto::AttemptControlRequest* request,
-    proto::AttemptControlResponse* response,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->cancel_request(request, response);
 }
 
 }  // namespace xllm

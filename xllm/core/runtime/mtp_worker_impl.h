@@ -156,8 +156,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
                               ForwardInput& prefill_inputs);
   void prepare_draft_sampling(SamplingParameters& sampling_params) const;
   bool supports_expanded_spec_verify() const;
-  // Whether verify attention gets one expanded decode row per verify token.
-  bool builds_expanded_spec_verify_attention() const;
   bool supports_explicit_spec_verify_replay_update() const;
   bool should_use_explicit_spec_verify_replay_update(
       const ForwardInput& input) const;
@@ -282,8 +280,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   bool device_target_context_ready_for_batch(const ForwardInput& input) const;
   void flush_pending_target_context();
   bool npu_combined_draft_ready() const;
-  bool supports_device_target_context_execution() const;
-  bool can_use_device_target_context(const ForwardInput& input) const;
   bool supports_combined_first_draft_execution() const;
   bool supports_torch_combined_first_draft(const ForwardInput& input) const;
   bool can_use_combined_first_draft(const ForwardInput& input) const;
@@ -329,8 +325,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // before control returns to the scheduler.  The following scheduler turn
   // consumes this output and only submits draft steps 1..N-1.
   PendingDraftContext pending_draft_context_;
-  // Prefill draft input saved after the target token is published.
-  std::optional<ForwardInput> pending_prefill_draft_input_;
 
   // Classified once when the corresponding models are loaded. Decode-path
   // decisions only read these closed policies.
@@ -357,12 +351,12 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   std::shared_ptr<int> spec_verify_attention_buffer_owner_ =
       std::make_shared<int>(0);
 
-  std::unique_ptr<detail::NpuJsonDraftTokenHandoff> json_draft_token_handoff_;
-#endif
-#if defined(USE_NPU) || defined(USE_MUSA)
-  // Stable validate-sampling controls for the greedy path.
+  // Stable validate-sampling controls for the common single-sequence greedy
+  // path.  Their values depend on speculative width, not tensor-parallel
+  // topology, and are rebuilt only when that width changes.
   torch::Tensor mtp_validate_greedy_indices_;
   torch::Tensor mtp_validate_greedy_do_sample_;
+  std::unique_ptr<detail::NpuJsonDraftTokenHandoff> json_draft_token_handoff_;
 #endif
 };
 }  // namespace xllm

@@ -88,7 +88,6 @@ bool has_deepseek_v4_cache_shape(const CompositeBlockManager& composite) {
   const CompositeBlockManager::LeafMap& leaves = composite.leaf_entries();
   return leaves.find(BlockType::SWA) != leaves.end() &&
          leaves.find(BlockType::KV) != leaves.end() &&
-         leaves.find(BlockType::KV) == leaves.end() &&
          leaves.find(BlockType::LINEAR) == leaves.end();
 }
 

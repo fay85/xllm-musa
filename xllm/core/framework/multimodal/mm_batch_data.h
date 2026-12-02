@@ -47,9 +47,6 @@ class MMBatchData {
   void to(const torch::Device& device);
   static MMBatchData to(const MMBatchData& mm_data,
                         const torch::Device& device);
-  static MMBatchData to(const MMBatchData& mm_data,
-                        const torch::Device& device,
-                        bool keep_vision_grid_on_host);
 
   // Size-only previews may use meta tensors; they must never be dispatched.
   void batch(std::vector<MMData> mm_datas, bool materialize_tensors = true);
@@ -87,8 +84,6 @@ class MMBatchData {
   void debug_print() const;
 
  private:
-  void move_to(const torch::Device& device, bool keep_vision_grid_on_host);
-
   uint32_t type_ = MMType::NONE;
   MMDict data_;
   std::vector<MMData> mm_datas_;

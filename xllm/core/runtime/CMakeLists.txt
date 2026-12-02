@@ -21,7 +21,6 @@ cc_library(
     runtime
   HDRS
     options.h
-    native_provider_contract.h
     deepseek_v41_execution_contract.h
     decode_graph_bucket.h
     forward_params.h
@@ -110,7 +109,6 @@ cc_library(
     mm_embed_vlm_worker_impl.cpp
     worker_client.cpp
     xservice_client.cpp
-    native_provider_contract.cpp
     params_utils.cpp
     prefill_layerwise_eligibility.cpp
     draft_model_spec_worker_impl.cpp

@@ -235,7 +235,6 @@ inline void clear_contiguous_input_buffer_tensor_targets(
     ModelInputParams& params) {
   params.embedding.input_embedding = torch::Tensor();
   params.embedding.linear_state_indices = torch::Tensor();
-  params.embedding.linear_state_read_indices = torch::Tensor();
   params.embedding.mtp_bootstrap_embeddings = torch::Tensor();
   params.block_copy.src_block_indices = torch::Tensor();
   params.block_copy.dst_block_indices = torch::Tensor();
@@ -282,8 +281,6 @@ inline bool add_model_tensors_to_plan(const ModelInputParams& source,
                   &target.embedding.input_embedding) &&
          plan.add(source.embedding.linear_state_indices,
                   &target.embedding.linear_state_indices) &&
-         plan.add(source.embedding.linear_state_read_indices,
-                  &target.embedding.linear_state_read_indices) &&
          plan.add(source.embedding.mtp_bootstrap_embeddings,
                   &target.embedding.mtp_bootstrap_embeddings) &&
          plan.add(source.block_copy.src_block_indices,
@@ -449,12 +446,6 @@ struct StepDecodeMeta {
 // Inputs for forward execution
 struct ForwardInput {
   ForwardInput to(const torch::Device& device, torch::ScalarType dtype) const {
-    return to(device, dtype, /*keep_vision_grid_on_host=*/false);
-  }
-
-  ForwardInput to(const torch::Device& device,
-                  torch::ScalarType dtype,
-                  bool keep_vision_grid_on_host) const {
     if (device_tensors_ready) {
       return *this;
     }
@@ -470,7 +461,7 @@ struct ForwardInput {
         if (buffer_inputs.device_tensors_ready) {
           return buffer_inputs;
         }
-        return buffer_inputs.to(device, dtype, keep_vision_grid_on_host);
+        return buffer_inputs.to(device, dtype);
       }
     }
 
@@ -491,7 +482,7 @@ struct ForwardInput {
     inputs.token_ids = safe_to(source_token_ids, device, true);
     inputs.positions = detail::normalize_positions_for_device(
         safe_to(source_positions, device, true));
-    inputs.input_params = input_params.to(device, keep_vision_grid_on_host);
+    inputs.input_params = input_params.to(device);
     inputs.sampling_params = sampling_params.to(device, dtype);
     inputs.decoder_sampling_params = decoder_sampling_params.to(device, dtype);
     copy_metadata_to(inputs);
@@ -570,7 +561,6 @@ struct ForwardInput {
     inputs.transfer_kv_infos = transfer_kv_infos;
     inputs.step_decode = step_decode;
     inputs.skip_sampling_for_logits_only = skip_sampling_for_logits_only;
-    inputs.mtp_prefill_phase = mtp_prefill_phase;
     inputs.return_selected_hidden = return_selected_hidden;
     inputs.kv_slot_layout = kv_slot_layout;
     inputs.metadata_ready_event = metadata_ready_event;
@@ -651,10 +641,6 @@ struct ForwardInput {
   std::optional<StepDecodeMeta> step_decode;
   // If true, skip sampler forward and only keep logits.
   bool skip_sampling_for_logits_only = false;
-  // 0: target and draft together. 1: return the target token first.
-  // 2: run the draft prefill stashed by phase 1. Scheduler-local RPC
-  // marker; the draft continuation carries no new batch.
-  uint8_t mtp_prefill_phase = 0;
   // If true, populate ForwardOutput.selected_hidden with hidden states matching
   // the `logits` selection layout. Used by DSpark ConfidenceHead which needs
   // pre-lm_head hidden states of the draft tokens.

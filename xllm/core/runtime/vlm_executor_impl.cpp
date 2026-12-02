@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include "common/metrics.h"
 #include "core/framework/config/execution_config.h"
 #include "core/platform/platform.h"
 #include "core/runtime/base_executor_impl.h"

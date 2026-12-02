@@ -366,8 +366,6 @@ struct ModelArgs {
 
   PROPERTY(int64_t, mm_spatial_merge_size) = 0;
   PROPERTY(int64_t, mm_spatial_patch_size) = 0;
-  PROPERTY(int64_t, mm_downsample_ratio) = 3;
-  PROPERTY(float, mm_rope_theta) = 10000.0f;
 
   // DeepSeek-V4.1 vision tower: spatial merge ratio + 2D-RoPE theta.
   // Defaults mirror the vision_config fallbacks used by the loader
