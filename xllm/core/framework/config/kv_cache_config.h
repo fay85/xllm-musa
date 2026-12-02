@@ -21,8 +21,6 @@ limitations under the License.
 
 #include "core/common/macros.h"
 #include "core/framework/config/option_category.h"
-#include "core/framework/kv_cache/deepseek_v4_cache_geometry.h"
-
 namespace xllm {
 
 class JsonReader;
@@ -50,6 +48,8 @@ class KVCacheConfig final {
          "indexer_cache_dtype",
          "enable_prefix_cache",
          "enable_in_batch_prefix_cache",
+         "prefill_layerwise_num_buffers",
+         "prefill_layerwise_host_memory_gb",
          "max_linear_state_cache_slots",
          "xxh3_128bits_seed",
          "enable_xtensor",
@@ -58,10 +58,6 @@ class KVCacheConfig final {
   }
 
   PROPERTY(int32_t, block_size) = 128;
-
-  [[nodiscard]] const Dsv4CacheGeometry& dsv4_cache_geometry() const {
-    return dsv4_cache_geometry_;
-  }
 
   PROPERTY(int64_t, max_cache_size) = 0;
 
@@ -75,6 +71,16 @@ class KVCacheConfig final {
 
   PROPERTY(bool, enable_in_batch_prefix_cache) = false;
 
+  // Zero preserves the ordinary per-layer Device cache allocation.
+  PROPERTY(int32_t, prefill_layerwise_num_buffers) = 0;
+
+  PROPERTY(double, prefill_layerwise_host_memory_gb) = 8.0;
+
+  [[nodiscard]] int64_t prefill_layerwise_host_memory_bytes() const {
+    return static_cast<int64_t>(prefill_layerwise_host_memory_gb() * 1024 *
+                                1024 * 1024);
+  }
+
   PROPERTY(int64_t, max_linear_state_cache_slots) = 0;
 
   PROPERTY(uint32_t, xxh3_128bits_seed) = 1024;
@@ -82,9 +88,6 @@ class KVCacheConfig final {
   PROPERTY(bool, enable_xtensor) = false;
 
   PROPERTY(int64_t, phy_page_granularity_size) = 2 * 1024 * 1024;
-
- private:
-  Dsv4CacheGeometry dsv4_cache_geometry_;
 };
 
 }  // namespace xllm

@@ -24,6 +24,7 @@ states, and the QuaRot adaptation are inherited unchanged from DFlash.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -31,6 +32,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from xllm.python.attention.backend import AttentionBackend, AttentionMetadata
+from xllm.python.model_executor.execution_context import ExecutionMetadataBuilder
+from xllm.python.model_executor.execution_pipeline import ExecutionPipeline
+from xllm.python.model_executor.runner import RunnerConfig
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models.qwen3 import Qwen3DecoderLayer
 from xllm.python.models.qwen3_dflash import (
@@ -50,18 +55,41 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
 
     @classmethod
     def from_dict(cls, d: dict) -> DFlash2Qwen3Config:
-        base = DFlashQwen3Config.from_dict(d)
+        # Community DFlash2 checkpoints (incoai/GLM-5.3-DFlash2 and the
+        # GLM-5.3-Flash pairing) nest the geometry under "dflash_config"
+        # (block_size, conv_group_size, ...); our own exports use flat
+        # top-level dflash2_* keys. Accept either, flat first. The C++
+        # qwen3.h ModelArgs loader reads only the nested dflash_config.*
+        # path; the flat-key preference is a Python-side extension.
+        nested = d.get("dflash_config") or {}
+        if not isinstance(nested, dict):
+            raise ValueError(f"dflash_config must be a dict when present, got {type(nested).__name__}")
+
+        base = DFlashQwen3Config.from_dict(cls._apply_swa_aliases(d, nested))
+
+        def pick(flat_key: str, nested_key: str) -> int:
+            if flat_key in d:
+                return int(d[flat_key])
+            return int(nested.get(nested_key, 0))
+
         return cls(
             **base.__dict__,
-            dflash2_block_size=int(d.get("dflash2_block_size", 0)),
-            dflash2_conv_group_size=int(d.get("dflash2_conv_group_size", 0)),
-            dflash2_conv_kernel_size=int(d.get("dflash2_conv_kernel_size", 0)),
-            dflash2_selector_rank=int(d.get("dflash2_selector_rank", 0)),
-            dflash2_selector_top_k=int(d.get("dflash2_selector_top_k", 0)),
+            dflash2_block_size=pick("dflash2_block_size", "block_size"),
+            dflash2_conv_group_size=pick("dflash2_conv_group_size", "conv_group_size"),
+            dflash2_conv_kernel_size=pick("dflash2_conv_kernel_size", "conv_kernel_size"),
+            dflash2_selector_rank=pick("dflash2_selector_rank", "selector_rank"),
+            dflash2_selector_top_k=pick("dflash2_selector_top_k", "selector_top_k"),
         )
+
+    def _requires_explicit_sliding_layer_types(self) -> bool:
+        return False
 
     def validate(self) -> None:
         super().validate()
+        if self.layer_types and self.layer_types != ("sliding_attention",) * self.n_layers:
+            raise ValueError(
+                "DFlash2 applies the block window to every layer; layer_types must be all sliding or empty"
+            )
         if self.sliding_window <= 0:
             raise ValueError("DFlash2 requires sliding_window > 0")
         if self.dflash2_block_size <= 0:
@@ -285,6 +313,10 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             device,
         )
 
+    def _configure_sliding_attention(self, cfg: DFlashQwen3Config) -> None:
+        # DFlash2DecoderLayer owns the non-causal block window.
+        pass
+
     def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> ScopedWeightLoader:
         all_weights = super().load_weights(state_dicts, tp_rank, tp_size)
         # Replicated selector codebooks + projection; loaded from the model root.
@@ -298,6 +330,34 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     config_cls = DFlash2Qwen3Config
     model_cls = DFlash2Qwen3Model
+
+    def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
+        window = (self.cfg.sliding_window - 1, self.draft_query_width - 1)
+        return (
+            type(self) is DFlash2Qwen3ForCausalLM
+            and self.draft_query_width == self.cfg.dflash2_block_size
+            and self._supports_device_only_decode_geometry(kv_page_size)
+            and all(
+                not layer.self_attn.attn.causal
+                and layer.self_attn.attn.attention_window == window
+                and layer.self_attn.attn.sliding_window == self.cfg.sliding_window
+                for layer in self.model.layers
+            )
+        )
+
+    def create_execution_pipeline(
+        self,
+        builders: Sequence[ExecutionMetadataBuilder],
+        runner_config: RunnerConfig,
+        *,
+        attention_backend: AttentionBackend | None = None,
+        restore_history: Callable[[AttentionMetadata], None] | None = None,
+    ) -> ExecutionPipeline:
+        from xllm.python.pipelines.dflash2_pipeline import DFlash2ExecutionPipeline
+
+        return DFlash2ExecutionPipeline(
+            self, builders, runner_config, attention_backend=attention_backend, restore_history=restore_history
+        )
 
     def dflash2_candidates(
         self,

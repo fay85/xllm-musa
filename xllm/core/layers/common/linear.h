@@ -227,7 +227,6 @@ class QKVParallelLinearImpl : public torch::nn::Module {
     stream << name() << " " << weight().sizes() << " " << weight().device();
   }
 
-  // return the weight (for testing)
   torch::Tensor weight() const {
     if (qweight_is_loaded_) {
       return qweight_;
@@ -261,6 +260,14 @@ class QKVParallelLinearImpl : public torch::nn::Module {
   torch::Tensor weight_offset() const { return weight_offset_; }
   bool is_weight_scale_loaded() const { return weight_scale_is_loaded_; }
   bool is_weight_offset_loaded() const { return weight_offset_is_loaded_; }
+
+#if defined(USE_MUSA)
+  // Block-FP8 checkpoint scales are distinct from W8A8 weight_scale.
+  torch::Tensor weight_scale_inv() const { return weight_scale_inv_; }
+  bool is_weight_scale_inv_loaded() const {
+    return weight_scale_inv_is_loaded_;
+  }
+#endif
 
   // Get FP8 input scale for fused RMSNorm+FP8 quantization
   // For QKV, returns max of Q/K/V scales (per-tensor)
@@ -352,7 +359,8 @@ class RowParallelLinearImpl : public torch::nn::Module {
       const QuantArgs& quant_args,
       ProcessGroup* process_group,
       const torch::TensorOptions& options,
-      const LinearExtraArgs& linear_extra_args = LinearExtraArgs());
+      const LinearExtraArgs& linear_extra_args = LinearExtraArgs(),
+      bool share_token_scale = false);
 
   torch::Tensor forward(torch::Tensor input);
 
@@ -372,7 +380,6 @@ class RowParallelLinearImpl : public torch::nn::Module {
     stream << name() << " " << weight_.sizes() << " " << weight_.device();
   }
 
-  // return the weight (for testing)
   torch::Tensor weight() const {
     if (qweight_is_loaded_) {
       return qweight_;
@@ -439,6 +446,7 @@ class RowParallelLinearImpl : public torch::nn::Module {
 
   // whether to reduce the results
   bool enable_result_reduction_;
+  bool share_token_scale_;
 
   // parallel process group
   ProcessGroup* process_group_;
@@ -482,7 +490,6 @@ class ReplicatedLinearImpl : public torch::nn::Module {
     stream << name() << " " << weight_.sizes() << " " << weight_.device();
   }
 
-  // return the weight (for testing)
   torch::Tensor weight() const { return weight_; }
   bool is_weight_loaded() const {
     if (is_w8a8_dynamic_quant(resolved_weight_quant_method_)) {

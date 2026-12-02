@@ -50,8 +50,8 @@ DECLARE_int32(capture_hidden_state_layer);
 DECLARE_bool(enable_return_embedding_modality_tags);
 
 DECLARE_int32(limit_image_per_prompt);
+DECLARE_string(mm_args);
 
-DECLARE_int32(image_max_tokens_num);
 DECLARE_int32(fps_min_frames);
 DECLARE_int32(fps_max_frames);
 DECLARE_int32(video_max_token_num);
@@ -78,6 +78,10 @@ DECLARE_int64(max_encoder_cache_size);
 DECLARE_int64(max_processor_cache_items);
 
 DECLARE_uint32(xxh3_128bits_seed);
+
+DECLARE_int32(dp_balance_abs_threshold);
+DECLARE_double(dp_balance_rel_threshold);
+DECLARE_double(dp_cache_threshold);
 
 DECLARE_int32(max_tokens_per_batch);
 
@@ -169,6 +173,8 @@ DECLARE_bool(enable_graph);
 
 DECLARE_bool(disable_graph_warmup);
 
+DECLARE_string(graph_capture_sizes);
+
 DECLARE_bool(enable_graph_double_buffer);
 
 DECLARE_bool(enable_graph_mode_decode_no_padding);
@@ -181,11 +187,11 @@ DECLARE_int32(max_tokens_for_graph_mode);
 
 DECLARE_int32(acl_graph_decode_batch_size_limit);
 
-DECLARE_string(python_graph_backend);
-
 DECLARE_bool(enable_fia_decode);
 
 DECLARE_bool(enable_chunked_prefill);
+
+DECLARE_int32(max_vit_attention_units_per_chunk);
 
 DECLARE_string(master_node_addr);
 
@@ -224,6 +230,10 @@ DECLARE_string(etcd_addr);
 
 DECLARE_string(etcd_namespace);
 
+DECLARE_string(control_plane_shard_id);
+
+DECLARE_string(instance_pool_id);
+
 DECLARE_bool(enable_service_routing);
 
 DECLARE_double(heart_beat_interval);
@@ -255,6 +265,8 @@ DECLARE_bool(enable_starve_prevent);
 DECLARE_uint32(prefetch_timeout);
 
 DECLARE_uint32(prefetch_batch_size);
+
+DECLARE_uint32(prefetch_valid_blocks_per_batch);
 
 DECLARE_uint32(layers_wise_copy_batchs);
 
@@ -396,7 +408,11 @@ DECLARE_bool(dit_debug_print);
 
 DECLARE_bool(dit_enable_vae_tiling);
 
-DECLARE_bool(dit_enable_joyo_text_encoder);
+DECLARE_int64(dit_vae_tail_chunk_frames);
+
+DECLARE_int64(dit_h3_vae_max_window_clips);
+
+DECLARE_bool(dit_enable_text_encoder);
 
 DECLARE_bool(dit_sparse_attention_enabled);
 

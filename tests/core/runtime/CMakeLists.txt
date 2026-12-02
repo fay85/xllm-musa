@@ -1,23 +1,91 @@
 include(cc_test)
 
-# CPU tensors exercise the VLM/text-MTP dispatch in the MUSA runtime build.
 if(USE_MUSA)
   cc_test(
-    NAME vlm_executor_eager_draft_test
-    CPU_ONLY
-    SRCS vlm_executor_eager_draft_test.cpp
-    DEPS :runtime :models :batch :block :platform torch glog::glog GTest::gtest_main
+    NAME musa_graph_executor_test
+    SRCS musa_graph_executor_test.cpp
+    DEPS :runtime :cuda_kernels :platform :config torch_musa GTest::gtest_main glog::glog
+    RUN_SERIAL
   )
-  target_link_libraries(vlm_executor_eager_draft_test PRIVATE
-    musa_python torch_python Python::Python tvm_ffi)
-
-  cc_test(
-    NAME musa_prefill_graph_policy_test
-    CPU_ONLY
-    SRCS musa_prefill_graph_policy_test.cpp
-    DEPS GTest::gtest_main
-  )
+  target_link_libraries(musa_graph_executor_test PRIVATE
+    "$<LINK_GROUP:RESCAN,platform,config,util>")
 endif()
+
+# The host descriptor codec and admission classification need no device setup.
+# Keep their regressions separate from process-global NPU test initialization.
+cc_test(
+  NAME constraint_snapshot_transport_test
+  CPU_ONLY
+  SRCS constraint_snapshot_transport_test.cpp
+  DEPS :runtime :scheduler :config GTest::gtest_main
+)
+target_link_libraries(constraint_snapshot_transport_test PRIVATE
+  Python::Python
+  $<$<BOOL:${USE_NPU}>:torch_npu>
+  $<$<BOOL:${USE_NPU}>:torch_python>
+  $<$<BOOL:${USE_NPU}>:ascendcl>
+  $<$<BOOL:${USE_NPU}>:hccl>
+  $<$<BOOL:${USE_NPU}>:c_sec>
+  $<$<BOOL:${USE_NPU}>:nnopbase>)
+
+cc_test(
+  NAME xservice_client_test
+  CPU_ONLY
+  SRCS xservice_client_test.cpp
+  DEPS :runtime :config etcd_registry_fixture GTest::gtest_main
+)
+target_link_libraries(xservice_client_test PRIVATE
+  Python::Python
+  $<$<BOOL:${USE_NPU}>:torch_npu>
+  $<$<BOOL:${USE_NPU}>:ascendcl>
+  $<$<BOOL:${USE_NPU}>:hccl>
+  $<$<BOOL:${USE_NPU}>:c_sec>
+  $<$<BOOL:${USE_NPU}>:nnopbase>)
+
+cc_test(
+  NAME prefill_layerwise_eligibility_test
+  CPU_ONLY
+  SRCS prefill_layerwise_eligibility_test.cpp
+  DEPS :runtime GTest::gtest_main
+)
+target_link_libraries(prefill_layerwise_eligibility_test PRIVATE
+  Python::Python
+  $<$<BOOL:${USE_NPU}>:torch_npu>
+  $<$<BOOL:${USE_NPU}>:torch_python>
+  $<$<BOOL:${USE_NPU}>:ascendcl>
+  $<$<BOOL:${USE_NPU}>:hccl>
+  $<$<BOOL:${USE_NPU}>:c_sec>
+  $<$<BOOL:${USE_NPU}>:nnopbase>)
+
+if(USE_NPU)
+  cc_test(
+    NAME py_runtime_module_test
+    CPU_ONLY
+    SRCS py_runtime_module_test.cpp
+    DEPS :runtime :models :state_dict torch_python Python::Python GTest::gtest_main
+    ENVIRONMENT "TORCH_DEVICE_BACKEND_AUTOLOAD=0"
+  )
+  target_link_libraries(py_runtime_module_test PRIVATE
+    torch_npu ascendcl hccl c_sec nnopbase)
+  target_link_options(py_runtime_module_test PRIVATE
+    "-Wl,--whole-archive"
+    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
+    "-Wl,--no-whole-archive")
+endif()
+
+cc_test(
+  NAME
+    dit_executor_test
+  CPU_ONLY
+  SRCS
+    dit_executor_test.cpp
+    ${PROJECT_SOURCE_DIR}/xllm/core/runtime/dit_executor.cpp
+  DEPS
+    :batch
+    :common
+    glog::glog
+    GTest::gtest_main
+)
 
 cc_test(
   NAME
@@ -43,7 +111,19 @@ cc_test(
   DEPS
     :util
     :platform
-    $<$<BOOL:${USE_NPU}>:config>
+    :config
+    torch
+    glog::glog
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    dflash_context_positions_test
+  CPU_ONLY
+  SRCS
+    dflash_context_positions_test.cpp
+  DEPS
     torch
     glog::glog
     GTest::gtest_main
@@ -67,19 +147,66 @@ cc_test(
   CPU_ONLY
   SRCS
     acl_graph_bucket_policy_test.cpp
+    ${PROJECT_SOURCE_DIR}/xllm/core/runtime/decode_graph_bucket.cpp
+    ${PROJECT_SOURCE_DIR}/xllm/core/scheduler/profile/decode_graph_warmup_plan.cpp
   DEPS
+    :platform
     GTest::gtest_main
 )
 
+if(USE_NPU OR USE_MUSA)
+  cc_test(
+    NAME llm_worker_output_test
+    SRCS llm_worker_output_test.cpp
+    DEPS :runtime :models :batch :block :platform GTest::gtest_main
+  )
+  if(USE_NPU)
+    target_link_libraries(llm_worker_output_test PRIVATE
+      torch_npu torch_python Python::Python ascendcl hccl c_sec nnopbase)
+    target_link_options(llm_worker_output_test PRIVATE
+      "-Wl,--whole-archive"
+      "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
+      "-Wl,--no-whole-archive")
+  endif()
+endif()
+
 if(USE_NPU)
   cc_test(
+    NAME dspark_decode_step_test
+    SRCS dspark_decode_step_test.cpp
+    DEPS :runtime :models :batch :block :platform GTest::gtest_main
+  )
+  target_compile_definitions(dspark_decode_step_test PRIVATE
+    XLLM_RUNTIME_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(dspark_decode_step_test PRIVATE
+    torch_npu torch_python Python::Python ascendcl hccl c_sec nnopbase)
+  target_link_options(dspark_decode_step_test PRIVATE
+    "-Wl,--whole-archive"
+    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
+    "-Wl,--no-whole-archive")
+
+  cc_test(
     NAME dflash2_prelaunch_lifecycle_test
+    RUN_SERIAL
     SRCS dflash2_prelaunch_lifecycle_test.cpp
     DEPS :runtime :models :batch :block :platform GTest::gtest_main
   )
   target_link_libraries(dflash2_prelaunch_lifecycle_test PRIVATE
     torch_npu torch_python Python::Python ascendcl hccl c_sec nnopbase)
   target_link_options(dflash2_prelaunch_lifecycle_test PRIVATE
+    "-Wl,--whole-archive"
+    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
+    "-Wl,--no-whole-archive")
+
+  # Isolate process-wide execution counters and the NPU worker lifecycle.
+  cc_test(
+    NAME vlm_execution_metrics_test
+    SRCS vlm_execution_metrics_test.cpp
+    DEPS :runtime :models :batch :block :platform GTest::gtest_main
+  )
+  target_link_libraries(vlm_execution_metrics_test PRIVATE
+    torch_npu torch_python Python::Python ascendcl hccl c_sec nnopbase)
+  target_link_options(vlm_execution_metrics_test PRIVATE
     "-Wl,--whole-archive"
     "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
     "-Wl,--no-whole-archive")
@@ -197,10 +324,10 @@ if(USE_NPU)
     "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
     "-Wl,--no-whole-archive")
 
-  # This case captures and replays three ACL graphs on NPU 0. Running it
+  # This case captures and replays an ACL graph on NPU 0. Running it
   # alongside hundreds of torch_npu test processes can stall graph cleanup.
   set_tests_properties(
-    AclGraphTaskUpdateTest.StaticMtpPrepareReplaysFiaSpecVerifyWidths
+    AclGraphTaskUpdateTest.FiaSpecVerifyDeclinesStaticPrepareAndReplaysDynamically
     PROPERTIES RUN_SERIAL TRUE)
 endif()
 
@@ -211,7 +338,7 @@ cc_test(
   SRCS
     worker_json_object_overlap_test.cpp
   DEPS
-    :json_object_grammar
+    :constraint
     GTest::gtest_main
 )
 
@@ -230,6 +357,66 @@ if(USE_NPU OR USE_MLU)
 endif()
 
 if(USE_MLU)
+  # Fork before device initialization to test sampling on orthogonal TP/CP groups.
+  cc_test(
+    NAME vlm_worker_sampling_test
+    SRCS vlm_worker_sampling_test.cpp
+    DEPS :runtime :model_loader :platform :util :parallel_state
+         GTest::gtest_main torch_mlu glog::glog
+  )
+  set_tests_properties(
+    VlmWorkerSamplingTest.OverlapTokensAgreeAcrossTpAndCpAfterRngDiverges
+    PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+
+  # Fork ranks before device initialization to exercise real TP/DP/EP groups.
+  cc_test(
+    NAME
+      deepseek_v41_dp_decode_test
+    SRCS
+      deepseek_v41_dp_decode_test.cpp
+    DEPS
+      :runtime
+      :model_loader
+      :platform
+      :util
+      :parallel_state
+      GTest::gtest_main
+      torch_mlu
+      glog::glog
+  )
+
+  cc_test(
+    NAME deepseek_v41_vlm_graph_test
+    SRCS deepseek_v41_vlm_graph_test.cpp
+    DEPS :runtime :model_loader :tests_utils :platform
+         GTest::gtest_main torch_mlu
+  )
+  cc_test(
+    NAME
+      deepseek_v41_dspark_graph_test
+    SRCS
+      deepseek_v41_dspark_graph_test.cpp
+    DEPS
+      :runtime
+      :model_loader
+      :tests_utils
+      :platform
+      GTest::gtest_main
+      torch_mlu
+  )
+
+  cc_test(
+    NAME
+      mlu_dflash2_sampling_test
+    SRCS
+      mlu_dflash2_sampling_test.cpp
+    DEPS
+      :runtime
+      :platform
+      GTest::gtest_main
+      torch_mlu
+  )
+
   cc_test(
     NAME
       mlu_graph_executor_test
@@ -266,14 +453,9 @@ if(USE_MLU)
       glog::glog
   )
   set_tests_properties(
-    MluGraphDpCollectiveTest.AllRanksCaptureThenReplay
-    MluGraphDpCollectiveTest.OneRankRejectsSoAllRunEager
-    MluGraphDpCollectiveTest.DifferentPlansMakeAllRunEager
-    MluGraphDpCollectiveTest.DifferentEmbeddingPresenceMakesAllRunEager
-    MluGraphDpCollectiveTest.PartialCacheHitRecapturesThenReplays
-    MluGraphDpCollectiveTest.VlmAllRanksCaptureThenReplay
-    MluGraphDpCollectiveTest.VlmOneRankRejectsSoAllRunEager
-    MluGraphDpCollectiveTest.VlmPartialCacheHitRecapturesThenReplays
+    MluGraphDpCollectiveTest.DecodeRanksAgreeOnCaptureReplayAndFallback
+    MluGraphDpCollectiveTest.MtpRanksAgreeOnSchemaAndCacheActions
+    MluGraphDpCollectiveTest.VlmRanksAgreeOnCaptureReplayAndFallback
     PROPERTIES RUN_SERIAL TRUE TIMEOUT 150)
 endif()
 
@@ -332,3 +514,10 @@ if(USE_DCU)
       hip::host
   )
 endif()
+
+cc_test(
+  NAME provider_contract_test
+  CPU_ONLY
+  SRCS provider_contract_test.cpp
+  DEPS :provider_contract :block :config :runtime GTest::gtest_main
+)

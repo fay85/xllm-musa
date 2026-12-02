@@ -101,37 +101,36 @@ Glm5NextDecoderLayerImpl::Glm5NextDecoderLayerImpl(const ModelContext& context,
   if (role_.attention == Glm5NextAttentionRole::KDA) {
     kda_ = register_module("self_attn", Glm5NextKDA(context));
   } else {
-    dsa_ = register_module("self_attn", DeepseekV2Attention(context));
+    dsa_ = register_module("self_attn", DeepseekV32Attention(context));
   }
 
   if (role_.mlp == Glm5NextMlpRole::DENSE) {
     dense_mlp_ =
         register_module("mlp",
-                        DenseMLP(hidden_size,
-                                 args.intermediate_size(),
-                                 /*is_gated=*/true,
-                                 /*has_bias=*/false,
-                                 args.hidden_act(),
-                                 /*enable_result_reduction=*/true,
-                                 quant_args,
-                                 parallel_args.tp_group_,
-                                 options,
-                                 /*module_prefix=*/"",
-                                 static_cast<double>(args.swiglu_limit())));
+                        MluDenseMLP(hidden_size,
+                                    args.intermediate_size(),
+                                    /*is_gated=*/true,
+                                    /*has_bias=*/false,
+                                    args.hidden_act(),
+                                    /*enable_result_reduction=*/true,
+                                    quant_args,
+                                    parallel_args.tp_group_,
+                                    options,
+                                    /*module_prefix=*/"",
+                                    static_cast<double>(args.swiglu_limit())));
   } else {
     const std::shared_ptr<ModelStreamRegistry>& streams =
         context.stream_registry();
     sparse_moe_ = register_module(
         "mlp",
-        DeepseekV4SparseMoEBlock(
-            args,
-            quant_args,
-            parallel_args,
-            options,
-            /*use_hash=*/false,
-            streams->get(ExecutionStreamRole::COMMUNICATION),
-            streams->get(ExecutionStreamRole::AUXILIARY_COMPUTE),
-            "model.layers." + std::to_string(layer_id) + ".mlp"));
+        SparseMoEBlock(args,
+                       quant_args,
+                       parallel_args,
+                       options,
+                       /*use_hash=*/false,
+                       streams->get(ExecutionStreamRole::COMMUNICATION),
+                       streams->get(ExecutionStreamRole::AUXILIARY_COMPUTE),
+                       "model.layers." + std::to_string(layer_id) + ".mlp"));
   }
 }
 

@@ -44,6 +44,9 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
 
   ~PyExecutorImpl() override;
 
+  bool supports_device_only_decode_inputs() const override;
+  void set_device_only_decode_inputs(bool enabled) override;
+
   ForwardInput prepare_inputs(Batch& batch) override;
 
   ModelOutput run(const torch::Tensor& tokens,
@@ -59,6 +62,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   bool enable_mla_ = false;
 
   pybind11::object py_executor_;
+  pybind11::object py_model_output_type_;
   std::unique_ptr<PyMultimodalExecutor> multimodal_executor_;
   bool kv_bound_ = false;
   int64_t kv_layer_count_ = 0;

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "chat_service_impl.h"
+#include "api_service/chat_service_impl.h"
 
 #include <absl/strings/escaping.h>
 #include <absl/time/clock.h>
@@ -27,10 +27,12 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <string>
-#include <string_view>
+#include <type_traits>
 #include <unordered_set>
 
+#include "api_service/mm_service_utils.h"
 #include "api_service/request_admission.h"
+#include "api_service/serving_mode.h"
 #include "api_service/stream_output_parser.h"
 #include "api_service/utils.h"
 #include "core/common/instance_name.h"
@@ -38,12 +40,14 @@ limitations under the License.
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/rec_master.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/lora/lora_runtime.h"
 #include "core/framework/request/rec_type.h"
 #include "core/framework/request/request_params.h"
 #include "core/runtime/xservice_client.h"
+#include "core/util/binary_payload.h"
+#include "core/util/scope_guard.h"
 #include "core/util/utils.h"
 #include "core/util/uuid.h"
-#include "mm_service_utils.h"
 
 #ifdef unlikely
 #undef unlikely
@@ -118,12 +122,14 @@ bool send_tool_call_chunk(std::shared_ptr<ChatCall> call,
 }
 
 template <typename ChatCall>
-bool send_normal_text_chunk(std::shared_ptr<ChatCall> call,
-                            size_t index,
-                            const std::string& content,
-                            const std::string& request_id,
-                            int64_t created_time,
-                            const std::string& model) {
+bool send_normal_text_chunk(
+    std::shared_ptr<ChatCall> call,
+    size_t index,
+    const std::string& content,
+    const std::string& request_id,
+    int64_t created_time,
+    const std::string& model,
+    const std::optional<std::vector<LogProb>>& logprobs = std::nullopt) {
   auto& response = call->response();
   response.Clear();
   response.set_object("chat.completion.chunk");
@@ -135,6 +141,7 @@ bool send_normal_text_chunk(std::shared_ptr<ChatCall> call,
   choice->set_index(index);
   auto* delta = choice->mutable_delta();
   delta->set_content(content);
+  set_logprobs(choice, logprobs);
 
   return call->write(response);
 }
@@ -225,12 +232,16 @@ bool send_delta_to_client_brpc(
     const RequestOutput& output,
     std::shared_ptr<StreamOutputParser> stream_parser = nullptr) {
   auto& response = call->response();
+  output.token_submission_tracked = true;
 
   if (stream_parser && output.outputs.size() > 0) {
     stream_parser->check_resize_for_index(output.outputs.size() - 1);
   }
   // send delta to client
   for (const auto& seq_output : output.outputs) {
+    auto submission = call->token_submission();
+    // Writes stage SSE here; checks still catch serialization/closed-stream
+    // failures. Transport submission is acknowledged only by commit().
     const auto& index = seq_output.index;
     std::string cur_text = seq_output.text;
 
@@ -262,12 +273,14 @@ bool send_delta_to_client_brpc(
           cur_text = "";
         }
         if (result.reasoning_text.has_value()) {
-          send_reasoning_text_chunk(call,
-                                    index,
-                                    result.reasoning_text.value(),
-                                    request_id,
-                                    created_time,
-                                    model);
+          if (!send_reasoning_text_chunk(call,
+                                         index,
+                                         result.reasoning_text.value(),
+                                         request_id,
+                                         created_time,
+                                         model)) {
+            return false;
+          }
         }
       }
     }
@@ -285,39 +298,41 @@ bool send_delta_to_client_brpc(
           return false;
         }
       } else {
-        response.Clear();
-        response.set_object("chat.completion.chunk");
-        response.set_id(request_id);
-        response.set_created(created_time);
-        response.set_model(model);
-        auto* choice = response.add_choices();
-        choice->set_index(index);
-        set_logprobs(choice, seq_output.logprobs);
-        auto* message = choice->mutable_delta();
-        message->set_content(cur_text);
-        if (!call->write(response)) {
+        if (!send_normal_text_chunk(call,
+                                    index,
+                                    cur_text,
+                                    request_id,
+                                    created_time,
+                                    model,
+                                    seq_output.logprobs)) {
           return false;
         }
       }
     }
 
+    // Token metadata is independent of decoded/parser-visible text. Emit it
+    // even while byte fallback, stop suppression or a parser buffers text.
+    if (seq_output.logprobs.has_value() && !seq_output.logprobs->empty() &&
+        (cur_text.empty() ||
+         (stream_parser && stream_parser->is_tool_call()))) {
+      if (!send_normal_text_chunk(call,
+                                  index,
+                                  /*content=*/"",
+                                  request_id,
+                                  created_time,
+                                  model,
+                                  seq_output.logprobs)) {
+        return false;
+      }
+    }
+
+    if (!submission.commit()) {
+      return false;
+    }
+    seq_output.token_submission_confirmed = true;
+
     // Handle finish reason
     if (seq_output.finish_reason.has_value()) {
-      const std::string pending_text =
-          api_service::take_pending_tool_parser_text(stream_parser.get(), index);
-      if (!pending_text.empty()) {
-        response.Clear();
-        response.set_object("chat.completion.chunk");
-        response.set_id(request_id);
-        response.set_created(created_time);
-        response.set_model(model);
-        auto* pending_choice = response.add_choices();
-        pending_choice->set_index(index);
-        pending_choice->mutable_delta()->set_content(pending_text);
-        if (!call->write(response)) {
-          return false;
-        }
-      }
       // Check for unstreamed tool args before sending finish reason
       if (stream_parser && stream_parser->get_has_tool_call(index)) {
         auto send_func = [&](const std::string& arguments, int tool_index) {
@@ -368,7 +383,7 @@ bool send_delta_to_client_brpc(
     response.set_model(model);
     auto* proto_usage = response.mutable_usage();
     api_service::set_proto_usage(proto_usage, usage);
-    if (!call->write(response)) {
+    if (!call->write(response, /*empty_array_field=*/"choices")) {
       return false;
     }
   }
@@ -421,7 +436,8 @@ bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
     }
 
     // handle tool call output
-    if (!tools.empty() && !tool_call_parser_format.empty() &&
+    if (api_service::should_run_tool_call_parser(tools,
+                                                 tool_call_parser_format) &&
         !cur_text.empty()) {
       auto* arena = response.GetArena();
       auto result =
@@ -471,6 +487,42 @@ bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
   return call->write_and_finish(response);
 }
 
+std::vector<Message> chat_messages_from_proto(const proto::ChatRequest& request,
+                                              ServingMode mode) {
+  std::vector<Message> messages;
+  messages.reserve(request.messages_size());
+  for (const auto& message : request.messages()) {
+    if (mode == ServingMode::VLM) {
+      MMContentVec contents;
+      contents.reserve(1);
+      contents.emplace_back(/*type=*/"text", message.content());
+      messages.emplace_back(message.role(), contents);
+    } else {
+      messages.emplace_back(message.role(), message.content());
+    }
+    auto& msg = messages.back();
+    if (message.has_tool_call_id()) {
+      msg.tool_call_id = message.tool_call_id();
+    }
+    if (message.has_reasoning_content()) {
+      msg.reasoning_content = message.reasoning_content();
+    }
+    if (message.tool_calls_size() > 0) {
+      Message::ToolCallVec tool_calls;
+      tool_calls.reserve(message.tool_calls_size());
+      for (const auto& tool_call : message.tool_calls()) {
+        tool_calls.emplace_back();
+        auto& converted = tool_calls.back();
+        converted.id = tool_call.id();
+        converted.type = tool_call.type();
+        converted.function.name = tool_call.function().name();
+        converted.function.arguments = tool_call.function().arguments();
+      }
+      msg.tool_calls = std::move(tool_calls);
+    }
+  }
+  return messages;
+}
 }  // namespace
 
 ChatServiceImpl::ChatServiceImpl(LLMMaster* master,
@@ -525,14 +577,15 @@ void ChatServiceImpl::process_rec_chat_request(std::shared_ptr<ChatCall> call) {
   }
 
   if (rec_master_->get_rate_limiter()->is_limited()) {
-    call->finish_with_error(
-        StatusCode::RESOURCE_EXHAUSTED,
-        "The number of concurrent requests has reached the limit.");
+    call->finish_with_error(api_service_internal::rate_limiter_rejection_status(
+        *rec_master_->get_rate_limiter()));
     return;
   }
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  request_params.timing = call->request_timing();
+  request_params.timing->record_arrival();
 
   // Build messages from rpc request (inline code, not extracted to helper)
   std::vector<Message> messages;
@@ -600,7 +653,7 @@ void ChatServiceImpl::process_rec_chat_request(std::shared_ptr<ChatCall> call) {
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 
@@ -621,56 +674,40 @@ void ChatServiceImpl::process_rec_chat_request(std::shared_ptr<ChatCall> call) {
 // chat_async for brpc with xllm_serice
 void ChatServiceImpl::process_async_rpc_impl(
     const proto::ChatRequest* request) {
+  const RequestTiming::TimePoint arrival_time = RequestTiming::Clock::now();
   const auto& service_request_id = request->service_request_id();
   const auto& target_xservice_addr = request->source_xservice_addr();
-  auto callback = [master = master_](const RequestOutput& req_output) -> bool {
+  RequestParams request_params(*request, "", "");
+  OutputCallback callback =
+      [master = master_](const RequestOutput& req_output) -> bool {
     req_output.log_request_status();
     return master->handle_rpc_response(req_output);
   };
+  std::vector<Message> messages =
+      chat_messages_from_proto(*request, /*mode=*/ServingMode::LLM);
+
+  Status validation_status = request_params.validate_multimodal_input();
+  if (!validation_status.ok()) {
+    callback({std::move(validation_status),
+              service_request_id,
+              target_xservice_addr});
+    return;
+  }
 
   CHECK(master_ != nullptr);
   const auto& rpc_request = *request;
   const auto& model = rpc_request.model();
-  const Status admission_status = api_service_internal::admit_rpc_request(
+  Status admission_status = api_service_internal::admit_rpc_request(
       model, models_, master_->get_rate_limiter());
   if (unlikely(!admission_status.ok())) {
-    CALLBACK_WITH_ERROR(admission_status.code(),
-                        admission_status.message(),
-                        service_request_id,
-                        target_xservice_addr);
+    callback({std::move(admission_status),
+              service_request_id,
+              target_xservice_addr});
     return;
   }
 
-  RequestParams request_params(rpc_request, "", "");
-  std::vector<Message> messages;
-  messages.reserve(rpc_request.messages_size());
-  for (const auto& message : rpc_request.messages()) {
-    messages.emplace_back(message.role(), message.content());
-    auto& msg = messages.back();
-
-    if (message.has_tool_call_id()) {
-      msg.tool_call_id = message.tool_call_id();
-    }
-
-    if (message.has_reasoning_content()) {
-      msg.reasoning_content = message.reasoning_content();
-    }
-
-    if (message.tool_calls_size() > 0) {
-      Message::ToolCallVec tool_calls;
-      tool_calls.reserve(message.tool_calls_size());
-      for (const auto& tool_call : message.tool_calls()) {
-        tool_calls.emplace_back();
-        auto& tc = tool_calls.back();
-        tc.id = tool_call.id();
-        tc.type = tool_call.type();
-        tc.function.name = tool_call.function().name();
-        tc.function.arguments = tool_call.function().arguments();
-      }
-      msg.tool_calls = std::move(tool_calls);
-    }
-  }
-
+  request_params.timing = std::make_shared<RequestTiming>();
+  request_params.timing->record_arrival(arrival_time);
   std::optional<std::vector<int>> prompt_tokens = std::nullopt;
   if (rpc_request.has_routing()) {
     prompt_tokens = std::vector<int>{};
@@ -684,7 +721,8 @@ void ChatServiceImpl::process_async_rpc_impl(
   // Preserve parser-relevant special tokens in decoded output
   // so tool call detectors can match their control markers.
   // Aligns with vLLM parser adjust_request behavior.
-  if (!tool_call_parser_format_.empty() && !request_params.tools.empty()) {
+  if (api_service::should_run_tool_call_parser(request_params.tools,
+                                               tool_call_parser_format_)) {
     request_params.skip_special_tokens = false;
   }
 
@@ -697,41 +735,67 @@ void ChatServiceImpl::process_async_rpc_impl(
 
 // chat_async for brpc
 void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
+  // Include API message preparation, not only Master/worker preprocessing.
+  call->request_timing()->record_arrival();
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
 
   // Route to RecMaster if configured
   if (rec_master_) {
     if (unlikely(!models_.contains(model))) {
-      call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+      call->finish_with_error(
+          api_service_internal::model_not_supported_status());
       return;
     }
     process_rec_chat_request(call);
     return;
   }
 
-  LLMMaster* master = get_model_master(model);
+  // LoRA lookup: the `model` field may name a registered LoRA adapter
+  // instead of a base model. If so, pin it (drain-safe) and resolve the
+  // master via the adapter's base model. Base-model requests keep
+  // adapter_id unset and the whole chain no-ops.
+  //
+  // Pin lifetime: the guard is a shared_ptr so it can travel with the
+  // request. Every early return below destroys the local handle and
+  // unpins; the dispatch path moves the handle into the response
+  // callback, which lives in RequestState until the request is
+  // destroyed -- so unload drains in-flight requests as designed.
+  LoRAAdapterPinGuardPtr lora_pin_guard;
+  std::optional<LoRARegistry::PinnedAdapter> lora_pinned;
+  if (LoRARuntime::instance().enabled()) {
+    lora_pinned = LoRARuntime::instance().registry().lookup_and_pin(model);
+    if (lora_pinned.has_value()) {
+      lora_pin_guard = std::make_shared<LoRAAdapterPinGuard>(
+          LoRARuntime::instance().registry(), lora_pinned->int_id);
+    }
+  }
+  LLMMaster* master =
+      lora_pinned.has_value() && lora_pinned->req.base_model_name.empty()
+          ? master_
+          : get_model_master(lora_pinned.has_value()
+                                 ? lora_pinned->req.base_model_name
+                                 : model);
   if (unlikely(master == nullptr)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+    call->finish_with_error(api_service_internal::model_not_supported_status());
     return;
   }
   // LLMMaster path (existing logic)
-  // Check if the request is being rate-limited or model is sleeping.
-  // is_limited() returns true if sleeping or rate-limited.
+  // The limiter distinguishes a sleeping model from an exhausted concurrency
+  // allowance; clients must not treat both failures as the same retry cause.
   if (unlikely(master->get_rate_limiter()->is_limited())) {
-    if (master->get_rate_limiter()->is_sleeping()) {
-      call->finish_with_error(StatusCode::UNAVAILABLE,
-                              "Model is currently in sleep state.");
-    } else {
-      call->finish_with_error(
-          StatusCode::RESOURCE_EXHAUSTED,
-          "The number of concurrent requests has reached the limit.");
-    }
+    call->finish_with_error(api_service_internal::rate_limiter_rejection_status(
+        *master->get_rate_limiter()));
     return;
   }
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  request_params.timing = call->request_timing();
+  if (lora_pinned.has_value()) {
+    request_params.adapter_id = lora_pinned->int_id;
+    request_params.adapter_name = lora_pinned->req.lora_name;
+  }
   std::vector<Message> messages;
   messages.reserve(rpc_request.messages_size());
   for (const auto& message : rpc_request.messages()) {
@@ -776,7 +840,8 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     request_params.decode_address = rpc_request.routing().decode_name();
   }
 
-  if (!tool_call_parser_format_.empty() && !request_params.tools.empty()) {
+  if (api_service::should_run_tool_call_parser(request_params.tools,
+                                               tool_call_parser_format_)) {
     request_params.skip_special_tokens = false;
   }
 
@@ -806,6 +871,7 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
       [call,
        model,
        master = master,
+       lora_pin_guard = std::move(lora_pin_guard),
        stream = std::move(saved_streaming),
        include_usage = include_usage,
        first_message_sent = std::unordered_set<size_t>(),
@@ -821,7 +887,7 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 
@@ -847,42 +913,6 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
       });
 }
 
-namespace {
-
-// xllm-service forwards chat content as plain text, so images reach the
-// prefill instance as <img>URL</img> markers inside the message text.
-constexpr std::string_view kInlineImageBegin = "<img>";
-constexpr std::string_view kInlineImageEnd = "</img>";
-
-MMContentVec parse_inline_images(const std::string& content) {
-  MMContentVec contents;
-  size_t pos = 0;
-  while (pos < content.size()) {
-    const size_t begin = content.find(kInlineImageBegin, pos);
-    if (begin == std::string::npos) {
-      break;
-    }
-    const size_t url_begin = begin + kInlineImageBegin.size();
-    const size_t end = content.find(kInlineImageEnd, url_begin);
-    if (end == std::string::npos) {
-      break;
-    }
-    if (begin > pos) {
-      contents.emplace_back("text", content.substr(pos, begin - pos));
-    }
-    ImageURL image_url;
-    image_url.url = content.substr(url_begin, end - url_begin);
-    contents.emplace_back("image_url", image_url);
-    pos = end + kInlineImageEnd.size();
-  }
-  if (pos < content.size()) {
-    contents.emplace_back("text", content.substr(pos));
-  }
-  return contents;
-}
-
-}  // namespace
-
 MMChatServiceImpl::MMChatServiceImpl(VLMMaster* master,
                                      const std::vector<std::string>& models)
     : APIServiceImpl(models),
@@ -895,30 +925,102 @@ MMChatServiceImpl::MMChatServiceImpl(VLMMaster* master,
 }
 
 void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
-  const auto& rpc_request = call->request();
-  const auto& req_messages = rpc_request.messages();
-  const auto& model = rpc_request.model();
-  if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+  process_chat_request(std::move(call));
+}
+
+void MMChatServiceImpl::process_async(std::shared_ptr<ChatCall> call) {
+  if (!call->request_payload_status().ok()) {
+    call->finish_with_error(call->request_payload_status());
     return;
   }
+  process_chat_request(std::move(call));
+}
+
+void MMChatServiceImpl::process_async_rpc_impl(
+    const proto::ChatRequest* request) {
+  const RequestTiming::TimePoint arrival_time = RequestTiming::Clock::now();
+  auto callback = [](const RequestOutput& output) {
+    output.log_request_status();
+    const auto accepted = XServiceClient::get_instance()->generations({output});
+    return accepted.size() == 1 && accepted.front();
+  };
+  Status status = api_service_internal::admit_rpc_request(
+      request->model(), models_, master_->get_rate_limiter());
+  if (!status.ok()) {
+    callback({std::move(status),
+              request->service_request_id(),
+              request->source_xservice_addr()});
+    return;
+  }
+  ScopeGuard rate_limit_guard(
+      [this] { master_->get_rate_limiter()->decrease_one_request(); });
+  RequestParams request_params(*request, "", "");
+  if (!request->has_multimodal_prompt() && request->token_ids_size() > 0) {
+    request_params.prompt_tokens.emplace(request->token_ids().begin(),
+                                         request->token_ids().end());
+  }
+  status = master_->validate_multimodal_request(request_params);
+  if (!status.ok()) {
+    callback({std::move(status),
+              request->service_request_id(),
+              request->source_xservice_addr()});
+    return;
+  }
+  request_params.timing = std::make_shared<RequestTiming>();
+  request_params.timing->record_arrival(arrival_time);
+  std::vector<Message> messages =
+      chat_messages_from_proto(*request, /*mode=*/ServingMode::VLM);
+  rate_limit_guard.dismiss();
+  master_->handle_request(std::move(messages),
+                          std::move(request_params),
+                          BinaryPayload{},
+                          std::nullopt,
+                          std::move(callback));
+}
+
+template <typename ChatCallType>
+void MMChatServiceImpl::process_chat_request(
+    std::shared_ptr<ChatCallType> call) {
+  call->request_timing()->record_arrival();
+  const auto& rpc_request = call->request();
+  const auto& model = rpc_request.model();
+  const Status admission_status = api_service_internal::admit_rpc_request(
+      model, models_, master_->get_rate_limiter());
+  if (!admission_status.ok()) {
+    call->finish_with_error(admission_status);
+    return;
+  }
+  xllm::ScopeGuard rate_limit_guard(
+      [this] { master_->get_rate_limiter()->decrease_one_request(); });
 
   std::vector<Message> messages;
-  if (!mm_service_utils::build_messages<MMChatCall>(
-          req_messages, messages, call, master_->get_image_limit())) {
-    return;
-  }
-
-  // Check if the request is being rate-limited.
-  if (master_->get_rate_limiter()->is_limited()) {
-    call->finish_with_error(
-        StatusCode::RESOURCE_EXHAUSTED,
-        "The number of concurrent requests has reached the limit.");
-    return;
-  }
-
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  request_params.timing = call->request_timing();
+  BinaryPayload payload(call->take_request_iobuf());
+  if constexpr (std::is_same_v<ChatCallType, ChatCall>) {
+    call->clear_multimodal_prompt();
+    Status status = master_->validate_multimodal_request(request_params);
+    if (status.ok() && !payload.empty()) {
+      status = {StatusCode::INVALID_ARGUMENT,
+                "Typed image cannot include a legacy binary attachment"};
+    }
+    if (status.ok() && !request_params.multimodal_prompt) {
+      status = {StatusCode::INVALID_ARGUMENT,
+                "VLM Chat ingress requires typed media"};
+    }
+    if (!status.ok()) {
+      call->finish_with_error(status);
+      return;
+    }
+  } else {
+    const Status status = mm_service_utils::build_messages(
+        rpc_request.messages(), messages, master_->get_image_limit());
+    if (!status.ok()) {
+      call->finish_with_error(status);
+      return;
+    }
+  }
 
   bool include_usage = false;
   if (rpc_request.has_stream_options()) {
@@ -943,13 +1045,13 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
   auto saved_request_id = request_params.request_id;
   auto saved_tools = request_params.tools;
 
-  auto payload = call->take_request_payload();
-
   // schedule the request
+  rate_limit_guard.dismiss();
   master_->handle_request(
       std::move(messages),
       std::move(request_params),
       std::move(payload),
+      call.get(),
       [call,
        model,
        master = master_,
@@ -964,11 +1066,10 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
        is_force_reasoning = is_force_reasoning,
        stream_parser =
            stream_parser](const RequestOutput& req_output) mutable -> bool {
-        req_output.log_request_status();
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 
@@ -993,71 +1094,6 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
                                           is_force_reasoning,
                                           json_tools);
       });
-}
-
-void MMChatServiceImpl::process_async_rpc_impl(
-    const proto::ChatRequest* request) {
-  const std::string& service_request_id = request->service_request_id();
-  const std::string& target_xservice_addr = request->source_xservice_addr();
-  auto callback = [](const RequestOutput& req_output) -> bool {
-    req_output.log_request_status();
-    const std::vector<bool> status =
-        XServiceClient::get_instance()->generations({req_output});
-    return !status.empty() && status[0];
-  };
-
-  const auto& rpc_request = *request;
-  const Status admission_status = api_service_internal::admit_rpc_request(
-      rpc_request.model(), models_, master_->get_rate_limiter());
-  if (unlikely(!admission_status.ok())) {
-    CALLBACK_WITH_ERROR(admission_status.code(),
-                        admission_status.message(),
-                        service_request_id,
-                        target_xservice_addr);
-    return;
-  }
-
-  RequestParams request_params(rpc_request, "", "");
-  std::optional<std::vector<int32_t>> pretokenized_ids = std::nullopt;
-  if (rpc_request.has_routing()) {
-    request_params.decode_address = rpc_request.routing().decode_name();
-    if (rpc_request.token_ids_size() > 0) {
-      pretokenized_ids.emplace(rpc_request.token_ids().begin(),
-                               rpc_request.token_ids().end());
-    }
-  }
-  std::vector<Message> messages;
-  messages.reserve(rpc_request.messages_size());
-  for (const auto& message : rpc_request.messages()) {
-    messages.emplace_back(message.role(),
-                          parse_inline_images(message.content()));
-    auto& msg = messages.back();
-    if (message.has_tool_call_id()) {
-      msg.tool_call_id = message.tool_call_id();
-    }
-    if (message.has_reasoning_content()) {
-      msg.reasoning_content = message.reasoning_content();
-    }
-    if (message.tool_calls_size() > 0) {
-      Message::ToolCallVec tool_calls;
-      tool_calls.reserve(message.tool_calls_size());
-      for (const auto& tool_call : message.tool_calls()) {
-        tool_calls.emplace_back();
-        auto& tc = tool_calls.back();
-        tc.id = tool_call.id();
-        tc.type = tool_call.type();
-        tc.function.name = tool_call.function().name();
-        tc.function.arguments = tool_call.function().arguments();
-      }
-      msg.tool_calls = std::move(tool_calls);
-    }
-  }
-  master_->handle_request(std::move(messages),
-                          std::move(request_params),
-                          /*payload=*/"",
-                          callback,
-                          /*use_prompt_as_is=*/false,
-                          std::move(pretokenized_ids));
 }
 
 }  // namespace xllm

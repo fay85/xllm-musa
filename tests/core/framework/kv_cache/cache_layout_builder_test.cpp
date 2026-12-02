@@ -18,21 +18,705 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
-#include <cstring>
+#include <future>
+#include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/parallel_config.h"
+#include "core/util/scope_guard.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
-#include "framework/kv_cache/kv_shard_layout.h"
-#include "layers/common/kv_shard_batch_metadata.h"
-#if defined(USE_MUSA)
+#include "framework/kv_cache/host_cache_plan.h"
+#include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_shape.h"
-#include "framework/kv_cache_transfer/reshard_planner.h"
-#endif
+#include "framework/kv_cache/kv_shard_layout.h"
+#include "framework/kv_cache/prefill_layerwise_kv_cache.h"
+#include "framework/model/model_args.h"
+#include "framework/model/model_input_params.h"
+#include "framework/parallel_state/process_group.h"
+#include "layers/common/kv_shard_batch_metadata.h"
+#include "worker.pb.h"
 
 namespace xllm {
+
+namespace {
+
+class PreparationProcessGroup final : public ProcessGroup {
+ public:
+  PreparationProcessGroup(int32_t rank, int32_t world_size, bool peer_prepared)
+      : ProcessGroup(rank, world_size, torch::Device(torch::kCPU)),
+        peer_prepared_(peer_prepared) {}
+
+  torch::Tensor allgather_base_sync(const torch::Tensor& input) override {
+    ++allgather_count_;
+    torch::Tensor prepared = torch::ones({world_size()}, input.options());
+    if (!peer_prepared_) {
+      prepared[0] = 0;
+    }
+    prepared[rank()] = input[0];
+    return prepared;
+  }
+
+  void peer_prepared(bool value) { peer_prepared_ = value; }
+  int32_t allgather_count() const { return allgather_count_; }
+
+ private:
+  bool peer_prepared_;
+  int32_t allgather_count_ = 0;
+};
+
+class HostPoolProcessGroup final : public ProcessGroup {
+ public:
+  using Exchange = std::array<std::array<std::promise<torch::Tensor>, 3>, 2>;
+
+  HostPoolProcessGroup(int32_t rank, Exchange& exchange)
+      : ProcessGroup(rank, 2, torch::Device(torch::kCPU)),
+        exchange_(exchange) {}
+
+  torch::Tensor allgather_base_sync(const torch::Tensor& input) override {
+    const size_t phase = phase_++;
+    exchange_.at(rank()).at(phase).set_value(input);
+    const torch::Tensor peer =
+        exchange_.at(1 - rank()).at(phase).get_future().get();
+    return rank() == 0 ? torch::stack({input, peer})
+                       : torch::stack({peer, input});
+  }
+
+ private:
+  Exchange& exchange_;
+  size_t phase_ = 0;
+};
+
+TEST(CacheLayoutBuilderTest,
+     PrefillPreparationRejectsEveryRankAndPreservesHostHistory) {
+  proto::KVCacheShape proto_shape;
+  for (int64_t dim : {4, 2, 1, 8}) {
+    proto_shape.add_key_cache_shape(dim);
+  }
+  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(2);
+  // TP=2, CP=2: rank 0 rejects in the first TP cohort. Both ranks in the
+  // other CP cohort must reject too, preserving each worker's Host history.
+  constexpr int32_t kWorldSize = 4;
+  std::array<std::vector<KVCache>, kWorldSize> caches;
+  std::array<std::unique_ptr<PrefillLayerwiseKVCache>, kWorldSize> owners;
+  std::array<std::unique_ptr<PreparationProcessGroup>, kWorldSize> groups;
+  for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+    owners[rank] =
+        std::make_unique<PrefillLayerwiseKVCache>(shape,
+                                                  options,
+                                                  /*num_buffers=*/1,
+                                                  /*host_memory_bytes=*/4096,
+                                                  caches[rank]);
+    for (int32_t layer = 0; layer < 2; ++layer) {
+      owners[rank]->host_caches()[layer].get_k_cache().fill_(rank * 10 + layer);
+    }
+    // A different Host value proves that preparation and prefix reuse do
+    // not reload resident layer 0 from its mirror.
+    caches[rank][0].get_k_cache().fill_(rank * 10 + 100);
+    groups[rank] = std::make_unique<PreparationProcessGroup>(
+        rank, kWorldSize, /*peer_prepared=*/rank == 0);
+  }
+  ModelInputParams params;
+  params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  params.attention.host.block_tables = torch::tensor({{1}}, torch::kInt32);
+  params.attention.host.kv_seq_lens = {2};
+  params.attention.host.q_seq_lens = {1};
+  ModelInputParams invalid = params;
+  invalid.attention.host.block_tables = torch::tensor({{-1}}, torch::kInt32);
+  for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+    ASSERT_FALSE(owners[rank]->begin(rank == 0 ? invalid : params,
+                                     /*block_size=*/2,
+                                     /*compute_stream=*/nullptr,
+                                     /*expect_push=*/true,
+                                     groups[rank].get()));
+    EXPECT_EQ(groups[rank]->allgather_count(), 1);
+    for (int32_t layer = 0; layer < 2; ++layer) {
+      const torch::Tensor& history =
+          owners[rank]->host_caches()[layer].get_k_cache();
+      EXPECT_TRUE(history.eq(rank * 10 + layer).all().item<bool>());
+    }
+    EXPECT_TRUE(
+        caches[rank][0].get_k_cache().eq(rank * 10 + 100).all().item<bool>());
+    groups[rank]->peer_prepared(true);
+    ASSERT_TRUE(owners[rank]->begin(params,
+                                    /*block_size=*/2,
+                                    /*compute_stream=*/nullptr,
+                                    /*expect_push=*/false,
+                                    groups[rank].get()));
+    EXPECT_EQ(groups[rank]->allgather_count(), 2);
+    for (int32_t layer = 0; layer < 2; ++layer) {
+      ASSERT_TRUE(owners[rank]->synchronize_layer(layer));
+      EXPECT_TRUE(caches[rank][layer]
+                      .get_k_cache()[1]
+                      .eq(layer == 0 ? rank * 10 + 100 : rank * 10 + layer)
+                      .all()
+                      .item<bool>());
+    }
+    ASSERT_TRUE(owners[rank]->finish());
+    EXPECT_TRUE(owners[rank]
+                    ->host_caches()[0]
+                    .get_k_cache()[1]
+                    .eq(rank * 10 + 100)
+                    .all()
+                    .item<bool>());
+    EXPECT_TRUE(owners[rank]
+                    ->host_caches()[0]
+                    .get_k_cache()[0]
+                    .eq(rank * 10)
+                    .all()
+                    .item<bool>());
+  }
+}
+
+TEST(CacheLayoutBuilderTest,
+     PrefillLayerwiseBuffersPreservePrefixAndChunkHistory) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  // B=1, B=2 and B=N cover one shared slot, pipelined shared slots and the
+  // independent-buffer control. Layer 0 stays resident in every layout.
+  for (int32_t buffers : {1, 2, 5}) {
+    const int32_t shared_buffers = std::min(buffers, 4);
+    proto::KVCacheShape proto_shape;
+    for (int64_t dim : {6, 4, 1, 8}) {
+      proto_shape.add_key_cache_shape(dim);
+      proto_shape.add_value_cache_shape(dim);
+    }
+    for (int64_t dim : {6, 4, 1, 4}) {
+      proto_shape.add_index_cache_shape(dim);
+    }
+    for (int64_t dim : {6, 4, 1, 1}) {
+      proto_shape.add_index_cache_scale_shape(dim);
+    }
+    const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+    KVCacheCreateOptions options;
+    options.device(torch::Device(torch::kCPU))
+        .dtype(torch::kFloat32)
+        .num_layers(5)
+        .enable_lighting_indexer(true)
+        .enable_indexer_cache_quant(true);
+    std::vector<KVCache> caches;
+    PrefillLayerwiseKVCache offload(shape,
+                                    options,
+                                    buffers,
+                                    /*host_memory_bytes=*/1024 * 1024,
+                                    caches);
+    ASSERT_EQ(caches.size(), 5);
+    EXPECT_EQ(offload.device_bytes() * 5,
+              offload.host_bytes() * (1 + shared_buffers));
+    EXPECT_TRUE(offload.host_caches()[0].get_k_cache().defined());
+    EXPECT_NE(offload.host_caches()[0].get_k_cache().data_ptr(),
+              caches[0].get_k_cache().data_ptr());
+    for (int64_t layer = 1; layer < 5; ++layer) {
+      EXPECT_NE(caches[0].get_k_cache().data_ptr(),
+                caches[layer].get_k_cache().data_ptr());
+      EXPECT_NE(caches[0].get_index_cache().data_ptr(),
+                caches[layer].get_index_cache().data_ptr());
+    }
+    if (shared_buffers < 4) {
+      EXPECT_EQ(caches[1].get_k_cache().data_ptr(),
+                caches[1 + shared_buffers].get_k_cache().data_ptr());
+      EXPECT_EQ(caches[1].get_index_cache().data_ptr(),
+                caches[1 + shared_buffers].get_index_cache().data_ptr());
+      EXPECT_NE(
+          offload.host_caches()[1].get_k_cache().data_ptr(),
+          offload.host_caches()[1 + shared_buffers].get_k_cache().data_ptr());
+    }
+    const std::vector<int64_t> blocks{1, 3};
+    ModelInputParams params;
+    params.meta.batch_forward_type = BatchForwardType::PREFILL;
+    params.attention.host.block_tables = torch::tensor({{1, 3}}, torch::kInt32);
+    params.attention.host.kv_seq_lens = {6};
+    params.attention.host.q_seq_lens = {6};
+    for (int64_t layer = 0; layer < 5; ++layer) {
+      offload.host_caches()[layer].get_k_cache()[1].fill_(7);
+    }
+    ASSERT_TRUE(
+        offload.begin(params, /*block_size=*/4, /*compute_stream=*/nullptr));
+    // A fresh sequence has no prefix rows, so its whole read set is skipped
+    // even though every block is a write block.
+    for (int64_t layer = 0; layer < 5; ++layer) {
+      EXPECT_TRUE(caches[layer].get_k_cache()[1].eq(0).all().item<bool>());
+    }
+    for (int64_t layer = 0; layer < 5; ++layer) {
+      ASSERT_TRUE(offload.synchronize_layer(layer));
+      for (const KVCacheTensor& tensor : caches[layer].get_cache_tensors()) {
+        tensor.tensor[1].fill_(layer + 1);
+        tensor.tensor[3].fill_(layer + 11);
+      }
+    }
+    ASSERT_TRUE(offload.finish());
+    // A prefix hit reads layer 0 directly from its resident Device cache and
+    // reloads later layers using the same scheduler block ids. The second
+    // chunk writes only block 3; its old rows and full block 1 must survive.
+    params.attention.host.kv_seq_lens = {8};
+    params.attention.host.q_seq_lens = {2};
+    ASSERT_TRUE(
+        offload.begin(params, /*block_size=*/4, /*compute_stream=*/nullptr));
+    for (int64_t layer = 0; layer < 5; ++layer) {
+      ASSERT_TRUE(offload.synchronize_layer(layer));
+      for (const KVCacheTensor& tensor : caches[layer].get_cache_tensors()) {
+        EXPECT_TRUE(tensor.tensor[1].eq(layer + 1).all().item<bool>());
+        EXPECT_TRUE(tensor.tensor[3].eq(layer + 11).all().item<bool>());
+        tensor.tensor[3].slice(/*dim=*/0, /*start=*/2).fill_(layer + 21);
+      }
+    }
+    ASSERT_TRUE(offload.finish());
+    for (int64_t layer = 0; layer < 5; ++layer) {
+      const KVCache& history = offload.host_caches()[layer];
+      for (const KVCacheTensor& tensor : history.get_cache_tensors()) {
+        EXPECT_TRUE(tensor.tensor[1].eq(layer + 1).all().item<bool>());
+        EXPECT_TRUE(
+            tensor.tensor[3].slice(0, 0, 2).eq(layer + 11).all().item<bool>());
+        EXPECT_TRUE(
+            tensor.tensor[3].slice(0, 2).eq(layer + 21).all().item<bool>());
+        EXPECT_TRUE(tensor.tensor[5].eq(0).all().item<bool>());
+      }
+    }
+    // Invalid ids fail before any DMA or cache-state mutation. A following
+    // valid batch can still run and read the previous chunks intact.
+    EXPECT_FALSE(offload.begin({6}, {6}, /*compute_stream=*/nullptr));
+    EXPECT_FALSE(offload.begin({1}, {-1}, /*compute_stream=*/nullptr));
+    params.block_copy.swap_blocks.emplace_back(1, 3);
+    EXPECT_FALSE(
+        offload.begin(params, /*block_size=*/4, /*compute_stream=*/nullptr));
+    params.block_copy.swap_blocks.clear();
+    params.attention.host.kv_seq_lens = {9};
+    EXPECT_FALSE(
+        offload.begin(params, /*block_size=*/4, /*compute_stream=*/nullptr));
+    params.attention.host.kv_seq_lens = {8};
+    ASSERT_TRUE(offload.begin(blocks, {}, /*compute_stream=*/nullptr));
+    for (int64_t layer = 0; layer < 5; ++layer) {
+      ASSERT_TRUE(offload.synchronize_layer(layer));
+      EXPECT_TRUE(caches[layer]
+                      .get_k_cache()[3]
+                      .slice(0, 2)
+                      .eq(layer + 21)
+                      .all()
+                      .item<bool>());
+    }
+    ASSERT_TRUE(offload.finish());
+    // A PUSH reader keeps old slots alive. Already-loaded layers must still
+    // advance; only the layer that needs an occupied slot waits for its send.
+    ASSERT_TRUE(offload.begin(blocks,
+                              {},
+                              /*compute_stream=*/nullptr,
+                              /*expect_push=*/true));
+    for (int64_t layer = 0; layer <= shared_buffers; ++layer) {
+      ASSERT_TRUE(offload.synchronize_layer(layer));
+    }
+    if (shared_buffers < 4) {
+      auto next_layer = std::async(std::launch::async, [&]() {
+        return offload.synchronize_layer(1 + shared_buffers);
+      });
+      EXPECT_EQ(next_layer.wait_for(std::chrono::milliseconds(100)),
+                std::future_status::timeout);
+      EXPECT_TRUE(caches[0].get_k_cache()[1].eq(1).all().item<bool>());
+      // Completion of the resident layer cannot release a shared slot.
+      offload.notify_push_completion(0, true);
+      EXPECT_EQ(next_layer.wait_for(std::chrono::milliseconds(100)),
+                std::future_status::timeout);
+      offload.notify_push_completion(1, true);
+      ASSERT_TRUE(next_layer.get());
+      EXPECT_TRUE(caches[1 + shared_buffers]
+                      .get_k_cache()[1]
+                      .eq(shared_buffers + 2)
+                      .all()
+                      .item<bool>());
+      for (int64_t layer = shared_buffers + 2; layer < 5; ++layer) {
+        offload.notify_push_completion(layer - shared_buffers, true);
+        ASSERT_TRUE(offload.synchronize_layer(layer));
+      }
+    }
+    auto pushed =
+        std::async(std::launch::async, [&]() { return offload.finish(); });
+    EXPECT_EQ(pushed.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    offload.notify_push_completion(std::nullopt, true);
+    ASSERT_TRUE(pushed.get());
+
+    // Sender failure must release the waiter without allowing any slot reuse
+    // or another batch on this owner, even if local D2H has already completed.
+    ASSERT_TRUE(offload.begin(blocks,
+                              {},
+                              /*compute_stream=*/nullptr,
+                              /*expect_push=*/true));
+    for (int64_t layer = 0; layer <= shared_buffers; ++layer) {
+      ASSERT_TRUE(offload.synchronize_layer(layer));
+    }
+    auto failed_push = std::async(std::launch::async, [&]() {
+      return shared_buffers < 4 ? offload.synchronize_layer(1 + shared_buffers)
+                                : offload.finish();
+    });
+    EXPECT_EQ(failed_push.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    offload.notify_push_completion(std::nullopt, false);
+    EXPECT_FALSE(failed_push.get());
+    EXPECT_DEATH(offload.begin(blocks, {}, /*compute_stream=*/nullptr),
+                 "failed and cannot be reused");
+  }
+}
+
+}  // namespace
+
+TEST(CacheLayoutBuilderTest, Dsv4OwnedTensorAllocationsMatchPlannedBudget) {
+  for (const bool is_v41 : {false, true}) {
+    SCOPED_TRACE(is_v41);
+    ModelArgs args;
+    args.model_type(is_v41 ? "deepseek_v41" : "deepseek_v4")
+        .n_layers(4)
+        .head_dim(16)
+        .index_head_dim(8)
+        .window_size(256)
+        .compress_ratios(is_v41 ? std::vector<int32_t>{2, 1, 2, 1}
+                                : std::vector<int32_t>{1, 4, 128, 4});
+    if (is_v41) {
+      // Reuse layers keep their window but do not own shared kv/state.
+      args.kv_source_layer_ids({0, 3});
+    }
+    KVCacheEstimateOptions estimate;
+    estimate.block_size = 512;
+    estimate.dtype = torch::kBFloat16;
+    estimate.cache_size_in_bytes = 4 * 1024 * 1024;
+    estimate.max_seqs_per_batch = 2;
+    estimate.max_tokens_per_batch = 256;
+    const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, estimate);
+    EXPECT_EQ(capacity.block_size(),
+              dsv4_kv_block_size(!is_v41 && Platform::is_npu()));
+    const KVCacheShape shape(capacity, args, /*world_size=*/1);
+    proto::KVCacheShape serialized;
+    shape.to_proto(&serialized);
+    const KVCacheShape worker_shape = KVCacheShape::from_proto(serialized);
+    EXPECT_TRUE(worker_shape.has_grouped_cache_layout());
+    EXPECT_EQ(
+        worker_shape.key_cache_shape(),
+        (std::vector<int64_t>{capacity.swa_count(), capacity.n_blocks()}));
+    if (!is_v41) {
+      proto::KVCacheShape legacy = serialized;
+      legacy.add_key_cache_shape(capacity.n_blocks());
+      EXPECT_DEATH(KVCacheShape::from_proto(legacy), "Grouped cache requires ");
+    }
+    KVCacheCreateOptions create;
+    create.device(torch::Device(torch::kCPU))
+        .dtype(estimate.dtype)
+        .model_type(args.model_type())
+        .num_layers(args.n_layers())
+        .block_size(estimate.block_size)
+        .head_dim(args.head_dim())
+        .index_head_dim(args.index_head_dim())
+        .window_size(args.window_size())
+        .compress_ratios(args.compress_ratios())
+        .kv_source_layer_ids(args.kv_source_layer_ids());
+    std::vector<KVCache> caches;
+    allocate_kv_caches(caches, worker_shape, create);
+    const HostCachePlan host_plan =
+        build_host_cache_plan(caches,
+                              shape,
+                              create,
+                              /*host_blocks_factor=*/2.0,
+                              InstanceRole::PREFILL,
+                              /*enable_mla=*/true);
+    EXPECT_EQ(host_plan.block_size, capacity.block_size());
+    EXPECT_EQ(host_plan.window_size, args.window_size());
+    EXPECT_EQ(host_plan.window_block_size, dsv4_swa_block_size());
+    EXPECT_FALSE(host_plan.kv_tp_replicated);
+    EXPECT_EQ(host_plan.block_counts.at(BlockType::KV),
+              capacity.n_blocks() * 2);
+    EXPECT_EQ(host_plan.block_counts.at(BlockType::SWA),
+              dsv4_host_swa_block_count(capacity.n_blocks(),
+                                        2.0,
+                                        args.window_size(),
+                                        dsv4_swa_block_size(),
+                                        capacity.block_size()));
+    int64_t allocated_bytes = 0;
+    int64_t kv_block_bytes = 0;
+    for (const KVCache& cache : caches) {
+      const BlockTypeTensorMap window_roles =
+          cache.get_block_type_tensors(BlockType::SWA);
+      const BlockTypeTensorMap kv_roles =
+          cache.get_block_type_tensors(BlockType::KV);
+      ASSERT_EQ(window_roles.size(), 1u);
+      EXPECT_EQ(window_roles.at(KVCacheTensorRole::SWA).data_ptr(),
+                cache.get_swa_cache().data_ptr());
+      size_t expected_kv_planes = cache.get_k_cache().defined() ? 1 : 0;
+      expected_kv_planes += cache.get_index_cache().defined() ? 1 : 0;
+      expected_kv_planes += cache.get_indexer_cache_scale().has_value() ? 1 : 0;
+      ASSERT_EQ(kv_roles.size(), expected_kv_planes);
+      for (const auto& [role, tensor] : kv_roles) {
+        EXPECT_TRUE(tensor.defined());
+        EXPECT_TRUE(role == KVCacheTensorRole::KEY ||
+                    role == KVCacheTensorRole::INDEX ||
+                    role == KVCacheTensorRole::INDEX_SCALE);
+      }
+      for (const KVCacheTensor& owner : cache.get_cache_tensors()) {
+        const int64_t bytes = owner.tensor.numel() *
+                              static_cast<int64_t>(owner.tensor.element_size());
+        allocated_bytes += bytes;
+        if (owner.group_id != cache_group_id(BlockType::SWA)) {
+          ASSERT_EQ(owner.tensor.size(0), capacity.n_blocks());
+          kv_block_bytes += bytes / owner.tensor.size(0);
+        }
+      }
+    }
+    ASSERT_GT(kv_block_bytes, 0);
+    const int64_t unused_bytes = estimate.cache_size_in_bytes - allocated_bytes;
+    EXPECT_GE(unused_bytes, 0);
+    EXPECT_LT(unused_bytes, kv_block_bytes);
+    if (is_v41) {
+      EXPECT_FALSE(caches[1].get_k_cache().defined());
+      EXPECT_FALSE(caches[2].get_k_cache().defined());
+    }
+  }
+}
+
+TEST(CacheLayoutBuilderTest, SharedKvCountMatchesActualDraftAllocation) {
+  for (const bool draft_has_kv : {false, true}) {
+    SCOPED_TRACE(draft_has_kv);
+    ModelArgs target_args;
+    target_args.model_type("deepseek_v4")
+        .n_layers(2)
+        .head_dim(16)
+        .index_head_dim(8)
+        .window_size(256)
+        .compress_ratios({4, 128});
+    ModelArgs draft_args;
+    draft_args.model_type("deepseek_v4_mtp")
+        .n_layers(1)
+        .head_dim(8)
+        .index_head_dim(4)
+        .window_size(128)
+        .compress_ratios({draft_has_kv ? 4 : 1});
+    KVCacheEstimateOptions estimate;
+    estimate.block_size = 128;
+    estimate.dtype = torch::kBFloat16;
+    estimate.cache_size_in_bytes = 4 * 1024 * 1024;
+    estimate.max_seqs_per_batch = 2;
+    estimate.max_tokens_per_batch = 256;
+    const KVCacheEstimateOptions draft_estimate = estimate;
+    estimate.draft_model_args = &draft_args;
+    estimate.draft_options = &draft_estimate;
+    const KVCacheCapacity target =
+        estimate_kv_cache_capacity(target_args, estimate);
+    const KVCacheCapacity original_draft =
+        estimate_kv_cache_capacity(draft_args, draft_estimate);
+    KVCacheCapacity draft = original_draft;
+    draft.n_blocks() = target.n_blocks();
+    ASSERT_GT(target.n_blocks(), 1);
+    EXPECT_EQ(draft.n_blocks(), target.n_blocks());
+    EXPECT_EQ(draft.has_kv_cache(), draft_has_kv);
+    EXPECT_EQ(draft.swa_count(), original_draft.swa_count());
+    EXPECT_NE(target.swa_count(), draft.swa_count());
+    int64_t allocated_bytes = 0;
+    int64_t block_bytes = 0;
+    auto allocate = [&](const KVCacheCapacity& capacity,
+                        const ModelArgs& args) {
+      const KVCacheShape shape(capacity, args, /*world_size=*/1);
+      proto::KVCacheShape serialized;
+      shape.to_proto(&serialized);
+      KVCacheCreateOptions create;
+      create.device(torch::Device(torch::kCPU))
+          .dtype(estimate.dtype)
+          .model_type(args.model_type())
+          .num_layers(args.n_layers())
+          .block_size(estimate.block_size)
+          .head_dim(args.head_dim())
+          .index_head_dim(args.index_head_dim())
+          .window_size(args.window_size())
+          .compress_ratios(args.compress_ratios());
+      std::vector<KVCache> caches;
+      allocate_kv_caches(caches, KVCacheShape::from_proto(serialized), create);
+      bool found_kv = false;
+      for (const KVCache& cache : caches) {
+        for (const KVCacheTensor& owner : cache.get_cache_tensors()) {
+          const int64_t bytes =
+              owner.tensor.numel() *
+              static_cast<int64_t>(owner.tensor.element_size());
+          allocated_bytes += bytes;
+          if (owner.group_id != cache_group_id(BlockType::KV)) {
+            EXPECT_EQ(owner.tensor.size(0), capacity.swa_count());
+            continue;
+          }
+          found_kv = true;
+          ASSERT_EQ(owner.tensor.size(0), target.n_blocks());
+          block_bytes += bytes / owner.tensor.size(0);
+        }
+      }
+      EXPECT_EQ(found_kv, capacity.has_kv_cache());
+    };
+    allocate(target, target_args);
+    allocate(draft, draft_args);
+    ASSERT_GT(block_bytes, 0);
+    const int64_t unused_bytes = estimate.cache_size_in_bytes - allocated_bytes;
+    EXPECT_GE(unused_bytes, 0);
+    EXPECT_LT(unused_bytes, block_bytes);
+  }
+}
+
+TEST(CacheLayoutBuilderTest, DraftSwaFollowsTargetSwaOrKvCount) {
+  auto make_dsv4_cache = [](int64_t kv_blocks, int64_t swa_blocks) {
+    DeepSeekV4KVCacheTensors tensors;
+    tensors.key_cache = torch::zeros({kv_blocks, 2, 1, 8});
+    tensors.swa_cache = torch::zeros({swa_blocks, 2, 1, 8});
+    return KVCache(tensors);
+  };
+  KVCacheCreateOptions options;
+  options.block_size(128).window_size(256);
+  std::vector<KVCache> target_caches;
+  target_caches.emplace_back(
+      make_dsv4_cache(/*kv_blocks=*/4, /*swa_blocks=*/6));
+  const HostCachePlan target = build_host_cache_plan(target_caches,
+                                                     KVCacheShape{},
+                                                     options,
+                                                     /*host_blocks_factor=*/1.0,
+                                                     InstanceRole::PREFILL,
+                                                     /*enable_mla=*/false);
+  ASSERT_EQ(target.block_counts.at(BlockType::SWA), 6);
+  ASSERT_EQ(target.block_counts.at(BlockType::KV), 4);
+
+  std::vector<KVCache> draft_caches;
+  draft_caches.emplace_back(make_dsv4_cache(/*kv_blocks=*/8, /*swa_blocks=*/3));
+  const HostCachePlan draft_with_target_swa =
+      build_host_cache_plan(draft_caches,
+                            KVCacheShape{},
+                            options,
+                            /*host_blocks_factor=*/1.0,
+                            InstanceRole::PREFILL,
+                            /*enable_mla=*/false,
+                            &target);
+  EXPECT_EQ(draft_with_target_swa.block_counts.at(BlockType::SWA),
+            target.block_counts.at(BlockType::SWA));
+  EXPECT_EQ(draft_with_target_swa.block_counts.at(BlockType::KV), 8);
+
+  std::vector<KVCache> kv_only_caches;
+  kv_only_caches.emplace_back(
+      KVCacheTensors{torch::zeros({5, 2, 4}), torch::zeros({5, 2, 4})});
+  const HostCachePlan kv_only_target =
+      build_host_cache_plan(kv_only_caches,
+                            KVCacheShape{},
+                            options,
+                            /*host_blocks_factor=*/1.0,
+                            InstanceRole::PREFILL,
+                            /*enable_mla=*/false);
+  ASSERT_EQ(kv_only_target.block_counts.count(BlockType::SWA), 0u);
+  ASSERT_EQ(kv_only_target.block_counts.at(BlockType::KV), 5);
+  const HostCachePlan draft_without_target_swa =
+      build_host_cache_plan(draft_caches,
+                            KVCacheShape{},
+                            options,
+                            /*host_blocks_factor=*/1.0,
+                            InstanceRole::PREFILL,
+                            /*enable_mla=*/false,
+                            &kv_only_target);
+  EXPECT_EQ(draft_without_target_swa.block_counts.at(BlockType::SWA),
+            kv_only_target.block_counts.at(BlockType::KV));
+}
+
+TEST(CacheLayoutBuilderTest, DraftKvRequiresCompatibleLogicalBlocks) {
+  std::vector<KVCache> caches;
+  caches.reserve(1);
+  caches.emplace_back(KVCacheTensors{torch::zeros({3, 2, 4}), {}});
+  KVCacheCreateOptions options;
+  options.block_size(128);
+  const HostCachePlan target = build_host_cache_plan(caches,
+                                                     KVCacheShape{},
+                                                     options,
+                                                     /*host_blocks_factor=*/2.0,
+                                                     InstanceRole::PREFILL,
+                                                     /*enable_mla=*/false);
+  const HostCachePlan draft = build_host_cache_plan(caches,
+                                                    KVCacheShape{},
+                                                    options,
+                                                    /*host_blocks_factor=*/2.0,
+                                                    InstanceRole::PREFILL,
+                                                    /*enable_mla=*/false,
+                                                    &target);
+  EXPECT_EQ(target.block_counts, draft.block_counts);
+  options.block_size(64);
+  EXPECT_DEATH(build_host_cache_plan(caches,
+                                     KVCacheShape{},
+                                     options,
+                                     /*host_blocks_factor=*/2.0,
+                                     InstanceRole::PREFILL,
+                                     /*enable_mla=*/false,
+                                     &target),
+               "share the block size");
+  options.block_size(128);
+  caches[0] = KVCache(KVCacheTensors{torch::zeros({2, 2, 4}), {}});
+  EXPECT_DEATH(build_host_cache_plan(caches,
+                                     KVCacheShape{},
+                                     options,
+                                     /*host_blocks_factor=*/2.0,
+                                     InstanceRole::PREFILL,
+                                     /*enable_mla=*/false,
+                                     &target),
+               "every target logical block ID");
+}
+
+TEST(CacheLayoutBuilderTest, HostCheckpointKeepsScalesAndOmitsKPoolTail) {
+  IndexedKVCacheTensors tensors;
+  tensors.kv_cache_tensors.key_cache = torch::ones({2, 4, 1, 8});
+  tensors.index_cache = torch::ones({2, 4, 1, 4}, torch::kInt8);
+  tensors.index_cache_scale = torch::ones({2, 4, 1}, torch::kFloat16);
+  tensors.kpool_tail = torch::ones({3, 2, 4, 8});
+  tensors.key_cache_scale = torch::ones({2, 4, 1}, torch::kFloat32);
+  tensors.value_cache_scale = torch::ones({2, 4, 1}, torch::kFloat32);
+  KVCache cache(tensors);
+  const BlockTypeTensorMap persistent =
+      cache.get_block_type_tensors(BlockType::KV, /*checkpoint_row=*/0);
+  ASSERT_EQ(persistent.size(), 5U);
+  EXPECT_EQ(persistent.at(KVCacheTensorRole::INDEX_SCALE).data_ptr(),
+            tensors.index_cache_scale->data_ptr());
+  EXPECT_EQ(persistent.at(KVCacheTensorRole::KEY_SCALE).data_ptr(),
+            tensors.key_cache_scale->data_ptr());
+  EXPECT_EQ(persistent.at(KVCacheTensorRole::VALUE_SCALE).data_ptr(),
+            tensors.value_cache_scale->data_ptr());
+  EXPECT_TRUE(cache
+                  .get_block_type_tensors(BlockType::LINEAR,
+                                          /*checkpoint_row=*/0)
+                  .empty());
+  const auto pd_tensors = cache.get_cache_tensors();
+  ASSERT_EQ(pd_tensors.size(), 6U);
+  const auto tail = std::find_if(
+      pd_tensors.begin(), pd_tensors.end(), [](const KVCacheTensor& tensor) {
+        return tensor.role == KVCacheTensorRole::KPOOL_TAIL;
+      });
+  ASSERT_NE(tail, pd_tensors.end());
+  EXPECT_TRUE(tail->sequence_scoped);
+  EXPECT_EQ(tail->tensor.data_ptr(), tensors.kpool_tail.data_ptr());
+}
+
+TEST(CacheLayoutBuilderTest, PersistentCheckpointViewsRetainLogicalSlots) {
+  LinearAttentionKVCacheTensors tensors;
+  std::vector<int64_t> conv_shape = {2, 5, 4};
+  if (KVCacheShape::kConvHistoryAxis == 2) {
+    conv_shape = {2, 4, 5};
+  }
+  tensors.conv_cache = torch::arange(40, torch::kFloat32).reshape(conv_shape);
+  tensors.ssm_cache = torch::arange(48, torch::kFloat32).reshape({6, 2, 2, 2});
+  KVCache cache(tensors);
+  const BlockTypeTensorMap persistent =
+      cache.get_block_type_tensors(BlockType::LINEAR, /*checkpoint_row=*/1);
+  ASSERT_EQ(persistent.size(), 2U);
+  for (const auto& [role, tensor] : persistent) {
+    EXPECT_EQ(tensor.size(0), 2);
+    if (role == KVCacheTensorRole::CONV) {
+      EXPECT_TRUE(torch::equal(
+          tensor,
+          tensors.conv_cache.narrow(KVCacheShape::kConvHistoryAxis, 1, 3)));
+    } else {
+      EXPECT_EQ(role, KVCacheTensorRole::SSM);
+      EXPECT_EQ(tensor.size(1), 1);
+      EXPECT_TRUE(torch::equal(tensor[1][0], tensors.ssm_cache[4]));
+      EXPECT_FALSE(tensor.is_contiguous());
+    }
+  }
+}
 
 namespace {
 
@@ -60,6 +744,122 @@ TEST(CacheLayoutBuilderTest, DescribesTokenMajorGqaHeads) {
   EXPECT_EQ(descriptor.spans[0].logical_stride_bytes, 6U * 4U * 4U);
   EXPECT_EQ(descriptor.spans[0].physical_stride_bytes, 2U * 4U * 4U);
   EXPECT_EQ(descriptor.spans[0].owner_tp_rank, 1);
+}
+
+TEST(CacheLayoutBuilderTest, PrefillHostPoolSharesHistoryAcrossBatches) {
+  proto::KVCacheShape proto_shape;
+  for (int64_t dim : {2, 2, 1, 8}) {
+    proto_shape.add_key_cache_shape(dim);
+    proto_shape.add_value_cache_shape(dim);
+  }
+  for (int64_t dim : {2, 2, 1, 4}) {
+    proto_shape.add_index_cache_shape(dim);
+  }
+  for (int64_t dim : {2, 2, 1, 1}) {
+    proto_shape.add_index_cache_scale_shape(dim);
+  }
+  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(2)
+      .enable_lighting_indexer(true)
+      .enable_indexer_cache_quant(true);
+  HostPoolProcessGroup::Exchange exchange;
+  HostPoolProcessGroup first_group(0, exchange);
+  HostPoolProcessGroup second_group(1, exchange);
+  std::array<std::vector<KVCache>, 2> caches;
+  auto first_setup = std::async(std::launch::async, [&] {
+    return std::make_unique<PrefillLayerwiseKVCache>(
+        shape, options, 1, 1024 * 1024, caches[0], &first_group);
+  });
+  PrefillLayerwiseKVCache second(
+      shape, options, 1, 1024 * 1024, caches[1], &second_group);
+  const auto first_owner = first_setup.get();
+  PrefillLayerwiseKVCache& first = *first_owner;
+  ASSERT_NE(first.host_caches()[0].get_k_cache().data_ptr(),
+            second.host_caches()[0].get_k_cache().data_ptr());
+  for (const KVCacheTensor& tensor :
+       first.host_caches()[0].get_cache_tensors()) {
+    tensor.tensor[0].fill_(9);
+  }
+  for (const KVCacheTensor& tensor :
+       first.host_caches()[1].get_cache_tensors()) {
+    tensor.tensor[0].fill_(3);
+  }
+  EXPECT_TRUE(
+      second.host_caches()[0].get_k_cache()[0].eq(9).all().item<bool>());
+  ModelInputParams params;
+  params.meta.batch_id = 1;
+  params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  params.attention.host.block_tables = torch::tensor({{0}}, torch::kInt32);
+  params.attention.host.kv_seq_lens = {2};
+  params.attention.host.q_seq_lens = {1};
+  auto first_begin = std::async(std::launch::async, [&] {
+    return first.begin(params, /*block_size=*/2, /*compute_stream=*/nullptr);
+  });
+  ASSERT_TRUE(
+      second.begin(params, /*block_size=*/2, /*compute_stream=*/nullptr));
+  ASSERT_TRUE(first_begin.get());
+  ASSERT_TRUE(first.synchronize_layer(0));
+  ASSERT_TRUE(second.synchronize_layer(0));
+  for (size_t rank = 0; rank < caches.size(); ++rank) {
+    for (const KVCacheTensor& tensor : caches[rank][0].get_cache_tensors()) {
+      EXPECT_TRUE(tensor.tensor[0].eq(0).all().item<bool>());
+      tensor.tensor[0].fill_(rank + 1);
+    }
+  }
+  ASSERT_TRUE(first.synchronize_layer(1));
+  for (const KVCacheTensor& tensor :
+       first.host_caches()[0].get_cache_tensors()) {
+    EXPECT_TRUE(tensor.tensor[0].eq(1).all().item<bool>());
+  }
+  ASSERT_TRUE(second.synchronize_layer(1));
+  for (size_t rank = 0; rank < caches.size(); ++rank) {
+    for (const KVCacheTensor& tensor : caches[rank][1].get_cache_tensors()) {
+      EXPECT_TRUE(tensor.tensor[0].eq(3).all().item<bool>());
+      tensor.tensor[0][1].fill_(rank + 4);
+    }
+  }
+
+  auto writer_done =
+      std::async(std::launch::async, [&] { return second.finish(); });
+  EXPECT_EQ(writer_done.wait_for(std::chrono::milliseconds(100)),
+            std::future_status::timeout);
+  EXPECT_TRUE(first.finish());
+  ASSERT_TRUE(writer_done.get());
+  caches[0][1].get_k_cache()[0].fill_(8);
+  params.meta.batch_id = 2;
+  params.attention.host.q_seq_lens = {0};
+  auto rejected_begin = std::async(std::launch::async, [&] {
+    return first.begin(params, /*block_size=*/2, /*compute_stream=*/nullptr);
+  });
+  ModelInputParams mismatch = params;
+  mismatch.attention.host.block_tables = torch::tensor({{1}}, torch::kInt32);
+  EXPECT_FALSE(
+      second.begin(mismatch, /*block_size=*/2, /*compute_stream=*/nullptr));
+  EXPECT_FALSE(rejected_begin.get());
+  EXPECT_TRUE(caches[0][1].get_k_cache()[0].eq(8).all().item<bool>());
+
+  params.meta.batch_id = 3;
+  auto next = std::async(std::launch::async, [&] {
+    return first.begin(params, /*block_size=*/2, /*compute_stream=*/nullptr);
+  });
+  ASSERT_TRUE(
+      second.begin(params, /*block_size=*/2, /*compute_stream=*/nullptr));
+  ASSERT_TRUE(next.get());
+  for (int64_t layer = 0; layer < 2; ++layer) {
+    ASSERT_TRUE(first.synchronize_layer(layer));
+    ASSERT_TRUE(second.synchronize_layer(layer));
+  }
+  for (size_t rank = 0; rank < caches.size(); ++rank) {
+    for (const KVCacheTensor& tensor : caches[rank][1].get_cache_tensors()) {
+      EXPECT_TRUE(tensor.tensor[0][0].eq(3).all().item<bool>());
+      EXPECT_TRUE(tensor.tensor[0][1].eq(5).all().item<bool>());
+    }
+  }
+  EXPECT_TRUE(first.finish());
+  EXPECT_TRUE(second.finish());
 }
 
 TEST(CacheLayoutBuilderTest, SelectsStableOwnerForMqaReplicas) {
@@ -129,7 +929,7 @@ TEST(CacheLayoutBuilderTest, DescribesSharedIndexerKeyAsReplica) {
   context.index_head_count = 64;
   KVCacheTensor tensor{KVCacheTensorRole::INDEX,
                        torch::zeros({2, 3, 1, 4}),
-                       cache_group_id(BlockType::C4)};
+                       cache_group_id(BlockType::KV)};
   std::string error;
 
   ASSERT_TRUE(describe_cache_tensor(context, &tensor, &error)) << error;
@@ -150,7 +950,7 @@ TEST(CacheLayoutBuilderTest, DescribesSharedIndexerScaleAsReplica) {
   context.index_head_count = 64;
   KVCacheTensor tensor{KVCacheTensorRole::INDEX_SCALE,
                        torch::zeros({2, 3, 1}),
-                       cache_group_id(BlockType::C4)};
+                       cache_group_id(BlockType::KV)};
   std::string error;
 
   ASSERT_TRUE(describe_cache_tensor(context, &tensor, &error)) << error;
@@ -220,11 +1020,7 @@ TEST(CacheLayoutBuilderTest, DescribesCompositeConvState) {
   context.linear_value_head_count = 2;
   context.linear_key_head_dim = 3;
   KVCacheTensor tensor{KVCacheTensorRole::CONV,
-#if defined(USE_MUSA)
-                       torch::zeros({2, 15, 5}),
-#else
                        torch::zeros({2, 5, 15}),
-#endif
                        cache_group_id(BlockType::LINEAR),
                        /*sequence_scoped=*/true};
   std::string error;
@@ -234,45 +1030,12 @@ TEST(CacheLayoutBuilderTest, DescribesCompositeConvState) {
   const LogicalShardDescriptor& descriptor = *tensor.shard_descriptor;
   EXPECT_EQ(descriptor.kind, LogicalShardKind::COMPOSITE);
   EXPECT_EQ(descriptor.resource_scope, CacheResourceScope::SEQUENCE);
-#if defined(USE_MUSA)
-  ASSERT_EQ(descriptor.spans.size(), 25U);
-  EXPECT_EQ(descriptor.spans[0].logical_tensor, "conv_key_a");
-  EXPECT_EQ(descriptor.spans[10].logical_tensor, "conv_key_b");
-  EXPECT_EQ(descriptor.spans[20].logical_tensor, "conv_value");
-  EXPECT_EQ(descriptor.spans[0].repeat_count, 3U);
-  EXPECT_EQ(descriptor.spans[0].logical_offset_bytes, 24U);
-  EXPECT_EQ(descriptor.spans[0].physical_stride_bytes, 20U);
-  EXPECT_EQ(descriptor.spans[5].physical_offset_bytes, 60U);
-#else
   ASSERT_EQ(descriptor.spans.size(), 5U);
   EXPECT_EQ(descriptor.spans[0].logical_tensor, "conv_key_a");
   EXPECT_EQ(descriptor.spans[2].logical_tensor, "conv_key_b");
   EXPECT_EQ(descriptor.spans[4].logical_tensor, "conv_value");
   EXPECT_EQ(descriptor.spans[0].repeat_count, 5U);
-#endif
 }
-
-#if defined(USE_MUSA)
-TEST(CacheLayoutBuilderTest, RejectsInvalidMusaConvStorage) {
-  CacheTensorLayoutContext context;
-  context.linear_key_head_count = 2;
-  context.linear_value_head_count = 2;
-  context.linear_key_head_dim = 2;
-  const std::vector<torch::Tensor> invalid_tensors = {
-      torch::zeros({4, 3, 12}),
-      torch::zeros({4, 11, 3}),
-      torch::zeros({4, 3, 12}).transpose(1, 2)};
-  for (const torch::Tensor& value : invalid_tensors) {
-    KVCacheTensor tensor{KVCacheTensorRole::CONV,
-                         value,
-                         cache_group_id(BlockType::LINEAR),
-                         /*sequence_scoped=*/true};
-    std::string error;
-    EXPECT_FALSE(describe_cache_tensor(context, &tensor, &error));
-    EXPECT_FALSE(error.empty());
-  }
-}
-#endif
 
 TEST(CacheLayoutBuilderTest, HybridMlaKeepsKPoolTailSequenceScopedReplica) {
   CacheTensorLayoutContext context;
@@ -320,449 +1083,96 @@ TEST(KVShardLayoutTest, MapsTokensAndSlots) {
           .defined());
 }
 
-TEST(CacheLayoutBuilderTest, RecordsPerPoolSpansFromTensors) {
-  const Dsv4CacheGeometry geometry;
+TEST(CacheLayoutBuilderTest, DescribesHeterogeneousKvShapes) {
   CacheTensorLayoutContext context;
-  context.tp_rank = 0;
-  context.tp_size = 1;
+  proto::KVCacheShape serialized;
+  serialized.set_grouped_cache_layout(true);
+  serialized.add_key_cache_shape(4);
+  serialized.add_key_cache_shape(4);
+  apply_cache_shape_layout(KVCacheShape::from_proto(serialized), &context);
   context.block_token_capacity = 128;
   context.kv_head_count = 1;
-
-  std::vector<KVCache> caches;
-  DeepSeekV4KVCacheTensors swa_tensors;
-  swa_tensors.swa_cache = torch::zeros({2, 128, 1, 8}, torch::kBFloat16);
-  caches.emplace_back(swa_tensors);
-  DeepSeekV4KVCacheTensors c4_tensors;
-  c4_tensors.compressed_block_type = BlockType::C4;
-  c4_tensors.key_cache =
-      torch::zeros({4, geometry.c4_physical_dim(), 1, 8}, torch::kBFloat16);
-  // INDEX gets a narrower token axis on purpose: compressed KPool layouts
-  // shape it differently from the pool's K/V tensors, so recording it into
-  // the per-pool span map would abort with a span conflict.
-  c4_tensors.index_cache = torch::zeros({4, 128, 1, 8}, torch::kInt8);
-  c4_tensors.swa_cache = torch::zeros({2, 128, 1, 8}, torch::kBFloat16);
-  caches.emplace_back(c4_tensors);
-  DeepSeekV4KVCacheTensors c128_tensors;
-  c128_tensors.compressed_block_type = BlockType::C128;
-  c128_tensors.key_cache =
-      torch::zeros({8, geometry.c128_physical_dim(), 1, 8}, torch::kBFloat16);
-  c128_tensors.swa_cache = torch::zeros({2, 128, 1, 8}, torch::kBFloat16);
-  caches.emplace_back(c128_tensors);
-
-  record_group_block_capacities(caches, &context);
-
-  // Only the compressed K/V pools record a span: WINDOW, INDEX and the state
-  // tensors do not define their pool's token axis, so the SWA group keeps the
-  // global block_token_capacity fallback.
-  ASSERT_EQ(context.group_block_capacities.size(), 2U);
-  EXPECT_EQ(context.group_block_capacities.at(cache_group_id(BlockType::C4)),
-            geometry.c4_physical_dim());
-  EXPECT_EQ(context.group_block_capacities.at(cache_group_id(BlockType::C128)),
-            geometry.c128_physical_dim());
-  EXPECT_EQ(
-      context.group_block_capacities.count(cache_group_id(BlockType::SWA)), 0U);
-}
-
-TEST(CacheLayoutBuilderTest, DescribesTypedPoolAgainstRecordedSpan) {
-  const Dsv4CacheGeometry geometry;
-  CacheTensorLayoutContext context;
-  context.tp_rank = 0;
-  context.tp_size = 1;
-  context.block_token_capacity = 128;
-  context.kv_head_count = 1;
-
-  std::vector<KVCache> caches;
-  DeepSeekV4KVCacheTensors c4_tensors;
-  c4_tensors.compressed_block_type = BlockType::C4;
-  c4_tensors.key_cache =
-      torch::zeros({4, geometry.c4_physical_dim(), 1, 8}, torch::kBFloat16);
-  DeepSeekV4KVCacheTensors c128_tensors;
-  c128_tensors.compressed_block_type = BlockType::C128;
-  c128_tensors.key_cache =
-      torch::zeros({8, geometry.c128_physical_dim(), 1, 8}, torch::kBFloat16);
-  caches.emplace_back(c4_tensors);
-  caches.emplace_back(c128_tensors);
-  record_group_block_capacities(caches, &context);
-
-  // Each typed pool validates against its own recorded span instead of the
-  // uniform scheduler block size.
-  KVCacheTensor c4_key{
-      KVCacheTensorRole::KEY,
-      torch::zeros({4, geometry.c4_physical_dim(), 1, 8}, torch::kBFloat16),
-      cache_group_id(BlockType::C4)};
-  std::string error;
-  ASSERT_TRUE(describe_cache_tensor(context, &c4_key, &error)) << error;
-
-  KVCacheTensor c128_key{
-      KVCacheTensorRole::KEY,
-      torch::zeros({4, geometry.c128_physical_dim(), 1, 8}, torch::kBFloat16),
-      cache_group_id(BlockType::C128)};
-  error.clear();
-  ASSERT_TRUE(describe_cache_tensor(context, &c128_key, &error)) << error;
-
-  // Pools without a recorded span keep the global capacity.
-  KVCacheTensor uniform_key{KVCacheTensorRole::KEY,
-                            torch::zeros({4, 128, 1, 8}, torch::kBFloat16),
-                            cache_group_id(BlockType::KV)};
-  error.clear();
-  EXPECT_TRUE(describe_cache_tensor(context, &uniform_key, &error)) << error;
-
-  // A C4 tensor with the uniform capacity is rejected: the pool's recorded
-  // span is the authority.
-  KVCacheTensor mismatched_key{KVCacheTensorRole::KEY,
-                               torch::zeros({4, 128, 1, 8}, torch::kBFloat16),
-                               cache_group_id(BlockType::C4)};
-  error.clear();
-  EXPECT_FALSE(describe_cache_tensor(context, &mismatched_key, &error));
-  EXPECT_NE(error.find("token capacity differs"), std::string::npos);
-}
-
-TEST(CacheLayoutBuilderTest, FailsWhenPoolSpansConflict) {
-  CacheTensorLayoutContext context;
-  context.tp_rank = 0;
-  context.tp_size = 1;
-  context.block_token_capacity = 16;
-  context.kv_head_count = 1;
-
-  // Both spans deviate from the uniform capacity: pools running at the
-  // uniform capacity record nothing, so a conflict needs two distinct
-  // deviating spans inside one pool.
-  KVCacheTensors tensors;
-  tensors.key_cache = torch::zeros({4, 32, 1, 8}, torch::kBFloat16);
-  tensors.value_cache = torch::zeros({4, 64, 1, 8}, torch::kBFloat16);
-  std::vector<KVCache> caches;
-  caches.emplace_back(tensors);
-
-  EXPECT_DEATH(record_group_block_capacities(caches, &context),
-               "Cache tensors of one pool must share the token-axis span");
-}
-
-TEST(CacheLayoutBuilderTest, SkipsSpanRecordingForMlaLayouts) {
-  CacheTensorLayoutContext context;
-  context.tp_rank = 0;
-  context.tp_size = 1;
-  context.block_token_capacity = 16;
-  context.kv_head_count = 1;
-  context.enable_mla = true;
-
-  // MLA pools legitimately mix K/V token-axis spans: the NPU NZ layout
-  // shapes the KEY axis after kv_lora_rank and the VALUE axis after
-  // qk_rope_head_dim, and describe routes MLA tensors through the
-  // replicated-tensor contract, which never reads a pool span.
-  KVCacheTensors tensors;
-  tensors.key_cache = torch::zeros({4, 32, 16, 16}, torch::kBFloat16);
-  tensors.value_cache = torch::zeros({4, 4, 16, 16}, torch::kBFloat16);
-  std::vector<KVCache> caches;
-  caches.emplace_back(tensors);
-
-  record_group_block_capacities(caches, &context);
-  EXPECT_EQ(context.group_block_capacities.size(), 0U);
-}
-
-TEST(CacheLayoutBuilderTest, SkipsSpanRecordingForUniformPools) {
-  CacheTensorLayoutContext context;
-  context.tp_rank = 0;
-  context.tp_size = 1;
-  context.block_token_capacity = 16;
-  context.kv_head_count = 1;
-
-  // Uniform pools run at the declared block capacity: recording their span
-  // would make describe validate the tensor against its own size and mute
-  // the producer-capacity check. They stay on the global fallback.
-  KVCacheTensors tensors;
-  tensors.key_cache = torch::zeros({4, 16, 1, 8}, torch::kBFloat16);
-  tensors.value_cache = torch::zeros({4, 16, 1, 8}, torch::kBFloat16);
-  std::vector<KVCache> caches;
-  caches.emplace_back(tensors);
-
-  record_group_block_capacities(caches, &context);
-  EXPECT_EQ(context.group_block_capacities.size(), 0U);
-
-  // The producer-declared capacity stays the authority: a uniform-pool
-  // tensor whose token axis diverges from it is rejected at describe
-  // instead of silently redefining the pool's published span.
-  KVCacheTensor diverging_key{KVCacheTensorRole::KEY,
-                              torch::zeros({4, 32, 1, 8}, torch::kBFloat16),
-                              cache_group_id(BlockType::KV)};
-  std::string error;
-  EXPECT_FALSE(describe_cache_tensor(context, &diverging_key, &error));
-  EXPECT_NE(error.find("token capacity differs"), std::string::npos);
-}
-
-TEST(CacheLayoutBuilderTest, SkipsSpanRecordingForTensorsWithoutTokenAxis) {
-  CacheTensorLayoutContext context;
-  context.tp_rank = 0;
-  context.tp_size = 1;
-  context.block_token_capacity = 16;
-  context.kv_head_count = 1;
-
-  // A tensor without the token axis defines no pool span: recording it
-  // would read a nonexistent axis. It is skipped here and left to
-  // describe_cache_tensor, which rejects it with a precise error. The
-  // value cache runs at a deviating span so recording still happens for
-  // the well-formed tensor.
-  KVCacheTensors tensors;
-  tensors.key_cache = torch::zeros({4}, torch::kBFloat16);
-  tensors.value_cache = torch::zeros({4, 32, 1, 8}, torch::kBFloat16);
-  std::vector<KVCache> caches;
-  caches.emplace_back(tensors);
-
-  record_group_block_capacities(caches, &context);
-
-  ASSERT_EQ(context.group_block_capacities.size(), 1U);
-  EXPECT_EQ(context.group_block_capacities.at(cache_group_id(BlockType::KV)),
-            32);
-}
-
-TEST(CacheLayoutBuilderTest, RejectsOrdinaryNoncontiguousAttentionStorage) {
-  CacheTensorLayoutContext context;
-  context.tp_size = 8;
-  context.kv_head_count = 1;
-  context.block_token_capacity = 128;
-  const torch::Tensor storage = torch::zeros({3, 128, 1, 16});
-  for (KVCacheTensorRole role :
-       {KVCacheTensorRole::KEY, KVCacheTensorRole::VALUE}) {
-    SCOPED_TRACE(role.to_string());
-    KVCacheTensor tensor{role,
-                         storage.narrow(/*dim=*/3, /*start=*/0, /*length=*/8),
+  context.index_block_capacity = 4;
+  for (const int64_t rows : {256, 8}) {
+    KVCacheTensor tensor{KVCacheTensorRole::KEY,
+                         torch::zeros({4, rows, 1, 8}),
                          cache_group_id(BlockType::KV)};
-    ASSERT_FALSE(tensor.tensor.is_contiguous());
-    ASSERT_FALSE(tensor.shard_descriptor.has_value());
     std::string error;
-    EXPECT_FALSE(describe_cache_tensor(context, &tensor, &error));
-    EXPECT_NE(error.find("must be contiguous"), std::string::npos);
+    ASSERT_TRUE(describe_cache_tensor(context, &tensor, &error)) << error;
+    EXPECT_EQ(effective_block_token_capacity(context, tensor), rows);
+    ASSERT_TRUE(tensor.shard_descriptor.has_value());
+    ASSERT_EQ(tensor.shard_descriptor->spans.size(), 1U);
+    EXPECT_EQ(tensor.shard_descriptor->spans[0].repeat_count,
+              static_cast<uint64_t>(rows));
   }
+  KVCacheTensor index{KVCacheTensorRole::INDEX,
+                      torch::zeros({4, 32, 1, 8}),
+                      cache_group_id(BlockType::KV)};
+  std::string error;
+  ASSERT_TRUE(describe_cache_tensor(context, &index, &error)) << error;
+  EXPECT_EQ(effective_block_token_capacity(context, index), 32);
+  EXPECT_EQ(index.shard_descriptor->spans[0].repeat_count, 32U);
+  KVCacheTensor window{KVCacheTensorRole::SWA,
+                       torch::zeros({4, 64, 1, 8}),
+                       cache_group_id(BlockType::SWA)};
+  EXPECT_EQ(effective_block_token_capacity(context, window), 64);
 }
 
-#if defined(USE_MUSA)
-std::vector<KVCache> make_musa_grouped_caches() {
-  KVCacheCapacity capacity;
-  capacity.block_size(128).swa_count(3).c4_count(96).c128_count(3);
-  ModelArgs model_args;
-  model_args.model_type("deepseek_v4");
-  const KVCacheShape shape(capacity, model_args, /*world_size=*/8);
-  KVCacheCreateOptions options;
-  options.device(torch::Device(torch::kCPU))
-      .dtype(torch::kBFloat16)
-      .num_layers(3)
-      .model_type("deepseek_v4")
-      .block_size(128)
-      .head_dim(512)
-      .index_head_dim(128)
-      .window_size(128)
-      .compress_ratios({1, 4, 128});
-  std::vector<KVCache> caches;
-  allocate_kv_caches(caches, shape, options);
-  return caches;
-}
-
-WorkerCacheLayoutManifest make_musa_page_manifest(
-    const KVCacheTensor& cache_tensor,
-    const std::string& address,
-    int32_t tp_rank) {
-  WorkerCacheLayoutManifest manifest;
-  manifest.incarnation_id = address + "-incarnation";
-  manifest.layout_generation = 1;
-  manifest.fingerprint = "musa-dsv4-model1-padding-test";
-  manifest.backend = "musa";
-  manifest.layout_family = "grouped";
-  manifest.addr = address;
-  manifest.coordinates.tp_rank = tp_rank;
-  manifest.coordinates.tp_size = 8;
-  const torch::Tensor& tensor = cache_tensor.tensor;
-  CacheTensorManifest description;
-  description.role = static_cast<int32_t>(KVCacheTensorRole::VALUE);
-  description.group_id = cache_tensor.group_id;
-  description.scalar_type = static_cast<int32_t>(tensor.scalar_type());
-  description.element_bytes = tensor.element_size();
-  description.shape = tensor.sizes().vec();
-  description.stride = tensor.strides().vec();
-  description.contiguous = tensor.is_contiguous();
-  description.resource_count = static_cast<uint64_t>(tensor.size(0));
-  description.resource_stride_bytes =
-      static_cast<uint64_t>(tensor.stride(0)) * tensor.element_size();
-  description.buffer_bytes = tensor.nbytes();
-  description.block_token_capacity = 128;
-  description.shard = cache_tensor.shard_descriptor.value();
-  manifest.tensors.reserve(1);
-  manifest.tensors.emplace_back(std::move(description));
-  return manifest;
-}
-
-TEST(CacheLayoutBuilderTest, MusaGroupedModel1BytesDoNotRedefineTokenCapacity) {
-  const std::vector<KVCache> caches = make_musa_grouped_caches();
-  ASSERT_EQ(caches.size(), 3U);
+TEST(CacheLayoutBuilderTest, DescribesHeadMajorGroupedShapes) {
   CacheTensorLayoutContext context;
-  context.tp_rank = 7;
-  context.tp_size = 8;
-  context.kv_head_count = 1;
-  context.index_head_count = 64;
+  context.has_grouped_cache_layout = true;
+  context.head_major_layout = true;
   context.block_token_capacity = 128;
-  record_group_block_capacities(caches, &context);
-  EXPECT_TRUE(context.group_block_capacities.empty());
-  for (BlockType type : {BlockType::SWA, BlockType::C4, BlockType::C128}) {
-    EXPECT_EQ(effective_block_token_capacity(context, cache_group_id(type)),
-              128);
-  }
-  int64_t model1_tensor_count = 0;
-  for (const KVCache& cache : caches) {
-    for (KVCacheTensor tensor : cache.get_cache_tensors()) {
-      SCOPED_TRACE(tensor.role.to_string());
-      std::string error;
-      ASSERT_TRUE(describe_cache_tensor(context, &tensor, &error)) << error;
-      ASSERT_TRUE(tensor.shard_descriptor.has_value());
-      ASSERT_TRUE(tensor.tensor.is_contiguous());
-      model1_tensor_count += tensor.role == KVCacheTensorRole::VALUE ? 1 : 0;
-    }
-  }
-  EXPECT_EQ(model1_tensor_count, 4);
+  context.kv_head_count = 1;
+  KVCacheTensor tensor{KVCacheTensorRole::KEY,
+                       torch::zeros({4, 1, 32, 8}),
+                       cache_group_id(BlockType::KV)};
+  std::string error;
+  ASSERT_TRUE(describe_cache_tensor(context, &tensor, &error)) << error;
+  EXPECT_EQ(effective_block_token_capacity(context, tensor), 32);
+  ASSERT_TRUE(tensor.shard_descriptor.has_value());
+  EXPECT_EQ(tensor.shard_descriptor->spans[0].repeat_count, 32U);
+  KVCacheTensor scale{KVCacheTensorRole::INDEX_SCALE,
+                      torch::zeros({4, 32, 1}),
+                      cache_group_id(BlockType::KV)};
+  EXPECT_EQ(effective_block_token_capacity(context, scale), 32);
 }
 
-TEST(CacheLayoutBuilderTest, MusaGroupedModel1TransfersWholeFinalPage) {
-  constexpr int64_t kTokenBytes = 584;
-  constexpr int64_t kPayloadBytes = 128 * kTokenBytes;
-  constexpr int64_t kPageBytes = 74880;
-  const std::vector<KVCache> sources = make_musa_grouped_caches();
-  const std::vector<KVCache> destinations = make_musa_grouped_caches();
-  ASSERT_EQ(sources.size(), 3U);
-  ASSERT_EQ(destinations.size(), 3U);
-  for (int64_t layer_id : {1, 2}) {
-    const BlockType compressed_type =
-        layer_id == 1 ? BlockType::C4 : BlockType::C128;
-    const auto source_tensors = sources[layer_id].get_cache_tensors();
-    const auto destination_tensors = destinations[layer_id].get_cache_tensors();
-    for (BlockType type : {BlockType::SWA, compressed_type}) {
-      SCOPED_TRACE("layer=" + std::to_string(layer_id) +
-                   ", group=" + std::to_string(cache_group_id(type)));
-      const auto matches = [type](const KVCacheTensor& tensor) {
-        return tensor.role == KVCacheTensorRole::VALUE &&
-               tensor.group_id == cache_group_id(type);
-      };
-      const auto source =
-          std::find_if(source_tensors.begin(), source_tensors.end(), matches);
-      const auto destination = std::find_if(
-          destination_tensors.begin(), destination_tensors.end(), matches);
-      ASSERT_NE(source, source_tensors.end());
-      ASSERT_NE(destination, destination_tensors.end());
-      const torch::Tensor source_kernel =
-          sources[layer_id].get_block_type_tensors(type).at(
-              KVCacheTensorRole::VALUE);
-      const torch::Tensor destination_kernel =
-          destinations[layer_id].get_block_type_tensors(type).at(
-              KVCacheTensorRole::VALUE);
-      const int64_t block_count = source_kernel.size(0);
-      ASSERT_GT(block_count, 1);
-      EXPECT_EQ(source_kernel.sizes().vec(),
-                (std::vector<int64_t>{block_count, 128, 1, kTokenBytes}));
-      EXPECT_EQ(
-          source_kernel.strides().vec(),
-          (std::vector<int64_t>{kPageBytes, kTokenBytes, kTokenBytes, 1}));
-      EXPECT_FALSE(source_kernel.is_contiguous());
-      EXPECT_EQ(source->tensor.sizes().vec(),
-                (std::vector<int64_t>{block_count, kPageBytes}));
-      EXPECT_EQ(source->tensor.data_ptr(), source_kernel.data_ptr());
-      EXPECT_EQ(source->tensor.storage().unsafeGetStorageImpl(),
-                source_kernel.storage().unsafeGetStorageImpl());
-      EXPECT_EQ(source->tensor.nbytes(),
-                static_cast<size_t>(block_count * kPageBytes));
-      ASSERT_TRUE(source->shard_descriptor.has_value());
-      ASSERT_TRUE(destination->shard_descriptor.has_value());
-      const LogicalShardDescriptor& descriptor = *source->shard_descriptor;
-      EXPECT_EQ(descriptor.kind, LogicalShardKind::REPLICATED);
-      EXPECT_EQ(descriptor.resource_scope, CacheResourceScope::BLOCK);
-      ASSERT_EQ(descriptor.spans.size(), 1U);
-      EXPECT_EQ(descriptor.spans[0].bytes_per_region, kPageBytes);
-      EXPECT_EQ(descriptor.spans[0].repeat_count, 1U);
-      EXPECT_EQ(descriptor.spans[0].owner_tp_rank, 0);
+TEST(CacheLayoutBuilderTest, PreservesUniformProducerValidation) {
+  CacheTensorLayoutContext context;
+  context.block_token_capacity = 16;
+  context.kv_head_count = 1;
+  KVCacheTensor uniform{KVCacheTensorRole::KEY,
+                        torch::zeros({4, 16, 1, 8}),
+                        cache_group_id(BlockType::KV)};
+  std::string error;
+  ASSERT_TRUE(describe_cache_tensor(context, &uniform, &error)) << error;
+  KVCacheTensor diverging{KVCacheTensorRole::KEY,
+                          torch::zeros({4, 32, 1, 8}),
+                          cache_group_id(BlockType::KV)};
+  EXPECT_FALSE(describe_cache_tensor(context, &diverging, &error));
+  EXPECT_NE(error.find("token capacity differs"), std::string::npos);
+  KVCacheTensor malformed{
+      KVCacheTensorRole::KEY, torch::zeros({4}), cache_group_id(BlockType::KV)};
+  EXPECT_FALSE(describe_cache_tensor(context, &malformed, &error));
+}
 
-      source->tensor.fill_(17);
-      source->tensor[block_count - 1]
-          .narrow(/*dim=*/0, /*start=*/kPayloadBytes, /*length=*/128)
-          .fill_(85);
-      source_kernel[block_count - 1].fill_(31);
-      destination->tensor.fill_(239);
-      // Instance coverage validates the complete TP topology even when only
-      // rank 0 owns the replicated page's outgoing bytes.
-      std::vector<WorkerCacheLayoutManifest> source_manifests;
-      source_manifests.reserve(8);
-      for (int32_t tp_rank = 0; tp_rank < 8; ++tp_rank) {
-        source_manifests.emplace_back(make_musa_page_manifest(
-            *source, "source-" + std::to_string(tp_rank), tp_rank));
-      }
-      const WorkerCacheLayoutManifest& source_manifest =
-          source_manifests.front();
-      WorkerCacheLayoutManifest destination_manifest =
-          make_musa_page_manifest(*destination, "destination", /*tp_rank=*/7);
-      const Status source_status =
-          validate_worker_cache_layout(source_manifest);
-      ASSERT_TRUE(source_status.ok()) << source_status.message();
-      const Status destination_status =
-          validate_worker_cache_layout(destination_manifest);
-      ASSERT_TRUE(destination_status.ok()) << destination_status.message();
-      ReshardPlanner planner;
-      const Status coverage_status = planner.validate_destination_coverage(
-          source_manifests, destination_manifest);
-      ASSERT_TRUE(coverage_status.ok()) << coverage_status.message();
-      ReshardPlanTemplate plan;
-      const Status plan_status = planner.build_outgoing_plan(
-          source_manifest, destination_manifest, &plan);
-      ASSERT_TRUE(plan_status.ok()) << plan_status.message();
-      KVTransferMapping mapping;
-      mapping.group_id = cache_group_id(type);
-      mapping.local_ids = {static_cast<uint64_t>(block_count - 1)};
-      mapping.remote_ids = {static_cast<uint64_t>(block_count - 1)};
-      std::vector<ByteRegion> regions;
-      const Status bind_status =
-          RequestRegionBinder().bind_pull(plan,
-                                          {mapping},
-                                          CacheNamespace::MAIN,
-                                          /*layer_id=*/0,
-                                          &regions);
-      ASSERT_TRUE(bind_status.ok()) << bind_status.message();
-      ASSERT_EQ(regions.size(), 1U);
-      const ByteRegion& region = regions.front();
-      EXPECT_EQ(region.length, kPageBytes);
-      ASSERT_EQ(region.remote_offset + region.length, source->tensor.nbytes());
-      ASSERT_EQ(region.local_offset + region.length,
-                destination->tensor.nbytes());
-      std::memcpy(destination->tensor.data_ptr<uint8_t>() + region.local_offset,
-                  source->tensor.data_ptr<uint8_t>() + region.remote_offset,
-                  static_cast<size_t>(region.length));
-      EXPECT_TRUE(torch::equal(destination_kernel[block_count - 1],
-                               source_kernel[block_count - 1]));
-      EXPECT_TRUE(torch::equal(destination->tensor[block_count - 1],
-                               source->tensor[block_count - 1]));
-      EXPECT_TRUE(
-          torch::equal(destination->tensor[block_count - 1].narrow(
-                           /*dim=*/0, /*start=*/kPayloadBytes, /*length=*/128),
-                       torch::full({128}, 85, torch::kUInt8)));
-      EXPECT_EQ(
-          destination->tensor[block_count - 1][kPageBytes - 1].item<uint8_t>(),
-          85);
-      EXPECT_TRUE(torch::equal(
-          destination->tensor.narrow(
-              /*dim=*/0, /*start=*/0, /*length=*/block_count - 1),
-          torch::full({block_count - 1, kPageBytes}, 239, torch::kUInt8)));
-      EXPECT_EQ(destination_kernel.sizes().vec(), source_kernel.sizes().vec());
-      EXPECT_EQ(destination_kernel.strides().vec(),
-                source_kernel.strides().vec());
-    }
+TEST(CacheLayoutBuilderTest, PreservesMlaPhysicalLayout) {
+  CacheTensorLayoutContext context;
+  context.block_token_capacity = 16;
+  context.enable_mla = true;
+  for (const int64_t width : {32, 4}) {
+    KVCacheTensor tensor{KVCacheTensorRole::KEY,
+                         torch::zeros({4, width, 16, 16}),
+                         cache_group_id(BlockType::KV)};
+    std::string error;
+    ASSERT_TRUE(describe_cache_tensor(context, &tensor, &error)) << error;
+    ASSERT_TRUE(tensor.shard_descriptor.has_value());
+    EXPECT_EQ(tensor.shard_descriptor->kind, LogicalShardKind::REPLICATED);
+    EXPECT_EQ(tensor.shard_descriptor->spans[0].bytes_per_region,
+              static_cast<uint64_t>(tensor.tensor[0].nbytes()));
   }
 }
-
-TEST(CacheLayoutBuilderTest, RejectsMusaModel1StorageMissingFinalPadding) {
-  constexpr int64_t kPageBytes = 74880;
-  const torch::Tensor storage =
-      torch::empty({3 * kPageBytes - 128}, torch::kUInt8);
-  DeepSeekV4KVCacheTensors tensors;
-  tensors.compressed_block_type = BlockType::C4;
-  tensors.mate_key_cache =
-      storage.as_strided({3, 128, 1, 584}, {kPageBytes, 584, 584, 1});
-  KVCache cache(tensors);
-  EXPECT_DEATH(cache.get_cache_tensors(),
-               "must include the final page padding");
-}
-#endif
 
 }  // namespace
 

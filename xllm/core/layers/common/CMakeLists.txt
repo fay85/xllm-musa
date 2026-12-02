@@ -33,6 +33,10 @@ cc_library(
     add_matmul.h
     dflash2_grouped_conv.h
     moe_fused_topk.h
+    lora/lora_qkv_parallel_linear.h
+    lora/lora_row_parallel_linear.h
+    lora/lora_column_parallel_linear.h
+    lora/lora_linear.h
   SRCS
     oxygen_vision_attention.cpp
     qwen2_attention.cpp
@@ -60,10 +64,15 @@ cc_library(
     add_matmul.cpp
     dflash2_grouped_conv.cpp
     moe_fused_topk.cpp
+    lora/lora_qkv_parallel_linear.cpp
+    lora/lora_row_parallel_linear.cpp
+    lora/lora_column_parallel_linear.cpp
+    lora/lora_linear.cpp
   DEPS
     "-Wl,--whole-archive"
     "-Wl,--no-whole-archive"
     :kv_cache
+    :lora
     :block
     :prefix_cache
     :parallel_state
@@ -84,7 +93,7 @@ cc_library(
 )
 
 if(USE_NPU OR USE_MLU)
-  # Scan the static-library cycle three times to resolve layer symbols introduced
+  # Scan the static-library cycle four times to resolve layer symbols introduced
   # by model registration on later passes (including RoPE and DenseMLP).
-  set_property(TARGET common_layers PROPERTY LINK_INTERFACE_MULTIPLICITY 3)
+  set_property(TARGET common_layers PROPERTY LINK_INTERFACE_MULTIPLICITY 4)
 endif()

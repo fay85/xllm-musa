@@ -108,19 +108,6 @@ def _fused_add_gemma_rms_norm_fake(
     return torch.empty_like(input), torch.empty_like(residual)
 
 
-def _moe_gating_top_k_softmax_fake(
-    input: torch.Tensor,
-    topk: int,
-    normalize: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    del normalize
-    output_shape = (*input.shape[:-1], topk)
-    return (
-        input.new_empty(output_shape),
-        input.new_empty(output_shape, dtype=torch.int32),
-    )
-
-
 def _split_qkv_rmsnorm_mrope_fake(
     qkvg: torch.Tensor,
     q_weight: torch.Tensor,
@@ -349,6 +336,7 @@ def _mega_moe_fake(
     ccl_buffer_size: int,
     num_max_tokens_per_rank: int,
     x_active_mask: torch.Tensor | None = None,
+    swiglu_limit: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     y = torch.empty_like(x)
     expert_token_nums = torch.empty(
@@ -357,7 +345,7 @@ def _mega_moe_fake(
         device=x.device,
     )
     del context, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2
-    del ccl_buffer_size, num_max_tokens_per_rank, x_active_mask
+    del ccl_buffer_size, num_max_tokens_per_rank, x_active_mask, swiglu_limit
     return y, expert_token_nums
 
 
@@ -559,6 +547,58 @@ def _inplace_partial_rotary_mul_fake(
     del input, cosine, sine, rotary_mode, partial_slice
 
 
+def _smla_va_fake(
+    q: torch.Tensor,
+    *,
+    ori_kv: torch.Tensor | None = None,
+    cmp_kv: torch.Tensor | None = None,
+    layout_q: str = "BSND",
+    layout_kv: str = "BSND",
+    return_softmax_lse: bool = False,
+    **kwargs: object,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(q)
+    if not return_softmax_lse:
+        return out, q.new_empty((0,), dtype=torch.float32)
+    kv = ori_kv if ori_kv is not None else cmp_kv
+    if kv is None:
+        raise ValueError("smla_va requires original or compressed KV")
+    kv_heads = kv.size(1 if layout_kv == "TND" else 2)
+    query_heads = q.size(2 if layout_q == "BSND" else 1)
+    if kv_heads <= 0 or query_heads % kv_heads:
+        raise ValueError("smla_va query heads must be divisible by positive KV heads")
+    shape = (
+        (q.size(0), kv_heads, q.size(1), q.size(2) // kv_heads)
+        if layout_q == "BSND"
+        else (kv_heads, q.size(0), q.size(1) // kv_heads)
+    )
+    return out, q.new_empty(shape, dtype=torch.float32)
+
+
+def _smla_va_metadata_fake(
+    num_heads_q: int,
+    num_heads_kv: int,
+    head_dim: int,
+    **kwargs: object,
+) -> torch.Tensor:
+    for name in (
+        "cu_seqlens_q",
+        "cu_seqlens_ori_kv",
+        "cu_seqlens_cmp_kv",
+        "seqused_q",
+        "seqused_ori_kv",
+        "seqused_cmp_kv",
+        "cmp_residual_kv",
+        "ori_topk_length",
+        "cmp_topk_length",
+    ):
+        tensor = kwargs.get(name)
+        if isinstance(tensor, torch.Tensor):
+            return tensor.new_empty((_DSA_METADATA_BUFFER_ELEMENTS,), dtype=torch.int32)
+    # Match the native op's current accelerator when no input selects a device.
+    return torch.empty((_DSA_METADATA_BUFFER_ELEMENTS,), dtype=torch.int32, device="privateuseone")
+
+
 def _quant_lightning_indexer_fake(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -609,6 +649,110 @@ def _quant_lightning_indexer_fake(
     values_shape = output_shape if return_value else (0,)
     values = query.new_zeros(values_shape, dtype=torch.float32)
     return indices, values
+
+
+def _quant_lightning_indexer_v2_va_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    query_dequant_scale: torch.Tensor,
+    key_dequant_scale: torch.Tensor,
+    topk: int,
+    quant_mode: int,
+    candidate_topk_index: torch.Tensor | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
+    seqused_k: torch.Tensor | None = None,
+    cmp_residual_k: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    output_idx_offset: torch.Tensor | None = None,
+    metadata: torch.Tensor | None = None,
+    max_seqlen_q: int = -1,
+    layout_q: str = "TND",
+    layout_k: str = "PA_BBND",
+    mask_mode: int = 3,
+    cmp_ratio: int = 1,
+    candidate_mode: int = 3,
+    candidate_topk_blocks: int = 2048,
+    candidate_block_size: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del (
+        weights,
+        query_dequant_scale,
+        key_dequant_scale,
+        quant_mode,
+        candidate_topk_index,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_q,
+        cmp_residual_k,
+        block_table,
+        output_idx_offset,
+        metadata,
+        max_seqlen_q,
+        mask_mode,
+        cmp_ratio,
+        candidate_block_size,
+    )
+    key_head_num = key.size(1) if layout_k == "TND" else key.size(2)
+    if layout_q == "BSND":
+        output_shape = (query.size(0), query.size(1), key_head_num, topk)
+    else:
+        output_shape = (query.size(0), key_head_num, topk)
+    indices = query.new_zeros(output_shape, dtype=torch.int32)
+    # return_value is pinned to false (the A3 tiling rejects true), so the
+    # values output is the empty BF16 tensor the impl returns.
+    values = query.new_zeros((0,), dtype=torch.bfloat16)
+    if candidate_mode == 1:
+        candidate_shape = (*output_shape[:-1], candidate_topk_blocks)
+        candidate_out = query.new_zeros(candidate_shape, dtype=torch.int32)
+    else:
+        candidate_out = query.new_zeros((0,), dtype=torch.int32)
+    return indices, values, candidate_out
+
+
+def _quant_lightning_indexer_v2_metadata_va_fake(
+    num_heads_q: int,
+    num_heads_k: int,
+    head_dim: int,
+    topk: int,
+    quant_mode: int,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
+    seqused_k: torch.Tensor | None = None,
+    cmp_residual_k: torch.Tensor | None = None,
+    batch_size: int = 0,
+    max_seqlen_q: int = 0,
+    max_seqlen_k: int = 0,
+    layout_q: str = "TND",
+    layout_k: str = "PA_BBND",
+    mask_mode: int = 3,
+    cmp_ratio: int = 1,
+    device: str = "npu",
+) -> torch.Tensor:
+    del (
+        num_heads_q,
+        num_heads_k,
+        head_dim,
+        topk,
+        quant_mode,
+        cu_seqlens_k,
+        seqused_k,
+        cmp_residual_k,
+        batch_size,
+        max_seqlen_q,
+        max_seqlen_k,
+        layout_q,
+        layout_k,
+        mask_mode,
+        cmp_ratio,
+    )
+    for tensor in (cu_seqlens_q, seqused_q):
+        if tensor is not None:
+            return tensor.new_empty((_DSA_METADATA_BUFFER_ELEMENTS,), dtype=torch.int32)
+    return torch.empty((_DSA_METADATA_BUFFER_ELEMENTS,), dtype=torch.int32, device=device)
 
 
 def _quant_lightning_indexer_metadata_fake(
@@ -687,6 +831,55 @@ def _lightning_indexer_fake(
     return query.new_zeros(out_shape, dtype=torch.int32)
 
 
+def _pool_key_indexer_fake(
+    query: torch.Tensor,
+    pool_key: torch.Tensor,
+    weights: torch.Tensor,
+    pool_tail_k: torch.Tensor,
+    topk: int,
+    pool_size: int,
+    return_value: bool = False,
+    q_descale: torch.Tensor | None = None,
+    k_descale: torch.Tensor | None = None,
+    actual_seq_q: torch.Tensor | None = None,
+    actual_seq_k: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    layout_q: str = "BSND",
+    layout_k: str = "BSND",
+    mask_mode: int = 3,
+    quant_mode: int = -1,
+    sparse_indices_mode: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del (
+        pool_key,
+        weights,
+        pool_tail_k,
+        q_descale,
+        k_descale,
+        actual_seq_q,
+        actual_seq_k,
+        block_table,
+        layout_k,
+        mask_mode,
+        quant_mode,
+        sparse_indices_mode,
+    )
+    indices_len = topk + pool_size - 1
+    values_len = topk // pool_size
+    if layout_q == "BSND":
+        indices_shape = (query.size(0), query.size(1), indices_len)
+        values_shape = (query.size(0), query.size(1), values_len)
+    else:
+        indices_shape = (query.size(0), indices_len)
+        values_shape = (query.size(0), values_len)
+    indices = query.new_empty(indices_shape, dtype=torch.int32)
+    if return_value:
+        values = query.new_empty(values_shape, dtype=torch.float32)
+    else:
+        values = query.new_empty((0,), dtype=torch.float32)
+    return indices, values
+
+
 def _lightning_indexer_out_fake(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -760,6 +953,11 @@ def _rms_norm_dynamic_quant_fake(
     return input.new_empty(input.shape, dtype=torch.int8), input.new_empty(input.shape[:-1], dtype=torch.float32)
 
 
+def _rms_norm_cast_va_fake(x: torch.Tensor, gamma: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+    del gamma, eps
+    return x.new_empty(x.shape, dtype=x.dtype), x.new_empty(x.shape, dtype=torch.float32)
+
+
 def _npu_inplace_partial_rotary_mul_fake(
     x: torch.Tensor,
     r1: torch.Tensor,
@@ -793,6 +991,21 @@ def _hc_pre_fake(
     post = x.new_empty(post_shape, dtype=torch.float32)
     comb = x.new_empty(comb_shape, dtype=torch.float32)
     return attn_input, post, comb
+
+
+def _hc_pre_va_fake(
+    x: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    pre_mix: torch.Tensor | None,
+    hc_mult: int,
+    hc_sinkhorn_iters: int,
+    norm_eps: float,
+    hc_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    y, post, comb = _hc_pre_fake(x, hc_fn, hc_scale, hc_base, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps)
+    return y, post, comb, torch.empty_like(post)
 
 
 def _hc_post_fake(
@@ -1195,13 +1408,13 @@ def _sparse_flash_attention_lse_fake(
 
 def _sfa_dcp_remap_out_fake(
     topk_indices: torch.Tensor,
-    physical_block_size: int,
+    physical_dim: int,
     shard_size: int,
     shard_rank: int,
     out: torch.Tensor,
     idx_scratch: torch.Tensor,
 ) -> torch.Tensor:
-    del physical_block_size, shard_size, shard_rank, topk_indices, idx_scratch
+    del physical_dim, shard_size, shard_rank, topk_indices, idx_scratch
     return out
 
 
@@ -1209,7 +1422,6 @@ register_fake("xllm_ops::rms_norm", _rms_norm_fake)
 register_fake("xllm_ops::rms_norm_gated", _rms_norm_gated_fake)
 register_fake("xllm_ops::fused_add_gemma_rms_norm", _fused_add_gemma_rms_norm_fake)
 register_fake("xllm_ops::l2_norm", _l2_norm_fake)
-register_fake("xllm_ops::moe_gating_top_k_softmax", _moe_gating_top_k_softmax_fake)
 register_fake("xllm_ops::split_qkv_rmsnorm_mrope", _split_qkv_rmsnorm_mrope_fake)
 register_fake("xllm_ops::chunk_gated_delta_rule", _chunk_gated_delta_rule_fake)
 register_fake("xllm_ops::mega_gdn_prefill", _mega_gdn_prefill_fake)
@@ -1242,10 +1454,20 @@ register_fake(
     "xllm_ops::quant_lightning_indexer_metadata",
     _quant_lightning_indexer_metadata_fake,
 )
+register_fake(
+    "xllm_ops::quant_lightning_indexer_v2_va",
+    _quant_lightning_indexer_v2_va_fake,
+)
+register_fake(
+    "xllm_ops::quant_lightning_indexer_v2_metadata_va",
+    _quant_lightning_indexer_v2_metadata_va_fake,
+)
 register_fake("xllm_ops::lightning_indexer", _lightning_indexer_fake)
 register_fake("xllm_ops::lightning_indexer_out", _lightning_indexer_out_fake)
+register_fake("xllm_ops::pool_key_indexer", _pool_key_indexer_fake)
 register_fake("xllm_ops::scatter_nd_update", _scatter_nd_update_fake)
 register_fake("xllm_ops::rms_norm_dynamic_quant", _rms_norm_dynamic_quant_fake)
+register_fake("xllm_ops::rms_norm_cast_va", _rms_norm_cast_va_fake)
 register_fake(
     "xllm_ops::npu_inplace_partial_rotary_mul",
     _npu_inplace_partial_rotary_mul_fake,
@@ -1256,10 +1478,82 @@ register_fake("xllm_ops::dequant_swiglu_quant", _dequant_swiglu_quant_fake)
 register_fake("xllm_ops::dequant_situ_quant", _dequant_situ_quant_fake)
 register_fake("xllm_ops::hc_pre", _hc_pre_fake)
 register_fake("xllm_ops::hc_pre_fused", _hc_pre_fake)
+register_fake("xllm_ops::hc_pre_va", _hc_pre_va_fake)
 register_fake("xllm_ops::hc_post", _hc_post_fake)
+register_fake("xllm_ops::hc_post_va", _hc_post_fake)
+register_fake("xllm_ops::smla_va", _smla_va_fake)
+register_fake("xllm_ops::smla_va_metadata", _smla_va_metadata_fake)
 register_fake("xllm_ops::sparse_attn_sharedkv", _sparse_attn_sharedkv_fake)
 register_fake("xllm_ops::sparse_attn_sharedkv_metadata", _sparse_attn_sharedkv_metadata_fake)
 register_fake("xllm_ops::sparse_flash_attention_lse", _sparse_flash_attention_lse_fake)
 register_fake("xllm_ops::sfa_dcp_remap_out", _sfa_dcp_remap_out_fake)
 
 register_fake("xllm_ops::x_flash_attention_decode_out", _x_flash_attention_decode_out_fake)
+
+
+def _dsa_kv_offloading_update_nope_out_fake(
+    host: torch.Tensor,
+    block_table: torch.Tensor,
+    descriptor: torch.Tensor,
+    current_map: torch.Tensor,
+    topk: torch.Tensor,
+    append_slots: torch.Tensor,
+    current: torch.Tensor,
+    selection: torch.Tensor,
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    selection_table: torch.Tensor,
+    resident: torch.Tensor,
+    slots: torch.Tensor,
+    count: torch.Tensor,
+    compact_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return selection, compact_indices, lengths, selection_table
+
+
+def _dsa_kv_offloading_update_rope_with_plan_out_fake(
+    host: torch.Tensor,
+    block_table: torch.Tensor,
+    descriptor: torch.Tensor,
+    current_map: torch.Tensor,
+    topk: torch.Tensor,
+    append: torch.Tensor,
+    current: torch.Tensor,
+    selection: torch.Tensor,
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    table: torch.Tensor,
+    resident: torch.Tensor,
+    slots: torch.Tensor,
+    count: torch.Tensor,
+    host_rope: torch.Tensor,
+    current_rope: torch.Tensor,
+    selection_rope: torch.Tensor,
+    plan_tokens: torch.Tensor,
+    plan_slots: torch.Tensor,
+) -> None:
+    return None
+
+
+def _dsa_kv_offloading_serve_rope_planned_out_fake(
+    host: torch.Tensor,
+    host_rope: torch.Tensor,
+    block_table: torch.Tensor,
+    descriptor: torch.Tensor,
+    current_map: torch.Tensor,
+    plan_tokens: torch.Tensor,
+    plan_slots: torch.Tensor,
+    append: torch.Tensor,
+    current: torch.Tensor,
+    current_rope: torch.Tensor,
+    selection: torch.Tensor,
+    selection_rope: torch.Tensor,
+) -> None:
+    return None
+
+
+register_fake("xllm_ops::dsa_kv_offloading_update_nope_out", _dsa_kv_offloading_update_nope_out_fake)
+register_fake(
+    "xllm_ops::dsa_kv_offloading_update_rope_with_plan_out", _dsa_kv_offloading_update_rope_with_plan_out_fake
+)
+register_fake("xllm_ops::dsa_kv_offloading_serve_rope_planned_out", _dsa_kv_offloading_serve_rope_planned_out_fake)

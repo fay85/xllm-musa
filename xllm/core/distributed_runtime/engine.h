@@ -136,16 +136,6 @@ class Engine {
     NOT_IMPLEMENTED();
   };
 
-  // Get XTensor info for etcd registration (from dp group 0)
-  // worker_free_phy_pages: free pages per worker
-  // model_weight_segments: weight segments in GlobalXTensor per model
-  virtual void get_xtensor_info(
-      std::vector<size_t>& worker_free_phy_pages,
-      std::unordered_map<std::string, std::vector<WeightSegment>>&
-          model_weight_segments) {
-    NOT_IMPLEMENTED();
-  };
-
   virtual bool link_cluster(const std::vector<uint64_t>& cluster_ids,
                             const std::vector<std::string>& addrs,
                             const std::vector<uint16_t>& ports,
@@ -182,6 +172,25 @@ class Engine {
 
   virtual bool update_weights(const std::string& weights_path) {
     LOG(FATAL) << " update_weights is not implemented!";
+    return false;
+  }
+
+  // Multi-tenant LoRA serving: broadcast adapter load / unload to all
+  // workers so the CPU->device copy runs on each worker's own
+  // threadpool thread (primed device context). Implementations should
+  // fan out via RemoteWorker::load_lora_adapter_async and fail if any
+  // worker fails. lora_int_id is the API-assigned adapter id every
+  // worker must adopt.
+  virtual bool load_lora_broadcast(const std::string& lora_name,
+                                   const std::string& lora_path,
+                                   const std::string& base_model_name,
+                                   uint64_t lora_int_id) {
+    LOG(FATAL) << " load_lora_broadcast is not implemented!";
+    return false;
+  }
+
+  virtual bool unload_lora_broadcast(const std::string& lora_name) {
+    LOG(FATAL) << " unload_lora_broadcast is not implemented!";
     return false;
   }
 

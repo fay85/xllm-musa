@@ -18,6 +18,7 @@ add_subdirectory(parallel_state)
 add_subdirectory(prefix_cache)
 add_subdirectory(multimodal)
 add_subdirectory(encoder_cache)
+add_subdirectory(constraint)
 add_subdirectory(state_dict)
 add_subdirectory(tokenizer)
 add_subdirectory(sampling)
@@ -25,6 +26,7 @@ add_subdirectory(request)
 add_subdirectory(eplb)
 add_subdirectory(dit_cache)
 add_subdirectory(speculative)
+add_subdirectory(lora)
 
 
 cc_library(

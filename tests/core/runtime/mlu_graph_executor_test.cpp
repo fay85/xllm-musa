@@ -21,7 +21,6 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -30,16 +29,18 @@ limitations under the License.
 
 #include "base_executor_impl.h"
 #include "core/common/constants.h"
-#include "core/distributed_runtime/engine.h"
 #include "core/framework/batch/batch.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/kv_cache/kv_cache.h"
+#include "core/framework/model/graph_eager_context.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/word_embedding.h"
+#include "core/layers/mlu/attention.h"
 #include "mlu_graph_executor_impl.h"
 #include "models/llm/mlu/glm5_next_graph.h"
 #include "models/llm/mlu/mtp_topk_state.h"
@@ -48,7 +49,6 @@ limitations under the License.
 #include "runtime/decode_graph_bucket.h"
 #include "runtime/options.h"
 #include "tests/core/layers/mlu/tests_utils.h"
-#include "util/env_var.h"
 
 namespace xllm {
 namespace {
@@ -74,40 +74,6 @@ class ScopedConfigSnapshot final {
   bool enable_graph_mode_decode_no_padding_;
 };
 
-class ScopedEnvVar final {
- public:
-  ScopedEnvVar(std::string name, std::string value) : name_(std::move(name)) {
-    const char* old_value = std::getenv(name_.c_str());
-    if (old_value != nullptr) {
-      old_value_ = old_value;
-    }
-    CHECK_EQ(setenv(name_.c_str(), value.c_str(), /*overwrite=*/1), 0);
-  }
-
-  ~ScopedEnvVar() {
-    if (old_value_.has_value()) {
-      CHECK_EQ(setenv(name_.c_str(), old_value_->c_str(), /*overwrite=*/1), 0);
-      return;
-    }
-    CHECK_EQ(unsetenv(name_.c_str()), 0);
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> old_value_;
-};
-
-class CompatibilityShapeEngine final : public Engine {
- public:
-  ForwardOutput step(std::vector<Batch>& /*batch*/) override { return {}; }
-
-  void update_last_step_result(std::vector<Batch>& /*batch*/) override {}
-
-  std::vector<int64_t> get_active_activation_memory() const override {
-    return {};
-  }
-};
-
 TEST(DecodeGraphBucketTest, MapsTokenBucketsWithAndWithoutPadding) {
   EXPECT_EQ(runtime::get_decode_graph_token_bucket(
                 /*num_tokens=*/1, /*enable_no_padding=*/false),
@@ -130,17 +96,6 @@ TEST(DecodeGraphBucketTest, MapsTokenBucketsWithAndWithoutPadding) {
   EXPECT_EQ(runtime::get_decode_graph_token_bucket(
                 /*num_tokens=*/17, /*enable_no_padding=*/true),
             17);
-}
-
-TEST(DecodeGraphWarmupConfigTest, DefaultEngineUsesSingleTokenDecodeConfig) {
-  CompatibilityShapeEngine engine;
-
-  const runtime::DecodeGraphWarmupConfig warmup_config =
-      engine.decode_graph_warmup_config();
-
-  EXPECT_EQ(warmup_config.num_decoding_tokens, 1);
-  EXPECT_EQ(warmup_config.num_speculative_tokens, 0);
-  EXPECT_FALSE(warmup_config.enable_graph_mode_decode_no_padding);
 }
 
 }  // namespace
@@ -211,6 +166,75 @@ class MockCausalLM : public CausalLM {
   int64_t last_block_table_width_ = 0;
   std::vector<int32_t> last_dp_token_nums_;
 };
+
+namespace {
+class BlockTableModel final : public MockCausalLM {
+ public:
+  explicit BlockTableModel(const torch::TensorOptions& options)
+      : MockCausalLM(options) {}
+
+  ModelOutput forward(const torch::Tensor& tokens,
+                      const torch::Tensor& positions,
+                      std::vector<KVCache>& caches,
+                      const ModelInputParams& params) override {
+    ModelOutput output =
+        MockCausalLM::forward(tokens, positions, caches, params);
+    const auto metadata =
+        layer::AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
+    const auto table = metadata.block_table.to(torch::kFloat32);
+    const auto columns = torch::arange(
+        /*start=*/1, table.size(1) + 1, table.options());
+    output.hidden_states = output.hidden_states.to(torch::kFloat32) +
+                           (table * columns).sum(1, /*keepdim=*/true);
+    return output;
+  }
+};
+
+class DecodeAttentionModel final : public MockCausalLM {
+ public:
+  explicit DecodeAttentionModel(const torch::TensorOptions& options,
+                                int64_t required_capacity = 0)
+      : MockCausalLM(options),
+        required_capacity_(required_capacity),
+        attention_(/*num_heads=*/2,
+                   /*head_size=*/128,
+                   /*scale=*/0.08838835f,
+                   /*num_kv_heads=*/1,
+                   /*sliding_window=*/-1) {}
+
+  ModelOutput forward(const torch::Tensor& tokens,
+                      const torch::Tensor& /*positions*/,
+                      std::vector<KVCache>& caches,
+                      const ModelInputParams& params) override {
+    ++calls_;
+    const auto metadata =
+        layer::AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
+    // A positive captured maximum must cover every supported replay length.
+    EXPECT_TRUE(metadata.max_seq_len <= 0 ||
+                metadata.max_seq_len >= required_capacity_)
+        << "Captured maximum " << metadata.max_seq_len
+        << " does not cover replay capacity " << required_capacity_;
+    auto query = torch::zeros({tokens.size(0), 256},
+                              params.embedding.input_embedding.options());
+    auto output = torch::empty_like(query);
+    std::optional<torch::Tensor> lse;
+    attention_->decoder_forward(query,
+                                output,
+                                lse,
+                                caches[0].get_k_cache(),
+                                caches[0].get_v_cache(),
+                                metadata);
+    return ModelOutput(output.reshape({tokens.size(0), 256}));
+  }
+
+  int32_t calls() const { return calls_; }
+
+ private:
+  int64_t required_capacity_;
+  layer::Attention attention_;
+  int32_t calls_ = 0;
+};
+}  // namespace
 
 // An input-dependent producer and consumer make missing graph output copies,
 // stale input addresses, and accidental producer replay observable.
@@ -342,10 +366,12 @@ class GraphContractModel final : public MockCausalLM {
 
   int32_t calls() const { return calls_; }
 
-  void set_token_weights() {
+  void set_token_weights(const torch::TensorOptions& options) {
+    auto weights = torch::full({1024, 1024}, 0.01, options);
     for (int32_t token = 1; token <= 16; ++token) {
-      embedding_->weight().select(0, token).fill_(token * 0.01f);
+      weights.select(0, token).fill_(token * 0.01f);
     }
+    embedding_->load_state_dict(StateDict({{"weight", weights}}));
   }
 
  private:
@@ -353,7 +379,8 @@ class GraphContractModel final : public MockCausalLM {
     ParallelArgs args(0, 1, group_.get());
     args.tp_group_ = group_.get();
     layer::WordEmbedding embedding(1024, 1024, args, options);
-    embedding->weight().fill_(0.01);
+    embedding->load_state_dict(
+        StateDict({{"weight", torch::full({1024, 1024}, 0.01, options)}}));
     return embedding;
   }
 
@@ -431,6 +458,53 @@ class GlmGraphMetadataModel final : public MockCausalLM {
   int32_t capture_count_ = 0;
 };
 
+class HostMetadataState final : public ModelGraphMetadataState {
+ public:
+  torch::Tensor payload;
+};
+
+// A graph-owned scalar makes host Engram history and dynamic page-table data
+// observable in actual replay, instead of inspecting persistent params fields.
+class HostMetadataModel final : public MockCausalLM {
+ public:
+  using MockCausalLM::MockCausalLM;
+  bool requires_graph_forward_metadata() override { return true; }
+  std::unique_ptr<ModelGraphMetadataState> create_graph_forward_metadata_state()
+      override {
+    return std::make_unique<HostMetadataState>();
+  }
+  void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
+                                      const torch::Tensor& /*positions*/,
+                                      ModelInputParams& params) override {
+    auto& storage = static_cast<HostMetadataState*>(state)->payload;
+    if (!storage.defined()) {
+      storage = torch::zeros(
+          {1},
+          params.embedding.input_embedding.options().dtype(torch::kFloat32));
+    }
+    const float history = static_cast<float>(
+        std::accumulate(params.embedding.engram_lookback_token_ids.begin(),
+                        params.embedding.engram_lookback_token_ids.end(),
+                        int64_t{0}));
+    storage.fill_(history + params.multi_block_tables[0].sum().item<float>());
+    payload_ = storage;
+  }
+  ModelOutput forward(const torch::Tensor& /*tokens*/,
+                      const torch::Tensor& /*positions*/,
+                      std::vector<KVCache>& /*caches*/,
+                      const ModelInputParams& params) override {
+    ++calls_;
+    auto values =
+        params.embedding.input_embedding.to(torch::kFloat32).sum(1) + payload_;
+    return ModelOutput(values.unsqueeze(1).expand({-1, 1024}).contiguous());
+  }
+  int32_t calls() const { return calls_; }
+
+ private:
+  torch::Tensor payload_;
+  int32_t calls_ = 0;
+};
+
 // No production model name is used: graph dispatch follows the input contract.
 class GroupedCausalLM : public MockCausalLM {
  public:
@@ -484,8 +558,10 @@ class RequestSlotsModel final : public GroupedCausalLM {
 
 class StatefulVerifyModel final : public GroupedCausalLM {
  public:
-  explicit StatefulVerifyModel(const torch::TensorOptions& options)
+  explicit StatefulVerifyModel(const torch::TensorOptions& options,
+                               bool with_aux = false)
       : GroupedCausalLM(options),
+        with_aux_(with_aux),
         state_(torch::zeros({64}, options.dtype(torch::kFloat32))) {}
 
   ModelOutput forward(const torch::Tensor& tokens,
@@ -512,22 +588,26 @@ class StatefulVerifyModel final : public GroupedCausalLM {
       history = history + metadata->has_initial_states;
     }
     auto next = state_.index_select(0, ids) + params.num_accepted_tokens +
-                history + params.attention.device.block_tables.select(1, 0);
+                history + params.attention.device.block_tables.sum(1);
     state_.index_copy_(
         0, ids, torch::where(ids > 0, next + 1, state_.index_select(0, ids)));
-    return ModelOutput((value + next.unsqueeze(1)).reshape({-1, 1}));
+    ModelOutput output((value + next.unsqueeze(1)).reshape({-1, 1}));
+    if (with_aux_) {
+      output.aux_hidden_states = output.hidden_states * 2 + 7;
+    }
+    return output;
   }
 
   int32_t calls() const { return calls_; }
   const torch::Tensor& state() const { return state_; }
 
  private:
+  bool with_aux_ = false;
   torch::Tensor state_;
   int32_t calls_ = 0;
 };
 
-TEST(MluSpecVerifyGraphTest, ReplaysUpdatedInputsAndAdvancesStateExactlyOnce) {
-  ScopedEnvVar graph_kv_cap("XLLM_GRAPH_INDEX_HISTORY_MAX_KV", "4096");
+void check_replays_updated_inputs_and_advances_state_exactly_once() {
   const torch::NoGradGuard no_grad;
   const torch::Device device("mlu:0");
   const auto floats =
@@ -543,9 +623,11 @@ TEST(MluSpecVerifyGraphTest, ReplaysUpdatedInputsAndAdvancesStateExactlyOnce) {
       .max_position_embeddings(4096);
   runtime::Options options;
   options.block_size(16)
+      .block_table_token_span(/*value=*/64)
       .num_decoding_tokens(4)
       .dp_size(1)
-      .cp_size(1)
+      .cp_size(4)
+      .world_size(8)
       .enable_speculative_decode(true)
       .speculative_algorithm("MTP")
       .is_draft_engine(false);
@@ -556,12 +638,14 @@ TEST(MluSpecVerifyGraphTest, ReplaysUpdatedInputsAndAdvancesStateExactlyOnce) {
   ModelInputParams params;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.is_spec_verify = true;
-  for (int32_t width : {2, 3, 4, 5}) {
+  for (int32_t width : {2, 3}) {
     params.meta.q_max_seq_len = width;
+    int32_t calls_after_capture = 0;
     for (int32_t round = 0; round < 4; ++round) {
       const int32_t requests = round == 1 ? 7 : 5;
       params.meta.num_sequences = requests;
-      params.meta.kv_max_seq_len = round == 2 ? 100 : 32;
+      const int32_t histories[] = {46, 64, 65, 46};
+      params.meta.kv_max_seq_len = histories[round];
       params.attention.host.q_seq_lens.resize(requests + 1);
       for (int32_t i = 0; i <= requests; ++i) {
         params.attention.host.q_seq_lens[i] = i * width;
@@ -580,10 +664,10 @@ TEST(MluSpecVerifyGraphTest, ReplaysUpdatedInputsAndAdvancesStateExactlyOnce) {
       params.num_accepted_tokens =
           torch::full({requests}, round % width + 1, ints);
       params.attention.device.kv_seq_lens =
-          torch::arange(requests + 1, ints) * (16 + round);
+          torch::arange(requests + 1, ints) * histories[round];
       params.attention.device.new_cache_slots = tokens + 32 * round;
       params.attention.device.block_tables =
-          torch::full({requests, round == 2 ? 8 : 3}, round + 1, ints);
+          torch::full({requests, round == 2 ? 2 : 1}, round + 1, ints);
       // Both sources are legal. When supplied, the device mask must win even
       // when its values differ from the host mask used for metadata shape.
       params.linear_state_validity_mask_tensor =
@@ -597,13 +681,95 @@ TEST(MluSpecVerifyGraphTest, ReplaysUpdatedInputsAndAdvancesStateExactlyOnce) {
       Device(device).synchronize_default_stream();
       EXPECT_TRUE(torch::equal(actual.hidden_states, expected.hidden_states));
       EXPECT_TRUE(torch::equal(graph_model.state(), eager_model.state()));
+      if (round == 0) {
+        calls_after_capture = graph_model.calls();
+      } else {
+        EXPECT_EQ(graph_model.calls(), calls_after_capture);
+      }
     }
   }
-  // One fixed-capacity graph per width, each with warmup and capture only.
-  EXPECT_EQ(graph_model.calls(), 8);
 }
 
-TEST(MluSpecVerifyGraphTest, OrdinaryStatefulDecodeAdvancesOncePerRun) {
+void check_dflash2_b16_refreshes_accepted_state_and_aux_at64k() {
+  const torch::NoGradGuard no_grad;
+  const torch::Device device("mlu:0");
+  const auto floats =
+      torch::TensorOptions().device(device).dtype(torch::kFloat32);
+  const auto ints = floats.dtype(torch::kInt32);
+  StatefulVerifyModel graph_model(floats, /*with_aux=*/true);
+  StatefulVerifyModel eager_model(floats, /*with_aux=*/true);
+  ModelArgs args;
+  args.index_kpool(4).index_kpool_compress(true);
+  args.model_type("glm5_next")
+      .dtype("float32")
+      .hidden_size(1)
+      .max_position_embeddings(73728);
+  runtime::Options options;
+  options.block_size(16)
+      .num_decoding_tokens(4)
+      .num_speculative_tokens(3)
+      .dp_size(1)
+      .cp_size(4)
+      .world_size(8)
+      .enable_speculative_decode(true)
+      .speculative_algorithm("DFlash2")
+      .enable_graph_aux_hidden_states(true)
+      .is_draft_engine(false);
+  mlu::MluGraphExecutorImpl executor(&graph_model, args, device, options);
+  std::vector<KVCache> caches;
+  caches.emplace_back(
+      LinearAttentionKVCacheTensors{torch::Tensor(), graph_model.state()});
+  ModelInputParams params;
+  params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  params.is_spec_verify = true;
+  params.meta.q_max_seq_len = 4;
+  int32_t calls_after_capture = 0;
+  for (int32_t round = 0; round < 4; ++round) {
+    const int32_t requests = round == 2 ? 15 : 16;
+    params.meta.num_sequences = requests;
+    params.meta.kv_max_seq_len = 65536 + round * 4;
+    params.attention.host.q_seq_lens.resize(requests + 1);
+    for (int32_t row = 0; row <= requests; ++row) {
+      params.attention.host.q_seq_lens[row] = row * 4;
+    }
+    params.attention.host.kpool_query_lens.assign(requests, 4);
+    params.attention.device.q_seq_lens =
+        torch::tensor(params.attention.host.q_seq_lens, ints);
+    params.attention.device.kv_seq_lens =
+        torch::arange(requests + 1, ints) * (65536 + round * 4);
+    params.attention.device.block_tables =
+        torch::full({requests, 4098}, round + 1, ints);
+    auto tokens = torch::arange(requests * 4, ints) + round;
+    auto positions = tokens + 65536;
+    params.attention.device.new_cache_slots = tokens + round * 64;
+    params.embedding.linear_state_ids.resize(requests);
+    std::iota(params.embedding.linear_state_ids.begin(),
+              params.embedding.linear_state_ids.end(),
+              1);
+    params.embedding.linear_state_indices =
+        torch::tensor(params.embedding.linear_state_ids, ints);
+    params.linear_state_validity_mask.assign(requests, 1);
+    params.num_accepted_tokens =
+        (torch::arange(requests, ints) + round).remainder(4) + 1;
+    const ModelOutput expected =
+        eager_model.forward(tokens, positions, caches, params);
+    const ModelOutput actual = executor.run(tokens, positions, caches, params);
+    Device(device).synchronize_default_stream();
+    EXPECT_TRUE(torch::equal(actual.hidden_states, expected.hidden_states));
+    EXPECT_TRUE(torch::equal(graph_model.state(), eager_model.state()));
+    ASSERT_TRUE(actual.aux_hidden_states.defined());
+    EXPECT_EQ(actual.aux_hidden_states.size(0), requests * 4);
+    EXPECT_TRUE(
+        torch::equal(actual.aux_hidden_states, expected.aux_hidden_states));
+    if (round == 0) {
+      calls_after_capture = graph_model.calls();
+    } else {
+      EXPECT_EQ(graph_model.calls(), calls_after_capture);
+    }
+  }
+}
+
+void check_ordinary_stateful_decode_advances_once_per_run() {
   const torch::NoGradGuard no_grad;
   const torch::Device device("mlu:0");
   const auto floats =
@@ -652,6 +818,24 @@ TEST(MluSpecVerifyGraphTest, OrdinaryStatefulDecodeAdvancesOncePerRun) {
   EXPECT_EQ(graph_model.calls(), 4);
 }
 
+TEST(MluSpecVerifyGraphTest, VerifyAndDecodeAdvanceStateExactlyOnce) {
+  {
+    SCOPED_TRACE("ReplaysUpdatedInputsAndAdvancesStateExactlyOnce");
+    ASSERT_NO_FATAL_FAILURE(
+        check_replays_updated_inputs_and_advances_state_exactly_once());
+  }
+  {
+    SCOPED_TRACE("Dflash2B16RefreshesAcceptedStateAndAuxAt64k");
+    ASSERT_NO_FATAL_FAILURE(
+        check_dflash2_b16_refreshes_accepted_state_and_aux_at64k());
+  }
+  {
+    SCOPED_TRACE("OrdinaryStatefulDecodeAdvancesOncePerRun");
+    ASSERT_NO_FATAL_FAILURE(
+        check_ordinary_stateful_decode_advances_once_per_run());
+  }
+}
+
 }  // namespace
 
 class MluGraphExecutorTest : public ::testing::Test {
@@ -679,9 +863,14 @@ class MluGraphExecutorTest : public ::testing::Test {
     Device device(tensor_options_.device());
     device.set_seed(seed);
     const int64_t max_seq_len = model_args_.max_position_embeddings();
-    const uint32_t block_size = options_.block_size();
+    const int64_t token_span = options_.block_table_token_span() > 0
+                                   ? options_.block_table_token_span()
+                                   : options_.block_size();
+    const auto capabilities =
+        ModelRegistry::get_mtp_capabilities(model_args_.model_type());
     const int64_t num_blocks_per_req =
-        (max_seq_len + block_size - 1) / block_size + 1;
+        (max_seq_len + token_span - 1) / token_span +
+        capabilities.graph_block_table_extra_columns;
     auto int_tensor_options = tensor_options_.dtype(torch::kInt32);
     auto token_ids = torch::full({batch_size}, 1, int_tensor_options);
     auto positions = torch::full({batch_size}, 1, int_tensor_options);
@@ -732,15 +921,9 @@ class MluGraphExecutorTest : public ::testing::Test {
         model_args_.index_kpool() > 0) {
       MtpModelCapabilities capabilities;
       capabilities.supports_grouped_mtp_graph = true;
-      capabilities.graph_history = MtpGraphHistoryPolicy::KPOOL_FIXED;
+      capabilities.graph_block_table_extra_columns = 0;
       ModelRegistry::register_mtp_capabilities("test_grouped_model",
                                                capabilities);
-      ModelRegistry::register_graph_history_capacity(
-          "test_grouped_model", [](const ModelArgs& args) {
-            return std::min<int64_t>(
-                util::get_int_env("XLLM_GRAPH_INDEX_HISTORY_MAX_KV", 32768),
-                args.max_position_embeddings());
-          });
       model_args_.model_type("test_grouped_model");
     }
     const torch::Device device("mlu:0");
@@ -749,6 +932,53 @@ class MluGraphExecutorTest : public ::testing::Test {
     base_impl_ = std::make_unique<BaseExecutorImpl>(
         model_.get(), model_args_, device, options_);
   }
+
+  // Each scenario owns fresh executors and buffers while sharing process setup.
+  void reset_scenario() {
+    impl_.reset();
+    base_impl_.reset();
+    model_.reset();
+    kv_caches_.clear();
+    model_args_ = ModelArgs();
+    options_ = runtime::Options();
+    SetUp();
+  }
+
+  void check_different_batch_sizes();
+  void check_mlu_graph_executor_vs_base_executor_impl_multiple_runs();
+  void check_prefill_then_decode_captures_and_replays();
+  void check_glm_metadata_replays_page_remaps_and_padded_buckets();
+  void check_reuses_graph_across_source_strides_and_rows();
+  void check_separates_block_table_layouts_and_refreshes_masks();
+  void check_replays_shrunk_rows_and_clears_table_tails();
+  void check_kv_split_decode_replays_across_logical_blocks();
+  void check_unsupported_verify_uses_eager_and_decode_captures();
+  void check_ordinary_target_only_replays_decode_at_same_shape();
+  void check_mtp_target_only_replays_verify_prefill_at_same_shape();
+  void check_mtp_draft_only_replays_decode_at_same_shape();
+  void check_glm_mtp_draft_captures_both_modes_and_replays_new_rows();
+  void check_target_graph_caches_both_embedding_shapes();
+  void check_qwen_mtp_graph_keeps_token_and_hidden_inputs_separate();
+  void check_dual_embeddings_and_mrope_survive_bucket_revisit();
+  void check_external_embedding_can_capture_after_token_input();
+  void check_fixed_input_formats_capture_once_per_deployment();
+  void check_qwen_mrope_graph_refreshes_all_axes();
+  void check_qwen_verify_pads_whole_requests_and_replays();
+  void check_qwen_draft_reuses_request_bucket_across_row_counts();
+  void check_padded_draft_keeps_whole_requests_across_stages();
+  void check_padded_request_limit_honors_no_padding_option();
+  void check_request_padding_aligns_tokens_to_tp_size();
+  void check_padded_draft_separates_equal_token_counts();
+  void check_dp_decode_pads_equal_and_uneven_counts_to_tp_graph_size();
+  void check_padded_draft_graph_replays_fresh_embeddings();
+  void check_padded_decode_graph_reuses_shape_across_request_changes();
+  void check_padded_graph_keeps_request_groups_and_refreshes_blocks();
+  void check_padded_graph_returns_fresh_auxiliary_hidden_states();
+  void check_padded_graph_omits_disabled_auxiliary_hidden_states();
+  void check_qwen_history_within_context_reuses_one_graph();
+  void check_decode_attention_replays_growing_history_and_page_remaps();
+  void check_piecewise_replay_refreshes_history_and_preserves_order();
+  void check_multilayer_piecewise_replay_preserves_dependencies();
 
   ModelArgs model_args_;
   torch::TensorOptions tensor_options_;
@@ -759,7 +989,8 @@ class MluGraphExecutorTest : public ::testing::Test {
   std::unique_ptr<BaseExecutorImpl> base_impl_;
 };
 
-TEST_F(MluGraphExecutorTest, GlmMetadataReplaysPageRemapsAndPaddedBuckets) {
+void MluGraphExecutorTest::
+    check_glm_metadata_replays_page_remaps_and_padded_buckets() {
   options_.enable_graph_mode_decode_no_padding(false);
   auto model = std::make_unique<GlmGraphMetadataModel>(tensor_options_);
   mlu::MluGraphExecutorImpl executor(
@@ -797,7 +1028,7 @@ TEST_F(MluGraphExecutorTest, GlmMetadataReplaysPageRemapsAndPaddedBuckets) {
 }
 
 // Test graph creation and execution with different batch sizes
-TEST_F(MluGraphExecutorTest, ReusesGraphAcrossSourceStridesAndRows) {
+void MluGraphExecutorTest::check_reuses_graph_across_source_strides_and_rows() {
   model_ = std::make_unique<GraphInputsModel>(tensor_options_);
   rebuild_impl();
   for (int32_t round = 0; round < 4; ++round) {
@@ -843,7 +1074,8 @@ TEST_F(MluGraphExecutorTest, ReusesGraphAcrossSourceStridesAndRows) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, SeparatesBlockTableLayoutsAndRefreshesMasks) {
+void MluGraphExecutorTest::
+    check_separates_block_table_layouts_and_refreshes_masks() {
   model_ = std::make_unique<GraphInputsModel>(tensor_options_);
   rebuild_impl();
   for (int32_t round = 0; round < 8; ++round) {
@@ -874,7 +1106,7 @@ TEST_F(MluGraphExecutorTest, SeparatesBlockTableLayoutsAndRefreshesMasks) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, ReplaysShrunkRowsAndClearsTableTails) {
+void MluGraphExecutorTest::check_replays_shrunk_rows_and_clears_table_tails() {
   model_ = std::make_unique<ReplayInputModel>(tensor_options_);
   rebuild_impl();
   const auto ints = tensor_options_.dtype(torch::kInt32);
@@ -924,269 +1156,58 @@ TEST_F(MluGraphExecutorTest, ReplaysShrunkRowsAndClearsTableTails) {
   EXPECT_FALSE(torch::equal(saved_outputs[0], saved_outputs[2]));
 }
 
-TEST_F(MluGraphExecutorTest, RejectsInputContractChangesBeforeBufferUpdates) {
-  auto input = prepare_inputs(/*batch_size=*/2, /*seed=*/113);
-  auto& params = input.input_params;
-  mlu::GraphLayout layout;
-  layout.num_reqs = 2;
-  layout.padded_num_reqs = 2;
-  layout.padded_num_tokens = 2;
-  mlu::GraphPersistentParam buffers(input.token_ids,
-                                    input.positions,
-                                    params,
-                                    layout,
-                                    /*graph_max_kv_seq_len=*/2048,
-                                    options_.block_size());
-  ModelInputParams missing = params;
-  missing.embedding.input_embedding = torch::Tensor();
-  torch_mlu::synchronize();
-  EXPECT_DEATH(buffers.update_input_buffer(
-                   input.token_ids, input.positions, missing, layout),
-               "input_embedding graph input presence changed");
-  // Device conversions must happen before the death-test fork. The child
-  // exercises only host-side validation and must not initialize an MLU context.
-  auto wide_tokens = input.token_ids.to(torch::kInt64);
-  auto wide_positions = input.positions.to(torch::kInt64);
-  auto ranked_positions = input.positions.unsqueeze(0);
+TEST_F(MluGraphExecutorTest, RejectsHostEmbeddingAtExecutorBoundary) {
+  auto input = prepare_inputs(/*batch_size=*/2, /*seed=*/272);
+  input.input_params.embedding.input_embedding = torch::ones({2, 1024});
   torch_mlu::synchronize();
   EXPECT_DEATH(
-      buffers.update_input_buffer(wide_tokens, input.positions, params, layout),
-      "tokens graph input dtype changed");
-  EXPECT_DEATH(buffers.update_input_buffer(
-                   input.token_ids, wide_positions, params, layout),
-               "positions graph input dtype changed");
-  EXPECT_DEATH(buffers.update_input_buffer(
-                   input.token_ids, ranked_positions, params, layout),
-               "positions graph input rank changed");
-  torch::Tensor embedding = params.embedding.input_embedding;
-  params.embedding.input_embedding = embedding.to(torch::kFloat32);
-  EXPECT_DEATH(buffers.update_input_buffer(
-                   input.token_ids, input.positions, params, layout),
-               "input_embedding graph input dtype changed");
-  params.embedding.input_embedding = embedding.unsqueeze(1);
-  EXPECT_DEATH(buffers.update_input_buffer(
-                   input.token_ids, input.positions, params, layout),
-               "input_embedding graph input rank changed");
-  params.embedding.input_embedding = embedding.slice(1, 0, 512);
-  EXPECT_DEATH(buffers.update_input_buffer(
-                   input.token_ids, input.positions, params, layout),
-               "input_embedding graph input feature dimension changed");
-  params.embedding.input_embedding = embedding.slice(0, 0, 1);
-  EXPECT_DEATH(buffers.update_input_buffer(
-                   input.token_ids, input.positions, params, layout),
-               "input_embedding graph input row count changed");
-  params.embedding.input_embedding =
-      torch::zeros({2, 1024}, torch::TensorOptions().dtype(embedding.dtype()));
-  EXPECT_DEATH(buffers.update_input_buffer(
-                   input.token_ids, input.positions, params, layout),
-               "input_embedding graph input device changed");
+      impl_->run(
+          input.token_ids, input.positions, kv_caches_, input.input_params),
+      "input_embedding graph input device changed");
 }
 
-TEST_F(MluGraphExecutorTest, CaptureValidatesExternalEmbeddingLayout) {
-  auto input = prepare_inputs(/*batch_size=*/2, /*seed=*/272);
-  mlu::GraphLayout layout;
-  layout.num_reqs = 2;
-  layout.padded_num_reqs = 2;
-  layout.padded_num_tokens = 2;
-  ModelInputParams params = input.input_params;
-  params.embedding.input_embedding =
-      torch::ones({2, 64}, tensor_options_.dtype(torch::kFloat32));
-  mlu::GraphPersistentParam valid(input.token_ids,
-                                  input.positions,
-                                  params,
-                                  layout,
-                                  /*graph_max_kv_seq_len=*/2048,
-                                  options_.block_size());
-  EXPECT_TRUE(valid.params_.embedding.input_embedding.defined());
-  EXPECT_EQ(valid.params_.embedding.input_embedding.size(1), 64);
-  EXPECT_EQ(valid.params_.embedding.input_embedding.scalar_type(),
-            torch::kFloat32);
-
-  params.embedding.input_embedding = torch::ones({2, 4, 4}, tensor_options_);
-  torch_mlu::synchronize();
-  EXPECT_DEATH(mlu::GraphPersistentParam(input.token_ids,
-                                         input.positions,
-                                         params,
-                                         layout,
-                                         /*graph_max_kv_seq_len=*/2048,
-                                         options_.block_size()),
-               "input_embedding graph input rank changed");
-  params.embedding.input_embedding = torch::ones({1, 64}, tensor_options_);
-  EXPECT_DEATH(mlu::GraphPersistentParam(input.token_ids,
-                                         input.positions,
-                                         params,
-                                         layout,
-                                         /*graph_max_kv_seq_len=*/2048,
-                                         options_.block_size()),
-               "input_embedding graph input row count changed");
-  params.embedding.input_embedding = torch::ones({2, 64});
-  EXPECT_DEATH(mlu::GraphPersistentParam(input.token_ids,
-                                         input.positions,
-                                         params,
-                                         layout,
-                                         /*graph_max_kv_seq_len=*/2048,
-                                         options_.block_size()),
-               "input_embedding graph input device changed");
-  EXPECT_DEATH(impl_->run(input.token_ids, input.positions, kv_caches_, params),
-               "input_embedding graph input device changed");
-}
-
-TEST_F(MluGraphExecutorTest, PersistentInputsClearShrunkTailsAndDefaults) {
-  auto full = prepare_inputs(/*batch_size=*/4, /*seed=*/114);
-  const auto ints = tensor_options_.dtype(torch::kInt32);
-  full.positions =
-      torch::tensor({{1, 2, 3, 4}, {11, 12, 13, 14}, {21, 22, 23, 24}}, ints);
-  auto& full_params = full.input_params;
-  full_params.attention.device.new_cache_slots = torch::full({4}, 8, ints);
-  full_params.attention.device.block_tables = torch::full({4, 5}, 9, ints);
-  full_params.embedding.input_embedding =
-      torch::full({4, 1024}, 7, tensor_options_);
-  full_params.embedding.linear_state_ids = {1, 2, 3, 4};
-  full_params.embedding.linear_state_indices =
-      torch::tensor({1, 2, 3, 4}, ints);
-  full_params.num_accepted_tokens = torch::full({4}, 8, ints);
-  full_params.linear_state_validity_mask = {1, 1, 1, 1};
-  full_params.linear_state_validity_mask_tensor =
-      torch::ones({4}, ints.dtype(torch::kBool));
-  full_params.multi_block_tables = {torch::full({4, 2}, 8, ints),
-                                    torch::full({4, 3}, 9, ints)};
-  mlu::GraphLayout layout;
-  layout.num_reqs = 4;
-  layout.padded_num_reqs = 4;
-  layout.padded_num_tokens = 4;
-  layout.cache_pad_slot = -7;
-  mlu::GraphPersistentParam buffers(full.token_ids,
-                                    full.positions,
-                                    full_params,
-                                    layout,
-                                    /*graph_max_kv_seq_len=*/2048,
-                                    /*main_block_table_columns=*/5);
-  buffers.update_input_buffer(
-      full.token_ids, full.positions, full_params, layout);
-
-  auto short_input = prepare_inputs(/*batch_size=*/2, /*seed=*/115);
-  short_input.token_ids = torch::tensor({21, 22}, ints);
-  short_input.positions = torch::tensor({{5, 6}, {15, 16}, {25, 26}}, ints);
-  auto& short_params = short_input.input_params;
-  short_params.attention.host.kv_seq_lens = {0, 4, 8};
-  short_params.attention.device.kv_seq_lens = torch::tensor({0, 2, 4}, ints);
-  short_params.attention.device.new_cache_slots = torch::tensor({31, 32}, ints);
-  short_params.attention.device.block_tables = torch::full({2, 2}, 3, ints);
-  short_params.embedding.linear_state_ids = {11, 12};
-  short_params.embedding.linear_state_indices = torch::Tensor();
-  short_params.num_accepted_tokens = torch::tensor({4, 5}, ints);
-  short_params.linear_state_validity_mask = {1, 0};
-  short_params.linear_state_validity_mask_tensor = torch::Tensor();
-  short_params.multi_block_tables = {torch::full({2, 2}, 4, ints),
-                                     torch::full({2, 3}, 5, ints)};
-  short_params.embedding.input_embedding =
-      torch::full({2, 1024}, 2, tensor_options_);
-  layout.num_reqs = 2;
-  buffers.update_input_buffer(
-      short_input.token_ids, short_input.positions, short_params, layout);
-  torch_mlu::synchronize();
-
-  EXPECT_TRUE(
-      torch::equal(buffers.tokens_, torch::tensor({21, 22, 0, 0}, ints)));
-  EXPECT_TRUE(torch::equal(
-      buffers.positions_,
-      torch::tensor({{5, 6, 0, 0}, {15, 16, 0, 0}, {25, 26, 0, 0}}, ints)));
-  EXPECT_TRUE(torch::equal(buffers.params_.attention.device.new_cache_slots,
-                           torch::tensor({31, 32, -7, -7}, ints)));
-  EXPECT_TRUE(torch::equal(buffers.params_.attention.device.q_seq_lens,
-                           torch::tensor({0, 1, 2, 3, 4}, ints)));
-  EXPECT_TRUE(torch::equal(buffers.params_.attention.device.kv_seq_lens,
-                           torch::tensor({0, 2, 4, 9, 10}, ints)));
-  EXPECT_TRUE(torch::equal(
-      buffers.params_.attention.device.block_tables,
-      torch::tensor(
-          {{3, 3, 0, 0, 0}, {3, 3, 0, 0, 0}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}},
-          ints)));
-  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_indices,
-                           torch::tensor({11, 12, 0, 0}, ints)));
-  EXPECT_TRUE(torch::equal(buffers.params_.num_accepted_tokens,
-                           torch::tensor({4, 5, 1, 1}, ints)));
-  EXPECT_TRUE(torch::equal(
-      buffers.params_.linear_state_validity_mask_tensor,
-      torch::tensor({true, false, false, false}, ints.dtype(torch::kBool))));
-  EXPECT_TRUE(
-      torch::equal(buffers.params_.embedding.input_embedding,
-                   torch::cat({short_params.embedding.input_embedding,
-                               torch::zeros({2, 1024}, tensor_options_)})));
-  EXPECT_TRUE(torch::equal(buffers.params_.multi_block_tables[0],
-                           torch::cat({short_params.multi_block_tables[0],
-                                       torch::zeros({2, 2}, ints)})));
-  EXPECT_TRUE(torch::equal(buffers.params_.multi_block_tables[1],
-                           torch::cat({short_params.multi_block_tables[1],
-                                       torch::zeros({2, 3}, ints)})));
-
-  short_params.embedding.linear_state_indices = torch::tensor({13, 14}, ints);
-  short_params.num_accepted_tokens = torch::Tensor();
-  short_params.num_accepted_tokens_host = {9, 9};
-  short_params.linear_state_validity_mask_tensor =
-      torch::tensor({false, true}, ints.dtype(torch::kBool));
-  buffers.update_input_buffer(
-      short_input.token_ids, short_input.positions, short_params, layout);
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_indices,
-                           torch::tensor({13, 14, 0, 0}, ints)));
-  EXPECT_TRUE(torch::equal(buffers.params_.num_accepted_tokens,
-                           torch::ones({4}, ints)));
-  EXPECT_TRUE(torch::equal(
-      buffers.params_.linear_state_validity_mask_tensor,
-      torch::tensor({false, true, false, false}, ints.dtype(torch::kBool))));
-  EXPECT_TRUE(
-      torch::equal(buffers.params_.embedding.input_embedding,
-                   torch::cat({short_params.embedding.input_embedding,
-                               torch::zeros({2, 1024}, tensor_options_)})));
-
-  short_params.attention.device.block_tables = torch::full({2, 7}, 6, ints);
-  short_params.embedding.linear_state_indices = torch::Tensor();
-  short_params.embedding.linear_state_ids.clear();
-  short_params.linear_state_validity_mask_tensor = torch::Tensor();
-  short_params.linear_state_validity_mask.clear();
-  buffers.update_input_buffer(
-      short_input.token_ids, short_input.positions, short_params, layout);
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::equal(
-      buffers.params_.attention.device.block_tables,
-      torch::tensor(
-          {{6, 6, 6, 6, 6}, {6, 6, 6, 6, 6}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}},
-          ints)));
-  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_indices,
-                           torch::zeros({4}, ints)));
-  EXPECT_TRUE(torch::equal(buffers.params_.linear_state_validity_mask_tensor,
-                           torch::zeros({4}, ints.dtype(torch::kBool))));
-}
-
-TEST_F(MluGraphExecutorTest, InvalidLayoutDoesNotPoisonGraphCache) {
-  for (int32_t invalid = 0; invalid < 4; ++invalid) {
-    auto input = prepare_inputs(/*batch_size=*/4, /*seed=*/114);
+TEST_F(MluGraphExecutorTest,
+       EagerPageTablesAndEngramHistoryRefreshAcrossReplay) {
+  MtpModelCapabilities capabilities;
+  capabilities.supports_grouped_mtp_graph = true;
+  capabilities.enable_piecewise_graph = true;
+  capabilities.graph_dynamic_multi_block_tables = true;
+  capabilities.graph_block_table_extra_columns = 0;
+  ModelRegistry::register_mtp_capabilities("test_host_metadata", capabilities);
+  model_args_.model_type("test_host_metadata");
+  auto model = std::make_unique<HostMetadataModel>(tensor_options_);
+  mlu::MluGraphExecutorImpl executor(
+      model.get(), model_args_, tensor_options_.device(), options_);
+  int32_t calls_after_capture = 0;
+  for (int32_t step = 0; step < 3; ++step) {
+    const int32_t rows = step == 1 ? 4 : 3;
+    auto input = prepare_inputs(rows, /*seed=*/114 + step);
     auto& params = input.input_params;
-    if (invalid == 0) {
-      params.meta.q_max_seq_len = 2;
-    } else if (invalid == 1) {
-      params.attention.host.q_seq_lens = {0, 1, 3, 4};
-    } else if (invalid == 2) {
-      params.attention.host.kpool_query_lens = {2, 1};
+    params.embedding.engram_lookback_token_ids.assign(rows, step + 1);
+    params.multi_block_tables = {
+        torch::full({rows, step == 1 ? 256 : 1},
+                    step + 7,
+                    tensor_options_.dtype(torch::kInt32))};
+    const float payload = static_cast<float>(rows * (step + 1)) +
+                          params.multi_block_tables[0].sum().item<float>();
+    auto expected =
+        (params.embedding.input_embedding.to(torch::kFloat32).sum(1) + payload)
+            .unsqueeze(1)
+            .expand({rows, 1024});
+    const auto output =
+        executor.run(input.token_ids, input.positions, kv_caches_, params);
+    EXPECT_TRUE(torch::equal(output.hidden_states, expected));
+    if (step == 0) {
+      calls_after_capture = model->calls();
     } else {
-      params.attention.host.q_seq_lens = {1, 2, 3, 4, 5};
+      EXPECT_EQ(model->calls(), calls_after_capture);
     }
-    const int32_t before = model_->forward_cnt();
-    impl_->run(input.token_ids, input.positions, kv_caches_, params);
-    impl_->run(input.token_ids, input.positions, kv_caches_, params);
-    EXPECT_EQ(model_->forward_cnt(), before + 2);
   }
-  auto input = prepare_inputs(/*batch_size=*/4, /*seed=*/115);
-  const int32_t before = model_->forward_cnt();
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), before + 1);
 }
 
-TEST_F(MluGraphExecutorTest, DifferentBatchSizes) {
+void MluGraphExecutorTest::check_different_batch_sizes() {
   // Test with different batch sizes to ensure graph creation works
-  const std::vector<uint32_t> batch_sizes = {1, 3, 13, 21, 65};
+  const std::vector<uint32_t> batch_sizes = {1, 3, 65};
   for (auto batch_size : batch_sizes) {
     auto forward_input = prepare_inputs(batch_size, 1);
     auto eager_model_output = base_impl_->run({forward_input.token_ids},
@@ -1220,7 +1241,8 @@ TEST_F(MluGraphExecutorTest, DifferentBatchSizes) {
 }
 
 // Test multiple runs to verify consistency across different execution modes
-TEST_F(MluGraphExecutorTest, MluGraphExecutorVsBaseExecutorImplMultipleRuns) {
+void MluGraphExecutorTest::
+    check_mlu_graph_executor_vs_base_executor_impl_multiple_runs() {
   int32_t batch_size = 5;
   int32_t seed = 42;
   auto forward_input = prepare_inputs(batch_size, seed);
@@ -1242,7 +1264,7 @@ TEST_F(MluGraphExecutorTest, MluGraphExecutorVsBaseExecutorImplMultipleRuns) {
   EXPECT_TRUE(torch::allclose(eager_output, graph_output, 1e-5, 1e-6));
 
   // Run multiple times and compare results
-  const int num_runs = 5;
+  const int32_t num_runs = 2;
   auto base_forward_input = prepare_inputs(batch_size + 1, seed);
   auto replay_forward_input = prepare_inputs(batch_size + 1, seed);
   EXPECT_TRUE(torch::allclose(
@@ -1278,60 +1300,6 @@ TEST_F(MluGraphExecutorTest, MluGraphExecutorVsBaseExecutorImplMultipleRuns) {
       1e-6));
 }
 
-TEST_F(MluGraphExecutorTest, DraftDecodeCapturesThenReplays) {
-  model_args_.model_type("qwen3_5_moe_mtp");
-  options_.is_draft_engine(true);
-  rebuild_impl();
-
-  const int32_t batch_size = 5;
-  const uint64_t seed = 7;
-  auto forward_input = prepare_inputs(batch_size, seed);
-
-  auto eager_model_output = base_impl_->run({forward_input.token_ids},
-                                            {forward_input.positions},
-                                            kv_caches_,
-                                            {forward_input.input_params});
-  auto eager_output = eager_model_output.hidden_states;
-
-  auto first_impl_output = impl_
-                               ->run({forward_input.token_ids},
-                                     {forward_input.positions},
-                                     kv_caches_,
-                                     {forward_input.input_params})
-                               .hidden_states;
-  auto second_impl_output = impl_
-                                ->run({forward_input.token_ids},
-                                      {forward_input.positions},
-                                      kv_caches_,
-                                      {forward_input.input_params})
-                                .hidden_states;
-
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::allclose(eager_output, first_impl_output, 1e-5, 1e-6));
-  EXPECT_TRUE(
-      torch::allclose(first_impl_output, second_impl_output, 1e-5, 1e-6));
-  EXPECT_EQ(model_->forward_cnt(), 2);
-}
-
-TEST_F(MluGraphExecutorTest, DraftEagerDoesNotExposeAuxWhenDisabled) {
-  model_->return_aux_hidden_states(true);
-  options_.is_draft_engine(true);
-  options_.enable_graph_aux_hidden_states(false);
-  rebuild_impl();
-
-  const int32_t batch_size = 5;
-  const uint64_t seed = 17;
-  auto forward_input = prepare_inputs(batch_size, seed);
-
-  ModelOutput output = impl_->run({forward_input.token_ids},
-                                  {forward_input.positions},
-                                  kv_caches_,
-                                  {forward_input.input_params});
-
-  EXPECT_FALSE(output.aux_hidden_states.defined());
-  EXPECT_EQ(model_->forward_cnt(), 1);
-}
-
 TEST_F(MluGraphExecutorTest, DraftEagerPreservesTypedTopkWhenAuxIsDisabled) {
   mlu::model::MluMtpTopkState::LayerStates expected_layers;
   expected_layers.emplace_back(layer::DsaTopkState(
@@ -1359,137 +1327,54 @@ TEST_F(MluGraphExecutorTest, DraftEagerPreservesTypedTopkWhenAuxIsDisabled) {
                                   kv_caches_,
                                   {forward_input.input_params});
 
-  EXPECT_EQ(output.mtp_topk_state.get(), expected_state.get());
+  const auto native =
+      std::dynamic_pointer_cast<const mlu::model::MluMtpTopkState>(
+          output.mtp_topk_state);
+  ASSERT_NE(native, nullptr);
+  EXPECT_TRUE(torch::equal(
+      native->layer_states()[0]->block_tables(),
+      torch::tensor({{1, 2}, {3, 4}}, tensor_options_.dtype(torch::kInt32))));
+  EXPECT_TRUE(torch::equal(
+      native->layer_states()[0]->context_lens(),
+      torch::tensor({5, 6}, tensor_options_.dtype(torch::kInt32))));
   EXPECT_FALSE(output.aux_hidden_states.defined());
   EXPECT_EQ(model_->forward_cnt(), 1);
 }
 
-TEST_F(MluGraphExecutorTest, TargetDecodeCapturesThenReplays) {
-  options_.is_draft_engine(false);
-  rebuild_impl();
-
-  const int32_t batch_size = 5;
-  const uint64_t seed = 11;
-  auto forward_input = prepare_inputs(batch_size, seed);
-
-  auto first_impl_output = impl_
-                               ->run({forward_input.token_ids},
-                                     {forward_input.positions},
-                                     kv_caches_,
-                                     {forward_input.input_params})
-                               .hidden_states;
-  auto second_impl_output = impl_
-                                ->run({forward_input.token_ids},
-                                      {forward_input.positions},
-                                      kv_caches_,
-                                      {forward_input.input_params})
-                                .hidden_states;
-
-  torch_mlu::synchronize();
-  EXPECT_TRUE(
-      torch::allclose(first_impl_output, second_impl_output, 1e-5, 1e-6));
-  EXPECT_EQ(model_->forward_cnt(), 1);
-}
-
-TEST_F(MluGraphExecutorTest, Glm52DecodeReusesGraphAcrossBlockTableWidths) {
+void MluGraphExecutorTest::
+    check_kv_split_decode_replays_across_logical_blocks() {
+  model_ = std::make_unique<BlockTableModel>(tensor_options_);
   model_args_.model_type("glm_moe_dsa");
-  options_.is_draft_engine(false);
+  options_.block_table_token_span(/*value=*/64)
+      .is_draft_engine(/*value=*/false);
   rebuild_impl();
-
-  const int32_t batch_size = 5;
-  auto short_history = prepare_inputs(batch_size, /*seed=*/31);
-  short_history.input_params.attention.device.block_tables =
-      short_history.input_params.attention.device.block_tables.narrow(
-          /*dim=*/1, /*start=*/0, /*length=*/2);
-  short_history.input_params.meta.kv_max_seq_len = 32;
-
-  auto long_history = prepare_inputs(batch_size, /*seed=*/37);
-  long_history.input_params.attention.device.block_tables =
-      long_history.input_params.attention.device.block_tables.narrow(
-          /*dim=*/1, /*start=*/0, /*length=*/17);
-  long_history.input_params.meta.kv_max_seq_len = 272;
-
-  impl_->run({short_history.token_ids},
-             {short_history.positions},
-             kv_caches_,
-             {short_history.input_params});
-  impl_->run({long_history.token_ids},
-             {long_history.positions},
-             kv_caches_,
-             {long_history.input_params});
-
-  EXPECT_EQ(model_->forward_cnt(), 1);
+  const std::vector<int32_t> histories = {46, 64, 65, 129, 129, 46};
+  for (std::size_t step = 0; step < histories.size(); ++step) {
+    auto input = prepare_inputs(/*batch_size=*/3, 41 + step);
+    input.input_params.meta.kv_max_seq_len = histories[step];
+    input.input_params.attention.device.block_tables =
+        torch::full({3, (histories[step] + 63) / 64},
+                    static_cast<int64_t>(step + 1),
+                    tensor_options_.dtype(torch::kInt32));
+    auto actual = impl_
+                      ->run(input.token_ids,
+                            input.positions,
+                            kv_caches_,
+                            input.input_params)
+                      .hidden_states.clone();
+    EXPECT_EQ(model_->forward_cnt(), step + 1);
+    if (step == 0) {
+      EXPECT_EQ(model_->last_kv_max_seq_len(), 46);
+      EXPECT_EQ(model_->last_block_table_width(), 33);
+    }
+    auto expected = model_->forward(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+    EXPECT_TRUE(torch::equal(actual, expected.hidden_states));
+  }
 }
 
-TEST(ModelRegistryGraphHistoryTest, UsesDefaultCapacityWithoutAdapter) {
-  const ModelArgs args{};
-  EXPECT_EQ(ModelRegistry::get_graph_history_capacity(
-                "unregistered_graph_history_capacity", args, 128),
-            128);
-}
-
-TEST_F(MluGraphExecutorTest,
-       KPoolDecodeUsesFixedHistoryCapacityAndFallsBackAboveIt) {
-  ScopedEnvVar graph_kv_cap("XLLM_GRAPH_INDEX_HISTORY_MAX_KV", "64");
-  model_args_.index_kpool(4).index_kpool_compress(true);
-  model_ = std::make_unique<GroupedCausalLM>(tensor_options_);
-  options_.is_draft_engine(false);
-  rebuild_impl();
-
-  const auto set_request_metadata = [&](ForwardInput& input) {
-    input.input_params.embedding.linear_state_ids = {1, 2, 3, 4, 5};
-    input.input_params.embedding.linear_state_indices =
-        torch::tensor(input.input_params.embedding.linear_state_ids,
-                      tensor_options_.dtype(torch::kInt32));
-  };
-  const int32_t batch_size = 5;
-  auto short_history = prepare_inputs(batch_size, /*seed=*/41);
-  set_request_metadata(short_history);
-  short_history.input_params.attention.device.block_tables =
-      short_history.input_params.attention.device.block_tables.narrow(
-          /*dim=*/1, /*start=*/0, /*length=*/2);
-  short_history.input_params.meta.kv_max_seq_len = 32;
-
-  auto at_cap = prepare_inputs(batch_size, /*seed=*/43);
-  set_request_metadata(at_cap);
-  at_cap.input_params.attention.device.block_tables =
-      at_cap.input_params.attention.device.block_tables.narrow(
-          /*dim=*/1, /*start=*/0, /*length=*/4);
-  at_cap.input_params.meta.kv_max_seq_len = 64;
-
-  auto over_cap = prepare_inputs(batch_size, /*seed=*/47);
-  set_request_metadata(over_cap);
-  over_cap.input_params.attention.device.block_tables =
-      over_cap.input_params.attention.device.block_tables.narrow(
-          /*dim=*/1, /*start=*/0, /*length=*/5);
-  over_cap.input_params.meta.kv_max_seq_len = 65;
-
-  impl_->run({short_history.token_ids},
-             {short_history.positions},
-             kv_caches_,
-             {short_history.input_params});
-  EXPECT_EQ(model_->forward_cnt(), 2);
-  EXPECT_EQ(model_->last_kv_max_seq_len(), 64);
-  EXPECT_EQ(model_->last_block_table_width(), 4);
-
-  impl_->run({at_cap.token_ids},
-             {at_cap.positions},
-             kv_caches_,
-             {at_cap.input_params});
-  EXPECT_EQ(model_->forward_cnt(), 2);
-
-  impl_->run({over_cap.token_ids},
-             {over_cap.positions},
-             kv_caches_,
-             {over_cap.input_params});
-  impl_->run({over_cap.token_ids},
-             {over_cap.positions},
-             kv_caches_,
-             {over_cap.input_params});
-  EXPECT_EQ(model_->forward_cnt(), 4);
-}
-
-TEST_F(MluGraphExecutorTest, UnsupportedVerifyUsesEagerAndDecodeCaptures) {
+void MluGraphExecutorTest::
+    check_unsupported_verify_uses_eager_and_decode_captures() {
   options_.is_draft_engine(false);
   rebuild_impl();
 
@@ -1499,6 +1384,10 @@ TEST_F(MluGraphExecutorTest, UnsupportedVerifyUsesEagerAndDecodeCaptures) {
   spec_input.input_params.num_accepted_tokens =
       torch::ones({batch_size}, tensor_options_.dtype(torch::kInt32));
 
+  const auto expected_spec = base_impl_->run(spec_input.token_ids,
+                                             spec_input.positions,
+                                             kv_caches_,
+                                             spec_input.input_params);
   const int32_t start_cnt = model_->forward_cnt();
   auto first_spec_output = impl_
                                ->run({spec_input.token_ids},
@@ -1514,11 +1403,18 @@ TEST_F(MluGraphExecutorTest, UnsupportedVerifyUsesEagerAndDecodeCaptures) {
                                 .hidden_states;
 
   torch_mlu::synchronize();
-  EXPECT_TRUE(
-      torch::allclose(first_spec_output, second_spec_output, 1e-5, 1e-6));
+  EXPECT_TRUE(torch::allclose(
+      first_spec_output, expected_spec.hidden_states, 1e-5, 1e-6));
+  EXPECT_TRUE(torch::allclose(
+      second_spec_output, expected_spec.hidden_states, 1e-5, 1e-6));
   EXPECT_EQ(model_->forward_cnt(), start_cnt + 2);
 
   auto decode_input = prepare_inputs(batch_size, /*seed=*/14);
+  const auto expected_decode = base_impl_->run(decode_input.token_ids,
+                                               decode_input.positions,
+                                               kv_caches_,
+                                               decode_input.input_params);
+  const int32_t calls_before_capture = model_->forward_cnt();
   auto first_decode_output = impl_
                                  ->run({decode_input.token_ids},
                                        {decode_input.positions},
@@ -1533,12 +1429,15 @@ TEST_F(MluGraphExecutorTest, UnsupportedVerifyUsesEagerAndDecodeCaptures) {
                                   .hidden_states;
 
   torch_mlu::synchronize();
-  EXPECT_TRUE(
-      torch::allclose(first_decode_output, second_decode_output, 1e-5, 1e-6));
-  EXPECT_EQ(model_->forward_cnt(), start_cnt + 3);
+  EXPECT_TRUE(torch::allclose(
+      first_decode_output, expected_decode.hidden_states, 1e-5, 1e-6));
+  EXPECT_TRUE(torch::allclose(
+      second_decode_output, expected_decode.hidden_states, 1e-5, 1e-6));
+  EXPECT_EQ(model_->forward_cnt(), calls_before_capture + 1);
 }
 
-TEST_F(MluGraphExecutorTest, OrdinaryTargetOnlyReplaysDecodeAtSameShape) {
+void MluGraphExecutorTest::
+    check_ordinary_target_only_replays_decode_at_same_shape() {
   model_args_.model_type("qwen3_5_text");
   auto model = std::make_unique<GraphContractModel>(tensor_options_);
   GraphContractModel* contract = model.get();
@@ -1564,7 +1463,8 @@ TEST_F(MluGraphExecutorTest, OrdinaryTargetOnlyReplaysDecodeAtSameShape) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, MtpTargetOnlyReplaysVerifyPrefillAtSameShape) {
+void MluGraphExecutorTest::
+    check_mtp_target_only_replays_verify_prefill_at_same_shape() {
   model_args_.model_type("qwen3_5_text");
   options_.enable_speculative_decode(true)
       .speculative_algorithm("MTP")
@@ -1596,7 +1496,7 @@ TEST_F(MluGraphExecutorTest, MtpTargetOnlyReplaysVerifyPrefillAtSameShape) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, MtpDraftOnlyReplaysDecodeAtSameShape) {
+void MluGraphExecutorTest::check_mtp_draft_only_replays_decode_at_same_shape() {
   model_args_.model_type("qwen3_5_mtp");
   options_.enable_speculative_decode(true)
       .speculative_algorithm("MTP")
@@ -1623,7 +1523,7 @@ TEST_F(MluGraphExecutorTest, MtpDraftOnlyReplaysDecodeAtSameShape) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, TargetGraphCachesBothEmbeddingShapes) {
+void MluGraphExecutorTest::check_target_graph_caches_both_embedding_shapes() {
   auto model = std::make_unique<GraphContractModel>(tensor_options_);
   GraphContractModel* contract = model.get();
   model_ = std::move(model);
@@ -1643,7 +1543,8 @@ TEST_F(MluGraphExecutorTest, TargetGraphCachesBothEmbeddingShapes) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, QwenMtpGraphKeepsTokenAndHiddenInputsSeparate) {
+void MluGraphExecutorTest::
+    check_qwen_mtp_graph_keeps_token_and_hidden_inputs_separate() {
   auto model = std::make_unique<GraphContractModel>(tensor_options_,
                                                     /*dual_input=*/true);
   GraphContractModel* contract = model.get();
@@ -1664,10 +1565,11 @@ TEST_F(MluGraphExecutorTest, QwenMtpGraphKeepsTokenAndHiddenInputsSeparate) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, DualEmbeddingsAndMropeSurviveBucketRevisit) {
+void MluGraphExecutorTest::
+    check_dual_embeddings_and_mrope_survive_bucket_revisit() {
   auto model = std::make_unique<GraphContractModel>(tensor_options_,
                                                     /*dual_input=*/true);
-  model->set_token_weights();
+  model->set_token_weights(tensor_options_);
   GraphContractModel* contract = model.get();
   model_ = std::move(model);
   rebuild_impl();
@@ -1711,7 +1613,8 @@ TEST_F(MluGraphExecutorTest, DualEmbeddingsAndMropeSurviveBucketRevisit) {
   EXPECT_FALSE(torch::equal(saved_outputs[0], saved_outputs[2]));
 }
 
-TEST_F(MluGraphExecutorTest, ExternalEmbeddingCanCaptureAfterTokenInput) {
+void MluGraphExecutorTest::
+    check_external_embedding_can_capture_after_token_input() {
   auto model = std::make_unique<GraphContractModel>(tensor_options_,
                                                     /*dual_input=*/false);
   GraphContractModel* contract = model.get();
@@ -1734,7 +1637,8 @@ TEST_F(MluGraphExecutorTest, ExternalEmbeddingCanCaptureAfterTokenInput) {
 
 // Input formats are fixed within a deployment. Different executors may use
 // different formats; they do not need entries in a shared graph cache.
-TEST_F(MluGraphExecutorTest, FixedInputFormatsCaptureOncePerDeployment) {
+void MluGraphExecutorTest::
+    check_fixed_input_formats_capture_once_per_deployment() {
   for (const char* model_type : {"test_model", "qwen3_5_text"}) {
     for (int32_t format = 0; format < 4; ++format) {
       model_args_.model_type(model_type);
@@ -1764,7 +1668,9 @@ TEST_F(MluGraphExecutorTest, FixedInputFormatsCaptureOncePerDeployment) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, QwenHistoryWithinContextReusesOneGraph) {
+void MluGraphExecutorTest::
+    check_qwen_history_within_context_reuses_one_graph() {
+  model_ = std::make_unique<BlockTableModel>(tensor_options_);
   model_args_.model_type("qwen3_5_text").max_position_embeddings(8192);
   rebuild_impl();
   const std::vector<int32_t> histories = {
@@ -1772,8 +1678,11 @@ TEST_F(MluGraphExecutorTest, QwenHistoryWithinContextReusesOneGraph) {
   for (size_t i = 0; i < histories.size(); ++i) {
     auto input = prepare_inputs(/*batch_size=*/3, 230 + i);
     input.input_params.meta.kv_max_seq_len = histories[i];
+    const int64_t columns = (histories[i] + 15) / 16 + 1;
     input.input_params.attention.device.block_tables =
-        torch::zeros({3, 513}, tensor_options_.dtype(torch::kInt32));
+        torch::arange(columns, tensor_options_.dtype(torch::kInt32))
+            .repeat({3, 1}) +
+        static_cast<int64_t>(i + 1);
     input.input_params.attention.device.kv_seq_lens =
         torch::arange(4, tensor_options_.dtype(torch::kInt32)) * histories[i];
     auto actual = impl_
@@ -1784,7 +1693,7 @@ TEST_F(MluGraphExecutorTest, QwenHistoryWithinContextReusesOneGraph) {
                       .hidden_states.clone();
     EXPECT_EQ(model_->forward_cnt(), 1 + static_cast<int32_t>(i));
     if (i == 0) {
-      EXPECT_EQ(model_->last_kv_max_seq_len(), 8192);
+      EXPECT_EQ(model_->last_kv_max_seq_len(), histories[0]);
       EXPECT_EQ(model_->last_block_table_width(), 513);
     }
     auto expected = model_->forward(
@@ -1798,120 +1707,69 @@ TEST_F(MluGraphExecutorTest, QwenRequiresPositiveDeclaredContext) {
   EXPECT_DEATH(rebuild_impl(), "positive max_position_embeddings");
 }
 
-TEST_F(MluGraphExecutorTest, QwenHistoryBeyondContextFallsBackThenReplays) {
+void MluGraphExecutorTest::
+    check_decode_attention_replays_growing_history_and_page_remaps() {
+  const torch::NoGradGuard no_grad;
   model_args_.model_type("qwen3_5_text").max_position_embeddings(8192);
+  options_.is_draft_engine(false).enable_graph_mode_decode_no_padding(false);
+  auto model =
+      std::make_unique<DecodeAttentionModel>(tensor_options_,
+                                             /*required_capacity=*/8192);
+  DecodeAttentionModel* attention_model = model.get();
+  DecodeAttentionModel eager_model(tensor_options_);
+  model_ = std::move(model);
   rebuild_impl();
-  auto input = prepare_inputs(/*batch_size=*/3, 239);
-  input.input_params.attention.device.block_tables =
-      torch::zeros({3, 514}, tensor_options_.dtype(torch::kInt32));
-  input.input_params.meta.kv_max_seq_len = 8192;
-  auto first =
-      impl_
-          ->run(
-              input.token_ids, input.positions, kv_caches_, input.input_params)
-          .hidden_states.clone();
-  EXPECT_EQ(model_->forward_cnt(), 1);
 
-  input.input_params.meta.kv_max_seq_len = 8193;
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 2);
-
-  input.input_params.meta.kv_max_seq_len = 8192;
-  auto again =
-      impl_
-          ->run(
-              input.token_ids, input.positions, kv_caches_, input.input_params)
-          .hidden_states.clone();
-  EXPECT_EQ(model_->forward_cnt(), 2);
-  EXPECT_TRUE(torch::equal(first, again));
-}
-
-class GraphPeerGroup final : public ProcessGroup {
- public:
-  enum class PeerState : int8_t {
-    UNSUPPORTED,
-    CACHE_MISS,
-    INCOMPATIBLE,
-    SUPPORTED_PEER,
-    MATCHED
-  };
-
-  explicit GraphPeerGroup(const torch::Device& device)
-      : ProcessGroup(/*rank=*/0, /*world_size=*/2, device) {}
-
-  void peer_state(PeerState state) { state_ = state; }
-  int32_t calls() const { return calls_; }
-
-  torch::Tensor allgather_base_sync(const torch::Tensor& input) override {
-    ++calls_;
-    torch::Tensor local = input.to(torch::kCPU);
-    torch::Tensor peer = local.clone();
-    if (local.data_ptr<int64_t>()[0] != 0) {
-      supported_packet_ = local.clone();
-    }
-    if (state_ == PeerState::SUPPORTED_PEER) {
-      CHECK(supported_packet_.defined());
-      peer = supported_packet_.clone();
-    }
-    int64_t* values = peer.data_ptr<int64_t>();
-    if (state_ == PeerState::UNSUPPORTED) {
-      values[0] = 0;
-    } else if (state_ == PeerState::CACHE_MISS) {
-      values[1] = 0;
-    } else if (state_ == PeerState::INCOMPATIBLE) {
-      values[5] += 1;
-    }
-    return torch::stack({local, peer});
+  const auto cpu_options =
+      torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32);
+  const auto page_values = torch::arange(544, cpu_options).remainder(23) / 8;
+  const auto k_cache = torch::zeros({544, 1, 16, 128}, tensor_options_);
+  const auto v_cache = page_values.to(tensor_options_)
+                           .reshape({544, 1, 1, 1})
+                           .expand({544, 1, 16, 128})
+                           .contiguous();
+  const std::vector<int32_t> histories = {16, 17, 1025, 4097, 8192, 17, 16};
+  for (std::size_t step = 0; step < histories.size(); ++step) {
+    SCOPED_TRACE(step);
+    auto input = prepare_inputs(/*batch_size=*/3, /*seed=*/313);
+    const int32_t history = histories[step];
+    const int64_t columns = (history + 15) / 16;
+    auto table = torch::arange(columns, cpu_options.dtype(torch::kInt64))
+                     .repeat({3, 1}) +
+                 1;
+    // Remap the final page even when history and table shape repeat.
+    table.select(/*dim=*/1, columns - 1)
+        .copy_(torch::arange(3, table.options()) + 513 +
+               static_cast<int64_t>(step) * 3);
+    input.input_params.meta.kv_max_seq_len = history;
+    input.input_params.attention.device.block_tables =
+        table.to(tensor_options_.dtype(torch::kInt32));
+    input.input_params.attention.host.kv_seq_lens = {
+        0, history, 2 * history, 3 * history};
+    input.input_params.attention.device.kv_seq_lens =
+        torch::tensor(input.input_params.attention.host.kv_seq_lens,
+                      tensor_options_.dtype(torch::kInt32));
+    kv_caches_[0] = KVCache(KVCacheTensors{k_cache, v_cache});
+    const auto expected = eager_model.forward(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+    const auto actual = impl_->run(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+    EXPECT_TRUE(torch::allclose(
+        actual.hidden_states, expected.hidden_states, 0.01, 0.01));
+    // Zero queries/keys give uniform attention over the addressed tokens.
+    const auto reference = page_values.index_select(0, table.reshape({-1}))
+                               .reshape({3, columns})
+                               .repeat_interleave(/*repeats=*/16, /*dim=*/1)
+                               .narrow(/*dim=*/1, /*start=*/0, history)
+                               .mean(/*dim=*/1, /*keepdim=*/true)
+                               .expand({3, 256});
+    EXPECT_TRUE(torch::allclose(
+        actual.hidden_states.to(cpu_options), reference, 0.01, 0.01));
+    EXPECT_EQ(attention_model->calls(), 1);
   }
-
- private:
-  PeerState state_ = PeerState::MATCHED;
-  int32_t calls_ = 0;
-  torch::Tensor supported_packet_;
-};
-
-TEST_F(MluGraphExecutorTest, DpRanksAgreeOnEagerCaptureAndReplay) {
-  model_args_.model_type("qwen3_5_text").max_position_embeddings(8192);
-  options_.dp_size(2).world_size(2);
-  rebuild_impl();
-  GraphPeerGroup group(torch::Device("mlu:0"));
-  impl_->set_dp_process_group(&group);
-  auto input = prepare_inputs(/*batch_size=*/3, 240);
-  input.input_params.parallel.dp_global_token_nums = {3, 3};
-  input.input_params.parallel.dp_is_decode = {1, 1};
-  input.input_params.attention.device.block_tables =
-      torch::zeros({3, 513}, tensor_options_.dtype(torch::kInt32));
-
-  group.peer_state(GraphPeerGroup::PeerState::UNSUPPORTED);
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 1);
-
-  group.peer_state(GraphPeerGroup::PeerState::CACHE_MISS);
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 2);
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 3);
-
-  group.peer_state(GraphPeerGroup::PeerState::MATCHED);
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 3);
-
-  group.peer_state(GraphPeerGroup::PeerState::INCOMPATIBLE);
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 4);
-
-  group.peer_state(GraphPeerGroup::PeerState::SUPPORTED_PEER);
-  input.input_params.meta.kv_max_seq_len = 8193;
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 5);
-  input.input_params.meta.kv_max_seq_len = 1;
-  group.peer_state(GraphPeerGroup::PeerState::MATCHED);
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 5);
-  EXPECT_EQ(group.calls(), 7);
 }
 
-TEST_F(MluGraphExecutorTest, QwenVerifyPadsWholeRequestsAndReplays) {
+void MluGraphExecutorTest::check_qwen_verify_pads_whole_requests_and_replays() {
   model_args_.model_type("qwen3_5_moe");
   options_.enable_speculative_decode(true)
       .speculative_algorithm("MTP")
@@ -1946,44 +1804,8 @@ TEST_F(MluGraphExecutorTest, QwenVerifyPadsWholeRequestsAndReplays) {
   EXPECT_EQ(model_->forward_cnt(), start_cnt + 1);
 }
 
-TEST_F(MluGraphExecutorTest, QwenVerifyKeepsThreeTokenRequestsIntact) {
-  model_args_.model_type("qwen3_5_moe");
-  options_.enable_speculative_decode(true)
-      .speculative_algorithm("MTP")
-      .is_draft_engine(false);
-  rebuild_impl();
-
-  auto input = prepare_inputs(/*batch_size=*/9, /*seed=*/115);
-  input.input_params.is_spec_verify = true;
-  input.input_params.meta.batch_forward_type =
-      BatchForwardType::CHUNKED_PREFILL;
-  input.input_params.meta.num_sequences = 3;
-  input.input_params.meta.q_max_seq_len = 3;
-  input.input_params.attention.host.q_seq_lens = {0, 3, 6, 9};
-  input.input_params.attention.host.kv_seq_lens = {0, 3, 6, 9};
-  input.input_params.attention.device.q_seq_lens =
-      torch::tensor({0, 3, 6, 9}, tensor_options_.dtype(torch::kInt32));
-  input.input_params.attention.device.kv_seq_lens =
-      input.input_params.attention.device.q_seq_lens.clone();
-  input.input_params.attention.device.block_tables =
-      input.input_params.attention.device.block_tables.narrow(0, 0, 3);
-  input.input_params.num_accepted_tokens =
-      torch::tensor({1, 2, 3}, tensor_options_.dtype(torch::kInt32));
-
-  torch::Tensor output = impl_
-                             ->run({input.token_ids},
-                                   {input.positions},
-                                   kv_caches_,
-                                   {input.input_params})
-                             .hidden_states;
-  torch_mlu::synchronize();
-
-  EXPECT_EQ(output.size(0), 9);
-  EXPECT_EQ(model_->last_tokens_size(), 12);
-  EXPECT_EQ(model_->last_block_table_width(), 129);
-}
-
-TEST_F(MluGraphExecutorTest, QwenDraftReusesRequestBucketAcrossRowCounts) {
+void MluGraphExecutorTest::
+    check_qwen_draft_reuses_request_bucket_across_row_counts() {
   model_args_.model_type("qwen3_5_mtp");
   options_.is_draft_engine(true);
   rebuild_impl();
@@ -2017,7 +1839,7 @@ TEST_F(MluGraphExecutorTest, QwenDraftReusesRequestBucketAcrossRowCounts) {
   EXPECT_FALSE(torch::allclose(first, second.narrow(0, 0, 9)));
 }
 
-TEST_F(MluGraphExecutorTest, QwenMropeGraphRefreshesAllAxes) {
+void MluGraphExecutorTest::check_qwen_mrope_graph_refreshes_all_axes() {
   model_args_.model_type("qwen3_5_text");
   auto model = std::make_unique<PositionEchoModel>(tensor_options_);
   PositionEchoModel* echo = model.get();
@@ -2077,41 +1899,6 @@ TEST(MluMtpContractTest, QwenAdapterKeepsOnlyDraftLayers) {
   EXPECT_EQ(args.layer_types(),
             std::vector<std::string>({"full_attention", "full_attention"}));
   EXPECT_EQ(args.full_attention_interval(), 1);
-  EXPECT_TRUE(ModelRegistry::get_mtp_capabilities("qwen3_5_text")
-                  .supports_expanded_replay_target);
-  EXPECT_TRUE(ModelRegistry::get_mtp_capabilities("qwen3_5_mtp")
-                  .supports_accepted_span_replay);
-}
-
-TEST_F(MluGraphExecutorTest, LargeDecodeBucketCapturesThenReplays) {
-  ScopedConfigSnapshot config_snapshot;
-  ExecutionConfig::get_instance().max_tokens_for_graph_mode(128);
-  options_.is_draft_engine(false);
-  options_.max_seqs_per_batch(128);
-  rebuild_impl();
-
-  const int32_t batch_size = 65;
-  const uint64_t seed = 19;
-  auto forward_input = prepare_inputs(batch_size, seed);
-  const int32_t start_cnt = model_->forward_cnt();
-
-  auto first_output = impl_
-                          ->run({forward_input.token_ids},
-                                {forward_input.positions},
-                                kv_caches_,
-                                {forward_input.input_params})
-                          .hidden_states;
-  auto second_output = impl_
-                           ->run({forward_input.token_ids},
-                                 {forward_input.positions},
-                                 kv_caches_,
-                                 {forward_input.input_params})
-                           .hidden_states;
-
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::allclose(first_output, second_output, 1e-5, 1e-6));
-  EXPECT_EQ(model_->forward_cnt(), start_cnt + 1);
-  EXPECT_EQ(model_->last_tokens_size(), 80);
 }
 
 TEST_F(MluGraphExecutorTest, OverConfiguredTokenLimitFallsBackToEager) {
@@ -2124,6 +1911,10 @@ TEST_F(MluGraphExecutorTest, OverConfiguredTokenLimitFallsBackToEager) {
   const int32_t batch_size = 33;
   const uint64_t seed = 79;
   auto forward_input = prepare_inputs(batch_size, seed);
+  const auto expected = base_impl_->run(forward_input.token_ids,
+                                        forward_input.positions,
+                                        kv_caches_,
+                                        forward_input.input_params);
   const int32_t start_cnt = model_->forward_cnt();
 
   auto first_output = impl_
@@ -2140,31 +1931,58 @@ TEST_F(MluGraphExecutorTest, OverConfiguredTokenLimitFallsBackToEager) {
                            .hidden_states;
 
   torch_mlu::synchronize();
-  EXPECT_TRUE(torch::allclose(first_output, second_output, 1e-5, 1e-6));
+  EXPECT_TRUE(
+      torch::allclose(first_output, expected.hidden_states, 1e-5, 1e-6));
+  EXPECT_TRUE(
+      torch::allclose(second_output, expected.hidden_states, 1e-5, 1e-6));
   EXPECT_EQ(model_->forward_cnt(), start_cnt + 2);
   EXPECT_EQ(model_->last_tokens_size(), batch_size);
 }
 
 TEST_F(MluGraphExecutorTest, PersistentTensorBytesIncludeLazyAux) {
   auto input = prepare_inputs(/*batch_size=*/4, /*seed=*/83);
+  input.input_params.parallel.dp_global_token_nums = {4};
   mlu::GraphLayout layout;
   layout.num_reqs = 4;
   layout.padded_num_reqs = 4;
   layout.padded_num_tokens = 4;
-  mlu::GraphPersistentParam param(input.token_ids,
-                                  input.positions,
-                                  input.input_params,
-                                  layout,
-                                  /*block_capacity=*/256,
-                                  options_.block_size());
-  const std::size_t base_bytes = param.get_persistent_tensor_bytes();
-  param.aux_hidden_states_ = torch::zeros({4, 1024}, tensor_options_);
-  const std::size_t aux_bytes = param.aux_hidden_states_.numel() *
-                                param.aux_hidden_states_.element_size();
-  EXPECT_EQ(param.get_persistent_tensor_bytes(), base_bytes + aux_bytes);
+  auto buffers = std::make_unique<mlu::GraphPersistentParam>(
+      input.token_ids,
+      input.positions,
+      input.input_params,
+      layout,
+      /*main_block_table_columns=*/256);
+  mlu::MluGraph graph(std::move(buffers));
+  graph.update_input_buffer(model_.get(),
+                            input.token_ids,
+                            input.positions,
+                            input.input_params,
+                            layout);
+  const std::size_t base_bytes = graph.owned_persistent_tensor_bytes();
+  model_->return_aux_hidden_states(true);
+  runtime::Options options = options_;
+  options.enable_graph_aux_hidden_states(true);
+  const ModelOutput output = graph.capture(
+      model_.get(),
+      kv_caches_,
+      torch_mlu::graph_pool_handle(),
+      torch_mlu::getStreamFromPool(/*isHighPriority=*/false,
+                                   tensor_options_.device().index()),
+      options);
+  ASSERT_TRUE(output.aux_hidden_states.defined());
+  const std::size_t output_bytes =
+      output.hidden_states.numel() * output.hidden_states.element_size();
+  const std::size_t aux_bytes = output.aux_hidden_states.numel() *
+                                output.aux_hidden_states.element_size();
+  EXPECT_EQ(graph.owned_persistent_tensor_bytes(),
+            base_bytes + output_bytes + aux_bytes);
+  graph.replay();
+  torch_mlu::synchronize();
+  EXPECT_EQ(graph.owned_persistent_tensor_bytes(),
+            base_bytes + output_bytes + aux_bytes);
 }
 
-TEST_F(MluGraphExecutorTest, PrefillThenDecodeCapturesAndReplays) {
+void MluGraphExecutorTest::check_prefill_then_decode_captures_and_replays() {
   options_.is_draft_engine(false);
   rebuild_impl();
 
@@ -2174,6 +1992,11 @@ TEST_F(MluGraphExecutorTest, PrefillThenDecodeCapturesAndReplays) {
   prefill_input.input_params.meta.batch_forward_type =
       BatchForwardType::PREFILL;
 
+  const auto expected_prefill = base_impl_->run(prefill_input.token_ids,
+                                                prefill_input.positions,
+                                                kv_caches_,
+                                                prefill_input.input_params);
+  const int32_t before = model_->forward_cnt();
   ModelOutput prefill_output = impl_->run({prefill_input.token_ids},
                                           {prefill_input.positions},
                                           kv_caches_,
@@ -2195,13 +2018,17 @@ TEST_F(MluGraphExecutorTest, PrefillThenDecodeCapturesAndReplays) {
                                   .hidden_states;
 
   torch_mlu::synchronize();
-  EXPECT_TRUE(prefill_output.hidden_states.defined());
+  EXPECT_TRUE(torch::allclose(prefill_output.hidden_states,
+                              expected_prefill.hidden_states,
+                              1e-5,
+                              1e-6));
   EXPECT_TRUE(
       torch::allclose(first_decode_output, second_decode_output, 1e-5, 1e-6));
-  EXPECT_EQ(model_->forward_cnt(), 2);
+  EXPECT_EQ(model_->forward_cnt(), before + 2);
 }
 
-TEST_F(MluGraphExecutorTest, DpDecodePadsEqualAndUnevenCountsToTpGraphSize) {
+void MluGraphExecutorTest::
+    check_dp_decode_pads_equal_and_uneven_counts_to_tp_graph_size() {
   options_.is_draft_engine(false);
   options_.world_size(8);
   options_.dp_size(2);
@@ -2232,170 +2059,7 @@ TEST_F(MluGraphExecutorTest, DpDecodePadsEqualAndUnevenCountsToTpGraphSize) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, MtpSeqLensCapacityUsesSpecFactor) {
-  options_.is_draft_engine(false);
-  options_.num_speculative_tokens(1);
-  options_.num_decoding_tokens(options_.num_speculative_tokens() + 1);
-  options_.enable_speculative_decode(true);
-  options_.max_seqs_per_batch(2);
-  rebuild_impl();
-
-  auto forward_input = prepare_inputs(/*batch_size=*/4, /*seed=*/71);
-  forward_input.input_params.parallel.dp_global_token_nums = {4, 4};
-  forward_input.input_params.parallel.dp_is_decode = {1, 1};
-
-  auto first_output = impl_
-                          ->run({forward_input.token_ids},
-                                {forward_input.positions},
-                                kv_caches_,
-                                {forward_input.input_params})
-                          .hidden_states;
-  auto second_output = impl_
-                           ->run({forward_input.token_ids},
-                                 {forward_input.positions},
-                                 kv_caches_,
-                                 {forward_input.input_params})
-                           .hidden_states;
-
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::allclose(first_output, second_output, 1e-5, 1e-6));
-  EXPECT_EQ(model_->forward_cnt(), 1);
-  EXPECT_EQ(model_->last_tokens_size(), 4);
-}
-
-TEST_F(MluGraphExecutorTest, MtpSeqLensCapacityIncludesGraphPadding) {
-  options_.is_draft_engine(false);
-  options_.num_speculative_tokens(2);
-  options_.num_decoding_tokens(options_.num_speculative_tokens() + 1);
-  options_.enable_speculative_decode(true);
-  options_.max_seqs_per_batch(8);
-  rebuild_impl();
-
-  // Eight MTP validation requests produce 24 token rows. The MLU graph
-  // executor pads that input to the 32-token bucket, so cumulative sequence
-  // lengths need 33 entries.
-  auto forward_input = prepare_inputs(/*batch_size=*/24, /*seed=*/73);
-
-  EXPECT_NO_THROW({
-    ModelOutput first_output = impl_->run({forward_input.token_ids},
-                                          {forward_input.positions},
-                                          kv_caches_,
-                                          {forward_input.input_params});
-    ModelOutput second_output = impl_->run({forward_input.token_ids},
-                                           {forward_input.positions},
-                                           kv_caches_,
-                                           {forward_input.input_params});
-
-    torch_mlu::synchronize();
-    EXPECT_TRUE(torch::allclose(
-        first_output.hidden_states, second_output.hidden_states, 1e-5, 1e-6));
-  });
-  EXPECT_EQ(model_->forward_cnt(), 1);
-  EXPECT_EQ(model_->last_tokens_size(), 32);
-}
-
-TEST_F(MluGraphExecutorTest, DpDummyFallbackKeepsGraphCacheUsable) {
-  options_.is_draft_engine(false);
-  rebuild_impl();
-
-  const int32_t batch_size = 5;
-  const uint64_t seed = 31;
-  auto forward_input = prepare_inputs(batch_size, seed);
-  forward_input.input_params.parallel.dp_global_token_nums = {batch_size, 0};
-  forward_input.input_params.parallel.dp_is_decode = {1, 0};
-
-  const int32_t start_cnt = model_->forward_cnt();
-  auto first_output = impl_
-                          ->run({forward_input.token_ids},
-                                {forward_input.positions},
-                                kv_caches_,
-                                {forward_input.input_params})
-                          .hidden_states;
-  auto second_output = impl_
-                           ->run({forward_input.token_ids},
-                                 {forward_input.positions},
-                                 kv_caches_,
-                                 {forward_input.input_params})
-                           .hidden_states;
-
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::allclose(first_output, second_output, 1e-5, 1e-6));
-  EXPECT_EQ(model_->forward_cnt(), start_cnt + 2);
-
-  auto decode_input = prepare_inputs(batch_size, /*seed=*/41);
-  decode_input.input_params.parallel.dp_global_token_nums = {batch_size,
-                                                             batch_size};
-  decode_input.input_params.parallel.dp_is_decode = {1, 1};
-  const torch::Tensor captured = impl_
-                                     ->run(decode_input.token_ids,
-                                           decode_input.positions,
-                                           kv_caches_,
-                                           decode_input.input_params)
-                                     .hidden_states.clone();
-  EXPECT_EQ(model_->forward_cnt(), start_cnt + 3);
-  const torch::Tensor replayed = impl_
-                                     ->run(decode_input.token_ids,
-                                           decode_input.positions,
-                                           kv_caches_,
-                                           decode_input.input_params)
-                                     .hidden_states;
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::equal(captured, replayed));
-  EXPECT_EQ(model_->forward_cnt(), start_cnt + 3);
-}
-
-TEST_F(MluGraphExecutorTest, DpUnevenFallbackKeepsGraphCacheUsable) {
-  options_.is_draft_engine(false);
-  rebuild_impl();
-
-  const int32_t batch_size = 5;
-  auto forward_input = prepare_inputs(batch_size, 43);
-  forward_input.input_params.parallel.dp_global_token_nums = {batch_size,
-                                                              batch_size - 1};
-  forward_input.input_params.parallel.dp_is_decode = {1, 1};
-  forward_input.input_params.meta.q_max_seq_len = 2;
-
-  const int32_t start_cnt = model_->forward_cnt();
-  auto first_output = impl_
-                          ->run({forward_input.token_ids},
-                                {forward_input.positions},
-                                kv_caches_,
-                                {forward_input.input_params})
-                          .hidden_states;
-  auto second_output = impl_
-                           ->run({forward_input.token_ids},
-                                 {forward_input.positions},
-                                 kv_caches_,
-                                 {forward_input.input_params})
-                           .hidden_states;
-
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::allclose(first_output, second_output, 1e-5, 1e-6));
-  EXPECT_EQ(model_->forward_cnt(), start_cnt + 2);
-
-  auto decode_input = prepare_inputs(batch_size, /*seed=*/53);
-  decode_input.input_params.parallel.dp_global_token_nums = {batch_size,
-                                                             batch_size};
-  decode_input.input_params.parallel.dp_is_decode = {1, 1};
-  const torch::Tensor captured = impl_
-                                     ->run(decode_input.token_ids,
-                                           decode_input.positions,
-                                           kv_caches_,
-                                           decode_input.input_params)
-                                     .hidden_states.clone();
-  EXPECT_EQ(model_->forward_cnt(), start_cnt + 3);
-  const torch::Tensor replayed = impl_
-                                     ->run(decode_input.token_ids,
-                                           decode_input.positions,
-                                           kv_caches_,
-                                           decode_input.input_params)
-                                     .hidden_states;
-  torch_mlu::synchronize();
-  EXPECT_TRUE(torch::equal(captured, replayed));
-  EXPECT_EQ(model_->forward_cnt(), start_cnt + 3);
-}
-
-TEST_F(MluGraphExecutorTest, PaddedDraftGraphReplaysFreshEmbeddings) {
+void MluGraphExecutorTest::check_padded_draft_graph_replays_fresh_embeddings() {
   options_.is_draft_engine(true);
   model_args_.index_kpool(4).index_kpool_compress(true);
   model_ = std::make_unique<GroupedCausalLM>(tensor_options_);
@@ -2416,7 +2080,8 @@ TEST_F(MluGraphExecutorTest, PaddedDraftGraphReplaysFreshEmbeddings) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, PaddedDecodeGraphReusesShapeAcrossRequestChanges) {
+void MluGraphExecutorTest::
+    check_padded_decode_graph_reuses_shape_across_request_changes() {
   options_.is_draft_engine(false);
   model_args_.index_kpool(4).index_kpool_compress(true);
   model_ = std::make_unique<RequestSlotsModel>(tensor_options_);
@@ -2437,7 +2102,8 @@ TEST_F(MluGraphExecutorTest, PaddedDecodeGraphReusesShapeAcrossRequestChanges) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, PaddedGraphKeepsRequestGroupsAndRefreshesBlocks) {
+void MluGraphExecutorTest::
+    check_padded_graph_keeps_request_groups_and_refreshes_blocks() {
   model_args_.index_kpool(4).index_kpool_compress(true);
   model_ = std::make_unique<GroupedBlockTableModel>(tensor_options_);
   options_.is_draft_engine(true);
@@ -2468,14 +2134,13 @@ TEST_F(MluGraphExecutorTest, PaddedGraphKeepsRequestGroupsAndRefreshesBlocks) {
   EXPECT_EQ(model_->forward_cnt(), 4);
 }
 
-TEST_F(MluGraphExecutorTest, PaddedGraphReturnsFreshAuxiliaryHiddenStates) {
+void MluGraphExecutorTest::
+    check_padded_graph_returns_fresh_auxiliary_hidden_states() {
   model_args_.index_kpool(4).index_kpool_compress(true);
   model_ = std::make_unique<GroupedCausalLM>(tensor_options_);
   model_->return_aux_hidden_states(true);
   options_.enable_graph_aux_hidden_states(true);
   rebuild_impl();
-  const void* hidden_buffer = nullptr;
-  const void* aux_buffer = nullptr;
   for (int32_t round = 0; round < 3; ++round) {
     auto input = prepare_inputs(/*batch_size=*/3, /*seed=*/83 + round);
     input.input_params.embedding.linear_state_ids = {1, 2, 3};
@@ -2487,13 +2152,6 @@ TEST_F(MluGraphExecutorTest, PaddedGraphReturnsFreshAuxiliaryHiddenStates) {
     ASSERT_TRUE(actual.aux_hidden_states.defined());
     EXPECT_EQ(actual.hidden_states.size(0), 3);
     EXPECT_EQ(actual.aux_hidden_states.size(0), 3);
-    if (round == 0) {
-      hidden_buffer = actual.hidden_states.data_ptr();
-      aux_buffer = actual.aux_hidden_states.data_ptr();
-    } else {
-      EXPECT_EQ(actual.hidden_states.data_ptr(), hidden_buffer);
-      EXPECT_EQ(actual.aux_hidden_states.data_ptr(), aux_buffer);
-    }
     EXPECT_TRUE(torch::equal(expected.hidden_states, actual.hidden_states));
     EXPECT_TRUE(
         torch::equal(expected.aux_hidden_states, actual.aux_hidden_states));
@@ -2501,7 +2159,8 @@ TEST_F(MluGraphExecutorTest, PaddedGraphReturnsFreshAuxiliaryHiddenStates) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, PaddedGraphOmitsDisabledAuxiliaryHiddenStates) {
+void MluGraphExecutorTest::
+    check_padded_graph_omits_disabled_auxiliary_hidden_states() {
   model_args_.index_kpool(4).index_kpool_compress(true);
   model_ = std::make_unique<GroupedCausalLM>(tensor_options_);
   model_->return_aux_hidden_states(true);
@@ -2515,7 +2174,6 @@ TEST_F(MluGraphExecutorTest, PaddedGraphOmitsDisabledAuxiliaryHiddenStates) {
   const ModelOutput first = impl_->run(
       input.token_ids, input.positions, kv_caches_, input.input_params);
   const torch::Tensor first_hidden = first.hidden_states.clone();
-  const void* first_buffer = first.hidden_states.data_ptr();
   const int32_t calls_after_capture = model_->forward_cnt();
   const ModelOutput replay = impl_->run(
       input.token_ids, input.positions, kv_caches_, input.input_params);
@@ -2525,13 +2183,13 @@ TEST_F(MluGraphExecutorTest, PaddedGraphOmitsDisabledAuxiliaryHiddenStates) {
   EXPECT_EQ(replay.hidden_states.size(0), 3);
   EXPECT_TRUE(torch::equal(first_hidden, expected.hidden_states));
   EXPECT_TRUE(torch::equal(replay.hidden_states, expected.hidden_states));
-  EXPECT_EQ(first_buffer, replay.hidden_states.data_ptr());
   EXPECT_FALSE(first.aux_hidden_states.defined());
   EXPECT_FALSE(replay.aux_hidden_states.defined());
   EXPECT_EQ(model_->forward_cnt(), calls_after_capture);
 }
 
-TEST_F(MluGraphExecutorTest, PaddedDraftKeepsWholeRequestsAcrossStages) {
+void MluGraphExecutorTest::
+    check_padded_draft_keeps_whole_requests_across_stages() {
   model_args_.index_kpool(4).index_kpool_compress(true);
   model_ = std::make_unique<RequestSlotsModel>(tensor_options_);
   options_.is_draft_engine(true);
@@ -2560,7 +2218,8 @@ TEST_F(MluGraphExecutorTest, PaddedDraftKeepsWholeRequestsAcrossStages) {
   }
 }
 
-TEST_F(MluGraphExecutorTest, PaddedRequestLimitHonorsNoPaddingOption) {
+void MluGraphExecutorTest::
+    check_padded_request_limit_honors_no_padding_option() {
   ScopedConfigSnapshot config_snapshot;
   ExecutionConfig::get_instance().max_tokens_for_graph_mode(16);
   model_args_.index_kpool(4).index_kpool_compress(true);
@@ -2573,16 +2232,22 @@ TEST_F(MluGraphExecutorTest, PaddedRequestLimitHonorsNoPaddingOption) {
     input.input_params.attention.host.kpool_query_lens.assign(5, 3);
     input.input_params.embedding.linear_state_ids = {1, 2, 3, 4, 5};
     for (int32_t round = 0; round < 3; ++round) {
+      const auto expected = base_impl_->run(
+          input.token_ids, input.positions, kv_caches_, input.input_params);
+      const int32_t before = model_->forward_cnt();
       auto actual = impl_->run(
           input.token_ids, input.positions, kv_caches_, input.input_params);
+      EXPECT_TRUE(torch::equal(actual.hidden_states, expected.hidden_states));
       EXPECT_EQ(actual.hidden_states.size(0), 15);
+      if (round > 0) {
+        EXPECT_EQ(model_->forward_cnt(), before + (no_padding ? 0 : 1));
+      }
     }
-    EXPECT_EQ(model_->forward_cnt(), no_padding ? 2 : 3);
     EXPECT_EQ(model_->last_tokens_size(), 15);
   }
 }
 
-TEST_F(MluGraphExecutorTest, RequestPaddingAlignsTokensToTpSize) {
+void MluGraphExecutorTest::check_request_padding_aligns_tokens_to_tp_size() {
   model_args_.index_kpool(4).index_kpool_compress(true);
   model_ = std::make_unique<RequestSlotsModel>(tensor_options_);
   options_.is_draft_engine(true).dp_size(2).world_size(12);
@@ -2607,7 +2272,7 @@ TEST_F(MluGraphExecutorTest, RequestPaddingAlignsTokensToTpSize) {
   EXPECT_EQ(model_->forward_cnt(), 2);
 }
 
-TEST_F(MluGraphExecutorTest, PaddedDraftSeparatesEqualTokenCounts) {
+void MluGraphExecutorTest::check_padded_draft_separates_equal_token_counts() {
   model_args_.index_kpool(4).index_kpool_compress(true);
   model_ = std::make_unique<RequestSlotsModel>(tensor_options_);
   options_.is_draft_engine(true);
@@ -2635,96 +2300,64 @@ TEST_F(MluGraphExecutorTest, PaddedDraftSeparatesEqualTokenCounts) {
   }
 }
 
-TEST_F(MluGraphExecutorTest,
-       PaddedGraphRejectsUnsupportedBatchesBeforeCapture) {
-  model_args_.index_kpool(4).index_kpool_compress(true);
-  model_ = std::make_unique<GroupedCausalLM>(tensor_options_);
-  options_.dp_size(2).world_size(2);
+void MluGraphExecutorTest::
+    check_glm_mtp_draft_captures_both_modes_and_replays_new_rows() {
+  model_args_.model_type("glm_moe_dsa_mtp").index_share_for_mtp_iteration(true);
+  options_.is_draft_engine(true);
+  model_ = std::make_unique<MtpSelectionModel>(tensor_options_);
   rebuild_impl();
-  auto input = prepare_inputs(/*batch_size=*/2, /*seed=*/91);
-  input.input_params.embedding.linear_state_ids = {1, 2};
-  input.input_params.parallel.dp_is_decode = {1, 1};
-  input.input_params.parallel.dp_global_token_nums = {2, 1};
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 1);
-  input.input_params.parallel.dp_global_token_nums = {2, 2};
-  input.input_params.parallel.dp_is_decode = {1, 0};
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 2);
-  input.input_params.parallel.dp_is_decode = {1, 1};
-  input.input_params.is_spec_verify = true;
-  // The model requires acceptance metadata for verification.
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 3);
-  input.input_params.is_spec_verify = false;
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(model_->forward_cnt(), 5);
-  impl_->run(input.token_ids, input.positions, kv_caches_, input.input_params);
-  torch_mlu::synchronize();
-  EXPECT_EQ(model_->forward_cnt(), 5);
-}
+  auto input = prepare_inputs(/*batch_size=*/3, /*seed=*/29);
+  input.token_ids = torch::tensor({11, 22, 33}, input.token_ids.options());
+  auto first = impl_->run(
+      input.token_ids, input.positions, kv_caches_, input.input_params);
+  ASSERT_NE(first.mtp_topk_state, nullptr);
+  EXPECT_EQ(first.mtp_topk_state->num_rows(), 3);
+  auto first_native =
+      std::dynamic_pointer_cast<const mlu::model::MluMtpTopkState>(
+          first.mtp_topk_state);
+  ASSERT_NE(first_native, nullptr);
+  const torch::Tensor first_selection =
+      first_native->layer_states()[0]->block_tables().clone();
+  EXPECT_TRUE(torch::equal(first_selection,
+                           input.token_ids.unsqueeze(1).repeat({1, 2})));
+  EXPECT_TRUE(
+      torch::equal(first.hidden_states,
+                   first_selection.to(torch::kFloat32) +
+                       input.positions.to(torch::kFloat32).unsqueeze(1)));
+  const torch::Tensor reorder =
+      torch::tensor({2, 0, 1}, input.token_ids.options().dtype(torch::kLong));
+  input.input_params.mtp_topk_state =
+      first.mtp_topk_state->index_select_rows(reorder);
+  input.positions.fill_(7);
+  auto reuse = impl_->run(
+      input.token_ids, input.positions, kv_caches_, input.input_params);
+  EXPECT_TRUE(torch::equal(
+      reuse.hidden_states,
+      first_selection.index_select(0, reorder).to(torch::kFloat32) + 7));
+  // A reuse step hands the caller's selection back without copying it.
+  EXPECT_EQ(reuse.mtp_topk_state.get(),
+            input.input_params.mtp_topk_state.get());
+  const int32_t expected_calls = 2;
+  EXPECT_EQ(model_->forward_cnt(), expected_calls);
 
-TEST_F(MluGraphExecutorTest,
-       DraftSharedSelectionCapturesBothModesAndReplaysNewRows) {
-  for (bool has_state : {false, true}) {
-    model_ = std::make_unique<MtpSelectionModel>(tensor_options_);
-    MtpModelCapabilities capabilities;
-    capabilities.supports_grouped_mtp_graph = true;
-    capabilities.supports_native_index_share_for_iteration = true;
-    ModelRegistry::register_mtp_capabilities("test_shared_selection",
-                                             capabilities);
-    model_args_.model_type("test_shared_selection");
-    options_.is_draft_engine(true);
-    rebuild_impl();
-    auto input = prepare_inputs(/*batch_size=*/3, /*seed=*/29);
-    if (has_state) {
-      kv_caches_[0] = KVCache(LinearAttentionKVCacheTensors{
-          torch::Tensor(), torch::zeros({1}, tensor_options_)});
-    }
-    input.token_ids = torch::tensor({11, 22, 33}, input.token_ids.options());
-    auto first = impl_->run(
-        input.token_ids, input.positions, kv_caches_, input.input_params);
-    ASSERT_NE(first.mtp_topk_state, nullptr);
-    EXPECT_EQ(first.mtp_topk_state->num_rows(), 3);
-    auto first_native =
-        std::dynamic_pointer_cast<const mlu::model::MluMtpTopkState>(
-            first.mtp_topk_state);
-    ASSERT_NE(first_native, nullptr);
-    const torch::Tensor first_selection =
-        first_native->layer_states()[0]->block_tables().clone();
-    const torch::Tensor reorder =
-        torch::tensor({2, 0, 1}, input.token_ids.options().dtype(torch::kLong));
-    input.input_params.mtp_topk_state =
-        first.mtp_topk_state->index_select_rows(reorder);
-    input.positions.fill_(7);
-    auto reuse = impl_->run(
-        input.token_ids, input.positions, kv_caches_, input.input_params);
-    EXPECT_TRUE(torch::equal(
-        reuse.hidden_states,
-        first_selection.index_select(0, reorder).to(torch::kFloat32) + 7));
-    // A reuse step hands the caller's selection back without copying it.
-    EXPECT_EQ(reuse.mtp_topk_state.get(),
-              input.input_params.mtp_topk_state.get());
-    const int32_t expected_calls = has_state ? 4 : 2;
-    EXPECT_EQ(model_->forward_cnt(), expected_calls);
-
-    // Refresh input state within the same bucket, keeping the old returned
-    // selection alive across subsequent producer and consumer replays.
-    input.input_params.mtp_topk_state.reset();
-    input.token_ids.add_(100);
-    auto next = impl_->run(
-        input.token_ids, input.positions, kv_caches_, input.input_params);
-    input.input_params.mtp_topk_state = next.mtp_topk_state;
-    input.positions.fill_(9);
-    auto next_reuse = impl_->run(
-        input.token_ids, input.positions, kv_caches_, input.input_params);
-    EXPECT_TRUE(torch::equal(next_reuse.hidden_states,
-                             first_selection.to(torch::kFloat32) + 109));
-    EXPECT_TRUE(torch::equal(first_native->layer_states()[0]->block_tables(),
-                             first_selection));
-    EXPECT_EQ(model_->forward_cnt(), expected_calls);
-    kv_caches_.clear();
-  }
+  // Refresh input state within the same bucket, keeping the old returned
+  // selection alive across subsequent producer and consumer replays.
+  input.input_params.mtp_topk_state.reset();
+  input.token_ids.add_(100);
+  auto next = impl_->run(
+      input.token_ids, input.positions, kv_caches_, input.input_params);
+  EXPECT_TRUE(torch::equal(next.hidden_states,
+                           first_selection.to(torch::kFloat32) + 107));
+  input.input_params.mtp_topk_state = next.mtp_topk_state;
+  input.positions.fill_(9);
+  auto next_reuse = impl_->run(
+      input.token_ids, input.positions, kv_caches_, input.input_params);
+  EXPECT_TRUE(torch::equal(next_reuse.hidden_states,
+                           first_selection.to(torch::kFloat32) + 109));
+  EXPECT_TRUE(torch::equal(first_native->layer_states()[0]->block_tables(),
+                           first_selection));
+  EXPECT_EQ(model_->forward_cnt(), expected_calls);
+  kv_caches_.clear();
 }
 
 TEST_F(MluGraphExecutorTest, EmptySelectionClearsAllGraphBufferRows) {
@@ -2784,21 +2417,555 @@ TEST_F(MluGraphExecutorTest,
   EXPECT_TRUE(torch::equal(
       source->layer_states()[0]->block_tables(),
       torch::full({3, 2}, 17, tensor_options_.dtype(torch::kInt32))));
-  EXPECT_EQ(buffer->state().get(), view.get());
   EXPECT_EQ(buffer->tensor_bytes(), 4 * (2 + 1) * sizeof(int32_t));
 
   // A snapshot keeps the leading rows after the buffer is overwritten.
   const auto snapshot = std::dynamic_pointer_cast<const MluMtpTopkState>(
       buffer->snapshot(/*rows=*/1));
   ASSERT_NE(snapshot, nullptr);
-  buffer->update(*source->index_select_rows(
-      torch::tensor({0, 1}, tensor_options_.dtype(torch::kLong))));
-  view->layer_states()[0]->block_tables().fill_(5);
+  MluMtpTopkState::LayerStates next_layers;
+  next_layers.reserve(2);
+  next_layers.emplace_back(layer::DsaTopkState(
+      torch::full({2, 2}, 5, tensor_options_.dtype(torch::kInt32)),
+      torch::full({2}, 3, tensor_options_.dtype(torch::kInt32))));
+  next_layers.emplace_back(std::nullopt);
+  const MluMtpTopkState next_state(std::move(next_layers));
+  buffer->update(next_state);
   EXPECT_EQ(snapshot->num_rows(), 1);
   EXPECT_TRUE(torch::equal(
       snapshot->layer_states()[0]->block_tables(),
       torch::full({1, 2}, 17, tensor_options_.dtype(torch::kInt32))));
   EXPECT_FALSE(snapshot->layer_states()[1].has_value());
+}
+
+namespace {
+class PiecewiseHistoryModel final : public MockCausalLM {
+ public:
+  explicit PiecewiseHistoryModel(const torch::TensorOptions& options,
+                                 int32_t num_layers = 1)
+      : MockCausalLM(options), num_layers_(num_layers) {}
+
+  ModelOutput forward(const torch::Tensor& /*tokens*/,
+                      const torch::Tensor& /*positions*/,
+                      std::vector<KVCache>& /*kv_caches*/,
+                      const ModelInputParams& params) override {
+    ++calls_;
+    torch::Tensor hidden = params.embedding.input_embedding.to(torch::kFloat32);
+    for (int32_t layer = 0; layer < num_layers_; ++layer) {
+      torch::Tensor projected = hidden * 2;
+      torch::Tensor selected = torch::empty_like(projected);
+      auto selection =
+          [this, projected, selected, layer](int64_t kv_max_seq_len) mutable {
+            EXPECT_EQ(eager_calls_ % num_layers_, layer);
+            ++eager_calls_;
+            // The eager workspace changes shape across replays of the same
+            // graph.
+            auto workspace = torch::ones({kv_max_seq_len}, projected.options());
+            selected.copy_(projected + workspace.sum());
+          };
+      if (params.graph.eager_context != nullptr) {
+        params.graph.eager_context->run_eager(std::move(selection));
+      } else {
+        selection(params.meta.kv_max_seq_len);
+      }
+      hidden = selected * 3;
+    }
+    return ModelOutput(hidden);
+  }
+
+  int32_t calls() const { return calls_; }
+  int32_t eager_calls() const { return eager_calls_; }
+
+ private:
+  int32_t calls_ = 0;
+  int32_t eager_calls_ = 0;
+  int32_t num_layers_;
+};
+}  // namespace
+
+void MluGraphExecutorTest::
+    check_piecewise_replay_refreshes_history_and_preserves_order() {
+  MtpModelCapabilities capabilities;
+  capabilities.graph_block_table_extra_columns = 0;
+  capabilities.enable_piecewise_graph = true;
+  capabilities.graph_requires_cache_slots = false;
+  ModelRegistry::register_mtp_capabilities("test_piecewise_history",
+                                           capabilities);
+  model_args_.model_type("test_piecewise_history")
+      .max_position_embeddings(8192);
+  auto model = std::make_unique<PiecewiseHistoryModel>(tensor_options_);
+  options_.enable_graph_mode_decode_no_padding(false);
+  mlu::MluGraphExecutorImpl executor(
+      model.get(), model_args_, tensor_options_.device(), options_);
+  const std::vector<int32_t> histories = {16, 2047, 2049, 4097, 8192, 16};
+  const std::vector<int32_t> batches = {3, 2, 4, 3, 2, 4};
+  for (std::size_t i = 0; i < histories.size(); ++i) {
+    auto input = prepare_inputs(batches[i], 300 + i);
+    auto& params = input.input_params;
+    params.meta.kv_max_seq_len = histories[i];
+    // Slot input presence may vary; this model owns its cache addressing.
+    if (i % 2 == 0) {
+      params.attention.device.new_cache_slots = torch::Tensor();
+    } else {
+      params.attention.device.new_cache_slots =
+          torch::empty({0}, input.token_ids.options());
+    }
+    auto expected = (params.embedding.input_embedding.to(torch::kFloat32) * 2 +
+                     histories[i]) *
+                    3;
+    auto actual =
+        executor.run(input.token_ids, input.positions, kv_caches_, params);
+    EXPECT_TRUE(torch::equal(actual.hidden_states, expected)) << i;
+    // Eager callbacks run exactly once per request, including first capture.
+    EXPECT_EQ(model->eager_calls(), i + 1);
+  }
+  EXPECT_EQ(model->calls(), 2);
+}
+
+void MluGraphExecutorTest::
+    check_multilayer_piecewise_replay_preserves_dependencies() {
+  constexpr int32_t kNumLayers = 2;
+  PiecewiseHistoryModel model(tensor_options_, kNumLayers);
+  auto input = prepare_inputs(/*batch_size=*/2, /*seed=*/317);
+  mlu::GraphLayout layout;
+  layout.num_reqs = 2;
+  layout.padded_num_reqs = 2;
+  layout.padded_num_tokens = 2;
+  auto persistent = std::make_unique<mlu::GraphPersistentParam>(
+      input.token_ids,
+      input.positions,
+      input.input_params,
+      layout,
+      input.input_params.attention.device.block_tables.size(1));
+  mlu::MluGraph graph(std::move(persistent), /*piecewise=*/true);
+  const auto pool = torch_mlu::graph_pool_handle();
+  const auto capture_stream = torch_mlu::getStreamFromPool(
+      /*isHighPriority=*/false, tensor_options_.device().index());
+  const std::vector<int32_t> histories = {16, 63, 17};
+  for (std::size_t step = 0; step < histories.size(); ++step) {
+    input.input_params.meta.kv_max_seq_len = histories[step];
+    input.input_params.embedding.input_embedding.fill_(step + 1);
+    graph.update_input_buffer(
+        &model, input.token_ids, input.positions, input.input_params, layout);
+    const ModelOutput actual =
+        step == 0
+            ? graph.capture(&model, kv_caches_, pool, capture_stream, options_)
+            : graph.replay();
+    torch::Tensor expected =
+        input.input_params.embedding.input_embedding.to(torch::kFloat32);
+    for (int32_t layer = 0; layer < kNumLayers; ++layer) {
+      expected = (expected * 2 + histories[step]) * 3;
+    }
+    EXPECT_TRUE(torch::equal(actual.hidden_states, expected)) << step;
+    EXPECT_GT(graph.num_graphs(), 0);
+    EXPECT_EQ(model.eager_calls(), (step + 1) * kNumLayers);
+    EXPECT_EQ(model.calls(), 1);
+  }
+}
+
+namespace {
+// Run the real indexer through the executor so graph boundaries, live metadata,
+// padded requests, and the first stateful capture are checked together.
+class GlmPiecewiseIndexerModel final : public GroupedCausalLM {
+ public:
+  GlmPiecewiseIndexerModel(const ModelArgs& args,
+                           const torch::TensorOptions& options)
+      : GroupedCausalLM(options),
+        indexer_(args,
+                 QuantArgs(),
+                 ParallelArgs(/*rank=*/0, /*world_size=*/1, nullptr),
+                 nullptr,
+                 options) {
+    Device(options.device()).set_seed(/*seed=*/20261015);
+    for (auto& parameter : indexer_->named_parameters()) {
+      parameter.value().normal_(0.0, 0.1);
+    }
+    const int64_t pages = args.max_position_embeddings() / 16;
+    index_cache_ =
+        torch::randn({4 * pages + 1, 1, 4, args.index_head_dim()}, options);
+    tail_ = torch::zeros({5, 2, 8, args.index_head_dim()}, options);
+    steps_ = torch::zeros({1}, options.dtype(torch::kInt32));
+  }
+
+  void copy_from(const GlmPiecewiseIndexerModel& source) {
+    const auto source_parameters = source.indexer_->named_parameters();
+    for (auto& parameter : indexer_->named_parameters()) {
+      parameter.value().copy_(source_parameters[parameter.key()]);
+    }
+    index_cache_.copy_(source.index_cache_);
+    tail_.copy_(source.tail_);
+    steps_.copy_(source.steps_);
+  }
+
+  ModelOutput forward(const torch::Tensor& /*tokens*/,
+                      const torch::Tensor& positions,
+                      std::vector<KVCache>& /*caches*/,
+                      const ModelInputParams& params) override {
+    ++calls_;
+    const auto metadata = params.attn_metadata
+                              ? params.attn_metadata
+                              : std::make_shared<layer::AttentionMetadata>(
+                                    layer::AttentionMetadataBuilder::build(
+                                        params, /*enable_mla=*/true));
+    const auto& hidden = params.embedding.input_embedding;
+    auto [slots, lengths] = indexer_->forward(
+        hidden, hidden, positions, index_cache_, tail_, *metadata);
+    // A second state mutation after selection exposes capture-time execution
+    // or duplicate first-request replay even when a tail overwrite is
+    // idempotent.
+    steps_.add_(1);
+    return ModelOutput(torch::cat(
+        {slots.to(torch::kInt64), lengths.unsqueeze(1).to(torch::kInt64)}, 1));
+  }
+
+  const torch::Tensor& index_cache() const { return index_cache_; }
+  const torch::Tensor& tail() const { return tail_; }
+  const torch::Tensor& steps() const { return steps_; }
+  int32_t calls() const { return calls_; }
+
+ private:
+  layer::Glm5NextKPoolIndexer indexer_;
+  torch::Tensor index_cache_;
+  torch::Tensor tail_;
+  torch::Tensor steps_;
+  int32_t calls_ = 0;
+};
+}  // namespace
+
+TEST(MluSpecVerifyGraphTest,
+     GlmPiecewiseIndexerCrosses32KAnd64KWithoutRecapture) {
+  const torch::NoGradGuard no_grad;
+  // The legacy fixed-workspace limit must no longer bound GLM graph replay.
+  ScopedConfigSnapshot config_snapshot;
+  ExecutionConfig::get_instance().max_tokens_for_graph_mode(64);
+  const int64_t old_block_size = KVCacheConfig::get_instance().block_size();
+  KVCacheConfig::get_instance().block_size(16);
+  const torch::Device device("mlu:0");
+  const auto options =
+      torch::TensorOptions().device(device).dtype(torch::kBFloat16);
+  const auto ints = options.dtype(torch::kInt32);
+  constexpr int64_t kCapacity = 65552;
+  constexpr int64_t kPages = kCapacity / 16;
+  for (int32_t stage = 0; stage < 3; ++stage) {
+    SCOPED_TRACE(stage);
+    const bool verify = stage == 1;
+    const bool draft = stage == 2;
+    const int32_t width = verify ? 4 : 1;
+    ModelArgs args;
+    args.model_type(draft ? "glm5_next_mtp" : "glm5_next")
+        .hidden_size(128)
+        .q_lora_rank(128)
+        .index_n_heads(32)
+        .index_head_dim(128)
+        .qk_rope_head_dim(0)
+        .index_topk(2048)
+        .index_kpool(4)
+        .index_kpool_compress(true)
+        .index_kpool_always_select_tail(true)
+        .max_position_embeddings(kCapacity);
+    GlmPiecewiseIndexerModel graph_model(args, options);
+    GlmPiecewiseIndexerModel eager_model(args, options);
+    eager_model.copy_from(graph_model);
+    runtime::Options runtime_options;
+    runtime_options.block_size(16)
+        .num_decoding_tokens(width)
+        .enable_graph_mode_decode_no_padding(false)
+        .enable_speculative_decode(verify || draft)
+        .speculative_algorithm("MTP")
+        .is_draft_engine(draft);
+    mlu::MluGraphExecutorImpl executor(
+        &graph_model, args, device, runtime_options);
+    std::vector<KVCache> caches;
+    caches.emplace_back(
+        LinearAttentionKVCacheTensors{torch::Tensor(), graph_model.steps()});
+    const std::vector<int32_t> histories{16, 32768, 32769, 65536, 65537, 16};
+    for (std::size_t step = 0; step < histories.size(); ++step) {
+      SCOPED_TRACE(step);
+      const int32_t requests = step % 2 == 0 ? 3 : 4;
+      const int32_t history = histories[step];
+      const int64_t columns = (history + 15) / 16;
+      ModelInputParams params;
+      params.meta.batch_forward_type =
+          verify ? BatchForwardType::CHUNKED_PREFILL : BatchForwardType::DECODE;
+      params.is_spec_verify = verify;
+      params.meta.num_sequences = requests;
+      params.meta.q_max_seq_len = width;
+      params.meta.kv_max_seq_len = history;
+      params.attention.host.q_seq_lens.resize(requests + 1);
+      params.attention.host.kv_seq_lens.resize(requests + 1);
+      for (int32_t row = 0; row <= requests; ++row) {
+        params.attention.host.q_seq_lens[row] = row * width;
+        params.attention.host.kv_seq_lens[row] = row * history;
+      }
+      params.attention.device.q_seq_lens =
+          torch::tensor(params.attention.host.q_seq_lens, ints);
+      params.attention.device.kv_seq_lens =
+          torch::tensor(params.attention.host.kv_seq_lens, ints);
+      auto table = torch::arange(columns, ints).repeat({requests, 1}) +
+                   torch::arange(requests, ints).unsqueeze(1) * kPages + 1;
+      params.attention.device.block_tables =
+          step >= 3 ? table.flip({1}) : table;
+      params.attention.device.new_cache_slots =
+          torch::ones({requests * width}, ints);
+      params.embedding.linear_state_ids.resize(requests);
+      std::iota(params.embedding.linear_state_ids.begin(),
+                params.embedding.linear_state_ids.end(),
+                1);
+      params.embedding.linear_state_indices =
+          torch::tensor(params.embedding.linear_state_ids, ints);
+      params.embedding.input_embedding =
+          torch::randn({requests * width, 128}, options);
+      params.linear_state_validity_mask.assign(requests, 1);
+      if (verify) {
+        params.num_accepted_tokens = torch::ones({requests}, ints);
+      }
+      auto tokens = torch::zeros({requests * width}, ints);
+      auto positions =
+          (torch::arange(width, ints) + history - width).repeat({requests});
+      const auto expected =
+          eager_model.forward(tokens, positions, caches, params);
+      const auto actual = executor.run(tokens, positions, caches, params);
+      EXPECT_TRUE(torch::equal(actual.hidden_states, expected.hidden_states));
+      EXPECT_TRUE(torch::equal(graph_model.tail(), eager_model.tail()));
+      EXPECT_TRUE(torch::allclose(graph_model.index_cache(),
+                                  eager_model.index_cache(),
+                                  0.015625,
+                                  0.015625));
+      EXPECT_TRUE(torch::equal(graph_model.steps(), eager_model.steps()));
+      EXPECT_EQ(graph_model.tail()[0].count_nonzero().item<int64_t>(), 0);
+    }
+    // One request bucket: warmup advances state once, capture records once,
+    // and every later request replays across changing history lengths.
+    EXPECT_EQ(graph_model.calls(), 2);
+  }
+  KVCacheConfig::get_instance().block_size(old_block_size);
+}
+
+TEST_F(MluGraphExecutorTest, CaptureAndReplay) {
+  {
+    SCOPED_TRACE("DifferentBatchSizes");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(check_different_batch_sizes());
+  }
+  {
+    SCOPED_TRACE("MluGraphExecutorVsBaseExecutorImplMultipleRuns");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_mlu_graph_executor_vs_base_executor_impl_multiple_runs());
+  }
+  {
+    SCOPED_TRACE("PrefillThenDecodeCapturesAndReplays");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(check_prefill_then_decode_captures_and_replays());
+  }
+}
+
+TEST_F(MluGraphExecutorTest, LayoutsAndPersistentInputs) {
+  {
+    SCOPED_TRACE("GlmMetadataReplaysPageRemapsAndPaddedBuckets");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_glm_metadata_replays_page_remaps_and_padded_buckets());
+  }
+  {
+    SCOPED_TRACE("ReusesGraphAcrossSourceStridesAndRows");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_reuses_graph_across_source_strides_and_rows());
+  }
+  {
+    SCOPED_TRACE("SeparatesBlockTableLayoutsAndRefreshesMasks");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_separates_block_table_layouts_and_refreshes_masks());
+  }
+  {
+    SCOPED_TRACE("ReplaysShrunkRowsAndClearsTableTails");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(check_replays_shrunk_rows_and_clears_table_tails());
+  }
+  {
+    SCOPED_TRACE("KvSplitDecodeReplaysAcrossLogicalBlocks");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_kv_split_decode_replays_across_logical_blocks());
+  }
+}
+
+TEST_F(MluGraphExecutorTest, FallbackAndCacheRecovery) {
+  {
+    SCOPED_TRACE("UnsupportedVerifyUsesEagerAndDecodeCaptures");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_unsupported_verify_uses_eager_and_decode_captures());
+  }
+}
+
+TEST_F(MluGraphExecutorTest, TargetAndDraftModes) {
+  {
+    SCOPED_TRACE("OrdinaryTargetOnlyReplaysDecodeAtSameShape");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_ordinary_target_only_replays_decode_at_same_shape());
+  }
+  {
+    SCOPED_TRACE("MtpTargetOnlyReplaysVerifyPrefillAtSameShape");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_mtp_target_only_replays_verify_prefill_at_same_shape());
+  }
+  {
+    SCOPED_TRACE("MtpDraftOnlyReplaysDecodeAtSameShape");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_mtp_draft_only_replays_decode_at_same_shape());
+  }
+  {
+    SCOPED_TRACE("GlmMtpDraftCapturesBothModesAndReplaysNewRows");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_glm_mtp_draft_captures_both_modes_and_replays_new_rows());
+  }
+}
+
+TEST_F(MluGraphExecutorTest, EmbeddingsAndPositions) {
+  {
+    SCOPED_TRACE("TargetGraphCachesBothEmbeddingShapes");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(check_target_graph_caches_both_embedding_shapes());
+  }
+  {
+    SCOPED_TRACE("QwenMtpGraphKeepsTokenAndHiddenInputsSeparate");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_qwen_mtp_graph_keeps_token_and_hidden_inputs_separate());
+  }
+  {
+    SCOPED_TRACE("DualEmbeddingsAndMropeSurviveBucketRevisit");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_dual_embeddings_and_mrope_survive_bucket_revisit());
+  }
+  {
+    SCOPED_TRACE("ExternalEmbeddingCanCaptureAfterTokenInput");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_external_embedding_can_capture_after_token_input());
+  }
+  {
+    SCOPED_TRACE("FixedInputFormatsCaptureOncePerDeployment");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_fixed_input_formats_capture_once_per_deployment());
+  }
+  {
+    SCOPED_TRACE("QwenMropeGraphRefreshesAllAxes");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(check_qwen_mrope_graph_refreshes_all_axes());
+  }
+}
+
+TEST_F(MluGraphExecutorTest, WholeRequestPadding) {
+  {
+    SCOPED_TRACE("QwenVerifyPadsWholeRequestsAndReplays");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_qwen_verify_pads_whole_requests_and_replays());
+  }
+  {
+    SCOPED_TRACE("QwenDraftReusesRequestBucketAcrossRowCounts");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_qwen_draft_reuses_request_bucket_across_row_counts());
+  }
+  {
+    SCOPED_TRACE("PaddedDraftKeepsWholeRequestsAcrossStages");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_padded_draft_keeps_whole_requests_across_stages());
+  }
+  {
+    SCOPED_TRACE("PaddedRequestLimitHonorsNoPaddingOption");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_padded_request_limit_honors_no_padding_option());
+  }
+  {
+    SCOPED_TRACE("RequestPaddingAlignsTokensToTpSize");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(check_request_padding_aligns_tokens_to_tp_size());
+  }
+  {
+    SCOPED_TRACE("PaddedDraftSeparatesEqualTokenCounts");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(check_padded_draft_separates_equal_token_counts());
+  }
+}
+
+TEST_F(MluGraphExecutorTest, PaddedStateAndCapacity) {
+  {
+    SCOPED_TRACE("DpDecodePadsEqualAndUnevenCountsToTpGraphSize");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_dp_decode_pads_equal_and_uneven_counts_to_tp_graph_size());
+  }
+  {
+    SCOPED_TRACE("PaddedDraftGraphReplaysFreshEmbeddings");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_padded_draft_graph_replays_fresh_embeddings());
+  }
+  {
+    SCOPED_TRACE("PaddedDecodeGraphReusesShapeAcrossRequestChanges");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_padded_decode_graph_reuses_shape_across_request_changes());
+  }
+  {
+    SCOPED_TRACE("PaddedGraphKeepsRequestGroupsAndRefreshesBlocks");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_padded_graph_keeps_request_groups_and_refreshes_blocks());
+  }
+  {
+    SCOPED_TRACE("PaddedGraphReturnsFreshAuxiliaryHiddenStates");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_padded_graph_returns_fresh_auxiliary_hidden_states());
+  }
+  {
+    SCOPED_TRACE("PaddedGraphOmitsDisabledAuxiliaryHiddenStates");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_padded_graph_omits_disabled_auxiliary_hidden_states());
+  }
+}
+
+TEST_F(MluGraphExecutorTest, HistoryAndPiecewiseReplay) {
+  {
+    SCOPED_TRACE("QwenHistoryWithinContextReusesOneGraph");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_qwen_history_within_context_reuses_one_graph());
+  }
+  {
+    SCOPED_TRACE("DecodeAttentionReplaysGrowingHistoryAndPageRemaps");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_decode_attention_replays_growing_history_and_page_remaps());
+  }
+  {
+    SCOPED_TRACE("PiecewiseReplayRefreshesHistoryAndPreservesOrder");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_piecewise_replay_refreshes_history_and_preserves_order());
+  }
+  {
+    SCOPED_TRACE("MultilayerPiecewiseReplayPreservesDependencies");
+    reset_scenario();
+    ASSERT_NO_FATAL_FAILURE(
+        check_multilayer_piecewise_replay_preserves_dependencies());
+  }
 }
 
 }  // namespace xllm

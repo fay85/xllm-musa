@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "mm_batch_data.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "core/util/tensor_helper.h"
@@ -50,19 +51,43 @@ void MMBatchData::get(const MMKey& key, std::vector<torch::Tensor>& vec) const {
 }
 
 namespace {
-void move_dict_to_device(MMDict& dict,
-                         const torch::Device& device,
-                         bool keep_vision_grid_on_host) {
+bool concat_metadata(const std::vector<torch::Tensor>& tensors,
+                     torch::Tensor& output) {
+  if (tensors.empty() || !tensors.front().defined()) {
+    return false;
+  }
+  const auto device = tensors.front().device();
+  const bool can_use_meta = std::all_of(
+      tensors.begin(), tensors.end(), [&device](const torch::Tensor& tensor) {
+        return tensor.defined() && tensor.device() == device &&
+               tensor.layout() == torch::kStrided;
+      });
+  if (!can_use_meta) {
+    // Preserve safe_concat's original device/layout compatibility semantics.
+    return safe_concat(tensors, output);
+  }
+
+  if (!can_concat_tensors(tensors)) {
+    return false;
+  }
+  auto sizes = tensors.front().sizes().vec();
+  sizes.front() = 0;
+  for (const auto& tensor : tensors) {
+    sizes.front() += tensor.size(0);
+  }
+  // Do not run cat on meta tensors: its Python kernel can wait for the GIL
+  // while the serving thread is waiting for this C++ input-building task.
+  output = torch::empty(sizes, tensors.front().options().device(torch::kMeta));
+  return true;
+}
+
+void move_dict_to_device(MMDict& dict, const torch::Device& device) {
   for (auto& [key, value] : dict) {
-    const bool host_grid = keep_vision_grid_on_host &&
-                           (key == "image_grid_thw" || key == "video_grid_thw");
-    const torch::Device target =
-        host_grid ? torch::Device(torch::kCPU) : device;
     if (std::holds_alternative<torch::Tensor>(value)) {
-      value = safe_to(std::get<torch::Tensor>(value), target, !host_grid);
+      value = safe_to(std::get<torch::Tensor>(value), device, true);
     } else if (std::holds_alternative<std::vector<torch::Tensor>>(value)) {
       for (auto& tensor : std::get<std::vector<torch::Tensor>>(value)) {
-        tensor = safe_to(tensor, target, !host_grid);
+        tensor = safe_to(tensor, device, true);
       }
     }
   }
@@ -70,12 +95,7 @@ void move_dict_to_device(MMDict& dict,
 }  // namespace
 
 void MMBatchData::to(const torch::Device& device) {
-  move_to(device, /*keep_vision_grid_on_host=*/false);
-}
-
-void MMBatchData::move_to(const torch::Device& device,
-                          bool keep_vision_grid_on_host) {
-  move_dict_to_device(data_, device, keep_vision_grid_on_host);
+  move_dict_to_device(data_, device);
 
   // Move per-item tensors (raw inputs and user-supplied embeddings) too. The
   // executor re-gathers inputs from per-item MMDataItem data() before running
@@ -85,39 +105,35 @@ void MMBatchData::move_to(const torch::Device& device,
   for (auto& mm_data : mm_datas_) {
     if (mm_data.hold<MMItemVec>()) {
       for (auto& item : mm_data.items<MMItemVec>()) {
-        move_dict_to_device(
-            item.mutable_data(), device, keep_vision_grid_on_host);
+        move_dict_to_device(item.mutable_data(), device);
       }
     } else if (mm_data.hold<MMDict>()) {
-      move_dict_to_device(
-          mm_data.items<MMDict>(), device, keep_vision_grid_on_host);
+      move_dict_to_device(mm_data.items<MMDict>(), device);
     }
   }
 }
 
 MMBatchData MMBatchData::to(const MMBatchData& mm_data,
                             const torch::Device& device) {
-  return to(mm_data, device, /*keep_vision_grid_on_host=*/false);
-}
-
-MMBatchData MMBatchData::to(const MMBatchData& mm_data,
-                            const torch::Device& device,
-                            bool keep_vision_grid_on_host) {
   MMBatchData new_mm_data = mm_data;
-  new_mm_data.move_to(device, keep_vision_grid_on_host);
+  new_mm_data.to(device);
   return new_mm_data;
 }
 
-void MMBatchData::batch(const std::vector<MMData>& mm_datas) {
+void MMBatchData::batch(std::vector<MMData> mm_datas,
+                        bool materialize_tensors) {
   mm_datas_ = std::move(mm_datas);
   CollectMMDataTensorVisitor visitor;
   this->foreach (static_cast<MMData::IVisitor&>(visitor));
 
   MMDict dict;
-  for (const auto& pair : visitor.datas_) {
+  for (auto& pair : visitor.datas_) {
     torch::Tensor tar;
-    if (safe_concat(pair.second, tar)) {
-      dict[pair.first] = tar;
+    const bool concatenated = materialize_tensors
+                                  ? safe_concat(pair.second, tar)
+                                  : concat_metadata(pair.second, tar);
+    if (concatenated) {
+      dict[pair.first] = std::move(tar);
     } else {
       dict[pair.first] = std::move(pair.second);
     }
@@ -252,10 +268,13 @@ std::optional<xllm::MMDict> proto_to_mmdict(const ProtoMap& pb_dict) {
 }
 
 bool mmitem_state_to_proto(const xllm::MMItemState& cpp_state,
-                           proto::MMItemState* pb_state) {
+                           proto::MMItemState* pb_state,
+                           bool include_tensors) {
+  pb_state->Clear();
+  pb_state->set_mm_token_num(cpp_state.mm_token_num());
   pb_state->set_token_pos_offset(cpp_state.token_pos().offset);
   pb_state->set_token_pos_length(cpp_state.token_pos().length);
-  if (cpp_state.mm_token_mask().defined() &&
+  if (include_tensors && cpp_state.mm_token_mask().defined() &&
       !util::torch_to_proto(cpp_state.mm_token_mask(),
                             pb_state->mutable_mm_token_mask())) {
     LOG(ERROR) << "Failed to convert MMItemState mm_token_mask";
@@ -276,6 +295,7 @@ bool proto_to_mmitem_state(const proto::MMItemState& pb_state,
     return false;
   }
 
+  cpp_state->mutable_mm_token_num() = pb_state.mm_token_num();
   cpp_state->mutable_token_pos().offset = pb_state.token_pos_offset();
   cpp_state->mutable_token_pos().length = pb_state.token_pos_length();
 
@@ -310,20 +330,26 @@ bool proto_to_mmitem_state(const proto::MMItemState& pb_state,
   return true;
 }
 
+}  // namespace
+
 bool mmdata_item_to_proto(const xllm::MMDataItem& cpp_item,
-                          proto::MMDataItem* pb_item) {
+                          proto::MMDataItem* pb_item,
+                          bool include_tensors) {
   if (!pb_item) {
     LOG(ERROR) << "PB MMDataItem pointer is null";
     return false;
   }
 
+  pb_item->Clear();
   pb_item->set_type(cpp_item.type());
   pb_item->set_seq_index(cpp_item.state().seq_index());
-  if (!mmdict_to_proto(cpp_item.data(), pb_item->mutable_dict())) {
+  if (include_tensors &&
+      !mmdict_to_proto(cpp_item.data(), pb_item->mutable_dict())) {
     LOG(ERROR) << "Failed to convert MMDataItem dict";
     return false;
   }
-  if (!mmitem_state_to_proto(cpp_item.state(), pb_item->mutable_state())) {
+  if (!mmitem_state_to_proto(
+          cpp_item.state(), pb_item->mutable_state(), include_tensors)) {
     LOG(ERROR) << "Failed to convert MMDataItem state";
     return false;
   }
@@ -340,7 +366,8 @@ std::optional<xllm::MMDataItem> proto_to_mmdata_item(
   }
 
   xllm::MMType type{static_cast<xllm::MMType::Value>(pb_item.type())};
-  xllm::MMDataItem cpp_item(type, std::move(*dict_opt));
+  xllm::MMDataItem cpp_item(type);
+  cpp_item.mutable_data() = std::move(*dict_opt);
   cpp_item.mutable_state().mutable_seq_index() = pb_item.seq_index();
   if (!proto_to_mmitem_state(pb_item.state(), &cpp_item.mutable_state())) {
     return std::nullopt;
@@ -350,27 +377,30 @@ std::optional<xllm::MMDataItem> proto_to_mmdata_item(
 }
 
 bool mmdata_entry_to_proto(const xllm::MMData& cpp_entry,
-                           proto::MMDataEntry* pb_entry) {
+                           proto::MMDataEntry* pb_entry,
+                           bool include_tensors) {
   if (!pb_entry) {
     LOG(ERROR) << "PB MMDataEntry pointer is null";
     return false;
   }
 
+  pb_entry->Clear();
   pb_entry->set_type(cpp_entry.type());
   if (cpp_entry.hold<xllm::MMItemVec>()) {
     pb_entry->set_is_item_vec(true);
     const auto& cpp_items = cpp_entry.items<xllm::MMItemVec>();
     pb_entry->mutable_items()->Reserve(cpp_items.size());
     for (const auto& cpp_item : cpp_items) {
-      if (!mmdata_item_to_proto(cpp_item, pb_entry->add_items())) {
+      if (!mmdata_item_to_proto(
+              cpp_item, pb_entry->add_items(), include_tensors)) {
         LOG(ERROR) << "Failed to convert MMDataEntry item";
         return false;
       }
     }
   } else if (cpp_entry.hold<xllm::MMDict>()) {
     pb_entry->set_is_item_vec(false);
-    if (!mmdict_to_proto(cpp_entry.items<xllm::MMDict>(),
-                         pb_entry->mutable_dict())) {
+    if (include_tensors && !mmdict_to_proto(cpp_entry.items<xllm::MMDict>(),
+                                            pb_entry->mutable_dict())) {
       LOG(ERROR) << "Failed to convert MMDataEntry dict";
       return false;
     }
@@ -405,7 +435,6 @@ std::optional<xllm::MMData> proto_to_mmdata_entry(
   }
   return xllm::MMData(pb_entry.type(), std::move(*dict_opt));
 }
-}  // namespace
 
 bool mmdata_to_proto(const xllm::MMBatchData& cpp_mmdata,
                      proto::MMData* pb_mmdata) {
@@ -420,15 +449,12 @@ bool mmdata_to_proto(const xllm::MMBatchData& cpp_mmdata,
 
   pb_mmdata->Clear();
   pb_mmdata->set_type(cpp_mmdata.type());
-  const auto& cpp_entries = cpp_mmdata.mm_data_vec();
-  if (cpp_entries.empty()) {
-    if (!mmdict_to_proto(cpp_mmdata.data(), pb_mmdata->mutable_dict())) {
-      LOG(ERROR) << "Failed to convert MMBatchData dict";
-      return false;
-    }
-    return true;
+  if (!mmdict_to_proto(cpp_mmdata.data(), pb_mmdata->mutable_dict())) {
+    LOG(ERROR) << "Failed to convert MMBatchData dict";
+    return false;
   }
 
+  const auto& cpp_entries = cpp_mmdata.mm_data_vec();
   pb_mmdata->mutable_entries()->Reserve(cpp_entries.size());
   for (const auto& cpp_entry : cpp_entries) {
     if (!mmdata_entry_to_proto(cpp_entry, pb_mmdata->add_entries())) {
@@ -480,6 +506,25 @@ bool proto_to_mmdata(const proto::MMData& pb_mmdata,
   }
 
   return true;
+}
+
+bool media_metadata_to_proto(const MMDataItem& item,
+                             proto::MMDataItem* metadata) {
+  if (metadata == nullptr) {
+    return false;
+  }
+  const auto grid = item.get<torch::Tensor>("image_grid_thw");
+  if (!grid) {
+    return false;
+  }
+  metadata->Clear();
+  metadata->set_type(item.type());
+  metadata->set_seq_index(item.state().seq_index());
+  metadata->mutable_state()->set_schedule_data_key(
+      item.state().schedule_data().key.data, XXH3_128BITS_HASH_VALUE_LEN);
+  return util::torch_to_proto(
+      *grid,
+      (*metadata->mutable_dict())["image_grid_thw"].mutable_single_tensor());
 }
 
 }  // namespace xllm

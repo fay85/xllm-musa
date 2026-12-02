@@ -16,13 +16,12 @@ limitations under the License.
 #include "core/layers/musa/pcp_context.h"
 
 #include <glog/logging.h>
+#include <musa_runtime_api.h>
 
 #include <algorithm>
-#include <atomic>
-#include <cstdlib>
+#include <array>
 #include <cmath>
 #include <limits>
-#include <numeric>
 #include <utility>
 
 #include "core/common/types.h"
@@ -30,58 +29,22 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
-#include "core/kernels/musa/global_capture_instance.h"
 #include "core/kernels/ops_api.h"
 #include "core/util/env_var.h"
+#include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::layer::musa_pcp {
 namespace {
-
-thread_local BucketInputs* active_bucket_inputs = nullptr;
-thread_local const std::vector<int32_t>* active_single_checkpoint_slots = nullptr;
-std::atomic<bool> active_single_checkpoint_warmup{false};
 
 // Splits land on the 256-row tile of the FP8 prefill GEMMs, where a partial
 // tile costs a full one. That also keeps the 64-row Mate GDN chunk partition
 // of the unsplit prompt.
 constexpr int32_t kRowAlignment = 256;
-// Multi-sequence PCP splits each sequence on a 64-token Mate GDN chunk boundary
-// so the chunked recurrence across rank 0 and rank 1 matches an unsplit prompt.
-constexpr int32_t kBatchRowAlignment = 64;
-constexpr int32_t kMinBatchSeqRows = 128;
-constexpr int32_t kMinBatchTailRows = 32;
-constexpr int32_t kDefaultConvStateLen = 3;
 // Handoffs pair the first rank with the second as broadcasts.
 constexpr int32_t kSupportedCpSize = 2;
-// Prefill cost of a rank relative to its per-row projection and MLP cost:
-// causal attention over (query, key) pairs, whose keys include the rows
-// already in the cache, and writing the K/V rows of the other rank into its
-// cache. Measured for Qwen3.8 FP8 on MTT S5000.
-constexpr double kDefaultAttentionCostPerPair = 4.8e-6;
-constexpr double kOtherRankKvCostPerRow = 0.04;
-
-double attention_cost_per_pair() {
-  static const double cost = []() {
-    const char* env = std::getenv("XLLM_MUSA_PCP_ATTN_COST_PER_PAIR");
-    if (env != nullptr && env[0] != '\0') {
-      char* end = nullptr;
-      const double parsed = std::strtod(env, &end);
-      if (end != env && parsed > 0.0) {
-        return parsed;
-      }
-    }
-    return kDefaultAttentionCostPerPair;
-  }();
-  return cost;
-}
-
 bool pcp_enabled() {
   static const bool enabled = util::get_bool_env("XLLM_MUSA_PCP", true);
   return enabled;
-}
-
-bool pcp_multibatch_enabled() {
-  return util::get_bool_env("XLLM_MUSA_PCP_MULTIBATCH", true);
 }
 
 int32_t num_ranks(const Context& context) {
@@ -102,8 +65,8 @@ double rank_cost(int32_t begin,
   const double first_keys = static_cast<double>(history_rows) + begin;
   const double last_keys = static_cast<double>(history_rows) + end;
   const double pairs = 0.5 * (last_keys * last_keys - first_keys * first_keys);
-  return rows + attention_cost_per_pair() * pairs +
-         kOtherRankKvCostPerRow * other_rank_kv_rows;
+  const std::array<double, 2>& costs = util::get_musa_pcp_costs();
+  return rows + costs[0] * pairs + costs[1] * other_rank_kv_rows;
 }
 
 // Returns the aligned row count of the first rank that best balances both
@@ -112,13 +75,10 @@ double rank_cost(int32_t begin,
 // of the second after the layers only when the final state is replicated.
 int32_t balanced_first_rows(int32_t num_rows,
                             int32_t history_rows,
-                            bool replicate_final_state,
-                            int32_t alignment = kRowAlignment,
-                            int32_t min_second_rows = 1) {
+                            bool replicate_final_state) {
   int32_t best_rows = 0;
   double best_gap = std::numeric_limits<double>::max();
-  for (int32_t rows = alignment; rows + min_second_rows <= num_rows;
-       rows += alignment) {
+  for (int32_t rows = kRowAlignment; rows < num_rows; rows += kRowAlignment) {
     const int32_t second_rows = num_rows - rows;
     const double first_cost = rank_cost(
         /*begin=*/0,
@@ -137,9 +97,6 @@ int32_t balanced_first_rows(int32_t num_rows,
 }
 
 torch::Tensor slots_of(const Context& context, int32_t rank) {
-  if (context.is_batch) {
-    return rank == 0 ? context.rank0_slot_mapping : context.rank1_slot_mapping;
-  }
   return context.global_slot_mapping.narrow(
       /*dim=*/0,
       /*start=*/context.row_offsets[rank],
@@ -159,22 +116,37 @@ bool pcp_custom_dtype(const torch::Tensor& tensor) {
 }
 
 bool pcp_custom_ar_requested() {
+  // Cached: the env read happens once.
   static const bool enabled =
       util::get_bool_env("XLLM_MUSA_PCP_CUSTOM_AR", false);
   return enabled;
+}
+
+// Both finish paths hold async MCCL sends (broadcast_rows' root branch) alive
+// through in_flight_sends / in_flight_send_works. Join them before releasing
+// the source tensors: otherwise the caching allocator may reuse that memory
+// while the broadcast is still reading it (use-after-free). gather_rows'
+// allgather is not a substitute -- it waits only its own work on this rank and
+// does not guarantee the earlier per-layer broadcasts completed here.
+void wait_in_flight_sends(Context& context) {
+  for (auto& work : context.in_flight_send_works) {
+    if (work.defined()) {
+      work->wait();
+    }
+  }
+  context.in_flight_send_works.clear();
+  context.in_flight_sends.clear();
 }
 
 // CP=2 broadcast and allgather, expressed as a sum all-reduce. Chunks stay
 // inside the 8MiB custom-allreduce buffer. Both ranks must call together.
 std::optional<torch::Tensor> custom_sum(torch::Tensor input,
                                         ProcessGroup* group) {
-  if (group == nullptr || !pcp_custom_ar_requested() ||
-      !musa_custom_allreduce_enabled(group) || !pcp_custom_dtype(input)) {
-    return std::nullopt;
-  }
+  CHECK(pcp_custom_dtype(input))
+      << "PCP custom all-reduce input is not a supported compute dtype";
   input = input.contiguous();
   const int64_t elem = static_cast<int64_t>(input.element_size());
-  constexpr int64_t kMaxBytes = 8 * 1024 * 1024;
+  constexpr int64_t kMaxBytes = kMusaCustomArMaxBytes;
   int64_t align_elems = 1;
   while (align_elems < 16 && (align_elems * elem) % 16 != 0) {
     ++align_elems;
@@ -213,8 +185,7 @@ std::optional<torch::Tensor> custom_sum(torch::Tensor input,
 bool custom_broadcast(torch::Tensor& rows,
                       int32_t root_rank,
                       Context& context) {
-  if (!pcp_custom_ar_requested() || !pcp_custom_dtype(rows) ||
-      !musa_custom_allreduce_enabled(context.cp_group)) {
+  if (!context.use_custom_ar) {
     return false;
   }
   const bool root = context.cp_rank == root_rank;
@@ -227,8 +198,11 @@ bool custom_broadcast(torch::Tensor& rows,
   if (!root) {
     rows.copy_(*reduced);
   }
-  context.in_flight_sends.push_back(input);
-  context.in_flight_sends.push_back(*reduced);
+  // The custom path only runs eager (Context::use_custom_ar is fixed for an
+  // eager CP prefill),
+  // and every consume of `input`/`reduced` is a same-stream memcpy / copy_
+  // that the caching allocator orders against this stream, so they need no
+  // keep-alive. The cross-stream keep-alive stays in the MCCL branch below.
   LOG_FIRST_N(INFO, 1) << "[PCP_CUSTOM_AR] broadcast"
                        << " root=" << root_rank << " bytes=" << rows.nbytes();
   return true;
@@ -282,360 +256,6 @@ void write_kv_rows(const torch::Tensor& kv_rows,
 
 }  // namespace
 
-std::vector<int32_t> multibatch_front_lens(
-    const std::vector<int32_t>& q_seq_lens,
-    const std::vector<int32_t>& kv_seq_lens,
-    bool is_prefill,
-    bool lengths_are_cumulative) {
-  if (lengths_are_cumulative) {
-    if (q_seq_lens.size() < 3 || q_seq_lens.size() != kv_seq_lens.size() ||
-        q_seq_lens.front() != 0 || kv_seq_lens.front() != 0) {
-      return {};
-    }
-    std::vector<int32_t> queries;
-    std::vector<int32_t> keys;
-    queries.reserve(q_seq_lens.size() - 1);
-    keys.reserve(kv_seq_lens.size() - 1);
-    for (size_t b = 1; b < q_seq_lens.size(); ++b) {
-      queries.emplace_back(q_seq_lens[b] - q_seq_lens[b - 1]);
-      keys.emplace_back(kv_seq_lens[b] - kv_seq_lens[b - 1]);
-    }
-    return multibatch_front_lens(queries, keys, is_prefill);
-  }
-  if (!pcp_multibatch_enabled() || q_seq_lens.size() < 2 ||
-      q_seq_lens.size() != kv_seq_lens.size()) {
-    return {};
-  }
-  const int32_t max_chunk =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  bool all_single_chunk = is_prefill;
-  for (size_t b = 0; b < q_seq_lens.size(); ++b) {
-    if (q_seq_lens[b] < kMinBatchSeqRows || kv_seq_lens[b] < q_seq_lens[b]) {
-      return {};
-    }
-    all_single_chunk = all_single_chunk && kv_seq_lens[b] == q_seq_lens[b] &&
-                       (max_chunk <= 0 || q_seq_lens[b] < max_chunk);
-  }
-  const bool replicate_final_state =
-      InstanceRole(::xllm::DisaggPDConfig::get_instance().instance_role()) !=
-          InstanceRole::PREFILL ||
-      KVCacheConfig::get_instance().enable_prefix_cache() || !all_single_chunk;
-  std::vector<int32_t> front_lens;
-  front_lens.reserve(q_seq_lens.size());
-  for (size_t b = 0; b < q_seq_lens.size(); ++b) {
-    const int32_t front = balanced_first_rows(q_seq_lens[b],
-                                              kv_seq_lens[b] - q_seq_lens[b],
-                                              replicate_final_state,
-                                              kBatchRowAlignment,
-                                              kMinBatchTailRows);
-    if (front < kDefaultConvStateLen ||
-        q_seq_lens[b] - front < kDefaultConvStateLen) {
-      return {};
-    }
-    front_lens.emplace_back(front);
-  }
-  if (util::get_bool_env("XLLM_MUSA_PCP_LOCAL_TOKEN_BUCKET", false)) {
-    const int32_t stride = static_cast<int32_t>(
-        util::get_int_env("XLLM_MUSA_PCP_LOCAL_TOKEN_STRIDE", 1024));
-    if (stride > 0 && stride % kBatchRowAlignment == 0) {
-      const int64_t total = std::accumulate(
-          q_seq_lens.begin(), q_seq_lens.end(), int64_t{0});
-      int64_t first = std::accumulate(
-          front_lens.begin(), front_lens.end(), int64_t{0});
-      const int64_t min_local_cap =
-          ((total + 2 * static_cast<int64_t>(stride) - 1) /
-           (2 * static_cast<int64_t>(stride))) *
-          static_cast<int64_t>(stride);
-      const int32_t min_front =
-          std::max(kBatchRowAlignment, kDefaultConvStateLen);
-      const int32_t min_back =
-          std::max(kMinBatchTailRows, kDefaultConvStateLen);
-      while (first > min_local_cap) {
-        size_t best_idx = front_lens.size();
-        int32_t best_slack = 0;
-        for (size_t b = 0; b < front_lens.size(); ++b) {
-          const int32_t slack = front_lens[b] - min_front;
-          if (slack >= kBatchRowAlignment && slack > best_slack) {
-            best_slack = slack;
-            best_idx = b;
-          }
-        }
-        if (best_idx == front_lens.size()) {
-          break;
-        }
-        front_lens[best_idx] -= kBatchRowAlignment;
-        first -= kBatchRowAlignment;
-      }
-      while (total - first > min_local_cap) {
-        size_t best_idx = front_lens.size();
-        int32_t best_slack = 0;
-        for (size_t b = 0; b < front_lens.size(); ++b) {
-          const int32_t back = q_seq_lens[b] - front_lens[b];
-          const int32_t slack = back - min_back;
-          if (slack >= kBatchRowAlignment && slack > best_slack) {
-            best_slack = slack;
-            best_idx = b;
-          }
-        }
-        if (best_idx == front_lens.size()) {
-          break;
-        }
-        front_lens[best_idx] += kBatchRowAlignment;
-        first += kBatchRowAlignment;
-      }
-    }
-  }
-  return front_lens;
-}
-
-std::vector<int32_t> multibatch_bucket_capacities(
-    const std::vector<int32_t>& q_seq_lens,
-    const std::vector<int32_t>& kv_seq_lens,
-    bool is_prefill,
-    int32_t stride,
-    int64_t max_tokens,
-    bool lengths_are_cumulative) {
-  if (stride <= 0 || stride % kBatchRowAlignment != 0) {
-    return {};
-  }
-  const std::vector<int32_t> front = multibatch_front_lens(
-      q_seq_lens, kv_seq_lens, is_prefill, lengths_are_cumulative);
-  if (front.empty()) {
-    return {};
-  }
-  const int64_t total =
-      lengths_are_cumulative
-          ? q_seq_lens.back()
-          : std::accumulate(q_seq_lens.begin(), q_seq_lens.end(), int64_t{0});
-  const int64_t first = std::accumulate(front.begin(), front.end(), int64_t{0});
-  const int64_t first_capacity = (first + stride - 1) / stride * stride;
-  const int64_t second_capacity =
-      (total - first + stride - 1) / stride * stride;
-  const int64_t local_capacity = std::max(first_capacity, second_capacity);
-  if (2 * local_capacity > max_tokens ||
-      2 * local_capacity > std::numeric_limits<int32_t>::max()) {
-    return {};
-  }
-  return {static_cast<int32_t>(local_capacity),
-          static_cast<int32_t>(local_capacity)};
-}
-
-void update_bucket_inputs(BucketInputs& inputs,
-                          const std::vector<int32_t>& queries,
-                          const std::vector<int32_t>& keys,
-                          bool is_prefill) {
-  CHECK_EQ(queries.size(), static_cast<size_t>(inputs.batch_size));
-  const std::vector<int32_t> front =
-      multibatch_front_lens(queries, keys, is_prefill);
-  CHECK_EQ(front.size(), queries.size());
-  inputs.front_lens = front;
-  inputs.back_lens.resize(queries.size());
-  inputs.kv_lens = keys;
-  inputs.any_history = false;
-  const int64_t capacity = inputs.rank0_capacity + inputs.rank1_capacity;
-  const int64_t total =
-      std::accumulate(queries.begin(), queries.end(), int64_t{0});
-  const int64_t count = inputs.batch_size;
-  std::vector<int64_t> indices(static_cast<size_t>(2 * capacity + 3 * count),
-                               0);
-  int64_t* rank0 = indices.data();
-  int64_t* rank1 = rank0 + inputs.rank0_capacity;
-  int64_t* unpermute = rank1 + inputs.rank1_capacity;
-  int64_t* conv = unpermute + capacity;
-  std::fill(rank0, rank0 + capacity, total < capacity ? total : 0);
-  const int64_t metadata_width = 4 * count + 2;
-  std::vector<int32_t> metadata(static_cast<size_t>(2 * metadata_width), 0);
-  int32_t global_offset = 0;
-  int32_t first_offset = 0;
-  int32_t second_offset = 0;
-  for (int32_t b = 0; b < inputs.batch_size; ++b) {
-    const int32_t first = front[b];
-    const int32_t second = queries[b] - first;
-    inputs.back_lens[b] = second;
-    inputs.any_history = inputs.any_history || keys[b] > queries[b];
-    CHECK_LE(first_offset + first, inputs.rank0_capacity);
-    CHECK_LE(second_offset + second, inputs.rank1_capacity);
-    for (int32_t t = 0; t < first; ++t) {
-      rank0[first_offset + t] = global_offset + t;
-      unpermute[global_offset + t] = first_offset + t;
-    }
-    for (int32_t t = 0; t < second; ++t) {
-      rank1[second_offset + t] = global_offset + first + t;
-      unpermute[global_offset + first + t] =
-          inputs.rank0_capacity + second_offset + t;
-    }
-    first_offset += first;
-    second_offset += second;
-    for (int32_t c = 0; c < kDefaultConvStateLen; ++c) {
-      conv[b * kDefaultConvStateLen + c] =
-          first_offset - kDefaultConvStateLen + c;
-    }
-    for (int32_t rank = 0; rank < kSupportedCpSize; ++rank) {
-      int32_t* data = metadata.data() + rank * metadata_width;
-      const int32_t query = rank == 0 ? first : second;
-      const int32_t key = rank == 0 ? keys[b] - queries[b] + first : keys[b];
-      data[b + 1] = data[b] + query;
-      data[count + 1 + b + 1] = data[count + 1 + b] + key;
-      data[2 * (count + 1) + b] = query;
-      data[2 * (count + 1) + count + b] = key;
-    }
-    global_offset += queries[b];
-  }
-  inputs.indices.copy_(torch::tensor(indices, torch::kLong));
-  inputs.metadata.copy_(torch::tensor(metadata, torch::kInt32));
-}
-
-std::shared_ptr<BucketInputs> make_bucket_inputs(
-    const std::vector<int32_t>& queries,
-    const std::vector<int32_t>& keys,
-    bool is_prefill,
-    const std::vector<int32_t>& capacities,
-    const torch::Device& device) {
-  CHECK_EQ(capacities.size(), 2u);
-  auto inputs = std::make_shared<BucketInputs>();
-  inputs->batch_size = static_cast<int32_t>(queries.size());
-  inputs->rank0_capacity = capacities[0];
-  inputs->rank1_capacity = capacities[1];
-  const int64_t capacity = capacities[0] + capacities[1];
-  const auto options =
-      torch::TensorOptions().dtype(torch::kLong).device(device);
-  inputs->indices =
-      torch::empty({2 * capacity + 3 * inputs->batch_size}, options);
-  inputs->metadata = torch::empty({2 * (4 * inputs->batch_size + 2)},
-                                  options.dtype(torch::kInt32));
-  update_bucket_inputs(*inputs, queries, keys, is_prefill);
-  return inputs;
-}
-
-BucketInputsScope::BucketInputsScope(BucketInputs* inputs)
-    : previous_(active_bucket_inputs) {
-  active_bucket_inputs = inputs;
-}
-
-BucketInputsScope::~BucketInputsScope() { active_bucket_inputs = previous_; }
-
-bool has_bucket_inputs() { return active_bucket_inputs != nullptr; }
-
-const BucketInputs* get_bucket_inputs() { return active_bucket_inputs; }
-
-namespace {
-
-void build_bucket_context(const AttentionMetadata& global,
-                          ProcessGroup* group,
-                          const BucketInputs& inputs,
-                          std::optional<Context>* context) {
-  Context& result = context->emplace();
-  result.cp_group = group;
-  result.cp_rank = group->rank();
-  result.batch_size = inputs.batch_size;
-  result.is_batch = true;
-  result.row_offsets = {
-      0, inputs.rank0_capacity, inputs.rank0_capacity + inputs.rank1_capacity};
-  result.max_rows = std::max(inputs.rank0_capacity, inputs.rank1_capacity);
-  result.replicate_final_state = true;
-  result.global_slot_mapping = global.slot_mapping;
-  const int64_t capacity = result.row_offsets.back();
-  result.rank0_row_indices = inputs.indices.narrow(0, 0, inputs.rank0_capacity);
-  result.rank1_row_indices =
-      inputs.indices.narrow(0, inputs.rank0_capacity, inputs.rank1_capacity);
-  result.unpermute_indices = inputs.indices.narrow(0, capacity, capacity);
-  result.conv_prefix_row_indices =
-      inputs.indices.narrow(0, 2 * capacity, 3 * inputs.batch_size);
-  int32_t end = 0;
-  result.rank0_seq_ends.reserve(inputs.front_lens.size());
-  for (const int32_t length : inputs.front_lens) {
-    end += length;
-    result.rank0_seq_ends.emplace_back(end);
-  }
-  result.rank0_slot_mapping =
-      global.slot_mapping.index_select(0, result.rank0_row_indices);
-  result.rank1_slot_mapping =
-      global.slot_mapping.index_select(0, result.rank1_row_indices);
-  AttentionMetadata& local = result.local_metadata;
-  local = global;
-  const int64_t count = inputs.batch_size;
-  const int64_t offset = result.cp_rank * (4 * count + 2);
-  local.q_cu_seq_lens = inputs.metadata.narrow(0, offset, count + 1);
-  local.kv_cu_seq_lens =
-      inputs.metadata.narrow(0, offset + count + 1, count + 1);
-  local.q_seq_lens = inputs.metadata.narrow(0, offset + 2 * (count + 1), count);
-  local.kv_seq_lens =
-      inputs.metadata.narrow(0, offset + 2 * (count + 1) + count, count);
-  local.q_seq_lens_vec =
-      result.cp_rank == 0 ? inputs.front_lens : inputs.back_lens;
-  local.kv_seq_lens_vec = inputs.kv_lens;
-  if (result.cp_rank == 0) {
-    for (int32_t b = 0; b < inputs.batch_size; ++b) {
-      local.kv_seq_lens_vec[b] -= inputs.back_lens[b];
-    }
-  }
-  local.slot_mapping = slots_of(result, result.cp_rank);
-  if (global.mrope_cos.defined()) {
-    local.mrope_cos = shard_rows(global.mrope_cos, result, 0);
-    local.mrope_sin = shard_rows(global.mrope_sin, result, 0);
-  }
-  local.max_query_len =
-      result.cp_rank == 0 ? inputs.rank0_capacity : inputs.rank1_capacity;
-  local.max_seq_len = global.block_table.defined()
-                          ? global.block_table.size(1) *
-                                KVCacheConfig::get_instance().block_size()
-                          : global.max_seq_len;
-  local.total_kv_len = std::accumulate(
-      local.kv_seq_lens_vec.begin(), local.kv_seq_lens_vec.end(), int64_t{0});
-  const bool continues =
-      result.cp_rank != 0 || inputs.any_history || global.is_chunked_prefill;
-  local.is_prefill = !continues;
-  local.is_chunked_prefill = continues;
-  local.has_initial_states =
-      result.cp_rank == 0
-          ? global.has_initial_states
-          : torch::ones({count},
-                        global.q_cu_seq_lens.options().dtype(torch::kBool));
-  local.fa3_metadata.fa3_scheduler_metadata = torch::Tensor();
-  local.pcp_context = &result;
-}
-
-}  // namespace
-
-int32_t single_prefill_front_rows(int32_t query_rows, int32_t history_rows) {
-  // Full chunks may hand these rank-local rows directly to the MTP draft.
-  // Its partition uses the live history. Smaller checkpoint buckets gather
-  // their output and can share one split across positive history lengths.
-  const int32_t max_chunk =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const int32_t split_history =
-      query_rows == max_chunk ? history_rows : (history_rows > 0 ? 64 : 0);
-  return balanced_first_rows(query_rows,
-                             split_history,
-                             /*replicate_final_state=*/true);
-}
-
-SingleCheckpointSlotsScope::SingleCheckpointSlotsScope(
-    const std::vector<int32_t>* slots)
-    : previous_(active_single_checkpoint_slots) {
-  active_single_checkpoint_slots = slots;
-}
-
-SingleCheckpointSlotsScope::~SingleCheckpointSlotsScope() {
-  active_single_checkpoint_slots = previous_;
-}
-
-const std::vector<int32_t>* single_checkpoint_slots() {
-  return active_single_checkpoint_slots;
-}
-
-SingleCheckpointWarmupScope::SingleCheckpointWarmupScope()
-    : previous_(active_single_checkpoint_warmup.exchange(
-          true, std::memory_order_acq_rel)) {}
-
-SingleCheckpointWarmupScope::~SingleCheckpointWarmupScope() {
-  active_single_checkpoint_warmup.store(previous_, std::memory_order_release);
-}
-
-bool in_single_checkpoint_warmup() {
-  return active_single_checkpoint_warmup.load(std::memory_order_acquire);
-}
-
 void build_context(const AttentionMetadata& global_metadata,
                    const ParallelArgs& parallel_args,
                    int32_t num_rows,
@@ -648,252 +268,8 @@ void build_context(const AttentionMetadata& global_metadata,
   }
   if (global_metadata.is_spec_verify || global_metadata.prefill_without_cache ||
       (!global_metadata.is_prefill && !global_metadata.is_chunked_prefill) ||
-      global_metadata.q_seq_lens_vec.empty() ||
-      global_metadata.q_seq_lens_vec.size() !=
-          global_metadata.kv_seq_lens_vec.size()) {
-    return;
-  }
-  if (active_bucket_inputs != nullptr) {
-    CHECK_EQ(num_rows,
-             active_bucket_inputs->rank0_capacity +
-                 active_bucket_inputs->rank1_capacity);
-    build_bucket_context(
-        global_metadata, cp_group, *active_bucket_inputs, context);
-    return;
-  }
-  const size_t num_seqs = global_metadata.q_seq_lens_vec.size();
-  if (num_seqs > 1) {
-    if (!pcp_multibatch_enabled()) {
-      return;
-    }
-    int64_t total_q_rows = 0;
-    std::vector<int32_t> history_vec(num_seqs, 0);
-    bool any_history = false;
-    for (size_t b = 0; b < num_seqs; ++b) {
-      const int32_t q_b = global_metadata.q_seq_lens_vec[b];
-      const int32_t kv_b = global_metadata.kv_seq_lens_vec[b];
-      const int32_t h_b = kv_b - q_b;
-      if (q_b < kMinBatchSeqRows || h_b < 0) {
-        return;
-      }
-      history_vec[b] = h_b;
-      any_history = any_history || (h_b > 0);
-      total_q_rows += q_b;
-    }
-    if (total_q_rows != static_cast<int64_t>(num_rows)) {
-      return;
-    }
-    const int32_t max_chunk =
-        SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-    bool all_single_chunk = global_metadata.is_prefill && !any_history;
-    if (all_single_chunk && max_chunk > 0) {
-      for (size_t b = 0; b < num_seqs; ++b) {
-        if (global_metadata.q_seq_lens_vec[b] >= max_chunk) {
-          all_single_chunk = false;
-          break;
-        }
-      }
-    }
-    const bool replicate_final_state =
-        InstanceRole(::xllm::DisaggPDConfig::get_instance().instance_role()) !=
-            InstanceRole::PREFILL ||
-        KVCacheConfig::get_instance().enable_prefix_cache() ||
-        !all_single_chunk;
-
-    const std::vector<int32_t> front_lens =
-        multibatch_front_lens(global_metadata.q_seq_lens_vec,
-                              global_metadata.kv_seq_lens_vec,
-                              global_metadata.is_prefill);
-    if (front_lens.empty()) {
-      return;
-    }
-    std::vector<int32_t> back_lens(num_seqs, 0);
-    int32_t total_front_rows = 0;
-    int32_t total_back_rows = 0;
-    for (size_t b = 0; b < num_seqs; ++b) {
-      const int32_t q_b = global_metadata.q_seq_lens_vec[b];
-      const int32_t f_b = front_lens[b];
-      back_lens[b] = q_b - f_b;
-      total_front_rows += f_b;
-      total_back_rows += (q_b - f_b);
-    }
-
-    Context& pcp_context = context->emplace();
-    pcp_context.cp_group = cp_group;
-    pcp_context.cp_rank = cp_group->rank();
-    pcp_context.batch_size = static_cast<int32_t>(num_seqs);
-    pcp_context.is_batch = true;
-    pcp_context.row_offsets = {
-        0, total_front_rows, total_front_rows + total_back_rows};
-    pcp_context.max_rows = std::max(total_front_rows, total_back_rows);
-    pcp_context.replicate_final_state = replicate_final_state;
-    pcp_context.global_slot_mapping = global_metadata.slot_mapping;
-    pcp_context.rank0_seq_ends.reserve(num_seqs);
-
-    // Pack all int64 permutation/index vectors into a single H2D copy.
-    const int64_t total_rows_i64 =
-        static_cast<int64_t>(total_front_rows + total_back_rows);
-    const int64_t conv_idx_count =
-        static_cast<int64_t>(num_seqs) * kDefaultConvStateLen;
-    std::vector<int64_t> idx_bundle;
-    idx_bundle.resize(static_cast<size_t>(2 * total_rows_i64 + conv_idx_count));
-    int64_t* r0_ptr = idx_bundle.data();
-    int64_t* r1_ptr = r0_ptr + total_front_rows;
-    int64_t* unperm_ptr = r1_ptr + total_back_rows;
-    int64_t* conv_ptr = unperm_ptr + total_rows_i64;
-
-    int32_t global_off = 0;
-    int32_t r0_off = 0;
-    int32_t r1_off = 0;
-    for (size_t b = 0; b < num_seqs; ++b) {
-      const int32_t q_b = global_metadata.q_seq_lens_vec[b];
-      const int32_t f_b = front_lens[b];
-      const int32_t r_b = back_lens[b];
-      for (int32_t t = 0; t < f_b; ++t) {
-        r0_ptr[r0_off + t] = global_off + t;
-        unperm_ptr[global_off + t] = r0_off + t;
-      }
-      r0_off += f_b;
-      pcp_context.rank0_seq_ends.push_back(r0_off);
-      for (int32_t c = 0; c < kDefaultConvStateLen; ++c) {
-        conv_ptr[b * kDefaultConvStateLen + c] =
-            r0_off - kDefaultConvStateLen + c;
-      }
-      for (int32_t t = 0; t < r_b; ++t) {
-        r1_ptr[r1_off + t] = global_off + f_b + t;
-        unperm_ptr[global_off + f_b + t] = total_front_rows + r1_off + t;
-      }
-      r1_off += r_b;
-      global_off += q_b;
-    }
-
-    const torch::Device device = global_metadata.q_cu_seq_lens.device();
-    torch::Tensor idx_device =
-        runtime::musa::GlobalCaptureInstance::get_instance().upload_constant(
-            torch::tensor(idx_bundle,
-                          torch::TensorOptions().dtype(torch::kLong)),
-            device);
-    pcp_context.rank0_row_indices =
-        idx_device.narrow(/*dim=*/0, /*start=*/0, /*length=*/total_front_rows);
-    pcp_context.rank1_row_indices = idx_device.narrow(
-        /*dim=*/0, /*start=*/total_front_rows, /*length=*/total_back_rows);
-    pcp_context.unpermute_indices = idx_device.narrow(
-        /*dim=*/0, /*start=*/total_rows_i64, /*length=*/total_rows_i64);
-    pcp_context.conv_prefix_row_indices =
-        idx_device.narrow(/*dim=*/0,
-                          /*start=*/2 * total_rows_i64,
-                          /*length=*/conv_idx_count);
-
-    if (global_metadata.slot_mapping.defined()) {
-      const torch::Device slot_dev = global_metadata.slot_mapping.device();
-      const torch::Tensor r0_slot_idx =
-          slot_dev == device ? pcp_context.rank0_row_indices
-                             : pcp_context.rank0_row_indices.to(slot_dev);
-      const torch::Tensor r1_slot_idx =
-          slot_dev == device ? pcp_context.rank1_row_indices
-                             : pcp_context.rank1_row_indices.to(slot_dev);
-      pcp_context.rank0_slot_mapping =
-          global_metadata.slot_mapping.index_select(/*dim=*/0, r0_slot_idx);
-      pcp_context.rank1_slot_mapping =
-          global_metadata.slot_mapping.index_select(/*dim=*/0, r1_slot_idx);
-    }
-
-    const bool is_rank0 = (pcp_context.cp_rank == 0);
-    const std::vector<int32_t>& local_q_vec = is_rank0 ? front_lens : back_lens;
-    std::vector<int32_t> local_kv_vec(num_seqs, 0);
-    int32_t max_q_len = 0;
-    int32_t max_kv_len = 0;
-    int64_t total_kv_len = 0;
-
-    // Pack [q_cu (B+1) | kv_cu (B+1) | q_lens (B) | kv_lens (B)] into one H2D.
-    const int64_t b_i64 = static_cast<int64_t>(num_seqs);
-    std::vector<int32_t> meta_i32(static_cast<size_t>(4 * b_i64 + 2), 0);
-    int32_t* q_cu_ptr = meta_i32.data();
-    int32_t* kv_cu_ptr = q_cu_ptr + (b_i64 + 1);
-    int32_t* q_len_ptr = kv_cu_ptr + (b_i64 + 1);
-    int32_t* kv_len_ptr = q_len_ptr + b_i64;
-    for (size_t b = 0; b < num_seqs; ++b) {
-      const int32_t q_b = local_q_vec[b];
-      const int32_t kv_b = is_rank0 ? (history_vec[b] + front_lens[b])
-                                    : global_metadata.kv_seq_lens_vec[b];
-      local_kv_vec[b] = kv_b;
-      q_cu_ptr[b + 1] = q_cu_ptr[b] + q_b;
-      kv_cu_ptr[b + 1] = kv_cu_ptr[b] + kv_b;
-      q_len_ptr[b] = q_b;
-      kv_len_ptr[b] = kv_b;
-      max_q_len = std::max(max_q_len, q_b);
-      max_kv_len = std::max(max_kv_len, kv_b);
-      total_kv_len += kv_b;
-    }
-    torch::Tensor meta_device =
-        runtime::musa::GlobalCaptureInstance::get_instance().upload_constant(
-            torch::tensor(meta_i32,
-                          torch::TensorOptions().dtype(torch::kInt32)),
-            device);
-
-    AttentionMetadata& local = pcp_context.local_metadata;
-    local = global_metadata;
-    local.q_cu_seq_lens =
-        meta_device.narrow(/*dim=*/0, /*start=*/0, /*length=*/b_i64 + 1);
-    local.kv_cu_seq_lens = meta_device.narrow(
-        /*dim=*/0, /*start=*/b_i64 + 1, /*length=*/b_i64 + 1);
-    if (global_metadata.q_seq_lens.defined()) {
-      local.q_seq_lens = meta_device.narrow(
-          /*dim=*/0, /*start=*/2 * (b_i64 + 1), /*length=*/b_i64);
-    }
-    if (global_metadata.kv_seq_lens.defined()) {
-      local.kv_seq_lens = meta_device.narrow(
-          /*dim=*/0, /*start=*/2 * (b_i64 + 1) + b_i64, /*length=*/b_i64);
-    }
-    const bool capturing =
-        xllm::runtime::musa::GlobalCaptureInstance::get_instance().is_capturing();
-    if (capturing) {
-      if (is_rank0) {
-        local.kv_cu_seq_lens = global_metadata.kv_cu_seq_lens -
-                               global_metadata.q_cu_seq_lens +
-                               local.q_cu_seq_lens;
-        if (global_metadata.kv_seq_lens.defined() &&
-            global_metadata.q_seq_lens.defined()) {
-          local.kv_seq_lens = global_metadata.kv_seq_lens -
-                              global_metadata.q_seq_lens + local.q_seq_lens;
-        }
-      } else {
-        local.kv_cu_seq_lens = global_metadata.kv_cu_seq_lens;
-        local.kv_seq_lens = global_metadata.kv_seq_lens;
-      }
-    }
-    local.q_seq_lens_vec = local_q_vec;
-    local.kv_seq_lens_vec = std::move(local_kv_vec);
-    if (global_metadata.slot_mapping.defined()) {
-      local.slot_mapping = slots_of(pcp_context, pcp_context.cp_rank);
-    }
-    if (global_metadata.mrope_cos.defined()) {
-      local.mrope_cos =
-          shard_rows(global_metadata.mrope_cos, pcp_context, /*dim=*/0);
-      local.mrope_sin =
-          shard_rows(global_metadata.mrope_sin, pcp_context, /*dim=*/0);
-    }
-    local.max_query_len = max_q_len;
-    local.max_seq_len =
-        capturing && global_metadata.block_table.defined()
-            ? global_metadata.block_table.size(/*dim=*/1) *
-                  static_cast<int64_t>(
-                      KVCacheConfig::get_instance().block_size())
-            : max_kv_len;
-    local.total_kv_len = total_kv_len;
-    const bool continues_rows =
-        !is_rank0 || any_history || global_metadata.is_chunked_prefill;
-    local.is_prefill = !continues_rows;
-    local.is_chunked_prefill = continues_rows;
-    local.has_initial_states =
-        !is_rank0
-            ? torch::full(
-                  {pcp_context.batch_size},
-                  /*fill_value=*/true,
-                  torch::TensorOptions().dtype(torch::kBool).device(device))
-            : global_metadata.has_initial_states;
-    local.fa3_metadata.fa3_scheduler_metadata = torch::Tensor();
-    local.pcp_context = &pcp_context;
+      global_metadata.q_seq_lens_vec.size() != 1 ||
+      global_metadata.kv_seq_lens_vec.size() != 1) {
     return;
   }
   // Rows already in the cache: a prefix-cache hit or earlier prompt chunks.
@@ -915,16 +291,22 @@ void build_context(const AttentionMetadata& global_metadata,
       KVCacheConfig::get_instance().enable_prefix_cache() ||
       !single_chunk_prompt;
   const int32_t first_rows =
-      active_single_checkpoint_slots != nullptr
-          ? single_prefill_front_rows(num_rows, history_rows)
-          : balanced_first_rows(num_rows, history_rows, replicate_final_state);
+      balanced_first_rows(num_rows, history_rows, replicate_final_state);
   if (first_rows == 0) {
     return;
   }
 
   Context& pcp_context = context->emplace();
+  VLOG(2) << "MUSA_PCP cp_rank=" << cp_group->rank() << " num_rows=" << num_rows
+          << " first_rows=" << first_rows << " replicate_final_state="
+          << static_cast<int>(replicate_final_state);
   pcp_context.cp_group = cp_group;
   pcp_context.cp_rank = cp_group->rank();
+  // Both inputs are already cross-rank consensus and CP prefill is eager,
+  // so every rank computes the same value; the collective sites read this
+  // instead of re-deriving it from per-call tensor/capture state.
+  pcp_context.use_custom_ar =
+      pcp_custom_ar_requested() && musa_custom_allreduce_enabled(cp_group);
   pcp_context.row_offsets = {0, first_rows, num_rows};
   pcp_context.max_rows = std::max(first_rows, num_rows - first_rows);
   pcp_context.replicate_final_state = replicate_final_state;
@@ -971,12 +353,15 @@ void build_context(const AttentionMetadata& global_metadata,
   }
   local.max_query_len = q_len;
   // A chunked graph replays any history, so its key length bound is the
-  // block-table capacity.
+  // block-table capacity. A single-chunk prompt still carries any cached
+  // prefix, so its key length is the history plus this rank's rows; the FA3
+  // prefill scheduler takes max_seq_len as max_seqlen_k and would skip the
+  // prefix KV tiles if it only saw `end`.
   local.max_seq_len =
       global_metadata.is_chunked_prefill
           ? global_metadata.block_table.size(/*dim=*/1) *
                 static_cast<int64_t>(KVCacheConfig::get_instance().block_size())
-          : end;
+          : history_rows + end;
   local.total_kv_len = history_rows + end;
   local.is_prefill = !continues_rows;
   local.is_chunked_prefill = continues_rows;
@@ -988,15 +373,10 @@ void build_context(const AttentionMetadata& global_metadata,
                 : global_metadata.has_initial_states;
   local.fa3_metadata.fa3_scheduler_metadata = torch::Tensor();
   local.pcp_context = &pcp_context;
-}
-
-void join_pending_sends(Context& context) {
-  for (auto& work : context.in_flight_send_works) {
-    if (work.defined()) {
-      work->wait();
-    }
-  }
-  context.in_flight_send_works.clear();
+  // A PCP prefill writes each layer's K/V rows in musa_pcp::exchange_kv()
+  // before its attention forward, so mark the cache pre-written once here
+  // instead of copying the metadata per layer just to flip this flag.
+  local.kv_cache_written = true;
 }
 
 bool receives_prefix_state(const Context& context) {
@@ -1006,16 +386,6 @@ bool receives_prefix_state(const Context& context) {
 torch::Tensor shard_rows(const torch::Tensor& global,
                          const Context& context,
                          int64_t dim) {
-  if (context.is_batch) {
-    const int64_t norm_dim = dim < 0 ? global.dim() + dim : dim;
-    const torch::Tensor& raw_idx =
-        context.cp_rank == 0 ? context.rank0_row_indices
-                             : context.rank1_row_indices;
-    const torch::Tensor idx =
-        raw_idx.device() == global.device() ? raw_idx
-                                            : raw_idx.to(global.device());
-    return global.index_select(norm_dim, idx).contiguous();
-  }
   return global
       .narrow(dim,
               context.row_offsets[context.cp_rank],
@@ -1034,8 +404,7 @@ torch::Tensor gather_rows(const torch::Tensor& local, const Context& context) {
   }
   // [cp_size, max_rows, ...]
   torch::Tensor gathered;
-  if (pcp_custom_ar_requested() && pcp_custom_dtype(send) &&
-      musa_custom_allreduce_enabled(context.cp_group)) {
+  if (context.use_custom_ar) {
     std::vector<int64_t> stacked_shape = send.sizes().vec();
     stacked_shape.insert(stacked_shape.begin(), num_ranks(context));
     torch::Tensor stacked = torch::zeros(stacked_shape, send.options());
@@ -1050,26 +419,16 @@ torch::Tensor gather_rows(const torch::Tensor& local, const Context& context) {
     gathered = context.cp_group->allgather_base_sync(send);
   }
   const int32_t cp_size = num_ranks(context);
-  torch::Tensor packed;
   if (context.row_offsets.back() == cp_size * context.max_rows) {
-    packed = gathered.flatten(/*start_dim=*/0, /*end_dim=*/1);
-  } else {
-    std::vector<torch::Tensor> parts;
-    parts.reserve(cp_size);
-    for (int32_t rank = 0; rank < cp_size; ++rank) {
-      parts.emplace_back(gathered[rank].narrow(
-          /*dim=*/0, /*start=*/0, /*length=*/rows_of(context, rank)));
-    }
-    packed = torch::cat(parts, /*dim=*/0);
+    return gathered.flatten(/*start_dim=*/0, /*end_dim=*/1);
   }
-  if (!context.is_batch) {
-    return packed;
+  std::vector<torch::Tensor> parts;
+  parts.reserve(cp_size);
+  for (int32_t rank = 0; rank < cp_size; ++rank) {
+    parts.emplace_back(gathered[rank].narrow(
+        /*dim=*/0, /*start=*/0, /*length=*/rows_of(context, rank)));
   }
-  const torch::Tensor idx =
-      context.unpermute_indices.device() == packed.device()
-          ? context.unpermute_indices
-          : context.unpermute_indices.to(packed.device());
-  return packed.index_select(/*dim=*/0, idx);
+  return torch::cat(parts, /*dim=*/0);
 }
 
 void expect_prefix_rows(torch::IntArrayRef shape,
@@ -1082,8 +441,7 @@ void expect_prefix_rows(torch::IntArrayRef shape,
   receive.rows = torch::empty(shape, options);
   // Custom all-reduce is a joint call with the sender, so the receiver only
   // reserves storage here and enters the collective in take_prefix_rows.
-  if (!pcp_custom_ar_requested() || !pcp_custom_dtype(receive.rows) ||
-      !musa_custom_allreduce_enabled(context.cp_group)) {
+  if (!context.use_custom_ar) {
     receive.work = context.cp_group->broadcast_async(
         receive.rows, /*root_rank=*/context.cp_rank - 1);
   }
@@ -1092,62 +450,8 @@ void expect_prefix_rows(torch::IntArrayRef shape,
 
 void expect_prefix_cache_row(const torch::Tensor& cache, Context& context) {
   std::vector<int64_t> shape = cache.sizes().vec();
-  shape[0] = context.batch_size;
+  shape[0] = 1;
   expect_prefix_rows(shape, cache.options(), context);
-}
-
-void expect_conv_prefix(int64_t conv_state_len,
-                        int64_t qkv_dim,
-                        const torch::TensorOptions& options,
-                        Context& context) {
-  if (context.is_batch) {
-    expect_prefix_rows(
-        {context.batch_size, conv_state_len, qkv_dim}, options, context);
-  } else {
-    expect_prefix_rows({conv_state_len, qkv_dim}, options, context);
-  }
-}
-
-torch::Tensor extract_conv_prefix(const torch::Tensor& local_rows,
-                                  int64_t conv_state_len,
-                                  int64_t qkv_dim,
-                                  const Context& context) {
-  torch::Tensor cols =
-      local_rows.size(-1) == qkv_dim
-          ? local_rows
-          : local_rows.narrow(/*dim=*/-1, /*start=*/0, /*length=*/qkv_dim);
-  if (!context.is_batch) {
-    CHECK_GE(cols.size(0), conv_state_len);
-    return cols
-        .narrow(/*dim=*/0,
-                /*start=*/cols.size(0) - conv_state_len,
-                /*length=*/conv_state_len)
-        .contiguous();
-  }
-  torch::Tensor row_indices;
-  if (conv_state_len == kDefaultConvStateLen &&
-      context.conv_prefix_row_indices.defined()) {
-    row_indices = context.conv_prefix_row_indices.device() == cols.device()
-                      ? context.conv_prefix_row_indices
-                      : context.conv_prefix_row_indices.to(cols.device());
-  } else {
-    CHECK_EQ(static_cast<int32_t>(context.rank0_seq_ends.size()),
-             context.batch_size);
-    std::vector<int64_t> cpu_idx;
-    cpu_idx.reserve(static_cast<size_t>(context.batch_size * conv_state_len));
-    for (int32_t seq_end : context.rank0_seq_ends) {
-      CHECK_GE(seq_end, conv_state_len);
-      for (int64_t c = 0; c < conv_state_len; ++c) {
-        cpu_idx.push_back(seq_end - conv_state_len + c);
-      }
-    }
-    row_indices =
-        torch::tensor(cpu_idx, torch::TensorOptions().dtype(torch::kLong))
-            .to(cols.device());
-  }
-  return cols.index_select(/*dim=*/0, row_indices)
-      .view({context.batch_size, conv_state_len, qkv_dim})
-      .contiguous();
 }
 
 torch::Tensor take_prefix_rows(Context& context) {
@@ -1288,22 +592,11 @@ void complete_deferred_transfers(Context& context) {
   context.deferred_states.clear();
 }
 
-torch::Tensor finish_state_only(const torch::Tensor& local_hidden_states,
-                                Context& context) {
-  complete_deferred_transfers(context);
-  // Join async MCCL sends onto the active compute/capture stream before
-  // exiting the forward pass, since gather_rows is skipped here.
-  join_pending_sends(context);
-  context.in_flight_sends.clear();
-  return local_hidden_states;
-}
-
 torch::Tensor finish(const torch::Tensor& local_hidden_states,
                      Context& context) {
   complete_deferred_transfers(context);
-  join_pending_sends(context);
   torch::Tensor hidden_states = gather_rows(local_hidden_states, context);
-  context.in_flight_sends.clear();
+  wait_in_flight_sends(context);
   return hidden_states;
 }
 

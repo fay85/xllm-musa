@@ -18,20 +18,16 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
+#include "core/common/metrics.h"
+#include "core/framework/multimodal/mm_input.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "processors/processor_cache.h"
 
 namespace xllm {
 namespace {
-
-std::vector<int32_t> sequence_lengths(int32_t length) {
-#if defined(USE_NPU) || defined(USE_MUSA)
-  return {length};
-#else
-  return {0, length};
-#endif
-}
 
 MMDataItem make_item(MMType modality,
                      int32_t offset,
@@ -52,26 +48,265 @@ ModelInputParams schedule(MMData data, int32_t computed, int32_t query_length) {
   ModelInputParams params;
   params.multimodal.mm_data =
       MMBatchData({MMData(visitor.scheduled_type_, visitor.mm_data_items_)});
-  params.attention.host.kv_seq_lens = sequence_lengths(computed + query_length);
-  params.attention.host.q_seq_lens = sequence_lengths(query_length);
+  params.execution_batch.num_reqs = 1;
+  params.execution_batch.num_tokens = query_length;
+  params.execution_batch.num_scheduled_tokens = {query_length};
+  params.execution_batch.num_computed_tokens = {computed};
+  params.execution_batch.query_start_loc = {0, query_length};
+  params.execution_batch.is_prefilling = {1};
   return params;
 }
 
-TEST(EncoderExecutorTest, EncodesGatheredItemsWithCurrentExecutionContext) {
-  MMDataItem first = make_item(MMType::IMAGE, 0, torch::tensor({true}), 11);
-  MMDataItem second = make_item(MMType::IMAGE, 1, torch::tensor({true}), 12);
+double mm_cache_lookup_count(const char* cache, const char* outcome) {
+  return MULTI_COUNTER_mm_cache_lookups_total.get_stats({cache, outcome})
+      ->get_value();
+}
+
+class MMCacheLookupMetricsTest : public ::testing::Test {
+ protected:
+  void expect_lookup_counts(double processor_hits,
+                            double processor_misses,
+                            double encoder_hits,
+                            double encoder_misses,
+                            int64_t encoder_samples) const {
+    EXPECT_EQ(mm_cache_lookup_count(/*cache=*/"processor", /*outcome=*/"hit"),
+              processor_hits_ + processor_hits);
+    EXPECT_EQ(mm_cache_lookup_count(/*cache=*/"processor", /*outcome=*/"miss"),
+              processor_misses_ + processor_misses);
+    EXPECT_EQ(mm_cache_lookup_count(/*cache=*/"encoder", /*outcome=*/"hit"),
+              encoder_hits_ + encoder_hits);
+    EXPECT_EQ(mm_cache_lookup_count(/*cache=*/"encoder", /*outcome=*/"miss"),
+              encoder_misses_ + encoder_misses);
+    EXPECT_EQ(HISTOGRAM_encoder_cache_hit_rate.count(),
+              encoder_samples_ + encoder_samples);
+  }
+
+ private:
+  // Use deltas because metrics are process-global and other tests update them.
+  const double processor_hits_ =
+      mm_cache_lookup_count(/*cache=*/"processor", /*outcome=*/"hit");
+  const double processor_misses_ =
+      mm_cache_lookup_count(/*cache=*/"processor", /*outcome=*/"miss");
+  const double encoder_hits_ =
+      mm_cache_lookup_count(/*cache=*/"encoder", /*outcome=*/"hit");
+  const double encoder_misses_ =
+      mm_cache_lookup_count(/*cache=*/"encoder", /*outcome=*/"miss");
+  const int64_t encoder_samples_ = HISTOGRAM_encoder_cache_hit_rate.count();
+};
+
+TEST_F(MMCacheLookupMetricsTest, CountsProcessorMissAndHit) {
+  ProcessorCache cache(/*max_items=*/1);
+  MMInputItem input;
+  input.type = MMType::IMAGE;
+  input.hash_key = XXH3Key{};
+  ProcessorCacheLookupVisitor lookup(cache, /*item_count=*/2);
+
+  ASSERT_TRUE(lookup.visit(input));
+  ASSERT_EQ(lookup.cache_hits_.size(), 1);
+  EXPECT_FALSE(lookup.cache_hits_[0].has_value());
+  EXPECT_EQ(lookup.miss_inputs_.size(), 1);
+  expect_lookup_counts(/*processor_hits=*/0,
+                       /*processor_misses=*/1,
+                       /*encoder_hits=*/0,
+                       /*encoder_misses=*/0,
+                       /*encoder_samples=*/0);
+
+  MMDataItem processed(MMType::IMAGE);
+  const torch::Tensor pixels = torch::tensor({{1.0f, 2.0f}});
+  processed.add(/*key=*/"pixel_values", pixels);
+  cache.insert(input.hash_key.value(), processed);
+  ASSERT_TRUE(lookup.visit(input));
+  ASSERT_EQ(lookup.cache_hits_.size(), 2);
+  ASSERT_TRUE(lookup.cache_hits_[1].has_value());
+  EXPECT_TRUE(torch::equal(
+      lookup.cache_hits_[1]->get<torch::Tensor>(/*key=*/"pixel_values").value(),
+      pixels));
+  EXPECT_EQ(lookup.miss_inputs_.size(), 1);
+  expect_lookup_counts(/*processor_hits=*/1,
+                       /*processor_misses=*/1,
+                       /*encoder_hits=*/0,
+                       /*encoder_misses=*/0,
+                       /*encoder_samples=*/0);
+}
+
+TEST_F(MMCacheLookupMetricsTest, SkipsProcessorBypasses) {
+  ProcessorCache cache(/*max_items=*/1);
+  ProcessorCacheLookupVisitor lookup(cache, /*item_count=*/2);
+  MMInputItem unhashed;
+  unhashed.type = MMType::IMAGE;
+  unhashed.decode_image = torch::zeros({3, 1, 1}, torch::kUInt8);
+  ASSERT_TRUE(lookup.visit(unhashed));
+
+  MMInputItem preembedded;
+  preembedded.type = MMType::IMAGE;
+  preembedded.hash_key = XXH3Key{};
+  preembedded.embedding.embedding = torch::tensor({{3.0f, 4.0f}});
+  ASSERT_TRUE(lookup.visit(preembedded));
+
+  // Both inputs need processing, but neither performed a cache lookup.
+  ASSERT_EQ(lookup.cache_hits_.size(), 2);
+  EXPECT_FALSE(lookup.cache_hits_[0].has_value());
+  EXPECT_FALSE(lookup.cache_hits_[1].has_value());
+  EXPECT_EQ(lookup.miss_inputs_.size(), 2);
+  expect_lookup_counts(/*processor_hits=*/0,
+                       /*processor_misses=*/0,
+                       /*encoder_hits=*/0,
+                       /*encoder_misses=*/0,
+                       /*encoder_samples=*/0);
+}
+
+TEST_F(MMCacheLookupMetricsTest, CountsEncoderHitAndMiss) {
+  EncoderCache cache(/*max_size=*/1024);
+  EncoderCacheLookupVisitor lookup(&cache);
+  MMDataItem item =
+      make_item(MMType::IMAGE, /*offset=*/0, torch::tensor({true}), /*key=*/21);
+  ASSERT_TRUE(lookup.visit(item));
+  EXPECT_FALSE(item.is_embedded());
+  expect_lookup_counts(/*processor_hits=*/0,
+                       /*processor_misses=*/0,
+                       /*encoder_hits=*/0,
+                       /*encoder_misses=*/1,
+                       /*encoder_samples=*/1);
+
+  const torch::Tensor embedding = torch::tensor({{5.0f, 6.0f}});
+  cache.insert(item.state().schedule_data().key, embedding);
+  ASSERT_TRUE(lookup.visit(item));
+  EXPECT_TRUE(item.is_embedded());
+  EXPECT_TRUE(torch::equal(
+      item.get<torch::Tensor>(/*key=*/"image|embedding").value(), embedding));
+  expect_lookup_counts(/*processor_hits=*/0,
+                       /*processor_misses=*/0,
+                       /*encoder_hits=*/1,
+                       /*encoder_misses=*/1,
+                       /*encoder_samples=*/2);
+
+  ASSERT_TRUE(lookup.visit(item));
+  expect_lookup_counts(/*processor_hits=*/0,
+                       /*processor_misses=*/0,
+                       /*encoder_hits=*/1,
+                       /*encoder_misses=*/1,
+                       /*encoder_samples=*/2);
+}
+
+TEST_F(MMCacheLookupMetricsTest, SkipsPrecomputedEncoderEmbedding) {
+  MMDataItem item =
+      make_item(MMType::VIDEO, /*offset=*/0, torch::tensor({true}), /*key=*/22);
+  const torch::Tensor embedding = torch::tensor({{7.0f, 8.0f}});
+  item.add(/*key=*/"video|embedding", embedding);
+
+  auto params = schedule(MMData(MMType::VIDEO, MMItemVec{item}),
+                         /*computed=*/0,
+                         /*query_length=*/1);
+  EncoderExecutor executor(/*max_cache_bytes=*/1024);
+  int32_t encoder_calls = 0;
+  executor.prepare(params,
+                   [&encoder_calls](const ModelInputParams& inputs) -> MMDict {
+                     ++encoder_calls;
+                     EXPECT_TRUE(inputs.multimodal.mm_data.data().empty());
+                     return {};
+                   });
+  EXPECT_EQ(encoder_calls, 1);
+  EXPECT_TRUE(torch::equal(
+      params.multimodal.mm_data.get<torch::Tensor>(/*key=*/"video|embedding")
+          .value(),
+      embedding));
+  expect_lookup_counts(/*processor_hits=*/0,
+                       /*processor_misses=*/0,
+                       /*encoder_hits=*/0,
+                       /*encoder_misses=*/0,
+                       /*encoder_samples=*/0);
+}
+
+TEST_F(MMCacheLookupMetricsTest, DisabledEncoderCacheDoesNotCountLookups) {
+  MMDataItem item =
+      make_item(MMType::IMAGE, /*offset=*/0, torch::tensor({true}), /*key=*/23);
+  const torch::Tensor pixels = torch::tensor({{9.0f, 10.0f}});
+  item.add(/*key=*/"pixel_values", pixels);
+  auto params = schedule(MMData(MMType::IMAGE, MMItemVec{item}),
+                         /*computed=*/0,
+                         /*query_length=*/1);
+  EncoderExecutor executor(/*max_cache_bytes=*/0);
+  int32_t encoder_calls = 0;
+  executor.prepare(
+      params, [&encoder_calls](const ModelInputParams& inputs) -> MMDict {
+        ++encoder_calls;
+        const torch::Tensor pixels =
+            inputs.multimodal.mm_data.get<torch::Tensor>(/*key=*/"pixel_values")
+                .value();
+        return {{"image|embedding", std::vector<torch::Tensor>{pixels}}};
+      });
+  EXPECT_EQ(encoder_calls, 1);
+  EXPECT_TRUE(torch::equal(
+      params.multimodal.mm_data.get<torch::Tensor>(/*key=*/"image|embedding")
+          .value(),
+      pixels));
+  expect_lookup_counts(/*processor_hits=*/0,
+                       /*processor_misses=*/0,
+                       /*encoder_hits=*/0,
+                       /*encoder_misses=*/0,
+                       /*encoder_samples=*/0);
+}
+
+TEST(EncoderExecutorTest, CacheHitStillCallsEncode) {
+  MMDataItem item =
+      make_item(MMType::IMAGE, /*offset=*/0, torch::tensor({true}), /*key=*/31);
+  const torch::Tensor pixels = torch::tensor({{1.0f, 2.0f}});
+  item.add(/*key=*/"pixel_values", pixels);
+  EncoderExecutor executor(/*max_cache_bytes=*/1024);
+  int32_t calls = 0;
+  for (int32_t iteration = 0; iteration < 2; ++iteration) {
+    auto params = schedule(MMData(MMType::IMAGE, MMItemVec{item}),
+                           /*computed=*/0,
+                           /*query_length=*/1);
+    executor.prepare(
+        params, [&calls](const ModelInputParams& inputs) -> MMDict {
+          ++calls;
+          const auto pixels =
+              inputs.multimodal.mm_data.get<torch::Tensor>("pixel_values");
+          if (!pixels.has_value()) {
+            return {};
+          }
+          return {
+              {"image|embedding", std::vector<torch::Tensor>{pixels.value()}}};
+        });
+    EXPECT_TRUE(torch::equal(
+        params.multimodal.mm_data.get<torch::Tensor>("image|embedding").value(),
+        pixels));
+  }
+  EXPECT_EQ(calls, 2);
+}
+
+TEST(EncoderExecutorTest, MissingMultimodalDataSkipsEncode) {
+  EncoderExecutor executor(/*max_cache_bytes=*/0);
+  int32_t calls = 0;
+  executor.prepare(ModelInputParams{},
+                   [&calls](const ModelInputParams& /*inputs*/) -> MMDict {
+                     ++calls;
+                     return {};
+                   });
+  EXPECT_EQ(calls, 0);
+}
+
+TEST(EncoderExecutorTest, UsesLogicalWindowsInsteadOfAttentionLayout) {
+  MMDataItem first = make_item(MMType::IMAGE, 2, torch::tensor({true}), 11);
+  MMDataItem second = make_item(MMType::IMAGE, 3, torch::tensor({true}), 12);
   first.add("pixel_values", torch::tensor({{1.0f, 2.0f}}));
   second.add("pixel_values", torch::tensor({{3.0f, 4.0f}}));
-  auto params = schedule(MMData(MMType::IMAGE, MMItemVec{first, second}), 0, 2);
-  params.meta.num_sequences = 1;
+  auto params = schedule(MMData(MMType::IMAGE, MMItemVec{first, second}), 2, 2);
+  // Attention rows can describe padding/expansion instead of logical requests.
+  params.meta.num_sequences = 64;
+  params.attention.host.kv_seq_lens = {0, 4};
+  params.attention.host.q_seq_lens = {0, 4};
   EncoderExecutor executor(0);
   int32_t encoder_calls = 0;
   executor.prepare(
       params, [&encoder_calls](const ModelInputParams& inputs) -> MMDict {
         ++encoder_calls;
-        EXPECT_EQ(inputs.meta.num_sequences, 1);
-        EXPECT_EQ(inputs.attention.host.kv_seq_lens, sequence_lengths(2));
-        EXPECT_EQ(inputs.attention.host.q_seq_lens, sequence_lengths(2));
+        EXPECT_EQ(inputs.execution_batch.num_reqs, 1);
+        EXPECT_EQ(inputs.execution_batch.num_scheduled_tokens,
+                  (std::vector<int32_t>{2}));
+        EXPECT_EQ(inputs.execution_batch.num_computed_tokens,
+                  (std::vector<int32_t>{2}));
         const torch::Tensor pixels =
             inputs.multimodal.mm_data.get<torch::Tensor>("pixel_values")
                 .value();
@@ -83,6 +318,9 @@ TEST(EncoderExecutorTest, EncodesGatheredItemsWithCurrentExecutionContext) {
   EXPECT_TRUE(torch::equal(
       params.multimodal.mm_data.get<torch::Tensor>("image|embedding").value(),
       torch::tensor({{10.0f, 20.0f}, {30.0f, 40.0f}})));
+  EXPECT_TRUE(torch::equal(
+      params.multimodal.mm_data.get<torch::Tensor>("image|mask").value(),
+      torch::tensor({true, true})));
 }
 
 class EncoderExecutorDeathTest : public ::testing::Test {
@@ -90,48 +328,39 @@ class EncoderExecutorDeathTest : public ::testing::Test {
   void SetUp() override { GTEST_FLAG_SET(death_test_style, "threadsafe"); }
 };
 
-TEST_F(EncoderExecutorDeathTest, RejectsMismatchedSequenceLengthCounts) {
-  EXPECT_DEATH(EncoderEmbeddingGatherVisitor(sequence_lengths(2),
-                                             std::vector<int32_t>{}),
-               "sequence length counts do not match");
-}
-
-TEST_F(EncoderExecutorDeathTest, RejectsContextShorterThanScheduledQuery) {
+TEST_F(EncoderExecutorDeathTest, RejectsMissingExecutionCounts) {
+  MMDataItem item = make_item(MMType::IMAGE, 0, torch::tensor({true}), 18);
+  auto params = schedule(MMData(MMType::IMAGE, MMItemVec{item}), 0, 1);
+  EncoderExecutor executor(0);
+  params.execution_batch = {};
   EXPECT_DEATH(
-      EncoderEmbeddingGatherVisitor(sequence_lengths(1), sequence_lengths(2)),
-      "kv length below q length");
+      executor.prepare(params,
+                       [](const ModelInputParams&) -> MMDict { return {}; }),
+      "multimodal encoder prepare requires execution_batch");
+
+  params = schedule(MMData(MMType::IMAGE, MMItemVec{item}), 0, 1);
+  params.execution_batch.num_computed_tokens.clear();
+  EXPECT_DEATH(
+      executor.prepare(params,
+                       [](const ModelInputParams&) -> MMDict { return {}; }),
+      "computed token counts do not match logical request count");
 }
 
-TEST_F(EncoderExecutorDeathTest, RejectsItemOutsideScheduledSequences) {
-  MMDataItem item = make_item(MMType::IMAGE, 0, torch::tensor({true}), 15);
-  item.add("image|embedding", torch::ones({1, 2}));
-  item.mutable_state().mutable_seq_index() = 1;
-  EncoderEmbeddingGatherVisitor gather(sequence_lengths(1),
-                                       sequence_lengths(1));
-  EXPECT_DEATH(gather.visit(item),
-               "item sequence index outside scheduled batch");
-}
-
-TEST_F(EncoderExecutorDeathTest, RejectsItemBeforeItsSequenceWindow) {
-  MMDataItem item = make_item(MMType::AUDIO, 0, torch::tensor({true}), 16);
-  item.add("audio|embedding", torch::ones({1, 2}));
-  item.mutable_state().mutable_seq_index() = 0;
-  item.mutable_state().mutable_schedule_data().end_pos = 1;
-  EncoderEmbeddingGatherVisitor gather(sequence_lengths(2),
-                                       sequence_lengths(1));
-  EXPECT_DEATH(gather.visit(item),
-               "scatter range starts before its sequence window");
-}
-
-TEST_F(EncoderExecutorDeathTest, RejectsItemPastItsSequenceWindow) {
-  MMDataItem item = make_item(MMType::AUDIO, 1, torch::tensor({true}), 17);
-  item.add("audio|embedding", torch::ones({1, 2}));
-  item.mutable_state().mutable_seq_index() = 0;
-  item.mutable_state().mutable_schedule_data().end_pos = 1;
-  EncoderEmbeddingGatherVisitor gather(sequence_lengths(1),
-                                       sequence_lengths(1));
-  EXPECT_DEATH(gather.visit(item),
-               "scatter range ends past its sequence window");
+TEST_F(EncoderExecutorDeathTest, RejectsInvalidWindowCounts) {
+  EXPECT_DEATH(EncoderEmbeddingGatherVisitor(/*num_computed_tokens=*/{-1},
+                                             /*num_scheduled_tokens=*/{2}),
+               "negative computed token count");
+  EXPECT_DEATH(EncoderEmbeddingGatherVisitor(/*num_computed_tokens=*/{0},
+                                             /*num_scheduled_tokens=*/{-1}),
+               "negative scheduled token count");
+  EXPECT_DEATH(EncoderEmbeddingGatherVisitor(/*num_computed_tokens=*/{0},
+                                             /*num_scheduled_tokens=*/{}),
+               "computed and scheduled token counts do not match");
+  EXPECT_DEATH(
+      EncoderEmbeddingGatherVisitor(
+          /*num_computed_tokens=*/{0, 0},
+          /*num_scheduled_tokens=*/{std::numeric_limits<int32_t>::max(), 1}),
+      "scheduled token count exceeds multimodal mask capacity");
 }
 
 TEST_F(EncoderExecutorDeathTest, RejectsPrecomputedEmbeddingWithMissingRows) {

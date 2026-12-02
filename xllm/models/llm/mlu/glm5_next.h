@@ -40,6 +40,7 @@ limitations under the License.
 #include "core/layers/common/word_embedding.h"
 #include "core/layers/mlu/glm5_next/glm5_next_decoder_layer.h"
 #include "core/layers/mlu/glm5_next/glm5_next_pcp_context.h"
+#include "framework/parallel_state/linear_attention_parallel.h"
 #include "models/llm/llm_model_base.h"
 #include "models/llm/mlu/glm5_next_graph.h"
 #include "models/model_registry.h"
@@ -102,10 +103,16 @@ inline std::optional<layer::glm5_next_pcp::Context> prepare_context(
   context.local_metadata.max_query_len = context.local_max_query_len;
   context.local_metadata.slot_mapping =
       layer::glm5_next_pcp::shard_rows(metadata.slot_mapping, context);
-  layer::AttentionMetadataBuilder::build_linear_prefill(context.local_metadata,
-                                                        chunk_size);
+  layer::AttentionMetadataBuilder::build_linear_prefill(
+      context.local_metadata,
+      chunk_size,
+      /*build_chunk_indices=*/false);
   hidden_states = layer::glm5_next_pcp::shard_rows(hidden_states, context);
   positions = layer::glm5_next_pcp::shard_rows(positions, context);
+  VLOG(1) << "GLM5-Next PCP active: cp_size=" << cp_size
+          << ", cp_rank=" << cp_rank
+          << ", global_tokens=" << context.geometry.total_tokens
+          << ", local_tokens=" << positions.size(0);
   return context;
 }
 
@@ -144,10 +151,13 @@ class Glm5NextModelImpl final
         << "GLM5-Next PCP requires a CP process group.";
     CHECK_GT(hc_mult_, 0) << "GLM5-Next requires hc_mult > 0.";
 
-    const int64_t tp_size = std::max<int64_t>(parallel_args.tp_size(), 1);
-    CHECK_EQ(args.linear_num_key_heads() % tp_size, 0)
-        << "GLM5-Next KDA head count must be divisible by TP size.";
-    local_linear_heads_ = args.linear_num_key_heads() / tp_size;
+    const int64_t head_tp_size = linear_head_tp_size(
+        ModelRegistry::get_linear_attention_policy(args.model_type()),
+        std::max<int64_t>(parallel_args.tp_size(), 1),
+        cp_size_);
+    CHECK_EQ(args.linear_num_key_heads() % head_tp_size, 0)
+        << "GLM5-Next KDA head count must be divisible by head TP size.";
+    local_linear_heads_ = args.linear_num_key_heads() / head_tp_size;
 
     blocks_ = register_module("layers", torch::nn::ModuleList());
     layers_.reserve(static_cast<size_t>(args.n_layers()));
@@ -197,6 +207,16 @@ class Glm5NextModelImpl final
         modified_input_params.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
     prepare_attention_metadata(modified_input_params);
+    // Derive the KDA slot indices once per forward and let every KDA layer
+    // share the result. This runs inside graph capture, so replay recomputes
+    // the derivation from the executor-refreshed linear_state_indices.
+    for (const auto& cache : kv_caches) {
+      if (cache.get_ssm_cache().defined()) {
+        layer::Glm5NextKDAImpl::prepare_state_indices(
+            *modified_input_params.attn_metadata, modified_input_params, cache);
+        break;
+      }
+    }
     const layer::AttentionMetadata& attn_metadata =
         *modified_input_params.attn_metadata;
 
@@ -279,8 +299,6 @@ class Glm5NextModelImpl final
   }
 
  private:
-  friend class Glm5NextModelTestPeer;
-
   void prepare_attention_metadata(ModelInputParams& params) const {
     const bool ordinary_prefill =
         params.meta.batch_forward_type.no_decode() && !params.is_spec_verify;
@@ -340,7 +358,8 @@ class Glm5NextModelImpl final
       layer::AttentionMetadataBuilder::build_linear_prefill(
           metadata,
           kernel::mlu::kda_prefill_chunk_size(local_linear_heads_,
-                                              /*use_qk_l2norm=*/true));
+                                              /*use_qk_l2norm=*/true),
+          /*build_chunk_indices=*/false);
     }
   }
 
@@ -386,6 +405,14 @@ class Glm5NextForCausalLMImpl final
 TORCH_MODULE(Glm5NextForCausalLM);
 
 REGISTER_CAUSAL_MODEL(glm5_next, Glm5NextForCausalLM);
+
+namespace {
+[[maybe_unused]] const bool kGlm5NextHeadShardingRegistered = []() {
+  ModelRegistry::register_linear_head_sharding("glm5_next",
+                                               LinearHeadSharding::CP_TP);
+  return true;
+}();
+}  // namespace
 
 }  // namespace model
 }  // namespace mlu

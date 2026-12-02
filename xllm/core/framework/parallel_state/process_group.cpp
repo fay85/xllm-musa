@@ -25,6 +25,8 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "core/framework/parallel_state/npu_process_group.h"
 #elif defined(USE_MLU)
+#include <framework/core/device.h>
+
 #include "core/framework/parallel_state/mlu_process_group.h"
 #elif defined(USE_CUDA) || defined(USE_DCU)
 #include "core/framework/parallel_state/cuda_process_group.h"
@@ -35,6 +37,12 @@ limitations under the License.
 #endif
 
 namespace {
+
+// Upper bound for the c10d TCPStore rendezvous; cold-start HCCL unique-id
+// exchange and first kernel compiles on many ranks exceed the 300s c10d
+// default.
+constexpr std::chrono::minutes kRendezvousStoreTimeout{15};
+
 std::pair<int, std::vector<uint64_t>> get_trans_group_rank(int world_size,
                                                            int global_rank,
                                                            int split_size) {
@@ -179,6 +187,15 @@ namespace xllm {
 ProcessGroup::~ProcessGroup() { shutdown_backend(); }
 
 void ProcessGroup::shutdown_backend() {
+  if (deep_ep_cache_) {
+#if defined(USE_MLU)
+    // Dispatch and combine can run on side streams and use handle-owned
+    // buffers.
+    torch::DeviceGuard guard(device_);
+    torch_mlu::synchronize();
+#endif
+    deep_ep_cache_.reset();
+  }
   if (pg_ == nullptr) {
     return;
   }
@@ -211,19 +228,23 @@ c10::intrusive_ptr<c10d::Store> create_tcp_store(const std::string& host,
   tcp_options.isServer = (rank == 0);
   tcp_options.port = port;
   tcp_options.multiTenant = true;
+  tcp_options.timeout = kRendezvousStoreTimeout;
   return c10::make_intrusive<c10d::TCPStore>(host, tcp_options);
 }
 
-void ProcessGroup::allreduce(torch::Tensor& input) {
+void ProcessGroup::allreduce(torch::Tensor& input, c10d::ReduceOp op) {
   CHECK(pg_ != nullptr) << "Process group is not initialized.";
-  allreduce_async(input)->wait();
+  allreduce_async(input, op)->wait();
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroup::allreduce_async(
-    torch::Tensor& input) {
+    torch::Tensor& input,
+    c10d::ReduceOp op) {
   CHECK(pg_ != nullptr) << "Process group is not initialized.";
   std::vector<torch::Tensor> input_tensors = {input};
-  return pg_->allreduce(input_tensors);
+  c10d::AllreduceOptions opts;
+  opts.reduceOp = op;
+  return pg_->allreduce(input_tensors, opts);
 }
 
 void ProcessGroup::allgather(const torch::Tensor& input,
@@ -599,7 +620,7 @@ std::unique_ptr<ProcessGroup> create_process_group(
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
     defined(USE_MUSA)
-// We currently support explicit communication groups on NPU, MLU, DCU, and
+// We currently support explicit DiT communication groups on NPU, MLU, DCU and
 // MUSA.
 // TODO: This function is used by DiT models, since the DiT communication group
 // info have already been calculated by rank_generator, we only need to pass the

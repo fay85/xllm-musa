@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/platform/device.h"
 
+#include <mutex>
+
 #include "core/framework/config/model_config.h"
 #include "core/platform/platform.h"
 #if defined(USE_NPU)
@@ -34,9 +36,10 @@ limitations under the License.
 #include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
 #elif defined(USE_MUSA)
+#include <ATen/Context.h>
 #include <musa.h>
-
-#include "torch_musa/csrc/core/MUSAGuard.h"
+#include <torch_musa/csrc/core/MUSAGuard.h>
+#include <torch_musa/csrc/core/MUSAHooksInterface.h>
 #elif defined(USE_DCU)
 #include <c10/hip/HIPCachingAllocator.h>
 #include <c10/hip/HIPStream.h>
@@ -47,9 +50,7 @@ namespace xllm {
 
 Device::Device(const torch::Device& device) : device_(device) {
 #if defined(USE_CUDA) || defined(USE_MUSA)
-  if (device.type() == Platform::type_torch()) {
-    Platform::init_capabilities(device.index());
-  }
+  Platform::init_capabilities(device.index());
 #endif
 }
 
@@ -122,6 +123,15 @@ void Device::init_device_context() const {
       torch_npu::init_npu(index());
     }
   }
+#elif defined(USE_MUSA)
+  // Standalone native workers do not import torch_musa. Register its hooks
+  // and backend name before ATen allocates device or pinned host memory.
+  static std::once_flag init_musa_backend;
+  std::call_once(init_musa_backend, []() {
+    c10::register_privateuse1_backend("musa");
+    at::detail::getMUSAHooks();
+  });
+  at::globalContext().lazyInitDevice(device_.type());
 #endif
 }
 

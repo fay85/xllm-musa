@@ -21,6 +21,9 @@ limitations under the License.
 #include <cstring>
 
 #include "core/common/metrics.h"
+#include "core/framework/constraint/state_machine.h"
+#include "core/framework/sampling/fnv1a.h"
+#include "core/framework/sampling/sampling_params.h"
 #include "core/util/slice.h"
 #if defined(USE_NPU)
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
@@ -30,8 +33,6 @@ namespace xllm {
 namespace {
 
 constexpr float kDisallowedTokenMask = -1.0e9F;
-constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
-constexpr uint64_t kFnvPrime = 1099511628211ULL;
 constexpr size_t kMaxFilterMaskCacheEntries = 64;
 
 void record_mask_build_metrics(JsonObjectMaskBuildPhase phase,
@@ -59,14 +60,10 @@ void record_mask_build_metrics(JsonObjectMaskBuildPhase phase,
   }
 }
 
-uint64_t hash_byte(uint64_t hash, uint8_t value) {
-  return (hash ^ value) * kFnvPrime;
-}
-
 uint64_t hash_uint64(uint64_t hash, uint64_t value) {
   for (int32_t byte_index = 0; byte_index < 8; ++byte_index) {
     const int32_t shift = byte_index * 8;
-    hash = hash_byte(
+    hash = fnv1a_byte(
         hash,
         static_cast<uint8_t>((value >> shift) & static_cast<uint64_t>(0xFF)));
   }
@@ -200,6 +197,7 @@ JsonObjectGrammarSnapshot JsonObjectGrammarState::snapshot() const {
   snapshot.enabled = initialized();
   snapshot.reasoning_enabled = reasoning_enabled_;
   snapshot.token_ids = committed_token_ids_;
+  snapshot.invalid = !valid_;
   return snapshot;
 }
 
@@ -221,7 +219,7 @@ uint64_t JsonObjectGrammarState::fingerprint() const {
   hash = hash_uint64(hash, static_cast<uint64_t>(literal_index_));
   hash = hash_uint64(hash, static_cast<uint64_t>(literal_target_.size()));
   for (const unsigned char character : literal_target_) {
-    hash = hash_byte(hash, character);
+    hash = fnv1a_byte(hash, character);
   }
   hash = hash_uint64(hash, static_cast<uint64_t>(containers_.size()));
   for (const ContainerFrame& frame : containers_) {
@@ -633,10 +631,8 @@ JsonObjectGrammar::JsonObjectGrammar(
     const uint32_t keep_mask = (1U << static_cast<uint32_t>(remainder)) - 1U;
     reasoning_bitmask_.back() &= keep_mask;
   }
-  reasoning_filter_mask_cpu_ =
-      float_mask_from_bitmask(reasoning_bitmask_, token_pieces_.size());
-  reasoning_cached_mask_ = std::make_shared<const CachedMask>(
-      CachedMask{reasoning_bitmask_, reasoning_filter_mask_cpu_});
+  reasoning_cached_mask_ =
+      std::make_shared<const CachedMask>(CachedMask{reasoning_bitmask_});
 }
 
 std::shared_ptr<const JsonObjectGrammar>
@@ -732,7 +728,7 @@ JsonObjectGrammarState JsonObjectGrammar::initial_state(
   return JsonObjectGrammarState(this, reasoning_phase);
 }
 
-JsonObjectGrammarState JsonObjectGrammar::restore_state(
+JsonObjectGrammarState JsonObjectGrammar::restore_from_snapshot(
     const JsonObjectGrammarSnapshot& snapshot) const {
   JsonObjectGrammarState state = initial_state(snapshot.reasoning_enabled);
   if (!snapshot.enabled) {
@@ -743,6 +739,12 @@ JsonObjectGrammarState JsonObjectGrammar::restore_state(
       state.invalidate();
       break;
     }
+  }
+  // A frozen snapshot stays frozen even when its committed history would
+  // replay back to a valid state (a positional RESPECT rejection leaves the
+  // history itself clean).
+  if (snapshot.invalid) {
+    state.invalidate();
   }
   return state;
 }
@@ -814,13 +816,8 @@ JsonObjectGrammar::cached_mask_for_state(
     return word != 0U;
   })) << "JSON object grammar has no allowed token; refusing unrestricted mask";
 
-  Timer build_timer;
-  torch::Tensor float_mask =
-      float_mask_from_bitmask(bitmask, token_pieces_.size());
-  HISTOGRAM_OBSERVE(json_object_mask_row_build_latency_microseconds,
-                    static_cast<int64_t>(build_timer.elapsed_microseconds()));
-  auto cached = std::make_shared<const CachedMask>(
-      CachedMask{std::move(bitmask), std::move(float_mask)});
+  auto cached =
+      std::make_shared<const CachedMask>(CachedMask{std::move(bitmask)});
 
   std::lock_guard<std::mutex> lock(filter_mask_cache_->mutex);
   const auto existing = filter_mask_cache_->entries.find(cache_key);
@@ -864,25 +861,24 @@ std::vector<uint32_t> JsonObjectGrammar::allowed_token_bitmask(
   return cached_mask_for_state(state)->bitmask;
 }
 
-torch::Tensor JsonObjectGrammar::get_cpu_filter_mask(
+std::shared_ptr<const std::vector<uint32_t>>
+JsonObjectGrammar::shared_cached_bitmask(
     const JsonObjectGrammarState& state) const {
-  return cached_mask_for_state(state)->float_mask_cpu;
+  const auto cached = cached_mask_for_state(state);
+  return std::shared_ptr<const std::vector<uint32_t>>(cached, &cached->bitmask);
 }
 
 torch::Tensor JsonObjectGrammar::build_filter_mask(
     const JsonObjectGrammarState& state,
     const torch::Device& device,
     torch::ScalarType dtype) const {
-  torch::Tensor mask = get_cpu_filter_mask(state);
+  torch::Tensor mask = float_mask_from_bitmask(allowed_token_bitmask(state),
+                                               token_pieces_.size());
   if (dtype != torch::kFloat32) {
     mask = mask.to(dtype);
   }
   if (!device.is_cpu()) {
-    Timer transfer_timer;
     mask = mask.to(device);
-    HISTOGRAM_OBSERVE(
-        json_object_mask_device_copy_latency_microseconds,
-        static_cast<int64_t>(transfer_timer.elapsed_microseconds()));
   }
   return mask;
 }
@@ -914,106 +910,97 @@ torch::Tensor JsonObjectGrammar::build_filter_bitmask(
   return tensor;
 }
 
-torch::Tensor build_json_object_filter_mask(
-    const std::vector<JsonObjectGrammarState>& states,
-    const torch::Device& device,
-    torch::ScalarType dtype) {
+torch::Tensor build_filter_bitmask(const std::vector<ConstraintState>& states,
+                                   const torch::Device& device,
+                                   JsonObjectMaskBuildPhase phase,
+                                   std::vector<size_t>* width_denied_rows) {
   if (states.empty()) {
     return torch::Tensor();
   }
 
-  const JsonObjectGrammar* grammar = nullptr;
+  // Backend-neutral row assembly: each row asks its own state machine for the
+  // allowed mask. The width comes from the first initialized row's machine
+  // (matcher metadata, validity-independent), so no probe fill is needed and
+  // an all-invalid batch still produces the all-deny mask instead of an empty
+  // (unconstrained) one.
+  size_t num_words = 0;
   for (const auto& state : states) {
     if (state.initialized()) {
-      grammar = state.grammar();
+      num_words = state.machine()->bitmask_num_words();
       break;
     }
   }
-  if (grammar == nullptr) {
-    return torch::Tensor();
-  }
-  const size_t vocab_size = grammar->vocab_size();
-
-  Timer batch_timer;
-  std::vector<torch::Tensor> masks;
-  masks.reserve(states.size());
-  torch::Tensor unconstrained_mask;
-  for (const auto& state : states) {
-    if (state.initialized()) {
-      const JsonObjectGrammar* state_grammar = state.grammar();
-      CHECK_EQ(state_grammar->vocab_size(), vocab_size)
-          << "mixed JSON grammar vocabularies in one batch";
-      masks.emplace_back(state_grammar->get_cpu_filter_mask(state));
-    } else {
-      if (!unconstrained_mask.defined()) {
-        unconstrained_mask =
-            torch::zeros({static_cast<int64_t>(vocab_size)},
-                         torch::TensorOptions().dtype(torch::kFloat32));
-      }
-      masks.emplace_back(unconstrained_mask);
-    }
-  }
-  torch::Tensor mask = torch::stack(masks, /*dim=*/0);
-  if (dtype != torch::kFloat32) {
-    mask = mask.to(dtype);
-  }
-  HISTOGRAM_OBSERVE(json_object_mask_batch_build_latency_microseconds,
-                    static_cast<int64_t>(batch_timer.elapsed_microseconds()));
-  if (!device.is_cpu()) {
-    Timer transfer_timer;
-    mask = mask.to(device);
-    HISTOGRAM_OBSERVE(
-        json_object_mask_device_copy_latency_microseconds,
-        static_cast<int64_t>(transfer_timer.elapsed_microseconds()));
-  }
-  return mask;
-}
-
-torch::Tensor build_json_object_filter_bitmask(
-    const std::vector<JsonObjectGrammarState>& states,
-    const torch::Device& device,
-    JsonObjectMaskBuildPhase phase) {
-  if (states.empty()) {
-    return torch::Tensor();
-  }
-
-  const JsonObjectGrammar* grammar = nullptr;
-  for (const auto& state : states) {
-    if (state.initialized()) {
-      grammar = state.grammar();
-      break;
-    }
-  }
-  if (grammar == nullptr) {
+  if (num_words == 0) {
     return torch::Tensor();
   }
 
   Timer batch_timer;
   int64_t constrained_rows = 0;
-  const int64_t num_words = static_cast<int64_t>(grammar->bitmask_num_words());
   torch::Tensor mask = torch::empty(
-      {static_cast<int64_t>(states.size()), num_words},
+      {static_cast<int64_t>(states.size()), static_cast<int64_t>(num_words)},
       torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
   int32_t* mask_data = mask.data_ptr<int32_t>();
-  const size_t row_bytes = static_cast<size_t>(num_words) * sizeof(int32_t);
+  const size_t row_bytes = num_words * sizeof(int32_t);
   for (size_t row = 0; row < states.size(); ++row) {
-    const auto& state = states[row];
-    int32_t* row_data = mask_data + row * static_cast<size_t>(num_words);
-    if (state.initialized()) {
-      ++constrained_rows;
-      const JsonObjectGrammar* state_grammar = state.grammar();
-      CHECK_EQ(state_grammar->vocab_size(), grammar->vocab_size())
-          << "mixed JSON grammar vocabularies in one batch";
-      if (state.is_valid()) {
-        const auto cached_mask = state_grammar->cached_mask_for_state(state);
-        std::memcpy(row_data, cached_mask->bitmask.data(), row_bytes);
-      } else {
-        std::fill_n(row_data, num_words, 0);
-      }
-    } else {
+    int32_t* row_data = mask_data + row * num_words;
+    if (!states[row].initialized()) {
       // Unconstrained row: all tokens allowed (matches float-mask zeros).
       std::fill_n(row_data, num_words, static_cast<int32_t>(-1));
+      continue;
     }
+    ++constrained_rows;
+    if (!states[row].is_valid()) {
+      // Frozen row: deny everything. Its mask content does not depend on the
+      // vocabulary width, so a batch mixing an invalid row from a
+      // different-width grammar must not turn a halted request into an
+      // engine-level abort.
+      std::fill_n(row_data, num_words, 0);
+      continue;
+    }
+    // A batch is assembled at one width. A row built against a different
+    // vocabulary cannot be expressed in it, so deny it instead of copying
+    // across widths or aborting the engine: the sequence then halts through
+    // the all-deny mask and the batch keeps serving its other rows.
+    if (states[row].machine()->bitmask_num_words() != num_words) {
+      LOG(ERROR) << "JSON object mask width mismatch: row=" << row
+                 << ", row_words=" << states[row].machine()->bitmask_num_words()
+                 << ", batch_words=" << num_words
+                 << "; denying the row instead of assembling a mixed width";
+      if (width_denied_rows != nullptr) {
+        width_denied_rows->push_back(row);
+      }
+      std::fill_n(row_data, num_words, 0);
+      continue;
+    }
+    // Cached backends (builtin) hand out a zero-copy view; computing backends
+    // (xgrammar) fill the destination row in place, avoiding a per-row
+    // allocation plus a full-row copy on this per-step hot path.
+    const std::shared_ptr<const std::vector<uint32_t>> shared =
+        states[row].machine()->shared_allowed_bitmask(states[row]);
+    if (shared != nullptr) {
+      std::memcpy(row_data, shared->data(), row_bytes);
+      continue;
+    }
+    if (states[row].machine()->fill_allowed_bitmask(
+            states[row], row_data, num_words)) {
+      continue;
+    }
+    const std::vector<uint32_t> bitmask = states[row].allowed_bitmask();
+    if (bitmask.size() != num_words) {
+      // Same treatment as the metadata width mismatch above: deny the row
+      // and report it, instead of aborting the engine when a backend's
+      // fallback vector disagrees with its declared bitmask_num_words().
+      LOG(ERROR) << "JSON object mask width mismatch (fallback): row=" << row
+                 << ", row_words=" << bitmask.size()
+                 << ", batch_words=" << num_words
+                 << "; denying the row instead of assembling a mixed width";
+      if (width_denied_rows != nullptr) {
+        width_denied_rows->push_back(row);
+      }
+      std::fill_n(row_data, num_words, 0);
+      continue;
+    }
+    std::memcpy(row_data, bitmask.data(), row_bytes);
   }
   HISTOGRAM_OBSERVE(json_object_mask_batch_build_latency_microseconds,
                     static_cast<int64_t>(batch_timer.elapsed_microseconds()));
@@ -1076,32 +1063,25 @@ void apply_token_bitmask_inplace(torch::Tensor& logits,
   logits.add_(additive);
 }
 
-std::vector<JsonObjectGrammarState> advance_json_object_states(
-    const std::vector<JsonObjectGrammarState>& states,
-    const std::vector<int32_t>& token_ids) {
-  CHECK_EQ(states.size(), token_ids.size())
-      << "JSON grammar state/token count mismatch";
-  std::vector<JsonObjectGrammarState> next_states = states;
-  for (size_t state_idx = 0; state_idx < next_states.size(); ++state_idx) {
-    if (!next_states[state_idx].initialized()) {
-      continue;
-    }
-    if (!next_states[state_idx].can_accept_token(token_ids[state_idx])) {
-      // Leave the state frozen at the last valid prefix. Callers that drive
-      // MTP draft loops should stop further drafting once this happens.
-      continue;
-    }
-    CHECK(next_states[state_idx].accept_token(token_ids[state_idx]))
-        << "JSON grammar state transition failed, token_id="
-        << token_ids[state_idx];
-  }
-  return next_states;
-}
-
 const std::string& JsonObjectGrammar::token_piece(int32_t token_id) const {
   CHECK_GE(token_id, 0);
   CHECK_LT(static_cast<size_t>(token_id), token_pieces_.size());
   return token_pieces_[token_id];
+}
+
+void install_filter_bitmask(SamplingParameters& sampling_params,
+                            const std::vector<ConstraintState>& states,
+                            const torch::Device& device,
+                            JsonObjectMaskBuildPhase phase,
+                            std::vector<size_t>* width_denied_rows) {
+  sampling_params.filter_bitmask =
+      build_filter_bitmask(states, device, phase, width_denied_rows);
+  // Only clear the dense mask when a bitmask was actually installed: an
+  // all-unconstrained batch keeps whatever dense mask another constraint
+  // backend left behind.
+  if (sampling_params.filter_bitmask.defined()) {
+    sampling_params.filter_mask = torch::Tensor();
+  }
 }
 
 }  // namespace xllm

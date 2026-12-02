@@ -13,15 +13,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "scheduler/disagg_pd_scheduler.h"
+#include "core/scheduler/disagg_pd_scheduler.h"
 
+#include <absl/strings/str_cat.h>
+#include <absl/strings/string_view.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
+#include <brpc/errno.pb.h>
 #include <brpc/server.h>
 #include <butil/endpoint.h>
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <iomanip>
 #include <limits>
 #include <queue>
@@ -35,7 +39,9 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
-#include "core/framework/multimodal/mm_data.h"
+#include "core/framework/constraint/snapshot.h"
+#include "core/framework/multimodal/mm_batch_data.h"
+#include "core/framework/request/request_timing_proto.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/engine.h"
 #include "framework/batch/batch_factory.h"
@@ -49,6 +55,7 @@ limitations under the License.
 #include "runtime/xservice_client.h"
 #include "scheduler/continuous_scheduler.h"
 #include "util/env_var.h"
+#include "util/scope_guard.h"
 #include "util/timer.h"
 #include "util/utils.h"
 #include "util/uuid.h"
@@ -57,7 +64,55 @@ namespace xllm {
 
 namespace {
 
+bool fill_multimodal_metadata(Request& request, proto::DisaggRequest* output) {
+  output->clear_mm_data();
+  if (request.sequences().empty() || request.sequences().front() == nullptr) {
+    return false;
+  }
+  const MMData& data = request.sequences().front()->mm_data();
+  if (!data.valid()) {
+    return !request.state().multimodal_metadata_only &&
+           !request.state().mm_data.valid();
+  }
+  proto::MMDataEntry metadata;
+  if (!mmdata_entry_to_proto(data, &metadata, /*include_tensors=*/false) ||
+      !proto_to_mmdata_entry(metadata)) {
+    return false;
+  }
+  *output->mutable_mm_data() = std::move(metadata);
+  return true;
+}
+
 using RequestPtr = std::shared_ptr<Request>;
+
+std::string reservation_key(const std::string& req_id,
+                            const std::string& reservation_id) {
+  return absl::StrCat(req_id, absl::string_view("\0", 1), reservation_id);
+}
+
+constexpr absl::Duration kCancellationTombstoneTtl = absl::Minutes(5);
+constexpr absl::Duration kCancellationPruneInterval = absl::Minutes(1);
+
+Status rpc_failure_status(const brpc::Controller& controller) {
+  switch (controller.ErrorCode()) {
+    case brpc::ERPCTIMEDOUT:
+      return {StatusCode::DEADLINE_EXCEEDED, controller.ErrorText()};
+    case ECONNREFUSED:
+    case ECONNRESET:
+    case ENOTCONN:
+    case EHOSTDOWN:
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+    case EPIPE:
+    case brpc::EFAILEDSOCKET:
+    case brpc::EEOF:
+    case brpc::ELOGOFF:
+    case brpc::ECLOSE:
+      return {StatusCode::UNAVAILABLE, controller.ErrorText()};
+    default:
+      return {StatusCode::UNKNOWN, controller.ErrorText()};
+  }
+}
 
 // Returns true when |a| has lower scheduling priority than |b| (i.e. |a|
 // should be dispatched after |b|).  std::priority_queue is a max-heap, so the
@@ -97,50 +152,17 @@ void drain_dispatch_queue(
   }
 }
 
-// A legacy HTTP-style allocation response is still authoritative on MUSA.
-// Translate its observed result, including retry count and RPC time, before
-// publishing any Prefill output. Missing evidence otherwise makes the Service
-// classify successful requests as UNKNOWN and reduce subsequent batch grants.
-void record_decode_admission(Request* request,
-                             const proto::DisaggResponse& response,
-                             uint64_t rpc_duration_ns) {
-  auto& observed = request->state().decode_admission;
-  if (!observed.has_value()) {
-    observed.emplace();
-  }
-  CHECK_LT(observed->attempts, std::numeric_limits<uint32_t>::max());
-  CHECK_LE(rpc_duration_ns,
-           std::numeric_limits<uint64_t>::max() - observed->rpc_duration_ns);
-  ++observed->attempts;
-  observed->rpc_duration_ns += rpc_duration_ns;
-  if (response.status_code() == 200) {
-    observed->disposition = proto::ADMISSION_DISPOSITION_ACCEPTED;
-    observed->reason = proto::ADMISSION_REASON_NONE;
-  } else if (is_permanent_rejection(response.status_code())) {
-    observed->disposition = proto::ADMISSION_DISPOSITION_PERMANENTLY_INFEASIBLE;
-    observed->reason = proto::ADMISSION_REASON_CONTEXT_TOO_LARGE;
-  } else {
-    observed->disposition =
-        proto::ADMISSION_DISPOSITION_TEMPORARILY_UNAVAILABLE;
-    observed->reason = proto::ADMISSION_REASON_KV_TEMPORARILY_INSUFFICIENT;
-  }
-}
-
 void send_reservation_release(const std::string& req_id,
                               const std::string& reservation_id,
                               const std::string& address,
-                              bool wait_for_inflight_pull = false) {
-  constexpr int32_t kMaxHardAttempts = 3;
+                              bool unsafe) {
+  constexpr int32_t kMaxAttempts = 3;
+  constexpr int32_t kTimeoutMs = 1000;
   constexpr int32_t kBackoffMs = 50;
-  const int32_t rpc_timeout_ms = std::max<int32_t>(
-      100, util::get_int_env("XLLM_RELEASE_RESERVATION_RPC_TIMEOUT_MS", 1000));
-  const int32_t max_wait_ms = std::max<int32_t>(
-      rpc_timeout_ms,
-      util::get_int_env("XLLM_SOURCE_RECLAIM_MAX_WAIT_MS", 120000));
   brpc::Channel channel;
   brpc::ChannelOptions options;
-  options.timeout_ms = rpc_timeout_ms;
-  options.connect_timeout_ms = rpc_timeout_ms;
+  options.timeout_ms = kTimeoutMs;
+  options.connect_timeout_ms = kTimeoutMs;
   options.max_retry = 0;
   if (channel.Init(address.c_str(), nullptr, &options) != 0) {
     LOG(ERROR) << "Decode reservation release failed, request_id=" << req_id
@@ -152,55 +174,50 @@ void send_reservation_release(const std::string& req_id,
   proto::ReleaseReservationRequest req;
   req.set_req_id(req_id);
   req.set_reservation_id(reservation_id);
-  const auto started = std::chrono::steady_clock::now();
-  int32_t attempt = 0;
-  int32_t hard_failures = 0;
-  while (true) {
-    ++attempt;
+  req.set_unsafe(unsafe);
+  for (int32_t attempt = 1; attempt <= kMaxAttempts; ++attempt) {
     brpc::Controller cntl;
     proto::ReleaseReservationResponse resp;
     stub.ReleaseReservation(&cntl, &req, &resp, nullptr);
     if (!cntl.Failed() &&
         (resp.result() == proto::ReleaseReservationResponse::RELEASED ||
          resp.result() == proto::ReleaseReservationResponse::NOT_WAITING)) {
-      LOG(INFO) << "Decode reservation release, request_id=" << req_id
-                << ", peer=" << address << ", result=" << resp.result()
-                << ", attempt=" << attempt;
+      if (unsafe && !resp.unsafe_leased()) {
+        LOG(ERROR) << "Decode did not lease an unsafe reservation, "
+                   << "request_id=" << req_id << ", peer=" << address
+                   << ", result=" << resp.result()
+                   << "; blocks may be reused while the transfer is still "
+                      "writing";
+      } else {
+        LOG(INFO) << "Decode reservation release, request_id=" << req_id
+                  << ", peer=" << address << ", result=" << resp.result()
+                  << ", unsafe=" << unsafe
+                  << ", unsafe_leased=" << resp.unsafe_leased()
+                  << ", attempt=" << attempt;
+      }
       return;
     }
-    const auto elapsed_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - started)
-            .count();
-    if (wait_for_inflight_pull && cntl.Failed() &&
-        cntl.ErrorCode() == brpc::ERPCTIMEDOUT && elapsed_ms < max_wait_ms) {
-      LOG(WARNING) << "Waiting for Decode in-flight KV pull to drain before "
-                   << "source reclaim, request_id=" << req_id
-                   << ", peer=" << address << ", attempt=" << attempt
-                   << ", elapsed_ms=" << elapsed_ms;
-      continue;
-    }
-    ++hard_failures;
     LOG(WARNING) << "Decode reservation release retry, request_id=" << req_id
-                 << ", peer=" << address << ", attempt=" << attempt
-                 << ", hard_failures=" << hard_failures
-                 << ", result=" << resp.result()
+                 << ", peer=" << address << ", unsafe=" << unsafe
+                 << ", attempt=" << attempt << ", result=" << resp.result()
                  << ", rpc_error=" << cntl.ErrorText();
-    if (hard_failures >= kMaxHardAttempts ||
-        (wait_for_inflight_pull && elapsed_ms >= max_wait_ms)) {
-      break;
+    if (attempt < kMaxAttempts) {
+      absl::SleepFor(absl::Milliseconds(kBackoffMs));
     }
-    absl::SleepFor(absl::Milliseconds(kBackoffMs));
   }
+  // An undelivered release never runs Decode's release path, so the blocks
+  // are not reset or reused; the waiting reservation stays allocated until
+  // unlink reclaims it. That is a capacity leak, not a use-after-free.
   LOG(ERROR) << "Decode reservation release exhausted retries, request_id="
-             << req_id << ", peer=" << address
-             << "; reservation may remain allocated";
+             << req_id << ", peer=" << address << ", unsafe=" << unsafe
+             << "; Decode keeps the reservation until unlink";
 }
 
 }  // namespace
 
 bool is_permanent_rejection(int32_t status_code) {
-  return status_code == kDecodeAddNewPromptTooLongStatusCode;
+  return status_code == kDecodeAddNewPromptTooLongStatusCode ||
+         status_code == kDecodeConstraintRejectedStatusCode;
 }
 
 bool exceeds_decode_capacity(size_t num_prompt_tokens,
@@ -249,14 +266,36 @@ KvSplitDispatchPlan resolve_kv_split_plan(
 }
 
 DisaggPDScheduler::DisaggPDScheduler(Engine* engine, const Options& options)
+    : DisaggPDScheduler(engine, options, /*start_services=*/true) {}
+
+DisaggPDScheduler::DisaggPDScheduler(Engine* engine,
+                                     const Options& options,
+                                     bool start_services)
     : ContinuousScheduler(engine, options), server_name_("DisaggPDServer") {
   if (!options_.instance_role().has_value()) {
     LOG(FATAL) << "Instance type is not set in disagg pd mode.";
   }
+  // The reserve keeps room for admitted decodes to grow; PD OOC keeps its
+  // own admission and never restores from host.
+  const bool reserve_decode = !options_.enable_pd_ooc() &&
+                              options_.instance_role() == InstanceRole::DECODE;
+  const ::xllm::SchedulerConfig& scheduler_config =
+      ::xllm::SchedulerConfig::get_instance();
+  decode_admission_ = std::make_unique<DecodeAdmission>(
+      engine_->block_manager_pool(),
+      DecodeAdmission::Options{
+          .dp_size = options_.dp_size(),
+          .reserved_tokens_per_request =
+              reserve_decode
+                  ? scheduler_config.decode_reserved_tokens_per_request()
+                  : 0,
+          .num_speculative_tokens = options_.num_speculative_tokens(),
+          .max_kv_cache_utilization =
+              scheduler_config.prefill_scheduling_memory_usage_threshold()});
 
   // Only initialize for non-OOC mode
   // OOC mode (PDOOCScheduler) will handle initialization in its own constructor
-  if (!options_.enable_pd_ooc()) {
+  if (start_services && !options_.enable_pd_ooc()) {
     // Start dispatch thread for prefill instance
     dispatch_thread_ = std::make_unique<std::thread>(
         &DisaggPDScheduler::dispatch_requests, this);
@@ -277,95 +316,31 @@ DisaggPDScheduler::DisaggPDScheduler(Engine* engine, const Options& options)
   }
 }
 
-namespace {
-
-class LambdaRpcClosure final : public ::google::protobuf::Closure {
- public:
-  explicit LambdaRpcClosure(std::function<void()> fn) : fn_(std::move(fn)) {}
-  void Run() override {
-    auto fn = std::move(fn_);
-    delete this;
-    fn();
-  }
-
- private:
-  std::function<void()> fn_;
-};
-
-int32_t first_generation_rpc_timeout_ms() {
-  const int32_t configured =
-      util::get_int_env("XLLM_FIRST_GENERATION_RPC_TIMEOUT_MS", 60000);
-  return std::max<int32_t>(100, configured);
-}
-
-}  // namespace
-
-void DisaggPDScheduler::begin_inflight_prefill_rpc() {
-  std::lock_guard<std::mutex> lock(inflight_prefill_rpcs_mutex_);
-  ++inflight_prefill_rpcs_;
-}
-
-void DisaggPDScheduler::end_inflight_prefill_rpc() {
-  std::lock_guard<std::mutex> lock(inflight_prefill_rpcs_mutex_);
-  CHECK_GT(inflight_prefill_rpcs_, 0U);
-  if (--inflight_prefill_rpcs_ == 0) {
-    inflight_prefill_rpcs_cv_.notify_all();
-  }
-}
-
-void DisaggPDScheduler::wait_inflight_prefill_rpcs() {
-  std::unique_lock<std::mutex> lock(inflight_prefill_rpcs_mutex_);
-  inflight_prefill_rpcs_cv_.wait(
-      lock, [this]() { return inflight_prefill_rpcs_ == 0; });
-}
-
-void DisaggPDScheduler::begin_inflight_reservation_release() {
-  std::lock_guard<std::mutex> lock(inflight_reservation_releases_mutex_);
-  ++inflight_reservation_releases_;
-}
-
-void DisaggPDScheduler::end_inflight_reservation_release() {
-  std::lock_guard<std::mutex> lock(inflight_reservation_releases_mutex_);
-  CHECK_GT(inflight_reservation_releases_, 0U);
-  if (--inflight_reservation_releases_ == 0) {
-    inflight_reservation_releases_cv_.notify_all();
-  }
-}
-
-void DisaggPDScheduler::wait_inflight_reservation_releases() {
-  std::unique_lock<std::mutex> lock(inflight_reservation_releases_mutex_);
-  inflight_reservation_releases_cv_.wait(
-      lock, [this]() { return inflight_reservation_releases_ == 0; });
-}
-
-void DisaggPDScheduler::wait_inflight_decode_pulls() {
-  std::unique_lock<std::mutex> lock(received_request_map_mutex_);
-  inflight_decode_pulls_cv_.wait(
-      lock, [this]() { return inflight_decode_pulls_.empty(); });
-}
-
 DisaggPDScheduler::~DisaggPDScheduler() {
-  // Stop accepting RPCs while the service and scheduler dependencies are alive.
-  // The RPC thread waits in Server::Join(), so Stop must precede its join.
-  auto rpc_server = ServerRegistry::get_instance().get_server(server_name_);
+  // start_rpc_server() waits in Server::Join; stop it before joining its
+  // thread.
+  auto* rpc_server = ServerRegistry::get_instance().get_server(server_name_);
   if (rpc_server != nullptr) {
     rpc_server->stop();
   }
+
+  if (dispatch_thread_ && dispatch_thread_->joinable()) {
+    prefill_request_queue_.enqueue(nullptr);
+  }
+
+  // Clean up common threads (shared by both OOC and non-OOC modes)
   if (rpc_server_thread_ && rpc_server_thread_->joinable()) {
     rpc_server_thread_->join();
   }
 
-  // Both dispatch queues use a null request as their termination signal.
-  prefill_request_queue_.enqueue(nullptr);
-  prefill_request_queue_offline_.enqueue(nullptr);
+  // Clean up dispatch thread (created in base class for non-OOC mode,
+  // or in subclass for OOC mode)
   if (dispatch_thread_ && dispatch_thread_->joinable()) {
     dispatch_thread_->join();
   }
 
-  wait_inflight_prefill_rpcs();
-  wait_inflight_decode_pulls();
-  wait_inflight_reservation_releases();
-
+  // Keep the registry-owned server alive until its borrowed thread pointer
+  // ends.
   if (rpc_server != nullptr) {
     ServerRegistry::get_instance().unregister_server(server_name_);
   }
@@ -576,24 +551,8 @@ void DisaggPDScheduler::start_rpc_server() {
 }
 
 void DisaggPDScheduler::step(const absl::Duration& timeout) {
-  const bool mark_prefill_busy =
-      options_.instance_role() == InstanceRole::PREFILL &&
-      (if_queue_not_empty() || request_queue_.size() > 0);
-  if (mark_prefill_busy) {
-    executing_prefill_step_.store(1, std::memory_order_relaxed);
-  }
-  struct ExecutingPrefillResetGuard {
-    std::atomic<uint32_t>* flag;
-    ~ExecutingPrefillResetGuard() {
-      if (flag != nullptr) {
-        flag->store(0, std::memory_order_relaxed);
-      }
-    }
-  } busy_guard{mark_prefill_busy ? &executing_prefill_step_ : nullptr};
+  release_expired_kv_unsafe_leases();
   ContinuousScheduler::step(timeout);
-  if (use_async_prefill_dp()) {
-    return;
-  }
   // Send first generation token to decode instance.
   // Always check (not gated on last_step_prefill_) because chunked prefill
   // mode does not set that flag and a chunked prefill may complete at any step.
@@ -606,11 +565,42 @@ void DisaggPDScheduler::step(const absl::Duration& timeout) {
 
 void DisaggPDScheduler::enqueue_ready_request(
     std::shared_ptr<Request> request) {
+  dispatch_waiting_requests_.fetch_add(1, std::memory_order_relaxed);
   if (request->offline()) {
     prefill_request_queue_offline_.enqueue(std::move(request));
     return;
   }
   prefill_request_queue_.enqueue(std::move(request));
+}
+
+void DisaggPDScheduler::append_request_queue_metrics(
+    std::vector<std::pair<std::string, size_t>>& queues) {
+  queues.emplace_back(
+      scheduler_queue_metric::kPdDispatch,
+      dispatch_waiting_requests_.load(std::memory_order_relaxed));
+  queues.emplace_back(
+      scheduler_queue_metric::kPdDispatchActive,
+      dispatch_active_requests_.load(std::memory_order_relaxed));
+  queues.emplace_back(scheduler_queue_metric::kPdKvPrepare,
+                      kv_preparing_requests_.load(std::memory_order_relaxed));
+  queues.emplace_back(
+      scheduler_queue_metric::kPdReservation,
+      reservation_waiting_requests_.load(std::memory_order_relaxed));
+  queues.emplace_back(scheduler_queue_metric::kPdKvLease,
+                      kv_unsafe_lease_holders_.load(std::memory_order_relaxed));
+}
+
+bool DisaggPDScheduler::discard_cancelled_dispatch_request(
+    const std::shared_ptr<Request>& request) {
+  request->update_connection_status();
+  if (!request->cancelled()) {
+    return false;
+  }
+  release_failed_request(request);
+  kv_cache_manager_->deallocate(request.get());
+  response_processor_->process_failed_request(
+      request, {StatusCode::CANCELLED, "Request cancelled before PD dispatch"});
+  return true;
 }
 
 // prefill send new request to remote instance
@@ -647,6 +637,14 @@ void DisaggPDScheduler::dispatch_requests() {
 
     std::shared_ptr<Request> request = pending.top();
     pending.pop();
+    dispatch_active_requests_.fetch_add(1, std::memory_order_relaxed);
+    dispatch_waiting_requests_.fetch_sub(1, std::memory_order_relaxed);
+    ScopeGuard dispatch_guard([this] {
+      dispatch_active_requests_.fetch_sub(1, std::memory_order_relaxed);
+    });
+    if (discard_cancelled_dispatch_request(request)) {
+      continue;
+    }
 
     std::string selected_instance = request->state().decode_address;
     if (selected_instance.empty()) {
@@ -657,15 +655,25 @@ void DisaggPDScheduler::dispatch_requests() {
       continue;
     }
 
+    // Stamp the reservation attempt before the RPC: unlink may arrive while
+    // AddNewRequests is in flight, even if the name is later linked again.
+    {
+      std::lock_guard<std::mutex> lock(decode_availability_mutex_);
+      request->state().decode_link_epoch =
+          decode_link_epochs_[selected_instance];
+    }
+
     std::vector<std::shared_ptr<Request>> requests;
     requests.emplace_back(request);
 
     const InstanceInfo remote_info =
         xservice_client_->get_instance_info(selected_instance);
-    if (remote_info.name.empty()) {
+    // Cleanup still needs this address if allocation times out before connect.
+    if (remote_info.name.empty() || remote_info.rpc_address.empty()) {
       response_processor_->process_failed_request(
           request,
-          {StatusCode::UNKNOWN, "failed to fetch remote decode instance info"});
+          {StatusCode::UNAVAILABLE,
+           "failed to fetch remote decode instance info"});
       continue;
     }
     remote_instances_info_[selected_instance] = remote_info;
@@ -746,37 +754,26 @@ void DisaggPDScheduler::dispatch_requests() {
     reqs.set_prefill_name(xservice_client_->get_instance_name());
     reqs.mutable_reqs()->Reserve(requests.size());
     // currently we only support one request once.
+    bool valid_requests = true;
     for (size_t i = 0; i < requests.size(); ++i) {
-      // proto::DisaggRequest req;
       auto req = reqs.mutable_reqs()->Add();
+      if (!fill_multimodal_metadata(*requests[i], req)) {
+        const Status status(StatusCode::INVALID_ARGUMENT,
+                            "Invalid VLM PD metadata");
+        response_processor_->process_failed_request(requests[i], status);
+        valid_requests = false;
+        break;
+      }
       req->set_req_id(requests[i]->request_id());
+      req->set_request_token_accounting(
+          requests[i]->token_accounting_enabled());
       req->set_reservation_id(requests[i]->state().pd_reservation_id);
       req->set_service_req_id(requests[i]->service_request_id());
-      if (requests[i]->v2_attempt_seq().has_value()) {
-        req->set_service_attempt_seq(*requests[i]->v2_attempt_seq());
-      }
       req->set_source_xservice_addr(requests[i]->source_xservice_addr());
       req->set_tokens_num(requests[i]->state().prompt_tokens.size());
       req->set_prompt(requests[i]->state().prompt);
       ADD_VECTOR_TO_PROTO(req->mutable_prompt_tokens(),
                           requests[i]->state().prompt_tokens);
-      const MMData& mm_data = requests[i]->sequences()[0]->mm_data();
-      if (mm_data.valid()) {
-        CHECK(mm_data.hold<MMItemVec>());
-        const auto& items = mm_data.items<MMItemVec>();
-        req->mutable_multimodal_prefix_identities()->Reserve(
-            static_cast<int32_t>(items.size()));
-        for (const auto& item : items) {
-          const auto& state = item.state();
-          const auto& key = state.schedule_data().key;
-          auto* identity = req->add_multimodal_prefix_identities();
-          identity->set_modality(static_cast<uint32_t>(item.type()));
-          identity->set_token_offset(state.token_pos().offset);
-          identity->set_token_length(state.token_pos().length);
-          identity->set_content_hash(reinterpret_cast<const char*>(key.data),
-                                     sizeof(key.data));
-        }
-      }
       req->set_stream(requests[i]->state().stream);
       req->set_x_request_id(requests[i]->x_request_id());
       req->set_x_request_time(requests[i]->x_request_time());
@@ -825,7 +822,21 @@ void DisaggPDScheduler::dispatch_requests() {
       req->set_json_object(requests[i]->state().sampling_param.json_object);
       req->set_json_reasoning_enabled(
           requests[i]->state().json_reasoning_enabled);
+      // G9: the per-request grammar identity rides the migrated request so
+      // the decode instance rebuilds the exact constraint instead of
+      // decoding the row unconstrained.
+      const GrammarSpec& spec = requests[i]->state().xgrammar_spec;
+      req->set_grammar_type(static_cast<int32_t>(spec.type));
+      req->set_grammar_source(spec.source);
+      req->set_grammar_strict(spec.strict);
       //*reqs.mutable_reqs()->Add() = req;
+    }
+    if (!valid_requests) {
+      std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+      for (const auto& failed : requests) {
+        req_to_channel_map_.erase(failed->request_id());
+      }
+      continue;
     }
     reqs.mutable_cluster_infos()->mutable_cluster_ids()->Add(
         instance_info_.cluster_ids.begin(), instance_info_.cluster_ids.end());
@@ -843,25 +854,19 @@ void DisaggPDScheduler::dispatch_requests() {
     stub->AddNewRequests(&cntl, &reqs, &resps, nullptr);
     const double allocation_rpc_seconds =
         allocation_rpc_timer.elapsed_seconds();
-    const uint64_t allocation_rpc_duration_ns =
-        static_cast<uint64_t>(allocation_rpc_seconds * 1000000000.0);
     if (cntl.Failed()) {
       LOG(ERROR) << "Failed to add new requests to decode instance : "
                  << selected_instance << ", error text : " << cntl.ErrorText();
+      const std::string allocation_peer =
+          cntl.remote_side().port == 0
+              ? remote_info.rpc_address
+              : butil::endpoint2str(cntl.remote_side()).c_str();
       for (auto& request : requests) {
-        // A failed RPC cannot prove that Decode rejected the reservation.
-        // Clear any earlier retry observation and let Service retain UNKNOWN
-        // ownership until its normal query/cancel cleanup proves termination.
-        request->state().decode_admission.reset();
-        response_processor_->process_failed_request(
-            request,
-            {StatusCode::UNKNOWN,
-             "Failed to add new requests to decode instance"});
-
-        {
-          std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
-          req_to_channel_map_.erase(request->request_id());
-        }
+        // The RPC may have allocated Decode blocks before its reply was lost.
+        request->state().decode_rpc_address = allocation_peer;
+        release_failed_request(request);
+        response_processor_->process_failed_request(request,
+                                                    rpc_failure_status(cntl));
       }
       continue;
     }
@@ -876,9 +881,19 @@ void DisaggPDScheduler::dispatch_requests() {
       linked_instance_.emplace(selected_instance);
     }
     for (size_t i = 0; i < requests.size(); ++i) {
-      record_decode_admission(
-          requests[i].get(), resps.resps()[i], allocation_rpc_duration_ns);
       if (resps.resps()[i].status_code() != 200) {
+        if (discard_cancelled_dispatch_request(requests[i])) {
+          continue;
+        }
+        if (resps.resps()[i].status_code() ==
+            kDecodeConstraintRejectedStatusCode) {
+          reject_unreconcilable_kv_split(
+              requests[i],
+              selected_instance,
+              "cannot restore the forwarded structured-output constraint",
+              /*release_prefill_blocks=*/true);
+          continue;
+        }
         if (is_permanent_rejection(resps.resps()[i].status_code())) {
           LOG(ERROR) << "Decode rejected an oversized prompt, request_id="
                      << requests[i]->request_id() << ", prompt_tokens="
@@ -889,13 +904,14 @@ void DisaggPDScheduler::dispatch_requests() {
         }
         // Keep created_time order: retry from the local pending queue instead
         // of the MPMC queue, which is not FIFO across HTTP threads.
+        dispatch_waiting_requests_.fetch_add(1, std::memory_order_relaxed);
         pending.push(requests[i]);
 
       } else {
+        const auto& resp = resps.resps()[i];
         for (auto& sequence : requests[i]->sequences()) {
           TransferKVInfo info;
           info.request_id = requests[i]->request_id();
-          const auto& resp = resps.resps()[i];
           // Re-resolve with the allocation response now at hand: the plan is
           // unchanged (same declared widths and write mode) while the
           // response's group layout decides whether the rank-local mapping
@@ -941,50 +957,29 @@ void DisaggPDScheduler::dispatch_requests() {
 
           sequence->kv_state().set_transfer_kv_info(std::move(info));
 
-          // Compress per-group transfer cursors to the D-side shared count.
-          // advance_group_transfer_block_idx is monotonic max, so this is a
-          // no-op if the group's remote_shared_num is 0 (SWA / LINEAR under
-          // DECODE, or D that got no prefix cache hit); when it is >0, P
-          // starts pushing at the first block D actually needs, skipping the
-          // shared prefix without touching P's own local shared_num.
-          const auto& mappings =
-              sequence->kv_state().transfer_kv_info()->mappings;
-          for (const KVTransferMapping& mapping : mappings) {
-            if (mapping.remote_shared_num == 0) {
-              continue;
-            }
-            const std::optional<BlockType> block_type =
-                block_type_from_cache_group_id(mapping.group_id);
-            if (!block_type.has_value()) {
-              LOG(ERROR) << "Unknown KV cache transfer group_id: "
-                         << mapping.group_id;
-              continue;
-            }
-            if (block_type.value() == BlockType::KV) {
-              sequence->kv_state().advance_transfer_block_idx(
-                  static_cast<size_t>(mapping.remote_shared_num));
-            } else {
-              sequence->kv_state().advance_group_transfer_block_idx(
-                  block_type.value(),
-                  static_cast<size_t>(mapping.remote_shared_num));
-            }
-          }
+          // Compress the per-group transfer cursors to the D-side shared
+          // count so this rank starts pushing at the first block D needs.
+          advance_transfer_cursor_to_shared_prefix(
+              sequence.get(),
+              static_cast<uint32_t>(instance_info_.kv_split_size));
         }
 
         // Retain the peer that actually accepted this RPC, even if discovery
         // changes before the asynchronous release task runs.
         requests[i]->state().decode_rpc_address =
             butil::endpoint2str(cntl.remote_side()).c_str();
-        // Push to request_queue_; it will be executed by the engine.
+        if (discard_cancelled_dispatch_request(requests[i])) {
+          continue;
+        }
         request_queue_.write(requests[i]);
       }
     }
-    VLOG(1) << "Prefill Decode allocation request_id="
-            << requests.front()->request_id()
-            << ", request_count=" << requests.size()
-            << ", prepare_ms=" << allocation_prepare_seconds * 1000.0
-            << ", rpc_ms=" << allocation_rpc_seconds * 1000.0 << ", total_ms="
-            << decode_allocation_timer.elapsed_seconds() * 1000.0;
+    VLOG(20) << "Prefill Decode allocation request_id="
+             << requests.front()->request_id()
+             << ", request_count=" << requests.size()
+             << ", prepare_ms=" << allocation_prepare_seconds * 1000.0
+             << ", rpc_ms=" << allocation_rpc_seconds * 1000.0 << ", total_ms="
+             << decode_allocation_timer.elapsed_seconds() * 1000.0;
   }
 }
 
@@ -992,107 +987,85 @@ void DisaggPDScheduler::prefill_send_first_generation() {
   if (running_sequences_.size() == 0) {
     return;
   }
-  prefill_send_first_generation_for_requests(running_requests_);
-}
-
-void DisaggPDScheduler::prefill_send_first_generation_for_requests(
-    std::vector<std::shared_ptr<Request>>& candidate_requests) {
-  if (candidate_requests.empty()) {
-    return;
-  }
 
   std::vector<std::shared_ptr<Request>> requests;
   std::vector<std::shared_ptr<Request>> non_stream_requests;
-  requests.reserve(candidate_requests.size());
-  non_stream_requests.reserve(candidate_requests.size());
-  for (size_t i = 0; i < candidate_requests.size(); ++i) {
-    auto request = candidate_requests[i];
-    if (request == nullptr || request->sequences().empty() ||
-        request->sequences()[0] == nullptr) {
-      continue;
-    }
-    Sequence* sequence = request->sequences()[0].get();
+  requests.reserve(running_requests_.size());
+  non_stream_requests.reserve(running_requests_.size());
+  for (size_t i = 0; i < running_requests_.size(); ++i) {
+    auto request = running_requests_[i];
     // Check if the request is a recently completed prefill request
-    if (sequence->num_generated_tokens() == 1) {
+    if (request->sequences()[0]->num_generated_tokens() == 1) {
+      dp_request_load_.remove(request);
       if (!options_.disable_log_stats()) {
-        request->log_statistic(request->elapsed_seconds());
+        request->log_prefill_statistic(request->elapsed_seconds());
       }
-#if defined(USE_MUSA)
-      if (options_.kv_cache_transfer_mode() == "PULL") {
-        auto* pool = dynamic_cast<BlockManagerPool*>(kv_cache_manager_);
-        if (pool != nullptr) {
-          const size_t released = pool->reclaim_completed_pd_prefill_swa(
-              request->sequences()[0].get());
-          LOG(INFO) << "[DSV4_PD_PREFILL_RECLAIM] request_id="
-                    << request->request_id() << ", released_swa=" << released
-                    << ", free_swa=" << pool->swa_free_blocks();
-        }
+      // EOS or max_tokens=1 can finish generation on Prefill. Deliver a
+      // terminal response instead of a handoff-only response: the service
+      // discards non-stream Prefill responses while waiting for Decode.
+      if (request->finished()) {
+        running_requests_[i] = nullptr;
+        release_failed_request(request);
+        response_processor_->process_completed_request(request);
+        cache_prefill_blocks(request.get());
+        kv_cache_manager_->deallocate(request.get());
+        continue;
       }
-#endif
-      // Publish newly computed full blocks to Prefill PrefixCache immediately
-      // (0ms delay) while `request` retains refcount >= 1 on all blocks/slots
-      // until Decode finishes pulling KV + LINEAR state.
-      cache_prefill_blocks(request.get());
       requests.emplace_back(request);
       if (!request->state().stream) {
         non_stream_requests.emplace_back(request);
       }
-      candidate_requests[i] = nullptr;
+      running_requests_[i] = nullptr;
     }
   }
   // call non_stream_request's callback in P instance when its prefill ends
   if (!non_stream_requests.empty()) {
-    response_processor_->process_completed_requests(non_stream_requests);
+    response_processor_->process_completed_requests(non_stream_requests,
+                                                    /*terminal=*/false);
   }
 
   // No prefill request needs to be transferred to decode.
-  if (requests.empty()) {
+  if (requests.size() == 0) {
     return;
   }
 
-  // Dispatch each completed request in parallel onto prefill_threadpool_ and
-  // issue non-blocking async FirstGeneration RPCs so PCP multibatch requests
-  // never serialize behind one another and prefill threads never block on pull.
-  for (auto& completed_req : requests) {
-    begin_inflight_prefill_rpc();
-    prefill_threadpool_.schedule([this,
-                                  request = std::move(completed_req)]() mutable {
-      auto fail_request = [this](const std::shared_ptr<Request>& req,
-                                 Status status) {
-        response_processor_->process_failed_request(req, status);
-        {
-          std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
-          req_to_channel_map_.erase(req->request_id());
-        }
-        response_processor_->wait_completion();
-        kv_cache_manager_->deallocate(req.get());
-      };
-      auto fail_handoff_request = [this, fail_request](
-                                      const std::shared_ptr<Request>& req,
-                                      Status status) {
-        release_failed_request(req);
-        if (req->state().stream) {
-          fail_request(req, status);
-          return;
-        }
-        response_processor_->wait_completion();
-        kv_cache_manager_->deallocate(req.get());
-      };
-
-      if (request->cancelled()) {
-        LOG(WARNING) << "Skipping FirstGeneration for cancelled request, "
-                     << "request_id: " << request->request_id();
-        fail_handoff_request(
-            request,
-            {StatusCode::CANCELLED, "Request cancelled before decode handoff"});
-        end_inflight_prefill_rpc();
+  prefill_threadpool_.schedule([this,
+                                requests = std::move(requests)]() mutable {
+    // send request first token to remote instance
+    // TODO: here we only support one sequence for now.
+    auto fail_request = [this](const std::shared_ptr<Request>& request,
+                               Status status) {
+      response_processor_->process_failed_request(request, status);
+      {
+        std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+        req_to_channel_map_.erase(request->request_id());
+      }
+      response_processor_->wait_completion();
+      kv_cache_manager_->deallocate(request.get());
+    };
+    // Release the Decode reservation when handoff preparation or the
+    // FirstGeneration RPC fails. The non-stream Prefill response is only a
+    // phase output (finished=false), so failure must send a terminal error.
+    auto fail_handoff_request = [this, &fail_request](
+                                    const std::shared_ptr<Request>& request,
+                                    Status status) {
+      release_failed_request(request);
+      if (request->state().stream) {
+        fail_request(request, status);
         return;
       }
-
-      auto first_generation_timer = std::make_shared<Timer>();
-      auto gens = std::make_shared<proto::DisaggGenerationsRequests>();
-      auto* gen = gens->mutable_multi_gens()->Add();
+      response_processor_->process_failed_request(request, status);
+      response_processor_->wait_completion();
+      kv_cache_manager_->deallocate(request.get());
+    };
+    for (auto& request : requests) {
+      Timer first_generation_timer;
+      // TODO: support batch request later
+      proto::DisaggGenerationsRequests gens;
+      auto gen = gens.mutable_multi_gens()->Add();
       gen->set_req_id(request->request_id());
+      gen->set_mrope_position_delta(
+          request->sequences()[0]->get_mrope_position_delta());
       gen->set_x_request_id(request->x_request_id());
       gen->set_x_request_time(request->x_request_time());
       const size_t num_cached_tokens = request->num_prefix_cache_tokens();
@@ -1106,14 +1079,14 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
       } else {
         gen->set_num_cached_tokens(static_cast<int32_t>(num_cached_tokens));
       }
-      gen->set_mrope_position_delta(
-          request->sequences()[0]->get_mrope_position_delta());
       if (request->sequences()[0]->first_token().has_value()) {
-        auto* token = gen->mutable_tokens()->Add();
+        auto token = gen->mutable_tokens()->Add();
         token->set_token_id(
             request->sequences()[0]->first_token().value().token_id);
         token->set_time_to_first_token_latency_seconds(
             request->sequences()[0]->time_to_first_token_latency_seconds());
+        token->set_prefill_text_withheld(
+            request->sequences()[0]->prefill_text_withheld());
         if (request->sequences()[0]
                 ->first_token()
                 .value()
@@ -1134,6 +1107,8 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
             request->sequences()[0]->first_token().value().token_top_logprobs);
       }
       gen->set_kv_cache_transfer_mode(options_.kv_cache_transfer_mode());
+      // PUSH is completed before FirstGeneration. Only native PULL needs
+      // source cache metadata in this request.
       if (options_.kv_cache_transfer_mode() == "PULL") {
         ADD_VECTOR_TO_PROTO(gen->mutable_cluster_ids(),
                             instance_info_.cluster_ids);
@@ -1183,8 +1158,7 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
           fail_handoff_request(
               request,
               {StatusCode::UNKNOWN, "Missing MTP bootstrap embedding"});
-          end_inflight_prefill_rpc();
-          return;
+          continue;
         }
         torch::Tensor embedding_cpu = safe_to(embedding, torch::kCPU);
         if (!util::torch_to_proto(embedding_cpu,
@@ -1194,139 +1168,96 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
           fail_handoff_request(request,
                                {StatusCode::UNKNOWN,
                                 "Failed to serialize MTP bootstrap embedding"});
-          end_inflight_prefill_rpc();
-          return;
+          continue;
         }
         request->sequences()[0]->clear_mtp_bootstrap_embedding();
       }
-      const double prepare_seconds = first_generation_timer->elapsed_seconds();
+      const double prepare_seconds = first_generation_timer.elapsed_seconds();
 
+      // send first gens to remote instance
       proto::DisaggPDService_Stub* stub = nullptr;
       {
         std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
-        auto it = req_to_channel_map_.find(request->request_id());
-        if (it != req_to_channel_map_.end()) {
-          stub = it->second;
-        }
+        // now we only support one request once.
+        stub = req_to_channel_map_[request->request_id()];
       }
-      if (stub == nullptr) {
-        LOG(ERROR) << "Missing Decode RPC stub for FirstGeneration, request_id: "
-                   << request->request_id();
+
+      // Finish the Prefill response before Decode can produce later tokens.
+      response_processor_->wait_completion();
+      const std::optional<uint64_t> confirmed_tokens =
+          request->confirmed_output_tokens();
+      if (confirmed_tokens.has_value()) {
+        gen->set_confirmed_upstream_output_tokens(*confirmed_tokens);
+      }
+
+      // TODO: Async call later
+      proto::Status resp;
+      brpc::Controller cntl;
+      Timer rpc_timer;
+      gen->set_upstream_elapsed_seconds(request->end_to_end_latency_seconds());
+      request_timing_to_proto(request->state().timing->snapshot(),
+                              gen->mutable_phase_timing());
+      stub->FirstGeneration(&cntl, &gens, &resp, nullptr);
+      const double rpc_seconds = rpc_timer.elapsed_seconds();
+      VLOG(1) << "Prefill first-generation request_id=" << request->request_id()
+              << ", prepare_ms=" << prepare_seconds * 1000.0
+              << ", rpc_ms=" << rpc_seconds * 1000.0 << ", total_ms="
+              << first_generation_timer.elapsed_seconds() * 1000.0;
+
+      const bool sent_first_generation = !cntl.Failed() && resp.ok();
+      if (!sent_first_generation) {
+        LOG(ERROR) << "Failed to send first generation to decode instance : "
+                   << request->state().decode_address
+                   << ", error text : " << cntl.ErrorText()
+                   << ", response status: " << resp.ok();
         fail_handoff_request(
             request,
             {StatusCode::UNAVAILABLE,
-             "Missing Decode RPC stub for FirstGeneration"});
-        end_inflight_prefill_rpc();
-        return;
+             "Failed to send first generation to decode instance"});
+        continue;
       }
 
-      // Drain first-token SSE before Decode may generate subsequent tokens.
-      response_processor_->wait_completion();
-      LOG_FIRST_N(INFO, 1)
-          << "[PD_FIRST_TOKEN_ORDER] responses_drained_before_decode_handoff";
+      // Use the original ingress clock after Decode acknowledges acceptance.
+      // This completes ingress TTFT only; generation stages remain pd_local.
+      // Never subtract clocks across hosts.
+      request->state().timing->mark_pd_handoff_accepted();
+      request->record_server_first_token();
+      request->end_inflight();
 
-      if (request->cancelled()) {
-        LOG(WARNING) << "Aborting FirstGeneration before RPC dispatch, "
-                     << "request_id: " << request->request_id();
-        fail_handoff_request(
-            request,
-            {StatusCode::CANCELLED, "Request cancelled before decode handoff"});
-        end_inflight_prefill_rpc();
-        return;
+      // The handoff succeeded, so the Decode instance owns the reservation.
+      request->state().decode_rpc_address.clear();
+
+      {
+        std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+        req_to_channel_map_.erase(request->request_id());
       }
-
-      auto rpc_timer = std::make_shared<Timer>();
-      gen->set_upstream_elapsed_seconds(request->end_to_end_latency_seconds());
-      auto cntl = std::make_shared<brpc::Controller>();
-      cntl->set_timeout_ms(first_generation_rpc_timeout_ms());
-      auto resp = std::make_shared<proto::Status>();
-      auto* done = new LambdaRpcClosure(
-          [this,
-           request,
-           gens,
-           cntl,
-           resp,
-           prepare_seconds,
-           rpc_timer,
-           first_generation_timer,
-           fail_handoff_request]() mutable {
-            const double rpc_seconds = rpc_timer->elapsed_seconds();
-            const double total_seconds =
-                first_generation_timer->elapsed_seconds();
-            prefill_reclaim_threadpool_.schedule(
-                [this,
-                 request = std::move(request),
-                 cntl = std::move(cntl),
-                 resp = std::move(resp),
-                 prepare_seconds,
-                 rpc_seconds,
-                 total_seconds,
-                 fail_handoff_request]() mutable {
-                  VLOG(1) << "Prefill first-generation request_id="
-                          << request->request_id()
-                          << ", prepare_ms=" << prepare_seconds * 1000.0
-                          << ", rpc_ms=" << rpc_seconds * 1000.0
-                          << ", total_ms=" << total_seconds * 1000.0;
-                  const bool sent_first_generation =
-                      !cntl->Failed() && resp->ok();
-                  if (!sent_first_generation) {
-                    LOG(ERROR)
-                        << "Failed to send first generation to decode instance : "
-                        << request->state().decode_address
-                        << ", error text : " << cntl->ErrorText()
-                        << ", response status: " << resp->ok();
-                    if (cntl->Failed()) {
-                      // Decode may have already popped the waiting reservation
-                      // and entered an asynchronous KV/LINEAR PULL before this
-                      // RPC timed out on Prefill. Notify the client promptly,
-                      // but hold source KV/LINEAR blocks until Decode confirms
-                      // the reservation / in-flight PULL has terminated.
-                      if (request->state().stream) {
-                        response_processor_->process_failed_request(
-                            request,
-                            {StatusCode::UNAVAILABLE,
-                             "Failed to send first generation to decode instance"});
-                      }
-                      {
-                        std::lock_guard<std::mutex> lock(
-                            req_to_channel_map_mutex_);
-                        req_to_channel_map_.erase(request->request_id());
-                      }
-                      response_processor_->wait_completion();
-                      reclaim_failed_handoff_source(std::move(request));
-                    } else {
-                      fail_handoff_request(
-                          request,
-                          {StatusCode::UNAVAILABLE,
-                           "Failed to send first generation to decode instance"});
-                    }
-                    end_inflight_prefill_rpc();
-                    return;
-                  }
-
-                  request->state().decode_rpc_address.clear();
-                  {
-                    std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
-                    req_to_channel_map_.erase(request->request_id());
-                  }
-                  kv_cache_manager_->deallocate(request.get());
-                  end_inflight_prefill_rpc();
-                });
-          });
-      stub->FirstGeneration(cntl.get(), gens.get(), resp.get(), done);
-    });
-  }
+      cache_prefill_blocks(request.get());
+      kv_cache_manager_->deallocate(request.get());
+    }
+  });
 }
 
 void DisaggPDScheduler::release_failed_request(
     const std::shared_ptr<Request>& request) {
+  // Two terminal paths (batch output and terminal collection) can call this
+  // for the same request. Serialize the gate with the channel erase: the first
+  // caller takes the address and sends the release; later callers see it empty.
+  std::string address;
+  bool unsafe = false;
   {
     std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
     req_to_channel_map_.erase(request->request_id());
+    unsafe = request->kv_push_unsafe();
+    address = std::move(request->state().decode_rpc_address);
+    request->state().decode_rpc_address.clear();
   }
-  std::string address = std::move(request->state().decode_rpc_address);
-  request->state().decode_rpc_address.clear();
   if (address.empty()) {
+    if (unsafe) {
+      LOG(WARNING) << "Unsafe KV push release skipped: the Decode address was "
+                   << "already consumed by another terminal path or the "
+                   << "request was never accepted, request_id="
+                   << request->request_id();
+    }
     return;
   }
   const std::string req_id = request->request_id();
@@ -1334,49 +1265,54 @@ void DisaggPDScheduler::release_failed_request(
   if (reservation_id.empty()) {
     LOG(ERROR)
         << "Cannot release Decode reservation without identity, request_id="
-        << req_id << ", peer=" << address;
+        << req_id << ", peer=" << address << ", unsafe=" << unsafe;
     return;
   }
 
-  begin_inflight_reservation_release();
+  // This request has been removed from the scheduling queue. LLMEngine::step
+  // waits for every worker, whose step_internal waits for all PUSH futures
+  // (also in overlap mode). Thus prior chunks cannot still write remote KV,
+  // and this failed request cannot enter a later batch or FirstGeneration.
+  // Capture values only: neither Request nor the scheduler's cached raw stub
+  // is needed by retries. The pool drains these tasks during destruction.
   reservation_release_threadpool_.schedule(
-      [this, req_id, reservation_id, address] {
-        send_reservation_release(
-            req_id, reservation_id, address, /*wait_for_inflight_pull=*/false);
-        end_inflight_reservation_release();
+      [req_id, reservation_id, address, unsafe] {
+        send_reservation_release(req_id, reservation_id, address, unsafe);
       });
 }
 
-void DisaggPDScheduler::reclaim_failed_handoff_source(
-    std::shared_ptr<Request> request) {
-  if (request == nullptr) {
-    return;
+bool DisaggPDScheduler::reject_queued_request(
+    const std::shared_ptr<Request>& request) {
+  // Only the normal Prefill dispatch queue holds a Decode reservation but
+  // has not yet entered a forward. Do not release an OOC transfer or an
+  // already scheduled chunk whose source KV may still be in use.
+  if (options_.enable_pd_ooc() ||
+      options_.instance_role() == InstanceRole::DECODE ||
+      request->cancelled() || request->has_terminal_outcome() ||
+      request->state().decode_address.empty() ||
+      request->state().pd_reservation_id.empty()) {
+    return false;
   }
-  std::string address = std::move(request->state().decode_rpc_address);
-  request->state().decode_rpc_address.clear();
-  const std::string req_id = request->request_id();
-  const std::string reservation_id = request->state().pd_reservation_id;
-  if (address.empty() || reservation_id.empty()) {
-    if (!address.empty() && reservation_id.empty()) {
-      LOG(ERROR) << "Cannot fence Decode in-flight pull without reservation "
-                 << "identity, request_id=" << req_id << ", peer=" << address;
+  const std::string& decode_name = request->state().decode_address;
+  {
+    std::lock_guard<std::mutex> lock(decode_availability_mutex_);
+    const auto it = decode_link_epochs_.find(decode_name);
+    if (!unlinked_instances_.contains(decode_name) &&
+        (it == decode_link_epochs_.end() ||
+         request->state().decode_link_epoch >= it->second)) {
+      return false;
     }
-    kv_cache_manager_->deallocate(request.get());
-    return;
   }
-
-  begin_inflight_reservation_release();
-  reservation_release_threadpool_.schedule(
-      [this,
-       request = std::move(request),
-       req_id,
-       reservation_id,
-       address = std::move(address)]() mutable {
-        send_reservation_release(
-            req_id, reservation_id, address, /*wait_for_inflight_pull=*/true);
-        kv_cache_manager_->deallocate(request.get());
-        end_inflight_reservation_release();
-      });
+  LOG(WARNING) << "Decode instance unlinked before Prefill scheduling, "
+               << "request_id=" << request->request_id()
+               << ", decode_instance=" << decode_name;
+  release_failed_request(request);
+  kv_cache_manager_->deallocate(request.get());
+  response_processor_->process_failed_request(
+      request,
+      {StatusCode::UNAVAILABLE,
+       "Decode instance unlinked before Prefill KV transfer"});
+  return true;
 }
 
 std::shared_ptr<Request> DisaggPDScheduler::take_waiting_request(
@@ -1387,6 +1323,8 @@ std::shared_ptr<Request> DisaggPDScheduler::take_waiting_request(
   }
   auto request = std::move(it->second);
   received_request_map_.erase(it);
+  reservation_waiting_requests_.store(received_request_map_.size(),
+                                      std::memory_order_relaxed);
   auto inst_it = request_to_instance_map_.find(req_id);
   if (inst_it != request_to_instance_map_.end()) {
     auto reverse_it = instance_to_received_requests_map_.find(inst_it->second);
@@ -1401,60 +1339,180 @@ std::shared_ptr<Request> DisaggPDScheduler::take_waiting_request(
   return request;
 }
 
-void DisaggPDScheduler::release_reservation_async(
-    const std::string& req_id,
-    const std::string& reservation_id,
-    std::function<void(bool)> done_cb) {
-  if (reservation_id.empty()) {
-    done_cb(false);
+void DisaggPDScheduler::prune_cancelled_reservations(absl::Time now) {
+  if (now < next_cancellation_prune_) {
     return;
   }
-  std::shared_ptr<Request> waiting_request;
-  {
-    std::unique_lock<std::mutex> lock(received_request_map_mutex_);
-    auto it = received_request_map_.find(req_id);
-    if (it != received_request_map_.end()) {
-      if (it->second->state().pd_reservation_id != reservation_id) {
-        done_cb(false);
-        return;
-      }
-      waiting_request = take_waiting_request(req_id);
+  for (auto it = decode_cancellation_entries_.begin();
+       it != decode_cancellation_entries_.end();) {
+    if (it->second.request.expired()) {
+      it = decode_cancellation_entries_.erase(it);
     } else {
-      auto pull_it = inflight_decode_pulls_.find(req_id);
-      if (pull_it == inflight_decode_pulls_.end() ||
-          pull_it->second->reservation_id != reservation_id ||
-          pull_it->second->committed) {
-        done_cb(false);
-        return;
-      }
-      auto inflight = pull_it->second;
-      inflight->release_requested = true;
-      if (inflight->request != nullptr) {
-        inflight->request->set_cancel();
-      }
-      if (inflight->completed) {
-        const bool released = !inflight->committed;
-        lock.unlock();
-        done_cb(released);
-        return;
-      }
-      inflight->release_waiters.emplace_back(std::move(done_cb));
-      return;
+      ++it;
     }
   }
-  for (const auto& sequence : waiting_request->sequences()) {
-    engine_->block_manager_pool()->deallocate_without_cache(sequence.get());
+  for (auto it = cancelled_reservations_.begin();
+       it != cancelled_reservations_.end();) {
+    if (it->second <= now) {
+      it = cancelled_reservations_.erase(it);
+    } else {
+      ++it;
+    }
   }
-  done_cb(true);
+  next_cancellation_prune_ = now + kCancellationPruneInterval;
+}
+
+bool DisaggPDScheduler::is_cancelled_reservation(const Request& request) {
+  prune_cancelled_reservations(absl::Now());
+  return cancelled_reservations_.contains(
+      reservation_key(request.request_id(), request.state().pd_reservation_id));
 }
 
 bool DisaggPDScheduler::release_reservation(const std::string& req_id,
-                                            const std::string& reservation_id) {
-  std::promise<bool> prom;
-  auto fut = prom.get_future();
-  release_reservation_async(
-      req_id, reservation_id, [&prom](bool released) { prom.set_value(released); });
-  return fut.get();
+                                            const std::string& reservation_id,
+                                            bool unsafe,
+                                            bool* unsafe_leased) {
+  if (unsafe_leased != nullptr) {
+    *unsafe_leased = false;
+  }
+  if (req_id.empty() || reservation_id.empty()) {
+    return false;
+  }
+  std::shared_ptr<Request> request;
+  bool leased = false;
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    prune_cancelled_reservations(now);
+    // Release may arrive before AddNewRequests registers the reservation.
+    // Tombstone this attempt even if it is absent or a different attempt is
+    // waiting; a late AddNewRequests must not resurrect a released allocation.
+    cancelled_reservations_[reservation_key(req_id, reservation_id)] =
+        now + kCancellationTombstoneTtl;
+    auto it = received_request_map_.find(req_id);
+    if (it == received_request_map_.end() ||
+        it->second->state().pd_reservation_id != reservation_id) {
+      if (unsafe) {
+        LOG(WARNING) << "Unsafe release has no matching waiting reservation, "
+                     << "request_id=" << req_id
+                     << ", reservation_id=" << reservation_id;
+      }
+      return false;
+    }
+    request = take_waiting_request(req_id);
+    decode_cancellation_entries_.erase(req_id);
+    leased = lease_waiting_reservation_if_unsafe_locked(
+        req_id, request, now, unsafe);
+  }
+  // Deallocation stays outside the lock, as in the clean path.
+  if (request != nullptr && !leased) {
+    request->reset();
+    request->end_inflight();
+  }
+  if (unsafe_leased != nullptr) {
+    *unsafe_leased = leased;
+  }
+  return true;
+}
+
+bool DisaggPDScheduler::lease_waiting_reservation_if_unsafe_locked(
+    const std::string& req_id,
+    const std::shared_ptr<Request>& request,
+    absl::Time now,
+    bool unsafe) {
+  // PD-OOC has no lease expiry loop, so a lease there would hold blocks
+  // forever. Keep that opt-out at the only place that creates leases; callers
+  // pass the raw unsafe intent and cannot bypass it.
+  if (request == nullptr || !unsafe || !supports_kv_unsafe_lease()) {
+    return false;
+  }
+  // The sender could not prove it stopped writing these buffers. Park the
+  // request (and with it every target block) until the lease expires instead
+  // of returning the blocks to the pool for immediate reuse.
+  const absl::Time lease_deadline =
+      now +
+      absl::Seconds(
+          ::xllm::DisaggPDConfig::get_instance().kv_unsafe_lease_seconds());
+  kv_unsafe_leases_.push_back({request, lease_deadline});
+  kv_unsafe_lease_holders_.fetch_add(1, std::memory_order_relaxed);
+  LOG(WARNING) << "Decode holds KV blocks of an unsafe PUSH transfer, "
+               << "request_id=" << req_id
+               << ", reservation_id=" << request->state().pd_reservation_id
+               << ", release_at=" << lease_deadline;
+  return true;
+}
+
+void DisaggPDScheduler::release_expired_kv_unsafe_leases() {
+  if (kv_unsafe_lease_holders_.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
+  std::vector<std::shared_ptr<Request>> expired;
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    for (auto it = kv_unsafe_leases_.begin(); it != kv_unsafe_leases_.end();) {
+      if (it->deadline <= now) {
+        expired.emplace_back(std::move(it->request));
+        it = kv_unsafe_leases_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (expired.empty()) {
+    return;
+  }
+  kv_unsafe_lease_holders_.fetch_sub(expired.size(), std::memory_order_relaxed);
+  for (const auto& request : expired) {
+    LOG(INFO) << "KV unsafe-transfer lease expired, returning blocks, "
+              << "request_id=" << request->request_id();
+    request->reset();
+  }
+}
+
+proto::CancelRequestResponse::Result DisaggPDScheduler::cancel_request(
+    const proto::CancelRequestRequest& cancellation) {
+  using Response = proto::CancelRequestResponse;
+  if (cancellation.req_id().empty() || cancellation.service_req_id().empty() ||
+      cancellation.source_xservice_addr().empty()) {
+    return Response::INVALID_ARGUMENT;
+  }
+  if (options_.instance_role() != InstanceRole::DECODE ||
+      options_.enable_pd_ooc()) {
+    return Response::NOT_SUPPORTED;
+  }
+  std::shared_ptr<Request> request;
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    auto it = decode_cancellation_entries_.find(cancellation.req_id());
+    if (it == decode_cancellation_entries_.end()) {
+      return Response::NOT_FOUND;
+    }
+    request = it->second.request.lock();
+    if (request == nullptr) {
+      decode_cancellation_entries_.erase(it);
+      return Response::NOT_FOUND;
+    }
+    if (request->service_request_id() != cancellation.service_req_id() ||
+        request->source_xservice_addr() !=
+            cancellation.source_xservice_addr()) {
+      return Response::NOT_FOUND;
+    }
+    if (request->has_terminal_outcome()) {
+      return Response::ALREADY_FINISHED;
+    }
+    if (!it->second.ready) {
+      return Response::NOT_READY;
+    }
+    if (it->second.cancel_requested) {
+      return Response::ACCEPTED;
+    }
+    // Claim the submission before unlocking so concurrent retries share it.
+    it->second.cancel_requested = true;
+  }
+  // Scheduler-side apply_cancel_requests() skips requests finished meanwhile.
+  cancel_request_queue_->submit(std::move(request));
+  return Response::ACCEPTED;
 }
 
 // request is received from prefill
@@ -1466,22 +1524,30 @@ bool DisaggPDScheduler::decode_schedule(
 
   {
     std::unique_lock<std::mutex> lock(received_request_map_mutex_);
-    if (received_request_map_.find(request->request_id()) !=
-            received_request_map_.end() ||
-        inflight_decode_pulls_.find(request->request_id()) !=
-            inflight_decode_pulls_.end()) {
+    if (is_cancelled_reservation(*request)) {
+      lock.unlock();
+      request->reset();
+      return false;
+    }
+    const auto cancellation_it =
+        decode_cancellation_entries_.find(request->request_id());
+    if (cancellation_it != decode_cancellation_entries_.end() &&
+        !cancellation_it->second.request.expired()) {
       LOG(ERROR) << "Decode receive duplicate request_id from prefill: "
                  << request->request_id();
       lock.unlock();
-      for (const auto& sequence : request->sequences()) {
-        engine_->block_manager_pool()->deallocate_without_cache(sequence.get());
-      }
+      request->reset();
       return false;
     }
+    request->begin_inflight();
     received_request_map_[request->request_id()] = request;
+    decode_cancellation_entries_[request->request_id()] = {
+        request, /*ready=*/false, /*cancel_requested=*/false};
     instance_to_received_requests_map_[prefill_instance_name].insert(
         request->request_id());
     request_to_instance_map_[request->request_id()] = prefill_instance_name;
+    reservation_waiting_requests_.store(received_request_map_.size(),
+                                        std::memory_order_relaxed);
   }
 
   return true;
@@ -1502,173 +1568,54 @@ bool DisaggPDScheduler::decode_recv_first_generation(
     std::vector<KVTransferMapping> source_mappings,
     int32_t src_dp_size,
     int32_t src_dp_rank,
+    bool prefill_text_withheld,
     torch::Tensor mtp_bootstrap_embedding,
     int32_t num_cached_tokens,
-    int32_t mrope_position_delta) {
-  std::promise<bool> prom;
-  auto fut = prom.get_future();
-  decode_recv_first_generation_async(
-      req_id,
-      token_id,
-      has_logprob,
-      logprob,
-      time_to_first_token_latency_seconds,
-      upstream_elapsed_seconds,
-      std::move(top_tokens),
-      std::move(top_logprobs),
-      kv_cache_transfer_mode,
-      std::move(src_cluster_ids),
-      std::move(src_addrs),
-      std::move(source_mappings),
-      src_dp_size,
-      src_dp_rank,
-      std::move(mtp_bootstrap_embedding),
-      num_cached_tokens,
-      mrope_position_delta,
-      [&prom](bool ok) { prom.set_value(ok); });
-  return fut.get();
-}
-
-void DisaggPDScheduler::decode_recv_first_generation_async(
-    const std::string& req_id,
-    int64_t token_id,
-    bool has_logprob,
-    float logprob,
-    double time_to_first_token_latency_seconds,
-    double upstream_elapsed_seconds,
-    std::vector<int64_t> top_tokens,
-    std::vector<float> top_logprobs,
-    const std::string& kv_cache_transfer_mode,
-    std::vector<uint64_t> src_cluster_ids,
-    std::vector<std::string> src_addrs,
-    std::vector<KVTransferMapping> source_mappings,
-    int32_t src_dp_size,
-    int32_t src_dp_rank,
-    torch::Tensor mtp_bootstrap_embedding,
-    int32_t num_cached_tokens,
-    int32_t mrope_position_delta,
-    std::function<void(bool)> done_cb) {
-  auto receive_timer = std::make_shared<Timer>();
+    const proto::RequestPhaseTiming* phase_timing,
+    std::optional<int32_t> mrope_position_delta,
+    std::optional<uint64_t> confirmed_upstream_output_tokens) {
+  Timer receive_timer;
+  // push to request_queue_, and will be executed by engine.
   std::shared_ptr<Request> request = nullptr;
-  auto inflight = std::make_shared<InflightDecodePull>();
   {
     std::lock_guard<std::mutex> lock(received_request_map_mutex_);
     auto it = received_request_map_.find(req_id);
     if (it == received_request_map_.end()) {
       LOG(ERROR) << "Failed to find request, request id: " << req_id;
-      done_cb(false);
-      return;
-    }
-    auto inst_it = request_to_instance_map_.find(req_id);
-    if (inst_it != request_to_instance_map_.end()) {
-      inflight->prefill_instance_name = inst_it->second;
+      return false;
     }
     request = take_waiting_request(req_id);
-    inflight->reservation_id = request->state().pd_reservation_id;
-    inflight->request = request;
-    inflight_decode_pulls_[req_id] = inflight;
-  }
-
-  auto deallocate_request_without_cache = [this](Request* req) {
-    if (req == nullptr) {
-      return;
-    }
-    auto* pool = engine_->block_manager_pool();
-    for (auto& seq : req->sequences()) {
-      if (seq == nullptr) {
-        continue;
-      }
-      if (pool != nullptr) {
-        pool->deallocate_without_cache(seq.get());
-      } else {
-        kv_cache_manager_->deallocate(seq.get());
-      }
-    }
-  };
-
-  auto done_shared = std::make_shared<std::function<void(bool)>>(std::move(done_cb));
-
-  auto abort_handoff = [this,
-                        req_id,
-                        inflight,
-                        deallocate_request_without_cache,
-                        done_shared](Request* req) {
-    deallocate_request_without_cache(req);
-    std::vector<std::function<void(bool)>> waiters;
-    {
-      std::lock_guard<std::mutex> lock(received_request_map_mutex_);
-      inflight->completed = true;
-      auto it = inflight_decode_pulls_.find(req_id);
-      if (it != inflight_decode_pulls_.end() && it->second == inflight) {
-        inflight_decode_pulls_.erase(it);
-      }
-      waiters = std::move(inflight->release_waiters);
-      inflight_decode_pulls_cv_.notify_all();
-    }
-    for (auto& waiter : waiters) {
-      waiter(true);
-    }
-    (*done_shared)(false);
-  };
-
-  auto commit_handoff = [this,
-                         req_id,
-                         inflight,
-                         abort_handoff,
-                         done_shared](const std::shared_ptr<Request>& req,
-                                      double prepare_seconds,
-                                      const std::shared_ptr<Timer>& timer) {
-    Timer enqueue_timer;
-    bool aborted_by_release = false;
-    bool enqueue_failed = false;
-    {
-      std::lock_guard<std::mutex> lock(received_request_map_mutex_);
-      if (inflight->release_requested || req->cancelled()) {
-        aborted_by_release = true;
-      } else if (!request_queue_.write(req)) {
-        enqueue_failed = true;
-      } else {
-        inflight->committed = true;
-        inflight->completed = true;
-        auto it = inflight_decode_pulls_.find(req_id);
-        if (it != inflight_decode_pulls_.end() && it->second == inflight) {
-          inflight_decode_pulls_.erase(it);
-        }
-        inflight_decode_pulls_cv_.notify_all();
-      }
-    }
-    if (aborted_by_release) {
-      LOG(WARNING) << "Dropping Decode request cancelled/released before commit, "
-                   << "request_id: " << req_id;
-      abort_handoff(req.get());
-      return;
-    }
-    if (enqueue_failed) {
-      LOG(ERROR) << "Failed to enqueue decode request, request_id: " << req_id;
-      abort_handoff(req.get());
-      return;
-    }
-    VLOG(1) << "Decode first-generation request_id=" << req_id
-            << ", prepare_ms=" << prepare_seconds * 1000.0
-            << ", enqueue_ms=" << enqueue_timer.elapsed_seconds() * 1000.0
-            << ", total_ms=" << timer->elapsed_seconds() * 1000.0;
-    (*done_shared)(true);
-  };
-
-  if (inflight->release_requested || request->cancelled()) {
-    LOG(WARNING) << "Dropping Decode FirstGeneration for cancelled request, "
-                 << "request_id: " << req_id;
-    abort_handoff(request.get());
-    return;
   }
 
   auto& sequences = request->sequences();
+  if (confirmed_upstream_output_tokens.has_value()) {
+    request->confirm_upstream_output(*confirmed_upstream_output_tokens);
+  }
+  request->state().timing->restore_pd(request_timing_from_proto(phase_timing));
+  kv_preparing_requests_.fetch_add(1, std::memory_order_relaxed);
+  ScopeGuard prepare_guard([this] {
+    kv_preparing_requests_.fetch_sub(1, std::memory_order_relaxed);
+  });
   if (sequences.empty() || sequences[0] == nullptr) {
     LOG(ERROR) << "Request has no valid sequences, request_id: " << req_id;
-    abort_handoff(request.get());
-    return;
+    for (auto& sequence : sequences) {
+      if (sequence != nullptr) {
+        kv_cache_manager_->deallocate(sequence.get());
+      }
+    }
+    return false;
   }
   Sequence* sequence = request->sequences()[0].get();
+  if (request->state().multimodal_metadata_only &&
+      !mrope_position_delta.has_value()) {
+    // The waiting reservation is already consumed. P owns the failure response;
+    // release D's blocks/slots without emitting a second terminal callback.
+    kv_cache_manager_->deallocate(request.get());
+    return false;
+  }
+  if (mrope_position_delta.has_value()) {
+    sequence->set_mrope_position_delta(*mrope_position_delta);
+  }
   if (num_cached_tokens < 0 ||
       static_cast<size_t>(num_cached_tokens) > sequence->num_prompt_tokens()) {
     LOG(WARNING) << "Invalid num_cached_tokens from prefill, request_id: "
@@ -1679,26 +1626,25 @@ void DisaggPDScheduler::decode_recv_first_generation_async(
   }
   request->record_num_prefix_cache_tokens(
       static_cast<size_t>(num_cached_tokens));
-  sequence->set_mrope_position_delta(mrope_position_delta);
   const bool need_mtp_bootstrap = options_.num_speculative_tokens() > 0;
   if (need_mtp_bootstrap) {
     const int32_t slot_id = sequence->get_embedding_block_id();
     if (slot_id < 0) {
       LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
-      abort_handoff(request.get());
-      return;
+      kv_cache_manager_->deallocate(request.get());
+      return false;
     }
     if (token_id < 0 ||
         token_id > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
       LOG(ERROR) << "Invalid MTP bootstrap token, request_id: " << req_id
                  << ", token_id: " << token_id;
-      abort_handoff(request.get());
-      return;
+      kv_cache_manager_->deallocate(request.get());
+      return false;
     }
     if (!mtp_bootstrap_embedding.defined()) {
       LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: " << req_id;
-      abort_handoff(request.get());
-      return;
+      kv_cache_manager_->deallocate(request.get());
+      return false;
     }
 
     sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
@@ -1708,19 +1654,31 @@ void DisaggPDScheduler::decode_recv_first_generation_async(
   if (has_logprob) {
     first_token.logprob = logprob;
     if (!top_tokens.empty() && !top_logprobs.empty()) {
+      // NOTE: slice vector here, to avoid copy
+      // so we need keep the vector `top_tokens` and `top_logprobs` lifetime
       first_token.top_tokens = top_tokens;
       first_token.top_logprobs = top_logprobs;
     }
   }
+  // Enable checking whether to skip the prefill token
   if (request->state().stream) {
-    sequence->enable_checking_prefill_token();
+    sequence->enable_checking_prefill_token(prefill_text_withheld);
   }
 
+  // update latency metrics
   restore_disaggregated_latency(request.get(),
                                 time_to_first_token_latency_seconds,
                                 upstream_elapsed_seconds);
+  // Rebase the ITL clock to the moment Decode receives the first token. The
+  // cumulative handoff latency is tracked by Request, while ITL only measures
+  // the local interval after the first token is received.
   sequence->tbt(absl::Now());
 
+  // TODO: we only support one sequence for currently.
+  // Heterogeneous TP now restores the Prefill KV/linear state before Decode,
+  // so its first token follows the same overlap protocol as every other PD
+  // transfer path.  Appending the real token here bypasses last_step_token and
+  // makes the first Decode step consume misaligned sequence state.
   if (enable_schedule_overlap()) {
     Token fake_token(-1);
     sequence->append_token(fake_token);
@@ -1728,203 +1686,99 @@ void DisaggPDScheduler::decode_recv_first_generation_async(
   } else {
     sequence->append_token(first_token);
   }
-  const double prepare_seconds = receive_timer->elapsed_seconds();
+  // Keep the received-token baseline and its local receipt clock together.
+  // Complete-request Decode stays partial; only role-local PD metrics use it.
+  request->state().timing->record_pd_decode_start(
+      sequence->num_committed_generated_tokens());
+  const double prepare_seconds = receive_timer.elapsed_seconds();
 
-  if (kv_cache_transfer_mode != "PULL") {
-    commit_handoff(request, prepare_seconds, receive_timer);
-    return;
+  // Pull KV cache only in native PULL mode. Heterogeneous PUSH writes directly
+  // into the final destination tensors before FirstGeneration is sent.
+  if (kv_cache_transfer_mode == "PULL") {
+    Timer pull_timer;
+    for (KVTransferMapping& mapping : source_mappings) {
+      const std::optional<BlockType> block_type =
+          block_type_from_cache_group_id(mapping.group_id);
+      if (!block_type.has_value()) {
+        LOG(ERROR) << "Unknown source KV transfer group, request_id=" << req_id
+                   << ", group_id=" << mapping.group_id;
+        kv_cache_manager_->deallocate(request.get());
+        return false;
+      }
+
+      if (block_type.value() == BlockType::LINEAR ||
+          block_type.value() == BlockType::EMBEDDING) {
+        const int32_t local_id = block_type.value() == BlockType::LINEAR
+                                     ? sequence->get_linear_state_slot_id()
+                                     : sequence->get_embedding_block_id();
+        if (local_id >= 0) {
+          mapping.local_ids.emplace_back(static_cast<uint64_t>(local_id));
+        }
+      } else {
+        const Slice<Block> blocks =
+            sequence->kv_state().blocks(block_type.value());
+        size_t local_begin = 0;
+        if (block_type.value() == BlockType::SWA &&
+            mapping.remote_ids.size() < blocks.size()) {
+          local_begin = blocks.size() - mapping.remote_ids.size();
+        }
+        mapping.local_ids.reserve(blocks.size() - local_begin);
+        for (size_t index = local_begin; index < blocks.size(); ++index) {
+          const Block& block = blocks[index];
+          if (block.is_valid()) {
+            mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
+          }
+        }
+      }
+      if (mapping.local_ids.size() != mapping.remote_ids.size()) {
+        LOG(ERROR) << "PULL KV mapping size mismatch, request_id=" << req_id
+                   << ", group_id=" << mapping.group_id
+                   << ", local=" << mapping.local_ids.size()
+                   << ", remote=" << mapping.remote_ids.size();
+        kv_cache_manager_->deallocate(request.get());
+        return false;
+      }
+    }
+
+    const int32_t dst_dp_rank = sequence->dp_rank();
+    const bool pulled = engine_->pull_kv_blocks(src_dp_size,
+                                                src_dp_rank,
+                                                src_cluster_ids,
+                                                src_addrs,
+                                                dst_dp_rank,
+                                                source_mappings);
+    if (!pulled) {
+      LOG(ERROR) << "Failed to pull KV blocks, request_id: " << req_id;
+      kv_cache_manager_->deallocate(request.get());
+      return false;
+    }
+    VLOG(1) << "Decode KV restore request_id=" << req_id
+            << ", pull_ms=" << pull_timer.elapsed_seconds() * 1000.0;
   }
 
-  decode_pull_threadpool_.schedule(
-      [this,
-       req_id,
-       request = std::move(request),
-       inflight,
-       src_cluster_ids = std::move(src_cluster_ids),
-       src_addrs = std::move(src_addrs),
-       source_mappings = std::move(source_mappings),
-       src_dp_size,
-       src_dp_rank,
-       prepare_seconds,
-       receive_timer,
-       abort_handoff,
-       commit_handoff]() mutable {
-        {
-          std::lock_guard<std::mutex> lock(received_request_map_mutex_);
-          if (inflight->release_requested || request->cancelled()) {
-            LOG(WARNING) << "Aborting Decode KV pull for cancelled/released "
-                         << "request, request_id: " << req_id;
-          }
-        }
-        if (inflight->release_requested || request->cancelled()) {
-          abort_handoff(request.get());
-          return;
-        }
-        Sequence* sequence = request->sequences()[0].get();
-        Timer pull_timer;
-        size_t skipped_shared_blocks = 0;
-        size_t pulled_kv_blocks = 0;
-        for (KVTransferMapping& mapping : source_mappings) {
-          const std::optional<BlockType> block_type =
-              block_type_from_cache_group_id(mapping.group_id);
-          if (!block_type.has_value()) {
-            LOG(ERROR) << "Unknown source KV transfer group, request_id="
-                       << req_id << ", group_id=" << mapping.group_id;
-            abort_handoff(request.get());
-            return;
-          }
-
-          if (block_type.value() == BlockType::LINEAR ||
-              block_type.value() == BlockType::EMBEDDING) {
-            const int32_t local_id =
-                block_type.value() == BlockType::LINEAR
-                    ? sequence->get_linear_state_slot_id()
-                    : sequence->get_embedding_block_id();
-            if (local_id >= 0) {
-              mapping.local_ids.emplace_back(static_cast<uint64_t>(local_id));
-            }
-          } else if (block_type.value() == BlockType::SWA) {
-            const Slice<Block> blocks =
-                sequence->kv_state().blocks(BlockType::SWA);
-            if (mapping.remote_ids.size() > blocks.size()) {
-              LOG(ERROR) << "PULL SWA source exceeds local blocks, request_id="
-                         << req_id << ", local=" << blocks.size()
-                         << ", remote=" << mapping.remote_ids.size();
-              abort_handoff(request.get());
-              return;
-            }
-            const size_t local_begin =
-                blocks.size() - mapping.remote_ids.size();
-            for (size_t index = 0; index < local_begin; ++index) {
-              if (blocks[index].is_valid()) {
-                LOG(ERROR)
-                    << "PULL SWA truncated source misses active local window "
-                       "block, request_id="
-                    << req_id << ", local=" << blocks.size()
-                    << ", remote=" << mapping.remote_ids.size()
-                    << ", live_index=" << index;
-                abort_handoff(request.get());
-                return;
-              }
-            }
-            std::vector<uint64_t> filtered_remote_ids;
-            filtered_remote_ids.reserve(blocks.size() - local_begin);
-            mapping.local_ids.reserve(blocks.size() - local_begin);
-            for (size_t index = local_begin; index < blocks.size(); ++index) {
-              const Block& block = blocks[index];
-              const size_t remote_index = index - local_begin;
-              const bool remote_valid =
-                  remote_index < mapping.remote_ids.size() &&
-                  mapping.remote_ids[remote_index] !=
-                      std::numeric_limits<uint64_t>::max();
-              if (!block.is_valid()) {
-                continue;
-              }
-              if (!remote_valid) {
-                LOG(ERROR)
-                    << "PULL SWA missing source block for active local window, "
-                       "request_id="
-                    << req_id << ", local_index=" << index
-                    << ", remote_index=" << remote_index;
-                abort_handoff(request.get());
-                return;
-              }
-              mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
-              filtered_remote_ids.emplace_back(mapping.remote_ids[remote_index]);
-            }
-            mapping.remote_ids = std::move(filtered_remote_ids);
-          } else {
-            const Slice<Block> blocks =
-                sequence->kv_state().blocks(block_type.value());
-            size_t local_begin = 0;
-            size_t remote_begin = 0;
-            const size_t shared_num =
-                sequence->kv_state().shared_blocks_num(block_type.value());
-            if (shared_num == 0 &&
-                mapping.remote_ids.size() != blocks.size()) {
-              LOG(ERROR)
-                  << "PULL KV source block count mismatch, request_id=" << req_id
-                  << ", group_id=" << mapping.group_id
-                  << ", local=" << blocks.size()
-                  << ", remote=" << mapping.remote_ids.size();
-              abort_handoff(request.get());
-              return;
-            }
-            if (shared_num > 0) {
-              if (shared_num > blocks.size() ||
-                  (mapping.remote_ids.size() != blocks.size() &&
-                   mapping.remote_ids.size() != blocks.size() - shared_num)) {
-                LOG(ERROR)
-                    << "PULL KV shared prefix size mismatch, request_id="
-                    << req_id << ", group_id=" << mapping.group_id
-                    << ", shared_num=" << shared_num
-                    << ", local=" << blocks.size()
-                    << ", remote=" << mapping.remote_ids.size();
-                abort_handoff(request.get());
-                return;
-              }
-              local_begin = shared_num;
-              remote_begin =
-                  mapping.remote_ids.size() == blocks.size() ? shared_num : 0;
-              skipped_shared_blocks += shared_num;
-            }
-            std::vector<uint64_t> filtered_remote_ids;
-            filtered_remote_ids.reserve(blocks.size() - local_begin);
-            mapping.local_ids.reserve(blocks.size() - local_begin);
-            for (size_t index = local_begin; index < blocks.size(); ++index) {
-              const Block& block = blocks[index];
-              const size_t remote_index = remote_begin + (index - local_begin);
-              const bool remote_valid =
-                  remote_index < mapping.remote_ids.size() &&
-                  mapping.remote_ids[remote_index] !=
-                      std::numeric_limits<uint64_t>::max();
-              if (!block.is_valid() || !remote_valid) {
-                LOG(ERROR) << "PULL KV invalid block entry, request_id="
-                           << req_id << ", group_id=" << mapping.group_id
-                           << ", local_index=" << index
-                           << ", local_valid=" << block.is_valid()
-                           << ", remote_valid=" << remote_valid;
-                abort_handoff(request.get());
-                return;
-              }
-              mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
-              filtered_remote_ids.emplace_back(mapping.remote_ids[remote_index]);
-            }
-            if (block_type.value() == BlockType::KV) {
-              pulled_kv_blocks += mapping.local_ids.size();
-            }
-            mapping.remote_ids = std::move(filtered_remote_ids);
-          }
-          if (mapping.local_ids.size() != mapping.remote_ids.size()) {
-            LOG(ERROR) << "PULL KV mapping size mismatch, request_id=" << req_id
-                       << ", group_id=" << mapping.group_id
-                       << ", local=" << mapping.local_ids.size()
-                       << ", remote=" << mapping.remote_ids.size();
-            abort_handoff(request.get());
-            return;
-          }
-        }
-
-        const int32_t dst_dp_rank = sequence->dp_rank();
-        const bool pulled = engine_->pull_kv_blocks(src_dp_size,
-                                                    src_dp_rank,
-                                                    src_cluster_ids,
-                                                    src_addrs,
-                                                    dst_dp_rank,
-                                                    source_mappings);
-        if (!pulled) {
-          LOG(ERROR) << "Failed to pull KV blocks, request_id: " << req_id;
-          abort_handoff(request.get());
-          return;
-        }
-        VLOG(1) << "Decode KV restore request_id=" << req_id
-                << ", dp_rank=" << dst_dp_rank
-                << ", skipped_shared_blocks=" << skipped_shared_blocks
-                << ", pulled_kv_blocks=" << pulled_kv_blocks
-                << ", pull_ms=" << pull_timer.elapsed_seconds() * 1000.0;
-
-        commit_handoff(request, prepare_seconds, receive_timer);
-      });
+  Timer enqueue_timer;
+  // Until ready is published, concurrent cancellation returns NOT_READY.
+  request->state().timing->record_queued();
+  const bool enqueued = request_queue_.write(request);
+  {
+    std::unique_lock<std::mutex> lock(received_request_map_mutex_);
+    if (!enqueued) {
+      decode_cancellation_entries_.erase(req_id);
+      lock.unlock();
+      LOG(ERROR) << "Failed to enqueue decode request, request_id: " << req_id;
+      kv_cache_manager_->deallocate(request.get());
+      return false;
+    }
+    auto cancellation_it = decode_cancellation_entries_.find(req_id);
+    if (cancellation_it != decode_cancellation_entries_.end()) {
+      cancellation_it->second.ready = true;
+    }
+  }
+  VLOG(1) << "Decode first-generation request_id=" << req_id
+          << ", prepare_ms=" << prepare_seconds * 1000.0
+          << ", enqueue_ms=" << enqueue_timer.elapsed_seconds() * 1000.0
+          << ", total_ms=" << receive_timer.elapsed_seconds() * 1000.0;
+  return true;
 }
 
 void DisaggPDScheduler::restore_disaggregated_latency(
@@ -1949,16 +1803,9 @@ void DisaggPDScheduler::restore_disaggregated_latency(
   }
 }
 
-bool DisaggPDScheduler::try_allocate(Sequence* sequence) {
-  // When the KV Cache usage reaches the threshold, prefill requests will no
-  // longer be scheduled to avoid frequent preemption.
-  if (kv_cache_manager_->kv_cache_utilization() <
-      ::xllm::SchedulerConfig::get_instance()
-          .prefill_scheduling_memory_usage_threshold()) {
-    return kv_cache_manager_->try_allocate(sequence);
-  } else {
-    return false;
-  }
+DecodeAdmissionResult DisaggPDScheduler::try_admit(
+    const std::shared_ptr<Request>& request) {
+  return decode_admission_->admit(request);
 }
 
 bool DisaggPDScheduler::exceeds_decode_capacity(Sequence* sequence) const {
@@ -1984,7 +1831,8 @@ void DisaggPDScheduler::do_permanent_rejection(
   response_processor_->process_failed_request(
       request,
       {StatusCode::RESOURCE_EXHAUSTED,
-       "Request prompt exceeds decode KV cache capacity"});
+       "Request prompt exceeds decode KV cache capacity",
+       FailureReason::PROMPT_TOO_LONG});
   kv_cache_manager_->deallocate(request.get());
   std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
   req_to_channel_map_.erase(request->request_id());
@@ -2070,20 +1918,24 @@ void DisaggPDScheduler::update_token_latency_metrics(
   const bool speculative_metrics_enabled =
       options_.num_speculative_tokens() > 0;
   for (Sequence* sequence : sequences) {
-    if (sequence->is_chunked_prefill_stage() ||
+    if (sequence->cancelled() || sequence->is_chunked_prefill_stage() ||
         sequence->last_token_handled()) {
       continue;
     }
     // Read the committed-token count before tbt(), which resets it.
     const size_t committed_tokens = sequence->generated_tokens_since_latency();
+    if (committed_tokens == 0) {
+      continue;
+    }
     const int64_t tbt_microseconds = sequence->tbt_microseconds(now);
     const int64_t tbt_milliseconds =
         microseconds_to_milliseconds(tbt_microseconds);
     if (sequence->is_first_token()) {
-      HISTOGRAM_OBSERVE(time_to_first_token_latency_milliseconds,
-                        tbt_milliseconds);
+      // Preserve the legacy Sequence TTFT and heartbeat/deadline value.
       sequence->set_time_to_first_token_latency_seconds(
           static_cast<double>(tbt_milliseconds) / 1000);
+      HISTOGRAM_OBSERVE(time_to_first_token_latency_milliseconds,
+                        tbt_milliseconds);
       recent_ttft_.emplace_back(tbt_milliseconds);
     } else {
       int64_t inter_token_latency_us = tbt_microseconds;
@@ -2114,6 +1966,11 @@ bool DisaggPDScheduler::link_instance(const std::string& instance_name,
                                       const int32_t dp_size,
                                       const int32_t src_kv_split_size) {
   std::lock_guard<std::mutex> lock(linked_instances_mutex_);
+  uint64_t observed_epoch;
+  {
+    std::lock_guard<std::mutex> lock(decode_availability_mutex_);
+    observed_epoch = decode_link_epochs_[instance_name];
+  }
   // proto3's 0 means the peer's registration (or the service that served it)
   // predates the kv_split_size field entirely. Such a peer never splits KV,
   // so its effective TOPOLOGY width is 1 for the layout negotiation; the
@@ -2135,6 +1992,16 @@ bool DisaggPDScheduler::link_instance(const std::string& instance_name,
                     ? ""
                     : " (undeclared; negotiated as 1 for legacy topology)");
   linked_instance_.emplace(instance_name);
+  {
+    std::lock_guard<std::mutex> availability_lock(decode_availability_mutex_);
+    // A queued unlink may have published down but not yet acquired the link
+    // lock. Do not admit requests until that unlink finishes and a later link
+    // succeeds.
+    if (decode_link_epochs_[instance_name] == observed_epoch &&
+        !pending_unlinks_.contains(instance_name)) {
+      unlinked_instances_.erase(instance_name);
+    }
+  }
   return true;
 }
 
@@ -2145,54 +2012,46 @@ bool DisaggPDScheduler::unlink_instance(
     const std::vector<uint16_t>& ports,
     const int32_t dp_size,
     const int32_t src_kv_split_size) {
-  // Clear received requests from this instance without publishing unpulled KV.
-  std::vector<std::shared_ptr<Request>> retired_requests;
+  // Publish down before any cleanup or unlink_cluster waits for workers; a
+  // slow worker must not block rejection of unscheduled reservations.
   {
-    std::unique_lock<std::mutex> lock(received_request_map_mutex_);
+    std::lock_guard<std::mutex> availability_lock(decode_availability_mutex_);
+    ++decode_link_epochs_[instance_name];
+    unlinked_instances_.emplace(instance_name);
+    ++pending_unlinks_[instance_name];
+  }
+  // Clear received requests from this instance
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
     auto it = instance_to_received_requests_map_.find(instance_name);
     if (it != instance_to_received_requests_map_.end()) {
+      // This reverse index excludes preparing and handed-off requests.
+      const absl::Time now = absl::Now();
       for (const auto& req_id : it->second) {
-        auto req_it = received_request_map_.find(req_id);
-        if (req_it != received_request_map_.end()) {
-          retired_requests.emplace_back(std::move(req_it->second));
-          received_request_map_.erase(req_it);
+        auto request_it = received_request_map_.find(req_id);
+        if (request_it != received_request_map_.end()) {
+          auto request = std::move(request_it->second);
+          received_request_map_.erase(request_it);
+          // The Prefill instance is gone, so no release can tell us whether
+          // its PUSH transfers retired; lease every waiting reservation of
+          // that instance instead of reusing blocks a dying writer may still
+          // reach. PULL waiting reservations have no writer yet (Decode pulls
+          // only after FirstGeneration consumes them), so the mode gate keeps
+          // them out of the lease. The lease helper applies the PD-OOC opt-out
+          // itself.
+          (void)lease_waiting_reservation_if_unsafe_locked(
+              req_id,
+              request,
+              now,
+              /*unsafe=*/options_.kv_cache_transfer_mode() == "PUSH");
         }
         request_to_instance_map_.erase(req_id);
+        decode_cancellation_entries_.erase(req_id);
       }
       instance_to_received_requests_map_.erase(it);
     }
-    std::vector<std::shared_ptr<InflightDecodePull>> retiring_pulls;
-    for (auto& [req_id, inflight] : inflight_decode_pulls_) {
-      if (inflight != nullptr &&
-          inflight->prefill_instance_name == instance_name &&
-          !inflight->committed) {
-        inflight->release_requested = true;
-        if (inflight->request != nullptr) {
-          inflight->request->set_cancel();
-        }
-        retiring_pulls.emplace_back(inflight);
-      }
-    }
-    if (!retiring_pulls.empty()) {
-      inflight_decode_pulls_cv_.wait(lock, [&retiring_pulls]() {
-        for (const auto& inflight : retiring_pulls) {
-          if (!inflight->completed) {
-            return false;
-          }
-        }
-        return true;
-      });
-    }
-  }
-  for (const auto& req : retired_requests) {
-    if (req == nullptr) {
-      continue;
-    }
-    for (const auto& sequence : req->sequences()) {
-      if (sequence != nullptr) {
-        engine_->block_manager_pool()->deallocate_without_cache(sequence.get());
-      }
-    }
+    reservation_waiting_requests_.store(received_request_map_.size(),
+                                        std::memory_order_relaxed);
   }
 
   std::lock_guard<std::mutex> lock(linked_instances_mutex_);
@@ -2204,8 +2063,17 @@ bool DisaggPDScheduler::unlink_instance(
   // and linked_instance_ would never release the name.
   const int32_t topology_kv_split_size =
       src_kv_split_size > 0 ? src_kv_split_size : 1;
-  if (!engine_->unlink_cluster(
-          cluster_ids, addrs, ports, dp_size, topology_kv_split_size)) {
+  const bool unlinked = engine_->unlink_cluster(
+      cluster_ids, addrs, ports, dp_size, topology_kv_split_size);
+  {
+    std::lock_guard<std::mutex> availability_lock(decode_availability_mutex_);
+    auto it = pending_unlinks_.find(instance_name);
+    CHECK(it != pending_unlinks_.end());
+    if (--it->second == 0) {
+      pending_unlinks_.erase(it);
+    }
+  }
+  if (!unlinked) {
     LOG(ERROR) << "Unlink instance failed, instance_name: " << instance_name;
     return false;
   }

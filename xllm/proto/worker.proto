@@ -22,6 +22,7 @@ option cc_generic_services = true;
 
 import "common.proto";
 import "tensor.proto";
+import public "multimodal.proto";
 import "disagg_pd.proto";
 
 // NPU: HcclRootInfo
@@ -98,8 +99,30 @@ message UpdateWeightsRequest {
   string weights_path = 1;
 }
 
+// Multi-tenant LoRA serving: load an adapter on this worker. The CPU->NPU
+// copy must run on the worker's own threadpool thread (same executor as
+// ExecuteModel / model init) where torch_npu's opapi memcpy stream is
+// primed; running it on the API handler thread crashes with
+// aclrtMemcpy 107017 on CANN 8.5.
+message LoadLoraAdapterRequest {
+  string lora_name = 1;
+  string lora_path = 2;
+  string base_model_name = 3;
+  // Adapter int id assigned by the API process. The API's registry owns id
+  // allocation so the whole cluster routes one name to one id; the worker
+  // must adopt it verbatim instead of allocating its own.
+  uint64 lora_int_id = 4;
+}
+
+// Multi-tenant LoRA serving: mark an adapter for unload. Removal is
+// deferred until the last in-flight request unpins it (drain semantics
+// in LoRARegistry).
+message UnloadLoraAdapterRequest {
+  string lora_name = 1;
+}
+
 message P2PLinkWorkerRequest {
-  string remote_addr = 1; 
+  string remote_addr = 1;
 }
 
 message PullKVCacheRequest {
@@ -122,19 +145,13 @@ enum TransferType {
 // numeric values round-trip losslessly across RPC (serialized by number, not
 // name). Every enumerator here must match its C++ value exactly.
 //
-// APPEND-ONLY: never renumber or remove an existing enumerator. proto3 encodes
-// by number with no version handshake, so a renumber would be silently misread
-// by a rolling/mixed-version peer. C1 and C2 are appended values; both names
-// are new and carry no historical wire meaning.
+// Never renumber or reuse a serialized value. Retired identities are reserved;
+// changing resource semantics requires explicit protocol isolation.
 enum BlockType {
   KV = 0;
   SWA = 1;
-  C4 = 2;
-  C128 = 3;
   EMBEDDING = 4;
   LINEAR = 5;
-  C1 = 6;
-  C2 = 7;
 }
 
 message BlockTransferInfo {
@@ -249,47 +266,6 @@ message BlockPair {
   int32 host_block_id = 2;
 }
 
-message TensorList {
-  repeated Tensor tensors = 1;
-}
-
-message MMValue {
-  oneof value {
-    Tensor single_tensor = 1;
-    TensorList tensor_list = 2;
-  }
-}
-
-message MMItemState {
-  uint32 token_pos_offset = 1;
-  uint32 token_pos_length = 2;
-  Tensor mm_token_mask = 3;
-  bytes schedule_data_key = 4;
-  int32 schedule_data_start_pos = 5;
-  int32 schedule_data_end_pos = 6;
-}
-
-message MMDataItem {
-  uint32 type = 1;
-  map<string, MMValue> dict = 2;
-  MMItemState state = 3;
-  int32 seq_index = 4;
-}
-
-// Preserve the original per-request MMData item vector over brpc/proto.
-message MMDataEntry {
-  uint32 type = 1;
-  bool is_item_vec = 2;
-  repeated MMDataItem items = 3;
-  map<string, MMValue> dict = 4;
-}
-
-message MMData {
-  uint32 type = 1;
-  map<string, MMValue> dict = 2;
-  repeated MMDataEntry entries = 3;
-}
-
 message NamedTensor {
   string name = 1;
   Tensor tensor = 2;
@@ -303,19 +279,19 @@ message MediaNamedTensor {
 
 message DiTForwardInput {
   int32 batch_size = 1;
-  
+
   // Primary input text description for image generation
   repeated string prompts = 2;
-  
+
   // Secondary prompt for additional details (e.g., color, lighting)
   repeated string prompts_2 = 3;
-  
+
   // Negative prompt to exclude low-quality features
   repeated string negative_prompts = 4;
-  
+
   // Secondary negative prompt to exclude additional unwanted features
   repeated string negative_prompts_2 = 5;
-  
+
   reserved 6, 7, 8, 9, 10, 11, 12, 13, 14, 15;
   // generation params
   DiTGenerationParams generation_params = 16;
@@ -327,6 +303,8 @@ message DiTForwardInput {
 
   repeated MediaNamedTensor media_sources = 21;
   repeated NamedTensor tensor_sources = 22;
+  // An empty list selects the base model.
+  repeated uint64 lora_adapter_ids = 23;
 }
 
 message DiTForwardOutput {
@@ -442,6 +420,9 @@ message ForwardOutput {
   DiTForwardOutput dit_forward_output = 8;
   repeated JsonObjectOutputError json_object_errors = 9;
   repeated string failed_request_ids = 10;
+  // Subset of failed_request_ids whose PUSH transfer could not prove that the
+  // destination buffers stopped being written.
+  repeated string unsafe_request_ids = 13;
 }
 
 // master create Collective service
@@ -474,6 +455,8 @@ service DistributeWorker {
   rpc Sleep (SleepRequest)  returns (Status);
   rpc Wakeup (WakeupRequest) returns (Status);
   rpc UpdateWeights (UpdateWeightsRequest) returns (Status);
+  rpc LoadLoraAdapter (LoadLoraAdapterRequest) returns (Status);
+  rpc UnloadLoraAdapter (UnloadLoraAdapterRequest) returns (Status);
   rpc StartProfile (Empty) returns (Status);
   rpc StopProfile (Empty) returns (Status);
 }

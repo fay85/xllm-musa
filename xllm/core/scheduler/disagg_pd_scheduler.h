@@ -15,17 +15,18 @@ limitations under the License.
 
 #pragma once
 
+#include <absl/time/time.h>
 #include <brpc/channel.h>
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "disagg_pd.pb.h"
@@ -41,6 +42,8 @@ limitations under the License.
 namespace xllm {
 
 inline constexpr int32_t kDecodeAddNewPromptTooLongStatusCode = 413;
+// An unsupported/malformed forwarded constraint cannot succeed on retry.
+inline constexpr int32_t kDecodeConstraintRejectedStatusCode = 422;
 
 bool is_permanent_rejection(int32_t status_code);
 
@@ -55,7 +58,7 @@ bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
 
 // The KV-split admission decision one dispatched request resolves to: the
 // width plan, the TransferKVInfo mapping claim it licenses, and the rejection
-// reason when no mapping is expressible.
+// reason when the width or allocation mapping contract is incompatible.
 struct KvSplitDispatchPlan {
   KvSplitWidthPlan plan = KvSplitWidthPlan::UNRECONCILABLE;
   // Whether a TransferKVInfo built from the decode instance's allocation
@@ -76,9 +79,9 @@ struct KvSplitDispatchPlan {
 // `src_kv_split_size` / `src_cp_index_write_mode` are the SOURCE's declared
 // width and write mode (instance_info_); `remote_info` is the destination's
 // registered record. `response` is nullptr until the AddNewRequests RPC has
-// returned: the plan and rejection reason are then still exact, while
-// rank_local_mapping stays false because the destination's group layout is
-// not yet known.
+// returned: only the width plan is known. After the RPC, destination group IDs
+// are validated before installing transfer state. KV tables start after their
+// shared prefix; other groups start at logical block zero.
 //
 // Both overrides MUST resolve the plan through this helper. The OOC path
 // historically skipped it, so an equal-width pair (decode declaring
@@ -99,14 +102,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
   ~DisaggPDScheduler() override;
 
   uint32_t get_waiting_requests_num() const override {
-    const ssize_t pending_mpmc = request_queue_.size();
-    const uint32_t mpmc_count =
-        pending_mpmc > 0 ? static_cast<uint32_t>(pending_mpmc) : 0;
-    const uint32_t chunk_count =
-        chunk_queue_ != nullptr ? static_cast<uint32_t>(chunk_queue_->size())
-                                : 0;
-    return prefill_queue_->size() + chunk_count + mpmc_count +
-           executing_prefill_step_.load(std::memory_order_relaxed) +
+    return prefill_queue_->size() +
            prefetching_requests_.load(std::memory_order_relaxed);
   };
 
@@ -116,12 +112,6 @@ class DisaggPDScheduler : public ContinuousScheduler {
   virtual void dispatch_requests();
   // prefill-2: for prefill send first token to decode
   virtual void prefill_send_first_generation();
-  void prefill_send_first_generation_for_requests(
-      std::vector<std::shared_ptr<Request>>& candidate_requests);
-  void on_prefill_requests_completed(
-      std::vector<std::shared_ptr<Request>>& requests) override {
-    prefill_send_first_generation_for_requests(requests);
-  }
 
   // decode-1: for decode recveive new request from prefill
   virtual bool decode_schedule(std::shared_ptr<Request>& request,
@@ -142,41 +132,36 @@ class DisaggPDScheduler : public ContinuousScheduler {
       std::vector<KVTransferMapping> source_mappings,
       int32_t src_dp_size,
       int32_t src_dp_rank,
+      bool prefill_text_withheld,
       torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
       int32_t num_cached_tokens = 0,
-      int32_t mrope_position_delta = 0);
+      const proto::RequestPhaseTiming* phase_timing = nullptr,
+      std::optional<int32_t> mrope_position_delta = std::nullopt,
+      std::optional<uint64_t> confirmed_upstream_output_tokens = std::nullopt);
 
-  void decode_recv_first_generation_async(
-      const std::string& req_id,
-      int64_t token_id,
-      bool has_logprob,
-      float logprob,
-      double time_to_first_token_latency_seconds,
-      double upstream_elapsed_seconds,
-      std::vector<int64_t> top_tokens,
-      std::vector<float> top_logprobs,
-      const std::string& kv_cache_transfer_mode,
-      std::vector<uint64_t> src_cluster_ids,
-      std::vector<std::string> src_addrs,
-      std::vector<KVTransferMapping> source_mappings,
-      int32_t src_dp_size,
-      int32_t src_dp_rank,
-      torch::Tensor mtp_bootstrap_embedding,
-      int32_t num_cached_tokens,
-      int32_t mrope_position_delta,
-      std::function<void(bool)> done_cb);
-
-  // Consumes a matching waiting reservation immediately, or aborts an in-flight
-  // Decode KV/LINEAR pull and invokes done_cb(true) once the pull has drained
-  // and Decode's local blocks are reclaimed without publishing cache.
-  void release_reservation_async(const std::string& req_id,
-                                 const std::string& reservation_id,
-                                 std::function<void(bool)> done_cb);
+  // Only consumes a matching waiting reservation, never a running request.
+  // `unsafe` comes from the Prefill transfer result: when set, the
+  // reservation's target blocks are parked for a lease instead of returning to
+  // the pool. `unsafe_leased` reports whether such a lease was actually
+  // created.
   bool release_reservation(const std::string& req_id,
-                           const std::string& reservation_id);
+                           const std::string& reservation_id,
+                           bool unsafe = false,
+                           bool* unsafe_leased = nullptr);
 
-  // decode allocate blocks with prefix cache.
-  bool try_allocate(Sequence* sequence);
+  // PD-OOC owns a different reservation lifecycle, so the unsafe-transfer
+  // lease is not wired into it. lease_waiting_reservation_if_unsafe_locked
+  // consults this before creating a lease, so callers cannot bypass it.
+  bool supports_kv_unsafe_lease() const { return !options_.enable_pd_ooc(); }
+
+  // Only cancels Decode requests after KV restore/handoff, on the scheduler
+  // thread. Never frees a reservation that Prefill may still be writing.
+  proto::CancelRequestResponse::Result cancel_request(
+      const proto::CancelRequestRequest& request);
+
+  // Decode admits a request from Prefill and allocates its prompt blocks
+  // with prefix cache.
+  DecodeAdmissionResult try_admit(const std::shared_ptr<Request>& request);
 
   // Classifies a failed allocation as permanently oversized.
   // DSV4 multi-manager and XTensor layouts conservatively return false because
@@ -203,8 +188,12 @@ class DisaggPDScheduler : public ContinuousScheduler {
                        const int32_t src_kv_split_size);
 
  protected:
+  DisaggPDScheduler(Engine* engine,
+                    const Options& options,
+                    bool start_services);
+
   void release_failed_request(const std::shared_ptr<Request>& request) override;
-  void reclaim_failed_handoff_source(std::shared_ptr<Request> request);
+  bool reject_queued_request(const std::shared_ptr<Request>& request) override;
 
   // Fail a request whose kv_split pair resolve_kv_split_plan marked
   // UNRECONCILABLE. Shared by every dispatch path (the online dispatch
@@ -252,6 +241,25 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   // Caller holds received_request_map_mutex_. Deallocation stays outside it.
   std::shared_ptr<Request> take_waiting_request(const std::string& req_id);
+  // Caller holds received_request_map_mutex_. Every exit that destroys a
+  // waiting reservation must route through this: an unsafe reservation is
+  // parked in kv_unsafe_leases_ and returns true; safe reservations return
+  // false and stay owned by the caller (release resets them, unlink only drops
+  // its reference).
+  bool lease_waiting_reservation_if_unsafe_locked(
+      const std::string& req_id,
+      const std::shared_ptr<Request>& request,
+      absl::Time now,
+      bool unsafe);
+  // Caller holds received_request_map_mutex_.
+  void prune_cancelled_reservations(absl::Time now);
+
+  // Returns blocks held past their unsafe-transfer lease. Runs every scheduler
+  // step so an expired lease is returned without waiting for new traffic.
+  void release_expired_kv_unsafe_leases();
+  // Caller holds received_request_map_mutex_; check and insertion must be
+  // atomic with respect to release_reservation.
+  bool is_cancelled_reservation(const Request& request);
 
   void do_permanent_rejection(const std::shared_ptr<Request>& request);
 
@@ -312,53 +320,24 @@ class DisaggPDScheduler : public ContinuousScheduler {
       prefill_request_queue_;
   moodycamel::BlockingConcurrentQueue<std::shared_ptr<Request>>
       prefill_request_queue_offline_;
-
-  void begin_inflight_prefill_rpc();
-  void end_inflight_prefill_rpc();
-  void wait_inflight_prefill_rpcs();
+  std::atomic<size_t> dispatch_waiting_requests_{0};
+  std::atomic<size_t> dispatch_active_requests_{0};
+  std::atomic<size_t> kv_preparing_requests_{0};
+  bool discard_cancelled_dispatch_request(
+      const std::shared_ptr<Request>& request);
+  void append_request_queue_metrics(
+      std::vector<std::pair<std::string, size_t>>& queues) override;
 
   // use threadpool to handle prefill-completed request
-  ThreadPool prefill_threadpool_{
-      /*num_threads=*/(std::getenv("XLLM_PREFILL_SEND_THREADS") != nullptr
-                           ? std::max(1, std::atoi(std::getenv("XLLM_PREFILL_SEND_THREADS")))
-                           : 8),
-      /*cpu_binding=*/false,
-      /*pool_name=*/"DisaggPDScheduler.prefill"};
+  ThreadPool prefill_threadpool_{/*num_threads=*/1,
+                                 /*cpu_binding=*/false,
+                                 /*pool_name=*/"DisaggPDScheduler.prefill"};
 
-  ThreadPool prefill_reclaim_threadpool_{
-      /*num_threads=*/4,
-      /*cpu_binding=*/false,
-      /*pool_name=*/"DisaggPDScheduler.prefill_reclaim"};
-
-  // Dedicated multi-lane Decode KV pull pipeline so brpc handlers never block
-  // and concurrent requests across DP0/DP1 & Prefill0..2 overlap Mooncake DMA.
-  ThreadPool decode_pull_threadpool_{
-      /*num_threads=*/(std::getenv("XLLM_DECODE_PULL_THREADS") != nullptr
-                           ? std::max(2, std::atoi(std::getenv("XLLM_DECODE_PULL_THREADS")))
-                           : 12),
-      /*cpu_binding=*/false,
-      /*pool_name=*/"DisaggPDScheduler.decode_pull"};
-
-  void begin_inflight_reservation_release();
-  void end_inflight_reservation_release();
-  void wait_inflight_reservation_releases();
-  void wait_inflight_decode_pulls();
-
-  // Release retries and deferred source-slot fences run off the critical path;
-  // multiple lanes prevent a slow in-flight pull drain from head-of-line
-  // blocking unrelated reservation releases.
+  // Release retries must not delay FirstGeneration or local KV reclamation.
   ThreadPool reservation_release_threadpool_{
-      /*num_threads=*/4,
+      /*num_threads=*/1,
       /*cpu_binding=*/false,
       /*pool_name=*/"DisaggPDScheduler.reservation_release"};
-
-  std::mutex inflight_reservation_releases_mutex_;
-  std::condition_variable inflight_reservation_releases_cv_;
-  size_t inflight_reservation_releases_ = 0;
-
-  std::mutex inflight_prefill_rpcs_mutex_;
-  std::condition_variable inflight_prefill_rpcs_cv_;
-  size_t inflight_prefill_rpcs_ = 0;
 
   // related decode instance name(ID) list (used by PDOOCScheduler override)
   std::vector<std::string> decode_inst_names_;
@@ -367,9 +346,35 @@ class DisaggPDScheduler : public ContinuousScheduler {
   int current_decode_idx_ = 0;
 
   // for decode
-  // request_id -> Request object
+  // Waiting reservations only; removed before FirstGeneration restores KV.
   std::unordered_map<std::string, std::shared_ptr<Request>>
       received_request_map_;
+  struct DecodeCancellationEntry {
+    std::weak_ptr<Request> request;
+    bool ready = false;
+    bool cancel_requested = false;
+  };
+  // Covers waiting, restoring and handed-off requests under the same lock as
+  // received_request_map_. Taking a waiting request must preserve this entry:
+  // ready stays false through restore/enqueue, then becomes true after enqueue.
+  // Release/unlink retire only waiting entries; enqueue failure erases its
+  // entry. Weak entries do not retain finished requests and are pruned after
+  // expiry.
+  std::unordered_map<std::string, DecodeCancellationEntry>
+      decode_cancellation_entries_;
+  // A release can arrive before a timed-out AddNewRequests finishes on Decode.
+  std::unordered_map<std::string, absl::Time> cancelled_reservations_;
+  absl::Time next_cancellation_prune_ = absl::InfinitePast();
+  struct KvUnsafeLease {
+    std::shared_ptr<Request> request;
+    absl::Time deadline;
+  };
+  // Waiting reservations released after an unsafe PUSH. Holding the Request
+  // keeps its blocks out of the pool until the lease expires; guarded by
+  // received_request_map_mutex_.
+  std::vector<KvUnsafeLease> kv_unsafe_leases_;
+  std::atomic<size_t> kv_unsafe_lease_holders_{0};
+  std::atomic<size_t> reservation_waiting_requests_{0};
   // prefill_instance_name -> set of request_ids.
   // Used for bulk cleanup when a prefill instance is unlinked.
   std::unordered_map<std::string, std::unordered_set<std::string>>
@@ -378,18 +383,6 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // Used to efficiently remove a request from
   // instance_to_received_requests_map_ when the request is processed.
   std::unordered_map<std::string, std::string> request_to_instance_map_;
-  struct InflightDecodePull {
-    std::string reservation_id;
-    std::string prefill_instance_name;
-    std::shared_ptr<Request> request;
-    bool release_requested = false;
-    bool completed = false;
-    bool committed = false;
-    std::vector<std::function<void(bool)>> release_waiters;
-  };
-  std::unordered_map<std::string, std::shared_ptr<InflightDecodePull>>
-      inflight_decode_pulls_;
-  std::condition_variable inflight_decode_pulls_cv_;
   std::mutex received_request_map_mutex_;
 
   // Lock for multi-threaded read-write latency metrics
@@ -400,9 +393,14 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // Lock for multi-threaded read-write linked instances
   std::mutex linked_instances_mutex_;
   std::unordered_set<std::string> linked_instance_;
+  // Kept separate from linked_instances_mutex_: unlink_cluster waits for
+  // workers, but queue admission must observe the down event immediately.
+  std::mutex decode_availability_mutex_;
+  std::unordered_map<std::string, uint64_t> decode_link_epochs_;
+  std::unordered_set<std::string> unlinked_instances_;
+  std::unordered_map<std::string, size_t> pending_unlinks_;
 
   std::string server_name_;
-  std::atomic<uint32_t> executing_prefill_step_{0};
 };
 
 }  // namespace xllm

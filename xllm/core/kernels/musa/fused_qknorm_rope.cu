@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "core/kernels/cuda/device_utils.cuh"
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/norm_utils.cuh"
 
 using at::device_of;
 using ::xllm::kernel::cuda::xllm_ldg;
@@ -60,17 +61,6 @@ inline __device__ __host__ T div_up(T m, T n) {
   return (m + n - 1) / n;
 }
 
-__device__ __forceinline__ float fast_rsqrt(float x) {
-#if defined(__MUSA_ARCH__)
-  return __frsqrt_rn(x);
-#else
-  return rsqrtf(x);
-#endif
-}
-
-// With k_cache_void set, every token also gets num_heads_v warps that copy its
-// value heads to v_cache, and the key warps store their result to k_cache,
-// both at the token's slot like reshape_paged_cache.
 template <typename scalar_t, typename Position, int head_dim, bool interleave>
 __global__ void fused_qknorm_rope_kernel(void* qkv_void,
                                          int const num_heads_q,
@@ -84,18 +74,12 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
                                          void const* cos_sin_cache_void,
                                          Position const* position_ids,
                                          int const num_tokens,
-                                         int const rotary_dim,
-                                         void* k_cache_void,
-                                         void* v_cache_void,
-                                         int32_t const* slot_ids,
-                                         int const num_heads_v) {
+                                         int const rotary_dim) {
   using T = scalar_t;
   T* qkv = reinterpret_cast<T*>(qkv_void);
   T const* q_weight = reinterpret_cast<T const*>(q_weight_void);
   T const* k_weight = reinterpret_cast<T const*>(k_weight_void);
   T const* cos_sin_cache = reinterpret_cast<T const*>(cos_sin_cache_void);
-  T* k_cache = reinterpret_cast<T*>(k_cache_void);
-  T* v_cache = reinterpret_cast<T*>(v_cache_void);
 
   int const warps_per_block = blockDim.x / 32;
   int const warp_id = threadIdx.x / 32;
@@ -104,15 +88,16 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
   int const global_warp_idx = blockIdx.x * warps_per_block + warp_id;
 
   int const total_qk_heads = num_heads_q + num_heads_k;
-  int const total_warp_heads =
-      k_cache != nullptr ? total_qk_heads + num_heads_v : total_qk_heads;
 
-  int const token_idx = global_warp_idx / total_warp_heads;
-  int const local_head_idx = global_warp_idx % total_warp_heads;
+  int const token_idx = global_warp_idx / total_qk_heads;
+  int const local_head_idx = global_warp_idx % total_qk_heads;
 
   if (token_idx >= num_tokens) {
     return;
   }
+
+  bool const is_q = local_head_idx < num_heads_q;
+  int const head_idx = is_q ? local_head_idx : local_head_idx - num_heads_q;
 
   static_assert(head_dim % (32 * 2) == 0, "head_dim must be divisible by 64");
   constexpr int kNumElemsPerThread = head_dim / 32;
@@ -122,28 +107,6 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
                 "numSizeBytes must be a multiple of 4");
   constexpr int kVecSize = kElemSizeBytes / 4;
   using vec_T = typename packed_as<uint, kVecSize>::type;
-
-  if (local_head_idx >= total_qk_heads) {
-    int64_t const slot = slot_ids[token_idx];
-    if (slot < 0) {
-      return;
-    }
-    int const v_head_idx = local_head_idx - total_qk_heads;
-    int64_t const src = static_cast<int64_t>(token_idx) *
-                            total_heads_per_token * head_dim +
-                        static_cast<int64_t>(k_head_offset + num_heads_k +
-                                             v_head_idx) *
-                            head_dim +
-                        lane_id * kNumElemsPerThread;
-    int64_t const dst = (slot * num_heads_v + v_head_idx) * head_dim +
-                        lane_id * kNumElemsPerThread;
-    *reinterpret_cast<vec_T*>(&v_cache[dst]) =
-        *reinterpret_cast<vec_T const*>(&qkv[src]);
-    return;
-  }
-
-  bool const is_q = local_head_idx < num_heads_q;
-  int const head_idx = is_q ? local_head_idx : local_head_idx - num_heads_q;
 
   int offset_warp;
   if (is_q) {
@@ -171,8 +134,8 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
 
   sum_of_squares = warp_reduce_sum(sum_of_squares);
 
-  float rms_rcp =
-      fast_rsqrt(sum_of_squares / static_cast<float>(head_dim) + eps);
+  float rms_rcp = xllm::kernel::musa::fast_rsqrt(
+      sum_of_squares / static_cast<float>(head_dim) + eps);
 
 #pragma unroll
   for (int i = 0; i < kNumElemsPerThread; i++) {
@@ -180,10 +143,9 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
     float weight = is_q ? static_cast<float>(q_weight[dim])
                         : static_cast<float>(k_weight[dim]);
     weight += weight_offset;
-    // Match standalone RMSNorm -> RoPE, which materializes a scalar_t tensor
-    // between the two kernels.
-    elements[i] =
-        static_cast<float>(static_cast<scalar_t>(elements[i] * rms_rcp * weight));
+    // Match the materialized RMSNorm output before applying rotary arithmetic.
+    elements[i] = static_cast<float>(
+        static_cast<scalar_t>(elements[i] * rms_rcp * weight));
   }
 
   float elements2[kNumElemsPerThread];
@@ -210,8 +172,12 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
         float const cos_val = static_cast<float>(xllm_ldg(cos_ptr + half_dim));
         float const sin_val = static_cast<float>(xllm_ldg(sin_ptr + half_dim));
 
-        elements[idx0] = val0 * cos_val - val1 * sin_val;
-        elements[idx1] = val0 * sin_val + val1 * cos_val;
+        elements[idx0] =
+            static_cast<float>(static_cast<scalar_t>(val0 * cos_val)) -
+            static_cast<float>(static_cast<scalar_t>(val1 * sin_val));
+        elements[idx1] =
+            static_cast<float>(static_cast<scalar_t>(val0 * sin_val)) +
+            static_cast<float>(static_cast<scalar_t>(val1 * cos_val));
       }
     } else {
       __syncwarp();
@@ -230,7 +196,10 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
         float cos_val = static_cast<float>(xllm_ldg(cos_ptr + half_dim));
         float sin_val = static_cast<float>(xllm_ldg(sin_ptr + half_dim));
 
-        elements[i] = elements[i] * cos_val + elements2[i] * sin_val;
+        // Standalone RoPE rounds each low-precision product before adding.
+        elements[i] =
+            static_cast<float>(static_cast<scalar_t>(elements[i] * cos_val)) +
+            static_cast<float>(static_cast<scalar_t>(elements2[i] * sin_val));
       }
       __syncwarp();
     }
@@ -244,14 +213,6 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
           static_cast<scalar_t>(elements[i]);
     }
     *reinterpret_cast<vec_T*>(&qkv[offset_thread]) = vec;
-    if (!is_q && k_cache != nullptr) {
-      int64_t const slot = slot_ids[token_idx];
-      if (slot >= 0) {
-        int64_t const dst = (slot * num_heads_k + head_idx) * head_dim +
-                            lane_id * kNumElemsPerThread;
-        *reinterpret_cast<vec_T*>(&k_cache[dst]) = vec;
-      }
-    }
   }
 }
 
@@ -280,18 +241,12 @@ void launch_fused_qknorm_rope(void* qkv,
                               void const* cos_sin_cache,
                               bool const interleave,
                               Position const* position_ids,
-                              void* k_cache,
-                              void* v_cache,
-                              int32_t const* slot_ids,
-                              int const num_heads_v,
                               cudaStream_t stream) {
   constexpr int kBlockSize = 256;
 
   int const warps_per_block = kBlockSize / 32;
-  int const total_warp_heads = k_cache != nullptr
-                                   ? num_heads_q + num_heads_k + num_heads_v
-                                   : num_heads_q + num_heads_k;
-  int const total_warps = num_tokens * total_warp_heads;
+  int const total_qk_heads = num_heads_q + num_heads_k;
+  int const total_warps = num_tokens * total_qk_heads;
 
   int const grid_size = div_up(total_warps, warps_per_block);
   dim3 gridDim(grid_size);
@@ -313,11 +268,7 @@ void launch_fused_qknorm_rope(void* qkv,
                                                cos_sin_cache,
                                                position_ids,
                                                num_tokens,
-                                               rotary_dim,
-                                               k_cache,
-                                               v_cache,
-                                               slot_ids,
-                                               num_heads_v);
+                                               rotary_dim);
       });
       break;
     case 128:
@@ -335,11 +286,7 @@ void launch_fused_qknorm_rope(void* qkv,
                                                cos_sin_cache,
                                                position_ids,
                                                num_tokens,
-                                               rotary_dim,
-                                               k_cache,
-                                               v_cache,
-                                               slot_ids,
-                                               num_heads_v);
+                                               rotary_dim);
       });
       break;
     case 256:
@@ -357,11 +304,7 @@ void launch_fused_qknorm_rope(void* qkv,
                                                cos_sin_cache,
                                                position_ids,
                                                num_tokens,
-                                               rotary_dim,
-                                               k_cache,
-                                               v_cache,
-                                               slot_ids,
-                                               num_heads_v);
+                                               rotary_dim);
       });
       break;
     default:
@@ -374,27 +317,18 @@ void launch_fused_qknorm_rope(void* qkv,
 
 namespace xllm::kernel::musa {
 
-namespace {
-
-bool is_16b_aligned(const torch::Tensor& tensor) {
-  return reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0;
-}
-
-void run_fused_qk_norm_rope(torch::Tensor& qkv,
-                            int64_t num_heads_q,
-                            int64_t num_heads_k,
-                            int64_t num_heads_v,
-                            int64_t head_dim,
-                            double eps,
-                            const torch::Tensor& q_weight,
-                            const torch::Tensor& k_weight,
-                            const torch::Tensor& cos_sin_cache,
-                            bool interleaved,
-                            const torch::Tensor& position_ids,
-                            int64_t k_head_offset,
-                            void* k_cache,
-                            void* v_cache,
-                            int32_t const* slot_ids) {
+void fused_qk_norm_rope(torch::Tensor& qkv,
+                        int64_t num_heads_q,
+                        int64_t num_heads_k,
+                        int64_t num_heads_v,
+                        int64_t head_dim,
+                        double eps,
+                        const torch::Tensor& q_weight,
+                        const torch::Tensor& k_weight,
+                        const torch::Tensor& cos_sin_cache,
+                        bool interleaved,
+                        const torch::Tensor& position_ids,
+                        int64_t k_head_offset) {
   CHECK(qkv.is_contiguous()) << "qkv must be contiguous";
   CHECK(position_ids.is_contiguous()) << "position_ids must be contiguous";
   CHECK(position_ids.scalar_type() == torch::kInt32 ||
@@ -426,146 +360,43 @@ void run_fused_qk_norm_rope(torch::Tensor& qkv,
   // Standard Qwen2 attention passes offset zero and keeps regular RMSNorm.
   const float weight_offset = k_head_offset > 0 ? 1.0f : 0.0f;
 
-  auto launch_for_position = [&]<typename scalar_t>() {
-    if (position_ids.scalar_type() == torch::kInt32) {
-      launch_fused_qknorm_rope<scalar_t, int32_t>(
-          qkv.data_ptr(),
-          static_cast<int>(num_tokens),
-          static_cast<int>(num_heads_q),
-          static_cast<int>(num_heads_k),
-          static_cast<int>(total_heads_per_token),
-          static_cast<int>(k_head_offset > 0 ? k_head_offset : num_heads_q),
-          static_cast<int>(head_dim),
-          static_cast<int>(cos_sin_cache.size(1)),
-          static_cast<float>(eps),
-          weight_offset,
-          q_weight.data_ptr(),
-          k_weight.data_ptr(),
-          cos_sin_cache.data_ptr(),
-          interleaved,
-          position_ids.data_ptr<int32_t>(),
-          k_cache,
-          v_cache,
-          slot_ids,
-          static_cast<int>(num_heads_v),
-          stream);
-    } else {
-      launch_fused_qknorm_rope<scalar_t, int64_t>(
-          qkv.data_ptr(),
-          static_cast<int>(num_tokens),
-          static_cast<int>(num_heads_q),
-          static_cast<int>(num_heads_k),
-          static_cast<int>(total_heads_per_token),
-          static_cast<int>(k_head_offset > 0 ? k_head_offset : num_heads_q),
-          static_cast<int>(head_dim),
-          static_cast<int>(cos_sin_cache.size(1)),
-          static_cast<float>(eps),
-          weight_offset,
-          q_weight.data_ptr(),
-          k_weight.data_ptr(),
-          cos_sin_cache.data_ptr(),
-          interleaved,
-          position_ids.data_ptr<int64_t>(),
-          k_cache,
-          v_cache,
-          slot_ids,
-          static_cast<int>(num_heads_v),
-          stream);
-    }
+  const auto launch = [&](auto scalar_tag, auto position_tag) {
+    using Scalar = decltype(scalar_tag);
+    using Position = decltype(position_tag);
+    launch_fused_qknorm_rope<Scalar, Position>(
+        qkv.data_ptr(),
+        static_cast<int>(num_tokens),
+        static_cast<int>(num_heads_q),
+        static_cast<int>(num_heads_k),
+        static_cast<int>(total_heads_per_token),
+        static_cast<int>(k_head_offset > 0 ? k_head_offset : num_heads_q),
+        static_cast<int>(head_dim),
+        static_cast<int>(cos_sin_cache.size(1)),
+        static_cast<float>(eps),
+        weight_offset,
+        q_weight.data_ptr(),
+        k_weight.data_ptr(),
+        cos_sin_cache.data_ptr(),
+        interleaved,
+        position_ids.data_ptr<Position>(),
+        stream);
   };
-
-  if (qkv.scalar_type() == at::ScalarType::BFloat16) {
-    launch_for_position.operator()<__nv_bfloat16>();
-  } else if (qkv.scalar_type() == at::ScalarType::Half) {
-    launch_for_position.operator()<__half>();
+  if (qkv.scalar_type() == torch::kBFloat16) {
+    if (position_ids.scalar_type() == torch::kInt32) {
+      launch(__nv_bfloat16{}, int32_t{});
+    } else {
+      launch(__nv_bfloat16{}, int64_t{});
+    }
+  } else if (qkv.scalar_type() == torch::kFloat16) {
+    if (position_ids.scalar_type() == torch::kInt32) {
+      launch(__half{}, int32_t{});
+    } else {
+      launch(__half{}, int64_t{});
+    }
   } else {
     CHECK(false) << "Unsupported dtype for fused_qk_norm_rope: "
                  << qkv.scalar_type();
   }
-}
-
-}  // namespace
-
-void fused_qk_norm_rope(torch::Tensor& qkv,
-                        int64_t num_heads_q,
-                        int64_t num_heads_k,
-                        int64_t num_heads_v,
-                        int64_t head_dim,
-                        double eps,
-                        const torch::Tensor& q_weight,
-                        const torch::Tensor& k_weight,
-                        const torch::Tensor& cos_sin_cache,
-                        bool interleaved,
-                        const torch::Tensor& position_ids,
-                        int64_t k_head_offset) {
-  run_fused_qk_norm_rope(qkv,
-                         num_heads_q,
-                         num_heads_k,
-                         num_heads_v,
-                         head_dim,
-                         eps,
-                         q_weight,
-                         k_weight,
-                         cos_sin_cache,
-                         interleaved,
-                         position_ids,
-                         k_head_offset,
-                         /*k_cache=*/nullptr,
-                         /*v_cache=*/nullptr,
-                         /*slot_ids=*/nullptr);
-}
-
-bool fused_qk_norm_rope_cache_supported(const torch::Tensor& qkv,
-                                        const torch::Tensor& k_cache,
-                                        const torch::Tensor& v_cache,
-                                        const torch::Tensor& slot_mapping,
-                                        int64_t num_heads_kv,
-                                        int64_t head_dim) {
-  return k_cache.defined() && v_cache.defined() && slot_mapping.defined() &&
-         k_cache.dim() == 4 && k_cache.sizes() == v_cache.sizes() &&
-         k_cache.size(2) == num_heads_kv && k_cache.size(3) == head_dim &&
-         k_cache.scalar_type() == qkv.scalar_type() &&
-         v_cache.scalar_type() == qkv.scalar_type() &&
-         k_cache.is_contiguous() && v_cache.is_contiguous() &&
-         is_16b_aligned(k_cache) && is_16b_aligned(v_cache) &&
-         is_16b_aligned(qkv) && slot_mapping.dim() == 1 &&
-         slot_mapping.scalar_type() == torch::kInt &&
-         slot_mapping.is_contiguous() && slot_mapping.numel() == qkv.size(0);
-}
-
-void fused_qk_norm_rope_with_cache(torch::Tensor& qkv,
-                                   int64_t num_heads_q,
-                                   int64_t num_heads_kv,
-                                   int64_t head_dim,
-                                   double eps,
-                                   const torch::Tensor& q_weight,
-                                   const torch::Tensor& k_weight,
-                                   const torch::Tensor& cos_sin_cache,
-                                   bool interleaved,
-                                   const torch::Tensor& position_ids,
-                                   int64_t k_head_offset,
-                                   torch::Tensor& k_cache,
-                                   torch::Tensor& v_cache,
-                                   const torch::Tensor& slot_mapping) {
-  CHECK(fused_qk_norm_rope_cache_supported(
-      qkv, k_cache, v_cache, slot_mapping, num_heads_kv, head_dim))
-      << "unsupported paged cache for fused QK-norm RoPE: k_cache="
-      << k_cache.sizes() << ", slot_mapping=" << slot_mapping.sizes();
-  run_fused_qk_norm_rope(qkv,
-                         num_heads_q,
-                         num_heads_kv,
-                         num_heads_kv,
-                         head_dim,
-                         eps,
-                         q_weight,
-                         k_weight,
-                         cos_sin_cache,
-                         interleaved,
-                         position_ids,
-                         k_head_offset,
-                         k_cache.data_ptr(),
-                         v_cache.data_ptr(),
-                         slot_mapping.data_ptr<int32_t>());
 }
 
 }  // namespace xllm::kernel::musa

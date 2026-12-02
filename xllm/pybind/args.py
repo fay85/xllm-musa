@@ -42,6 +42,13 @@ class ArgumentParser:
             default=None,
             help="Optional runner mode for LLM. Currently supports: pooling.",
         )
+        self.parser.add_argument(
+            "--model_impl",
+            type=str,
+            choices=["native", "python", "py"],
+            default="native",
+            help="Model implementation: native C++ or Python.",
+        )
         self.parser.add_argument("--draft_model", type=str, default="", help="draft hf model path to the model file.")
         self.parser.add_argument(
             "--limit_image_per_prompt", type=int, default=8, help="Maximum number of images per prompt."
@@ -82,6 +89,12 @@ class ArgumentParser:
             help="Max number of tokens per chunk for request in prefill stage.",
         )
         self.parser.add_argument("--num_speculative_tokens", type=int, default=0, help="Number of speculative tokens.")
+        self.parser.add_argument(
+            "--max_vit_attention_units_per_chunk",
+            type=int,
+            default=0,
+            help="Max complete spatial attention units per vision encoder chunk; <= 0 disables chunking.",
+        )
         self.parser.add_argument(
             "--speculative_algorithm",
             type=str,

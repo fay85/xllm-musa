@@ -45,6 +45,7 @@ class SchedulerConfig final {
          "max_seqs_per_batch",
          "enable_schedule_overlap",
          "prefill_scheduling_memory_usage_threshold",
+         "decode_reserved_tokens_per_request",
          "enable_chunked_prefill",
          "max_tokens_per_chunk_for_prefill",
          "chunked_match_frequency",
@@ -58,9 +59,16 @@ class SchedulerConfig final {
          "aggressive_coeff",
          "starve_threshold",
          "enable_starve_prevent",
-         "enable_dp_fair_token_budget"}};
+         "enable_dp_fair_token_budget",
+         "dp_balance_abs_threshold",
+         "dp_balance_rel_threshold",
+         "dp_cache_threshold"}};
     return kOptionCategory;
   }
+
+  PROPERTY(int32_t, dp_balance_abs_threshold) = 10;
+  PROPERTY(double, dp_balance_rel_threshold) = 1.5;
+  PROPERTY(double, dp_cache_threshold) = 0.5;
 
   PROPERTY(int32_t, max_tokens_per_batch) = 10240;
 
@@ -69,6 +77,11 @@ class SchedulerConfig final {
   PROPERTY(bool, enable_schedule_overlap) = false;
 
   PROPERTY(double, prefill_scheduling_memory_usage_threshold) = 0.95;
+
+  // PD DECODE only. Tokens of growth kept free per admitted decode request
+  // when admitting new requests or restoring preempted ones; 0 disables it.
+  // Linear-state and embedding slots are not counted.
+  PROPERTY(int32_t, decode_reserved_tokens_per_request) = 512;
 
   PROPERTY(bool, enable_chunked_prefill) = true;
 

@@ -154,6 +154,21 @@ void release_acl_tensors(const std::vector<aclTensor*>& tensors) {
   }
 }
 
+std::vector<aclTensor*> convert_to_acl_views(const torch::TensorList& tensors) {
+  std::vector<aclTensor*> views;
+  views.reserve(tensors.size());
+  for (const auto& tensor : tensors) {
+    views.push_back(aclnn::detail::convert_type(tensor));
+  }
+  return views;
+}
+
+std::vector<aclTensor*> convert_to_acl_views(
+    const std::optional<torch::TensorList>& tensors) {
+  return tensors.has_value() ? convert_to_acl_views(*tensors)
+                             : std::vector<aclTensor*>{};
+}
+
 void launch_aclnn_mega_moe(const torch::Tensor& context,
                            const torch::Tensor& x,
                            const torch::Tensor& topk_ids,
@@ -174,6 +189,8 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
                            int64_t num_max_tokens_per_rank,
                            char* activation,
                            float activation_clamp,
+                           int64_t topo_type,
+                           int64_t rank_num_per_server,
                            torch::Tensor& y,
                            torch::Tensor& expert_token_nums) {
   static const auto get_workspace_size_func_addr =
@@ -212,9 +229,16 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
       aclnn::detail::convert_type(expert_token_nums);
   aclTensorList* weight1 = create_acl_tensor_list(weight1_views);
   aclTensorList* weight2 = create_acl_tensor_list(weight2_views);
-  aclTensorList* weight_scales1 = create_acl_tensor_list(scale1_views);
-  aclTensorList* weight_scales2 = create_acl_tensor_list(scale2_views);
+  // Optional tensor lists must stay nullptr when absent.  An empty list is a
+  // present-but-empty input and is rejected by the aclnn parameter checks.
+  aclTensorList* weight_scales1 =
+      scale1_views.empty() ? nullptr : create_acl_tensor_list(scale1_views);
+  aclTensorList* weight_scales2 =
+      scale2_views.empty() ? nullptr : create_acl_tensor_list(scale2_views);
 
+  // Keep the ABI aligned with the vendored ops-transformer MegaMoe API.
+  // Optional shared-expert inputs precede the scalar attributes; omitting
+  // them shifts every following argument, including the output pointers.
   using GetWorkspaceSizeFn = int (*)(const aclTensor*,
                                      const aclTensor*,
                                      const aclTensor*,
@@ -226,6 +250,15 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
                                      const aclTensorList*,
                                      const aclTensorList*,
                                      const aclTensor*,
+                                     const aclTensor*,
+                                     const aclTensorList*,
+                                     const aclTensorList*,
+                                     const aclTensorList*,
+                                     const aclTensorList*,
+                                     const aclTensorList*,
+                                     const aclTensorList*,
+                                     const aclTensor*,
+                                     int64_t,
                                      int64_t,
                                      int64_t,
                                      int64_t,
@@ -236,39 +269,67 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
                                      const char*,
                                      int64_t,
                                      const char*,
-                                     float,
+                                     const aclFloatArray*,
+                                     int64_t,
+                                     int64_t,
+                                     int64_t,
+                                     int64_t,
                                      aclTensor*,
                                      aclTensor*,
                                      uint64_t*,
                                      aclOpExecutor**);
+  static const auto create_float_array =
+      aclnn::detail::get_op_api_func<aclnn::detail::AclCreateFloatArrayFn>(
+          "aclCreateFloatArray");
+  static const auto destroy_float_array =
+      aclnn::detail::get_op_api_func<aclnn::detail::AclDestroyFloatArrayFn>(
+          "aclDestroyFloatArray");
+  CHECK(create_float_array != nullptr && destroy_float_array != nullptr);
+  aclFloatArray* activation_params = create_float_array(&activation_clamp, 1);
+  CHECK(activation_params != nullptr);
   auto get_workspace_size_func =
       reinterpret_cast<GetWorkspaceSizeFn>(get_workspace_size_func_addr);
-  const int workspace_status = get_workspace_size_func(context_acl,
-                                                       x_acl,
-                                                       topk_ids_acl,
-                                                       topk_weights_acl,
-                                                       weight1,
-                                                       weight2,
-                                                       weight_scales1,
-                                                       weight_scales2,
-                                                       /*bias1=*/nullptr,
-                                                       /*bias2=*/nullptr,
-                                                       mask_acl,
-                                                       moe_expert_num,
-                                                       ep_world_size,
-                                                       ccl_buffer_size,
-                                                       max_recv_token_num,
-                                                       dispatch_quant_mode,
-                                                       dispatch_quant_out_dtype,
-                                                       combine_quant_mode,
-                                                       comm_alg,
-                                                       num_max_tokens_per_rank,
-                                                       activation,
-                                                       activation_clamp,
-                                                       y_acl,
-                                                       expert_token_nums_acl,
-                                                       &workspace_size,
-                                                       &executor);
+  const int32_t workspace_status =
+      get_workspace_size_func(context_acl,
+                              x_acl,
+                              topk_ids_acl,
+                              topk_weights_acl,
+                              weight1,
+                              weight2,
+                              weight_scales1,
+                              weight_scales2,
+                              /*bias1=*/nullptr,
+                              /*bias2=*/nullptr,
+                              mask_acl,
+                              /*scales=*/nullptr,
+                              /*shared_weight1=*/nullptr,
+                              /*shared_weight2=*/nullptr,
+                              /*shared_weight_scales1=*/nullptr,
+                              /*shared_weight_scales2=*/nullptr,
+                              /*shared_bias1=*/nullptr,
+                              /*shared_bias2=*/nullptr,
+                              /*mask_buffer=*/nullptr,
+                              moe_expert_num,
+                              ep_world_size,
+                              ccl_buffer_size,
+                              max_recv_token_num,
+                              dispatch_quant_mode,
+                              dispatch_quant_out_dtype,
+                              /*shared_expert_quant_out_dtype=*/
+                              kMegaMoeDtypeBFloat16,
+                              combine_quant_mode,
+                              comm_alg,
+                              num_max_tokens_per_rank,
+                              activation,
+                              activation_params,
+                              topo_type,
+                              rank_num_per_server,
+                              /*topk_weights_type=*/0,
+                              /*combine_comm_mode=*/0,
+                              y_acl,
+                              expert_token_nums_acl,
+                              &workspace_size,
+                              &executor);
   CHECK(workspace_status == 0)
       << "call aclnnMegaMoeGetWorkspaceSize failed, detail:"
       << aclGetRecentErrMsg();
@@ -302,6 +363,7 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
     aclnn::detail::release(weight2);
     aclnn::detail::release(weight_scales1);
     aclnn::detail::release(weight_scales2);
+    destroy_float_array(activation_params);
     auto release_mem_func =
         reinterpret_cast<aclnn::detail::ReleaseHugeMemFn>(release_mem_addr);
     if (release_mem_func) {
@@ -333,6 +395,9 @@ bool has_mega_moe() {
 // https://www.hiascend.com/cann/download?versionId=767&ids=d802%2Ch0501%2Ch0601%2Ch0703
 // If you are using CANN 9.0.0 and an A3 environment, you can upgrade only the
 // ops package to CANN 9.1.0.
+// This low-level adapter may mutate inactive topk_ids when x_active_mask is
+// supplied. Callers must provide private routing storage. The public Python
+// MegaMoE custom op performs that clone inside its functional graph boundary.
 std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     const torch::Tensor& context,
     const torch::Tensor& x,
@@ -358,6 +423,11 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     int64_t dispatch_quant_out_dtype,
     int64_t topo_type,
     int64_t rank_num_per_server) {
+  // These adapters accept BF16/INT8 weights; the A2/A3 operator requires INT4
+  // weights for bias. Reject it before backend access or resource allocation.
+  TORCH_CHECK(!bias1.has_value() && !bias2.has_value(),
+              "MegaMoe BF16/INT8 paths do not accept expert bias; "
+              "the operator requires INT4 weights for bias.");
   TORCH_CHECK(has_mega_moe(), "aclnnMegaMoe is not available in libopapi.");
   TORCH_CHECK(context.defined(), "MegaMoe expects a defined context tensor.");
   TORCH_CHECK(context.dim() == 1, "MegaMoe expects 1D context.");
@@ -483,8 +553,6 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
                 "MegaMoe W8A8 weight2 scale size mismatch.");
     TORCH_CHECK(dispatch_quant_out_dtype == kMegaMoeDtypeInt8,
                 "MegaMoe W8A8 dispatch output dtype must be ACL_INT8.");
-    TORCH_CHECK(!bias1.has_value() && !bias2.has_value(),
-                "MegaMoe W8A8 path does not accept expert bias.");
     if (x_active_mask.has_value() && x_active_mask->defined()) {
       TORCH_CHECK(x_active_mask->dim() == 1,
                   "MegaMoe W8A8 expects 1D x_active_mask.");
@@ -556,45 +624,40 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
                           num_max_tokens_per_rank,
                           activation_ptr,
                           activation_clamp,
+                          topo_type,
+                          rank_num_per_server,
                           y,
                           expert_token_nums);
     return std::make_tuple(y, expert_token_nums);
   }
 
-  EXEC_NPU_CMD(aclnnMegaMoe,
-               context,
-               x,
-               topk_ids,
-               topk_weights,
-               weight1,
-               weight2,
-               weight_scales1,  // weight_scales1 (nullptr on A16W16)
-               weight_scales2,  // weight_scales2 (nullptr on A16W16)
-               bias1,           // bias1 (nullptr on A16W16)
-               bias2,           // bias2 (nullptr on A16W16)
-               x_active_mask,
-               //    no_tensor_list,    // shared_weight1 (no shared expert)
-               //    no_tensor_list,    // shared_weight2
-               //    no_tensor_list,    // shared_weight_scales1
-               //    no_tensor_list,    // shared_weight_scales2
-               //    no_tensor_list,    // shared_bias1
-               //    no_tensor_list,    // shared_bias2
-               moe_expert_num,
-               ep_world_size,
-               ccl_buffer_size,
-               max_recv_token_num,
-               dispatch_quant_mode,
-               resolved_dispatch_quant_out_dtype,
-               combine_quant_mode,
-               comm_alg_ptr,
-               num_max_tokens_per_rank,
-               activation_ptr,
-               activation_clamp,
-               //    topo_type,
-               //    rank_num_per_server,
-               //    topkWeightsType,
-               y,
-               expert_token_nums);
+  // A16W16 uses the same 39-argument aclnn entry as the W8A8 path.  Passing
+  // per-expert BF16 weights through the shared launcher keeps both precision
+  // paths on one ABI and avoids the stale 26-argument EXEC_NPU_CMD signature.
+  launch_aclnn_mega_moe(context,
+                        x,
+                        topk_ids,
+                        topk_weights,
+                        convert_to_acl_views(weight1),
+                        convert_to_acl_views(weight2),
+                        convert_to_acl_views(weight_scales1),
+                        convert_to_acl_views(weight_scales2),
+                        x_active_mask,
+                        moe_expert_num,
+                        ep_world_size,
+                        ccl_buffer_size,
+                        max_recv_token_num,
+                        dispatch_quant_mode,
+                        resolved_dispatch_quant_out_dtype,
+                        combine_quant_mode,
+                        comm_alg_ptr,
+                        num_max_tokens_per_rank,
+                        activation_ptr,
+                        activation_clamp,
+                        topo_type,
+                        rank_num_per_server,
+                        y,
+                        expert_token_nums);
 
   return std::make_tuple(y, expert_token_nums);
 }

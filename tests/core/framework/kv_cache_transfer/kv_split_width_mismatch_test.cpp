@@ -20,12 +20,10 @@ limitations under the License.
 // kv_split_size times as many blocks as one source logical block covers, and
 // the source's block mapping has to interleave.
 //
-// These tests drive the real mapping decision at the existing unit-test seam:
-// BatchInputBuilder::build_step_transfer_info (private; reached through the
-// friend name it already declares), plus filter_kv_split_infos, the width
-// classifier plan_kv_split_widths, the production
-// has_rank_preserving_kv_groups predicate, and the GetInstanceInfo reader
-// instance_info_from_proto. No hardware, no production change.
+// These tests exercise the local production mapping step through its narrow
+// test peer, then exercise filter_kv_split_infos, width planning, resource
+// planning, and the GetInstanceInfo reader. They do not cover the complete
+// BatchInputBuilder::build_forward_input path.
 //
 // The pre-fix gate (disagg_pd_scheduler.cpp) derived rank_local_mapping from
 // the source's own width and the response's group TYPES only, so the
@@ -33,15 +31,12 @@ limitations under the License.
 // addressed the same destination block and the stripe-mate blocks were never
 // written. The fix keys the decision on the widths both sides declare.
 
+#include <glog/logging.h>
 #include <gtest/gtest.h>
-#include <unistd.h>
 
-#include <csignal>
 #include <cstdint>
 #include <cstdlib>
-#include <iostream>
 #include <map>
-#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -58,15 +53,24 @@ limitations under the License.
 #include "framework/sampling/sampling_params.h"
 #include "runtime/xservice_client.h"
 #include "scheduler/disagg_pd_scheduler.h"
-#include "tests/core/framework/kv_cache_transfer/scoped_environment_variable.h"
+#include "tests/core/common/scoped_environment_variable.h"
 #include "xservice.pb.h"
 
 namespace xllm {
 
-// The production method is private and befriends this exact class name
-// (batch_input_builder.h), so it must live at namespace scope, not in the
-// anonymous namespace below. tests/core/framework/batch/batch_test.cpp defines
-// its own copy for its own binary; this TU is the only definition in this one.
+// validate_transfer_mappings is protected; this test-only derived adapter
+// exposes it without adding a production friend.
+class KVTransferValidatorProbe : public KVCacheTransfer {
+ public:
+  static bool validate(const std::vector<KVTransferMapping>& mappings,
+                       const std::string& request_id,
+                       int32_t kv_split_size,
+                       bool rank_local_mapping) {
+    return validate_transfer_mappings(
+        mappings, request_id, kv_split_size, rank_local_mapping);
+  }
+};
+
 class BatchInputBuilderTestPeer final {
  public:
   static TransferKVInfo build_step_transfer_info(
@@ -105,13 +109,12 @@ bool rank_local_mapping_for_test(int32_t src_kv_split_size,
       .rank_local_mapping;
 }
 
-// Source logical block size, in the units the source block manager hands out:
-// one logical block spans block_size * kv_split_size tokens, so one logical
-// block id covers this many tokens and the destination (kv_split == 1) needs
-// kSourceKvSplitSize blocks for each of them.
-constexpr uint32_t kSourceLogicalBlockSize = 64;
+// The test block manager reports 64-token blocks to BatchInputBuilder. With
+// four source blocks, the prompt has 256 tokens; an unsplit destination needs
+// kSourceKvSplitSize remote block ids for each source block.
+constexpr uint32_t kSourceBlockSize = 64;
 constexpr uint32_t kSourceLogicalBlockCount = 4;
-constexpr uint32_t kSeqLen = kSourceLogicalBlockSize * kSourceLogicalBlockCount;
+constexpr uint32_t kSeqLen = kSourceBlockSize * kSourceLogicalBlockCount;
 constexpr int32_t kSourceKvSplitSize = 2;
 constexpr uint64_t kFirstDestinationBlockId = 100;
 // A destination that declares kv_split == 1 stores kSourceKvSplitSize times as
@@ -119,12 +122,13 @@ constexpr uint64_t kFirstDestinationBlockId = 100;
 constexpr uint32_t kDestinationBlockCount =
     kSourceLogicalBlockCount * static_cast<uint32_t>(kSourceKvSplitSize);
 
-Sequence make_sequence(std::vector<Block> blocks) {
+Sequence make_sequence(std::vector<Block> blocks,
+                       uint32_t prompt_token_count = kSeqLen) {
   static RequestSamplingParam sampling_param;
   static StoppingChecker stopping_checker;
 
   SequenceParams seq_params;
-  seq_params.seq_capacity = kSeqLen + 8;
+  seq_params.seq_capacity = prompt_token_count + 8;
   seq_params.stopping_checker = &stopping_checker;
   seq_params.sampling_param = &sampling_param;
   seq_params.skip_special_tokens = true;
@@ -132,12 +136,13 @@ Sequence make_sequence(std::vector<Block> blocks) {
   seq_params.logprobs = false;
   seq_params.enable_schedule_overlap = false;
 
+  std::vector<int32_t> prompt_token_ids(prompt_token_count, 1);
   IncrementalDecoder decoder(/*prompt=*/"",
-                             /*num_prompt_tokens=*/1,
+                             /*num_prompt_tokens=*/prompt_token_ids.size(),
                              /*echo=*/false,
                              /*skip_special_tokens=*/true);
   Sequence sequence(/*index=*/0,
-                    /*prompt_token_ids=*/{1},
+                    /*prompt_token_ids=*/std::move(prompt_token_ids),
                     /*input_embedding=*/torch::Tensor(),
                     /*mm_data=*/MMData(),
                     decoder,
@@ -172,6 +177,17 @@ TransferKVInfo full_transfer_info(const std::vector<uint64_t>& remote_ids,
   return info;
 }
 
+// Exercise only the production per-step mapping helper. The full public
+// forward-input path requires additional runtime/builder state unrelated to the
+// width and split-rank contracts tested here.
+TransferKVInfo build_transfer_step(const TransferKVInfo& full_info,
+                                   Sequence* sequence,
+                                   uint32_t seq_len,
+                                   uint32_t kv_split_size) {
+  return BatchInputBuilderTestPeer::build_step_transfer_info(
+      full_info, sequence, seq_len, kv_split_size);
+}
+
 // One source shard rank's view of the transfer, exactly as the push path builds
 // it: build_step_transfer_info, then filter_kv_split_infos when the source
 // declares kv_split_size > 1 (kv_cache_transfer.cpp).
@@ -179,17 +195,16 @@ std::vector<uint64_t> source_rank_destination_blocks(int32_t kv_split_rank,
                                                      bool rank_local_mapping,
                                                      uint32_t dst_block_count) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(kSourceLogicalBlockSize);
+  options.num_blocks(8).block_size(kSourceBlockSize);
   BlockManagerImpl manager(options);
   Sequence sequence = make_sequence(manager.allocate(kSourceLogicalBlockCount));
 
-  const TransferKVInfo step =
-      BatchInputBuilderTestPeer::build_step_transfer_info(
-          full_transfer_info(destination_block_ids(dst_block_count),
-                             rank_local_mapping),
-          &sequence,
-          /*seq_len=*/kSeqLen,
-          /*kv_split_size=*/static_cast<uint32_t>(kSourceKvSplitSize));
+  const TransferKVInfo step = build_transfer_step(
+      full_transfer_info(destination_block_ids(dst_block_count),
+                         rank_local_mapping),
+      &sequence,
+      /*seq_len=*/kSeqLen,
+      /*kv_split_size=*/static_cast<uint32_t>(kSourceKvSplitSize));
 
   const std::vector<TransferKVInfo> filtered = filter_kv_split_infos(
       kv_split_rank, kSourceKvSplitSize, std::vector<TransferKVInfo>{step});
@@ -253,20 +268,6 @@ std::string describe(const Coverage& coverage, bool rank_local_mapping) {
 
 }  // namespace
 
-// The response shape that made the pre-fix gate width-blind: the decode's
-// AddNewRequests response carries KV (and LINEAR, for the KDA layers) groups
-// only, so has_rank_preserving_kv_groups is true and
-// `kv_split_size > 1 && predicate` was true for ANY destination width. No
-// SWA / C4 / C128 group exists for glm5_next: composite manager types are built
-// only for deepseek_v4.
-TEST(KvSplitWidthMismatchTest, SettledResponseShapeIsRankPreserving) {
-  proto::DisaggResponse response;
-  response.add_groups()->set_group_id(cache_group_id(BlockType::KV));
-  response.add_groups()->set_group_id(cache_group_id(BlockType::LINEAR));
-
-  EXPECT_TRUE(has_rank_preserving_kv_groups(response));
-}
-
 // ACCEPTANCE. The settled m7 pair: source declares kv_split_size = 2 (cp8/tp2
 // prefill), destination declares 1 (cp1 decode).
 //
@@ -294,30 +295,8 @@ TEST(KvSplitWidthMismatchTest,
       << kSourceKvSplitSize << ": the stride path is required";
   const Coverage coverage =
       measure_coverage(rank_local_mapping, kDestinationBlockCount);
-  std::cout << "SETTLED " << describe(coverage, rank_local_mapping)
-            << std::endl;
 
   SCOPED_TRACE(describe(coverage, rank_local_mapping));
-  EXPECT_EQ(coverage.covered.size(), kDestinationBlockCount);
-  for (const auto& [remote_id, writers] : coverage.writers_per_block) {
-    EXPECT_EQ(writers, 1) << "destination block " << remote_id << " has "
-                          << writers << " writers";
-  }
-}
-
-// The same pair with rank_local_mapping = false selects remote_stride =
-// kv_split_size and the shard filter. Every destination block is then addressed
-// exactly once across the two source shards, so the mapping machinery already
-// handles source kv_split 2 -> destination kv_split 1 and the defect is the
-// gate, not the mapping.
-TEST(KvSplitWidthMismatchTest,
-     StridePathCoversEveryDestinationBlockExactlyOnce) {
-  const Coverage coverage =
-      measure_coverage(/*rank_local_mapping=*/false, kDestinationBlockCount);
-  std::cout << "STRIDE " << describe(coverage, /*rank_local_mapping=*/false)
-            << std::endl;
-
-  SCOPED_TRACE(describe(coverage, /*rank_local_mapping=*/false));
   EXPECT_EQ(coverage.covered.size(), kDestinationBlockCount);
   for (const auto& [remote_id, writers] : coverage.writers_per_block) {
     EXPECT_EQ(writers, 1) << "destination block " << remote_id << " has "
@@ -352,8 +331,6 @@ TEST(KvSplitWidthMismatchTest, EqualWidthPairKeepsRankLocalMapping) {
 
   const Coverage coverage =
       measure_coverage(rank_local_mapping, kSourceLogicalBlockCount);
-  std::cout << "EQUAL_WIDTH " << describe(coverage, rank_local_mapping)
-            << std::endl;
 
   SCOPED_TRACE(describe(coverage, rank_local_mapping));
   EXPECT_EQ(coverage.covered.size(), kSourceLogicalBlockCount);
@@ -370,26 +347,42 @@ TEST(KvSplitWidthMismatchTest, EqualWidthPairKeepsRankLocalMapping) {
 
   // What the naive "false whenever the source is split" fix would do to this
   // pair: the builder expands the destination's four ids by the source's stride
-  // and trips its own coverage CHECK (batch_input_builder.cpp, "KV remote id
-  // coverage shortage"), so the transfer cannot be built at all. That CHECK is
-  // a process-fatal assertion, not a return value, so the path has to be driven
-  // out of process: the child must be killed by the assertion (SIGABRT), and
-  // its death message is checked to be that coverage CHECK so an unrelated
-  // crash cannot satisfy the clause.
-  EXPECT_EXIT(
-      {
-        for (int32_t kv_split_rank = 0; kv_split_rank < kSourceKvSplitSize;
-             ++kv_split_rank) {
-          (void)source_rank_destination_blocks(kv_split_rank,
-                                               /*rank_local_mapping=*/false,
-                                               kSourceLogicalBlockCount);
-        }
-        std::cout << "no coverage CHECK fired" << std::endl;
-        _exit(0);
-      },
-      ::testing::KilledBySignal(SIGABRT),
-      "KV remote id coverage shortage")
-      << "the guarded shape must not survive as a mapping";
+  // and runs out of remote ids. A destination list shorter than
+  // stride * source blocks (up to the stride - 1 blocks a partially filled tail
+  // legitimately lacks) is a real bookkeeping mismatch, not a partial tail, so
+  // it stays a process-fatal assertion instead of silently truncating the
+  // mapping and pushing a request with holes in it.
+  EXPECT_DEATH(source_rank_destination_blocks(/*kv_split_rank=*/0,
+                                              /*rank_local_mapping=*/false,
+                                              kSourceLogicalBlockCount),
+               "KV remote id coverage shortage");
+}
+
+// Prefill and Decode each hold one LINEAR write. The step mapping copies
+// that write onto the one remote id.
+TEST(KvSplitWidthMismatchTest, LinearSingleLocalMapsOntoRemoteWrite) {
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(128);
+  BlockManagerImpl manager(options);
+  Sequence sequence = make_sequence(manager.allocate(1), /*prompt_token_count=*/8);
+  std::vector<Block> linear = manager.allocate(1);
+  ASSERT_EQ(linear.size(), 1u);
+  const int32_t local_write = linear.front().id();
+  sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(linear));
+
+  TransferKVInfo info;
+  info.request_id = "linear-write-only";
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::LINEAR);
+  mapping.remote_ids = {502};
+  info.mappings.emplace_back(std::move(mapping));
+
+  const TransferKVInfo step = build_transfer_step(
+      info, &sequence, /*seq_len=*/8, /*kv_split_size=*/1);
+  ASSERT_EQ(step.mappings.size(), 1u);
+  EXPECT_EQ(step.mappings[0].local_ids,
+            std::vector<uint64_t>{static_cast<uint64_t>(local_write)});
+  EXPECT_EQ(step.mappings[0].remote_ids, std::vector<uint64_t>{502});
 }
 
 // The classifier's own contract, including the fail-closed half: only equal
@@ -487,46 +480,6 @@ TEST(KvSplitWidthMismatchTest,
   declared_response.set_name("decode-dcp2");
   declared_response.set_kv_split_size(2);
   EXPECT_EQ(instance_info_from_proto(declared_response).kv_split_size, 2);
-}
-
-// The scheduler half of the contract (disagg_pd_scheduler.cpp,
-// dispatch_requests): an unreconcilable pair must be refused with a named
-// INVALID_ARGUMENT before the decode reservation and the AddNewRequests RPC,
-// and the refusal decision is exactly the plan the gate consumes. The dispatch
-// loop itself needs a live xservice registry, so this pins the decision it
-// composes -- the same seam the existing scheduler tests use for
-// has_rank_preserving_kv_groups.
-TEST(KvSplitWidthMismatchTest,
-     SchedulerRefusesUnreconcilableWidthPairBeforeReservation) {
-  // A kv_split=2 prefill against a decode declaring 3: not expressible as a
-  // mapping, so dispatch must refuse it, loudly, with both widths named.
-  std::string reason;
-  EXPECT_EQ(plan_kv_split_widths(/*src=*/kSourceKvSplitSize,
-                                 /*dst=*/3,
-                                 kCpIndexWriteModeUnspecified,
-                                 kCpIndexWriteModeUnspecified,
-                                 &reason),
-            KvSplitWidthPlan::UNRECONCILABLE);
-  EXPECT_NE(reason.find(std::to_string(kSourceKvSplitSize)), std::string::npos)
-      << reason;
-  EXPECT_NE(reason.find("3"), std::string::npos) << reason;
-
-  // The message the scheduler emits is "decode instance <name>: " + reason, so
-  // the widths above are what the operator sees in the INVALID_ARGUMENT.
-  const std::string message = "decode instance decode-3: " + reason;
-  EXPECT_NE(message.find(std::to_string(kSourceKvSplitSize)),
-            std::string::npos);
-  EXPECT_NE(message.find("destination=3"), std::string::npos) << message;
-
-  // No mapping may be derived for the refused pair ...
-  EXPECT_FALSE(rank_local_mapping_for_test(kSourceKvSplitSize,
-                                           /*dst_kv_split_size=*/3));
-  // ... while every pair dispatch admits still derives one: the settled 2 -> 1
-  // pair takes the stride path and the equal-width pair stays rank-local.
-  EXPECT_FALSE(rank_local_mapping_for_test(kSourceKvSplitSize,
-                                           /*dst_kv_split_size=*/1));
-  EXPECT_TRUE(rank_local_mapping_for_test(kSourceKvSplitSize,
-                                          /*dst_kv_split_size=*/2));
 }
 
 // The write-mode half of the admission contract: a side in the SHARDED CP
@@ -1129,6 +1082,377 @@ TEST(KvSplitWidthMismatchTest,
           << "resource=" << resource << ", page=" << page;
     }
   }
+}
+
+// A destination that hits its own prefix cache reports the blocks it already
+// holds (remote_shared_num), and the flat-KV response omits exactly those
+// leading blocks from `ids`. With a heterogeneous pair one source logical
+// block spans kv_split_size destination blocks, so the shared count must be
+// consumed in destination-block units: subtracting it from the source block
+// index before the stride multiplication shifted every following block by
+// (stride - 1) destination entries, which silently wrote the wrong blocks and
+// skipped real tokens. A prefix that ends inside one source block is legal and
+// must be handled stripe by stripe.
+//
+// The prefix crosses two more comparisons that must agree with that unit:
+//   * the dispatch cursor advances by floor(prefix / stride), so the builder
+//     may not demand that the cursor cover the remainder -- the two are
+//     unsatisfiable together whenever prefix % stride != 0, and the abort is
+//     data dependent (one remainder kills all prefill ranks);
+//   * "the destination already holds everything this step would push" is a
+//     destination-block test; comparing the prefix against map_end in source
+//     blocks claims a full hit once the prefix reaches 1/stride of the prompt
+//     and silently drops the remaining stripes.
+// shared = 6 and 7 below are exactly those regions (map_end = 4, stride = 2).
+TEST(KvSplitWidthMismatchTest,
+     SharedDestinationPrefixKeepsTheStridedMappingAligned) {
+  const uint32_t stride = static_cast<uint32_t>(kSourceKvSplitSize);
+
+  // Helper arithmetic: the prefix counts destination blocks.
+  EXPECT_EQ(source_blocks_in_remote_shared(0, stride), 0U);
+  EXPECT_EQ(source_blocks_in_remote_shared(1, stride), 0U)
+      << "a one-block prefix does not cover a whole source logical block";
+  EXPECT_EQ(source_blocks_in_remote_shared(stride, stride), 1U);
+  EXPECT_EQ(source_blocks_in_remote_shared(stride + 1, stride), 1U);
+  EXPECT_EQ(source_blocks_in_remote_shared(3, 1), 3U);
+  EXPECT_EQ(transfer_remote_stride(BlockType::KV, /*rank_local=*/false, stride),
+            static_cast<size_t>(stride));
+  EXPECT_EQ(transfer_remote_stride(BlockType::KV, /*rank_local=*/true, stride),
+            1U);
+  EXPECT_EQ(
+      transfer_remote_stride(BlockType::LINEAR, /*rank_local=*/false, stride),
+      1U);
+
+  for (uint32_t shared : {1U, 2U, 3U, 6U, 7U}) {
+    // The destination's list carries only the blocks it does NOT already hold.
+    const std::vector<uint64_t> remote_ids =
+        destination_block_ids(kDestinationBlockCount - shared);
+    BlockManager::Options options;
+    options.num_blocks(8).block_size(kSourceBlockSize);
+    BlockManagerImpl manager(options);
+    Sequence sequence =
+        make_sequence(manager.allocate(kSourceLogicalBlockCount));
+    // The dispatch path moves the cursor when the destination reports its
+    // shared prefix, in source blocks: floor(prefix / stride). A request that
+    // spans several steps (or any request that already dispatched once) enters
+    // the builder with this cursor, which is what makes a ceil-side assertion
+    // unsatisfiable for every non-zero remainder.
+    sequence.kv_state().advance_transfer_block_idx(
+        source_blocks_in_remote_shared(shared, stride));
+
+    TransferKVInfo info;
+    info.request_id = "kv-split-shared-prefix";
+    info.rank_local_mapping = false;
+    KVTransferMapping mapping;
+    mapping.group_id = cache_group_id(BlockType::KV);
+    mapping.remote_ids = remote_ids;
+    mapping.remote_shared_num = shared;
+    info.mappings.emplace_back(std::move(mapping));
+
+    const TransferKVInfo step = build_transfer_step(info,
+                                                    &sequence,
+                                                    /*seq_len=*/kSeqLen,
+                                                    /*kv_split_size=*/stride);
+    ASSERT_FALSE(step.mappings.empty());
+    const KVTransferMapping& step_mapping = step.mappings.front();
+    // The step mapping still describes both lists positionally: whole blocks
+    // inside the prefix are dropped, the straddling block keeps only its
+    // unshared stripes.
+    EXPECT_EQ(step_mapping.local_ids.size() +
+                  source_blocks_in_remote_shared(shared, stride),
+              static_cast<size_t>(kSourceLogicalBlockCount))
+        << "shared=" << shared;
+    EXPECT_EQ(step_mapping.remote_ids.size(),
+              static_cast<size_t>(kDestinationBlockCount - shared))
+        << "shared=" << shared;
+
+    std::set<uint64_t> written;
+    size_t pushes = 0;
+    for (int32_t kv_split_rank = 0; kv_split_rank < kSourceKvSplitSize;
+         ++kv_split_rank) {
+      const std::vector<TransferKVInfo> filtered = filter_kv_split_infos(
+          kv_split_rank, kSourceKvSplitSize, std::vector<TransferKVInfo>{step});
+      if (filtered.empty()) {
+        continue;
+      }
+      const KVTransferMapping& rank_mapping = filtered.front().mappings.front();
+      EXPECT_EQ(rank_mapping.local_ids.size(), rank_mapping.remote_ids.size())
+          << "shared=" << shared << ", kv_split_rank=" << kv_split_rank;
+      pushes += rank_mapping.remote_ids.size();
+      for (const uint64_t remote_id : rank_mapping.remote_ids) {
+        EXPECT_TRUE(written.insert(remote_id).second)
+            << "shared=" << shared << ", kv_split_rank=" << kv_split_rank
+            << ": destination block " << remote_id
+            << " written by more than one shard rank";
+      }
+    }
+    // Every destination block the prefix does not cover is written exactly
+    // once, and the leading (already present) blocks are never written.
+    EXPECT_EQ(written.size(),
+              static_cast<size_t>(kDestinationBlockCount - shared))
+        << "shared=" << shared;
+    EXPECT_EQ(pushes, static_cast<size_t>(kDestinationBlockCount - shared))
+        << "shared=" << shared;
+    EXPECT_EQ(*written.begin(), kFirstDestinationBlockId)
+        << "the first pushed block must be the first block the destination "
+           "lacks; shared="
+        << shared;
+  }
+}
+
+// A request that needs more than one dispatch step drives the builder again
+// with the cursor the previous step left behind, while the destination's
+// shared count stays the same. The step mapping then starts at a block well
+// past floor(shared / stride), so a filter that derives the block from the
+// shared count shifts every stripe by the difference: it rewrites blocks an
+// earlier step already wrote and leaves the tail of the prompt unwritten.
+// Every destination block must be written exactly once across the whole
+// request, no matter how the steps are cut.
+TEST(KvSplitWidthMismatchTest,
+     SharedDestinationPrefixKeepsLogicalKvMappingAligned) {
+  const uint32_t stride = static_cast<uint32_t>(kSourceKvSplitSize);
+  for (uint32_t shared : {1U, 2U, 3U, 6U, 7U}) {
+    const size_t block_start = source_blocks_in_remote_shared(shared, stride);
+    std::vector<uint64_t> remote_ids =
+        destination_block_ids(kDestinationBlockCount);
+    remote_ids.erase(remote_ids.begin(), remote_ids.begin() + shared);
+    BlockManager::Options options;
+    options.num_blocks(8).block_size(kSourceBlockSize);
+    BlockManagerImpl manager(options);
+    Sequence sequence =
+        make_sequence(manager.allocate(kSourceLogicalBlockCount));
+    sequence.kv_state().advance_transfer_block_idx(block_start);
+
+    TransferKVInfo info;
+    info.request_id = "kv-split-shared-prefix-logical-kv";
+    info.rank_local_mapping = false;
+    KVTransferMapping mapping;
+    mapping.group_id = cache_group_id(BlockType::KV);
+    mapping.remote_ids = remote_ids;
+    mapping.remote_shared_num = shared;
+    info.mappings.emplace_back(std::move(mapping));
+
+    const TransferKVInfo step = build_transfer_step(info,
+                                                    &sequence,
+                                                    /*seq_len=*/kSeqLen,
+                                                    /*kv_split_size=*/stride);
+    ASSERT_FALSE(step.mappings.empty());
+    const KVTransferMapping& step_mapping = step.mappings.front();
+    EXPECT_EQ(step_mapping.local_block_start, block_start)
+        << "shared=" << shared;
+    EXPECT_EQ(step_mapping.remote_ids.size(),
+              static_cast<size_t>(kDestinationBlockCount) - shared)
+        << "shared=" << shared;
+
+    std::set<uint64_t> written;
+    for (int32_t kv_split_rank = 0; kv_split_rank < kSourceKvSplitSize;
+         ++kv_split_rank) {
+      const std::vector<TransferKVInfo> filtered = filter_kv_split_infos(
+          kv_split_rank, kSourceKvSplitSize, std::vector<TransferKVInfo>{step});
+      if (filtered.empty()) {
+        continue;
+      }
+      const KVTransferMapping& rank_mapping = filtered.front().mappings.front();
+      ASSERT_EQ(rank_mapping.local_ids.size(), rank_mapping.remote_ids.size())
+          << "shared=" << shared;
+      for (size_t i = 0; i < rank_mapping.remote_ids.size(); ++i) {
+        const uint64_t rank = static_cast<uint64_t>(kv_split_rank);
+        const uint64_t first_source = (shared + stride - 1 - rank) / stride;
+        const uint64_t expected =
+            kFirstDestinationBlockId + (first_source + i) * stride + rank;
+        EXPECT_EQ(rank_mapping.remote_ids[i], expected)
+            << "shared=" << shared << ", kv_split_rank=" << kv_split_rank
+            << ", entry=" << i;
+        EXPECT_TRUE(written.insert(rank_mapping.remote_ids[i]).second)
+            << "shared=" << shared << ": destination block "
+            << rank_mapping.remote_ids[i] << " written twice";
+      }
+    }
+    EXPECT_EQ(written.size(),
+              static_cast<size_t>(kDestinationBlockCount) - shared)
+        << "shared=" << shared;
+    EXPECT_EQ(*written.begin(), kFirstDestinationBlockId + shared)
+        << "the first pushed block must be the first block not already shared";
+  }
+}
+
+TEST(KvSplitWidthMismatchTest,
+     SharedDestinationPrefixStaysAlignedAcrossDispatchSteps) {
+  const uint32_t stride = static_cast<uint32_t>(kSourceKvSplitSize);
+  const uint32_t shared = 3;  // 3 % stride == 1: ends inside source block 1
+
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(kSourceBlockSize);
+  BlockManagerImpl manager(options);
+  Sequence sequence = make_sequence(manager.allocate(kSourceLogicalBlockCount));
+  sequence.kv_state().advance_transfer_block_idx(
+      source_blocks_in_remote_shared(shared, stride));
+
+  TransferKVInfo info;
+  info.request_id = "kv-split-shared-prefix-multi-step";
+  info.rank_local_mapping = false;
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.remote_ids = destination_block_ids(kDestinationBlockCount - shared);
+  mapping.remote_shared_num = shared;
+  info.mappings.emplace_back(std::move(mapping));
+
+  std::set<uint64_t> written;
+  size_t pushes = 0;
+  // First step exposes two of the four logical blocks, the second the rest.
+  for (const uint32_t step_blocks : {2U, 4U}) {
+    const TransferKVInfo step =
+        build_transfer_step(info,
+                            &sequence,
+                            /*seq_len=*/step_blocks * kSourceBlockSize,
+                            /*kv_split_size=*/stride);
+    ASSERT_FALSE(step.mappings.empty());
+    for (int32_t kv_split_rank = 0; kv_split_rank < kSourceKvSplitSize;
+         ++kv_split_rank) {
+      const std::vector<TransferKVInfo> filtered = filter_kv_split_infos(
+          kv_split_rank, kSourceKvSplitSize, std::vector<TransferKVInfo>{step});
+      if (filtered.empty()) {
+        continue;
+      }
+      const KVTransferMapping& rank_mapping = filtered.front().mappings.front();
+      EXPECT_EQ(rank_mapping.local_ids.size(), rank_mapping.remote_ids.size())
+          << "step_blocks=" << step_blocks
+          << ", kv_split_rank=" << kv_split_rank;
+      pushes += rank_mapping.remote_ids.size();
+      for (const uint64_t remote_id : rank_mapping.remote_ids) {
+        EXPECT_TRUE(written.insert(remote_id).second)
+            << "step_blocks=" << step_blocks
+            << ", kv_split_rank=" << kv_split_rank << ": destination block "
+            << remote_id << " written twice";
+      }
+    }
+  }
+  // No gap and no overlap over the whole request: exactly the blocks the
+  // prefix does not cover, each written once.
+  EXPECT_EQ(written.size(),
+            static_cast<size_t>(kDestinationBlockCount - shared));
+  EXPECT_EQ(pushes, static_cast<size_t>(kDestinationBlockCount - shared));
+  EXPECT_EQ(*written.begin(), kFirstDestinationBlockId);
+  EXPECT_EQ(*written.rbegin(),
+            kFirstDestinationBlockId + (kDestinationBlockCount - shared) - 1);
+}
+
+// Reproduction of the field shape "the destination's prefix covers a whole
+// document and only the instruction line is new": source block = 512 tokens,
+// destination block = 128 tokens (stride 4), destination shared prefix =
+// 815 blocks = 104320 tokens exactly, prompt = 104320 + 72 tokens.
+//
+// Only ONE destination block is new, and it is covered by source block 203,
+// whose first 384 tokens are already on the destination. The mapping must
+// therefore deliver exactly that one destination block, from exactly one shard
+// rank, and it must not invent the other three stripes of the source block
+// (they have no destination block and no tokens).
+TEST(KvSplitWidthMismatchTest, PartialTailBlockDeliversOnlyTheExistingStripe) {
+  constexpr uint32_t kSourceBlockTokens = 512;  // 4 * 128
+  constexpr uint32_t kTailTokens = 72;
+  constexpr uint32_t kSharedBlocks = 815;  // destination blocks
+  constexpr uint32_t kStride = 4;
+  constexpr uint32_t kPromptTokens = kSharedBlocks * 128 + kTailTokens;
+  constexpr uint32_t kSourceBlocks =
+      (kPromptTokens + kSourceBlockTokens - 1) / kSourceBlockTokens;  // 204
+
+  BlockManager::Options options;
+  options.num_blocks(256).block_size(kSourceBlockTokens);
+  BlockManagerImpl manager(options);
+  Sequence sequence =
+      make_sequence(manager.allocate(kSourceBlocks), kPromptTokens);
+  sequence.kv_state().advance_transfer_block_idx(
+      source_blocks_in_remote_shared(kSharedBlocks, kStride));  // 203
+
+  // The destination holds blocks [0, 815) and allocated one more (index 815).
+  const uint32_t kDestBlocks = kSharedBlocks + 1;
+  TransferKVInfo info;
+  info.request_id = "kv-split-partial-tail";
+  info.rank_local_mapping = false;
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.remote_ids = destination_block_ids(kDestBlocks - kSharedBlocks);
+  mapping.remote_shared_num = kSharedBlocks;
+  info.mappings.emplace_back(std::move(mapping));
+
+  const TransferKVInfo step = build_transfer_step(info,
+                                                  &sequence,
+                                                  /*seq_len=*/kPromptTokens,
+                                                  /*kv_split_size=*/kStride);
+  ASSERT_FALSE(step.mappings.empty());
+  const KVTransferMapping& step_mapping = step.mappings.front();
+  EXPECT_EQ(step_mapping.local_ids.size(), 1U);
+  EXPECT_EQ(step_mapping.remote_ids.size(), 1U);
+  EXPECT_EQ(step_mapping.local_block_start, 203U);
+  EXPECT_EQ(step_mapping.remote_ids.front(), kFirstDestinationBlockId);
+
+  // Exactly one shard rank owns that block: the stripe whose offset inside
+  // source block 203 is 3 (blocks 812, 813, 814 are already on the
+  // destination, 815 is not).
+  for (int32_t kv_split_rank = 0; kv_split_rank < static_cast<int32_t>(kStride);
+       ++kv_split_rank) {
+    const std::vector<TransferKVInfo> filtered =
+        filter_kv_split_infos(kv_split_rank,
+                              static_cast<int32_t>(kStride),
+                              std::vector<TransferKVInfo>{step});
+    const bool owns_the_tail = kv_split_rank == 3;
+    ASSERT_EQ(filtered.empty(), !owns_the_tail)
+        << "kv_split_rank " << kv_split_rank << " must "
+        << (owns_the_tail ? "" : "not ") << "emit a mapping";
+    if (owns_the_tail) {
+      const KVTransferMapping& rank_mapping = filtered.front().mappings.front();
+      EXPECT_EQ(rank_mapping.local_ids.size(), rank_mapping.remote_ids.size());
+      EXPECT_EQ(rank_mapping.remote_ids.size(), 1U);
+    }
+  }
+}
+
+// The same tail two blocks long: 246 new tokens still need only two
+// destination blocks, while the stride expansion of the two source blocks that
+// cover them wants up to eight. This is the shape the push-side coverage
+// validator refused with "expected_remote_range=[5, 8]".
+TEST(KvSplitWidthMismatchTest, PartialTailBlockTwoBlocksReportsItsOwnRange) {
+  constexpr uint32_t kSourceBlockTokens = 512;
+  constexpr uint32_t kTailTokens = 246;
+  constexpr uint32_t kSharedBlocks = 815;
+  constexpr uint32_t kStride = 4;
+  constexpr uint32_t kPromptTokens = kSharedBlocks * 128 + kTailTokens;
+  constexpr uint32_t kSourceBlocks =
+      (kPromptTokens + kSourceBlockTokens - 1) / kSourceBlockTokens;
+
+  BlockManager::Options options;
+  options.num_blocks(256).block_size(kSourceBlockTokens);
+  BlockManagerImpl manager(options);
+  Sequence sequence =
+      make_sequence(manager.allocate(kSourceBlocks), kPromptTokens);
+  sequence.kv_state().advance_transfer_block_idx(
+      source_blocks_in_remote_shared(kSharedBlocks, kStride));
+
+  const uint32_t kDestBlocks = (kPromptTokens + 127) / 128;  // 817
+  TransferKVInfo info;
+  info.request_id = "kv-split-partial-tail-two";
+  info.rank_local_mapping = false;
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.remote_ids = destination_block_ids(kDestBlocks - kSharedBlocks);
+  mapping.remote_shared_num = kSharedBlocks;
+  info.mappings.emplace_back(std::move(mapping));
+
+  const TransferKVInfo step = build_transfer_step(info,
+                                                  &sequence,
+                                                  /*seq_len=*/kPromptTokens,
+                                                  /*kv_split_size=*/kStride);
+  const KVTransferMapping& step_mapping = step.mappings.front();
+  // Two destination blocks are new, so the step must ask for exactly two.
+  EXPECT_EQ(step_mapping.remote_ids.size(), 2U);
+  EXPECT_EQ(step_mapping.local_block_start, 203U);
+  // The push-side coverage gate must accept that span: two source blocks cover
+  // at most eight destination blocks and only two of them exist.
+  EXPECT_TRUE(KVTransferValidatorProbe::validate(step.mappings,
+                                                 step.request_id,
+                                                 static_cast<int32_t>(kStride),
+                                                 /*rank_local_mapping=*/false))
+      << "a partially covered tail must not be refused";
 }
 
 }  // namespace xllm

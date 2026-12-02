@@ -16,13 +16,14 @@ limitations under the License.
 #pragma once
 
 #include <absl/time/time.h>
+#include <bvar/status.h>
 #include <folly/MPMCQueue.h>
 #include <folly/futures/Future.h>
 
-#include <deque>
 #include <limits>
 #include <memory>
 #include <queue>
+#include <string>
 #include <unordered_map>
 
 #include "common/macros.h"
@@ -65,6 +66,7 @@ class DiTScheduler : public SchedulerBase {
     // the request per batch
     PROPERTY(int32_t, max_request_per_batch) = 4;
     PROPERTY(bool, disable_log_stats) = false;
+    PROPERTY(int64_t, server_idx) = 0;
   };
 
   ~DiTScheduler() override = default;
@@ -85,29 +87,23 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   void generate() override;
 
   // inc/dec pending requests
-  void incr_pending_requests(size_t count) override {
-    pending_requests_.fetch_add(count, std::memory_order_relaxed);
-  }
+  void incr_pending_requests(size_t count) override;
 
-  void decr_pending_requests() override {
-    const auto old_value =
-        pending_requests_.fetch_sub(1, std::memory_order_relaxed);
-    CHECK_GT(old_value, 0) << "pending requests underflow";
-  }
+  void decr_pending_requests() override;
 
   size_t num_pending_requests() override {
     return pending_requests_.load(std::memory_order_relaxed);
   }
 
-  std::vector<std::shared_ptr<DiTRequest>> get_running_requests() {
-    return running_requests_;
-  }
-
  protected:
+  explicit DiTDynamicBatchScheduler(const Options& options);
+
+  void report_request_queue_metrics();
+
   const Options options_;
 
   // the engine to run the batch
-  DiTEngine* engine_;
+  DiTEngine* engine_ = nullptr;
 
   // a thread safe queue of requests, bounded by kRequestQueueSize
   // the schedule owns the requests and manages their lifetimes.
@@ -116,20 +112,25 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   // a batch of requests in running state
   std::vector<std::shared_ptr<DiTRequest>> running_requests_;
 
-  // requests popped from request_queue_ but deferred because they are not
-  // compatible with the current DiT batch.
-  std::deque<std::shared_ptr<DiTRequest>> deferred_requests_;
+  // Read deferred requests first. Batching stops at the first incompatible
+  // request, so at most one request remains deferred.
+  folly::MPMCQueue<std::shared_ptr<DiTRequest>> deferred_requests_;
 
   // response handler
   std::unique_ptr<DiTAsyncResponseProcessor> response_handler_;
 
-  // the number of requests that are waiting to be scheduled
+  // the number of requests whose input-handling tasks have not finished
   std::atomic<size_t> pending_requests_{0};
 
   // build a batch of requests from the priority queue
   virtual std::vector<DiTBatch> prepare_batch();
 
  private:
+  const std::string server_label_;
+  bvar::Status<double>* ingress_requests_metric_ = nullptr;
+  bvar::Status<double>* deferred_requests_metric_ = nullptr;
+  bvar::Status<double>* waiting_requests_metric_ = nullptr;
+
   std::vector<DiTBatch> schedule_request(const absl::Duration& timeout);
 
   // process the batch output

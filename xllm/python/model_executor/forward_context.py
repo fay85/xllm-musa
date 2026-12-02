@@ -115,7 +115,7 @@ class EplbRuntimeState:
 
 @dataclass(frozen=True, slots=True)
 class ForwardContext:
-    attention_backend: AttentionBackend
+    attention_backend: AttentionBackend | None
     device: torch.device
     metadata: AttentionMetadata
     layer_caches: list[LayerCache]
@@ -132,6 +132,7 @@ class ForwardContext:
     # across requests or graph executions.
     layer_shared_cache: dict[object, object] = field(default_factory=dict)
     layer_load_context: LayerLoadContext | None = None
+    mtp_topk_indices: torch.Tensor | None = None
 
 
 _current_context: ContextVar[ForwardContext | None] = ContextVar("_current_context", default=None)

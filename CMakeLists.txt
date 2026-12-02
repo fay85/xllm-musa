@@ -1,22 +1,24 @@
 cmake_minimum_required(VERSION 3.26)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+option(USE_XGRAMMAR "Enable XGrammar C++ structured output" OFF)
+if(USE_XGRAMMAR)
+  add_compile_definitions(USE_XGRAMMAR)
+endif()
+
 option(USE_NPU "Enable NPU support" OFF)
 option(USE_MLU "Enable MLU support" OFF)
 option(USE_ILU "Enable ILU support" OFF)
 option(USE_CUDA "Enable CUDA support" OFF)
 option(USE_MUSA "Enable MUSA support" OFF)
-set(XLLM_DSV4_PD_ROLE "prefill" CACHE STRING
-    "DeepSeek-V4 MUSA source role: prefill or decode")
-set_property(CACHE XLLM_DSV4_PD_ROLE PROPERTY STRINGS prefill decode)
-if(NOT XLLM_DSV4_PD_ROLE STREQUAL "prefill" AND
-   NOT XLLM_DSV4_PD_ROLE STREQUAL "decode")
-  message(FATAL_ERROR "XLLM_DSV4_PD_ROLE must be prefill or decode")
-endif()
 option(USE_DCU "Enable DCU support" OFF)
 option(USE_MACA "Enable MACA support" OFF)
-option(USE_ETCD "Build Mooncake etcd support" ON)
-option(STORE_USE_ETCD "Build Mooncake Store etcd support" ON)
+if(USE_NPU)
+  set(SPDLOG_FMT_EXTERNAL ON CACHE BOOL
+      "Use shared fmt for NPU Mooncake/Folly compatibility" FORCE)
+endif()
+set(USE_ETCD ON CACHE BOOL "Build Mooncake etcd support" FORCE)
+set(STORE_USE_ETCD ON CACHE BOOL "Build Mooncake Store etcd support" FORCE)
 add_compile_definitions(YLT_ENABLE_IBV)
 add_definitions(-DYLT_ENABLE_IBV)
 set(YLT_ENABLE_IBV ON)
@@ -188,8 +190,8 @@ endfunction()
 # Set default build type
 if(NOT CMAKE_BUILD_TYPE)
   message(STATUS "Build type not set - defaulting to Release")
-  set(CMAKE_BUILD_TYPE "Release"
-      CACHE STRING "Choose the type of build from: Debug Release RelWithDebInfo MinSizeRel Coverage."
+  set(CMAKE_BUILD_TYPE "Release" 
+      CACHE STRING "Choose the type of build from: Debug Release RelWithDebInfo MinSizeRel Coverage." 
       FORCE
   )
 endif()
@@ -289,8 +291,7 @@ if(USE_CUDA AND USE_MUSA)
 endif()
 
 if(USE_MUSA)
-  # MUSA uses CUDA language with mcc_wrapper + musamapping plugin.
-  # mcc_wrapper must be set before project().
+  # MUSA uses the host C++ toolchain and a separate device compiler.
   if(DEFINED ENV{MUSAMAPPING_PATH} AND NOT "$ENV{MUSAMAPPING_PATH}" STREQUAL "")
     set(_XLLM_MUSAMAPPING_PATH "$ENV{MUSAMAPPING_PATH}")
   elseif(DEFINED ENV{MUSA_HOME} AND NOT "$ENV{MUSA_HOME}" STREQUAL "")
@@ -304,10 +305,23 @@ if(USE_MUSA)
     "-x" "musa"
     "-I."
   )
-  set(CMAKE_CXX_COMPILER "${_XLLM_MCC_WRAPPER}" CACHE FILEPATH
-      "C++ compiler for the MUSA compatibility path" FORCE)
+  if(CMAKE_CXX_COMPILER STREQUAL "${_XLLM_MCC_WRAPPER}" OR
+     "$ENV{CXX}" STREQUAL "${_XLLM_MCC_WRAPPER}")
+    message(FATAL_ERROR
+      "This build directory uses mcc_wrapper as the host C++ compiler. "
+      "Configure MUSA in a fresh build directory with a host C++ compiler.")
+  endif()
+  set(CMAKE_CUDA_COMPILER "${_XLLM_MCC_WRAPPER}" CACHE FILEPATH
+      "MUSA device compiler for CUDA-compatible sources" FORCE)
   project("xllm" LANGUAGES C CXX CUDA)
-  add_compile_options(-Wno-c++11-narrowing)
+  # mcc_wrapper supports Clang-style dependency files.
+  set(CMAKE_DEPFILE_FLAGS_CUDA "-MD -MT <DEP_TARGET> -MF <DEP_FILE>")
+  if((NOT DEFINED CMAKE_DEPENDS_USE_COMPILER OR CMAKE_DEPENDS_USE_COMPILER)
+      AND CMAKE_GENERATOR MATCHES "Makefiles|WMake")
+    set(CMAKE_CUDA_DEPFILE_FORMAT gcc)
+    set(CMAKE_CUDA_DEPENDS_USE_COMPILER TRUE)
+  endif()
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Wno-c++11-narrowing>)
 elseif(USE_CUDA)
   project("xllm" LANGUAGES C CXX CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -353,7 +367,7 @@ if(DEVICE_ARCH STREQUAL "ARM")
        add_compile_options(-march=armv8.2-a+dotprod+crypto)
        message(STATUS "ARM: using -march=armv8.2-a+dotprod+crypto for optimal ISA")
    else()
-        add_compile_options(-march=native)
+        add_compile_options(-march=native) 
         message(STATUS "ARM: using -march=native (cross-compile fallback)")
    endif()
 endif()
@@ -416,6 +430,25 @@ endif()
 # Important Note: Always invoke find_package for other dependencies
 # before including libtorch, as doing so afterwards may lead to
 # unexpected linker errors.
+if(USE_MUSA)
+  if(NOT DEFINED MUSA_PATH)
+    if(DEFINED ENV{MUSA_HOME} AND NOT "$ENV{MUSA_HOME}" STREQUAL "")
+      set(MUSA_PATH "$ENV{MUSA_HOME}")
+    else()
+      set(MUSA_PATH /usr/local/musa)
+    endif()
+  endif()
+  if(DEFINED ENV{MKLROOT} AND NOT "$ENV{MKLROOT}" STREQUAL "" AND
+     NOT DEFINED MKL_DIR)
+    set(MKL_DIR "$ENV{MKLROOT}/lib/cmake/mkl")
+  endif()
+  # Match the pinned Torch wheel's BLAS integer ABI and OpenMP runtime.
+  set(MKL_INTERFACE "lp64")
+  set(MKL_INTERFACE_FULL "intel_lp64" CACHE STRING "MKL integer interface" FORCE)
+  set(MKL_THREADING "gnu_thread" CACHE STRING "MKL threading runtime" FORCE)
+  find_package(MKL REQUIRED)
+endif()
+
 if(USE_DCU)
   if(NOT DEFINED TORCH_CMAKE_PREFIX OR "${TORCH_CMAKE_PREFIX}" STREQUAL "")
     message(FATAL_ERROR "TORCH_CMAKE_PREFIX is required for DCU build.")
@@ -501,11 +534,27 @@ if(USE_NPU)
   message(STATUS "VCPKG_INCLUDE_DIR = ${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/include")
   include_directories("${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/include")
 
+  # torch npu_torch and npu ops is only used by npu related modules/classes, so system priority is reasonable.
+  include_directories(SYSTEM
+      $ENV{PYTHON_INCLUDE_PATH}
+      $ENV{PYTORCH_INSTALL_PATH}/include
+      $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/api/include
+      $ENV{PYTORCH_NPU_INSTALL_PATH}/include
+      $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/distributed
+      $ENV{NPU_HOME_PATH}/include
+      $ENV{NPU_HOME_PATH}/include/aclnnop
+      $ENV{ATB_HOME_PATH}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/torch_npu_ops/
+  )
+
   add_subdirectory(
     "${XLLM_ATB_LAYERS_SOURCE_DIR}"
     "${CMAKE_BINARY_DIR}/xllm_atb_layers"
   )
   message(STATUS "Configured xllm_atb_layers from source: ${XLLM_ATB_LAYERS_SOURCE_DIR}")
+  # Keep PyTorch's bundled fmt behind the shared dependency.
+  target_include_directories(xllm_atb_layers SYSTEM PRIVATE
+    "$ENV{PYTORCH_INSTALL_PATH}/include")
 
   if(EXISTS "$ENV{NPU_HOME_PATH}/include/aclnnop")
     target_include_directories(xllm_atb_layers SYSTEM PRIVATE
@@ -519,18 +568,6 @@ if(USE_NPU)
     )
   endif()
 
-  # torch npu_torch and npu ops is only used by npu related modules/classes, so system priority is reasonable.
-  include_directories(SYSTEM
-      $ENV{PYTHON_INCLUDE_PATH}
-      $ENV{PYTORCH_INSTALL_PATH}/include
-      $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/api/include
-      $ENV{PYTORCH_NPU_INSTALL_PATH}/include
-      $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/distributed
-      $ENV{NPU_HOME_PATH}/include
-      $ENV{NPU_HOME_PATH}/include/aclnnop
-      $ENV{ATB_HOME_PATH}/include
-      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/torch_npu_ops/
-  )
   ## Adapt to the modification in DeekSeekV4 where the installation path of xllm_ops has been changed to custom_xllm_math
   if(EXISTS "$ENV{NPU_HOME_PATH}/opp/vendors/xllm/op_api/include")
     include_directories(SYSTEM
@@ -586,7 +623,8 @@ endif()
 if(USE_MLU)
   add_definitions(-DUSE_MLU)
   set(CMAKE_VERBOSE_MAKEFILE ON)
-  include_directories(
+  # Keep PyTorch's bundled fmt behind the shared vcpkg dependency headers.
+  include_directories(SYSTEM
       $ENV{PYTHON_INCLUDE_PATH}
       $ENV{PYTORCH_INSTALL_PATH}/include
       $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/api/include
@@ -609,14 +647,7 @@ endif()
 
 if(USE_MUSA)
   add_definitions(-DUSE_MUSA)
-  add_compile_definitions(TORCH_CUDA=1)
-  if(NOT DEFINED MUSA_PATH)
-    if(DEFINED ENV{MUSA_HOME} AND NOT "$ENV{MUSA_HOME}" STREQUAL "")
-      set(MUSA_PATH "$ENV{MUSA_HOME}")
-    else()
-      set(MUSA_PATH /usr/local/musa)
-    endif()
-  endif()
+  add_compile_definitions(TORCH_CUDA=1 CCCL_DISABLE_NVFP8_SUPPORT)
   list(APPEND CMAKE_MODULE_PATH "${MUSA_PATH}/cmake")
   find_package(MUSA REQUIRED)
   # MUSA builds use the FlashInfer/Mate TVM-FFI path; MTTOplib is not needed.
@@ -634,12 +665,13 @@ if(USE_MUSA)
     _TORCH_MUSA_ROOT
     "$ENV{TORCH_MUSA_PYTHONPATH}/../.."
     ABSOLUTE)
-
-  if(DEFINED ENV{MKLROOT} AND NOT "$ENV{MKLROOT}" STREQUAL "" AND
-     NOT DEFINED MKL_DIR)
-    set(MKL_DIR "$ENV{MKLROOT}/lib/cmake/mkl")
-  endif()
-  find_package(MKL REQUIRED)
+  # Native MUSA graph/stream/allocator APIs are defined in this framework DSO.
+  # The vendor target only declares musa_python and omits this direct dependency.
+  find_library(XLLM_TORCH_MUSA_KERNELS_LIBRARY
+    NAMES musa_kernels
+    PATHS "${_TORCH_MUSA_ROOT}/lib"
+    NO_DEFAULT_PATH REQUIRED)
+  target_link_libraries(torch_musa INTERFACE "${XLLM_TORCH_MUSA_KERNELS_LIBRARY}")
 
   set(_MUSA_MKL_LIBRARY_DIRS ${MKL_LIB_PATH})
   if(DEFINED ENV{MKLROOT} AND NOT "$ENV{MKLROOT}" STREQUAL "")
@@ -662,23 +694,23 @@ if(USE_MUSA)
   if(NOT _PYTHON_PLATLIB_RESULT EQUAL 0 OR "${_PYTHON_PLATLIB}" STREQUAL "")
     message(FATAL_ERROR "Failed to obtain Python platlib from sysconfig.get_paths()")
   endif()
-  set(XLLM_TVM_FFI_ROOT "${_PYTHON_PLATLIB}/tvm_ffi" CACHE PATH
-      "TVM FFI headers and libraries for the MUSA runtime")
-  set(_TVM_FFI_ROOT "${XLLM_TVM_FFI_ROOT}")
+  set(_TVM_FFI_ROOT "${_PYTHON_PLATLIB}/tvm_ffi")
   set(tvm_ffi_INCLUDE_DIR "${_TVM_FFI_ROOT}/include")
   set(tvm_ffi_LIB_DIR "${_TVM_FFI_ROOT}/lib")
   if(NOT IS_DIRECTORY "${tvm_ffi_INCLUDE_DIR}" OR
      NOT IS_DIRECTORY "${tvm_ffi_LIB_DIR}")
     message(FATAL_ERROR
-            "TVM FFI headers or libraries missing under ${_TVM_FFI_ROOT}")
+            "tvm_ffi is not installed under Python platlib: ${_PYTHON_PLATLIB}")
   endif()
+  
 
-
-  include_directories(
+  # Keep framework-bundled fmt behind the shared vcpkg dependency headers.
+  # As in the NPU branch, SDK headers are system headers, not project headers.
+  include_directories(SYSTEM
       ${MUSA_INCLUDE_DIRS}
       ${TorchMusa_INCLUDE_DIRS}
-      ${Python_SITELIB}/torch_musa_compiled/share/torch_musa_codegen
       ${tvm_ffi_INCLUDE_DIR}
+      ${_PYTHON_PLATLIB}
       ${MUSA_PATH}/include
       ${_TORCH_MUSA_ROOT}/share/torch_musa_codegen
       ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include
@@ -883,28 +915,26 @@ endif()
 # Configure third_party first so xllm can link against real CMake targets.
 
 add_subdirectory(third_party)
-if(USE_ETCD OR STORE_USE_ETCD)
-  if(NOT TARGET build_etcd_wrapper OR NOT TARGET mooncake_store)
-    message(FATAL_ERROR
-      "Mooncake Store requires its etcd wrapper targets")
-  endif()
-
-  if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)
-    set(MOONCAKE_ETCD_RUNTIME_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
-  else()
-    set(MOONCAKE_ETCD_RUNTIME_DIR "${CMAKE_BINARY_DIR}")
-  endif()
-  set(MOONCAKE_ETCD_WRAPPER
-      "${CMAKE_BINARY_DIR}/third_party/Mooncake/mooncake-common/etcd/libetcd_wrapper.so")
-  add_custom_target(stage_mooncake_etcd_runtime ALL
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${MOONCAKE_ETCD_RUNTIME_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${MOONCAKE_ETCD_WRAPPER}"
-            "${MOONCAKE_ETCD_RUNTIME_DIR}/libetcd_wrapper.so"
-    DEPENDS build_etcd_wrapper
-    COMMENT "Staging Mooncake etcd runtime")
-  add_dependencies(mooncake_store stage_mooncake_etcd_runtime)
+if(NOT TARGET build_etcd_wrapper OR NOT TARGET mooncake_store)
+  message(FATAL_ERROR
+    "Mooncake Store requires its etcd wrapper targets")
 endif()
+
+if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set(MOONCAKE_ETCD_RUNTIME_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+else()
+  set(MOONCAKE_ETCD_RUNTIME_DIR "${CMAKE_BINARY_DIR}")
+endif()
+set(MOONCAKE_ETCD_WRAPPER
+    "${CMAKE_BINARY_DIR}/third_party/Mooncake/mooncake-common/etcd/libetcd_wrapper.so")
+add_custom_target(stage_mooncake_etcd_runtime ALL
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${MOONCAKE_ETCD_RUNTIME_DIR}"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${MOONCAKE_ETCD_WRAPPER}"
+          "${MOONCAKE_ETCD_RUNTIME_DIR}/libetcd_wrapper.so"
+  DEPENDS build_etcd_wrapper
+  COMMENT "Staging Mooncake etcd runtime")
+add_dependencies(mooncake_store stage_mooncake_etcd_runtime)
 if(TARGET brpc-static AND NOT TARGET brpc)
   add_library(brpc ALIAS brpc-static)
 endif()

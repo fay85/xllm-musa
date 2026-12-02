@@ -18,10 +18,12 @@ limitations under the License.
 
 #include <gflags/gflags.h>
 
+#include <cstdint>
 #include <memory>
 
 #include "common/macros.h"
 #include "core/distributed_runtime/dist_manager.h"
+#include "core/framework/batch/batch_input_builder.h"
 #include "engine.h"
 #include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
@@ -44,14 +46,6 @@ class VLMEngine : public Engine {
 
   ForwardOutput step(std::vector<Batch>& batch) override;
 
-  bool take_mtp_prefill_draft_pending() override;
-
-  void finish_mtp_prefill_draft() override;
-
-  bool supports_async_dp_step() const override;
-
-  ForwardOutput step_dp_group(uint32_t dp_rank, Batch& batch) override;
-
   const runtime::Options& options() const { return options_; }
 
   runtime::DecodeGraphWarmupConfig decode_graph_warmup_config() const override;
@@ -63,14 +57,77 @@ class VLMEngine : public Engine {
   // return the active activation memory
   std::vector<int64_t> get_active_activation_memory() const override;
 
+  // P/D
+  bool pull_kv_blocks(const int32_t src_dp_size,
+                      const int32_t src_dp_rank,
+                      const std::vector<uint64_t>& src_cluster_ids,
+                      const std::vector<std::string>& src_addrs,
+                      const int32_t dst_dp_rank,
+                      const std::vector<KVTransferMapping>& mappings) override;
+
+  uint32_t host_transfer_worker_count() const override {
+    return dp_local_size_;
+  }
+
+  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+      const uint32_t dp_rank,
+      const std::vector<BlockTransferInfo>& block_transfer_info) override;
+
+  void transfer_kv_blocks(
+      const uint32_t dp_rank,
+      const uint64_t batch_id,
+      const std::vector<BlockTransferInfo>& block_transfer_info) override;
+
+  void prefetch_from_storage(
+      const uint32_t dp_rank,
+      std::shared_ptr<const StoragePrefetchRequest> request,
+      PrefetchResult::StopPredicate stop_requested,
+      PrefetchResult::DoneCallback done) override;
+
+  void get_cache_info(std::vector<uint64_t>& cluster_ids,
+                      std::vector<std::string>& addrs,
+                      std::vector<uint16_t>& ports) override;
+
+  bool link_cluster(const std::vector<uint64_t>& cluster_ids,
+                    const std::vector<std::string>& addrs,
+                    const std::vector<uint16_t>& ports,
+                    const int32_t src_dp_size,
+                    const int32_t src_kv_split_size = 1) override;
+
+  bool unlink_cluster(const std::vector<uint64_t>& cluster_ids,
+                      const std::vector<std::string>& addrs,
+                      const std::vector<uint16_t>& ports,
+                      const int32_t src_dp_size,
+                      const int32_t src_kv_split_size = 1) override;
+
+  // P2P link for weight transfer - each worker links to one remote addr
+  bool link_p2p(const std::vector<std::string>& remote_addrs) override;
+
+  bool unlink_p2p(const std::vector<std::string>& remote_addrs) override;
+
  private:
+  friend class VLMEngineCacheTestPeer;
+
+  // VLM physical-layout guard before common cache-pool setup.
+  static std::unique_ptr<KVCacheManager> make_kv_cache_manager(
+      BlockManagerPool::Options& block_options,
+      const runtime::Options& runtime_options,
+      const KVCacheCapacity& kv_cache_cap,
+      bool has_gdn_state,
+      Engine* engine,
+      uint32_t dp_size);
+
   template <typename TargetEngine>
   friend class SpeculativeEngineBase;
   bool init_model(MasterStatus master_status);
   KVCacheCapacity estimate_kv_cache_capacity();
   bool allocate_kv_cache(const KVCacheCapacity& kv_cache_cap);
-  std::vector<ForwardInput> prepare_inputs(std::vector<Batch>& batch);
-  ForwardInput prepare_dp_group_input(uint32_t dp_rank, Batch& batch);
+  std::vector<PreparedForwardInput> prepare_inputs(std::vector<Batch>& batch);
+  void execute_batch(std::vector<Batch>& batch,
+                     std::vector<PreparedForwardInput> prepared_inputs);
+  std::vector<uint64_t> forward_input_sizes(
+      const std::vector<PreparedForwardInput>& inputs) const;
+  [[noreturn]] void abort_execution(const std::string& reason);
   void setup_workers(const runtime::Options& options);
   void process_group_test();
 
@@ -92,11 +149,13 @@ class VLMEngine : public Engine {
 
   // common frequently used args
   uint32_t dp_size_;
+  uint32_t cp_size_;
   uint32_t worker_clients_num_;
+  // Full DP-local worker width includes CP; dp_local_tp_size_ is TP-only.
+  uint32_t dp_local_size_;
   uint32_t dp_local_tp_size_;
 
   bool layer_forward_interrupted_ = false;
-  bool mtp_prefill_draft_pending_ = false;
 
   std::shared_ptr<DistManager> dist_manager_ = nullptr;
 

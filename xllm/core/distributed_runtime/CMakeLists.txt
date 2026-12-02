@@ -11,6 +11,7 @@ cc_library(
     distributed_runtime
   HDRS
     engine.h
+    engine_utils.h
     master.h
     dit_engine.h
     dit_master.h
@@ -34,6 +35,7 @@ cc_library(
     shm_channel.h
   SRCS
     master.cpp
+    engine_utils.cpp
     dit_engine.cpp
     dit_master.cpp
     llm_engine.cpp
@@ -92,6 +94,7 @@ cc_library(
   SRCS
     worker_prefetch_session.cpp
   DEPS
+    :common
     :util
     torch
     brpc
@@ -134,6 +137,7 @@ cc_library(
     :runtime
     :model
     :models
+    :lora
     $<$<BOOL:${USE_NPU}>:npu_layers>
     :chat_template
     glog::glog

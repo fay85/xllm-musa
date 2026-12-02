@@ -4,17 +4,17 @@ include(cc_library)
 set(_MUSA_LAYERS_HDRS
   attention.h
   flashinfer_attention.h
-  flashinfer_planinfo.h
   ../cuda/base_attention_impl.h
   ../cuda/flashinfer_workspace.h
   normalized_hidden_states.h
-  pcp_context.h
   qwen3_gated_delta_net_base.h
   qwen3_next_attention.h
+  pcp_context.h
   qwen3_next_gated_delta_net.h
   qwen3_next_hybrid_decoder_layer_base.h
   qwen3_next_decoder_layer_impl.h
   qwen3_5_decoder_layer_impl.h
+  qwen3_vision_attention.h
   qwen3_5_fused_moe.h
   qwen3_5/qwen3_5_vision_attention.h
   rms_norm_gated.h
@@ -65,13 +65,14 @@ set(_MUSA_LAYERS_SRCS
   flashinfer_attention.cpp
   flashinfer_planinfo.cpp
   ../cuda/flashinfer_workspace.cpp
-  pcp_context.cpp
   qwen3_gated_delta_net_base.cpp
   qwen3_next_attention.cpp
+  pcp_context.cpp
   qwen3_next_gated_delta_net.cpp
   qwen3_next_hybrid_decoder_layer_base.cpp
   qwen3_next_decoder_layer_impl.cpp
   qwen3_5_decoder_layer_impl.cpp
+  qwen3_vision_attention.cpp
   qwen3_5_fused_moe.cpp
   qwen3_5/qwen3_5_vision_attention.cpp
   rms_norm_gated.cpp
@@ -163,8 +164,6 @@ cc_library(
     ${_MUSA_LAYERS_HDRS}
   SRCS
     ${_MUSA_LAYERS_SRCS}
-  COPTS
-    ${_XLLM_MUSIFY_COPTS}
   DEPS
     "-Wl,--whole-archive"
     "-Wl,--no-whole-archive"

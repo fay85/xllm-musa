@@ -13,23 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mm_visitor.h"
+#include "core/framework/multimodal/mm_visitor.h"
 
-#include <absl/strings/escaping.h>
 #include <absl/strings/match.h>
-#include <absl/strings/string_view.h>
 #include <glog/logging.h>
 
-#include <algorithm>
-#include <array>
-#include <iterator>
-#include <numeric>
+#include <limits>
 #include <optional>
-#include <string>
 #include <utility>
 
-#include "common/metrics.h"
-#include "framework/encoder_cache/encoder_cache.h"
+#include "core/common/metrics.h"
+#include "core/framework/encoder_cache/encoder_cache.h"
 #include "processors/processor_cache.h"
 
 namespace xllm {
@@ -61,20 +55,6 @@ std::pair<int32_t, int32_t> compute_emb_range(int32_t start_pos,
   return {upto_start_pos, upto_end_pos};
 }
 
-std::vector<int32_t> normalize_to_per_seq_lens(
-    const std::vector<int32_t>& seq_lens) {
-#if defined(USE_NPU)
-  return seq_lens;
-#else
-  // Other backends pass cumulative sequence lengths.
-  std::vector<int32_t> per_seq_lens;
-  per_seq_lens.reserve(seq_lens.empty() ? 0 : seq_lens.size() - 1);
-  for (size_t i = 1; i < seq_lens.size(); ++i) {
-    per_seq_lens.push_back(seq_lens[i] - seq_lens[i - 1]);
-  }
-  return per_seq_lens;
-#endif
-}
 }  // namespace
 
 bool MMInputGatherVisitor::visit(const MMInputItem& item) {
@@ -301,31 +281,24 @@ bool EncoderOutputScatterVisitor::finish() const {
 }
 
 EncoderEmbeddingGatherVisitor::EncoderEmbeddingGatherVisitor(
-    const std::vector<int32_t>& seq_lens,
-    const std::vector<int32_t>& scheduled_seq_lens)
-    : per_seq_context_lens_(normalize_to_per_seq_lens(seq_lens)),
-      per_seq_scheduled_lens_(normalize_to_per_seq_lens(scheduled_seq_lens)),
-      per_seq_scheduled_offsets_(per_seq_scheduled_lens_.size(), 0),
-      total_scheduled_tokens_(std::accumulate(per_seq_scheduled_lens_.begin(),
-                                              per_seq_scheduled_lens_.end(),
-                                              0)) {
-  VLOG(2) << "MM_TRACE raw_context=" << seq_lens.size()
-          << " raw_scheduled=" << scheduled_seq_lens.size()
-          << " context=" << per_seq_context_lens_.size()
-          << " scheduled=" << per_seq_scheduled_lens_.size()
-          << " total_scheduled=" << total_scheduled_tokens_;
-  CHECK_EQ(per_seq_context_lens_.size(), per_seq_scheduled_lens_.size())
-      << "sequence length counts do not match";
-  for (size_t seq_index = 0; seq_index < per_seq_context_lens_.size();
+    std::vector<int32_t> num_computed_tokens,
+    const std::vector<int32_t>& num_scheduled_tokens)
+    : num_computed_tokens_(std::move(num_computed_tokens)) {
+  CHECK_EQ(num_computed_tokens_.size(), num_scheduled_tokens.size())
+      << "computed and scheduled token counts do not match";
+  per_seq_scheduled_offsets_.reserve(num_scheduled_tokens.size() + 1);
+  per_seq_scheduled_offsets_.emplace_back(0);
+  for (size_t seq_index = 0; seq_index < num_scheduled_tokens.size();
        ++seq_index) {
-    CHECK_GE(per_seq_context_lens_[seq_index],
-             per_seq_scheduled_lens_[seq_index])
-        << "kv length below q length for seq " << seq_index;
-  }
-  if (per_seq_scheduled_lens_.size() > 1) {
-    std::partial_sum(per_seq_scheduled_lens_.begin(),
-                     per_seq_scheduled_lens_.end() - 1,
-                     per_seq_scheduled_offsets_.begin() + 1);
+    CHECK_GE(num_computed_tokens_[seq_index], 0)
+        << "negative computed token count";
+    const int32_t scheduled_tokens = num_scheduled_tokens[seq_index];
+    CHECK_GE(scheduled_tokens, 0) << "negative scheduled token count";
+    CHECK_LE(scheduled_tokens,
+             std::numeric_limits<int32_t>::max() - total_scheduled_tokens_)
+        << "scheduled token count exceeds multimodal mask capacity";
+    total_scheduled_tokens_ += scheduled_tokens;
+    per_seq_scheduled_offsets_.emplace_back(total_scheduled_tokens_);
   }
 }
 
@@ -334,7 +307,7 @@ bool EncoderEmbeddingGatherVisitor::visit(MMDataItem& item) {
 
   int32_t seq_index = state.seq_index();
   CHECK_GE(seq_index, 0);
-  CHECK_LT(static_cast<size_t>(seq_index), per_seq_scheduled_lens_.size())
+  CHECK_LT(static_cast<size_t>(seq_index), num_computed_tokens_.size())
       << "item sequence index outside scheduled batch";
 
   auto token_pos = item.state().token_pos();
@@ -346,18 +319,15 @@ bool EncoderEmbeddingGatherVisitor::visit(MMDataItem& item) {
   // positions when slicing multimodal embeddings.
   auto [emb_start, emb_end] =
       compute_emb_range(start_pos, end_pos, state.mm_token_mask());
-  int32_t schedule_tokens_num = per_seq_scheduled_lens_[seq_index];
-  int32_t context_tokens_num = per_seq_context_lens_[seq_index];
-
-  int32_t computed_tokens_num = context_tokens_num - schedule_tokens_num;
-  int32_t req_start_idx_ = per_seq_scheduled_offsets_[seq_index];
-  int32_t req_start_pos =
-      req_start_idx_ + token_pos.offset - computed_tokens_num + start_pos;
-  int32_t req_end_pos =
-      req_start_idx_ + token_pos.offset - computed_tokens_num + end_pos;
-  CHECK_GE(req_start_pos, req_start_idx_)
+  int32_t computed_tokens_num = num_computed_tokens_[seq_index];
+  int32_t req_start_idx = per_seq_scheduled_offsets_[seq_index];
+  int64_t req_start_pos = static_cast<int64_t>(req_start_idx) +
+                          token_pos.offset - computed_tokens_num + start_pos;
+  int64_t req_end_pos = static_cast<int64_t>(req_start_idx) + token_pos.offset -
+                        computed_tokens_num + end_pos;
+  CHECK_GE(req_start_pos, req_start_idx)
       << "scatter range starts before its sequence window";
-  CHECK_LE(req_end_pos, req_start_idx_ + schedule_tokens_num)
+  CHECK_LE(req_end_pos, per_seq_scheduled_offsets_[seq_index + 1])
       << "scatter range ends past its sequence window";
 
   const std::string key = get_embedding_key(item.type());
@@ -370,6 +340,10 @@ bool EncoderEmbeddingGatherVisitor::visit(MMDataItem& item) {
   if (embedding.size(0) != state.mm_token_num()) {
     LOG(ERROR) << "embedding rows do not match the item token count for key: "
                << key;
+    return false;
+  }
+  if (emb_start < 0 || emb_end < emb_start || emb_end > embedding.size(0)) {
+    LOG(ERROR) << "Scheduled mask selects embedding rows outside " << key;
     return false;
   }
   const auto update_mask = [&](torch::Tensor& mask) {
@@ -388,8 +362,8 @@ bool EncoderEmbeddingGatherVisitor::visit(MMDataItem& item) {
   } else if (item.type() == MMType::AUDIO) {
     update_mask(audio_mask_);
   }
-  datas_[key].push_back(
-      embedding.slice(/*dim*/ 0, /*start*/ emb_start, /*end*/ emb_end));
+  datas_[key].emplace_back(
+      embedding.narrow(/*dim=*/0, emb_start, emb_end - emb_start));
   return true;
 }
 
@@ -450,6 +424,10 @@ bool ProcessorCacheLookupVisitor::visit(const MMInputItem& input) {
   std::optional<MMDataItem> cache_hit;
   if (!input.is_embedding() && input.hash_key.has_value()) {
     cache_hit = cache_.lookup(input.hash_key.value());
+    MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                               "processor",
+                               cache_hit.has_value() ? "hit" : "miss",
+                               1);
   }
   if (!cache_hit.has_value()) {
     miss_inputs_.emplace_back(input);
@@ -468,201 +446,35 @@ bool ProcessorCacheInsertVisitor::visit(MMDataItem& item) {
   return true;
 }
 
-namespace {
-
-// Encoder inputs an item no longer needs once its output is cached.
-constexpr std::array<const char*, 2> kEncoderInputKeys = {
-    "pixel_values", "pixel_values_videos"};
-
-class ItemCollector final : public MMDataItem::IVisitor {
- public:
-  bool visit(MMDataItem& item) override {
-    if (item.valid()) {
-      items_.emplace_back(&item);
-    }
-    return true;
-  }
-
-  const std::vector<MMDataItem*>& items() const { return items_; }
-
- private:
-  std::vector<MMDataItem*> items_;
-};
-
-bool is_set(const XXH3Key& key) {
-  return std::any_of(std::begin(key.data),
-                     std::end(key.data),
-                     [](uint8_t byte) { return byte != 0; });
-}
-
-void add_command(MMDataItem& item, const std::string& command) {
-  item.mutable_data()[command] = torch::zeros({1}, torch::kUInt8);
-}
-
-}  // namespace
-
-EncoderCacheDirectory::EncoderCacheDirectory(int64_t max_bytes,
-                                             int64_t bytes_per_token)
-    : max_bytes_(max_bytes), bytes_per_token_(bytes_per_token) {
-  CHECK_GT(max_bytes, 0);
-  CHECK_GT(bytes_per_token, 0);
-}
-
-void EncoderCacheDirectory::plan(MMBatchData& batch) {
-  ItemCollector collector;
-  CHECK(batch.foreach (collector));
-  if (collector.items().empty()) {
-    return;
-  }
-  KeySet referenced;
-  for (const MMDataItem* item : collector.items()) {
-    referenced.insert(item->state().schedule_data().key);
-  }
-
-  // Workers look every item up before storing any output of the step, so an
-  // output first stored in this step cannot serve another item of the step.
-  KeySet stored;
-  std::vector<XXH3Key> evicted;
-  bool any_reused = false;
-  for (MMDataItem* item : collector.items()) {
-    const XXH3Key& key = item->state().schedule_data().key;
-    const int64_t size =
-        static_cast<int64_t>(item->state().mm_token_num()) * bytes_per_token_;
-    if (item->is_embedded() || !is_set(key) || size <= 0) {
-      add_command(*item, kEncoderCacheSkipKey);
-      continue;
-    }
-    EntryMap::iterator it = entries_.find(key);
-    if (it != entries_.end() && stored.count(key) == 0) {
-      lru_keys_.splice(lru_keys_.end(), lru_keys_, it->second.lru_it);
-      for (const char* input_key : kEncoderInputKeys) {
-        item->mutable_data().erase(input_key);
-      }
-      add_command(*item, kEncoderCacheReuseKey);
-      any_reused = true;
-      continue;
-    }
-    if (it != entries_.end() || admit(key, size, referenced, evicted)) {
-      stored.insert(key);
-      add_command(*item, kEncoderCacheStoreKey);
-      continue;
-    }
-    add_command(*item, kEncoderCacheSkipKey);
-  }
-
-  MMDataItem& first_item = *collector.items().front();
-  for (const XXH3Key& key : evicted) {
-    add_command(first_item,
-                kEncoderCacheEvictPrefix +
-                    absl::BytesToHexString(absl::string_view(
-                        reinterpret_cast<const char*>(key.data),
-                        sizeof(key.data))));
-  }
-  if (any_reused) {
-    batch.replace(MMDict{});
-  }
-}
-
-bool EncoderCacheDirectory::admit(const XXH3Key& key,
-                                  int64_t size,
-                                  const KeySet& referenced,
-                                  std::vector<XXH3Key>& evicted) {
-  if (size > max_bytes_) {
-    return false;
-  }
-  LruList::iterator candidate = lru_keys_.begin();
-  while (current_bytes_ + size > max_bytes_ && candidate != lru_keys_.end()) {
-    if (referenced.count(*candidate) != 0) {
-      ++candidate;
-      continue;
-    }
-    EntryMap::iterator victim = entries_.find(*candidate);
-    CHECK(victim != entries_.end());
-    current_bytes_ -= victim->second.size;
-    evicted.emplace_back(*candidate);
-    entries_.erase(victim);
-    candidate = lru_keys_.erase(candidate);
-  }
-  if (current_bytes_ + size > max_bytes_) {
-    return false;
-  }
-  lru_keys_.push_back(key);
-  entries_.emplace(key, Entry{size, std::prev(lru_keys_.end())});
-  current_bytes_ += size;
-  return true;
-}
-
-EncoderCacheCommandVisitor::EncoderCacheCommandVisitor(EncoderCache* cache)
+EncoderCacheLookupVisitor::EncoderCacheLookupVisitor(EncoderCache* cache)
     : cache_(cache) {}
-
-bool EncoderCacheCommandVisitor::visit(MMDataItem& item) {
-  const XXH3Key& key = item.state().schedule_data().key;
-  MMDict& data = item.mutable_data();
-  for (MMDict::iterator it = data.begin(); it != data.end();) {
-    const std::string& name = it->first;
-    if (!absl::StartsWith(name, kEncoderCacheCommandPrefix)) {
-      ++it;
-      continue;
-    }
-    cache_->set_engine_managed();
-    if (absl::StartsWith(name, kEncoderCacheEvictPrefix)) {
-      const std::string evicted = absl::HexStringToBytes(
-          absl::string_view(name).substr(sizeof(kEncoderCacheEvictPrefix) - 1));
-      CHECK_EQ(evicted.size(), sizeof(XXH3Key::data))
-          << "malformed encoder cache eviction: " << name;
-      cache_->erase(XXH3Key(reinterpret_cast<const uint8_t*>(evicted.data())));
-    } else if (name == kEncoderCacheReuseKey) {
-      reused_keys_.insert(key);
-    } else if (name == kEncoderCacheSkipKey) {
-      skipped_keys_.insert(key);
-    }
-    it = data.erase(it);
-  }
-  return true;
-}
-
-bool EncoderCacheCommandVisitor::reuses(const XXH3Key& key) const {
-  return reused_keys_.count(key) != 0;
-}
-
-bool EncoderCacheCommandVisitor::skips(const XXH3Key& key) const {
-  return skipped_keys_.count(key) != 0;
-}
-
-EncoderCacheLookupVisitor::EncoderCacheLookupVisitor(
-    EncoderCache* cache,
-    const EncoderCacheCommandVisitor& commands)
-    : cache_(cache), commands_(commands) {}
 
 bool EncoderCacheLookupVisitor::visit(MMDataItem& item) {
   if (item.is_embedded()) {
     return true;
   }
-  const XXH3Key& key = item.state().schedule_data().key;
-  std::optional<torch::Tensor> cached = cache_->lookup(key);
+  std::optional<torch::Tensor> cached =
+      cache_->lookup(item.state().schedule_data().key);
+  MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                             "encoder",
+                             cached.has_value() ? "hit" : "miss",
+                             1);
   HISTOGRAM_OBSERVE(encoder_cache_hit_rate, cached.has_value() ? 100 : 0);
   if (!cached.has_value()) {
-    CHECK(!commands_.reuses(key))
-        << "encoder cache lost an output the engine reuses without inputs";
     return true;
   }
   item.add(get_embedding_key(item.type()), cached.value());
   return true;
 }
 
-EncoderCacheInsertVisitor::EncoderCacheInsertVisitor(
-    EncoderCache* cache,
-    const EncoderCacheCommandVisitor& commands)
-    : cache_(cache), commands_(commands) {}
+EncoderCacheInsertVisitor::EncoderCacheInsertVisitor(EncoderCache* cache)
+    : cache_(cache) {}
 
 bool EncoderCacheInsertVisitor::visit(MMDataItem& item) {
   if (!item.is_embedded()) {
     return true;
   }
   const XXH3Key& key = item.state().schedule_data().key;
-  if (commands_.skips(key)) {
-    return true;
-  }
   std::optional<torch::Tensor> embedding =
       item.get<torch::Tensor>(get_embedding_key(item.type()));
   if (!embedding.has_value()) {
@@ -689,7 +501,8 @@ bool MMSideOutputCacheVisitor::visit(MMDataItem& item) {
   const XXH3Key& key = item.state().schedule_data().key;
   auto ids = item.get<torch::Tensor>("audio|ctc_ids");
   auto conf = item.get<torch::Tensor>("audio|ctc_conf");
-  if (ids.has_value() && ids->defined() && conf.has_value() && conf->defined()) {
+  if (ids.has_value() && ids->defined() && conf.has_value() &&
+      conf->defined()) {
     cache_.insert(key, std::move(*ids), std::move(*conf));
     return true;
   }

@@ -25,13 +25,13 @@ limitations under the License.
 #include "xllm_atb_layers/core/include/atb_speed/base/external_comm_manager.h"
 #include "xllm_atb_layers/core/include/atb_speed/utils/singleton.h"
 #elif defined(USE_MLU)
-#include "mlu_process_group.h"
+#include "core/framework/parallel_state/mlu_process_group.h"
 #elif defined(USE_CUDA) || defined(USE_DCU)
-#include "cuda_process_group.h"
+#include "core/framework/parallel_state/cuda_process_group.h"
 #elif defined(USE_ILU)
-#include "ilu_process_group.h"
+#include "core/framework/parallel_state/ilu_process_group.h"
 #elif defined(USE_MUSA)
-#include "musa_process_group.h"
+#include "core/framework/parallel_state/musa_process_group.h"
 #endif
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kernel_config.h"
@@ -39,12 +39,12 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/parallel_state/context_parallel_topology.h"
+#include "core/framework/parallel_state/parallel_args.h"
+#include "core/framework/parallel_state/parallel_state.h"
+#include "core/framework/parallel_state/process_group.h"
 #include "core/platform/platform.h"
-#include "parallel_args.h"
-#include "parallel_state.h"
-#include "process_group.h"
-#include "util/json_reader.h"
-#include "util/net.h"
+#include "core/util/json_reader.h"
+#include "core/util/net.h"
 
 namespace xllm {
 
@@ -249,8 +249,11 @@ CollectiveCommunicator::CollectiveCommunicator(int global_rank,
                                                int world_size,
                                                int dp_size,
                                                int ep_size,
-                                               int cp_size)
-    : CollectiveCommunicatorBase(global_rank, world_size) {
+                                               int cp_size,
+                                               int32_t buffer_offset,
+                                               bool needs_tp_cp_group)
+    : CollectiveCommunicatorBase(global_rank, world_size),
+      needs_tp_cp_group_(needs_tp_cp_group) {
 #if defined(USE_NPU)
   // create hccl process group with hccl_root_info
   // std::vector<HcclRootInfo> unique_ids;
@@ -281,9 +284,6 @@ CollectiveCommunicator::CollectiveCommunicator(int global_rank,
   }
 
   // comunicator will be inited in atb.
-  // HACK: MappingNPU internally uses a static counter to auto-assign
-  // buffer_offset for multi-model scenarios. This is a hack and should be
-  // refactored later.
   const int32_t normalized_cp_size = cp_size > 0 ? cp_size : 1;
   const int32_t attn_tp_size = world_size / (dp_size * normalized_cp_size);
   // FLAGS_kv_split_size: 0 -> leave Options::kv_split_size = -1 so that
@@ -293,7 +293,8 @@ CollectiveCommunicator::CollectiveCommunicator(int global_rank,
       ::xllm::ParallelConfig::get_instance().kv_split_size();
   const int32_t mapping_kv_split_size = kv_split_size > 0 ? kv_split_size : -1;
   MappingNPU::Options mapping_options;
-  mapping_options.dp_size(dp_size)
+  mapping_options.buffer_offset(buffer_offset)
+      .dp_size(dp_size)
       .tp_size(attn_tp_size)
       .moe_tp_size(world_size / ep_size)
       .moe_ep_size(ep_size)
@@ -447,6 +448,11 @@ void CollectiveCommunicator::create_process_groups(
   // make ranks r and r + tp_size hold the same heads and double-accumulate in
   // the all-reduce, which is a silent numerical error rather than a crash.
   const int32_t normalized_cp_size = cp_size > 0 ? cp_size : 1;
+#if !defined(USE_NPU) && !defined(USE_MLU) && !defined(USE_DCU) && \
+    !defined(USE_MUSA)
+  CHECK_EQ(normalized_cp_size, 1)
+      << "This backend does not support explicit context-parallel groups.";
+#endif
   CHECK_EQ(world_size % (dp_size * normalized_cp_size), 0)
       << "world_size (" << world_size
       << ") must be divisible by dp_size * cp_size (" << dp_size << " * "
@@ -518,6 +524,8 @@ void CollectiveCommunicator::create_process_groups(
   }
   port += tp_group_count + single_rank_group_port_gap + single_rank_group_count;
 
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
   if (cp_topology.has_value()) {
     const std::vector<int32_t>& cp_ranks = cp_topology->pcp_group_ranks();
     const int32_t cp_local_rank = cp_topology->pcp_rank();
@@ -581,7 +589,9 @@ void CollectiveCommunicator::create_process_groups(
               << ", pcp_size=" << cp_topology->pcp_size()
               << ", dcp_rank=" << cp_topology->dcp_rank()
               << ", dcp_size=" << cp_topology->dcp_size();
-  } else {
+  }
+#endif
+  if (!cp_topology.has_value()) {
     // CP is disabled, so the TP group remains the CP collective handle.
     parallel_args_->cp_group_ = tp_group_.get();
     if constexpr (Platform::is_mlu()) {
@@ -637,6 +647,29 @@ void CollectiveCommunicator::create_process_groups(
                                                    device);
     parallel_args_->dp_local_process_group_ = dp_local_process_group_.get();
     port += dp_group_count;
+  }
+
+  // Standalone block-diffusion drafts use all CP x TP ranks for tensor
+  // parallelism within each DP domain. Prepare this group only when requested,
+  // preserving communicator resources and port windows for other workers.
+  if (needs_tp_cp_group_) {
+    if (normalized_cp_size == 1) {
+      parallel_args_->tp_cp_group_ = tp_group_.get();
+    } else if (dp_size == 1) {
+      parallel_args_->tp_cp_group_ = process_group_.get();
+    } else {
+      const int32_t tp_cp_size = world_size / dp_size;
+      tp_cp_group_ = create_process_group(global_rank,
+                                          world_size,
+                                          tp_cp_size,
+                                          port + global_rank / tp_cp_size + 1,
+                                          false,
+                                          host,
+                                          "tp_cp_group",
+                                          device);
+      parallel_args_->tp_cp_group_ = tp_cp_group_.get();
+      port += dp_size;
+    }
   }
 
   int32_t moe_tp_size = world_size / ep_size;

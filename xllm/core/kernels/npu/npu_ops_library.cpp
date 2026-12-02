@@ -25,6 +25,7 @@ limitations under the License.
 #include <torch/library.h>
 #include <torch/torch.h>
 
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <string>
@@ -73,19 +74,6 @@ std::tuple<torch::Tensor, torch::Tensor> fused_add_gemma_rms_norm_npu(
                                             /*add_gamma_offset=*/true);
   (void)rstd;
   return std::make_tuple(normed, residual_sum);
-}
-
-std::tuple<torch::Tensor, torch::Tensor> moe_gating_top_k_softmax_npu(
-    const torch::Tensor& input,
-    int64_t topk,
-    bool normalize) {
-  auto [topk_weights, topk_ids] =
-      xllm::kernel::npu::apply_moe_gating_topk_softmax(
-          input,
-          /*finished=*/std::nullopt,
-          static_cast<int>(topk),
-          normalize);
-  return std::make_tuple(topk_weights.contiguous(), topk_ids.contiguous());
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -479,11 +467,15 @@ std::tuple<torch::Tensor, torch::Tensor> mega_moe_npu(
     int64_t ep_world_size,
     int64_t ccl_buffer_size,
     int64_t num_max_tokens_per_rank,
-    const std::optional<torch::Tensor>& x_active_mask) {
+    const std::optional<torch::Tensor>& x_active_mask,
+    double swiglu_limit) {
   CHECK_EQ(weight_scales1.empty(), weight_scales2.empty())
       << "MegaMoe weight scales must be provided for both projections or "
          "neither.";
   const bool use_w8a8 = !weight_scales1.empty();
+  CHECK(std::isfinite(swiglu_limit) && swiglu_limit >= 0 &&
+        swiglu_limit <= std::numeric_limits<float>::max())
+      << "MegaMoe SwiGLU limit must be finite, nonnegative and fit float32.";
   return xllm::kernel::npu::apply_npu_mega_moe(
       context,
       x,
@@ -508,9 +500,42 @@ std::tuple<torch::Tensor, torch::Tensor> mega_moe_npu(
       /*comm_alg=*/"",
       num_max_tokens_per_rank,
       /*activation=*/"swiglu",
-      /*activation_clamp=*/std::numeric_limits<float>::max(),
+      /*activation_clamp=*/swiglu_limit > 0 ? static_cast<float>(swiglu_limit)
+                                            : std::numeric_limits<float>::max(),
       use_w8a8 ? xllm::kernel::npu::kMegaMoeDtypeInt8
                : xllm::kernel::npu::kMegaMoeDtypeBFloat16);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> dispatch_ffn_combine_npu(
+    const torch::Tensor& input,
+    const torch::Tensor& weight1,
+    const torch::Tensor& weight2,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& scale1,
+    const torch::Tensor& scale2,
+    const torch::Tensor& probs,
+    const torch::Tensor& active_mask,
+    const std::string& group,
+    int64_t max_output_size,
+    double swiglu_limit) {
+  const std::vector<torch::Tensor> weights1 = {weight1};
+  const std::vector<torch::Tensor> weights2 = {weight2};
+  const std::vector<torch::Tensor> scales1 = {scale1};
+  const std::vector<torch::Tensor> scales2 = {scale2};
+  return xllm::kernel::npu::apply_npu_dispatch_ffn_combine(
+      input,
+      weights1,
+      weights2,
+      expert_ids,
+      scales1,
+      scales2,
+      probs,
+      active_mask,
+      group,
+      max_output_size,
+      swiglu_limit,
+      /*output=*/std::nullopt,
+      /*expert_token_nums=*/std::nullopt);
 }
 
 void inplace_partial_rotary_mul_npu(torch::Tensor& input,
@@ -758,17 +783,13 @@ build_cp_context_npu(const std::vector<int64_t>& q_seq_lens,
 }  // namespace
 
 torch::Tensor sfa_dcp_remap_out_npu(const torch::Tensor& topk_indices,
-                                    int64_t physical_block_size,
+                                    int64_t physical_dim,
                                     int64_t shard_size,
                                     int64_t shard_rank,
                                     torch::Tensor& out,
                                     torch::Tensor& idx_scratch) {
-  xllm::kernel::npu::tilelang::sfa_dcp_remap_out(topk_indices,
-                                                 physical_block_size,
-                                                 shard_size,
-                                                 shard_rank,
-                                                 out,
-                                                 idx_scratch);
+  xllm::kernel::npu::tilelang::sfa_dcp_remap_out(
+      topk_indices, physical_dim, shard_size, shard_rank, out, idx_scratch);
   return out;
 }
 
@@ -782,6 +803,72 @@ void ensure_xllm_ops_registered() {
 // Schema declarations (device-agnostic). Identical to cuda_ops_library.cpp —
 // compiled only under USE_NPU (mutually exclusive with USE_CUDA).
 TORCH_LIBRARY(xllm_ops, m) {
+  // NPU-only: the stable resident KV offloading schemas below have no CUDA
+  // counterpart, so they are exempt from the "identical to CUDA" rule.
+  m.def(
+      "dsa_kv_offloading_update_nope_out(Tensor(a!) host, Tensor block_table, "
+      "Tensor "
+      "descriptor, "
+      "Tensor current_map, Tensor topk, Tensor append_slots, Tensor current, "
+      "Tensor(b!) selection, Tensor(c!) indices, Tensor(d!) lengths, "
+      "Tensor(e!) selection_table, "
+      "Tensor(f!) resident, Tensor(g!) slots, Tensor(h!) count, Tensor(i!) "
+      "compact_indices) -> "
+      "(Tensor(b!), Tensor(i!), Tensor(d!), Tensor(e!))");
+  m.def(
+      "dsa_kv_offloading_update_rope_with_plan_out(Tensor(a!) host, Tensor "
+      "block_table, "
+      "Tensor descriptor, "
+      "Tensor current_map, Tensor topk, Tensor append_slots, Tensor current, "
+      "Tensor(b!) selection, Tensor(c!) indices, Tensor(d!) lengths, "
+      "Tensor(e!) selection_table, "
+      "Tensor(f!) resident, Tensor(g!) slots, Tensor(h!) count, Tensor(i!) "
+      "host_rope, "
+      "Tensor current_rope, Tensor(j!) selection_rope, Tensor(k!) plan_tokens, "
+      "Tensor(l!) plan_slots) -> ()");
+  m.def(
+      "dsa_kv_offloading_serve_rope_planned_out(Tensor(a!) host, Tensor(b!) "
+      "host_rope, "
+      "Tensor "
+      "block_table, "
+      "Tensor descriptor, Tensor current_map, Tensor plan_tokens, Tensor "
+      "plan_slots, "
+      "Tensor append_slots, Tensor current, Tensor current_rope, Tensor(c!) "
+      "selection, "
+      "Tensor(d!) selection_rope) -> ()");
+  m.def("dsa_kv_offloading_selection_capacity() -> int");
+
+  m.def(
+      "smla_va_metadata(int num_heads_q, int num_heads_kv, int head_dim, *, "
+      "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, Tensor? "
+      "cu_seqlens_cmp_kv=None, "
+      "Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? "
+      "seqused_cmp_kv=None, "
+      "Tensor? cmp_residual_kv=None, Tensor? ori_topk_length=None, Tensor? "
+      "cmp_topk_length=None, "
+      "int batch_size=0, int max_seqlen_q=0, int max_seqlen_ori_kv=0, int "
+      "max_seqlen_cmp_kv=0, "
+      "int ori_topk=0, int cmp_topk=0, int cmp_ratio=0, int ori_mask_mode=0, "
+      "int cmp_mask_mode=0, "
+      "int ori_win_left=-1, int ori_win_right=-1, str layout_q='BSND', str "
+      "layout_kv='BSND', "
+      "bool has_ori_kv=True, bool has_cmp_kv=True) -> Tensor");
+  m.def(
+      "smla_va(Tensor q, *, Tensor? ori_kv=None, Tensor? cmp_kv=None, "
+      "Tensor? ori_sparse_indices=None, Tensor? cmp_sparse_indices=None, "
+      "Tensor? ori_block_table=None, Tensor? cmp_block_table=None, "
+      "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, Tensor? "
+      "cu_seqlens_cmp_kv=None, "
+      "Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? "
+      "seqused_cmp_kv=None, "
+      "Tensor? cmp_residual_kv=None, Tensor? ori_topk_length=None, Tensor? "
+      "cmp_topk_length=None, "
+      "Tensor? sinks=None, Tensor? metadata=None, float softmax_scale=1.0, int "
+      "cmp_ratio=0, "
+      "int ori_mask_mode=0, int cmp_mask_mode=0, int ori_win_left=-1, int "
+      "ori_win_right=-1, "
+      "str layout_q='BSND', str layout_kv='BSND', int topk_value_mode=1, "
+      "bool return_softmax_lse=False) -> (Tensor, Tensor)");
   m.def("rms_norm(Tensor input, Tensor weight, float eps) -> Tensor");
   m.def(
       "rms_norm_gated(Tensor input, Tensor gate, Tensor weight, float eps) -> "
@@ -790,9 +877,6 @@ TORCH_LIBRARY(xllm_ops, m) {
       "fused_add_gemma_rms_norm(Tensor input, Tensor residual, Tensor weight, "
       "float eps) -> (Tensor, Tensor)");
   m.def("l2_norm(Tensor input, float eps) -> Tensor");
-  m.def(
-      "moe_gating_top_k_softmax(Tensor input, int topk, bool normalize) -> "
-      "(Tensor, Tensor)");
   m.def(
       "split_qkv_rmsnorm_mrope(Tensor qkvg, Tensor q_weight, Tensor k_weight, "
       "Tensor cos_sin, Tensor gather_pattern, float eps, int num_q_heads, int "
@@ -873,12 +957,18 @@ TORCH_LIBRARY(xllm_ops, m) {
       "npu_inplace_partial_rotary_mul(Tensor(a!) x, Tensor r1, Tensor r2, "
       "str rotary_mode, int[] partial_slice) -> ()");
   m.def("silu_and_mul(Tensor input) -> Tensor");
+  m.def("has_dispatch_ffn_combine() -> bool");
   m.def(
-      "mega_moe(Tensor context, Tensor x, Tensor topk_ids, Tensor "
+      "dispatch_ffn_combine(Tensor input, Tensor weight1, Tensor weight2, "
+      "Tensor expert_ids, Tensor scale1, Tensor scale2, Tensor probs, "
+      "Tensor active_mask, str group, int max_output_size, "
+      "float swiglu_limit) -> (Tensor, Tensor)");
+  m.def(
+      "mega_moe(Tensor context, Tensor x, Tensor(a!) topk_ids, Tensor "
       "topk_weights, Tensor[] weight1, Tensor[] weight2, Tensor[] "
       "weight_scales1, Tensor[] weight_scales2, int moe_expert_num, int "
       "ep_world_size, int ccl_buffer_size, int num_max_tokens_per_rank, "
-      "Tensor? x_active_mask=None) -> (Tensor, Tensor)");
+      "Tensor? x_active_mask=None, float swiglu_limit=0.) -> (Tensor, Tensor)");
   m.def(
       "inplace_partial_rotary_mul(Tensor(a!) input, Tensor cosine, Tensor "
       "sine, str rotary_mode, int[] partial_slice) -> ()");
@@ -927,6 +1017,34 @@ TORCH_LIBRARY(xllm_ops, m) {
       "batch_size, int max_seqlen_q, int max_seqlen_k, str layout_query, "
       "str layout_key, int sparse_count, int sparse_mode, int pre_tokens, "
       "int next_tokens, int cmp_ratio, str device) -> Tensor");
+  // DeepSeek-V4.1 QuantLightningIndexerV2 metadata producer, dispatched to
+  // the migrated ACLNN "_va" entry point
+  // (aclnnQuantLightningIndexerV2MetadataVa). This is the only registered name
+  // for the V2 metadata producer; there is no non-"_va" alias.
+  m.def(
+      "quant_lightning_indexer_v2_metadata_va(int num_heads_q, int "
+      "num_heads_k, int head_dim, int topk, int quant_mode, *, Tensor? "
+      "cu_seqlens_q=None, Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, "
+      "Tensor? seqused_k=None, Tensor? cmp_residual_k=None, "
+      "int batch_size=0, int max_seqlen_q=0, int max_seqlen_k=0, "
+      "str layout_q='TND', str layout_k='PA_BBND', int mask_mode=3, "
+      "int cmp_ratio=1, str device='npu') -> Tensor");
+  // DeepSeek-V4.1 QuantLightningIndexerV2 candidate entry, dispatched to the
+  // migrated ACLNN "_va" entry point (aclnnQuantLightningIndexerV2Va). This is
+  // the single fused op behind the QLI v3 candidate pool: candidate_mode
+  // 1=source (publishes the block-index pool on the third output), 2=consumer
+  // (restricts its top-k to the supplied pool), 3=off.
+  m.def(
+      "quant_lightning_indexer_v2_va(Tensor query, Tensor key, Tensor "
+      "weights, Tensor query_dequant_scale, Tensor key_dequant_scale, int "
+      "topk, int quant_mode, *, Tensor? candidate_topk_index=None, Tensor? "
+      "cu_seqlens_q=None, Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, "
+      "Tensor? seqused_k=None, Tensor? cmp_residual_k=None, Tensor? "
+      "block_table=None, Tensor? output_idx_offset=None, Tensor? "
+      "metadata=None, int max_seqlen_q=-1, str layout_q='TND', str "
+      "layout_k='PA_BBND', int mask_mode=3, int cmp_ratio=1, int "
+      "candidate_mode=3, int candidate_topk_blocks=2048, int "
+      "candidate_block_size=8) -> (Tensor, Tensor, Tensor)");
   m.def(
       "lightning_indexer(Tensor query, Tensor key, Tensor weights, "
       "Tensor? query_seq_lengths, Tensor? key_seq_lengths, Tensor? "
@@ -940,6 +1058,18 @@ TORCH_LIBRARY(xllm_ops, m) {
       "int sparse_mode, int pre_tokens, int next_tokens, bool return_value, "
       "Tensor(a!) sparse_indices_out, Tensor(b!) sparse_values_out) -> "
       "Tensor(a!)");
+  m.def(
+      "key_pool(Tensor hidden_states, Tensor key_weight, Tensor gate_weight, "
+      "Tensor ape, Tensor(a!) state_cache, Tensor block_table, "
+      "Tensor start_positions, Tensor norm_weight, Tensor norm_bias, "
+      "Tensor cu_seqlens, int pool_size, float norm_epsilon) -> Tensor");
+  m.def(
+      "pool_key_indexer(Tensor query, Tensor pool_key, Tensor weights, Tensor "
+      "pool_tail_k, int topk, int pool_size, bool return_value=False, Tensor? "
+      "q_descale=None, Tensor? k_descale=None, Tensor? actual_seq_q=None, "
+      "Tensor? actual_seq_k=None, Tensor? block_table=None, str "
+      "layout_q='BSND', str layout_k='BSND', int mask_mode=3, int "
+      "quant_mode=-1, int sparse_indices_mode=0) -> (Tensor, Tensor)");
   m.def(
       "scatter_nd_update(Tensor(a!) var, Tensor indices, Tensor updates) -> "
       "()");
@@ -1006,9 +1136,21 @@ TORCH_LIBRARY(xllm_ops, m) {
       "hc_post(Tensor x, Tensor residual, Tensor post, Tensor comb) -> "
       "Tensor");
   m.def(
+      "hc_post_va(Tensor x, Tensor residual, Tensor post, Tensor comb) -> "
+      "Tensor");
+  m.def(
       "hc_pre_fused(Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, "
       "int hc_mult, int hc_sinkhorn_iters, float norm_eps, float hc_eps) "
       "-> (Tensor, Tensor, Tensor)");
+  m.def(
+      "hc_pre_va(Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, "
+      "Tensor? pre_mix, int hc_mult, int hc_sinkhorn_iters, float norm_eps, "
+      "float hc_eps) -> (Tensor, Tensor, Tensor, Tensor)");
+  // DeepSeek-V4.1 RMSNorm + cast: returns the cast-normalised output and its
+  // FP32 copy (the fused RmsNormCastVa kernel).
+  m.def(
+      "rms_norm_cast_va(Tensor x, Tensor gamma, float eps) -> (Tensor, "
+      "Tensor)");
   // Compressor: NSA-style KV pooling. kv_state/score_state are in-place (Ref).
   // Returns (cmp_kv, wkv_proj, softmax_res, norm_x, norm_rstd).
   m.def(
@@ -1039,7 +1181,7 @@ TORCH_LIBRARY(xllm_ops, m) {
       "ori_win_left, int ori_win_right, str layout_q, str layout_kv, bool "
       "has_ori_kv, bool has_cmp_kv) -> Tensor");
   m.def(
-      "sfa_dcp_remap_out(Tensor topk_indices, int physical_block_size, int "
+      "sfa_dcp_remap_out(Tensor topk_indices, int physical_dim, int "
       "shard_size, int shard_rank, Tensor(a!) out, Tensor(b!) idx_scratch) -> "
       "Tensor(a!)");
   // Engram host-offload int8 lookup: a pure host CPU kernel whose four
@@ -1051,13 +1193,20 @@ TORCH_LIBRARY(xllm_ops, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
+  m.impl("dsa_kv_offloading_update_nope_out",
+         TORCH_FN(xllm::kernel::npu::dsa_kv_offloading_update_nope_out));
+  m.impl(
+      "dsa_kv_offloading_update_rope_with_plan_out",
+      TORCH_FN(xllm::kernel::npu::dsa_kv_offloading_update_rope_with_plan_out));
+  m.impl("dsa_kv_offloading_serve_rope_planned_out",
+         TORCH_FN(xllm::kernel::npu::dsa_kv_offloading_serve_rope_planned_out));
+
+  m.impl("smla_va", TORCH_FN(xllm::kernel::npu::smla_va));
   m.impl("rms_norm", TORCH_FN(xllm::rms_norm_npu));
   m.impl("rms_norm_gated", TORCH_FN(xllm::rms_norm_gated_npu));
   m.impl("fused_add_gemma_rms_norm",
          TORCH_FN(xllm::fused_add_gemma_rms_norm_npu));
   m.impl("l2_norm", TORCH_FN(xllm::l2_norm_npu));
-  m.impl("moe_gating_top_k_softmax",
-         TORCH_FN(xllm::moe_gating_top_k_softmax_npu));
   m.impl("split_qkv_rmsnorm_mrope",
          TORCH_FN(xllm::split_qkv_rmsnorm_mrope_npu));
   m.impl("chunk_gated_delta_rule", TORCH_FN(xllm::chunk_gated_delta_rule_npu));
@@ -1081,6 +1230,7 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("npu_inplace_partial_rotary_mul",
          TORCH_FN(xllm::kernel::npu::npu_inplace_partial_rotary_mul));
   m.impl("silu_and_mul", TORCH_FN(xllm::silu_and_mul_npu));
+  m.impl("dispatch_ffn_combine", TORCH_FN(xllm::dispatch_ffn_combine_npu));
   m.impl("mega_moe", TORCH_FN(xllm::mega_moe_npu));
   m.impl("inplace_partial_rotary_mul",
          TORCH_FN(xllm::inplace_partial_rotary_mul_npu));
@@ -1099,6 +1249,8 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("lightning_indexer", TORCH_FN(xllm::kernel::npu::lightning_indexer));
   m.impl("lightning_indexer_out",
          TORCH_FN(xllm::kernel::npu::lightning_indexer_out));
+  m.impl("key_pool", TORCH_FN(xllm::kernel::npu::key_pool));
+  m.impl("pool_key_indexer", TORCH_FN(xllm::kernel::npu::pool_key_indexer));
   m.impl("scatter_nd_update", TORCH_FN(xllm::kernel::npu::scatter_nd_update));
   m.impl("x_flash_attention_decode_out",
          TORCH_FN(xllm::kernel::npu::x_flash_attention_decode_out));
@@ -1110,7 +1262,12 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("dequant_situ_quant", TORCH_FN(xllm::kernel::npu::dequant_situ_quant));
   m.impl("hc_pre", TORCH_FN(xllm::kernel::npu::hc_pre));
   m.impl("hc_pre_fused", TORCH_FN(xllm::kernel::npu::hc_pre_fused));
+  m.impl("hc_pre_va", TORCH_FN(xllm::kernel::npu::hc_pre_va));
   m.impl("hc_post", TORCH_FN(xllm::kernel::npu::hc_post));
+  m.impl("hc_post_va", TORCH_FN(xllm::kernel::npu::hc_post_va));
+  m.impl("rms_norm_cast_va", TORCH_FN(xllm::kernel::npu::rms_norm_cast_va));
+  m.impl("quant_lightning_indexer_v2_va",
+         TORCH_FN(xllm::kernel::npu::quant_lightning_indexer_v2_va));
   m.impl("compressor", TORCH_FN(xllm::kernel::npu::compressor));
   m.impl("sparse_attn_sharedkv",
          TORCH_FN(xllm::kernel::npu::sparse_attn_sharedkv));
@@ -1125,6 +1282,11 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
 // runs only on the eager prefill path, so it needs no fake/meta registration;
 // decode graph capture is phase-disjoint.
 TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {
+  m.impl("dsa_kv_offloading_selection_capacity",
+         TORCH_FN(xllm::kernel::npu::dsa_kv_offloading_selection_capacity));
+
+  m.impl("has_dispatch_ffn_combine",
+         TORCH_FN(xllm::kernel::npu::has_dispatch_ffn_combine));
   m.impl("build_cp_context", TORCH_FN(xllm::build_cp_context_npu));
   m.impl("has_split_qkv_rmsnorm_mrope_specialization",
          TORCH_FN(xllm::has_split_qkv_rmsnorm_mrope_specialization_npu));
@@ -1133,10 +1295,13 @@ TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {
   // These metadata factories allow every Tensor argument to be omitted, so
   // there may be no device key to dispatch on. Their implementations select
   // the output NPU device explicitly (or inherit it from an optional Tensor).
+  m.impl("smla_va_metadata", TORCH_FN(xllm::kernel::npu::smla_va_metadata));
   m.impl("sparse_attn_sharedkv_metadata",
          TORCH_FN(xllm::kernel::npu::sparse_attn_sharedkv_metadata));
   m.impl("quant_lightning_indexer_metadata",
          TORCH_FN(xllm::kernel::npu::quant_lightning_indexer_metadata));
+  m.impl("quant_lightning_indexer_v2_metadata_va",
+         TORCH_FN(xllm::kernel::npu::quant_lightning_indexer_v2_metadata_va));
 }
 
 // The engram int8 lookup is a pure host CPU kernel: all four operands are

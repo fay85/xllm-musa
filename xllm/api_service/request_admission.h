@@ -17,15 +17,35 @@ limitations under the License.
 
 #include <absl/container/flat_hash_set.h>
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 #include "core/common/rate_limiter.h"
 #include "core/common/types.h"
 
 namespace xllm::api_service_internal {
 
+// Call only after is_limited() rejects the request; it already holds no slot.
+Status rate_limiter_rejection_status(const RateLimiter& rate_limiter);
+
+// Shared rejection for an unknown model name across all API services.
+Status model_not_supported_status();
+
+// Validates model, batch budget, then current occupancy. Callers must validate
+// request shape and supply a positive count. A batch larger than the total
+// budget is a non-retryable parameter error; contention remains retryable.
 Status admit_rpc_request(const std::string& model,
                          const absl::flat_hash_set<std::string>& models,
-                         RateLimiter* rate_limiter);
+                         RateLimiter* rate_limiter,
+                         bool supports_lora = false,
+                         int64_t num_requests = 1);
+
+// Resolves the static adapter list before acquiring an admission slot.
+Status admit_dit_request(const std::string& model,
+                         const std::string& base_model,
+                         const absl::flat_hash_set<std::string>& models,
+                         RateLimiter* rate_limiter,
+                         std::vector<uint64_t>& adapter_ids);
 
 }  // namespace xllm::api_service_internal

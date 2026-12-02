@@ -15,12 +15,15 @@ limitations under the License.
 
 #include "core/runtime/draft_model_config.h"
 
+#include <absl/strings/str_join.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
 
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/model_args.h"
@@ -28,7 +31,6 @@ limitations under the License.
 #include "core/runtime/options.h"
 #include "core/util/json_reader.h"
 #include "core/util/utils.h"
-#include "core/util/env_var.h"
 #if defined(USE_NPU)
 #include "core/framework/config/kernel_config.h"
 #endif
@@ -56,24 +58,25 @@ void apply_dflash2_runtime_block_size(ModelArgs& args,
             << ", candidate tokens: " << runtime_block_size - 1;
 }
 
-#if defined(USE_NPU) || defined(USE_MUSA)
-int32_t read_block_size(const std::string& model_weights_path) {
-  JsonReader reader;
-  const std::string config_path = model_weights_path + "/config.json";
-  CHECK(reader.parse(config_path))
-      << "Failed to parse DSpark draft config: " << config_path;
-  return reader.value_or<int32_t>(
-      std::vector<std::string>{"dspark_block_size",
-                               "text_config.dspark_block_size"},
-      0);
-}
-
+// Apply the selected draft implementation's cache and query geometry.
 void configure_deepseek_v4_dspark_args(ModelArgs& args,
-                                       const runtime::Options& options) {
+                                       const runtime::Options& options,
+                                       bool v41_draft,
+                                       bool native_sas) {
   CHECK_GT(args.dspark_num_layers(), 0)
       << "DeepSeek-V4 DSpark requires at least one draft layer.";
+  // The checkpoint lists the decoder layers first and appends the draft stages,
+  // so keep the decoder count before n_layers is swapped for the draft count.
+  const int32_t decoder_layers = static_cast<int32_t>(args.n_layers());
   args.n_layers(args.dspark_num_layers());
   args.n_hash_layers(0);
+  if (v41_draft && args.dspark_n_routed_experts() > 0) {
+    args.n_routed_experts(args.dspark_n_routed_experts());
+  }
+  if (v41_draft && args.dspark_num_experts_per_tok() > 0) {
+    args.n_activated_experts(args.dspark_num_experts_per_tok());
+    args.num_experts_per_tok(args.dspark_num_experts_per_tok());
+  }
 
   // Default to the checkpoint's block_size; --num_speculative_tokens overrides.
   const int32_t ckpt_block_size = read_block_size(options.model_path());
@@ -86,43 +89,82 @@ void configure_deepseek_v4_dspark_args(ModelArgs& args,
   args.dspark_block_size(user_num_spec > 0 ? user_num_spec : ckpt_block_size);
 
   // DSpark stages are all standard SWA layers. Their stage ids are not target
-  // model layer ids, so target compress_ratios[0..N) must not be reused.
-  args.compress_ratios(
-      std::vector<int32_t>(static_cast<size_t>(args.dspark_num_layers()),
-                           /*value=*/1));
+  // model layer ids, so the target compress_ratios[0..N) must not be reused.
+  // V4 encoded pure SWA as compress ratio 1; V4.1 encodes it as 0.
+  // Checkpoints append one ratio per draft stage. V4.1 uses zero for SWA;
+  // the V4 attention implementation uses the normalized family value one.
+  const size_t draft_layer_count =
+      static_cast<size_t>(args.dspark_num_layers());
+  std::vector<int32_t> draft_compress_ratios(draft_layer_count,
+                                             /*value=*/v41_draft ? 0 : 1);
+  const std::vector<int32_t>& ckpt_compress_ratios = args.compress_ratios();
+  bool compress_ratios_from_ckpt = false;
+  if (ckpt_compress_ratios.size() ==
+      static_cast<size_t>(decoder_layers) + draft_layer_count) {
+    std::copy(ckpt_compress_ratios.end() - draft_layer_count,
+              ckpt_compress_ratios.end(),
+              draft_compress_ratios.begin());
+    compress_ratios_from_ckpt = true;
+    if (!v41_draft) {
+      std::transform(draft_compress_ratios.begin(),
+                     draft_compress_ratios.end(),
+                     draft_compress_ratios.begin(),
+                     util::deepseek_v4_normalize_compress_ratio);
+    }
+  } else if (!ckpt_compress_ratios.empty()) {
+    LOG(WARNING) << "DSpark draft compress_ratios size "
+                 << ckpt_compress_ratios.size() << " != decoder_layers("
+                 << decoder_layers << ") + draft_layers(" << draft_layer_count
+                 << "); falling back to the family default ("
+                 << (v41_draft ? 0 : 1) << ") for all draft layers.";
+  }
+  LOG(INFO) << "DSpark draft compress_ratios=["
+            << absl::StrJoin(draft_compress_ratios, ",") << "] over "
+            << draft_layer_count << " draft layers (v41=" << v41_draft
+            << ", from "
+            << (compress_ratios_from_ckpt ? "checkpoint tail"
+                                          : "fallback default")
+            << ")";
+  args.compress_ratios(std::move(draft_compress_ratios));
 
-#if defined(USE_NPU)
-  args.dspark_use_native_sas(
-      KernelConfig::get_instance().enable_dspark_native_sas());
-#else
-  args.dspark_use_native_sas(false);
-#endif
+  // The draft stages own no compressed-KV source (source ids address decoder
+  // layers), no indexer, no engram and no candidate layer. Clearing them keeps
+  // the draft's cache plan limited to its own SWA stages instead of inheriting
+  // decoder-layer ids that fall outside the draft's layer range.
+  args.kv_source_layer_ids({});
+  args.index_source_layer_ids({});
+  args.candidate_source_layer_id(-1);
+  args.candidate_topk_blocks(0);
+  args.candidate_block_size(0);
+  args.engram_layer_ids({});
+  args.engram_num_embeddings({});
+
+  args.dspark_use_native_sas(native_sas);
+  args.draft_query_uses_decode(args.dspark_use_native_sas() || v41_draft);
   args.enable_confidence_head(options.enable_adaptive_speculative_decode());
   args.confidence_head_with_markov(true);
 }
-#endif
 
 // The caller has already classified the algorithm as block diffusion.
-bool supports_block_diffusion_draft(std::string_view algorithm) {
+bool supports_block_diffusion_draft(std::string_view algorithm,
+                                    std::string_view model_type) {
   if (Platform::is_npu()) {
     return true;
   }
-  if (Platform::is_mlu()) {
-    return SpeculativeConfig::is_dflash2_algorithm(algorithm);
-  }
-  if (Platform::is_musa()) {
-    return algorithm == "DSpark" ||
-           SpeculativeConfig::is_dflash2_algorithm(algorithm);
+  if (Platform::is_mlu() || Platform::is_musa()) {
+    return SpeculativeConfig::is_dflash2_algorithm(algorithm) ||
+           (SpeculativeConfig::is_dspark_algorithm(algorithm) &&
+            util::is_deepseek_v41_model_type(model_type));
   }
   return false;
 }
 
 }  // namespace
 
-// Reads a draft config's target-side aux hidden capture layers as 0-based
-// post-layer indices: the legacy target-layer keys are already post-layer, the
-// speculators boundary-index keys are shifted. With `required` an empty result
-// is fatal; otherwise it is returned for the caller to default.
+// Reads a draft config's ordered target-side aux hidden capture layer ids.
+// Legacy target-layer keys keep their model-specific boundary semantics; the
+// speculators boundary-index keys are converted to post-layer ids. With
+// `required` an empty result is fatal; otherwise the caller may default it.
 std::vector<int32_t> read_capture_layer_ids(
     const std::string& model_weights_path,
     bool required) {
@@ -133,33 +175,86 @@ std::vector<int32_t> read_capture_layer_ids(
     return {};
   }
 
-  // Legacy xLLM/vLLM draft configs already use 0-based post-layer output
-  // indices, which match ModelArgs::layers_to_capture directly.
   std::vector<int32_t> capture_layer_ids =
-      reader.value_or<std::vector<int32_t>>(
-          std::vector<std::string>{"dspark_target_layer_ids",
-                                   "text_config.dspark_target_layer_ids",
-                                   "target_layer_ids",
-                                   "dflash_config.target_layer_ids"},
-          std::vector<int32_t>{});
-  if (!capture_layer_ids.empty()) {
-    return capture_layer_ids;
-  }
-
-  // Speculators-format keys are hidden-state boundary indices (0=embedding
-  // output, v=output of layer v-1); shift them to the post-layer contract.
-  capture_layer_ids = reader.value_or<std::vector<int32_t>>(
-      std::vector<std::string>{"aux_hidden_state_layer_ids",
-                               "eagle_aux_hidden_state_layer_ids"},
-      std::vector<int32_t>{});
-  capture_layer_ids =
-      AuxHiddenCapture::boundary_to_post_layer_ids(capture_layer_ids);
+      AuxHiddenCapture::read_capture_layer_ids(reader);
   CHECK(!required || !capture_layer_ids.empty())
       << "Block-diffusion draft config requires dspark_target_layer_ids, "
-         "target_layer_ids, dflash_config.target_layer_ids, or "
-         "aux_hidden_state_layer_ids: "
+         "target_layer_ids, dflash_config.target_layer_ids, "
+         "text_config.dspark_target_layer_ids, "
+         "text_config.target_layer_ids, or aux_hidden_state_layer_ids: "
       << config_path;
   return capture_layer_ids;
+}
+
+// Reads the block-diffusion draft's mask token id. The checkpoint nests the
+// draft keys under ``text_config`` while the deployment side may patch them at
+// the config root. The root-level aliases are listed first so an existing
+// patch keeps winning (idempotent with the text_config fallback).
+int32_t read_mask_token_id(const JsonReader& reader) {
+  const std::vector<std::string> root_mask_keys{
+      "dflash_config.mask_token_id",
+      "mask_token_id",
+      "dspark_noise_token_id",
+      "text_config.dspark_noise_token_id",
+      "text_config.mask_token_id"};
+  const int32_t mask_token_id =
+      reader.value_or<int32_t>(root_mask_keys, /*default=*/-1);
+  // Config-drift probe: a root-level patch and the checkpoint's text_config
+  // disagree. The root value wins above, so surface the other side instead of
+  // silently ignoring it. Same alias order as the main list.
+  const std::vector<std::string> text_mask_keys{
+      "text_config.dspark_noise_token_id", "text_config.mask_token_id"};
+  const int32_t text_mask_token_id =
+      reader.value_or<int32_t>(text_mask_keys, mask_token_id);
+  if (mask_token_id >= 0 && text_mask_token_id != mask_token_id) {
+    // Name the two keys that disagree so a cross-alias value clash is not
+    // mistaken for a same-key override (mirrors value_or's alias order).
+    std::string root_key = "<none>";
+    for (const std::string& key : root_mask_keys) {
+      if (reader.value<int32_t>(key).has_value()) {
+        root_key = key;
+        break;
+      }
+    }
+    std::string text_key = "<none>";
+    for (const std::string& key : text_mask_keys) {
+      if (reader.value<int32_t>(key).has_value()) {
+        text_key = key;
+        break;
+      }
+    }
+    LOG(WARNING) << "Block-diffusion config drift: '" << root_key
+                 << "' resolved mask_token_id=" << mask_token_id << " but '"
+                 << text_key << "' carries " << text_mask_token_id
+                 << "; the root-level value wins.";
+  }
+  return mask_token_id;
+}
+
+// Reads the DSpark draft's block size (which includes the anchor token). The
+// checkpoint nests the key under ``text_config`` while the deployment side
+// may patch it at the config root. The root key is listed first so an
+// existing patch keeps winning (idempotent with the fallback).
+int32_t read_block_size(const std::string& model_weights_path) {
+  JsonReader reader;
+  const std::string config_path = model_weights_path + "/config.json";
+  CHECK(reader.parse(config_path))
+      << "Failed to parse DSpark draft config: " << config_path;
+  const int32_t block_size = reader.value_or<int32_t>(
+      std::vector<std::string>{"dspark_block_size",
+                               "text_config.dspark_block_size"},
+      /*default=*/0);
+  // Config-drift probe: the root-level patch and the checkpoint's text_config
+  // disagree. The root value wins above, so surface the other side instead of
+  // silently ignoring it.
+  const int32_t text_block_size =
+      reader.value_or<int32_t>("text_config.dspark_block_size", block_size);
+  if (text_block_size != block_size) {
+    LOG(WARNING) << "DSpark config drift: dspark_block_size=" << block_size
+                 << " but text_config.dspark_block_size=" << text_block_size
+                 << "; the root-level value wins.";
+  }
+  return block_size;
 }
 
 // Configure both target capture and draft identity in one place. Backend
@@ -184,19 +279,29 @@ void configure_block_diffusion_model(ModelArgs& args,
   }
 
   const std::string& algorithm = options.speculative_algorithm();
-  CHECK(supports_block_diffusion_draft(algorithm))
+  CHECK(supports_block_diffusion_draft(algorithm, args.model_type()))
       << algorithm << " block-diffusion draft is not supported on "
       << Platform::type_str() << ".";
   if (SpeculativeConfig::is_dflash2_algorithm(algorithm) &&
       Platform::supports_dflash2_runtime_block_size()) {
     apply_dflash2_runtime_block_size(args, options.draft_graph_query_width());
   }
-  const bool is_dspark = algorithm == "DSpark";
+  const bool is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm);
   const bool is_deepseek_v4_dspark =
       is_dspark && util::is_deepseek_v4_model_type(args.model_type());
-  CHECK(!Platform::is_musa() || is_deepseek_v4_dspark ||
-        SpeculativeConfig::is_dflash2_algorithm(algorithm))
-      << "MUSA block-diffusion draft requires DeepSeek-V4 DSpark or DFlash2.";
+  const bool is_deepseek_v41_dspark =
+      is_deepseek_v4_dspark &&
+      util::is_deepseek_v41_model_type(args.model_type());
+  // Model selection and compress-ratio encoding must use the same predicate.
+  const bool python_model_impl = ModelConfig::is_python_model_impl(
+      ModelConfig::get_instance().model_impl());
+  const bool v41_draft =
+      is_deepseek_v41_dspark &&
+      (python_model_impl || Platform::is_mlu() || Platform::is_musa());
+  const bool is_python_qwen3_pipeline =
+      (is_dspark || algorithm == "DFlash" ||
+       SpeculativeConfig::is_dflash2_algorithm(algorithm)) &&
+      args.model_type() == "qwen3" && Platform::is_npu() && python_model_impl;
   std::string draft_model_type = std::string(kDFlashDraftModelType);
   if (is_dspark) {
     draft_model_type = std::string(kDSparkDraftModelType);
@@ -205,14 +310,9 @@ void configure_block_diffusion_model(ModelArgs& args,
     CHECK_GT(args.dflash2_block_size(), 0);
     args.dummy_token_count(args.dflash2_block_size());
   }
-  const bool is_deepseek_v41_dspark =
-      is_deepseek_v4_dspark &&
-      util::is_deepseek_v41_model_type(args.model_type());
-  const bool native_v41_draft =
-      Platform::is_musa() && is_deepseek_v41_dspark &&
-      util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
   if (is_deepseek_v4_dspark) {
-    draft_model_type = native_v41_draft
+    // Native MLU and Python select the V4.1 draft's SWA/cache semantics.
+    draft_model_type = v41_draft
                            ? std::string(util::kDeepseekV41DSparkModelType)
                            : std::string(util::kDeepseekV4DSparkModelType);
   }
@@ -221,26 +321,25 @@ void configure_block_diffusion_model(ModelArgs& args,
             << " for block-diffusion speculative decoding";
   args.layers_to_capture({});
   args.model_type(draft_model_type);
-  args.requires_eager_execution(!is_deepseek_v4_dspark);
-#if defined(USE_NPU) || defined(USE_MUSA)
-  if (is_deepseek_v4_dspark) {
-    configure_deepseek_v4_dspark_args(args, options);
-    if (native_v41_draft) {
-      args.kv_source_layer_ids({});
-      args.engram_layer_ids({});
-      args.engram_num_embeddings({});
-      args.compress_ratios(
-          std::vector<int32_t>(static_cast<size_t>(args.dspark_num_layers()),
-                               /*value=*/0));
-      CHECK_GT(args.dspark_n_routed_experts(), 0);
-      CHECK_GT(args.dspark_num_experts_per_tok(), 0);
-      args.dspark_use_native_sas(true);
-      args.draft_query_uses_decode(true);
-      args.n_routed_experts(args.dspark_n_routed_experts());
-      args.num_experts_per_tok(args.dspark_num_experts_per_tok());
-    }
+  args.draft_query_uses_decode(false);
+  args.requires_eager_execution(!is_deepseek_v4_dspark &&
+                                !is_python_qwen3_pipeline);
+  if (algorithm == "DFlash" && is_python_qwen3_pipeline) {
+    args.dummy_token_count(
+        std::max<int32_t>(1, options.draft_graph_query_width()));
   }
+  if (is_dspark && (python_model_impl || v41_draft)) {
+    args.dummy_token_count(
+        std::max<int32_t>(1, options.num_speculative_tokens()));
+  }
+  if (is_deepseek_v4_dspark) {
+    bool native_sas = Platform::is_mlu() || Platform::is_musa();
+#if defined(USE_NPU)
+    native_sas = KernelConfig::get_instance().enable_dspark_native_sas() &&
+                 !(python_model_impl && is_deepseek_v41_dspark);
 #endif
+    configure_deepseek_v4_dspark_args(args, options, v41_draft, native_sas);
+  }
 }
 
 }  // namespace xllm

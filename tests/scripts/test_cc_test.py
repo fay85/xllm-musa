@@ -8,6 +8,76 @@ from pathlib import Path
 
 @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest"), "CMake and CTest are required")
 class CpuOnlyTestRegistrationTest(unittest.TestCase):
+    def test_multiline_cases_are_registered_and_refreshed_after_source_changes(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir)
+            build = source / "build"
+            test_source = source / "multiline_test.cpp"
+            declarations = """#define TEST(...)
+#define TEST_F(...)
+#define TEST_P(...)
+#define TYPED_TEST(...)
+#define TYPED_TEST_P(...)
+TEST(
+    MultilineSuite,
+    Basic)
+TEST_F(MultilineFixture,
+       Fixture)
+TEST_P(MultilineParam,
+       Parameter)
+TYPED_TEST(MultilineTyped,
+           Typed)
+TYPED_TEST_P(MultilineTypedParam,
+             TypedParameter)
+TEST(DisabledSuite,
+     DISABLED_Basic)
+int main() { return 0; }
+"""
+            test_source.write_bytes(declarations.replace("\n", "\r\n").replace("    ", "\t").encode())
+            (source / "CMakeLists.txt").write_text(
+                f"""cmake_minimum_required(VERSION 3.18)
+project(multiline_test_contract LANGUAGES CXX)
+enable_testing()
+include(GoogleTest)
+list(APPEND CMAKE_MODULE_PATH "{repo_root / "cmake"}")
+include(cc_test)
+set(BUILD_TESTING ON)
+add_custom_target(all_tests)
+cc_test(NAME multiline_test CPU_ONLY RUN_SERIAL SRCS multiline_test.cpp ENVIRONMENT "EXAMPLE=value")
+"""
+            )
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build)], check=True, capture_output=True, text=True)
+            expected = {
+                "MultilineSuite.Basic",
+                "MultilineFixture.Fixture",
+                "*/MultilineParam.Parameter/*",
+                "MultilineTyped/*.Typed",
+                "*/MultilineTypedParam/*.TypedParameter",
+                "DisabledSuite.Basic",
+            }
+            for updated in (False, True):
+                with self.subTest(updated=updated):
+                    if updated:
+                        with test_source.open("a") as output:
+                            output.write("TEST(MultilineSuite,\n     AddedAfterConfigure)\n")
+                        expected.add("MultilineSuite.AddedAfterConfigure")
+                        subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True, text=True)
+                    result = subprocess.run(
+                        ["ctest", "--test-dir", str(build), "--show-only=json-v1"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    tests = {test["name"]: test for test in json.loads(result.stdout)["tests"]}
+                    self.assertEqual(set(tests), expected)
+                    for name, test in tests.items():
+                        properties = {item["name"]: item["value"] for item in test["properties"]}
+                        self.assertEqual(properties["LABELS"], ["cpu", "target:multiline_test"])
+                        self.assertEqual(properties["ENVIRONMENT"], ["EXAMPLE=value"])
+                        self.assertTrue(properties["RUN_SERIAL"])
+                        self.assertEqual(properties.get("DISABLED", False), name == "DisabledSuite.Basic")
+
     def test_cpu_only_preserves_cases_without_npu_bootstrap(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -55,8 +125,98 @@ endforeach()
             tests = {test["name"]: test for test in json.loads(result.stdout)["tests"]}
             self.assertEqual(set(tests), {"CpuSuite.Basic", "NpuSuite.Basic"})
             properties = {item["name"]: item["value"] for item in tests["CpuSuite.Basic"]["properties"]}
-            self.assertEqual(properties["LABELS"], ["cpu"])
+            self.assertEqual(properties["LABELS"], ["cpu", "target:cpu_test"])
             self.assertEqual(properties["ENVIRONMENT"], ["EXAMPLE=value"])
+
+    def test_target_selection_preserves_runtime_environment_and_serial_policy(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir)
+            build = source / "build"
+            (source / "oracle.cpp").write_text(
+                "#include <cstdlib>\n#include <cstring>\n"
+                "#define TEST(...)\nTEST(OracleSuite, Environment)\n"
+                'int main() { const char* value = std::getenv("ORACLE_THREADS"); '
+                'return value && std::strcmp(value, "1") == 0 ? 0 : 1; }\n'
+            )
+            (source / "unrelated.cpp").write_text(
+                "#define TEST(...)\nTEST(OtherSuite, MustNotRun)\nint main() { return 1; }\n"
+            )
+            (source / "CMakeLists.txt").write_text(
+                f"""cmake_minimum_required(VERSION 3.18)
+project(test_runtime_contract LANGUAGES CXX)
+enable_testing()
+include(GoogleTest)
+list(APPEND CMAKE_MODULE_PATH "{repo_root / "cmake"}")
+include(cc_test)
+set(BUILD_TESTING ON)
+add_custom_target(all_tests)
+cc_test(NAME oracle_test CPU_ONLY RUN_SERIAL SRCS oracle.cpp ENVIRONMENT "ORACLE_THREADS=1;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+cc_test(NAME oracle_test_extra SRCS unrelated.cpp)
+"""
+            )
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build)], check=True, capture_output=True, text=True)
+            subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True, text=True)
+            result = subprocess.run(
+                ["ctest", "--test-dir", str(build), "-L", "^target:oracle_test$", "--no-tests=error", "-V"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("100% tests passed, 0 tests failed out of 1", result.stdout)
+            result = subprocess.run(
+                ["ctest", "--test-dir", str(build), "--show-only=json-v1"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            tests = {test["name"]: test for test in json.loads(result.stdout)["tests"]}
+            properties = {item["name"]: item["value"] for item in tests["OracleSuite.Environment"]["properties"]}
+            self.assertEqual(properties["ENVIRONMENT"], ["ORACLE_THREADS=1", "OMP_NUM_THREADS=1", "MKL_NUM_THREADS=1"])
+            self.assertEqual(properties["LABELS"], ["cpu", "target:oracle_test"])
+            self.assertTrue(properties["RUN_SERIAL"])
+            missing = subprocess.run(
+                ["ctest", "--test-dir", str(build), "-L", "^target:missing$", "--no-tests=error"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+
+    def test_kpool_cases_have_automatic_runtime_requirements(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir)
+            build = source / "build"
+            (source / "CMakeLists.txt").write_text(
+                f"""cmake_minimum_required(VERSION 3.18)
+project(kpool_runtime_contract LANGUAGES CXX)
+enable_testing()
+include(GoogleTest)
+list(APPEND CMAKE_MODULE_PATH "{repo_root / "cmake"}")
+set(BUILD_TESTING ON)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${{CMAKE_BINARY_DIR}}/package/xllm")
+add_custom_target(all_tests)
+add_library(GTest::gtest_main INTERFACE IMPORTED)
+add_library(glog::glog INTERFACE IMPORTED)
+add_subdirectory("{repo_root / "tests/core/kernels/mlu/kpool"}" kpool)
+"""
+            )
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build)], check=True, capture_output=True, text=True)
+            result = subprocess.run(
+                ["ctest", "--test-dir", str(build), "-L", "^target:kpool_kernel_test$", "--show-only=json-v1"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            tests = json.loads(result.stdout)["tests"]
+            self.assertGreater(len(tests), 4)
+            for test in tests:
+                with self.subTest(test=test["name"]):
+                    properties = {item["name"]: item["value"] for item in test["properties"]}
+                    self.assertTrue(properties["RUN_SERIAL"])
+                    self.assertIn("OMP_NUM_THREADS=1", properties["ENVIRONMENT"])
+                    self.assertIn("MKL_NUM_THREADS=1", properties["ENVIRONMENT"])
+                    self.assertTrue(properties["ENVIRONMENT"][0].startswith(f"PYTHONPATH={build}/package:"))
 
     def test_text_processing_targets_do_not_bootstrap_npu(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
@@ -118,12 +278,13 @@ endforeach()
             for test in tests:
                 with self.subTest(test=test["name"]):
                     properties = {item["name"]: item["value"] for item in test["properties"]}
-                    self.assertEqual(properties.get("LABELS"), ["cpu"])
+                    self.assertIn("cpu", properties.get("LABELS", []))
 
     def test_cpu_indices_preserve_serial_rules_and_other_npu_targets(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         cpu_target = "qwen3_5_gated_delta_net_indices_test"
         cpu_layer_targets = (
+            "npu_attention_test",
             "deepseek_v4_eplb_load_utils_test",
             "deepseek_v4_eplb_test",
         )
@@ -192,10 +353,12 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 with self.subTest(test=test["name"]):
                     properties = {item["name"]: item["value"] for item in test["properties"]}
                     if test in indices_tests:
-                        self.assertEqual(properties.get("LABELS"), ["cpu"])
+                        self.assertIn("cpu", properties.get("LABELS", []))
                         self.assertTrue(properties.get("RUN_SERIAL"))
-                    elif test["name"].startswith(("DeepseekV4EplbTest.", "DeepseekV4EplbLoadUtilsTest.")):
-                        self.assertEqual(properties.get("LABELS"), ["cpu"])
+                    elif test["name"].startswith(
+                        ("AttentionTest.", "DeepseekV4EplbTest.", "DeepseekV4EplbLoadUtilsTest.")
+                    ):
+                        self.assertIn("cpu", properties.get("LABELS", []))
                         self.assertFalse(properties.get("RUN_SERIAL", False))
                     else:
                         self.assertNotIn("cpu", properties.get("LABELS", []))
@@ -203,7 +366,6 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
     def test_host_metadata_targets_preserve_device_test_bootstrap(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         cpu_targets = (
-            "anthropic_protocol_test",
             "api_service_test",
             "completion_json_parser_test",
             "request_id_test",
@@ -238,7 +400,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "cache_layout_builder_test",
             "adaptive_speculative_controller_test",
             "speculative_profile_registry_test",
-            "mtp_json_object_state_test",
+            "draft_validation_test",
             "eplb_options_test",
             "eplb_utils_test",
             "eplb_aggregator_test",
@@ -327,10 +489,34 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 "speculative/mtp_async_state.cpp",
                 "speculative/adaptive_speculative_controller.cpp",
                 "speculative/speculative_profile_registry.cpp",
+                "speculative/speculative_cache_utils.cpp",
+                "speculative/mtp_execution_policy.cpp",
+                "speculative/dflash_async_input_builder.cpp",
             ):
                 test_source = source / "xllm/core/framework" / relative_source
                 test_source.parent.mkdir(parents=True, exist_ok=True)
                 test_source.touch()
+            for relative_source in (
+                "encoder_executor.cpp",
+                "dit_executor.cpp",
+                "draft_model_config.cpp",
+                "decode_graph_bucket.cpp",
+            ):
+                runtime_source = source / "xllm/core/runtime" / relative_source
+                runtime_source.parent.mkdir(parents=True, exist_ok=True)
+                runtime_source.touch()
+            for relative_source in ("async_response_processor.cpp", "profile/decode_graph_warmup_plan.cpp"):
+                scheduler_source = source / "xllm/core/scheduler" / relative_source
+                scheduler_source.parent.mkdir(parents=True, exist_ok=True)
+                scheduler_source.touch()
+            for relative_source in (
+                "core/framework/kv_cache_transfer/kv_cache_store.cpp",
+                "models/dit/utils/lanczos_resample.cpp",
+                "core/layers/common/attention_mask.cpp",
+            ):
+                production_source = source / "xllm" / relative_source
+                production_source.parent.mkdir(parents=True, exist_ok=True)
+                production_source.touch()
             (source / "CMakeLists.txt").write_text(
                 f"""cmake_minimum_required(VERSION 3.24)
 project(host_metadata_test_contract LANGUAGES CXX)
@@ -342,6 +528,11 @@ set(USE_NPU ON)
 set(XLLM_TESTS_DIR "{repo_root / "tests"}")
 add_custom_target(all_tests)
 add_custom_target(brpc-static)
+foreach(dependency runtime batch request request_timing kv_cache block block_hasher
+    provider_contract prefix_cache prefix_cache_journal)
+  add_library(${{dependency}} STATIC IMPORTED)
+  set_target_properties(${{dependency}} PROPERTIES IMPORTED_LOCATION "${{CMAKE_BINARY_DIR}}/lib${{dependency}}.a")
+endforeach()
 foreach(dependency GTest::gtest GTest::gtest_main glog::glog Python::Python
     proto::xllm_proto nlohmann_json::nlohmann_json absl::strings absl::time
     absl::synchronization absl::random_random OpenSSL::SSL OpenSSL::Crypto

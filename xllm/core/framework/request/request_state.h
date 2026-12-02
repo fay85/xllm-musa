@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 
@@ -22,12 +21,17 @@ limitations under the License.
 #include <deque>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "core/framework/constraint/snapshot.h"
+#include "core/framework/constraint/state_machine.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/request/request_timing.h"
 #include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/framework/sampling/xgrammar_constraint.h"
 #include "rec_type.h"
 #include "request_output.h"
 #include "sample_slot.h"
@@ -36,6 +40,10 @@ limitations under the License.
 namespace xllm {
 
 using OutputFunc = std::function<bool(const RequestOutput& output)>;
+// One submission result per input, in input order. Response processors CHECK
+// this contract because a size mismatch cannot be mapped safely to requests.
+// Custom callbacks must also return outputs.size() entries, using false for
+// individual failures rather than shortening the result vector.
 using OutputsFunc =
     std::function<std::vector<bool>(const std::vector<RequestOutput>& outputs)>;
 
@@ -109,7 +117,8 @@ class RequestState final {
                bool enable_schedule_overlap,
                const OutputFunc& output_func,
                const OutputsFunc& outputs_func,
-               const std::string& decode_address = "");
+               const std::string& decode_address = "",
+               std::optional<Call*> call = std::nullopt);
 
   // for profiling run, only provide prompt tokens
   RequestState(const std::vector<int32_t>& prompt_tokens);
@@ -173,6 +182,8 @@ class RequestState final {
   // populated only after Decode explicitly accepts the reservation.
   std::string pd_reservation_id;
   std::string decode_rpc_address;
+  // P-side link generation observed before requesting a Decode reservation.
+  uint64_t decode_link_epoch = 0;
 
   // Persist the real RPC result across temporary local dispatch retries.
   std::optional<DecodeAdmissionObservation> decode_admission;
@@ -181,6 +192,7 @@ class RequestState final {
 
   // multimodal
   MMData mm_data;
+  bool multimodal_metadata_only = false;
 
   // whether to return log probabilities for output token.
   bool logprobs;
@@ -203,11 +215,22 @@ class RequestState final {
   // This will be used in enable_scheduler_overlap
   bool handle_last_token_done = false;
 
+  // Non-owning; the online output callback retains the Call's shared owner.
   std::optional<Call*> call_;
+  std::shared_ptr<RequestTiming> timing;
 
   std::vector<SampleSlot> sample_slots;
+  // LoRA adapter int_id for this request. 0 = no adapter (base model).
+  // Set by the request factory from RequestParams::adapter_id.
+  uint64_t adapter_id = 0;
 
   std::shared_ptr<const JsonObjectGrammar> json_object_grammar;
+  std::shared_ptr<ConstraintStateMachine> constraint_machine;
+  std::shared_ptr<const CompiledXGrammar> xgrammar_constraint;
+  // Grammar identity of the xgrammar constraint (empty for builtin and
+  // unconstrained rows): the PD scheduler ships it with the migrated
+  // request so the decode instance rebuilds the exact grammar (G9).
+  GrammarSpec xgrammar_spec;
   bool json_reasoning_enabled = false;
 };
 

@@ -57,7 +57,10 @@ TargetSpecVerifyMode classify_target_spec_verify_mode(
   }
   if (is_python_model &&
       (model_type == "deepseek_v32" || model_type == "deepseek_v4" ||
-       model_type == "deepseek_v4_dspark")) {
+       model_type == "deepseek_v4_dspark" || model_type == "glm_moe_dsa")) {
+    // GLM-5.2/5.3 mirrors the GLM-5.3-Flash python verify layout: the target
+    // expands every sequence into one query chunk per verify row, which is the
+    // layout the Python ACL-graph runner admits.
     return TargetSpecVerifyMode::EXPANDED_VERIFY;
   }
   if (model_type == "mimo") {
@@ -66,7 +69,13 @@ TargetSpecVerifyMode classify_target_spec_verify_mode(
   return TargetSpecVerifyMode::GENERIC;
 }
 
-bool requires_uniform_spec_verify(std::string_view model_type) {
+bool requires_uniform_spec_verify(std::string_view model_type,
+                                  bool is_python_model,
+                                  bool graph_enabled,
+                                  bool requires_eager_execution) {
+  if (model_type == "glm_moe_dsa") {
+    return is_python_model && graph_enabled && !requires_eager_execution;
+  }
   return is_qwen3_5_target_model_type(model_type) ||
          is_glm5_next_target_model_type(model_type) ||
          model_type == "glm5_next_text";
@@ -118,7 +127,7 @@ torch::Tensor make_speculative_verify_control_block_table(
 
 CombinedDraftExecutionPath classify_combined_draft_execution_path(
     std::string_view model_type) {
-  if (model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp") {
+  if (is_qwen3_5_mtp_model_type(model_type)) {
     return CombinedDraftExecutionPath::QWEN3_5_PAGED_ATTENTION;
   }
   if (model_type == "glm_moe_dsa_mtp") {
@@ -142,7 +151,7 @@ bool supports_combined_draft_configuration(
   return false;
 }
 
-bool supports_python_dsv32_continuous_draft_configuration(
+bool supports_torch_combined_first_draft_configuration(
     std::string_view target_model_type,
     std::string_view draft_model_type,
     std::string_view npu_backend,
@@ -152,30 +161,14 @@ bool supports_python_dsv32_continuous_draft_configuration(
     bool has_model_managed_block_tables,
     int32_t target_index_topk,
     int32_t draft_index_topk) {
-  return target_model_type == "deepseek_v32" &&
-         draft_model_type == "deepseek_v32_mtp" && npu_backend == "TORCH" &&
-         dp_size == 1 && is_python_target && is_python_draft &&
+  const bool supported_model_pair = (target_model_type == "deepseek_v32" &&
+                                     draft_model_type == "deepseek_v32_mtp") ||
+                                    (target_model_type == "glm_moe_dsa" &&
+                                     draft_model_type == "glm_moe_dsa_mtp");
+  return supported_model_pair && npu_backend == "TORCH" && dp_size == 1 &&
+         is_python_target && is_python_draft &&
          !has_model_managed_block_tables && target_index_topk > 0 &&
          draft_index_topk > 0;
-}
-
-bool json_object_allows_draft_prelaunch(
-    int32_t dp_size,
-    const std::vector<int32_t>& dp_global_json_object_active,
-    bool has_local_json_object_states) {
-  if (dp_size == 1) {
-    // A single rank owns the whole batch, so its local state decides.
-    return !has_local_json_object_states;
-  }
-  if (dp_size <= 0 ||
-      dp_global_json_object_active.size() != static_cast<size_t>(dp_size)) {
-    return false;
-  }
-  // Only a complete all-zero vector proves the whole DP batch is plain. This
-  // also rejects flags outside {0, 1} without a rank-local fallback.
-  return std::all_of(dp_global_json_object_active.begin(),
-                     dp_global_json_object_active.end(),
-                     [](int32_t active) { return active == 0; });
 }
 
 torch::Tensor materialize_speculative_verify_tokens(

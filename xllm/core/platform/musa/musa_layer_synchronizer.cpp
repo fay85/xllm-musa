@@ -13,26 +13,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "platform/musa/musa_layer_synchronizer.h"
+#include "core/platform/musa/musa_layer_synchronizer.h"
 
 #include <glog/logging.h>
+#include <torch_musa/csrc/core/MUSAStream.h>
 
-#include <exception>
+#include <limits>
 #include <thread>
-
-#include "torch_musa/csrc/core/MUSAStream.h"
+#include <utility>
 
 namespace xllm {
 namespace {
 
 size_t checked_layer_count(int64_t num_layers) {
-  CHECK_GT(num_layers, 0) << "MUSA layer synchronizer size must be positive.";
+  CHECK_GT(num_layers, 0);
+  CHECK_LE(num_layers, std::numeric_limits<uint32_t>::max());
   return static_cast<size_t>(num_layers);
 }
 
 }  // namespace
 
-MUSALayerSynchronizerImpl::MUSALayerSynchronizerImpl(int64_t num_layers)
+MUSALayerSynchronizer::MUSALayerSynchronizer(int64_t num_layers)
     : events_(checked_layer_count(num_layers)),
       event_record_flags_(static_cast<size_t>(num_layers)) {
   for (std::atomic<bool>& flag : event_record_flags_) {
@@ -40,17 +41,16 @@ MUSALayerSynchronizerImpl::MUSALayerSynchronizerImpl(int64_t num_layers)
   }
 }
 
-bool MUSALayerSynchronizerImpl::valid_index(int64_t layer_index) const {
-  if (layer_index < 0 ||
-      static_cast<size_t>(layer_index) >= event_record_flags_.size()) {
-    LOG(ERROR) << "MUSA layer synchronizer index out of range: index="
-               << layer_index << ", size=" << event_record_flags_.size();
+bool MUSALayerSynchronizer::valid_index(int64_t layer_index) const {
+  if (layer_index < 0 || static_cast<size_t>(layer_index) >= events_.size()) {
+    LOG(ERROR) << "MUSA layer event index out of bounds, layer=" << layer_index
+               << ", size=" << events_.size();
     return false;
   }
   return true;
 }
 
-StreamEventPtr MUSALayerSynchronizerImpl::wait_for_recorded_event(
+StreamEventPtr MUSALayerSynchronizer::wait_for_recorded_event(
     int64_t layer_index) {
   if (!valid_index(layer_index)) {
     return nullptr;
@@ -68,59 +68,34 @@ StreamEventPtr MUSALayerSynchronizerImpl::wait_for_recorded_event(
   return events_[layer_index];
 }
 
-bool MUSALayerSynchronizerImpl::synchronize_layer(int64_t layer_index) {
+bool MUSALayerSynchronizer::synchronize_layer(int64_t layer_index) {
   const StreamEventPtr event = wait_for_recorded_event(layer_index);
   if (event == nullptr) {
     return false;
   }
-  try {
-    event->c10_event().synchronize();
-    return true;
-  } catch (const std::exception& error) {
-    LOG(ERROR) << "MUSA layer event synchronize failed: range=" << layer_index
-               << ", error=" << error.what();
-  } catch (...) {
-    LOG(ERROR) << "MUSA layer event synchronize failed: range=" << layer_index
-               << ", unknown error.";
-  }
-  abort();
-  return false;
-}
-
-bool MUSALayerSynchronizerImpl::wait_layer_on_current_stream(
-    int64_t layer_index) {
-  const StreamEventPtr event = wait_for_recorded_event(layer_index);
-  if (event == nullptr) {
+  // RDMA reads HBM from a host thread. The producer kernels must be complete
+  // before their cache addresses can be handed to the transfer engine.
+  if (!event->synchronize()) {
+    LOG(ERROR) << "MUSA layer event synchronize failed, layer=" << layer_index;
+    this->abort();
     return false;
   }
-  try {
-    const int32_t device_index = event->c10_event().device_index();
-    Stream compute_stream(c10::musa::getCurrentMUSAStream(device_index));
-    if (compute_stream.wait_event(event)) {
-      return true;
-    }
-    LOG(ERROR) << "MUSA compute stream failed to wait for copy event: range="
-               << layer_index << ", device=" << device_index;
-  } catch (const std::exception& error) {
-    LOG(ERROR) << "MUSA layer event wait failed: range=" << layer_index
-               << ", error=" << error.what();
-  } catch (...) {
-    LOG(ERROR) << "MUSA layer event wait failed: range=" << layer_index
-               << ", unknown error.";
-  }
-  abort();
-  return false;
+  return !aborted_.load(std::memory_order_acquire);
 }
 
-bool MUSALayerSynchronizerImpl::record_stream(int64_t layer_index,
-                                              Stream* stream) {
+bool MUSALayerSynchronizer::record_stream(int64_t layer_index, Stream* stream) {
+  // Serialize writers without publishing readiness before the event exists.
+  std::lock_guard<std::mutex> lock(record_mutex_);
   if (!valid_index(layer_index) || stream == nullptr ||
       aborted_.load(std::memory_order_acquire)) {
     return false;
   }
+  if (event_record_flags_[layer_index].load(std::memory_order_acquire)) {
+    LOG(ERROR) << "MUSA layer event recorded twice, layer=" << layer_index;
+    return false;
+  }
   StreamEventPtr event = stream->record_event();
   if (event == nullptr) {
-    LOG(ERROR) << "Failed to record MUSA copy event for range=" << layer_index;
     return false;
   }
   events_[layer_index] = std::move(event);
@@ -128,29 +103,16 @@ bool MUSALayerSynchronizerImpl::record_stream(int64_t layer_index,
   return true;
 }
 
-bool MUSALayerSynchronizerImpl::record_current(int64_t layer_index,
-                                               int32_t device_index) {
-  try {
-    Stream current_stream(c10::musa::getCurrentMUSAStream(device_index));
-    if (record_stream(layer_index, &current_stream)) {
-      return true;
-    }
-  } catch (const std::exception& error) {
-    LOG(ERROR) << "Failed to get current MUSA stream: device=" << device_index
-               << ", error=" << error.what();
-  } catch (...) {
-    LOG(ERROR) << "Failed to get current MUSA stream: device=" << device_index
-               << ", unknown error.";
-  }
-  abort();
-  return false;
+bool MUSALayerSynchronizer::record_current(int64_t layer_index,
+                                           int32_t device_index) {
+  // Device/stream exceptions propagate to the producer's ownership guard.
+  // Do not turn an unexpected device failure into a recoverable record miss.
+  Stream current_stream(c10::musa::getCurrentMUSAStream(device_index));
+  return record_stream(layer_index, &current_stream);
 }
 
-void MUSALayerSynchronizerImpl::abort() {
+void MUSALayerSynchronizer::abort() {
   aborted_.store(true, std::memory_order_release);
-  for (std::atomic<bool>& flag : event_record_flags_) {
-    flag.store(true, std::memory_order_release);
-  }
 }
 
 }  // namespace xllm

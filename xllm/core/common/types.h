@@ -19,13 +19,12 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "common.pb.h"
+#include "core/util/slice.h"
 #include "nlohmann/json.hpp"
-#include "util/slice.h"
 
 namespace xllm {
 
@@ -108,24 +107,57 @@ enum class StatusCode : uint8_t {
   UNAVAILABLE = 6,
 };
 
+// A stable cause is needed when one broad StatusCode covers failures with
+// different client actions (for example, a too-long prompt and temporary
+// capacity exhaustion). UNSPECIFIED preserves existing Status producers.
+enum class FailureReason : uint8_t {
+  UNSPECIFIED = 0,
+  INVALID_PARAMETER = 1,
+  MODEL_NOT_FOUND = 2,
+  PROMPT_TOO_LONG = 3,
+  TEMPORARY_OVERLOAD = 4,
+  CONCURRENCY_LIMIT_REACHED = 5,
+  UNAUTHENTICATED = 6,
+  PERMISSION_DENIED = 7,
+};
+
 class Status final {
  public:
   Status() = default;
 
   Status(StatusCode code) : code_(code) {}
 
-  Status(StatusCode code, std::string msg)
-      : code_(code), msg_(std::move(msg)) {}
+  static Status invalid_parameter(std::string message, std::string param) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  std::move(message),
+                  FailureReason::INVALID_PARAMETER,
+                  std::move(param));
+  }
+
+  Status(StatusCode code,
+         std::string msg,
+         FailureReason reason = FailureReason::UNSPECIFIED,
+         std::optional<std::string> param = std::nullopt)
+      : code_(code),
+        msg_(std::move(msg)),
+        reason_(reason),
+        param_(std::move(param)) {}
 
   StatusCode code() const { return code_; }
 
   const std::string& message() const { return msg_; }
+
+  FailureReason reason() const { return reason_; }
+
+  const std::optional<std::string>& param() const { return param_; }
 
   bool ok() const { return code_ == StatusCode::OK; }
 
  private:
   StatusCode code_ = StatusCode::OK;
   std::string msg_;
+  FailureReason reason_ = FailureReason::UNSPECIFIED;
+  std::optional<std::string> param_;
 };
 
 class InstanceRole {
@@ -222,10 +254,11 @@ struct WeightSegment {
 
 // Values of InstanceInfo.cp_index_write_mode (InstanceMetaInfo.
 // cp_index_write_mode on the wire): which pages of each INDEX resource a
-// CP/KV-split instance actually writes. Mirrors XLLM_CP_INDEX_WRITE_MODE
-// (xllm/python/model_executor/cp_utils.py) -- the mode decides INDEX page
-// validity semantics, so it is declared at registration and consulted by
-// plan_kv_split_widths before a PD link is admitted.
+// CP/KV-split instance actually writes. The local process fixes this to
+// replicated (xllm/python/model_executor/cp_utils.py); a peer may still
+// declare sharded. The mode decides INDEX page validity semantics, so it is
+// declared at registration and consulted by plan_kv_split_widths before a PD
+// link is admitted.
 inline constexpr int32_t kCpIndexWriteModeUnspecified = 0;
 inline constexpr int32_t kCpIndexWriteModeReplicated = 1;
 inline constexpr int32_t kCpIndexWriteModeSharded = 2;
@@ -237,7 +270,10 @@ struct InstanceInfo {
   uint64_t register_ts_ms = 0;
   // DEFAULT/PREFILL/DECODE/MIX
   std::string type = "";
-  // Empty opts out of cross super-node isolation.
+  // Physical Ascend super-pod id. Empty is a wildcard (engine opts out of cross
+  // super-node isolation). Registration copies the EA_SUPER_POD_ID value that
+  // descriptor.topology.super_node_id publishes, so the top-level etcd/RPC
+  // field and the provider descriptor agree.
   std::string super_node_id = "";
   // remote kv cache info
   std::vector<uint64_t> cluster_ids;
@@ -263,15 +299,9 @@ struct InstanceInfo {
   // tpot profiling data
   std::vector<std::tuple<int32_t, int32_t, double>> tpot_profiling_data;
 
-  // XTensor mode: per-worker free physical pages
-  std::vector<size_t> worker_free_phy_pages;
   // XTensor mode: total physical pages per worker (all workers have the same
   // total)
   size_t total_phy_pages = 0;
-  // XTensor mode: model weight segments in GlobalXTensor (dp group 0 only)
-  // key: model_id, value: list of {offset, size} segments
-  std::unordered_map<std::string, std::vector<WeightSegment>>
-      model_weight_segments;
 
   nlohmann::json serialize_to_json() const {
     nlohmann::json json_val;
@@ -295,26 +325,17 @@ struct InstanceInfo {
     json_val["addrs"] = addrs;
     json_val["dp_size"] = dp_size;
     json_val["kv_split_size"] = kv_split_size;
+    json_val["cp_index_write_mode"] = cp_index_write_mode;
+    // Emit only when set so instances that opt out (and older readers) see no
+    // key; an empty super_node_id is a wildcard, not a value to round-trip.
     if (!super_node_id.empty()) {
       json_val["super_node_id"] = super_node_id;
     }
-    json_val["cp_index_write_mode"] = cp_index_write_mode;
     json_val["ports"] = ports;
     json_val["ttft_profiling_data"] = ttft_profiling_data;
     json_val["tpot_profiling_data"] = tpot_profiling_data;
     // XTensor mode info
-    json_val["worker_free_phy_pages"] = worker_free_phy_pages;
     json_val["total_phy_pages"] = total_phy_pages;
-    // Serialize model_weight_segments: {model_id -> [{offset, size}, ...]}
-    nlohmann::json segments_json;
-    for (const auto& [model_id, segments] : model_weight_segments) {
-      nlohmann::json seg_array = nlohmann::json::array();
-      for (const auto& seg : segments) {
-        seg_array.push_back({{"offset", seg.offset}, {"size", seg.size}});
-      }
-      segments_json[model_id] = seg_array;
-    }
-    json_val["model_weight_segments"] = segments_json;
     return json_val;
   }
 };
@@ -335,7 +356,16 @@ struct KVTransferMapping {
   // Number of leading blocks D already has from its own device-side prefix
   // cache under this group. P uses this to compress its per-group transfer
   // cursor to the first block D actually needs (no shared -> zero, no-op).
+  // Decode only shares KV prefix blocks and omits them from its response IDs.
   uint32_t remote_shared_num = 0;
+  // Source logical block index of local_ids[0] in a per-step mapping. The
+  // step builder emits only the blocks from the transfer cursor onward and
+  // drops the blocks the destination's shared prefix covers in full, so a
+  // consumer cannot recover which block a position stands for -- and under a
+  // strided (kv_split) pair it must know the block, not the position, to pick
+  // the destination stripe. Zero when unset, which is the from-block-zero
+  // case every full mapping already is.
+  uint64_t local_block_start = 0;
 };
 
 struct TransferKVInfo {
@@ -449,6 +479,19 @@ class MasterStatus {
         LOG(FATAL) << "Unsupported master status: " << value_;
         return xllm::proto::MasterStatus::WAKEUP;  // unreachable, suppress
                                                    // warning
+    }
+  }
+
+  const char* to_string() const {
+    switch (value_) {
+      case WAKEUP:
+        return "WAKEUP";
+      case LIGHT_SLEEP:
+        return "LIGHT_SLEEP";
+      case DEEP_SLEEP:
+        return "DEEP_SLEEP";
+      default:
+        return "INVALID";
     }
   }
 

@@ -17,7 +17,11 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <string>
+#include <utility>
+
+#include "core/common/metrics.h"
 
 namespace xllm {
 namespace {
@@ -27,21 +31,12 @@ DiTRequest create_request(DiTRequestKind request_kind,
   DiTInputParams input_params;
   DiTOutputFunc output_func;
   DiTOutputsFunc outputs_func;
-  DiTRequestState state(
-      input_params, generation_params, output_func, outputs_func, request_kind);
-  return DiTRequest("request", "x-request", "time", state);
-}
-
-TEST(DiTRequestTest, GeneratesImageOutputByRequestKind) {
-  DiTRequest request = create_request(DiTRequestKind::kImage);
-  request.handle_forward_output(torch::zeros({1, 3, 2, 2}));
-
-  DiTRequestOutput output = request.generate_output();
-
-  ASSERT_EQ(output.outputs.size(), 1u);
-  EXPECT_FALSE(output.outputs[0].image.empty());
-  EXPECT_TRUE(output.outputs[0].video.empty());
-  EXPECT_TRUE(output.outputs[0].audio.empty());
+  DiTRequestState state(std::move(input_params),
+                        std::move(generation_params),
+                        std::move(output_func),
+                        std::move(outputs_func),
+                        request_kind);
+  return DiTRequest("request", "x-request", "time", std::move(state));
 }
 
 TEST(DiTRequestTest, GeneratesVideoOutputByRequestKind) {
@@ -88,6 +83,45 @@ TEST(DiTRequestTest, GeneratesTextOutputByRequestKind) {
   EXPECT_TRUE(output.outputs[0].image.empty());
   EXPECT_TRUE(output.outputs[0].video.empty());
   EXPECT_TRUE(output.outputs[0].audio.empty());
+}
+
+TEST(DiTRequestTest, GeneratesSingleImageOutputByDefault) {
+  DiTRequest request = create_request(DiTRequestKind::kImage);
+  request.handle_forward_output(torch::zeros({1, 3, 2, 2}));
+  const int64_t before =
+      HISTOGRAM_dit_output_build_latency_milliseconds.count();
+
+  const DiTRequestOutput output = request.generate_output();
+
+  EXPECT_EQ(HISTOGRAM_dit_output_build_latency_milliseconds.count(),
+            before + 1);
+  ASSERT_EQ(output.outputs.size(), 1u);
+  EXPECT_FALSE(output.outputs[0].image.empty());
+  EXPECT_TRUE(output.outputs[0].video.empty());
+  EXPECT_TRUE(output.outputs[0].audio.empty());
+  EXPECT_EQ(output.outputs[0].index, 0);
+}
+
+TEST(DiTRequestTest, GeneratesImageOutputsAndRecordsOneMetricSample) {
+  DiTGenerationParams params;
+  params.num_images_per_prompt = 2;
+  DiTRequest request = create_request(DiTRequestKind::kImage, params);
+  request.handle_forward_output(torch::zeros({2, 3, 2, 2}));
+  const int64_t before =
+      HISTOGRAM_dit_output_build_latency_milliseconds.count();
+
+  const DiTRequestOutput output = request.generate_output();
+
+  EXPECT_EQ(HISTOGRAM_dit_output_build_latency_milliseconds.count(),
+            before + 1);
+  ASSERT_EQ(output.outputs.size(), 2u);
+  EXPECT_FALSE(output.outputs[0].image.empty());
+  EXPECT_FALSE(output.outputs[1].image.empty());
+  EXPECT_TRUE(output.outputs[0].video.empty());
+  EXPECT_TRUE(output.outputs[0].audio.empty());
+  EXPECT_EQ(output.outputs[0].index, 0);
+  EXPECT_EQ(output.outputs[1].index, 1);
+  EXPECT_EQ(output.outputs[0].image, output.outputs[1].image);
 }
 
 }  // namespace

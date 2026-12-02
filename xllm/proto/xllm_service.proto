@@ -34,6 +34,7 @@ import "models.proto";
 import "anthropic.proto";
 import "common.proto";
 import "provider.proto";
+import "multimodal_preprocess.proto";
 
 message HttpRequest {
 };
@@ -91,6 +92,8 @@ message ResumeResponse {
 }
 
 service XllmAPIService {
+  rpc Preprocess (PreprocessRequest) returns (PreprocessResponse);
+
   rpc Completions (CompletionRequest) returns (CompletionResponse);
   rpc CompletionsHttp (HttpRequest) returns (HttpResponse);
 
@@ -143,6 +146,15 @@ service XllmAPIService {
   rpc StartProfileHttp (HttpRequest) returns (HttpResponse);
   rpc StopProfileHttp (HttpRequest) returns (HttpResponse);
 
+  // Multi-tenant LoRA serving. All receive JSON in the HTTP body.
+  //   POST /v1/load_lora_adapter    { lora_name, lora_path,
+  //                                   base_model_name (optional) }
+  //   POST /v1/unload_lora_adapter  { lora_name }
+  //   GET  /v1/lora_adapters        (empty body)
+  rpc LoadLoraAdapterHttp (HttpRequest) returns (HttpResponse);
+  rpc UnloadLoraAdapterHttp (HttpRequest) returns (HttpResponse);
+  rpc ListLoraAdaptersHttp (HttpRequest) returns (HttpResponse);
+
   rpc LinkP2P (P2PLinkRequest) returns (Status);
   rpc LinkP2PHttp (HttpRequest) returns (HttpResponse);
 
@@ -154,9 +166,5 @@ service XllmAPIService {
   rpc PauseHttp (HttpRequest) returns (HttpResponse);
   rpc Resume (ResumeRequest) returns (ResumeResponse);
   rpc ResumeHttp (HttpRequest) returns (HttpResponse);
-
-  rpc ExecuteProviderLifecycle (ProviderLifecycleCommand)
-      returns (ProviderLifecycleResponse);
-  rpc QueryProviderLifecycle (ProviderLifecycleCommand)
-      returns (ProviderLifecycleResponse);
+  rpc GetKVCacheSnapshot (KVCacheSnapshotRequest) returns (KVCacheSnapshotPage);
 }; 

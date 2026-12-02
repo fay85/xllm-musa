@@ -13,21 +13,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "embedding_service_impl.h"
+#include "api_service/embedding_service_impl.h"
 
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <string>
 
-#include "common/instance_name.h"
-#include "distributed_runtime/llm_master.h"
-#include "embedding_output_builder.h"
-#include "framework/config/model_config.h"
-#include "framework/request/request_params.h"
-#include "mm_service_utils.h"
-#include "util/utils.h"
-#include "util/uuid.h"
+#include "api_service/embedding_output_builder.h"
+#include "api_service/mm_service_utils.h"
+#include "api_service/request_admission.h"
+#include "core/common/instance_name.h"
+#include "core/distributed_runtime/llm_master.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/request/request_params.h"
+#include "core/util/binary_payload.h"
+#include "core/util/scope_guard.h"
+#include "core/util/utils.h"
+#include "core/util/uuid.h"
 
 namespace xllm {
 namespace {
@@ -99,7 +102,7 @@ void EmbeddingServiceImpl::process_async_impl(
   // check if model is supported
   const auto& model = rpc_request.model();
   if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+    call->finish_with_error(api_service_internal::model_not_supported_status());
     return;
   }
 
@@ -112,6 +115,12 @@ void EmbeddingServiceImpl::process_async_impl(
   auto& input = rpc_request.input();
 
   auto saved_request_id = request_params.request_id;
+  if (master_->get_rate_limiter()->is_limited()) {
+    call->finish_with_error(api_service_internal::rate_limiter_rejection_status(
+        *master_->get_rate_limiter()));
+    return;
+  }
+
   // schedule the request
   master_->handle_request(
       std::move(input),
@@ -126,7 +135,7 @@ void EmbeddingServiceImpl::process_async_impl(
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 
@@ -147,10 +156,14 @@ void MMEmbeddingServiceImpl::process_async_impl(
   const auto& rpc_request = call->request();
   // check if model is supported
   const auto& model = rpc_request.model();
-  if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+  const Status admission_status = api_service_internal::admit_rpc_request(
+      model, models_, master_->get_rate_limiter());
+  if (!admission_status.ok()) {
+    call->finish_with_error(admission_status);
     return;
   }
+  xllm::ScopeGuard rate_limit_guard(
+      [this] { master_->get_rate_limiter()->decrease_one_request(); });
 
   // create RequestParams for embeddings request
   // set is_embeddings and max_tokens = 1 to control engine step once.
@@ -160,8 +173,10 @@ void MMEmbeddingServiceImpl::process_async_impl(
   auto& req_messages = rpc_request.messages();
 
   std::vector<Message> messages;
-  if (!mm_service_utils::build_messages<MMEmbeddingCall>(
-          req_messages, messages, call, master_->get_image_limit())) {
+  const Status messages_status = mm_service_utils::build_messages(
+      req_messages, messages, master_->get_image_limit());
+  if (!messages_status.ok()) {
+    call->finish_with_error(messages_status);
     return;
   }
 
@@ -181,13 +196,15 @@ void MMEmbeddingServiceImpl::process_async_impl(
 
   auto request_id = request_params.request_id;
 
-  auto payload = call->take_request_payload();
+  BinaryPayload payload(call->take_request_iobuf());
 
   // schedule the request
+  rate_limit_guard.dismiss();
   master_->handle_request(
       std::move(messages),
       std::move(request_params),
       std::move(payload),
+      call.get(),
       [call,
        model,
        request_id = request_id,
@@ -196,7 +213,7 @@ void MMEmbeddingServiceImpl::process_async_impl(
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 

@@ -111,7 +111,39 @@ def get_model_class(name: str) -> type[nn.Module]:
     return model_cls
 
 
+_QWEN3_5_EXECUTION_METADATA_BUILDERS: tuple[_ImportPath, ...] = (
+    (
+        "xllm.python.attention.dense_dcp_metadata_builder",
+        "DenseDcpMetadataBuilder",
+    ),
+    (
+        "xllm.python.layers.npu.mega_moe_metadata_builder",
+        "TokenOwnerMegaMoeMetadataBuilder",
+    ),
+    (
+        "xllm.python.layers.sequence_parallel",
+        "SpMetadataBuilder",
+    ),
+    (
+        "xllm.python.layers.npu.qwen3_5.moe_metadata_builder",
+        "Qwen3_5MoeMetadataBuilder",
+    ),
+    (
+        "xllm.python.layers.npu.qwen3_5.gdn_metadata_builder",
+        "Qwen3_5GdnMetadataBuilder",
+    ),
+)
+
+
 def _register_builtin_models() -> None:
+    _register_model_path(
+        "xllm.python.models.kimi_k3",
+        "KimiK3ForConditionalGeneration",
+        "kimi_k3",
+        "KimiK3ForConditionalGeneration",
+    )
+    # KimiK3ForCausalLM is an internal component constructed by kimi_k3's VLM
+    # adapter. It has no standalone C++ model-args loader or serving alias.
     _register_model_path(
         "xllm.python.models.qwen3",
         "Qwen3ForCausalLM",
@@ -121,23 +153,34 @@ def _register_builtin_models() -> None:
     _register_model_path(
         "xllm.python.models.qwen3_5",
         "Qwen3_5ForCausalLM",
-        "Qwen3_5ForConditionalGeneration",
         "Qwen3_5ForCausalLM",
-        "qwen3_5",
         "qwen3_5_text",
-        "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeForCausalLM",
-        "qwen3_5_moe",
         "qwen3_5_moe_text",
+        execution_metadata_builders=_QWEN3_5_EXECUTION_METADATA_BUILDERS,
+    )
+    _register_model_path(
+        "xllm.python.models.qwen3_5_vl",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "qwen3_5",
+        "Qwen3_5MoeForConditionalGeneration",
+        "qwen3_5_moe",
+        execution_metadata_builders=_QWEN3_5_EXECUTION_METADATA_BUILDERS,
+    )
+    _register_model_path(
+        "xllm.python.models.joytalker",
+        "JoyTalkerForConditionalGeneration",
+        "joytalker",
+        "JoyTalkerForConditionalGeneration",
+        execution_metadata_builders=_QWEN3_5_EXECUTION_METADATA_BUILDERS,
+    )
+    _register_model_path(
+        "xllm.python.models.qwen3_5_mtp",
+        "Qwen3_5MtpForCausalLM",
+        "qwen3_5_mtp",
+        "qwen3_5_moe_mtp",
         execution_metadata_builders=(
-            (
-                "xllm.python.attention.dense_dcp_metadata_builder",
-                "DenseDcpMetadataBuilder",
-            ),
-            (
-                "xllm.python.layers.npu.mega_moe_metadata_builder",
-                "TokenOwnerMegaMoeMetadataBuilder",
-            ),
             (
                 "xllm.python.layers.sequence_parallel",
                 "SpMetadataBuilder",
@@ -146,10 +189,6 @@ def _register_builtin_models() -> None:
                 "xllm.python.layers.npu.qwen3_5.moe_metadata_builder",
                 "Qwen3_5MoeMetadataBuilder",
             ),
-            (
-                "xllm.python.layers.npu.qwen3_5.gdn_metadata_builder",
-                "Qwen3_5GdnMetadataBuilder",
-            ),
         ),
     )
     _register_model_path(
@@ -157,18 +196,21 @@ def _register_builtin_models() -> None:
         "Qwen3DSparkForCausalLM",
         "DSparkDraftModel",
         "Qwen3DSparkModel",
+        execution_metadata_builders=(("xllm.python.model_executor.sampling_metadata", "ModelSamplingMetadataBuilder"),),
     )
     _register_model_path(
         "xllm.python.models.qwen3_dflash",
         "DFlashQwen3ForCausalLM",
         "DFlashDraftModel",
         "DFlashQwen3Model",
+        execution_metadata_builders=(("xllm.python.model_executor.sampling_metadata", "ModelSamplingMetadataBuilder"),),
     )
     _register_model_path(
         "xllm.python.models.qwen3_dflash2",
         "DFlash2Qwen3ForCausalLM",
         "DFlash2DraftModel",
         "DFlash2Qwen3Model",
+        execution_metadata_builders=(("xllm.python.models.dflash2_model", "DFlash2SamplingMetadataBuilder"),),
     )
     _register_model_path(
         "xllm.python.models.qwen3_vl",
@@ -184,6 +226,24 @@ def _register_builtin_models() -> None:
         "xllm.python.models.glm5_2",
         "Glm52ForCausalLM",
         "glm_moe_dsa",
+        execution_metadata_builders=(
+            (
+                "xllm.python.layers.npu.glm5_2_metadata",
+                "Glm52EpMetadataBuilder",
+            ),
+        ),
+    )
+    _register_model_path(
+        "xllm.python.models.glm5_2_mtp",
+        "Glm52MtpForCausalLM",
+        "GlmMoeDsaMtpForCausalLM",
+        "glm_moe_dsa_mtp",
+        execution_metadata_builders=(
+            (
+                "xllm.python.layers.npu.glm5_2_metadata",
+                "Glm52EpMetadataBuilder",
+            ),
+        ),
     )
     _register_model_path(
         "xllm.python.models.deepseek_v4",
@@ -197,12 +257,22 @@ def _register_builtin_models() -> None:
         "DeepseekV41ForCausalLM",
         "deepseek_v41",
     )
+    _register_model_path(
+        "xllm.python.models.deepseek_v41_dspark",
+        "DeepseekV41DSparkForCausalLM",
+        "deepseek_v41_dspark",
+        execution_metadata_builders=(
+            ("xllm.python.attention.csa2_block_metadata", "Csa2BlockAttentionMetadataBuilder"),
+            ("xllm.python.model_executor.sampling_metadata", "ModelSamplingMetadataBuilder"),
+        ),
+    )
 
     _register_model_path(
         "xllm.python.models.deepseek_v4_dspark",
         "DeepseekV4DSparkForCausalLM",
         "DeepseekV4DSparkForCausalLM",
         "deepseek_v4_dspark",
+        execution_metadata_builders=(("xllm.python.model_executor.sampling_metadata", "ModelSamplingMetadataBuilder"),),
     )
     _register_model_path(
         "xllm.python.models.deepseek_v32_mtp",
@@ -221,6 +291,7 @@ def _register_builtin_models() -> None:
         "glm5_next",
         "glm5_next_text",
         execution_metadata_builders=(
+            ("xllm.python.attention.kda_metadata", "KdaMetadataBuilder"),
             (
                 "xllm.python.layers.npu.glm5_next_metadata",
                 "Glm5NextEplv2MetadataBuilder",
@@ -232,6 +303,7 @@ def _register_builtin_models() -> None:
         "xllm.python.models.glm5_next_vl",
         "Glm5NextVLModel",
         "glm5_next_vl",
+        execution_metadata_builders=(("xllm.python.attention.kda_metadata", "KdaMetadataBuilder"),),
     )
     _register_model_path(
         "xllm.python.models.glm5_next_mtp",

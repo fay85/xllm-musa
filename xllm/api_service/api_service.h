@@ -21,6 +21,8 @@ limitations under the License.
 #include <unordered_map>
 
 #include "anthropic_service_impl.h"
+#include "api_service/http_auth.h"
+#include "api_service/multimodal_preprocess_service_impl.h"
 #include "audio_generation_service_impl.h"
 #include "chat_service_impl.h"
 #include "completion_service_impl.h"
@@ -50,6 +52,10 @@ class APIService : public proto::XllmAPIService {
              const std::vector<std::string>& model_repository_names,
              const std::vector<std::string>& model_versions);
   ~APIService() = default;
+  void Preprocess(::google::protobuf::RpcController* controller,
+                  const proto::PreprocessRequest* request,
+                  proto::PreprocessResponse* response,
+                  ::google::protobuf::Closure* done) override;
 
   void Completions(::google::protobuf::RpcController* controller,
                    const proto::CompletionRequest* request,
@@ -221,6 +227,23 @@ class APIService : public proto::XllmAPIService {
                        proto::HttpResponse* response,
                        ::google::protobuf::Closure* done) override;
 
+  // Multi-tenant LoRA serving. POST /v1/load_lora_adapter,
+  // POST /v1/unload_lora_adapter, GET /v1/lora_adapters.
+  void LoadLoraAdapterHttp(::google::protobuf::RpcController* controller,
+                           const proto::HttpRequest* request,
+                           proto::HttpResponse* response,
+                           ::google::protobuf::Closure* done) override;
+
+  void UnloadLoraAdapterHttp(::google::protobuf::RpcController* controller,
+                             const proto::HttpRequest* request,
+                             proto::HttpResponse* response,
+                             ::google::protobuf::Closure* done) override;
+
+  void ListLoraAdaptersHttp(::google::protobuf::RpcController* controller,
+                            const proto::HttpRequest* request,
+                            proto::HttpResponse* response,
+                            ::google::protobuf::Closure* done) override;
+
   void LinkP2P(::google::protobuf::RpcController* controller,
                const proto::P2PLinkRequest* request,
                proto::Status* response,
@@ -262,17 +285,11 @@ class APIService : public proto::XllmAPIService {
                   proto::HttpResponse* response,
                   ::google::protobuf::Closure* done) override;
 
-  void ExecuteProviderLifecycle(
-      ::google::protobuf::RpcController* controller,
-      const proto::ProviderLifecycleCommand* request,
-      proto::ProviderLifecycleResponse* response,
-      ::google::protobuf::Closure* done) override;
-
-  void QueryProviderLifecycle(
-      ::google::protobuf::RpcController* controller,
-      const proto::ProviderLifecycleCommand* request,
-      proto::ProviderLifecycleResponse* response,
-      ::google::protobuf::Closure* done) override;
+  // Pages the engine KV journal for service recovery. Not a P/D handoff.
+  void GetKVCacheSnapshot(::google::protobuf::RpcController* controller,
+                          const proto::KVCacheSnapshotRequest* request,
+                          proto::KVCacheSnapshotPage* response,
+                          ::google::protobuf::Closure* done) override;
 
  private:
   using ChatHttpHandler = std::function<void(ClosureGuard&,
@@ -298,12 +315,16 @@ class APIService : public proto::XllmAPIService {
   bool do_sleep(const proto::MasterInfos& request, std::string* error_message);
   bool do_wakeup(const proto::MasterInfos& request, std::string* error_message);
 
+  std::unique_ptr<MultimodalPreprocessServiceImpl>
+      multimodal_preprocess_service_impl_;
   Master* master_;
+  api_service::HttpBearerAuthenticator http_auth_;
   ChatHttpHandler chat_completions_handler_;
   mutable std::shared_mutex masters_mutex_;
   std::unordered_map<std::string, Master*> masters_;
   std::unique_ptr<AnthropicServiceImpl> anthropic_service_impl_;
   std::unique_ptr<CompletionServiceImpl> completion_service_impl_;
+  std::unique_ptr<MMCompletionServiceImpl> mm_completion_service_impl_;
   std::unique_ptr<SampleServiceImpl> sample_service_impl_;
   std::unique_ptr<ChatServiceImpl> chat_service_impl_;
   std::unique_ptr<MMChatServiceImpl> mm_chat_service_impl_;

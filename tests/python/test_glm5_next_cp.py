@@ -24,6 +24,7 @@ import torch
 import torch.nn as nn
 
 from xllm.python.attention.backend import linear_state_checkpoint_stride  # noqa: E402
+from xllm.python.attention.kda_metadata import KdaMetadata, KdaMetadataBuilder
 from xllm.python.attention.kv_shard_layout import (  # noqa: E402
     localize_pool_write_block_table,
     replicate_pool_write_block_table,
@@ -31,6 +32,8 @@ from xllm.python.attention.kv_shard_layout import (  # noqa: E402
 from xllm.python.layers import moe_parallel
 from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.model_executor import cp_utils
+from xllm.python.model_executor.forward_context import ForwardContext, forward_context
+from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.models import glm5_next
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.glm5_next_kpool import read_pools
@@ -47,11 +50,7 @@ from xllm.python.models.glm5_next_kpool import read_pools
 # The stub is removed again after the imports below so the rest of the
 # pytest session sees the true absence -- including glm5_next's own
 # module-level reference: its try/except binds either the real module or
-# None, and leaving it bound to the stub would make
-# ``_load_compact_kpool_update_op``'s ``torch_npu is None`` capability
-# check falsely pass on hosts without torch_npu, driving far-away failures
-# in the Triton kpool loader. Restoring None keeps the fresh-process
-# semantics for every later collector in the same session.
+# None. Restore that binding so later tests retain fresh-process semantics.
 try:
     import torch_npu  # noqa: F401
 
@@ -357,7 +356,8 @@ def _patch_cp_gather(monkeypatch, remote_by_local: dict[tuple[object, ...], torc
     return gather
 
 
-def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch) -> None:
+@pytest.mark.parametrize("head_sharded", [False, True])
+def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch, head_sharded: bool) -> None:
     attention = glm5_next.Glm5NextKdaAttention.__new__(glm5_next.Glm5NextKdaAttention)
     nn.Module.__init__(attention)
     attention.layer_id = 0
@@ -367,12 +367,16 @@ def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch) -> Non
     attention.conv_dim = 3
     attention.num_heads_local = 1
     attention.tp = 1
+    # The config-channel switch (the ctor normally stores it from
+    # cfg.enable_kda_cp; the __new__-based stub pins it directly).
+    attention.use_cp_head_sharding = head_sharded
+    attention.enable_kda_cp = False
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (hidden.expand(-1, -1, 3), hidden, hidden, hidden),
         dim=-1,
     )
     attention.input_projection_sizes = (3, 1, 2)
-    attention.forget_gate = SimpleNamespace(raw_projection=lambda hidden: hidden.unsqueeze(-1) * 10)
+    attention.forget_gate = SimpleNamespace(f_b_proj=lambda hidden: hidden * 10)
     attention.g_b_proj = lambda hidden: hidden * 100
     attention._fg_b_weight = None
     attention.o_norm = MagicMock(side_effect=lambda core, gate: core + gate)
@@ -388,14 +392,16 @@ def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch) -> Non
     }
     gather = _patch_cp_gather(monkeypatch, remote_by_local)
 
+    reduce = MagicMock(side_effect=lambda value, **kwargs: value.mul_(2))
+    monkeypatch.setattr(glm5_next.distributed, "all_reduce_", reduce)
     backend = MagicMock()
-    backend.execute_linear.side_effect = lambda mixed_qkv, _beta, _layer, *, raw_gate_proj: (
+    backend.execute_linear.side_effect = lambda mixed_qkv, _beta, _layer, *, raw_gate_proj, cp_context=None: (
         mixed_qkv[:, :1].transpose(1, 2).unsqueeze(2)
     )
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend, cp_context=cp_context),
+        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend, cp_context=cp_context),
     ):
         output = attention(local_hidden, torch.tensor([[0, 3]], dtype=torch.int32), torch.tensor([[True, True]]))
 
@@ -406,9 +412,17 @@ def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch) -> Non
     torch.testing.assert_close(mixed_qkv, expected_hidden.view(1, 1, 4).expand(1, 3, 4))
     torch.testing.assert_close(raw_gate_proj, expected_hidden.view(1, 4, 1, 1) * 10)
     torch.testing.assert_close(beta, expected_hidden.view(1, 4, 1))
-    assert gather.call_count == 3
-    torch.testing.assert_close(attention.o_norm.call_args.args[1], local_hidden.unsqueeze(-1) * 100)
-    torch.testing.assert_close(output, torch.tensor([[[101.0], [404.0]]]))
+    assert gather.call_count == (1 if head_sharded else 3)
+    gate_hidden = expected_hidden.view(1, 4, 1) if head_sharded else local_hidden
+    torch.testing.assert_close(attention.o_norm.call_args.args[1], gate_hidden.unsqueeze(-1) * 100)
+    expected = torch.tensor([[[101.0], [404.0]]]) * (2 if head_sharded else 1)
+    torch.testing.assert_close(output, expected)
+    if head_sharded:
+        assert reduce.call_count == 1
+        assert reduce.call_args.kwargs == {"group_name": "cp"}
+        assert tuple(reduce.call_args.args[0].shape) == (1, 4, 1)
+    else:
+        reduce.assert_not_called()
 
 
 def test_kda_cp_one_keeps_full_postprocessing() -> None:
@@ -421,12 +435,16 @@ def test_kda_cp_one_keeps_full_postprocessing() -> None:
     attention.conv_dim = 3
     attention.num_heads_local = 1
     attention.tp = 1
+    # The config-channel switch (the ctor normally stores it from
+    # cfg.enable_kda_cp; the __new__-based stub pins it directly).
+    attention.use_cp_head_sharding = False
+    attention.enable_kda_cp = False
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (hidden.expand(-1, -1, 3), hidden, hidden, hidden),
         dim=-1,
     )
     attention.input_projection_sizes = (3, 1, 2)
-    attention.forget_gate = SimpleNamespace(raw_projection=lambda hidden: hidden.unsqueeze(-1) * 10)
+    attention.forget_gate = SimpleNamespace(f_b_proj=lambda hidden: hidden * 10)
     attention.g_b_proj = lambda hidden: hidden * 100
     attention._fg_b_weight = None
     attention.o_norm = MagicMock(side_effect=lambda core, gate: core + gate)
@@ -439,7 +457,7 @@ def test_kda_cp_one_keeps_full_postprocessing() -> None:
         patch.object(
             glm5_next,
             "get_forward_context_or_none",
-            return_value=SimpleNamespace(attention_backend=backend, cp_context=None),
+            return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend, cp_context=None),
         ),
         patch.object(glm5_next, "cp_merge_rows") as merge_rows,
         patch.object(glm5_next, "cp_shard_rows") as shard_rows,
@@ -518,6 +536,10 @@ def test_kda_cp_projects_only_local_rows_and_overwrites_padding(monkeypatch) -> 
     attention.conv_dim = 12
     attention.num_heads_local = 2
     attention.tp = 2
+    # The config-channel switch (the ctor normally stores it from
+    # cfg.enable_kda_cp; the __new__-based stub pins it directly).
+    attention.use_cp_head_sharding = False
+    attention.enable_kda_cp = False
     attention.input_projection_sizes = (12, 2, 4)
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (
@@ -551,7 +573,7 @@ def test_kda_cp_projects_only_local_rows_and_overwrites_padding(monkeypatch) -> 
         patch.object(
             glm5_next,
             "get_forward_context_or_none",
-            return_value=SimpleNamespace(attention_backend=backend, cp_context=cp_context),
+            return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend, cp_context=cp_context),
         ),
         patch.object(glm5_next, "cp_merge_rows", merge),
         patch.object(glm5_next.distributed, "all_reduce_", side_effect=compensate, create=True) as all_reduce,
@@ -577,6 +599,10 @@ def test_kda_pcp_eplv2_sp_masks_padding_before_reducing() -> None:
     attention.conv_dim = 12
     attention.num_heads_local = 2
     attention.input_projection_sizes = (12, 2, 4)
+    # The config-channel switch (the ctor normally stores it from
+    # cfg.enable_kda_cp; the __new__-based stub pins it directly).
+    attention.use_cp_head_sharding = False
+    attention.enable_kda_cp = False
     attention.cfg = SimpleNamespace(hidden_size=3)
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (
@@ -595,7 +621,9 @@ def test_kda_pcp_eplv2_sp_masks_padding_before_reducing() -> None:
         patch.object(
             glm5_next,
             "get_forward_context_or_none",
-            return_value=SimpleNamespace(attention_backend=backend, cp_context=_cp2_padded_context()),
+            return_value=SimpleNamespace(
+                layer_shared_cache={}, attention_backend=backend, cp_context=_cp2_padded_context()
+            ),
         ),
         patch.object(
             glm5_next, "cp_merge_rows", side_effect=[torch.ones(3, 12), torch.ones(3, 2, 2), torch.ones(3, 2)]
@@ -666,18 +694,11 @@ def test_mla_cp_one_keeps_full_postprocessing() -> None:
     torch.testing.assert_close(topk, torch.tensor([[[10]], [[20]], [[30]]], dtype=torch.int32))
 
 
-def test_mla_cp_projects_global_rows_and_reshards_output() -> None:
-    """The model-side CP row layout is partition-independent.
-
-    ``Glm5NextMlaAttention`` merges to the complete logical stream, runs the
-    indexer and every projection on those global rows, and reshards the
-    backend output. Only the attention backend partitions the query rows, so
-    the projection GEMMs keep ``M = the global token count`` exactly as in
-    the ``cp_size == 1`` path.
-    """
+def test_mla_cp_projects_local_queries_and_preserves_global_cache_inputs() -> None:
+    """Only Q-B and absorbed Q use local rows; cache/indexer inputs stay global."""
     indexer = MagicMock()
     global_topk = torch.arange(6, dtype=torch.int32).view(3, 1, 2)
-    indexer.select_qli.return_value = global_topk
+    indexer.select_qli.return_value = torch.cat((global_topk[:1], torch.zeros_like(global_topk[:1])))
     attention = _make_mla_attention(indexer)
     attention.hidden_size = 3
     attention.qk_nope_head_dim = 2
@@ -698,7 +719,7 @@ def test_mla_cp_projects_global_rows_and_reshards_output() -> None:
     global_attn_out = torch.arange(18, dtype=torch.float32).view(3, 2, 3)
     backend = MagicMock()
     backend.mla_index_context.return_value = object()
-    backend.execute_mla.return_value = global_attn_out
+    backend.execute_mla.return_value = torch.cat((global_attn_out[:1], torch.zeros_like(global_attn_out[:1])))
     merge = MagicMock(side_effect=[global_hidden.squeeze(0), global_positions.reshape(-1, 1)])
 
     def fake_shard(value: torch.Tensor, _ctx: object) -> torch.Tensor:
@@ -708,12 +729,13 @@ def test_mla_cp_projects_global_rows_and_reshards_output() -> None:
         return torch.cat([rows, padding], dim=0)
 
     shard = MagicMock(side_effect=fake_shard)
+    forward_context = SimpleNamespace(layer_shared_cache={}, cp_context=cp_context, attention_backend=backend)
 
     with (
         patch.object(
             glm5_next,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
+            return_value=forward_context,
         ),
         patch.object(glm5_next, "cp_merge_rows", merge),
         patch.object(glm5_next, "cp_shard_rows", shard),
@@ -725,26 +747,35 @@ def test_mla_cp_projects_global_rows_and_reshards_output() -> None:
             torch.tensor([[True, False]]),
         )
 
-    # Merge to global rows, then reshard: identical for either switch value.
+    # Merge to global rows, then reshard to CP-local layout.
     assert merge.call_count == 2
     assert indexer.select_qli.call_args.args[0].shape == (1, 3, 3)
     torch.testing.assert_close(indexer.select_qli.call_args.args[0], global_hidden)
-    assert backend.execute_mla.call_args.args[0].shape == (3, 2, 3)
+    assert backend.execute_mla.call_args.args[0].shape == (2, 2, 3)
     assert backend.execute_mla.call_args.args[2].shape == (3, 1, 3)
-    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], global_topk)
-    assert shard.call_count == 2
+    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], indexer.select_qli.return_value)
+    assert shard.call_count == 1
+    assert backend.execute_mla.call_args.kwargs["cp_local_output"] is True
+    assert backend.execute_mla.call_args.kwargs["cp_local_query"] is True
+    assert backend.execute_mla.call_args.kwargs["cp_local_topk"] is True
     assert attention.o_proj.input_shape == (2, 6)
+    global_mask = indexer.select_qli.call_args.args[3]
+    with (
+        patch.object(glm5_next, "get_forward_context_or_none", return_value=forward_context),
+        patch.object(torch.Tensor, "item", side_effect=AssertionError("CP mask must not synchronize")),
+    ):
+        assert glm5_next._kpool_attention_mask_all_valid(global_mask)
 
 
-def test_mla_pcp_eplv2_sp_masks_padding_before_reducing_and_returns_local_topk(monkeypatch) -> None:
+def test_mla_pcp_eplv2_sp_masks_padding_before_reducing_and_returns_local_topk() -> None:
     indexer = MagicMock()
     global_topk = torch.tensor([[[10]], [[20]], [[30]]], dtype=torch.int32)
-    indexer.select_qli.return_value = global_topk
+    indexer.select_qli.return_value = torch.cat((global_topk[:1], torch.zeros_like(global_topk[:1])))
     attention = _make_mla_attention(indexer)
     cp_context = _cp2_padded_context()
     backend = MagicMock()
     backend.mla_index_context.return_value = object()
-    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[22.0]], [[33.0]]])
+    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[0.0]]])
     merge = MagicMock(
         side_effect=[
             torch.tensor([[1.0], [2.0], [3.0]]),
@@ -755,7 +786,7 @@ def test_mla_pcp_eplv2_sp_masks_padding_before_reducing_and_returns_local_topk(m
         patch.object(
             glm5_next,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
+            return_value=SimpleNamespace(layer_shared_cache={}, cp_context=cp_context, attention_backend=backend),
         ),
         patch.object(glm5_next, "cp_merge_rows", merge),
         patch.object(
@@ -772,19 +803,13 @@ def test_mla_pcp_eplv2_sp_masks_padding_before_reducing_and_returns_local_topk(m
     torch.testing.assert_close(topk, torch.tensor([[[10]], [[0]]], dtype=torch.int32))
 
 
-def test_mla_cp_indexer_and_backend_receive_global_rows_for_each_rank(monkeypatch) -> None:
-    """MLA/DSA counterpart of the KDA rank-invariance test.
-
-    Under CP the model merges every rank up to the complete logical stream
-    before touching the indexer or the backend, so both ranks hand them the
-    *same* global rows. Every projection GEMM therefore runs with the global
-    batch shape on every rank, exactly as in the ``cp_size == 1`` path.
-    """
+def test_mla_cp_cache_inputs_are_global_and_queries_follow_each_rank(monkeypatch) -> None:
+    """Preserve global cache writes while selecting each rank's query rows."""
     indexer = MagicMock()
     indexer.select_qli.return_value = torch.zeros(4, 1, 1, dtype=torch.int32)
     backend = MagicMock()
     backend.mla_index_context.return_value = object()
-    backend.execute_mla.return_value = torch.zeros(4, 1, 1)
+    backend.execute_mla.return_value = torch.zeros(2, 1, 1)
     global_hidden = torch.tensor([[[1.0], [2.0], [3.0], [4.0]]])
     global_positions = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32)
 
@@ -802,10 +827,9 @@ def test_mla_cp_indexer_and_backend_receive_global_rows_for_each_rank(monkeypatc
             patch.object(
                 glm5_next,
                 "get_forward_context",
-                return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
+                return_value=SimpleNamespace(layer_shared_cache={}, cp_context=cp_context, attention_backend=backend),
             ),
             patch.object(glm5_next, "cp_merge_rows", merge),
-            patch.object(glm5_next, "cp_shard_rows", MagicMock(return_value=torch.zeros(2, 1, 1))),
         ):
             attention(local_hidden, local_positions, torch.tensor([[True, True]]))
         assert merge.call_count == 2
@@ -821,7 +845,10 @@ def test_mla_cp_indexer_and_backend_receive_global_rows_for_each_rank(monkeypatc
     for rank in (0, 1):
         torch.testing.assert_close(captured_by_rank[rank]["index_hidden_states"], global_hidden)
         torch.testing.assert_close(captured_by_rank[rank]["index_position_ids"], global_positions)
-        torch.testing.assert_close(captured_by_rank[rank]["q_latent"], global_hidden.reshape(4, 1, 1))
+        rows = torch.tensor([0, 3] if rank == 0 else [1, 2])
+        torch.testing.assert_close(
+            captured_by_rank[rank]["q_latent"], global_hidden.reshape(4, 1, 1).index_select(0, rows)
+        )
         torch.testing.assert_close(captured_by_rank[rank]["k_latent_3d"], global_hidden.reshape(4, 1, 1))
 
     # The two ranks are no longer fed different token rows: global means global.
@@ -831,16 +858,14 @@ def test_mla_cp_indexer_and_backend_receive_global_rows_for_each_rank(monkeypatc
     )
 
 
-def test_dsa_cp_full_indexer_uses_global_rows_and_reshards_topk(monkeypatch) -> None:
-    """A full-indexer DSA layer under CP merges to global rows first: the
-    indexer sees the complete logical stream, the MLA backend sees global
-    q/kv/topk (so its projections keep ``M = T_global``), and the returned
-    top-k is resharded to CP-local for the next shared-indexer layer.
+def test_dsa_cp_full_indexer_keeps_local_topk(monkeypatch) -> None:
+    """The indexer and cache see global rows while MLA queries stay local.
+    Top-k remains local for the next shared-indexer layer.
     ``previous_topk_indices`` is ignored because a full indexer recomputes.
     """
     indexer = MagicMock()
     global_topk = torch.tensor([[[10]], [[20]], [[30]], [[40]]], dtype=torch.int32)
-    indexer.select_qli.return_value = global_topk
+    indexer.select_qli.return_value = global_topk.index_select(0, torch.tensor([0, 3]))
     attention = _make_mla_attention(indexer)
     cp_context = _cp2_context(0)
     previous_topk = torch.tensor([[[50]], [[80]]], dtype=torch.int32)
@@ -848,13 +873,13 @@ def test_dsa_cp_full_indexer_uses_global_rows_and_reshards_topk(monkeypatch) -> 
     global_positions = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32)
     backend = MagicMock()
     backend.mla_index_context.return_value = object()
-    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[22.0]], [[33.0]], [[44.0]]])
+    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[44.0]]])
 
     with (
         patch.object(
             glm5_next,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
+            return_value=SimpleNamespace(layer_shared_cache={}, cp_context=cp_context, attention_backend=backend),
         ),
         patch.object(
             glm5_next,
@@ -876,38 +901,40 @@ def test_dsa_cp_full_indexer_uses_global_rows_and_reshards_topk(monkeypatch) -> 
 
     # Hidden + positions are merged; a full indexer never merges prev top-k.
     assert merge.call_count == 2
-    assert shard.call_count == 2
+    assert shard.call_count == 1
+    assert backend.execute_mla.call_args.kwargs["cp_local_output"] is True
+    assert backend.execute_mla.call_args.kwargs["cp_local_query"] is True
+    assert backend.execute_mla.call_args.kwargs["cp_local_topk"] is True
     index_args = indexer.select_qli.call_args.args
     torch.testing.assert_close(index_args[0], global_hidden)
     torch.testing.assert_close(index_args[1], global_hidden.reshape(4, 1))
     torch.testing.assert_close(index_args[2], global_positions)
     torch.testing.assert_close(index_args[3], torch.ones(1, 4, dtype=torch.bool))
-    torch.testing.assert_close(backend.execute_mla.call_args.args[0], global_hidden.reshape(4, 1, 1))
-    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], global_topk)
+    torch.testing.assert_close(
+        backend.execute_mla.call_args.args[0], global_hidden.reshape(4, 1, 1).index_select(0, torch.tensor([0, 3]))
+    )
+    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], indexer.select_qli.return_value)
     torch.testing.assert_close(output, torch.tensor([[11.0], [44.0]]))
     torch.testing.assert_close(topk, global_topk.index_select(0, torch.tensor([0, 3])))
 
 
-def test_dsa_cp_shared_indexer_merges_local_topk_back_to_global(monkeypatch) -> None:
+def test_dsa_cp_shared_indexer_reuses_local_topk(monkeypatch) -> None:
     """A shared-indexer DSA layer receives the preceding layer's CP-local top-k,
-    merges it (with hidden and positions) back to global rows, and hands the
-    global tensor to the backend. The returned top-k is resharded again for the
-    next shared layer.
+    passes it directly to the backend and retains it for the next shared layer.
     """
     attention = _make_mla_attention(None)
     cp_context = _cp2_context(0)
     local_topk = torch.tensor([[[10]], [[40]]], dtype=torch.int32)
-    global_topk = torch.tensor([[[10]], [[20]], [[30]], [[40]]], dtype=torch.int32)
     global_hidden = torch.tensor([[[1.0], [2.0], [3.0], [4.0]]])
     global_positions = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32)
     backend = MagicMock()
-    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[22.0]], [[33.0]], [[44.0]]])
+    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[44.0]]])
 
     with (
         patch.object(
             glm5_next,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
+            return_value=SimpleNamespace(layer_shared_cache={}, cp_context=cp_context, attention_backend=backend),
         ),
         patch.object(
             glm5_next,
@@ -916,7 +943,6 @@ def test_dsa_cp_shared_indexer_merges_local_topk_back_to_global(monkeypatch) -> 
                 side_effect=[
                     global_hidden.squeeze(0),
                     global_positions.reshape(-1, 1),
-                    global_topk.reshape(4, -1),
                 ]
             ),
         ) as merge,
@@ -933,8 +959,8 @@ def test_dsa_cp_shared_indexer_merges_local_topk_back_to_global(monkeypatch) -> 
             local_topk,
         )
 
-    assert merge.call_count == 3  # hidden + positions + the shared top-k
-    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], global_topk)
+    assert merge.call_count == 2  # hidden and positions; indices stay local
+    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], local_topk)
     torch.testing.assert_close(output, torch.tensor([[11.0], [44.0]]))
     torch.testing.assert_close(topk, local_topk)
 
@@ -959,8 +985,6 @@ def _make_simple_indexer() -> glm5_next.Glm5NextIndexer:
     indexer.index_kpool_compress = False
     indexer.index_kpool_always_select_tail = False
     indexer._uses_npu_compressed_tail = False
-    indexer._update_compact_kpool = None
-    indexer._compact_kpool_model_compatible = False
     indexer.softmax_scale = 1.0
     indexer.wq_b = nn.Linear(1, 1, bias=False)
     indexer.wk = nn.Linear(1, 1, bias=False)
@@ -969,7 +993,8 @@ def _make_simple_indexer() -> glm5_next.Glm5NextIndexer:
         with torch.no_grad():
             module.weight.fill_(1.0)
     indexer.k_norm = nn.Identity()
-    indexer.register_buffer("_wk_weights_weight", None, persistent=False)
+    indexer.register_buffer("_wk_weight", None, persistent=False)
+    indexer.register_buffer("_head_weight_f32", None, persistent=False)
     indexer.index_kpool_compress_ape = torch.zeros(1, 1)
     indexer.index_kpool_compress_gate = torch.zeros(1, 1)
     return indexer
@@ -1000,7 +1025,7 @@ def _index_context_recording(cp_context, recorded: dict[str, torch.Tensor]) -> S
     )
 
 
-def test_dsa_cp_indexer_writes_global_key_and_selects_global_query_rows(monkeypatch) -> None:
+def test_dsa_cp_indexer_writes_global_key_and_selects_global_query_rows() -> None:
     """The real ``Glm5NextIndexer.select_qli`` receives global rows under CP
     (the owning MLA layer merged them), so it must:
     (a) write the index cache in **global** token order with no extra gather,
@@ -1040,7 +1065,7 @@ def test_dsa_cp_indexer_writes_global_key_and_selects_global_query_rows(monkeypa
     assert topk.dtype == torch.int32
 
 
-def test_dsa_indexer_packs_global_rows_per_request_for_varlen_batch(monkeypatch) -> None:
+def test_dsa_indexer_packs_global_rows_per_request_for_varlen_batch() -> None:
     """The per-request query packing (``is_varlen`` branch of ``select_qli``)
     maps each request's **global** query rows to the right padded window slot,
     masks the pad rows, and gathers the surviving top-k rows back to the flat
@@ -1065,7 +1090,9 @@ def test_dsa_indexer_packs_global_rows_per_request_for_varlen_batch(monkeypatch)
     with patch.object(
         glm5_next,
         "get_forward_context",
-        return_value=SimpleNamespace(metadata=SimpleNamespace(q_cu_seq_lens=torch.tensor([0, 5, 7]))),
+        return_value=SimpleNamespace(
+            layer_shared_cache={}, metadata=SimpleNamespace(q_cu_seq_lens=torch.tensor([0, 5, 7]))
+        ),
     ):
         topk = indexer.select_qli(
             hidden_states=hidden,
@@ -1442,7 +1469,7 @@ def test_kda_cp_backend_inputs_are_identical_regardless_of_local_rank(monkeypatc
         with patch.object(
             glm5_next,
             "get_forward_context_or_none",
-            return_value=SimpleNamespace(attention_backend=backend, cp_context=cp_context),
+            return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend, cp_context=cp_context),
         ):
             attention(local_hidden, torch.tensor([[0, 3]], dtype=torch.int32), torch.tensor([[True, True]]))
         mixed_qkv, beta, layer = backend.execute_linear.call_args.args
@@ -1522,7 +1549,7 @@ def test_mla_cp_backend_inputs_are_identical_regardless_of_local_rank(monkeypatc
     indexer.select_qli.return_value = torch.zeros(4, 1, 1, dtype=torch.int32)
     backend = MagicMock()
     backend.mla_index_context.return_value = object()
-    backend.execute_mla.return_value = torch.zeros(4, 1, 1)
+    backend.execute_mla.return_value = torch.zeros(2, 1, 1)
 
     captured_by_rank: dict[int, dict[str, torch.Tensor]] = {}
     for rank, local_hidden, local_positions in (
@@ -1536,7 +1563,7 @@ def test_mla_cp_backend_inputs_are_identical_regardless_of_local_rank(monkeypatc
         with patch.object(
             glm5_next,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
+            return_value=SimpleNamespace(layer_shared_cache={}, cp_context=cp_context, attention_backend=backend),
         ):
             attention(local_hidden, local_positions, torch.tensor([[True, True]]))
         index_args = indexer.select_qli.call_args.args
@@ -1549,8 +1576,10 @@ def test_mla_cp_backend_inputs_are_identical_regardless_of_local_rank(monkeypatc
         }
 
     assert gather.call_count == 4
-    for key in ("index_hidden_states", "index_position_ids", "q_latent", "k_latent_3d"):
+    for key in ("index_hidden_states", "index_position_ids", "k_latent_3d"):
         torch.testing.assert_close(captured_by_rank[0][key], captured_by_rank[1][key])
+    torch.testing.assert_close(captured_by_rank[0]["q_latent"].reshape(-1), hidden_r0.reshape(-1))
+    torch.testing.assert_close(captured_by_rank[1]["q_latent"].reshape(-1), hidden_r1.reshape(-1))
     expected_hidden = torch.tensor([1.0, 2.0, 3.0, 4.0])
     torch.testing.assert_close(captured_by_rank[0]["index_hidden_states"].reshape(-1), expected_hidden)
     torch.testing.assert_close(captured_by_rank[0]["k_latent_3d"].reshape(-1), expected_hidden)
@@ -1597,7 +1626,7 @@ def test_kda_cp_prefill_to_decode_handoff_matches_noncp_baseline(monkeypatch, ca
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_baseline, cp_context=None),
+        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend_baseline, cp_context=None),
     ):
         attention_baseline(
             torch.tensor([[[1.0], [2.0], [3.0], [4.0]]]),
@@ -1756,12 +1785,16 @@ def _make_kda_attention_for_cross_rank_test() -> glm5_next.Glm5NextKdaAttention:
     attention.conv_dim = 3
     attention.num_heads_local = 1
     attention.tp = 1
+    # The config-channel switch (the ctor normally stores it from
+    # cfg.enable_kda_cp; the __new__-based stub pins it directly).
+    attention.use_cp_head_sharding = False
+    attention.enable_kda_cp = False
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (hidden.expand(-1, -1, 3), hidden, hidden, hidden),
         dim=-1,
     )
     attention.input_projection_sizes = (3, 1, 2)
-    attention.forget_gate = SimpleNamespace(raw_projection=lambda hidden: hidden.unsqueeze(-1) * 10)
+    attention.forget_gate = SimpleNamespace(f_b_proj=lambda hidden: hidden * 10)
     attention.g_b_proj = lambda hidden: hidden * 100
     attention._fg_b_weight = None
     attention.o_norm = MagicMock(side_effect=lambda core, gate: core + gate)
@@ -1772,7 +1805,7 @@ def _make_kda_attention_for_cross_rank_test() -> glm5_next.Glm5NextKdaAttention:
 def _make_kda_attention_for_handoff_test() -> glm5_next.Glm5NextKdaAttention:
     """Real ``Glm5NextKdaAttention`` driven through the real backend, unlike
     ``_make_kda_attention_for_cross_rank_test`` (mocked backend). Needs a real
-    ``forget_gate`` (``raw_projection``/``gate_from_raw``) and conv weights
+    ``forget_gate`` (``f_b_proj``/``gate_from_raw``) and conv weights
     because ``execute_linear`` calls them for real."""
     attention = glm5_next.Glm5NextKdaAttention.__new__(glm5_next.Glm5NextKdaAttention)
     nn.Module.__init__(attention)
@@ -1786,13 +1819,17 @@ def _make_kda_attention_for_handoff_test() -> glm5_next.Glm5NextKdaAttention:
     attention.activation = "identity"
     attention.num_heads_local = 1
     attention.tp = 1
+    # The config-channel switch (the ctor normally stores it from
+    # cfg.enable_kda_cp; the __new__-based stub pins it directly).
+    attention.use_cp_head_sharding = False
+    attention.enable_kda_cp = False
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (hidden.expand(-1, -1, 3), hidden, hidden, hidden),
         dim=-1,
     )
     attention.input_projection_sizes = (3, 1, 2)
     attention.forget_gate = SimpleNamespace(
-        raw_projection=lambda hidden: hidden.unsqueeze(-1),
+        f_b_proj=lambda hidden: hidden,
         safe_gate_lower_bound=None,
         gate_from_raw=lambda raw: -0.5 * torch.sigmoid(raw),
     )
@@ -1847,9 +1884,6 @@ def _kda_backend_with_cache(conv_cache: torch.Tensor, ssm_cache: torch.Tensor) -
     backend._kv_caches = [LayerCache(key=None, value=None, conv=conv_cache, ssm=ssm_cache)]
     backend._metadata = None
     backend._kda_verify_width = 1
-    # The spec-verify state prep reads this unconditionally; the
-    # object.__new__ construction above bypasses __init__, so initialize it
-    # here like a real backend would from the cache geometry.
     backend._linear_state_checkpoint_stride = linear_state_checkpoint_stride(conv_cache, ssm_cache)
     return backend
 
@@ -1891,7 +1925,7 @@ def _install_kda_reference_kernels(monkeypatch) -> None:
     module.
 
     Also stubs ``kernels.causal_conv1d_update_v2`` (used only by
-    ``_spec_verify_v3``'s framework-managed conv checkpoints) with an identity
+    ``_spec_verify``'s framework-managed conv checkpoints) with an identity
     passthrough, following ``test_glm53_linear_state_io.py``'s
     ``kda_test_environment`` convention: no CPU reference for that native op
     exists, and both the CP and non-CP sides of every comparison below go
@@ -2004,12 +2038,16 @@ def _index_writer_with_attend_all_topk(
     arguments such as the CP ``query_rows`` row plan are accepted and
     ignored, matching the real signature's defaults.
     """
-    del qr, attention_mask, kwargs
+    del qr, attention_mask
     num_tokens = hidden_states.shape[0] * hidden_states.shape[1]
     packed = hidden_states.reshape(num_tokens, -1) * 1000  # distinguishable from raw hidden values
     ctx.update_index_cache(packed, None)
     kv_len = int(ctx.actual_seq_kv.reshape(-1)[-1].item())
-    return torch.arange(kv_len, dtype=torch.int32).view(1, 1, -1).expand(num_tokens, 1, -1)
+    topk = torch.arange(kv_len, dtype=torch.int32).view(1, 1, -1).expand(num_tokens, 1, -1)
+    if kwargs.get("cp_local_output", False):
+        context = glm5_next.get_forward_context().cp_context
+        return glm5_next.cp_shard_rows(topk.reshape(num_tokens, -1), context).unsqueeze(1)
+    return topk
 
 
 def _run_kda_cp_rank_prefill(
@@ -2037,7 +2075,7 @@ def _run_kda_cp_rank_prefill(
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend, cp_context=cp_context),
+        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend, cp_context=cp_context),
     ):
         attention(local_hidden, local_positions, torch.tensor([[True, True]]))
 
@@ -2054,7 +2092,7 @@ def _run_kda_decode_step(
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend, cp_context=None),
+        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend, cp_context=None),
     ):
         return attention(
             torch.tensor([[[5.0]]]), torch.tensor([[4]], dtype=torch.int32), torch.ones(1, 1, dtype=torch.bool)
@@ -2063,6 +2101,7 @@ def _run_kda_decode_step(
 
 def _mla_handoff_backend(nope_cache: torch.Tensor, index_cache: torch.Tensor) -> NpuPagedAttentionBackend:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend._prefix_bidir_enabled = False
     backend._kv_caches = [LayerCache(key=nope_cache, value=None, index=index_cache)]
     backend._metadata = None
     backend._is_mla = True
@@ -2070,11 +2109,13 @@ def _mla_handoff_backend(nope_cache: torch.Tensor, index_cache: torch.Tensor) ->
     backend.scale = 1.0
     backend._block_table_i32 = None
     backend._mla_quant_indexer_metadata = {}
+    backend._mla_cp_quant_indexer_metadata = {}
     backend._graph_workspace = None
     backend._graph_outputs = {}
     backend._graph_lses = {}
     backend._page_size = _MLA_HANDOFF_BLOCK_SIZE
     backend._kpool_cache_triton_compatible = (False,)
+    backend._device_only_decode_inputs = False
     # ``prepare`` reads these two regardless of the metadata shape; the XFIA
     # decode fast path stays off and no KDA speculative checkpointing runs.
     backend._use_xfia_decode = False
@@ -2216,12 +2257,12 @@ def _run_mla_cp_rank_prefill(
         patch.object(
             glm5_next,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
+            return_value=SimpleNamespace(layer_shared_cache={}, cp_context=cp_context, attention_backend=backend),
         ),
         patch.object(
             npu_paged_attention_module,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
+            return_value=SimpleNamespace(layer_shared_cache={}, cp_context=cp_context, attention_backend=backend),
         ),
     ):
         attention(local_hidden, local_positions, torch.tensor([[True, True]]))
@@ -2334,8 +2375,6 @@ def _make_compressed_indexer() -> glm5_next.Glm5NextIndexer:
     indexer.index_kpool_compress = True
     indexer.index_kpool_always_select_tail = True
     indexer._uses_npu_compressed_tail = True
-    indexer._update_compact_kpool = None
-    indexer._compact_kpool_model_compatible = False
     indexer.index_kpool_compress_ape = torch.zeros(2, 1)
     return indexer
 
@@ -2591,6 +2630,7 @@ def _cp2_chunk_context(rank: int) -> SimpleNamespace:
         shard_index=shard_index,
         shard_gather_index=shard_gather_index,
         shard_valid_mask=torch.tensor([True, False]),
+        query_index=torch.tensor([0], dtype=torch.int64),
         restore_index=torch.tensor([0, 2], dtype=torch.int64),
     )
 
@@ -2645,7 +2685,7 @@ def _run_kda_cp_rank_chunk(
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend, cp_context=cp_context),
+        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend, cp_context=cp_context),
     ):
         attention(local_hidden, local_positions, torch.tensor([[True, False]]))
 
@@ -2670,6 +2710,40 @@ def _spec_verify_metadata(num_seqs: int, rows_per_seq: int) -> SimpleNamespace:
         q_cu_seq_lens=torch.arange(0, num_seqs * rows_per_seq + 1, rows_per_seq, dtype=torch.int32),
         kv_seq_lens=None,
         expanded_decode_metadata=None,
+    )
+
+
+def _spec_verify_context(
+    backend: NpuPagedAttentionBackend,
+    num_seqs: int,
+    width: int,
+    cp_context: cp_utils.CpContext | None = None,
+) -> ForwardContext:
+    metadata = _spec_verify_metadata(num_seqs, width)
+    backend._metadata = metadata
+    builder = KdaMetadataBuilder()
+    builder.bind_layer_caches(backend._kv_caches)
+    tokens = torch.zeros(num_seqs * width, dtype=torch.int32)
+    batch = InputBatch(
+        input_ids=tokens,
+        positions=tokens,
+        num_reqs=num_seqs,
+        num_tokens=tokens.numel(),
+        num_tokens_after_padding=tokens.numel(),
+        num_scheduled_tokens=(width,) * num_seqs,
+        num_computed_tokens=(),
+        query_start_loc=tuple(range(0, tokens.numel() + 1, width)),
+        is_prefilling=(False,) * num_seqs,
+        is_padding=None,
+        is_dummy=False,
+    )
+    return ForwardContext(
+        backend,
+        tokens.device,
+        metadata,
+        backend._kv_caches,
+        execution_contexts={KdaMetadata: builder.build(batch, metadata)},
+        cp_context=cp_context,
     )
 
 
@@ -2698,7 +2772,7 @@ def test_kda_cp_chunked_prefill_matches_noncp_nonchunked_baseline(monkeypatch, c
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_baseline, cp_context=None),
+        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend_baseline, cp_context=None),
     ):
         attention_baseline(
             torch.tensor([[[1.0], [2.0], [3.0], [4.0]]]),
@@ -2749,14 +2823,14 @@ def test_kda_cp_chunked_prefill_matches_noncp_nonchunked_baseline(monkeypatch, c
 
 
 # ---------------------------------------------------------------------------
-# B6 (implement.md): _spec_verify_v3's ephemeral multi-slot scratch-buffer
-# mechanism under CP -- see
+# B6 (implement.md): _spec_verify's framework-owned checkpoint updates
+# under CP -- see
 # research/b6-spec-verify-v3-cp-safety.md for the full trace. This test
-# drives the real dispatch into ``_spec_verify_v3`` (num_seqs=2,
+# drives the real dispatch into ``_spec_verify`` (num_seqs=2,
 # rows_per_seq=2 -- DFlash2's own "bonus + 1 draft token" verify-block
 # shape) under cp_size=2, and asserts the resulting conv_cache/ssm_cache and
 # attention output exactly match a cp_size=1 baseline for the same 4-token
-# verify batch, proving the ephemeral pool's sequence-major-contiguous-block
+# verify batch, proving the checkpoint path's sequence-major-contiguous-block
 # assumption survives a real cp_merge_rows restore.
 # ---------------------------------------------------------------------------
 
@@ -2776,7 +2850,7 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     real ``AuxHiddenCapture.capture_layer`` call, per B1) writes a KDA
     checkpoint into slot 0. Step 2 (spec-verify, 1 sequence, 2 verify rows
     [5.0, 6.0] = bonus + 1 draft token, num_accepted_tokens=1) resumes slot
-    0's checkpoint through ``_spec_verify_v3``.
+    0's checkpoint through ``_spec_verify``.
     """
     del causal_conv1d_reference
     _install_kda_reference_kernels(monkeypatch)
@@ -2784,7 +2858,7 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     # ---- Baseline: plain cp_size=1, both steps, single shared cache slot. ----
     # Same framework-managed checkpoint layout as B6 above: conv capacity 2
     # (conv_state_len + 2 verify rows - 1) and stride-2 ssm rows per slot, so
-    # step 2's ``_spec_verify_v3`` has room for its 2-row verify block.
+    # step 2's ``_spec_verify`` has room for its 2-row verify block.
     conv_cache_baseline = torch.zeros(1, 2, 3, dtype=torch.float32)
     ssm_cache_baseline = torch.zeros(2, 1, 1, 1, dtype=torch.float32)
     backend_baseline = _kda_backend_with_cache(conv_cache_baseline, ssm_cache_baseline)
@@ -2794,7 +2868,7 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_baseline, cp_context=None),
+        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend_baseline, cp_context=None),
     ):
         baseline_prefill_output = attention_baseline(
             torch.tensor([[[1.0], [2.0], [3.0], [4.0]]]),
@@ -2805,14 +2879,7 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     # only captured layer, so the buffer equals the (untransformed) output.
     baseline_aux_hidden = baseline_prefill_output.reshape(-1, 1).clone()
 
-    backend_baseline._kda_verify_width = 2
-    backend_baseline._metadata = _spec_verify_metadata(1, 2)
-    backend_baseline._prepare_speculative_ssm_state_indices(backend_baseline._metadata, graph_mode=False)
-    with patch.object(
-        glm5_next,
-        "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_baseline, cp_context=None),
-    ):
+    with forward_context(_spec_verify_context(backend_baseline, 1, 2)):
         attention_baseline(
             torch.tensor([[[5.0], [6.0]]]),
             torch.tensor([[4, 5]], dtype=torch.int32),
@@ -2837,7 +2904,7 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_cp, cp_context=_cp2_context(0)),
+        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend_cp, cp_context=_cp2_context(0)),
     ):
         cp_prefill_output_rank0 = attention_cp_rank0(
             torch.tensor([[[1.0], [4.0]]]),
@@ -2859,7 +2926,9 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     with patch.object(
         glm5_next,
         "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_rank1, cp_context=_cp2_context(1)),
+        return_value=SimpleNamespace(
+            layer_shared_cache={}, attention_backend=backend_rank1, cp_context=_cp2_context(1)
+        ),
     ):
         cp_prefill_output_rank1 = attention_cp_rank1(
             torch.tensor([[[2.0], [3.0]]]),
@@ -2886,19 +2955,12 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     # owns global row 0 (bonus, real) + a padding row, rank 1 owns global
     # row 1 (draft, real) + a padding row. Gathered rank-major order is
     # therefore 4 rows: [rank0_real, rank0_pad, rank1_real, rank1_pad].
-    backend_cp._kda_verify_width = 2
-    backend_cp._metadata = _spec_verify_metadata(1, 2)
-    backend_cp._prepare_speculative_ssm_state_indices(backend_cp._metadata, graph_mode=False)
     gathered_mixed_qkv_v2 = torch.tensor([[5.0, 5.0, 5.0], [0.0, 0.0, 0.0], [6.0, 6.0, 6.0], [0.0, 0.0, 0.0]])
     gathered_g_raw_v2 = torch.tensor([[[5.0]], [[0.0]], [[6.0]], [[0.0]]])
     gathered_beta_v2 = torch.tensor([[5.0], [0.0], [6.0], [0.0]])  # raw pre-sigmoid beta (see _run_kda_cp_rank_chunk)
     gather_step2 = MagicMock(side_effect=[gathered_mixed_qkv_v2, gathered_g_raw_v2, gathered_beta_v2])
     monkeypatch.setattr(glm5_next.distributed, "all_gather", gather_step2, raising=False)
-    with patch.object(
-        glm5_next,
-        "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_cp, cp_context=_cp2_chunk_context(0)),
-    ):
+    with forward_context(_spec_verify_context(backend_cp, 1, 2, _cp2_chunk_context(0))):
         cp_verify_output = attention_cp_rank0(
             torch.tensor([[[5.0], [0.0]]]),
             torch.tensor([[4, 0]], dtype=torch.int32),
@@ -2914,7 +2976,7 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     # fixture (``_make_kda_attention_for_handoff_test``) uses
     # ``conv_kernel_size=2`` => ``conv_state_len=1``, a single-row conv
     # history. Because both the CP and non-CP baseline calls in this test
-    # route through the *identical* ``execute_linear``/``_spec_verify_v3``
+    # route through the *identical* ``execute_linear``/``_spec_verify``
     # production code once their inputs are merged back to global row order,
     # a bug injected into that shared code (e.g. dropping the conv-state
     # checkpoint write between step 1 and step 2) corrupts both sides
@@ -2939,8 +3001,8 @@ def test_kda_cp_dflash2_prefill_capture_then_spec_verify_matches_noncp_baseline(
     del cp_verify_output  # shape/content already covered by B6's dedicated test
 
 
-def test_kda_cp_spec_verify_v3_matches_noncp_baseline(monkeypatch, causal_conv1d_reference) -> None:
-    """B6: a real cp_size=2 dispatch into ``_spec_verify_v3`` (2 sequences,
+def test_kda_cp_spec_verify_matches_noncp_baseline(monkeypatch, causal_conv1d_reference) -> None:
+    """B6: a real cp_size=2 dispatch into ``_spec_verify`` (2 sequences,
     2 verify rows each -- DFlash2's bonus+1-draft-token shape) must produce
     the same final ``conv_cache``/``ssm_cache`` and the same rank-0-local
     attention output as a plain cp_size=1 baseline over the same 4-token
@@ -2968,15 +3030,8 @@ def test_kda_cp_spec_verify_v3_matches_noncp_baseline(monkeypatch, causal_conv1d
     conv_cache_baseline = torch.zeros(2, 2, 3, dtype=torch.float32)
     ssm_cache_baseline = torch.zeros(4, 1, 1, 1, dtype=torch.float32)
     backend_baseline = _kda_backend_with_cache(conv_cache_baseline, ssm_cache_baseline)
-    backend_baseline._kda_verify_width = rows_per_seq
-    backend_baseline._metadata = _spec_verify_metadata(num_seqs, rows_per_seq)
-    backend_baseline._prepare_speculative_ssm_state_indices(backend_baseline._metadata, graph_mode=False)
     attention_baseline = _make_kda_attention_for_handoff_test()
-    with patch.object(
-        glm5_next,
-        "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_baseline, cp_context=None),
-    ):
+    with forward_context(_spec_verify_context(backend_baseline, num_seqs, rows_per_seq)):
         baseline_output = attention_baseline(
             torch.tensor([[[1.0], [2.0], [3.0], [4.0]]]),
             torch.tensor([[0, 1, 2, 3]], dtype=torch.int32),
@@ -2995,17 +3050,10 @@ def test_kda_cp_spec_verify_v3_matches_noncp_baseline(monkeypatch, causal_conv1d
     conv_cache_rank0 = torch.zeros(2, 2, 3, dtype=torch.float32)
     ssm_cache_rank0 = torch.zeros(4, 1, 1, 1, dtype=torch.float32)
     backend_cp = _kda_backend_with_cache(conv_cache_rank0, ssm_cache_rank0)
-    backend_cp._kda_verify_width = rows_per_seq
-    backend_cp._metadata = _spec_verify_metadata(num_seqs, rows_per_seq)
-    backend_cp._prepare_speculative_ssm_state_indices(backend_cp._metadata, graph_mode=False)
     attention_cp = _make_kda_attention_for_handoff_test()
     cp_context = _cp2_context(0)
     monkeypatch.setattr(glm5_next.distributed, "all_gather", gather, raising=False)
-    with patch.object(
-        glm5_next,
-        "get_forward_context_or_none",
-        return_value=SimpleNamespace(attention_backend=backend_cp, cp_context=cp_context),
-    ):
+    with forward_context(_spec_verify_context(backend_cp, num_seqs, rows_per_seq, cp_context)):
         cp_output = attention_cp(
             torch.tensor([[[1.0], [4.0]]]),
             torch.tensor([[0, 3]], dtype=torch.int32),
@@ -3014,8 +3062,7 @@ def test_kda_cp_spec_verify_v3_matches_noncp_baseline(monkeypatch, causal_conv1d
 
     # Per design.md §2.2/R3, rank 0's post-verify cache is what a cp_size=1
     # continuation actually reads; it must exactly match the non-CP
-    # baseline's -- proving _spec_verify_v3's ephemeral-pool computation and
-    # final persistent write are unaffected by the CP shard/merge cycle.
+    # baseline's -- proving _spec_verify's computation and checkpoint updates are unaffected by the CP shard/merge cycle.
     torch.testing.assert_close(conv_cache_rank0, conv_cache_baseline_post)
     torch.testing.assert_close(ssm_cache_rank0, ssm_cache_baseline_post)
 
@@ -3040,7 +3087,7 @@ def test_kda_cp_spec_verify_v3_matches_noncp_baseline(monkeypatch, causal_conv1d
 # cycle depends on: (1) a CP-Prefill that captures the aux-hidden buffer
 # (the draft's input, per B1) and writes the KDA linear-state checkpoint,
 # immediately followed by (2) a CP spec-verify call that reads and extends
-# that exact checkpoint through the real ``_spec_verify_v3`` path (B6) --
+# that exact checkpoint through the real ``_spec_verify`` path (B6) --
 # both steps driven through the real (unmocked) ``Glm5NextKdaAttention``/
 # ``execute_linear``, with only the innermost NPU-only kernels replaced by
 # the same deterministic CPU references every other test in this file uses.

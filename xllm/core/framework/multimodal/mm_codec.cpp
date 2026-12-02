@@ -13,11 +13,12 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include "mm_codec.h"
+#include "core/framework/multimodal/mm_codec.h"
 
 #include <algorithm>
 #include <cmath>
-#include <mutex>
+#include <limits>
+#include <string_view>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -29,9 +30,158 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "core/framework/multimodal/mm_batch_data.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
+namespace {
+constexpr size_t kMaxImageBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxImageHeaderBytes = 16 * 1024;
+constexpr size_t kDataUrlOverheadBytes = 256;
+constexpr size_t kMaxHeaderCount = 32;
+
+bool valid_remote_image(
+    std::string_view url,
+    size_t byte_count,
+    const std::vector<std::pair<std::string_view, std::string_view>>& headers) {
+  if (byte_count > kMaxImageBytes ||
+      url.size() > ((kMaxImageBytes + 2) / 3) * 4 + kDataUrlOverheadBytes) {
+    return false;
+  }
+  if (headers.size() > kMaxHeaderCount) {
+    return false;
+  }
+  size_t header_bytes = 0;
+  for (const auto& [key, value] : headers) {
+    header_bytes += key.size() + value.size();
+    if (key.empty() || key.find_first_of("\r\n:") != std::string_view::npos ||
+        value.find_first_of("\r\n") != std::string_view::npos) {
+      return false;
+    }
+  }
+  if (header_bytes > kMaxImageHeaderBytes) {
+    return false;
+  }
+  if (byte_count == 0 && url.substr(0, 7) != "http://" &&
+      url.substr(0, 8) != "https://" && url.substr(0, 11) != "data:image/") {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+Status decode_media_input(const proto::MMInputData& source,
+                          MMContent& content) {
+  const std::string& type = source.type();
+  ImageURL url;
+  if (type == "image_url" && source.has_image_url()) {
+    url.url = source.image_url().url();
+    for (const auto& [key, value] : source.image_url().headers()) {
+      url.headers.emplace(key, value);
+    }
+  } else if (type == "video_url" && source.has_video_url()) {
+    url.url = source.video_url().url();
+    for (const auto& [key, value] : source.video_url().headers()) {
+      url.headers.emplace(key, value);
+    }
+  } else if (type == "audio_url" && source.has_audio_url()) {
+    url.url = source.audio_url().url();
+    for (const auto& [key, value] : source.audio_url().headers()) {
+      url.headers.emplace(key, value);
+    }
+  } else {
+    return {StatusCode::INVALID_ARGUMENT, "Missing Native media source"};
+  }
+  ImageURL validated = url;
+  const std::string prefix = type == "video_url"   ? "data:video/"
+                             : type == "audio_url" ? "data:audio/"
+                                                   : "data:image/";
+  if (url.url.rfind("data:", 0) == 0) {
+    if (url.url.rfind(prefix, 0) != 0) {
+      return {StatusCode::INVALID_ARGUMENT, "Mismatched media data URL"};
+    }
+    validated.url.replace(0, prefix.size(), "data:image/");
+  }
+  std::vector<std::pair<std::string_view, std::string_view>> headers;
+  headers.reserve(validated.headers.size());
+  for (const auto& [key, value] : validated.headers) {
+    headers.emplace_back(key, value);
+  }
+  if (!valid_remote_image(validated.url, 0, headers)) {
+    return {StatusCode::INVALID_ARGUMENT, "Invalid bounded media source"};
+  }
+  content.type = type;
+  content.image_url = url;
+  content.video_url = {url.url, url.headers};
+  content.audio_url = {url.url, url.headers};
+  return {};
+}
+
+bool valid_image_media_input(const proto::ImageMediaInput& image) {
+  if (image.headers_size() > kMaxHeaderCount ||
+      image.content_case() == proto::ImageMediaInput::CONTENT_NOT_SET ||
+      (image.has_data() && image.data().empty())) {
+    return false;
+  }
+  std::vector<std::pair<std::string_view, std::string_view>> headers;
+  headers.reserve(image.headers_size());
+  for (const auto& [key, value] : image.headers()) {
+    headers.emplace_back(key, value);
+  }
+  return valid_remote_image(image.url(), image.data().size(), headers);
+}
+
+Status decode_image_media_input(const proto::ImageMediaInput& image,
+                                MMContent& content,
+                                std::string& payload) {
+  if (!valid_image_media_input(image)) {
+    return {StatusCode::INVALID_ARGUMENT, "Invalid image input"};
+  }
+  content.type = "image_url";
+  auto& url = content.image_url;
+  url.url = image.url();
+  if (image.has_data()) {
+    url.url = "data:image/jpeg;binary," + std::to_string(payload.size()) + "," +
+              std::to_string(image.data().size());
+    payload.append(image.data());
+  }
+  url.headers.clear();
+  url.headers.reserve(image.headers_size());
+  for (const auto& [key, value] : image.headers()) {
+    url.headers.emplace(key, value);
+  }
+  return {};
+}
+
+Status decode_prepared_multimodal_input(const proto::MultimodalPrompt& prompt,
+                                        PreparedMultimodalInput& output) {
+  PreparedMultimodalInput input;
+  input.token_ids.assign(prompt.token_ids().begin(), prompt.token_ids().end());
+  proto::MMDataEntry metadata = prompt.mm_data();
+  for (auto& item : *metadata.mutable_items()) {
+    item.mutable_state()->clear_mm_token_mask();
+  }
+  auto decoded = proto_to_mmdata_entry(metadata);
+  if (!decoded) {
+    return {StatusCode::INVALID_ARGUMENT, "Invalid prepared media metadata"};
+  }
+  input.metadata = std::move(*decoded);
+  if (!prompt.prompt_text().empty()) {
+    input.prompt = prompt.prompt_text();
+  }
+  input.media.reserve(prompt.sources_size());
+  for (const auto& source : prompt.sources()) {
+    MMContent content("text", "");
+    Status status = decode_media_input(source.media(), content);
+    if (!status.ok()) {
+      return status;
+    }
+    input.media.emplace_back(std::move(content));
+  }
+  output = std::move(input);
+  return {};
+}
 
 namespace {
 
@@ -333,6 +483,16 @@ class MemoryVideoReader : public MemoryMediaReader {
   }
 
   bool handle_frame(AVFrame* f) override {
+    if (rgb_frame_ &&
+        (rgb_frame_->width != f->width || rgb_frame_->height != f->height)) {
+      LOG(ERROR) << "Video frame " << frames_.size() + 1 << " has dimensions "
+                 << f->width << "x" << f->height << ", expected "
+                 << rgb_frame_->width << "x" << rgb_frame_->height
+                 << " (width x height). All video frames must have the same "
+                    "dimensions.";
+      return false;
+    }
+
     // init colorspace converter once based on first frame
     if (!sws_ctx_) {
       sws_ctx_ = sws_getContext(f->width,
@@ -560,19 +720,19 @@ class MemoryAudioReader : public MemoryMediaReader {
   std::vector<float> pcm_;
 };
 
-bool OpenCVImageDecoder::decode(std::string_view raw_data, torch::Tensor& t) {
-  static std::once_flag opencv_threads_init_once;
-  std::call_once(opencv_threads_init_once, []() {
-    // MMInputTransfer already parallelizes across images with its own
-    // ThreadPool; keep per-image OpenCV calls single-threaded to prevent
-    // nested thread-pool explosion and CPU oversubscription.
-    cv::setNumThreads(1);
-  });
-  cv::Mat buffer(1, raw_data.size(), CV_8UC1, (void*)raw_data.data());
-  if (raw_data.empty()) {
-    LOG(ERROR) << "opencv image decode got empty data";
+bool OpenCVImageDecoder::decode(std::string_view raw_data,
+                                torch::Tensor& t,
+                                bool preserve_alpha) {
+  if (raw_data.empty() ||
+      raw_data.size() >
+          static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    LOG(ERROR) << "opencv image decode got empty or oversized data";
     return false;
   }
+  cv::Mat buffer(1,
+                 static_cast<int32_t>(raw_data.size()),
+                 CV_8UC1,
+                 const_cast<char*>(raw_data.data()));
   cv::Mat image = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
   if (image.empty()) {
     LOG(INFO) << "opencv image decode failed";
@@ -580,11 +740,28 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data, torch::Tensor& t) {
   }
 
   cv::Mat rgb_image;
-  convert_decoded_image_to_rgb(image, rgb_image);
+  if (preserve_alpha) {
+    if (image.channels() == 4) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_BGRA2RGBA);
+    } else if (image.channels() == 3) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_BGR2RGBA);
+    } else if (image.channels() == 1) {
+      cv::cvtColor(image, rgb_image, cv::COLOR_GRAY2RGBA);
+    } else {
+      LOG(ERROR) << "Unsupported image channel count: " << image.channels();
+      return false;
+    }
+    if (rgb_image.depth() != CV_8U) {
+      LOG(ERROR) << "RGBA DiT inputs currently require 8-bit pixels";
+      return false;
+    }
+  } else {
+    convert_decoded_image_to_rgb(image, rgb_image);
+  }
 
   torch::Tensor tensor =
       torch::from_blob(rgb_image.data,
-                       {rgb_image.rows, rgb_image.cols, 3},
+                       {rgb_image.rows, rgb_image.cols, rgb_image.channels()},
                        torch::TensorOptions().dtype(torch::kUInt8));
 
   t = tensor.permute({2, 0, 1}).clone();  // [C, H, W]
@@ -597,13 +774,16 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
   }
 
   auto img = t.permute({1, 2, 0}).contiguous();
-  cv::Mat mat(img.size(0), img.size(1), CV_32FC3, img.data_ptr<float>());
+  const int32_t channels = static_cast<int32_t>(t.size(0));
+  cv::Mat mat(static_cast<int32_t>(img.size(0)),
+              static_cast<int32_t>(img.size(1)),
+              CV_MAKETYPE(CV_32F, channels),
+              img.data_ptr<float>());
 
   cv::Mat mat_8u;
-  mat.convertTo(mat_8u, CV_8UC3, 255.0);
-
-  // rgb -> bgr
-  cv::cvtColor(mat_8u, mat_8u, cv::COLOR_RGB2BGR);
+  mat.convertTo(mat_8u, CV_MAKETYPE(CV_8U, channels), 255.0);
+  cv::cvtColor(
+      mat_8u, mat_8u, channels == 4 ? cv::COLOR_RGBA2BGRA : cv::COLOR_RGB2BGR);
 
   std::vector<uchar> data;
   if (!cv::imencode(".png", mat_8u, data)) {
@@ -616,8 +796,8 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
 }
 
 bool OpenCVImageEncoder::valid(const torch::Tensor& t) {
-  if (t.dim() != 3 || t.size(0) != 3) {
-    LOG(ERROR) << "input tensor must be 3HW  tensor";
+  if (t.dim() != 3 || (t.size(0) != 3 && t.size(0) != 4)) {
+    LOG(ERROR) << "input tensor must be RGB/RGBA CHW tensor";
     return false;
   }
 
@@ -903,10 +1083,18 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
                  << video.sizes();
       return false;
     }
-    if (video.scalar_type() != torch::kFloat32 || !video.device().is_cpu()) {
-      LOG(ERROR) << "MemoryVideoWriter: expects cpu float32 tensor";
+    if (!video.device().is_cpu() || (video.scalar_type() != torch::kUInt8 &&
+                                     video.scalar_type() != torch::kFloat32)) {
+      LOG(ERROR) << "MemoryVideoWriter: expects cpu float32 or uint8 tensor";
       return false;
     }
+    if (video.scalar_type() == torch::kUInt8 && !video.is_contiguous()) {
+      LOG(ERROR) << "MemoryVideoWriter: expects contiguous uint8 tensor";
+      return false;
+    }
+    const AVPixelFormat src_pix_fmt = video.scalar_type() == torch::kUInt8
+                                          ? AV_PIX_FMT_GBRP
+                                          : AV_PIX_FMT_RGB24;
 
     const int64_t T = video.size(0);
     const int64_t H = video.size(2);
@@ -931,10 +1119,15 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
         codec_id = x264_codec->id;
         pix_fmt = AV_PIX_FMT_YUV420P;
         av_dict_set(&opts, "crf", "18", 0);
-        av_dict_set(&opts, "preset", "medium", 0);
+        av_dict_set(&opts, "preset", "veryfast", 0);
         av_dict_set(&opts, "profile", "high", 0);
         av_dict_set(&opts, "level", "4.1", 0);
-        LOG(INFO) << "Using libx264 H.264 encoder with CRF=18";
+        LOG(INFO) << "Using libx264 H.264 encoder with CRF=18 preset=veryfast"
+                  << " input_dtype="
+                  << (video.scalar_type() == torch::kUInt8 ? "uint8"
+                                                           : "float32")
+                  << " source_pix_fmt="
+                  << (video.scalar_type() == torch::kUInt8 ? "gbrp" : "rgb24");
       } else {
         codec_id = AV_CODEC_ID_MPEG4;
         pix_fmt = AV_PIX_FMT_YUV420P;
@@ -957,7 +1150,7 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
 
     sws_ctx_ = sws_getContext(static_cast<int32_t>(W),
                               static_cast<int32_t>(H),
-                              AV_PIX_FMT_RGB24,
+                              src_pix_fmt,
                               static_cast<int32_t>(W),
                               static_cast<int32_t>(H),
                               pix_fmt,
@@ -981,43 +1174,67 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
       return false;
     }
 
-    auto video_acc = video.accessor<float, 4>();
-    const int64_t stride = W * 3;
-    std::vector<uint8_t> rgb_buf(static_cast<size_t>(H * stride));
-    int64_t pts = 0;
-
-    for (int64_t t = 0; t < T; ++t) {
-      for (int64_t y = 0; y < H; ++y) {
-        for (int64_t x = 0; x < W; ++x) {
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
-        }
-      }
-
-      const uint8_t* src_data[1] = {rgb_buf.data()};
-      int32_t src_linesize[1] = {static_cast<int32_t>(stride)};
-
+    const auto encode_frame = [this, H](const uint8_t* const* src_data,
+                                        const int32_t* src_linesize,
+                                        int64_t pts) -> bool {
       if (av_frame_make_writable(yuv_frame_) < 0) {
         return false;
       }
       sws_scale(sws_ctx_,
                 src_data,
                 src_linesize,
-                0,
+                /*src_slice_y=*/0,
                 static_cast<int32_t>(H),
                 yuv_frame_->data,
                 yuv_frame_->linesize);
-      yuv_frame_->pts = pts++;
+      yuv_frame_->pts = pts;
+      return send_frame(yuv_frame_);
+    };
 
-      if (!send_frame(yuv_frame_)) {
-        return false;
+    if (video.scalar_type() == torch::kUInt8) {
+      const int64_t plane_size = H * W;
+      const uint8_t* video_data = video.const_data_ptr<uint8_t>();
+      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+          static_cast<int32_t>(W),
+          static_cast<int32_t>(W),
+          static_cast<int32_t>(W),
+          0};
+      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {};
+      for (int64_t t = 0; t < T; ++t) {
+        const uint8_t* frame_data = video_data + t * 3 * plane_size;
+        // GBRP planes are G/B/R; the tensor channels are R/G/B.
+        src_data[0] = frame_data + plane_size;
+        src_data[1] = frame_data + 2 * plane_size;
+        src_data[2] = frame_data;
+        if (!encode_frame(src_data, src_linesize, t)) {
+          return false;
+        }
+      }
+    } else {
+      const auto video_acc = video.accessor<float, 4>();
+      const int64_t stride = W * 3;
+      std::vector<uint8_t> rgb_buf(static_cast<size_t>(H * stride));
+      const uint8_t* src_data[AV_NUM_DATA_POINTERS] = {
+          rgb_buf.data(), nullptr, nullptr, nullptr};
+      const int32_t src_linesize[AV_NUM_DATA_POINTERS] = {
+          static_cast<int32_t>(stride), 0, 0, 0};
+      for (int64_t t = 0; t < T; ++t) {
+        for (int64_t y = 0; y < H; ++y) {
+          for (int64_t x = 0; x < W; ++x) {
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
+            rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
+                static_cast<uint8_t>(
+                    std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
+          }
+        }
+        if (!encode_frame(src_data, src_linesize, t)) {
+          return false;
+        }
       }
     }
 

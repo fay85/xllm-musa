@@ -21,34 +21,20 @@ limitations under the License.
 namespace xllm {
 
 void RequestOutput::log_request_status() const {
-  if (!status.has_value()) {
+  if (terminal_status_recorded || !status.has_value()) {
     return;
   }
 
-  auto code = status.value().code();
-  switch (code) {
-    case StatusCode::OK:
-      COUNTER_INC(request_status_total_ok);
-      break;
-    case StatusCode::CANCELLED:
-      COUNTER_INC(request_status_total_cancelled);
-      break;
-    case StatusCode::UNKNOWN:
-      COUNTER_INC(request_status_total_unknown);
-      break;
-    case StatusCode::INVALID_ARGUMENT:
-      COUNTER_INC(request_status_total_invalid_argument);
-      break;
-    case StatusCode::DEADLINE_EXCEEDED:
-      COUNTER_INC(request_status_total_deadline_exceeded);
-      break;
-    case StatusCode::RESOURCE_EXHAUSTED:
-      COUNTER_INC(request_status_total_resource_exhausted);
-      break;
-    default:
-      COUNTER_INC(request_status_total_unknown);
-      break;
+  // The PD Prefill first-token response is not the request's final result.
+  if (finished_on_prefill_instance && status->ok() && !cancelled) {
+    return;
   }
+  if (cancelled && status->ok()) {
+    COUNTER_INC(request_status_total_cancelled);
+    return;
+  }
+
+  record_request_status(status->code());
 }
 
 }  // namespace xllm

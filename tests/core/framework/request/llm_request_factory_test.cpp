@@ -26,6 +26,8 @@ limitations under the License.
 #include "common/rate_limiter.h"
 #include "core/common/message.h"
 #include "core/common/types.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/service_config.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request_output.h"
@@ -68,6 +70,14 @@ class FakeTokenizer final : public Tokenizer {
     return std::make_unique<FakeTokenizer>(*this);
   }
 
+  bool get_constraint_vocab(std::vector<std::string>* pieces) const override {
+    pieces->assign(static_cast<size_t>(vocab_size_), std::string());
+    for (int32_t id = 0; id < 256; ++id) {
+      (*pieces)[id] = std::string(1, static_cast<char>(id));
+    }
+    return true;
+  }
+
  private:
   int32_t vocab_size_ = 1000;
 };
@@ -103,12 +113,16 @@ class FakeChatTemplate final : public ChatTemplate {
 struct CallbackCapture {
   bool called = false;
   std::optional<Status> status;
+  std::string service_request_id;
+  std::string target_xservice_addr;
 };
 
 OutputCallback make_capture_callback(CallbackCapture* capture) {
   return [capture](RequestOutput output) {
     capture->called = true;
     capture->status = output.status;
+    capture->service_request_id = output.service_request_id;
+    capture->target_xservice_addr = output.target_xservice_addr;
     return false;
   };
 }
@@ -116,23 +130,38 @@ OutputCallback make_capture_callback(CallbackCapture* capture) {
 class LLMRequestFactoryTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    previous_backend_ =
+        ServiceConfig::get_instance().structured_output_backend();
+    ModelConfig& model_config = ModelConfig::get_instance();
+    original_enable_qwen3_reranker_ = model_config.enable_qwen3_reranker();
+    model_config.enable_qwen3_reranker(false);
     // Simulate the caller (service entry) having acquired a rate-limit slot.
     rate_limiter_.is_limited();
     ASSERT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
   }
 
+  void TearDown() override {
+    ServiceConfig::get_instance().structured_output_backend(previous_backend_);
+    ModelConfig::get_instance().enable_qwen3_reranker(
+        original_enable_qwen3_reranker_);
+  }
+
   std::unique_ptr<LLMRequestFactory> make_factory(
       int32_t vocab_size = 1000,
       int32_t max_position = 2048,
-      std::string task = "generate") {
+      std::string task = "generate",
+      int64_t model_vocab_size = 0) {
     tokenizer_ = std::make_unique<FakeTokenizer>(vocab_size);
     chat_template_ = std::make_unique<FakeChatTemplate>();
-    model_args_.vocab_size(vocab_size)
+    model_args_.vocab_size(model_vocab_size > 0 ? model_vocab_size : vocab_size)
         .max_position_embeddings(max_position)
         .eos_token_id(-1);
     // enable_chunked_prefill defaults true; keep it so the prompt length limit
     // is exactly max_position_embeddings.
     options_.enable_service_routing(false).num_speculative_tokens(0);
+    if (ServiceConfig::get_instance().use_xgrammar()) {
+      model_args_.eos_token_id(256);
+    }
     return std::make_unique<LLMRequestFactory>(
         tokenizer_.get(),
         chat_template_.get(),
@@ -143,12 +172,320 @@ class LLMRequestFactoryTest : public ::testing::Test {
         [](const std::vector<RequestOutput>&) { return std::vector<bool>{}; });
   }
 
+  std::shared_ptr<Request> make_request(LLMRequestFactory& factory,
+                                        const RequestParams& sp,
+                                        CallbackCapture& capture,
+                                        std::string prompt = "hello") {
+    return factory.create(
+        std::move(prompt), {}, sp, {}, make_capture_callback(&capture));
+  }
+
   std::unique_ptr<FakeTokenizer> tokenizer_;
   std::unique_ptr<FakeChatTemplate> chat_template_;
   ModelArgs model_args_;
   Options options_;
   RateLimiter rate_limiter_;
+  bool original_enable_qwen3_reranker_ = false;
+  std::string previous_backend_;
 };
+
+#if defined(USE_XGRAMMAR)
+TEST_F(LLMRequestFactoryTest, XGrammarFailureIsIsolatedAndPreservesTokens) {
+  ServiceConfig::get_instance().structured_output_backend("xgrammar");
+  auto factory = make_factory(/*vocab_size=*/256,
+                              /*max_position=*/2048,
+                              /*task=*/"generate",
+                              /*model_vocab_size=*/288);
+  RequestParams sp;
+  sp.max_tokens = 16;
+  sp.response_format = ResponseFormatType::REGEX;
+  sp.response_format_regex = "yes";
+  CallbackCapture capture;
+  auto healthy = make_request(*factory, sp, capture);
+  ASSERT_NE(healthy, nullptr);
+  {
+    rate_limiter_.is_limited();
+    auto failed = make_request(*factory, sp, capture);
+    ASSERT_NE(failed, nullptr);
+    Sequence& sequence = *failed->sequences().front();
+    sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+    sequence.append_token('y');
+    const size_t num_tokens = sequence.num_tokens();
+    sequence.append_token('x');
+    EXPECT_TRUE(failed->finished());
+    EXPECT_EQ(sequence.num_tokens(), num_tokens);
+    const RequestOutput output = failed->generate_output(*tokenizer_);
+    ASSERT_TRUE(output.status.has_value());
+    EXPECT_TRUE(output.outputs.empty());
+  }
+  Sequence& sequence = *healthy->sequences().front();
+  sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+  for (const int32_t token_id :
+       {int32_t{'y'}, int32_t{'e'}, int32_t{'s'}, 256}) {
+    sequence.append_token(token_id);
+  }
+  EXPECT_FALSE(healthy->error_status().has_value());
+  EXPECT_TRUE(healthy->finished());
+}
+
+TEST_F(LLMRequestFactoryTest, XGrammarRejectsInvalidGrammarAndRequestModes) {
+  ServiceConfig::get_instance().structured_output_backend("xgrammar");
+  auto factory = make_factory();
+  for (int32_t mode = 0; mode < 5; ++mode) {
+    RequestParams sp;
+    sp.response_format = ResponseFormatType::REGEX;
+    sp.response_format_regex = mode == 0 ? "[" : "yes";
+    sp.beam_width = mode == 1 ? 2 : 0;
+    sp.is_sample_request = mode == 2;
+    sp.ignore_eos = mode == 3;
+    if (mode == 4) {
+      sp.stop_token_ids = std::vector<int32_t>{257};
+    }
+    CallbackCapture capture;
+    EXPECT_EQ(make_request(*factory, sp, capture, "FAIL"), nullptr);
+    ASSERT_TRUE(capture.status.has_value());
+    EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(capture.status->param(), "response_format");
+    EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+    rate_limiter_.is_limited();
+  }
+  RequestParams plain;
+  plain.ignore_eos = true;
+  CallbackCapture capture;
+  EXPECT_NE(make_request(*factory, plain, capture), nullptr);
+  EXPECT_FALSE(capture.called);
+}
+
+TEST_F(LLMRequestFactoryTest, XGrammarEbnfHealthyPathAndRejections) {
+  ServiceConfig::get_instance().structured_output_backend("xgrammar");
+  auto factory = make_factory(/*vocab_size=*/256,
+                              /*max_position=*/2048,
+                              /*task=*/"generate",
+                              /*model_vocab_size=*/288);
+  // Healthy grammar: mirrors the regex fixture's "yes" acceptance path.
+  // Scoped: the rate-limit slot is released by the request's destructor,
+  // not by finish, so the request must be gone before the count below.
+  {
+    RequestParams healthy_sp;
+    healthy_sp.max_tokens = 16;
+    healthy_sp.response_format = ResponseFormatType::EBNF;
+    healthy_sp.response_format_ebnf = "root ::= \"yes\"";
+    CallbackCapture healthy_capture;
+    auto healthy = make_request(*factory, healthy_sp, healthy_capture);
+    ASSERT_NE(healthy, nullptr);
+    Sequence& sequence = *healthy->sequences().front();
+    sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+    for (const int32_t token_id :
+         {int32_t{'y'}, int32_t{'e'}, int32_t{'s'}, 256}) {
+      sequence.append_token(token_id);
+    }
+    EXPECT_FALSE(healthy->error_status().has_value());
+    EXPECT_TRUE(healthy->finished());
+  }
+
+  // Syntax error: the EBNF parser rejects the unbalanced bracket.
+  RequestParams syntax_sp;
+  syntax_sp.response_format = ResponseFormatType::EBNF;
+  syntax_sp.response_format_ebnf = "root ::= [";
+  CallbackCapture syntax_capture;
+  rate_limiter_.is_limited();
+  EXPECT_EQ(make_request(*factory, syntax_sp, syntax_capture, "FAIL"), nullptr);
+  ASSERT_TRUE(syntax_capture.status.has_value());
+  EXPECT_EQ(syntax_capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(syntax_capture.status->param(), "response_format");
+  // Pin the exception path: the "Failed to initialize" prefix is constructed
+  // only in compile_ebnf's catch block, so its presence proves the EBNF
+  // parse error was caught as a std::runtime_error-family exception and
+  // converted to a request error rather than escaping the compile call.
+  EXPECT_NE(syntax_capture.status->message().find(
+                "Failed to initialize XGrammar constraint"),
+            std::string::npos);
+
+  // Dead grammar: a self-referential root admits no token, so the
+  // compile-time probe rejects the request instead of letting decode stall
+  // on an all-deny mask.
+  RequestParams dead_sp;
+  dead_sp.response_format = ResponseFormatType::EBNF;
+  dead_sp.response_format_ebnf = "root ::= root";
+  CallbackCapture dead_capture;
+  rate_limiter_.is_limited();
+  EXPECT_EQ(make_request(*factory, dead_sp, dead_capture, "FAIL"), nullptr);
+  ASSERT_TRUE(dead_capture.status.has_value());
+  EXPECT_EQ(dead_capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(dead_capture.status->param(), "response_format");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+  rate_limiter_.is_limited();
+}
+
+#endif
+
+TEST_F(LLMRequestFactoryTest, RerankerRejectsLogprobTokenIdsBeforeEncoding) {
+  auto factory = make_factory();
+  ModelConfig::get_instance().enable_qwen3_reranker(true);
+  RequestParams sp;
+  sp.logprob_token_ids = {1};
+  sp.service_request_id = "reranker-completion";
+  sp.source_xservice_addr = "source-service";
+  CallbackCapture capture;
+
+  auto request = factory->create(/*prompt=*/"FAIL",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_NE(capture.status->message().find("enable_qwen3_reranker"),
+            std::string::npos);
+  EXPECT_EQ(capture.service_request_id, sp.service_request_id);
+  EXPECT_EQ(capture.target_xservice_addr, sp.source_xservice_addr);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest, RerankerRejectsChatLogprobTokenIds) {
+  auto factory = make_factory();
+  ModelConfig::get_instance().enable_qwen3_reranker(true);
+  RequestParams sp;
+  sp.logprob_token_ids = {1};
+  CallbackCapture capture;
+
+  auto request = factory->create(/*messages=*/std::vector<Message>{},
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_NE(capture.status->message().find("enable_qwen3_reranker"),
+            std::string::npos);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest, RerankerAcceptsRequestsWithoutLogprobTokenIds) {
+  auto factory = make_factory();
+  ModelConfig::get_instance().enable_qwen3_reranker(true);
+  RequestParams sp;
+  sp.max_tokens = 1;
+  CallbackCapture capture;
+
+  auto request = factory->create(/*prompt=*/"rerank this prompt",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+}
+
+TEST_F(LLMRequestFactoryTest, JevRejectsMissingLogprobTokenIds) {
+  auto factory = make_factory();
+  model_args_.jev_prompt_attention("bidirectional");
+  RequestParams sp;
+  sp.max_tokens = 1;
+  CallbackCapture capture;
+
+  auto request = factory->create(/*prompt=*/"answer<think>\n\n</think>\n\n",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest, JevRejectsStreamingEvenWhenBestOfDisablesIt) {
+  auto factory = make_factory();
+  model_args_.jev_prompt_attention("bidirectional");
+  RequestParams sp;
+  sp.max_tokens = 1;
+  sp.best_of = 2;
+  sp.completion_stream_requested = true;
+  sp.logprob_token_ids = {1};
+  CallbackCapture capture;
+
+  auto request = factory->create(/*prompt=*/"answer<think>\n\n</think>\n\n",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest, JevComparesEncodedTokenSuffixNotPromptText) {
+  auto factory = make_factory();
+  model_args_.jev_prompt_attention("bidirectional");
+  RequestParams sp;
+  sp.max_tokens = 1;
+  sp.logprob_token_ids = {1};
+  CallbackCapture capture;
+
+  auto request =
+      factory->create(/*prompt=*/"answer<think>\n\n</think>\n\n",
+                      /*prompt_tokens=*/std::vector<int32_t>{1, 2, 3},
+                      sp,
+                      /*call=*/std::nullopt,
+                      make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(
+      capture.status->message(),
+      "Bidirectional Jev prompt does not match the required token suffix");
+  EXPECT_EQ(capture.status->message().find("<think>"), std::string::npos);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest, JevAcceptsEncodedCompletionSuffix) {
+  auto factory = make_factory();
+  model_args_.jev_prompt_attention("bidirectional");
+  RequestParams sp;
+  sp.request_id = "jev-completion";
+  sp.max_tokens = 1;
+  sp.logprob_token_ids = {1};
+  CallbackCapture capture;
+
+  auto request = factory->create(/*prompt=*/"answer<think>\n\n</think>\n\n",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+}
+
+TEST_F(LLMRequestFactoryTest, JevRejectsChatBeforeRendering) {
+  auto factory = make_factory();
+  model_args_.jev_prompt_attention("bidirectional");
+  RequestParams sp;
+  sp.max_tokens = 1;
+  sp.logprob_token_ids = {1};
+  CallbackCapture capture;
+
+  auto request = factory->create(/*messages=*/std::vector<Message>{},
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
 
 TEST_F(LLMRequestFactoryTest, RejectsEmptyPromptAndReleasesRateLimitSlot) {
   auto factory = make_factory();
@@ -188,6 +525,42 @@ TEST_F(LLMRequestFactoryTest, FailsWhenPromptEncodingFails) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
+TEST_F(LLMRequestFactoryTest, TokenizesTextWhenRoutedTokensAreEmpty) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  RequestParams sp;
+  sp.request_id = "routed-text";
+  sp.max_tokens = 16;
+
+  auto request = factory->create(/*prompt=*/"hello",
+                                 /*prompt_tokens=*/std::vector<int32_t>{},
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+}
+
+TEST_F(LLMRequestFactoryTest, RejectsEmptyTextWithEmptyRoutedTokens) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  RequestParams sp;
+
+  auto request = factory->create(/*prompt=*/"",
+                                 /*prompt_tokens=*/std::vector<int32_t>{},
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(capture.status->message(), "Prompt is empty");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
 TEST_F(LLMRequestFactoryTest, RejectsPromptTokensOutOfVocabulary) {
   auto factory = make_factory(/*vocab_size=*/100);
   CallbackCapture capture;
@@ -211,6 +584,8 @@ TEST_F(LLMRequestFactoryTest, RejectsPromptLongerThanContext) {
   auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/8);
   CallbackCapture capture;
   RequestParams sp;
+  sp.service_request_id = "service-req";
+  sp.source_xservice_addr = "service-address";
 
   auto request = factory->create(
       /*prompt=*/"",
@@ -221,7 +596,11 @@ TEST_F(LLMRequestFactoryTest, RejectsPromptLongerThanContext) {
 
   EXPECT_EQ(request, nullptr);
   ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(capture.status->message(), "Prompt is too long");
+  EXPECT_EQ(capture.status->reason(), FailureReason::PROMPT_TOO_LONG);
+  EXPECT_EQ(capture.service_request_id, sp.service_request_id);
+  EXPECT_EQ(capture.target_xservice_addr, sp.source_xservice_addr);
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
@@ -248,6 +627,7 @@ TEST_F(LLMRequestFactoryTest,
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams sp;
+  sp.timing = std::make_shared<RequestTiming>();
   sp.request_id = "req-1";
   sp.max_tokens = 16;
 
@@ -258,6 +638,8 @@ TEST_F(LLMRequestFactoryTest,
                                  make_capture_callback(&capture));
 
   ASSERT_NE(request, nullptr);
+  EXPECT_EQ(request->state().timing, sp.timing);
+  EXPECT_EQ(request->sequences().front()->request_timing(), sp.timing);
   EXPECT_FALSE(capture.called);
   // On success the slot stays held; it is later released when the request is
   // completed/destroyed by the scheduler, not by the factory.
@@ -334,4 +716,25 @@ TEST_F(LLMRequestFactoryTest, MessageOverloadCreatesRequestOnSuccess) {
 }
 
 }  // namespace
+TEST_F(LLMRequestFactoryTest, InvalidHistoryReleasesSlot) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  RequestParams sp;
+  Message assistant("assistant", "");
+  Message::ToolCall call;
+  call.function.arguments = "[]";
+  assistant.tool_calls = Message::ToolCallVec{call};
+  auto request = factory->create(ChatMessages{assistant},
+                                 std::nullopt,
+                                 sp,
+                                 std::nullopt,
+                                 make_capture_callback(&capture));
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->reason(), FailureReason::INVALID_PARAMETER);
+  EXPECT_EQ(capture.status->param(),
+            "messages[0].tool_calls[0].function.arguments");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
 }  // namespace xllm

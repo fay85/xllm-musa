@@ -50,6 +50,12 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `use_audio_in_video` | `bool` | `false` | Whether to decode both audio and video when the input is a video. |
 | `use_cpp_chat_template` | `bool` | `true` | Use native C++ chat templates for supported models, for example `deepseek_v32` and `deepseek_v4`. Set to `false` to fall back to Jinja for debugging. |
 
+## MultimodalConfig
+
+| Parameter | Type | Default | Description |
+|:----------|:-----|:--------|:------------|
+| `max_vit_attention_units_per_chunk` | `int32` | `0` | Maximum complete spatial attention units per vision encoder chunk for NPU Qwen2-VL, Qwen2.5-VL, Qwen3-VL and Qwen3.5 VL (dense and MoE). An image is one unit; videos contribute their temporal grid units. Chunks preserve unit boundaries and output order, including DeepStack features. Values less than or equal to `0` disable splitting. This limits units, not patches; one large spatial unit remains intact. Also available in offline Python `LLM(...)` and `VLM(...)`, including spawned workers. |
+
 ## LoadConfig
 
 | Parameter | Type | Default | Description |
@@ -109,6 +115,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `max_seqs_per_batch` | `int32` | `200` | Maximum number of sequences per batch. |
 | `enable_schedule_overlap` | `bool` | `false` | Whether to enable schedule overlap, also known as asynchronous scheduling. See [Async Scheduling](/en/features/async_schedule/). |
 | `prefill_scheduling_memory_usage_threshold` | `double` | `0.95` | Memory usage threshold during prefill scheduling. |
+| `decode_reserved_tokens_per_request` | `int32` | `512` | PD decode only. Tokens of growth kept free per admitted decode request when admitting new requests or restoring preempted ones; 0 disables the reserve. Linear-state and embedding slots are not counted. |
 | `enable_chunked_prefill` | `bool` | `true` | Whether to enable chunked prefill. |
 | `max_tokens_per_chunk_for_prefill` | `int32` | `-1` | Maximum number of tokens per chunk in the prefill stage. `-1` uses the default policy. |
 | `chunked_match_frequency` | `int32` | `2` | Sequence prefix-cache match frequency. |
@@ -159,9 +166,10 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `node_rank` | `int32` | `0` | Rank of the current node. |
 | `etcd_addr` | `string` | `""` | etcd address used to save instance metadata. |
 | `etcd_namespace` | `string` | `""` | Optional etcd namespace prefix for all xLLM keys, for example `prod-a`. |
+| `control_plane_shard_id` | `string` | `"default"` | Static ModelPool/tenant-quota xllm-service control-plane shard id. `default` keeps the legacy master key. Must be 1-64 ASCII letters, digits, `.`, `_`, or `-`. |
 | `enable_service_routing` | `bool` | `false` | Whether to enable xLLM service routing. |
-| `heart_beat_interval` | `double` | `0.5` | Heartbeat interval. |
-| `etcd_ttl` | `int32` | `3` | Time to live for etcd keys. |
+| `heart_beat_interval` | `double` | `0.5` | Heartbeat and membership reconciliation interval in seconds; must be in `(0, etcd_ttl / 3]` for service routing. |
+| `etcd_ttl` | `int32` | `15` | Engine membership lease TTL in seconds. Service routing requires at least 15 seconds because authoritative membership loss is fail-stop. |
 
 ## DisaggPDConfig
 
@@ -212,6 +220,8 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
+| `enable_static_kernel` | `bool` | `false` | Collect operator arguments during startup calibration, compile and load CANN Static Kernels, then capture execution graphs. NPU Python executor only (`--model_impl=python`); requires CANN static compilation and custom-path kernel reselection interfaces. |
+| `static_kernel_cache_dir` | `string` | `""` | Private Static Kernel cache directory. An empty value selects `$XDG_CACHE_HOME/xllm/static_kernel`, or `~/.cache/xllm/static_kernel` when the environment variable is unset. Cache reuse requires matching model layouts, parallel configuration and toolchain. |
 | `enable_graph` | `bool` | `false` | Whether to enable graph execution for the decode phase to reduce kernel-launch overhead and device idle time. Supports CUDA Graph, ACL Graph (NPU), MLU Graph, and DCU Graph. See [Graph Mode](/en/features/graph_mode/). |
 | `enable_graph_double_buffer` | `bool` | `true` | Whether to enable double-buffered ACL graph persistent params and graph instances for NPU schedule-overlap decode. |
 | `enable_graph_mode_decode_no_padding` | `bool` | `false` | Whether decode graph capture uses the actual `num_tokens` instead of a padded shape. |
@@ -225,7 +235,19 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `output_shm_size` | `uint64` | `128` | Output shared-memory size. Default is 128MB. |
 | `random_seed` | `int32` | `-1` | Random seed for the random number generator. `-1` means no fixed seed. |
 
+### NPU Static Kernel environment variables
+
+| Variable | Default | Description |
+|:---------|:--------|:------------|
+| `XLLM_STATIC_KERNEL_BLACKLIST` | Empty | Comma-separated **CANN OpTypes** to exclude from static compilation, for example `export XLLM_STATIC_KERNEL_BLACKLIST="MatMulV2,Cast"`. Names are case-sensitive, not PyTorch function or `aclnn*` API names. Empty entries and duplicates are ignored. Operators still execute normally; restart after changing the list and use the same value on all workers. Blacklist file paths are not supported. |
+
 ## KernelConfig
+
+Shared-expert overlap is automatic in supported NPU Python DeepSeek-V4/V4.1 MoE
+paths; no startup flag is required. V4.1 W8A8 MC2 decode stages shared
+quantization, Gate-Up, activation and Down alongside routed milestones.
+Other supported paths use start/done events; MX formats and non-NPU devices
+retain serial execution.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -242,7 +264,6 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `enable_dsa_cp` | `bool` | `false` | Enable DSA query parallelism for the main Python DeepSeek-V4.1 model on NPU. Prefill, chunked prefill, mixed prefill/decode batches and decode split queries across the existing TP group, retaining replicated KV and restoring local TP heads with all-to-all. Decode DSA CP supports ACL graphs with live device KV lengths. Requires `cp_size=1`; TP=1 is a no-op. |
 
 Use `--enable_dsa_cp=true` (or `"enable_dsa_cp": true` in the config JSON).
-This independent switch follows vLLM Ascend's `additional_config.enable_dsa_cp`;
 `cp_size` continues to configure the separate PCP topology. Replicated Q-B and
 attention sink weights increase weight memory when TP > 1.
 DeepSeek-V4.1's separate PCP path (`cp_size>1`) is currently unsupported.
@@ -265,7 +286,7 @@ DeepSeek-V4.1's separate PCP path (`cp_size>1`) is currently unsupported.
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
-| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
+| `dit_vae_image_size` | `int64` | `1048576` | Target pixel area for condition images, supported by Qwen-Image-Edit-Plus and Qwen-Image-2.1. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | Sparse attention sparsity ratio in `[0.0, 1.0)`. `0.0` means dense attention, `0.5` drops 50 percent of blocks. |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | Sparse attention pooling window size for block-wise mask generation. |

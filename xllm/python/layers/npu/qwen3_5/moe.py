@@ -24,20 +24,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python import distributed, kernels
-from xllm.python.layers.gated_mlp import GatedMLP
 from xllm.python.layers.moe_parallel import (
+    Eplv2CommPolicy,
     dp_gather_tokens,
     ep_apply_local,
     ep_gather_tokens,
     ep_reduce_scatter,
     reduce_and_scatter,
 )
+from xllm.python.kernels_npu.moe import grouped_moe_bf16_staged
+from xllm.python.layers.npu.gated_mlp import NpuGatedMLP
 from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata
 from xllm.python.layers.npu.qwen3_5.moe_metadata import MEGA_MOE_MAX_TOKENS, Qwen3_5MoeMetadata
 from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
+from xllm.python.layers.sequence_parallel import sp_all_gather, sp_shard
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata
 from xllm.python.model_executor.forward_context import get_execution_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
+from xllm.python.npu_streams import shared_expert_stream
 
 
 def _pad_token_rows(tensor: torch.Tensor, token_capacity: int) -> torch.Tensor:
@@ -49,6 +53,59 @@ def _pad_token_rows(tensor: torch.Tensor, token_capacity: int) -> torch.Tensor:
     return F.pad(tensor, (0, 0, 0, token_capacity - token_count))
 
 
+class _SharedExpertExecution:
+    """Launch shared Cube/Vector phases alongside complementary routed work."""
+
+    def __init__(self, block: NpuQwen3_5SparseMoEBlock, hidden: torch.Tensor) -> None:
+        self._block = block
+        self._hidden = hidden
+        self._stream = cast(torch.npu.Stream, block._shared_stream)
+        self._gate_up: torch.Tensor | None = None
+        self._activated: torch.Tensor | None = None
+        self._output: torch.Tensor | None = None
+        self._gate: torch.Tensor | None = None
+
+    def gate_up(self) -> None:
+        current = torch.npu.current_stream(self._hidden.device)
+        stream = self._stream
+        stream.wait_stream(current)
+        self._hidden.record_stream(stream)
+        with torch.npu.stream(stream):
+            self._gate = self._block.shared_expert_gate(self._hidden)
+            self._gate_up = self._block.shared_expert.forward_gate_up(self._hidden)
+
+    def activate(self) -> None:
+        current = torch.npu.current_stream(self._hidden.device)
+        stream = self._stream
+        # Start shared Vector work at routed GMM2, after routed activation.
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            self._activated = self._block.shared_expert.forward_activation(cast(torch.Tensor, self._gate_up))
+            self._gate = torch.sigmoid(cast(torch.Tensor, self._gate))
+
+    def down(self) -> None:
+        current = torch.npu.current_stream(self._hidden.device)
+        stream = self._stream
+        # Keep shared Cube work behind routed GMM2 so it overlaps combine.
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            self._output = self._block.shared_expert.forward_down(cast(torch.Tensor, self._activated))
+
+    def finish(self) -> torch.Tensor:
+        current = torch.npu.current_stream(self._hidden.device)
+        current.wait_stream(self._stream)
+        output = cast(torch.Tensor, self._output)
+        gate = cast(torch.Tensor, self._gate)
+        output.record_stream(current)
+        gate.record_stream(current)
+        # Keep collectives on the caller stream, ordered after routed reductions.
+        # Preserve the original BF16 order: reduce Down first, then apply the
+        # replicated gate. Moving the multiply across all-reduce changes rounding.
+        projection = self._block.shared_expert.down_proj
+        output = projection.forward_reduce(output)
+        return output * gate
+
+
 class _NpuQwen3_5Experts(nn.Module):
     """BF16 routed experts in NPU grouped-matmul layout."""
 
@@ -58,6 +115,7 @@ class _NpuQwen3_5Experts(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
         reduce_results: bool,
+        comm_policy: Eplv2CommPolicy | None = None,
     ) -> None:
         super().__init__()
         if dtype != torch.bfloat16:
@@ -77,6 +135,8 @@ class _NpuQwen3_5Experts(nn.Module):
         self.tp_size = cfg.tp_size
         self.tp_rank = cfg.tp_rank
         self.reduce_results = reduce_results
+        self._comm_policy = comm_policy
+        self._ep_group_name: str
         self._mega_moe_ccl_buffer_size = cfg.mega_moe_ccl_buffer_size
         self._mega_moe_num_max_tokens_per_rank = cfg.mega_moe_num_max_tokens_per_rank
         self._mega_moe_enabled = cfg.enable_mega_moe
@@ -95,7 +155,6 @@ class _NpuQwen3_5Experts(nn.Module):
         )
         if self._mega_moe_enabled and cfg.mega_moe_context is None:
             raise ValueError("MegaMoe token ownership requires a communication context")
-
 
         self.gate = nn.Linear(
             cfg.hidden_size,
@@ -122,6 +181,25 @@ class _NpuQwen3_5Experts(nn.Module):
                 device=device,
             )
         )
+
+    def process_weights_after_loading(self) -> None:
+        if self._comm_policy is None:
+            return
+        group_name, ep_rank, ep_size = distributed.moe_ep_hccl_info(self.w13.device)
+        if (ep_rank, ep_size) != (self.ep_rank, self.ep_size):
+            raise ValueError("Qwen3.5 EPLv2 communication group must match the expert weight partition")
+        self._ep_group_name = group_name
+
+    def prepare_weights_nz(self) -> None:
+        """Pack the router gate and routed expert weights into fractal-NZ.
+
+        Routed experts are BF16 by construction (see ``__init__``), and the
+        target-model load path gates on NPU device and BF16 dtype before
+        calling; the packing itself is unconditional.
+        """
+        self.gate.weight.data = kernels.prepare_weights_nz(self.gate.weight.data)
+        self.w13.data = kernels.prepare_weights_nz(self.w13.data)
+        self.w2.data = kernels.prepare_weights_nz(self.w2.data)
 
     def _require_mega_moe_context(self) -> torch.Tensor:
         context = self._mega_moe_context
@@ -182,19 +260,38 @@ class _NpuQwen3_5Experts(nn.Module):
             "softmax",
         )
 
-    def _forward_ep_level1(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _forward_ep_level1(
+        self, hidden_states: torch.Tensor, shared_execution: _SharedExpertExecution | None = None
+    ) -> torch.Tensor:
         gathered_states, scatter_state = dp_gather_tokens(hidden_states, self.dp_size, self.dp_rank)
-        topk_weights, topk_ids = self._route(self.gate(gathered_states))
-        output = kernels.grouped_moe_bf16(
-            gathered_states,
-            topk_weights,
-            topk_ids,
-            self.w13,
-            self.w2,
-            self.num_experts,
-            self.start_expert,
-            self.local_experts,
-        )
+        router_logits = self.gate(gathered_states)
+        if shared_execution is not None:
+            shared_execution.gate_up()
+        topk_weights, topk_ids = self._route(router_logits)
+        if shared_execution is not None:
+            output = grouped_moe_bf16_staged(
+                gathered_states,
+                topk_weights,
+                topk_ids,
+                self.w13,
+                self.w2,
+                self.num_experts,
+                self.start_expert,
+                self.local_experts,
+                before_gmm2=shared_execution.activate,
+                before_combine=shared_execution.down,
+            )
+        else:
+            output = kernels.grouped_moe_bf16(
+                gathered_states,
+                topk_weights,
+                topk_ids,
+                self.w13,
+                self.w2,
+                self.num_experts,
+                self.start_expert,
+                self.local_experts,
+            )
         return reduce_and_scatter(
             output,
             scatter_state,
@@ -217,6 +314,35 @@ class _NpuQwen3_5Experts(nn.Module):
             self.local_experts,
         )
         return ep_reduce_scatter(output, sp_metadata)
+
+    def _forward_ep_level2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        metadata = cast(Qwen3_5MoeMetadata, get_execution_context(Qwen3_5MoeMetadata))
+        capacity = metadata.active_token_mask.shape[0]
+        topk_weights, topk_ids = self._route(self.gate(hidden_states))
+        if self._comm_policy.select(capacity) == "alltoall":
+            active_rows = cast(int, metadata.active_rows)
+            output = kernels.ep_moe_bf16_alltoall(
+                hidden_states.narrow(0, 0, active_rows),
+                topk_weights.narrow(0, 0, active_rows),
+                topk_ids.narrow(0, 0, active_rows),
+                self.w13,
+                self.w2,
+                self.num_experts,
+            )
+            return _pad_token_rows(output, hidden_states.shape[0])
+        output = kernels.ep_moe_bf16(
+            _pad_token_rows(hidden_states, capacity),
+            _pad_token_rows(topk_weights, capacity),
+            _pad_token_rows(topk_ids, capacity),
+            self.w13,
+            self.w2,
+            self._ep_group_name,
+            self.ep_size,
+            self.ep_rank,
+            self.num_experts,
+            metadata.active_token_mask,
+        )
+        return output[: hidden_states.shape[0]].contiguous()
 
     def _forward_sp_mega_moe(
         self,
@@ -258,8 +384,9 @@ class _NpuQwen3_5Experts(nn.Module):
         if moe_metadata is None:
             raise RuntimeError("Qwen3.5 SP execution metadata is unavailable")
         mask = moe_metadata.active_token_mask
-        if mask.ndim != 1 or mask.dtype != torch.int8 or not mask.is_contiguous():
-            raise ValueError("Qwen3.5 SP active_token_mask must be contiguous int8[C]")
+        mask_dtype = torch.bool if self._comm_policy is not None else torch.int8
+        if mask.ndim != 1 or mask.dtype != mask_dtype or not mask.is_contiguous():
+            raise ValueError(f"Qwen3.5 SP active_token_mask must be contiguous {mask_dtype}[C]")
         if mask.device != device:
             raise ValueError("Qwen3.5 SP active_token_mask and hidden states must share a device")
         if mask.shape[0] < sp_metadata.local_rows:
@@ -268,6 +395,8 @@ class _NpuQwen3_5Experts(nn.Module):
             raise RuntimeError("Qwen3.5 SP EP token layout is unavailable")
 
     def forward(self, hidden_states: torch.Tensor, sp_metadata: SpMetadata | None = None) -> torch.Tensor:
+        if self._comm_policy is not None:
+            return self._forward_ep_level2(hidden_states)
         if self._sequence_parallel_enabled:
             sp_metadata = cast(SpMetadata, sp_metadata)
             if hidden_states.shape != (sp_metadata.local_rows, self.w13.shape[1]):
@@ -300,11 +429,15 @@ class NpuQwen3_5SparseMoEBlock(nn.Module):
         device: torch.device,
         *,
         layer_id: int = 0,
+        comm_policy: Eplv2CommPolicy | None = None,
     ) -> None:
         super().__init__()
         del layer_id
         self._sequence_parallel_enabled = cfg.sequence_parallel_enabled
-        shared_tp_size = 1 if self._sequence_parallel_enabled else cfg.tp_size
+        self._comm_policy = comm_policy
+        self._shared_stream: torch.npu.Stream | None = None
+        self._replicate_shared_expert = self._sequence_parallel_enabled or comm_policy is not None
+        shared_tp_size = 1 if self._replicate_shared_expert else cfg.tp_size
         self._fused_reductions_enabled = (
             not self._sequence_parallel_enabled
             and cfg.dp_size == 1
@@ -312,7 +445,7 @@ class NpuQwen3_5SparseMoEBlock(nn.Module):
             and cfg.tp_size == cfg.moe_tp_size
             and cfg.tp_size > 1
         )
-        self.shared_expert = GatedMLP(
+        self.shared_expert = NpuGatedMLP(
             cfg.hidden_size,
             cfg.shared_expert_intermediate_size,
             shared_tp_size,
@@ -325,6 +458,7 @@ class NpuQwen3_5SparseMoEBlock(nn.Module):
             dtype,
             device,
             reduce_results=not self._fused_reductions_enabled,
+            comm_policy=comm_policy,
         )
         self.shared_expert_gate = nn.Linear(
             cfg.hidden_size,
@@ -398,11 +532,21 @@ class NpuQwen3_5SparseMoEBlock(nn.Module):
             context.moe_tp_size,
         )
         state.copy(self.experts.w2, self._pack_down(down), "experts.down_proj")
-        shared_context = replace(context, tp_size=1, tp_rank=0) if self._sequence_parallel_enabled else context
+        shared_context = replace(context, tp_size=1, tp_rank=0) if self._replicate_shared_expert else context
         self.shared_expert.load_weights(state.with_prefix("shared_expert."), shared_context)
 
     def process_weights_after_loading(self) -> None:
         self.shared_expert.process_weights_after_loading()
+        self.experts.process_weights_after_loading()
+        # Shared computation is independent in both SP and non-SP layouts;
+        # forward selects the layout and performs its matching reductions.
+        if self.experts.w13.device.type in ("npu", "privateuseone"):
+            self._shared_stream = shared_expert_stream(self.experts.w13.device)
+
+    def prepare_weights_nz(self) -> None:
+        """Pack the shared expert and routed expert weights into fractal-NZ."""
+        self.shared_expert.prepare_weights_nz()
+        self.experts.prepare_weights_nz()
 
     def validate_sp(
         self,
@@ -416,14 +560,52 @@ class NpuQwen3_5SparseMoEBlock(nn.Module):
     def _forward_shared_expert(self, hidden: torch.Tensor) -> torch.Tensor:
         return self.shared_expert(hidden) * torch.sigmoid(self.shared_expert_gate(hidden))
 
+    def _forward_opaque_overlap(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        execution = _SharedExpertExecution(self, hidden)
+        execution.gate_up()
+        execution.activate()
+        execution.down()
+        routed = self.experts(hidden)
+        return routed, execution.finish()
+
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self._comm_policy is not None and not self._sequence_parallel_enabled:
+            layout = SpMetadata.from_execution_rows(hidden.shape[0], self.experts.tp_size, self.experts.tp_rank)
+            hidden = sp_shard(hidden, layout)
+            if self._shared_stream is not None:
+                routed, shared = self._forward_opaque_overlap(hidden)
+            else:
+                routed, shared = self.experts(hidden), self._forward_shared_expert(hidden)
+            return sp_all_gather(routed + shared, layout)
         if self._sequence_parallel_enabled:
             sp_metadata = cast(SpMetadata, get_execution_context(SpMetadata))
-            routed = self.experts(hidden, sp_metadata=sp_metadata)
-            shared = ep_apply_local(hidden, sp_metadata, self._forward_shared_expert)
+            if self._shared_stream is None:
+                routed = self.experts(hidden, sp_metadata=sp_metadata)
+                shared = ep_apply_local(hidden, sp_metadata, self._forward_shared_expert)
+            else:
+                current = torch.npu.current_stream(hidden.device)
+                auxiliary = self._shared_stream
+                auxiliary.wait_stream(current)
+                hidden.record_stream(auxiliary)
+                with torch.npu.stream(auxiliary):
+                    shared = ep_apply_local(hidden, sp_metadata, self._forward_shared_expert)
+                routed = self.experts(hidden, sp_metadata=sp_metadata)
+                current.wait_stream(auxiliary)
+                shared.record_stream(current)
         else:
-            routed = self.experts(hidden)
-            shared = self._forward_shared_expert(hidden)
+            if self._shared_stream is not None:
+                # The level-1 route exposes routing, GMM2, and combine milestones.
+                # Opaque MegaMoe owns the whole routed phase, so overlap its
+                # independent shared branch without inventing inner milestones.
+                if self.experts._mega_moe_enabled:
+                    routed, shared = self._forward_opaque_overlap(hidden)
+                else:
+                    execution = _SharedExpertExecution(self, hidden)
+                    routed = self.experts._forward_ep_level1(hidden, execution)
+                    shared = execution.finish()
+            else:
+                routed = self.experts(hidden)
+                shared = self._forward_shared_expert(hidden)
         output = routed + shared
         if self._fused_reductions_enabled:
             distributed.tp_all_reduce(output)

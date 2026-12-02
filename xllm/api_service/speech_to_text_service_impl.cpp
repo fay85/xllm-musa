@@ -33,6 +33,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "api_service/request_admission.h"
 #include "core/common/instance_name.h"
 #include "core/common/message.h"
 #include "core/common/types.h"
@@ -516,10 +517,14 @@ void SpeechToTextServiceImpl::process_async_impl(
   if (model.empty()) {
     model = *models_.begin();
   }
-  if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+  const Status admission_status = api_service_internal::admit_rpc_request(
+      model, models_, master_->get_rate_limiter());
+  if (!admission_status.ok()) {
+    call->finish_with_error(admission_status);
     return;
   }
+  ScopeGuard admission_guard(
+      [this] { master_->get_rate_limiter()->decrease_one_request(); });
 
   const std::string response_format = rpc_request.response_format().empty()
                                           ? std::string(kJsonFormat)
@@ -579,7 +584,7 @@ void SpeechToTextServiceImpl::process_async_impl(
   const Status language_status =
       adapter_->validate_language(rpc_request.language());
   if (!language_status.ok()) {
-    call->finish_with_error(language_status.code(), language_status.message());
+    call->finish_with_error(language_status);
     return;
   }
   if (!rpc_request.has_file() || (rpc_request.file().type() != "binary" &&
@@ -589,20 +594,6 @@ void SpeechToTextServiceImpl::process_async_impl(
     return;
   }
 
-  if (master_->get_rate_limiter()->is_limited()) {
-    if (master_->get_rate_limiter()->is_sleeping()) {
-      call->finish_with_error(StatusCode::UNAVAILABLE,
-                              "Model is currently in sleep state.");
-    } else {
-      call->finish_with_error(
-          StatusCode::RESOURCE_EXHAUSTED,
-          "The number of concurrent requests has reached the limit.");
-    }
-    return;
-  }
-  ScopeGuard admission_guard(
-      [this] { master_->get_rate_limiter()->decrease_one_request(); });
-
   std::string audio_bytes;
   const uint64_t max_bytes =
       static_cast<uint64_t>(
@@ -611,7 +602,7 @@ void SpeechToTextServiceImpl::process_async_impl(
   const Status audio_status = load_speech_audio(
       rpc_request, call->take_request_iobuf(), max_bytes, audio_bytes);
   if (!audio_status.ok()) {
-    call->finish_with_error(audio_status.code(), audio_status.message());
+    call->finish_with_error(audio_status);
     return;
   }
 
@@ -682,7 +673,8 @@ void SpeechToTextServiceImpl::process_async_impl(
   master_->handle_request(
       std::move(messages),
       std::move(request_params),
-      std::move(audio_bytes),
+      BinaryPayload(audio_bytes),
+      call.get(),
       [call,
        model = std::move(model),
        task = task_,
@@ -696,11 +688,10 @@ void SpeechToTextServiceImpl::process_async_impl(
        duration_s,
        stream_usage = std::optional<proto::Usage>()](
           const RequestOutput& req_output) mutable -> bool {
-        req_output.log_request_status();
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
         if (req_output.cancelled) {

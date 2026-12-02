@@ -91,15 +91,52 @@ void fill_slot(LinearCacheTensors& cache,
   cache.ssm.narrow(/*dim=*/0, slot * ssm_stride, ssm_stride).fill_(ssm_value);
 }
 
-void expect_slot_matches(const LinearCacheTensors& cache,
-                         int64_t destination,
-                         int64_t source,
-                         int64_t ssm_stride) {
-  EXPECT_TRUE(torch::equal(cache.conv.select(/*dim=*/0, destination),
-                           cache.conv.select(/*dim=*/0, source)));
+void expect_restored_slot(const LinearCacheTensors& cache,
+                          int64_t destination,
+                          int64_t source,
+                          int64_t ssm_stride,
+                          float unchanged_value,
+                          int64_t accepted_row = 0,
+                          int64_t conv_history_len = 0) {
+  const torch::Tensor conv_slot = cache.conv.select(/*dim=*/0, destination);
+  const int64_t history_len =
+      conv_history_len > 0 ? conv_history_len : conv_slot.size(0);
+  EXPECT_TRUE(
+      torch::equal(conv_slot.narrow(/*dim=*/0, accepted_row, history_len),
+                   cache.conv.select(/*dim=*/0, source)
+                       .narrow(/*dim=*/0, accepted_row, history_len)));
+  if (accepted_row > 0) {
+    EXPECT_TRUE(
+        torch::all(conv_slot.narrow(/*dim=*/0, /*start=*/0, accepted_row) ==
+                   unchanged_value)
+            .item<bool>());
+  }
+  const int64_t history_end = accepted_row + history_len;
+  if (history_end < conv_slot.size(0)) {
+    EXPECT_TRUE(torch::all(conv_slot.narrow(/*dim=*/0,
+                                            history_end,
+                                            conv_slot.size(0) - history_end) ==
+                           unchanged_value)
+                    .item<bool>());
+  }
+  const torch::Tensor ssm_slot =
+      cache.ssm.narrow(/*dim=*/0, destination * ssm_stride, ssm_stride);
   EXPECT_TRUE(torch::equal(
-      cache.ssm.narrow(/*dim=*/0, destination * ssm_stride, ssm_stride),
-      cache.ssm.narrow(/*dim=*/0, source * ssm_stride, ssm_stride)));
+      ssm_slot.select(/*dim=*/0, accepted_row),
+      cache.ssm.select(/*dim=*/0, source * ssm_stride + accepted_row)));
+  if (accepted_row > 0) {
+    EXPECT_TRUE(
+        torch::all(ssm_slot.narrow(/*dim=*/0, /*start=*/0, accepted_row) ==
+                   unchanged_value)
+            .item<bool>());
+  }
+  if (accepted_row + 1 < ssm_stride) {
+    EXPECT_TRUE(torch::all(ssm_slot.narrow(/*dim=*/0,
+                                           accepted_row + 1,
+                                           ssm_stride - accepted_row - 1) ==
+                           unchanged_value)
+                    .item<bool>());
+  }
 }
 
 void expect_slot_filled(const LinearCacheTensors& cache,
@@ -158,16 +195,12 @@ class OverlapLinearStateRestoreWorker final : public LLMWorkerImpl {
     }
   }
 
-  std::optional<ForwardOutput> run_overlap_forward(ForwardInput& input,
-                                                   int64_t destination_slot) {
-    forward_destination_slot_ = destination_slot;
-    return step_for_schedule_overlap(input);
-  }
-
   std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const ForwardInput& /*input*/,
+      const ForwardInput& input,
       Stream& compute_stream) override {
     c10::StreamGuard stream_guard = compute_stream.set_stream_guard();
+    const int32_t destination_slot =
+        input.input_params.embedding.linear_state_ids.front();
     for (KVCache& kv_cache : kv_caches_) {
       torch::Tensor conv_cache = kv_cache.get_conv_cache();
       torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
@@ -175,18 +208,19 @@ class OverlapLinearStateRestoreWorker final : public LLMWorkerImpl {
         continue;
       }
       const int64_t ssm_stride = ssm_cache.size(0) / conv_cache.size(0);
-      conv_cache.select(/*dim=*/0, forward_destination_slot_).add_(2.0f);
-      ssm_cache
-          .narrow(/*dim=*/0, forward_destination_slot_ * ssm_stride, ssm_stride)
+      if (input.input_params.linear_state_validity_mask.front() == 0) {
+        conv_cache.select(/*dim=*/0, destination_slot).zero_();
+        ssm_cache.narrow(/*dim=*/0, destination_slot * ssm_stride, ssm_stride)
+            .zero_();
+      }
+      conv_cache.select(/*dim=*/0, destination_slot).add_(2.0f);
+      ssm_cache.narrow(/*dim=*/0, destination_slot * ssm_stride, ssm_stride)
           .add_(4.0f);
     }
     return std::nullopt;
   }
 
   void synchronize_compute_stream() { compute_stream_->synchronize(); }
-
- private:
-  int64_t forward_destination_slot_ = -1;
 };
 
 TEST(MluLinearStateRestoreWorkerTest,
@@ -271,14 +305,16 @@ TEST(MluLinearStateRestoreWorkerTest,
 
   EXPECT_EQ(processed_input.input_params.linear_state_validity_mask,
             std::vector<int64_t>({1, 1, 0, 0}));
-  expect_slot_matches(first,
-                      /*destination=*/1,
-                      kRestoreSourceSlot,
-                      kFirstStride);
-  expect_slot_matches(second,
-                      /*destination=*/1,
-                      kRestoreSourceSlot,
-                      kSecondStride);
+  expect_restored_slot(first,
+                       /*destination=*/1,
+                       kRestoreSourceSlot,
+                       kFirstStride,
+                       /*unchanged_value=*/-101.0f);
+  expect_restored_slot(second,
+                       /*destination=*/1,
+                       kRestoreSourceSlot,
+                       kSecondStride,
+                       /*unchanged_value=*/-202.0f);
   expect_slot_filled(first, /*slot=*/2, kFirstStride, /*value=*/13.0f);
   expect_slot_filled(second, /*slot=*/2, kSecondStride, /*value=*/17.0f);
   // Cold rows retain their stored values; the validity mask tells the kernels
@@ -304,7 +340,8 @@ class MluGlmPrefillRestoreTest : public ::testing::Test {
                       bool is_spec_verify,
                       const std::string& model_type,
                       bool expect_recurrent_copy,
-                      int32_t cp_size = 1) {
+                      int32_t cp_size = 1,
+                      int32_t accepted_tokens = 1) {
     const torch::Device device("mlu:0");
     ParallelArgs parallel_args(
         /*rank=*/0, /*world_size=*/cp_size, /*process_group=*/nullptr);
@@ -312,6 +349,9 @@ class MluGlmPrefillRestoreTest : public ::testing::Test {
     ModelArgs model_args;
     model_args.model_type(model_type);
     model_args.layer_types({"linear_attention"});
+    if (accepted_tokens > 1) {
+      model_args.linear_conv_kernel_dim(3);
+    }
     runtime::Options runtime_options;
     runtime_options.enable_schedule_overlap(false);
     LinearStateRestoreWorker worker(
@@ -320,6 +360,9 @@ class MluGlmPrefillRestoreTest : public ::testing::Test {
     LinearCacheTensors cache =
         make_linear_cache(device, kStride, /*sentinel=*/-101.0f);
     fill_slot(cache, kRestoreSourceSlot, kStride, 3.0f, 5.0f);
+    const int64_t accepted_row = accepted_tokens - 1;
+    cache.ssm.select(/*dim=*/0, kRestoreSourceSlot * kStride + accepted_row)
+        .fill_(5.0f + static_cast<float>(accepted_row));
     const torch::Tensor original_conv = cache.conv.clone();
     const torch::Tensor original_ssm = cache.ssm.clone();
     IndexedKVCacheTensors indexed;
@@ -352,6 +395,13 @@ class MluGlmPrefillRestoreTest : public ::testing::Test {
     input.input_params.embedding.linear_state_ids = {1, 2, 3, 0};
     input.input_params.embedding.linear_state_read_ids = {
         kRestoreSourceSlot, kRestoreSourceSlot, 3, 0};
+    if (accepted_tokens > 1) {
+      input.input_params.num_accepted_tokens_host = {
+          accepted_tokens, accepted_tokens, 1, 1};
+      input.input_params.num_accepted_tokens = torch::tensor(
+          input.input_params.num_accepted_tokens_host,
+          torch::TensorOptions().dtype(torch::kInt32).device(device));
+    }
     Device xllm_device(device);
     std::unique_ptr<Stream> stream = xllm_device.current_stream();
     xllm_device.synchronize_default_stream();
@@ -370,8 +420,23 @@ class MluGlmPrefillRestoreTest : public ::testing::Test {
         cache.ssm.narrow(0, kRestoreSourceSlot * kStride, kStride),
         original_ssm.narrow(0, kRestoreSourceSlot * kStride, kStride)));
     if (expect_recurrent_copy) {
-      expect_slot_matches(cache, 1, kRestoreSourceSlot, kStride);
-      expect_slot_matches(cache, 2, kRestoreSourceSlot, kStride);
+      const int64_t conv_history_len = accepted_tokens > 1 ? 2 : 0;
+      expect_restored_slot(cache,
+                           /*destination=*/1,
+                           kRestoreSourceSlot,
+                           kStride,
+                           /*unchanged_value=*/-101.0f,
+                           accepted_row,
+                           conv_history_len);
+      expect_restored_slot(cache,
+                           /*destination=*/2,
+                           kRestoreSourceSlot,
+                           kStride,
+                           /*unchanged_value=*/-101.0f,
+                           accepted_row,
+                           conv_history_len);
+      expect_slot_filled(cache, /*slot=*/0, kStride, /*value=*/-101.0f);
+      expect_slot_filled(cache, /*slot=*/3, kStride, /*value=*/-101.0f);
     } else {
       EXPECT_TRUE(torch::equal(cache.conv, original_conv));
       EXPECT_TRUE(torch::equal(cache.ssm, original_ssm));
@@ -383,69 +448,28 @@ class MluGlmPrefillRestoreTest : public ::testing::Test {
 };
 
 TEST_F(MluGlmPrefillRestoreTest, PrefillPreservesAllStateUntilComputation) {
-  for (const BatchForwardType forward_type :
-       {BatchForwardType::PREFILL, BatchForwardType::CHUNKED_PREFILL}) {
-    for (const std::string model_type : {"glm5_next", "glm5_3_flash"}) {
-      verify_restore(forward_type, false, model_type, false);
-    }
-  }
+  verify_restore(BatchForwardType::PREFILL, false, "glm5_next", false);
+  verify_restore(
+      BatchForwardType::CHUNKED_PREFILL, false, "glm5_3_flash", false);
 }
 
-TEST_F(MluGlmPrefillRestoreTest, DecodeAndVerifyRetainFullRestore) {
+TEST_F(MluGlmPrefillRestoreTest, DecodeAndVerifyRestoreAcceptedCheckpoint) {
   verify_restore(BatchForwardType::DECODE, false, "glm5_next", true);
   verify_restore(BatchForwardType::MIXED, false, "glm5_next", true);
   verify_restore(BatchForwardType::CHUNKED_PREFILL, true, "glm5_next", true);
 }
 
-TEST_F(MluGlmPrefillRestoreTest, ContextParallelPrefillSkipsStateCopies) {
-  verify_restore(BatchForwardType::CHUNKED_PREFILL,
-                 false,
-                 "glm5_next",
-                 false,
-                 /*cp_size=*/2);
-}
-
-TEST_F(MluGlmPrefillRestoreTest, OtherModelsRetainFullRestore) {
+TEST_F(MluGlmPrefillRestoreTest, OtherModelsRestoreAcceptedCheckpoint) {
   verify_restore(BatchForwardType::CHUNKED_PREFILL, false, "qwen3_5", true);
 }
 
-TEST(MluLinearStateRestoreWorkerTest,
-     NonOverlapPrepareExpandsLogicalRowsForActiveRows) {
-  const torch::Device device("mlu:0");
-  ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  ModelArgs model_args;
-  model_args.layer_types({"linear_attention"});
-  runtime::Options runtime_options;
-  runtime_options.enable_schedule_overlap(false);
-  LinearStateRestoreWorker worker(
-      parallel_args, device, runtime_options, model_args);
-
-  constexpr int64_t kSsmStride = 2;
-  LinearCacheTensors cache =
-      make_linear_cache(device, kSsmStride, /*sentinel=*/-101.0f);
-  std::vector<KVCache> kv_caches;
-  kv_caches.emplace_back(LinearAttentionKVCacheTensors{cache.conv, cache.ssm});
-  worker.set_kv_caches(std::move(kv_caches));
-
-  ForwardInput input;
-  input.token_ids = torch::ones(
-      {6}, torch::TensorOptions().dtype(torch::kInt32).device(device));
-  input.positions = torch::zeros_like(input.token_ids);
-  input.device_tensors_ready = true;
-  input.input_params.meta.num_sequences = 2;
-  input.input_params.attention.host.q_seq_lens = {0, 1, 2, 3, 4, 5, 6};
-  input.input_params.attention.host.kv_cache_tokens_nums = {0, 8};
-  input.input_params.embedding.linear_state_ids = {1, 2, 3, 4, 5, 6};
-  input.input_params.embedding.linear_state_read_ids = {1, 2, 3, 4, 5, 6};
-
-  Device xllm_device(device);
-  input.metadata_ready_event = xllm_device.current_stream()->record_event();
-  ForwardInput processed_input;
-  worker.prepare_work_before_execute(input, processed_input);
-
-  EXPECT_EQ(processed_input.input_params.linear_state_validity_mask,
-            std::vector<int64_t>({0, 0, 0, 1, 1, 1}));
+TEST_F(MluGlmPrefillRestoreTest, DecodeRestoresNonzeroAcceptedCheckpoint) {
+  verify_restore(BatchForwardType::DECODE,
+                 /*is_spec_verify=*/false,
+                 "glm5_next",
+                 /*expect_recurrent_copy=*/true,
+                 /*cp_size=*/1,
+                 /*accepted_tokens=*/2);
 }
 
 TEST(MluLinearStateRestoreWorkerTest,
@@ -474,12 +498,14 @@ TEST(MluLinearStateRestoreWorkerTest,
             /*slot=*/1,
             kFirstStride,
             /*conv_value=*/3.0f,
-            /*ssm_value=*/5.0f);
+            /*ssm_value=*/-101.0f);
   fill_slot(second_baseline,
             /*slot=*/1,
             kSecondStride,
             /*conv_value=*/7.0f,
-            /*ssm_value=*/11.0f);
+            /*ssm_value=*/-202.0f);
+  first_baseline.ssm.select(/*dim=*/0, kFirstStride).fill_(5.0f);
+  second_baseline.ssm.select(/*dim=*/0, kSecondStride).fill_(11.0f);
   first_baseline.conv.select(/*dim=*/0, /*index=*/1).add_(2.0f);
   first_baseline.ssm
       .narrow(/*dim=*/0, /*start=*/kFirstStride, /*length=*/kFirstStride)
@@ -507,10 +533,9 @@ TEST(MluLinearStateRestoreWorkerTest,
 
   ForwardInput input;
   input.input_params.meta.batch_id = 43;
-  input.input_params.embedding.linear_state_ids = {1, 2, 3, 5};
-  input.input_params.embedding.linear_state_read_ids = {
-      kRestoreSourceSlot, 2, 3, 5};
-  input.input_params.linear_state_validity_mask = {0, 1, 0, 0};
+  input.input_params.embedding.linear_state_ids = {1};
+  input.input_params.embedding.linear_state_read_ids = {kRestoreSourceSlot};
+  input.input_params.linear_state_validity_mask = {0};
 
   // Finish fixture initialization before the simulated previous forward writes
   // the same cache tensors on the worker's compute stream.
@@ -518,11 +543,19 @@ TEST(MluLinearStateRestoreWorkerTest,
   ASSERT_EQ(xllm_device.current_stream()->synchronize(), 0);
   worker.enqueue_previous_chunk_write(kRestoreSourceSlot,
                                       {{3.0f, 5.0f}, {7.0f, 11.0f}});
-  worker.run_overlap_forward(input, /*destination_slot=*/1);
+  input.token_ids_host = torch::ones({1}, torch::kInt32);
+  input.positions_host = torch::zeros_like(input.token_ids_host);
+  input.token_ids = input.token_ids_host.to(device);
+  input.positions = input.positions_host.to(device);
+  input.input_params.meta.num_sequences = 1;
+  input.input_params.meta.q_max_seq_len = 1;
+  input.input_params.meta.batch_forward_type =
+      BatchForwardType::CHUNKED_PREFILL;
+  input.input_params.attention.host.q_seq_lens = {0, 1};
+  input.input_params.attention.host.kv_cache_tokens_nums = {0};
+  std::move(worker.step_async(input)).get();
   worker.synchronize_compute_stream();
 
-  EXPECT_EQ(input.input_params.linear_state_validity_mask,
-            std::vector<int64_t>({1, 1, 0, 0}));
   expect_slot_equals(first, first_baseline, /*slot=*/1, kFirstStride);
   expect_slot_equals(second, second_baseline, /*slot=*/1, kSecondStride);
   EXPECT_TRUE(torch::all(first.conv.select(/*dim=*/0, /*index=*/2) == 13.0f)

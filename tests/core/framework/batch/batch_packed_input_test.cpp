@@ -21,28 +21,163 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/common/global_flags.h"
-#include "core/framework/batch/batch_input_builder.h"
+#include "core/framework/batch/batch.h"
 #include "core/framework/block/block_manager_impl.h"
+#include "core/framework/config/execution_config.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/json_object_grammar.h"
 #include "core/runtime/forward_params.h"
+#include "core/runtime/forward_shared_memory_manager.h"
 #include "core/runtime/params_utils.h"
 
 namespace xllm {
 
-TEST(BatchPackedInputTest, ModelInputConversionPreservesValidityMask) {
-  ModelInputParams input_params;
-  input_params.linear_state_validity_mask = {0, 1, 1, 0};
-  ModelInputParams converted = input_params.to(torch::Device(torch::kCPU));
-  EXPECT_EQ(converted.linear_state_validity_mask,
-            std::vector<int64_t>({0, 1, 1, 0}));
+#if defined(USE_NPU)
+TEST(BatchPackedInputTest,
+     DeferredSharedMemoryMaterializationReusesPinnedPayload) {
+  ASSERT_TRUE(ExecutionConfig::get_instance().use_contiguous_input_buffer());
+  const torch::Device device(torch::kPrivateUse1, 0);
+  ForwardInput input;
+  input.token_ids = torch::tensor({1, 2, 3}, torch::kInt32);
+  input.positions = torch::tensor({0, 1, 2}, torch::kInt32);
+
+  const std::string name = ForwardSharedMemoryManager::create_unique_name(
+      "batch_test_deferred_pinned_payload",
+      /*dp_group=*/0,
+      ForwardType::RAW_INPUT,
+      /*rank=*/0);
+  bool is_creator = false;
+  ForwardSharedMemoryManager writer(
+      name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
+  bool is_reader_creator = false;
+  ForwardSharedMemoryManager reader(
+      name, /*size=*/1 << 20, is_reader_creator, ForwardType::RAW_INPUT);
+  ASSERT_TRUE(writer.input_write(input));
+
+  ForwardInput deferred_input;
+  reader.input_read(deferred_input,
+                    device,
+                    InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE);
+  ASSERT_TRUE(deferred_input.input_host_buffer.is_pinned());
+  ASSERT_FALSE(deferred_input.device_tensors_ready);
+  const void* payload = deferred_input.input_host_buffer.data_ptr();
+  input.token_ids.fill_(9);
+  ASSERT_TRUE(writer.input_write(input));
+
+  const ForwardInput materialized_input =
+      deferred_input.to(device, torch::kFloat32);
+  EXPECT_EQ(materialized_input.input_host_buffer.data_ptr(), payload);
+  EXPECT_TRUE(materialized_input.input_host_buffer.is_pinned());
+  EXPECT_TRUE(materialized_input.device_tensors_ready);
+  EXPECT_EQ(materialized_input.device_input_buffer.device(), device);
+  deferred_input = ForwardInput();
+  EXPECT_TRUE(torch::equal(materialized_input.token_ids.cpu(),
+                           torch::tensor({1, 2, 3}, torch::kInt32)));
+  EXPECT_TRUE(torch::equal(materialized_input.token_ids_host,
+                           torch::tensor({1, 2, 3}, torch::kInt32)));
+  EXPECT_TRUE(torch::equal(materialized_input.positions.cpu(),
+                           torch::tensor({0, 1, 2}, torch::kInt32)));
 }
+
+TEST(BatchPackedInputTest, MaterializationPinsPageablePackedPayload) {
+  ASSERT_TRUE(ExecutionConfig::get_instance().use_contiguous_input_buffer());
+  const torch::Device device(torch::kPrivateUse1, 0);
+  ForwardInput input;
+  input.token_ids = torch::tensor({4, 5}, torch::kInt32);
+  input.positions = torch::tensor({0, 1}, torch::kInt32);
+  proto::PackedForwardInput packed_input;
+  ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
+
+  ForwardInput lazy_input;
+  packed_proto_to_forward_input(packed_input, lazy_input, device, nullptr);
+  lazy_input.input_host_buffer = lazy_input.input_host_buffer.clone();
+  ASSERT_FALSE(lazy_input.input_host_buffer.is_pinned());
+
+  const ForwardInput materialized_input =
+      lazy_input.to(device, torch::kFloat32);
+  EXPECT_NE(materialized_input.input_host_buffer.data_ptr(),
+            lazy_input.input_host_buffer.data_ptr());
+  EXPECT_TRUE(materialized_input.input_host_buffer.is_pinned());
+  EXPECT_TRUE(torch::equal(materialized_input.input_host_buffer,
+                           lazy_input.input_host_buffer));
+  lazy_input = ForwardInput();
+  EXPECT_TRUE(
+      torch::equal(materialized_input.token_ids.cpu(), input.token_ids));
+  EXPECT_TRUE(
+      torch::equal(materialized_input.positions.cpu(), input.positions));
+}
+#endif
+
+namespace {
+
+class ScopedDeathTestConfiguration final {
+ public:
+  ScopedDeathTestConfiguration()
+      : death_test_style_(::testing::FLAGS_gtest_death_test_style),
+        log_to_stderr_(FLAGS_logtostderr) {}
+
+  ~ScopedDeathTestConfiguration() {
+    ::testing::FLAGS_gtest_death_test_style = std::move(death_test_style_);
+    FLAGS_logtostderr = log_to_stderr_;
+  }
+
+ private:
+  std::string death_test_style_;
+  bool log_to_stderr_;
+};
+
+class PackedDecodeInput final {
+ public:
+  PackedDecodeInput() : manager_(make_options()) {
+    sampling_param_.logprobs = true;
+    stopping_checker_.set_max_generated_tokens(4);
+  }
+
+  ForwardInput make_decode_input(int32_t num_sequences = 1) {
+    SequenceParams params;
+    params.seq_capacity = 32;
+    params.sampling_param = &sampling_param_;
+    params.stopping_checker = &stopping_checker_;
+    params.enable_schedule_overlap = true;
+    Batch batch;
+    for (int32_t row = 0; row < num_sequences; ++row) {
+      const int32_t first_token = row * 4 + 1;
+      sequences_.emplace_back(std::make_unique<Sequence>(
+          row,
+          std::vector<int32_t>{first_token, first_token + 1, first_token + 2},
+          torch::Tensor(),
+          MMData(),
+          IncrementalDecoder("", 3, false, false),
+          params));
+      Sequence* sequence = sequences_.back().get();
+      sequence->kv_state().add_blocks(BlockType::KV, manager_.allocate(1));
+      sequence->kv_state().set_kv_cache_tokens_num(3);
+      sequence->append_token(first_token + 3);
+      batch.add(sequence, 1);
+    }
+    return batch.prepare_forward_input(1, 0, ModelArgs());
+  }
+
+ private:
+  static BlockManager::Options make_options() {
+    BlockManager::Options options;
+    options.num_blocks(8).block_size(4);
+    return options;
+  }
+
+  RequestSamplingParam sampling_param_;
+  StoppingChecker stopping_checker_;
+  BlockManagerImpl manager_;
+  std::vector<std::unique_ptr<Sequence>> sequences_;
+};
 
 template <typename T>
 bool tensor_equals_vector(const torch::Tensor& tensor,
@@ -59,61 +194,28 @@ bool tensor_equals_vector(const torch::Tensor& tensor,
   return true;
 }
 
+}  // namespace
+
+TEST(BatchPackedInputTest, ModelInputConversionExpandsMixedAdapterIds) {
+  ModelInputParams input_params;
+  input_params.adapter_ids = {7, 0, 11};
+#if defined(USE_NPU)
+  input_params.attention.host.q_seq_lens = {2, 1, 3};
+#else
+  input_params.attention.host.q_seq_lens = {0, 2, 3, 6};
+#endif
+  const ModelInputParams converted =
+      input_params.to(torch::Device(torch::kCPU));
+  ASSERT_TRUE(converted.adapter_ids_per_token.defined());
+  EXPECT_TRUE(tensor_equals_vector<int64_t>(converted.adapter_ids_per_token,
+                                            {7, 7, 0, 11, 11, 11}));
+}
+
 TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
-  RequestSamplingParam sampling_param;
-  sampling_param.logprobs = true;
-
-  StoppingChecker stopping_checker;
-  stopping_checker.set_max_generated_tokens(4);
-
-  SequenceParams seq_params;
-  seq_params.seq_capacity = 32;
-  seq_params.stopping_checker = &stopping_checker;
-  seq_params.sampling_param = &sampling_param;
-  seq_params.skip_special_tokens = true;
-  seq_params.echo = false;
-  seq_params.logprobs = true;
-  seq_params.enable_schedule_overlap = true;
-
-  torch::Tensor input_embedding;
-  MMData mm_data;
-  BlockManager::Options options;
-  options.num_blocks(3).block_size(4);
-  BlockManagerImpl manager(options);
-
-  IncrementalDecoder decoder("", 1, false, false);
-  Sequence seq(/*index=*/0,
-               /*token_ids=*/{1, 2, 3, 4},
-               input_embedding,
-               mm_data,
-               std::move(decoder),
-               seq_params);
-
-  seq.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
-
-  Sequence second_sequence(1,
-                           {5, 6, 7, 8},
-                           input_embedding,
-                           mm_data,
-                           IncrementalDecoder("", 1, false, false),
-                           seq_params);
-  second_sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
-
-  std::vector<Sequence*> sequences = {&seq, &second_sequence};
-  std::vector<uint32_t> budgets = {4, 4};
-  BatchInputBuilder builder(sequences,
-                            budgets,
-                            {},
-                            {},
-                            nullptr,
-                            /*batch_id=*/1,
-                            nullptr,
-                            BatchForwardType::DECODE);
-
-  ForwardInput input =
-      builder.build_forward_input(/*num_decoding_tokens=*/1,
-                                  /*min_decoding_batch_size=*/0);
+  PackedDecodeInput fixture;
+  ForwardInput input = fixture.make_decode_input(2);
   ASSERT_EQ(input.input_params.meta.num_sequences, 2);
+  input.input_params.embedding.engram_lookback_token_ids = {24, 23, 34, 33};
   input.input_params.embedding.linear_state_ids = {7, 8};
   input.input_params.embedding.linear_state_indices =
       torch::tensor({7, 8}, torch::kInt32);
@@ -137,6 +239,8 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
                                                     torch::kFloat32,
                                                     unpacked_input,
                                                     false));
+  EXPECT_EQ(unpacked_input.input_params.embedding.engram_lookback_token_ids,
+            (std::vector<int32_t>{24, 23, 34, 33}));
   EXPECT_FALSE(unpacked_input.input_params.dit_forward_input.has_value());
   EXPECT_EQ(unpacked_input.input_params.embedding.linear_state_ids,
             std::vector<int32_t>({7, 8}));
@@ -146,6 +250,8 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
                    .defined());
   ModelInputParams device_params =
       unpacked_input.input_params.to(torch::Device(torch::kCPU));
+  EXPECT_EQ(device_params.embedding.engram_lookback_token_ids,
+            (std::vector<int32_t>{24, 23, 34, 33}));
   EXPECT_TRUE(torch::equal(device_params.embedding.linear_state_read_indices,
                            torch::tensor({3, 4}, torch::kInt32)));
 }
@@ -153,6 +259,10 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
 TEST(BatchPackedInputTest,
      LinearReadIndicesPreserveHostIdsAndClearWithTargetState) {
   ModelInputParams params;
+  params.meta.num_sequences = 2;
+  params.linear_state_validity_mask = {0, 1};
+  params.linear_state_validity_mask_tensor =
+      torch::tensor({0, 1}, torch::kInt32);
   params.embedding.linear_state_ids = {7, 8};
   params.embedding.linear_state_read_ids = {3, 4};
   ModelInputParams device_params = params.to(torch::Device(torch::kCPU));
@@ -160,7 +270,13 @@ TEST(BatchPackedInputTest,
             std::vector<int32_t>({3, 4}));
   EXPECT_TRUE(torch::equal(device_params.embedding.linear_state_read_indices,
                            torch::tensor({3, 4}, torch::kInt32)));
+  EXPECT_EQ(device_params.linear_state_validity_mask,
+            (std::vector<int64_t>{0, 1}));
+  EXPECT_TRUE(torch::equal(device_params.linear_state_validity_mask_tensor,
+                           torch::tensor({0, 1}, torch::kInt32)));
   device_params.clear_linear_attention_state();
+  EXPECT_TRUE(device_params.linear_state_validity_mask.empty());
+  EXPECT_FALSE(device_params.linear_state_validity_mask_tensor.defined());
   EXPECT_TRUE(device_params.embedding.linear_state_ids.empty());
   EXPECT_TRUE(device_params.embedding.linear_state_read_ids.empty());
   EXPECT_FALSE(device_params.embedding.linear_state_indices.defined());
@@ -168,51 +284,8 @@ TEST(BatchPackedInputTest,
 }
 
 TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresSampleIdxes) {
-  RequestSamplingParam sampling_param;
-  sampling_param.logprobs = true;
-
-  StoppingChecker stopping_checker;
-  stopping_checker.set_max_generated_tokens(4);
-
-  SequenceParams seq_params;
-  seq_params.seq_capacity = 32;
-  seq_params.stopping_checker = &stopping_checker;
-  seq_params.sampling_param = &sampling_param;
-  seq_params.skip_special_tokens = true;
-  seq_params.echo = false;
-  seq_params.logprobs = true;
-  seq_params.enable_schedule_overlap = true;
-
-  torch::Tensor input_embedding;
-  MMData mm_data;
-  BlockManager::Options options;
-  options.num_blocks(2).block_size(4);
-  BlockManagerImpl manager(options);
-
-  IncrementalDecoder decoder("", 1, false, false);
-  Sequence seq(/*index=*/0,
-               /*token_ids=*/{1, 2, 3, 4},
-               input_embedding,
-               mm_data,
-               std::move(decoder),
-               seq_params);
-
-  seq.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
-
-  std::vector<Sequence*> sequences = {&seq};
-  std::vector<uint32_t> budgets = {4};
-  BatchInputBuilder builder(sequences,
-                            budgets,
-                            {},
-                            {},
-                            nullptr,
-                            /*batch_id=*/1,
-                            nullptr,
-                            BatchForwardType::DECODE);
-
-  ForwardInput input =
-      builder.build_forward_input(/*num_decoding_tokens=*/1,
-                                  /*min_decoding_batch_size=*/0);
+  PackedDecodeInput fixture;
+  ForwardInput input = fixture.make_decode_input(1);
   ASSERT_TRUE(input.sampling_params.sample_idxes.defined());
   input.sampling_params.filter_bitmask =
       torch::tensor({{static_cast<int32_t>(0x5)}},
@@ -308,6 +381,20 @@ TEST(BatchPackedInputTest, PackedProtoPreservesDiTGenerationParams) {
   ASSERT_TRUE(unpacked_input.input_params.dit_forward_input.has_value());
   const DiTForwardInput& unpacked_dit_input =
       *unpacked_input.input_params.dit_forward_input;
+  // Direct fields are the wire oracle: using only
+  // DiTGenerationParams::operator== could conceal a transport omission if that
+  // operator also missed the field.
+  const auto expect_text_params = [](const DiTGenerationParams& restored) {
+    EXPECT_EQ(restored.max_new_tokens, 96);
+    EXPECT_EQ(restored.diffusion_steps, 12);
+    EXPECT_FLOAT_EQ(restored.temperature, 0.6F);
+    EXPECT_EQ(restored.top_k, 32);
+    EXPECT_FLOAT_EQ(restored.top_p, 0.85F);
+    EXPECT_FLOAT_EQ(restored.repetition_penalty, 1.2F);
+    EXPECT_TRUE(restored.seed_is_set);
+    EXPECT_EQ(restored.seed, 1234567);
+  };
+  expect_text_params(unpacked_dit_input.generation_params);
   EXPECT_EQ(unpacked_dit_input.generation_params, params);
   ASSERT_EQ(unpacked_dit_input.media_sources.size(), 3u);
   EXPECT_EQ(unpacked_dit_input.media_sources.at(0).name, "prompt_video");
@@ -355,51 +442,12 @@ TEST(BatchPackedInputTest, PackedProtoPreservesDiTGenerationParams) {
   EXPECT_TRUE(torch::equal(*proto_input_round_trip.tensor_sources.get("latent"),
                            *dit_input.tensor_sources.get("latent")));
 
-  proto::DiTGenerationParams proto_params;
-  ASSERT_TRUE(generation_params_to_proto(params, &proto_params));
-  DiTGenerationParams proto_round_trip;
-  ASSERT_TRUE(proto_to_generation_params(proto_params, proto_round_trip));
-  EXPECT_EQ(proto_round_trip, params);
+  expect_text_params(proto_input_round_trip.generation_params);
 }
 
 TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
-  RequestSamplingParam sampling_param;
-  StoppingChecker stopping_checker;
-  stopping_checker.set_max_generated_tokens(4);
-
-  SequenceParams seq_params;
-  seq_params.seq_capacity = 32;
-  seq_params.stopping_checker = &stopping_checker;
-  seq_params.sampling_param = &sampling_param;
-  seq_params.enable_schedule_overlap = true;
-
-  MMData mm_data;
-  BlockManager::Options options;
-  options.num_blocks(2).block_size(4);
-  BlockManagerImpl manager(options);
-
-  IncrementalDecoder decoder("", 1, false, false);
-  Sequence sequence(/*index=*/0,
-                    /*token_ids=*/{1, 2, 3, 4},
-                    torch::Tensor(),
-                    mm_data,
-                    std::move(decoder),
-                    seq_params);
-  sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
-
-  std::vector<Sequence*> sequences = {&sequence};
-  std::vector<uint32_t> allowed_max_tokens = {4};
-  BatchInputBuilder builder(sequences,
-                            allowed_max_tokens,
-                            {},
-                            {},
-                            nullptr,
-                            /*batch_id=*/2,
-                            nullptr,
-                            BatchForwardType::DECODE);
-  ForwardInput input = builder.build_forward_input(
-      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
-
+  PackedDecodeInput fixture;
+  ForwardInput input = fixture.make_decode_input(1);
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   JsonObjectGrammarState state = grammar.initial_state();
   ASSERT_TRUE(state.accept_token(/*open_object=*/0));
@@ -430,60 +478,33 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
 }
 
 TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
-  // The assertions below inspect the CHECK message. Under the default fast
-  // style gtest forks this already multi-threaded test process, and the child
-  // can die before glog flushes, leaving no message to match. The threadsafe
-  // style re-executes the binary in a clean child instead.
+  ScopedDeathTestConfiguration death_test_configuration;
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   FLAGS_logtostderr = true;
-
-  // The payload header is consumed as [format_tag][descriptor_bytes]
-  // [tensor_arena_offset][tensor_arena_bytes] with no length self-description,
-  // so a foreign or corrupted header must be rejected before any field is
-  // parsed instead of shifting every later field.
   constexpr size_t kRawLayoutHeaderBytes = 4 * sizeof(uint64_t);
-
-  RequestSamplingParam sampling_param;
-  StoppingChecker stopping_checker;
-  stopping_checker.set_max_generated_tokens(4);
-
-  SequenceParams seq_params;
-  seq_params.seq_capacity = 32;
-  seq_params.stopping_checker = &stopping_checker;
-  seq_params.sampling_param = &sampling_param;
-  seq_params.enable_schedule_overlap = true;
-
-  MMData mm_data;
-  BlockManager::Options options;
-  options.num_blocks(2).block_size(4);
-  BlockManagerImpl manager(options);
-
-  IncrementalDecoder decoder("", 1, false, false);
-  Sequence sequence(/*index=*/0,
-                    /*token_ids=*/{1, 2, 3, 4},
-                    torch::Tensor(),
-                    mm_data,
-                    std::move(decoder),
-                    seq_params);
-  sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
-
-  std::vector<Sequence*> sequences = {&sequence};
-  std::vector<uint32_t> allowed_max_tokens = {4};
-  BatchInputBuilder builder(sequences,
-                            allowed_max_tokens,
-                            {},
-                            {},
-                            nullptr,
-                            /*batch_id=*/2,
-                            nullptr,
-                            BatchForwardType::DECODE);
-  ForwardInput input = builder.build_forward_input(
-      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
+  PackedDecodeInput fixture;
+  ForwardInput input = fixture.make_decode_input();
 
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
   const std::string payload = packed_input.payload();
   ASSERT_GE(payload.size(), kRawLayoutHeaderBytes);
+
+  // v5 has no occurrence identity; reject it before parsing the descriptor.
+  proto::PackedForwardInput v5_input = packed_input;
+  const uint64_t v5_tag = 0x584C4C4D00000005ULL;
+  std::memcpy(v5_input.mutable_payload()->data(), &v5_tag, sizeof(v5_tag));
+  ForwardInput v5_lazy;
+  packed_proto_to_forward_input(
+      v5_input, v5_lazy, torch::Device(torch::kCPU), nullptr);
+  ForwardInput v5_unpacked;
+  EXPECT_DEATH(detail::unpack_from_input_host_buffer(
+                   v5_lazy,
+                   torch::Device(torch::kCPU),
+                   torch::kFloat32,
+                   v5_unpacked,
+                   /*materialize_device_buffer=*/false),
+               "incompatible raw input format");
 
   // An engine build without the format tag leads with the old descriptor
   // length instead, which must not be parsed as a matching tag.

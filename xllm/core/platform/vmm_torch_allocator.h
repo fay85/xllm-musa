@@ -15,8 +15,8 @@ limitations under the License.
 
 #pragma once
 
-// VMMTorchAllocator is available for platforms using PyTorch's
-// CUDACachingAllocator / MUSACachingAllocator interface (CUDA, ILU, MUSA).
+// VMMTorchAllocator is only available for platforms using PyTorch's
+// CUDACachingAllocator interface (CUDA, ILU, ROCm, MUSA).
 #if defined(USE_CUDA) || defined(USE_ILU)
 #if TORCH_VERSION_MAJOR >= 2 && TORCH_VERSION_MINOR >= 10
 #include <ATen/cuda/MemPool.h>
@@ -311,16 +311,18 @@ class VMMTorchAllocator
 #include <torch_musa/csrc/core/MUSACachingAllocator.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
 
-#include "shared_vmm_allocator.h"
+#include <functional>
+#include <string>
+
+#include "core/platform/shared_vmm_allocator.h"
 
 namespace xllm {
 
-/**
- * @brief VMMTorchAllocator (MUSA) - PyTorch MemPool-compatible wrapper around
- * SharedVMMAllocator. Only raw_alloc/raw_alloc_with_stream/raw_delete are
- * expected at runtime; other overrides satisfy the interface.
- */
-class VMMTorchAllocator
+// Matches the torch_musa 2.9.1 MUSAAllocator vtable pinned in aot_config.py.
+// Re-pinning to 2.12+ must add getExpandableSegmentSizes and update snapshot
+// and recordHistory. Capture allocation uses raw_alloc and raw_delete.
+// raw_alloc_with_stream is part of the vtable and is not called by capture.
+class VMMTorchAllocator final
     : public c10::musa::MUSACachingAllocator::MUSAAllocator {
  public:
   explicit VMMTorchAllocator(SharedVMMAllocator* vmm_allocator)
@@ -343,8 +345,7 @@ class VMMTorchAllocator
     return ptr;
   }
 
-  void* raw_alloc_with_stream(size_t nbytes,
-                              musaStream_t /*stream*/) override {
+  void* raw_alloc_with_stream(size_t nbytes, musaStream_t /*stream*/) override {
     void* ptr = vmm_allocator_->allocate(nbytes);
     total_allocated_ += nbytes;
     alloc_count_++;
@@ -362,17 +363,14 @@ class VMMTorchAllocator
     vmm_allocator_->deallocate(ptr);
   }
 
-  c10::DataPtr allocate(size_t n) override {
+  c10::DataPtr allocate(size_t /*n*/) override {
     LOG(FATAL) << "VMMTorchAllocator::allocate() called unexpectedly!";
-    void* ptr = vmm_allocator_->allocate(n);
-    return {ptr, ptr, &raw_deleter, c10::Device(c10::kPrivateUse1)};
   }
 
-  void copy_data(void* dest,
-                 const void* src,
-                 std::size_t count) const override {
+  void copy_data(void* /*dest*/,
+                 const void* /*src*/,
+                 std::size_t /*count*/) const override {
     LOG(FATAL) << "VMMTorchAllocator::copy_data() called unexpectedly!";
-    musaMemcpy(dest, src, count, musaMemcpyDefault);
   }
 
   void init(int /*device_count*/) override {
@@ -381,7 +379,6 @@ class VMMTorchAllocator
 
   bool initialized() override {
     LOG(FATAL) << "VMMTorchAllocator::initialized() called unexpectedly!";
-    return vmm_allocator_->is_initialized();
   }
 
   std::string name() override { return "VMMTorchAllocator"; }
@@ -389,7 +386,6 @@ class VMMTorchAllocator
   c10::CachingDeviceAllocator::DeviceStats getDeviceStats(
       c10::DeviceIndex /*device*/) override {
     LOG(FATAL) << "VMMTorchAllocator::getDeviceStats() called unexpectedly!";
-    return {};
   }
 
   void resetAccumulatedStats(c10::DeviceIndex /*device*/) override {
@@ -403,7 +399,6 @@ class VMMTorchAllocator
 
   double getMemoryFraction(c10::DeviceIndex /*device*/) override {
     LOG(FATAL) << "VMMTorchAllocator::getMemoryFraction() called unexpectedly!";
-    return 1.0;
   }
 
   void setMemoryFraction(double /*fraction*/,
@@ -417,23 +412,14 @@ class VMMTorchAllocator
 
   bool isEnabled() const override {
     LOG(FATAL) << "VMMTorchAllocator::isEnabled() called unexpectedly!";
-    return true;
   }
 
-  void cacheInfo(c10::DeviceIndex /*device*/, size_t* largestBlock) override {
+  void cacheInfo(c10::DeviceIndex /*device*/, size_t* /*largestBlock*/) override {
     LOG(FATAL) << "VMMTorchAllocator::cacheInfo() called unexpectedly!";
-    if (largestBlock) {
-      *largestBlock =
-          vmm_allocator_->reserved_size() - vmm_allocator_->current_offset();
-    }
   }
 
-  void* getBaseAllocation(void* ptr, size_t* size) override {
+  void* getBaseAllocation(void* /*ptr*/, size_t* /*size*/) override {
     LOG(FATAL) << "VMMTorchAllocator::getBaseAllocation() called unexpectedly!";
-    if (size) {
-      *size = vmm_allocator_->mapped_size();
-    }
-    return ptr;
   }
 
   void recordStream(const c10::DataPtr& /*ptr*/,
@@ -443,14 +429,12 @@ class VMMTorchAllocator
 
   c10::musa::MUSACachingAllocator::ShareableHandle shareIpcHandle(
       void* /*ptr*/) override {
-    LOG(ERROR) << "VMMTorchAllocator::shareIpcHandle() called - not supported!";
-    TORCH_CHECK(false, name(), " does not support IPC");
+    LOG(FATAL) << "VMMTorchAllocator::shareIpcHandle() is not supported";
     return {};
   }
 
   std::shared_ptr<void> getIpcDevPtr(std::string /*handle*/) override {
-    LOG(ERROR) << "VMMTorchAllocator::getIpcDevPtr() called - not supported!";
-    TORCH_CHECK(false, name(), " does not support IPC");
+    LOG(FATAL) << "VMMTorchAllocator::getIpcDevPtr() is not supported";
     return nullptr;
   }
 
@@ -473,25 +457,22 @@ class VMMTorchAllocator
     LOG(FATAL) << "VMMTorchAllocator::enablePeerAccess() called unexpectedly!";
   }
 
-  musaError_t memcpyAsync(void* dst,
+  musaError_t memcpyAsync(void* /*dst*/,
                           int /*dstDevice*/,
-                          const void* src,
+                          const void* /*src*/,
                           int /*srcDevice*/,
-                          size_t count,
-                          musaStream_t stream,
+                          size_t /*count*/,
+                          musaStream_t /*stream*/,
                           bool /*p2p_enabled*/) override {
     LOG(FATAL) << "VMMTorchAllocator::memcpyAsync() called unexpectedly!";
-    return musaMemcpyAsync(dst, src, count, musaMemcpyDefault, stream);
   }
 
   c10::musa::MUSACachingAllocator::CheckpointDelta setCheckpointPoolState(
       c10::DeviceIndex /*device*/,
       std::shared_ptr<c10::musa::MUSACachingAllocator::AllocatorState> /*pps*/)
       override {
-    LOG(ERROR) << "VMMTorchAllocator::setCheckpointPoolState() called - not "
-                  "supported!";
-    TORCH_CHECK(false, name(), " does not support checkpointing");
-    return {};
+    LOG(FATAL)
+        << "VMMTorchAllocator::setCheckpointPoolState() is not supported";
   }
 
   void beginAllocateToPool(
@@ -517,7 +498,6 @@ class VMMTorchAllocator
                      c10::MempoolId_t /*id*/) override {
     LOG(FATAL)
         << "VMMTorchAllocator::getCheckpointState() called unexpectedly!";
-    return nullptr;
   }
 
   void emptyCache(c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
@@ -527,7 +507,6 @@ class VMMTorchAllocator
   c10::musa::MUSACachingAllocator::SnapshotInfo snapshot(
       c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
     LOG(FATAL) << "VMMTorchAllocator::snapshot() called unexpectedly!";
-    return {};
   }
 
   void recordHistory(
@@ -540,10 +519,6 @@ class VMMTorchAllocator
   }
 
  private:
-  static void raw_deleter(void* ptr) {
-    (void)ptr;
-  }
-
   SharedVMMAllocator* vmm_allocator_;
   size_t total_allocated_ = 0;
   size_t alloc_count_ = 0;

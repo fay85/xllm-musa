@@ -15,14 +15,13 @@
 
 import os
 import signal
-import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from xllm_export import LLMMaster, Options, RequestOutput, RequestParams, VLMMaster
+from xllm_export import LLMMaster, Options, RequestOutput, RequestParams, VLMMaster, init_config_from_option
 
 from . import utils
 from .errors import ValidationError
@@ -136,10 +135,12 @@ class LLM:
         use_cpp_chat_template: bool = True,
         disable_log_stats: bool = True,
         enable_sleep_mode: bool = False,
+        model_impl: str = "native",
+        max_vit_attention_units_per_chunk: int = 0,
         **kwargs: Any,
     ) -> None:
-        signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-        signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
+        signal.signal(signal.SIGTERM, utils._handle_shutdown_signal)
+        signal.signal(signal.SIGINT, utils._handle_shutdown_signal)
 
         if kwargs:
             unknown = ", ".join(sorted(kwargs.keys()))
@@ -158,10 +159,14 @@ class LLM:
             raise ValueError("LLM does not support DiT backend models")
         if model_type is None:
             raise ValueError("model_type is required for offline inference")
-        utils._configure_cpp_chat_template(use_cpp_chat_template, model_type)
 
+        model_impl = utils._normalize_model_impl(model_impl)
+        if model_impl == "python":
+            utils._configure_python_runtime()
         options = Options()
         options.model_path = model
+        options.model_impl = model_impl
+        options.use_cpp_chat_template = use_cpp_chat_template
         options.task_type = task
         options.draft_model_path = draft_model
         options.backend = backend
@@ -170,6 +175,7 @@ class LLM:
         options.max_cache_size = max_cache_size
         options.max_memory_utilization = max_memory_utilization
         options.enable_prefix_cache = enable_prefix_cache
+        options.max_vit_attention_units_per_chunk = max_vit_attention_units_per_chunk
         options.max_tokens_per_batch = max_tokens_per_batch
         options.max_seqs_per_batch = max_seqs_per_batch
         options.max_tokens_per_chunk_for_prefill = max_tokens_per_chunk_for_prefill
@@ -186,7 +192,7 @@ class LLM:
             free_port = utils.get_free_port()
             options.master_node_addr = "127.0.0.1:" + str(free_port)
         options.transfer_listen_port = transfer_listen_port
-        options.nnodes = nnodes
+        options.nnodes = utils._normalize_offline_nnodes(nnodes)
         options.node_rank = node_rank
         options.dp_size = dp_size
         options.cp_size = cp_size
@@ -211,11 +217,13 @@ class LLM:
         options.kv_cache_dtype = kv_cache_dtype
         options.disable_log_stats = disable_log_stats
         options.enable_sleep_mode = enable_sleep_mode
+        init_config_from_option(options, model_type)
         self._backend = backend
         if backend == "vlm":
             self.master = VLMMaster(options)
         else:
             self.master = LLMMaster(options)
+        utils._register_python_host_shutdown(self.master)
 
     def finish(self) -> None:
         try:

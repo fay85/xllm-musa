@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/dit_model_context.h"
 #include "core/framework/model_context.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "framework/parallel_state/parallel_state.h"
@@ -143,6 +144,24 @@ class SequenceParallelMixin {
     return outputs;
   }
 
+  torch::Tensor scatter_padded_sequence(const torch::Tensor& input,
+                                        int64_t dim) const {
+    if (!input.defined() || input.size(dim) == 0) {
+      return input;
+    }
+    return parallel_state::scatter(
+        input, process_group_, static_cast<int32_t>(dim));
+  }
+
+  torch::Tensor gather_padded_sequence(const torch::Tensor& input,
+                                       int64_t dim) const {
+    if (!sequence_parallel_enabled() || !input.defined()) {
+      return input;
+    }
+    return parallel_state::gather(
+        input.contiguous(), process_group_, static_cast<int32_t>(dim));
+  }
+
  private:
   int32_t world_size() const {
     return process_group_ == nullptr ? 1 : process_group_->world_size();
@@ -157,17 +176,15 @@ class SequenceParallelMixin {
       return input;
     }
 
-    const int64_t sequence_length = input.size(sequence_dim);
-    const int64_t padding_length =
-        (world_size() - sequence_length % world_size()) % world_size();
-    padding_lengths_[tensor_name] = padding_length;
+    const int64_t group_size = world_size();
+    padding_lengths_[tensor_name] =
+        (group_size - input.size(sequence_dim) % group_size) % group_size;
     if (!sequence_parallel_enabled()) {
       return input;
     }
 
     torch::Tensor padded_input = pad_tensor(input, tensor_name, sequence_dim);
-    return parallel_state::scatter(
-        padded_input, process_group_, static_cast<int32_t>(sequence_dim));
+    return scatter_padded_sequence(padded_input, sequence_dim);
   }
 
   torch::Tensor gather_sequence(const torch::Tensor& input,
@@ -177,9 +194,8 @@ class SequenceParallelMixin {
       return input;
     }
 
-    torch::Tensor output = parallel_state::gather(
-        input.contiguous(), process_group_, static_cast<int32_t>(sequence_dim));
-    return unpad_tensor(output, tensor_name, sequence_dim);
+    return unpad_tensor(
+        gather_padded_sequence(input, sequence_dim), tensor_name, sequence_dim);
   }
 
   int64_t normalize_dim(const torch::Tensor& input, int64_t dim) const {
@@ -209,6 +225,8 @@ class SequenceParallelMixin {
 // vae_parallel_exchange(). Ops needing the full global tensor use
 // vae_parallel_merge() then vae_parallel_split() to restore the local view.
 // When vae_size == 1 every op is identity.
+// vae_parallel_split checks global W >= vae_size; callers that need smaller
+// widths must pad upstream before split.
 //
 // Usage:
 //   class MyModule : public torch::nn::Module,
@@ -240,16 +258,19 @@ class VaeParallelMixin {
 
   /// Split global tensor along the last (W) dimension into this rank's slice.
   torch::Tensor vae_parallel_split(torch::Tensor x) const {
-    if (!vae_parallel_enabled()) {
-      return x;
+    return split_width(std::move(x), /*alignment=*/1);
+  }
+
+  /// Partition whole spatial cells to preserve downsample stride alignment.
+  /// Unlike the legacy overload, requires at least one cell per parallel rank.
+  torch::Tensor vae_parallel_split(torch::Tensor x, int64_t alignment) const {
+    CHECK_GT(alignment, 0);
+    CHECK_EQ(x.size(-1) % alignment, 0);
+    if (vae_parallel_enabled()) {
+      CHECK_GE(x.size(-1) / alignment, vae_size())
+          << "VAE width must provide at least one aligned column per rank";
     }
-    int64_t width = x.size(-1);
-    int64_t base_w = width / vae_size();
-    int64_t rem_w = width % vae_size();
-    int64_t start_w =
-        vae_rank() * base_w + std::min<int64_t>(vae_rank(), rem_w);
-    int64_t w_local = base_w + (vae_rank() < rem_w ? 1 : 0);
-    return x.slice(/*dim=*/-1, start_w, start_w + w_local).contiguous();
+    return split_width(std::move(x), alignment);
   }
 
   /// All-gather local slices along W, concatenate back to global tensor.
@@ -365,6 +386,21 @@ class VaeParallelMixin {
   }
 
  private:
+  torch::Tensor split_width(torch::Tensor x, int64_t alignment) const {
+    if (!vae_parallel_enabled()) {
+      return x;
+    }
+    const int64_t cells = x.size(-1) / alignment;
+    const int64_t base = cells / vae_size();
+    const int64_t remainder = cells % vae_size();
+    const int64_t start =
+        (vae_rank() * base + std::min<int64_t>(vae_rank(), remainder)) *
+        alignment;
+    const int64_t length =
+        (base + (vae_rank() < remainder ? 1 : 0)) * alignment;
+    return x.narrow(/*dim=*/-1, start, length).contiguous();
+  }
+
   // Valid only when vae_parallel_enabled(); pg_ is null for vae_size == 1.
   int32_t vae_size() const { return pg_->world_size(); }
   int32_t vae_rank() const { return pg_->rank(); }

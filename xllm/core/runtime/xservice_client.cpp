@@ -13,23 +13,31 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xservice_client.h"
+#include "core/runtime/xservice_client.h"
 
-#include <absl/strings/str_split.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
+#include <brpc/errno.pb.h>
 #include <glog/logging.h>
 #include <google/protobuf/util/json_util.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <nlohmann/json.hpp>
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <unordered_map>
 
+#include "common/bounded_retry.h"
+#include "common/metrics.h"
+#include "core/common/etcd_schema.h"
+#include "core/common/public_error.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/service_config.h"
-#include "core/runtime/native_provider_runtime.h"
+#include "core/framework/prefix_cache/prefix_cache_journal.h"
+#include "core/runtime/provider_contract.h"
 #include "util/env_var.h"
 #include "util/hash_util.h"
 #include "util/net.h"
@@ -37,77 +45,227 @@ limitations under the License.
 
 namespace xllm {
 namespace {
-static std::string ETCD_MASTER_SERVICE_KEY = "XLLM:SERVICE:MASTER";
-static std::string ETCD_XSERVICES_KEY_PREFIX =
-    "XLLM:SERVICE:";  // all xllm_service registration prefix
+
+inline constexpr uint32_t kKVEventContractVersion = 1;
+constexpr int32_t kGenerationsRpcTimeoutMs = 1000;
+
+proto::KVEventKind prefix_cache_kind_to_proto(PrefixCacheEventKind kind) {
+  switch (kind) {
+    case PrefixCacheEventKind::STORED:
+      return proto::KV_EVENT_KIND_STORED;
+    case PrefixCacheEventKind::REMOVED:
+      return proto::KV_EVENT_KIND_REMOVED;
+    case PrefixCacheEventKind::CLEARED:
+      return proto::KV_EVENT_KIND_CLEARED;
+  }
+  return proto::KV_EVENT_KIND_UNSPECIFIED;
+}
+
+proto::KVEventReason prefix_cache_reason_to_proto(PrefixCacheEventKind kind) {
+  switch (kind) {
+    case PrefixCacheEventKind::STORED:
+      return proto::KV_EVENT_REASON_PREFIX_PUBLISHED;
+    case PrefixCacheEventKind::REMOVED:
+      return proto::KV_EVENT_REASON_CAPACITY_EVICTED;
+    case PrefixCacheEventKind::CLEARED:
+      return proto::KV_EVENT_REASON_CACHE_RESET;
+  }
+  return proto::KV_EVENT_REASON_UNSPECIFIED;
+}
+
+// Converts an Engine-local output to the Service wire representation used by
+// live delivery and D's bounded seq=0 recovery payload.
+bool request_output_to_proto(const RequestOutput& output,
+                             proto::DisaggStreamGeneration* generation) {
+  if (generation == nullptr ||
+      output.outputs.size() >
+          static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return false;
+  }
+
+  generation->Clear();
+  generation->set_req_id(output.request_id);
+  generation->set_service_req_id(output.service_request_id);
+  if (output.status.has_value()) {
+    proto::GenerationStatus* status = generation->mutable_gen_status();
+    status->set_status_code(static_cast<int32_t>(output.status->code()));
+    status->set_status_msg(output.status->message());
+    if (output.status->reason() != FailureReason::UNSPECIFIED) {
+      status->set_failure_reason(static_cast<int32_t>(output.status->reason()));
+    }
+    if (output.status->param().has_value()) {
+      status->set_param(*output.status->param());
+    }
+    if (!output.status->ok()) {
+      const PublicHttpError error = public_error_from_status(*output.status);
+      proto::PublicError* public_error = status->mutable_error();
+      public_error->set_http_status_code(error.status_code);
+      public_error->set_type(error.type);
+      public_error->set_code(error.code);
+      public_error->set_message(error.message);
+      public_error->set_retryable(error.retryable);
+      if (error.param.has_value()) {
+        public_error->set_param(*error.param);
+      }
+    }
+  }
+  generation->set_finished(output.finished);
+  generation->set_finished_on_prefill_instance(
+      output.finished_on_prefill_instance);
+  if (output.usage.has_value()) {
+    const Usage& usage = *output.usage;
+    if (usage.num_prompt_tokens < 0 || usage.num_generated_tokens < 0 ||
+        usage.num_total_tokens < 0 || usage.num_cached_tokens < 0) {
+      return false;
+    }
+    proto::OutputUsage* proto_usage = generation->mutable_usage();
+    proto_usage->set_num_prompt_tokens(usage.num_prompt_tokens);
+    proto_usage->set_num_generated_tokens(usage.num_generated_tokens);
+    proto_usage->set_num_total_tokens(usage.num_total_tokens);
+    proto_usage->set_num_cached_tokens(usage.num_cached_tokens);
+  }
+
+  generation->mutable_outputs()->Reserve(
+      static_cast<int>(output.outputs.size()));
+  for (const SequenceOutput& sequence_output : output.outputs) {
+    if (sequence_output.index >
+            static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        sequence_output.token_ids.size() >
+            static_cast<size_t>(std::numeric_limits<int>::max())) {
+      return false;
+    }
+    proto::SequenceOutput* proto_output = generation->add_outputs();
+    proto_output->set_index(static_cast<int32_t>(sequence_output.index));
+    proto_output->set_text(sequence_output.text);
+    proto_output->set_finish_reason(sequence_output.finish_reason.value_or(""));
+    proto_output->mutable_token_ids()->Reserve(
+        static_cast<int>(sequence_output.token_ids.size()));
+    for (int32_t token_id : sequence_output.token_ids) {
+      proto_output->add_token_ids(token_id);
+    }
+    if (!sequence_output.logprobs.has_value()) {
+      continue;
+    }
+    if (sequence_output.logprobs->size() >
+        static_cast<size_t>(std::numeric_limits<int>::max())) {
+      return false;
+    }
+    proto_output->mutable_logprobs()->Reserve(
+        static_cast<int>(sequence_output.logprobs->size()));
+    for (const LogProb& logprob : *sequence_output.logprobs) {
+      proto::LogProb* proto_logprob = proto_output->add_logprobs();
+      proto::LogProbData* data = proto_logprob->mutable_log_prob_data();
+      data->set_token(logprob.token);
+      data->set_token_id(logprob.token_id);
+      data->set_logprob(logprob.logprob);
+      data->set_finished_token(logprob.finished_token);
+      if (!logprob.top_logprobs.has_value()) {
+        continue;
+      }
+      if (logprob.top_logprobs->size() >
+          static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return false;
+      }
+      proto_logprob->mutable_top_logprobs()->Reserve(
+          static_cast<int>(logprob.top_logprobs->size()));
+      for (const LogProbData& top_logprob : *logprob.top_logprobs) {
+        proto::LogProbData* proto_top = proto_logprob->add_top_logprobs();
+        proto_top->set_token(top_logprob.token);
+        proto_top->set_token_id(top_logprob.token_id);
+        proto_top->set_logprob(top_logprob.logprob);
+        proto_top->set_finished_token(top_logprob.finished_token);
+      }
+    }
+  }
+  return true;
+}
+
+bool same_kv_identity(const proto::KVStreamIdentity& left,
+                      const proto::KVStreamIdentity& right) {
+  return left.engine().provider_id() == right.engine().provider_id() &&
+         left.engine().profile_digest() == right.engine().profile_digest() &&
+         left.engine().engine_uid() == right.engine().engine_uid() &&
+         left.model_revision() == right.model_revision() &&
+         left.incarnation_id() == right.incarnation_id();
+}
+
 constexpr const char* kEtcdUsernameEnvVar = "ETCD_USERNAME";
 constexpr const char* kEtcdPasswordEnvVar = "ETCD_PASSWORD";
 static std::unordered_map<xllm_service::proto::InstanceType, std::string>
     ETCD_KEYS_PREFIX_MAP = {
-        {xllm_service::proto::InstanceType::DEFAULT, "XLLM:DEFAULT:"},
-        {xllm_service::proto::InstanceType::PREFILL, "XLLM:PREFILL:"},
-        {xllm_service::proto::InstanceType::DECODE, "XLLM:DECODE:"},
-        {xllm_service::proto::InstanceType::MIX, "XLLM:MIX:"},
+        {xllm_service::proto::InstanceType::DEFAULT,
+         etcd_schema::kDefaultInstancePrefix},
+        {xllm_service::proto::InstanceType::PREFILL,
+         etcd_schema::kPrefillInstancePrefix},
+        {xllm_service::proto::InstanceType::DECODE,
+         etcd_schema::kDecodeInstancePrefix},
+        {xllm_service::proto::InstanceType::MIX,
+         etcd_schema::kMixInstancePrefix},
 };
 
-void fill_native_engine_state(NativeEngineStateBuilder& builder,
-                              const proto::ProviderDescriptor& descriptor,
-                              const BlockManagerPool& block_manager_pool,
-                              xllm_service::proto::HeartbeatRequest* request) {
-  const uint32_t dp_count = std::max<uint32_t>(descriptor.topology().dp(), 1);
-  const std::vector<size_t> free_blocks = block_manager_pool.num_free_blocks();
-  const std::vector<size_t> used_blocks = block_manager_pool.num_used_blocks();
-  // Prefix-cache blocks are not free, but the allocator can evict them.
-  // Reporting them as reclaimable lets the service admit the next request
-  // instead of waiting out the queue and returning 503.
-  const std::vector<size_t> prefix_cache_blocks =
-      block_manager_pool.num_blocks_in_prefix_cache();
-  NativeEngineStateSnapshot snapshot;
-  snapshot.observed_at_unix_ms =
-      static_cast<uint64_t>(absl::ToUnixMillis(absl::Now()));
-  snapshot.lifecycle = proto::ENGINE_LIFECYCLE_READY;
-  snapshot.kv_free_blocks.assign(dp_count, 0);
-  snapshot.kv_used_blocks.assign(dp_count, 0);
-  snapshot.prefix_cache_reclaimable_blocks.assign(dp_count, 0);
-  snapshot.kv_total_blocks.assign(dp_count, 0);
-  snapshot.admission_reserve_blocks.assign(dp_count, 0);
-  for (uint32_t rank = 0; rank < dp_count; ++rank) {
-    const uint64_t free = rank < free_blocks.size()
-                              ? static_cast<uint64_t>(free_blocks[rank])
-                              : 0;
-    const uint64_t used = rank < used_blocks.size()
-                              ? static_cast<uint64_t>(used_blocks[rank])
-                              : 0;
-    uint64_t total = free + used;
-    if (static_cast<uint64_t>(block_manager_pool.num_blocks()) > total) {
-      total = block_manager_pool.num_blocks();
-    }
-    const uint64_t clamped_free = std::min(free, total);
-    const uint64_t clamped_used = std::min(used, total - clamped_free);
-    const uint64_t cached =
-        rank < prefix_cache_blocks.size()
-            ? static_cast<uint64_t>(prefix_cache_blocks[rank])
-            : 0;
-    const uint64_t occupied = total - clamped_free - clamped_used;
-    const uint64_t reclaimable = std::min(cached, occupied);
-    // xllm_service BatchCreditCoordinator treats kv_free_blocks as
-    // num_available_blocks (free + evictable prefix cache) and ignores
-    // prefix_cache_reclaimable_blocks. Folding idle reclaimable prefix-cache
-    // blocks into kv_free_blocks prevents router credit starvation once prefix
-    // cache fills up while keeping kv_used_blocks / kv_used_ratio exact.
-    snapshot.kv_free_blocks[rank] = clamped_free + reclaimable;
-    snapshot.kv_used_blocks[rank] = clamped_used;
-    snapshot.kv_total_blocks[rank] = total;
-    snapshot.prefix_cache_reclaimable_blocks[rank] = 0;
+struct ControlPlaneFailure {
+  std::string reason;
+  std::string detail;
+};
+
+ControlPlaneFailure control_plane_failure(
+    bool issued,
+    const brpc::Controller& controller,
+    const xllm_service::proto::Status& response) {
+  if (!issued) {
+    return {.reason = "MASTER_STUB_UNAVAILABLE",
+            .detail = "master RPC stub is unavailable"};
   }
-  std::string error;
-  const std::optional<proto::EngineState> state =
-      builder.build(snapshot, &error);
-  if (!state.has_value()) {
-    LOG(ERROR) << "Failed to build Native EngineState: " << error;
-    return;
+  if (controller.Failed()) {
+    return {.reason = "RPC_FAILED", .detail = controller.ErrorText()};
   }
-  *request->mutable_engine_state() = *state;
+  return {.reason = "REMOTE_REJECTED",
+          .detail = response.status_msg().empty()
+                        ? "remote Service returned ok=false"
+                        : response.status_msg()};
+}
+
+void log_control_plane_failure(const char* lane,
+                               const std::string& master_addr,
+                               const ControlPlaneFailure& failure,
+                               const FailureObservation& observation) {
+  if (observation.action == FailureReportAction::kFirstFailure) {
+    LOG(WARNING) << "engine_control_state_change lane=" << lane
+                 << " lifecycle=DEGRADED master=" << master_addr
+                 << " reason=" << failure.reason
+                 << " retry_delay_ms=" << observation.retry_delay.count()
+                 << " detail=" << failure.detail;
+  } else if (observation.action == FailureReportAction::kPeriodicSummary) {
+    LOG(WARNING) << "engine_control_suppressed_summary lane=" << lane
+                 << " lifecycle=DEGRADED consecutive_failures="
+                 << observation.consecutive_failures
+                 << " suppressed_since_last_report="
+                 << observation.suppressed_since_last_report
+                 << " total_suppressed=" << observation.total_suppressed
+                 << " duration_ms=" << observation.duration_ms
+                 << " last_reason=" << observation.last_reason;
+  }
+}
+
+void log_control_plane_recovery(const char* lane,
+                                const std::string& master_addr,
+                                const FailureRecovery& recovery) {
+  LOG(INFO) << "engine_control_state_change lane=" << lane
+            << " lifecycle=READY master=" << master_addr
+            << " recovered_after_failures=" << recovery.consecutive_failures
+            << " suppressed=" << recovery.total_suppressed
+            << " duration_ms=" << recovery.duration_ms
+            << " last_reason=" << recovery.last_reason;
+}
+
+bool check_instance_name(const std::string& name) {
+  if (!xllm::net::is_valid_host_port(name)) {
+    LOG(ERROR) << "Invalid instance endpoint; expected host:port or "
+                  "[ipv6]:port.";
+    return false;
+  }
+
+  return true;
 }
 
 bool add_provider_descriptor_to_registration(
@@ -127,8 +285,8 @@ bool add_provider_descriptor_to_registration(
     }
     return false;
   }
-  nlohmann::json descriptor_json =
-      nlohmann::json::parse(descriptor_text, nullptr, false);
+  nlohmann::json descriptor_json = nlohmann::json::parse(
+      descriptor_text, nullptr, /*allow_exceptions=*/false);
   if (descriptor_json.is_discarded()) {
     if (error != nullptr) {
       *error = "Native Provider Descriptor JSON is invalid";
@@ -144,43 +302,48 @@ bool add_provider_descriptor_to_registration(
   return true;
 }
 
-std::string parse_instance_name(const std::string& name) {
-  if (name.empty()) return "";
-  // Validate the format of instance name
-  // The format is `ip:port` currently.
-  auto pos = name.find(':');
-  if (pos == std::string::npos) {
-    // only offer the port, we need to fill the ip address
-    return xllm::net::get_local_ip_addr() + ":" + name;
-  }
-  return name;
-}
-
-bool check_instance_name(const std::string& name) {
-  std::vector<std::string> addr = absl::StrSplit(name, ':');
-  // Now only support `ip:port` format
-  if (addr.size() != 2 || addr[0].empty() || addr[1].empty()) {
-    LOG(ERROR)
-        << "Invalid instance name format, now only support `ip:port` style.";
-    return false;
-  }
-
-  return true;
-}
-
 }  // namespace
 
 bool XServiceClient::init(const std::string& etcd_addr,
                           const std::string& instance_name,
-                          const BlockManagerPool* block_manager_pool,
+                          BlockManagerPool* block_manager_pool,
                           const std::string& etcd_namespace) {
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   if (initialize_done_) {
+    if (exited_.load()) {
+      LOG(ERROR) << "XServiceClient is stopping; initialization rejected.";
+      return false;
+    }
     LOG(INFO) << "XServiceClient is already initialized, skipping.";
     return true;
   }
 
   if (etcd_addr.empty()) {
     LOG(ERROR) << "etcd_addr address is empty.";
+    return false;
+  }
+
+  const DistributedConfig& distributed_config =
+      DistributedConfig::get_instance();
+  if (!etcd_schema::valid_control_plane_shard_id(
+          distributed_config.control_plane_shard_id())) {
+    LOG(ERROR) << "Invalid control_plane_shard_id; expected 1-64 ASCII "
+                  "letters, digits, '.', '_' or '-'";
+    return false;
+  }
+  master_service_key_ = etcd_schema::master_service_key_for_shard(
+      distributed_config.control_plane_shard_id());
+  xservices_key_prefix_ = etcd_schema::router_member_prefix_for_shard(
+      distributed_config.control_plane_shard_id());
+  if (!valid_registration_lease_timing(
+          distributed_config.etcd_ttl(),
+          distributed_config.heart_beat_interval())) {
+    LOG(ERROR) << "Invalid service-routing membership timing: etcd_ttl="
+               << distributed_config.etcd_ttl() << "s, heart_beat_interval="
+               << distributed_config.heart_beat_interval()
+               << "s. etcd_ttl must be at least "
+               << kMinRegistrationLeaseTtlSeconds
+               << "s and the reconcile interval must be in (0, ttl/3].";
     return false;
   }
 
@@ -204,6 +367,7 @@ bool XServiceClient::init(const std::string& etcd_addr,
                << kEtcdPasswordEnvVar << " must be set together.";
     return false;
   }
+  exited_.store(false, std::memory_order_release);
   if (has_etcd_auth_user) {
     etcd_client_ = std::make_unique<EtcdClient>(
         etcd_addr, etcd_username, etcd_password, etcd_namespace);
@@ -212,10 +376,19 @@ bool XServiceClient::init(const std::string& etcd_addr,
   }
 
   // connect master xllm_service
-  while (!etcd_client_->get_master_service(ETCD_MASTER_SERVICE_KEY,
-                                           &master_xservice_addr_)) {
+  while (!exited_.load()) {
+    if (etcd_client_->get_master_service(master_service_key_,
+                                         &master_xservice_addr_)) {
+      break;
+    }
     LOG(ERROR) << "Master service not set, wait 2s!";
-    sleep(2);
+    std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
+    kv_event_wait_cv_.wait_for(
+        lock, std::chrono::seconds(2), [this]() { return exited_.load(); });
+  }
+  if (exited_.load()) {
+    LOG(INFO) << "XServiceClient initialization cancelled during shutdown.";
+    return false;
   }
 
   if (!check_instance_name(master_xservice_addr_)) {
@@ -232,8 +405,7 @@ bool XServiceClient::init(const std::string& etcd_addr,
 
   // Get and connect to all existing xllm_service instances.
   std::vector<std::string> all_services;
-  if (etcd_client_->get_all_xservices(ETCD_XSERVICES_KEY_PREFIX,
-                                      &all_services)) {
+  if (etcd_client_->get_all_xservices(xservices_key_prefix_, &all_services)) {
     for (const auto& service_addr : all_services) {
       if (service_addr != master_xservice_addr_ &&
           check_instance_name(service_addr)) {
@@ -241,6 +413,8 @@ bool XServiceClient::init(const std::string& etcd_addr,
       }
     }
   }
+
+  block_manager_pool_ = block_manager_pool;
 
   // heartbeat thread
   heartbeat_thread_ =
@@ -253,16 +427,14 @@ bool XServiceClient::init(const std::string& etcd_addr,
                             uint64_t prefix_len) {
     handle_master_service_watch(response, prefix_len);
   };
-  etcd_client_->add_watch(ETCD_MASTER_SERVICE_KEY, master_func);
+  etcd_client_->add_watch(master_service_key_, master_func);
 
   // watch all xllm_service changes
   auto xservices_func = [this](const etcd::Response& response,
                                uint64_t prefix_len) {
     handle_xservices_watch(response, prefix_len);
   };
-  etcd_client_->add_watch(ETCD_XSERVICES_KEY_PREFIX, xservices_func);
-
-  block_manager_pool_ = block_manager_pool;
+  etcd_client_->add_watch(xservices_key_prefix_, xservices_func);
 
   initialize_done_ = true;
   return true;
@@ -274,71 +446,155 @@ void XServiceClient::set_scheduler(Scheduler* scheduler) {
 
 void XServiceClient::set_engine(Engine* engine) { engine_ = engine; }
 
-std::optional<proto::ProviderDescriptor>
-XServiceClient::get_provider_descriptor() const {
+std::optional<std::pair<proto::ProviderDescriptor, std::string>>
+XServiceClient::registered_provider_snapshot() const {
   std::lock_guard<std::mutex> lock(registration_mutex_);
-  return provider_descriptor_;
+  if (exited_.load(std::memory_order_acquire) ||
+      !register_done_.load(std::memory_order_acquire) ||
+      !provider_descriptor_ || incarnation_id_.empty()) {
+    return std::nullopt;
+  }
+  return std::make_pair(*provider_descriptor_, incarnation_id_);
 }
 
-XServiceClient::~XServiceClient() {
-  exited_.store(true);
+XServiceClient::~XServiceClient() { shutdown(); }
+
+void XServiceClient::stop_background_workers() {
+  // Wake a registration/init wait before taking the lifecycle lock it owns.
+  {
+    std::lock_guard<std::mutex> lock(kv_event_wait_mutex_);
+    exited_.store(true, std::memory_order_release);
+  }
+  kv_event_wait_cv_.notify_all();
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  stop_background_workers_locked();
+}
+
+void XServiceClient::stop_background_workers_locked() {
+  LOG(INFO) << "XServiceClient background workers stopping...";
+  {
+    std::lock_guard<std::mutex> lock(kv_event_wait_mutex_);
+    exited_.store(true, std::memory_order_release);
+  }
+  kv_event_wait_cv_.notify_all();
+  if (etcd_client_ != nullptr) {
+    etcd_client_->stop_watch();
+  }
   if (heartbeat_thread_ && heartbeat_thread_->joinable()) {
     heartbeat_thread_->join();
   }
   if (reconcile_thread_ && reconcile_thread_->joinable()) {
     reconcile_thread_->join();
   }
+  if (kv_event_thread_ && kv_event_thread_->joinable()) {
+    kv_event_thread_->join();
+  }
+  if (kv_event_thread_ != nullptr) {
+    // Retire the previous owner's queued hashes before a new publisher
+    // starts.
+    PrefixCacheJournal::instance()->publish_cleared();
+    PrefixCacheJournal::instance()->set_publishing_enabled(false);
+  }
+  heartbeat_thread_.reset();
+  reconcile_thread_.reset();
+  kv_event_thread_.reset();
+}
+
+void XServiceClient::shutdown() {
+  // Wake a registration/init wait before taking the lifecycle lock it owns.
+  {
+    std::lock_guard<std::mutex> lock(kv_event_wait_mutex_);
+    exited_.store(true, std::memory_order_release);
+  }
+  kv_event_wait_cv_.notify_all();
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  stop_background_workers_locked();
+
+  {
+    std::lock_guard<std::mutex> lock(registration_mutex_);
+    register_done_.store(false, std::memory_order_release);
+    registration_key_.clear();
+    engine_state_builder_.reset();
+    provider_descriptor_.reset();
+    incarnation_id_.clear();
+  }
+  {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    master_xservice_addr_.clear();
+    xservice_stubs_.clear();
+    xservice_channels_.clear();
+  }
+  etcd_client_.reset();
+  block_manager_pool_ = nullptr;
+  scheduler_ = nullptr;
+  engine_ = nullptr;
+  kv_failed_commit_version_.reset();
+  kv_failed_commit_error_.clear();
+  kv_last_pushed_version_ = 0;
+  initialize_done_.store(false, std::memory_order_release);
+  LOG(INFO) << "XServiceClient background workers stopped.";
 }
 
 std::string XServiceClient::get_instance_name() { return instance_name_; }
 
 bool XServiceClient::register_instance_with_retry(const std::string& key,
                                                   const std::string& value) {
-  int retry_cnt = 0;
-  while (!etcd_client_->register_instance(
-      key, value, ::xllm::DistributedConfig::get_instance().etcd_ttl())) {
-    if (retry_cnt >= 30) {
+  for (int32_t retry_cnt = 0; retry_cnt <= 30 && !exited_.load(); ++retry_cnt) {
+    if (etcd_client_->register_instance(
+            key, value, ::xllm::DistributedConfig::get_instance().etcd_ttl())) {
+      return !exited_.load();
+    }
+    if (retry_cnt == 30) {
       LOG(ERROR) << "Register instance failed! key: " << key;
       return false;
     }
-
     LOG(WARNING) << "Register instance failed, wait 2s! key: " << key;
-    sleep(2);
-    retry_cnt++;
+    std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
+    kv_event_wait_cv_.wait_for(
+        lock, std::chrono::seconds(2), [this]() { return exited_.load(); });
   }
-  return true;
+  return false;
 }
 
 bool XServiceClient::reconcile_registration() {
   std::string registration_key;
-  std::string registration_value;
   {
     std::lock_guard<std::mutex> lock(registration_mutex_);
-    if (!register_done_.load() || registration_key_.empty() ||
-        registration_value_.empty()) {
+    if (!register_done_.load() || registration_key_.empty()) {
       return true;
     }
     registration_key = registration_key_;
-    registration_value = registration_value_;
   }
 
-  std::string current_value;
-  if (etcd_client_->get(registration_key, &current_value) &&
-      !current_value.empty()) {
+  const RegistrationReconcileAction action = registration_reconcile_action(
+      etcd_client_->lookup_registration(registration_key));
+  if (action == RegistrationReconcileAction::kKeepServing) {
     return true;
   }
+  if (action == RegistrationReconcileAction::kRetryLookup) {
+    LOG(WARNING) << "Could not verify instance membership in etcd; retaining "
+                    "the current registration while lookup is retried: "
+                 << registration_key;
+    return false;
+  }
 
-  LOG(WARNING) << "Detected missing instance registration in etcd, "
-                  "re-registering instance: "
-               << registration_key;
-  return register_instance_with_retry(registration_key, registration_value);
+  LOG(FATAL) << "Instance membership was lost in etcd. The current process "
+                "must stop and a fresh process must register again. key="
+             << registration_key;
+  return false;
 }
 
 void XServiceClient::reconcile_registration_loop() {
   while (!exited_.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(
+    const auto interval = std::chrono::milliseconds(static_cast<int64_t>(
         ::xllm::DistributedConfig::get_instance().heart_beat_interval() *
-        1000)));
+        1000));
+    std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
+    if (kv_event_wait_cv_.wait_for(
+            lock, interval, [this]() { return exited_.load(); })) {
+      break;
+    }
+    lock.unlock();
     if (!register_done_.load()) continue;
 
     if (!reconcile_registration()) {
@@ -348,8 +604,14 @@ void XServiceClient::reconcile_registration_loop() {
 }
 
 void XServiceClient::register_instance(const InstanceInfo& instance_info) {
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  if (exited_.load()) {
+    LOG(INFO) << "Instance registration cancelled during shutdown.";
+    return;
+  }
+  CHECK(initialize_done_.load() && etcd_client_ != nullptr)
+      << "Instance registration requires an initialized XServiceClient.";
   InstanceInfo registered_info = instance_info;
-  registered_info.incarnation_id = incarnation_id_;
   if (registered_info.register_ts_ms == 0) {
     registered_info.register_ts_ms =
         static_cast<uint64_t>(absl::ToUnixMillis(absl::Now()));
@@ -373,50 +635,93 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
   }
 
   const std::string key = key_prefix + registered_info.name;
-  nlohmann::json registration = registered_info.serialize_to_json();
+  if (registered_info.incarnation_id.empty()) {
+    registered_info.incarnation_id = incarnation_id_;
+  }
+  std::shared_ptr<EngineStateBuilder> engine_state_builder;
+  std::optional<proto::ProviderDescriptor> provider_descriptor;
+  std::optional<ProviderDescriptorConfig> descriptor_config;
+  bool journal_ready = false;
   if (engine_ != nullptr && block_manager_pool_ != nullptr) {
     std::string error;
-    const std::optional<NativeProviderDescriptorConfig> config =
-        collect_native_provider_descriptor_config(
-            registered_info, *engine_, *block_manager_pool_, &error);
-    if (config.has_value()) {
-      const std::optional<proto::ProviderDescriptor> descriptor =
-          build_native_provider_descriptor(*config, &error);
-      if (!descriptor.has_value() || !add_provider_descriptor_to_registration(
-                                         *descriptor, &registration, &error)) {
-        LOG(FATAL) << "Failed to build Native V2 registration: " << error;
-        return;
-      }
-      LOG(INFO) << "Attached Native Provider Descriptor, engine="
-                << descriptor->identity().engine_uid()
-                << ", model=" << descriptor->model().model_revision()
-                << ", connector=" << descriptor->kv().connector();
-      {
-        std::lock_guard<std::mutex> lock(registration_mutex_);
-        provider_descriptor_ = *descriptor;
-        engine_state_builder_ =
-            std::make_shared<NativeEngineStateBuilder>(*descriptor);
-      }
-    } else if (!error.empty()) {
-      LOG(FATAL) << "Native V2 registration is malformed: " << error;
+    descriptor_config = collect_native_provider_descriptor_config(
+        registered_info, *engine_, *block_manager_pool_, &error);
+    if (!descriptor_config.has_value() && !error.empty()) {
+      LOG(FATAL) << "Failed to collect Native V2 registration: " << error;
       return;
     }
+    if (descriptor_config.has_value()) {
+      // Keep the top-level registration field identical to
+      // descriptor.topology.super_node_id. An empty value stays a wildcard.
+      registered_info.super_node_id = descriptor_config->super_node_id;
+    }
+  }
+  nlohmann::json registration = registered_info.serialize_to_json();
+  if (descriptor_config.has_value()) {
+    std::string error;
+    provider_descriptor =
+        build_native_provider_descriptor(*descriptor_config, &error);
+    if (!provider_descriptor.has_value() ||
+        !add_provider_descriptor_to_registration(
+            *provider_descriptor, &registration, &error)) {
+      LOG(FATAL) << "Failed to build Native V2 registration: " << error;
+      return;
+    }
+    engine_state_builder =
+        std::make_shared<EngineStateBuilder>(*provider_descriptor);
+
+    // The journal is ready for the life of the process. Its drain watermark
+    // starts at 8192 and grows with the resident hash set; it does not need
+    // the block-manager capacity.
+    journal_ready = block_manager_pool_->options().enable_prefix_cache();
   }
   const std::string value = registration.dump();
   {
     std::lock_guard<std::mutex> lock(registration_mutex_);
     instance_name_ = registered_info.name;
     registration_key_ = key;
-    registration_value_ = value;
+    engine_state_builder_ = std::move(engine_state_builder);
+    provider_descriptor_ = std::move(provider_descriptor);
   }
 
   if (!register_instance_with_retry(key, value)) {
+    if (exited_.load()) {
+      LOG(INFO) << "Instance registration cancelled during shutdown, key="
+                << key;
+      return;
+    }
     LOG(FATAL) << "Register instance to etcd failed!";
     return;
   }
 
   register_done_.store(true);
+  // Membership is the fencing authority for KV events. Starting this sender
+  // before etcd registration succeeds lets a valid journal race the Service
+  // registry and produces a deterministic REMOTE_REJECTED first batch.
+  if (journal_ready && kv_event_thread_ == nullptr) {
+    // Enable before the drain thread starts so the first inserts are queued
+    // for the consumer that is about to run.
+    PrefixCacheJournal::instance()->set_publishing_enabled(true);
+    kv_event_thread_ =
+        std::make_unique<std::thread>(&XServiceClient::kv_event_loop, this);
+  }
   LOG(INFO) << "Success register instance to etcd.";
+}
+
+void XServiceClient::withdraw_instance_registration() {
+  std::string registration_key;
+  {
+    std::lock_guard<std::mutex> lock(registration_mutex_);
+    registration_key = registration_key_;
+    register_done_.store(false, std::memory_order_release);
+  }
+  if (registration_key.empty() || etcd_client_ == nullptr) {
+    return;
+  }
+  if (etcd_client_->withdraw_registration(registration_key)) {
+    LOG(INFO) << "Withdrew instance registration from etcd: "
+              << registration_key;
+  }
 }
 
 InstanceInfo instance_info_from_proto(
@@ -456,12 +761,181 @@ InstanceInfo instance_info_from_proto(
   // (or a serving master) that predates the field, and admission keeps the
   // legacy behavior for it rather than guessing a mode.
   result.cp_index_write_mode = response.cp_index_write_mode();
+  // super_node_id: empty is a wildcard (engine opts out of cross super-node
+  // isolation). Round-trip the wire value verbatim; InstanceInfo.super_node_id
+  // defaults to "" so a peer that never declared one stays a wildcard.
+  result.super_node_id = response.super_node_id();
   result.ports.reserve(static_cast<size_t>(response.ports_size()));
   for (auto& port : response.ports()) {
     result.ports.emplace_back(port);
   }
 
   return result;
+}
+
+proto::KVStreamIdentity XServiceClient::kv_stream_identity() const {
+  proto::KVStreamIdentity identity;
+  std::lock_guard<std::mutex> lock(registration_mutex_);
+  if (!provider_descriptor_.has_value()) {
+    return identity;
+  }
+  identity.mutable_engine()->set_provider_id(
+      provider_descriptor_->identity().provider_id());
+  identity.mutable_engine()->set_profile_digest(
+      provider_descriptor_->profile_digest());
+  identity.mutable_engine()->set_engine_uid(
+      provider_descriptor_->identity().engine_uid());
+  identity.set_model_revision(provider_descriptor_->model().model_revision());
+  identity.set_incarnation_id(incarnation_id_);
+  identity.set_cache_epoch(1);
+  return identity;
+}
+
+proto::KVEventBatch XServiceClient::make_kv_event_batch(
+    const PrefixCacheEvents& events) {
+  proto::KVEventBatch message;
+  message.set_contract_version(kKVEventContractVersion);
+  *message.mutable_identity() = kv_stream_identity();
+  message.set_commit_version(events.commit_version);
+  message.set_previous_commit_version(kv_last_pushed_version_);
+  if (kv_failed_commit_version_.has_value()) {
+    message.set_failed_commit_version(*kv_failed_commit_version_);
+    message.set_failed_commit_error(kv_failed_commit_error_);
+  }
+  for (const PrefixCacheEvent& event : events.events) {
+    proto::KVEvent* proto_event = message.add_events();
+    proto_event->set_event_seq(message.events_size());
+    proto_event->set_kind(prefix_cache_kind_to_proto(event.kind));
+    proto_event->set_reason(prefix_cache_reason_to_proto(event.kind));
+    if (event.kind != PrefixCacheEventKind::CLEARED) {
+      proto_event->mutable_block()->set_block_hash(event.hash.data,
+                                                   XXH3_128BITS_HASH_VALUE_LEN);
+    }
+  }
+  kv_last_pushed_version_ = events.commit_version;
+  return message;
+}
+
+proto::KVCacheSnapshotPage XServiceClient::prefix_cache_snapshot_to_proto(
+    const PrefixCacheSnapshot& snapshot) const {
+  proto::KVCacheSnapshotPage page;
+  page.set_contract_version(kKVEventContractVersion);
+  page.set_status(proto::KV_SNAPSHOT_STATUS_OK);
+  *page.mutable_identity() = kv_stream_identity();
+  page.set_commit_version(snapshot.commit_version);
+  uint64_t bytes = 0;
+  for (const XXH3Key& hash : snapshot.hashes) {
+    proto::KVBlockEntry* entry = page.add_entries();
+    entry->set_block_hash(hash.data, XXH3_128BITS_HASH_VALUE_LEN);
+    bytes += entry->ByteSizeLong();
+  }
+  page.set_serialized_bytes(bytes);
+  return page;
+}
+
+void XServiceClient::note_kv_push_result(bool success,
+                                         uint64_t commit_version,
+                                         const std::string& error) {
+  if (!success) {
+    if (commit_version > 0) {
+      kv_failed_commit_version_ = commit_version;
+      kv_failed_commit_error_ = error;
+    }
+    return;
+  }
+  kv_failed_commit_version_.reset();
+  kv_failed_commit_error_.clear();
+}
+
+void XServiceClient::kv_event_loop() {
+  constexpr size_t kMaxBatchEvents = 256;
+  constexpr std::chrono::milliseconds kIdleWait(10);
+  constexpr uint64_t kKeepaliveIntervalMs = 1000;
+  constexpr int kPushKVEventsTimeoutMs = 200;
+  uint64_t last_successful_publish_ms = 0;
+  FailureEpisodeTracker failure_episode(
+      {.backoff = {.initial_delay = std::chrono::milliseconds(50),
+                   .maximum_delay = std::chrono::seconds(1)},
+       .summary_interval = std::chrono::seconds(30)});
+  CHECK(failure_episode.valid());
+  while (!exited_.load()) {
+    const uint64_t now_monotonic_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    GAUGE_SET(kv_event_queue_length,
+              static_cast<double>(
+                  PrefixCacheJournal::instance()->pending_event_count()));
+    const PrefixCacheEvents drained =
+        PrefixCacheJournal::instance()->get_prefixcache_events(kMaxBatchEvents);
+    const bool due_keepalive =
+        drained.events.empty() && drained.commit_version > 0 &&
+        (last_successful_publish_ms == 0 ||
+         now_monotonic_ms < last_successful_publish_ms ||
+         now_monotonic_ms - last_successful_publish_ms >= kKeepaliveIntervalMs);
+    if (drained.events.empty() && !due_keepalive) {
+      std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
+      kv_event_wait_cv_.wait_for(
+          lock, kIdleWait, [this]() { return exited_.load(); });
+      continue;
+    }
+
+    proto::KVEventBatch batch = make_kv_event_batch(drained);
+    HISTOGRAM_OBSERVE(kv_event_publish_batch_size,
+                      static_cast<int64_t>(drained.events.size()));
+
+    brpc::Controller controller;
+    controller.set_timeout_ms(kPushKVEventsTimeoutMs);
+    xllm_service::proto::Status response;
+    std::string master_addr;
+    const bool issued = with_master_stub(
+        [&](xllm_service::proto::XllmRpcService_Stub* master_stub) {
+          master_stub->PushKVEvents(&controller, &batch, &response, nullptr);
+        },
+        &master_addr,
+        /*quiet=*/true);
+    const bool success = issued && !controller.Failed() && response.ok();
+    const ControlPlaneFailure failure =
+        control_plane_failure(issued, controller, response);
+    note_kv_push_result(success, batch.commit_version(), failure.detail);
+    if (success) {
+      last_successful_publish_ms = now_monotonic_ms;
+      const std::optional<FailureRecovery> recovery =
+          failure_episode.record_success();
+      if (recovery.has_value()) {
+        log_control_plane_recovery("KV_EVENT", master_addr, *recovery);
+      }
+    }
+    if (!success) {
+      COUNTER_INC(kv_event_publish_failures_total);
+      const FailureObservation observation =
+          failure_episode.record_failure(failure.reason);
+      log_control_plane_failure("KV_EVENT", master_addr, failure, observation);
+      std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
+      kv_event_wait_cv_.wait_for(
+          lock, observation.retry_delay, [this]() { return exited_.load(); });
+    }
+  }
+}
+
+proto::KVCacheSnapshotPage XServiceClient::get_kv_cache_snapshot(
+    const proto::KVCacheSnapshotRequest& request) {
+  const proto::KVStreamIdentity local = kv_stream_identity();
+  const auto reject = [](const char* message) {
+    proto::KVCacheSnapshotPage page;
+    page.set_contract_version(kKVEventContractVersion);
+    page.set_status(proto::KV_SNAPSHOT_STATUS_INVALID_REQUEST);
+    page.set_status_message(message);
+    return page;
+  };
+  if (local.engine().engine_uid().empty()) {
+    return reject("KV event journal is unavailable");
+  }
+  if (!same_kv_identity(request.identity(), local)) {
+    return reject("KV stream identity does not match this engine");
+  }
+  return prefix_cache_snapshot_to_proto(
+      PrefixCacheJournal::instance()->get_snapshot());
 }
 
 InstanceInfo XServiceClient::get_instance_info(
@@ -490,10 +964,23 @@ InstanceInfo XServiceClient::get_instance_info(
 }
 
 void XServiceClient::heartbeat() {
+  const auto heartbeat_interval = std::chrono::milliseconds(std::max<int64_t>(
+      1,
+      static_cast<int64_t>(
+          ::xllm::DistributedConfig::get_instance().heart_beat_interval() *
+          1000)));
+  FailureEpisodeTracker failure_episode(
+      {.backoff = {.initial_delay = heartbeat_interval,
+                   .maximum_delay = heartbeat_interval},
+       .summary_interval = std::chrono::seconds(30)});
+  CHECK(failure_episode.valid());
   while (!exited_.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(
-        ::xllm::DistributedConfig::get_instance().heart_beat_interval() *
-        1000)));
+    std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
+    if (kv_event_wait_cv_.wait_for(
+            lock, heartbeat_interval, [this]() { return exited_.load(); })) {
+      break;
+    }
+    lock.unlock();
     if (!register_done_.load()) continue;
 
     if (block_manager_pool_ == nullptr || scheduler_ == nullptr) continue;
@@ -509,6 +996,53 @@ void XServiceClient::heartbeat() {
     req.mutable_load_metrics()->set_waiting_requests_num(
         scheduler_->get_waiting_requests_num());
 
+    std::shared_ptr<EngineStateBuilder> engine_state_builder;
+    {
+      std::lock_guard<std::mutex> lock(registration_mutex_);
+      engine_state_builder = engine_state_builder_;
+    }
+    if (engine_state_builder != nullptr) {
+      // Qualified calls stay on BlockManagerPool even when the object is a
+      // HierarchyBlockManagerPool. available is free plus evictable prefix
+      // cache; used is the remainder of the scheduler-facing total.
+      const std::vector<size_t> available =
+          block_manager_pool_->BlockManagerPool::num_available_blocks();
+      const std::vector<size_t> total =
+          block_manager_pool_->BlockManagerPool::num_total_blocks();
+      EngineStateSnapshot snapshot;
+      if (available.size() == total.size()) {
+        snapshot.kv_free_blocks.reserve(available.size());
+        snapshot.kv_used_blocks.reserve(available.size());
+        snapshot.kv_total_blocks.reserve(available.size());
+        for (size_t dp_rank = 0; dp_rank < available.size(); ++dp_rank) {
+          const size_t free_blocks = available[dp_rank];
+          const size_t total_blocks = total[dp_rank];
+          const size_t used_blocks =
+              total_blocks >= free_blocks ? total_blocks - free_blocks : 0;
+          snapshot.kv_free_blocks.emplace_back(
+              static_cast<uint64_t>(free_blocks));
+          snapshot.kv_used_blocks.emplace_back(
+              static_cast<uint64_t>(used_blocks));
+          snapshot.kv_total_blocks.emplace_back(
+              static_cast<uint64_t>(total_blocks));
+        }
+      } else {
+        LOG(ERROR) << "BlockManagerPool capacity vectors disagree: available="
+                   << available.size() << " total=" << total.size();
+      }
+      // Idleness is decided by Service from waiting and running counts. The
+      // heartbeat always publishes READY; DRAINING lives only in etcd.
+      snapshot.lifecycle = proto::ENGINE_LIFECYCLE_READY;
+      std::string error;
+      const std::optional<proto::EngineState> state =
+          engine_state_builder->build(snapshot, &error);
+      if (state.has_value()) {
+        *req.mutable_engine_state() = *state;
+      } else {
+        LOG(ERROR) << "Failed to build Native EngineState: " << error;
+      }
+    }
+
     std::vector<int64_t> ttft;
     std::vector<int64_t> tbt;
     scheduler_->get_latency_metrics(ttft, tbt);
@@ -522,61 +1056,29 @@ void XServiceClient::heartbeat() {
       req.mutable_latency_metrics()->set_recent_max_tbt(*max_tbt);
     }
 
-    std::shared_ptr<NativeEngineStateBuilder> engine_state_builder;
-    std::optional<proto::ProviderDescriptor> provider_descriptor;
-    {
-      std::lock_guard<std::mutex> state_lock(registration_mutex_);
-      engine_state_builder = engine_state_builder_;
-      provider_descriptor = provider_descriptor_;
-    }
-    if (engine_state_builder != nullptr && provider_descriptor.has_value()) {
-      fill_native_engine_state(*engine_state_builder,
-                               *provider_descriptor,
-                               *block_manager_pool_,
-                               &req);
-    }
-
-    // The engine pointer is also set for Native V2 registration. XTensor page
-    // reporting is a separate path and its default implementation aborts.
-    if (engine_ != nullptr && KVCacheConfig::get_instance().enable_xtensor()) {
-      std::vector<size_t> worker_free_phy_pages;
-      std::unordered_map<std::string, std::vector<WeightSegment>>
-          model_weight_segments;
-      engine_->get_xtensor_info(worker_free_phy_pages, model_weight_segments);
-
-      auto* xtensor_info = req.mutable_xtensor_info();
-      for (size_t free_pages : worker_free_phy_pages) {
-        xtensor_info->add_worker_free_phy_pages(free_pages);
-      }
-
-      // Report weight segments (for non-contiguous allocation support)
-      for (const auto& [model_id, segments] : model_weight_segments) {
-        auto& seg_list =
-            (*xtensor_info->mutable_model_weight_segments())[model_id];
-        for (const auto& seg : segments) {
-          auto* proto_seg = seg_list.add_segments();
-          proto_seg->set_offset(seg.offset);
-          proto_seg->set_size(seg.size);
-        }
-      }
-    }
-
     xllm_service::proto::Status resp;
     std::string master_addr;
-    if (!with_master_stub(
-            [&](xllm_service::proto::XllmRpcService_Stub* master_stub) {
-              master_stub->Heartbeat(&cntl, &req, &resp, nullptr);
-            },
-            &master_addr)) {
-      continue;
-    }
-
-    if (cntl.Failed()) {
-      LOG(ERROR) << "Failed to send heartbeat to master xservice "
-                 << master_addr << ", error msg is: " << cntl.ErrorText();
-    } else if (!resp.ok()) {
-      LOG(ERROR) << "Failed to send heartbeat to master xservice "
-                 << master_addr;
+    const bool issued = with_master_stub(
+        [&](xllm_service::proto::XllmRpcService_Stub* master_stub) {
+          master_stub->Heartbeat(&cntl, &req, &resp, nullptr);
+        },
+        &master_addr,
+        /*quiet=*/true);
+    const bool success = issued && !cntl.Failed() && resp.ok();
+    COUNTER_INC(engine_heartbeat_total);
+    if (success) {
+      const std::optional<FailureRecovery> recovery =
+          failure_episode.record_success();
+      if (recovery.has_value()) {
+        log_control_plane_recovery("HEARTBEAT", master_addr, *recovery);
+      }
+    } else {
+      COUNTER_INC(engine_heartbeat_failures_total);
+      const ControlPlaneFailure failure =
+          control_plane_failure(issued, cntl, resp);
+      const FailureObservation observation =
+          failure_episode.record_failure(failure.reason);
+      log_control_plane_failure("HEARTBEAT", master_addr, failure, observation);
     }
   }
 }
@@ -627,156 +1129,52 @@ std::vector<std::string> XServiceClient::get_static_prefill_list() {
   return std::vector<std::string>(resp.names().begin(), resp.names().end());
 }
 
-std::vector<std::string> XServiceClient::get_all_xservice_addrs() {
-  std::shared_lock<std::shared_mutex> lock(mutex_);
-  std::vector<std::string> addrs;
-  for (const auto& pair : xservice_stubs_) {
-    addrs.push_back(pair.first);
-  }
-  return addrs;
-}
-
 std::vector<bool> XServiceClient::generations(
     const std::vector<RequestOutput>& outputs) {
+  // true means the owning service accepted the output. A transport failure or
+  // a rejected status is false so the baseline scheduler cancels the request.
   std::vector<bool> results(outputs.size(), false);
-  std::string master_addr;
-  {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    master_addr = master_xservice_addr_;
-  }
 
-  // group requests by target xllm_service
-  std::unordered_map<std::string, std::vector<size_t>> service_outputs_map;
-  std::unordered_map<std::string, proto::DisaggStreamGenerations>
-      service_requests_map;
+  // Group outputs by their owning Service. Each address gets one RPC.
+  struct PendingBatch {
+    std::string service_addr;
+    std::vector<size_t> output_indices;
+    proto::DisaggStreamGenerations gens;
+  };
+  std::vector<PendingBatch> pending_batches;
+  std::unordered_map<std::string, size_t> batch_by_service;
 
-  auto mark_service_failed = [&](const std::string& service_addr) {
-    auto index_it = service_outputs_map.find(service_addr);
-    if (index_it == service_outputs_map.end()) {
-      return;
-    }
-    for (size_t idx : index_it->second) {
+  auto mark_batch_failed = [&](const std::vector<size_t>& indices) {
+    for (size_t idx : indices) {
       results[idx] = false;
     }
   };
 
   for (size_t i = 0; i < outputs.size(); ++i) {
     const auto& output = outputs[i];
-    // Chunked prefill schedules the request before any token exists. Those
-    // ticks carry no sequence output. A V2 service rejects them for a missing
-    // attempt, so acknowledge them locally and wait for the real token.
-    const bool progress_without_output =
-        output.outputs.empty() && !output.status.has_value() &&
-        !output.finished && !output.finished_on_prefill_instance &&
-        !output.cancelled;
-    if (progress_without_output) {
-      results[i] = true;
-      continue;
-    }
-    std::string target_service = master_addr;
-    if (!output.target_xservice_addr.empty()) {
-      target_service = output.target_xservice_addr;
-    }
-
-    if (target_service.empty()) {
-      LOG(ERROR) << "No target xservice address available for request_id: "
+    if (output.target_xservice_addr.empty()) {
+      LOG(ERROR) << "Reject service-routed output without its owning xservice "
+                    "address, request_id="
                  << output.request_id;
       continue;
     }
+    const std::string& target_service = output.target_xservice_addr;
 
-    service_outputs_map[target_service].push_back(i);
-
-    // construct the request to corresponding service
-    auto& gens = service_requests_map[target_service];
-    proto::DisaggStreamGeneration* req = gens.mutable_gens()->Add();
-    req->set_req_id(output.request_id);
-    req->set_service_req_id(output.service_request_id);
-    if (output.status.has_value()) {
-      auto gen_status = req->mutable_gen_status();
-      gen_status->set_status_code(
-          static_cast<int32_t>(output.status.value().code()));
-      gen_status->set_status_msg(output.status.value().message());
+    proto::DisaggStreamGeneration generation;
+    if (!request_output_to_proto(output, &generation)) {
+      LOG(ERROR) << "Failed to encode generation output for request_id: "
+                 << output.request_id;
+      continue;
     }
-    if (output.decode_admission.has_value()) {
-      const DecodeAdmissionObservation& observed = *output.decode_admission;
-      req->set_decode_admission_disposition(observed.disposition);
-      req->set_decode_admission_reason(observed.reason);
-      req->set_decode_admission_attempts(observed.attempts);
-      req->set_decode_admission_rpc_duration_ns(observed.rpc_duration_ns);
+    const auto [batch_it, inserted] =
+        batch_by_service.emplace(target_service, pending_batches.size());
+    if (inserted) {
+      pending_batches.emplace_back(
+          PendingBatch{.service_addr = target_service});
     }
-    req->set_finished(output.finished);
-    req->set_finished_on_prefill_instance(output.finished_on_prefill_instance);
-    if (output.output_event_seq.has_value()) {
-      req->set_output_event_seq(*output.output_event_seq);
-    }
-    if (output.attempt_seq.has_value()) {
-      req->set_attempt_seq(*output.attempt_seq);
-    }
-    req->set_sender_engine_uid(instance_name_);
-    req->set_sender_incarnation_id(incarnation_id_);
-    if (!output.service_request_id.empty() && !output.attempt_seq.has_value()) {
-      LOG_FIRST_N(WARNING, 3) << "V2 output missing attempt_seq, service_req="
-                              << output.service_request_id
-                              << " outputs=" << output.outputs.size();
-    }
-    if (output.usage.has_value()) {
-      proto::OutputUsage* proto_usage = req->mutable_usage();
-      proto_usage->set_num_prompt_tokens(
-          output.usage.value().num_prompt_tokens);
-      proto_usage->set_num_generated_tokens(
-          output.usage.value().num_generated_tokens);
-      proto_usage->set_num_total_tokens(output.usage.value().num_total_tokens);
-      proto_usage->set_num_cached_tokens(
-          output.usage.value().num_cached_tokens);
-    }
-    req->mutable_outputs()->Reserve(output.outputs.size());
-    for (auto& seq_output : output.outputs) {
-      auto proto_seq_out = req->mutable_outputs()->Add();
-      proto_seq_out->set_index(seq_output.index);
-      proto_seq_out->set_text(seq_output.text);
-      if (seq_output.finish_reason.has_value()) {
-        proto_seq_out->set_finish_reason(seq_output.finish_reason.value());
-      } else {
-        proto_seq_out->set_finish_reason("");
-      }
-      proto_seq_out->mutable_token_ids()->Reserve(seq_output.token_ids.size());
-      for (const auto& value : seq_output.token_ids) {
-        *proto_seq_out->mutable_token_ids()->Add() = value;
-      }
-      if (seq_output.logprobs.has_value()) {
-        size_t logprobs_size = seq_output.logprobs.value().size();
-        proto_seq_out->mutable_logprobs()->Reserve(logprobs_size);
-        for (size_t j = 0; j < logprobs_size; ++j) {
-          auto logprob = proto_seq_out->mutable_logprobs()->Add();
-          proto::LogProbData* log_prob_data = logprob->mutable_log_prob_data();
-          log_prob_data->set_token(seq_output.logprobs.value()[j].token);
-          log_prob_data->set_token_id(seq_output.logprobs.value()[j].token_id);
-          log_prob_data->set_logprob(seq_output.logprobs.value()[j].logprob);
-          log_prob_data->set_finished_token(
-              seq_output.logprobs.value()[j].finished_token);
-          if (seq_output.logprobs.value()[j].top_logprobs.has_value()) {
-            size_t top_logprobs_size =
-                seq_output.logprobs.value()[j].top_logprobs.value().size();
-            for (size_t k = 0; k < top_logprobs_size; ++k) {
-              proto::LogProbData* top_log_prob_data =
-                  logprob->mutable_top_logprobs()->Add();
-              top_log_prob_data->set_token(
-                  seq_output.logprobs.value()[j].top_logprobs.value()[k].token);
-              top_log_prob_data->set_token_id(seq_output.logprobs.value()[j]
-                                                  .top_logprobs.value()[k]
-                                                  .token_id);
-              top_log_prob_data->set_logprob(seq_output.logprobs.value()[j]
-                                                 .top_logprobs.value()[k]
-                                                 .logprob);
-              top_log_prob_data->set_finished_token(
-                  seq_output.logprobs.value()[j]
-                      .top_logprobs.value()[k]
-                      .finished_token);
-            }
-          }
-        }
-      }
-    }
+    PendingBatch& batch = pending_batches[batch_it->second];
+    batch.output_indices.push_back(i);
+    *batch.gens.add_gens() = std::move(generation);
   }
 
   // Use brpc semi-synchronous RPC pattern (DoNothing + Join) instead of
@@ -788,21 +1186,19 @@ std::vector<bool> XServiceClient::generations(
     brpc::Controller cntl;
     proto::StatusSet resp;
     proto::DisaggStreamGenerations gens;
+    std::vector<size_t> output_indices;
     bool issued = false;
   };
 
-  const size_t num_services = service_requests_map.size();
-  std::vector<AsyncCallContext> contexts(num_services);
-  std::vector<std::string> service_order;
-  service_order.reserve(num_services);
+  std::vector<AsyncCallContext> contexts(pending_batches.size());
 
   // Fire all RPCs asynchronously
-  size_t idx = 0;
-  for (const auto& pair : service_requests_map) {
-    auto& ctx = contexts[idx++];
-    ctx.service_addr = pair.first;
-    ctx.gens = pair.second;
-    service_order.push_back(ctx.service_addr);
+  for (size_t index = 0; index < pending_batches.size(); ++index) {
+    PendingBatch& batch = pending_batches[index];
+    AsyncCallContext& ctx = contexts[index];
+    ctx.service_addr = std::move(batch.service_addr);
+    ctx.gens = std::move(batch.gens);
+    ctx.output_indices = std::move(batch.output_indices);
 
     if (!connect_to_xservice(ctx.service_addr)) {
       LOG(ERROR) << "Failed to connect target xservice: " << ctx.service_addr;
@@ -816,6 +1212,7 @@ std::vector<bool> XServiceClient::generations(
       continue;
     }
     ctx.issued = true;
+    ctx.cntl.set_timeout_ms(kGenerationsRpcTimeoutMs);
     service_stub->Generations(
         &ctx.cntl, &ctx.gens, &ctx.resp, brpc::DoNothing());
   }
@@ -828,40 +1225,56 @@ std::vector<bool> XServiceClient::generations(
   }
 
   // Process results
-  for (size_t i = 0; i < contexts.size(); ++i) {
-    const std::string& service_addr = service_order[i];
-    auto& ctx = contexts[i];
-    auto index_it = service_outputs_map.find(service_addr);
-    CHECK(index_it != service_outputs_map.end())
-        << "No output index found for service: " << service_addr;
-    const auto& indices = index_it->second;
+  for (auto& ctx : contexts) {
+    const std::string& service_addr = ctx.service_addr;
+    const std::vector<size_t>& indices = ctx.output_indices;
 
     if (!ctx.issued || ctx.cntl.Failed()) {
-      if (ctx.cntl.Failed()) {
+      if (ctx.cntl.ErrorCode() == brpc::ERPCTIMEDOUT) {
+        LOG(ERROR) << "Generations RPC timed out, service=" << service_addr
+                   << ", timeout_ms=" << kGenerationsRpcTimeoutMs
+                   << ", outputs=" << indices.size();
+      } else if (ctx.cntl.Failed()) {
         LOG(ERROR) << "Fail to response tokens to xservice server "
                    << service_addr << ", error text: " << ctx.cntl.ErrorText();
       }
-      mark_service_failed(service_addr);
+      mark_batch_failed(indices);
       continue;
     }
 
-    CHECK_EQ(ctx.resp.all_status_size(), static_cast<int>(indices.size()))
-        << "The size of status set is not equal to the size of outputs for "
-           "service: "
-        << service_addr;
+    if (ctx.resp.all_status_size() != static_cast<int>(indices.size())) {
+      LOG(ERROR) << "Generation delivery returned "
+                 << ctx.resp.all_status_size() << " statuses for "
+                 << indices.size() << " outputs, service=" << service_addr;
+      continue;
+    }
 
     for (size_t j = 0; j < indices.size(); ++j) {
       size_t original_idx = indices[j];
-      results[original_idx] = ctx.resp.all_status(j).ok();
+      const proto::Status& status = ctx.resp.all_status(j);
+      results[original_idx] = status.ok();
+      if (!status.ok()) {
+        LOG(INFO) << "Output subscriber rejected request_id="
+                  << outputs[original_idx].request_id << ", delivery_code="
+                  << (status.has_delivery_code()
+                          ? static_cast<int>(status.delivery_code())
+                          : 0)
+                  << ", message=" << status.status_msg();
+      }
     }
   }
 
   return results;
 }
 
-bool XServiceClient::connect_to_xservice(const std::string& xservice_addr) {
+bool XServiceClient::connect_to_xservice(const std::string& xservice_addr,
+                                         bool quiet) {
   if (!check_instance_name(xservice_addr)) {
-    LOG(ERROR) << "Invalid xservice address format: " << xservice_addr;
+    if (quiet) {
+      VLOG(1) << "Invalid xservice address format: " << xservice_addr;
+    } else {
+      LOG(ERROR) << "Invalid xservice address format: " << xservice_addr;
+    }
     return false;
   }
 
@@ -874,8 +1287,13 @@ bool XServiceClient::connect_to_xservice(const std::string& xservice_addr) {
 
   auto channel = std::make_unique<brpc::Channel>();
   if (channel->Init(xservice_addr.c_str(), "", &chan_options_) != 0) {
-    LOG(ERROR) << "Fail to initialize xservice channel to server "
-               << xservice_addr;
+    if (quiet) {
+      VLOG(1) << "Fail to initialize xservice channel to server "
+              << xservice_addr;
+    } else {
+      LOG(ERROR) << "Fail to initialize xservice channel to server "
+                 << xservice_addr;
+    }
     return false;
   }
 
@@ -890,7 +1308,8 @@ bool XServiceClient::connect_to_xservice(const std::string& xservice_addr) {
 
 bool XServiceClient::with_master_stub(
     const std::function<void(xllm_service::proto::XllmRpcService_Stub*)>& fn,
-    std::string* master_addr) {
+    std::string* master_addr,
+    bool quiet) {
   if (master_addr == nullptr) {
     return false;
   }
@@ -901,7 +1320,11 @@ bool XServiceClient::with_master_stub(
     *master_addr = master_xservice_addr_;
     *has_master_addr = !master_addr->empty();
     if (!*has_master_addr) {
-      LOG(ERROR) << "Master xservice address is empty";
+      if (quiet) {
+        VLOG(1) << "Master xservice address is empty";
+      } else {
+        LOG(ERROR) << "Master xservice address is empty";
+      }
       return false;
     }
 
@@ -923,8 +1346,12 @@ bool XServiceClient::with_master_stub(
   }
 
   // try re-connecting once
-  if (!connect_to_xservice(*master_addr)) {
-    LOG(ERROR) << "Failed to connect to master xservice: " << *master_addr;
+  if (!connect_to_xservice(*master_addr, quiet)) {
+    if (quiet) {
+      VLOG(1) << "Failed to connect to master xservice: " << *master_addr;
+    } else {
+      LOG(ERROR) << "Failed to connect to master xservice: " << *master_addr;
+    }
     return false;
   }
 
@@ -935,7 +1362,11 @@ bool XServiceClient::with_master_stub(
     return false;
   }
 
-  LOG(ERROR) << "No master stub available for address: " << *master_addr;
+  if (quiet) {
+    VLOG(1) << "No master stub available for address: " << *master_addr;
+  } else {
+    LOG(ERROR) << "No master stub available for address: " << *master_addr;
+  }
   return false;
 }
 
@@ -1025,13 +1456,15 @@ void XServiceClient::handle_xservices_watch(const etcd::Response& response,
       }
     }
 
-    if (event_key == ETCD_MASTER_SERVICE_KEY) {
+    if (xservices_key_prefix_ == etcd_schema::kDefaultRouterMemberPrefix &&
+        (event_key == etcd_schema::kDefaultMasterServiceName ||
+         event_key == etcd_schema::kDefaultMasterServiceKey)) {
       continue;
     }
 
     if (service_addr.empty() && !event_key.empty() &&
-        event_key.rfind(ETCD_XSERVICES_KEY_PREFIX, 0) == 0) {
-      service_addr = event_key.substr(ETCD_XSERVICES_KEY_PREFIX.size());
+        event_key.rfind(xservices_key_prefix_, 0) == 0) {
+      service_addr = event_key.substr(xservices_key_prefix_.size());
     }
 
     if (service_addr.empty()) {

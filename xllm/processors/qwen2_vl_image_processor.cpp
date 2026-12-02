@@ -15,101 +15,14 @@ limitations under the License.
 
 #include "processors/qwen2_vl_image_processor.h"
 
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
-#include <torch/python.h>  // registers the torch::Tensor pybind caster
-// (without it, passing torch::Tensor / vector<Tensor>
-//  to Python compiles but fails at runtime:
-//  "Unable to convert call argument to Python object")
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
-#include <string>
 #include <vector>
 
-#include "core/framework/config/model_config.h"
-#include "core/util/pybind_helper.h"
 #include "processors/transforms.h"
 
-namespace py = pybind11;
-
 namespace xllm {
-
-namespace {
-
-// Delegates image preprocessing to Python (HF AutoImageProcessor via
-// pybind.multimodal.preprocess_tensors) for the Python model-executor path,
-// so no per-model C++ image processor is needed. Lazily initialized on first
-// use (under the GIL acquired by run()).
-class PyImagePreprocess final {
- public:
-  static PyImagePreprocess& instance() {
-    static PyImagePreprocess ins;
-    return ins;
-  }
-
-  bool run(const std::vector<torch::Tensor>& images,
-           std::vector<MMDataItem>& output_items) {
-    py::gil_scoped_acquire gil;
-    try {
-      // Pass the vector directly: pybind11 (pybind11/stl.h) converts
-      // std::vector<torch::Tensor> to a Python list at the call site. (Avoids
-      // both the null-handle default py::list pitfall and an explicit cast.)
-      py::dict res = preprocess_fn_(images, model_path_);
-      // HF returns batched tensors: pixel_values [total_patches, dim],
-      // image_grid_thw [num_images, 3]. Split per image to match the C++
-      // ImageProcessor contract (one MMDataItem per input image).
-      torch::Tensor pixel_values = py::cast<torch::Tensor>(res["pixel_values"]);
-      torch::Tensor grid_thw = py::cast<torch::Tensor>(res["image_grid_thw"]);
-      torch::Tensor grid = grid_thw.cpu().to(torch::kLong);
-      output_items.clear();
-      output_items.reserve(grid.size(0));
-      int64_t offset = 0;
-      for (int64_t i = 0; i < grid.size(0); ++i) {
-        int64_t gt = grid[i][0].item<int64_t>();
-        int64_t gh = grid[i][1].item<int64_t>();
-        int64_t gw = grid[i][2].item<int64_t>();
-        int64_t n = gt * gh * gw;
-        torch::Tensor pv_i =
-            pixel_values.slice(0, offset, offset + n).contiguous();
-        torch::Tensor thw_i = grid_thw[i].unsqueeze(0).contiguous();
-        output_items.emplace_back(
-            MMType::IMAGE,
-            MMDict{{"pixel_values", pv_i}, {"image_grid_thw", thw_i}});
-        offset += n;
-      }
-      return true;
-    } catch (py::error_already_set& e) {
-      LOG(ERROR) << "Python image preprocess failed: " << e.what();
-      return false;
-    } catch (std::exception& e) {
-      LOG(ERROR) << "Python image preprocess failed: " << e.what();
-      return false;
-    }
-  }
-
- private:
-  PyImagePreprocess() {
-    // The constructor runs during the lazy singleton init (called from
-    // process(), outside any GIL scope) — importing a Python module touches
-    // the CPython C API, so the GIL MUST be held here (otherwise segfault).
-    py::gil_scoped_acquire gil;
-    model_path_ = ::xllm::ModelConfig::get_instance().model();
-    // node0 (master+worker) has already imported the `xllm` package via the
-    // Python model, so this submodule import is cheap and safe here.
-    py::module_ mm = py::module_::import("xllm.pybind.multimodal");
-    preprocess_fn_ = mm.attr("preprocess_tensors");
-  }
-
-  ~PyImagePreprocess() { clear_python_object(preprocess_fn_); }
-
-  std::string model_path_;
-  py::object preprocess_fn_;
-};
-
-}  // namespace
 
 namespace {
 
@@ -138,12 +51,14 @@ std::optional<Size> smart_resize(int32_t height,
   if (resized_pixels > max_pixels) {
     double beta = std::sqrt((static_cast<int64_t>(height) * width) /
                             static_cast<double>(max_pixels));
-    h_bar = static_cast<int32_t>(
-                std::floor(height / beta / static_cast<double>(factor))) *
-            factor;
-    w_bar = static_cast<int32_t>(
-                std::floor(width / beta / static_cast<double>(factor))) *
-            factor;
+    h_bar = std::max(factor,
+                     static_cast<int32_t>(std::floor(
+                         height / beta / static_cast<double>(factor))) *
+                         factor);
+    w_bar = std::max(factor,
+                     static_cast<int32_t>(std::floor(
+                         width / beta / static_cast<double>(factor))) *
+                         factor);
   } else if (resized_pixels < min_pixels) {
     double beta = std::sqrt(
         min_pixels / static_cast<double>(static_cast<int64_t>(height) * width));
@@ -164,9 +79,6 @@ std::optional<Size> smart_resize(int32_t height,
 // patch_size * merge_size``. For a single image HF passes
 // ``num_frames == temporal_factor`` (the image is temporally duplicated), so
 // ``aligned_frames`` is at least ``temporal_factor``; we mirror that here.
-// Used as a fallback for the model_impl=python path when the HF
-// ``Glm5NextImageProcessor`` class is unavailable (stock transformers), so
-// image input no longer requires the dev (patched) transformers.
 std::optional<Size> smart_resize_tokens(int32_t num_frames,
                                         int32_t height,
                                         int32_t width,
@@ -248,7 +160,9 @@ std::optional<Size> smart_resize_tokens(int32_t num_frames,
 
 }  // namespace
 
-Qwen2VLImageProcessor::Qwen2VLImageProcessor(const ModelArgs& args) {
+Qwen2VLImageProcessor::Qwen2VLImageProcessor(const ModelArgs& args,
+                                             const ProcessorConfig& config)
+    : ImageProcessor(args) {
   image_mean_ = torch::tensor(args.mm_image_normalize_mean(),
                               torch::dtype(torch::kFloat32));
   image_std_ = torch::tensor(args.mm_image_normalize_std(),
@@ -272,6 +186,22 @@ Qwen2VLImageProcessor::Qwen2VLImageProcessor(const ModelArgs& args) {
   min_tokens_ = args.mm_image_min_tokens();
   max_tokens_ = args.mm_image_max_tokens();
 
+  min_pixels_ =
+      config.value("image.min_pixels",
+                   config.value("image.size.shortest_edge", min_pixels_));
+  max_pixels_ = config.value(
+      "image.max_pixels", config.value("image.size.longest_edge", max_pixels_));
+  if (!config.empty("image")) {
+    CHECK(min_tokens_ <= 0 || max_tokens_ <= 0)
+        << "Pixel overrides are unsupported for token-budget resizing";
+    CHECK_GT(min_pixels_, 0) << "min_pixels must be positive";
+    CHECK_LE(min_pixels_, max_pixels_)
+        << "min_pixels must not exceed max_pixels after merging defaults";
+    const int64_t factor = static_cast<int64_t>(patch_size_) * merge_size_;
+    CHECK_LE(factor, max_pixels_ / factor)
+        << "max_pixels must fit at least one aligned image patch group";
+  }
+
   if (do_rescale_ && do_normalize_) {
     image_mean_.mul_(1.0 / rescale_factor_);
     image_std_.mul_(1.0 / rescale_factor_);
@@ -283,179 +213,93 @@ bool Qwen2VLImageProcessor::process_image(
     const std::vector<torch::Tensor>& images,
     std::vector<torch::Tensor>& pixel_values,
     std::vector<torch::Tensor>& thw) const {
-  pixel_values.clear();
-  thw.clear();
-  if (images.empty()) {
-    return true;
-  }
-  pixel_values.resize(images.size());
-  thw.resize(images.size());
+  torch::Tensor batch_images = torch::stack(images);
+  const auto shape = batch_images.sizes();
+  const int64_t batch_size = shape[0];
+  int64_t resized_height = shape[2];
+  int64_t resized_width = shape[3];
 
-  auto process_same_shape_group =
-      [&](torch::Tensor batch_images,
-          const std::vector<size_t>& out_indices) -> bool {
-    const void* orig_ptr = batch_images.data_ptr();
-    const auto shape = batch_images.sizes();
-    const int64_t batch_size = shape[0];
-    int64_t resized_height = shape[2];
-    int64_t resized_width = shape[3];
-
-    std::optional<Size> target_size;
-    if (do_resize_) {
-      if (min_tokens_ > 0 && max_tokens_ > 0) {
-        target_size = smart_resize_tokens(temporal_patch_size_,
-                                          static_cast<int32_t>(resized_height),
-                                          static_cast<int32_t>(resized_width),
-                                          temporal_patch_size_,
-                                          patch_size_ * merge_size_,
-                                          min_tokens_,
-                                          max_tokens_);
-      } else {
-        target_size = smart_resize(static_cast<int32_t>(resized_height),
-                                   static_cast<int32_t>(resized_width),
-                                   patch_size_ * merge_size_,
-                                   min_pixels_,
-                                   max_pixels_);
-      }
-      if (!target_size) {
-        return false;
-      }
-      std::tie(resized_height, resized_width) = *target_size;
-    }
-
-    torch::Tensor work_images = batch_images;
-    if (do_resize_) {
-      work_images = transforms::resize(
-          work_images, {resized_height, resized_width}, resample_, true);
-    }
-    if (do_normalize_ || do_rescale_) {
-      if (!work_images.is_floating_point() ||
-          work_images.scalar_type() != torch::kFloat32) {
-        work_images = work_images.to(torch::kFloat32);
-      } else if (work_images.data_ptr() == orig_ptr) {
-        work_images = work_images.clone();
-      }
-      if (do_normalize_) {
-        const torch::Tensor mean_v =
-            image_mean_.to(work_images.options()).view({1, -1, 1, 1});
-        const torch::Tensor std_v =
-            image_std_.to(work_images.options()).view({1, -1, 1, 1});
-        work_images.sub_(mean_v);
-        work_images.div_(std_v);
-      }
-      if (do_rescale_) {
-        work_images.mul_(rescale_factor_);
-      }
-    }
-
-    const int64_t channel = work_images.size(1);
-    const int64_t grid_t = 1;
-    const int64_t grid_h = resized_height / patch_size_;
-    const int64_t grid_w = resized_width / patch_size_;
-
-    if (!work_images.is_contiguous()) {
-      work_images = work_images.contiguous();
-    }
-    torch::Tensor patches = work_images.view({batch_size,
-                                              grid_t,
-                                              1,
-                                              channel,
-                                              grid_h / merge_size_,
-                                              merge_size_,
-                                              patch_size_,
-                                              grid_w / merge_size_,
-                                              merge_size_,
-                                              patch_size_});
-    if (temporal_patch_size_ > 1) {
-      patches = patches.expand({batch_size,
-                                grid_t,
-                                temporal_patch_size_,
-                                channel,
-                                grid_h / merge_size_,
-                                merge_size_,
-                                patch_size_,
-                                grid_w / merge_size_,
-                                merge_size_,
-                                patch_size_});
-    }
-    torch::Tensor batch_pixel_values =
-        patches.permute({0, 1, 4, 7, 5, 8, 3, 2, 6, 9})
-            .contiguous()
-            .view({batch_size,
-                   grid_t * grid_h * grid_w,
-                   channel * temporal_patch_size_ * patch_size_ * patch_size_});
-
-    const torch::Tensor single_thw =
-        torch::tensor({grid_t, grid_h, grid_w},
-                      torch::TensorOptions().dtype(torch::kInt64))
-            .reshape({1, 3});
-    if (batch_size == 1) {
-      pixel_values[out_indices[0]] = batch_pixel_values.squeeze(0);
-      thw[out_indices[0]] = single_thw;
+  if (do_resize_) {
+    std::optional<Size> size;
+    if (min_tokens_ > 0 && max_tokens_ > 0) {
+      // token-budget resize (matches HF Glm5NextImageProcessor). For a
+      // single image HF passes num_frames == temporal_factor.
+      size = smart_resize_tokens(temporal_patch_size_,
+                                 static_cast<int32_t>(resized_height),
+                                 static_cast<int32_t>(resized_width),
+                                 temporal_patch_size_,
+                                 patch_size_ * merge_size_,
+                                 min_tokens_,
+                                 max_tokens_);
     } else {
-      auto unbound = batch_pixel_values.unbind(0);
-      for (int64_t b = 0; b < batch_size; ++b) {
-        const size_t dst_idx = out_indices[static_cast<size_t>(b)];
-        pixel_values[dst_idx] = std::move(unbound[static_cast<size_t>(b)]);
-        thw[dst_idx] = single_thw.clone();
-      }
+      size = smart_resize(static_cast<int32_t>(resized_height),
+                          static_cast<int32_t>(resized_width),
+                          patch_size_ * merge_size_,
+                          min_pixels_,
+                          max_pixels_);
     }
-    return true;
-  };
-
-  if (images.size() == 1) {
-    return process_same_shape_group(images[0].unsqueeze(0), {0});
-  }
-
-  std::vector<bool> done(images.size(), false);
-  for (size_t i = 0; i < images.size(); ++i) {
-    if (done[i]) {
-      continue;
-    }
-    std::vector<torch::Tensor> group_tensors;
-    std::vector<size_t> group_indices;
-    group_tensors.push_back(images[i]);
-    group_indices.push_back(i);
-    done[i] = true;
-    for (size_t j = i + 1; j < images.size(); ++j) {
-      if (!done[j] && images[j].sizes() == images[i].sizes() &&
-          images[j].scalar_type() == images[i].scalar_type()) {
-        group_tensors.push_back(images[j]);
-        group_indices.push_back(j);
-        done[j] = true;
-      }
-    }
-    torch::Tensor stacked = (group_tensors.size() == 1)
-                                ? group_tensors[0].unsqueeze(0)
-                                : torch::stack(group_tensors);
-    if (!process_same_shape_group(std::move(stacked), group_indices)) {
+    if (!size) {
       return false;
     }
+
+    std::tie(resized_height, resized_width) = *size;
+    batch_images = transforms::resize(
+        batch_images, {resized_height, resized_width}, resample_, true);
   }
+
+  if (do_normalize_) {
+    batch_images = transforms::normalize(
+        batch_images, image_mean_, image_std_, output_dtype_);
+  }
+
+  if (do_rescale_) {
+    batch_images = transforms::rescale(batch_images, rescale_factor_);
+  }
+
+  torch::Tensor patches = batch_images.unsqueeze(1);
+  if (temporal_patch_size_ > 1) {
+    torch::Tensor repeats =
+        patches.repeat({1, temporal_patch_size_ - 1, 1, 1, 1});
+    patches = torch::cat({patches, repeats}, 1);
+  }
+
+  const auto patch_shape = patches.sizes();
+  const int64_t channel = patch_shape[2];
+  const int64_t grid_t = patch_shape[1] / temporal_patch_size_;
+  const int64_t grid_h = resized_height / patch_size_;
+  const int64_t grid_w = resized_width / patch_size_;
+  VLOG(1) << "Image preprocessing: grid_thw=[" << grid_t << "," << grid_h << ","
+          << grid_w << "], visual_tokens="
+          << grid_t * grid_h * grid_w / (merge_size_ * merge_size_);
+
+  patches = patches.view({batch_size,
+                          grid_t,
+                          temporal_patch_size_,
+                          channel,
+                          grid_h / merge_size_,
+                          merge_size_,
+                          patch_size_,
+                          grid_w / merge_size_,
+                          merge_size_,
+                          patch_size_});
+
+  patches = patches.permute({0, 1, 4, 7, 5, 8, 3, 2, 6, 9});
+  torch::Tensor batch_pixel_values = patches.reshape(
+      {batch_size,
+       grid_t * grid_h * grid_w,
+       channel * temporal_patch_size_ * patch_size_ * patch_size_});
+  torch::Tensor batch_thw = torch::tensor({grid_t, grid_h, grid_w})
+                                .repeat({batch_size, 1})
+                                .reshape({batch_size, 1, 3});
+
+  pixel_values = batch_pixel_values.unbind(0);
+  thw = batch_thw.unbind(0);
   return true;
 }
 
 bool Qwen2VLImageProcessor::process(
     const std::vector<torch::Tensor>& images,
     std::vector<MMDataItem>& output_items) const {
-  // Python model executor: delegate image preprocessing to Python (HF
-  // AutoImageProcessor). model_impl=python => no per-model C++ image
-  // processor; the Python model's encode() consumes the HF output directly.
-  if (::xllm::ModelConfig::is_python_model_impl(
-          ::xllm::ModelConfig::get_instance().model_impl())) {
-    if (PyImagePreprocess::instance().run(images, output_items)) {
-      return true;
-    }
-    // The HF ``Glm5NextImageProcessor`` class only exists in the dev (patched)
-    // transformers. On a stock transformers build ``AutoImageProcessor`` fails
-    // to resolve it; fall back to the C++ token-budget path, whose patchify is
-    // byte-identical to HF's (verified) so the Python model consumes it
-    // unchanged.
-    LOG(WARNING)
-        << "HF AutoImageProcessor unavailable for this model (likely stock "
-           "transformers); falling back to the C++ image processor.";
-  }
-
   std::vector<torch::Tensor> pixel_values;
   std::vector<torch::Tensor> thw;
   if (!process_image(images, pixel_values, thw)) {

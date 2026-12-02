@@ -90,6 +90,7 @@ class MappingNPU final {
   struct Options {
     PROPERTY(int32_t, num_lccl_comm_shards) = 1;
     PROPERTY(int32_t, lccl_comm_shard_id) = 0;
+    PROPERTY(int32_t, buffer_offset) = 0;
     // dp size
     PROPERTY(int32_t, dp_size) = -1;
     // tp size
@@ -129,12 +130,8 @@ class MappingNPU final {
 
   void get_cp_group(ParallelInfo& parallel_info);
 
-  // Build the KV-split parallel group. Layout reuses get_dp_group's stride
-  // scheme so that when `attn_kv_split_.group_size() == attn_cp_.group_size()`
-  // the resulting rank_ids match attn_cp_ exactly (and the ATB
-  // ExternalCommManager de-duplicates the HCCL commDomain). When kv_split_size
-  // == 1 each rank is its own group (no AllGather participants), matching the
-  // "full-replica / skip prefix AllGather" mode.
+  // Build KV-split groups within each DP replica, using CP's stride layout.
+  // Equal CP/KV widths share rank IDs; width 1 creates singleton groups.
   void get_kv_split_group(ParallelInfo& parallel_info);
 
   // Split every attention TP group into ordered contiguous layerwise-split
@@ -152,10 +149,6 @@ class MappingNPU final {
   nlohmann::json to_json();
 
  private:
-  // HACK: Static counter for auto-assigning buffer_offset in multi-model
-  // scenarios. Increments for each MappingNPU instance. This is a hack and
-  // should be refactored later.
-  static int32_t s_buffer_offset_counter_;
   int32_t buffer_offset_ = 0;
   Options options_;
   std::string rank_table_file_;

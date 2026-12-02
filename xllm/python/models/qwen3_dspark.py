@@ -19,7 +19,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-import torch.nn as nn
 
 from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import ParallelLoadContext, load_draft_lm_head_if_present
@@ -35,36 +34,66 @@ class Qwen3DSparkConfig(DFlashQwen3Config):
     markov_rank: int = 0
     enable_confidence_head: bool = False
     confidence_head_with_markov: bool = False
+    sliding_window_non_causal: bool = False
+    layer_types: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, d: dict) -> Qwen3DSparkConfig:
-        base = DFlashQwen3Config.from_dict(d)
+        nested = d.get("dflash_config")
+        if nested is not None and not isinstance(nested, dict):
+            raise ValueError("dflash_config must be a dict when present")
+        nested = nested or {}
+        base = DFlashQwen3Config.from_dict(cls._apply_swa_aliases(d, nested))
+        non_causal = d.get("sliding_window_non_causal")
+        if non_causal is None:
+            non_causal = not bool(nested.get("causal", True)) if nested.get("causal") is not None else False
+        layer_types = tuple(d.get("layer_types") or ())
+        if not layer_types:
+            layer_types = ("sliding_attention" if base.use_sliding_window else "full_attention",) * base.n_layers
         return cls(
-            **base.__dict__,
+            **(base.__dict__ | {"layer_types": layer_types}),
             markov_rank=int(d.get("markov_rank", 0)),
             enable_confidence_head=bool(d.get("enable_confidence_head", False)),
             confidence_head_with_markov=bool(d.get("confidence_head_with_markov", False)),
+            sliding_window_non_causal=bool(non_causal),
         )
 
     def validate(self) -> None:
         super().validate()
         if self.markov_rank <= 0:
             raise ValueError("Qwen3 DSpark requires markov_rank > 0")
-        if self.use_sliding_window:
-            raise ValueError("sliding-window DSpark drafts are not supported yet")
+        if len(self.layer_types) != self.n_layers:
+            raise ValueError("DSpark layer_types must contain one entry per hidden layer")
+        if any(layer_type not in ("sliding_attention", "full_attention") for layer_type in self.layer_types):
+            raise ValueError("DSpark layer_types must use sliding_attention or full_attention")
+        if not self.use_sliding_window:
+            if "sliding_attention" in self.layer_types:
+                raise ValueError("sliding_attention layers require use_sliding_window=true")
+            return
+        if self.sliding_window <= 0:
+            raise ValueError("sliding-window DSpark requires sliding_window > 0")
+        if self.cp_size != 1:
+            raise ValueError("sliding-window DSpark requires cp_size=1")
+        if self.layer_types != ("sliding_attention",) * self.n_layers:
+            raise ValueError("sliding-window DSpark requires one sliding_attention layer type per draft layer")
 
     def _allows_reduced_vocab(self) -> bool:
-        # DSpark remaps draft ids to target ids via the checkpoint's d2t table
-        # in DSparkWorkerImpl, so a reduced draft vocabulary is supported.
         return True
 
 
 class Qwen3DSparkModel(DFlashQwen3Model):
     """DFlash draft backbone used with DSpark-specific output heads."""
 
+    def _configure_sliding_attention(self, cfg: Qwen3DSparkConfig) -> None:
+        # DSpark owns anchor windows rather than DFlash's per-query windows.
+        if cfg.use_sliding_window:
+            for layer in self.layers:
+                layer.self_attn.attn.causal = not cfg.sliding_window_non_causal
+                layer.self_attn.attn.attention_window = cfg.sliding_window
+
 
 class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
-    model: Qwen3DSparkModel
+    uses_block_query_graph_metadata: bool = True
 
     def __init__(self, config: dict) -> None:
         cfg = Qwen3DSparkConfig.from_dict(config)
@@ -72,6 +101,9 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
         dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
         device = torch.device(config.get("device", "npu"))
         super().__init__(
+            backbone=Qwen3DSparkModel(cfg, dtype, device),
+            lm_head=None,
+            query_width=int(config["draft_query_width"]),
             vocab_size=cfg.vocab_size,
             draft_vocab_size=cfg.draft_vocab_size,
             markov_rank=cfg.markov_rank,
@@ -84,27 +116,42 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
         self.cfg = cfg
         self.dtype = dtype
         self.device = device
-        self.model = Qwen3DSparkModel(cfg, dtype, device)  # pyright: ignore[reportIncompatibleVariableOverride]
-        self.lm_head: nn.Module | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
+        import xllm_runtime
+
+        return (
+            type(self) is Qwen3DSparkForCausalLM
+            and not self.cfg.use_sliding_window
+            and self.cfg.n_heads % self.cfg.tp_size == 0
+            and self.cfg.n_kv_heads % self.cfg.tp_size == 0
+            and self.cfg.head_dim == 128
+            and kv_page_size == 128
+            and xllm_runtime.is_ascend_a3()
+        )
 
     def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        all_weights = self.model.load_weights(state_dicts, tp_rank, tp_size)
+        pipeline = self.model
+        all_weights = pipeline.backbone.load_weights(state_dicts, tp_rank, tp_size)
+        if all_weights.has("d2t"):
+            offsets = all_weights.get_tensor("d2t").to(device=self.device, dtype=torch.long)
+            pipeline.hot_token_ids = offsets + torch.arange(offsets.numel(), device=self.device)
         load_draft_lm_head_if_present(
-            self,
+            pipeline,
             all_weights,
             context=ParallelLoadContext(tp_rank, tp_size),
         )
-        all_weights.load_tensor(self.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")
-        all_weights.load_tensor(self.markov_head.markov_w2.weight, "markov_head.markov_w2.weight")
-        if self.confidence_head is not None:
-            all_weights.load_tensor(self.confidence_head.proj.weight, "confidence_head.proj.weight")
-            all_weights.load_tensor(self.confidence_head.proj.bias, "confidence_head.proj.bias")
+        all_weights.load_tensor(pipeline.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")
+        all_weights.load_tensor(pipeline.markov_head.markov_w2.weight, "markov_head.markov_w2.weight")
+        if pipeline.confidence_head is not None:
+            all_weights.load_tensor(pipeline.confidence_head.proj.weight, "confidence_head.proj.weight")
+            all_weights.load_tensor(pipeline.confidence_head.proj.bias, "confidence_head.proj.bias")
 
     def adapt_weights_for_reference_model(
         self,
         reference_model_path: str,
     ) -> None:
-        self.model.adapt_weights_for_reference_model(reference_model_path)
+        self.model.backbone.adapt_weights_for_reference_model(reference_model_path)
 
     def write_context_kv(
         self,
@@ -114,7 +161,7 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
         kv_caches: list[tuple[torch.Tensor | None, ...]],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
-        return self.model.write_context_kv(
+        return self.model.backbone.write_context_kv(
             target_hidden,
             positions,
             cache_slots,

@@ -8,10 +8,10 @@ import sysconfig
 from pathlib import Path
 
 from scripts.build_support.env import set_npu_envs
+from scripts.build_support.go_toolchain import ensure_go_toolchain
 from scripts.logger import logger
 
 _MOONCAKE_DEPENDENCIES_COMMAND = "bash dependencies.sh -y"
-_MOONCAKE_GO_BIN_DIR = "/usr/local/go/bin"
 _GO_DEFAULT_PROXY = "https://proxy.golang.org,direct"
 _MOONCAKE_GO_PROXY = "https://goproxy.cn|https://goproxy.io|direct"
 
@@ -326,44 +326,6 @@ def _get_mooncake_go_version(mooncake_source_dir: str) -> str | None:
     return None
 
 
-def _get_go_version(go_binary: str) -> str | None:
-    ok, output, _ = _run_command([go_binary, "version"], check=False)
-    if not ok:
-        return None
-
-    for token in output.split():
-        if token.startswith("go") and token[2:3].isdigit():
-            return token[2:]
-    return None
-
-
-def _get_installed_go_version() -> str | None:
-    return _get_go_version("go")
-
-
-def _export_mooncake_go_path(mooncake_source_dir: str) -> None:
-    required_version = _get_mooncake_go_version(mooncake_source_dir)
-    if required_version is None or _get_installed_go_version() == required_version:
-        return
-
-    go_binary = os.path.join(_MOONCAKE_GO_BIN_DIR, "go")
-    if not os.path.isfile(go_binary) or not os.access(go_binary, os.X_OK):
-        return
-    if _get_go_version(go_binary) != required_version:
-        return
-
-    path_entries = [path for path in os.environ.get("PATH", "").split(os.pathsep) if path]
-    updated_path_entries = [
-        _MOONCAKE_GO_BIN_DIR,
-        *(path for path in path_entries if path != _MOONCAKE_GO_BIN_DIR),
-    ]
-    if updated_path_entries == path_entries:
-        return
-
-    os.environ["PATH"] = os.pathsep.join(updated_path_entries)
-    logger.info(f"✅ Export Mooncake Go toolchain to PATH: {_MOONCAKE_GO_BIN_DIR}")
-
-
 def _export_mooncake_go_proxy() -> None:
     if os.environ.get("GOPROXY"):
         return
@@ -377,11 +339,6 @@ def _export_mooncake_go_proxy() -> None:
 
     os.environ["GOPROXY"] = _MOONCAKE_GO_PROXY
     logger.info(f"Export Mooncake GOPROXY to environment: {_MOONCAKE_GO_PROXY}")
-
-
-def _is_mooncake_go_ready(mooncake_source_dir: str) -> bool:
-    required_version = _get_mooncake_go_version(mooncake_source_dir)
-    return required_version is not None and _get_installed_go_version() == required_version
 
 
 def _ensure_git_safe_directory_or_exit(directory: str) -> None:
@@ -529,22 +486,28 @@ def _ensure_prebuild_dependencies_installed(
     mooncake_source_dir = _get_mooncake_source_dir(script_path)
     dependency_files = _get_required_dependency_files()
     missing_dependencies = _collect_missing_dependencies(dependency_files)
-    _export_mooncake_go_path(mooncake_source_dir)
-    go_ready = _is_mooncake_go_ready(mooncake_source_dir)
-    if force_install or missing_dependencies or not go_ready:
+    required_go_version = _get_mooncake_go_version(mooncake_source_dir)
+    if required_go_version is None:
+        logger.error("Failed to determine the required Mooncake Go version")
+        exit(1)
+    try:
+        # Select Go before dependencies.sh, so its installer never overlays the image's Go.
+        ensure_go_toolchain(required_go_version)
+    except (OSError, ValueError, RuntimeError) as error:
+        logger.error(f"Failed to prepare Mooncake Go {required_go_version}: {error}")
+        exit(1)
+
+    if force_install or missing_dependencies:
         if force_install:
             logger.info("ℹ️ Forcing Mooncake dependency installation because --deps was specified.")
         else:
-            missing_names = sorted(missing_dependencies)
-            if not go_ready:
-                missing_names.append("Mooncake Go toolchain")
-            logger.info(f"ℹ️ Missing third-party dependencies: {', '.join(missing_names)}. Running dependencies.sh ...")
+            logger.info(
+                f"ℹ️ Missing third-party dependencies: {', '.join(sorted(missing_dependencies))}. Running dependencies.sh ..."
+            )
         _run_dependencies_script_or_exit(script_path)
 
         missing_dependencies = _collect_missing_dependencies(dependency_files)
-        _export_mooncake_go_path(mooncake_source_dir)
-        go_ready = _is_mooncake_go_ready(mooncake_source_dir)
-        if missing_dependencies or not go_ready:
+        if missing_dependencies:
             logger.error("❌ Some third-party dependencies are still missing after running dependencies.sh:")
             manual_commands = [f"cd {mooncake_source_dir}", _MOONCAKE_DEPENDENCIES_COMMAND]
             for name in sorted(missing_dependencies):
@@ -552,9 +515,6 @@ def _ensure_prebuild_dependencies_installed(
                 for file_path in missing_dependencies[name]:
                     logger.error(f"     missing file: {file_path}")
                     manual_commands.append(f"test -f {file_path}")
-            if not go_ready:
-                logger.error("   - Mooncake Go toolchain")
-                manual_commands.append("go version")
             _print_manual_check_commands(manual_commands)
             exit(1)
 
@@ -568,6 +528,19 @@ def _get_cmake_cache_path() -> str:
     return os.path.join(get_base_dir(), "build", dir_name, "CMakeCache.txt")
 
 
+def _xllm_ops_vendor_name(opp_root: str) -> str:
+    """Return the xllm_ops vendor directory installed under ``opp_root``.
+
+    CMakeLists.txt writes the git marker to ``vendors/xllm`` unless the
+    DeepSeekV4 / CANN 9.0 tree ``vendors/custom_xllm_math/op_api/include/aclnnop``
+    is present. Callers must use this probe instead of a fixed directory name.
+    """
+    custom_headers = os.path.join(opp_root, "vendors", "custom_xllm_math", "op_api", "include", "aclnnop")
+    if os.path.isdir(custom_headers):
+        return "custom_xllm_math"
+    return "xllm"
+
+
 def _get_xllm_ops_marker_path() -> str:
     opp_root = os.getenv("ASCEND_OPP_PATH")
     if not opp_root:
@@ -576,14 +549,9 @@ def _get_xllm_ops_marker_path() -> str:
         exit(1)
 
     opp_root = os.path.abspath(os.path.expanduser(opp_root))
-    # Adapt to the DeepSeekV4 / CANN 9.0 change where xllm_ops installs under the
-    # "custom_xllm_math" vendor instead of "xllm". The marker must be read from the
-    # same vendor directory CMakeLists.txt writes it to; otherwise the read and
-    # write paths diverge and the incremental-build cache never hits. Detection
-    # mirrors CMakeLists.txt exactly (same ASCEND_OPP_PATH root and probe path).
-    vendor = "xllm"
-    if os.path.isdir(os.path.join(opp_root, "vendors", "custom_xllm_math", "op_api", "include", "aclnnop")):
-        vendor = "custom_xllm_math"
+    # The marker must be read from the same vendor directory CMakeLists.txt writes
+    # it to; otherwise the incremental-build cache never hits.
+    vendor = _xllm_ops_vendor_name(opp_root)
     return os.path.join(opp_root, "vendors", vendor, ".xllm_ops_git_head")
 
 
@@ -633,14 +601,17 @@ def _read_version_info(file_path: str) -> str | None:
     return None
 
 
-def _get_cann_version_info() -> tuple[str, str | None]:
-    marker_path = _get_xllm_ops_marker_path()
-    opp_root = os.path.dirname(os.path.dirname(os.path.dirname(marker_path)))
-    version_info_path = os.path.join(
-        os.path.dirname(opp_root),
-        "compiler",
-        "version.info",
-    )
+def _get_cann_version_info(cann_root: str | None = None) -> tuple[str, str | None]:
+    """Return ``compiler/version.info`` and its full ``Version=`` value.
+
+    ``cann_root`` is the toolkit root, such as ``ASCEND_HOME_PATH``. When it is
+    omitted, derive that root from the installed xllm_ops marker under ``opp/vendors``.
+    """
+    if not cann_root:
+        marker_path = _get_xllm_ops_marker_path()
+        opp_root = os.path.dirname(os.path.dirname(os.path.dirname(marker_path)))
+        cann_root = os.path.dirname(opp_root)
+    version_info_path = os.path.join(cann_root, "compiler", "version.info")
     return version_info_path, _read_version_info(version_info_path)
 
 

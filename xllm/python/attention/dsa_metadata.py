@@ -19,7 +19,7 @@ This is the Python-path counterpart of the C++ ``build_dsa_fields`` step: it
 turns the framework-allocated ``multi_block_tables`` (per-manager block tables,
 exposed through ``AttentionMetadataView``) plus the per-layer
 ``caches_info`` / ``group_infos`` (rebuilt from ``compress_ratios`` +
-``window_size``) into the per-layer ``block_tables`` / ``slot_mappings`` the
+``swa_block_size``) into the per-layer ``block_tables`` / ``slot_mappings`` the
 DSA attention kernel consumes, along with the c4/c128 compressed positions,
 sequence-length metadata, and RoPE tables.
 
@@ -31,7 +31,7 @@ backend builds it here from the same inputs.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Any, Sequence
 
 import torch
 
@@ -40,10 +40,14 @@ from xllm.python.platform import current_platform
 # ---------------------------------------------------------------------------
 # Cache-type enum (mirrors ``DSACacheType`` in dsa_metadata.h).
 # ---------------------------------------------------------------------------
-DSA_CACHE_TOKEN = 0
-DSA_CACHE_SEQUENCE = 1
-DSA_CACHE_SLIDING_WINDOW = 2
-DSV4_COMPRESSED_BLOCK_TOKEN_SIZE = 128 if current_platform.is_mlu() else 2048
+DSA_CACHE_SLIDING_WINDOW = 0
+DSA_CACHE_TOKEN = 1
+# Fixed spans. SWA is 128 on every device. KV is 2048 only for DSV4 on NPU;
+# DSV4 on MLU and DSV4.1 on NPU or MLU use 128. Physical dim is the KV span
+# divided by the compress ratio.
+DSV4_NPU_BLOCK_SIZE = 2048
+DSV4_FIXED_BLOCK_SIZE = 128
+DSV4_SWA_BLOCK_SIZE = 128
 
 # ---------------------------------------------------------------------------
 # Read-side SWA block-table layout.
@@ -62,16 +66,25 @@ class DSACacheInfo:
     group_id: int
     cache_type: int
     ratio: int
-    block_size: int
+    physical_dim: int
 
 
 @dataclass
 class DSAGroupInfo:
-    """Per-group descriptor: one block-manager pool."""
+    """Physical execution geometry and its source logical block table."""
 
     cache_type: int
     ratio: int
-    block_size: int
+    physical_dim: int
+
+
+def dsa_block_table_groups(group_infos: Sequence[DSAGroupInfo]) -> list[list[DSAGroupInfo]]:
+    """Group model-private physical views by their declared logical source."""
+    table_count = max((group.cache_type + 1 for group in group_infos), default=0)
+    tables: list[list[DSAGroupInfo]] = [[] for _ in range(table_count)]
+    for group in group_infos:
+        tables[group.cache_type].append(group)
+    return tables
 
 
 @dataclass
@@ -156,6 +169,11 @@ class DsaMetadata:
     # DSAMetadata::packed_metadata_buffer.
     packed_metadata_buffer: torch.Tensor | None = None
 
+    # The query layout is fixed within a graph bucket. Keep its host truth so
+    # replay only uploads query descriptors when that layout actually changes.
+    query_lengths_host: tuple[int, ...] = ()
+    qli_refresh_in_target_graph: bool = False
+
     is_acl_graph: bool = False
 
     # Static committed-row bound (token rows) of the ACL-graph capacity gathers,
@@ -169,6 +187,12 @@ class DsaMetadata:
     # prefill when cp_size > 1 and must never survive into a later forward.
     v4_cp_context: object | None = None
 
+    # Candidate A: names of the value-derived fields a graph-replay build wrote
+    # directly into the captured operands. Populated only on the in-place
+    # refresh path; empty otherwise. The replay copy asserts these alias their
+    # captured storage instead of copying them.
+    refresh_inplace_fields: frozenset[str] = field(default_factory=frozenset)
+
 
 def _normalize_compress_ratio(ratio: int) -> int:
     """Mirrors ``deepseek_v4_normalize_compress_ratio``."""
@@ -177,35 +201,38 @@ def _normalize_compress_ratio(ratio: int) -> int:
 
 def build_cache_specs(
     compress_ratios: Sequence[int],
-    window_size: int,
+    swa_block_size: int,
     n_layers: int,
 ) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
     """Python port of ``deepseek_v4_build_cache_specs`` (deepseek_v4.h:332).
 
     Builds the per-layer ``caches_info`` and the deduplicated ``group_infos``
-    from ``compress_ratios`` + ``window_size``. Group 0 is always the SWA
+    from ``compress_ratios`` + ``swa_block_size``. Group 0 is always the SWA
     (sliding-window) group; TOKEN groups for ratios {4, 128} are registered in
     the order they first appear.
     """
-    compressed_block_sizes = {ratio: DSV4_COMPRESSED_BLOCK_TOKEN_SIZE // ratio for ratio in (4, 128)}
+    # Physical dim is the fixed KV span divided by compress_ratio. NPU DSV4
+    # uses 2048; MLU uses 128.
+    resolved_block_size = DSV4_FIXED_BLOCK_SIZE if current_platform.is_mlu() else DSV4_NPU_BLOCK_SIZE
+    physical_dims = {ratio: resolved_block_size // ratio for ratio in (4, 128)}
     group_infos: list[DSAGroupInfo] = []
     group_key_map: dict[tuple[int, int, int], int] = {}
 
-    def register_group(cache_type: int, ratio: int, block_size: int) -> int:
-        key = (ratio, cache_type, block_size)
+    def register_group(cache_type: int, ratio: int, physical_dim: int) -> int:
+        key = (ratio, cache_type, physical_dim)
         gid = group_key_map.get(key)
         if gid is not None:
             return gid
         gid = len(group_infos)
         group_key_map[key] = gid
-        group_infos.append(DSAGroupInfo(cache_type, ratio, block_size))
+        group_infos.append(DSAGroupInfo(cache_type, ratio, physical_dim))
         return gid
 
-    register_group(DSA_CACHE_SLIDING_WINDOW, 1, window_size)
+    register_group(DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size)
     for ratio in compress_ratios:
         cr = _normalize_compress_ratio(ratio)
         if cr in (4, 128):
-            register_group(DSA_CACHE_TOKEN, cr, compressed_block_sizes[cr])
+            register_group(DSA_CACHE_TOKEN, cr, physical_dims[cr])
 
     caches_info: list[list[DSACacheInfo]] = [[] for _ in range(n_layers)]
     for layer_id in range(n_layers):
@@ -213,50 +240,63 @@ def build_cache_specs(
         cr = _normalize_compress_ratio(cr)
 
         if cr == 1:
-            entries = [(DSA_CACHE_SLIDING_WINDOW, 1, window_size)]
+            entries = [(DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size)]
         elif cr == 4:
             # cmp_kv, cmp_index, swa, kv_state, score_state, idx_kv,
             # idx_score, indexer_scale.
             entries = [
-                (DSA_CACHE_TOKEN, 4, compressed_block_sizes[4]),
-                (DSA_CACHE_TOKEN, 4, compressed_block_sizes[4]),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_TOKEN, 4, compressed_block_sizes[4]),
+                (DSA_CACHE_TOKEN, 4, physical_dims[4]),
+                (DSA_CACHE_TOKEN, 4, physical_dims[4]),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
+                (DSA_CACHE_TOKEN, 4, physical_dims[4]),
             ]
         elif cr == 128:
             entries = [
-                (DSA_CACHE_TOKEN, 128, compressed_block_sizes[128]),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
+                (DSA_CACHE_TOKEN, 128, physical_dims[128]),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
             ]
         else:
             entries = []
 
-        for cache_type, ratio, block_size in entries:
-            gid = register_group(cache_type, ratio, block_size)
-            caches_info[layer_id].append(DSACacheInfo(gid, cache_type, ratio, block_size))
+        for cache_type, ratio, physical_dim in entries:
+            gid = register_group(cache_type, ratio, physical_dim)
+            caches_info[layer_id].append(DSACacheInfo(gid, cache_type, ratio, physical_dim))
 
     return caches_info, group_infos
+
+
+def last_ring_writes(slots: torch.Tensor, values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep V4.1's latest valid SWA/Engram ring write; eager chunks only."""
+    slots = slots.reshape(-1)
+    if slots.numel() != values.size(0):
+        raise ValueError("cache slot and value row counts must match")
+    order = torch.argsort(slots, stable=True)
+    sorted_slots = slots[order]
+    keep = sorted_slots >= 0
+    keep[:-1] &= sorted_slots[:-1] != sorted_slots[1:]
+    rows = order[keep]
+    return slots[rows], values[rows]
 
 
 def build_cache_specs_v41(
     compress_ratios: Sequence[int],
     kv_source_layer_ids: Sequence[int],
     index_source_layer_ids: Sequence[int],
-    window_size: int,
+    swa_block_size: int,
     n_layers: int,
 ) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
     """Cache-spec construction for DeepSeek-V4.1 (adaptation contract section 2).
 
     Group registration order is exact: group 0 is the SWA ring (block size =
-    window), followed by one TOKEN group per distinct kv-source compress ratio
-    in first-appearance (ascending kv-source layer id) order -- with the
-    standard V4.1 plan always ``[SWA, TOKEN(2), TOKEN(1)]``.
+    ``swa_block_size``), followed by one TOKEN group per distinct kv-source
+    compress ratio in first-appearance (ascending kv-source layer id) order --
+    with the standard V4.1 plan always ``[SWA, TOKEN(2), TOKEN(1)]``.
 
     Per-layer entries (positional order matches the C++ allocation and the
     ``LayerCache`` slots): a kv-source layer with ratio ``r`` owns
@@ -265,49 +305,35 @@ def build_cache_specs_v41(
     ``swa`` entry. Reuse and Reindex layers read the source layer's caches
     cross-layer (read-side only).
     """
-    base_block_size = 128
+    # V4.1 KV is the fixed 128-token block on NPU and MLU. The registered
+    # group size is the physical dim, block_size // ratio.
+    resolved_block_size = DSV4_FIXED_BLOCK_SIZE
+    physical_dims = {
+        1: resolved_block_size // 1,
+        2: resolved_block_size // 2,
+    }
     group_infos: list[DSAGroupInfo] = []
     group_key_map: dict[tuple[int, int, int], int] = {}
 
-    def register_group(cache_type: int, ratio: int, block_size: int) -> int:
-        key = (ratio, cache_type, block_size)
+    def register_group(cache_type: int, ratio: int, physical_dim: int) -> int:
+        key = (ratio, cache_type, physical_dim)
         gid = group_key_map.get(key)
         if gid is not None:
             return gid
         gid = len(group_infos)
         group_key_map[key] = gid
-        group_infos.append(DSAGroupInfo(cache_type, ratio, block_size))
+        group_infos.append(DSAGroupInfo(cache_type, ratio, physical_dim))
         return gid
 
-    swa_gid = register_group(DSA_CACHE_SLIDING_WINDOW, 1, window_size)
+    swa_gid = register_group(DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size)
     kv_sources = sorted({int(source) for source in kv_source_layer_ids})
     for source in kv_sources:
         if not 0 <= source < n_layers:
             raise ValueError(f"kv source layer {source} is outside the model's {n_layers} layers")
         ratio = int(compress_ratios[source]) if source < len(compress_ratios) else 0
-        if ratio <= 0:
-            raise ValueError(f"kv source layer {source} must have a positive compress ratio")
-        register_group(DSA_CACHE_TOKEN, ratio, base_block_size)
-
-    # The DSA metadata builder pairs multi_block_tables[m] with group_infos[m]
-    # by index, and the worker exports multi_block_tables in the fixed
-    # kMultiBlockExportOrder (core/framework/block/block.h): [SWA, C4, C128, C2,
-    # C1], i.e. TOKEN groups in ratio order [4, 128, 2, 1]. The registration
-    # order above follows ascending kv-source layer id, so a config whose first
-    # kv-source carries ratio 1 (before any ratio-2 source) would register
-    # [SWA, TOKEN(1), TOKEN(2)] and silently mis-pair every TOKEN block table
-    # with the wrong group. Fail loud instead of miscomputing slots.
-    export_token_ratios = [4, 128, 2, 1]  # TOKEN groups of kMultiBlockExportOrder, in order.
-    actual_token_ratios = [gi.ratio for gi in group_infos if gi.cache_type == DSA_CACHE_TOKEN]
-    expected_token_ratios = [ratio for ratio in export_token_ratios if ratio in actual_token_ratios]
-    if actual_token_ratios != expected_token_ratios:
-        raise ValueError(
-            f"V4.1 TOKEN group registration order {actual_token_ratios} does not match the "
-            f"worker multi_block_tables export order {expected_token_ratios} "
-            "(kMultiBlockExportOrder [SWA, C4, C128, C2, C1]); multi_block_tables[m] would pair "
-            "with the wrong group_infos[m]. Ensure a kv-source layer with compress ratio 2 "
-            "precedes any kv-source layer with ratio 1 in kv_source_layer_ids."
-        )
+        if ratio not in physical_dims:
+            raise ValueError(f"kv source layer {source} must have compress ratio 1 or 2")
+        register_group(DSA_CACHE_TOKEN, ratio, physical_dims[ratio])
 
     caches_info: list[list[DSACacheInfo]] = [[] for _ in range(n_layers)]
     kv_source_set = set(kv_sources)
@@ -318,18 +344,18 @@ def build_cache_specs_v41(
             # LayerCache slots: key(0), index(2), swa(5), kv_state(6),
             # score_state(7) -- the states exist only for pooling ratios > 1.
             entries = [
-                (DSA_CACHE_TOKEN, ratio, base_block_size),
-                (DSA_CACHE_TOKEN, ratio, base_block_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
+                (DSA_CACHE_TOKEN, ratio, physical_dims[ratio]),
+                (DSA_CACHE_TOKEN, ratio, physical_dims[ratio]),
+                (DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size),
             ]
             if ratio > 1:
-                entries.append((DSA_CACHE_SLIDING_WINDOW, 1, window_size))
-                entries.append((DSA_CACHE_SLIDING_WINDOW, 1, window_size))
+                entries.append((DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size))
+                entries.append((DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size))
         else:
-            entries = [(DSA_CACHE_SLIDING_WINDOW, 1, window_size)]
-        for cache_type, entry_ratio, block_size in entries:
-            gid = register_group(cache_type, entry_ratio, block_size)
-            caches_info[layer_id].append(DSACacheInfo(gid, cache_type, entry_ratio, block_size))
+            entries = [(DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size)]
+        for cache_type, entry_ratio, physical_dim in entries:
+            gid = register_group(cache_type, entry_ratio, physical_dim)
+            caches_info[layer_id].append(DSACacheInfo(gid, cache_type, entry_ratio, physical_dim))
         if layer_id not in kv_source_set:
             # Every layer's first entry addresses the SWA group; assert the
             # registration invariant so a regression cannot silently reorder
@@ -356,6 +382,8 @@ class DsaMetadataBuilder:
         caches_info: list[list[DSACacheInfo]],
         group_infos: list[DSAGroupInfo],
         read_table_layout: str = READ_TABLE_LAYOUT_RIGHT_ALIGNED,
+        *,
+        async_graph_refresh: bool = False,
     ) -> None:
         if read_table_layout not in (READ_TABLE_LAYOUT_RIGHT_ALIGNED, READ_TABLE_LAYOUT_RING):
             raise ValueError(
@@ -369,6 +397,28 @@ class DsaMetadataBuilder:
         # shared-path behaviour (DSV4 / V4-dspark); ``"ring"`` is requested by
         # the DeepSeek-V4.1 backend whose readers need every column addressed.
         self.read_table_layout = read_table_layout
+        self.async_graph_refresh = async_graph_refresh
+        self._pinned_uploads: dict[tuple[torch.device, torch.dtype, torch.Size], list[tuple[torch.Tensor, Any]]] = {}
+
+    def _copy_to_destination(self, dst: torch.Tensor, source: torch.Tensor, *, non_blocking: bool = True) -> None:
+        if not (self.async_graph_refresh and non_blocking and source.device.type == "cpu" and dst.device.type == "npu"):
+            dst.copy_(source, non_blocking=non_blocking)
+            return
+        # Reuse a staging allocation only after its preceding H2D completes.
+        # Shape alone is insufficient: several fields with the same shape can
+        # be uploaded concurrently, including on different preparation streams.
+        key = (dst.device, source.dtype, source.shape)
+        uploads = self._pinned_uploads.setdefault(key, [])
+        for staged, completed in uploads:
+            if completed.query():
+                break
+        else:
+            staged = torch.empty(source.shape, dtype=source.dtype, device="cpu", pin_memory=True)
+            completed = torch.npu.Event()
+            uploads.append((staged, completed))
+        staged.copy_(source)
+        dst.copy_(staged, non_blocking=True)
+        completed.record(torch.npu.current_stream(dst.device))
 
     # -- public API ---------------------------------------------------------
 
@@ -386,7 +436,25 @@ class DsaMetadataBuilder:
         graph_block_table_capacity_cols: int = 0,
         max_query_len: int = 0,
         max_seq_len: int = 0,
+        group_limit: int | None = None,
+        swa_device_ctx_lens: torch.Tensor | None = None,
+        dst: DsaMetadata | None = None,
     ) -> DsaMetadata:
+        """Build one forward's DSA metadata.
+
+        ``swa_device_ctx_lens`` opts the SWA group's slot mapping into the
+        pure-device path: it is the device-resident per-sequence KV length
+        truth (``metadata.kv_seq_lens``). ``None`` (the default) keeps the
+        historical host-loop build.
+
+        ``dst`` opts the whole build into the in-place refresh path: the
+        graph-captured ``DsaMetadata`` whose tensor buffers were baked into
+        the ACL graph. When every shape matches, the value-derived fields are
+        written straight into those buffers and the returned metadata aliases
+        them, so the replay copy chain degenerates to a shape/alias
+        assertion. ``None`` allocates fresh storage for eager execution and
+        graph capture.
+        """
         batch_size = len(kv_seq_lens)
         if q_seq_lens is None or len(q_seq_lens) != batch_size:
             if is_prefill or is_chunked_prefill:
@@ -401,6 +469,7 @@ class DsaMetadataBuilder:
             q_lens,
             max_query_len=max_query_len,
             max_seq_len=max_seq_len,
+            dst=dst,
         )
         dsa.input_positions = positions
         dsa.is_acl_graph = enable_graph
@@ -409,8 +478,14 @@ class DsaMetadataBuilder:
             dsa.cos_table = cos_sin_chunks[0].contiguous()
             dsa.sin_table = cos_sin_chunks[1].contiguous()
         if positions is not None and positions.numel() > 0:
-            self._build_positions(dsa, kv_seq_lens, q_lens, enable_graph)
-        dsa.start_pos = (dsa.actual_seq_lengths_kv - dsa.seq_lens_q).to(torch.int32)
+            self._build_positions(dsa, kv_seq_lens, q_lens, enable_graph, dst=dst)
+        if dst is not None and self._start_pos_dst_ok(dst, dsa):
+            # ``out=`` writes the captured buffer and leaves the value identical
+            # to the allocating ``(a - b).to(int32)`` on int32 operands.
+            torch.sub(dsa.actual_seq_lengths_kv, dsa.seq_lens_q, out=dst.start_pos)
+            dsa.start_pos = dst.start_pos
+        else:
+            dsa.start_pos = (dsa.actual_seq_lengths_kv - dsa.seq_lens_q).to(torch.int32)
 
         self._build_block_tables_and_slots(
             multi_block_tables,
@@ -422,8 +497,22 @@ class DsaMetadataBuilder:
             graph_block_table_capacity_cols,
             new_cache_slots,
             dsa,
+            group_limit=group_limit,
+            swa_device_ctx_lens=swa_device_ctx_lens,
+            dst=dst,
         )
         return dsa
+
+    # -- in-place refresh destination compatibility (candidate A) --
+
+    @staticmethod
+    def _start_pos_dst_ok(dst: DsaMetadata, dsa: DsaMetadata) -> bool:
+        target = getattr(dst, "start_pos", None)
+        if target is None or target.dtype != torch.int32:
+            return False
+        if target.shape != dsa.seq_lens_q.shape:
+            return False
+        return target.device == dsa.seq_lens_q.device == dsa.actual_seq_lengths_kv.device
 
     # -- step 1: sequence lengths (build_seq_lengths, cpp:574-661) ----------
 
@@ -434,6 +523,7 @@ class DsaMetadataBuilder:
         *,
         max_query_len: int,
         max_seq_len: int,
+        dst: DsaMetadata | None = None,
     ) -> DsaMetadata:
         device = torch.device("cpu")
         kv = torch.tensor(kv_seq_lens, dtype=torch.int32, device=device)
@@ -448,6 +538,54 @@ class DsaMetadataBuilder:
             int(max_seq_len),
             max((int(value) for value in kv_seq_lens), default=0),
         )
+        if dst is not None and self._seq_lengths_dst_ok(
+            dst,
+            kv,
+            q,
+            actual_seq_lengths_query,
+            kv_cu,
+            max_kv,
+            max_q,
+        ):
+            # In-place refresh: write the host-derived values straight into the
+            # graph-captured buffers (addresses never move); ``seq_lens`` /
+            # ``actual_seq_lengths_kv`` already alias one captured storage
+            # (checked by ``_seq_lengths_dst_ok``), so one write updates both
+            # operands without rebinding either.
+            #
+            # ``kv_cu_seq_lens`` here carries the HOST cumsum semantics: its
+            # padded tail keeps advancing, unlike the C++ op which re-broadcasts
+            # the last real value. Harmless today (the decode ACL path never
+            # consumes ``kv_cu_seq_lens``) but MUST be revisited if a future
+            # consumer reads the cumulative axis across pad lanes.
+            self._copy_to_destination(dst.seq_lens, kv)
+            if not self.async_graph_refresh or dst.query_lengths_host != tuple(q_lens):
+                self._copy_to_destination(dst.seq_lens_q, q)
+                self._copy_to_destination(dst.actual_seq_lengths_query, actual_seq_lengths_query)
+                self._copy_to_destination(dst.max_seqlen_q, max_q)
+                dst.query_lengths_host = tuple(q_lens)
+            self._copy_to_destination(dst.kv_cu_seq_lens, kv_cu)
+            self._copy_to_destination(dst.max_seqlen_kv, max_kv)
+            dst.max_query_len = max_query_len
+            dst.max_seq_len = max_seq_len
+            dst.layer_id = -1
+            return DsaMetadata(
+                layer_id=-1,
+                seq_lens=dst.seq_lens,
+                seq_lens_q=dst.seq_lens_q,
+                actual_seq_lengths_kv=dst.seq_lens,
+                actual_seq_lengths_query=dst.actual_seq_lengths_query,
+                kv_cu_seq_lens=dst.kv_cu_seq_lens,
+                max_seqlen_kv=dst.max_seqlen_kv,
+                max_seqlen_q=dst.max_seqlen_q,
+                max_query_len=max_query_len,
+                max_seq_len=max_seq_len,
+                input_positions=torch.empty(0),
+                c4_pad_positions=torch.empty(0, dtype=torch.int64),
+                c128_pad_positions=torch.empty(0, dtype=torch.int64),
+                start_pos=torch.empty(0),
+                query_lengths_host=tuple(q_lens),
+            )
         return DsaMetadata(
             layer_id=-1,
             seq_lens=kv,
@@ -463,7 +601,38 @@ class DsaMetadataBuilder:
             c4_pad_positions=torch.empty(0, dtype=torch.int64),
             c128_pad_positions=torch.empty(0, dtype=torch.int64),
             start_pos=torch.empty(0),
+            query_lengths_host=tuple(q_lens),
         )
+
+    @staticmethod
+    def _seq_lengths_dst_ok(
+        dst: DsaMetadata,
+        kv: torch.Tensor,
+        q: torch.Tensor,
+        actual_seq_lengths_query: torch.Tensor,
+        kv_cu: torch.Tensor,
+        max_kv: torch.Tensor,
+        max_q: torch.Tensor,
+    ) -> bool:
+        """Whether the captured buffers can absorb the seq-lens family in place."""
+        for name, source in (
+            ("seq_lens", kv),
+            ("seq_lens_q", q),
+            ("actual_seq_lengths_query", actual_seq_lengths_query),
+            ("kv_cu_seq_lens", kv_cu),
+            ("max_seqlen_kv", max_kv),
+            ("max_seqlen_q", max_q),
+        ):
+            target = getattr(dst, name, None)
+            if target is None or target.dtype != torch.int32 or target.shape != source.shape:
+                return False
+        alias = getattr(dst, "actual_seq_lengths_kv", None)
+        if alias is None or alias.data_ptr() != dst.seq_lens.data_ptr():
+            # The capture contract aliases seq_lens / actual_seq_lengths_kv onto
+            # one storage; an unaliased destination would lose one of the two
+            # captured operands, so fall back to the copy path.
+            return False
+        return True
 
     # -- step 2: positions (build_positions, cpp:663-777) ------------------
 
@@ -473,6 +642,7 @@ class DsaMetadataBuilder:
         kv_seq_lens: Sequence[int],
         q_lens: Sequence[int],
         enable_graph: bool,
+        dst: DsaMetadata | None = None,
     ) -> None:
         """Collect c4/c128 compressed RoPE positions.
 
@@ -513,8 +683,18 @@ class DsaMetadataBuilder:
                 out[idx] = p
             return out
 
-        dsa.c4_pad_positions = _pad(c4_positions, 4)
-        dsa.c128_pad_positions = _pad(c128_positions, 128)
+        dsa.c4_pad_positions = self._write_positions(dst, "c4_pad_positions", _pad(c4_positions, 4))
+        dsa.c128_pad_positions = self._write_positions(dst, "c128_pad_positions", _pad(c128_positions, 128))
+
+    def _write_positions(self, dst: DsaMetadata | None, name: str, source: torch.Tensor) -> torch.Tensor:
+        """Write a compressed-position vector into its captured buffer if possible."""
+        if dst is None:
+            return source
+        target = getattr(dst, name, None)
+        if target is None or target.dtype != source.dtype or target.shape != source.shape:
+            return source
+        self._copy_to_destination(target, source)
+        return target
 
     # -- step 3: block_tables / slot_mappings (build_dsa_fields, cpp:169-264)
 
@@ -529,26 +709,41 @@ class DsaMetadataBuilder:
         graph_block_table_capacity_cols: int,
         new_cache_slots: Sequence[int] | None,
         dsa: DsaMetadata,
+        group_limit: int | None = None,
+        swa_device_ctx_lens: torch.Tensor | None = None,
+        dst: DsaMetadata | None = None,
     ) -> None:
+        """Expand the request's logical block tables into per-layer metadata.
+
+        ``group_limit`` is for a model that shares this request's metadata but
+        owns fewer physical groups than its owner. The selected groups still
+        read their declared logical tables; selecting two TOKEN geometries
+        does not allocate two independent scheduler resources. ``None``
+        consumes all model groups.
+
+        ``dst`` (in-place refresh) supplies the graph-captured per-group tensor
+        that each physical view is written into directly.
+        """
         if not multi_block_tables or not self.caches_info:
             return
 
+        if group_limit is not None and group_limit < 0:
+            raise ValueError(f"group_limit must be non-negative, got {group_limit}")
+        groups = self.group_infos if group_limit is None else self.group_infos[:group_limit]
+        table_count = len(dsa_block_table_groups(groups))
         active = list(multi_block_tables)
-        manager_num = len(active)
-        # Packed [manager, blocks] auto-unpack when batch_size == 1.
-        if (
-            manager_num == 1
-            and batch_size == 1
-            and active[0].dim() == 2
-            and active[0].size(0) > 1
-            and active[0].size(0) <= len(self.group_infos)
-        ):
+        if group_limit is not None:
+            active = active[:table_count]
+        # Preserve the single-request packed-table input form.
+        if len(active) == 1 and batch_size == 1 and active[0].dim() == 2 and 1 < active[0].size(0) <= table_count:
             packed = active[0].contiguous()
             active = [packed[m].unsqueeze(0).contiguous() for m in range(packed.size(0))]
-            manager_num = len(active)
-
-        if manager_num > len(self.group_infos):
-            raise ValueError(f"manager count {manager_num} exceeds group count {len(self.group_infos)}")
+        if len(active) != table_count:
+            raise ValueError(f"logical table count {len(active)} does not match model bindings {table_count}")
+        for table in active:
+            if table.dim() != 2 or table.size(0) < batch_size:
+                raise ValueError("DSA logical block tables must be 2-D with one row per request")
+        manager_num = len(groups)
         if enable_graph and graph_block_table_capacity_cols > 0:
             for manager_id, block_table in enumerate(active):
                 if block_table.dim() != 2:
@@ -565,12 +760,18 @@ class DsaMetadataBuilder:
         graph_slot_capacity = int(positions.numel()) if enable_graph and positions.numel() > 0 else 0
         total_tokens = sum(int(x) for x in ctx_lens)
 
+        dst_bt: list[torch.Tensor | None] = [None] * manager_num
+        dst_slots: list[torch.Tensor | None] = [None] * manager_num
+        if dst is not None:
+            for m in range(manager_num):
+                dst_bt[m], dst_slots[m] = self._find_group_dst(dst, m)
+
         proc_bt: list[torch.Tensor] = [torch.empty(0)] * manager_num
         proc_slots: list[torch.Tensor] = [torch.empty(0)] * manager_num
         for m in range(manager_num):
-            gi = self.group_infos[m]
+            gi = groups[m]
             proc_bt[m], proc_slots[m] = self._process_group(
-                active[m],
+                active[gi.cache_type],
                 gi,
                 ctx_lens,
                 q_lens,
@@ -579,6 +780,9 @@ class DsaMetadataBuilder:
                 graph_slot_capacity,
                 graph_block_table_capacity_cols,
                 new_cache_slots,
+                swa_device_ctx_lens,
+                dst_bt=dst_bt[m],
+                dst_slots=dst_slots[m],
             )
 
         n_layers = len(self.caches_info)
@@ -594,6 +798,61 @@ class DsaMetadataBuilder:
                     dsa.block_tables[lid].append(torch.empty(0))
                     dsa.slot_mappings[lid].append(torch.empty(0))
 
+    def _find_group_dst(
+        self,
+        dst: DsaMetadata,
+        manager_id: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Locate the captured block-table / slot buffer of one manager group.
+
+        Every layer/cache in a group aliases one tensor, so the first entry for
+        ``manager_id`` is the captured buffer the in-place refresh writes into.
+        """
+        block_tables = getattr(dst, "block_tables", None) or []
+        slot_mappings = getattr(dst, "slot_mappings", None) or []
+        for lid, layer in enumerate(block_tables):
+            if lid >= len(self.caches_info):
+                break
+            for ci, cache_info in enumerate(self.caches_info[lid]):
+                if cache_info.group_id != manager_id or ci >= len(layer):
+                    continue
+                block = layer[ci]
+                slot = None
+                if lid < len(slot_mappings) and ci < len(slot_mappings[lid]):
+                    slot = slot_mappings[lid][ci]
+                return block, slot
+        return None, None
+
+    def _block_table_dst_ok(
+        self,
+        dst_bt: torch.Tensor | None,
+        raw_bt: torch.Tensor,
+        batch_size: int,
+        cols: int,
+    ) -> bool:
+        return (
+            dst_bt is not None
+            and dst_bt.dtype == torch.int32
+            and dst_bt.dim() == 2
+            and (
+                dst_bt.device == raw_bt.device
+                or (self.async_graph_refresh and raw_bt.device.type == "cpu" and dst_bt.device.type == "npu")
+            )
+            and dst_bt.size(0) >= batch_size
+            and dst_bt.size(1) == cols
+        )
+
+    def _slot_dst_ok(self, dst_slots: torch.Tensor | None, raw_bt: torch.Tensor, rows: int) -> bool:
+        return (
+            dst_slots is not None
+            and dst_slots.dtype == torch.int32
+            and (
+                dst_slots.device == raw_bt.device
+                or (self.async_graph_refresh and raw_bt.device.type == "cpu" and dst_slots.device.type == "npu")
+            )
+            and dst_slots.numel() == rows
+        )
+
     # -- per-group processing (process_group, cpp:323-362) -----------------
 
     def _process_group(
@@ -607,28 +866,36 @@ class DsaMetadataBuilder:
         graph_slot_capacity: int,
         graph_block_table_capacity_cols: int,
         new_cache_slots: Sequence[int] | None,
+        swa_device_ctx_lens: torch.Tensor | None = None,
+        dst_bt: torch.Tensor | None = None,
+        dst_slots: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if gi.cache_type == DSA_CACHE_TOKEN:
             return self._process_token_group(
                 raw_bt,
                 gi.ratio,
-                gi.block_size,
+                gi.physical_dim,
                 ctx_lens,
                 q_lens,
                 batch_size,
                 graph_slot_capacity,
                 graph_block_table_capacity_cols,
+                dst_bt=dst_bt,
+                dst_slots=dst_slots,
             )
         if gi.cache_type == DSA_CACHE_SLIDING_WINDOW:
             return self._process_swa_group(
                 raw_bt,
-                gi.block_size,
+                gi.physical_dim,
                 ctx_lens,
                 q_lens,
                 batch_size,
                 graph_slot_capacity,
                 graph_block_table_capacity_cols,
                 new_cache_slots,
+                swa_device_ctx_lens,
+                dst_bt=dst_bt,
+                dst_slots=dst_slots,
             )
         # SEQUENCE: expand the whole context.
         return self._expand_blocks_to_slots(raw_bt, gi, ctx_lens, batch_size, total_tokens)
@@ -640,12 +907,14 @@ class DsaMetadataBuilder:
         self,
         raw_bt: torch.Tensor,
         ratio: int,
-        block_size: int,
+        physical_dim: int,
         ctx_lens: Sequence[int],
         q_lens: Sequence[int],
         batch_size: int,
         graph_slot_capacity: int,
         graph_block_table_capacity_cols: int,
+        dst_bt: torch.Tensor | None = None,
+        dst_slots: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         committed_rows = 0
         for seq in range(batch_size):
@@ -655,23 +924,26 @@ class DsaMetadataBuilder:
             committed_rows += ctx_len // ratio - prev_ctx_len // ratio
 
         out_slot_rows = max(graph_slot_capacity, committed_rows) if graph_slot_capacity > 0 else committed_rows
-        out_slots = torch.full((out_slot_rows,), -1, dtype=torch.int32, device=raw_bt.device)
+        use_dst_slots = self._slot_dst_ok(dst_slots, raw_bt, out_slot_rows)
+        slots_list = [-1] * out_slot_rows
         semantic_cols = int(raw_bt.size(1))
+        # Host planning reuses each block ID for many tokens. Read the table
+        # once instead of issuing a Tensor select/item pair for every slot.
+        block_ids = raw_bt.tolist() if committed_rows else []
 
         def slot_for_compressed_index(seq: int, compressed_idx: int) -> int:
-            if seq >= raw_bt.size(0) or semantic_cols <= 0:
+            if seq >= len(block_ids) or semantic_cols <= 0:
                 return -1
-            block_idx = compressed_idx // block_size
+            block_idx = compressed_idx // physical_dim
             if block_idx >= semantic_cols:
                 return -1
-            block_id = int(raw_bt[seq, block_idx].item())
+            block_id = int(block_ids[seq][block_idx])
             if block_id < 0:
                 return -1
-            block_offset = compressed_idx % block_size
-            return block_id * block_size + block_offset
+            block_offset = compressed_idx % physical_dim
+            return block_id * physical_dim + block_offset
 
         write_idx = 0
-        slots_list = out_slots.tolist()
         for seq in range(batch_size):
             ctx_len = int(ctx_lens[seq])
             q_len = max(0, min(int(q_lens[seq]), ctx_len))
@@ -682,12 +954,26 @@ class DsaMetadataBuilder:
             for i in range(new_committed):
                 slots_list[write_idx] = slot_for_compressed_index(seq, prev_committed + i)
                 write_idx += 1
-        out_slots = torch.tensor(slots_list, dtype=torch.int32, device=raw_bt.device)
+        if use_dst_slots:
+            out_slots = dst_slots
+            self._copy_to_destination(out_slots, torch.tensor(slots_list, dtype=torch.int32))
+        else:
+            out_slots = torch.tensor(slots_list, dtype=torch.int32, device=raw_bt.device)
 
         out_bt = raw_bt
         if graph_slot_capacity > 0 and graph_block_table_capacity_cols > 0:
             cap = max(graph_block_table_capacity_cols, int(raw_bt.size(1)))
-            out_bt = self._pad_block_table(raw_bt, batch_size, cap, -1)
+            if self._block_table_dst_ok(dst_bt, raw_bt, batch_size, cap):
+                out_bt = dst_bt
+                out_bt.fill_(-1)
+                rows = min(batch_size, int(raw_bt.size(0)))
+                copy_cols = min(int(raw_bt.size(1)), cap)
+                if rows > 0 and copy_cols > 0:
+                    self._copy_to_destination(
+                        out_bt[:rows, :copy_cols], raw_bt[:rows, :copy_cols], non_blocking=self.async_graph_refresh
+                    )
+            else:
+                out_bt = self._pad_block_table(raw_bt, batch_size, cap, -1)
         return out_bt, out_slots
 
     # -- SWA group (process_swa_group, cpp:466-572) ------------------------
@@ -703,42 +989,62 @@ class DsaMetadataBuilder:
         graph_slot_capacity: int,
         graph_block_table_capacity_cols: int,
         new_cache_slots: Sequence[int] | None,
+        swa_device_ctx_lens: torch.Tensor | None = None,
+        dst_bt: torch.Tensor | None = None,
+        dst_slots: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         query_total_tokens = 0
         for seq in range(batch_size):
             query_total_tokens += max(0, min(int(q_lens[seq]), int(ctx_lens[seq])))
 
         out_slot_rows = max(graph_slot_capacity, query_total_tokens) if graph_slot_capacity > 0 else query_total_tokens
-        out_slots = torch.full((out_slot_rows,), -1, dtype=torch.int32, device=raw_bt.device)
         semantic_cols = int(raw_bt.size(1))
+        use_dst_slots = self._slot_dst_ok(dst_slots, raw_bt, out_slot_rows)
 
-        def slot_for_position(seq: int, pos: int) -> int:
-            if semantic_cols <= 0 or seq >= raw_bt.size(0):
-                return -1
-            block_idx = (pos // block_size) % semantic_cols
-            block_id = int(raw_bt[seq, block_idx].item())
-            if block_id < 0:
-                return -1
-            block_offset = pos % block_size
-            return block_id * block_size + block_offset
-
-        write_idx = 0
-        slots_list = out_slots.tolist()
-        if new_cache_slots is not None and len(new_cache_slots) == query_total_tokens:
-            slots_list[:query_total_tokens] = [int(slot) for slot in new_cache_slots]
-            write_idx = query_total_tokens
+        if swa_device_ctx_lens is not None:
+            # Pure-device slot mapping. Uses the device KV-length truth
+            # (bit-equal to the host ``ctx_lens`` on the decode graph path) so
+            # there is no per-token ``.item()`` / ``.tolist()`` D2H here.
+            out_slots = self._swa_slots_on_device(
+                raw_bt,
+                block_size,
+                semantic_cols,
+                out_slot_rows,
+                batch_size,
+                q_lens,
+                new_cache_slots,
+                query_total_tokens,
+                swa_device_ctx_lens,
+                dst_slots=dst_slots if use_dst_slots else None,
+            )
         else:
-            for seq in range(batch_size):
-                ctx_len = int(ctx_lens[seq])
-                q_len = max(0, min(int(q_lens[seq]), ctx_len))
-                if seq >= raw_bt.size(0):
-                    write_idx += q_len
-                    continue
-                q_start = ctx_len - q_len
-                for i in range(q_len):
-                    slots_list[write_idx] = slot_for_position(seq, q_start + i)
-                    write_idx += 1
-        out_slots = torch.tensor(slots_list, dtype=torch.int32, device=raw_bt.device)
+            slots_list = [-1] * out_slot_rows
+
+            write_idx = 0
+            if new_cache_slots is not None and len(new_cache_slots) == query_total_tokens:
+                slots_list[:query_total_tokens] = [int(slot) for slot in new_cache_slots]
+                write_idx = query_total_tokens
+            else:
+                block_ids = raw_bt.tolist() if query_total_tokens else []
+                for seq in range(batch_size):
+                    ctx_len = int(ctx_lens[seq])
+                    q_len = max(0, min(int(q_lens[seq]), ctx_len))
+                    if seq >= raw_bt.size(0):
+                        write_idx += q_len
+                        continue
+                    q_start = ctx_len - q_len
+                    for i in range(q_len):
+                        pos = q_start + i
+                        if semantic_cols > 0:
+                            block_id = int(block_ids[seq][(pos // block_size) % semantic_cols])
+                            if block_id >= 0:
+                                slots_list[write_idx] = block_id * block_size + pos % block_size
+                        write_idx += 1
+            if use_dst_slots:
+                out_slots = dst_slots
+                self._copy_to_destination(out_slots, torch.tensor(slots_list, dtype=torch.int32))
+            else:
+                out_slots = torch.tensor(slots_list, dtype=torch.int32, device=raw_bt.device)
 
         # Rebuild the read-side block table with the SWA ring semantics.
         #
@@ -779,12 +1085,16 @@ class DsaMetadataBuilder:
         if graph_slot_capacity > 0 and graph_block_table_capacity_cols > 0:
             storage_cols = max(graph_block_table_capacity_cols, int(raw_bt.size(1)))
             max_dst_len = max(max_dst_len, storage_cols)
-        new_bt = torch.full(
-            (batch_size, max_dst_len),
-            -1,
-            dtype=torch.int32,
-            device=raw_bt.device,
-        )
+        if self._block_table_dst_ok(dst_bt, raw_bt, batch_size, max_dst_len):
+            new_bt = dst_bt
+            new_bt.fill_(-1)
+        else:
+            new_bt = torch.full(
+                (batch_size, max_dst_len),
+                -1,
+                dtype=torch.int32,
+                device=raw_bt.device,
+            )
         rows = min(batch_size, int(raw_bt.size(0)))
         if self.read_table_layout == READ_TABLE_LAYOUT_RING:
             if rows > 0 and max_dst_len > 0 and semantic_cols > 0:
@@ -792,7 +1102,7 @@ class DsaMetadataBuilder:
                 # `max_dst_len` columns (up to the graph storage width) with one
                 # device op each on every forward would cost ~151x-2141x more.
                 cols = torch.arange(max_dst_len, device=raw_bt.device) % semantic_cols
-                new_bt[:rows] = raw_bt[:rows, cols]
+                self._copy_to_destination(new_bt[:rows], raw_bt[:rows, cols], non_blocking=self.async_graph_refresh)
         else:
             for s in range(batch_size):
                 if s >= raw_bt.size(0):
@@ -805,6 +1115,73 @@ class DsaMetadataBuilder:
                     new_bt[s, logical_col] = raw_bt[s, physical_col]
         return new_bt, out_slots
 
+    @staticmethod
+    def _swa_slots_on_device(
+        raw_bt: torch.Tensor,
+        block_size: int,
+        semantic_cols: int,
+        out_slot_rows: int,
+        batch_size: int,
+        q_lens: Sequence[int],
+        new_cache_slots: Sequence[int] | None,
+        query_total_tokens: int,
+        device_ctx_lens: torch.Tensor,
+        dst_slots: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Device-only form of the SWA slot mapping.
+
+        Vectorized equivalent of the host loop: for every committed token row
+        ``slot = block_id * block_size + pos % block_size`` where
+        ``block_id = raw_bt[row, (pos // block_size) % semantic_cols]`` and a
+        negative block maps to ``-1``. ``pos`` is the row's last query position
+        ``ctx_len - q_len``; ``device_ctx_lens`` is the device truth equal to the
+        host ``ctx_lens`` on the decode graph path.
+
+        ``new_cache_slots`` (host, from the C++ scheduler) still uploads via a
+        one-shot H2D -- it is an H2D, not the D2H sync this path removes. The
+        device branch is only selected after the caller proves the ``q == 1``
+        decode contract and ``ctx_len >= 1`` for every row, so the host loop's
+        monotonic ``write_idx`` degenerates to the row index and the row-aligned
+        write below is bit-identical.
+        """
+        use_dst = (
+            dst_slots is not None
+            and dst_slots.dtype == torch.int32
+            and dst_slots.device == raw_bt.device
+            and dst_slots.numel() == out_slot_rows
+        )
+        if use_dst:
+            out_slots = dst_slots
+            out_slots.fill_(-1)
+        else:
+            out_slots = torch.full((out_slot_rows,), -1, dtype=torch.int32, device=raw_bt.device)
+        if new_cache_slots is not None and len(new_cache_slots) == query_total_tokens:
+            out_slots[:query_total_tokens] = torch.tensor(
+                [int(slot) for slot in new_cache_slots],
+                dtype=torch.int32,
+                device=raw_bt.device,
+            )
+            return out_slots
+        rows = min(batch_size, int(raw_bt.size(0)), int(device_ctx_lens.numel()))
+        if rows <= 0 or semantic_cols <= 0 or block_size <= 0:
+            return out_slots
+        ctx = device_ctx_lens[:rows].to(torch.int32)
+        query_lens = torch.tensor(
+            [max(0, int(q_lens[seq])) for seq in range(rows)],
+            dtype=torch.int32,
+            device=raw_bt.device,
+        )
+        q_eff = torch.minimum(query_lens, ctx.clamp_min(0))
+        q_start = ctx - q_eff
+        block_idx = ((q_start // block_size) % semantic_cols).to(torch.int64)
+        block_id = raw_bt[:rows].gather(1, block_idx.unsqueeze(1)).squeeze(1)
+        offset = q_start % block_size
+        slot = block_id * block_size + offset
+        slot = torch.where(block_id < 0, torch.full_like(slot, -1), slot)
+        slot = torch.where(q_eff > 0, slot, torch.full_like(slot, -1))
+        out_slots[:rows] = slot.to(torch.int32)
+        return out_slots
+
     # -- SEQUENCE group (expand_blocks_to_slots, cpp:270-307) --------------
 
     def _expand_blocks_to_slots(
@@ -815,7 +1192,7 @@ class DsaMetadataBuilder:
         batch_size: int,
         total_tokens: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        block_size = gi.block_size
+        physical_dim = gi.physical_dim
         slots = torch.full((total_tokens,), -1, dtype=torch.int32, device=raw_bt.device)
         max_blocks = int(raw_bt.size(1))
         start_idx = 0
@@ -832,10 +1209,10 @@ class DsaMetadataBuilder:
                 block_id = int(raw_bt[seq, blk].item())
                 if block_id < 0:
                     break
-                for off in range(block_size):
+                for off in range(physical_dim):
                     if filled >= slot_num:
                         break
-                    slots[start_idx + filled] = block_id * block_size + off
+                    slots[start_idx + filled] = block_id * physical_dim + off
                     filled += 1
             start_idx += token_len
         # Replace -1 padding with 0 (C++ does torch::where(eq(-1), 0, raw)).
@@ -847,7 +1224,7 @@ class DsaMetadataBuilder:
         if gi.cache_type == DSA_CACHE_TOKEN:
             return token_len // gi.ratio
         # SLIDING_WINDOW
-        block_size = gi.block_size
+        block_size = gi.physical_dim
         if token_len > block_size:
             return token_len % block_size + block_size
         remainder = token_len % block_size

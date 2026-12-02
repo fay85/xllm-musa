@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 
 #include "core/common/types.h"
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
@@ -78,11 +79,18 @@ std::vector<std::string> canonical_transfer_request_ids(
   return request_ids;
 }
 
-std::vector<std::string> reduce_failed_request_ids(
+KvPushFailureIds reduce_failed_request_ids(
     const std::unordered_set<std::string>& local_failed_request_ids,
+    const std::unordered_set<std::string>& local_unsafe_request_ids,
     const std::vector<std::string>& canonical_request_ids,
     const ParallelArgs& parallel_args,
     const Device& device) {
+  for (const std::string& request_id : local_unsafe_request_ids) {
+    CHECK(local_failed_request_ids.find(request_id) !=
+          local_failed_request_ids.end())
+        << "unsafe KV transfer request is not marked failed, request_id="
+        << request_id;
+  }
   // Request batches are replicated across TP/CP ranks, but differ between DP
   // replicas. Reducing on the DP group would therefore combine unrelated
   // request-ID bitmaps and can deadlock when their shapes differ. The
@@ -98,14 +106,18 @@ std::vector<std::string> reduce_failed_request_ids(
     }
   }
   if (!needs_collective) {
-    std::vector<std::string> failed_request_ids;
+    KvPushFailureIds failures;
     for (const std::string& request_id : canonical_request_ids) {
       if (local_failed_request_ids.find(request_id) !=
           local_failed_request_ids.end()) {
-        failed_request_ids.emplace_back(request_id);
+        failures.failed_request_ids.emplace_back(request_id);
+        if (local_unsafe_request_ids.find(request_id) !=
+            local_unsafe_request_ids.end()) {
+          failures.unsafe_request_ids.emplace_back(request_id);
+        }
       }
     }
-    return failed_request_ids;
+    return failures;
   }
 
   constexpr size_t kMetadataPayloadSize = 2;
@@ -138,42 +150,85 @@ std::vector<std::string> reduce_failed_request_ids(
     return {};
   }
 
-  std::vector<int64_t> payload_values(canonical_request_ids.size(), 0);
+  // One bitmap carries both facts: bit 0 = failed, bit 1 = unsafe; 2 alone is
+  // not a valid encoding because unsafe implies failed. TP and CP form a mesh,
+  // so reducing each group against the local bitmap independently would miss
+  // the diagonal ranks: the driver reads {0,1} via TP and {0,2} via CP while
+  // the failing rank sits at {3}. Reduce TP first, then feed that result into
+  // the CP group so every rank on this DP replica sees the union.
+  std::vector<int64_t> reduced_values(canonical_request_ids.size(), 0);
   for (size_t index = 0; index < canonical_request_ids.size(); ++index) {
-    if (local_failed_request_ids.find(canonical_request_ids[index]) !=
+    const std::string& request_id = canonical_request_ids[index];
+    if (local_failed_request_ids.find(request_id) !=
         local_failed_request_ids.end()) {
-      payload_values[index] = 1;
+      reduced_values[index] |= 1;
+    }
+    if (local_unsafe_request_ids.find(request_id) !=
+        local_unsafe_request_ids.end()) {
+      reduced_values[index] |= 2;
     }
   }
-  torch::Tensor payload =
-      torch::from_blob(
-          payload_values.data(),
-          {static_cast<int64_t>(payload_values.size())},
-          torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU))
-          .clone()
-          .to(device);
-  std::vector<int32_t> reduced_bitmap(canonical_request_ids.size(), 0);
-  for_each_reduction_rank(
-      reduction_groups,
-      payload,
-      "unexpected KV transfer request payload shape",
-      [&](const int64_t* rank_data) {
-        for (size_t index = 0; index < canonical_request_ids.size(); ++index) {
-          if (rank_data[index] > 0) {
-            reduced_bitmap[index] = 1;
-          }
+  ProcessGroup* previous_group = nullptr;
+  for (ProcessGroup* group : reduction_groups) {
+    if (group == nullptr || group == previous_group ||
+        group->world_size() <= 1) {
+      continue;
+    }
+    previous_group = group;
+    torch::Tensor payload =
+        torch::from_blob(
+            reduced_values.data(),
+            {static_cast<int64_t>(reduced_values.size())},
+            torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU))
+            .clone()
+            .to(device);
+    torch::Tensor gathered =
+        group->allgather_base_sync(payload).to(torch::kCPU);
+    CHECK_EQ(gathered.numel(),
+             static_cast<int64_t>(group->world_size() * reduced_values.size()))
+        << "unexpected KV transfer request payload shape";
+    std::vector<int64_t> merged(reduced_values.size(), 0);
+    const int64_t* gathered_data = gathered.data_ptr<int64_t>();
+    for (int32_t rank = 0; rank < group->world_size(); ++rank) {
+      const int64_t* rank_data =
+          gathered_data + rank * static_cast<int64_t>(reduced_values.size());
+      for (size_t index = 0; index < canonical_request_ids.size(); ++index) {
+        int64_t bits = rank_data[index];
+        if (bits != 0 && bits != 1 && bits != 3) {
+          // The bitmap comes from peer ranks. An invalid value means the
+          // payload is corrupt or the ranks disagree on the encoding;
+          // treating it as failed-and-unsafe keeps memory safety without
+          // aborting the whole worker, which would fail every in-flight
+          // request on this rank.
+          LOG(ERROR) << "Unexpected KV transfer request bitmap from a "
+                     << "reduction rank, request_id="
+                     << canonical_request_ids[index] << ", bits=" << bits
+                     << "; treating it as failed and unsafe";
+          bits = 3;
         }
-      });
-  std::vector<std::string> failed_request_ids;
+        merged[index] |= bits;
+      }
+    }
+    reduced_values = std::move(merged);
+  }
+  std::vector<int32_t> reduced_bitmap(reduced_values.begin(),
+                                      reduced_values.end());
+  KvPushFailureIds failures;
   for (size_t index = 0; index < canonical_request_ids.size(); ++index) {
-    if (reduced_bitmap[index] > 0) {
-      failed_request_ids.emplace_back(canonical_request_ids[index]);
+    const int32_t bits = reduced_bitmap[index];
+    CHECK((bits & 2) == 0 || (bits & 1) != 0)
+        << "unsafe KV transfer request is not marked failed after reduction";
+    if ((bits & 1) != 0) {
+      failures.failed_request_ids.emplace_back(canonical_request_ids[index]);
+    }
+    if ((bits & 2) != 0) {
+      failures.unsafe_request_ids.emplace_back(canonical_request_ids[index]);
     }
   }
-  return failed_request_ids;
+  return failures;
 }
 
-std::vector<std::string> finalize_kv_push_failures(
+KvPushFailureIds finalize_kv_push_failures(
     KVTransferCompletion& kv_transfers,
     const std::vector<TransferKVInfo>& transfer_kv_infos,
     const std::string& kv_cache_transfer_mode,
@@ -196,10 +251,14 @@ std::vector<std::string> finalize_kv_push_failures(
     CHECK(canonical_request_ids.empty())
         << "non-sending instance has outgoing KV transfer requests";
     CHECK(local_failed_request_ids.empty());
+    CHECK(kv_transfers.unsafe_request_ids().empty());
     return {};
   }
-  return reduce_failed_request_ids(
-      local_failed_request_ids, canonical_request_ids, parallel_args, device);
+  return reduce_failed_request_ids(local_failed_request_ids,
+                                   kv_transfers.unsafe_request_ids(),
+                                   canonical_request_ids,
+                                   parallel_args,
+                                   device);
 }
 
 }  // namespace xllm

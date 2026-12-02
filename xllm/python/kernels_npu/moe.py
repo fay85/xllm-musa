@@ -16,18 +16,63 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
+
 import torch
 import torch_npu
 
-_FRACTAL_NZ_FORMAT = 29
+from xllm.python.kernels_npu.constants import FRACTAL_NZ_FORMAT
+from xllm.python.kernels_npu.weight_layout import format_cast_nz
+
+# Absolute import (not a relative one): several test suites load this
+# module by file path, where relative imports have no package context.
+from xllm.python.kernels_npu.mxfp import (
+    E8M0,
+    FP4_X2,
+    clipped_swiglu,
+    dynamic_mx_quant,
+    has_mx_dtypes,
+)
+
 # The installed torch_npu runtime uses 1 for int8. Keep this named instead of
 # using a magic value at the call site.
 _TORCH_INT8_DTYPE = 1
 
 
-def _enable_internal_format() -> None:
-    """Enable private NPU formats before casting grouped-MoE weights."""
-    torch.npu.config.allow_internal_format = True
+def has_dispatch_ffn_combine() -> bool:
+    """Whether the installed operator package supplies fused W8A8 MoE."""
+    return torch.ops.xllm_ops.has_dispatch_ffn_combine()
+
+
+def dispatch_ffn_combine(
+    hidden: torch.Tensor,
+    expert_ids: torch.Tensor,
+    weights: torch.Tensor,
+    weight1: torch.Tensor,
+    weight2: torch.Tensor,
+    scale1: torch.Tensor,
+    scale2: torch.Tensor,
+    active_mask: torch.Tensor,
+    group: str,
+    max_output_size: int,
+    swiglu_limit: float,
+) -> torch.Tensor:
+    """Dispatch, run clamped W8A8 experts and combine to each source row."""
+    output, _ = torch.ops.xllm_ops.dispatch_ffn_combine(
+        hidden,
+        weight1,
+        weight2,
+        expert_ids,
+        scale1,
+        scale2,
+        weights,
+        active_mask,
+        group,
+        max_output_size,
+        swiglu_limit,
+    )
+    return output
 
 
 def encode_mega_moe_scale(scale: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
@@ -56,7 +101,7 @@ def _grouped_matmul_swiglu_quant_v2(
     *,
     group_list_type: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run the W8A8 GMM v2 path with vllm-ascend-compatible arguments."""
+    """Run the W8A8 GMM v2 path with va-compatible arguments."""
     return torch_npu.npu_grouped_matmul_swiglu_quant_v2(
         x=x,
         weight=[weight],
@@ -164,17 +209,10 @@ def prepare_grouped_moe_weights(
     Returns:
         The two weights in the fractal-NZ format the grouped kernels expect.
     """
-    _enable_internal_format()
     return (
-        torch_npu.npu_format_cast(w13, _FRACTAL_NZ_FORMAT),
-        torch_npu.npu_format_cast(w2, _FRACTAL_NZ_FORMAT),
+        format_cast_nz(w13),
+        format_cast_nz(w2),
     )
-
-
-def format_cast_nz(weight: torch.Tensor) -> torch.Tensor:
-    """Cast a single weight tensor to fractal-NZ format."""
-    _enable_internal_format()
-    return torch_npu.npu_format_cast(weight, _FRACTAL_NZ_FORMAT)
 
 
 @torch.library.custom_op("xllm_python::grouped_moe", mutates_args=())
@@ -305,8 +343,7 @@ def _group_gemm(
     return outputs[0]
 
 
-@torch.library.custom_op("xllm_python::grouped_moe_bf16", mutates_args=())
-def grouped_moe_bf16(
+def grouped_moe_bf16_staged(
     hidden_states: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -315,8 +352,10 @@ def grouped_moe_bf16(
     num_total_experts: int,
     start_expert_id: int,
     num_experts_per_rank: int,
+    before_gmm2: Callable[[], None] | None = None,
+    before_combine: Callable[[], None] | None = None,
 ) -> torch.Tensor:
-    """Run Qwen3.5 BF16 experts with BF16 routing weights and INT32 expert IDs."""
+    """Run BF16 experts, exposing the shared branch's launch milestones."""
     active_expert_range = [
         start_expert_id,
         start_expert_id + num_experts_per_rank,
@@ -347,6 +386,8 @@ def grouped_moe_bf16(
     from xllm.python import kernels as _kernels
 
     activated = _kernels.silu_and_mul(gate_up)
+    if before_gmm2 is not None:
+        before_gmm2()
     expert_output = _group_gemm(
         x=activated,
         weight=w2,
@@ -358,12 +399,49 @@ def grouped_moe_bf16(
         group_list_type=1,
         output_dtype=hidden_states.dtype,
     )
-    local_expert_mask = (topk_ids >= active_expert_range[0]) & (topk_ids < active_expert_range[1])
-    local_topk_weights = topk_weights * local_expert_mask
+    if before_combine is not None:
+        before_combine()
+    has_remote_experts = num_experts_per_rank != num_total_experts
+    if has_remote_experts:
+        # Mode 3 consumes the gather map unchanged and skips -1 routes. The
+        # view is metadata only: row offsets still address the flat FFN buffer.
+        return torch_npu.npu_moe_finalize_routing(
+            expert_output.view(topk_ids.shape[1], hidden_states.shape[0], hidden_states.shape[1]),
+            None,
+            None,
+            None,
+            topk_weights,
+            expanded_row_idx,
+            None,
+            drop_pad_mode=3,
+        )
     return torch_npu.npu_moe_token_unpermute(
         permuted_tokens=expert_output,
-        sorted_indices=expanded_row_idx.abs(),
-        probs=local_topk_weights,
+        sorted_indices=expanded_row_idx,
+        probs=topk_weights,
+    )
+
+
+@torch.library.custom_op("xllm_python::grouped_moe_bf16", mutates_args=())
+def grouped_moe_bf16(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    num_total_experts: int,
+    start_expert_id: int,
+    num_experts_per_rank: int,
+) -> torch.Tensor:
+    return grouped_moe_bf16_staged(
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        w13,
+        w2,
+        num_total_experts,
+        start_expert_id,
+        num_experts_per_rank,
     )
 
 
@@ -413,8 +491,7 @@ def _grouped_moe_with_selected_experts_impl(
     BF16 down scales.
     """
     num_tokens = hidden_states.shape[0]
-    expert_num = num_total_experts if num_total_experts > 0 else w13.shape[0]
-    local_expert_count = num_experts_per_rank if num_experts_per_rank > 0 else w13.shape[0]
+    expert_num, local_expert_count = _ep_local_expert_counts(num_total_experts, num_experts_per_rank, w13.shape[0])
     active_range = [start_expert_id, start_expert_id + local_expert_count]
     if start_expert_id < 0 or active_range[1] > expert_num:
         raise ValueError(f"active expert range {active_range} is outside [0, {expert_num})")
@@ -484,6 +561,23 @@ def _grouped_moe_with_selected_experts_impl(
         sorted_indices=expanded_row_idx.abs(),
         probs=local_topk_weights.to(output.dtype),
     )
+
+
+def _ep_local_expert_counts(num_total_experts: int, num_experts_per_rank: int, local_rows: int) -> tuple[int, int]:
+    """Resolve ``(expert_num, local_expert_count)`` for the EP-sharded experts.
+
+    Single source of truth for the EP expert window. ``local_expert_count`` fixes
+    the ``[start_expert_id, start_expert_id + local_expert_count)`` range this
+    module masks ``topk_weights`` with (``local_mask`` below), so anything that
+    has to reason about that mask -- including a caller checking whether its own
+    mask will be re-applied here -- must resolve the same numbers through this
+    helper instead of re-deriving the fallbacks. A non-positive count falls back
+    to ``local_rows`` (``w13.shape[0]``), the long-standing kernel behaviour that
+    ``DeepseekV4MoE``'s reuse guard rejects.
+    """
+    expert_num = num_total_experts if num_total_experts > 0 else local_rows
+    local_expert_count = num_experts_per_rank if num_experts_per_rank > 0 else local_rows
+    return expert_num, local_expert_count
 
 
 @torch.library.custom_op("xllm_python::grouped_moe_with_selected_experts", mutates_args=())
@@ -578,6 +672,150 @@ def _grouped_moe_with_selected_experts_fake(
     return torch.empty_like(hidden_states)
 
 
+def _moe_with_selected_experts_mxfp4_impl(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    num_total_experts: int = -1,
+    start_expert_id: int = 0,
+    num_experts_per_rank: int = -1,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    """Run MXFP4 experts with pre-computed routing (no gate).
+
+    Mirrors :func:`_grouped_moe_with_selected_experts_impl` for DeepSeek-V4
+    official FP8 checkpoints: packed-fp4 weights with ue8m0 antiquant scales
+    and MXFP8 activations. ``w13``/``w2`` must already be in the layouts
+    produced by :func:`xllm.python.kernels_npu.mxfp.prepare_weight_mxfp4` /
+    :func:`xllm.python.kernels_npu.mxfp.prepare_scale_mxfp4` (NZ-cast transposed weight and strided
+    scale view).
+    """
+    if not has_mx_dtypes():
+        raise RuntimeError(
+            "moe_with_selected_experts_mxfp4 requires MX dtypes "
+            "(torch_npu.float8_e8m0fnu / float4_e2m1fn_x2); this CANN build "
+            "is too old. Use a W8A8 checkpoint or upgrade the runtime."
+        )
+    num_tokens = hidden_states.shape[0]
+    expert_num = num_total_experts if num_total_experts > 0 else w13.shape[0]
+    local_expert_count = num_experts_per_rank if num_experts_per_rank > 0 else w13.shape[0]
+    active_range = [start_expert_id, start_expert_id + local_expert_count]
+    if start_expert_id < 0 or active_range[1] > expert_num:
+        raise ValueError(f"active expert range {active_range} is outside [0, {expert_num})")
+    if w13.shape[0] != local_expert_count or w2.shape[0] != local_expert_count:
+        raise ValueError("local expert count must match the first dimension of w13 and w2")
+    expanded_hidden, expanded_row_idx, expert_tokens, _ = torch_npu.npu_moe_init_routing_v2(
+        hidden_states,
+        topk_ids,
+        scale=None,
+        active_num=num_tokens * topk_ids.size(-1),
+        expert_num=expert_num,
+        expert_tokens_num_type=1,
+        expert_tokens_num_flag=True,
+        active_expert_range=active_range,
+        quant_mode=-1,
+    )
+    quantized, pertoken_scale = dynamic_mx_quant(expanded_hidden)
+    if expert_tokens.numel() < local_expert_count:
+        raise RuntimeError("npu_moe_init_routing_v2 returned fewer groups than local experts")
+    # The antiquant grouped matmul expects the prefix-sum group list
+    # (group_list_type=0), unlike the quant path's per-group counts (type 1).
+    group_list = torch.cumsum(expert_tokens[:local_expert_count].to(torch.int64), 0)
+    gate_up = torch_npu.npu_grouped_matmul(
+        x=[quantized],
+        weight=[w13],
+        scale=None,
+        antiquant_scale=[w13_scale],
+        per_token_scale=[pertoken_scale],
+        bias=None,
+        split_item=2,
+        group_type=0,
+        group_list=group_list,
+        group_list_type=0,
+        output_dtype=torch.bfloat16,
+        per_token_scale_dtype=E8M0,
+        x_dtype=torch.float8_e4m3fn,
+        weight_dtype=FP4_X2,
+    )[0]
+    act = clipped_swiglu(gate_up, swiglu_limit)
+    act_quant, act_scale = dynamic_mx_quant(act)
+    output = torch_npu.npu_grouped_matmul(
+        x=[act_quant],
+        weight=[w2],
+        scale=None,
+        antiquant_scale=[w2_scale],
+        per_token_scale=[act_scale],
+        bias=None,
+        split_item=2,
+        group_type=0,
+        group_list=group_list,
+        group_list_type=0,
+        output_dtype=hidden_states.dtype,
+        per_token_scale_dtype=E8M0,
+        x_dtype=torch.float8_e4m3fn,
+        weight_dtype=FP4_X2,
+    )[0]
+    local_mask = (topk_ids >= active_range[0]) & (topk_ids < active_range[1])
+    local_topk_weights = topk_weights * local_mask
+    return torch_npu.npu_moe_token_unpermute(
+        permuted_tokens=output,
+        sorted_indices=expanded_row_idx.abs(),
+        probs=local_topk_weights.to(output.dtype),
+    )
+
+
+@torch.library.custom_op("xllm_python::moe_with_selected_experts_mxfp4", mutates_args=())
+def moe_with_selected_experts_mxfp4(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    num_total_experts: int = -1,
+    start_expert_id: int = 0,
+    num_experts_per_rank: int = -1,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    return _moe_with_selected_experts_mxfp4_impl(
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        w13,
+        w2,
+        w13_scale,
+        w2_scale,
+        num_total_experts,
+        start_expert_id,
+        num_experts_per_rank,
+        swiglu_limit,
+    )
+
+
+@moe_with_selected_experts_mxfp4.register_fake
+def _moe_with_selected_experts_mxfp4_fake(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    num_total_experts: int = -1,
+    start_expert_id: int = 0,
+    num_experts_per_rank: int = -1,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    del topk_weights, topk_ids, w13, w2, w13_scale, w2_scale
+    del num_total_experts, start_expert_id, num_experts_per_rank, swiglu_limit
+    return torch.empty_like(hidden_states)
+
+
 def _validate_ep_moe_w8a8_inputs(
     hidden: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -666,6 +904,134 @@ def _validate_ep_moe_w8a8_inputs(
             raise ValueError(f"EP MoE x_active_mask must be on {hidden.device}, got {x_active_mask.device}")
 
 
+def _ep_grouped_bf16(
+    expanded: torch.Tensor,
+    expert_token_nums: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+) -> torch.Tensor:
+    """Compute BF16 experts for rows already grouped by local expert."""
+    if expanded.shape[0] == 0:
+        return expanded.new_empty((0, w2.shape[-1]))
+
+    from xllm.python import kernels as _kernels
+
+    # Dispatch and GMM both use per-expert counts, not cumulative offsets.
+    group_list = expert_token_nums.to(torch.int64).contiguous()
+    gate_up = _group_gemm(
+        x=expanded,
+        weight=w13,
+        scale=None,
+        per_token_scale=None,
+        group_list=group_list,
+        split_item=2,
+        group_type=0,
+        group_list_type=1,
+        output_dtype=expanded.dtype,
+    )
+    activated = _kernels.silu_and_mul(gate_up)
+    return _group_gemm(
+        x=activated,
+        weight=w2,
+        scale=None,
+        per_token_scale=None,
+        group_list=group_list,
+        split_item=2,
+        group_type=0,
+        group_list_type=1,
+        output_dtype=expanded.dtype,
+    )
+
+
+@torch.library.custom_op("xllm_python::ep_moe_bf16", mutates_args=())
+def ep_moe_bf16(
+    hidden: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    group_ep: str,
+    ep_size: int,
+    ep_rank: int,
+    num_experts: int,
+    x_active_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Dispatch BF16 source rows, compute local experts, and combine to source.
+
+    The caller supplies uniform padded source rows and owns capacity admission,
+    source ownership, shared experts, and output cropping. Every rank participates
+    even when its source mask is empty or its local experts receive no work.
+    """
+    expert_ids = topk_ids.to(torch.int32).contiguous()
+    # Preserve Qwen's BF16 routing-weight rounding before MC2's FP32 interface.
+    expert_scales = topk_weights.to(hidden.dtype).to(torch.float32).contiguous()
+    active_mask = x_active_mask.to(torch.bool).contiguous()
+    dispatch_output = torch_npu.npu_moe_distribute_dispatch_v2(
+        x=hidden.contiguous(),
+        expert_ids=expert_ids,
+        scales=None,
+        x_active_mask=active_mask,
+        expert_scales=None,
+        group_ep=group_ep,
+        ep_world_size=ep_size,
+        ep_rank_id=ep_rank,
+        moe_expert_num=num_experts,
+        group_tp="",
+        tp_world_size=0,
+        tp_rank_id=0,
+        expert_shard_type=0,
+        shared_expert_num=1,
+        shared_expert_rank_num=0,
+        quant_mode=0,
+        global_bs=0,
+        expert_token_nums_type=1,
+        comm_alg="",
+    )
+    expanded, _, assist_info, expert_token_nums, ep_recv_counts, tp_recv_counts, _ = dispatch_output[:7]
+    expert_output = _ep_grouped_bf16(expanded, expert_token_nums, w13, w2)
+    return torch_npu.npu_moe_distribute_combine_v2(
+        expand_x=expert_output,
+        expert_ids=expert_ids,
+        assist_info_for_combine=assist_info,
+        ep_send_counts=ep_recv_counts,
+        expert_scales=expert_scales,
+        tp_send_counts=tp_recv_counts,
+        x_active_mask=active_mask,
+        expand_scales=None,
+        shared_expert_x=None,
+        group_ep=group_ep,
+        ep_world_size=ep_size,
+        ep_rank_id=ep_rank,
+        moe_expert_num=num_experts,
+        group_tp="",
+        tp_world_size=0,
+        tp_rank_id=0,
+        expert_shard_type=0,
+        shared_expert_num=1,
+        shared_expert_rank_num=0,
+        global_bs=0,
+        comm_quant_mode=0,
+        comm_alg="",
+    )
+
+
+@ep_moe_bf16.register_fake
+def _ep_moe_bf16_fake(
+    hidden: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    group_ep: str,
+    ep_size: int,
+    ep_rank: int,
+    num_experts: int,
+    x_active_mask: torch.Tensor,
+) -> torch.Tensor:
+    del topk_weights, topk_ids, w13, w2, group_ep, ep_size, ep_rank, num_experts, x_active_mask
+    return torch.empty_like(hidden)
+
+
 def _ep_grouped_w8a8(
     quantized_expand_x: torch.Tensor,
     input_scale: torch.Tensor,
@@ -676,8 +1042,9 @@ def _ep_grouped_w8a8(
     w2_scale: torch.Tensor,
     output_dtype: torch.dtype,
     swiglu_limit: float,
+    swiglu_mode: int = 1,
 ) -> torch.Tensor:
-    """Common expert math for MC2 and explicit All-to-AllV."""
+    """Common expert math; GLM5.2 uses standard SwiGLU (mode 0)."""
     from xllm.python import kernels as _kernels
 
     if quantized_expand_x.dtype != torch.int8 or input_scale.dtype != torch.float32:
@@ -709,7 +1076,7 @@ def _ep_grouped_w8a8(
         group_index=group_list,
         activate_left=True,
         quant_mode=1,
-        swiglu_mode=1,
+        swiglu_mode=swiglu_mode,
         clamp_limit=swiglu_limit,
         glu_alpha=1.0,
         glu_bias=0.0,
@@ -743,6 +1110,7 @@ def _ep_moe_w8a8_impl(
     global_bs: int = 0,
     x_active_mask: torch.Tensor | None = None,
     swiglu_limit: float = 10.0,
+    swiglu_mode: int = 1,
 ) -> torch.Tensor:
     """Run routed W8A8 experts with separate MC2 dispatch and combine.
 
@@ -772,9 +1140,9 @@ def _ep_moe_w8a8_impl(
     topk = topk_ids.shape[-1]
     hidden_2d = hidden.reshape(-1, hidden.shape[-1]).contiguous()
     topk_ids_2d = topk_ids.reshape(-1, topk).to(torch.int32).contiguous()
-    # Match selected-expert unpermute rounding before converting to the FP32
-    # scales required by dispatch/combine. Do not apply routed scaling here.
-    topk_weights_2d = topk_weights.reshape(-1, topk).to(hidden.dtype).to(torch.float32).contiguous()
+    # Preserve router precision for the FP32 scales required by combine.
+    # Do not apply routed scaling here.
+    topk_weights_2d = topk_weights.reshape(-1, topk).to(torch.float32).contiguous()
     active_mask = x_active_mask.contiguous() if x_active_mask is not None else None
 
     if hidden_2d.shape[0] > 512:
@@ -821,7 +1189,16 @@ def _ep_moe_w8a8_impl(
         quantized_x = torch.empty_like(expand_x, dtype=torch.int8)
         input_scale = torch.empty(0, dtype=torch.float32, device=hidden.device)
     expert_output = _ep_grouped_w8a8(
-        quantized_x, input_scale, expert_token_nums, w13, w2, w13_scale, w2_scale, hidden.dtype, swiglu_limit
+        quantized_x,
+        input_scale,
+        expert_token_nums,
+        w13,
+        w2,
+        w13_scale,
+        w2_scale,
+        hidden.dtype,
+        swiglu_limit,
+        swiglu_mode=swiglu_mode,
     )
     routed_output = torch_npu.npu_moe_distribute_combine_v2(
         expand_x=expert_output,
@@ -866,6 +1243,7 @@ def ep_moe_w8a8(
     global_bs: int = 0,
     x_active_mask: torch.Tensor | None = None,
     swiglu_limit: float = 10.0,
+    swiglu_mode: int = 1,
 ) -> torch.Tensor:
     """Return the routed W8A8 expert result produced by EP2 dispatch/combine."""
     return _ep_moe_w8a8_impl(
@@ -883,6 +1261,7 @@ def ep_moe_w8a8(
         global_bs,
         x_active_mask,
         swiglu_limit,
+        swiglu_mode,
     )
 
 
@@ -902,6 +1281,7 @@ def _ep_moe_w8a8_fake(
     global_bs: int = 0,
     x_active_mask: torch.Tensor | None = None,
     swiglu_limit: float = 10.0,
+    swiglu_mode: int = 1,
 ) -> torch.Tensor:
     del (
         topk_weights,
@@ -960,6 +1340,83 @@ def _alltoall_variable_rows(
     return torch.cat(pieces, dim=0)
 
 
+@torch.library.custom_op("xllm_python::ep_moe_bf16_alltoall", mutates_args=())
+def ep_moe_bf16_alltoall(
+    hidden: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    num_experts: int,
+) -> torch.Tensor:
+    """Exchange valid BF16 source rows and return weighted outputs; eager only."""
+    from xllm.python.distributed import moe_ep_group
+    from xllm.python.model_executor.forward_context import in_acl_graph
+
+    if in_acl_graph():
+        raise ValueError("Variable-size All-to-AllV requires eager execution")
+    group = moe_ep_group(hidden.device)
+    ep_size = group.size()
+    local_experts = num_experts // ep_size
+    ids = topk_ids.to(torch.int32).contiguous()
+    weights = topk_weights.to(hidden.dtype).contiguous()
+    if hidden.shape[0]:
+        expanded, row_map, counts, _ = torch_npu.npu_moe_init_routing_v2(
+            hidden,
+            ids,
+            scale=None,
+            active_num=ids.numel(),
+            expert_num=num_experts,
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            active_expert_range=[0, num_experts],
+            quant_mode=-1,
+        )
+        counts = counts[:num_experts].to(torch.int64).contiguous()
+    else:
+        counts = torch.zeros(num_experts, dtype=torch.int64, device=hidden.device)
+        row_map = torch.empty(0, dtype=torch.int32, device=hidden.device)
+        expanded = hidden.new_empty((0, hidden.shape[1]))
+
+    received_counts = torch.empty_like(counts)
+    torch.distributed.all_to_all_single(received_counts, counts, group=group)
+    # PyTorch's variable split-size ABI requires host counts in eager mode.
+    host_counts = torch.stack((counts, received_counts)).cpu().reshape(2, ep_size, local_experts)
+    send_splits = host_counts[0].sum(1).tolist()
+    recv_splits = host_counts[1].sum(1).tolist()
+    received = _alltoall_variable_rows(expanded, send_splits, recv_splits, group)
+
+    # Reuse the source-major/expert-minor ordering and AiCore sort of W8A8 A2AV.
+    expert_ids = torch.arange(local_experts, dtype=torch.float32, device=hidden.device).repeat(ep_size)
+    recv_experts = torch.repeat_interleave(expert_ids, received_counts, output_size=sum(recv_splits))
+    order = torch.argsort(recv_experts, stable=True)
+    grouped = received.index_select(0, order)
+    group_list = received_counts.reshape(ep_size, local_experts).sum(0)
+    expert_output = _ep_grouped_bf16(grouped, group_list, w13, w2)
+    unsorted = torch.empty_like(expert_output)
+    unsorted.index_copy_(0, order, expert_output)
+    returned = _alltoall_variable_rows(unsorted, recv_splits, send_splits, group)
+    if hidden.shape[0]:
+        return torch_npu.npu_moe_token_unpermute(
+            permuted_tokens=returned,
+            sorted_indices=row_map.abs().to(torch.int32),
+            probs=weights,
+        )
+    return torch.empty_like(hidden)
+
+
+@ep_moe_bf16_alltoall.register_fake
+def _ep_moe_bf16_alltoall_fake(
+    hidden: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    num_experts: int,
+) -> torch.Tensor:
+    return torch.empty_like(hidden)
+
+
 def _ep_moe_w8a8_alltoall_impl(
     hidden: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -973,6 +1430,7 @@ def _ep_moe_w8a8_alltoall_impl(
     num_experts: int,
     x_active_mask: torch.Tensor | None = None,
     swiglu_limit: float = 10.0,
+    swiglu_mode: int = 1,
 ) -> torch.Tensor:
     """Quantized variable-size EP exchange; eager only, all ranks participate."""
     from xllm.python import kernels as _kernels
@@ -981,6 +1439,8 @@ def _ep_moe_w8a8_alltoall_impl(
 
     if in_acl_graph():
         raise ValueError("Variable-size All-to-AllV requires eager execution")
+    if swiglu_mode not in (0, 1):
+        raise ValueError("AllToAllV SwiGLU mode must be 0 (standard) or 1 (clamped)")
     _validate_ep_moe_w8a8_inputs(
         hidden,
         topk_weights,
@@ -997,6 +1457,8 @@ def _ep_moe_w8a8_alltoall_impl(
         x_active_mask,
     )
     group = moe_ep_group(hidden.device)
+    if group is None:
+        raise RuntimeError(f"MoE EP group is not initialized for {hidden.device}")
     if group.size() != ep_size or group.rank() != ep_rank:
         raise ValueError("All-to-AllV process group does not match the configured EP layout")
     flat = hidden.reshape(-1, hidden.shape[-1])
@@ -1005,7 +1467,7 @@ def _ep_moe_w8a8_alltoall_impl(
         mask = torch.ones(flat.shape[0], dtype=torch.bool, device=flat.device)
     active = flat[mask]
     ids = topk_ids.reshape(flat.shape[0], -1)[mask].to(torch.int32).contiguous()
-    weights = topk_weights.reshape(flat.shape[0], -1)[mask].to(hidden.dtype).contiguous()
+    weights = topk_weights.reshape(flat.shape[0], -1)[mask].to(torch.float32).contiguous()
     local_experts = num_experts // ep_size
     width = flat.shape[-1]
 
@@ -1064,6 +1526,7 @@ def _ep_moe_w8a8_alltoall_impl(
         w2_scale,
         hidden.dtype,
         swiglu_limit,
+        swiglu_mode,
     )
     unsorted = torch.empty_like(expert_output)
     unsorted.index_copy_(0, order, expert_output)
@@ -1093,6 +1556,7 @@ def ep_moe_w8a8_alltoall(
     num_experts: int,
     x_active_mask: torch.Tensor | None = None,
     swiglu_limit: float = 10.0,
+    swiglu_mode: int = 1,
 ) -> torch.Tensor:
     return _ep_moe_w8a8_alltoall_impl(
         hidden,
@@ -1107,6 +1571,7 @@ def ep_moe_w8a8_alltoall(
         num_experts,
         x_active_mask,
         swiglu_limit,
+        swiglu_mode,
     )
 
 
@@ -1124,6 +1589,7 @@ def _ep_moe_w8a8_alltoall_fake(
     num_experts: int,
     x_active_mask: torch.Tensor | None = None,
     swiglu_limit: float = 10.0,
+    swiglu_mode: int = 1,
 ) -> torch.Tensor:
     return torch.empty_like(hidden)
 
@@ -1147,11 +1613,14 @@ def moe_fused_topk(
     """
     if scoring_func != "softmax":
         raise NotImplementedError("NPU moe_fused_topk currently supports softmax routing only")
-    return torch.ops.xllm_ops.moe_gating_top_k_softmax(
+    weights, expert_ids, _ = torch_npu.npu_moe_gating_top_k_softmax_v2(
         gating_output,
-        topk,
-        renormalize,
+        k=topk,
+        finished=None,
+        renorm=1 if renormalize else 0,
+        output_softmax=False,
     )
+    return weights, expert_ids
 
 
 def cutlass_fused_moe(
@@ -1263,10 +1732,32 @@ def mega_moe(
     ccl_buffer_size: int,
     num_max_tokens_per_rank: int,
     x_active_mask: torch.Tensor | None = None,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
-    """Fuse EP dispatch, SwiGLU experts, and combine for BF16 or W8A8."""
+    """Fuse EP dispatch, experts and combine without mutating caller inputs.
+
+    The native operator may rewrite inactive routing IDs when an active mask
+    is supplied. Clone at this Python custom-op boundary so PyTorch graph
+    capture and replay preserve the functional API. Direct native callers
+    must supply their own private routing storage.
+    """
+    if not math.isfinite(swiglu_limit) or not 0 <= swiglu_limit <= torch.finfo(torch.float32).max:
+        raise ValueError("MegaMoe SwiGLU limit must be finite, nonnegative and fit float32")
     if (w13_scale is None) != (w2_scale is None):
         raise ValueError("MegaMoe weight scales must be provided for both projections or neither")
+    mask_bool: torch.Tensor | None = None
+    if x_active_mask is not None:
+        if (
+            x_active_mask.shape != hidden_states.shape[:1]
+            or x_active_mask.dtype not in (torch.int8, torch.bool)
+            or x_active_mask.device != hidden_states.device
+        ):
+            raise ValueError("MegaMoe active mask must have one INT8/BOOL value per source row on the same device")
+        # Keep mutation isolation inside this functional custom op, not in
+        # the native launch callback's queue-retained tensor captures.
+        topk_ids = topk_ids.clone()
+        mask_bool = x_active_mask if x_active_mask.dtype == torch.bool else x_active_mask.bool()
+        x_active_mask = x_active_mask.to(torch.int8).contiguous()
     use_w8a8 = w13_scale is not None
     weight1 = [w13] if use_w8a8 else list(w13.unbind(dim=0))
     weight2 = [w2] if use_w8a8 else list(w2.unbind(dim=0))
@@ -1286,7 +1777,10 @@ def mega_moe(
         ccl_buffer_size,
         num_max_tokens_per_rank,
         x_active_mask,
+        swiglu_limit,
     )
+    if mask_bool is not None:
+        output.masked_fill_(~mask_bool.unsqueeze(-1), 0)
     return output
 
 
@@ -1305,6 +1799,7 @@ def _mega_moe_python_fake(
     ccl_buffer_size: int,
     num_max_tokens_per_rank: int,
     x_active_mask: torch.Tensor | None = None,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     del (
         context,
@@ -1319,6 +1814,7 @@ def _mega_moe_python_fake(
         ccl_buffer_size,
         num_max_tokens_per_rank,
         x_active_mask,
+        swiglu_limit,
     )
     return torch.empty_like(hidden_states)
 
@@ -1513,6 +2009,9 @@ def _moe_gmm2_combine_fake(
 
 
 __all__ = [
+    "grouped_moe_bf16",
+    "grouped_moe_bf16_staged",
+    "ep_moe_bf16_alltoall",
     "ep_moe_w8a8",
     "dequant_swiglu_quant",
     "moe_gating_top_k_hash",
@@ -1521,9 +2020,12 @@ __all__ = [
     "grouped_moe",
     "moe_gate_routing",
     "mega_moe",
+    "has_dispatch_ffn_combine",
+    "dispatch_ffn_combine",
     "encode_mega_moe_scale",
     "moe_expert_compute",
     "grouped_moe_with_selected_experts",
+    "moe_with_selected_experts_mxfp4",
     "moe_fused_topk",
     "cutlass_fused_moe",
     "fused_moe",

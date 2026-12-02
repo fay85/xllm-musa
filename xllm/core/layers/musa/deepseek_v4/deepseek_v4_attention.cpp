@@ -4997,7 +4997,7 @@ DeepseekV4AttentionImpl::forward_current_impl(
       use_compressed_attention
           ? dsv4_musa_block_tensor(
                 kv_cache,
-                compress_ratio_ == 4 ? BlockType::C4 : BlockType::C128,
+                BlockType::KV,
                 KVCacheTensorRole::VALUE)
           : torch::Tensor();
   auto cmp_slot_mapping =

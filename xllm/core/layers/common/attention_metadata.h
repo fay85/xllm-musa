@@ -19,7 +19,7 @@ limitations under the License.
 
 #include <vector>
 
-#if defined(USE_CUDA) || defined(USE_MUSA)
+#if defined(USE_CUDA)
 #include <tvm/ffi/container/array.h>
 namespace ffi = tvm::ffi;
 #endif
@@ -36,6 +36,10 @@ namespace xllm::npu {
 class AclGraphTaskUpdateContext;
 }
 #endif
+
+namespace xllm {
+class GraphEagerContext;
+}
 
 namespace xllm::layer {
 
@@ -81,7 +85,7 @@ struct MegaGdnPrefillIndicesCache {
   int64_t device_tensor_materializations;
 };
 #endif
-#if defined(USE_CUDA) || defined(USE_MUSA)
+#if defined(USE_CUDA)
 struct PlanInfo {
   int32_t layer_id = -1;
   ffi::Array<int64_t> plan_info;
@@ -150,6 +154,11 @@ struct AttentionMetadata {
   // Optional source slots prepared by models supporting distinct state I/O.
   // Undefined means the caller consumes the destination slots.
   torch::Tensor linear_state_read_indices;
+  // Physical cache rows derived from linear_state_indices ("logical slot x
+  // checkpoint_stride", rebased to 2D for spec-verify). The model derives it
+  // once per forward and every recurrent-state layer consumes the same tensor;
+  // undefined means a layer derives it locally for that call.
+  torch::Tensor derived_linear_state_indices;
   std::vector<int32_t> kpool_query_lens;
   std::shared_ptr<const KPoolBatchMetadata> kpool_batch_metadata;
   // Cache-shard derivations are immutable batch data shared by all layers.
@@ -163,8 +172,6 @@ struct AttentionMetadata {
   bool is_mixed = false;
   // Run prefill attention without writing key/value tensors to paged cache.
   bool prefill_without_cache = false;
-  // The layer already wrote this call's key/value rows to the paged cache.
-  bool kv_cache_written = false;
   bool is_dummy;
   // Whether to apply causal mask. Default: true.
   bool is_causal = true;
@@ -180,8 +187,9 @@ struct AttentionMetadata {
   ExpandedDecodeMetadata expanded_decode;
   // Shared by NPU ACL graph and MUSA FlashInfer expanded-decode routing.
   bool is_spec_verify = false;
-  // DFlash2 proposal block. Distinct from target spec-verify.
-  bool is_dflash_proposal = false;
+  // DFlash-family proposal attention mode for this batch. Distinct from target
+  // spec-verify; false means the ordinary attention path.
+  bool use_dflash_proposal_attention = false;
 
   // for mrope
   torch::Tensor mrope_cos;
@@ -214,7 +222,7 @@ struct AttentionMetadata {
   // attention kernel. Only updated at layer 0 (shared across all layers). The
   // plan_info tensor contains pre-computed execution parameters optimized for
   // the current batch configuration.
-#if defined(USE_CUDA) || defined(USE_MUSA)
+#if defined(USE_CUDA)
   std::shared_ptr<PlanInfo> plan_info;
   // Separate plan info for the shared stage in xattention two-stage decode.
   std::shared_ptr<PlanInfo> shared_plan_info;
@@ -232,6 +240,8 @@ struct AttentionMetadata {
   // mode: paged_kv_indptr on CPU torch::Tensor kv_seq_lens_host;        //
   // Decode mode (tensor_core) / NPU: kv_seq_lens on CPU for CUDA graph
   bool enable_cuda_graph = false;
+  // Non-owning context for history-dependent operations between graph segments.
+  GraphEagerContext* eager_context = nullptr;
 
   // for xattention
   torch::Tensor full_k_cache;
@@ -260,6 +270,11 @@ struct AttentionMetadata {
   Fa3AttentionMetadata fa3_metadata;
   // Set only on the per-rank metadata of a context-parallel prefill.
   musa_pcp::Context* pcp_context = nullptr;
+  // Set (in build_context) when this metadata drives a PCP prefill whose K/V
+  // rows musa_pcp::exchange_kv() writes before each layer's attention forward.
+  // FlashInfer reads it to skip its own reshape_paged_cache and avoid a
+  // double-write; non-PCP metadata keeps it false and stores normally.
+  bool kv_cache_written = false;
 #endif
 
 #if defined(USE_NPU)

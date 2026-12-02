@@ -43,16 +43,15 @@ reference forward).
 
 from __future__ import annotations
 
-import functools
-import importlib.util
 import math
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -63,9 +62,12 @@ except ImportError:
 
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import MlaIndexContext
+from xllm.python.attention.kda_linear_attention import kda_cp_prefill_eligible
+from xllm.python.layers.moe import MoECore, clamped_silu_and_mul, clamped_silu_and_mul_fp32
 from xllm.python.layers.moe_parallel import Eplv2CommPolicy
 from xllm.python.layers.npu.glm5_next_metadata import Glm5NextEplv2Metadata
 from xllm.python.model_executor.cp_utils import (
+    CpContext,
     cp_index_write_replicated,
     cp_merge_rows,
     cp_real_query_rows,
@@ -81,47 +83,24 @@ from xllm.python.model_executor.forward_context import (
     wait_for_layer_load,
 )
 
-
-@functools.cache
-def _load_compact_kpool_update_op() -> Callable[..., None] | None:
-    """Load the NPU-only compact KPool updater without affecting other backends."""
-    if torch_npu is None or importlib.util.find_spec("triton") is None:
-        return None
-    from xllm.python.kernels_npu.triton.kpool_compress import (
-        _launch_compact_kpool,
-    )
-
-    return _launch_compact_kpool
-
-
-def _compact_kpool_triton_query_len(
-    query_lens: Sequence[int],
-    rate: int,
-) -> int | None:
-    """Resolve a uniform width; the caller also checks compact-tail capacity."""
-    if not query_lens:
-        return None
-    query_len = int(query_lens[0])
-    if rate <= 0 or query_len <= 0:
-        return None
-    if any(int(length) != query_len for length in query_lens[1:]):
-        return None
-    return query_len
-
-
 # Per-chunk cap (bytes) for the indexer scores slab [B, sub, n_heads, n_pools]
 # in Glm5NextIndexer.select_topk. The unchunked tensor grows with n_pools
 # (= kv_len / index_kpool): 8 GiB at 32K context, 16 GiB at 64K — beyond the
 # activation headroom and a hard device OOM mid prefill.
 _SCORES_SLAB_CAP_BYTES = int(1.5 * 1024**3)
+from scripts.logger import logger
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.layers.moe_parallel import TokenParallelLayout, dp_gather_tokens, reduce_and_scatter
 from xllm.python.layers.qlinear import QLinear, QLinearWeightLoader
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
+
+# Warn once per process: Glm5NextIndexer is built once per layer.
+_fused_kpool_warned = False
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.glm5_next_kpool import (
     append_causal_tail,
+    prepare_fused_kpool_states,
     read_pools,
     update_compressed_kpool,
 )
@@ -129,6 +108,37 @@ from xllm.python.models.glm5_next_kpool import (
     pooled_states as _kpool_pooled_states,
 )
 from xllm.python.npu_streams import shared_expert_stream
+
+# KDA context-parallel prefill (two-pass scheme): when enabled AND the shared
+# eligibility gate passes (prefill-shaped step under cp_size>1, not
+# spec-verify/mixed, every zigzag segment a whole 64-token KDA chunk, the
+# xllm CP ops available -- the standard custom_xllm_math vendor resolved by
+# the gate's probe), the KDA forward skips the cp_merge_rows of
+# mixed_qkv/g_raw/beta_raw and hands the backend LOCAL zigzag rows plus the
+# cp_context; the backend runs per-segment conv with halo exchange, WY-factor
+# summaries (from the standalone prepare op), one summary all-gather, a
+# causal-order fp32 merge, a local replay, and a final-state broadcast from
+# the causally-last segment owner so every rank still writes bit-identical
+# conv/ssm replicas (the invariant PD transfer, MTP checkpoints and the
+# prefix cache rely on). The output rows come back already local, so the
+# cp_shard_rows re-shard is skipped too.
+#
+# NUMERICS: the two-pass compose is NOT bit-exact against the merged path for
+# segments with >= 2 prior segments (~6.6e-4 rel_fro at toy shapes, task
+# research m1; acceptance budget 8e-3, the fla KDA recipe's bf16 tolerance —
+# every measurement sits >= 5x inside it), and since ma2-2 the prepare-only
+# summary factors differ from the fused emission at 1-ulp (hm shift ~1.7e-4
+# rel_fro, 4x inside that compose divergence), so no segment is bit-exact —
+# the flag-on oracle is tolerance-based (greedy text equality + logprobs
+# bound), unlike the indexer alpha partition's bit-exact gate. Every rank of
+# the CP group evaluates the same gate over the same rank-uniform metadata,
+# so gating cannot desynchronize the group; short/unaligned segments take the
+# legacy merged path on ALL ranks. The switch is the engine deployment gflag
+# --enable_kda_cp (bool, default true — the two-pass scheme is the ONLY
+# shipped KDA CP implementation, so the bounded divergence above is the
+# shipped behavior; KernelConfig, forwarded through the model config dict —
+# static and rank-uniform because gflags parse once per process).
+# --enable_kda_cp=false keeps the byte-identical legacy path.
 
 # xllm Attention base — present in the real engine (full xllm.python package).
 # Under the standalone stub-loader align path the package is not wired, so fall
@@ -147,14 +157,12 @@ except ImportError:  # pragma: no cover - stub-loader path
 # Paged pool cache: write-time incremental compression + direct pool read
 # (see glm5_next_kpool.py).
 
-# Indexer query-row partition under prefill CP (the alpha plan): when enabled, the
-# kPool indexer scores only this rank's real query rows instead of the full
-# merged stream. Key-side pool writes stay full-stream. ON by default
-# (bit-exact vs the full stream on the non-fused path and on the fixed
-# fused kernel, eager CP prefill, single-sequence, kv_split replicated);
-# set XLLM_INDEXER_CP_QUERY_PARTITION=0 to disable. The engine passes a
-# uniform env to every CP rank, so gating cannot desynchronize the group.
-_INDEXER_CP_QUERY_PARTITION = os.environ.get("XLLM_INDEXER_CP_QUERY_PARTITION", "1") != "0"
+# Indexer query-row partition under prefill CP: the kPool indexer scores only
+# this rank's real query rows instead of the full merged stream. Key-side pool
+# writes stay full-stream. Bit-exact vs the full stream on the non-fused path
+# and on the fixed fused kernel (eager CP prefill, single-sequence, kv_split
+# replicated).
+#
 
 
 class Glm5NextRMSNorm(nn.Module):
@@ -254,13 +262,18 @@ class Glm5NextConfig:
     enable_eplb: bool = False
     expert_parallel_degree: int = 0
     enable_mega_moe: bool = False
-    enable_fused_mc2: bool = False
+    # KDA context-parallel prefill switch (the --enable_kda_cp engine gflag,
+    # forwarded via the model config dict; the two-pass scheme is the only
+    # shipped implementation, so the default is true).
+    enable_kda_cp: bool = True
+    mega_moe_context: torch.Tensor | None = None
+    mega_moe_ccl_buffer_size: int = 0
+    mega_moe_num_max_tokens_per_rank: int = 0
     # 0-based post-layer indices threaded from the draft's target_layer_ids
     # (via ModelArgs). Empty => capture disabled (non-speculative serving).
     layers_to_capture: tuple[int, ...] = ()
     eplv2_sequence_parallel: bool = True
     eplv2_shared_overlap: bool = True
-    eplv2_comm_mode: str = "auto"
     eplv2_mc2_max_tokens_per_rank: int = 512
 
     def __post_init__(self) -> None:
@@ -360,9 +373,6 @@ class Glm5NextConfig:
             cp_rank=int(pick("cp_rank", default=0)),
             eplv2_sequence_parallel=bool(pick("eplv2_sequence_parallel", default=True)),
             eplv2_shared_overlap=bool(pick("eplv2_shared_overlap", default=True)),
-            eplv2_comm_mode=str(
-                pick("eplv2_comm_mode", default=os.getenv("XLLM_EPLV2_COMM_MODE", "auto") if degree == 2 else "auto")
-            ),
             eplv2_mc2_max_tokens_per_rank=int(
                 pick(
                     "eplv2_mc2_max_tokens_per_rank",
@@ -373,7 +383,10 @@ class Glm5NextConfig:
             enable_eplb=bool(pick("enable_eplb", default=False)),
             expert_parallel_degree=degree,
             enable_mega_moe=bool(pick("enable_mega_moe", default=False)),
-            enable_fused_mc2=bool(pick("enable_fused_mc2", default=False)),
+            enable_kda_cp=bool(pick("enable_kda_cp", default=True)),
+            mega_moe_context=pick("mega_moe_context", default=None),
+            mega_moe_ccl_buffer_size=int(pick("mega_moe_ccl_buffer_size", default=0)),
+            mega_moe_num_max_tokens_per_rank=int(pick("mega_moe_num_max_tokens_per_rank", default=0)),
             layers_to_capture=tuple(int(layer_id) for layer_id in pick("layers_to_capture", default=[])),
             # mHC fields: ModelArgs may emit a 0 default (un-plumbed); treat 0
             # /None as unset and fall back to the real 300B defaults.
@@ -389,9 +402,19 @@ class Glm5NextConfig:
         if self.expert_parallel_degree not in (0, 1, 2):
             raise ValueError("expert_parallel_degree must be 0, 1 or 2")
         if self.enable_mega_moe:
-            raise ValueError("GLM-5.3-Flash ordinary EP does not support enable_mega_moe")
-        if self.enable_fused_mc2:
-            raise ValueError("GLM-5.3-Flash ordinary EP does not support enable_fused_mc2")
+            if self.expert_parallel_degree != 2:
+                raise ValueError("GLM MegaMoE requires expert_parallel_degree=2")
+            if (
+                not isinstance(self.mega_moe_context, torch.Tensor)
+                or self.mega_moe_context.ndim != 1
+                or self.mega_moe_context.numel() == 0
+                or self.mega_moe_context.dtype != torch.int32
+            ):
+                raise ValueError("GLM MegaMoE requires a one-dimensional int32 communication context")
+            if self.mega_moe_ccl_buffer_size <= 0 or self.mega_moe_num_max_tokens_per_rank <= 0:
+                raise ValueError("GLM MegaMoE requires positive communication capacities")
+            if self.swiglu_limit > torch.finfo(torch.float32).max:
+                raise ValueError("GLM MegaMoE SwiGLU clamp limit must fit float32")
         for name in ("tp", "ep", "dp", "cp", "moe_tp"):
             size = getattr(self, f"{name}_size")
             rank = getattr(self, f"{name}_rank")
@@ -410,8 +433,6 @@ class Glm5NextConfig:
             self._validate_eplv2_parallelism()
 
     def _validate_eplv2_parallelism(self) -> None:
-        if self.eplv2_comm_mode not in ("auto", "mc2", "alltoall"):
-            raise ValueError("eplv2_comm_mode must be auto, mc2 or alltoall")
         if not 0 < self.eplv2_mc2_max_tokens_per_rank <= 512:
             raise ValueError("eplv2_mc2_max_tokens_per_rank must be in [1, 512]")
         if self.ep_size <= 1:
@@ -453,6 +474,15 @@ class Glm5NextConfig:
                 "full" if (max(i - offset + 1, 0) % max(freq, 1)) == 0 else "shared" for i in range(n)
             ]
 
+    @property
+    def kda_head_parallel_size(self) -> int:
+        """Use CP head sharding when attention TP is disabled, as in va."""
+        return self.tp_size if self.tp_size > 1 else self.cp_size
+
+    @property
+    def kda_head_parallel_rank(self) -> int:
+        return self.tp_rank if self.tp_size > 1 else self.cp_rank
+
     def is_dsa(self, layer_id: int) -> bool:
         return layer_id < len(self.layer_types) and self.layer_types[layer_id] == "deepseek_sparse_attention"
 
@@ -484,7 +514,7 @@ class Glm5NextForgetGate(nn.Module):
     def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
         self.head_dim = cfg.kda_head_dim
-        self.num_heads = cfg.kda_num_heads // cfg.tp_size  # local per-rank
+        self.num_heads = cfg.kda_num_heads // cfg.kda_head_parallel_size
         self.qkv_dim = self.head_dim * self.num_heads
         self.f_b_proj = nn.Linear(self.head_dim, self.qkv_dim, bias=False)
         self.dt_bias = nn.Parameter(torch.zeros(self.qkv_dim, dtype=torch.float32))
@@ -556,6 +586,8 @@ def _stable_pack(dst: torch.Tensor | None, packed: torch.Tensor) -> torch.Tensor
 def _zero_cp_padding(tensor: torch.Tensor, cp_context: Any) -> torch.Tensor:
     """Zero this rank's zigzag padding rows."""
     total_local = cp_context.total_local
+    if cp_context.query_index.numel() == total_local:
+        return tensor
     token_axis = 0 if tensor.shape[0] == total_local else 1
     mask_shape = [1] * tensor.dim()
     mask_shape[token_axis] = total_local
@@ -591,19 +623,15 @@ class Glm5NextKdaAttention(Attention):
         self.cfg = cfg
         self.layer_id = layer_id
         self.hidden_size = cfg.hidden_size
-        # Head-sharded TP (mirrors DSA). super().__init__ reports the FULL
-        # kda_num_heads (the executor's C++ cache shape divides it by tp via
-        # linear_num_key_heads/world_size — see kv_cache_shape.cpp), so the
-        # framework conv/ssm slots are already this rank's head-subset
-        # ([slots, conv_dim/tp, len] / [slots, nh/tp, k_hd, v_hd]). The model
-        # therefore computes ONLY its local heads so mixed_qkv ([B, conv_dim/tp,
-        # S]) matches the framework conv_state ([B, conv_dim/tp, len]) — without
-        # this the cat at the conv window mismatches ([conv_dim/tp] vs
-        # [conv_dim]) at tp>1. At tp==1 num_heads_local==num_heads (no-op), so
-        # the standalone align path is unchanged.
-        self.tp = cfg.tp_size
+        # TP owns KDA heads when enabled; otherwise CP owns heads, as in va.
+        # The registered linear-state policy uses the same width for cache
+        # allocation, memory estimation, and PD head-slice transfer.
+        self.use_cp_head_sharding = cfg.tp_size == 1 and cfg.cp_size > 1
+        self.tp = cfg.kda_head_parallel_size
         self.num_heads = cfg.kda_num_heads  # full (reported to base / bookkeeping)
-        self.num_heads_local = cfg.kda_num_heads // cfg.tp_size
+        if cfg.kda_num_heads % self.tp:
+            raise ValueError("KDA heads must divide the head-parallel group")
+        self.num_heads_local = cfg.kda_num_heads // self.tp
         self.head_dim = cfg.kda_head_dim
         self.qkv_dim = self.head_dim * self.num_heads_local  # local per-rank
         self.conv_kernel_size = cfg.short_conv_kernel_size
@@ -612,6 +640,18 @@ class Glm5NextKdaAttention(Attention):
         if self.activation not in ("identity", "silu"):
             raise ValueError(f"Unsupported KDA convolution activation: {self.activation}")
         self.eps = cfg.rms_norm_eps
+        # KDA context-parallel prefill switch (the --enable_kda_cp engine
+        # gflag via the model config dict). Static and rank-uniform: gflags
+        # parse once per process and every CP rank builds the same config
+        # dict from the same engine flags, so the switch cannot diverge
+        # mid-group. The two-pass scheme is the only shipped KDA CP
+        # implementation (the fused summary operator stayed out of the
+        # standard custom_xllm_math vendor per the G5 verdict), so the flag
+        # is a plain boolean with no value surface to validate; when the CP
+        # ops are unavailable, the shared eligibility gate's process-global
+        # probe declines on every rank alike and the legacy merged path
+        # runs (the designed graceful fallback).
+        self.enable_kda_cp = cfg.enable_kda_cp
 
         projection_sizes = tuple(getattr(self, size_attr) for _, size_attr, _ in _KDA_IN_PROJ)
         # Follow checkpoint row order; equal-sized f_a/g_a blocks must not be exchanged.
@@ -648,13 +688,13 @@ class Glm5NextKdaAttention(Attention):
         self.g_b_proj.weight.data = self._fg_b_weight[1]
 
     def _project_fg(self, latents: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Batch the two distinct F/G inputs as in SGLang's batched linear."""
+        """Preserve the independent F/G GEMMs' native BF16 rounding."""
         hidden_shape = (*latents.shape[:2], self.num_heads_local, self.head_dim)
-        if self._fg_b_weight is None:
-            forget_latent, output_latent = latents.split(self.head_dim, dim=-1)
-            return self.forget_gate.raw_projection(forget_latent), self.g_b_proj(output_latent).view(hidden_shape)
-        projected = torch.bmm(latents.view(-1, 2, self.head_dim).transpose(0, 1), self._fg_b_weight.transpose(-1, -2))
-        return projected[0].view(hidden_shape), projected[1].view(hidden_shape)
+        forget_latent, output_latent = latents.reshape(-1, 2 * self.head_dim).split(self.head_dim, dim=-1)
+        return (
+            self.forget_gate.f_b_proj(forget_latent).view(hidden_shape),
+            self.g_b_proj(output_latent).view(hidden_shape),
+        )
 
     def forward(
         self,
@@ -666,6 +706,10 @@ class Glm5NextKdaAttention(Attention):
         output_layout: TokenParallelLayout | None = None,
     ) -> torch.Tensor:
         wait_for_layer_load(self.layer_id)
+        ctx = get_forward_context_or_none()
+        cp_context = getattr(ctx, "cp_context", None) if ctx is not None else None
+        if self.use_cp_head_sharding and cp_context is not None:
+            hidden_states = cp_merge_rows(hidden_states.reshape(-1, self.hidden_size), cp_context).unsqueeze(0)
         batch_size, seq_len = hidden_states.shape[:2]
         projected = self.in_proj_qkvbfg_a(hidden_states)
         mixed_qkv, beta_raw, fg_latents = projected.split(self.input_projection_sizes, dim=-1)
@@ -680,14 +724,23 @@ class Glm5NextKdaAttention(Attention):
         # KDA conv1d + delta-rule + conv/ssm state is owned by the backend
         # (NpuPagedAttentionBackend.execute_linear). No self-contained fallback
         # — KDA must run inside the engine with a bound backend.
-        ctx = get_forward_context_or_none()
         backend = getattr(ctx, "attention_backend", None) if ctx is not None else None
         if backend is None or getattr(backend, "execute_linear", None) is None:
             raise RuntimeError(
                 "Glm5NextKdaAttention requires an attention backend with execute_linear; run inside the engine."
             )
-        cp_context = getattr(ctx, "cp_context", None)
-        if cp_context is not None:
+        # KDA CP eligibility comes only from rank-uniform state (batch
+        # metadata + zigzag chunk arithmetic + the one-time CP-ops probe in
+        # the shared helper), so every CP rank takes the same branch here.
+        # The switch itself is the static, rank-uniform enable_kda_cp config
+        # (--enable_kda_cp; false keeps the byte-identical legacy path).
+        kda_cp_active = (
+            self.enable_kda_cp
+            and not self.use_cp_head_sharding
+            and cp_context is not None
+            and kda_cp_prefill_eligible(cp_context, getattr(ctx, "metadata", None), self)
+        )
+        if cp_context is not None and not kda_cp_active and not self.use_cp_head_sharding:
             # Merging to global rows is also what makes the per-sequence conv/ssm
             # state safe to *replicate* across the CP ranks when KV is
             # owner-sharded (BlockType::LINEAR is not a kv-split block type):
@@ -702,9 +755,20 @@ class Glm5NextKdaAttention(Attention):
             ).unsqueeze(0)
             beta_raw = cp_merge_rows(beta_raw.reshape(-1, self.num_heads_local), cp_context).unsqueeze(0)
 
-        core_attn_out = backend.execute_linear(mixed_qkv, beta_raw, self, raw_gate_proj=g_raw)
+        # cp_context rides along ONLY on the CP branch: the backend then
+        # receives LOCAL zigzag rows (the merge above was skipped) and
+        # returns local rows directly, so the cp_shard_rows re-shard below
+        # is skipped as well. The legacy path passes None and stays
+        # byte-identical to the pre-flag behavior.
+        core_attn_out = backend.execute_linear(
+            mixed_qkv,
+            beta_raw,
+            self,
+            raw_gate_proj=g_raw,
+            cp_context=cp_context if kda_cp_active else None,
+        )
 
-        if cp_context is not None:
+        if cp_context is not None and not kda_cp_active and not self.use_cp_head_sharding:
             core_attn_out = cp_shard_rows(
                 core_attn_out.reshape(-1, self.num_heads_local, self.head_dim),
                 cp_context,
@@ -715,11 +779,15 @@ class Glm5NextKdaAttention(Attention):
         # all-reduce across ranks to assemble the full hidden (mirrors DSA
         # o_proj). At tp==1 this is a no-op.
         o = self.o_proj(output)
+        if self.use_cp_head_sharding:
+            distributed.all_reduce_(o, group_name="cp")
+            if cp_context is not None:
+                o = cp_shard_rows(o.reshape(-1, self.hidden_size), cp_context).unsqueeze(0)
         if output_layout is not None:
             if cp_context is not None:
                 o = _zero_cp_padding(o, cp_context)
             return output_layout.reduce_scatter(o.reshape(-1, self.cfg.hidden_size)).unsqueeze(0)
-        if self.tp > 1:
+        if self.tp > 1 and not self.use_cp_head_sharding:
             distributed.all_reduce_(o)
         if cp_context is not None:
             o = _zero_cp_padding(o, cp_context)
@@ -733,17 +801,28 @@ def _current_q_seq_lens(num_seqs: int, num_tokens: int) -> list[int]:
     boundaries live in the attention metadata's ``q_cu_seq_lens`` (cumulative
     offsets, same source the KDA layers use).
     """
-    q_cu = get_forward_context().metadata.q_cu_seq_lens
-    if q_cu is None:
-        raise RuntimeError(
-            f"varlen batch without q_cu_seq_lens: cannot split num_tokens={num_tokens} across num_seqs={num_seqs}"
-        )
-    ends = q_cu[1:].cpu().tolist()
+    context = get_forward_context()
+    metadata = context.metadata
+    key = (_current_q_seq_lens, num_seqs, num_tokens)
+    if key in context.layer_shared_cache:
+        return cast(list[int], context.layer_shared_cache[key])
+    host_values = getattr(metadata, "q_cu_seq_lens_host_values", None)
+    if host_values is not None and len(host_values) == num_seqs + 1:
+        ends = [int(value) for value in host_values[1:]]
+    else:
+        q_cu = metadata.q_cu_seq_lens
+        if q_cu is None:
+            raise RuntimeError(
+                f"varlen batch without q_cu_seq_lens: cannot split num_tokens={num_tokens} across num_seqs={num_seqs}"
+            )
+        ends = q_cu[1:].cpu().tolist()
     if len(ends) != num_seqs or ends[-1] != num_tokens:
         raise RuntimeError(
             f"q_cu_seq_lens does not describe this batch: ends={ends}, num_seqs={num_seqs}, num_tokens={num_tokens}"
         )
-    return [ends[0]] + [ends[i] - ends[i - 1] for i in range(1, len(ends))]
+    query_lens = [ends[0]] + [ends[i] - ends[i - 1] for i in range(1, len(ends))]
+    context.layer_shared_cache[key] = query_lens
+    return query_lens
 
 
 def _prefix_token_tensor(tensor: torch.Tensor, num_tokens: int, keep_rows: int) -> torch.Tensor:
@@ -787,6 +866,34 @@ def _kpool_update_query_lens(ctx: MlaIndexContext, num_tokens: int) -> list[int]
     return _current_q_seq_lens(num_cache_rows, num_tokens)
 
 
+def _kpool_request_bounds(
+    query_lens: list[int], device: torch.device, query_lens_device: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Share request offsets across layers without draining the compute stream."""
+    context = get_forward_context_or_none()
+    cache = context.layer_shared_cache if context is not None else {}
+    key = (_kpool_request_bounds, tuple(query_lens), device, query_lens_device)
+    if key not in cache:
+        if query_lens_device is not None:
+            if query_lens_device.numel() != len(query_lens):
+                raise RuntimeError("device KPool query lengths must match the logical request count")
+            cumulative = F.pad(torch.cumsum(query_lens_device.reshape(-1), dim=0, dtype=torch.int64), (1, 0))
+            bounds = (cumulative[:-1], cumulative[1:] - 1)
+        else:
+            cumulative = [0]
+            for length in query_lens:
+                cumulative.append(cumulative[-1] + length)
+            host = torch.tensor(
+                [cumulative[:-1], [end - 1 for end in cumulative[1:]]],
+                dtype=torch.int64,
+                pin_memory=device.type == "npu",
+            )
+            uploaded = host.to(device=device, non_blocking=True)
+            bounds = (uploaded[0], uploaded[1])
+        cache[key] = bounds
+    return cast(tuple[torch.Tensor, torch.Tensor], cache[key])
+
+
 def _kpool_logical_rows(
     block_table: torch.Tensor,
     kv_lens: torch.Tensor,
@@ -796,25 +903,14 @@ def _kpool_logical_rows(
     """Collapse token-expanded MTP metadata to one row per request."""
     num_requests = len(query_lens)
     num_tokens = sum(query_lens)
-    starts = None
-    ends = None
+    starts = ends = None
     if query_lens_device is not None:
-        if query_lens_device.numel() != num_requests:
-            raise RuntimeError("device KPool query lengths must match the logical request count")
-        cumulative_lengths = F.pad(
-            torch.cumsum(query_lens_device.reshape(-1), dim=0, dtype=torch.int32),
-            (1, 0),
-        )
-        starts = cumulative_lengths[:-1].to(torch.int64)
-        ends = cumulative_lengths[1:].to(torch.int64) - 1
+        starts, ends = _kpool_request_bounds(query_lens, block_table.device, query_lens_device)
     if block_table.shape[0] == num_requests:
         logical_block_table = block_table
     elif block_table.shape[0] >= num_tokens:
         if starts is None:
-            request_starts = [0]
-            for query_len in query_lens[:-1]:
-                request_starts.append(request_starts[-1] + query_len)
-            starts = torch.tensor(request_starts, dtype=torch.int64, device=block_table.device)
+            starts, _ = _kpool_request_bounds(query_lens, block_table.device, query_lens_device)
         logical_block_table = block_table.index_select(0, starts)
     else:
         raise RuntimeError(
@@ -826,12 +922,7 @@ def _kpool_logical_rows(
         logical_kv_lens = kv_lens.reshape(-1)
     elif kv_lens.numel() >= num_tokens:
         if ends is None:
-            request_ends = []
-            covered_rows = 0
-            for query_len in query_lens:
-                covered_rows += query_len
-                request_ends.append(covered_rows - 1)
-            ends = torch.tensor(request_ends, dtype=torch.int64, device=kv_lens.device)
+            _, ends = _kpool_request_bounds(query_lens, kv_lens.device, query_lens_device)
         logical_kv_lens = kv_lens.reshape(-1).index_select(0, ends)
     else:
         raise RuntimeError(
@@ -859,24 +950,60 @@ def _kpool_logical_state_indices(
                 "kPool state indices do not cover every logical request or query row: "
                 f"state_rows={indices.numel()}, requests={num_requests}, query_rows={num_tokens}"
             )
-        if query_lens_device is not None:
-            if query_lens_device.numel() != num_requests:
-                raise RuntimeError("device KPool query lengths must match the logical request count")
-            starts = F.pad(
-                torch.cumsum(query_lens_device.reshape(-1), dim=0, dtype=torch.int32),
-                (1, 0),
-            )[:-1].to(torch.int64)
-        else:
-            request_starts = [0]
-            for query_len in query_lens[:-1]:
-                request_starts.append(request_starts[-1] + query_len)
-            starts = torch.tensor(request_starts, dtype=torch.int64, device=indices.device)
+        starts, _ = _kpool_request_bounds(query_lens, indices.device, query_lens_device)
         return indices.reshape(-1).index_select(0, starts)
 
     if read_indices is write_indices:
         logical_indices = _collapse(write_indices)
         return logical_indices, logical_indices
     return _collapse(read_indices), _collapse(write_indices)
+
+
+def _kpool_attention_mask_all_valid(attention_mask: torch.Tensor) -> bool:
+    """Read the shared indexer mask once per forward and token layout."""
+    context = get_forward_context_or_none()
+    if context is None:
+        return bool(attention_mask.all().item())
+    # Indexer masks are batch metadata shared by all layers. Keep the shape
+    # in the key so a trimmed real-token prefix cannot reuse a padded result.
+    key = (_kpool_attention_mask_all_valid, attention_mask.shape)
+    if key not in context.layer_shared_cache:
+        context.layer_shared_cache[key] = bool(attention_mask.all().item())
+    return cast(bool, context.layer_shared_cache[key])
+
+
+def _kpool_max_kv_len(kv_seq_lens: torch.Tensor) -> int:
+    """Reuse host sequence lengths, or read them once for all indexer layers."""
+    context = get_forward_context_or_none()
+    if context is None:
+        return int(kv_seq_lens.max().item())
+    key = (_kpool_max_kv_len, kv_seq_lens.numel())
+    if key not in context.layer_shared_cache:
+        host_lengths = getattr(context.metadata, "kv_seq_lens_host_values", None)
+        if host_lengths and len(host_lengths) == kv_seq_lens.numel():
+            max_length = max(int(length) for length in host_lengths)
+        else:
+            max_length = int(kv_seq_lens.max().item())
+        context.layer_shared_cache[key] = max_length
+    return cast(int, context.layer_shared_cache[key])
+
+
+def _kpool_query_rows_by_sequence(
+    query_rows: torch.Tensor, query_lens: list[int], num_tokens: int
+) -> tuple[torch.Tensor, ...]:
+    """Partition immutable CP query indices once for all indexer layers."""
+    context = get_forward_context_or_none()
+    cache = context.layer_shared_cache if context is not None else {}
+    key = (_kpool_query_rows_by_sequence, query_rows, tuple(query_lens), num_tokens)
+    if key not in cache:
+        rows = query_rows[query_rows < num_tokens]
+        start = 0
+        partitions = []
+        for query_len in query_lens:
+            partitions.append(rows[(rows >= start) & (rows < start + query_len)])
+            start += query_len
+        cache[key] = tuple(partitions)
+    return cast(tuple[torch.Tensor, ...], cache[key])
 
 
 def _kpool_valid_rows(attention_mask: torch.Tensor, slot_mapping: torch.Tensor) -> torch.Tensor:
@@ -905,19 +1032,36 @@ class Glm5NextIndexer(nn.Module):
         self.index_kpool = cfg.index_kpool
         self.index_kpool_compress = cfg.index_kpool_compress
         self.index_kpool_always_select_tail = cfg.index_kpool_always_select_tail
+        # The fused PA_BBND kernel requires topk % pool_size == 0, and the padded
+        # (compacted) path derives its pool count as topk // index_kpool, so a
+        # non-divisible topk cannot use the fused path. Keep such configurations
+        # on the dense indexer (which selects pools itself) rather than failing
+        # at construction, so existing configs keep loading.
+        self._fused_kpool_disabled = self.index_kpool > 0 and self.topk % self.index_kpool != 0
+        if self._fused_kpool_disabled:
+            global _fused_kpool_warned
+            if not _fused_kpool_warned:
+                _fused_kpool_warned = True
+                logger.warning(
+                    f"index_topk ({self.topk}) is not divisible by index_kpool "
+                    f"({self.index_kpool}); using the dense kPool indexer."
+                )
         self._uses_npu_compressed_tail = (
-            device.type in ("npu", "privateuseone")
+            device.type == "npu"
             and self.index_kpool > 1
             and self.index_kpool_compress
             and self.index_kpool_always_select_tail
         )
-        self._update_compact_kpool = _load_compact_kpool_update_op() if self._uses_npu_compressed_tail else None
         self.softmax_scale = self.head_dim**-0.5
         self.wq_b = nn.Linear(cfg.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(cfg.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.weights_proj = nn.Linear(cfg.hidden_size, self.n_heads, bias=False)
-        self.register_buffer("_wk_weights_weight", None, persistent=False)
+        self.register_buffer("_wk_weight", None, persistent=False)
+        self.register_buffer("_head_weight_f32", None, persistent=False)
+        self.register_buffer("_kpool_norm_weight_f32", None, persistent=False)
+        self.register_buffer("_kpool_norm_bias_f32", None, persistent=False)
+        self.register_buffer("_kpool_ape_f32", None, persistent=False)
         self.index_kpool_compress_ape = nn.Parameter(
             torch.zeros(self.index_kpool, self.head_dim, dtype=dtype, device=device)
         )
@@ -926,27 +1070,60 @@ class Glm5NextIndexer(nn.Module):
         self.index_kpool_compress_gate = nn.Parameter(
             torch.empty(self.head_dim, cfg.hidden_size, dtype=dtype, device=device)
         )
-        self._compact_kpool_model_compatible = (
-            self._update_compact_kpool is not None
-            and dtype == torch.bfloat16
-            and self.index_kpool_compress_ape.is_contiguous()
-        )
 
     def process_weights_after_loading(self) -> None:
-        prev_weight = self._wk_weights_weight
-        self._wk_weights_weight = None
-        if self.wk.weight.dtype != self.weights_proj.weight.dtype:
-            return
-        packed = torch.cat((self.wk.weight.detach(), self.weights_proj.weight.detach()), dim=0)
-        self._wk_weights_weight = _stable_pack(prev_weight, packed)
-        self.wk.weight.data = self._wk_weights_weight[: self.head_dim]
-        self.weights_proj.weight.data = self._wk_weights_weight[self.head_dim :]
+        self._head_weight_f32 = _stable_pack(
+            self._head_weight_f32, self.weights_proj.weight.detach().float().contiguous()
+        )
+        self._kpool_norm_weight_f32 = _stable_pack(
+            self._kpool_norm_weight_f32, self.k_norm.weight.detach().float().contiguous()
+        )
+        self._kpool_norm_bias_f32 = _stable_pack(
+            self._kpool_norm_bias_f32, self.k_norm.bias.detach().float().contiguous()
+        )
+        self._kpool_ape_f32 = _stable_pack(
+            self._kpool_ape_f32, self.index_kpool_compress_ape.detach().float().contiguous()
+        )
+        self._wk_weight = _stable_pack(self._wk_weight, self.wk.weight.detach().contiguous())
+        self.wk.weight.data = self._wk_weight
 
-    def _project_key_weights(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._wk_weights_weight is None:
-            return self.wk(hidden_states), self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
-        projected = F.linear(hidden_states, self._wk_weights_weight)
-        return projected.split((self.head_dim, self.n_heads), dim=-1)
+    def _kpool_fp32_parameters(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Reuse graph-stable FP32 parameters for compressed KPool updates."""
+        weight = self._kpool_norm_weight_f32
+        bias = self._kpool_norm_bias_f32
+        ape = self._kpool_ape_f32
+        return (
+            self.k_norm.weight.float() if weight is None else weight,
+            self.k_norm.bias.float() if bias is None else bias,
+            self.index_kpool_compress_ape.float() if ape is None else ape,
+        )
+
+    def _project_head_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # The GLM KPool head weights use an FP32 GEMM followed by one BF16
+        # conversion. A BF16 projection changes score ties and therefore the
+        # order in which sparse attention accumulates the selected keys.
+        head_weight = self._head_weight_f32
+        if head_weight is None:
+            head_weight = self.weights_proj.weight.float()
+        return F.linear(hidden_states.float(), head_weight).to(hidden_states.dtype)
+
+    def _project_key_weights(
+        self, hidden_states: torch.Tensor, query_rows: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if query_rows is None:
+            weights = self._project_head_weights(hidden_states)
+        else:
+            # Head weights only score this rank's queries. The key projection
+            # still covers the global stream for replicated cache updates.
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            local_weights = self._project_head_weights(flat.index_select(0, query_rows))
+            weights = hidden_states.new_zeros((flat.shape[0], self.n_heads))
+            weights.index_copy_(0, query_rows, local_weights)
+            weights = weights.reshape(*hidden_states.shape[:-1], self.n_heads)
+        if self._wk_weight is None:
+            return self.wk(hidden_states), weights
+        projected = F.linear(hidden_states, self._wk_weight)
+        return projected, weights
 
     def get_pooled_states(self, packed_states: torch.Tensor, key_valid: torch.Tensor):
         pool_keys, pool_indices, pool_valid = _kpool_pooled_states(
@@ -1021,11 +1198,13 @@ class Glm5NextIndexer(nn.Module):
         pool_block_table: torch.Tensor,
         query_positions: torch.Tensor | None = None,
         pool_query_block_table: torch.Tensor | None = None,
+        attention_mask_all_valid: bool | None = None,
     ) -> torch.Tensor | None:
         """Run PoolKeyIndexer through the paged PA_BBND pool cache."""
         if pool_cache.dtype != query.dtype:
             return None
-        if not in_acl_graph() and not bool(attention_mask.all().item()):
+        if self._fused_kpool_disabled:
+            # topk % index_kpool != 0 cannot be expressed by the fused kernel.
             return None
 
         batch_size, query_len = query.shape[:2]
@@ -1056,15 +1235,49 @@ class Glm5NextIndexer(nn.Module):
                 fused_block_table = (
                     pool_block_table[:, None, :].expand(batch_size, query_len, -1).reshape(batch_size * query_len, -1)
                 )
+        valid_rows = None
+        if not in_acl_graph() and not (
+            attention_mask_all_valid if attention_mask_all_valid is not None else bool(attention_mask.all().item())
+        ):
+            # The fused kernel consumes one query per row. Exclude padding
+            # before execution, then restore its sentinel rows in logical order.
+            # ``kernel_tail_k`` below is zero when the tail is not always
+            # selected, which matches the dense path's candidate pool set
+            # (``read_pools`` marks the partial pool invalid), so padded batches
+            # stay on the fused path for both tail-selection modes.
+            valid_rows = attention_mask.reshape(-1).nonzero(as_tuple=True)[0]
+            if valid_rows.numel() == 0:
+                return torch.full(
+                    (batch_size, query_len, self.topk_output_width),
+                    -1,
+                    dtype=torch.long,
+                    device=query.device,
+                )
+            fused_query = fused_query.index_select(0, valid_rows)
+            fused_weights = fused_weights.index_select(0, valid_rows)
+            token_count = token_count.index_select(0, valid_rows)
+            fused_block_table = fused_block_table.index_select(0, valid_rows)
         # PA_BBND addresses complete pooled keys and uses pool_tail_k for the
-        # remaining tokens in the current tail pool.
+        # remaining tokens in the current tail pool. ``actual_seq_k`` is the
+        # number of *complete* pools, so ``actual_seq_k * index_kpool`` is the
+        # token offset where the partial tail pool starts and ``pool_tail_k``
+        # (token_count % index_kpool) is the number of causally visible tokens
+        # inside it.
         pool_tail_k = torch.remainder(token_count, self.index_kpool).to(torch.int32).contiguous()
         actual_seq_k = torch.div(token_count, self.index_kpool, rounding_mode="floor").to(torch.int32).contiguous()
+        # ``sparse_indices_mode=1`` asks the kernel for the compact layout: the
+        # partial tail follows the valid expanded pools and every -1 stays at the
+        # end, which is the layout SFA requires (it stops at the first -1).
+        # When the tail is not always selected the dense path never appends it;
+        # in the compact layout a non-zero tail would fall inside the topk slice
+        # of a short row, so pass zeros to keep the fused selection equal to the
+        # dense one. Padded rows guarantee tail selection above.
+        kernel_tail_k = pool_tail_k if self.index_kpool_always_select_tail else torch.zeros_like(pool_tail_k)
         indices, _ = kernels.pool_key_indexer(
             fused_query,
             pool_cache,
             fused_weights,
-            pool_tail_k,
+            kernel_tail_k,
             self.topk,
             self.index_kpool,
             return_value=False,
@@ -1076,11 +1289,113 @@ class Glm5NextIndexer(nn.Module):
             block_table=fused_block_table.clamp(min=0).to(dtype=torch.int32).contiguous(),
             mask_mode=3,
             layout_k="PA_BBND",
+            sparse_indices_mode=1,
         )
 
+        # The compact kernel returns topk + pool_size - 1 columns: the selected
+        # pools expanded to tokens plus the partial tail. Check the contract
+        # explicitly so a schema/layout drift cannot be silently truncated by
+        # the slice below (the output width differs when tail selection is off).
+        expected_kernel_width = self.topk + self.index_kpool - 1
+        if indices.shape[-1] != expected_kernel_width:
+            raise ValueError(f"pool_key_indexer returned width {indices.shape[-1]}, expected {expected_kernel_width}")
         output_width = self.topk_output_width
-        indices = indices.reshape(batch_size, query_len, -1)[..., :output_width]
-        return indices.masked_fill(~attention_mask[..., None], -1).long()
+        if valid_rows is None:
+            # Preserve the existing unpadded and graph execution paths.
+            indices = indices.reshape(batch_size, query_len, -1)[..., :output_width]
+            return indices.masked_fill(~attention_mask[..., None], -1).long()
+        # Padded rows: the kernel already returns expanded token ids in compact
+        # layout (tail packed, -1 padding at the end), so only restore the sentinel
+        # rows that were excluded before the call.
+        compact_indices = indices.reshape(fused_query.shape[0], -1)[..., :output_width]
+        restored_indices = torch.full(
+            (batch_size * query_len, output_width),
+            -1,
+            dtype=torch.long,
+            device=query.device,
+        )
+        restored_indices.index_copy_(0, valid_rows, compact_indices.long())
+        return restored_indices.reshape(batch_size, query_len, output_width)
+
+    def _select_topk_fused_cp_paged(
+        self,
+        qr: torch.Tensor,
+        weights: torch.Tensor,
+        positions: torch.Tensor,
+        query_rows: torch.Tensor,
+        pool_cache: torch.Tensor,
+        pool_block_table: torch.Tensor,
+        cp_context: CpContext,
+        full_num_tokens: int,
+        *,
+        local_output: bool = False,
+    ) -> torch.Tensor:
+        """Score contiguous CP segments together using causal TND metadata."""
+        context = get_forward_context()
+        key = (Glm5NextIndexer._select_topk_fused_cp_paged, self.index_kpool)
+        if key not in context.layer_shared_cache:
+            query_ends = cp_context.q_cu_seqlens
+            kv_lengths = cp_context.segment_kv_seq_lens
+            device = qr.device
+            context.layer_shared_cache[key] = (
+                torch.tensor([*query_ends, query_ends[-1] + 1], dtype=torch.int32, pin_memory=device.type == "npu").to(
+                    device, non_blocking=True
+                ),
+                torch.tensor(
+                    [length // self.index_kpool for length in kv_lengths] + [1],
+                    dtype=torch.int32,
+                    pin_memory=device.type == "npu",
+                ).to(device, non_blocking=True),
+                torch.tensor(
+                    [length % self.index_kpool for length in kv_lengths] + [0],
+                    dtype=torch.int32,
+                    pin_memory=device.type == "npu",
+                ).to(device, non_blocking=True),
+                positions.reshape(-1).index_select(0, query_rows),
+                torch.arange(self.index_kpool - 1, device=device),
+            )
+        query_ends, pool_lengths, tails, local_positions, tail_columns = context.layer_shared_cache[key]
+        local_qr = qr.reshape(-1, qr.shape[-1]).index_select(0, query_rows)
+        query = self.wq_b(local_qr).reshape(-1, self.n_heads, self.head_dim)
+        local_weights = weights.reshape(-1, self.n_heads).index_select(0, query_rows)
+        # A final dummy query with a nonempty history keeps CANN's TND
+        # zero-work initialization from writing beyond the output allocation.
+        query = F.pad(query, (0, 0, 0, 0, 0, 1))
+        local_weights = F.pad(local_weights, (0, 0, 0, 1))
+        tables = pool_block_table.index_select(0, cp_context.segment_seq_indices)
+        tables = F.pad(tables, (0, 0, 0, 1)).clamp_min(0).to(torch.int32).contiguous()
+        indices, _ = kernels.pool_key_indexer(
+            query,
+            pool_cache,
+            local_weights,
+            tails,
+            self.topk,
+            self.index_kpool,
+            actual_seq_q=query_ends,
+            actual_seq_k=pool_lengths,
+            block_table=tables,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            sparse_indices_mode=0,
+        )
+        indices = indices[: query_rows.numel()]
+        # CANN's TND tail belongs to the segment end. Replace it with each
+        # query's own causal tail, directly after its valid expanded pools.
+        indices[:, self.topk :] = -1
+        tail_start = torch.div(local_positions + 1, self.index_kpool, rounding_mode="floor") * self.index_kpool
+        tail_values = torch.where(
+            tail_columns[None] < (local_positions + 1 - tail_start)[:, None],
+            tail_start[:, None] + tail_columns[None],
+            -1,
+        ).to(indices.dtype)
+        tail_offsets = tail_start.clamp(max=self.topk)[:, None] + tail_columns[None]
+        indices.scatter_(1, tail_offsets, tail_values)
+        output_rows = cp_context.query_index if local_output else query_rows
+        output_tokens = cp_context.total_local if local_output else full_num_tokens
+        scattered = torch.full((output_tokens, 1, self.topk_output_width), -1, dtype=torch.int32, device=qr.device)
+        scattered.index_copy_(0, output_rows, indices.unsqueeze(1))
+        return scattered
 
     @property
     def topk_output_width(self) -> int:
@@ -1105,6 +1420,7 @@ class Glm5NextIndexer(nn.Module):
         query_positions: torch.Tensor | None = None,
         pool_query_block_table: torch.Tensor | None = None,
         append_unscored_tail: bool = False,
+        attention_mask_all_valid: bool | None = None,
     ) -> torch.Tensor:
         """Top-k pool selection over the FULL packed index history.
 
@@ -1156,11 +1472,7 @@ class Glm5NextIndexer(nn.Module):
                 else:
                     key_valid = packed_states[..., -1].gt(0)
 
-        weights = (
-            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
-            if projected_weights is None
-            else projected_weights
-        )
+        weights = self._project_head_weights(hidden_states) if projected_weights is None else projected_weights
         if (
             self.index_kpool_compress
             and q.device.type == "npu"
@@ -1169,7 +1481,7 @@ class Glm5NextIndexer(nn.Module):
             and pool_block_table is not None
         ):
             try:
-                scaled_weights = (weights * (self.n_heads**-0.5)).to(q.dtype)
+                scaled_weights = (weights * (self.softmax_scale * self.n_heads**-0.5)).to(q.dtype)
                 fused_indices = self._select_topk_fused_pa(
                     q,
                     scaled_weights,
@@ -1179,6 +1491,7 @@ class Glm5NextIndexer(nn.Module):
                     pool_block_table,
                     query_positions,
                     pool_query_block_table,
+                    attention_mask_all_valid,
                 )
                 if fused_indices is not None:
                     return fused_indices
@@ -1334,6 +1647,8 @@ class Glm5NextIndexer(nn.Module):
         layer: Attention,
         backend,
         query_rows: torch.Tensor | None = None,
+        *,
+        cp_local_output: bool = False,
     ) -> torch.Tensor:
         """Update the selected KPool layout and return SFA token indices.
 
@@ -1345,25 +1660,35 @@ class Glm5NextIndexer(nn.Module):
         that happens inside the attention backend (see
         ``NpuPagedAttentionBackend._mla_cp_partitioned_query``).
 
-        Under ``XLLM_INDEXER_CP_QUERY_PARTITION=1`` (the alpha plan) the caller passes
+        Under the query-row partition the caller passes
         this rank's real merged-stream rows via ``query_rows``: the key-side
         pool write still runs on the full stream, while the query side scores
         only those rows -- bit-exact on the non-fused path, where each row's
-        pool scores are independent of every other row -- and scatters the
-        selected rows back into the full-layout tensor, so every downstream
-        consumer (backend row select, ``cp_shard_rows``, the shared-layer
-        merge) keeps the exact legacy contract. On by default
-        (``XLLM_INDEXER_CP_QUERY_PARTITION=0`` disables). Active under
+        pool scores are independent of every other row. ``cp_local_output``
+        retains the padded local layout for MLA and shared-indexer layers;
+        the default restores the full-layout tensor. Active under
         ``kv_split_size > 1`` as long as the index write mode is the default
         replicated one (full per-rank index replica, per-sequence
-        page-expanded read tables); the non-default sharded mode, acl_graph
-        capture, varlen batches and non-uniform query spans fall back to the
-        full stream.
+        page-expanded read tables); the non-default sharded mode and acl_graph
+        capture fall back to the full stream. Variable-length batches retain
+        their per-request history and causal positions during partitioning.
         """
         batch_size, seq_len = hidden_states.shape[:2]
         num_tokens = batch_size * seq_len
         full_num_tokens = num_tokens
-        key, weights = self._project_key_weights(hidden_states)
+        context = get_forward_context_or_none()
+        cp_context = context.cp_context if context is not None else None
+        if cp_local_output and cp_context is None:
+            raise ValueError("CP-local indexer output requires a CP context")
+        local_weight_rows = None
+        if (
+            query_rows is not None
+            and cp_context is not None
+            and not in_acl_graph()
+            and (not ctx.has_kv_shard or cp_index_write_replicated())
+        ):
+            local_weight_rows = query_rows
+        key, weights = self._project_key_weights(hidden_states, local_weight_rows)
         if ctx.block_table is None:
             raise RuntimeError("GLM-5.3-Flash kPool requires a block table")
 
@@ -1371,7 +1696,7 @@ class Glm5NextIndexer(nn.Module):
             self._uses_npu_compressed_tail
             and ctx.kpool_tail is not None
             and ctx.kpool_tail.ndim == 4
-            and ctx.kpool_tail.dtype == torch.bfloat16
+            and ctx.kpool_tail.dtype in (torch.bfloat16, torch.float32)
         )
         kpool_query_lens = _kpool_update_query_lens(ctx, num_tokens) if uses_compressed_tail else None
         query_lens_device = getattr(ctx, "kpool_query_lens_device", None)
@@ -1401,10 +1726,12 @@ class Glm5NextIndexer(nn.Module):
         kpool_kv_lens = ctx.actual_seq_kv.reshape(-1).to(torch.int64)
         if kpool_query_lens is not None:
             kpool_block_table, kpool_kv_lens = _kpool_logical_rows(
-                kpool_block_table,
-                kpool_kv_lens,
-                kpool_query_lens,
-                query_lens_device,
+                kpool_block_table, kpool_kv_lens, kpool_query_lens, query_lens_device
+            )
+            if ctx.kpool_tail_read_indices is None or ctx.kpool_tail_write_indices is None:
+                raise RuntimeError("compressed kPool requires linear-state read/write indices")
+            kpool_tail_read_indices, kpool_tail_write_indices = _kpool_logical_state_indices(
+                ctx.kpool_tail_read_indices, ctx.kpool_tail_write_indices, kpool_query_lens, query_lens_device
             )
         # Shard-aware index cache (kv_split_size > 1 under CP): the write below
         # needs a page table expanded to one column per physical pool page,
@@ -1444,16 +1771,19 @@ class Glm5NextIndexer(nn.Module):
             # a table it immediately discards -- and the ctx stubs of the
             # non-compressed structural tests carry no localize hook.
             pool_write_block_table = ctx.localize_pool_block_table(kpool_block_table)
-            raw_k, gate_scores = self.get_kpool_states(hidden_states, key)
-            if uses_compressed_tail:
-                if ctx.kpool_tail_read_indices is None or ctx.kpool_tail_write_indices is None:
-                    raise RuntimeError("compressed kPool requires linear-state read/write indices")
-                kpool_tail_read_indices, kpool_tail_write_indices = _kpool_logical_state_indices(
-                    ctx.kpool_tail_read_indices,
-                    ctx.kpool_tail_write_indices,
-                    kpool_query_lens,
-                    query_lens_device,
+            if uses_compressed_tail and ctx.kpool_tail.dtype == torch.float32:
+                kpool_norm_weight, kpool_norm_bias, kpool_ape = self._kpool_fp32_parameters()
+                raw_k = F.layer_norm(
+                    key.float(),
+                    (self.head_dim,),
+                    kpool_norm_weight,
+                    kpool_norm_bias,
+                    self.k_norm.eps,
                 )
+                gate_scores = F.linear(hidden_states, self.index_kpool_compress_gate)
+            else:
+                raw_k, gate_scores = self.get_kpool_states(hidden_states, key)
+            if uses_compressed_tail:
                 slot_mapping = ctx.slot_mapping
                 if (
                     slot_mapping is not None
@@ -1475,49 +1805,42 @@ class Glm5NextIndexer(nn.Module):
                 # also excludes padding-slot and speculative-placeholder
                 # rows, which must not reach the tail on a plain launch.
                 kpool_tail_valid_rows = attention_mask.to(torch.bool) if ctx.has_kv_shard else kpool_valid_rows
-                triton_query_len = _compact_kpool_triton_query_len(kpool_query_lens, self.index_kpool)
-                # Decode/spec-verify resolves read/write to the same tensor. A
-                # distinct prefix-restore destination needs the torch path's
-                # explicit old-tail snapshot and copy semantics.
-                use_triton_update = (
-                    self._compact_kpool_model_compatible
-                    and ctx.kpool_cache_triton_compatible
-                    and triton_query_len is not None
-                    and kpool_tail_read_indices is kpool_tail_write_indices
-                    and ctx.kpool_tail.shape[2] >= self.index_kpool + triton_query_len - 1
-                )
-                if use_triton_update:
-                    self._update_compact_kpool(
-                        raw_k.contiguous(),
-                        gate_scores.contiguous(),
-                        kpool_valid_rows.contiguous(),
-                        kpool_tail_valid_rows.contiguous(),
-                        positions.contiguous(),
-                        ctx.index_cache,
-                        ctx.kpool_tail,
-                        kpool_tail_write_indices.contiguous(),
-                        pool_write_block_table.contiguous(),
-                        triton_query_len,
-                        self.index_kpool_compress_ape,
-                        self.index_kpool,
-                    )
-                else:
-                    update_compressed_kpool(
-                        raw_k,
-                        gate_scores,
-                        kpool_valid_rows,
-                        kpool_tail_valid_rows,
-                        positions,
-                        ctx.index_cache,
+                fused_states = None
+                if ctx.kpool_tail.dtype == torch.float32 and (
+                    in_acl_graph() or _kpool_attention_mask_all_valid(attention_mask)
+                ):
+                    fused_states = prepare_fused_kpool_states(
+                        hidden_states,
+                        self.wk.weight,
+                        self.index_kpool_compress_gate,
+                        kpool_ape,
+                        kpool_norm_weight,
+                        kpool_norm_bias,
                         ctx.kpool_tail,
                         kpool_tail_read_indices,
-                        kpool_tail_write_indices,
-                        pool_write_block_table,
+                        positions,
                         kpool_query_lens,
-                        self.index_kpool_compress_ape,
                         self.index_kpool,
-                        graph_mode=in_acl_graph(),
+                        self.k_norm.eps,
+                        valid_rows=attention_mask if in_acl_graph() else None,
                     )
+                update_compressed_kpool(
+                    raw_k,
+                    gate_scores,
+                    kpool_valid_rows,
+                    kpool_tail_valid_rows,
+                    positions,
+                    ctx.index_cache,
+                    ctx.kpool_tail,
+                    kpool_tail_read_indices,
+                    kpool_tail_write_indices,
+                    pool_write_block_table,
+                    kpool_query_lens,
+                    self.index_kpool_compress_ape,
+                    self.index_kpool,
+                    graph_mode=in_acl_graph(),
+                    fused_states=fused_states,
+                )
                 pool_cache = ctx.index_cache
                 if ctx.has_kv_shard:
                     # Refresh the read view after the write above: in sharded
@@ -1563,36 +1886,48 @@ class Glm5NextIndexer(nn.Module):
             q_lens = _current_q_seq_lens(num_seqs, num_tokens)
         max_q = max(q_lens)
         is_varlen = max_q * num_seqs != num_tokens
-        if not is_varlen:
-            # Uniform per-sequence lengths (single sequence, packed
-            # one-token decode, equal-length batch): a plain view is exact
-            # and allocation-free — the decode hot path stays untouched.
-            qr_bsd = qr.view(num_seqs, max_q, -1)
-            hidden_bsd = hidden_states.view(num_seqs, max_q, -1)
-            mask_bsd = attention_mask.view(num_seqs, max_q)
-            weights_bsd = weights.view(num_seqs, max_q, self.n_heads)
-            positions_bsd = positions.view(num_seqs, max_q)
-        else:
-            # Varlen batch (unequal prompts prefilled together): the engine
-            # flattens the batch to [1, T, D]; scatter tokens to a padded
-            # [num_seqs, max_q, ...] layout by the real sequence boundaries
-            # and mask the pad rows; the top-k rows are gathered back to the
-            # flat [T, ...] order below.
-            starts = [0]
-            for seq_len_i in q_lens[:-1]:
-                starts.append(starts[-1] + seq_len_i)
-            device = qr.device
-            starts_t = torch.tensor(starts, device=device, dtype=torch.int64)
-            lens_t = torch.tensor(q_lens, device=device, dtype=torch.int64)
-            q_offsets = torch.arange(max_q, device=device, dtype=torch.int64)
-            src = starts_t[:, None] + q_offsets[None, :]
-            valid = q_offsets[None, :] < lens_t[:, None]
-            src_flat = src.clamp(max=num_tokens - 1).reshape(-1)
-            qr_bsd = qr.index_select(0, src_flat).view(num_seqs, max_q, -1)
-            hidden_bsd = hidden_states.reshape(num_tokens, -1).index_select(0, src_flat).view(num_seqs, max_q, -1)
-            mask_bsd = attention_mask.reshape(-1).index_select(0, src_flat).view(num_seqs, max_q) & valid
-            weights_bsd = weights.reshape(num_tokens, self.n_heads).index_select(0, src_flat).view(num_seqs, max_q, -1)
-            positions_bsd = positions.reshape(-1).index_select(0, src_flat).view(num_seqs, max_q)
+        partition_queries = (
+            query_rows is not None and not in_acl_graph() and (not ctx.has_kv_shard or cp_index_write_replicated())
+        )
+        # A subset of an all-valid source mask remains all-valid. Reuse that
+        # proof across layers instead of synchronizing each CP query slice.
+        attention_mask_all_valid = None
+        if pool_cache is not None and not in_acl_graph() and (partition_queries or not is_varlen):
+            if _kpool_attention_mask_all_valid(attention_mask):
+                attention_mask_all_valid = True
+        if not partition_queries:
+            if not is_varlen:
+                # Uniform per-sequence lengths (single sequence, packed
+                # one-token decode, equal-length batch): a plain view is exact
+                # and allocation-free — the decode hot path stays untouched.
+                qr_bsd = qr.view(num_seqs, max_q, -1)
+                hidden_bsd = hidden_states.view(num_seqs, max_q, -1)
+                mask_bsd = attention_mask.view(num_seqs, max_q)
+                weights_bsd = weights.view(num_seqs, max_q, self.n_heads)
+                positions_bsd = positions.view(num_seqs, max_q)
+            else:
+                # Varlen batch (unequal prompts prefilled together): the engine
+                # flattens the batch to [1, T, D]; scatter tokens to a padded
+                # [num_seqs, max_q, ...] layout by the real sequence boundaries
+                # and mask the pad rows; the top-k rows are gathered back to the
+                # flat [T, ...] order below.
+                starts = [0]
+                for seq_len_i in q_lens[:-1]:
+                    starts.append(starts[-1] + seq_len_i)
+                device = qr.device
+                starts_t = torch.tensor(starts, device=device, dtype=torch.int64)
+                lens_t = torch.tensor(q_lens, device=device, dtype=torch.int64)
+                q_offsets = torch.arange(max_q, device=device, dtype=torch.int64)
+                src = starts_t[:, None] + q_offsets[None, :]
+                valid = q_offsets[None, :] < lens_t[:, None]
+                src_flat = src.clamp(max=num_tokens - 1).reshape(-1)
+                qr_bsd = qr.index_select(0, src_flat).view(num_seqs, max_q, -1)
+                hidden_bsd = hidden_states.reshape(num_tokens, -1).index_select(0, src_flat).view(num_seqs, max_q, -1)
+                mask_bsd = attention_mask.reshape(-1).index_select(0, src_flat).view(num_seqs, max_q) & valid
+                weights_bsd = (
+                    weights.reshape(num_tokens, self.n_heads).index_select(0, src_flat).view(num_seqs, max_q, -1)
+                )
+                positions_bsd = positions.reshape(-1).index_select(0, src_flat).view(num_seqs, max_q)
 
         if in_acl_graph():
             token_page_size = (
@@ -1600,7 +1935,7 @@ class Glm5NextIndexer(nn.Module):
             )
             kv_len = ctx.block_table.shape[1] * token_page_size
         elif pool_cache is not None:
-            kv_len = int(kpool_kv_lens.max().item())
+            kv_len = _kpool_max_kv_len(kpool_kv_lens)
         else:
             kv_len = packed_history.shape[1]
         if pool_cache is not None:
@@ -1612,99 +1947,105 @@ class Glm5NextIndexer(nn.Module):
         else:
             key_valid = torch.arange(kv_len, device=packed_history.device)[None, :] < logical_kv_lens[:, None]
             kv_seq_lens = None
-        alpha_active = (
-            query_rows is not None
-            and _INDEXER_CP_QUERY_PARTITION
-            and not in_acl_graph()
-            and (not ctx.has_kv_shard or cp_index_write_replicated())
-            and num_seqs == 1
-            and not is_varlen
-        )
-        if alpha_active:
-            # The alpha plan: score only this rank's real CP query rows. The pool
-            # write above ran on the full merged stream; the query side is
-            # row-independent (bit-exact on the non-fused path), so a row
-            # subset with its true global positions selects the same top-k.
-            # Scatter the rows back into the full-layout tensor so every
-            # downstream consumer (backend row select, cp_shard_rows, the
-            # shared-layer merge) keeps its exact legacy contract.
-            # Under kv_split > 1 the DEFAULT replicated write mode keeps the
-            # index cache a full per-rank replica read through per-sequence
-            # page-expanded tables (materialized_block_table is [num_seqs,
-            # blocks * kv_split]; the fused path broadcasts it per row), so
-            # the query-side slice stays exact there too. The non-default
-            # sharded mode (cross-rank reconstructed reads), acl_graph
-            # capture, varlen batches and non-uniform query spans fall back
-            # to the full stream.
-            rows = query_rows.to(device=qr_bsd.device, dtype=torch.long)
-            rows = rows[rows < num_tokens]  # bucket padding beyond the spans keeps -1
-            if rows.numel() == 0:
-                topk_indices = torch.full(
-                    (num_tokens, 1, self.topk_output_width), -1, dtype=torch.int32, device=qr_bsd.device
+        if partition_queries:
+            context = get_forward_context_or_none()
+            cp_context = context.cp_context if context is not None else None
+            if (
+                cp_context is not None
+                and query_rows.numel() >= 128
+                and cp_context.q_cu_seqlens[-1] == query_rows.numel()
+                and attention_mask_all_valid
+                and pool_cache is not None
+                and pool_cache.dtype == qr.dtype
+                and self.index_kpool_always_select_tail
+                and not self._fused_kpool_disabled
+            ):
+                return self._select_topk_fused_cp_paged(
+                    qr,
+                    weights,
+                    positions,
+                    query_rows,
+                    pool_cache,
+                    pool_read_block_table,
+                    cp_context,
+                    full_num_tokens,
+                    local_output=cp_local_output,
                 )
-                if num_tokens < full_num_tokens:
-                    topk_indices = F.pad(topk_indices, (0, 0, 0, 0, 0, full_num_tokens - num_tokens), value=-1)
-                return topk_indices
-            # Full-M wq_b projection, sliced afterwards: select_topk consumes
-            # it via projected_q so the sliced batch reuses these exact bits.
-            q_full = self.wq_b(qr_bsd)
-            q_sub = q_full[:, rows]
-            select_q = q_sub
-            select_hidden = hidden_bsd[:, rows]
-            # All sliced rows belong to one causal batch, so a uniform mask
-            # reproduces the full-stream mask rows for the subset.
-            select_mask = torch.ones(1, rows.numel(), dtype=mask_bsd.dtype, device=mask_bsd.device)
-            select_weights = weights_bsd[:, rows]
-            select_positions = positions_bsd[:, rows]
-            select_kv_seq_lens = kv_seq_lens
-            if rows.numel() == 1:
-                # A single row enters the fused path's query_len == 1 branch,
-                # which reads visibility from kv_seq_lens instead of the
-                # per-row positions: pass the row's own causal length.
-                select_kv_seq_lens = (select_positions.reshape(-1) + 1).to(torch.int32)
-            select_projected_q = q_sub
-        else:
-            select_q = qr_bsd
-            select_hidden = hidden_bsd
-            select_mask = mask_bsd
-            select_weights = weights_bsd
-            select_positions = positions_bsd
-            select_kv_seq_lens = kv_seq_lens
-            select_projected_q = None
-        # One keyword table for both paths so the alpha branch cannot drift
-        # from the full-stream semantics (CP only runs in multi-card
-        # prefill, which single-card regression does not cover).
+            # A CP shard may cross request boundaries. Score its rows against
+            # each request's own history, retaining the original causal positions.
+            rows = query_rows.to(device=qr.device, dtype=torch.long)
+            sequence_query_rows = _kpool_query_rows_by_sequence(rows, q_lens, num_tokens)
+            scattered = torch.full(
+                (full_num_tokens, 1, self.topk_output_width), -1, dtype=torch.int32, device=qr.device
+            )
+            for sequence, sequence_rows in enumerate(sequence_query_rows):
+                if sequence_rows.numel() == 0:
+                    continue
+                select_qr = qr.reshape(num_tokens, -1).index_select(0, sequence_rows).unsqueeze(0)
+                select_q = self.wq_b(select_qr)
+                select_hidden = hidden_states.reshape(num_tokens, -1).index_select(0, sequence_rows).unsqueeze(0)
+                select_mask = attention_mask.reshape(-1).index_select(0, sequence_rows).unsqueeze(0)
+                select_weights = weights.reshape(num_tokens, self.n_heads).index_select(0, sequence_rows).unsqueeze(0)
+                select_positions = positions.reshape(-1).index_select(0, sequence_rows).unsqueeze(0)
+                select_kv_seq_lens = kv_seq_lens[sequence : sequence + 1] if kv_seq_lens is not None else None
+                if sequence_rows.numel() == 1:
+                    # The fused one-query route reads causal visibility from
+                    # kv_seq_lens rather than query_positions.
+                    select_kv_seq_lens = (select_positions.reshape(-1) + 1).to(torch.int32)
+                select_table = (
+                    pool_read_block_table[sequence : sequence + 1] if pool_read_block_table is not None else None
+                )
+                query_table = (
+                    pool_query_block_table.index_select(0, sequence_rows)
+                    if pool_query_block_table is not None and pool_query_block_table.shape[0] >= num_tokens
+                    else select_table
+                )
+                selected = self.select_topk(
+                    select_q,
+                    select_hidden,
+                    select_mask,
+                    kv_len=kv_len,
+                    current_length=kv_len,
+                    packed_states=packed_history[sequence : sequence + 1] if packed_history is not None else None,
+                    projected_weights=select_weights,
+                    projected_q=select_q,
+                    key_valid=key_valid[sequence : sequence + 1] if key_valid is not None else None,
+                    kv_seq_lens=select_kv_seq_lens,
+                    pool_cache=pool_cache,
+                    pool_block_table=select_table,
+                    query_positions=select_positions,
+                    pool_query_block_table=query_table,
+                    append_unscored_tail=uses_compressed_tail and self.index_kpool_always_select_tail,
+                    attention_mask_all_valid=attention_mask_all_valid,
+                )
+                scattered.index_copy_(0, sequence_rows, selected.reshape(sequence_rows.numel(), 1, -1).to(torch.int32))
+            if cp_local_output:
+                return cp_shard_rows(scattered.reshape(full_num_tokens, -1), cp_context).unsqueeze(1)
+            return scattered
         topk_indices = self.select_topk(
-            select_q,
-            select_hidden,
-            select_mask,
+            qr_bsd,
+            hidden_bsd,
+            mask_bsd,
             kv_len=kv_len,
             current_length=kv_len,
             packed_states=packed_history,
-            projected_weights=select_weights,
-            projected_q=select_projected_q,
+            projected_weights=weights_bsd,
             key_valid=key_valid,
-            kv_seq_lens=select_kv_seq_lens,
+            kv_seq_lens=kv_seq_lens,
             pool_cache=pool_cache,
             pool_block_table=pool_read_block_table,
-            query_positions=select_positions,
+            query_positions=positions_bsd,
             pool_query_block_table=pool_query_block_table,
             append_unscored_tail=uses_compressed_tail and self.index_kpool_always_select_tail,
+            attention_mask_all_valid=attention_mask_all_valid,
         )
-        if alpha_active:
-            # [1, n_real, W] -> scatter into a -1-filled full-layout tensor
-            # (padding rows carry -1 exactly like the legacy padded path).
-            topk_indices = topk_indices.reshape(rows.numel(), 1, -1).to(torch.int32)
-            scattered = torch.full(
-                (num_tokens, 1, topk_indices.shape[-1]), -1, dtype=torch.int32, device=topk_indices.device
-            )
-            scattered[rows] = topk_indices
-            topk_indices = scattered
         if is_varlen:
             topk_indices = topk_indices[valid]
         topk_indices = topk_indices.reshape(num_tokens, 1, -1).to(torch.int32)
         if num_tokens < full_num_tokens:
             topk_indices = F.pad(topk_indices, (0, 0, 0, 0, 0, full_num_tokens - num_tokens), value=-1)
+        if cp_local_output:
+            return cp_shard_rows(topk_indices.reshape(full_num_tokens, -1), cp_context).unsqueeze(1)
         return topk_indices
 
 
@@ -1860,7 +2201,7 @@ class Glm5NextMlaAttention(Attention):
             self.indexer.process_weights_after_loading()
 
     def _project_qkv_a(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Reuse the shared-input Q/KV-A linear layout used by vLLM-Ascend."""
+        """Reuse the shared-input Q/KV-A linear layout used by va."""
         # W8A8 can't fuse: each QLinear owns a per-tensor act scale and a repacked
         # int8 weight, so only the float path cats into the single GEMM below.
         if self._qkv_a_weight is None:
@@ -1886,12 +2227,9 @@ class Glm5NextMlaAttention(Attention):
         wait_for_layer_load(self.layer_id)
         forward_context = get_forward_context()
         cp_context = getattr(forward_context, "cp_context", None)
-        # CP keeps the model-side row layout identical to ``cp_size == 1``:
-        # merge to global order, project, index and top-k on the complete
-        # logical stream, then reshard the layer output. Only the backend's
-        # sparse attention partitions the query rows (always, under CP);
-        # because that happens after every projection, the GEMM batch shape
-        # -- and so every projection's bits -- stays exactly the legacy one.
+        # Cache and indexer inputs retain global sequence order. Query-only
+        # projections below consume this rank's padded rows so CP does not
+        # repeat the peer ranks' Q-B and absorbed-Q matrix multiplications.
         if cp_context is not None:
             hidden_states = cp_merge_rows(
                 hidden_states.reshape(-1, self.hidden_size),
@@ -1907,13 +2245,10 @@ class Glm5NextMlaAttention(Attention):
                 dtype=torch.bool,
                 device=hidden_states.device,
             )
-            # Only shared-indexer layers consume top-k rows produced on the
-            # preceding CP-sharded layer; full indexers compute their own rows.
-            if self.indexer is None and prev_topk_indices is not None:
-                prev_topk_indices = cp_merge_rows(
-                    prev_topk_indices.reshape(prev_topk_indices.shape[0], -1),
-                    cp_context,
-                )
+            # CP merge removes padding; the new mask needs no device validity read.
+            mask_key = (_kpool_attention_mask_all_valid, attention_mask.shape)
+            forward_context.layer_shared_cache[mask_key] = True
+            # Shared indexers retain the preceding layer's padded local rows.
 
         num_tokens = hidden_states.shape[0] * hidden_states.shape[1]
         hidden = hidden_states.view(num_tokens, -1)
@@ -1923,18 +2258,31 @@ class Glm5NextMlaAttention(Attention):
         topk = None
         if self.indexer is not None:
             ctx = backend.mla_index_context(self)
-            query_rows = (
-                cp_real_query_rows(cp_context) if _INDEXER_CP_QUERY_PARTITION and cp_context is not None else None
-            )
+            query_rows = None
+            if cp_context is not None:
+                query_key = (cp_real_query_rows, "glm5_next_indexer")
+                if query_key not in forward_context.layer_shared_cache:
+                    forward_context.layer_shared_cache[query_key] = cp_real_query_rows(cp_context)
+                query_rows = forward_context.layer_shared_cache[query_key]
             topk = self.indexer.select_qli(
-                hidden_states, q_c, position_ids, attention_mask, ctx, self, backend, query_rows=query_rows
+                hidden_states,
+                q_c,
+                position_ids,
+                attention_mask,
+                ctx,
+                self,
+                backend,
+                query_rows=query_rows,
+                cp_local_output=cp_context is not None,
             )
         else:
             if prev_topk_indices is None:
                 raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
-            topk = prev_topk_indices.reshape(num_tokens, 1, -1).to(torch.int32)
+            topk_tokens = cp_context.total_local if cp_context is not None else num_tokens
+            topk = prev_topk_indices.reshape(topk_tokens, 1, -1).to(torch.int32)
 
-        q = self.q_b_proj(q_c).view(num_tokens, self.num_heads_local, self.qk_head_dim)
+        q_input = cp_shard_rows(q_c, cp_context) if cp_context is not None else q_c
+        q = self.q_b_proj(q_input).view(-1, self.num_heads_local, self.qk_head_dim)
         q_nope, q_rope = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         q_latent = kernels.batch_matmul_transpose(q_nope, self.W_UK)
 
@@ -1946,18 +2294,27 @@ class Glm5NextMlaAttention(Attention):
         k_latent_3d = k_latent.view(num_tokens, 1, self.kv_lora_rank)
         k_pe = None
 
-        attn_out = backend.execute_mla(q_latent, q_pe, k_latent_3d, k_pe, self, topk=topk)
-        if cp_context is not None:
-            attn_out = cp_shard_rows(
-                attn_out.reshape(num_tokens, self.num_heads_local, self.kv_lora_rank),
-                cp_context,
+        if cp_context is None:
+            attn_out = backend.execute_mla(q_latent, q_pe, k_latent_3d, k_pe, self, topk=topk)
+        else:
+            # The backend already computes only this rank's real query rows.
+            # Keep its padded local output instead of scattering to a global
+            # tensor and immediately selecting the same local rows again.
+            attn_out = backend.execute_mla(
+                q_latent,
+                q_pe,
+                k_latent_3d,
+                k_pe,
+                self,
+                topk=topk,
+                cp_local_output=True,
+                cp_local_query=True,
+                cp_local_topk=True,
             )
         local_num_tokens = attn_out.shape[0]
         v_full = kernels.batch_matmul_transpose(attn_out, self.W_UV)
         v_full = v_full.reshape(local_num_tokens, self.num_heads_local * self.v_head_dim)
         o = self.o_proj(v_full)
-        if cp_context is not None:
-            topk = cp_shard_rows(topk.reshape(num_tokens, -1), cp_context).view(cp_context.total_local, 1, -1)
         if output_layout is not None:
             # Zero padding before reduce-scatter. The all-reduce path below
             # must zero afterwards: the reduction itself writes into padding.
@@ -1974,6 +2331,13 @@ class Glm5NextMlaAttention(Attention):
 # ---------------------------------------------------------------------------
 # MLP (dense + MoE)
 # ---------------------------------------------------------------------------
+def _glm5_next_swiglu(gate_up: torch.Tensor, limit: float) -> torch.Tensor:
+    """Use the fused clipped SwiGLU arithmetic of the Ascend reference."""
+    if gate_up.device.type == "npu":
+        return kernels.clipped_swiglu(gate_up, limit)
+    return clamped_silu_and_mul_fp32(gate_up, limit)
+
+
 class Glm5NextMLP(nn.Module):
     def __init__(
         self,
@@ -1983,9 +2347,11 @@ class Glm5NextMLP(nn.Module):
         device: torch.device,
         skip_tp_reduce: bool = False,
         tp_override: int | None = None,
+        fused_quantization: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
+        self.fused_quantization = fused_quantization
         self.skip_tp_reduce = skip_tp_reduce
         self.swiglu_limit = cfg.swiglu_limit
         # TP: column-parallel SwiGLU (gate_up sharded on the intermediate dim)
@@ -2027,12 +2393,29 @@ class Glm5NextMLP(nn.Module):
         _call_process_weights_after_loading(self.down_proj)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up = self.gate_up_proj(x)
-        gate, up = gate_up.chunk(2, dim=-1)
-        # GLM-5.3-Flash SwiGLU clamp (matches HF Glm5NextTextMLP).
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        out = self.down_proj(F.silu(gate) * up)
+        if (
+            self.fused_quantization
+            and x.device.type == "npu"
+            and self.gate_up_proj.use_w8a8
+            and self.down_proj.use_w8a8
+            and self.gate_up_proj.kind == self.down_proj.kind == "dynamic"
+        ):
+            quantized, scales = kernels.dynamic_quant(x.reshape(-1, x.shape[-1]))
+            accumulated = self.gate_up_proj.forward_accumulated(quantized)
+            quantized, scales = kernels.dequant_swiglu_quant(
+                accumulated,
+                self.gate_up_proj.weight_scale.float(),
+                scales,
+                swiglu_mode=1,
+                clamp_limit=self.swiglu_limit,
+                glu_alpha=1.0,
+                glu_bias=0.0,
+            )
+            out = self.down_proj.forward_quantized(quantized, scales)
+            out = out.reshape(*x.shape[:-1], out.shape[-1])
+        else:
+            gate_up = self.gate_up_proj(x)
+            out = self.down_proj(_glm5_next_swiglu(gate_up, self.swiglu_limit))
         if self.tp_size > 1 and not self.skip_tp_reduce:
             distributed.all_reduce_(out)
         return out
@@ -2100,11 +2483,7 @@ class Glm5NextExperts(nn.Module):
             expert_idx = expert_idx[0]
             top_k_pos, token_idx = torch.where(mask[expert_idx])
             gate_up = F.linear(hidden_states[token_idx], self.gate_up_proj[expert_idx])
-            gate, up = gate_up.chunk(2, dim=-1)
-            # GLM-5.3-Flash SwiGLU clamp (matches HF Glm5NextTextExperts).
-            gate = gate.clamp(min=None, max=self.swiglu_limit)
-            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-            current = F.linear(F.silu(gate) * up, self.down_proj[expert_idx])
+            current = F.linear(clamped_silu_and_mul(gate_up, self.swiglu_limit), self.down_proj[expert_idx])
             current = current * top_k_weights[token_idx, top_k_pos, None]
             final_f32[token_idx, top_k_pos] += current.float()
         return final_f32.sum(1).to(hidden_states.dtype)
@@ -2148,14 +2527,12 @@ class Glm5NextExperts(nn.Module):
             gate_up_w.transpose(1, 2),
         ).squeeze(1)  # [N, 2*inter_dim]
 
-        gate, up = gate_up.chunk(2, dim=-1)
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        activated = clamped_silu_and_mul(gate_up, self.swiglu_limit)
 
         # Batched down projection.
         # [N, 1, inter_dim] × [N, inter_dim, hidden] → [N, 1, hidden]
         current = torch.bmm(
-            (F.silu(gate) * up).unsqueeze(1),
+            activated.unsqueeze(1),
             down_w.transpose(1, 2),
         ).squeeze(1)  # [N, hidden]
 
@@ -2175,7 +2552,7 @@ def _eplv2_comm_policy(cfg: Glm5NextConfig) -> Eplv2CommPolicy | None:
         cfg.num_experts_per_tok,
         int(os.getenv("HCCL_BUFFSIZE", "200")),
         cfg.eplv2_mc2_max_tokens_per_rank,
-        cfg.eplv2_comm_mode,
+        mega_moe_capacity=cfg.mega_moe_num_max_tokens_per_rank if cfg.enable_mega_moe else 0,
     )
 
 
@@ -2187,11 +2564,27 @@ def _select_eplv2_backend(
     return policy.select(dispatch_tokens, graph=graph), graph
 
 
-def _pcp_dp_dispatch_rows(cfg: Glm5NextConfig, counts: object) -> int:
-    """EP capacity shared by every DP rank, including zigzag-padded PCP shards."""
-    if counts is None or len(counts) != cfg.dp_size or any(count <= 0 for count in counts):
-        raise ValueError("DP/PCP EPLv2 requires positive global execution counts")
-    return (2 * max(counts) + cfg.tp_size - 1) // cfg.tp_size
+def _pcp_dp_dispatch_rows(cfg: Glm5NextConfig, counts: object, hidden: torch.Tensor) -> int:
+    """Exchange actual PCP shard lengths once per forward, including dummy ranks."""
+    if counts is None or len(counts) != cfg.dp_size or any(count < 0 for count in counts):
+        raise ValueError("DP/PCP EPLv2 requires non-negative global execution counts")
+    context = get_forward_context_or_none()
+    cache = context.layer_shared_cache
+    host_group = cache.get((_pcp_dp_dispatch_rows, "host_group"))
+    key = ("glm5_next_pcp_dispatch_rows", cfg.ep_size, cfg.tp_size, host_group)
+    if key not in cache:
+        rows = max(1, (hidden.numel() // hidden.shape[-1] + cfg.tp_size - 1) // cfg.tp_size)
+        if host_group is not None:
+            # Capacity is host shape metadata. Keep its exchange independent
+            # of the previous overlapped forward's NPU compute/HCCL streams.
+            local_rows = torch.tensor([rows], dtype=torch.int64)
+            dist.all_reduce(local_rows, op=dist.ReduceOp.MAX, group=host_group)
+            cache[key] = int(local_rows.item())
+        else:
+            local_rows = torch.tensor([rows], dtype=torch.int64, device=hidden.device)
+            ep_rows = distributed.all_gather(local_rows, 0, cfg.ep_size, "moe_ep")
+            cache[key] = max(ep_rows.cpu().tolist())
+    return cache[key]
 
 
 def _eplv2_token_layout(
@@ -2211,10 +2604,9 @@ def _eplv2_token_layout(
             cfg.cp_rank,
         ):
             raise ValueError("GLM EPLv2 PCP requires a matching prefill shard on every PCP rank")
-        # InputBatch counts describe global (pre-PCP) rows. Zigzag padding can
-        # make one local shard as large as twice that count; DP must share one
-        # EP capacity. A single DP group already has equal local lengths.
-        dispatch_rows = _pcp_dp_dispatch_rows(cfg, counts) if cfg.dp_size > 1 else None
+        # Pre-PCP token counts do not describe the local padded shard. Share
+        # its actual capacity before any layer chooses an EP transport.
+        dispatch_rows = _pcp_dp_dispatch_rows(cfg, counts, hidden) if cfg.dp_size > 1 else None
         layout = TokenParallelLayout(rows, cfg.tp_size, cfg.tp_rank, dispatch_rows=dispatch_rows)
         mask = cp_context.shard_valid_mask
     else:
@@ -2231,7 +2623,7 @@ def _eplv2_token_layout(
                 rows,
                 cfg.tp_size,
                 cfg.tp_rank,
-                dispatch_rows=_pcp_dp_dispatch_rows(cfg, counts),
+                dispatch_rows=_pcp_dp_dispatch_rows(cfg, counts, hidden),
             )
             mask = torch.zeros(rows, dtype=torch.bool, device=hidden.device)
         else:
@@ -2250,7 +2642,7 @@ def _eplv2_token_layout(
     return replace(layout, routed_backend=backend), layout.shard(mask).to(torch.bool)
 
 
-class Glm5NextMoE(nn.Module):
+class Glm5NextMoE(MoECore, nn.Module):
     def __init__(
         self,
         cfg: Glm5NextConfig,
@@ -2279,6 +2671,12 @@ class Glm5NextMoE(nn.Module):
         assert self.moe_inter % tp == 0, f"moe_intermediate_size {self.moe_inter} not divisible by tp {tp}"
         self.inter_local = self.moe_inter // tp
         self.use_w8a8: bool = False  # set in load_weights via probe_quant
+        if cfg.enable_mega_moe:
+            if dtype != torch.bfloat16 or cfg.mega_moe_context.device != device:
+                raise ValueError("GLM MegaMoE requires BF16 hidden states and a context on the model device")
+            self.register_buffer("mega_moe_context", cfg.mega_moe_context, persistent=False)
+            self.register_buffer("mega_moe_w13_scale", None, persistent=False)
+            self.register_buffer("mega_moe_w2_scale", None, persistent=False)
 
         self.gate = nn.Linear(cfg.hidden_size, cfg.n_routed_experts, bias=False, dtype=torch.float32, device=device)
         self.register_buffer(
@@ -2305,12 +2703,15 @@ class Glm5NextMoE(nn.Module):
             device,
             skip_tp_reduce=True,
             tp_override=cfg.moe_tp_size if cfg.expert_parallel_degree == 2 else None,
+            fused_quantization=True,
         )
 
     def process_weights_after_loading(self) -> None:
         """W8A8: transpose + NZ-format expert weights (ported from DeepseekV3MoE).
         bf16: no-op on int8 expert weights, only shared experts processed."""
         if not self.use_w8a8:
+            if self.cfg.enable_mega_moe:
+                raise ValueError("GLM MegaMoE requires W8A8 expert weights")
             # bf16 branch: int8 experts not loaded, leave untouched; shared goes through its own process
             _call_process_weights_after_loading(self.shared_experts)
             return
@@ -2335,39 +2736,29 @@ class Glm5NextMoE(nn.Module):
         self.experts_w13_offset.data = self.experts_w13_offset.data.view(self.num_local_experts, -1).contiguous()
         self.experts_w2_scale.data = self.experts_w2_scale.data.view(self.num_local_experts, -1).contiguous()
         self.experts_w2_offset.data = self.experts_w2_offset.data.view(self.num_local_experts, -1).contiguous()
+        if self.cfg.enable_mega_moe:
+            # W13 scales load as FP32. W2 scales retain the ordinary GMM2's
+            # BF16 loading-rounding before promotion to FP32 for encoding.
+            self.mega_moe_w13_scale = kernels.encode_mega_moe_scale(self.experts_w13_scale, self.experts_w13_offset)
+            self.mega_moe_w2_scale = kernels.encode_mega_moe_scale(
+                self.experts_w2_scale.float(), self.experts_w2_offset
+            )
         _call_process_weights_after_loading(self.shared_experts)
         if self.cfg.expert_parallel_degree == 2:
             # Resolve the communication name before graph capture, not on replay.
             self._ep_dispatch_group_info = distributed.moe_ep_hccl_info(self.gate.weight.device)
             if self._ep_dispatch_group_info[1:] != (self.cfg.ep_rank, self.cfg.ep_size):
                 raise ValueError("GLM EPLv2 process group does not match the configured expert rank group")
-            if self.cfg.eplv2_shared_overlap and self.gate.weight.device.type in ("npu", "privateuseone"):
+            if self.cfg.eplv2_shared_overlap and self.gate.weight.device.type == "npu":
                 self._shared_stream = shared_expert_stream(self.gate.weight.device)
 
-    def _topk(self, hidden_states: torch.Tensor):
-        cfg = self.cfg
-        hidden_states = hidden_states.view(-1, cfg.hidden_size)
-        router_logits = F.linear(hidden_states.float(), self.gate.weight.float())
-        scores = router_logits.sigmoid()
-        scores_for_choice = scores + self.e_score_correction_bias
-        group_scores = (
-            scores_for_choice.view(-1, cfg.n_group, cfg.n_routed_experts // cfg.n_group).topk(2, dim=-1)[0].sum(dim=-1)
-        )
-        group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1, sorted=False)[1]
-        group_mask = torch.zeros_like(group_scores)
-        group_mask.scatter_(1, group_idx, 1)
-        score_mask = (
-            group_mask.unsqueeze(-1)
-            .expand(-1, cfg.n_group, cfg.n_routed_experts // cfg.n_group)
-            .reshape(-1, cfg.n_routed_experts)
-        )
-        scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
-        topk_indices = torch.topk(scores_for_choice, k=cfg.num_experts_per_tok, dim=-1, sorted=False)[1]
-        topk_weights = scores.gather(1, topk_indices)
-        if cfg.norm_topk_prob:
-            topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
-        topk_weights = topk_weights * cfg.routed_scaling_factor
-        return router_logits, topk_weights, topk_indices
+    @property
+    def _ep_w2_scale(self) -> torch.Tensor:
+        return self.experts_w2_scale
+
+    @property
+    def _swiglu_limit(self) -> float:
+        return self.cfg.swiglu_limit
 
     def forward(
         self,
@@ -2461,75 +2852,12 @@ class Glm5NextMoE(nn.Module):
             out = cp_shard_rows(out, cp_context)
         return out.to(hidden_states.dtype).view(*orig_shape)
 
-    def _route_ep(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Match the FP32 router in _forward_w8a8 without changing expert inputs.
-        # Apply routed_scaling once after expert computation.
-        return kernels.moe_gate_routing(
-            self.gate(hidden.float()),
-            self.e_score_correction_bias,
-            self.topk,
-            self.topk_group,
-            self.n_group,
-            self.cfg.norm_topk_prob,
-            routed_scaling_factor=1.0,
-        )
-
     def _forward_ep(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Full-layout compatibility entry; use the same source-SP experts."""
         flat = hidden_states.reshape(-1, self.hidden)
         layout, mask = _eplv2_token_layout(self.cfg, flat, self._comm_policy)
         local = self._forward_sp(layout.shard(flat), layout, mask)
         return layout.gather(local).reshape(hidden_states.shape)
-
-    def _run_routed_sp(
-        self,
-        hidden: torch.Tensor,
-        layout: TokenParallelLayout,
-        mask: torch.Tensor,
-    ) -> torch.Tensor:
-        backend = layout.routed_backend
-        if backend not in ("mc2", "alltoall"):
-            raise ValueError(f"Unknown EPLv2 routed backend: {backend}")
-        if layout.valid_tokens:
-            weights, indices = self._route_ep(hidden)
-        else:
-            weights = hidden.new_zeros((layout.shard_tokens, self.topk), dtype=torch.float32)
-            indices = hidden.new_zeros((layout.shard_tokens, self.topk), dtype=torch.int32)
-        if backend == "alltoall":
-            return kernels.ep_moe_w8a8_alltoall(
-                hidden,
-                weights,
-                indices,
-                self.experts_w13,
-                self.experts_w2,
-                self.experts_w13_scale,
-                self.experts_w2_scale,
-                ep_size=self.cfg.ep_size,
-                ep_rank=self.cfg.ep_rank,
-                num_experts=self.num_experts,
-                x_active_mask=mask,
-                swiglu_limit=self.cfg.swiglu_limit,
-            )
-        group_info = self._ep_dispatch_group_info
-        if group_info is None:
-            raise RuntimeError("GLM EPLv2 communication group must be initialized before execution")
-        output = kernels.ep_moe_w8a8(
-            layout.pad_dispatch(hidden),
-            layout.pad_dispatch(weights),
-            layout.pad_dispatch(indices),
-            self.experts_w13,
-            self.experts_w2,
-            self.experts_w13_scale,
-            self.experts_w2_scale,
-            group_ep=group_info[0],
-            ep_size=self.cfg.ep_size,
-            ep_rank=self.cfg.ep_rank,
-            num_experts=self.num_experts,
-            global_bs=0,
-            x_active_mask=layout.pad_dispatch(mask),
-            swiglu_limit=self.cfg.swiglu_limit,
-        )
-        return output[: layout.shard_tokens]
 
     def _forward_sp(
         self,
@@ -2559,27 +2887,26 @@ class Glm5NextMoE(nn.Module):
             # before launching shared work on either stream.
             backend, _ = _select_eplv2_backend(self._comm_policy, context, layout.dispatch_tokens)
             layout = replace(layout, routed_backend=backend)
-        if not layout.valid_tokens:
-            shared = torch.zeros_like(flat)
-            routed = self._run_routed_sp(flat, layout, token_mask)
-        elif self._shared_stream is None or not self.cfg.eplv2_shared_overlap:
-            shared = self.shared_experts(flat)
-            routed = self._run_routed_sp(flat, layout, token_mask)
-        else:
-            current = torch.npu.current_stream(flat.device)
-            auxiliary = self._shared_stream
-            auxiliary.wait_stream(current)
-            flat.record_stream(auxiliary)
-            with torch.npu.stream(auxiliary):
-                shared = self.shared_experts(flat)
-            routed = self._run_routed_sp(flat, layout, token_mask)
-            current.wait_stream(auxiliary)
-            shared.record_stream(current)
-        # Scale before the final cast: BF16/FP16 scaling would otherwise round
-        # away small residuals when routed and shared contributions cancel.
-        output = torch.add(shared.float(), routed.float(), alpha=self.routed_scaling).to(flat.dtype)
-        output.masked_fill_(~token_mask[:, None], 0)
-        return output.reshape(hidden_states.shape)
+        stream = self._shared_stream if self.cfg.eplv2_shared_overlap else None
+        return self._forward_source(flat, layout, token_mask, shared_stream=stream).reshape(hidden_states.shape)
+
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from xllm.python.kernels_npu.hyper_connection import HcPreVaKernel
+
+
+def _get_hc_pre_va_op() -> HcPreVaKernel | None:
+    """Resolve the published ``hc_pre_va`` wrapper, or ``None`` when it is absent.
+
+    Imported lazily because the operator is registered when the NPU ops library
+    loads, which is not a stable import-order contract; the wrapper module itself
+    only needs ``torch``, so it imports on any host and simply yields ``None``
+    where the operator is not registered.  The operator contract is documented in
+    :mod:`xllm.python.kernels_npu.hyper_connection`.
+    """
+    from xllm.python.kernels_npu.hyper_connection import hc_pre_va
+
+    return hc_pre_va
 
 
 # ---------------------------------------------------------------------------
@@ -2598,8 +2925,11 @@ class Glm5NextHyperConnection(nn.Module):
 
     def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
-        if getattr(kernels, "hc_pre_fused", None) is None:
-            raise RuntimeError("GLM5.3 Flash requires native hc_pre_fused support")
+        hc_pre_va_op = _get_hc_pre_va_op()
+        if hc_pre_va_op is None:
+            raise RuntimeError("GLM5.3 Flash requires native hc_pre_va support")
+        # Bind once: forward() must not re-read the module-level cache.
+        self.hc_pre_va_op = hc_pre_va_op
         self.hc_mult = cfg.hc_mult
         self.hc_sinkhorn_iters = cfg.hc_sinkhorn_iters
         self.hc_eps = cfg.hc_eps
@@ -2641,11 +2971,16 @@ class Glm5NextHyperConnection(nn.Module):
 
         if self._fn_compute is None or self._scale_compute is None or self._base_compute is None:
             raise RuntimeError("Full HcPre requires prepared kernel parameters")
-        collapsed, post, comb = kernels.hc_pre_fused(
+        # Nine operands, ALL positional: the PrivateUse1 dispatch drops keyword
+        # arguments, so a keyword tail would silently lose the geometry/eps knobs.
+        # No external mix here, and GLM5.3 does not chain mixes between sub-blocks,
+        # so the fourth output (this block's own pre) is left unused.
+        collapsed, post, comb, _pre = self.hc_pre_va_op(
             hidden_streams,
             self._fn_compute,
             self._scale_compute,
             self._base_compute,
+            None,
             hc,
             self.hc_sinkhorn_iters,
             self.rms_norm_eps,
@@ -2851,6 +3186,8 @@ class Glm5NextDecoderLayer(nn.Module):
 
 
 class Glm5NextModel(nn.Module):
+    _pcp_dispatch_host_group: dist.ProcessGroup | None = None
+
     # The forward's CP exit merges BOTH the final hidden state and the
     # aux-hidden buffer back to global row order (cp_merge_rows on each),
     # so a target-side spec-verify draft reads token-aligned rows. The
@@ -2862,6 +3199,17 @@ class Glm5NextModel(nn.Module):
         super().__init__()
         self.cfg = cfg
         self._comm_policy = _eplv2_comm_policy(cfg)
+        self._pcp_dispatch_host_group = None
+        if cfg.expert_parallel_degree == 2 and cfg.cp_size > 1 and cfg.dp_size > 1:
+            ep_group = distributed.moe_ep_group(device)
+            if ep_group is not None:
+                if dist.get_world_size(ep_group) != cfg.ep_size:
+                    raise ValueError("PCP dispatch capacity requires the complete MoE EP group")
+                self._pcp_dispatch_host_group = dist.new_group(
+                    ranks=dist.get_process_group_ranks(ep_group),
+                    backend="gloo",
+                    use_local_synchronization=True,
+                )
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size,
             cfg.hidden_size // cfg.tp_size,
@@ -2922,6 +3270,8 @@ class Glm5NextModel(nn.Module):
         is_eplv2 = getattr(self.cfg, "expert_parallel_degree", 0) == 2
         forward_context = get_forward_context_or_none() if is_eplv2 else get_forward_context()
         cp_context = getattr(forward_context, "cp_context", None)
+        if self._pcp_dispatch_host_group is not None:
+            forward_context.layer_shared_cache[(_pcp_dp_dispatch_rows, "host_group")] = self._pcp_dispatch_host_group
         if cp_context is not None:
             hidden = cp_shard_rows(hidden.view(-1, self.cfg.hidden_size), cp_context).unsqueeze(0)
             position_ids = cp_shard_positions(position_ids.reshape(-1), cp_context).unsqueeze(0).contiguous()
@@ -3007,11 +3357,11 @@ def _resolve_module(root: nn.Module, dotted: str) -> nn.Module:
 
 
 def _w8a8_shard_dims(fp_dim: Optional[int]) -> Optional[dict]:
-    """Static-W8A8 shard map for ``QLinear.load_w8a8`` from the fp shard dim.
+    """W8A8 shard map for ``QLinear.load_w8a8`` from the fp shard dim.
 
     - ``fp_dim is None`` (replicated, e.g. q_a_proj / kv_a_proj): no shard.
-    - ``fp_dim == 0`` (column-parallel, e.g. q_b_proj): weight + deq_scale +
-      quant_bias shard dim 0 (the W8A8 dequant/quant buffers are per-output).
+    - ``fp_dim == 0`` (column-parallel, e.g. q_b_proj): weight and per-output
+      scales, offsets and biases shard dim 0.
     - ``fp_dim == 1`` (row-parallel, e.g. o_proj): only the weight shards dim 1;
       deq_scale/quant_bias are unsharded (the output is gathered, not split).
     Mirrors deepseek_v32's ``load_weights`` shard-dim choices.
@@ -3020,7 +3370,7 @@ def _w8a8_shard_dims(fp_dim: Optional[int]) -> Optional[dict]:
         return None
     if fp_dim == 1:
         return {"weight": 1}
-    return {"weight": 0, "deq_scale": 0, "quant_bias": 0}
+    return {"weight": 0, "deq_scale": 0, "quant_bias": 0, "weight_scale": 0, "weight_offset": 0}
 
 
 def _call_process_weights_after_loading(module: nn.Module) -> None:
@@ -3108,6 +3458,9 @@ class Glm5NextForCausalLM(PyModelBase):
     # -- weight loading ---------------------------------------------------
     def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
         L = QLinearWeightLoader(self, state_dicts, tp_size, tp_rank)
+        kda_loader = QLinearWeightLoader(
+            self, state_dicts, self.cfg.kda_head_parallel_size, self.cfg.kda_head_parallel_rank
+        )
 
         # Wrap the underlying loader's find/load_tensor with real-checkpoint key
         # aliasing (model. -> model.language_model. + mHC {site}_hc.{param} ->
@@ -3138,6 +3491,10 @@ class Glm5NextForCausalLM(PyModelBase):
         L._w8.load_tensor = _aliased_load_tensor
         L.find = _aliased_find
         L.load_tensor = _aliased_load_tensor
+        kda_loader._w8.find = _aliased_find
+        kda_loader._w8.load_tensor = _aliased_load_tensor
+        kda_loader.find = _aliased_find
+        kda_loader.load_tensor = _aliased_load_tensor
 
         # embed_tokens: HiddenParallelEmbedding — shard the hidden dim (dim 1).
         L.load_fp("model.embed_tokens.weight", dim=1)
@@ -3149,7 +3506,7 @@ class Glm5NextForCausalLM(PyModelBase):
             if self.cfg.is_dsa(i):
                 self._load_dsa_attn(L, attn, i)
             else:
-                self._load_kda_attn(L, attn, i)
+                self._load_kda_attn(kda_loader, attn, i)
             self._load_mlp(L, p + "mlp.", i)
             # mHC residual sites (always on, replicated).
             for hc in ("attn_hc", "ffn_hc"):
@@ -3169,20 +3526,23 @@ class Glm5NextForCausalLM(PyModelBase):
     ) -> None:
         """Probe fp-vs-w8a8 for a QLinear projection, resolve, and load.
 
-        ``fp_dim`` is the TP shard dim for the fp ``.weight`` (None = replicated,
-        0 = column-parallel, 1 = row-parallel). The w8a8 path routes static
-        projections through ``load_w8a8_into_qlinear``, which writes into the
-        QLinear's ``_w8a8`` submodule; dynamic ones never reach here (MLP uses
-        ``_load_mlp_fp_or_w8a8`` -> ``load_w8a8_mlp_into_qlinear``). The w8a8
-        branch is NOT exercised until real w8a8 checkpoints exist (Task 10); it
-        is written to match deepseek_v32's documented shard-dim contract.
+        ``fp_dim`` is the TP shard dim for the fp weight. Probe each projection
+        because ModelSlim visual checkpoints export attention with dynamic
+        per-channel scales, while older checkpoints use static input scales.
+        Both formats load into the QLinear submodule used by forward.
         """
         mod = _resolve_module(self, prefix + proj)
         assert isinstance(mod, QLinear), f"{prefix}{proj} is not a QLinear"
         if L.probe_quant(prefix, proj):
-            mod.resolve_quant(True)
+            has_static_scale = L.find(prefix + proj + ".deq_scale") is not None
+            has_dynamic_scale = L.find(prefix + proj + ".weight_scale") is not None
+            if has_static_scale and has_dynamic_scale:
+                raise ValueError(f"{prefix}{proj} carries both static and dynamic W8A8 scales")
+            quant_format = "dynamic" if has_dynamic_scale else "static"
+            mod.resolve_quant(True, quant_format=quant_format)
             shard_dims = _w8a8_shard_dims(fp_dim)
-            mod.load_w8a8(L, prefix, proj, shard_dims)
+            mod.load_w8a8(L, prefix, proj, shard_dims, quant_format=quant_format)
+            mod.process_weights_after_loading()
         else:
             mod.resolve_quant(False)
             L.load_fp(prefix + proj + ".weight", dim=fp_dim)

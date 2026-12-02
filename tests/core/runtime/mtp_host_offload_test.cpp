@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -29,6 +29,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/kv_cache/kv_cache_capacity.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/model/model_args.h"
@@ -36,11 +38,15 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
-#include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/dflash/dflash2_worker_impl.h"
+#include "core/runtime/dflash/dflash_worker_impl.h"
+#include "core/runtime/dspark_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/mtp_worker_impl.h"
 #include "core/runtime/options.h"
 #include "core/runtime/speculative_worker_impl.h"
+#include "core/runtime/vlm_worker_impl.h"
+#include "core/util/scope_guard.h"
 #include "core/util/slice.h"
 #include "models/model_registry.h"
 
@@ -69,14 +75,11 @@ KVCacheShape make_cache_shape(const ModelArgs& model_args) {
 }
 
 KVCacheShape make_dsv4_cache_shape(const ModelArgs& model_args,
-                                   int64_t c4_count,
-                                   int64_t c128_count) {
+                                   int64_t history_count) {
   KVCacheCapacity capacity;
-  capacity.n_blocks(kBlockCount)
-      .block_size(kBlockSize)
+  capacity.block_size(kBlockSize)
       .swa_count(kBlockCount)
-      .c4_count(c4_count)
-      .c128_count(c128_count);
+      .n_blocks(history_count);
   return KVCacheShape(capacity, model_args, /*world_size=*/1);
 }
 
@@ -108,7 +111,6 @@ runtime::Options make_runtime_options(double host_blocks_factor) {
   return options;
 }
 
-// B5 (implement.md, design.md §3.1 Gate B4): a scratch model directory whose
 // config.json declares model_type so DFlashWorkerImpl's allow_cp check (which
 // calls util::get_model_type on options.model_path()) can resolve a real
 // model_type without loading actual weights.
@@ -158,15 +160,6 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
     return transfer_result_;
   }
 
-  uint32_t transfer_kv_blocks(
-      uint64_t batch_id,
-      Slice<BlockTransferInfo>& block_transfer_info) override {
-    last_batch_id_ = batch_id;
-    last_transfer_size_ = block_transfer_info.size();
-    ++slice_transfer_count_;
-    return transfer_result_;
-  }
-
   std::vector<uint8_t> prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info,
       StoreGetStats* /*stats*/) override {
@@ -175,7 +168,6 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
   }
 
   uint32_t vector_transfer_count() const { return vector_transfer_count_; }
-  uint32_t slice_transfer_count() const { return slice_transfer_count_; }
   uint32_t prefetch_count() const { return prefetch_count_; }
   uint64_t last_batch_id() const { return last_batch_id_; }
   size_t last_transfer_size() const { return last_transfer_size_; }
@@ -183,7 +175,6 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
  private:
   uint32_t transfer_result_ = 0;
   uint32_t vector_transfer_count_ = 0;
-  uint32_t slice_transfer_count_ = 0;
   uint32_t prefetch_count_ = 0;
   uint64_t last_batch_id_ = 0;
   size_t last_transfer_size_ = 0;
@@ -316,16 +307,18 @@ class TestMTPWorker final : public MTPWorkerImpl {
                 const runtime::Options& options)
       : MTPWorkerImpl(parallel_args, device, options, WorkerType::LLM) {}
 
-  std::shared_ptr<EmbeddingCache> initialize_replay_cache(bool retain_span) {
-    retain_replay_span_ = retain_span;
-    init_embedding_cache(kBlockCount);
-    return embedding_cache_;
-  }
-
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {
     impl_ = std::move(target);
     draft_impl_ = std::move(draft);
+  }
+
+  void set_validation_context(ModelContext context) {
+    context_ = std::move(context);
+  }
+
+  bool requires_uniform_width() const {
+    return requires_uniform_validate_width();
   }
 
   void prepare_hierarchy_transfers() { prepare_hierarchy_kv_cache_transfers(); }
@@ -365,18 +358,16 @@ class TestMTPWorker final : public MTPWorkerImpl {
   }
 
  private:
-  bool requires_full_target_replay() const override {
-    return retain_replay_span_;
-  }
-  bool retain_replay_span_ = false;
+  bool requires_full_target_replay() const override { return false; }
 };
 
 class TestDFlashWorker final : public DFlashWorkerImpl {
  public:
   TestDFlashWorker(const ParallelArgs& parallel_args,
                    const torch::Device& device,
-                   const runtime::Options& options)
-      : DFlashWorkerImpl(parallel_args, device, options) {}
+                   const runtime::Options& options,
+                   WorkerType worker_type)
+      : DFlashWorkerImpl(parallel_args, device, options, worker_type) {}
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {
@@ -406,6 +397,54 @@ class MTPHostOffloadTest : public ::testing::Test {
   }
 };
 
+TEST_F(MTPHostOffloadTest, GlmUniformWidthIsScopedToPythonGraphs) {
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*dp_size=*/1,
+                                   /*cp_size=*/1,
+                                   /*process_group=*/nullptr,
+                                   /*ep_size=*/1);
+  const runtime::Options options = make_runtime_options(0.0);
+  const ModelArgs model_args =
+      make_model_args("glm_moe_dsa", /*layer_count=*/1, /*head_dim=*/2);
+  auto target = std::make_unique<HierarchyTransferTestWorker>(
+      parallel_args, device.unwrap(), options, model_args);
+  target->mark_loaded();
+  auto draft = std::make_unique<HierarchyTransferTestWorker>(
+      parallel_args, device.unwrap(), options, model_args);
+  TestMTPWorker worker(parallel_args, device.unwrap(), options);
+  worker.replace_transfer_workers(std::move(target), std::move(draft));
+
+  const bool previous_graph = ExecutionConfig::get_instance().enable_graph();
+  const ScopeGuard graph_guard([previous_graph]() {
+    ExecutionConfig::get_instance().enable_graph(previous_graph);
+  });
+  struct TestCase {
+    std::string model_impl;
+    bool graph_enabled;
+    bool uniform_expected;
+  };
+  const TestCase cases[] = {{"native", true, false},
+                            {"python", true, true},
+                            {"python", false, false}};
+  for (const TestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.model_impl);
+    SCOPED_TRACE(test_case.graph_enabled);
+    ModelContext context(
+        parallel_args,
+        model_args,
+        QuantArgs(),
+        torch::TensorOptions().dtype(torch::kFloat32).device(device.unwrap()));
+    context.set_model_impl(test_case.model_impl);
+    worker.set_validation_context(std::move(context));
+    ExecutionConfig::get_instance().enable_graph(test_case.graph_enabled);
+    EXPECT_EQ(worker.requires_uniform_width(), test_case.uniform_expected);
+  }
+}
+
 TEST(MTPAdaptiveValidateWidthTest, PreservesWidthForPreviousAcceptedTokens) {
   EXPECT_EQ(TestMTPWorker::preserve_checkpoint_width(
                 /*effective_speculative_tokens=*/1,
@@ -418,8 +457,8 @@ TEST(MTPAdaptiveValidateWidthTest, PreservesWidthForPreviousAcceptedTokens) {
 // lifecycle, policy validation, KV allocation and embedding cache.
 class ContextPolicyModel final : public CausalLM {
  public:
-  ContextPolicyModel(DraftContextUpdate update, torch::TensorOptions options)
-      : update_(update), options_(std::move(options)) {}
+  explicit ContextPolicyModel(torch::TensorOptions options)
+      : options_(std::move(options)) {}
 
   bool share_weights_from(CausalLM& /*source*/) override { return true; }
 
@@ -448,7 +487,6 @@ class ContextPolicyModel final : public CausalLM {
   }
 
  private:
-  DraftContextUpdate update_;
   torch::TensorOptions options_;
 };
 
@@ -458,11 +496,9 @@ class ContextLoadingWorker final : public HierarchyTransferTestWorker {
                        const torch::Device& device,
                        const runtime::Options& options,
                        const ModelArgs& args,
-                       DraftContextUpdate update,
                        std::string draft_model_type = "glm5_next_mtp",
                        std::string draft_model_impl = "native")
       : HierarchyTransferTestWorker(parallel_args, device, options, args),
-        update_(update),
         draft_model_type_(std::move(draft_model_type)),
         draft_model_impl_(std::move(draft_model_impl)) {}
 
@@ -477,8 +513,7 @@ class ContextLoadingWorker final : public HierarchyTransferTestWorker {
                              context.get_tensor_options());
       context.set_model_impl(draft_model_impl_);
     }
-    model_ = std::make_unique<ContextPolicyModel>(update_,
-                                                  context.get_tensor_options());
+    model_ = std::make_unique<ContextPolicyModel>(context.get_tensor_options());
     return true;
   }
   void load_model(std::unique_ptr<ModelLoader> /*loader*/) override {}
@@ -489,14 +524,7 @@ class ContextLoadingWorker final : public HierarchyTransferTestWorker {
     mark_loaded();
   }
 
-  void add_request_state_cache() {
-    const torch::Tensor state =
-        torch::zeros({1}, context_.get_tensor_options());
-    kv_caches_.emplace_back(LinearAttentionKVCacheTensors{state, state});
-  }
-
  private:
-  DraftContextUpdate update_;
   std::string draft_model_type_;
   std::string draft_model_impl_;
 };
@@ -518,14 +546,23 @@ class ContextPolicyMTPWorker final : public MTPWorkerImpl {
     return embedding_cache_;
   }
 
-  void add_draft_request_state_cache() {
-    static_cast<ContextLoadingWorker*>(draft_impl_.get())
-        ->add_request_state_cache();
-  }
-
   ForwardInput prepare_next_draft(const ForwardInput& input) {
     ForwardInput draft_input;
     prepare_draft_inputs(input, draft_input, /*position_offset=*/0);
+    return draft_input;
+  }
+
+  ForwardInput prepare_first_draft(const ForwardInput& input) {
+    std::vector<EmbeddingCache::DecodeState> states(1);
+    states.front().valid = true;
+    states.front().token_id = input.token_ids_host.item<int32_t>();
+    states.front().embedding = torch::zeros({2}, torch::kFloat32);
+    ForwardInput draft_input;
+    prepare_draft_extend_inputs(input,
+                                states,
+                                draft_input,
+                                /*force_two_rows=*/true,
+                                /*wait_for_compute_stream=*/false);
     return draft_input;
   }
 };
@@ -579,7 +616,7 @@ class MTPContextPolicyTest : public MTPHostOffloadTest {
         make_model_args(target_type, /*layer_count=*/1, /*head_dim=*/2);
     args.hidden_size(2).enable_embedded_eagle3_draft(embedded_eagle3);
     auto target = std::make_unique<ContextLoadingWorker>(
-        parallel_args, device, options, args, DraftContextUpdate::TAIL_EXTEND);
+        parallel_args, device, options, args);
     target->load_target(target_impl);
     if (target_ready) {
       CHECK(target->allocate_kv_cache(cache_shape()));
@@ -595,7 +632,6 @@ class MTPContextPolicyTest : public MTPHostOffloadTest {
                                                         device,
                                                         draft_options,
                                                         args,
-                                                        update,
                                                         resolved_draft_type,
                                                         draft_impl);
     return std::make_unique<ContextPolicyMTPWorker>(
@@ -665,45 +701,26 @@ TEST_F(MTPContextPolicyTest, FullAttentionDraftDropsTargetState) {
   auto worker = make_worker(DraftContextUpdate::TAIL_EXTEND);
   ASSERT_TRUE(worker->init_model(
       model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
+  ASSERT_TRUE(worker->allocate_kv_cache(cache_shape()));
   const ForwardInput input = make_decode_input();
 
-  const ForwardInput draft = worker->prepare_next_draft(input);
-  const ModelInputParams& params = draft.input_params;
-  EXPECT_TRUE(params.embedding.linear_state_ids.empty());
-  EXPECT_FALSE(params.embedding.linear_state_indices.defined());
-  EXPECT_TRUE(params.embedding.linear_state_read_ids.empty());
-  EXPECT_FALSE(params.embedding.linear_state_read_indices.defined());
-  EXPECT_TRUE(params.linear_state_validity_mask.empty());
-  EXPECT_FALSE(params.linear_state_validity_mask_tensor.defined());
-  EXPECT_FALSE(params.num_accepted_tokens.defined());
-  EXPECT_TRUE(params.num_accepted_tokens_host.empty());
-  EXPECT_EQ(input.input_params.embedding.linear_state_ids,
-            (std::vector<int32_t>{5}));
-}
-
-TEST_F(MTPContextPolicyTest, StatefulDraftRetainsRequestState) {
-  auto worker = make_worker(DraftContextUpdate::TAIL_EXTEND);
-  ASSERT_TRUE(worker->init_model(
-      model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
-  worker->add_draft_request_state_cache();
-  const ForwardInput input = make_decode_input();
-
-  const ForwardInput draft = worker->prepare_next_draft(input);
-  const ModelInputParams& params = draft.input_params;
-  EXPECT_EQ(params.embedding.linear_state_ids, (std::vector<int32_t>{5}));
-  EXPECT_EQ(params.embedding.linear_state_read_ids, (std::vector<int32_t>{5}));
-  EXPECT_TRUE(torch::equal(params.embedding.linear_state_indices,
-                           input.input_params.embedding.linear_state_indices));
-  EXPECT_TRUE(torch::equal(params.embedding.linear_state_read_indices,
-                           input.input_params.embedding.linear_state_indices));
-  EXPECT_EQ(params.linear_state_validity_mask, (std::vector<int64_t>{1}));
-  EXPECT_TRUE(
-      torch::equal(params.linear_state_validity_mask_tensor,
-                   input.input_params.linear_state_validity_mask_tensor));
-  EXPECT_TRUE(torch::equal(params.num_accepted_tokens,
-                           input.input_params.num_accepted_tokens));
-  EXPECT_EQ(params.num_accepted_tokens_host, (std::vector<int64_t>{2}));
-  EXPECT_EQ(params.attention.host.kpool_query_lens, (std::vector<int32_t>{1}));
+  for (bool first_draft : {false, true}) {
+    SCOPED_TRACE(first_draft);
+    const ForwardInput draft = first_draft ? worker->prepare_first_draft(input)
+                                           : worker->prepare_next_draft(input);
+    const ModelInputParams& params = draft.input_params;
+    EXPECT_EQ(draft.token_ids.numel(), first_draft ? 2 : 1);
+    EXPECT_TRUE(params.embedding.linear_state_ids.empty());
+    EXPECT_FALSE(params.embedding.linear_state_indices.defined());
+    EXPECT_TRUE(params.embedding.linear_state_read_ids.empty());
+    EXPECT_FALSE(params.embedding.linear_state_read_indices.defined());
+    EXPECT_TRUE(params.linear_state_validity_mask.empty());
+    EXPECT_FALSE(params.linear_state_validity_mask_tensor.defined());
+    EXPECT_FALSE(params.num_accepted_tokens.defined());
+    EXPECT_TRUE(params.num_accepted_tokens_host.empty());
+    EXPECT_EQ(input.input_params.embedding.linear_state_ids,
+              (std::vector<int32_t>{5}));
+  }
 }
 
 TEST_F(MTPContextPolicyTest, QwenNativePairRetainsAcceptedSpan) {
@@ -813,28 +830,6 @@ TEST_F(MTPContextPolicyTest, RejectsMixedNativeReplayFamilies) {
       "Incompatible draft context update");
 }
 
-TEST_F(MTPContextPolicyTest, RejectsReplayWithoutTargetFamily) {
-  ASSERT_TRUE(ModelRegistry::get_mtp_capabilities("qwen3_5")
-                  .supports_expanded_replay_target);
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_DEATH(
-      {
-        MtpModelCapabilities target =
-            ModelRegistry::get_mtp_capabilities("qwen3_5");
-        target.replay_family = MtpReplayFamily::NONE;
-        ModelRegistry::register_mtp_capabilities("qwen3_5", target);
-        auto worker = make_worker(DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
-                                  /*target_type=*/"qwen3_5",
-                                  /*target_impl=*/"native",
-                                  /*embedded_eagle3=*/false,
-                                  /*target_ready=*/false,
-                                  /*draft_type=*/"qwen3_5_mtp");
-        worker->init_model(
-            model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP);
-      },
-      "Incompatible draft context update");
-}
-
 TEST_F(MTPContextPolicyTest, RejectsReplayForOtherChunkedPrefillTargets) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
@@ -915,7 +910,7 @@ TEST(SpeculativeDraftKVCacheShapeTest, ReusesGroupedTargetPoolCounts) {
   draft_model_args.compress_ratios({1, 4, 128});
 
   KVCacheCapacity target_capacity;
-  target_capacity.block_size(kBlockSize).swa_count(2).c4_count(3).c128_count(5);
+  target_capacity.block_size(kBlockSize).swa_count(2).n_blocks(5);
   const KVCacheShape target_shape(
       target_capacity, target_model_args, /*world_size=*/8);
 
@@ -927,28 +922,7 @@ TEST(SpeculativeDraftKVCacheShapeTest, ReusesGroupedTargetPoolCounts) {
                                              /*kv_cache_dtype=*/"auto");
 
   EXPECT_TRUE(draft_shape.has_grouped_cache_layout());
-  EXPECT_EQ(draft_shape.key_cache_shape(), (std::vector<int64_t>{2, 3, 5}));
-}
-
-TEST_F(MTPHostOffloadTest, SharedCacheAllocationHonorsReplaySpanPolicy) {
-  const torch::Device device(Platform::type_torch(), /*index=*/0);
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options =
-      make_runtime_options(/*host_blocks_factor=*/0.0);
-  TestMTPWorker worker(parallel_args, device, options);
-  const auto embedding = torch::tensor({1.0f, 2.0f});
-  for (bool retain_span : {false, true}) {
-    auto cache = worker.initialize_replay_cache(retain_span);
-    cache->write_mtp_bootstrap_context(
-        /*embedding_id=*/0, "request", /*token_id=*/7, embedding);
-    const auto states = cache->read_decode_states({0}, {"request"});
-    ASSERT_EQ(states.size(), 1);
-    EXPECT_EQ(states.front().replay_embeddings.defined(), retain_span);
-    EXPECT_EQ(states.front().replay_token_ids,
-              retain_span ? std::vector<int32_t>{7} : std::vector<int32_t>{});
-    EXPECT_TRUE(torch::equal(states.front().embedding, embedding));
-  }
+  EXPECT_EQ(draft_shape.key_cache_shape(), (std::vector<int64_t>{2, 5}));
 }
 
 TEST_F(MTPHostOffloadTest, VectorTransferWithoutHierarchyIsNoop) {
@@ -982,33 +956,6 @@ TEST_F(MTPHostOffloadTest, VectorTransferWithoutHierarchyIsNoop) {
   EXPECT_EQ(transferred, 0);
   EXPECT_EQ(target_ptr->vector_transfer_count(), 0);
   EXPECT_EQ(draft_ptr->vector_transfer_count(), 0);
-}
-
-TEST_F(MTPHostOffloadTest, SliceTransferWithoutHierarchyIsNoop) {
-  constexpr uint64_t kBatchId = 73;
-  const torch::Device device(Platform::type_torch(), /*index=*/0);
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(0.0);
-  TestMTPWorker worker(parallel_args, device, options);
-
-  const std::vector<BlockTransferInfo> transfer_info = {
-      BlockTransferInfo(/*src_block_id=*/5, /*dst_block_id=*/6)};
-  auto target = std::make_unique<RecordingTransferWorker>(
-      parallel_args, device, options, /*transfer_result=*/1);
-  auto draft = std::make_unique<RecordingTransferWorker>(
-      parallel_args, device, options, /*transfer_result=*/0);
-  RecordingTransferWorker* target_ptr = target.get();
-  RecordingTransferWorker* draft_ptr = draft.get();
-  worker.replace_transfer_workers(std::move(target), std::move(draft));
-  Slice<BlockTransferInfo> transfer_slice(transfer_info);
-
-  const uint32_t transferred =
-      worker.transfer_kv_blocks(kBatchId, transfer_slice);
-
-  EXPECT_EQ(transferred, 0);
-  EXPECT_EQ(target_ptr->slice_transfer_count(), 0);
-  EXPECT_EQ(draft_ptr->slice_transfer_count(), 0);
 }
 
 TEST_F(MTPHostOffloadTest, StorePrefetchWithoutHierarchyMisses) {
@@ -1116,8 +1063,11 @@ TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
   std::weak_ptr<HierarchyKVCacheTransfer> transfer_lifetime;
 
   {
-    auto worker = std::make_unique<TestDFlashWorker>(
-        parallel_args, device.unwrap(), options);
+    auto worker =
+        std::make_unique<TestDFlashWorker>(parallel_args,
+                                           device.unwrap(),
+                                           options,
+                                           /*worker_type=*/WorkerType::LLM);
     auto target = std::make_unique<HierarchyTransferTestWorker>(
         parallel_args, device.unwrap(), options, model_args);
     auto draft = std::make_unique<HierarchyTransferTestWorker>(
@@ -1143,7 +1093,6 @@ TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
   EXPECT_TRUE(transfer_lifetime.expired());
 }
 
-// B5 (implement.md, design.md §3.1 Gate B4): glm5_next + cp_size>1 +
 // DFlash2 must no longer CHECK-fail in DFlashWorkerImpl's allow_cp gate.
 // Model-level correctness of the aux-hidden-buffer CP restore this relies on
 // is proven separately in
@@ -1171,9 +1120,8 @@ TEST_F(MTPHostOffloadTest, DFlash2AllowsGlm5NextContextParallelism) {
 
   // Construction must not CHECK-fail: allow_cp resolves true because
   // model_type == "glm5_next" && is_dflash2_algorithm("DFlash2").
-  auto worker = std::make_unique<TestDFlashWorker>(
-      parallel_args, device.unwrap(), options);
-  EXPECT_NE(worker, nullptr);
+  auto worker = std::make_unique<DFlash2WorkerImpl>(
+      parallel_args, device.unwrap(), options, /*worker_type=*/WorkerType::LLM);
 }
 
 // Regression: the pre-existing DeepSeek-V4 + cp_size>1 exemption (allow_cp's
@@ -1193,13 +1141,54 @@ TEST_F(MTPHostOffloadTest, DeepseekV4StillAllowsContextParallelism) {
       /*process_group=*/nullptr,
       /*ep_size=*/1);
   runtime::Options options = make_runtime_options(2.0);
-  options.speculative_algorithm("MTP");
+  options.speculative_algorithm("DSpark");
   const ScopedModelTypeConfig model_config("deepseek_v4");
   options.model_path(model_config.path().string());
 
-  auto worker = std::make_unique<TestDFlashWorker>(
-      parallel_args, device.unwrap(), options);
-  EXPECT_NE(worker, nullptr);
+  auto worker = std::make_unique<DSparkWorkerImpl>(
+      parallel_args, device.unwrap(), options, /*worker_type=*/WorkerType::LLM);
+}
+
+// glm_moe_dsa (GLM-5.2/5.3) + cp_size>1 + DFlash2 must not CHECK-fail in
+// DFlashWorkerImpl's allow_cp gate. Model-level correctness of the
+// aux-hidden-buffer CP restore this relies on is proven separately in
+// tests/python/test_glm5_2_cp_ragged.py::
+// test_cp_aux_hidden_is_merged_with_target_in_capture_order.
+TEST_F(MTPHostOffloadTest, DFlash2AllowsGlmMoeDsaContextParallelism) {
+  if (!Platform::is_npu()) {
+    GTEST_SKIP() << "allow_cp's glm_moe_dsa exemption is NPU-only.";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  // cp_size=2, dp_size=1, ep_size=1: exercises the parallel_args.cp_size() > 1
+  // branch of DFlashWorkerImpl's allow_cp lambda.
+  const ParallelArgs parallel_args(
+      /*rank=*/0,
+      /*world_size=*/2,
+      /*dp_size=*/1,
+      /*cp_size=*/2,
+      /*process_group=*/nullptr,
+      /*ep_size=*/1);
+  runtime::Options options = make_runtime_options(2.0);
+  options.speculative_algorithm("DFlash2");
+  const ScopedModelTypeConfig model_config("glm_moe_dsa");
+  options.model_path(model_config.path().string());
+  // The glm_moe_dsa exemption is python-impl only; the ModelConfig singleton
+  // defaults elsewhere, so pin and restore it around the construction. The
+  // ScopeGuard keeps the restore on early returns and exceptions, so a
+  // construction failure cannot leak "python" into later tests.
+  ModelConfig& global_model_config = ModelConfig::get_instance();
+  const std::string original_model_impl = global_model_config.model_impl();
+  global_model_config.model_impl("python");
+  const ScopeGuard model_impl_guard(
+      [&] { global_model_config.model_impl(original_model_impl); });
+
+  // Construction must not CHECK-fail: allow_cp resolves true because
+  // model_type == "glm_moe_dsa" && is_dflash2_algorithm("DFlash2") under the
+  // python model impl.
+  auto worker = std::make_unique<DFlash2WorkerImpl>(
+      parallel_args, device.unwrap(), options, /*worker_type=*/WorkerType::LLM);
 }
 
 TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
@@ -1275,57 +1264,6 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   EXPECT_TRUE(draft_ptr->blocks_equal(kSourceBlockId, kDestinationBlockId));
 }
 
-TEST_F(MTPHostOffloadTest, D2HUsesSpeculativeWorkerExecutor) {
-  constexpr uint64_t kBatchId = 84;
-  constexpr int64_t kSourceBlockId = 0;
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  runtime::Options options = make_runtime_options(2.0);
-  options.enable_schedule_overlap(true);
-  const ModelArgs target_model_args =
-      make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
-  const ModelArgs draft_model_args =
-      make_model_args("test_draft", /*layer_count=*/1, /*head_dim=*/4);
-  const KVCacheShape target_shape = make_cache_shape(target_model_args);
-  const KVCacheShape draft_shape = make_cache_shape(draft_model_args);
-  TestMTPWorker worker(parallel_args, device.unwrap(), options);
-  auto target = std::make_unique<ImmediateHierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, target_model_args);
-  auto draft = std::make_unique<HierarchyTransferTestWorker>(
-      parallel_args, device.unwrap(), options, draft_model_args);
-  ImmediateHierarchyTransferTestWorker* target_ptr = target.get();
-  HierarchyTransferTestWorker* draft_ptr = draft.get();
-  worker.replace_transfer_workers(std::move(target), std::move(draft));
-  worker.prepare_hierarchy_transfers();
-  target_ptr->initialize_hierarchy_cache(target_shape);
-  draft_ptr->initialize_hierarchy_cache(draft_shape);
-  worker.finalize_hierarchy_transfers();
-
-  std::promise<void> blocker_started;
-  std::future<void> blocker_started_future = blocker_started.get_future();
-  std::promise<void> release_blocker;
-  worker.block_outer_executor(&blocker_started,
-                              release_blocker.get_future().share());
-  blocker_started_future.get();
-
-  BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
-  offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
-  std::future<uint32_t> transfer_future =
-      std::async(std::launch::async, [&worker, offload_info]() {
-        return worker.transfer_kv_blocks(kBatchId, {offload_info});
-      });
-
-  EXPECT_EQ(transfer_future.wait_for(std::chrono::milliseconds(100)),
-            std::future_status::timeout);
-  release_blocker.set_value();
-  EXPECT_EQ(transfer_future.get(), 1U);
-  EXPECT_EQ(target_ptr->vector_transfer_count(), 0U);
-}
-
 TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   constexpr uint64_t kBatchId = 92;
   constexpr int64_t kSourceBlockId = 0;
@@ -1347,10 +1285,10 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   draft_model_args.index_head_dim(4)
       .window_size(kBlockSize)
       .compress_ratios({1});
-  const KVCacheShape target_shape = make_dsv4_cache_shape(
-      target_model_args, /*c4_count=*/kBlockCount, /*c128_count=*/kBlockCount);
+  const KVCacheShape target_shape =
+      make_dsv4_cache_shape(target_model_args, /*history_count=*/kBlockCount);
   const KVCacheShape draft_shape =
-      make_dsv4_cache_shape(draft_model_args, /*c4_count=*/0, /*c128_count=*/0);
+      make_dsv4_cache_shape(draft_model_args, /*history_count=*/0);
 
   TestMTPWorker worker(parallel_args, device.unwrap(), options);
   auto target = std::make_unique<HierarchyTransferTestWorker>(
@@ -1371,12 +1309,9 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   ASSERT_TRUE(unified_transfer->supports_block_type(
       HierarchyKVCacheTransfer::CacheRole::DRAFT, BlockType::SWA));
   ASSERT_FALSE(unified_transfer->supports_block_type(
-      HierarchyKVCacheTransfer::CacheRole::DRAFT, BlockType::C4));
-  ASSERT_FALSE(unified_transfer->supports_block_type(
-      HierarchyKVCacheTransfer::CacheRole::DRAFT, BlockType::C128));
+      HierarchyKVCacheTransfer::CacheRole::DRAFT, BlockType::KV));
 
-  const std::vector<BlockType> block_types = {
-      BlockType::SWA, BlockType::C4, BlockType::C128};
+  const std::vector<BlockType> block_types = {BlockType::SWA, BlockType::KV};
   std::vector<BlockTransferInfo> offload_info;
   std::vector<BlockTransferInfo> load_info;
   offload_info.reserve(block_types.size());

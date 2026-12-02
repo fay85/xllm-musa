@@ -15,11 +15,10 @@
 
 import os
 import signal
-import sys
 import time
 from typing import Any
 
-from xllm_export import LLMMaster, Options, RequestOutput, RequestParams
+from xllm_export import LLMMaster, Options, RequestOutput, RequestParams, init_config_from_option
 
 from . import utils
 from .errors import ValidationError
@@ -59,10 +58,11 @@ class Embedding:
         input_shm_size: int = 1024,
         output_shm_size: int = 128,
         use_cpp_chat_template: bool = True,
+        model_impl: str = "native",
         **kwargs: Any,
     ) -> None:
-        signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-        signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
+        signal.signal(signal.SIGTERM, utils._handle_shutdown_signal)
+        signal.signal(signal.SIGINT, utils._handle_shutdown_signal)
 
         if kwargs:
             unknown = ", ".join(sorted(kwargs.keys()))
@@ -73,8 +73,13 @@ class Embedding:
 
         model_type = utils._infer_model_type(model)
 
+        model_impl = utils._normalize_model_impl(model_impl)
+        if model_impl == "python":
+            utils._configure_python_runtime()
         options = Options()
         options.model_path = model
+        options.model_impl = model_impl
+        options.use_cpp_chat_template = use_cpp_chat_template
         options.task_type = "embed"
         options.draft_model_path = None
         options.backend = "llm"
@@ -94,7 +99,7 @@ class Embedding:
         options.enable_chunked_prefill = enable_chunked_prefill
         free_port = utils.get_free_port()
         options.master_node_addr = "127.0.0.1:" + str(free_port)
-        options.nnodes = nnodes
+        options.nnodes = utils._normalize_offline_nnodes(nnodes)
         options.node_rank = node_rank
         options.dp_size = dp_size
         options.cp_size = cp_size
@@ -111,8 +116,9 @@ class Embedding:
         options.is_local = is_local
         options.input_shm_size = input_shm_size
         options.output_shm_size = output_shm_size
-        utils._configure_cpp_chat_template(use_cpp_chat_template, model_type)
+        init_config_from_option(options, model_type)
         self.master = LLMMaster(options)
+        utils._register_python_host_shutdown(self.master)
 
     def finish(self) -> None:
         try:

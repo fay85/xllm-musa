@@ -37,9 +37,7 @@ namespace {
 using xllm::kernel::mlu::causal_conv1d_fn;
 using xllm::kernel::mlu::causal_conv1d_update_decode;
 using xllm::kernel::mlu::ChunkGatedDeltaRule;
-using xllm::kernel::mlu::fused_gdn_gating;
 using xllm::kernel::mlu::fused_post_conv_prep;
-using xllm::kernel::mlu::fused_recurrent_gated_delta_rule;
 using xllm::kernel::mlu::fused_recurrent_gated_delta_rule_packed_decode;
 using xllm::kernel::mlu::fused_sigmoid_gating_delta_rule_update;
 
@@ -47,13 +45,23 @@ using xllm::kernel::mlu::fused_sigmoid_gating_delta_rule_update;
 // Shared fixture: initializes a single MLU device and exposes seeded tensor
 // helpers that match the conventions used by neighbouring MLU layer tests.
 // ---------------------------------------------------------------------------
+
 class Qwen3_5GatedDeltaNetOpsTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
+    if (Platform::device_count() == 0) {
+      return;
+    }
     torch::Device device(Platform::type_torch(), 0);
     Device xllm_device(device);
     xllm_device.set_seed(42);
     device_ = device;
+  }
+
+  void SetUp() override {
+    if (Platform::device_count() == 0) {
+      GTEST_SKIP() << "MLU device is required";
+    }
   }
 
   // Seeded noise in [-stddev, +stddev) on the MLU device, bf16 by default.
@@ -80,19 +88,27 @@ class Qwen3_5GatedDeltaNetOpsTest : public ::testing::Test {
     xllm_device.synchronize_default_stream();
   }
 
+  void check_fused_post_conv_prep_matches_reference();
+  void check_fused_post_conv_prep_supports_no_l2_norm();
+  void check_causal_conv1d_fn_prefill();
+  void check_causal_conv1d_update_decode();
+  void check_causal_conv1d_update_decode_supports_defaults_and_no_activation();
+  void check_causal_conv1d_update_decode_supports_varlen();
+  void check_fused_recurrent_gated_delta_rule_packed_decode();
+  void check_chunk_gated_delta_rule_forward();
+  void check_fused_sigmoid_gating_delta_rule_update_matches_reference();
+  void
+  check_fused_sigmoid_gating_delta_rule_update_supports_dense_kda_and_out_of_place_state();
+  void
+  check_fused_sigmoid_gating_delta_rule_update_common_api_passes_accepted_prefix();
+  void check_causal_conv1d_update_uses_accepted_prefix(int64_t query_width);
+  void check_fused_sigmoid_gating_delta_rule_update_rebased_checkpoint(
+      int64_t query_width);
+
   static torch::Device device_;
 };
 
 torch::Device Qwen3_5GatedDeltaNetOpsTest::device_ = torch::kCPU;
-
-class Qwen3_5GatedDeltaNetSpecVerifyOpsTest
-    : public Qwen3_5GatedDeltaNetOpsTest,
-      public ::testing::WithParamInterface<int64_t> {};
-
-std::string spec_verify_width_name(
-    const ::testing::TestParamInfo<int64_t>& info) {
-  return "Width" + std::to_string(info.param);
-}
 
 // Build the (batch, token_block_offset, tot) triple used by the MLU
 // causal_conv1d_fn kernel. Mirrors the layout prepared by the Qwen3.5 model
@@ -399,44 +415,14 @@ torch::Tensor select_rebased_checkpoint_rows(
 }
 
 // ===========================================================================
-// fused_gdn_gating: computes (g, beta) from A_log, a, b, dt_bias.
+// Gating is exercised through the production fused_post_conv_prep path.
 // ===========================================================================
-TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedGdnGatingShapeAndDeterminism) {
-  // num_heads must be one of {4,8,12,16,24,32,48,64} (algo table).
-  const int64_t num_heads = 16;
-  const int64_t num_tokens = 32;
-  auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(device_);
-
-  auto a = MakeNoise("gdn_gating.a", {num_tokens, num_heads}, 0.02f);
-  auto b = MakeNoise("gdn_gating.b", {num_tokens, num_heads}, 0.02f);
-  auto a_log = MakeNoise("gdn_gating.A_log", {num_heads}, 0.02f);
-  auto dt_bias = MakeOnes({num_heads}, torch::kBFloat16);
-
-  auto [g, beta] = fused_gdn_gating(
-      a_log, a, b, dt_bias, /*beta=*/1.0f, /*threshold=*/20.0f);
-  Sync();
-
-  // g: [1, num_tokens, num_heads] fp32, beta: [1, num_tokens, num_heads] bf16.
-  EXPECT_EQ(g.sizes(), torch::IntArrayRef({1, num_tokens, num_heads}));
-  EXPECT_EQ(g.scalar_type(), torch::kFloat32);
-  EXPECT_EQ(beta.sizes(), torch::IntArrayRef({1, num_tokens, num_heads}));
-  EXPECT_EQ(beta.scalar_type(), torch::kBFloat16);
-
-  auto g_cpu = g.flatten().to(torch::kFloat32).cpu();
-  EXPECT_TRUE(torch::isfinite(g_cpu).all().item<bool>()) << "g must be finite";
-
-  // Determinism: same inputs -> same outputs.
-  auto [g2, beta2] = fused_gdn_gating(
-      a_log, a, b, dt_bias, /*beta=*/1.0f, /*threshold=*/20.0f);
-  Sync();
-  EXPECT_TRUE(torch::allclose(g, g2, /*rtol=*/1e-5, /*atol=*/1e-6));
-  EXPECT_TRUE(torch::allclose(beta, beta2, /*rtol=*/1e-3, /*atol=*/1e-4));
-}
 
 // ===========================================================================
 // fused_post_conv_prep: split + q/k l2norm + gating after causal conv.
 // ===========================================================================
-TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedPostConvPrepMatchesReference) {
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_fused_post_conv_prep_matches_reference() {
   const int64_t num_k_heads = 16;
   const int64_t num_v_heads = 32;
   const int64_t head_k_dim = 128;
@@ -495,14 +481,15 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedPostConvPrepMatchesReference) {
   EXPECT_EQ(g.scalar_type(), torch::kFloat32);
   EXPECT_EQ(beta.scalar_type(), torch::kFloat32);
 
-  EXPECT_TRUE(torch::allclose(q, q_ref, /*rtol=*/1e-2, /*atol=*/1e-2));
-  EXPECT_TRUE(torch::allclose(k, k_ref, /*rtol=*/1e-2, /*atol=*/1e-2));
-  EXPECT_TRUE(torch::allclose(v, v_ref, /*rtol=*/1e-3, /*atol=*/1e-3));
-  EXPECT_TRUE(torch::allclose(g, g_ref, /*rtol=*/1e-4, /*atol=*/1e-4));
-  EXPECT_TRUE(torch::allclose(beta, beta_ref, /*rtol=*/1e-4, /*atol=*/1e-4));
+  EXPECT_TRUE(test::scaled_close(q, q_ref, /*rtol=*/1e-2, /*atol=*/1e-2));
+  EXPECT_TRUE(test::scaled_close(k, k_ref, /*rtol=*/1e-2, /*atol=*/1e-2));
+  EXPECT_TRUE(test::scaled_close(v, v_ref, /*rtol=*/1e-3, /*atol=*/1e-3));
+  EXPECT_TRUE(test::scaled_close(g, g_ref, /*rtol=*/1e-4, /*atol=*/1e-4));
+  EXPECT_TRUE(test::scaled_close(beta, beta_ref, /*rtol=*/1e-4, /*atol=*/1e-4));
 }
 
-TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedPostConvPrepSupportsNoL2Norm) {
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_fused_post_conv_prep_supports_no_l2_norm() {
   const int64_t num_k_heads = 2;
   const int64_t num_v_heads = 4;
   const int64_t head_k_dim = 128;
@@ -537,8 +524,8 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedPostConvPrepSupportsNoL2Norm) {
                                                  /*output_g_exp=*/false);
   Sync();
 
-  EXPECT_TRUE(torch::allclose(q, q_ref, /*rtol=*/1e-3, /*atol=*/1e-3));
-  EXPECT_TRUE(torch::allclose(k, k_ref, /*rtol=*/1e-3, /*atol=*/1e-3));
+  EXPECT_TRUE(test::scaled_close(q, q_ref, /*rtol=*/1e-3, /*atol=*/1e-3));
+  EXPECT_TRUE(test::scaled_close(k, k_ref, /*rtol=*/1e-3, /*atol=*/1e-3));
   EXPECT_TRUE(torch::isfinite(v.to(torch::kFloat32)).all().item<bool>());
   EXPECT_TRUE(torch::isfinite(g).all().item<bool>());
   EXPECT_TRUE(torch::isfinite(beta).all().item<bool>());
@@ -547,7 +534,7 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedPostConvPrepSupportsNoL2Norm) {
 // ===========================================================================
 // causal_conv1d_fn: prefill path. x is [channels, num_tokens].
 // ===========================================================================
-TEST_F(Qwen3_5GatedDeltaNetOpsTest, CausalConv1dFnPrefill) {
+void Qwen3_5GatedDeltaNetOpsTest::check_causal_conv1d_fn_prefill() {
   // channels must be in the pre-compiled dim_to_algo_id set.
   const int64_t channels = 1024;
   const int64_t conv_kernel = 4;
@@ -609,14 +596,14 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, CausalConv1dFnPrefill) {
                                std::nullopt,
                                true);
   Sync();
-  EXPECT_TRUE(torch::allclose(out, out2, /*rtol=*/1e-3, /*atol=*/1e-4))
+  EXPECT_TRUE(test::scaled_close(out, out2, /*rtol=*/1e-3, /*atol=*/1e-4))
       << "conv1d_fn should be deterministic for fixed inputs";
 }
 
 // ===========================================================================
 // causal_conv1d_update_decode: decode path. x is [batch, dim, seqlen].
 // ===========================================================================
-TEST_F(Qwen3_5GatedDeltaNetOpsTest, CausalConv1dUpdateDecode) {
+void Qwen3_5GatedDeltaNetOpsTest::check_causal_conv1d_update_decode() {
   // dim must be in the pre-compiled dim_to_algo_id set.
   const int64_t dim = 1024;
   const int64_t width = 4;
@@ -661,13 +648,13 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, CausalConv1dUpdateDecode) {
       (conv_state_run1.index({conv_state_indices}).to(torch::kFloat32) -
        conv_state_ref.to(torch::kFloat32))
           .abs();
-  EXPECT_TRUE(torch::allclose(out, out_ref, /*rtol=*/1e-2, /*atol=*/5e-2))
+  EXPECT_TRUE(test::scaled_close(out, out_ref, /*rtol=*/1e-2, /*atol=*/5e-2))
       << "max out diff: " << out_abs_diff.max().item<float>()
       << ", mean out diff: " << out_abs_diff.mean().item<float>();
-  EXPECT_TRUE(torch::allclose(conv_state_run1.index({conv_state_indices}),
-                              conv_state_ref,
-                              /*rtol=*/1e-2,
-                              /*atol=*/5e-2))
+  EXPECT_TRUE(test::scaled_close(conv_state_run1.index({conv_state_indices}),
+                                 conv_state_ref,
+                                 /*rtol=*/1e-2,
+                                 /*atol=*/5e-2))
       << "max state diff: " << state_abs_diff.max().item<float>()
       << ", mean state diff: " << state_abs_diff.mean().item<float>();
 
@@ -681,12 +668,12 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, CausalConv1dUpdateDecode) {
                                           /*activation=*/true,
                                           /*pad_slot_id=*/-1);
   Sync();
-  EXPECT_TRUE(torch::allclose(out, out2, /*rtol=*/1e-3, /*atol=*/1e-4))
+  EXPECT_TRUE(test::scaled_close(out, out2, /*rtol=*/1e-3, /*atol=*/1e-4))
       << "conv1d_update_decode should be deterministic for fixed inputs";
 }
 
-TEST_F(Qwen3_5GatedDeltaNetOpsTest,
-       CausalConv1dUpdateDecodeSupportsDefaultsAndNoActivation) {
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_causal_conv1d_update_decode_supports_defaults_and_no_activation() {
   const int64_t dim = 1024;
   const int64_t width = 4;
   const int64_t batch_size = 2;
@@ -713,14 +700,15 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest,
   Sync();
 
   EXPECT_EQ(out.sizes(), x.sizes());
-  EXPECT_TRUE(torch::allclose(out, out_ref, /*rtol=*/1e-2, /*atol=*/5e-2));
-  EXPECT_TRUE(torch::allclose(conv_state,
-                              conv_state_ref,
-                              /*rtol=*/1e-2,
-                              /*atol=*/5e-2));
+  EXPECT_TRUE(test::scaled_close(out, out_ref, /*rtol=*/1e-2, /*atol=*/5e-2));
+  EXPECT_TRUE(test::scaled_close(conv_state,
+                                 conv_state_ref,
+                                 /*rtol=*/1e-2,
+                                 /*atol=*/5e-2));
 }
 
-TEST_F(Qwen3_5GatedDeltaNetOpsTest, CausalConv1dUpdateDecodeSupportsVarlen) {
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_causal_conv1d_update_decode_supports_varlen() {
   const int64_t dim = 1024;
   const int64_t width = 4;
   const int64_t batch_size = 2;
@@ -756,11 +744,11 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, CausalConv1dUpdateDecodeSupportsVarlen) {
   Sync();
 
   EXPECT_EQ(out.sizes(), x.sizes());
-  EXPECT_TRUE(torch::allclose(out, out_ref, /*rtol=*/1e-2, /*atol=*/5e-2));
-  EXPECT_TRUE(torch::allclose(conv_state,
-                              conv_state_ref,
-                              /*rtol=*/1e-2,
-                              /*atol=*/5e-2));
+  EXPECT_TRUE(test::scaled_close(out, out_ref, /*rtol=*/1e-2, /*atol=*/5e-2));
+  EXPECT_TRUE(test::scaled_close(conv_state,
+                                 conv_state_ref,
+                                 /*rtol=*/1e-2,
+                                 /*atol=*/5e-2));
 }
 
 void run_causal_conv1d_update_spec_verify_test(
@@ -832,20 +820,20 @@ void run_causal_conv1d_update_spec_verify_test(
       (conv_state_run.index({conv_state_indices}).to(torch::kFloat32) -
        conv_state_ref.index({conv_state_indices}).to(torch::kFloat32))
           .abs();
-  EXPECT_TRUE(torch::allclose(out, out_ref, /*rtol=*/1e-2, /*atol=*/5e-2))
+  EXPECT_TRUE(test::scaled_close(out, out_ref, /*rtol=*/1e-2, /*atol=*/5e-2))
       << "max out diff: " << out_abs_diff.max().item<float>()
       << ", mean out diff: " << out_abs_diff.mean().item<float>();
-  EXPECT_TRUE(torch::allclose(conv_state_run.index({conv_state_indices}),
-                              conv_state_ref.index({conv_state_indices}),
-                              /*rtol=*/1e-2,
-                              /*atol=*/5e-2))
+  EXPECT_TRUE(test::scaled_close(conv_state_run.index({conv_state_indices}),
+                                 conv_state_ref.index({conv_state_indices}),
+                                 /*rtol=*/1e-2,
+                                 /*atol=*/5e-2))
       << "max state diff: " << state_abs_diff.max().item<float>()
       << ", mean state diff: " << state_abs_diff.mean().item<float>();
 }
 
-TEST_P(Qwen3_5GatedDeltaNetSpecVerifyOpsTest,
-       CausalConv1dUpdateUsesAcceptedPrefix) {
-  const int32_t q_max_seq_len = static_cast<int32_t>(GetParam());
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_causal_conv1d_update_uses_accepted_prefix(int64_t query_width) {
+  const int32_t q_max_seq_len = static_cast<int32_t>(query_width);
   const std::string key_prefix =
       "conv1d_spec_width" + std::to_string(q_max_seq_len);
   run_causal_conv1d_update_spec_verify_test(
@@ -856,7 +844,8 @@ TEST_P(Qwen3_5GatedDeltaNetSpecVerifyOpsTest,
 // fused_recurrent_gated_delta_rule_packed_decode: decode path.
 // mixed_qkv: [B, qkv_dim], ssm_cache: [num_slots, HV, V, K] (fp32).
 // ===========================================================================
-TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedRecurrentGatedDeltaRulePackedDecode) {
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_fused_recurrent_gated_delta_rule_packed_decode() {
   // K == V == 128 (qwen3.5) keeps the state K/V layout ambiguity harmless.
   const int64_t H = 8;
   const int64_t HV = 8;
@@ -923,13 +912,13 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedRecurrentGatedDeltaRulePackedDecode) {
   auto state_abs_diff =
       (final_state.to(torch::kFloat32) - final_state_ref.to(torch::kFloat32))
           .abs();
-  EXPECT_TRUE(torch::allclose(out, out_ref, /*rtol=*/1e-2, /*atol=*/2e-2))
+  EXPECT_TRUE(test::scaled_close(out, out_ref, /*rtol=*/1e-2, /*atol=*/2e-2))
       << "max out diff: " << out_abs_diff.max().item<float>()
       << ", mean out diff: " << out_abs_diff.mean().item<float>();
-  EXPECT_TRUE(torch::allclose(final_state,
-                              final_state_ref,
-                              /*rtol=*/1e-2,
-                              /*atol=*/2e-2))
+  EXPECT_TRUE(test::scaled_close(final_state,
+                                 final_state_ref,
+                                 /*rtol=*/1e-2,
+                                 /*atol=*/2e-2))
       << "max state diff: " << state_abs_diff.max().item<float>()
       << ", mean state diff: " << state_abs_diff.mean().item<float>();
 
@@ -946,15 +935,15 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, FusedRecurrentGatedDeltaRulePackedDecode) {
                                                      ssm_state_indices,
                                                      true);
   Sync();
-  EXPECT_TRUE(torch::allclose(out, out2, /*rtol=*/1e-3, /*atol=*/1e-4))
+  EXPECT_TRUE(test::scaled_close(out, out2, /*rtol=*/1e-3, /*atol=*/1e-4))
       << "recurrent decode should be deterministic for fixed inputs";
 }
 
 // ===========================================================================
 // fused_sigmoid_gating_delta_rule_update: fused gating + recurrent update.
 // ===========================================================================
-TEST_F(Qwen3_5GatedDeltaNetOpsTest,
-       FusedSigmoidGatingDeltaRuleUpdateMatchesReference) {
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_fused_sigmoid_gating_delta_rule_update_matches_reference() {
   const int64_t num_k_heads = 16;
   const int64_t num_v_heads = 32;
   const int64_t head_k_dim = 128;
@@ -1054,19 +1043,19 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest,
   auto state_abs_diff =
       (final_state.to(torch::kFloat32) - final_state_ref.to(torch::kFloat32))
           .abs();
-  EXPECT_TRUE(torch::allclose(out, out_ref, /*rtol=*/1e-2, /*atol=*/1e-2))
+  EXPECT_TRUE(test::scaled_close(out, out_ref, /*rtol=*/1e-2, /*atol=*/1e-2))
       << "max out diff: " << out_abs_diff.max().item<float>()
       << ", mean out diff: " << out_abs_diff.mean().item<float>();
-  EXPECT_TRUE(torch::allclose(final_state,
-                              final_state_ref,
-                              /*rtol=*/1e-2,
-                              /*atol=*/1e-2))
+  EXPECT_TRUE(test::scaled_close(final_state,
+                                 final_state_ref,
+                                 /*rtol=*/1e-2,
+                                 /*atol=*/1e-2))
       << "max state diff: " << state_abs_diff.max().item<float>()
       << ", mean state diff: " << state_abs_diff.mean().item<float>();
 }
 
-TEST_F(Qwen3_5GatedDeltaNetOpsTest,
-       FusedSigmoidGatingDeltaRuleUpdateSupportsDenseKdaAndOutOfPlaceState) {
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_fused_sigmoid_gating_delta_rule_update_supports_dense_kda_and_out_of_place_state() {
   const int64_t batch_size = 2;
   const int64_t num_tokens = 2;
   const int64_t num_k_heads = 1;
@@ -1187,13 +1176,13 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest,
       final_state.sizes(),
       torch::IntArrayRef(
           {batch_size * num_tokens, num_v_heads, head_v_dim, head_k_dim}));
-  EXPECT_TRUE(torch::allclose(out, out_ref, /*rtol=*/1e-2, /*atol=*/1e-2));
-  EXPECT_TRUE(torch::allclose(
+  EXPECT_TRUE(test::scaled_close(out, out_ref, /*rtol=*/1e-2, /*atol=*/1e-2));
+  EXPECT_TRUE(test::scaled_close(
       final_state, final_state_ref, /*rtol=*/1e-2, /*atol=*/1e-2));
 }
 
-TEST_F(Qwen3_5GatedDeltaNetOpsTest,
-       FusedSigmoidGatingDeltaRuleUpdateCommonApiPassesAcceptedPrefix) {
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_fused_sigmoid_gating_delta_rule_update_common_api_passes_accepted_prefix() {
   const int64_t num_k_heads = 16;
   const int64_t num_v_heads = 32;
   const int64_t head_k_dim = 128;
@@ -1267,14 +1256,14 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest,
   Sync();
 
   EXPECT_EQ(out.sizes(), expected_out.sizes());
-  EXPECT_TRUE(torch::allclose(out,
-                              expected_out,
-                              /*rtol=*/1e-3,
-                              /*atol=*/1e-4));
-  EXPECT_TRUE(torch::allclose(params.initial_state_source,
-                              expected_final_state,
-                              /*rtol=*/1e-3,
-                              /*atol=*/1e-4));
+  EXPECT_TRUE(test::scaled_close(out,
+                                 expected_out,
+                                 /*rtol=*/1e-3,
+                                 /*atol=*/1e-4));
+  EXPECT_TRUE(test::scaled_close(params.initial_state_source,
+                                 expected_final_state,
+                                 /*rtol=*/1e-3,
+                                 /*atol=*/1e-4));
 }
 
 void run_rebased_ssm_checkpoint_group_test(const torch::Device& device,
@@ -1364,20 +1353,20 @@ void run_rebased_ssm_checkpoint_group_test(const torch::Device& device,
   Device xllm_device(device);
   xllm_device.synchronize_default_stream();
 
-  EXPECT_TRUE(torch::allclose(out1, out_ref1, /*rtol=*/1e-2, /*atol=*/1e-2))
+  EXPECT_TRUE(test::scaled_close(out1, out_ref1, /*rtol=*/1e-2, /*atol=*/1e-2))
       << "Rebased Checkpoint Group first iteration output mismatch";
-  EXPECT_TRUE(torch::allclose(
+  EXPECT_TRUE(test::scaled_close(
       select_rebased_checkpoint_rows(final_state1, ssm_state_indices),
       select_rebased_checkpoint_rows(state_ref1, ssm_state_indices),
       /*rtol=*/1e-2,
       /*atol=*/1e-2))
       << "Rebased Checkpoint Group first iteration checkpoint mismatch";
-  EXPECT_FALSE(torch::allclose(final_state1.index({ssm_state_indices.select(
-                                   /*dim=*/1, /*index=*/0)}),
-                               initial_state.index({ssm_state_indices.select(
-                                   /*dim=*/1, /*index=*/0)}),
-                               /*rtol=*/1e-5,
-                               /*atol=*/1e-6))
+  EXPECT_FALSE(test::scaled_close(final_state1.index({ssm_state_indices.select(
+                                      /*dim=*/1, /*index=*/0)}),
+                                  initial_state.index({ssm_state_indices.select(
+                                      /*dim=*/1, /*index=*/0)}),
+                                  /*rtol=*/1e-5,
+                                  /*atol=*/1e-6))
       << "Rebased Checkpoint Group offset 0 must be rewritten";
 
   auto [out_ref2, state_ref2] = FusedSigmoidSpecVerifyRef(q2,
@@ -1411,10 +1400,10 @@ void run_rebased_ssm_checkpoint_group_test(const torch::Device& device,
                                              second_accepted);
   xllm_device.synchronize_default_stream();
 
-  EXPECT_TRUE(torch::allclose(out2, out_ref2, /*rtol=*/1e-2, /*atol=*/1e-2))
+  EXPECT_TRUE(test::scaled_close(out2, out_ref2, /*rtol=*/1e-2, /*atol=*/1e-2))
       << "Rebased Checkpoint Group accepted prefix 1 must resume from "
          "rewritten offset 0";
-  EXPECT_TRUE(torch::allclose(
+  EXPECT_TRUE(test::scaled_close(
       select_rebased_checkpoint_rows(final_state2, ssm_state_indices),
       select_rebased_checkpoint_rows(state_ref2, ssm_state_indices),
       /*rtol=*/1e-2,
@@ -1422,25 +1411,21 @@ void run_rebased_ssm_checkpoint_group_test(const torch::Device& device,
       << "Rebased Checkpoint Group second iteration checkpoint mismatch";
 }
 
-TEST_P(Qwen3_5GatedDeltaNetSpecVerifyOpsTest,
-       FusedSigmoidGatingDeltaRuleUpdateRebasedCheckpoint) {
-  const int64_t q_max_seq_len = GetParam();
+void Qwen3_5GatedDeltaNetOpsTest::
+    check_fused_sigmoid_gating_delta_rule_update_rebased_checkpoint(
+        int64_t query_width) {
+  const int64_t q_max_seq_len = query_width;
   const std::string key_prefix =
       "sigmoid_rebased_width" + std::to_string(q_max_seq_len);
   run_rebased_ssm_checkpoint_group_test(device_, key_prefix, q_max_seq_len);
 }
-
-INSTANTIATE_TEST_SUITE_P(SpecVerifyWidths,
-                         Qwen3_5GatedDeltaNetSpecVerifyOpsTest,
-                         ::testing::Values(int64_t{2}, int64_t{3}, int64_t{4}),
-                         spec_verify_width_name);
 
 // ===========================================================================
 // ChunkGatedDeltaRule: prefill chunked kernel.
 // num_k_heads in {1,2,4,8,16,32}, num_v_heads in {1,2,4,6,8,12,16,24,32,48,64}
 // and num_v_heads % num_k_heads == 0.
 // ===========================================================================
-TEST_F(Qwen3_5GatedDeltaNetOpsTest, ChunkGatedDeltaRuleForward) {
+void Qwen3_5GatedDeltaNetOpsTest::check_chunk_gated_delta_rule_forward() {
   const int64_t num_k_heads = 4;  // Hg
   const int64_t num_v_heads = 8;  // H
   const int64_t head_k_dim = 128;
@@ -1462,6 +1447,8 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, ChunkGatedDeltaRuleForward) {
       "chunk.g", {batch_size, seq_len, num_v_heads}, 0.002f, torch::kFloat32);
   auto beta =
       MakeNoise("chunk.beta", {batch_size, seq_len, num_v_heads}, 0.02f);
+  g = -g.abs() - 0.1f;
+  beta = torch::sigmoid(beta.to(torch::kFloat32)).to(torch::kBFloat16);
   // initial_state: mirror the layer path -- ssm_cache [B, H, K, V] transposed
   // to [B, H, V, K], fp32.
   auto initial_state =
@@ -1501,26 +1488,104 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, ChunkGatedDeltaRuleForward) {
                   .item<bool>())
       << "chunk GDN final state must be finite";
 
-  // Determinism: rebuild inputs with the same seeds for a second run.
-  auto q2 = MakeNoise(
-      "chunk.q", {batch_size, seq_len, num_k_heads, head_k_dim}, 0.01f);
-  auto k2 = MakeNoise(
-      "chunk.k", {batch_size, seq_len, num_k_heads, head_k_dim}, 0.01f);
-  auto v2 = MakeNoise(
-      "chunk.v", {batch_size, seq_len, num_v_heads, head_v_dim}, 0.01f);
-  auto g2 = MakeNoise(
-      "chunk.g", {batch_size, seq_len, num_v_heads}, 0.002f, torch::kFloat32);
-  auto beta2 =
-      MakeNoise("chunk.beta", {batch_size, seq_len, num_v_heads}, 0.02f);
-  auto init2 = MakeNoise("chunk.initial_state",
-                         {batch_size, num_v_heads, head_v_dim, head_k_dim},
-                         0.01f,
-                         torch::kFloat32);
-  auto [o2, _] = chunk_gdr->forward(
-      q2, k2, v2, g2, beta2, init2, cu_seqlens, chunk_indices, true, true);
-  Sync();
-  EXPECT_TRUE(torch::allclose(o, o2, /*rtol=*/1e-3, /*atol=*/1e-4))
-      << "chunk GDN should be deterministic for fixed inputs";
+  auto normalize = [](const torch::Tensor& x) {
+    const auto cpu = x.cpu();
+    return (cpu / cpu.norm(2.0, -1, true).clamp_min(1e-6)).to(torch::kFloat32);
+  };
+  const auto q_ref = normalize(q) / std::sqrt(static_cast<double>(head_k_dim));
+  const auto k_ref = normalize(k);
+  const auto v_ref = v.cpu().to(torch::kFloat32);
+  const auto gates = g.cpu();
+  const auto betas = beta.cpu().to(torch::kFloat32);
+  auto state = initial_state.cpu().clone().squeeze(0);
+  auto expected = torch::empty(o.sizes(), torch::kBFloat16);
+  for (int64_t token = 0; token < seq_len; ++token) {
+    const auto key = k_ref[0][token].repeat_interleave(2, 0);
+    const auto query = q_ref[0][token].repeat_interleave(2, 0);
+    state *= gates[0][token].exp().view({num_v_heads, 1, 1});
+    const auto delta = (v_ref[0][token] - (state * key.unsqueeze(1)).sum(-1)) *
+                       betas[0][token].unsqueeze(1);
+    state += delta.unsqueeze(2) * key.unsqueeze(1);
+    expected[0][token].copy_((state * query.unsqueeze(1)).sum(-1));
+  }
+  EXPECT_TRUE(test::scaled_close(o, expected, 0.02, 0.002));
+  EXPECT_TRUE(
+      test::scaled_close(final_state.cpu(), state.unsqueeze(0), 0.02, 0.002));
+}
+
+TEST_F(Qwen3_5GatedDeltaNetOpsTest, PostConvPrepMatchesProductionModes) {
+  {
+    SCOPED_TRACE("FusedPostConvPrepMatchesReference");
+    ASSERT_NO_FATAL_FAILURE(check_fused_post_conv_prep_matches_reference());
+  }
+  {
+    SCOPED_TRACE("FusedPostConvPrepSupportsNoL2Norm");
+    ASSERT_NO_FATAL_FAILURE(check_fused_post_conv_prep_supports_no_l2_norm());
+  }
+}
+
+TEST_F(Qwen3_5GatedDeltaNetOpsTest, ConvolutionPrefillDecodeAndVarlen) {
+  {
+    SCOPED_TRACE("CausalConv1dFnPrefill");
+    ASSERT_NO_FATAL_FAILURE(check_causal_conv1d_fn_prefill());
+  }
+  {
+    SCOPED_TRACE("CausalConv1dUpdateDecode");
+    ASSERT_NO_FATAL_FAILURE(check_causal_conv1d_update_decode());
+  }
+  {
+    SCOPED_TRACE("CausalConv1dUpdateDecodeSupportsDefaultsAndNoActivation");
+    ASSERT_NO_FATAL_FAILURE(
+        check_causal_conv1d_update_decode_supports_defaults_and_no_activation());
+  }
+  {
+    SCOPED_TRACE("CausalConv1dUpdateDecodeSupportsVarlen");
+    ASSERT_NO_FATAL_FAILURE(
+        check_causal_conv1d_update_decode_supports_varlen());
+  }
+}
+
+TEST_F(Qwen3_5GatedDeltaNetOpsTest, RecurrentAndChunkOutputsMatchReference) {
+  {
+    SCOPED_TRACE("FusedRecurrentGatedDeltaRulePackedDecode");
+    ASSERT_NO_FATAL_FAILURE(
+        check_fused_recurrent_gated_delta_rule_packed_decode());
+  }
+  {
+    SCOPED_TRACE("ChunkGatedDeltaRuleForward");
+    ASSERT_NO_FATAL_FAILURE(check_chunk_gated_delta_rule_forward());
+  }
+}
+
+TEST_F(Qwen3_5GatedDeltaNetOpsTest,
+       SigmoidUpdatePreservesStateAndAcceptedPrefix) {
+  {
+    SCOPED_TRACE("FusedSigmoidGatingDeltaRuleUpdateMatchesReference");
+    ASSERT_NO_FATAL_FAILURE(
+        check_fused_sigmoid_gating_delta_rule_update_matches_reference());
+  }
+  {
+    SCOPED_TRACE(
+        "FusedSigmoidGatingDeltaRuleUpdateSupportsDenseKdaAndOutOfPlaceState");
+    ASSERT_NO_FATAL_FAILURE(
+        check_fused_sigmoid_gating_delta_rule_update_supports_dense_kda_and_out_of_place_state());
+  }
+  {
+    SCOPED_TRACE(
+        "FusedSigmoidGatingDeltaRuleUpdateCommonApiPassesAcceptedPrefix");
+    ASSERT_NO_FATAL_FAILURE(
+        check_fused_sigmoid_gating_delta_rule_update_common_api_passes_accepted_prefix());
+  }
+}
+
+TEST_F(Qwen3_5GatedDeltaNetOpsTest, VerifyWidthsPreserveAcceptedCheckpoints) {
+  for (int64_t width : {2, 3, 4}) {
+    SCOPED_TRACE(width);
+    ASSERT_NO_FATAL_FAILURE(
+        check_causal_conv1d_update_uses_accepted_prefix(width));
+    ASSERT_NO_FATAL_FAILURE(
+        check_fused_sigmoid_gating_delta_rule_update_rebased_checkpoint(width));
+  }
 }
 
 }  // namespace

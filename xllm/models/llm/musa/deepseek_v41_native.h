@@ -463,10 +463,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK(batched || context_length >= tokens.numel());
     CHECK_GT(tokens.numel(), 0);
     CHECK_EQ(kv_caches.size(), static_cast<size_t>(args_.n_layers()));
-    const int64_t table_count = 1 + static_cast<int64_t>(ratio1_group_ >= 0) +
-                                static_cast<int64_t>(ratio2_group_ >= 0);
+    const int64_t max_group = std::max(ratio1_group_, ratio2_group_);
+    const int64_t min_tables = max_group >= 0 ? (max_group + 1) : 1;
     CHECK(idle_dp_shard ||
-          static_cast<int64_t>(params.multi_block_tables.size()) == table_count);
+          static_cast<int64_t>(params.multi_block_tables.size()) >= min_tables);
     if (!replaying_ && !params.synchronize_all_layers()) {
       return ModelOutput();
     }
@@ -2041,8 +2041,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       ratio1 |= ratio == 1;
       ratio2 |= ratio == 2;
     }
+    // Unified logical-resource layout (origin/xllm_main): group 0 = SWA,
+    // group 1 = KV (shared by both ratio=1 [128 rows/blk] and ratio=2 [64 rows/blk]).
     ratio2_group_ = ratio2 ? 1 : -1;
-    ratio1_group_ = ratio1 ? (ratio2 ? 2 : 1) : -1;
+    ratio1_group_ = ratio1 ? 1 : -1;
     const auto& layers = args_.engram_layer_ids();
     if (layers.empty()) {
       return;

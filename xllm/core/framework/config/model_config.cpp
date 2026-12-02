@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/util/utils.h"
 
 DEFINE_string(model_id, "", "hf model name.");
@@ -39,9 +40,9 @@ DEFINE_string(
     "'vlm' for multimodal (text and images), 'dit' for diffusion models.");
 
 DEFINE_string(model_impl,
-              "",
-              "Model executor implementation. Empty/'native' uses the built-in "
-              "C++ model; 'python' runs the graph via the embedded Python "
+              "native",
+              "Model executor implementation. 'native' uses the built-in C++ "
+              "model; 'python' runs the graph via the embedded Python "
               "interpreter ('python' model package).");
 
 DEFINE_string(task,
@@ -68,6 +69,12 @@ DEFINE_string(tool_call_parser,
 
 DEFINE_bool(enable_qwen3_reranker, false, "Whether to enable qwen3 reranker.");
 
+DEFINE_bool(
+    enable_swa_bounded_replay,
+    false,
+    "Enable lossy DeepSeek-V4.1 SWA bounded replay during prefill. "
+    "Experimental approximate prefill optimization; disabled by default.");
+
 DEFINE_int32(flashinfer_workspace_buffer_size,
              128 * 1024 * 1024,
              "The user reserved workspace buffer used to store intermediate "
@@ -75,11 +82,17 @@ DEFINE_int32(flashinfer_workspace_buffer_size,
 
 DEFINE_string(engram_config,
               "{}",
-              "Engram host-offload switches as a raw JSON object string, e.g. "
-              "'{\"cpu_offload\":true,\"dp_shared_memory\":true}'. Forwarded "
-              "verbatim to the Python executor, which parses and validates it "
-              "(xllm/python/models/engram_config.py). \"{}\" disables both "
-              "switches.");
+              "Engram configuration as a JSON object. Native MLU accepts "
+              "placement (cpu/device), replication (none/per_node), "
+              "communication (allreduce/reduce_scatter_allgather), and "
+              "prefill_hash (cpu/device), e.g. "
+              "'{\"placement\":\"cpu\",\"replication\":\"per_node\"}', "
+              "defaulting to cpu/none/reduce_scatter_allgather/device. "
+              "Communication selection applies to non-shared tables with "
+              "active CP. prefill_hash applies to host-table eager prefill "
+              "with device tokens; decode and graph replay keep CPU hashes. "
+              "The Python NPU executor accepts cpu_offload and "
+              "dp_shared_memory, both disabled by default.");
 
 DEFINE_bool(enable_swa_bounded_replay,
             false,
@@ -87,18 +100,20 @@ DEFINE_bool(enable_swa_bounded_replay,
 
 // NOTE: This is an experimental flag,
 //       it needs to be removed after the function is stable.
-DEFINE_bool(use_cpp_chat_template,
-            true,
-            "Use native C++ chat template for supported models "
-            "(e.g. deepseek_v32, deepseek_v4, deepseek_v41) instead of "
-            "Jinja. Set to false to fallback to Jinja for debugging.");
+DEFINE_bool(
+    use_cpp_chat_template,
+    true,
+    "Use native C++ chat template for supported models "
+    "(e.g. deepseek_v32, deepseek_v4, deepseek_v41, kimi_k3) instead of "
+    "Jinja. Set to false to fallback to Jinja for debugging.");
 
 namespace xllm {
 namespace {
 
 bool is_cpp_chat_template_supported_model(const std::string& model_type) {
   return model_type == "deepseek_v32" || model_type == "deepseek_v4" ||
-         model_type == util::kDeepseekV41ModelType;
+         model_type == util::kDeepseekV41ModelType ||
+         model_type == util::kKimiK3ModelType;
 }
 
 bool is_qwen3_5_model_type(std::string_view model_type) {
@@ -133,6 +148,21 @@ bool ModelConfig::is_python_model_impl(std::string_view model_impl) {
   return model_impl == "python" || model_impl == "py";
 }
 
+std::optional<std::string> ModelConfig::normalize_model_impl(
+    std::string_view model_impl) {
+  // Owner of the accepted aliases and of the canonical values stored in this
+  // config: every writer (Master constructor, spawn worker argv parsing,
+  // pybind entry points) funnels through here so the aliases, the default and
+  // the error surface cannot drift apart.
+  if (model_impl.empty() || model_impl == "native") {
+    return std::string("native");
+  }
+  if (is_python_model_impl(model_impl)) {
+    return std::string("python");
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string> ModelConfig::validate_python_speculative_decode(
     std::string_view model_impl,
     std::string_view model_type,
@@ -143,11 +173,13 @@ std::optional<std::string> ModelConfig::validate_python_speculative_decode(
     return std::nullopt;
   }
 #if defined(USE_NPU)
-  if (speculative_algorithm == "DSpark") {
+  if (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm) ||
+      SpeculativeConfig::is_block_diffusion_algorithm(speculative_algorithm)) {
     return std::nullopt;
   }
   return "Qwen3.5 Python model executor does not support speculative decoding; "
-         "use speculative_algorithm=DSpark, set num_speculative_tokens=0, or "
+         "use speculative_algorithm=DSpark, MTP, DFlash, or DFlash2, set "
+         "num_speculative_tokens=0, or "
          "use the native model executor";
 #else
   (void)speculative_algorithm;

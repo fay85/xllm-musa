@@ -18,25 +18,23 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/common/message.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "processors/audio_processor.h"
 #include "processors/image_processor.h"
+#include "processors/processor_config.h"
 #include "processors/processor_util.h"
 #include "processors/prompt_processor.h"
 #include "processors/video_processor.h"
@@ -54,18 +52,13 @@ class MultimodalProcessorBase {
                               MMData& mm_data,
                               std::vector<int32_t>& token_ids) = 0;
 
-  virtual bool process_pretokenized_prompt(
-      const std::vector<int32_t>& base_tokens,
-      MMData& mm_data,
-      std::vector<int32_t>& token_ids) {
-    (void)base_tokens;
-    (void)mm_data;
-    (void)token_ids;
-    return false;
-  }
-
   virtual bool process_multimodal(const MMInput& inputs,
                                   MMData& data) const = 0;
+
+  virtual bool bind_prompt_tokens(const std::vector<int32_t>& /*token_ids*/,
+                                  MMData& mm_data) const {
+    return !mm_data.valid();
+  }
 
  protected:
   MultimodalProcessorBase(
@@ -75,30 +68,13 @@ class MultimodalProcessorBase {
   bool tokenize(const std::string& prompt,
                 std::vector<int32_t>& token_ids) const;
 
-  // Encodes segments closed by segment_delimiter separately so segments shared
-  // across requests (e.g. a repeated prefix with images) are encoded once.
-  bool tokenize(const std::string& prompt,
-                std::string_view segment_delimiter,
-                std::vector<int32_t>& token_ids) const;
-
   void assign_mm_hash_keys(const MMInput& mm_input, MMData& mm_data) const;
 
   void pad_to_max_length(std::vector<int32_t>& token_ids) const;
 
  private:
-  bool tokenize_segments(const std::string& prompt,
-                         std::string_view segment_delimiter,
-                         std::vector<int32_t>& token_ids) const;
-
-  bool append_cached_segment(std::string segment,
-                             std::vector<int32_t>& token_ids) const;
-
   std::shared_ptr<Tokenizer> tokenizer_;
   TokenizerArgs tokenizer_args_;
-  mutable std::mutex segment_cache_mutex_;
-  mutable std::unordered_map<std::string, std::vector<int32_t>> segment_cache_;
-  mutable std::atomic<bool> segment_reuse_enabled_{true};
-  mutable std::atomic<bool> segment_reuse_verified_{false};
 };
 
 std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
@@ -106,6 +82,18 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
     std::shared_ptr<Tokenizer> tokenizer,
     int64_t max_cache_items,
     const TokenizerArgs& tokenizer_args);
+
+template <typename Processor>
+std::unique_ptr<Processor> create_processor(const ModelArgs& args,
+                                            const ProcessorConfig& config) {
+  if constexpr (std::is_constructible_v<Processor,
+                                        const ModelArgs&,
+                                        const ProcessorConfig&>) {
+    return std::make_unique<Processor>(args, config);
+  } else {
+    return std::make_unique<Processor>(args);
+  }
+}
 
 template <typename PromptProcessor,
           typename ImageProcessor = ImageNoneProcessor,
@@ -116,11 +104,18 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
   MultimodalProcessor(const ModelArgs& model_args,
                       std::shared_ptr<Tokenizer> tokenizer,
                       const TokenizerArgs& tokenizer_args)
-      : MultimodalProcessorBase(std::move(tokenizer), tokenizer_args),
-        image_processor_(std::make_unique<ImageProcessor>(model_args)),
-        video_processor_(std::make_unique<VideoProcessor>(model_args)),
-        audio_processor_(std::make_unique<AudioProcessor>(model_args)),
-        prompt_processor_(std::make_unique<PromptProcessor>(model_args)) {}
+      : MultimodalProcessorBase(std::move(tokenizer), tokenizer_args) {
+    const MultimodalConfig& config = MultimodalConfig::get_instance();
+    const ProcessorConfig overrides(config.processor_args(), "mm_args");
+    image_processor_ = create_processor<ImageProcessor>(model_args, overrides);
+    video_processor_ = create_processor<VideoProcessor>(model_args, overrides);
+    audio_processor_ = create_processor<AudioProcessor>(model_args, overrides);
+    prompt_processor_ =
+        create_processor<PromptProcessor>(model_args, overrides);
+    overrides.validate("image");
+    overrides.validate("video");
+    overrides.validate("audio");
+  }
 
   ~MultimodalProcessor() override = default;
 
@@ -130,7 +125,10 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
     if (!prompt_processor_->process(prompt, mm_data)) {
       return false;
     }
-    if (!tokenize(prompt, prompt_processor_->segment_delimiter(), token_ids)) {
+    if (!tokenize(prompt, token_ids)) {
+      return false;
+    }
+    if (!prompt_processor_->adjust_token_layout(token_ids, mm_data)) {
       return false;
     }
     if (!prompt_processor_->find_mm_spans(token_ids, mm_data)) {
@@ -139,19 +137,12 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
     return true;
   }
 
-  bool process_pretokenized_prompt(
-      const std::vector<int32_t>& base_tokens,
-      MMData& mm_data,
-      std::vector<int32_t>& token_ids) override {
-    if (!prompt_processor_->expand_pretokenized(
-            base_tokens, mm_data, token_ids)) {
-      return false;
+  bool bind_prompt_tokens(const std::vector<int32_t>& token_ids,
+                          MMData& mm_data) const override {
+    if (!mm_data.valid()) {
+      return prompt_processor_->validate_text_tokens(token_ids);
     }
-    pad_to_max_length(token_ids);
-    if (!prompt_processor_->find_mm_spans(token_ids, mm_data)) {
-      return false;
-    }
-    return true;
+    return prompt_processor_->find_mm_spans(token_ids, mm_data);
   }
 
   bool process_multimodal(const MMInput& inputs, MMData& data) const override {

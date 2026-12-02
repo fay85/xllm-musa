@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,7 +23,6 @@ limitations under the License.
 #include <functional>
 #include <numeric>
 #include <optional>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -32,7 +31,6 @@ limitations under the License.
 #include "core/runtime/decode_graph_bucket.h"
 
 namespace {
-using xllm::mlu::get_block_capacity;
 using xllm::mlu::GraphLayout;
 
 // Producer steps have no shared state and use the reserved empty schema. Reuse
@@ -88,15 +86,32 @@ bool dp_tokens_equal(const std::vector<int32_t>& dp_token_nums) {
              });
 }
 
+bool is_dflash2_query(const xllm::runtime::Options& options,
+                      const xllm::ModelInputParams& params) {
+  return options.is_draft_engine() && options.dp_size() == 1 &&
+         options.cp_size() == 1 && options.kv_cache_dtype() == "auto" &&
+         xllm::SpeculativeConfig::is_dflash2_algorithm(
+             options.speculative_algorithm()) &&
+         params.meta.batch_forward_type.is_chunked_prefill() &&
+         options.draft_graph_query_width() > 1 &&
+         params.meta.q_max_seq_len == options.draft_graph_query_width();
+}
+
 bool allows_graph_mode(const xllm::runtime::Options& options,
                        const xllm::MtpModelCapabilities& capabilities,
                        const xllm::ModelInputParams& params) {
   if (options.is_draft_engine()) {
-    return params.meta.batch_forward_type.is_decode();
+    return params.meta.batch_forward_type.is_decode() ||
+           (capabilities.supports_grouped_mtp_graph &&
+            is_dflash2_query(options, params));
   }
-  if (options.enable_speculative_decode() &&
+  const bool supports_target_verify =
       xllm::SpeculativeConfig::is_mtp_algorithm(
-          options.speculative_algorithm()) &&
+          options.speculative_algorithm()) ||
+      (xllm::SpeculativeConfig::is_dflash2_algorithm(
+           options.speculative_algorithm()) &&
+       capabilities.replay_family == xllm::MtpReplayFamily::GLM5);
+  if (options.enable_speculative_decode() && supports_target_verify &&
       capabilities.supports_grouped_mtp_graph) {
     return params.is_spec_verify &&
            params.meta.batch_forward_type.is_chunked_prefill();
@@ -166,10 +181,12 @@ bool supports_ordinary_graph(const xllm::runtime::Options& options,
 }
 
 bool supports_grouped_graph(const xllm::runtime::Options& options,
-                            const xllm::ModelInputParams& params) {
-  if (options.cp_size() > 1 || params.meta.q_max_seq_len <= 0 ||
-      params.meta.num_sequences <= 0 || params.prefill_without_cache ||
+                            const xllm::ModelInputParams& params,
+                            bool cache_slots_required) {
+  if (params.meta.q_max_seq_len <= 0 || params.meta.num_sequences <= 0 ||
+      params.prefill_without_cache ||
       !(params.meta.batch_forward_type.is_decode() ||
+        is_dflash2_query(options, params) ||
         (params.is_spec_verify &&
          params.meta.batch_forward_type.is_chunked_prefill()))) {
     return false;
@@ -187,25 +204,13 @@ bool supports_grouped_graph(const xllm::runtime::Options& options,
                  0) != params.parallel.dp_is_decode.end())) {
     return false;
   }
-  return params.attention.device.block_tables.defined() &&
+  return (params.attention.device.block_tables.defined() ||
+          !params.multi_block_tables.empty()) &&
          params.attention.device.q_seq_lens.defined() &&
          params.attention.device.kv_seq_lens.defined() &&
-         params.attention.device.new_cache_slots.defined();
-}
-
-bool supports_graph_history(const xllm::ModelInputParams& params,
-                            int64_t graph_max_kv_seq_len,
-                            int32_t block_size) {
-  if (!params.attention.device.block_tables.defined()) {
-    return true;
-  }
-  if (graph_max_kv_seq_len <= 0 || params.meta.kv_max_seq_len < 0 ||
-      params.meta.kv_max_seq_len > graph_max_kv_seq_len) {
-    return false;
-  }
-  return params.meta.kv_max_seq_len == 0 ||
-         params.attention.device.block_tables.size(1) >=
-             get_block_capacity(params.meta.kv_max_seq_len, block_size);
+         (cache_slots_required
+              ? params.attention.device.new_cache_slots.defined()
+              : !params.multi_block_tables.empty());
 }
 
 std::optional<GraphLayout> get_graph_layout(
@@ -213,14 +218,18 @@ std::optional<GraphLayout> get_graph_layout(
     const xllm::ModelInputParams& params,
     const xllm::runtime::Options& options,
     bool grouped,
-    bool state_required) {
+    bool cache_slots_required,
+    bool linear_state_required) {
   const auto& offsets = params.attention.host.q_seq_lens;
   if (tokens <= 0 || offsets.size() < 2 || offsets.front() != 0 ||
       offsets.back() != tokens) {
     return std::nullopt;
   }
   const auto& spans = params.attention.host.kpool_query_lens;
-  const int64_t tokens_per_request = spans.empty() ? offsets[1] : spans.front();
+  const int64_t tokens_per_request =
+      grouped && params.meta.spec_verify_width > 1
+          ? params.meta.spec_verify_width
+          : (spans.empty() ? offsets[1] : spans.front());
   if (tokens_per_request <= 0 || tokens % tokens_per_request != 0) {
     return std::nullopt;
   }
@@ -270,7 +279,7 @@ std::optional<GraphLayout> get_graph_layout(
     layout.padded_num_reqs = layout.padded_num_tokens / tokens_per_request;
   }
   if (grouped &&
-      ((state_required && params.embedding.linear_state_ids.empty()) ||
+      ((linear_state_required && params.embedding.linear_state_ids.empty()) ||
        (!params.embedding.linear_state_ids.empty() &&
         params.embedding.linear_state_ids.size() != layout.num_reqs) ||
        (params.is_spec_verify &&
@@ -278,17 +287,29 @@ std::optional<GraphLayout> get_graph_layout(
          params.num_accepted_tokens.numel() != layout.num_reqs)))) {
     return std::nullopt;
   }
+  if (!grouped) {
+    return layout;
+  }
   const auto& attention = params.attention.device;
-  if (grouped &&
-      (attention.q_seq_lens.numel() != static_cast<int64_t>(offsets.size()) ||
-       attention.kv_seq_lens.numel() != static_cast<int64_t>(offsets.size()) ||
-       attention.block_tables.size(0) !=
-           tokens / layout.attention_row_query_len ||
-       attention.new_cache_slots.numel() != tokens ||
-       (params.embedding.linear_state_indices.defined() &&
-        params.embedding.linear_state_indices.numel() != layout.num_reqs) ||
-       (!params.linear_state_validity_mask.empty() &&
-        params.linear_state_validity_mask.size() != layout.num_reqs))) {
+  const int64_t attention_rows = tokens / layout.attention_row_query_len;
+  const bool paging_rows_match =
+      params.multi_block_tables.empty()
+          ? attention.block_tables.defined() &&
+                attention.block_tables.size(0) == attention_rows
+          : std::all_of(params.multi_block_tables.begin(),
+                        params.multi_block_tables.end(),
+                        [attention_rows](const torch::Tensor& table) {
+                          return table.defined() && table.dim() == 2 &&
+                                 table.size(0) == attention_rows;
+                        });
+  if (attention.q_seq_lens.numel() != static_cast<int64_t>(offsets.size()) ||
+      attention.kv_seq_lens.numel() != static_cast<int64_t>(offsets.size()) ||
+      !paging_rows_match ||
+      (cache_slots_required && attention.new_cache_slots.numel() != tokens) ||
+      (params.embedding.linear_state_indices.defined() &&
+       params.embedding.linear_state_indices.numel() != layout.num_reqs) ||
+      (!params.linear_state_validity_mask.empty() &&
+       params.linear_state_validity_mask.size() != layout.num_reqs)) {
     return std::nullopt;
   }
   return layout;
@@ -298,25 +319,14 @@ std::optional<GraphLayout> get_graph_layout(
 
 namespace xllm::mlu {
 
-int64_t get_block_capacity(int64_t max_kv_seq_len, int32_t block_size) {
-  CHECK_GT(max_kv_seq_len, 0);
-  CHECK_GT(block_size, 0);
-  return (max_kv_seq_len + block_size - 1) / block_size;
+std::size_t get_key_size(const GraphKey& key) {
+  std::size_t size = 0;
+  visit_graph_key(key, [&size](int64_t /*value*/) { ++size; });
+  return size;
 }
 
 bool operator==(const GraphKey& lhs, const GraphKey& rhs) {
-  return std::tie(lhs.padded_num_tokens,
-                  lhs.padded_num_reqs,
-                  lhs.attention_row_query_len,
-                  lhs.has_input_embedding,
-                  lhs.multi_block_table_column_counts,
-                  lhs.mtp_topk_schema) ==
-         std::tie(rhs.padded_num_tokens,
-                  rhs.padded_num_reqs,
-                  rhs.attention_row_query_len,
-                  rhs.has_input_embedding,
-                  rhs.multi_block_table_column_counts,
-                  rhs.mtp_topk_schema);
+  return get_key_fields(lhs) == get_key_fields(rhs);
 }
 
 std::size_t GraphKeyHash::operator()(const GraphKey& key) const {
@@ -325,25 +335,12 @@ std::size_t GraphKeyHash::operator()(const GraphKey& key) const {
     seed ^=
         std::hash<int64_t>{}(value) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
   };
-  hash_value(key.padded_num_tokens);
-  hash_value(key.padded_num_reqs);
-  hash_value(key.attention_row_query_len);
-  hash_value(key.has_input_embedding);
-  for (int64_t column_count : key.multi_block_table_column_counts) {
-    hash_value(column_count);
-  }
-  hash_value(key.multi_block_table_column_counts.size());
-  for (int64_t value : key.mtp_topk_schema) {
-    hash_value(value);
-  }
-  hash_value(key.mtp_topk_schema.size());
+  visit_graph_key(key, hash_value);
   return seed;
 }
 
 MluGraphPlanner::MluGraphPlanner(GraphPlannerConfig config)
-    : config_(std::move(config)) {
-  CHECK_GT(config_.options.block_size(), 0);
-}
+    : config_(std::move(config)) {}
 
 GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
   const ModelInputParams& params = step.params;
@@ -356,30 +353,32 @@ GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
   if (!topk_schema.has_value()) {
     return EagerReason::UNSUPPORTED_INPUT;
   }
-  const bool grouped = config_.capabilities.supports_grouped_mtp_graph &&
-                       (config_.state_required || options.is_draft_engine() ||
-                        params.is_spec_verify);
-  if (grouped ? !supports_grouped_graph(options, params)
+  const bool grouped =
+      config_.capabilities.supports_grouped_mtp_graph &&
+      (config_.state_required || options.is_draft_engine() ||
+       params.is_spec_verify || params.meta.spec_verify_width > 1);
+  if (grouped ? !supports_grouped_graph(
+                    options,
+                    params,
+                    config_.capabilities.graph_requires_cache_slots)
               : !supports_ordinary_graph(options, params)) {
     return EagerReason::UNSUPPORTED_INPUT;
   }
-  std::optional<GraphLayout> layout = get_graph_layout(
-      step.tokens, params, options, grouped, config_.state_required);
+  std::optional<GraphLayout> layout =
+      get_graph_layout(step.tokens,
+                       params,
+                       options,
+                       grouped,
+                       config_.capabilities.graph_requires_cache_slots,
+                       config_.linear_state_required);
   if (!layout) {
     return EagerReason::INVALID_LAYOUT;
   }
   if (layout->padded_num_tokens > config_.max_tokens) {
     return EagerReason::TOKEN_LIMIT;
   }
-  if (config_.capabilities.graph_history ==
-      MtpGraphHistoryPolicy::QWEN_FULL_ATTENTION) {
-    layout->cache_pad_slot = -1;
-  }
-  const int64_t capacity = params.attention.device.block_tables.defined()
-                               ? config_.history_capacity
-                               : 0;
-  if (!supports_graph_history(params, capacity, options.block_size())) {
-    return EagerReason::HISTORY_LIMIT;
+  if (layout->cache_pad_slot == 0) {
+    layout->cache_pad_slot = config_.capabilities.graph_cache_pad_slot;
   }
   GraphKey key;
   key.padded_num_tokens = layout->padded_num_tokens;
@@ -390,20 +389,14 @@ GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
   key.multi_block_table_column_counts.reserve(params.multi_block_tables.size());
   for (const torch::Tensor& table : params.multi_block_tables) {
     CHECK_EQ(table.dim(), 2);
-    key.multi_block_table_column_counts.push_back(table.size(1));
+    key.multi_block_table_column_counts.push_back(
+        config_.capabilities.graph_dynamic_multi_block_tables ? 0
+                                                              : table.size(1));
   }
-  if (key.multi_block_table_column_counts.size() + key.mtp_topk_schema.size() >
-      kMaxGraphKeyLayoutFields) {
+  if (get_key_size(key) > kMaxGraphKeyFields) {
     return EagerReason::UNSUPPORTED_INPUT;
   }
-  const int64_t main_columns =
-      capacity > 0 ? get_block_capacity(capacity, options.block_size()) +
-                         (config_.capabilities.graph_history ==
-                                  MtpGraphHistoryPolicy::QWEN_FULL_ATTENTION
-                              ? 1
-                              : 0)
-                   : 0;
-  return GraphPlan{*layout, std::move(key), capacity, main_columns};
+  return GraphPlan{*layout, std::move(key)};
 }
 
 }  // namespace xllm::mlu

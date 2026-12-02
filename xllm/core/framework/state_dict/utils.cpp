@@ -14,11 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "utils.h"
+#include "core/framework/state_dict/utils.h"
 
 #include <glog/logging.h>
-
-
 
 namespace xllm {
 
@@ -28,32 +26,52 @@ namespace {
 
 constexpr int64_t kBlockFp8Size = 128;
 
-torch::Tensor shard_block_fp8_scale(
-    const torch::Tensor& scale,
-    int64_t dim,
-    int32_t rank,
-    int32_t world_size,
-    const std::vector<int64_t>& shard_rows) {
+torch::Tensor normalize_fp32_parameter_dtype(torch::Tensor tensor,
+                                             const torch::Tensor& weight) {
+  if (weight.scalar_type() == torch::kFloat32 &&
+      (tensor.scalar_type() == torch::kBFloat16 ||
+       tensor.scalar_type() == torch::kFloat16)) {
+    return tensor.to(torch::kFloat32);
+  }
+  return tensor;
+}
+
+torch::Tensor shard_block_fp8_scale(const torch::Tensor& scale,
+                                    int64_t dim,
+                                    int32_t rank,
+                                    int32_t world_size,
+                                    const std::vector<int64_t>& shard_rows,
+                                    int32_t num_kv_head_replicas = 1) {
   CHECK(scale.defined()) << "block-fp8 scale is undefined";
   CHECK(dim == 0 || dim == 1) << "block-fp8 scale dim must be 0 or 1";
   CHECK_GT(rank, -1);
+  CHECK_GT(world_size, 0);
   CHECK_LT(rank, world_size);
+  CHECK_GT(num_kv_head_replicas, 0);
+  CHECK_EQ(world_size % num_kv_head_replicas, 0);
   CHECK(!shard_rows.empty()) << "block-fp8 scale partitions are empty";
 
   std::vector<torch::Tensor> shards;
   shards.reserve(shard_rows.size());
   int64_t offset = 0;
-  for (int64_t rows : shard_rows) {
+  for (size_t index = 0; index < shard_rows.size(); ++index) {
+    const int64_t rows = shard_rows[index];
     CHECK_GT(rows, 0) << "block-fp8 scale partition must be positive";
     CHECK_EQ(rows % kBlockFp8Size, 0)
         << "block-fp8 scale partition " << rows
         << " is not aligned to block size " << kBlockFp8Size;
     const int64_t blocks = rows / kBlockFp8Size;
-    CHECK_EQ(blocks % world_size, 0)
-        << "cannot shard " << blocks << " scale blocks across " << world_size
-        << " ranks";
-    const int64_t blocks_per_rank = blocks / world_size;
-    const int64_t start = offset + static_cast<int64_t>(rank) * blocks_per_rank;
+    const bool replicate_kv = index > 0 && num_kv_head_replicas > 1;
+    const int32_t tensor_rank =
+        replicate_kv ? rank / num_kv_head_replicas : rank;
+    const int32_t tensor_world_size =
+        replicate_kv ? world_size / num_kv_head_replicas : world_size;
+    CHECK_EQ(blocks % tensor_world_size, 0)
+        << "cannot shard " << blocks << " scale blocks across "
+        << tensor_world_size << " ranks";
+    const int64_t blocks_per_rank = blocks / tensor_world_size;
+    const int64_t start =
+        offset + static_cast<int64_t>(tensor_rank) * blocks_per_rank;
     shards.emplace_back(scale.slice(dim, start, start + blocks_per_rank));
     offset += blocks;
   }
@@ -134,14 +152,7 @@ void load_weight(const StateDict& state_dict,
   torch::NoGradGuard no_grad;
   const auto tensor = state_dict.get_tensor(name);
   if (tensor.defined()) {
-    torch::Tensor loaded = tensor;
-    if (loaded.scalar_type() != weight.scalar_type() &&
-        (loaded.scalar_type() == torch::kBFloat16 ||
-         loaded.scalar_type() == torch::kFloat16 ||
-         loaded.scalar_type() == torch::kFloat32) &&
-        weight.scalar_type() == torch::kFloat32) {
-      loaded = loaded.to(weight.scalar_type());
-    }
+    const torch::Tensor loaded = normalize_fp32_parameter_dtype(tensor, weight);
     const auto reshaped_tensor =
         reshape_quant_vector_if_compatible(name, weight, loaded);
     CHECK(!weight_is_loaded)
@@ -197,13 +208,13 @@ void load_sharded_weight(const StateDict& state_dict,
           ? state_dict.get_sharded_tensor(name, dim, rank, world_size)
           : [&]() {
               torch::Tensor full = state_dict.get_tensor(name);
-              return full.defined() ? shard_block_fp8_scale(
-                                          full,
-                                          dim,
-                                          rank,
-                                          world_size,
-                                          *block_fp8_shard_rows)
-                                    : full;
+              return full.defined()
+                         ? shard_block_fp8_scale(full,
+                                                 dim,
+                                                 rank,
+                                                 world_size,
+                                                 *block_fp8_shard_rows)
+                         : full;
             }();
   if (tensor.defined()) {
     const auto reshaped_tensor =
@@ -266,14 +277,8 @@ void load_fused_weight(const StateDict& state_dict,
                                       block_fp8_scales_are_separate);
 
   if (weight_is_loaded) {
-    auto merged_weight = torch::cat(accumulated_tensors, /*dim=*/dim);
-    if (merged_weight.scalar_type() != weight.scalar_type() &&
-        (merged_weight.scalar_type() == torch::kBFloat16 ||
-         merged_weight.scalar_type() == torch::kFloat16 ||
-         merged_weight.scalar_type() == torch::kFloat32) &&
-        weight.scalar_type() == torch::kFloat32) {
-      merged_weight = merged_weight.to(weight.scalar_type());
-    }
+    const torch::Tensor merged_weight = normalize_fp32_parameter_dtype(
+        torch::cat(accumulated_tensors, /*dim=*/dim), weight);
     const auto reshaped_weight =
         reshape_quant_vector_if_compatible(name, weight, merged_weight);
     CHECK_EQ(weight.sizes(), reshaped_weight.sizes())
@@ -323,22 +328,24 @@ bool load_tensor_list(const StateDict& state_dict,
     } else if (block_fp8_shard_rows != nullptr) {
       tensor = state_dict.get_tensor(tensor_name);
       if (tensor.defined()) {
-        // Separate checkpoint tensors each contain one projection. A fused
-        // checkpoint tensor contains every partition, so its scale uses the
-        // complete partition vector. Prefix count does not identify either.
+        // The caller specifies the checkpoint layout. Separate tensors each
+        // contain one projection; a fused tensor contains every partition.
         if (block_fp8_scales_are_separate) {
           CHECK_LT(i, block_fp8_shard_rows->size())
               << "missing block-fp8 scale partition for " << tensor_name;
+          tensor = shard_block_fp8_scale(tensor,
+                                         dim,
+                                         tensor_rank,
+                                         tensor_world_size,
+                                         {(*block_fp8_shard_rows)[i]});
+        } else {
+          tensor = shard_block_fp8_scale(tensor,
+                                         dim,
+                                         rank,
+                                         world_size,
+                                         *block_fp8_shard_rows,
+                                         num_kv_head_replicas);
         }
-        const std::vector<int64_t> single_partition_rows =
-            block_fp8_scales_are_separate
-                ? std::vector<int64_t>{(*block_fp8_shard_rows)[i]}
-                : std::vector<int64_t>{};
-        const std::vector<int64_t>& partition_rows =
-            block_fp8_scales_are_separate ? single_partition_rows
-                                          : *block_fp8_shard_rows;
-        tensor = shard_block_fp8_scale(
-            tensor, dim, tensor_rank, tensor_world_size, partition_rows);
       }
     } else {
       tensor = state_dict.get_sharded_tensor(
@@ -691,22 +698,13 @@ void load_merged_block_fp8_scale(const StateDict& state_dict,
   const torch::Tensor sharded =
       shard_block_fp8_scale(tensor, dim, rank, world_size, full_shard_rows);
   int64_t offset = 0;
-  std::vector<torch::Tensor> rank_shards;
-  rank_shards.reserve(scale_shard_sizes.size());
   for (int64_t shard_size : scale_shard_sizes) {
-    rank_shards.emplace_back(sharded.slice(dim, offset, offset + shard_size));
+    CHECK_GT(shard_size, 0);
     offset += shard_size;
   }
   CHECK_EQ(offset, sharded.size(dim))
       << "block-fp8 rank shards do not cover " << state_dict.prefix() << name;
-  torch::Tensor merged = torch::cat(rank_shards, dim);
-  if (merged.scalar_type() != weight.scalar_type() &&
-      (merged.scalar_type() == torch::kBFloat16 ||
-       merged.scalar_type() == torch::kFloat16 ||
-       merged.scalar_type() == torch::kFloat32) &&
-      weight.scalar_type() == torch::kFloat32) {
-    merged = merged.to(weight.scalar_type());
-  }
+  const torch::Tensor merged = normalize_fp32_parameter_dtype(sharded, weight);
   CHECK_EQ(weight.sizes(), merged.sizes())
       << "block-fp8 scale size mismatch for " << state_dict.prefix() << name;
   weight.copy_(merged);

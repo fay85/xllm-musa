@@ -27,6 +27,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <vector>
 
 #include "common/metrics.h"
 #include "common/types.h"
@@ -153,6 +154,8 @@ void FixedStepsScheduler::handle_prefill_requests(
     remaining_token_budget -= allocated_tokens;
     remaining_seq_budget -= allocated_seqs;
     prefill_queue_->pop_top();
+    request->record_first_batched_time();
+    request->mark_first_scheduled(scheduled_timestamp_);
     running_requests_.emplace_back(request);
     running_sequences_.insert(running_sequences_.end(),
                               prefill_sequences.begin(),
@@ -179,6 +182,7 @@ void FixedStepsScheduler::handle_prefill_requests(
 }
 
 std::vector<Batch> FixedStepsScheduler::prepare_batch() {
+  const size_t ingress_request_count = begin_schedule_round();
   Timer timer;
   // propagate new requests to prefill_queue_
   // Include those requests that are preempted by others.
@@ -195,6 +199,7 @@ std::vector<Batch> FixedStepsScheduler::prepare_batch() {
       prefill_queue_->push(request);
     } else {
       // request from prefill instance in disagge pd mode.
+      request->record_first_batched_time();
       running_requests_.emplace_back(request);
     }
   };
@@ -207,7 +212,9 @@ std::vector<Batch> FixedStepsScheduler::prepare_batch() {
 
   std::shared_ptr<Request> request;
   // read from request queue then push to waiting priority queue
-  while (request_queue_.read(request)) {
+  for (size_t index = 0;
+       index < ingress_request_count && request_queue_.read(request);
+       ++index) {
     propagate_request(request);
   }
 
@@ -299,14 +306,25 @@ std::vector<Batch> FixedStepsScheduler::prepare_batch() {
 
   GAUGE_SET(num_running_sequences, running_sequences_.size());
 
-  GAUGE_SET(kv_cache_utilization_perc,
-            kv_cache_manager_->kv_cache_utilization());
-  GAUGE_SET(num_blocks_in_prefix_cache,
-            util::min(kv_cache_manager_->num_blocks_in_prefix_cache()));
-  GAUGE_SET(num_free_blocks, util::max(kv_cache_manager_->num_free_blocks()));
-  GAUGE_SET(num_used_blocks, util::min(kv_cache_manager_->num_used_blocks()));
+  report_kv_cache_metrics(*kv_cache_manager_);
+  report_request_queue_metrics();
 
   return batches;
+}
+
+void FixedStepsScheduler::append_request_queue_metrics(
+    std::vector<std::pair<std::string, size_t>>& queues) {
+  queues.emplace_back(scheduler_queue_metric::kFixedPrefetched,
+                      prefetched_request_ ? 1u : 0u);
+}
+
+void FixedStepsScheduler::prefetch_request(
+    const std::chrono::steady_clock::time_point& deadline) {
+  std::shared_ptr<Request> request;
+  if (request_queue_.tryReadUntil(deadline, request)) {
+    prefetched_request_ = std::move(request);
+    report_request_queue_metrics();
+  }
 }
 
 ScheduleResult FixedStepsScheduler::schedule_request(
@@ -323,6 +341,7 @@ ScheduleResult FixedStepsScheduler::schedule_request(
       // Move running_requests_ and running_sequences_ into result
       result.requests = std::move(running_requests_);
       result.sequences = std::move(running_sequences_);
+      kv_cache_manager_->report_pool_occupancy();
       return result;
     }
     const auto now = absl::Now();
@@ -334,14 +353,12 @@ ScheduleResult FixedStepsScheduler::schedule_request(
     // This wakes up immediately on arrival, avoiding the extra latency and CPU
     // spinning of a fixed sleep under high concurrency. The prefetched request
     // is consumed by the next prepare_batch() call.
-    std::shared_ptr<Request> request;
     const auto wait_deadline = std::chrono::steady_clock::now() +
                                absl::ToChronoNanoseconds(deadline - now);
-    if (request_queue_.tryReadUntil(wait_deadline, request)) {
-      prefetched_request_ = std::move(request);
-    }
+    prefetch_request(wait_deadline);
   }
-  // return empty result
+  // Report the final empty scheduling state once, after any idle retries.
+  kv_cache_manager_->report_pool_occupancy();
   return result;
 }
 
@@ -365,7 +382,25 @@ void FixedStepsScheduler::step(const absl::Duration& timeout) {
                      batches = std::move(result.batches),
                      requests = std::move(result.requests),
                      sequences = std::move(result.sequences)]() mutable {
+      // Surface each internal RecEngine output batch, including non-stream
+      // requests. The frontend records receipt before any final output task.
+      const auto observed_requests =
+          std::make_shared<const std::vector<std::shared_ptr<Request>>>(
+              requests);
+      for (auto& batch : batches) {
+        // A retained/copied Batch must not reference this task's local vector.
+        batch.set_output_observer([observed_requests] {
+          const RequestTiming::TimePoint observed_at =
+              RequestTiming::Clock::now();
+          for (const auto& request : *observed_requests) {
+            request->record_server_first_token(observed_at);
+          }
+        });
+      }
       engine_->step(batches);
+      for (auto& batch : batches) {
+        batch.set_output_observer({});
+      }
 
       // After step completes, check and process finished/cancelled requests
       std::vector<std::shared_ptr<Request>> finished_requests;

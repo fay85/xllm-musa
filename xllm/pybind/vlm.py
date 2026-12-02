@@ -15,12 +15,11 @@
 
 import os
 import signal
-import sys
 import threading
 from collections.abc import Callable
 from typing import Any
 
-from xllm_export import Options, RequestOutput, VLMMaster
+from xllm_export import Options, RequestOutput, VLMMaster, init_config_from_option
 
 from . import utils
 from .errors import ValidationError
@@ -90,10 +89,15 @@ class VLM:
         output_shm_size: int = 128,
         use_cpp_chat_template: bool = True,
         disable_log_stats: bool = True,
+        model_impl: str = "native",
+        enable_return_mm_full_embeddings: bool = False,
+        capture_hidden_state_layer: int = -1,
+        enable_return_embedding_modality_tags: bool = False,
+        max_vit_attention_units_per_chunk: int = 0,
         **kwargs: Any,
     ) -> None:
-        signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-        signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
+        signal.signal(signal.SIGTERM, utils._handle_shutdown_signal)
+        signal.signal(signal.SIGINT, utils._handle_shutdown_signal)
 
         if kwargs:
             unknown = ", ".join(sorted(kwargs.keys()))
@@ -104,9 +108,17 @@ class VLM:
         self.model = model
         model_type = utils._infer_model_type(model)
 
+        model_impl = utils._normalize_model_impl(model_impl)
+        if model_impl == "python":
+            utils._configure_python_runtime()
         options = Options()
         options.model_path = model
+        options.model_impl = model_impl
+        options.use_cpp_chat_template = use_cpp_chat_template
         options.task_type = task
+        options.enable_return_mm_full_embeddings = enable_return_mm_full_embeddings
+        options.capture_hidden_state_layer = capture_hidden_state_layer
+        options.enable_return_embedding_modality_tags = enable_return_embedding_modality_tags
         options.draft_model_path = draft_model
         options.backend = "vlm"
         options.limit_image_per_prompt = limit_image_per_prompt
@@ -116,6 +128,7 @@ class VLM:
         options.enable_prefix_cache = enable_prefix_cache
         options.max_encoder_cache_size = max_encoder_cache_size
         options.max_processor_cache_items = max_processor_cache_items
+        options.max_vit_attention_units_per_chunk = max_vit_attention_units_per_chunk
         options.max_tokens_per_batch = max_tokens_per_batch
         options.max_seqs_per_batch = max_seqs_per_batch
         options.max_tokens_per_chunk_for_prefill = max_tokens_per_chunk_for_prefill
@@ -129,7 +142,7 @@ class VLM:
         free_port = utils.get_free_port()
         options.master_node_addr = "127.0.0.1:" + str(free_port)
         options.transfer_listen_port = transfer_listen_port
-        options.nnodes = nnodes
+        options.nnodes = utils._normalize_offline_nnodes(nnodes)
         options.node_rank = node_rank
         options.dp_size = dp_size
         options.cp_size = cp_size
@@ -149,8 +162,9 @@ class VLM:
         options.input_shm_size = input_shm_size
         options.output_shm_size = output_shm_size
         options.disable_log_stats = disable_log_stats
-        utils._configure_cpp_chat_template(use_cpp_chat_template, model_type)
+        init_config_from_option(options, model_type)
         self.master = VLMMaster(options)
+        utils._register_python_host_shutdown(self.master)
 
     def finish(self) -> None:
         try:

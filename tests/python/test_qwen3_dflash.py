@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -163,8 +165,10 @@ def test_context_projection_uses_tensor_parallel_output_shard(
     assert all_gather.call_args.kwargs == {"dim": -1, "world_size": 2}
 
 
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
 def test_context_projection_writes_each_layer_cache(
     monkeypatch: pytest.MonkeyPatch,
+    position_dtype: torch.dtype,
 ) -> None:
     config = _config()
     model = DFlashQwen3Model(config, torch.float32, torch.device("cpu"))
@@ -182,9 +186,9 @@ def test_context_projection_writes_each_layer_cache(
     monkeypatch.setattr(
         kernels,
         "rms_norm",
-        lambda hidden, weight, eps: hidden
-        * torch.rsqrt(hidden.float().pow(2).mean(dim=-1, keepdim=True) + eps)
-        * weight,
+        lambda hidden, weight, eps: (
+            hidden * torch.rsqrt(hidden.float().pow(2).mean(dim=-1, keepdim=True) + eps) * weight
+        ),
         raising=False,
     )
     reshape_paged_cache = Mock()
@@ -201,7 +205,7 @@ def test_context_projection_writes_each_layer_cache(
 
     projected = model.write_context_kv(
         target_hidden,
-        torch.tensor([0]),
+        torch.tensor([0], dtype=position_dtype),
         torch.tensor([0], dtype=torch.int32),
         [(key_cache, value_cache, None, None, None)],
         synchronizer,
@@ -216,6 +220,45 @@ def test_context_projection_writes_each_layer_cache(
     assert call_args[3] is key_cache
     assert call_args[4] is value_cache
     synchronizer.record_event.assert_called_once_with(0)
+
+
+def test_context_projection_rejects_mrope_positions() -> None:
+    model = DFlashQwen3Model(_config(), torch.float32, torch.device("cpu"))
+
+    with pytest.raises(ValueError, match="token-aligned 1-D"):
+        model.write_context_kv(
+            torch.zeros(2, 4),
+            torch.zeros(3, 2, dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+            [],
+            None,
+        )
+
+
+def test_context_projection_rejects_position_count_mismatch() -> None:
+    model = DFlashQwen3Model(_config(), torch.float32, torch.device("cpu"))
+
+    with pytest.raises(ValueError, match="position/hidden count mismatch"):
+        model.write_context_kv(
+            torch.zeros(2, 4),
+            torch.zeros(3, dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+            [],
+            None,
+        )
+
+
+def test_context_projection_rejects_float_positions() -> None:
+    model = DFlashQwen3Model(_config(), torch.float32, torch.device("cpu"))
+
+    with pytest.raises(ValueError, match="int32 or int64"):
+        model.write_context_kv(
+            torch.zeros(2, 4),
+            torch.zeros(2, dtype=torch.float32),
+            torch.zeros(2, dtype=torch.int32),
+            [],
+            None,
+        )
 
 
 def test_checkpoint_weight_names_load_into_fused_modules(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -264,3 +307,222 @@ def test_checkpoint_weight_names_load_into_fused_modules(monkeypatch: pytest.Mon
     assert model.model.embed_tokens is None
     assert model.lm_head is None
     assert prepare_row_parallel_weight.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# DFlash2 nested dflash_config parsing (incoai/GLM-5.3-DFlash2 layout).
+# ---------------------------------------------------------------------------
+
+
+def test_dflash2_nested_dflash_config_geometry_is_parsed() -> None:
+    """Community DFlash2 checkpoints nest geometry under dflash_config.
+
+    incoai/GLM-5.3-DFlash2 and the GLM-5.3-Flash pairing keep block_size,
+    conv_* and selector_* inside a nested "dflash_config" object while our
+    own exports use flat top-level dflash2_* keys. Both must parse to the
+    same config values (the C++ qwen3.h loader reads only the nested path;
+    the flat-key preference is a Python-side extension).
+    """
+    from xllm.python.models.qwen3_dflash2 import DFlash2Qwen3Config
+
+    geometry = {
+        "block_size": 8,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+    }
+    base = _config_dict(
+        model_type="qwen3",
+        sliding_window=2048,
+        use_sliding_window=True,
+        hidden_size=16,
+    )
+    base.pop("sliding_window")
+    base.pop("use_sliding_window")
+    nested = dict(base, dflash_config=dict(geometry, use_swa=True, swa_window_size=2048))
+    flat = dict(base, sliding_window=2048, use_sliding_window=True, **{f"dflash2_{k}": v for k, v in geometry.items()})
+
+    nested_cfg = DFlash2Qwen3Config.from_dict(nested)
+    flat_cfg = DFlash2Qwen3Config.from_dict(flat)
+    for key in (
+        "dflash2_block_size",
+        "dflash2_conv_group_size",
+        "dflash2_conv_kernel_size",
+        "dflash2_selector_rank",
+        "dflash2_selector_top_k",
+    ):
+        assert getattr(nested_cfg, key) == getattr(flat_cfg, key), key
+    assert nested_cfg.dflash2_block_size == 8
+    assert nested_cfg.dflash2_conv_group_size == 16
+    assert nested_cfg.dflash2_conv_kernel_size == 2
+    assert nested_cfg.dflash2_selector_rank == 256
+    assert nested_cfg.dflash2_selector_top_k == 16
+    assert nested_cfg.sliding_window == flat_cfg.sliding_window == 2048
+    assert nested_cfg.use_sliding_window == flat_cfg.use_sliding_window is True
+
+
+def test_dflash2_flat_keys_take_precedence_over_nested_geometry() -> None:
+    """A config carrying both forms must resolve to the flat top-level key."""
+    from xllm.python.models.qwen3_dflash2 import DFlash2Qwen3Config
+
+    base = _config_dict(model_type="qwen3", sliding_window=2048, use_sliding_window=True, hidden_size=16)
+    cfg_dict = dict(
+        base,
+        dflash_config={
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+        },
+        dflash2_block_size=4,
+    )
+    cfg_dict["use_sliding_window"] = False
+    cfg_dict["dflash_config"].update(use_swa=True, swa_window_size=1024)
+    cfg = DFlash2Qwen3Config.from_dict(cfg_dict)
+    assert cfg.dflash2_block_size == 4
+    assert cfg.dflash2_selector_rank == 256
+    assert cfg.sliding_window == 2048
+    assert not cfg.use_sliding_window
+
+
+def test_dflash2_non_dict_dflash_config_raises() -> None:
+    """A malformed dflash_config (truthy non-dict) must fail loudly.
+
+    ``or {}`` alone cannot recover from e.g. a string value; the explicit
+    isinstance check turns a downstream AttributeError into a clear config
+    error.
+    """
+    from xllm.python.models.qwen3_dflash2 import DFlash2Qwen3Config
+
+    base = _config_dict(model_type="qwen3", sliding_window=2048, use_sliding_window=True, hidden_size=16)
+    cfg_dict = dict(base, dflash_config="not-a-dict")
+    with pytest.raises(ValueError, match="dflash_config must be a dict"):
+        DFlash2Qwen3Config.from_dict(cfg_dict)
+
+
+def test_dflash_mixed_windows_preserve_dflash2_block_attention() -> None:
+    from xllm.python.models.qwen3_dflash2 import DFlash2Qwen3Config, DFlash2Qwen3Model
+
+    values = _config_dict(
+        num_hidden_layers=2,
+        sliding_window=8,
+        use_sliding_window=True,
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    cfg = DFlashQwen3Config.from_dict(values)
+    cfg.validate()
+    model = DFlashQwen3Model(cfg, torch.float32, torch.device("cpu"))
+    sliding, full = (layer.self_attn.attn for layer in model.layers)
+    assert sliding.causal and sliding.attention_window == (7, 0)
+    assert not full.causal and full.attention_window is None
+
+    values.update(
+        num_hidden_layers=1,
+        layer_types=["sliding_attention"],
+        dflash_config=dict(block_size=3, conv_group_size=2, conv_kernel_size=2, selector_rank=2, selector_top_k=2),
+    )
+    cfg2 = DFlash2Qwen3Config.from_dict(values)
+    cfg2.validate()
+    model2 = DFlash2Qwen3Model(cfg2, torch.float32, torch.device("cpu"))
+    attention2 = model2.layers[0].self_attn.attn
+    assert not attention2.causal and attention2.attention_window == (7, 2)
+
+    values.update(num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+    with pytest.raises(ValueError, match="DFlash2 applies the block window to every layer"):
+        DFlash2Qwen3Config.from_dict(values).validate()
+
+
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        ({}, "use_sliding_window=true"),
+        ({"use_sliding_window": False}, "use_sliding_window=true"),
+    ],
+)
+def test_dflash_sliding_rejects_disabled_configuration(overrides: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _config(layer_types=["sliding_attention"], sliding_window=8, **overrides)
+
+
+@pytest.mark.parametrize("dflash2", [False, True])
+def test_sliding_draft_accepts_target_context_parallelism(dflash2: bool) -> None:
+    from xllm.python.models.qwen3_dflash2 import DFlash2Qwen3Config
+
+    values = _config_dict(
+        hidden_size=16,
+        cp_size=2,
+        world_size=2,
+        use_sliding_window=True,
+        sliding_window=8,
+        layer_types=["sliding_attention"],
+        dflash2_block_size=4,
+        dflash2_conv_group_size=16,
+        dflash2_conv_kernel_size=2,
+        dflash2_selector_rank=4,
+        dflash2_selector_top_k=4,
+    )
+    config_cls = DFlash2Qwen3Config if dflash2 else DFlashQwen3Config
+    config = config_cls.from_dict(values)
+    config.validate()
+    assert config.cp_size == 2
+    assert config.layer_types == ("sliding_attention",)
+
+@pytest.mark.parametrize(
+    "variant,expected",
+    [
+        ("full", True),
+        ("full-cp2", True),
+        ("scalar-window", False),
+        ("causal", False),
+        ("mixed", False),
+        ("dflash2", True),
+        ("dflash2-cp2", True),
+        ("dflash2-width", False),
+    ],
+)
+def test_device_only_decode_admits_only_matching_attention(
+    monkeypatch: pytest.MonkeyPatch, variant: str, expected: bool
+) -> None:
+    from xllm.python.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+
+    runtime = SimpleNamespace(is_ascend_a3=lambda: True)
+    monkeypatch.setitem(sys.modules, "xllm_runtime", runtime)
+    config = _config_dict(
+        hidden_size=256,
+        head_dim=128,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=2,
+        draft_query_width=4,
+    )
+    model_cls = DFlashQwen3ForCausalLM
+    if variant.startswith("dflash2"):
+        model_cls = DFlash2Qwen3ForCausalLM
+        config.update(
+            sliding_window=8,
+            use_sliding_window=True,
+            dflash2_block_size=4,
+            dflash2_conv_group_size=16,
+            dflash2_conv_kernel_size=2,
+            dflash2_selector_rank=4,
+            dflash2_selector_top_k=4,
+        )
+    elif variant == "scalar-window":
+        config["sliding_window"] = 8
+    elif variant in ("causal", "mixed"):
+        config.update(
+            sliding_window=8,
+            use_sliding_window=True,
+            layer_types=["sliding_attention", "sliding_attention" if variant == "causal" else "full_attention"],
+        )
+    if variant.endswith("-cp2"):
+        config.update(cp_size=2, world_size=2)
+    model = model_cls(config)
+    if variant == "dflash2-width":
+        model.draft_query_width = 3
+    assert model.supports_device_only_decode_inputs(128) is expected
+    assert not model.supports_device_only_decode_inputs(64)
+    runtime.is_ascend_a3 = lambda: False
+    assert not model.supports_device_only_decode_inputs(128)

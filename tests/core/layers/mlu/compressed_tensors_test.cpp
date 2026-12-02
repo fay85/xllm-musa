@@ -17,35 +17,26 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <unordered_map>
 
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model_context.h"
 #include "core/layers/common/linear.h"
-#include "core/layers/mlu/deepseek_v2_attention.h"
+#include "core/layers/mlu/deepseek_v32/deepseek_v32_attention.h"
 #include "core/layers/mlu/fused_moe.h"
+#include "core/platform/platform.h"
 #include "layers/mlu/tests_utils.h"
+#include "tests/core/layers/mlu/glm5_next_kpool_test_utils.h"
 
 namespace xllm::layer {
 namespace {
-
-QuantArgs ct_args() {
-  QuantArgs args;
-  args.quant_method() = "compressed-tensors";
-  args.bits() = 8;
-  args.is_sym() = true;
-  args.is_compressed_tensors_w8a8_dynamic() = true;
-  args.ignored_modules() = {"re:.*gate$"};
-  return args;
-}
-
-torch::TensorOptions mlu_options() {
-  return torch::TensorOptions()
-      .device(torch::kPrivateUse1, 0)
-      .dtype(torch::kBFloat16);
-}
-
 using Weights = std::unordered_map<std::string, torch::Tensor>;
 
-Weights ct_weights(int64_t out, int64_t in, bool smooth) {
+Weights create_compressed_weights(int64_t out, int64_t in, bool smooth);
+ModelArgs create_compressed_mla_args(bool nope);
+Weights create_compressed_mla_weights(const ModelArgs& args, bool compressed);
+
+Weights create_compressed_weights(int64_t out, int64_t in, bool smooth) {
   Weights result;
   result["weight"] =
       torch::arange(out * in).remainder(15).sub(7).reshape({out, in}).to(
@@ -58,48 +49,7 @@ Weights ct_weights(int64_t out, int64_t in, bool smooth) {
   return result;
 }
 
-// Independent per-token INT8 reference using the checkpoint's dequant scales.
-torch::Tensor reference(const torch::Tensor& input, const Weights& weights) {
-  torch::Tensor x = input.cpu().to(torch::kFloat32);
-  if (weights.contains("smooth")) {
-    x = x * weights.at("smooth").to(torch::kFloat32);
-  }
-  torch::Tensor scale = std::get<0>(x.abs().max(-1, true)) / 127.0;
-  scale = scale.clamp_min(1e-12);
-  torch::Tensor quant = (x / scale).round().clamp(-127, 127);
-  torch::Tensor weight = weights.at("weight").to(torch::kFloat32) *
-                         weights.at("weight_scale").to(torch::kFloat32);
-  return torch::matmul(quant, weight.t()) * scale;
-}
-
-void expect_close(const torch::Tensor& actual, const torch::Tensor& expected) {
-  EXPECT_TRUE(torch::allclose(actual.cpu().to(torch::kFloat32),
-                              expected,
-                              /*rtol=*/0.02,
-                              /*atol=*/0.025))
-      << "max error "
-      << (actual.cpu().to(torch::kFloat32) - expected)
-             .abs()
-             .max()
-             .item<float>();
-}
-
-ModelArgs moe_model_args() {
-  auto model = test::create_default_model_args();
-  model.hidden_size() = 256;
-  model.moe_intermediate_size() = 256;
-  model.n_routed_experts() = 4;
-  model.num_experts_per_tok() = 2;
-  model.n_shared_experts() = 0;
-  model.n_group() = 1;
-  model.topk_group() = 1;
-  model.scoring_func() = "softmax";
-  model.topk_method() = "greedy";
-  model.hidden_act() = "silu";
-  return model;
-}
-
-ModelArgs attention_args(bool nope) {
+ModelArgs create_compressed_mla_args(bool nope) {
   ModelArgs args;
   args.hidden_size() = 128;
   args.n_heads() = 2;
@@ -115,23 +65,7 @@ ModelArgs attention_args(bool nope) {
   return args;
 }
 
-QuantArgs attention_quant(bool compressed) {
-  auto quant = ct_args();
-  if (compressed) {
-    quant.compressed_groups() = {CompressedQuantGroup{
-        .targets = {"re:.*layers\\.(3|45)\\.self_attn\\.(q_a_proj|q_b_proj|kv_"
-                    "a_proj_with_mqa|o_proj)$"},
-        .preserve_smooth = true}};
-  } else {
-    quant.quant_method() = kQuantMethodSmoothquant;
-    quant.is_compressed_tensors_w8a8_dynamic() = false;
-    quant.only_expert_per_group() = true;
-    quant.moe_weight_bits() = 4;
-  }
-  return quant;
-}
-
-Weights attention_weights(const ModelArgs& args, bool compressed) {
+Weights create_compressed_mla_weights(const ModelArgs& args, bool compressed) {
   Weights weights;
   auto add =
       [&](const std::string& name, int64_t out, int64_t in, bool quantized) {
@@ -140,7 +74,8 @@ Weights attention_weights(const ModelArgs& args, bool compressed) {
                           torch::full({out, in}, 0.01, torch::kBFloat16));
           return;
         }
-        for (const auto& [key, tensor] : ct_weights(out, in, true)) {
+        for (const auto& [key, tensor] :
+             create_compressed_weights(out, in, true)) {
           std::string suffix = key;
           auto value = tensor;
           if (!compressed && key == "weight") {
@@ -173,7 +108,114 @@ Weights attention_weights(const ModelArgs& args, bool compressed) {
   return weights;
 }
 
-TEST(CompressedTensorsMluTest, AttentionPreservesBothCheckpointFormats) {
+QuantArgs ct_args() {
+  QuantArgs args;
+  args.quant_method() = "compressed-tensors";
+  args.bits() = 8;
+  args.is_sym() = true;
+  args.is_compressed_tensors_w8a8_dynamic() = true;
+  args.ignored_modules() = {"re:.*gate$"};
+  return args;
+}
+
+torch::TensorOptions mlu_options() {
+  return torch::TensorOptions()
+      .device(torch::kPrivateUse1, 0)
+      .dtype(torch::kBFloat16);
+}
+
+Weights ct_weights(int64_t out, int64_t in, bool smooth) {
+  return create_compressed_weights(out, in, smooth);
+}
+
+// Independent per-token INT8 reference using the checkpoint's dequant scales.
+torch::Tensor reference(const torch::Tensor& input, const Weights& weights) {
+  torch::Tensor x = input.cpu().to(torch::kFloat32);
+  if (weights.contains("smooth")) {
+    x = x * weights.at("smooth").to(torch::kFloat32);
+  }
+  torch::Tensor scale = std::get<0>(x.abs().max(-1, true)) / 127.0;
+  scale = scale.clamp_min(1e-12);
+  torch::Tensor quant = (x / scale).round().clamp(-127, 127);
+  torch::Tensor weight = weights.at("weight").to(torch::kFloat32) *
+                         weights.at("weight_scale").to(torch::kFloat32);
+  return torch::matmul(quant, weight.t()) * scale;
+}
+
+void expect_close(const torch::Tensor& actual, const torch::Tensor& expected) {
+  const auto values = actual.cpu().to(torch::kFloat32);
+  const double reference_norm = torch::norm(expected, 2.0).item<double>();
+  ASSERT_GT(reference_norm, 0.0);
+  EXPECT_LE(torch::norm(values - expected, 2.0).item<double>() / reference_norm,
+            0.02);
+  EXPECT_TRUE(torch::allclose(actual.cpu().to(torch::kFloat32),
+                              expected,
+                              /*rtol=*/0.02,
+                              /*atol=*/0.025))
+      << "max error "
+      << (actual.cpu().to(torch::kFloat32) - expected)
+             .abs()
+             .max()
+             .item<float>();
+}
+
+ModelArgs moe_model_args() {
+  auto model = test::create_default_model_args();
+  model.hidden_size() = 256;
+  model.moe_intermediate_size() = 256;
+  model.n_routed_experts() = 4;
+  model.num_experts_per_tok() = 2;
+  model.routed_scaling_factor() = 1.0f;
+  model.n_shared_experts() = 0;
+  model.n_group() = 1;
+  model.topk_group() = 1;
+  model.routed_scaling_factor() = 1.0f;
+  model.scoring_func() = "softmax";
+  model.topk_method() = "greedy";
+  model.hidden_act() = "silu";
+  return model;
+}
+
+ModelArgs attention_args(bool nope) { return create_compressed_mla_args(nope); }
+
+QuantArgs attention_quant(bool compressed) {
+  auto quant = ct_args();
+  if (compressed) {
+    quant.compressed_groups() = {CompressedQuantGroup{
+        .targets = {"re:.*layers\\.(3|45)\\.self_attn\\.(q_a_proj|q_b_proj|kv_"
+                    "a_proj_with_mqa|o_proj)$"},
+        .preserve_smooth = true}};
+  } else {
+    quant.quant_method() = kQuantMethodSmoothquant;
+    quant.is_compressed_tensors_w8a8_dynamic() = false;
+    quant.only_expert_per_group() = true;
+    quant.moe_weight_bits() = 4;
+  }
+  return quant;
+}
+
+Weights attention_weights(const ModelArgs& args, bool compressed) {
+  return create_compressed_mla_weights(args, compressed);
+}
+
+class CompressedTensorsDeviceTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    death_style_ = GTEST_FLAG_GET(death_test_style);
+    if (Platform::device_count() == 0) {
+      GTEST_SKIP() << "MLU device is required";
+    }
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+  }
+  void TearDown() override { GTEST_FLAG_SET(death_test_style, death_style_); }
+
+ private:
+  std::string death_style_;
+};
+using CompressedTensorsMluTest = CompressedTensorsDeviceTest;
+using CompressedTensorsMluDeathTest = CompressedTensorsDeviceTest;
+
+TEST_F(CompressedTensorsMluTest, AttentionPreservesBothCheckpointFormats) {
   torch::DeviceGuard guard(mlu_options().device());
   test::MockProcessGroup pg(mlu_options().device());
   ParallelArgs parallel(0, 1, &pg);
@@ -188,12 +230,12 @@ TEST(CompressedTensorsMluTest, AttentionPreservesBothCheckpointFormats) {
           std::to_string(layer) + ".self_attn.";
       OptimizationConfig optimization;
       optimization.enable_fused_mla_kernel = true;
-      DeepseekV2Attention attention(args,
-                                    quant,
-                                    parallel,
-                                    mlu_options(),
-                                    optimization,
-                                    /*enable_indexer=*/false);
+      DeepseekV32Attention attention(args,
+                                     quant,
+                                     parallel,
+                                     mlu_options(),
+                                     optimization,
+                                     /*enable_indexer=*/false);
       const auto weights = attention_weights(args, compressed);
       // Load scale/smooth separately from weights, as safetensors shards can.
       Weights tensors;
@@ -248,22 +290,26 @@ TEST(CompressedTensorsMluTest, AttentionPreservesBothCheckpointFormats) {
   }
 }
 
-TEST(CompressedTensorsMluTest, KpoolProjectionRemainsBfloat16) {
+TEST_F(CompressedTensorsMluTest, KpoolProjectionRemainsBfloat16) {
+  const test::BlockSizeGuard block_size_guard(/*block_size=*/16);
   torch::DeviceGuard guard(mlu_options().device());
   test::MockProcessGroup pg(mlu_options().device());
   ParallelArgs parallel(0, 1, &pg);
   parallel.tp_group_ = &pg;
   auto args = attention_args(/*nope=*/true);
-  args.index_n_heads() = 2;
-  args.index_head_dim() = 64;
-  args.index_topk() = 16;
+  args.index_n_heads() = 32;
+  args.index_head_dim() = 128;
+  args.index_topk() = 2048;
   args.index_kpool() = 4;
   Glm5NextKPoolIndexer indexer(args,
                                attention_quant(/*compressed=*/true),
                                parallel,
                                /*rotary_emb=*/nullptr,
                                mlu_options());
-  const auto weight = torch::full({128, 128}, 0.01, torch::kBFloat16);
+  const auto weight = torch::full(
+      {args.index_n_heads() * args.index_head_dim(), args.q_lora_rank()},
+      0.01,
+      torch::kBFloat16);
   indexer->load_state_dict(
       StateDict({{"wq_b.weight", weight}},
                 "model.language_model.layers.45.self_attn.indexer."));
@@ -278,7 +324,7 @@ TEST(CompressedTensorsMluTest, KpoolProjectionRemainsBfloat16) {
                              weight.to(torch::kFloat32).t()));
 }
 
-TEST(CompressedTensorsMluDeathTest, AttentionRejectsIncompleteCheckpoint) {
+TEST_F(CompressedTensorsMluDeathTest, AttentionRejectsIncompleteCheckpoint) {
   torch::DeviceGuard guard(mlu_options().device());
   test::MockProcessGroup pg(mlu_options().device());
   ParallelArgs parallel(0, 1, &pg);
@@ -288,12 +334,12 @@ TEST(CompressedTensorsMluDeathTest, AttentionRejectsIncompleteCheckpoint) {
     for (const std::string& missing :
          {compressed ? "q_a_proj.weight_scale" : "q_b_proj.qweight",
           compressed ? "q_a_proj.smooth" : "o_proj.smooth"}) {
-      DeepseekV2Attention attention(args,
-                                    attention_quant(compressed),
-                                    parallel,
-                                    mlu_options(),
-                                    OptimizationConfig(),
-                                    /*enable_indexer=*/false);
+      DeepseekV32Attention attention(args,
+                                     attention_quant(compressed),
+                                     parallel,
+                                     mlu_options(),
+                                     OptimizationConfig(),
+                                     /*enable_indexer=*/false);
       auto weights = attention_weights(args, compressed);
       weights.erase(missing);
       attention->load_state_dict(
@@ -304,7 +350,7 @@ TEST(CompressedTensorsMluDeathTest, AttentionRejectsIncompleteCheckpoint) {
   }
 }
 
-TEST(CompressedTensorsMluTest, LinearLoadsWeightAndScaleInEitherOrder) {
+TEST_F(CompressedTensorsMluTest, LinearLoadsWeightAndScaleInEitherOrder) {
   torch::DeviceGuard guard(mlu_options().device());
   test::MockProcessGroup pg(mlu_options().device());
   const auto weights = ct_weights(/*out=*/64, /*in=*/128, /*smooth=*/false);
@@ -331,7 +377,7 @@ TEST(CompressedTensorsMluTest, LinearLoadsWeightAndScaleInEitherOrder) {
   }
 }
 
-TEST(CompressedTensorsMluTest, LinearLoadsPreservedSmooth) {
+TEST_F(CompressedTensorsMluTest, LinearLoadsPreservedSmooth) {
   torch::DeviceGuard guard(mlu_options().device());
   test::MockProcessGroup pg(mlu_options().device());
   auto args = ct_args();
@@ -367,7 +413,7 @@ QuantArgs mixed_linear_args() {
   return args;
 }
 
-TEST(CompressedTensorsMluTest, FusedSmoothLoadsInEitherOrder) {
+TEST_F(CompressedTensorsMluTest, FusedSmoothLoadsInEitherOrder) {
   torch::DeviceGuard guard(mlu_options().device());
   test::MockProcessGroup pg(mlu_options().device());
   ParallelArgs parallel(/*rank=*/0, /*world_size=*/1, &pg);
@@ -420,7 +466,7 @@ TEST(CompressedTensorsMluTest, FusedSmoothLoadsInEitherOrder) {
   }
 }
 
-TEST(CompressedTensorsMluDeathTest, FusedSmoothRequiresEveryProjection) {
+TEST_F(CompressedTensorsMluDeathTest, FusedSmoothRequiresEveryProjection) {
   test::MockProcessGroup pg(mlu_options().device());
   ColumnParallelLinear linear(
       128, 128, false, false, mixed_linear_args(), &pg, mlu_options());
@@ -446,7 +492,7 @@ TEST(CompressedTensorsMluDeathTest, FusedSmoothRequiresEveryProjection) {
       "Smooth size mismatch");
 }
 
-TEST(CompressedTensorsMluDeathTest, ReplicatedPreservedSmoothIsRequired) {
+TEST_F(CompressedTensorsMluDeathTest, ReplicatedPreservedSmoothIsRequired) {
   ReplicatedLinear linear(128, 64, false, mixed_linear_args(), mlu_options());
   auto weights = ct_weights(/*out=*/64, /*in=*/128, /*smooth=*/true);
   const auto smooth = weights.at("smooth");
@@ -460,7 +506,7 @@ TEST(CompressedTensorsMluDeathTest, ReplicatedPreservedSmoothIsRequired) {
   expect_close(linear->forward(input), reference(input, weights));
 }
 
-TEST(CompressedTensorsMluDeathTest, LinearRejectsW4a8Target) {
+TEST_F(CompressedTensorsMluDeathTest, LinearRejectsW4a8Target) {
   auto args = mixed_linear_args();
   args.compressed_groups() = {CompressedQuantGroup{
       .targets = {"model.q_proj"}, .bits = 4, .group_size = 128}};
@@ -471,7 +517,7 @@ TEST(CompressedTensorsMluDeathTest, LinearRejectsW4a8Target) {
                "Linear only supports.*W8A8");
 }
 
-TEST(CompressedTensorsMluTest, ReplicatedRouterRemainsBfloat16) {
+TEST_F(CompressedTensorsMluTest, ReplicatedRouterRemainsBfloat16) {
   auto weights = torch::ones({4, 128}, torch::kBFloat16);
   ReplicatedLinear router(128, 4, false, ct_args(), mlu_options());
   router->load_state_dict(
@@ -481,7 +527,7 @@ TEST(CompressedTensorsMluTest, ReplicatedRouterRemainsBfloat16) {
                torch::full({2, 4}, 128.0));
 }
 
-TEST(CompressedTensorsMluTest, IgnoredRouterIgnoresSmoothInLaterShard) {
+TEST_F(CompressedTensorsMluTest, IgnoredRouterIgnoresSmoothInLaterShard) {
   ReplicatedLinear router(128, 4, /*bias=*/false, ct_args(), mlu_options());
   router->load_state_dict(
       StateDict({{"weight", torch::ones({4, 128}, torch::kBFloat16)}},
@@ -491,7 +537,7 @@ TEST(CompressedTensorsMluTest, IgnoredRouterIgnoresSmoothInLaterShard) {
   EXPECT_FALSE(router->named_parameters().contains("smooth"));
 }
 
-TEST(CompressedTensorsMluTest, RowShardsWeightWithoutSmooth) {
+TEST_F(CompressedTensorsMluTest, RowShardsWeightWithoutSmooth) {
   auto weights = ct_weights(/*out=*/64, /*in=*/128, /*smooth=*/false);
   torch::Tensor input =
       torch::linspace(-1, 1, 256).reshape({2, 128}).to(mlu_options());
@@ -507,7 +553,7 @@ TEST(CompressedTensorsMluTest, RowShardsWeightWithoutSmooth) {
   }
 }
 
-TEST(CompressedTensorsMluTest, RowShardsPreservedSmooth) {
+TEST_F(CompressedTensorsMluTest, RowShardsPreservedSmooth) {
   const auto weights = ct_weights(/*out=*/64, /*in=*/128, /*smooth=*/true);
   for (int64_t rank = 0; rank < 2; ++rank) {
     torch::DeviceGuard guard(mlu_options().device());
@@ -531,7 +577,7 @@ TEST(CompressedTensorsMluTest, RowShardsPreservedSmooth) {
   }
 }
 
-TEST(CompressedTensorsMluTest, QkvReplicatesKvHeadsAndFusesScales) {
+TEST_F(CompressedTensorsMluTest, QkvReplicatesKvHeadsAndFusesScales) {
   for (int64_t rank = 0; rank < 2; ++rank) {
     test::MockProcessGroup pg(mlu_options().device(), rank, 2);
     ParallelArgs parallel(rank, 2, &pg);
@@ -573,7 +619,7 @@ TEST(CompressedTensorsMluTest, QkvReplicatesKvHeadsAndFusesScales) {
   }
 }
 
-TEST(CompressedTensorsMluTest, LinearIgnoresSmoothAfterWeightsAreLoaded) {
+TEST_F(CompressedTensorsMluTest, LinearIgnoresSmoothAfterWeightsAreLoaded) {
   test::MockProcessGroup pg(mlu_options().device());
   const auto weights = ct_weights(/*out=*/64, /*in=*/128, /*smooth=*/false);
   const StateDict late_smooth({{"smooth", torch::ones({128})}});
@@ -619,7 +665,7 @@ TEST(CompressedTensorsMluTest, LinearIgnoresSmoothAfterWeightsAreLoaded) {
                reference(replicated_input, weights));
 }
 
-TEST(CompressedTensorsMluTest, FusedColumnIgnoresSmoothFromEitherProjection) {
+TEST_F(CompressedTensorsMluTest, FusedColumnIgnoresSmoothFromEitherProjection) {
   test::MockProcessGroup pg(mlu_options().device());
   ColumnParallelLinear linear(128,
                               128,
@@ -640,7 +686,7 @@ TEST(CompressedTensorsMluTest, FusedColumnIgnoresSmoothFromEitherProjection) {
   }
 }
 
-TEST(CompressedTensorsMluTest, QkvIgnoresSmoothFromEveryProjection) {
+TEST_F(CompressedTensorsMluTest, QkvIgnoresSmoothFromEveryProjection) {
   test::MockProcessGroup pg(
       mlu_options().device(), /*rank=*/0, /*world_size=*/2);
   ParallelArgs parallel(/*rank=*/0, /*world_size=*/2, &pg);
@@ -667,7 +713,7 @@ TEST(CompressedTensorsMluTest, QkvIgnoresSmoothFromEveryProjection) {
   }
 }
 
-TEST(CompressedTensorsMluTest, MoeIgnoresSmoothFromEveryProjection) {
+TEST_F(CompressedTensorsMluTest, MoeIgnoresSmoothFromEveryProjection) {
   std::unique_ptr<ProcessGroup> pg;
   const auto parallel = test::create_default_parallel_args(pg);
   const auto model = moe_model_args();
@@ -688,7 +734,7 @@ TEST(CompressedTensorsMluTest, MoeIgnoresSmoothFromEveryProjection) {
   }
 }
 
-TEST(CompressedTensorsMluTest, LegacyLinearUsesSharedW8a8Execution) {
+TEST_F(CompressedTensorsMluTest, LegacyLinearUsesSharedW8a8Execution) {
   torch::DeviceGuard guard(mlu_options().device());
   test::MockProcessGroup pg(mlu_options().device());
   auto weights = ct_weights(/*out=*/64, /*in=*/128, /*smooth=*/true);
@@ -729,7 +775,7 @@ TEST(CompressedTensorsMluTest, LegacyLinearUsesSharedW8a8Execution) {
   expect_close(row->forward(gated_input), reference(activated, weights) + bias);
 }
 
-TEST(CompressedTensorsMluTest, MoeWithoutSmoothMatchesLegacyWithUnitSmooth) {
+TEST_F(CompressedTensorsMluTest, MoeWithoutSmoothMatchesLegacyWithUnitSmooth) {
   std::unique_ptr<ProcessGroup> pg;
   auto parallel = test::create_default_parallel_args(pg);
   const auto model = moe_model_args();
@@ -809,7 +855,7 @@ Weights mixed_moe_weights() {
   return checkpoint;
 }
 
-TEST(CompressedTensorsMluTest, MixedMoeMatchesLegacyAndShardsTpWeights) {
+TEST_F(CompressedTensorsMluTest, MixedMoeMatchesLegacyAndShardsTpWeights) {
   const auto checkpoint = mixed_moe_weights();
   Weights legacy_weights;
   for (const auto& [name, tensor] : checkpoint) {
@@ -863,7 +909,7 @@ TEST(CompressedTensorsMluTest, MixedMoeMatchesLegacyAndShardsTpWeights) {
   }
 }
 
-TEST(CompressedTensorsMluTest, MixedPrecisionMoeLoadsInEitherShardOrder) {
+TEST_F(CompressedTensorsMluTest, MixedPrecisionMoeLoadsInEitherShardOrder) {
   std::unique_ptr<ProcessGroup> pg;
   const auto parallel = test::create_default_parallel_args(pg);
   ModelContext ctx(parallel, moe_model_args(), mixed_moe_args(), mlu_options());
@@ -902,7 +948,7 @@ TEST(CompressedTensorsMluTest, MixedPrecisionMoeLoadsInEitherShardOrder) {
   }
 }
 
-TEST(CompressedTensorsMluDeathTest, MixedPrecisionMoeValidatesLateSmooth) {
+TEST_F(CompressedTensorsMluDeathTest, MixedPrecisionMoeValidatesLateSmooth) {
   std::unique_ptr<ProcessGroup> pg;
   const auto parallel = test::create_default_parallel_args(pg);
   ModelContext ctx(parallel, moe_model_args(), mixed_moe_args(), mlu_options());
@@ -922,7 +968,7 @@ TEST(CompressedTensorsMluDeathTest, MixedPrecisionMoeValidatesLateSmooth) {
   moe->verify_loaded_weights();
 }
 
-TEST(CompressedTensorsMluDeathTest, FusedProjectionsRequireCompatibleSmooth) {
+TEST_F(CompressedTensorsMluDeathTest, FusedProjectionsRequireCompatibleSmooth) {
   test::MockProcessGroup pg(mlu_options().device());
   auto args = ct_args();
   args.compressed_groups() = {
@@ -936,7 +982,7 @@ TEST(CompressedTensorsMluDeathTest, FusedProjectionsRequireCompatibleSmooth) {
                "different preserve_smooth");
 }
 
-TEST(CompressedTensorsMluTest, MoeSmoothIsIndependentOfWeightBits) {
+TEST_F(CompressedTensorsMluTest, MoeSmoothIsIndependentOfWeightBits) {
   std::unique_ptr<ProcessGroup> pg;
   const auto parallel = test::create_default_parallel_args(pg);
   for (int64_t bits : {4, 8}) {
@@ -1005,7 +1051,7 @@ TEST(CompressedTensorsMluTest, MoeSmoothIsIndependentOfWeightBits) {
   }
 }
 
-TEST(CompressedTensorsMluTest, MoeResolvesEachLayerBeforeAllocation) {
+TEST_F(CompressedTensorsMluTest, MoeResolvesEachLayerBeforeAllocation) {
   std::unique_ptr<ProcessGroup> pg;
   const auto parallel = test::create_default_parallel_args(pg);
   auto args = ct_args();
@@ -1025,7 +1071,7 @@ TEST(CompressedTensorsMluTest, MoeResolvesEachLayerBeforeAllocation) {
   EXPECT_EQ(fp->named_parameters()["w13"].scalar_type(), torch::kBFloat16);
 }
 
-TEST(CompressedTensorsMluDeathTest, MoeRejectsIncompatibleExpertSchemes) {
+TEST_F(CompressedTensorsMluDeathTest, MoeRejectsIncompatibleExpertSchemes) {
   std::unique_ptr<ProcessGroup> pg;
   const auto parallel = test::create_default_parallel_args(pg);
   auto args = ct_args();

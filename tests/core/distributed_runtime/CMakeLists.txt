@@ -1,6 +1,3 @@
-# vlm_master_test is a standalone manual test binary and has no registered
-# CTest target yet.
-
 include(cc_test)
 
 cc_test(
@@ -21,6 +18,7 @@ cc_test(
   SRCS
     spawn_worker_protocol_test.cpp
   DEPS
+    :config
     GTest::gtest_main
 )
 
@@ -50,8 +48,30 @@ endif()
 
 cc_test(
   NAME llm_engine_host_transfer_test
-  SRCS llm_engine_host_transfer_test.cpp
+  SRCS llm_engine_host_transfer_test.cpp comm_channel_failure_test.cpp
   DEPS :distributed_runtime :xllm_server :batch :block GTest::gtest_main
 )
 target_link_libraries(llm_engine_host_transfer_test PRIVATE
   :xtensor :xllm_server :batch :block)
+
+# Pins the decode admission failure status: only a structured-output
+# constraint rebuild failure reports the permanent 422, every other nullptr
+# path stays a generic 500. CPU_ONLY: no device or NPU runtime is needed; the
+# shared registry fixture serves the etcd RPC boundary so the process-global
+# XServiceClient can initialize without an external registry.
+cc_test(
+  NAME disagg_pd_service_impl_test
+  CPU_ONLY
+  SRCS disagg_pd_service_impl_test.cpp
+  DEPS :distributed_runtime :scheduler :xllm_server :block :config
+       etcd_registry_fixture GTest::gtest_main
+)
+target_link_libraries(disagg_pd_service_impl_test PRIVATE Python::Python)
+
+cc_test(
+  NAME vlm_engine_test
+  CPU_ONLY
+  SRCS vlm_engine_test.cpp
+  DEPS :distributed_runtime :block :kv_cache :kv_cache_estimation :config
+       GTest::gtest_main
+)

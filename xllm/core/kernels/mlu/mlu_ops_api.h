@@ -253,7 +253,8 @@ torch::Tensor moe_expand_input(
     const torch::Tensor& gather_index,
     const std::optional<torch::Tensor>& cusum_token_count,
     int64_t start_expert_id,
-    int64_t expert_size);
+    int64_t expert_size,
+    const std::optional<torch::Tensor>& output = std::nullopt);
 
 torch::Tensor moe_combine_result(
     const torch::Tensor& input,
@@ -393,6 +394,42 @@ fused_mhc(const torch::Tensor& x,
           int64_t sinkhorn_iter,
           double eps);
 
+// Standalone Pre + RMSNorm with an external compression mix.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+fused_mhc_pre(const torch::Tensor& residual,
+              const torch::Tensor& pre_in,
+              const torch::Tensor& hc_fn,
+              const torch::Tensor& gamma,
+              const torch::Tensor& hc_scale,
+              const torch::Tensor& hc_base,
+              int64_t sinkhorn_iter,
+              double hc_eps,
+              double norm_eps);
+
+// Delayed-pre fused MHC boundary (BangC, hc_mult = 4, hidden size 5120). The
+// updated residual streams are combined with pre_in, and the newly computed
+// pre is returned as next_pre for the following sub-layer. Any token count and
+// natural element alignment are accepted: decode token counts use the d-split
+// decode kernel, large 64-byte aligned calls the prefill kernel. Returns
+// {norm_out, residual_out, next_pre, post_out, comb_out}.
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+fused_mhc_delayed_pre(const torch::Tensor& x,
+                      const torch::Tensor& residual_in,
+                      const torch::Tensor& hc_fn,
+                      const torch::Tensor& gamma,
+                      const torch::Tensor& post_in,
+                      const torch::Tensor& comb_in,
+                      const torch::Tensor& pre_in,
+                      const torch::Tensor& hc_scale,
+                      const torch::Tensor& hc_base,
+                      int64_t sinkhorn_iter,
+                      double hc_eps,
+                      double norm_eps);
+
 void fused_mla_q(const torch::Tensor& input,
                  torch::Tensor& output,
                  torch::Tensor& output_scale,
@@ -526,8 +563,12 @@ void fused_compress_multi_kv(const torch::Tensor& kv,
                              bool overlap,
                              torch::Tensor& compressed_kv);
 
-// Clamp gate/up halves while preserving the layout expected by scaled_quantize.
-torch::Tensor fused_moe_clamp(const torch::Tensor& input, float limit);
+// Clamps gate/up halves in place, preserving the layout expected by
+// scaled_quantize. With token_count (the group GEMM's per-expert row counts),
+// only the counted row prefix is guaranteed to be clamped.
+void fused_moe_clamp(torch::Tensor& input,
+                     float limit,
+                     const std::optional<torch::Tensor>& token_count);
 
 // Optional read_cache_indices selects the initial history independently from
 // cache_indices, which selects final-state destinations. This is ordinary
@@ -550,19 +591,6 @@ torch::Tensor causal_conv1d_fn(
     const std::optional<torch::Tensor>& num_accepted_tokens_opt = std::nullopt,
     bool inplace_final_state = true,
     const std::optional<torch::Tensor>& read_cache_indices_opt = std::nullopt);
-
-std::pair<torch::Tensor, torch::Tensor> fused_recurrent_gated_delta_rule(
-    const torch::Tensor& q,
-    const torch::Tensor& k,
-    const torch::Tensor& v,
-    const torch::Tensor& g,
-    const std::optional<torch::Tensor>& beta_opt = std::nullopt,
-    const std::optional<torch::Tensor>& initial_state_opt = std::nullopt,
-    bool inplace_final_state = true,
-    const std::optional<torch::Tensor>& cu_seqlens_opt = std::nullopt,
-    const std::optional<torch::Tensor>& ssm_state_indices_opt = std::nullopt,
-    const std::optional<torch::Tensor>& num_accepted_tokens_opt = std::nullopt,
-    bool use_qk_l2norm_in_kernel = true);
 
 std::pair<torch::Tensor, torch::Tensor>
 fused_recurrent_gated_delta_rule_packed_decode(
@@ -628,14 +656,8 @@ torch::Tensor causal_conv1d_update_decode(
         std::nullopt,
     const std::optional<torch::Tensor>& initial_state_idx_opt = std::nullopt);
 
-std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
-    const torch::Tensor& A_log,
-    const torch::Tensor& a,
-    const torch::Tensor& b,
-    const torch::Tensor& dt_bias,
-    float beta = 1.0f,
-    float threshold = 20.0f);
-// Global TopK: score descending; tied candidates follow torch::topk ordering.
+// BF16 scores[4,Q,2048], topk=2048; INT32 slots/mapping and contiguous outputs.
+// Global TopK: score descending; tied candidates follow device torch::topk.
 // Invalid slots/NaNs are excluded. Valid slots occupy the output prefix;
 // unused output slots are -1, including all slots of padding queries.
 void dcp_merge_topk(const torch::Tensor& scores,

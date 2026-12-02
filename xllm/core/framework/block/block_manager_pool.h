@@ -16,15 +16,20 @@ limitations under the License.
 #pragma once
 
 #include <atomic>
+#include <list>
 #include <map>
+#include <memory>
 #include <queue>
+#include <unordered_map>
 #include <vector>
 
-#include "core/framework/block/block_manager.h"
+#include "block_manager.h"
 #include "framework/block/embedding_block_manager.h"
 #include "framework/block/kv_cache_manager.h"
 
 namespace xllm {
+
+class CompositeBlockManager;
 
 class BlockManagerPool : public KVCacheManager {
  public:
@@ -37,15 +42,19 @@ class BlockManagerPool : public KVCacheManager {
     // legacy flat-KV behavior and uses host_num_blocks for BlockType::KV.
     PROPERTY(HostBlockCounts, host_num_blocks_by_type) = {};
     PROPERTY(int32_t, block_size) = 0;
+    // SWA has an independent block size.
+    PROPERTY(int32_t, swa_block_size) = 0;
     PROPERTY(bool, enable_linear_state) = false;
     // Total physical state slots [0, N) for the unified GDN/KPool slot pool
     // (= num_linear_state_blocks). Only used when enable_linear_state is true.
     PROPERTY(int32_t, linear_state_num_slots) = 0;
-    PROPERTY(uint32_t, linear_state_ckpt_slots) = 0;
     PROPERTY(bool, enable_prefix_cache) = true;
     PROPERTY(bool, enable_disagg_pd) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
     PROPERTY(uint32_t, prefetch_batch_size) = 2;
+    // Valid LINEAR blocks placed in one prefetch batch. Forwarded only to the
+    // host LINEAR leaf.
+    PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
     // Host prefix-cache offload (host_blocks_factor > 1). Wraps composite
     // leaves in ConcurrentBlockManagerImpl so the async D2H offload callback
     // can free blocks off-thread safely.
@@ -54,10 +63,8 @@ class BlockManagerPool : public KVCacheManager {
     PROPERTY(int64_t, num_layers) = 0;  // Required when enable_xtensor is true
     PROPERTY(int64_t, slot_size) = 0;   // Memory size per slot (for xtensor)
     PROPERTY(std::string, model_id);    // Model ID for multi-model support
-    // Model type of the owning engine (e.g. "deepseek_v41"), forwarded to
-    // BlockManager::Options so build_composite_leaves can pick composite
-    // behavior by explicit identity rather than inferring it from ratios.
-    PROPERTY(std::string, model_type);
+    PROPERTY(int64_t, server_idx) = 0;
+    PROPERTY(bool, is_draft_engine) = false;
     // Token-level sliding window size for CompositeBlockManager.
     PROPERTY(uint32_t, sliding_window_size) = 0;
     // Base SWA/cache-state block rows retained per sequence.
@@ -65,15 +72,10 @@ class BlockManagerPool : public KVCacheManager {
     // Total physical SWA rows. This is computed by the KV cache estimator and
     // shared with the device tensor shape to keep both id spaces identical.
     PROPERTY(uint32_t, swa_num_blocks) = 0;
-    PROPERTY(uint32_t, c4_num_blocks) = 0;
-    PROPERTY(uint32_t, c128_num_blocks) = 0;
     // Scheduler token budget used to size the shared SWA burst pool.
     PROPERTY(uint32_t, max_tokens_per_batch) = 0;
     // For CompositeBlockManager.
     PROPERTY(std::vector<uint32_t>, manager_types) = {};
-    PROPERTY(std::vector<uint32_t>, compress_ratios) = {};
-    // Advertised in the Native V2 Provider Descriptor. Zero means unknown.
-    PROPERTY(uint64_t, logical_kv_bytes_per_token) = 0;
     PROPERTY(uint32_t, max_seqs_per_batch) = 0;
     // Hasher type bound to the engine (TEXT for LLM, MM for VLM).
     PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
@@ -84,11 +86,14 @@ class BlockManagerPool : public KVCacheManager {
     // cache participation goes through the shared predicate (see
     // composite_block_manager.cpp::leaf_participates_in_prefix_cache).
     PROPERTY(bool, instance_is_decode) = false;
+    // Decode schedule overlap. Forwarded to every composite leaf. LINEAR
+    // uses it to decide which slot holds the completed checkpoint.
+    PROPERTY(bool, enable_schedule_overlap) = false;
   };
 
   explicit BlockManagerPool(const Options& options, int32_t dp_size = 1);
 
-  ~BlockManagerPool();
+  ~BlockManagerPool() override;
 
   bool allocate(Sequence* sequence) override;
   bool allocate(std::vector<Sequence*>& sequences) override;
@@ -103,26 +108,20 @@ class BlockManagerPool : public KVCacheManager {
   void deallocate(std::vector<Sequence*>& sequences) override;
   void deallocate(Sequence* sequence) override;
 
-  void deallocate_without_cache(Sequence* sequence);
-
-  // Call only after completed prefill work is synchronized, before admitting
-  // another prefill. Non-virtual to preserve existing manager ABI.
-  size_t reclaim_completed_prefill_swa(Sequence* sequence);
-  // MUSA PULL: call on the scheduler thread after prefill synchronization and
-  // before publishing source mappings to the asynchronous handoff thread.
-  // Keep the live tail and compressed history pinned until PULL completes.
-  size_t reclaim_completed_pd_prefill_swa(Sequence* sequence);
-  size_t swa_free_blocks() const;
-  void reset_swa_prefix_cache();
-
+  std::vector<size_t> prefix_hit_tokens_per_dp(
+      const Sequence& sequence,
+      const std::vector<size_t>& ranks) const override;
   void allocate_shared(Sequence* sequence) override;
-  virtual size_t probe_prefix_hit_tokens(Sequence* sequence, int32_t dp_rank) const;
+  size_t prefix_hit_tokens(const Sequence& sequence,
+                           int32_t rank) const override;
   void cache(Sequence* sequence) override;
   void cache(Sequence* sequence, size_t num_tokens) override;
 
   std::vector<std::vector<BlockTransferInfo>>* get_swap_block_transfer_infos()
       override;
 
+  // Legacy heartbeat field: arithmetic mean of DP-local admission-cache
+  // utilization ratios, not a physical device-memory percentage.
   virtual float get_gpu_cache_usage_perc() const;
 
   uint32_t num_blocks() const override;
@@ -130,8 +129,15 @@ class BlockManagerPool : public KVCacheManager {
   void reset_prefix_cache() override;
   std::vector<size_t> num_blocks_in_prefix_cache() const override;
   std::vector<size_t> num_free_blocks() const override;
+  std::vector<size_t> num_available_blocks() const override;
+  std::vector<size_t> num_total_blocks() const;
   std::vector<size_t> num_used_blocks() const override;
   double kv_cache_utilization() const override;
+  std::vector<double> kv_cache_utilization_per_dp() const override;
+  std::vector<std::unordered_map<BlockType, double>>
+  block_utilization_by_type_per_dp() const override;
+
+  void report_pool_occupancy() const override;
 
   int32_t select_dp_rank() const override;
 
@@ -152,15 +158,27 @@ class BlockManagerPool : public KVCacheManager {
   bool process_beam_search(Sequence* sequence, bool need_swap = false);
 
  private:
-  friend class BlockManagerPoolTestPeer;
+  struct PoolMetric {
+    // Non-owning: the pool keeps its fixed leaf topology alive through
+    // teardown.
+    const BlockManager* manager_ = nullptr;
+    bool use_used_blocks_ = false;
+    std::list<std::string> labels_;
+  };
 
+  // Registered during construction/init; fixed while scheduling is running.
+  std::vector<PoolMetric> kv_cache_pool_metrics_;
   mutable std::atomic<size_t> dp_selection_cursor_{0};
+  std::vector<std::vector<BlockTransferInfo>> swap_block_transfer_infos_;
 
  protected:
+  void add_pool_metrics(const CompositeBlockManager& manager,
+                        int32_t dp_rank,
+                        const char* memory_type);
+
   // the options for the block manager
   Options options_;
   std::vector<std::unique_ptr<BlockManager>> block_managers_;
-  std::vector<std::vector<BlockTransferInfo>> swap_block_transfer_infos_;
 };
 
 }  // namespace xllm

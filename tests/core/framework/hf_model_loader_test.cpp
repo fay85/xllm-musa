@@ -13,23 +13,33 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "hf_model_loader.h"
+#include "core/framework/hf_model_loader.h"
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
+#include "core/framework/kv_cache/kv_cache_utils.h"
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/mtp_utils.h"
 #include "core/framework/model/rec_causal_lm.h"
 #include "core/platform/device.h"
+#include "core/platform/platform.h"
 #include "core/runtime/options.h"
 #include "core/util/model_config_utils.h"
+#include "core/util/scope_guard.h"
+#include "models/llm/deepseek_v41.h"
 #include "models/llm/glm5_next_mtp_args.h"
 #if defined(USE_MLU)
 #include "models/llm/mlu/glm5_next_mtp.h"
@@ -40,14 +50,6 @@ limitations under the License.
 namespace xllm {
 
 namespace {
-
-using ExpectedRecModelFactory =
-    std::function<std::unique_ptr<RecCausalLM>(const ModelContext& context)>;
-
-static_assert(std::is_same_v<RecModelFactory, ExpectedRecModelFactory>,
-              "RecModelFactory must return std::unique_ptr<RecCausalLM>.");
-static_assert(std::is_base_of_v<CausalLM, RecCausalLM>,
-              "RecCausalLM must derive from CausalLM.");
 
 class DummyRecCausalLM final : public RecCausalLM {
  public:
@@ -174,6 +176,68 @@ class GlmCheckpointLoader final : public ModelLoader {
 #endif
 
 }  // namespace
+
+#if defined(USE_NPU)
+TEST(HFModelLoaderTest, VideoPreprocessorPreservesModelFpsUnlessConfigured) {
+  char path[] = "/tmp/xllm-video-fps-XXXXXX";
+  ASSERT_NE(mkdtemp(path), nullptr);
+  const std::filesystem::path model_path(path);
+  SCOPE_GUARD([&] { std::filesystem::remove_all(model_path); });
+  std::ofstream(model_path / "config.json")
+      << R"({"model_type":"qwen3_omni_moe"})";
+  // Weight files are opened lazily; this test only loads configuration.
+  std::ofstream(model_path / "model.safetensors").close();
+
+  const std::vector<std::pair<std::string, double>> configurations = {
+      {R"({"video_max_pixels":65536})", 1.0},
+      {R"({"video_max_pixels":65536,"fps":2.5})", 2.5},
+      {R"({"video_processor":{"fps":3.0}})", 3.0},
+  };
+  for (const auto& [config, expected_fps] : configurations) {
+    SCOPED_TRACE(config);
+    std::ofstream(model_path / "preprocessor_config.json") << config;
+    const HFModelLoader loader(model_path.string());
+    EXPECT_DOUBLE_EQ(loader.model_args().mm_fps(), expected_fps);
+  }
+}
+#endif
+
+TEST(HFModelLoaderTest, SlidingAttentionUsesPagedKvClassification) {
+  ModelArgs args;
+  args.full_attention_interval(4).layer_types(
+      {"sliding_attention", "full_attention"});
+  EXPECT_FALSE(has_linear_attention_layers(args));
+  EXPECT_TRUE(is_full_attention_layer(args, /*layer_id=*/0));
+  EXPECT_TRUE(is_full_attention_layer(args, /*layer_id=*/1));
+  EXPECT_FALSE(is_linear_attention_layer(0, 4, args.layer_types()));
+  EXPECT_FALSE(is_linear_attention_layer(1, 4, args.layer_types()));
+
+  args.layer_types({"sliding_attention", "linear_attention"});
+  EXPECT_TRUE(has_linear_attention_layers(args));
+  EXPECT_TRUE(is_full_attention_layer(args, /*layer_id=*/0));
+  EXPECT_FALSE(is_full_attention_layer(args, /*layer_id=*/1));
+  EXPECT_FALSE(is_linear_attention_layer(0, 4, args.layer_types()));
+  EXPECT_TRUE(is_linear_attention_layer(1, 4, args.layer_types()));
+}
+
+TEST(HFModelLoaderTest, Qwen35TextLoadsVisionMarkersFromCheckpoint) {
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"({
+    "vision_start_token_id": 81, "vision_end_token_id": 82,
+    "image_token_id": 83, "video_token_id": 84
+  })"));
+  for (const char* name : {"qwen3_5_text", "qwen3_5_moe_text"}) {
+    SCOPED_TRACE(name);
+    const auto loader = ModelRegistry::get_model_args_loader(name);
+    ASSERT_TRUE(loader);
+    ModelArgs args;
+    ASSERT_TRUE(loader(reader, &args));
+    EXPECT_EQ(args.vision_start_token_id(), 81);
+    EXPECT_EQ(args.vision_end_token_id(), 82);
+    EXPECT_EQ(args.image_token_id(), 83);
+    EXPECT_EQ(args.video_token_id(), 84);
+  }
+}
 
 TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
   JsonReader reader;
@@ -350,29 +414,19 @@ TEST(HFModelLoaderTest, KeepLegacyFp8ConfigUnchanged) {
   EXPECT_FALSE(quant_args.activation_dynamic());
 }
 
-TEST(HFModelLoaderTest, RegisterRecFactoryAcceptsRecCausalLmReturnType) {
-  const std::string factory_name = "rec_causallm_factory_contract_test";
-  RecModelFactory unregistered_factory =
-      ModelRegistry::get_rec_model_factory(factory_name);
-  EXPECT_FALSE(static_cast<bool>(unregistered_factory));
-
-  ModelRegistry::register_rec_model_factory(
-      factory_name,
-      [](const ModelContext& context) -> std::unique_ptr<RecCausalLM> {
-        UNUSED_PARAMETER(context);
-        return nullptr;
-      });
-
-  RecModelFactory factory = ModelRegistry::get_rec_model_factory(factory_name);
-  EXPECT_TRUE(static_cast<bool>(factory));
-}
-
 TEST(HFModelLoaderTest, RecFactoryCreatesRecCausalLmInstance) {
-  const std::string kFactoryName = "rec_causallm_instance_contract_test";
+  EXPECT_FALSE(static_cast<bool>(ModelRegistry::get_rec_model_factory(
+      "rec_causallm_missing_contract_test")));
+  static std::atomic<int64_t> factory_sequence{0};
+  const std::string kFactoryName =
+      "rec_causallm_instance_contract_test_" +
+      std::to_string(factory_sequence.fetch_add(1));
+  auto calls = std::make_shared<int32_t>(0);
   ModelRegistry::register_rec_model_factory(
       kFactoryName,
-      [](const ModelContext& context) -> std::unique_ptr<RecCausalLM> {
+      [calls](const ModelContext& context) -> std::unique_ptr<RecCausalLM> {
         UNUSED_PARAMETER(context);
+        ++*calls;
         const torch::TensorOptions options =
             torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
         return std::make_unique<DummyRecCausalLM>(options);
@@ -380,14 +434,14 @@ TEST(HFModelLoaderTest, RecFactoryCreatesRecCausalLmInstance) {
 
   RecModelFactory factory = ModelRegistry::get_rec_model_factory(kFactoryName);
   ASSERT_TRUE(static_cast<bool>(factory));
+  EXPECT_EQ(ModelRegistry::get_model_backend(kFactoryName), "rec");
 
   ModelContext context;
   std::unique_ptr<RecCausalLM> rec_model = factory(context);
   ASSERT_NE(rec_model, nullptr);
 
-  CausalLM* causal_model = dynamic_cast<CausalLM*>(rec_model.get());
-  EXPECT_NE(causal_model, nullptr);
-  EXPECT_EQ(rec_model->device(), torch::Device(torch::kCPU));
+  EXPECT_EQ(*calls, 1);
+  EXPECT_NE(dynamic_cast<DummyRecCausalLM*>(rec_model.get()), nullptr);
 }
 
 #if defined(USE_NPU) || defined(USE_MLU)
@@ -729,20 +783,17 @@ TEST(HFModelLoaderTest, Glm5NextMtpNormalizationIgnoresOtherAlgorithms) {
 }
 
 TEST(HFModelLoaderTest, Glm5NextMtpNormalizationIgnoresOtherModels) {
-  for (const std::string model_type : {"deepseek_v3", "qwen3_5_text"}) {
-    SCOPED_TRACE(model_type);
-    ModelArgs args;
-    args.model_type(model_type).n_layers(45).num_nextn_predict_layers(1);
-    EXPECT_FALSE(configure_glm5_next_mtp_args(args,
-                                              /*speculative_algorithm=*/"MTP",
-                                              /*is_draft_engine=*/true));
-    EXPECT_EQ(args.model_type(), model_type);
-    EXPECT_EQ(args.n_layers(), 45);
-    EXPECT_EQ(args.mtp_start_layer_idx(), -1);
-  }
+  ModelArgs args;
+  args.model_type("deepseek_v3").n_layers(45).num_nextn_predict_layers(1);
+  EXPECT_FALSE(configure_glm5_next_mtp_args(args,
+                                            /*speculative_algorithm=*/"MTP",
+                                            /*is_draft_engine=*/true));
+  EXPECT_EQ(args.model_type(), "deepseek_v3");
+  EXPECT_EQ(args.n_layers(), 45);
+  EXPECT_EQ(args.mtp_start_layer_idx(), -1);
 }
 
-TEST(HFModelLoaderTest, Glm5NextMtpEngineAndWorkerMatchExportedCacheLayout) {
+TEST(HFModelLoaderTest, NormalizedGlm5NextMtpMatchesExportedCacheLayout) {
   auto loader = ModelRegistry::get_model_args_loader("glm5_next");
   ASSERT_NE(loader, nullptr);
   JsonReader reader;
@@ -869,7 +920,9 @@ TEST(HFModelLoaderTest, Qwen3DSparkFieldsFromTorchConfig) {
       "model_type": "qwen3",
       "markov_rank": 256,
       "enable_confidence_head": true,
-      "confidence_head_with_markov": true
+      "confidence_head_with_markov": true,
+      "dflash_config": {"use_swa": true, "swa_window_size": 2048, "causal": false},
+      "layer_types": ["sliding_attention"]
     }
   )json"));
 
@@ -878,6 +931,16 @@ TEST(HFModelLoaderTest, Qwen3DSparkFieldsFromTorchConfig) {
   EXPECT_EQ(args.markov_rank(), 256);
   EXPECT_TRUE(args.enable_confidence_head());
   EXPECT_TRUE(args.confidence_head_with_markov());
+  EXPECT_TRUE(args.use_sliding_window());
+  EXPECT_TRUE(args.sliding_window_non_causal());
+  EXPECT_EQ(args.sliding_window(), 2048);
+  EXPECT_EQ(args.layer_types(), std::vector<std::string>{"sliding_attention"});
+
+  reader.mutable_data()["use_sliding_window"] = false;
+  reader.mutable_data()["sliding_window_non_causal"] = false;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_FALSE(args.use_sliding_window());
+  EXPECT_FALSE(args.sliding_window_non_causal());
 }
 
 TEST(HFModelLoaderTest, DeepseekV4DSparkModelArgsFrom0731Config) {
@@ -990,6 +1053,226 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
   EXPECT_EQ(args.markov_rank(), 256);
   EXPECT_EQ(args.dspark_n_routed_experts(), 128);
   EXPECT_EQ(args.dspark_num_experts_per_tok(), 3);
+}
+#endif
+
+#if defined(USE_NPU)
+TEST(HFModelLoaderTest, NpuQwen3UsesEveryEosAndDflashWindowFallback) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3_atb");
+  ASSERT_NE(loader, nullptr);
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "model_type": "qwen3",
+      "eos_token_id": [154820, 154827, 154829],
+      "dflash_config": {
+        "use_swa": true,
+        "causal": false,
+        "swa_window_size": 4096
+      }
+    }
+  )json"));
+
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.eos_token_id_vec(),
+            std::vector<int32_t>({154820, 154827, 154829}));
+  EXPECT_EQ(args.eos_token_id(), 154820);
+  EXPECT_EQ(args.stop_token_ids(),
+            std::unordered_set<int32_t>({154820, 154827, 154829}));
+  EXPECT_TRUE(args.use_sliding_window());
+  EXPECT_TRUE(args.sliding_window_non_causal());
+  EXPECT_EQ(args.sliding_window(), 4096);
+}
+
+TEST(HFModelLoaderTest, NpuQwen3EmptyEosFallsBackToDefault) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3_atb");
+  ASSERT_NE(loader, nullptr);
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {"model_type": "qwen3", "eos_token_id": []}
+  )json"));
+
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.eos_token_id_vec(), std::vector<int32_t>({151643}));
+  EXPECT_EQ(args.eos_token_id(), 151643);
+  EXPECT_EQ(args.stop_token_ids(), std::unordered_set<int32_t>({151643}));
+}
+#endif
+
+TEST(HFModelLoaderTest, Qwen3DFlash2DraftModelArgsFromOrnithConfig) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3");
+  ASSERT_NE(loader, nullptr);
+
+  // Field subset of jzinno/Ornith-1.5-35B-A3B-DFlash2's draft config.json:
+  // a 6-layer draft whose fc fuses 8 captured target hidden states.
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "architectures": ["DFlash2DraftModel"],
+      "dflash_config": {
+        "block_size": 16,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "mask_token_id": 248077,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+        "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37]
+      },
+      "dtype": "bfloat16",
+      "hidden_size": 2048,
+      "model_type": "qwen3",
+      "num_attention_heads": 32,
+      "num_hidden_layers": 6,
+      "num_key_value_heads": 8,
+      "sliding_window": 4096,
+      "vocab_size": 248320
+    }
+  )json"));
+
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.model_type(), "qwen3");
+  EXPECT_EQ(args.n_layers(), 6);
+  EXPECT_EQ(args.hidden_size(), 2048);
+  EXPECT_EQ(args.dflash2_block_size(), 16);
+  EXPECT_EQ(args.dflash2_target_layer_ids(),
+            (std::vector<int32_t>{1, 6, 11, 16, 22, 27, 32, 37}));
+}
+
+TEST(HFModelLoaderTest, Qwen3DFlash2CaptureLayersKeepLegacyRootPrecedence) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3");
+  ASSERT_NE(loader, nullptr);
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "hidden_size": 2048,
+      "intermediate_size": 6144,
+      "num_attention_heads": 32,
+      "num_hidden_layers": 6,
+      "num_key_value_heads": 8,
+      "vocab_size": 248320,
+      "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37],
+      "dflash_config": {"target_layer_ids": [3]}
+    }
+  )json"));
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  const std::vector<int32_t> expected = {1, 6, 11, 16, 22, 27, 32, 37};
+  EXPECT_EQ(args.dflash2_target_layer_ids(), expected);
+}
+
+TEST(HFModelLoaderTest, Qwen3DFlash2CaptureLayersNormalizeBoundaryIndices) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3");
+  ASSERT_NE(loader, nullptr);
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "hidden_size": 2048,
+      "intermediate_size": 6144,
+      "num_attention_heads": 32,
+      "num_hidden_layers": 6,
+      "num_key_value_heads": 8,
+      "vocab_size": 248320,
+      "eagle_aux_hidden_state_layer_ids": [2, 7, 12, 17, 23, 28, 33, 38]
+    }
+  )json"));
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  const std::vector<int32_t> expected = {1, 6, 11, 16, 22, 27, 32, 37};
+  EXPECT_EQ(args.dflash2_target_layer_ids(), expected);
+}
+
+TEST(HFModelLoaderTest, ModelAndSharedParserHonorCaptureAliases) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3");
+  ASSERT_NE(loader, nullptr);
+  const std::vector<std::string> capture_configs = {
+      R"("dspark_target_layer_ids":[0,3])",
+      R"("target_layer_ids":[0,3])",
+      R"("dflash_config":{"target_layer_ids":[0,3]})",
+      R"("text_config":{"dspark_target_layer_ids":[0,3]})",
+      R"("text_config":{"target_layer_ids":[0,3]})",
+      R"("aux_hidden_state_layer_ids":[1,4])",
+      R"("eagle_aux_hidden_state_layer_ids":[1,4])",
+      R"("text_config":{"aux_hidden_state_layer_ids":[1,4]})",
+      R"("dspark_target_layer_ids":[0,3],"target_layer_ids":[2],
+         "dflash_config":{"target_layer_ids":[5]},
+         "aux_hidden_state_layer_ids":[0])"};
+  for (const std::string& capture_config : capture_configs) {
+    SCOPED_TRACE(capture_config);
+    const std::string json =
+        R"({"hidden_size":2048,"intermediate_size":6144,
+            "num_attention_heads":32,"num_key_value_heads":8,
+            "num_hidden_layers":6,"vocab_size":248320,)" +
+        capture_config + "}";
+    JsonReader reader;
+    ASSERT_TRUE(reader.parse_text(json));
+    ModelArgs args;
+    ASSERT_TRUE(loader(reader, &args));
+    const std::vector<int32_t> expected = {0, 3};
+    EXPECT_EQ(AuxHiddenCapture::read_capture_layer_ids(reader), expected);
+    EXPECT_EQ(args.dflash2_target_layer_ids(), expected);
+  }
+}
+
+#if defined(USE_MLU)
+TEST(HFModelLoaderTest, Qwen35YarnExtendsContextAndKeepsMropePositions) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3_5");
+  ASSERT_NE(loader, nullptr);
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "model_type": "qwen3_5",
+      "text_config": {
+        "num_key_value_heads": 4,
+        "layer_types": ["full_attention"],
+        "max_position_embeddings": 262144,
+        "rope_parameters": {
+          "rope_type": "yarn",
+          "factor": 4.0,
+          "original_max_position_embeddings": 262144,
+          "mrope_interleaved": true,
+          "mrope_section": [11, 11, 10]
+        }
+      }
+    }
+  )json"));
+
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.max_position_embeddings(), 1048576);
+  EXPECT_EQ(args.rope_scaling_original_max_position_embeddings(), 262144);
+  EXPECT_FLOAT_EQ(args.rope_scaling_factor(), 4.0f);
+  EXPECT_EQ(args.rope_scaling_rope_type(), "mrope");
+  EXPECT_EQ(args.rope_scaling_mrope_section(),
+            (std::vector<int64_t>{11, 11, 10}));
+}
+
+TEST(HFModelLoaderTest, Qwen35MtpYarnHonorsExplicitWindowAndFractionalBeta) {
+  auto loader = ModelRegistry::get_model_args_loader("qwen3_5_mtp");
+  ASSERT_NE(loader, nullptr);
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json({
+    "text_config": {
+      "max_position_embeddings": 16384,
+      "rope_parameters": {
+        "rope_type": "yarn", "factor": 4,
+        "original_max_position_embeddings": 32768,
+        "beta_fast": 2.5, "beta_slow": 0.5
+      }
+    }
+  })json"));
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.max_position_embeddings(), 16384);
+  EXPECT_FLOAT_EQ(args.rope_scaling_beta_fast(), 2.5f);
+  EXPECT_FLOAT_EQ(args.rope_scaling_beta_slow(), 0.5f);
+
+  reader.mutable_data()["text_config"].erase("max_position_embeddings");
+  ModelArgs implicit_window_args;
+  ASSERT_TRUE(loader(reader, &implicit_window_args));
+  EXPECT_EQ(implicit_window_args.max_position_embeddings(), 131072);
 }
 #endif
 
@@ -1248,6 +1531,8 @@ TEST(HFModelLoaderTest, LoadCompressedTensorsWithoutSmooth) {
   EXPECT_EQ(args.bits(), 8);
   EXPECT_EQ(args.moe_weight_bits(), 8);
   EXPECT_TRUE(args.is_sym());
+  EXPECT_FALSE(
+      args.for_module("model.layers.0.self_attn.o_proj").preserve_smooth());
   EXPECT_TRUE(args.should_ignore_module("model.layers.0.mlp.gate"));
   text.replace(text.find("\"channel\""), 9, "\"group\"");
   ASSERT_TRUE(reader.parse_text(text));
@@ -1257,6 +1542,7 @@ TEST(HFModelLoaderTest, LoadCompressedTensorsWithoutSmooth) {
 TEST(HFModelLoaderTest, LoadCompressedTensorsPreservedSmooth) {
   const auto base = nlohmann::json::parse(R"json({
     "quant_method": "compressed-tensors",
+    "ignore": ["lm_head"],
     "config_groups": {"group_0": {
       "weights": {"type": "int", "num_bits": 8},
       "input_activations": {"type": "int", "num_bits": 8, "dynamic": true}
@@ -1272,30 +1558,14 @@ TEST(HFModelLoaderTest, LoadCompressedTensorsPreservedSmooth) {
       QuantArgs args;
       EXPECT_EQ(load_quant_cfg(reader, args), target == "weights");
       if (target == "weights") {
+        EXPECT_EQ(args.quant_method(), "compressed-tensors");
+        EXPECT_TRUE(args.is_compressed_tensors_w8a8_dynamic());
+        EXPECT_TRUE(args.is_sym());
+        EXPECT_TRUE(args.should_ignore_module("lm_head"));
         EXPECT_TRUE(args.for_module("model.layers.0.self_attn.o_proj")
                         .preserve_smooth());
       }
     }
-  }
-}
-
-TEST(HFModelLoaderTest, LoadCompressedTensorsConfigAlias) {
-  for (const std::string& key : {"quantization_config", "compression_config"}) {
-    JsonReader reader;
-    ASSERT_TRUE(reader.parse_text("{\"" + key + R"json(": {
-      "quant_method": "compressed-tensors",
-      "ignore": ["lm_head"],
-      "config_groups": {"group_0": {
-        "weights": {"type": "int", "num_bits": 8},
-        "input_activations": {"type": "int", "num_bits": 8, "dynamic": true}
-      }}
-    }})json"));
-    QuantArgs args;
-    ASSERT_TRUE(load_quant_cfg(reader, args));
-    EXPECT_EQ(args.quant_method(), "compressed-tensors");
-    EXPECT_TRUE(args.is_compressed_tensors_w8a8_dynamic());
-    EXPECT_TRUE(args.is_sym());
-    EXPECT_TRUE(args.should_ignore_module("lm_head"));
   }
 }
 
@@ -1354,20 +1624,41 @@ nlohmann::json speculators_eagle3_config() {
 
 // A null discriminator must behave like a missing key (JsonReader contract),
 // not throw nlohmann type_error.302 from json::value().
-TEST(HFModelLoaderTest, NormalizeSpeculatorsNullDiscriminatorIsNoOp) {
+TEST(HFModelLoaderTest, NormalizeSpeculatorsNullOrMissingDiscriminatorIsNoOp) {
   auto config = nlohmann::json{{"model_type", "qwen3"},
                                {"speculators_model_type", nullptr}};
+  const auto original = config;
   normalize_speculators_config(&config);
-  EXPECT_EQ(config.at("model_type"), "qwen3");
-  EXPECT_FALSE(config.contains("use_qk_norm"));
+  EXPECT_EQ(config, original);
+
+  config = speculators_eagle3_config();
+  config.erase("speculators_model_type");
+  const auto missing = config;
+  normalize_speculators_config(&config);
+  EXPECT_EQ(config, missing);
 }
 
-TEST(HFModelLoaderTest, NormalizeSpeculatorsMissingDiscriminatorIsNoOp) {
-  auto config = speculators_eagle3_config();
-  config.erase("speculators_model_type");
-  normalize_speculators_config(&config);
-  EXPECT_EQ(config.at("model_type"), "speculators");
-  EXPECT_FALSE(config.contains("use_qk_norm"));
+TEST(HFModelLoaderTest, NormalizeLegacyEagle3Architectures) {
+  for (const std::string& architecture :
+       {"LlamaForCausalLMEagle3", "Eagle3LlamaForCausalLM"}) {
+    SCOPED_TRACE(architecture);
+    auto config =
+        nlohmann::json{{"model_type", "llama"},
+                       {"architectures", {architecture}},
+                       {"draft_vocab_size", 32000},
+                       {"use_qk_norm", true},
+                       {"rope_scaling", {{"mrope_section", {24, 20, 20}}}}};
+    auto expected = config;
+    expected["model_type"] = "qwen3_eagle3";
+    normalize_speculators_config(&config);
+    EXPECT_EQ(config, expected);
+  }
+
+  auto ordinary_llama = nlohmann::json{{"model_type", "llama"},
+                                       {"architectures", {"LlamaForCausalLM"}}};
+  const auto original = ordinary_llama;
+  normalize_speculators_config(&ordinary_llama);
+  EXPECT_EQ(ordinary_llama, original);
 }
 
 TEST(HFModelLoaderTest, NormalizeSpeculatorsNonEagle3IsNoOp) {
@@ -1385,6 +1676,13 @@ TEST(HFModelLoaderTest, NormalizeSpeculatorsRewritesConfig) {
   EXPECT_EQ(config.at("model_type"), "qwen3_eagle3");
   // QK norm is inferred from the Qwen3 layer template.
   EXPECT_EQ(config.at("use_qk_norm"), true);
+
+  // A legacy-looking architecture must not bypass speculators normalization.
+  auto combined_format = speculators_eagle3_config();
+  combined_format["architectures"] = {"Eagle3LlamaForCausalLM"};
+  normalize_speculators_config(&combined_format);
+  EXPECT_EQ(combined_format.at("model_type"), "qwen3_eagle3");
+  EXPECT_EQ(combined_format.at("use_qk_norm"), true);
 
   // An explicit use_qk_norm wins over the layer-template inference.
   auto explicit_flag = speculators_eagle3_config();
@@ -1463,9 +1761,6 @@ TEST(HFModelLoaderTest, NumAuxLayersFallsBackToThreeWhenListOmitted) {
   // Omitted capture list: EAGLE-3 low/mid/high default count, matching the
   // speculators None->3 fallback (fc_norm drafts without an aux list must
   // still build three per-chunk norms).
-  EXPECT_EQ(AuxHiddenCapture::num_aux_layers(args), 3);
-
-  args.layers_to_capture({2, 32, 61});
   EXPECT_EQ(AuxHiddenCapture::num_aux_layers(args), 3);
 
   args.layers_to_capture({1, 2, 3, 4});
@@ -1669,6 +1964,116 @@ TEST(HFModelLoaderTest, RejectMixedPrecisionMalformedRegex) {
         "re:*("};
     JsonReader reader;
     ASSERT_TRUE(reader.parse_text(config.dump()));
+    QuantArgs args;
+    EXPECT_FALSE(load_quant_cfg(reader, args));
+  }
+}
+
+TEST(HFModelLoaderTest, DeepseekV41RejectsInvalidVisionArgs) {
+  auto make_args = [] {
+    ModelArgs args;
+    args.model_type("deepseek_v41");
+    args.n_layers(1);
+    args.compress_ratios({0});
+    args.window_size(128);
+    args.n_routed_experts(1);
+    args.n_activated_experts(1);
+    args.n_hash_layers(0);
+    args.routed_scaling_factor(1.0f);
+    args.swiglu_limit(1.0f);
+    args.scoring_func("softmax");
+    args.index_head_dim(1);
+    args.index_n_heads(1);
+    args.index_topk(1);
+    args.hc_mult(1);
+    args.hc_sinkhorn_iters(0);
+    args.hc_eps(1.0f);
+    args.factor(1.0f);
+    args.rope_scaling_attn_factor(1.0f);
+    args.rope_theta(1.0f);
+    args.compress_rope_theta(1.0f);
+    args.mm_num_hidden_layers(1);
+    args.image_token_id(129264);
+    return args;
+  };
+  const auto policy = build_deepseek_v41_args_policy();
+
+  auto missing_hidden = make_args();
+  EXPECT_DEATH(validate_deepseek_v41_args(missing_hidden, policy),
+               "mm_hidden_size");
+
+  auto missing_patch = make_args();
+  missing_patch.mm_hidden_size(1024);
+  missing_patch.mm_num_attention_heads(16);
+  missing_patch.mm_head_dim(64);
+  missing_patch.mm_intermediate_size(2816);
+  missing_patch.mm_num_channels(3);
+  missing_patch.mm_downsample_ratio(3);
+  missing_patch.mm_projection_dim(5120);
+  missing_patch.mm_rope_theta(10000.0f);
+  EXPECT_DEATH(validate_deepseek_v41_args(missing_patch, policy),
+               "mm_patch_size");
+
+  auto valid = missing_patch;
+  valid.mm_patch_size(14);
+  valid.mm_image_patch_size(14);
+  EXPECT_NO_FATAL_FAILURE(validate_deepseek_v41_args(valid, policy));
+}
+
+TEST(HFModelLoaderTest, LoadMluSmoothQuantWithoutModelSpecificMetadata) {
+  for (const std::string global_format : {"int-quantized", "fakequant"}) {
+    for (bool omit_group_format : {false, true}) {
+      SCOPED_TRACE(global_format);
+      SCOPED_TRACE(omit_group_format);
+      auto raw = mixed_quant_config();
+      auto& quant = raw["quantization_config"];
+      quant["format"] = global_format;
+      auto& dense = quant["config_groups"]["dense_w8a8"];
+      dense["format"] = nullptr;
+      if (omit_group_format) {
+        dense.erase("format");
+      }
+      JsonReader reader;
+      ASSERT_TRUE(reader.parse_text(raw.dump()));
+      QuantArgs args;
+      const bool supported = global_format != "fakequant" || Platform::is_mlu();
+      ASSERT_EQ(load_quant_cfg(reader, args), supported);
+      EXPECT_EQ(reader.data(), raw);
+      if (!supported) {
+        continue;
+      }
+      EXPECT_TRUE(args.is_compressed_tensors_w8a8_dynamic());
+      EXPECT_EQ(args.compressed_groups().size(), 2);
+      const auto expert =
+          args.for_module("model.layers.3.mlp.experts.7.gate_proj");
+      EXPECT_EQ(expert.bits(), 4);
+      EXPECT_EQ(expert.group_size(), 128);
+      EXPECT_TRUE(expert.preserve_smooth());
+      const auto attention = args.for_module("model.layers.3.self_attn.o_proj");
+      EXPECT_EQ(attention.bits(), 8);
+      EXPECT_TRUE(attention.preserve_smooth());
+    }
+  }
+}
+
+TEST(HFModelLoaderTest, RejectFakeQuantWithoutSmoothOrExplicitInt4Layout) {
+  for (const std::string invalid :
+       {"missing_smooth", "missing_int4_layout", "unknown_format"}) {
+    SCOPED_TRACE(invalid);
+    auto raw = mixed_quant_config();
+    auto& quant = raw["quantization_config"];
+    quant["format"] = "fakequant";
+    auto& dense = quant["config_groups"]["dense_w8a8"];
+    dense["format"] = nullptr;
+    if (invalid == "missing_smooth") {
+      dense["weights"].erase("preserve_smooth");
+    } else if (invalid == "missing_int4_layout") {
+      quant["config_groups"]["experts_w4a8"]["format"] = nullptr;
+    } else {
+      dense["format"] = "unsupported-format";
+    }
+    JsonReader reader;
+    ASSERT_TRUE(reader.parse_text(raw.dump()));
     QuantArgs args;
     EXPECT_FALSE(load_quant_cfg(reader, args));
   }

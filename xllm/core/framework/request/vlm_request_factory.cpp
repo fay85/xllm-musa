@@ -17,31 +17,42 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <iterator>
-#include <list>
-#include <mutex>
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "api_service/call.h"
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/common/message.h"
+#include "core/framework/chat_template/tool_call_arguments.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
-#include "core/util/hash_util.h"
+#include "framework/multimodal/mm_batch_data.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
+#include "util/utils.h"
 
 namespace xllm {
 
 namespace {
+
+bool has_valid_pretokenized_text(const std::vector<int32_t>& token_ids,
+                                 const Tokenizer& tokenizer) {
+  // Reject a negative first token before FastTokenizer materializes its vocab.
+  if (token_ids.empty() || token_ids.front() < 0) {
+    return false;
+  }
+  const int64_t vocab_size = static_cast<int64_t>(tokenizer.vocab_size());
+  return vocab_size > 0 &&
+         !util::find_out_of_vocab_token(token_ids, vocab_size).has_value();
+}
 
 // Extracts the final prompt from a single message, concatenating its text
 // contents in order and skipping non-text (image/video/audio) contents.
@@ -94,66 +105,17 @@ std::optional<std::string> join_message_texts(
       "]; apply the chat template for multi-turn conversations");
 }
 
-class CompactPromptTokenCache final {
- public:
-  static CompactPromptTokenCache& instance() {
-    static CompactPromptTokenCache cache(/*max_entries=*/1024);
-    return cache;
-  }
-
-  std::optional<std::vector<int32_t>> lookup(const XXH3Key& key) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = entries_.find(key);
-    if (it == entries_.end()) {
-      return std::nullopt;
-    }
-    lru_.splice(lru_.end(), lru_, it->second.lru_it);
-    return it->second.tokens;
-  }
-
-  void insert(const XXH3Key& key, std::vector<int32_t> tokens) {
-    if (tokens.empty()) {
-      return;
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = entries_.find(key);
-    if (it != entries_.end()) {
-      lru_.splice(lru_.end(), lru_, it->second.lru_it);
-      return;
-    }
-    while (entries_.size() >= max_entries_ && !lru_.empty()) {
-      entries_.erase(lru_.front());
-      lru_.pop_front();
-    }
-    lru_.push_back(key);
-    entries_.emplace(key, Entry{std::move(tokens), std::prev(lru_.end())});
-  }
-
- private:
-  explicit CompactPromptTokenCache(size_t max_entries)
-      : max_entries_(max_entries) {}
-
-  struct Entry {
-    std::vector<int32_t> tokens;
-    std::list<XXH3Key>::iterator lru_it;
-  };
-
-  size_t max_entries_;
-  std::mutex mutex_;
-  std::list<XXH3Key> lru_;
-  std::unordered_map<XXH3Key, Entry, FixedStringKeyHash, FixedStringKeyEqual>
-      entries_;
-};
-
 }  // namespace
 
 VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
-                                     JinjaChatTemplate* chat_template,
+                                     ChatTemplate* chat_template,
                                      const Tokenizer* tokenizer,
                                      const ModelArgs* model_args,
                                      const Options* options,
-                                     RateLimiter* rate_limiter)
-    : processor_(processor),
+                                     RateLimiter* rate_limiter,
+                                     OutputsFunc rpc_response_handler)
+    : rpc_response_handler_(std::move(rpc_response_handler)),
+      processor_(processor),
       chat_template_(chat_template),
       tokenizer_(tokenizer),
       model_args_(model_args),
@@ -167,34 +129,234 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(rate_limiter_ != nullptr);
 }
 
-std::shared_ptr<Request> VLMRequestFactory::create(std::string prompt,
-                                                   MMData mm_data,
-                                                   const RequestParams& sp,
-                                                   OutputCallback callback) {
+Status VLMRequestFactory::preprocess(PreparedMultimodalInput& input) const {
+  std::vector<Message> messages;
+  messages.reserve(1);
+  messages.emplace_back("user", std::move(input.media));
+  Status status =
+      process_media(messages, std::move(input.payload), input.metadata);
+  if (!status.ok()) {
+    return status;
+  }
+  if (input.prompt && !processor_->process_prompt(
+                          *input.prompt, input.metadata, input.token_ids)) {
+    return {StatusCode::INVALID_ARGUMENT, "Failed to process prompt."};
+  }
+  return {};
+}
+
+Status VLMRequestFactory::process_media(const std::vector<Message>& messages,
+                                        BinaryPayload payload,
+                                        MMData& mm_data) const {
+  static MMInputTransfer mm_input_transfer;
+  const bool has_mm_content =
+      std::any_of(messages.begin(), messages.end(), [](const Message& message) {
+        return message.has_mm_content();
+      });
+  MMInput mm_inputs(std::move(payload));
+  Timer transfer_timer;
+  const MMErrCode code = mm_input_transfer.trans(messages, mm_inputs);
+  if (has_mm_content) {
+    HISTOGRAM_OBSERVE(
+        mm_transfer_latency_milliseconds,
+        static_cast<int64_t>(transfer_timer.elapsed_milliseconds()));
+    MULTI_COUNTER_ADD(mm_input_stage_failures_total,
+                      "transfer",
+                      code == MMErrCode::SUCCESS ? 0 : 1);
+  }
+  if (code != MMErrCode::SUCCESS) {
+    const std::string error_message = MMErrToString(code);
+    LOG(ERROR) << error_message;
+    return {StatusCode::INVALID_ARGUMENT, error_message};
+  }
+  if (!mm_inputs.empty()) {
+    Timer processor_timer;
+    const bool ok = processor_->process_multimodal(mm_inputs, mm_data);
+    HISTOGRAM_OBSERVE(
+        mm_processor_latency_milliseconds,
+        static_cast<int64_t>(processor_timer.elapsed_milliseconds()));
+    MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", ok ? 0 : 1);
+    if (!ok) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "Failed to process multimodal input."};
+    }
+  }
+  return {};
+}
+
+Status VLMRequestFactory::validate_multimodal_request(
+    const RequestParams& sp) const {
+  if (!sp.typed_input_status.ok()) {
+    return sp.typed_input_status;
+  }
+
+  if (!sp.multimodal_prompt) {
+    return sp.validate_multimodal_input();
+  }
+  const auto invalid = [] {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  "Typed media requires VLM Prefill with disaggregated PD");
+  };
+  if (!options_->enable_disagg_pd() || options_->enable_pd_ooc() ||
+      InstanceRole(options_->instance_role()) != InstanceRole::PREFILL ||
+      !options_->enable_service_routing() || sp.decode_address.empty()) {
+    return invalid();
+  }
+  return {};
+}
+
+std::shared_ptr<Request> VLMRequestFactory::create_request(
+    std::string prompt,
+    MMData mm_data,
+    const RequestParams& sp,
+    std::optional<Call*> call,
+    OutputCallback callback) {
   // Guard the rate-limit slot acquired at the service entry. build_request
   // installs its own guard, so we dismiss ours before forwarding.
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
-  if (prompt.empty() && mm_data.empty()) {
-    LOG(ERROR) << "Prompt and multimodal data cannot be both empty.";
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Prompt and multimodal data are both empty.");
+  Status validation_status = validate_multimodal_request(sp);
+  if (!validation_status.ok()) {
+    callback({std::move(validation_status),
+              sp.service_request_id,
+              sp.source_xservice_addr});
     return nullptr;
   }
 
   std::vector<int32_t> prompt_tokens;
-  if (!processor_->process_prompt(prompt, mm_data, prompt_tokens)) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Failed to process prompt.");
-    return nullptr;
+  if (sp.multimodal_prompt) {
+    if (!mm_data.empty()) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Typed image input cannot include legacy media",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
+    const auto& typed_prompt = *sp.multimodal_prompt;
+    const auto interrupted = [&]() -> Status {
+      if (call.has_value() && *call != nullptr && (*call)->is_disconnected()) {
+        return {StatusCode::CANCELLED, "Image request cancelled"};
+      }
+      return {};
+    };
+    Status status = interrupted();
+    if (status.ok()) {
+      status = [&]() -> Status {
+        std::vector<Message> messages;
+        messages.reserve(1);
+        messages.emplace_back("user", typed_prompt.media);
+        Status media_status =
+            process_media(messages, typed_prompt.payload, mm_data);
+        if (!media_status.ok()) {
+          return media_status;
+        }
+        if (typed_prompt.prompt) {
+          prompt = *typed_prompt.prompt;
+          std::vector<int32_t> tokens;
+          if (!processor_->process_prompt(prompt, mm_data, tokens) ||
+              tokens != typed_prompt.token_ids) {
+            return {StatusCode::INVALID_ARGUMENT,
+                    "Prepared media tokens changed"};
+          }
+        }
+        if (!mm_data.hold<MMItemVec>() ||
+            !typed_prompt.metadata.hold<MMItemVec>() ||
+            mm_data.size() != typed_prompt.metadata.size()) {
+          return {StatusCode::INVALID_ARGUMENT, "Prepared media count changed"};
+        }
+        const auto& expected_items = typed_prompt.metadata.items<MMItemVec>();
+        for (size_t index = 0; index < mm_data.size(); ++index) {
+          const auto& item = mm_data.items<MMItemVec>()[index];
+          const auto& expected = expected_items[index];
+          if (item.type() != expected.type() ||
+              item.state().schedule_data().key !=
+                  expected.state().schedule_data().key) {
+            return {StatusCode::INVALID_ARGUMENT,
+                    "Local media key differs from prepared metadata"};
+          }
+          if (!typed_prompt.prompt) {
+            const auto grid = item.get<torch::Tensor>("image_grid_thw");
+            const auto expected_grid =
+                expected.get<torch::Tensor>("image_grid_thw");
+            if (!grid || !expected_grid ||
+                !torch::equal(*grid, *expected_grid)) {
+              return {
+                  StatusCode::INVALID_ARGUMENT,
+                  "Local processed image grid differs from prepared metadata"};
+            }
+          }
+        }
+        if (!typed_prompt.prompt &&
+            !processor_->bind_prompt_tokens(typed_prompt.token_ids, mm_data)) {
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Failed to bind authoritative image tokens"};
+        }
+        for (size_t index = 0; index < mm_data.size(); ++index) {
+          const auto& state = mm_data.items<MMItemVec>()[index].state();
+          const auto& expected = expected_items[index].state();
+          if (state.token_pos().offset != expected.token_pos().offset ||
+              state.token_pos().length != expected.token_pos().length ||
+              state.mm_token_num() != expected.mm_token_num()) {
+            return {StatusCode::INVALID_ARGUMENT,
+                    "Prepared media spans changed"};
+          }
+        }
+        return {};
+      }();
+      const Status interrupted_status = interrupted();
+      if (!interrupted_status.ok()) {
+        status = interrupted_status;
+      }
+    }
+    if (!status.ok()) {
+      callback(
+          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
+      return nullptr;
+    }
+    prompt_tokens = typed_prompt.token_ids;
+  } else if (sp.prompt_tokens) {
+    // Tokens are authoritative only for text. Media must carry typed spans or
+    // pass through the processor so its mRoPE and embedding metadata agree.
+    if (mm_data.valid() ||
+        !has_valid_pretokenized_text(*sp.prompt_tokens, *tokenizer_)) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Invalid pretokenized VLM text input",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
+    if (!processor_->bind_prompt_tokens(*sp.prompt_tokens, mm_data)) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Unbound media marker in pretokenized VLM text input",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
+    prompt_tokens = *sp.prompt_tokens;
+  } else {
+    if (prompt.empty() && mm_data.empty()) {
+      LOG(ERROR) << "Prompt and multimodal data cannot be both empty.";
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Prompt and multimodal data are both empty.",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
+    if (!processor_->process_prompt(prompt, mm_data, prompt_tokens)) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Failed to process prompt.",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
   }
-
   rate_limit_guard.dismiss();
   return build_request(std::move(prompt),
                        std::move(prompt_tokens),
                        std::move(mm_data),
                        sp,
+                       call,
                        std::move(callback));
 }
 
@@ -203,6 +365,7 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
     std::vector<int32_t> prompt_tokens,
     MMData mm_data,
     const RequestParams& sp,
+    std::optional<Call*> call,
     OutputCallback callback) {
   // Guard the rate-limit slot acquired at the service entry. Any early
   // return below releases it; success path dismisses right before Request
@@ -218,7 +381,11 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   }
   if (prompt_tokens.size() >= static_cast<size_t>(prompt_token_limit)) {
     LOG(ERROR) << "Prompt is too long: " << prompt_tokens.size();
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, "Prompt is too long");
+    callback({Status{StatusCode::INVALID_ARGUMENT,
+                     "Prompt is too long",
+                     FailureReason::PROMPT_TOO_LONG},
+              sp.service_request_id,
+              sp.source_xservice_addr});
     return nullptr;
   }
 
@@ -242,7 +409,10 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   // would throw inside the sampler and take the whole batch down with it.
   if (const auto error =
           sampling_param.top_logprobs_vocab_error(model_args_->vocab_size())) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, *error);
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        *error,
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
     return nullptr;
   }
 
@@ -258,16 +428,18 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
     stream = false;
   }
 
-  // Disaggregated PD responds through the batched callback.
-  OutputsFunc outputs_callback =
-      [callback](const std::vector<RequestOutput>& outputs) {
-        std::vector<bool> statuses;
-        statuses.reserve(outputs.size());
-        for (const RequestOutput& output : outputs) {
-          statuses.push_back(callback(output));
-        }
-        return statuses;
-      };
+  OutputsFunc batch_callback;
+  if (options_->enable_service_routing()) {
+    // Requests can outlive the factory while the scheduler drains responses.
+    batch_callback = [handler = rpc_response_handler_](
+                         const std::vector<RequestOutput>& outputs) {
+      for (const auto& output : outputs) {
+        output.log_request_status();
+      }
+      return handler(outputs);
+    };
+  }
+
   RequestState req_state(std::move(prompt),
                          std::move(prompt_tokens),
                          std::move(mm_data),
@@ -282,23 +454,22 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                          sp.skip_special_tokens,
                          options_->enable_schedule_overlap(),
                          callback,
-                         outputs_callback,
-                         sp.decode_address);
+                         batch_callback,
+                         /*decode_address=*/sp.decode_address,
+                         call);
   req_state.include_stop_str_in_output = sp.include_stop_str_in_output;
+  req_state.scheduler_param = sp.to_scheduler_param();
+  req_state.timing = sp.timing;
 
   rate_limit_guard.dismiss();
   // add one sequence, rest will be added by scheduler
-  auto request = std::make_shared<Request>(sp.request_id,
-                                           sp.x_request_id,
-                                           sp.x_request_time,
-                                           std::move(req_state),
-                                           sp.service_request_id,
-                                           sp.source_xservice_addr,
-                                           rate_limiter_);
-  if (sp.v2_attempt_seq.has_value()) {
-    request->set_v2_attempt_seq(*sp.v2_attempt_seq);
-  }
-  return request;
+  return std::make_shared<Request>(sp.request_id,
+                                   sp.x_request_id,
+                                   sp.x_request_time,
+                                   std::move(req_state),
+                                   sp.service_request_id,
+                                   sp.source_xservice_addr,
+                                   rate_limiter_);
 }
 
 std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(
@@ -319,7 +490,9 @@ std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(
       std::vector<int32_t> tmp_tokens;
       if (!tokenizer_->encode(s, &tmp_tokens)) {
         CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                            "Failed to encode stop sequence");
+                            "Failed to encode stop sequence",
+                            sp.service_request_id,
+                            sp.source_xservice_addr);
         LOG(ERROR) << "Failed to encode stop sequence: " << s;
         return std::nullopt;
       }
@@ -335,67 +508,67 @@ std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(
                          std::move(stop_sequences));
 }
 
-std::shared_ptr<Request> VLMRequestFactory::create(
+std::shared_ptr<Request> VLMRequestFactory::create_request(
     std::vector<Message> messages,
     const RequestParams& sp,
-    std::string payload,
+    BinaryPayload payload,
+    std::optional<Call*> call,
     OutputCallback callback,
-    bool use_prompt_as_is,
-    std::optional<std::vector<int32_t>> pretokenized_ids) {
+    bool use_prompt_as_is) {
   // Guard the rate-limit slot acquired at the service entry. The next hop
-  // (create(prompt, ...)) installs its own guard, so we dismiss ours before
-  // forwarding.
+  // (create_request(prompt, ...)) installs its own guard, so we dismiss ours
+  // before forwarding.
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
-  static MMInputTransfer mm_input_transfer;
+  if (sp.multimodal_prompt) {
+    if (!payload.empty() ||
+        std::any_of(
+            messages.begin(), messages.end(), [](const Message& message) {
+              return message.has_mm_content();
+            })) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Typed image input cannot include legacy media",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
+    rate_limit_guard.dismiss();
+    return create_request("", MMData{}, sp, call, std::move(callback));
+  }
 
-  MMInput mm_inputs(std::move(payload));
-  Timer load_timer;
-  MMErrCode code = mm_input_transfer.trans(messages, mm_inputs);
-  HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
-                    static_cast<int64_t>(load_timer.elapsed_milliseconds()));
-  if (code != MMErrCode::SUCCESS) {
-    std::string error_message = MMErrToString(code);
-    LOG(ERROR) << error_message;
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, error_message);
+  Status arguments_status = validate_tool_call_arguments(messages);
+  if (!arguments_status.ok()) {
+    callback({std::move(arguments_status),
+              sp.service_request_id,
+              sp.source_xservice_addr});
     return nullptr;
   }
 
-  MMData mm_data;
-  if (!mm_inputs.empty()) {
-    Timer preprocess_timer;
-    bool ok = processor_->process_multimodal(mm_inputs, mm_data);
-    HISTOGRAM_OBSERVE(
-        mm_preprocess_latency_milliseconds,
-        static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
-    if (!ok) {
+  const bool has_mm_content =
+      std::any_of(messages.begin(), messages.end(), [](const Message& message) {
+        return message.has_mm_content();
+      });
+  if (sp.prompt_tokens) {
+    if (has_mm_content || !payload.empty()) {
       CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          "Failed to process multimodal input.");
+                          "Pretokenized VLM text cannot include legacy media",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
       return nullptr;
     }
+    rate_limit_guard.dismiss();
+    return create_request("", MMData{}, sp, call, std::move(callback));
+  }
+  MMData mm_data;
+  Status media_status = process_media(messages, std::move(payload), mm_data);
+  if (!media_status.ok()) {
+    callback({std::move(media_status),
+              sp.service_request_id,
+              sp.source_xservice_addr});
+    return nullptr;
   }
 
-  // Gateway (xllm_master_serving) renders messages + tools + chat_template_kwargs
-  // via NativeModelRuntimeContext::render_and_tokenize before populating
-  // rpc_request.token_ids(). Reusing pretokenized_ids avoids redundant 25k+ token
-  // Jinja2/BPE tokenization on Prefill and keeps Prefill KV block hashes aligned
-  // with Gateway KV_ROUTE shadow hashes.
-  if (!use_prompt_as_is && pretokenized_ids.has_value() &&
-      !pretokenized_ids->empty() && model_args_->audio_token_id() == 0) {
-    std::vector<int32_t> prompt_tokens;
-    if (processor_->process_pretokenized_prompt(
-            *pretokenized_ids, mm_data, prompt_tokens)) {
-      rate_limit_guard.dismiss();
-      return build_request(/*prompt=*/"",
-                           std::move(prompt_tokens),
-                           std::move(mm_data),
-                           sp,
-                           std::move(callback));
-    }
-  }
-
-  Timer timer;
   std::optional<std::string> prompt;
   if (use_prompt_as_is) {
     // The request hands in a final prompt that is already assembled with
@@ -409,6 +582,7 @@ std::shared_ptr<Request> VLMRequestFactory::create(
       throw_prompt_as_is_error(messages);
     }
   } else {
+    AUTO_COUNTER(chat_template_latency_seconds);
     // Server-side template context for audio models (audio_token_id set):
     // the CTC region follows --use_ctc, so the rendered prompt and the
     // embedding injection cannot disagree. A request kwarg of the same name
@@ -423,42 +597,19 @@ std::shared_ptr<Request> VLMRequestFactory::create(
   if (!prompt.has_value()) {
     std::string error_message = "Failed to construct prompt from messages";
     LOG(ERROR) << error_message;
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, error_message);
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        error_message,
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
     return nullptr;
-  }
-  COUNTER_ADD(chat_template_latency_seconds, timer.elapsed_seconds());
-
-  // Fastpath for image/text VLM requests: tokenize the compact prompt (single
-  // <|image_pad|> per image) with LRU caching and expand visual token spans in
-  // vector memory instead of duplicating thousands of "<|image_pad|>" strings.
-  if (model_args_->audio_token_id() == 0 && !prompt->empty()) {
-    const XXH3Key prompt_key = hash_string(*prompt);
-    std::optional<std::vector<int32_t>> base_tokens =
-        CompactPromptTokenCache::instance().lookup(prompt_key);
-    if (!base_tokens.has_value()) {
-      std::vector<int32_t> encoded;
-      if (tokenizer_->encode(*prompt, &encoded) && !encoded.empty()) {
-        CompactPromptTokenCache::instance().insert(prompt_key, encoded);
-        base_tokens = std::move(encoded);
-      }
-    }
-    if (base_tokens.has_value()) {
-      std::vector<int32_t> prompt_tokens;
-      if (processor_->process_pretokenized_prompt(
-              *base_tokens, mm_data, prompt_tokens)) {
-        rate_limit_guard.dismiss();
-        return build_request(std::move(prompt.value()),
-                             std::move(prompt_tokens),
-                             std::move(mm_data),
-                             sp,
-                             std::move(callback));
-      }
-    }
   }
 
   rate_limit_guard.dismiss();
-  return create(
-      std::move(prompt.value()), std::move(mm_data), sp, std::move(callback));
+  return create_request(std::move(prompt.value()),
+                        std::move(mm_data),
+                        sp,
+                        call,
+                        std::move(callback));
 }
 
 }  // namespace xllm

@@ -193,7 +193,8 @@ std::vector<SpeculativeTokenStats>
 WorkerService::record_speculative_metrics_from_output(
     const torch::Tensor& next_tokens,
     const std::vector<SpeculativeTokenStats>& output_stats,
-    bool is_graph_warmup) {
+    bool is_graph_warmup,
+    bool defer_block_metrics) {
   // Synthetic graph-warmup batches carry no real accept/reject signal; skip
   // them so they do not pollute the cumulative acceptance stats.
   if (is_graph_warmup || !options_.enable_speculative_decode()) {
@@ -214,7 +215,36 @@ WorkerService::record_speculative_metrics_from_output(
   // so this generic per-tensor count would double-count them.
   if (SpeculativeConfig::is_block_diffusion_algorithm(
           options_.speculative_algorithm())) {
-    return output_stats;
+    if (!defer_block_metrics) {
+      return output_stats;
+    }
+    CHECK(output_stats.empty());
+    CHECK_EQ(next_tokens.size(1), options_.num_speculative_tokens() + 1);
+    const std::vector<int32_t> proposed_tokens(
+        static_cast<size_t>(next_tokens.size(0)),
+        options_.num_speculative_tokens());
+    std::vector<SpeculativeTokenStats> block_stats =
+        calculate_block_speculative_token_stats(next_tokens, proposed_tokens);
+    std::vector<int64_t> accepted_per_position(
+        static_cast<size_t>(options_.num_speculative_tokens()), 0);
+    int64_t proposed_total = 0;
+    int64_t accepted_total = 0;
+    for (const SpeculativeTokenStats& stats : block_stats) {
+      proposed_total += stats.proposed_tokens;
+      accepted_total += stats.accepted_tokens;
+      for (int64_t position = 0; position < stats.accepted_tokens; ++position) {
+        ++accepted_per_position[static_cast<size_t>(position)];
+      }
+    }
+    for (size_t position = 0; position < accepted_per_position.size();
+         ++position) {
+      MULTI_COUNTER_ADD(speculative_num_accepted_tokens_per_pos,
+                        speculative_position_labels_[position],
+                        accepted_per_position[position]);
+    }
+    COUNTER_ADD(speculative_num_draft_tokens_total, proposed_total);
+    COUNTER_ADD(speculative_num_accepted_tokens_total, accepted_total);
+    return block_stats;
   }
 
   const int64_t batch_size = next_tokens.size(0);
@@ -309,6 +339,7 @@ void WorkerService::step(
     torch::Tensor& out_logprobs,
     std::vector<JsonObjectOutputError>& json_object_errors,
     std::vector<std::string>& failed_request_ids,
+    std::vector<std::string>& unsafe_request_ids,
     std::vector<MMDict>& mm_dict_vec) {
   speculative_token_stats.clear();
   mm_dict_vec.clear();
@@ -335,6 +366,7 @@ void WorkerService::step(
       prepared_token = forward_outputs.value().prepared_token;
       json_object_errors = forward_outputs.value().json_object_errors;
       failed_request_ids = forward_outputs.value().failed_request_ids;
+      unsafe_request_ids = forward_outputs.value().unsafe_request_ids;
       mm_dict_vec = std::move(sample_output.mm_dict_vec);
 
       {
@@ -463,8 +495,9 @@ void WorkerService::create_polling_shm_thread(
               options_.enable_schedule_overlap() && options_.enable_graph()
                   ? InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE
                   : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
-          input_shm_manager->input_read(
-              fwd_input, device_, materialization_policy);
+          CHECK(input_shm_manager->input_read(
+              fwd_input, device_, materialization_policy))
+              << "Worker group execution was cancelled; restart the group";
           timer.reset();
           // model output variables
           torch::Tensor next_tokens;
@@ -486,6 +519,7 @@ void WorkerService::create_polling_shm_thread(
           torch::Tensor out_logprobs;
           std::vector<JsonObjectOutputError> json_object_errors;
           std::vector<std::string> failed_request_ids;
+          std::vector<std::string> unsafe_request_ids;
           std::vector<MMDict> mm_dict_vec;
 
           step(fwd_input,
@@ -506,6 +540,7 @@ void WorkerService::create_polling_shm_thread(
                out_logprobs,
                json_object_errors,
                failed_request_ids,
+               unsafe_request_ids,
                mm_dict_vec);
 
           const bool shm_write_ok =
@@ -526,6 +561,7 @@ void WorkerService::create_polling_shm_thread(
                                                    out_logprobs,
                                                    json_object_errors,
                                                    failed_request_ids,
+                                                   unsafe_request_ids,
                                                    mm_dict_vec);
           CHECK(shm_write_ok) << "Worker output shared memory write failed.";
           COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
@@ -836,6 +872,39 @@ void WorkerService::UpdateWeights(::google::protobuf::RpcController* controller,
   });
 }
 
+void WorkerService::LoadLoraAdapter(
+    ::google::protobuf::RpcController* controller,
+    const proto::LoadLoraAdapterRequest* req,
+    proto::Status* resp,
+    ::google::protobuf::Closure* done) {
+  // Runs on the worker's threadpool: same executor as ExecuteModel and
+  // model init, so the device memcpy stream is already primed for this
+  // thread and .to(device) succeeds. Running the load inline in the
+  // API handler thread reproducibly crashes with aclrtMemcpy 107017 on
+  // CANN 8.5 -- this is the whole reason the load is an RPC.
+  threadpool_->schedule([this, controller, req, resp, done]() mutable {
+    brpc::ClosureGuard done_guard(done);
+    bool status =
+        worker_->load_lora_adapter(req->lora_name(),
+                                   req->lora_path(),
+                                   req->base_model_name(),
+                                   static_cast<uint64_t>(req->lora_int_id()));
+    resp->set_ok(status);
+  });
+}
+
+void WorkerService::UnloadLoraAdapter(
+    ::google::protobuf::RpcController* controller,
+    const proto::UnloadLoraAdapterRequest* req,
+    proto::Status* resp,
+    ::google::protobuf::Closure* done) {
+  threadpool_->schedule([this, controller, req, resp, done]() mutable {
+    brpc::ClosureGuard done_guard(done);
+    bool status = worker_->unload_lora_adapter(req->lora_name());
+    resp->set_ok(status);
+  });
+}
+
 void WorkerService::Sleep(::google::protobuf::RpcController* controller,
                           const proto::SleepRequest* req,
                           proto::Status* resp,
@@ -939,6 +1008,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
         torch::Tensor out_logprobs;
         std::vector<JsonObjectOutputError> json_object_errors;
         std::vector<std::string> failed_request_ids;
+        std::vector<std::string> unsafe_request_ids;
         std::vector<MMDict> mm_dict_vec;
 
         step(forward_input,
@@ -959,6 +1029,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
              out_logprobs,
              json_object_errors,
              failed_request_ids,
+             unsafe_request_ids,
              mm_dict_vec);
         // convert to proto output
         forward_output_to_proto(next_tokens,
@@ -978,6 +1049,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                                 dit_audio,
                                 json_object_errors,
                                 failed_request_ids,
+                                unsafe_request_ids,
                                 pb_forward_output,
                                 mm_dict_vec);
         COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
@@ -1101,13 +1173,15 @@ void WorkerService::GetLastStepResult(
           speculative_token_stats = record_speculative_metrics_from_output(
               next_tokens,
               sample_output.speculative_token_stats,
-              forward_output.is_graph_warmup);
+              forward_output.is_graph_warmup,
+              forward_output.defer_block_speculative_metrics);
 
           if (next_tokens.defined() || !dit_images.empty() ||
               !dit_text_output.empty() || !dit_audio.empty() ||
               ::xllm::EPLBConfig::get_instance().enable_eplb() ||
               !forward_output.json_object_errors.empty() ||
               !forward_output.failed_request_ids.empty() ||
+              !forward_output.unsafe_request_ids.empty() ||
               !sample_output.mm_dict_vec.empty()) {
             const std::vector<std::vector<torch::Tensor>> mm_embeddings;
             forward_output_to_proto(next_tokens,
@@ -1127,6 +1201,7 @@ void WorkerService::GetLastStepResult(
                                     dit_audio,
                                     forward_output.json_object_errors,
                                     forward_output.failed_request_ids,
+                                    forward_output.unsafe_request_ids,
                                     pb_forward_output,
                                     sample_output.mm_dict_vec);
           }

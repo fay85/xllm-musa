@@ -18,7 +18,8 @@ limitations under the License.
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
 
-#include <algorithm>
+#include <optional>
+#include <string>
 
 #include "common/metrics.h"
 #include "continuous_scheduler.h"
@@ -80,6 +81,7 @@ class FakeEngine : public Engine {
   }
   ForwardOutput step(std::vector<Batch>& batch) override {
     for (Batch& item : batch) {
+      executed_batch_sizes_.emplace_back(item.get_sequences().size());
       for (Sequence* sequence : item.get_sequences()) {
         if (sequence->has_linear_state_slot()) {
           EXPECT_EQ(sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
@@ -108,7 +110,12 @@ class FakeEngine : public Engine {
   }
   bool init() override { return true; }
 
+  const std::vector<size_t>& executed_batch_sizes() const {
+    return executed_batch_sizes_;
+  }
+
  private:
+  std::vector<size_t> executed_batch_sizes_;
   std::unique_ptr<Tokenizer> fake_tokenizer_;
   std::unique_ptr<BlockManagerPool> fake_block_manager_;
 };
@@ -186,58 +193,68 @@ std::vector<std::shared_ptr<Request>> GenRequests(
 
 }  // namespace
 
-TEST(FixedStepsSchedulerTest, AddRequestSuccess) {
-  auto engine = std::make_unique<FakeEngine>(32, 32);
-  auto opt = CreateOptions();
-  FixedStepsScheduler scheduler(engine.get(), opt);
-  auto requests = GenRequests({64}, {10}, RecType::kOneRec);
-  std::shared_ptr<Request> req = requests[0];
-  EXPECT_TRUE(scheduler.add_request(req));
-}
-
-TEST(FixedStepsSchedulerTest, PrepareBatchEmptyWhenNoRequests) {
+TEST(FixedStepsSchedulerTest,
+     InternalRoundsAndRetainedBatchObserveAllRequests) {
+  class GeneratingEngine final : public FakeEngine {
+   public:
+    GeneratingEngine() : FakeEngine(32, 32) {}
+    std::vector<std::weak_ptr<Request>> requests;
+    std::optional<Batch> retained_batch;
+    ForwardOutput step(std::vector<Batch>& batches) override {
+      EXPECT_EQ(batches.front().size(), 2u);
+      for (int32_t round = 0; round < 2; ++round) {
+        for (Sequence* sequence : batches.front().get_sequences()) {
+          sequence->kv_state().set_kv_cache_tokens_num(sequence->num_tokens());
+          sequence->append_token(Token(65 + round));
+        }
+        batches.front().record_core_output();
+        for (const auto& weak : requests) {
+          const auto sample = weak.lock()->state().timing->snapshot();
+          EXPECT_TRUE(sample.server_ttft.valid);
+          EXPECT_FALSE(sample.terminal);
+        }
+      }
+      retained_batch.emplace(batches.front());
+      return {};
+    }
+  };
   ScopedConfigValue<bool> prefix_cache(
       KVCacheConfig::get_instance().enable_prefix_cache(), false);
-  auto engine = std::make_unique<FakeEngine>(32, 32);
-  auto opt = CreateOptions();
-  FixedStepsScheduler scheduler(engine.get(), opt);
-  ContinuousScheduler* base = &scheduler;
-  std::vector<Batch> batches = base->prepare_batch_test();
-  EXPECT_FALSE(batches.empty());
-  EXPECT_TRUE(batches[0].empty());
-}
-
-TEST(FixedStepsSchedulerTest, ReportsBlockCountsInsteadOfRankCount) {
-  ScopedConfigValue<bool> prefix_cache(
-      KVCacheConfig::get_instance().enable_prefix_cache(), false);
-  auto engine = std::make_unique<FakeEngine>(32, 32);
-  int32_t dp_rank = -1;
-  auto held_blocks =
-      engine->block_manager_pool()->allocate(/*num_tokens=*/64, dp_rank);
-  ASSERT_EQ(dp_rank, 0);
-  ASSERT_EQ(held_blocks.size(), 2u);
-  auto opt = CreateOptions();
-  FixedStepsScheduler scheduler(engine.get(), opt);
-  ContinuousScheduler* base = &scheduler;
-  base->prepare_batch_test();
-
-  const std::vector<size_t> free_blocks =
-      engine->block_manager_pool()->num_free_blocks();
-  const std::vector<size_t> used_blocks =
-      engine->block_manager_pool()->num_used_blocks();
-  const std::vector<size_t> prefix_blocks =
-      engine->block_manager_pool()->num_blocks_in_prefix_cache();
-  ASSERT_EQ(free_blocks.size(), 1u);
-  ASSERT_EQ(used_blocks.size(), 1u);
-  ASSERT_EQ(prefix_blocks.size(), 1u);
-  EXPECT_GT(free_blocks[0], 1u);
-  EXPECT_GT(used_blocks[0], 1u);
-  EXPECT_DOUBLE_EQ(GAUGE_num_free_blocks.get_value(),
-                   static_cast<double>(free_blocks[0]));
-  EXPECT_DOUBLE_EQ(GAUGE_num_used_blocks.get_value(),
-                   static_cast<double>(used_blocks[0]));
-  EXPECT_DOUBLE_EQ(GAUGE_num_blocks_in_prefix_cache.get_value(),
-                   static_cast<double>(prefix_blocks[0]));
+  for (bool stream : {false, true}) {
+    GeneratingEngine engine;
+    engine.requests.reserve(2);
+    {
+      FixedStepsScheduler scheduler(&engine, CreateOptions());
+      for (auto& request : GenRequests({16, 16}, {4, 4}, RecType::kLlmRec)) {
+        request->state().stream = stream;
+        request->state().timing->record_arrival();
+        request->state().output_func = [](const RequestOutput&) {
+          return true;
+        };
+        engine.requests.emplace_back(request);
+        ASSERT_TRUE(scheduler.add_request(request));
+      }
+      scheduler.step(absl::Milliseconds(100));
+    }
+    ASSERT_TRUE(engine.retained_batch.has_value());
+    for (const auto& weak : engine.requests) {
+      auto request = weak.lock();
+      ASSERT_NE(request, nullptr);
+      const auto first = request->state().timing->snapshot().server_ttft;
+      Sequence* sequence = request->sequences().front().get();
+      sequence->append_token(Token(67));
+      sequence->append_token(Token(68));
+      engine.retained_batch->record_core_output();
+      request->update_timing_after_execution(/*generation_terminal=*/true);
+      EXPECT_EQ(request->state().timing->snapshot().server_ttft.milliseconds,
+                first.milliseconds);
+      EXPECT_TRUE(request->state().timing->snapshot().decode_time.valid);
+    }
+    engine.retained_batch.reset();
+    for (const auto& weak : engine.requests) {
+      EXPECT_TRUE(weak.expired());
+    }
+  }
 }
 
 TEST(FixedStepsSchedulerTest, ReportsBlockCountsAcrossMultipleRanks) {
@@ -273,8 +290,7 @@ TEST(FixedStepsSchedulerTest, ReportsBlockCountsAcrossMultipleRanks) {
                            /*max_seqs_per_batch=*/256,
                            /*dp_size=*/2);
   FixedStepsScheduler scheduler(engine.get(), opt);
-  ContinuousScheduler* base = &scheduler;
-  base->prepare_batch_test();
+  scheduler.step(absl::ZeroDuration());
 
   const std::vector<size_t> free_blocks = block_manager_pool->num_free_blocks();
   const std::vector<size_t> used_blocks = block_manager_pool->num_used_blocks();
@@ -287,6 +303,21 @@ TEST(FixedStepsSchedulerTest, ReportsBlockCountsAcrossMultipleRanks) {
   EXPECT_LT(used_blocks[lightly_loaded_rank], used_blocks[heavily_loaded_rank]);
   EXPECT_EQ(prefix_blocks[lightly_loaded_rank], 0u);
   EXPECT_EQ(prefix_blocks[heavily_loaded_rank], 2u);
+  const std::vector<double> dp_utilization =
+      block_manager_pool->kv_cache_utilization_per_dp();
+  ASSERT_EQ(dp_utilization.size(), 2u);
+  EXPECT_GT(dp_utilization[heavily_loaded_rank],
+            block_manager_pool->kv_cache_utilization());
+  EXPECT_DOUBLE_EQ(GAUGE_kv_cache_utilization_perc.get_value(),
+                   block_manager_pool->kv_cache_utilization());
+  EXPECT_DOUBLE_EQ(GAUGE_kv_cache_max_utilization_perc.get_value(),
+                   dp_utilization[heavily_loaded_rank] * 100.0);
+  for (size_t dp_rank = 0; dp_rank < 2; ++dp_rank) {
+    auto* dp_gauge = MULTI_GAUGE_kv_cache_dp_utilization_perc.get_stats(
+        {std::to_string(dp_rank)});
+    ASSERT_NE(dp_gauge, nullptr);
+    EXPECT_DOUBLE_EQ(dp_gauge->get_value(), dp_utilization[dp_rank] * 100.0);
+  }
   EXPECT_DOUBLE_EQ(GAUGE_num_free_blocks.get_value(),
                    static_cast<double>(free_blocks[lightly_loaded_rank]));
   EXPECT_DOUBLE_EQ(GAUGE_num_used_blocks.get_value(),
@@ -297,35 +328,78 @@ TEST(FixedStepsSchedulerTest, ReportsBlockCountsAcrossMultipleRanks) {
   block_manager_pool->reset_prefix_cache();
 }
 
-TEST(FixedStepsSchedulerTest, PrepareBatchOneRecSchedulesRequest) {
+TEST(FixedStepsSchedulerTest, ReportsFullHotRankAsOneHundredPercent) {
   ScopedConfigValue<bool> prefix_cache(
       KVCacheConfig::get_instance().enable_prefix_cache(), false);
-  ScopedConfigValue<double> memory_threshold(
-      SchedulerConfig::get_instance()
-          .prefill_scheduling_memory_usage_threshold(),
-      1.0);
-  auto engine = std::make_unique<FakeEngine>(64, 32);
-  auto opt = CreateOptions(10000, 256);
-  FixedStepsScheduler scheduler(engine.get(), opt);
-  auto requests = GenRequests({64, 64}, {10, 10}, RecType::kOneRec);
-  for (auto& req : requests) {
-    scheduler.add_request(req);
-  }
-  ContinuousScheduler* base = &scheduler;
-  std::vector<Batch> batches = base->prepare_batch_test();
-  EXPECT_FALSE(batches.empty());
-  bool has_non_empty = false;
-  for (const auto& b : batches) {
-    if (!b.empty()) {
-      has_non_empty = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(has_non_empty);
-  EXPECT_EQ(base->get_running_requests().size(), 2u);
+  auto engine = std::make_unique<FakeEngine>(/*num_blocks=*/5,
+                                             /*block_size=*/1,
+                                             /*linear_state=*/false,
+                                             /*dp_size=*/2);
+  BlockManagerPool* pool = engine->block_manager_pool();
+  int32_t hot_rank = -1;
+  auto held_blocks = pool->allocate(/*num_tokens=*/4, hot_rank);
+  ASSERT_EQ(held_blocks.size(), 4u);
+  ASSERT_GE(hot_rank, 0);
+  ASSERT_LT(hot_rank, 2);
+  EXPECT_DOUBLE_EQ(pool->kv_cache_utilization(), 0.0);
+  EXPECT_DOUBLE_EQ(pool->kv_cache_utilization_per_dp()[hot_rank], 1.0);
+
+  auto options = CreateOptions(/*max_tokens_per_batch=*/10000,
+                               /*max_seqs_per_batch=*/256,
+                               /*dp_size=*/2);
+  FixedStepsScheduler scheduler(engine.get(), options);
+  scheduler.step(absl::ZeroDuration());
+
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(kv_cache_utilization_perc), 0.0);
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(kv_cache_max_utilization_perc), 100.0);
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(num_free_blocks), 4.0);
+  EXPECT_DOUBLE_EQ(GAUGE_VALUE(num_used_blocks), 0.0);
+  auto* hot_gauge = MULTI_GAUGE_kv_cache_dp_utilization_perc.get_stats(
+      {std::to_string(hot_rank)});
+  ASSERT_NE(hot_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(hot_gauge->get_value(), 100.0);
+  auto* idle_gauge = MULTI_GAUGE_kv_cache_dp_utilization_perc.get_stats(
+      {std::to_string(1 - hot_rank)});
+  ASSERT_NE(idle_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(idle_gauge->get_value(), 0.0);
+  auto* hot_kv_gauge = MULTI_GAUGE_block_type_dp_utilization_perc.get_stats(
+      {"kv", std::to_string(hot_rank)});
+  ASSERT_NE(hot_kv_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(hot_kv_gauge->get_value(), 100.0);
+  auto* idle_kv_gauge = MULTI_GAUGE_block_type_dp_utilization_perc.get_stats(
+      {"kv", std::to_string(1 - hot_rank)});
+  ASSERT_NE(idle_kv_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(idle_kv_gauge->get_value(), 0.0);
 }
 
-TEST(FixedStepsSchedulerTest, PrepareBatchRespectsTokenBudget) {
+TEST(FixedStepsSchedulerTest, ReportsIndependentKvAndLinearUtilization) {
+  auto engine = std::make_unique<FakeEngine>(/*num_blocks=*/5,
+                                             /*block_size=*/1,
+                                             /*linear_state=*/true,
+                                             /*dp_size=*/2);
+  BlockManagerPool* pool = engine->block_manager_pool();
+  auto requests = GenRequests({2}, {2}, RecType::kNone);
+  Sequence* active = requests.front()->sequences().front().get();
+  active->set_dp_rank(0);
+  ASSERT_TRUE(pool->try_allocate(active));
+
+  report_kv_cache_metrics(*pool);
+  auto* kv_gauge =
+      MULTI_GAUGE_block_type_dp_utilization_perc.get_stats({"kv", "0"});
+  auto* linear_gauge =
+      MULTI_GAUGE_block_type_dp_utilization_perc.get_stats({"linear", "0"});
+  ASSERT_NE(kv_gauge, nullptr);
+  ASSERT_NE(linear_gauge, nullptr);
+  EXPECT_DOUBLE_EQ(kv_gauge->get_value(), 50.0);
+  EXPECT_DOUBLE_EQ(linear_gauge->get_value(), 100.0 / 7.0);
+
+  pool->deallocate(active);
+  report_kv_cache_metrics(*pool);
+  EXPECT_DOUBLE_EQ(kv_gauge->get_value(), 0.0);
+  EXPECT_DOUBLE_EQ(linear_gauge->get_value(), 0.0);
+}
+
+TEST(FixedStepsSchedulerTest, StepRespectsBatchBudget) {
   ScopedConfigValue<bool> prefix_cache(
       KVCacheConfig::get_instance().enable_prefix_cache(), false);
   ScopedConfigValue<double> memory_threshold(
@@ -336,15 +410,16 @@ TEST(FixedStepsSchedulerTest, PrepareBatchRespectsTokenBudget) {
   auto opt = CreateOptions(50, 1);
   FixedStepsScheduler scheduler(engine.get(), opt);
   auto requests = GenRequests({40, 40}, {10, 10}, RecType::kOneRec);
-  for (auto& req : requests) {
-    scheduler.add_request(req);
+  for (auto& request : requests) {
+    ASSERT_TRUE(scheduler.add_request(request));
   }
-  ContinuousScheduler* base = &scheduler;
-  base->prepare_batch_test();
-  EXPECT_LE(base->get_running_requests().size(), 1u);
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_EQ(engine->executed_batch_sizes().size(), 1u);
+  EXPECT_EQ(engine->executed_batch_sizes().front(), 1u);
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 1u);
 }
 
-TEST(FixedStepsSchedulerTest, StepCompletesWithRequest) {
+TEST(FixedStepsSchedulerTest, StepSchedulesRecBatchWithRequiredResources) {
   ScopedConfigValue<bool> prefix_cache(
       KVCacheConfig::get_instance().enable_prefix_cache(), false);
   ScopedConfigValue<double> memory_threshold(
@@ -356,11 +431,17 @@ TEST(FixedStepsSchedulerTest, StepCompletesWithRequest) {
     auto engine = std::make_unique<FakeEngine>(64, 32, linear_state);
     auto opt = CreateOptions(10000, 256);
     FixedStepsScheduler scheduler(engine.get(), opt);
-    auto requests = GenRequests({32}, {10}, rec_type);
-    scheduler.add_request(requests[0]);
-    EXPECT_NO_THROW(scheduler.step(absl::Milliseconds(500)));
-    EXPECT_EQ(requests[0]->sequences()[0]->has_linear_state_slot(),
-              linear_state);
+    auto requests = GenRequests({32, 32}, {10, 10}, rec_type);
+    for (auto& request : requests) {
+      ASSERT_TRUE(scheduler.add_request(request));
+    }
+    scheduler.step(absl::ZeroDuration());
+    ASSERT_EQ(engine->executed_batch_sizes().size(), 1u);
+    EXPECT_EQ(engine->executed_batch_sizes().front(), 2u);
+    for (const auto& request : requests) {
+      EXPECT_EQ(request->sequences().front()->has_linear_state_slot(),
+                linear_state);
+    }
   }
 }
 

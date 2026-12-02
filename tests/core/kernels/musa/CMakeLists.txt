@@ -1,82 +1,49 @@
-# Copyright 2026 The xLLM Authors. All Rights Reserved.
 include(cc_test)
 
-# CPU tensors exercise ownership without running a MUSA kernel or model.
 cc_test(
-  NAME musa_tvmffi_lifetime_test
-  SRCS musa_tvmffi_lifetime_test.cpp
-  DEPS :cuda_kernels tvm_ffi musa_python torch_python Python::Python torch
-       GTest::gtest_main glog::glog
+  NAME musa_ops_api_test
+  SRCS ops_api_test.cpp
+  DEPS :kernels :platform :config torch_musa GTest::gtest_main glog::glog
+  RUN_SERIAL
 )
+target_link_libraries(musa_ops_api_test PRIVATE
+  "$<LINK_GROUP:RESCAN,platform,config,util>")
 
 cc_test(
-  NAME
-    deepseek_v4_hc_stream_test
-  SRCS
-    deepseek_v4_hc_stream_test.cpp
-  DEPS
-    :cuda_kernels
-    tvm_ffi
-    musa_python
-    torch_python
-    Python::Python
-    torch
-    GTest::gtest_main
-    glog::glog
+  NAME musa_moe_test
+  SRCS moe_test.cpp
+  DEPS :cuda_kernels :platform :config torch_musa GTest::gtest_main glog::glog
+  ENVIRONMENT "FLASHINFER_OPS_PATH=$<TARGET_FILE_DIR:xllm>/musa_ops"
+  RUN_SERIAL
 )
+target_link_libraries(musa_moe_test PRIVATE
+  "$<LINK_GROUP:RESCAN,platform,config,util>")
 
 cc_test(
-  NAME
-    deepseek_v4_state_gather_test
-  SRCS
-    deepseek_v4_state_gather_test.cpp
-  DEPS
-    :cuda_kernels
-    tvm_ffi
-    musa_python
-    torch_python
-    Python::Python
-    torch
-    GTest::gtest_main
-    glog::glog
+  NAME musa_gdn_test
+  SRCS gdn_test.cpp
+  DEPS :cuda_kernels :platform :config torch_musa GTest::gtest_main glog::glog
+  ENVIRONMENT "FLASHINFER_OPS_PATH=$<TARGET_FILE_DIR:xllm>/musa_ops"
+  RUN_SERIAL
 )
+target_link_libraries(musa_gdn_test PRIVATE
+  "$<LINK_GROUP:RESCAN,platform,config,util>")
 
 cc_test(
-  NAME
-    deepseek_v4_mate_sparse_attention_test
-  SRCS
-    deepseek_v4_mate_sparse_attention_test.cpp
-  DEPS
-    :cuda_kernels
-    tvm_ffi
-    musa_python
-    torch_python
-    Python::Python
-    torch
-    GTest::gtest_main
-    glog::glog
+  NAME musa_ops_bundle_test
+  SRCS ops_bundle_test.cpp
+  DEPS :cuda_kernels :platform :config torch_musa GTest::gtest_main glog::glog
+  ENVIRONMENT "FLASHINFER_OPS_PATH=$<TARGET_FILE_DIR:xllm>/musa_ops"
+  CPU_ONLY
 )
+target_link_libraries(musa_ops_bundle_test PRIVATE
+  "$<LINK_GROUP:RESCAN,platform,config,util>")
 
-# Indexer scoring is isolated from model loading and uses one MUSA device.
 cc_test(
-  NAME deepseek_v4_indexer_metadata_test
-  SRCS deepseek_v4_indexer_metadata_test.cpp
-  DEPS :cuda_kernels tvm_ffi musa_python torch_python Python::Python torch
-       GTest::gtest_main glog::glog
+  NAME musa_rope_test
+  SRCS rope_test.cpp
+  DEPS :kernels :platform :config torch_musa GTest::gtest_main glog::glog
+  RUN_SERIAL
 )
-
-# Cached Prefill Gate projection and routing numerical checks on MUSA.
-cc_test(
-  NAME deepseek_v4_prefill_gate_test
-  SRCS deepseek_v4_prefill_gate_test.cpp
-  DEPS :cuda_kernels tvm_ffi musa_python torch_python Python::Python torch
-       GTest::gtest_main glog::glog
-)
-
-# Packed compressor layouts and request-local Graph projection equivalence.
-cc_test(
-  NAME deepseek_v4_joint_projection_test
-  SRCS deepseek_v4_joint_projection_test.cpp
-  DEPS :cuda_kernels tvm_ffi musa_python torch_python Python::Python torch
-       GTest::gtest_main glog::glog
-)
+target_link_libraries(musa_rope_test PRIVATE
+  "$<LINK_GROUP:RESCAN,platform,config,util>")

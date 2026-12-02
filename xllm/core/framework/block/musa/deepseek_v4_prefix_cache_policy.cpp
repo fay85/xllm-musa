@@ -87,8 +87,7 @@ std::unordered_map<const BlockManagerPool*, std::unique_ptr<PrefixPoolState>>
 bool has_deepseek_v4_cache_shape(const CompositeBlockManager& composite) {
   const CompositeBlockManager::LeafMap& leaves = composite.leaf_entries();
   return leaves.find(BlockType::SWA) != leaves.end() &&
-         leaves.find(BlockType::C4) != leaves.end() &&
-         leaves.find(BlockType::C128) != leaves.end() &&
+         leaves.find(BlockType::KV) != leaves.end() &&
          leaves.find(BlockType::KV) == leaves.end() &&
          leaves.find(BlockType::LINEAR) == leaves.end();
 }
@@ -181,7 +180,7 @@ bool restore_prefix_blocks(CompositeBlockManager* composite,
     std::vector<Block> blocks(snapshot_it->second.begin(),
                               snapshot_it->second.begin() + blocks_needed);
 
-    if ((block_type == BlockType::C4 || block_type == BlockType::C128) &&
+    if (block_type == BlockType::KV &&
         prefix_tokens % leaf_block_size != 0) {
       if (!blocks.back().is_valid()) {
         return false;

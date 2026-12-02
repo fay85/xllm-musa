@@ -2,6 +2,17 @@ include(cc_test)
 
 cc_test(
   NAME
+    multimodal_config_test
+  CPU_ONLY
+  SRCS
+    multimodal_config_test.cpp
+  DEPS
+    :config
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     config_json_test
   CPU_ONLY
   SRCS
@@ -16,11 +27,11 @@ cc_test(
 
 cc_test(
   NAME
-    disagg_pd_config_test
+    parallel_config_test
+  CPU_ONLY
   SRCS
-    disagg_pd_config_test.cpp
+    parallel_config_test.cpp
   DEPS
     :config
     GTest::gtest_main
-    glog::glog
 )

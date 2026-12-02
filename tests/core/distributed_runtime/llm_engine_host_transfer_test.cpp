@@ -18,20 +18,111 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "core/distributed_runtime/engine_utils.h"
 #include "core/distributed_runtime/llm_engine.h"
+#include "core/framework/kv_cache/kv_cache_estimation.h"
+#include "core/platform/platform.h"
 #include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
+#include "framework/config/execution_config.h"
 #include "framework/request/request.h"
 #include "framework/request/stopping_checker.h"
 
 namespace xllm {
 namespace {
+
+TEST(DraftEngineCacheTest, WorkerRanksBuildWithoutControllerClients) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EXIT(
+      {
+        runtime::Options target;
+        target.node_rank(1)
+            .dp_size(1)
+            .cp_size(8)
+            .tp_size(1)
+            .speculative_algorithm("DFlash2");
+        const runtime::Options draft =
+            build_draft_engine_options(target, /*world_size=*/0);
+        std::_Exit(draft.node_rank() == 1 && draft.cp_size() == 8 &&
+                           draft.is_draft_engine()
+                       ? 0
+                       : 1);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+TEST(DraftEngineCacheTest, CpPrefillBudgetMatchesDraftTensorParallelCache) {
+  if (!Platform::uses_cp_independent_tp_for_block_diffusion_draft()) {
+    GTEST_SKIP() << "Requires CP-independent draft tensor parallelism";
+  }
+  runtime::Options target;
+  target.dp_size(1).cp_size(8).tp_size(1).speculative_algorithm("DFlash2");
+  const runtime::Options draft =
+      build_draft_engine_options(target, /*world_size=*/8);
+  ModelArgs args;
+  args.model_type("qwen3").n_layers(5).n_heads(32).n_kv_heads(8).head_dim(128);
+  KVCacheEstimateOptions estimate;
+  estimate.dtype = torch::kBFloat16;
+  estimate.cache_size_in_bytes = 409600;
+  estimate.block_size = 16;
+  estimate.world_size = draft.world_size() / draft.dp_size() / draft.cp_size();
+  estimate.n_local_kv_heads =
+      std::max<int64_t>(1, args.n_kv_heads().value() / estimate.world_size);
+  estimate.is_draft_engine = draft.is_draft_engine();
+  const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, estimate);
+
+  // Five BF16 layers, K+V, 16 tokens and one local 128-wide KV head:
+  // each TP8 rank pays 40,960 bytes per block, so this budget fits ten.
+  EXPECT_EQ(capacity.slot_size(), 512);
+  EXPECT_EQ(capacity.n_blocks(), 10);
+  const KVCacheShape worker_shape(capacity, args, /*world_size=*/8);
+  EXPECT_EQ(worker_shape.key_cache_shape(),
+            (std::vector<int64_t>{10, 1, 16, 128}));
+  EXPECT_EQ(worker_shape.value_cache_shape(),
+            (std::vector<int64_t>{10, 1, 16, 128}));
+  EXPECT_EQ(target.cp_size(), 8);
+  EXPECT_EQ(target.tp_size(), 1);
+}
+
+TEST(DraftEngineCacheTest, CpDraftRetainsDataParallelOwnership) {
+  if (!Platform::uses_cp_independent_tp_for_block_diffusion_draft()) {
+    GTEST_SKIP() << "Requires CP-independent draft tensor parallelism";
+  }
+  runtime::Options target;
+  target.world_size(16).dp_size(2).cp_size(4).tp_size(2).speculative_algorithm(
+      "DFlash2");
+  const runtime::Options draft =
+      build_draft_engine_options(target, /*world_size=*/16);
+  EXPECT_EQ(draft.world_size(), 16);
+  EXPECT_EQ(draft.dp_size(), 2);
+  EXPECT_EQ(draft.cp_size(), 1);
+  EXPECT_EQ(draft.tp_size(), 8);
+}
+
+TEST(DraftEngineCacheTest, PreservesDecodeAndNonBlockDiffusionLayouts) {
+  runtime::Options target;
+  target.world_size(8).dp_size(1).cp_size(1).tp_size(8).speculative_algorithm(
+      "DFlash2");
+  const runtime::Options decode =
+      build_draft_engine_options(target, /*world_size=*/8);
+  EXPECT_EQ(decode.cp_size(), 1);
+  EXPECT_EQ(decode.tp_size(), 8);
+
+  target.cp_size(8).tp_size(1).speculative_algorithm("MTP");
+  const runtime::Options mtp =
+      build_draft_engine_options(target, /*world_size=*/8);
+  EXPECT_EQ(mtp.cp_size(), 8);
+  EXPECT_EQ(mtp.tp_size(), 1);
+}
 
 class RecordingWorker final : public WorkerClient {
  public:
@@ -238,7 +329,7 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
   EXPECT_EQ(engine.host_transfer_worker_count(), topology.expected_.size());
   BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
   info.transfer_type = TransferType::D2H2G;
-  info.block_type = BlockType::C4;
+  info.block_type = BlockType::KV;
   std::fill(std::begin(info.hash_key), std::end(info.hash_key), 42);
   auto futures = engine.transfer_kv_blocks(topology.rank_, {info});
   EXPECT_EQ(futures.size(), topology.expected_.size());
@@ -270,7 +361,7 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
     ASSERT_EQ(worker.load_infos_.size(), 1U);
     EXPECT_EQ(worker.load_infos_[0].src_block_id, 3);
     EXPECT_EQ(worker.load_infos_[0].dst_block_id, 7);
-    EXPECT_EQ(worker.load_infos_[0].block_type, BlockType::C4);
+    EXPECT_EQ(worker.load_infos_[0].block_type, BlockType::KV);
     EXPECT_EQ(worker.load_infos_[0].transfer_type, TransferType::H2D);
     EXPECT_TRUE(std::equal(std::begin(info.hash_key),
                            std::end(info.hash_key),
@@ -316,7 +407,7 @@ TEST_P(EngineHostTransferTest, PrefetchWaitsForEveryShardAndStopsAtFirstMiss) {
         ++callbacks;
         common_prefix = 0;
         while (common_prefix < summary.gated_hits.size() &&
-               summary.gated_hits[common_prefix] != 0) {
+               summary.gated_hits[common_prefix] == summary.rank_count) {
           ++common_prefix;
         }
       });
@@ -360,15 +451,14 @@ INSTANTIATE_TEST_SUITE_P(
         TransferTopology{16, 2, 4, 0, {0, 1, 2, 3, 4, 5, 6, 7}},
         TransferTopology{16, 2, 4, 1, {8, 9, 10, 11, 12, 13, 14, 15}}));
 
-// Overlap batches borrow the sequence cache. Serial worker execution does not
-// require additional Block owners in the batch.
-
 class StepCaptureWorker final : public WorkerClient {
  public:
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const ForwardInput& inputs) override {
     ++step_count_;
-    captured_token_ids_ = inputs.token_ids.clone();
+    captured_token_ids_ =
+        inputs.token_ids.defined() ? inputs.token_ids.clone() : torch::Tensor();
+    captured_is_graph_warmup_ = inputs.input_params.meta.is_graph_warmup;
     RawForwardOutput output;
     RawSampleOutput sample;
     RawToken token;
@@ -380,16 +470,19 @@ class StepCaptureWorker final : public WorkerClient {
   }
 
   uint32_t step_count() const { return step_count_; }
+  bool captured_is_graph_warmup() const { return captured_is_graph_warmup_; }
   const torch::Tensor& captured_token_ids() const {
     return captured_token_ids_;
   }
 
  private:
   uint32_t step_count_ = 0;
+  bool captured_is_graph_warmup_ = false;
   torch::Tensor captured_token_ids_;
 };
 
-std::shared_ptr<Request> make_overlap_step_request() {
+std::shared_ptr<Request> make_overlap_step_request(
+    bool is_graph_warmup = false) {
   const std::vector<int32_t> prompt{1, 2, 3, 4};
   RequestSamplingParam sampling_param;
   SchedulerParam scheduler_param;
@@ -412,13 +505,58 @@ std::shared_ptr<Request> make_overlap_step_request() {
                          /*enable_schedule_overlap=*/false,
                          /*output_func=*/nullptr,
                          /*outputs_func=*/nullptr);
+  req_state.is_graph_warmup = is_graph_warmup;
   return std::make_shared<Request>("1", "1", "1", std::move(req_state), "1");
 }
 
-TEST(LLMEngineOverlapOwnershipTest, MtpOverlapStepDoesNotCopyCpPrefillBlocks) {
-  // Two workers form one DP group with cp_size=2: the engine must dispatch
-  // the same forward_inputs[dp_rank] to both CP ranks (llm_engine.cpp: "Engine
-  // sends full global tokens; model-side CP shards inside the worker").
+class EngineWarmupInputTest
+    : public ::testing::TestWithParam<std::tuple<bool, bool>> {
+ protected:
+  void TearDown() override {
+    ExecutionConfig::get_instance() = original_execution_;
+  }
+
+ private:
+  ExecutionConfig original_execution_ = ExecutionConfig::get_instance();
+};
+
+TEST_P(EngineWarmupInputTest, MarksEmptyDpOnlyForStaticKernelWarmup) {
+  const bool static_kernel = std::get<0>(GetParam());
+  const bool warmup = std::get<1>(GetParam());
+  ExecutionConfig::get_instance().enable_static_kernel() = static_kernel;
+  ExecutionConfig::get_instance().enable_graph() = true;
+  auto active = std::make_shared<StepCaptureWorker>();
+  auto empty = std::make_shared<StepCaptureWorker>();
+  runtime::Options options;
+  options.world_size(2).dp_size(2).cp_size(1);
+  ClientEngine engine(std::move(options), {active, empty});
+  BlockManagerPool::Options pool_options;
+  pool_options.num_blocks_ = 32;
+  pool_options.block_size_ = 4;
+  pool_options.max_seqs_per_batch_ = 4;
+  BlockManagerPool pool(pool_options, /*dp_size=*/2);
+  auto request = make_overlap_step_request(warmup);
+  Sequence* sequence = request->sequences().front().get();
+  ASSERT_TRUE(pool.try_allocate(sequence));
+  sequence->kv_state().set_kv_cache_tokens_num(0);
+  std::vector<Batch> batches(2);
+  batches[0] = Batch(sequence);
+  engine.step(batches);
+  EXPECT_EQ(active->step_count(), 1U);
+  EXPECT_EQ(empty->step_count(), 1U);
+  EXPECT_EQ(active->captured_is_graph_warmup(), warmup);
+  EXPECT_EQ(empty->captured_is_graph_warmup(), static_kernel && warmup);
+  EXPECT_TRUE(active->captured_token_ids().defined());
+  EXPECT_FALSE(empty->captured_token_ids().defined());
+}
+
+INSTANTIATE_TEST_SUITE_P(StaticKernelAndWarmup,
+                         EngineWarmupInputTest,
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Bool()));
+
+TEST(LLMEngineOverlapOwnershipTest, CpDispatchPreservesBatchPinsUntilRelease) {
+  // CP ranks receive global tokens; the batch retains its inflight pins.
   std::vector<std::shared_ptr<StepCaptureWorker>> workers;
   std::vector<std::shared_ptr<WorkerClient>> clients;
   workers.reserve(2);
@@ -430,7 +568,6 @@ TEST(LLMEngineOverlapOwnershipTest, MtpOverlapStepDoesNotCopyCpPrefillBlocks) {
   }
   runtime::Options options;
   options.world_size(2).dp_size(1).cp_size(2).enable_schedule_overlap(true);
-  options.speculative_algorithm("mtp");
   ClientEngine engine(std::move(options), std::move(clients));
 
   BlockManagerPool::Options pool_options;
@@ -447,55 +584,21 @@ TEST(LLMEngineOverlapOwnershipTest, MtpOverlapStepDoesNotCopyCpPrefillBlocks) {
 
   std::vector<Batch> batches;
   batches.emplace_back(sequence);
+  const auto kv_blocks = sequence->kv_state().blocks(BlockType::KV);
+  ASSERT_FALSE(kv_blocks.empty());
+  EXPECT_EQ(kv_blocks.front().ref_count(), 2u);
   engine.step(batches);
 
   // Both CP ranks ran the same batch with byte-identical token inputs.
   for (const auto& worker : workers) {
     ASSERT_EQ(worker->step_count(), 1u);
+    EXPECT_TRUE(torch::equal(worker->captured_token_ids(),
+                             torch::tensor({1, 2, 3, 4}, torch::kInt32)));
   }
-  EXPECT_TRUE(torch::equal(workers[0]->captured_token_ids(),
-                           workers[1]->captured_token_ids()));
 
-  // Serial worker execution needs only the sequence's own reference.
-  const auto kv_blocks = sequence->kv_state().blocks(BlockType::KV);
-  ASSERT_FALSE(kv_blocks.empty());
-  EXPECT_EQ(kv_blocks.front().ref_count(), 1u);
-}
-
-TEST(LLMEngineOverlapOwnershipTest,
-     DFlash2OverlapStepDoesNotCopyCpPrefillBlocks) {
-  std::vector<std::shared_ptr<WorkerClient>> clients;
-  clients.reserve(2);
-  for (int32_t worker_rank = 0; worker_rank < 2; ++worker_rank) {
-    clients.emplace_back(std::make_shared<StepCaptureWorker>());
-  }
-  runtime::Options options;
-  options.world_size(2).dp_size(1).cp_size(2).enable_schedule_overlap(true);
-  options.speculative_algorithm("DFlash2");
-  ClientEngine engine(std::move(options), std::move(clients));
-
-  BlockManagerPool::Options pool_options;
-  pool_options.num_blocks_ = 32;
-  pool_options.block_size_ = 4;
-  pool_options.max_seqs_per_batch_ = 1024;
-  BlockManagerPool pool(pool_options, /*dp_size=*/1);
-  auto request = make_overlap_step_request();
-  Sequence* sequence = request->sequences().front().get();
-  ASSERT_TRUE(pool.try_allocate(sequence));
-  ASSERT_GT(sequence->kv_state().num_blocks(BlockType::KV), 0u);
-  sequence->kv_state().set_kv_cache_tokens_num(0);
-
-  std::vector<Batch> batches;
-  batches.emplace_back(sequence);
-  engine.step(batches);
-
-  // DFlash2 follows the same ownership rule: Batch does not copy Blocks.
-  const auto kv_blocks = sequence->kv_state().blocks(BlockType::KV);
-  ASSERT_FALSE(kv_blocks.empty());
-  EXPECT_EQ(kv_blocks.front().ref_count(), 1u);
-  // Dropping the batch preserves the sequence's owner.
+  EXPECT_EQ(kv_blocks.front().ref_count(), 2u);
   batches.clear();
-  EXPECT_EQ(sequence->kv_state().blocks(BlockType::KV).front().ref_count(), 1u);
+  EXPECT_EQ(kv_blocks.front().ref_count(), 1u);
 }
 
 }  // namespace

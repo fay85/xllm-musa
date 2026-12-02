@@ -27,24 +27,18 @@ limitations under the License.
 #include <sstream>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/model_args.h"
 #include "framework/block/block_utils.h"
 #include "framework/kv_cache/cache_layout_builder.h"
-#include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "util/utils.h"
+#if defined(USE_NPU)
+#include "platform/npu/npu_host_registration.h"
+#endif
 #if defined(USE_MLU)
 #include "platform/mlu/mlu_host_memory.h"
 #elif defined(USE_MUSA)
 #include "platform/musa/musa_host_memory.h"
-#endif
-#if defined(USE_NPU)
-#include "acl/acl_rt.h"
-
-extern "C" aclError aclrtHostRegister(void* ptr,
-                                      uint64_t size,
-                                      aclrtHostRegisterType type,
-                                      void** dev_ptr);
-extern "C" aclError aclrtHostUnregister(void* ptr);
 #endif
 
 namespace xllm {
@@ -158,11 +152,8 @@ bool is_linear_attention_layer(int64_t layer_idx,
       return false;
     }
     const std::string& layer_type = layer_types[static_cast<size_t>(layer_idx)];
-    // Explicit full-attention markers (including the glm5_next
-    // deepseek_sparse_attention label) use paged KV, not the linear
-    // (conv/ssm) cache.
-    if (layer_type == "full_attention" || layer_type == "attention" ||
-        layer_type == "deepseek_sparse_attention") {
+    // Full, sparse and sliding attention use paged KV, not Conv/SSM state.
+    if (is_paged_kv_layer_type(layer_type)) {
       return false;
     }
     // Only an explicit linear marker flips the layer to the conv/ssm cache.
@@ -270,13 +261,13 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
         get_npu_kv_cache_format(create_options.model_type());
     if (create_options.enable_kv_cache_huge_page_allocator()) {
       tensors.kpool_tail = alloc_npu_huge_page_tensor(
-          kv_cache_shape.kpool_tail_shape(), torch::kBFloat16, npu_format_type);
+          kv_cache_shape.kpool_tail_shape(), torch::kFloat32, npu_format_type);
       tensors.kpool_tail.zero_();
     } else {
       tensors.kpool_tail = at_npu::native::npu_format_cast(
           torch::zeros(
               kv_cache_shape.kpool_tail_shape(),
-              torch::dtype(torch::kBFloat16).device(create_options.device())),
+              torch::dtype(torch::kFloat32).device(create_options.device())),
           npu_format_type);
     }
     // A finite gate marks a circular-tail row as initialized. Invalid or
@@ -504,9 +495,7 @@ HostPageAlignedRegion::HostPageAlignedRegion(size_t bytes) {
   base_ptr = musa_region_->data();
   total_bytes = musa_region_->size();
 #else
-  const int64_t system_page_size = sysconf(_SC_PAGESIZE);
-  CHECK_GT(system_page_size, 0) << "Failed to query system page size.";
-  const size_t page_size = static_cast<size_t>(system_page_size);
+  const size_t page_size = static_cast<size_t>(host_page_size());
   CHECK_LE(bytes, std::numeric_limits<size_t>::max() - (page_size - 1))
       << "Host region byte count overflows page rounding: bytes=" << bytes
       << ", page_size=" << page_size;
@@ -601,40 +590,43 @@ int64_t scale_host_block_count(int64_t block_count, double host_blocks_factor) {
                            static_cast<int64_t>(scaled_block_count));
 }
 
-int64_t dsv4_host_swa_block_count(int64_t c128_block_count,
+int64_t prefill_host_linear_block_count(int64_t host_kv_block_count,
+                                        int64_t kv_block_size,
+                                        int64_t chunk_size) {
+  CHECK_GT(host_kv_block_count, 0) << "host KV block count must be positive.";
+  CHECK_GT(kv_block_size, 0) << "KV block size must be positive.";
+  CHECK_GT(chunk_size, 0)
+      << "max_tokens_per_chunk_for_prefill must be positive to size the "
+         "prefill Host linear pool.";
+  CHECK_LE(host_kv_block_count,
+           std::numeric_limits<int64_t>::max() / kv_block_size)
+      << "Host KV token capacity exceeds the int64 limit.";
+  const int64_t host_token_capacity = host_kv_block_count * kv_block_size;
+  const int64_t linear_blocks = host_token_capacity / chunk_size;
+  CHECK_GT(linear_blocks, 1)
+      << "prefill Host linear pool needs more than one slot; host KV holds "
+      << host_token_capacity << " tokens and chunk size is " << chunk_size;
+  return linear_blocks;
+}
+
+int64_t dsv4_host_swa_block_count(int64_t checkpoint_block_count,
                                   double host_blocks_factor,
                                   int64_t window_size,
-                                  int64_t block_size) {
-  const int64_t unit_size = Dsv4CacheGeometry{}.compressed_block_token_size();
+                                  int64_t block_size,
+                                  int64_t cache_unit_size) {
+  CHECK_GT(cache_unit_size, 0);
+  const int64_t unit_size = cache_unit_size;
   CHECK_GT(block_size, 0);
   CHECK_EQ(unit_size % block_size, 0);
   const int64_t window_blocks = get_swa_blocks_per_seq(window_size, block_size);
   const int64_t blocks_per_unit = unit_size / block_size;
   const int64_t blocks_per_checkpoint =
       std::min(window_blocks, blocks_per_unit);
-  const int64_t host_c128_blocks =
-      scale_host_block_count(c128_block_count, host_blocks_factor);
-  CHECK_LE(host_c128_blocks,
+  const int64_t host_checkpoint_blocks =
+      scale_host_block_count(checkpoint_block_count, host_blocks_factor);
+  CHECK_LE(host_checkpoint_blocks,
            std::numeric_limits<int64_t>::max() / blocks_per_checkpoint);
-  return host_c128_blocks * blocks_per_checkpoint;
-}
-
-int64_t linear_state_block_count(int64_t kv_block_count,
-                                 int64_t chunk_size,
-                                 int64_t block_size) {
-  CHECK_GT(kv_block_count, 0) << "kv_block_count must be positive.";
-  CHECK_GT(chunk_size, 0) << "chunk_size must be positive.";
-  CHECK_GT(block_size, 0) << "block_size must be positive.";
-  CHECK_EQ(chunk_size % block_size, 0)
-      << "chunk_size must be a multiple of block_size.";
-  const int64_t kv_blocks_per_chunk = chunk_size / block_size;
-  CHECK_GT(kv_blocks_per_chunk, 0);
-  const int64_t linear_blocks = kv_block_count / kv_blocks_per_chunk;
-  CHECK_GT(linear_blocks, 0)
-      << "KV capacity is too small for one linear-state checkpoint: "
-      << "kv_block_count=" << kv_block_count
-      << ", kv_blocks_per_chunk=" << kv_blocks_per_chunk;
-  return linear_blocks;
+  return host_checkpoint_blocks * blocks_per_checkpoint;
 }
 
 std::optional<std::string> validate_host_cache_options(
@@ -708,8 +700,8 @@ std::optional<std::string> validate_host_cache_options(
       !options.supports_grouped_cache_offload) {
     std::ostringstream violation;
     violation << "model \"" << options.model_type
-              << "\" uses a grouped cache layout (for example DeepSeek-V4 "
-                 "SWA/C4/C128 or DeepSeek-V4.1 SWA/C2/C1) that host offload "
+              << "\" uses a grouped cache layout (for example SWA/KV) that "
+                 "host offload "
                  "does not support";
     violations.emplace_back(violation.str());
   }

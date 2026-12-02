@@ -15,11 +15,20 @@ limitations under the License.
 
 #include "layers/mlu/fused_moe.h"
 
+#include <ATen/CPUGeneratorImpl.h>
+#include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <future>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <utility>
 
 #include "framework/model/model_args.h"
 #include "framework/model_context.h"
@@ -27,6 +36,7 @@ limitations under the License.
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
+#include "kernels/ops_api.h"
 #include "layers/mlu/tests_utils.h"
 #include "platform/device.h"
 #include "platform/model_stream_registry.h"
@@ -34,22 +44,71 @@ limitations under the License.
 
 namespace xllm {
 namespace layer {
+namespace {
+
+class GroupedGemmReferenceMoEImpl final : public FusedMoEImpl {
+ public:
+  using FusedMoEImpl::FusedMoEImpl;
+
+  void load_state_dict(const StateDict& state_dict) override {
+    load_experts(state_dict.get_dict_with_prefix("experts."));
+    prepare_scale_layout();
+  }
+};
+
+class CountingReduceProcessGroup : public test::MockProcessGroup {
+ public:
+  CountingReduceProcessGroup(const torch::Device& device, int64_t size)
+      : test::MockProcessGroup(device, 0, size) {}
+  void allreduce(torch::Tensor& input,
+                 c10d::ReduceOp op = c10d::ReduceOp::SUM) override {
+    ++calls;
+    input.mul_(world_size());
+  }
+  int32_t calls = 0;
+};
+
+TEST(FusedMoEBufferTest, ExpandWritesOnlyRequestedOutputSlice) {
+  auto options = torch::TensorOptions()
+                     .device(Platform::type_torch(), 0)
+                     .dtype(torch::kBFloat16);
+  auto input = torch::arange(8 * 256, options).view({8, 256});
+  auto indices = torch::tensor({7, 0, 3, 3, 1, 5, 2, 6}, torch::kInt32)
+                     .to(options.device());
+  auto storage = torch::full({10, 256}, -1.0, options);
+  auto output = storage.narrow(0, 1, 8);
+  kernel::MoeExpandInputParams params;
+  params.input = input;
+  params.gather_index = indices;
+  params.cusum_token_count = std::nullopt;
+  params.start_expert_id = 0;
+  params.expert_size = 256;
+  auto reference = kernel::moe_expand_input(params);
+  params.output = output;
+  auto actual = kernel::moe_expand_input(params);
+  EXPECT_EQ(actual.data_ptr(), output.data_ptr());
+  test::verify_tensor_close(actual, reference);
+  test::verify_tensor_close(actual,
+                            input.index_select(0, indices.to(torch::kLong)));
+  EXPECT_TRUE(storage[0].eq(-1).all().item<bool>());
+  EXPECT_TRUE(storage[9].eq(-1).all().item<bool>());
+}
 
 class FusedMoETest : public ::testing::Test {
  protected:
   void SetUp() override {
-    // Initialize default model arguments for testing
+    if (Platform::device_count() == 0) {
+      GTEST_SKIP() << "MLU device is required";
+    }
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    device_guard_ = std::make_unique<c10::DeviceGuard>(
+        torch::Device(Platform::type_torch(), 0));
     model_args_ = test::create_default_model_args();
-
-    // Initialize w8a8 quantization arguments
     quant_args_ = test::create_default_quant_args();
-
-    // Initialize tensor options
     options_ = torch::TensorOptions()
                    .dtype(torch::kBFloat16)
                    .device(Platform::type_torch(), 0)
                    .requires_grad(false);
-    // Create mock ProcessGroup and initialize ParallelArgs
     parallel_args_ = test::create_default_parallel_args(mock_process_group_);
     model_context_ =
         ModelContext(parallel_args_, model_args_, quant_args_, options_);
@@ -57,169 +116,37 @@ class FusedMoETest : public ::testing::Test {
         ExecutionStreamRole::COMMUNICATION);
     shared_compute_stream_ = model_context_.stream_registry()->get(
         ExecutionStreamRole::AUXILIARY_COMPUTE);
-
-    // Note: FusedMoE will be created by individual test cases with their
-    // desired dimensions
-  }
-
-  void TearDown() override {
-    // Clean up if needed
-  }
-
-  // Helper function to create router logits tensor
-  torch::Tensor create_router_logits(const std::vector<int64_t>& shape,
-                                     const std::vector<float>& values) {
-    return test::create_custom_input(shape, values, options_);
   }
 
   std::unordered_map<std::string, torch::Tensor> create_default_test_weights(
       int64_t num_experts,
       int64_t hidden_size,
       int64_t intermediate_size) {
-    // Create test weights for each expert
-    std::unordered_map<std::string, torch::Tensor> weight_dict;
-
-    for (size_t expert_id = 0; expert_id < num_experts; ++expert_id) {
-      std::string expert_prefix = "experts." + std::to_string(expert_id) + ".";
-
-      // Create gate_proj weights (ColumnParallelLinear)
-      // Shape: [intermediate_size, hidden_size]
-      auto gate_weight =
-          torch::full({intermediate_size, hidden_size}, 2.0f, options_);
-      auto gate_qweight = gate_weight.to(torch::kInt8);
-      auto gate_scale = torch::full({intermediate_size},
-                                    0.1f,
-                                    torch::TensorOptions()
-                                        .dtype(torch::kFloat32)
-                                        .device(options_.device()));
-      auto gate_smooth = torch::full({hidden_size},
-                                     0.05f,
-                                     torch::TensorOptions()
-                                         .dtype(torch::kFloat32)
-                                         .device(options_.device()));
-
-      // Create up_proj weights (ColumnParallelLinear)
-      // Shape: [intermediate_size, hidden_size]
-      auto up_weight =
-          torch::full({intermediate_size, hidden_size}, 2.0f, options_);
-      auto up_qweight = up_weight.to(torch::kInt8);
-      auto up_scale = torch::full({intermediate_size},
-                                  0.1f,
-                                  torch::TensorOptions()
-                                      .dtype(torch::kFloat32)
-                                      .device(options_.device()));
-      auto up_smooth = torch::full({hidden_size},
-                                   0.05f,
-                                   torch::TensorOptions()
-                                       .dtype(torch::kFloat32)
-                                       .device(options_.device()));
-
-      // Create down_proj weights (RowParallelLinear)
-      // Shape: [hidden_size, intermediate_size]
-      auto down_weight =
-          torch::full({hidden_size, intermediate_size}, 3.0f, options_);
-      auto down_qweight = down_weight.to(torch::kInt8);
-      auto down_scale = torch::full({hidden_size},
-                                    0.1f,
-                                    torch::TensorOptions()
-                                        .dtype(torch::kFloat32)
-                                        .device(options_.device()));
-      auto down_smooth = torch::full({intermediate_size},
-                                     0.05f,
-                                     torch::TensorOptions()
-                                         .dtype(torch::kFloat32)
-                                         .device(options_.device()));
-
-      // Add weights to dictionary
-      // expert
-      weight_dict[expert_prefix + "gate_proj.qweight"] = gate_qweight;
-      weight_dict[expert_prefix + "gate_proj.per_channel_scale"] = gate_scale;
-      weight_dict[expert_prefix + "gate_proj.smooth"] = gate_smooth;
-
-      weight_dict[expert_prefix + "up_proj.qweight"] = up_qweight;
-      weight_dict[expert_prefix + "up_proj.per_channel_scale"] = up_scale;
-      weight_dict[expert_prefix + "up_proj.smooth"] = up_smooth;
-
-      weight_dict[expert_prefix + "down_proj.qweight"] = down_qweight;
-      weight_dict[expert_prefix + "down_proj.per_channel_scale"] = down_scale;
-      weight_dict[expert_prefix + "down_proj.smooth"] = down_smooth;
+    std::unordered_map<std::string, torch::Tensor> weights;
+    auto projection = [&](const std::string& prefix, bool down, int8_t value) {
+      const int64_t rows = down ? hidden_size : intermediate_size;
+      const int64_t columns = down ? intermediate_size : hidden_size;
+      weights[prefix + "qweight"] =
+          torch::full({rows, columns}, value, options_.dtype(torch::kInt8));
+      weights[prefix + "per_channel_scale"] =
+          torch::full({rows}, 0.1f, options_.dtype(torch::kFloat32));
+      weights[prefix + "smooth"] =
+          torch::full({columns}, 0.05f, options_.dtype(torch::kFloat32));
+    };
+    for (int64_t expert = 0; expert < num_experts; ++expert) {
+      const std::string prefix = "experts." + std::to_string(expert) + ".";
+      projection(prefix + "gate_proj.", false, 2);
+      projection(prefix + "up_proj.", false, 2);
+      projection(prefix + "down_proj.", true, 3);
     }
-
-    // gate weight generation
-    auto gate_weight = torch::full({num_experts, hidden_size}, 5.0f, options_);
-    auto e_score_correction_bias = torch::full({num_experts}, 0.1f, options_);
-
-    // Create shared experts weights
-    auto shared_expert_up_weight =
-        torch::full({intermediate_size, hidden_size}, 1.5f, options_);
-    auto shared_expert_up_qweight = shared_expert_up_weight.to(torch::kInt8);
-    auto shared_expert_up_scale = torch::full({intermediate_size},
-                                              0.1f,
-                                              torch::TensorOptions()
-                                                  .dtype(torch::kFloat32)
-                                                  .device(options_.device()));
-    auto shared_expert_up_smooth = torch::full({hidden_size},
-                                               0.05f,
-                                               torch::TensorOptions()
-                                                   .dtype(torch::kFloat32)
-                                                   .device(options_.device()));
-    auto shared_expert_gate_weight =
-        torch::full({intermediate_size, hidden_size}, 1.5f, options_);
-    auto shared_expert_gate_qweight =
-        shared_expert_gate_weight.to(torch::kInt8);
-    auto shared_expert_gate_scale = torch::full({intermediate_size},
-                                                0.1f,
-                                                torch::TensorOptions()
-                                                    .dtype(torch::kFloat32)
-                                                    .device(options_.device()));
-    auto shared_expert_gate_smooth =
-        torch::full({hidden_size},
-                    0.05f,
-                    torch::TensorOptions()
-                        .dtype(torch::kFloat32)
-                        .device(options_.device()));
-    auto shared_expert_down_weight =
-        torch::full({hidden_size, intermediate_size}, 1.3f, options_);
-    auto shared_expert_down_qweight =
-        shared_expert_down_weight.to(torch::kInt8);
-    auto shared_expert_down_scale = torch::full({hidden_size},
-                                                0.1f,
-                                                torch::TensorOptions()
-                                                    .dtype(torch::kFloat32)
-                                                    .device(options_.device()));
-    auto shared_expert_down_smooth =
-        torch::full({intermediate_size},
-                    0.05f,
-                    torch::TensorOptions()
-                        .dtype(torch::kFloat32)
-                        .device(options_.device()));
-
-    // gate
-    weight_dict["gate.weight"] = gate_weight;
-    weight_dict["gate.e_score_correction_bias"] = e_score_correction_bias;
-
-    // shared experts
-    weight_dict["shared_experts.up_proj.qweight"] = shared_expert_up_qweight;
-    weight_dict["shared_experts.up_proj.per_channel_scale"] =
-        shared_expert_up_scale;
-    weight_dict["shared_experts.up_proj.smooth"] = shared_expert_up_smooth;
-    weight_dict["shared_experts.gate_proj.qweight"] =
-        shared_expert_gate_qweight;
-    weight_dict["shared_experts.gate_proj.per_channel_scale"] =
-        shared_expert_gate_scale;
-    weight_dict["shared_experts.gate_proj.smooth"] = shared_expert_gate_smooth;
-    weight_dict["shared_experts.down_proj.qweight"] =
-        shared_expert_down_qweight;
-    weight_dict["shared_experts.down_proj.per_channel_scale"] =
-        shared_expert_down_scale;
-    weight_dict["shared_experts.down_proj.smooth"] = shared_expert_down_smooth;
-
-    LOG(INFO) << "Test w8a8 smoothquant weights created successfully for "
-              << num_experts << " experts";
-    LOG(INFO) << "Hidden size: " << hidden_size
-              << ", Intermediate size: " << intermediate_size;
-
-    return weight_dict;
+    projection("shared_experts.gate_proj.", false, 1);
+    projection("shared_experts.up_proj.", false, 1);
+    projection("shared_experts.down_proj.", true, 1);
+    weights["gate.weight"] =
+        torch::full({num_experts, hidden_size}, 5.0f, options_);
+    weights["gate.e_score_correction_bias"] =
+        torch::full({num_experts}, 0.1f, options_);
+    return weights;
   }
 
   std::unordered_map<std::string, torch::Tensor>
@@ -227,31 +154,54 @@ class FusedMoETest : public ::testing::Test {
                                      int64_t hidden_size,
                                      int64_t intermediate_size,
                                      int64_t group_size) {
-    std::unordered_map<std::string, torch::Tensor> weight_dict;
-
-    for (size_t expert_id = 0; expert_id < num_experts; ++expert_id) {
-      std::string expert_prefix = "experts." + std::to_string(expert_id) + ".";
-      std::string seed_prefix =
-          "fused_moe_tests.expert_" + std::to_string(expert_id);
-      test::append_w4a8_expert_weights(weight_dict,
-                                       expert_prefix,
-                                       seed_prefix,
-                                       hidden_size,
-                                       intermediate_size,
-                                       intermediate_size,
-                                       intermediate_size,
-                                       group_size,
-                                       options_.device());
+    std::unordered_map<std::string, torch::Tensor> weights;
+    for (int64_t expert = 0; expert < num_experts; ++expert) {
+      for (const std::string name : {"gate_proj", "up_proj", "down_proj"}) {
+        const bool down = name == "down_proj";
+        const int64_t rows = down ? hidden_size : intermediate_size;
+        const int64_t columns = down ? intermediate_size : hidden_size;
+        const std::string prefix =
+            "experts." + std::to_string(expert) + "." + name + ".";
+        // Two equal signed nibbles per byte; group scales, not packed order,
+        // distinguish columns. Gate/up smooth factors must be paired.
+        weights[prefix + "qweight"] =
+            torch::full({rows, columns / 2},
+                        name == "up_proj" ? 0x22 : 0x11,
+                        options_.dtype(torch::kInt8));
+        const auto scale = torch::tensor(down ? std::vector<float>{0.3f, 0.4f}
+                                              : std::vector<float>{0.1f, 0.2f},
+                                         options_.dtype(torch::kFloat32));
+        weights[prefix + "per_channel_scale"] =
+            scale.unsqueeze(0).repeat({rows, 1});
+        weights[prefix + "smooth"] =
+            torch::full({columns}, 0.05f, options_.dtype(torch::kFloat32));
+        CHECK_EQ(columns / group_size, 2);
+      }
     }
-
-    weight_dict["gate.weight"] =
+    weights["gate.weight"] =
         torch::full({num_experts, hidden_size}, 5.0f, options_);
-    weight_dict["gate.e_score_correction_bias"] =
+    weights["gate.e_score_correction_bias"] =
         torch::full({num_experts}, 0.1f, options_);
-
-    return weight_dict;
+    return weights;
   }
 
+  static float bf16(float value) {
+    return torch::tensor(value).to(torch::kBFloat16).item<float>();
+  }
+
+  float uniform_expert_reference(int64_t hidden,
+                                 int64_t intermediate,
+                                 float input,
+                                 int32_t gate_q,
+                                 int32_t down_q) {
+    const float projected =
+        bf16(hidden * bf16(input) * bf16(0.05f) * gate_q * 0.1f);
+    const auto gate = torch::tensor(projected);
+    const float activation = bf16((torch::silu(gate) * gate).item<float>());
+    return bf16(intermediate * activation * 0.05f * down_q * 0.1f);
+  }
+
+  template <typename MoeImpl = FusedMoEImpl>
   FusedMoE create_fused_moe(int64_t num_experts,
                             int64_t top_k,
                             int64_t num_expert_group,
@@ -282,18 +232,20 @@ class FusedMoETest : public ::testing::Test {
     const FusedMoEArgs moe_args{
         .is_gated = is_gated,
         .enable_result_reduction = enable_result_reduction};
-    return FusedMoE(FusedMoEImpl(args,
-                                 moe_args,
-                                 quant_args_,
-                                 parallel_args_,
-                                 options_,
-                                 routed_comm_stream_,
-                                 shared_compute_stream_));
+    std::shared_ptr<FusedMoEImpl> moe =
+        std::make_shared<MoeImpl>(args,
+                                  moe_args,
+                                  quant_args_,
+                                  parallel_args_,
+                                  options_,
+                                  routed_comm_stream_,
+                                  shared_compute_stream_);
+    return FusedMoE(std::move(moe));
   }
 
   void set_tp_ctx(int64_t world_size) {
-    mock_process_group_ = std::make_unique<test::MockProcessGroup>(
-        options_.device(), /*rank=*/0, world_size);
+    mock_process_group_ = std::make_unique<CountingReduceProcessGroup>(
+        options_.device(), world_size);
     single_rank_pg_ = std::make_unique<test::MockProcessGroup>(
         options_.device(), /*rank=*/0, /*world_size=*/1);
     parallel_args_ = ParallelArgs(/*rank=*/0,
@@ -304,14 +256,11 @@ class FusedMoETest : public ::testing::Test {
     parallel_args_.tp_group_ = mock_process_group_.get();
     parallel_args_.single_rank_group_ = single_rank_pg_.get();
   }
-
-  // Helper function to create test weights for the FusedMoE (w8a8 smoothquant
   // format)
   std::unordered_map<std::string, torch::Tensor> create_test_weights(
       int64_t num_experts,
       int64_t custom_hidden_size = -1,
       int64_t custom_intermediate_size = -1) {
-    // Use custom sizes if provided, otherwise use model_args_ values
     int64_t test_hidden_size = (custom_hidden_size > 0)
                                    ? custom_hidden_size
                                    : model_args_.hidden_size();
@@ -322,33 +271,76 @@ class FusedMoETest : public ::testing::Test {
     return create_default_test_weights(
         num_experts, test_hidden_size, test_intermediate_size);
   }
-
-  // Helper function to verify tensor values are close to expected
   void verify_tensor_close(const torch::Tensor& actual,
                            const torch::Tensor& expected,
                            double rtol = 1e-5,
                            double atol = 1e-8) {
     test::verify_tensor_close(actual, expected, rtol, atol);
+    const auto a = actual.cpu().to(torch::kFloat32);
+    const auto e = expected.cpu().to(torch::kFloat32);
+    const double scale = torch::norm(e).item<double>();
+    if (scale == 0.0) {
+      EXPECT_TRUE(torch::equal(a, e));
+    } else {
+      EXPECT_LE(torch::norm(a - e).item<double>() / scale, rtol);
+    }
   }
-
-  // Helper function to create custom input tensor for precision testing
   torch::Tensor create_custom_input(const std::vector<int64_t>& shape,
                                     const std::vector<float>& values) {
     return test::create_custom_input(shape, values, options_);
   }
 
-  // Helper function to set expected output for precision verification
-  void set_expected_output(const std::vector<float>& expected_values) {
-    expected_output_ = expected_values;
+  static constexpr int64_t kRoutedHidden = 5120;
+  static constexpr int64_t kRoutedIntermediate = 2304;
+
+  std::unordered_map<std::string, torch::Tensor> make_routed_ffn_weights(
+      int64_t experts,
+      const torch::Generator& rng) {
+    std::unordered_map<std::string, torch::Tensor> weights;
+    for (int64_t expert = 0; expert < experts; ++expert) {
+      for (const std::string projection :
+           {"gate_proj", "up_proj", "down_proj"}) {
+        const bool down = projection == "down_proj";
+        const int64_t rows = down ? kRoutedHidden : kRoutedIntermediate;
+        const int64_t cols = down ? kRoutedIntermediate : kRoutedHidden;
+        const std::string key =
+            "experts." + std::to_string(expert) + "." + projection + ".";
+        weights[key + "qweight"] =
+            torch::randint(-128, 128, {rows, cols / 2}, rng, torch::kInt8);
+        weights[key + "per_channel_scale"] =
+            torch::randint(1, 16, {rows, cols / 128}, rng, torch::kFloat32) /
+            1024;
+        weights[key + "smooth"] = torch::ones({cols}, torch::kFloat32);
+      }
+    }
+    return weights;
   }
 
-  // Helper function to verify precision against expected output
-  void verify_precision(const torch::Tensor& actual_output,
-                        double rtol = 1e-3,
-                        double atol = 1e-4) {
-    test::verify_precision(actual_output, expected_output_, rtol, atol);
+  template <typename MoeImpl = FusedMoEImpl>
+  FusedMoE load_routed_ffn(
+      int64_t experts,
+      const std::unordered_map<std::string, torch::Tensor>& weights) {
+    quant_args_.moe_weight_bits() = 4;
+    quant_args_.group_size() = 128;
+    model_args_.model_type() = "deepseek_v41";
+    model_args_.swiglu_limit() = 10.0f;
+    auto moe = create_fused_moe<MoeImpl>(experts,
+                                         /*top_k=*/1,
+                                         /*num_expert_group=*/1,
+                                         /*topk_group=*/1,
+                                         /*route_scale=*/1.0,
+                                         kRoutedHidden,
+                                         kRoutedIntermediate,
+                                         /*n_shared_experts=*/0);
+    moe->load_state_dict(StateDict(weights));
+    return moe;
   }
 
+  void check_mixed_experts(const std::string& model_type,
+                           const std::string& scoring_func,
+                           float route_scale);
+
+  std::unique_ptr<c10::DeviceGuard> device_guard_;
   ModelArgs model_args_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_{0, 1, nullptr};
@@ -357,43 +349,32 @@ class FusedMoETest : public ::testing::Test {
   std::shared_ptr<Stream> routed_comm_stream_;
   std::shared_ptr<Stream> shared_compute_stream_;
 
-  // Helper to create a mock ProcessGroup for testing
   std::unique_ptr<xllm::ProcessGroup> mock_process_group_;
   std::unique_ptr<xllm::ProcessGroup> single_rank_pg_;
-
-  // Expected output for precision verification
-  std::vector<float> expected_output_;
 };
 
 TEST_F(FusedMoETest, ContextConstructorResolvesModelScopedRoleStreams) {
+  ModelArgs args = model_args_;
+  args.n_routed_experts() = 4;
+  args.num_experts_per_tok() = 2;
+  args.n_group() = 1;
+  args.topk_group() = 1;
+  args.hidden_size() = 256;
+  args.moe_intermediate_size() = 128;
+  args.n_shared_experts() = 0;
+  ModelContext context(parallel_args_, args, quant_args_, options_);
   const FusedMoEArgs moe_args{.is_gated = true};
-  FusedMoE fused_moe(model_context_, moe_args);
-
-  EXPECT_EQ(fused_moe->routed_stream(), routed_comm_stream_.get());
-  EXPECT_EQ(fused_moe->shared_stream(), shared_compute_stream_.get());
-}
-
-TEST_F(FusedMoETest, SharesModelScopedRoleStreamsAcrossLayers) {
-  FusedMoE first = create_fused_moe(/*num_experts=*/4,
-                                    /*top_k=*/2,
-                                    /*num_expert_group=*/1,
-                                    /*topk_group=*/1,
-                                    /*route_scale=*/1.0,
-                                    /*hidden_size=*/256,
-                                    /*intermediate_size=*/128);
-  FusedMoE second = create_fused_moe(/*num_experts=*/4,
-                                     /*top_k=*/2,
-                                     /*num_expert_group=*/1,
-                                     /*topk_group=*/1,
-                                     /*route_scale=*/1.0,
-                                     /*hidden_size=*/256,
-                                     /*intermediate_size=*/128);
-
+  FusedMoE first(context, moe_args), second(context, moe_args);
+  EXPECT_EQ(
+      first->routed_stream(),
+      context.stream_registry()->get(ExecutionStreamRole::COMMUNICATION).get());
+  EXPECT_EQ(first->shared_stream(),
+            context.stream_registry()
+                ->get(ExecutionStreamRole::AUXILIARY_COMPUTE)
+                .get());
   EXPECT_EQ(first->routed_stream(), second->routed_stream());
   EXPECT_EQ(first->shared_stream(), second->shared_stream());
   EXPECT_NE(first->routed_stream(), first->shared_stream());
-  EXPECT_EQ(first->routed_stream(), routed_comm_stream_.get());
-  EXPECT_EQ(first->shared_stream(), shared_compute_stream_.get());
 }
 
 TEST_F(FusedMoETest, ModelContextReusesStreamsByExecutionRole) {
@@ -445,145 +426,151 @@ TEST_F(FusedMoETest, ConcurrentRoleRequestsReturnOneStream) {
       parallel_args_, model_args_, quant_args_, options_);
   const std::shared_ptr<ModelStreamRegistry>& registry =
       context.stream_registry();
+  std::mutex mutex;
+  std::condition_variable cv;
+  int arrived = 0;
+  std::promise<void> start;
+  const auto ready = start.get_future().share();
   std::vector<std::future<std::shared_ptr<Stream>>> futures;
   futures.reserve(kThreadCount);
   for (int32_t i = 0; i < kThreadCount; ++i) {
-    futures.emplace_back(std::async(std::launch::async, [registry]() {
-      return registry->get(ExecutionStreamRole::COMMUNICATION);
-    }));
+    futures.emplace_back(std::async(
+        std::launch::async, [registry, ready, &mutex, &cv, &arrived]() {
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++arrived;
+          }
+          cv.notify_one();
+          ready.wait();
+          return registry->get(ExecutionStreamRole::COMMUNICATION);
+        }));
   }
 
+  bool all_arrived;
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    all_arrived = cv.wait_for(lock, std::chrono::seconds(30), [&] {
+      return arrived == kThreadCount;
+    });
+  }
+  start.set_value();
+  ASSERT_TRUE(all_arrived);
   std::shared_ptr<Stream> expected = futures.front().get();
   for (int32_t i = 1; i < kThreadCount; ++i) {
     EXPECT_EQ(expected, futures[i].get());
   }
 }
 
-TEST_F(FusedMoETest, LoadStateDictTest) {
-  // Test loading weights into the FusedMoE
-  const int64_t batch_size = 16;
-  const int64_t seq_len = 32;
-  const int64_t hidden_size = 7168;
-  const int64_t intermediate_size = 2048;
-  const int64_t num_experts = 16;
-  const int64_t num_expert_group = 4;
-  const int64_t topk_group = 4;
-  const int64_t top_k = 2;
-  const double route_scale = 2.5;
-  const bool gated = true;
-  const int64_t renormalize = 1;
-  const int64_t n_shared_experts = 1;
-
-  // Create FusedMoE with default dimensions
-  auto fused_moe = create_fused_moe(num_experts,
-                                    top_k,
-                                    num_expert_group,
-                                    topk_group,
-                                    route_scale,
-                                    hidden_size,
-                                    intermediate_size,
-                                    n_shared_experts,
-                                    gated,
-                                    renormalize);
-
-  // Create test weights and load them
-  auto weight_dict =
-      create_test_weights(num_experts, hidden_size, intermediate_size);
-
-  // Load weights into the FusedMoE
-  StateDict state_dict(weight_dict);
-  fused_moe->load_state_dict(state_dict);
-
-  // Create input tensors
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
-
-  auto output =
-      fused_moe->forward_experts(hidden_states,
-                                 /*enable_all2all_communication=*/false);
-
-  CHECK_EQ(output.sizes().size(), 2) << "Output should be 2D tensor";
-  CHECK_EQ(output.size(0), batch_size * seq_len)
-      << "The number of tokens should match";
-  CHECK_EQ(output.size(1), hidden_size) << "The hidden size should match";
-  auto output_sum = torch::sum(output).item<float>();
-  CHECK_NE(output_sum, 0.0f)
-      << "Output should not be all zeros after loading weights";
-
-  LOG(INFO) << "State dict loading test passed - output sum: " << output_sum;
+TEST_F(FusedMoETest, PrecisionVerificationTest) {
+  constexpr int64_t kHidden = 256, kIntermediate = 256, kExperts = 4;
+  auto moe = create_fused_moe(
+      kExperts, 2, 1, 1, 2.5, kHidden, kIntermediate, 1, true, 1);
+  moe->load_state_dict(
+      StateDict(create_test_weights(kExperts, kHidden, kIntermediate)));
+  const auto actual =
+      moe->forward_experts(torch::full({2, kHidden}, 0.05f, options_), false);
+  // The uniform router is normalized: sum(route weights) = 2.5. Model BF16
+  // projection/activation/output boundaries; this reproduces old 7168/2048
+  // gold 992 independently without allocating a multi-GiB fixture.
+  const float routed =
+      uniform_expert_reference(kHidden, kIntermediate, 0.05f, 2, 3);
+  const float shared =
+      uniform_expert_reference(kHidden, kIntermediate, 0.05f, 1, 1);
+  const auto expected = torch::full(
+      {2, kHidden}, bf16(bf16(routed * 2.5f) + shared), torch::kBFloat16);
+  verify_tensor_close(actual.cpu(), expected, 0.02, 0.001);
 }
 
-TEST_F(FusedMoETest, PrecisionVerificationTest) {
-  // Test loading weights into the FusedMoE
-  const int64_t batch_size = 16;
-  const int64_t seq_len = 32;
-  const int64_t hidden_size = 7168;
-  const int64_t intermediate_size = 2048;
-  const int64_t num_experts = 16;
-  const int64_t num_expert_group = 4;
-  const int64_t topk_group = 4;
-  const int64_t top_k = 2;
-  const double route_scale = 2.5;
-  const bool gated = true;
-  const int64_t renormalize = 1;
-  const int64_t n_shared_experts = 1;
-
-  // Create FusedMoE with default dimensions
-  auto fused_moe = create_fused_moe(num_experts,
-                                    top_k,
-                                    num_expert_group,
-                                    topk_group,
-                                    route_scale,
-                                    hidden_size,
-                                    intermediate_size,
-                                    n_shared_experts,
-                                    gated,
-                                    renormalize);
-
-  // Create test weights and load them
-  auto weight_dict =
-      create_test_weights(num_experts, hidden_size, intermediate_size);
-
-  // Load weights into the FusedMoE
-  StateDict state_dict(weight_dict);
-  fused_moe->load_state_dict(state_dict);
-
-  // Create input tensors
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
-
-  auto output =
-      fused_moe->forward_experts(hidden_states,
-                                 /*enable_all2all_communication=*/false);
-
-  xllm::Device device(options_.device());
-  device.synchronize_default_stream();
-
-  // Verify output shape
-  CHECK_EQ(output.sizes().size(), 2) << "Output should be 2D tensor";
-  CHECK_EQ(output.size(0), batch_size * seq_len)
-      << "Batch size * seq_len should match";
-  CHECK_EQ(output.size(1), hidden_size) << "Hidden size should match";
-
-  // Set expected output values for precision verification
-  // The expected values should be calculated based on your specific test case
-  std::vector<float> expected_values;
-
-  // Fill expected_values with placeholder data using custom dimensions
-  expected_values.reserve(batch_size * seq_len * hidden_size);
-  for (size_t i = 0; i < batch_size; ++i) {
-    for (size_t j = 0; j < seq_len; ++j) {
-      for (size_t k = 0; k < hidden_size; ++k) {
-        expected_values.push_back(992.0f);  // calculated via vLLM MLU
-      }
+TEST_F(FusedMoETest, PackedRoutedFfnMatchesGroupedGemm) {
+  constexpr int64_t kExperts = 2;
+  auto rng = at::detail::createCPUGenerator(/*seed_val=*/133);
+  auto weights = make_routed_ffn_weights(kExperts, rng);
+  // One non-representable scale in the down projection must preserve FP32
+  // scales for both GEMMs. Exercise both encodings with the same weights.
+  for (const bool exact : {true, false}) {
+    if (!exact) {
+      weights.at("experts.0.down_proj.per_channel_scale").mul_(1.1f);
+    }
+    auto reference =
+        load_routed_ffn<GroupedGemmReferenceMoEImpl>(kExperts, weights);
+    auto fused = load_routed_ffn(kExperts, weights);
+    ASSERT_EQ(fused->named_parameters()["w13_scale"].scalar_type(),
+              exact ? torch::kBFloat16 : torch::kFloat32);
+    for (const int64_t rows : {1, 273}) {
+      const auto hidden =
+          torch::randn({rows, kRoutedHidden}, rng, torch::kFloat32)
+              .to(options_);
+      // Decode leaves expert 0 empty. Prefill splits unequally across both.
+      const auto ids = torch::arange(rows, torch::kInt32)
+                           .remainder(5)
+                           .eq(0)
+                           .to(options_.dtype(torch::kInt32))
+                           .view({rows, 1});
+      FusedMoEImpl::RouteInfo route{
+          torch::ones({rows, 1}, options_.dtype(torch::kFloat32)), ids};
+      const auto expected = reference->forward_experts(hidden, false, route);
+      const auto actual = fused->forward_experts(hidden, false, route);
+      EXPECT_TRUE(expected.abs().max().item<float>() > 0.0f);
+      EXPECT_TRUE(actual.equal(expected))
+          << "rows=" << rows << ", exact=" << exact;
     }
   }
+}
 
-  set_expected_output(expected_values);
+TEST_F(FusedMoETest, PackedRoutedFfnIrregularCountsMatchGroupedGemm) {
+  constexpr int64_t kExperts = 6;
+  auto rng = at::detail::createCPUGenerator(/*seed_val=*/404);
+  const auto weights = make_routed_ffn_weights(kExperts, rng);
+  auto reference =
+      load_routed_ffn<GroupedGemmReferenceMoEImpl>(kExperts, weights);
+  auto fused = load_routed_ffn(kExperts, weights);
+  ASSERT_EQ(fused->named_parameters()["w13_scale"].scalar_type(),
+            torch::kBFloat16);
 
-  verify_precision(output, 1e-3, 1e-4);
+  // Cross the old 96-row boundary, leave a cluster with a single item,
+  // and route a large expert alongside tiny and empty experts.
+  for (const std::vector<int32_t>& counts :
+       std::vector<std::vector<int32_t>>{{97, 97, 97, 97, 97, 97},
+                                         {96, 96, 96, 96, 96, 0},
+                                         {3, 250, 1, 2, 0, 0}}) {
+    const int64_t rows =
+        std::accumulate(counts.begin(), counts.end(), int64_t{0});
+    std::vector<int32_t> ids;
+    ids.reserve(rows);
+    for (int32_t expert = 0; expert < kExperts; ++expert) {
+      ids.insert(ids.end(), counts[expert], expert);
+    }
+    auto hidden =
+        torch::randn({rows, kRoutedHidden}, rng, torch::kFloat32).to(options_);
+    FusedMoEImpl::RouteInfo route{
+        torch::ones({rows, 1}, options_.dtype(torch::kFloat32)),
+        torch::tensor(ids, options_.dtype(torch::kInt32)).view({rows, 1})};
+    SCOPED_TRACE(::testing::PrintToString(counts));
+    const auto actual = fused->forward_experts(hidden, false, route);
+    const auto batched = reference->forward_experts(hidden, false, route).cpu();
+    const auto actual_cpu = actual.cpu();
+    EXPECT_GT(batched.abs().max().item<float>(), 0.0f);
+    // The batched reference can round a token scale one FP32 step differently.
+    // Bound every output by one BF16 step in the direction of the fused result.
+    EXPECT_TRUE(torch::nextafter(batched, actual_cpu).equal(actual_cpu));
+
+    // Expert rows are independent. Run the unfused reference one expert at a
+    // time to verify each scheduled slice exactly, including its start offset.
+    int64_t start = 0;
+    for (const int32_t count : counts) {
+      if (count == 0) {
+        continue;
+      }
+      FusedMoEImpl::RouteInfo expert_route{
+          route.reduce_weight.narrow(0, start, count),
+          route.expert_id.narrow(0, start, count)};
+      const auto expected = reference->forward_experts(
+          hidden.narrow(0, start, count), false, expert_route);
+      EXPECT_TRUE(actual.narrow(0, start, count).equal(expected))
+          << "start=" << start;
+      start += count;
+    }
+  }
 }
 
 TEST_F(FusedMoETest, W4A8GroupwiseSmokeTest) {
@@ -608,7 +595,9 @@ TEST_F(FusedMoETest, W4A8GroupwiseSmokeTest) {
                                     route_scale,
                                     hidden_size,
                                     intermediate_size,
-                                    /*n_shared_experts=*/0);
+                                    /*n_shared_experts=*/0,
+                                    /*is_gated=*/true,
+                                    /*renormalize=*/1);
 
   auto weight_dict = create_w4a8_groupwise_test_weights(
       num_experts, hidden_size, intermediate_size, group_size);
@@ -629,51 +618,17 @@ TEST_F(FusedMoETest, W4A8GroupwiseSmokeTest) {
   EXPECT_EQ(output.dim(), 2);
   EXPECT_EQ(output.size(0), batch_size * seq_len);
   EXPECT_EQ(output.size(1), hidden_size);
-  EXPECT_NE(torch::sum(output).item<float>(), 0.0f);
-}
-
-TEST_F(FusedMoETest, PrepRouteMatchesBaseForward) {
-  const int64_t batch_size = 4;
-  const int64_t seq_len = 8;
-  const int64_t hidden_size = 256;
-  const int64_t intermediate_size = 256;
-  const int64_t num_experts = 8;
-  const int64_t num_expert_group = 4;
-  const int64_t topk_group = 4;
-  const int64_t top_k = 2;
-  const double route_scale = 2.5;
-
-  auto fused_moe = create_fused_moe(num_experts,
-                                    top_k,
-                                    num_expert_group,
-                                    topk_group,
-                                    route_scale,
-                                    hidden_size,
-                                    intermediate_size,
-                                    /*n_shared_experts=*/0);
-
-  auto weight_dict =
-      create_test_weights(num_experts, hidden_size, intermediate_size);
-  StateDict state_dict(weight_dict);
-  fused_moe->load_state_dict(state_dict);
-
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
-
-  auto expected =
-      fused_moe->forward_experts(hidden_states,
-                                 /*enable_all2all_communication=*/false);
-  auto route_info = fused_moe->prep_route(hidden_states);
-  auto actual =
-      fused_moe->forward_experts(hidden_states,
-                                 /*enable_all2all_communication=*/false,
-                                 route_info);
-
-  xllm::Device device(options_.device());
-  device.synchronize_default_stream();
-
-  verify_tensor_close(actual, expected, 1e-3, 1e-4);
+  const float g = bf16(hidden_size * bf16(0.05f) * bf16(0.05f) * 0.15f);
+  const float u = bf16(hidden_size * bf16(0.05f) * bf16(0.05f) * 2.0f * 0.15f);
+  const float activation =
+      bf16((torch::silu(torch::tensor(g)) * u).item<float>());
+  const float value =
+      bf16(bf16(intermediate_size * activation * 0.05f * 0.35f) * route_scale);
+  verify_tensor_close(
+      output.cpu(),
+      torch::full({batch_size * seq_len, hidden_size}, value, torch::kBFloat16),
+      0.03,
+      0.001);
 }
 
 TEST_F(FusedMoETest, SelectedRouteMatchesGateRouteWith3DInput) {
@@ -765,6 +720,27 @@ TEST_F(FusedMoETest, SelectedRouteRejectsInvalidRouteShape) {
       "token count mismatch");
 }
 
+TEST_F(FusedMoETest, SelectedRouteRejectsNonFp32Weights) {
+  FusedMoE fused_moe = create_fused_moe(/*num_experts=*/4,
+                                        /*top_k=*/2,
+                                        /*num_expert_group=*/1,
+                                        /*topk_group=*/1,
+                                        /*route_scale=*/1.0,
+                                        /*hidden_size=*/256,
+                                        /*intermediate_size=*/256,
+                                        /*n_shared_experts=*/0);
+  torch::Tensor hidden_states = torch::ones({3, 256}, options_);
+  const FusedMoEImpl::RouteInfo route{
+      .reduce_weight = torch::ones({3, 2}, options_),
+      .expert_id = torch::zeros({3, 2}, options_.dtype(torch::kInt32))};
+
+  EXPECT_DEATH(
+      fused_moe->forward_experts(hidden_states,
+                                 /*enable_all2all_communication=*/false,
+                                 route),
+      "route_info.reduce_weight must be float32");
+}
+
 TEST_F(FusedMoETest, NoReductionModeMatchesExternalReduce) {
   set_tp_ctx(/*world_size=*/2);
 
@@ -813,9 +789,14 @@ TEST_F(FusedMoETest, NoReductionModeMatchesExternalReduce) {
 
   auto expected = reduced_moe->forward_experts(
       hidden_states, /*enable_all2all_communication=*/false);
+  auto* counted =
+      static_cast<CountingReduceProcessGroup*>(mock_process_group_.get());
+  ASSERT_EQ(counted->calls, 1);
   auto actual = raw_moe->forward_experts(
       hidden_states, /*enable_all2all_communication=*/false);
+  EXPECT_EQ(counted->calls, 1);
   actual = parallel_state::reduce(actual, parallel_args_.tp_group_);
+  EXPECT_EQ(counted->calls, 2);
 
   auto shared = raw_moe->forward_shared(hidden_states);
   ASSERT_TRUE(shared.defined());
@@ -829,140 +810,109 @@ TEST_F(FusedMoETest, NoReductionModeMatchesExternalReduce) {
   verify_tensor_close(actual, expected, 1e-3, 1e-4);
 }
 
-TEST_F(FusedMoETest, DeepSeekV4MoETest) {
-  const int64_t batch_size = 2;
-  const int64_t seq_len = 4;
-  const int64_t hidden_size = 256;
-  const int64_t intermediate_size = 128;
-  const int64_t num_experts = 4;
-  const int64_t num_expert_group = 2;
-  const int64_t topk_group = 2;
-  const int64_t top_k = 2;
-  const double route_scale = 1.0;
-  const float swiglu_limit = 10.0f;
+void FusedMoETest::check_mixed_experts(const std::string& model_type,
+                                       const std::string& scoring_func,
+                                       float route_scale) {
+  constexpr int64_t kTokens = 8;
+  constexpr int64_t kHidden = 256;
+  constexpr int64_t kIntermediate = 256;
+  constexpr int64_t kExperts = 4;
+  constexpr int64_t kGroupSize = 128;
 
   ModelArgs args = model_args_;
-  args.n_routed_experts() = static_cast<int32_t>(num_experts);
-  args.num_experts_per_tok() = static_cast<int32_t>(top_k);
-  args.n_group() = static_cast<int32_t>(num_expert_group);
-  args.topk_group() = static_cast<int32_t>(topk_group);
-  args.routed_scaling_factor() = static_cast<float>(route_scale);
-  args.hidden_size() = hidden_size;
-  args.moe_intermediate_size() = static_cast<int32_t>(intermediate_size);
+  args.model_type() = model_type;
+  args.hidden_size() = kHidden;
+  args.moe_intermediate_size() = kIntermediate;
+  args.n_routed_experts() = kExperts;
+  args.num_experts_per_tok() = 2;
+  args.n_group() = 1;
+  args.topk_group() = 1;
+  args.routed_scaling_factor() = route_scale;
+  args.norm_topk_prob() = true;
   args.n_shared_experts() = 1;
   args.hidden_act() = "silu";
-  args.model_type() = "deepseek_v4";
-  args.scoring_func() = "sqrtsoftplus";
-  args.swiglu_limit() = swiglu_limit;
+  args.scoring_func() = scoring_func;
+  args.topk_method() = "noaux_tc";
+  args.swiglu_limit() = 10.0f;
+  quant_args_.moe_weight_bits() = 4;
+  quant_args_.group_size() = kGroupSize;
 
-  const FusedMoEArgs moe_args{
-      .is_gated = true, .enable_result_reduction = true, .use_hash = false};
+  // Keep the shared expert's W8A8 weights while replacing routed experts
+  // with packed W4 weights and two independent group scales.
+  auto weights = create_test_weights(kExperts, kHidden, kIntermediate);
+  const auto routed_weights = create_w4a8_groupwise_test_weights(
+      kExperts, kHidden, kIntermediate, kGroupSize);
+  for (const auto& [name, weight] : routed_weights) {
+    weights.insert_or_assign(name, weight);
+  }
+  weights["gate.bias"] =
+      torch::zeros({kExperts}, options_.dtype(torch::kFloat32));
+  const StateDict state_dict(weights);
+  const auto make_moe = [&](bool enable_result_reduction) {
+    const FusedMoEArgs moe_args{
+        .is_gated = true,
+        .enable_result_reduction = enable_result_reduction,
+        .use_hash = false};
+    FusedMoE moe(args,
+                 moe_args,
+                 quant_args_,
+                 parallel_args_,
+                 options_,
+                 routed_comm_stream_,
+                 shared_compute_stream_);
+    moe->load_state_dict(state_dict);
+    moe->verify_loaded_weights();
+    return moe;
+  };
+  FusedMoE routed_moe = make_moe(/*enable_result_reduction=*/false);
+  FusedMoE combined_moe = make_moe(/*enable_result_reduction=*/true);
+  constexpr float kInput = 10.0f;
+  const torch::Tensor input = torch::full({kTokens, kHidden}, kInput, options_);
+  const torch::Tensor routed = routed_moe->forward_experts(
+      input, /*enable_all2all_communication=*/false);
+  const torch::Tensor shared = routed_moe->forward_shared(input);
+  const torch::Tensor combined = combined_moe->forward_experts(
+      input, /*enable_all2all_communication=*/false);
+  xllm::Device(options_.device()).synchronize_default_stream();
 
-  auto fused_moe = FusedMoE(FusedMoEImpl(args,
-                                         moe_args,
-                                         quant_args_,
-                                         parallel_args_,
-                                         options_,
-                                         routed_comm_stream_,
-                                         shared_compute_stream_));
-
-  auto weight_dict =
-      create_test_weights(num_experts, hidden_size, intermediate_size);
-  StateDict state_dict(weight_dict);
-  fused_moe->load_state_dict(state_dict);
-
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 1.0f));
-
-  auto output = fused_moe->forward_experts(
-      hidden_states, /*enable_all2all_communication=*/false);
-
-  xllm::Device device(options_.device());
-  device.synchronize_default_stream();
-
-  ASSERT_EQ(output.dim(), 2);
-  ASSERT_EQ(output.size(0), batch_size * seq_len);
-  ASSERT_EQ(output.size(1), hidden_size);
-
-  auto output_sum = torch::sum(output).item<float>();
-  ASSERT_TRUE(std::isfinite(output_sum))
-      << "Output should be finite with swiglu_limit";
-
-  LOG(INFO) << "DeepSeek V4 MoE forward test passed, output sum: "
-            << output_sum;
+  // Reconstruct the uniform projections from the two W4 groups and the W8
+  // channel scale. The router's normalized top-k weights sum to route_scale.
+  const auto clamped_swiglu = [&](float gate, float up) {
+    const float limit = args.swiglu_limit();
+    return bf16(
+        torch::silu(torch::tensor(std::min(bf16(gate), limit))).item<float>() *
+        std::clamp(bf16(up), -limit, limit));
+  };
+  constexpr float kSmooth = 0.05f;
+  const float shared_proj = kHidden * kInput * kSmooth * 0.1f;
+  const float shared_ref = bf16(clamped_swiglu(shared_proj, shared_proj) *
+                                kIntermediate * kSmooth * 0.1f);
+  const float routed_gate = kGroupSize * kInput * kSmooth * (0.1f + 0.2f);
+  const float expert_ref =
+      bf16(clamped_swiglu(routed_gate, 2.0f * routed_gate) * kGroupSize *
+           kSmooth * (0.3f + 0.4f));
+  const float routed_ref = bf16(expert_ref * route_scale);
+  const auto check_baseline = [&](const torch::Tensor& actual, float baseline) {
+    ASSERT_EQ(actual.sizes(), (std::vector<int64_t>{kTokens, kHidden}));
+    EXPECT_TRUE(torch::isfinite(actual).all().item<bool>());
+    verify_tensor_close(
+        actual.cpu(),
+        torch::full({kTokens, kHidden}, baseline, torch::kBFloat16),
+        /*rtol=*/0.02,
+        /*atol=*/0.02);
+  };
+  check_baseline(routed, routed_ref);
+  check_baseline(shared, shared_ref);
+  check_baseline(combined, bf16(routed_ref + shared_ref));
 }
 
-TEST_F(FusedMoETest, DeepSeekV4HashMoETest) {
-  const int64_t batch_size = 2;
-  const int64_t seq_len = 4;
-  const int64_t hidden_size = 256;
-  const int64_t intermediate_size = 128;
-  const int64_t num_experts = 4;
-  const int64_t num_expert_group = 2;
-  const int64_t topk_group = 2;
-  const int64_t top_k = 2;
-  const int64_t vocab_size = 1024;
-  const double route_scale = 1.0;
-  const float swiglu_limit = 10.0f;
-
-  ModelArgs args = model_args_;
-  args.n_routed_experts() = static_cast<int32_t>(num_experts);
-  args.num_experts_per_tok() = static_cast<int32_t>(top_k);
-  args.n_group() = static_cast<int32_t>(num_expert_group);
-  args.topk_group() = static_cast<int32_t>(topk_group);
-  args.routed_scaling_factor() = static_cast<float>(route_scale);
-  args.hidden_size() = hidden_size;
-  args.moe_intermediate_size() = static_cast<int32_t>(intermediate_size);
-  args.n_shared_experts() = 1;
-  args.hidden_act() = "silu";
-  args.model_type() = "deepseek_v4";
-  args.scoring_func() = "sqrtsoftplus";
-  args.swiglu_limit() = swiglu_limit;
-  args.vocab_size() = vocab_size;
-
-  const FusedMoEArgs moe_args{
-      .is_gated = true, .enable_result_reduction = true, .use_hash = true};
-
-  auto fused_moe = FusedMoE(FusedMoEImpl(args,
-                                         moe_args,
-                                         quant_args_,
-                                         parallel_args_,
-                                         options_,
-                                         routed_comm_stream_,
-                                         shared_compute_stream_));
-
-  auto weight_dict =
-      create_test_weights(num_experts, hidden_size, intermediate_size);
-  weight_dict["gate.tid2eid"] =
-      torch::full({vocab_size, top_k}, 0.1f, options_);
-  StateDict state_dict(weight_dict);
-  fused_moe->load_state_dict(state_dict);
-
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 1.0f));
-  auto input_ids = torch::randint(
-      0, vocab_size, {batch_size * seq_len}, options_.dtype(torch::kInt32));
-  auto output =
-      fused_moe->forward_experts(hidden_states,
-                                 /*enable_all2all_communication=*/false,
-                                 /*route_info=*/std::nullopt,
-                                 input_ids);
-
-  xllm::Device device(options_.device());
-  device.synchronize_default_stream();
-
-  ASSERT_EQ(output.dim(), 2);
-  ASSERT_EQ(output.size(0), batch_size * seq_len);
-  ASSERT_EQ(output.size(1), hidden_size);
-
-  auto output_sum = torch::sum(output).item<float>();
-  ASSERT_TRUE(std::isfinite(output_sum))
-      << "Output should be finite with swiglu_limit";
-
-  LOG(INFO) << "DeepSeek V4 hash MoE forward test passed, output sum: "
-            << output_sum;
+TEST_F(FusedMoETest, DeepSeekV41MixedW4A8MatchesClampedReference) {
+  check_mixed_experts("deepseek_v41", "sqrtsoftplus", /*route_scale=*/1.5f);
 }
+
+TEST_F(FusedMoETest, Glm53FlashMixedW4A8MatchesClampedReference) {
+  check_mixed_experts("glm5_next", "sigmoid", /*route_scale=*/2.5f);
+}
+}  // namespace
 }  // namespace layer
 }  // namespace xllm

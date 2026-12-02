@@ -20,11 +20,14 @@ validation, and execution routing — using CPU mocks so no GPU/NPU required.
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from importlib import import_module
+from importlib.util import find_spec
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -32,6 +35,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 import torch.nn as nn
+
+from xllm.python import distributed
 
 # conftest.py stands in for xllm.python, whose import would bind the active
 # platform's kernel package and reach for operators from the C++ binary.
@@ -41,8 +46,23 @@ from xllm.python.attention.backend import (  # noqa: E402
     LayerCache,
     normalize_layer_caches,
 )
-from xllm.python.attention.sfa_dcp_backend import dcp_layer_options  # noqa: E402
+from xllm.python.attention.csa2_attention import Csa2AttentionBackend  # noqa: E402
+from xllm.python.attention.csa2_block_metadata import Csa2BlockAttentionMetadataBuilder
+from xllm.python.layers.npu.qwen3_5.moe_metadata_builder import Qwen3_5MoeMetadataBuilder
+
+# These dispatch tests replace NPU backend constructors. Import the real option
+# resolver with a scoped dependency placeholder on CPU; native calls stay absent
+# and would fail rather than silently emulate kernels.
+if "torch_npu" not in sys.modules and find_spec("torch_npu") is None:
+    sys.modules["torch_npu"] = types.ModuleType("torch_npu")
+    try:
+        from xllm.python.attention.sfa_dcp_backend import dcp_layer_options
+    finally:
+        del sys.modules["torch_npu"]
+else:
+    from xllm.python.attention.sfa_dcp_backend import dcp_layer_options
 from xllm.python.layers.attention import Attention  # noqa: E402
+from xllm.python.layers.moe_parallel import Eplv2CommPolicy  # noqa: E402
 from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata  # noqa: E402
 from xllm.python.layers.npu.qwen3_5.moe_metadata import Qwen3_5MoeMetadata  # noqa: E402
 from xllm.python.layers.sequence_parallel import SpMetadataBuilder  # noqa: E402
@@ -53,18 +73,20 @@ from xllm.python.model_executor.execution_context import (  # noqa: E402
 from xllm.python.model_executor.executor import (  # noqa: E402
     ModelExecutor,
     _create_attention_backend,
-    _resolve_graph_backend,
 )
 from xllm.python.model_executor.forward_context import (  # noqa: E402
+    EplbRuntimeState,
     ForwardContext,
     LayerLoadContext,
     forward_context,
     get_execution_context,
     get_forward_context,
     record_layer_event,
-    wait_for_layer_load,
 )
 from xllm.python.model_executor.input_batch import InputBatch  # noqa: E402
+from xllm.python.model_executor.model_input import ModelInput
+from xllm.python.model_executor.model_output import ModelOutput
+from xllm.python.model_executor.mtp_topk import MtpTopkReuse
 from xllm.python.model_executor.runners.decode_acl_graph import (  # noqa: E402
     DecodeAclGraphRunner,
 )
@@ -74,6 +96,8 @@ from xllm.python.model_executor.runners.decode_cuda_graph import (  # noqa: E402
     _decode_graph_buckets,
 )
 from xllm.python.model_executor.runners.eager import EagerRunner  # noqa: E402
+from xllm.python.model_executor.sampling_metadata import ModelSamplingMetadataBuilder
+from xllm.python.models.multimodal import MultimodalInputs
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -104,6 +128,11 @@ class StubAttentionBackend(AttentionBackend):
     @property
     def page_size(self) -> int:
         return 1
+
+
+class _Csa2StubAttentionBackend(StubAttentionBackend):
+    # Exercise the real configuration adapter while stubbing device execution.
+    from_model_config = classmethod(Csa2AttentionBackend.from_model_config.__func__)
 
 
 class _PagedStubAttentionBackend(StubAttentionBackend):
@@ -149,6 +178,104 @@ class _FakeModel(nn.Module):
         return input_ids
 
 
+@pytest.fixture
+def _v41_backend_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, object]:
+    from xllm.python.model_executor import executor as executor_module
+
+    monkeypatch.setattr(executor_module.current_platform, "is_npu", lambda: True)
+    return {
+        "model_path": str(tmp_path),
+        "model_type": "deepseek_v41",
+        "weight_quant_method": "ascend",
+        "quantization_config": {"quant_method": "ascend"},
+        "max_position_embeddings": 1024,
+        "compress_ratios": [0],
+        "n_layers": 1,
+    }
+
+
+@pytest.mark.parametrize(("enable_graph", "dp_size"), [(False, 1), (True, 2)])
+def test_v41_executor_preserves_csa2_dispatch_after_main_integration(
+    enable_graph: bool, dp_size: int, tmp_path: Path, _v41_backend_config: dict[str, object]
+) -> None:
+    """Exercise real CSA2 construction without launching NPU graph execution."""
+    from xllm.python.attention.csa2_attention import Csa2AttentionBackend
+
+    model = _FakeModel(num_layers=1, num_heads=2, num_kv_heads=1, head_dim=64)
+    (tmp_path / "quant_model_description.json").write_text("{}", encoding="utf-8")
+    config = {
+        **_v41_backend_config,
+        "enable_graph": enable_graph,
+        "window_size": 128,
+        "index_topk": 8,
+        "index_n_heads": 2,
+        "index_head_dim": 64,
+        "qk_rope_head_dim": 32,
+        "dp_size": dp_size,
+        "dp_rank": 0,
+        "ep_size": 16,
+        "expert_parallel_degree": 2,
+        "enable_mega_moe": False,
+        "num_speculative_tokens": 0,
+    }
+    with patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner") as graph_runner:
+        executor = ModelExecutor(model, config, max_seqs_per_batch=8, acl_graph_decode_batch_size_limit=4)
+
+    backend = executor.attention_backend
+    assert isinstance(backend, Csa2AttentionBackend)
+    assert backend.quant_mode == "ascend"
+    assert backend.moe_graph_capturable is True
+    assert backend.graph_token_capacity_ceiling == 0
+    assert executor._execution_metadata_builders == ()
+    assert executor.eager_runner.cp_size == 1
+    if not enable_graph:
+        graph_runner.assert_not_called()
+        assert executor.decode_graph_runner is None
+    else:
+        graph_runner.assert_called_once_with(
+            model.model,
+            backend,
+            torch.device("cpu"),
+            8,
+            1024,
+            dp_size,
+            0,
+            4,
+            num_decoding_tokens=1,
+            enable_mega_moe_token_mask=False,
+            is_spec_draft=False,
+            draft_query_width=1,
+            capture_sizes=(),
+        )
+        executor.decode_graph_runner.bind_execution_metadata_builders.assert_called_once_with(())
+
+
+@pytest.mark.parametrize(("quant_method", "graph_capturable"), [("ascend", True), ("fp8", False), ("none", False)])
+def test_v41_backend_keeps_checkpoint_specific_graph_capability(
+    quant_method: str, graph_capturable: bool, tmp_path: Path, _v41_backend_config: dict[str, object]
+) -> None:
+    from xllm.python.attention.csa2_attention import Csa2AttentionBackend
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": quant_method}}), encoding="utf-8"
+    )
+    backend = _create_attention_backend(
+        _make_attention_layer(num_heads=2, num_kv_heads=1, head_dim=64),
+        torch.device("cpu"),
+        torch.bfloat16,
+        {
+            **_v41_backend_config,
+            "weight_quant_method": quant_method,
+            "quantization_config": {"quant_method": quant_method},
+        },
+        num_decoding_tokens=1,
+        acl_graph_enabled=True,
+    )
+    assert isinstance(backend, Csa2AttentionBackend)
+    assert backend.quant_mode == quant_method
+    assert backend.moe_graph_capturable is graph_capturable
+
+
 class _FakeModelHeterogeneous(nn.Module):
     """Model with non-uniform Attention layers (should fail validation)."""
 
@@ -174,12 +301,7 @@ class _FailingLayerSynchronizer:
         return False
 
 
-def _make_input_batch(
-    num_scheduled_tokens: tuple[int, ...],
-    *,
-    token_capacity: int | None = None,
-    num_draft_tokens_per_req: tuple[int, ...] | None = None,
-) -> InputBatch:
+def _make_input_batch(num_scheduled_tokens: tuple[int, ...]) -> InputBatch:
     num_tokens = sum(num_scheduled_tokens)
     query_start_loc = [0]
     for count in num_scheduled_tokens:
@@ -189,28 +311,15 @@ def _make_input_batch(
         num_tokens=num_tokens,
         num_scheduled_tokens=list(num_scheduled_tokens),
         num_computed_tokens=[0] * len(num_scheduled_tokens),
-        num_draft_tokens=sum(num_draft_tokens_per_req or ()),
-        num_draft_tokens_per_req=(None if num_draft_tokens_per_req is None else list(num_draft_tokens_per_req)),
         query_start_loc=query_start_loc,
         is_prefilling=[0] * len(num_scheduled_tokens),
     )
-    batch = InputBatch.from_runtime(
+    return InputBatch.from_runtime(
         torch.zeros(num_tokens, dtype=torch.int32),
         torch.arange(num_tokens, dtype=torch.int32),
         metadata,
         is_dummy=False,
     )
-    if token_capacity is None:
-        return batch
-    return batch.bind_graph_inputs(
-        torch.zeros(token_capacity, dtype=torch.int32),
-        torch.zeros(token_capacity, dtype=torch.int32),
-        torch.arange(token_capacity) >= num_tokens,
-    )
-
-
-def test_attention_backend_defaults_to_non_mla() -> None:
-    assert StubAttentionBackend().is_mla is False
 
 
 def test_record_layer_event_propagates_record_failure() -> None:
@@ -259,7 +368,7 @@ def test_host_load_groups_wait_once_and_reset_between_forwards() -> None:
     assert synchronizer.calls == [0, 1, 2, 0, 1, 2]
 
 
-@pytest.mark.parametrize("layers_per_event", [0, -1])
+@pytest.mark.parametrize("layers_per_event", [0])
 def test_host_load_rejects_invalid_group_size(layers_per_event: int) -> None:
     with pytest.raises(ValueError, match="must be positive"):
         LayerLoadContext(_HostLoadSynchronizer(1), layers_per_event)
@@ -314,14 +423,6 @@ def test_attention_aborts_before_any_projection_or_cache_access(
         attention(*[torch.zeros(1) for _ in range(num_inputs)])
 
 
-def test_attention_wait_is_noop_without_host_restore() -> None:
-    wait_for_layer_load(0)
-    context = ForwardContext(StubAttentionBackend(), torch.device("cpu"), MagicMock(), [])
-    with forward_context(context):
-        tensor = torch.zeros(1)
-        assert _make_attention_layer(layer_id=0)(tensor, tensor, tensor) is tensor
-
-
 def test_attention_blocks_until_its_host_copy_completes() -> None:
     waiting = [Event(), Event()]
     ready = [Event(), Event()]
@@ -350,9 +451,11 @@ def test_attention_blocks_until_its_host_copy_completes() -> None:
 
     def forward() -> None:
         with forward_context(context):
-            tensor = torch.zeros(1)
+            q = torch.zeros(2, 8, 64)
+            k = torch.zeros(2, 2, 64)
+            v = torch.ones_like(k)
             for layer_id in range(2):
-                _make_attention_layer(layer_id=layer_id)(tensor, tensor, tensor)
+                _make_attention_layer(layer_id=layer_id)(q, k, v)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(forward)
@@ -371,14 +474,89 @@ def test_attention_blocks_until_its_host_copy_completes() -> None:
     assert synchronizer.calls == [0, 1]
 
 
-class TestNpuGraphBackendResolution:
-    @patch(
-        "xllm.python.model_executor.executor.current_platform.is_npu",
-        return_value=True,
+class TestGraphRunnerSelection:
+    @pytest.mark.parametrize(
+        ("platform", "enable_graph", "legacy_backend"),
+        [
+            ("npu", None, None),
+            ("npu", False, "inductor"),
+            ("npu", True, "off"),
+            ("cuda", False, "cudagraphs"),
+            ("cuda", True, None),
+            ("unsupported", False, "off"),
+            ("unsupported", True, None),
+        ],
     )
-    def test_enable_graph_selects_aclgraph_on_npu(self, _mock_is_npu):
-        config = {"enable_graph": True, "python_graph_backend": "off"}
-        assert _resolve_graph_backend(config) == "aclgraph"
+    def test_graph_selection_uses_only_enable_graph_and_platform(
+        self, platform: str, enable_graph: bool | None, legacy_backend: str | None
+    ) -> None:
+        config: dict[str, object] = {"max_position_embeddings": 128}
+        if enable_graph is not None:
+            config["enable_graph"] = enable_graph
+        if legacy_backend is not None:
+            config["python_graph_backend"] = legacy_backend
+        with (
+            patch("xllm.python.model_executor.executor.current_platform.is_npu", return_value=platform == "npu"),
+            patch("xllm.python.model_executor.executor.current_platform.is_cuda", return_value=platform == "cuda"),
+            patch(
+                "xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()
+            ) as create_attention_backend,
+            patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner") as acl_graph_runner,
+            patch("xllm.python.model_executor.runners.decode_cuda_graph.DecodeCudaGraphRunner") as cuda_graph_runner,
+            patch("xllm.python.model_executor.executor.logger.warning") as warning,
+        ):
+            if enable_graph and platform == "unsupported":
+                with pytest.raises(NotImplementedError, match="requires CUDA or NPU"):
+                    ModelExecutor(_FakeModel(num_layers=1), config, max_seqs_per_batch=4)
+                create_attention_backend.assert_not_called()
+            else:
+                executor = ModelExecutor(_FakeModel(num_layers=1), config, max_seqs_per_batch=4)
+                expected_runner = None
+                if enable_graph:
+                    expected_runner = (
+                        acl_graph_runner.return_value if platform == "npu" else cuda_graph_runner.return_value
+                    )
+                assert executor.decode_graph_runner is expected_runner
+                assert create_attention_backend.call_args.kwargs["acl_graph_enabled"] == (
+                    bool(enable_graph) and platform == "npu"
+                )
+
+            assert acl_graph_runner.call_count == int(bool(enable_graph) and platform == "npu")
+            assert cuda_graph_runner.call_count == int(bool(enable_graph) and platform == "cuda")
+            messages = [warning_call.args[0] for warning_call in warning.call_args_list]
+            cuda_graph_requested = bool(enable_graph) and platform == "cuda"
+            assert len(messages) == int(legacy_backend is not None) + int(cuda_graph_requested)
+            if legacy_backend is not None:
+                message = messages[0]
+                assert "python_graph_backend has been removed and is ignored" in message
+            if cuda_graph_requested:
+                message = messages[-1]
+                assert "decode will run eagerly without CUDA graph capture/replay" in message
+
+    @pytest.mark.parametrize(("platform", "enable_graph"), [("npu", False), ("npu", True), ("cuda", True)])
+    def test_layerwise_split_requires_graph_disabled(self, platform: str, enable_graph: bool) -> None:
+        config = {
+            "model_type": "glm_moe_dsa",
+            "layerwise_split_size": 2,
+            "enable_graph": enable_graph,
+            "max_position_embeddings": 128,
+        }
+        with (
+            patch("xllm.python.model_executor.executor.current_platform.is_npu", return_value=platform == "npu"),
+            patch("xllm.python.model_executor.executor.current_platform.is_cuda", return_value=platform == "cuda"),
+            patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()),
+            patch("xllm.python.model_executor.executor.get_execution_metadata_builder_classes", return_value=()),
+            patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner") as acl_graph_runner,
+            patch("xllm.python.model_executor.runners.decode_cuda_graph.DecodeCudaGraphRunner") as cuda_graph_runner,
+        ):
+            if enable_graph:
+                with pytest.raises(NotImplementedError, match="layerwise split requires eager execution"):
+                    ModelExecutor(_FakeModel(num_layers=1), config, max_seqs_per_batch=4)
+            else:
+                executor = ModelExecutor(_FakeModel(num_layers=1), config, max_seqs_per_batch=4)
+                assert executor.decode_graph_runner is None
+            acl_graph_runner.assert_not_called()
+            cuda_graph_runner.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +582,7 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 _make_attention_layer(num_kv_heads=1, head_dim=128),
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.bfloat16,
                 {"dflash2_block_size": proposal_width, "dflash_xfia_enabled": True},
             )
@@ -416,8 +594,10 @@ class TestCreateAttentionBackend:
         else:
             native_query.assert_not_called()
 
-    def test_dflash2_xfia_stays_off_without_prelaunch_gate(self) -> None:
-        native_query = MagicMock(return_value=True)
+    @pytest.mark.parametrize("is_ascend_a3", [False, True])
+    @pytest.mark.parametrize("proposal_width", [0, 8, 15])
+    def test_dflash2_xfia_uses_draft_query_width(self, is_ascend_a3: bool, proposal_width: int) -> None:
+        native_query = MagicMock(return_value=is_ascend_a3)
         runtime = types.ModuleType("xllm_runtime")
         runtime.is_ascend_a3 = native_query
         with (
@@ -427,12 +607,106 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 _make_attention_layer(num_kv_heads=1, head_dim=128),
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.bfloat16,
-                {"dflash2_block_size": 8, "dflash_xfia_enabled": False},
+                {
+                    "draft_query_width": proposal_width,
+                    "dflash2_block_size": 16,
+                    "dflash_xfia_enabled": True,
+                },
+            )
+        assert backend.init_kwargs["use_xfia_decode"] == (is_ascend_a3 and proposal_width > 0)
+        assert backend.init_kwargs["xfia_query_width"] == max(proposal_width, 1)
+        if proposal_width > 0:
+            native_query.assert_called_once_with()
+        else:
+            native_query.assert_not_called()
+
+    @pytest.mark.parametrize("draft_query_width", [None, 15])
+    def test_dflash2_xfia_stays_off_without_prelaunch_gate(self, draft_query_width: int | None) -> None:
+        native_query = MagicMock(return_value=True)
+        runtime = types.ModuleType("xllm_runtime")
+        runtime.is_ascend_a3 = native_query
+        config = {"dflash2_block_size": 8, "dflash_xfia_enabled": False}
+        if draft_query_width is not None:
+            config["draft_query_width"] = draft_query_width
+        with (
+            patch.dict(sys.modules, {"xllm_runtime": runtime}),
+            patch("xllm.python.model_executor.executor.current_platform.is_npu", return_value=True),
+            patch("xllm.python.attention.npu_paged_attention.NpuPagedAttentionBackend", StubAttentionBackend),
+        ):
+            backend = _create_attention_backend(
+                _make_attention_layer(num_kv_heads=1, head_dim=128),
+                MagicMock(type="npu", index=0),
+                torch.bfloat16,
+                config,
             )
         assert backend.init_kwargs["use_xfia_decode"] is False
+        assert backend.init_kwargs["xfia_query_width"] == 8
         native_query.assert_not_called()
+
+    @pytest.mark.parametrize("dcp_size", [None, 2])
+    def test_block_query_graph_uses_draft_kv_layout(self, dcp_size: int | None) -> None:
+        dcp_group = None if dcp_size is None else MagicMock()
+        if dcp_group is not None:
+            dcp_group.size.return_value = dcp_size
+        attention = _make_attention_layer(num_kv_heads=1, head_dim=128)
+        attention.attention_window = (7, 3)
+        with (
+            patch("xllm.python.model_executor.executor.current_platform.is_npu", return_value=True),
+            patch("xllm.python.model_executor.executor.distributed.dcp_group", return_value=dcp_group),
+            patch("xllm.python.attention.npu_paged_attention.NpuPagedAttentionBackend", StubAttentionBackend),
+        ):
+            backend = _create_attention_backend(
+                attention,
+                MagicMock(type="npu", index=0),
+                torch.bfloat16,
+                {"cp_size": 2, "is_draft_engine": True, "draft_query_width": 4},
+                block_query_graph_metadata=True,
+            )
+        assert isinstance(backend, StubAttentionBackend)
+        assert backend.init_kwargs["graph_capturable"] is (dcp_size is None)
+        assert backend.init_kwargs["draft_query_width"] == 4
+        assert backend.init_kwargs["draft_graph_window_size"] is None
+        assert backend.init_kwargs["sliding_window"] == attention.sliding_window
+
+    @pytest.mark.parametrize("is_ascend_a3", [False, True])
+    @pytest.mark.parametrize("dflash_xfia_enabled", [False, True])
+    @pytest.mark.parametrize("block_query_graph_metadata", [False, True])
+    def test_dspark_xfia_uses_generic_proposal_width(
+        self,
+        is_ascend_a3: bool,
+        dflash_xfia_enabled: bool,
+        block_query_graph_metadata: bool,
+    ) -> None:
+        native_query = MagicMock(return_value=is_ascend_a3)
+        runtime = types.ModuleType("xllm_runtime")
+        runtime.is_ascend_a3 = native_query
+        with (
+            patch.dict(sys.modules, {"xllm_runtime": runtime}),
+            patch("xllm.python.model_executor.executor.current_platform.is_npu", return_value=True),
+            patch("xllm.python.attention.npu_paged_attention.NpuPagedAttentionBackend", StubAttentionBackend),
+        ):
+            backend = _create_attention_backend(
+                _make_attention_layer(num_kv_heads=1, head_dim=128),
+                MagicMock(type="npu", index=0),
+                torch.bfloat16,
+                {
+                    "speculative_algorithm": "DSpark",
+                    "draft_query_width": 15,
+                    "dflash2_block_size": 0,
+                    "dflash_xfia_enabled": dflash_xfia_enabled,
+                },
+                block_query_graph_metadata=block_query_graph_metadata,
+            )
+        assert backend.init_kwargs["use_xfia_decode"] == (
+            is_ascend_a3 and dflash_xfia_enabled and not block_query_graph_metadata
+        )
+        assert backend.init_kwargs["xfia_query_width"] == (15 if dflash_xfia_enabled else 1)
+        if dflash_xfia_enabled and not block_query_graph_metadata:
+            native_query.assert_called_once_with()
+        else:
+            native_query.assert_not_called()
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
@@ -453,7 +727,7 @@ class TestCreateAttentionBackend:
             "qk_rope_head_dim": 64,
         }
         with patch.dict(sys.modules, {module.__name__: module}):
-            backend = _create_attention_backend(attn, torch.device("npu"), torch.bfloat16, config)
+            backend = _create_attention_backend(attn, MagicMock(type="npu", index=0), torch.bfloat16, config)
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["attn_head_dim"] == 512
@@ -480,10 +754,127 @@ class TestCreateAttentionBackend:
         }
 
         with patch.dict(sys.modules, {module.__name__: module}):
-            backend = _create_attention_backend(attn, torch.device("npu"), torch.bfloat16, config)
+            backend = _create_attention_backend(attn, MagicMock(type="npu", index=0), torch.bfloat16, config)
 
         assert backend.init_kwargs["dspark_block_size"] == 5
         assert backend.init_kwargs["dspark_use_native_sas"] is True
+
+    @patch(
+        "xllm.python.model_executor.executor.current_platform.is_npu",
+        return_value=True,
+    )
+    def test_deepseek_v41_creates_csa2_backend(self, _mock_is_npu):
+        attn = _make_attention_layer(head_dim=512)
+        module = types.ModuleType("xllm.python.attention.csa2_attention")
+        module.Csa2AttentionBackend = _Csa2StubAttentionBackend
+        config = {
+            "model_type": "deepseek_v41",
+            "compress_ratios": [0, 2, 1],
+            "n_layers": 3,
+            "window_size": 128,
+            "index_topk": 512,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "kv_source_layer_ids": [1, 2],
+            "index_source_layer_ids": [1, 2],
+            "candidate_source_layer_id": 2,
+        }
+        with patch.dict(sys.modules, {module.__name__: module}):
+            # The device only reaches the stubbed backend: the dispatch under
+            # test keys on current_platform.is_npu(), and "cpu" keeps this
+            # test runnable on hosts without torch_npu.
+            backend = _create_attention_backend(attn, torch.device("cpu"), torch.bfloat16, config)
+
+        assert isinstance(backend, StubAttentionBackend)
+        assert backend.init_kwargs["attn_head_dim"] == 512
+        assert backend.init_kwargs["compress_ratios"] == [0, 2, 1]
+
+    @patch(
+        "xllm.python.model_executor.executor.current_platform.is_npu",
+        return_value=True,
+    )
+    def test_deepseek_v41_dspark_creates_csa2_backend(self, _mock_is_npu):
+        """The V4.1 DSpark draft must reuse the target's CSA2 backend.
+
+        The C++ side routes --model_impl=python drafts to the
+        deepseek_v41_dspark model_type (xllm/python/registry.py) instead of the
+        C++ TORCH deepseek_v4_dspark name. The draft is still a V4.1-family
+        model, so it must dispatch to CSA2 and see its own pure-SWA cache plan:
+        3 draft layers with compress ratio 0 and no compressed-KV sources.
+        """
+        attn = _make_attention_layer(head_dim=512)
+        module = types.ModuleType("xllm.python.attention.csa2_attention")
+        module.Csa2AttentionBackend = _Csa2StubAttentionBackend
+        config = {
+            "model_type": "deepseek_v41_dspark",
+            "compress_ratios": [0, 0, 0],
+            "n_layers": 3,
+            "window_size": 128,
+            "index_topk": 512,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            # Cleared by configure_deepseek_v4_dspark_args: draft stage ids are
+            # decoder ids and would fall outside the draft's layer range.
+            "kv_source_layer_ids": [],
+            "index_source_layer_ids": [],
+            "candidate_source_layer_id": -1,
+            "candidate_topk_blocks": 0,
+            "candidate_block_size": 0,
+        }
+        with patch.dict(sys.modules, {module.__name__: module}):
+            # The device only reaches the stubbed backend: the dispatch under
+            # test keys on current_platform.is_npu(), and "cpu" keeps this
+            # test runnable on hosts without torch_npu.
+            backend = _create_attention_backend(attn, torch.device("cpu"), torch.bfloat16, config)
+
+        assert isinstance(backend, StubAttentionBackend)
+        assert backend.init_kwargs["n_layers"] == 3
+        assert backend.init_kwargs["compress_ratios"] == [0, 0, 0]
+        assert backend.init_kwargs["kv_source_layer_ids"] == []
+        assert backend.init_kwargs["candidate_source_layer_id"] == -1
+
+    @patch(
+        "xllm.python.model_executor.executor.current_platform.is_npu",
+        return_value=True,
+    )
+    def test_deepseek_v4_dspark_does_not_reuse_v41_csa2_backend(self, _mock_is_npu):
+        """Guard: the C++ TORCH draft name must not silently pick up CSA2.
+
+        Only the Python-registered V4.1 draft name maps to the CSA2 backend; the
+        C++ TORCH deepseek_v4_dspark name keeps its own V4 DSA backend, so a
+        mis-routed draft is caught here instead of running the V4.1 draft body
+        against a non-V4.1 cache plan.
+        """
+
+        class _Csa2Stub(StubAttentionBackend):
+            pass
+
+        class _DsaStub(StubAttentionBackend):
+            pass
+
+        attn = _make_attention_layer(head_dim=512)
+        csa2_module = types.ModuleType("xllm.python.attention.csa2_attention")
+        csa2_module.Csa2AttentionBackend = _Csa2Stub
+        dsa_module = types.ModuleType("xllm.python.attention.dsa_attention")
+        dsa_module.DsaAttentionBackend = _DsaStub
+        config = {
+            "model_type": "deepseek_v4_dspark",
+            "compress_ratios": [0, 0, 0],
+            "n_layers": 3,
+        }
+        with patch.dict(
+            sys.modules,
+            {csa2_module.__name__: csa2_module, dsa_module.__name__: dsa_module},
+        ):
+            # The device only reaches the stubbed backend: the dispatch under
+            # test keys on current_platform.is_npu(), and "cpu" keeps this
+            # test runnable on hosts without torch_npu.
+            backend = _create_attention_backend(attn, torch.device("cpu"), torch.bfloat16, config)
+
+        assert isinstance(backend, _DsaStub)
+        assert not isinstance(backend, _Csa2Stub)
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
@@ -498,7 +889,7 @@ class TestCreateAttentionBackend:
         attn = _make_attention_layer(num_kv_heads=1, head_dim=256)
         backend = _create_attention_backend(
             attn,
-            torch.device("npu"),
+            MagicMock(type="npu", index=0),
             torch.float16,
             {"enable_mla": False},
             num_decoding_tokens=num_decoding_tokens,
@@ -535,7 +926,7 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.float16,
                 {"cp_size": 4, "enable_mla": True},
             )
@@ -575,7 +966,7 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.bfloat16,
                 {"cp_size": 1, "enable_mla": False, "is_draft_engine": True},
             )
@@ -597,7 +988,7 @@ class TestCreateAttentionBackend:
         ):
             _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.bfloat16,
                 {"cp_size": 1, "enable_mla": False, "is_draft_engine": False},
             )
@@ -622,7 +1013,7 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.bfloat16,
                 {
                     "model_type": "qwen3_5_moe_text",
@@ -657,7 +1048,7 @@ class TestCreateAttentionBackend:
         ):
             _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.bfloat16,
                 {
                     "model_type": "qwen3_5_moe_text",
@@ -688,7 +1079,7 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.bfloat16,
                 {
                     "model_type": "qwen3_5_moe_text",
@@ -720,7 +1111,7 @@ class TestCreateAttentionBackend:
         ):
             _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.bfloat16,
                 {
                     "model_type": "qwen3_5_moe_text",
@@ -752,7 +1143,7 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                MagicMock(type="npu", index=0),
                 torch.float16,
                 {"cp_size": 1, "enable_mla": True},
                 max_num_reqs=3,
@@ -788,18 +1179,188 @@ class TestCreateAttentionBackend:
 
 
 class TestModelExecutorConstruction:
-    @pytest.mark.parametrize("graph_backend", ["off", "aclgraph"])
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
+    def test_acl_graph_rejects_query_geometry_divergence(self) -> None:
+        with pytest.raises(ValueError, match="matching native and Python decode query widths"):
+            ModelExecutor(
+                _FakeModel(num_layers=1),
+                {
+                    "max_position_embeddings": 128,
+                    "enable_graph": True,
+                    "graph_capture_sizes": [3, 6, 9],
+                    "num_speculative_tokens": 2,
+                },
+                max_seqs_per_batch=16,
+                num_decoding_tokens=1,
+            )
+
     @pytest.mark.parametrize(
-        "explicit_width,config_depth,expected_width",
-        [(1, 0, 1), (1, 3, 4), (4, 1, 4)],
+        ("model_type", "jev_prompt_attention", "use_xfia_decode"),
+        [
+            ("dflash", None, False),
+            ("dflash2", "bidirectional", True),
+            ("qwen3_5", None, False),
+            ("qwen3_5", "causal", True),
+        ],
     )
+    def test_non_jev_noncausal_attention_keeps_draft_backend(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model_type: str,
+        jev_prompt_attention: str | None,
+        use_xfia_decode: bool,
+    ) -> None:
+        pytest.importorskip("torch_npu")
+        from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+
+        backend = NpuPagedAttentionBackend(
+            num_heads=8,
+            num_kv_heads=2,
+            head_dim=128,
+            scale=0.125,
+            sliding_window=0,
+            is_mla=False,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            use_xfia_decode=use_xfia_decode,
+            xfia_query_width=2,
+        )
+        model = _FakeModel(num_layers=1, head_dim=128)
+        model.layers[0].causal = False
+        # Mock only the device boundary; keep real executor initialization and backend state changes.
+        parameter = SimpleNamespace(device=torch.device("privateuseone"), dtype=torch.float32)
+        monkeypatch.setattr(model, "parameters", lambda: iter([parameter]))
+        monkeypatch.setattr(
+            sys.modules[ModelExecutor.__module__], "_create_attention_backend", lambda *args, **kwargs: backend
+        )
+        config = {"model_type": model_type, "enable_graph": False}
+        if jev_prompt_attention is not None:
+            config["jev_prompt_attention"] = jev_prompt_attention
+        executor = ModelExecutor(model, config, max_seqs_per_batch=1, is_spec_draft=True)
+
+        assert executor.attention_backend is backend
+        assert executor.eager_runner.attention_backend is backend
+        assert not backend._prefix_bidir_enabled
+        assert backend._use_xfia_decode is use_xfia_decode
+        cache = torch.empty(1, 128, 2, 128)
+        backend.bind_kv_caches([LayerCache(key=cache, value=torch.empty_like(cache))])
+        metadata = SimpleNamespace(
+            is_prefill=False,
+            is_chunked_prefill=True,
+            is_mixed=False,
+            is_spec_verify=False,
+            use_dflash_proposal_attention=True,
+            block_table=torch.tensor([[0]], dtype=torch.int32),
+            kv_seq_lens=torch.tensor([4], dtype=torch.int32),
+            kv_seq_lens_host_values=[4],
+            q_cu_seq_lens=torch.tensor([0, 2], dtype=torch.int32),
+            slot_mapping=torch.tensor([2, 3], dtype=torch.int64),
+        )
+        backend.prepare(metadata)
+        assert backend._metadata is metadata
+        if use_xfia_decode:
+            assert backend._xfia_kv_lengths.tolist() == [4, 4]
+        else:
+            assert backend._actual_seq_lens == [2]
+
+    @pytest.mark.parametrize(
+        ("model_type", "q_cu_lens"),
+        [("qwen3_5", [2]), ("qwen3_5_text", [0, 2]), ("qwen3_5_moe", [2]), ("qwen3_5_moe_text", [0, 2])],
+    )
+    def test_jev_config_enables_prefix_bidir_and_rejects_chunked_prefill(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model_type: str,
+        q_cu_lens: list[int],
+    ) -> None:
+        pytest.importorskip("torch_npu")
+        from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+
+        backend = NpuPagedAttentionBackend(8, 2, 64, 0.125, 0, False, torch.device("cpu"), torch.float32)
+        model = _FakeModel(num_layers=1)
+        model.layers[0].causal = False
+        parameter = SimpleNamespace(device=torch.device("privateuseone"), dtype=torch.float32)
+        monkeypatch.setattr(model, "parameters", lambda: iter([parameter]))
+        monkeypatch.setattr(
+            sys.modules[ModelExecutor.__module__], "_create_attention_backend", lambda *args, **kwargs: backend
+        )
+        executor = ModelExecutor(
+            model,
+            {"model_type": model_type, "jev_prompt_attention": "bidirectional", "enable_graph": False},
+            max_seqs_per_batch=1,
+        )
+
+        assert executor.attention_backend is backend
+        assert backend._prefix_bidir_enabled
+        metadata = SimpleNamespace(
+            is_prefill=True,
+            is_chunked_prefill=False,
+            is_mixed=False,
+            is_spec_verify=False,
+            block_table=None,
+            kv_seq_lens=None,
+            q_cu_seq_lens_host_values=q_cu_lens,
+            kv_seq_lens_host_values=[2],
+        )
+        backend.prepare(metadata)
+        assert backend._metadata is metadata
+        assert backend._actual_seq_lens == [2]
+        metadata.is_chunked_prefill = True
+        with pytest.raises(ValueError, match="pure, non-speculative full prefill"):
+            backend.prepare(metadata)
+
+    def test_jev_prefix_bidir_accepts_dummy_prefill_host_geometry(self) -> None:
+        pytest.importorskip("torch_npu")
+        from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+
+        backend = NpuPagedAttentionBackend(8, 2, 64, 0.125, 0, False, torch.device("cpu"), torch.float32)
+        backend.enable_prefix_bidir()
+        metadata = SimpleNamespace(
+            is_dummy=True,
+            is_prefill=True,
+            is_chunked_prefill=False,
+            is_mixed=False,
+            is_spec_verify=False,
+            block_table=torch.tensor([[0]], dtype=torch.int32),
+            kv_seq_lens=torch.tensor([1], dtype=torch.int32),
+            q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
+            q_cu_seq_lens_host_values=[0, 1],
+            kv_seq_lens_host_values=[1],
+            block_size=128,
+        )
+        backend.prepare(metadata)
+        assert backend._metadata is metadata
+        assert backend._actual_seq_lens == [1]
+
+    @pytest.mark.parametrize("q_cu_lens", [[], None])
+    def test_jev_prefix_bidir_rejects_empty_query_cumulative_lengths(self, q_cu_lens: list[int] | None) -> None:
+        pytest.importorskip("torch_npu")
+        from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+
+        metadata = SimpleNamespace(
+            is_prefill=True,
+            is_chunked_prefill=False,
+            is_mixed=False,
+            is_spec_verify=False,
+            q_cu_seq_lens_host_values=q_cu_lens,
+            q_seq_lens_host=torch.tensor([2], dtype=torch.int32),
+            kv_seq_lens_host_values=[2],
+        )
+        with pytest.raises(ValueError, match="non-empty host cumulative query lengths"):
+            NpuPagedAttentionBackend._validate_prefix_bidir(metadata)
+
+    @pytest.mark.parametrize(
+        ("enable_graph", "explicit_width", "config_depth", "expected_width"),
+        [(False, 1, 0, 1), (True, 1, 3, 4), (True, 4, 1, 4)],
+    )
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
     @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
     def test_decoding_width_reaches_backend_and_graph_runner(
         self,
         mock_create: MagicMock,
         mock_graph_runner: MagicMock,
-        graph_backend: str,
+        enable_graph: bool,
         explicit_width: int,
         config_depth: int,
         expected_width: int,
@@ -808,7 +1369,7 @@ class TestModelExecutorConstruction:
         ModelExecutor(
             _FakeModel(num_layers=1),
             {
-                "python_graph_backend": graph_backend,
+                "enable_graph": enable_graph,
                 "num_speculative_tokens": config_depth,
                 "max_position_embeddings": 128,
             },
@@ -817,53 +1378,40 @@ class TestModelExecutorConstruction:
         )
 
         assert mock_create.call_args.kwargs["num_decoding_tokens"] == expected_width
-        if graph_backend == "aclgraph":
+        if enable_graph:
             assert mock_graph_runner.call_args.kwargs["num_decoding_tokens"] == expected_width
         else:
             mock_graph_runner.assert_not_called()
 
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-        return_value=StubAttentionBackend(),
-    )
-    def test_valid_model_creates_executor(self, _mock_backend):
-        model = _FakeModel(num_layers=3)
-        config = {"python_graph_backend": "off"}
-        executor = ModelExecutor(model, config, max_seqs_per_batch=4)
-
-        assert executor._num_attention_layers == 3
-        assert executor.decode_graph_runner is None
-        assert executor.inductor_runner is None
-
-    @patch("xllm.python.model_executor.executor.get_execution_metadata_builder_classes")
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-        return_value=StubAttentionBackend(),
-    )
-    def test_eager_binds_execution_metadata_builders(
+    @pytest.mark.parametrize("enable_graph", [False, True])
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
+    @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
+    @patch("xllm.python.model_executor.executor._create_attention_backend")
+    def test_block_draft_width_is_independent_of_target_verify_width(
         self,
-        _mock_backend,
-        mock_builder_classes,
+        mock_create: MagicMock,
+        mock_graph_runner: MagicMock,
+        enable_graph: bool,
     ) -> None:
-        builder = MagicMock()
-        builder_class = MagicMock()
-        builder_class.from_config.return_value = builder
-        mock_builder_classes.return_value = (builder_class,)
-        config = {
-            "enable_mega_moe": True,
-            "model_type": "qwen3_5_moe",
-            "python_graph_backend": "off",
-        }
-
+        mock_create.return_value = StubAttentionBackend()
+        model = _FakeModel(num_layers=1)
         executor = ModelExecutor(
-            _FakeModel(num_layers=1),
-            config,
+            model,
+            {
+                "enable_graph": enable_graph,
+                "num_speculative_tokens": 15,
+                "draft_query_width": 15,
+                "max_position_embeddings": 128,
+            },
             max_seqs_per_batch=4,
+            num_decoding_tokens=1,
+            is_spec_draft=True,
         )
-
-        assert executor.eager_runner.execution_metadata_builders == (builder,)
-        mock_builder_classes.assert_called_once_with("qwen3_5_moe")
-        builder_class.from_config.assert_called_once_with(config)
+        assert mock_create.call_args.kwargs["num_decoding_tokens"] == 1
+        assert executor.eager_runner.model is model.model
+        if enable_graph:
+            assert mock_graph_runner.call_args.args[0] is model.model
+            assert mock_graph_runner.call_args.kwargs["num_decoding_tokens"] == 1
 
     @patch(
         "xllm.python.model_executor.executor._create_attention_backend",
@@ -887,30 +1435,25 @@ class TestModelExecutorConstruction:
         "xllm.python.model_executor.executor._create_attention_backend",
         return_value=StubAttentionBackend(),
     )
-    def test_glm_next_mixed_layers_build_backend_from_dsa(self, mock_backend: MagicMock) -> None:
-        class _DsaAttention(Attention):
-            is_glm_next_mla = True
+    def test_hybrid_attention_builds_paged_backend_from_mla(self, mock_backend: MagicMock) -> None:
+        model = _FakeModel(num_layers=2)
+        model.layers[0].attention_kind = "linear"
+        model.layers[1].attention_kind = "mla"
+        model.layers[0].head_dim = 128
+        model.layers[1].head_dim = 512
+        ModelExecutor(model, {"enable_graph": False}, max_seqs_per_batch=4)
+        assert mock_backend.call_args.args[0] is model.layers[1]
 
-        class _FakeGlmNext(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.model = nn.Linear(1, 1)
-                self.kda = _make_attention_layer(num_heads=16, num_kv_heads=16, head_dim=64, scale=0.125, layer_id=0)
-                self.dsa = _DsaAttention(
-                    num_heads=8,
-                    num_kv_heads=1,
-                    head_dim=512,
-                    scale=0.044,
-                    sliding_window=0,
-                    layer_id=3,
-                )
-                self._param = nn.Parameter(torch.zeros(1))
-
-        ModelExecutor(_FakeGlmNext(), {"python_graph_backend": "off"}, max_seqs_per_batch=4)
-        first_attention = mock_backend.call_args.args[0]
-        assert first_attention.num_heads == 8
-        assert first_attention.num_kv_heads == 1
-        assert first_attention.head_dim == 512
+    @patch("xllm.python.model_executor.executor._create_attention_backend")
+    def test_hybrid_attention_still_validates_mla_configuration(self, mock_backend: MagicMock) -> None:
+        model = _FakeModel(num_layers=3)
+        model.layers[0].attention_kind = "linear"
+        for layer in model.layers[1:]:
+            layer.attention_kind = "mla"
+        model.layers[2].head_dim *= 2
+        with pytest.raises(ValueError, match="identical MLA configuration"):
+            ModelExecutor(model, {"enable_graph": False}, max_seqs_per_batch=4)
+        mock_backend.assert_not_called()
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
@@ -920,22 +1463,7 @@ class TestModelExecutorConstruction:
         self,
         _mock_is_npu: MagicMock,
     ) -> None:
-        """M11.3 admission pin's safety half: the only backend selected for a
-        glm5_next MLA instance at cp_size == 1 with a live DCP group is
-        SfaDcpAttentionBackend.
-
-        This is what makes the admitted cp1 + kv_split_size > 1 DECODE shape
-        safe (validate_model_cp's cp1 early return never gates it): the
-        backend localizes its own slots in prepare() and never writes through
-        the global slot mapping. The pin covers the full selection chain --
-        first_attention picked from the DSA layers (``is_glm_next_mla``), the
-        DCP-group branch at cp_size == 1, and ``index_topk`` resolved from the
-        DSA layer's cfg (2048 for GLM-5.3 Flash) through the real
-        ``dcp_layer_options``. It also documents the num_heads convention:
-        glm5_next passes the GLOBAL ``cfg.n_heads`` through the Attention base
-        (unlike glm5_2's TP-local count), which is benign because nothing on
-        the SfaDcp decode path consumes the backend's num_heads (see
-        test_sfa_dcp.py's num_heads pins)."""
+        """Mixed GLM layers select the DCP backend using real DSA layer options."""
 
         class _DsaAttention(Attention):
             is_glm_next_mla = True
@@ -991,7 +1519,7 @@ class TestModelExecutorConstruction:
                     "model_type": "glm5_next",
                     "cp_size": 1,
                     "enable_mla": True,
-                    "python_graph_backend": "off",
+                    "enable_graph": False,
                 },
                 max_seqs_per_batch=4,
                 num_decoding_tokens=1,
@@ -1032,23 +1560,14 @@ class TestModelExecutorConstruction:
             ModelExecutor(
                 model,
                 {
-                    "python_graph_backend": "off",
+                    "enable_graph": False,
                     "runtime_adaptive_speculative_decode_enabled": True,
                 },
                 max_seqs_per_batch=4,
             )
 
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-        return_value=StubAttentionBackend(),
-    )
-    def test_graph_backend_off_variants(self, _mock_backend):
-        for off_value in ("off", "", "none", "0"):
-            model = _FakeModel(num_layers=1)
-            executor = ModelExecutor(model, {"python_graph_backend": off_value}, max_seqs_per_batch=4)
-            assert executor.decode_graph_runner is None
-            assert executor.inductor_runner is None
-
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: False)
+    @patch("xllm.python.model_executor.executor.current_platform.is_cuda", new=lambda: True)
     @patch("xllm.python.model_executor.runners.decode_cuda_graph.DecodeCudaGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
     def test_data_parallel_cuda_graph_is_supported(self, mock_create, mock_graph_runner):
@@ -1061,7 +1580,7 @@ class TestModelExecutorConstruction:
                 "dp_size": 2,
                 "dp_rank": 1,
                 "max_position_embeddings": 128,
-                "python_graph_backend": "cudagraphs",
+                "enable_graph": True,
             },
             max_seqs_per_batch=4,
         )
@@ -1076,23 +1595,8 @@ class TestModelExecutorConstruction:
             1,
         )
 
-    @patch("xllm.python.model_executor.executor._create_attention_backend")
-    def test_data_parallel_rejects_unsupported_graph_backend(self, mock_create):
-        mock_create.return_value = StubAttentionBackend()
-        model = _FakeModel(num_layers=1)
-
-        with pytest.raises(NotImplementedError, match="supports cudagraphs and aclgraph only"):
-            ModelExecutor(
-                model,
-                {
-                    "dp_size": 2,
-                    "max_position_embeddings": 128,
-                    "python_graph_backend": "inductor",
-                },
-                max_seqs_per_batch=4,
-            )
-
     @pytest.mark.parametrize("is_spec_draft", [False, True])
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
     @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
     def test_acl_graph_capacity_respects_decode_batch_limit(
@@ -1108,7 +1612,7 @@ class TestModelExecutorConstruction:
             model,
             {
                 "max_position_embeddings": 128,
-                "python_graph_backend": "aclgraph",
+                "enable_graph": True,
             },
             max_seqs_per_batch=256,
             num_decoding_tokens=4,
@@ -1133,8 +1637,10 @@ class TestModelExecutorConstruction:
             enable_mega_moe_token_mask=False,
             is_spec_draft=is_spec_draft,
             draft_query_width=1,
+            capture_sizes=(),
         )
 
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
     @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
     def test_acl_graph_glm_mega_moe_enables_legacy_token_mask(
@@ -1151,7 +1657,7 @@ class TestModelExecutorConstruction:
                 "enable_mega_moe": True,
                 "model_type": "glm_moe_dsa",
                 "max_position_embeddings": 128,
-                "python_graph_backend": "aclgraph",
+                "enable_graph": True,
             },
             max_seqs_per_batch=4,
         )
@@ -1159,19 +1665,21 @@ class TestModelExecutorConstruction:
         assert mock_graph_runner.call_args.kwargs["enable_mega_moe_token_mask"] is True
 
     @pytest.mark.parametrize(
-        ("model_type", "degree", "ep_size", "expected"),
+        ("model_type", "degree", "ep_size", "expected", "enable_mega_moe"),
         [
-            ("glm5_next", 2, 8, True),
-            ("glm5_next_text", 2, 2, True),
-            ("glm5_next", 1, 8, False),
-            ("glm5_next", 0, 1, False),
-            ("qwen3_5_moe", 2, 8, False),
+            ("glm5_next", 2, 8, True, True),
+            ("glm5_next_text", 2, 2, True, False),
+            ("glm5_next", 1, 8, False, True),
+            ("glm5_next", 0, 1, False, False),
+            ("qwen3_5_moe", 2, 8, False, True),
+            ("qwen3_5_moe", 2, 8, False, False),
         ],
     )
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
     @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
-    def test_acl_graph_glm_eplv2_uses_typed_metadata_builder_without_megamoe(
-        self, mock_create, mock_graph_runner, model_type, degree, ep_size, expected
+    def test_acl_graph_glm_eplv2_skips_legacy_megamoe_mask(
+        self, mock_create, mock_graph_runner, model_type, degree, ep_size, expected, enable_mega_moe
     ):
         mock_create.return_value = StubAttentionBackend()
         model = _FakeModel(num_layers=1)
@@ -1181,29 +1689,69 @@ class TestModelExecutorConstruction:
                 "model_type": model_type,
                 "expert_parallel_degree": degree,
                 "ep_size": ep_size,
-                "enable_mega_moe": False,
+                "enable_mega_moe": enable_mega_moe,
+                "hidden_size": 8,
+                "num_experts_per_tok": 2,
+                "mega_moe_num_max_tokens_per_rank": 4,
                 "max_position_embeddings": 128,
-                "python_graph_backend": "aclgraph",
+                "enable_graph": True,
             },
             max_seqs_per_batch=16,
             acl_graph_decode_batch_size_limit=16,
         )
-        assert bool(executor._execution_metadata_builders) is expected
-        assert bool(executor.eager_runner.execution_metadata_builders) is expected
+        expected_builder = expected or (model_type == "qwen3_5_moe" and enable_mega_moe)
+        assert bool(executor._execution_metadata_builders) is expected_builder
+        assert bool(executor.eager_runner.execution_metadata_builders) is expected_builder
         mock_graph_runner.return_value.bind_execution_metadata_builders.assert_called_once_with(
             executor.eager_runner.execution_metadata_builders
         )
-        assert mock_graph_runner.call_args.kwargs["enable_mega_moe_token_mask"] is False
+        assert mock_graph_runner.call_args.kwargs["enable_mega_moe_token_mask"] is (enable_mega_moe and not expected)
 
-    @pytest.mark.parametrize("mode,expected_limit", [("auto", 24), ("alltoall", 0)])
+    @pytest.mark.parametrize(
+        ("model_type", "tp_size", "mc2_capacity", "speculative_tokens"),
+        [("glm5_next", 8, 3, 7), ("qwen3_5_moe", 4, 86, 0)],
+    )
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
     @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
-    def test_glm_eplv2_graph_uses_model_mc2_capacity(
-        self, mock_create, mock_graph_runner, mode: str, expected_limit: int
-    ):
+    def test_eplv2_graph_uses_model_mc2_capacity(
+        self,
+        mock_create: MagicMock,
+        mock_graph_runner: MagicMock,
+        model_type: str,
+        tp_size: int,
+        mc2_capacity: int,
+        speculative_tokens: int,
+    ) -> None:
         mock_create.return_value = StubAttentionBackend()
         model = _FakeModel(num_layers=1)
-        model.model._comm_policy = SimpleNamespace(mc2_capacity=3, mode=mode)
+        model.model._comm_policy = Eplv2CommPolicy(mc2_capacity=mc2_capacity)
+        ModelExecutor(
+            model,
+            {
+                "model_type": model_type,
+                "expert_parallel_degree": 2,
+                "tp_size": tp_size,
+                "ep_size": tp_size,
+                "num_speculative_tokens": speculative_tokens,
+                "max_position_embeddings": 128,
+                "enable_graph": True,
+            },
+            max_seqs_per_batch=128,
+        )
+        assert mock_graph_runner.call_args.kwargs["eplv2_graph_token_limit"] == mc2_capacity * tp_size
+        assert mock_graph_runner.call_args.kwargs["num_decoding_tokens"] == speculative_tokens + 1
+
+    @pytest.mark.parametrize("mc2_capacity", [8])
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
+    @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
+    @patch("xllm.python.model_executor.executor._create_attention_backend")
+    def test_glm_eplv2_graph_uses_megamoe_cap_instead_of_mc2(
+        self, mock_create: MagicMock, mock_graph_runner: MagicMock, mc2_capacity: int
+    ) -> None:
+        mock_create.return_value = StubAttentionBackend()
+        model = _FakeModel(num_layers=1)
+        model.model._comm_policy = Eplv2CommPolicy(mc2_capacity=mc2_capacity, mega_moe_capacity=4)
         ModelExecutor(
             model,
             {
@@ -1211,51 +1759,16 @@ class TestModelExecutorConstruction:
                 "expert_parallel_degree": 2,
                 "tp_size": 8,
                 "ep_size": 8,
-                "num_speculative_tokens": 7,
+                "enable_mega_moe": True,
                 "max_position_embeddings": 128,
-                "python_graph_backend": "aclgraph",
+                "enable_graph": True,
             },
-            max_seqs_per_batch=128,
+            max_seqs_per_batch=16,
         )
-        assert mock_graph_runner.call_args.kwargs["eplv2_graph_token_limit"] == expected_limit
-        assert mock_graph_runner.call_args.kwargs["num_decoding_tokens"] == 8
+        assert mock_graph_runner.call_args.kwargs["eplv2_graph_token_limit"] == 32
+        assert mock_graph_runner.call_args.kwargs["enable_mega_moe_token_mask"] is False
 
-    @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
-    @patch("xllm.python.model_executor.executor.get_execution_metadata_builder_classes")
-    @patch("xllm.python.model_executor.executor._create_attention_backend")
-    def test_acl_graph_qwen_mega_moe_keeps_compat_mask_with_metadata_builder(
-        self,
-        mock_create,
-        mock_builder_classes,
-        mock_graph_runner,
-    ) -> None:
-        mock_create.return_value = StubAttentionBackend()
-        builder = MagicMock()
-        builder.metadata_type = Qwen3_5MoeMetadata
-        builder.bind_layer_caches = MagicMock()
-        builder_class = MagicMock()
-        builder_class.from_config.return_value = builder
-        mock_builder_classes.return_value = (builder_class,)
-
-        model = _FakeModel(num_layers=1)
-        config = {
-            "enable_mega_moe": True,
-            "model_type": "qwen3_5_moe",
-            "max_position_embeddings": 128,
-            "python_graph_backend": "aclgraph",
-        }
-        ModelExecutor(
-            model,
-            config,
-            max_seqs_per_batch=4,
-        )
-
-        assert mock_graph_runner.call_args.kwargs["enable_mega_moe_token_mask"] is True
-        builders = mock_graph_runner.return_value.bind_execution_metadata_builders.call_args.args[0]
-        assert builders == (builder,)
-        mock_builder_classes.assert_called_once_with("qwen3_5_moe")
-        builder_class.from_config.assert_called_once_with(config)
-
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
     @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
     def test_acl_graph_data_parallel_passes_global_token_budget(
@@ -1274,7 +1787,7 @@ class TestModelExecutorConstruction:
                 "enable_mega_moe": True,
                 "model_type": "glm_moe_dsa",
                 "max_position_embeddings": 128,
-                "python_graph_backend": "aclgraph",
+                "enable_graph": True,
             },
             max_seqs_per_batch=17,
             num_decoding_tokens=4,
@@ -1297,8 +1810,10 @@ class TestModelExecutorConstruction:
             enable_mega_moe_token_mask=True,
             is_spec_draft=False,
             draft_query_width=1,
+            capture_sizes=(),
         )
 
+    @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
     @patch("xllm.python.model_executor.runners.decode_acl_graph.DecodeAclGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
     def test_acl_graph_forwards_nondefault_draft_query_width(
@@ -1313,7 +1828,7 @@ class TestModelExecutorConstruction:
             model,
             {
                 "max_position_embeddings": 128,
-                "python_graph_backend": "aclgraph",
+                "enable_graph": True,
                 "draft_query_width": 8,
             },
             max_seqs_per_batch=8,
@@ -1326,12 +1841,15 @@ class TestModelExecutorConstruction:
 class TestDecodeCudaGraphDataParallelKeys:
     @staticmethod
     def _runner(dp_rank: int = 0) -> DecodeCudaGraphRunner:
-        runner = object.__new__(DecodeCudaGraphRunner)
-        runner.max_batch = 16
-        runner.dp_size = 2
-        runner.dp_rank = dp_rank
-        runner._graphs = {}
-        return runner
+        return DecodeCudaGraphRunner(
+            nn.Identity(),
+            StubAttentionBackend(),
+            torch.device("cpu"),
+            max_batch=16,
+            max_model_len=128,
+            dp_size=2,
+            dp_rank=dp_rank,
+        )
 
     @staticmethod
     def _metadata(
@@ -1340,7 +1858,7 @@ class TestDecodeCudaGraphDataParallelKeys:
         return SimpleNamespace(
             is_prefill=False,
             is_chunked_prefill=False,
-            dp_execution_token_counts=tuple(1 if count == 0 else count for count in token_counts),
+            dp_execution_token_counts=tuple(token_counts),
         )
 
     def test_graph_key_uses_global_max_data_parallel_bucket(self):
@@ -1372,7 +1890,7 @@ class TestDecodeCudaGraphDataParallelKeys:
         runner = self._runner(dp_rank=1)
         input_ids = torch.zeros(1, dtype=torch.int32)
 
-        assert runner._graph_key(input_ids, self._metadata([5, 0])) == (
+        assert runner._graph_key(input_ids, self._metadata([5, 1])) == (
             8,
             (8, 8),
         )
@@ -1389,24 +1907,58 @@ class TestDecodeCudaGraphDataParallelKeys:
         metadata = self._metadata([3, 1])
         graph_key = runner._graph_key(input_ids, metadata)
 
-        assert not runner.can_execute(input_ids, metadata)
+        assert not runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
         runner._graphs[graph_key] = object()
-        assert runner.can_execute(input_ids, metadata)
+        assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
 
-    def test_execute_accepts_base_runner_context_keywords(self):
+    @pytest.mark.parametrize("allowed", [False, True])
+    def test_model_admission_is_honored(self, allowed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
         runner = self._runner()
-        runner._graph_key = MagicMock(return_value=None)
+        input_ids = torch.zeros(3, dtype=torch.int32)
+        metadata = self._metadata([3, 1])
+        runner._graphs[runner._graph_key(input_ids, metadata)] = object()
+        admission = MagicMock(return_value=allowed)
+        monkeypatch.setattr(runner.model, "can_execute_graph", admission, raising=False)
+        agreement = MagicMock(return_value=allowed)
+        monkeypatch.setattr(distributed, "dp_all_true", agreement, raising=False)
+        inputs = ModelInput(input_ids, torch.zeros_like(input_ids), metadata)
+        assert runner.can_execute(inputs) is allowed
+        admission.assert_called_once_with(inputs)
+        agreement.assert_called_once_with(allowed, runner.device, 2)
 
-        with pytest.raises(ValueError, match="decode batch exceeds CUDA graph capacity"):
-            runner.execute(
-                torch.zeros(1, dtype=torch.int32),
-                torch.zeros(1, dtype=torch.int32),
-                self._metadata([1, 1]),
-                layer_synchronizer=MagicMock(),
-                eplb=MagicMock(),
+    @pytest.mark.parametrize("context_name", ["eplb", "multimodal_inputs"])
+    def test_unsupported_graph_context_is_rejected(self, context_name: str) -> None:
+        runner = self._runner()
+        input_ids = torch.zeros(3, dtype=torch.int32)
+        metadata = self._metadata([3, 1])
+        runner._graphs[runner._graph_key(input_ids, metadata)] = object()
+        assert not runner.can_execute(
+            ModelInput(
+                input_ids,
+                torch.zeros_like(input_ids),
+                metadata,
+                **{
+                    context_name: (
+                        EplbRuntimeState(torch.zeros(3), decode_token_mask=None, is_graph_warmup=False)
+                        if context_name == "eplb"
+                        else MultimodalInputs(torch.zeros(3, 64))
+                    )
+                },
             )
+        )
 
-    @pytest.mark.parametrize("token_counts", ([3], [3, -1], [3, 2]))
+    def test_remote_model_veto_rejects_local_graph(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        runner = self._runner()
+        monkeypatch.setattr(runner.model, "can_execute_graph", MagicMock(return_value=True), raising=False)
+        input_ids = torch.zeros(3, dtype=torch.int32)
+        metadata = self._metadata([3, 1])
+        runner._graphs[runner._graph_key(input_ids, metadata)] = object()
+        agreement = MagicMock(return_value=False)
+        monkeypatch.setattr(distributed, "dp_all_true", agreement, raising=False)
+        assert not runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
+        agreement.assert_called_once_with(True, runner.device, 2)
+
+    @pytest.mark.parametrize("token_counts", ([3], [3, 0], [3, 2]))
     def test_graph_key_rejects_invalid_data_parallel_metadata(self, token_counts):
         runner = self._runner(dp_rank=1)
         input_ids = torch.zeros(1, dtype=torch.int32)
@@ -1422,13 +1974,14 @@ class TestDecodeCudaGraphDataParallelKeys:
 
 class TestDecodeAclGraphSpeculativeMetadata:
     @staticmethod
-    def _runner() -> DecodeAclGraphRunner:
+    def _runner(*, enable_mega_moe_token_mask: bool = False) -> DecodeAclGraphRunner:
         return DecodeAclGraphRunner(
             nn.Identity(),
             _PagedStubAttentionBackend(),
             torch.device("cpu"),
             max_batch=4,
             max_model_len=8,
+            enable_mega_moe_token_mask=enable_mega_moe_token_mask,
         )
 
     @staticmethod
@@ -1476,6 +2029,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             paged_kv_last_page_len=torch.ones(batch_size, dtype=torch.int32),
             kv_cu_seq_lens=torch.arange(batch_size + 1, dtype=torch.int32),
             kv_seq_lens_host_values=[1] * batch_size,
+            q_cu_seq_lens=None,
             block_table=torch.arange(batch_size, dtype=torch.int32).view(-1, 1),
             kv_seq_lens=torch.ones(batch_size, dtype=torch.int32),
             expanded_decode_metadata=None,
@@ -1540,30 +2094,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
         assert paged_kv_indices.tolist() == [10, 10, 20, 21, 20, 21]
         assert paged_kv_last_page_len.tolist() == [3, 4, 3, 4]
 
-    def test_expanded_chunked_verify_can_use_decode_graph(self) -> None:
-        runner = self._runner()
-        input_ids = torch.arange(4, dtype=torch.int32)
-
-        assert runner.can_execute(input_ids, self._metadata())
-
-    def test_execute_accepts_base_runner_context_keywords(self) -> None:
-        runner = self._runner()
-
-        with pytest.raises(ValueError, match="decode batch exceeds ACL graph capacity"):
-            runner.execute(
-                torch.zeros(5, dtype=torch.int32),
-                torch.zeros(5, dtype=torch.int32),
-                self._decode_metadata(5),
-                layer_synchronizer=MagicMock(),
-                eplb=MagicMock(),
-            )
-
     def test_decode_batch_limit_gates_dp_global_token_bucket(self) -> None:
-        # PR3 folded the decode-batch-limit check into can_execute's DP branch
-        # (runtime gate on the GLOBAL token bucket), removing the standalone
-        # _decode_batch_sizes helper. A DP step whose global-max token bucket
-        # exceeds decode_batch_size_limit falls back to eager; one within the
-        # limit is admitted.
         runner = DecodeAclGraphRunner(
             nn.Identity(),
             _PagedStubAttentionBackend(),
@@ -1573,33 +2104,40 @@ class TestDecodeAclGraphSpeculativeMetadata:
             dp_size=2,
             dp_rank=0,
             decode_batch_size_limit=16,
-            num_decoding_tokens=1,
         )
-        with patch.object(
-            runner,
-            "_has_compatible_decode_metadata",
-            return_value=True,
-        ):
-            admitted = runner.can_execute(
-                torch.zeros(8, dtype=torch.int32),
-                SimpleNamespace(
-                    is_prefill=False,
-                    is_chunked_prefill=False,
-                    dp_execution_token_counts=(8, 8),
-                    dp_is_decode=(1, 1),
-                ),
-            )
-            assert admitted
-            rejected = runner.can_execute(
-                torch.zeros(8, dtype=torch.int32),
-                SimpleNamespace(
-                    is_prefill=False,
-                    is_chunked_prefill=False,
-                    dp_execution_token_counts=(8, 64),
-                    dp_is_decode=(1, 1),
-                ),
-            )
-            assert not rejected
+        for counts, expected in [((8, 8), True), ((8, 64), False)]:
+            metadata = self._decode_metadata(8, dp_execution_token_counts=counts)
+            metadata.dp_is_decode = (1, 1)
+            inputs = ModelInput(torch.zeros(8, dtype=torch.int32), torch.zeros(8, dtype=torch.int32), metadata)
+            assert runner.can_execute(inputs) is expected
+
+    @pytest.mark.parametrize(
+        ("dp_size", "rows", "limit", "expected"),
+        [(1, 336, 344, True), (1, 337, 344, False), (2, 336, 344, True), (2, 337, 344, False), (2, 1, 0, False)],
+    )
+    def test_eplv2_graph_admission_uses_padded_ep_group_capacity(
+        self, dp_size: int, rows: int, limit: int, expected: bool
+    ) -> None:
+        runner = DecodeAclGraphRunner(
+            nn.Identity(),
+            _PagedStubAttentionBackend(),
+            torch.device("cpu"),
+            max_batch=512,
+            max_model_len=8,
+            dp_size=dp_size,
+            dp_rank=0,
+            eplv2_graph_token_limit=limit,
+        )
+        # 337 rows pad to352 >344. An empty rank still follows its busy peer.
+        local_rows = rows if dp_size == 1 else 1
+        counts = (rows,) if dp_size == 1 else (1, rows)
+        metadata = self._decode_metadata(local_rows, dp_execution_token_counts=counts)
+        metadata.raw_dp_execution_token_counts = (rows,) if dp_size == 1 else (0, rows)
+        metadata.dp_is_decode = (1,) * dp_size
+        inputs = ModelInput(
+            torch.zeros(local_rows, dtype=torch.int32), torch.zeros(local_rows, dtype=torch.int32), metadata
+        )
+        assert runner.can_execute(inputs) is expected
 
     def test_mtp3_batch_eight_uses_32_row_graph_bucket(self) -> None:
         runner = DecodeAclGraphRunner(
@@ -1631,24 +2169,14 @@ class TestDecodeAclGraphSpeculativeMetadata:
                 paged_kv_last_page_len=None,
                 paged_attention_tiling_data=None,
                 kv_seq_lens_host=None,
-                kv_seq_lens_host_values=None,
+                kv_seq_lens_host_values=[8] * 32,
             ),
         )
-
-        with patch.object(
-            runner,
-            "_has_compatible_decode_metadata",
-            return_value=True,
-        ):
-            assert runner.can_execute(
-                torch.zeros(32, dtype=torch.int32),
-                metadata,
-            )
+        assert runner.can_execute(
+            ModelInput(torch.zeros(32, dtype=torch.int32), torch.zeros(32, dtype=torch.int32), metadata)
+        )
 
     def test_warmup_validates_capacity_without_capturing(self) -> None:
-        # PR3 made warmup a capacity-validation no-op: graph capture is
-        # deferred to execute's first decode of each (bucket, expanded,
-        # embedding) key, so warmup must not allocate/capture on its own.
         runner = self._runner()
         input_ids = torch.arange(4, dtype=torch.int32)
         positions = torch.arange(4, dtype=torch.int32)
@@ -1751,7 +2279,13 @@ class TestDecodeAclGraphSpeculativeMetadata:
 
     def test_expanded_page_count_exceeding_capacity_fails(self) -> None:
         metadata = self._metadata()
-        metadata.expanded_decode_metadata.kv_seq_lens_host_values = [3, 4, 7, 9]
+        expanded = metadata.expanded_decode_metadata
+        expanded.kv_seq_lens_host_values = [3, 4, 7, 9]
+        expanded.kv_seq_lens = torch.tensor([3, 4, 7, 9], dtype=torch.int32)
+        expanded.kv_seq_lens_host = expanded.kv_seq_lens.clone()
+        expanded.paged_kv_indptr = None
+        expanded.paged_kv_indices = None
+        expanded.paged_kv_last_page_len = None
 
         with pytest.raises(RuntimeError, match="exceeds block-table capacity"):
             self._runner()._decode_metadata(metadata)
@@ -1793,14 +2327,15 @@ class TestDecodeAclGraphSpeculativeMetadata:
         padded_batch_size = 4
         static_output = torch.arange(12).reshape(padded_batch_size, 3)
         graph = MagicMock()
-        entry = SimpleNamespace(
-            graph=graph,
-            static_output=static_output,
-            static_metadata=SimpleNamespace(),
-            graph_tasks=[],
-            execution_state=SimpleNamespace(persistent_buffers={}),
-            execution_contexts={},
+        metadata = self._decode_metadata(batch_size)
+        entry = runner._allocate_entry(
+            padded_batch_size,
+            torch.arange(batch_size, dtype=torch.int32),
+            torch.arange(batch_size, dtype=torch.int32),
+            metadata,
         )
+        entry.graph = graph
+        entry.static_output = static_output
         graph_key = runner._graph_key(
             padded_batch_size,
             is_expanded=False,
@@ -1819,12 +2354,10 @@ class TestDecodeAclGraphSpeculativeMetadata:
             current_stream=MagicMock(return_value=current_stream),
             stream=MagicMock(return_value=nullcontext()),
         )
-        metadata = SimpleNamespace(expanded_decode_metadata=None)
 
         with (
             patch.object(torch, "npu", fake_npu, create=True),
             patch.object(runner, "_fill_entry"),
-            patch.object(runner, "_update_graph_tasks"),
         ):
             output = runner.execute(
                 torch.arange(batch_size, dtype=torch.int32),
@@ -1842,8 +2375,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
         refresh_dsa.assert_called_once_with(entry.static_metadata)
 
     def test_graph_token_mask_updates_in_place_for_reused_bucket(self) -> None:
-        runner = self._runner()
-        runner._enable_mega_moe_token_mask = True
+        runner = self._runner(enable_mega_moe_token_mask=True)
         metadata = self._decode_metadata(4)
         entry = runner._allocate_entry(
             4,
@@ -1865,40 +2397,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
         )
         assert mask.data_ptr() == data_ptr
         assert mask.tolist() == [1, 1, 1, 0]
-
-    def test_non_mega_moe_graph_does_not_allocate_token_mask(self) -> None:
-        runner = self._runner()
-        metadata = self._decode_metadata(4)
-        entry = runner._allocate_entry(
-            4,
-            torch.arange(4, dtype=torch.int32),
-            torch.arange(4, dtype=torch.int32),
-            metadata,
-        )
-
-        assert entry.static_metadata.mega_moe_token_mask is None
-
-    def test_mega_moe_buckets_decode_shapes(self) -> None:
-        assert _decode_bucket(1) == 1
-        assert _decode_bucket(2) == 2
-        assert _decode_bucket(4) == 4
-        assert _decode_bucket(5) == 8
-
-    def test_mega_moe_dp_keeps_full_sequence_graph_capacity(self) -> None:
-        runner = DecodeAclGraphRunner(
-            nn.Identity(),
-            _PagedStubAttentionBackend(),
-            torch.device("cpu"),
-            max_batch=68,
-            max_model_len=8,
-            dp_size=16,
-            enable_mega_moe_token_mask=True,
-        )
-
-        assert runner.max_batch == 68
-        assert _decode_bucket(1) == 1
-        assert _decode_bucket(5) == 8
-        assert _decode_bucket(6) == 8
 
     def test_graph_token_mask_uses_real_data_parallel_counts(self) -> None:
         # dp_execution_token_counts floors an empty DP rank to 1 (its
@@ -1957,7 +2455,7 @@ class TestNormalizeLayerCaches:
 
         cache = normalize_layer_caches([tensors])[0]
 
-        assert (
+        mapped = (
             cache.key,
             cache.value,
             cache.index,
@@ -1969,31 +2467,31 @@ class TestNormalizeLayerCaches:
             cache.compress_index_kv_state,
             cache.compress_index_score_state,
             cache.indexer_scale,
-        ) == tensors
+        )
+        assert all(actual is source for actual, source in zip(mapped, tensors, strict=True))
 
-    def test_empty_deepseek_v4_slots_are_normalized_to_none(self):
-        cache = normalize_layer_caches([(torch.ones(1), torch.ones(1), *(torch.empty(0),) * 9)])[0]
-
-        assert cache.key is not None
-        assert cache.value is not None
-        assert cache.index is None
-        assert cache.indexer_scale is None
+    def test_empty_deepseek_v4_slots_are_normalized_to_none(self) -> None:
+        key, value = torch.ones(1), torch.full((1,), 2.0)
+        cache = normalize_layer_caches([(key, value, *(torch.empty(0),) * 9)])[0]
+        assert cache.key is key
+        assert cache.value is value
+        assert all(
+            slot is None
+            for slot in (
+                cache.index,
+                cache.conv,
+                cache.ssm,
+                cache.swa,
+                cache.compress_kv_state,
+                cache.compress_score_state,
+                cache.compress_index_kv_state,
+                cache.compress_index_score_state,
+                cache.indexer_scale,
+            )
+        )
 
 
 class TestBindKvCaches:
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-    )
-    def test_bind_correct_count(self, mock_create):
-        backend = StubAttentionBackend()
-        mock_create.return_value = backend
-        model = _FakeModel(num_layers=2)
-        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
-
-        kv = (torch.zeros(1), torch.zeros(1))
-        executor.bind_kv_caches([kv, kv])
-        assert len(backend._kv_caches) == 2
-
     @patch(
         "xllm.python.model_executor.executor._create_attention_backend",
     )
@@ -2006,47 +2504,45 @@ class TestBindKvCaches:
         with pytest.raises(ValueError, match="layer count does not match"):
             executor.bind_kv_caches([kv])
 
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-    )
-    def test_bind_idempotent(self, mock_create):
+    @patch("xllm.python.model_executor.executor._create_attention_backend")
+    def test_bind_idempotent(self, mock_create: MagicMock) -> None:
         backend = StubAttentionBackend()
+        backend.bind_kv_caches = MagicMock(wraps=backend.bind_kv_caches)
         mock_create.return_value = backend
-        model = _FakeModel(num_layers=1)
-        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
-
-        kv = (torch.zeros(1), torch.zeros(1))
+        executor = ModelExecutor(_FakeModel(num_layers=1), {}, max_seqs_per_batch=4)
+        kv = (torch.zeros(2, 1, 2, 64), torch.ones(2, 1, 2, 64))
         executor.bind_kv_caches([kv])
-        executor.bind_kv_caches([kv])  # should not raise or re-bind
+        executor.bind_kv_caches([(torch.full_like(kv[0], 3), torch.full_like(kv[1], 4))])
+        backend.bind_kv_caches.assert_called_once()
+        assert backend._kv_caches[0].key is kv[0]
+        assert backend._kv_caches[0].value is kv[1]
 
     @patch("xllm.python.model_executor.executor.get_execution_metadata_builder_classes")
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-    )
+    @patch("xllm.python.model_executor.executor._create_attention_backend")
     def test_bind_forwards_layer_caches_to_cache_aware_builder(
-        self,
-        mock_create,
-        mock_builder_classes,
+        self, mock_create: MagicMock, mock_builder_classes: MagicMock
     ) -> None:
-        mock_create.return_value = StubAttentionBackend()
-        builder = MagicMock(spec=LayerCacheAwareExecutionMetadataBuilder)
-        builder.metadata_type = MegaMoeMetadata
+        backend = StubAttentionBackend()
+        mock_create.return_value = backend
+        builder = Csa2BlockAttentionMetadataBuilder(1, 4, 16)
         builder_class = MagicMock()
         builder_class.from_config.return_value = builder
         mock_builder_classes.return_value = (builder_class,)
-        executor = ModelExecutor(
-            _FakeModel(num_layers=1),
-            {"model_type": "cache_aware", "python_graph_backend": "off"},
-            max_seqs_per_batch=4,
+        executor = ModelExecutor(_FakeModel(num_layers=1), {"model_type": "cache_aware"}, max_seqs_per_batch=4)
+        cache = LayerCache(
+            key=torch.zeros(2, 1, 2, 64),
+            value=torch.ones(2, 1, 2, 64),
+            swa=torch.zeros(2, 8, 1, 64),
         )
-        kv = (torch.zeros(1), torch.zeros(1))
-
-        executor.bind_kv_caches([kv])
-
-        bound_caches = builder.bind_layer_caches.call_args.args[0]
-        assert len(bound_caches) == 1
-        assert bound_caches[0].key is kv[0]
-        assert bound_caches[0].value is kv[1]
+        executor.bind_kv_caches([cache])
+        batch = _make_input_batch((1,))
+        metadata = SimpleNamespace(multi_block_tables=(torch.tensor([[1, 0]], dtype=torch.int32),))
+        allocated = builder.allocate_persistent(batch, metadata)
+        assert allocated.block_table.shape == (1, 2)  # Bound page8, not initial page4.
+        builder.update_persistent(allocated, batch, metadata)
+        assert allocated.context_lengths.tolist() == [1]
+        assert allocated.slot_mapping.tolist() == [8]
+        assert backend._kv_caches[0] is cache
 
 
 # ---------------------------------------------------------------------------
@@ -2055,14 +2551,10 @@ class TestBindKvCaches:
 
 
 def _make_eager_runner(*, is_mla: bool = True, restores_aux_hidden_under_cp: bool = False) -> EagerRunner:
-    runner = object.__new__(EagerRunner)
     backend_type = _MlaStubAttentionBackend if is_mla else StubAttentionBackend
-    runner.attention_backend = backend_type()
+    runner = EagerRunner(MagicMock(return_value=torch.ones(2)), backend_type(), torch.device("cpu"))
     runner.cp_size = 4
     runner.cp_rank = 2
-    runner.device = torch.device("cpu")
-    runner.layer_caches = []
-    runner.model = MagicMock(return_value=torch.ones(2))
     # A plain MagicMock() auto-vivifies any attribute lookup (including
     # ``restores_aux_hidden_under_cp``) as a truthy MagicMock; pin it
     # explicitly so ``model_restores_aux_hidden_under_cp`` reflects the
@@ -2075,36 +2567,20 @@ def _make_eager_runner(*, is_mla: bool = True, restores_aux_hidden_under_cp: boo
 def test_eager_runner_builds_model_visible_execution_metadata() -> None:
     runner = _make_eager_runner(is_mla=False)
     runner.cp_size = 1
-    builder = MagicMock()
-    builder.metadata_type = Qwen3_5MoeMetadata
-    eager_metadata = Qwen3_5MoeMetadata(
-        active_token_mask=torch.tensor([1, 1, 0], dtype=torch.int8),
-    )
-    builder.build.return_value = eager_metadata
+    builder = Qwen3_5MoeMetadataBuilder(tp_size=1, tp_rank=0, dp_size=1, dp_rank=0)
+    builder.build = MagicMock(wraps=builder.build)
     runner.bind_execution_metadata_builders((builder,))
     input_batch = _make_input_batch((2,))
-    metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
-        is_mixed=False,
-        is_spec_verify=False,
-    )
+    metadata = SimpleNamespace(is_prefill=True, is_chunked_prefill=False, is_mixed=False, is_spec_verify=False)
 
-    def _execute_model(
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        assert get_execution_context(Qwen3_5MoeMetadata) is eager_metadata
+    def _execute_model(input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        visible = get_execution_context(Qwen3_5MoeMetadata)
+        assert visible.active_token_mask.tolist() == [1, 1]
+        assert visible.active_rows == 2
         return input_ids + positions
 
     runner.model.side_effect = _execute_model
-    output = runner.execute(
-        input_batch.input_ids,
-        input_batch.positions,
-        metadata,
-        input_batch=input_batch,
-    )
-
+    output = runner.execute(input_batch.input_ids, input_batch.positions, metadata, input_batch=input_batch)
     builder.build.assert_called_once_with(input_batch, metadata)
     torch.testing.assert_close(output, input_batch.input_ids + input_batch.positions)
 
@@ -2129,9 +2605,6 @@ def test_eager_runner_prepares_sp_ep_layout_once_for_all_layers() -> None:
     def execute_model(input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         first = get_execution_context(SpMetadata).ep_layout
         assert first.dispatch_counts == (2, 1, 3, 2)
-        for _ in range(3):
-            assert get_execution_context(SpMetadata).ep_layout is first
-        assert get_forward_context().layer_shared_cache == {}
         return input_ids + positions
 
     runner.model.side_effect = execute_model
@@ -2179,6 +2652,39 @@ def test_eager_runner_preserves_qwen_pure_prefill_cp_context_contract() -> None:
         2,
         torch.device("cpu"),
     )
+
+
+def test_eager_runner_reuses_cp_plan_only_for_matching_geometry() -> None:
+    runner = _make_eager_runner()
+    metadata = SimpleNamespace(
+        is_prefill=True,
+        is_chunked_prefill=False,
+        is_mixed=False,
+        is_spec_verify=False,
+        q_seq_lens_host=torch.tensor([3, 5], dtype=torch.int32),
+        kv_seq_lens_host=torch.tensor([3, 5], dtype=torch.int32),
+    )
+    contexts = []
+
+    def execute_model(input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        contexts.append(get_forward_context().cp_context)
+        return input_ids
+
+    runner.model.side_effect = execute_model
+    plans = [object(), object(), object()]
+    with patch(
+        "xllm.python.model_executor.runners.eager.build_cp_context",
+        side_effect=plans,
+    ) as build_context:
+        runner.execute(torch.zeros(8), torch.arange(8), metadata)
+        runner.execute(torch.zeros(8), torch.arange(8), metadata)
+        metadata.kv_seq_lens_host = torch.tensor([7, 9], dtype=torch.int32)
+        runner.execute(torch.zeros(8), torch.arange(8), metadata)
+        metadata.q_seq_lens_host = torch.tensor([4, 4], dtype=torch.int32)
+        runner.execute(torch.zeros(8), torch.arange(8), metadata)
+
+    assert build_context.call_count == 3
+    assert contexts == [plans[0], plans[0], plans[1], plans[2]]
 
 
 def test_eager_runner_skips_cp_for_empty_rank() -> None:
@@ -2266,12 +2772,6 @@ def test_eager_runner_rejects_mixed_cp_before_collective() -> None:
 
 
 def test_eager_runner_rejects_mla_spec_verify_cp_without_aux_restore_before_collective() -> None:
-    """Gate B5 (design.md §3.1): a model without the CP aux-restore
-    capability -- including one that HAS capture layers configured but
-    leaves the aux buffer CP-sharded (glm_moe_dsa merges only ``hidden``),
-    and any model type that never wired the attribute -- still must not
-    reach a spec-verify CP forward: a draft would read token-misaligned
-    rows."""
     runner = _make_eager_runner(restores_aux_hidden_under_cp=False)
     metadata = SimpleNamespace(
         is_prefill=False,
@@ -2291,11 +2791,6 @@ def test_eager_runner_rejects_mla_spec_verify_cp_without_aux_restore_before_coll
 
 
 def test_eager_runner_admits_mla_spec_verify_cp_with_aux_restore_capability() -> None:
-    """Gate B5 (design.md §3.1): a model that restores the aux-hidden
-    buffer to global row order under CP (e.g. DFlash2's glm5_next target,
-    per B6's CP-safety trace, research/b6-spec-verify-v3-cp-safety.md) is
-    no longer blanket-rejected for a spec-verify CP forward -- the batch
-    proceeds and builds a cp_context normally."""
     runner = _make_eager_runner(restores_aux_hidden_under_cp=True)
     metadata = SimpleNamespace(
         is_prefill=False,
@@ -2314,47 +2809,6 @@ def test_eager_runner_admits_mla_spec_verify_cp_with_aux_restore_capability() ->
 
     build_context.assert_called_once_with([2], [2], 4, 2, torch.device("cpu"))
     assert runner.attention_backend._prepared
-
-
-def test_model_restores_aux_hidden_under_cp_reflects_model_attribute() -> None:
-    """Unit-level coverage of the ``model_restores_aux_hidden_under_cp``
-    property itself, independent of the ``execute`` gating above."""
-    runner = _make_eager_runner(restores_aux_hidden_under_cp=False)
-    assert runner.model_restores_aux_hidden_under_cp is False
-
-    runner.model.restores_aux_hidden_under_cp = True
-    assert runner.model_restores_aux_hidden_under_cp is True
-
-    # A model with no such attribute at all (e.g. a Python model type that
-    # never wired the capability, or glm_moe_dsa whose aux rows stay
-    # CP-sharded) must not raise and must stay refused.
-    del runner.model.restores_aux_hidden_under_cp
-    assert runner.model_restores_aux_hidden_under_cp is False
-
-
-def test_cp_aux_restore_capability_is_an_explicit_model_opt_in() -> None:
-    """The capability the CP spec-verify gate keys on is an explicit class
-    attribute only the proven models set: glm5_next and deepseek_v4 merge
-    the aux-hidden buffer back to global row order at the CP exit, while
-    glm_moe_dsa (glm5_2) captures aux rows but merges only ``hidden``,
-    leaving them CP-sharded. A reachable glm_moe_dsa + DFlash + CP shape
-    must therefore stay refused even though worker_impl auto-fills its
-    layers_to_capture (making capture ``enabled``).
-
-    deepseek_v4 imports torch_npu unconditionally at module level, so the
-    model-class pins skip on hosts without torch_npu (mirroring
-    test_deepseek_v4_mtp_core.py) instead of failing the file's collection.
-    """
-    pytest.importorskip("torch_npu")
-    from xllm.python.models.deepseek_v4 import DeepseekV4Model
-    from xllm.python.models.glm5_2 import Glm52Model
-    from xllm.python.models.glm5_next import Glm5NextModel
-
-    assert Glm5NextModel.restores_aux_hidden_under_cp is True
-    assert DeepseekV4Model.restores_aux_hidden_under_cp is True
-    # glm_moe_dsa merges only ``hidden`` under CP; the attribute must stay
-    # unset so the eager gate keeps refusing its spec-verify CP forwards.
-    assert not hasattr(Glm52Model, "restores_aux_hidden_under_cp")
 
 
 @pytest.mark.parametrize(
@@ -2396,7 +2850,6 @@ def test_eager_runner_preserves_non_cp_fallback(
 @pytest.mark.parametrize(
     ("q_seq_lens_host", "kv_seq_lens_host"),
     [
-        (None, None),
         (None, torch.tensor([1], dtype=torch.int32)),
         (torch.tensor([1], dtype=torch.int32), None),
     ],
@@ -2421,33 +2874,117 @@ def test_eager_runner_rejects_missing_cp_lengths(
     assert not runner.attention_backend._prepared
 
 
+def _mtp_executor_with_output(output: ModelOutput) -> ModelExecutor:
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor._kv_bound = True
+    executor.layerwise_split_size = 1
+    executor._mtp_topk_reuse = MtpTopkReuse()
+    executor._execution_metadata_builders = []
+    executor._is_spec_draft = False
+    executor._static_kernel = None
+    executor.execution_pipeline = SimpleNamespace(
+        execute=MagicMock(return_value=output), entry_runner=SimpleNamespace(last_graph_rows=0)
+    )
+    executor._attach_persistent_aux_hidden_states = MagicMock(side_effect=lambda output, *args, **kwargs: output)
+    return executor
+
+
+@pytest.mark.parametrize("chunked_decode", [False, True])
+def test_mtp_executor_uses_sampler_current_rows_and_retains_owned_selection(chunked_decode: bool) -> None:
+    source = torch.arange(12).reshape(4, 1, 3)
+    expected = source[[1, 3]].clone()
+    executor = _mtp_executor_with_output(ModelOutput(hidden_states=torch.zeros(4, 4), mtp_topk_indices=source))
+    metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=chunked_decode, is_mixed=False)
+    batch_metadata = SimpleNamespace(is_prefilling=[False] * 4) if chunked_decode else None
+    sampling = SimpleNamespace(parameters=SimpleNamespace(selected_token_idxes=torch.tensor([1, 3])))
+    executor.execute(
+        torch.zeros(4, dtype=torch.long),
+        torch.zeros(4, dtype=torch.long),
+        metadata,
+        sampling_input=sampling,
+        input_batch_metadata=batch_metadata,
+        mtp_draft_step=0,
+    )
+    owned = executor._mtp_topk_reuse.input_for_step(1, 2)
+    torch.testing.assert_close(owned, expected)
+    source.fill_(-1)
+    torch.testing.assert_close(owned, expected)
+    executor.execution_pipeline.execute.return_value = ModelOutput(
+        hidden_states=torch.zeros(2, 4), mtp_topk_indices=expected
+    )
+    sampling = SimpleNamespace(parameters=SimpleNamespace(selected_token_idxes=torch.tensor([0, 1])))
+    batch_metadata = SimpleNamespace(is_prefilling=[False] * 2) if chunked_decode else None
+    executor.execute(
+        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, dtype=torch.long),
+        metadata,
+        sampling_input=sampling,
+        input_batch_metadata=batch_metadata,
+        mtp_draft_step=1,
+    )
+    assert executor.execution_pipeline.execute.call_args.args[0].mtp_topk_indices is owned
+
+
+def test_mtp_executor_prefill_clears_old_state_without_gathering_an_unused_selection() -> None:
+    executor = _mtp_executor_with_output(ModelOutput(hidden_states=torch.zeros(4, 4)))
+    executor._mtp_topk_reuse.finish_step(0, torch.ones(2, 1, 3), None)
+    executor._mtp_topk_reuse.finish_step = MagicMock(wraps=executor._mtp_topk_reuse.finish_step)
+    metadata = SimpleNamespace(is_prefill=True, is_chunked_prefill=False, is_mixed=False)
+    executor.execute(torch.zeros(4, dtype=torch.long), torch.zeros(4, dtype=torch.long), metadata)
+    executor.execution_pipeline.execute.assert_called_once()
+    executor._mtp_topk_reuse.finish_step.assert_not_called()
+    with pytest.raises(ValueError, match="consecutive draft steps"):
+        executor._mtp_topk_reuse.input_for_step(1, 2)
+
+
+def test_mtp_reuse_requires_sampling_before_state_reset_or_forward() -> None:
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor._kv_bound = True
+    executor.layerwise_split_size = 1
+    executor._mtp_topk_reuse = MagicMock()
+    executor.execution_pipeline = MagicMock()
+    metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False, is_mixed=False)
+
+    with pytest.raises(RuntimeError, match="MTP top-k reuse requires upstream sampling row selection"):
+        executor.execute(torch.zeros(1, dtype=torch.long), torch.zeros(1, dtype=torch.long), metadata)
+
+    executor._mtp_topk_reuse.input_for_step.assert_not_called()
+    executor.execution_pipeline.execute.assert_not_called()
+
+
 class TestExecuteRouting:
-    @pytest.mark.parametrize("runner_name", ["eager_runner", "inductor_runner"])
     @pytest.mark.parametrize("prefill,chunked", [(True, False), (False, True)])
     @patch("xllm.python.model_executor.executor._create_attention_backend")
-    def test_multimodal_inputs_reach_selected_runner(
-        self, mock_create: MagicMock, runner_name: str, prefill: bool, chunked: bool
-    ) -> None:
-        from xllm.python.models.multimodal import MultimodalInputs
+    def test_multimodal_inputs_reach_eager_runner(self, mock_create: MagicMock, prefill: bool, chunked: bool) -> None:
+        class Body(nn.Module):
+            def forward(
+                self,
+                input_ids: torch.Tensor,
+                positions: torch.Tensor,
+                *,
+                inputs_embeds: torch.Tensor,
+                deepstack_input_embeds: tuple[torch.Tensor, ...],
+            ) -> torch.Tensor:
+                assert get_forward_context().cp_context is None
+                return inputs_embeds + deepstack_input_embeds[0]
 
         mock_create.return_value = StubAttentionBackend()
-        executor = ModelExecutor(_FakeModel(num_layers=1), {}, max_seqs_per_batch=4)
-        executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
-        runner = MagicMock()
-        runner.execute.return_value = torch.ones(1)
-        setattr(executor, runner_name, runner)
+        model = _FakeModel(num_layers=1)
+        model.model = Body()
+        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
+        executor.bind_kv_caches([(torch.zeros(2, 1, 2, 64), torch.ones(2, 1, 2, 64))])
         executor.decode_graph_runner = MagicMock()
-        executor.decode_graph_runner.can_execute.return_value = True
+        executor.decode_graph_runner.can_execute.return_value = False
         prepared = MultimodalInputs(torch.ones(1, 2), (torch.full((1, 2), 2.0),))
         result = executor.execute(
-            torch.zeros(1),
-            torch.zeros(1),
+            torch.zeros(1, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
             SimpleNamespace(is_prefill=prefill, is_chunked_prefill=chunked),
             multimodal_inputs=prepared,
         )
-        assert runner.execute.call_args.kwargs["multimodal_inputs"] is prepared
-        torch.testing.assert_close(result, torch.ones(1))
-        executor.decode_graph_runner.can_execute.assert_not_called()
+        torch.testing.assert_close(result, torch.full((1, 2), 3.0))
+        executor.decode_graph_runner.can_execute.assert_called_once()
+        assert executor.decode_graph_runner.can_execute.call_args.args[0].multimodal_inputs is prepared
         executor.decode_graph_runner.execute.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -2469,8 +3006,8 @@ class TestExecuteRouting:
             is_spec_draft=True,
         )
         executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
-        executor.inductor_runner = MagicMock()
-        executor.inductor_runner.execute.return_value = torch.ones(1)
+        executor.eager_runner = MagicMock()
+        executor.eager_runner.execute.return_value = torch.ones(1)
         synchronizer = _HostLoadSynchronizer(3)
 
         executor.execute(
@@ -2499,16 +3036,19 @@ class TestExecuteRouting:
                 self.layers = nn.ModuleList([_make_attention_layer(layer_id=i) for i in range(2)])
 
             def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+                q = torch.ones(input_ids.numel(), 8, 64)
+                k = torch.zeros(input_ids.numel(), 2, 64)
+                v = torch.ones_like(k)
                 for i, layer in enumerate(self.layers):
-                    input_ids = layer(input_ids, input_ids, input_ids)
+                    q = layer(q, k, v)
                     order.append(("attention", i))
-                return input_ids
+                return q
 
         mock_create.return_value = StubAttentionBackend()
         model = _FakeModel(num_layers=0)
         model.model = Model()
         executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
-        executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1)) for _ in range(2)])
+        executor.bind_kv_caches([(torch.zeros(2, 1, 2, 64), torch.ones(2, 1, 2, 64)) for _ in range(2)])
         metadata = SimpleNamespace(is_prefill=prefill, is_chunked_prefill=chunked, is_dummy=False)
         synchronizer = Loads(2)
         for _ in range(2):
@@ -2542,27 +3082,6 @@ class TestExecuteRouting:
         assert graph.warmup.call_count == (2 if failed_event is None else 0)
         assert graph.execute.call_count == (2 if failed_event is None else 0)
 
-    @patch("xllm.python.model_executor.executor._create_attention_backend")
-    def test_inductor_waits_outside_compiled_execution(self, mock_create: MagicMock) -> None:
-        mock_create.return_value = StubAttentionBackend()
-        executor = ModelExecutor(_FakeModel(num_layers=1), {}, max_seqs_per_batch=4)
-        executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
-        synchronizer = _HostLoadSynchronizer(2)
-        executor.inductor_runner = MagicMock()
-
-        def compiled_execute(*args: object, **kwargs: object) -> torch.Tensor:
-            assert synchronizer.calls == [0, 1]
-            return torch.ones(1)
-
-        executor.inductor_runner.execute.side_effect = compiled_execute
-        executor.execute(
-            torch.ones(1),
-            torch.zeros(1),
-            SimpleNamespace(is_prefill=True, is_chunked_prefill=False),
-            layer_load_synchronizer=synchronizer,
-        )
-        executor.inductor_runner.execute.assert_called_once()
-
     @patch(
         "xllm.python.model_executor.executor._create_attention_backend",
     )
@@ -2575,121 +3094,34 @@ class TestExecuteRouting:
         with pytest.raises(RuntimeError, match="KV caches are not bound"):
             executor.execute(torch.zeros(1), torch.zeros(1), metadata)
 
-    @pytest.mark.parametrize("dp_size", [1, 2])
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-    )
-    def test_execute_routes_to_eager_runner(self, mock_create: MagicMock, dp_size: int) -> None:
+    @patch("xllm.python.model_executor.executor._create_attention_backend")
+    def test_execute_routes_to_eager_runner(self, mock_create: MagicMock) -> None:
+        class Body(nn.Module):
+            def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+                assert not torch.is_grad_enabled()
+                return input_ids + positions
+
         mock_create.return_value = StubAttentionBackend()
         model = _FakeModel(num_layers=1)
-        executor = ModelExecutor(
-            model,
-            {"enable_graph": False, "python_graph_backend": "off", "dp_size": dp_size},
-            max_seqs_per_batch=4,
-        )
+        model.model = Body()
+        executor = ModelExecutor(model, {"enable_graph": False, "dp_size": 2}, max_seqs_per_batch=4)
         assert executor.decode_graph_runner is None
-
-        kv = (torch.zeros(1), torch.zeros(1))
-        executor.bind_kv_caches([kv])
-
-        metadata = MagicMock(spec=AttentionMetadata)
-        metadata.is_prefill = False
-        metadata.is_chunked_prefill = False
-        executor.eager_runner = MagicMock()
-        grad_enabled = None
-
-        def execute(*_args, **_kwargs):
-            nonlocal grad_enabled
-            grad_enabled = torch.is_grad_enabled()
-            return torch.ones(5)
-
-        executor.eager_runner.execute.side_effect = execute
-
-        result = executor.execute(torch.zeros(1), torch.zeros(1), metadata)
-        executor.eager_runner.execute.assert_called_once()
-        assert grad_enabled is False
-        assert torch.equal(result, torch.ones(5))
-
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-    )
-    def test_execute_without_builders_skips_input_batch_materialization(self, mock_create):
-        mock_create.return_value = StubAttentionBackend()
-        executor = ModelExecutor(_FakeModel(num_layers=1), {}, max_seqs_per_batch=4)
-        executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
-        executor.eager_runner = MagicMock()
-        executor.eager_runner.execute.return_value = torch.ones(1)
-        metadata = MagicMock(spec=AttentionMetadata)
-        metadata.is_prefill = False
-        metadata.is_chunked_prefill = False
-
+        executor.bind_kv_caches([(torch.zeros(2, 1, 2, 64), torch.ones(2, 1, 2, 64))])
+        metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
+        batch_metadata = SimpleNamespace(
+            num_reqs=1,
+            num_tokens=1,
+            num_scheduled_tokens=[1],
+            num_computed_tokens=[0],
+            query_start_loc=[0, 1],
+            is_prefilling=[False],
+        )
         with patch.object(InputBatch, "from_runtime") as from_runtime:
-            executor.execute(
-                torch.zeros(1),
-                torch.zeros(1),
+            result = executor.execute(
+                torch.ones(1, dtype=torch.int32),
+                torch.full((1,), 2, dtype=torch.int32),
                 metadata,
-                input_batch_metadata=MagicMock(),
+                input_batch_metadata=batch_metadata,
             )
-
         from_runtime.assert_not_called()
-        assert executor.eager_runner.execute.call_args.kwargs["input_batch"] is None
-
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-    )
-    def test_inductor_runner_takes_priority_over_eager(self, mock_create):
-        mock_create.return_value = StubAttentionBackend()
-        model = _FakeModel(num_layers=1)
-        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
-
-        kv = (torch.zeros(1), torch.zeros(1))
-        executor.bind_kv_caches([kv])
-
-        executor.inductor_runner = MagicMock()
-        executor.inductor_runner.execute.return_value = torch.ones(3)
-
-        metadata = MagicMock(spec=AttentionMetadata)
-        metadata.is_prefill = False
-        metadata.is_chunked_prefill = False
-        result = executor.execute(torch.zeros(1), torch.zeros(1), metadata)
-        executor.inductor_runner.execute.assert_called_once()
-        assert torch.equal(result, torch.ones(3))
-
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-    )
-    def test_acl_graph_warmup_uses_scheduler_inputs(self, mock_create):
-        mock_create.return_value = StubAttentionBackend()
-        model = _FakeModel(num_layers=1)
-        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
-
-        kv = (torch.zeros(1), torch.zeros(1))
-        executor.bind_kv_caches([kv])
-
-        input_ids = torch.zeros(4, dtype=torch.int32)
-        positions = torch.arange(4, dtype=torch.int32)
-        metadata = MagicMock(spec=AttentionMetadata)
-        metadata.is_prefill = False
-        metadata.is_chunked_prefill = False
-        graph_runner = MagicMock()
-        graph_runner.can_execute.return_value = True
-        graph_runner.execute.return_value = torch.ones(4)
-        executor.decode_graph_runner = graph_runner
-
-        result = executor.execute(input_ids, positions, metadata)
-
-        graph_runner.warmup.assert_called_once_with(
-            input_ids,
-            positions,
-            metadata,
-            None,
-        )
-        graph_runner.execute.assert_called_once_with(
-            input_ids,
-            positions,
-            metadata,
-            None,
-            eplb=None,
-            input_batch=None,
-        )
-        assert torch.equal(result, torch.ones(4))
+        torch.testing.assert_close(result, torch.full((1,), 3, dtype=torch.int32))

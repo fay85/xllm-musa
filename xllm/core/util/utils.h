@@ -148,6 +148,7 @@ inline const std::unordered_set<std::string>& mla_model_type_set() {
       "deepseek_v32_mtp",
       "kimi_k2",
       "kimi_k25",
+      "kimi_k3",
       "glm4_moe_lite",
       "glm_moe_dsa",  // glm5 model type
       "glm_moe_dsa_mtp",
@@ -183,6 +184,14 @@ inline constexpr std::string_view kDeepseekV4DSparkModelType =
 inline constexpr std::string_view kDeepseekV41DSparkModelType =
     "deepseek_v41_dspark";
 
+// Python-path V4.1 DSpark draft. The draft body is the checkpoint's
+// mtp.0/1/2 block drafter; the C++ executor implements it as the C++ TORCH
+// model above, while the embedded interpreter implements it as
+// xllm/python/models/deepseek_v41_dspark.py, registered under this name in
+// xllm/python/registry.py. Both names select the same runtime behaviour.
+inline constexpr std::string_view kDeepseekV41DSparkModelType =
+    "deepseek_v41_dspark";
+
 inline bool is_deepseek_v4_dspark_model_type(std::string_view model_type) {
   return model_type == kDeepseekV4DSparkModelType ||
          model_type == kDeepseekV41DSparkModelType;
@@ -194,11 +203,15 @@ inline bool is_deepseek_v41_dspark_model_type(std::string_view model_type) {
 
 inline constexpr std::string_view kDeepseekV4ModelType = "deepseek_v4";
 inline constexpr std::string_view kDeepseekV41ModelType = "deepseek_v41";
+inline constexpr std::string_view kKimiK3ModelType = "kimi_k3";
 
 inline bool is_deepseek_v41_model_type(std::string_view model_type) {
   return model_type == kDeepseekV41ModelType;
 }
 
+// The V4.1 cache-policy family: the target checkpoint and its python-path
+// DSpark draft share the platform index-cache policy (int8 + fp16 per-token
+// scale on NPU), so configuration exemptions must cover both spellings.
 inline bool is_deepseek_v41_family_model_type(std::string_view model_type) {
   return model_type == kDeepseekV41ModelType ||
          model_type == kDeepseekV41DSparkModelType;
@@ -213,6 +226,17 @@ inline bool is_deepseek_v4_model_type(std::string_view model_type) {
          is_deepseek_v4_dspark_model_type(model_type) ||
          is_deepseek_v41_model_type(model_type) ||
          is_target_mtp_model_type(model_type, kDeepseekV4ModelType);
+}
+
+// Semantic contract for DeepSeek-V4 compress ratios shared by the target
+// loader chain (models/llm/deepseek_v4.h) and the DSpark draft config
+// (core/runtime/draft_model_config.cpp): pure SWA is encoded as ratio 0 in
+// V4.1 checkpoints and as ratio 1 in V4, while the C++ DSAttention
+// constructor only accepts {1, 4, 128}. Any consumer that feeds ratios into
+// the C++ V4 attention path must map <= 1 to 1 through this helper; only the
+// python V4.1 draft keeps the checkpoint's raw 0 encoding.
+inline int32_t deepseek_v4_normalize_compress_ratio(int32_t ratio) {
+  return ratio <= 1 ? 1 : ratio;
 }
 
 // Returns whether a model's KV cache can be transferred between different TP

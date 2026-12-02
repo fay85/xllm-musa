@@ -17,18 +17,11 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
-#include <cstdlib>
 #include <optional>
-#include <string>
 #include <tuple>
-#include <unordered_map>
 #include <vector>
 
-#include "core/kernels/musa/gdn_int8_checkpoint.h"
 #include "core/layers/musa/pcp_context.h"
-#include "core/util/env_var.h"
-#include "kernels/musa/attention_runner.h"
 #include "kernels/musa/gdn_ops.h"
 #include "kernels/ops_api.h"
 
@@ -36,67 +29,9 @@ namespace xllm {
 namespace layer {
 
 namespace {
-
-// Spec-verify state indices depend only on the logical state ids and the
-// accepted counts, which are the same for every GDN layer of one forward.
-struct MtpVerifyStateIndicesEntry {
-  uint64_t generation = 0;
-  uint64_t checkpoint_generation = 0;
-  uint64_t base_generation = 0;
-  uint64_t conv_generation = 0;
-  torch::Tensor base_indices;
-  torch::Tensor indices;
-  torch::Tensor checkpoint_indices;
-  torch::Tensor conv_state_indices;
-  torch::Tensor conv_accepted;
-};
-
-struct MtpVerifyForwardContext {
-  bool active = false;
-  const GdnMtpVerifyCache* cache = nullptr;
-  uint64_t generation = 0;
-  std::unordered_map<const GdnMtpVerifyCache*, MtpVerifyStateIndicesEntry>
-      state_indices;
-};
-
-MtpVerifyForwardContext& mtp_verify_forward_context() {
-  static thread_local MtpVerifyForwardContext context;
-  return context;
-}
-
-}  // namespace
-
-GdnMtpVerifyForwardScope::GdnMtpVerifyForwardScope(
-    const GdnMtpVerifyCache* cache) {
-  if (cache == nullptr || !cache->enabled) {
-    return;
-  }
-  MtpVerifyForwardContext& context = mtp_verify_forward_context();
-  CHECK(!context.active) << "nested GDN MTP verify forward scopes are invalid";
-  context.active = true;
-  context.cache = cache;
-  ++context.generation;
-  active_ = true;
-}
-
-GdnMtpVerifyForwardScope::~GdnMtpVerifyForwardScope() {
-  if (!active_) {
-    return;
-  }
-  MtpVerifyForwardContext& context = mtp_verify_forward_context();
-  context.active = false;
-  context.cache = nullptr;
-}
-
-bool use_mate_gdn_mtp_kernel() {
-  const char* value = std::getenv("XLLM_MATE_GDN_MTP");
-  return value == nullptr || value[0] != '0';
-}
-
-namespace {
 constexpr bool kEnableFusedGdnDecode = true;
-constexpr bool kEnableMateGdnDecode = true;
-constexpr bool kEnableMateGdnPrefill = true;
+constexpr bool kEnableMateGdnDecode = false;
+constexpr bool kEnableMateGdnPrefill = false;
 constexpr int64_t kDefaultMaxGraphBatchSize = 256;
 
 torch::Tensor l2norm(const torch::Tensor& x, int64_t dim, double eps = 1e-6) {
@@ -262,182 +197,14 @@ torch::Tensor expand_sequence_tensor_to_batch(const torch::Tensor& tensor,
       .contiguous();
 }
 
-torch::Tensor get_mtp_base_state_indices(
-    const GdnMtpVerifyCache* cache,
+torch::Tensor run_spec_verify_conv(
+    const torch::Tensor& mixed_qkv,
+    torch::Tensor& conv_cache,
     const torch::Tensor& logical_state_indices,
-    const torch::Device& device,
-    int64_t checkpoint_stride,
-    int64_t batch_size) {
-  MtpVerifyForwardContext& context = mtp_verify_forward_context();
-  if (!context.active || context.cache != cache) {
-    return expand_sequence_tensor_to_batch(
-               build_linear_state_base_indices(logical_state_indices,
-                                               checkpoint_stride),
-               batch_size,
-               "linear_state_indices")
-        .to(device, torch::kInt32);
-  }
-  MtpVerifyStateIndicesEntry& entry = context.state_indices[cache];
-  if (!entry.base_indices.defined() ||
-      entry.base_generation != context.generation) {
-    entry.base_indices = expand_sequence_tensor_to_batch(
-                             build_linear_state_base_indices(
-                                 logical_state_indices, checkpoint_stride),
-                             batch_size,
-                             "linear_state_indices")
-                             .to(device, torch::kInt32);
-    entry.base_generation = context.generation;
-  }
-  return entry.base_indices;
-}
-
-std::pair<torch::Tensor, torch::Tensor> get_mtp_conv_state_and_accepted(
-    const GdnMtpVerifyCache* cache,
-    const torch::Tensor& logical_state_indices,
-    const torch::Tensor& num_accepted_tokens,
-    const torch::Device& device,
-    int64_t batch_size) {
-  auto build_pair = [&]() {
-    auto state_indices =
-        expand_sequence_tensor_to_batch(
-            logical_state_indices, batch_size, "logical_state_indices")
-            .to(device, torch::kInt32)
-            .contiguous();
-    torch::Tensor accepted =
-        expand_sequence_tensor_to_batch(
-            num_accepted_tokens, batch_size, "num_accepted_tokens")
-            .to(device)
-            .contiguous();
-    if (accepted.scalar_type() != torch::kInt32 &&
-        accepted.scalar_type() != torch::kLong) {
-      accepted = accepted.to(torch::kInt32);
-    }
-    return std::make_pair(std::move(state_indices), std::move(accepted));
-  };
-  MtpVerifyForwardContext& context = mtp_verify_forward_context();
-  if (!context.active || context.cache != cache) {
-    return build_pair();
-  }
-  MtpVerifyStateIndicesEntry& entry = context.state_indices[cache];
-  if (!entry.conv_state_indices.defined() || !entry.conv_accepted.defined() ||
-      entry.conv_generation != context.generation) {
-    std::tie(entry.conv_state_indices, entry.conv_accepted) = build_pair();
-    entry.conv_generation = context.generation;
-  }
-  return {entry.conv_state_indices, entry.conv_accepted};
-}
-
-// MTP validation starts from the state after the previously accepted prefix,
-// not from the logical row base.  The checkpoint kernel then writes each
-// validated token to consecutive expanded SSM rows.
-torch::Tensor build_mtp_state_indices(
-    const GdnMtpVerifyCache* cache,
-    const torch::Tensor& logical_state_indices,
-    const torch::Tensor& num_accepted_tokens,
-    const torch::Device& device,
-    int64_t checkpoint_stride,
-    int64_t batch_size,
-    int64_t sequence_length) {
-  auto base = get_mtp_base_state_indices(
-      cache, logical_state_indices, device, checkpoint_stride, batch_size);
-  auto accepted =
-      get_mtp_conv_state_and_accepted(
-          cache, logical_state_indices, num_accepted_tokens, device, batch_size)
-          .second.to(device, torch::kInt32);
-  return base + accepted.clamp(1, sequence_length) - 1;
-}
-
-torch::Tensor build_mtp_checkpoint_state_indices(
-    const GdnMtpVerifyCache* cache,
-    const torch::Tensor& logical_state_indices,
-    const torch::Device& device,
-    int64_t checkpoint_stride,
-    int64_t batch_size,
-    int64_t sequence_length) {
-  CHECK_EQ(checkpoint_stride, sequence_length)
-      << "MTP checkpoint stride must equal validate sequence length";
-  auto base = get_mtp_base_state_indices(
-      cache, logical_state_indices, device, checkpoint_stride, batch_size);
-  auto offsets = torch::arange(sequence_length, base.options());
-  return (base.unsqueeze(1) + offsets).contiguous();
-}
-
-// Within a verify forward scope the first GDN layer builds the indices and
-// later layers reuse them, so a captured verify graph computes them once.
-torch::Tensor get_mtp_state_indices(const GdnMtpVerifyCache* cache,
-                                    const torch::Tensor& logical_state_indices,
-                                    const torch::Tensor& num_accepted_tokens,
-                                    const torch::Device& device,
-                                    int64_t checkpoint_stride,
-                                    int64_t batch_size,
-                                    int64_t sequence_length) {
-  MtpVerifyForwardContext& context = mtp_verify_forward_context();
-  if (!context.active || context.cache != cache) {
-    return build_mtp_state_indices(cache,
-                                   logical_state_indices,
-                                   num_accepted_tokens,
-                                   device,
-                                   checkpoint_stride,
-                                   batch_size,
-                                   sequence_length);
-  }
-  MtpVerifyStateIndicesEntry& entry = context.state_indices[cache];
-  if (!entry.indices.defined() || entry.generation != context.generation) {
-    entry.indices = build_mtp_state_indices(cache,
-                                            logical_state_indices,
-                                            num_accepted_tokens,
-                                            device,
-                                            checkpoint_stride,
-                                            batch_size,
-                                            sequence_length);
-    entry.generation = context.generation;
-  }
-  return entry.indices;
-}
-
-torch::Tensor get_mtp_checkpoint_state_indices(
-    const GdnMtpVerifyCache* cache,
-    const torch::Tensor& logical_state_indices,
-    const torch::Device& device,
-    int64_t checkpoint_stride,
-    int64_t batch_size,
-    int64_t sequence_length) {
-  MtpVerifyForwardContext& context = mtp_verify_forward_context();
-  if (!context.active || context.cache != cache) {
-    return build_mtp_checkpoint_state_indices(cache,
-                                              logical_state_indices,
-                                              device,
-                                              checkpoint_stride,
-                                              batch_size,
-                                              sequence_length);
-  }
-  MtpVerifyStateIndicesEntry& entry = context.state_indices[cache];
-  if (!entry.checkpoint_indices.defined() ||
-      entry.checkpoint_generation != context.generation) {
-    entry.checkpoint_indices =
-        build_mtp_checkpoint_state_indices(cache,
-                                           logical_state_indices,
-                                           device,
-                                           checkpoint_stride,
-                                           batch_size,
-                                           sequence_length);
-    entry.checkpoint_generation = context.generation;
-  }
-  return entry.checkpoint_indices;
-}
-
-torch::Tensor run_spec_verify_conv(const torch::Tensor& mixed_qkv,
-                                   torch::Tensor& conv_cache,
-                                   const torch::Tensor& logical_state_indices,
-                                   const torch::Tensor& num_accepted_tokens,
-                                   const torch::Tensor& q_cu_seq_lens,
-                                   const torch::Tensor& conv_weight,
-                                   int32_t conv_kernel_size,
-                                   GdnMtpVerifyCache* verify_cache,
-                                   int32_t layer_id,
-                                   const torch::Tensor& ba_input,
-                                   const torch::Tensor& ba_weight,
-                                   const torch::Tensor& ba_output) {
+    const std::vector<int64_t>& num_accepted_host,
+    const torch::Tensor& q_cu_seq_lens,
+    const torch::Tensor& conv_weight,
+    int32_t conv_kernel_size) {
   const int64_t batch_size = mixed_qkv.size(0);
   const int64_t dim = mixed_qkv.size(1);
   const int64_t seq_len = mixed_qkv.size(2);
@@ -464,46 +231,65 @@ torch::Tensor run_spec_verify_conv(const torch::Tensor& mixed_qkv,
   CHECK_EQ(weight.size(1), conv_kernel_size)
       << "spec conv weight width mismatch";
 
-  auto [state_indices, accepted] =
-      get_mtp_conv_state_and_accepted(verify_cache,
-                                      logical_state_indices,
-                                      num_accepted_tokens,
-                                      mixed_qkv.device(),
-                                      batch_size);
-  // Downstream reshapes rely on a dense token-major [batch, seq, dim] buffer
-  // even when the input is a strided column slice of the projection output.
-  torch::Tensor output =
-      torch::empty({batch_size, seq_len, dim}, mixed_qkv.options())
-          .transpose(1, 2);
-  // The expanded conv row keeps the whole verify window, and the next verify
-  // reads its history at the accepted offset, so rejection needs no rollback.
-  if (ba_weight.defined()) {
-    xllm::kernel::musa::causal_conv1d_mtp_verify_with_projection(
-        mixed_qkv,
-        weight.to(mixed_qkv.scalar_type()).contiguous(),
-        conv_cache,
-        state_indices,
-        accepted,
-        output,
-        ba_input,
-        ba_weight,
-        ba_output);
-  } else {
-    xllm::kernel::musa::causal_conv1d_mtp_verify(
-        mixed_qkv,
-        weight.to(mixed_qkv.scalar_type()).contiguous(),
-        conv_cache,
-        state_indices,
-        accepted,
-        output,
-        /*intermediate=*/torch::Tensor(),
-        /*silu_activation=*/true,
-        /*write_superstate=*/true);
+  auto state_indices =
+      expand_sequence_tensor_to_batch(
+          logical_state_indices, batch_size, "logical_state_indices")
+          .to(mixed_qkv.device(), torch::kLong)
+          .contiguous();
+  const std::vector<int64_t> accepted_host = expand_int_vector_to_batch(
+      num_accepted_host, batch_size, "num_accepted_tokens");
+
+  auto x_f32 = mixed_qkv.to(torch::kFloat32);
+  auto weight_f32 = weight.to(torch::kFloat32);
+  auto output_f32 = torch::empty_like(x_f32);
+  auto next_states =
+      torch::empty({batch_size, dim, expanded_state_len}, conv_cache.options());
+  const int64_t history_len = conv_kernel_size - 1;
+  const int64_t old_prefix_len = expanded_state_len - seq_len;
+
+  for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
+    const int64_t accepted_count = accepted_host[static_cast<size_t>(seq_idx)];
+    CHECK_GE(accepted_count, 1)
+        << "num_accepted_tokens must be >= 1 for spec verify";
+    CHECK_LE(accepted_count, seq_len)
+        << "num_accepted_tokens must be <= validate token count";
+    const int64_t accepted_offset = accepted_count - 1;
+
+    auto cache_idx = state_indices.select(0, seq_idx).reshape({1});
+    auto full_state = conv_cache.index_select(/*dim=*/0, cache_idx)
+                          .select(/*dim=*/0, 0)
+                          .to(torch::kFloat32)
+                          .contiguous();
+    auto history =
+        full_state.narrow(/*dim=*/-1, accepted_offset, history_len).clone();
+
+    for (int64_t token_idx = 0; token_idx < seq_len; ++token_idx) {
+      auto x_t = x_f32.select(0, seq_idx).select(1, token_idx);
+      auto window = torch::cat({history, x_t.unsqueeze(-1)}, /*dim=*/-1);
+      auto token_out = (window * weight_f32).sum(/*dim=*/-1);
+      token_out = torch::silu(token_out);
+      output_f32.select(0, seq_idx).select(1, token_idx).copy_(token_out);
+      history =
+          window.narrow(/*dim=*/-1, /*start=*/1, history_len).contiguous();
+    }
+
+    auto next_state =
+        torch::zeros({dim, expanded_state_len}, conv_cache.options());
+    if (old_prefix_len > 0) {
+      next_state.narrow(/*dim=*/-1, /*start=*/0, /*length=*/old_prefix_len)
+          .copy_(full_state
+                     .narrow(/*dim=*/-1,
+                             /*start=*/accepted_offset + 1,
+                             /*length=*/old_prefix_len)
+                     .to(conv_cache.scalar_type()));
+    }
+    next_state.narrow(/*dim=*/-1, /*start=*/old_prefix_len, /*length=*/seq_len)
+        .copy_(mixed_qkv.select(0, seq_idx).to(conv_cache.scalar_type()));
+    next_states.select(0, seq_idx).copy_(next_state);
   }
-  if (verify_cache != nullptr && verify_cache->enabled) {
-    // Spec-verify graph capture records the GDN layers it ran.
-    verify_cache->layer_states[layer_id].conv_intermediate = torch::Tensor();
-  }
+
+  conv_cache.index_copy_(/*dim=*/0, state_indices, next_states);
+  auto output = output_f32.to(mixed_qkv.scalar_type());
   return output;
 }
 
@@ -519,9 +305,7 @@ torch::Tensor run_spec_verify_gated_delta_rule(
     const torch::Tensor& cu_seq_lens,
     const std::vector<int32_t>& q_seq_lens_vec,
     bool fla_ssm_state_layout,
-    double scale,
-    GdnMtpVerifyCache* verify_cache,
-    int32_t layer_id) {
+    double scale) {
   const auto device = value.device();
   const int64_t batch_size = value.size(0);
   const int64_t seq_len = value.size(1);
@@ -556,14 +340,6 @@ torch::Tensor run_spec_verify_gated_delta_rule(
       num_accepted_host, batch_size, "num_accepted_tokens");
 
   auto output = torch::empty_like(value);
-  torch::Tensor verify_states = verify_cache != nullptr && verify_cache->enabled
-                                    ? torch::empty({batch_size,
-                                                    seq_len,
-                                                    ssm_cache.size(1),
-                                                    ssm_cache.size(2),
-                                                    ssm_cache.size(3)},
-                                                   ssm_cache.options())
-                                    : torch::Tensor();
   const double l2_eps = 1e-6;
   for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
     const int64_t accepted_count = accepted_host[static_cast<size_t>(seq_idx)];
@@ -623,239 +399,15 @@ torch::Tensor run_spec_verify_gated_delta_rule(
       torch::Tensor state_to_store =
           transpose_state ? recurrent_state.transpose(-1, -2).contiguous()
                           : recurrent_state;
-      if (verify_states.defined()) {
-        verify_states.select(0, seq_idx)
-            .select(0, token_idx)
-            .copy_(state_to_store.select(0, 0).to(ssm_cache.scalar_type()));
-      } else {
-        ssm_cache.index_copy_(
-            /*dim=*/0, store_index, state_to_store.to(ssm_cache.scalar_type()));
-      }
+      ssm_cache.index_copy_(
+          /*dim=*/0, store_index, state_to_store.to(ssm_cache.scalar_type()));
     }
   }
 
-  if (verify_states.defined()) {
-    verify_cache->layer_states[layer_id].ssm_intermediate =
-        std::move(verify_states);
-    verify_cache->layer_states[layer_id].ssm_state_transposed =
-        fla_ssm_state_layout;
-  }
   return output;
 }
 
-torch::Tensor get_cached_single_seq_cu_seqlens(int32_t seg_len,
-                                               const torch::Device& dev) {
-  thread_local std::unordered_map<uint64_t, torch::Tensor> tls_cu_cache;
-  const uint64_t cache_key =
-      (static_cast<uint64_t>(static_cast<uint32_t>(dev.index())) << 32) |
-      static_cast<uint32_t>(seg_len);
-  auto it = tls_cu_cache.find(cache_key);
-  if (it != tls_cu_cache.end()) {
-    return it->second;
-  }
-  if (tls_cu_cache.size() >= 128) {
-    tls_cu_cache.clear();
-  }
-  torch::Tensor t = torch::tensor({int32_t{0}, seg_len},
-                                  torch::TensorOptions().dtype(torch::kInt32))
-                        .to(dev);
-  tls_cu_cache.emplace(cache_key, t);
-  return t;
-}
-
-using CheckpointTargets =
-    std::vector<std::vector<xllm::kernel::musa::GdnSinglepassInteriorTarget>>;
-
-CheckpointTargets collect_gdn_checkpoint_targets(
-    const std::vector<int32_t>& global_offsets,
-    const std::vector<int32_t>& valid_query_lengths,
-    const std::vector<int32_t>& live_slots,
-    int64_t conv_state_len) {
-  if (!xllm::kernel::musa::has_active_gdn_singlepass_checkpoints()) {
-    return {};
-  }
-  CHECK_EQ(global_offsets.size(), valid_query_lengths.size());
-  bool any = false;
-  CheckpointTargets targets(global_offsets.size());
-  for (size_t s = 0; s < global_offsets.size() && s < live_slots.size(); ++s) {
-    for (const auto& target :
-         xllm::kernel::musa::get_active_gdn_singlepass_checkpoints_for_slot(
-             live_slots[s])) {
-      const int64_t local_cut =
-          static_cast<int64_t>(target.offset_tokens) - global_offsets[s];
-      if (local_cut >= conv_state_len && local_cut <= valid_query_lengths[s]) {
-        targets[s].push_back(target);
-        any = true;
-      }
-    }
-  }
-  return any ? std::move(targets) : CheckpointTargets{};
-}
-
-std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
-    const xllm::kernel::musa::MateGatedDeltaRulePrefillParams& mate_params,
-    const CheckpointTargets& local_seq_targets,
-    const std::vector<int32_t>& global_offsets,
-    const torch::Tensor& pre_conv_rows,
-    const torch::Tensor& ssm_cache,
-    int64_t conv_state_len,
-    const torch::Tensor& graph_output = {}) {
-  const int64_t num_seqs_in_pack = static_cast<int64_t>(global_offsets.size());
-  const torch::Device device = mate_params.q.device();
-  torch::Tensor core_attn_out =
-      graph_output.defined() ? graph_output : torch::empty_like(mate_params.v);
-  std::vector<torch::Tensor> seq_final_states;
-  seq_final_states.reserve(static_cast<size_t>(num_seqs_in_pack));
-  for (int64_t s = 0; s < num_seqs_in_pack; ++s) {
-    const size_t su = static_cast<size_t>(s);
-    const int64_t local_start = (*mate_params.cu_seqlens_host)[su];
-    const int64_t local_len =
-        (*mate_params.cu_seqlens_host)[su + 1] - local_start;
-    const int64_t seq_global_offset = global_offsets[su];
-    std::optional<torch::Tensor> cur_state =
-        mate_params.initial_state.has_value()
-            ? std::optional<torch::Tensor>(
-                  mate_params.initial_state->narrow(0, s, 1).contiguous())
-            : std::nullopt;
-
-    const auto& targets_s = local_seq_targets[su];
-    std::vector<int64_t> cut_points;
-    cut_points.reserve(targets_s.size() + 1);
-    for (const auto& t : targets_s) {
-      const int64_t rel_c =
-          static_cast<int64_t>(t.offset_tokens) - seq_global_offset;
-      if (cut_points.empty() || cut_points.back() != rel_c) {
-        cut_points.push_back(rel_c);
-      }
-    }
-    if (cut_points.empty() || cut_points.back() < local_len) {
-      cut_points.push_back(local_len);
-    }
-
-    int64_t prev_c = 0;
-    size_t target_cursor = 0;
-    for (int64_t next_c : cut_points) {
-      const int64_t seg_len = next_c - prev_c;
-      CHECK_GT(seg_len, 0);
-      xllm::kernel::musa::MateGatedDeltaRulePrefillParams seg_params;
-      seg_params.q = mate_params.q.narrow(1, local_start + prev_c, seg_len);
-      seg_params.k = mate_params.k.narrow(1, local_start + prev_c, seg_len);
-      seg_params.v = mate_params.v.narrow(1, local_start + prev_c, seg_len);
-      seg_params.g = mate_params.g.narrow(1, local_start + prev_c, seg_len);
-      seg_params.beta =
-          mate_params.beta.narrow(1, local_start + prev_c, seg_len);
-      seg_params.scale = mate_params.scale;
-      seg_params.use_qk_l2norm_in_kernel = mate_params.use_qk_l2norm_in_kernel;
-      if (xllm::kernel::musa::has_padded_piecewise_rows()) {
-        torch::Tensor segment_cu = torch::zeros(
-            {2}, torch::TensorOptions().dtype(torch::kInt32).device(device));
-        segment_cu.select(0, 1).fill_(static_cast<int32_t>(seg_len));
-        seg_params.cu_seqlens = std::move(segment_cu);
-      } else {
-        seg_params.cu_seqlens = get_cached_single_seq_cu_seqlens(
-            static_cast<int32_t>(seg_len), device);
-      }
-      seg_params.cu_seqlens_host = {int32_t{0}, static_cast<int32_t>(seg_len)};
-      seg_params.initial_state = cur_state;
-
-      torch::Tensor seg_out;
-      torch::Tensor seg_final;
-      std::tie(seg_out, seg_final) =
-          xllm::kernel::musa::mate_gated_delta_rule_prefill(seg_params);
-      core_attn_out.narrow(1, local_start + prev_c, seg_len).copy_(seg_out);
-      cur_state = seg_final.to(ssm_cache.dtype());
-
-      while (target_cursor < targets_s.size()) {
-        const int64_t rel_t =
-            static_cast<int64_t>(targets_s[target_cursor].offset_tokens) -
-            seq_global_offset;
-        if (rel_t != next_c) {
-          break;
-        }
-        torch::Tensor conv_3 =
-            pre_conv_rows
-                .narrow(
-                    0, local_start + next_c - conv_state_len, conv_state_len)
-                .t();
-        xllm::kernel::musa::store_gdn_int8_checkpoint_from_tensors(
-            ssm_cache,
-            cur_state->squeeze(0),
-            conv_3,
-            targets_s[target_cursor].ckpt_logical_id);
-        ++target_cursor;
-      }
-      prev_c = next_c;
-    }
-    seq_final_states.push_back(*cur_state);
-  }
-  torch::Tensor final_state = (seq_final_states.size() == 1)
-                                  ? seq_final_states[0]
-                                  : torch::cat(seq_final_states, /*dim=*/0);
-  return {core_attn_out, final_state};
-}
-
 }  // namespace
-
-void scatter_gdn_mtp_verify_ssm_states(const GdnMtpVerifyCache& cache,
-                                       const std::vector<KVCache>& kv_caches,
-                                       const ModelInputParams& input_params,
-                                       const torch::Tensor& accepted_tokens) {
-  if (!cache.enabled || cache.layer_states.empty()) {
-    return;
-  }
-  const auto has_deferred_state =
-      [](const GdnMtpVerifyCache::LayerState& state) {
-        return (state.ssm_intermediate.defined() &&
-                state.ssm_intermediate.numel() > 0) ||
-               (state.conv_intermediate.defined() &&
-                state.conv_intermediate.numel() > 0);
-      };
-  // The Mate checkpoint kernel and the conv superstate write verify states in
-  // place. Return before any device work: this runs between verify and the
-  // first draft, where a host sync would leave the GPU idle.
-  if (std::none_of(cache.layer_states.begin(),
-                   cache.layer_states.end(),
-                   [&](const auto& entry) {
-                     return has_deferred_state(entry.second);
-                   })) {
-    return;
-  }
-  CHECK(accepted_tokens.defined() && accepted_tokens.dim() == 2);
-  const torch::Device device = accepted_tokens.device();
-  const int64_t batch = accepted_tokens.size(0);
-  const torch::Tensor accepted =
-      accepted_tokens.to(device, torch::kLong).contiguous();
-  torch::Tensor logical = input_params.embedding.linear_state_indices;
-  if (!logical.defined()) {
-    logical = torch::tensor(input_params.embedding.linear_state_ids,
-                            torch::TensorOptions().dtype(torch::kInt32));
-  }
-  logical = expand_sequence_tensor_to_batch(
-                logical.to(device), batch, "linear_state_indices")
-                .to(torch::kLong)
-                .contiguous();
-  for (const auto& [layer_id, state] : cache.layer_states) {
-    if (!has_deferred_state(state)) {
-      continue;
-    }
-    CHECK_GE(layer_id, 0);
-    CHECK_LT(static_cast<size_t>(layer_id), kv_caches.size());
-    auto& kv_cache =
-        const_cast<KVCache&>(kv_caches[static_cast<size_t>(layer_id)]);
-    torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
-    torch::Tensor conv_cache = kv_cache.get_conv_cache();
-    // The kernel finds each sequence's accepted step from accepted_tokens on
-    // device and skips padding rows whose logical state id is -1.
-    xllm::kernel::musa::scatter_gdn_mtp_verify_states(
-        ssm_cache,
-        state.ssm_intermediate,
-        conv_cache,
-        state.conv_intermediate,
-        logical,
-        accepted,
-        get_checkpoint_stride(conv_cache, ssm_cache));
-  }
-}
 
 Qwen3GatedDeltaNetBaseImpl::Qwen3GatedDeltaNetBaseImpl(
     const ModelArgs& args,
@@ -941,7 +493,7 @@ void Qwen3GatedDeltaNetBaseImpl::verify_common_loaded_weights(
 
 std::pair<torch::Tensor, torch::Tensor>
 Qwen3GatedDeltaNetBaseImpl::project_padded_inputs(
-    const NormalizedHiddenStates& hidden_states,
+    const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata) {
   if (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) {
     auto [qkvz_flat, ba_flat] = project_flat_inputs(hidden_states);
@@ -951,69 +503,30 @@ Qwen3GatedDeltaNetBaseImpl::project_padded_inputs(
   return project_decode_inputs(hidden_states);
 }
 
-torch::Tensor Qwen3GatedDeltaNetBaseImpl::conv_fused_ba_weight(
-    const NormalizedHiddenStates& hidden_states,
+torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
+    const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
-    bool use_spec_verify) const {
-  if (!use_spec_verify || !uses_contiguous_qkvzba_layout()) {
-    return torch::Tensor();
+    KVCache& kv_cache,
+    const ModelInputParams& input_params) {
+  // Early-return on dummy shards. Under dp>1, an empty shard is padded with a
+  // fake token by worker_impl but its GDN state tensors (linear_state_ids,
+  // has_initial_states etc.) may be empty/undefined. Entering
+  // get_linear_state_indices() would CHECK-fail or write fake index 0 into a
+  // real cache slot.
+  if (attn_metadata.is_dummy) {
+    return torch::zeros_like(hidden_states);
   }
-  const torch::Tensor weight = fusable_ba_weight();
-  const torch::Tensor& values = hidden_states.values;
-  if (!weight.defined() || !values.defined() || !values.is_contiguous()) {
-    return torch::Tensor();
-  }
-  const int64_t hidden_size = values.size(-1);
-  int64_t batch = 0;
-  int64_t seq_len = 0;
-  if (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) {
-    const bool has_host_lens = !attn_metadata.q_seq_lens_vec.empty();
-    batch = has_host_lens
-                ? static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size())
-                : attn_metadata.q_seq_lens.size(0);
-    seq_len = attn_metadata.max_query_len;
-    const bool uniform_max_len =
-        batch == 1 ||
-        (has_host_lens &&
-         std::all_of(attn_metadata.q_seq_lens_vec.begin(),
-                     attn_metadata.q_seq_lens_vec.begin() + batch,
-                     [seq_len](int32_t len) { return len == seq_len; }));
-    if (values.dim() != 2 || !uniform_max_len || batch <= 0 ||
-        values.size(0) != batch * seq_len) {
-      return torch::Tensor();
-    }
-  } else {
-    if (values.dim() != 3) {
-      return torch::Tensor();
-    }
-    batch = values.size(0);
-    seq_len = values.size(1);
-  }
-  const bool supported =
-      xllm::kernel::musa::causal_conv1d_mtp_verify_with_projection_supported(
-          batch,
-          seq_len,
-          conv_kernel_size_,
-          values.scalar_type(),
-          values.view({batch * seq_len, hidden_size}),
-          weight);
-  return supported ? weight : torch::Tensor();
-}
+  // Save original hidden_states size for potential padding later
+  const int64_t original_num_tokens = hidden_states.size(0);
+  auto [qkvz_padded, ba_padded] =
+      project_padded_inputs(hidden_states, attn_metadata);
+  int64_t batch_size = qkvz_padded.size(0);
+  int64_t seq_len = qkvz_padded.size(1);
 
-torch::Tensor Qwen3GatedDeltaNetBaseImpl::project_input(
-    ColumnParallelLinear& projection,
-    const NormalizedHiddenStates& hidden_states) {
-  if (hidden_states.has_fp8() &&
-      projection->supports_block_fp8_quantized_input()) {
-    return projection->forward_block_fp8_quantized(hidden_states.fp8_values,
-                                                   hidden_states.fp8_scales);
-  }
-  return projection->forward(hidden_states.values);
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-Qwen3GatedDeltaNetBaseImpl::split_qkvzba(const torch::Tensor& qkvz_flat,
-                                         const torch::Tensor& ba_flat) {
+  torch::Tensor qkvz_flat =
+      qkvz_padded.view({batch_size * seq_len, qkvz_padded.size(-1)});
+  torch::Tensor ba_flat =
+      ba_padded.view({batch_size * seq_len, ba_padded.size(-1)});
   xllm::kernel::FusedQkvzbaSplitReshapeParams fused_params;
   fused_params.mixed_qkvz = qkvz_flat;
   fused_params.mixed_ba = ba_flat;
@@ -1023,10 +536,9 @@ Qwen3GatedDeltaNetBaseImpl::split_qkvzba(const torch::Tensor& qkvz_flat,
   fused_params.head_v = static_cast<int32_t>(head_v_dim_);
 
   xllm::kernel::musa::FusedQkvzbaSplitReshapeExtras fused_extras;
-  fused_extras.contiguous_input_layout = uses_contiguous_qkvzba_layout();
   const int64_t local_nk = num_k_heads_ / tp_size_;
   const int64_t local_nv = num_v_heads_ / tp_size_;
-  const int64_t expected_m = qkvz_flat.size(0);
+  const int64_t expected_m = batch_size * seq_len;
   constexpr int64_t kPersistentMaxRows = 256;
   if (expected_m <= kPersistentMaxRows) {
     const int64_t expected_qkv_dim =
@@ -1057,116 +569,20 @@ Qwen3GatedDeltaNetBaseImpl::split_qkvzba(const torch::Tensor& qkvz_flat,
     fused_extras.a_out_buf = a_out_buf_.narrow(
         /*dim=*/0, /*start=*/0, /*length=*/expected_m);
   }
-  return xllm::kernel::musa::fused_qkvzba_split_reshape_cat(fused_params,
-                                                            fused_extras);
-}
 
-torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
-    const NormalizedHiddenStates& hidden_states,
-    const AttentionMetadata& attn_metadata,
-    KVCache& kv_cache,
-    const ModelInputParams& input_params) {
-  // Early-return on dummy shards. Under dp>1, an empty shard is padded with a
-  // fake token by worker_impl but its GDN state tensors (linear_state_ids,
-  // has_initial_states etc.) may be empty/undefined. Entering
-  // get_linear_state_indices() would CHECK-fail or write fake index 0 into a
-  // real cache slot.
-  if (attn_metadata.is_dummy) {
-    return torch::zeros_like(hidden_states.values);
-  }
-  musa_pcp::Context* pcp_context = attn_metadata.pcp_context;
-  // Save original hidden_states size for potential padding later
-  const int64_t original_num_tokens = hidden_states.values.size(0);
-  const bool use_spec_verify = input_params.is_spec_verify;
-  const int64_t local_nk = num_k_heads_ / tp_size_;
-  const int64_t local_nv = num_v_heads_ / tp_size_;
-  const int64_t qkv_dim = 2 * local_nk * head_k_dim_ + local_nv * head_v_dim_;
-  const int64_t conv_state_len = conv_kernel_size_ - 1;
-  const bool is_any_prefill =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
-  const int64_t metadata_num_seqs =
-      is_any_prefill && !use_spec_verify &&
-              !attn_metadata.q_seq_lens_vec.empty()
-          ? static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size())
-          : 0;
-  // Multi-sequence Mate GDN prefill operates directly on packed [1, total_rows]
-  // tokens without padding/unpadding across sequence boundaries.
-  const bool use_packed_multiseq_prefill =
-      kEnableMateGdnPrefill && !use_spec_verify && is_any_prefill &&
-      metadata_num_seqs > 1;
-  const torch::Tensor conv_ba_weight =
-      conv_fused_ba_weight(hidden_states, attn_metadata, use_spec_verify);
-  torch::Tensor qkvz_padded;
-  torch::Tensor ba_padded;
-  if (conv_ba_weight.defined()) {
-    const torch::Tensor qkvz = project_qkvz(hidden_states);
-    if (is_any_prefill) {
-      qkvz_padded = use_packed_multiseq_prefill
-                        ? qkvz.unsqueeze(0)
-                        : reshape_qkvz_with_pad(attn_metadata, qkvz);
-    } else {
-      qkvz_padded =
-          qkvz.view({hidden_states.values.size(0), -1, qkvz.size(-1)});
-    }
-  } else if (pcp_context != nullptr || use_packed_multiseq_prefill) {
-    const torch::Tensor qkvz = project_qkvz(hidden_states);
-    if (pcp_context != nullptr) {
-      if (musa_pcp::receives_prefix_state(*pcp_context)) {
-        // Post the receive after qkvz_proj_ finishes so the persistent FP8 GEMM
-        // runs uncontested on all SMs, and overlap the transfer with ba_proj_.
-        musa_pcp::expect_conv_prefix(
-            conv_state_len, qkv_dim, qkvz.options(), *pcp_context);
-        musa_pcp::expect_prefix_cache_row(kv_cache.get_ssm_cache(),
-                                          *pcp_context);
-      } else if (uses_contiguous_qkvzba_layout()) {
-        torch::Tensor conv_prefix = musa_pcp::extract_conv_prefix(
-            qkvz, conv_state_len, qkv_dim, *pcp_context);
-        musa_pcp::send_prefix_rows(conv_prefix, *pcp_context);
-      }
-    }
-    const torch::Tensor ba = project_ba(hidden_states);
-    if (use_packed_multiseq_prefill) {
-      qkvz_padded = qkvz.unsqueeze(0);
-      ba_padded = ba.unsqueeze(0);
-    } else {
-      qkvz_padded = reshape_qkvz_with_pad(attn_metadata, qkvz);
-      ba_padded = reshape_qkvz_with_pad(attn_metadata, ba);
-    }
-  } else {
-    std::tie(qkvz_padded, ba_padded) =
-        project_padded_inputs(hidden_states, attn_metadata);
-  }
-  int64_t batch_size = qkvz_padded.size(0);
-  int64_t seq_len = qkvz_padded.size(1);
-
-  torch::Tensor qkvz_flat =
-      qkvz_padded.view({batch_size * seq_len, qkvz_padded.size(-1)});
-  // With conv_ba_weight the spec-verify convolution launch fills ba_flat.
-  torch::Tensor ba_flat =
-      conv_ba_weight.defined()
-          ? torch::empty({batch_size * seq_len, conv_ba_weight.size(0)},
-                         qkvz_flat.options())
-          : ba_padded.view({batch_size * seq_len, ba_padded.size(-1)});
   torch::Tensor mixed_qkv, z, b, a;
-  if ((use_spec_verify || is_any_prefill) && uses_contiguous_qkvzba_layout()) {
-    // Each token row already holds [q | k | v | z] and [b | a], and every
-    // spec-verify and prefill consumer accepts strided rows, so no split copy
-    // is needed.
-    mixed_qkv = qkvz_flat.narrow(/*dim=*/-1, /*start=*/0, /*length=*/qkv_dim);
-    z = qkvz_flat.narrow(
-        /*dim=*/-1, /*start=*/qkv_dim, /*length=*/local_nv * head_v_dim_);
-    b = ba_flat.narrow(/*dim=*/-1, /*start=*/0, /*length=*/local_nv);
-    a = ba_flat.narrow(/*dim=*/-1, /*start=*/local_nv, /*length=*/local_nv);
-  } else {
-    std::tie(mixed_qkv, z, b, a) = split_qkvzba(qkvz_flat, ba_flat);
-  }
+  std::tie(mixed_qkv, z, b, a) =
+      xllm::kernel::musa::fused_qkvzba_split_reshape_cat(fused_params,
+                                                         fused_extras);
 
   mixed_qkv = mixed_qkv.view({batch_size, seq_len, mixed_qkv.size(-1)});
-  z = z.view({batch_size, seq_len, local_nv, head_v_dim_});
-  b = b.view({batch_size, seq_len, local_nv});
-  a = a.view({batch_size, seq_len, local_nv});
+  z = z.view({batch_size, seq_len, num_v_heads_ / tp_size_, head_v_dim_});
+  b = b.view({batch_size, seq_len, num_v_heads_ / tp_size_});
+  a = a.view({batch_size, seq_len, num_v_heads_ / tp_size_});
 
-  torch::Tensor conv_cache = kv_cache.get_conv_cache();
+  // Kernels consume [blocks, feature, history]; the shared cache stays
+  // [blocks, history, feature]. Transpose only changes strides, not storage.
+  torch::Tensor conv_cache = kv_cache.get_conv_cache().transpose(-1, -2);
   torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   torch::Device device = mixed_qkv.device();
   torch::Tensor conv_weight = conv1d_->weight();
@@ -1174,116 +590,55 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       get_linear_state_indices(input_params, device);
   const int64_t checkpoint_stride =
       get_checkpoint_stride(conv_cache, ssm_cache);
-  GdnMtpVerifyCache* verify_cache =
-      input_params.gdn_mtp_verify_cache != nullptr &&
-              input_params.gdn_mtp_verify_cache->enabled
-          ? input_params.gdn_mtp_verify_cache.get()
-          : nullptr;
-  const bool use_mate_mtp =
-      use_spec_verify && verify_cache != nullptr && use_mate_gdn_mtp_kernel() &&
-      input_params.num_accepted_tokens.defined() &&
-      xllm::kernel::musa::mate_gdn_mtp_checkpoint_module_available(
-          num_k_heads_ / tp_size_,
-          num_v_heads_ / tp_size_,
-          mixed_qkv.scalar_type(),
-          seq_len);
-  torch::Tensor logical_read_state_indices;
-  torch::Tensor linear_state_base_indices;
-  torch::Tensor linear_state_read_base_indices;
-  if (!use_mate_mtp) {
-    linear_state_base_indices = build_linear_state_base_indices(
-        logical_state_indices, checkpoint_stride);
-    if (!use_spec_verify && is_any_prefill) {
-      logical_read_state_indices =
-          get_linear_state_read_indices(input_params, device);
-      linear_state_read_base_indices = build_linear_state_base_indices(
-          logical_read_state_indices, checkpoint_stride);
-    } else {
-      logical_read_state_indices = logical_state_indices;
-      linear_state_read_base_indices = linear_state_base_indices;
-    }
+  torch::Tensor linear_state_base_indices =
+      build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
+
+  // Context-parallel prefill: post the conv/ssm state transfers for this rank
+  // before the projections so they overlap.
+  musa_pcp::Context* pcp_context = attn_metadata.pcp_context;
+  if (pcp_context != nullptr) {
+    musa_pcp::expect_prefix_cache_row(conv_cache, *pcp_context);
+    musa_pcp::expect_prefix_cache_row(ssm_cache, *pcp_context);
   }
-  const int32_t gdn_layer_id = attn_metadata.plan_info != nullptr
-                                   ? attn_metadata.plan_info->layer_id
-                                   : 0;
+  const bool use_spec_verify = input_params.is_spec_verify;
+  const bool use_fused_spec_verify =
+      use_spec_verify && conv_kernel_size_ == 4 && head_k_dim_ == 128 &&
+      head_v_dim_ == 128 &&
+      kernel::musa::gdn_spec_verify_supported(
+          local_nk, local_nv, seq_len, mixed_qkv.scalar_type());
+  const bool is_any_prefill =
+      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
   // Exclude chunked-prefill: seq_len==1 chunked batches must not take the fused
   // decode path (that skips process_mixed_qkv while still hitting prefill
   // attn).
   const bool decode_eligible = !is_any_prefill && !use_spec_verify &&
                                seq_len == 1 && checkpoint_stride == 1;
-  // Respect the runtime backend contract: the old master hard-wired fused
-  // decode, making XLLM_GDN_DECODE_BACKEND=mate ineffective.
-  const std::string gdn_decode_backend = [] {
-    const char* env = std::getenv("XLLM_GDN_DECODE_BACKEND");
-    return env == nullptr ? std::string("mate") : std::string(env);
-  }();
-  CHECK(gdn_decode_backend == "mate" || gdn_decode_backend == "fused" ||
-        gdn_decode_backend == "reference")
-      << "Unsupported XLLM_GDN_DECODE_BACKEND=" << gdn_decode_backend;
-  const bool use_fused_gdn_decode =
-      kEnableFusedGdnDecode && decode_eligible && gdn_decode_backend == "fused";
+  // Production defaults: fused decode on, mate decode/prefill off.
+  const bool use_fused_gdn_decode = kEnableFusedGdnDecode && decode_eligible;
   const bool use_mate_gdn_decode =
-      kEnableMateGdnDecode && decode_eligible && gdn_decode_backend == "mate";
+      kEnableMateGdnDecode && decode_eligible && !use_fused_gdn_decode;
   // Both fused and mate decode paths consume the flat [tokens, dim] mixed_qkv
   // and split q/k/v via strided reads (no contiguous() copies).
   const bool use_flat_mixed_qkv_decode =
       use_fused_gdn_decode || use_mate_gdn_decode;
 
-  const musa_pcp::BucketInputs* checkpoint_bucket_inputs =
-      musa_pcp::get_bucket_inputs();
-  if (checkpoint_bucket_inputs != nullptr &&
-      !checkpoint_bucket_inputs->gdn_checkpoint_runner) {
-    checkpoint_bucket_inputs = nullptr;
-  }
-  const bool single_checkpoint_runner =
-      musa_pcp::single_checkpoint_slots() != nullptr &&
-      pcp_context != nullptr && !pcp_context->is_batch;
-  // The Mate kernel processes padded rows as live tokens, so chunked prefill
-  // with an initial state uses it only when no row is padded.
-  const bool use_mate_gdn_chunked_prefill =
-      attn_metadata.is_chunked_prefill &&
-      (batch_size == 1 || use_packed_multiseq_prefill);
-  const bool use_mate_gdn_prefill =
-      kEnableMateGdnPrefill && !use_spec_verify &&
-      (attn_metadata.is_prefill || use_mate_gdn_chunked_prefill);
-  bool qk_normalized_by_conv = false;
-  torch::Tensor pre_conv_rows;
   if (!use_spec_verify && is_any_prefill) {
-    torch::Tensor conv_input =
-        use_packed_multiseq_prefill
-            ? mixed_qkv.squeeze(0)
-            : reshape_qkvz_unpad(attn_metadata, mixed_qkv);
-    if (checkpoint_bucket_inputs != nullptr || single_checkpoint_runner ||
-        xllm::kernel::musa::has_active_gdn_singlepass_checkpoints()) {
-      pre_conv_rows = conv_input;
-    }
+    torch::Tensor conv_input = reshape_qkvz_unpad(attn_metadata, mixed_qkv);
     // Canonical recurrent-state validity from linear_state_validity_mask.
     // Do not derive from kv_cache_tokens_nums: prefix-cached tokens do not
     // imply a valid GDN recurrent state (see AttentionMetadataBuilder tests).
     const torch::Tensor& has_initial_state = attn_metadata.has_initial_states;
-    const int64_t expected_state_batch =
-        use_packed_multiseq_prefill ? metadata_num_seqs : batch_size;
     CHECK(has_initial_state.defined())
         << "has_initial_states must be populated for Qwen3.5 prefill";
     CHECK_EQ(has_initial_state.dim(), 1);
-    CHECK_EQ(has_initial_state.numel(), expected_state_batch);
+    CHECK_EQ(has_initial_state.numel(), batch_size);
     CHECK_EQ(has_initial_state.scalar_type(), torch::kBool);
     CHECK(has_initial_state.device() == mixed_qkv.device())
         << "has_initial_states must be on the same device as mixed_qkv";
-    std::optional<torch::Tensor> conv_prefix = std::nullopt;
     if (pcp_context != nullptr) {
-      if (musa_pcp::receives_prefix_state(*pcp_context)) {
-        conv_prefix = musa_pcp::take_prefix_rows(*pcp_context);
-      } else if (!uses_contiguous_qkvzba_layout()) {
-        torch::Tensor prefix = musa_pcp::extract_conv_prefix(
-            conv_input, conv_state_len, qkv_dim, *pcp_context);
-        musa_pcp::send_prefix_rows(prefix, *pcp_context);
-      }
+      musa_pcp::receive_prefix_cache_row(
+          conv_cache, logical_state_indices, *pcp_context);
     }
-    const int32_t qk_channels =
-        use_mate_gdn_prefill && batch_size == 1 && head_k_dim_ == 128
-            ? 2 * local_nk * head_k_dim_
-            : 0;
     mixed_qkv =
         xllm::kernel::musa::causal_conv1d_prefill(conv_input,
                                                   conv_weight,
@@ -1292,57 +647,45 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
                                                   attn_metadata.q_cu_seq_lens,
                                                   logical_state_indices,
                                                   has_initial_state,
-                                                  /*silu_activation=*/true,
-                                                  conv_prefix,
-                                                  logical_read_state_indices,
-                                                  qk_channels,
-                                                  &qk_normalized_by_conv);
+                                                  /*silu_activation=*/true);
+    if (pcp_context != nullptr) {
+      musa_pcp::send_prefix_cache_row(
+          conv_cache, logical_state_indices, *pcp_context);
+    }
 
-    mixed_qkv = use_packed_multiseq_prefill
-                    ? mixed_qkv.unsqueeze(0)
-                    : reshape_qkvz_with_pad(attn_metadata, mixed_qkv);
+    mixed_qkv = reshape_qkvz_with_pad(attn_metadata, mixed_qkv);
     mixed_qkv = mixed_qkv.transpose(1, 2);
   } else if (use_spec_verify) {
     CHECK(input_params.num_accepted_tokens.defined())
         << "num_accepted_tokens must be populated for Qwen3.5 spec verify";
+    CHECK_EQ(input_params.num_accepted_tokens_host.size(),
+             static_cast<size_t>(batch_size));
+    for (int64_t count : input_params.num_accepted_tokens_host) {
+      CHECK_GE(count, 1);
+      CHECK_LE(count, seq_len);
+    }
     torch::Tensor pre_conv_mixed_qkv = mixed_qkv.transpose(1, 2);
-    const torch::Tensor ba_input =
-        conv_ba_weight.defined()
-            ? hidden_states.values.view(
-                  {batch_size * seq_len, hidden_states.values.size(-1)})
-            : torch::Tensor();
-    mixed_qkv = run_spec_verify_conv(pre_conv_mixed_qkv,
-                                     conv_cache,
-                                     logical_state_indices,
-                                     input_params.num_accepted_tokens,
-                                     attn_metadata.q_cu_seq_lens,
-                                     conv_weight,
-                                     conv_kernel_size_,
-                                     verify_cache,
-                                     gdn_layer_id,
-                                     ba_input,
-                                     conv_ba_weight,
-                                     ba_flat);
+    if (use_fused_spec_verify) {
+      mixed_qkv = kernel::musa::causal_conv1d_spec_verify(
+          pre_conv_mixed_qkv,
+          conv_weight,
+          conv_cache,
+          logical_state_indices,
+          input_params.num_accepted_tokens);
+    } else {
+      mixed_qkv = run_spec_verify_conv(pre_conv_mixed_qkv,
+                                       conv_cache,
+                                       logical_state_indices,
+                                       input_params.num_accepted_tokens_host,
+                                       attn_metadata.q_cu_seq_lens,
+                                       conv_weight,
+                                       conv_kernel_size_);
+    }
   } else {
     // Decode uses the in-place causal convolution update on the cache layout.
     xllm::kernel::CausalConv1dUpdateParams conv1d_params;
     conv1d_params.x = mixed_qkv.reshape({-1, mixed_qkv.size(-1)});
-    torch::Tensor conv_state_for_update = conv_cache;
-    const int64_t committed_conv_state_len = conv_kernel_size_ - 1;
-    if (conv_cache.defined() &&
-        conv_cache.size(2) != committed_conv_state_len) {
-      CHECK_GT(committed_conv_state_len, 0);
-      CHECK_GE(conv_cache.size(2), committed_conv_state_len)
-          << "expanded conv cache is smaller than committed history";
-      // MTP reserves trailing speculative history slots. The ordinary
-      // single-token update must operate on the committed prefix only; the
-      // expanded tail is managed by spec-verify state commit.
-      conv_state_for_update =
-          conv_cache.narrow(/*dim=*/2,
-                            /*start=*/0,
-                            /*length=*/committed_conv_state_len);
-    }
-    conv1d_params.conv_state = conv_state_for_update;
+    conv1d_params.conv_state = conv_cache;
     conv1d_params.weight = conv_weight;
     conv1d_params.conv_state_indices = logical_state_indices;
     conv1d_params.block_idx_last_scheduled_token =
@@ -1385,12 +728,9 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   const bool fla_ssm_state_layout = use_fla_ssm_state_layout();
   torch::Tensor g;
   torch::Tensor beta;
-  // Compute gated delta net decay and beta terms. The Mate MTP kernel derives
-  // both from A_log, a, dt_bias and b itself.
-  const bool needs_explicit_gating =
-      (use_spec_verify && !use_mate_mtp) ||
-      (!use_spec_verify && !is_any_prefill && checkpoint_stride > 1);
-  if (needs_explicit_gating) {
+  // Checkpoint storage must not change ordinary prefill gating precision.
+  if ((use_spec_verify || (!is_any_prefill && checkpoint_stride > 1)) &&
+      !use_fused_spec_verify) {
     beta = torch::sigmoid(b);
     torch::Tensor A_log_exp = A_log_.exp();
     torch::Tensor a_float = a.to(torch::kFloat32);
@@ -1400,7 +740,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         torch::nn::functional::SoftplusFuncOptions().beta(1.0).threshold(20.0));
     g = -A_log_exp * softplus_out;
     g = g.to(a.dtype()).contiguous();
-  } else if (is_any_prefill && !use_mate_mtp) {
+  } else if (is_any_prefill && !use_fused_spec_verify) {
     xllm::kernel::FusedGdnGatingParams gdn_params;
     gdn_params.A_log = A_log_;
     gdn_params.a = a.contiguous().view({-1, a.size(-1)});
@@ -1411,7 +751,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     std::tie(g, beta) = xllm::kernel::fused_gdn_gating(gdn_params);
     g = g.squeeze(0).contiguous().view({batch_size, seq_len, a.size(-1)});
     beta = beta.squeeze(0).contiguous().view({batch_size, seq_len, b.size(-1)});
-  } else if (!use_mate_mtp && !use_flat_mixed_qkv_decode) {
+  } else if (!use_flat_mixed_qkv_decode && !use_fused_spec_verify) {
     xllm::kernel::FusedGdnGatingParams gdn_params;
     gdn_params.A_log = A_log_;
     gdn_params.a = a.view({-1, a.size(-1)});
@@ -1428,36 +768,20 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     std::tie(processed_q, processed_k, processed_v) =
         process_mixed_qkv(mixed_qkv);
   }
-  const bool pcp_bucket =
-      pcp_context != nullptr && musa_pcp::has_bucket_inputs();
-  if (is_any_prefill && !use_spec_verify &&
-      (!use_packed_multiseq_prefill || pcp_bucket) && batch_size == 1 &&
-      xllm::kernel::musa::has_padded_piecewise_rows()) {
-    // A bucketed graph replays sequences shorter than its captured rows.
-    // Zeroed rows keep the recurrent state unchanged and their output zero.
-    const torch::Tensor padded_rows =
-        torch::arange(seq_len, attn_metadata.q_cu_seq_lens.options())
-            .ge(attn_metadata.q_cu_seq_lens.narrow(
-                /*dim=*/0,
-                /*start=*/pcp_bucket ? metadata_num_seqs : 1,
-                /*length=*/1));
-    const torch::Tensor padded_head_rows = padded_rows.view({1, seq_len, 1, 1});
-    const torch::Tensor padded_gate_rows = padded_rows.view({1, seq_len, 1});
-    processed_q = processed_q.masked_fill(padded_head_rows, 0);
-    processed_k = processed_k.masked_fill(padded_head_rows, 0);
-    processed_v = processed_v.masked_fill(padded_head_rows, 0);
-    g = g.masked_fill(padded_gate_rows, 0);
-    beta = beta.masked_fill(padded_gate_rows, 0);
-  }
   torch::Tensor core_attn_out;
   torch::Tensor last_recurrent_state;
-  CHECK(pcp_context == nullptr || (use_mate_gdn_prefill && batch_size == 1))
-      << "context-parallel prefill requires packed Mate GDN prefill";
+  // Context-parallel prefill requires the single-sequence Mate GDN prefill;
+  // without PCP keep main's original Mate-vs-chunk selection.
+  const bool use_mate_gdn_prefill =
+      !use_spec_verify &&
+      (attn_metadata.pcp_context != nullptr
+           ? (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill)
+           : (kEnableMateGdnPrefill && attn_metadata.is_prefill));
   // Apply chunked or recurrent gated-delta attention and update caches.
-  if (use_mate_gdn_prefill && batch_size == 1) {
-    // Packed [1, total_rows] launches Mate directly without padding/unpadding:
-    // single-sequence uses device-resident cu_seqlens for piecewise graphs, and
-    // multi-sequence builds host cu_seqlens from q_seq_lens_vec without D2H.
+  CHECK(pcp_context == nullptr || (use_mate_gdn_prefill && batch_size == 1))
+      << "context-parallel prefill requires the single-sequence Mate GDN "
+         "prefill";
+  if (use_mate_gdn_prefill) {
     xllm::kernel::musa::MateGatedDeltaRulePrefillParams mate_params;
     mate_params.q = processed_q;
     mate_params.k = processed_k;
@@ -1466,260 +790,16 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     mate_params.beta = beta;
     mate_params.scale =
         1.0 / std::sqrt(static_cast<double>(processed_q.size(-1)));
-    mate_params.cu_seqlens = attn_metadata.q_cu_seq_lens;
-    mate_params.use_fixed_token_capacity = pcp_bucket;
-    mate_params.use_qk_l2norm_in_kernel = !qk_normalized_by_conv;
-    if (use_packed_multiseq_prefill) {
-      std::vector<int32_t> cu_host(
-          static_cast<size_t>(metadata_num_seqs) + 1, 0);
-      for (int64_t i = 0; i < metadata_num_seqs; ++i) {
-        cu_host[static_cast<size_t>(i) + 1] =
-            cu_host[static_cast<size_t>(i)] +
-            attn_metadata.q_seq_lens_vec[static_cast<size_t>(i)];
-      }
-      mate_params.cu_seqlens_host = std::move(cu_host);
-    } else {
-      mate_params.cu_seqlens_host =
-          std::vector<int32_t>{0, static_cast<int32_t>(seq_len)};
+    if (pcp_context != nullptr &&
+        musa_pcp::receives_prefix_state(*pcp_context)) {
+      // This rank continues the prompt rows of the preceding rank: take its
+      // recurrent state instead of reading the cache.
+      mate_params.initial_state = musa_pcp::take_prefix_rows(*pcp_context);
     }
-    if (use_mate_gdn_chunked_prefill) {
-      CHECK(attn_metadata.has_initial_states.defined())
-          << "has_initial_states must be populated for Qwen3.5 chunked "
-             "prefill";
-      torch::Tensor initial_state;
-      if (pcp_context != nullptr &&
-          musa_pcp::receives_prefix_state(*pcp_context)) {
-        initial_state = musa_pcp::take_prefix_rows(*pcp_context);
-      } else {
-        initial_state =
-            torch::index_select(ssm_cache, 0, linear_state_read_base_indices);
-        initial_state.mul_(attn_metadata.has_initial_states.view({-1, 1, 1, 1})
-                               .to(initial_state.scalar_type()));
-      }
-      mate_params.initial_state = initial_state;
-    }
-    const int64_t num_seqs_in_pack =
-        use_packed_multiseq_prefill ? metadata_num_seqs : int64_t{1};
-    std::vector<int32_t> global_offsets;
-    CheckpointTargets local_seq_targets;
-    if (pre_conv_rows.defined() && checkpoint_bucket_inputs == nullptr &&
-        !single_checkpoint_runner) {
-      global_offsets.resize(static_cast<size_t>(num_seqs_in_pack), 0);
-      std::vector<int32_t> valid_query_lengths;
-      valid_query_lengths.reserve(static_cast<size_t>(num_seqs_in_pack));
-      for (int64_t i = 0; i < num_seqs_in_pack; ++i) {
-        const size_t s = static_cast<size_t>(i);
-        const int32_t local_len = (*mate_params.cu_seqlens_host)[s + 1] -
-                                  (*mate_params.cu_seqlens_host)[s];
-        valid_query_lengths.push_back(
-            s < attn_metadata.q_seq_lens_vec.size()
-                ? std::min(local_len, attn_metadata.q_seq_lens_vec[s])
-                : local_len);
-        if (pcp_context != nullptr && pcp_context->cp_rank == 1) {
-          if (!pcp_context->is_batch) {
-            global_offsets[s] = pcp_context->row_offsets[1];
-          } else {
-            global_offsets[s] =
-                pcp_context->rank0_seq_ends[s] -
-                (s == 0 ? 0 : pcp_context->rank0_seq_ends[s - 1]);
-          }
-        }
-      }
-      local_seq_targets = collect_gdn_checkpoint_targets(
-          global_offsets,
-          valid_query_lengths,
-          input_params.embedding.linear_state_ids,
-          conv_state_len);
-    }
-
-    torch::Tensor final_state;
-    if (checkpoint_bucket_inputs != nullptr || single_checkpoint_runner) {
-      CHECK(pcp_context != nullptr || single_checkpoint_runner);
-      CHECK(single_checkpoint_runner || use_packed_multiseq_prefill);
-      const int32_t cp_rank =
-          pcp_context != nullptr ? pcp_context->cp_rank : 0;
-      const int32_t single_rows =
-          single_checkpoint_runner ? static_cast<int32_t>(seq_len) : 0;
-      const int32_t single_offset =
-          (single_checkpoint_runner && cp_rank == 1 && pcp_context != nullptr)
-              ? pcp_context->row_offsets[1]
-              : 0;
-      const int32_t single_total_bucket_rows =
-          single_checkpoint_runner
-              ? (pcp_context != nullptr ? pcp_context->row_offsets.back()
-                                        : single_rows)
-              : 0;
-      core_attn_out = torch::empty_like(processed_v);
-      final_state = torch::empty({metadata_num_seqs,
-                                  processed_v.size(2),
-                                  processed_v.size(3),
-                                  processed_q.size(3)},
-                                 ssm_cache.options());
-      using xllm::kernel::musa::piecewise_runner_tensor;
-      mate_params.q = piecewise_runner_tensor(processed_q);
-      mate_params.k = piecewise_runner_tensor(processed_k);
-      mate_params.v = piecewise_runner_tensor(processed_v);
-      mate_params.g = piecewise_runner_tensor(g);
-      mate_params.beta = piecewise_runner_tensor(beta);
-      if (mate_params.initial_state.has_value()) {
-        mate_params.initial_state =
-            piecewise_runner_tensor(*mate_params.initial_state);
-      }
-      const torch::Tensor output = piecewise_runner_tensor(core_attn_out);
-      const torch::Tensor state = piecewise_runner_tensor(final_state);
-      const torch::Tensor conv = piecewise_runner_tensor(pre_conv_rows);
-      const torch::Tensor cu =
-          piecewise_runner_tensor(attn_metadata.q_cu_seq_lens);
-      if (pcp_context != nullptr) {
-        musa_pcp::join_pending_sends(*pcp_context);
-      }
-      xllm::kernel::musa::prefill_with_optional_piecewise_capture(
-          [checkpoint_bucket_inputs,
-           cp_rank,
-           single_rows,
-           single_offset,
-           single_total_bucket_rows,
-           conv_state_len,
-           conv,
-           cu,
-           output,
-           state,
-           ssm_cache,
-           mate_params](
-              const xllm::kernel::musa::AttentionReplayParams& replay_params) {
-            std::vector<int32_t> lengths;
-            std::vector<int32_t> offsets;
-            const std::vector<int32_t>* live_slots = nullptr;
-            if (checkpoint_bucket_inputs != nullptr) {
-              const auto& bucket = *checkpoint_bucket_inputs;
-              lengths = cp_rank == 0 ? bucket.front_lens : bucket.back_lens;
-              offsets = cp_rank == 0 ? std::vector<int32_t>(lengths.size(), 0)
-                                     : bucket.front_lens;
-              live_slots = &bucket.linear_state_ids;
-            } else {
-              const int32_t actual_global_rows =
-                  (replay_params.attn_metadata != nullptr &&
-                   replay_params.actual_num_tokens > 0)
-                      ? static_cast<int32_t>(replay_params.actual_num_tokens)
-                      : single_total_bucket_rows;
-              const int32_t local_valid_rows =
-                  cp_rank == 0
-                      ? std::min<int32_t>(single_rows, actual_global_rows)
-                      : std::clamp<int32_t>(
-                            actual_global_rows - single_offset,
-                            0,
-                            single_rows);
-              CHECK_GT(local_valid_rows, 0);
-              lengths = {local_valid_rows};
-              offsets = {single_offset};
-              live_slots = musa_pcp::single_checkpoint_slots();
-              CHECK(live_slots != nullptr);
-            }
-            std::vector<int32_t> cu_host;
-            cu_host.reserve(lengths.size() + 1);
-            cu_host.push_back(0);
-            for (int32_t rows : lengths) {
-              cu_host.push_back(cu_host.back() + rows);
-            }
-            const int32_t live_rows = cu_host.back();
-            xllm::kernel::musa::MateGatedDeltaRulePrefillParams live =
-                mate_params;
-            live.q = live.q.narrow(1, 0, live_rows);
-            live.k = live.k.narrow(1, 0, live_rows);
-            live.v = live.v.narrow(1, 0, live_rows);
-            live.g = live.g.narrow(1, 0, live_rows);
-            live.beta = live.beta.narrow(1, 0, live_rows);
-            live.cu_seqlens = cu;
-            live.cu_seqlens_host = std::move(cu_host);
-            live.use_fixed_token_capacity = false;
-            const CheckpointTargets targets = collect_gdn_checkpoint_targets(
-                offsets, lengths, *live_slots, conv_state_len);
-            torch::Tensor last_state;
-            const torch::Tensor live_output = output.narrow(1, 0, live_rows);
-            if (targets.empty()) {
-              torch::Tensor values;
-              std::tie(values, last_state) =
-                  xllm::kernel::musa::mate_gated_delta_rule_prefill(live);
-              last_state = last_state.to(ssm_cache.dtype());
-              live_output.copy_(values);
-            } else {
-              std::tie(std::ignore, last_state) =
-                  run_segmented_gdn_prefill(live,
-                                            targets,
-                                            offsets,
-                                            conv,
-                                            ssm_cache,
-                                            conv_state_len,
-                                            live_output);
-            }
-            if (output.size(1) > live_rows) {
-              output.narrow(1, live_rows, output.size(1) - live_rows).zero_();
-            }
-            state.copy_(last_state);
-            return std::make_tuple(output, std::optional<torch::Tensor>());
-          },
-          core_attn_out);
-    } else if (local_seq_targets.empty()) {
-      torch::Tensor mate_final_state;
-      const bool capture_packed_gdn =
-          pcp_context != nullptr && pcp_context->is_batch &&
-          util::get_bool_env("XLLM_MUSA_PCP_GDN_GRAPH", false);
-      if (use_packed_multiseq_prefill &&
-          xllm::kernel::musa::has_padded_piecewise_rows() &&
-          !capture_packed_gdn) {
-        core_attn_out = torch::empty_like(processed_v);
-        mate_final_state =
-            torch::empty({metadata_num_seqs,
-                          processed_v.size(2),
-                          processed_v.size(3),
-                          processed_q.size(3)},
-                         ssm_cache.options().dtype(torch::kFloat32));
-        using xllm::kernel::musa::piecewise_runner_tensor;
-        mate_params.q = piecewise_runner_tensor(processed_q);
-        mate_params.k = piecewise_runner_tensor(processed_k);
-        mate_params.v = piecewise_runner_tensor(processed_v);
-        mate_params.g = piecewise_runner_tensor(g);
-        mate_params.beta = piecewise_runner_tensor(beta);
-        mate_params.cu_seqlens =
-            piecewise_runner_tensor(attn_metadata.q_cu_seq_lens);
-        if (mate_params.initial_state.has_value()) {
-          mate_params.initial_state =
-              piecewise_runner_tensor(*mate_params.initial_state);
-        }
-        const torch::Tensor output_saved =
-            piecewise_runner_tensor(core_attn_out);
-        const torch::Tensor state_saved =
-            piecewise_runner_tensor(mate_final_state);
-        if (pcp_context != nullptr) {
-          musa_pcp::join_pending_sends(*pcp_context);
-        }
-        xllm::kernel::musa::prefill_with_optional_piecewise_capture(
-            [mate_params, output_saved, state_saved](
-                const xllm::kernel::musa::AttentionReplayParams&) {
-              auto local_mate_params = mate_params;
-              const auto [out, state] =
-                  xllm::kernel::musa::mate_gated_delta_rule_prefill(
-                      local_mate_params);
-              output_saved.copy_(out);
-              state_saved.copy_(state);
-              return std::make_tuple(output_saved,
-                                     std::optional<torch::Tensor>());
-            },
-            core_attn_out);
-      } else {
-        std::tie(core_attn_out, mate_final_state) =
-            xllm::kernel::musa::mate_gated_delta_rule_prefill(mate_params);
-      }
-      final_state = mate_final_state.to(ssm_cache.dtype());
-    } else {
-      std::tie(core_attn_out, final_state) =
-          run_segmented_gdn_prefill(mate_params,
-                                    local_seq_targets,
-                                    global_offsets,
-                                    pre_conv_rows,
-                                    ssm_cache,
-                                    conv_state_len);
-    }
+    torch::Tensor mate_final_state;
+    std::tie(core_attn_out, mate_final_state) =
+        xllm::kernel::musa::mate_gated_delta_rule_prefill(mate_params);
+    const torch::Tensor final_state = mate_final_state.to(ssm_cache.dtype());
     ssm_cache.index_put_({linear_state_base_indices}, final_state);
     if (pcp_context != nullptr) {
       musa_pcp::send_prefix_rows(final_state, *pcp_context);
@@ -1728,51 +808,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       musa_pcp::defer_final_state(
           ssm_cache, linear_state_base_indices, *pcp_context);
     }
-  } else if (use_mate_gdn_prefill) {
-    // Multi-sequence prefill packs rows from host lengths, so the recurrence
-    // runs between captured segments.
-    core_attn_out = torch::empty_like(processed_v);
-    torch::Tensor q_saved =
-        xllm::kernel::musa::piecewise_runner_tensor(processed_q);
-    torch::Tensor k_saved =
-        xllm::kernel::musa::piecewise_runner_tensor(processed_k);
-    torch::Tensor v_saved =
-        xllm::kernel::musa::piecewise_runner_tensor(processed_v);
-    torch::Tensor g_saved = xllm::kernel::musa::piecewise_runner_tensor(g);
-    torch::Tensor beta_saved =
-        xllm::kernel::musa::piecewise_runner_tensor(beta);
-    torch::Tensor state_indices_saved =
-        xllm::kernel::musa::piecewise_runner_tensor(linear_state_base_indices);
-    torch::Tensor output_saved =
-        xllm::kernel::musa::piecewise_runner_tensor(core_attn_out);
-    const double scale =
-        1.0 / std::sqrt(static_cast<double>(processed_q.size(-1)));
-    xllm::kernel::musa::prefill_with_optional_piecewise_capture(
-        [q_saved,
-         k_saved,
-         v_saved,
-         g_saved,
-         beta_saved,
-         state_indices_saved,
-         output_saved,
-         ssm_cache,
-         scale](const xllm::kernel::musa::
-                    AttentionReplayParams& /*unused*/) mutable {
-          xllm::kernel::musa::MateGatedDeltaRulePrefillParams mate_params;
-          mate_params.q = q_saved;
-          mate_params.k = k_saved;
-          mate_params.v = v_saved;
-          mate_params.g = g_saved;
-          mate_params.beta = beta_saved;
-          mate_params.scale = scale;
-          auto [output, final_state] =
-              xllm::kernel::musa::mate_gated_delta_rule_prefill(mate_params);
-          output_saved.copy_(output);
-          ssm_cache.index_put_({state_indices_saved},
-                               final_state.to(ssm_cache.dtype()));
-          return std::make_tuple(output_saved, std::optional<torch::Tensor>());
-        },
-        core_attn_out);
   } else if (!use_spec_verify && attn_metadata.is_prefill &&
              !attn_metadata.is_chunked_prefill) {
     xllm::kernel::ChunkGatedDeltaRuleParams chunk_gated_delta_params;
@@ -1830,67 +865,32 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         {linear_state_base_indices},
         last_recurrent_state.transpose(-1, -2).to(ssm_cache.dtype()));
   } else if (use_spec_verify) {
-    torch::Tensor state_indices =
-        get_mtp_state_indices(verify_cache,
-                              logical_state_indices,
-                              input_params.num_accepted_tokens,
-                              device,
-                              checkpoint_stride,
-                              batch_size,
-                              seq_len);
+    torch::Tensor spec_linear_state_base_indices =
+        expand_sequence_tensor_to_batch(
+            linear_state_base_indices, batch_size, "linear_state_base_indices");
+    torch::Tensor step_offsets =
+        torch::arange(seq_len,
+                      torch::TensorOptions()
+                          .dtype(spec_linear_state_base_indices.dtype())
+                          .device(device));
     torch::Tensor checkpoint_indices =
-        get_mtp_checkpoint_state_indices(verify_cache,
-                                         logical_state_indices,
-                                         device,
-                                         checkpoint_stride,
-                                         batch_size,
-                                         seq_len);
+        spec_linear_state_base_indices.unsqueeze(1) + step_offsets;
     double scale = 1.0 / std::sqrt(static_cast<float>(processed_q.size(-1)));
-    if (use_mate_mtp) {
-      LOG_FIRST_N(INFO, 1) << "[GDN_MTP] using mate checkpoint kernel nk="
-                           << (num_k_heads_ / tp_size_)
-                           << " nv=" << (num_v_heads_ / tp_size_)
-                           << " seq_len=" << seq_len
-                           << " dtype=" << processed_q.scalar_type();
-      auto output = torch::empty_like(processed_v);
-      xllm::kernel::musa::MateGatedDeltaRuleMtpParams mate_params;
-      mate_params.q = processed_q;
-      mate_params.k = processed_k;
-      mate_params.v = processed_v;
-      mate_params.A_log = A_log_;
-      mate_params.a = a;
-      mate_params.dt_bias = dt_bias_;
-      mate_params.b = b;
-      mate_params.state = ssm_cache;
-      mate_params.state_indices = state_indices;
-      mate_params.checkpoint_state_indices = checkpoint_indices;
-      mate_params.num_k_heads = num_k_heads_ / tp_size_;
-      mate_params.num_v_heads = num_v_heads_ / tp_size_;
-      mate_params.head_k_dim = head_k_dim_;
-      mate_params.head_v_dim = head_v_dim_;
-      mate_params.scale = scale;
-      mate_params.output = output;
-      core_attn_out =
-          xllm::kernel::musa::mate_gated_delta_rule_mtp(mate_params);
-
-      // Each verified step already has its own SSM checkpoint row, and the
-      // next verify starts from the accepted row, so there is nothing to
-      // commit after rejection.
-      verify_cache->layer_states[gdn_layer_id].ssm_intermediate =
-          torch::Tensor();
-      verify_cache->layer_states[gdn_layer_id].ssm_state_transposed = false;
+    if (use_fused_spec_verify) {
+      core_attn_out = kernel::musa::gated_delta_rule_spec_verify(
+          processed_q,
+          processed_k,
+          processed_v,
+          ssm_cache,
+          checkpoint_indices,
+          input_params.num_accepted_tokens,
+          A_log_,
+          a,
+          dt_bias_,
+          b,
+          scale,
+          fla_ssm_state_layout);
     } else {
-      LOG_FIRST_N(WARNING, 3)
-          << "[GDN_MTP] FALLBACK run_spec_verify_gated_delta_rule nk="
-          << (num_k_heads_ / tp_size_) << " nv=" << (num_v_heads_ / tp_size_)
-          << " seq_len=" << seq_len << " mate_env=" << use_mate_gdn_mtp_kernel()
-          << " num_acc_def=" << input_params.num_accepted_tokens.defined()
-          << " ckpt_avail="
-          << xllm::kernel::musa::mate_gdn_mtp_checkpoint_module_available(
-                 num_k_heads_ / tp_size_,
-                 num_v_heads_ / tp_size_,
-                 processed_q.scalar_type(),
-                 seq_len);
       core_attn_out = run_spec_verify_gated_delta_rule(
           processed_q,
           processed_k,
@@ -1903,16 +903,14 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
           attn_metadata.q_cu_seq_lens,
           attn_metadata.q_seq_lens_vec,
           fla_ssm_state_layout,
-          scale,
-          verify_cache,
-          gdn_layer_id);
+          scale);
     }
   } else if (is_any_prefill) {
     CHECK_GE(attn_metadata.q_seq_lens_vec.size(),
              static_cast<size_t>(batch_size))
         << "q_seq_lens_vec must be populated for Qwen3.5 prefill.";
     torch::Tensor initial_state_tensor =
-        torch::index_select(ssm_cache, 0, linear_state_read_base_indices);
+        torch::index_select(ssm_cache, 0, linear_state_base_indices);
     CHECK_EQ(input_params.linear_state_validity_mask.size(),
              input_params.embedding.linear_state_ids.size())
         << "linear state validity mask must be sequence-scoped.";
@@ -2089,17 +1087,9 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
                           .contiguous();
     }
   }
+  auto z_reshaped = z.view({-1, z.size(-1)});
   auto core_attn_out_reshaped =
       core_attn_out.view({-1, core_attn_out.size(-1)});
-  if (can_fuse_output_norm_quant(
-          attn_metadata, core_attn_out_reshaped, original_num_tokens)) {
-    auto [quantized, scales] = norm_->forward_quant_fp8(
-        core_attn_out_reshaped, z.view({-1, z.size(-2), z.size(-1)}));
-    return o_proj_->forward_block_fp8_quantized(
-        quantized.view({original_num_tokens, -1}),
-        scales.view({original_num_tokens, -1}));
-  }
-  auto z_reshaped = z.reshape({-1, z.size(-1)});
   auto norm_out = norm_->forward(core_attn_out_reshaped, z_reshaped);
   auto z_shape_og = z.sizes().vec();
   norm_out = norm_out.view(z_shape_og);
@@ -2108,9 +1098,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   // Project the normalized attention output back to hidden size.
   auto rearranged_norm =
       norm_out.reshape({norm_out.size(0), norm_out.size(1) * norm_out.size(2)});
-  if (!use_packed_multiseq_prefill) {
-    rearranged_norm = reshape_qkvz_unpad(attn_metadata, rearranged_norm);
-  }
+  rearranged_norm = reshape_qkvz_unpad(attn_metadata, rearranged_norm);
   // For chunked prefill or spec verify, reshape_qkvz_with_pad may pad each
   // batch to max_len, causing output tokens > original_num_tokens. We need to
   // slice back to original_num_tokens to match residual shape for add_rms_norm.
@@ -2120,24 +1108,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         rearranged_norm.slice(0, 0, original_num_tokens).contiguous();
   }
   return o_proj_->forward(rearranged_norm);
-}
-
-bool Qwen3GatedDeltaNetBaseImpl::can_fuse_output_norm_quant(
-    const AttentionMetadata& attn_metadata,
-    const torch::Tensor& head_rows,
-    int64_t num_tokens) const {
-  if (!o_proj_->supports_block_fp8_quantized_input() ||
-      !norm_->supports_quant_fp8(head_rows) ||
-      head_rows.size(0) != num_tokens * (num_v_heads_ / tp_size_)) {
-    return false;
-  }
-  if (!attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill) {
-    return true;
-  }
-  // Fused norm+quant is valid whenever head_rows contains no padding rows:
-  // either every sequence equals max_query_len or multi-sequence prefill kept
-  // the packed [1, num_tokens] layout.
-  return !attn_metadata.q_seq_lens_vec.empty();
 }
 
 torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
@@ -2155,20 +1125,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
                    : attn_metadata.q_seq_lens.size(0);
   valid_batches.reserve(bs);
   int64_t max_len = attn_metadata.max_query_len;
-  const bool uniform_max_len =
-      bs == 1 ||
-      (has_host_lens &&
-       static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size()) >= bs &&
-       std::all_of(attn_metadata.q_seq_lens_vec.begin(),
-                   attn_metadata.q_seq_lens_vec.begin() + bs,
-                   [max_len](int32_t len) { return len == max_len; }));
-  // Only flat token rows can bypass unpadding. A one-token CP shard also
-  // satisfies size(0) == bs * max_len as [1, 1, dim], but convolution and the
-  // output projection still require the rank-2 [tokens, dim] layout.
-  if (uniform_max_len && padded_qkvz.dim() == 2 &&
-      padded_qkvz.is_contiguous() && padded_qkvz.size(0) == bs * max_len) {
-    return padded_qkvz;
-  }
   const auto& ori_seq_lens = attn_metadata.q_seq_lens;
   auto reshaped_qkvz = padded_qkvz.view({bs, max_len, -1});
   // Fallback when host lengths are absent: stage the device q_seq_lens to the
@@ -2185,7 +1141,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
     valid_batches.emplace_back(valid_batch);
   }
   if (valid_batches.size() == 1) {
-    return valid_batches[0];
+    return valid_batches[0].contiguous();
   }
   return torch::cat(valid_batches, 0).contiguous();
 }
@@ -2210,30 +1166,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::get_linear_state_indices(
       torch::TensorOptions().dtype(torch::kInt).device(device));
 }
 
-torch::Tensor Qwen3GatedDeltaNetBaseImpl::get_linear_state_read_indices(
-    const ModelInputParams& input_params,
-    const torch::Device& device) const {
-  if (input_params.embedding.linear_state_read_indices.defined()) {
-    torch::Tensor indices = input_params.embedding.linear_state_read_indices;
-    if (indices.device() != device || indices.scalar_type() != torch::kInt) {
-      indices =
-          indices.to(torch::TensorOptions().dtype(torch::kInt).device(device),
-                     /*non_blocking=*/true,
-                     /*copy=*/true);
-    }
-    return indices.contiguous();
-  }
-  if (!input_params.embedding.linear_state_read_ids.empty()) {
-    CHECK_EQ(input_params.embedding.linear_state_read_ids.size(),
-             input_params.embedding.linear_state_ids.size())
-        << "linear_state_read_ids must match linear_state_ids size";
-    return torch::tensor(
-        input_params.embedding.linear_state_read_ids,
-        torch::TensorOptions().dtype(torch::kInt).device(device));
-  }
-  return get_linear_state_indices(input_params, device);
-}
-
 torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_with_pad(
     const AttentionMetadata& attn_metadata,
     const torch::Tensor& qkvz) const {
@@ -2247,20 +1179,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_with_pad(
       attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
   if (!need_padding) {
     return qkvz.view({bs, -1, qkvz.size(-1)});
-  }
-  // When all sequences have uniform max_len (e.g. bs == 1, or MTP speculative
-  // verification where every sequence has K+1 tokens and qkvz.size(0) ==
-  // bs * max_len), preserve storage as a zero-copy view instead of slicing,
-  // stacking, and launching KernelConcatNy in every GDN layer.
-  const bool uniform_max_len =
-      bs == 1 ||
-      (has_host_lens &&
-       static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size()) >= bs &&
-       std::all_of(attn_metadata.q_seq_lens_vec.begin(),
-                   attn_metadata.q_seq_lens_vec.begin() + bs,
-                   [max_len](int32_t len) { return len == max_len; }));
-  if (uniform_max_len && qkvz.is_contiguous() && qkvz.size(0) == bs * max_len) {
-    return qkvz.view({bs, max_len, qkvz.size(-1)});
   }
   std::vector<torch::Tensor> batches;
   batches.reserve(bs);

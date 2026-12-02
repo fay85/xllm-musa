@@ -188,6 +188,11 @@ at::Tensor hc_post(const at::Tensor& x,
                    const at::Tensor& post,
                    const at::Tensor& comb);
 
+torch::Tensor hc_post_va(const torch::Tensor& x,
+                         const torch::Tensor& residual,
+                         const torch::Tensor& post,
+                         const torch::Tensor& comb);
+
 std::tuple<at::Tensor, at::Tensor> quant_lightning_indexer(
     const at::Tensor& query,
     const at::Tensor& key,
@@ -240,6 +245,39 @@ torch::Tensor lightning_indexer_out(
     bool return_value,
     torch::Tensor& sparse_indices_out,
     torch::Tensor& sparse_values_out);
+
+torch::Tensor key_pool(const torch::Tensor& hidden_states,
+                       const torch::Tensor& key_weight,
+                       const torch::Tensor& gate_weight,
+                       const torch::Tensor& ape,
+                       torch::Tensor& state_cache,
+                       const torch::Tensor& block_table,
+                       const torch::Tensor& start_positions,
+                       const torch::Tensor& norm_weight,
+                       const torch::Tensor& norm_bias,
+                       const torch::Tensor& cu_seqlens,
+                       int64_t pool_size,
+                       double norm_epsilon);
+
+std::tuple<torch::Tensor, torch::Tensor> pool_key_indexer(
+    const torch::Tensor& query,
+    const torch::Tensor& pool_key,
+    const torch::Tensor& weights,
+    const torch::Tensor& pool_tail_k,
+    int64_t topk,
+    int64_t pool_size,
+    bool return_value,
+    const c10::optional<torch::Tensor>& q_descale,
+    const c10::optional<torch::Tensor>& k_descale,
+    const c10::optional<torch::Tensor>& actual_seq_q,
+    const c10::optional<torch::Tensor>& actual_seq_k,
+    const c10::optional<torch::Tensor>& block_table,
+    c10::string_view layout_q,
+    c10::string_view layout_k,
+    int64_t mask_mode,
+    int64_t quant_mode,
+    int64_t sparse_indices_mode);
+
 at::Tensor hc_pre_inv_rms(const at::Tensor& x, double epsilon);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gamma_add_rms_norm(
@@ -248,6 +286,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gamma_add_rms_norm(
     const torch::Tensor& gamma,
     double epsilon,
     bool add_gamma_offset);
+
+// DeepSeek-V4.1 RMSNorm + cast: normalises ``x`` over its last axis and returns
+// both the cast-normalised output ``y`` and its FP32 copy ``y_fp32``.
+// Dispatched to the migrated ACLNN entry point ``aclnnRmsNormCastVa``
+// (third_party/xllm_ops, op name ``RmsNormCastVa``).
+std::tuple<torch::Tensor, torch::Tensor> rms_norm_cast_va(
+    const torch::Tensor& x,
+    const torch::Tensor& gamma,
+    double epsilon);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_pre_sinkhorn(
     const at::Tensor& mixes,
@@ -278,6 +325,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre_fused(
     int64_t hc_sinkhorn_iters,
     double norm_eps,
     double hc_eps);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+hc_pre_va(const torch::Tensor& hidden,
+          const torch::Tensor& hc_fn,
+          const torch::Tensor& hc_scale,
+          const torch::Tensor& hc_base,
+          const std::optional<torch::Tensor>& pre_mix,
+          int64_t hc_mult,
+          int64_t hc_sinkhorn_iters,
+          double norm_eps,
+          double hc_eps);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
     const at::Tensor& x,
@@ -474,6 +532,62 @@ at::Tensor quant_lightning_indexer_metadata(
     int64_t cmp_ratio,
     const c10::string_view device);
 
+// QuantLightningIndexerV2 metadata factory, DeepSeek-V4.1 migration (1024 x
+// int32), the companion of quant_lightning_indexer_v2_va, dispatched to the
+// migrated hand-written ACLNN entry point
+// ``aclnnQuantLightningIndexerV2MetadataVa``. Every Tensor argument is
+// optional, so the dispatcher may have no device key to route on.
+torch::Tensor quant_lightning_indexer_v2_metadata_va(
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t topk,
+    int64_t quant_mode,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& cu_seqlens_k,
+    const std::optional<torch::Tensor>& seqused_q,
+    const std::optional<torch::Tensor>& seqused_k,
+    const std::optional<torch::Tensor>& cmp_residual_k,
+    int64_t batch_size,
+    int64_t max_seqlen_q,
+    int64_t max_seqlen_k,
+    c10::string_view layout_q,
+    c10::string_view layout_k,
+    int64_t mask_mode,
+    int64_t cmp_ratio,
+    c10::string_view device);
+
+// QuantLightningIndexerV2Va, DeepSeek-V4.1 migration: the fused candidate entry
+// of the two-level top-k index pool (candidate_mode 1=source / 2=consumer /
+// 3=off), dispatched to the hand-written ACLNN entry point
+// aclnnQuantLightningIndexerV2Va.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+quant_lightning_indexer_v2_va(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& weights,
+    const torch::Tensor& query_dequant_scale,
+    const torch::Tensor& key_dequant_scale,
+    int64_t topk,
+    int64_t quant_mode,
+    const std::optional<torch::Tensor>& candidate_topk_index,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& cu_seqlens_k,
+    const std::optional<torch::Tensor>& seqused_q,
+    const std::optional<torch::Tensor>& seqused_k,
+    const std::optional<torch::Tensor>& cmp_residual_k,
+    const std::optional<torch::Tensor>& block_table,
+    const std::optional<torch::Tensor>& output_idx_offset,
+    const std::optional<torch::Tensor>& metadata,
+    int64_t max_seqlen_q,
+    c10::string_view layout_q,
+    c10::string_view layout_k,
+    int64_t mask_mode,
+    int64_t cmp_ratio,
+    int64_t candidate_mode,
+    int64_t candidate_topk_blocks,
+    int64_t candidate_block_size);
+
 at::Tensor sparse_attn_sharedkv_metadata(
     int64_t num_heads_q,
     int64_t num_heads_kv,
@@ -594,4 +708,122 @@ torch::Tensor layer_norm_fwd_aclnn(
     int64_t group_size = -1,
     bool norm_before_gate = true,
     bool is_rms_norm = false);
+torch::Tensor smla_va_metadata(
+    int64_t num_heads_q,
+    int64_t num_heads_kv,
+    int64_t head_dim,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& cu_seqlens_ori_kv,
+    const std::optional<torch::Tensor>& cu_seqlens_cmp_kv,
+    const std::optional<torch::Tensor>& seqused_q,
+    const std::optional<torch::Tensor>& seqused_ori_kv,
+    const std::optional<torch::Tensor>& seqused_cmp_kv,
+    const std::optional<torch::Tensor>& cmp_residual_kv,
+    const std::optional<torch::Tensor>& ori_topk_length,
+    const std::optional<torch::Tensor>& cmp_topk_length,
+    int64_t batch_size,
+    int64_t max_seqlen_q,
+    int64_t max_seqlen_ori_kv,
+    int64_t max_seqlen_cmp_kv,
+    int64_t ori_topk,
+    int64_t cmp_topk,
+    int64_t cmp_ratio,
+    int64_t ori_mask_mode,
+    int64_t cmp_mask_mode,
+    int64_t ori_win_left,
+    int64_t ori_win_right,
+    c10::string_view layout_q,
+    c10::string_view layout_kv,
+    bool has_ori_kv,
+    bool has_cmp_kv);
+
+std::tuple<torch::Tensor, torch::Tensor> smla_va(
+    const torch::Tensor& q,
+    const std::optional<torch::Tensor>& ori_kv,
+    const std::optional<torch::Tensor>& cmp_kv,
+    const std::optional<torch::Tensor>& ori_sparse_indices,
+    const std::optional<torch::Tensor>& cmp_sparse_indices,
+    const std::optional<torch::Tensor>& ori_block_table,
+    const std::optional<torch::Tensor>& cmp_block_table,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& cu_seqlens_ori_kv,
+    const std::optional<torch::Tensor>& cu_seqlens_cmp_kv,
+    const std::optional<torch::Tensor>& seqused_q,
+    const std::optional<torch::Tensor>& seqused_ori_kv,
+    const std::optional<torch::Tensor>& seqused_cmp_kv,
+    const std::optional<torch::Tensor>& cmp_residual_kv,
+    const std::optional<torch::Tensor>& ori_topk_length,
+    const std::optional<torch::Tensor>& cmp_topk_length,
+    const std::optional<torch::Tensor>& sinks,
+    const std::optional<torch::Tensor>& metadata,
+    double softmax_scale,
+    int64_t cmp_ratio,
+    int64_t ori_mask_mode,
+    int64_t cmp_mask_mode,
+    int64_t ori_win_left,
+    int64_t ori_win_right,
+    c10::string_view layout_q,
+    c10::string_view layout_kv,
+    int64_t topk_value_mode,
+    bool return_softmax_lse);
+
+// Stable resident sparse KV offloading. The selection payload is
+// (capacity * 17, 128, 1, head_dim). The capacity probe returns the installed
+// vendor value, or -1 when the vendor package does not export the capacity
+// symbol. The operator entries below are linked against the vendor, so a
+// package without this family fails at load; treat the probe as a capacity
+// check, not as a load-time feature gate.
+inline constexpr int64_t kDsaKvOffloadingSelectionCapacity = 2176;
+
+int64_t dsa_kv_offloading_selection_capacity();
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+dsa_kv_offloading_update_nope_out(torch::Tensor& host,
+                                  const torch::Tensor& block_table,
+                                  const torch::Tensor& descriptor,
+                                  const torch::Tensor& current_map,
+                                  const torch::Tensor& topk,
+                                  const torch::Tensor& append_slots,
+                                  const torch::Tensor& current,
+                                  torch::Tensor& selection,
+                                  torch::Tensor& indices,
+                                  torch::Tensor& lengths,
+                                  torch::Tensor& selection_table,
+                                  torch::Tensor& resident,
+                                  torch::Tensor& slots,
+                                  torch::Tensor& count,
+                                  torch::Tensor& compact_indices);
+void dsa_kv_offloading_update_rope_with_plan_out(
+    torch::Tensor& host,
+    const torch::Tensor& block_table,
+    const torch::Tensor& descriptor,
+    const torch::Tensor& current_map,
+    const torch::Tensor& topk,
+    const torch::Tensor& append_slots,
+    const torch::Tensor& current,
+    torch::Tensor& selection,
+    torch::Tensor& indices,
+    torch::Tensor& lengths,
+    torch::Tensor& selection_table,
+    torch::Tensor& resident,
+    torch::Tensor& slots,
+    torch::Tensor& count,
+    torch::Tensor& host_rope,
+    const torch::Tensor& current_rope,
+    torch::Tensor& selection_rope,
+    torch::Tensor& plan_tokens,
+    torch::Tensor& plan_slots);
+void dsa_kv_offloading_serve_rope_planned_out(torch::Tensor& host,
+                                              torch::Tensor& host_rope,
+                                              const torch::Tensor& block_table,
+                                              const torch::Tensor& descriptor,
+                                              const torch::Tensor& current_map,
+                                              const torch::Tensor& plan_tokens,
+                                              const torch::Tensor& plan_slots,
+                                              const torch::Tensor& append_slots,
+                                              const torch::Tensor& current,
+                                              const torch::Tensor& current_rope,
+                                              torch::Tensor& selection,
+                                              torch::Tensor& selection_rope);
+
 }  // namespace xllm::kernel::npu

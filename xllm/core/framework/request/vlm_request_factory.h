@@ -16,16 +16,19 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/message.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "framework/chat_template/jinja_chat_template.h"
+#include "core/util/binary_payload.h"
+#include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
 #include "framework/request/request_output.h"
@@ -37,6 +40,7 @@ limitations under the License.
 
 namespace xllm {
 
+class Call;
 class Tokenizer;
 
 // Factory that assembles a domain Request aggregate for the VLM path from raw
@@ -51,33 +55,46 @@ class Tokenizer;
 class VLMRequestFactory final {
  public:
   VLMRequestFactory(MultimodalProcessorBase* processor,
-                    JinjaChatTemplate* chat_template,
+                    ChatTemplate* chat_template,
                     const Tokenizer* tokenizer,
                     const ModelArgs* model_args,
                     const Options* options,
-                    RateLimiter* rate_limiter);
+                    RateLimiter* rate_limiter,
+                    OutputsFunc rpc_response_handler);
+
+  ~VLMRequestFactory() = default;
+
+  Status validate_multimodal_request(const RequestParams& sp) const;
+  Status preprocess(PreparedMultimodalInput& input) const;
 
   // completion: a text prompt plus already-decoded multimodal data.
-  std::shared_ptr<Request> create(std::string prompt,
-                                  MMData mm_data,
-                                  const RequestParams& sp,
-                                  OutputCallback callback);
+  std::shared_ptr<Request> create_request(std::string prompt,
+                                          MMData mm_data,
+                                          const RequestParams& sp,
+                                          std::optional<Call*> call,
+                                          OutputCallback callback);
 
   // chat: decodes the multimodal payload and renders messages into a prompt,
   // then delegates to the completion overload above.
-  std::shared_ptr<Request> create(
-      std::vector<Message> messages,
-      const RequestParams& sp,
-      std::string payload,
-      OutputCallback callback,
-      bool use_prompt_as_is = false,
-      std::optional<std::vector<int32_t>> pretokenized_ids = std::nullopt);
+  std::shared_ptr<Request> create_request(std::vector<Message> messages,
+                                          const RequestParams& sp,
+                                          BinaryPayload payload,
+                                          std::optional<Call*> call,
+                                          OutputCallback callback,
+                                          bool use_prompt_as_is = false);
 
  private:
+  OutputsFunc rpc_response_handler_;
+
+  Status process_media(const std::vector<Message>& messages,
+                       BinaryPayload payload,
+                       MMData& mm_data) const;
+
   std::shared_ptr<Request> build_request(std::string prompt,
                                          std::vector<int32_t> prompt_tokens,
                                          MMData mm_data,
                                          const RequestParams& sp,
+                                         std::optional<Call*> call,
                                          OutputCallback callback);
 
   // Builds the stopping checker, encoding any stop sequences. Returns
@@ -90,7 +107,7 @@ class VLMRequestFactory final {
       const OutputCallback& callback);
 
   MultimodalProcessorBase* processor_ = nullptr;
-  JinjaChatTemplate* chat_template_ = nullptr;
+  ChatTemplate* chat_template_ = nullptr;
   const Tokenizer* tokenizer_ = nullptr;
   const ModelArgs* model_args_ = nullptr;
   const Options* options_ = nullptr;

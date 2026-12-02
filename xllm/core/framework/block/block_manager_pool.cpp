@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
+#include <unordered_map>
 
 #include "block_manager_impl.h"
 #include "common/global_flags.h"
@@ -24,15 +26,12 @@ limitations under the License.
 #include "concurrent_block_manager_impl.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "framework/model/model_input_params.h"
+#include "framework/prefix_cache/prefix_cache_journal.h"
 #include "framework/xtensor/page_allocator.h"
 #include "framework/xtensor/phy_page_pool.h"
 #include "framework/xtensor/xtensor_block_manager_impl.h"
 #include "linear_state_block_manager.h"
-#include "util/env_var.h"
-#if defined(USE_MUSA)
-#include "framework/block/musa/deepseek_v4_prefix_cache_policy.h"
-#include "framework/block/musa/deepseek_v4_prefix_transfer.h"
-#endif
+#include "util/utils.h"
 
 namespace xllm {
 
@@ -49,6 +48,7 @@ BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
       host_linear_capacity->second > 0;
   block_options.num_blocks(options_.num_blocks())
       .block_size(options_.block_size())
+      .swa_block_size(options_.swa_block_size())
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.enable_kvcache_store())
@@ -56,23 +56,19 @@ BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
       .sliding_window_size(options_.sliding_window_size())
       .swa_blocks_per_seq(options_.swa_blocks_per_seq())
       .swa_num_blocks(options_.swa_num_blocks())
-      .c4_num_blocks(options_.c4_num_blocks())
-      .c128_num_blocks(options_.c128_num_blocks())
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .manager_types(options_.manager_types())
-      .compress_ratios(options_.compress_ratios())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .hasher_type(options_.hasher_type())
       .enable_xtensor(options_.enable_xtensor())
       .num_layers(options_.num_layers())
       .slot_size(options_.slot_size())
       .model_id(options_.model_id())
-      .model_type(options_.model_type())
       .enable_linear_state(options_.enable_linear_state())
       .linear_state_num_slots(options_.linear_state_num_slots())
-      .linear_state_ckpt_slots(options_.linear_state_ckpt_slots())
       .preserve_decode_checkpoint(options_.enable_host_offload() &&
                                   has_host_linear_destination)
+      .enable_schedule_overlap(options_.enable_schedule_overlap())
       .num_speculative_tokens(options_.num_speculative_tokens())
       .instance_is_decode(options_.instance_is_decode());
 
@@ -80,16 +76,14 @@ BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
     // The pool always holds a CompositeBlockManager. Its KV leaf is a flat
     // BlockManagerImpl, or an XTensorBlockManagerImpl when enable_xtensor (the
     // builder picks); the grouped leaves come from manager_types -- V4's
-    // SWA / C4 / C128 or V4.1's SWA / C2 / C1; the LINEAR leaf is added by the
+    // SWA / KV; the LINEAR leaf is added by the
     // builder when enable_linear_state. The per-sequence
     // EMBEDDING resource leaf is appended here under the EMBEDDING key when
     // spec decode needs it. Every leaf is routed by its BlockType.
     auto leaves = build_composite_leaves(block_options, /*dp_rank=*/i);
     if (options_.num_speculative_tokens() > 0) {
-      // EMBEDDING leaf needs the same concurrency wrapper as the other leaves
-      // when sequence-level entry points run off the scheduler thread (disagg
-      // PD / kvcache store prefill threadpools call try_allocate concurrently,
-      // and the host-offload D2H callback frees blocks off-thread).
+      // EMBEDDING uses the same wrapper as the other leaves when sequence-level
+      // entry points run off the scheduler thread.
       std::unique_ptr<BlockManager> embedding_leaf =
           std::make_unique<EmbeddingBlockManager>(
               /*num_blocks=*/options_.num_embedding_blocks(),
@@ -106,20 +100,13 @@ BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
                                            /*participates_in_admission=*/false,
                                            /*supports_prefix_cache=*/false});
     }
-    block_managers_.emplace_back(std::make_unique<CompositeBlockManager>(
-        std::move(leaves), block_options));
+    auto manager = std::make_unique<CompositeBlockManager>(std::move(leaves),
+                                                           block_options);
+    add_pool_metrics(*manager, i, "device");
+    block_managers_.emplace_back(std::move(manager));
   }
   swap_block_transfer_infos_.clear();
   swap_block_transfer_infos_.resize(block_managers_.size());
-#if defined(USE_MUSA)
-  musa::initialize_deepseek_v4_prefix_cache(this, dp_size);
-#endif
-}
-
-BlockManagerPool::~BlockManagerPool() {
-#if defined(USE_MUSA)
-  musa::destroy_deepseek_v4_prefix_cache(this);
-#endif
 }
 
 int32_t BlockManagerPool::get_manager_with_max_available_blocks() const {
@@ -134,10 +121,8 @@ int32_t BlockManagerPool::get_manager_with_max_available_blocks() const {
   std::vector<size_t> candidate_indices;
   candidate_indices.reserve(block_managers_.size());
   for (size_t i = 0; i < block_managers_.size(); ++i) {
-    const size_t total_blocks = block_managers_[i]->num_total_blocks();
-    const size_t used_blocks = block_managers_[i]->num_used_blocks();
-    CHECK_LE(used_blocks, total_blocks);
-    const size_t available_blocks = total_blocks - used_blocks;
+    const size_t available_blocks = block_managers_[i]->num_available_blocks();
+    CHECK_LE(available_blocks, block_managers_[i]->num_total_blocks());
     if (candidate_indices.empty() || available_blocks > max_available) {
       max_available = available_blocks;
       candidate_indices.clear();
@@ -164,169 +149,14 @@ int32_t BlockManagerPool::select_dp_rank() const {
 }
 
 int32_t BlockManagerPool::get_dp_rank(Sequence* sequence) const {
-  if (sequence == nullptr) {
-    return get_manager_with_max_available_blocks();
-  }
+  int32_t dp_rank;
   if (sequence->dp_rank() >= 0) {
-    return sequence->dp_rank();
+    dp_rank = sequence->dp_rank();
+  } else {
+    dp_rank = get_manager_with_max_available_blocks();
+    sequence->set_dp_rank(dp_rank);
   }
-
-  int32_t selected_rank = -1;
-  if (options_.enable_prefix_cache() && block_managers_.size() > 1 &&
-      sequence->num_tokens() > 0) {
-    // Enable load-aware prefix affinity balancing by default on Decode DP
-    // pools (can be disabled via XLLM_DECODE_DP_PREFIX_BALANCE=0).
-    const bool balance_affinity =
-        options_.instance_is_decode() &&
-        util::get_bool_env("XLLM_DECODE_DP_PREFIX_BALANCE", true);
-    static const size_t min_affinity_tokens =
-        static_cast<size_t>(std::max<int64_t>(
-            1, util::get_int_env("XLLM_DP_PREFIX_AFFINITY_MIN_TOKENS", 4096)));
-    static const size_t max_affinity_load_skew =
-        static_cast<size_t>(std::max<int64_t>(
-            0, util::get_int_env("XLLM_DP_PREFIX_AFFINITY_MAX_SKEW", 1)));
-
-    const size_t block_size =
-        std::max<size_t>(1, static_cast<size_t>(options_.block_size()));
-    const size_t needed_blocks = (sequence->num_tokens() - 1) / block_size + 1;
-
-    struct RankCandidate {
-      size_t rank = 0;
-      size_t available_blocks = 0;
-      size_t active_seqs = 0;
-      bool has_seq_load = false;
-      size_t hit_tokens = 0;
-    };
-    std::vector<RankCandidate> candidates;
-    candidates.reserve(block_managers_.size());
-    size_t min_active_seqs = std::numeric_limits<size_t>::max();
-    bool any_seq_load = false;
-
-    for (size_t i = 0; i < block_managers_.size(); ++i) {
-      auto* composite =
-          static_cast<CompositeBlockManager*>(block_managers_[i].get());
-      bool has_resource_slots = true;
-      size_t active_seqs = 0;
-      bool has_seq_load = false;
-      for (const auto& [type, entry] : composite->leaf_entries()) {
-        if ((type == BlockType::LINEAR || type == BlockType::EMBEDDING) &&
-            entry.leaf != nullptr) {
-          if (entry.leaf->num_free_blocks() == 0) {
-            has_resource_slots = false;
-            break;
-          }
-          if (balance_affinity &&
-              (type == BlockType::EMBEDDING || !has_seq_load)) {
-            active_seqs = entry.leaf->num_used_blocks();
-            has_seq_load = true;
-          }
-        }
-      }
-      const size_t total_blocks = composite->num_total_blocks();
-      const size_t used_blocks = composite->num_used_blocks();
-      const size_t available_blocks =
-          total_blocks >= used_blocks ? total_blocks - used_blocks : 0;
-      // Effective headroom already includes evictable prefix-cache blocks.
-      // Host hits also need device backing when restored.
-      if (!has_resource_slots || available_blocks < needed_blocks) {
-        continue;
-      }
-      const size_t hit_tokens =
-          probe_prefix_hit_tokens(sequence, static_cast<int32_t>(i));
-      if (has_seq_load) {
-        min_active_seqs = std::min(min_active_seqs, active_seqs);
-        any_seq_load = true;
-      }
-      candidates.push_back(RankCandidate{
-          i, available_blocks, active_seqs, has_seq_load, hit_tokens});
-    }
-
-    size_t best_hit_tokens = 0;
-    size_t best_hit_active = std::numeric_limits<size_t>::max();
-    size_t best_hit_available = 0;
-    std::vector<size_t> best_hit_ranks;
-    std::vector<size_t> feasible_cold_ranks;
-    best_hit_ranks.reserve(candidates.size());
-    feasible_cold_ranks.reserve(candidates.size());
-
-    for (const auto& c : candidates) {
-      if (c.hit_tokens < (balance_affinity ? min_affinity_tokens : 1)) {
-        continue;
-      }
-      if (any_seq_load && c.has_seq_load &&
-          c.active_seqs - min_active_seqs > max_affinity_load_skew) {
-        continue;
-      }
-      const size_t eff_active = c.has_seq_load ? c.active_seqs : 0;
-      if (best_hit_ranks.empty() || c.hit_tokens > best_hit_tokens ||
-          (c.hit_tokens == best_hit_tokens && eff_active < best_hit_active) ||
-          (c.hit_tokens == best_hit_tokens && eff_active == best_hit_active &&
-           c.available_blocks > best_hit_available)) {
-        best_hit_tokens = c.hit_tokens;
-        best_hit_active = eff_active;
-        best_hit_available = c.available_blocks;
-        best_hit_ranks.clear();
-        best_hit_ranks.emplace_back(c.rank);
-      } else if (c.hit_tokens == best_hit_tokens &&
-                 eff_active == best_hit_active &&
-                 c.available_blocks == best_hit_available) {
-        best_hit_ranks.emplace_back(c.rank);
-      }
-    }
-
-    if (best_hit_ranks.empty() && !candidates.empty()) {
-      if (any_seq_load) {
-        size_t max_minload_avail = 0;
-        for (const auto& c : candidates) {
-          if (c.has_seq_load && c.active_seqs == min_active_seqs) {
-            max_minload_avail = std::max(max_minload_avail, c.available_blocks);
-          }
-        }
-        const size_t ample_blocks = needed_blocks * 2;
-        for (const auto& c : candidates) {
-          if (!c.has_seq_load || c.active_seqs != min_active_seqs) {
-            continue;
-          }
-          if (max_minload_avail >= ample_blocks
-                  ? c.available_blocks >= ample_blocks
-                  : c.available_blocks == max_minload_avail) {
-            feasible_cold_ranks.emplace_back(c.rank);
-          }
-        }
-      } else {
-        size_t best_cold_available = 0;
-        for (const auto& c : candidates) {
-          if (feasible_cold_ranks.empty() ||
-              c.available_blocks > best_cold_available) {
-            best_cold_available = c.available_blocks;
-            feasible_cold_ranks.clear();
-            feasible_cold_ranks.emplace_back(c.rank);
-          } else if (c.available_blocks == best_cold_available) {
-            feasible_cold_ranks.emplace_back(c.rank);
-          }
-        }
-      }
-    }
-
-    const std::vector<size_t>& chosen =
-        !best_hit_ranks.empty() ? best_hit_ranks : feasible_cold_ranks;
-    if (!chosen.empty()) {
-      if (chosen.size() == 1) {
-        selected_rank = static_cast<int32_t>(chosen.front());
-      } else {
-        const size_t offset =
-            dp_selection_cursor_.fetch_add(1, std::memory_order_relaxed) %
-            chosen.size();
-        selected_rank = static_cast<int32_t>(chosen[offset]);
-      }
-    }
-  }
-
-  if (selected_rank < 0) {
-    selected_rank = get_manager_with_max_available_blocks();
-  }
-  sequence->set_dp_rank(selected_rank);
-  return selected_rank;
+  return dp_rank;
 }
 
 void BlockManagerPool::deallocate(Request* request) {
@@ -345,10 +175,6 @@ void BlockManagerPool::deallocate(std::vector<Sequence*>& sequences) {
 void BlockManagerPool::deallocate(Sequence* sequence) {
   DCHECK(sequence != nullptr);
   int32_t dp_rank = get_dp_rank(sequence);
-#if defined(USE_MUSA)
-  musa::activate_deepseek_v4_prefix_snapshot(this, sequence, dp_rank);
-  musa::discard_deepseek_v4_prefix_sequence(this, sequence, dp_rank);
-#endif
   // The composite fans deallocate (with final cache) out across all leaves,
   // including the EMBEDDING resource leaf, the LINEAR leaf, and the (flat or
   // xtensor) KV leaf.
@@ -360,9 +186,6 @@ void BlockManagerPool::deallocate(Sequence* sequence) {
 
 std::vector<std::vector<BlockTransferInfo>>*
 BlockManagerPool::get_swap_block_transfer_infos() {
-#if defined(USE_MUSA)
-  musa::flush_pending_gdn_singlepass_checkpoints();
-#endif
   return &swap_block_transfer_infos_;
 }
 
@@ -386,42 +209,21 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
   AUTO_COUNTER(allocate_blocks_latency_seconds);
   DCHECK(sequence != nullptr);
   int32_t dp_rank = get_dp_rank(sequence);
-  // "Started empty" = the sequence holds no cache-bearing blocks of ANY type
-  // (KV / SWA / C4 / C128), not just KV. DSV4 sequences never hold KV, so a
-  // KV-only check would treat every DSV4 grow as a fresh allocation and, on
-  // failure, wrongly deallocate + reset the already-held SWA/C4/C128 blocks.
+  // A window-only sequence already owns cache even without KV.
+  // Failed growth must preserve those blocks rather than reset the sequence.
   const bool started_empty = !sequence->has_any_blocks();
 
-  // The leaves (KV / SWA / C4 / C128 / EMBEDDING / LINEAR) each apply their own
+  // The leaves (KV / SWA / EMBEDDING / LINEAR) apply their own
   // strategy; the pool only orchestrates prefix-share-then-beam-then-grow,
   // which beam (KV copy-on-write) must sit between.
   auto* composite =
       static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
-#if defined(USE_MUSA)
-  const size_t original_transfer_count =
-      swap_block_transfer_infos_[dp_rank].size();
-#endif
   if (started_empty) {
-#if defined(USE_MUSA)
-    if (!musa::try_restore_deepseek_v4_prefix(
-            this,
-            sequence,
-            dp_rank,
-            composite,
-            static_cast<uint32_t>(options_.block_size()),
-            options_.hasher_type(),
-            &swap_block_transfer_infos_[dp_rank])) {
-      composite->allocate_shared_for_sequence(sequence);
-    }
-#else
     composite->allocate_shared_for_sequence(sequence);
-#endif
   }
   // Beam swap decision uses the KV block count after the shared attach.
-  const size_t kv_blocks = sequence->kv_state().num_blocks(BlockType::KV);
-  const size_t block_size = options_.block_size();
-  const size_t kv_blocks_needed = (num_tokens + block_size - 1) / block_size;
-  const bool kv_already_satisfied = kv_blocks_needed <= kv_blocks;
+  const bool kv_already_satisfied =
+      num_tokens <= sequence->kv_state().current_max_tokens_capacity();
   if (!process_beam_search(sequence, /*need_swap*/ kv_already_satisfied)) {
     return false;
   }
@@ -429,42 +231,13 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
   // sequence (e.g. a fork/clone of a beam parent) may still be missing its
   // per-sequence EMBEDDING / LINEAR block. The composite skips no-op leaves
   // internally.
-  bool allocated = composite->allocate_sequence(sequence, num_tokens);
-#if defined(USE_MUSA)
-  while (!allocated &&
-         musa::evict_one_deepseek_v4_prefix_snapshot(
-             this, dp_rank, swap_block_transfer_infos_[dp_rank])) {
-    allocated = composite->allocate_sequence(sequence, num_tokens);
-  }
-#endif
-  if (!allocated) {
+  if (!composite->allocate_sequence(sequence, num_tokens)) {
     if (started_empty) {
       composite->deallocate_for_sequence(sequence);
       sequence->reset();
-#if defined(USE_MUSA)
-      auto& transfers = swap_block_transfer_infos_[dp_rank];
-      transfers.erase(transfers.begin() + original_transfer_count,
-                      transfers.end());
-      musa::discard_deepseek_v4_prefix_sequence(this, sequence, dp_rank);
-#endif
     }
     return false;
   }
-#if defined(USE_MUSA)
-  composite->publish_linear_checkpoint(sequence,
-                                       &swap_block_transfer_infos_[dp_rank]);
-  musa::append_deepseek_v4_prefix_state_restore(
-      this, sequence, &swap_block_transfer_infos_[dp_rank]);
-  musa::prepare_deepseek_v4_prefix_snapshot(
-      this,
-      sequence,
-      dp_rank,
-      composite,
-      static_cast<uint32_t>(options_.block_size()),
-      options_.hasher_type(),
-      num_tokens,
-      &swap_block_transfer_infos_[dp_rank]);
-#endif
   return true;
 }
 
@@ -476,64 +249,10 @@ std::vector<Block> BlockManagerPool::allocate(size_t num_tokens,
   // block_managers_[dp_rank] is always a CompositeBlockManager, whose
   // type-ambiguous allocate(size_t) is NOT_IMPLEMENTED. Route to the KV leaf
   // explicitly (this raw-block path is the flat-KV-only helper used to seed /
-  // evict the prefix cache; DSV4 has no KV leaf and must not call it).
+  // evict the prefix cache; a window-only layout must not call it).
   auto* composite =
       static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
   return composite->allocate_blocks(BlockType::KV, num_blocks_needed);
-}
-
-size_t BlockManagerPool::reclaim_completed_prefill_swa(Sequence* sequence) {
-  if (sequence == nullptr || options_.sliding_window_size() == 0 ||
-      options_.enable_disagg_pd() || options_.enable_host_offload() ||
-      options_.enable_kvcache_store() || sequence->check_beam_search()) {
-    return 0;
-  }
-  const int32_t rank = sequence->dp_rank();
-  if (rank < 0 || static_cast<size_t>(rank) >= block_managers_.size()) {
-    return 0;
-  }
-  auto* composite =
-      static_cast<CompositeBlockManager*>(block_managers_[rank].get());
-  const auto& leaves = composite->leaf_entries();
-  const bool has_compressed =
-      (leaves.contains(BlockType::C4) && leaves.contains(BlockType::C128)) ||
-      (leaves.contains(BlockType::C1) && leaves.contains(BlockType::C2));
-  if (!leaves.contains(BlockType::SWA) || !has_compressed) {
-    return 0;
-  }
-  const auto count_valid = [&]() -> size_t {
-    const auto blocks = sequence->kv_state().blocks(BlockType::SWA);
-    return static_cast<size_t>(
-        std::count_if(blocks.begin(), blocks.end(), [](const Block& block) {
-          return block.is_valid();
-        }));
-  };
-  const size_t before = count_valid();
-  // Same ordering as allocate_sequence(): publish completed prefix pages
-  // before releasing slid-out live references. Preserve logical indices,
-  // the tail state page, and all compressed-history leaves.
-  composite->cache_full_blocks_for_sequence(sequence);
-  composite->release_out_of_window_for_sequence(sequence);
-  return before - count_valid();
-}
-
-size_t BlockManagerPool::swa_free_blocks() const {
-  if (block_managers_.empty()) {
-    return 0;
-  }
-  const auto* composite =
-      static_cast<const CompositeBlockManager*>(block_managers_.front().get());
-  const auto it = composite->leaf_entries().find(BlockType::SWA);
-  return it == composite->leaf_entries().end() || !it->second.leaf
-             ? 0
-             : it->second.leaf->num_free_blocks();
-}
-
-void BlockManagerPool::reset_swa_prefix_cache() {
-  for (auto& manager : block_managers_) {
-    auto* composite = static_cast<CompositeBlockManager*>(manager.get());
-    composite->reset_swa_prefix_cache();
-  }
 }
 
 bool BlockManagerPool::try_allocate(Sequence* sequence) {
@@ -543,57 +262,12 @@ bool BlockManagerPool::try_allocate(Sequence* sequence) {
   // counter (try_allocate admits the full prompt up front).
   auto* composite =
       static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
-#if defined(USE_MUSA)
-  const size_t original_transfer_count =
-      swap_block_transfer_infos_[dp_rank].size();
-  if (!musa::try_restore_deepseek_v4_prefix(
-          this,
-          sequence,
-          dp_rank,
-          composite,
-          static_cast<uint32_t>(options_.block_size()),
-          options_.hasher_type(),
-          &swap_block_transfer_infos_[dp_rank])) {
-    composite->allocate_shared_for_sequence(sequence);
-  }
-#else
   composite->allocate_shared_for_sequence(sequence);
-#endif
-  bool allocated =
-      composite->allocate_sequence(sequence, sequence->num_tokens());
-#if defined(USE_MUSA)
-  while (!allocated &&
-         musa::evict_one_deepseek_v4_prefix_snapshot(
-             this, dp_rank, swap_block_transfer_infos_[dp_rank])) {
-    allocated = composite->allocate_sequence(sequence, sequence->num_tokens());
-  }
-#endif
-  if (!allocated) {
+  if (!composite->allocate_sequence(sequence, sequence->num_tokens())) {
     composite->deallocate_for_sequence(sequence);
     sequence->reset();
-#if defined(USE_MUSA)
-    auto& transfers = swap_block_transfer_infos_[dp_rank];
-    transfers.erase(transfers.begin() + original_transfer_count,
-                    transfers.end());
-    musa::discard_deepseek_v4_prefix_sequence(this, sequence, dp_rank);
-#endif
     return false;
   }
-#if defined(USE_MUSA)
-  composite->publish_linear_checkpoint(sequence,
-                                       &swap_block_transfer_infos_[dp_rank]);
-  musa::append_deepseek_v4_prefix_state_restore(
-      this, sequence, &swap_block_transfer_infos_[dp_rank]);
-  musa::prepare_deepseek_v4_prefix_snapshot(
-      this,
-      sequence,
-      dp_rank,
-      composite,
-      static_cast<uint32_t>(options_.block_size()),
-      options_.hasher_type(),
-      sequence->num_tokens(),
-      &swap_block_transfer_infos_[dp_rank]);
-#endif
   // add_shared_blocks (called inside allocate_shared_for_sequence) may have
   // already advanced kv_cache_tokens_num_ to num_shared_tokens on a prefix hit.
   // Only increment the remaining delta so the total reaches tokens().size().
@@ -639,15 +313,33 @@ bool BlockManagerPool::process_beam_search(Sequence* sequence, bool need_swap) {
   return true;
 }
 
-size_t BlockManagerPool::probe_prefix_hit_tokens(Sequence* sequence,
-                                                 int32_t dp_rank) const {
-  if (!options_.enable_prefix_cache() || sequence == nullptr || dp_rank < 0 ||
-      static_cast<size_t>(dp_rank) >= block_managers_.size()) {
+size_t BlockManagerPool::prefix_hit_tokens(const Sequence& sequence,
+                                           int32_t rank) const {
+  if (!options_.enable_prefix_cache() || rank < 0 ||
+      static_cast<size_t>(rank) >= block_managers_.size()) {
     return 0;
   }
-  auto* composite =
-      static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
-  return composite->probe_hit_tokens_for_sequence(sequence);
+  const auto* composite =
+      static_cast<const CompositeBlockManager*>(block_managers_[rank].get());
+  return composite->prefix_hit_tokens(sequence);
+}
+
+std::vector<size_t> BlockManagerPool::prefix_hit_tokens_per_dp(
+    const Sequence& sequence,
+    const std::vector<size_t>& ranks) const {
+  CompositeBlockManager::PrefixHashCache hashes;
+  std::vector<size_t> hits;
+  hits.reserve(ranks.size());
+  for (size_t rank : ranks) {
+    if (!options_.enable_prefix_cache() || rank >= block_managers_.size()) {
+      hits.emplace_back(0);
+      continue;
+    }
+    const auto* composite =
+        static_cast<const CompositeBlockManager*>(block_managers_[rank].get());
+    hits.emplace_back(composite->prefix_hit_tokens(sequence, hashes));
+  }
+  return hits;
 }
 
 void BlockManagerPool::allocate_shared(Sequence* sequence) {
@@ -657,27 +349,8 @@ void BlockManagerPool::allocate_shared(Sequence* sequence) {
   int32_t dp_rank = get_dp_rank(sequence);
   auto* composite =
       static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
-#if defined(USE_MUSA)
-  // The scheduler reads the restored token count to compute the absolute
-  // prefill endpoint. Restoring only in allocate() moves that endpoint after
-  // its capacity was chosen (e.g. 10032 becomes 5760 + 10032 on a long hit).
-  // A sequence that already owns blocks must not rewind to a saved prefix.
-  if (!sequence->has_any_blocks() &&
-      musa::try_restore_deepseek_v4_prefix(
-          this,
-          sequence,
-          dp_rank,
-          composite,
-          static_cast<uint32_t>(options_.block_size()),
-          options_.hasher_type(),
-          &swap_block_transfer_infos_[dp_rank])) {
-    return;
-  }
-#endif
   if ((composite->leaf_combination() ==
-           CompositeBlockManager::LeafCombination::SWA_COMPRESSED ||
-       composite->leaf_combination() ==
-           CompositeBlockManager::LeafCombination::SWA_TOKEN ||
+           CompositeBlockManager::LeafCombination::SWA_KV ||
        composite->leaf_combination() ==
            CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) &&
       sequence->kv_state().prefix_cache_matched()) {
@@ -687,40 +360,20 @@ void BlockManagerPool::allocate_shared(Sequence* sequence) {
 }
 
 void BlockManagerPool::cache(Sequence* sequence) {
-#if defined(USE_MUSA)
-  const int32_t dp_rank = get_dp_rank(sequence);
-  musa::activate_deepseek_v4_prefix_snapshot(this, sequence, dp_rank);
-#endif
   if (!options_.enable_prefix_cache()) {
     return;
   }
-#if !defined(USE_MUSA)
   int32_t dp_rank = get_dp_rank(sequence);
-#endif
   static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get())
       ->cache_for_sequence(sequence);
 }
 
 void BlockManagerPool::cache(Sequence* sequence, size_t num_tokens) {
   CHECK(sequence != nullptr);
-#if defined(USE_MUSA)
-  const int32_t dp_rank = get_dp_rank(sequence);
-  musa::prepare_deepseek_v4_prefix_snapshot(
-      this,
-      sequence,
-      dp_rank,
-      static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get()),
-      static_cast<uint32_t>(options_.block_size()),
-      options_.hasher_type(),
-      num_tokens,
-      &swap_block_transfer_infos_[dp_rank]);
-#endif
   if (!options_.enable_prefix_cache()) {
     return;
   }
-#if !defined(USE_MUSA)
   int32_t dp_rank = get_dp_rank(sequence);
-#endif
   // Fan out the in-batch publish to the prefix leaf (KV); the composite no-ops
   // for shapes without a prefix-capable KV leaf (DSV4 / xtensor).
   static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get())
@@ -728,11 +381,10 @@ void BlockManagerPool::cache(Sequence* sequence, size_t num_tokens) {
 }
 
 float BlockManagerPool::get_gpu_cache_usage_perc() const {
-  float perc = 0.0;
-  for (int32_t i = 0; i < block_managers_.size(); ++i) {
-    perc += block_managers_[i]->kv_cache_utilization();
-  }
-  return perc / block_managers_.size();
+  // Preserve the legacy routing value: each DP has equal weight regardless of
+  // its admission-cache capacity. Per-DP monitoring uses separate metrics.
+  return static_cast<float>(util::sum(kv_cache_utilization_per_dp()) /
+                            block_managers_.size());
 }
 
 uint32_t BlockManagerPool::num_blocks() const { return options_.num_blocks(); }
@@ -740,15 +392,13 @@ uint32_t BlockManagerPool::num_blocks() const { return options_.num_blocks(); }
 int32_t BlockManagerPool::block_size() const { return options_.block_size(); }
 
 void BlockManagerPool::reset_prefix_cache() {
-#if defined(USE_MUSA)
-  musa::reset_deepseek_v4_prefix_cache(this);
-#endif
   if (!options_.enable_prefix_cache()) {
     return;
   }
   for (auto& block_manager : block_managers_) {
     block_manager->reset_prefix_cache();
   }
+  PrefixCacheJournal::instance()->publish_cleared();
 }
 
 std::vector<size_t> BlockManagerPool::num_blocks_in_prefix_cache() const {
@@ -771,6 +421,22 @@ std::vector<size_t> BlockManagerPool::num_free_blocks() const {
   return num_free_blocks;
 }
 
+std::vector<size_t> BlockManagerPool::num_available_blocks() const {
+  std::vector<size_t> available(block_managers_.size());
+  for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
+    available[dp_rank] = block_managers_[dp_rank]->num_available_blocks();
+  }
+  return available;
+}
+
+std::vector<size_t> BlockManagerPool::num_total_blocks() const {
+  std::vector<size_t> total(block_managers_.size());
+  for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
+    total[dp_rank] = block_managers_[dp_rank]->num_total_blocks();
+  }
+  return total;
+}
+
 std::vector<size_t> BlockManagerPool::num_used_blocks() const {
   std::vector<size_t> num_used_blocks(block_managers_.size());
   for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
@@ -791,24 +457,73 @@ double BlockManagerPool::kv_cache_utilization() const {
   return min_utilization;
 }
 
-// currently use only for profile, which not need prefix cache.
-// If more often used in the future, can be integrated into deallocate function.
-void BlockManagerPool::deallocate_without_cache(Sequence* sequence) {
-  DCHECK(sequence != nullptr);
-  int32_t dp_rank = get_dp_rank(sequence);
-  // Release every leaf's blocks directly (no prefix-cache final flush).
-  for (const BlockType type : {BlockType::KV,
-                               BlockType::SWA,
-                               BlockType::C4,
-                               BlockType::C128,
-                               BlockType::EMBEDDING,
-                               BlockType::LINEAR}) {
-    std::vector<Block> blocks = sequence->kv_state().take_blocks(type);
-    if (!blocks.empty()) {
-      block_managers_[dp_rank]->deallocate(std::move(blocks));
-    }
+std::vector<double> BlockManagerPool::kv_cache_utilization_per_dp() const {
+  std::vector<double> utilization(block_managers_.size());
+  for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
+    utilization[dp_rank] = block_managers_[dp_rank]->kv_cache_utilization();
   }
-  sequence->reset();
+  return utilization;
+}
+
+std::vector<std::unordered_map<BlockType, double>>
+BlockManagerPool::block_utilization_by_type_per_dp() const {
+  std::vector<std::unordered_map<BlockType, double>> utilization;
+  utilization.reserve(block_managers_.size());
+  for (const auto& manager : block_managers_) {
+    utilization.emplace_back(
+        static_cast<const CompositeBlockManager*>(manager.get())
+            ->block_utilization_by_type());
+  }
+  return utilization;
+}
+
+BlockManagerPool::~BlockManagerPool() {
+  for (const auto& metric : kv_cache_pool_metrics_) {
+    set_multi_gauge_value(
+        MULTI_GAUGE_kv_cache_pool_occupied_resources, metric.labels_, 0.0);
+  }
+}
+
+void BlockManagerPool::add_pool_metrics(const CompositeBlockManager& manager,
+                                        int32_t dp_rank,
+                                        const char* memory_type) {
+  // Only the target engine's allocation pool reports occupancy.
+  if (options_.is_draft_engine() || options_.model_id().empty()) {
+    return;
+  }
+  std::string model_id;
+  bvar::to_underscored_name(&model_id, options_.model_id());
+  kv_cache_pool_metrics_.reserve(kv_cache_pool_metrics_.size() +
+                                 manager.leaf_entries().size());
+  for (const auto& [type, entry] : manager.leaf_entries()) {
+    if (type == BlockType::EMBEDDING) {
+      continue;
+    }
+    kv_cache_pool_metrics_.emplace_back(
+        PoolMetric{entry.leaf.get(),
+                   options_.enable_xtensor() && type == BlockType::KV &&
+                       std::string_view(memory_type) == "device",
+                   {model_id,
+                    std::to_string(options_.server_idx()),
+                    std::to_string(dp_rank),
+                    block_type_label(type),
+                    memory_type}});
+  }
+}
+
+void BlockManagerPool::report_pool_occupancy() const {
+  for (const auto& metric : kv_cache_pool_metrics_) {
+    // Physically occupied resources include evictable prefix-cache residents.
+    // XTensor has virtual capacity, so keep its existing used-block count.
+    const BlockManager& manager = *metric.manager_;
+    const size_t occupied =
+        metric.use_used_blocks_
+            ? manager.num_used_blocks()
+            : manager.num_total_blocks() - manager.num_free_blocks();
+    set_multi_gauge_value(MULTI_GAUGE_kv_cache_pool_occupied_resources,
+                          metric.labels_,
+                          static_cast<double>(occupied));
+  }
 }
 
 void BlockManagerPool::reserve_xtensor_padding_blocks() {

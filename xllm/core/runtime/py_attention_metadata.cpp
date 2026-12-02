@@ -20,12 +20,17 @@ limitations under the License.
 
 #include <algorithm>
 #include <utility>
+#include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/util/pybind_helper.h"
+#if defined(USE_NPU)
+#include <ATen/core/CachingHostAllocator.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+#endif
 
 namespace py = pybind11;
 
@@ -68,10 +73,15 @@ void register_attention_metadata_views(py::module_& module) {
   py::class_<PyAttentionMetadataView>(module, "AttentionMetadataView")
       .def_property_readonly("slot_mapping",
                              &PyAttentionMetadataView::slot_mapping)
+      .def_property_readonly(
+          "engram_lookback_token_ids",
+          &PyAttentionMetadataView::engram_lookback_token_ids)
+      .def_property_readonly(
+          "engram_lookback_positions",
+          &PyAttentionMetadataView::engram_lookback_positions)
       .def_property_readonly("local_slot_mapping",
                              &PyAttentionMetadataView::local_slot_mapping)
-      .def_property_readonly("logical_block_size",
-                             &PyAttentionMetadataView::logical_block_size)
+      .def_property_readonly("block_size", &PyAttentionMetadataView::block_size)
       .def_property_readonly("kv_split_size",
                              &PyAttentionMetadataView::kv_split_size)
       .def_property_readonly("kv_split_rank",
@@ -91,6 +101,9 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "q_cu_seq_lens_host_values",
           &PyAttentionMetadataView::q_cu_seq_lens_host_values)
+      .def_property_readonly(
+          "linear_state_validity_host_values",
+          &PyAttentionMetadataView::linear_state_validity_host_values)
 #endif
       .def_property_readonly("kv_cu_seq_lens",
                              &PyAttentionMetadataView::kv_cu_seq_lens)
@@ -105,6 +118,8 @@ void register_attention_metadata_views(py::module_& module) {
                              &PyAttentionMetadataView::q_seq_lens_host)
       .def_property_readonly("multi_block_tables",
                              &PyAttentionMetadataView::multi_block_tables)
+      .def_property_readonly("engram_history",
+                             &PyAttentionMetadataView::engram_history)
       .def_property_readonly("block_table",
                              &PyAttentionMetadataView::block_table)
       .def_property_readonly("kv_seq_lens",
@@ -168,8 +183,11 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly("is_mixed", &PyAttentionMetadataView::is_mixed)
       .def_property_readonly("is_spec_verify",
                              &PyAttentionMetadataView::is_spec_verify)
-      .def_property_readonly("is_dflash_proposal",
-                             &PyAttentionMetadataView::is_dflash_proposal)
+      .def_property_readonly(
+          "use_dflash_proposal_attention",
+          &PyAttentionMetadataView::use_dflash_proposal_attention)
+      .def_property_readonly("spec_verify_width",
+                             &PyAttentionMetadataView::spec_verify_width)
       .def_property_readonly("is_dummy", &PyAttentionMetadataView::is_dummy);
 }
 
@@ -234,12 +252,76 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     : PyAttentionMetadataView(std::move(metadata)) {
   CHECK_GT(dummy_token_count, 0);
   new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
+#if defined(USE_NPU)
+  // Host twin of has_initial_states, populated only when the materialized
+  // device tensor exists and carries exactly one row per validity entry --
+  // the NPU builder's verbatim torch::tensor(params mask) form. Dummy or
+  // graph-padded forms leave the twin empty so Python falls back to reading
+  // the tensor itself.
+  if (metadata_->has_initial_states.defined() &&
+      static_cast<int64_t>(params.linear_state_validity_mask.size()) ==
+          metadata_->has_initial_states.numel()) {
+    linear_state_validity_host_values_ = params.linear_state_validity_mask;
+  }
+#endif
   multi_block_tables_ = params.multi_block_tables;
+  engram_history_ = params.embedding.engram_history;
   linear_state_indices_ = params.embedding.linear_state_indices;
   num_accepted_tokens_ = params.num_accepted_tokens;
+  if (!params.embedding.engram_lookback_token_ids.empty()) {
+    CHECK_GT(params.execution_batch.num_reqs, 0);
+    CHECK_EQ(params.execution_batch.num_computed_tokens.size(),
+             static_cast<size_t>(params.execution_batch.num_reqs));
+    const int64_t history_size =
+        static_cast<int64_t>(params.embedding.engram_lookback_token_ids.size());
+    // Keep history and its scheduler positions in one asynchronous upload.
+    // The model decides whether those positions still match the live query.
+    std::vector<int32_t> lookback_values;
+    lookback_values.reserve(params.embedding.engram_lookback_token_ids.size() +
+                            params.execution_batch.num_computed_tokens.size());
+    lookback_values.insert(lookback_values.end(),
+                           params.embedding.engram_lookback_token_ids.begin(),
+                           params.embedding.engram_lookback_token_ids.end());
+    lookback_values.insert(lookback_values.end(),
+                           params.execution_batch.num_computed_tokens.begin(),
+                           params.execution_batch.num_computed_tokens.end());
+    torch::Tensor lookback = torch::tensor(lookback_values, torch::kInt32);
+    if (!metadata_->slot_mapping.device().is_cpu()) {
+      // Retain the pinned source for the asynchronous H2D copy.
+      engram_lookback_host_staging_ = lookback.pin_memory();
+      lookback = engram_lookback_host_staging_;
+    }
+    const torch::Device& device = metadata_->slot_mapping.device();
+    torch::Tensor payload = lookback.to(device, /*non_blocking=*/true);
+    engram_lookback_token_ids_ =
+        payload.slice(/*dim=*/0, /*start=*/0, history_size)
+            .reshape({params.execution_batch.num_reqs, -1});
+    engram_lookback_positions_ = payload.slice(/*dim=*/0, history_size);
+#if defined(USE_NPU)
+    if (engram_lookback_host_staging_.defined()) {
+      // CPU tensors do not implement Tensor::record_stream. Register the
+      // pinned allocation directly so it cannot be reused before H2D completes.
+      CHECK(at::getHostAllocator(c10::DeviceType::PrivateUse1)
+                ->record_event(
+                    engram_lookback_host_staging_.data_ptr(),
+                    engram_lookback_host_staging_.storage()
+                        .data_ptr()
+                        .get_context(),
+                    c10_npu::getCurrentNPUStream(device.index()).unwrap()));
+    }
+#endif
+  }
+  bool reads_distinct_state = false;
+#if defined(USE_NPU)
+  reads_distinct_state = params.embedding.linear_state_read_indices.defined() &&
+                         !params.embedding.linear_state_read_indices.is_same(
+                             params.embedding.linear_state_indices);
+#endif
   if (!params.embedding.linear_state_read_ids.empty() &&
-      (metadata_->is_prefill || metadata_->is_chunked_prefill) &&
-      params.meta.batch_forward_type.no_decode() && !params.is_spec_verify) {
+      (reads_distinct_state ||
+       ((metadata_->is_prefill || metadata_->is_chunked_prefill) &&
+        params.meta.batch_forward_type.no_decode() &&
+        !params.is_spec_verify))) {
     CHECK(linear_state_indices_.defined());
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
              params.embedding.linear_state_ids.size());
@@ -267,6 +349,18 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   // Empty DP shards retain zero history, even when they execute a dummy row.
   dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
   dp_is_decode_ = params.parallel.dp_is_decode;
+  // Truth source for the graph runner's verify admission/key: the validate
+  // builder exports the packed rows-per-sequence here, so a non-expanded
+  // verify batch is never confused with a plain decode of the same row count.
+  spec_verify_width_ = std::max(1, params.meta.spec_verify_width);
+}
+
+py::object PyAttentionMetadataView::engram_lookback_token_ids() const {
+  return optional_tensor(engram_lookback_token_ids_);
+}
+
+py::object PyAttentionMetadataView::engram_lookback_positions() const {
+  return optional_tensor(engram_lookback_positions_);
 }
 
 const torch::Tensor& PyAttentionMetadataView::slot_mapping() const {
@@ -281,7 +375,7 @@ py::object PyAttentionMetadataView::local_slot_mapping() const {
       metadata_->kv_shard_batch_metadata->local_slot_mapping);
 }
 
-int32_t PyAttentionMetadataView::logical_block_size() const {
+int32_t PyAttentionMetadataView::block_size() const {
   return static_cast<int32_t>(KVCacheConfig::get_instance().block_size()) *
          ParallelConfig::get_instance().kv_split_size_effective();
 }
@@ -328,6 +422,11 @@ py::object PyAttentionMetadataView::q_cu_seq_lens() const {
 const std::vector<int64_t>& PyAttentionMetadataView::q_cu_seq_lens_host_values()
     const {
   return metadata_->q_cu_seq_lens_host_vec;
+}
+
+const std::vector<int64_t>&
+PyAttentionMetadataView::linear_state_validity_host_values() const {
+  return linear_state_validity_host_values_;
 }
 #endif
 
@@ -414,6 +513,10 @@ py::list PyAttentionMetadataView::multi_block_tables() const {
     tables.append(optional_tensor(table));
   }
   return tables;
+}
+
+const std::vector<int32_t>& PyAttentionMetadataView::engram_history() const {
+  return engram_history_;
 }
 
 PyExpandedDecodeMetadataView PyAttentionMetadataView::expanded_decode_metadata()
@@ -505,11 +608,15 @@ bool PyAttentionMetadataView::is_spec_verify() const {
   return metadata_->is_spec_verify;
 }
 
-bool PyAttentionMetadataView::is_dflash_proposal() const {
-  return metadata_->is_dflash_proposal;
+bool PyAttentionMetadataView::use_dflash_proposal_attention() const {
+  return metadata_->use_dflash_proposal_attention;
 }
 
 bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }
+
+int32_t PyAttentionMetadataView::spec_verify_width() const {
+  return spec_verify_width_;
+}
 
 torch::Tensor PyAttentionMetadataView::make_host_int32_view(
     const std::shared_ptr<layer::AttentionMetadata>& metadata,

@@ -24,6 +24,20 @@ cc_test(
 
 cc_test(
   NAME
+    dflash2_grouped_conv_common_test
+  CPU_ONLY
+  SRCS
+    dflash2_grouped_conv_test.cpp
+  DEPS
+    :common_layers
+    :state_dict
+    torch
+    glog::glog
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     compressed_tensors_test
   CPU_ONLY
   SRCS
@@ -47,6 +61,25 @@ cc_test(
     GTest::gtest_main
     glog::glog
 )
+
+# Model-declared logical tables are expanded using CPU tensors only.
+cc_test(
+  NAME
+    dsa_metadata_builder_test
+  CPU_ONLY
+  SRCS
+    dsa_metadata_builder_test.cpp
+  DEPS
+    :common_layers
+    GTest::gtest_main
+)
+target_link_libraries(dsa_metadata_builder_test
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
 
 cc_test(
   NAME
@@ -111,7 +144,22 @@ if(USE_MLU)
   add_subdirectory(mlu)
 endif()
 
+if(USE_MUSA)
+  add_subdirectory(musa)
+endif()
+
 if(USE_NPU)
+  add_subdirectory(npu)
+  cc_test(
+    NAME
+      attention_mask_test
+    SRCS
+      attention_mask_test.cpp
+      ${PROJECT_SOURCE_DIR}/xllm/core/layers/common/attention_mask.cpp
+    DEPS
+      torch
+      GTest::gtest_main
+  )
   add_subdirectory(npu_torch)
 endif()
 

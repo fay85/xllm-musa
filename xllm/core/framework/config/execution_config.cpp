@@ -17,8 +17,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <limits>
+
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/platform/platform.h"
 
 #if defined(USE_MUSA)
 constexpr bool kMusaDefault_enable_graph = true;
@@ -38,6 +42,34 @@ DEFINE_bool(disable_graph_warmup,
             false,
             "Whether to skip synthetic graph warmup during engine startup. "
             "When enabled, graphs are captured lazily by real requests.");
+
+DEFINE_bool(
+    enable_static_kernel,
+    false,
+    "Collect decode graph warmup operator arguments, compile CANN static "
+    "kernels and load them before graph capture. NPU Python executor only; "
+    "requires "
+    "CANN static compilation and custom-path reselection interfaces.");
+
+DEFINE_string(
+    static_kernel_cache_dir,
+    "",
+    "Private CANN static kernel cache directory. Empty selects "
+    "$XDG_CACHE_HOME/xllm/static_kernel or ~/.cache/xllm/static_kernel.");
+
+DEFINE_string(graph_capture_sizes,
+              "",
+              "Comma-separated positive decode graph capture sizes in "
+              "DP-local token rows, e.g. 1,2,4,8,16. JSON uses an integer "
+              "array. Supported only by native and Python ACL graph "
+              "paths on NPU for LLM/VLM decode, subject to existing model "
+              "graph support. Nonempty values are rejected on other devices; "
+              "prefill graph policy is unchanged. Sizes are rounded up to each "
+              "runner's query width within "
+              "the largest configured size and existing capacity limits. "
+              "Unspecified keeps the default policy; no-padding and adaptive "
+              "speculative decode or native packed ATB speculative kernels "
+              "are not supported with this option.");
 
 DEFINE_bool(enable_graph_double_buffer,
             true,
@@ -98,22 +130,34 @@ DEFINE_uint64(output_shm_size,
               128,
               "Output shared memory size, default is 128MB.");
 
-DEFINE_int32(random_seed, -1, "Random seed for random number generator.");
+DEFINE_int32(forward_execution_timeout_ms,
+             300000,
+             "Deadline in milliseconds for a dispatched worker execution. "
+             "Must be positive; idle workers are not timed out.");
 
-DEFINE_string(
-    python_graph_backend,
-    "off",
-    "Graph backend for the Python model executor. "
-    "Defaults to aclgraph on NPU when --enable_graph is enabled. "
-    "Values: off (eager), cudagraphs (CUDA decode graph with eager prefill), "
-    "aclgraph (NPU decode graph with eager prefill), "
-    "or any torch.compile backend name.");
+DEFINE_int32(random_seed, -1, "Random seed for random number generator.");
 
 DEFINE_bool(
     enable_fia_decode,
     false,
     "Enable FIA for Qwen3.5 decode attention. Applies to both target and MTP "
     "draft models. Prefill attention is unaffected.");
+
+DEFINE_bool(
+    enable_graph_aux_hidden_states,
+    false,
+    "Let the deepseek_v41 target publish its transiently-incompatible aux "
+    "capture through a persistent graph buffer instead of staying eager. "
+    "The transient aux capture returns a (hidden, aux) tuple; the "
+    "deepseek_v41 graph path (CSA2 backend + fused ops) cannot replay that "
+    "tuple, so with this flag off that one target is pinned to eager. "
+    "Every other aux-capture target replays the transient tuple through "
+    "the graph fine (fixed-address pool allocation since #240) and is "
+    "never affected by this flag. When enabled the v41 capture buffer "
+    "becomes persistent (fixed address, graph-capturable) and the "
+    "executor re-attaches the aux slice to the graph output (gate chain: "
+    "py_causal_lm -> deepseek_v41.py AuxHiddenCapture -> "
+    "decode_acl_graph -> executor aux publish).");
 
 DEFINE_int32(
     musa_prefill_graph_token_stride,
@@ -135,10 +179,40 @@ DEFINE_int32(musa_prefill_warmup_reserve_mb,
              "max_memory_utilization headroom.");
 
 namespace xllm {
+namespace {
+
+std::vector<int32_t> parse_graph_capture_sizes(const nlohmann::json& value) {
+  CHECK(value.is_array() && !value.empty())
+      << "graph_capture_sizes must be a nonempty array of positive int32 "
+         "values";
+  std::vector<int32_t> sizes;
+  sizes.reserve(value.size());
+  for (const auto& size : value) {
+    CHECK(size.is_number_integer() && size > 0 &&
+          size <= std::numeric_limits<int32_t>::max())
+        << "graph_capture_sizes must contain only positive int32 values";
+    sizes.emplace_back(size.get<int32_t>());
+  }
+  std::sort(sizes.begin(), sizes.end());
+  sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+  return sizes;
+}
+
+}  // namespace
 
 void ExecutionConfig::from_flags() {
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_static_kernel);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(static_kernel_cache_dir);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(disable_graph_warmup);
+  if (FLAGS_graph_capture_sizes.empty()) {
+    graph_capture_sizes({});
+  } else {
+    graph_capture_sizes(parse_graph_capture_sizes(
+        nlohmann::json::parse("[" + FLAGS_graph_capture_sizes + "]",
+                              nullptr,
+                              /*allow_exceptions=*/false)));
+  }
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph_double_buffer);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph_mode_decode_no_padding);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_prefill_piecewise_graph);
@@ -149,17 +223,33 @@ void ExecutionConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_contiguous_input_buffer);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(input_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(output_shm_size);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(forward_execution_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(random_seed);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(python_graph_backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fia_decode);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_graph_aux_hidden_states);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_graph_token_stride);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_graph_max_entries);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(musa_prefill_warmup_reserve_mb);
 }
 
 void ExecutionConfig::from_json(const JsonReader& json) {
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_static_kernel);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(static_kernel_cache_dir);
+  if (json.contains("python_graph_backend")) {
+    LOG(WARNING)
+        << "python_graph_backend has been removed and is ignored. Set "
+        << "enable_graph=true to request graph execution; torch.compile "
+        << "backends are no longer supported.";
+  }
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph);
   XLLM_CONFIG_ASSIGN_FROM_JSON(disable_graph_warmup);
+  if (!config::is_flag_specified("graph_capture_sizes") &&
+      json.contains("graph_capture_sizes")) {
+    graph_capture_sizes(
+        parse_graph_capture_sizes(*json.resolve("graph_capture_sizes")));
+    const std::string serialized = nlohmann::json(graph_capture_sizes()).dump();
+    FLAGS_graph_capture_sizes = serialized.substr(1, serialized.size() - 2);
+  }
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph_double_buffer);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph_mode_decode_no_padding);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_prefill_piecewise_graph);
@@ -170,9 +260,10 @@ void ExecutionConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_contiguous_input_buffer);
   XLLM_CONFIG_ASSIGN_FROM_JSON(input_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(output_shm_size);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(forward_execution_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(random_seed);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(python_graph_backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fia_decode);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_graph_aux_hidden_states);
   XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_graph_token_stride);
   XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_graph_max_entries);
   XLLM_CONFIG_ASSIGN_FROM_JSON(musa_prefill_warmup_reserve_mb);
@@ -182,9 +273,15 @@ void ExecutionConfig::append_config_json(
     nlohmann::ordered_json& config_json) const {
   const ExecutionConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_static_kernel);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, static_kernel_cache_dir);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_graph);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, disable_graph_warmup);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, graph_capture_sizes);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_graph_double_buffer);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -206,11 +303,13 @@ void ExecutionConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, output_shm_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, forward_execution_timeout_ms);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, random_seed);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, python_graph_backend);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_fia_decode);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_graph_aux_hidden_states);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, musa_prefill_graph_token_stride);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -234,6 +333,24 @@ void ExecutionConfig::initialize() {
       << "MUSA Prefill stride must be a multiple of 16";
   CHECK_GT(musa_prefill_graph_max_entries(), 0);
   CHECK_GE(musa_prefill_warmup_reserve_mb(), 0);
+  validate();
+}
+
+void ExecutionConfig::validate() const {
+#if !defined(USE_NPU)
+  CHECK(!enable_static_kernel()) << "Static kernels require an NPU build";
+#endif
+  CHECK_GT(forward_execution_timeout_ms(), 0);
+  if (graph_capture_sizes().empty()) {
+    return;
+  }
+  // TODO: Enable MLU after its owners implement and validate
+  // configured capture buckets, graph warmup, and overflow eager routing.
+  CHECK(Platform::is_npu()) << "graph_capture_sizes is only supported on NPU";
+  CHECK(enable_graph()) << "graph_capture_sizes requires enable_graph=true";
+  CHECK(!enable_graph_mode_decode_no_padding())
+      << "graph_capture_sizes cannot be combined with "
+         "enable_graph_mode_decode_no_padding";
 }
 
 }  // namespace xllm

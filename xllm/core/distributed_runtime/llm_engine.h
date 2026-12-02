@@ -36,6 +36,7 @@ limitations under the License.
 #include "framework/eplb/eplb_manager.h"
 #include "framework/eplb/eplb_policy.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/parallel_state/linear_attention_parallel.h"
 #include "framework/quant_args.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "framework/tokenizer/tokenizer_args.h"
@@ -111,11 +112,6 @@ class LLMEngine : public Engine {
                       std::vector<std::string>& addrs,
                       std::vector<uint16_t>& ports) override;
 
-  void get_xtensor_info(
-      std::vector<size_t>& worker_free_phy_pages,
-      std::unordered_map<std::string, std::vector<WeightSegment>>&
-          model_weight_segments) override;
-
   bool link_cluster(const std::vector<uint64_t>& cluster_ids,
                     const std::vector<std::string>& addrs,
                     const std::vector<uint16_t>& ports,
@@ -140,6 +136,14 @@ class LLMEngine : public Engine {
   bool wakeup(const WakeupOptions& options) override;
 
   bool update_weights(const std::string& weights_path) override;
+
+  // Multi-tenant LoRA serving: fan adapter load / unload out to all
+  // workers via RemoteWorker and fail if any worker fails.
+  bool load_lora_broadcast(const std::string& lora_name,
+                           const std::string& lora_path,
+                           const std::string& base_model_name,
+                           uint64_t lora_int_id) override;
+  bool unload_lora_broadcast(const std::string& lora_name) override;
 
   bool start_profile() override;
 
@@ -205,6 +209,7 @@ class LLMEngine : public Engine {
   int64_t head_dim_ = 0;
   int64_t n_local_linear_v_heads_ = 0;
   int64_t n_local_linear_k_heads_ = 0;
+  LinearAttentionPolicy linear_attention_policy_;
 
   // common frequently used args
   uint32_t dp_size_ = 1;

@@ -16,16 +16,22 @@ limitations under the License.
 #include "framework/request/dit_source_decoder.h"
 
 #include <cstdint>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 #include "butil/base64.h"
+#include "core/common/metrics.h"
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/util/threadpool.h"
+#include "core/util/timer.h"
 
 namespace xllm {
 
-DiTSourceDecoder::DiTSourceDecoder(const BinaryPayload& request_payload)
-    : request_payload_(request_payload) {}
+DiTSourceDecoder::DiTSourceDecoder(const BinaryPayload& request_payload,
+                                   bool preserve_image_alpha)
+    : request_payload_(request_payload),
+      preserve_image_alpha_(preserve_image_alpha) {}
 
 ThreadPool& DiTSourceDecoder::thread_pool() {
   static ThreadPool thread_pool(/*num_threads=*/8,
@@ -36,20 +42,26 @@ ThreadPool& DiTSourceDecoder::thread_pool() {
 
 bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
                                   Status& status) {
-  Input input;
-  if (source.name().empty() || source.modality().empty()) {
+  return add_source(source, source.name(), source.modality(), status);
+}
+
+bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
+                                  std::string name,
+                                  std::string modality,
+                                  Status& status) {
+  if (name.empty() || modality.empty()) {
     status = Status(StatusCode::INVALID_ARGUMENT,
                     "media source name and modality must not be empty");
     return false;
   }
-  input.name = source.name();
-  input.modality = source.modality();
-  if (source.modality() != "image" && source.modality() != "video" &&
-      source.modality() != "audio") {
+  if (modality != "image" && modality != "video" && modality != "audio") {
     status = Status(StatusCode::INVALID_ARGUMENT,
                     "modality must be image, video, or audio");
     return false;
   }
+  Input input;
+  input.name = std::move(name);
+  input.modality = std::move(modality);
   if (source.type() == "base64") {
     input.encoded_data = source.base64();
   } else if (source.type() == "binary" && source.has_binary()) {
@@ -98,6 +110,18 @@ bool DiTSourceDecoder::decode(std::vector<MediaNamedTensor>& outputs,
                               Status& status,
                               int32_t audio_channels,
                               int64_t audio_sampling_rate) const {
+  if (inputs_.empty()) {
+    return true;
+  }
+  Timer timer;
+  const auto finish = [&timer](bool success) {
+    MULTI_HISTOGRAM_OBSERVE(dit_input_stage_host_latency_microseconds,
+                            "media_decode",
+                            static_cast<int64_t>(timer.elapsed_microseconds()));
+    MULTI_COUNTER_ADD(
+        dit_input_stage_failures_total, "media_decode", success ? 0 : 1);
+    return success;
+  };
   std::vector<torch::Tensor> prompt_audio_in_videos(inputs_.size());
   const IndexedDecodeFn decode_media = [&](size_t index,
                                            std::string_view modality,
@@ -131,14 +155,14 @@ bool DiTSourceDecoder::decode(std::vector<MediaNamedTensor>& outputs,
     }
     if (modality == "image") {
       OpenCVImageDecoder decoder;
-      return decoder.decode(raw_bytes, tensor);
+      return decoder.decode(raw_bytes, tensor, preserve_image_alpha_);
     }
     return false;
   };
 
   std::vector<MediaNamedTensor> decoded_sources;
   if (!decode_inputs(decode_media, decoded_sources, status)) {
-    return false;
+    return finish(/*success=*/false);
   }
   outputs.reserve(outputs.size() + decoded_sources.size() + inputs_.size());
   for (size_t index = 0; index < decoded_sources.size(); ++index) {
@@ -150,7 +174,7 @@ bool DiTSourceDecoder::decode(std::vector<MediaNamedTensor>& outputs,
                            .tensor = std::move(prompt_audio_in_videos[index])});
     }
   }
-  return true;
+  return finish(/*success=*/true);
 }
 
 bool DiTSourceDecoder::decode_inputs(const IndexedDecodeFn& decode_fn,
@@ -175,11 +199,18 @@ bool DiTSourceDecoder::decode_inputs(const IndexedDecodeFn& decode_fn,
       }
       raw_bytes = decoded_bytes;
     } else {
-      if (!request_payload_.copy_to(
-              input.binary_offset, input.binary_length, decoded_bytes)) {
-        return;
+      const std::optional<std::string_view> payload_view =
+          request_payload_.contiguous_view(input.binary_offset,
+                                           input.binary_length);
+      if (payload_view.has_value()) {
+        raw_bytes = *payload_view;
+      } else {
+        if (!request_payload_.copy_to(
+                input.binary_offset, input.binary_length, decoded_bytes)) {
+          return;
+        }
+        raw_bytes = decoded_bytes;
       }
-      raw_bytes = decoded_bytes;
     }
     if (decode_fn(index,
                   input.modality,

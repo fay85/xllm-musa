@@ -15,7 +15,7 @@
 """Empty-DP coverage for the NPU ACL decode-graph runner."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -23,6 +23,7 @@ import torch.nn as nn
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.dsa_metadata import build_cache_specs
+from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.model_executor.runners.decode_acl_graph import (
     DecodeAclGraphRunner,
 )
@@ -102,18 +103,20 @@ def test_speculative_linear_graph_rejects_missing_acceptance_on_first_real_batch
         runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=1, input_embedding=None)
 
 
-@pytest.mark.parametrize("num_decoding_tokens,linear", [(1, True), (4, False)])
-def test_empty_non_recurrent_or_non_speculative_graph_does_not_require_acceptance(
-    num_decoding_tokens: int, linear: bool
+@pytest.mark.parametrize("num_decoding_tokens,linear", [(1, True), (4, False), (8, False)])
+@pytest.mark.parametrize("starts_empty", [True, False])
+def test_non_recurrent_or_non_speculative_graph_does_not_require_acceptance_across_dp_transitions(
+    num_decoding_tokens: int, linear: bool, starts_empty: bool
 ) -> None:
     runner = _linear_runner(num_decoding_tokens, linear)
     input_ids = torch.ones(1, dtype=torch.int32)
-    metadata = _decode_metadata(True)
+    metadata = _decode_metadata(starts_empty)
     entry = runner._allocate_entry(4, input_ids, input_ids, metadata)
     assert entry.static_metadata.num_accepted_tokens is None
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        for metadata in (_decode_metadata(True), _decode_metadata(False)):
-            runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=1, input_embedding=None)
+        for current_metadata in (metadata, _decode_metadata(False), _decode_metadata(True), _decode_metadata(False)):
+            runner._fill_entry(entry, input_ids, input_ids, current_metadata, batch_size=1, input_embedding=None)
+            assert entry.static_metadata.num_accepted_tokens is None
 
 
 def test_dsa_graph_empty_rank_uses_reserved_block_zero() -> None:
@@ -133,7 +136,6 @@ def test_dsa_graph_empty_rank_uses_reserved_block_zero() -> None:
         multi_block_tables=(
             torch.full((4, 4), 99, dtype=torch.int32),
             torch.full((4, 2), 99, dtype=torch.int32),
-            torch.full((4, 1), 99, dtype=torch.int32),
         )
     )
     metadata = SimpleNamespace(multi_block_tables=(), is_dummy=True)
@@ -211,12 +213,12 @@ def test_empty_dp_shard_without_manager_tables_replays_the_graph() -> None:
     assert view is not metadata
     assert tuple(view.block_table.shape) == (1, 1)
     assert view.slot_mapping.tolist() == [0]
-    assert [tuple(table.shape) for table in view.multi_block_tables] == [(1, 1)] * 3
+    assert [tuple(table.shape) for table in view.multi_block_tables] == [(1, 1)] * 2
     # Read-through: untouched fields still come from the original metadata.
     assert view.kv_seq_lens_host_values == [1]
     assert view.is_dummy is True
 
-    assert runner.can_execute(input_ids, metadata)
+    assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
 
 
 def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
@@ -243,30 +245,22 @@ def test_mismatched_manager_table_count_falls_back_to_eager() -> None:
     # manager export must stay on the eager runner rather than raise inside
     # the captured fill.
     assert runner._normalize_dsa_metadata(metadata) is metadata
-    assert not runner.can_execute(input_ids, metadata)
+    assert not runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
 
 
-def test_token_capacity_bucket_is_group_wide_and_bounded_by_max_model_len() -> None:
-    runner = _dsa_runner(graph_token_capacity_granularity=128)
+@pytest.mark.parametrize("seq_len,expected", [(16, True), (200, True), (512, True), (513, False), (0, False)])
+def test_paged_graph_uses_group_wide_context_bound(seq_len: int, expected: bool) -> None:
+    runner = _dsa_runner(requires_paged_decode_graph=True, graph_token_capacity_ceiling=512)
     input_ids = torch.tensor([1], dtype=torch.int32)
-
-    in_range = _dsa_metadata()
-    in_range.dp_global_kv_max_seq_lens = (1, 200)
-    assert runner._token_capacity_bucket(in_range) == 2
-    assert runner.can_execute(input_ids, in_range)
-
-    beyond_model_len = _dsa_metadata()
-    beyond_model_len.dp_global_kv_max_seq_lens = (1, 100000)
-    assert runner._token_capacity_bucket(beyond_model_len) > (512 + 127) // 128
-    assert not runner.can_execute(input_ids, beyond_model_len)
+    metadata = _dsa_metadata()
+    metadata.dp_global_kv_max_seq_lens = (0, seq_len)
+    assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata)) is expected
 
 
-def test_graph_key_partitions_by_token_capacity_bucket() -> None:
-    same = DecodeAclGraphRunner._graph_key(1, False, None, (), 1, 1)
-    assert same == DecodeAclGraphRunner._graph_key(1, False, None, (), 1, 1)
-    assert same != DecodeAclGraphRunner._graph_key(1, False, None, (), 1, 2)
-    # Backends that do not bucket keep the legacy zero bucket.
-    assert DecodeAclGraphRunner._graph_key(1, False, None, (), 1)[-1] == 0
+def test_csa2_without_paged_kernels_uses_eager() -> None:
+    runner = _dsa_runner(requires_paged_decode_graph=True)
+    input_ids = torch.tensor([1], dtype=torch.int32)
+    assert not runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), _dsa_metadata()))
 
 
 def test_busy_dsa_rank_admits_without_flat_scheduler_slots() -> None:
@@ -283,14 +277,14 @@ def test_busy_dsa_rank_admits_without_flat_scheduler_slots() -> None:
     runner = _dsa_runner()
     input_ids = torch.tensor([1], dtype=torch.int32)
     manager_table = torch.tensor([[3]], dtype=torch.int32)
-    metadata = _dsa_metadata((manager_table,) * 3, dummy=False)
+    metadata = _dsa_metadata((manager_table,) * 2, dummy=False)
     metadata.new_cache_slots_host_values = []
     metadata.slot_mapping = torch.empty(0, dtype=torch.int32)
 
     assert runner._has_effective_slot_mapping(metadata, 1)
     # The DSA flat slots are a zero-reader field; keep the static buffer shaped.
     assert runner._effective_slot_mapping(metadata, 1, torch.device("cpu")).tolist() == [0]
-    assert runner.can_execute(input_ids, metadata)
+    assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
 
     positions = torch.zeros_like(input_ids)
     entry = runner._allocate_entry(4, input_ids, positions, metadata)
@@ -298,10 +292,12 @@ def test_busy_dsa_rank_admits_without_flat_scheduler_slots() -> None:
         runner._fill_entry(entry, input_ids, positions, metadata, batch_size=1, input_embedding=None)
     # Empty host slots let the DSA builder recompute the slot from the table.
     assert entry.static_metadata.new_cache_slots_host_values == []
-    # The live row keeps block 3; spare columns and padded rows stay at the
-    # reserved block 0 (gatherable) instead of the old -1 pads.
+    # The live row keeps block 3; its SWA ring block repeats to the capacity
+    # columns per the ring-address semantics (b53efb7a7, GPQA 11/30 -> 18/30),
+    # while padded rows stay at the reserved block 0 (gatherable) instead of
+    # the old -1 pads.
     zero_row = [0] * 4
-    assert entry.static_metadata.multi_block_tables[0].tolist() == [[3, 0, 0, 0], zero_row, zero_row, zero_row]
+    assert entry.static_metadata.multi_block_tables[0].tolist() == [[3, 3, 3, 3], zero_row, zero_row, zero_row]
     assert entry.static_metadata.multi_block_tables[1].tolist() == [[3], [0], [0], [0]]
 
 
@@ -323,13 +319,29 @@ def test_non_dsa_rank_still_requires_a_flat_slot_source() -> None:
         runner._effective_slot_mapping(metadata, 1, torch.device("cpu"))
 
 
-def test_non_capturable_moe_quant_mode_is_never_admitted() -> None:
-    """The fp8/none torch MoE must keep every rank on the eager runner.
+@pytest.mark.parametrize("graph_capturable", [False, True])
+def test_legacy_moe_capability_still_gates_target(graph_capturable: bool) -> None:
+    backend = SimpleNamespace(page_size=128, is_mla=False, moe_graph_capturable=graph_capturable)
+    runner = DecodeAclGraphRunner(
+        nn.Identity(),
+        backend,
+        torch.device("cpu"),
+        max_batch=8,
+        max_model_len=512,
+    )
+    assert (
+        runner.can_execute(
+            ModelInput(
+                torch.tensor([1], dtype=torch.int32),
+                torch.tensor([1], dtype=torch.int32),
+                _decode_metadata(False),
+            )
+        )
+        is graph_capturable
+    )
 
-    The capability marker lives on the attention backend and is derived from
-    the shared model config, so the admission check is static and each rank of
-    a DP group returns the same verdict.
-    """
+
+def test_graph_admission_consumes_model_capability(monkeypatch: pytest.MonkeyPatch) -> None:
     backend = SimpleNamespace(page_size=128, is_mla=False)
     runner = DecodeAclGraphRunner(
         nn.Identity(),
@@ -341,10 +353,83 @@ def test_non_capturable_moe_quant_mode_is_never_admitted() -> None:
     input_ids = torch.tensor([1], dtype=torch.int32)
     metadata = _decode_metadata(False)
 
-    # No marker (non-V4.1 backends): the legacy admission is unchanged.
-    assert runner.can_execute(input_ids, metadata)
-    backend.moe_graph_capturable = True
-    assert runner.can_execute(input_ids, metadata)
-    # Marker present and False: never admit, regardless of the batch shape.
-    backend.moe_graph_capturable = False
-    assert not runner.can_execute(input_ids, metadata)
+    assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
+    admission = Mock(return_value=True)
+    monkeypatch.setattr(runner.model, "can_execute_graph", admission, raising=False)
+    inputs = ModelInput(input_ids, torch.zeros_like(input_ids), metadata)
+    assert runner.can_execute(inputs)
+    admission.assert_called_once_with(inputs)
+    admission.return_value = False
+    assert not runner.can_execute(inputs)
+
+
+@pytest.mark.parametrize("num_sequences", [1, 2])
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_non_kpool_verify_graph_key_matches_empty_dp(num_sequences: int, dp_size: int) -> None:
+    runner = _linear_runner()
+    runner.dp_size = dp_size
+    active = _decode_metadata(False, 4)
+    active.is_spec_verify = True
+    active.kpool_query_lens = (4,) * num_sequences
+    empty = _decode_metadata(True)
+    empty.is_spec_verify = True
+    empty.kpool_query_lens = ()
+
+    active_spans = runner._graph_kpool_query_lens(active, num_sequences * 4, 8, 4)
+    empty_spans = runner._graph_kpool_query_lens(empty, 1, 8, 4)
+    assert active_spans == empty_spans == ()
+    assert runner._graph_key(8, True, None, active_spans, verify_width=4) == runner._graph_key(
+        8, True, None, empty_spans, verify_width=4
+    )
+
+
+def test_dspark_empty_dp_keeps_native_proposal_rows_and_graph_plan() -> None:
+    runner = DecodeAclGraphRunner(
+        nn.Identity(),
+        SimpleNamespace(page_size=128, is_mla=False, draft_query_width=3),
+        torch.device("cpu"),
+        max_batch=4,
+        max_model_len=512,
+        is_spec_draft=True,
+        draft_query_width=3,
+    )
+    runner.dp_size = 2
+    active = _dsa_metadata()
+    active.is_dummy = False
+    active.is_mixed = False
+    active.kv_split_size = 1
+    active.use_dflash_proposal_attention = True
+    active.block_table = torch.tensor([[4, 7]], dtype=torch.int32)
+    active.kv_seq_lens = torch.tensor([132], dtype=torch.int32)
+    active.kv_seq_lens_host_values = [132]
+    active.slot_mapping = torch.tensor([640, 641, 642], dtype=torch.int64)
+    active.dp_is_decode = [True, True]
+    active.dp_execution_token_counts = [3, 3]
+    active.raw_dp_execution_token_counts = [3, 0]
+    active.dp_global_kv_max_seq_lens = [130, 0]
+    empty = SimpleNamespace(
+        **(
+            vars(active)
+            | {
+                "is_dummy": True,
+                "block_table": None,
+                "kv_seq_lens": None,
+                "kv_seq_lens_host_values": None,
+                "slot_mapping": torch.zeros(3, dtype=torch.int64),
+            }
+        )
+    )
+    active_view = runner._normalize_metadata(active)
+    empty_view = runner._normalize_metadata(empty)
+    assert empty_view.slot_mapping.tolist() == [-1, -1, -1]
+    assert empty_view.block_table.shape == (3, 1)
+    assert active_view.dp_global_kv_max_seq_lens == empty_view.dp_global_kv_max_seq_lens == [132, 0]
+    assert active_view.dp_is_decode is active.dp_is_decode
+    assert runner._shared_graph_plan(active_view, 3) == runner._shared_graph_plan(empty_view, 3)
+    for metadata in (active_view, empty_view):
+        assert runner.can_execute(ModelInput(torch.ones(3, dtype=torch.int32), torch.zeros(3), metadata))
+        table, lengths, host, indptr, pages, last = runner._decode_metadata(metadata)
+        assert table.shape[0] == lengths.numel() == len(host) == last.numel() == 3
+        assert indptr.numel() == 4
+        assert pages.numel() > 0
+    assert active.block_table.shape == (1, 2)

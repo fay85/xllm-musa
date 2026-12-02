@@ -27,8 +27,6 @@ limitations under the License.
 #include "framework/kv_cache/kv_shard_layout.h"
 #if defined(USE_DCU)
 #include "core/layers/dcu/deepseek_v2_decoder_layer_impl.h"
-#elif defined(USE_MLU)
-#include "core/layers/mlu/deepseek_v2_decoder_layer_impl.h"
 #endif
 #include "llm_model_base.h"
 
@@ -206,7 +204,7 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
         return false;
       }
       // NOTE: we will remove this until refactor flashinfer API
-#if defined(USE_CUDA) || defined(USE_MUSA)
+#if defined(USE_CUDA)
       attn_metadata.plan_info->layer_id = i;
 #endif
       layer::DeepseekV2DecoderLayer& decoder_layer = layers_[i];

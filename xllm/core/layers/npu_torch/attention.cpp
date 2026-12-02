@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "attention.h"
 
+#include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -29,8 +31,10 @@ limitations under the License.
 
 namespace {
 
+using xllm::layer::detail::kFiaSparseModeNone;
 using xllm::layer::detail::make_decode_actual_seq_lengths;
 using xllm::layer::detail::resolve_fia_sparse_mode;
+using xllm::layer::detail::validate_jev_full_prefill;
 
 xllm::npu::FusedInferAttentionWorkspaceSignature
 make_fused_infer_attention_workspace_signature(
@@ -189,13 +193,15 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t num_kv_heads,
                              int64_t sliding_window,
                              bool enable_fia_decode,
-                             ProcessGroup* dcp_group)
+                             ProcessGroup* dcp_group,
+                             bool bidirectional_prompt)
     : num_heads_(num_heads),
       head_size_(head_size),
       num_kv_heads_(num_kv_heads),
       sliding_window_(sliding_window),
       scale_(scale),
       enable_fia_decode_(enable_fia_decode),
+      bidirectional_prompt_(bidirectional_prompt),
       dcp_group_(dcp_group) {
   if (sliding_window_ > -1) {
     sliding_window_ = sliding_window_ - 1;
@@ -213,6 +219,16 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
 
   if (attn_metadata.is_dummy) {
     return std::make_tuple(output, output_lse);
+  }
+
+  if (bidirectional_prompt_ &&
+      (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill ||
+       attn_metadata.is_mixed)) {
+    const std::optional<std::string> error =
+        validate_jev_full_prefill(attn_metadata, query.size(0));
+    CHECK(!error.has_value()) << error.value_or("");
+    CHECK(dcp_group_ == nullptr)
+        << "JEV native bidirectional prefill does not support DCP";
   }
 
   const bool only_prefill =
@@ -274,13 +290,18 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
     key = key.view({-1, num_kv_heads_, head_size_});
     value = value.view({-1, num_kv_heads_, head_size_});
 
+    const bool bidirectional = bidirectional_prompt_;
+    constexpr int64_t kFullAttentionWindow =
+        std::numeric_limits<int32_t>::max();
+    const std::optional<torch::Tensor> mask =
+        !bidirectional && attn_metadata.fia_attn_mask.defined()
+            ? std::make_optional(attn_metadata.fia_attn_mask)
+            : std::nullopt;
     auto fia_result = xllm::kernel::npu::npu_fused_infer_attention(
         query,
         key,
         value,
-        attn_metadata.fia_attn_mask.defined()
-            ? std::make_optional(attn_metadata.fia_attn_mask)
-            : std::nullopt,
+        mask,
         std::nullopt,
         attn_metadata.q_cu_seq_lens_host_vec,
         attn_metadata.kv_cu_seq_lens_host_vec,
@@ -288,12 +309,16 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
         num_kv_heads_,
         scale_,
         /*block_size=*/0,
-        /*sparse_mode=*/resolve_fia_sparse_mode(attn_metadata),
+        /*sparse_mode=*/
+        bidirectional ? kFiaSparseModeNone
+                      : resolve_fia_sparse_mode(attn_metadata),
         "TND",
         /*softmax_lse_flag=*/false,
-        /*is_causal=*/attn_metadata.is_causal,
-        /*pre_tokens=*/attn_metadata.fia_pre_tokens,
-        /*next_tokens=*/attn_metadata.fia_next_tokens);
+        /*is_causal=*/!bidirectional && attn_metadata.is_causal,
+        /*pre_tokens=*/
+        bidirectional ? kFullAttentionWindow : attn_metadata.fia_pre_tokens,
+        /*next_tokens=*/
+        bidirectional ? kFullAttentionWindow : attn_metadata.fia_next_tokens);
     output.copy_(std::get<0>(fia_result).view_as(output));
   } else if (attn_metadata.is_chunked_prefill) {
     torch::Tensor k = k_cache.view({k_cache.size(0), k_cache.size(1), -1});
@@ -370,19 +395,50 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
   const bool use_fia_graph_decode =
       enable_fia_decode_ &&
       (!attn_metadata.is_spec_verify || attn_metadata.expanded_decode.enabled);
-  if (tiling_data.defined() && !use_fia_graph_decode) {
-    xllm::kernel::npu::batch_decode_acl_graph(query,
-                                              k_cache,
-                                              v_cache.value_or(torch::Tensor()),
-                                              scale_,
-                                              block_table,
-                                              kv_seq_lens,
-                                              tiling_data,
-                                              output);
+  const auto& graph_context = attn_metadata.acl_graph_task_update_context;
+  if (graph_context != nullptr && graph_context->capturing &&
+      !use_fia_graph_decode) {
+    CHECK(v_cache.has_value() && v_cache->defined());
+    CHECK(kv_seq_lens.device().is_cpu());
+    CHECK_EQ(kv_seq_lens.scalar_type(), torch::kInt32);
+    CHECK(kv_seq_lens.is_contiguous());
+    CHECK_EQ(query.size(0), kv_seq_lens.numel())
+        << "PA graph tasks require one query per KV length";
+    const int32_t* lengths = kv_seq_lens.data_ptr<int32_t>();
+    CHECK(graph_context->paged_attention_resources != nullptr);
+    auto operation =
+        std::make_shared<kernel::npu::PagedAttentionGraphOperation>(
+            graph_context->paged_attention_resources,
+            query,
+            k_cache,
+            *v_cache,
+            block_table,
+            output,
+            scale_);
+    operation->prepare(
+        std::vector<int32_t>(lengths, lengths + kv_seq_lens.numel()));
+    const auto stream = c10_npu::getCurrentNPUStream();
+    auto event = std::make_shared<c10_npu::NPUEvent>(ACL_EVENT_EXTERNAL);
+    event->block(stream);
+    event->reset(stream);
+    c10_npu::graph_task_group_begin(stream);
+    operation->execute();
+    const auto handle = c10_npu::graph_task_group_end(stream);
+    graph_context->paged_attention_tasks.emplace_back(
+        npu::PagedAttentionGraphTask{
+            .operation = std::move(operation),
+            .batch_size = query.size(0),
+            .branch = attn_metadata.expanded_decode.enabled
+                          ? npu::PagedAttentionGraphBranch::SPEC_VERIFY
+                          : npu::PagedAttentionGraphBranch::DECODE,
+            .capture_order = graph_context->next_capture_order++,
+            .handle = handle,
+            .event = std::move(event),
+        });
     return;
   }
-
-  if (!tiling_data.defined() && !enable_fia_decode_) {
+  // Preserve eager PA/FIA selection without using the legacy CustomPA tiling.
+  if (!enable_fia_decode_ || (tiling_data.defined() && !use_fia_graph_decode)) {
     xllm::kernel::npu::batch_decode(query,
                                     k_cache,
                                     v_cache.value_or(torch::Tensor()),
@@ -420,7 +476,7 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
   std::vector<int64_t> actual_q_lens =
       make_decode_actual_seq_lengths(query_tnd.size(0));
 
-  if (tiling_data.defined()) {
+  if (graph_context != nullptr && graph_context->capturing) {
     const xllm::npu::FusedInferAttentionGraphBranch graph_branch =
         attn_metadata.expanded_decode.enabled
             ? xllm::npu::FusedInferAttentionGraphBranch::kSpecVerify

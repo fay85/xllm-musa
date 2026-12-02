@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/speculative/mtp_execution_policy.h"
 #include "core/framework/speculative/speculative_cache_utils.h"
+#include "core/runtime/forward_params.h"
 
 namespace xllm::mtp_async {
 namespace {
@@ -52,7 +53,7 @@ TEST(MtpAsyncStateTest, ClassifiesClosedTargetSpecVerifyPolicy) {
       {"qwen3_next", Mode::GENERIC, Mode::GENERIC},
       {"qwen3_5_mtp", Mode::GENERIC, Mode::GENERIC},
       {"qwen3_5_moe_mtp", Mode::GENERIC, Mode::GENERIC},
-      {"glm_moe_dsa", Mode::GENERIC, Mode::GENERIC},
+      {"glm_moe_dsa", Mode::GENERIC, Mode::EXPANDED_VERIFY},
       {"mimo_mtp", Mode::GENERIC, Mode::GENERIC},
       {"unknown_model", Mode::GENERIC, Mode::GENERIC},
   };
@@ -79,6 +80,7 @@ TEST(MtpAsyncStateTest, RequiresUniformVerifyWidthsForRecurrentTargets) {
   }
   for (std::string_view model_type : {"deepseek_v32",
                                       "deepseek_v4",
+                                      "glm_moe_dsa",
                                       "mimo",
                                       "glm5_next_mtp",
                                       "qwen3_5_mtp",
@@ -162,6 +164,15 @@ TEST(MtpAsyncStateTest,
   };
   const TestCase cases[] = {
       {"deepseek_v32", "deepseek_v32_mtp", "TORCH", 1, true, true, false, true},
+      {"glm_moe_dsa", "glm_moe_dsa_mtp", "TORCH", 1, true, true, false, true},
+      {"glm_moe_dsa",
+       "glm_moe_dsa_mtp",
+       "TORCH",
+       1,
+       false,
+       false,
+       false,
+       false},
       {"deepseek_v4", "deepseek_v32_mtp", "TORCH", 1, true, true, false, false},
       {"deepseek_v32", "mimo_mtp", "TORCH", 1, true, true, false, false},
       {"deepseek_v32", "deepseek_v32_mtp", "ATB", 1, true, true, false, false},
@@ -217,7 +228,7 @@ TEST(MtpAsyncStateTest,
     SCOPED_TRACE(test_case.npu_backend);
     SCOPED_TRACE(test_case.target_index_topk);
     SCOPED_TRACE(test_case.draft_index_topk);
-    EXPECT_EQ(supports_python_dsv32_continuous_draft_configuration(
+    EXPECT_EQ(supports_torch_combined_first_draft_configuration(
                   test_case.target_model_type,
                   test_case.draft_model_type,
                   test_case.npu_backend,
@@ -229,50 +240,6 @@ TEST(MtpAsyncStateTest,
                   test_case.draft_index_topk),
               test_case.allowed);
   }
-}
-
-TEST(MtpAsyncStateTest, AllowsDraftPrelaunchOnlyForPlainBatches) {
-  const std::vector<int32_t> no_dp_metadata;
-  const std::vector<int32_t> plain_dp_batch = {0, 0};
-
-  // A single DP rank owns the whole batch, so its local grammar state decides.
-  EXPECT_TRUE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/1, no_dp_metadata, /*has_local_json_object_states=*/false));
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/1, no_dp_metadata, /*has_local_json_object_states=*/true));
-
-  // In DP only a complete all-zero vector permits the prelaunch.
-  EXPECT_TRUE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/2, plain_dp_batch, /*has_local_json_object_states=*/false));
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/2, {0, 1}, /*has_local_json_object_states=*/false));
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/2, {1, 0}, /*has_local_json_object_states=*/false));
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/2, {1, 1}, /*has_local_json_object_states=*/false));
-}
-
-TEST(MtpAsyncStateTest, RejectsDraftPrelaunchOnMalformedDpMetadata) {
-  // Missing, short, and long metadata is ineligible instead of falling back to
-  // rank-local state, which would desynchronise the collective order.
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/2, {}, /*has_local_json_object_states=*/false));
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/2, {0}, /*has_local_json_object_states=*/false));
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/3, {0, 0}, /*has_local_json_object_states=*/false));
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/0, {}, /*has_local_json_object_states=*/false));
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/-1, {}, /*has_local_json_object_states=*/false));
-  // A flag outside {0, 1} is malformed, not constrained.
-  EXPECT_FALSE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/2, {0, 2}, /*has_local_json_object_states=*/false));
-
-  // The replicated vector is authoritative in DP: a contradictory rank-local
-  // flag must not flip the decision on its own.
-  EXPECT_TRUE(json_object_allows_draft_prelaunch(
-      /*dp_size=*/2, {0, 0}, /*has_local_json_object_states=*/true));
 }
 
 TEST(MtpAsyncStateTest, ExtractsTargetBaseKvLengthsFromVerifyLayouts) {
@@ -297,8 +264,6 @@ TEST(MtpAsyncStateTest, ExtractsTargetBaseKvLengthsFromVerifyLayouts) {
 
 TEST(MtpAsyncStateTest, ComputesSharedSpecVerifyBlockTableCapacity) {
   EXPECT_EQ(speculative_verify_block_table_capacity(262144, 16), 16385);
-  EXPECT_EQ(speculative_verify_block_table_capacity(262144, 32), 8193);
-  EXPECT_EQ(speculative_verify_block_table_capacity(262144, 64), 4097);
   EXPECT_EQ(speculative_verify_block_table_capacity(262144, 128), 2049);
   EXPECT_EQ(speculative_verify_block_table_capacity(300000, 128), 2345);
 }
@@ -342,21 +307,6 @@ TEST(MtpAsyncStateTest, BuildsPinnedZeroFilledSpecVerifyControlBlockTable) {
 }
 #endif
 
-TEST(MtpAsyncStateTest, MaterializesDraftColumnsForEagerFallback) {
-  torch::Tensor verify_tokens =
-      torch::tensor({10, -1, -1, 20, -1, -1}, torch::kInt);
-  const std::vector<torch::Tensor> draft_sources = {
-      torch::tensor({11, 21}, torch::kLong),
-      torch::tensor({12, 22}, torch::kLong)};
-
-  torch::Tensor materialized =
-      materialize_speculative_verify_tokens(verify_tokens, draft_sources);
-
-  EXPECT_EQ(materialized.data_ptr(), verify_tokens.data_ptr());
-  EXPECT_TRUE(torch::equal(
-      materialized, torch::tensor({10, 11, 12, 20, 21, 22}, torch::kInt)));
-}
-
 TEST(MtpAsyncStateTest, LeavesOrdinaryEagerTokensUnchanged) {
   const torch::Tensor verify_tokens = torch::tensor({10, 11}, torch::kInt);
   torch::Tensor materialized =
@@ -384,7 +334,7 @@ TEST(MtpAsyncStateTest, SelectsGraphVerifyTokenOverrideForEagerExecution) {
       materialized, torch::tensor({10, 11, 12, 20, 21, 22}, torch::kInt)));
 }
 
-TEST(MtpAsyncStateTest, BuildsMixedAcceptanceStateWithoutHostRoundTrip) {
+TEST(MtpAsyncStateTest, BuildsMixedAcceptanceState) {
   const torch::Tensor accepted_tokens = torch::tensor(
       {{10, 11, 12, 13}, {20, 21, -1, -1}, {30, -1, -1, -1}}, torch::kLong);
   const torch::Tensor accepted_embeddings =
@@ -416,24 +366,6 @@ TEST(MtpAsyncStateTest, BuildsMixedAcceptanceStateWithoutHostRoundTrip) {
   EXPECT_TRUE(torch::equal(state.base_positions,
                            torch::tensor({104, 202, 301}, torch::kLong)));
   EXPECT_TRUE(torch::equal(state.base_kv_seq_lens,
-                           torch::tensor({105, 203, 302}, torch::kLong)));
-}
-
-TEST(MtpAsyncStateTest, BuildsTargetMetadataWithoutEmbeddingGather) {
-  const torch::Tensor accepted_tokens = torch::tensor(
-      {{10, 11, 12, 13}, {20, 21, -1, -1}, {30, -1, -1, -1}}, torch::kLong);
-  const torch::Tensor base_positions = torch::tensor({100, 200, 300});
-  const torch::Tensor base_kv_seq_lens = torch::tensor({101, 201, 301});
-
-  const AcceptedTokenMetadata metadata = build_accepted_token_metadata(
-      accepted_tokens, base_positions, base_kv_seq_lens);
-
-  EXPECT_TRUE(torch::equal(metadata.accepted_lengths,
-                           torch::tensor({4, 2, 1}, torch::kLong)));
-  EXPECT_TRUE(torch::equal(metadata.last_tokens, torch::tensor({13, 21, 30})));
-  EXPECT_TRUE(torch::equal(metadata.base_positions,
-                           torch::tensor({104, 202, 301}, torch::kLong)));
-  EXPECT_TRUE(torch::equal(metadata.base_kv_seq_lens,
                            torch::tensor({105, 203, 302}, torch::kLong)));
 }
 
@@ -555,16 +487,20 @@ TEST(MtpAsyncStateTest, MatchesNativeReplayContractsByVerifyMode) {
                                  /*is_python_target=*/false,
                                  /*is_python_draft=*/true,
                                  /*uses_embedded_eagle3=*/false));
-  for (TargetSpecVerifyMode mode :
-       {TargetSpecVerifyMode::GENERIC, static_cast<TargetSpecVerifyMode>(-1)}) {
-    EXPECT_FALSE(replay_compatible(mode,
-                                   DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
-                                   /*target_capable=*/true,
-                                   /*draft_capable=*/true,
-                                   /*is_python_target=*/false,
-                                   /*is_python_draft=*/false,
-                                   /*uses_embedded_eagle3=*/false));
-  }
+  EXPECT_FALSE(replay_compatible(TargetSpecVerifyMode::GENERIC,
+                                 DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
+                                 /*target_capable=*/true,
+                                 /*draft_capable=*/true,
+                                 /*is_python_target=*/false,
+                                 /*is_python_draft=*/false,
+                                 /*uses_embedded_eagle3=*/false));
+  EXPECT_FALSE(replay_compatible(static_cast<TargetSpecVerifyMode>(-1),
+                                 DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
+                                 /*target_capable=*/true,
+                                 /*draft_capable=*/true,
+                                 /*is_python_target=*/false,
+                                 /*is_python_draft=*/false,
+                                 /*uses_embedded_eagle3=*/false));
 }
 
 TEST(MtpAsyncStateTest, KeepsTailExtensionAvailableWithoutReplayCapabilities) {

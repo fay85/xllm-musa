@@ -44,6 +44,12 @@ class Options {
   // model backend
   PROPERTY(std::string, backend);
 
+  // Model executor: "native" runs the built-in C++ models, "python"
+  // runs them through the embedded Python graph backend.
+  PROPERTY(std::string, model_impl) = "native";
+
+  PROPERTY(bool, use_cpp_chat_template) = true;
+
   // max image num per prompt, default 8
   PROPERTY(int32_t, limit_image_per_prompt) = 8;
 
@@ -64,6 +70,8 @@ class Options {
 
   // maximum processor cache item count (default 2048; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 2048;
+
+  PROPERTY(int32_t, max_vit_attention_units_per_chunk) = 0;
 
   // active linear-state slots. 0 derives capacity from the KV cache budget.
   PROPERTY(int64_t, max_linear_state_cache_slots) = 0;
@@ -119,6 +127,12 @@ class Options {
   PROPERTY(std::optional<int32_t>, expert_parallel_degree);
 
   PROPERTY(std::string, task_type);
+
+  PROPERTY(bool, enable_return_mm_full_embeddings) = false;
+
+  PROPERTY(int32_t, capture_hidden_state_layer) = -1;
+
+  PROPERTY(bool, enable_return_embedding_modality_tags) = false;
 
   PROPERTY(bool, enable_mla) = false;
 
@@ -231,6 +245,24 @@ class Options {
   // max requests per batch
   PROPERTY(int, max_requests_per_batch) = 0;
 
+  PROPERTY(int64_t, dit_vae_image_size) = 1048576;
+
+  PROPERTY(std::string, dit_cache_policy) = "None";
+
+  PROPERTY(bool, dit_enable_text_encoder) = true;
+
+  PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+
+  PROPERTY(bool, dit_laser_attention_enabled) = false;
+
+  PROPERTY(bool, enable_manual_loader) = false;
+
+  PROPERTY(bool, enable_rolling_load) = false;
+
+  PROPERTY(int32_t, rolling_load_num_cached_layers) = 2;
+
+  PROPERTY(int32_t, rolling_load_num_rolling_slots) = -1;
+
   // for offline inference: start with offline inference, default is false
   PROPERTY(bool, enable_offline_inference) = false;
 
@@ -265,6 +297,9 @@ class Options {
 
   // Prefetch from kvcache store copy batch size
   PROPERTY(uint32_t, prefetch_batch_size) = 2;
+
+  // Valid LINEAR blocks placed in one prefetch batch.
+  PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
 
   // Host KV layer-wise copy batches.
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;

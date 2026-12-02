@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from xllm.python.models import deepseek_v4 as deepseek_v4_module
-from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
+from xllm.python.models.deepseek_v4 import DeepseekV4Config, DeepseekV4ForCausalLM
 
 
 @pytest.mark.parametrize(
@@ -78,9 +78,9 @@ def test_moe_loader_uses_native_projection_names_and_local_expert_range() -> Non
         expert_prefix + "gate_proj.weight": torch.arange(12, dtype=torch.int8).reshape(4, 3),
         expert_prefix + "up_proj.weight": torch.arange(12, 24, dtype=torch.int8).reshape(4, 3),
         expert_prefix + "down_proj.weight": torch.arange(12, dtype=torch.int8).reshape(3, 4),
-        expert_prefix + "gate_proj.weight_scale": torch.ones(4, 1),
-        expert_prefix + "up_proj.weight_scale": torch.ones(4, 1),
-        expert_prefix + "down_proj.weight_scale": torch.ones(3, 1),
+        expert_prefix + "gate_proj.weight_scale": torch.arange(4, dtype=torch.float32).reshape(4, 1) + 1,
+        expert_prefix + "up_proj.weight_scale": torch.arange(4, dtype=torch.float32).reshape(4, 1) + 5,
+        expert_prefix + "down_proj.weight_scale": torch.arange(3, dtype=torch.float32).reshape(3, 1) + 9,
         shared_prefix + "gate_proj.weight": torch.arange(12, dtype=torch.int8).reshape(4, 3),
         shared_prefix + "up_proj.weight": torch.arange(12, 24, dtype=torch.int8).reshape(4, 3),
         shared_prefix + "down_proj.weight": torch.arange(12, dtype=torch.int8).reshape(3, 4),
@@ -113,6 +113,7 @@ def test_moe_loader_uses_native_projection_names_and_local_expert_range() -> Non
     owner = SimpleNamespace(
         cfg=SimpleNamespace(moe_intermediate_size=4, hidden_size=3),
         model=SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)]),
+        get_submodule={"model.layers.0.mlp": mlp}.__getitem__,
         get_parameter=lambda name: parameters[name],
         get_buffer=lambda name: buffers[name],
         _load_dsv4_moe_routing=DeepseekV4ForCausalLM._load_dsv4_moe_routing,
@@ -144,6 +145,216 @@ def test_moe_loader_uses_native_projection_names_and_local_expert_range() -> Non
         copied["model.layers.0.mlp.shared_experts.down_proj.weight"],
         tensors[shared_prefix + "down_proj.weight"][:, 2:],
     )
+    torch.testing.assert_close(
+        buffers["model.layers.0.mlp.experts_w13_scale"][0],
+        torch.cat(
+            [
+                tensors[expert_prefix + "gate_proj.weight_scale"][2:],
+                tensors[expert_prefix + "up_proj.weight_scale"][2:],
+            ]
+        ),
+    )
+    torch.testing.assert_close(
+        buffers["model.layers.0.mlp.experts_w2_scale"][0],
+        tensors[expert_prefix + "down_proj.weight_scale"],
+    )
+
+
+def test_moe_loader_shards_mxfp4_gate_and_up_before_fusion() -> None:
+    """MXFP4 MoE-TP must shard gate/up independently, not the fused tensor."""
+    prefix = "layers.0.mlp."
+    expert_prefix = prefix + "experts.0."
+    shared_prefix = prefix + "shared_experts."
+    tensors = {
+        prefix + "gate.weight": torch.arange(6).reshape(2, 3),
+        prefix + "gate.tid2eid": torch.arange(2),
+        expert_prefix + "gate_proj.weight": torch.arange(256 * 128).reshape(256, 128).to(torch.uint8),
+        expert_prefix + "up_proj.weight": torch.arange(1, 256 * 128 + 1).reshape(256, 128).to(torch.uint8),
+        expert_prefix + "down_proj.weight": torch.arange(256 * 128).reshape(256, 128).to(torch.uint8),
+        expert_prefix + "gate_proj.scale": torch.arange(256 * 8).reshape(256, 8).to(torch.uint8),
+        expert_prefix + "up_proj.scale": torch.arange(1, 256 * 8 + 1).reshape(256, 8).to(torch.uint8),
+        expert_prefix + "down_proj.scale": torch.arange(256 * 8).reshape(256, 8).to(torch.uint8),
+        shared_prefix + "gate_proj.weight": torch.arange(256 * 256).reshape(256, 256).to(torch.uint8),
+        shared_prefix + "up_proj.weight": torch.arange(1, 256 * 256 + 1).reshape(256, 256).to(torch.uint8),
+        shared_prefix + "down_proj.weight": torch.arange(256 * 256).reshape(256, 256).to(torch.uint8),
+        shared_prefix + "gate_proj.scale": torch.arange(2 * 2).reshape(2, 2),
+        shared_prefix + "up_proj.scale": torch.arange(1, 2 * 2 + 1).reshape(2, 2),
+        shared_prefix + "down_proj.scale": torch.arange(2 * 2).reshape(2, 2),
+    }
+
+    copied: dict[str, torch.Tensor] = {}
+    loader = SimpleNamespace(
+        has=tensors.__contains__,
+        load_tensor=tensors.__getitem__,
+        shard=lambda tensor, dim, world=None, rank=None: tensor.chunk(world or 2, dim=dim)[
+            1 if rank is None else rank
+        ].contiguous(),
+        copy_in=copied.__setitem__,
+    )
+    mlp = SimpleNamespace(
+        hash_layer=True,
+        uses_mx_formats=True,
+        moe_tp_size=2,
+        moe_tp_rank=1,
+        start_expert_id=0,
+        num_experts_per_rank=1,
+    )
+    parameters = {
+        "model.layers.0.mlp.experts_w13": torch.nn.Parameter(
+            torch.empty(1, 256, 128, dtype=torch.uint8), requires_grad=False
+        ),
+        "model.layers.0.mlp.experts_w2": torch.nn.Parameter(
+            torch.empty(1, 256, 64, dtype=torch.uint8), requires_grad=False
+        ),
+    }
+    buffers = {
+        "model.layers.0.mlp.experts_w13_scale": torch.empty(1, 256, 8, dtype=torch.uint8),
+        "model.layers.0.mlp.experts_w2_scale": torch.empty(1, 256, 4, dtype=torch.uint8),
+    }
+    owner = SimpleNamespace(
+        cfg=SimpleNamespace(moe_intermediate_size=256, hidden_size=256, n_shared_experts=1),
+        model=SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)]),
+        get_submodule={"model.layers.0.mlp": mlp}.__getitem__,
+        get_parameter=parameters.__getitem__,
+        get_buffer=buffers.__getitem__,
+        _load_dsv4_moe_routing=DeepseekV4ForCausalLM._load_dsv4_moe_routing,
+    )
+    owner._load_deepseek_v4_moe_experts_mxfp4 = MethodType(
+        DeepseekV4ForCausalLM._load_deepseek_v4_moe_experts_mxfp4,
+        owner,
+    )
+
+    DeepseekV4ForCausalLM._load_dsv4_moe(
+        owner,
+        loader,
+        "layers.0.",
+        "model.layers.0.",
+        layer_id=0,
+        source_prefix=prefix,
+    )
+
+    torch.testing.assert_close(
+        parameters["model.layers.0.mlp.experts_w13"][0],
+        torch.cat(
+            [
+                tensors[expert_prefix + "gate_proj.weight"][128:],
+                tensors[expert_prefix + "up_proj.weight"][128:],
+            ]
+        ),
+    )
+    torch.testing.assert_close(
+        buffers["model.layers.0.mlp.experts_w13_scale"][0],
+        torch.cat(
+            [
+                tensors[expert_prefix + "gate_proj.scale"][128:],
+                tensors[expert_prefix + "up_proj.scale"][128:],
+            ]
+        ),
+    )
+    torch.testing.assert_close(
+        parameters["model.layers.0.mlp.experts_w2"][0],
+        tensors[expert_prefix + "down_proj.weight"][:, 64:],
+    )
+    torch.testing.assert_close(
+        buffers["model.layers.0.mlp.experts_w2_scale"][0],
+        tensors[expert_prefix + "down_proj.scale"][:, 4:],
+    )
+    torch.testing.assert_close(
+        copied["model.layers.0.mlp.shared_experts.gate_up_proj.weight"],
+        torch.cat(
+            [
+                tensors[shared_prefix + "gate_proj.weight"][128:],
+                tensors[shared_prefix + "up_proj.weight"][128:],
+            ]
+        ),
+    )
+    torch.testing.assert_close(
+        copied["model.layers.0.mlp.shared_experts.gate_up_proj.weight_scale"],
+        torch.cat(
+            [
+                tensors[shared_prefix + "gate_proj.scale"][1:],
+                tensors[shared_prefix + "up_proj.scale"][1:],
+            ]
+        ),
+    )
+    torch.testing.assert_close(
+        copied["model.layers.0.mlp.shared_experts.down_proj.weight"],
+        tensors[shared_prefix + "down_proj.weight"][:, 128:],
+    )
+    torch.testing.assert_close(
+        copied["model.layers.0.mlp.shared_experts.down_proj.weight_scale"],
+        tensors[shared_prefix + "down_proj.scale"][:, 1:],
+    )
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_name", "bad_shape"),
+    [
+        ("gate_proj.weight", (1, 256)),
+        ("up_proj.weight", (257, 256)),
+        ("gate_proj.scale", (1, 2)),
+        ("up_proj.scale", (2, 1)),
+        ("down_proj.weight", (256, 255)),
+        ("down_proj.scale", (1, 2)),
+    ],
+)
+def test_moe_loader_validates_shared_mxfp8_shapes(
+    checkpoint_name: str,
+    bad_shape: tuple[int, ...],
+) -> None:
+    """Shared MXFP8 loads report the checkpoint key and expected geometry."""
+    prefix = "layers.0.mlp."
+    shared_prefix = prefix + "shared_experts."
+    tensors = {
+        prefix + "gate.weight": torch.arange(6).reshape(2, 3),
+        prefix + "gate.tid2eid": torch.arange(2),
+        prefix + "experts.0.gate_proj.weight": torch.empty(256, 128, dtype=torch.float8_e4m3fn),
+        prefix + "experts.0.up_proj.weight": torch.empty(256, 128, dtype=torch.float8_e4m3fn),
+        prefix + "experts.0.down_proj.weight": torch.empty(256, 128, dtype=torch.float8_e4m3fn),
+        shared_prefix + "gate_proj.weight": torch.empty(256, 256, dtype=torch.float8_e4m3fn),
+        shared_prefix + "up_proj.weight": torch.empty(256, 256, dtype=torch.float8_e4m3fn),
+        shared_prefix + "down_proj.weight": torch.empty(256, 256, dtype=torch.float8_e4m3fn),
+        shared_prefix + "gate_proj.scale": torch.empty(2, 2, dtype=torch.uint8),
+        shared_prefix + "up_proj.scale": torch.empty(2, 2, dtype=torch.uint8),
+        shared_prefix + "down_proj.scale": torch.empty(2, 2, dtype=torch.uint8),
+    }
+    tensors[shared_prefix + checkpoint_name] = torch.empty(
+        bad_shape,
+        dtype=tensors[shared_prefix + checkpoint_name].dtype,
+    )
+    mlp = SimpleNamespace(
+        hash_layer=True,
+        uses_mx_formats=True,
+        moe_tp_size=1,
+        moe_tp_rank=0,
+        start_expert_id=0,
+        num_experts_per_rank=0,
+    )
+    owner = SimpleNamespace(
+        cfg=SimpleNamespace(moe_intermediate_size=256, hidden_size=256, n_shared_experts=1),
+        model=SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)]),
+        get_submodule={"model.layers.0.mlp": mlp}.__getitem__,
+        get_parameter=lambda _name: torch.empty(0),
+        get_buffer=lambda _name: torch.empty(0),
+    )
+
+    with pytest.raises(ValueError) as error:
+        DeepseekV4ForCausalLM._load_deepseek_v4_moe_experts_mxfp4(
+            owner,
+            SimpleNamespace(
+                has=tensors.__contains__,
+                load_tensor=tensors.__getitem__,
+                shard=lambda tensor, dim, world=None, rank=None: tensor,
+                copy_in=lambda *_args: None,
+            ),
+            "model.layers.0.",
+            0,
+            prefix,
+        )
+    error_text = str(error.value)
+    assert shared_prefix + checkpoint_name in error_text
+    assert f"shape {bad_shape}" in error_text
+    assert "expected" in error_text
 
 
 @pytest.mark.parametrize("module_name", ["ffn", "mlp"])
@@ -166,16 +377,20 @@ def test_load_weights_reaches_routed_expert_aliases(
     tensors = {
         "embed.weight": torch.zeros(1),
         "norm.weight": torch.zeros(1),
+        "hc_head_fn": torch.zeros(1),
+        "hc_head_base": torch.zeros(1),
+        "hc_head_scale": torch.zeros(1),
         "lm_head.weight": torch.zeros(1),
         prefix + "gate.weight": torch.arange(6).reshape(2, 3),
         prefix + "gate.tid2eid": torch.arange(2),
         expert_prefix + gate_name + ".weight": torch.arange(12, dtype=torch.int8).reshape(4, 3),
         expert_prefix + up_name + ".weight": torch.arange(12, 24, dtype=torch.int8).reshape(4, 3),
         expert_prefix + down_name + ".weight": torch.arange(12, dtype=torch.int8).reshape(3, 4),
-        expert_prefix + gate_name + ".weight_scale": torch.ones(4, 1),
-        expert_prefix + up_name + ".weight_scale": torch.ones(4, 1),
-        expert_prefix + down_name + ".weight_scale": torch.ones(3, 1),
+        expert_prefix + gate_name + ".weight_scale": torch.arange(4, dtype=torch.float32).reshape(4, 1) + 1,
+        expert_prefix + up_name + ".weight_scale": torch.arange(4, dtype=torch.float32).reshape(4, 1) + 5,
+        expert_prefix + down_name + ".weight_scale": torch.arange(3, dtype=torch.float32).reshape(3, 1) + 9,
     }
+    copied: dict[str, torch.Tensor] = {}
 
     class FakeWeightLoader:
         def __init__(self, *args, **kwargs) -> None:
@@ -185,7 +400,7 @@ def test_load_weights_reaches_routed_expert_aliases(
             return name in tensors
 
         def load_tensor(self, name: str) -> torch.Tensor:
-            return tensors.get(name, torch.zeros(1))
+            return tensors[name]
 
         def shard(
             self,
@@ -197,7 +412,7 @@ def test_load_weights_reaches_routed_expert_aliases(
             return tensor
 
         def copy_in(self, name: str, tensor: torch.Tensor) -> None:
-            pass
+            copied[name] = tensor.clone()
 
     monkeypatch.setattr(deepseek_v4_module, "W8A8WeightLoader", FakeWeightLoader)
     process_calls = 0
@@ -231,7 +446,7 @@ def test_load_weights_reaches_routed_expert_aliases(
     buffer_names += " experts_w13_offset experts_w2_offset experts_w13_scale_bias experts_w2_scale_bias"
     buffers = {"model.layers.0.mlp." + name: torch.empty(0) for name in buffer_names.split()}
     owner = SimpleNamespace(
-        cfg=SimpleNamespace(
+        cfg=DeepseekV4Config(
             tp_size=1,
             tp_rank=0,
             n_layers=1,
@@ -240,6 +455,7 @@ def test_load_weights_reaches_routed_expert_aliases(
             hidden_size=3,
         ),
         model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attention, mlp=mlp)]),
+        get_submodule={"model.layers.0.mlp": mlp}.__getitem__,
         get_parameter=parameters.__getitem__,
         get_buffer=buffers.__getitem__,
         _load_dsv4_attention=_load_attention,
@@ -258,6 +474,25 @@ def test_load_weights_reaches_routed_expert_aliases(
             ]
         ),
     )
+    torch.testing.assert_close(
+        parameters["model.layers.0.mlp.experts_w2"][0],
+        tensors[expert_prefix + down_name + ".weight"],
+    )
+    torch.testing.assert_close(
+        buffers["model.layers.0.mlp.experts_w13_scale"][0],
+        torch.cat(
+            [
+                tensors[expert_prefix + gate_name + ".weight_scale"],
+                tensors[expert_prefix + up_name + ".weight_scale"],
+            ]
+        ),
+    )
+    torch.testing.assert_close(
+        buffers["model.layers.0.mlp.experts_w2_scale"][0],
+        tensors[expert_prefix + down_name + ".weight_scale"],
+    )
+    torch.testing.assert_close(copied["model.layers.0.mlp.gate.weight"], tensors[prefix + "gate.weight"])
+    torch.testing.assert_close(copied["model.layers.0.mlp.tid2eid"], tensors[prefix + "gate.tid2eid"])
     assert process_calls == 1
 
 
@@ -287,6 +522,7 @@ def _minimal_moe_loader_state(tensors: dict[str, torch.Tensor]) -> tuple[SimpleN
     owner = SimpleNamespace(
         cfg=SimpleNamespace(moe_intermediate_size=4, hidden_size=4),
         model=SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)]),
+        get_submodule={"model.layers.0.mlp": mlp}.__getitem__,
         get_parameter=parameters.__getitem__,
         get_buffer=buffers.__getitem__,
         _load_dsv4_moe_routing=DeepseekV4ForCausalLM._load_dsv4_moe_routing,

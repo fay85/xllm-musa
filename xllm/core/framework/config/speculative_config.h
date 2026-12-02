@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/option_category.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/sampling/draft_sampling_mode.h"
 
 namespace xllm {
@@ -49,11 +50,31 @@ class SpeculativeConfig final {
   // classify without an initialized singleton.
   static bool requires_aux_hidden_capture(std::string_view algorithm) {
     return algorithm == "Eagle3" || algorithm == "DFlash" ||
-           is_dflash2_algorithm(algorithm) || algorithm == "DSpark";
+           is_dflash2_algorithm(algorithm) || is_dspark_algorithm(algorithm);
+  }
+
+  // Whether the speculative worker builds the draft paged cache from the
+  // draft ModelArgs instead of reusing the target KVCacheShape. DFlash,
+  // DFlash2, and DSpark all dispatch to DraftModelSpecWorkerImpl descendants
+  // whose draft_kv_cache_shape unconditionally routes through
+  // build_draft_kv_cache_shape (the draft's own slot geometry) whenever the
+  // target does not use a grouped cache layout; grouped-layout families take
+  // the shared-kpool plan before the engine's calculate_kv_cache.
+  // Master-side capacity estimation must size such drafts by their own
+  // per-slot geometry; every other worker allocates draft KV tensors with
+  // the target KVCacheShape, so its draft slot must not exceed the target
+  // slot. Keep this mapping in sync with the algorithm-to-worker dispatch
+  // in runtime/worker.cpp.
+  static bool draft_manages_own_kv_shape(std::string_view algorithm) {
+    return is_block_diffusion_algorithm(algorithm);
   }
 
   static bool is_dflash2_algorithm(std::string_view algorithm) {
     return boost::iequals(algorithm, kDFlash2Algorithm);
+  }
+
+  static bool is_dflash_algorithm(std::string_view algorithm) {
+    return boost::iequals(algorithm, "DFlash");
   }
 
   // The glm5_next + DFlash2 pairing this whitelist admits is proven correct
@@ -66,8 +87,68 @@ class SpeculativeConfig final {
     return model_type == "glm5_next" && is_dflash2_algorithm(algorithm);
   }
 
+  // The glm_moe_dsa (GLM-5.2/5.3) + DFlash2 pairing, the mirror of
+  // is_glm5_next_dflash2: glm5_2.py restores the aux-hidden buffer to
+  // global row order under CP by cp_merge_rows on the concatenated
+  // (hidden, aux_hidden_buffer) pair, unit-tested in
+  // test_glm5_2_cp_ragged.py::
+  // test_cp_aux_hidden_is_merged_with_target_in_capture_order. Consumed by
+  // the same master admission and draft worker gates. Unlike
+  // is_glm5_next_dflash2 the admission is python-impl only (the native/ATB
+  // glm_moe_dsa has no aux capture and keeps the startup-time rejection),
+  // so the impl restriction is folded into the predicate itself: leaving it
+  // in the gates would let the two whitelists drift apart. The impl stays
+  // an explicit argument rather than a singleton read so a spawned worker
+  // can classify from its own Options, matching the convention of
+  // requires_aux_hidden_capture.
+  static bool is_glm_moe_dsa_dflash2(std::string_view model_type,
+                                     std::string_view algorithm,
+                                     std::string_view model_impl) {
+    return model_type == "glm_moe_dsa" && is_dflash2_algorithm(algorithm) &&
+           ModelConfig::is_python_model_impl(model_impl);
+  }
+
+  // The deepseek_v41 + DSpark pairing. The drafter is the checkpoint's own
+  // mtp.0/1/2 block, so it inherits the target's kv_split sharding
+  // (owns_replicated_kv_cache() is false) and reuses the DFlash worker's PD
+  // bootstrap-embedding handoff, which makes the pairing usable under
+  // disaggregated PD. Kept next to is_glm5_next_dflash2 so the VLM PD
+  // whitelist in Master::Master reads one place.
+  static bool is_deepseek_v41_dspark(std::string_view model_type,
+                                     std::string_view algorithm) {
+    return model_type == "deepseek_v41" && is_dspark_algorithm(algorithm);
+  }
+
   static bool is_mtp_algorithm(std::string_view algorithm) {
     return boost::iequals(algorithm, "MTP");
+  }
+
+  // Qwen3.8-27B reports qwen3_5 as its target model_type.
+  static bool is_qwen3_5_mtp_or_dflash2(std::string_view model_type,
+                                        std::string_view algorithm) {
+    return model_type == "qwen3_5" &&
+           (is_mtp_algorithm(algorithm) || is_dflash2_algorithm(algorithm));
+  }
+
+  static bool is_qwen3_5_dspark(std::string_view model_type,
+                                std::string_view algorithm) {
+    return is_qwen3_5_target_model_type(model_type) &&
+           is_dspark_algorithm(algorithm);
+  }
+
+  // DFlashDraftModel is ATB-only; the dense qwen3_5 VLM target is TORCH-only.
+  // Admit the combination only on the Python executor, whose qwen3_dflash
+  // implementation runs on TORCH.
+  static bool is_qwen3_5_python_dflash(std::string_view model_type,
+                                       std::string_view algorithm,
+                                       std::string_view model_impl) {
+    return model_type == "qwen3_5" && is_dflash_algorithm(algorithm) &&
+           ModelConfig::is_python_model_impl(model_impl);
+  }
+
+  static bool is_qwen3_vl_eagle3(std::string_view model_type,
+                                 std::string_view algorithm) {
+    return model_type == "qwen3_vl" && algorithm == "Eagle3";
   }
 
   // True for the DSpark block-diffusion draft.

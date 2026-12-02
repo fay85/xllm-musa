@@ -17,10 +17,60 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
-#include "core/runtime/musa/prefill_graph_policy.h"
+#include <limits>
+#include <vector>
+
+#include "core/runtime/decode_graph_bucket.h"
+#include "core/scheduler/profile/decode_graph_warmup_plan.h"
 
 namespace xllm {
 namespace {
+
+TEST(DecodeGraphCaptureSizesTest, MatchesVllmUniformQueryRounding) {
+  EXPECT_EQ(
+      runtime::normalize_decode_graph_capture_sizes({10, 3, 7, 3}, 1, 128, 16),
+      (std::vector<int32_t>{3, 7, 10}));
+  EXPECT_EQ(runtime::normalize_decode_graph_capture_sizes(
+                {1, 2, 4, 8, 16}, 3, 128, 16),
+            (std::vector<int32_t>{3, 6, 9}));
+  EXPECT_EQ(
+      runtime::normalize_decode_graph_capture_sizes({1, 4, 8, 16}, 3, 8, 16),
+      (std::vector<int32_t>{3, 6}));
+  EXPECT_EQ(
+      runtime::normalize_decode_graph_capture_sizes({1, 4, 8, 16}, 3, 128, 2),
+      (std::vector<int32_t>{3, 6}));
+  EXPECT_TRUE(runtime::normalize_decode_graph_capture_sizes({1, 2}, 3, 128, 16)
+                  .empty());
+}
+
+TEST(DecodeGraphCaptureSizesTest, HandlesInvalidWidthsAndIntegerBoundaries) {
+  EXPECT_TRUE(runtime::normalize_decode_graph_capture_sizes(
+                  {1}, std::numeric_limits<int64_t>::max(), 128, 16)
+                  .empty());
+  constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+  EXPECT_EQ(runtime::normalize_decode_graph_capture_sizes(
+                {kMax - 1, kMax}, 2, kMax, kMax),
+            (std::vector<int32_t>{kMax - 1}));
+}
+
+TEST(DecodeGraphCaptureSizesTest, WarmupUsesLocalRowsAndPartialDpBatches) {
+  runtime::DecodeGraphWarmupConfig config;
+  config.graph_capture_sizes = {1, 3, 7, 10};
+  config.max_graph_batch_size = 16;
+  EXPECT_EQ(build_decode_graph_warmup_plan(config, 30, 4).batch_sizes,
+            (std::vector<int32_t>{4, 12, 28, 30}));
+  EXPECT_EQ(build_decode_graph_warmup_plan(config, 10, 1).batch_sizes,
+            (std::vector<int32_t>{1, 3, 7, 10}));
+  config.num_decoding_tokens = 3;
+  config.graph_capture_sizes = runtime::normalize_decode_graph_capture_sizes(
+      {1, 3, 5, 7, 10, 12}, config.num_decoding_tokens, 128, 4);
+  EXPECT_EQ(build_decode_graph_warmup_plan(config, 13, 4).batch_sizes,
+            (std::vector<int32_t>{4, 8, 12, 13}));
+  EXPECT_EQ(build_decode_graph_warmup_plan(config, 65, 32).batch_sizes,
+            (std::vector<int32_t>{32, 64, 65}));
+  EXPECT_EQ(build_decode_graph_warmup_plan(config, 4, 4).batch_sizes,
+            (std::vector<int32_t>{4}));
+}
 
 TEST(AclGraphBucketPolicyUnitTest, ConvertsLocalLimitToGlobalDpCapacity) {
   EXPECT_EQ(npu::acl_graph_max_global_batch_size(3000, 64, 32), 2048);
@@ -85,49 +135,44 @@ TEST(AclGraphBucketPolicyUnitTest, AppliesWarmupCapacityInLocalDpUnits) {
   EXPECT_TRUE(npu::is_acl_graph_decode_capture_allowed(15, 16, 1, true));
 }
 
-TEST(MusaPrefillGraphPolicyUnitTest, EnforcesMemoryHeadroomAndOomLatch) {
-  constexpr std::size_t kMiB = 1024ULL * 1024ULL;
-  // Minimum floor is 1536 MiB even when reserve_mb is smaller.
-  EXPECT_EQ(runtime::musa::prefill_capture_required_free_bytes(0),
-            1536ULL * kMiB);
-  EXPECT_EQ(runtime::musa::prefill_capture_required_free_bytes(2048),
-            2048ULL * kMiB);
+TEST(AclGraphBucketPolicyUnitTest, RejectsEagerOnlyDecodeShapes) {
+  EXPECT_TRUE(npu::is_acl_graph_decode_shape_supported(61, 2048, 2048, 16, 16));
+  EXPECT_FALSE(npu::is_acl_graph_decode_shape_supported(1, 2048, 2048, 16, 16));
+  EXPECT_FALSE(
+      npu::is_acl_graph_decode_shape_supported(61, 2049, 2048, 16, 16));
+  EXPECT_FALSE(
+      npu::is_acl_graph_decode_shape_supported(61, 2048, 2048, 17, 16));
+}
 
-  // Cache hits always replay even when OOM is latched or free memory is 0.
-  EXPECT_TRUE(runtime::musa::can_admit_prefill_graph_with_memory(
-      /*cached_entries=*/128,
-      /*max_entries=*/128,
-      /*cache_hit=*/true,
-      /*oom_latched=*/true,
-      /*physical_free_bytes=*/0,
-      /*reserve_mb=*/2048));
+TEST(AclGraphBucketPolicyUnitTest, AdmitsTokenRowsInLocalSequenceUnits) {
+  // Twelve sequences are a warmup-only DP1 shape at a capacity of sixteen.
+  EXPECT_FALSE(npu::is_acl_graph_decode_token_capture_allowed(
+      /*max_local_num_tokens=*/12,
+      /*num_decoding_tokens=*/1,
+      /*configured_max_batch_size=*/16,
+      /*configured_local_batch_size_limit=*/16,
+      /*configured_dp_size=*/1,
+      /*is_graph_warmup=*/false));
+  EXPECT_TRUE(
+      npu::is_acl_graph_decode_token_capture_allowed(12, 1, 16, 16, 1, true));
+  // MTP uses four token rows per sequence; twelve rows are three sequences.
+  EXPECT_TRUE(
+      npu::is_acl_graph_decode_token_capture_allowed(12, 4, 7, 4, 2, false));
+  EXPECT_FALSE(
+      npu::is_acl_graph_decode_token_capture_allowed(3, 1, 20, 20, 2, false));
+  EXPECT_TRUE(
+      npu::is_acl_graph_decode_token_capture_allowed(3, 1, 20, 20, 2, true));
+}
 
-  // Unseen keys are rejected when OOM is latched.
-  EXPECT_FALSE(runtime::musa::can_admit_prefill_graph_with_memory(
-      /*cached_entries=*/10,
-      /*max_entries=*/128,
-      /*cache_hit=*/false,
-      /*oom_latched=*/true,
-      /*physical_free_bytes=*/4096ULL * kMiB,
-      /*reserve_mb=*/2048));
-
-  // Unseen keys are rejected when physical free memory is below reserve.
-  EXPECT_FALSE(runtime::musa::can_admit_prefill_graph_with_memory(
-      /*cached_entries=*/10,
-      /*max_entries=*/128,
-      /*cache_hit=*/false,
-      /*oom_latched=*/false,
-      /*physical_free_bytes=*/2047ULL * kMiB,
-      /*reserve_mb=*/2048));
-
-  // Unseen keys are admitted when within max_entries and free memory >= reserve.
-  EXPECT_TRUE(runtime::musa::can_admit_prefill_graph_with_memory(
-      /*cached_entries=*/10,
-      /*max_entries=*/128,
-      /*cache_hit=*/false,
-      /*oom_latched=*/false,
-      /*physical_free_bytes=*/2048ULL * kMiB,
-      /*reserve_mb=*/2048));
+TEST(AclGraphBucketPolicyUnitTest, ClampsTokenCaptureCapacityBeforeConversion) {
+  EXPECT_TRUE(
+      npu::is_acl_graph_decode_token_capture_allowed(1, 1, -1, 0, -1, false));
+  EXPECT_FALSE(
+      npu::is_acl_graph_decode_token_capture_allowed(2, 1, -1, 0, -1, true));
+  EXPECT_FALSE(
+      npu::is_acl_graph_decode_token_capture_allowed(1, 0, 16, 16, 1, false));
+  EXPECT_FALSE(
+      npu::is_acl_graph_decode_token_capture_allowed(68, 4, 64, 16, 2, true));
 }
 
 }  // namespace

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "layers/musa/qwen3_5_fused_moe.h"
+#include "core/layers/musa/qwen3_5_fused_moe.h"
 
 #include <glog/logging.h>
 
@@ -21,8 +21,8 @@ limitations under the License.
 #include <cstdint>
 #include <tuple>
 
-#include "kernels/musa/musa_ops_api.h"
-#include "util/env_var.h"
+#include "core/kernels/musa/musa_ops_api.h"
+#include "core/util/env_var.h"
 
 namespace xllm {
 namespace layer {
@@ -67,7 +67,6 @@ constexpr int64_t kMaxChunkTokens = 1024;
 // masked-GEMM buffer, so this size is safe for the 20k-token target while
 // avoiding one route/quantize/GEMM/synchronize sequence per 1k tokens.
 constexpr int64_t kMaxCompactPrefillTokens = 16384;
-constexpr int64_t kMaxAlignedRaggedFp8PrefillTokens = 512;
 // The BF16 compact path has no activation-quantization buffers and can process
 // the complete long-context prefill in one routed batch and avoids
 // repeating routing per layer.
@@ -76,8 +75,6 @@ constexpr int64_t kMaxMoeTopkTokens = 2048;
 constexpr int64_t kMaskedGemmMAlignment = 256;
 constexpr int64_t kCompactBf16MAlignment = 128;
 constexpr int64_t kRaggedDecodeAlignment = 128;
-// Fused FP8 AOT artifacts are validated for fixed token batches 1 through 8.
-constexpr int64_t kMaxFusedMoeAotDecodeTokens = 8;
 // Mate Ragged changes the FP8 GEMM accumulation layout. B=1 passes the model
 // correctness gate and captures the long-ISL decode win; B>1 remains on the
 // established contiguous path until a wider ragged decode path is ready.
@@ -101,24 +98,6 @@ bool use_contiguous_bf16_prefill_gemm(int64_t num_tokens) {
   return enabled && num_tokens >= kContiguousBf16PrefillMinTokens;
 }
 
-bool use_contiguous_fp8_moe_prefill() {
-  // Low-occupancy prefills use the aligned Ragged path below. Contiguous FP8
-  // remains the high-throughput path once each expert receives enough rows.
-  static const bool enabled =
-      util::get_bool_env("XLLM_MUSA_CONTIGUOUS_FP8_MOE_PREFILL", true);
-  return enabled;
-}
-
-bool use_aligned_ragged_fp8_moe_prefill(int64_t num_tokens) {
-  static const bool enabled =
-      util::get_bool_env("XLLM_MUSA_ALIGNED_RAGGED_FP8_MOE_PREFILL", true);
-  static const int64_t max_tokens = std::clamp(
-      util::get_int_env("XLLM_MUSA_ALIGNED_RAGGED_FP8_MOE_PREFILL_MAX_TOKENS",
-                        kMaxAlignedRaggedFp8PrefillTokens),
-      int64_t{1}, kMaxCompactPrefillTokens);
-  return enabled && num_tokens <= max_tokens;
-}
-
 bool use_ragged_moe_decode(int64_t num_tokens, bool is_decode) {
   static const bool enabled =
       util::get_bool_env("XLLM_MUSA_RAGGED_MOE_DECODE", false);
@@ -137,51 +116,16 @@ bool use_bf16_moe_decode_token_loop(int64_t num_tokens, bool is_decode) {
   return enabled && is_decode && num_tokens > 1;
 }
 
-bool use_fused_moe_aot(int64_t num_tokens, bool is_decode) {
-  static const bool enabled =
+bool use_fused_moe_aot(int64_t num_tokens, bool is_decode, bool fp8) {
+  static const bool fp8_enabled =
       util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", true);
-  if (!enabled || !is_decode) {
-    return false;
-  }
-  if (xllm::kernel::musa::fused_moe_aot_available(num_tokens)) {
-    return true;
-  }
-  LOG_FIRST_N(WARNING, 1)
-      << "MUSA fused MoE AOT artifacts are unavailable for decode batch "
-      << num_tokens << "; using the contiguous fallback.";
-  return false;
-}
-
-bool use_chunked_fused_moe_aot(int64_t num_tokens, bool is_decode) {
-  static const bool enabled =
-      util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", true);
-  if (!enabled || !is_decode || num_tokens <= kMaxFusedMoeAotDecodeTokens) {
-    return false;
-  }
-  for (int64_t start = 0; start < num_tokens;
-       start += kMaxFusedMoeAotDecodeTokens) {
-    const int64_t chunk_tokens =
-        std::min(kMaxFusedMoeAotDecodeTokens, num_tokens - start);
-    if (!xllm::kernel::musa::fused_moe_aot_available(chunk_tokens)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool use_bf16_fused_moe_aot(int64_t num_tokens, bool is_decode) {
-  static const bool enabled =
+  static const bool bf16_enabled =
       util::get_bool_env("XLLM_MUSA_FUSED_MOE_BF16_AOT", true);
-  if (!enabled || !is_decode) {
+  if (!is_decode || !(fp8 ? fp8_enabled : bf16_enabled)) {
     return false;
   }
-  if (xllm::kernel::musa::fused_moe_bf16_aot_available(num_tokens)) {
-    return true;
-  }
-  LOG_FIRST_N(WARNING, 1)
-      << "MUSA BF16 fused MoE AOT artifacts are unavailable for decode batch "
-      << num_tokens << "; using the Ragged fallback.";
-  return false;
+  return fp8 ? xllm::kernel::musa::fused_moe_aot_available(num_tokens)
+             : xllm::kernel::musa::fused_moe_bf16_aot_available(num_tokens);
 }
 
 bool use_moe_topk(int64_t num_tokens,
@@ -199,15 +143,7 @@ bool use_moe_topk(int64_t num_tokens,
       num_tokens <= max_tokens && num_experts == 256 && topk == 8 &&
       router_logits.scalar_type() == torch::kBFloat16 &&
       router_logits.is_contiguous();
-  if (!enabled || !shape_supported) {
-    return false;
-  }
-  if (xllm::kernel::musa::moe_topk_softmax_available()) {
-    return true;
-  }
-  LOG_FIRST_N(WARNING, 1)
-      << "MUSA top-k artifact is unavailable; using Torch top-k.";
-  return false;
+  return enabled && shape_supported;
 }
 
 bool is_16byte_aligned(const torch::Tensor& tensor) {
@@ -332,16 +268,14 @@ Qwen3_5FusedMoEImpl::Qwen3_5FusedMoEImpl(const ModelArgs& model_args,
                                          intermediate_size_ / 128},
                                         options_.dtype(torch::kFloat32)),
                            false);
-
-    if (util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", true) &&
-        xllm::kernel::musa::fused_moe_aot_available(
-            /*num_tokens=*/1)) {
+  }
+  if (topk_ == 8 && num_experts_ <= 1024 &&
+      use_fused_moe_aot(/*num_tokens=*/1, /*is_decode=*/true, use_fp8_)) {
+    if (use_fp8_) {
       xllm::kernel::musa::prepare_fused_moe_aot(w13_.device());
+    } else {
+      xllm::kernel::musa::prepare_fused_moe_bf16_aot(w13_.device());
     }
-  } else if (util::get_bool_env("XLLM_MUSA_FUSED_MOE_BF16_AOT", true) &&
-             xllm::kernel::musa::fused_moe_bf16_aot_available(
-                 /*num_tokens=*/1)) {
-    xllm::kernel::musa::prepare_fused_moe_bf16_aot(w13_.device());
   }
 }
 
@@ -478,19 +412,19 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
   const int64_t assignment_count = num_tokens * topk_;
   auto flat_ids = topk_ids.reshape({assignment_count});
 
-  if (!use_fp8_ && use_bf16_fused_moe_aot(num_tokens, is_decode)) {
+  if (topk_ == 8 && num_experts_ <= 1024 &&
+      use_fused_moe_aot(num_tokens, is_decode, use_fp8_)) {
+    if (use_fp8_) {
+      return xllm::kernel::musa::fused_moe_aot_fp8(hidden_states,
+                                                   w13_,
+                                                   w13_scale_inv_,
+                                                   w2_,
+                                                   w2_scale_inv_,
+                                                   topk_weights,
+                                                   topk_ids);
+    }
     return xllm::kernel::musa::fused_moe_aot_bf16(
         hidden_states, w13_, w2_, topk_weights, topk_ids);
-  }
-
-  if (use_fp8_ && use_fused_moe_aot(num_tokens, is_decode)) {
-    return xllm::kernel::musa::fused_moe_aot_fp8(hidden_states,
-                                                 w13_,
-                                                 w13_scale_inv_,
-                                                 w2_,
-                                                 w2_scale_inv_,
-                                                 topk_weights,
-                                                 topk_ids);
   }
 
   if (use_fp8_ && use_contiguous_fp8_moe_ &&
@@ -675,33 +609,6 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
         .to(hidden_states.scalar_type());
   };
 
-  // The aligned Ragged FP8 route avoids the large contiguous expert buffer
-  // for short prefills, where most expert rows would otherwise be padding.
-  if (use_fp8_ && !is_decode &&
-      use_aligned_ragged_fp8_moe_prefill(num_tokens)) {
-    auto preprocess = xllm::kernel::musa::fused_moe_preprocess_bf16(
-        hidden_states.contiguous(), topk_ids, num_experts_,
-        kCompactBf16MAlignment);
-    auto [hidden_fp8, hidden_scale] =
-        xllm::kernel::musa::per_token_group_quant_fp8(
-            std::get<0>(preprocess), /*group_size=*/128);
-    auto gate_up = xllm::kernel::musa::ragged_moe_gemm_fp8(
-        hidden_fp8, hidden_scale, w13_, w13_scale_inv_, std::get<1>(preprocess),
-        hidden_states.scalar_type(), kCompactBf16MAlignment);
-    torch::Tensor activated;
-    activation_->forward(gate_up, activated);
-    auto [activated_fp8, activated_scale] =
-        xllm::kernel::musa::per_token_group_quant_fp8(activated,
-                                                      /*group_size=*/128);
-    auto down = xllm::kernel::musa::ragged_moe_gemm_fp8(
-        activated_fp8, activated_scale, w2_, w2_scale_inv_,
-        std::get<1>(preprocess), hidden_states.scalar_type(),
-        kCompactBf16MAlignment);
-    return xllm::kernel::musa::moe_combine_result_indexed(
-        down, std::get<2>(preprocess), topk_weights, num_tokens,
-        static_cast<int32_t>(topk_));
-  }
-
   if (use_contiguous_fp8_moe_ && use_fused_moe_preprocess(num_tokens)) {
     auto preprocess = xllm::kernel::musa::fused_moe_preprocess_fp8(
         hidden_states.contiguous(), topk_ids, num_experts_, 128);
@@ -779,7 +686,7 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
   }
 
   auto route_index =
-      xllm::kernel::cuda::moe_compute_index(flat_ids, num_experts_);
+      xllm::kernel::musa::moe_compute_index(flat_ids, num_experts_);
   auto dst_src_i32 = std::get<1>(route_index);
   auto token_counts_i32 = std::get<2>(route_index);
   auto original_indices = dst_src_i32.to(torch::kLong);
@@ -897,22 +804,12 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(
   const int64_t num_tokens = hidden_states.size(0);
   // MIXED contains both prefill and decode rows. It must use the general
   // compact route rather than a decode-only fixed-block specialization.
-  // MTP verification is a fixed small token batch even though the outer
-  // scheduler labels it as a prefill-like forward.  Route those rows through
-  // the same fixed-batch AOT MoE kernels as ordinary decode.
-  const bool is_decode = input_params.meta.batch_forward_type.is_decode() ||
-                         input_params.is_spec_verify;
+  const bool is_decode = input_params.meta.batch_forward_type.is_decode();
   const bool is_prefill = !is_decode;
   int64_t chunk_tokens = kMaxChunkTokens;
-  if (use_fp8_ && use_chunked_fused_moe_aot(num_tokens, is_decode)) {
-    chunk_tokens = kMaxFusedMoeAotDecodeTokens;
-  } else if (is_prefill && use_contiguous_bf16_moe_) {
+  if (is_prefill && use_contiguous_bf16_moe_) {
     chunk_tokens = kMaxCompactBf16PrefillTokens;
-  } else if (is_prefill && use_fp8_ &&
-             use_aligned_ragged_fp8_moe_prefill(num_tokens)) {
-    chunk_tokens = kMaxCompactPrefillTokens;
-  } else if (is_prefill && use_contiguous_fp8_moe_ &&
-             use_contiguous_fp8_moe_prefill()) {
+  } else if (is_prefill && use_contiguous_fp8_moe_) {
     chunk_tokens = kMaxCompactPrefillTokens;
   }
   std::vector<torch::Tensor> routed_chunks;

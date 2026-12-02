@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -25,6 +26,8 @@ limitations under the License.
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/lm_head.h"
 #include "core/layers/common/rotary_embedding_util.h"
+#include "core/platform/platform.h"
+#include "core/util/model_config_utils.h"
 #include "models/model_registry.h"
 #include "models/vlm/mposition/mposition.h"
 #include "models/vlm/qwen3_vl_base.h"
@@ -37,6 +40,7 @@ limitations under the License.
 #include "models/llm/qwen3_5.h"
 #include "models/vlm/npu/qwen3_vl.h"
 #elif defined(USE_MUSA)
+#include "models/llm/qwen3_5.h"
 #include "models/vlm/qwen3_vl.h"
 #elif defined(USE_MLU) || defined(USE_DCU)
 #include "core/layers/common/qwen3_next_rms_norm.h"
@@ -84,13 +88,7 @@ class Qwen3_5ModelImpl final
     dp_size_ = parallel_args.dp_size();
 
     if (!mrope_section_.empty()) {
-      int64_t rotary_dim = static_cast<int64_t>(
-          model_args.head_dim() * model_args.partial_rotary_factor());
-      cos_sin_ = layer::rotary::get_concat_rotary_embedding(
-          rotary_dim,
-          model_args.max_position_embeddings(),
-          model_args.rope_theta(),
-          options);
+      cos_sin_ = layer::rotary::get_qwen_mrope_cache(model_args, options);
     }
 
     layers_.reserve(model_args.n_layers());
@@ -208,7 +206,7 @@ class Qwen3_5ForCausalLMImpl : public LlmForCausalLMImplBase<Qwen3_5Model> {
 };
 TORCH_MODULE(Qwen3_5ForCausalLM);
 
-#endif  // !defined(USE_NPU)
+#endif  // !defined(USE_NPU) && !defined(USE_MUSA)
 
 #if defined(USE_NPU)
 using Qwen3_5_VisionTransformer = npu::model::Qwen3_VisionTransformer;
@@ -221,9 +219,50 @@ using Qwen3_5ForConditionalGenerationImpl =
                                         Qwen3_5ForCausalLM>;
 TORCH_MODULE(Qwen3_5ForConditionalGeneration);
 
+namespace detail {
+
+inline void load_qwen3_5_rope_scaling(const JsonReader& json, ModelArgs* args) {
+  if (args->rope_scaling_rope_type() == "yarn") {
+    CHECK(Platform::is_mlu()) << "Qwen3.5 YaRN requires the MLU backend";
+    LOAD_ARG(rope_scaling_factor, "text_config.rope_parameters.factor");
+    LOAD_ARG(rope_scaling_original_max_position_embeddings,
+             "text_config.rope_parameters.original_max_position_embeddings");
+    LOAD_ARG_OR(
+        rope_scaling_beta_fast, "text_config.rope_parameters.beta_fast", 32);
+    LOAD_ARG_OR(
+        rope_scaling_beta_slow, "text_config.rope_parameters.beta_slow", 1);
+    LOAD_ARG(rope_scaling_attn_factor,
+             "text_config.rope_parameters.attention_factor");
+    const int64_t original =
+        args->rope_scaling_original_max_position_embeddings();
+    const double factor = args->rope_scaling_factor();
+    const double scaled = original * factor;
+    CHECK_GT(original, 0);
+    CHECK_GE(factor, 1.0);
+    CHECK_LE(scaled, std::numeric_limits<int32_t>::max());
+    CHECK_GE(args->rope_scaling_beta_fast(), args->rope_scaling_beta_slow());
+    CHECK_GT(args->rope_scaling_beta_slow(), 0);
+    CHECK(args->rope_scaling_mrope_interleaved());
+    CHECK_EQ(args->rope_scaling_mrope_section().size(), 3);
+    if (!json.value<int32_t>("text_config.max_position_embeddings")
+             .has_value() ||
+        args->max_position_embeddings() == original) {
+      args->max_position_embeddings() = static_cast<int64_t>(scaled);
+    }
+    CHECK_LE(args->max_position_embeddings(), scaled);
+  }
+  if (args->rope_scaling_rope_type() == "default" ||
+      args->rope_scaling_rope_type() == "yarn") {
+    args->rope_scaling_rope_type() = "mrope";
+  }
+}
+
+}  // namespace detail
+
 #define LOAD_QWEN3_5_COMMON_ARGS()                                             \
   LOAD_ARG_OR(model_type, "model_type", "qwen3_5");                            \
   LOAD_ARG_OR(dtype, "text_config.dtype", "bfloat16");                         \
+  util::load_qwen3_5_vision_token_ids(json, args);                             \
   LOAD_ARG_OR(vocab_size, "text_config.vocab_size", 248320);                   \
   LOAD_ARG_OR(hidden_size, "text_config.hidden_size", 5120);                   \
   LOAD_ARG_OR(hidden_act, "text_config.hidden_act", "silu");                   \
@@ -272,19 +311,13 @@ TORCH_MODULE(Qwen3_5ForConditionalGeneration);
   LOAD_ARG_OR(rope_scaling_rope_type,                                          \
               "text_config.rope_parameters.rope_type",                         \
               "default");                                                      \
-  if (args->rope_scaling_rope_type() == "default") {                           \
-    args->rope_scaling_rope_type() = "mrope";                                  \
-  }                                                                            \
+  detail::load_qwen3_5_rope_scaling(json, args);                               \
   LOAD_ARG_OR(partial_rotary_factor,                                           \
               "text_config.rope_parameters.partial_rotary_factor",             \
               0.25f);                                                          \
   LOAD_ARG_OR(mamba_ssm_dtype, "text_config.mamba_ssm_dtype", "float32")
 
 #define LOAD_QWEN3_5_VISION_ARGS()                                             \
-  LOAD_ARG_OR(image_token_id, "image_token_id", 248056);                       \
-  LOAD_ARG_OR(video_token_id, "video_token_id", 248057);                       \
-  LOAD_ARG_OR(vision_start_token_id, "vision_start_token_id", 248053);         \
-  LOAD_ARG_OR(vision_end_token_id, "vision_end_token_id", 248054);             \
   LOAD_ARG_OR(mm_deepstack_visual_indexes,                                     \
               "vision_config.deepstack_visual_indexes",                        \
               std::vector<int64_t>());                                         \
@@ -360,7 +393,7 @@ REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
           std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
 });
 
-// Text-only model registrations. On NPU these are handled by llm/qwen3_5.h.
+// NPU and MUSA text-only registrations are provided by llm/qwen3_5.h.
 #if !defined(USE_NPU) && !defined(USE_MUSA)
 // qwen3_5 without vision config (text-only serving).
 // Model args are already registered by the VLM registration above.
@@ -403,7 +436,7 @@ REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
   SET_ARG(stop_token_ids,
           std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
 });
-#endif  // !defined(USE_NPU)
+#endif  // !defined(USE_NPU) && !defined(USE_MUSA)
 
 #undef LOAD_QWEN3_5_VISION_ARGS
 #undef LOAD_QWEN3_5_COMMON_ARGS

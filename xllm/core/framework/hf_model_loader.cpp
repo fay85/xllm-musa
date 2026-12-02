@@ -165,12 +165,21 @@ bool load_ct_int_config(const nlohmann::json& config, QuantArgs& args) {
     scheme.bits = weights.value("num_bits", 0);
     scheme.preserve_smooth = weights.value("preserve_smooth", false);
     const bool w4 = scheme.bits == 4;
-    const std::string format =
-        group.value("format", config.value("format", "int-quantized"));
+    const auto format_it = group.find("format");
+    const std::string format = format_it != group.end() && !format_it->is_null()
+                                   ? format_it->get<std::string>()
+                                   : config.value("format", "int-quantized");
+    // MLU SmoothQuant exporters may retain the fakequant label for W8A8.
+    // W4A8 still requires an explicit LE-packed format; its layout differs.
+    const bool mlu_smooth_w8a8 = Platform::is_mlu() && scheme.bits == 8 &&
+                                 scheme.preserve_smooth &&
+                                 format == "fakequant";
+    const bool supported_format =
+        format == (w4 ? "int4-le-pack-quantized" : "int-quantized") ||
+        mlu_smooth_w8a8;
     if ((scheme.bits != 4 && scheme.bits != 8) ||
         !is_compressed_int_scheme(weights, scheme.bits, false) ||
-        !is_compressed_int_scheme(activations, 8, true) ||
-        format != (w4 ? "int4-le-pack-quantized" : "int-quantized") ||
+        !is_compressed_int_scheme(activations, 8, true) || !supported_format ||
         !weights.value("symmetric", true) ||
         !activations.value("symmetric", true) ||
         weights.value("strategy", "channel") != (w4 ? "group" : "channel") ||
@@ -491,10 +500,32 @@ void check_safetensors_cleanup(::Status status,
 
 }  // namespace
 
-// Rewrites a speculators-format Eagle3 draft config toward qwen3_eagle3: sets
-// model_type and resolves use_qk_norm (explicit value wins, else inferred from
-// the layer type). The backbone lift is left to normalize_config_torch_dtype.
+// Normalizes speculators-format and legacy Eagle3 draft configs toward
+// qwen3_eagle3: sets model_type and resolves use_qk_norm (explicit value wins,
+// else inferred from the layer type). The backbone lift is left to
+// normalize_config_torch_dtype.
 void normalize_speculators_config(nlohmann::json* config) {
+  // Legacy Eagle3 configs identify the draft through the architecture name
+  // rather than speculators_model_type. Match the complete names so ordinary
+  // Llama checkpoints remain unchanged.
+  const auto model_type_it = config->find("model_type");
+  const bool is_legacy_llama = model_type_it != config->end() &&
+                               model_type_it->is_string() &&
+                               model_type_it->get<std::string>() == "llama";
+  const auto architectures_it = config->find("architectures");
+  if (is_legacy_llama && architectures_it != config->end() &&
+      architectures_it->is_array() && !architectures_it->empty()) {
+    const auto& architecture = architectures_it->front();
+    if (architecture.is_string()) {
+      const std::string name = architecture.get<std::string>();
+      if (name == "LlamaForCausalLMEagle3" ||
+          name == "Eagle3LlamaForCausalLM") {
+        (*config)["model_type"] = "qwen3_eagle3";
+        return;
+      }
+    }
+  }
+
   // JsonReader treats null like a missing key; match that contract here so a
   // config that explicitly writes "speculators_model_type": null parses
   // instead of throwing nlohmann type_error.302 from json::value().
@@ -529,7 +560,7 @@ bool load_quant_cfg(const JsonReader& reader, QuantArgs& quant_args) {
   if (auto v = reader.value<std::string>("quantization_config.quant_method")) {
     quant_args.quant_method() = v.value();
   }
-  // Checkpoint format parsing is independent of backend execution support.
+  // The scheme parser validates backend-specific export formats.
   const nlohmann::json data = reader.data();
   const nlohmann::json* ct_config =
       get_compressed_tensors_config(data, reader, "quantization_config");
@@ -1091,7 +1122,7 @@ bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
       quant_args_.group_size() = v.value();
       explicit_quant_group_size = true;
     } else if (desc_model_quant_is_w4a8_dynamic && !explicit_quant_group_size) {
-      // Match vllm-ascend W4A8_DYNAMIC's default. A config value of 0 is still
+      // Match va W4A8_DYNAMIC's default. A config value of 0 is still
       // respected as the per-channel mode.
       quant_args_.group_size() = 256;
       explicit_quant_group_size = true;
@@ -1436,6 +1467,10 @@ bool HFModelLoader::load_video_preprocessor_args(
     // the token-budget smart_resize is used.
     args_.mm_video_min_tokens() = field_int("min_image_tokens", 0);
     args_.mm_video_max_tokens() = field_int("max_image_tokens", 0);
+    if (const auto* fps = resolve_field("fps");
+        fps != nullptr && fps->is_number()) {
+      args_.mm_fps() = fps->get<double>();
+    }
 
     // Qwen3-Omni per-frame pixel budget for video (pixel units).
     args_.mm_video_max_pixels() = field_int("video_max_pixels", 0);
@@ -1473,8 +1508,12 @@ bool HFModelLoader::load_audio_preprocessor_args(
   }
   LOG(INFO) << "Success to parse audio preprocess args file: "
             << used_file_path;
+  // Respect a model registration's mel-bin default when the config omits both.
+  const int64_t registered_mel_bins =
+      args_.mm_audio_num_mel_bins() > 0 ? args_.mm_audio_num_mel_bins() : 80;
   args_.mm_audio_num_mel_bins() = audio_preprocess_reader.value_or<int>(
-      std::vector<std::string>{"num_mel_bins", "feature_size"}, 80);
+      std::vector<std::string>{"num_mel_bins", "feature_size"},
+      registered_mel_bins);
   args_.mm_audio_max_frames() =
       audio_preprocess_reader.value_or<int>("max_length", 3000);
   // The model-args registration runs first; an absent key must not clobber it.
@@ -1517,14 +1556,21 @@ bool HFModelLoader::load_audio_preprocessor_args(
   }
   // Qwen3-Omni whisper feature-extraction params (same
   // preprocessor_config.json family).
-  args_.mm_audio_feature_size() =
-      audio_preprocess_reader.value_or<int64_t>("feature_size", 80);
+  // Use the model's num_mel_bins; front-end mel rows must match the conv width.
+  const int64_t registered_feature_size =
+      args_.mm_audio_feature_size() > 0 ? args_.mm_audio_feature_size() : 80;
+  args_.mm_audio_feature_size() = audio_preprocess_reader.value_or<int64_t>(
+      std::vector<std::string>{"num_mel_bins", "feature_size"},
+      registered_feature_size);
 
   args_.mm_audio_hop_length() =
       audio_preprocess_reader.value_or<int64_t>("hop_length", 160);
 
-  args_.mm_audio_chunk_length() =
-      audio_preprocess_reader.value_or<int64_t>("chunk_length", 300);
+  // Keep a pinned chunk length (JoyTalker: 30s); else fall back to 300s.
+  const int64_t registered_chunk_length = args_.mm_audio_chunk_length();
+  args_.mm_audio_chunk_length() = audio_preprocess_reader.value_or<int64_t>(
+      "chunk_length",
+      registered_chunk_length > 0 ? registered_chunk_length : 300);
 
   args_.mm_audio_n_fft() =
       audio_preprocess_reader.value_or<int64_t>("n_fft", 400);

@@ -22,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "framework/model/aux_hidden_capture.h"
@@ -29,6 +30,7 @@ limitations under the License.
 #include "kernels/mlu/chunk_kda.h"
 #include "layers/mlu/tests_utils.h"
 #include "platform/device.h"
+#include "platform/platform.h"
 
 namespace xllm::layer {
 namespace {
@@ -117,6 +119,9 @@ void verify_capture_boundary(Glm5NextDecoderLayer& layer,
 }
 
 void run_layer_chain(LayerTestMode mode) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
   const bool chunked_prefill = mode == LayerTestMode::CHUNKED_PREFILL;
   torch::InferenceMode guard;
   const torch::Device device(torch::kPrivateUse1, /*index=*/0);
@@ -135,6 +140,8 @@ void run_layer_chain(LayerTestMode mode) {
   constexpr int64_t kProjectionSize = kHeads * kHeadDim;
   constexpr int64_t kConvWidth = 4;
   constexpr int64_t kIntermediateSize = 256;
+  constexpr float kUnusedConvValue = -7.0f;
+  constexpr float kUnusedSsmValue = 11.0f;
   ModelArgs args;
   args.model_type() = "glm5_next";
   args.hidden_size() = kHiddenSize;
@@ -210,11 +217,26 @@ void run_layer_chain(LayerTestMode mode) {
     return;
   }
   const auto make_cache = [&]() {
-    return KVCache(LinearAttentionKVCacheTensors{
-        torch::zeros({2, kConvWidth - 1, 3 * kProjectionSize}, options),
-        torch::zeros({2, kHeads, kHeadDim, kHeadDim}, fp32_options)});
+    torch::Tensor conv_cache =
+        torch::zeros({2, kConvWidth - 1, 3 * kProjectionSize}, options);
+    torch::Tensor ssm_cache =
+        torch::zeros({2, kHeads, kHeadDim, kHeadDim}, fp32_options);
+    // Only slot 1 participates in the layer chain. Nonzero canaries detect
+    // accidental writes to the unused slot, including clearing its state.
+    conv_cache[0].fill_(kUnusedConvValue);
+    ssm_cache[0].fill_(kUnusedSsmValue);
+    return KVCache(LinearAttentionKVCacheTensors{std::move(conv_cache),
+                                                 std::move(ssm_cache)});
   };
   std::array<KVCache, 2> caches = {make_cache(), make_cache()};
+  const torch::Tensor unused_conv = caches[0].get_conv_cache()[0].clone();
+  const torch::Tensor unused_ssm = caches[0].get_ssm_cache()[0].clone();
+  std::vector<KVCache> reference_caches;
+  reference_caches.reserve(caches.size());
+  for (const auto& cache : caches) {
+    reference_caches.emplace_back(LinearAttentionKVCacheTensors{
+        cache.get_conv_cache().clone(), cache.get_ssm_cache().clone()});
+  }
   ModelInputParams input_params;
   input_params.embedding.linear_state_ids = {1};
   input_params.embedding.linear_state_indices =
@@ -252,6 +274,7 @@ void run_layer_chain(LayerTestMode mode) {
     torch::Tensor hidden = torch::randn({tokens, 4, kHiddenSize}, options);
     torch::Tensor positions = torch::arange(
         start_position, start_position + tokens, options.dtype(torch::kInt64));
+    auto reference_hidden = hidden.clone();
     std::optional<torch::Tensor> residual;
     std::optional<PendingMHC> pending;
     torch::Tensor output = first_layer->forward(hidden,
@@ -277,6 +300,50 @@ void run_layer_chain(LayerTestMode mode) {
     ASSERT_EQ(output.sizes(), (torch::IntArrayRef{tokens, 4, kHiddenSize}));
     ASSERT_TRUE(torch::isfinite(output).all().item<bool>());
     ASSERT_GT(output.abs().sum().item<float>(), 0.0f);
+    std::optional<torch::Tensor> reference_residual;
+    reference_hidden = first_layer->forward(reference_hidden,
+                                            reference_residual,
+                                            positions,
+                                            metadata,
+                                            reference_caches[0],
+                                            input_params);
+    const auto reference_output = second_layer->forward(reference_hidden,
+                                                        reference_residual,
+                                                        positions,
+                                                        metadata,
+                                                        reference_caches[1],
+                                                        input_params);
+    EXPECT_TRUE(torch::allclose(output, reference_output, 0.02, 0.02));
+    const double scale =
+        torch::norm(reference_output.to(torch::kFloat32)).item<double>();
+    ASSERT_GT(scale, 0.0);
+    EXPECT_LE(torch::norm(output.to(torch::kFloat32) -
+                          reference_output.to(torch::kFloat32))
+                      .item<double>() /
+                  scale,
+              0.02);
+    for (size_t index = 0; index < caches.size(); ++index) {
+      SCOPED_TRACE(index);
+      // Fused mHC changes BF16 rounding before the QKV projection. Use its
+      // activation tolerance and bound relative L2 on the active slot only;
+      // the inactive canaries must not dilute the numerical error budget.
+      // Exact same-input writes are covered by CausalConv1dPrefillStateTest.
+      EXPECT_TRUE(
+          test::scaled_close(caches[index].get_conv_cache()[1],
+                             reference_caches[index].get_conv_cache()[1],
+                             /*rtol=*/0.02,
+                             /*atol=*/0.02));
+      EXPECT_TRUE(torch::allclose(caches[index].get_ssm_cache(),
+                                  reference_caches[index].get_ssm_cache(),
+                                  0.02,
+                                  0.002));
+      EXPECT_TRUE(torch::equal(caches[index].get_conv_cache()[0], unused_conv));
+      EXPECT_TRUE(torch::equal(reference_caches[index].get_conv_cache()[0],
+                               unused_conv));
+      EXPECT_TRUE(torch::equal(caches[index].get_ssm_cache()[0], unused_ssm));
+      EXPECT_TRUE(
+          torch::equal(reference_caches[index].get_ssm_cache()[0], unused_ssm));
+    }
     for (const KVCache& cache : caches) {
       ASSERT_TRUE(torch::isfinite(cache.get_ssm_cache()).all().item<bool>());
       ASSERT_GT(cache.get_ssm_cache()[1].abs().sum().item<float>(), 0.0f);

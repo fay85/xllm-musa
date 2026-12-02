@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -35,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/util/rec_model_utils.h"
+#include "core/util/scope_guard.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
@@ -46,6 +48,7 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+
 namespace {
 
 uint32_t get_sample_source_position(const SampleSlot& sample_slot) {
@@ -131,7 +134,8 @@ std::unordered_set<std::string> fail_json_object_requests(
 
 std::unordered_set<std::string> fail_kv_push_requests(
     const std::vector<Sequence*>& sequences,
-    const std::vector<std::string>& failed_request_ids) {
+    const std::vector<std::string>& failed_request_ids,
+    const std::vector<std::string>& unsafe_request_ids) {
   if (failed_request_ids.empty()) {
     return {};
   }
@@ -153,14 +157,33 @@ std::unordered_set<std::string> fail_kv_push_requests(
     matched_request_ids.insert(request_id);
   }
 
+  std::unordered_set<std::string> matched_unsafe_request_ids;
+  for (const std::string& request_id : unsafe_request_ids) {
+    if (matched_request_ids.find(request_id) == matched_request_ids.end()) {
+      LOG(ERROR) << "Unsafe KV cache push references a request that did not "
+                    "fail: "
+                 << request_id;
+      continue;
+    }
+    matched_unsafe_request_ids.insert(request_id);
+  }
+
   if (matched_request_ids.empty()) {
     return matched_request_ids;
   }
   for (Sequence* sequence : sequences) {
-    if (!sequence->cancelled() &&
-        matched_request_ids.find(sequence->request_id()) !=
-            matched_request_ids.end()) {
-      sequence->fail(Status(StatusCode::UNKNOWN, "KV cache push failed"));
+    if (matched_request_ids.find(sequence->request_id()) ==
+        matched_request_ids.end()) {
+      continue;
+    }
+    // A cancelled request still releases its reservation, so record the unsafe
+    // flag before the cancellation guard below.
+    if (matched_unsafe_request_ids.find(sequence->request_id()) !=
+        matched_unsafe_request_ids.end()) {
+      sequence->mark_kv_push_unsafe();
+    }
+    if (!sequence->cancelled()) {
+      sequence->fail(Status(StatusCode::UNAVAILABLE, "KV cache push failed"));
     }
   }
   return matched_request_ids;
@@ -172,7 +195,9 @@ std::unordered_set<std::string> collect_failed_request_ids(
   std::unordered_set<std::string> failed_request_ids =
       fail_json_object_requests(sequences, raw_output.json_object_errors);
   const std::unordered_set<std::string> failed_kv_push_request_ids =
-      fail_kv_push_requests(sequences, raw_output.failed_request_ids);
+      fail_kv_push_requests(sequences,
+                            raw_output.failed_request_ids,
+                            raw_output.unsafe_request_ids);
   failed_request_ids.insert(failed_kv_push_request_ids.begin(),
                             failed_kv_push_request_ids.end());
   return failed_request_ids;
@@ -196,6 +221,26 @@ void Batch::add(Sequence* sequence, uint32_t allowed_max_token) {
     input_embeddings_vec_.emplace_back(input_embedding);
 
   update_forward_type(sequence);
+
+  std::vector<Block> blocks = sequence->get_inflight_blocks();
+  inflight_blocks_.insert(inflight_blocks_.end(),
+                          std::make_move_iterator(blocks.begin()),
+                          std::make_move_iterator(blocks.end()));
+}
+
+void Batch::add(SequencesGroup* sequence_group) {
+  sequence_groups_.push_back(sequence_group);
+  // BatchFactory adds active beam sequences first, already retaining their
+  // blocks; REC adds groups only and must retain their sequences here.
+  if (!sequences_.empty()) {
+    return;
+  }
+  for (const auto& sequence : sequence_group->sequences()) {
+    std::vector<Block> blocks = sequence->get_inflight_blocks();
+    inflight_blocks_.insert(inflight_blocks_.end(),
+                            std::make_move_iterator(blocks.begin()),
+                            std::make_move_iterator(blocks.end()));
+  }
 }
 
 void Batch::update_forward_type(Sequence* sequence) {
@@ -493,6 +538,69 @@ ForwardInput Batch::prepare_forward_input(const ModelArgs& args,
   return forward_input;
 }
 
+PreparedForwardInput Batch::prepare_forward_input_candidate(
+    const ModelArgs& args,
+    ThreadPool* thread_pool,
+    int32_t cp_size) {
+  dp_balance_shuffle_seqs();
+  refresh_output_targets();
+  BatchInputBuilder builder(sequences_,
+                            allowed_max_tokens_,
+                            input_embeddings_vec_,
+                            mm_data_vec_,
+                            &swap_block_transfer_infos_,
+                            batch_id_,
+                            &args,
+                            batch_forward_type_,
+                            cp_size,
+                            thread_pool,
+                            /*commit_sequence_state=*/false);
+  auto prepared = builder.build_prepared_forward_input();
+  prepared.input().input_params.meta.requires_host_restore =
+      requires_host_restore_;
+  if (has_partial_finished_beam_group()) {
+    prepared.input().sampling_params.acc_logprob = torch::Tensor();
+  }
+  return prepared;
+}
+
+ForwardInput Batch::commit_forward_input(PreparedForwardInput prepared) {
+  auto input = std::move(prepared).commit();
+  stamp_host_restore(input);
+  return input;
+}
+
+std::vector<Batch> Batch::split_by_request() const {
+  // Block-copy operations may depend on sources belonging to another request.
+  // Such a batch must remain atomic rather than replay its copies per split.
+  if (requires_host_restore_ || !swap_block_transfer_infos_.empty()) {
+    return {*this};
+  }
+  std::vector<Batch> parts;
+  parts.reserve(sequences_.size());
+  std::unordered_map<std::string, size_t> request_parts;
+  request_parts.reserve(sequences_.size());
+  for (size_t i = 0; i < sequences_.size(); ++i) {
+    const auto [iter, inserted] =
+        request_parts.try_emplace(sequences_[i]->request_id(), parts.size());
+    if (inserted) {
+      parts.emplace_back();
+      parts.back().batch_id_ = batch_id_;
+    }
+    parts[iter->second].add(sequences_[i], allowed_max_tokens_[i]);
+  }
+  for (SequencesGroup* group : sequence_groups_) {
+    if (group->sequences().empty()) {
+      continue;
+    }
+    const auto iter =
+        request_parts.find(group->sequences().front()->request_id());
+    CHECK(iter != request_parts.end());
+    parts[iter->second].add(group);
+  }
+  return parts;
+}
+
 void Batch::stamp_host_restore(ForwardInput& forward_input) {
   forward_input.input_params.meta.requires_host_restore =
       std::exchange(requires_host_restore_, false);
@@ -600,6 +708,7 @@ void Batch::refresh_onerec_prefill_output_targets() {
 void Batch::process_sample_output(const RawForwardOutput& raw_output,
                                   bool replace_fake_token,
                                   OptionalModelArgsRef model_args) {
+  ScopeGuard output_guard([this] { record_core_output(); });
   const std::vector<Sequence*> sequences = get_sequences();
   const std::unordered_set<std::string> failed_request_ids =
       collect_failed_request_ids(sequences, raw_output);
@@ -760,6 +869,7 @@ void Batch::process_beam_sequence_group(const ForwardOutput& output) {
 void Batch::process_sample_output(const SampleOutput& sample_output,
                                   bool replace_fake_token,
                                   bool force_requested_beam_result_size) {
+  ScopeGuard output_guard([this] { record_core_output(); });
   // Bulk D2H once per step. Without this, build_token / per-token .item() on
   // device tensors each call musaStreamSynchronize (smoke18 sync storm).
   torch::Tensor next_tokens = sample_output.next_tokens;
@@ -817,7 +927,7 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
   // if next_tokens not defined,
   // next_tokens.size(0) value is 0,
   // this means all sequences are in prefill stage status.
-  const int64_t num_outputs = next_tokens.size(0);
+  const int64_t num_outputs = has_next_tokens ? next_tokens.size(0) : 0;
   for (size_t pos = 0;
        pos < sample_output.mm_dict_vec.size() && pos < sequences_.size();
        ++pos) {
@@ -981,6 +1091,7 @@ void Batch::process_beam_search(bool force_requested_result_size) {
 
 void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
                                        bool replace_fake_token) {
+  ScopeGuard output_guard([this] { record_core_output(); });
   const std::vector<Sequence*> sequences = get_sequences();
   const std::unordered_set<std::string> failed_request_ids =
       collect_failed_request_ids(sequences, raw_output);
@@ -1090,6 +1201,31 @@ void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
        sequence_group_id < sequence_groups_.size();
        sequence_group_id++) {
     update_for_sequence_group(sequence_group_id);
+  }
+}
+
+void Batch::record_core_output(RequestTiming::TimePoint now) {
+  bool has_output = false;
+  const auto record = [&has_output, now](const Sequence* sequence) {
+    const auto& timing = sequence->request_timing();
+    if (timing && timing->record_core_output(now)) {
+      has_output = true;
+    }
+  };
+  // Beam search can replace sequences; use the group's current members.
+  if (sequence_groups_.empty()) {
+    for (const Sequence* sequence : sequences_) {
+      record(sequence);
+    }
+  } else {
+    for (SequencesGroup* group : sequence_groups_) {
+      for (const auto& sequence : group->sequences()) {
+        record(sequence.get());
+      }
+    }
+  }
+  if (has_output && output_observer_) {
+    output_observer_();
   }
 }
 

@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "core/kernels/musa/mrope.h"
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/layers/musa/linear_block_fp8.h"
 #include "core/layers/musa/pcp_context.h"
 #include "core/util/env_var.h"
 
@@ -158,31 +159,33 @@ torch::Tensor Qwen3NextAttentionImpl::build_mrope_cos_sin(
   return gathered.view({positions.size(1), -1});
 }
 
-bool Qwen3NextAttentionImpl::supports_fp8_input() const {
-  return qkv_proj_->supports_block_fp8_quantized_input();
-}
-
 torch::Tensor Qwen3NextAttentionImpl::forward(
     const torch::Tensor& positions,
-    const NormalizedHiddenStates& hidden_states,
+    const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
     const torch::Tensor& mrope_cos_sin) {
+  const bool use_mrope = !mrope_section_.empty() && positions.dim() == 2;
+  if (use_mrope) {
+    CHECK_EQ(positions.size(0), 3) << "MRoPE requires three position axes";
+    CHECK_EQ(positions.size(1), hidden_states.size(0));
+  } else {
+    CHECK_EQ(positions.dim(), 1)
+        << "Ordinary RoPE requires one position per token; three-axis "
+           "positions "
+           "require mrope_section in the model configuration";
+    CHECK_EQ(positions.size(0), hidden_states.size(0));
+  }
   if (attn_metadata.pcp_context != nullptr) {
-    // Transfer projected rows in the compute dtype, independently of the KV
-    // storage dtype. The norm weight uses the projection's constructor options;
-    // unlike hidden_states.values, it also exists with FP8-only norm output.
-    // Posting before the projection preserves overlap with its computation.
+    // Posting before the projection overlaps the transfer with it. The wire
+    // dtype is the projection's compute dtype, not the paged-cache storage
+    // dtype (an FP8 cache still receives BF16 projected rows).
     musa_pcp::expect_prefix_kv(num_kv_heads_,
                                head_dim_,
-                               q_norm_->weight().options(),
+                               hidden_states.options(),
                                *attn_metadata.pcp_context);
   }
-  torch::Tensor qkv =
-      hidden_states.has_fp8() && supports_fp8_input()
-          ? qkv_proj_->forward_block_fp8_quantized(hidden_states.fp8_values,
-                                                   hidden_states.fp8_scales)
-          : qkv_proj_->forward(hidden_states.values);
+  torch::Tensor qkv = qkv_proj_->forward(hidden_states);
   if (use_fused_qkv_) {
     torch::Tensor q_flat;
     torch::Tensor k_flat;
@@ -216,14 +219,9 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
                             head_dim_,
                             kv_cache,
                             *attn_metadata.pcp_context);
-      AttentionMetadata cached_metadata = attn_metadata;
-      cached_metadata.kv_cache_written = true;
-      out = std::get<0>(
-          attn_->forward(cached_metadata, q_flat, k_flat, v_flat, kv_cache));
-    } else {
-      out = std::get<0>(
-          attn_->forward(attn_metadata, q_flat, k_flat, v_flat, kv_cache));
     }
+    out = std::get<0>(
+        attn_->forward(attn_metadata, q_flat, k_flat, v_flat, kv_cache));
     {
       out = out * torch::sigmoid(gate.view({T, q_size_}));
       return o_proj_->forward(out);
@@ -233,7 +231,6 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
   // Fallback path: weight-reordered layout [Q | G | K | V]
   torch::Tensor q, k, v;
   torch::Tensor gate;
-  bool kv_cache_written = false;
   {
     if (attn_output_gate_) {
       q = qkv.slice(/*dim=*/-1, /*start=*/0, /*end=*/q_size_);
@@ -262,47 +259,18 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
         (head_dim_ == 64 || head_dim_ == 128 || head_dim_ == 256)) {
       auto cos_sin_cache = rotary_emb_->get_cos_sin_cache();
       int64_t k_head_offset = attn_output_gate_ ? num_heads_ * 2 : num_heads_;
-      torch::Tensor k_cache = kv_cache.get_k_cache();
-      torch::Tensor v_cache = kv_cache.get_v_cache();
-      kv_cache_written = attn_metadata.pcp_context == nullptr &&
-                         !attn_metadata.prefill_without_cache &&
-                         xllm::kernel::musa::fused_qk_norm_rope_cache_supported(
-                             qkv,
-                             k_cache,
-                             v_cache,
-                             attn_metadata.slot_mapping,
-                             num_kv_heads_,
-                             head_dim_);
-      if (kv_cache_written) {
-        xllm::kernel::musa::fused_qk_norm_rope_with_cache(
-            qkv,
-            num_heads_,
-            num_kv_heads_,
-            head_dim_,
-            rms_norm_eps_,
-            q_norm_->weight(),
-            k_norm_->weight(),
-            cos_sin_cache,
-            /*interleaved=*/false,
-            positions,
-            k_head_offset,
-            k_cache,
-            v_cache,
-            attn_metadata.slot_mapping);
-      } else {
-        xllm::kernel::musa::fused_qk_norm_rope(qkv,
-                                               num_heads_,
-                                               num_kv_heads_,
-                                               num_kv_heads_,
-                                               head_dim_,
-                                               rms_norm_eps_,
-                                               q_norm_->weight(),
-                                               k_norm_->weight(),
-                                               cos_sin_cache,
-                                               /*interleaved=*/false,
-                                               positions,
-                                               k_head_offset);
-      }
+      xllm::kernel::musa::fused_qk_norm_rope(qkv,
+                                             num_heads_,
+                                             num_kv_heads_,
+                                             num_kv_heads_,
+                                             head_dim_,
+                                             rms_norm_eps_,
+                                             q_norm_->weight(),
+                                             k_norm_->weight(),
+                                             cos_sin_cache,
+                                             /*interleaved=*/false,
+                                             positions,
+                                             k_head_offset);
       q = qkv.slice(/*dim=*/-1, /*start=*/0, /*end=*/q_size_);
       k = qkv.slice(
           /*dim=*/-1,
@@ -315,11 +283,9 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
       auto k_3d = k.view({T, num_kv_heads_, head_dim_});
       k = std::get<0>(k_norm_->forward(k_3d)).view({T, kv_size_});
 
-      // Qwen3.8 VLM/text configurations use three-axis mRoPE positions
-      // ([temporal, height, width]). The ordinary partial RoPE kernel expects
-      // one position per token, so route the [3, T] layout through the MUSA
-      // mRoPE kernel and keep the one-dimensional text path unchanged.
-      if (positions.dim() == 2 && positions.size(0) == 3) {
+      // Multimodal positions contain temporal, height and width rows. The
+      // ordinary partial rotary kernel consumes one position per token.
+      if (use_mrope) {
         xllm::kernel::musa::partial_mrope_embedding(
             positions,
             q,
@@ -334,26 +300,14 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
       }
     }
   }
+
   if (attn_metadata.pcp_context != nullptr) {
     musa_pcp::exchange_kv(
         k, v, num_kv_heads_, head_dim_, kv_cache, *attn_metadata.pcp_context);
-    kv_cache_written = true;
   }
-  torch::Tensor out;
-  if (kv_cache_written) {
-    AttentionMetadata cached_metadata = attn_metadata;
-    cached_metadata.kv_cache_written = true;
-    out = std::get<0>(attn_->forward(cached_metadata, q, k, v, kv_cache));
-  } else {
-    out = std::get<0>(attn_->forward(attn_metadata, q, k, v, kv_cache));
-  }
+  torch::Tensor out =
+      std::get<0>(attn_->forward(attn_metadata, q, k, v, kv_cache));
   if (attn_output_gate_) {
-    if (o_proj_->supports_block_fp8_quantized_input() &&
-        xllm::kernel::musa::mul_sigmoid_gate_quant_supported(out, gate)) {
-      auto [quantized, scales] =
-          xllm::kernel::musa::fused_mul_sigmoid_gate_quant_fp8(out, gate);
-      return o_proj_->forward_block_fp8_quantized(quantized, scales);
-    }
     // Capture-safe fused gating: compute sigmoid(gate) and multiply `out`
     // in one launch without a temporary allocation or mutating `gate`.
     xllm::kernel::musa::mul_sigmoid_gate_inplace(out, gate);
@@ -381,24 +335,32 @@ void Qwen3NextAttentionImpl::load_state_dict(const StateDict& state_dict) {
       // Rearrange q_proj rows from per-head interleaved [q0,g0,q1,g1,...]
       // to grouped [q0,q1,...,g0,g1,...] so forward output is [Q|G|K|V].
       auto w = qkv_proj_->weight();
+      const int64_t blocks_per_head = head_dim_ / musa::kBlockFp8Size;
+      const int64_t qg_blocks = num_heads_ * 2 * blocks_per_head;
+      if (needs_block_fp8_scale) {
+        CHECK_EQ(head_dim_ % musa::kBlockFp8Size, 0)
+            << "Q/G scale reorder requires head_dim % 128 == 0";
+        CHECK_EQ(scale_inv.dim(), 2)
+            << "Q/G block-FP8 scales must be a two-dimensional block grid";
+        CHECK_GE(scale_inv.size(0), qg_blocks)
+            << "Q/G block-FP8 scales have fewer rows than the query/gate "
+               "blocks";
+        CHECK_EQ(scale_inv.size(1),
+                 (w.size(1) + musa::kBlockFp8Size - 1) / musa::kBlockFp8Size)
+            << "Q/G block-FP8 scale columns must cover the weight input blocks";
+      }
       auto qg_rows = w.slice(0, 0, q_size_ * 2);
       const int64_t hidden = w.size(1);
       auto qg_3d = qg_rows.view({num_heads_, 2 * head_dim_, hidden});
       auto q_part = qg_3d.slice(1, 0, head_dim_);
       auto g_part = qg_3d.slice(1, head_dim_, 2 * head_dim_);
-      auto reordered = torch::cat(
-          {q_part.reshape({q_size_, hidden}),
-           g_part.reshape({q_size_, hidden})},
-          0);
+      auto reordered = torch::cat({q_part.reshape({q_size_, hidden}),
+                                   g_part.reshape({q_size_, hidden})},
+                                  0);
       qg_rows.copy_(reordered);
       // The FP8 scale blocks must follow the same Q/G row permutation as the
       // checkpoint weights, otherwise each row uses another head's scale.
       if (needs_block_fp8_scale) {
-        constexpr int64_t kBlock = 128;
-        CHECK_EQ(head_dim_ % kBlock, 0)
-            << "Q/G scale reorder requires head_dim % 128 == 0";
-        const int64_t blocks_per_head = head_dim_ / kBlock;
-        const int64_t qg_blocks = q_size_ * 2 / kBlock;
         torch::Tensor scale_rows = scale_inv.slice(/*dim=*/0, 0, qg_blocks);
         torch::Tensor scale_heads = scale_rows.view(
             {num_heads_, 2 * blocks_per_head, scale_inv.size(1)});

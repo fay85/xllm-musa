@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 #include <torch/torch.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -66,6 +68,7 @@ struct KVCacheCreateOptions {
   // ssm dtype for linear attention layers
   PROPERTY(torch::ScalarType, ssm_dtype) = torch::kBFloat16;
   PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(int64_t, host_swa_block_count) = 0;
   PROPERTY(int64_t, num_layers) = 0;
   // full attention interval for linear attention layers
   PROPERTY(int64_t, full_attention_interval) = 1;
@@ -107,6 +110,7 @@ struct KVCacheCreateOptions {
 
   // DeepSeek V4 cache allocation metadata.
   PROPERTY(int64_t, block_size) = 0;
+  PROPERTY(bool, is_decode) = false;
   PROPERTY(int64_t, head_dim) = 0;
   PROPERTY(int64_t, index_head_dim) = 0;
   PROPERTY(int64_t, window_size) = 0;
@@ -179,6 +183,13 @@ struct KVCacheTensor {
 
 using BlockTypeTensorMap = std::map<KVCacheTensorRole::Value, torch::Tensor>;
 
+// Page size used to round HostPageAlignedRegion allocations.
+inline int64_t host_page_size() {
+  const int64_t page_size = sysconf(_SC_PAGESIZE);
+  CHECK_GT(page_size, 0) << "Failed to query system page size.";
+  return page_size;
+}
+
 struct HostPageAlignedRegion {
   void* base_ptr = nullptr;
   size_t total_bytes = 0;
@@ -217,11 +228,9 @@ struct DeepSeekV4KVCacheTensors {
   torch::Tensor compress_score_state;
   torch::Tensor compress_index_kv_state;
   torch::Tensor compress_index_score_state;
-#if defined(USE_MLU)
+  // Packed KV and score states, populated only on MLU.
   torch::Tensor compress_state;
   torch::Tensor compress_index_state;
-#endif
-  BlockType compressed_block_type = BlockType::KV;
 };
 
 // for qwen3.5
@@ -232,6 +241,40 @@ bool is_linear_attention_layer(
 
 // Whether NPU KV cache should use FRACTAL_NZ layout for a model type.
 bool use_npu_nz_kv_cache_layout(const std::string& model_type);
+
+// Layer 0 has a dedicated resident buffer. Layers 1 onward share a
+// round-robin pool; keep allocation and capacity estimation on the same map.
+inline int64_t prefill_layerwise_buffer_index(int64_t layer, int32_t buffers) {
+  CHECK(layer == 0 || buffers > 0)
+      << "layer=" << layer << ", buffers=" << buffers;
+  return layer == 0 ? 0 : 1 + (layer - 1) % buffers;
+}
+
+// A physical slot needs index tensors when any layer mapped to it does.
+inline std::vector<char> prefill_layerwise_index_slots(
+    int64_t layers,
+    int32_t buffers,
+    bool has_index_cache,
+    const std::vector<bool>& indexer_layer_mask) {
+  CHECK_GT(layers, 0);
+  CHECK_GT(buffers, 0);
+  CHECK_LE(buffers, layers);
+  CHECK(indexer_layer_mask.empty() ||
+        indexer_layer_mask.size() == static_cast<size_t>(layers));
+  const int64_t physical_buffers = 1 + std::min<int64_t>(buffers, layers - 1);
+  std::vector<char> slots(static_cast<size_t>(physical_buffers), 0);
+  if (!has_index_cache) {
+    return slots;
+  }
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    if (indexer_layer_mask.empty() ||
+        indexer_layer_mask[static_cast<size_t>(layer)]) {
+      slots[static_cast<size_t>(
+          prefill_layerwise_buffer_index(layer, buffers))] = 1;
+    }
+  }
+  return slots;
+}
 
 KVCacheTensors create_kv_cache_tensors(
     const KVCacheShape& kv_cache_shape,
@@ -253,19 +296,19 @@ LinearAttentionKVCacheTensors create_linear_attention_kv_cache_tensors(
 // (clamped to >= 1.0 so the host pool is never smaller than the device pool).
 int64_t scale_host_block_count(int64_t block_count, double host_blocks_factor);
 
+// Prefill Host LINEAR slots: one checkpoint per chunk that fits in the Host
+// KV token capacity. Decode keeps its own sizing and does not use this.
+int64_t prefill_host_linear_block_count(int64_t host_kv_block_count,
+                                        int64_t kv_block_size,
+                                        int64_t chunk_size);
+
 // Reserve one SWA window tail per compressed unit; keep the Host tensor and
 // typed block pool in sync.
-int64_t dsv4_host_swa_block_count(int64_t c128_block_count,
+int64_t dsv4_host_swa_block_count(int64_t checkpoint_block_count,
                                   double host_blocks_factor,
                                   int64_t window_size,
-                                  int64_t block_size);
-
-// Convert a KV block capacity into logical linear-state checkpoint slots.
-// Each slot covers one prefill chunk, which contains chunk_size / block_size
-// KV blocks.
-int64_t linear_state_block_count(int64_t kv_block_count,
-                                 int64_t chunk_size,
-                                 int64_t block_size);
+                                  int64_t block_size,
+                                  int64_t cache_unit_size);
 
 // Return an actionable error for an unsupported host prefix-cache
 // configuration, or std::nullopt when the configuration is valid.

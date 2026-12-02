@@ -35,27 +35,29 @@ from xllm.python.models import glm5_next
 def _cpu_hc_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provide deterministic CPU substitutes for the NPU-only mHC kernels."""
 
-    def hc_pre_fused(
+    def hc_pre_va(
         hidden: torch.Tensor,
         fn: torch.Tensor,
         scale: torch.Tensor,
         base: torch.Tensor,
+        pre_mix: torch.Tensor | None,
         hc_mult: int,
         iterations: int,
         norm_eps: float,
         hc_eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         del fn, scale, base, iterations, norm_eps, hc_eps
+        assert pre_mix is None
         post = hidden.new_ones((*hidden.shape[:-2], hc_mult))
         comb = torch.eye(hc_mult, dtype=hidden.dtype, device=hidden.device).expand(*hidden.shape[:-2], hc_mult, hc_mult)
-        return hidden.mean(dim=-2), post, comb
+        return hidden.mean(dim=-2), post, comb, torch.zeros_like(post)
 
     def hc_post(output: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         return post.to(output.dtype).unsqueeze(-1) * output.unsqueeze(-2) + torch.matmul(
             comb.to(output.dtype).transpose(-1, -2), residual
         )
 
-    monkeypatch.setattr(glm5_next.kernels, "hc_pre_fused", hc_pre_fused, raising=False)
+    monkeypatch.setattr(glm5_next, "_get_hc_pre_va_op", lambda: hc_pre_va)
     monkeypatch.setattr(glm5_next.kernels, "hc_post", hc_post, raising=False)
 
 
@@ -157,18 +159,19 @@ def test_ordinary_model_does_not_construct_eplv2_policy(degree: int, monkeypatch
 
 @pytest.mark.parametrize("capture,state", [(False, False), (True, False), (False, True), (True, True)])
 @pytest.mark.parametrize("rows", [4, 5])
+@pytest.mark.parametrize("mega_moe_capacity", [0, 4])
 def test_shared_backend_selector_preserves_graph_admission(
-    capture: bool, state: bool, rows: int, monkeypatch: pytest.MonkeyPatch
+    capture: bool, state: bool, rows: int, mega_moe_capacity: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(glm5_next, "in_acl_graph", lambda: capture)
     context = SimpleNamespace(execution_state=object()) if state else None
-    policy = Eplv2CommPolicy(4)
+    policy = Eplv2CommPolicy(8 if mega_moe_capacity else 4, mega_moe_capacity=mega_moe_capacity)
     if rows > 4 and (capture or state):
         with pytest.raises(ValueError, match="All-to-AllV requires eager"):
             glm5_next._select_eplv2_backend(policy, context, rows)
     else:
         assert glm5_next._select_eplv2_backend(policy, context, rows) == (
-            "mc2" if rows <= 4 else "alltoall",
+            ("megamoe" if mega_moe_capacity else "mc2") if rows <= 4 else "alltoall",
             capture or state,
         )
 
@@ -190,8 +193,14 @@ def test_sp_scales_and_merges_in_fp32_before_final_cast(
     layer = _moe(_config(routed_scaling_factor=2.5))
     routed = torch.full((2, 8), routed_value, dtype=dtype)
     shared = torch.full_like(routed, shared_value)
+
+    def shared_forward(packed: torch.Tensor) -> torch.Tensor:
+        # The compression path may feed only the active rows; keep the
+        # per-row value so the fp32-merge contract holds at any row count.
+        return shared[: packed.shape[0]]
+
     layer.shared_experts = nn.Identity()
-    monkeypatch.setattr(layer.shared_experts, "forward", lambda x: shared)
+    monkeypatch.setattr(layer.shared_experts, "forward", shared_forward)
     monkeypatch.setattr(layer, "_run_routed_sp", lambda *args: routed)
     monkeypatch.setattr(glm5_next, "get_forward_context_or_none", lambda: None)
     mask = torch.tensor([True, False])
@@ -245,7 +254,7 @@ def test_layout_reduces_partials_but_only_slices_replicas(
 
 @pytest.mark.parametrize("world", [2, 4, 8])
 @pytest.mark.parametrize("rows", [1, 3, 9, 16])
-def test_sp_decode_keeps_output_local_and_skips_empty_source_shared(
+def test_sp_decode_keeps_output_local_and_masks_inactive_rows(
     world: int, rows: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     full = torch.arange(1, rows * 8 + 1, dtype=torch.float32).reshape(rows, 8)
@@ -278,6 +287,10 @@ def test_sp_decode_keeps_output_local_and_skips_empty_source_shared(
         local, mask = layout.shard(full), layout.shard(active)
         result = layer(local, token_layout=layout, token_mask=mask)
         torch.testing.assert_close(result, local * 8 * mask[:, None], rtol=0, atol=0)
+        # Shared experts run whenever this rank structurally owns rows:
+        # runtime activity is not a GEMM gate (that would need a
+        # device->host sync); the final masked_fill drops the inactive
+        # rows' contribution instead, exactly as the pre-refactor code did.
         assert len(shared.rows) == int(layout.valid_tokens > 0)
         assert route.call_count == int(layout.valid_tokens > 0)
         outputs.append(result)

@@ -103,18 +103,6 @@ TEST(SamplingParamsTest, NormalConcat) {
       torch::equal(sampling_parameters_1.sample_idxes, result_sample_idxes));
 }
 
-TEST(SamplingParamsTest, AbnormalConcat) {
-  // construct both of default sampling_parameters
-  SamplingParameters sampling_parameters_1, sampling_parameters_2;
-
-  // execute concat
-  sampling_parameters_1.concat(sampling_parameters_2);
-
-  // check results
-  EXPECT_FALSE(sampling_parameters_1.selected_token_idxes.defined());
-  EXPECT_FALSE(sampling_parameters_1.sample_idxes.defined());
-}
-
 TEST(SamplingParamsTest, ConcatPadsUnconstrainedRows) {
   RequestSamplingParam constrained_request;
   SamplingParameters constrained;
@@ -139,44 +127,33 @@ TEST(SamplingParamsTest, ConcatPadsUnconstrainedRows) {
   EXPECT_EQ(constrained.filter_mask.index({1, 1}).item<float>(), 0.0F);
 }
 
-TEST(SamplingParamsTest, TemperatureZeroKeepsGreedyWithTopP) {
-  RequestSamplingParam request;
-  request.temperature = 0.0F;
-  request.top_p = 0.95F;
-  request.top_k = 50;
-  request.do_sample = false;
-  SamplingParameters parameters;
-  parameters.init({&request}, {0}, {0}, {{}}, {{}}, {0});
-  ASSERT_TRUE(parameters.do_sample.defined());
-  EXPECT_FALSE(parameters.do_sample.item<bool>());
-  EXPECT_TRUE(parameters.all_greedy_sample);
-  EXPECT_FALSE(parameters.all_random_sample);
-}
+TEST(SamplingParamsTest, TokenLookupFollowsSampleRowsAndConcatPadding) {
+  RequestSamplingParam queried;
+  queried.logprobs = true;
+  queried.top_logprobs = 2;
+  queried.logprob_token_ids = {5, 1};
+  RequestSamplingParam ordinary;
+  ordinary.logprobs = true;
+  ordinary.top_logprobs = 3;
+  SamplingParameters first;
+  first.init({&ordinary, &queried, &ordinary}, {0, 1, 2}, {1, 0}, {}, {}, {});
+  ASSERT_TRUE(first.logprob_token_ids.defined());
+  EXPECT_TRUE(torch::equal(first.logprob_token_ids,
+                           torch::tensor({{5, 1}, {-1, -1}}, torch::kInt)));
 
-TEST(SamplingParamsTest, ExplicitSamplingOverridesTemperatureZero) {
-  RequestSamplingParam request;
-  request.temperature = 0.0F;
-  request.top_p = 0.95F;
-  request.do_sample = true;
-  SamplingParameters parameters;
-  parameters.init({&request}, {0}, {0}, {{}}, {{}}, {0});
-  ASSERT_TRUE(parameters.do_sample.defined());
-  EXPECT_TRUE(parameters.do_sample.item<bool>());
-  EXPECT_FALSE(parameters.all_greedy_sample);
-  EXPECT_TRUE(parameters.all_random_sample);
-}
-
-TEST(SamplingParamsTest, MixedTemperatureClassification) {
-  RequestSamplingParam greedy, random;
-  greedy.top_p = 0.95F;
-  random.temperature = 0.7F;
-  random.top_p = 0.95F;
-  SamplingParameters parameters;
-  parameters.init(
-      {&random, &greedy}, {3, 5}, {1, 0}, {{}, {}}, {{}, {}}, {0, 0});
-  EXPECT_TRUE(torch::equal(parameters.do_sample, torch::tensor({false, true})));
-  EXPECT_FALSE(parameters.all_greedy_sample);
-  EXPECT_FALSE(parameters.all_random_sample);
+  RequestSamplingParam short_query = queried;
+  short_query.logprob_token_ids = {2};
+  SamplingParameters second;
+  second.init({&short_query}, {0}, {0}, {}, {}, {});
+  first.concat(second);
+  EXPECT_TRUE(
+      torch::equal(first.sample_idxes, torch::tensor({1, 0, 3}, torch::kInt)));
+  ASSERT_EQ(first.logprob_token_ids.sizes(), torch::IntArrayRef({3, 2}));
+  EXPECT_TRUE(
+      torch::equal(first.logprob_token_ids,
+                   torch::tensor({{5, 1}, {-1, -1}, {2, -1}}, torch::kInt)));
+  SamplingParameters moved = first.to(torch::kCPU, torch::kFloat32);
+  EXPECT_TRUE(torch::equal(moved.logprob_token_ids, first.logprob_token_ids));
 }
 
 }  // namespace xllm

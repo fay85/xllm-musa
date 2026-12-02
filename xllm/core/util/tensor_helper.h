@@ -19,7 +19,6 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <optional>
@@ -89,52 +88,6 @@ inline torch::Tensor load_tensor(std::string filename) {
   return my_tensor;
 }
 
-inline void print_tensor(
-    const torch::Tensor& tensor,
-    const std::string& tensor_name = "tensor",
-    int num = 10,
-    bool part = true,
-    bool print_value = true,
-    const char* file = __builtin_FILE(),
-    int line = __builtin_LINE()) {
-  google::LogMessage log_message(file, line, google::GLOG_INFO);
-  auto& log_stream = log_message.stream();
-  if (!tensor.defined()) {
-    log_stream << tensor_name << ", Undefined tensor." << std::endl;
-    return;
-  }
-
-  log_stream << tensor_name << ": " << tensor.sizes()
-             << ", dtype: " << tensor.dtype() << ", device: " << tensor.device()
-             << std::endl;
-
-  if (!print_value) {
-    return;
-  }
-
-  if (part) {
-    const auto& flat_tensor = tensor.contiguous().view(-1);
-    int max_elements = std::min(static_cast<int>(flat_tensor.size(0)), num);
-    // const auto& front_elements = flat_tensor.slice(0, 0, max_elements);
-    const auto& front_elements =
-        flat_tensor.slice(0, 0, max_elements).to(torch::kCPU);
-    log_stream << "First " << max_elements << " elements: \n"
-               << front_elements << std::endl;
-
-    int back_num = flat_tensor.size(0) > num ? num : flat_tensor.size(0);
-    // const auto& back_elements = flat_tensor.slice(0, flat_tensor.size(0) -
-    // back_num, flat_tensor.size(0));
-    const auto& back_elements =
-        flat_tensor
-            .slice(0, flat_tensor.size(0) - back_num, flat_tensor.size(0))
-            .to(torch::kCPU);
-    log_stream << "Last " << back_num << " elements: \n"
-               << back_elements << std::endl;
-  } else {
-    log_stream << "All: \n" << tensor.to(torch::kCPU) << std::endl;
-  }
-}
-
 inline bool file_exists(const std::string& path) {
   std::ifstream file(path);
   return file.good();
@@ -169,49 +122,62 @@ inline torch::Tensor safe_concat(const torch::Tensor& t1,
   }
 }
 
+// Shared compatibility check for materialized concatenation and size previews.
+inline bool can_concat_tensors(const std::vector<torch::Tensor>& vec,
+                               int64_t dim = 0) {
+  if (vec.empty()) {
+    return false;
+  }
+
+  const auto& ref = vec[0];
+  if (!ref.defined()) {
+    return false;
+  }
+
+  const int64_t ndim = ref.dim();
+  if (ndim == 0) {
+    return false;
+  }
+
+  if (dim < 0) {
+    dim += ndim;
+  }
+
+  if (dim < 0 || dim >= ndim) {
+    return false;
+  }
+
+  for (size_t i = 1; i < vec.size(); ++i) {
+    const auto& t = vec[i];
+    if (!t.defined()) {
+      return false;
+    }
+
+    if (t.dtype() != ref.dtype() || t.device() != ref.device() ||
+        t.dim() != ref.dim()) {
+      return false;
+    }
+
+    for (int64_t d = 0; d < ndim; ++d) {
+      if (d == dim) {
+        continue;
+      }
+      if (t.size(d) != ref.size(d)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 inline bool safe_concat(const std::vector<torch::Tensor>& vec,
                         torch::Tensor& tar,
                         int64_t dim = 0) {
-  auto check = [](const std::vector<torch::Tensor>& vec, int64_t dim) {
-    if (vec.empty()) return false;
-
-    const auto& ref = vec[0];
-    if (!ref.defined()) return false;
-
-    const int64_t ndim = ref.dim();
-    if (ndim == 0) return false;
-
-    if (dim < 0) dim += ndim;
-
-    if (dim >= ndim) return false;
-
-    for (size_t i = 1; i < vec.size(); ++i) {
-      const auto& t = vec[i];
-      if (!t.defined()) {
-        return false;
-      }
-
-      if (t.dtype() != ref.dtype() || t.device() != ref.device() ||
-          t.dim() != ref.dim()) {
-        return false;
-      }
-
-      for (int64_t d = 0; d < ndim; ++d) {
-        if (d == dim) continue;
-        if (t.size(d) != ref.size(d)) {
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-
-  if (check(vec, dim)) {
-    tar = torch::cat(vec, dim);
-    return true;
-  } else {
+  if (!can_concat_tensors(vec, dim)) {
     return false;
   }
+  tar = torch::cat(vec, dim);
+  return true;
 }
 
 // save torch tensor to .pt file as pickle format, which is same as torch.save

@@ -18,7 +18,15 @@ limitations under the License.
 #include <bvar/bvar.h>
 #include <bvar/multi_dimension.h>
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <utility>
 
 #include "common/macros.h"
 #include "util/timer.h"
@@ -27,31 +35,167 @@ namespace xllm {
 
 using bvar::Adder;
 
+// Pure observation, independent of the ingress RateLimiter's capacity slots.
+extern bvar::Adder<int64_t> COUNTER_engine_inflight_requests;
+
+enum class StatusCode : uint8_t;
+struct RequestTimingSnapshot;
+
+void record_request_status(StatusCode code);
+
+// Observe once at first output and generation completion, before response work.
+// Only complete local single-output samples enter these latency recorders.
+void observe_request_ttft_metric(const RequestTimingSnapshot& snapshot,
+                                 bool single_output);
+void observe_request_phase_metrics(const RequestTimingSnapshot& snapshot,
+                                   bool single_output,
+                                   uint64_t num_generation_tokens,
+                                   const char* exclusion = nullptr);
+// PD uses role-local boundaries, not complete-request or remote-clock spans.
+void observe_request_pd_prefill_metrics(const RequestTimingSnapshot& snapshot,
+                                        bool single_output,
+                                        const char* exclusion = nullptr);
+
+namespace scheduler_queue_metric {
+inline constexpr char kIngress[] = "ingress";
+inline constexpr char kPrefill[] = "prefill";
+inline constexpr char kChunk[] = "chunk";
+inline constexpr char kDecode[] = "decode";
+inline constexpr char kUnified[] = "unified";
+inline constexpr char kRestore[] = "restore";
+inline constexpr char kPrefetch[] = "prefetch";
+inline constexpr char kPdDispatch[] = "pd_dispatch";
+inline constexpr char kPdDispatchActive[] = "pd_dispatch_active";
+inline constexpr char kPdKvPrepare[] = "pd_kv_prepare";
+inline constexpr char kPdReservation[] = "pd_reservation";
+inline constexpr char kPdKvLease[] = "pd_kv_lease";
+inline constexpr char kOfflinePrefill[] = "offline_prefill";
+inline constexpr char kOfflineDecode[] = "offline_decode";
+inline constexpr char kDiTDeferred[] = "dit_deferred";
+inline constexpr char kFixedPrefetched[] = "fixed_prefetched";
+}  // namespace scheduler_queue_metric
+
 class AutoCounter final {
  public:
-  AutoCounter(bvar::Adder<double>& counter) : counter_(counter) {}
+  explicit AutoCounter(bvar::Adder<double>& counter,
+                       bvar::LatencyRecorder* latency = nullptr)
+      : counter_(counter), latency_(latency) {}
 
   ~AutoCounter() {
     // add the elapsed time to the counter
-    counter_ << timer_.elapsed_seconds();
+    const double seconds = timer_.elapsed_seconds();
+    counter_ << seconds;
+    if (latency_ != nullptr) {
+      *latency_ << static_cast<int64_t>(seconds * 1e6);
+    }
   }
 
  private:
   // NOLINTNEXTLINE
   bvar::Adder<double>& counter_;
+  bvar::LatencyRecorder* latency_ = nullptr;
 
   // the timer
   Timer timer_;
 };
 
-// Records one admitted request in the process-cumulative token hit rate.
+// Token-weighted rolling rate over the latest 60 one-second buckets. Both
+// values enter and leave the window together, never as independent rates or
+// averaged per-request percentages. Reads expire idle buckets too. The clock
+// is evaluated under the lock so concurrent updates cannot reorder buckets.
+class PrefixCacheHitWindow final {
+ public:
+  using Clock = std::chrono::steady_clock;
+  using ClockFunction = std::function<Clock::time_point()>;
+  static constexpr int64_t kWindowSeconds = 60;
+
+  explicit PrefixCacheHitWindow(ClockFunction clock = Clock::now)
+      : clock_(std::move(clock)) {}
+
+  void record(size_t prompt_tokens, size_t hit_tokens) {
+    if (prompt_tokens == 0 || hit_tokens > prompt_tokens) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int64_t second = current_second();
+    expire(second);
+    if (buckets_.empty() || buckets_.back().second != second) {
+      buckets_.push_back({second, 0.0, 0.0});
+    }
+    const double prompt = static_cast<double>(prompt_tokens);
+    const double hit = static_cast<double>(hit_tokens);
+    buckets_.back().prompt_tokens += prompt;
+    buckets_.back().hit_tokens += hit;
+    prompt_tokens_ += prompt;
+    hit_tokens_ += hit;
+  }
+
+  double hit_rate() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    expire(current_second());
+    return prompt_tokens_ > 0.0 ? hit_tokens_ * 100.0 / prompt_tokens_
+                                : std::numeric_limits<double>::quiet_NaN();
+  }
+
+  bool has_samples() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    expire(current_second());
+    return prompt_tokens_ > 0.0;
+  }
+
+ private:
+  struct Bucket final {
+    int64_t second;
+    double prompt_tokens;
+    double hit_tokens;
+  };
+
+  int64_t current_second() const {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               clock_().time_since_epoch())
+        .count();
+  }
+
+  void expire(int64_t second) {
+    const int64_t cutoff = second - kWindowSeconds;
+    while (!buckets_.empty() && buckets_.front().second <= cutoff) {
+      prompt_tokens_ -= buckets_.front().prompt_tokens;
+      hit_tokens_ -= buckets_.front().hit_tokens;
+      buckets_.pop_front();
+    }
+    if (buckets_.empty()) {
+      prompt_tokens_ = 0.0;
+      hit_tokens_ = 0.0;
+    }
+  }
+
+  ClockFunction clock_;
+  std::mutex mutex_;
+  std::deque<Bucket> buckets_;
+  double prompt_tokens_ = 0.0;
+  double hit_tokens_ = 0.0;
+};
+
+// Records a paired prompt/hit sample at the first resolved allocation of each
+// local prefix-cache stage. PD roles are stage samples, not unique requests.
+// Cumulative and rolling rates share the same token-weighted sample.
+// Reject invalid pairs from both aggregates, retaining their diagnostic count.
 void record_prefix_cache_hit_metrics(size_t prompt_tokens, size_t hit_tokens);
+
+// Set a labeled gauge, reporting failures instead of silently dropping a
+// monitoring sample when bvar cannot create or retrieve the series.
+void set_multi_gauge_value(
+    bvar::MultiDimension<bvar::Status<double>>& metric,
+    const bvar::MultiDimension<bvar::Status<double>>::key_type& labels,
+    double value);
 
 }  // namespace xllm
 
 // define helpful macros to hide boilerplate code
 // NOLINTBEGIN(bugprone-macro-parentheses)
 
+// desc documents metrics in source only; these bvar constructors do not
+// export descriptions to monitoring consumers.
 // define gauge (using bvar::Status for single values)
 #define DEFINE_GAUGE(name, desc) bvar::Status<double> GAUGE_##name(#name, 0.0);
 
@@ -78,6 +222,13 @@ void record_prefix_cache_hit_metrics(size_t prompt_tokens, size_t hit_tokens);
 #define AUTO_COUNTER(name) \
   xllm::AutoCounter SAFE_CONCAT(name, __LINE__)(COUNTER_##name);
 
+// One elapsed-time sample drives both the existing cumulative timer and the
+// new operation count/avg/P99 recorder, including early returns.
+#define AUTO_PREFIX_CACHE_COUNTER(operation)                              \
+  xllm::AutoCounter SAFE_CONCAT(prefix_cache_operation_timer_, __LINE__)( \
+      COUNTER_prefix_cache_latency_seconds_##operation,                   \
+      &HISTOGRAM_prefix_cache_operation_latency_microseconds_##operation);
+
 // define histogram (using bvar::LatencyRecorder for latency measurements)
 #define DEFINE_HISTOGRAM(name, desc) \
   bvar::LatencyRecorder HISTOGRAM_##name(#name);
@@ -103,6 +254,14 @@ void record_prefix_cache_hit_metrics(size_t prompt_tokens, size_t hit_tokens);
   bvar::MultiDimension<bvar::Adder<double>> MULTI_COUNTER_##name(#name, \
                                                                  {(label)});
 
+#define DEFINE_MULTI_COUNTER_2_LABELS(name, label1, label2, desc) \
+  bvar::MultiDimension<bvar::Adder<double>> MULTI_COUNTER_##name( \
+      #name, {(label1), (label2)});
+
+#define DEFINE_MULTI_COUNTER_3_LABELS(name, label1, label2, label3, desc) \
+  bvar::MultiDimension<bvar::Adder<double>> MULTI_COUNTER_##name(         \
+      #name, {(label1), (label2), (label3)});
+
 #define MULTI_COUNTER_ADD(name, key, value)      \
   do {                                           \
     bvar::Adder<double>* counter_##name =        \
@@ -110,6 +269,24 @@ void record_prefix_cache_hit_metrics(size_t prompt_tokens, size_t hit_tokens);
     if (counter_##name) {                        \
       *counter_##name << (value);                \
     }                                            \
+  } while (false)
+
+#define MULTI_COUNTER_ADD_2_LABELS(name, key1, key2, value) \
+  do {                                                      \
+    bvar::Adder<double>* counter_##name =                   \
+        MULTI_COUNTER_##name.get_stats({(key1), (key2)});   \
+    if (counter_##name) {                                   \
+      *counter_##name << (value);                           \
+    }                                                       \
+  } while (false)
+
+#define MULTI_COUNTER_ADD_3_LABELS(name, key1, key2, key3, value) \
+  do {                                                            \
+    bvar::Adder<double>* counter_##name =                         \
+        MULTI_COUNTER_##name.get_stats({(key1), (key2), (key3)}); \
+    if (counter_##name) {                                         \
+      *counter_##name << (value);                                 \
+    }                                                             \
   } while (false)
 
 // read a labeled counter's current value (0.0 when the label has no stats yet);
@@ -126,13 +303,19 @@ void record_prefix_cache_hit_metrics(size_t prompt_tokens, size_t hit_tokens);
   bvar::MultiDimension<bvar::Status<double>> MULTI_GAUGE_##name(#name, \
                                                                 {(label)});
 
-#define MULTI_GAUGE_SET(name, key, value)      \
-  do {                                         \
-    bvar::Status<double>* gauge_##name =       \
-        MULTI_GAUGE_##name.get_stats({(key)}); \
-    if (gauge_##name) {                        \
-      gauge_##name->set_value(value);          \
-    }                                          \
+#define DEFINE_MULTI_GAUGE_2_LABELS(name, label1, label2, desc)  \
+  bvar::MultiDimension<bvar::Status<double>> MULTI_GAUGE_##name( \
+      #name, {(label1), (label2)});
+
+#define MULTI_GAUGE_SET(name, key, value)                              \
+  do {                                                                 \
+    xllm::set_multi_gauge_value(MULTI_GAUGE_##name, {(key)}, (value)); \
+  } while (false)
+
+#define MULTI_GAUGE_SET_2_LABELS(name, key1, key2, value) \
+  do {                                                    \
+    xllm::set_multi_gauge_value(                          \
+        MULTI_GAUGE_##name, {(key1), (key2)}, (value));   \
   } while (false)
 
 // declare gauge
@@ -175,9 +358,18 @@ DECLARE_COUNTER(request_handling_latency_seconds_completion);
 DECLARE_COUNTER(tokenization_latency_seconds);
 DECLARE_COUNTER(chat_template_latency_seconds);
 
-// latency of multimodal preprocessing in milliseconds
-DECLARE_HISTOGRAM(mm_input_loading_latency_milliseconds);
-DECLARE_HISTOGRAM(mm_preprocess_latency_milliseconds);
+// latency of multimodal input stages in milliseconds
+DECLARE_HISTOGRAM(mm_transfer_latency_milliseconds);
+DECLARE_HISTOGRAM(mm_processor_latency_milliseconds);
+
+DECLARE_MULTI_COUNTER(mm_input_stage_failures_total);
+DECLARE_MULTI_COUNTER(mm_input_items_total);
+DECLARE_MULTI_COUNTER(mm_cache_lookups_total);
+
+DECLARE_HISTOGRAM(dit_input_parse_latency_milliseconds);
+DECLARE_HISTOGRAM(dit_output_build_latency_milliseconds);
+DECLARE_MULTI_HISTOGRAM(dit_input_stage_host_latency_microseconds);
+DECLARE_MULTI_COUNTER(dit_input_stage_failures_total);
 
 // encoder cache hit rate in percent
 DECLARE_HISTOGRAM(encoder_cache_hit_rate);
@@ -186,8 +378,41 @@ DECLARE_HISTOGRAM(encoder_cache_hit_rate);
 DECLARE_COUNTER(prefix_cache_latency_seconds_insert);
 DECLARE_COUNTER(prefix_cache_latency_seconds_match);
 DECLARE_COUNTER(prefix_cache_latency_seconds_evict);
+DECLARE_HISTOGRAM(prefix_cache_operation_latency_microseconds_insert);
+DECLARE_HISTOGRAM(prefix_cache_operation_latency_microseconds_match);
+DECLARE_HISTOGRAM(prefix_cache_operation_latency_microseconds_evict);
+DECLARE_COUNTER(prefix_cache_invalid_hit_samples_total);
 DECLARE_COUNTER(prefix_cache_prompt_tokens_total);
 DECLARE_COUNTER(prefix_cache_hit_tokens_total);
+
+// Store prefetch diagnostics; distinct from mooncake_transfer_* and prefix
+// cache hit counters. Each process exports its own Master or Worker work.
+DECLARE_MULTI_COUNTER(store_prefetch_master_sessions_total);
+DECLARE_COUNTER(store_prefetch_master_prompt_tokens_total);
+DECLARE_COUNTER(store_prefetch_master_host_hit_tokens_total);
+DECLARE_COUNTER(store_prefetch_master_target_tokens_total);
+DECLARE_COUNTER(store_prefetch_master_fetched_tokens_total);
+DECLARE_HISTOGRAM(store_prefetch_master_latency_microseconds);
+DECLARE_MULTI_COUNTER(store_prefetch_worker_sessions_total);
+DECLARE_COUNTER(store_prefetch_worker_requested_units_total);
+DECLARE_COUNTER(store_prefetch_worker_executed_units_total);
+DECLARE_COUNTER(store_prefetch_worker_hit_units_total);
+DECLARE_COUNTER(store_prefetch_worker_requested_blocks_total);
+DECLARE_COUNTER(store_prefetch_worker_hit_blocks_total);
+DECLARE_HISTOGRAM(store_prefetch_worker_hit_blocks_per_session);
+DECLARE_HISTOGRAM(store_prefetch_worker_block_hit_rate_basis_points);
+extern bvar::Adder<uint64_t> COUNTER_store_prefetch_worker_read_bytes_total;
+// Integer counts avoid MultiDimension's default six-significant-digit
+// floating-point serialization rounding Store object/byte totals.
+extern bvar::MultiDimension<bvar::Adder<uint64_t>>
+    MULTI_COUNTER_store_prefetch_worker_read_tier_objects_total;
+extern bvar::MultiDimension<bvar::Adder<uint64_t>>
+    MULTI_COUNTER_store_prefetch_worker_read_tier_bytes_total;
+DECLARE_COUNTER(store_prefetch_worker_batches_total);
+DECLARE_MULTI_HISTOGRAM(store_prefetch_worker_latency_microseconds);
+DECLARE_MULTI_COUNTER(store_prefetch_worker_probe_sessions_total);
+DECLARE_COUNTER(store_prefetch_worker_probed_units_total);
+DECLARE_COUNTER(store_prefetch_worker_probed_present_units_total);
 DECLARE_COUNTER(allocate_blocks_latency_seconds);
 
 // latency of detokenization operations in seconds
@@ -195,6 +420,14 @@ DECLARE_COUNTER(detokenization_latency_seconds_stream);
 DECLARE_COUNTER(detokenization_latency_seconds_non_stream);
 
 DECLARE_GAUGE(prefix_cache_token_hit_rate_perc);
+// Latest 60 one-second buckets; expires on scrape even without new requests.
+extern bvar::PassiveStatus<double>
+    GAUGE_prefix_cache_token_hit_rate_window_perc;
+// 1 only while the current rolling window has a nonzero prompt denominator.
+// Empty-window rate is NaN, not a measured zero-hit rate. The NaN also avoids
+// fabricating zero hits when a request arrives between rate/valid scrapes.
+extern bvar::PassiveStatus<int64_t>
+    GAUGE_prefix_cache_token_hit_rate_window_valid;
 
 // total number of model execution operations
 DECLARE_COUNTER(num_model_execution_total_eager);
@@ -205,6 +438,8 @@ DECLARE_COUNTER(mooncake_transfer_completed_total_write);
 DECLARE_COUNTER(mooncake_transfer_bytes_total_read);
 DECLARE_COUNTER(mooncake_transfer_bytes_total_write);
 DECLARE_COUNTER(mooncake_transfer_failed_total);
+DECLARE_COUNTER(kv_transfer_destruction_pending_total);
+DECLARE_COUNTER(kv_transfer_destruction_abandoned_total);
 DECLARE_HISTOGRAM(mooncake_transfer_latency_microseconds_read);
 DECLARE_HISTOGRAM(mooncake_transfer_latency_microseconds_write);
 
@@ -217,7 +452,6 @@ DECLARE_COUNTER(execution_latency_seconds_sampling);
 DECLARE_COUNTER(json_object_mask_cache_hits_total);
 DECLARE_COUNTER(json_object_mask_cache_misses_total);
 DECLARE_HISTOGRAM(json_object_mask_vocab_scan_latency_microseconds);
-DECLARE_HISTOGRAM(json_object_mask_row_build_latency_microseconds);
 DECLARE_HISTOGRAM(json_object_mask_batch_build_latency_microseconds);
 DECLARE_HISTOGRAM(json_object_mask_device_copy_latency_microseconds);
 DECLARE_HISTOGRAM(json_object_mask_transfer_submission_latency_microseconds);
@@ -232,16 +466,29 @@ DECLARE_COUNTER(json_object_mask_build_constrained_rows_draft_total);
 DECLARE_COUNTER(json_object_mask_build_constrained_rows_target_total);
 
 DECLARE_GAUGE(num_pending_requests);
+DECLARE_MULTI_GAUGE(scheduler_queue_requests);
+DECLARE_MULTI_GAUGE(scheduler_waiting_requests);
 DECLARE_GAUGE(num_running_requests);
 DECLARE_GAUGE(num_waiting_requests);
 DECLARE_GAUGE(num_preempted_requests);
+DECLARE_COUNTER(scheduler_preempted_requests_total);
 DECLARE_GAUGE(num_offline_decode_preempt_offline_requests);
 DECLARE_GAUGE(num_online_decode_preempt_online_requests);
 DECLARE_GAUGE(num_online_prefill_preempt_offline_requests);
 DECLARE_GAUGE(num_online_decode_preempt_offline_requests);
 DECLARE_GAUGE(num_running_sequences);
+// Legacy unscaled admission-pressure ratio of the least-loaded DP; unlike the
+// new per-DP and max gauges, this existing metric is not multiplied by 100.
+// Composite admission-leaf ratios can exceed 1.
 DECLARE_GAUGE(kv_cache_utilization_perc);
+DECLARE_MULTI_GAUGE(kv_cache_dp_utilization_perc);
+// Per-leaf effective block/slot usage (non-evictable), not physical occupancy.
+// Each series identifies one DP rank and one allocated block pool.
+DECLARE_MULTI_GAUGE(block_type_dp_utilization_perc);
+DECLARE_MULTI_GAUGE(kv_cache_pool_occupied_resources);
+DECLARE_GAUGE(kv_cache_max_utilization_perc);
 DECLARE_GAUGE(num_blocks_in_prefix_cache);
+// Legacy least-loaded DP views: maximum free and minimum used block counts.
 DECLARE_GAUGE(num_free_blocks);
 DECLARE_GAUGE(num_used_blocks);
 DECLARE_COUNTER(scheduling_latency_seconds);
@@ -250,10 +497,28 @@ DECLARE_COUNTER(scheduling_latency_seconds);
 DECLARE_COUNTER(num_processing_tokens_total_prompt);
 DECLARE_COUNTER(num_processing_tokens_total_generated);
 
+// Online, non-warmup request tokens, not per-batch processing work. Count input
+// once and confirmed output in accepted response deltas (including hidden
+// tokens). PD instances hold separate counters; sum Prefill and Decode.
+DECLARE_COUNTER(request_input_tokens_total);
+DECLARE_COUNTER(request_output_tokens_total);
+
 DECLARE_HISTOGRAM(num_prompt_tokens_per_request);
 DECLARE_HISTOGRAM(num_generated_tokens_per_request);
 
 DECLARE_HISTOGRAM(time_to_first_token_latency_milliseconds);
+DECLARE_HISTOGRAM(server_time_to_first_token_latency_milliseconds);
+DECLARE_HISTOGRAM(xllm_request_ttft_microseconds);
+DECLARE_HISTOGRAM(xllm_request_queue_microseconds);
+DECLARE_HISTOGRAM(xllm_request_prefill_microseconds);
+DECLARE_HISTOGRAM(xllm_request_decode_microseconds);
+DECLARE_HISTOGRAM(xllm_request_tpot_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_request_queue_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_request_prefill_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_request_decode_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_request_tpot_microseconds);
+extern bvar::MultiDimension<bvar::Adder<int64_t>>
+    MULTI_COUNTER_xllm_request_phase_skipped_total;
 DECLARE_HISTOGRAM(inter_token_latency_milliseconds);
 DECLARE_HISTOGRAM(inter_token_latency_microseconds);
 
@@ -268,6 +533,9 @@ DECLARE_COUNTER(server_request_in_total);
 DECLARE_COUNTER(server_request_total_ok);
 DECLARE_COUNTER(server_request_total_limit);
 DECLARE_COUNTER(server_request_total_fail);
+// One terminal per inference API entry (including failures before Request).
+// PD hops and retries have separate entries; this is not a client success rate.
+DECLARE_MULTI_COUNTER(api_request_terminal_total);
 
 DECLARE_GAUGE(num_concurrent_requests);
 
@@ -333,3 +601,11 @@ DECLARE_GAUGE(total_activation_size_in_kilobytes);
 DECLARE_MULTI_HISTOGRAM(active_kv_cache_size_in_kilobytes);
 DECLARE_MULTI_HISTOGRAM(prefill_active_activation_size_in_kilobytes);
 DECLARE_MULTI_HISTOGRAM(decode_active_activation_size_in_kilobytes);
+
+// Native control metrics. All names are intentionally label-free and
+// low-cardinality for bvar export.
+DECLARE_COUNTER(engine_heartbeat_total);
+DECLARE_COUNTER(engine_heartbeat_failures_total);
+DECLARE_COUNTER(kv_event_publish_failures_total);
+DECLARE_HISTOGRAM(kv_event_publish_batch_size);
+DECLARE_GAUGE(kv_event_queue_length);

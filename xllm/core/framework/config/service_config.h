@@ -38,6 +38,10 @@ class ServiceConfig final {
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
 
+  bool use_xgrammar() const {
+    return structured_output_backend() == "xgrammar";
+  }
+
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
         "SERVICE OPTIONS",
@@ -48,11 +52,14 @@ class ServiceConfig final {
          "max_reconnect_count",
          "num_threads",
          "max_concurrent_requests",
+         "api_key",
          "num_request_handling_threads",
          "num_response_handling_threads",
          "health_check_interval_ms",
          "enable_native_service_adapter",
          "enable_json_object_output",
+         "structured_output_backend",
+         "xgrammar_cache_max_memory_bytes",
          "enable_verbose_trace_log",
          "verbose_trace_log_path",
          "verbose_trace_log_max_size_mb",
@@ -74,6 +81,10 @@ class ServiceConfig final {
 
   PROPERTY(int32_t, max_concurrent_requests) = 200;
 
+  // Used only by public HTTP endpoints. Never include this secret in a
+  // startup-config dump or send it to worker nodes.
+  PROPERTY(std::string, api_key);
+
   PROPERTY(int32_t, num_request_handling_threads) = 4;
 
   PROPERTY(int32_t, num_response_handling_threads) = 4;
@@ -84,6 +95,10 @@ class ServiceConfig final {
   PROPERTY(bool, enable_native_service_adapter) = false;
 
   PROPERTY(bool, enable_json_object_output) = true;
+
+  PROPERTY(std::string, structured_output_backend) = "builtin";
+
+  PROPERTY(int64_t, xgrammar_cache_max_memory_bytes) = 64 * 1024 * 1024;
 
   PROPERTY(bool, enable_verbose_trace_log) = false;
 

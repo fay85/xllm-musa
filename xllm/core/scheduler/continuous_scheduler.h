@@ -16,6 +16,8 @@ limitations under the License.
 #pragma once
 
 #include <absl/time/time.h>
+#include <bvar/passive_status.h>
+#include <bvar/status.h>
 #include <folly/MPMCQueue.h>
 #include <folly/futures/Future.h>
 
@@ -26,7 +28,10 @@ limitations under the License.
 #include <list>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "async_response_processor.h"
 #include "common/macros.h"
@@ -39,14 +44,16 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "runtime/xservice_client.h"
 #include "scheduler.h"
+#include "scheduler/decode_admission.h"
+#include "scheduler/dp_request_load.h"
 #include "scheduler/profile/profile_manager.h"
 #include "scheduler/request_priority_queue.h"
-#include "util/threadpool.h"
 
 namespace xllm {
 class Engine;
 class RequestPriorityQueue;
 class SchedulerPolicy;
+class LinearPrefixAdmissionPolicy;
 struct SchedulerState;
 
 struct DecodeRestoreEntry {
@@ -203,38 +210,7 @@ class ContinuousScheduler : public Scheduler {
            prefetching_requests_.load(std::memory_order_relaxed);
   }
 
-  // for test only
-  std::vector<Batch> prepare_batch_test() { return prepare_batch(); }
-  void process_batch_output_test(bool enable_schedule_overlap) {
-    process_batch_output(enable_schedule_overlap);
-  }
-  std::vector<std::shared_ptr<Request>> get_running_requests() {
-    return running_requests_;
-  }
-  std::vector<size_t> get_running_sequences_budgets() {
-    return running_sequences_budgets_;
-  }
-  std::vector<std::shared_ptr<Request>> get_waiting_requests() {
-    std::vector<std::shared_ptr<Request>> result;
-    if (prefill_queue_ == nullptr) {
-      return result;
-    }
-
-    auto copied_waiting_queue = prefill_queue_->clone();
-    result.reserve(copied_waiting_queue->size());
-    while (!copied_waiting_queue->empty()) {
-      result.emplace_back(copied_waiting_queue->top());
-      copied_waiting_queue->pop_top();
-    }
-    result.reserve(result.size() + decode_restore_waiting_.size());
-    for (const DecodeRestoreEntry& entry : decode_restore_waiting_) {
-      result.emplace_back(entry.request);
-    }
-
-    return result;
-  }
-
-  ProfileManager* get_profile_manager() { return profile_manager_.get(); }
+  const DPRequestLoad& get_dp_request_load() const { return dp_request_load_; }
 
   void get_latency_metrics(std::vector<int64_t>& ttft,
                            std::vector<int64_t>& tbt) override {}
@@ -250,7 +226,7 @@ class ContinuousScheduler : public Scheduler {
     PAUSED = 2    // Fully paused
   };
 
-  // How to handle in-flight requests when pausing (vLLM-compatible).
+  // How to handle in-flight requests when pausing.
   enum class PauseMode {
     KEEP = 0,   // Preempt running requests, free KV cache, push back to waiting
                 // queue; recomputed (re-prefill) on resume. Default for RL.
@@ -275,11 +251,6 @@ class ContinuousScheduler : public Scheduler {
   // Check if scheduler is paused or pausing
   bool is_paused() const;
 
-  // for test only: directly trigger the preemption that step() performs when
-  // transitioning to PAUSED, without needing a real engine to drive step().
-  void preempt_all_running_requests_test() { preempt_all_running_requests(); }
-  void abort_all_running_requests_test() { abort_all_running_requests(); }
-
  private:
   // Drive the PAUSING -> PAUSED transition from within step(). Returns true if
   // the scheduler is paused (caller should skip normal scheduling).
@@ -292,21 +263,28 @@ class ContinuousScheduler : public Scheduler {
   void abort_all_running_requests();
 
  protected:
+  void report_request_queue_metrics();
+  virtual void append_request_queue_metrics(
+      std::vector<std::pair<std::string, size_t>>&) {}
   void clear_mtp_bootstrap(Request* request);
   virtual void enqueue_ready_request(std::shared_ptr<Request> request);
   virtual void release_failed_request(const std::shared_ptr<Request>& request) {
   }
-  virtual void on_prefill_requests_completed(
-      std::vector<std::shared_ptr<Request>>& /*requests*/) {}
-  bool use_async_prefill_dp() const;
-  bool has_inflight_dp_groups() const;
-  void drain_all_inflight_dp_groups();
+  virtual bool reject_queued_request(const std::shared_ptr<Request>& request) {
+    return false;
+  }
 
   static int64_t microseconds_to_milliseconds(int64_t microseconds);
   // i.e. round(latency / num_tokens). num_tokens must be > 0.
   static int64_t amortized_token_latency(int64_t latency, size_t num_tokens);
 
   const Options options_;
+  DPRequestLoad dp_request_load_;
+
+  const std::string server_label_;
+  std::vector<std::pair<std::string, size_t>> request_queue_samples_;
+  std::unordered_map<std::string, bvar::Status<double>*> request_queue_metrics_;
+  bvar::Status<double>* waiting_requests_metric_ = nullptr;
 
   // BatchMode resolved from options/global config (subsumes old scheduler
   // hierarchy selection).
@@ -314,6 +292,7 @@ class ContinuousScheduler : public Scheduler {
 
   // Policy object that encapsulates all batch-assembly logic.
   std::unique_ptr<SchedulerPolicy> policy_;
+  std::unique_ptr<LinearPrefixAdmissionPolicy> linear_prefix_admission_policy_;
 
   // the engine to run the batch
   Engine* engine_;
@@ -353,6 +332,7 @@ class ContinuousScheduler : public Scheduler {
 
   // the number of requests that are waiting to be scheduled
   std::atomic<size_t> pending_requests_{0};
+  std::unique_ptr<bvar::PassiveStatus<size_t>> preprocessing_requests_metric_;
 
   // Prefill queue: holds new prefill requests (kv_cache_tokens_num == 0).
   std::unique_ptr<RequestPriorityQueue> prefill_queue_;
@@ -363,6 +343,8 @@ class ContinuousScheduler : public Scheduler {
 
   // is last step handle prefill requests
   bool last_step_prefill_ = false;
+  // First SCHEDULED uses the start of the selecting scheduling round.
+  RequestTiming::TimePoint scheduled_timestamp_;
 
   // Decode queue: holds all decode-stage requests.
   std::unique_ptr<RequestPriorityQueue> decode_queue_;
@@ -370,6 +352,9 @@ class ContinuousScheduler : public Scheduler {
   // Decode victims that wait for D2H publication and device KV capacity before
   // re-entering the existing Prefill/H2D restore path.
   std::deque<DecodeRestoreEntry> decode_restore_waiting_;
+  // PD decode admission gate, set by DisaggPDScheduler. Host restore pauses
+  // it while decode_restore_waiting_ drains.
+  std::unique_ptr<DecodeAdmission> decode_admission_;
 
   // Unified queue: used by UnifiedPolicy only (all requests in one queue).
   std::list<std::shared_ptr<Request>> unified_queue_;
@@ -378,14 +363,13 @@ class ContinuousScheduler : public Scheduler {
 
   int32_t min_speculative_tokens_required_ = 0;
 
+  // Freeze the ingress request count before reading the round clock, then
+  // return it. Draining only this many requests keeps a later arrival from
+  // acquiring a SCHEDULED stamp earlier than its own QUEUED event.
+  size_t begin_schedule_round();
+
   // build a batch of requests from the priority queue
   virtual std::vector<Batch> prepare_batch();
-
-  virtual bool if_queue_not_empty() {
-    return !prefill_queue_->empty() || !chunk_queue_->empty() ||
-           !decode_queue_->empty() || !decode_restore_waiting_.empty() ||
-           !unified_queue_.empty();
-  }
 
   // tokenizer
   std::unique_ptr<Tokenizer> tokenizer_;
@@ -408,24 +392,7 @@ class ContinuousScheduler : public Scheduler {
   std::mutex pause_mutex_;
   std::condition_variable pause_cv_;
 
-  struct InflightDpSlot {
-    bool active = false;
-    bool done = false;
-    Batch batch;
-    std::vector<std::shared_ptr<Request>> requests;
-    std::vector<Sequence*> sequences;
-  };
-  std::vector<InflightDpSlot> inflight_dp_slots_;
-  std::vector<std::unique_ptr<ThreadPool>> dp_step_workers_;
-  mutable std::mutex dp_async_mutex_;
-  std::condition_variable dp_async_cv_;
-
  private:
-  void step_async_prefill_dp(const absl::Duration& timeout);
-  bool harvest_completed_dp_groups();
-  void process_completed_dp_slot(
-      std::vector<std::shared_ptr<Request>>& requests,
-      std::vector<Sequence*>& sequences);
   // Construct a SchedulerState snapshot for the policy.
   SchedulerState make_state();
 
@@ -435,10 +402,6 @@ class ContinuousScheduler : public Scheduler {
       std::vector<std::shared_ptr<Request>>& finished);
 
   std::vector<Batch> schedule_request(const absl::Duration& timeout);
-
-  // On an idle engine, give requests that are still being tokenized a short
-  // window to reach request_queue_ so that their prefills share one batch.
-  void wait_for_inflight_requests_when_idle();
 
   virtual void update_token_latency_metrics(std::vector<Sequence*>& sequences);
 
@@ -464,5 +427,12 @@ class ContinuousScheduler : public Scheduler {
 // Resolves the BatchMode from the scheduler options and global configs.
 // Maps the old scheduler-selection logic (factory) to a BatchMode value.
 BatchMode resolve_batch_mode(const ContinuousScheduler::Options& options);
+
+// Emits KV-cache monitoring gauges from the given manager. Maximum
+// utilization tracks the hottest DP rank; legacy free/used counts keep their
+// maximum-free/minimum-used semantics and may come from different ranks.
+// The legacy utilization gauge remains an unscaled least-loaded ratio.
+// Centralized so the three scheduler report sites cannot drift.
+void report_kv_cache_metrics(const KVCacheManager& kv_cache_manager);
 
 }  // namespace xllm

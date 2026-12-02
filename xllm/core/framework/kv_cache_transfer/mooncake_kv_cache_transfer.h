@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <optional>
+#include <unordered_set>
 
 #include "framework/kv_cache_transfer/cache_layout.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
@@ -35,10 +36,12 @@ class MooncakeKVCacheTransferBase : public KVCacheTransfer {
 
   void initialize(int32_t device_id) override;
 
-  void configure_cache_layout(const ParallelArgs& parallel_args,
-                              const ModelArgs& model_args,
-                              int32_t block_token_capacity,
-                              bool is_spec_draft) override;
+  void configure_cache_layout(
+      const ParallelArgs& parallel_args,
+      const ModelArgs& model_args,
+      int32_t block_token_capacity,
+      bool is_spec_draft,
+      const LinearAttentionPolicy& linear_policy = {}) override;
 
   void get_cache_info(uint64_t& cluster_id, std::string& addr) override;
 
@@ -113,6 +116,9 @@ class MooncakeKVCacheTransferDefault final
 #endif
 
  private:
+  bool prepare_draft_transfer_infos(
+      std::vector<TransferKVInfo>& transfer_kv_infos) const override;
+
   struct RegisteredBufferDesc {
     int64_t buf_id = 0;
     KVCacheTensorRole role;
@@ -130,6 +136,8 @@ class MooncakeKVCacheTransferDefault final
     // Registration-order descriptors for each layer. Shared DSA layers may
     // omit indexer buffers, so counts can vary by layer.
     std::vector<std::vector<RegisteredBufferDesc>> layers;
+    // Union across layers, captured from the actual registered buffers.
+    std::unordered_set<int32_t> group_ids;
     // Total buffers registered by this layout.
     int64_t total_buf_cnt = 0;
     // True after the corresponding KV cache memory has been registered.
@@ -196,6 +204,7 @@ class MooncakeKVCacheTransferXTensor final
   std::vector<KVTransferTaskResult> push_kv_blocks_impl(
       std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
       std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
+      bool is_spec_draft,
       int32_t kv_split_rank,
       int32_t kv_split_size);
 

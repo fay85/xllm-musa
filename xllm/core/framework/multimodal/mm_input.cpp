@@ -15,12 +15,10 @@ limitations under the License.
 
 #include "mm_input.h"
 
-#include <butil/strings/string_number_conversions.h>
-#include <glog/logging.h>
-
 #include <algorithm>
 #include <atomic>
 
+#include "core/common/metrics.h"
 #include "core/util/blocking_counter.h"
 #include "core/util/threadpool.h"
 #include "mm_handler.h"
@@ -31,68 +29,7 @@ namespace {
 struct ProcessTask {
   size_t content_index = 0;
   size_t input_index = 0;
-  MMPayload payload;
 };
-
-bool is_url_type(const std::string& type) {
-  return type == "image_url" || type == "video_url" || type == "audio_url";
-}
-
-bool is_binary_data_url(std::string_view url) {
-  constexpr std::string_view kPrefix = "data:";
-  constexpr std::string_view kMarker = ";binary,";
-
-  if (url.substr(0, kPrefix.size()) != kPrefix) {
-    return false;
-  }
-  const size_t pos = url.find(kMarker);
-  if (pos == std::string_view::npos) {
-    return false;
-  }
-  return true;
-}
-
-size_t parse_binary_url_size(std::string_view url) {
-  constexpr std::string_view kMarker = ";binary,";
-  const auto tail = url.substr(url.find(kMarker) + kMarker.size());
-  size_t size = 0;
-  if (!butil::StringToSizeT(std::string(tail), &size)) {
-    LOG(ERROR) << "failed to parse size from url: " << url;
-    return 0;
-  }
-  return size;
-}
-
-MMPayload slice_payload(const MMContent& item, MMPayload& payload) {
-  std::string_view url;
-  if (item.type == "image_url") {
-    url = item.image_url.url;
-  } else if (item.type == "video_url") {
-    url = item.video_url.url;
-  } else if (item.type == "audio_url") {
-    url = item.audio_url.url;
-  } else {
-    return {};
-  }
-
-  // Only binary data urls (e.g. "data:image/jpeg;binary,1024") consume bytes
-  // from the shared payload. http(s), base64 data urls, and local/file://
-  // paths are loaded by the per-modality handler later, so leave them alone.
-  if (!is_binary_data_url(url)) {
-    return {};
-  }
-
-  const size_t size = parse_binary_url_size(url);
-  if (size == 0) {
-    return {};
-  }
-  std::string buf;
-  if (!payload.get(buf, size)) {
-    LOG(ERROR) << "failed to slice " << size << " bytes from payload";
-    return {};
-  }
-  return MMPayload(std::move(buf));
-}
 
 }  // namespace
 
@@ -218,9 +155,43 @@ MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
   return MMErrCode::SUCCESS;
 }
 
+MMErrCode MMInputTransfer::process_item(const MMContent& content,
+                                        MMInputItem& input,
+                                        const BinaryPayload& payload) {
+  MMErrCode code = mm_handlers_->process(content.type, content, input, payload);
+  const bool success = code == MMErrCode::SUCCESS;
+  const char* modality = "unknown";
+  const char* representation = "unknown";
+  if (content.type == "image" || content.type == "image_url") {
+    modality = "image";
+    representation = "raw";
+  } else if (content.type == "video" || content.type == "video_url") {
+    modality = "video";
+    representation = "raw";
+  } else if (content.type == "audio" || content.type == "audio_url") {
+    modality = "audio";
+    representation = "raw";
+  } else if (content.type == "image_embedding") {
+    modality = "image";
+    representation = "embedding";
+  } else if (content.type == "video_embedding") {
+    modality = "video";
+    representation = "embedding";
+  } else if (content.type == "audio_embedding") {
+    modality = "audio";
+    representation = "embedding";
+  }
+  MULTI_COUNTER_ADD_3_LABELS(mm_input_items_total,
+                             modality,
+                             representation,
+                             success ? "success" : "failed",
+                             1);
+  return code;
+}
+
 MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
                                           std::vector<MMInputItem>& inputs,
-                                          MMPayload& payload) {
+                                          const BinaryPayload& payload) {
   size_t mm_count =
       std::count_if(mmc.begin(), mmc.end(), [](const MMContent& item) {
         return item.type != "text";
@@ -236,15 +207,14 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
       continue;
     }
 
-    if (is_url_type(type)) {
+    if (type == "image" || type == "image_url" || type == "video" ||
+        type == "video_url" || type == "audio" || type == "audio_url") {
       tasks.emplace_back(ProcessTask{
           .content_index = idx,
           .input_index = out_idx,
-          .payload = slice_payload(mmc[idx], payload),
       });
     } else {
-      MMErrCode code =
-          mm_handlers_->process(type, mmc[idx], inputs[out_idx], payload);
+      MMErrCode code = process_item(mmc[idx], inputs[out_idx], payload);
       if (code != MMErrCode::SUCCESS) {
         return code;
       }
@@ -263,8 +233,8 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
       if (error.load() == MMErrCode::SUCCESS) {
         ProcessTask& t = tasks[i];
         const std::string& type = mmc[t.content_index].type;
-        MMErrCode code = mm_handlers_->process(
-            type, mmc[t.content_index], inputs[t.input_index], t.payload);
+        MMErrCode code =
+            process_item(mmc[t.content_index], inputs[t.input_index], payload);
         if (code != MMErrCode::SUCCESS) {
           LOG(ERROR) << "process failed at input index " << t.input_index
                      << ", type=" << type;
@@ -281,15 +251,15 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
 
 MMErrCode MMInputTransfer::trans(const MMContentVec& mmc,
                                  std::vector<MMInputItem>& inputs,
-                                 MMPayload& payload) {
+                                 const BinaryPayload& payload) {
   inputs.clear();
-  for (int idx = 0; idx < mmc.size(); ++idx) {
+  for (size_t idx = 0; idx < mmc.size(); ++idx) {
     const auto& item = mmc[idx];
     const auto& type = item.type;
 
     if (type != "text") {
       MMInputItem input;
-      MMErrCode code = mm_handlers_->process(type, item, input, payload);
+      MMErrCode code = process_item(item, input, payload);
       if (code != MMErrCode::SUCCESS) {
         return code;
       }

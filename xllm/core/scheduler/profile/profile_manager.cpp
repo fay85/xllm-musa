@@ -99,7 +99,9 @@ int32_t decode_warmup_token_bucket(const DecodeGraphWarmupPlan& plan,
       static_cast<int64_t>(local_sequence_batch_size) *
       plan.warmup_config.num_decoding_tokens;
   return static_cast<int32_t>(runtime::get_decode_graph_token_bucket(
-      num_token_rows, plan.warmup_config.enable_graph_mode_decode_no_padding));
+      num_token_rows,
+      plan.warmup_config.enable_graph_mode_decode_no_padding,
+      plan.warmup_config.graph_capture_sizes));
 }
 
 }  // namespace
@@ -107,27 +109,8 @@ int32_t decode_warmup_token_bucket(const DecodeGraphWarmupPlan& plan,
 ProfileManager::ProfileManager(Engine* engine, const Options& options)
     : options_(options), engine_(engine) {
   CHECK(engine_ != nullptr);
-  int32_t max_decode_batch_size = options_.max_seqs_per_batch();
-  const int32_t max_concurrent_requests =
-      ::xllm::ServiceConfig::get_instance().max_concurrent_requests();
-  if (max_concurrent_requests > 0) {
-    max_decode_batch_size =
-        std::min(max_decode_batch_size, max_concurrent_requests);
-  }
-  if (Platform::is_npu()) {
-    max_decode_batch_size =
-        static_cast<int32_t>(npu::acl_graph_max_global_batch_size(
-            static_cast<uint32_t>(std::max<int32_t>(1, max_decode_batch_size)),
-            static_cast<uint32_t>(
-                std::max<int32_t>(1,
-                                  ::xllm::ExecutionConfig::get_instance()
-                                      .acl_graph_decode_batch_size_limit())),
-            static_cast<uint32_t>(std::max<int32_t>(1, options_.dp_size()))));
-  }
-  decode_graph_warmup_plan_ =
-      build_decode_graph_warmup_plan(engine_->decode_graph_warmup_config(),
-                                     max_decode_batch_size,
-                                     options_.dp_size());
+  decode_graph_warmup_plan_.warmup_config =
+      engine_->decode_graph_warmup_config();
   block_manager_pool_ = engine_->block_manager_pool();
   CHECK(block_manager_pool_ != nullptr);
   prefill_time_predictor_ = std::make_unique<TimePredictor>(
@@ -145,11 +128,6 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
     if (should_profile_speculative_validate()) {
       profile_speculative_validate_time();
     }
-    // test accuracy
-    // eval_sequence_latency_prediction();
-    // eval_batch_latency_prediction("only_prefill");
-    // eval_batch_latency_prediction("only_decode");
-    // eval_batch_latency_prediction("mix");
   }
   if (options.enable_profile_token_budget()) {
     LOG(INFO) << "Starting profiliing token budget.";
@@ -159,8 +137,16 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
   // prediction.
 
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU)
-  if (!is_rec_multi_round_mode()) {
-    const auto& execution_config = ::xllm::ExecutionConfig::get_instance();
+  const auto& execution_config = ::xllm::ExecutionConfig::get_instance();
+  const bool collect_only =
+      execution_config.enable_static_kernel() &&
+      execution_config.enable_graph() &&
+      (execution_config.disable_graph_warmup() || is_rec_multi_round_mode()) &&
+      options_.instance_role() != InstanceRole::PREFILL;
+  if (collect_only) {
+    // Static Kernel still needs decode inputs when normal warmup is skipped.
+    warmup_decode_for_graph();
+  } else if (!is_rec_multi_round_mode()) {
     if (execution_config.enable_graph()) {
       if (execution_config.disable_graph_warmup()) {
         LOG(INFO) << "Graph warmup disabled by execution config; graphs will "
@@ -198,143 +184,6 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
   }
 #endif
 }
-
-// --------------------- for test only ---------------------------
-void ProfileManager::eval_sequence_latency_prediction() {
-  std::vector<double> pred_vec;
-  std::vector<double> target_vec;
-  int32_t token_step = 500;
-  int32_t prefix_step = 500;
-  int32_t upper_bound = 4000;
-
-  LOG(INFO) << "Starting testing sequence latency prediction";
-  for (int32_t token_length = token_step; token_length < upper_bound;
-       token_length += token_step) {
-    for (int32_t prefix_length = 0; prefix_length < token_length;
-         prefix_length += prefix_step) {
-      target_vec.emplace_back(run_request(token_length, prefix_length));
-      pred_vec.emplace_back(predict_step_time(token_length, prefix_length));
-    }
-  }
-
-  // print for debug
-  for (const auto& element : pred_vec) {
-    std::cout << static_cast<int32_t>(element) << " ";
-  }
-  std::cout << std::endl;
-  for (const auto& element : target_vec) {
-    std::cout << static_cast<int32_t>(element) << " ";
-  }
-  std::cout << std::endl;
-
-  double sum_error = 0.0;
-  double sum_percentage_error = 0.0;
-
-  for (size_t i = 0; i < pred_vec.size(); ++i) {
-    double error = std::abs(pred_vec[i] - target_vec[i]);
-    sum_error += error;
-    sum_percentage_error += error / std::abs(target_vec[i]);
-  }
-  double mae = sum_error / pred_vec.size();
-  double mape = (sum_percentage_error / pred_vec.size()) * 100.0;
-
-  LOG(INFO) << "Mean Absolute Error (MAE) of latency prediction: " << mae
-            << " ms";
-  LOG(INFO) << "Mean Absolute Percentage Error (MAPE) of latency prediction: "
-            << mape << " %";
-}
-void ProfileManager::eval_batch_latency_prediction(const std::string mode) {
-  std::vector<double> pred_vec;
-  std::vector<double> target_vec;
-
-  LOG(INFO) << "Starting testing batch latency prediction for " << mode;
-  if (mode == "only_prefill") {
-    int32_t max_batch_size = 10;
-    int32_t token_step = 500;
-    int32_t prefix_step = 500;
-    int32_t upper_bound = 4000;
-    for (int32_t token_length = token_step; token_length < upper_bound;
-         token_length += token_step) {
-      for (int32_t prefix_length = 0; prefix_length < token_length;
-           prefix_length += prefix_step) {
-        target_vec.emplace_back(
-            run_request(token_length, prefix_length, max_batch_size));
-        pred_vec.emplace_back(
-            predict_step_time(token_length, prefix_length, max_batch_size));
-      }
-    }
-  }
-  if (mode == "only_decode") {
-    int32_t max_batch_size = 200;
-    int32_t token_length = 500;
-    for (int32_t batch_size = 1; batch_size < max_batch_size; batch_size++) {
-      target_vec.emplace_back(
-          run_request(token_length, token_length - 1, batch_size));
-      pred_vec.emplace_back(
-          predict_step_time(token_length, token_length - 1, batch_size));
-    }
-  }
-  if (mode == "mix") {
-    if (!::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
-      LOG(WARNING) << "When chunked prefill is disabled, mixed prefill and "
-                      "decode scenarios will not be tested.";
-      return;
-    }
-    int32_t max_batch_size = 100;
-    int32_t max_prefill_cnt = 5;
-    int32_t token_length = 500;
-    for (int32_t batch_size = 50; batch_size <= max_batch_size;
-         batch_size += 10) {
-      for (int32_t prefill_cnt = 0; prefill_cnt <= max_prefill_cnt;
-           prefill_cnt++) {
-        std::vector<int32_t> token_length_vec;
-        std::vector<int32_t> prefix_length_vec;
-        token_length_vec.insert(
-            token_length_vec.end(), prefill_cnt, token_length);
-        prefix_length_vec.insert(prefix_length_vec.end(), prefill_cnt, 0);
-        // token_length_vec.insert(token_length_vec.end(), batch_size/5,
-        // token_length); prefix_length_vec.insert(prefix_length_vec.end(),
-        // batch_size/5, token_length-1);
-        token_length_vec.insert(
-            token_length_vec.end(), batch_size - prefill_cnt, token_length);
-        prefix_length_vec.insert(prefix_length_vec.end(),
-                                 batch_size - prefill_cnt,
-                                 token_length - 1);
-        target_vec.emplace_back(
-            run_request(token_length_vec, prefix_length_vec));
-        pred_vec.emplace_back(
-            predict_step_time(token_length_vec, prefix_length_vec));
-      }
-    }
-  }
-
-  // print for debug
-  for (const auto& element : pred_vec) {
-    std::cout << static_cast<int32_t>(element) << " ";
-  }
-  std::cout << std::endl;
-  for (const auto& element : target_vec) {
-    std::cout << static_cast<int32_t>(element) << " ";
-  }
-  std::cout << std::endl;
-
-  double sum_error = 0.0;
-  double sum_percentage_error = 0.0;
-
-  for (size_t i = 0; i < pred_vec.size(); ++i) {
-    double error = std::abs(pred_vec[i] - target_vec[i]);
-    sum_error += error;
-    sum_percentage_error += error / std::abs(target_vec[i]);
-  }
-  double mae = sum_error / pred_vec.size();
-  double mape = (sum_percentage_error / pred_vec.size()) * 100.0;
-
-  LOG(INFO) << "Mean Absolute Error (MAE) of latency prediction: " << mae
-            << " ms";
-  LOG(INFO) << "Mean Absolute Percentage Error (MAPE) of latency prediction: "
-            << mape << " %";
-}
-// -------------------------------------------------------------
 
 // ---------------------- dump to file-----------------------
 std::string ProfileManager::generate_filename(const std::string& file_suffix) {
@@ -389,7 +238,6 @@ void ProfileManager::dump_step_time_profile_to_file(
   outfile.close();
   LOG(INFO) << "Profile data saved to: " << filename;
 }
-// -------------------------------------------------------------
 
 void ProfileManager::profile_step_time(bool if_dump_to_file) {
   // get the maximum prefill token length
@@ -624,7 +472,7 @@ void ProfileManager::profile_speculative_validate_time() {
       time_profiling_data;
   const int32_t total_blocks =
       static_cast<int32_t>(block_manager_pool_->num_blocks());
-  const auto block_size = block_manager_pool_->options().block_size();
+  const int32_t block_size = block_manager_pool_->block_size();
   for (const int32_t prefix_len : prefix_lens) {
     for (const int32_t query_len : query_lens) {
       for (const int32_t batch_size : batch_sizes) {
@@ -759,15 +607,6 @@ void ProfileManager::profile_token_budget() {
 
 bool ProfileManager::check_if_satisfy_slo(int32_t num_tokens,
                                           int32_t tpot_slo_ms) {
-  // int32_t prompt_tokens_per_batch = 1024;
-  // auto batch_size = num_tokens / prompt_tokens_per_batch;
-  // int32_t extra_token_length = num_tokens % prompt_tokens_per_batch;
-  // double batch_latency = 0;
-  // for (int32_t k = 0; k < profile_count_per_step_; k++) {
-  //   batch_latency +=
-  //       run_request(prompt_tokens_per_batch, 0, batch_size,
-  //       extra_token_length);
-  // }
   double batch_latency = 0;
   for (int32_t k = 0; k < profile_count_per_step_; k++) {
     batch_latency += run_request(num_tokens, 0, 1, 0);
@@ -1046,8 +885,7 @@ int32_t ProfileManager::measure_graph_decode_capacity(
 
   const int32_t allocatable_sequences = static_cast<int32_t>(requests.size());
   for (const std::shared_ptr<Request>& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
+    request->sequences()[0]->reset();
   }
   return allocatable_sequences;
 }
@@ -1095,51 +933,7 @@ double ProfileManager::run_request(int32_t token_length,
   }
   double latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
   for (auto& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
-  }
-
-  return latency;
-}
-
-// currently for test only
-double ProfileManager::run_request(
-    const std::vector<int32_t>& token_length_vec,
-    const std::vector<int32_t>& prefix_length_vec) {
-  CHECK(token_length_vec.size() == prefix_length_vec.size());
-  std::vector<Sequence*> sequences;
-  std::vector<size_t> sequences_budget;
-  std::vector<std::shared_ptr<Request>> requests;
-  sequences.reserve(token_length_vec.size());
-  sequences_budget.reserve(token_length_vec.size());
-  requests.reserve(token_length_vec.size());
-
-  // batch sequences with the same kv cache and token length
-  for (int32_t i = 0; i < token_length_vec.size(); i++) {
-    // generate random token ids and request
-    int32_t token_length = token_length_vec[i];
-    int32_t prefix_length = prefix_length_vec[i];
-
-    std::shared_ptr<Request> request =
-        generate_single_request(token_length, prefix_length);
-    requests.emplace_back(request);
-    sequences.emplace_back(request->sequences()[0].get());
-    sequences_budget.emplace_back(token_length - prefix_length);
-  }
-  // build batch
-  auto batches =
-      BatchFactory::get_instance(options_.dp_size())
-          ->create_batches(requests, sequences, sequences_budget, nullptr);
-
-  absl::Time start_time = absl::Now();
-  engine_->step(batches);
-  if (options_.enable_schedule_overlap()) {
-    engine_->update_last_step_result(batches);
-  }
-  double latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
-  for (auto& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
+    request->sequences()[0]->reset();
   }
 
   return latency;
@@ -1170,8 +964,7 @@ double ProfileManager::run_decode_request(
   }
   double latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
   for (auto& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
+    request->sequences()[0]->reset();
   }
 
   return latency;
@@ -1208,8 +1001,7 @@ double ProfileManager::run_graph_decode_request(
   }
   double latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
   for (auto& request : requests) {
-    block_manager_pool_->deallocate_without_cache(
-        request->sequences()[0].get());
+    request->sequences()[0]->reset();
   }
 
   return latency;
@@ -1593,7 +1385,7 @@ void ProfileManager::warmup_decode_for_graph() {
     max_decode_batch_size =
         std::min(max_decode_batch_size, max_concurrent_requests);
   }
-  if (Platform::is_npu()) {
+  if (Platform::is_npu() && ExecutionConfig::get_instance().enable_graph()) {
     max_decode_batch_size =
         static_cast<int32_t>(npu::acl_graph_max_global_batch_size(
             static_cast<uint32_t>(std::max<int32_t>(1, max_decode_batch_size)),
@@ -1649,6 +1441,16 @@ void ProfileManager::warmup_decode_for_graph() {
             << ", configured_max_batch_size=" << max_decode_batch_size
             << ", allocatable_sequences=" << allocatable_sequences
             << ", decode_seq_len=" << decode_seq_len;
+  const auto& capture_sizes =
+      decode_graph_warmup_plan_.warmup_config.graph_capture_sizes;
+  if (!capture_sizes.empty() &&
+      decode_batch_sizes.size() < capture_sizes.size()) {
+    LOG(WARNING) << "Some effective graph_capture_sizes=" << capture_sizes
+                 << " are not reachable with warmup sequence capacity="
+                 << warmup_capacity
+                 << "; only reachable buckets are prewarmed. Other configured "
+                    "shapes remain eligible for lazy capture by real requests.";
+  }
 
   // Capture from the largest bucket down to the smallest so every smaller
   // bucket reuses the scratch blocks freed by the largest capture within the

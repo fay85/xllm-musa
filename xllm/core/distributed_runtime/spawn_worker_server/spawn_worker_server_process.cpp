@@ -21,8 +21,18 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "core/common/types.h"
 #include "core/distributed_runtime/spawn_worker_server/spawn_worker_protocol.h"
 #include "core/distributed_runtime/spawn_worker_server/spawn_worker_server.h"
+#include "core/framework/config/config_utils.h"
+#include "core/framework/config/dit_config.h"
+#include "core/framework/config/load_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
+#if defined(USE_NPU)
+#include "core/platform/npu/npu_python_runtime.h"
+#include "core/util/python_runtime.h"
+#endif
 
 // Worker argv from engine process:
 // @master_node_addr
@@ -63,7 +73,18 @@ limitations under the License.
 // @text_encoder_tp_size
 // @draft_sampling_mode
 // @kv_split_size
+// @comm_buffer_offset
+// @model_impl
+// @vae_size
+// @worker_config (JSON of DiT/Load and embedding-capture config)
 int main(int argc, char* argv[]) {
+  const std::optional<std::string> model_impl =
+      xllm::spawn_worker_protocol::parse_model_impl(argc, argv);
+  if (!model_impl.has_value()) {
+    LOG(ERROR) << "Spawn worker received invalid model_impl or arguments";
+    return 1;
+  }
+  xllm::ModelConfig::get_instance().model_impl(model_impl.value());
   const std::optional<std::string> parsed_indexer_cache_dtype =
       xllm::spawn_worker_protocol::parse_indexer_cache_dtype(argc, argv);
   if (!parsed_indexer_cache_dtype.has_value()) {
@@ -84,6 +105,13 @@ int main(int argc, char* argv[]) {
   int32_t global_rank = static_cast<int32_t>(atoi(argv[3]));
   int32_t world_size = static_cast<int32_t>(atoi(argv[4]));
   int32_t device_idx = static_cast<int32_t>(atoi(argv[5]));
+#if defined(USE_NPU)
+  // Offline inference runs every rank beyond 0 in this spawned worker instead
+  // of the serving binary, so it cannot rely on main()'s bootstrap. torch_npu
+  // needs a live interpreter before the device is initialized, so prepare it
+  // here, on the main thread.
+  xllm::npu::initialize_python_runtime(device_idx);
+#endif
   int32_t num_decoding_tokens = static_cast<int32_t>(atoi(argv[6]));
   int32_t block_size = static_cast<int32_t>(atoi(argv[7]));
   int32_t max_tokens_per_batch = static_cast<int32_t>(atoi(argv[8]));
@@ -133,9 +161,19 @@ int main(int argc, char* argv[]) {
           ? static_cast<int32_t>(atoi(
                 argv[xllm::spawn_worker_protocol::kKvSplitSizeArgumentIndex]))
           : 1;
+  const int32_t comm_buffer_offset =
+      argc > xllm::spawn_worker_protocol::kCommBufferOffsetArgumentIndex
+          ? static_cast<int32_t>(atoi(argv[xllm::spawn_worker_protocol::
+                                               kCommBufferOffsetArgumentIndex]))
+          : 0;
+  const int32_t vae_size =
+      argc > xllm::spawn_worker_protocol::kVaeSizeArgumentIndex
+          ? static_cast<int32_t>(
+                atoi(argv[xllm::spawn_worker_protocol::kVaeSizeArgumentIndex]))
+          : 1;
   if (world_size < 1 || global_rank < 0 || global_rank >= world_size ||
       cp_size < 1 || ep_size < 1 || text_encoder_tp_size < 1 ||
-      kv_split_size < 0 ||
+      kv_split_size < 0 || comm_buffer_offset < 0 || vae_size < 1 ||
       (instance_role_str != "DEFAULT" && instance_role_str != "PREFILL" &&
        instance_role_str != "DECODE")) {
     LOG(ERROR) << "Invalid spawn worker topology: global_rank=" << global_rank
@@ -143,6 +181,16 @@ int main(int argc, char* argv[]) {
                << ", ep_size=" << ep_size << ", kv_split_size=" << kv_split_size
                << ", instance_role=" << instance_role_str;
     return 1;
+  }
+  // Apply before SpawnWorkerServer creates the worker and loads the model.
+  if (argc > xllm::spawn_worker_protocol::kWorkerConfigArgumentIndex) {
+    const xllm::JsonReader worker_config = xllm::config::parse_json_string(
+        argv[xllm::spawn_worker_protocol::kWorkerConfigArgumentIndex]);
+    xllm::DiTConfig::get_instance().from_json(worker_config);
+    xllm::LoadConfig::get_instance().from_json(worker_config);
+    xllm::MultimodalConfig::get_instance().from_json(worker_config);
+    // Carries only capture_hidden_state_layer; model_impl stays as parsed.
+    xllm::ModelConfig::get_instance().from_json(worker_config);
   }
   const xllm::InstanceRole instance_role(instance_role_str);
 
@@ -162,6 +210,7 @@ int main(int argc, char* argv[]) {
       << ", cp_size = " << cp_size << ", ep_size = " << ep_size
       << ", instance_role = " << instance_role.to_string()
       << ", task_type = " << task_type << ", worker_type = " << worker_type
+      << ", model_impl = " << model_impl.value()
       << ", enable_speculative_decode = " << (enable_speculative_decode > 0)
       << ", num_speculative_tokens = " << num_speculative_tokens
       << ", speculative_algorithm = " << speculative_algorithm
@@ -219,9 +268,15 @@ int main(int argc, char* argv[]) {
                                  instance_role,
                                  enable_mtp_draft_body_tp1,
                                  draft_sampling_mode,
-                                 kv_split_size);
+                                 kv_split_size,
+                                 vae_size,
+                                 comm_buffer_offset);
 
   worker.run();
 
+#if defined(USE_NPU)
+  // run() has stopped every worker user of the process-lifetime interpreter.
+  xllm::exit_without_python_teardown(/*exit_code=*/0);
+#endif
   return 0;
 }

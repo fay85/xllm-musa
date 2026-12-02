@@ -928,7 +928,6 @@ std::optional<std::string> DeepseekV41CppTemplate::apply(
         normalized.back()["wo_eos"] = true;
       }
     }
-
     // drop_thinking = last msg is user
     bool drop_thinking = false;
     if (!normalized.empty()) {

@@ -32,6 +32,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/parallel_state/process_group.h"
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
@@ -41,6 +42,85 @@ namespace py = pybind11;
 
 namespace xllm {
 namespace {
+
+TEST(DsaKvOffloadingSetupTest, RejectsCpuCurrentBeforeHostSetup) {
+  torch::Tensor unused;
+  const torch::Tensor current =
+      torch::zeros({1, 1, 512}, torch::TensorOptions().dtype(torch::kBFloat16));
+  const auto expect_rejection = [](const auto& invoke) {
+    try {
+      invoke();
+      ADD_FAILURE() << "Expected invalid resident current device to fail.";
+    } catch (const c10::Error& error) {
+      EXPECT_NE(std::string(error.what())
+                    .find("Resident current KV must be an NPU tensor"),
+                std::string::npos);
+    }
+  };
+  expect_rejection([&] {
+    kernel::npu::dsa_kv_offloading_update_nope_out(unused,
+                                                   unused,
+                                                   unused,
+                                                   unused,
+                                                   unused,
+                                                   unused,
+                                                   current,
+                                                   unused,
+                                                   unused,
+                                                   unused,
+                                                   unused,
+                                                   unused,
+                                                   unused,
+                                                   unused,
+                                                   unused);
+  });
+  expect_rejection([&] {
+    kernel::npu::dsa_kv_offloading_update_rope_with_plan_out(unused,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             current,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             unused,
+                                                             current,
+                                                             unused,
+                                                             unused,
+                                                             unused);
+  });
+  expect_rejection([&] {
+    kernel::npu::dsa_kv_offloading_serve_rope_planned_out(unused,
+                                                          unused,
+                                                          unused,
+                                                          unused,
+                                                          unused,
+                                                          unused,
+                                                          unused,
+                                                          unused,
+                                                          current,
+                                                          current,
+                                                          unused,
+                                                          unused);
+  });
+}
+
+TEST(DsaKvOffloadingCapacityTest, MatchesVendorProbe) {
+  if (kernel::npu::aclnn::detail::get_op_api_func_addr(
+          "aclnnDsaKvOffloadingSelectionCapacity") == nullptr) {
+    GTEST_SKIP() << "The optional DSA KV offloading vendor is not available.";
+  }
+  // The probe is compared against this constant by the Python layer; keep the
+  // acceptance test on the same contract so a vendor/build skew is visible.
+  EXPECT_EQ(kernel::npu::dsa_kv_offloading_selection_capacity(),
+            kernel::npu::kDsaKvOffloadingSelectionCapacity);
+}
 
 torch::Tensor rms_norm_reference(const torch::Tensor& input,
                                  const torch::Tensor& weight,
@@ -271,6 +351,50 @@ void expect_same_storage(const torch::Tensor& output,
   EXPECT_EQ(output.const_data_ptr(), input.const_data_ptr());
 }
 
+// Immediately-completed work handle for mocks that enqueue nothing.
+class CompletedWork : public c10d::Work {
+ public:
+  CompletedWork() { finish(); }
+};
+
+class RecordingAllReduceGroup final : public ProcessGroup {
+ public:
+  explicit RecordingAllReduceGroup(int32_t world_size,
+                                   int64_t sum_multiplier = 1)
+      : ProcessGroup(/*rank=*/0,
+                     world_size,
+                     torch::Device(torch::kPrivateUse1)),
+        sum_multiplier(sum_multiplier) {}
+
+  void allreduce(torch::Tensor& input, c10d::ReduceOp op) override {
+    ops.push_back(op);
+    if (op == c10d::ReduceOp::MAX) {
+      amax = input.clone();
+    } else if (input.scalar_type() == torch::kChar) {
+      quantized = input.clone();
+      // Simulate a multi-rank SUM so the dequantized result differs from the
+      // input; lets tests tell a real copy-back apart from an untouched buffer.
+      if (sum_multiplier != 1) {
+        input.mul_(sum_multiplier);
+      }
+    }
+  }
+
+  c10::intrusive_ptr<c10d::Work> allreduce_async(
+      torch::Tensor& input,
+      c10d::ReduceOp op = c10d::ReduceOp::SUM) override {
+    allreduce(input, op);
+    return c10::make_intrusive<CompletedWork>();
+  }
+
+  std::vector<c10d::ReduceOp> ops;
+  torch::Tensor amax;
+  torch::Tensor quantized;
+
+ private:
+  int64_t sum_multiplier;
+};
+
 class NpuXllmOpsTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -313,27 +437,6 @@ TEST_F(NpuXllmOpsTest, DispatcherRmsNormMatchesReference) {
              .item<float>();
 }
 
-TEST_F(NpuXllmOpsTest, DispatcherSiluAndMulMatchesReference) {
-  py::gil_scoped_acquire gil;
-  auto opts =
-      torch::TensorOptions().dtype(torch::kFloat16).device(torch::kPrivateUse1);
-  auto gate_up = torch::randn({8, 256}, opts);
-
-  auto op = c10::Dispatcher::singleton().findSchemaOrThrow(
-      "xllm_ops::silu_and_mul", "");
-  auto out = op.typed<torch::Tensor(const torch::Tensor&)>().call(gate_up);
-
-  auto ref = silu_and_mul_reference(gate_up);
-  ASSERT_EQ(out.size(-1), 128);
-  EXPECT_TRUE(
-      torch::allclose(out.cpu(), ref.cpu(), /*rtol=*/1e-2, /*atol=*/1e-2))
-      << "max abs diff = "
-      << (out.cpu().to(torch::kFloat32) - ref.cpu().to(torch::kFloat32))
-             .abs()
-             .max()
-             .item<float>();
-}
-
 TEST_F(NpuXllmOpsTest, DispatcherQuantizeMatchesStaticW8A8Reference) {
   py::gil_scoped_acquire gil;
   const auto input_opts = torch::TensorOptions().dtype(torch::kBFloat16);
@@ -366,6 +469,93 @@ TEST_F(NpuXllmOpsTest, DispatcherQuantizeMatchesStaticW8A8Reference) {
           .to(torch::kInt8);
   EXPECT_EQ(actual.scalar_type(), torch::kInt8);
   EXPECT_TRUE(torch::equal(actual.cpu(), expected));
+}
+
+TEST_F(NpuXllmOpsTest, QuantizedAllReduceUsesGlobalAmaxAndBoundedScale) {
+  py::gil_scoped_acquire gil;
+  const auto cpu_options = torch::TensorOptions().dtype(torch::kBFloat16);
+  torch::Tensor input_cpu = torch::zeros({2, 64}, cpu_options);
+  input_cpu[0][0].fill_(62.0);
+  input_cpu[1][0].fill_(-62.0);
+  torch::Tensor input = input_cpu.to(torch::kPrivateUse1);
+  // The dequantized result must be written into the caller's buffer (zero
+  // extra copy), not into a freshly allocated tensor copied back afterwards.
+  const void* input_ptr = input.const_data_ptr();
+  RecordingAllReduceGroup process_group(/*world_size=*/4);
+
+  kernel::npu::quantized_all_reduce(input, process_group, /*min_numel=*/1);
+
+  ASSERT_EQ(process_group.ops.size(), 2);
+  EXPECT_EQ(process_group.ops[0], c10d::ReduceOp::MAX);
+  EXPECT_EQ(process_group.ops[1], c10d::ReduceOp::SUM);
+  ASSERT_TRUE(process_group.amax.defined());
+  ASSERT_TRUE(process_group.quantized.defined());
+  EXPECT_EQ(process_group.quantized.scalar_type(), torch::kChar);
+  EXPECT_FLOAT_EQ(process_group.amax[0].item<float>(), 62.0);
+  EXPECT_EQ(process_group.quantized[0][0].item<int32_t>(), 31);
+  EXPECT_EQ(process_group.quantized[1][0].item<int32_t>(), -31);
+  EXPECT_LE(process_group.quantized.abs().max().item<int32_t>(), 31);
+  EXPECT_EQ(input.const_data_ptr(), input_ptr);
+  torch::Tensor output_cpu = input.cpu();
+  EXPECT_FLOAT_EQ(output_cpu[0][0].item<float>(), 62.0);
+  EXPECT_FLOAT_EQ(output_cpu[1][0].item<float>(), -62.0);
+}
+
+TEST_F(NpuXllmOpsTest, QuantizedAllReduceCopiesBackForNonContiguousInput) {
+  py::gil_scoped_acquire gil;
+  const auto cpu_options = torch::TensorOptions().dtype(torch::kBFloat16);
+  torch::Tensor base_cpu = torch::zeros({64, 2}, cpu_options);
+  base_cpu[0][0].fill_(62.0);
+  base_cpu[1][0].fill_(-62.0);
+  torch::Tensor base = base_cpu.to(torch::kPrivateUse1);
+  torch::Tensor input = base.transpose(0, 1);  // {2, 64}, non-contiguous
+  // Double the reduced int8 payload: a real copy-back must land 2x values in
+  // the transposed coordinates (input[i][j] == base[j][i], so -62 lives at
+  // [0][1], not [1][0]); a skipped copy-back would leave 62/-62/0 behind.
+  RecordingAllReduceGroup process_group(/*world_size=*/4, /*sum_multiplier=*/2);
+
+  kernel::npu::quantized_all_reduce(input, process_group, /*min_numel=*/1);
+
+  ASSERT_EQ(process_group.ops.size(), 2);
+  EXPECT_EQ(process_group.ops[0], c10d::ReduceOp::MAX);
+  EXPECT_EQ(process_group.ops[1], c10d::ReduceOp::SUM);
+  torch::Tensor output_cpu = input.cpu();
+  EXPECT_FLOAT_EQ(output_cpu[0][0].item<float>(), 124.0);
+  EXPECT_FLOAT_EQ(output_cpu[1][0].item<float>(), 0.0);
+  EXPECT_FLOAT_EQ(output_cpu[0][1].item<float>(), -124.0);
+}
+
+TEST_F(NpuXllmOpsTest, QuantizedAllReduceFallsBackForIneligibleInputs) {
+  py::gil_scoped_acquire gil;
+  const auto bf16_options = torch::TensorOptions()
+                                .dtype(torch::kBFloat16)
+                                .device(torch::kPrivateUse1);
+  auto expect_fallback =
+      [](torch::Tensor input, int32_t world_size, int64_t min_numel) {
+        torch::Tensor expected = input.clone();
+        RecordingAllReduceGroup process_group(world_size);
+        kernel::npu::quantized_all_reduce(input, process_group, min_numel);
+        ASSERT_EQ(process_group.ops.size(), 1);
+        EXPECT_EQ(process_group.ops[0], c10d::ReduceOp::SUM);
+        EXPECT_FALSE(process_group.amax.defined());
+        EXPECT_TRUE(torch::equal(input.cpu(), expected.cpu()));
+      };
+
+  expect_fallback(torch::zeros({2, 64}, bf16_options),
+                  /*world_size=*/2,
+                  /*min_numel=*/129);
+  expect_fallback(torch::zeros({128}, bf16_options),
+                  /*world_size=*/2,
+                  /*min_numel=*/1);
+  expect_fallback(torch::zeros({2, 63}, bf16_options),
+                  /*world_size=*/2,
+                  /*min_numel=*/1);
+  expect_fallback(torch::zeros({2, 64}, bf16_options.dtype(torch::kFloat32)),
+                  /*world_size=*/2,
+                  /*min_numel=*/1);
+  expect_fallback(torch::zeros({2, 64}, bf16_options),
+                  /*world_size=*/9,
+                  /*min_numel=*/1);
 }
 
 TEST_F(NpuXllmOpsTest, EmbeddedInterpreterSeesOps) {
@@ -517,7 +707,7 @@ torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 )PY");
 }
 
-TEST_F(NpuXllmOpsTest, Dsv4GroupGemmAcceptsScaleAndPerTokenScale) {
+TEST_F(NpuXllmOpsTest, Dsv4GroupGemmScalesMatchInt32Reference) {
   py::gil_scoped_acquire gil;
 
   py::exec(R"PY(
@@ -528,8 +718,8 @@ device = torch.device("privateuseone:0")
 tokens, experts, input_dim, output_dim = 8, 2, 128, 128
 x = torch.randint(-4, 5, (tokens, input_dim), dtype=torch.int8, device=device)
 w = torch.randint(-4, 5, (experts, input_dim, output_dim), dtype=torch.int8, device=device)
-scale = torch.ones((experts, output_dim), dtype=torch.bfloat16, device=device)
-per_token_scale = torch.ones((tokens,), dtype=torch.float32, device=device)
+scale = torch.full((experts, output_dim), 0.5, dtype=torch.bfloat16, device=device)
+per_token_scale = torch.arange(1, tokens + 1, dtype=torch.float32, device=device) * 0.25
 group_list = torch.tensor([4, 4], dtype=torch.int64, device=device)
 
 out = _group_gemm(
@@ -546,6 +736,10 @@ out = _group_gemm(
 torch.npu.synchronize()
 assert out.shape == (tokens, output_dim)
 assert out.dtype == torch.bfloat16
+x_cpu, w_cpu = x.cpu().int(), w.cpu().int()
+accumulated = torch.cat((x_cpu[:4] @ w_cpu[0], x_cpu[4:] @ w_cpu[1]))
+expected = (accumulated.float() * 0.5 * per_token_scale.cpu().unsqueeze(1)).bfloat16()
+torch.testing.assert_close(out.cpu(), expected, rtol=2e-2, atol=2e-2)
 )PY");
 }
 
@@ -1152,6 +1346,48 @@ TEST_F(NpuXllmOpsTest, Qwen35_27B_TP4_FullAttentionMatchesReference) {
              .item<float>();
 }
 
+TEST_F(NpuXllmOpsTest, FusedInferAttentionPackedBidirectionalPrefill) {
+  py::gil_scoped_acquire gil;
+
+  constexpr int64_t kQueryHeads = 2;
+  constexpr int64_t kKvHeads = 1;
+  constexpr int64_t kHeadDim = 256;
+  const auto cpu_bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  const torch::Tensor query = torch::zeros({5, kQueryHeads, kHeadDim}, cpu_bf16)
+                                  .to(torch::kPrivateUse1);
+  const torch::Tensor key =
+      torch::zeros({5, kKvHeads, kHeadDim}, cpu_bf16).to(torch::kPrivateUse1);
+  const torch::Tensor value = torch::tensor({1, 3, 5, 7, 9}, cpu_bf16)
+                                  .view({5, 1, 1})
+                                  .expand({5, kKvHeads, kHeadDim})
+                                  .contiguous()
+                                  .to(torch::kPrivateUse1);
+
+  const auto [actual, softmax_lse] =
+      xllm::kernel::npu::npu_fused_infer_attention(
+          query,
+          key,
+          value,
+          /*atten_mask=*/std::nullopt,
+          /*block_table=*/std::nullopt,
+          /*actual_seq_lengths=*/{2, 5},
+          /*actual_seq_lengths_kv=*/{2, 5},
+          kQueryHeads,
+          kKvHeads,
+          /*scale=*/1.0 / 16.0,
+          /*block_size=*/0,
+          /*sparse_mode=*/0,
+          /*input_layout=*/"TND",
+          /*softmax_lse_flag=*/false,
+          /*is_causal=*/false);
+  const torch::Tensor expected = torch::tensor({2, 2, 7, 7, 7}, cpu_bf16)
+                                     .view({5, 1, 1})
+                                     .expand({5, kQueryHeads, kHeadDim});
+
+  EXPECT_EQ(softmax_lse.numel(), 0);
+  EXPECT_TRUE(torch::equal(actual.cpu(), expected));
+}
+
 TEST_F(NpuXllmOpsTest, Qwen35_27B_TP4_KvCacheCrosses128TokenBoundary) {
   py::gil_scoped_acquire gil;
   if (!is_ascend950_device()) {
@@ -1243,64 +1479,6 @@ TEST_F(NpuXllmOpsTest, Qwen35_27B_TP4_KvCacheCrosses128TokenBoundary) {
              .item<float>();
 }
 
-TEST_F(NpuXllmOpsTest, ModelExecutorUsesExplicitRuntimeBatchLimit) {
-  py::gil_scoped_acquire gil;
-  prepend_python_model_path();
-
-  py::exec(R"PY(
-import torch
-from unittest.mock import patch
-
-from xllm.python.layers.attention import Attention
-from xllm.python.model_executor import executor as executor_module
-
-
-class FakeBackend:
-    def __init__(self, **kwargs):
-        pass
-
-    def bind_kv_caches(self, kv_caches):
-        pass
-
-    def prepare(self, metadata, *, graph_mode=False):
-        pass
-
-    def execute(self, q, k, v, layer):
-        return q
-
-    @property
-    def num_kv_blocks(self):
-        return 0
-
-    @property
-    def page_size(self):
-        return 1
-
-
-class FakeModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.weight = torch.nn.Parameter(
-            torch.zeros(1, device="privateuseone:0")
-        )
-        self.attention = Attention(1, 1, 8, 1.0, 0, 0)
-        self.model = torch.nn.Identity()
-
-
-with patch.object(
-    executor_module, "_create_attention_backend", return_value=FakeBackend()
-):
-    model_executor = executor_module.ModelExecutor(
-        FakeModel(),
-        {"python_graph_backend": "off"},
-        max_seqs_per_batch=3,
-    )
-    assert model_executor._num_attention_layers == 1
-    assert model_executor.decode_graph_runner is None
-    assert model_executor.inductor_runner is None
-)PY");
-}
-
 TEST_F(NpuXllmOpsTest, LightningIndexerOutKeepsBuffersAcrossGraphReplay) {
   py::gil_scoped_acquire gil;
 
@@ -1383,6 +1561,11 @@ torch.npu.synchronize()
 assert graph_result.data_ptr() == indices_address
 assert sparse_indices.data_ptr() == indices_address
 assert sparse_values.data_ptr() == values_address
+actual_indices, actual_values = sparse_indices.clone(), sparse_values.clone()
+run_indexer()
+torch.npu.synchronize()
+torch.testing.assert_close(actual_indices, sparse_indices, rtol=0, atol=0)
+torch.testing.assert_close(actual_values, sparse_values, rtol=0, atol=0)
 )PY");
 }
 

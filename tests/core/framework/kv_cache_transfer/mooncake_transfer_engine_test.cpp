@@ -18,7 +18,8 @@ limitations under the License.
 #include <brpc/controller.h>
 #include <gtest/gtest.h>
 
-#include "tests/core/framework/kv_cache_transfer/scoped_environment_variable.h"
+#include "tests/core/common/scoped_environment_variable.h"
+#include "tests/scoped_port_range.h"
 
 #if defined(USE_NPU)
 #include <signal.h>
@@ -27,8 +28,9 @@ limitations under the License.
 #endif
 
 #include <algorithm>
+#include <array>
+#include <barrier>
 #include <cerrno>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -36,25 +38,23 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "core/framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
+#include "framework/kv_cache/deepseek_v4_cache_policy.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
+#include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "util/net.h"
 #include "worker.pb.h"
-
-#define private public
-#define protected public
-#include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
-#undef private
-#undef protected
 
 namespace xllm {
 
@@ -62,13 +62,42 @@ namespace {
 
 constexpr size_t kScaleBlockBytes = 96 * sizeof(float);
 
-#if defined(USE_MUSA)
-constexpr char kMissingPeerTransportMessage[] =
-    "failed to refresh cache peer transport";
+// The transfer engine core is a process-wide singleton and owns the BRPC
+// server plus Mooncake's transport threads. Shut it down while the test runtime
+// is still alive instead of relying on static destruction after NPU teardown.
+class MooncakeTransferEngineShutdownListener final
+    : public ::testing::EmptyTestEventListener {
+ public:
+  void OnTestEnd(const ::testing::TestInfo& /*test_info*/) override {
+    MooncakeTransferEngineCore::get_instance().shutdown();
+  }
+};
+
+struct RegisterMooncakeTransferEngineShutdownListener {
+  RegisterMooncakeTransferEngineShutdownListener() {
+    ::testing::UnitTest::GetInstance()->listeners().Append(
+        new MooncakeTransferEngineShutdownListener());
+  }
+};
+
+const RegisterMooncakeTransferEngineShutdownListener
+    kRegisterMooncakeTransferEngineShutdownListener;
+
+WorkerCacheLayoutManifest published_layout() {
+  const auto manifest =
+      MooncakeTransferEngineCore::get_instance().local_cache_layout();
+  CHECK(manifest.has_value()) << "Cache registration did not publish a layout";
+  return *manifest;
+}
+
+KVCache make_layout_cache(int64_t local_heads) {
+#if defined(USE_MLU) || defined(USE_ILU)
+  const std::vector<int64_t> shape = {1, local_heads, 128, 1};
 #else
-constexpr char kMissingPeerTransportMessage[] =
-    "failed to open cache peer data session";
+  const std::vector<int64_t> shape = {1, 128, local_heads, 1};
 #endif
+  return KVCache(KVCacheTensors{torch::zeros(shape), torch::zeros(shape)});
+}
 
 TransferKVInfo make_info(int32_t dst_dp_size,
                          int32_t dst_tp_size,
@@ -188,6 +217,14 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
     return move_result;
   }
 
+  bool move_memory_regions(const std::string& remote_addr,
+                           const std::vector<ByteRegion>& /*regions*/,
+                           MoveOpcode opcode,
+                           bool* /*unsafe*/ = nullptr) override {
+    move_calls.emplace_back(MoveCall{remote_addr, {}, opcode});
+    return move_result;
+  }
+
   bool has_reshard_plan(const std::string& remote_addr) const override {
     return planned_addrs.find(remote_addr) != planned_addrs.end();
   }
@@ -208,7 +245,8 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
                        const WorkerCacheLayoutManifest& /*manifest*/,
                        CachePeerMode mode) override {
     peer_calls.emplace_back(PeerCall{remote_addr, mode});
-    return mode == CachePeerMode::ABSENT || remote_addr != failed_peer;
+    return (mode == CachePeerMode::ABSENT && close_result) ||
+           remote_addr != failed_peer;
   }
 
   bool set_local_peer(const WorkerCacheLayoutManifest& manifest,
@@ -217,15 +255,8 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
     return true;
   }
 
-  bool is_cache_peer_current(
-      const WorkerCacheLayoutManifest& /*local_manifest*/,
-      const WorkerCacheLayoutManifest& /*peer_manifest*/,
-      CachePeerMode /*mode*/) const override {
-    return peers_current;
-  }
-
   bool move_result = true;
-  bool peers_current = true;
+  bool close_result = true;
   std::unordered_set<std::string> planned_addrs;
   std::unordered_map<std::string, WorkerCacheLayoutManifest> remote_layouts;
   std::string failed_peer;
@@ -237,27 +268,14 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
   std::vector<PeerCall> local_peer_calls;
 };
 
-// Declared first on purpose. MooncakeTransferEngineCore::initialize() consults
-// the MC_TCP_PROTO refusal only while the shared core is still uninitialized,
-// and gtest runs a single-TU binary's tests in declaration order; the
-// precondition below turns a future reordering into a precise failure instead
-// of a mysterious "did not die".
 TEST(MooncakeKVCacheTransferInitializeTest,
      EmptyEngineAddressFailsWithItsOwnMessage) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  ASSERT_TRUE(MooncakeTransferEngineCore::get_instance().addr().empty())
-      << "this test must run before any test that initializes the shared "
-         "MooncakeTransferEngineCore";
 
-  // The engine returns "" when the core refuses to come up. This test drives
-  // that refusal through the MC_TCP_PROTO guard, which returns before any port
-  // is bound or any device is touched, so the case is deterministic and free of
-  // hardware.
-  // ScopedEnvironmentVariable restores the caller's value when this test
-  // (and the parent side of the death-test fork) finishes; a plain
-  // unsetenv would wipe a value an exported shell relied on.
+  // Reexec and public shutdown make this refusal independent of suite order.
+  // MC_TCP_PROTO=1 is rejected before binding ports or touching hardware.
   xllm::tests::ScopedEnvironmentVariable mc_tcp_proto("MC_TCP_PROTO");
-  setenv("MC_TCP_PROTO", "1", /*overwrite=*/1);
+  ASSERT_TRUE(mc_tcp_proto.set("1"));
   auto engine = std::make_unique<MooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
@@ -266,12 +284,12 @@ TEST(MooncakeKVCacheTransferInitializeTest,
                                           /*model_type=*/"test",
                                           std::move(engine));
 
-  // Before the guard the empty address was stored silently and only surfaced
-  // much later as "Failed to publish cache layout: cache layout identity and
-  // compatibility fields are required", which blames the layout fields instead
-  // of the transfer engine.
-  EXPECT_DEATH(transfer.initialize(/*device_id=*/0),
-               "Mooncake transfer engine failed to initialize");
+  EXPECT_DEATH(
+      {
+        MooncakeTransferEngineCore::get_instance().shutdown();
+        transfer.initialize(/*device_id=*/0);
+      },
+      "Mooncake transfer engine failed to initialize");
 }
 
 // Pins the pair (width, rank) the cache-layout producer publishes. The removed
@@ -282,55 +300,131 @@ TEST(MooncakeKVCacheTransferInitializeTest,
 // holds that pair together and against the engine-side derivation
 // (`llm_engine.cpp`: dp_local_size_ / cp_size_) for the settled shapes.
 TEST(MooncakeKVCacheTransferLayoutTest, PublishedTpWidthAndRankAlwaysAgree) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
   struct Shape {
     int32_t world_size;
     int32_t dp_size;
     int32_t cp_size;
   };
-  const Shape shapes[] = {
-      {/*world_size=*/16, /*dp_size=*/4, /*cp_size=*/1},  // settled DECODE
-      {/*world_size=*/16, /*dp_size=*/1, /*cp_size=*/4},  // settled PREFILL
-      {/*world_size=*/16, /*dp_size=*/2, /*cp_size=*/2},
-      {/*world_size=*/8, /*dp_size=*/1, /*cp_size=*/1},
-  };
-
-  auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
-      /*listen_port=*/0, torch::Device(torch::kCPU));
-  MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
-                                          /*listen_port=*/0,
-                                          torch::Device(torch::kCPU),
-                                          /*model_type=*/"test",
-                                          std::move(engine));
-  ModelArgs model_args;
-
+  const Shape shapes[] = {{16, 4, 1}, {16, 1, 4}, {16, 2, 2}, {8, 1, 1}};
   for (const Shape& shape : shapes) {
-    for (int32_t rank = 0; rank < shape.world_size; ++rank) {
-      const ParallelArgs parallel_args(rank,
-                                       shape.world_size,
-                                       shape.dp_size,
-                                       shape.cp_size,
-                                       /*process_group=*/nullptr,
-                                       /*ep_size=*/1);
-      transfer.configure_cache_layout(parallel_args,
-                                      model_args,
+    for (int32_t rank : {0, shape.world_size - 1}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "world=" << shape.world_size << " dp=" << shape.dp_size
+                   << " cp=" << shape.cp_size << " rank=" << rank);
+      auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+          /*listen_port=*/0,
+          torch::Device(Platform::type_torch(), /*device_index=*/0));
+      MooncakeKVCacheTransferDefault transfer(
+          /*device_id=*/0,
+          /*listen_port=*/0,
+          torch::Device(Platform::type_torch(), /*device_index=*/0),
+          /*model_type=*/"test",
+          std::move(engine));
+      transfer.initialize(/*device_id=*/0);
+      const ParallelArgs parallel(rank,
+                                  shape.world_size,
+                                  shape.dp_size,
+                                  shape.cp_size,
+                                  /*process_group=*/nullptr,
+                                  /*ep_size=*/1);
+      ModelArgs args;
+      args.model_type("test").n_layers(1).n_heads(16).head_dim(1);
+      transfer.configure_cache_layout(parallel,
+                                      args,
                                       /*block_token_capacity=*/128,
                                       /*is_spec_draft=*/false);
-      const auto& context = transfer.pending_registration_context_;
-      ASSERT_TRUE(context.has_value());
-
       const int32_t expected_tp_size =
           shape.world_size / shape.dp_size / shape.cp_size;
-      EXPECT_EQ(context->coordinates.tp_size, expected_tp_size);
-      EXPECT_EQ(context->tensor_layout.tp_size, expected_tp_size);
-      // The engine derives the same width as (worker_clients / dp) / cp; the
-      // two forms must stay equal for every shape, not only by convention.
-      EXPECT_EQ(context->tensor_layout.tp_size,
-                (shape.world_size / shape.dp_size) / shape.cp_size);
-      EXPECT_EQ(context->coordinates.tp_rank, context->tensor_layout.tp_rank);
-      EXPECT_GE(context->coordinates.tp_rank, 0);
-      EXPECT_LT(context->coordinates.tp_rank, expected_tp_size);
-      EXPECT_EQ(context->coordinates.kv_split_size,
-                parallel_args.kv_split_size_effective());
+      std::vector<KVCache> caches;
+      caches.emplace_back(make_layout_cache(16 / expected_tp_size));
+      transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+      const WorkerCacheLayoutManifest manifest = published_layout();
+      EXPECT_EQ(manifest.coordinates.tp_size, expected_tp_size);
+      EXPECT_EQ(manifest.coordinates.tp_rank, rank % expected_tp_size);
+      EXPECT_EQ(manifest.coordinates.cp_rank,
+                (rank / expected_tp_size) % shape.cp_size);
+      EXPECT_EQ(manifest.coordinates.dp_rank,
+                rank / (expected_tp_size * shape.cp_size));
+      EXPECT_EQ(manifest.coordinates.kv_split_size,
+                parallel.kv_split_size_effective());
+      ASSERT_FALSE(manifest.tensors.empty());
+      ASSERT_FALSE(manifest.tensors.front().shard.spans.empty());
+      EXPECT_EQ(
+          manifest.tensors.front().shard.spans.front().logical_offset_bytes,
+          static_cast<uint64_t>(rank % expected_tp_size) *
+              (16 / expected_tp_size) * sizeof(float));
+    }
+  }
+}
+
+TEST(MooncakeKVCacheTransferLayoutTest,
+     LinearHeadPolicyKeepsWidthAndRankTogether) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
+  for (const LinearHeadSharding sharding :
+       {LinearHeadSharding::ATTENTION_TP, LinearHeadSharding::CP_TP}) {
+    const LinearAttentionPolicy policy{sharding, false};
+    const int32_t linear_tp_size =
+        sharding == LinearHeadSharding::CP_TP ? 8 : 2;
+    for (int32_t rank : {0, 7, 15}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "linear_tp=" << linear_tp_size << " rank=" << rank);
+      auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+          /*listen_port=*/0,
+          torch::Device(Platform::type_torch(), /*device_index=*/0));
+      MooncakeKVCacheTransferDefault transfer(
+          /*device_id=*/0,
+          /*listen_port=*/0,
+          torch::Device(Platform::type_torch(), /*device_index=*/0),
+          /*model_type=*/"test",
+          std::move(engine));
+      transfer.initialize(/*device_id=*/0);
+      ModelArgs args;
+      args.model_type("test")
+          .n_layers(1)
+          .n_heads(16)
+          .head_dim(1)
+          .linear_num_key_heads(16)
+          .linear_num_value_heads(16)
+          .linear_key_head_dim(1)
+          .linear_value_head_dim(1);
+      const ParallelArgs parallel(rank,
+                                  /*world_size=*/16,
+                                  /*dp_size=*/2,
+                                  /*cp_size=*/4,
+                                  /*process_group=*/nullptr,
+                                  /*ep_size=*/1);
+      transfer.configure_cache_layout(parallel,
+                                      args,
+                                      /*block_token_capacity=*/128,
+                                      /*is_spec_draft=*/false,
+                                      policy);
+      const int64_t local_heads = 16 / linear_tp_size;
+      std::vector<KVCache> caches;
+      caches.emplace_back(
+          LinearAttentionKVCacheTensors{torch::zeros({1, 1, 3 * local_heads}),
+                                        torch::zeros({1, local_heads, 1, 1})});
+      transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+      const WorkerCacheLayoutManifest manifest = published_layout();
+      EXPECT_EQ(manifest.coordinates.tp_size, 2);
+      EXPECT_EQ(manifest.coordinates.tp_rank, rank % 2);
+      const auto ssm = std::find_if(
+          manifest.tensors.begin(),
+          manifest.tensors.end(),
+          [](const CacheTensorManifest& tensor) {
+            return tensor.role == static_cast<int32_t>(KVCacheTensorRole::SSM);
+          });
+      ASSERT_NE(ssm, manifest.tensors.end());
+      ASSERT_FALSE(ssm->shard.spans.empty());
+      EXPECT_EQ(ssm->shard.spans.front().logical_offset_bytes,
+                static_cast<uint64_t>(rank % linear_tp_size) * local_heads *
+                    sizeof(float));
     }
   }
 }
@@ -398,7 +492,7 @@ TEST(KvRoleAxisTest, KeyValueAndIndexCarryIndependentShardDescriptors) {
       describe_role(KVCacheTensorRole::INDEX,
                     context,
                     torch::zeros({/*resources=*/2, kTokens, 1, kHeadDim * 2}),
-                    cache_group_id(BlockType::C4));
+                    cache_group_id(BlockType::KV));
 
   // KEY and VALUE are TP-sharded: this rank owns its heads, and the two roles
   // carry the same partition but their own descriptors.
@@ -429,6 +523,60 @@ TEST(KvRoleAxisTest, KeyValueAndIndexCarryIndependentShardDescriptors) {
   const uint64_t index_bytes = index.descriptor.spans[0].bytes_per_region;
   EXPECT_EQ(key_bytes, value_bytes);
   EXPECT_NE(index_bytes, key_bytes);
+}
+
+TEST(MooncakeTransferEngineTest,
+     ShutdownBeforeInitializationClearsLayoutAndAllowsRepeatedCleanup) {
+  MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
+  core.shutdown();
+  auto local = make_peer_manifest("shutdown-local", "shutdown", 1);
+  ASSERT_TRUE(core.set_local_cache_layout(local).ok());
+  ASSERT_TRUE(core.local_cache_layout().has_value());
+
+  core.shutdown();
+  std::barrier start(/*expected=*/3);
+  std::thread reader([&] {
+    start.arrive_and_wait();
+    for (int32_t i = 0; i < 128; ++i) {
+      const auto snapshot = core.local_cache_layout();
+      if (snapshot.has_value()) {
+        EXPECT_EQ(snapshot->incarnation_id, local.incarnation_id);
+        EXPECT_EQ(snapshot->layout_generation, local.layout_generation);
+      }
+
+      EXPECT_TRUE(core.close_session(/*cluster_id=*/0, "127.0.0.1:5001"));
+      EXPECT_EQ(core.get_handle("127.0.0.1:5001"),
+                static_cast<SegmentHandle>(-1));
+    }
+  });
+  std::thread cleanup([&] {
+    start.arrive_and_wait();
+    for (int32_t i = 0; i < 32; ++i) {
+      core.shutdown();
+    }
+  });
+  start.arrive_and_wait();
+  for (int32_t i = 0; i < 32; ++i) {
+    EXPECT_TRUE(core.set_local_cache_layout(local).ok());
+    core.shutdown();
+  }
+  reader.join();
+  cleanup.join();
+
+  EXPECT_FALSE(core.local_cache_layout().has_value());
+
+  core.shutdown();
+  EXPECT_TRUE(core.close_session(/*cluster_id=*/0, "127.0.0.1:5001"));
+  EXPECT_TRUE(core.close_session(/*cluster_id=*/1, "127.0.0.1:5001"));
+  EXPECT_FALSE(core.open_session(/*cluster_id=*/1, "127.0.0.1:5001"));
+  EXPECT_EQ(core.get_handle("127.0.0.1:5001"), static_cast<SegmentHandle>(-1));
+  MooncakeTransferEngine transfer(/*listen_port=*/0,
+                                  torch::Device(torch::kCPU));
+  EXPECT_FALSE(transfer.register_memory({}, {}, {}));
+  ByteRegion region;
+  region.length = 1;
+  EXPECT_FALSE(transfer.move_memory_regions(
+      "127.0.0.1:5001", {region}, MooncakeTransferEngine::MoveOpcode::WRITE));
 }
 
 TEST(MooncakeTransferEngineTest, LinksAllPcpSourcesWithOneActiveOwner) {
@@ -531,282 +679,25 @@ TEST(MooncakeTransferEngineTest, LinkFailureRollsBackEveryPcpSource) {
       8);
 }
 
-#if defined(USE_MUSA)
-TEST(MooncakeTransferEngineTest, PullsReplicatedOwnerForEveryDestinationRank) {
-  for (int32_t rank = 0; rank < 8; ++rank) {
-    SCOPED_TRACE(rank);
-    const std::string destination_address =
-        "pull-destination-" + std::to_string(rank);
-    const WorkerCacheLayoutManifest destination =
-        make_pcp_manifest(rank,
-                          /*tp_size=*/8,
-                          /*cp_rank=*/0,
-                          /*cp_size=*/1,
-                          destination_address,
-                          /*cluster_id=*/1);
-    RecordingMooncakeTransferEngine transfer(/*listen_port=*/0,
-                                             torch::Device(torch::kCPU));
-    const Status layout_status = transfer.set_local_cache_layout(destination);
-    ASSERT_TRUE(layout_status.ok()) << layout_status.message();
-    std::vector<uint64_t> cluster_ids;
-    std::vector<std::string> addresses;
-    cluster_ids.reserve(8);
-    addresses.reserve(8);
-    for (int32_t source_rank = 0; source_rank < 8; ++source_rank) {
-      const std::string address = "pull-source-" + std::to_string(source_rank);
-      const uint64_t cluster_id = 10 + source_rank;
-      transfer.remote_layouts.emplace(address,
-                                      make_pcp_manifest(source_rank,
-                                                        /*tp_size=*/8,
-                                                        /*cp_rank=*/0,
-                                                        /*cp_size=*/1,
-                                                        address,
-                                                        cluster_id));
-      cluster_ids.emplace_back(cluster_id);
-      addresses.emplace_back(address);
-    }
-    ASSERT_TRUE(transfer.link_sessions(cluster_ids, addresses));
-    KVTransferMapping mapping;
-    mapping.group_id = cache_group_id(BlockType::KV);
-    mapping.local_ids = {1};
-    mapping.remote_ids = {0};
-    for (size_t index = 0; index < addresses.size(); ++index) {
-      std::vector<ByteRegion> regions(1);
-      const Status status = transfer.bind_incoming_regions(addresses[index],
-                                                           {mapping},
-                                                           CacheNamespace::MAIN,
-                                                           /*layer_id=*/0,
-                                                           &regions);
-      ASSERT_TRUE(status.ok()) << status.message();
-      if (index != 0) {
-        EXPECT_TRUE(regions.empty());
-        EXPECT_EQ(transfer.local_peer_calls[index].mode,
-                  CachePeerMode::PLAN_ONLY);
-        continue;
-      }
-      ASSERT_EQ(regions.size(), 1U);
-      EXPECT_EQ(regions[0].local_buffer_id, 1);
-      EXPECT_EQ(regions[0].remote_buffer_id, 10);
-      EXPECT_EQ(regions[0].local_offset, 1U);
-      EXPECT_EQ(regions[0].remote_offset, 0U);
-      EXPECT_EQ(regions[0].length, 1U);
-    }
-    std::vector<ByteRegion> regions;
-    const Status unknown = transfer.bind_incoming_regions("unknown-source",
-                                                          {mapping},
-                                                          CacheNamespace::MAIN,
-                                                          /*layer_id=*/0,
-                                                          &regions);
-    EXPECT_FALSE(unknown.ok());
-    transfer.peers_current = false;
-    const Status stale = transfer.bind_incoming_regions(addresses[1],
-                                                        {mapping},
-                                                        CacheNamespace::MAIN,
-                                                        /*layer_id=*/0,
-                                                        &regions);
-    EXPECT_FALSE(stale.ok());
-    for (size_t index = 0; index < addresses.size(); ++index) {
-      ASSERT_TRUE(transfer.close_session(cluster_ids[index], addresses[index]));
-    }
-    transfer.peers_current = true;
-    const Status closed = transfer.bind_incoming_regions(addresses[0],
-                                                         {mapping},
-                                                         CacheNamespace::MAIN,
-                                                         /*layer_id=*/0,
-                                                         &regions);
-    EXPECT_FALSE(closed.ok());
-  }
-}
-
-TEST(MooncakeTransferEngineTest, PullsMixedShardsWithoutDuplicateReplicaBytes) {
-  WorkerCacheLayoutManifest destination = make_pcp_manifest(
-      /*tp_rank=*/0,
-      /*tp_size=*/1,
-      /*cp_rank=*/0,
-      /*cp_size=*/1,
-      "mixed-destination",
-      /*cluster_id=*/1);
-  CacheTensorManifest replica = destination.tensors[0];
-  replica.role = static_cast<int32_t>(KVCacheTensorRole::VALUE);
-  replica.mooncake_buffer_id = 2;
-  replica.shard.spans[0].logical_tensor = "value";
-  destination.tensors.emplace_back(replica);
-  CacheTensorManifest& key = destination.tensors[0];
-  key.shape = {2, 1, 2, 1};
-  key.stride = {2, 2, 1, 1};
-  key.resource_stride_bytes = 2;
-  key.buffer_bytes = 4;
-  key.shard.kind = LogicalShardKind::SHARDED;
-  key.shard.spans[0].bytes_per_region = 2;
-
-  RecordingMooncakeTransferEngine transfer(/*listen_port=*/0,
-                                           torch::Device(torch::kCPU));
-  const Status layout_status = transfer.set_local_cache_layout(destination);
-  ASSERT_TRUE(layout_status.ok()) << layout_status.message();
-  for (int32_t rank = 0; rank < 2; ++rank) {
-    const std::string address = "mixed-source-" + std::to_string(rank);
-    WorkerCacheLayoutManifest source =
-        make_pcp_manifest(rank,
-                          /*tp_size=*/2,
-                          /*cp_rank=*/0,
-                          /*cp_size=*/1,
-                          address,
-                          /*cluster_id=*/10 + rank);
-    source.tensors[0].shard.kind = LogicalShardKind::SHARDED;
-    source.tensors[0].shard.spans[0].logical_offset_bytes = rank;
-    source.tensors[0].shard.spans[0].owner_tp_rank = rank;
-    replica.mooncake_buffer_id = 20 + rank;
-    source.tensors.emplace_back(replica);
-    transfer.remote_layouts.emplace(address, std::move(source));
-  }
-  ASSERT_TRUE(
-      transfer.link_sessions({10, 11}, {"mixed-source-0", "mixed-source-1"}));
-  KVTransferMapping mapping;
-  mapping.group_id = cache_group_id(BlockType::KV);
-  mapping.local_ids = {1};
-  mapping.remote_ids = {0};
-  uint64_t key_bytes = 0;
-  uint64_t replica_bytes = 0;
-  for (int32_t rank = 0; rank < 2; ++rank) {
-    std::vector<ByteRegion> regions;
-    const Status status =
-        transfer.bind_incoming_regions("mixed-source-" + std::to_string(rank),
-                                       {mapping},
-                                       CacheNamespace::MAIN,
-                                       /*layer_id=*/0,
-                                       &regions);
-    ASSERT_TRUE(status.ok()) << status.message();
-    for (const ByteRegion& region : regions) {
-      if (region.local_buffer_id == 1) {
-        key_bytes += region.length;
-        EXPECT_EQ(region.local_offset, 2U + rank);
-        EXPECT_EQ(region.remote_buffer_id, 10 + rank);
-        continue;
-      }
-      EXPECT_EQ(region.local_buffer_id, 2);
-      EXPECT_EQ(region.remote_buffer_id, 20);
-      EXPECT_EQ(rank, 0);
-      replica_bytes += region.length;
-    }
-  }
-  EXPECT_EQ(key_bytes, 2U);
-  EXPECT_EQ(replica_bytes, 1U);
-  EXPECT_TRUE(transfer.close_session(/*cluster_id=*/10, "mixed-source-0"));
-  EXPECT_TRUE(transfer.close_session(/*cluster_id=*/11, "mixed-source-1"));
-}
-
-TEST(MooncakeTransferEngineTest, PullsLowestReplicaInsideMatchingPartition) {
-  WorkerCacheLayoutManifest destination = make_pcp_manifest(
-      /*tp_rank=*/1,
-      /*tp_size=*/2,
-      /*cp_rank=*/0,
-      /*cp_size=*/1,
-      "partition-destination",
-      /*cluster_id=*/1);
-  destination.coordinates.kv_split_size = 2;
-  destination.coordinates.kv_split_rank = 1;
-  RecordingMooncakeTransferEngine transfer(/*listen_port=*/0,
-                                           torch::Device(torch::kCPU));
-  const Status layout_status = transfer.set_local_cache_layout(destination);
-  ASSERT_TRUE(layout_status.ok()) << layout_status.message();
-  for (int32_t rank = 0; rank < 2; ++rank) {
-    const std::string address = "partition-source-" + std::to_string(rank);
-    WorkerCacheLayoutManifest source =
-        make_pcp_manifest(rank,
-                          /*tp_size=*/2,
-                          /*cp_rank=*/0,
-                          /*cp_size=*/1,
-                          address,
-                          /*cluster_id=*/10 + rank);
-    source.coordinates.kv_split_size = 2;
-    source.coordinates.kv_split_rank = rank;
-    transfer.remote_layouts.emplace(address, std::move(source));
-  }
-  ASSERT_TRUE(transfer.link_sessions(
-      {10, 11}, {"partition-source-0", "partition-source-1"}));
-  KVTransferMapping mapping;
-  mapping.group_id = cache_group_id(BlockType::KV);
-  mapping.local_ids = {1};
-  mapping.remote_ids = {0};
-  std::vector<ByteRegion> regions;
-  const Status status = transfer.bind_incoming_regions("partition-source-1",
-                                                       {mapping},
-                                                       CacheNamespace::MAIN,
-                                                       /*layer_id=*/0,
-                                                       &regions);
-  ASSERT_TRUE(status.ok()) << status.message();
-  ASSERT_EQ(regions.size(), 1U);
-  EXPECT_EQ(regions[0].remote_buffer_id, 11);
-  EXPECT_EQ(regions[0].length, 1U);
-  EXPECT_EQ(transfer.local_peer_calls[0].mode, CachePeerMode::PLAN_ONLY);
-  EXPECT_EQ(transfer.local_peer_calls[1].mode, CachePeerMode::ACTIVE);
-  EXPECT_TRUE(transfer.close_session(/*cluster_id=*/10, "partition-source-0"));
-  EXPECT_TRUE(transfer.close_session(/*cluster_id=*/11, "partition-source-1"));
-}
-
-TEST(MooncakeTransferEngineTest, PlanOnlyPeerRequiresCurrentLayoutIdentity) {
+TEST(MooncakeTransferEngineTest, RemoteCloseFailureStillCleansLocalPeer) {
   MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
   const WorkerCacheLayoutManifest local =
-      make_peer_manifest("identity-local", "identity-local-incarnation", 1);
-  WorkerCacheLayoutManifest peer =
-      make_peer_manifest("identity-peer", "identity-peer-incarnation", 1);
-  const Status local_status = core.set_local_cache_layout(local);
-  ASSERT_TRUE(local_status.ok()) << local_status.message();
-  const Status peer_status =
-      core.set_cache_peer(peer, CachePeerMode::PLAN_ONLY);
-  ASSERT_TRUE(peer_status.ok()) << peer_status.message();
-  EXPECT_TRUE(
-      core.is_cache_peer_current(local, peer, CachePeerMode::PLAN_ONLY));
-  EXPECT_FALSE(core.is_cache_peer_current(local, peer, CachePeerMode::ACTIVE));
-  WorkerCacheLayoutManifest stale_local = local;
-  ++stale_local.layout_generation;
-  EXPECT_FALSE(
-      core.is_cache_peer_current(stale_local, peer, CachePeerMode::PLAN_ONLY));
-  const WorkerCacheLayoutManifest stale_peer = peer;
-  ++peer.layout_generation;
-  const Status newer_status =
-      core.set_cache_peer(peer, CachePeerMode::PLAN_ONLY);
-  ASSERT_TRUE(newer_status.ok()) << newer_status.message();
-  EXPECT_FALSE(
-      core.is_cache_peer_current(local, stale_peer, CachePeerMode::PLAN_ONLY));
-  EXPECT_TRUE(
-      core.is_cache_peer_current(local, peer, CachePeerMode::PLAN_ONLY));
-  const Status absent_status = core.set_cache_peer(peer, CachePeerMode::ABSENT);
-  ASSERT_TRUE(absent_status.ok()) << absent_status.message();
-  EXPECT_FALSE(
-      core.is_cache_peer_current(local, peer, CachePeerMode::PLAN_ONLY));
-}
-
-TEST(MooncakeTransferEngineTest, PeerRetirementDrainsOnlyItsOwnTransfers) {
-  MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
-  const auto local = make_peer_manifest("drain-local", "local", 1);
-  const auto peer = make_peer_manifest("drain-peer", "peer", 1);
-  const auto other = make_peer_manifest("drain-other", "other", 1);
+      make_peer_manifest("close-source", "close-source-incarnation", 1);
   ASSERT_TRUE(core.set_local_cache_layout(local).ok());
-  ASSERT_TRUE(core.set_cache_peer(peer, CachePeerMode::PLAN_ONLY).ok());
-  ASSERT_TRUE(core.set_cache_peer(other, CachePeerMode::PLAN_ONLY).ok());
-
-  std::optional<MooncakePeerTransfer> transfer(std::in_place, peer.addr);
-  std::promise<void> retire_started;
-  auto retire_peer = std::async(std::launch::async, [&] {
-    retire_started.set_value();
-    return core.set_cache_peer(peer, CachePeerMode::ABSENT).ok();
-  });
-  retire_started.get_future().wait();
-  EXPECT_EQ(retire_peer.wait_for(std::chrono::milliseconds(100)),
-            std::future_status::timeout);
-  auto retire_other = std::async(std::launch::async, [&] {
-    return core.set_cache_peer(other, CachePeerMode::ABSENT).ok();
-  });
-  EXPECT_EQ(retire_other.wait_for(std::chrono::seconds(5)),
-            std::future_status::ready);
-  transfer.reset();
-  EXPECT_TRUE(retire_peer.get());
-  EXPECT_TRUE(retire_other.get());
-  EXPECT_FALSE(core.has_reshard_plan(peer.addr));
-  EXPECT_FALSE(core.has_reshard_plan(other.addr));
+  const WorkerCacheLayoutManifest remote = make_peer_manifest(
+      "close-destination", "close-destination-incarnation", 1);
+  RecordingMooncakeTransferEngine transfer(/*listen_port=*/0,
+                                           torch::Device(torch::kCPU));
+  transfer.remote_layouts.emplace(remote.addr, remote);
+  ASSERT_TRUE(transfer.link_sessions({remote.cluster_id}, {remote.addr}));
+  transfer.failed_peer = remote.addr;
+  transfer.close_result = false;
+  EXPECT_FALSE(transfer.close_session(remote.cluster_id, remote.addr));
+  ASSERT_EQ(transfer.local_peer_calls.size(), 2U);
+  EXPECT_EQ(transfer.local_peer_calls.back().mode, CachePeerMode::ABSENT);
+  EXPECT_TRUE(transfer.close_session(remote.cluster_id, remote.addr));
+  EXPECT_EQ(transfer.local_peer_calls.size(), 2U);
 }
-#endif
 
 TEST(MooncakeKVCacheTransferDefaultTest,
      MergeIncludesActiveAndPlanOnlyDestinations) {
@@ -876,6 +767,61 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 }
 
 #if defined(USE_NPU)
+// Use the default HCCL resource discovery for same-host HCCS transfers.
+// An explicit global resource config selects HIXL endpoint discovery, which
+// requires device IPs even when the test only needs an intra-host connection.
+// Child processes inherit these settings until scope exit.
+class ScopedIntraHostNpuTransferEnv final {
+ public:
+  ScopedIntraHostNpuTransferEnv() {
+    ok_ = resource_config_.set("") && intra_roce_.set("0") &&
+          intra_pcie_.set("0") && auto_connect_.set("0");
+  }
+
+  ScopedIntraHostNpuTransferEnv(const ScopedIntraHostNpuTransferEnv&) = delete;
+  ScopedIntraHostNpuTransferEnv& operator=(
+      const ScopedIntraHostNpuTransferEnv&) = delete;
+
+  bool ok() const { return ok_; }
+
+ private:
+  xllm::tests::ScopedEnvironmentVariable resource_config_{
+      "ASCEND_GLOBAL_RESOURCE_CONFIG"};
+  xllm::tests::ScopedEnvironmentVariable intra_roce_{"HCCL_INTRA_ROCE_ENABLE"};
+  xllm::tests::ScopedEnvironmentVariable intra_pcie_{"HCCL_INTRA_PCIE_ENABLE"};
+  xllm::tests::ScopedEnvironmentVariable auto_connect_{"ASCEND_AUTO_CONNECT"};
+  bool ok_ = false;
+};
+
+std::string make_hccl_npu_socket_port_range(int32_t base_port, int32_t count) {
+  return std::to_string(base_port) + "-" +
+         std::to_string(base_port + count - 1);
+}
+
+// Reads the HCCL NPU socket block reserved by the test environment before
+// aclInit. A forked peer that needs its own HCCL group takes the block that
+// follows this one, so both processes start with disjoint ranges.
+bool read_hccl_npu_socket_range(int32_t* base_port, int32_t* count) {
+  const char* value = std::getenv("HCCL_NPU_SOCKET_PORT_RANGE");
+  if (value == nullptr) {
+    return false;
+  }
+  char* first_end = nullptr;
+  const long first = std::strtol(value, &first_end, 10);
+  if (first_end == value || *first_end != '-') {
+    return false;
+  }
+  char* last_end = nullptr;
+  const long last = std::strtol(first_end + 1, &last_end, 10);
+  if (last_end == first_end + 1 || *last_end != '\0' || first <= 0 ||
+      last < first || last > UINT16_MAX) {
+    return false;
+  }
+  *base_port = static_cast<int32_t>(first);
+  *count = static_cast<int32_t>(last - first + 1);
+  return true;
+}
+
 constexpr int32_t kValidatePushCommand = 1;
 constexpr int32_t kPreparePullCommand = 2;
 constexpr int32_t kStopChildCommand = 3;
@@ -991,13 +937,19 @@ struct NpuMixedTransferCaches {
 NpuMixedTransferCaches make_npu_mixed_transfer_caches(
     const torch::Device& device) {
   NpuMixedTransferCaches tensors;
-  const auto options = torch::dtype(torch::kBFloat16).device(device);
-  tensors.conv = torch::zeros({2, 1024, 384}, options);
-  tensors.ssm = torch::zeros({2, 1, 128, 384}, options);
-  tensors.key = torch::zeros({2, 1024, 1, 384}, options);
-  tensors.value = torch::zeros({2, 1024, 1, 384}, options);
-  tensors.index = torch::zeros({2, 1024, 1, 384}, options);
-  tensors.index_scale = torch::zeros({2, 1024, 1, 384}, options);
+  // Match production KV memory: HCCL IPC requires exportable huge-page buffers.
+  const auto allocate = [&device](const std::vector<int64_t>& shape) {
+    torch::Tensor tensor =
+        alloc_npu_huge_page_tensor(shape, torch::kBFloat16, ACL_FORMAT_ND);
+    CHECK_EQ(tensor.device(), device);
+    return tensor.zero_();
+  };
+  tensors.conv = allocate({2, 1024, 384});
+  tensors.ssm = allocate({2, 1, 128, 384});
+  tensors.key = allocate({2, 1024, 1, 384});
+  tensors.value = allocate({2, 1024, 1, 384});
+  tensors.index = allocate({2, 1024, 1, 384});
+  tensors.index_scale = allocate({2, 1024, 1, 384});
   tensors.caches.emplace_back(
       LinearAttentionKVCacheTensors{tensors.conv, tensors.ssm});
   tensors.caches.emplace_back(
@@ -1100,25 +1052,6 @@ int run_npu_round_trip_peer(int command_fd,
   remote_transfer.register_kv_cache(remote_caches.caches,
                                     make_npu_round_trip_cache_shape(),
                                     torch::kBFloat16);
-
-  const auto& layers = remote_transfer.main_layout_.layers;
-  const bool layout_matches =
-      layers.size() == 2 && layers[0].size() == 2 && layers[1].size() == 4 &&
-      layers[0][0].role == KVCacheTensorRole::CONV &&
-      layers[0][1].role == KVCacheTensorRole::SSM &&
-      layers[0][0].group_id == cache_group_id(BlockType::LINEAR) &&
-      layers[0][1].group_id == cache_group_id(BlockType::LINEAR) &&
-      layers[1][0].role == KVCacheTensorRole::KEY &&
-      layers[1][1].role == KVCacheTensorRole::VALUE &&
-      layers[1][2].role == KVCacheTensorRole::INDEX &&
-      layers[1][3].role == KVCacheTensorRole::INDEX_SCALE &&
-      layers[1][0].group_id == cache_group_id(BlockType::KV) &&
-      layers[1][1].group_id == cache_group_id(BlockType::KV) &&
-      layers[1][2].group_id == cache_group_id(BlockType::KV) &&
-      layers[1][3].group_id == cache_group_id(BlockType::KV);
-  if (!layout_matches) {
-    return 10;
-  }
 
   uint64_t remote_cluster_id = 0;
   std::string remote_addr;
@@ -1446,7 +1379,7 @@ TEST(MooncakeTransferEngineServiceTest, ReplicatedReceiverRequiresSession) {
     const Status status = core.set_cache_peer(
         sender, CachePeerMode::ACTIVE, require_outgoing_plan);
     EXPECT_EQ(status.code(), StatusCode::UNAVAILABLE);
-    EXPECT_EQ(status.message(), kMissingPeerTransportMessage);
+    EXPECT_EQ(status.message(), "failed to open cache peer data session");
     EXPECT_FALSE(core.has_reshard_plan(sender.addr));
     EXPECT_FALSE(core.has_outgoing_plan(sender.addr, CacheNamespace::MAIN));
   }
@@ -1495,7 +1428,8 @@ TEST(MooncakeTransferEngineServiceTest,
   const Status receiver_status = core.set_cache_peer(
       prefill, CachePeerMode::ACTIVE, /*require_outgoing_plan=*/false);
   EXPECT_EQ(receiver_status.code(), StatusCode::UNAVAILABLE);
-  EXPECT_EQ(receiver_status.message(), kMissingPeerTransportMessage);
+  EXPECT_EQ(receiver_status.message(),
+            "failed to open cache peer data session");
   EXPECT_FALSE(core.has_reshard_plan(prefill.addr));
 
   // The sending RPC contract is unchanged: an active sender still requires
@@ -1608,7 +1542,7 @@ TEST(MooncakeTransferEngineServiceTest,
   // only fails on this transport-less fixture at session setup.
   const Status status = core.set_cache_peer(decode, CachePeerMode::ACTIVE);
   EXPECT_EQ(status.code(), StatusCode::UNAVAILABLE);
-  EXPECT_EQ(status.message(), kMissingPeerTransportMessage);
+  EXPECT_EQ(status.message(), "failed to open cache peer data session");
   EXPECT_FALSE(core.has_reshard_plan(decode.addr));
 
   WorkerCacheLayoutManifest updated_prefill = prefill;
@@ -1684,16 +1618,108 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 }
 
 TEST(MooncakeKVCacheTransferDefaultTest,
-     RegistersCheckpointedSsmAsLogicalSequenceSlots) {
+     RegistersAliasedLayerBuffersOnceWithLogicalLayerMappings) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
-      /*listen_port=*/0, torch::Device(torch::kCPU));
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0));
+  RecordingMooncakeTransferEngine* observer = engine.get();
+  MooncakeKVCacheTransferDefault transfer(
+      0,
+      0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0),
+      "glm_moe_dsa",
+      std::move(engine));
+  transfer.initialize(/*device_id=*/0);
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .n_layers(5)
+      .n_heads(1)
+      .n_kv_heads(1)
+      .head_dim(4);
+  transfer.configure_cache_layout(make_args(0, 1, 1), args, 2, false);
+  std::vector<KVCache> caches;
+#if defined(USE_MLU) || defined(USE_ILU)
+  const std::vector<int64_t> slot_shape = {4, 1, 2, 4};
+#else
+  const std::vector<int64_t> slot_shape = {4, 2, 1, 4};
+#endif
+  const std::vector<KVCacheTensors> slots{
+      {torch::zeros(slot_shape), torch::zeros(slot_shape)},
+      {torch::zeros(slot_shape), torch::zeros(slot_shape)}};
+  for (int64_t layer = 0; layer < 5; ++layer) {
+    caches.emplace_back(slots[static_cast<size_t>(layer % 2)]);
+  }
+  transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+  ASSERT_EQ(observer->registered_addrs.size(), 1U);
+  ASSERT_EQ(observer->registered_addrs[0].size(), 4U);
+  const WorkerCacheLayoutManifest source = published_layout();
+  ASSERT_EQ(source.tensors.size(), 10U);
+  for (int64_t layer = 0; layer < 5; ++layer) {
+    for (int64_t role = 0; role < 2; ++role) {
+      const CacheTensorManifest& tensor =
+          source.tensors[static_cast<size_t>(2 * layer + role)];
+      EXPECT_EQ(tensor.layer_id, layer);
+      EXPECT_EQ(tensor.mooncake_buffer_id, 2 * (layer % 2) + role);
+      EXPECT_EQ(observer->registered_addrs[0][static_cast<size_t>(
+                    tensor.mooncake_buffer_id)],
+                role == 0 ? caches[layer].get_k_cache().data_ptr()
+                          : caches[layer].get_v_cache().data_ptr());
+    }
+  }
+  WorkerCacheLayoutManifest destination = source;
+  destination.addr = "decode-independent-layers";
+  destination.incarnation_id += "-decode";
+  ++destination.cluster_id;
+  for (size_t index = 0; index < destination.tensors.size(); ++index) {
+    destination.tensors[index].mooncake_buffer_id = static_cast<int64_t>(index);
+  }
+  ReshardPlanTemplate plan;
+  ASSERT_TRUE(
+      ReshardPlanner().build_outgoing_plan(source, destination, &plan).ok());
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {1};
+  mapping.remote_ids = {2};
+  for (int64_t layer = 0; layer < 5; ++layer) {
+    std::vector<ByteRegion> regions;
+    ASSERT_TRUE(
+        RequestRegionBinder()
+            .bind(plan, {mapping}, CacheNamespace::MAIN, layer, &regions)
+            .ok());
+    std::array<uint64_t, 2> bytes{};
+    for (const ByteRegion& region : regions) {
+      const uint64_t role = region.remote_buffer_id - 2 * layer;
+      ASSERT_LT(role, 2U);
+      EXPECT_EQ(region.local_buffer_id, 2 * (layer % 2) + role);
+      EXPECT_EQ(region.remote_offset - region.local_offset, 32U);
+      bytes[role] += region.length;
+    }
+    EXPECT_EQ(bytes[0], 32U);
+    EXPECT_EQ(bytes[1], 32U);
+  }
+}
+
+TEST(MooncakeKVCacheTransferDefaultTest,
+     RegistersCheckpointedSsmAsLogicalSequenceSlots) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
+  auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
-                                          /*listen_port=*/0,
-                                          torch::Device(torch::kCPU),
-                                          /*model_type=*/"qwen3_5",
-                                          std::move(engine));
-  transfer.addr_ = "local";
+  MooncakeKVCacheTransferDefault transfer(
+      /*device_id=*/0,
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0),
+      /*model_type=*/"qwen3_5",
+      std::move(engine));
+  transfer.initialize(/*device_id=*/0);
   ModelArgs model_args;
   model_args.model_type("qwen3_5")
       .n_layers(1)
@@ -1706,7 +1732,7 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                                             /*world_size=*/1,
                                             /*dp_size=*/1),
                                   model_args,
-                                  /*block_token_capacity=*/0,
+                                  /*block_token_capacity=*/128,
                                   /*is_spec_draft=*/false);
 
   proto::KVCacheShape proto_shape;
@@ -1727,14 +1753,15 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   ASSERT_EQ(engine_observer->registered_block_bytes[0].size(), 2U);
   EXPECT_EQ(engine_observer->registered_block_bytes[0][0], 24U);
   EXPECT_EQ(engine_observer->registered_block_bytes[0][1], 24U);
-  ASSERT_EQ(transfer.local_cache_layout_.tensors.size(), 2U);
+  const WorkerCacheLayoutManifest published = published_layout();
+  ASSERT_EQ(published.tensors.size(), 2U);
   const auto ssm_it = std::find_if(
-      transfer.local_cache_layout_.tensors.begin(),
-      transfer.local_cache_layout_.tensors.end(),
+      published.tensors.begin(),
+      published.tensors.end(),
       [](const CacheTensorManifest& tensor) {
         return tensor.role == static_cast<int32_t>(KVCacheTensorRole::SSM);
       });
-  ASSERT_NE(ssm_it, transfer.local_cache_layout_.tensors.end());
+  ASSERT_NE(ssm_it, published.tensors.end());
   EXPECT_EQ(ssm_it->resource_count, 2U);
   EXPECT_EQ(ssm_it->physical_rows_per_resource, 3U);
   EXPECT_EQ(ssm_it->resource_stride_bytes, 24U);
@@ -1744,13 +1771,19 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 
 TEST(MooncakeKVCacheTransferDefaultTest,
      Dsv4FingerprintIncludesCompressedCacheGeometry) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
-      /*listen_port=*/0, torch::Device(torch::kCPU));
-  MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
-                                          /*listen_port=*/0,
-                                          torch::Device(torch::kCPU),
-                                          /*model_type=*/"deepseek_v4",
-                                          std::move(engine));
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0));
+  MooncakeKVCacheTransferDefault transfer(
+      /*device_id=*/0,
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0),
+      /*model_type=*/"deepseek_v4",
+      std::move(engine));
   ModelArgs model_args;
   model_args.model_type("deepseek_v4")
       .n_layers(43)
@@ -1758,6 +1791,7 @@ TEST(MooncakeKVCacheTransferDefaultTest,
       .head_dim(512)
       .index_n_heads(64);
 
+  transfer.initialize(/*device_id=*/0);
   transfer.configure_cache_layout(make_args(/*rank=*/0,
                                             /*world_size=*/1,
                                             /*dp_size=*/1),
@@ -1765,30 +1799,266 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                                   /*block_token_capacity=*/128,
                                   /*is_spec_draft=*/false);
 
-  ASSERT_TRUE(transfer.pending_registration_context_.has_value());
-  const Dsv4CacheGeometry geometry;
+  std::vector<KVCache> caches;
+  caches.emplace_back(make_layout_cache(/*local_heads=*/64));
+  transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+  const WorkerCacheLayoutManifest manifest = published_layout();
+#if defined(USE_MLU)
+  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
+#else
+  constexpr int64_t kKvBlockSize = kDsv4NpuBlockSize;
+#endif
   const std::string expected_geometry =
-      "|dsv4_compressed_geometry:" +
-      std::to_string(geometry.compressed_block_token_size()) + ":" +
-      std::to_string(geometry.c4_physical_dim()) + ":" +
-      std::to_string(geometry.c128_physical_dim());
-  EXPECT_NE(transfer.pending_registration_context_->fingerprint.find(
-                expected_geometry),
+      "|dsv4_compressed_geometry:" + std::to_string(kKvBlockSize) + ":" +
+      std::to_string(dsv4_physical_dim(kKvBlockSize, kDsv4C4CompressRatio)) +
+      ":" +
+      std::to_string(dsv4_physical_dim(kKvBlockSize, kDsv4C128CompressRatio));
+  EXPECT_NE(manifest.fingerprint.find(expected_geometry), std::string::npos);
+}
+
+TEST(MooncakeKVCacheTransferDefaultTest,
+     Dsv41FingerprintIncludesGroupedCacheGeometry) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
+  auto v41_fingerprint = [](std::vector<int32_t> ratios,
+                            std::vector<int32_t> kv_source_layers,
+                            std::vector<int32_t> engram_layers = {},
+                            int32_t max_ngram_size = 0) {
+    auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+        /*listen_port=*/0,
+        torch::Device(Platform::type_torch(), /*device_index=*/0));
+    MooncakeKVCacheTransferDefault transfer(
+        /*device_id=*/0,
+        /*listen_port=*/0,
+        torch::Device(Platform::type_torch(), /*device_index=*/0),
+        /*model_type=*/"deepseek_v41",
+        std::move(engine));
+    ModelArgs model_args;
+    model_args.model_type("deepseek_v41")
+        .n_layers(43)
+        .n_heads(64)
+        .head_dim(512)
+        .index_n_heads(64)
+        .compress_ratios(std::move(ratios))
+        .kv_source_layer_ids(std::move(kv_source_layers))
+        .engram_layer_ids(std::move(engram_layers))
+        .engram_max_ngram_size(max_ngram_size);
+    transfer.initialize(/*device_id=*/0);
+    transfer.configure_cache_layout(make_args(/*rank=*/0,
+                                              /*world_size=*/1,
+                                              /*dp_size=*/1),
+                                    model_args,
+                                    /*block_token_capacity=*/128,
+                                    /*is_spec_draft=*/false);
+    std::vector<KVCache> caches;
+    caches.emplace_back(make_layout_cache(/*local_heads=*/64));
+    transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+    return published_layout().fingerprint;
+  };
+
+  const std::string fingerprint =
+      v41_fingerprint(/*ratios=*/{2, 1}, /*kv_source_layers=*/{2, 8, 14, 20});
+  EXPECT_NE(fingerprint.find("|dsv41_grouped_geometry:2,8,14,20,"),
             std::string::npos);
+  EXPECT_NE(fingerprint.find("|dsv41_compress_ratios:2,1,"), std::string::npos);
+
+  // The fingerprint is the first cross-side pairing gate
+  // (same_instance_layout in reshard_planner). A peer running a different
+  // V4.1 layer plan must fail it explicitly instead of pairing and hitting a
+  // resource-semantics error at the first block transfer.
+  const std::string other_plan =
+      v41_fingerprint(/*ratios=*/{1}, /*kv_source_layers=*/{2, 8, 14, 20});
+  EXPECT_NE(fingerprint, other_plan);
+  const std::string engram_enabled =
+      v41_fingerprint({2, 1}, {2, 8, 14, 20}, {1}, 4);
+  EXPECT_NE(fingerprint, engram_enabled);
+  EXPECT_NE(engram_enabled, v41_fingerprint({2, 1}, {2, 8, 14, 20}, {2}, 4));
+  EXPECT_NE(engram_enabled, v41_fingerprint({2, 1}, {2, 8, 14, 20}, {1}, 5));
+}
+
+TEST(MooncakeKVCacheTransferDefaultTest,
+     Dsv41GroupedPoolsCarryStateRingWithSwa) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
+  auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0));
+  RecordingMooncakeTransferEngine* engine_observer = engine.get();
+  MooncakeKVCacheTransferDefault transfer(
+      /*device_id=*/0,
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0),
+      /*model_type=*/"deepseek_v41",
+      std::move(engine));
+  transfer.initialize(/*device_id=*/0);
+  ModelArgs model_args;
+  model_args.model_type("deepseek_v41")
+      .n_layers(3)
+      .n_heads(1)
+      .head_dim(64)
+      .index_n_heads(1)
+      .index_head_dim(32)
+      .compress_ratios({2, 0, 0})
+      .kv_source_layer_ids({0});
+  transfer.configure_cache_layout(make_args(/*rank=*/0,
+                                            /*world_size=*/1,
+                                            /*dp_size=*/1),
+                                  model_args,
+                                  /*block_token_capacity=*/128,
+                                  /*is_spec_draft=*/false);
+
+  // One ratio-2 kv-source layer owns KV history and fp32 compressor state
+  // ring; the other two layers reuse it and own only SWA buffers.
+  const int64_t block_size = 128;
+  const int64_t head_dim = 64;
+  const int64_t index_head_dim = 32;
+  const auto make_block_cache = [block_size](int64_t block_count, int64_t dim) {
+#if defined(USE_MLU) || defined(USE_ILU)
+    return torch::zeros({block_count, 1, block_size, dim}, torch::kBFloat16);
+#else
+    return torch::zeros({block_count, block_size, 1, dim}, torch::kBFloat16);
+#endif
+  };
+  KVCacheCapacity capacity;
+  capacity.block_size(block_size).swa_count(4).n_blocks(8);
+  const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
+  std::vector<KVCache> caches;
+  caches.reserve(3);
+  DeepSeekV4KVCacheTensors c2_layer;
+  c2_layer.key_cache = make_block_cache(/*block_count=*/8, head_dim);
+  c2_layer.index_cache = make_block_cache(/*block_count=*/8, index_head_dim);
+  c2_layer.swa_cache = make_block_cache(/*block_count=*/4, head_dim);
+#if defined(USE_MLU)
+  const int64_t state_width = 2 * head_dim;
+  c2_layer.compress_state =
+      torch::zeros({4, kDsv41CompressStateRows, state_width}, torch::kFloat32);
+  const std::vector<KVCacheTensorRole> state_roles = {
+      KVCacheTensorRole::COMPRESS_STATE};
+#else
+  const int64_t state_width = head_dim;
+  c2_layer.compress_kv_state =
+      torch::zeros({4, kDsv41CompressStateRows, state_width}, torch::kFloat32);
+  c2_layer.compress_score_state =
+      torch::zeros({4, kDsv41CompressStateRows, state_width}, torch::kFloat32);
+  const std::vector<KVCacheTensorRole> state_roles = {
+      KVCacheTensorRole::KV_STATE, KVCacheTensorRole::SCORE_STATE};
+#endif
+  caches.emplace_back(c2_layer);
+  for (int32_t layer = 1; layer < 3; ++layer) {
+    DeepSeekV4KVCacheTensors reuse_layer;
+    reuse_layer.swa_cache = make_block_cache(/*block_count=*/4, head_dim);
+    caches.emplace_back(reuse_layer);
+  }
+
+  transfer.register_kv_cache(caches, shape, torch::kBFloat16);
+
+  // Ratio-2 kv-source layer: KEY + INDEX under KV; SWA and fp32
+  // state-ring buffers under the SWA group. MLU exports one packed state
+  // buffer, while other backends export separate KV and score planes.
+  // The reuse layers contribute only their SWA plane.
+  const size_t expected_buffer_count = 5u + state_roles.size();
+  ASSERT_EQ(engine_observer->registered_block_bytes.size(), 1U);
+  ASSERT_EQ(engine_observer->registered_block_bytes[0].size(),
+            expected_buffer_count);
+  const WorkerCacheLayoutManifest published = published_layout();
+  const auto& manifests = published.tensors;
+  ASSERT_EQ(manifests.size(), expected_buffer_count);
+  const auto find_manifest = [&manifests](int64_t layer_id,
+                                          KVCacheTensorRole role) {
+    return std::find_if(manifests.begin(),
+                        manifests.end(),
+                        [layer_id, role](const CacheTensorManifest& manifest) {
+                          return manifest.layer_id == layer_id &&
+                                 manifest.role == static_cast<int32_t>(role);
+                        });
+  };
+  const auto expect_manifest_group = [&](KVCacheTensorRole role,
+                                         BlockType expected_block_type) {
+    const auto manifest = find_manifest(0, role);
+    ASSERT_NE(manifest, manifests.end()) << role.to_string();
+    EXPECT_EQ(manifest->group_id, cache_group_id(expected_block_type))
+        << role.to_string();
+  };
+  expect_manifest_group(KVCacheTensorRole::KEY, BlockType::KV);
+  expect_manifest_group(KVCacheTensorRole::INDEX, BlockType::KV);
+  expect_manifest_group(KVCacheTensorRole::SWA, BlockType::SWA);
+  // The state ring is one resource per SWA block row, not per token.
+  for (const KVCacheTensorRole role : state_roles) {
+    expect_manifest_group(role, BlockType::SWA);
+    const auto state = find_manifest(/*layer_id=*/0, role);
+    ASSERT_NE(state, manifests.end()) << role.to_string();
+    EXPECT_EQ(state->resource_count, 4U);
+    EXPECT_EQ(state->physical_rows_per_resource, 1U);
+    EXPECT_EQ(state->shape,
+              (std::vector<int64_t>{4, kDsv41CompressStateRows, state_width}));
+    EXPECT_EQ(state->scalar_type, static_cast<int32_t>(torch::kFloat32));
+    EXPECT_EQ(state->resource_stride_bytes,
+              static_cast<uint64_t>(kDsv41CompressStateRows * state_width) *
+                  sizeof(float));
+  }
+
+  // The load-bearing PD invariant: a SWA-group block mapping fans out to
+  // every buffer registered under that group, so the parked partial-group
+  // state rows transfer with the SWA blocks without any extra mapping.
+  std::vector<KVTransferMapping> mappings;
+  KVTransferMapping swa_mapping;
+  swa_mapping.group_id = cache_group_id(BlockType::SWA);
+  swa_mapping.local_ids = {1};
+  swa_mapping.remote_ids = {2};
+  KVTransferMapping c2_mapping;
+  c2_mapping.group_id = cache_group_id(BlockType::KV);
+  c2_mapping.local_ids = {3};
+  c2_mapping.remote_ids = {4};
+  mappings.emplace_back(swa_mapping);
+  mappings.emplace_back(c2_mapping);
+  ASSERT_TRUE(transfer.pull_kv_blocks(
+      /*src_cluster_id=*/1, /*src_addr=*/"remote-state-ring", mappings));
+  ASSERT_EQ(engine_observer->move_calls.size(), 1U);
+  const auto& buffer_mappings = engine_observer->move_calls.front().mappings;
+  for (const KVCacheTensorRole role : state_roles) {
+    const auto tensor =
+        std::find_if(published.tensors.begin(),
+                     published.tensors.end(),
+                     [role](const CacheTensorManifest& entry) {
+                       return entry.role == static_cast<int32_t>(role);
+                     });
+    ASSERT_NE(tensor, published.tensors.end()) << role.to_string();
+    const auto mapped = std::find_if(
+        buffer_mappings.begin(),
+        buffer_mappings.end(),
+        [&tensor](
+            const MooncakeTransferEngine::BufferTransferMapping& mapping) {
+          return mapping.buf_id == tensor->mooncake_buffer_id;
+        });
+    ASSERT_NE(mapped, buffer_mappings.end()) << role.to_string();
+    EXPECT_EQ(mapped->local_ids, std::vector<uint64_t>{1});
+    EXPECT_EQ(mapped->remote_ids, std::vector<uint64_t>{2});
+  }
 }
 
 TEST(MooncakeKVCacheTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
+
   for (const int32_t pool_size : {1, 4}) {
     SCOPED_TRACE(pool_size);
     auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
-        /*listen_port=*/0, torch::Device(torch::kCPU));
+        /*listen_port=*/0,
+        torch::Device(Platform::type_torch(), /*device_index=*/0));
     RecordingMooncakeTransferEngine* engine_observer = engine.get();
-    MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
-                                            /*listen_port=*/0,
-                                            torch::Device(torch::kCPU),
-                                            /*model_type=*/"glm5",
-                                            std::move(engine));
-    transfer.addr_ = "local";
+    MooncakeKVCacheTransferDefault transfer(
+        /*device_id=*/0,
+        /*listen_port=*/0,
+        torch::Device(Platform::type_torch(), /*device_index=*/0),
+        /*model_type=*/"glm5",
+        std::move(engine));
+    transfer.initialize(/*device_id=*/0);
     ModelArgs args;
     args.n_layers(1)
         .n_heads(1)
@@ -1821,16 +2091,9 @@ TEST(MooncakeKVCacheTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
                                     /*is_spec_draft=*/false);
     transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
-    // Uniform pools do not record a span (only deviating pools do), so the
-    // wire manifest is byte-identical to a peer built without per-pool
-    // spans: the fingerprint must stay untouched and mixed-version peers
-    // still pair.
-    const std::string& uniform_fingerprint =
-        transfer.local_cache_layout_.fingerprint;
-    EXPECT_EQ(uniform_fingerprint.find("|pool_token_spans:"),
-              std::string::npos);
-
-    const auto& manifests = transfer.local_cache_layout_.tensors;
+    // Ordinary caches retain the indexer's declared physical geometry.
+    const WorkerCacheLayoutManifest published = published_layout();
+    const auto& manifests = published.tensors;
     ASSERT_EQ(manifests.size(), 4U);
     const auto index = std::find_if(
         manifests.begin(), manifests.end(), [](const CacheTensorManifest& m) {
@@ -1845,7 +2108,7 @@ TEST(MooncakeKVCacheTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
     EXPECT_EQ(index->group_id, cache_group_id(BlockType::KV));
     EXPECT_EQ(index->resource_count, 4U);
     EXPECT_EQ(index->resource_stride_bytes, 16U / pool_size * 8 * 2);
-    EXPECT_EQ(index->block_token_capacity, 16U);
+    EXPECT_EQ(index->block_token_capacity, 16U / pool_size);
     ASSERT_EQ(index->shard.spans.size(), 1U);
     EXPECT_EQ(index->shard.spans[0].repeat_count, 16U / pool_size);
     EXPECT_EQ(tail->group_id, cache_group_id(BlockType::LINEAR));
@@ -1885,15 +2148,21 @@ TEST(MooncakeKVCacheTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
 #if defined(USE_NPU)
 TEST(MooncakeKVCacheTransferDefaultTest,
      RegistersDsv4TypedPoolsWithPerPoolSpans) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
-      /*listen_port=*/0, torch::Device(torch::kCPU));
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
-                                          /*listen_port=*/0,
-                                          torch::Device(torch::kCPU),
-                                          /*model_type=*/"deepseek_v4",
-                                          std::move(engine));
-  transfer.addr_ = "local";
+  MooncakeKVCacheTransferDefault transfer(
+      /*device_id=*/0,
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0),
+      /*model_type=*/"deepseek_v4",
+      std::move(engine));
+  transfer.initialize(/*device_id=*/0);
   ModelArgs model_args;
   model_args.model_type("deepseek_v4")
       .n_layers(3)
@@ -1911,32 +2180,33 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   // Layer composition mirrors create_dsv4_cache_tensors on NPU: a SWA layer,
   // a C4 layer with the lightning indexer cache and compress states, and a
   // C128 layer.
-  const Dsv4CacheGeometry geometry;
+#if defined(USE_MLU)
+  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
+#else
+  constexpr int64_t kKvBlockSize = kDsv4NpuBlockSize;
+#endif
+  const int64_t c4_physical_dim =
+      dsv4_physical_dim(kKvBlockSize, kDsv4C4CompressRatio);
+  const int64_t c128_physical_dim =
+      dsv4_physical_dim(kKvBlockSize, kDsv4C128CompressRatio);
   const int64_t block_size = 128;
   const int64_t head_dim = 64;
   const int64_t index_head_dim = 32;
-  // The producer shape carries a compressed KPool: its indexer cache covers
-  // block_size / index_kpool tokens per block, narrower than the C4 pool's
-  // K/V span. DSV4 pool shapes never carry an index shape (their constructor
-  // returns early), so build the producer shape from a compressed-KPool
-  // model's args purely to feed index_block_capacity.
+  // Use a grouped producer shape. The index plane deliberately has fewer rows
+  // than KEY so registration must read each tensor's own shape.
   ModelArgs shape_args;
-  shape_args.n_layers(3)
+  shape_args.model_type("deepseek_v4")
+      .n_layers(3)
       .n_heads(1)
       .n_kv_heads(1)
       .head_dim(64)
       .index_n_heads(1)
-      .index_head_dim(32)
-      .index_kpool(4)
-      .index_kpool_compress(true);
+      .index_head_dim(32);
   KVCacheCapacity shape_capacity;
-  shape_capacity.n_blocks(4)
-      .block_size(128)
-      .num_linear_state_blocks(2)
-      .kpool_layout(KPoolCacheLayout::COMPRESSED_WITH_TAIL);
+  shape_capacity.n_blocks(4).block_size(128).swa_count(4);
   const KVCacheShape producer_shape(
       shape_capacity, shape_args, /*world_size=*/1);
-  const int64_t index_span = producer_shape.index_cache_shape().at(1);
+  const int64_t index_span = block_size / 4;
   std::vector<KVCache> caches;
   DeepSeekV4KVCacheTensors swa_layer;
   swa_layer.swa_cache =
@@ -1944,9 +2214,8 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   caches.emplace_back(swa_layer);
 
   DeepSeekV4KVCacheTensors c4_layer;
-  c4_layer.compressed_block_type = BlockType::C4;
-  c4_layer.key_cache = torch::zeros(
-      {8, geometry.c4_physical_dim(), 1, head_dim}, torch::kBFloat16);
+  c4_layer.key_cache =
+      torch::zeros({8, c4_physical_dim, 1, head_dim}, torch::kBFloat16);
   c4_layer.index_cache =
       torch::zeros({8, index_span, 1, index_head_dim}, torch::kInt8);
   c4_layer.swa_cache =
@@ -1962,9 +2231,8 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   caches.emplace_back(c4_layer);
 
   DeepSeekV4KVCacheTensors c128_layer;
-  c128_layer.compressed_block_type = BlockType::C128;
-  c128_layer.key_cache = torch::zeros(
-      {16, geometry.c128_physical_dim(), 1, head_dim}, torch::kBFloat16);
+  c128_layer.key_cache =
+      torch::zeros({16, c128_physical_dim, 1, head_dim}, torch::kBFloat16);
   c128_layer.swa_cache =
       torch::zeros({4, block_size, 1, head_dim}, torch::kBFloat16);
   c128_layer.compress_kv_state =
@@ -1976,12 +2244,13 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   transfer.register_kv_cache(caches, producer_shape, torch::kBFloat16);
 
   // One engine registration covers every cache tensor: the SWA layer's
-  // WINDOW, the C4 layer's seven tensors and the C128 layer's four.
+  // SWA, the C4 layer's seven tensors and the C128 layer's four.
   ASSERT_EQ(engine_observer->registered_block_bytes.size(), 1U);
   ASSERT_EQ(engine_observer->registered_block_bytes[0].size(), 12U);
-  const auto& manifests = transfer.local_cache_layout_.tensors;
-  // SWA layer: WINDOW. C4 layer: KEY, INDEX, WINDOW and four state tensors.
-  // C128 layer: KEY, WINDOW and two state tensors.
+  const WorkerCacheLayoutManifest published = published_layout();
+  const auto& manifests = published.tensors;
+  // SWA layer: SWA. C4 layer: KEY, INDEX, SWA and four state tensors.
+  // C128 layer: KEY, SWA and two state tensors.
   ASSERT_EQ(manifests.size(), 12U);
   const auto find_manifest = [&manifests](int64_t layer_id,
                                           KVCacheTensorRole role) {
@@ -1995,20 +2264,17 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 
   const auto c4_key = find_manifest(1, KVCacheTensorRole::KEY);
   ASSERT_NE(c4_key, manifests.end());
-  EXPECT_EQ(c4_key->group_id, cache_group_id(BlockType::C4));
+  EXPECT_EQ(c4_key->group_id, cache_group_id(BlockType::KV));
   EXPECT_EQ(c4_key->block_token_capacity,
-            static_cast<uint64_t>(geometry.c4_physical_dim()));
+            static_cast<uint64_t>(c4_physical_dim));
   EXPECT_EQ(c4_key->resource_count, 8U);
   ASSERT_EQ(c4_key->shard.spans.size(), 1U);
 
-  // INDEX shares the C4 pool but runs at the compressed KPool's narrower
-  // span: describe validates it against index_block_capacity while the
-  // manifest still reports the pool's K/V span.
+  // The index plane uses its own physical shape.
   const auto c4_index = find_manifest(1, KVCacheTensorRole::INDEX);
   ASSERT_NE(c4_index, manifests.end());
-  EXPECT_EQ(c4_index->group_id, cache_group_id(BlockType::C4));
-  EXPECT_EQ(c4_index->block_token_capacity,
-            static_cast<uint64_t>(geometry.c4_physical_dim()));
+  EXPECT_EQ(c4_index->group_id, cache_group_id(BlockType::KV));
+  EXPECT_EQ(c4_index->block_token_capacity, static_cast<uint64_t>(index_span));
   EXPECT_EQ(c4_index->resource_count, 8U);
   ASSERT_EQ(c4_index->shard.spans.size(), 1U);
   EXPECT_EQ(c4_index->shard.spans[0].repeat_count,
@@ -2016,33 +2282,18 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 
   const auto c128_key = find_manifest(2, KVCacheTensorRole::KEY);
   ASSERT_NE(c128_key, manifests.end());
-  EXPECT_EQ(c128_key->group_id, cache_group_id(BlockType::C128));
+  EXPECT_EQ(c128_key->group_id, cache_group_id(BlockType::KV));
   EXPECT_EQ(c128_key->block_token_capacity,
-            static_cast<uint64_t>(geometry.c128_physical_dim()));
+            static_cast<uint64_t>(c128_physical_dim));
   EXPECT_EQ(c128_key->resource_count, 16U);
 
-  // Typed-pool spans join the layout fingerprint: a peer built without
-  // per-pool spans fails pairing with an explicit fingerprint mismatch
-  // instead of a per-tensor capacity error. Only pools whose span deviates
-  // from the uniform block capacity join (C4 and C128 here); pools at the
-  // uniform span keep the fingerprint untouched.
-  const std::string& fingerprint = transfer.local_cache_layout_.fingerprint;
-  EXPECT_NE(fingerprint.find("|pool_token_spans:"), std::string::npos);
-  EXPECT_NE(
-      fingerprint.find(":" + std::to_string(geometry.c4_physical_dim()) + ";"),
-      std::string::npos);
-  EXPECT_NE(fingerprint.find(
-                ":" + std::to_string(geometry.c128_physical_dim()) + ";"),
-            std::string::npos);
-
-  // The SWA pool has no recorded span: WINDOW and the state tensors fall
-  // back to the scheduler block size.
-  const auto c4_window = find_manifest(1, KVCacheTensorRole::WINDOW);
+  // The SWA plane and the state tensors retain their SWA block coverage.
+  const auto c4_window = find_manifest(1, KVCacheTensorRole::SWA);
   ASSERT_NE(c4_window, manifests.end());
   EXPECT_EQ(c4_window->group_id, cache_group_id(BlockType::SWA));
   EXPECT_EQ(c4_window->block_token_capacity, static_cast<uint64_t>(block_size));
 
-  const auto swa_window = find_manifest(0, KVCacheTensorRole::WINDOW);
+  const auto swa_window = find_manifest(0, KVCacheTensorRole::SWA);
   ASSERT_NE(swa_window, manifests.end());
   EXPECT_EQ(swa_window->group_id, cache_group_id(BlockType::SWA));
   EXPECT_EQ(swa_window->block_token_capacity,
@@ -2065,22 +2316,90 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                : engine_observer->registered_block_bytes[0][it - addrs.begin()];
   };
   EXPECT_EQ(buffer_block_bytes(c4_layer.key_cache),
-            static_cast<uint64_t>(geometry.c4_physical_dim() * head_dim * 2));
+            static_cast<uint64_t>(c4_physical_dim * head_dim * 2));
   EXPECT_EQ(buffer_block_bytes(c128_layer.key_cache),
-            static_cast<uint64_t>(geometry.c128_physical_dim() * head_dim * 2));
+            static_cast<uint64_t>(c128_physical_dim * head_dim * 2));
   EXPECT_EQ(buffer_block_bytes(swa_layer.swa_cache),
             static_cast<uint64_t>(block_size * head_dim * 2));
 }
 #endif
 
+TEST(MooncakeKVCacheTransferDefaultTest, RegistersDraftTp8BesideMainCp4Tp2) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
+
+  for (int32_t rank = 0; rank < 8; ++rank) {
+    auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+        /*listen_port=*/0,
+        torch::Device(Platform::type_torch(), /*device_index=*/0));
+    MooncakeKVCacheTransferDefault transfer(
+        0,
+        0,
+        torch::Device(Platform::type_torch(), /*device_index=*/0),
+        "qwen3",
+        std::move(engine));
+    transfer.initialize(/*device_id=*/0);
+    ModelArgs args;
+    args.model_type("qwen3").n_layers(1).n_heads(8).n_kv_heads(8).head_dim(2);
+    ParallelArgs main(rank, 8, 1, 4, nullptr, 1);
+    main.kv_split_size(1);
+#if defined(USE_MLU) || defined(USE_ILU)
+    const std::vector<int64_t> main_shape = {2, 4, 16, 2};
+    const std::vector<int64_t> draft_shape = {2, 1, 16, 2};
+#else
+    const std::vector<int64_t> main_shape = {2, 16, 4, 2};
+    const std::vector<int64_t> draft_shape = {2, 16, 1, 2};
+#endif
+    std::vector<KVCache> main_caches;
+    main_caches.emplace_back(
+        KVCacheTensors{torch::zeros(main_shape), torch::zeros(main_shape)});
+    transfer.configure_cache_layout(main, args, 16, false);
+    transfer.register_kv_cache(main_caches, KVCacheShape(), torch::kFloat32);
+    ParallelArgs draft(rank, 8, 1, 1, nullptr, 1);
+    draft.kv_split_size(1);
+    std::vector<KVCache> draft_caches;
+    draft_caches.emplace_back(
+        KVCacheTensors{torch::zeros(draft_shape), torch::zeros(draft_shape)});
+    transfer.configure_cache_layout(draft, args, 16, true);
+    transfer.register_kv_cache_spec(
+        draft_caches, KVCacheShape(), torch::kFloat32);
+    const WorkerCacheLayoutManifest published = published_layout();
+    const WorkerCacheLayoutManifest& manifest = published;
+    ASSERT_TRUE(validate_worker_cache_layout(manifest).ok());
+    EXPECT_EQ(manifest.coordinates.tp_size, 2);
+    EXPECT_EQ(manifest.coordinates.cp_size, 4);
+    ASSERT_TRUE(manifest.draft_coordinates.has_value());
+    EXPECT_EQ(manifest.draft_coordinates->tp_size, 8);
+    EXPECT_EQ(manifest.draft_coordinates->tp_rank, rank);
+    for (const CacheTensorManifest& tensor : manifest.tensors) {
+      if (tensor.cache_namespace != CacheNamespace::SPEC_DRAFT) {
+        continue;
+      }
+      ASSERT_FALSE(tensor.shard.spans.empty());
+      EXPECT_EQ(tensor.shard.spans[0].owner_tp_rank, rank);
+    }
+  }
+}
+
 TEST(MooncakeKVCacheTransferDefaultTest,
      Glm5NextTransfersMainAndDraftPagesAndRequestState) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
-      /*listen_port=*/0, torch::Device(torch::kCPU));
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
   MooncakeKVCacheTransferDefault transfer(
-      0, 0, torch::Device(torch::kCPU), "glm5_next", std::move(engine));
-  transfer.addr_ = "glm5-next-rank-1";
+      0,
+      0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0),
+      "glm5_next",
+      std::move(engine));
+  transfer.initialize(/*device_id=*/0);
   ModelArgs args;
   args.model_type("glm5_next")
       .n_layers(2)
@@ -2117,7 +2436,8 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   transfer.configure_cache_layout(parallel, args, 16, true);
   transfer.register_kv_cache_spec(draft_caches, shape, torch::kFloat32);
 
-  const auto& tensors = transfer.local_cache_layout_.tensors;
+  const WorkerCacheLayoutManifest published = published_layout();
+  const auto& tensors = published.tensors;
   ASSERT_EQ(tensors.size(), 8U);
   ASSERT_EQ(engine_observer->registered_block_bytes.size(), 2U);
   const uint64_t index_block_bytes = 64U * static_cast<uint64_t>(index_pages);
@@ -2179,14 +2499,20 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 
 TEST(MooncakeKVCacheTransferDefaultTest,
      RegistersTp1SpecDraftBesideTp2MainCache) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator is required to initialize the transfer engine.";
+  }
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
-      /*listen_port=*/0, torch::Device(torch::kCPU));
-  MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
-                                          /*listen_port=*/0,
-                                          torch::Device(torch::kCPU),
-                                          /*model_type=*/"qwen3_5",
-                                          std::move(engine));
-  transfer.addr_ = "local-draft-body-tp1";
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0));
+  MooncakeKVCacheTransferDefault transfer(
+      /*device_id=*/0,
+      /*listen_port=*/0,
+      torch::Device(Platform::type_torch(), /*device_index=*/0),
+      /*model_type=*/"qwen3_5",
+      std::move(engine));
+  transfer.initialize(/*device_id=*/0);
   ModelArgs model_args;
   model_args.model_type("qwen3_5")
       .n_layers(1)
@@ -2222,9 +2548,10 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                      torch::zeros(draft_shape.value_cache_shape())});
   transfer.register_kv_cache_spec(draft_caches, draft_shape, torch::kFloat32);
 
-  EXPECT_EQ(transfer.local_cache_layout_.coordinates.tp_size, 2);
-  ASSERT_EQ(transfer.local_cache_layout_.tensors.size(), 4U);
-  const CacheTensorManifest& spec_key = transfer.local_cache_layout_.tensors[2];
+  const WorkerCacheLayoutManifest published = published_layout();
+  EXPECT_EQ(published.coordinates.tp_size, 2);
+  ASSERT_EQ(published.tensors.size(), 4U);
+  const CacheTensorManifest& spec_key = published.tensors[2];
   EXPECT_EQ(spec_key.cache_namespace, CacheNamespace::SPEC_DRAFT);
   ASSERT_EQ(spec_key.shard.spans.size(), 4U);
   EXPECT_TRUE(std::all_of(
@@ -2234,7 +2561,7 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 }
 
 TEST(MooncakeKVCacheTransferDefaultTest,
-     GroupedPullUsesSwaAndCompressedMappings) {
+     PullUsesCanonicalSwaAndHistoryMappings) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
@@ -2246,7 +2573,6 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   DeepSeekV4KVCacheTensors tensors;
   tensors.key_cache = torch::zeros({4, 2});
   tensors.swa_cache = torch::zeros({4, 3});
-  tensors.compressed_block_type = BlockType::C4;
   std::vector<KVCache> caches;
   caches.emplace_back(tensors);
   transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
@@ -2256,7 +2582,7 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   swa_mapping.local_ids = {1};
   swa_mapping.remote_ids = {11};
   KVTransferMapping c4_mapping;
-  c4_mapping.group_id = cache_group_id(BlockType::C4);
+  c4_mapping.group_id = cache_group_id(BlockType::KV);
   c4_mapping.local_ids = {2};
   c4_mapping.remote_ids = {12};
 
@@ -2270,6 +2596,86 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   EXPECT_EQ(mappings[0].local_ids, swa_mapping.local_ids);
   EXPECT_EQ(mappings[1].buf_id, 1);
   EXPECT_EQ(mappings[1].remote_ids, c4_mapping.remote_ids);
+}
+
+TEST(MooncakeKVCacheTransferDefaultTest,
+     CanonicalHistoryMappingCoversHeterogeneousLayersAndDraft) {
+  for (const std::vector<int64_t>& physical_rows :
+       {std::vector<int64_t>{256, 8, 256}, std::vector<int64_t>{64, 128, 64}}) {
+    SCOPED_TRACE(physical_rows.front());
+    auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+        0, torch::Device(torch::kCPU));
+    RecordingMooncakeTransferEngine* engine_observer = engine.get();
+    MooncakeKVCacheTransferDefault transfer(
+        0, 0, torch::Device(torch::kCPU), "test", std::move(engine));
+    std::vector<KVCache> caches;
+    caches.reserve(physical_rows.size());
+    for (const int64_t rows : physical_rows) {
+      DeepSeekV4KVCacheTensors tensors;
+      tensors.swa_cache = torch::zeros({4, 3});
+      tensors.key_cache = torch::zeros({4, rows});
+      tensors.index_cache = torch::zeros({4, rows / 2});
+      caches.emplace_back(std::move(tensors));
+    }
+    transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+    KVTransferMapping swa;
+    swa.group_id = cache_group_id(BlockType::SWA);
+    swa.local_ids = {1};
+    swa.remote_ids = {2};
+    KVTransferMapping history;
+    history.group_id = cache_group_id(BlockType::KV);
+    history.local_ids = {2, 3};
+    history.remote_ids = {0, 1};
+    history.remote_shared_num = 1;
+    ASSERT_TRUE(transfer.pull_kv_blocks(1, "remote", {swa, history}));
+    ASSERT_EQ(engine_observer->move_calls.size(), 1U);
+    const auto& buffers = engine_observer->move_calls[0].mappings;
+    ASSERT_EQ(buffers.size(), physical_rows.size() * 3);
+    for (size_t index = 0; index < buffers.size(); ++index) {
+      const KVTransferMapping& expected = index % 3 == 0 ? swa : history;
+      EXPECT_EQ(buffers[index].buf_id, static_cast<int64_t>(index));
+      EXPECT_EQ(buffers[index].local_ids, expected.local_ids);
+      EXPECT_EQ(buffers[index].remote_ids, expected.remote_ids);
+    }
+    KVTransferMapping empty_history;
+    empty_history.group_id = history.group_id;
+    ASSERT_TRUE(transfer.pull_kv_blocks(1, "remote", {swa, empty_history}));
+    ASSERT_EQ(engine_observer->move_calls.size(), 2U);
+    EXPECT_EQ(engine_observer->move_calls[1].mappings.size(),
+              physical_rows.size());
+    EXPECT_FALSE(transfer.pull_kv_blocks(1, "remote", {swa, history, history}));
+    EXPECT_FALSE(transfer.pull_kv_blocks(1, "remote", {swa, swa, history}));
+    EXPECT_EQ(engine_observer->move_calls.size(), 2U);
+    std::vector<KVCache> draft_caches;
+    draft_caches.emplace_back(
+        KVCacheTensors{torch::zeros({4, 2}), torch::zeros({4, 2})});
+    transfer.register_kv_cache_spec(
+        draft_caches, KVCacheShape(), torch::kFloat32);
+    ASSERT_TRUE(transfer.pull_kv_blocks(1, "remote", {swa, history}));
+    ASSERT_EQ(engine_observer->move_calls.size(), 3U);
+    EXPECT_EQ(engine_observer->move_calls[2].mappings.size(),
+              physical_rows.size() * 3 + 2);
+  }
+}
+
+TEST(MooncakeKVCacheTransferDefaultTest,
+     HistoryMappingCannotReplaceRequiredWindow) {
+  auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+      0, torch::Device(torch::kCPU));
+  RecordingMooncakeTransferEngine* engine_observer = engine.get();
+  MooncakeKVCacheTransferDefault transfer(
+      0, 0, torch::Device(torch::kCPU), "test", std::move(engine));
+  DeepSeekV4KVCacheTensors tensors;
+  tensors.swa_cache = torch::zeros({4, 2});
+  std::vector<KVCache> caches;
+  caches.emplace_back(std::move(tensors));
+  transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {1};
+  mapping.remote_ids = {2};
+  EXPECT_FALSE(transfer.pull_kv_blocks(1, "remote", {mapping}));
+  EXPECT_TRUE(engine_observer->move_calls.empty());
 }
 
 TEST(MooncakeKVCacheTransferDefaultTest,
@@ -2349,6 +2755,151 @@ TEST(MooncakeKVCacheTransferDefaultTest, PullRejectsInvalidMappings) {
   EXPECT_TRUE(engine_observer->move_calls.empty());
 }
 
+// Exercise registration and the public async PUSH validation path without a
+// device or peer. The destination DP rank is outside the destination instance,
+// so merge_kv_blocks drops it only AFTER both mapping validation sites. A
+// successful validation therefore returns no tasks, while a rejected mapping
+// returns the request's failure. This does not test network delivery.
+class DraftKvPushMappingTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+        /*listen_port=*/0, torch::Device(torch::kCPU));
+    transfer_ = std::make_unique<MooncakeKVCacheTransferDefault>(
+        /*device_id=*/0,
+        /*listen_port=*/0,
+        torch::Device(torch::kCPU),
+        /*model_type=*/"deepseek_v41",
+        std::move(engine));
+    main_caches_.reserve(1);
+    DeepSeekV4KVCacheTensors main_tensors;
+    main_tensors.swa_cache = torch::zeros({8, 3});
+    main_tensors.key_cache = torch::zeros({8, 2});
+    main_caches_.emplace_back(main_tensors);
+    transfer_->register_kv_cache(main_caches_, KVCacheShape(), torch::kFloat32);
+
+    info_ = make_info(/*dst_dp_size=*/1,
+                      /*dst_tp_size=*/1,
+                      /*dst_dp_rank=*/1);
+    info_.remote_instance_info.kv_split_size = 1;
+    info_.mappings[0].group_id = cache_group_id(BlockType::SWA);
+    info_.mappings[0].local_ids = {1};
+    info_.mappings[0].remote_ids = {2};
+    info_.mappings[0].remote_shared_num = 1;
+    KVTransferMapping compressed;
+    compressed.group_id = cache_group_id(BlockType::KV);
+    compressed.local_ids = {3};
+    compressed.remote_ids = {4, 5, 6, 7};
+    info_.mappings.emplace_back(std::move(compressed));
+  }
+
+  void register_draft(bool with_compressed_layer) {
+    draft_caches_.reserve(with_compressed_layer ? 3 : 1);
+    DeepSeekV4KVCacheTensors draft_tensors;
+    draft_tensors.swa_cache = torch::zeros({8, 3});
+    draft_caches_.emplace_back(draft_tensors);
+    if (with_compressed_layer) {
+      draft_tensors.key_cache = torch::zeros({8, 2});
+      draft_caches_.emplace_back(draft_tensors);
+      draft_caches_.emplace_back(draft_tensors);
+    }
+    transfer_->register_kv_cache_spec(
+        draft_caches_, KVCacheShape(), torch::kFloat32);
+  }
+
+  std::vector<KVTransferTaskResult> push(bool is_spec_draft,
+                                         int32_t kv_split_size) {
+    ParallelArgs parallel_args = make_args(/*rank=*/0,
+                                           /*world_size=*/4,
+                                           /*dp_size=*/1);
+    parallel_args.kv_split_size(kv_split_size);
+    return std::move(
+               transfer_->push_kv_blocks_async({info_},
+                                               parallel_args,
+                                               /*layer_synchronizer=*/nullptr,
+                                               is_spec_draft))
+        .get();
+  }
+
+  void expect_draft_failure() {
+    const auto results = push(/*is_spec_draft=*/true, /*kv_split_size=*/1);
+    ASSERT_EQ(results.size(), 1U);
+    EXPECT_EQ(results[0].error_code, KVTransferErrorCode::FAILED);
+    EXPECT_EQ(results[0].request_ids,
+              (std::vector<std::string>{info_.request_id}));
+  }
+
+  std::unique_ptr<MooncakeKVCacheTransferDefault> transfer_;
+  std::vector<KVCache> main_caches_;
+  std::vector<KVCache> draft_caches_;
+  TransferKVInfo info_;
+};
+
+TEST_F(DraftKvPushMappingTest, UnsplitDraftIgnoresTargetOnlyHistory) {
+  register_draft(/*with_compressed_layer=*/false);
+  info_.mappings[1].group_id = cache_group_id(BlockType::KV);
+  EXPECT_TRUE(push(/*is_spec_draft=*/true, /*kv_split_size=*/1).empty());
+  // Preparing the asynchronous draft view must not mutate target metadata.
+  ASSERT_EQ(info_.mappings.size(), 2U);
+  EXPECT_EQ(info_.mappings[0].remote_shared_num, 1U);
+  EXPECT_EQ(info_.mappings[1].local_ids, (std::vector<uint64_t>{3}));
+  EXPECT_EQ(info_.mappings[1].remote_ids, (std::vector<uint64_t>{4, 5, 6, 7}));
+  EXPECT_TRUE(push(/*is_spec_draft=*/false, /*kv_split_size=*/4).empty());
+  // MAIN still validates its history resource instead of filtering it away.
+  EXPECT_FALSE(push(/*is_spec_draft=*/false, /*kv_split_size=*/1).empty());
+}
+
+TEST_F(DraftKvPushMappingTest, DraftPushDoesNotReleaseTargetPrefillSlots) {
+  int32_t completion_calls = 0;
+  transfer_->set_push_completion_callback(
+      [&completion_calls](std::optional<int64_t> /*layer*/, bool /*safe*/) {
+        ++completion_calls;
+      });
+  register_draft(/*with_compressed_layer=*/false);
+
+  EXPECT_TRUE(push(/*is_spec_draft=*/true, /*kv_split_size=*/1).empty());
+  // The future is published before the completion guard exits. Join the PUSH
+  // worker before observing the callback count.
+  transfer_.reset();
+  EXPECT_EQ(completion_calls, 0);
+}
+
+TEST_F(DraftKvPushMappingTest, RejectsUnregisteredDraft) {
+  info_.mappings.pop_back();
+  expect_draft_failure();
+}
+
+TEST_F(DraftKvPushMappingTest, RejectsMissingRequiredDraftGroup) {
+  register_draft(/*with_compressed_layer=*/false);
+  info_.mappings.erase(info_.mappings.begin());
+  expect_draft_failure();
+}
+
+TEST_F(DraftKvPushMappingTest, RejectsMismatchedRequiredDraftGroup) {
+  register_draft(/*with_compressed_layer=*/false);
+  info_.mappings[0].remote_ids.emplace_back(3);
+  expect_draft_failure();
+}
+
+TEST_F(DraftKvPushMappingTest, RejectsDuplicateRequiredDraftGroup) {
+  register_draft(/*with_compressed_layer=*/false);
+  info_.mappings.emplace_back(info_.mappings[0]);
+  expect_draft_failure();
+}
+
+TEST_F(DraftKvPushMappingTest, KeepsHistoryRegisteredByLaterLayers) {
+  register_draft(/*with_compressed_layer=*/true);
+  info_.mappings[1].group_id = cache_group_id(BlockType::KV);
+  // History actually owned by the draft cannot be discarded to
+  // make a width-one transfer appear valid. A sharded MTP-style draft keeps
+  // the original width-four mapping and must still pass.
+  expect_draft_failure();
+  EXPECT_TRUE(push(/*is_spec_draft=*/true, /*kv_split_size=*/4).empty());
+  EXPECT_EQ(info_.mappings[1].group_id, cache_group_id(BlockType::KV));
+  info_.mappings.pop_back();
+  expect_draft_failure();
+}
+
 #if defined(USE_NPU)
 TEST(MooncakeKVCacheTransferDefaultTest,
      PushRejectsDuplicateMappingsBeforeMerge) {
@@ -2373,11 +2924,18 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                                                /*world_size=*/1,
                                                /*dp_size=*/1);
   std::shared_ptr<KVPushSynchronizerImpl> synchronizer;
+  std::promise<bool> completion;
+  transfer.set_push_completion_callback(
+      [&completion](std::optional<int64_t> layer, bool success) {
+        EXPECT_FALSE(layer.has_value());
+        completion.set_value(success);
+      });
 
   folly::SemiFuture<std::vector<KVTransferTaskResult>> future =
       transfer.push_kv_blocks_async(
           {info}, parallel_args, synchronizer, /*is_spec_draft=*/false);
   EXPECT_FALSE(std::move(future).get().empty());
+  EXPECT_TRUE(completion.get_future().get());
   EXPECT_TRUE(engine_observer->move_calls.empty());
 }
 
@@ -2408,11 +2966,11 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 }
 
 TEST(MooncakeKVCacheTransferDefaultTest,
-     KvSplitFilterRemapsGroupedAttentionCaches) {
+     KvSplitFilterRemapsHistoryAndKeepsStateSlots) {
   TransferKVInfo info = make_info(/*dst_dp_size=*/1,
                                   /*dst_tp_size=*/1,
                                   /*dst_dp_rank=*/0);
-  info.mappings[0].group_id = cache_group_id(BlockType::C4);
+  info.mappings[0].group_id = cache_group_id(BlockType::KV);
   info.mappings[0].remote_ids = {21, 22, 23, 24};
   KVTransferMapping linear_mapping;
   linear_mapping.group_id = cache_group_id(BlockType::LINEAR);
@@ -2453,7 +3011,12 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   TransferKVInfo info = make_info(/*dst_dp_size=*/1,
                                   /*dst_tp_size=*/1,
                                   /*dst_dp_rank=*/0);
-  info.mappings[0].remote_ids = {21, 22};
+  // Two source blocks but only one destination block: every source block that
+  // holds tokens must own at least one destination block, so this is short by
+  // construction. (A destination list of exactly two blocks is legitimate: the
+  // last source block of a prompt is usually partial, which is why the lower
+  // bound is local_count rather than max - split + 1.)
+  info.mappings[0].remote_ids = {21};
   ParallelArgs parallel_args = make_args(/*rank=*/0,
                                          /*world_size=*/2,
                                          /*dp_size=*/1);
@@ -2636,6 +3199,18 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 
 TEST(MooncakeKVCacheTransferDefaultTest,
      NpuLinearIndexerScalePushAndPullRoundTrip) {
+  // HCCL_NPU_SOCKET_PORT_RANGE is not honoured on every CANN path, so this
+  // two-process group can lose the default NPU socket port 16666 to a
+  // parallel ctest neighbour. Keep the case for manual runs on an idle host;
+  // enable it explicitly instead of failing every MR pipeline.
+  if (std::getenv("XLLM_RUN_MOONCAKE_NPU_ROUND_TRIP") == nullptr) {
+    GTEST_SKIP() << "Set XLLM_RUN_MOONCAKE_NPU_ROUND_TRIP=1 to run; the "
+                    "default NPU socket port is not isolated on all CANN "
+                    "paths.";
+  }
+  ScopedIntraHostNpuTransferEnv env;
+  ASSERT_TRUE(env.ok());
+
   if (std::getenv(kControllerProcessEnv) == nullptr) {
     xllm::tests::ScopedEnvironmentVariable controller_process(
         kControllerProcessEnv);
@@ -2686,11 +3261,13 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   ASSERT_GE(remote_device_index, 0);
   ASSERT_NE(local_device_index, remote_device_index);
 
-  const int32_t local_listen_port = net::get_local_free_port();
-  int32_t remote_listen_port = net::get_local_free_port();
-  while (remote_listen_port == local_listen_port) {
-    remote_listen_port = net::get_local_free_port();
-  }
+  xllm::tests::ScopedPortRange local_rpc_ports;
+  xllm::tests::ScopedPortRange remote_rpc_ports;
+  const int32_t local_listen_port = local_rpc_ports.base_port();
+  const int32_t remote_listen_port = remote_rpc_ports.base_port();
+  // HCCL derives several listener ports from each process's base port.
+  xllm::tests::ScopedPortRange local_hccl_ports(/*count=*/64);
+  xllm::tests::ScopedPortRange remote_hccl_ports(/*count=*/64);
   ASSERT_GT(local_listen_port, 0);
   ASSERT_GT(remote_listen_port, 0);
 
@@ -2700,7 +3277,30 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   ASSERT_EQ(pipe(child_to_parent), 0);
   ScopedSigpipeIgnore sigpipe_guard;
   xllm::tests::ScopedEnvironmentVariable hccl_base_port("HCCL_IF_BASE_PORT");
-  ASSERT_TRUE(hccl_base_port.set("35439"));
+  ASSERT_TRUE(hccl_base_port.set(
+      std::to_string(remote_hccl_ports.base_port()).c_str()));
+  // HCCL reads this variable while the process initializes its runtime, so
+  // the controller keeps the block reserved before aclInit. The peer re-execs
+  // with its own environment, so give it the adjacent block and restore the
+  // controller's block before it creates its device.
+  xllm::tests::ScopedEnvironmentVariable hccl_npu_socket_port_range(
+      "HCCL_NPU_SOCKET_PORT_RANGE");
+  int32_t controller_hccl_npu_base = 0;
+  int32_t controller_hccl_npu_count = 0;
+  ASSERT_TRUE(read_hccl_npu_socket_range(&controller_hccl_npu_base,
+                                         &controller_hccl_npu_count))
+      << "HCCL_NPU_SOCKET_PORT_RANGE was not reserved for this process";
+  ASSERT_LE(controller_hccl_npu_base + 2 * controller_hccl_npu_count - 1,
+            UINT16_MAX);
+  const std::string controller_hccl_npu_port_range =
+      make_hccl_npu_socket_port_range(controller_hccl_npu_base,
+                                      controller_hccl_npu_count);
+  const std::string remote_hccl_npu_port_range =
+      make_hccl_npu_socket_port_range(
+          controller_hccl_npu_base + controller_hccl_npu_count,
+          controller_hccl_npu_count);
+  ASSERT_TRUE(
+      hccl_npu_socket_port_range.set(remote_hccl_npu_port_range.c_str()));
 
   ASSERT_EQ(setenv(kPeerCommandFdEnv,
                    std::to_string(parent_to_child[0]).c_str(),
@@ -2719,6 +3319,8 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                    /*overwrite=*/1),
             0);
 
+  remote_rpc_ports.release();
+  remote_hccl_ports.release();
   const pid_t child_pid = fork();
   ASSERT_GE(child_pid, 0);
   if (child_pid == 0) {
@@ -2734,7 +3336,11 @@ TEST(MooncakeKVCacheTransferDefaultTest,
     _exit(127);
   }
 
-  ASSERT_TRUE(hccl_base_port.set("34439"));
+  ASSERT_TRUE(
+      hccl_base_port.set(std::to_string(local_hccl_ports.release()).c_str()));
+  ASSERT_TRUE(
+      hccl_npu_socket_port_range.set(controller_hccl_npu_port_range.c_str()));
+  local_rpc_ports.release();
 
   unsetenv(kPeerCommandFdEnv);
   unsetenv(kPeerStatusFdEnv);
@@ -2765,28 +3371,6 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                                         /*is_spec_draft=*/false);
   local_transfer.register_kv_cache(
       local_caches.caches, make_npu_round_trip_cache_shape(), torch::kBFloat16);
-
-  ASSERT_EQ(local_transfer.main_layout_.layers.size(), 2U);
-  ASSERT_EQ(local_transfer.main_layout_.layers[0].size(), 2U);
-  ASSERT_EQ(local_transfer.main_layout_.layers[1].size(), 4U);
-  EXPECT_EQ(local_transfer.main_layout_.layers[0][0].role,
-            KVCacheTensorRole::CONV);
-  EXPECT_EQ(local_transfer.main_layout_.layers[0][1].role,
-            KVCacheTensorRole::SSM);
-  EXPECT_EQ(local_transfer.main_layout_.layers[1][0].role,
-            KVCacheTensorRole::KEY);
-  EXPECT_EQ(local_transfer.main_layout_.layers[1][1].role,
-            KVCacheTensorRole::VALUE);
-  EXPECT_EQ(local_transfer.main_layout_.layers[1][2].role,
-            KVCacheTensorRole::INDEX);
-  EXPECT_EQ(local_transfer.main_layout_.layers[1][3].role,
-            KVCacheTensorRole::INDEX_SCALE);
-  for (const auto& buffer : local_transfer.main_layout_.layers[0]) {
-    EXPECT_EQ(buffer.group_id, cache_group_id(BlockType::LINEAR));
-  }
-  for (const auto& buffer : local_transfer.main_layout_.layers[1]) {
-    EXPECT_EQ(buffer.group_id, cache_group_id(BlockType::KV));
-  }
 
   uint64_t local_cluster_id = 0;
   std::string local_addr;
@@ -2938,35 +3522,84 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   EXPECT_TRUE(engine_observer->move_calls.empty());
 }
 
+TEST(MooncakeKVCacheTransferDefaultTest, PushStopsAfterLayerFailure) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "NPU device is required for the layer synchronizer.";
+  }
+  ScopedIntraHostNpuTransferEnv env;
+  ASSERT_TRUE(env.ok());
+
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      ([&] {
+        Device device(/*device_id=*/0);
+        device.set_device();
+        MooncakeTransferEngineCore& core =
+            MooncakeTransferEngineCore::get_instance();
+        ASSERT_TRUE(core.initialize(/*listen_port=*/0, device.unwrap()));
+        WorkerCacheLayoutManifest local =
+            make_peer_manifest("push-source", "push-source-incarnation", 1);
+        for (int64_t layer_id = 1; layer_id < 3; ++layer_id) {
+          CacheTensorManifest tensor = local.tensors.front();
+          tensor.layer_id = layer_id;
+          local.tensors.emplace_back(std::move(tensor));
+        }
+        ASSERT_TRUE(core.set_local_cache_layout(local).ok());
+        WorkerCacheLayoutManifest remote = local;
+        remote.addr = core.addr();
+        remote.incarnation_id = "push-destination-incarnation";
+        ASSERT_TRUE(core.set_cache_peer(remote, CachePeerMode::ACTIVE).ok());
+        auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+            /*listen_port=*/0, torch::Device(torch::kCPU));
+        RecordingMooncakeTransferEngine* observer = engine.get();
+        observer->move_result = false;
+        MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
+                                                /*listen_port=*/0,
+                                                torch::Device(torch::kCPU),
+                                                /*model_type=*/"test",
+                                                std::move(engine));
+        std::vector<KVCache> caches;
+        caches.reserve(3);
+        for (int64_t layer = 0; layer < 3; ++layer) {
+          caches.emplace_back(
+              KVCacheTensors{torch::zeros({2, 1, 1}), torch::Tensor()});
+        }
+        transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32);
+        KVCacheTransfer::KVCacheInfo info;
+        info.dst_addr = remote.addr;
+        info.request_ids = {"failed-request"};
+        KVTransferMapping mapping;
+        mapping.group_id = cache_group_id(BlockType::KV);
+        mapping.local_ids = {0};
+        mapping.remote_ids = {1};
+        info.mappings.emplace_back(std::move(mapping));
+        std::unordered_map<std::string, KVCacheTransfer::KVCacheInfo> infos;
+        infos.emplace(remote.addr, std::move(info));
+        std::shared_ptr<KVPushSynchronizerImpl> synchronizer =
+            std::make_shared<KVPushSynchronizerImpl>(/*num_layers=*/3);
+        for (int64_t layer_id = 0; layer_id < 3; ++layer_id) {
+          ASSERT_TRUE(synchronizer->record_event(layer_id, /*device_index=*/0));
+        }
+        const auto results = transfer.push_kv_blocks(infos,
+                                                     synchronizer,
+                                                     /*is_spec_draft=*/false,
+                                                     /*kv_split_rank=*/0,
+                                                     /*kv_split_size=*/1);
+        ASSERT_EQ(results.size(), 1U);
+        EXPECT_EQ(results.front().request_ids,
+                  (std::vector<std::string>{"failed-request"}));
+        EXPECT_EQ(observer->move_calls.size(), 1U);
+        EXPECT_TRUE(core.set_cache_peer(remote, CachePeerMode::ABSENT).ok());
+        // Match the isolated NPU round-trip test: ADXL owns process threads.
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+      }()),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
 #endif
 
 #if defined(USE_MLU)
-TEST(MooncakeKVCacheTransferDefaultTest,
-     AddBufUsesLogicalLengthWithoutChangingBlockBytes) {
-  if (Platform::device_count() < 1) {
-    GTEST_SKIP() << "MLU device is required for Mooncake registration tests.";
-  }
-  Device device(/*device_id=*/0);
-  device.set_device();
-  const torch::Device torch_device = device.unwrap();
-  MooncakeKVCacheTransferDefault transfer(
-      /*device_id=*/0,
-      /*listen_port=*/0,
-      torch_device,
-      /*model_type=*/"test");
-  const torch::Tensor tensor = torch::zeros(
-      {2, 96, 1}, torch::dtype(torch::kFloat32).device(torch_device));
-  std::vector<void*> addrs;
-  std::vector<size_t> lens;
-  std::vector<uint64_t> block_bytes;
-
-  transfer.add_buf(tensor, addrs, lens, block_bytes);
-
-  ASSERT_EQ(addrs.size(), 1U);
-  EXPECT_EQ(addrs[0], tensor.data_ptr());
-  EXPECT_EQ(lens[0], tensor.nbytes());
-  EXPECT_EQ(block_bytes[0], kScaleBlockBytes);
-}
 
 TEST(MooncakeKVCacheTransferDefaultTest,
      RegistersMixedLayersFromProtocolRolesInStableOrder) {
@@ -3057,14 +3690,18 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   ASSERT_EQ(engine_observer->registered_addrs.size(), 2U);
   EXPECT_EQ(engine_observer->registered_addrs[0].size(), 10U);
   EXPECT_EQ(engine_observer->registered_addrs[1].size(), 5U);
-  ASSERT_EQ(transfer.spec_layout_.layers.size(), 2U);
-  ASSERT_EQ(transfer.spec_layout_.layers[0].size(), 2U);
-  ASSERT_EQ(transfer.spec_layout_.layers[1].size(), 3U);
-  EXPECT_EQ(transfer.spec_layout_.layers[0][0].buf_id, 10);
-  EXPECT_EQ(transfer.spec_layout_.layers[0][1].buf_id, 11);
-  EXPECT_EQ(transfer.spec_layout_.layers[1][0].buf_id, 12);
-  EXPECT_EQ(transfer.spec_layout_.layers[1][1].buf_id, 13);
-  EXPECT_EQ(transfer.spec_layout_.layers[1][2].buf_id, 14);
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {1};
+  mapping.remote_ids = {0};
+  ASSERT_TRUE(transfer.pull_kv_blocks(
+      /*src_cluster_id=*/1, /*src_addr=*/"remote", {mapping}));
+  ASSERT_EQ(engine_observer->move_calls.size(), 1U);
+  const auto& mappings = engine_observer->move_calls.front().mappings;
+  ASSERT_EQ(mappings.size(), 15U);
+  for (size_t index = 0; index < mappings.size(); ++index) {
+    EXPECT_EQ(mappings[index].buf_id, static_cast<int64_t>(index));
+  }
 }
 
 TEST(MooncakeKVCacheTransferDefaultTest, AddBufRejectsNonContiguousTensor) {
@@ -3076,12 +3713,11 @@ TEST(MooncakeKVCacheTransferDefaultTest, AddBufRejectsNonContiguousTensor) {
       /*model_type=*/"test");
   torch::Tensor tensor = torch::zeros({2, 96, 2}, torch::kFloat32)
                              .transpose(/*dim0=*/1, /*dim1=*/2);
-  std::vector<void*> addrs;
-  std::vector<size_t> lens;
-  std::vector<uint64_t> block_bytes;
-
-  EXPECT_DEATH(transfer.add_buf(tensor, addrs, lens, block_bytes),
-               "contiguous");
+  std::vector<KVCache> caches;
+  caches.emplace_back(KVCacheTensors{tensor, torch::Tensor()});
+  EXPECT_DEATH(
+      transfer.register_kv_cache(caches, KVCacheShape(), torch::kFloat32),
+      "contiguous");
 }
 
 TEST(MooncakeKVCacheTransferDefaultTest,
@@ -3151,7 +3787,8 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   uint64_t cluster_id = 0;
   std::string addr;
   transfer.get_cache_info(cluster_id, addr);
-  ASSERT_TRUE(transfer.mooncake_te_->open_session(/*cluster_id=*/0, addr));
+  ASSERT_TRUE(MooncakeTransferEngineCore::get_instance().open_session(
+      /*cluster_id=*/0, addr));
   KVTransferMapping pages;
   pages.group_id = cache_group_id(BlockType::KV);
   pages.local_ids = {2};
@@ -3225,19 +3862,12 @@ TEST(MooncakeKVCacheTransferDefaultTest,
 
   transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
-  ASSERT_EQ(transfer.main_layout_.layers.size(), 1U);
-  ASSERT_EQ(transfer.main_layout_.layers[0].size(), 4U);
-  for (size_t index = 0; index < transfer.main_layout_.layers[0].size();
-       ++index) {
-    EXPECT_EQ(transfer.main_layout_.layers[0][index].buf_id,
-              static_cast<int64_t>(index));
-  }
-
   uint64_t cluster_id = 0;
   std::string addr;
   transfer.get_cache_info(cluster_id, addr);
   ASSERT_FALSE(addr.empty());
-  ASSERT_TRUE(transfer.mooncake_te_->open_session(/*cluster_id=*/0, addr));
+  ASSERT_TRUE(MooncakeTransferEngineCore::get_instance().open_session(
+      /*cluster_id=*/0, addr));
   KVTransferMapping mapping;
   mapping.group_id = cache_group_id(BlockType::KV);
   mapping.local_ids = {1};

@@ -13,14 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "layers/musa/qwen3_next_hybrid_decoder_layer_base.h"
+#include "core/layers/musa/qwen3_next_hybrid_decoder_layer_base.h"
 
 #include <algorithm>
 #include <optional>
 #include <tuple>
-
-#include "kernels/musa/musa_tvmffi_stream.h"
-#include "layers/musa/normalized_hidden_states.h"
 
 namespace xllm {
 namespace layer {
@@ -29,10 +26,22 @@ Qwen3HybridDecoderLayerImplBase::Qwen3HybridDecoderLayerImplBase(
     const ModelContext& context,
     int32_t layer_id,
     std::shared_ptr<Qwen3GatedDeltaNetBaseImpl> linear_attention_module) {
+  CHECK_GE(layer_id, 0) << "MUSA hybrid layer index must be non-negative";
   const auto& model_args = context.get_model_args();
   const auto& quant_args = context.get_quant_args();
   const auto& parallel_args = context.get_parallel_args();
   const auto& options = context.get_tensor_options();
+  const std::string& model_type = model_args.model_type();
+  // Only integrated targets publish here. MTP keeps model-side publication.
+  if (model_type == "qwen3_next" || is_qwen3_5_target_model_type(model_type)) {
+    kv_push_layer_index_ = static_cast<uint32_t>(layer_id);
+  }
+  const bool is_qwen35_moe = model_type == "qwen3_5_moe" ||
+                             model_type == "qwen3_5_moe_text" ||
+                             model_type == "qwen3_5_moe_mtp";
+  CHECK(model_args.n_routed_experts() == 0 || is_qwen35_moe)
+      << "MUSA hybrid MoE currently supports qwen3_5_moe, "
+      << "qwen3_5_moe_text and qwen3_5_moe_mtp only";
   const bool use_full_attention = is_full_attention_layer(model_args, layer_id);
 
   // Initialize attention layers
@@ -57,20 +66,18 @@ Qwen3HybridDecoderLayerImplBase::Qwen3HybridDecoderLayerImplBase(
       Qwen3NextRMSNorm(
           model_args.hidden_size(), model_args.rms_norm_eps(), options));
 
-  // Initialize the feed-forward block. The target text model and its MTP
-  // draft body use different model_type strings, but share the same routed
-  // expert checkpoint. Keep both on the MUSA MoE path.
+  // Initialize the feed-forward block. Qwen3.5 uses a routed block; select the
+  // MUSA MoE path for Qwen3.5 MoE target and MTP draft models.
+  // Non-Qwen3.5 MoE model types are rejected by the CHECK above and never
+  // reach this selection.
+  CHECK_GT(model_args.decoder_sparse_step(), 0);
   auto mlp_only_layers = model_args.mlp_only_layers();
   const bool is_moe_layer =
       std::count(mlp_only_layers.begin(), mlp_only_layers.end(), layer_id) ==
           0 &&
       model_args.n_routed_experts() > 0 &&
       (layer_id + 1) % model_args.decoder_sparse_step() == 0;
-  const std::string& model_type = model_args.model_type();
-  const bool use_qwen35_moe =
-      is_moe_layer &&
-      (model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text" ||
-       model_type == "qwen3_5_moe_mtp");
+  const bool use_qwen35_moe = is_moe_layer && is_qwen35_moe;
   if (use_qwen35_moe) {
     moe_mlp_ = register_module("mlp",
                                Qwen3_5FusedMoE(model_args,
@@ -130,55 +137,23 @@ torch::Tensor Qwen3HybridDecoderLayerImplBase::forward(
     const ModelInputParams& input_params,
     const torch::Tensor& mrope_cos_sin) {
   // Pre-attention norm
-  NormalizedHiddenStates normed;
-  const bool attention_takes_fp8 = attention_
-                                       ? attention_->supports_fp8_input()
-                                       : linear_attention_->supports_fp8_input();
-  const bool keep_normed_input = !attention_;
   if (!residual.has_value()) {
     residual = x;
-    if (attention_takes_fp8 && input_norm_->supports_quant_fp8(x)) {
-      torch::Tensor normed_x;
-      std::tie(normed_x, normed.fp8_values, normed.fp8_scales) =
-          input_norm_->forward_quant_fp8(x, keep_normed_input);
-      if (keep_normed_input) {
-        x = normed_x;
-      }
-    } else {
-      x = std::get<0>(input_norm_->forward(x));
-    }
-  } else if (attention_takes_fp8 &&
-             input_norm_->supports_quant_fp8(x, residual.value())) {
-    std::tie(normed.fp8_values, normed.fp8_scales) =
-        input_norm_->forward_quant_fp8(x, residual.value(), keep_normed_input);
+    x = std::get<0>(input_norm_->forward(x));
   } else {
     std::tie(x, residual) = input_norm_->forward(x, residual);
   }
-  normed.values = x;
-  xllm::kernel::musa::sync_graph_preparation_stage(x.device());
 
   // Attention
   if (attention_) {
     x = attention_->forward(
-        positions, normed, attn_metadata, kv_cache, mrope_cos_sin);
+        positions, x, attn_metadata, kv_cache, mrope_cos_sin);
   } else {
-    x = linear_attention_->forward(
-        normed, attn_metadata, kv_cache, input_params);
+    x = linear_attention_->forward(x, attn_metadata, kv_cache, input_params);
   }
-  xllm::kernel::musa::sync_graph_preparation_stage(x.device());
 
   // Post-attention norm
-  if (mlp_ && mlp_->supports_block_fp8_quantized_input() &&
-      post_norm_->supports_quant_fp8(x, residual.value())) {
-    auto [quantized, scale] = post_norm_->forward_quant_fp8(
-        x, residual.value(), /*keep_normed_input=*/false);
-    xllm::kernel::musa::sync_graph_preparation_stage(x.device());
-    x = mlp_->forward_block_fp8_quantized(quantized, scale);
-    xllm::kernel::musa::sync_graph_preparation_stage(x.device());
-    return x;
-  }
   std::tie(x, residual) = post_norm_->forward(x, residual);
-  xllm::kernel::musa::sync_graph_preparation_stage(x.device());
 
   // MLP forward
   if (moe_mlp_) {
@@ -186,7 +161,13 @@ torch::Tensor Qwen3HybridDecoderLayerImplBase::forward(
   } else {
     x = mlp_(x);
   }
-  xllm::kernel::musa::sync_graph_preparation_stage(x.device());
+
+  if (kv_push_layer_index_.has_value() &&
+      !input_params.record_layer(*kv_push_layer_index_, x.device())) {
+    LOG(ERROR) << "Failed to record MUSA hybrid layer for KV PUSH, layer="
+               << *kv_push_layer_index_;
+    return {};
+  }
 
   return x;
 }

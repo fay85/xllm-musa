@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
-#include <string>
+#include <vector>
 
 #include "core/common/macros.h"
 #include "core/framework/config/option_category.h"
@@ -37,12 +37,16 @@ class ExecutionConfig final {
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
+  void validate() const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
         "EXECUTION OPTIONS",
         {"enable_graph",
+         "enable_static_kernel",
+         "static_kernel_cache_dir",
          "disable_graph_warmup",
+         "graph_capture_sizes",
          "enable_graph_double_buffer",
          "enable_graph_mode_decode_no_padding",
          "enable_prefill_piecewise_graph",
@@ -53,9 +57,10 @@ class ExecutionConfig final {
          "use_contiguous_input_buffer",
          "input_shm_size",
          "output_shm_size",
+         "forward_execution_timeout_ms",
          "random_seed",
-         "python_graph_backend",
          "enable_fia_decode",
+         "enable_graph_aux_hidden_states",
          "musa_prefill_graph_token_stride",
          "musa_prefill_graph_max_entries",
          "musa_prefill_warmup_reserve_mb"}};
@@ -64,7 +69,16 @@ class ExecutionConfig final {
 
   PROPERTY(bool, enable_graph) = false;
 
+  PROPERTY(bool, enable_static_kernel) = false;
+
+  // Empty selects $XDG_CACHE_HOME/xllm/static_kernel or ~/.cache/xllm/...
+  PROPERTY(std::string, static_kernel_cache_dir) = "";
+
   PROPERTY(bool, disable_graph_warmup) = false;
+
+  // Raw NPU decode token-row sizes. Each runner resolves query alignment and
+  // capacity before capture; empty keeps the existing backend policy.
+  PROPERTY(std::vector<int32_t>, graph_capture_sizes);
 
   PROPERTY(bool, enable_graph_double_buffer) = true;
 
@@ -86,11 +100,18 @@ class ExecutionConfig final {
 
   PROPERTY(uint64_t, output_shm_size) = 128;
 
+  PROPERTY(int32_t, forward_execution_timeout_ms) = 300000;
+
   PROPERTY(int32_t, random_seed) = -1;
 
-  PROPERTY(std::string, python_graph_backend) = "off";
-
   PROPERTY(bool, enable_fia_decode) = false;
+
+  // Allows a graph-captured Python target to publish its aux hidden states to
+  // the draft model instead of being forced onto the eager runner. Only the
+  // deepseek_v41 target is whitelisted; every other aux-capture target (and
+  // every draft) stays eager. Off by default so the runtime behaviour is
+  // unchanged until the graph path is validated on hardware.
+  PROPERTY(bool, enable_graph_aux_hidden_states) = false;
 
   PROPERTY(int32_t, musa_prefill_graph_token_stride) = 1024;
 

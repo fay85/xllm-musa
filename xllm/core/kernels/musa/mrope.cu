@@ -4,7 +4,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://www.apache.org/licenses/LICENSE-2.0
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,6 +18,8 @@ limitations under the License.
 #include <c10/cuda/CUDAException.h>
 #include <glog/logging.h>
 
+#include <limits>
+
 #include "core/kernels/musa/mrope.h"
 
 namespace xllm::kernel::musa {
@@ -28,6 +30,7 @@ __global__ void partial_mrope_kernel(const IndexType* positions,
                                      ScalarType* query,
                                      ScalarType* key,
                                      const ScalarType* cos_sin_cache,
+                                     int64_t cache_rows,
                                      int64_t axis_stride,
                                      int64_t position_stride,
                                      int64_t query_stride,
@@ -61,6 +64,15 @@ __global__ void partial_mrope_kernel(const IndexType* positions,
     }
     const int64_t position =
         positions[axis_index * axis_stride + token_index * position_stride];
+    // Torch-MUSA disables CUDA_KERNEL_ASSERT, including in release builds.
+    // This invariant violation is process-fatal and can poison the context;
+    // callers must not retry or reuse it. Trap before the cache read, without
+    // host synchronization that would break graph capture. Clamping would
+    // silently change the rotary result.
+    if (position < 0 || position >= cache_rows) {
+      __trap();
+      return;
+    }
     const float cosine = static_cast<float>(
         cos_sin_cache[position * rotary_dim + frequency_index]);
     const float sine =
@@ -107,9 +119,13 @@ void partial_mrope_embedding(const torch::Tensor& positions,
   CHECK_EQ(query.stride(1), 1);
   CHECK_EQ(key.stride(1), 1);
   CHECK_EQ(mrope_section.size(), 3);
+  CHECK_GE(mrope_section[0], 0);
+  CHECK_GE(mrope_section[1], 0);
+  CHECK_GE(mrope_section[2], 0);
   CHECK_EQ(mrope_section[0] + mrope_section[1] + mrope_section[2],
            rotary_dim / 2);
   CHECK_EQ(cos_sin_cache.dim(), 2);
+  CHECK_GT(cos_sin_cache.size(0), 0);
   CHECK_EQ(cos_sin_cache.size(1), rotary_dim);
   CHECK(cos_sin_cache.is_contiguous());
   CHECK_EQ(query.scalar_type(), key.scalar_type());
@@ -123,6 +139,8 @@ void partial_mrope_embedding(const torch::Tensor& positions,
   if (num_tokens == 0) {
     return;
   }
+  CHECK_LE(num_tokens, std::numeric_limits<int32_t>::max())
+      << "MRoPE token count exceeds the device grid limit";
   const c10::DeviceGuard device_guard(query.device());
   const cudaStream_t stream =
       at::cuda::getCurrentCUDAStream(query.get_device());
@@ -142,6 +160,7 @@ void partial_mrope_embedding(const torch::Tensor& positions,
                       query.data_ptr<scalar_t>(),
                       key.data_ptr<scalar_t>(),
                       cos_sin_cache.data_ptr<scalar_t>(),
+                      cos_sin_cache.size(0),
                       positions.stride(0),
                       positions.stride(1),
                       query.stride(0),

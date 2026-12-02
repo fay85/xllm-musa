@@ -17,7 +17,7 @@ from __future__ import annotations
 import torch
 
 from xllm.python.attention.backend import AttentionMetadata
-from xllm.python.model_executor.cp_utils import build_cp_context
+from xllm.python.model_executor.cp_utils import CpContext, build_cp_context
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
@@ -26,6 +26,7 @@ from xllm.python.model_executor.forward_context import (
     forward_context,
 )
 from xllm.python.model_executor.input_batch import InputBatch
+from xllm.python.model_executor.model_output import ModelOutput
 from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
 from xllm.python.models.multimodal import MultimodalInputs
 
@@ -54,6 +55,8 @@ class EagerRunner(BaseRunner):
     # the prefill sequence across these ranks; decode is left on the non-CP path.
     cp_size: int = 1
     cp_rank: int = 0
+    _cp_context_key: tuple[tuple[int, ...], tuple[int, ...], int, int, torch.device] | None = None
+    _cp_context: CpContext | None = None
 
     @property
     def model_restores_aux_hidden_under_cp(self) -> bool:
@@ -63,9 +66,9 @@ class EagerRunner(BaseRunner):
 
         Having capture layers configured is NOT sufficient: a model may
         capture aux rows yet leave them in CP-sharded order at the model
-        exit (glm_moe_dsa merges only ``hidden``; glm5_next and
-        deepseek_v4 merge the aux buffer too), and a draft reading
-        sharded rows silently consumes token-misaligned hidden.
+        exit, and a draft reading sharded rows silently consumes
+        token-misaligned hidden. GLM-5.2, GLM-5 Next and DeepSeek-V4
+        explicitly restore both buffers before opting into this capability.
 
         Necessary, NOT sufficient. This attribute is the model-side half of
         the admission only: whether a given model+algorithm pairing may run
@@ -90,22 +93,22 @@ class EagerRunner(BaseRunner):
         input_batch: InputBatch | None = None,
         layer_load_context: LayerLoadContext | None = None,
         multimodal_inputs: MultimodalInputs | None = None,
+        mtp_topk_indices: torch.Tensor | None = None,
     ) -> ModelExecutionOutput:
         cp_context = None
-        is_mla = self.attention_backend.is_mla
+        is_mla = self.attention_backend is not None and self.attention_backend.is_mla
         is_empty_rank = bool(getattr(metadata, "is_dummy", False))
         is_mla_cp_prefill = (
             not is_empty_rank and self.cp_size > 1 and is_mla and (metadata.is_prefill or metadata.is_chunked_prefill)
         )
         # B6 (research/b6-spec-verify-v3-cp-safety.md) confirmed the
         # model-level aux-hidden-buffer CP restore -- and, for glm5_next's
-        # KDA layers specifically, the ephemeral _spec_verify_v3 scratch-pool
-        # mechanism DFlash2's target-verify path uses -- are both CP-safe.
+        # KDA layers specifically, the sequence-major checkpoint updates
+        # DFlash2's target-verify path uses -- are both CP-safe.
         # Gate on the model's explicit CP aux-restore capability rather
         # than capture configuration: only a model that merges the aux
-        # buffer back to global row order (glm5_next, deepseek_v4) feeds a
-        # draft token-aligned rows; capture configured but sharded
-        # (glm_moe_dsa) or absent must both stay refused.
+        # buffer back to global row order feeds a draft token-aligned rows.
+        # Capture configured but sharded, or absent, must both stay refused.
         if is_mla_cp_prefill and metadata.is_spec_verify and not self.model_restores_aux_hidden_under_cp:
             raise NotImplementedError(
                 "Python Context-Parallel does not support this target-side speculative verification path"
@@ -114,7 +117,10 @@ class EagerRunner(BaseRunner):
             raise NotImplementedError("Python Context-Parallel does not support mixed batches")
 
         use_cp_context = (
-            not is_empty_rank and self.cp_size > 1 and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
+            self.attention_backend is not None
+            and not is_empty_rank
+            and self.cp_size > 1
+            and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
         )
         if use_cp_context:
             seq_lens = _per_seq_lens_from_metadata(
@@ -126,13 +132,20 @@ class EagerRunner(BaseRunner):
                     raise RuntimeError("Python Context-Parallel requires host query and KV sequence lengths")
             else:
                 q_seq_lens, kv_seq_lens = seq_lens
-                cp_context = build_cp_context(
-                    q_seq_lens,
-                    kv_seq_lens,
-                    self.cp_size,
-                    self.cp_rank,
-                    self.device,
-                )
+                context_key = (tuple(q_seq_lens), tuple(kv_seq_lens), self.cp_size, self.cp_rank, self.device)
+                # CP indices depend only on geometry. Reusing the previous
+                # immutable plan avoids blocking H2D copies between equal
+                # prefill chunks; retain just one plan to bound device memory.
+                if context_key != self._cp_context_key:
+                    self._cp_context = build_cp_context(
+                        q_seq_lens,
+                        kv_seq_lens,
+                        self.cp_size,
+                        self.cp_rank,
+                        self.device,
+                    )
+                    self._cp_context_key = context_key
+                cp_context = self._cp_context
 
         execution_contexts = {}
         if self.execution_metadata_builders:
@@ -147,7 +160,8 @@ class EagerRunner(BaseRunner):
         # Admission and context construction must finish before prepare(). A
         # sharded MLA backend enters CP collectives during prepare, so rejecting
         # unsupported batches afterwards could leave peer ranks deadlocked.
-        self.attention_backend.prepare(metadata)
+        if self.attention_backend is not None:
+            self.attention_backend.prepare(metadata)
 
         with forward_context(
             ForwardContext(
@@ -160,13 +174,18 @@ class EagerRunner(BaseRunner):
                 cp_context=cp_context,
                 eplb=eplb,
                 execution_contexts=execution_contexts,
+                mtp_topk_indices=mtp_topk_indices,
             )
         ):
             # Draft-MTP steps carry the target's (or previous draft step's)
             # hidden state as input_embedding; the MTP body fuses it with the
             # token embedding. Regular steps take the 2-arg path.
             if multimodal_inputs is not None:
-                return self.model(input_ids, positions, **multimodal_inputs.forward_kwargs())
-            if input_embedding is None:
-                return self.model(input_ids, positions)
-            return self.model(input_ids, positions, input_embedding)
+                output = self.model(input_ids, positions, **multimodal_inputs.forward_kwargs())
+            elif input_embedding is None:
+                output = self.model(input_ids, positions)
+            else:
+                output = self.model(input_ids, positions, input_embedding)
+        if isinstance(output, ModelOutput) and input_batch is not None:
+            return self._slice_output(output, input_batch.num_tokens, num_reqs=input_batch.num_reqs)
+        return output

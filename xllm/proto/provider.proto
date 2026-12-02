@@ -18,6 +18,8 @@ syntax = "proto3";
 option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
+import "multimodal.proto";
+
 // Provider contract version 1 is the shared xLLM Service V2 wire schema. The
 // Service validates all enum values and required semantic fields fail closed.
 enum ProviderId {
@@ -113,17 +115,14 @@ enum EngineLifecycle {
   ENGINE_LIFECYCLE_MEMBERSHIP_LOST = 5;
 }
 
-// Provider lifecycle commands are Engine-local and incarnation-fenced. The
-// deployment actuator owns CREATE/TERMINATE; an Engine only accepts drain
-// admission changes for its current immutable incarnation.
+// Provider lifecycle commands are Engine-local. The deployment actuator owns
+// CREATE/TERMINATE; an Engine only accepts drain admission changes.
 enum ProviderLifecycleAction {
   PROVIDER_LIFECYCLE_ACTION_UNSPECIFIED = 0;
   PROVIDER_LIFECYCLE_ACTION_BEGIN_DRAIN = 1;
   PROVIDER_LIFECYCLE_ACTION_CANCEL_DRAIN = 2;
 }
 
-// Stable lifecycle result codes. Callers branch on this enum and treat the
-// bounded free-form message as diagnostics only.
 enum ProviderLifecycleCode {
   PROVIDER_LIFECYCLE_CODE_UNSPECIFIED = 0;
   PROVIDER_LIFECYCLE_CODE_NOT_FOUND = 1;
@@ -164,14 +163,6 @@ enum KVEventKind {
   KV_EVENT_KIND_STORED = 1;
   KV_EVENT_KIND_REMOVED = 2;
   KV_EVENT_KIND_CLEARED = 3;
-}
-
-enum KVCacheTier {
-  KV_CACHE_TIER_UNSPECIFIED = 0;
-  KV_CACHE_TIER_HBM = 1;
-  KV_CACHE_TIER_HOST = 2;
-  KV_CACHE_TIER_SSD = 3;
-  KV_CACHE_TIER_STORE = 4;
 }
 
 enum KVEventReason {
@@ -272,23 +263,7 @@ enum AttemptLifecycleState {
 message RequestAttemptKey {
   string request_uid = 1;
   optional uint64 attempt_seq = 2;
-  // The target process identity selected by the plan. A live Engine rejects a
-  // key addressed to a different incarnation before touching resources.
   string incarnation_id = 3;
-}
-
-// Issued by D for one allocation. Echoed by P only after it has fenced new
-// submissions and all worker transfers have completed. Every field is part of
-// the proof; grant_sequence prevents reuse after bounded attempt history expires.
-message TransferGrantIdentity {
-  RequestAttemptKey key = 1;
-  string prefill_engine_uid = 2;
-  string prefill_incarnation_id = 3;
-  string decode_engine_uid = 4;
-  uint64 coordinator_epoch = 5;
-  uint64 adjacency_generation = 6;
-  uint64 link_generation = 7;
-  uint64 grant_sequence = 8;
 }
 
 message ExecutionAttemptId {
@@ -302,24 +277,7 @@ message AdmissionResult {
   AttemptLifecycleState state = 3;
   bool replayed = 4;
   optional uint64 reservation_ttl_ms = 5;
-  // Per-rank admission evidence is not part of the V2 delivery until the
-  // native and aggregated admission paths both produce and consume it.
-  reserved 6;
-  reserved "per_rank";
-  // Minimum delay before retrying a transient rejection. Callers still bound
-  // the retry by their local attempt and request-deadline budgets.
   optional uint64 retry_after_ms = 7;
-}
-
-message AttemptStatus {
-  RequestAttemptKey key = 1;
-  AttemptLifecycleState state = 2;
-  AdmissionReason reason = 3;
-  bool replayed = 4;
-  optional uint64 reservation_remaining_ms = 5;
-  // Bounded serialized first event retained after GenerationCommit so Query
-  // can repair a lost seq=0 handoff without re-enqueueing Decode.
-  bytes first_event_payload = 6;
 }
 
 enum ExecutionHoldKind {
@@ -366,7 +324,6 @@ message ExecutionResourceHold {
 
 message ProviderIdentity {
   string engine_uid = 1;
-  string incarnation_id = 2;
   ProviderId provider_id = 3;
   string runtime_family = 4;
   string runtime_version = 5;
@@ -402,6 +359,8 @@ message ModelDescriptor {
   string quantization = 4;
   // Digest of the complete tokenizer + template rendering contract.
   string renderer_digest = 5;
+  reserved 6;
+  reserved "processor_digest";
 }
 
 message TopologyDescriptor {
@@ -416,12 +375,6 @@ message TopologyDescriptor {
   string super_node_id = 8;
 }
 
-message StorageKVDescriptor {
-  string storage_kv_layout_digest = 1;
-  string store_serialization_version = 2;
-  string derivation = 3;
-}
-
 message KVDescriptor {
   string kv_layout_digest = 1;
   string cache_dtype = 2;
@@ -431,21 +384,12 @@ message KVDescriptor {
   string connector = 6;
   string connector_version = 7;
   repeated TransferMode transfer_modes = 8;
-  optional StorageKVDescriptor storage = 9;
-  // Opaque, domain-separated digest of the canonical cache namespace used by
-  // both Engine block hashing and Service-side prefix prediction.
-  string kv_namespace = 10;
   uint32 hash_version = 11;
   uint64 hash_seed = 12;
-  // Exact logical KV bytes owned by one transfer rank for one prompt token.
-  // Native Engines publish this only when the allocated layout can be derived
-  // without an accelerator- or connector-specific estimate. Absence means the
-  // Router must use an explicit deployment calibration or fail closed.
-  optional uint64 logical_bytes_per_token = 13;
   // Native PUSH semantic compatibility, independent of local logical block
   // size, CP/KV split and head placement. Engine binds model/cache semantics
   // and isolation identity into this digest; actual byte coverage is still
-  // negotiated by EnsureLink. Local hashing MUST continue using fields 3/10.
+  // negotiated by the P/D link. Local hashing MUST continue using fields 3/10.
   // Absent on older Engines: peers then require the legacy exact KV contract.
   string transfer_compatibility_digest = 14;
 }
@@ -455,6 +399,44 @@ message SchedulerDescriptor {
   uint32 max_num_seqs = 2;
   uint64 max_num_batched_tokens = 3;
   string scheduler_policy_digest = 4;
+}
+
+// A drain is complete only when admission is closed and every Engine-local
+// source of owned or in-flight work is zero.
+message ProviderDrainProof {
+  bool admission_closed = 1;
+  uint64 prefill_queue = 2;
+  uint64 active_transfers = 3;
+  uint64 active_reservations = 4;
+  uint64 decode_sequences = 5;
+  uint64 pending_output = 6;
+  uint64 pending_cleanup = 7;
+}
+
+message ProviderLifecycleCommand {
+  uint32 schema_version = 1;
+  string operation_id = 2;
+  string leader_incarnation = 3;
+  uint64 leader_epoch = 4;
+  uint64 desired_generation = 5;
+  string engine_uid = 6;
+  string engine_incarnation = 7;
+  ProviderLifecycleAction action = 8;
+}
+
+message ProviderLifecycleResponse {
+  ProviderLifecycleCode code = 1;
+  string operation_id = 2;
+  ProviderLifecycleAction action = 3;
+  string leader_incarnation = 4;
+  uint64 leader_epoch = 5;
+  uint64 desired_generation = 6;
+  string engine_uid = 7;
+  string engine_incarnation = 8;
+  EngineLifecycle lifecycle = 9;
+  ProviderDrainProof drain = 10;
+  bool replayed = 11;
+  string message = 12;
 }
 
 message ProviderDescriptor {
@@ -468,6 +450,9 @@ message ProviderDescriptor {
   SchedulerDescriptor scheduler = 8;
   repeated ProviderCapability capabilities = 9;
   string profile_digest = 10;
+  // Immutable deployment membership, independent of the execution profile.
+  // Empty denotes the legacy unpooled resource domain.
+  string instance_pool_id = 11;
 }
 
 message CanonicalRequest {
@@ -492,6 +477,26 @@ message CanonicalRequest {
   optional uint64 tpot_slo_ms = 19;
 }
 
+message PromptMediaSource {
+  MMInputData media = 1;
+  ProviderEngineKey preprocessing_engine = 2;
+}
+
+// Prepared text and ordered original media for Native Prefill.
+message MultimodalPrompt {
+  repeated int32 token_ids = 1;
+  MMDataEntry mm_data = 2;
+  repeated PromptMediaSource sources = 3;
+  // Prepared prompts require an exact registered model revision and metadata
+  // contract. Media sources follow input order.
+  string model_revision = 4;
+  // Legacy descriptive hint; payload structure determines decoding. This field
+  // is not a capability or cache-routing switch.
+  string metadata_format = 5;
+  // Rendered text before the Native prompt processor expands media tokens.
+  string prompt_text = 6;
+}
+
 message EncodedRequest {
   ProviderId provider_id = 1;
   TokenCountQuality token_count_quality = 2;
@@ -499,6 +504,7 @@ message EncodedRequest {
   uint64 prompt_tokens_upper_bound = 4;
   string renderer_digest = 5;
   bytes provider_payload = 6;
+  MultimodalPrompt multimodal_prompt = 7;
 }
 
 message PerDpEngineState {
@@ -513,72 +519,15 @@ message PerDpEngineState {
   // values alone cannot distinguish reflected dispatch from real shrinkage.
   optional uint64 kv_total_blocks = 8;
   optional uint64 admission_capacity = 9;
-  // Prefix-cache blocks that are not referenced by an active sequence and
-  // can therefore be evicted synchronously by the allocator before admitting
-  // new work. These blocks remain part of kv_total_blocks.
-  optional uint64 prefix_cache_reclaimable_blocks = 10;
-  // Engine-selected headroom excluded from upstream dispatch credit. Zero is
-  // valid when the Service batch-credit safety factor supplies the reserve.
-  optional uint64 admission_reserve_blocks = 11;
-}
-
-// A drain is complete only when admission is closed and every Engine-local
-// source of owned or in-flight work is zero. CPU providers must report the
-// same proof contract as accelerator providers; active_transfers includes
-// simulated or real HBM/KV movement.
-message ProviderDrainProof {
-  bool admission_closed = 1;
-  uint64 prefill_queue = 2;
-  uint64 active_transfers = 3;
-  uint64 active_reservations = 4;
-  uint64 decode_sequences = 5;
-  uint64 pending_output = 6;
-  uint64 pending_cleanup = 7;
-}
-
-message ProviderLifecycleCommand {
-  uint32 schema_version = 1;
-  string operation_id = 2;
-  string leader_incarnation = 3;
-  // Monotonic fencing token derived from the master-election key revision.
-  uint64 leader_epoch = 4;
-  uint64 desired_generation = 5;
-  string engine_uid = 6;
-  string engine_incarnation = 7;
-  ProviderLifecycleAction action = 8;
-}
-
-message ProviderLifecycleResponse {
-  ProviderLifecycleCode code = 1;
-  string operation_id = 2;
-  ProviderLifecycleAction action = 3;
-  string leader_incarnation = 4;
-  uint64 leader_epoch = 5;
-  uint64 desired_generation = 6;
-  string engine_uid = 7;
-  string engine_incarnation = 8;
-  EngineLifecycle lifecycle = 9;
-  ProviderDrainProof drain = 10;
-  bool replayed = 11;
-  string message = 12;
 }
 
 message EngineState {
   string engine_uid = 1;
-  string incarnation_id = 2;
-  uint64 state_seq = 3;
-  uint64 observed_at_unix_ms = 4;
   EngineLifecycle lifecycle = 5;
   EngineOwnership ownership = 6;
   HealthStatus shallow_health = 7;
   HealthStatus deep_health = 8;
   repeated PerDpEngineState per_dp = 9;
-  // Dynamic performance ranking is not part of the current V2 delivery.
-  // Keep the retired tags unavailable until measured-window semantics and a
-  // calibrated routing consumer are implemented together.
-  reserved 10, 11, 12, 13;
-  reserved "latency_histogram_delta", "throughput_tokens_per_second",
-      "connector_state", "failure_counters";
   StateQuality state_quality = 14;
   ProviderId provider_id = 15;
   string profile_digest = 16;
@@ -598,25 +547,18 @@ message ProviderEngineKey {
   string incarnation_id = 4;
 }
 
-// Identity and ordering domain for one Engine KV stream. kv_namespace is an
-// opaque digest of the cache-semantics namespace defined by design/08; the
-// Service compares it for equality and never interprets hardware details.
+// Identity and ordering domain for one Engine KV stream.
 message KVStreamIdentity {
   ProviderEngineKey engine = 1;
   string model_revision = 2;
-  string kv_namespace = 3;
+  // Process identity of the Engine publishing this stream. A restart at the
+  // same engine_uid gets a new value.
+  string incarnation_id = 3;
   uint64 cache_epoch = 4;
 }
 
 message KVBlockEntry {
   bytes block_hash = 1;
-  bytes parent_hash = 2;
-  uint64 token_begin = 3;
-  uint64 token_end = 4;
-  string cache_group = 5;
-  KVCacheTier tier = 6;
-  uint32 dp_rank = 7;
-  uint32 device_rank = 8;
 }
 
 message KVEvent {
@@ -624,31 +566,28 @@ message KVEvent {
   KVEventKind kind = 2;
   optional KVBlockEntry block = 3;
   KVEventReason reason = 4;
-  optional uint64 event_age_ms_at_publish = 5;
 }
 
-// Engine -> current master. A single Engine has at most one batch in flight;
-// retries reuse the same sequences. gap_before_events invalidates KV credit
-// even when no events fit in this batch.
+// Engine -> current master. commit_version is the resident version after this
+// batch was applied locally. A failed earlier commit stays attached until the
+// Service version covers it.
 message KVEventBatch {
   uint32 contract_version = 1;
   KVStreamIdentity identity = 2;
   repeated KVEvent events = 3;
-  bool gap_before_events = 4;
-  uint64 last_event_seq = 5;
-  // Queue age accumulated across Engine and Service hops. Receivers fail
-  // closed when this exceeds their KV observation TTL.
-  optional uint64 batch_age_ms_at_publish = 6;
+  // Resident version committed with this batch. Strictly increases per batch.
+  uint64 commit_version = 7;
+  // Version of the previous committed batch. Zero means this is the first.
+  uint64 previous_commit_version = 8;
+  // Present when an earlier commit was not delivered. Service pulls a snapshot
+  // when this is newer than its local version.
+  optional uint64 failed_commit_version = 9;
+  optional string failed_commit_error = 10;
 }
 
 message KVCacheSnapshotRequest {
   uint32 contract_version = 1;
   KVStreamIdentity identity = 2;
-  string snapshot_id = 3;
-  uint64 cursor = 4;
-  uint32 max_entries = 5;
-  uint64 max_bytes = 6;
-  uint64 max_generation_time_ms = 7;
 }
 
 message KVCacheSnapshotPage {
@@ -656,18 +595,12 @@ message KVCacheSnapshotPage {
   KVSnapshotStatus status = 2;
   string status_message = 3;
   KVStreamIdentity identity = 4;
-  string snapshot_id = 5;
-  uint64 base_event_seq = 6;
+  // Full resident hash set copied under the same lock as commit_version.
   repeated KVBlockEntry entries = 7;
-  uint64 next_cursor = 8;
-  bool done = 9;
   uint64 serialized_bytes = 10;
+  uint64 commit_version = 11;
 }
 
-// Result of an idempotent, incarnation-fenced request to make one P/D data
-// link usable. CONNECTING is reserved for nonblocking transports; the current
-// native brpc implementation completes one singleflight attempt before
-// replying READY or a bounded rejection.
 enum EnsureLinkDisposition {
   ENSURE_LINK_DISPOSITION_UNSPECIFIED = 0;
   ENSURE_LINK_DISPOSITION_READY = 1;
@@ -681,11 +614,6 @@ enum EnsureLinkDisposition {
   ENSURE_LINK_DISPOSITION_DRAINING = 9;
 }
 
-// Transport-neutral proof carried by Service to the Decode Worker before any
-// Prefill execution is admitted. Both identities include incarnation fencing;
-// compatibility_proof is the digest derived from the immutable Provider
-// descriptors, while (coordinator_epoch, adjacency_generation) fences stale
-// sparse-graph commands across both graph rebuilds and Coordinator handoff.
 message EnsureLinkSpec {
   uint32 contract_version = 1;
   ProviderEngineKey prefill = 2;
@@ -726,7 +654,7 @@ message DeadlineBudget {
 }
 
 message ExecutionPlan {
-  // Version 1 covers the original Provider execution envelope. D18 Native
+  // Version 1 covers the original Provider execution envelope. Native
   // REMOTE_PD uses version 2 so old readers reject routes whose additive
   // Coordinator/adjacency/link generation fields they cannot validate.
   uint32 contract_version = 1;
@@ -741,10 +669,6 @@ message ExecutionPlan {
   BindingStage binding_stage = 10;
   string compatibility_proof = 11;
   bytes provider_payload = 12;
-  // Prediction is omitted from the current V2 delivery rather than
-  // publishing a fixed placeholder with no calibrated consumer.
-  reserved 13;
-  reserved "prediction";
   DeadlineBudget deadline_budget = 14;
   repeated string reason_codes = 15;
   repeated ProviderCapability required_capabilities = 16;
@@ -752,19 +676,10 @@ message ExecutionPlan {
   double score = 18;
 }
 
-enum CorrelationIdSource {
-  CORRELATION_ID_SOURCE_UNSPECIFIED = 0;
-  CORRELATION_ID_SOURCE_UPSTREAM = 1;
-  CORRELATION_ID_SOURCE_SERVICE_GENERATED = 2;
-}
-
-// Field numbers match the xllm-service V2 wire correlation.
-message RequestCorrelation {
-  string global_request_id = 1;
-  string trace_id = 2;
-  string request_uid = 3;
-  optional uint64 attempt_seq = 4;
-  CorrelationIdSource global_request_id_source = 5;
-  CorrelationIdSource trace_id_source = 6;
-  string erp = 7;
+message ImageMediaInput {
+  oneof content {
+    string url = 1;
+    bytes data = 2;
+  }
+  map<string, string> headers = 3;
 }

@@ -16,6 +16,7 @@ cc_library(
 
 # Define the base dependencies
 set(BASE_DEPS
+  :util
   :multimodal
   :processor_cache
   :common
@@ -25,13 +26,12 @@ set(BASE_DEPS
   :chat_template
   glog::glog
   torch
-  torch_python
+  nlohmann_json::nlohmann_json
 )
-
 
 # Define the library
 cc_library(
-  NAME 
+  NAME
     processors
   HDRS
     transforms.h
@@ -41,11 +41,15 @@ cc_library(
     audio_processor.h
     image_processor.h
     prompt_processor.h
+    processor_config.h
     clip_image_processor.h
     clip_prompt_processor.h
+    deepseek_v41_image_processor.h
+    deepseek_v41_prompt_processor.h
     glm4v_image_processor.h
     joyai_asr_audio_processor.h
     joyai_asr_prompt_processor.h
+    joytalker_audio_processor.h
     kimi25_image_processor.h
     glm4v_prompt_processor.h
     glm4v_video_processor.h
@@ -57,7 +61,6 @@ cc_library(
     qwen2_vl_image_processor.h
     qwen2_vl_video_processor.h
     qwen3_omni_video_processor.h
-    qwen3_omni_image_processor.h
     qwen3_vl_prompt_processor.h
     qwen3_vl_video_processor.h
     qwen3_omni_audio_processor.h
@@ -69,9 +72,12 @@ cc_library(
     multimodal_processor.cpp
     clip_image_processor.cpp
     clip_prompt_processor.cpp
+    deepseek_v41_image_processor.cpp
+    deepseek_v41_prompt_processor.cpp
     glm4v_image_processor.cpp
     joyai_asr_audio_processor.cpp
     joyai_asr_prompt_processor.cpp
+    joytalker_audio_processor.cpp
     kimi25_image_processor.cpp
     glm4v_prompt_processor.cpp
     glm4v_video_processor.cpp
@@ -83,11 +89,11 @@ cc_library(
     qwen2_vl_image_processor.cpp
     qwen2_vl_video_processor.cpp
     qwen3_omni_video_processor.cpp
-    qwen3_omni_image_processor.cpp
     qwen3_vl_prompt_processor.cpp
     qwen3_vl_video_processor.cpp
     qwen3_omni_audio_processor.cpp
     qwen3_omni_prompt_processor.cpp
   DEPS
     ${BASE_DEPS}
+    proto::xllm_proto
 )

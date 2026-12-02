@@ -19,6 +19,7 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -73,99 +74,21 @@ std::string make_store_local_hostname(const std::string& configured,
   return host + ":" + std::to_string(port + worker_id);
 }
 
-bool has_tensor(const torch::Tensor& tensor) {
-  return tensor.defined() && tensor.numel() > 0;
-}
-
-BlockTypeTensorMap build_block_type_tensor_map(const KVCache& kv_cache,
-                                               BlockType type,
-                                               int64_t replicated_block_pages) {
-  BlockTypeTensorMap tensors;
-
-  const torch::Tensor key_cache = kv_cache.get_k_cache();
-  const torch::Tensor value_cache = kv_cache.get_v_cache();
-  const torch::Tensor index_cache = kv_cache.get_index_cache();
-  const torch::Tensor conv_cache = kv_cache.get_conv_cache();
-  const torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
-  const torch::Tensor swa_cache = kv_cache.get_swa_cache();
-  const std::optional<torch::Tensor> index_cache_scale =
-      kv_cache.get_indexer_cache_scale();
-
-  switch (type) {
-    case BlockType::KV:
-      if (has_tensor(conv_cache) || has_tensor(ssm_cache) ||
-          has_tensor(swa_cache)) {
-        return {};
-      }
-      // Fold every replicated role into one dim0 row per logical block so the
-      // host transfer's "block id == dim0 row" contract holds under kv_split:
-      // K/V follow the pool's replicated_block_pages (a standalone drafter
-      // replicates), INDEX/INDEX_SCALE follow the NPU indexer replication.
-      if (has_tensor(key_cache)) {
-        tensors.emplace(
-            KVCacheTensorRole::KEY,
-            fold_tensor_rows_for_transfer(
-                key_cache, KVCacheTensorRole::KEY, replicated_block_pages));
-      }
-      if (has_tensor(value_cache)) {
-        tensors.emplace(
-            KVCacheTensorRole::VALUE,
-            fold_tensor_rows_for_transfer(
-                value_cache, KVCacheTensorRole::VALUE, replicated_block_pages));
-      }
-      if (has_tensor(index_cache)) {
-        tensors.emplace(
-            KVCacheTensorRole::INDEX,
-            fold_tensor_rows_for_transfer(
-                index_cache, KVCacheTensorRole::INDEX, replicated_block_pages));
-      }
-      // Quantized index state and scale must move together.
-      if (index_cache_scale.has_value() &&
-          has_tensor(index_cache_scale.value())) {
-        tensors.emplace(
-            KVCacheTensorRole::INDEX_SCALE,
-            fold_tensor_rows_for_transfer(index_cache_scale.value(),
-                                          KVCacheTensorRole::INDEX_SCALE,
-                                          replicated_block_pages));
-      }
-      return tensors;
-    case BlockType::LINEAR: {
-      if (!has_tensor(conv_cache) && !has_tensor(ssm_cache)) {
-        return {};
-      }
-      CHECK(has_tensor(conv_cache) && has_tensor(ssm_cache))
-          << "LINEAR transfer requires both Conv and SSM cache tensors.";
-      return kv_cache.get_block_type_tensors(type, /*checkpoint_row=*/0);
-    }
-    case BlockType::SWA:
-      // The persistent SWA window is restored for every DSV4 layer.
-      if (has_tensor(swa_cache)) {
-        tensors.emplace(KVCacheTensorRole::SWA, swa_cache);
-      }
-      return tensors;
-    case BlockType::C4:
-      if (!has_tensor(swa_cache) || has_tensor(value_cache) ||
-          !has_tensor(key_cache) || !has_tensor(index_cache)) {
-        return {};
-      }
-      tensors.emplace(KVCacheTensorRole::KEY, key_cache);
-      tensors.emplace(KVCacheTensorRole::INDEX, index_cache);
-      if (index_cache_scale.has_value() &&
-          has_tensor(index_cache_scale.value())) {
-        tensors.emplace(KVCacheTensorRole::INDEX_SCALE,
-                        index_cache_scale.value());
-      }
-      return tensors;
-    case BlockType::C128:
-      if (!has_tensor(swa_cache) || has_tensor(value_cache) ||
-          !has_tensor(key_cache) || has_tensor(index_cache)) {
-        return {};
-      }
-      tensors.emplace(KVCacheTensorRole::KEY, key_cache);
-      return tensors;
-    default:
-      return {};
+bool same_copy_layout(const BlockTypeTensorMap& lhs,
+                      const BlockTypeTensorMap& rhs) {
+  if (lhs.size() != rhs.size()) {
+    return false;
   }
+  auto left = lhs.begin();
+  auto right = rhs.begin();
+  for (; left != lhs.end(); ++left, ++right) {
+    if (left->first != right->first ||
+        left->second.scalar_type() != right->second.scalar_type() ||
+        left->second.sizes() != right->second.sizes()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -255,11 +178,28 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
   if (options_.host_blocks_factor() > 1.0) {
     int64_t max_layer_count = 0;
     std::vector<HostKVGroupLayout> combined_groups;
+    const HostCachePlan* target_plan = nullptr;
+    for (CacheRole role : {CacheRole::TARGET, CacheRole::DRAFT}) {
+      for (CacheDomain& domain : cache_domains_) {
+        if (domain.role != role) {
+          continue;
+        }
+        domain.host_plan = build_host_cache_plan(*domain.device_kv_caches,
+                                                 domain.kv_cache_shape,
+                                                 domain.create_options,
+                                                 options_.host_blocks_factor(),
+                                                 options_.instance_role(),
+                                                 domain.enable_mla,
+                                                 target_plan);
+        if (role == CacheRole::TARGET) {
+          target_plan = &domain.host_plan;
+        }
+      }
+    }
+    int32_t next_group_id = 0;
     for (CacheDomain& domain : cache_domains_) {
-      domain.device_caches_by_type = build_device_groups(&domain);
-      create_host_cache(&domain);
-      domain.host_layout =
-          std::make_unique<HostKVLayout>(create_host_kv_layout(domain));
+      domain.host_layout = std::make_unique<HostKVLayout>(
+          create_host_kv_layout(&domain, &next_group_id));
       max_layer_count = std::max<int64_t>(
           max_layer_count,
           static_cast<int64_t>(domain.device_kv_caches->size()));
@@ -286,15 +226,34 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     for (CacheDomain& domain : cache_domains_) {
       CHECK(!domain.store_key_component.empty())
           << "Mooncake Store requires a cache key component.";
-      for (auto& [block_type, host_cache] : domain.host_caches_by_type) {
-        store_index[block_type].emplace_back(
-            HostCacheStoreEntry{domain.handle,
-                                domain.store_key_component,
-                                host_cache.get(),
-                                domain.enable_mla,
-                                domain.role == CacheRole::TARGET});
+      std::map<BlockType, std::vector<HostCacheStoreGroup>> resource_groups;
+      for (const HostKVGroupLayout& group : domain.host_layout->groups()) {
+        std::vector<int64_t> layer_ids;
+        layer_ids.reserve(group.layers.size());
+        for (const HostKVLayerLayout& layer : group.layers) {
+          CHECK_EQ(layer.group_layer_slot,
+                   static_cast<int64_t>(layer_ids.size()));
+          layer_ids.emplace_back(layer.absolute_layer_id);
+        }
+        const BlockType resource = domain.group_resources.at(group.group_id);
+        resource_groups[resource].emplace_back(
+            HostCacheStoreGroup{std::move(layer_ids), group.host_roles});
+      }
+      for (auto& [resource, groups] : resource_groups) {
+        const bool replicated =
+            resource == BlockType::KV && domain.host_plan.kv_tp_replicated;
+        store_index[resource].emplace_back(HostCacheStoreEntry{
+            domain.handle,
+            domain.store_key_component,
+            replicated,
+            domain.role == CacheRole::TARGET,
+            std::move(groups),
+            resource == BlockType::KV    ? domain.host_plan.block_size
+            : resource == BlockType::SWA ? domain.host_plan.window_block_size
+                                         : 0});
       }
     }
+
     KVCacheStoreInitConfig store_config;
     const std::string store_local_hostname = make_store_local_hostname(
         options_.store_local_hostname(), options_.store_worker_id());
@@ -365,125 +324,84 @@ void HierarchyKVCacheTransfer::shutdown() {
   kv_cache_store_.reset();
   for (CacheDomain& domain : cache_domains_) {
     domain.host_layout.reset();
-    domain.host_caches_by_type.clear();
+    domain.host_regions.clear();
   }
   std::lock_guard<std::mutex> lock(mutex_);
   load_handles_.clear();
 }
 
-int32_t HierarchyKVCacheTransfer::domain_group_id(CacheHandle handle,
-                                                  BlockType block_type) {
-  // The enum is append-only, so the largest cache_group_id may belong to an
-  // appended enumerator (C2) rather than to LINEAR. Derive the packing modulus
-  // from the true maximum so (handle, block_type) stays collision-free.
-  constexpr int32_t kBlockTypeCount =
-      std::max({cache_group_id(BlockType::KV),
-                cache_group_id(BlockType::SWA),
-                cache_group_id(BlockType::C4),
-                cache_group_id(BlockType::C128),
-                cache_group_id(BlockType::EMBEDDING),
-                cache_group_id(BlockType::LINEAR),
-                cache_group_id(BlockType::C1),
-                cache_group_id(BlockType::C2)}) +
-      1;
-  CHECK_LE(handle,
-           static_cast<CacheHandle>(
-               (std::numeric_limits<int32_t>::max() - kBlockTypeCount + 1) /
-               kBlockTypeCount));
-  return static_cast<int32_t>(handle) * kBlockTypeCount +
-         cache_group_id(block_type);
-}
-
-HierarchyKVCacheTransfer::GroupedCaches
-HierarchyKVCacheTransfer::build_device_groups(CacheDomain* domain) const {
-  CHECK(domain != nullptr);
-  CHECK(domain->device_kv_caches != nullptr);
-  // TODO(V4.1): PD / hierarchy migration for the V4.1 TOKEN groups (C1/C2)
-  // is deferred — the milestone runs with PD off. C1/C2 caches are skipped
-  // here and in build_block_type_tensor_map below; extending this list also
-  // requires wiring their tensor roles in build_block_type_tensor_map.
-  // (domain_group_id stays collision-free: kBlockTypeCount is the maximum
-  // cache_group_id across all enumerators, appended ones included.)
-  GroupedCaches device_groups;
-  const std::vector<BlockType> block_types = {BlockType::KV,
-                                              BlockType::LINEAR,
-                                              BlockType::SWA,
-                                              BlockType::C4,
-                                              BlockType::C128};
-  for (int64_t layer_id = 0;
-       layer_id < static_cast<int64_t>(domain->device_kv_caches->size());
-       ++layer_id) {
-    KVCache& kv_cache =
-        domain->device_kv_caches->at(static_cast<size_t>(layer_id));
-    for (BlockType type : block_types) {
-      if (!build_block_type_tensor_map(
-               kv_cache, type, domain->kv_cache_shape.replicated_block_pages())
-               .empty()) {
-        device_groups[type].emplace_back(&kv_cache);
-        domain->layer_ids_by_type[type].emplace_back(layer_id);
-      }
-    }
-  }
-  return device_groups;
-}
-
-void HierarchyKVCacheTransfer::create_host_cache(CacheDomain* domain) {
-  CHECK(domain != nullptr);
-  CHECK(!domain->device_caches_by_type.empty())
-      << "Device cache groups must not be empty.";
-  for (const auto& [block_type, group_caches] : domain->device_caches_by_type) {
-    if (group_caches.empty()) {
-      continue;
-    }
-    KVCacheCreateOptions host_options = domain->create_options;
-    host_options.device(torch::Device(torch::kCPU))
-        .enable_xtensor(false)
-        .tensor_allocator(nullptr)
-        .host_blocks_factor(options_.host_blocks_factor());
-#if defined(USE_NPU)
-    host_options.enable_kv_cache_huge_page_allocator(false);
-#endif
-    domain->host_caches_by_type[block_type] =
-        std::make_unique<KVCache>(domain->kv_cache_shape,
-                                  host_options,
-                                  block_type,
-                                  static_cast<int64_t>(group_caches.size()));
-  }
-}
-
 HostKVLayout HierarchyKVCacheTransfer::create_host_kv_layout(
-    const CacheDomain& domain) const {
+    CacheDomain* domain,
+    int32_t* next_group_id) const {
+  CHECK(domain != nullptr);
+  CHECK(next_group_id != nullptr);
   std::vector<HostKVGroupLayout> groups;
-  groups.reserve(domain.device_caches_by_type.size());
-  for (const auto& [block_type, group_caches] : domain.device_caches_by_type) {
-    auto host_it = domain.host_caches_by_type.find(block_type);
-    auto layer_ids_it = domain.layer_ids_by_type.find(block_type);
-    CHECK(host_it != domain.host_caches_by_type.end());
-    CHECK(layer_ids_it != domain.layer_ids_by_type.end());
-    CHECK_EQ(group_caches.size(), layer_ids_it->second.size());
-
-    HostKVGroupLayout group;
-    group.group_id = domain_group_id(domain.handle, block_type);
-    group.host_roles = host_it->second->get_block_type_tensors(block_type);
-    group.layers.reserve(group_caches.size());
-    for (size_t layer_slot = 0; layer_slot < group_caches.size();
-         ++layer_slot) {
-      HostKVLayerLayout layer;
-      layer.absolute_layer_id = layer_ids_it->second[layer_slot];
-      layer.group_layer_slot = static_cast<int64_t>(layer_slot);
-      layer.device_roles = build_block_type_tensor_map(
-          *group_caches[layer_slot],
-          block_type,
-          domain.kv_cache_shape.replicated_block_pages());
-      layer.device_cache = group_caches[layer_slot];
-      layer.block_type = block_type;
-      group.layers.emplace_back(std::move(layer));
+  std::map<BlockType, std::vector<size_t>> resource_groups;
+  const int64_t num_layers =
+      static_cast<int64_t>(domain->device_kv_caches->size());
+  groups.reserve(static_cast<size_t>(num_layers));
+  for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
+    KVCache& cache = domain->device_kv_caches->at(layer_id);
+    for (const BlockType resource :
+         {BlockType::KV, BlockType::SWA, BlockType::LINEAR}) {
+      BlockTypeTensorMap tensors =
+          cache.get_block_type_tensors(resource, /*checkpoint_row=*/0);
+      if (tensors.empty()) {
+        continue;
+      }
+      if (!domain->kv_cache_shape.has_grouped_cache_layout()) {
+        for (auto& [role, tensor] : tensors) {
+          tensor = fold_tensor_rows_for_transfer(
+              tensor, role, domain->kv_cache_shape.replicated_block_pages());
+        }
+      }
+      std::vector<size_t>& candidates = resource_groups[resource];
+      const auto compatible =
+          std::find_if(candidates.begin(), candidates.end(), [&](size_t index) {
+            return same_copy_layout(groups[index].layers.front().device_roles,
+                                    tensors);
+          });
+      size_t index = 0;
+      if (compatible == candidates.end()) {
+        CHECK_LT(*next_group_id, std::numeric_limits<int32_t>::max());
+        index = groups.size();
+        groups.emplace_back(HostKVGroupLayout{(*next_group_id)++});
+        candidates.emplace_back(index);
+        domain->group_resources.emplace(groups.back().group_id, resource);
+      } else {
+        index = *compatible;
+      }
+      HostKVGroupLayout& group = groups[index];
+      group.layers.emplace_back(
+          HostKVLayerLayout{layer_id,
+                            static_cast<int64_t>(group.layers.size()),
+                            std::move(tensors),
+                            &cache,
+                            resource});
     }
-    groups.emplace_back(std::move(group));
   }
-  return HostKVLayout(static_cast<int64_t>(domain.device_kv_caches->size()),
-                      std::move(groups),
-                      device_);
+  size_t allocation_count = 0;
+  for (const HostKVGroupLayout& group : groups) {
+    allocation_count += group.layers.front().device_roles.size();
+  }
+  domain->host_regions.reserve(allocation_count);
+  for (HostKVGroupLayout& group : groups) {
+    const BlockType resource = domain->group_resources.at(group.group_id);
+    for (const auto& [role, tensor] : group.layers.front().device_roles) {
+      std::vector<int64_t> shape = tensor.sizes().vec();
+      shape[0] = domain->host_plan.block_counts.at(resource);
+      shape.insert(shape.begin() + 1,
+                   static_cast<int64_t>(group.layers.size()));
+      torch::Tensor host_tensor;
+      domain->host_regions.emplace_back();
+      create_host_page_aligned_tensor(shape,
+                                      tensor.scalar_type(),
+                                      &host_tensor,
+                                      &domain->host_regions.back());
+      group.host_roles.emplace(role, std::move(host_tensor));
+    }
+  }
+  return HostKVLayout(num_layers, std::move(groups), device_);
 }
 
 HostKVRequest HierarchyKVCacheTransfer::make_request(
@@ -498,19 +416,20 @@ HostKVRequest HierarchyKVCacheTransfer::make_request(
     const bool is_load = transfer_type == TransferType::H2D;
     bool has_participating_domain = false;
     for (const CacheDomain& domain : cache_domains_) {
-      if (domain.host_caches_by_type.find(info.block_type) ==
-          domain.host_caches_by_type.end()) {
-        continue;
+      for (const auto& [group_id, resource] : domain.group_resources) {
+        if (info.block_type != resource) {
+          continue;
+        }
+        has_participating_domain = true;
+        std::vector<HostKVMapping>& mappings = domain.role == CacheRole::DRAFT
+                                                   ? request.draft_mappings
+                                                   : request.target_mappings;
+        mappings.emplace_back(
+            HostKVMapping{group_id,
+                          is_load ? info.src_block_id : info.dst_block_id,
+                          is_load ? info.dst_block_id : info.src_block_id,
+                          info.checkpoint_row});
       }
-      has_participating_domain = true;
-      std::vector<HostKVMapping>& mappings = domain.role == CacheRole::DRAFT
-                                                 ? request.draft_mappings
-                                                 : request.target_mappings;
-      mappings.emplace_back(
-          HostKVMapping{domain_group_id(domain.handle, info.block_type),
-                        is_load ? info.src_block_id : info.dst_block_id,
-                        is_load ? info.dst_block_id : info.src_block_id,
-                        info.checkpoint_row});
     }
     CHECK(has_participating_domain)
         << "No KV cache domain supports block type "
@@ -565,22 +484,6 @@ uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
   }
 }
 
-uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
-    uint64_t /*batch_id*/,
-    Slice<BlockTransferInfo>& block_transfer_info) {
-  CHECK(registration_finalized_)
-      << "Hierarchy KV cache registration is not finalized.";
-  CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
-  CHECK(!block_transfer_info.empty());
-  CHECK(kv_cache_store_ != nullptr);
-  if (block_transfer_info[0].transfer_type == TransferType::G2H) {
-    return kv_cache_store_->batch_get(block_transfer_info);
-  }
-  LOG(ERROR) << "Unsupported slice transfer type: "
-             << static_cast<uint32_t>(block_transfer_info[0].transfer_type);
-  return 0;
-}
-
 std::vector<uint8_t> HierarchyKVCacheTransfer::prefetch_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info,
     StoreGetStats* stats) {
@@ -622,8 +525,11 @@ bool HierarchyKVCacheTransfer::supports_block_type(BlockType block_type) const {
   return std::any_of(cache_domains_.begin(),
                      cache_domains_.end(),
                      [block_type](const CacheDomain& domain) {
-                       return domain.host_caches_by_type.find(block_type) !=
-                              domain.host_caches_by_type.end();
+                       return std::any_of(domain.group_resources.begin(),
+                                          domain.group_resources.end(),
+                                          [block_type](const auto& entry) {
+                                            return block_type == entry.second;
+                                          });
                      });
 }
 
@@ -634,8 +540,11 @@ bool HierarchyKVCacheTransfer::supports_block_type(CacheRole role,
       cache_domains_.end(),
       [role](const CacheDomain& candidate) { return candidate.role == role; });
   return domain != cache_domains_.end() &&
-         domain->host_caches_by_type.find(block_type) !=
-             domain->host_caches_by_type.end();
+         std::any_of(domain->group_resources.begin(),
+                     domain->group_resources.end(),
+                     [block_type](const auto& entry) {
+                       return block_type == entry.second;
+                     });
 }
 
 uint32_t HierarchyKVCacheTransfer::offload(
@@ -684,8 +593,39 @@ void HierarchyKVCacheTransfer::set_layer_synchronizer(
     ModelInputParams& params) {
   std::optional<HostKVLoadHandle> handle =
       take_load_handle(params.meta.batch_id);
-  CHECK(!params.meta.requires_host_restore || handle.has_value())
-      << "Missing Host restore handle at batch_id=" << params.meta.batch_id;
+  if (params.meta.requires_host_restore && !handle.has_value()) {
+    if (params.parallel.layer_wise_load_synchronizer != nullptr) {
+      if (params.parallel.layer_wise_load_batch_id == params.meta.batch_id) {
+        // A derived target/draft input re-entered with a stale
+        // requires_host_restore flag: the first consumer already took the
+        // handle and installed the synchronizer, and this copy retained it,
+        // so no second take is needed.
+        LOG(WARNING) << "Stale Host restore flag at batch_id="
+                     << params.meta.batch_id
+                     << "; retaining installed synchronizer";
+        params.meta.requires_host_restore = false;
+        return;
+      }
+      // The installed synchronizer belongs to a different batch: reusing it
+      // would synchronize this batch's layers against another batch's
+      // events. Fail this batch instead of silently trusting foreign state.
+      LOG(ERROR) << "Installed Host restore synchronizer at batch_id="
+                 << params.meta.batch_id << " belongs to batch_id="
+                 << params.parallel.layer_wise_load_batch_id
+                 << "; failing the batch";
+      throw std::runtime_error(
+          "Host restore synchronizer belongs to another batch at batch_id=" +
+          std::to_string(params.meta.batch_id));
+    }
+    // The restore bookkeeping lost this batch handle before any synchronizer
+    // was installed (e.g. a lost per-rank registration). Aborting here
+    // amplifies one degraded batch into a full-group restart (worker loss ->
+    // master exit); fail this batch instead.
+    LOG(ERROR) << "Missing Host restore handle at batch_id="
+               << params.meta.batch_id << "; failing the batch";
+    throw std::runtime_error("Host restore handle missing at batch_id=" +
+                             std::to_string(params.meta.batch_id));
+  }
   if (!handle.has_value()) {
     return;
   }
@@ -703,6 +643,7 @@ void HierarchyKVCacheTransfer::set_layer_synchronizer(
         << params.meta.batch_id;
   }
   params.parallel.layer_wise_load_synchronizer = handle->synchronizer;
+  params.parallel.layer_wise_load_batch_id = params.meta.batch_id;
   params.parallel.layers_per_event = handle->layers_per_event;
   params.parallel.draft_load_event_index = handle->draft_event_index;
   // Derived target/draft inputs retain the synchronizer, not a second request

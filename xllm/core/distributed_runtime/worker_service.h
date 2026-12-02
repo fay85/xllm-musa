@@ -142,6 +142,19 @@ class WorkerService : public proto::DistributeWorker {
                      proto::Status* resp,
                      ::google::protobuf::Closure* done);
 
+  // Multi-tenant LoRA serving: run the adapter load on this worker's
+  // threadpool (same executor as ExecuteModel / model init) so the
+  // CPU->device copy happens on a thread with a primed device context.
+  void LoadLoraAdapter(::google::protobuf::RpcController* controller,
+                       const proto::LoadLoraAdapterRequest* req,
+                       proto::Status* resp,
+                       ::google::protobuf::Closure* done) override;
+
+  void UnloadLoraAdapter(::google::protobuf::RpcController* controller,
+                         const proto::UnloadLoraAdapterRequest* req,
+                         proto::Status* resp,
+                         ::google::protobuf::Closure* done) override;
+
   void Sleep(::google::protobuf::RpcController* controller,
              const proto::SleepRequest* req,
              proto::Status* resp,
@@ -183,11 +196,13 @@ class WorkerService : public proto::DistributeWorker {
             torch::Tensor& out_logprobs,
             std::vector<JsonObjectOutputError>& json_object_errors,
             std::vector<std::string>& failed_request_ids,
+            std::vector<std::string>& unsafe_request_ids,
             std::vector<MMDict>& mm_dict_vec);
   std::vector<SpeculativeTokenStats> record_speculative_metrics_from_output(
       const torch::Tensor& next_tokens,
       const std::vector<SpeculativeTokenStats>& output_stats,
-      bool is_graph_warmup);
+      bool is_graph_warmup,
+      bool defer_block_metrics = false);
   DISALLOW_COPY_AND_ASSIGN(WorkerService);
 
  private:

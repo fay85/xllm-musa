@@ -2,11 +2,48 @@ include(cc_test)
 
 cc_test(
   NAME
+    sequence_inflight_blocks_test
+  CPU_ONLY
+  SRCS
+    sequence_inflight_blocks_test.cpp
+  DEPS
+    :request
+    :block
+    GTest::gtest_main
+    $<$<BOOL:${USE_MLU}>:torch_mlu>
+    $<$<BOOL:${USE_NPU}>:torch_npu>
+)
+target_link_libraries(sequence_inflight_blocks_test
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
+target_link_options(sequence_inflight_blocks_test
+                    PRIVATE
+                    $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
+
+cc_test(
+  NAME
+    request_timing_test
+  CPU_ONLY
+  SRCS
+    request_timing_test.cpp
+  DEPS
+    :request_timing
+    proto::xllm_proto
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     vlm_request_factory_test
   CPU_ONLY
   SRCS
     vlm_request_factory_test.cpp
   DEPS
+    api_service
     :common
     :config
     :request
@@ -250,6 +287,19 @@ target_link_options(sequence_generated_tokens_test
 
 cc_test(
   NAME
+    sequence_json_object_restore_test
+  CPU_ONLY
+  SRCS
+    sequence_json_object_restore_test.cpp
+  DEPS
+    :request
+    :constraint
+    $<$<BOOL:${USE_MLU}>:torch_mlu>
+    $<$<BOOL:${USE_NPU}>:torch_npu>
+    GTest::gtest_main
+)
+cc_test(
+  NAME
     sequence_stop_output_test
   CPU_ONLY
   SRCS
@@ -293,3 +343,22 @@ target_link_libraries(sequence_mrope_positions_test
 target_link_options(sequence_mrope_positions_test
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
+
+# Register extracted multiline cases even with source-scanning GTest discovery.
+if(TARGET vlm_request_factory_test)
+  foreach(case_filter IN ITEMS
+    TypedImageRequestTest.FactoryConsumesAuthoritativeTokensWithoutRendering
+    TypedImageRequestTest.RoutesTypedImageStreamingBatchAfterFactoryDestruction
+    TypedImageRequestTest.RoutesTypedImageCompletedBatchAfterFactoryDestruction
+    TypedImageRequestTest.FactoryRechecksCancellationAfterProcessing
+  )
+    if(NOT TEST "${case_filter}")
+      add_test(NAME "${case_filter}"
+        COMMAND "$<TARGET_FILE:vlm_request_factory_test>" "--gtest_filter=${case_filter}")
+      set_tests_properties("${case_filter}" PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        LABELS "cpu;target:vlm_request_factory_test"
+        SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+    endif()
+  endforeach()
+endif()

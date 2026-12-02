@@ -19,7 +19,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <deque>
-#include <memory>
 #include <optional>
 #include <vector>
 
@@ -29,36 +28,6 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 
 namespace xllm::layer::musa_pcp {
-
-int32_t single_prefill_front_rows(int32_t query_rows, int32_t history_rows);
-
-class SingleCheckpointSlotsScope {
- public:
-  explicit SingleCheckpointSlotsScope(const std::vector<int32_t>* slots);
-  ~SingleCheckpointSlotsScope();
-
-  SingleCheckpointSlotsScope(const SingleCheckpointSlotsScope&) = delete;
-  SingleCheckpointSlotsScope& operator=(const SingleCheckpointSlotsScope&) = delete;
-
- private:
-  const std::vector<int32_t>* previous_;
-};
-
-const std::vector<int32_t>* single_checkpoint_slots();
-
-class SingleCheckpointWarmupScope {
- public:
-  SingleCheckpointWarmupScope();
-  ~SingleCheckpointWarmupScope();
-
-  SingleCheckpointWarmupScope(const SingleCheckpointWarmupScope&) = delete;
-  SingleCheckpointWarmupScope& operator=(const SingleCheckpointWarmupScope&) = delete;
-
- private:
-  bool previous_;
-};
-
-bool in_single_checkpoint_warmup();
 
 // Rows owned by the last rank that earlier ranks write into their KV cache
 // after the layers.
@@ -89,26 +58,32 @@ struct PendingReceive final {
 // recurrent state. Earlier ranks catch up after the layers only when they
 // decode as well.
 struct Context final {
+  // Identity is pinned: build_context sets local_metadata.pcp_context =
+  // &pcp_context, so local_metadata back-points to this exact Context. Every
+  // consumer only null-checks that pointer, so a copy or move would leave it
+  // aimed at the old (now freed) address and go undetected. Delete copy/move;
+  // keep the default ctor for std::optional<Context>::emplace().
+  Context() = default;
+  Context(const Context&) = delete;
+  Context& operator=(const Context&) = delete;
+  Context(Context&&) = delete;
+  Context& operator=(Context&&) = delete;
+
   ProcessGroup* cp_group = nullptr;
   int32_t cp_rank = 0;
-  int32_t batch_size = 1;
-  bool is_batch = false;
-  // Rank r owns packed local rows of count (row_offsets[r + 1] - row_offsets[r]).
-  // For single-sequence (!is_batch), rank r owns contiguous global rows
-  // [row_offsets[r], row_offsets[r + 1]). For multi-sequence (is_batch), rank 0
-  // owns all sequences' front halves [f_0, ..., f_{B-1}] and rank 1 owns all
-  // sequences' back halves [r_0, ..., r_{B-1}].
+  // Rank-invariant backend choice for the CP collectives, fixed once in
+  // build_context and read by every site (expect/take/send/gather). true =>
+  // every rank uses the custom all-reduce; false => every rank uses MCCL.
+  // Its inputs are already cross-rank consensus (XLLM_MUSA_PCP_CUSTOM_AR via
+  // the CP intent exchange, enabled_ via the CP outcome exchange) and CP
+  // prefill is eager, so deciding it once here keeps the two ends of an
+  // exchange on the same backend.
+  bool use_custom_ar = false;
+  // Rank r owns rows [row_offsets[r], row_offsets[r + 1]).
   std::vector<int32_t> row_offsets;
-  std::vector<int32_t> rank0_seq_ends;
   int32_t max_rows = 0;
   bool replicate_final_state = true;
   torch::Tensor global_slot_mapping;
-  torch::Tensor rank0_row_indices;
-  torch::Tensor rank1_row_indices;
-  torch::Tensor unpermute_indices;
-  torch::Tensor rank0_slot_mapping;
-  torch::Tensor rank1_slot_mapping;
-  torch::Tensor conv_prefix_row_indices;
   AttentionMetadata local_metadata;
   std::vector<DeferredKv> deferred_kv;
   std::vector<DeferredState> deferred_states;
@@ -120,61 +95,6 @@ struct Context final {
   std::vector<c10::intrusive_ptr<c10d::Work>> in_flight_send_works;
 };
 
-std::vector<int32_t> multibatch_front_lens(
-    const std::vector<int32_t>& q_seq_lens,
-    const std::vector<int32_t>& kv_seq_lens,
-    bool is_prefill,
-    bool lengths_are_cumulative = false);
-
-struct BucketInputs final {
-  int32_t batch_size = 0;
-  int32_t rank0_capacity = 0;
-  int32_t rank1_capacity = 0;
-  std::vector<int32_t> front_lens;
-  std::vector<int32_t> back_lens;
-  std::vector<int32_t> kv_lens;
-  bool any_history = false;
-  torch::Tensor indices;
-  torch::Tensor metadata;
-  bool gdn_checkpoint_runner = false;
-  std::vector<int32_t> linear_state_ids;
-};
-
-std::vector<int32_t> multibatch_bucket_capacities(
-    const std::vector<int32_t>& q_seq_lens,
-    const std::vector<int32_t>& kv_seq_lens,
-    bool is_prefill,
-    int32_t stride,
-    int64_t max_tokens,
-    bool lengths_are_cumulative = false);
-
-std::shared_ptr<BucketInputs> make_bucket_inputs(
-    const std::vector<int32_t>& q_seq_lens,
-    const std::vector<int32_t>& kv_seq_lens,
-    bool is_prefill,
-    const std::vector<int32_t>& capacities,
-    const torch::Device& device);
-
-void update_bucket_inputs(BucketInputs& inputs,
-                          const std::vector<int32_t>& q_seq_lens,
-                          const std::vector<int32_t>& kv_seq_lens,
-                          bool is_prefill);
-
-class BucketInputsScope final {
- public:
-  explicit BucketInputsScope(BucketInputs* inputs);
-  ~BucketInputsScope();
-  BucketInputsScope(const BucketInputsScope&) = delete;
-  BucketInputsScope& operator=(const BucketInputsScope&) = delete;
-
- private:
-  BucketInputs* previous_ = nullptr;
-};
-
-bool has_bucket_inputs();
-
-const BucketInputs* get_bucket_inputs();
-
 // Emplaces a context when the batch is one fresh prefill long enough to split
 // across the CP group, and leaves `context` empty otherwise. `num_rows` is the
 // row count of the forward, including graph padding.
@@ -182,10 +102,6 @@ void build_context(const AttentionMetadata& global_metadata,
                    const ParallelArgs& parallel_args,
                    int32_t num_rows,
                    std::optional<Context>* context);
-
-// Joins pending async MCCL send works onto the active compute/capture stream
-// while keeping `in_flight_sends` buffers alive until the PCP scope finishes.
-void join_pending_sends(Context& context);
 
 // Whether this rank continues rows of a preceding rank and therefore takes its
 // recurrent state from the preceding rank rather than from the cache.
@@ -206,19 +122,8 @@ torch::Tensor gather_rows(const torch::Tensor& local, const Context& context);
 void expect_prefix_rows(torch::IntArrayRef shape,
                         const torch::TensorOptions& options,
                         Context& context);
-// Posts `batch_size` rows of `cache`, the per-sequence state slots.
+// Posts one row of `cache`, the per-sequence state slot.
 void expect_prefix_cache_row(const torch::Tensor& cache, Context& context);
-// Posts the causal-conv1d boundary prefix (`[conv_state_len, qkv_dim]` for a
-// single sequence or `[batch_size, conv_state_len, qkv_dim]` for multi-batch).
-void expect_conv_prefix(int64_t conv_state_len,
-                        int64_t qkv_dim,
-                        const torch::TensorOptions& options,
-                        Context& context);
-// Extracts the trailing `conv_state_len` rows per sequence on rank 0.
-torch::Tensor extract_conv_prefix(const torch::Tensor& local_rows,
-                                  int64_t conv_state_len,
-                                  int64_t qkv_dim,
-                                  const Context& context);
 torch::Tensor take_prefix_rows(Context& context);
 void receive_prefix_cache_row(torch::Tensor& cache,
                               const torch::Tensor& indices,
@@ -255,10 +160,5 @@ void defer_final_state(const torch::Tensor& cache,
 // states of every row in rank order.
 torch::Tensor finish(const torch::Tensor& local_hidden_states,
                      Context& context);
-
-// Completes the deferred KV and recurrent-state copies without gathering hidden
-// states across ranks (for intermediate chunks where logits/bootstrap are absent).
-torch::Tensor finish_state_only(const torch::Tensor& local_hidden_states,
-                                Context& context);
 
 }  // namespace xllm::layer::musa_pcp

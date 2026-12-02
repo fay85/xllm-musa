@@ -59,28 +59,25 @@ LinearAttentionKVCacheImpl::LinearAttentionKVCacheImpl(
       << "Host LINEAR cache capacity requires the KV cache shape.";
   const int64_t host_kv_block_count = scale_host_block_count(
       kv_cache_shape.key_cache_shape()[0], create_options.host_blocks_factor());
-  const int64_t host_slot_count = linear_state_block_count(
-      host_kv_block_count,
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
-      create_options.block_size());
+
+  CHECK(!kv_cache_shape.conv_cache_shape().empty());
+  int64_t host_linear_count = 0;
+  if (create_options.is_decode()) {
+    host_linear_count = kv_cache_shape.conv_cache_shape()[0] * 2;
+  } else {
+    const int64_t chunk_size = static_cast<int64_t>(
+        SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill());
+    host_linear_count = prefill_host_linear_block_count(
+        host_kv_block_count, create_options.block_size(), chunk_size);
+  }
 
   host_page_aligned_regions_.reserve(2);
   std::vector<int64_t> host_conv_shape = device_conv_shape;
-  host_conv_shape[0] = host_slot_count;
-#if defined(USE_MUSA)
-  // MUSA conv_cache is channel-major [slots, conv_dim, conv_state_len].
-  // Keeping the full trailing conv_state_len preserves contiguous per-slot
-  // device/host buffers for single-descriptor DMA transfers on Prefill.
-  constexpr int64_t kConvHistoryAxis = 2;
-  CHECK_GT(host_conv_shape.size(), kConvHistoryAxis);
-  CHECK_GT(host_conv_shape[kConvHistoryAxis], 0);
-#else
-  constexpr int64_t kConvHistoryAxis = 1;
+  host_conv_shape[0] = host_linear_count;
   constexpr int64_t kCommittedConvRows = 3;
-  CHECK_GT(host_conv_shape.size(), kConvHistoryAxis);
-  CHECK_GE(host_conv_shape[kConvHistoryAxis], kCommittedConvRows);
-  host_conv_shape[kConvHistoryAxis] = kCommittedConvRows;
-#endif
+  CHECK_GT(host_conv_shape.size(), KVCacheShape::kConvHistoryAxis);
+  CHECK_GE(host_conv_shape[KVCacheShape::kConvHistoryAxis], kCommittedConvRows);
+  host_conv_shape[KVCacheShape::kConvHistoryAxis] = kCommittedConvRows;
   host_conv_shape.insert(host_conv_shape.begin() + 1, layer_count);
   create_host_tensor(host_conv_shape,
                      create_options.dtype(),
@@ -90,7 +87,7 @@ LinearAttentionKVCacheImpl::LinearAttentionKVCacheImpl(
   std::vector<int64_t> host_ssm_shape = device_ssm_shape;
   host_ssm_shape[0] = 1;
   host_ssm_shape.insert(host_ssm_shape.begin(), layer_count);
-  host_ssm_shape.insert(host_ssm_shape.begin(), host_slot_count);
+  host_ssm_shape.insert(host_ssm_shape.begin(), host_linear_count);
   create_host_tensor(host_ssm_shape,
                      create_options.ssm_dtype(),
                      &ssm_cache_,
@@ -130,31 +127,24 @@ BlockTypeTensorMap LinearAttentionKVCacheImpl::get_block_type_tensors(
   BlockTypeTensorMap tensor_map = get_block_type_tensors(type);
   auto conv_it = tensor_map.find(KVCacheTensorRole::CONV);
   auto ssm_it = tensor_map.find(KVCacheTensorRole::SSM);
-  if (conv_it == tensor_map.end() || ssm_it == tensor_map.end()) {
+  if (tensor_map.empty()) {
     return tensor_map;
   }
+  CHECK(conv_it != tensor_map.end() && ssm_it != tensor_map.end())
+      << "LINEAR Host transfer requires both Conv and SSM cache tensors.";
 
-#if defined(USE_MUSA)
-  // On MUSA conv_cache is [slots, conv_dim, conv_state_len]; narrowing the
-  // trailing axis when conv_state_len > 3 would produce a non-contiguous slice.
-  // Prefill always transfers from checkpoint_row == 0 as a contiguous block.
-  CHECK_EQ(checkpoint_row, 0u)
-      << "MUSA LINEAR host transfer only supports checkpoint_row == 0 "
-      << "(contiguous conv_cache); got checkpoint_row=" << checkpoint_row;
-#else
   constexpr int64_t kCommittedConvRows = 3;
-  constexpr int64_t kConvHistoryAxis = 1;
-  CHECK_GT(conv_it->second.dim(), kConvHistoryAxis);
-  const int64_t conv_history_rows = conv_it->second.size(kConvHistoryAxis);
+  CHECK_GT(conv_it->second.dim(), KVCacheShape::kConvHistoryAxis);
+  const int64_t conv_history_rows =
+      conv_it->second.size(KVCacheShape::kConvHistoryAxis);
   CHECK_GE(conv_history_rows, kCommittedConvRows);
   CHECK_LE(checkpoint_row,
            static_cast<size_t>(conv_history_rows - kCommittedConvRows))
       << "LINEAR checkpoint row selects rows outside the device cache: "
       << "checkpoint_row=" << checkpoint_row;
-  conv_it->second = conv_it->second.narrow(kConvHistoryAxis,
+  conv_it->second = conv_it->second.narrow(KVCacheShape::kConvHistoryAxis,
                                            static_cast<int64_t>(checkpoint_row),
                                            kCommittedConvRows);
-#endif
 
   CHECK_GT(ssm_it->second.size(0), 0);
   CHECK_EQ(ssm_it->second.size(0) % conv_cache_.size(0), 0)

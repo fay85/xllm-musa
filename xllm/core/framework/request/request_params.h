@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -41,6 +42,9 @@ namespace xllm {
 enum class ResponseFormatType : int8_t {
   NONE = 0,
   JSON_OBJECT = 1,
+  JSON_SCHEMA = 2,
+  REGEX = 3,
+  EBNF = 4,
 };
 
 // Defined in core/framework/sampling/sampling_params.h and
@@ -80,7 +84,9 @@ struct RequestParams {
     }
   }
 
-  bool verify_params(OutputCallback callback) const;
+  Status validate_multimodal_input(bool typed_vlm_prefill = false) const;
+  bool verify_params(OutputCallback callback,
+                     bool typed_vlm_prefill = false) const;
 
   // Projects the shared sampling-related fields into a RequestSamplingParam.
   // `best_of` is the effective best_of (== best_of.value_or(n)); when it
@@ -104,6 +110,12 @@ struct RequestParams {
   std::string source_xservice_addr = "";
   std::string x_request_id;
   std::string x_request_time;
+  std::shared_ptr<RequestTiming> timing;
+  // Service-rendered text tokens bypass local templating and tokenization.
+  // Typed media retains its own token/span validation and never uses this.
+  std::optional<std::vector<int32_t>> prompt_tokens;
+  std::shared_ptr<PreparedMultimodalInput> multimodal_prompt;
+  Status typed_input_status;
 
   bool streaming = false;
 
@@ -150,6 +162,10 @@ struct RequestParams {
 
   // number of top log probabilities to return. default = 0.
   int64_t top_logprobs = 0;
+
+  std::vector<int32_t> logprob_token_ids;
+  bool completion_stream_requested = false;
+  bool completion_logprobs_requested = false;
 
   // whether to skip special tokens in the output text. default = true.
   bool skip_special_tokens = true;
@@ -206,10 +222,24 @@ struct RequestParams {
 
   ResponseFormatType response_format = ResponseFormatType::NONE;
   std::string response_format_error;
+  std::string response_format_schema;
+  bool response_format_strict = false;
+  std::string response_format_regex;
+  std::string response_format_ebnf;
 
   bool is_sample_request = false;
 
   std::vector<SampleSlot> sample_slots;
+
+  // ---- Multi-tenant LoRA ----
+  // Engine-assigned int_id of the adapter this request should route to.
+  // Kept as std::optional so the scheduler can partition base vs adapter
+  // requests. Set by ChatServiceImpl after resolving the model field
+  // against LoRARegistry.
+  std::optional<uint64_t> adapter_id;
+
+  // Human-readable adapter name kept for logging / metrics only.
+  std::string adapter_name;
 };
 
 }  // namespace xllm

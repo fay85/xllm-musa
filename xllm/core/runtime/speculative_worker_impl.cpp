@@ -24,7 +24,6 @@ limitations under the License.
 #include "core/framework/speculative/spec_input_builder.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_worker_impl.h"
-#include "util/env_var.h"
 #include "util/slice.h"
 #include "util/tensor_helper.h"
 #include "util/timer.h"
@@ -254,23 +253,6 @@ bool SpeculativeWorkerImpl::init_model(const std::string& model_weights_path,
         model_weights_path, random_seed, master_status);
     if (result) {
       dtype_ = impl_->dtype();
-#if defined(USE_MUSA)
-      // The outer worker also launches speculative preparation and forwards.
-      // Keep its compute stream policy aligned with the target/draft workers.
-      static const bool use_pool_compute_stream = util::get_bool_env(
-          "XLLM_MUSA_POOL_COMPUTE_STREAM", /*default_value=*/true);
-      const bool is_qwen3 =
-          impl_->context_.get_model_args().model_type() == "qwen3";
-      if (use_pool_compute_stream && !is_qwen3) {
-        compute_stream_ = device_.get_stream_from_pool();
-      } else if (use_pool_compute_stream) {
-        LOG(WARNING) << "MUSA pool compute streams are not validated for Qwen3 "
-                        "attention; using the default compute stream.";
-      }
-      LOG(INFO) << "MUSA speculative compute stream initialized: "
-                << *compute_stream_ << ", use_pool_compute_stream="
-                << (use_pool_compute_stream && !is_qwen3);
-#endif
     }
   }
   enable_fused_kernel_ =
@@ -292,12 +274,12 @@ bool SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(
 
 std::optional<ForwardOutput> SpeculativeWorkerImpl::step(
     const ForwardInput& input) {
-  // Draft continuation has no tokens. Do not treat it as an empty step.
-  if (input.mtp_prefill_phase == 2) {
-    return step_prefill(input);
-  }
   ModelInputParams& mutable_params =
       const_cast<ModelInputParams&>(input.input_params);
+  // Cannot observe the missing-host-restore-handle throw: the step_async
+  // lambda consumed this batch's handle (and cleared requires_host_restore)
+  // before dispatching here, or it failed the promise and this step never
+  // ran. Kept so a direct step() caller still installs the synchronizer.
   set_hierarchy_layer_synchronizer(mutable_params);
   const bool run_speculative_decode =
       should_run_speculative_decode(input.input_params);
@@ -326,7 +308,7 @@ ForwardInput SpeculativeWorkerImpl::update_input_by_last_step_output(
 
   auto& input_params = new_inputs.input_params;
   const int32_t num_sequences = input_params.meta.num_sequences;
-  const int32_t block_size = logical_block_size();
+  const int32_t block_size = this->block_size();
 
   Slice<int32_t> token_ids = tensor_slice(inputs.token_ids_host);
   torch::Tensor last_token_ids = safe_to(
@@ -386,10 +368,10 @@ void SpeculativeWorkerImpl::update_sampling_params(
     const int32_t num_val_tokens,
     const int32_t total_num_val_tokens,
     const bool repeat_unique_history) {
-  // sample_idxes equals to selected_token_idxes since only process decode batch
-  sampling_params.selected_token_idxes =
-      torch::arange(total_num_val_tokens,
-                    torch::TensorOptions().dtype(torch::kInt).device(device_));
+  // Build indices on-device to avoid a CPU construction and host-to-device
+  // copy on every validation step.
+  sampling_params.selected_token_idxes = torch::arange(
+      total_num_val_tokens, torch::dtype(torch::kLong).device(device_));
   sampling_params.sample_idxes = sampling_params.selected_token_idxes;
 
   TENSOR_REPEAT(sampling_params.frequency_penalties, num_val_tokens);
@@ -412,9 +394,15 @@ void SpeculativeWorkerImpl::update_sampling_params(
     SamplingParameters& sampling_params,
     const std::vector<int32_t>& per_seq_val_tokens,
     const int32_t total_num_val_tokens) {
-  sampling_params.selected_token_idxes =
-      torch::arange(total_num_val_tokens,
-                    torch::TensorOptions().dtype(torch::kInt).device(device_));
+  std::vector<int32_t> selected_token_idxes_vec;
+  selected_token_idxes_vec.reserve(total_num_val_tokens);
+  for (int32_t i = 0; i < total_num_val_tokens; i++) {
+    selected_token_idxes_vec.emplace_back(i);
+  }
+  torch::Tensor selected_token_idxes = torch::tensor(selected_token_idxes_vec);
+  sampling_params.selected_token_idxes = selected_token_idxes.to(device_);
+  // Alias sample_idxes to the already-uploaded device tensor rather than
+  // paying a second identical H2D copy.
   sampling_params.sample_idxes = sampling_params.selected_token_idxes;
 
   torch::Tensor repeats_tensor =
@@ -444,12 +432,7 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
     const ForwardInput& input,
     ForwardInput& validate_input,
     const bool repeat_unique_history) {
-  // This builder consumes the already materialized host fields. Re-decoding
-  // the original wire payload would append its manager tables a second time.
-  validate_input = input;
-  validate_input.input_host_buffer_has_layout = false;
-  validate_input = validate_input.to(device_, dtype_);
-
+  validate_input = input.to(device_, dtype_);
   validate_input.device_tensors_ready = false;
   auto& input_params = validate_input.input_params;
   torch::TensorOptions token_options = validate_input.token_ids.options();
@@ -459,21 +442,15 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
   const int32_t num_sequences = input_params.meta.num_sequences;
   const int32_t num_val_tokens = num_speculative_tokens + 1;
   const int32_t total_num_val_tokens = num_sequences * num_val_tokens;
-  const int32_t block_size = logical_block_size();
+  const int32_t block_size = this->block_size();
   // Hybrid targets (for example Qwen3.8 GDN) mark validation as spec-verify
   // before entering this generic builder.  They must keep one sequence row
   // with an N+1-token query so recurrent state is checkpointed and committed
   // by the model's spec-verify kernel instead of being expanded into N+1
   // independent decode rows.
-  bool use_compact_dsv4 = false;
-#if defined(USE_MUSA)
-  use_compact_dsv4 =
-      options_.speculative_algorithm() == "DSpark" &&
-      impl_->context_.get_model_args().model_type() == "deepseek_v4";
-#endif
   const bool use_chunked_spec_verify =
       ::xllm::SpeculativeConfig::get_instance().enable_atb_spec_kernel() ||
-      input.input_params.is_spec_verify || use_compact_dsv4;
+      input.input_params.is_spec_verify;
   specBuilder::DecodeRowContext row_ctx =
       specBuilder::make_decode_row_context(input);
 
@@ -539,13 +516,7 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
   } else {
     input_params.meta.q_max_seq_len = num_val_tokens;
-    input_params.meta.batch_forward_type =
-        use_compact_dsv4 ? BatchForwardType::DECODE
-                         : BatchForwardType::CHUNKED_PREFILL;
-    if (use_compact_dsv4) {
-      input_params.is_spec_verify = true;
-      input_params.attn_metadata.reset();
-    }
+    input_params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   }
   if (use_chunked_spec_verify) {
     specBuilder::update_input_params(input_params,
@@ -580,6 +551,16 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
   align_execution_batch_query_widths(
       input_params.execution_batch,
       std::vector<int32_t>(static_cast<size_t>(num_sequences), num_val_tokens));
+  if (!use_chunked_spec_verify) {
+    // The rows above were expanded to num_val_tokens per sequence, so this is a
+    // NON-expanded verify pack: its per-token-row paging metadata is shaped
+    // exactly like a plain decode of num_sequences*num_val_tokens rows. Export
+    // the true width here (and only here) as the graph runner's admission/key
+    // truth source. The chunked/expanded layout keeps the default 1 because its
+    // width is already expressed by the per-sequence linear-state / query-chunk
+    // metadata.
+    input_params.meta.spec_verify_width = num_val_tokens;
+  }
   validate_input.device_tensors_ready = true;
 }
 
@@ -591,9 +572,7 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
     const ForwardInput& input,
     ForwardInput& validate_input,
     const std::vector<int32_t>& per_seq_val_tokens) {
-  validate_input = input;
-  validate_input.input_host_buffer_has_layout = false;
-  validate_input = validate_input.to(device_, dtype_);
+  validate_input = input.to(device_, dtype_);
   validate_input.device_tensors_ready = false;
   auto& input_params = validate_input.input_params;
   torch::TensorOptions token_options = validate_input.token_ids.options();
@@ -614,7 +593,7 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
       max_val_tokens = v;
     }
   }
-  const int32_t block_size = logical_block_size();
+  const int32_t block_size = this->block_size();
   specBuilder::DecodeRowContext row_ctx =
       specBuilder::make_decode_row_context(input);
 

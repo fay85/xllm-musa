@@ -9,6 +9,7 @@ cc_library(
     npu_dp_ep_padding.h
     dit_mapping.h
     rank_generator.h
+    linear_attention_parallel.h
     parallel_args.h
     parallel_state.h
     process_group.h
@@ -49,6 +50,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:hccl>
     $<$<BOOL:${USE_NPU}>:hcomm>
     $<$<BOOL:${USE_NPU}>:xllm_atb_layers>
+    $<$<BOOL:${USE_NPU}>:npu_kernels>
     gflags::gflags
     glog::glog
 )

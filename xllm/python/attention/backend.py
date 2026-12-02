@@ -132,7 +132,8 @@ class AttentionMetadata(Protocol):
     num_accepted_tokens: torch.Tensor | None
     dp_execution_token_counts: Sequence[int]
     raw_dp_execution_token_counts: Sequence[int]
-    # Host-planned logical KV lengths for all DP ranks, including this query.
+    # Host-planned KV lengths for all DP ranks, including the original decode
+    # query. Draft views add width - 1 to match the native proposal row builder.
     # Empty DP ranks retain zero; this is not reserved block-table capacity.
     dp_global_kv_max_seq_lens: Sequence[int]
     mega_moe_token_mask: torch.Tensor | None
@@ -143,7 +144,7 @@ class AttentionMetadata(Protocol):
     is_chunked_prefill: bool
     is_mixed: bool
     is_spec_verify: bool
-    is_dflash_proposal: bool
+    use_dflash_proposal_attention: bool
     is_dummy: bool
     local_slot_mapping: torch.Tensor | None
     kv_split_size: int
@@ -177,6 +178,8 @@ def build_speculative_ssm_state_indices(
 
 def resolve_linear_state_io_indices(
     metadata: AttentionMetadata,
+    *,
+    supports_distinct_slots: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Resolve linear-state read and live/write slots for one forward.
 
@@ -206,7 +209,7 @@ def resolve_linear_state_io_indices(
             f"read={tuple(read_indices.shape)}, write={tuple(write_indices.shape)}"
         )
     is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-    if not is_prefill or getattr(metadata, "is_spec_verify", False):
+    if not supports_distinct_slots and (not is_prefill or getattr(metadata, "is_spec_verify", False)):
         if not torch.equal(read_indices, write_indices):
             raise RuntimeError("linear-state read/write separation is only supported for non-speculative prefill")
         # Canonicalize equal metadata to one object. Hot-path state users can
@@ -271,6 +274,15 @@ class MlaIndexContext:
     kpool_query_lens: Sequence[int] = ()
     kpool_query_lens_device: torch.Tensor | None = None
     kpool_cache_triton_compatible: bool = False
+    # Per-STEP cache for the CP per-segment quant tiling metadata. ``cp_context``
+    # is rebuilt per forward and the backend clears the cache in ``prepare()``,
+    # so one entry is live per prefill step: the per-segment seq lengths and
+    # their maxima are identical for every indexer layer in that step, and only
+    # a sliced (partitioned) call can build this metadata — the backend's
+    # full-stream ``get_quant_indexer_metadata`` describes the unpartitioned seq
+    # tensors and must not be reused here. ``None`` on backends that do not
+    # expose it; callers then fall back to the direct kernel call.
+    get_cp_quant_indexer_metadata: Callable[..., torch.Tensor] | None = None
     # True only when the index cache really needs shard-aware views (an
     # owner-sharded cache in sharded mode, a physically full replica that
     # still reads through page-expanded tables in replicated mode); the
@@ -296,6 +308,9 @@ class MlaPreprocessContext:
     kv_cache: torch.Tensor
     rope_cache: torch.Tensor
     slot_mapping: torch.Tensor
+    # Slots into the cache tensors above. A DCP rank's cache is local, so this
+    # differs from the logical slot_mapping when KV is sharded.
+    cache_slot_mapping: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -317,7 +332,28 @@ class CsaIndexContext:
     qli_metadata: torch.Tensor | None
 
 
+@dataclass(frozen=True)
+class MlaUnabsorbedPrefill:
+    """Expanded MLA projections for a full prefill without cached prefix."""
+
+    query_nope: torch.Tensor
+    key_nope: torch.Tensor
+    value: torch.Tensor
+
+
 class AttentionBackend(ABC):
+    # Opt in when target graph inputs and Engram staging can overlap draft execution.
+    supports_draft_to_target_overlap: bool = False
+    supports_anchor_context_window: bool = False
+
+    def graph_uses_dsa_metadata(self, metadata: AttentionMetadata) -> bool:
+        """Whether this graph uses the DSA metadata path."""
+        return False
+
+    def set_device_only_decode_inputs(self, enabled: bool, query_width: int) -> None:
+        if enabled:
+            raise NotImplementedError("This attention backend does not support device-only decode inputs")
+
     def reset_forward(self, metadata: AttentionMetadata | None = None) -> None:
         """Reset request-owned state before a model attaches current inputs."""
         del metadata
@@ -369,6 +405,10 @@ class AttentionBackend(ABC):
         layer: Attention,
         topk: torch.Tensor | None = None,
         cache_is_preprocessed: bool = False,
+        unabsorbed_prefill: MlaUnabsorbedPrefill | None = None,
+        cp_local_output: bool = False,
+        cp_local_query: bool = False,
+        cp_local_topk: bool = False,
     ) -> torch.Tensor:
         """Absorbed-MLA attention over paged latent (nope) + rope caches.
 
@@ -376,6 +416,17 @@ class AttentionBackend(ABC):
         provided, dispatches to the sparse SFA path driven by an optional
         LightningIndexer; otherwise a dense MLA path is requested. Backends
         that do not implement MLA raise.
+
+        ``unabsorbed_prefill`` explicitly requests expanded K/V for full
+        prefill and returns ``[T, H, value_dim]`` instead; the caller must not
+        apply ``W_UV`` again. Existing callers leave this argument unset.
+
+        ``cp_local_output`` requests this CP rank's padded local rows instead
+        of a global output with zeroed peer rows. Only CP NoPE sparse MLA
+        supports this layout; cache writes still consume global input rows.
+        ``cp_local_query`` also accepts queries in that padded local layout;
+        ``cp_local_topk`` accepts top-k indices in that same padded local
+        row order. Latent-cache inputs retain their global row order.
         """
         raise NotImplementedError(f"{type(self).__name__} does not support MLA")
 

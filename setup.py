@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 
 from setuptools import Command, Extension, find_namespace_packages, setup
@@ -28,6 +29,7 @@ from scripts.build_support.env import (
     set_musa_envs,
     set_npu_envs,
 )
+from scripts.build_support.release_pack import collect_xllm_release_pack, strip_release_debug_symbols
 from scripts.build_support.testing import prepare_test_environment
 from scripts.build_support.utils import (
     check_and_install_pre_commit,
@@ -269,6 +271,52 @@ def _stage_mlu_triton_kernels(base_dir: str, extdir: str, device: str) -> None:
     logger.info(f"Staged {copied_count} MLU triton kernel(s) into {dest_dir}")
 
 
+def _stage_mlu_bangc_runtime(base_dir: str, extdir: str, device: str) -> None:
+    """Package the in-tree BangC library and its ordinary torch.ops loader."""
+    if device != "mlu":
+        return
+
+    library = os.path.join(extdir, "libxllm_mlu_ops.so")
+    if not os.path.isfile(library):
+        raise RuntimeError(
+            f"The xllm_mlu_ops CMake target did not produce {library}. "
+            "Build the in-tree BangC sources with --device mlu."
+        )
+    source_init = os.path.join(base_dir, "xllm", "core", "kernels", "mlu", "bangc", "__init__.py")
+    if not os.path.isfile(source_init):
+        raise RuntimeError(f"The BangC runtime loader is missing: {source_init}")
+    package_dir = os.path.join(extdir, "core", "kernels", "mlu", "bangc")
+    os.makedirs(package_dir, exist_ok=True)
+    shutil.copy2(source_init, os.path.join(package_dir, "__init__.py"))
+    marker = (
+        "# Copyright 2026 The xLLM Authors. All Rights Reserved.\n"
+        '# Licensed under the Apache License, Version 2.0 (the "License").\n'
+        '"""xllm internal package marker."""\n'
+    )
+    for parts in [("core",), ("core", "kernels"), ("core", "kernels", "mlu")]:
+        init_path = os.path.join(extdir, *parts, "__init__.py")
+        if not os.path.exists(init_path):
+            with open(init_path, "w", encoding="utf-8") as output:
+                output.write(marker)
+    logger.info("Staged BangC loader and in-tree library: %s", library)
+
+
+def _stage_musa_runtime(extdir: str, server_output_dir: str, device: str) -> None:
+    """Copy the CMake-built MATE runtime beside the staged executable."""
+    if device != "musa":
+        return
+
+    source_dir = os.path.join(extdir, "musa_ops")
+    for name in ("manifest.json", ".bundle-id"):
+        if not os.path.isfile(os.path.join(source_dir, name)):
+            raise RuntimeError(f"The musa_aot_ops CMake target did not produce {source_dir}/{name}")
+    dest_dir = os.path.join(server_output_dir, "musa_ops")
+    if os.path.isdir(dest_dir):
+        shutil.rmtree(dest_dir)
+    shutil.copytree(source_dir, dest_dir, ignore=shutil.ignore_patterns(".build.lock", "*.tmp"))
+    logger.info("Staged CMake-built MUSA runtime: %s", dest_dir)
+
+
 def _stage_triton_jit_scripts(base_dir: str, extdir: str) -> None:
     """Stage the triton_jit compile script as an importable package module.
 
@@ -343,11 +391,7 @@ def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
     must carry its soname for deployment on images without liburing installed.
     The binaries' ``$ORIGIN`` rpath resolves these copies beside them.
     """
-    try:
-        uring_library = _get_cmake_library(cmake_dir, "URING_LIB")
-    except RuntimeError:
-        logger.info("Mooncake liburing is unavailable; skipping optional runtime staging")
-        return
+    uring_library = _get_cmake_library(cmake_dir, "URING_LIB")
     resolved_uring_library = os.path.realpath(uring_library)
     if not os.path.basename(resolved_uring_library).startswith("liburing.so.2"):
         raise RuntimeError(
@@ -473,11 +517,6 @@ class ExtBuild(build_ext):
         # which can cause deadlocks and hang the build process.
         archive_jobs: int = min(8, max(1, max_jobs_int // 4))
 
-        # Some deployment images do not ship the Go toolchain used only by
-        # Mooncake's optional etcd wrapper. Keep the upstream default, while
-        # allowing those images to disable the unused dependency explicitly.
-        etcd_enabled = os.getenv("XLLM_USE_ETCD", "ON")
-
         if self.device is None:
             raise ValueError("Please set --device to npu, mlu, cuda, dcu, ilu or musa.")
         if self.arch is None:
@@ -495,8 +534,8 @@ class ExtBuild(build_ext):
             "-DBUILD_SHARED_LIBS=OFF",
             f"-DDEVICE_TYPE=USE_{self.device.upper()}",
             f"-DDEVICE_ARCH={self.arch.upper()}",
-            f"-DUSE_ETCD={etcd_enabled}",
-            f"-DSTORE_USE_ETCD={etcd_enabled}",
+            "-DUSE_ETCD=ON",
+            "-DSTORE_USE_ETCD=ON",
             f"-DXLLM_ATB_LAYERS_SOURCE_DIR={os.path.join(self.base_dir, 'third_party', 'xllm_atb_layers')}",
             f"-DCMAKE_JOB_POOLS=archive={archive_jobs}",
         ]
@@ -504,11 +543,14 @@ class ExtBuild(build_ext):
             cmake_args += ["-DUSE_CCACHE=ON"]
 
         if self.device == "npu":
-            cmake_args += ["-DUSE_NPU=ON"]
+            # Build the XGrammar constraint backend for NPU targets.
+            cmake_args += ["-DUSE_NPU=ON", "-DUSE_XGRAMMAR=ON"]
             set_npu_envs()
             _maybe_compile_tilelang_kernels(self.device, self.tilelang_jobs)
         elif self.device == "mlu":
             cmake_args += ["-DUSE_MLU=ON"]
+            bangc_arch = os.environ.get("XLLM_MLU_ARCHITECTURES") or "mtp_592"
+            cmake_args += [f"-DXLLM_MLU_ARCHITECTURES={bangc_arch}"]
             set_mlu_envs()
         elif self.device == "musa":
             torch_cuda_architectures = os.getenv("TORCH_CUDA_ARCH_LIST")
@@ -519,6 +561,7 @@ class ExtBuild(build_ext):
                 f"-DTORCH_CUDA_ARCH_LIST={torch_cuda_architectures}",
                 "-DCMAKE_CUDA_ARCHITECTURES=90",
                 "-DBUILD_TESTING=OFF",
+                f"-DXLLM_MUSA_AOT_JOBS={os.getenv('XLLM_MUSA_AOT_JOBS', max_jobs)}",
             ]
             set_musa_envs()
             global BUILD_TEST_FILE
@@ -636,15 +679,9 @@ class ExtBuild(build_ext):
         base_build_args = build_args
         # Build every native executable shipped in the wheel so stale Mooncake
         # binaries cannot be reused from a previous build directory.
-        build_targets = [ext.name, "mooncake_master", "mooncake_client"]
-        etcd_enabled = env.get("XLLM_USE_ETCD", "ON").strip().upper() in {
-            "1",
-            "ON",
-            "TRUE",
-            "YES",
-        }
-        if etcd_enabled:
-            build_targets.append("stage_mooncake_etcd_runtime")
+        build_targets = [ext.name, "mooncake_master", "mooncake_client", "stage_mooncake_etcd_runtime"]
+        if self.device == "mlu":
+            build_targets.append("xllm_mlu_ops")
         build_args += ["--target", *build_targets]
         subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir, env=env)
 
@@ -654,11 +691,14 @@ class ExtBuild(build_ext):
             os.path.join(extdir, product),
             server_output_dir,
         )
-        if etcd_enabled:
-            etcd_wrapper = os.path.join(extdir, "libetcd_wrapper.so")
-            if not os.path.isfile(etcd_wrapper):
-                raise RuntimeError(f"Mooncake etcd runtime library was not staged: {etcd_wrapper}")
-            shutil.copy(etcd_wrapper, server_output_dir)
+        _stage_mlu_bangc_runtime(self.base_dir, extdir, self.device)
+        _stage_musa_runtime(extdir, server_output_dir, self.device)
+        if self.device == "mlu":
+            shutil.copy2(os.path.join(extdir, "libxllm_mlu_ops.so"), server_output_dir)
+        etcd_wrapper = os.path.join(extdir, "libetcd_wrapper.so")
+        if not os.path.isfile(etcd_wrapper):
+            raise RuntimeError(f"Mooncake etcd runtime library was not staged: {etcd_wrapper}")
+        shutil.copy(etcd_wrapper, server_output_dir)
 
         # Stage the Python model-executor package into the wheel as the
         # ``xllm.python`` subpackage (xllm/python/...). The installed ``xllm``
@@ -735,49 +775,19 @@ class ExtBuildSingleTest(ExtBuild):
         build_args += ["--target", self.test_name]
         subprocess.check_call(["cmake", "--build", ".", "--verbose"] + build_args, cwd=cmake_dir)
 
-        # Find test executable
-        # CMake usually places executables in CMAKE_RUNTIME_OUTPUT_DIRECTORY or build directory
-        test_executable: str | None = None
-        possible_paths: list[str] = [
-            os.path.join(cmake_dir, self.test_name),
-            os.path.join(extdir, self.test_name),
-            os.path.join(cmake_dir, "xllm", "core", self.test_name),
-        ]
-
-        # Check possible paths first
-        for path in possible_paths:
-            if os.path.exists(path) and os.access(path, os.X_OK):
-                test_executable = path
-                break
-
-        # If not found, try recursive search in build directory
-        if not test_executable:
-            for root, dirs, files in os.walk(cmake_dir):
-                if self.test_name in files:
-                    candidate = os.path.join(root, self.test_name)
-                    if os.access(candidate, os.X_OK):
-                        test_executable = candidate
-                        break
-
         env = prepare_test_environment(env, cmake_dir)
         logger.info(f"Test Torch extensions cache: {env['TORCH_EXTENSIONS_DIR']}")
-        if not test_executable:
-            # If not found, try using ctest to run
-            logger.warning(f"⚠️  Could not find test executable {self.test_name}, trying ctest...")
-            try:
-                subprocess.check_call(["ctest", "-R", self.test_name, "--verbose"], cwd=cmake_dir, env=env)
-                logger.info(f"✅ Test {self.test_name} passed!")
-            except subprocess.CalledProcessError:
-                logger.exception(f"❌ Failed to run test {self.test_name}")
-                raise
-        else:
-            logger.info(f"🚀 Running test: {test_executable}")
-            try:
-                subprocess.check_call([test_executable], cwd=os.path.dirname(test_executable), env=env)
-                logger.info(f"✅ Test {self.test_name} passed!")
-            except subprocess.CalledProcessError as e:
-                logger.exception(f"❌ Test {self.test_name} failed with exit code {e.returncode}")
-                raise
+        logger.info(f"Running CTest cases for target: {self.test_name}")
+        try:
+            subprocess.check_call(
+                ["ctest", "-L", f"^target:{re.escape(self.test_name)}$", "--no-tests=error", "--verbose"],
+                cwd=cmake_dir,
+                env=env,
+            )
+            logger.info(f"✅ Test {self.test_name} passed!")
+        except subprocess.CalledProcessError as e:
+            logger.exception(f"❌ Test {self.test_name} failed with exit code {e.returncode}")
+            raise
 
 
 class BuildDistWheel(bdist_wheel):
@@ -827,6 +837,22 @@ class BuildDistWheel(bdist_wheel):
         logger.info("🔨 build project...")
         self.run_command("build")
 
+        if BUILD_EXPORT and "SKIP_TEST" not in os.environ:
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    os.path.join(get_base_dir(), "tests", "pybind_runtime_registration_test.py"),
+                ],
+                env={
+                    **os.environ,
+                    "XLLM_EXPORT_PATH": os.path.abspath(build_ext_cmd.get_ext_fullpath("xllm.xllm_export")),
+                    "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+                },
+            )
+
         if "SKIP_TEST" in os.environ:
             logger.info("⏭️ skipping UT because SKIP_TEST is set")
         else:
@@ -847,6 +873,9 @@ class BuildDistWheel(bdist_wheel):
                 if "_test" in item and os.path.isfile(path):
                     os.remove(path)
         BUILD_TEST_FILE = False
+        # Strip before super().run() so the wheel and the Mooncake runtime
+        # copied from this directory ship the smaller binaries.
+        strip_release_debug_symbols(tmp_path)
 
         self.skip_build = True
         InstallWheel._building_wheel = True
@@ -855,9 +884,54 @@ class BuildDistWheel(bdist_wheel):
         finally:
             InstallWheel._building_wheel = False
 
+        wheel_path = _locate_distribution_wheel(self.distribution, self.dist_dir)
+        if wheel_path is None:
+            raise RuntimeError(f"bdist_wheel finished without a wheel in {self.dist_dir}")
+        # install builds a wheel through this command and then pip-installs it.
+        # The release directory is a bdist_wheel artifact, not an install side effect.
+        if _release_pack_requested(self.distribution):
+            collect_xllm_release_pack(
+                get_base_dir(),
+                os.path.join(ext_path, "xllm"),
+                get_cmake_dir(),
+                self.device or "",
+                self.dist_dir,
+                wheel_path,
+            )
+        else:
+            logger.info("Skip xllm release pack. install builds the wheel only; run bdist_wheel to assemble xllm_pack.")
+
+
+def _release_pack_requested(distribution: Any) -> bool:
+    """Return whether this process was started as ``bdist_wheel``.
+
+    ``python setup.py install`` reaches this command through InstallWheel.
+    setuptools keeps only the user-facing commands on ``distribution.commands``,
+    so that nested ``bdist_wheel`` must not assemble ``xllm_pack``.
+    """
+    return "bdist_wheel" in getattr(distribution, "commands", ())
+
+
+def _locate_distribution_wheel(distribution: Any, dist_dir: str | None) -> str | None:
+    """Return the wheel bdist_wheel just recorded, falling back to dist_dir."""
+    wheels = [
+        path
+        for command, _, path in getattr(distribution, "dist_files", [])
+        if command == "bdist_wheel" and path.endswith(".whl") and os.path.isfile(path)
+    ]
+    if wheels:
+        return max(wheels, key=os.path.getmtime)
+    candidates = glob.glob(os.path.join(dist_dir or "dist", "*.whl"))
+    if candidates:
+        return max(candidates, key=os.path.getmtime)
+    return None
+
 
 class InstallWheel(install):
     """`python setup.py install` builds the wheel, then pip-installs it.
+
+    The nested bdist_wheel does not assemble xllm_pack. Run bdist_wheel itself
+    when the release directory is needed.
 
     bdist_wheel re-invokes the install command internally to stage files into
     its own build directory; the _building_wheel guard makes that re-entrant
@@ -903,39 +977,47 @@ class InstallWheel(install):
 
     def _locate_built_wheel(self) -> str | None:
         # bdist_wheel records produced artifacts in distribution.dist_files.
-        wheels = [
-            path
-            for command, _, path in self.distribution.dist_files
-            if command == "bdist_wheel" and path.endswith(".whl") and os.path.isfile(path)
-        ]
-        if wheels:
-            return max(wheels, key=os.path.getmtime)
-
-        # Fallback: scan the wheel output directory directly.
         bdist_wheel_cmd = self.get_finalized_command("bdist_wheel")
         dist_dir = getattr(bdist_wheel_cmd, "dist_dir", None) or "dist"
-        candidates = glob.glob(os.path.join(dist_dir, "*.whl"))
-        if candidates:
-            return max(candidates, key=os.path.getmtime)
-        return None
+        return _locate_distribution_wheel(self.distribution, dist_dir)
 
 
 class TestUT(Command):
     description = "Run all testing binary."
     user_options = []
 
-    # Whitelist: tests that must run sequentially (not in parallel with others)
-    # Add test names here if they use fork() or have device initialization conflicts
-    # Note: Use CTest test-name patterns; gtest cases are registered individually.
+    # Multi-device tests must not overlap other tests. Add suites or individual
+    # cases here unless CTest already isolates them with RUN_SERIAL.
+    # Use CTest names; selected suites retain per-case results in GTest XML.
     SEQUENTIAL_TESTS = [
         "python_executor_test",
         "ReduceScatterMultiDeviceTest",
         "BroadcastMultiDeviceTest",
+        "AllGatherBaseMultiDeviceTest",
         "DeepEPMultiDeviceTest",
         "AttentionMultiDeviceTest",
+        "PackedAttentionParallelTest",
+        "AttentionPrefillParallelTest",
+        "AttentionCpTpDcpTest",
+        "DcpChunkedParallelTest",
+        "V32AttentionParallelTest",
+        "MluMlaPrefillTpTest",
         "Glm5AttentionDcpTest",
+        "DecoderCpParallelTest",
+        "DecoderDpParallelTest",
+        "V32DecoderParallelTest",
+        "RowParallelLinearTest",
+        "DsaDeepEpDecoderTest",
+        "Glm52MluForwardTest",
+        "Glm5NextMluPcpRegressionTest",
+        "Glm5NextStatePcpTest",
+        "DeepseekV41DpDecodeTest",
+        "VlmWorkerSamplingTest",
+        "MluDFlash2SamplingGuardTest.OtherDeviceInputsAreRejected",
+        "MLUBatchMemcpyTest.RejectsStreamFromAnotherDevice",
+        "MLUBatchMemcpyTest.DeviceStreamPoolUsesRepresentedDevice",
         "FusedMoEAll2AllMultiDeviceTest",
-        "DeepseekV4SparseMoECollectiveTest",
+        "SparseMoECollectiveTest",
     ]
 
     def initialize_options(self) -> None:
@@ -1025,6 +1107,7 @@ class TestUT(Command):
                 )
 
             # Step 2: Run sequential tests one by one
+            serial_started = time.monotonic()
             for idx, test_name in enumerate(self.SEQUENTIAL_TESTS, start=2):
                 logger.info("=" * 80)
                 logger.info(f"Step {idx}: Running {test_name} sequentially...")
@@ -1032,10 +1115,12 @@ class TestUT(Command):
                 # Use pattern matching to include all test cases under the test class
                 # e.g., ReduceScatterMultiDeviceTest matches ReduceScatterMultiDeviceTest.BasicTest, etc.
                 run_subprocess_with_streaming(
-                    ["ctest", "--output-on-failure", "--repeat", "until-pass:5", "-R", test_name],
+                    ["ctest", "--output-on-failure", "--parallel", "1", "--repeat", "until-pass:5", "-R", test_name],
                     f"Sequential test {test_name} failed.",
                     warn_if_no_tests=True,
                 )
+
+            logger.info("Serial test groups wall time: %.2f sec", time.monotonic() - serial_started)
 
             logger.info("=" * 80)
             logger.info("All tests passed!")
@@ -1234,13 +1319,13 @@ if __name__ == "__main__":
             "xllm/__init__",
             "xllm/pybind/llm",
             "xllm/pybind/vlm",
+            "xllm/pybind/dit",
             "xllm/pybind/embedding",
             "xllm/pybind/utils",
             "xllm/pybind/args",
             "xllm/pybind/params",
             "xllm/pybind/errors",
             "xllm/pybind/mm_utils",
-            "xllm/pybind/multimodal",
         ],
         python_requires=">=3.10",
     )

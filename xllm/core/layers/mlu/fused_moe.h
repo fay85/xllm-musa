@@ -27,9 +27,10 @@ limitations under the License.
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
 #include "framework/state_dict/utils.h"
+#include "kernels/mlu/bangc/include/fused_moe_ffn.h"
 #include "layers/common/deep_ep.h"
-#include "layers/common/dense_mlp.h"
 #include "layers/common/fused_moe_base.h"
+#include "layers/mlu/dense_mlp.h"
 #include "layers/mlu/moe_gate.h"
 #include "platform/device.h"
 #include "util/tensor_helper.h"
@@ -42,6 +43,8 @@ namespace layer {
 class FusedMoEImpl : public torch::nn::Module {
  public:
   struct RouteInfo {
+    // FP32 routing weights and INT32/INT64 expert IDs, shaped [rows, topk]
+    // and on the same device as the hidden states.
     torch::Tensor reduce_weight;
     torch::Tensor expert_id;
   };
@@ -139,6 +142,7 @@ class FusedMoEImpl : public torch::nn::Module {
   int64_t num_total_experts_;
   int64_t topk_;
   int64_t hidden_size_;
+  int64_t intermediate_size_;
   int64_t n_shared_experts_;
   bool is_gated_;
   bool enable_result_reduction_;
@@ -165,7 +169,7 @@ class FusedMoEImpl : public torch::nn::Module {
 
   MoEGate gate_{nullptr};
   std::optional<float> swiglu_limit_;
-  DenseMLP shared_experts_{nullptr};
+  MluDenseMLP shared_experts_{nullptr};
   DeepEP deep_ep_{nullptr};
 
   QuantArgs quant_args_;
@@ -187,6 +191,7 @@ class FusedMoEImpl : public torch::nn::Module {
 
   torch::List<int64_t> w13_scale_quant_flag_;
   torch::List<int64_t> w2_scale_quant_flag_;
+  std::optional<kernel::mlu::bangc::PackedMoeFfn> fused_moe_ffn_;
   bool scale_layout_prepared_ = false;
   bool ct_verified_ = false;
 

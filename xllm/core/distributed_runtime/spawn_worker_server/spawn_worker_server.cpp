@@ -22,6 +22,7 @@ limitations under the License.
 #include <unistd.h>
 
 #include "core/common/global_flags.h"
+#include "core/common/types.h"
 #include "core/distributed_runtime/worker_server.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/eplb_config.h"
@@ -39,6 +40,7 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
 std::string get_backend_from_worker_type(const std::string& worker_type) {
   if (worker_type == "LLM" || worker_type == "ELM") {
     return "llm";
@@ -94,7 +96,9 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
                                      const InstanceRole& instance_role,
                                      bool enable_mtp_draft_body_tp1,
                                      const std::string& draft_sampling_mode,
-                                     int32_t kv_split_size) {
+                                     int32_t kv_split_size,
+                                     int32_t vae_size,
+                                     int32_t comm_buffer_offset) {
   // TODO: pass whole xllm::runtime::Options here from main process.
   xllm::runtime::Options runner_options;
   const std::string backend = get_backend_from_worker_type(worker_type);
@@ -106,6 +110,7 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
   const int32_t effective_text_encoder_tp_size =
       is_dit_backend ? text_encoder_tp_size : 1;
   runner_options.block_size(block_size)
+      .comm_buffer_offset(comm_buffer_offset)
       .backend(backend)
       .world_size(world_size)
       .max_tokens_per_batch(max_tokens_per_batch)
@@ -125,6 +130,7 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
       .tp_size(tp_size)
       .sp_size(effective_sp_size)
       .cfg_size(effective_cfg_size)
+      .vae_size(vae_size)
       .text_encoder_tp_size(effective_text_encoder_tp_size)
       .enable_shm(enable_shm)
       .input_shm_size(input_shm_size)
@@ -150,6 +156,7 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
       .tp_size(tp_size)
       .sp_size(effective_sp_size)
       .cfg_size(effective_cfg_size)
+      .vae_size(vae_size)
       .text_encoder_tp_size(effective_text_encoder_tp_size)
       .communication_backend(communication_backend);
   DistributedConfig::get_instance().master_node_addr(master_node_addr);
@@ -204,20 +211,25 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
 
 SpawnWorkerServer::~SpawnWorkerServer() = default;
 
-void SpawnWorkerServer::handle_signal(int signum) {
-  (void)signum;
-  _exit(0);
-}
-
 void SpawnWorkerServer::run() {
   signal(SIGINT, SpawnWorkerServer::handle_signal);
   signal(SIGTERM, SpawnWorkerServer::handle_signal);
   signal(SIGHUP, SpawnWorkerServer::handle_signal);
 
+#if defined(USE_NPU)
+  // Poll instead of pause(): the signal can arrive on another thread or just
+  // before the wait, and must still let run() reach terminal cleanup.
+  while (!shutdown_requested()) {
+    sleep(1);
+  }
+  LOG(INFO) << "Stopping spawned NPU worker before Python subprocess cleanup";
+  worker_server_.reset();
+#else
   // Keep process alive until SIGTERM/SIGINT arrives from parent teardown.
   while (true) {
     pause();
   }
+#endif
 }
 
 }  // namespace xllm

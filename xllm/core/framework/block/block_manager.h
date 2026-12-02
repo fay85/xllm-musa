@@ -40,13 +40,23 @@ limitations under the License.
 
 namespace xllm {
 
-struct BlockTransferInfo;
+// AUTOMATIC publishes a completed block during allocation. EXPLICIT waits for
+// an explicit cache() call. Host uses EXPLICIT so a D2H copy becomes visible
+// only after the transfer succeeds.
+enum class PrefixCachePublishMode : int8_t {
+  AUTOMATIC,
+  EXPLICIT,
+};
 
 class BlockManager {
  public:
   struct Options {
     PROPERTY(uint32_t, num_blocks) = 0;
+    // Tokens per block. For the composite and the SWA leaf this is the KV block
+    // size.
     PROPERTY(int32_t, block_size) = 0;
+    // Tokens per SWA block, independent of the KV block size and model window.
+    PROPERTY(int32_t, swa_block_size) = 0;
     PROPERTY(bool, enable_prefix_cache) = true;
     PROPERTY(bool, enable_disagg_pd) = false;
     // Token-level sliding window size for composite SWA allocation.
@@ -55,13 +65,10 @@ class BlockManager {
     PROPERTY(uint32_t, swa_blocks_per_seq) = 0;
     // Total physical SWA rows computed by the KV cache estimator.
     PROPERTY(uint32_t, swa_num_blocks) = 0;
-    PROPERTY(uint32_t, c4_num_blocks) = 0;
-    PROPERTY(uint32_t, c128_num_blocks) = 0;
     // Scheduler token budget used to size the shared SWA burst pool.
     PROPERTY(uint32_t, max_tokens_per_batch) = 0;
     // For CompositeBlockManager (passed from upstream).
     PROPERTY(std::vector<uint32_t>, manager_types) = {};
-    PROPERTY(std::vector<uint32_t>, compress_ratios) = {};
     PROPERTY(uint32_t, max_seqs_per_batch) = 0;
     // Hasher type bound to the engine (TEXT for LLM, MM for VLM).
     PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
@@ -85,23 +92,24 @@ class BlockManager {
     PROPERTY(int64_t, num_layers) = 0;
     PROPERTY(int64_t, slot_size) = 0;
     PROPERTY(std::string, model_id);
-    // Model type of the owning engine (e.g. "deepseek_v41"). Used by
-    // build_composite_leaves to select model-specific composite behavior by
-    // explicit identity instead of inferring it from compress_ratios.
-    PROPERTY(std::string, model_type);
     // Linear-state (Qwen3.5 GDN) resource leaf. When enable_linear_state is
     // set, build_composite_leaves appends a LINEAR leaf on top of the KV
     // family. linear_state_num_slots is the total physical slot count [0, N)
     // for the unified slot pool. Both are ignored unless linear state is on.
     PROPERTY(bool, enable_linear_state) = false;
     PROPERTY(int32_t, linear_state_num_slots) = 0;
-    PROPERTY(uint32_t, linear_state_ckpt_slots) = 0;
+    // Prefetch batch shape for the host LINEAR leaf. Placement does not read
+    // these yet.
+    PROPERTY(uint32_t, prefetch_batch_size) = 2;
+    PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
     // Keep a completed Decode LINEAR checkpoint until the hierarchy pool can
     // pair it with a Host LINEAR destination.
     PROPERTY(bool, preserve_decode_checkpoint) = false;
+    // Decode schedule overlap. The completed LINEAR result sits on the front
+    // block. Overlap off writes that result into the back block.
+    PROPERTY(bool, enable_schedule_overlap) = false;
     // Number of speculative tokens for MTP decode (passed from
-    // runtime::Options). Used by CompositeBlockManager to adjust SWA block
-    // release accounting.
+    // runtime::Options).
     PROPERTY(uint32_t, num_speculative_tokens) = 0;
     // Role flag: true on the DECODE side of disaggregated PD. In that role
     // the composite skips prefix cache on leaves whose data forward never
@@ -109,21 +117,28 @@ class BlockManager {
     // future host offload participation -- see
     // leaf_participates_in_prefix_cache in composite_block_manager.cpp.
     PROPERTY(bool, instance_is_decode) = false;
+    // AUTOMATIC publishes a completed LINEAR read source during allocation.
+    // EXPLICIT waits for cache(). Host uses EXPLICIT.
+    PROPERTY(PrefixCachePublishMode,
+             prefix_cache_publish_mode) = PrefixCachePublishMode::AUTOMATIC;
   };
 
   explicit BlockManager(Options options) : options_(options) {}
   virtual ~BlockManager() = default;
 
-  // Release ownership of these blocks. The caller must move the vector so
-  // that the manager can account for the ownership transition exactly once.
-  // The vector is empty on return, including any invalid placeholders.
-  virtual void deallocate(std::vector<Block>&& blocks) = 0;
-
   virtual std::vector<Block> allocate(size_t num_blocks) = 0;
+
+  virtual std::vector<uint8_t> probe_prefix_hits(const Slice<XXH3Key>&) const {
+    return {};
+  }
+
+  // Wrapper calls this after it owns the leaf. BlockManagerImpl and
+  // XTensorBlockManagerImpl route their own allocate calls through it.
+  virtual void set_block_allocator(BlockManager* /*allocator*/) {}
 
   // Returns the shared-prefix vector for the caller's Sequence. The vector's
   // shape is leaf-defined:
-  //   - KV / C4 / C128 return a solid prefix `[valid, valid, ..., valid]`;
+  //   - KV return a solid prefix `[valid, valid, ..., valid]`;
   //     length in blocks × block_size() is the matched-token count.
   //   - SWA returns a gap-tolerant `[opt_valid, ..., valid_last]` where the
   //     length equals last-hit-index + 1 in base blocks (attention only reads
@@ -153,6 +168,12 @@ class BlockManager {
   virtual size_t num_blocks_in_prefix_cache() const = 0;
   virtual size_t num_free_blocks() const = 0;
   virtual size_t num_used_blocks() const = 0;
+  // Prefix-cache residents whose only remaining reference is the cache node.
+  virtual size_t num_evictable_blocks() const { return 0; }
+  // Physically free blocks plus evictable prefix-cache residents.
+  virtual size_t num_available_blocks() const {
+    return num_free_blocks() + num_evictable_blocks();
+  }
   virtual double kv_cache_utilization() const = 0;
 
   // Evict all entries from the prefix cache (returning their blocks to the free
@@ -163,24 +184,37 @@ class BlockManager {
   // get the options for the block manager
   const Options& options() const { return options_; }
 
-  // get number of slots per block
-  size_t block_size() const { return options_.block_size(); }
+  size_t block_size() const {
+    if (block_type() == BlockType::SWA && options_.swa_block_size() > 0) {
+      return static_cast<size_t>(options_.swa_block_size());
+    }
+    return static_cast<size_t>(options_.block_size());
+  }
 
-  // The block category this leaf serves (KV / SWA / C4 / C128 / EMBEDDING /
+  // The block category this leaf serves (KV / SWA / EMBEDDING /
   // LINEAR). A leaf
   // reads its own held-block count from the sequence under this type, and the
   // CompositeBlockManager inserts the returned blocks into the sequence under
   // this type. Carried via Options by the spec builder.
   BlockType block_type() const { return options_.block_type(); }
 
-  // call BlockManager to free block used by Block.
-  virtual void free(int32_t block_id) = 0;
+  // BlockManagerImpl performs the atomic update. ConcurrentBlockManagerImpl
+  // holds its recursive mutex and forwards here, including the re-entry from
+  // free(). CompositeBlockManager does not override these.
+  virtual void incr_ref_count(std::atomic<uint32_t>* /*ref_count*/) {
+    NOT_IMPLEMENTED();
+  }
+  virtual uint32_t dec_ref_count(std::atomic<uint32_t>* /*ref_count*/) {
+    NOT_IMPLEMENTED();
+    return 0;
+  }
 
-  // allocate a list of blocks, used for unit test
-  // virtual std::vector<Block> allocate(uint32_t n_blocks) = 0;
-
-  // allocate a block, used for unit test
-  virtual Block allocate() = 0;
+  // Called with this alias still counted. refcount 2 and membership in the
+  // prefix cache means the cache will be the only owner after the drop.
+  // refcount 1 is the last alias and may return the id to the free list.
+  // XTensor has no prefix cache and recycles only the last alias.
+  // The leaf then calls release_block_ref(), which calls dec_ref_count().
+  virtual void free(Block* block) = 0;
 
   // get number of total blocks
   virtual size_t num_total_blocks() const = 0;
@@ -212,13 +246,6 @@ class BlockManager {
   virtual void trim_prefetch_blocks(Sequence* /*seq*/,
                                     size_t /*max_hit_tokens*/) {}
 
-  // Sliding-window hook: release leading blocks that have slid out of the
-  // window. The composite calls this on every leaf after a successful commit;
-  // the SWA leaf may also call it after an allocation shortage before retrying.
-  // Non-SWA leaves keep the empty default (no-op).
-  virtual void release_out_of_window(Sequence* /*seq*/,
-                                     KVCacheState& /*kv_state*/) {}
-
   // Post-construction init hook: only the xtensor leaf needs it (KV tensors
   // must be created on the worker before VMM physical pages can be mapped to
   // reserve the padding block). Empty base default; the composite fans it out
@@ -226,12 +253,10 @@ class BlockManager {
   // out-of-band timing free of any dynamic_cast through the composite.
   virtual void reserve_xtensor_padding_blocks() {}
 
-  virtual void publish_linear_checkpoint(
-      Sequence* /*seq*/,
-      KVCacheState& /*kv_state*/,
-      std::vector<BlockTransferInfo>* /*swap_transfers*/) {}
-
  protected:
+  // Drops the alias after free() has read the pre-drop refcount.
+  void release_block_ref(Block* block) { block->dec_ref_count(); }
+
   // the options for the block manager
   Options options_;
 };

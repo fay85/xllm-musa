@@ -98,6 +98,10 @@ struct ModelArgs {
   PROPERTY(int32_t, dflash2_conv_kernel_size) = 0;
   PROPERTY(int32_t, dflash2_selector_rank) = 0;
   PROPERTY(int32_t, dflash2_selector_top_k) = 0;
+  // Target layers whose hidden states the DFlash2 fc fuses (draft config key
+  // dflash_config.target_layer_ids). Its length, not the draft's own
+  // num_hidden_layers, sizes the fused fc input width.
+  PROPERTY(std::vector<int32_t>, dflash2_target_layer_ids) = {};
 
   // Worker-stamped for block-diffusion drafts that must run eager.
   PROPERTY(bool, requires_eager_execution) = false;
@@ -122,8 +126,8 @@ struct ModelArgs {
   PROPERTY(float, rope_scaling_high_freq_factor) = 0.0f;
   PROPERTY(float, rope_extrapolation_factor) = 0.0f;
   PROPERTY(int64_t, rope_scaling_original_max_position_embeddings) = 0;
-  PROPERTY(int64_t, rope_scaling_beta_fast) = 0;
-  PROPERTY(int64_t, rope_scaling_beta_slow) = 0;
+  PROPERTY(float, rope_scaling_beta_fast) = 0.0f;
+  PROPERTY(float, rope_scaling_beta_slow) = 0.0f;
   PROPERTY(float, rope_scaling_attn_factor) = 0.0f;
   PROPERTY(float, rope_scaling_mscale) = 0.0f;
   PROPERTY(float, rope_scaling_mscale_all_dim) = 0.0f;
@@ -247,8 +251,8 @@ struct ModelArgs {
   PROPERTY(int32_t, engram_n_heads) = 0;
   PROPERTY(int32_t, engram_head_dim) = 0;
   // -1 = "unset": matches DeepseekV41Config.engram_pad_token_id in
-  // xllm/python/models/deepseek_v41.py, whose guard rejects an enabled engram
-  // with an unset pad id. Keep this and the deepseek_v41 loader default equal.
+  // xllm/python/models/deepseek_v41.py. Both Python and MLU Engram validate
+  // this id when enabled. Keep this and the deepseek_v41 loader default equal.
   PROPERTY(int32_t, engram_pad_token_id) = -1;
   PROPERTY(int32_t, engram_compressed_vocab_size) = 0;
   PROPERTY(int32_t, dspark_n_routed_experts) = 0;
@@ -298,6 +302,7 @@ struct ModelArgs {
   PROPERTY(int32_t, shared_expert_intermediate_size) = 0;
   PROPERTY(float, partial_rotary_factor) = 0.0f;
   PROPERTY(std::vector<std::string>, layer_types) = {};
+  PROPERTY(std::string, jev_prompt_attention) = "causal";
 
   // Vision model's dropout
   PROPERTY(float, mm_dropout) = 0.0f;
@@ -353,11 +358,20 @@ struct ModelArgs {
   // Vision model's mm_projection_dim
   PROPERTY(int64_t, mm_projection_dim) = 0;
 
+  PROPERTY(bool, mm_attention_bias) = true;
+  PROPERTY(float, mm_swiglu_limit) = 10.0f;
+
   // Vision model's mm_projector_hidden_size
   PROPERTY(int64_t, mm_projector_hidden_size) = 0;
 
   PROPERTY(int64_t, mm_spatial_merge_size) = 0;
   PROPERTY(int64_t, mm_spatial_patch_size) = 0;
+  PROPERTY(int64_t, mm_downsample_ratio) = 3;
+  PROPERTY(float, mm_rope_theta) = 10000.0f;
+
+  // DeepSeek-V4.1 vision tower: spatial merge ratio + 2D-RoPE theta.
+  // Defaults mirror the vision_config fallbacks used by the loader
+  // (deepseek_v41.h) and the Python side (deepseek_v41.py).
   PROPERTY(int64_t, mm_downsample_ratio) = 3;
   PROPERTY(float, mm_rope_theta) = 10000.0f;
 
@@ -442,10 +456,13 @@ struct ModelArgs {
   PROPERTY(int64_t, mm_audio_n_window_infer) = 0;
   PROPERTY(int64_t, mm_audio_conv_chunksize) = 0;
   PROPERTY(int64_t, mm_audio_encoder_layers) = 0;
+  PROPERTY(int64_t, mm_audio_encoder_ffn_dim) = 0;
   PROPERTY(int64_t, mm_audio_output_dim) = 0;
 
   // VLM model projector's mm_projector_type
   PROPERTY(std::string, mm_projector_type);
+  // VLM model projector's mm_projector_bias
+  PROPERTY(bool, mm_projector_bias) = false;
 
   //
   PROPERTY(int64_t, mm_num_position_embeddings);
@@ -575,6 +592,7 @@ struct ModelArgs {
 
   // sliding window for attention
   PROPERTY(bool, use_sliding_window) = false;
+  PROPERTY(bool, sliding_window_non_causal) = false;
   PROPERTY(int32_t, sliding_window) = -1;
   PROPERTY(int32_t, max_window_layers) = 0;
 
@@ -640,6 +658,12 @@ struct ModelArgs {
   PROPERTY(float, batch_norm_eps) = 1e-04f;
   PROPERTY(float, batch_norm_momentum) = 0.1f;
   PROPERTY(std::vector<int64_t>, ae_patch_size) = {};
+
+  // Qwen-Image-2.1 component-specific configuration.
+  PROPERTY(int64_t, context_in_dim) = 4096;
+  PROPERTY(bool, causal_condition) = true;
+  PROPERTY(bool, causal_block) = true;
+  PROPERTY(int64_t, decoder_base_dim) = 144;
 
   // dit related args
   PROPERTY(int64_t, joint_attention_dim) = 0;
@@ -713,7 +737,7 @@ struct ModelArgs {
 
   // scheduler related args
   PROPERTY(int64_t, num_train_timesteps) = 0;
-  PROPERTY(int64_t, shift) = 0;
+  PROPERTY(float, shift) = 0.0f;
   PROPERTY(bool, use_dynamic_shifting) = false;
   PROPERTY(float, base_shift) = 0;
   PROPERTY(float, max_shift) = 0;
@@ -798,19 +822,20 @@ struct ModelArgs {
   PROPERTY(std::vector<bool>, temporal_downsample) = {};
 };
 
-// Qwen hybrid models may describe full-attention layers explicitly via
-// layer_types or implicitly via full_attention_interval.
+// Full, sparse and sliding attention use paged KV rather than Conv/SSM state.
+inline bool is_paged_kv_layer_type(std::string_view layer_type) {
+  return layer_type == "full_attention" || layer_type == "attention" ||
+         layer_type == "deepseek_sparse_attention" ||
+         layer_type == "sliding_attention";
+}
+
+// This historical name classifies the cache; attention defines visibility.
 inline bool is_full_attention_layer(const ModelArgs& args, int64_t layer_id) {
   const auto& hybrid_layer_types = args.layer_types();
   if (layer_id >= 0 &&
       layer_id < static_cast<int64_t>(hybrid_layer_types.size())) {
     const auto& layer_type = hybrid_layer_types[layer_id];
-    // deepseek_sparse_attention (glm5_next DSA layers) is a full-attention
-    // variant: it uses paged KV, not the linear (conv/ssm) state cache. Treat
-    // it as full attention here so capacity estimation and per-layer dispatch
-    // classify it correctly (mirrors is_linear_attention_layer's exclusion).
-    return layer_type == "full_attention" || layer_type == "attention" ||
-           layer_type == "deepseek_sparse_attention";
+    return is_paged_kv_layer_type(layer_type);
   }
 
   int32_t attention_interval = args.full_attention_interval();
@@ -826,9 +851,7 @@ inline bool has_linear_attention_layers(const ModelArgs& args) {
     return std::any_of(hybrid_layer_types.begin(),
                        hybrid_layer_types.end(),
                        [](const std::string& layer_type) {
-                         return layer_type != "full_attention" &&
-                                layer_type != "attention" &&
-                                layer_type != "deepseek_sparse_attention";
+                         return !is_paged_kv_layer_type(layer_type);
                        });
   }
   return args.full_attention_interval() > 1;
@@ -840,6 +863,18 @@ inline bool has_linear_attention_layers(const ModelArgs& args) {
 inline bool is_qwen3_5_target_model_type(std::string_view model_type) {
   return model_type == "qwen3_5" || model_type == "qwen3_5_moe" ||
          model_type == "qwen3_5_text" || model_type == "qwen3_5_moe_text";
+}
+
+inline bool is_qwen3_5_mtp_model_type(std::string_view model_type) {
+  return model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp";
+}
+
+// LightningIndexer consumes padded decode queries even on an empty DP shard.
+// These are target models. The current one-layer GLM MTP draft runs eager,
+// where the decoder uses its empty-query placeholder instead of graph q_cu.
+inline bool uses_lightning_indexer_padded_empty_decode(
+    std::string_view model_type) {
+  return model_type == "deepseek_v32" || model_type == "glm_moe_dsa";
 }
 
 inline bool is_glm5_next_target_model_type(std::string_view model_type) {
@@ -943,6 +978,8 @@ inline std::ostream& operator<<(std::ostream& os, const ModelArgs& args) {
   os << ", mm_projection_dim: " << args.mm_projection_dim();
   os << ", mm_spatial_merge_size: " << args.mm_spatial_merge_size();
   os << ", mm_spatial_patch_size: " << args.mm_spatial_patch_size();
+  os << ", mm_downsample_ratio: " << args.mm_downsample_ratio();
+  os << ", mm_rope_theta: " << args.mm_rope_theta();
   os << ", mm_remove_invalid_values: " << args.mm_remove_invalid_values();
   os << ", mm_repetition_penalty: " << args.mm_repetition_penalty();
   os << ", mm_return_dict: " << args.mm_return_dict();
@@ -1027,6 +1064,7 @@ inline std::ostream& operator<<(std::ostream& os, const ModelArgs& args) {
   os << ", mm_pad_token_id: " << args.mm_pad_token_id();
   os << ", tie_word_embeddings: " << args.tie_word_embeddings();
   os << ", use_sliding_window: " << args.use_sliding_window();
+  os << ", sliding_window_non_causal: " << args.sliding_window_non_causal();
   os << ", sliding_window: " << args.sliding_window();
   os << ", max_window_layers: " << args.max_window_layers();
   os << ", query_num: " << args.query_num();

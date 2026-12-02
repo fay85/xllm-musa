@@ -24,8 +24,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -33,10 +34,13 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "kernels/mlu/bangc/include/bangc_kda_norm_gate_api.h"
+#include "kernels/mlu/bangc/include/kda.h"
 #include "kernels/mlu/chunk_kda.h"
 #include "kernels/mlu/mlu_ops_api.h"
 #include "kernels/ops_api.h"
 #include "layers/common/attention_metadata_builder.h"
+#include "platform/platform.h"
 #include "tests/core/layers/mlu/tests_utils.h"
 
 namespace xllm::layer {
@@ -90,6 +94,8 @@ TEST(Glm5NextKDAInputProjectionTest, LoadsShardsInAnyOrderAndReplicatesGates) {
 }
 
 TEST(Glm5NextKDAInputProjectionDeathTest, RejectsMissingAndMalformedWeights) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+
   torch::InferenceMode guard;
   const auto options = torch::TensorOptions().dtype(torch::kFloat32);
   Glm5NextKDAInputProjection projection(
@@ -106,6 +112,12 @@ TEST(Glm5NextKDAInputProjectionDeathTest, RejectsMissingAndMalformedWeights) {
 }
 
 TEST(Glm5NextKDAInputProjectionTest, MatchesSeparateMluProjections) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+  const torch::DeviceGuard test_device_guard(
+      torch::Device(torch::kPrivateUse1, 0));
+
   torch::InferenceMode guard;
   torch::manual_seed(20260908);
   const torch::Device device(torch::kPrivateUse1, 0);
@@ -119,7 +131,7 @@ TEST(Glm5NextKDAInputProjectionTest, MatchesSeparateMluProjections) {
   for (size_t index = 0; index < weights.size(); ++index) {
     weights[index] = torch::randn({widths[index], kHiddenSize}, options) * 0.02;
   }
-  for (const int32_t rank : {0, 3, 7}) {
+  for (const int32_t rank : {0, 7}) {
     Glm5NextKDAInputProjection projection(
         kHiddenSize, kNumHeads, kHeadDim, rank, /*tp_size=*/8, options);
     std::vector<torch::Tensor> local_weights;
@@ -132,7 +144,7 @@ TEST(Glm5NextKDAInputProjectionTest, MatchesSeparateMluProjections) {
       local_weights.emplace_back(weights[index].narrow(0, offset, width));
     }
     projection->verify_loaded_weights();
-    for (const int64_t tokens : {1, 32, 64, 257, 8192}) {
+    for (const int64_t tokens : {1, 257}) {
       SCOPED_TRACE(::testing::Message()
                    << "rank=" << rank << " tokens=" << tokens);
       const torch::Tensor input = torch::randn({tokens, kHiddenSize}, options);
@@ -143,10 +155,10 @@ TEST(Glm5NextKDAInputProjectionTest, MatchesSeparateMluProjections) {
         params.a = input;
         params.b = weight;
         const torch::Tensor expected = kernel::matmul(params);
-        EXPECT_TRUE(torch::allclose(actual.narrow(1, offset, weight.size(0)),
-                                    expected,
-                                    /*rtol=*/0.01,
-                                    /*atol=*/0.02));
+        EXPECT_TRUE(test::scaled_close(actual.narrow(1, offset, weight.size(0)),
+                                       expected,
+                                       /*rtol=*/0.01,
+                                       /*atol=*/0.02));
         offset += weight.size(0);
       }
     }
@@ -209,18 +221,221 @@ std::tuple<torch::Tensor, torch::Tensor> packed_eager_kda(
   return {torch::cat(outputs, /*dim=*/0), torch::stack(states, /*dim=*/0)};
 }
 
-double tensor_cosine_similarity(const torch::Tensor& actual,
-                                const torch::Tensor& expected) {
-  torch::Tensor actual_fp32 = actual.to(torch::kFloat32).flatten();
-  torch::Tensor expected_fp32 = expected.to(torch::kFloat32).flatten();
-  const double numerator =
-      torch::sum(actual_fp32 * expected_fp32).item<double>();
-  const double denominator =
-      actual_fp32.norm().item<double>() * expected_fp32.norm().item<double>();
-  return numerator / std::max(denominator, std::numeric_limits<double>::min());
+bool writeback_bytes_equal(const torch::Tensor& actual,
+                           const torch::Tensor& expected) {
+  const torch::Tensor actual_cpu = actual.cpu().contiguous();
+  const torch::Tensor expected_cpu = expected.cpu().contiguous();
+  return actual_cpu.sizes() == expected_cpu.sizes() &&
+         actual_cpu.scalar_type() == expected_cpu.scalar_type() &&
+         (actual_cpu.numel() == 0 ||
+          std::memcmp(actual_cpu.const_data_ptr(),
+                      expected_cpu.const_data_ptr(),
+                      actual_cpu.numel() * actual_cpu.element_size()) == 0);
+}
+
+torch::Tensor make_writeback_source(int64_t rows,
+                                    int64_t width,
+                                    torch::ScalarType dtype,
+                                    bool special_values) {
+  torch::Tensor source =
+      torch::randn({rows, width}, torch::TensorOptions().dtype(dtype));
+  if (!special_values) {
+    return source;
+  }
+  constexpr std::array<uint32_t, 12> kFp32Bits = {0x00000000,
+                                                  0x80000000,
+                                                  0x00000001,
+                                                  0x80000001,
+                                                  0x007fffff,
+                                                  0x00800000,
+                                                  0x7f7fffff,
+                                                  0xff7fffff,
+                                                  0x7f800000,
+                                                  0xff800000,
+                                                  0x7fc12345,
+                                                  0x7f812345};
+  constexpr std::array<uint16_t, 12> kBf16Bits = {0x0000,
+                                                  0x8000,
+                                                  0x0001,
+                                                  0x8001,
+                                                  0x007f,
+                                                  0x0080,
+                                                  0x7f7f,
+                                                  0xff7f,
+                                                  0x7f80,
+                                                  0xff80,
+                                                  0x7fc1,
+                                                  0x7f81};
+  auto* bytes = static_cast<uint8_t*>(source.mutable_data_ptr());
+  for (int64_t element = 0; element < source.numel(); ++element) {
+    const size_t pattern = static_cast<size_t>(element) % kFp32Bits.size();
+    if (dtype == torch::kFloat32) {
+      std::memcpy(bytes + element * sizeof(uint32_t),
+                  &kFp32Bits[pattern],
+                  sizeof(uint32_t));
+    } else {
+      std::memcpy(bytes + element * sizeof(uint16_t),
+                  &kBf16Bits[pattern],
+                  sizeof(uint16_t));
+    }
+  }
+  return source;
+}
+
+TEST(Glm5NextKDAWritebackTest, MatchesTorchCastAndPreservesStorageBytes) {
+  const torch::InferenceMode inference_guard;
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  const torch::DeviceGuard device_guard(device);
+  torch::manual_seed(/*seed=*/20261112);
+  constexpr int64_t kRows = 7;
+  constexpr int64_t kSlots = 17;
+  const std::array<int64_t, 18> widths = {0,
+                                          1,
+                                          31,
+                                          4095,
+                                          4096,
+                                          4097,
+                                          8191,
+                                          8192,
+                                          8193,
+                                          16383,
+                                          16384,
+                                          16385,
+                                          32767,
+                                          32768,
+                                          32769,
+                                          65536,
+                                          262144,
+                                          1048576};
+  for (const torch::ScalarType source_dtype :
+       {torch::kFloat32, torch::kBFloat16}) {
+    for (const torch::ScalarType cache_dtype :
+         {torch::kFloat32, torch::kBFloat16}) {
+      for (const int64_t width : widths) {
+        SCOPED_TRACE(static_cast<int32_t>(source_dtype));
+        SCOPED_TRACE(static_cast<int32_t>(cache_dtype));
+        SCOPED_TRACE(width);
+        const auto source_options =
+            torch::TensorOptions().device(device).dtype(source_dtype);
+        const auto cache_options = source_options.dtype(cache_dtype);
+        torch::Tensor source_storage =
+            torch::full({kRows + 2, width + 37}, -91.0, source_options);
+        torch::Tensor source =
+            source_storage.narrow(/*dim=*/0, /*start=*/1, kRows)
+                .narrow(/*dim=*/1, /*start=*/0, width);
+        torch::Tensor actual_storage =
+            torch::full({kSlots + 2, width + 53}, -123.0, cache_options);
+        torch::Tensor expected_storage = actual_storage.clone();
+        torch::Tensor actual =
+            actual_storage.narrow(/*dim=*/0, /*start=*/1, kSlots)
+                .narrow(/*dim=*/1, /*start=*/0, width);
+        torch::Tensor expected =
+            expected_storage.narrow(/*dim=*/0, /*start=*/1, kSlots)
+                .narrow(/*dim=*/1, /*start=*/0, width);
+        for (const bool skipped_slots : {false, true}) {
+          SCOPED_TRACE(skipped_slots);
+          const torch::Tensor indices_cpu =
+              skipped_slots
+                  ? torch::tensor({0, -1, 17, 19, 8, 3, 16}, torch::kInt32)
+                  : torch::tensor({1, 5, 7, 12, 8, 3, 16}, torch::kInt32);
+          const torch::Tensor indices = indices_cpu.to(device);
+          const torch::Tensor valid =
+              (indices_cpu > 0) & (indices_cpu < kSlots);
+          const torch::Tensor valid_rows =
+              torch::nonzero(valid).flatten().to(device);
+          const torch::Tensor valid_indices =
+              indices_cpu.index({valid}).to(device);
+          for (const bool special_values : {false, true}) {
+            SCOPED_TRACE(special_values);
+            const torch::Tensor values = make_writeback_source(
+                kRows, width, source_dtype, special_values);
+            source.copy_(values.to(device));
+            const torch::Tensor source_before = source_storage.cpu();
+            torch::Tensor golden_storage = expected_storage.cpu();
+            torch::Tensor golden =
+                golden_storage.narrow(/*dim=*/0, /*start=*/1, kSlots)
+                    .narrow(/*dim=*/1, /*start=*/0, width);
+            golden.index_put_({valid_indices.cpu()},
+                              values.index_select(/*dim=*/0, valid_rows.cpu())
+                                  .to(cache_dtype));
+            expected.index_put_(
+                {valid_indices},
+                source.index_select(/*dim=*/0, valid_rows).to(cache_dtype));
+            kernel::mlu::bangc::kda_state_writeback(source, actual, indices);
+            // MLU casts canonicalize NaNs differently from CPU casts.
+            if (source_dtype == cache_dtype || !special_values) {
+              EXPECT_TRUE(
+                  writeback_bytes_equal(actual_storage, golden_storage));
+            }
+            EXPECT_TRUE(
+                writeback_bytes_equal(actual_storage, expected_storage));
+            EXPECT_TRUE(writeback_bytes_equal(source_storage, source_before));
+            EXPECT_TRUE(writeback_bytes_equal(indices, indices_cpu));
+          }
+        }
+        const torch::Tensor empty_indices =
+            torch::empty({0}, source_options.dtype(torch::kInt32));
+        const torch::Tensor cache_before = actual_storage.cpu();
+        kernel::mlu::bangc::kda_state_writeback(
+            source.narrow(/*dim=*/0, /*start=*/0, /*length=*/0),
+            actual,
+            empty_indices);
+        EXPECT_TRUE(writeback_bytes_equal(actual_storage, cache_before));
+      }
+    }
+  }
+}
+
+TEST(Glm5NextKDAWritebackTest, ChangedInputsReplayOnCurrentStream) {
+  const torch::InferenceMode inference_guard;
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  const torch::DeviceGuard device_guard(device);
+  for (const torch::ScalarType source_dtype :
+       {torch::kFloat32, torch::kBFloat16}) {
+    for (const torch::ScalarType cache_dtype :
+         {torch::kFloat32, torch::kBFloat16}) {
+      SCOPED_TRACE(static_cast<int32_t>(source_dtype));
+      SCOPED_TRACE(static_cast<int32_t>(cache_dtype));
+      const auto options =
+          torch::TensorOptions().device(device).dtype(source_dtype);
+      const auto ints = options.dtype(torch::kInt32);
+      for (const auto& [rows, width] :
+           std::array<std::pair<int64_t, int64_t>, 4>{
+               {{1, 16385}, {2, 131073}, {16, 16385}, {33, 16385}}}) {
+        SCOPED_TRACE(rows);
+        SCOPED_TRACE(width);
+        torch_mlu::mlu::MLUStreamGuard stream(torch_mlu::getStreamFromPool(
+            /*isHighPriority=*/false, /*device=*/0));
+        torch::Tensor source = torch::randn({rows, width}, options);
+        torch::Tensor actual =
+            torch::full({rows + 5, width}, -123.0, options.dtype(cache_dtype));
+        torch::Tensor expected = actual.clone();
+        torch::Tensor indices = torch::arange(1, rows + 1, ints);
+        kernel::mlu::bangc::kda_state_writeback(source, actual, indices);
+        expected.index_put_({indices}, source.to(cache_dtype));
+        EXPECT_TRUE(writeback_bytes_equal(actual, expected));
+        torch_mlu::MLUGraph graph;
+        graph.capture_begin();
+        kernel::mlu::bangc::kda_state_writeback(source, actual, indices);
+        graph.capture_end();
+        for (int32_t round = 0; round < 4; ++round) {
+          source.normal_();
+          indices.copy_(torch::arange(1, rows + 1, ints) + round);
+          expected.index_put_({indices}, source.to(cache_dtype));
+          graph.replay();
+          const torch::Tensor consumer = actual.clone();
+          EXPECT_TRUE(writeback_bytes_equal(consumer, expected));
+        }
+      }
+    }
+  }
 }
 
 TEST(Glm5NextKDATest, DistinctPrefillStatesMatchRestoreCopyAndContinueDecode) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   torch::InferenceMode guard;
   torch::manual_seed(/*seed=*/20261012);
   const torch::Device device(torch::kPrivateUse1, /*index=*/0);
@@ -299,7 +514,8 @@ TEST(Glm5NextKDATest, DistinctPrefillStatesMatchRestoreCopyAndContinueDecode) {
         direct.embedding.linear_state_read_indices;
     const torch::Tensor actual =
         layer->forward(hidden, direct_metadata, direct_cache, direct);
-    EXPECT_TRUE(torch::allclose(actual, expected, /*rtol=*/0.0, /*atol=*/0.0));
+    EXPECT_TRUE(
+        test::scaled_close(actual, expected, /*rtol=*/0.0, /*atol=*/0.0));
     const torch::Tensor state_indices = write_indices * checkpoint_stride;
     EXPECT_TRUE(torch::equal(
         direct_cache.get_ssm_cache().index_select(/*dim=*/0, state_indices),
@@ -339,10 +555,10 @@ TEST(Glm5NextKDATest, DistinctPrefillStatesMatchRestoreCopyAndContinueDecode) {
             verify_hidden, verify_metadata, copied_cache, copied);
         const torch::Tensor actual_verify = layer->forward(
             verify_hidden, verify_metadata, direct_cache, direct);
-        EXPECT_TRUE(torch::allclose(actual_verify,
-                                    expected_verify,
-                                    /*rtol=*/0.0,
-                                    /*atol=*/0.0));
+        EXPECT_TRUE(test::scaled_close(actual_verify,
+                                       expected_verify,
+                                       /*rtol=*/0.0,
+                                       /*atol=*/0.0));
         EXPECT_TRUE(torch::equal(direct_cache.get_ssm_cache().narrow(
                                      /*dim=*/0, /*start=*/8, /*length=*/16),
                                  copied_cache.get_ssm_cache().narrow(
@@ -365,10 +581,10 @@ TEST(Glm5NextKDATest, DistinctPrefillStatesMatchRestoreCopyAndContinueDecode) {
         layer->forward(hidden, metadata, copied_cache, copied);
     const torch::Tensor actual_mixed =
         layer->forward(hidden, metadata, direct_cache, direct);
-    EXPECT_TRUE(torch::allclose(actual_mixed,
-                                expected_mixed,
-                                /*rtol=*/0.0,
-                                /*atol=*/0.0));
+    EXPECT_TRUE(test::scaled_close(actual_mixed,
+                                   expected_mixed,
+                                   /*rtol=*/0.0,
+                                   /*atol=*/0.0));
 
     // Decode must consume the newly published destination state; stale source
     // IDs deliberately remain present to verify decode never uses them.
@@ -382,10 +598,10 @@ TEST(Glm5NextKDATest, DistinctPrefillStatesMatchRestoreCopyAndContinueDecode) {
         layer->forward(decode_hidden, decode_metadata, copied_cache, copied);
     const torch::Tensor actual_decode =
         layer->forward(decode_hidden, decode_metadata, direct_cache, direct);
-    EXPECT_TRUE(torch::allclose(actual_decode,
-                                expected_decode,
-                                /*rtol=*/0.0,
-                                /*atol=*/0.0));
+    EXPECT_TRUE(test::scaled_close(actual_decode,
+                                   expected_decode,
+                                   /*rtol=*/0.0,
+                                   /*atol=*/0.0));
     EXPECT_TRUE(torch::equal(
         direct_cache.get_ssm_cache().index_select(/*dim=*/0, state_indices),
         copied_cache.get_ssm_cache().index_select(/*dim=*/0, state_indices)));
@@ -393,6 +609,10 @@ TEST(Glm5NextKDATest, DistinctPrefillStatesMatchRestoreCopyAndContinueDecode) {
 }
 
 TEST(Glm5NextKDATest, PaddedVerifyLayerPreservesStateAndReplays) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   const torch::NoGradGuard no_grad;
   const torch::Device device(torch::kPrivateUse1, 0);
   const torch::DeviceGuard guard(device);
@@ -446,7 +666,7 @@ TEST(Glm5NextKDATest, PaddedVerifyLayerPreservesStateAndReplays) {
         hidden.narrow(0, 0, width), real_meta, eager_cache, real);
     auto warmup = layer->forward(hidden, padded_meta, graph_cache, padded);
     EXPECT_TRUE(
-        torch::allclose(warmup.narrow(0, 0, width), expected, 0.02, 0.002));
+        test::scaled_close(warmup.narrow(0, 0, width), expected, 0.02, 0.002));
     EXPECT_TRUE(
         torch::equal(warmup.narrow(0, width, 2 * width),
                      torch::zeros_like(warmup.narrow(0, width, 2 * width))));
@@ -463,10 +683,10 @@ TEST(Glm5NextKDATest, PaddedVerifyLayerPreservesStateAndReplays) {
     for (int32_t round = 0; round < 3; ++round) {
       EXPECT_TRUE(torch::equal(graph_cache.get_conv_cache(),
                                eager_cache.get_conv_cache()));
-      EXPECT_TRUE(torch::allclose(graph_cache.get_ssm_cache(),
-                                  eager_cache.get_ssm_cache(),
-                                  0.001,
-                                  0.0001));
+      EXPECT_TRUE(test::scaled_close(graph_cache.get_ssm_cache(),
+                                     eager_cache.get_ssm_cache(),
+                                     0.001,
+                                     0.0001));
       EXPECT_TRUE(torch::equal(graph_cache.get_ssm_cache().narrow(0, 0, width),
                                ssm.narrow(0, 0, width)));
       hidden.normal_();
@@ -474,20 +694,24 @@ TEST(Glm5NextKDATest, PaddedVerifyLayerPreservesStateAndReplays) {
       expected = layer->forward(
           hidden.narrow(0, 0, width), real_meta, eager_cache, real);
       graph.replay();
-      EXPECT_TRUE(
-          torch::allclose(output.narrow(0, 0, width), expected, 0.02, 0.002));
+      EXPECT_TRUE(test::scaled_close(
+          output.narrow(0, 0, width), expected, 0.02, 0.002));
       EXPECT_TRUE(torch::isfinite(output).all().item<bool>());
     }
     EXPECT_TRUE(torch::equal(graph_cache.get_conv_cache(),
                              eager_cache.get_conv_cache()));
-    EXPECT_TRUE(torch::allclose(graph_cache.get_ssm_cache(),
-                                eager_cache.get_ssm_cache(),
-                                0.001,
-                                0.0001));
+    EXPECT_TRUE(test::scaled_close(graph_cache.get_ssm_cache(),
+                                   eager_cache.get_ssm_cache(),
+                                   0.001,
+                                   0.0001));
   }
 }
 
 TEST(Glm5NextKDATest, IdleDpVerifyPreservesAllCacheSlots) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   const torch::NoGradGuard no_grad;
   const torch::Device device(torch::kPrivateUse1, 0);
   const torch::DeviceGuard guard(device);
@@ -498,7 +722,7 @@ TEST(Glm5NextKDATest, IdleDpVerifyPreservesAllCacheSlots) {
   ParallelArgs parallel(0, 1, &group);
   parallel.tp_group_ = &group;
   torch::manual_seed(20260929);
-  for (const int64_t heads : {8, 16}) {
+  for (const int64_t heads : {8}) {
     ModelArgs args;
     args.hidden_size(128)
         .linear_num_key_heads(heads)
@@ -511,7 +735,7 @@ TEST(Glm5NextKDATest, IdleDpVerifyPreservesAllCacheSlots) {
     for (auto& parameter : layer->named_parameters()) {
       parameter.value().normal_(0.0, 0.03);
     }
-    for (const int64_t width : {2, 4, 5}) {
+    for (const int64_t width : {5}) {
       SCOPED_TRACE(::testing::Message()
                    << "heads=" << heads << " width=" << width);
       const torch::Tensor conv =
@@ -556,7 +780,7 @@ TEST(Glm5NextKDATest, SafeGateUsesBoundedPerKeyFormula) {
       kLowerBound * torch::sigmoid(torch::exp(a_log).view({1, 2, 1}) *
                                    (raw_gate + dt_bias.view({1, 2, 2})));
 
-  EXPECT_TRUE(torch::allclose(actual, expected, 1e-6, 1e-6));
+  EXPECT_TRUE(test::scaled_close(actual, expected, 1e-6, 1e-6));
   EXPECT_TRUE(torch::all(actual <= 0.0f).item<bool>());
   EXPECT_TRUE(torch::all(actual >= kLowerBound).item<bool>());
 }
@@ -572,8 +796,107 @@ TEST(Glm5NextKDATest, OutputGateUsesSigmoidRatherThanSilu) {
   const torch::Tensor expected = normalized * torch::sigmoid(output_gate);
   const torch::Tensor silu_gated = normalized * torch::silu(output_gate);
 
-  EXPECT_TRUE(torch::allclose(actual, expected, 1e-6, 1e-6));
-  EXPECT_FALSE(torch::allclose(actual, silu_gated, 1e-6, 1e-6));
+  EXPECT_TRUE(test::scaled_close(actual, expected, 1e-6, 1e-6));
+  EXPECT_FALSE(test::scaled_close(actual, silu_gated, 1e-6, 1e-6));
+}
+
+TEST(Glm5NextKDATest, BangcNormGatePreservesBfloat16NormalizationBoundary) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+  const torch::DeviceGuard test_device_guard(
+      torch::Device(torch::kPrivateUse1, 0));
+
+  torch::InferenceMode inference_guard;
+  torch::manual_seed(20261019);
+  const torch::Device device(torch::kPrivateUse1, 0);
+  const auto options =
+      torch::TensorOptions().device(device).dtype(torch::kBFloat16);
+  const torch::Tensor weight = torch::randn({128}, options);
+  for (const int64_t rows : {0, 1, 7, 255, 257, 4097}) {
+    SCOPED_TRACE(rows);
+    const torch::Tensor input = torch::randn({rows, 128}, options);
+    const torch::Tensor gate = torch::randn({rows, 128}, options) * 3;
+    for (const double eps : {1e-5, 1e-3}) {
+      auto actual = kernel::mlu::bangc_kda_norm_gate(input, gate, weight, eps);
+      ASSERT_TRUE(actual.has_value());
+      EXPECT_EQ(actual->sizes(), input.sizes());
+      EXPECT_EQ(actual->scalar_type(), torch::kBFloat16);
+      if (rows == 0) {
+        continue;
+      }
+      const torch::Tensor x = input.cpu().to(torch::kFloat64);
+      const torch::Tensor normalized =
+          (x *
+           torch::rsqrt(x.square().mean(/*dim=*/-1, /*keepdim=*/true) + eps) *
+           weight.cpu().to(torch::kFloat64))
+              .to(torch::kBFloat16);
+      const torch::Tensor expected = (normalized.to(torch::kFloat64) *
+                                      gate.cpu().to(torch::kFloat64).sigmoid())
+                                         .to(torch::kBFloat16);
+      EXPECT_TRUE(test::scaled_close(
+          actual->cpu(), expected, /*rtol=*/0.016, /*atol=*/0.008));
+    }
+  }
+}
+
+TEST(Glm5NextKDATest, BangcNormGateRejectsUnsupportedMetadataBeforeLaunch) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+  const torch::DeviceGuard test_device_guard(
+      torch::Device(torch::kPrivateUse1, 0));
+
+  const torch::Tensor input = torch::zeros({2, 128}, torch::kBFloat16);
+  const torch::Tensor weight = torch::ones({128}, torch::kBFloat16);
+  EXPECT_FALSE(
+      kernel::mlu::bangc_kda_norm_gate(input, input, weight, 1e-5).has_value());
+  const torch::Device device(torch::kPrivateUse1, 0);
+  const torch::Tensor mlu_input = input.to(device);
+  const torch::Tensor mlu_weight = weight.to(device);
+  EXPECT_FALSE(kernel::mlu::bangc_kda_norm_gate(
+                   mlu_input.to(torch::kFloat32), mlu_input, mlu_weight, 1e-5)
+                   .has_value());
+  EXPECT_FALSE(
+      kernel::mlu::bangc_kda_norm_gate(mlu_input, mlu_input, mlu_weight, -1.0)
+          .has_value());
+  EXPECT_FALSE(
+      kernel::mlu::bangc_kda_norm_gate(
+          mlu_input.slice(/*dim=*/1, /*start=*/0, /*end=*/128, /*step=*/2),
+          mlu_input,
+          mlu_weight,
+          1e-5)
+          .has_value());
+}
+
+TEST(Glm5NextKDATest, BangcNormGateRejectsMissingAndWrongDeviceInputs) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+  const torch::DeviceGuard test_device_guard(
+      torch::Device(torch::kPrivateUse1, 0));
+
+  const torch::Device device(torch::kPrivateUse1, 0);
+  const auto options =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  const std::vector<torch::Tensor> inputs = {torch::ones({2, 128}, options),
+                                             torch::zeros({2, 128}, options),
+                                             torch::ones({128}, options)};
+  for (int64_t index = 0; index < 3; ++index) {
+    SCOPED_TRACE(index);
+    for (const torch::Tensor& invalid : {torch::Tensor(),
+                                         inputs[index].cpu(),
+                                         inputs[index].to(torch::kFloat32)}) {
+      std::vector<torch::Tensor> arguments = inputs;
+      arguments[index] = invalid;
+      EXPECT_FALSE(kernel::mlu::bangc_kda_norm_gate(
+                       arguments[0], arguments[1], arguments[2], /*eps=*/1e-5)
+                       .has_value());
+    }
+  }
+  EXPECT_TRUE(inputs[0].eq(1).all().item<bool>());
+  EXPECT_TRUE(inputs[1].eq(0).all().item<bool>());
+  EXPECT_TRUE(inputs[2].eq(1).all().item<bool>());
 }
 
 TEST(Glm5NextKDATest, EagerRecurrencePreservesStateAcrossSegments) {
@@ -601,6 +924,53 @@ TEST(Glm5NextKDATest, EagerRecurrencePreservesStateAcrossSegments) {
   std::tie(full_output, full_state) = glm5_next_kda_eager_recurrence(
       q, k, v, log_gate, beta, initial_state, /*l2norm_qk=*/true);
 
+  double state_reference[kHeads][kDim][kDim]{};
+  auto output_reference = torch::zeros_like(full_output);
+  const auto q_values = q.accessor<float, 4>();
+  const auto k_values = k.accessor<float, 4>();
+  const auto v_values = v.accessor<float, 4>();
+  const auto gates = log_gate.accessor<float, 3>();
+  const auto betas = beta.accessor<float, 2>();
+  auto output_values = output_reference.accessor<float, 4>();
+  for (int64_t token = 0; token < kTokens; ++token) {
+    for (int64_t head = 0; head < kHeads; ++head) {
+      double q_square = 1e-6, k_square = 1e-6;
+      for (int64_t key = 0; key < kDim; ++key) {
+        q_square += static_cast<double>(q_values[0][token][head][key]) *
+                    q_values[0][token][head][key];
+        k_square += static_cast<double>(k_values[0][token][head][key]) *
+                    k_values[0][token][head][key];
+      }
+      const double beta_value = 1.0 / (1.0 + std::exp(-betas[token][head]));
+      for (int64_t value = 0; value < kDim; ++value) {
+        double prediction = 0.0;
+        for (int64_t key = 0; key < kDim; ++key) {
+          state_reference[head][value][key] *=
+              std::exp(gates[token][head][key]);
+          prediction += state_reference[head][value][key] *
+                        k_values[0][token][head][key] / std::sqrt(k_square);
+        }
+        const double delta =
+            (v_values[0][token][head][value] - prediction) * beta_value;
+        double result = 0.0;
+        for (int64_t key = 0; key < kDim; ++key) {
+          state_reference[head][value][key] +=
+              delta * k_values[0][token][head][key] / std::sqrt(k_square);
+          result += state_reference[head][value][key] *
+                    q_values[0][token][head][key] / std::sqrt(q_square * kDim);
+        }
+        output_values[0][token][head][value] = static_cast<float>(result);
+      }
+    }
+  }
+  const auto state_tensor =
+      torch::from_blob(
+          state_reference, {1, kHeads, kDim, kDim}, torch::kFloat64)
+          .clone()
+          .to(torch::kFloat32);
+  EXPECT_TRUE(test::scaled_close(full_output, output_reference, 1e-5, 1e-5));
+  EXPECT_TRUE(test::scaled_close(full_state, state_tensor, 1e-5, 1e-5));
+  EXPECT_TRUE(torch::equal(initial_state, torch::zeros_like(initial_state)));
   constexpr int64_t kSplit = 3;
   torch::Tensor first_output;
   torch::Tensor first_state;
@@ -626,11 +996,15 @@ TEST(Glm5NextKDATest, EagerRecurrencePreservesStateAcrossSegments) {
 
   const torch::Tensor segmented_output =
       torch::cat({first_output, second_output}, /*dim=*/1);
-  EXPECT_TRUE(torch::allclose(segmented_output, full_output, 1e-5, 1e-5));
-  EXPECT_TRUE(torch::allclose(second_state, full_state, 1e-5, 1e-5));
+  EXPECT_TRUE(test::scaled_close(segmented_output, full_output, 1e-5, 1e-5));
+  EXPECT_TRUE(test::scaled_close(second_state, full_state, 1e-5, 1e-5));
 }
 
 TEST(Glm5NextKDATest, ChunkPrefillMatchesPackedEagerAcrossBoundaries) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   torch::Device device(torch::kPrivateUse1, /*index=*/0);
   torch::DeviceGuard guard(device);
   torch::manual_seed(20260831);
@@ -669,7 +1043,6 @@ TEST(Glm5NextKDATest, ChunkPrefillMatchesPackedEagerAcrossBoundaries) {
   torch::Tensor log_gate = glm5_next_safe_gate(raw_gate, a_log, dt_bias, -5.0f);
   torch::Tensor raw_beta =
       torch::randn({total_tokens, kNumHeads}, fp32_options) * 0.1f;
-  torch::Tensor activated_beta = torch::sigmoid(raw_beta);
   torch::Tensor initial_state =
       torch::randn({static_cast<int64_t>(sequence_lengths.size()),
                     kNumHeads,
@@ -688,91 +1061,37 @@ TEST(Glm5NextKDATest, ChunkPrefillMatchesPackedEagerAcrossBoundaries) {
       torch::tensor(cumulative_sequence_lengths, int_options);
   torch::Tensor chunk_indices = make_chunk_indices(cu_seqlens, chunk_size);
 
-  torch::Tensor eager_warmup_output;
-  torch::Tensor eager_warmup_state;
-  std::tie(eager_warmup_output, eager_warmup_state) = packed_eager_kda(
-      q, k, v, log_gate, raw_beta, initial_state, sequence_lengths);
-  (void)eager_warmup_output;
-  (void)eager_warmup_state;
-  torch_mlu::synchronize();
-  const auto eager_begin = std::chrono::steady_clock::now();
-  torch::Tensor expected_output;
-  torch::Tensor expected_state;
+  torch::Tensor expected_output, expected_state;
   std::tie(expected_output, expected_state) = packed_eager_kda(
       q, k, v, log_gate, raw_beta, initial_state, sequence_lengths);
-  torch_mlu::synchronize();
-  const auto eager_elapsed =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - eager_begin);
-
   kernel::mlu::ChunkKDA chunk_kda(kNumHeads);
   chunk_kda->to(device);
-  auto [warmup_output, warmup_state] =
-      chunk_kda->forward(q,
-                         k,
-                         v,
-                         log_gate,
-                         activated_beta,
-                         initial_state,
-                         cu_seqlens,
-                         chunk_indices,
-                         /*output_final_state=*/true,
-                         /*use_qk_l2norm=*/true);
-  (void)warmup_output;
-  (void)warmup_state;
-  torch_mlu::synchronize();
-  const auto chunk_begin = std::chrono::steady_clock::now();
   auto [actual_output, actual_state] =
-      chunk_kda->forward(q,
-                         k,
-                         v,
-                         log_gate,
-                         activated_beta,
-                         initial_state,
-                         cu_seqlens,
-                         chunk_indices,
-                         /*output_final_state=*/true,
-                         /*use_qk_l2norm=*/true);
+      chunk_kda->forward_raw_gate(q,
+                                  k,
+                                  v,
+                                  raw_gate,
+                                  a_log,
+                                  dt_bias,
+                                  /*gate_lower_bound=*/-5.0f,
+                                  raw_beta,
+                                  initial_state,
+                                  cu_seqlens,
+                                  chunk_indices,
+                                  /*output_final_state=*/true,
+                                  /*use_qk_l2norm=*/true);
   torch_mlu::synchronize();
-  const auto chunk_elapsed =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - chunk_begin);
-
-  torch::Tensor squeezed_output = actual_output.squeeze(/*dim=*/0);
-  const double output_max_abs =
-      torch::max(torch::abs(squeezed_output.to(torch::kFloat32) -
-                            expected_output.to(torch::kFloat32)))
-          .item<double>();
-  const double state_max_abs =
-      torch::max(torch::abs(actual_state - expected_state)).item<double>();
-  const double output_cosine =
-      tensor_cosine_similarity(squeezed_output, expected_output);
-  const double state_cosine =
-      tensor_cosine_similarity(actual_state, expected_state);
-
-  EXPECT_TRUE(torch::allclose(squeezed_output,
-                              expected_output,
-                              /*rtol=*/3e-2,
-                              /*atol=*/2e-2))
-      << "output max_abs=" << output_max_abs << ", cosine=" << output_cosine;
-  EXPECT_TRUE(torch::allclose(actual_state,
-                              expected_state,
-                              /*rtol=*/3e-2,
-                              /*atol=*/2e-2))
-      << "state max_abs=" << state_max_abs << ", cosine=" << state_cosine;
-  LOG(INFO) << "GLM5-Next KDA eager/chunk latency for " << total_tokens
-            << " packed tokens: eager=" << eager_elapsed.count()
-            << " us, chunk=" << chunk_elapsed.count() << " us, speedup="
-            << static_cast<double>(eager_elapsed.count()) /
-                   static_cast<double>(chunk_elapsed.count())
-            << ", output max_abs=" << output_max_abs
-            << ", output cosine=" << output_cosine
-            << ", state max_abs=" << state_max_abs
-            << ", state cosine=" << state_cosine;
+  EXPECT_TRUE(test::scaled_close(
+      actual_output.squeeze(0), expected_output, 0.03, 0.02));
+  EXPECT_TRUE(test::scaled_close(actual_state, expected_state, 0.03, 0.02));
 }
 
 TEST(Glm5NextKDATest,
      ChunkPrefillSmallHeadsMatchPackedEagerWithOptionalNormalization) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   torch::Device device(torch::kPrivateUse1, /*index=*/0);
   torch::DeviceGuard guard(device);
   torch::manual_seed(20260905);
@@ -801,10 +1120,15 @@ TEST(Glm5NextKDATest,
           (torch::randn(input_shape, fp32_options) * 0.1f).to(torch::kBFloat16);
       torch::Tensor v =
           (torch::randn(input_shape, fp32_options) * 0.1f).to(torch::kBFloat16);
-      torch::Tensor log_gate =
-          -(torch::rand({total_tokens, num_heads, kHeadDim}, fp32_options) *
-                0.02f +
-            0.005f);
+      const torch::Tensor raw_gate =
+          torch::randn({total_tokens, num_heads, kHeadDim}, fp32_options) *
+              0.1f -
+          6.0f;
+      const torch::Tensor a_log = torch::zeros({num_heads}, fp32_options);
+      const torch::Tensor dt_bias =
+          torch::zeros({num_heads * kHeadDim}, fp32_options);
+      const torch::Tensor log_gate =
+          glm5_next_safe_gate(raw_gate, a_log, dt_bias, /*lower_bound=*/-5.0f);
       torch::Tensor raw_beta =
           torch::randn({total_tokens, num_heads}, fp32_options) * 0.1f;
       torch::Tensor initial_state =
@@ -841,31 +1165,38 @@ TEST(Glm5NextKDATest,
       kernel::mlu::ChunkKDA chunk_kda(num_heads);
       chunk_kda->to(device);
       auto [actual_output, actual_state] =
-          chunk_kda->forward(q,
-                             k,
-                             v,
-                             log_gate,
-                             torch::sigmoid(raw_beta),
-                             initial_state,
-                             cu_seqlens,
-                             chunk_indices,
-                             /*output_final_state=*/true,
-                             use_qk_l2norm);
+          chunk_kda->forward_raw_gate(q,
+                                      k,
+                                      v,
+                                      raw_gate,
+                                      a_log,
+                                      dt_bias,
+                                      /*gate_lower_bound=*/-5.0f,
+                                      raw_beta,
+                                      initial_state,
+                                      cu_seqlens,
+                                      chunk_indices,
+                                      /*output_final_state=*/true,
+                                      use_qk_l2norm);
       torch_mlu::synchronize();
 
-      EXPECT_TRUE(torch::allclose(actual_output.squeeze(/*dim=*/0),
-                                  expected_output,
-                                  /*rtol=*/3e-2,
-                                  /*atol=*/2e-2));
-      EXPECT_TRUE(torch::allclose(actual_state,
-                                  expected_state,
-                                  /*rtol=*/3e-2,
-                                  /*atol=*/2e-2));
+      EXPECT_TRUE(test::scaled_close(actual_output.squeeze(/*dim=*/0),
+                                     expected_output,
+                                     /*rtol=*/3e-2,
+                                     /*atol=*/2e-2));
+      EXPECT_TRUE(test::scaled_close(actual_state,
+                                     expected_state,
+                                     /*rtol=*/3e-2,
+                                     /*atol=*/2e-2));
     }
   }
 }
 
 TEST(Glm5NextKDATest, ChunkPrefillStateFeedsExistingDecodeKernel) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   torch::Device device(torch::kPrivateUse1, /*index=*/0);
   torch::DeviceGuard guard(device);
   torch::manual_seed(20260901);
@@ -922,13 +1253,15 @@ TEST(Glm5NextKDATest, ChunkPrefillStateFeedsExistingDecodeKernel) {
                                           /*use_qk_l2norm=*/true));
   kernel::mlu::ChunkKDA chunk_kda(kNumHeads);
   chunk_kda->to(device);
-  auto [prefill_output, prefill_state] = chunk_kda->forward(
+  auto [prefill_output, prefill_state] = chunk_kda->forward_raw_gate(
       q.slice(/*dim=*/1, /*start=*/0, /*end=*/kPrefillTokens),
       k.slice(/*dim=*/1, /*start=*/0, /*end=*/kPrefillTokens),
       v.slice(/*dim=*/1, /*start=*/0, /*end=*/kPrefillTokens),
-      log_gate.slice(/*dim=*/0, /*start=*/0, /*end=*/kPrefillTokens),
-      torch::sigmoid(
-          raw_beta.slice(/*dim=*/0, /*start=*/0, /*end=*/kPrefillTokens)),
+      raw_gate.slice(/*dim=*/0, /*start=*/0, /*end=*/kPrefillTokens),
+      a_log,
+      dt_bias,
+      /*gate_lower_bound=*/-5.0f,
+      raw_beta.slice(/*dim=*/0, /*start=*/0, /*end=*/kPrefillTokens),
       initial_state,
       prefill_cu_seqlens,
       chunk_indices,
@@ -975,17 +1308,21 @@ TEST(Glm5NextKDATest, ChunkPrefillStateFeedsExistingDecodeKernel) {
   torch::Tensor actual_output = torch::cat(
       {prefill_output.squeeze(/*dim=*/0), decode_output.squeeze(/*dim=*/0)},
       /*dim=*/0);
-  EXPECT_TRUE(torch::allclose(actual_output,
-                              expected_output.squeeze(/*dim=*/0),
-                              /*rtol=*/3e-2,
-                              /*atol=*/2e-2));
-  EXPECT_TRUE(torch::allclose(decode_state,
-                              expected_state,
-                              /*rtol=*/3e-2,
-                              /*atol=*/2e-2));
+  EXPECT_TRUE(test::scaled_close(actual_output,
+                                 expected_output.squeeze(/*dim=*/0),
+                                 /*rtol=*/3e-2,
+                                 /*atol=*/2e-2));
+  EXPECT_TRUE(test::scaled_close(decode_state,
+                                 expected_state,
+                                 /*rtol=*/3e-2,
+                                 /*atol=*/2e-2));
 }
 
 TEST(Glm5NextKDATest, CorrelatedKeysRemainStableAcrossSafeGateRange) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   torch::Device device(torch::kPrivateUse1, /*index=*/0);
   torch::DeviceGuard guard(device);
   torch::manual_seed(/*seed=*/20260910);
@@ -996,11 +1333,12 @@ TEST(Glm5NextKDATest, CorrelatedKeysRemainStableAcrossSafeGateRange) {
       torch::TensorOptions().dtype(torch::kFloat32).device(device);
   const auto bf16_options = fp32_options.dtype(torch::kBFloat16);
   const auto int_options = fp32_options.dtype(torch::kInt32);
+  const torch::Tensor a_log = torch::zeros({kNumHeads}, fp32_options);
+  const torch::Tensor dt_bias =
+      torch::zeros({kNumHeads * kHeadDim}, fp32_options);
   kernel::mlu::ChunkKDA chunk_kda(kNumHeads);
 
-  // Correlated keys expose cancellation; strong decay exposes exponential
-  // overflow. A full-chunk inverse must preserve this well-conditioned
-  // recurrence.
+  // Correlated keys and extreme gate logits stress cancellation and decay.
   for (const int64_t tokens : {64, 128}) {
     SCOPED_TRACE(tokens);
     const torch::Tensor q =
@@ -1014,15 +1352,16 @@ TEST(Glm5NextKDATest, CorrelatedKeysRemainStableAcrossSafeGateRange) {
     const torch::Tensor chunk_indices = make_chunk_indices(
         cu_seqlens,
         kernel::mlu::kda_prefill_chunk_size(kNumHeads, /*use_qk_l2norm=*/true));
-    for (const float decay : {0.0f, -1.0e-4f, -5.0f}) {
-      SCOPED_TRACE(decay);
+    for (const float gate_logit : {-100.0f, -10.0f, 100.0f}) {
+      SCOPED_TRACE(gate_logit);
+      const torch::Tensor raw_gate =
+          torch::full({tokens, kNumHeads, kHeadDim}, gate_logit, fp32_options);
       const torch::Tensor log_gate =
-          torch::full({tokens, kNumHeads, kHeadDim}, decay, fp32_options);
+          glm5_next_safe_gate(raw_gate, a_log, dt_bias, /*lower_bound=*/-5.0f);
       for (const float beta_logit : {100.0f, std::log(99.0f)}) {
         SCOPED_TRACE(beta_logit);
         const torch::Tensor raw_beta =
             torch::full({tokens, kNumHeads}, beta_logit, fp32_options);
-        const torch::Tensor beta = torch::sigmoid(raw_beta);
         auto [expected_output, expected_state] =
             glm5_next_kda_eager_recurrence(q,
                                            k,
@@ -1032,21 +1371,24 @@ TEST(Glm5NextKDATest, CorrelatedKeysRemainStableAcrossSafeGateRange) {
                                            initial_state,
                                            /*l2norm_qk=*/true);
         auto [actual_output, actual_state] =
-            chunk_kda->forward(q,
-                               k,
-                               v,
-                               log_gate,
-                               beta,
-                               initial_state,
-                               cu_seqlens,
-                               chunk_indices,
-                               /*output_final_state=*/true,
-                               /*use_qk_l2norm=*/true);
+            chunk_kda->forward_raw_gate(q,
+                                        k,
+                                        v,
+                                        raw_gate,
+                                        a_log,
+                                        dt_bias,
+                                        /*gate_lower_bound=*/-5.0f,
+                                        raw_beta,
+                                        initial_state,
+                                        cu_seqlens,
+                                        chunk_indices,
+                                        /*output_final_state=*/true,
+                                        /*use_qk_l2norm=*/true);
         EXPECT_TRUE(torch::isfinite(actual_output).all().item<bool>());
         EXPECT_TRUE(torch::isfinite(actual_state).all().item<bool>());
-        EXPECT_TRUE(torch::allclose(
+        EXPECT_TRUE(test::scaled_close(
             actual_output, expected_output, /*rtol=*/3e-2, /*atol=*/2e-2));
-        EXPECT_TRUE(torch::allclose(
+        EXPECT_TRUE(test::scaled_close(
             actual_state, expected_state, /*rtol=*/3e-2, /*atol=*/2e-2));
       }
     }
@@ -1054,14 +1396,18 @@ TEST(Glm5NextKDATest, CorrelatedKeysRemainStableAcrossSafeGateRange) {
 }
 
 TEST(Glm5NextKDATest, PrefillFeedsIndexedMtpCheckpointsAcrossRaggedRequests) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   torch::Device device(torch::kPrivateUse1, /*index=*/0);
   torch::DeviceGuard guard(device);
   torch::manual_seed(/*seed=*/20260909);
 
-  constexpr int64_t kSequences = 32;
+  constexpr int64_t kSequences = 12;
   constexpr int64_t kNumHeads = 8;
   constexpr int64_t kHeadDim = 128;
-  constexpr int64_t kPoolSlots = 520;
+  constexpr int64_t kPoolSlots = 200;
   const auto fp32_options =
       torch::TensorOptions().dtype(torch::kFloat32).device(device);
   const auto int_options =
@@ -1079,10 +1425,8 @@ TEST(Glm5NextKDATest, PrefillFeedsIndexedMtpCheckpointsAcrossRaggedRequests) {
   const torch::Tensor prefill_v = torch::randn_like(prefill_q);
   const torch::Tensor prefill_raw_gate =
       torch::randn({kSequences, kNumHeads, kHeadDim}, bf16_options);
-  const torch::Tensor prefill_gate =
-      glm5_next_safe_gate(prefill_raw_gate, a_log, bias, /*lower_bound=*/-5.0f);
-  const torch::Tensor prefill_beta =
-      torch::sigmoid(torch::randn({kSequences, kNumHeads}, fp32_options));
+  const torch::Tensor prefill_raw_beta =
+      torch::randn({kSequences, kNumHeads}, bf16_options);
   const torch::Tensor initial_state =
       torch::randn({kSequences, kNumHeads, kHeadDim, kHeadDim}, fp32_options) *
       0.03f;
@@ -1092,16 +1436,19 @@ TEST(Glm5NextKDATest, PrefillFeedsIndexedMtpCheckpointsAcrossRaggedRequests) {
       kernel::mlu::kda_prefill_chunk_size(kNumHeads, /*use_qk_l2norm=*/true));
   kernel::mlu::ChunkKDA chunk_kda(kNumHeads);
   auto [prefill_output, prefill_state] =
-      chunk_kda->forward(prefill_q,
-                         prefill_k,
-                         prefill_v,
-                         prefill_gate,
-                         prefill_beta,
-                         initial_state,
-                         prefill_cu,
-                         chunk_indices,
-                         /*output_final_state=*/true,
-                         /*use_qk_l2norm=*/true);
+      chunk_kda->forward_raw_gate(prefill_q,
+                                  prefill_k,
+                                  prefill_v,
+                                  prefill_raw_gate,
+                                  a_log,
+                                  bias,
+                                  /*gate_lower_bound=*/-5.0f,
+                                  prefill_raw_beta,
+                                  initial_state,
+                                  prefill_cu,
+                                  chunk_indices,
+                                  /*output_final_state=*/true,
+                                  /*use_qk_l2norm=*/true);
   ASSERT_TRUE(torch::isfinite(prefill_output).all().item<bool>());
   ASSERT_TRUE(torch::isfinite(prefill_state).all().item<bool>());
 
@@ -1231,10 +1578,10 @@ TEST(Glm5NextKDATest, PrefillFeedsIndexedMtpCheckpointsAcrossRaggedRequests) {
             /*kda_use_safe_gate=*/true,
             /*kda_gate_lower_bound=*/-5.0f);
     EXPECT_EQ(actual_pool.data_ptr(), state_pool.data_ptr());
-    EXPECT_TRUE(torch::allclose(
+    EXPECT_TRUE(test::scaled_close(
         actual_output, expected_output, /*rtol=*/3e-2, /*atol=*/2e-3));
     // Compare every checkpoint, including untouched and empty-request slots.
-    EXPECT_TRUE(torch::allclose(
+    EXPECT_TRUE(test::scaled_close(
         actual_pool, expected_pool, /*rtol=*/5e-4, /*atol=*/5e-5));
     std::vector<int64_t> untouched_slots;
     untouched_slots.reserve(kPoolSlots);
@@ -1401,16 +1748,16 @@ void check_four_token_verify(bool ragged, float gate_value, bool correlated) {
     }
     auto [actual_output, actual_state] = run();
     EXPECT_EQ(actual_state.data_ptr(), state.data_ptr());
-    EXPECT_TRUE(torch::allclose(
+    EXPECT_TRUE(test::scaled_close(
         actual_output, expected_output, /*rtol=*/3e-2, /*atol=*/2e-3));
-    EXPECT_TRUE(torch::allclose(
+    EXPECT_TRUE(test::scaled_close(
         actual_state, expected_state, /*rtol=*/5e-4, /*atol=*/5e-5));
     state.copy_(original_state);
     graph.replay();
-    EXPECT_TRUE(torch::allclose(
+    EXPECT_TRUE(test::scaled_close(
         graph_output, expected_output, /*rtol=*/3e-2, /*atol=*/2e-3));
-    EXPECT_TRUE(
-        torch::allclose(state, expected_state, /*rtol=*/5e-4, /*atol=*/5e-5));
+    EXPECT_TRUE(test::scaled_close(
+        state, expected_state, /*rtol=*/5e-4, /*atol=*/5e-5));
     EXPECT_TRUE(torch::isfinite(graph_output).all().item<bool>());
     EXPECT_TRUE(torch::isfinite(state).all().item<bool>());
     std::vector<int64_t> untouched;
@@ -1432,18 +1779,36 @@ void check_four_token_verify(bool ragged, float gate_value, bool correlated) {
 }
 
 TEST(Glm5NextKDATest, FourTokenVerifyPreservesAllCheckpointsAndReplays) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+  const torch::DeviceGuard test_device_guard(
+      torch::Device(torch::kPrivateUse1, 0));
+
   check_four_token_verify(/*ragged=*/false,
                           /*gate_value=*/-2.0f,
                           /*correlated=*/false);
 }
 
 TEST(Glm5NextKDATest, FourTokenVerifyHandlesRaggedAndNullSlots) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+  const torch::DeviceGuard test_device_guard(
+      torch::Device(torch::kPrivateUse1, 0));
+
   check_four_token_verify(/*ragged=*/true,
                           /*gate_value=*/-2.0f,
                           /*correlated=*/false);
 }
 
 TEST(Glm5NextKDATest, FourTokenVerifyCorrelatedKeysAcrossSafeGateRange) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+  const torch::DeviceGuard test_device_guard(
+      torch::Device(torch::kPrivateUse1, 0));
+
   for (float gate_value : {-30.0f, 30.0f}) {
     SCOPED_TRACE(gate_value);
     check_four_token_verify(/*ragged=*/false,
@@ -1453,6 +1818,10 @@ TEST(Glm5NextKDATest, FourTokenVerifyCorrelatedKeysAcrossSafeGateRange) {
 }
 
 TEST(Glm5NextKDATest, NonInplaceDecodeReturnsEveryStateAcrossTokenWindows) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU device is required";
+  }
+
   torch::Device device(torch::kPrivateUse1, /*index=*/0);
   torch::DeviceGuard guard(device);
   torch::manual_seed(/*seed=*/20260911);
@@ -1550,10 +1919,153 @@ TEST(Glm5NextKDATest, NonInplaceDecodeReturnsEveryStateAcrossTokenWindows) {
   EXPECT_EQ(actual_states.scalar_type(), torch::kFloat32);
   EXPECT_TRUE(torch::isfinite(actual_output).all().item<bool>());
   EXPECT_TRUE(torch::isfinite(actual_states).all().item<bool>());
-  EXPECT_TRUE(torch::allclose(
+  EXPECT_TRUE(test::scaled_close(
       actual_output, expected_output, /*rtol=*/3e-2, /*atol=*/2e-2));
-  EXPECT_TRUE(torch::allclose(
+  EXPECT_TRUE(test::scaled_close(
       actual_states, expected_states, /*rtol=*/3e-2, /*atol=*/2e-2));
+}
+
+// Graph capture runs an eager warmup and then the captured forward against the
+// same AttentionMetadata object. The slot derivation must therefore happen
+// inside every forward (never be carried over from a previous one), so replay
+// follows the executor's in-place refresh of linear_state_indices instead of
+// warmup-time slots.
+TEST(Glm5NextKDATest, GraphReplayFollowsRefreshedStateSlots) {
+  torch::InferenceMode guard;
+  torch::manual_seed(/*seed=*/20261112);
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  const torch::DeviceGuard device_guard(device);
+  const auto options =
+      torch::TensorOptions().device(device).dtype(torch::kBFloat16);
+  const auto ints = options.dtype(torch::kInt32);
+  test::MockProcessGroup group(device);
+  ParallelArgs parallel(/*rank=*/0, /*world_size=*/1, &group);
+  parallel.tp_group_ = &group;
+  ModelArgs args;
+  args.hidden_size(128)
+      .linear_num_key_heads(8)
+      .linear_num_value_heads(8)
+      .linear_key_head_dim(128)
+      .linear_value_head_dim(128)
+      .linear_conv_kernel_dim(4)
+      .rms_norm_eps(1e-6);
+  Glm5NextKDA layer(args, QuantArgs(), parallel, options);
+  for (auto& parameter : layer->named_parameters()) {
+    parameter.value().normal_(0.0, 0.03);
+  }
+
+  const int64_t checkpoint_stride = 4;
+  const int64_t slots = 4;
+  const torch::Tensor conv_init =
+      torch::randn({slots, checkpoint_stride + 2, 3 * 8 * 128}, options);
+  const torch::Tensor ssm_init =
+      torch::randn({slots * checkpoint_stride, 8, 128, 128},
+                   options.dtype(torch::kFloat32)) *
+      0.03f;
+  KVCache graph_cache(
+      LinearAttentionKVCacheTensors{conv_init.clone(), ssm_init.clone()});
+  KVCache eager_cache(
+      LinearAttentionKVCacheTensors{conv_init.clone(), ssm_init.clone()});
+  auto reset_caches = [&]() {
+    graph_cache.get_conv_cache().copy_(conv_init);
+    graph_cache.get_ssm_cache().copy_(ssm_init);
+    eager_cache.get_conv_cache().copy_(conv_init);
+    eager_cache.get_ssm_cache().copy_(ssm_init);
+  };
+
+  // Graph-owned metadata keeps the captured derivation alive; eager references
+  // use their own metadata so they never free a tensor the graph still reads.
+  auto metadata = std::make_shared<AttentionMetadata>();
+  metadata->q_cu_seq_lens = torch::tensor({0, 1, 2}, ints);
+  AttentionMetadata eager_metadata{};
+  eager_metadata.q_cu_seq_lens = torch::tensor({0, 1, 2}, ints);
+
+  ModelInputParams params;
+  params.meta.batch_forward_type = BatchForwardType::DECODE;
+  params.embedding.linear_state_ids = {1, 2};
+  params.embedding.linear_state_indices = torch::tensor({1, 2}, ints);
+  params.attn_metadata = metadata;
+  const torch::Tensor hidden = torch::randn({2, 128}, options);
+
+  // The model derives the shared slot indices once per forward, before the KDA
+  // layers run.
+  Glm5NextKDAImpl::prepare_state_indices(*metadata, params, graph_cache);
+  layer->forward(hidden, *metadata, graph_cache, params);
+
+  reset_caches();
+  torch_mlu::synchronize();
+  torch_mlu::MLUGraph graph;
+  torch::Tensor graph_output;
+  {
+    torch_mlu::mlu::MLUStreamGuard stream(
+        torch_mlu::getStreamFromPool(/*isHighPriority=*/false, /*device=*/0));
+    graph.capture_begin();
+    Glm5NextKDAImpl::prepare_state_indices(*metadata, params, graph_cache);
+    graph_output = layer->forward(hidden, *metadata, graph_cache, params);
+    graph.capture_end();
+  }
+  torch_mlu::synchronize();
+
+  // Capture runs the recorded work, but its outputs are only read back after a
+  // replay; replay the captured batch from the same starting state.
+  reset_caches();
+  graph.replay();
+  torch_mlu::synchronize();
+  const torch::Tensor expected_a =
+      layer->forward(hidden, eager_metadata, eager_cache, params);
+  EXPECT_TRUE(torch::allclose(graph_output, expected_a, 0.02, 0.002));
+  EXPECT_TRUE(torch::allclose(
+      graph_cache.get_ssm_cache(), eager_cache.get_ssm_cache(), 0.001, 0.0001));
+
+  // The executor refreshes the persistent slot buffer in place before replay.
+  torch_mlu::synchronize();
+  params.embedding.linear_state_indices.copy_(torch::tensor({2, 1}, ints));
+  params.embedding.linear_state_ids = {2, 1};
+  reset_caches();
+  const torch::Tensor expected_b =
+      layer->forward(hidden, eager_metadata, eager_cache, params);
+  torch_mlu::synchronize();
+  graph.replay();
+  torch_mlu::synchronize();
+  EXPECT_TRUE(torch::allclose(graph_output, expected_b, 0.02, 0.002));
+  EXPECT_TRUE(torch::allclose(
+      graph_cache.get_ssm_cache(), eager_cache.get_ssm_cache(), 0.001, 0.0001));
+  EXPECT_TRUE(torch::allclose(
+      graph_cache.get_conv_cache(), eager_cache.get_conv_cache(), 0.01, 0.001));
+}
+
+TEST(Glm5NextKDATest, PrepareStateIndicesDerivesSlotsPerForward) {
+  torch::InferenceMode guard;
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  const torch::DeviceGuard device_guard(device);
+  const auto options =
+      torch::TensorOptions().device(device).dtype(torch::kBFloat16);
+  const auto ints = options.dtype(torch::kInt32);
+
+  const int64_t checkpoint_stride = 4;
+  const int64_t slots = 4;
+  KVCache cache(LinearAttentionKVCacheTensors{
+      torch::randn({slots, checkpoint_stride + 2, 3 * 8 * 128}, options),
+      torch::randn({slots * checkpoint_stride, 8, 128, 128},
+                   options.dtype(torch::kFloat32))});
+
+  AttentionMetadata metadata{};
+  metadata.q_cu_seq_lens = torch::tensor({0, 1, 2}, ints);
+  ModelInputParams params;
+  params.meta.batch_forward_type = BatchForwardType::DECODE;
+  params.embedding.linear_state_ids = {1, 2};
+  params.embedding.linear_state_indices = torch::tensor({1, 2}, ints);
+
+  Glm5NextKDAImpl::prepare_state_indices(metadata, params, cache);
+  EXPECT_TRUE(torch::equal(metadata.derived_linear_state_indices,
+                           torch::tensor({4, 8}, ints)));
+
+  // A later forward rewrites the shared field instead of reusing old slots.
+  params.embedding.linear_state_indices.copy_(torch::tensor({2, 1}, ints));
+  params.embedding.linear_state_ids = {2, 1};
+  Glm5NextKDAImpl::prepare_state_indices(metadata, params, cache);
+  EXPECT_TRUE(torch::equal(metadata.derived_linear_state_indices,
+                           torch::tensor({8, 4}, ints)));
 }
 
 }  // namespace

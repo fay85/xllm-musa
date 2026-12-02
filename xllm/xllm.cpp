@@ -13,20 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <absl/strings/str_join.h>
 #include <folly/init/Init.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
-#include <pybind11/embed.h>
-namespace py = pybind11;
 #include <torch/torch.h>
 
-#if defined(USE_NPU)
-#include <acl/acl.h>
-#endif
-
-#include <algorithm>
 #include <csignal>
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -61,12 +54,26 @@ namespace py = pybind11;
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/constraint/xgrammar_support.h"
+#include "core/framework/lora/lora_config.h"
+#include "core/framework/lora/lora_runtime.h"
 #include "core/framework/model/model_args.h"
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+#include "core/framework/kv_cache_transfer/mooncake_transfer_engine.h"
+#endif
 #include "core/framework/xtensor/global_xtensor.h"
 #include "core/framework/xtensor/options.h"
 #include "core/framework/xtensor/xtensor_allocator.h"
 #include "core/platform/device_name_utils.h"
+#if defined(USE_MLU)
+#include "core/kernels/mlu/bangc/include/deepseek_v41_constants.h"
+#endif
+#if defined(USE_NPU)
+#include "core/platform/npu/npu_python_runtime.h"
+#endif
 #include "core/util/net.h"
+#include "core/util/python_runtime.h"
 #include "core/util/utils.h"
 #include "core/util/verbose_trace_logger.h"
 #include "function_call/function_call_parser.h"
@@ -74,9 +81,88 @@ namespace py = pybind11;
 #include "server/xllm_server_registry.h"
 using namespace xllm;
 
-static std::atomic<uint32_t> signal_received{0};
-
 namespace {
+
+void validate_jev_config(const ModelArgs& model_args) {
+  const ModelConfig& model_config = ModelConfig::get_instance();
+  const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
+  const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
+  const SpeculativeConfig& speculative_config =
+      SpeculativeConfig::get_instance();
+  const DisaggPDConfig& disagg_pd_config = DisaggPDConfig::get_instance();
+  const ParallelConfig& parallel_config = ParallelConfig::get_instance();
+
+  if ((model_args.model_type() == "qwen3_5_text" ||
+       model_args.model_type() == "qwen3_5_moe_text") &&
+      model_args.jev_prompt_attention() == "bidirectional") {
+    CHECK(!model_config.enable_qwen3_reranker())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_qwen3_reranker=false; current value="
+        << model_config.enable_qwen3_reranker();
+#if !defined(USE_CUDA) && !defined(USE_NPU)
+    LOG(FATAL)
+        << "Bidirectional Jev prompt attention requires a CUDA or NPU build.";
+#endif
+    bool supported_impl =
+        ModelConfig::is_python_model_impl(model_config.model_impl());
+#if defined(USE_NPU) && !defined(USE_CUDA)
+    supported_impl = supported_impl || model_config.model_impl().empty() ||
+                     model_config.model_impl() == "native";
+#endif
+    CHECK_EQ(model_config.backend(), "llm")
+        << "Bidirectional Jev prompt attention requires --backend=llm.";
+    CHECK(supported_impl)
+        << "Bidirectional Jev prompt attention requires --model_impl=python "
+           "(or native/default on NPU); current model_impl='"
+        << model_config.model_impl() << "'.";
+    CHECK(!kv_cache_config.enable_prefix_cache())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_prefix_cache=false; current value="
+        << kv_cache_config.enable_prefix_cache();
+    CHECK(!kv_cache_config.enable_in_batch_prefix_cache())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_in_batch_prefix_cache=false; current value="
+        << kv_cache_config.enable_in_batch_prefix_cache();
+    CHECK(!scheduler_config.enable_chunked_prefill())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_chunked_prefill=false; current value="
+        << scheduler_config.enable_chunked_prefill();
+    CHECK_NE(scheduler_config.priority_strategy(), "multi_slo_and_prio")
+        << "Bidirectional Jev prompt attention requires a --priority_strategy "
+           "other than multi_slo_and_prio, which forces chunked prefill.";
+    CHECK(!scheduler_config.enable_mix_batch())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_mix_batch=false; current value="
+        << scheduler_config.enable_mix_batch();
+    CHECK(!scheduler_config.enable_schedule_overlap())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_schedule_overlap=false; current value="
+        << scheduler_config.enable_schedule_overlap();
+    CHECK(speculative_config.draft_model().empty())
+        << "Bidirectional Jev prompt attention does not support speculative "
+           "decoding; clear --draft_model. Current draft_model='"
+        << speculative_config.draft_model() << "'.";
+    CHECK_EQ(speculative_config.num_speculative_tokens(), 0)
+        << "Bidirectional Jev prompt attention requires "
+           "--num_speculative_tokens=0.";
+    CHECK(!disagg_pd_config.enable_disagg_pd())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_disagg_pd=false; current value="
+        << disagg_pd_config.enable_disagg_pd();
+    CHECK(!disagg_pd_config.enable_pd_ooc())
+        << "Bidirectional Jev prompt attention requires "
+           "--enable_pd_ooc=false; current value="
+        << disagg_pd_config.enable_pd_ooc();
+    CHECK_EQ(disagg_pd_config.instance_role(), "DEFAULT")
+        << "Bidirectional Jev prompt attention requires "
+           "--instance_role=DEFAULT.";
+    CHECK_EQ(parallel_config.cp_size(), 1)
+        << "Bidirectional Jev prompt attention requires --cp_size=1.";
+    CHECK_EQ(parallel_config.kv_split_size_effective(), 1)
+        << "Bidirectional Jev prompt attention does not support KV-sharded "
+           "attention; configure parallelism so kv_split_size_effective=1.";
+  }
+}
 
 void initialize_configs() {
   BeamSearchConfig::get_instance().initialize();
@@ -119,6 +205,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
   const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const KernelConfig& kernel_config = KernelConfig::get_instance();
   const DiTConfig& dit_config = DiTConfig::get_instance();
+  const LoadConfig& load_config = LoadConfig::get_instance();
   const RecConfig& rec_config = RecConfig::get_instance();
 
 #if !defined(USE_NPU)
@@ -138,8 +225,14 @@ Options create_options(const std::string& instance_name, bool is_local) {
   options.model_path(model_config.model())
       .model_id(model_config.model_id())
       .task_type(model_config.task())
+      .enable_return_mm_full_embeddings(
+          mm_config.enable_return_mm_full_embeddings())
+      .capture_hidden_state_layer(model_config.capture_hidden_state_layer())
+      .enable_return_embedding_modality_tags(
+          mm_config.enable_return_embedding_modality_tags())
       .draft_model_path(speculative_config.draft_model())
       .backend(model_config.backend())
+      .model_impl(model_config.model_impl())
       .limit_image_per_prompt(mm_config.limit_image_per_prompt())
       .max_encoder_cache_size(mm_config.max_encoder_cache_size())
       .max_processor_cache_items(mm_config.max_processor_cache_items())
@@ -217,6 +310,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .enable_kvcache_store(kv_cache_store_config.enable_kvcache_store())
       .prefetch_timeout(kv_cache_store_config.prefetch_timeout())
       .prefetch_batch_size(kv_cache_store_config.prefetch_batch_size())
+      .prefetch_valid_blocks_per_batch(
+          kv_cache_store_config.prefetch_valid_blocks_per_batch())
       .layers_wise_copy_batchs(kv_cache_store_config.layers_wise_copy_batchs())
       .store_protocol(kv_cache_store_config.store_protocol())
       .store_rdma_devices(kv_cache_store_config.store_rdma_devices())
@@ -243,6 +338,17 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .max_global_ttft_ms(profile_config.max_global_ttft_ms())
       .max_global_tpot_ms(profile_config.max_global_tpot_ms())
       .max_requests_per_batch(dit_config.max_requests_per_batch())
+      .dit_vae_image_size(dit_config.dit_vae_image_size())
+      .dit_cache_policy(dit_config.dit_cache_policy())
+      .dit_enable_text_encoder(dit_config.dit_enable_text_encoder())
+      .dit_h3_task_type(dit_config.dit_h3_task_type())
+      .dit_laser_attention_enabled(dit_config.dit_laser_attention_enabled())
+      .enable_manual_loader(load_config.enable_manual_loader())
+      .enable_rolling_load(load_config.enable_rolling_load())
+      .rolling_load_num_cached_layers(
+          load_config.rolling_load_num_cached_layers())
+      .rolling_load_num_rolling_slots(
+          load_config.rolling_load_num_rolling_slots())
       .enable_shm(execution_config.enable_shm())
       .input_shm_size(execution_config.input_shm_size())
       .output_shm_size(execution_config.output_shm_size())
@@ -259,109 +365,64 @@ Options create_options(const std::string& instance_name, bool is_local) {
 
 #if defined(USE_NPU)
 namespace {
-// Initialize Python interpreter and torch_npu runtime early, before any NPU
-// tensor allocation. torch_npu (post4+) calls PyGILState_Ensure inside
-// empty_with_format(), so Python must be alive before the first NPU op.
-// All NPU processes go through this path for consistency — the build system
-// links against the pip-installed torch_npu .so directly.
-void init_npu_python_runtime() {
-  bool we_initialized_python = false;
-  if (!Py_IsInitialized()) {
-    py::initialize_interpreter(/*init_signal_handlers=*/false);
-    we_initialized_python = true;
-  }
 
-  // Select the same logical device this process's worker will run on. Multi-
-  // process single-card serving lets every process see all TP cards and picks
-  // its own via node_rank (see Master ctor). Using .front() here would pin an
-  // extra context on logical device 0 for every node_rank != 0 process, piling
-  // small allocations onto die0. Mirror master.cpp's get_device_idx instead.
+// Select the device this process's worker runs on. Multi-process serving gives
+// every process all visible cards and identifies its own through node_rank, so
+// resolving from node_rank keeps each process on a single card. Mirrors
+// master.cpp.
+int32_t resolve_python_runtime_device_index() {
   const auto& distributed_config = DistributedConfig::get_instance();
   const int32_t visible_device_count =
       DeviceNameUtils::parse_devices("auto").size();
-  const int32_t device_index =
-      DeviceNameUtils::get_device_idx(distributed_config.node_rank(),
-                                      distributed_config.nnodes(),
-                                      visible_device_count);
+  return DeviceNameUtils::get_device_idx(distributed_config.node_rank(),
+                                         distributed_config.nnodes(),
+                                         visible_device_count);
+}
 
-  // Register fla_npu's embedded AscendC opapi (libcust_opapi) + OPP vendor
-  // dir before aclInit. The KDA forward op (aclnnChunkKdaFwd) and its kernels
-  // live in fla_npu's embedded OPP; without this registration the opapi cannot
-  // locate the kernel binary and aclnnChunkKdaFwdGetWorkspaceSize returns
-  // ACLNN_ERR_INNER_NULLPTR (561103), breaking GLM-5.3-Flash's KDA layers.
-  // Guarded so non-KDA builds without fla_npu stay unaffected.
-  {
-    py::gil_scoped_acquire gil;
-    py::exec(
-        "try:\n"
-        "    import fla_npu\n"
-        "    fla_npu.load_ascendc_opapi_libraries()\n"
-        "except (ImportError, RuntimeError):\n"
-        "    pass\n");
-  }
-
-  auto acl_ret = aclInit(nullptr);
-  CHECK(acl_ret == ACL_SUCCESS || acl_ret == 500000)
-      << "aclInit failed with error " << acl_ret;
-
-  {
-    py::gil_scoped_acquire gil;
-    py::exec(
-        "import os, sys\n"
-        "os.environ['TORCH_DEVICE_BACKEND_AUTOLOAD'] = '0'\n"
-        "import torch\n"
-        "orig = torch._C._get_accelerator\n"
-        "try:\n"
-        "    torch._C._get_accelerator = lambda: torch.device('cpu')\n"
-        "    import torch_npu\n"
-        "finally:\n"
-        "    torch._C._get_accelerator = orig\n"
-        "import torch_npu.npu as _npu_mod\n"
-        "try:\n"
-        "    torch_npu._C._npu_init()\n"
-        "except RuntimeError as e:\n"
-        "    if 'already initialized' not in str(e).lower():\n"
-        "        raise\n"
-        "_npu_mod._initialized = True\n"
-        "_npu_mod._original_pid = os.getpid()\n"
-        "torch_npu._C._npu_setDevice(" +
-        std::to_string(device_index) + ")\n");
-  }
-
-  if (we_initialized_python) {
-    PyEval_SaveThread();
-  }
+void init_npu_python_runtime() {
+  npu::initialize_python_runtime(resolve_python_runtime_device_index());
 }
 
 }  // namespace
 #endif
 
-// Flush logs/stdio and hard-exit without running global/static destructors.
-//
-// This binary embeds CPython (pybind11) and intentionally never finalizes it.
-// Returning from main (or calling exit()) would destroy global pybind11 type
-// objects during static teardown without holding the GIL, aborting the process
-// with "pybind11::handle::dec_ref() ... PyGILState_Check() failure" whenever a
-// server is stopped (observed on every NPU DeepSeek-V4 eager/MTP run once the
-// HTTP server finishes serving). Bypassing atexit/static teardown lets the OS
-// reclaim the interpreter; glog/stdio are flushed explicitly first so no log
-// records are lost.
-[[noreturn]] void exit_without_python_teardown(int exit_code) {
-  google::FlushLogFiles(google::GLOG_INFO);
-  fflush(nullptr);
-  std::_Exit(exit_code);
+namespace {
+
+// After the first quit is observed, another SIGINT/SIGTERM requests immediate
+// failure instead of waiting for HTTP draining or owner cleanup.
+void exit_on_terminal_signal(int /*signum*/) { std::_Exit(1); }
+
+void replace_terminal_signal_handlers() {
+  struct sigaction action = {};
+  action.sa_handler = exit_on_terminal_signal;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGINT, &action, nullptr) != 0 ||
+      sigaction(SIGTERM, &action, nullptr) != 0) {
+    std::_Exit(1);
+  }
 }
 
-// Signal handlers may only call async-signal-safe functions. In particular,
-// neither logging nor flushing is safe here, so exit without any teardown.
-[[noreturn]] void exit_immediately_without_python_teardown(int exit_code) {
-  std::_Exit(exit_code);
+void prepare_terminal_shutdown() {
+  // Establish the terminal signal policy before arming so repeated quits also
+  // report failure while the HTTP server drains and joins.
+  replace_terminal_signal_handlers();
+  arm_shutdown_deadline();
 }
 
-void shutdown_handler(int signal) {
-  (void)signal;
-  exit_immediately_without_python_teardown(1);
+[[noreturn]] void shutdown_serving_process(std::unique_ptr<Master>& master,
+                                           int32_t exit_code) {
+  // Bound owner destruction, transport shutdown, Python cleanup and flushing
+  // with one deadline. All resource users stop while their runtime stays live.
+  prepare_terminal_shutdown();
+  master.reset();
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+  MooncakeTransferEngineCore::get_instance().shutdown();
+#endif
+  exit_without_python_teardown(exit_code);
 }
+
+}  // namespace
 
 void validate_config(const std::string& model_type) {
   ModelConfig& model_config = ModelConfig::get_instance();
@@ -375,6 +436,66 @@ void validate_config(const std::string& model_type) {
   DisaggPDConfig& disagg_pd_config = DisaggPDConfig::get_instance();
   SpeculativeConfig& speculative_config = SpeculativeConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+
+  const std::string& structured_output_backend =
+      ServiceConfig::get_instance().structured_output_backend();
+  CHECK(structured_output_backend == "builtin" ||
+        structured_output_backend == "xgrammar")
+      << "structured_output_backend must be builtin or xgrammar";
+  if (ServiceConfig::get_instance().use_xgrammar()) {
+#if !defined(USE_XGRAMMAR) || !defined(USE_NPU)
+    LOG(FATAL)
+        << "XGrammar requires a build with USE_XGRAMMAR=ON and USE_NPU=ON";
+#else
+    CHECK_GE(ServiceConfig::get_instance().xgrammar_cache_max_memory_bytes(),
+             -1)
+        << "xgrammar_cache_max_memory_bytes must be >= 0 or -1 (unlimited)";
+    const DistributedConfig& distributed_config =
+        DistributedConfig::get_instance();
+    CHECK(model_config.backend() == "llm" && model_config.task() == "generate")
+        << "XGrammar requires backend=llm and task=generate";
+    CHECK(model_config.model_impl() == "native" ||
+          ModelConfig::is_python_model_impl(model_config.model_impl()))
+        << "XGrammar requires model_impl=native or python";
+    if (model_config.model_impl() == "native") {
+      // The native NPU lm_head uses column-parallel vocab shards and does not
+      // gather full-vocabulary logits before the framework sampler. Keep the
+      // native single-device guard until that gather exists. Python executors
+      // return full-vocabulary logits to the sampler, so their DP/CP/TP and
+      // multi-node topologies remain allowed.
+      CHECK(distributed_config.nnodes() == 1 &&
+            distributed_config.node_rank() == 0 &&
+            parallel_config.dp_size() == 1 && parallel_config.cp_size() == 1 &&
+            parallel_config.tp_size() <= 1 &&
+            DeviceNameUtils::parse_devices("auto").size() == 1)
+          << "Native XGrammar requires one visible NPU, nnodes=1, node_rank=0, "
+             "dp_size=1, cp_size=1 and tp_size<=1";
+    }
+    // The sampler enforces an explicit mask-vs-logits width check. Python
+    // model executors return full-vocabulary logits to that sampler, so their
+    // data, expert, context and tensor parallelism as well as multi-node
+    // topologies are allowed; the width guard remains the correctness net.
+    XGrammarSupportInputs support_inputs;
+    support_inputs.enable_pd_ooc = disagg_pd_config.enable_pd_ooc();
+    support_inputs.num_speculative_tokens =
+        speculative_config.num_speculative_tokens();
+    support_inputs.speculative_algorithm =
+        speculative_config.speculative_algorithm();
+    support_inputs.enable_service_routing =
+        distributed_config.enable_service_routing();
+    support_inputs.enable_prefix_cache = kv_cache_config.enable_prefix_cache();
+    const std::vector<std::string> unsupported =
+        xgrammar_unsupported_features(support_inputs);
+    // Speculative decoding, schedule overlap, graph, and prefill piecewise
+    // graph are supported since the constraint state-machine migration (the
+    // eager sampler applies the constraint mask outside the captured graph);
+    // the rest stay gated until verified.
+    CHECK(unsupported.empty())
+        << "XGrammar does not yet support these enabled features: "
+        << absl::StrJoin(unsupported, ", ")
+        << "; disable them or use structured_output_backend=builtin";
+#endif
+  }
 
   ModelArgs model_args;
   if (!model_type.empty()) {
@@ -398,6 +519,8 @@ void validate_config(const std::string& model_type) {
         << "Failed to load model args for model type " << resolved_model_type;
   }
 
+  validate_jev_config(model_args);
+
   if (kv_cache_store_config.enable_kvcache_store()) {
     CHECK(kv_cache_config.enable_prefix_cache())
         << "KV cache Store requires --enable_prefix_cache=true.";
@@ -414,9 +537,6 @@ void validate_config(const std::string& model_type) {
   }
   if (mm_config.max_processor_cache_items() < 0) {
     LOG(FATAL) << "max_processor_cache_items must be >= 0.";
-  }
-  if (mm_config.image_max_tokens_num() < 0) {
-    LOG(FATAL) << "image_max_tokens_num must be >= 0.";
   }
   if (mm_config.fps_min_frames() < 0) {
     LOG(FATAL) << "fps_min_frames must be >= 0.";
@@ -448,15 +568,21 @@ void validate_config(const std::string& model_type) {
                  << "Disabling enable_schedule_overlap.";
     scheduler_config.enable_schedule_overlap(false);
   }
-  // TODO: support other block sizes in the future
-  if (kv_cache_config.block_size() != 16 && kv_cache_config.block_size() != 1 &&
-      model_config.backend() != "dit") {
-    LOG(FATAL) << "Currently, block_size must be 16 for MLU backend, we will "
-                  "support other block sizes in the future.";
+  if (util::is_deepseek_v41_model_type(model_args.model_type())) {
+    CHECK_EQ(kv_cache_config.block_size(),
+             kernel::mlu::bangc::kDeepseekV41MluKVBlockSize)
+        << "MLU DeepSeek V4.1 requires block_size "
+        << kernel::mlu::bangc::kDeepseekV41MluKVBlockSize << ", got "
+        << kv_cache_config.block_size();
+  } else if (kv_cache_config.block_size() != 16 &&
+             kv_cache_config.block_size() != 1 &&
+             model_config.backend() != "dit") {
+    LOG(FATAL) << "MLU requires block_size 1 or 16.";
   }
   if (disagg_pd_config.enable_disagg_pd()) {
-    if (model_config.backend() != "llm") {
-      LOG(FATAL) << "MLU disaggregated PD only supports backend=llm.";
+    if (model_config.backend() != "llm" && model_config.backend() != "vlm") {
+      LOG(FATAL) << "MLU disaggregated PD requires backend=llm or "
+                    "backend=vlm.";
     }
     disagg_pd_config.normalize_mlu(kv_cache_config, scheduler_config);
   }
@@ -654,11 +780,12 @@ int run() {
     auto xllm_server =
         ServerRegistry::get_instance().register_server("HttpServer");
 
-    // start brpc server
-    if (!xllm_server->start(std::move(api_service))) {
+    // Prepare terminal signals and the deadline before Stop()/Join().
+    if (!xllm_server->start(std::move(api_service),
+                            &prepare_terminal_shutdown)) {
       LOG(ERROR) << "Failed to start brpc server on port "
                  << service_config.port();
-      exit_without_python_teardown(1);
+      shutdown_serving_process(master, /*exit_code=*/1);
     }
   } else {
     // No HTTP server on this rank. Stay alive until SIGINT/SIGTERM so
@@ -666,38 +793,8 @@ int run() {
     master->wait();
   }
 
-  // Join serving threads through the master destructor, then hard-exit instead
-  // of returning to main: normal exit would run global/static destructors that
-  // release pybind11 type objects without the GIL (see
-  // exit_without_python_teardown).
-  master.reset();
-  exit_without_python_teardown(0);
+  shutdown_serving_process(master, /*exit_code=*/0);
 }
-
-#if defined(USE_MUSA)
-// torch_musa registers its PrivateUse1 backend hooks lazily. A pure C++ xLLM
-// process does not import the Python module that normally triggers this path,
-// so initialize the backend before the first MUSA tensor allocation.
-namespace at {
-struct MUSAHooksInterface;
-namespace detail {
-const MUSAHooksInterface& getMUSAHooks();
-}  // namespace detail
-}  // namespace at
-
-namespace {
-
-void initialize_musa_backend() {
-  if (!c10::is_privateuse1_backend_registered()) {
-    c10::register_privateuse1_backend("musa");
-  }
-  (void)at::detail::getMUSAHooks();
-  LOG(INFO) << "Registered torch_musa PrivateUse1 backend name="
-            << c10::get_privateuse1_backend() << " and hooks";
-}
-
-}  // namespace
-#endif
 
 int main(int argc, char** argv) {
   // Check for --help flag before parsing other flags
@@ -713,24 +810,16 @@ int main(int argc, char** argv) {
   FLAGS_minloglevel = 0;
   google::ParseCommandLineFlags(&argc, &argv, true);
   google::InitGoogleLogging("xllm");
-  // Cap default ATen/OpenMP intra-op threads when OMP_NUM_THREADS is unset.
-  // On high-core hosts (e.g. 256 cores), each worker / MMInputTransfer thread
-  // entering a CPU op otherwise spawns and retains a full-core OpenMP team,
-  // exhausting cgroup pids.max and hurting throughput via oversubscription.
-  if (std::getenv("OMP_NUM_THREADS") == nullptr) {
-    constexpr int32_t kDefaultMaxAtenThreads = 4;
-    const int32_t cur_threads = torch::get_num_threads();
-    if (cur_threads > kDefaultMaxAtenThreads) {
-      torch::set_num_threads(kDefaultMaxAtenThreads);
-      LOG(INFO) << "Capped default ATen intra-op threads from " << cur_threads
-                << " to " << kDefaultMaxAtenThreads
-                << " (set OMP_NUM_THREADS to override)";
-    }
-  }
-#if defined(USE_MUSA)
-  initialize_musa_backend();
-#endif
   initialize_configs();
+
+  // Bootstrap the LoRA runtime from CLI flags. When --enable_lora=false
+  // (default) this only stores the config; no adapters get loaded and
+  // the model forward path skips the delta step for zero cost.
+  {
+    xllm::LoRAConfig lora_cfg;
+    lora_cfg.load_from_flags();
+    xllm::LoRARuntime::instance().init(lora_cfg);
+  }
 
   const ServiceConfig& service_config = ServiceConfig::get_instance();
   const DistributedConfig& distributed_config =

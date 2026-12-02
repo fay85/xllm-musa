@@ -1,5 +1,5 @@
 /* Copyright 2025-2026 The xLLM Authors.
-Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
+Copyright 2024 The ScaleLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -30,8 +30,8 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
-#include "runtime/dflash2_worker_impl.h"
-#include "runtime/dflash_worker_impl.h"
+#include "runtime/dflash/dflash2_worker_impl.h"
+#include "runtime/dflash/dflash_worker_impl.h"
 #include "runtime/dit_worker_impl.h"
 #include "runtime/dspark_worker_impl.h"
 #include "runtime/eagle3_worker_impl.h"
@@ -58,13 +58,14 @@ Worker::Worker(const ParallelArgs& parallel_args,
     } else if (algorithm == "DFlash") {
       impl_ = new DFlashWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-#if !defined(USE_NPU) && !defined(USE_MLU) && !defined(USE_MUSA)
-      LOG(FATAL) << "DFlash2 speculative decoding is only supported on NPU, "
-                    "MLU, and MUSA.";
+#if !defined(USE_NPU) && !defined(USE_MLU)
+      LOG(FATAL)
+          << "DFlash2 speculative decoding is only supported on NPU and MLU.";
 #endif
-      impl_ = new DFlash2WorkerImpl(parallel_args, device, options, worker_type);
-    } else if (algorithm == "DSpark") {
-      impl_ = new DSparkWorkerImpl(parallel_args, device, options);
+      impl_ =
+          new DFlash2WorkerImpl(parallel_args, device, options, worker_type);
+    } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
+      impl_ = new DSparkWorkerImpl(parallel_args, device, options, worker_type);
     } else if (algorithm == "Suffix") {
       impl_ = new SuffixWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
@@ -196,12 +197,6 @@ uint32_t Worker::transfer_kv_blocks(
   return impl_->transfer_kv_blocks(batch_id, std::move(block_transfer_info));
 }
 
-uint32_t Worker::transfer_kv_blocks(
-    const uint64_t batch_id,
-    Slice<BlockTransferInfo>& block_transfer_info) {
-  return impl_->transfer_kv_blocks(batch_id, block_transfer_info);
-}
-
 std::vector<uint8_t> Worker::prefetch_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info,
     StoreGetStats* stats) {
@@ -248,6 +243,18 @@ bool Worker::wakeup(const WakeupOptions& options) {
 
 bool Worker::update_weights(const std::string& weights_path) {
   return impl_->update_weights(weights_path);
+}
+
+bool Worker::load_lora_adapter(const std::string& lora_name,
+                               const std::string& lora_path,
+                               const std::string& base_model_name,
+                               uint64_t lora_int_id) {
+  return impl_->load_lora_adapter(
+      lora_name, lora_path, base_model_name, lora_int_id);
+}
+
+bool Worker::unload_lora_adapter(const std::string& lora_name) {
+  return impl_->unload_lora_adapter(lora_name);
 }
 
 folly::SemiFuture<bool> Worker::wakeup_async(const WakeupOptions& options) {

@@ -1,20 +1,41 @@
 include(cc_library)
 
+# ATen's OpenMP parallel_for becomes serial when its caller is compiled without
+# OpenMP. Enable it only for the CPU-offloaded Engram gather implementation.
+find_package(OpenMP REQUIRED COMPONENTS CXX)
+separate_arguments(engram_openmp_compile_options NATIVE_COMMAND
+                   "${OpenMP_CXX_FLAGS}")
+set_property(SOURCE deepseek_v41/deepseek_v41_engram.cpp APPEND PROPERTY
+             COMPILE_OPTIONS ${engram_openmp_compile_options})
+
 cc_library(
   NAME
     mlu_layers
   HDRS
+    dense_mlp.h
+    dflash2_grouped_conv.h
+    dflash2_decoder_layer.h
     dflash2_context_kv.h
     attention.h
-    dcp_batch_metadata.h
-    dcp_decode_context.h
-    dcp_indexer_candidate.h
-    dsa_topk_relay.h
-    dsa_topk_state.h
-    deepseek_v2_attention.h
-    deepseek_v2_decoder_layer_impl.h
-    deepseek_v2_sparse_moe_block.h
-    indexer.h
+    deepseek_v32/dcp_batch_metadata.h
+    deepseek_v32/dcp_decode_context.h
+    deepseek_v32/dcp_indexer_candidate.h
+    deepseek_v32/dsa_topk_relay.h
+    deepseek_v32/dsa_topk_state.h
+    deepseek_v32/deepseek_v32_attention.h
+    deepseek_v32/post_attn_layout.h
+    deepseek_v32/deepseek_v32_decoder_layer.h
+    deepseek_v32/deepseek_v32_sparse_moe_block.h
+    deepseek_v32/deepseek_v32_indexer.h
+    deepseek_v41/deepseek_v41_decoder_layer.h
+    deepseek_v41/deepseek_v41_attention.h
+    deepseek_v41/deepseek_v41_attention_utils.h
+    deepseek_v41/deepseek_v41_indexer.h
+    deepseek_v41/deepseek_v41_metadata.h
+    deepseek_v41/deepseek_v41_engram.h
+    deepseek_v41/deepseek_v41_engram_inputs.h
+    deepseek_v41/engram_shared_memory.h
+    deepseek_v41/deepseek_v41_vision.h
     deepseek_v4/compressor.h
     deepseek_v4/dsa_cache_mapping.h
     deepseek_v4/dsa_empty_dp_input.h
@@ -23,16 +44,17 @@ cc_library(
     deepseek_v4/deepseek_v4_indexer.h
     deepseek_v4/deepseek_v4_attention.h
     deepseek_v4/deepseek_v4_decoder_layer.h
-    deepseek_v4/deepseek_v4_sparse_moe_block.h
     hyper_connection.h
+    glm5_next/glm5_next_vision.h
     glm5_next/glm5_next_decoder_layer.h
     glm5_next/glm5_next_kda.h
     glm5_next/glm5_next_kpool_indexer.h
     glm5_next/glm5_next_pcp_context.h
-    deepseek_v32_cp_context.h
-    deepseek_v32_cp_plan.h
+    deepseek_v32/deepseek_v32_cp_context.h
+    deepseek_v32/deepseek_v32_cp_plan.h
     moe_gate.h
     fused_moe.h
+    sparse_moe_block.h
     qwen3_5/qwen3_5_fused_moe.h
     qwen3_5/qwen3_5_attention.h
     qwen3_5/qwen3_5_decoder_layer.h
@@ -40,18 +62,30 @@ cc_library(
     qwen3_5/qwen3_next_rms_norm.h
     moe_softplus_topk.h
   SRCS
+    dense_mlp.cpp
+    dflash2_grouped_conv.cpp
+    dflash2_decoder_layer.cpp
     dflash2_context_kv.cpp
     attention.cpp
-    dcp_batch_metadata.cpp
-    dcp_decode_context.cpp
-    dcp_indexer_candidate.cpp
-    deepseek_v2_attention.cpp
-    deepseek_v2_attention_dcp.cpp
-    deepseek_v2_attention_cp.cpp
-    deepseek_v2_attention_glm5_next_pcp.cpp
-    deepseek_v2_decoder_layer_impl.cpp
-    deepseek_v2_sparse_moe_block.cpp
-    indexer.cpp
+    deepseek_v32/dcp_batch_metadata.cpp
+    deepseek_v32/dcp_decode_context.cpp
+    deepseek_v32/dcp_indexer_candidate.cpp
+    deepseek_v32/deepseek_v32_attention.cpp
+    deepseek_v32/deepseek_v32_attention_dcp.cpp
+    deepseek_v32/deepseek_v32_attention_cp.cpp
+    deepseek_v32/deepseek_v32_attention_glm5_next_pcp.cpp
+    deepseek_v32/deepseek_v32_decoder_layer.cpp
+    deepseek_v32/deepseek_v32_sparse_moe_block.cpp
+    deepseek_v32/deepseek_v32_indexer.cpp
+    deepseek_v41/deepseek_v41_decoder_layer.cpp
+    deepseek_v41/deepseek_v41_attention.cpp
+    deepseek_v41/deepseek_v41_indexer.cpp
+    deepseek_v41/deepseek_v41_metadata.cpp
+    deepseek_v41/deepseek_v41_engram.cpp
+    deepseek_v41/deepseek_v41_engram_inputs.cpp
+    deepseek_v41/engram_shared_memory.cpp
+    deepseek_v41/deepseek_v41_hash.cpp
+    deepseek_v41/deepseek_v41_vision.cpp
     deepseek_v4/compressor.cpp
     deepseek_v4/dsa_empty_dp_input.cpp
     deepseek_v4/dsa_metadata_builder_mlu.cpp
@@ -59,8 +93,8 @@ cc_library(
     deepseek_v4/deepseek_v4_indexer.cpp
     deepseek_v4/deepseek_v4_attention.cpp
     deepseek_v4/deepseek_v4_decoder_layer.cpp
-    deepseek_v4/deepseek_v4_sparse_moe_block.cpp
     hyper_connection.cpp
+    glm5_next/glm5_next_vision.cpp
     glm5_next/glm5_next_decoder_layer.cpp
     glm5_next/glm5_next_kda.cpp
     glm5_next/glm5_next_kda_pcp.cpp
@@ -69,6 +103,7 @@ cc_library(
     glm5_next/glm5_next_pcp_context.cpp
     moe_gate.cpp
     fused_moe.cpp
+    sparse_moe_block.cpp
     fused_moe_base.cpp
     fused_moe_all2all.cpp
     qwen3_5/qwen3_5_fused_moe.cpp
@@ -78,6 +113,10 @@ cc_library(
     qwen3_5/qwen3_next_rms_norm.cpp
     moe_softplus_topk.cpp
   DEPS
+    xllm::mlu_ops
+    rust_tokenizers
     :common_layers
     :util
 )
+
+target_link_libraries(mlu_layers PRIVATE ${OpenMP_CXX_LIBRARIES})

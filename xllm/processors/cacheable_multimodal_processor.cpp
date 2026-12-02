@@ -40,11 +40,10 @@ bool CacheableMultimodalProcessor::process_prompt(
   return inner_->process_prompt(prompt, mm_data, token_ids);
 }
 
-bool CacheableMultimodalProcessor::process_pretokenized_prompt(
-    const std::vector<int32_t>& base_tokens,
-    MMData& mm_data,
-    std::vector<int32_t>& token_ids) {
-  return inner_->process_pretokenized_prompt(base_tokens, mm_data, token_ids);
+bool CacheableMultimodalProcessor::bind_prompt_tokens(
+    const std::vector<int32_t>& token_ids,
+    MMData& mm_data) const {
+  return inner_->bind_prompt_tokens(token_ids, mm_data);
 }
 
 bool CacheableMultimodalProcessor::process_multimodal(const MMInput& inputs,

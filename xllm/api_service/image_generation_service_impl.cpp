@@ -13,21 +13,26 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "image_generation_service_impl.h"
+#include "api_service/image_generation_service_impl.h"
 
 #include <glog/logging.h>
 
+#include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "api_service/mm_service_utils.h"
+#include "api_service/request_admission.h"
 #include "butil/base64.h"
-#include "common/instance_name.h"
+#include "core/common/instance_name.h"
+#include "core/distributed_runtime/dit_master.h"
+#include "core/framework/request/dit_request_output.h"
+#include "core/framework/request/dit_request_params.h"
 #include "core/util/binary_payload.h"
-#include "distributed_runtime/dit_master.h"
-#include "framework/request/dit_request_output.h"
-#include "framework/request/dit_request_params.h"
-#include "mm_service_utils.h"
-#include "util/utils.h"
-#include "util/uuid.h"
+#include "core/util/scope_guard.h"
+#include "core/util/utils.h"
+#include "core/util/uuid.h"
 
 namespace xllm {
 namespace {
@@ -92,20 +97,21 @@ ImageGenerationServiceImpl::ImageGenerationServiceImpl(
 void ImageGenerationServiceImpl::process_async_impl(
     std::shared_ptr<ImageGenerationCall> call) {
   const auto& rpc_request = call->request();
-  // check if model is supported
-  const auto& model = rpc_request.model();
-  if (!models_.contains(model)) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
+  const std::string& model = rpc_request.model();
+  std::vector<uint64_t> adapter_ids;
+  const Status admission_status =
+      api_service_internal::admit_dit_request(model,
+                                              master_->options().model_id(),
+                                              models_,
+                                              master_->get_rate_limiter(),
+                                              adapter_ids);
+  if (!admission_status.ok()) {
+    call->finish_with_error(admission_status);
     return;
   }
 
-  // Check if the request is being rate-limited.
-  if (master_->get_rate_limiter()->is_limited()) {
-    call->finish_with_error(
-        StatusCode::RESOURCE_EXHAUSTED,
-        "The number of concurrent requests has reached the limit.");
-    return;
-  }
+  xllm::ScopeGuard rate_limit_guard(
+      [this] { master_->get_rate_limiter()->decrease_one_request(); });
 
   // create DiTRequestParams for image generation request
   DiTRequestParams request_params(rpc_request,
@@ -113,9 +119,11 @@ void ImageGenerationServiceImpl::process_async_impl(
                                   call->get_x_request_time(),
                                   BinaryPayload(call->take_request_iobuf()));
 
-  auto saved_request_id = request_params.request_id;
-  std::string output_type = request_params.output_type;
+  request_params.generation_params.lora_adapter_ids = std::move(adapter_ids);
+  std::string saved_request_id = request_params.request_id;
+  std::string output_type = request_params.generation_params.output_type;
   // schedule the request
+  rate_limit_guard.dismiss();
   master_->handle_request(
       std::move(request_params),
       call.get(),
@@ -128,7 +136,7 @@ void ImageGenerationServiceImpl::process_async_impl(
         if (req_output.status.has_value()) {
           const auto& status = req_output.status.value();
           if (!status.ok()) {
-            return call->finish_with_error(status.code(), status.message());
+            return call->finish_with_error(status);
           }
         }
 

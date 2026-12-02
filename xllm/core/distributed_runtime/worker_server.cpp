@@ -32,14 +32,20 @@ limitations under the License.
 #include <cstdlib>
 #include <iterator>
 #include <memory>
+#include <nlohmann/json.hpp>
+#include <string>
 #include <utility>
 
 #include "common/metrics.h"
 #include "core/distributed_runtime/spawn_worker_server/spawn_worker_protocol.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/load_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -69,9 +75,6 @@ limitations under the License.
 extern char** environ;
 
 namespace xllm {
-namespace {
-void handle_signal(int signum) { _exit(0); }
-}  // namespace
 
 void WorkerServer::create_server(const runtime::Options& options,
                                  std::atomic<bool>& done,
@@ -86,13 +89,19 @@ void WorkerServer::create_server(const runtime::Options& options,
                                  int32_t cp_size,
                                  WorkerType worker_type) {
   if (options.enable_offline_inference()) {
+    // Backfill every execution option the workers write into runtime::Options
+    // (the speculative targets set enable_graph_aux_hidden_states there), so
+    // ExecutionConfig stays the single authority for downstream readers
+    // (py_causal_lm.cpp build_config_dict) instead of diverging per source.
     ExecutionConfig::get_instance()
         .enable_graph(options.enable_graph())
         .enable_graph_mode_decode_no_padding(
             options.enable_graph_mode_decode_no_padding())
         .enable_prefill_piecewise_graph(
             options.enable_prefill_piecewise_graph())
-        .max_tokens_for_graph_mode(options.max_tokens_for_graph_mode());
+        .max_tokens_for_graph_mode(options.max_tokens_for_graph_mode())
+        .enable_graph_aux_hidden_states(
+            options.enable_graph_aux_hidden_states());
   }
 #if defined(USE_NPU)
   KernelConfig::get_instance().npu_kernel_backend(options.npu_kernel_backend());
@@ -131,6 +140,8 @@ void WorkerServer::create_server(const runtime::Options& options,
   // std::make_unique<LLMWorkerImpl>(...);
   // std::unique_ptr<WorkerServiceImpl> worker_service_impl =
   //    std::make_unique<WorkerServiceImpl>(worker_impl);
+  // Release the worker and its model layers before their process groups.
+  std::unique_ptr<CollectiveCommunicatorBase> comm;
   auto worker_service = std::make_shared<WorkerService>(options, device);
 
   std::string addr = net::get_route_ip(master_node_addr);
@@ -164,7 +175,6 @@ void WorkerServer::create_server(const runtime::Options& options,
   }
 
   const ParallelArgs* parallel_args = nullptr;
-  std::unique_ptr<CollectiveCommunicatorBase> comm;
   if (worker_type == WorkerType::DIT) {
     auto dit_comm = std::make_unique<DiTCollectiveCommunicator>(
         worker_global_rank,
@@ -177,8 +187,30 @@ void WorkerServer::create_server(const runtime::Options& options,
         options.text_encoder_tp_size());
     comm = std::move(dit_comm);
   } else {
+    // DP1 layerwise KV preparation must agree across the full TP x CP cohort.
+    // This worker-side condition is a necessary-condition approximation: it
+    // may build the group when the feature will not proceed, but never skips
+    // it for an admitted run. LLMEngine::estimate_kv_cache_capacity remains
+    // the authoritative admission (NPU, TORCH, DP1, eager, PUSH). On ATB the
+    // communicator returns before assigning tp_cp_group_, but that engine
+    // CHECK fires first, so an ATB run never reaches this worker.
+    // Keep the DP check in sync with the DP=1 admission in
+    // kv_cache_estimation.cpp; DP>1 needs a per-DP cohort first.
+    const bool needs_tp_cp_group =
+        (Platform::uses_cp_independent_tp_for_block_diffusion_draft() &&
+         options.enable_speculative_decode() &&
+         SpeculativeConfig::is_block_diffusion_algorithm(
+             options.speculative_algorithm())) ||
+        (Platform::is_npu() && options.dp_size() == 1 &&
+         KVCacheConfig::get_instance().prefill_layerwise_num_buffers() > 0);
     auto common_comm = std::make_unique<CollectiveCommunicator>(
-        worker_global_rank, world_size, dp_size, ep_size, cp_size);
+        worker_global_rank,
+        world_size,
+        dp_size,
+        ep_size,
+        cp_size,
+        options.comm_buffer_offset() + (options.is_draft_engine() ? 1 : 0),
+        needs_tp_cp_group);
     comm = std::move(common_comm);
   }
 
@@ -331,6 +363,9 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
       enable_mtp_draft_body_tp1_str.c_str();
   std::string draft_sampling_mode_str = options.draft_sampling_mode();
   const char* draft_sampling_mode_ptr = draft_sampling_mode_str.c_str();
+  const std::string comm_buffer_offset_str =
+      std::to_string(options.comm_buffer_offset());
+  const std::string& model_impl = ModelConfig::get_instance().model_impl();
   const char* worker_type_ptr = worker_type.to_string();
   std::string spawn_worker_bin_path =
       options.spawn_worker_path() + "/spawn_worker";
@@ -345,6 +380,14 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
             << ", ep_size=" << parallel_args.ep_size()
             << ", cp_sharding_stage=" << cp_sharding_stage
             << ", instance_role=" << options.instance_role().to_string();
+  const std::string vae_size_str = std::to_string(options.vae_size());
+  // Spawned workers restore these process-local configs from one JSON arg.
+  nlohmann::ordered_json worker_config;
+  DiTConfig::get_instance().append_config_json(worker_config);
+  LoadConfig::get_instance().append_config_json(worker_config);
+  MultimodalConfig::get_instance().append_config_json(worker_config);
+  ModelConfig::get_instance().append_config_json(worker_config);
+  const std::string worker_config_str = worker_config.dump();
   const char* argv[] = {spawn_worker_bin_path.c_str(),
                         master_node_addr.c_str(),
                         local_rank_ptr,
@@ -384,6 +427,10 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         text_encoder_tp_size_ptr,
                         draft_sampling_mode_ptr,
                         kv_split_size_ptr,
+                        comm_buffer_offset_str.c_str(),
+                        model_impl.c_str(),
+                        vae_size_str.c_str(),
+                        worker_config_str.c_str(),
                         nullptr};
   static_assert(std::size(argv) == spawn_worker_protocol::kArgumentCount + 1);
   pid_t pid;
@@ -461,9 +508,10 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                           worker_type);
       return;
     } else {
-      // worker process should handle SIGTREM and SIGINT signals.
-      signal(SIGINT, handle_signal);
-      signal(SIGTERM, handle_signal);
+      // The host owns SIGINT/SIGTERM: CLI serving uses Master/XllmServer, and
+      // offline LLM/VLM Python wrappers install handlers before the master is
+      // constructed. Other embedded callers provide their own signal policy.
+      // A worker must not replace these handlers with _exit(0).
 
       // start worker in a thread.
       worker_thread_ =

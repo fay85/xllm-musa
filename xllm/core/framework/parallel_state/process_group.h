@@ -32,6 +32,7 @@ limitations under the License.
 namespace xllm {
 
 class ProcessGroupImpl;
+struct DeepEPCache;
 
 std::pair<int, std::vector<uint64_t>> get_group_rank(int world_size,
                                                      int global_rank,
@@ -65,12 +66,17 @@ class ProcessGroup {
 
   const torch::Device& device() const { return device_; }
 
+  DeepEPCache& deep_ep_cache();
+
   // allreduce: reduce the input tensor across all processes, and all processes
   // get the result.
-  virtual void allreduce(torch::Tensor& input);
+  virtual void allreduce(torch::Tensor& input,
+                         c10d::ReduceOp op = c10d::ReduceOp::SUM);
 
   // allreduce_async: enqueue allreduce and return an async work handle.
-  virtual c10::intrusive_ptr<c10d::Work> allreduce_async(torch::Tensor& input);
+  virtual c10::intrusive_ptr<c10d::Work> allreduce_async(
+      torch::Tensor& input,
+      c10d::ReduceOp op = c10d::ReduceOp::SUM);
 
   // allgather: gather tensors from all processes and concatenate them.
   virtual void allgather(const torch::Tensor& input,
@@ -146,6 +152,9 @@ class ProcessGroup {
 #endif
 
  private:
+  std::once_flag deep_ep_cache_once_;
+  std::shared_ptr<DeepEPCache> deep_ep_cache_;
+
   // rank of current process.
   int32_t rank_ = 0;
 
@@ -202,7 +211,7 @@ std::unique_ptr<xllm::ProcessGroup> create_process_group(
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
     defined(USE_MUSA)
-// for DiT models and context-parallel groups
+// for DiT models
 std::unique_ptr<xllm::ProcessGroup> create_process_group(
     int32_t global_rank,
     int32_t local_rank,

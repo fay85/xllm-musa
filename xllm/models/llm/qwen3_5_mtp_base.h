@@ -73,10 +73,7 @@ inline bool load_model_args(const JsonReader& json,
   return true;
 }
 
-inline void configure_mtp_args(ModelArgs& args, bool is_python_model) {
-  if (is_python_model) {
-    return;
-  }
+inline void configure_mtp_args(ModelArgs& args, bool /*is_python_model*/) {
   const int32_t mtp_layers =
       std::max<int32_t>(args.num_nextn_predict_layers(), 1);
   args.num_nextn_predict_layers(mtp_layers);
@@ -142,32 +139,6 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
       positions = torch::tensor({0}).to(torch::kInt32).to(device_);
     }
 
-#if defined(USE_MUSA)
-    // MUSA decode graph capture supplies persistent, bucket-sized metadata.
-    // Reusing it here keeps draft attention and MTP verification on the same
-    // slot and FA3 scheduler addresses as the captured target graph. A prefill
-    // graph supplies metadata of the live inputs for its eager runners, which
-    // a captured forward must not bake in, so prefill and chunked prefill
-    // build their own from the persistent inputs.
-    const BatchForwardType& forward_type =
-        input_params.meta.batch_forward_type;
-    const bool reuse_graph_metadata = input_params.attn_metadata != nullptr &&
-                                      !forward_type.is_prefill() &&
-                                      !forward_type.is_chunked_prefill();
-    layer::AttentionMetadata attn_metadata =
-        reuse_graph_metadata
-            ? *(input_params.attn_metadata)
-            : layer::AttentionMetadataBuilder::build(
-                  input_params,
-                  model_args_.enable_mla(),
-                  build_attention_mask(input_params),
-                  /*device=*/device_);
-    attn_metadata.fa3_metadata.share_fa3_scheduler_metadata = true;
-    if (reuse_graph_metadata) {
-      attn_metadata.fa3_metadata.fa3_scheduler_metadata =
-          input_params.attn_metadata->fa3_metadata.fa3_scheduler_metadata;
-    }
-#else
     layer::AttentionMetadataBuildOptions metadata_build_options;
 #if defined(USE_NPU)
     // Native NPU GDN consumes the canonical host mask directly. Avoid
@@ -182,13 +153,9 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
             build_attention_mask(input_params),
             /*device=*/device_,
             metadata_build_options);
-#endif
     prepare_mrope(positions, attn_metadata);
 
-    torch::Tensor embedding = input_params.embedding.mtp_token_embedding;
-    if (!embedding.defined()) {
-      embedding = embed_tokens_(tokens);
-    }
+    torch::Tensor embedding = embed_tokens_(tokens);
     torch::Tensor hidden = input_params.embedding.input_embedding;
     if (hidden.defined() == false) {
       hidden = embedding;
@@ -206,32 +173,16 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     if (pcp_context.has_value()) {
       embedding =
           layer::musa_pcp::shard_rows(embedding, *pcp_context, /*dim=*/0);
-      if (!input_params.pcp_input_is_sharded) {
-        hidden = layer::musa_pcp::shard_rows(hidden, *pcp_context, /*dim=*/0);
-      }
+      hidden = layer::musa_pcp::shard_rows(hidden, *pcp_context, /*dim=*/0);
       positions = layer::musa_pcp::shard_rows(
           positions, *pcp_context, /*dim=*/positions.dim() - 1);
       layer_metadata = &pcp_context->local_metadata;
     }
 #endif
 
-#if defined(USE_MUSA)
-    torch::Tensor fc_input = torch::empty(
-        {embedding.size(0), embedding.size(-1) + hidden.size(-1)},
-        embedding.options());
-    torch::Tensor norm_emb_view =
-        fc_input.narrow(/*dim=*/-1, /*start=*/0, /*length=*/embedding.size(-1));
-    torch::Tensor norm_hid_view = fc_input.narrow(/*dim=*/-1,
-                                                  /*start=*/embedding.size(-1),
-                                                  /*length=*/hidden.size(-1));
-    pre_fc_norm_embedding_->forward_out(embedding, norm_emb_view);
-    pre_fc_norm_hidden_->forward_out(hidden, norm_hid_view);
-    torch::Tensor mtp_hidden = fc_(fc_input);
-#else
     embedding = std::get<0>(pre_fc_norm_embedding_->forward(embedding));
     hidden = std::get<0>(pre_fc_norm_hidden_->forward(hidden));
     torch::Tensor mtp_hidden = fc_(torch::cat({embedding, hidden}, -1));
-#endif
 
     CHECK_EQ(kv_caches.size(), layers_.size());
     torch::Tensor mrope_cos_sin;
@@ -243,18 +194,10 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     }
 
     std::optional<torch::Tensor> residual = std::nullopt;
+    if (!input_params.synchronize_draft_layer()) {
+      return ModelOutput();
+    }
     for (size_t i = 0; i < layers_.size(); ++i) {
-#if defined(USE_CUDA) || defined(USE_MUSA)
-      if (attn_metadata.plan_info != nullptr) {
-        attn_metadata.plan_info->layer_id = static_cast<int32_t>(i);
-      }
-      if (attn_metadata.shared_plan_info != nullptr) {
-        attn_metadata.shared_plan_info->layer_id = static_cast<int32_t>(i);
-      }
-      if (attn_metadata.unshared_plan_info != nullptr) {
-        attn_metadata.unshared_plan_info->layer_id = static_cast<int32_t>(i);
-      }
-#endif
       mtp_hidden = layers_[i]->forward(mtp_hidden,
                                        residual,
                                        positions,
@@ -269,17 +212,23 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
         return ModelOutput();
       }
 #endif
+      if (!input_params.record_layer(static_cast<uint32_t>(i), device_)) {
+#if defined(USE_MUSA)
+        if (pcp_context.has_value()) {
+          LOG(FATAL) << "MUSA PCP layer " << i
+                     << " failed mid-forward; aborting so the CP peer is not "
+                        "left blocked in a collective. Drop the PCP prefill "
+                        "chunk or this layer's failure before enabling CP.";
+        }
+#endif
+        return ModelOutput();
+      }
     }
     auto [new_mtp_hidden, new_res] = norm_->forward(mtp_hidden, residual);
     mtp_hidden = new_mtp_hidden;
 #if defined(USE_MUSA)
     if (pcp_context.has_value()) {
-      if (input_params.skip_pcp_gather) {
-        mtp_hidden =
-            layer::musa_pcp::finish_state_only(mtp_hidden, *pcp_context);
-      } else {
-        mtp_hidden = layer::musa_pcp::finish(mtp_hidden, *pcp_context);
-      }
+      mtp_hidden = layer::musa_pcp::finish(mtp_hidden, *pcp_context);
     }
 #endif
     return ModelOutput(mtp_hidden);

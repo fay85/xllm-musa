@@ -16,20 +16,38 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from concurrent.futures import Future
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn as nn
 
+from xllm.python import distributed
 from xllm.python.attention.backend import (
     AttentionBackend,
     AttentionMetadata,
     LayerCache,
 )
-from xllm.python.model_executor.execution_context import ExecutionMetadataBuilder
+from xllm.python.model_executor.execution_context import (
+    ExecutionMetadataBuilder,
+    GraphExecutionSupport,
+)
 from xllm.python.model_executor.forward_context import EplbRuntimeState, LayerSynchronizer
 from xllm.python.model_executor.input_batch import InputBatch
+from xllm.python.model_executor.model_input import ModelInput
+from xllm.python.model_executor.model_output import DraftCandidates, DraftDecoderOutput, DraftProposal, ModelOutput
 
-ModelExecutionOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+ModelExecutionOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor] | DraftDecoderOutput | ModelOutput
+
+
+@dataclass(frozen=True)
+class GraphInputPreparation:
+    """Device readiness and host failure propagation for deferred graph inputs."""
+
+    # None when the model captures its readiness wait inside the graph.
+    ready_event: Any
+    completion: Future[None]
 
 
 class BaseRunner(ABC):
@@ -38,7 +56,7 @@ class BaseRunner(ABC):
     def __init__(
         self,
         model: nn.Module,
-        attention_backend: AttentionBackend,
+        attention_backend: AttentionBackend | None,
         device: torch.device,
     ) -> None:
         self.model = model
@@ -50,28 +68,86 @@ class BaseRunner(ABC):
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         self.layer_caches = layer_caches
 
+    def can_execute(self, inputs: ModelInput) -> bool:
+        """Whether this backend can execute the step; graph backends specialize it."""
+        return True
+
+    def _agree_on_graph_execution(self, can_execute: bool, dp_size: int) -> bool:
+        """Coordinate explicit model admission; retain legacy geometry-only policy."""
+        if dp_size == 1 or not isinstance(self.model, GraphExecutionSupport):
+            return can_execute
+        return distributed.dp_all_true(can_execute, self.device, dp_size)
+
     def bind_execution_metadata_builders(
         self,
         builders: Sequence[ExecutionMetadataBuilder],
     ) -> None:
         self.execution_metadata_builders = tuple(builders)
 
+    def warmup(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        metadata: AttentionMetadata,
+        input_embedding: torch.Tensor | None = None,
+    ) -> None:
+        """Backends may prepare state here or capture lazily during execute."""
+        return None
+
     @staticmethod
     def _slice_output(
         output: ModelExecutionOutput,
-        batch_size: int,
+        num_tokens: int,
         *,
+        num_reqs: int | None = None,
         clone: bool = False,
     ) -> ModelExecutionOutput:
         """Trim graph padding, optionally copying outputs out of graph storage."""
 
-        def _trim(tensor: torch.Tensor) -> torch.Tensor:
-            tensor = tensor[:batch_size]
+        def _trim(tensor: torch.Tensor, count: int) -> torch.Tensor:
+            tensor = tensor[:count]
             return tensor.clone() if clone else tensor
 
         if isinstance(output, tuple):
-            return _trim(output[0]), _trim(output[1])
-        return _trim(output)
+            return _trim(output[0], num_tokens), _trim(output[1], num_tokens)
+        if isinstance(output, torch.Tensor):
+            return _trim(output, num_tokens)
+        if isinstance(output, DraftDecoderOutput):
+            candidates = None
+            if output.candidates is not None:
+                if num_reqs is None:
+                    raise ValueError("Decoder output with request-scoped candidates requires num_reqs")
+                candidates = DraftCandidates(
+                    token_ids=_trim(output.candidates.token_ids, num_reqs),
+                    edge_logits=_trim(output.candidates.edge_logits, num_reqs),
+                )
+            return DraftDecoderOutput(_trim(output.hidden_states, num_tokens), candidates)
+        if not isinstance(output, ModelOutput):
+            raise TypeError("Graph output must be a Tensor, a tuple of Tensors, DraftDecoderOutput, or ModelOutput")
+
+        def _trim_optional(tensor: torch.Tensor | None, count: int) -> torch.Tensor | None:
+            return _trim(tensor, count) if tensor is not None else None
+
+        proposal = None
+        confidence = None
+        if output.draft_proposal is not None or output.draft_confidence_probs is not None:
+            if num_reqs is None:
+                raise ValueError("Pipeline output with request-scoped fields requires num_reqs")
+            if output.draft_proposal is not None:
+                proposal = DraftProposal(
+                    token_ids=_trim(output.draft_proposal.token_ids, num_reqs),
+                    draft_probs=_trim_optional(output.draft_proposal.draft_probs, num_reqs),
+                )
+            confidence = _trim_optional(output.draft_confidence_probs, num_reqs)
+
+        return ModelOutput(
+            draft_proposal=proposal,
+            draft_confidence_probs=confidence,
+            hidden_states=_trim_optional(output.hidden_states, num_tokens),
+            residual=_trim_optional(output.residual, num_tokens),
+            aux_hidden_states=_trim_optional(output.aux_hidden_states, num_tokens),
+            mtp_topk_indices=_trim_optional(output.mtp_topk_indices, num_tokens),
+        )
 
     @abstractmethod
     def execute(

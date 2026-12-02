@@ -20,8 +20,8 @@ package xllm.proto;
 option cc_generic_services = true;
 
 import "common.proto";
-import "provider.proto";
 import "tensor.proto";
+import "multimodal.proto";
 
 message ClusterInfos {
   repeated uint64 cluster_ids = 1;
@@ -41,13 +41,6 @@ message DisaggRequests {
 
 message StopSequence {
   repeated int32 seq_tokens = 1;
-}
-
-message MultimodalPrefixIdentity {
-  uint32 modality = 1;
-  int32 token_offset = 2;
-  int32 token_length = 3;
-  bytes content_hash = 4;
 }
 
 message DisaggRequest {
@@ -98,8 +91,22 @@ message DisaggRequest {
   bool json_reasoning_enabled = 41;
   // Identifies this reservation even when callers reuse a request ID.
   string reservation_id = 42;
-  optional uint64 service_attempt_seq = 43;
-  repeated MultimodalPrefixIdentity multimodal_prefix_identities = 44;
+
+  // Transfer output accounting only. Decode never counts forwarded input.
+  // False from older senders disables request token accounting on Decode.
+  bool request_token_accounting = 43;
+
+  // G9: per-request grammar identity for the xgrammar backend. An empty
+  // source (the default for older senders) means no xgrammar constraint;
+  // the decode instance rebuilds the grammar from the source instead of
+  // decoding the request unconstrained.
+  int32 grammar_type = 44;  // GrammarSpec::Type (0 JSON_SCHEMA, 1 REGEX, 2 EBNF)
+  string grammar_source = 45;
+  bool grammar_strict = 46;
+
+  // Tensor-free media identity and prompt-relative spans. Absence means text.
+  optional MMDataEntry mm_data = 51;
+
 }
 
 // response for DisaggRequests from decode instance.
@@ -214,9 +221,24 @@ message SequenceOutput {
   repeated LogProb logprobs = 5;
 }
 
+message PublicError {
+  int32 http_status_code = 1;
+  string type = 2;
+  string code = 3;
+  string message = 4;
+  optional string param = 5;
+  bool retryable = 6;
+}
+
 message GenerationStatus {
   int32 status_code = 1;
   string status_msg = 2;
+  // Legacy classification: keep fields 3/4 until readers without error retire.
+  // Never reuse their field numbers after retirement.
+  optional int32 failure_reason = 3;
+  optional string param = 4;
+  // Public business failure; not the status of the callback RPC.
+  PublicError error = 5;
 }
 
 // Stream response token to prefill instance from decode.
@@ -232,17 +254,6 @@ message DisaggStreamGeneration {
   OutputUsage usage = 5;
   bool finished = 6;
   bool finished_on_prefill_instance = 7;
-  optional uint64 output_event_seq = 8;
-  optional uint64 attempt_seq = 9;
-  string sender_engine_uid = 10;
-  string sender_incarnation_id = 11;
-  // Actual Decode allocation evidence consumed by Service admission feedback.
-  // All four fields are present together; absent means unobserved, not rejected.
-  optional AdmissionDisposition decode_admission_disposition = 12;
-  optional AdmissionReason decode_admission_reason = 13;
-  optional uint32 decode_admission_attempts = 14;
-  optional uint64 decode_admission_rpc_duration_ns = 15;
-  optional bool prefill_resources_released = 16;
 }
 
 message DisaggStreamGenerations {
@@ -266,6 +277,25 @@ message RemoteToken {
   repeated int64 top_tokens = 4;
   repeated float top_logprobs = 5;
   double time_to_first_token_latency_seconds = 6;
+  // Metadata is emitted by P even when stop suppression withholds the text.
+  // D must decode that text rather than infer delivery from token decoding.
+  bool prefill_text_withheld = 7;
+}
+
+// Only stage durations cross hosts; no clock timestamps are transported.
+message RequestPhaseTimingSample {
+  optional double milliseconds = 1;
+  bool valid = 2;
+  bool partial = 3;
+  uint32 reason = 4;
+}
+
+message RequestPhaseTiming {
+  reserved 1;
+  reserved "boundary_version";
+  RequestPhaseTimingSample queued_time = 2;
+  RequestPhaseTimingSample prefill_time = 3;
+  RequestPhaseTimingSample decode_time = 4;
 }
 
 message DisaggGenerationsRequest {
@@ -287,9 +317,12 @@ message DisaggGenerationsRequest {
   repeated KVTransferGroup source_groups = 20;
   // Cumulative end-to-end latency measured by the source at handoff.
   optional double upstream_elapsed_seconds = 21;
-  // M-RoPE offset between decode positions and token indices; non-zero only
-  // when the prompt carries multimodal tokens.
-  int32 mrope_position_delta = 22;
+  RequestPhaseTiming phase_timing = 22;
+  // Present only when the source has confirmed its output submission.
+  // Unlike the first-token byte context, this proves Prefill's counted token.
+  optional uint64 confirmed_upstream_output_tokens = 23;
+  // Required for metadata-only VLM Decode; zero is a valid explicit delta.
+  optional int32 mrope_position_delta = 25;
 }
 
 message DisaggGenerationsRequests {
@@ -304,33 +337,15 @@ message InstanceClusterInfo {
   int32 dp_size = 6;
   // Prefill-side effective KV-split width for link_cluster on decode.
   int32 kv_split_size = 7;
-  // Fences a same-name Engine restart. Field number matches xllm-service.
-  string incarnation_id = 8;
-}
-
-message AttemptControlRequest {
-  RequestAttemptKey key = 1;
-  TransferGrantIdentity transfer_grant = 2;
-}
-
-message AttemptControlResponse {
-  bool ok = 1;
-  AdmissionReason reason = 2;
-  AttemptStatus status = 3;
-}
-
-message EnsureLinkRequest {
-  EnsureLinkSpec spec = 1;
-  InstanceClusterInfo prefill_cluster = 2;
-}
-
-message DrainLinkRequest {
-  EnsureLinkSpec spec = 1;
 }
 
 message ReleaseReservationRequest {
   string req_id = 1;
   string reservation_id = 2;
+  // The PUSH transfer of this request ended without proof that the destination
+  // buffers stopped being written. Decode must lease the waiting reservation's
+  // target blocks instead of returning them to the pool.
+  bool unsafe = 3;
 }
 
 message ReleaseReservationResponse {
@@ -340,9 +355,36 @@ message ReleaseReservationResponse {
     NOT_WAITING = 2;
   }
   Result result = 1;
+  // The request asked for a lease and Decode applied one. False when the
+  // reservation was already gone or this instance cannot lease (PD-OOC).
+  bool unsafe_leased = 2;
+}
+
+// Internal Service -> Decode control RPC, not an external API request.
+// req_id is the engine ID reported by Prefill, not the client x-request-id.
+message CancelRequestRequest {
+  string req_id = 1;
+  string service_req_id = 2;
+  string source_xservice_addr = 3;
+}
+
+message CancelRequestResponse {
+  enum Result {
+    UNKNOWN = 0;
+    // Queued for the scheduler; completion may win a concurrent cancellation.
+    ACCEPTED = 1;
+    NOT_FOUND = 2;
+    // Decode still owns a reservation/restore. Retry after FirstGeneration.
+    NOT_READY = 3;
+    ALREADY_FINISHED = 4;
+    INVALID_ARGUMENT = 5;
+    NOT_SUPPORTED = 6;
+  }
+  Result result = 1;
 }
 
 service DisaggPDService {
+  rpc CancelRequest(CancelRequestRequest) returns (CancelRequestResponse) {}
   rpc ReleaseReservation(ReleaseReservationRequest)
       returns (ReleaseReservationResponse) {}
   rpc AddNewRequests(DisaggRequests) returns (DisaggResponses) {}
@@ -351,8 +393,4 @@ service DisaggPDService {
   rpc SendPullSignal(PullSignal) returns (Status) {}
   rpc LinkInstance(InstanceClusterInfo) returns (Status) {}
   rpc UnlinkInstance(InstanceClusterInfo) returns (Status) {}
-  rpc EnsureLink(EnsureLinkRequest) returns (EnsureLinkResult) {}
-  rpc DrainLink(DrainLinkRequest) returns (EnsureLinkResult) {}
-  rpc QueryRequest(AttemptControlRequest) returns (AttemptControlResponse) {}
-  rpc CancelRequest(AttemptControlRequest) returns (AttemptControlResponse) {}
 }

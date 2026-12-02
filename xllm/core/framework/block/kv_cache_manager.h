@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <functional>
+#include <unordered_map>
 #include <vector>
 
 #include "common/macros.h"
@@ -56,6 +57,19 @@ class KVCacheManager {
   virtual void deallocate(Sequence* sequence) = 0;
 
   virtual void allocate_shared(Sequence* sequence) = 0;
+
+  virtual size_t prefix_hit_tokens(const Sequence&, int32_t) const { return 0; }
+  virtual std::vector<size_t> prefix_hit_tokens_per_dp(
+      const Sequence& sequence,
+      const std::vector<size_t>& ranks) const {
+    std::vector<size_t> hits;
+    hits.reserve(ranks.size());
+    for (size_t rank : ranks) {
+      hits.emplace_back(
+          prefix_hit_tokens(sequence, static_cast<int32_t>(rank)));
+    }
+    return hits;
+  }
   // Whether shared matching is needed before sizing the next prefill chunk.
   virtual bool needs_shared_reprobe(Sequence* sequence) const {
     return sequence->kv_state().num_blocks(BlockType::KV) == 0;
@@ -91,8 +105,25 @@ class KVCacheManager {
   virtual void reset_prefix_cache() {}
   virtual std::vector<size_t> num_blocks_in_prefix_cache() const = 0;
   virtual std::vector<size_t> num_free_blocks() const = 0;
+  // Per-DP admission headroom: free blocks plus evictable prefix-cache
+  // residents. Managers without a prefix cache report the free-block count.
+  virtual std::vector<size_t> num_available_blocks() const {
+    return num_free_blocks();
+  }
   virtual std::vector<size_t> num_used_blocks() const = 0;
   virtual double kv_cache_utilization() const = 0;
+  // Per-DP KV-pool usage ratios for monitoring. Values are not device-memory
+  // percentages; presentation layers may render them as percentages.
+  virtual std::vector<double> kv_cache_utilization_per_dp() const = 0;
+  // Per-DP effective utilization of each block/slot leaf: used / capacity.
+  // Evictable prefix-cache residents do not count as used where supported.
+  // This reflects resource pressure, not physical slot or memory occupancy;
+  // some leaf types do not participate in KV admission.
+  virtual std::vector<std::unordered_map<BlockType, double>>
+  block_utilization_by_type_per_dp() const = 0;
+
+  // Report current device/Host pool resource occupancy after batch preparation.
+  virtual void report_pool_occupancy() const {}
 
   // Predict which DP rank a fresh sequence would be assigned to during
   // allocation. Uses the same effective-headroom metric and round-robin

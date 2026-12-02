@@ -16,134 +16,33 @@ limitations under the License.
 #include "core/runtime/py_executor_impl.h"
 
 #include <glog/logging.h>
-#include <pybind11/embed.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/python.h>
 
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "common/metrics.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/kv_cache/kv_shard_layout.h"
+#include "core/framework/model/model_sampling_input.h"
 #include "core/framework/speculative/mtp_async_state.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/kv_shard_batch_metadata.h"
+#include "core/runtime/decode_graph_bucket.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/runtime/py_input_batch.h"
 #include "core/util/pybind_helper.h"
 #include "models/llm/py_causal_lm.h"
-#include "platform/layer_synchronizer.h"
-
-#if defined(USE_NPU)
-#include <torch_npu/csrc/core/npu/NPUStream.h>
-
-#include "core/kernels/npu/utils.h"
-#include "platform/npu/npu_layer_synchronizer.h"
-#endif
 
 namespace py = pybind11;
 
 namespace xllm {
-namespace {
-
-void register_xllm_runtime_module(py::module_& m) {
-  register_attention_metadata_views(m);
-  register_input_batch_metadata_view(m);
-  py::class_<LayerSynchronizer, std::shared_ptr<LayerSynchronizer>>(
-      m, "LayerLoadSynchronizer")
-      .def(
-          "synchronize_layer",
-          [](LayerSynchronizer& self, int64_t event_index) {
-            CHECK_GE(event_index, 0);
-            CHECK_LT(static_cast<uint64_t>(event_index), self.size());
-            return self.synchronize_layer(event_index);
-          },
-          py::call_guard<py::gil_scoped_release>())
-      .def("size", &LayerSynchronizer::size);
-
-  m.def("tp_all_reduce", [](torch::Tensor tensor) {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-    if (py_causal_lm != nullptr) {
-      py_causal_lm->tp_all_reduce(tensor);
-    }
-    return tensor;
-  });
-  m.def("tp_all_gather", [](torch::Tensor tensor, int64_t dim) {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-    if (py_causal_lm != nullptr) {
-      return py_causal_lm->tp_all_gather(tensor, dim);
-    }
-    return tensor;
-  });
-  m.def("tp_all_to_all",
-        [](const torch::Tensor& tensor, int64_t world_size) -> py::object {
-          PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-          if (py_causal_lm == nullptr) {
-            // No native group is owned by this thread. Let Python select its
-            // explicitly initialized process group without attempting an
-            // exchange.
-            return py::none();
-          }
-          return py::cast(py_causal_lm->tp_all_to_all(tensor, world_size));
-        });
-  m.def("dp_all_gather",
-        [](torch::Tensor tensor,
-           const std::vector<int32_t>& execution_token_counts) {
-          PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-          if (py_causal_lm != nullptr) {
-            return py_causal_lm->dp_all_gather(tensor, execution_token_counts);
-          }
-          return tensor;
-        });
-  m.def("moe_tp_all_reduce", [](torch::Tensor tensor) {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-    if (py_causal_lm != nullptr) {
-      py_causal_lm->moe_tp_all_reduce(tensor);
-    }
-    return tensor;
-  });
-  m.def("moe_ep_all_reduce", [](torch::Tensor tensor) {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-    if (py_causal_lm != nullptr) {
-      py_causal_lm->moe_ep_all_reduce(tensor);
-    }
-    return tensor;
-  });
-  m.def("eplb_batch_isend_irecv",
-        [](py::list operation_types, py::list tensors, py::list remote_ranks) {
-          PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-          CHECK(py_causal_lm != nullptr)
-              << "EPLB P2P transfer requires an active PyCausalLM.";
-          py_causal_lm->eplb_batch_isend_irecv(
-              operation_types, tensors, remote_ranks);
-        });
-  m.def("eplb_wait_batch_isend_irecv", []() {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-    CHECK(py_causal_lm != nullptr)
-        << "EPLB P2P transfer requires an active PyCausalLM.";
-    py_causal_lm->eplb_wait_batch_isend_irecv();
-  });
-
-#if defined(USE_NPU)
-  m.def("is_ascend_a3", &kernel::npu::is_ascend_a3);
-  py::class_<NPULayerSynchronizerImpl,
-             std::shared_ptr<NPULayerSynchronizerImpl>>(m, "LayerSynchronizer")
-      .def("record_event",
-           [](NPULayerSynchronizerImpl& self, int64_t layer_id) {
-             int32_t device_id = static_cast<int32_t>(
-                 c10_npu::getCurrentNPUStream().device_index());
-             return self.record_event(layer_id, device_id);
-           });
-#endif
-}
-
-}  // namespace
-
-PYBIND11_EMBEDDED_MODULE(xllm_runtime, m) { register_xllm_runtime_module(m); }
 
 PyExecutorImpl::PyExecutorImpl(CausalLM* model,
                                const ModelArgs& args,
@@ -165,9 +64,24 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   py::module_::import("xllm_runtime");
   py::module_ executor_module =
       py::module_::import("xllm.python.model_executor.executor");
+  py_model_output_type_ =
+      py::module_::import("xllm.python.model_executor.model_output")
+          .attr("ModelOutput");
   const bool is_spec_draft =
       options_.is_draft_engine() || (options_.enable_speculative_decode() &&
                                      options_.num_decoding_tokens() == 1);
+  const auto& raw_sizes = ExecutionConfig::get_instance().graph_capture_sizes();
+  if (!raw_sizes.empty()) {
+    const py::dict& config = py_causal_lm_->config_dict();
+    const int64_t query_width =
+        is_spec_draft ? config["draft_query_width"].cast<int64_t>()
+                      : options_.num_decoding_tokens();
+    std::vector<int32_t> capture_sizes =
+        runtime::get_decode_graph_capture_sizes(options_, query_width);
+    // Pass effective shapes through the existing model config, not a second
+    // Python implementation of query rounding / capacity normalization.
+    config["graph_capture_sizes"] = std::move(capture_sizes);
+  }
   py_executor_ = executor_module.attr("ModelExecutor")(
       py_causal_lm_->python_model(),
       py_causal_lm_->config_dict(),
@@ -182,6 +96,19 @@ PyExecutorImpl::~PyExecutorImpl() {
     PyCausalLM::set_active_instance(nullptr);
   }
   clear_python_object(py_executor_);
+  clear_python_object(py_model_output_type_);
+}
+
+bool PyExecutorImpl::supports_device_only_decode_inputs() const {
+  py::gil_scoped_acquire gil;
+  return py_executor_
+      .attr("supports_device_only_decode_inputs")(options_.block_size())
+      .cast<bool>();
+}
+
+void PyExecutorImpl::set_device_only_decode_inputs(bool enabled) {
+  py::gil_scoped_acquire gil;
+  py_executor_.attr("set_device_only_decode_inputs")(enabled);
 }
 
 ForwardInput PyExecutorImpl::prepare_inputs(Batch& batch) {
@@ -262,6 +189,8 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
       attn_metadata, params, args_.dummy_token_count()));
   py::object py_input_batch_metadata =
       py::cast(PyInputBatchMetadataView(params));
+  py::object sampling_input =
+      params.sampling.has_value() ? py::cast(*params.sampling) : py::none();
   py::object input_embedding =
       optional_tensor(params.embedding.input_embedding);
   torch::Tensor execution_tokens =
@@ -304,29 +233,53 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   py::object eplb_decode_token_mask =
       optional_tensor(params.expert.eplb_decode_token_mask);
 
-  py::object hidden_obj =
-      py_executor_.attr("execute")(execution_tokens,
-                                   positions_arg,
-                                   py_metadata,
-                                   input_embedding,
-                                   py_sync,
-                                   expert_load_data,
-                                   eplb_decode_token_mask,
-                                   params.meta.is_graph_warmup,
-                                   py_input_batch_metadata,
-                                   py_load_sync,
-                                   params.parallel.layers_per_event,
-                                   params.parallel.draft_load_event_index,
-                                   multimodal_inputs);
-  if (py::isinstance<py::tuple>(hidden_obj)) {
-    py::tuple output = hidden_obj.cast<py::tuple>();
+  py::object py_output = py_executor_.attr("execute")(
+      execution_tokens,
+      positions_arg,
+      py_metadata,
+      input_embedding,
+      py_sync,
+      expert_load_data,
+      eplb_decode_token_mask,
+      params.meta.is_graph_warmup,
+      py_input_batch_metadata,
+      py_load_sync,
+      params.parallel.layers_per_event,
+      params.parallel.draft_load_event_index,
+      multimodal_inputs,
+      py::arg("sampling_input") = sampling_input,
+      py::arg("mtp_draft_step") = params.meta.mtp_draft_step);
+  if (py::isinstance(py_output, py_model_output_type_)) {
+    ModelOutput output;
+    auto tensor = [&](const char* name) {
+      py::object value = py_output.attr(name);
+      return value.is_none() ? torch::Tensor() : value.cast<torch::Tensor>();
+    };
+    output.hidden_states = tensor("hidden_states");
+    output.residual = tensor("residual");
+    output.aux_hidden_states = tensor("aux_hidden_states");
+    py::object proposal = py_output.attr("draft_proposal");
+    if (!proposal.is_none()) {
+      torch::Tensor tokens = proposal.attr("token_ids").cast<torch::Tensor>();
+      py::object probabilities = proposal.attr("draft_probs");
+      output.draft_proposal.emplace(
+          std::move(tokens),
+          probabilities.is_none()
+              ? std::nullopt
+              : std::make_optional(probabilities.cast<torch::Tensor>()));
+    }
+    output.draft_confidence_probs = tensor("draft_confidence_probs");
+    return output;
+  }
+  if (py::isinstance<py::tuple>(py_output)) {
+    py::tuple output = py_output.cast<py::tuple>();
     CHECK_EQ(output.size(), 2) << "Python model tuple output must be "
                                   "(hidden_states, aux_hidden_states)";
     return ModelOutput(output[0].cast<torch::Tensor>(),
                        torch::Tensor(),
                        output[1].cast<torch::Tensor>());
   }
-  return ModelOutput(hidden_obj.cast<torch::Tensor>());
+  return ModelOutput(py_output.cast<torch::Tensor>());
 }
 
 }  // namespace xllm

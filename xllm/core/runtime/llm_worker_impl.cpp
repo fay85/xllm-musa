@@ -16,6 +16,7 @@ limitations under the License.
 #include "llm_worker_impl.h"
 
 #include <c10/core/DeviceGuard.h>
+#include <folly/ScopeGuard.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
@@ -37,13 +38,13 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
-#if defined(USE_CUDA) || defined(USE_ILU) || defined(USE_MUSA)
+#if defined(USE_CUDA) || defined(USE_ILU)
 #include "layers/cuda/flashinfer_workspace.h"
 #endif
 #include "models/model_registry.h"
 #include "runtime/params_utils.h"
-#include "runtime/speculative_worker_utils.h"
 #include "util/env_var.h"
+#include "util/scope_guard.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
 
@@ -68,7 +69,7 @@ LLMWorkerImpl::LLMWorkerImpl(const ParallelArgs& parallel_args,
                              const runtime::Options& options)
     : WorkerImpl(parallel_args, device, options) {
   device_.set_device();
-#if defined(USE_CUDA) || defined(USE_MUSA)
+#if defined(USE_CUDA)
   const auto& model_config = ModelConfig::get_instance();
   if (!ModelConfig::is_python_model_impl(model_config.model_impl())) {
     threadpool_.schedule([this]() mutable {
@@ -102,7 +103,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
          "layers.";
 #endif
 
-#if defined(USE_CUDA) || defined(USE_MUSA)
+#if defined(USE_CUDA)
   // Ensure FlashinferWorkspace is initialized on the calling thread before
   // constructing model layers. When called synchronously from
   // SpeculativeWorkerImpl (e.g. MTP target/draft setup), init_model runs on
@@ -255,27 +256,134 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   const std::vector<std::string> canonical_request_ids =
       canonical_transfer_request_ids(input.transfer_kv_infos);
   std::vector<std::string> failed_request_ids;
+  std::vector<std::string> unsafe_request_ids;
   bool kv_push_waited = false;
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+  std::shared_ptr<KVPushSynchronizerImpl> layer_synchronizer;
+#endif
+
+  std::unique_ptr<Stream> push_stream;
+  bool push_aborted = false;
+  // As in VLM, keep the producer stream alive and drain it before abort wakes
+  // a sender waiting for layer events. Install cleanup before starting PUSH.
+  auto abort_push = [&]() {
+    if (push_aborted) {
+      return;
+    }
+    push_aborted = true;
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+    if (layer_synchronizer != nullptr) {
+      CHECK_EQ(push_stream->synchronize(), 0);
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
+      // DCU's existing synchronizer has no abort hook; retain its wait policy.
+      layer_synchronizer->abort();
+#endif
+    }
+#endif
+  };
+  auto fail_aborted_push = [&]() {
+    abort_push();
+    if (options_.kv_cache_transfer_mode() == "PUSH" &&
+        !canonical_request_ids.empty()) {
+      KVTransferTaskResult result;
+      result.request_ids = canonical_request_ids;
+      result.error_code = KVTransferErrorCode::FAILED;
+      kv_transfers.add(folly::makeSemiFuture(std::vector<KVTransferTaskResult>{
+                           std::move(result)}),
+                       canonical_request_ids);
+    }
+  };
+  ScopeGuard push_guard([&]() {
+    if (!kv_push_waited) {
+      abort_push();
+      // Drain real writes without entering collectives during unwinding.
+      kv_transfers.wait();
+    }
+  });
 
   if (options_.kv_cache_transfer_mode() == "PUSH" &&
       !input.transfer_kv_infos.empty()) {
+    push_stream = device_.current_stream();
 #if defined(USE_NPU)
-    std::shared_ptr<NPULayerSynchronizerImpl> layer_synchronizer =
-        std::make_shared<NPULayerSynchronizerImpl>(
-            context_.get_model_args().n_layers());
+    layer_synchronizer = std::make_shared<NPULayerSynchronizerImpl>(
+        context_.get_model_args().n_layers());
 #elif defined(USE_MLU)
-    std::shared_ptr<MLULayerSynchronizerImpl> layer_synchronizer =
-        std::make_shared<MLULayerSynchronizerImpl>(
-            context_.get_model_args().n_layers());
+    layer_synchronizer = std::make_shared<MLULayerSynchronizerImpl>(
+        context_.get_model_args().n_layers());
 #elif defined(USE_DCU)
-    std::shared_ptr<DCULayerSynchronizerImpl> layer_synchronizer =
-        std::make_shared<DCULayerSynchronizerImpl>(
-            context_.get_model_args().n_layers());
+    layer_synchronizer = std::make_shared<DCULayerSynchronizerImpl>(
+        context_.get_model_args().n_layers());
+#elif defined(USE_MUSA)
+    layer_synchronizer = std::make_shared<MUSALayerSynchronizer>(
+        context_.get_model_args().n_layers());
 #endif
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
     const_cast<ModelInputParams*>(&(input.input_params))
         ->parallel.layer_synchronizer = layer_synchronizer;
 
+#endif
+  }
+  // call model executor forward to get hidden states
+  const ModelInputParams* forward_params = &input.input_params;
+  std::optional<ModelInputParams> prefill_params;
+  std::unique_ptr<Stream> prefill_stream;
+  if (prefill_layerwise_kv_cache_ != nullptr) {
+    // One batch-sized copy per prefill step lets the two fields below be
+    // overridden without mutating the caller's params for the duration of the
+    // forward; begin() itself takes the params by const reference.
+    prefill_params.emplace(input.input_params);
+    ModelInputParams& model_params = *prefill_params;
+    prefill_stream = device_.current_stream();
+    // Keep the Stream wrapper alive across model forward; the manager only
+    // borrows it while the current batch runs.
+    if (!prefill_layerwise_kv_cache_->begin(
+            model_params,
+            options_.block_size(),
+            prefill_stream.get(),
+            /*expect_push=*/!input.transfer_kv_infos.empty(),
+            context_.get_parallel_args().tp_cp_group_)) {
+      LOG(ERROR) << "Failed to prepare prefill layerwise KV, batch_id="
+                 << model_params.meta.batch_id;
+      return make_failed_output(model_params.embedding.request_ids, {});
+    }
+    model_params.parallel.layers_per_event = 1;
+    model_params.parallel.layer_wise_load_synchronizer =
+        prefill_layerwise_kv_cache_;
+    forward_params = &model_params;
+  }
+  auto abort_prefill = folly::makeGuard([&]() {
+    if (prefill_layerwise_kv_cache_ == nullptr) {
+      return;
+    }
+#if defined(USE_NPU) || defined(USE_MLU)
+    if (layer_synchronizer != nullptr) {
+      layer_synchronizer->abort();
+    }
+#endif
+    // Preserve the original exception while cancelling readers waiting for
+    // missing compute events and draining the owner before stack unwinding.
+    prefill_layerwise_kv_cache_->abort();
+  });
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+  // Begin the cache batch before any PUSH completion can arrive. In particular,
+  // invalid prefill metadata must fail without leaving a sender waiting for
+  // computation events from a forward that will never execute.
+  if (layer_synchronizer != nullptr) {
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
+    // Preserve the cancellation hook that releases senders waiting for a
+    // layer event when the completion object drains after an exception.
+    kv_transfers.add(
+        kv_cache_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
+                                                 context_.get_parallel_args(),
+                                                 layer_synchronizer,
+                                                 is_spec_draft_),
+        canonical_request_ids,
+        [layer_synchronizer] { layer_synchronizer->abort(); });
+#else
     kv_transfers.add(
         kv_cache_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                                  context_.get_parallel_args(),
@@ -284,17 +392,20 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
         canonical_request_ids);
 #endif
   }
+#endif
   auto wait_kv_push = [&]() {
     if (kv_push_waited) {
       return;
     }
-    failed_request_ids =
+    KvPushFailureIds failures =
         finalize_kv_push_failures(kv_transfers,
                                   input.transfer_kv_infos,
                                   options_.kv_cache_transfer_mode(),
                                   options_.instance_role(),
                                   context_.get_parallel_args(),
                                   device_);
+    failed_request_ids = std::move(failures.failed_request_ids);
+    unsafe_request_ids = std::move(failures.unsafe_request_ids);
     kv_push_waited = true;
   };
   const bool empty_shard =
@@ -316,65 +427,34 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   if (eplb_executor_ != nullptr) {
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }
-
-  // call model executor forward to get hidden states
   auto model_output = model_executor_->forward(
-      input.token_ids, input.positions, kv_caches_, input.input_params);
+      input.token_ids, input.positions, kv_caches_, *forward_params);
+  if (prefill_layerwise_kv_cache_ != nullptr) {
+#if defined(USE_NPU) || defined(USE_MLU)
+    if (!model_output.hidden_states.defined() &&
+        !model_output.draft_proposal.has_value() &&
+        layer_synchronizer != nullptr) {
+      layer_synchronizer->abort();
+    }
+#endif
+    CHECK(prefill_layerwise_kv_cache_->finish())
+        << "Prefill layerwise KV execution/save/PUSH failed; shared cache "
+           "buffers cannot be reused, batch_id="
+        << input.input_params.meta.batch_id;
+  }
+  abort_prefill.dismiss();
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
-  if (!model_output.hidden_states.defined()) {
+  if (!model_output.hidden_states.defined() &&
+      !model_output.draft_proposal.has_value()) {
+    fail_aborted_push();
     wait_kv_push();
     if (!failed_request_ids.empty()) {
-      return make_failed_output(std::move(failed_request_ids));
+      return make_failed_output(std::move(failed_request_ids),
+                                std::move(unsafe_request_ids));
     }
     return std::nullopt;
-  }
-
-  torch::Tensor logits;
-  torch::Tensor lm_head_selected_token_idxes;
-  torch::Tensor selected_hidden;
-  if (sampling_params.selected_token_idxes.defined()) {
-    torch::Tensor selected_token_idxes = choose_lm_head_selected_token_idxes(
-        sampling_params.selected_token_idxes,
-        input.input_params,
-        context_.get_parallel_args(),
-        model_output.hidden_states.size(0),
-        model_output.hidden_states.device());
-    if (model_output.hidden_states.defined() &&
-        selected_token_idxes.device() != model_output.hidden_states.device()) {
-      selected_token_idxes = selected_token_idxes
-                                 .to(model_output.hidden_states.device(),
-                                     /*non_blocking=*/false)
-                                 .contiguous();
-    }
-    lm_head_selected_token_idxes = selected_token_idxes;
-    const bool need_selected_hidden =
-        input.return_selected_hidden ||
-        (options_.cp_size() > 1 && options_.enable_speculative_decode());
-    if (need_selected_hidden) {
-      // Emit both selected hidden and logits from a single lm_head pass so the
-      // ConfidenceHead and CP speculative paths can consume hidden without a
-      // second projection.
-      logits = model_->logits(
-          model_output.hidden_states, selected_token_idxes, selected_hidden);
-      if (!selected_hidden.defined() && model_output.hidden_states.defined()) {
-        // ATB lm_head backend does not expose a second output tensor
-        // (LmHeadParam::outputHidden is false), so we surface the hidden here.
-        // selected_hidden must align row-for-row with `logits`, which is
-        // produced in selected_token_idxes order. index_select reproduces that
-        // order for any selection. We deliberately do NOT alias the full
-        // hidden_states on a numel match: equal row count does not imply the
-        // idxes are the identity permutation, and a full-but-reordered
-        // selection would silently misalign hidden against logits. The gather
-        // is one [num_selected, hidden] copy per decode step (not per layer),
-        // negligible next to the forward.
-        selected_hidden = model_output.hidden_states.index_select(
-            /*dim=*/0, selected_token_idxes.to(torch::kLong));
-      }
-    } else {
-      logits = model_->logits(model_output.hidden_states, selected_token_idxes);
-    }
   }
 
   ForwardOutput output;
@@ -384,116 +464,152 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     output.prepared_token = eplb_executor_->consume_ready_prepare_token();
   }
 
-  if (!enable_schedule_overlap() && !driver_ && !dp_driver_ &&
-      !options_.enable_speculative_decode()) {
-    MULTI_MODEL_STEP_UNLOCK();
-    if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
-      wait_kv_push();
-      return make_non_driver_forward_output(ForwardOutput{},
-                                            std::move(failed_request_ids),
-                                            /*eplb_enabled=*/false);
-    }
-    int ret = device_.synchronize_default_stream();
-    CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
-    wait_kv_push();
-    return make_non_driver_forward_output(std::move(output),
-                                          std::move(failed_request_ids),
-                                          eplb_executor_ != nullptr);
-  }
-
-  // driver prepare model output
-  if (sampling_params.selected_token_idxes.defined()) {
-    output.logits = logits;
-    output.selected_hidden = selected_hidden;
-    output.do_sample = sampling_params.do_sample;
-    output.logprobs = sampling_params.logprobs;
-    output.max_top_logprobs = sampling_params.max_top_logprobs;
-    if (!input.skip_sampling_for_logits_only) {
-      auto sample_output = sampler_->forward(logits, sampling_params);
-      // Stochastic sampling under schedule overlap needs a CP-wide
-      // consensus: the overlapped decode replacement
-      // (update_input_by_last_step_output) resolves every rank's negative
-      // placeholders against its own rank-local sample, so all ranks of the
-      // plane must derive the same tokens. Greedy argmax over the
-      // CP-replicated logits is deterministic, but random_sample draws from
-      // the per-process default RNG, which is only seeded identically at
-      // init -- nothing keeps the generators in lockstep afterwards -- so
-      // unify stochastic batches with a root-0 broadcast, mirroring
-      // enable_spec_token_broadcast and DFlash2's noise consensus. The
-      // composition lands on the cohort's dp_driver, the worker whose
-      // output the engine collects. Requiring overlap is what makes the
-      // collective safe: without it only driver ranks sample.
-      //
-      // The tp axis runs where the backend publishes a tp group; the NPU ATB
-      // path builds only the cp group when cp_size > 1 (tp_group_ stays
-      // nullptr), so there the cp-axis broadcast is the operative consensus.
-      // What must never happen is entering this block with no usable group
-      // at all -- that would silently skip every axis -- so fail loudly
-      // instead of degrading. (Deliberately NOT the peers' tp && cp
-      // conjunction from mtp_worker_impl/dflash_worker_impl: under ATB both
-      // process_group_ and tp_group_ are nullptr, and that branch would
-      // broadcast on a null sampling group, skipping the cp axis too.)
-      if (enable_schedule_overlap() && options_.cp_size() > 1 &&
-          !options_.enable_speculative_decode() &&
-          !sampling_params.all_greedy_sample) {
-        CHECK(parallel_args_.tp_group_ != nullptr ||
-              parallel_args_.cp_group_ != nullptr)
-            << "cp_size=" << options_.cp_size()
-            << " but no tp/cp broadcast group is available for the "
-               "schedule-overlap token consensus";
-        speculative_worker::broadcast_tokens_in_group(sample_output.next_tokens,
-                                                      parallel_args_.tp_group_);
-        // Only broadcast the CP axis when it is a genuinely orthogonal
-        // group: backends that publish a single process group alias
-        // cp_group_ to tp_group_, and a second broadcast over the same
-        // group would be a redundant collective per decode step. Mirrors
-        // broadcast_spec_tokens' guard in mtp_worker_impl.
-        if (parallel_args_.cp_group_ != parallel_args_.tp_group_) {
-          speculative_worker::broadcast_tokens_in_group(
-              sample_output.next_tokens, parallel_args_.cp_group_);
+  if (model_output.draft_proposal.has_value()) {
+    output.draft_proposal = std::move(model_output.draft_proposal);
+    output.draft_confidence_probs =
+        std::move(model_output.draft_confidence_probs);
+  } else {
+    torch::Tensor logits;
+    torch::Tensor lm_head_selected_token_idxes;
+    torch::Tensor selected_hidden;
+    if (sampling_params.selected_token_idxes.defined()) {
+      torch::Tensor selected_token_idxes = choose_lm_head_selected_token_idxes(
+          sampling_params.selected_token_idxes,
+          input.input_params,
+          context_.get_parallel_args(),
+          model_output.hidden_states.size(0),
+          model_output.hidden_states.device());
+      if (model_output.hidden_states.defined() &&
+          selected_token_idxes.device() !=
+              model_output.hidden_states.device()) {
+        selected_token_idxes = selected_token_idxes
+                                   .to(model_output.hidden_states.device(),
+                                       /*non_blocking=*/false)
+                                   .contiguous();
+      }
+      lm_head_selected_token_idxes = selected_token_idxes;
+      const bool need_selected_hidden =
+          input.return_selected_hidden ||
+          (options_.cp_size() > 1 && options_.enable_speculative_decode() &&
+           !model_output.aux_hidden_states.defined());
+      if (need_selected_hidden) {
+        // Emit both selected hidden and logits from a single lm_head pass so
+        // the ConfidenceHead and CP speculative paths can consume hidden
+        // without a second projection.
+        logits = model_->logits(
+            model_output.hidden_states, selected_token_idxes, selected_hidden);
+        if (!selected_hidden.defined() &&
+            model_output.hidden_states.defined()) {
+          // ATB lm_head backend does not expose a second output tensor
+          // (LmHeadParam::outputHidden is false), so we surface the hidden
+          // here. selected_hidden must align row-for-row with `logits`, which
+          // is produced in selected_token_idxes order. index_select reproduces
+          // that order for any selection. We deliberately do NOT alias the full
+          // hidden_states on a numel match: equal row count does not imply the
+          // idxes are the identity permutation, and a full-but-reordered
+          // selection would silently misalign hidden against logits. The gather
+          // is one [num_selected, hidden] copy per decode step (not per layer),
+          // negligible next to the forward.
+          selected_hidden = model_output.hidden_states.index_select(
+              /*dim=*/0, selected_token_idxes.to(torch::kLong));
         }
-      }
-      output.filter_bitmask_applied_to_logits =
-          sampling_params.filter_bitmask.defined();
-
-      // beam search kernel
-      BeamSearchOutput beam_search_output;
-      if (sampling_params.use_beam_search &&
-          sampling_params.acc_logprob.defined() &&
-          sampling_params.acc_logprob.numel() > 0) {
-        beam_search_output =
-            beam_searcher_->forward(sampling_params.acc_logprob,
-                                    sample_output.top_tokens,
-                                    sample_output.top_logprobs);
-      }
-
-      // set sample output to output
-      output.sample_output = sample_output;
-      // set beam search output to output
-      output.beam_search_output = beam_search_output;
-    }
-  }
-
-  if (options_.enable_speculative_decode()) {
-    torch::Tensor embeddings;
-    if (model_output.aux_hidden_states.defined()) {
-      embeddings = model_output.aux_hidden_states;
-    } else {
-      embeddings = model_output.hidden_states;
-    }
-    if (!input.input_params.meta.batch_forward_type.is_decode() &&
-        !is_spec_draft_) {
-      // Target prefill: keep full embeddings (global-real under model-side CP).
-      output.sample_output.embeddings = embeddings;
-    } else if (sampling_params.selected_token_idxes.defined()) {
-      if (options_.cp_size() > 1) {
-        CHECK(selected_hidden.defined())
-            << "selected_hidden must be defined when "
-               "selected_token_idxes is defined.";
-        output.sample_output.embeddings = selected_hidden;
       } else {
-        output.sample_output.embeddings = embeddings.index_select(
-            /*dim=*/0, lm_head_selected_token_idxes);
+        logits =
+            model_->logits(model_output.hidden_states, selected_token_idxes);
+      }
+    }
+
+    if (!enable_schedule_overlap() && !driver_ && !dp_driver_ &&
+        !options_.enable_speculative_decode()) {
+      MULTI_MODEL_STEP_UNLOCK();
+      if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
+        wait_kv_push();
+        return make_non_driver_forward_output(ForwardOutput{},
+                                              std::move(failed_request_ids),
+                                              std::move(unsafe_request_ids),
+                                              /*eplb_enabled=*/false);
+      }
+      int ret = device_.synchronize_default_stream();
+      CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+      wait_kv_push();
+      return make_non_driver_forward_output(std::move(output),
+                                            std::move(failed_request_ids),
+                                            std::move(unsafe_request_ids),
+                                            eplb_executor_ != nullptr);
+    }
+
+    // driver prepare model output
+    if (sampling_params.selected_token_idxes.defined()) {
+      output.selected_hidden = selected_hidden;
+      output.do_sample = sampling_params.do_sample;
+      output.logprobs = sampling_params.logprobs;
+      output.max_top_logprobs = sampling_params.max_top_logprobs;
+      if (!input.skip_sampling_for_logits_only) {
+        auto sample_output = sampler_->forward(logits, sampling_params);
+        synchronize_sampled_tokens_for_schedule_overlap(
+            sample_output.next_tokens, sampling_params);
+        output.filter_bitmask_applied_to_logits =
+            sampling_params.filter_bitmask.defined();
+        output.filter_mask_applied_to_logits =
+            !sampling_params.filter_bitmask.defined() &&
+            sampling_params.filter_mask.defined();
+
+        // beam search kernel
+        BeamSearchOutput beam_search_output;
+        if (sampling_params.use_beam_search &&
+            sampling_params.acc_logprob.defined() &&
+            sampling_params.acc_logprob.numel() > 0) {
+          beam_search_output =
+              beam_searcher_->forward(sampling_params.acc_logprob,
+                                      sample_output.top_tokens,
+                                      sample_output.top_logprobs);
+        }
+
+        // set sample output to output
+        output.sample_output = sample_output;
+        // set beam search output to output
+        output.beam_search_output = beam_search_output;
+      }
+      output.logits = logits;
+    }
+
+    if (options_.enable_speculative_decode()) {
+      torch::Tensor embeddings;
+      if (model_output.aux_hidden_states.defined()) {
+        embeddings = model_output.aux_hidden_states;
+      } else {
+        embeddings = model_output.hidden_states;
+      }
+      if (!input.input_params.meta.batch_forward_type.is_decode() &&
+          !is_spec_draft_) {
+        // Target prefill: keep full embeddings (global-real under model-side
+        // CP).
+        output.sample_output.embeddings = embeddings;
+      } else if (sampling_params.selected_token_idxes.defined()) {
+        if (options_.cp_size() > 1 &&
+            !model_output.aux_hidden_states.defined()) {
+          // CP speculative decode without aux capture (e.g. the MTP draft,
+          // which feeds these embeddings back as its input_embedding): reuse
+          // the lm_head's selected hidden rows.
+          CHECK(selected_hidden.defined())
+              << "selected_hidden must be defined when "
+                 "selected_token_idxes is defined.";
+          output.sample_output.embeddings = selected_hidden;
+        } else {
+          // Aux-hidden-capture algorithms (DFlash/DFlash2/Eagle3/DSpark)
+          // consume the captured columns from the aux embeddings, so select
+          // their rows from that tensor. selected_hidden is not the fallback
+          // here: need_selected_hidden above excludes the aux path (its CP
+          // branch requires !aux_hidden_states.defined()), so unless a caller
+          // separately requested return_selected_hidden the lm_head pass
+          // never produced it -- and even then it would carry the hidden rows
+          // only, without the captured aux columns the draft consumes. Under
+          // CP the decode batch runs without a cp_context (EagerRunner only
+          // builds one for prefill batches), so the rows are already
+          // global-ordered and the selection matches the non-CP path.
+          output.sample_output.embeddings = embeddings.index_select(
+              /*dim=*/0, lm_head_selected_token_idxes);
+        }
       }
     }
   }
@@ -507,6 +623,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
     wait_kv_push();
     output.failed_request_ids = std::move(failed_request_ids);
+    output.unsafe_request_ids = std::move(unsafe_request_ids);
     output.retained_inputs.emplace_back(std::make_shared<ForwardInput>(input));
     if (enable_schedule_overlap() && record_ready_event) {
       output.ready_event = record_current_stream_event(device_);
@@ -520,6 +637,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 
   wait_kv_push();
   output.failed_request_ids = std::move(failed_request_ids);
+  output.unsafe_request_ids = std::move(unsafe_request_ids);
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
   if (should_sync_default_stream) {

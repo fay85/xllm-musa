@@ -50,6 +50,12 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `use_audio_in_video` | `bool` | `false` | 输入为视频时，是否同时解码音频和视频。 |
 | `use_cpp_chat_template` | `bool` | `true` | 对支持的模型使用原生 C++ chat template，例如 `deepseek_v32`、`deepseek_v4`；设为 `false` 可回退到 Jinja 以便调试。 |
 
+## MultimodalConfig
+
+| 参数 | 类型 | 默认值 | 说明 |
+|:-----|:-----|:-------|:-----|
+| `max_vit_attention_units_per_chunk` | `int32` | `0` | NPU Qwen2-VL、Qwen2.5-VL、Qwen3-VL 和 Qwen3.5 VL（dense 和 MoE）每次视觉编码分块的完整空间 attention unit 数上限。一张图片为一个 unit，视频按 grid 时间维计数。分块保留各 unit 的注意力边界和输出顺序，包括 DeepStack 特征。小于等于 `0` 时不分块。该参数限制 unit 数而非 patch 数，单个较大的空间 unit 保持完整。离线 Python `LLM(...)`、`VLM(...)` 同样支持，并传递给子 worker。 |
+
 ## LoadConfig
 
 | 参数名称 | 类型 | 默认值 | 参数含义 |
@@ -109,6 +115,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `max_seqs_per_batch` | `int32` | `200` | 每个 batch 可处理的最大 sequence 数。 |
 | `enable_schedule_overlap` | `bool` | `false` | 是否启用 schedule overlap（异步调度）；详见 [异步调度](/zh/features/async_schedule/)。 |
 | `prefill_scheduling_memory_usage_threshold` | `double` | `0.95` | prefill 调度时的内存使用阈值。 |
+| `decode_reserved_tokens_per_request` | `int32` | `512` | 仅 PD decode 生效。准入新请求或恢复被抢占请求时，为每个已准入的 decode 请求预留的后续生成 token 数；0 表示不预留。不计入线性状态和 embedding slot。 |
 | `enable_chunked_prefill` | `bool` | `true` | 是否启用 chunked prefill。 |
 | `max_tokens_per_chunk_for_prefill` | `int32` | `-1` | prefill 阶段每个 chunk 的最大 token 数；`-1` 表示使用默认策略。 |
 | `chunked_match_frequency` | `int32` | `2` | sequence prefix cache 匹配频率。 |
@@ -159,9 +166,10 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `node_rank` | `int32` | `0` | 当前节点 rank。 |
 | `etcd_addr` | `string` | `""` | 保存实例元信息的 etcd 地址。 |
 | `etcd_namespace` | `string` | `""` | xLLM etcd key 使用的可选 namespace 前缀，例如 `prod-a`。 |
+| `control_plane_shard_id` | `string` | `"default"` | ModelPool/租户配额使用的静态 xllm-service 控制面分片 id。`default` 保留旧的 master key。必须是 1-64 个 ASCII 字母、数字、`.`、`_` 或 `-`。 |
 | `enable_service_routing` | `bool` | `false` | 是否启用 xLLM service routing。 |
-| `heart_beat_interval` | `double` | `0.5` | 心跳间隔。 |
-| `etcd_ttl` | `int32` | `3` | etcd key 的 TTL。 |
+| `heart_beat_interval` | `double` | `0.5` | 心跳和成员性对账周期（秒）；Service routing 要求处于 `(0, etcd_ttl / 3]`。 |
+| `etcd_ttl` | `int32` | `15` | Engine 成员租约 TTL（秒）。权威成员性丢失会触发 fail-stop，因此 Service routing 要求至少 15 秒。 |
 
 ## DisaggPDConfig
 
@@ -213,6 +221,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
 | `enable_graph` | `bool` | `false` | 是否在 decode 阶段启用图执行以降低 kernel launch 开销和设备空闲时间；支持 CUDA Graph、ACL Graph（NPU）、MLU Graph 和 DCU Graph，详见 [图执行](/zh/features/graph_mode/)。 |
+| `enable_static_kernel` | `bool` | `false` | 在启动校准期间采集算子参数，编译并加载 CANN Static Kernel，然后执行图捕获。仅支持 NPU Python 执行器（`--model_impl=python`）；要求 CANN 提供静态编译和自定义路径重新选核接口。详见 [Static Kernel](/zh/features/static_kernel/)。 |
+| `static_kernel_cache_dir` | `string` | `""` | 私有 Static Kernel 缓存目录；空值使用 `$XDG_CACHE_HOME/xllm/static_kernel`，未设置该环境变量时使用 `~/.cache/xllm/static_kernel`。缓存需与当前模型布局、并行配置和编译环境匹配。 |
 | `enable_graph_double_buffer` | `bool` | `true` | 是否为 NPU schedule-overlap decode 启用双缓冲 ACL graph 持久化参数与 graph 实例。 |
 | `enable_graph_mode_decode_no_padding` | `bool` | `false` | decode 阶段是否按实际 `num_tokens` 捕获 graph，而不是按 padding 后 shape 捕获。 |
 | `enable_prefill_piecewise_graph` | `bool` | `false` | 是否在 prefill 阶段启用 piecewise CUDA graph；attention 使用 eager 模式，其他操作捕获进 CUDA graph。 |
@@ -225,7 +235,17 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `output_shm_size` | `uint64` | `128` | 输出共享内存大小，默认 128MB。 |
 | `random_seed` | `int32` | `-1` | 随机数生成器 seed；`-1` 表示不固定 seed。 |
 
+### NPU Static Kernel 环境变量
+
+| 环境变量 | 默认值 | 含义 |
+|:---------|:-------|:-----|
+| `XLLM_STATIC_KERNEL_BLACKLIST` | 空 | 以逗号分隔需要排除静态编译的 **CANN OpType**，例如 `export XLLM_STATIC_KERNEL_BLACKLIST="MatMulV2,Cast"`。名称区分大小写，不是 PyTorch 函数名或 `aclnn*` 接口名；忽略空项并去重。仅排除静态编译，算子仍正常执行；修改后重启生效，所有 worker 应保持一致。不支持黑名单文件路径配置。 |
+
 ## KernelConfig
+
+支持的 NPU Python DeepSeek-V4/V4.1 MoE 路径默认执行共享专家 overlap，无需启动开关。
+V4.1 W8A8 MC2 decode 按 routed 阶段安排共享专家的量化、Gate-Up、激活和 Down；
+其他支持路径使用 start/done event 同步。MX 格式及非 NPU 设备保持串行执行。
 
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
@@ -242,7 +262,6 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `enable_dsa_cp` | `bool` | `false` | 为 NPU 上的 Python DeepSeek-V4.1 主模型启用 DSA query 并行。Prefill、chunked-prefill、prefill/decode 混合批次和 decode 均在现有 TP 组内切分 query，保留完整 KV，并通过 all-to-all 恢复本 rank 的 TP heads。Decode DSA CP 支持 ACL 图，回放时使用实时设备 KV 长度。要求 `cp_size=1`；TP=1 时无操作。 |
 
 使用 `--enable_dsa_cp=true`，也可在配置 JSON 中设置 `"enable_dsa_cp": true`。
-该独立开关对应 vLLM Ascend 的 `additional_config.enable_dsa_cp`；
 `cp_size` 继续配置另一套 PCP 拓扑。TP > 1 时，复制 Q-B 和 attention sink
 权重会增加权重显存占用。
 DeepSeek-V4.1 的另一套 PCP 路径（`cp_size>1`）目前尚未支持。
@@ -265,7 +284,7 @@ DeepSeek-V4.1 的另一套 PCP 路径（`cp_size>1`）目前尚未支持。
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
-| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
+| `dit_vae_image_size` | `int64` | `1048576` | 条件图目标像素面积，支持 Qwen-Image-Edit-Plus 和 Qwen-Image-2.1。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | sparse attention 稀疏度，取值 `[0.0, 1.0)`；`0.0` 表示 dense attention，`0.5` 表示丢弃 50% 的 block。 |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | block-wise mask 生成时 sparse attention 的 pooling 窗口大小。 |

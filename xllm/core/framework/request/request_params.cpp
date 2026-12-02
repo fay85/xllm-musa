@@ -14,19 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "request_params.h"
+#include "core/framework/request/request_params.h"
 
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <cmath>
+#include <string>
 #include <type_traits>
+#include <unordered_set>
+#include <utility>
 
 #include "core/common/global_flags.h"
 #include "core/common/instance_name.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/multimodal/mm_codec.h"
+#include "core/framework/request/request.h"
 #include "core/util/uuid.h"
-#include "request.h"
 // Pulls in RequestSamplingParam and SchedulerParam definitions for the
 // projection helpers below.
-#include "request_state.h"
+#include "core/framework/request/request_state.h"
 
 namespace xllm {
 namespace {
@@ -133,6 +141,14 @@ std::vector<JsonTool> handle_tools(
 RequestParams::RequestParams(const proto::CompletionRequest& request,
                              const std::string& x_rid,
                              const std::string& x_rtime) {
+  if (request.has_routing()) {
+    decode_address = request.routing().decode_name();
+  }
+  if (request.has_multimodal_prompt()) {
+    multimodal_prompt = std::make_shared<PreparedMultimodalInput>();
+    typed_input_status = decode_prepared_multimodal_input(
+        request.multimodal_prompt(), *multimodal_prompt);
+  }
   request_id = generate_completion_request_id();
   x_request_id = x_rid;
   x_request_time = x_rtime;
@@ -207,9 +223,16 @@ RequestParams::RequestParams(const proto::CompletionRequest& request,
   if (request.has_top_k()) {
     top_k = request.top_k();
   }
-  if (request.has_logprobs()) {
+  completion_logprobs_requested = request.has_logprobs();
+  if (completion_logprobs_requested) {
     logprobs = true;
     top_logprobs = request.logprobs();
+  }
+  if (request.logprob_token_ids_size() > 0) {
+    logprob_token_ids.assign(request.logprob_token_ids().begin(),
+                             request.logprob_token_ids().end());
+    logprobs = true;
+    top_logprobs = static_cast<int64_t>(logprob_token_ids.size());
   }
   if (request.has_skip_special_tokens()) {
     skip_special_tokens = request.skip_special_tokens();
@@ -229,6 +252,7 @@ RequestParams::RequestParams(const proto::CompletionRequest& request,
                                           request.stop_token_ids().end());
   }
   if (request.has_stream()) {
+    completion_stream_requested = request.stream();
     const size_t best_of_value = best_of.value_or(n);
     if (request.stream() && best_of_value == n) {
       streaming = true;
@@ -324,19 +348,76 @@ std::vector<xllm::JsonTool> parse_tools_from_proto(
   return tools;
 }
 
+// Protobuf Struct stores all numbers as doubles. Preserve integer schema bounds
+// for compilers that distinguish integer literals from floating-point literals.
+void normalize_schema_numbers(nlohmann::json& value) {
+  if (value.is_number_float()) {
+    const double number = value.get<double>();
+    constexpr double kMaxExactInteger = 9007199254740992.0;
+    if (std::isfinite(number) && number == std::trunc(number) &&
+        std::abs(number) <= kMaxExactInteger) {
+      value = static_cast<int64_t>(number);
+    }
+  } else if (value.is_structured()) {
+    for (auto& child : value) {
+      normalize_schema_numbers(child);
+    }
+  }
+}
+
 template <typename ChatRequest>
 void init_from_chat_request(RequestParams& params, const ChatRequest& request) {
   if constexpr (std::is_same_v<ChatRequest, proto::ChatRequest>) {
     if (request.has_response_format()) {
       const std::string& type = request.response_format().type();
-      if (type == "json_object") {
+      if (type.empty() || type == "text") {
+        params.response_format = ResponseFormatType::NONE;
+      } else if (type == "json_object") {
         if (ServiceConfig::get_instance().enable_json_object_output()) {
           params.response_format = ResponseFormatType::JSON_OBJECT;
+        } else if (ServiceConfig::get_instance().use_xgrammar()) {
+          params.response_format_error =
+              "json_object response format is not enabled";
+          LOG(ERROR) << params.response_format_error
+                     << "; structured_output_backend=xgrammar, "
+                        "enable_json_object_output=false";
+        }
+      } else if (!ServiceConfig::get_instance().use_xgrammar()) {
+        params.response_format_error =
+            "Unsupported response_format.type: " + type +
+            "; only json_object is supported";
+      } else if (type == "json_schema") {
+        const auto& format = request.response_format();
+        if (!format.has_json_schema() || !format.json_schema().has_schema()) {
+          params.response_format_error = "json_schema requires a schema object";
+        } else {
+          params.response_format = ResponseFormatType::JSON_SCHEMA;
+          auto schema = proto_struct_to_json(format.json_schema().schema());
+          normalize_schema_numbers(schema);
+          params.response_format_schema = schema.dump();
+          params.response_format_strict = format.json_schema().strict();
+        }
+      } else if (type == "regex") {
+        const auto& format = request.response_format();
+        if (!format.has_regex() || format.regex().empty()) {
+          params.response_format_error =
+              "regex requires a non-empty expression";
+        } else {
+          params.response_format = ResponseFormatType::REGEX;
+          params.response_format_regex = format.regex();
+        }
+      } else if (type == "ebnf") {
+        const auto& format = request.response_format();
+        if (!format.has_ebnf() || format.ebnf().empty()) {
+          params.response_format_error = "ebnf requires a non-empty grammar";
+        } else {
+          params.response_format = ResponseFormatType::EBNF;
+          params.response_format_ebnf = format.ebnf();
         }
       } else {
         params.response_format_error =
             "Unsupported response_format.type: " + type +
-            "; only json_object is supported";
+            "; supported types are json_object, json_schema, regex and ebnf";
       }
     }
   }
@@ -478,6 +559,14 @@ void init_from_chat_request(RequestParams& params, const ChatRequest& request) {
 RequestParams::RequestParams(const proto::ChatRequest& request,
                              const std::string& x_rid,
                              const std::string& x_rtime) {
+  if (request.has_routing()) {
+    decode_address = request.routing().decode_name();
+  }
+  if (request.has_multimodal_prompt()) {
+    multimodal_prompt = std::make_shared<PreparedMultimodalInput>();
+    typed_input_status = decode_prepared_multimodal_input(
+        request.multimodal_prompt(), *multimodal_prompt);
+  }
   request_id = generate_chat_request_id();
   x_request_id = x_rid;
   x_request_time = x_rtime;
@@ -600,82 +689,112 @@ RequestParams::RequestParams(const proto::AnthropicMessagesRequest& request,
   tools = std::move(handle_tools(request));
 }
 
-bool RequestParams::verify_params(OutputCallback callback) const {
-  if (!response_format_error.empty()) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        response_format_error,
-                        service_request_id,
-                        source_xservice_addr);
+Status RequestParams::validate_multimodal_input(bool typed_vlm_prefill) const {
+  if (!typed_input_status.ok()) {
+    return typed_input_status;
+  }
+  if (multimodal_prompt && !typed_vlm_prefill) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Typed media requires the VLM image Prefill path"};
+  }
+  return {StatusCode::OK};
+}
+
+bool RequestParams::verify_params(OutputCallback callback,
+                                  bool typed_vlm_prefill) const {
+  Status context_status = validate_multimodal_input(typed_vlm_prefill);
+  if (!context_status.ok()) {
+    callback(
+        {std::move(context_status), service_request_id, source_xservice_addr});
     return false;
+  }
+  const auto reject_parameter = [this, &callback](std::string param,
+                                                  std::string message) {
+    callback({Status::invalid_parameter(std::move(message), std::move(param)),
+              service_request_id,
+              source_xservice_addr});
+    return false;
+  };
+
+  if (!response_format_error.empty()) {
+    return reject_parameter("response_format", response_format_error);
+  }
+  if (!logprob_token_ids.empty()) {
+    if (logprob_token_ids.size() > 256) {
+      return reject_parameter("logprob_token_ids",
+                              "logprob_token_ids must contain at most 256 IDs");
+    }
+    std::unordered_set<int32_t> unique_ids;
+    unique_ids.reserve(logprob_token_ids.size());
+    for (int32_t token_id : logprob_token_ids) {
+      if (token_id < 0 || !unique_ids.insert(token_id).second) {
+        return reject_parameter(
+            "logprob_token_ids",
+            "logprob_token_ids must be nonnegative and unique");
+      }
+    }
+    if (completion_logprobs_requested) {
+      return reject_parameter(
+          "logprobs", "logprobs cannot be combined with logprob_token_ids");
+    }
+    if (completion_stream_requested) {
+      return reject_parameter("stream",
+                              "logprob_token_ids requires stream=false");
+    }
+    if (max_tokens != 1) {
+      return reject_parameter("max_tokens",
+                              "logprob_token_ids requires max_tokens=1");
+    }
+    if (beam_width > 1 || num_return_sequences > 1) {
+      return reject_parameter("beam_width",
+                              "logprob_token_ids does not support beam search");
+    }
+    if (n != 1) {
+      return reject_parameter("n", "logprob_token_ids requires n=1");
+    }
+    if (best_of.has_value() && best_of.value() > 1) {
+      return reject_parameter("best_of",
+                              "logprob_token_ids requires best_of<=1");
+    }
   }
   if (n == 0) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "n should be greater than 0",
-                        service_request_id,
-                        source_xservice_addr);
-    return false;
+    return reject_parameter("n", "n should be greater than 0");
   }
-  if (best_of.has_value()) {
-    if (n > best_of.value()) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          "n should be less than or equal to best_of",
-                          service_request_id,
-                          source_xservice_addr);
-      return false;
-    }
+  if (best_of.has_value() && n > best_of.value()) {
+    return reject_parameter("best_of",
+                            "n should be less than or equal to best_of");
   }
 
   // up to 4 stop sequences
   if (stop.has_value() && stop.value().size() > 4) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "stop size is too large",
-                        service_request_id,
-                        source_xservice_addr);
-    return false;
+    return reject_parameter("stop", "stop size is too large");
   }
 
   // temperature between [0.0, 2.0]
   if (temperature < 0.0 || temperature > 2.0) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "temperature must be between 0.0 and 2.0",
-                        service_request_id,
-                        source_xservice_addr);
-    return false;
+    return reject_parameter("temperature",
+                            "temperature must be between 0.0 and 2.0");
   }
 
   // top_p between [0.0, 1.0]
   if (top_p < 0.0 || top_p > 1.0) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "top_p must be between 0.0 and 1.0",
-                        service_request_id,
-                        source_xservice_addr);
-    return false;
+    return reject_parameter("top_p", "top_p must be between 0.0 and 1.0");
   }
 
   if (num_return_sequences > 0) {
     if (beam_width <= 0) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          "num_return_sequences requires beam_width > 0",
-                          service_request_id,
-                          source_xservice_addr);
-      return false;
+      return reject_parameter("beam_width",
+                              "num_return_sequences requires beam_width > 0");
     }
     if (num_return_sequences < beam_width) {
-      CALLBACK_WITH_ERROR(
-          StatusCode::INVALID_ARGUMENT,
-          "num_return_sequences must be greater than or equal to beam_width",
-          service_request_id,
-          source_xservice_addr);
-      return false;
+      return reject_parameter(
+          "num_return_sequences",
+          "num_return_sequences must be greater than or equal to beam_width");
     }
   }
 
   if (logprobs && echo) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "logprobs is not supported with echo",
-                        service_request_id,
-                        source_xservice_addr);
-    return false;
+    return reject_parameter("echo", "logprobs is not supported with echo");
   }
 
   // top_logprobs becomes the k of torch::topk() whenever logprobs are in
@@ -687,11 +806,8 @@ bool RequestParams::verify_params(OutputCallback callback) const {
   // rather than silently repaired by the beam normalization.
   if (logprobs || beam_width > 1) {
     if (top_logprobs < 0 || top_logprobs > 2000) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          "logprobs must be between 0 and 2000",
-                          service_request_id,
-                          source_xservice_addr);
-      return false;
+      return reject_parameter("top_logprobs",
+                              "logprobs must be between 0 and 2000");
     }
     // Beam search raises top_logprobs to at least beam_width, so also validate
     // the value that will actually be used. Derive it through the same helper
@@ -701,31 +817,22 @@ bool RequestParams::verify_params(OutputCallback callback) const {
     effective.top_logprobs = top_logprobs;
     effective.enable_beam_search(beam_width);
     if (effective.top_logprobs > 2000) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          "beam_width must be at most 2000 (it sets the "
-                          "top_logprobs used for beam expansion)",
-                          service_request_id,
-                          source_xservice_addr);
-      return false;
+      return reject_parameter("beam_width",
+                              "beam_width must be at most 2000 (it sets the "
+                              "top_logprobs used for beam expansion)");
     }
   }
 
   // presence_penalty between [-2.0, 2.0]
   if (presence_penalty < -2.0 || presence_penalty > 2.0) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "presence_penalty must be between -2.0 and 2.0",
-                        service_request_id,
-                        source_xservice_addr);
-    return false;
+    return reject_parameter("presence_penalty",
+                            "presence_penalty must be between -2.0 and 2.0");
   }
 
   // frequency_penalty between [0.0, 2.0]
   if (frequency_penalty < 0.0 || frequency_penalty > 2.0) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "frequency_penalty must be between 0.0 and 2.0",
-                        service_request_id,
-                        source_xservice_addr);
-    return false;
+    return reject_parameter("frequency_penalty",
+                            "frequency_penalty must be between 0.0 and 2.0");
   }
   return true;
 }
@@ -740,6 +847,7 @@ RequestSamplingParam RequestParams::to_sampling_param(size_t best_of) const {
   sampling_param.top_k = top_k;
   sampling_param.logprobs = logprobs;
   sampling_param.top_logprobs = top_logprobs;
+  sampling_param.logprob_token_ids = logprob_token_ids;
   sampling_param.is_embeddings = is_embeddings;
   if (best_of > n) {
     // enable logprobs for best_of to generate sequence logprob

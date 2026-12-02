@@ -15,11 +15,13 @@ limitations under the License.
 
 #pragma once
 
+#include <absl/container/flat_hash_set.h>
 #include <folly/MPMCQueue.h>
 
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <vector>
@@ -29,6 +31,7 @@ limitations under the License.
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
 #include "scheduler/continuous_scheduler.h"
+#include "scheduler/decode_admission.h"
 #include "scheduler/profile/profile_manager.h"
 #include "scheduler/request_priority_queue.h"
 
@@ -59,6 +62,7 @@ struct SchedulerState {
 
   // Infrastructure.
   KVCacheManager* kv_cache_manager;
+  LinearPrefixAdmissionPolicy* linear_prefix_admission_policy = nullptr;
   ProfileManager* profile_manager;
   AsyncResponseProcessor* response_processor;
   const ModelArgs& model_args;
@@ -66,15 +70,22 @@ struct SchedulerState {
   // Flags.
   bool& last_step_prefill;
 
-  // Optional mask of DP ranks currently busy in async per-DP execution.
-  std::vector<bool> busy_dp_ranks = {};
-
   // Configuration.
   const ContinuousScheduler::Options& options;
   int32_t min_speculative_tokens_required;
   bool enable_prefix_cache;
   std::function<void(const std::shared_ptr<Request>&)> release_failed_request =
       {};
+  // Reject a newly drained request before it enters a scheduling queue.
+  std::function<bool(const std::shared_ptr<Request>&)> reject_queued_request =
+      {};
+  // PD decode admission gate; nullptr when host restore is not available.
+  DecodeAdmission* decode_admission = nullptr;
+  RequestTiming::TimePoint scheduled_timestamp;
+  // Freeze ingress before reading the round clock. Later arrivals must not
+  // acquire a SCHEDULED timestamp earlier than their QUEUED event.
+  size_t ingress_request_count = std::numeric_limits<size_t>::max();
+  DPRequestLoad* dp_request_load = nullptr;
 };
 
 // ScheduleBudget tracks the remaining resources for the current scheduling
@@ -98,6 +109,12 @@ inline bool budget_exhausted(const ScheduleBudget& budget) {
          budget.remaining_seq_budget == 0 ||
          budget.latency_budget <= budget.estimate_latency;
 }
+
+// Per-DP-rank decode work of every running or queued request: the decode
+// reserve of each sequence, plus the blocks a prefill-stage sequence (e.g. an
+// in-flight host restore) still needs to reach its full length.
+DecodeRankLoad compute_decode_rank_load(const SchedulerState& state,
+                                        int32_t reserved_tokens);
 
 // Selects which concrete policy to instantiate.
 // Determined by BatchMode: enable_mix_batch × priority_strategy.
@@ -139,15 +156,37 @@ class SchedulerPolicy {
   void report_metrics(const SchedulerState& state,
                       double elapsed_seconds,
                       size_t num_preempted_requests);
-
- public:
-  // ===== Running request state update =====
-  void handle_running_requests(std::shared_ptr<Request> request,
-                               SchedulerState& state);
+  // Publishes this step's decode load to the PD decode admission gate.
+  void publish_decode_load(const SchedulerState& state);
 
  protected:
   // ===== Common phases (internal) =====
+  // Skip connection polling only when this request was polled in the same
+  // collection pass. Terminal state is still checked again before retirement.
+  bool collect_terminal(std::shared_ptr<Request>& request,
+                        SchedulerState& state,
+                        std::vector<std::shared_ptr<Request>>& finished,
+                        bool connection_status_updated = false);
+
+  // Called after policy requeue; reset batch state and append new FCFS decode
+  // handoffs behind all existing waiters and requeued requests.
   void reset_batch_state(SchedulerState& state);
+  void track_dp_request(const std::shared_ptr<Request>& request,
+                        const SchedulerState& state);
+  bool supports_load_aware_routing(const SchedulerState& state) const;
+  bool bind_prefill_dp(const std::shared_ptr<Request>& request,
+                       const SchedulerState& state,
+                       const std::vector<size_t>& reserved_footprint = {});
+  void mark_dp_running(const std::shared_ptr<Request>& request,
+                       const SchedulerState& state);
+  void mark_dp_waiting(const std::shared_ptr<Request>& request,
+                       const SchedulerState& state);
+  void remove_dp_request(const std::shared_ptr<Request>& request,
+                         const SchedulerState& state);
+
+  // ===== Running request state update =====
+  void handle_running_requests(const std::shared_ptr<Request>& request,
+                               SchedulerState& state);
 
   // Adjusts latency budget and reorders queues based on SLO urgency.
   // Default: no-op. Subclasses override for multi_slo_and_prio scheduling.
@@ -178,12 +217,29 @@ class SchedulerPolicy {
                             SchedulerState& state,
                             bool skip_shared = false);
   void allocate_shared_blocks_for(Sequence* seq, SchedulerState& state);
+  // Restores preempted PD decode requests from host cache in FIFO order per
+  // DP rank, as many per step as headroom and budget allow.
   void schedule_decode_restore(SchedulerState& state, ScheduleBudget& budget);
+  enum class RestoreOutcome : int8_t {
+    RESTORED = 0,
+    NO_ROOM = 1,
+    OUT_OF_BUDGET = 2,
+  };
+  // Restores `request` into this step's batch when its rank has headroom for
+  // the blocks `load` already commits plus the request's full footprint and
+  // own reserve. `load` then accounts for the restored request.
+  RestoreOutcome try_restore(const std::shared_ptr<Request>& request,
+                             bool rank_idle,
+                             DecodeRankLoad& load,
+                             SchedulerState& state,
+                             ScheduleBudget& budget);
 
   // ===== Decode scheduling =====
-  void schedule_decode_from_queue(RequestPriorityQueue* queue,
-                                  SchedulerState& state,
-                                  ScheduleBudget& budget);
+  void schedule_decode_from_queue(
+      RequestPriorityQueue* queue,
+      SchedulerState& state,
+      ScheduleBudget& budget,
+      std::vector<std::shared_ptr<Request>>& finished);
 
   // ===== Preemption and error handling =====
   void handle_unschedulable_head(
@@ -206,7 +262,21 @@ class SchedulerPolicy {
   bool should_wait_for_decode_restore(const std::shared_ptr<Request>& request,
                                       const SchedulerState& state) const;
   void enqueue_decode_restore(const std::shared_ptr<Request>& request,
-                              SchedulerState& state);
+                              SchedulerState& state,
+                              bool to_front = false);
+  // Preempts `request` to the restore queue. An in-flight restore goes back
+  // to the head so restores stay FIFO.
+  void requeue_preempted(const std::shared_ptr<Request>& request,
+                         SchedulerState& state);
+  void maybe_reopen_decode_admission(SchedulerState& state);
+  void prune_inflight_restores();
+  bool is_inflight_restore(const Request* request) const;
+  void forget_inflight_restore(const Request* request);
+  bool requires_multimodal_recompute(Request& request) const;
+  void fail_decode_restore(std::shared_ptr<Request> request,
+                           absl::Time started_at,
+                           SchedulerState& state);
+  bool has_blocked_decode(const SchedulerState& state) const;
 
   // ===== Helpers =====
   void cache_in_batch_prefix(const std::vector<Sequence*>& sequences,
@@ -214,8 +284,45 @@ class SchedulerPolicy {
                              SchedulerState& state);
   void clear_mtp_bootstrap(Request* request, const SchedulerState& state);
 
+  // Adapter-affinity gate for decode batches. Tracks the distinct adapter
+  // ids admitted in the batch under construction (base=0 occupies a slot too)
+  // and defers requests that would push the batch past K distinct adapters.
+  // The fast forward path needs one non-zero adapter and no base mixed in, so
+  // K=1 keeps the batch strictly on it; K>=2 admits mixed batches (slow
+  // path) as a capacity release valve. Anti-starvation is wall-clock based:
+  // a request whose age exceeds max_wait_ms is force-admitted.
+  struct AffinityGate {
+    enum Decision { ADMIT, DEFER, FORCE_ADMIT };
+    absl::flat_hash_set<uint64_t> active_ids;
+    int32_t K = 1;
+    int32_t max_wait_ms = 200;
+    bool enabled = false;
+
+    Decision decide(uint64_t aid, int32_t elapsed_ms) const {
+      if (!enabled) return ADMIT;
+      if (active_ids.contains(aid)) return ADMIT;
+      if (static_cast<int32_t>(active_ids.size()) < K) return ADMIT;
+      if (elapsed_ms >= max_wait_ms) return FORCE_ADMIT;
+      return DEFER;
+    }
+    void record_admit(uint64_t aid) { active_ids.insert(aid); }
+    size_t size() const { return active_ids.size(); }
+  };
+
   BatchMode batch_mode_;
+  size_t dp_routing_cursor_ = 0;
   const ContinuousScheduler::Options& options_;
+  // Restored requests still in prefill stage. Admission stays paused until
+  // they reach decode so new arrivals cannot take their blocks.
+  std::vector<std::shared_ptr<Request>> inflight_restores_;
+  // The decode the last decode pass could not give blocks to. Freed blocks go
+  // to it before any restore starts.
+  std::weak_ptr<Request> blocked_decode_;
+
+ private:
+  // Owned between drain and reset_batch_state. collect_finished checks these
+  // requests so termination before requeue uses the same cleanup as running.
+  std::vector<std::shared_ptr<Request>> pending_decode_handoffs_;
 };
 
 // =============================================================================

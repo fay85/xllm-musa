@@ -26,20 +26,19 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "common/device_monitor.h"
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
+#include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
-#if defined(USE_CUDA) || defined(USE_MUSA)
-#include "layers/cuda/flashinfer_workspace.h"
-#endif
 #include "models/llm/py_causal_lm.h"
 #include "models/model_registry.h"
 #include "runtime/params_utils.h"
+#include "util/scope_guard.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
 
@@ -85,20 +84,6 @@ VLMWorkerImpl::VLMWorkerImpl(const ParallelArgs& parallel_args,
 bool VLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
 
-#if defined(USE_CUDA) || defined(USE_MUSA)
-  // VLM workers do not share LLMWorkerImpl's workspace initialization.  The
-  // native MUSA graph path invokes FlashInfer planning during graph capture,
-  // so initialize its per-thread workspace before constructing attention
-  // layers; otherwise the FFI plan receives undefined tensors.
-  const auto& model_config = ModelConfig::get_instance();
-  if (!ModelConfig::is_python_model_impl(model_config.model_impl())) {
-    auto& ws = ::xllm::layer::flashinfer::FlashinferWorkspace::get_instance();
-    if (!ws.get_int_workspace_buffer().defined()) {
-      ws.initialize(device_);
-    }
-  }
-#endif
-
   // initialize model
   context.set_encoder_embedding_mode(false);
   model_ = create_vlm_model(context);
@@ -107,9 +92,6 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
       model_.get(), context.get_model_args(), device_, options_);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
-  model_executor_->set_model_parallel_groups(
-      context.get_parallel_args().tp_group_,
-      context.get_parallel_args().cp_group_);
   return true;
 }
 
@@ -197,17 +179,120 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     ForwardSyncPolicy sync_policy,
     bool record_ready_event) {
   Timer timer;
+  KVTransferCompletion kv_transfers;
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+  std::shared_ptr<KVPushSynchronizerImpl> layer_synchronizer;
+#endif
+  std::unique_ptr<Stream> push_stream = device_.current_stream();
+  bool push_finished = false;
+  bool push_aborted = false;
+  const std::vector<std::string> canonical_request_ids =
+      canonical_transfer_request_ids(input.transfer_kv_infos);
+
+  // Install cleanup before starting PUSH: startup and model execution can both
+  // throw after a transfer has begun waiting for layer events. The current
+  // stream must stop using those events before abort wakes the transfer.
+  auto abort_push = [&]() {
+    if (push_aborted) {
+      return;
+    }
+    push_aborted = true;
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+    if (layer_synchronizer) {
+      CHECK_EQ(push_stream->synchronize(), 0);
+      layer_synchronizer->abort();
+    }
+#endif
+  };
+  auto fail_aborted_push = [&]() {
+    abort_push();
+    if (options_.kv_cache_transfer_mode() == "PUSH" &&
+        !canonical_request_ids.empty()) {
+      KVTransferTaskResult result;
+      result.request_ids = canonical_request_ids;
+      result.error_code = KVTransferErrorCode::FAILED;
+      kv_transfers.add(folly::makeSemiFuture(std::vector<KVTransferTaskResult>{
+                           std::move(result)}),
+                       canonical_request_ids);
+    }
+  };
+  ScopeGuard push_guard([&]() {
+    if (!push_finished) {
+      abort_push();
+      // Drain real writes before input/block ownership can leave this frame.
+      // Do not enter cross-rank collectives while propagating an exception.
+      kv_transfers.wait();
+    }
+  });
+  if (options_.kv_cache_transfer_mode() == "PUSH" &&
+      !input.transfer_kv_infos.empty()) {
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+#if defined(USE_NPU)
+    layer_synchronizer = std::make_shared<NPULayerSynchronizerImpl>(
+        context_.get_model_args().n_layers());
+#elif defined(USE_MLU)
+    layer_synchronizer = std::make_shared<MLULayerSynchronizerImpl>(
+        context_.get_model_args().n_layers());
+#elif defined(USE_DCU)
+    layer_synchronizer = std::make_shared<DCULayerSynchronizerImpl>(
+        context_.get_model_args().n_layers());
+#elif defined(USE_MUSA)
+    layer_synchronizer = std::make_shared<MUSALayerSynchronizer>(
+        context_.get_model_args().n_layers());
+#endif
+    CHECK(kv_cache_transfer_ != nullptr);
+    const_cast<ModelInputParams&>(input.input_params)
+        .parallel.layer_synchronizer = layer_synchronizer;
+    kv_transfers.add(
+        kv_cache_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
+                                                 context_.get_parallel_args(),
+                                                 layer_synchronizer,
+                                                 is_spec_draft_),
+        canonical_request_ids);
+#else
+    LOG(FATAL) << "VLM KV PUSH requires a supported transfer platform";
+#endif
+  }
+  auto finish_push = [&]() {
+    KvPushFailureIds failures =
+        finalize_kv_push_failures(kv_transfers,
+                                  input.transfer_kv_infos,
+                                  options_.kv_cache_transfer_mode(),
+                                  options_.instance_role(),
+                                  context_.get_parallel_args(),
+                                  device_);
+    push_finished = true;
+    return failures;
+  };
   const bool empty_shard =
       input.input_params.meta.num_sequences == 0 &&
       (!input.token_ids.defined() || input.token_ids.numel() == 0);
   if (empty_shard) {
-    return ForwardOutput{};
+    fail_aborted_push();
+    ForwardOutput output;
+    KvPushFailureIds failures = finish_push();
+    output.failed_request_ids = std::move(failures.failed_request_ids);
+    output.unsafe_request_ids = std::move(failures.unsafe_request_ids);
+    return output;
   }
 
   // TODO guojinrong, to adapt multi stream parallel later
   // call model executor forward to get hidden states
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, input.input_params);
+  if (!model_output.hidden_states.defined()) {
+    fail_aborted_push();
+    KvPushFailureIds failures = finish_push();
+
+    if (!failures.failed_request_ids.empty()) {
+      return make_failed_output(std::move(failures.failed_request_ids),
+                                std::move(failures.unsafe_request_ids));
+    }
+    return std::nullopt;
+  }
   auto& sampling_params = input.sampling_params;
   const bool has_aux_hidden_states = model_output.aux_hidden_states.defined();
   torch::Tensor logits;
@@ -244,23 +329,33 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     }
   }
 
-  COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
-
   if (!enable_schedule_overlap() && !driver_ && !dp_driver_ &&
       !options_.enable_speculative_decode()) {
     if (sync_policy == ForwardSyncPolicy::LEGACY) {
       auto ret = device_.synchronize_default_stream();
       (void)ret;
     }
+    auto failures = finish_push();
+    if (!failures.failed_request_ids.empty()) {
+      return make_failed_output(std::move(failures.failed_request_ids),
+                                std::move(failures.unsafe_request_ids));
+    }
     return std::nullopt;
   }
 
   ForwardOutput output;
   if (sampling_params.selected_token_idxes.defined()) {
-    output.logits = logits;
     if (!input.skip_sampling_for_logits_only) {
       output.sample_output = sampler_->forward(logits, sampling_params);
+      synchronize_sampled_tokens_for_schedule_overlap(
+          output.sample_output.next_tokens, sampling_params);
+      output.filter_bitmask_applied_to_logits =
+          sampling_params.filter_bitmask.defined();
+      output.filter_mask_applied_to_logits =
+          !sampling_params.filter_bitmask.defined() &&
+          sampling_params.filter_mask.defined();
     }
+    output.logits = logits;
     COUNTER_ADD(execution_latency_seconds_sampling, timer.elapsed_seconds());
 
     // carry over the sampling params
@@ -274,7 +369,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   if (mm_data.valid()) {
     MMSideOutputCacheVisitor cache_visitor(mm_side_output_cache_);
     mm_data.foreach (static_cast<MMData::IVisitor&>(cache_visitor));
-    MMSideOutputCollectVisitor ctc_output(input.input_params.meta.num_sequences);
+    MMSideOutputCollectVisitor ctc_output(
+        input.input_params.meta.num_sequences);
     mm_data.foreach (static_cast<MMData::IVisitor&>(ctc_output));
     output.sample_output.mm_dict_vec = ctc_output.finish();
   }
@@ -305,6 +401,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     }
   }
 
+  KvPushFailureIds push_failures = finish_push();
+  output.failed_request_ids = std::move(push_failures.failed_request_ids);
+  output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
   if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
     output.retained_inputs.emplace_back(std::make_shared<ForwardInput>(input));
     if (record_ready_event && enable_schedule_overlap()) {
@@ -313,8 +412,11 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     return output;
   }
 
-  auto ret = device_.synchronize_default_stream();
-  (void)ret;
+  int32_t ret = device_.synchronize_default_stream();
+  CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+  COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
+  DeviceMonitor::get_instance().update_active_activation_memory(
+      device_.index());
   return output;
 }
 

@@ -18,8 +18,13 @@ limitations under the License.
 #include <brpc/controller.h>
 #include <butil/iobuf.h>
 
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+
+#include "core/common/types.h"
+#include "core/framework/request/request_timing.h"
 
 namespace xllm {
 
@@ -45,8 +50,13 @@ class Call {
 
   const std::string& get_x_request_id() const { return x_request_id_; }
   const std::string& get_x_request_time() const { return x_request_time_; }
+  const std::shared_ptr<RequestTiming>& request_timing() const {
+    return request_timing_;
+  }
+  const Status& request_payload_status() const {
+    return request_payload_status_;
+  }
 
-  std::string take_request_payload();
   butil::IOBuf take_request_iobuf() {
     return butil::IOBuf(request_payload_.movable());
   }
@@ -59,16 +69,29 @@ class Call {
 
   virtual bool is_disconnected() const = 0;
 
+  bool has_response_error() const { return error_status_.has_value(); }
+
  protected:
   void init(std::string body_x_request_id, bool is_http_request);
+  void record_result(bool connected,
+                     bool stream_disconnected = false,
+                     bool controller_released = false) const;
+  void record_error(Status status);
 
  protected:
   brpc::Controller* controller_;
+
+  bool is_http_request_ = false;
+  bool response_complete_ = false;
 
   std::string x_request_id_;
   std::string x_request_time_;
 
   butil::IOBuf request_payload_;
+  Status request_payload_status_;
+  std::optional<Status> error_status_;
+  std::shared_ptr<RequestTiming> request_timing_ =
+      std::make_shared<RequestTiming>();
 };
 
 }  // namespace xllm

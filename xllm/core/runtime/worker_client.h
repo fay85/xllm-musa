@@ -18,6 +18,8 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/torch.h>
 
+#include <limits>
+
 #include "common/types.h"
 #include "core/framework/speculative/speculative_profile_registry.h"
 #include "forward_params.h"
@@ -38,6 +40,10 @@ namespace xllm {
 // which just a wrapper of worker instance.
 class WorkerClient {
  public:
+  virtual uint64_t forward_input_limit() const {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  virtual void cancel_execution() {}
   WorkerClient() = default;
   explicit WorkerClient(Worker* w) : worker_(w) {}
   virtual ~WorkerClient() = default;
@@ -53,6 +59,15 @@ class WorkerClient {
 
   virtual folly::SemiFuture<bool> update_weights_async(
       const std::string& weights_path);
+
+  // Multi-tenant LoRA serving.
+  virtual folly::SemiFuture<bool> load_lora_adapter_async(
+      const std::string& lora_name,
+      const std::string& lora_path,
+      const std::string& base_model_name,
+      uint64_t lora_int_id);
+  virtual folly::SemiFuture<bool> unload_lora_adapter_async(
+      const std::string& lora_name);
 
   // Start/stop online timeline profiling on the underlying worker.
   virtual folly::SemiFuture<bool> start_profile_async();

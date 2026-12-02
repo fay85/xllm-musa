@@ -30,17 +30,18 @@ limitations under the License.
 #include <vector>
 
 #include "common/types.h"
+#include "core/framework/constraint/output_rows.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "framework/config/execution_config.h"
 #include "framework/model/model_input_params.h"
 #include "framework/sampling/beam_searcher.h"
+#include "framework/sampling/draft_proposal.h"
 #include "framework/sampling/json_object_grammar.h"
 #include "framework/sampling/sampling_params.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "runtime/dit_forward_params.h"
-#include "runtime/json_object_output_rows.h"
 
 namespace xllm {
 
@@ -59,17 +60,13 @@ inline uint64_t align_up(uint64_t value, uint64_t alignment) {
 
 inline bool supports_contiguous_forward_input_buffer(
     const torch::Device& device) {
-#if defined(USE_CUDA)
-  return device.type() == torch::kCUDA;
-#elif defined(USE_MLU) || defined(USE_MUSA)
-  return device.type() == torch::kPrivateUse1;
-#elif defined(USE_NPU)
-  (void)device;
-  return true;
-#else
-  (void)device;
-  return false;
-#endif
+  if constexpr (Platform::is_cuda()) {
+    return device.type() == torch::kCUDA;
+  } else if constexpr (Platform::is_mlu() || Platform::is_musa()) {
+    return device.type() == torch::kPrivateUse1;
+  } else {
+    return Platform::is_npu();
+  }
 }
 
 bool try_to_device_from_input_host_buffer(const ForwardInput& input,
@@ -83,6 +80,15 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
                                    ForwardInput& output,
                                    bool materialize_device_buffer);
 
+// The caller must retain any pinned input buffer until the asynchronous
+// device upload has completed.
+bool unpack_from_input_host_buffer(const ForwardInput& input,
+                                   const torch::Device& device,
+                                   torch::ScalarType dtype,
+                                   ForwardInput& output,
+                                   bool materialize_device_buffer,
+                                   bool non_blocking_device_upload);
+
 bool unpack_from_input_host_buffer(const ForwardInput& input,
                                    const torch::Device& device,
                                    ForwardInput& output);
@@ -92,6 +98,12 @@ struct ForwardInputBufferEntry {
   torch::Tensor* target = nullptr;
   uint64_t offset = 0;
   uint64_t aligned_bytes = 0;
+
+  // LoRA adapter int_id per sequence, index-aligned with sequence order.
+  // Populated by BatchInputBuilder from Sequence::adapter_id() and carried
+  // through the shm channel to non-rank0 workers. Consumed by
+  // ModelInputParams::to(device) to build adapter_ids_per_token.
+  std::vector<uint64_t> adapter_ids;
 };
 
 struct ForwardInputBufferPlan {
@@ -191,6 +203,7 @@ inline bool add_sampling_to_plan(const SamplingParameters& source,
          plan.add(source.temperatures, &target.temperatures) &&
          plan.add(source.top_p, &target.top_p) &&
          plan.add(source.top_k, &target.top_k) &&
+         plan.add(source.logprob_token_ids, &target.logprob_token_ids) &&
          plan.add(source.unique_token_ids, &target.unique_token_ids) &&
          plan.add(source.unique_token_counts, &target.unique_token_counts) &&
          plan.add(source.unique_token_ids_lens,
@@ -538,6 +551,14 @@ struct ForwardInput {
                   torch::TensorOptions().dtype(torch::kUInt8).device(device),
                   true);
       plan.bind_device_views(inputs.device_input_buffer, device);
+    } else {
+      // Empty DP shards have no arena to bind, but their defined tensors
+      // must still be on the destination before device_tensors_ready is set.
+      for (const auto& entry : plan.entries) {
+        *entry.target = torch::empty(
+            entry.host_tensor.sizes(),
+            entry.host_tensor.options().device(device).pinned_memory(false));
+      }
     }
 
     inputs.device_tensors_ready = true;
@@ -558,6 +579,10 @@ struct ForwardInput {
     inputs.sample_prior_output_rows = sample_prior_output_rows;
     inputs.json_object_states = json_object_states;
     inputs.json_object_state_snapshots = json_object_state_snapshots;
+    // Restore failures ride the input until the output stage reports them;
+    // a device conversion in between must not drop them, or the row only
+    // halts (all-deny) without ever failing the request.
+    inputs.json_object_errors = json_object_errors;
   }
 
   void set_host_views(ForwardInput& inputs) const {
@@ -614,7 +639,7 @@ struct ForwardInput {
   SamplingParameters decoder_sampling_params;
   std::vector<std::string> sample_sequence_ids;
   std::vector<int32_t> sample_prior_output_rows;
-  std::vector<JsonObjectGrammarState> json_object_states;
+  std::vector<ConstraintState> json_object_states;
   std::vector<JsonObjectGrammarSnapshot> json_object_state_snapshots;
   // Flattened [sequence][draft position] flags produced during MTP
   // validation. This is execution-local metadata and is not transported.
@@ -673,12 +698,17 @@ struct ForwardOutput {
   // max number of top logprobs in the batch
   int64_t max_top_logprobs = 0;
   SampleOutput sample_output;
-  // The target sampler applies packed token masks in-place before returning
-  // sampled tokens. MTP validation uses this local contract to avoid applying
-  // the same mask to target logits a second time.
+  // The target sampler publishes masked logits before returning sampled tokens.
+  // MTP validation uses these local flags to enforce filtering without applying
+  // the same mask twice. Logits-only execution leaves both flags false.
   bool filter_bitmask_applied_to_logits = false;
+  bool filter_mask_applied_to_logits = false;
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<std::string> failed_request_ids;
+  // Requests whose PUSH transfer ended without proof that the destination
+  // buffers stopped being written. Always a subset of failed_request_ids; the
+  // scheduler leases their Decode blocks when it releases the reservation.
+  std::vector<std::string> unsafe_request_ids;
   // Keep no-sync input tensor handles alive until downstream consumers finish
   // using outputs on the same compute stream. Composite workers append child
   // outputs' retained inputs here. Local runtime handles; not in proto/shm.
@@ -686,7 +716,13 @@ struct ForwardOutput {
   // Device-side readiness dependency for no-sync outputs. This local runtime
   // handle is intentionally not included in proto or shared-memory transport.
   StreamEventPtr ready_event;
+  bool requires_host_retirement = false;
+  bool defer_block_speculative_metrics = false;
+  // Sampling publishes processed logits, possibly with a promoted dtype.
+  // Logits-only execution returns raw model logits instead.
   torch::Tensor logits;
+  std::optional<DraftProposal> draft_proposal;
+  torch::Tensor draft_confidence_probs;
   torch::Tensor embedding;
   // Selected hidden states matching `logits` layout: [num_selected,
   // hidden_dim]. Populated when a speculative worker asks for the pre-lm_head
@@ -709,18 +745,23 @@ struct ForwardOutput {
 };
 
 inline ForwardOutput make_failed_output(
-    std::vector<std::string> failed_request_ids) {
+    std::vector<std::string> failed_request_ids,
+    std::vector<std::string> unsafe_request_ids) {
   ForwardOutput output;
   output.failed_request_ids = std::move(failed_request_ids);
+  output.unsafe_request_ids = std::move(unsafe_request_ids);
   return output;
 }
 
 inline std::optional<ForwardOutput> make_non_driver_forward_output(
     ForwardOutput output,
     std::vector<std::string> failed_request_ids,
+    std::vector<std::string> unsafe_request_ids,
     bool eplb_enabled) {
   output.failed_request_ids = std::move(failed_request_ids);
-  if (eplb_enabled || !output.failed_request_ids.empty()) {
+  output.unsafe_request_ids = std::move(unsafe_request_ids);
+  if (eplb_enabled || !output.failed_request_ids.empty() ||
+      !output.unsafe_request_ids.empty()) {
     return output;
   }
   return std::nullopt;
@@ -762,6 +803,7 @@ struct RawForwardOutput {
   std::vector<MMDict> mm_dict_vec;
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<std::string> failed_request_ids;
+  std::vector<std::string> unsafe_request_ids;
   std::vector<int64_t> expert_load_data;
   int64_t prepared_token = -1;
   // beam search kernel output

@@ -20,7 +20,6 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <vector>
 
 namespace xllm {
@@ -31,6 +30,8 @@ class StateDict;
 }  // namespace xllm
 
 namespace xllm::layer::musa {
+
+inline constexpr int64_t kBlockFp8Size = 128;
 
 bool is_block_fp8_quant(const QuantArgs& quant_args);
 
@@ -48,7 +49,13 @@ void maybe_resolve_block_fp8_unquantized(
     torch::Tensor& weight,
     bool& weight_is_loaded,
     bool& weight_scale_inv_is_loaded,
-    bool& block_fp8_resolved_unquantized);
+    bool& block_fp8_resolved_unquantized,
+    const std::vector<torch::Tensor>* accumulated_weights = nullptr);
+
+void check_block_fp8_forward_ready(bool block_fp8_resolved_unquantized,
+                                   bool weight_is_loaded,
+                                   torch::ScalarType weight_dtype,
+                                   bool weight_scale_inv_is_loaded);
 
 void register_block_fp8_parameters(torch::nn::Module& module,
                                    int64_t out_features,
@@ -56,17 +63,6 @@ void register_block_fp8_parameters(torch::nn::Module& module,
                                    const torch::TensorOptions& options,
                                    torch::Tensor& weight,
                                    torch::Tensor& weight_scale_inv);
-
-// Each weight segment must be a multiple of 128 rows per rank, because a
-// scale row covers 128 weight rows.
-std::vector<int64_t> block_fp8_scale_shard_sizes(
-    const std::vector<int64_t>& weight_shard_sizes);
-
-// Quantizes a 16-bit [N, K] weight to float8_e4m3fn with one FP32
-// dequantization scale per 128x128 block, the layout of block-FP8
-// checkpoints. Returns {weight [N, K], weight_scale_inv [N / 128, K / 128]}.
-std::tuple<torch::Tensor, torch::Tensor> quantize_weight_to_block_fp8(
-    const torch::Tensor& weight);
 
 torch::Tensor matmul_forward(const torch::Tensor& input,
                              const torch::Tensor& weight,
@@ -79,20 +75,5 @@ torch::Tensor block_fp8_or_bf16_forward(
     const torch::Tensor& weight_scale_inv,
     const std::optional<torch::Tensor>& bias,
     torch::Tensor& output_buffer);
-
-// Pre-quantized activation path (fused SwiGLU+FP8).
-torch::Tensor block_fp8_quantized_forward(
-    const torch::Tensor& quantized_input,
-    const torch::Tensor& input_scale,
-    const torch::Tensor& weight,
-    const torch::Tensor& weight_scale_inv,
-    const std::optional<torch::Tensor>& bias,
-    torch::Tensor& output_buffer);
-
-bool supports_block_fp8_quantized_input(
-    bool input_is_parallelized,
-    const QuantArgs& quant_args,
-    const torch::Tensor& weight,
-    const torch::Tensor& weight_scale_inv);
 
 }  // namespace xllm::layer::musa

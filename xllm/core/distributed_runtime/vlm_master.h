@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <folly/Function.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -28,8 +29,9 @@ limitations under the License.
 #include "common/options.h"
 #include "common/types.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/util/binary_payload.h"
 #include "engine.h"
-#include "framework/chat_template/jinja_chat_template.h"
+#include "framework/chat_template/chat_template.h"
 #include "framework/request/request_output.h"
 #include "framework/request/request_params.h"
 #include "framework/request/vlm_request_factory.h"
@@ -45,20 +47,24 @@ class VLMMaster : public Master {
   explicit VLMMaster(const Options& options);
   ~VLMMaster();
 
+  // Terminally drain requests and release engine resources. Request APIs must
+  // not be used afterwards; repeated shutdown and destruction are harmless.
+  void shutdown();
+
   // completion
   void handle_request(std::string prompt,
                       MMData mm_data,
                       RequestParams sp,
+                      std::optional<Call*> call,
                       OutputCallback callback);
 
   // chat
-  void handle_request(
-      std::vector<Message> messages,
-      RequestParams sp,
-      std::string payload,
-      OutputCallback callback,
-      bool use_prompt_as_is = false,
-      std::optional<std::vector<int32_t>> pretokenized_ids = std::nullopt);
+  void handle_request(std::vector<Message> messages,
+                      RequestParams sp,
+                      BinaryPayload payload,
+                      std::optional<Call*> call,
+                      OutputCallback callback,
+                      bool use_prompt_as_is = false);
 
   // batch completion
   void handle_batch_request(std::vector<std::string> prompts,
@@ -84,6 +90,17 @@ class VLMMaster : public Master {
   // generate will run all requests, this is an blocking call
   void generate();
 
+  using PreprocessCallback =
+      std::function<void(Status, MMData, std::vector<int32_t>)>;
+  void preprocess(MMContentVec media,
+                  std::optional<std::string> prompt,
+                  BinaryPayload payload,
+                  PreprocessCallback callback);
+
+  Status validate_multimodal_request(const RequestParams& sp) const {
+    return request_factory_->validate_multimodal_request(sp);
+  }
+
   int get_image_limit() { return options_.limit_image_per_prompt(); }
 
   const std::string& model_type() const { return model_args_.model_type(); }
@@ -100,8 +117,9 @@ class VLMMaster : public Master {
   // request_factory_ and scheduler_, so the pool is explicitly reset
   // (drained/joined) in ~VLMMaster before those members are destroyed.
   std::unique_ptr<ThreadPool> threadpool_;
+  std::unique_ptr<ThreadPool> preprocess_threadpool_;
 
-  std::unique_ptr<JinjaChatTemplate> chat_template_;
+  std::unique_ptr<ChatTemplate> chat_template_;
   std::unique_ptr<MultimodalProcessorBase> processor_;
   std::shared_ptr<Tokenizer> tokenizer_;
 

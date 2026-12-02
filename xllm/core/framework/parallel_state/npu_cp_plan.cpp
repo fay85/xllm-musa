@@ -215,9 +215,9 @@ struct PrefixRankGeometry {
 
 PrefixRankGeometry compute_prefix_rank_geometry(
     const std::vector<int32_t>& kv_cache_tokens_per_seq,
-    int32_t cp_size,
+    int32_t kv_split_size,
     int32_t block_size) {
-  CHECK_GT(cp_size, 0) << "cp_size must be positive";
+  CHECK_GT(kv_split_size, 0) << "kv_split_size must be positive";
   CHECK_GT(block_size, 0) << "block_size must be positive";
 
   const int64_t n = static_cast<int64_t>(kv_cache_tokens_per_seq.size());
@@ -226,8 +226,12 @@ PrefixRankGeometry compute_prefix_rank_geometry(
   geom.cache_len_in_rank.resize(n);
   geom.offset_in_rank.resize(n);
   for (int64_t i = 0; i < n; ++i) {
+    // Replicated KV also holds the partial block from a previous chunk.
     const int32_t per_rank_prefix_tokens =
-        (kv_cache_tokens_per_seq[i] / cp_size / block_size) * block_size;
+        kv_split_size == 1
+            ? kv_cache_tokens_per_seq[i]
+            : (kv_cache_tokens_per_seq[i] / kv_split_size / block_size) *
+                  block_size;
     geom.real_len_in_rank[i] = per_rank_prefix_tokens;
     geom.cache_len_in_rank[i] =
         per_rank_prefix_tokens == 0 ? 1 : per_rank_prefix_tokens;
@@ -262,16 +266,17 @@ torch::Tensor build_prefix_cache_slots(
   prefix_cache_slots.reserve(geometry.rank_block_size);
   auto block_table = block_tables.accessor<int32_t, 2>();
   for (int64_t sequence = 0; sequence < block_tables.size(0); ++sequence) {
-    const int32_t prefix_block_count =
-        geometry.real_len_in_rank[sequence] / block_size;
-    if (prefix_block_count == 0) {
+    const int32_t prefix_tokens = geometry.real_len_in_rank[sequence];
+    if (prefix_tokens == 0) {
       prefix_cache_slots.emplace_back(0);
       continue;
     }
-    CHECK_LE(prefix_block_count, block_tables.size(1));
-    for (int32_t block = 0; block < prefix_block_count; ++block) {
+    CHECK_LE(prefix_tokens, block_tables.size(1) * block_size);
+    for (int32_t token = 0; token < prefix_tokens; token += block_size) {
+      const int32_t block = token / block_size;
       const int32_t first_slot = block_table[sequence][block] * block_size;
-      for (int32_t offset = 0; offset < block_size; ++offset) {
+      const int32_t valid_tokens = std::min(block_size, prefix_tokens - token);
+      for (int32_t offset = 0; offset < valid_tokens; ++offset) {
         prefix_cache_slots.emplace_back(first_slot + offset);
       }
     }
@@ -913,22 +918,22 @@ CpEpMeta copy_cp_ep_meta_to(const CpEpMeta& meta, const torch::Device& device) {
 
 torch::Tensor map_cache_slots_to_kv_shard(
     const torch::Tensor& recovered_logical_slots,
-    int32_t block_size,
+    int32_t physical_dim,
     int32_t kv_split_size,
     int32_t kv_split_rank) {
-  CHECK_GT(block_size, 0);
+  CHECK_GT(physical_dim, 0);
   CHECK_GT(kv_split_size, 0);
   CHECK_GE(kv_split_rank, 0);
   CHECK_LT(kv_split_rank, kv_split_size);
 
-  const int32_t logical_block_size = block_size * kv_split_size;
+  const int32_t block_size = physical_dim * kv_split_size;
   // Shard ownership is encoded in the per-sequence logical slot, not in the
   // token's flattened batch row.
   torch::Tensor valid_slot_mask = recovered_logical_slots >= 0;
   torch::Tensor logical_block_offsets =
-      torch::remainder(recovered_logical_slots, logical_block_size);
+      torch::remainder(recovered_logical_slots, block_size);
   torch::Tensor slot_kv_split_ranks =
-      torch::floor_divide(logical_block_offsets, block_size);
+      torch::floor_divide(logical_block_offsets, physical_dim);
   torch::Tensor local_row_indices =
       torch::nonzero(torch::logical_and(valid_slot_mask,
                                         slot_kv_split_ranks == kv_split_rank))
@@ -943,10 +948,10 @@ torch::Tensor map_cache_slots_to_kv_shard(
       recovered_logical_slots.index_select(/*dim=*/0, local_row_indices)
           .to(torch::kInt32);
   torch::Tensor logical_block_ids =
-      torch::floor_divide(logical_slots, logical_block_size);
-  torch::Tensor physical_block_offsets = logical_slots % block_size;
+      torch::floor_divide(logical_slots, block_size);
+  torch::Tensor physical_block_offsets = logical_slots % physical_dim;
   torch::Tensor local_physical_slots =
-      logical_block_ids * block_size + physical_block_offsets;
+      logical_block_ids * physical_dim + physical_block_offsets;
   physical_slots.index_put_({local_row_indices},
                             local_physical_slots.to(physical_slots.dtype()));
   return physical_slots;

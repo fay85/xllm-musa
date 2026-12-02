@@ -22,6 +22,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "framework/kv_cache/kv_cache_shape.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -74,6 +75,19 @@ bool get_head_placement(int64_t global_head_count,
   *replica_count = tp_size / static_cast<int32_t>(global_head_count);
   *first_global_head = tp_rank / *replica_count;
   return true;
+}
+
+struct LinearHeadTpCoordinates {
+  int32_t rank;
+  int32_t size;
+};
+
+LinearHeadTpCoordinates resolve_linear_head_tp(
+    const CacheTensorLayoutContext& context) {
+  if (context.linear_head_tp_size > 0) {
+    return {context.linear_head_tp_rank, context.linear_head_tp_size};
+  }
+  return {context.tp_rank, context.tp_size};
 }
 
 uint64_t tensor_stride_bytes(const torch::Tensor& tensor, int64_t dim) {
@@ -252,12 +266,13 @@ bool describe_ssm(const CacheTensorLayoutContext& context,
   }
 
   const int64_t local_head_count = tensor.size(1);
+  const LinearHeadTpCoordinates head_tp = resolve_linear_head_tp(context);
   int64_t first_global_head = 0;
   int32_t replica_count = 1;
   if (!get_head_placement(context.linear_value_head_count,
                           local_head_count,
-                          context.tp_rank,
-                          context.tp_size,
+                          head_tp.rank,
+                          head_tp.size,
                           &first_global_head,
                           &replica_count,
                           error)) {
@@ -280,6 +295,7 @@ bool describe_ssm(const CacheTensorLayoutContext& context,
   descriptor.kind =
       replicated ? LogicalShardKind::REPLICATED : LogicalShardKind::SHARDED;
   descriptor.resource_scope = CacheResourceScope::SEQUENCE;
+  descriptor.partitioned_across_cp = head_tp.size > context.tp_size;
   descriptor.spans.reserve(static_cast<size_t>(local_head_count));
   const uint64_t checkpoint_stride =
       static_cast<uint64_t>(context.linear_ssm_checkpoint_stride);
@@ -316,12 +332,13 @@ bool append_conv_component(const CacheTensorLayoutContext& context,
                            uint64_t component_offset_bytes,
                            LogicalShardDescriptor* descriptor,
                            std::string* error) {
+  const LinearHeadTpCoordinates head_tp = resolve_linear_head_tp(context);
   int64_t first_global_head = 0;
   int32_t replica_count = 1;
   if (!get_head_placement(global_head_count,
                           local_head_count,
-                          context.tp_rank,
-                          context.tp_size,
+                          head_tp.rank,
+                          head_tp.size,
                           &first_global_head,
                           &replica_count,
                           error)) {
@@ -329,39 +346,6 @@ bool append_conv_component(const CacheTensorLayoutContext& context,
   }
   const bool replicated = replica_count > 1;
 
-#if defined(USE_MUSA)
-  const uint64_t element_bytes = tensor.element_size();
-  const uint64_t head_dim = static_cast<uint64_t>(context.linear_key_head_dim);
-  const uint64_t state_count = static_cast<uint64_t>(tensor.size(2));
-  const uint64_t feature_stride = tensor_stride_bytes(tensor, 1);
-  const uint64_t state_stride = tensor_stride_bytes(tensor, 2);
-  // Use a canonical state-major logical layout while preserving MUSA's
-  // feature-major physical strides. This also maps compact prefill state into
-  // the committed prefix of a larger speculative decode window.
-  for (int64_t local_head = 0; local_head < local_head_count; ++local_head) {
-    const int64_t global_head = first_global_head + local_head;
-    for (uint64_t state = 0; state < state_count; ++state) {
-      LogicalSpan span;
-      span.logical_tensor = logical_tensor;
-      span.logical_offset_bytes =
-          (state * static_cast<uint64_t>(global_head_count) +
-           static_cast<uint64_t>(global_head)) *
-          head_dim * element_bytes;
-      span.physical_offset_bytes =
-          component_offset_bytes +
-          static_cast<uint64_t>(local_head) * head_dim * feature_stride +
-          state * state_stride;
-      span.bytes_per_region = element_bytes;
-      span.repeat_count = head_dim;
-      span.logical_stride_bytes = element_bytes;
-      span.physical_stride_bytes = feature_stride;
-      span.owner_tp_rank =
-          replicated ? static_cast<int32_t>(global_head * replica_count)
-                     : context.tp_rank;
-      descriptor->spans.emplace_back(std::move(span));
-    }
-  }
-#else
   const uint64_t bytes_per_head =
       static_cast<uint64_t>(context.linear_key_head_dim) *
       tensor.element_size();
@@ -387,7 +371,6 @@ bool append_conv_component(const CacheTensorLayoutContext& context,
                              : context.tp_rank;
     descriptor->spans.emplace_back(std::move(span));
   }
-#endif
   return true;
 }
 
@@ -397,33 +380,22 @@ bool describe_conv(const CacheTensorLayoutContext& context,
   const torch::Tensor& tensor = cache_tensor->tensor;
   if (!tensor.is_contiguous() || tensor.dim() != 3 ||
       context.linear_key_head_dim <= 0) {
-#if defined(USE_MUSA)
-    return fail("CONV cache tensor must use [slot, packed_heads, state]",
-                error);
-#else
     return fail("CONV cache tensor must use [slot, state, packed_heads]",
                 error);
-#endif
   }
 
+  const LinearHeadTpCoordinates head_tp = resolve_linear_head_tp(context);
   const int64_t local_key_heads =
-      context.linear_key_head_count >= context.tp_size
-          ? context.linear_key_head_count / context.tp_size
+      context.linear_key_head_count >= head_tp.size
+          ? context.linear_key_head_count / head_tp.size
           : 1;
   const int64_t local_value_heads =
-      context.linear_value_head_count >= context.tp_size
-          ? context.linear_value_head_count / context.tp_size
+      context.linear_value_head_count >= head_tp.size
+          ? context.linear_value_head_count / head_tp.size
           : 1;
   const int64_t expected_features =
       context.linear_key_head_dim * (local_key_heads * 2 + local_value_heads);
-#if defined(USE_MUSA)
-  constexpr int64_t kFeatureAxis = 1;
-  constexpr int64_t kStateAxis = 2;
-#else
-  constexpr int64_t kFeatureAxis = 2;
-  constexpr int64_t kStateAxis = 1;
-#endif
-  if (tensor.size(kFeatureAxis) != expected_features) {
+  if (tensor.size(2) != expected_features) {
     return fail("CONV packed feature size differs from producer metadata",
                 error);
   }
@@ -431,14 +403,15 @@ bool describe_conv(const CacheTensorLayoutContext& context,
   LogicalShardDescriptor descriptor;
   descriptor.kind = LogicalShardKind::COMPOSITE;
   descriptor.resource_scope = CacheResourceScope::SEQUENCE;
-  descriptor.spans.reserve(static_cast<size_t>(
-      (local_key_heads * 2 + local_value_heads) * tensor.size(kStateAxis)));
+  descriptor.partitioned_across_cp = head_tp.size > context.tp_size;
+  descriptor.spans.reserve(
+      static_cast<size_t>(local_key_heads * 2 + local_value_heads));
   const uint64_t bytes_per_head =
       static_cast<uint64_t>(context.linear_key_head_dim) *
-      tensor_stride_bytes(tensor, kFeatureAxis);
+      tensor.element_size();
   if (!append_conv_component(context,
                              tensor,
-                             "conv_key_a",
+                             /*logical_tensor=*/"conv_key_a",
                              context.linear_key_head_count,
                              local_key_heads,
                              /*component_offset_bytes=*/0,
@@ -447,7 +420,7 @@ bool describe_conv(const CacheTensorLayoutContext& context,
       !append_conv_component(
           context,
           tensor,
-          "conv_key_b",
+          /*logical_tensor=*/"conv_key_b",
           context.linear_key_head_count,
           local_key_heads,
           static_cast<uint64_t>(local_key_heads) * bytes_per_head,
@@ -456,7 +429,7 @@ bool describe_conv(const CacheTensorLayoutContext& context,
       !append_conv_component(
           context,
           tensor,
-          "conv_value",
+          /*logical_tensor=*/"conv_value",
           context.linear_value_head_count,
           local_value_heads,
           static_cast<uint64_t>(local_key_heads * 2) * bytes_per_head,
@@ -490,67 +463,31 @@ int64_t physical_rows_per_resource(KVCacheTensorRole role,
     return indexer_pages_per_block();
   }
   if (role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE ||
-      role == KVCacheTensorRole::WINDOW) {
+      role == KVCacheTensorRole::SWA) {
     return std::max<int64_t>(replicated_block_pages, 1);
   }
   return 1;
 }
 
-void record_group_block_capacities(const std::vector<KVCache>& kv_caches,
-                                   CacheTensorLayoutContext* tensor_layout) {
-  CHECK(tensor_layout != nullptr);
-  // MLA contexts describe every tensor through the replicated-tensor
-  // contract, which never reads a pool span, and their K/V tensors (NPU NZ
-  // layout) legitimately carry different token-axis spans within one pool.
-  // Recording would only trip the pool-span consistency check.
-  if (tensor_layout->enable_mla) {
-    return;
-  }
-  const int64_t token_axis = tensor_layout->head_major_layout ? 2 : 1;
-  for (const KVCache& cache : kv_caches) {
-    for (const KVCacheTensor& cache_tensor : cache.get_cache_tensors()) {
-      // A producer-supplied descriptor can expose an opaque physical page
-      // without a token axis, such as the padded MUSA Model1 byte view. Its
-      // shape must not redefine the token span of ordinary K/V in the pool.
-      if (cache_tensor.shard_descriptor.has_value()) {
-        continue;
-      }
-      // Only the K/V roles define their pool's token-axis span: compressed
-      // KPool gives INDEX and INDEX_SCALE a narrower span than the K/V
-      // tensors sharing their group, and their geometry is already covered
-      // by index_block_capacity and the group's K/V span.
-      if (!is_kv_head_role(cache_tensor.role)) {
-        continue;
-      }
-      const torch::Tensor& tensor = cache_tensor.tensor;
-      // Tensors without the token axis define no pool span; leave them to
-      // describe_cache_tensor, which rejects them with a precise error.
-      if (!tensor.defined() || tensor.dim() <= token_axis) {
-        continue;
-      }
-      const int64_t span = tensor.size(token_axis);
-      // Uniform pools run at the declared block capacity: recording their
-      // span would make describe validate the tensor against its own size,
-      // muting the producer-capacity check for every untyped model. Only
-      // pools deviating from the uniform capacity define an override.
-      if (span == tensor_layout->block_token_capacity) {
-        continue;
-      }
-      const auto [entry, inserted] =
-          tensor_layout->group_block_capacities.emplace(cache_tensor.group_id,
-                                                        span);
-      CHECK(inserted || entry->second == span)
-          << "Cache tensors of one pool must share the token-axis span, "
-          << "group_id=" << cache_tensor.group_id;
+int64_t effective_block_token_capacity(const CacheTensorLayoutContext& context,
+                                       const KVCacheTensor& cache_tensor) {
+  if (context.has_grouped_cache_layout &&
+      (is_kv_head_role(cache_tensor.role) ||
+       cache_tensor.role == KVCacheTensorRole::SWA ||
+       cache_tensor.role == KVCacheTensorRole::INDEX ||
+       cache_tensor.role == KVCacheTensorRole::INDEX_SCALE)) {
+    const int64_t token_axis =
+        cache_tensor.role == KVCacheTensorRole::INDEX_SCALE ? 1
+        : context.head_major_layout                         ? 2
+                                                            : 1;
+    if (cache_tensor.tensor.dim() > token_axis) {
+      return cache_tensor.tensor.size(token_axis);
     }
   }
-}
-
-int64_t effective_block_token_capacity(const CacheTensorLayoutContext& context,
-                                       int32_t group_id) {
-  const auto it = context.group_block_capacities.find(group_id);
-  if (it != context.group_block_capacities.end()) {
-    return it->second;
+  if ((cache_tensor.role == KVCacheTensorRole::INDEX ||
+       cache_tensor.role == KVCacheTensorRole::INDEX_SCALE) &&
+      context.index_block_capacity > 0) {
+    return context.index_block_capacity;
   }
   return context.block_token_capacity;
 }
@@ -575,12 +512,11 @@ bool describe_cache_tensor(const CacheTensorLayoutContext& context,
     return describe_replicated_index_pages(index_pages, cache_tensor, error);
   }
 
-  // Typed-block pools cover a pool-specific token span per resource; resolve
-  // it once so every describe path below validates against the tensor's own
-  // pool geometry instead of the uniform scheduler block size.
+  // Grouped cache tensors sharing a scheduling resource can have different
+  // physical token-axis lengths.
   CacheTensorLayoutContext effective_context = context;
   effective_context.block_token_capacity =
-      effective_block_token_capacity(context, cache_tensor->group_id);
+      effective_block_token_capacity(context, *cache_tensor);
 
 #if !defined(USE_NPU) && !defined(USE_MLU)
   // Preserve the existing MLA transfer contract on other backends.
@@ -626,10 +562,6 @@ bool describe_cache_tensor(const CacheTensorLayoutContext& context,
     // grouped cache both allocate INDEX/INDEX_SCALE with a physical head
     // dimension of one on every TP rank.
     CacheTensorLayoutContext index_context = effective_context;
-    if (effective_context.index_block_capacity > 0) {
-      index_context.block_token_capacity =
-          effective_context.index_block_capacity;
-    }
     return describe_attention_heads(index_context,
                                     /*global_head_count=*/1,
                                     /*replicated_block_pages=*/1,
@@ -641,6 +573,54 @@ bool describe_cache_tensor(const CacheTensorLayoutContext& context,
   // replicas. This covers grouped state tensors and preserves their independent
   // logical identities instead of treating them as KEY-shaped bytes.
   return describe_replicated_tensor(cache_tensor, error);
+}
+
+CacheTensorLayoutContext make_cache_tensor_layout_context(
+    const ParallelArgs& parallel_args,
+    const ModelArgs& model_args,
+    int64_t block_token_capacity,
+    const LinearAttentionPolicy& linear_policy) {
+  CHECK_GT(parallel_args.dp_size(), 0);
+  CHECK_GT(parallel_args.cp_size(), 0);
+  CHECK_GT(block_token_capacity, 0);
+  CacheTensorLayoutContext context;
+  const int32_t tp_size = parallel_args.world_size() / parallel_args.dp_size() /
+                          parallel_args.cp_size();
+  CHECK_GT(tp_size, 0);
+  const int32_t rank_in_dp =
+      parallel_args.rank() % (parallel_args.cp_size() * tp_size);
+  context.tp_rank = rank_in_dp % tp_size;
+  context.tp_size = tp_size;
+  context.block_token_capacity = block_token_capacity;
+  context.kv_head_count =
+      model_args.n_kv_heads().value_or(model_args.n_heads());
+  context.index_head_count = model_args.index_n_heads();
+  context.linear_head_tp_size = static_cast<int32_t>(
+      linear_head_tp_size(linear_policy, tp_size, parallel_args.cp_size()));
+  context.linear_head_tp_rank = rank_in_dp % context.linear_head_tp_size;
+  context.linear_key_head_count = model_args.linear_num_key_heads();
+  context.linear_value_head_count = model_args.linear_num_value_heads();
+  context.linear_key_head_dim = model_args.linear_key_head_dim();
+  context.enable_mla = model_args.enable_mla();
+#if defined(USE_MLU) || defined(USE_ILU)
+  context.head_major_layout = true;
+#endif
+  return context;
+}
+
+void apply_cache_shape_layout(const KVCacheShape& shape,
+                              CacheTensorLayoutContext* context) {
+  CHECK(context != nullptr);
+  context->has_grouped_cache_layout = shape.has_grouped_cache_layout();
+  context->linear_ssm_checkpoint_stride = shape.linear_ssm_checkpoint_stride();
+  context->replicated_block_pages =
+      std::max<int64_t>(shape.replicated_block_pages(), 1);
+  context->index_block_capacity = 0;
+  if (shape.kpool_layout() == KPoolCacheLayout::COMPRESSED_WITH_TAIL &&
+      shape.has_index_cache_shape()) {
+    context->index_block_capacity =
+        shape.index_cache_shape().at(context->head_major_layout ? 2 : 1);
+  }
 }
 
 }  // namespace xllm

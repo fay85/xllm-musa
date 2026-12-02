@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/kernels/ops_api.h"
 #include "core/layers/common/add_matmul.h"
 #include "core/layers/common/rms_norm.h"
+#include "core/layers/npu/npu_lm_head_impl.h"
 #include "core/layers/npu/rotary_embedding.h"
 #include "framework/model_loader.h"
 #include "models/llm/qwen3.h"
@@ -150,11 +151,20 @@ class DFlash2Qwen3ModelImpl final : public ::xllm::QWen3ModelImpl {
     tp_size_ = parallel_args.world_size() / (dp_size * cp_size);
     tp_rank_ = parallel_args.rank() % tp_size_;
 
-    fc_ = register_module("fc",
-                          layer::AddMatmul(args.hidden_size() * args.n_layers(),
-                                           args.hidden_size(),
-                                           /*with_bias=*/false,
-                                           tensor_options_));
+    // fc fuses the target's captured hidden states (dflash_config.
+    // target_layer_ids), not the draft's own layers: its input width is
+    // hidden_size * len(target_layer_ids), which can differ from n_layers.
+    const int64_t num_fused_target_layers =
+        static_cast<int64_t>(args.dflash2_target_layer_ids().size());
+    CHECK_GT(num_fused_target_layers, 0)
+        << "DFlash2 requires dflash_config.target_layer_ids in the draft "
+           "config.";
+    fc_ = register_module(
+        "fc",
+        layer::AddMatmul(args.hidden_size() * num_fused_target_layers,
+                         args.hidden_size(),
+                         /*with_bias=*/false,
+                         tensor_options_));
     hidden_norm_ = register_module(
         "hidden_norm",
         layer::RMSNorm(
@@ -208,6 +218,12 @@ class DFlash2Qwen3ModelImpl final : public ::xllm::QWen3ModelImpl {
                                std::vector<KVCache>& kv_caches,
                                const ModelInputParams& input_params) {
     const int64_t num_layers = static_cast<int64_t>(layers_.size());
+    CHECK(positions.defined()) << "DFlash2 context positions are undefined.";
+    CHECK_EQ(positions.dim(), 1)
+        << "DFlash2 draft context positions must be token-aligned 1-D; "
+           "MRoPE [3, T] must be normalized by the worker before scatter.";
+    CHECK_EQ(positions.numel(), target_hidden.size(0))
+        << "DFlash2 draft context position/hidden count mismatch.";
     CHECK_EQ(static_cast<int64_t>(kv_caches.size()), num_layers);
     CHECK_EQ(device_cache_slots.numel(), target_hidden.size(0));
     torch::Tensor projected_hidden = fc_->forward(target_hidden);
@@ -420,14 +436,21 @@ class DFlash2Qwen3ForCausalLMImpl final
 
   using Base::logits;
 
+  // The target normally shares its fused NpuLmHead here. Native qwen3_5 VLM
+  // instead shares the plain LmHead through Base::set_lm_head().
+  virtual void set_npu_lm_head(layer::NpuLmHead& head) {
+    CHECK(!head.is_empty()) << "DFlash2 requires a non-empty shared lm_head";
+    shared_npu_lm_head_ = head;
+  }
+
   torch::Tensor logits(const torch::Tensor& hidden_states,
                        const torch::Tensor& selected_idxes,
-                       torch::Tensor& out_hidden) {
-    out_hidden = selected_idxes.defined()
-                     ? hidden_states.index_select(
-                           /*dim=*/0, selected_idxes.to(torch::kLong))
-                     : hidden_states;
-    return lm_head_(out_hidden);
+                       torch::Tensor& out_hidden) override {
+    if (!shared_npu_lm_head_.is_empty()) {
+      return shared_npu_lm_head_->forward_with_hidden(
+          hidden_states, selected_idxes, out_hidden, /*nodeId=*/0);
+    }
+    return Base::logits(hidden_states, selected_idxes, out_hidden);
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader,
@@ -455,6 +478,9 @@ class DFlash2Qwen3ForCausalLMImpl final
       const torch::Tensor& anchor_token_ids) {
     return model_->candidates(hidden_states, unary_logits, anchor_token_ids);
   }
+
+ private:
+  layer::NpuLmHead shared_npu_lm_head_ = nullptr;
 };
 TORCH_MODULE(DFlash2Qwen3ForCausalLM);
 

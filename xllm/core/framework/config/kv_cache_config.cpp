@@ -17,8 +17,11 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <cmath>
+
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/platform/platform.h"
 
 DEFINE_int32(block_size,
              128,
@@ -59,11 +62,31 @@ DEFINE_bool(enable_in_batch_prefix_cache,
             "Whether to cache admitted prefill full blocks into the prefix "
             "cache so that later requests in the same batch can share them.");
 
-DEFINE_int64(max_linear_state_cache_slots,
-             0,
-             "Maximum active linear-attention state cache slots. 0 uses "
-             "ceil(1.5 * max_seqs_per_batch) for Decode with prefix cache, "
-             "otherwise derives capacity from the available KV cache budget.");
+DEFINE_int64(
+    max_linear_state_cache_slots,
+    0,
+    "Maximum active linear-attention state cache slots. 0 uses the smaller "
+    "of ceil(1.5 * max_seqs_per_batch) and the proportional KV cache budget "
+    "for Decode with prefix cache, otherwise derives capacity from the "
+    "available KV cache budget.");
+
+DEFINE_int32(
+    prefill_layerwise_num_buffers,
+    0,
+    "Shared prefill KV buffers for layers 1 onward, plus a dedicated "
+    "resident layer-0 buffer. With uniform layers and a Device-limited "
+    "budget, unchanged B < layers gives about B/(B+1) of the previous "
+    "block count. 0 disables offload; positive "
+    "values require task=generate, NPU TORCH PREFILL-only/PUSH on "
+    "glm_moe_dsa with DP=1. CP>1 additionally requires an explicit "
+    "kv_split_size=1. Prefill stays eager; graph mode is admitted "
+    "only with the python DFlash2 target, and a positive "
+    "num_speculative_tokens counts as speculative intent.");
+
+DEFINE_double(prefill_layerwise_host_memory_gb,
+              8.0,
+              "Maximum pinned Host KV memory per prefill worker in GiB when "
+              "prefill_layerwise_num_buffers is positive.");
 
 DEFINE_uint32(xxh3_128bits_seed, 1024, "Default XXH3 128-bits hash seed.");
 
@@ -88,6 +111,8 @@ void KVCacheConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(indexer_cache_dtype);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_prefix_cache);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_in_batch_prefix_cache);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_layerwise_num_buffers);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_layerwise_host_memory_gb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_linear_state_cache_slots);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(xxh3_128bits_seed);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_xtensor);
@@ -102,6 +127,8 @@ void KVCacheConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(indexer_cache_dtype);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_prefix_cache);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_in_batch_prefix_cache);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_layerwise_num_buffers);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_layerwise_host_memory_gb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_linear_state_cache_slots);
   XLLM_CONFIG_ASSIGN_FROM_JSON(xxh3_128bits_seed);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_xtensor);
@@ -126,6 +153,10 @@ void KVCacheConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_in_batch_prefix_cache);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, prefill_layerwise_num_buffers);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, prefill_layerwise_host_memory_gb);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, max_linear_state_cache_slots);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, xxh3_128bits_seed);
@@ -149,6 +180,20 @@ void KVCacheConfig::initialize() {
 }
 
 void KVCacheConfig::validate() const {
+  CHECK_GE(prefill_layerwise_num_buffers_, 0);
+  CHECK(std::isfinite(prefill_layerwise_host_memory_gb_));
+  CHECK_GT(prefill_layerwise_host_memory_gb_, 0.0);
+  CHECK_LE(prefill_layerwise_host_memory_gb_, 1048576.0)
+      << "Prefill Host budget must fit in an int64 byte count.";
+  // MUSA only implements the model-dtype KV cache today: kv_cache_dtype
+  // feeds the size estimator but not the allocation, so a non-auto value
+  // would under-count the block budget while tensors stay in the model
+  // dtype. Reject it at startup until the fp8/int8 storage path is ported.
+  if (Platform::is_musa() && kv_cache_dtype_ != "auto") {
+    LOG(FATAL) << "kv_cache_dtype=\"" << kv_cache_dtype_
+               << "\" is not supported on MUSA yet; the KV cache is always "
+               << "allocated in the model dtype. Set --kv_cache_dtype=auto.";
+  }
   if (indexer_cache_dtype_ != "auto" && indexer_cache_dtype_ != "int8") {
     LOG(FATAL) << "Invalid indexer_cache_dtype=\"" << indexer_cache_dtype_
                << "\". Supported values are exactly \"auto\" and \"int8\".";

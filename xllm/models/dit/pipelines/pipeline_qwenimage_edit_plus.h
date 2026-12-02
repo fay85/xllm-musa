@@ -17,24 +17,30 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/dit_model_loader.h"
+#include "core/framework/lora/dit_lora_runtime.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/model_context.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/request/dit_request_state.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/state_dict/utils.h"
+#include "core/layers/common/lora/lora_linear.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "models/dit/autoencoders/autoencoder_kl.h"
 #include "models/dit/autoencoders/autoencoder_kl_qwenimage.h"
@@ -42,7 +48,15 @@ limitations under the License.
 #include "models/dit/transformers/transformer_qwen_image.h"
 #include "models/dit/utils/util.h"
 #include "models/model_registry.h"
-#if defined(USE_DCU)
+#if defined(USE_NPU)
+#include <acl/acl.h>
+#ifdef TORCH_HIGHER_THAN_PTA6
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
+#else
+#include <torch_npu/csrc/aten/NPUNativeFunctions.h>
+#endif
+#endif
+#if defined(USE_NPU) || defined(USE_DCU)
 #include "models/vlm/qwen2_5_vl.h"
 #endif
 #include "processors/qwen2_vl_image_processor.h"
@@ -52,7 +66,7 @@ limitations under the License.
 
 namespace xllm {
 
-#if defined(USE_DCU)
+#if defined(USE_NPU) || defined(USE_DCU)
 using QwenImageEditTextEncoder = Qwen2_5_VLForConditionalGeneration;
 #endif
 
@@ -85,9 +99,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
   QwenImageEditPlusPipelineImpl(const DiTModelContext& context)
       : context_(context),
         parallel_args_(context.get_parallel_args()),
-#if defined(USE_DCU)
-        vl_image_processor_(context.get_model_args("processor")),
-#endif
         vae_model_args_(context.get_model_args("vae")) {
     options_ = context.get_tensor_options();
     dtype_ = options_.dtype().toScalarType();
@@ -122,34 +133,61 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     scheduler_ =
         FlowMatchEulerDiscreteScheduler(context.get_model_context("scheduler"));
 
-#if defined(USE_DCU)
-    const auto& original_parallel_args = context.get_parallel_args();
-    ParallelArgs vlm_parallel_args = original_parallel_args;
-    if (original_parallel_args.tp_group_ == nullptr) {
-      if (original_parallel_args.dit_tp_group_ != nullptr) {
-        vlm_parallel_args.tp_group_ = original_parallel_args.dit_tp_group_;
-      } else {
-        const int32_t vlm_tp_port =
-            get_qwen_image_edit_vlm_tp_port(original_parallel_args.rank());
-        LOG(INFO) << "Creating single-rank Qwen-Image-Edit VLM ProcessGroup on "
-                  << "127.0.0.1:" << vlm_tp_port;
-        vlm_tp_group_ =
-            create_process_group(/*rank=*/0,
-                                 /*world_size=*/1,
-                                 /*rank_size=*/1,
-                                 vlm_tp_port,
-                                 /*trans=*/false,
-                                 /*host=*/"127.0.0.1",
-                                 /*group_name=*/"vlm_tp_group_qwen_image_edit",
-                                 options_.device());
-        vlm_parallel_args.tp_group_ = vlm_tp_group_.get();
+#if defined(USE_NPU) || defined(USE_DCU)
+    if (DiTConfig::get_instance().dit_enable_text_encoder()) {
+#if defined(USE_NPU)
+      ProcessGroup* text_encoder_group =
+          context.get_parallel_args().dit_text_encoder_tp_group_;
+      CHECK(text_encoder_group != nullptr)
+          << "QwenImageEditPlus in-process encoder requires a text encoder TP "
+             "group";
+      ParallelArgs vlm_parallel_args(text_encoder_group->rank(),
+                                     text_encoder_group->world_size(),
+                                     text_encoder_group);
+      vlm_parallel_args.tp_size(text_encoder_group->world_size());
+      vlm_parallel_args.tp_group_ = text_encoder_group;
+#else
+      const auto& original_parallel_args = context.get_parallel_args();
+      ParallelArgs vlm_parallel_args = original_parallel_args;
+      if (original_parallel_args.tp_group_ == nullptr) {
+        if (original_parallel_args.dit_tp_group_ != nullptr) {
+          vlm_parallel_args.tp_group_ = original_parallel_args.dit_tp_group_;
+        } else {
+          const int32_t vlm_tp_port =
+              get_qwen_image_edit_vlm_tp_port(original_parallel_args.rank());
+          LOG(INFO)
+              << "Creating single-rank Qwen-Image-Edit VLM ProcessGroup on "
+              << "127.0.0.1:" << vlm_tp_port;
+          vlm_tp_group_ = create_process_group(
+              /*rank=*/0,
+              /*world_size=*/1,
+              /*rank_size=*/1,
+              vlm_tp_port,
+              /*trans=*/false,
+              /*host=*/"127.0.0.1",
+              /*group_name=*/"vlm_tp_group_qwen_image_edit",
+              options_.device());
+          vlm_parallel_args.tp_group_ = vlm_tp_group_.get();
+        }
       }
+#endif
+      ModelArgs text_encoder_args = context.get_model_args("text_encoder");
+#if defined(USE_NPU)
+      text_encoder_args.encoder_embedding_mode(false);
+      text_encoder_args.embedding_mode(true);
+#endif
+      vl_image_processor_ = std::make_unique<Qwen2VLImageProcessor>(
+          context.get_model_args("processor"));
+      text_encoder_ =
+          register_module("text_encoder",
+                          QwenImageEditTextEncoder(ModelContext(
+                              vlm_parallel_args,
+                              text_encoder_args,
+                              context.get_quant_args("text_encoder"),
+                              context.get_tensor_options())));
+      LOG(INFO) << "QwenImageEditPlus in-process encoder configured: TP="
+                << vlm_parallel_args.tp_group_->world_size();
     }
-    text_encoder_ = QwenImageEditTextEncoder(
-        ModelContext(vlm_parallel_args,
-                     context.get_model_args("text_encoder"),
-                     context.get_quant_args("text_encoder"),
-                     context.get_tensor_options()));
 #endif
 
     vae_image_processor_ =
@@ -165,9 +203,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     register_module("vae", vae_);
     register_module("scheduler", scheduler_);
     register_module("transformer", transformer_);
-#if defined(USE_DCU)
-    register_module("text_encoder", text_encoder_);
-#endif
     register_module("vae_image_processor", vae_image_processor_);
 
     use_layer3d_rope_ = context.get_model_context("transformer")
@@ -194,7 +229,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     }
   }
 
-#if defined(USE_DCU)
+#if defined(USE_NPU) || defined(USE_DCU)
   torch::Tensor build_qwen2_5_vl_mrope_positions(
       const torch::Tensor& input_ids,
       const torch::Tensor& attention_mask,
@@ -347,13 +382,25 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       params.meta.actual_num_sequences = static_cast<int32_t>(batch_size);
       params.meta.q_max_seq_len = max_seq_len;
       params.meta.kv_max_seq_len = max_seq_len;
+#if defined(USE_NPU)
+      CHECK_EQ(batch_size, 1) << "QwenImageEditPlus in-process encoder "
+                                 "requires request batch size 1";
+      const torch::Tensor lengths =
+          torch::tensor(seq_lens, torch::kInt32).to(tokens.device());
+      params.attention.device.q_seq_lens = lengths;
+      params.attention.device.kv_seq_lens = lengths;
+      params.attention.device.q_cu_seq_lens = lengths;
+      params.attention.host.q_cu_seq_lens = seq_lens;
+      params.prefill_without_cache = true;
+#else
       auto cu_seqlens =
           torch::tensor(cu_seqlens_vec, torch::kInt).to(tokens.device());
       params.attention.device.q_seq_lens = cu_seqlens;
       params.attention.device.kv_seq_lens = cu_seqlens;
       params.attention.device.q_cu_seq_lens = cu_seqlens;
-      params.attention.host.q_seq_lens = seq_lens;
       params.attention.host.q_cu_seq_lens = cu_seqlens_vec;
+#endif
+      params.attention.host.q_seq_lens = seq_lens;
       params.attention.host.kv_seq_lens = seq_lens;
       params.meta.batch_forward_type = BatchForwardType::PREFILL;
     }
@@ -402,7 +449,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       const std::vector<torch::Tensor>& image,
       torch::TensorOptions& options,
       int64_t max_sequence_length) {
-#if defined(USE_DCU)
+#if defined(USE_NPU) || defined(USE_DCU)
     CHECK(tokenizer_ != nullptr) << "Tokenizer not loaded";
     CHECK(!text_encoder_.is_empty()) << "Text encoder not loaded";
 
@@ -453,7 +500,11 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       std::vector<torch::Tensor> vl_images;
       vl_images.reserve(per_sample_images[static_cast<size_t>(b)].size());
       for (auto img : per_sample_images[static_cast<size_t>(b)]) {
+#if defined(USE_NPU)
+        img = img.to(torch::kCPU, torch::kFloat32);
+#else
         img = img.to(torch::kFloat32);
+#endif
         float max_val = img.max().item<float>();
         if (max_val <= 1.1f) {
           img = img.clamp(0.0f, 1.0f) * 255.0f;
@@ -464,11 +515,14 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       }
 
       std::vector<MMDataItem> mm_items;
-      if (!vl_images.empty()) {
-        CHECK(vl_image_processor_.process(vl_images, mm_items))
+      mm_items.reserve(vl_images.size());
+      for (const torch::Tensor& vl_image : vl_images) {
+        std::vector<MMDataItem> image_items;
+        CHECK(vl_image_processor_->process({vl_image}, image_items))
             << "VL image processor failed";
-        CHECK(!mm_items.empty())
-            << "VL image processor produced no image items";
+        CHECK_EQ(image_items.size(), 1)
+            << "VL image processor must produce one item per reference image";
+        mm_items.emplace_back(std::move(image_items.front()));
       }
       std::vector<torch::Tensor> sample_grids;
       sample_grids.reserve(mm_items.size());
@@ -556,6 +610,10 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     if (batch_tokens.empty()) {
       batch_tokens.resize(static_cast<size_t>(batch_size));
     }
+
+#if defined(USE_NPU)
+    max_sequence_length = static_cast<int64_t>(batch_tokens.front().size());
+#endif
 
     int32_t pad_token_id = text_encoder_args.pad_token_id();
     if (pad_token_id == 0) {
@@ -1179,10 +1237,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
               << loader->model_root_path();
     auto transformer_loader = loader->take_component_loader("transformer");
     auto vae_loader = loader->take_component_loader("vae");
-#if defined(USE_DCU)
-    auto clip_loader = loader->take_component_loader("text_encoder");
-    auto tokenizer_loader = loader->take_component_loader("tokenizer");
-#endif
     LOG(INFO) << " QwenImageEditplus model components loaded, start to load "
                  "weights to sub models";
 
@@ -1197,18 +1251,187 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
 
     LOG(INFO) << "QwenImageEditPlusPipeline moving transformer to device";
     transformer_->to(options_.device());
+#if defined(USE_NPU)
+    // After Module::to — ND→FRACTAL_NZ for 2-D float MatMul weights so
+    // hot-path MatMul can skip TransData. Bias / LN / int8 left unchanged.
+    for (auto& named : transformer_->named_parameters(/*recurse=*/true)) {
+      torch::Tensor& tensor = named.value();
+      if (!tensor.defined() || !tensor.device().is_privateuseone() ||
+          tensor.dim() != 2 || !tensor.is_floating_point()) {
+        continue;
+      }
+#ifdef TORCH_HIGHER_THAN_PTA6
+      if (at_npu::native::get_npu_format(tensor) == ACL_FORMAT_FRACTAL_NZ) {
+        continue;
+      }
+      tensor.set_data(
+          at_npu::native::npu_format_cast(tensor, ACL_FORMAT_FRACTAL_NZ));
+#else
+      if (at_npu::native::NPUNativeFunctions::get_npu_format(tensor) ==
+          ACL_FORMAT_FRACTAL_NZ) {
+        continue;
+      }
+      tensor.set_data(at_npu::native::NPUNativeFunctions::npu_format_cast(
+          tensor, ACL_FORMAT_FRACTAL_NZ));
+#endif
+    }
+#endif
     LOG(INFO) << "QwenImageEditPlusPipeline transformer loaded";
 
-#if defined(USE_DCU)
-    LOG(INFO) << "QwenImageEditPlusPipeline loading text_encoder weights";
-    text_encoder_->load_model(std::move(clip_loader));
-    LOG(INFO) << "QwenImageEditPlusPipeline moving text_encoder to device";
-    text_encoder_->to(options_.device(), dtype_);
-    LOG(INFO) << "QwenImageEditPlusPipeline text_encoder loaded";
+#if defined(USE_NPU) || defined(USE_DCU)
+    if (DiTConfig::get_instance().dit_enable_text_encoder()) {
+      auto text_encoder_loader = loader->take_component_loader("text_encoder");
+      auto tokenizer_loader = loader->take_component_loader("tokenizer");
+      LOG(INFO) << "QwenImageEditPlusPipeline loading text_encoder weights";
+      text_encoder_->load_model(std::move(text_encoder_loader));
+      LOG(INFO) << "QwenImageEditPlusPipeline moving text_encoder to device";
+      text_encoder_->to(options_.device(), dtype_);
+      LOG(INFO) << "QwenImageEditPlusPipeline text_encoder loaded";
 
-    tokenizer_ = tokenizer_loader->tokenizer();
-    LOG(INFO) << "QwenImageEditPlusPipeline tokenizer loaded";
+      tokenizer_ = tokenizer_loader->tokenizer();
+      LOG(INFO) << "QwenImageEditPlusPipeline tokenizer loaded";
+    }
 #endif
+  }
+
+  bool load_lora_model(const LoRAConfig& config,
+                       const std::vector<LoRARequest>& requests) {
+    using ParallelType = dit::DiTLoRARuntime::ParallelType;
+    dit::DiTLoRARuntime::Targets targets;
+    const auto add_target = [&targets](std::string name,
+                                       dit::DiTLoRARuntime::Target target) {
+      const auto [position, inserted] =
+          targets.try_emplace(std::move(name), std::move(target));
+      CHECK(inserted) << "Duplicate Qwen Image LoRA target: "
+                      << position->first;
+    };
+    // A fused QKV projection serves three independent adapter entries, one
+    // per lane, installed at the lane's offset in the fused output.
+    const auto expand_fused_qkv =
+        [&add_target](const std::string& proj_name,
+                      layer::LoRABaseColumnParallelLinearImpl& projector,
+                      int64_t tp_rank,
+                      int64_t tp_size) -> bool {
+      static constexpr std::array<const char*, 3> kQKVLanes = {
+          "to_q", "to_k", "to_v"};
+      static constexpr std::array<const char*, 3> kAddQKVLanes = {
+          "add_q_proj", "add_k_proj", "add_v_proj"};
+      const std::array<const char*, 3>* lanes = nullptr;
+      std::string_view marker;
+      if (proj_name.ends_with(".to_qkv")) {
+        lanes = &kQKVLanes;
+        marker = "to_qkv";
+      } else if (proj_name.ends_with(".add_qkv")) {
+        lanes = &kAddQKVLanes;
+        marker = "add_qkv";
+      } else {
+        return false;
+      }
+      const torch::Tensor weight = projector.weight();
+      CHECK_EQ(weight.dim(), 2);
+      CHECK_EQ(weight.size(0) % 3, 0);
+      const int64_t lane_output = weight.size(0) / 3;
+      const std::string base =
+          proj_name.substr(0, proj_name.size() - marker.size());
+      for (int64_t lane = 0; lane < 3; ++lane) {
+        add_target(
+            base + (*lanes)[lane],
+            dit::DiTLoRARuntime::Target{
+                ParallelType::COLUMN,
+                weight.size(1),
+                lane_output,
+                weight.scalar_type(),
+                tp_rank,
+                tp_size,
+                /*layout=*/{},
+                [projector_ptr = &projector, offset = lane * lane_output](
+                    uint64_t adapter_id,
+                    torch::Tensor a,
+                    torch::Tensor b,
+                    float scaling) {
+                  projector_ptr->load_state_dict(
+                      adapter_id, std::move(a), std::move(b), scaling, offset);
+                }});
+      }
+      return true;
+    };
+
+    // Targets only live for this synchronous load. The transformer owns the
+    // projectors throughout the call.
+    lora::visit_lora_projectors<layer::LoRABaseColumnParallelLinearImpl,
+                                layer::LoRABaseRowParallelLinearImpl,
+                                layer::LoRABaseAddMatmulWeightTransposedImpl>(
+        *transformer_,
+        /*root_prefix=*/"",
+        {{"attn_processor_.attn.qkv_linear", "attn.to_qkv"},
+         {"attn_processor_.attn.add_qkv_linear", "attn.add_qkv"},
+         {"attn_processor_.attn.q_linear", "attn.to_q"},
+         {"attn_processor_.attn.k_linear", "attn.to_k"},
+         {"attn_processor_.attn.v_linear", "attn.to_v"},
+         {"attn_processor_.attn.add_q_linear", "attn.add_q_proj"},
+         {"attn_processor_.attn.add_k_linear", "attn.add_k_proj"},
+         {"attn_processor_.attn.add_v_linear", "attn.add_v_proj"},
+         {"attn_processor_.attn.to_out.0", "attn.to_out.0"},
+         {"attn_processor_.attn.to_add_out_linear", "attn.to_add_out"},
+         {"linear1", "net.0.proj"},
+         {"linear2", "net.2"}},
+        [&](std::string proj_name, auto& projector) {
+          using Wrapper = std::remove_reference_t<decltype(projector)>;
+          if constexpr (std::is_same_v<
+                            Wrapper,
+                            layer::LoRABaseAddMatmulWeightTransposedImpl>) {
+            add_target(
+                std::move(proj_name),
+                dit::DiTLoRARuntime::Target{
+                    ParallelType::COLUMN,
+                    projector.in_features(),
+                    projector.out_features(),
+                    projector.weight_dtype(),
+                    /*tp_rank=*/0,
+                    /*tp_size=*/1,
+                    /*layout=*/{},
+                    [projector_ptr = &projector](uint64_t adapter_id,
+                                                 torch::Tensor a,
+                                                 torch::Tensor b,
+                                                 float scaling) {
+                      projector_ptr->load_state_dict(
+                          adapter_id, std::move(a), std::move(b), scaling);
+                    }});
+          } else {
+            constexpr bool kIsColumn =
+                std::is_same_v<Wrapper,
+                               layer::LoRABaseColumnParallelLinearImpl>;
+            const ProcessGroup* pg = projector.process_group();
+            const int64_t tp_rank = pg == nullptr ? 0 : pg->rank();
+            const int64_t tp_size = pg == nullptr ? 1 : pg->world_size();
+            if constexpr (kIsColumn) {
+              if (expand_fused_qkv(proj_name, projector, tp_rank, tp_size)) {
+                return;
+              }
+            }
+            const torch::Tensor weight = projector.weight();
+            CHECK_EQ(weight.dim(), 2);
+            add_target(
+                std::move(proj_name),
+                dit::DiTLoRARuntime::Target{
+                    kIsColumn ? ParallelType::COLUMN : ParallelType::ROW,
+                    weight.size(1),
+                    weight.size(0),
+                    weight.scalar_type(),
+                    tp_rank,
+                    tp_size,
+                    /*layout=*/{},
+                    [projector_ptr = &projector](uint64_t adapter_id,
+                                                 torch::Tensor a,
+                                                 torch::Tensor b,
+                                                 float scaling) {
+                      projector_ptr->load_state_dict(
+                          adapter_id, std::move(a), std::move(b), scaling);
+                    }});
+          }
+        });
+    return dit::DiTLoRARuntime::instance().load_adapters(
+        config, requests, device_, targets);
   }
 
  private:
@@ -1221,10 +1444,12 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
   xllm::VAEImageProcessor vae_image_processor_{nullptr};
   std::unique_ptr<Qwen2VLImageProcessor> qwen_image_processor_{nullptr};
   QwenImageTransformer2DModel transformer_{nullptr};
-#if defined(USE_DCU)
+#if defined(USE_NPU) || defined(USE_DCU)
   QwenImageEditTextEncoder text_encoder_{nullptr};
+  std::unique_ptr<Qwen2VLImageProcessor> vl_image_processor_;
+#endif
+#if defined(USE_DCU)
   std::unique_ptr<ProcessGroup> vlm_tp_group_;
-  Qwen2VLImageProcessor vl_image_processor_;
 #endif
   std::unique_ptr<Tokenizer> qwen_tokenizer_;
   std::unique_ptr<Tokenizer> tokenizer_;

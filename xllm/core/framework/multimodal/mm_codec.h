@@ -21,16 +21,31 @@ limitations under the License.
 #include <string>
 #include <string_view>
 
-#include "mm_type.h"
+#include "core/common/message.h"
+#include "core/common/types.h"
+#include "core/framework/multimodal/mm_type.h"
+#include "provider.pb.h"
 
 namespace xllm {
+
+struct PreparedMultimodalInput;
+Status decode_prepared_multimodal_input(const proto::MultimodalPrompt& prompt,
+                                        PreparedMultimodalInput& output);
+
+Status decode_media_input(const proto::MMInputData& source, MMContent& content);
+bool valid_image_media_input(const proto::ImageMediaInput& image);
+Status decode_image_media_input(const proto::ImageMediaInput& image,
+                                MMContent& content,
+                                std::string& payload);
 
 class OpenCVImageDecoder {
  public:
   OpenCVImageDecoder() = default;
   ~OpenCVImageDecoder() = default;
 
-  bool decode(std::string_view raw_data, torch::Tensor& t);
+  bool decode(std::string_view raw_data,
+              torch::Tensor& t,
+              bool preserve_alpha = false);
 };
 
 class OpenCVImageEncoder {
@@ -69,8 +84,8 @@ class FFmpegVideoEncoder final {
   FFmpegVideoEncoder() = default;
   ~FFmpegVideoEncoder() = default;
 
-  // Encode video tensor [T, C, H, W] (float32, RGB, 0-1 range) with explicit
-  // container format ("mp4", "avi", etc.).
+  // Encode CPU RGB video [T, 3, H, W]: float32 in [0, 1] or contiguous
+  // uint8 in [0, 255], with explicit container format ("mp4", "avi", etc.).
   bool encode(const torch::Tensor& video,
               double fps,
               const std::string& format,

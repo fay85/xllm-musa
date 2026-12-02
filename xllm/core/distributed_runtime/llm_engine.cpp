@@ -26,7 +26,6 @@ limitations under the License.
 #include <chrono>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 
@@ -35,6 +34,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/options.h"
 #include "core/common/global_flags.h"
+#include "core/distributed_runtime/engine_utils.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -48,19 +48,19 @@ limitations under the License.
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/platform/platform.h"
 #include "framework/block/block_utils.h"
-#include "framework/block/hierarchy_block_manager_pool.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_utils.h"
-#include "framework/kv_cache_transfer/push_route.h"
 #include "framework/model/model_args.h"
 #include "framework/model/mtp_utils.h"
 #include "framework/model_loader.h"
+#include "framework/parallel_state/linear_attention_parallel.h"
 #include "framework/xtensor/page_allocator.h"
 #include "framework/xtensor/phy_page_pool.h"
 #include "framework/xtensor/xtensor_allocator.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/params_utils.h"
+#include "runtime/prefill_layerwise_eligibility.h"
 #include "runtime/worker.h"
 #include "server/xllm_server_registry.h"
 #include "util/env_var.h"
@@ -166,16 +166,7 @@ void LLMEngine::init_worker_topology() {
 }
 
 runtime::DecodeGraphWarmupConfig LLMEngine::decode_graph_warmup_config() const {
-  runtime::DecodeGraphWarmupConfig warmup_config;
-  warmup_config.num_decoding_tokens = options_.num_decoding_tokens();
-  warmup_config.num_speculative_tokens = options_.num_speculative_tokens();
-  warmup_config.enable_graph_mode_decode_no_padding =
-      options_.enable_graph_mode_decode_no_padding();
-  if (Platform::is_npu()) {
-    warmup_config.max_graph_batch_size =
-        ExecutionConfig::get_instance().acl_graph_decode_batch_size_limit();
-  }
-  return warmup_config;
+  return build_decode_graph_warmup_config(options_);
 }
 
 void LLMEngine::process_group_test() {
@@ -265,6 +256,14 @@ bool LLMEngine::init_model(MasterStatus master_status) {
       options_.is_draft_engine(),
       ModelConfig::is_python_model_impl(
           ModelConfig::get_instance().model_impl()));
+  linear_attention_policy_ =
+      ModelRegistry::get_linear_attention_policy(args_.model_type());
+  const std::optional<std::string> linear_kv_split_error =
+      validate_linear_attention_kv_split(
+          args_,
+          linear_attention_policy_,
+          ParallelConfig::get_instance().kv_split_size_effective());
+  CHECK(!linear_kv_split_error.has_value()) << linear_kv_split_error.value();
   configure_prefix_cache(options_);
   quant_args_ = model_loader->quant_args();
 
@@ -273,17 +272,16 @@ bool LLMEngine::init_model(MasterStatus master_status) {
       is_glm5_next_target_model(args_)) {
     args_.num_speculative_tokens(options_.num_speculative_tokens());
   }
-
-  // The shared checkpoint also carries legacy MTP metadata. A DSpark draft
-  // owns all trained draft stages, not num_nextn_predict_layers caches.
-  if (options_.is_draft_engine() &&
-      options_.speculative_algorithm() == "DSpark" &&
-      util::is_deepseek_v4_model_type(args_.model_type())) {
-    CHECK_GT(args_.dspark_num_layers(), 0);
-    args_.model_type(std::string(util::kDeepseekV4DSparkModelType));
-    args_.n_layers(args_.dspark_num_layers());
-    args_.compress_ratios(std::vector<int32_t>(
-        static_cast<size_t>(args_.n_layers()), /*value=*/1));
+  // Block-diffusion targets (DFlash2/DSpark) run spec-verify batches of
+  // (num_speculative_tokens + 1) rows per sequence. Mirror the
+  // WorkerImpl::init_model sync so engine-form deployments that read
+  // ModelArgs (e.g. the C++ model impl sizing the MegaMoE communication
+  // capacity) see the live width as well.
+  if (options_.enable_speculative_decode() &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm()) &&
+      !options_.is_draft_engine()) {
+    args_.num_speculative_tokens(options_.num_speculative_tokens());
   }
 
   // A draft engine is fed token ids and detokenized by the target, so it
@@ -304,12 +302,14 @@ bool LLMEngine::init_model(MasterStatus master_status) {
   dtype_ = util::parse_dtype(args_.dtype(), options_.devices()[0]);
   // For qwen3_next hybrid attention.
   if (has_linear_attention_layers(args_)) {
+    const int64_t head_tp_size = linear_head_tp_size(
+        linear_attention_policy_, world_size, options_.cp_size());
     const int64_t linear_n_k_heads = args_.linear_num_key_heads();
     const int64_t linear_n_v_heads = args_.linear_num_value_heads();
     n_local_linear_k_heads_ =
-        std::max<int64_t>(1, linear_n_k_heads / world_size);
+        std::max<int64_t>(1, linear_n_k_heads / head_tp_size);
     n_local_linear_v_heads_ =
-        std::max<int64_t>(1, linear_n_v_heads / world_size);
+        std::max<int64_t>(1, linear_n_v_heads / head_tp_size);
   }
   // key + value for all layers
   LOG(INFO) << "Block info, block_size: " << options_.block_size()
@@ -317,20 +317,6 @@ bool LLMEngine::init_model(MasterStatus master_status) {
             << ", head_dim: " << head_dim_ << ", n_layers: " << args_.n_layers()
             << ", dtype: " << dtype_
             << ", kv_cache_dtype: " << options_.kv_cache_dtype();
-
-  if (options_.backend() == "vlm" && options_.max_encoder_cache_size() > 0) {
-    // A cached output holds one embedding row per multimodal token, plus one
-    // per deepstack layer.
-    const int64_t bytes_per_token =
-        args_.hidden_size() *
-        static_cast<int64_t>(1 + args_.mm_deepstack_visual_indexes().size()) *
-        static_cast<int64_t>(torch::elementSize(dtype_));
-    encoder_cache_directories_.reserve(dp_size_);
-    for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
-      encoder_cache_directories_.emplace_back(
-          options_.max_encoder_cache_size() * 1024 * 1024, bytes_per_token);
-    }
-  }
 
   if (tokenizer_ != nullptr) {
     const int64_t tokenizer_vocab_size = tokenizer_->vocab_size();
@@ -501,6 +487,28 @@ int64_t LLMEngine::get_effective_xtensor_weight_size(
 }
 
 KVCacheCapacity LLMEngine::estimate_kv_cache_capacity() {
+  if (util::is_deepseek_v4_model_type(args_.model_type())) {
+    CHECK_EQ(ParallelConfig::get_instance().kv_split_size_effective(), 1)
+        << "DSV4 grouped cache allocation does not support KV split.";
+  }
+  const KVCacheConfig& cache_config = KVCacheConfig::get_instance();
+  const int32_t prefill_buffers = cache_config.prefill_layerwise_num_buffers();
+  const PrefillLayerwiseEligibility layerwise_eligibility =
+      build_prefill_layerwise_eligibility(
+          options_,
+          args_.model_type(),
+          ModelConfig::get_instance().model_impl());
+  // The external draft engine shares the workers but owns no layerwise cache.
+  // Its target engine performs the single combined allocation.
+  const bool target_configures_layerwise =
+      prefill_buffers > 0 && !options_.is_draft_engine();
+  if (target_configures_layerwise) {
+    CHECK(layerwise_eligibility.supported())
+        << layerwise_eligibility.error().value();
+    CHECK_LE(prefill_buffers, args_.n_layers());
+  }
+  const int32_t active_prefill_buffers =
+      target_configures_layerwise ? prefill_buffers : 0;
   const int64_t max_cache_size = options_.max_cache_size();
   const double max_memory_utilization = options_.max_memory_utilization();
 
@@ -585,6 +593,11 @@ KVCacheCapacity LLMEngine::estimate_kv_cache_capacity() {
   estimate_options.enable_prefix_cache = options_.enable_prefix_cache();
   estimate_options.enable_disagg_pd = options_.enable_disagg_pd();
   estimate_options.instance_role = options_.instance_role();
+  estimate_options.prefill_layerwise_num_buffers = active_prefill_buffers;
+  estimate_options.prefill_layerwise_host_memory_bytes =
+      active_prefill_buffers > 0
+          ? cache_config.prefill_layerwise_host_memory_bytes()
+          : 0;
   estimate_options.dp_size = options_.dp_size();
   estimate_options.enable_dp_fair_token_budget =
       ::xllm::SchedulerConfig::get_instance().enable_dp_fair_token_budget();
@@ -626,7 +639,6 @@ bool LLMEngine::allocate_kv_cache(const KVCacheCapacity& kv_cache_cap) {
             << ", scale_slot_size: " << kv_cache_cap.scale_slot_size()
             << ", linear_slot_size: " << kv_cache_cap.linear_slot_size()
             << ", linear_blocks: " << kv_cache_cap.num_linear_state_blocks()
-            << ", linear_ckpt_slots: " << kv_cache_cap.num_linear_ckpt_blocks()
             << ", state_slots: "
             << ((has_linear_attention_layers(args_) ||
                  kv_cache_cap.kpool_tail_slot_size() > 0)
@@ -645,55 +657,25 @@ bool LLMEngine::allocate_kv_cache(const KVCacheCapacity& kv_cache_cap) {
             << ", n_layers: " << kv_cache_cap.n_layers()
             << ", kv_cache_dtype: " << options_.kv_cache_dtype();
 
-  CHECK_GT(kv_cache_cap.n_blocks(), 0) << "no memory for kv cache";
+  CHECK(kv_cache_cap.n_blocks() > 0 || kv_cache_cap.swa_count() > 0)
+      << "no memory for kv cache";
   const int32_t block_size = static_cast<int32_t>(kv_cache_cap.block_size());
   const bool has_gdn_state = has_linear_attention_layers(args_);
   const bool has_kpool_state = kv_cache_cap.kpool_tail_slot_size() > 0;
   const bool enable_state_cache = has_gdn_state || has_kpool_state;
-
   // Validate host offload before constructing block managers or asking workers
   // to allocate potentially large pinned host tensors.
-  const KVCacheShape kv_cache_shape(kv_cache_cap, args_, dp_local_tp_size_);
+  const KVCacheShape kv_cache_shape(
+      kv_cache_cap,
+      args_,
+      dp_local_tp_size_,
+      linear_head_tp_size(
+          linear_attention_policy_, dp_local_tp_size_, options_.cp_size()));
   const int32_t kv_split_size_eff =
       ::xllm::ParallelConfig::get_instance().kv_split_size_effective();
-  // Any registered role would fold more than one physical row per logical
-  // block for host transfer: the NPU indexer replicates every kv split page,
-  // and a standalone drafter (DFlash family) replicates the whole pool.
-  const bool needs_transfer_folding =
-      (Platform::requires_dsa_indexer_cache_replication() &&
-       kv_split_size_eff > 1) ||
-      (SpeculativeConfig::draft_replicated_block_pages(
-           options_.speculative_algorithm(), kv_split_size_eff) > 1);
-  HostCacheValidationOptions host_cache_validation_options{
-      .host_blocks_factor = options_.host_blocks_factor(),
-      .device_block_count = kv_cache_cap.n_blocks(),
-      .supports_host_kv_offload = Platform::supports_host_kv_offload(),
-      .enable_prefix_cache = options_.enable_prefix_cache(),
-      .enable_disagg_pd = options_.enable_disagg_pd(),
-      .enable_pd_ooc = options_.enable_pd_ooc(),
-      .enable_kvcache_store = options_.enable_kvcache_store(),
-      .instance_role = options_.instance_role(),
-      .has_key_cache_shape = kv_cache_shape.has_key_cache_shape(),
-      .has_grouped_cache_layout = kv_cache_shape.has_grouped_cache_layout(),
-      // TODO(V4.1): grouped host offload for the V4.1 TOKEN groups (C1/C2)
-      // is deferred; keep it rejected so the unextended host paths cannot be
-      // reached. The V4.1 milestone runs with prefix cache / PD / host
-      // offload disabled.
-      .supports_grouped_cache_offload =
-          util::is_deepseek_v4_model_type(args_.model_type()) &&
-          !util::is_deepseek_v41_model_type(args_.model_type()),
-      .has_conv_cache_shape = kv_cache_shape.has_conv_cache_shape(),
-      .has_ssm_cache_shape = kv_cache_shape.has_ssm_cache_shape(),
-      .kv_cache_dtype = options_.kv_cache_dtype(),
-      .supports_unscaled_fp8_kv_offload =
-          Platform::is_musa() && options_.kv_cache_dtype() == "fp8_e4m3",
-      .indexer_cache_dtype = kv_cache_config.indexer_cache_dtype(),
-      .model_type = args_.model_type(),
-      .is_npu_platform = Platform::is_npu(),
-      .needs_transfer_folding = needs_transfer_folding,
-  };
   const std::optional<std::string> host_cache_error =
-      validate_host_cache_options(host_cache_validation_options);
+      validate_host_cache_options(build_host_cache_validation_options(
+          options_, args_, kv_cache_shape, kv_cache_cap, kv_split_size_eff));
   if (host_cache_error.has_value()) {
     LOG(FATAL) << *host_cache_error;
   }
@@ -702,203 +684,43 @@ bool LLMEngine::allocate_kv_cache(const KVCacheCapacity& kv_cache_cap) {
   kv_cache_shape.print_shapes();
 
   // initialize block manager
-  // DSpark takes request block mappings from the target and rebuilds draft
-  // context KV from target hidden states. Its SWA-only allocation manager
-  // must not independently enable the target's SWA+C4+C128 prefix policy.
-  const bool draft_uses_target_prefix_manager =
-      options_.is_draft_engine() &&
-      util::is_deepseek_v4_dspark_model_type(args_.model_type());
-  // VLM requests must hash image content so different images never share
-  // cached blocks.
-  const BlockHasherType base_hasher_type =
-      options_.backend() == "vlm" ? BlockHasherType::MM : BlockHasherType::TEXT;
   BlockManagerPool::Options options;
   options.num_blocks(kv_cache_cap.n_blocks())
-      .hasher_type(mtp_hasher_type(base_hasher_type,
+      .hasher_type(mtp_hasher_type(BlockHasherType::TEXT,
                                    options_.num_speculative_tokens(),
                                    options_.speculative_algorithm()))
-      .block_size(kv_split_size_eff > 1 ? block_size * kv_split_size_eff
-                                        : block_size)
+      .block_size(fold_kv_cache_block_size(block_size, kv_split_size_eff))
       .host_num_blocks(kv_cache_cap.n_blocks() * options_.host_blocks_factor())
       .enable_linear_state(enable_state_cache)
-      .enable_prefix_cache(!draft_uses_target_prefix_manager &&
-                           options_.enable_prefix_cache())
+      .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.enable_kvcache_store())
       .prefetch_batch_size(options_.prefetch_batch_size())
+      .prefetch_valid_blocks_per_batch(
+          options_.prefetch_valid_blocks_per_batch())
       .enable_xtensor(kv_cache_config.enable_xtensor())
       .num_layers(args_.n_layers())
       .slot_size(kv_cache_cap.slot_size())
       .model_id(options_.model_id())
-      .model_type(args_.model_type())
+      .server_idx(options_.server_idx())
+      .is_draft_engine(options_.is_draft_engine())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .num_speculative_tokens(options_.num_speculative_tokens())
       .num_embedding_blocks(
           static_cast<uint32_t>(kv_cache_shape.key_cache_shape()[0]))
-      .instance_is_decode(options_.instance_role() == InstanceRole::DECODE);
-  const int64_t full_attn_layers =
-      kv_cache_cap.num_full_attention_layers() > 0
-          ? kv_cache_cap.num_full_attention_layers()
-          : kv_cache_cap.n_layers();
-  if (full_attn_layers > 0 && kv_cache_cap.slot_size() > 0 &&
-      !kv_cache_shape.has_grouped_cache_layout()) {
-    options.logical_kv_bytes_per_token(
-        static_cast<uint64_t>(full_attn_layers) *
-        static_cast<uint64_t>(kv_cache_cap.slot_size()));
-  }
+      .instance_is_decode(options_.instance_role() == InstanceRole::DECODE)
+      .enable_schedule_overlap(options_.enable_schedule_overlap());
   if (enable_state_cache) {
     // The unified state slot pool spans all physical slots [0, N); it can
     // contain GDN state and KPool tail state.
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
-    options.linear_state_ckpt_slots(
-        static_cast<uint32_t>(kv_cache_cap.num_linear_ckpt_blocks()));
   }
-  if (util::is_deepseek_v4_model_type(args_.model_type())) {
-    constexpr uint32_t kManagerTypeBlockManagerImpl = 0;
-    constexpr uint32_t kManagerTypeSlidingWindowBlockManager = 1;
+  configure_dsv4_block_manager_options(
+      args_, options, kv_cache_cap, options_.max_tokens_per_batch());
 
-    std::vector<uint32_t> manager_types{kManagerTypeSlidingWindowBlockManager};
-    std::vector<uint32_t> manager_compress_ratios{
-        0};  // unused for sliding window manager
-    std::vector<uint32_t> token_manager_ratios;
-    token_manager_ratios.reserve(2);
-    if (util::is_deepseek_v41_model_type(args_.model_type())) {
-      // V4.1: one TOKEN manager per distinct kv-source compress ratio, in
-      // first-kv-source-appearance order (contract §2: group order
-      // [SWA, TOKEN(2), TOKEN(1)] for the standard layer plan). Reuse layers
-      // read the source layer's tensors and the TOKEN group's block table,
-      // so only the kv-source ratios get managers.
-      const std::vector<int32_t>& compress_ratios = args_.compress_ratios();
-      for (const int32_t layer_id : args_.kv_source_layer_ids()) {
-        if (layer_id < 0 ||
-            layer_id >= static_cast<int64_t>(compress_ratios.size())) {
-          continue;
-        }
-        const int32_t ratio = compress_ratios[static_cast<size_t>(layer_id)];
-        if (ratio != 2 && ratio != 1) {
-          continue;
-        }
-        const uint32_t ratio_u32 = static_cast<uint32_t>(ratio);
-        if (std::find(token_manager_ratios.begin(),
-                      token_manager_ratios.end(),
-                      ratio_u32) == token_manager_ratios.end()) {
-          token_manager_ratios.push_back(ratio_u32);
-        }
-      }
-    } else {
-      for (const int32_t ratio : args_.compress_ratios()) {
-        if (ratio == 4 || ratio == 128) {
-          const uint32_t ratio_u32 = static_cast<uint32_t>(ratio);
-          if (std::find(token_manager_ratios.begin(),
-                        token_manager_ratios.end(),
-                        ratio_u32) == token_manager_ratios.end()) {
-            token_manager_ratios.push_back(ratio_u32);
-          }
-        }
-      }
-    }
-    for (const uint32_t ratio : token_manager_ratios) {
-      manager_types.push_back(kManagerTypeBlockManagerImpl);
-      manager_compress_ratios.push_back(ratio);
-    }
-
-    const int64_t semantic_window = std::max(args_.window_size(), 1);
-    const int64_t max_model_len = args_.max_seq_len();
-    const int64_t effective_window =
-        max_model_len > 0 ? std::min<int64_t>(semantic_window, max_model_len)
-                          : semantic_window;
-    const uint32_t swa_blocks_per_seq = static_cast<uint32_t>(
-        get_swa_blocks_per_seq(effective_window, block_size));
-    CHECK_LE(kv_cache_cap.swa_count(),
-             static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-        << "DSV4 swa_count exceeds uint32_t range: "
-        << kv_cache_cap.swa_count();
-    CHECK_LE(kv_cache_cap.c4_count(),
-             static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-        << "DSV4 c4_count exceeds uint32_t range: " << kv_cache_cap.c4_count();
-    CHECK_LE(kv_cache_cap.c128_count(),
-             static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-        << "DSV4 c128_count exceeds uint32_t range: "
-        << kv_cache_cap.c128_count();
-
-    options.sliding_window_size(static_cast<uint32_t>(effective_window))
-        .swa_blocks_per_seq(swa_blocks_per_seq)
-        .swa_num_blocks(static_cast<uint32_t>(kv_cache_cap.swa_count()))
-        .c4_num_blocks(static_cast<uint32_t>(kv_cache_cap.c4_count()))
-        .c128_num_blocks(static_cast<uint32_t>(kv_cache_cap.c128_count()))
-        .max_tokens_per_batch(options_.max_tokens_per_batch())
-        .manager_types(std::move(manager_types))
-        .compress_ratios(std::move(manager_compress_ratios));
-  }
-
-  if (options_.enable_kvcache_store()) {
-    CHECK_GT(options_.host_blocks_factor(), 1.0)
-        << "KV cache Store requires Host cache blocks.";
-  }
-
-  const bool is_mtp_draft_engine =
-      options_.is_draft_engine() &&
-      SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm());
-  if (is_mtp_draft_engine) {
-    options.enable_prefix_cache(false);
-  }
-
-  if (options_.host_blocks_factor() > 1.0 && !is_mtp_draft_engine) {
-    // Translate a composite cache capacity into typed Host pools. The
-    // hierarchy layer consumes only this BlockType map and does not need to
-    // identify the model that produced the layout.
-    if (!options.manager_types().empty() || has_gdn_state) {
-      std::map<BlockType, uint32_t> host_capacities;
-      const int64_t host_kv_block_count = scale_host_block_count(
-          kv_cache_cap.n_blocks(), options_.host_blocks_factor());
-      const int64_t chunk_size =
-          SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-      // Hybrid linear-attention models use a flat KV pool plus a separate
-      // recurrent-state slot pool.
-      if (options.manager_types().empty()) {
-        host_capacities.emplace(BlockType::KV,
-                                static_cast<uint32_t>(host_kv_block_count));
-      }
-      if (has_gdn_state) {
-        host_capacities.emplace(
-            BlockType::LINEAR,
-            static_cast<uint32_t>(linear_state_block_count(
-                host_kv_block_count, chunk_size, block_size)));
-      }
-      uint32_t host_c128_blocks = 0;
-      if (kv_cache_cap.c128_count() > 0) {
-        host_c128_blocks = static_cast<uint32_t>(scale_host_block_count(
-            kv_cache_cap.c128_count(), options_.host_blocks_factor()));
-        host_capacities.emplace(BlockType::C128, host_c128_blocks);
-      }
-      if (kv_cache_cap.swa_count() > 0) {
-        CHECK_GT(host_c128_blocks, 0u)
-            << "DSV4 Host SWA capacity requires a positive C128 capacity.";
-        const int64_t host_swa_blocks =
-            dsv4_host_swa_block_count(kv_cache_cap.c128_count(),
-                                      options_.host_blocks_factor(),
-                                      options.sliding_window_size(),
-                                      block_size);
-        CHECK_LE(host_swa_blocks,
-                 static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
-        host_capacities.emplace(BlockType::SWA,
-                                static_cast<uint32_t>(host_swa_blocks));
-      }
-      if (kv_cache_cap.c4_count() > 0) {
-        host_capacities.emplace(
-            BlockType::C4,
-            static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.c4_count(), options_.host_blocks_factor())));
-      }
-      options.host_num_blocks_by_type(std::move(host_capacities));
-    }
-    options.enable_host_offload(true);
-    kv_cache_manager_ =
-        std::make_unique<HierarchyBlockManagerPool>(options, this, dp_size_);
-  } else {
-    kv_cache_manager_ = std::make_unique<BlockManagerPool>(options, dp_size_);
-  }
+  kv_cache_manager_ = create_kv_cache_manager(
+      options, options_, kv_cache_cap, has_gdn_state, this, dp_size_);
 
   // init kv cache for each worker in parallel
   std::vector<folly::SemiFuture<bool>> futures;
@@ -931,12 +753,11 @@ bool LLMEngine::allocate_kv_cache(const KVCacheCapacity& kv_cache_cap) {
                 << ")";
     } else {
       const auto free_blocks_per_dp = kv_cache_manager_->num_free_blocks();
-      const int64_t logical_block_size = kv_cache_manager_->block_size();
+      const int64_t kv_block_size = kv_cache_manager_->block_size();
       for (size_t dp_rank = 0; dp_rank < free_blocks_per_dp.size(); ++dp_rank) {
         const int64_t token_capacity =
-            static_cast<int64_t>(free_blocks_per_dp[dp_rank]) *
-            logical_block_size;
-        // Logical block size already includes KV splitting. This is a DP-level
+            static_cast<int64_t>(free_blocks_per_dp[dp_rank]) * kv_block_size;
+        // Block size already includes KV splitting. This is a DP-level
         // slot upper bound; sequence tails and other state can limit admission.
         LOG(INFO) << "KV token capacity: dp_rank=" << dp_rank
                   << ", kv_split_size=" << kv_split_size_eff
@@ -969,66 +790,28 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
                                const std::vector<std::string>& src_addrs,
                                const int32_t dst_dp_rank,
                                const std::vector<KVTransferMapping>& mappings) {
-  if (src_cluster_ids.empty() ||
-      src_cluster_ids.size() >
-          static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
-      src_addrs.size() != src_cluster_ids.size() || src_dp_size <= 0 ||
-      src_dp_rank < 0 || src_dp_rank >= src_dp_size || dp_size_ <= 0 ||
-      dst_dp_rank < 0 || dst_dp_rank >= dp_size_) {
-    LOG(ERROR) << "Invalid topology for KV cache pull.";
-    return false;
-  }
-  const int32_t src_world_size = static_cast<int32_t>(src_cluster_ids.size());
-  const int32_t dst_world_size = options_.nnodes();
-  if (src_world_size % src_dp_size != 0 || dst_world_size <= 0 ||
-      dst_world_size % dp_size_ != 0 ||
-      static_cast<size_t>(dst_world_size) > worker_clients_.size()) {
-    LOG(ERROR) << "Invalid worker counts for KV cache pull.";
-    return false;
-  }
-  const int32_t src_tp_size = src_world_size / src_dp_size;
-  const int32_t dst_tp_size = dst_world_size / dp_size_;
+  int32_t src_world_size = src_cluster_ids.size();
+  int32_t src_tp_size = src_world_size / src_dp_size;
+  int32_t dst_world_size = options_.nnodes();
+  int32_t dst_tp_size = dst_world_size / dp_size_;
 
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(static_cast<size_t>(dst_tp_size) * src_tp_size);
-  // Submit every destination/source pull before waiting. This is important for
-  // heterogeneous TP: each destination owns an independent cache and the
-  // remote PULL may overlap. collectAll waits every submitted future, so an
-  // exception or a false result cannot release request-owned KV state while a
-  // sibling transfer is still using it.
+  std::vector<bool> results;
+  results.reserve(dst_tp_size);
+  // Pull the KV cache for all workers in the current DP rank.
   for (size_t tp_rank = 0; tp_rank < dst_tp_size; ++tp_rank) {
-    const int32_t dst_worker_rank =
-        dst_dp_rank * dst_tp_size + static_cast<int32_t>(tp_rank);
-#if defined(USE_MUSA)
-    // Linking negotiated every source worker. Submit the request to the
-    // entire source DP group so the negotiated plans choose shard owners;
-    // known PLAN_ONLY peers complete without moving bytes.
-    std::vector<int32_t> src_tp_ranks;
-    src_tp_ranks.reserve(src_tp_size);
-    for (int32_t source_rank = 0; source_rank < src_tp_size; ++source_rank) {
-      src_tp_ranks.emplace_back(source_rank);
-    }
-#else
-    const std::vector<int32_t> src_tp_ranks = get_src_tp_ranks(
-        static_cast<int32_t>(tp_rank), src_tp_size, dst_tp_size);
-#endif
-    CHECK(!src_tp_ranks.empty())
-        << "no source TP rank for dst tp_rank " << tp_rank;
-    for (const int32_t src_dp_worker_rank : src_tp_ranks) {
-      const int32_t src_worker_rank =
-          src_dp_rank * src_tp_size + src_dp_worker_rank;
-      futures.emplace_back(
-          worker_clients_[dst_worker_rank]->pull_kv_blocks_async(
-              src_cluster_ids[src_worker_rank],
-              src_addrs[src_worker_rank],
-              mappings));
-    }
+    int32_t dst_worker_rank = dst_dp_rank * dst_tp_size + tp_rank;
+    // Determine the ranks of the remote workers connected to the current
+    // worker.
+    int32_t src_dp_worker_rank = dst_worker_rank % src_tp_size;
+    int32_t src_worker_rank = src_dp_rank * src_tp_size + src_dp_worker_rank;
+    results.push_back(worker_clients_[dst_worker_rank]->pull_kv_blocks(
+        src_cluster_ids[src_worker_rank],
+        src_addrs[src_worker_rank],
+        mappings));
   }
 
-  const std::vector<folly::Try<bool>> results =
-      folly::collectAll(std::move(futures)).get();
-  for (const folly::Try<bool>& result : results) {
-    if (!result.hasValue() || !result.value()) {
+  for (bool result : results) {
+    if (!result) {
       return false;
     }
   }
@@ -1038,16 +821,14 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
 std::vector<folly::SemiFuture<uint32_t>> LLMEngine::transfer_kv_blocks(
     const uint32_t dp_rank,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
-  CHECK_LT(dp_rank, dp_size_);
-  CHECK_GT(dp_local_size_, 0U);
+  const auto worker_indices = dp_group_worker_indices(
+      dp_rank, dp_size_, dp_local_size_, worker_clients_.size());
   std::vector<folly::SemiFuture<uint32_t>> futures;
-  futures.reserve(dp_local_size_);
-
-  for (uint32_t local_rank = 0; local_rank < dp_local_size_; ++local_rank) {
-    futures.emplace_back(worker_clients_[local_rank + dp_local_size_ * dp_rank]
-                             ->transfer_kv_blocks(block_transfer_info));
+  futures.reserve(worker_indices.size());
+  for (const uint32_t worker_rank : worker_indices) {
+    futures.emplace_back(
+        worker_clients_[worker_rank]->transfer_kv_blocks(block_transfer_info));
   }
-
   return futures;
 }
 
@@ -1055,11 +836,11 @@ void LLMEngine::transfer_kv_blocks(
     const uint32_t dp_rank,
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
-  CHECK_LT(dp_rank, dp_size_);
-  CHECK_GT(dp_local_size_, 0U);
-  for (uint32_t local_rank = 0; local_rank < dp_local_size_; ++local_rank) {
-    worker_clients_[local_rank + dp_local_size_ * dp_rank]->transfer_kv_blocks(
-        batch_id, block_transfer_info);
+  const auto worker_indices = dp_group_worker_indices(
+      dp_rank, dp_size_, dp_local_size_, worker_clients_.size());
+  for (const uint32_t worker_rank : worker_indices) {
+    worker_clients_[worker_rank]->transfer_kv_blocks(batch_id,
+                                                     block_transfer_info);
   }
 }
 
@@ -1068,32 +849,25 @@ void LLMEngine::prefetch_from_storage(
     std::shared_ptr<const StoragePrefetchRequest> request,
     PrefetchResult::StopPredicate stop_requested,
     PrefetchResult::DoneCallback done) {
-  CHECK_LT(dp_rank, dp_size_);
-  CHECK_GT(dp_local_size_, 0U);
-  CHECK(request != nullptr);
-  CHECK(request->valid());
-  const uint32_t configured_timeout_ms = options_.prefetch_timeout();
-  const int64_t timeout_ms = configured_timeout_ms == 0
-                                 ? -1
-                                 : static_cast<int64_t>(configured_timeout_ms);
-  auto result = std::make_shared<PrefetchResult>(dp_local_size_,
-                                                 *request,
-                                                 options_.prefetch_batch_size(),
-                                                 timeout_ms,
-                                                 std::move(stop_requested),
-                                                 std::move(done));
-  for (uint32_t local_rank = 0; local_rank < dp_local_size_; ++local_rank) {
-    worker_clients_[local_rank + dp_local_size_ * dp_rank]
-        ->prefetch_from_storage(request, result, local_rank);
-  }
+  const auto worker_indices = dp_group_worker_indices(
+      dp_rank, dp_size_, dp_local_size_, worker_clients_.size());
+  dispatch_storage_prefetch(worker_clients_,
+                            worker_indices,
+                            std::move(request),
+                            options_.prefetch_batch_size(),
+                            options_.prefetch_timeout(),
+                            std::move(stop_requested),
+                            std::move(done));
 }
 
 void LLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,
                                std::vector<std::string>& addrs,
                                std::vector<uint16_t>& ports) {
-  // MUSA prefill context parallelism leaves the full KV cache and the final
-  // recurrent state on the last CP rank, so that replica alone serves KV
-  // transfer and peers see a TP-only layout.
+  // MUSA prefill context parallelism leaves the complete KV cache (and the
+  // final recurrent state) on the last CP rank of each DP replica; earlier
+  // ranks hold only their own row range. Publish one worker per DP x (last CP
+  // rank x tp) so a peer PULLs from a full-KV owner and sees a TP-only layout,
+  // matching pull_kv_blocks which indexes the source list by [dp][tp].
   const bool kv_complete_on_last_cp_rank =
       Platform::is_musa() && cp_size_ > 1 &&
       ::xllm::ParallelConfig::get_instance().kv_split_size_effective() == 1;
@@ -1118,10 +892,9 @@ void LLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,
     }
     return;
   }
-  const size_t published_workers = worker_clients_num_;
-  cluster_ids.reserve(published_workers);
-  addrs.reserve(published_workers);
-  ports.reserve(published_workers);
+  cluster_ids.reserve(worker_clients_num_);
+  addrs.reserve(worker_clients_num_);
+  ports.reserve(worker_clients_num_);
   for (size_t worker_rank = 0; worker_rank < worker_clients_num_;
        ++worker_rank) {
     uint64_t cluster_id = 0;
@@ -1132,29 +905,6 @@ void LLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,
     addrs.emplace_back(std::move(addr));
     ports.emplace_back(port);
   }
-}
-
-void LLMEngine::get_xtensor_info(
-    std::vector<size_t>& worker_free_phy_pages,
-    std::unordered_map<std::string, std::vector<WeightSegment>>&
-        model_weight_segments) {
-  if (!::xllm::KVCacheConfig::get_instance().enable_xtensor()) {
-    return;
-  }
-
-  // Worker 0 is in the same process as Master, no RPC needed.
-  // Both PageAllocator and XTensorAllocator are singletons.
-
-  // Get free phy pages from PageAllocator
-  auto& page_allocator = PageAllocator::get_instance();
-  if (page_allocator.is_initialized()) {
-    worker_free_phy_pages = page_allocator.get_all_worker_free_pages();
-  }
-
-  // Get model weight segments from XTensorAllocator directly (no RPC)
-  // Worker 0 is always in dp group 0, weights are duplicated across dp groups
-  auto& xtensor_allocator = XTensorAllocator::get_instance();
-  model_weight_segments = xtensor_allocator.get_all_model_weight_segments();
 }
 
 bool LLMEngine::link_cluster(const std::vector<uint64_t>& cluster_ids,
@@ -1341,151 +1091,7 @@ bool LLMEngine::unlink_p2p(const std::vector<std::string>& remote_addrs) {
   return true;
 }
 
-bool LLMEngine::supports_async_dp_step() const {
-  if (worker_clients_.empty() || dp_size_ <= 1) {
-    return false;
-  }
-  if (options_.ep_size() > 1 || args_.n_routed_experts() > 0) {
-    return false;
-  }
-  if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
-    return false;
-  }
-  return true;
-}
-
-ForwardInput LLMEngine::prepare_dp_group_input(uint32_t dp_rank, Batch& batch) {
-  CHECK_LT(dp_rank, dp_size_);
-  ForwardInput input =
-      batch.prepare_forward_input(args_, threadpool_.get(), cp_size_);
-  if (!encoder_cache_directories_.empty()) {
-    encoder_cache_directories_[dp_rank].plan(
-        input.input_params.multimodal.mm_data);
-  }
-  const BatchForwardType& current_batch_forward_type =
-      input.input_params.meta.batch_forward_type;
-  const int32_t local_tokens =
-      static_cast<int32_t>(input.host_token_ids().numel());
-  const int32_t local_kv_max = input.input_params.meta.kv_max_seq_len;
-  CHECK(!input.input_host_buffer_has_layout);
-  const bool shard_has_json_object =
-      !input.json_object_states.empty() ||
-      !input.json_object_state_snapshots.empty();
-  const int32_t local_is_decode =
-      (current_batch_forward_type.is_decode() &&
-       input.input_params.meta.q_max_seq_len == 1)
-          ? 1
-          : 0;
-
-  std::vector<uint64_t> generations_snapshot;
-  {
-    std::lock_guard<std::mutex> lock(dp_step_meta_mutex_);
-    const ModelEmbeddingInput& embedding = input.input_params.embedding;
-    if (dp_batch_embedding_ids_[dp_rank] != embedding.embedding_ids ||
-        dp_batch_request_ids_[dp_rank] != embedding.request_ids) {
-      dp_batch_embedding_ids_[dp_rank] = embedding.embedding_ids;
-      dp_batch_request_ids_[dp_rank] = embedding.request_ids;
-      ++dp_batch_generations_[dp_rank];
-    }
-    generations_snapshot = dp_batch_generations_;
-  }
-
-  std::vector<int32_t> dp_global_token_nums(dp_size_, 0);
-  std::vector<int32_t> dp_global_kv_max_seq_lens(dp_size_, 0);
-  std::vector<int32_t> dp_global_json_object_active(dp_size_, 0);
-  std::vector<int32_t> dp_is_decode(dp_size_, 0);
-  dp_global_token_nums[dp_rank] = local_tokens;
-  dp_global_kv_max_seq_lens[dp_rank] = local_kv_max;
-  dp_global_json_object_active[dp_rank] = shard_has_json_object ? 1 : 0;
-  dp_is_decode[dp_rank] = local_is_decode;
-
-  input.input_params.parallel.dp_global_token_nums = dp_global_token_nums;
-  input.input_params.parallel.raw_dp_global_token_nums = dp_global_token_nums;
-  input.input_params.parallel.dp_global_batch_generations =
-      std::move(generations_snapshot);
-  input.input_params.parallel.dp_global_kv_max_seq_lens =
-      dp_global_kv_max_seq_lens;
-  input.input_params.parallel.dp_global_json_object_active =
-      dp_global_json_object_active;
-  input.input_params.parallel.dp_is_decode = dp_is_decode;
-  return input;
-}
-
-ForwardOutput LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
-  if (worker_clients_.empty() || batch.empty()) {
-    return {};
-  }
-  Timer timer;
-  CHECK_LT(dp_rank, dp_size_);
-  ForwardInput forward_input = prepare_dp_group_input(dp_rank, batch);
-
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(dp_local_size_);
-  const uint32_t worker_begin = dp_rank * dp_local_size_;
-  const uint32_t worker_end = worker_begin + dp_local_size_;
-  for (uint32_t worker_rank = worker_begin; worker_rank < worker_end;
-       ++worker_rank) {
-    futures.emplace_back(
-        worker_clients_[worker_rank]->step_remote_async(forward_input));
-  }
-
-  auto results = folly::collectAll(futures).get();
-  for (size_t i = 0; i < results.size(); ++i) {
-    if (!results[i].hasValue() || !results[i].value()) {
-      LOG(FATAL) << "Failed to execute model in step_dp_group, dp_rank="
-                 << dp_rank << " local_idx=" << i;
-    }
-  }
-  const auto& driver_result = results[0].value();
-  if (driver_result.value().outputs.empty() && layer_forward_interrupted_) {
-    throw ForwardInterruptedException();
-  }
-  if (driver_result.value().src_seq_idxes.size() == 0) {
-    batch.process_sample_output(driver_result.value(), false);
-  } else {
-    batch.process_beam_search_output(driver_result.value(), false);
-  }
-  batch.refresh_sequences_from_groups();
-  COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
-  return {};
-}
-
-
-namespace {
-bool mtp_prefill_early_token_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MTP_PREFILL_EARLY_TOKEN");
-    return env == nullptr || env[0] == '\0' || std::string(env) != "0";
-  }();
-  return enabled;
-}
-
-bool mark_mtp_prefill_target_only(const runtime::Options& options,
-                                  std::vector<ForwardInput>& inputs) {
-  const bool supported_algo =
-      options.speculative_algorithm() == "mtp" ||
-      options.speculative_algorithm() == "MTP" ||
-      SpeculativeConfig::is_dspark_algorithm(options.speculative_algorithm());
-  if (!mtp_prefill_early_token_enabled() ||
-      options.num_speculative_tokens() <= 0 || !supported_algo ||
-      options.instance_role() != InstanceRole::PREFILL ||
-      options.enable_schedule_overlap() || inputs.size() != 1) {
-    return false;
-  }
-  ForwardInput& input = inputs.front();
-  if (input.input_params.meta.is_graph_warmup ||
-      !input.sampling_params.selected_token_idxes.defined()) {
-    return false;
-  }
-  input.mtp_prefill_phase = 1;
-  LOG_FIRST_N(INFO, 1)
-      << "MTP prefill sends the first token before draft prefill";
-  return true;
-}
-}  // namespace
-
 ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
-  mtp_prefill_draft_pending_ = false;
   if (worker_clients_.empty()) {
     // empty worker, return
     return {};
@@ -1514,7 +1120,6 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
   DCHECK(dp_size_ == forward_inputs.size())
       << "The processed forward inputs size " << forward_inputs.size()
       << " is not equal to dp size " << dp_size_ << ".";
-  mtp_prefill_draft_pending_ = mark_mtp_prefill_target_only(options_, forward_inputs);
 
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(worker_clients_num_);
@@ -1575,34 +1180,6 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
 
   COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
   return {};
-}
-
-void LLMEngine::finish_mtp_prefill_draft() {
-  if (worker_clients_.empty()) {
-    return;
-  }
-  ForwardInput trigger;
-  trigger.mtp_prefill_phase = 2;
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
-  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       ++worker_rank) {
-    futures.emplace_back(
-        worker_clients_[worker_rank]->step_remote_async(trigger));
-  }
-  auto results = folly::collectAll(futures).get();
-  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       ++worker_rank) {
-    if (!results[worker_rank].hasValue() || !results[worker_rank].value()) {
-      LOG(FATAL) << "MTP prefill draft continuation failed";
-    }
-  }
-}
-
-bool LLMEngine::take_mtp_prefill_draft_pending() {
-  const bool pending = mtp_prefill_draft_pending_;
-  mtp_prefill_draft_pending_ = false;
-  return pending;
 }
 
 void LLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
@@ -1743,7 +1320,6 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
   // some dp related variables
   std::vector<int32_t> dp_global_token_nums(dp_size_);
   std::vector<int32_t> dp_global_kv_max_seq_lens(dp_size_);
-  std::vector<int32_t> dp_global_json_object_active(dp_size_, 0);
   std::vector<int32_t> dp_is_decode(dp_size_, 0);
   // when enable dp, we need to check the forward type of each batch
   // and set the empty forward type of each batch to the same value as the first
@@ -1759,10 +1335,6 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
     // below already sees the rotated live slot -- no apply step is needed here.
     batched_inputs.emplace_back(std::move(batch[dp_rank].prepare_forward_input(
         args_, threadpool_.get(), cp_size_)));
-    if (!encoder_cache_directories_.empty()) {
-      encoder_cache_directories_[dp_rank].plan(
-          batched_inputs[dp_rank].input_params.multimodal.mm_data);
-    }
     const BatchForwardType& current_batch_forward_type =
         batched_inputs[dp_rank].input_params.meta.batch_forward_type;
     dp_global_token_nums[dp_rank] =
@@ -1772,10 +1344,6 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
     // BatchInputBuilder returns materialized states/snapshots; packing happens
     // at dispatch. Never infer plain traffic from a lazily packed input.
     CHECK(!batched_inputs[dp_rank].input_host_buffer_has_layout);
-    const bool shard_has_json_object =
-        !batched_inputs[dp_rank].json_object_states.empty() ||
-        !batched_inputs[dp_rank].json_object_state_snapshots.empty();
-    dp_global_json_object_active[dp_rank] = shard_has_json_object ? 1 : 0;
     if (util::is_deepseek_v4_model_type(args_.model_type())) {
       const int64_t actual_scheduled_tokens = static_cast<int64_t>(
           batched_inputs[dp_rank].host_token_ids().numel());
@@ -1861,8 +1429,17 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
     }
   }
 
+  // All ranks must join Static Kernel preparation, including empty DP ranks.
+  // Preserve the original per-rank warmup flags when Static Kernel is disabled.
+  const bool static_kernel_warmup =
+      ExecutionConfig::get_instance().enable_static_kernel() &&
+      contains_graph_warmup(batched_inputs);
+
   // update dp_global_token_nums and batch_forward_type
   for (auto dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+    if (static_kernel_warmup) {
+      batched_inputs[dp_rank].input_params.meta.is_graph_warmup = true;
+    }
     batched_inputs[dp_rank].input_params.parallel.dp_global_token_nums =
         dp_global_token_nums;
     batched_inputs[dp_rank].input_params.parallel.raw_dp_global_token_nums =
@@ -1871,8 +1448,6 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
         dp_batch_generations_;
     batched_inputs[dp_rank].input_params.parallel.dp_global_kv_max_seq_lens =
         dp_global_kv_max_seq_lens;
-    batched_inputs[dp_rank].input_params.parallel.dp_global_json_object_active =
-        dp_global_json_object_active;
     batched_inputs[dp_rank].input_params.parallel.dp_is_decode = dp_is_decode;
     if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
       batched_inputs[dp_rank].input_params.expert.eplb_info = eplb_info;
@@ -1986,6 +1561,93 @@ bool LLMEngine::update_weights(const std::string& weights_path) {
   for (const auto& result : results) {
     if (!result.hasValue() || !result.value()) {
       LOG(ERROR) << "UpdateWeights failed on a worker.";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool LLMEngine::load_lora_broadcast(const std::string& lora_name,
+                                    const std::string& lora_path,
+                                    const std::string& base_model_name,
+                                    uint64_t lora_int_id) {
+  if (worker_clients_.empty()) {
+    LOG(ERROR) << "No worker clients available for LoRA load broadcast.";
+    return false;
+  }
+  LOG(INFO) << "Broadcasting LoadLoraAdapter '" << lora_name
+            << "' path=" << lora_path << " id=" << lora_int_id << " to "
+            << worker_clients_num_ << " worker(s)";
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+  for (auto& worker : worker_clients_) {
+    futures.emplace_back(worker->load_lora_adapter_async(
+        lora_name, lora_path, base_model_name, lora_int_id));
+  }
+  auto results = folly::collectAll(futures).get();
+  bool all_ok = true;
+  for (const auto& r : results) {
+    if (!r.hasValue() || !r.value()) {
+      all_ok = false;
+      break;
+    }
+  }
+  if (!all_ok) {
+    // #506 review (critical): compensate the workers that DID succeed so
+    // the cluster returns to the pre-load state. Without this, the API
+    // side rolls back and a retry re-registers the name with a fresh id,
+    // while the succeeded workers still bind the name to the old id --
+    // the forced-id mismatch then makes every retry fail permanently.
+    std::vector<folly::SemiFuture<bool>> rollback;
+    rollback.reserve(worker_clients_.size());
+    for (size_t i = 0; i < worker_clients_.size(); ++i) {
+      const bool worker_ok = results[i].hasValue() && results[i].value();
+      if (worker_ok) {
+        rollback.emplace_back(
+            worker_clients_[i]->unload_lora_adapter_async(lora_name));
+      }
+    }
+    if (!rollback.empty()) {
+      auto rollback_results = folly::collectAll(rollback).get();
+      for (const auto& r : rollback_results) {
+        if (!r.hasValue() || !r.value()) {
+          // #506 review: a failed rollback leaves a worker holding the
+          // adapter while the API side forgets the name/id. Every future
+          // load of the same name re-registers with a fresh id and hits
+          // the forced-id conflict on that worker. That is a state
+          // divergence an operator must clear (restart or manual unload),
+          // so surface it at ERROR, not WARNING.
+          LOG(ERROR) << "LoadLoraAdapter rollback unload FAILED on a worker; "
+                        "it may still hold the adapter under id="
+                     << lora_int_id
+                     << " while the API side drops the binding. Manual "
+                        "unload or worker restart needed to resync.";
+        }
+      }
+    }
+    LOG(ERROR) << "LoadLoraAdapter broadcast failed on a worker; rolled "
+                  "back the workers that succeeded";
+    return false;
+  }
+  return true;
+}
+
+bool LLMEngine::unload_lora_broadcast(const std::string& lora_name) {
+  if (worker_clients_.empty()) {
+    LOG(ERROR) << "No worker clients available for LoRA unload broadcast.";
+    return false;
+  }
+  LOG(INFO) << "Broadcasting UnloadLoraAdapter '" << lora_name << "' to "
+            << worker_clients_num_ << " worker(s)";
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+  for (auto& worker : worker_clients_) {
+    futures.emplace_back(worker->unload_lora_adapter_async(lora_name));
+  }
+  auto results = folly::collectAll(futures).get();
+  for (const auto& r : results) {
+    if (!r.hasValue() || !r.value()) {
+      LOG(ERROR) << "UnloadLoraAdapter broadcast failed on a worker.";
       return false;
     }
   }

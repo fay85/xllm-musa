@@ -16,6 +16,9 @@ limitations under the License.
 #include "shm_channel.h"
 
 #include "common/global_flags.h"
+#include "core/common/health_check_manager.h"
+#include "core/framework/config/distributed_config.h"
+#include "core/framework/config/execution_config.h"
 #include "util/net.h"
 
 namespace xllm {
@@ -24,12 +27,15 @@ ShmChannel::ShmChannel(int dp_group,
                        int rank,
                        bool is_driver,
                        const runtime::Options& options)
-    : enable_shm_(options.enable_shm()) {
+    : enable_shm_(options.enable_shm()), is_driver_(is_driver) {
   bool is_creator;
 
-  std::string name_prefix =
-      "xllm_" + net::extract_port(options.master_node_addr().value_or(""));
-  if (is_driver) {
+  // Options carries the address for this channel. The process-wide config is
+  // only the fallback because several static libraries each contain a copy.
+  const std::string configured_addr = options.master_node_addr().value_or(
+      DistributedConfig::get_instance().master_node_addr());
+  std::string name_prefix = "xllm_" + net::extract_port(configured_addr);
+  if (enable_shm_) {
     auto name = ForwardSharedMemoryManager::create_unique_name(
         name_prefix, dp_group, ForwardType::RAW_INPUT, rank);
     input_shm_manager_ = std::make_unique<ForwardSharedMemoryManager>(
@@ -48,17 +54,32 @@ ShmChannel::ShmChannel(int dp_group,
 
 bool ShmChannel::execute_model_with_shm(const ForwardInput& input,
                                         RawForwardOutput& raw_output) {
-  if (input_shm_manager_) {
+  if (is_driver_) {
     bool use_shm_ret = input_shm_manager_->input_write(input);
     if (!use_shm_ret) {
-      enable_shm_ = false;
+      input_shm_manager_->cancel();
+      // Overflow or an already-cancelled segment is local. EHOSTDOWN is fatal
+      // and would restart the instance for a payload that does not fit.
+      HealthCheckManager::instance().report_worker_failure(
+          EMSGSIZE, "Worker SHM input write failed");
       LOG(ERROR)
-          << "RemoteWorker SharedMemoryManager write failed, fallback to brpc.";
+          << "Worker SHM input write failed; cancelling the worker group";
       return false;
     }
   }
-  output_shm_manager_->raw_output_read(raw_output);
-  return true;
+  const bool success = output_shm_manager_->raw_output_read(
+      raw_output,
+      std::chrono::milliseconds(
+          ExecutionConfig::get_instance().forward_execution_timeout_ms()),
+      input_shm_manager_.get());
+  if (!success) {
+    input_shm_manager_->cancel();
+    // Match a brpc ExecuteModel timeout. ERPCTIMEDOUT only marks the cluster
+    // unhealthy. A dead worker is still reported by the Hello health check.
+    HealthCheckManager::instance().report_worker_failure(
+        brpc::ERPCTIMEDOUT, "Worker SHM execution timed out");
+  }
+  return success;
 }
 
 void ShmChannel::execute_model_async(
@@ -69,8 +90,10 @@ void ShmChannel::execute_model_async(
     bool shm_success = execute_model_with_shm(input, raw_output);
     if (shm_success) {
       promise.setValue(raw_output);
-      return;
+    } else {
+      promise.setValue(std::nullopt);
     }
+    return;
   }
   execute_model_with_brpc(input, promise);
 }

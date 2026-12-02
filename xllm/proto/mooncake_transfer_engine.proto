@@ -70,6 +70,7 @@ message LogicalShardDescriptor {
   LogicalShardKind kind = 1;
   CacheResourceScope resource_scope = 2;
   repeated LogicalSpan spans = 3;
+  bool partitioned_across_cp = 4;
 }
 
 message ParallelCoordinates {
@@ -116,6 +117,7 @@ message WorkerCacheLayoutManifest {
   uint32 listen_port = 9;
   ParallelCoordinates coordinates = 10;
   repeated CacheTensorManifest tensors = 11;
+  ParallelCoordinates draft_coordinates = 12;
 }
 
 service MooncakeTransferEngineService {

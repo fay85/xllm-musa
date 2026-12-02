@@ -20,11 +20,8 @@ limitations under the License.
 #include <brpc/server.h>
 
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
-#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -46,20 +43,6 @@ enum class CachePeerMode : int8_t {
   ABSENT = 2,
 };
 
-// Pin one peer from region binding until its last RDMA completion.
-class MooncakePeerTransfer final {
- public:
-  explicit MooncakePeerTransfer(std::string address);
-  const std::string& address() const { return address_; }
-
- private:
-  std::string address_;
-#if defined(USE_MUSA)
-  std::shared_ptr<std::shared_mutex> mutex_;
-  std::shared_lock<std::shared_mutex> lock_;
-#endif
-};
-
 // Singleton core that holds the actual TransferEngine and brpc Server.
 // Multiple MooncakeTransferEngine instances share this core.
 class MooncakeTransferEngineCore {
@@ -72,7 +55,16 @@ class MooncakeTransferEngineCore {
   // Initialize the shared core. Only the first call takes effect.
   bool initialize(uint16_t listen_port, const torch::Device& device);
 
-  TransferEngine* engine() { return engine_.get(); }
+  // Call after all transfer users have stopped, before device runtime teardown.
+  // Drains incoming RPCs before clearing session state. Repeated shutdown is
+  // safe, including before initialization.
+  void shutdown();
+
+  // Borrowed pointer: callers must finish using it before shutdown starts.
+  TransferEngine* engine() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return engine_.get();
+  }
 
   const std::string& addr() const { return addr_; }
   const std::string& host_ip() const { return host_ip_; }
@@ -94,9 +86,6 @@ class MooncakeTransferEngineCore {
   bool has_outgoing_plan(const std::string& remote_addr,
                          CacheNamespace cache_namespace) const;
   bool has_reshard_plan(const std::string& remote_addr) const;
-  bool is_cache_peer_current(const WorkerCacheLayoutManifest& local_manifest,
-                             const WorkerCacheLayoutManifest& peer_manifest,
-                             CachePeerMode mode) const;
   Status bind_outgoing_regions(const std::string& remote_addr,
                                const std::vector<KVTransferMapping>& mappings,
                                CacheNamespace cache_namespace,
@@ -113,8 +102,6 @@ class MooncakeTransferEngineCore {
   proto::MooncakeTransferEngineService_Stub* get_or_create_stub(
       uint64_t cluster_id);
 
-  bool is_initialized() const { return initialized_; }
-
  private:
   proto::MooncakeTransferEngineService_Stub* get_or_create_stub_locked(
       uint64_t cluster_id);
@@ -127,6 +114,9 @@ class MooncakeTransferEngineCore {
   MooncakeTransferEngineCore& operator=(const MooncakeTransferEngineCore&) =
       delete;
 
+  // Serialize initialize/shutdown without holding session state across Join:
+  // RPC handlers need mutex_ while the server drains them.
+  std::mutex lifecycle_mutex_;
   mutable std::mutex mutex_;
   bool initialized_ = false;
 
@@ -152,9 +142,6 @@ class MooncakeTransferEngineCore {
     CachePeerMode mode = CachePeerMode::PLAN_ONLY;
     std::optional<ReshardPlanTemplate> plan;
     bool holds_session = false;
-#if defined(USE_MUSA)
-    std::shared_ptr<std::shared_mutex> transfer_mutex;
-#endif
   };
   std::unordered_map<std::string, SessionInfo> handles_;
   std::optional<WorkerCacheLayoutManifest> local_cache_layout_;
@@ -194,42 +181,10 @@ class MooncakeTransferEngine {
       const std::vector<BufferTransferMapping>& mappings,
       MoveOpcode move_opcode);
 
-  struct MoveRegionStats {
-    size_t input_regions = 0;
-    size_t packed_regions = 0;
-    size_t batches = 0;
-    uint64_t total_bytes = 0;
-    bool staged = false;
-  };
-
   virtual bool move_memory_regions(const std::string& remote_addr,
                                    const std::vector<ByteRegion>& regions,
-                                   MoveOpcode move_opcode);
-  bool move_memory_regions(const std::string& remote_addr,
-                           const std::vector<ByteRegion>& regions,
-                           MoveOpcode move_opcode,
-                           MoveRegionStats* stats);
-
-  bool move_memory_regions(const MooncakePeerTransfer& peer,
-                           const std::vector<ByteRegion>& regions,
-                           MoveOpcode move_opcode,
-                           MoveRegionStats* stats);
-
-  // Heterogeneous-TP PULL produces many small, destination-strided regions
-  // whose source bytes are contiguous (one source block holds its whole head
-  // shard). Read the remote-contiguous runs into a registered device staging
-  // buffer with few large requests, then scatter on device.
-  bool move_memory_regions_staged(const std::string& remote_addr,
-                                  const std::vector<ByteRegion>& regions,
-                                  double* read_ms,
-                                  double* scatter_ms,
-                                  MoveRegionStats* stats = nullptr);
-  bool move_memory_regions_staged(const MooncakePeerTransfer& peer,
-                                  const std::vector<ByteRegion>& regions,
-                                  double* read_ms,
-                                  double* scatter_ms,
-                                  MoveRegionStats* stats);
-  static size_t count_remote_runs(const std::vector<ByteRegion>& regions);
+                                   MoveOpcode move_opcode,
+                                   bool* unsafe = nullptr);
 
   bool link_sessions(const std::vector<uint64_t>& cluster_ids,
                      const std::vector<std::string>& remote_addrs);
@@ -245,12 +200,6 @@ class MooncakeTransferEngine {
                                CacheNamespace cache_namespace,
                                int64_t layer_id,
                                std::vector<ByteRegion>* regions) const;
-  virtual Status bind_incoming_regions(
-      const std::string& remote_addr,
-      const std::vector<KVTransferMapping>& mappings,
-      CacheNamespace cache_namespace,
-      int64_t layer_id,
-      std::vector<ByteRegion>* regions);
   Status bind_outgoing_regions_explicit(
       const std::string& remote_addr,
       const std::vector<ExplicitResourceMapping>& mappings,
@@ -292,27 +241,17 @@ class MooncakeTransferEngine {
                                CachePeerMode mode);
   virtual bool set_local_peer(const WorkerCacheLayoutManifest& manifest,
                               CachePeerMode mode);
-  virtual bool is_cache_peer_current(
-      const WorkerCacheLayoutManifest& local_manifest,
-      const WorkerCacheLayoutManifest& peer_manifest,
-      CachePeerMode mode) const;
 
  private:
   // Preserve the exact identity used by idempotent ABSENT requests.
   struct LocalCachePeer {
     WorkerCacheLayoutManifest local_manifest;
     WorkerCacheLayoutManifest remote_manifest;
-    CachePeerMode mode = CachePeerMode::ABSENT;
-    std::shared_ptr<const ReshardPlanTemplate> incoming_plan;
   };
 
   uint16_t listen_port_;
   std::vector<uint64_t> buf_bytes_;
   Device device_;
-  std::mutex staging_mutex_;
-  torch::Tensor staging_;
-  std::unique_ptr<Stream> staging_stream_;
-  uint64_t staging_buf_id_ = 0;
   MooncakeTransferEngineCore& core_;
   std::mutex session_mutex_;
   std::unordered_map<std::string, int32_t> session_ref_counts_;

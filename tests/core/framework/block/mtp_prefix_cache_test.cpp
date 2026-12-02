@@ -152,19 +152,16 @@ BlockManagerPool::Options hierarchy_mtp_options() {
 
 BlockManagerPool::Options typed_hierarchy_options() {
   BlockManagerPool::Options options = hierarchy_mtp_options();
-  options.num_blocks(4096)
-      .manager_types({1u, 0u, 0u})
-      .compress_ratios({0u, 4u, 128u})
+  options.num_blocks(256)
+      .manager_types({1u, 0u})
       .swa_num_blocks(256)
-      .c4_num_blocks(256)
-      .c128_num_blocks(256)
+      .swa_block_size(16)
+      .block_size(kDsv4FixedBlockSize)
       .swa_blocks_per_seq(2)
       .sliding_window_size(16)
       .max_tokens_per_batch(4096)
       .max_seqs_per_batch(1)
-      .host_num_blocks_by_type({{BlockType::SWA, 512},
-                                {BlockType::C4, 512},
-                                {BlockType::C128, 512}});
+      .host_num_blocks_by_type({{BlockType::SWA, 512}, {BlockType::KV, 512}});
   return options;
 }
 
@@ -196,26 +193,56 @@ std::shared_ptr<Request> make_mtp_request(const std::vector<int32_t>& tokens) {
 
 }  // namespace
 
+TEST(BlockManagerPoolTest, RejectsPrefillWithoutStateAndAllowsRetry) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .block_size(16)
+      .enable_prefix_cache(false)
+      .enable_linear_state(true)
+      .linear_state_num_slots(2);
+  BlockManagerPool pool(options);
+  Sequence first = make_mtp_sequence(std::vector<int32_t>(16, 7));
+  Sequence second = make_mtp_sequence(std::vector<int32_t>(16, 8));
+
+  ASSERT_TRUE(pool.allocate(&first));
+  ASSERT_EQ(first.kv_state().num_blocks(BlockType::LINEAR), 1u);
+  const std::vector<size_t> free_blocks = pool.num_free_blocks();
+
+  ASSERT_FALSE(pool.allocate(&second));
+  EXPECT_FALSE(second.has_any_blocks());
+  EXPECT_EQ(pool.num_free_blocks(), free_blocks);
+  EXPECT_EQ(first.kv_state().num_blocks(BlockType::LINEAR), 1u);
+
+  first.reset();
+  ASSERT_TRUE(pool.allocate(&second));
+  ASSERT_EQ(second.kv_state().num_blocks(BlockType::LINEAR), 1u);
+  EXPECT_TRUE(second.kv_state().blocks(BlockType::LINEAR).front().is_valid());
+  second.reset();
+}
+
 TEST(SequenceMtpPrefixCacheTest, BoundaryRewriteInvalidatesEveryStride) {
   std::vector<int32_t> tokens(65, 7);
   Sequence sequence = make_mtp_sequence(tokens);
   sequence.update_block_hashes(/*block_size=*/16, BlockHasherType::MTP_TEXT);
-  ASSERT_EQ(sequence.block_hashes().size(), 4u);
-  const XXH3Key first_hash = sequence.block_hashes()[0];
+  ASSERT_EQ(sequence.block_hashes(16).size(), 4u);
+  const XXH3Key first_hash = sequence.block_hashes(16)[0];
   sequence.update_block_hashes(/*block_size=*/32, BlockHasherType::MTP_TEXT);
-  ASSERT_EQ(sequence.block_hashes().size(), 2u);
+  ASSERT_EQ(sequence.block_hashes(32).size(), 2u);
 
   sequence.update_token(/*index=*/32, Token(8));
-  EXPECT_TRUE(sequence.block_hashes().empty());
+  // MTP hashes look one token ahead, so rewriting token 32 also drops the
+  // stride-16 block that ends at token 32.
+  EXPECT_EQ(sequence.block_hashes(16).size(), 1u);
+  EXPECT_TRUE(sequence.block_hashes(32).empty());
   tokens[32] = 8;
   Sequence fresh = make_mtp_sequence(tokens);
   for (uint32_t stride : {16u, 32u}) {
     sequence.update_block_hashes(stride, BlockHasherType::MTP_TEXT);
     fresh.update_block_hashes(stride, BlockHasherType::MTP_TEXT);
-    EXPECT_TRUE(sequence.block_hashes() == fresh.block_hashes());
+    EXPECT_TRUE(sequence.block_hashes(stride) == fresh.block_hashes(stride));
   }
   sequence.update_block_hashes(/*block_size=*/16, BlockHasherType::MTP_TEXT);
-  EXPECT_EQ(sequence.block_hashes()[0], first_hash);
+  EXPECT_EQ(sequence.block_hashes(16)[0], first_hash);
 }
 
 TEST(SequenceMtpPrefixCacheTest, OverlapPlaceholdersNeverEnterHashChain) {
@@ -224,10 +251,10 @@ TEST(SequenceMtpPrefixCacheTest, OverlapPlaceholdersNeverEnterHashChain) {
   sequence.kv_state().set_kv_cache_tokens_num(16);
   sequence.append_token(Token(-1));
   sequence.update_block_hashes(/*block_size=*/16, BlockHasherType::MTP_TEXT);
-  EXPECT_TRUE(sequence.block_hashes().empty());
+  EXPECT_TRUE(sequence.block_hashes(16).empty());
   sequence.update_last_step_token(Token(8), /*token_offset=*/0);
   sequence.update_block_hashes(/*block_size=*/16, BlockHasherType::MTP_TEXT);
-  EXPECT_EQ(sequence.block_hashes().size(), 1u);
+  EXPECT_EQ(sequence.block_hashes(16).size(), 1u);
 }
 
 TEST(SequenceMtpPrefixCacheTest, CopyRetainsMtpInvalidationPolicy) {
@@ -236,15 +263,15 @@ TEST(SequenceMtpPrefixCacheTest, CopyRetainsMtpInvalidationPolicy) {
   source.update_block_hashes(/*block_size=*/16, BlockHasherType::MTP_TEXT);
   Sequence copy(source);
   copy.update_token(/*index=*/16, Token(8));
-  EXPECT_TRUE(copy.block_hashes().empty());
-  EXPECT_EQ(source.block_hashes().size(), 2u);
+  EXPECT_TRUE(copy.block_hashes(16).empty());
+  EXPECT_EQ(source.block_hashes(16).size(), 2u);
 
   Sequence ordinary = make_mtp_sequence(tokens);
   ordinary.update_block_hashes(/*block_size=*/16, BlockHasherType::TEXT);
-  const XXH3Key first = ordinary.block_hashes()[0];
+  const XXH3Key first = ordinary.block_hashes(16)[0];
   ordinary.update_token(/*index=*/16, Token(8));
-  ASSERT_EQ(ordinary.block_hashes().size(), 1u);
-  EXPECT_EQ(ordinary.block_hashes()[0], first);
+  ASSERT_EQ(ordinary.block_hashes(16).size(), 1u);
+  EXPECT_EQ(ordinary.block_hashes(16)[0], first);
 }
 
 TEST(CompositeMtpPrefixCacheTest, PublishesCompletedKvWithConfirmedLookahead) {
@@ -408,6 +435,59 @@ TEST(CompositeMtpPrefixCacheTest, NeverPublishesOverlapPlaceholderIdentity) {
   manager.deallocate_for_sequence(&sequence);
 }
 
+// DFlash overlap uses the TEXT hasher. A placeholder sitting in tokens_ must
+// not enter a published block. After the real id is committed, a fresh
+// sequence of the same ids matches past the prompt boundary.
+TEST(CompositeMtpPrefixCacheTest, TextOverlapHashStopsBeforePlaceholder) {
+  BlockManager::Options options;
+  options.num_blocks(32).block_size(4).enable_prefix_cache(true).hasher_type(
+      BlockHasherType::TEXT);
+  CompositeBlockManager manager(build_composite_leaves(options), options);
+
+  const std::vector<int32_t> prompt = {1, 2, 3, 4, 5};
+  Sequence sequence = make_mtp_sequence(prompt, /*overlap=*/true);
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/8));
+  sequence.kv_state().set_kv_cache_tokens_num(prompt.size());
+  sequence.append_token(Token(-1));
+  EXPECT_EQ(sequence.hash_tokens(BlockHasherType::TEXT).size(), prompt.size());
+  manager.cache_for_sequence(&sequence);
+  EXPECT_EQ(manager.num_blocks_in_prefix_cache(), 1u);
+
+  // Each incr is the forward that writes the token still held as a placeholder.
+  // The following update commits the real id. A trailing placeholder stays out
+  // of the hash.
+  sequence.kv_state().incr_kv_cache_tokens_num(1);
+  sequence.update_last_step_token(Token(9), /*token_offset=*/0);
+  sequence.append_token(Token(-1));
+  sequence.kv_state().incr_kv_cache_tokens_num(1);
+  sequence.update_last_step_token(Token(10), /*token_offset=*/0);
+  sequence.append_token(Token(-1));
+  sequence.kv_state().incr_kv_cache_tokens_num(1);
+  sequence.update_last_step_token(Token(11), /*token_offset=*/0);
+  sequence.append_token(Token(-1));
+  ASSERT_EQ(sequence.hash_tokens(BlockHasherType::TEXT).size(), 8u);
+  ASSERT_EQ(sequence.num_tokens(), 9u);
+  ASSERT_EQ(sequence.kv_cache_tokens_num(), 8u);
+  manager.cache_for_sequence(&sequence);
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 2u)
+      << "hash=" << sequence.hash_tokens(BlockHasherType::TEXT).size()
+      << " kv=" << sequence.kv_cache_tokens_num() << " cached_blocks="
+      << sequence.kv_state().num_cached_blocks(BlockType::KV)
+      << " prefix=" << manager.num_blocks_in_prefix_cache();
+
+  // One token past the published prefix. An exact-length replay drops the
+  // last block so the model still has a token to compute; a later prefill is
+  // longer than the cached span.
+  std::vector<int32_t> replay = prompt;
+  replay.insert(replay.end(), {9, 10, 11, 12});
+  Sequence later = make_mtp_sequence(replay, /*overlap=*/false);
+  manager.allocate_shared_for_sequence(&later);
+  EXPECT_GT(later.kv_cache_tokens_num(), prompt.size());
+  EXPECT_EQ(later.kv_cache_tokens_num(), 8u);
+  manager.deallocate_for_sequence(&later);
+  manager.deallocate_for_sequence(&sequence);
+}
+
 TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
   CacheTransferEngine engine;
   HierarchyBlockManagerPool pool(hierarchy_mtp_options(), &engine);
@@ -449,33 +529,33 @@ TEST(HierarchyMtpPrefixCacheTest, StoreDoesNotQueryWithoutNextToken) {
 }
 
 TEST(TypedMtpPrefixCacheTest, CompressedCheckpointRequiresNextToken) {
-  const size_t unit_tokens = kDsv4CompressedBlockTokenSize;
+  const size_t unit_tokens = kDsv4FixedBlockSize;
   BlockManager::Options options = mtp_options();
-  options.num_blocks(4096)
-      .manager_types({1u, 0u, 0u})
-      .compress_ratios({0u, 4u, 128u})
+  options.num_blocks(256)
+      .manager_types({1u, 0u})
       .swa_num_blocks(256)
-      .swa_blocks_per_seq(2)
-      .sliding_window_size(16)
+      .swa_block_size(kDsv4FixedBlockSize)
+      .block_size(kDsv4FixedBlockSize)
+      .swa_blocks_per_seq(1)
+      .sliding_window_size(kDsv4FixedBlockSize)
       .max_tokens_per_batch(4096)
       .max_seqs_per_batch(1)
       .num_speculative_tokens(1);
   CompositeBlockManager manager(build_composite_leaves(options), options);
+  // One completed unit is not hashable until the MTP lookahead token arrives.
   const std::vector<int32_t> tokens(unit_tokens, 7);
   Sequence sequence = make_mtp_sequence(tokens);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, tokens.size()));
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
   manager.cache_full_blocks_for_sequence(&sequence);
-  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::C128), 0u);
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
   sequence.append_token(Token(8));
   ASSERT_EQ(sequence.kv_cache_tokens_num(), unit_tokens);
   ASSERT_EQ(sequence.hash_tokens(BlockHasherType::MTP_TEXT).size(),
             unit_tokens + 1);
   manager.cache_full_blocks_for_sequence(&sequence);
-  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::C128), 1u);
-  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::C4), 1u);
-  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::SWA),
-            unit_tokens / options.block_size());
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 1u);
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::SWA), 1u);
   std::vector<int32_t> confirmed = tokens;
   confirmed.reserve(tokens.size() + 1);
   confirmed.emplace_back(8);
@@ -491,7 +571,10 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadWaitsForCompletedLookahead) {
   BlockManagerPool::Options options = typed_hierarchy_options();
   options.instance_is_decode(true);
   HierarchyBlockManagerPool pool(options, &engine);
-  const size_t unit_tokens = Dsv4CacheGeometry().compressed_block_token_size();
+  const size_t unit_tokens = static_cast<size_t>(kDsv4FixedBlockSize);
+  EXPECT_EQ(pool.block_size(), unit_tokens);
+  EXPECT_EQ(pool.num_blocks(), 256u);
+  EXPECT_EQ(pool.num_free_blocks().front(), 255u);
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(unit_tokens, 7));
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
   ASSERT_TRUE(pool.allocate(&sequence, unit_tokens));
@@ -506,7 +589,7 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadUsesConfirmedMtpIdentity) {
   BlockManagerPool::Options options = typed_hierarchy_options();
   options.instance_is_decode(true);
   HierarchyBlockManagerPool pool(options, &engine);
-  const size_t unit_tokens = Dsv4CacheGeometry().compressed_block_token_size();
+  const size_t unit_tokens = static_cast<size_t>(kDsv4FixedBlockSize);
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(unit_tokens, 7));
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
   ASSERT_TRUE(pool.allocate(&sequence, unit_tokens));
@@ -515,15 +598,28 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadUsesConfirmedMtpIdentity) {
   ASSERT_EQ(sequence.kv_cache_tokens_num(), unit_tokens);
   ASSERT_EQ(sequence.hash_tokens(BlockHasherType::MTP_TEXT).size(),
             unit_tokens + 1);
-  sequence.update_block_hashes(options.block_size(), BlockHasherType::MTP_TEXT);
-  const size_t swa_blocks = unit_tokens / options.block_size();
-  ASSERT_EQ(sequence.block_hashes().size(), swa_blocks);
-  const XXH3Key expected_hash = sequence.block_hashes()[swa_blocks - 1];
+  sequence.update_block_hashes(static_cast<uint32_t>(unit_tokens),
+                               BlockHasherType::MTP_TEXT);
+  ASSERT_EQ(sequence.block_hashes(static_cast<uint32_t>(unit_tokens)).size(),
+            1u);
+  const XXH3Key expected_hash =
+      sequence.block_hashes(static_cast<uint32_t>(unit_tokens))[0];
   pool.deallocate(&sequence);
   pool.transfer_blocks();
   ASSERT_EQ(engine.offloads().size(), 3u);
-  EXPECT_EQ(engine.offloads()[0].block_type, BlockType::SWA);
-  EXPECT_EQ(XXH3Key(engine.offloads()[0].hash_key), expected_hash);
+  const auto history = std::find_if(engine.offloads().begin(),
+                                    engine.offloads().end(),
+                                    [](const BlockTransferInfo& info) {
+                                      return info.block_type == BlockType::KV;
+                                    });
+  ASSERT_NE(history, engine.offloads().end());
+  EXPECT_EQ(std::count_if(engine.offloads().begin(),
+                          engine.offloads().end(),
+                          [](const BlockTransferInfo& info) {
+                            return info.block_type == BlockType::SWA;
+                          }),
+            2);
+  EXPECT_EQ(XXH3Key(history->hash_key), expected_hash);
 }
 
 TEST(TypedPrefixCacheTest, DecodeOffloadUsesContentIdentityWithoutDeviceStamp) {
@@ -531,7 +627,7 @@ TEST(TypedPrefixCacheTest, DecodeOffloadUsesContentIdentityWithoutDeviceStamp) {
   BlockManagerPool::Options options = typed_hierarchy_options();
   options.instance_is_decode(true).hasher_type(BlockHasherType::TEXT);
   HierarchyBlockManagerPool pool(options, &engine);
-  const size_t unit_tokens = Dsv4CacheGeometry().compressed_block_token_size();
+  const size_t unit_tokens = static_cast<size_t>(kDsv4FixedBlockSize);
   const PrefixHash unstamped_hash{};
   XXH3Key previous_hash(unstamped_hash.data());
   for (int32_t token : {7, 8}) {
@@ -548,15 +644,27 @@ TEST(TypedPrefixCacheTest, DecodeOffloadUsesContentIdentityWithoutDeviceStamp) {
         .mutable_blocks(BlockType::SWA)
         ->back()
         .set_hash_value(unstamped_hash.data());
-    sequence.update_block_hashes(options.block_size(), BlockHasherType::TEXT);
+    sequence.update_block_hashes(static_cast<uint32_t>(unit_tokens),
+                                 BlockHasherType::TEXT);
     const XXH3Key expected_hash =
-        sequence.block_hashes()[unit_tokens / options.block_size() - 1];
+        sequence.block_hashes(static_cast<uint32_t>(unit_tokens))[0];
     EXPECT_NE(expected_hash, previous_hash);
     pool.deallocate(&sequence);
     pool.transfer_blocks();
     ASSERT_EQ(engine.offloads().size(), 3u);
-    EXPECT_EQ(engine.offloads()[0].block_type, BlockType::SWA);
-    EXPECT_EQ(XXH3Key(engine.offloads()[0].hash_key), expected_hash);
+    const auto history = std::find_if(engine.offloads().begin(),
+                                      engine.offloads().end(),
+                                      [](const BlockTransferInfo& info) {
+                                        return info.block_type == BlockType::KV;
+                                      });
+    ASSERT_NE(history, engine.offloads().end());
+    EXPECT_EQ(std::count_if(engine.offloads().begin(),
+                            engine.offloads().end(),
+                            [](const BlockTransferInfo& info) {
+                              return info.block_type == BlockType::SWA;
+                            }),
+              2);
+    EXPECT_EQ(XXH3Key(history->hash_key), expected_hash);
     previous_hash = expected_hash;
   }
 }
@@ -576,7 +684,7 @@ TEST(HierarchyMtpPrefixCacheTest,
   const XXH3Key device_hash(
       sequence.kv_state().blocks(BlockType::KV)[0].get_immutable_hash_value());
   sequence.update_block_hashes(/*block_size=*/16, BlockHasherType::MTP_TEXT);
-  EXPECT_EQ(device_hash, sequence.block_hashes()[0]);
+  EXPECT_EQ(device_hash, sequence.block_hashes(16)[0]);
   pool.deallocate(&sequence);
   pool.transfer_blocks();
   ASSERT_EQ(engine.offloads().size(), 1u);
@@ -616,7 +724,9 @@ TEST(HierarchyMtpPrefixCacheTest, HostMatchRejectsDifferentNextToken) {
 }
 
 TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
-  const size_t unit_tokens = kDsv4CompressedBlockTokenSize;
+  EXPECT_TRUE(is_prefetch_gate_block_type(BlockType::KV));
+  EXPECT_FALSE(is_prefetch_gate_block_type(BlockType::SWA));
+  const size_t unit_tokens = kDsv4FixedBlockSize;
   const BlockManagerPool::Options options = typed_hierarchy_options();
   CacheTransferEngine engine;
   HierarchyBlockManagerPool pool(options, &engine);
@@ -637,8 +747,14 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
     ready_done = true;
   });
   const size_t swa_window_blocks = std::min<size_t>(
-      options.swa_blocks_per_seq(), unit_tokens / options.block_size());
-  EXPECT_EQ(engine.queries().size(), 2u + swa_window_blocks);
+      options.swa_blocks_per_seq(), unit_tokens / options.swa_block_size());
+  EXPECT_EQ(engine.queries().size(), 1u + swa_window_blocks);
+  EXPECT_EQ(std::count_if(engine.queries().begin(),
+                          engine.queries().end(),
+                          [](const BlockTransferInfo& info) {
+                            return info.block_type == BlockType::KV;
+                          }),
+            1u);
   EXPECT_EQ(std::count_if(engine.queries().begin(),
                           engine.queries().end(),
                           [](const BlockTransferInfo& info) {

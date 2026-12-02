@@ -74,23 +74,42 @@ DEFINE_int64(dit_generation_image_area_max,
              0,
              "Maximum allowed image area (width * height) for image generation "
              "requests. If set to 0, there is no limit.");
+DEFINE_string(dit_vae_dtype,
+              "bfloat16",
+              "Qwen-Image-2.1 VAE dtype (e.g. float32 or bfloat16).");
+
 // --- dit vae tiling ---
 
 DEFINE_bool(
     dit_enable_vae_tiling,
     false,
-    "whether enable vae tiling, currently only support qwen-image-edit-plus");
+    "whether enable vae tiling, currently support qwen-image-edit-plus and "
+    "qwen-image-21");
 
-DEFINE_bool(
-    dit_enable_joyo_text_encoder,
-    true,
-    "JoyOV2: load in-process Qwen3-VL (set --text_encoder_tp_size explicitly). "
-    "Off: require external prompt_embed.");
+DEFINE_int64(
+    dit_vae_tail_chunk_frames,
+    0,
+    "DiT VAE decode: temporal chunk size for the post-final-spatial-upsample "
+    "tail. 0 = disable (full sequence); >0 trades compute for lower peak "
+    "activation memory.");
+
+DEFINE_int64(dit_h3_vae_max_window_clips,
+             8,
+             "MiniMax-H3 video VAE: maximum clips per global tile window; "
+             "must be positive.");
+
+DEFINE_bool(dit_enable_text_encoder,
+            true,
+            "JoyOV2/MiniMax-H3/Qwen-Image-2.1/QwenImageEditPlus: load the "
+            "in-process Qwen3-VL or Qwen2.5-VL encoder for the model "
+            "(set --text_encoder_tp_size explicitly). "
+            "Off: require external prompt_embed.");
 
 DEFINE_int64(
     dit_vae_image_size,
     1048576,
-    "Qwen Image Edit Plus VAE image size used to calculate dimensions.");
+    "Target pixel area for condition images in Qwen-Image-Edit-Plus and "
+    "Qwen-Image-2.1.");
 
 DEFINE_bool(dit_sparse_attention_enabled,
             false,
@@ -147,8 +166,11 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_dtype);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_vae_tiling);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_joyo_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_tail_chunk_frames);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_vae_max_window_clips);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_text_encoder);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_sparsity);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_pool_size);
@@ -175,8 +197,11 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_dtype);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_vae_tiling);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_joyo_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_tail_chunk_frames);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_vae_max_window_clips);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_text_encoder);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_sparsity);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_pool_size);
@@ -221,9 +246,15 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_vae_image_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_vae_dtype);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_enable_vae_tiling);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_enable_joyo_text_encoder);
+      config_json, default_config, dit_vae_tail_chunk_frames);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_h3_vae_max_window_clips);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_enable_text_encoder);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_sparse_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

@@ -29,6 +29,18 @@ namespace xllm {
 
 class Engine;
 
+// Last LINEAR checkpoint that every rank still holds. Indexes are absolute
+// block positions. hit_counts covers the prefetched tail and starts at
+// base_blocks. The host prefix below base_blocks is not inspected. Returns
+// the exclusive block count to retain. Any successful GET writes its host
+// row, so a partial hit marks that page overwritten even inside the KV
+// prefix. A miss does not. Incomplete tails stay invalid at allocate time.
+size_t last_reusable_linear_checkpoint(const Slice<Block>& linear_blocks,
+                                       size_t base_blocks,
+                                       size_t kv_common_blocks,
+                                       const std::vector<uint8_t>& hit_counts,
+                                       uint8_t rank_count);
+
 // OffloadBlockPair carries the src/dst blocks (device + host) plus the block
 // type so the completion callback can publish success to the correct Host leaf.
 struct OffloadBlockPair {
@@ -49,6 +61,7 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   ~HierarchyBlockManagerPool() override;
 
   bool allocate(Sequence* sequence, size_t num_tokens) override;
+  bool try_allocate(Sequence* sequence) override;
 
   size_t probe_prefix_hit_tokens(Sequence* sequence,
                                  int32_t dp_rank) const override;
@@ -72,9 +85,11 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   void prefetch_from_storage(std::shared_ptr<Request> request,
                              PrefetchDoneCallback done) override;
 
+  void reset_prefix_cache() override;
+
  private:
   friend class HierarchyPoolTestPeer;
-  void release_host_match(Sequence* sequence, int32_t dp_rank);
+
   void collect_load_block_transfer_infos(Sequence* sequence);
   void collect_offload_pairs(Sequence* sequence);
   bool should_probe_prefix_cache(Sequence* sequence) const;

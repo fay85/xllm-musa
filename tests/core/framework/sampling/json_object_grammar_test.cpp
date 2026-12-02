@@ -23,7 +23,9 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/metrics.h"
+#include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/tokenizer/tokenizer.h"
+#include "tests/core/framework/constraint/builtin_state_test_utils.h"
 
 namespace xllm {
 namespace {
@@ -83,6 +85,24 @@ JsonObjectGrammar make_grammar(bool add_model_only_token = false) {
                            {add_model_only_token ? 25 : 24});
 }
 
+namespace {
+std::vector<ConstraintState> wrap_states_for_bitmask(
+    const JsonObjectGrammar& grammar,
+    std::vector<JsonObjectGrammarState> states) {
+  auto machine = make_builtin_test_machine(grammar);
+  std::vector<ConstraintState> out;
+  out.reserve(states.size());
+  for (auto& st : states) {
+    if (st.initialized()) {
+      out.push_back(machine->restore(to_constraint_snapshot(st.snapshot())));
+    } else {
+      out.emplace_back();
+    }
+  }
+  return out;
+}
+}  // namespace
+
 TEST(JsonObjectGrammarTest, AcceptsNestedValuesAndEscapes) {
   JsonObjectGrammar grammar = make_grammar();
   JsonObjectGrammarState state = grammar.initial_state();
@@ -140,21 +160,31 @@ TEST(JsonObjectGrammarTest, TemporaryAdvanceDoesNotCommitState) {
   EXPECT_TRUE(state.is_complete());
 }
 
-TEST(JsonObjectGrammarTest, MtpDraftStatesAccumulateAcceptedTokens) {
+TEST(JsonObjectGrammarTest, DraftStatesAccumulateAndTrialsDoNotCommit) {
   JsonObjectGrammar grammar = make_grammar();
   std::vector<JsonObjectGrammarState> original_states = {
       grammar.initial_state()};
+  auto after_d0 = original_states;
+  ASSERT_TRUE(after_d0[0].accept_token(/*open_object=*/0));
+  auto cumulative_states = after_d0;
+  ASSERT_TRUE(cumulative_states[0].accept_token(/*quote=*/2));
+  EXPECT_TRUE(cumulative_states[0].can_accept_token(/*key_a=*/3));
+  EXPECT_FALSE(original_states[0].can_accept_token(/*key_a=*/3));
 
-  // The second draft row must be built from S+d0, not from the original S.
-  const std::vector<JsonObjectGrammarState> after_d0 =
-      advance_json_object_states(original_states, {0});
-  const std::vector<JsonObjectGrammarState> cumulative_states =
-      advance_json_object_states(after_d0, {2});
-  const std::vector<JsonObjectGrammarState> reset_states =
-      advance_json_object_states(original_states, {2});
+  JsonObjectGrammarState state = grammar.initial_state();
+  ASSERT_TRUE(state.accept_piece("{\"a\":"));
+  for (int32_t index = 0; index < 64; ++index) {
+    ASSERT_TRUE(state.accept_token(/*digit_one=*/12));
+  }
+  const std::vector<int32_t> committed_tokens = state.snapshot().token_ids;
+  ASSERT_EQ(committed_tokens.size(), 64u);
+  const uint64_t committed_fingerprint = state.fingerprint();
 
-  EXPECT_TRUE(cumulative_states[0].can_accept_token(/*d2=*/3));
-  EXPECT_FALSE(reset_states[0].can_accept_token(/*d2=*/3));
+  EXPECT_TRUE(state.can_accept_token(/*digit_one=*/12));
+  EXPECT_TRUE(state.can_accept_piece("}"));
+  EXPECT_FALSE(state.can_accept_piece("x"));
+  EXPECT_EQ(state.snapshot().token_ids, committed_tokens);
+  EXPECT_EQ(state.fingerprint(), committed_fingerprint);
 }
 
 TEST(JsonObjectGrammarTest, SnapshotRestoresCommittedState) {
@@ -172,7 +202,7 @@ TEST(JsonObjectGrammarTest, SnapshotRestoresCommittedState) {
   EXPECT_EQ(snapshot.token_ids, std::vector<int32_t>({0, 2, 3, 2}));
   const uint64_t fingerprint = state.fingerprint();
 
-  JsonObjectGrammarState restored = grammar.restore_state(snapshot);
+  JsonObjectGrammarState restored = grammar.restore_from_snapshot(snapshot);
   EXPECT_TRUE(restored.is_valid());
   EXPECT_EQ(restored.fingerprint(), fingerprint);
   EXPECT_TRUE(restored.can_accept_piece(":1}"));
@@ -276,7 +306,7 @@ TEST(JsonObjectGrammarTest, MatcherFingerprintIgnoresCommittedHistory) {
             grammar.allowed_token_ids(via_piece));
 
   JsonObjectGrammarState restored =
-      grammar.restore_state(via_tokens.snapshot());
+      grammar.restore_from_snapshot(via_tokens.snapshot());
   EXPECT_EQ(restored.fingerprint(), via_piece.fingerprint());
 }
 
@@ -290,6 +320,8 @@ TEST(JsonObjectGrammarTest, BitmaskMatchesFloatMaskAndCaches) {
   EXPECT_EQ(grammar.allowed_token_bitmask(state), bitmask);
 
   const torch::Tensor float_mask = grammar.build_filter_mask(state);
+  EXPECT_EQ(float_mask.index({12}).item<float>(), 0.0F);
+  EXPECT_LT(float_mask.index({1}).item<float>(), -1.0F);
   const torch::Tensor packed = grammar.build_filter_bitmask(state);
   ASSERT_EQ(
       packed.sizes(),
@@ -312,7 +344,8 @@ TEST(JsonObjectGrammarTest, BuildsMixedBatchBitmask) {
   std::vector<JsonObjectGrammarState> states = {grammar.initial_state(),
                                                 JsonObjectGrammarState()};
 
-  torch::Tensor bitmask = build_json_object_filter_bitmask(states);
+  torch::Tensor bitmask =
+      build_filter_bitmask(wrap_states_for_bitmask(grammar, states));
   ASSERT_EQ(bitmask.sizes(),
             torch::IntArrayRef(
                 {2, static_cast<int64_t>(grammar.bitmask_num_words())}));
@@ -322,16 +355,6 @@ TEST(JsonObjectGrammarTest, BuildsMixedBatchBitmask) {
   EXPECT_EQ(bitmask.index({1, 0}).item<int32_t>(), -1);
 }
 
-TEST(JsonObjectGrammarTest, MaskHasNoUnrestrictedFailureFallback) {
-  JsonObjectGrammar grammar = make_grammar();
-  JsonObjectGrammarState state = grammar.initial_state();
-  torch::Tensor mask = grammar.build_filter_mask(state);
-
-  EXPECT_EQ(mask.size(0), static_cast<int64_t>(grammar.vocab_size()));
-  EXPECT_EQ(mask.index({0}).item<float>(), 0.0F);
-  EXPECT_LT(mask.index({1}).item<float>(), -1.0F);
-}
-
 TEST(JsonObjectGrammarTest, KeepsModelOnlyTokensMasked) {
   JsonObjectGrammar grammar = make_grammar(/*add_model_only_token=*/true);
   JsonObjectGrammarState state = grammar.initial_state();
@@ -339,20 +362,6 @@ TEST(JsonObjectGrammarTest, KeepsModelOnlyTokensMasked) {
 
   EXPECT_EQ(mask.size(0), 25);
   EXPECT_LT(mask.index({24}).item<float>(), -1.0F);
-}
-
-TEST(JsonObjectGrammarTest, BuildsMixedBatchMask) {
-  JsonObjectGrammar grammar = make_grammar();
-  std::vector<JsonObjectGrammarState> states = {grammar.initial_state(),
-                                                JsonObjectGrammarState()};
-
-  torch::Tensor mask = build_json_object_filter_mask(states);
-
-  ASSERT_EQ(mask.sizes(), torch::IntArrayRef({2, 24}));
-  EXPECT_EQ(mask.index({0, 0}).item<float>(), 0.0F);
-  EXPECT_LT(mask.index({0, 1}).item<float>(), -1.0F);
-  EXPECT_EQ(mask.index({1, 0}).item<float>(), 0.0F);
-  EXPECT_EQ(mask.index({1, 1}).item<float>(), 0.0F);
 }
 
 TEST(JsonObjectGrammarTest, BuildsMaskWithMixedReasoningDefinitions) {
@@ -369,7 +378,13 @@ TEST(JsonObjectGrammarTest, BuildsMaskWithMixedReasoningDefinitions) {
       reasoning_grammar.initial_state(/*reasoning_phase=*/true),
       json_grammar.initial_state()};
 
-  torch::Tensor mask = build_json_object_filter_mask(states);
+  torch::Tensor mask =
+      torch::stack({json_grammar.build_filter_mask(states[0]),
+                    reasoning_grammar.build_filter_mask(states[1]),
+                    torch::zeros({5}),
+                    reasoning_grammar.build_filter_mask(states[3]),
+                    json_grammar.build_filter_mask(states[4])},
+                   /*dim=*/0);
 
   ASSERT_EQ(mask.sizes(), torch::IntArrayRef({5, 5}));
   EXPECT_EQ(mask.index({0, 0}).item<float>(), 0.0F);
@@ -380,11 +395,97 @@ TEST(JsonObjectGrammarTest, BuildsMaskWithMixedReasoningDefinitions) {
   EXPECT_EQ(mask.index({3, 2}).item<float>(), 0.0F);
   EXPECT_LT(mask.index({4, 2}).item<float>(), -1.0F);
 
-  const torch::Tensor bitmask = build_json_object_filter_bitmask(states);
+  // Each row is restored with its own grammar (json vs reasoning).
+  auto json_machine = make_builtin_test_machine(json_grammar);
+  auto reasoning_machine = make_builtin_test_machine(reasoning_grammar);
+  std::vector<ConstraintState> constraint_states;
+  constraint_states.reserve(states.size());
+  for (size_t i = 0; i < states.size(); ++i) {
+    if (!states[i].initialized()) {
+      constraint_states.emplace_back();
+      continue;
+    }
+    const bool is_reasoning = states[i].reasoning_enabled();
+    auto& machine = is_reasoning ? reasoning_machine : json_machine;
+    constraint_states.push_back(
+        machine->restore(to_constraint_snapshot(states[i].snapshot())));
+  }
+  const torch::Tensor bitmask = build_filter_bitmask(constraint_states);
   ASSERT_EQ(bitmask.sizes(), torch::IntArrayRef({5, 1}));
   torch::Tensor masked_logits = torch::zeros({5, 5});
   apply_token_bitmask_inplace(masked_logits, bitmask);
   EXPECT_TRUE(torch::equal(masked_logits, mask));
+}
+
+TEST(JsonObjectGrammarTest, FrozenRowInBatchDeniesEverythingWithoutAborting) {
+  // A frozen (invalid) row contributes an all-deny mask and nothing else: its
+  // content does not depend on the vocabulary width, so a batch mixing it with
+  // live rows must assemble the mask instead of tripping a width check. Pin
+  // that a mixed batch stays a request-level outcome rather than an engine
+  // abort.
+  JsonObjectGrammar grammar = make_grammar();
+  auto machine = make_builtin_test_machine(grammar);
+  ConstraintState live = machine->restore(
+      to_constraint_snapshot(grammar.initial_state().snapshot()));
+  ASSERT_TRUE(live.initialized());
+  ASSERT_TRUE(machine->is_valid(live));
+
+  JsonObjectGrammarState broken = grammar.initial_state();
+  ASSERT_FALSE(broken.accept_piece("["));
+  ASSERT_FALSE(broken.is_valid());
+  ConstraintState frozen =
+      machine->restore(to_constraint_snapshot(broken.snapshot()));
+  ASSERT_TRUE(frozen.initialized());
+  ASSERT_FALSE(machine->is_valid(frozen));
+
+  const torch::Tensor mask = build_filter_bitmask({live, frozen});
+  ASSERT_EQ(mask.size(0), 2);
+  EXPECT_EQ(mask.size(1), static_cast<int64_t>(machine->bitmask_num_words()));
+  // Frozen row: every bit cleared.
+  EXPECT_TRUE(torch::equal(mask[1], torch::zeros_like(mask[1])));
+  // Live row: compare against the same state built alone, bit for bit, so a
+  // regression that clears or shifts the live row alongside the frozen one
+  // cannot pass on a "not all zero" check.
+  const torch::Tensor live_alone = build_filter_bitmask({live});
+  ASSERT_EQ(live_alone.size(0), 1);
+  EXPECT_TRUE(torch::equal(mask[0], live_alone[0]));
+  EXPECT_NE(mask[0][0].item<int32_t>() & 0x1, 0);
+  EXPECT_EQ(mask[0][0].item<int32_t>() & 0x2, 0);
+}
+
+TEST(JsonObjectGrammarTest, MixedWidthRowIsDeniedInsteadOfAborting) {
+  // A batch is assembled at one width. A row from a different-vocabulary
+  // machine cannot be expressed in it: the row must come out all-deny (so its
+  // sequence halts) rather than aborting the engine with a width CHECK.
+  JsonObjectGrammar narrow = make_grammar();
+  // Same token set padded past 32 pieces: the packed mask needs a second word,
+  // while the narrow grammar fits in one.
+  std::vector<std::string> padded = {
+      "{", "}", "\"", "a", "b", ":", ",", "[",  "]", "true", "false", "null",
+      "1", "-", "0",  ".", "2", "e", " ", "\\", "n", "u",    "0041",  "x"};
+  for (int32_t filler = 0; padded.size() < 40; ++filler) {
+    padded.push_back("<pad" + std::to_string(filler) + ">");
+  }
+  JsonObjectGrammar wide(std::move(padded), {24});
+  auto narrow_machine = make_builtin_test_machine(narrow);
+  auto wide_machine = make_builtin_test_machine(wide);
+  ASSERT_NE(narrow_machine->bitmask_num_words(),
+            wide_machine->bitmask_num_words());
+
+  ConstraintState narrow_live = narrow_machine->restore(
+      to_constraint_snapshot(narrow.initial_state().snapshot()));
+  ConstraintState wide_live = wide_machine->restore(
+      to_constraint_snapshot(wide.initial_state().snapshot()));
+  ASSERT_TRUE(narrow_live.initialized());
+  ASSERT_TRUE(wide_live.initialized());
+
+  const torch::Tensor mask = build_filter_bitmask({narrow_live, wide_live});
+  ASSERT_EQ(mask.size(0), 2);
+  EXPECT_EQ(mask.size(1),
+            static_cast<int64_t>(narrow_machine->bitmask_num_words()));
+  EXPECT_FALSE(torch::equal(mask[0], torch::zeros_like(mask[0])));
+  // The wider row cannot fit the batch width: denied, and the batch survives.
+  EXPECT_TRUE(torch::equal(mask[1], torch::zeros_like(mask[1])));
 }
 
 TEST(JsonObjectGrammarTest, ReusesMaskForTransitionEquivalentStates) {
@@ -455,6 +556,9 @@ TEST(JsonObjectGrammarTest, BuildsCachedMasksConcurrently) {
     thread.join();
   }
 
+  ASSERT_EQ(masks[0].size(0), static_cast<int64_t>(grammar.vocab_size()));
+  EXPECT_EQ(masks[0].index({0}).item<float>(), 0.0F);
+  EXPECT_LT(masks[0].index({1}).item<float>(), -1.0F);
   for (size_t mask_idx = 1; mask_idx < masks.size(); ++mask_idx) {
     EXPECT_TRUE(torch::equal(masks[0], masks[mask_idx]));
   }
@@ -531,22 +635,6 @@ TEST(JsonObjectGrammarTest, UsesStableDecodeTokenPiecesForGrammar) {
   ASSERT_TRUE(state.accept_token(2));
 
   EXPECT_TRUE(state.can_accept_token(3));
-  EXPECT_FALSE(state.can_accept_piece("x"));
-}
-
-TEST(JsonObjectGrammarTest, TrialAcceptIgnoresCommittedTokenHistorySize) {
-  JsonObjectGrammar grammar = make_grammar();
-  JsonObjectGrammarState state = grammar.initial_state();
-  ASSERT_TRUE(state.accept_piece("{\"a\":"));
-
-  // Grow committed history with digit tokens; can_accept must stay equivalent
-  // without depending on O(generated) vector copies.
-  constexpr int32_t kDigitOneTokenId = 12;
-  for (int32_t i = 0; i < 64; ++i) {
-    ASSERT_TRUE(state.accept_token(kDigitOneTokenId));
-  }
-  EXPECT_TRUE(state.can_accept_token(kDigitOneTokenId));
-  EXPECT_TRUE(state.can_accept_piece("}"));
   EXPECT_FALSE(state.can_accept_piece("x"));
 }
 

@@ -126,6 +126,9 @@ void proto_to_forward_output(const proto::ForwardOutput& pb_output,
   raw_forward_output.failed_request_ids.assign(
       pb_output.failed_request_ids().begin(),
       pb_output.failed_request_ids().end());
+  raw_forward_output.unsafe_request_ids.assign(
+      pb_output.unsafe_request_ids().begin(),
+      pb_output.unsafe_request_ids().end());
   raw_forward_output.prepared_token = pb_output.prepared_token();
   for (size_t i = 0; i < seq_nums; ++i) {
     proto::SquenceOutput pb_seq_out = pb_output.outputs()[i];
@@ -198,6 +201,7 @@ void forward_output_to_proto(
     const std::vector<torch::Tensor>& dit_audio,
     const std::vector<JsonObjectOutputError>& json_object_errors,
     const std::vector<std::string>& failed_request_ids,
+    const std::vector<std::string>& unsafe_request_ids,
     proto::ForwardOutput* pb_forward_output,
     const std::vector<MMDict>& mm_dict_vec) {
   Timer timer;
@@ -418,6 +422,9 @@ void forward_output_to_proto(
   }
   for (const std::string& request_id : failed_request_ids) {
     pb_forward_output->add_failed_request_ids(request_id);
+  }
+  for (const std::string& request_id : unsafe_request_ids) {
+    pb_forward_output->add_unsafe_request_ids(request_id);
   }
   COUNTER_ADD(proto_latency_seconds_o2proto, timer.elapsed_seconds());
   return;
@@ -757,6 +764,11 @@ bool dit_forward_input_to_proto(const DiTForwardInput& dit_inputs,
     return false;
   }
 
+  const std::vector<uint64_t>& adapter_ids =
+      dit_inputs.generation_params.lora_adapter_ids;
+  pb_dit_inputs->mutable_lora_adapter_ids()->Assign(adapter_ids.begin(),
+                                                    adapter_ids.end());
+
   return true;
 }
 
@@ -882,6 +894,16 @@ bool proto_to_dit_forward_input(const proto::DiTForwardInput& pb_dit_inputs,
   if (pb_dit_inputs.has_audio_prompt_text()) {
     dit_inputs.audio_prompt_text = pb_dit_inputs.audio_prompt_text();
   }
+
+  std::vector<uint64_t>& adapter_ids =
+      dit_inputs.generation_params.lora_adapter_ids;
+  if (pb_dit_inputs.lora_adapter_ids().empty()) {
+    adapter_ids = {0};
+  } else {
+    adapter_ids.assign(pb_dit_inputs.lora_adapter_ids().begin(),
+                       pb_dit_inputs.lora_adapter_ids().end());
+  }
+
   return true;
 }
 

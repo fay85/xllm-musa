@@ -42,11 +42,24 @@ message ChatMessage {
   optional string tool_call_id = 5;
 }
 
-message ResponseFormat {
-  optional string type = 1;
+message JsonSchema {
+  optional string name = 1;
+  optional google.protobuf.Struct schema = 2;
+  optional bool strict = 3;
 }
 
-// Next Id: 45
+message ResponseFormat {
+  optional string type = 1;
+  optional JsonSchema json_schema = 2;
+  // xLLM extension: constrain the entire output text with an XGrammar regex.
+  optional string regex = 3;
+  // xLLM extension: constrain the entire output text with an XGrammar EBNF
+  // grammar. The root rule must be named "root"; the dialect matches the
+  // EBNF form XGrammar::Grammar::FromEBNF accepts (::=-style rules).
+  optional string ebnf = 4;
+}
+
+// Next ID: 51
 message ChatRequest {
   // ID of the model to use. You can use the ListModels endpoint to list available models.
   string model = 1;
@@ -178,14 +191,10 @@ message ChatRequest {
   // whether to include stop strings or stop tokens in the output text.
   // default = false
   optional bool include_stop_str_in_output = 46;
+  optional ResponseFormat response_format = 47;
 
-  RequestCorrelation correlation = 47;
-  optional uint64 remaining_deadline_ms = 48;
-  optional uint64 first_event_retry_budget_ms = 49;
-  optional uint64 first_event_dispatch_margin_ms = 50;
-  ExecutionPlan execution_plan = 51;
-  string kv_namespace = 52;
-  optional ResponseFormat response_format = 53;
+  // Prepared text and ordered media sources, independent of ExecutionPlan.
+  MultimodalPrompt multimodal_prompt = 50;
 }
 
 message ChatLogProbData {

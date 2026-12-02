@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <optional>
 #include <queue>
+#include <utility>
 
 #if __has_attribute(guarded_by)
 #define GUARDED_BY(x) __attribute__((guarded_by(x)))

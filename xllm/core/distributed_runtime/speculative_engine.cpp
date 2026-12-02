@@ -21,11 +21,16 @@ limitations under the License.
 #include <algorithm>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 #include "common/metrics.h"
+#include "core/distributed_runtime/engine_utils.h"
+#include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
+#include "core/runtime/prefill_layerwise_eligibility.h"
 #include "framework/model/mtp_utils.h"
 #include "llm_engine.h"
 #include "util/utils.h"
@@ -64,14 +69,9 @@ SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
     // draft engine
     // In vlm mtp case, we'd like to use llm backend instead of vlm backend for
     // draft engine.
-    runtime::Options draft_engine_options = options_;
-    draft_engine_options.model_path(options_.draft_model_path().value_or(""))
-        .devices(options.draft_devices())
-        .backend("llm")
-        .num_decoding_tokens(1)
-        .enable_speculative_decode(/*enable_speculative_decode=*/false)
-        .enable_graph(/*enable_graph=*/false)
-        .is_draft_engine(true);
+    runtime::Options draft_engine_options = build_draft_engine_options(
+        options_,
+        static_cast<int64_t>(dist_manager_->get_worker_clients().size()));
     draft_engine_ =
         std::make_unique<LLMEngine>(draft_engine_options, dist_manager_);
 
@@ -156,22 +156,11 @@ template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
   KVCacheCapacity target_kv_cache_cap = engine_->estimate_kv_cache_capacity();
 
-  // Defense-in-depth. The primary gate is in Master::Master, which rejects
-  // V4.1 speculative options before any engine is built; a library caller that
-  // constructs this engine directly still fails fast here. The check sits ahead
-  // of every early return so it covers all three speculative branches --
-  // external-draft MTP, embedded-eagle3, and Suffix -- instead of silently
-  // taking the C4/C128-only grouped accounting below. DeepSeek-V4.1 groups its
-  // KV cache as TOKEN (C1/C2), which that accounting does not recognize.
+  // Library callers may construct the engine without the master admission gate.
   if (util::is_deepseek_v41_model_type(model_args_.model_type())) {
-    const bool native_musa =
-        Platform::is_musa() &&
-        util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
-    CHECK(SpeculativeConfig::is_v41_dspark_spec(
-        ModelConfig::get_instance().model_impl(),
-        options_.speculative_algorithm(),
-        native_musa))
-        << "Unsupported V4.1 speculative model implementation/algorithm";
+    CHECK(SpeculativeConfig::is_dspark_algorithm(
+        options_.speculative_algorithm()))
+        << "DeepSeek-V4.1 speculative decoding requires DSpark.";
   }
 
   if (!use_draft_engine_) {
@@ -188,13 +177,56 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
   KVCacheCapacity draft_kv_cache_cap =
       draft_engine_->estimate_kv_cache_capacity();
 
-  if (target_kv_cache_cap.c4_count() > 0 ||
+  const int32_t prefill_layerwise_num_buffers =
+      KVCacheConfig::get_instance().prefill_layerwise_num_buffers();
+  const PrefillLayerwiseEligibility layerwise_eligibility =
+      build_prefill_layerwise_eligibility(
+          options_,
+          model_args_.model_type(),
+          ModelConfig::get_instance().model_impl());
+  // The target estimate already CHECKed this admission for LLM engines, so an
+  // LLM target is always supported() here. The guard keeps a non-LLM target
+  // (VLMEngine, whose estimate reserves no layerwise budget) on the ordinary
+  // full-cache plan instead of entering the combined allocation.
+  if (prefill_layerwise_num_buffers > 0 && layerwise_eligibility.supported()) {
+    const int32_t replicated_block_pages =
+        SpeculativeConfig::draft_replicated_block_pages(
+            options_.speculative_algorithm(),
+            ParallelConfig::get_instance().kv_split_size_effective());
+    const PrefillLayerwiseSpecPlan plan =
+        prefill_layerwise_blocks_with_draft(model_args_,
+                                            target_kv_cache_cap,
+                                            draft_kv_cache_cap,
+                                            prefill_layerwise_num_buffers,
+                                            replicated_block_pages);
+    CHECK_GT(plan.n_blocks, 0) << "no memory for target/draft kv cache";
+    target_kv_cache_cap.n_blocks(plan.n_blocks)
+        .cache_size_in_bytes(plan.budget_bytes);
+    draft_kv_cache_cap.n_blocks(plan.n_blocks)
+        .cache_size_in_bytes(plan.budget_bytes);
+    return engine_->allocate_kv_cache(target_kv_cache_cap) &&
+           draft_engine_->allocate_kv_cache(draft_kv_cache_cap);
+  }
+
+  if (target_kv_cache_cap.swa_count() > 0 ||
+      draft_kv_cache_cap.swa_count() > 0 ||
+      target_kv_cache_cap.c4_count() > 0 ||
       target_kv_cache_cap.c128_count() > 0 ||
       target_kv_cache_cap.c1_count() > 0 ||
       target_kv_cache_cap.c2_count() > 0) {
     draft_kv_cache_cap.n_blocks() = target_kv_cache_cap.n_blocks();
     return engine_->allocate_kv_cache(target_kv_cache_cap) &&
            draft_engine_->allocate_kv_cache(draft_kv_cache_cap);
+  }
+
+  if (share_device_ && target_kv_cache_cap.kpool_tail_slot_size() > 0 &&
+      draft_kv_cache_cap.kpool_tail_slot_size() > 0) {
+    const SharedKPoolPlan plan =
+        plan_shared_kpool(std::move(target_kv_cache_cap),
+                          std::move(draft_kv_cache_cap),
+                          draft_engine_->model_args());
+    return engine_->allocate_kv_cache(plan.target) &&
+           draft_engine_->allocate_kv_cache(plan.draft);
   }
 
   const int64_t kv_cache_size =
@@ -257,15 +289,6 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
   CHECK_EQ(target_kv_cache_cap.block_size(), draft_kv_cache_cap.block_size())
       << "target and draft kv cache block size must be the same";
 
-  const int64_t block_size = target_kv_cache_cap.block_size();
-  CHECK_GT(block_size, 0) << "kv cache block size must be greater than 0";
-
-  if (target_kv_cache_cap.kpool_tail_slot_size() > 0 &&
-      draft_kv_cache_cap.kpool_tail_slot_size() > 0) {
-    return estimate_shared_kpool_blocks(
-        target_kv_cache_cap, draft_kv_cache_cap, draft_engine_->model_args());
-  }
-
   const int64_t cache_size_in_bytes =
       std::min(target_kv_cache_cap.cache_size_in_bytes(),
                draft_kv_cache_cap.cache_size_in_bytes());
@@ -277,45 +300,23 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       << cache_size_in_bytes
       << ", linear_cache_size: " << linear_cache_size_in_bytes;
 
-  const int64_t target_full_attention_slot_size =
-      target_kv_cache_cap.slot_size() + target_kv_cache_cap.index_slot_size() +
-      target_kv_cache_cap.scale_slot_size();
-  const int64_t draft_full_attention_slot_size =
-      draft_kv_cache_cap.slot_size() + draft_kv_cache_cap.index_slot_size() +
-      draft_kv_cache_cap.scale_slot_size();
-  CHECK_GT(target_full_attention_slot_size, 0)
-      << "target full-attention kv cache slot size must be greater than 0";
-  CHECK_GT(draft_full_attention_slot_size, 0)
-      << "draft full-attention kv cache slot size must be greater than 0";
-
-  const int64_t target_full_attention_layers =
-      std::max<int64_t>(target_kv_cache_cap.num_full_attention_layers(), 1);
-  // Draft model has no linear-attention layers in the current MTP/Eagle path.
-  const int64_t draft_full_attention_layers = draft_kv_cache_cap.n_layers();
-  const int64_t target_full_attention_block_size_in_bytes =
-      block_size * (target_full_attention_layers *
-                    (target_kv_cache_cap.slot_size() +
-                     target_kv_cache_cap.scale_slot_size())) +
-      target_kv_cache_cap.num_indexer_layers() *
-          target_kv_cache_cap.index_block_size();
-  // The draft KV cache is allocated from the draft's own KVCacheShape, so its
-  // per-block cost uses the draft's own slot size, which may exceed the
-  // target's (e.g. a full-attention draft against an MLA target). A standalone
-  // drafter replicates the whole context on every kv_split rank, so one logical
-  // draft block costs that many physical pages. Kept in lockstep with
-  // DraftModelSpecWorkerImpl::draft_replicated_block_pages() through the same
-  // SpeculativeConfig predicate.
+  const SpeculativeFullAttentionBlockCost cost =
+      estimate_speculative_full_attention_block_cost(
+          target_kv_cache_cap,
+          draft_kv_cache_cap,
+          /*draft_body_uses_tp1=*/options_.enable_mtp_draft_body_tp1(),
+          SpeculativeConfig::draft_manages_own_kv_shape(
+              options_.speculative_algorithm()));
+  // A standalone drafter replicates the whole context on every kv_split rank,
+  // so one logical draft block costs that many physical pages. Kept in
+  // lockstep with DraftModelSpecWorkerImpl::draft_replicated_block_pages()
+  // through the same SpeculativeConfig predicate.
   const int32_t replicated_block_pages =
       SpeculativeConfig::draft_replicated_block_pages(
           options_.speculative_algorithm(),
           ParallelConfig::get_instance().kv_split_size_effective());
   const int64_t draft_full_attention_block_size_in_bytes =
-      replicated_block_pages *
-      (block_size * (draft_full_attention_layers *
-                     (draft_kv_cache_cap.slot_size() +
-                      draft_kv_cache_cap.scale_slot_size())) +
-       draft_kv_cache_cap.num_indexer_layers() *
-           draft_kv_cache_cap.index_block_size());
+      replicated_block_pages * cost.draft_full_attention_block_size_in_bytes;
   const int32_t layerwise_split_size =
       options_.is_draft_engine()
           ? 1
@@ -329,7 +330,7 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
         draft_full_attention_block_size_in_bytes);
   }
   const int64_t full_attention_block_size_in_bytes =
-      target_full_attention_block_size_in_bytes +
+      cost.target_full_attention_block_size_in_bytes +
       draft_full_attention_block_size_in_bytes;
   CHECK_GT(full_attention_block_size_in_bytes, 0)
       << "speculative kv cache block size in bytes must be greater than 0";

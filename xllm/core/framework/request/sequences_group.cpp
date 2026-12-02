@@ -85,8 +85,10 @@ bool SequencesGroup::expand_sequences(bool share_prefix) {
   // FIXME later share_prefix
   if (!share_prefix ||
       seq->kv_state().kv_cache_tokens_num() >= seq->num_prompt_tokens()) {
+    const int32_t mrope_position_delta = seq->get_mrope_position_delta();
     while (sequences_.size() < best_of) {
       add();
+      sequences_.back()->set_mrope_position_delta(mrope_position_delta);
     }
     return true;
   }
@@ -483,6 +485,7 @@ void SequencesGroup::generate_multi_round_output(
     out.text = tokenizer.decode(Slice<int32_t>{gen_ids.data(), gen_ids.size()},
                                 sequence_params_.skip_special_tokens);
     out.token_ids = std::move(gen_ids);
+    out.generated_token_count = out.token_ids.size();
     std::vector<LogProb> log_probs;
     log_probs.resize(1);
     log_probs[0].logprob = rank[i].first;

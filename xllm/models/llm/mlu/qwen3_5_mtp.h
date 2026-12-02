@@ -36,14 +36,8 @@ class Qwen3_5MtpModelImpl final : public Qwen3_5MtpModelImplBase {
       return;
     }
 
-    const ModelArgs& args = context.get_model_args();
-    const int64_t rotary_dim =
-        static_cast<int64_t>(args.head_dim() * args.partial_rotary_factor());
-    cos_sin_ = layer::rotary::get_concat_rotary_embedding(
-        rotary_dim,
-        args.max_position_embeddings(),
-        args.rope_theta(),
-        context.get_tensor_options());
+    cos_sin_ = layer::rotary::get_qwen_mrope_cache(
+        context.get_model_args(), context.get_tensor_options());
   }
 
  protected:
@@ -94,13 +88,13 @@ const bool qwen3_5_mtp_contract_registered = []() {
   target.replay_family = MtpReplayFamily::QWEN35;
   target.supports_expanded_replay_target = true;
   target.supports_grouped_mtp_graph = true;
-  target.graph_history = MtpGraphHistoryPolicy::QWEN_FULL_ATTENTION;
+  target.graph_cache_pad_slot = -1;
   MtpModelCapabilities draft;
   draft.replay_family = MtpReplayFamily::QWEN35;
   draft.supports_accepted_span_replay = true;
   draft.allow_tail_fallback = true;
   draft.supports_grouped_mtp_graph = true;
-  draft.graph_history = MtpGraphHistoryPolicy::QWEN_FULL_ATTENTION;
+  draft.graph_cache_pad_slot = -1;
   for (const char* name :
        {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"}) {
     ModelRegistry::register_mtp_capabilities(name, target);

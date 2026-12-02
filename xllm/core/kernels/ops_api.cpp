@@ -13,37 +13,44 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "ops_api.h"
+#include "core/kernels/ops_api.h"
 
 #if defined(USE_MLU)
-#include "mlu/mlu_ops_api.h"
+#include "core/kernels/mlu/mlu_ops_api.h"
 #elif defined(USE_NPU)
+#include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
-#include "npu/npu_ops_api.h"
-#include "npu/xllm_ops/xllm_ops_api.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "triton_npu/torch_api/triton_ops_api.h"
 #elif defined(USE_MUSA)
 #include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #elif defined(USE_CUDA)
-#include "cuda/attention_runner.h"
-#include "cuda/cuda_ops_api.h"
+#include "core/kernels/cuda/attention_runner.h"
+#include "core/kernels/cuda/cuda_ops_api.h"
 #elif defined(USE_ILU)
-#include "ilu/ilu_ops_api.h"
+#include "core/kernels/ilu/ilu_ops_api.h"
 #elif defined(USE_DCU)
-#include "cuda/cuda_ops_api.h"
-#include "dcu/aiter_quant_adapter.h"
-#include "dcu/dcu_ops_api.h"
-#include "dcu/hipblaslt_fp8_adapter.h"
+#include "core/kernels/cuda/cuda_ops_api.h"
+#include "core/kernels/dcu/aiter_quant_adapter.h"
+#include "core/kernels/dcu/dcu_ops_api.h"
+#include "core/kernels/dcu/hipblaslt_fp8_adapter.h"
 #endif
 
 #include <cmath>
 #include <numeric>
+#include <optional>
 
-#include "common/macros.h"
-#include "layers/common/attention_metadata.h"
+#include "core/common/macros.h"
+#include "core/layers/common/attention_metadata.h"
 
 namespace xllm::kernel {
+
+#if defined(USE_MUSA)
+namespace gpu_kernels = musa;
+#elif defined(USE_CUDA) || defined(USE_DCU)
+namespace gpu_kernels = cuda;
+#endif
 
 namespace {
 #if defined(USE_NPU)
@@ -197,16 +204,13 @@ void apply_rotary(RotaryParams& params) {
     LOG(FATAL) << "apply_rotary: neither cos_sin nor cos/sin "
                   "provided; cannot infer cos_sin.";
   }
-#if defined(USE_DCU)
-  std::optional<torch::Tensor> key =
+#if defined(USE_DCU) || defined(USE_MUSA)
+  const std::optional<torch::Tensor> key =
       params.k.defined() ? std::optional<torch::Tensor>(params.k)
                          : std::nullopt;
-  cuda::rotary_embedding(pos_ids, params.q, key, cos_sin, is_neox);
+  gpu_kernels::rotary_embedding(pos_ids, params.q, key, cos_sin, is_neox);
 #else
-  std::optional<torch::Tensor> key =
-      params.k.defined() ? std::optional<torch::Tensor>(params.k)
-                         : std::nullopt;
-  cuda::rotary_embedding(pos_ids, params.q, key, cos_sin, is_neox);
+  cuda::rotary_embedding(pos_ids, params.q, params.k, cos_sin, is_neox);
 #endif
 #elif defined(USE_ILU)
   torch::Tensor ilu_cos_sin;
@@ -247,15 +251,27 @@ void active(ActivationParams& params) {
         params.input.scalar_type() == torch::kBFloat16 ||
         params.input.scalar_type() == torch::kFloat32)
       << "Ungated MUSA activation supports FP16, BF16 and FP32";
+  torch::Tensor output;
   if (params.act_mode == "silu") {
-    params.output = torch::silu(params.input);
+    output = torch::silu(params.input);
   } else if (params.act_mode == "gelu") {
-    params.output = torch::gelu(params.input);
+    output = torch::gelu(params.input);
   } else if (params.act_mode == "gelu_tanh" ||
              params.act_mode == "gelu_pytorch_tanh") {
-    params.output = torch::gelu(params.input, /*approximate=*/"tanh");
+    output = torch::gelu(params.input, /*approximate=*/"tanh");
   } else {
     LOG(FATAL) << "Unsupported ungated MUSA activation: " << params.act_mode;
+  }
+  if (params.output.defined()) {
+    CHECK_EQ(params.output.sizes(), output.sizes())
+        << "MUSA activation output size mismatch";
+    CHECK_EQ(params.output.scalar_type(), output.scalar_type())
+        << "MUSA activation output dtype mismatch";
+    CHECK_EQ(params.output.device(), output.device())
+        << "MUSA activation output device mismatch";
+    params.output.copy_(output);
+  } else {
+    params.output = output;
   }
 #elif defined(USE_CUDA) || defined(USE_DCU)
   cuda::act_and_mul(params.output, params.input, params.act_mode);
@@ -281,11 +297,11 @@ void reshape_paged_cache(ReshapePagedCacheParams& params) {
                            params.v_cache,
                            params.slot_mapping);
 #elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
-  cuda::reshape_paged_cache(params.slot_mapping,
-                            params.key,
-                            params.value.value_or(torch::Tensor()),
-                            params.k_cache,
-                            params.v_cache.value_or(torch::Tensor()));
+  gpu_kernels::reshape_paged_cache(params.slot_mapping,
+                                   params.key,
+                                   params.value.value_or(torch::Tensor()),
+                                   params.k_cache,
+                                   params.v_cache.value_or(torch::Tensor()));
 #elif defined(USE_ILU)
   // auto v_cache = params.v_cache.value_or(torch::Tensor());
   ilu::reshape_paged_cache(params.key,
@@ -353,10 +369,19 @@ void dequant_from_paged_cache(ReshapeFromCacheParams& params) {
 
 void fused_layernorm(FusedLayerNormParams& params) {
 #if defined(USE_MLU)
+  if (!params.output.defined()) {
+    params.output = torch::empty_like(params.input);
+  }
+  if (params.residual.has_value() &&
+      (!params.residual_out.has_value() || !params.residual_out->defined())) {
+    params.residual_out = torch::empty_like(params.residual.value());
+  }
+  const torch::Tensor weight =
+      params.add_gamma_offset ? 1.0 + params.weight : params.weight;
   mlu::fused_layernorm(params.input,
                        params.output,
                        params.residual,
-                       params.weight,
+                       weight,
                        params.beta,
                        params.bias,
                        params.quant_scale,
@@ -401,78 +426,39 @@ void fused_layernorm(FusedLayerNormParams& params) {
   if (params.beta.has_value() && params.mode != "layernorm") {
     params.output += params.beta.value();
   }
-#elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
-  if (params.mode == "layernorm") {
-    CHECK(params.beta.has_value()) << "LayerNorm requires beta";
-    torch::Tensor norm_input = params.input;
-    if (params.residual.has_value()) {
-      norm_input = params.input + params.residual.value();
-      if (params.residual_out.has_value() &&
-          params.residual_out->defined()) {
-        CHECK(params.residual_out->sizes() == norm_input.sizes())
-            << "LayerNorm residual_out size mismatch";
-        params.residual_out->copy_(norm_input);
-      } else {
-        params.residual_out = norm_input;
-      }
-    }
-    torch::Tensor norm_output = torch::layer_norm(norm_input,
-                                                  {params.input.size(-1)},
-                                                  params.weight,
-                                                  params.beta.value(),
-                                                  params.eps);
-    if (params.output.defined()) {
-      CHECK(params.output.sizes() == norm_output.sizes())
-          << "LayerNorm output size mismatch";
-      if (params.residual_out.has_value() && params.residual_out->defined()) {
-        CHECK(!params.output.is_alias_of(params.residual_out.value()))
-            << "LayerNorm output must not alias residual_out";
-      }
-      params.output.copy_(norm_output);
-    } else {
-      params.output = norm_output;
-    }
-  } else if (params.residual.has_value()) {
-#if defined(USE_MUSA)
-    if (params.add_gamma_offset) {
-      musa::fused_add_gemma_rms_norm(
-          params.input, params.residual.value(), params.weight, params.eps);
-    } else {
-      musa::fused_add_rms_norm(
-          params.input, params.residual.value(), params.weight, params.eps);
-    }
-#else
-    cuda::fused_add_rms_norm(
-        params.input, params.residual.value(), params.weight, params.eps);
-#endif
+#elif defined(USE_MUSA)
+  musa::fused_layernorm(params);
+#elif defined(USE_CUDA) || defined(USE_DCU)
+  torch::Tensor weight =
+      params.add_gamma_offset ? 1.0 + params.weight : params.weight;
+  if (params.residual.has_value()) {
+    gpu_kernels::fused_add_rms_norm(
+        params.input, params.residual.value(), weight, params.eps);
     params.output = params.input;
     params.residual_out = params.residual;
   } else {
-#if defined(USE_MUSA)
-    if (!params.output.defined()) {
-      params.output = torch::empty_like(params.input);
-    }
-    if (params.add_gamma_offset) {
-      musa::gemma_rms_norm(
-          params.output, params.input, params.weight, params.eps);
-    } else {
-      musa::rms_norm(params.output, params.input, params.weight, params.eps);
-    }
-#else
-    cuda::rms_norm(params.output, params.input, params.weight, params.eps);
-#endif
+    gpu_kernels::rms_norm(params.output, params.input, weight, params.eps);
   }
 #elif defined(USE_ILU)
+  if (!params.output.defined()) {
+    params.output = torch::empty_like(params.input);
+  }
+  if (params.residual.has_value() &&
+      (!params.residual_out.has_value() || !params.residual_out->defined())) {
+    params.residual_out = torch::empty_like(params.residual.value());
+  }
+  torch::Tensor weight =
+      params.add_gamma_offset ? 1.0 + params.weight : params.weight;
   if (params.residual.has_value()) {
     ilu::residual_layer_norm(params.input,
                              params.output,
                              params.residual,
-                             params.weight,
+                             weight,
                              params.bias,  // residual_bias
                              params.residual_out,
                              params.eps);
   } else {
-    ilu::rms_norm(params.output, params.input, params.weight, params.eps);
+    ilu::rms_norm(params.output, params.input, weight, params.eps);
   }
 #else
   NOT_IMPLEMENTED();
@@ -509,14 +495,6 @@ torch::Tensor matmul(MatmulParams& params) {
 #elif defined(USE_NPU)
   return npu::matmul(params.a, params.b, params.bias);
 #elif defined(USE_MUSA)
-  // MUSA decode linear layers provide a persistent output workspace.  Keep
-  // the existing public gateway thin, but honor that workspace for the
-  // common 2-D no-bias graph contract so functional matmul does not allocate
-  // on every replay.
-  if (params.c.has_value() && !params.bias.has_value() && params.a.dim() == 2 &&
-      params.b.dim() == 2 && params.alpha == 1.0 && params.beta == 0.0) {
-    return musa::matmul(params.a, params.b, params.bias, params.c);
-  }
   return musa::matmul(params.a, params.b, params.bias);
 #elif defined(USE_CUDA)
   return cuda::matmul(params.a, params.b, params.bias);
@@ -740,11 +718,11 @@ std::tuple<torch::Tensor, torch::Tensor> moe_active_topk(
                               params.scoring_func,
                               params.route_scale);
 #elif defined(USE_CUDA) || defined(USE_MUSA)
-  return cuda::moe_fused_topk(params.input,
-                              params.topk,
-                              params.normalize,
-                              params.e_score_correction_bias,
-                              params.scoring_func);
+  return gpu_kernels::moe_fused_topk(params.input,
+                                     params.topk,
+                                     params.normalize,
+                                     params.e_score_correction_bias,
+                                     params.scoring_func);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -757,7 +735,7 @@ std::vector<torch::Tensor> moe_gen_idx(MoeGenIdxParams& params) {
   return ilu::moe_gen_idx(params.expert_id, params.expert_num);
 #elif defined(USE_MUSA) || defined(USE_DCU)
   auto [src_dst, dst_src, expert_sizes] =
-      cuda::moe_compute_index(params.expert_id, params.expert_num);
+      gpu_kernels::moe_compute_index(params.expert_id, params.expert_num);
   return {src_dst, dst_src, expert_sizes};
 #else
   NOT_IMPLEMENTED();
@@ -770,8 +748,11 @@ torch::Tensor moe_expand_input(MoeExpandInputParams& params) {
                                params.gather_index,
                                params.cusum_token_count,
                                params.start_expert_id,
-                               params.expert_size);
+                               params.expert_size,
+                               params.output);
 #elif defined(USE_ILU)
+  CHECK(!params.output.has_value())
+      << "ILU MoE expand does not support output buffers";
   return ilu::moe_expand_input(
       params.input, params.gather_index, params.combine_idx, params.topk);
 #else
@@ -809,8 +790,8 @@ torch::Tensor moe_combine_result(MoeCombineResultParams& params) {
   // N = params.reduce_weight.size(0), topk = params.reduce_weight.size(1)
   int64_t N = params.reduce_weight.size(0);
   int32_t topk = static_cast<int32_t>(params.reduce_weight.size(1));
-  auto out =
-      cuda::moe_combine_result(params.input, params.reduce_weight, N, topk);
+  auto out = gpu_kernels::moe_combine_result(
+      params.input, params.reduce_weight, N, topk);
   if (params.residual.has_value()) {
     out = out + params.residual.value();
   }
@@ -985,7 +966,7 @@ torch::Tensor random_sample(RandomSampleParams& params) {
 #if defined(USE_MLU)
   return mlu::random_sample(params.logits);
 #elif defined(USE_CUDA) || defined(USE_MUSA)
-  return cuda::random_sample(params.logits);
+  return gpu_kernels::random_sample(params.logits);
 #elif defined(USE_DCU)
   return dcu::random_sample(params.logits);
 #else
@@ -1153,6 +1134,27 @@ torch::Tensor l2_norm(torch::Tensor& x, double eps) {
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 moe_init_routing_v2(MoeInitRoutingV2Params& params) {
+  // Guard against partially initialized params: drop_pad_mode must be a
+  // known value (0 = pad-only, 1 = drop-and-pad).  The struct defaults to
+  // 0, but an explicit CHECK catches accidental misuse early with a clear
+  // message instead of a silent behavior change inside the NPU op.
+  CHECK(params.drop_pad_mode == 0 || params.drop_pad_mode == 1)
+      << "MoeInitRoutingV2Params.drop_pad_mode must be 0 (pad-only) or 1 "
+         "(drop-and-pad), got "
+      << params.drop_pad_mode;
+  CHECK(params.active_num > 0)
+      << "MoeInitRoutingV2Params.active_num must be positive, got "
+      << params.active_num;
+  CHECK(params.expert_num > 0)
+      << "MoeInitRoutingV2Params.expert_num must be positive, got "
+      << params.expert_num;
+  if (params.drop_pad_mode == 1) {
+    // drop-and-pad mode quantizes/drops via scale+offset; both required.
+    CHECK(params.scale.has_value())
+        << "drop_pad_mode=1 (drop-and-pad) requires params.scale";
+    CHECK(params.offset.has_value())
+        << "drop_pad_mode=1 (drop-and-pad) requires params.offset";
+  }
 #if defined(USE_NPU)
   return npu::apply_npu_moe_init_routing_v2(params.x,
                                             params.expert_idx,
@@ -1370,14 +1372,7 @@ std::tuple<torch::Tensor, torch::Tensor> fp8_scaled_quantize(
 
 std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
     FusedGdnGatingParams& params) {
-#if defined(USE_MLU)
-  return mlu::fused_gdn_gating(params.A_log,
-                               params.a,
-                               params.b,
-                               params.dt_bias,
-                               params.beta,
-                               params.threshold);
-#elif defined(USE_NPU)
+#if defined(USE_NPU)
   return npu::tilelang::fused_gdn_gating(params.A_log,
                                          params.a,
                                          params.b,

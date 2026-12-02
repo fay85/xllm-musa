@@ -26,26 +26,26 @@ limitations under the License.
 #include "core/common/flash_comm1_context.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/kv_cache/kv_cache.h"
+#include "core/framework/lora/lora_context.h"
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model_context.h"
 #include "core/framework/model_loader.h"
 #include "core/framework/parallel_state/parallel_args.h"
-#if defined(USE_MUSA)
-#include "core/layers/musa/pcp_context.h"
-#include "core/layers/musa/qwen3_gated_delta_net_base.h"
-#endif
 #include "core/layers/common/attention_mask.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/lm_head.h"
 #include "core/layers/common/qwen3_next_rms_norm.h"
 #include "core/layers/common/word_embedding.h"
+#include "core/platform/platform.h"
+#include "models/llm/lora_bootstrap.h"
 #if defined(USE_NPU)
 #include "core/layers/npu_torch/qwen3_next_hybrid_decoder_layer_base.h"
 #elif defined(USE_MLU)
 #include "core/layers/mlu/qwen3_5/qwen3_5_hybrid_decoder_layer_base.h"
 #elif defined(USE_MUSA)
+#include "core/layers/musa/pcp_context.h"
 #include "core/layers/musa/qwen3_next_hybrid_decoder_layer_base.h"
 #endif
 
@@ -76,8 +76,18 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
                      context.get_tensor_options(),
                      SchedulerConfig::get_instance().max_tokens_per_batch()) {
     if (model_args_.n_routed_experts() > 0) {
-      flash_comm1_options_.enable_flashcomm1 = false;
+      // FlashComm1 sequence sharding is now allowed for MoE models: the
+      // delayed AllGather bridge (forward_delayed_allgather) reconstructs
+      // the full token layout for expert dispatch. MMRS fusion remains
+      // disabled for MoE models as it is untested in this combination.
       flash_comm1_options_.enable_mmrs_fusion = false;
+      if (flash_comm1_options_.enable_flashcomm1) {
+        LOG(INFO) << "FlashComm1 enabled for MoE model with "
+                  << model_args_.n_routed_experts()
+                  << " routed experts; delayed AllGather will be "
+                     "auto-selected when the topology supports it "
+                     "(dp=1, ep=attention_tp, moe_tp=1, w8a8_dynamic)";
+      }
     }
 
     auto options = context.get_tensor_options();
@@ -138,32 +148,36 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     metadata_build_options.materialize_linear_state_validity =
         !input_params.enable_graph;
 #endif
+    // Graph replay requires the persistent tensor addresses supplied by the
+    // executor; rebuilding from the request would discard those buffers.
+    const bool use_prepared_metadata =
+        Platform::is_musa() && input_params.attn_metadata &&
+        input_params.attn_metadata->enable_cuda_graph;
+    layer::AttentionMetadata attn_metadata;
+    if (use_prepared_metadata) {
+      attn_metadata = *input_params.attn_metadata;
+    } else {
+      std::optional<torch::Tensor> attn_mask;
+      if constexpr (!Platform::is_musa()) {
+        attn_mask = build_attention_mask(input_params);
+      }
+      attn_metadata =
+          layer::AttentionMetadataBuilder::build(*attention_input,
+                                                 model_args_.enable_mla(),
+                                                 attn_mask,
+                                                 /*device=*/device_,
+                                                 metadata_build_options);
+    }
 #if defined(USE_MUSA)
-    layer::AttentionMetadata attn_metadata =
-        layer::AttentionMetadataBuilder::build(*attention_input,
-                                               model_args_.enable_mla(),
-                                               /*attn_mask=*/std::nullopt,
-                                               /*device=*/device_,
-                                               metadata_build_options);
     attn_metadata.fa3_metadata.share_fa3_scheduler_metadata = true;
-    // PCP still splits the prompt. Captured layers gather those rows back
-    // to the original token order, as GLM5-Next and DeepSeek-V4 do, so the
-    // draft sees one row per token.
+    // Auxiliary capture records every row on every rank; keep replicated rows.
     std::optional<layer::musa_pcp::Context> pcp_context;
-    if (parallel_args_.cp_size() > 1) {
+    if (parallel_args_.cp_size() > 1 && !aux_capture_.enabled()) {
       layer::musa_pcp::build_context(attn_metadata,
                                      parallel_args_,
                                      static_cast<int32_t>(tokens.size(0)),
                                      &pcp_context);
     }
-#else
-    layer::AttentionMetadata attn_metadata =
-        layer::AttentionMetadataBuilder::build(
-            *attention_input,
-            model_args_.enable_mla(),
-            build_attention_mask(input_params),
-            /*device=*/device_,
-            metadata_build_options);
 #endif
     const int32_t num_tokens = static_cast<int32_t>(tokens.size(0));
     const auto& batch_forward_type = input_params.meta.batch_forward_type;
@@ -188,6 +202,7 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     if (is_sequence_sharded(fc1_ctx)) {
       h = shard_sequence(h, fc1_ctx);
     }
+
     const layer::AttentionMetadata* layer_metadata = &attn_metadata;
 #if defined(USE_MUSA)
     if (pcp_context.has_value()) {
@@ -204,26 +219,39 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
       if (mrope_cos_sin.defined()) break;
     }
 
+    // Multi-tenant LoRA: push a LoRAContext frame so LoRA-wrapped Linear
+    // layers (QKV / o_proj) in the full-attention layers can read the
+    // per-batch adapter routing without extending the layer forward
+    // signature. The hybrid model does not derive from LlmModelImplBase, so
+    // this wiring mirrors the loop in llm_model_base.h. set_lora_context_layer
+    // updates layer_index on the top frame each iteration; LoRAScope pops on
+    // scope exit. adapter_ids_per_token is already materialised by
+    // ModelInputParams::to() on the worker before forward().
+    LoRAContextFrame lora_frame;
+    lora_frame.adapter_ids = &input_params.adapter_ids;
+    lora_frame.adapter_ids_per_token = &input_params.adapter_ids_per_token;
+    // The wrappers slice the [num_tokens, hidden] hidden state into per-seq
+    // chunks with q_seq_lens_vec; without it the first guard in every wrapper
+    // rejects the batch and the delta silently never applies.
+    std::vector<int32_t> lora_q_seq_lens;
+    lora_q_seq_lens.reserve(input_params.adapter_ids.size());
+    for (size_t i = 0; i < input_params.adapter_ids.size(); ++i) {
+      const int32_t length =
+          input_params.get_q_seq_len(static_cast<int32_t>(i));
+      CHECK_GE(length, 0);
+      lora_q_seq_lens.emplace_back(length);
+    }
+    lora_frame.q_seq_lens_vec = &lora_q_seq_lens;
+    LoRAScope _lora_scope(lora_frame);
+
     std::optional<torch::Tensor> residual = std::nullopt;
-#if defined(USE_MUSA)
-    layer::GdnMtpVerifyForwardScope gdn_mtp_verify_forward_scope(
-        input_params.gdn_mtp_verify_cache.get());
-#endif
     for (size_t i = 0; i < layers_.size(); i++) {
-#if defined(USE_MUSA)
-      if (attn_metadata.plan_info != nullptr) {
-        attn_metadata.plan_info->layer_id = static_cast<int32_t>(i);
-      }
-      if (attn_metadata.shared_plan_info != nullptr) {
-        attn_metadata.shared_plan_info->layer_id = static_cast<int32_t>(i);
-      }
-      if (attn_metadata.unshared_plan_info != nullptr) {
-        attn_metadata.unshared_plan_info->layer_id = static_cast<int32_t>(i);
-      }
-#endif
-#if !defined(USE_MUSA)
+      set_lora_context_layer(static_cast<int32_t>(i));
+      // Capture hooks run before a layer. Worker-side draft config loading
+      // converts target output layer L to capture index L + 1, matching the
+      // established Qwen3 DFlash convention. Hybrid layers keep the residual
+      // stream split between h and residual, so capture their sum.
       aux_capture_.capture_layer(static_cast<int32_t>(i), h, residual);
-#endif
       auto& layer = layers_[i];
       h = layer->forward(h,
                          residual,
@@ -232,26 +260,17 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
                          kv_caches[i],
                          input_params,
                          mrope_cos_sin);
+      if (!h.defined()) {
 #if defined(USE_MUSA)
-      // DFlash2 config names zero-based decoder-layer outputs.
-      // Non-final chunks skip the hidden gather and return local rows, so
-      // their capture stays local too. Every other CP forward gathers the
-      // captured rows; finish() returns the same full sequence.
-      if (pcp_context.has_value() && !input_params.skip_pcp_gather &&
-          aux_capture_.should_capture(static_cast<int32_t>(i))) {
-        torch::Tensor captured_h =
-            layer::musa_pcp::gather_rows(h, *pcp_context);
-        std::optional<torch::Tensor> captured_residual;
-        if (residual.has_value()) {
-          captured_residual =
-              layer::musa_pcp::gather_rows(residual.value(), *pcp_context);
+        if (pcp_context.has_value()) {
+          LOG(FATAL) << "MUSA PCP layer " << i
+                     << " failed mid-forward; aborting so the CP peer is not "
+                        "left blocked in a collective. Drop the PCP prefill "
+                        "chunk or this layer's failure before enabling CP.";
         }
-        aux_capture_.capture_layer(
-            static_cast<int32_t>(i), captured_h, captured_residual);
-      } else {
-        aux_capture_.capture_layer(static_cast<int32_t>(i), h, residual);
-      }
 #endif
+        return ModelOutput();
+      }
 #if defined(USE_NPU)
       if (input_params.parallel.layer_synchronizer != nullptr &&
           !input_params.parallel.layer_synchronizer->record_event(
@@ -267,11 +286,7 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     }
 #if defined(USE_MUSA)
     if (pcp_context.has_value()) {
-      if (input_params.skip_pcp_gather) {
-        h = layer::musa_pcp::finish_state_only(h, *pcp_context);
-      } else {
-        h = layer::musa_pcp::finish(h, *pcp_context);
-      }
+      h = layer::musa_pcp::finish(h, *pcp_context);
     }
 #endif
     return aux_capture_.finalize(h);
@@ -312,19 +327,16 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
 
  protected:
   torch::Tensor build_attention_mask(const ModelInputParams& input_params) {
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
-    // NPU, MLU and MUSA hybrid attention do not consume
-    // attn_metadata.attn_mask: their full-attention kernels handle causality
-    // internally, and linear attention needs no mask. Avoid quadratic
-    // allocations for long contexts, including MTP decode graph capture.
-    // Preserve an explicit graph buffer.
     if (input_params.graph.attn_mask.defined()) {
       return input_params.graph.attn_mask;
     }
-    return torch::Tensor();
-#else
-    if (input_params.graph.attn_mask.defined()) {
-      return input_params.graph.attn_mask;
+    // NPU, MLU and MUSA hybrid attention do not consume dense attn_mask:
+    // their full-attention kernels handle causality internally, and linear
+    // attention needs no mask. Avoid quadratic allocations for long contexts,
+    // including MTP decode graph capture. Preserve an explicit graph buffer.
+    if constexpr (Platform::is_npu() || Platform::is_mlu() ||
+                  Platform::is_musa()) {
+      return torch::Tensor();
     }
     max_seq_len_ = std::max(input_params.meta.kv_max_seq_len, max_seq_len_);
     const bool use_append_mask =
@@ -351,7 +363,6 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
                                      device_));
     }
     return torch::cat(req_mask_vec, 0);
-#endif
   }
 
   ModelArgs model_args_;
@@ -373,6 +384,10 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
 class Qwen3HybridForCausalLMImplBase : public torch::nn::Module {
  public:
   explicit Qwen3HybridForCausalLMImplBase(const ModelContext& context) {
+    // Arm the LoRA hot-swap executor before any module builds so
+    // /v1/load_lora_adapter works from the first request: init alone leaves
+    // the executor dead. No-op when disabled.
+    bootstrap_lora_runtime(context);
     tie_word_embeddings_ = context.get_model_args().tie_word_embeddings();
     lm_head_ = register_module("lm_head", layer::LmHead(context));
   }

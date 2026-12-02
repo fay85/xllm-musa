@@ -63,12 +63,12 @@ endif()
 
 cc_test(
   NAME
-    mtp_json_object_state_test
+    draft_validation_test
   CPU_ONLY
   SRCS
-    mtp_json_object_state_test.cpp
+    draft_validation_test.cpp
   DEPS
-    :speculative
+    :constraint
     :json_object_grammar
     GTest::gtest_main
 )
@@ -121,6 +121,7 @@ target_link_libraries(embedding_cache_test
 
 cc_test(
   NAME dflash_async_input_builder_test
+  CPU_ONLY
   SRCS dflash_async_input_builder_test.cpp
        "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/dflash_async_input_builder.cpp"
        "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/speculative_cache_utils.cpp"

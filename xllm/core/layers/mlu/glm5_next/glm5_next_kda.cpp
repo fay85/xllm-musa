@@ -25,6 +25,8 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "framework/state_dict/utils.h"
+#include "kernels/mlu/bangc/include/bangc_kda_norm_gate_api.h"
+#include "kernels/mlu/bangc/include/kda.h"
 #include "kernels/mlu/mlu_ops_api.h"
 #include "kernels/ops_api.h"
 #include "layers/mlu/qwen3_5/qwen3_5_gated_delta_net.h"
@@ -268,11 +270,20 @@ Glm5NextKDAImpl::Glm5NextKDAImpl(const ModelArgs& args,
                                  const ParallelArgs& parallel_args,
                                  const torch::TensorOptions& options,
                                  float gate_lower_bound)
-    : gate_lower_bound_(gate_lower_bound) {
+    : gate_lower_bound_(gate_lower_bound), norm_eps_(args.rms_norm_eps()) {
   (void)quant_args;
-  CHECK(parallel_args.tp_group_ != nullptr);
-  tp_size_ = parallel_args.tp_group_->world_size();
-  rank_ = parallel_args.tp_group_->rank();
+  ProcessGroup* head_tp_group = parallel_args.tp_group_;
+  if (parallel_args.cp_size() > 1) {
+    // MLU CP is admitted only with DP=1, so the world group is exactly the
+    // complete CP x TP head domain. DSA continues using the narrower TP group.
+    CHECK_EQ(parallel_args.dp_size(), 1);
+    head_tp_group = parallel_args.process_group_;
+    CHECK(head_tp_group != nullptr);
+    CHECK_EQ(head_tp_group->world_size(), parallel_args.world_size());
+  }
+  CHECK(head_tp_group != nullptr);
+  tp_size_ = head_tp_group->world_size();
+  rank_ = head_tp_group->rank();
   num_heads_ = args.linear_num_key_heads();
   head_dim_ = args.linear_key_head_dim();
   conv_kernel_size_ = args.linear_conv_kernel_dim();
@@ -308,7 +319,7 @@ Glm5NextKDAImpl::Glm5NextKDAImpl(const ModelArgs& args,
                                                    /*bias=*/false,
                                                    /*gather_output=*/false,
                                                    no_quant_args,
-                                                   parallel_args.tp_group_,
+                                                   head_tp_group,
                                                    options));
   g_b_proj_ = register_module("g_b_proj",
                               ColumnParallelLinear(head_dim_,
@@ -316,7 +327,7 @@ Glm5NextKDAImpl::Glm5NextKDAImpl(const ModelArgs& args,
                                                    /*bias=*/false,
                                                    /*gather_output=*/false,
                                                    no_quant_args,
-                                                   parallel_args.tp_group_,
+                                                   head_tp_group,
                                                    options));
 
   // torch_mlu's causal-conv kernels require activations, weights, and the
@@ -329,7 +340,7 @@ Glm5NextKDAImpl::Glm5NextKDAImpl(const ModelArgs& args,
                                                    /*bias=*/false,
                                                    /*gather_output=*/false,
                                                    no_quant_args,
-                                                   parallel_args.tp_group_,
+                                                   head_tp_group,
                                                    options));
   k_conv1d_ = register_module("k_conv1d",
                               ColumnParallelLinear(conv_kernel_size_,
@@ -337,7 +348,7 @@ Glm5NextKDAImpl::Glm5NextKDAImpl(const ModelArgs& args,
                                                    /*bias=*/false,
                                                    /*gather_output=*/false,
                                                    no_quant_args,
-                                                   parallel_args.tp_group_,
+                                                   head_tp_group,
                                                    options));
   v_conv1d_ = register_module("v_conv1d",
                               ColumnParallelLinear(conv_kernel_size_,
@@ -345,7 +356,7 @@ Glm5NextKDAImpl::Glm5NextKDAImpl(const ModelArgs& args,
                                                    /*bias=*/false,
                                                    /*gather_output=*/false,
                                                    no_quant_args,
-                                                   parallel_args.tp_group_,
+                                                   head_tp_group,
                                                    options));
 
   const torch::TensorOptions fp32_options = options.dtype(torch::kFloat32);
@@ -366,7 +377,7 @@ Glm5NextKDAImpl::Glm5NextKDAImpl(const ModelArgs& args,
                                               /*input_is_parallelized=*/true,
                                               /*enable_result_reduction=*/true,
                                               no_quant_args,
-                                              parallel_args.tp_group_,
+                                              head_tp_group,
                                               options));
   chunk_kda_ =
       register_module("chunk_kda", kernel::mlu::ChunkKDA(local_num_heads_));
@@ -456,7 +467,7 @@ void Glm5NextKDAImpl::verify_loaded_weights(const std::string& prefix) const {
 
 torch::Tensor Glm5NextKDAImpl::get_linear_state_indices(
     const ModelInputParams& input_params,
-    const torch::Device& device) const {
+    const torch::Device& device) {
   CHECK(!input_params.embedding.linear_state_ids.empty())
       << "linear_state_ids must be populated for GLM5-Next KDA";
   if (input_params.embedding.linear_state_indices.defined()) {
@@ -464,7 +475,7 @@ torch::Tensor Glm5NextKDAImpl::get_linear_state_indices(
   }
   return torch::tensor(
       input_params.embedding.linear_state_ids,
-      torch::TensorOptions().dtype(torch::kInt).device(device));
+      torch::TensorOptions().dtype(torch::kInt32).device(device));
 }
 
 std::optional<torch::Tensor> Glm5NextKDAImpl::get_prefill_read_indices(
@@ -485,9 +496,48 @@ std::optional<torch::Tensor> Glm5NextKDAImpl::get_prefill_read_indices(
   return std::nullopt;
 }
 
-int64_t Glm5NextKDAImpl::get_checkpoint_stride(const KVCache& kv_cache) const {
-  torch::Tensor conv_cache = kv_cache.get_conv_cache();
-  torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
+torch::Tensor Glm5NextKDAImpl::derive_state_indices(
+    const AttentionMetadata& attn_metadata,
+    const ModelInputParams& input_params,
+    const KVCache& kv_cache) {
+  const int64_t checkpoint_stride = get_checkpoint_stride(kv_cache);
+  // An idle DP shard executes one padding token but shares the target's full
+  // speculative cache layout, so its rebase width stays at the physical stride.
+  const int64_t verify_width =
+      input_params.is_spec_verify
+          ? (attn_metadata.is_dummy ? checkpoint_stride
+                                    : attn_metadata.max_query_len)
+          : 0;
+
+  const torch::Tensor logical_state_indices =
+      get_linear_state_indices(input_params, kv_cache.get_ssm_cache().device());
+  CHECK_EQ(input_params.embedding.linear_state_ids.size(),
+           static_cast<size_t>(logical_state_indices.numel()))
+      << "GLM5-Next KDA linear state ids and indices disagree";
+
+  if (input_params.is_spec_verify) {
+    torch::Tensor state_indices = build_rebased_ssm_state_indices(
+        logical_state_indices, checkpoint_stride, verify_width);
+    state_indices.masked_fill_(
+        logical_state_indices.eq(kPaddingLinearStateId).unsqueeze(1), 0);
+    CHECK_EQ(state_indices.size(1), verify_width);
+    return state_indices;
+  }
+  return build_linear_state_base_indices(logical_state_indices,
+                                         checkpoint_stride);
+}
+
+void Glm5NextKDAImpl::prepare_state_indices(
+    AttentionMetadata& metadata,
+    const ModelInputParams& input_params,
+    const KVCache& kv_cache) {
+  metadata.derived_linear_state_indices =
+      derive_state_indices(metadata, input_params, kv_cache);
+}
+
+int64_t Glm5NextKDAImpl::get_checkpoint_stride(const KVCache& kv_cache) {
+  const torch::Tensor conv_cache = kv_cache.get_conv_cache();
+  const torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   CHECK_GT(conv_cache.size(0), 0) << "GLM5-Next KDA conv cache must have rows";
   CHECK_EQ(ssm_cache.size(0) % conv_cache.size(0), 0)
       << "GLM5-Next KDA SSM checkpoint layout mismatch";
@@ -537,11 +587,21 @@ torch::Tensor Glm5NextKDAImpl::forward(
   torch::Tensor conv_cache = kv_cache.get_conv_cache().transpose(-1, -2);
   torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   const int64_t checkpoint_stride = get_checkpoint_stride(kv_cache);
-  // An idle DP shard executes one padding token but shares the target's full
-  // speculative cache layout. Keep that physical stride for the kernels;
-  // q_cu_seq_lens still bounds the dummy query to one token.
+  // The model derives the shared slot indices once per forward; fall back to a
+  // local derivation for direct callers (e.g. unit tests).
+  std::optional<torch::Tensor> local_state;
+  const torch::Tensor* state_indices =
+      &attn_metadata.derived_linear_state_indices;
+  if (!state_indices->defined()) {
+    local_state = derive_state_indices(attn_metadata, input_params, kv_cache);
+    state_indices = &*local_state;
+  }
+  // The spec-verify indices are 2D and already encode the rebase width (an idle
+  // DP shard rebases to the physical stride). Read it back from the tensor so
+  // the conv-state checks and the kernel argument cannot drift from the index
+  // construction.
   const int64_t verify_width =
-      attn_metadata.is_dummy ? checkpoint_stride : attn_metadata.max_query_len;
+      input_params.is_spec_verify ? state_indices->size(1) : 0;
   if (input_params.is_spec_verify) {
     CHECK_EQ(checkpoint_stride, verify_width)
         << "GLM5-Next KDA Spec Verify checkpoint stride mismatch";
@@ -556,8 +616,10 @@ torch::Tensor Glm5NextKDAImpl::forward(
       /*dim=*/0);
   torch::Tensor logical_state_indices =
       get_linear_state_indices(input_params, mixed_qkv.device());
-  torch::Tensor state_base_indices =
-      build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
+  torch::Tensor state_base_indices;
+  if (!input_params.is_spec_verify) {
+    state_base_indices = *state_indices;
+  }
   torch::Tensor core_output;
 
   if (input_params.is_spec_verify) {
@@ -574,11 +636,6 @@ torch::Tensor Glm5NextKDAImpl::forward(
         input_params.num_accepted_tokens);
     std::tie(q, k, v) = split_mixed_qkv(mixed_qkv);
 
-    torch::Tensor state_indices = build_rebased_ssm_state_indices(
-        logical_state_indices, checkpoint_stride, verify_width);
-    // Slot zero is reserved; every checkpoint of a virtual request skips state.
-    state_indices.masked_fill_(
-        logical_state_indices.eq(kPaddingLinearStateId).unsqueeze(1), 0);
     xllm::kernel::FusedSigmoidGatingDeltaRuleUpdateParams params;
     params.A_log = A_log_;
     params.a = raw_gate.view({num_tokens, local_projection_size_});
@@ -588,7 +645,7 @@ torch::Tensor Glm5NextKDAImpl::forward(
     params.v = v;
     params.b = beta;
     params.initial_state_source = ssm_cache;
-    params.initial_state_indices = state_indices;
+    params.initial_state_indices = *state_indices;
     params.cu_seqlens = attn_metadata.q_cu_seq_lens;
     params.scale =
         static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim_)));
@@ -629,10 +686,7 @@ torch::Tensor Glm5NextKDAImpl::forward(
     torch::Tensor initial_state = ssm_cache.index({read_base_indices});
     initial_state.index_put_(
         {~attn_metadata.has_initial_states, torch::indexing::Ellipsis}, 0.0f);
-    CHECK(attn_metadata.chunk_indices.defined())
-        << "GLM5-Next KDA prefill requires chunk indices";
     torch::Tensor cu_seqlens = attn_metadata.q_cu_seq_lens.contiguous();
-    torch::Tensor chunk_indices = attn_metadata.chunk_indices.contiguous();
     torch::Tensor final_state;
     // Feed the pre-activation gate/beta so the optimized chunk path applies
     // the safe-gate formula and the beta sigmoid inside its kernels instead
@@ -648,12 +702,12 @@ torch::Tensor Glm5NextKDAImpl::forward(
                                      beta,
                                      initial_state,
                                      cu_seqlens,
-                                     chunk_indices,
+                                     /*chunk_indices=*/torch::Tensor(),
                                      /*output_final_state=*/true,
                                      /*use_qk_l2norm=*/true);
     core_output = core_output.squeeze(/*dim=*/0).contiguous();
-    ssm_cache.index_put_({state_base_indices},
-                         final_state.to(ssm_cache.scalar_type()));
+    kernel::mlu::bangc::kda_state_writeback(
+        final_state, ssm_cache, state_base_indices);
   } else {
     mixed_qkv = xllm::kernel::mlu::causal_conv1d_update_decode(
         mixed_qkv,
@@ -689,8 +743,15 @@ torch::Tensor Glm5NextKDAImpl::forward(
 
   core_output = core_output.view({-1, head_dim_});
   output_gate = output_gate.view({-1, head_dim_});
-  torch::Tensor normalized = o_norm_->forward(core_output);
-  normalized = glm5_next_kda_apply_output_gate(normalized, output_gate);
+  auto fused_output = kernel::mlu::bangc_kda_norm_gate(
+      core_output, output_gate, o_norm_->weight(), norm_eps_);
+  torch::Tensor normalized;
+  if (fused_output.has_value()) {
+    normalized = std::move(*fused_output);
+  } else {
+    normalized = o_norm_->forward(core_output);
+    normalized = glm5_next_kda_apply_output_gate(normalized, output_gate);
+  }
   normalized = normalized.view({num_tokens, local_projection_size_});
   return o_proj_->forward(normalized);
 }

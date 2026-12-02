@@ -42,6 +42,11 @@ class ModelConfig final {
   void normalize_cpp_chat_template(const std::string& model_type);
 
   [[nodiscard]] static bool is_python_model_impl(std::string_view model_impl);
+  // Single normalization point for the model_impl option: maps ""/"native" to
+  // "native" and "python"/"py" to "python". Returns std::nullopt for anything
+  // else so callers can reject with their own error channel (CHECK, LOG, ...).
+  [[nodiscard]] static std::optional<std::string> normalize_model_impl(
+      std::string_view model_impl);
   [[nodiscard]] static std::optional<std::string>
   validate_python_speculative_decode(std::string_view model_impl,
                                      std::string_view model_type,
@@ -88,10 +93,12 @@ class ModelConfig final {
 
   PROPERTY(bool, enable_qwen3_reranker) = false;
 
-  // Engram host-offload switches as a raw JSON object string, e.g.
-  // '{"cpu_offload":true,"dp_shared_memory":true}'. Passed through to the
-  // Python executor verbatim; parsing/validation lives there
-  // (xllm/python/models/engram_config.py). "{}" disables both switches.
+  // Engram configuration as a JSON object. Native MLU accepts placement
+  // (cpu/device), replication (none/per_node), communication
+  // (allreduce/reduce_scatter_allgather), and prefill_hash (cpu/device),
+  // defaulting to cpu/none/reduce_scatter_allgather/device.
+  // The Python NPU executor accepts cpu_offload and dp_shared_memory,
+  // both disabled by default (xllm/python/models/engram_config.py).
   PROPERTY(std::string, engram_config) = "{}";
 
   // Lossy V4.1 prefill experiment; enabled only by explicit runtime opt-in.

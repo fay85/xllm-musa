@@ -21,6 +21,8 @@ submodule structure, so multiple model families load the same layout once.
 
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -29,6 +31,45 @@ import torch
 from .parallel_load_context import ParallelLoadContext
 from .scoped_weight_loader import ScopedWeightLoader
 from .sharding import gqa_qkv_shards
+
+# Ascend export labels describing the on-disk tensor precision.
+_QUANT_DESCRIPTION_FILE = "quant_model_description.json"
+_FLOAT_QUANT_LABELS = frozenset({"FLOAT", "FLOAT16", "FLOAT32", "BF16", "BFLOAT16", "FP16", "FP32"})
+
+
+def read_quant_description(model_path: str | None) -> dict | None:
+    """Read checkpoint precision metadata; absence keeps the export default."""
+    if not model_path:
+        return None
+    path = os.path.join(model_path, _QUANT_DESCRIPTION_FILE)
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        description = json.load(handle)
+    if not isinstance(description, dict):
+        raise ValueError(f"{path} must contain a JSON object describing checkpoint weights")
+    return description
+
+
+def quant_description_weight_is_quantized(description: dict | None, tensor_name: str) -> bool | None:
+    """Classify a weight label, preferring its bare key to the ``model.`` alias.
+
+    Missing/non-string labels return ``None`` so model-specific export defaults
+    remain explicit. Actual tensor dtypes must still be checked during loading.
+    """
+    if description is None:
+        return None
+    label = description.get(tensor_name)
+    if label is None:
+        label = description.get("model." + tensor_name)
+    if not isinstance(label, str):
+        return None
+    return label.strip().upper() not in _FLOAT_QUANT_LABELS
+
+
+def checkpoint_weight_is_quantized(model_path: str | None, tensor_name: str) -> bool | None:
+    """Read and classify one weight when no parsed description is available."""
+    return quant_description_weight_is_quantized(read_quant_description(model_path), tensor_name)
 
 
 class _WeightModule(Protocol):
@@ -57,6 +98,42 @@ class _DynamicW8A8WeightLoader(Protocol):
     def shard(self, tensor: torch.Tensor, dim: int) -> torch.Tensor: ...
 
     def copy_in(self, param_name: str, tensor: torch.Tensor) -> None: ...
+
+
+def load_block_projection_mxfp8(
+    loader: _DynamicW8A8WeightLoader,
+    checkpoint_module: str,
+    parameter_module: str,
+    shard_dims: dict[str, int] | None = None,
+    *,
+    description: str = "MXFP8 block projection",
+) -> None:
+    """Load an e4m3 projection with its ue8m0 128x128 block scale.
+
+    Official DeepSeek-V4 FP8 checkpoints store quantized projections as
+    ``<module>.weight`` (float8_e4m3) plus ``<module>.scale`` (uint8 ue8m0
+    block-scale bytes). The destination modules keep the parameter names
+    ``weight`` / ``weight_scale``.
+
+    ``shard_dims`` maps the checkpoint suffixes (``"weight"`` / ``"scale"``)
+    to the dim to shard on. A ``"scale"`` entry falls back to the ``"weight"``
+    dim when omitted: block scales follow their tensor, and the 128-row /
+    128-column block grid keeps the shard boundaries aligned.
+    """
+    for suffix in ("weight", "scale"):
+        if not loader.has(f"{checkpoint_module}.{suffix}"):
+            raise KeyError(
+                f"{description} requires {checkpoint_module}.weight and {checkpoint_module}.scale; missing {suffix}"
+            )
+    weight = loader.load_tensor(checkpoint_module + ".weight")
+    scale = loader.load_tensor(checkpoint_module + ".scale")
+    weight_dim = (shard_dims or {}).get("weight")
+    if weight_dim is not None:
+        scale_dim = (shard_dims or {}).get("scale", weight_dim)
+        weight = loader.shard(weight, dim=weight_dim)
+        scale = loader.shard(scale, dim=scale_dim)
+    loader.copy_in(parameter_module + ".weight", weight)
+    loader.copy_in(parameter_module + ".weight_scale", scale)
 
 
 class _GqaAttentionModule(Protocol):
@@ -165,7 +242,7 @@ def load_gqa_fused_attention(
         state.load_tensor(module.k_norm.weight, "k_norm.weight")
 
 
-def _load_lm_head(
+def load_lm_head(
     lm_head_weight: torch.Tensor,
     backbone: ScopedWeightLoader,
     all_weights: ScopedWeightLoader,
@@ -216,7 +293,7 @@ def load_causal_lm_weights(
         layer.load_weights(backbone.with_prefix(f"layers.{i}."), context)
     backbone.load_tensor(model.norm.weight, "norm.weight")
     if lm_head_weight is not None:
-        _load_lm_head(
+        load_lm_head(
             lm_head_weight,
             backbone,
             all_weights,

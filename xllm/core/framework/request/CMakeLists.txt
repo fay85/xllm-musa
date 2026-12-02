@@ -1,18 +1,34 @@
 include(cc_library)
 include(cc_binary)
 
+# Keep the timing domain independently testable without Torch or a device.
 cc_library(
-  NAME 
+  NAME
+    request_timing
+  HDRS
+    request_timing.h
+  SRCS
+    request_timing.cpp
+  DEPS
+    Threads::Threads
+)
+
+cc_library(
+  NAME
     request
   HDRS
+    request_token_accounting.h
     dit_request.h
     dit_input_sources.h
     dit_source_decoder.h
     dit_request_params.h
+    dit_request_parser.h
     finish_reason.h
     incremental_decoder.h
     request_base.h
     request.h
+    request_timing.h
+    request_timing_proto.h
     llm_request_factory.h
     vlm_request_factory.h
     rec_request_factory.h
@@ -48,6 +64,7 @@ cc_library(
     request_params.cpp
     sample_slot.cpp
     dit_request_params.cpp
+    dit_request_parser.cpp
     sequence.cpp
     sequence_logprob_state.cpp
     sequence_kv_state.cpp
@@ -57,6 +74,9 @@ cc_library(
     priority_comparator.cpp
   DEPS
     :config
+    :constraint
+    :processors
+    :request_timing
     :kv_cache
     :block_hasher
     :encoder_cache
@@ -65,7 +85,9 @@ cc_library(
     :chat_template
     :chat_template_base
     :multimodal
+    :util
     :json_object_grammar
+    :xgrammar_constraint
     glog::glog
     absl::strings
     absl::time

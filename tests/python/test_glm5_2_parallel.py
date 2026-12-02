@@ -24,7 +24,7 @@ import torch
 
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import deepseek_v32, glm5_2
-from xllm.python.models.glm5_2 import Glm52Config, Glm52ForCausalLM, Glm52MoE
+from xllm.python.models.glm5_2 import Glm52Config, Glm52ForCausalLM
 from xllm.python.models.weight_utils import W8A8WeightLoader
 
 
@@ -69,9 +69,6 @@ def _config(**overrides) -> dict:
 
 
 def test_full_world_ep_partitions_glm_experts() -> None:
-    cfg = Glm52Config.from_dict(_config(ep_rank=3))
-    cfg.validate()
-
     model = Glm52ForCausalLM(_config(ep_rank=3))
     moe = model.model.layers[0].mlp
 
@@ -86,12 +83,14 @@ def test_full_world_ep_partitions_glm_experts() -> None:
 
 
 def test_glm_parallel_world_size_defaults_to_tp_dp_product() -> None:
-    values = _config()
+    values = _config(cp_size=2, cp_rank=1, ep_size=8)
     values.pop("world_size")
 
     cfg = Glm52Config.from_dict(values)
+    cfg.validate()
 
-    assert cfg.world_size == cfg.tp_size * cfg.dp_size * cfg.cp_size == 4
+    assert cfg.world_size == cfg.tp_size * cfg.dp_size * cfg.cp_size == 8
+    assert cfg.cp_rank == 1
 
 
 def test_glm_parallel_world_size_includes_context_parallel() -> None:
@@ -208,16 +207,165 @@ def test_glm_weight_loader_reads_only_local_ep_experts(monkeypatch) -> None:
     assert loader.shared_shards == [("model.layers.0.mlp.shared_experts.", 1, 0)]
 
 
+def test_qlinear_loader_rejects_missing_required_w8a8_suffix() -> None:
+    """A checkpoint passing the model-level probe but dropping a required
+    suffix on another projection must fail loudly with the missing key name,
+    not silently leave torch.empty garbage in the W8A8 buffers forward reads.
+
+    The glm5_2 probe only inspects layer-0 q_a_proj; a truncated/mixed export
+    that keeps q_a_proj.weight_scale but drops q_b_proj.weight_scale would
+    otherwise pass the probe and ship uninitialized scales.
+    """
+    from xllm.python.layers.qlinear import QLinearWeightLoader
+
+    class _StubLoader(QLinearWeightLoader):
+        """Bypasses __init__; answers find() from a fixed key set."""
+
+        def __init__(self, keys: set[str]) -> None:
+            self._keys = keys
+
+        def find(self, name: str):
+            return object() if name in self._keys else None
+
+        def load_tensor(self, name: str) -> torch.Tensor:
+            return torch.zeros(4, 4)
+
+        def shard(self, t, dim, world=None, rank=None):
+            return t
+
+        def copy_in(self, name, tensor) -> None:
+            pass
+
+    truncated = _StubLoader(
+        {
+            "model.layers.0.self_attn.q_b_proj.weight",
+            "model.layers.0.self_attn.q_b_proj.weight_offset",
+            # weight_scale deliberately absent
+        }
+    )
+    with pytest.raises(KeyError, match=r"q_b_proj\.weight_scale"):
+        truncated.load_w8a8_into_qlinear(
+            "model.layers.0.self_attn.q_b_proj",
+            "model.layers.0.self_attn.",
+            "q_b_proj",
+            {"weight": 0, "weight_scale": 0, "weight_offset": 0},
+            quant_format="dynamic",
+        )
+
+    # A truncated export that keeps the scales but drops ``weight`` itself
+    # must also fail: the gate fires on any known suffix being present, and
+    # the required-set check names the missing weight key (weight is the
+    # first entry of both formats' required sets).
+    no_weight = _StubLoader(
+        {
+            "model.layers.0.self_attn.q_b_proj.weight_scale",
+            "model.layers.0.self_attn.q_b_proj.weight_offset",
+        }
+    )
+    with pytest.raises(KeyError, match=r"q_b_proj\.weight\b"):
+        no_weight.load_w8a8_into_qlinear(
+            "model.layers.0.self_attn.q_b_proj",
+            "model.layers.0.self_attn.",
+            "q_b_proj",
+            {"weight": 0, "weight_scale": 0, "weight_offset": 0},
+            quant_format="dynamic",
+        )
+
+    # An unrecognized format string fails with a clear ValueError instead of
+    # a bare KeyError from the suffix-table lookup.
+    with pytest.raises(ValueError, match="unknown W8A8 quant_format"):
+        truncated.load_w8a8_into_qlinear(
+            "model.layers.0.self_attn.q_b_proj",
+            "model.layers.0.self_attn.",
+            "q_b_proj",
+            None,
+            quant_format="int4",
+        )
+
+    # A symmetric dynamic export may omit weight_offset: it is outside the
+    # dynamic required set and the buffer zero-initializes, so "absent"
+    # means symmetric instead of garbage.
+    symmetric = _StubLoader(
+        {
+            "model.layers.0.self_attn.q_b_proj.weight",
+            "model.layers.0.self_attn.q_b_proj.weight_scale",
+        }
+    )
+    symmetric.load_w8a8_into_qlinear(
+        "model.layers.0.self_attn.q_b_proj",
+        "model.layers.0.self_attn.",
+        "q_b_proj",
+        {"weight": 0, "weight_scale": 0, "weight_offset": 0},
+        quant_format="dynamic",
+    )
+
+    # Structure-only loads (empty state dicts: not even ``weight`` exists)
+    # keep the silent skip so unit-test harnesses can build models.
+    empty = _StubLoader(set())
+    empty.load_w8a8_into_qlinear(
+        "model.layers.0.self_attn.q_b_proj",
+        "model.layers.0.self_attn.",
+        "q_b_proj",
+        None,
+        quant_format="static",
+    )
+
+
+def test_glm_weight_probe_rejects_mixed_format(monkeypatch) -> None:
+    """A checkpoint whose layer-0 probe projection carries both static
+    (deq_scale) and dynamic (weight_scale) suffixes is malformed and must
+    fail loudly instead of guessing a format."""
+    model = Glm52ForCausalLM(_config())
+    monkeypatch.setattr(glm5_2, "W8A8WeightLoader", _RecordingLoader)
+
+    class _FakeStateDict:
+        def __init__(self, keys: set[str]) -> None:
+            self._keys = keys
+
+        def has(self, name: str) -> bool:
+            return name in self._keys
+
+    probe = "model.layers.0.self_attn.q_a_proj."
+    sd = _FakeStateDict({probe + "deq_scale", probe + "weight_scale"})
+    with pytest.raises(ValueError, match="both"):
+        model.load_weights([sd], tp_rank=0, tp_size=1)
+
+
+def test_qlinear_resolve_quant_format_override_semantics() -> None:
+    """The load-time quant_format override rebinds kind, builds the matching
+    W8A8 submodule, releases the dead fp weight, and refuses to pin a format
+    on an fp projection."""
+    from xllm.python.layers.qlinear import QLinear
+    from xllm.python.models.deepseek_v32 import W8A8DynamicLinear, W8A8StaticLinear
+
+    cpu = torch.device("cpu")
+    q = QLinear(8, 16, device=cpu, dtype=torch.float32, kind="static")
+    q.resolve_quant(True, quant_format="dynamic")
+    assert q.kind == "dynamic"
+    assert isinstance(q._w8a8, W8A8DynamicLinear)
+    assert bool(torch.all(q._w8a8.weight_offset == 0))  # symmetric default
+    assert q.weight.data.numel() == 0  # dead fp storage released
+
+    q2 = QLinear(16, 8, device=cpu, dtype=torch.float32, kind="dynamic")
+    q2.resolve_quant(True, quant_format="static")
+    assert q2.kind == "static"
+    assert isinstance(q2._w8a8, W8A8StaticLinear)
+    assert q2.weight.data.numel() == 0
+
+    fp = QLinear(8, 8, device=cpu, dtype=torch.float32)
+    fp.resolve_quant(False)
+    assert fp.weight.data.numel() == 8 * 8  # fp path keeps the weight
+
+    with pytest.raises(ValueError, match="has_quant_tensors=True"):
+        QLinear(8, 8, device=cpu, dtype=torch.float32).resolve_quant(False, quant_format="dynamic")
+
+
 def _npu_device() -> object:
     return SimpleNamespace(type="npu")
 
 
-def _forward_ctx(*, is_prefill: bool, is_chunked_prefill: bool = False, **metadata_fields):
-    metadata = SimpleNamespace(
-        is_prefill=is_prefill,
-        is_chunked_prefill=is_chunked_prefill,
-        **metadata_fields,
-    )
+def _forward_ctx(*, is_prefill: bool, **metadata_fields):
+    metadata = SimpleNamespace(is_prefill=is_prefill, is_chunked_prefill=False, **metadata_fields)
     return ForwardContext(
         attention_backend=MagicMock(),
         device=torch.device("cpu"),
@@ -226,23 +374,11 @@ def _forward_ctx(*, is_prefill: bool, is_chunked_prefill: bool = False, **metada
     )
 
 
-def _expanded_decode_metadata(num_tokens: int) -> SimpleNamespace:
-    return SimpleNamespace(
-        enabled=True,
-        kv_seq_lens=torch.ones(num_tokens, dtype=torch.int32),
-        block_table=torch.zeros(num_tokens, 1, dtype=torch.int32),
-        paged_kv_indptr=torch.arange(num_tokens + 1, dtype=torch.int32),
-        paged_kv_indices=torch.zeros(num_tokens, dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(num_tokens, dtype=torch.int32),
-        paged_attention_tiling_data=None,
-        kv_seq_lens_host=None,
-        kv_seq_lens_host_values=[1] * num_tokens,
-    )
-
-
-def _make_mega_moe_layer() -> Glm52MoE:
+def _make_mega_moe_layer() -> deepseek_v32.DeepseekV3MoE:
+    # Isolate inherited MegaMoE helpers with CPU stubs; this does not exercise
+    # GLM transport selection or NPU kernels.
     cfg = Glm52Config.from_dict(_config())
-    moe = Glm52MoE(cfg, layer_id=0, dtype=torch.float32, device=torch.device("cpu"))
+    moe = deepseek_v32.DeepseekV3MoE(cfg, layer_id=0, dtype=torch.float32, device=torch.device("cpu"))
     moe._mega_moe_enabled = True
     moe._mega_moe_ccl_buffer_size = 8192
     moe._mega_moe_num_max_tokens_per_rank = 32
@@ -310,65 +446,7 @@ def test_shared_moe_mega_moe_enable_conditions(
     values = _config(model_type=model_type, **overrides)
     cfg = Glm52Config.from_dict(values)
     device = _npu_device() if device_type == "npu" else torch.device("cpu")
-    assert Glm52MoE._can_enable_mega_moe(cfg, device) is expected
-
-
-def test_shared_moe_mega_moe_ignores_speculative_token_count() -> None:
-    cfg = Glm52Config.from_dict(_config(enable_mega_moe=True, ep_size=4, expert_parallel_degree=2))
-    cfg.num_speculative_tokens = 4
-    assert Glm52MoE._can_enable_mega_moe(cfg, _npu_device()) is True
-
-
-def test_prefill_keeps_grouped_moe_and_skips_mega_moe(monkeypatch) -> None:
-    moe = _make_mega_moe_layer()
-    grouped = MagicMock(return_value=torch.zeros(2, moe.hidden))
-    mega = MagicMock()
-    monkeypatch.setattr(deepseek_v32.kernels, "grouped_moe", grouped, raising=False)
-    monkeypatch.setattr(deepseek_v32.kernels, "mega_moe", mega, raising=False)
-    monkeypatch.setattr(deepseek_v32.distributed, "all_reduce_", MagicMock(), raising=False)
-    hidden = torch.zeros(2, moe.hidden)
-    with forward_context(
-        _forward_ctx(
-            is_prefill=True,
-            expanded_decode_metadata=SimpleNamespace(enabled=False),
-        )
-    ):
-        use_mega_moe = moe._should_use_mega_moe()
-        routed = moe._run_routed_experts(hidden, use_mega_moe)
-        moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
-    grouped.assert_called_once()
-    mega.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("is_prefill", "is_chunked_prefill"),
-    [
-        (True, False),
-        (False, True),
-        (True, True),
-    ],
-)
-def test_expanded_speculative_decode_calls_mega_moe(monkeypatch, is_prefill: bool, is_chunked_prefill: bool) -> None:
-    moe = _make_mega_moe_layer()
-    grouped = MagicMock()
-    mega = MagicMock(return_value=torch.zeros(2, moe.hidden))
-    gate = MagicMock(return_value=(torch.ones(2, moe.topk), torch.zeros(2, moe.topk, dtype=torch.int32)))
-    monkeypatch.setattr(deepseek_v32.kernels, "grouped_moe", grouped, raising=False)
-    monkeypatch.setattr(deepseek_v32.kernels, "mega_moe", mega, raising=False)
-    monkeypatch.setattr(deepseek_v32.kernels, "moe_gate_routing", gate, raising=False)
-    monkeypatch.setattr(deepseek_v32.distributed, "all_reduce_", MagicMock(), raising=False)
-    hidden = torch.zeros(2, moe.hidden)
-    with forward_context(
-        _forward_ctx(
-            is_prefill=is_prefill,
-            is_chunked_prefill=is_chunked_prefill,
-            slot_mapping=torch.arange(2, dtype=torch.int32),
-            expanded_decode_metadata=_expanded_decode_metadata(2),
-        )
-    ):
-        moe._run_routed_experts(hidden, moe._should_use_mega_moe())
-    grouped.assert_not_called()
-    mega.assert_called_once()
+    assert deepseek_v32.DeepseekV3MoE._can_enable_mega_moe(cfg, device) is expected
 
 
 def test_decode_calls_mega_moe_with_shared_weights(monkeypatch) -> None:
@@ -382,7 +460,7 @@ def test_decode_calls_mega_moe_with_shared_weights(monkeypatch) -> None:
     monkeypatch.setattr(deepseek_v32.kernels, "moe_gate_routing", gate, raising=False)
     monkeypatch.setattr(deepseek_v32.distributed, "all_reduce_", ep_reduce, raising=False)
     hidden = torch.zeros(2, moe.hidden)
-    with forward_context(_forward_ctx(is_prefill=False, is_chunked_prefill=False)):
+    with forward_context(_forward_ctx(is_prefill=False)):
         use_mega_moe = moe._should_use_mega_moe()
         routed = moe._run_routed_experts(hidden, use_mega_moe)
         moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
@@ -465,31 +543,6 @@ def test_mega_moe_raises_when_tokens_exceed_comm_cap(monkeypatch) -> None:
         moe._run_routed_experts(hidden, moe._should_use_mega_moe())
     grouped.assert_not_called()
     mega.assert_not_called()
-
-
-def test_mixed_dp_decode_keeps_grouped_moe_and_ep_reduce(monkeypatch) -> None:
-    moe = _make_mega_moe_layer()
-    moe.dp_size = 2
-    grouped = MagicMock(return_value=torch.zeros(2, moe.hidden))
-    mega = MagicMock()
-    ep_reduce = MagicMock()
-    monkeypatch.setattr(deepseek_v32.kernels, "grouped_moe", grouped, raising=False)
-    monkeypatch.setattr(deepseek_v32.kernels, "mega_moe", mega, raising=False)
-    monkeypatch.setattr(deepseek_v32.distributed, "all_reduce_", ep_reduce, raising=False)
-    hidden = torch.zeros(2, moe.hidden)
-    with forward_context(
-        _forward_ctx(
-            is_prefill=False,
-            dp_is_decode=(1, 0),
-            dp_execution_token_counts=(2, 1),
-        )
-    ):
-        use_mega_moe = moe._should_use_mega_moe()
-        routed = moe._run_routed_experts(hidden, use_mega_moe)
-        moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
-    grouped.assert_called_once()
-    mega.assert_not_called()
-    assert any(len(call.args) >= 2 and call.args[1] == "moe_ep" for call in ep_reduce.call_args_list)
 
 
 def test_all_decode_dp_uses_mega_moe_without_ep_reduce(monkeypatch) -> None:

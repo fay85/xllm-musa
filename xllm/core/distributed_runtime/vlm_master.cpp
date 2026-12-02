@@ -13,12 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "vlm_master.h"
+#include "core/distributed_runtime/vlm_master.h"
 
 #include <glog/logging.h>
 #include <pybind11/pybind11.h>
 
-#include <atomic>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -26,20 +25,23 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "common/metrics.h"
+#include "core/common/instance_name.h"
 #include "core/common/message.h"
+#include "core/common/metrics.h"
+#include "core/distributed_runtime/speculative_engine.h"
+#include "core/distributed_runtime/vlm_engine.h"
+#include "core/framework/chat_template/chat_template.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/request/request.h"
 #include "core/platform/device_name_utils.h"
-#include "framework/chat_template/jinja_chat_template.h"
-#include "framework/model/model_args.h"
-#include "framework/request/request.h"
-#include "runtime/xservice_client.h"
-#include "scheduler/scheduler_factory.h"
+#include "core/runtime/xservice_client.h"
+#include "core/scheduler/scheduler_factory.h"
+#include "core/util/scope_guard.h"
+#include "core/util/timer.h"
+#include "core/util/utils.h"
+#include "processors/deepseek_v41_prompt_processor.h"
 #include "server/xllm_server_registry.h"
-#include "speculative_engine.h"
-#include "util/scope_guard.h"
-#include "util/timer.h"
-#include "vlm_engine.h"
 
 namespace xllm {
 
@@ -145,8 +147,6 @@ VLMMaster::VLMMaster(const Options& options)
 
   if (options_.enable_service_routing()) {
     XServiceClient* xservice_client = XServiceClient::get_instance();
-    // Registration builds the Native V2 descriptor only when this pointer is set.
-    xservice_client->set_engine(engine_.get());
     if (!xservice_client->init(options_.etcd_addr().value_or(""),
                                options_.instance_name().value_or(""),
                                engine_->block_manager_pool(),
@@ -162,7 +162,6 @@ VLMMaster::VLMMaster(const Options& options)
       .max_tokens_per_chunk_for_prefill(
           options.max_tokens_per_chunk_for_prefill())
       .num_speculative_tokens(options_.num_speculative_tokens())
-      .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())
       .cp_size(options_.cp_size())
       .enable_disagg_pd(options_.enable_disagg_pd())
@@ -172,45 +171,79 @@ VLMMaster::VLMMaster(const Options& options)
       .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
       .enable_service_routing(options_.enable_service_routing())
       .disable_log_stats(options_.disable_log_stats())
+      .priority_strategy(options_.priority_strategy())
+      .enable_online_preempt_offline(options_.enable_online_preempt_offline())
+      .enable_profile_step_time(options_.enable_profile_step_time())
+      .enable_profile_token_budget(options_.enable_profile_token_budget())
+      .enable_latency_aware_schedule(options_.enable_latency_aware_schedule())
+      .profile_max_prompt_length(options_.profile_max_prompt_length())
+      .enable_profile_kv_blocks(options_.enable_profile_kv_blocks())
       .disable_ttft_profiling(options_.disable_ttft_profiling())
       .enable_forward_interruption(options_.enable_forward_interruption())
+      .max_global_ttft_ms(options_.max_global_ttft_ms())
+      .max_global_tpot_ms(options_.max_global_tpot_ms())
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .server_idx(options_.server_idx());
   scheduler_ = create_continuous_scheduler(engine_.get(), scheduler_options);
 
   if (options_.enable_service_routing()) {
-    auto& instance_info = scheduler_->get_instance_info();
-    XServiceClient::get_instance()->register_instance(instance_info);
+    // P/D descriptors must use the loaded VLM runtime independently of the
+    // optional xtensor path that may also bind the scheduler's engine.
+    XServiceClient::get_instance()->set_engine(engine_.get());
+    XServiceClient::get_instance()->register_instance(
+        scheduler_->get_instance_info());
   }
 
+  // Match LLMMaster: honour the native C++ template for supported models
+  // (deepseek_v32/v4/v41) and fall back to Jinja otherwise. DeepSeek-V4.1
+  // ships no Jinja chat_template, so the hardcoded Jinja path could not even
+  // render a text-only prompt.
   chat_template_ =
-      std::make_unique<JinjaChatTemplate>(engine_->tokenizer_args());
+      ChatTemplate::create(engine_->tokenizer_args(), model_args_.model_type());
   tokenizer_ = engine_->tokenizer()->clone();
+  if (util::is_deepseek_v41_family_model_type(model_args_.model_type())) {
+    CHECK(validate_deepseek_v41_tokenizer_binding(*tokenizer_,
+                                                  model_args_.image_token_id()))
+        << "DeepSeek-V4.1 tokenizer does not bind "
+        << kDeepseekV41ImagePlaceholder
+        << " to image_token_id=" << model_args_.image_token_id() << " / "
+        << kDeepseekV41ImagePadPlaceholder << " to id+1";
+  }
   processor_ = create_multimodal_processor(model_args_,
                                            tokenizer_,
                                            options_.max_processor_cache_items(),
                                            engine_->tokenizer_args());
 
-  request_factory_ = std::make_unique<VLMRequestFactory>(processor_.get(),
-                                                         chat_template_.get(),
-                                                         tokenizer_.get(),
-                                                         &model_args_,
-                                                         &options_,
-                                                         get_rate_limiter());
+  request_factory_ = std::make_unique<VLMRequestFactory>(
+      processor_.get(),
+      chat_template_.get(),
+      tokenizer_.get(),
+      &model_args_,
+      &options_,
+      get_rate_limiter(),
+      [](const std::vector<RequestOutput>& outputs) {
+        return XServiceClient::get_instance()->generations(outputs);
+      });
 
-  // Each thread clones the tokenizer on first use, about half a second for a
-  // large tokenizer.json. Pay that while the pool starts, not on a request.
   threadpool_ = std::make_unique<ThreadPool>(
       /*num_threads=*/options_.num_request_handling_threads(),
-      /*init_func=*/[tokenizer = tokenizer_.get()]() {
-        (void)tokenizer->vocab_size();
-      },
       /*cpu_binding=*/false,
       /*pool_name=*/"VLMMaster.request");
+  if (options_.enable_service_routing() &&
+      InstanceRole(options_.instance_role()) == InstanceRole::PREFILL) {
+    preprocess_threadpool_ = std::make_unique<ThreadPool>(
+        /*num_threads=*/16,
+        /*cpu_binding=*/false,
+        /*pool_name=*/"VLMMaster.preprocess");
+  }
 }
 
-VLMMaster::~VLMMaster() {
-  stoped_.store(true, std::memory_order_relaxed);
+VLMMaster::~VLMMaster() { shutdown(); }
+
+void VLMMaster::shutdown() {
+  if (stoped_.exchange(true, std::memory_order_relaxed)) {
+    return;
+  }
 
   // Drain and join the request thread pool before any of the members its
   // worker lambdas touch are destroyed. Those lambdas dereference
@@ -221,18 +254,59 @@ VLMMaster::~VLMMaster() {
   // destroyed, so reset it here explicitly while all dependencies are alive.
   // Done before joining loop_thread_ so the scheduler keeps advancing while the
   // pool drains.
+  preprocess_threadpool_.reset();
   threadpool_.reset();
 
   // wait for the loop thread to finish
   if (loop_thread_.joinable()) {
     loop_thread_.join();
   }
+  if (options_.enable_service_routing() && is_leader()) {
+    // Quiesce borrowed-pointer readers before destroying the scheduler; output
+    // RPC channels must remain alive until scheduler callbacks have drained.
+    XServiceClient* client = XServiceClient::get_instance();
+    client->stop_background_workers();
+    scheduler_.reset();
+    client->shutdown();
+  }
+  // A Python reference can keep the object alive past interpreter shutdown.
+  // Stop its resource users and release all derived borrowers before engine_.
+  request_factory_.reset();
+  tokenizer_.reset();
+  processor_.reset();
+  chat_template_.reset();
+  scheduler_.reset();
+  engine_.reset();
+}
+
+void VLMMaster::preprocess(MMContentVec media,
+                           std::optional<std::string> prompt,
+                           BinaryPayload payload,
+                           PreprocessCallback callback) {
+  preprocess_threadpool_->schedule([this,
+                                    media = std::move(media),
+                                    prompt = std::move(prompt),
+                                    payload = std::move(payload),
+                                    callback = std::move(callback)]() mutable {
+    PreparedMultimodalInput input;
+    input.media = std::move(media);
+    input.prompt = std::move(prompt);
+    input.payload = std::move(payload);
+    Status status = request_factory_->preprocess(input);
+    if (!status.ok()) {
+      callback(std::move(status), {}, {});
+      return;
+    }
+    callback({}, std::move(input.metadata), std::move(input.token_ids));
+  });
 }
 
 void VLMMaster::handle_request(std::string prompt,
                                MMData mm_data,
                                RequestParams sp,
+                               std::optional<Call*> call,
                                OutputCallback callback) {
+  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
   scheduler_->incr_pending_requests(1);
   auto cb = [callback = std::move(callback),
              scheduler = scheduler_.get()](const RequestOutput& output) {
@@ -244,8 +318,12 @@ void VLMMaster::handle_request(std::string prompt,
                          prompt = std::move(prompt),
                          mm_data = std::move(mm_data),
                          sp = std::move(sp),
+                         call,
                          callback = std::move(cb)]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_completion);
+    ScopeGuard timing_guard([timing = sp.timing] {
+      timing->update_from_finished_request(/*generation_complete=*/false);
+    });
 
     // remove the pending request after scheduling
     SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
@@ -258,41 +336,52 @@ void VLMMaster::handle_request(std::string prompt,
     if (is_suffix_vlm_sampling_rejected(options_, sp)) {
       CALLBACK_WITH_ERROR(
           StatusCode::INVALID_ARGUMENT,
-          "Suffix speculative decoding on VLM supports greedy sampling only");
+          "Suffix speculative decoding on VLM supports greedy sampling only",
+          sp.service_request_id,
+          sp.source_xservice_addr);
       return;
     }
     // verify the prompt
-    if (!sp.verify_params(callback)) {
+    if (!sp.verify_params(callback, bool(sp.multimodal_prompt))) {
       return;
     }
 
     rate_limit_guard.dismiss();
-    auto request = request_factory_->create(
-        std::move(prompt), std::move(mm_data), sp, std::move(callback));
+    // Retain a callback for rejection if the scheduler queue is full.
+    auto request = request_factory_->create_request(
+        std::move(prompt), std::move(mm_data), sp, call, callback);
     if (!request) {
       return;
     }
 
     if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request");
+      // Set the terminal outcome before the callback. The scope guard repeats
+      // this idempotent update on exit intentionally.
+      Status status(StatusCode::RESOURCE_EXHAUSTED,
+                    "No available resources to schedule request",
+                    FailureReason::TEMPORARY_OVERLOAD);
+      request->record_timing_failure(status);
+      callback(
+          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
+    } else {
+      timing_guard.dismiss();
     }
   });
 }
 
-void VLMMaster::handle_request(
-    std::vector<Message> messages,
-    RequestParams sp,
-    std::string payload,
-    OutputCallback callback,
-    bool use_prompt_as_is,
-    std::optional<std::vector<int32_t>> pretokenized_ids) {
+void VLMMaster::handle_request(std::vector<Message> messages,
+                               RequestParams sp,
+                               BinaryPayload payload,
+                               std::optional<Call*> call,
+                               OutputCallback callback,
+                               bool use_prompt_as_is) {
   // Offline-only guard: fail loudly on the caller thread (pybind surfaces
   // the exception to the Python caller) before any scheduling side effect.
   if (use_prompt_as_is && !join_message_texts(messages).has_value()) {
     throw_prompt_as_is_error(messages);
   }
 
+  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
   scheduler_->incr_pending_requests(1);
   auto cb = [callback = std::move(callback),
              scheduler = scheduler_.get()](const RequestOutput& output) {
@@ -305,9 +394,12 @@ void VLMMaster::handle_request(
                          sp = std::move(sp),
                          payload = std::move(payload),
                          use_prompt_as_is,
-                         pretokenized_ids = std::move(pretokenized_ids),
+                         call,
                          callback = std::move(cb)]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_chat);
+    ScopeGuard timing_guard([timing = sp.timing] {
+      timing->update_from_finished_request(/*generation_complete=*/false);
+    });
 
     // remove the pending request after scheduling
     SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
@@ -319,28 +411,39 @@ void VLMMaster::handle_request(
     if (is_suffix_vlm_sampling_rejected(options_, sp)) {
       CALLBACK_WITH_ERROR(
           StatusCode::INVALID_ARGUMENT,
-          "Suffix speculative decoding on VLM supports greedy sampling only");
+          "Suffix speculative decoding on VLM supports greedy sampling only",
+          sp.service_request_id,
+          sp.source_xservice_addr);
       return;
     }
     // verify the prompt
-    if (!sp.verify_params(callback)) {
+    if (!sp.verify_params(callback, bool(sp.multimodal_prompt))) {
       return;
     }
 
     rate_limit_guard.dismiss();
-    auto request = request_factory_->create(std::move(messages),
-                                            sp,
-                                            std::move(payload),
-                                            std::move(callback),
-                                            use_prompt_as_is,
-                                            std::move(pretokenized_ids));
+    // Retain a callback for rejection if the scheduler queue is full.
+    auto request = request_factory_->create_request(std::move(messages),
+                                                    sp,
+                                                    std::move(payload),
+                                                    call,
+                                                    callback,
+                                                    use_prompt_as_is);
     if (!request) {
       return;
     }
 
     if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request");
+      // Set the terminal outcome before the callback. The scope guard repeats
+      // this idempotent update on exit intentionally.
+      Status status(StatusCode::RESOURCE_EXHAUSTED,
+                    "No available resources to schedule request",
+                    FailureReason::TEMPORARY_OVERLOAD);
+      request->record_timing_failure(status);
+      callback(
+          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
+    } else {
+      timing_guard.dismiss();
     }
   });
 }
@@ -358,8 +461,8 @@ void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
                    std::move(mm_datas[i]),
                    // the sampling parameter may be shared
                    sps.size() == 1 ? sps[0] : std::move(sps[i]),
+                   /*call=*/std::nullopt,
                    [i, callback](const RequestOutput& output) {
-                     output.log_request_status();
                      return callback(i, output);
                    });
   }
@@ -388,7 +491,6 @@ void VLMMaster::handle_batch_request_with_image_urls(
         std::move(prompts[i]), image_urls[i]));
   }
 
-  std::string payload;
   for (size_t i = 0; i < num_requests; ++i) {
     // Offline vLLM-style requests hand in a final prompt. The text-only
     // offline path never applies the chat template either, so use the
@@ -398,9 +500,9 @@ void VLMMaster::handle_batch_request_with_image_urls(
         std::move(conversations[i]),
         // the sampling parameter may be shared
         sps.size() == 1 ? sps[0] : std::move(sps[i]),
-        std::move(payload),
+        BinaryPayload(),
+        /*call=*/std::nullopt,
         [i, callback](const RequestOutput& output) {
-          output.log_request_status();
           return callback(i, output);
         },
         /*use_prompt_as_is=*/true);
@@ -414,15 +516,14 @@ void VLMMaster::handle_batch_request(
   CHECK(conversations.size() == sps.size() || sps.size() == 1)
       << "Number of conversations and sampling parameters should be the same";
 
-  std::string payload;
   const size_t num_requests = conversations.size();
   for (size_t i = 0; i < num_requests; ++i) {
     handle_request(std::move(conversations[i]),
                    // the sampling parameter may be shared
                    sps.size() == 1 ? sps[0] : std::move(sps[i]),
-                   std::move(payload),
+                   BinaryPayload(),
+                   /*call=*/std::nullopt,
                    [i, callback](const RequestOutput& output) {
-                     output.log_request_status();
                      return callback(i, output);
                    });
   }

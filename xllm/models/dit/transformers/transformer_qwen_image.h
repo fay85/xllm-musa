@@ -23,29 +23,39 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/dit_model_loader.h"
+#include "core/framework/lora/dit_lora_context.h"
 #include "core/framework/model/model_input_params.h"
+#include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/state_dict/utils.h"
+#include "core/kernels/ops_api.h"
+#include "core/layers/common/ada_layer_norm.h"
 #include "core/layers/common/add_matmul.h"
+#include "core/layers/common/linear.h"
+#include "core/layers/common/lora/lora_linear.h"
 #if defined(USE_DCU)
 #include "core/layers/dcu/flash_attention.h"
 #endif
 #include "framework/model_context.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "models/dit/utils/dit_cache_mixin.h"
-#include "models/dit/utils/dit_parallel_linear.h"
+#include "models/dit/utils/dit_parallel_mixin.h"
 #include "models/dit/utils/sequence_parallel_pad_manager.h"
 #include "models/model_registry.h"
 
@@ -59,6 +69,8 @@ limitations under the License.
 
 #include <torch_npu/csrc/libs/init_npu.h>
 #include <torch_npu/torch_npu.h>
+
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #endif
 
 namespace xllm {
@@ -159,6 +171,7 @@ inline torch::Tensor qwen_image_joint_attention(
 }
 
 namespace qwenimage {
+
 #if defined(USE_NPU)
 inline torch::Tensor qwen_npu_fusion_attention_v3(
     const torch::Tensor& joint_query,
@@ -169,6 +182,12 @@ inline torch::Tensor qwen_npu_fusion_attention_v3(
   auto query_bnsd = joint_query.permute({0, 2, 1, 3}).contiguous();
   auto key_bnsd = joint_key.permute({0, 2, 1, 3}).contiguous();
   auto value_bnsd = joint_value.permute({0, 2, 1, 3}).contiguous();
+  if (DiTConfig::get_instance().dit_laser_attention_enabled() &&
+      joint_query.size(1) == joint_key.size(1)) {
+    auto out_bnsd = xllm::kernel::npu::laser_attention(
+        query_bnsd, key_bnsd, value_bnsd, scale, head_num);
+    return out_bnsd.permute({0, 2, 1, 3}).contiguous();
+  }
   auto results = at_npu::native::custom_ops::npu_fusion_attention_v3(
       query_bnsd,
       key_bnsd,
@@ -270,11 +289,19 @@ class AdaLayerNormContinuousImpl final : public torch::nn::Module {
                                          bias,
                                          options_,
                                          quant_args_));
+#if defined(USE_NPU)
+    // Reuse common fused AdaLN (same as JoyImage / Wan).
+    ada_norm_ = register_module(
+        "norm",
+        layer::AdaLayerNorm(
+            embedding_dim, eps, /*elementwise_affine=*/false, options_));
+#else
     norm_ = register_module(
         "norm",
         torch::nn::LayerNorm(torch::nn::LayerNormOptions({embedding_dim})
                                  .elementwise_affine(false)
                                  .eps(eps)));
+#endif
   }
 
   torch::Tensor forward(const torch::Tensor& x,
@@ -288,8 +315,12 @@ class AdaLayerNormContinuousImpl final : public torch::nn::Module {
 
     scale = chunks[0];
     shift = chunks[1];
+#if defined(USE_NPU)
+    return ada_norm_->forward(x, scale, shift);
+#else
     auto x_norm = norm_->forward(x);
     return x_norm * (1 + scale).unsqueeze(1) + shift.unsqueeze(1);
+#endif
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -304,9 +335,12 @@ class AdaLayerNormContinuousImpl final : public torch::nn::Module {
  private:
   layer::AddMatmulWeightTransposed linear_{nullptr};
   torch::nn::SiLU silu_{nullptr};
+#if defined(USE_NPU)
+  layer::AdaLayerNorm ada_norm_{nullptr};
+#else
   torch::nn::LayerNorm norm_{nullptr};
+#endif
   QuantArgs quant_args_;
-  double eps_;
   std::string norm_type_;
   bool elementwise_affine_;
   torch::Tensor rms_scale_{nullptr};
@@ -482,7 +516,6 @@ class AttentionImpl final : public torch::nn::Module {
                 int64_t heads = 8,
                 std::optional<int64_t> kv_heads = std::nullopt,
                 int64_t dim_head = 64,
-                double dropout = 0.0,
                 bool bias = false,
                 const std::string& qk_norm = "",
                 const std::string& cross_attention_norm = "",
@@ -501,15 +534,25 @@ class AttentionImpl final : public torch::nn::Module {
                 bool elementwise_affine = true,
                 bool is_causal = false,
                 ProcessGroup* sp_group = nullptr)
-      : options_(context.get_tensor_options()),
-        quant_args_(context.get_quant_args()),
-        heads_(heads),
-        kv_heads_(kv_heads.has_value() ? kv_heads.value() : heads),
-        dim_head_(dim_head),
-        bias_(bias),
-        out_bias_(out_bias),
-        added_proj_bias_(added_proj_bias),
-        sp_group_(sp_group) {
+      : dim_head_(dim_head),
+        sp_group_(sp_group),
+        sp_size_(sp_group == nullptr ? 1 : sp_group->world_size()),
+        options_(context.get_tensor_options()),
+        quant_args_(context.get_quant_args()) {
+    CHECK_EQ(sp_size_, ::xllm::ParallelConfig::get_instance().sp_size());
+    const ParallelArgs& parallel_args = context.get_parallel_args();
+    ProcessGroup* tp_group = parallel_args.dit_tp_group_;
+    CHECK(tp_group != nullptr)
+        << "Qwen image attention requires a DiT TP group";
+    const int64_t tp_size = tp_group->world_size();
+    const int64_t global_kv_heads = kv_heads.value_or(heads);
+    const int64_t attention_parallel_size = tp_size * sp_size_;
+    CHECK_EQ(heads % attention_parallel_size, 0)
+        << "Qwen image attention heads must be divisible by TP * SP size";
+    CHECK_EQ(global_kv_heads % attention_parallel_size, 0)
+        << "Qwen image KV heads must be divisible by TP * SP size";
+    local_q_heads_ = heads / tp_size;
+    local_kv_heads_ = global_kv_heads / tp_size;
     if (qk_norm == "layer_norm") {
       layer_norm_q_ = register_module(
           "norm_q",
@@ -582,127 +625,121 @@ class AttentionImpl final : public torch::nn::Module {
     out_context_dim =
         out_context_dim.has_value() ? out_context_dim.value() : query_dim;
 
-    xllm::dit::SpOptions q_sp_option;
-    xllm::dit::SpOptions kv_sp_option;
-    xllm::dit::LinearType linear_type = xllm::dit::LinearType::Default;
-    if (::xllm::ParallelConfig::get_instance().sp_size() > 1 &&
-        !use_dit_sp_communication_overlap()) {
-      q_sp_option = xllm::dit::SpOptions(/*head_num=*/heads,
-                                         /*head_dim=*/dim_head,
-                                         /*hidden_size=*/q_dim,
-                                         /*before_attention=*/true,
-                                         /*process_group=*/sp_group_);
-
-      kv_sp_option = xllm::dit::SpOptions(
-          /*head_num=*/kv_heads.has_value() ? kv_heads.value() : heads,
-          /*head_dim=*/dim_head,
-          /*hidden_size=*/kv_dim,
-          /*before_attention=*/true,
-          /*process_group=*/sp_group_);
-      linear_type = xllm::dit::LinearType::SequenceParallel;
-    }
-
-    to_q_ = register_module("q_linear",
-                            xllm::dit::DiTParallelLinear(query_dim,
-                                                         q_dim,
-                                                         bias,
-                                                         options_,
-                                                         q_sp_option,
-                                                         /*tp=*/std::nullopt,
-                                                         quant_args_));
-
-    // Key-Value projections (if not only cross attention)
-    if (!only_cross_attention) {
-      to_k_ = register_module(
-          "k_linear",
-          xllm::dit::DiTParallelLinear(cross_attention_dim.value(),
-                                       kv_dim,
-                                       bias,
-                                       options_,
-                                       kv_sp_option,
-                                       /*tp=*/std::nullopt,
-                                       quant_args_));
-
-      to_v_ = register_module(
-          "v_linear",
-          xllm::dit::DiTParallelLinear(cross_attention_dim.value(),
-                                       kv_dim,
-                                       bias,
-                                       options_,
-                                       kv_sp_option,
-                                       /*tp=*/std::nullopt,
-                                       quant_args_));
-    }
-
-    if (added_kv_proj_dim.has_value()) {
-      add_k_proj_ = register_module(
-          "add_k_linear",
-          xllm::dit::DiTParallelLinear(added_kv_proj_dim.value(),
-                                       kv_dim,
-                                       added_proj_bias,
-                                       options_,
-                                       kv_sp_option,
-                                       /*tp=*/std::nullopt,
-                                       quant_args_));
-
-      add_v_proj_ = register_module(
-          "add_v_linear",
-          xllm::dit::DiTParallelLinear(added_kv_proj_dim.value(),
-                                       kv_dim,
-                                       added_proj_bias,
-                                       options_,
-                                       kv_sp_option,
-                                       /*tp=*/std::nullopt,
-                                       quant_args_));
-      if (context_pre_only.has_value()) {
-        add_q_proj_ = register_module(
-            "add_q_linear",
-            xllm::dit::DiTParallelLinear(added_kv_proj_dim.value(),
-                                         q_dim,
-                                         added_proj_bias,
-                                         options_,
-                                         q_sp_option,
-                                         /*tp=*/std::nullopt,
-                                         quant_args_));
+    use_fused_qkv_ = use_dit_sp_communication_overlap() && (q_dim == kv_dim) &&
+                     !only_cross_attention;
+    if (use_fused_qkv_) {
+      // The existing fused CMO projections use the model dtype.
+      to_qkv_ = register_module(
+          "qkv_linear",
+          layer::LoRABaseColumnParallelLinear(query_dim,
+                                              3 * q_dim,
+                                              bias,
+                                              /*gather_output=*/false,
+                                              QuantArgs{},
+                                              tp_group,
+                                              options_));
+    } else {
+      to_q_ = register_module(
+          "q_linear",
+          layer::LoRABaseColumnParallelLinear(query_dim,
+                                              q_dim,
+                                              bias,
+                                              /*gather_output=*/false,
+                                              quant_args_,
+                                              tp_group,
+                                              options_));
+      if (!only_cross_attention) {
+        to_k_ = register_module(
+            "k_linear",
+            layer::LoRABaseColumnParallelLinear(cross_attention_dim.value(),
+                                                kv_dim,
+                                                bias,
+                                                /*gather_output=*/false,
+                                                quant_args_,
+                                                tp_group,
+                                                options_));
+        to_v_ = register_module(
+            "v_linear",
+            layer::LoRABaseColumnParallelLinear(cross_attention_dim.value(),
+                                                kv_dim,
+                                                bias,
+                                                /*gather_output=*/false,
+                                                quant_args_,
+                                                tp_group,
+                                                options_));
       }
     }
 
-    xllm::dit::SpOptions out_sp_option;
-    if (::xllm::ParallelConfig::get_instance().sp_size() > 1 &&
-        !use_dit_sp_communication_overlap()) {
-      out_sp_option = xllm::dit::SpOptions(/*head_num=*/heads,
-                                           /*head_dim=*/dim_head,
-                                           /*hidden_size=*/q_dim,
-                                           /*before_attention=*/false,
-                                           /*process_group=*/sp_group_);
+    if (added_kv_proj_dim.has_value()) {
+      if (use_fused_qkv_ && context_pre_only.has_value()) {
+        add_qkv_ = register_module(
+            "add_qkv_linear",
+            layer::LoRABaseColumnParallelLinear(added_kv_proj_dim.value(),
+                                                3 * q_dim,
+                                                added_proj_bias,
+                                                /*gather_output=*/false,
+                                                QuantArgs{},
+                                                tp_group,
+                                                options_));
+      } else {
+        add_k_proj_ = register_module(
+            "add_k_linear",
+            layer::LoRABaseColumnParallelLinear(added_kv_proj_dim.value(),
+                                                kv_dim,
+                                                added_proj_bias,
+                                                /*gather_output=*/false,
+                                                quant_args_,
+                                                tp_group,
+                                                options_));
+        add_v_proj_ = register_module(
+            "add_v_linear",
+            layer::LoRABaseColumnParallelLinear(added_kv_proj_dim.value(),
+                                                kv_dim,
+                                                added_proj_bias,
+                                                /*gather_output=*/false,
+                                                quant_args_,
+                                                tp_group,
+                                                options_));
+        if (context_pre_only.has_value()) {
+          add_q_proj_ = register_module(
+              "add_q_linear",
+              layer::LoRABaseColumnParallelLinear(added_kv_proj_dim.value(),
+                                                  q_dim,
+                                                  added_proj_bias,
+                                                  /*gather_output=*/false,
+                                                  quant_args_,
+                                                  tp_group,
+                                                  options_));
+        }
+      }
     }
 
-    // Output projections
     if (!pre_only) {
-      to_out_ = register_module("to_out", torch::nn::Sequential());
-
-      to_out_->push_back(xllm::dit::DiTParallelLinear(q_dim,
-                                                      out_dim.value(),
-                                                      out_bias,
-                                                      options_,
-                                                      out_sp_option,
-                                                      /*tp=*/std::nullopt,
-                                                      quant_args_));
-      to_out_->push_back(
-          torch::nn::Dropout(torch::nn::DropoutOptions(dropout)));
+      to_out_ =
+          layer::LoRABaseRowParallelLinear(q_dim,
+                                           out_dim.value(),
+                                           out_bias,
+                                           /*input_is_parallelized=*/true,
+                                           /*enable_result_reduction=*/true,
+                                           quant_args_,
+                                           tp_group,
+                                           options_);
+      // Retain the to_out.0 registration while calling the typed projection.
+      auto out_projections = register_module("to_out", torch::nn::ModuleList());
+      out_projections->push_back(to_out_);
     }
 
-    // Additional output for context
-    if (context_pre_only.has_value() && context_pre_only) {
-      to_add_out_ =
-          register_module("to_add_out_linear",
-                          xllm::dit::DiTParallelLinear(q_dim,
-                                                       out_context_dim.value(),
-                                                       out_bias,
-                                                       options_,
-                                                       out_sp_option,
-                                                       /*tp=*/std::nullopt,
-                                                       quant_args_));
+    if (context_pre_only.has_value() && context_pre_only.value()) {
+      to_add_out_ = register_module(
+          "to_add_out_linear",
+          layer::LoRABaseRowParallelLinear(q_dim,
+                                           out_context_dim.value(),
+                                           out_bias,
+                                           /*input_is_parallelized=*/true,
+                                           /*enable_result_reduction=*/true,
+                                           quant_args_,
+                                           tp_group,
+                                           options_));
     }
 
     // Added QK normalization for added KV projections
@@ -722,8 +759,7 @@ class AttentionImpl final : public torch::nn::Module {
 
   void load_state_dict(const StateDict& state_dict) {
     // to_out
-    to_out_[0]->as<xllm::dit::DiTParallelLinear>()->load_state_dict(
-        state_dict.get_dict_with_prefix("to_out.0."));
+    to_out_->load_state_dict(state_dict.get_dict_with_prefix("to_out.0."));
     // to_add_out
     to_add_out_->load_state_dict(
         state_dict.get_dict_with_prefix("to_add_out."));
@@ -738,60 +774,98 @@ class AttentionImpl final : public torch::nn::Module {
     norm_added_k_->load_state_dict(
         state_dict.get_dict_with_prefix("norm_added_k."));
 
-    to_q_->load_state_dict(state_dict.get_dict_with_prefix("to_q."));
-    to_k_->load_state_dict(state_dict.get_dict_with_prefix("to_k."));
-    to_v_->load_state_dict(state_dict.get_dict_with_prefix("to_v."));
-
-    add_q_proj_->load_state_dict(
-        state_dict.get_dict_with_prefix("add_q_proj."));
-    add_k_proj_->load_state_dict(
-        state_dict.get_dict_with_prefix("add_k_proj."));
-    add_v_proj_->load_state_dict(
-        state_dict.get_dict_with_prefix("add_v_proj."));
+    if (use_fused_qkv_) {
+      to_qkv_->load_state_dict(state_dict, {"to_q.", "to_k.", "to_v."});
+      add_qkv_->load_state_dict(state_dict,
+                                {"add_q_proj.", "add_k_proj.", "add_v_proj."});
+    } else {
+      to_q_->load_state_dict(state_dict.get_dict_with_prefix("to_q."));
+      to_k_->load_state_dict(state_dict.get_dict_with_prefix("to_k."));
+      to_v_->load_state_dict(state_dict.get_dict_with_prefix("to_v."));
+      add_q_proj_->load_state_dict(
+          state_dict.get_dict_with_prefix("add_q_proj."));
+      add_k_proj_->load_state_dict(
+          state_dict.get_dict_with_prefix("add_k_proj."));
+      add_v_proj_->load_state_dict(
+          state_dict.get_dict_with_prefix("add_v_proj."));
+    }
   }
 
   void verify_loaded_weights(const std::string& prefix) {
-    // to_out
-    to_out_[0]->as<xllm::dit::DiTParallelLinear>()->verify_loaded_weights(
-        prefix + "to_out.0.");
-    // to_add_out
-    to_add_out_->verify_loaded_weights(prefix + "to_add_out.");
-    // norm_q
+    const auto verify_projection = [&prefix](const auto& projection,
+                                             const char* projection_name) {
+      CHECK(projection->is_weight_loaded())
+          << "weight is not loaded for " << prefix << projection_name
+          << ".weight";
+    };
+    verify_projection(to_out_, "to_out.0");
+    verify_projection(to_add_out_, "to_add_out");
+    if (use_fused_qkv_) {
+      verify_projection(to_qkv_, "to_q|to_k|to_v");
+      verify_projection(add_qkv_, "add_q_proj|add_k_proj|add_v_proj");
+    } else {
+      verify_projection(to_q_, "to_q");
+      verify_projection(to_k_, "to_k");
+      verify_projection(to_v_, "to_v");
+      verify_projection(add_q_proj_, "add_q_proj");
+      verify_projection(add_k_proj_, "add_k_proj");
+      verify_projection(add_v_proj_, "add_v_proj");
+    }
+
     norm_q_->verify_loaded_weights(prefix + "norm_q.");
-    // norm_k
     norm_k_->verify_loaded_weights(prefix + "norm_k.");
-    // norm_added_q
     norm_added_q_->verify_loaded_weights(prefix + "norm_added_q.");
-    // norm_added_k
     norm_added_k_->verify_loaded_weights(prefix + "norm_added_k.");
+  }
 
-    to_q_->verify_loaded_weights(prefix + "to_q.");
-    to_k_->verify_loaded_weights(prefix + "to_k.");
-    to_v_->verify_loaded_weights(prefix + "to_v.");
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> project_qkv(
+      const torch::Tensor& hidden_states) {
+    const std::span<const uint64_t> adapter_ids =
+        dit::active_dit_lora_adapter_ids();
+    if (use_fused_qkv_) {
+      auto qkv = to_qkv_->forward(hidden_states, adapter_ids);
+      auto chunks = qkv.chunk(/*chunks=*/3, /*dim=*/-1);
+      return {chunks[0], chunks[1], chunks[2]};
+    }
+    return {to_q_->forward(hidden_states, adapter_ids),
+            to_k_->forward(hidden_states, adapter_ids),
+            to_v_->forward(hidden_states, adapter_ids)};
+  }
 
-    add_q_proj_->verify_loaded_weights(prefix + "add_q_proj.");
-    add_k_proj_->verify_loaded_weights(prefix + "add_k_proj.");
-    add_v_proj_->verify_loaded_weights(prefix + "add_v_proj.");
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> project_added_qkv(
+      const torch::Tensor& encoder_hidden_states) {
+    const std::span<const uint64_t> adapter_ids =
+        dit::active_dit_lora_adapter_ids();
+    if (use_fused_qkv_) {
+      auto qkv = add_qkv_->forward(encoder_hidden_states, adapter_ids);
+      auto chunks = qkv.chunk(/*chunks=*/3, /*dim=*/-1);
+      return {chunks[0], chunks[1], chunks[2]};
+    }
+    return {add_q_proj_->forward(encoder_hidden_states, adapter_ids),
+            add_k_proj_->forward(encoder_hidden_states, adapter_ids),
+            add_v_proj_->forward(encoder_hidden_states, adapter_ids)};
   }
 
  public:
-  int64_t heads_;
-  int64_t kv_heads_;
+  int64_t local_q_heads_;
+  int64_t local_kv_heads_;
   int64_t dim_head_;
-  bool bias_;
-  bool out_bias_;
-  bool added_proj_bias_;
+  bool use_fused_qkv_ = false;
   ProcessGroup* sp_group_;
+  int64_t sp_size_;
 
   torch::TensorOptions options_;
   QuantArgs quant_args_;
   torch::nn::LayerNorm layer_norm_q_{nullptr}, layer_norm_k_{nullptr},
       norm_cross_{nullptr};
-  xllm::dit::DiTParallelLinear to_q_{nullptr}, to_k_{nullptr}, to_v_{nullptr};
-  xllm::dit::DiTParallelLinear add_k_proj_{nullptr}, add_v_proj_{nullptr},
-      add_q_proj_{nullptr};
-  torch::nn::Sequential to_out_{nullptr};
-  xllm::dit::DiTParallelLinear to_add_out_{nullptr};
+  layer::LoRABaseColumnParallelLinear to_q_{nullptr}, to_k_{nullptr},
+      to_v_{nullptr};
+  layer::LoRABaseColumnParallelLinear to_qkv_{nullptr};
+  layer::LoRABaseColumnParallelLinear add_k_proj_{nullptr},
+      add_v_proj_{nullptr}, add_q_proj_{nullptr};
+  layer::LoRABaseColumnParallelLinear add_qkv_{nullptr};
+  layer::LoRABaseRowParallelLinear to_out_{nullptr};
+  layer::LoRABaseRowParallelLinear to_add_out_{nullptr};
 
   // Assuming you have RMSNorm implemented
   RMSNorm norm_q_{nullptr}, norm_k_{nullptr}, norm_added_q_{nullptr},
@@ -805,19 +879,41 @@ class FeedForwardImpl final : public torch::nn::Module {
                            int64_t dim,
                            int64_t dim_out,
                            int64_t mult = 4,
-                           double dropout = 0.0)
-      : options_(context.get_tensor_options()) {
-    auto model_args = context.get_model_args();
-    quant_args_ = context.get_quant_args();
-    int64_t inner_dim = dim * 4;
+                           ProcessGroup* tp_group = nullptr) {
+    const torch::TensorOptions& options = context.get_tensor_options();
+    const QuantArgs& quant_args = context.get_quant_args();
+    const int64_t inner_dim = dim * 4;
+    if (tp_group != nullptr && tp_group->world_size() > 1) {
+      tp_linear1_ = register_module(
+          "linear1",
+          layer::LoRABaseColumnParallelLinear(dim,
+                                              inner_dim,
+                                              /*bias=*/true,
+                                              /*gather_output=*/false,
+                                              quant_args,
+                                              tp_group,
+                                              options));
+      tp_linear2_ = register_module(
+          "linear2",
+          layer::LoRABaseRowParallelLinear(inner_dim,
+                                           dim_out,
+                                           /*bias=*/true,
+                                           /*input_is_parallelized=*/true,
+                                           /*enable_result_reduction=*/true,
+                                           quant_args,
+                                           tp_group,
+                                           options));
+    } else {
+      linear1_ = register_module(
+          "linear1",
+          layer::LoRABaseAddMatmulWeightTransposed(
+              dim, inner_dim, /*with_bias=*/true, options, quant_args));
+      linear2_ = register_module(
+          "linear2",
+          layer::LoRABaseAddMatmulWeightTransposed(
+              inner_dim, dim_out, /*with_bias=*/true, options, quant_args));
+    }
 
-    // linear1
-    linear1_ =
-        register_module("linear1",
-                        layer::AddMatmulWeightTransposed(
-                            dim, inner_dim, true, options_, quant_args_));
-
-    // activation
     activation_ =
         register_module("activation",
                         torch::nn::Functional(
@@ -825,39 +921,60 @@ class FeedForwardImpl final : public torch::nn::Module {
                                 [](const torch::Tensor& x) {
                                   return torch::gelu(x, "tanh");
                                 })));
-
-    // linear2
-    linear2_ =
-        register_module("linear2",
-                        layer::AddMatmulWeightTransposed(
-                            inner_dim, dim_out, true, options_, quant_args_));
   }
 
   torch::Tensor forward(const torch::Tensor& hidden_states) {
-    torch::Tensor out = linear1_->forward(hidden_states);
+    const std::span<const uint64_t> adapter_ids =
+        dit::active_dit_lora_adapter_ids();
+    torch::Tensor out = tp_linear1_
+                            ? tp_linear1_->forward(hidden_states, adapter_ids)
+                            : linear1_->forward(hidden_states, adapter_ids);
+#if defined(USE_NPU)
+    // Reuse kernel::active (gelu_pytorch_tanh → npu_gelu tanh).
+    xllm::kernel::ActivationParams act_params;
+    act_params.input = out;
+    act_params.output = torch::empty_like(out);
+    act_params.act_mode = "gelu_pytorch_tanh";
+    xllm::kernel::active(act_params);
+    out = act_params.output;
+#else
     out = activation_(out);
-    out = linear2_->forward(out);
-    return out;
+#endif
+    return tp_linear2_ ? tp_linear2_->forward(out, adapter_ids)
+                       : linear2_->forward(out, adapter_ids);
   }
 
   void load_state_dict(const StateDict& state_dict) {
-    // linear1
-    linear1_->load_state_dict(state_dict.get_dict_with_prefix("net.0.proj."));
-    // linear2
-    linear2_->load_state_dict(state_dict.get_dict_with_prefix("net.2."));
+    const StateDict linear1_state =
+        state_dict.get_dict_with_prefix("net.0.proj.");
+    const StateDict linear2_state = state_dict.get_dict_with_prefix("net.2.");
+    if (tp_linear1_) {
+      tp_linear1_->load_state_dict(linear1_state);
+      tp_linear2_->load_state_dict(linear2_state);
+    } else {
+      linear1_->load_state_dict(linear1_state);
+      linear2_->load_state_dict(linear2_state);
+    }
   }
 
   void verify_loaded_weights(const std::string& prefix) {
-    linear1_->verify_loaded_weights(prefix + "net.0.proj.");
-    linear2_->verify_loaded_weights(prefix + "net.2.");
+    if (tp_linear1_) {
+      CHECK(tp_linear1_->is_weight_loaded())
+          << "weight is not loaded for " << prefix << "net.0.proj.weight";
+      CHECK(tp_linear2_->is_weight_loaded())
+          << "weight is not loaded for " << prefix << "net.2.weight";
+    } else {
+      linear1_->verify_loaded_weights(prefix + "net.0.proj.");
+      linear2_->verify_loaded_weights(prefix + "net.2.");
+    }
   }
 
  private:
-  layer::AddMatmulWeightTransposed linear1_{nullptr};
-  layer::AddMatmulWeightTransposed linear2_{nullptr};
+  layer::LoRABaseAddMatmulWeightTransposed linear1_{nullptr};
+  layer::LoRABaseAddMatmulWeightTransposed linear2_{nullptr};
+  layer::LoRABaseColumnParallelLinear tp_linear1_{nullptr};
+  layer::LoRABaseRowParallelLinear tp_linear2_{nullptr};
   torch::nn::Functional activation_{nullptr};
-  QuantArgs quant_args_;
-  torch::TensorOptions options_;
 };
 TORCH_MODULE(FeedForward);
 
@@ -871,11 +988,21 @@ class AdaLayerNormImpl final : public torch::nn::Module {
                    int64_t hidden_size,
                    double eps = 1e-6)
       : hidden_size_(hidden_size), eps_(eps) {
+#if defined(USE_NPU)
+    // Reuse common fused AdaLN (same as JoyImage / Wan).
+    ada_norm_ =
+        register_module("norm",
+                        layer::AdaLayerNorm(hidden_size,
+                                            eps,
+                                            /*elementwise_affine=*/false,
+                                            context.get_tensor_options()));
+#else
     norm_ = register_module(
         "norm",
         torch::nn::LayerNorm(torch::nn::LayerNormOptions({hidden_size})
                                  .elementwise_affine(false)
                                  .eps(eps)));
+#endif
   }
 
   std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -927,6 +1054,10 @@ class AdaLayerNormImpl final : public torch::nn::Module {
       gate_result = gate.unsqueeze(1);
     }
 
+#if defined(USE_NPU)
+    return std::make_tuple(ada_norm_->forward(x, scale_result, shift_result),
+                           gate_result);
+#else
     scale_result = 1 + scale_result;
 
     // auto result = at_npu::native::custom_ops::npu_layer_norm_eval(
@@ -934,39 +1065,69 @@ class AdaLayerNormImpl final : public torch::nn::Module {
     auto x_norm = norm_->forward(x);
     auto result = x_norm * scale_result + shift_result;
     return std::make_tuple(result, gate_result);
+#endif
   }
 
  private:
   double eps_;
   int64_t hidden_size_;
+#if defined(USE_NPU)
+  layer::AdaLayerNorm ada_norm_{nullptr};
+#else
   torch::nn::LayerNorm norm_{nullptr};
+#endif
 };
 TORCH_MODULE(AdaLayerNorm);
+
+inline std::pair<torch::Tensor, torch::Tensor> qwen_rope_cos_sin_expanded(
+    const torch::Tensor& freqs_cis) {
+  // Cache expand/reshape of cos/sin across layers that share the same freqs
+  // tensor. Key by TensorImpl identity (is_same) and keep a strong ref so a
+  // freed storage cannot be reused under the same data_ptr with different
+  // contents (same seqlen, different H/W packing).
+  struct Cache {
+    torch::Tensor freqs_cis;
+    torch::Tensor cos_expanded;
+    torch::Tensor sin_expanded;
+  };
+  thread_local Cache cache;
+  if (cache.freqs_cis.defined() && cache.freqs_cis.is_same(freqs_cis) &&
+      cache.cos_expanded.defined() && cache.sin_expanded.defined()) {
+    return {cache.cos_expanded, cache.sin_expanded};
+  }
+  const int64_t seqlen = freqs_cis.size(0);
+  auto cos = torch::real(freqs_cis);
+  auto sin = torch::imag(freqs_cis);
+  auto cos_expanded = cos.unsqueeze(0)
+                          .unsqueeze(2)
+                          .unsqueeze(-1)
+                          .expand({-1, -1, -1, -1, 2})
+                          .reshape({1, seqlen, 1, -1})
+                          .contiguous();
+  auto sin_expanded = sin.unsqueeze(0)
+                          .unsqueeze(2)
+                          .unsqueeze(-1)
+                          .expand({-1, -1, -1, -1, 2})
+                          .reshape({1, seqlen, 1, -1})
+                          .contiguous();
+  cache.freqs_cis = freqs_cis;
+  cache.cos_expanded = cos_expanded;
+  cache.sin_expanded = sin_expanded;
+  return {cos_expanded, sin_expanded};
+}
 
 torch::Tensor apply_rotary_emb_qwen(const torch::Tensor& x,
                                     const torch::Tensor& freqs_cis,
                                     bool use_real = true,
                                     int64_t use_real_unbind_dim = -1) {
-  auto cos = torch::real(freqs_cis);
-  auto sin = torch::imag(freqs_cis);
-
-  int64_t seqlen = cos.size(0);
-
-  auto cos_expanded = cos.unsqueeze(0)
-                          .unsqueeze(2)
-                          .unsqueeze(-1)
-                          .expand({-1, -1, -1, -1, 2})
-                          .reshape({1, seqlen, 1, -1});
-  auto sin_expanded = sin.unsqueeze(0)
-                          .unsqueeze(2)
-                          .unsqueeze(-1)
-                          .expand({-1, -1, -1, -1, 2})
-                          .reshape({1, seqlen, 1, -1});
+  auto [cos_expanded, sin_expanded] = qwen_rope_cos_sin_expanded(freqs_cis);
 #if defined(USE_NPU)
   auto x_out = at_npu::native::custom_ops::npu_rotary_mul(
       x.to(torch::kFloat), cos_expanded, sin_expanded, "interleave");
   return x_out.to(x.dtype());
 #else
+  auto cos = torch::real(freqs_cis);
+  auto sin = torch::imag(freqs_cis);
   auto input_dtype = x.dtype();
   auto x_float = x.to(torch::kFloat32);
   auto x_flat = x_float.unflatten(-1, std::vector<int64_t>{-1, 2});
@@ -979,6 +1140,23 @@ torch::Tensor apply_rotary_emb_qwen(const torch::Tensor& x,
   auto out = torch::stack({out1, out2}, -1).flatten(-2, -1);
   return out.to(input_dtype);
 #endif
+}
+
+// Batch Q+K RoPE into one npu_rotary_mul (same freqs). Cuts launch while
+// CMO waits on V AllToAll. Inputs/outputs stay [B, S, H, D].
+inline std::tuple<torch::Tensor, torch::Tensor> apply_rotary_emb_qwen_pair(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& freqs_cis) {
+  CHECK_EQ(q.size(0), k.size(0));
+  CHECK_EQ(q.size(1), k.size(1));
+  CHECK_EQ(q.size(3), k.size(3));
+  const int64_t q_heads = q.size(2);
+  const int64_t k_heads = k.size(2);
+  auto qk = torch::cat({q, k}, /*dim=*/2);
+  qk = apply_rotary_emb_qwen(qk, freqs_cis, false);
+  auto chunks = qk.split({q_heads, k_heads}, /*dim=*/2);
+  return {chunks[0], chunks[1]};
 }
 
 std::tuple<int64_t, std::optional<torch::Tensor>, std::optional<torch::Tensor>>
@@ -1608,27 +1786,59 @@ class QwenDoubleStreamAttnProcessor2_0Impl : public torch::nn::Module {
       const std::tuple<torch::Tensor, torch::Tensor>& image_rotary_emb = {}) {
     // int64_t seq_txt = encoder_hidden_states.size(1);
     // int64_t seq_img = hidden_states.size(1);
-    //  Compute QKV for image stream (sample projections)
-    auto img_query = attn_->to_q_->forward(hidden_states);
-    auto img_key = attn_->to_k_->forward(hidden_states);
-    auto img_value = attn_->to_v_->forward(hidden_states);
-
-    // Compute QKV for text stream (context projections)
-    auto txt_query = attn_->add_q_proj_->forward(encoder_hidden_states);
-    auto txt_key = attn_->add_k_proj_->forward(encoder_hidden_states);
-    auto txt_value = attn_->add_v_proj_->forward(encoder_hidden_states);
+    // Compute QKV (fused MatMul when enabled)
+    torch::Tensor img_query, img_key, img_value;
+    std::tie(img_query, img_key, img_value) = attn_->project_qkv(hidden_states);
+    torch::Tensor txt_query, txt_key, txt_value;
+    std::tie(txt_query, txt_key, txt_value) =
+        attn_->project_added_qkv(encoder_hidden_states);
 
     // Reshape for multi-head attention
-    int64_t heads = attn_->heads_;
-    auto reshape_dims = std::vector<int64_t>{
-        heads / ::xllm::ParallelConfig::get_instance().sp_size(), -1};
+    const int64_t dim_head = attn_->dim_head_;
+    const int64_t local_q_heads = attn_->local_q_heads_;
+    const int64_t local_kv_heads = attn_->local_kv_heads_;
+    img_query = img_query.unflatten(/*dim=*/-1, {local_q_heads, dim_head});
+    img_key = img_key.unflatten(/*dim=*/-1, {local_kv_heads, dim_head});
+    img_value = img_value.unflatten(/*dim=*/-1, {local_kv_heads, dim_head});
+    txt_query = txt_query.unflatten(/*dim=*/-1, {local_q_heads, dim_head});
+    txt_key = txt_key.unflatten(/*dim=*/-1, {local_kv_heads, dim_head});
+    txt_value = txt_value.unflatten(/*dim=*/-1, {local_kv_heads, dim_head});
 
-    img_query = img_query.unflatten(-1, reshape_dims);
-    img_key = img_key.unflatten(-1, reshape_dims);
-    img_value = img_value.unflatten(-1, reshape_dims);
-    txt_query = txt_query.unflatten(-1, reshape_dims);
-    txt_key = txt_key.unflatten(-1, reshape_dims);
-    txt_value = txt_value.unflatten(-1, reshape_dims);
+    const int64_t sp_size = attn_->sp_size_;
+    const int64_t sp_q_heads = local_q_heads / sp_size;
+    if (sp_size > 1) {
+      img_query = parallel_state::all_to_all_4D(img_query,
+                                                /*scatter_idx=*/2,
+                                                /*gather_idx=*/1,
+                                                /*async_ops=*/false,
+                                                attn_->sp_group_)();
+      img_key = parallel_state::all_to_all_4D(img_key,
+                                              /*scatter_idx=*/2,
+                                              /*gather_idx=*/1,
+                                              /*async_ops=*/false,
+                                              attn_->sp_group_)();
+      img_value = parallel_state::all_to_all_4D(img_value,
+                                                /*scatter_idx=*/2,
+                                                /*gather_idx=*/1,
+                                                /*async_ops=*/false,
+                                                attn_->sp_group_)();
+      txt_query = parallel_state::all_to_all_4D(txt_query,
+                                                /*scatter_idx=*/2,
+                                                /*gather_idx=*/1,
+                                                /*async_ops=*/false,
+                                                attn_->sp_group_)();
+      txt_key = parallel_state::all_to_all_4D(txt_key,
+                                              /*scatter_idx=*/2,
+                                              /*gather_idx=*/1,
+                                              /*async_ops=*/false,
+                                              attn_->sp_group_)();
+      txt_value = parallel_state::all_to_all_4D(txt_value,
+                                                /*scatter_idx=*/2,
+                                                /*gather_idx=*/1,
+                                                /*async_ops=*/false,
+                                                attn_->sp_group_)();
+    }
+
     // Apply QK normalization
     if (attn_->norm_q_) {
       img_query = attn_->norm_q_->forward(img_query);
@@ -1661,10 +1871,10 @@ class QwenDoubleStreamAttnProcessor2_0Impl : public torch::nn::Module {
     xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
         img_value, /*tensor_name=*/"hidden_states", /*dim=*/1);
 
-    img_query = apply_rotary_emb_qwen(img_query, img_freqs, false);
-    img_key = apply_rotary_emb_qwen(img_key, img_freqs, false);
-    txt_query = apply_rotary_emb_qwen(txt_query, txt_freqs, false);
-    txt_key = apply_rotary_emb_qwen(txt_key, txt_freqs, false);
+    std::tie(img_query, img_key) =
+        apply_rotary_emb_qwen_pair(img_query, img_key, img_freqs);
+    std::tie(txt_query, txt_key) =
+        apply_rotary_emb_qwen_pair(txt_query, txt_key, txt_freqs);
 
     // Concatenate for joint attention - Order: [text, image]
     auto joint_query = torch::cat({txt_query, img_query}, 1);
@@ -1673,10 +1883,7 @@ class QwenDoubleStreamAttnProcessor2_0Impl : public torch::nn::Module {
 
 #if defined(USE_NPU)
     auto joint_hidden_states = qwenimage::qwen_npu_fusion_attention_v3(
-        joint_query,
-        joint_key,
-        joint_value,
-        heads / ::xllm::ParallelConfig::get_instance().sp_size());
+        joint_query, joint_key, joint_value, sp_q_heads);
 #else
     auto joint_hidden_states =
         qwen_image_joint_attention(joint_query, joint_key, joint_value);
@@ -1697,15 +1904,34 @@ class QwenDoubleStreamAttnProcessor2_0Impl : public torch::nn::Module {
             txt_attn_output,
             /*tensor_name=*/"encoder_hidden_states",
             /*dim=*/1);
-
     img_attn_output =
         xllm::dit::SequenceParallelPadManager::get_instance().pad_tensor(
             img_attn_output, /*tensor_name=*/"hidden_states", /*dim=*/1);
 
-    // Apply output projections
-    img_attn_output = attn_->to_out_->forward(img_attn_output);
+    if (sp_size > 1) {
+      img_attn_output =
+          parallel_state::all_to_all_4D(img_attn_output.unflatten(
+                                            /*dim=*/-1, {sp_q_heads, dim_head}),
+                                        /*scatter_idx=*/1,
+                                        /*gather_idx=*/2,
+                                        /*async_ops=*/false,
+                                        attn_->sp_group_)()
+              .flatten(/*start_dim=*/2, /*end_dim=*/3);
+      txt_attn_output =
+          parallel_state::all_to_all_4D(txt_attn_output.unflatten(
+                                            /*dim=*/-1, {sp_q_heads, dim_head}),
+                                        /*scatter_idx=*/1,
+                                        /*gather_idx=*/2,
+                                        /*async_ops=*/false,
+                                        attn_->sp_group_)()
+              .flatten(/*start_dim=*/2, /*end_dim=*/3);
+    }
 
-    txt_attn_output = attn_->to_add_out_->forward(txt_attn_output);
+    // Apply output projections
+    const std::span<const uint64_t> adapter_ids =
+        dit::active_dit_lora_adapter_ids();
+    img_attn_output = attn_->to_out_->forward(img_attn_output, adapter_ids);
+    txt_attn_output = attn_->to_add_out_->forward(txt_attn_output, adapter_ids);
     return std::make_tuple(img_attn_output, txt_attn_output);
   }
 
@@ -1729,8 +1955,8 @@ class QwenDoubleStreamAttnProcessorCMO2_0Impl : public torch::nn::Module {
                                           const ParallelArgs& parallel_args)
       : parallel_args_(parallel_args) {
     attn_ = register_module("attn", std::move(attn_module));
-    q_heads_ = attn_->heads_;
-    kv_heads_ = attn_->kv_heads_;
+    q_heads_ = attn_->local_q_heads_;
+    kv_heads_ = attn_->local_kv_heads_;
     dim_head_ = attn_->dim_head_;
     q_hidden_size_ = q_heads_ * dim_head_;
   }
@@ -1741,26 +1967,24 @@ class QwenDoubleStreamAttnProcessorCMO2_0Impl : public torch::nn::Module {
       const torch::Tensor& encoder_hidden_states_mask = torch::Tensor(),
       const torch::Tensor& attention_mask = torch::Tensor(),
       const std::tuple<torch::Tensor, torch::Tensor>& image_rotary_emb = {}) {
-    const auto sp_size = ::xllm::ParallelConfig::get_instance().sp_size();
+    const int64_t sp_size = attn_->sp_size_;
     CHECK_GT(sp_size, 1) << "CMO attention requires sequence parallelism";
 
-    auto img_query = attn_->to_q_->forward(hidden_states);
+    // Fused QKV MatMul (when enabled), then async AllToAll per tensor.
+    torch::Tensor img_query, img_key, img_value;
+    std::tie(img_query, img_key, img_value) = attn_->project_qkv(hidden_states);
     auto img_query_handler = parallel_state::all_to_all_4D(
         img_query.view({hidden_states.size(0), -1, q_heads_, dim_head_}),
         /*scatter_idx=*/2,
         /*gather_idx=*/1,
         /*async_ops=*/true,
         attn_->sp_group_);
-
-    auto img_key = attn_->to_k_->forward(hidden_states);
     auto img_key_handler = parallel_state::all_to_all_4D(
         img_key.view({hidden_states.size(0), -1, kv_heads_, dim_head_}),
         /*scatter_idx=*/2,
         /*gather_idx=*/1,
         /*async_ops=*/true,
         attn_->sp_group_);
-
-    auto img_value = attn_->to_v_->forward(hidden_states);
     auto img_value_handler = parallel_state::all_to_all_4D(
         img_value.view({hidden_states.size(0), -1, kv_heads_, dim_head_}),
         /*scatter_idx=*/2,
@@ -1768,7 +1992,9 @@ class QwenDoubleStreamAttnProcessorCMO2_0Impl : public torch::nn::Module {
         /*async_ops=*/true,
         attn_->sp_group_);
 
-    auto txt_query = attn_->add_q_proj_->forward(encoder_hidden_states);
+    torch::Tensor txt_query, txt_key, txt_value;
+    std::tie(txt_query, txt_key, txt_value) =
+        attn_->project_added_qkv(encoder_hidden_states);
     auto txt_query_handler = parallel_state::all_to_all_4D(
         txt_query.view(
             {encoder_hidden_states.size(0), -1, q_heads_, dim_head_}),
@@ -1776,16 +2002,12 @@ class QwenDoubleStreamAttnProcessorCMO2_0Impl : public torch::nn::Module {
         /*gather_idx=*/1,
         /*async_ops=*/true,
         attn_->sp_group_);
-
-    auto txt_key = attn_->add_k_proj_->forward(encoder_hidden_states);
     auto txt_key_handler = parallel_state::all_to_all_4D(
         txt_key.view({encoder_hidden_states.size(0), -1, kv_heads_, dim_head_}),
         /*scatter_idx=*/2,
         /*gather_idx=*/1,
         /*async_ops=*/true,
         attn_->sp_group_);
-
-    auto txt_value = attn_->add_v_proj_->forward(encoder_hidden_states);
     auto txt_value_handler = parallel_state::all_to_all_4D(
         txt_value.view(
             {encoder_hidden_states.size(0), -1, kv_heads_, dim_head_}),
@@ -1794,48 +2016,48 @@ class QwenDoubleStreamAttnProcessorCMO2_0Impl : public torch::nn::Module {
         /*async_ops=*/true,
         attn_->sp_group_);
 
-    img_query = img_query_handler();
-    img_key = img_key_handler();
-    txt_query = txt_query_handler();
-    txt_key = txt_key_handler();
-
-    if (attn_->norm_q_) {
-      img_query = attn_->norm_q_->forward(img_query);
-    }
-    if (attn_->norm_k_) {
-      img_key = attn_->norm_k_->forward(img_key);
-    }
-    if (attn_->norm_added_q_) {
-      txt_query = attn_->norm_added_q_->forward(txt_query);
-    }
-    if (attn_->norm_added_k_) {
-      txt_key = attn_->norm_added_k_->forward(txt_key);
-    }
-
+    // Dual-stream overlap: finish img QK-norm+RoPE while txt A2A (+V) fly;
+    // then txt QK-norm+RoPE while V AllToAlls stay in flight. Batch Q+K RoPE
+    // per stream into one npu_rotary_mul.
     auto img_freqs = std::get<0>(image_rotary_emb);
     auto txt_freqs = std::get<1>(image_rotary_emb);
 
-    img_value = img_value_handler();
-    txt_value = txt_value_handler();
-
-    xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
-        txt_query, /*tensor_name=*/"encoder_hidden_states", /*dim=*/1);
-    xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
-        txt_key, /*tensor_name=*/"encoder_hidden_states", /*dim=*/1);
-    xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
-        txt_value, /*tensor_name=*/"encoder_hidden_states", /*dim=*/1);
-
+    img_query = img_query_handler();
+    if (attn_->norm_q_) {
+      img_query = attn_->norm_q_->forward(img_query);
+    }
+    img_key = img_key_handler();
+    if (attn_->norm_k_) {
+      img_key = attn_->norm_k_->forward(img_key);
+    }
     xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
         img_query, /*tensor_name=*/"hidden_states", /*dim=*/1);
     xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
         img_key, /*tensor_name=*/"hidden_states", /*dim=*/1);
+    std::tie(img_query, img_key) =
+        apply_rotary_emb_qwen_pair(img_query, img_key, img_freqs);
+
+    txt_query = txt_query_handler();
+    if (attn_->norm_added_q_) {
+      txt_query = attn_->norm_added_q_->forward(txt_query);
+    }
+    txt_key = txt_key_handler();
+    if (attn_->norm_added_k_) {
+      txt_key = attn_->norm_added_k_->forward(txt_key);
+    }
+    xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
+        txt_query, /*tensor_name=*/"encoder_hidden_states", /*dim=*/1);
+    xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
+        txt_key, /*tensor_name=*/"encoder_hidden_states", /*dim=*/1);
+    std::tie(txt_query, txt_key) =
+        apply_rotary_emb_qwen_pair(txt_query, txt_key, txt_freqs);
+
+    img_value = img_value_handler();
+    txt_value = txt_value_handler();
+    xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
+        txt_value, /*tensor_name=*/"encoder_hidden_states", /*dim=*/1);
     xllm::dit::SequenceParallelPadManager::get_instance().unpad_tensor(
         img_value, /*tensor_name=*/"hidden_states", /*dim=*/1);
-
-    img_query = apply_rotary_emb_qwen(img_query, img_freqs, false);
-    img_key = apply_rotary_emb_qwen(img_key, img_freqs, false);
-    txt_query = apply_rotary_emb_qwen(txt_query, txt_freqs, false);
-    txt_key = apply_rotary_emb_qwen(txt_key, txt_freqs, false);
 
     auto joint_query = torch::cat({txt_query, img_query}, 1);
     auto joint_key = torch::cat({txt_key, img_key}, 1);
@@ -1862,7 +2084,6 @@ class QwenDoubleStreamAttnProcessorCMO2_0Impl : public torch::nn::Module {
             txt_attn_output,
             /*tensor_name=*/"encoder_hidden_states",
             /*dim=*/1);
-
     img_attn_output =
         xllm::dit::SequenceParallelPadManager::get_instance().pad_tensor(
             img_attn_output, /*tensor_name=*/"hidden_states", /*dim=*/1);
@@ -1883,15 +2104,17 @@ class QwenDoubleStreamAttnProcessorCMO2_0Impl : public torch::nn::Module {
         /*async_ops=*/true,
         attn_->sp_group_);
 
+    const std::span<const uint64_t> adapter_ids =
+        dit::active_dit_lora_adapter_ids();
     img_attn_output = img_out_handler();
     img_attn_output =
         img_attn_output.view({hidden_states.size(0), -1, q_hidden_size_});
-    img_attn_output = attn_->to_out_->forward(img_attn_output);
+    img_attn_output = attn_->to_out_->forward(img_attn_output, adapter_ids);
 
     txt_attn_output = txt_out_handler();
     txt_attn_output = txt_attn_output.view(
         {encoder_hidden_states.size(0), -1, q_hidden_size_});
-    txt_attn_output = attn_->to_add_out_->forward(txt_attn_output);
+    txt_attn_output = attn_->to_add_out_->forward(txt_attn_output, adapter_ids);
 
     return std::make_tuple(img_attn_output, txt_attn_output);
   }
@@ -1914,8 +2137,6 @@ class QwenDoubleStreamAttnProcessorCMO2_0Impl : public torch::nn::Module {
 };
 TORCH_MODULE(QwenDoubleStreamAttnProcessorCMO2_0);
 
-bool ADALN_FUSE = true;
-
 class QwenImageTransformerBlockImpl : public torch::nn::Module {
  public:
   QwenImageTransformerBlockImpl(const ModelContext& context,
@@ -1934,7 +2155,7 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
     img_mod_ = register_module(
         "img_mod",
         torch::nn::Sequential(torch::nn::SiLU(),
-                              layer::AddMatmulWeightTransposed(
+                              layer::LoRABaseAddMatmulWeightTransposed(
                                   dim, 6 * dim, true, options_, quant_args_)));
 
     // Image normalization
@@ -1947,7 +2168,6 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
                              /*heads=*/num_attention_heads,
                              /*kv_heads=*/std::nullopt,
                              /*dim_head=*/attention_head_dim,
-                             /*drop_out=*/0.0,
                              /*bias=*/true,
                              /*qk_norm=*/qk_norm,
                              /*cross_attention_norm=*/"",
@@ -1981,13 +2201,18 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
 
     // Image MLP
     img_mlp_ =
-        register_module("img_mlp", qwenimage::FeedForward(context, dim, dim));
+        register_module("img_mlp",
+                        qwenimage::FeedForward(context,
+                                               dim,
+                                               dim,
+                                               /*mult=*/4,
+                                               parallel_args_.dit_tp_group_));
 
     // Text processing modules
     txt_mod_ = register_module(
         "txt_mod",
         torch::nn::Sequential(torch::nn::SiLU(),
-                              layer::AddMatmulWeightTransposed(
+                              layer::LoRABaseAddMatmulWeightTransposed(
                                   dim, 6 * dim, true, options_, quant_args_)));
 
     // Text normalization 1
@@ -1998,7 +2223,12 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
 
     // Text MLP
     txt_mlp_ =
-        register_module("txt_mlp", qwenimage::FeedForward(context, dim, dim));
+        register_module("txt_mlp",
+                        qwenimage::FeedForward(context,
+                                               dim,
+                                               dim,
+                                               /*mult=*/4,
+                                               parallel_args_.dit_tp_group_));
   }
 
   std::pair<torch::Tensor, torch::Tensor> _modulate(
@@ -2068,14 +2298,22 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
           joint_attention_kwargs = {},
       const torch::Tensor& modulate_index = torch::Tensor()) {
     // Get modulation parameters for both streams
-    auto img_mod_params = img_mod_->forward(temb);  // [B, 6*dim]
+    const std::span<const uint64_t> adapter_ids =
+        dit::active_dit_lora_adapter_ids();
+    const torch::Tensor img_mod_params =
+        img_mod_[1]->as<layer::LoRABaseAddMatmulWeightTransposed>()->forward(
+            img_mod_[0]->as<torch::nn::SiLU>()->forward(temb),
+            adapter_ids);  // [B, 6*dim]
     torch::Tensor new_temb;
     if (zero_cond_t_) {
       new_temb = temb.chunk(2, 0)[0];
     } else {
       new_temb = temb;
     }
-    auto txt_mod_params = txt_mod_->forward(new_temb);  // [B, 6*dim]
+    const torch::Tensor txt_mod_params =
+        txt_mod_[1]->as<layer::LoRABaseAddMatmulWeightTransposed>()->forward(
+            txt_mod_[0]->as<torch::nn::SiLU>()->forward(new_temb),
+            adapter_ids);  // [B, 6*dim]
     //  Split modulation parameters for norm1 and norm2
     auto img_mod_chunks = img_mod_params.chunk(2, -1);
     auto img_mod1 = img_mod_chunks[0];  // [B, 3*dim]
@@ -2119,20 +2357,18 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
     auto new_encoder_hidden_states =
         encoder_hidden_states + txt_gate1 * txt_attn_output;
 
-    // Process image stream - norm2 + MLP
+    // Image/text norm2+MLP are independent — interleave launches for NPU
+    // stream overlap (msprof: MatMul+Gelu are material after AllToAll/FA).
     torch::Tensor img_modulated2, img_gate2;
     std::tie(img_modulated2, img_gate2) =
         img_norm2_->forward(new_hidden_states, img_mod2, modulate_index);
-
-    auto img_mlp_output = img_mlp_->forward(img_modulated2);
-    new_hidden_states = new_hidden_states + img_gate2 * img_mlp_output;
-
-    // Process text stream - norm2 + MLP
     torch::Tensor txt_modulated2, txt_gate2;
     std::tie(txt_modulated2, txt_gate2) =
         txt_norm2_->forward(new_encoder_hidden_states, txt_mod2);
 
+    auto img_mlp_output = img_mlp_->forward(img_modulated2);
     auto txt_mlp_output = txt_mlp_->forward(txt_modulated2);
+    new_hidden_states = new_hidden_states + img_gate2 * img_mlp_output;
     new_encoder_hidden_states =
         new_encoder_hidden_states + txt_gate2 * txt_mlp_output;
 
@@ -2149,11 +2385,13 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
   }
 
   void load_state_dict(const StateDict& state_dict) {
-    img_mod_[1]->as<layer::AddMatmulWeightTransposed>()->load_state_dict(
-        state_dict.get_dict_with_prefix("img_mod.1."));
+    img_mod_[1]
+        ->as<layer::LoRABaseAddMatmulWeightTransposed>()
+        ->load_state_dict(state_dict.get_dict_with_prefix("img_mod.1."));
     img_mlp_->load_state_dict(state_dict.get_dict_with_prefix("img_mlp."));
-    txt_mod_[1]->as<layer::AddMatmulWeightTransposed>()->load_state_dict(
-        state_dict.get_dict_with_prefix("txt_mod.1."));
+    txt_mod_[1]
+        ->as<layer::LoRABaseAddMatmulWeightTransposed>()
+        ->load_state_dict(state_dict.get_dict_with_prefix("txt_mod.1."));
     txt_mlp_->load_state_dict(state_dict.get_dict_with_prefix("txt_mlp."));
     if (use_dit_sp_communication_overlap()) {
       attn_cmo_processor_->load_state_dict(
@@ -2165,11 +2403,13 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
   }
 
   void verify_loaded_weights(const std::string& prefix) {
-    img_mod_[1]->as<layer::AddMatmulWeightTransposed>()->verify_loaded_weights(
-        prefix + "img_mod.1.");
+    img_mod_[1]
+        ->as<layer::LoRABaseAddMatmulWeightTransposed>()
+        ->verify_loaded_weights(prefix + "img_mod.1.");
     img_mlp_->verify_loaded_weights(prefix + "img_mlp.");
-    txt_mod_[1]->as<layer::AddMatmulWeightTransposed>()->verify_loaded_weights(
-        prefix + "txt_mod.1.");
+    txt_mod_[1]
+        ->as<layer::LoRABaseAddMatmulWeightTransposed>()
+        ->verify_loaded_weights(prefix + "txt_mod.1.");
     txt_mlp_->verify_loaded_weights(prefix + "txt_mlp.");
     if (use_dit_sp_communication_overlap()) {
       attn_cmo_processor_->verify_loaded_weights(prefix + "attn.");
@@ -2199,12 +2439,15 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
 
 TORCH_MODULE(QwenImageTransformerBlock);
 
-class QwenImageTransformer2DModelImpl : public torch::nn::Module,
-                                        public xllm::dit::DiTCacheMixin {
+class QwenImageTransformer2DModelImpl final
+    : public torch::nn::Module,
+      public dit::DiTCacheMixin,
+      private dit::SequenceParallelMixin {
  public:
   QwenImageTransformer2DModelImpl(const ModelContext& context,
                                   const ParallelArgs& parallel_args)
-      : options_(context.get_tensor_options()), parallel_args_(parallel_args) {
+      : dit::SequenceParallelMixin(parallel_args.dit_sp_group_),
+        options_(context.get_tensor_options()) {
     quant_args_ = context.get_quant_args();
     auto model_args = context.get_model_args();
     int64_t num_attention_heads = model_args.n_heads();
@@ -2248,7 +2491,7 @@ class QwenImageTransformer2DModelImpl : public torch::nn::Module,
                                     inner_dim,
                                     num_attention_heads,
                                     attention_head_dim,
-                                    parallel_args_,
+                                    parallel_args,
                                     zero_cond_t));
     }
 
@@ -2313,23 +2556,19 @@ class QwenImageTransformer2DModelImpl : public torch::nn::Module,
       modulate_index = torch::Tensor();
     }
 
-    // padding mask for sequence parallel scene
-    auto padded_encoder_hidden_states_mask =
+    torch::Tensor padded_encoder_hidden_states_mask =
         xllm::dit::SequenceParallelPadManager::get_instance().pad_tensor(
             encoder_hidden_states_mask,
             /*tensor_name=*/"encoder_hidden_states_mask",
             /*dim=*/1);
-
-    auto new_encoder_hidden_states =
+    torch::Tensor new_encoder_hidden_states =
         xllm::dit::SequenceParallelPadManager::get_instance().pad_tensor(
             encoder_hidden_states,
             /*tensor_name=*/"encoder_hidden_states",
             /*dim=*/1);
-
     new_hidden_states =
         xllm::dit::SequenceParallelPadManager::get_instance().pad_tensor(
             new_hidden_states, /*tensor_name=*/"hidden_states", /*dim=*/1);
-
     modulate_index =
         xllm::dit::SequenceParallelPadManager::get_instance().pad_tensor(
             modulate_index, /*tensor_name=*/"modulate_index", /*dim=*/1);
@@ -2359,20 +2598,10 @@ class QwenImageTransformer2DModelImpl : public torch::nn::Module,
       block_attention_kwargs["attention_mask"] = joint_attention_mask;
     }
 
-    if (::xllm::ParallelConfig::get_instance().sp_size() > 1) {
-      new_hidden_states = dit::sp_split_sequence(new_hidden_states,
-                                                 /*dim=*/1,
-                                                 parallel_args_.dit_sp_group_);
-      new_encoder_hidden_states =
-          dit::sp_split_sequence(new_encoder_hidden_states,
-                                 /*dim=*/1,
-                                 parallel_args_.dit_sp_group_);
-      if (modulate_index.defined()) {
-        modulate_index = dit::sp_split_sequence(modulate_index,
-                                                /*dim=*/1,
-                                                parallel_args_.dit_sp_group_);
-      }
-    }
+    new_hidden_states = scatter_padded_sequence(new_hidden_states, /*dim=*/1);
+    new_encoder_hidden_states =
+        scatter_padded_sequence(new_encoder_hidden_states, /*dim=*/1);
+    modulate_index = scatter_padded_sequence(modulate_index, /*dim=*/1);
 
     auto image_rot = std::get<0>(image_rotary_emb);
     auto txt_rot = std::get<1>(image_rotary_emb);
@@ -2414,11 +2643,7 @@ class QwenImageTransformer2DModelImpl : public torch::nn::Module,
 
     new_hidden_states = norm_out_->forward(new_hidden_states, temb);
     new_hidden_states = proj_out_->forward(new_hidden_states);
-    if (::xllm::ParallelConfig::get_instance().sp_size() > 1) {
-      new_hidden_states = dit::sp_gather_sequence(
-          new_hidden_states, /*dim=*/1, parallel_args_.dit_sp_group_);
-    }
-    return new_hidden_states;
+    return gather_padded_sequence(new_hidden_states, /*dim=*/1);
   }
 
   void verify_loaded_weights(const std::string& prefix) {
@@ -2469,8 +2694,6 @@ class QwenImageTransformer2DModelImpl : public torch::nn::Module,
   torch::nn::ModuleList transformer_blocks_{nullptr};
   qwenimage::AdaLayerNormContinuous norm_out_{nullptr};
   layer::AddMatmulWeightTransposed proj_out_{nullptr};
-
-  ParallelArgs parallel_args_;
 
   // Cache objects
   bool cache_cond_;

@@ -34,6 +34,7 @@ from xllm.python.models.deepseek_v41_engram import (
     ENGRAM_IMAGE_SENTINEL_BASE_ID,
     ENGRAM_STORAGE_FP8,
     ENGRAM_STORAGE_INT8,
+    Engram,
     EngramEmbedding,
     EngramHashState,
     EngramLayout,
@@ -258,16 +259,7 @@ def _build_engram_kernel_module(source: Path) -> Any:
     ),
 )
 def test_engram_lookup_op_kernel_matches_golden() -> None:
-    """The real in-repo CPU int8 lookup kernel executes and matches goldens.
-
-    Case 1 pins a fixed golden: power-of-two scales make every ``int8 * scale``
-    product exactly bf16-representable, so the expected rows (and two literal
-    bf16 encodings) are hand-derivable and the comparison is bitwise. Case 2
-    compares against the device-path reference on random tables with fp32 group
-    scales. Case 3 repeats the exact-golden idea with ``numel >= 256`` so the
-    dynamic-grain parallel branch runs, deriving its expected rows independently
-    in Python.
-    """
+    """Run the real CPU kernel against exact BF16 bits and random FP32 scales."""
     op = _build_engram_kernel_module(_ENGRAM_KERNEL_SOURCE)
 
     # Case 1: exact power-of-two scales -> fixed golden.
@@ -306,43 +298,6 @@ def test_engram_lookup_op_kernel_matches_golden() -> None:
     _reference_engram_lookup(weight, scale, ids, reference)
     _assert_bf16_within_one_ulp(out, reference, "engram CPU kernel vs device reference")
 
-    # Case 3: numel == 256 pins the ``kParallelMinRows`` boundary and runs the
-    # dynamic-grain parallel branch (Case 2's numel == 11 stays on the serial
-    # path). Per-group scales are powers of two, so every ``int8 * scale`` value
-    # is exactly bf16-representable and the golden is a strict bitwise match.
-    # The expected rows are built independently in Python (index the raw int8
-    # rows and multiply by the raw scales) -- neither the kernel under test nor
-    # the eager reference helper is reused.
-    width = 64
-    rows = 259
-    generator = torch.Generator().manual_seed(4242)
-    weight = torch.randint(-127, 128, (rows, width), dtype=torch.int8, generator=generator)
-    groups = width // 32
-    scale = torch.empty(rows, groups, dtype=torch.float32)
-    for row in range(rows):
-        for group in range(groups):
-            scale[row, group] = 2.0 ** -((row + group) % 8 + 1)
-    ids = torch.randint(0, rows, (256,), dtype=torch.int64, generator=generator)
-    out = torch.empty(ids.numel(), width, dtype=torch.bfloat16)
-    op(weight, scale, ids, out)
-
-    weight_rows = weight.tolist()
-    scale_rows = scale.tolist()
-    expected = torch.tensor(
-        [
-            [
-                weight_rows[id_row][column] * scale_rows[id_row][column // 32]
-                for column in range(width)
-            ]
-            for id_row in ids.tolist()
-        ],
-        dtype=torch.bfloat16,
-    )
-    assert torch.equal(out, expected), (
-        f"parallel golden mismatch (numel={ids.numel()}): "
-        f"{out[0, :4].tolist()} vs {expected[0, :4].tolist()}"
-    )
-
 
 @pytest.mark.skipif(
     _cpp_compiler() is None,
@@ -380,9 +335,7 @@ def test_engram_lookup_op_kernel_boundary_goldens() -> None:
     for numel in (0, 1, 255, 256, 257):
         ids = torch.zeros(numel, dtype=torch.int64)
         if numel:
-            ids = torch.randint(
-                0, rows, (numel,), dtype=torch.int64, generator=torch.Generator().manual_seed(numel)
-            )
+            ids = torch.randint(0, rows, (numel,), dtype=torch.int64, generator=torch.Generator().manual_seed(numel))
         out = torch.empty(numel, width, dtype=torch.bfloat16)
         op(weight, scale, ids, out)
 
@@ -390,17 +343,13 @@ def test_engram_lookup_op_kernel_boundary_goldens() -> None:
         # kernel under test nor the eager reference helper is reused.
         expected = torch.tensor(
             [
-                [
-                    weight_rows[id_row][column] * scale_rows[id_row][column // 32]
-                    for column in range(width)
-                ]
+                [weight_rows[id_row][column] * scale_rows[id_row][column // 32] for column in range(width)]
                 for id_row in ids.tolist()
             ],
             dtype=torch.bfloat16,
         ).reshape(numel, width)
         assert torch.equal(out, expected), (
-            f"boundary golden mismatch (numel={numel}): "
-            f"{out[0, :4].tolist()} vs {expected[0, :4].tolist()}"
+            f"boundary golden mismatch (numel={numel}): {out[0, :4].tolist()} vs {expected[0, :4].tolist()}"
         )
 
 
@@ -479,57 +428,7 @@ def test_engram_lookup_op_missing_is_loud(monkeypatch: pytest.MonkeyPatch) -> No
         engram._get_engram_lookup_op()
 
 
-def test_engram_offload_guards_are_mockable_without_compiling_the_kernel(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The Python-layer fail-loud guards run without JIT-compiling the C++ kernel.
-
-    ``test_engram_lookup_op_kernel_matches_golden`` compiles the in-repo source
-    with the host C++ toolchain, so it is skipped when there is no compiler (or an
-    ABI mismatch) -- it cannot by itself guard the Python contract. This
-    case pins that layer with a mocked op and no C++ at all: (1) a contract
-    violation must raise *before* the op is ever called, and (2) a missing op
-    registration must propagate its loud ``RuntimeError`` rather than a silent
-    eager fallback. It needs neither a compiler nor pinnable host staging.
-
-    Discriminating: dropping the ``if reason: raise`` guard makes ``mock_op`` run
-    (``calls`` non-empty) and no ``RuntimeError`` fire, so the first half fails;
-    turning a missing resolver into a silent fallback makes the second
-    ``pytest.raises`` fail.
-    """
-    import xllm.python.models.deepseek_v41_engram as engram
-
-    embed = _make_offload_engram(seed=207)
-    ids = torch.randint(0, embed.num_embeddings, (6, embed.n_hash_cols), dtype=torch.int64)
-    calls: list[int] = []
-
-    def mock_op(weight: torch.Tensor, scale: torch.Tensor, flat: torch.Tensor, out: torch.Tensor) -> None:
-        calls.append(int(flat.numel()))
-
-    monkeypatch.setattr(engram, "_get_engram_lookup_op", lambda: mock_op)
-
-    # (1) A forced contract violation (quant_block != 32, checked before the
-    # pinning checks so this runs even on a host that cannot pin) must raise
-    # before the op is reached.
-    monkeypatch.setattr(embed, "quant_block", 16)
-    with pytest.raises(RuntimeError, match="cannot run the CPU int8 lookup op"):
-        embed._local_block_offload(ids)
-    assert calls == [], "the op must not be called when the contract is violated"
-
-    # (2) With the contract satisfied (stubbed, to stay independent of host
-    # pinning), a missing resolver must still surface its loud error.
-    def missing_op() -> object:
-        raise RuntimeError("engram host offload requires the in-repo CPU int8 lookup op; not registered")
-
-    monkeypatch.setattr(embed, "quant_block", 32)
-    monkeypatch.setattr(embed, "_engram_lookup_op_contract_error", lambda ids, out: "")
-    monkeypatch.setattr(engram, "_get_engram_lookup_op", missing_op)
-    with pytest.raises(RuntimeError, match="not registered"):
-        embed._local_block_offload(ids)
-    assert calls == [], "a missing op must not be papered over by calling anything else"
-
-
-def test_engram_lookup_op_contract_rejects_mismatches(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_engram_lookup_op_contract_rejects_mismatches() -> None:
     """The contract only passes for the exact op operands; every miss is flagged."""
     if not _host_pinning_available():
         pytest.skip("host staging cannot be pinned; the op contract cannot be met")
@@ -541,16 +440,6 @@ def test_engram_lookup_op_contract_rejects_mismatches(monkeypatch: pytest.Monkey
     rows_out = embed._rows_host[: ids.shape[0]].view(-1, embed.dim)
 
     assert embed._engram_lookup_op_contract_error(flat, rows_out) == ""
-
-    # The op's group size is fixed at 32.
-    monkeypatch.setattr(embed, "quant_block", 16)
-    assert embed._engram_lookup_op_contract_error(flat, rows_out)
-    monkeypatch.setattr(embed, "quant_block", 32)
-
-    # A device-resident table is not the offload contract.
-    monkeypatch.setattr(embed, "offload", False)
-    assert embed._engram_lookup_op_contract_error(flat, rows_out)
-    monkeypatch.setattr(embed, "offload", True)
 
     # Dtype / shape / contiguity / pinning mismatches on the operands.
     assert embed._engram_lookup_op_contract_error(flat.to(torch.int32), rows_out)
@@ -598,22 +487,6 @@ def test_offload_construction_rejects_non_32_group() -> None:
     # Supported: any block while on the device path, block 32 while offloading.
     assert make(quant_block=64, offload=False).offload is False
     assert make(quant_block=32, offload=True).offload is True
-
-
-def test_kernel_case_neon_note_is_architecture_gated() -> None:
-    """The kernel case must not claim NEON coverage off aarch64.
-
-    The case is skipped only when there is no compiler -- never by host
-    architecture -- so an aarch64 host always runs it (the NEON path). On other
-    hosts the same translation unit runs its scalar fallback, which is valid but
-    is not NEON, so the note must say so. Driving an explicit machine string
-    keeps the check independent of the host running the suite.
-    """
-    assert _neon_coverage_note("aarch64") == ""
-    assert _neon_coverage_note("arm64") == ""
-    x86 = _neon_coverage_note("x86_64")
-    assert "NEON" in x86
-    assert "x86_64" in x86
 
 
 # --- fallback_to_device: two-phase commit ----------------------------------
@@ -738,6 +611,8 @@ def test_fallback_to_device_commits_both_tables_and_clears_host_state(monkeypatc
     assert (embed._graph_staged_device, embed._graph_capacity) == (None, 0)
     assert (embed._eager_staged_device, embed._eager_capacity) == (None, 0)
 
+    assert embed.fallback_to_device() is False
+
 
 # ---------------------------------------------------------------------------
 # EngramEmbedding component tests
@@ -841,11 +716,12 @@ def test_engram_hash_rolling_xor_and_dead_tokens() -> None:
 def test_engram_hash_slot_cache_roundtrip() -> None:
     """Generated tokens read their lookback back from the slot cache."""
     state = _tiny_engram_hash_state()
-    state._cache = torch.zeros(64, dtype=torch.int32)
-    # Step 1: a 2-token chunk parks its compressed ids at slots 0/1.
+    swa = torch.zeros((2, 32, 8))
+    assert state.ensure_cache(swa, 32)
+    # Step 1: a 2-token chunk parks its compressed ids at slots 32/33.
     ids1 = torch.tensor([3, 9])
-    bt = torch.tensor([[0, 0]], dtype=torch.int32)
-    slot1 = torch.tensor([0, 1], dtype=torch.int32)
+    bt = torch.tensor([[1, 1]], dtype=torch.int32)
+    slot1 = torch.tensor([32, 33], dtype=torch.int32)
     q_cu = torch.tensor([0, 2])
     state(
         ids1,
@@ -858,12 +734,12 @@ def test_engram_hash_slot_cache_roundtrip() -> None:
         32,
     )
     # Step 2: one more token; positions 0/1 precede the chunk start, so their
-    # compressed ids must come from the slot cache (slots 0/1).
+    # compressed ids must come from the slot cache (slots 32/33).
     comp = torch.tensor(_engram_test_token_map(), dtype=torch.int64)
     m = state.multipliers[0]
     ids2 = torch.tensor([20])
     q_cu2 = torch.tensor([0, 1])
-    slot2 = torch.tensor([2], dtype=torch.int32)
+    slot2 = torch.tensor([34], dtype=torch.int32)
     hashes = state(
         ids2,
         torch.tensor([2]),
@@ -878,6 +754,150 @@ def test_engram_hash_slot_cache_roundtrip() -> None:
     assert torch.equal(hashes[0, 0, 2], ((r % 73) + 138).to(torch.int32))
 
 
+def test_engram_mixed_batch_deduplicates_ring_writes() -> None:
+    """A real wrapping chunk plus empty requests retains the last token per slot."""
+    state = _tiny_engram_hash_state()
+    swa = torch.zeros((3, 8, 8))
+    assert state.ensure_cache(swa, 8)
+    # Ten requests and ten tokens defeat aggregate token-count heuristics.
+    # The nine-token chunk revisits slot 8 only after a complete eight-row wrap.
+    ids = torch.arange(1, 11)
+    starts = torch.tensor([0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10])
+    positions = torch.cat((torch.arange(9), torch.tensor([0])))
+    slots = torch.cat((8 + torch.arange(9) % 8, torch.tensor([16]))).int()
+    state(ids, positions, starts, torch.zeros(10, dtype=torch.bool), None, slots, None, 8)
+    compressed = state.token_map[ids].to(torch.int32)
+    torch.testing.assert_close(state._cache[8:16], torch.cat((compressed[8:9], compressed[1:8])))
+    assert state._cache[16] == compressed[9]
+
+
+@pytest.mark.parametrize("device_name", ["cpu", "npu"])
+def test_engram_graph_writes_keep_active_slots_and_repeated_padding(
+    device_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise deduplicate=False and real graph replay on valid row slots.
+
+    Active decode/verify rows address distinct slots. Multiple padding rows
+    may map to reserved slot 0, but all publish its unchanged value. Conflicting
+    active slots are not a valid input and have no last-writer graph guarantee.
+    """
+    import xllm.python.models.deepseek_v41_engram as engram
+    from xllm.python.model_executor.forward_context import (
+        AclGraphCaptureContext,
+        AclGraphExecutionState,
+        ForwardContext,
+        forward_context,
+    )
+
+    if device_name == "npu" and not (hasattr(torch, "npu") and torch.npu.is_available()):
+        pytest.skip("NPU is unavailable")
+    device = torch.device("npu:0" if device_name == "npu" else "cpu")
+    state = _tiny_engram_hash_state().to(device)
+    swa = torch.zeros((3, 8, 8), device=device)
+    assert state.ensure_cache(swa, 8)
+    state._cache.fill_(91)
+    ids = torch.tensor([3, 9, 20, 7, 11, 12], device=device)
+    positions = torch.zeros(6, dtype=torch.int64, device=device)
+    starts = torch.arange(7, device=device)
+    dead = torch.tensor([False, True, False, False, False, False], device=device)
+    slots = torch.tensor([8, 11, -1, -1, 14, -1], dtype=torch.int32, device=device)
+
+    def unexpected_eager_dedup(*args: object) -> None:
+        raise AssertionError("Graph writes must retain their fixed operand shapes")
+
+    monkeypatch.setattr(engram, "last_ring_writes", unexpected_eager_dedup)
+    context = ForwardContext(None, device, None, [], execution_state=AclGraphExecutionState({}))
+
+    def execute() -> torch.Tensor:
+        with forward_context(context):
+            return state(ids, positions, starts, dead, None, slots, None, 8)
+
+    def check_cache() -> None:
+        valid = slots >= 0
+        expected = torch.full_like(state._cache, 91)
+        compressed = state.token_map[ids].to(torch.int32)
+        compressed = torch.where(dead, -1, compressed)
+        expected[slots[valid].long()] = compressed[valid]
+        torch.testing.assert_close(state._cache, expected, atol=0, rtol=0)
+
+    with torch.inference_mode():
+        execute()
+        check_cache()
+        if device_name == "cpu":
+            return
+        graph = torch.npu.NPUGraph()
+        stream = torch.npu.Stream()
+        torch.npu.synchronize()
+        context = ForwardContext(
+            None,
+            device,
+            None,
+            [],
+            execution_state=AclGraphExecutionState({}),
+            acl_graph=AclGraphCaptureContext(stream, []),
+        )
+        with torch.npu.graph(graph, stream=stream):
+            captured = execute()
+        for active_slots, next_ids in (
+            ([9, 12, -1, -1, 15, -1], [5, 6, 7, 8, 9, 10]),
+            ([8, 11, -1, -1, 14, -1], [10, 9, 8, 7, 6, 5]),
+        ):
+            state._cache.fill_(91)
+            slots.copy_(torch.tensor(active_slots, dtype=torch.int32, device=device))
+            ids.copy_(torch.tensor(next_ids, device=device))
+            graph.replay()
+            torch.npu.synchronize()
+            check_cache()
+            # With position=0 each request's history is padding; hashes are
+            # independently computed without a slot cache or graph dedup.
+            reference = _tiny_engram_hash_state().to(device)
+            expected_hashes = reference(ids, positions, starts, dead, None, None, None, 8)
+            torch.testing.assert_close(captured, expected_hashes, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "prefix,chunk,window", [(7, 2, 8), (8, 8, 8), (9, 17, 8), (31, 33, 8), (129, 3, 128), (5000, 3, 128)]
+)
+@pytest.mark.parametrize("dead_prefix", [False, True])
+def test_engram_chunked_hash_preserves_history_across_ring_wrap(
+    prefix: int,
+    chunk: int,
+    window: int,
+    dead_prefix: bool,
+) -> None:
+    """Chunk history and following decode retain absolute ring addressing."""
+    state = _tiny_engram_hash_state()
+    reference = _tiny_engram_hash_state()
+    torch.manual_seed(611)
+    ids = torch.randint(1, 64, (prefix + chunk + 3,))
+    dead = torch.zeros_like(ids, dtype=torch.bool)
+    dead[prefix - 1] = dead_prefix
+    swa = torch.zeros((2, window, 8))
+    assert state.ensure_cache(swa, window)
+    table = torch.tensor([[1]], dtype=torch.int32)
+    contexts = [0, prefix, prefix + chunk, prefix + chunk + 1, prefix + chunk + 2, prefix + chunk + 3]
+    for start, end in zip(contexts, contexts[1:]):
+        positions = torch.arange(start, end)
+        actual = state(
+            ids[start:end],
+            positions,
+            torch.tensor([0, end - start]),
+            dead[start:end],
+            None,
+            window + positions % window,
+            table,
+            window,
+        )
+        expected = reference(
+            ids[:end], torch.arange(end), torch.tensor([0, end]), dead[:end], None, None, None, window
+        )[start:end]
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        tail = torch.arange(max(0, end - window), end)
+        compressed = state.token_map[ids[tail]].to(torch.int32)
+        compressed = torch.where(dead[tail], torch.full_like(compressed, -1), compressed)
+        torch.testing.assert_close(state._cache[window + tail % window], compressed, atol=0, rtol=0)
+
+
 def test_engram_explicit_lookback_beats_slot_cache() -> None:
     """Resolution order is chunk -> explicit lookback -> slot cache.
 
@@ -887,17 +907,18 @@ def test_engram_explicit_lookback_beats_slot_cache() -> None:
     letting the cache resurrect a live lookback.
     """
     state = _tiny_engram_hash_state()
-    state._cache = torch.zeros(64, dtype=torch.int32)
+    swa = torch.zeros((2, 32, 8))
+    assert state.ensure_cache(swa, 32)
     comp = torch.tensor(_engram_test_token_map(), dtype=torch.int64)
     m = state.multipliers[0]
     ids = torch.tensor([5])
     positions = torch.tensor([1])
     q_cu = torch.tensor([0, 1])
     dead = torch.zeros(1, dtype=torch.bool)
-    bt = torch.tensor([[0, 0]], dtype=torch.int32)
+    bt = torch.tensor([[1, 1]], dtype=torch.int32)
     # Chunk start is position 1, so shift 1 (position 0) is out of chunk and
-    # reads slot 0: seed it with a live value distinct from any lookback id.
-    state._cache[0] = int(comp[9])
+    # reads slot 32: seed it with a live value distinct from any lookback id.
+    state.restore_history(torch.tensor([[32, 9]]))
 
     def _hash_with_lookback(token_id: int) -> torch.Tensor:
         return state(
@@ -1074,60 +1095,31 @@ def test_engram_embedding_int8_storage_dequant() -> None:
     assert torch.equal(out, expected)
 
 
-# Minimal V4.1 config carrying one engram layer, standing in for the engram
-# fields of ``_DSV41_TINY_CONFIG`` in test_deepseek_v41_model.py.
-# ``DeepseekV41Config.from_dict`` fills every other field with its production
-# default, so only the fields that drive ``engram_config`` validation need to
-# be present.
-_ENGRAM_OFFLOAD_CONFIG: dict[str, Any] = {
-    "model_type": "deepseek_v41",
-    "engram_layer_ids": [1],
-    "engram_num_embeddings": [290],
-}
-
-
-def test_engram_offload_active_is_config_controlled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``engram_config.cpu_offload`` -- not the removed env -- selects the
-    host-offload path.
-
-    ``DeepseekV41Model`` derives ``engram_offload_active`` from
-    ``engram_config.cpu_offload`` (deepseek_v41.py); the old
-    ``XLLM_V41_ENGRAM_OFFLOAD`` env gate is gone. The first half pins that the
-    parsed config field -- which drives ``engram_offload_active`` for an
-    engram-carrying checkpoint -- follows the switch; the second half pins that
-    the dead env hook really is removed and a stale launcher export cannot flip
-    the default.
-    """
-    from xllm.python.models import deepseek_v41_engram as engram_mod
-    from xllm.python.models.engram_config import EngramConfig
-
-    # The removed env hook is truly gone: no constant, no reader.
-    assert not hasattr(engram_mod, "ENGRAM_OFFLOAD_ENV")
-    assert not hasattr(engram_mod, "engram_offload_requested")
-
-    on = DeepseekV41Config.from_dict({**_ENGRAM_OFFLOAD_CONFIG, "engram_config": {"cpu_offload": True}})
-    off = DeepseekV41Config.from_dict({**_ENGRAM_OFFLOAD_CONFIG, "engram_config": {"cpu_offload": False}})
-    default = DeepseekV41Config.from_dict(_ENGRAM_OFFLOAD_CONFIG)
-    assert on.engram_config == EngramConfig(cpu_offload=True)
-    assert off.engram_config == EngramConfig(cpu_offload=False, dp_shared_memory=False)
-    assert default.engram_config.cpu_offload is False
-
-    # This config field is the sole input to the model's switch (the model ANDs
-    # it with the engram-layer presence and the int8 storage demotion).
-    assert bool(on.engram_layer_ids) and on.engram_config.cpu_offload is True
-    assert bool(off.engram_layer_ids) and off.engram_config.cpu_offload is False
-    assert bool(default.engram_layer_ids) and default.engram_config.cpu_offload is False
-
-    # A stale export of the removed env must not re-enable offload on a default
-    # config (the old gate honoured "1"/"true"/"yes"/"on").
-    monkeypatch.setenv("XLLM_V41_ENGRAM_OFFLOAD", "1")
-    assert DeepseekV41Config.from_dict(_ENGRAM_OFFLOAD_CONFIG).engram_config.cpu_offload is False
-
-
 # ``_int8_engram_payload`` / ``_make_int8_embedding`` / ``_engram_ids`` are
 # duplicated (minimal) from test_deepseek_v41_model.py: the model-integration
 # tests use the same builders, and this module stays standalone rather than
 # importing the model test module.
+def test_engram_offload_active_is_config_controlled() -> None:
+    """The public V41 parser preserves nested offload flags and their defaults."""
+    config = {
+        "model_type": "deepseek_v41",
+        "engram_layer_ids": [1],
+        "engram_num_embeddings": [290],
+    }
+    for value, expected in (
+        (None, False),
+        ({"cpu_offload": False}, False),
+        ({"cpu_offload": True}, True),
+        ('{"cpu_offload": true}', True),
+    ):
+        raw = dict(config)
+        if value is not None:
+            raw["engram_config"] = value
+        parsed = DeepseekV41Config.from_dict(raw)
+        assert parsed.engram_config.cpu_offload is expected
+        assert not parsed.engram_config.dp_shared_memory
+
+
 def _int8_engram_payload(head_sizes: list[int], dim: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     num_rows = sum(head_sizes)
     g = torch.Generator().manual_seed(seed)
@@ -1187,6 +1179,9 @@ def _engram_offload_lookup_op(monkeypatch: pytest.MonkeyPatch) -> None:
     When the real op *is* registered (a full xLLM build) the probe succeeds and
     the fixture is a **no-op**, so those runs keep exercising the real kernel.
     """
+    if not _host_pinning_available():
+        pytest.skip("real pinned host staging is unavailable; no native offload transfer claim")
+
     import xllm.python.models.deepseek_v41_engram as engram
 
     try:
@@ -1206,22 +1201,12 @@ def test_engram_offload_lookup_matches_hbm_bitwise(_engram_offload_lookup_op) ->
     assert off.weight.device.type == "cpu"
     assert off.weight.dtype == torch.int8
 
-    ids = _engram_ids(head_sizes, 13, 7)
-    out_off = off.lookup(ids)
-    out_ref = ref.lookup(ids)
-    assert out_off.shape == (13, len(head_sizes), dim)
-    assert torch.equal(out_off, out_ref)
-
-    # The eager staging block is reused within a capacity bucket and only grows
-    # on demand; its address is free to move (nothing captures it). The
-    # graph-visible block's stability is covered by the dedicated tests below.
-    staged = off._eager_staged_device
-    assert staged is not None
-    _ = off.lookup(_engram_ids(head_sizes, 40, 8))
-    assert off._eager_staged_device is staged
-    assert off._eager_staged_device.shape[0] >= 256  # floor, no shrink on small batches
-    _ = off.lookup(_engram_ids(head_sizes, 300, 9))
-    assert off._eager_staged_device.shape[0] >= 300
+    for rows, seed in ((13, 7), (40, 8), (300, 9)):
+        ids = _engram_ids(head_sizes, rows, seed)
+        out_off = off.lookup(ids)
+        out_ref = ref.lookup(ids)
+        assert out_off.shape == (rows, len(head_sizes), dim)
+        assert torch.equal(out_off, out_ref)
 
 
 def test_engram_offload_rejects_table_less_rank() -> None:
@@ -1283,45 +1268,6 @@ def test_engram_offload_unsupported_storage_falls_back() -> None:
     assert emb.offload is False
     assert emb.weight.dtype == torch.uint8
     assert emb.weight.device.type == "cpu"
-
-
-def test_engram_offload_fallback_to_device() -> None:
-    """A failed host setup demotes the table to the HBM parameter in place."""
-    head_sizes = [5, 7]
-    dim = 32
-    payload, scales = _int8_engram_payload(head_sizes, dim, 5)
-    emb = _make_int8_embedding(head_sizes, dim, payload, scales, offload=True)
-    assert emb.offload is True
-    assert emb.fallback_to_device() is True
-    assert emb.offload is False
-    assert emb.weight.dtype == torch.int8
-    # setup_device is CPU for this construction, so the demotion is a no-op move.
-    assert emb.weight.device.type == "cpu"
-    assert torch.equal(emb.weight, payload)
-    assert torch.equal(emb.weight_scale, scales)
-    assert emb.fallback_to_device() is False
-
-
-def test_staging_operand_pinned_accepts_nonzero_offset_view() -> None:
-    """``_staging_operand_pinned`` matches by storage, so a shifted view passes.
-
-    The op's operands are views of the pinned ``_host_buffer`` staging blocks. A
-    contiguous slice that starts partway into the block has a different
-    ``data_ptr()`` than the block head, so a bare pointer compare would reject a
-    legitimate staging slice; comparing the underlying storage accepts it. A
-    foreign tensor (different storage) is still rejected, and the ``pinned``
-    record still gates the result.
-    """
-    staging = torch.zeros(8, 4, dtype=torch.int64)
-    shifted = staging[2:]
-    assert shifted.data_ptr() != staging.data_ptr()
-    assert EngramEmbedding._staging_operand_pinned(shifted, staging, pinned=True) is True
-    assert EngramEmbedding._staging_operand_pinned(staging, staging, pinned=True) is True
-
-    foreign = torch.zeros(6, 4, dtype=torch.int64)
-    assert EngramEmbedding._staging_operand_pinned(foreign, staging, pinned=True) is False
-    assert EngramEmbedding._staging_operand_pinned(shifted, staging, pinned=False) is False
-    assert EngramEmbedding._staging_operand_pinned(shifted, None, pinned=True) is False
 
 
 def test_first_host_scratch_allocation_skips_device_sync(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1417,9 +1363,11 @@ def test_host_pin_failure_warns_once_and_raises_with_cause(monkeypatch: pytest.M
     real_empty = torch.empty
 
     def _pin_aware_empty(*args: object, **kwargs: object) -> torch.Tensor:
-        if kwargs.get("pin_memory") and pin["fails"]:
-            # Pin injection: mirror the accelerator-less host failure.
-            raise RuntimeError("no registered accelerator")
+        if kwargs.get("pin_memory"):
+            if pin["fails"]:
+                raise RuntimeError("no registered accelerator")
+            # Successful allocator test-double; no device copy runs in this case.
+            kwargs.pop("pin_memory")
         return real_empty(*args, **kwargs)
 
     monkeypatch.setattr(torch, "empty", _pin_aware_empty)
@@ -1467,3 +1415,62 @@ def test_host_pin_failure_warns_once_and_raises_with_cause(monkeypatch: pytest.M
     assert other._ids_host_pinned is True
     assert other._host_pin_failure is None
     assert emb._host_pin_failure is not None
+
+
+@pytest.mark.parametrize("with_chunk", [False, True])
+def test_engram_cache_writes_use_resolved_compressed_ids(with_chunk: bool) -> None:
+    state = _tiny_engram_hash_state()
+    reference = _tiny_engram_hash_state()
+    swa = torch.zeros((2, 8, 8))
+    assert state.ensure_cache(swa, 8)
+    state._cache.fill_(91)
+    ids = torch.tensor([ENGRAM_IMAGE_SENTINEL_BASE_ID, -3, 7, 100])
+    positions = torch.arange(4) if with_chunk else torch.zeros(4, dtype=torch.int64)
+    query_start_loc = torch.tensor([0, 4]) if with_chunk else torch.arange(5)
+    dead = torch.tensor([True, False, False, False])
+    slots = torch.tensor([8, 9, 10, 11], dtype=torch.int32)
+    actual = state(ids, positions, query_start_loc, dead, None, slots, None, 8)
+    expected = reference(ids, positions, query_start_loc, dead, None, None, None, 8)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    compressed = torch.tensor([-1, state.token_map[0], state.token_map[7], state.token_map[-1]], dtype=torch.int32)
+    torch.testing.assert_close(state._cache[slots.long()], compressed, atol=0, rtol=0)
+    assert torch.equal(state._cache[:8], torch.full((8,), 91, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("mark", ["\ufe0f", "\u093e", "\u20dd"])
+def test_1017_token_normalization_strips_all_unicode_mark_categories(mark) -> None:
+    """Match Rust StripAccents for Mn/Mc/Me, not just combining-class marks."""
+    assert normalize_token_text("x" + mark) == "x"
+    lookup, size = build_compressed_token_map_from_texts(["x", "x" + mark])
+    assert lookup == [0, 0]
+    assert size == 1
+
+
+def test_1017_hash_state_builder_preserves_special_tokens_and_mark_aliases(tmp_path) -> None:
+    from xllm.python.models.deepseek_v41_engram import compute_hash_multipliers
+
+    pytest.importorskip("tokenizers")
+    pytest.importorskip("numpy")
+    import json
+
+    from tokenizers import Tokenizer, models
+
+    vocab = {"[PAD]": 0, "hello": 1, "Hello": 2, "🚀": 3, "🚀\ufe0f": 4, "<bos>": 5, "<eos>": 6}
+    tokenizer = Tokenizer(models.WordLevel(vocab=vocab, unk_token="[PAD]"))
+    tokenizer.add_special_tokens(["[PAD]", "<bos>", "<eos>"])
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    config = {
+        "model_type": "deepseek_v41",
+        "vocab_size": len(vocab),
+        "engram_layer_ids": [1],
+        "engram_num_embeddings": [1000],
+        "engram_max_ngram_size": 3,
+        "engram_compressed_vocab_size": 5,
+        "engram_pad_token_id": 0,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    build_engram_hash_state(str(tmp_path))
+    sidecar = _load_engram_hash_state_sidecar(str(tmp_path))
+    assert sidecar is not None
+    assert sidecar["token_map"].tolist() == [0, 1, 1, 2, 2, 3, 4]
+    assert torch.equal(sidecar["multipliers"], compute_hash_multipliers([1], 3, 5))

@@ -36,11 +36,22 @@ void UnifiedPolicy::drain_request_queue(
     SchedulerState& state,
     folly::MPMCQueue<std::shared_ptr<Request>>& request_queue) {
   std::shared_ptr<Request> request;
-  while (request_queue.read(request)) {
+  for (size_t index = 0;
+       index < state.ingress_request_count && request_queue.read(request);
+       ++index) {
     CHECK(request);
+    if (state.reject_queued_request && state.reject_queued_request(request)) {
+      continue;
+    }
+    if (request->finished() || request->cancelled()) {
+      // prepare_batch collects terminal requests before policy requeue.
+      state.running_requests.emplace_back(std::move(request));
+      continue;
+    }
     if (!state.enable_prefix_cache) {
       request->expand_sequences(/*force=*/false);
     }
+    track_dp_request(request, state);
     state.unified_queue.push_back(request);
   }
 }
@@ -67,6 +78,12 @@ void UnifiedPolicy::schedule(SchedulerState& state,
 
   // Allocate prefix cache ahead for all requests.
   for (auto& request : state.unified_queue) {
+    if (request->finished() || request->cancelled()) {
+      continue;
+    }
+    if (!bind_prefill_dp(request, state)) {
+      continue;
+    }
     auto& sequence = request->sequences()[0];
     allocate_shared_blocks_for(sequence.get(), state);
   }
@@ -113,11 +130,16 @@ void UnifiedPolicy::schedule_from_unified_queue(
     }
 
     if (request->finished() || request->cancelled()) {
+      remove_dp_request(request, state);
       clear_mtp_bootstrap(request.get(), state);
       state.kv_cache_manager->deallocate(request.get());
       finished.emplace_back(request);
       unified.pop_front();
       continue;
+    }
+
+    if (!bind_prefill_dp(request, state)) {
+      break;
     }
 
     const size_t num_sequences = request->sequences().size();
@@ -274,8 +296,13 @@ void UnifiedPolicy::schedule_from_unified_queue(
 
     if (!blocks_exhausted && !budget_exhausted) {
       unified.pop_front();
+      request->record_first_batched_time();
       request->record_num_prefix_cache_tokens();
+      if (!candidate_sequences.empty()) {
+        request->mark_first_scheduled(state.scheduled_timestamp);
+      }
       state.running_requests.emplace_back(request);
+      mark_dp_running(request, state);
       state.running_sequences.insert(state.running_sequences.end(),
                                      candidate_sequences.begin(),
                                      candidate_sequences.end());
@@ -299,6 +326,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
                    << " is too long, please set a larger "
                       "max_tokens value via --max_tokens_per_batch.";
         unified.pop_front();
+        remove_dp_request(request, state);
         clear_mtp_bootstrap(request.get(), state);
         state.kv_cache_manager->deallocate(request.get());
         state.response_processor->process_failed_request(
@@ -328,6 +356,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
           preempt_iterator--;
           unified.erase(prev);
           request_to_preempt->set_preempted();
+          mark_dp_waiting(request_to_preempt, state);
           preempted_request_vec.push_back(request_to_preempt);
           find_preempt = true;
           break;
@@ -345,14 +374,14 @@ void UnifiedPolicy::schedule_from_unified_queue(
     // No enough memory to preempt.
     if (candidate_sequences.empty() && state.running_sequences.empty()) {
       if (state.kv_cache_manager->has_pending_async_block_release()) {
-        VLOG(1) << "[HostCache][AdmissionDeferred] request="
-                << request->request_id()
+        VLOG(1) << "[AdmissionDeferred] request=" << request->request_id()
                 << " waiting for asynchronous block release";
       } else {
         LOG(ERROR)
             << "Request prompt is too long, no enough memory to schedule "
             << "a single sequence.";
         unified.pop_front();
+        remove_dp_request(request, state);
         clear_mtp_bootstrap(request.get(), state);
         state.kv_cache_manager->deallocate(request.get());
         state.response_processor->process_failed_request(

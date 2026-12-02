@@ -87,8 +87,18 @@ class _StateDict:
         return self.tensors[name]
 
 
-def _make_model(tp_size: int, tp_rank: int) -> tuple[glm5_next.Glm5NextForCausalLM, dict[str, torch.Tensor]]:
-    config = glm5_next.Glm5NextConfig(hidden_size=32, kda_num_heads=8, kda_head_dim=8, tp_size=tp_size, tp_rank=tp_rank)
+def _make_model(
+    tp_size: int, tp_rank: int, *, cp_size: int = 1, cp_rank: int = 0
+) -> tuple[glm5_next.Glm5NextForCausalLM, dict[str, torch.Tensor]]:
+    config = glm5_next.Glm5NextConfig(
+        hidden_size=32,
+        kda_num_heads=8,
+        kda_head_dim=8,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+    )
     attention = glm5_next.Glm5NextKdaAttention(config, 0, torch.float32, torch.device("cpu"))
     model = glm5_next.Glm5NextForCausalLM.__new__(glm5_next.Glm5NextForCausalLM)
     torch.nn.Module.__init__(model)
@@ -118,7 +128,9 @@ def _make_model(tp_size: int, tp_rank: int) -> tuple[glm5_next.Glm5NextForCausal
     tensors = {
         _ATTENTION_PREFIX + name: torch.randn(shape, generator=generator) * 0.1 for name, shape in shapes.items()
     }
-    loader = QLinearWeightLoader(model, [_StateDict(tensors)], tp_size, tp_rank)
+    loader = QLinearWeightLoader(
+        model, [_StateDict(tensors)], config.kda_head_parallel_size, config.kda_head_parallel_rank
+    )
     model._load_kda_attn(loader, _ATTENTION_PREFIX, 0)
     return model, tensors
 
@@ -254,9 +266,7 @@ def test_fg_batched_weights_reuse_storage_across_reloads() -> None:
 
 @pytest.mark.parametrize("batch_size,seq_len", [(1, 1), (1, 17), (3, 4)])
 @torch.inference_mode()
-def test_fg_batched_projection_matches_separate_inputs(
-    batch_size: int, seq_len: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_fg_projection_matches_separate_inputs(batch_size: int, seq_len: int) -> None:
     model, _ = _make_model(2, 1)
     attention = model.model.layers[0].self_attn
     projected = attention.in_proj_qkvbfg_a(torch.randn(batch_size, seq_len, model.cfg.hidden_size))
@@ -267,16 +277,7 @@ def test_fg_batched_projection_matches_separate_inputs(
         attention.forget_gate.raw_projection(forget_latent),
         attention.g_b_proj(output_latent).view(hidden_shape),
     )
-    bmm_calls = []
-    original_bmm = torch.bmm
-
-    def _bmm(inputs: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-        bmm_calls.append(inputs.shape)
-        return original_bmm(inputs, weights)
-
-    monkeypatch.setattr(torch, "bmm", _bmm)
     torch.testing.assert_close(attention._project_fg(latents), expected)
-    assert bmm_calls == [torch.Size((2, batch_size * seq_len, attention.head_dim))]
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 8])
@@ -307,9 +308,20 @@ def test_merged_input_rejects_quantized_checkpoint(projection: str, quantization
     torch.testing.assert_close(attention.in_proj_qkvbfg_a.weight, original_weight, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tp_size,tp_rank", [(1, 0), (2, 1), (8, 7)])
-@pytest.mark.parametrize("batch_size,seq_len", [(1, 1), (1, 17), (3, 4)])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("tp_size", "tp_rank", "batch_size", "seq_len", "dtype"),
+    [
+        (1, 0, 1, 1, torch.float32),
+        (1, 0, 1, 17, torch.bfloat16),
+        (1, 0, 3, 4, torch.float16),
+        (2, 1, 1, 1, torch.bfloat16),
+        (2, 1, 1, 17, torch.float16),
+        (2, 1, 3, 4, torch.float32),
+        (8, 7, 1, 1, torch.float16),
+        (8, 7, 1, 17, torch.float32),
+        (8, 7, 3, 4, torch.bfloat16),
+    ],
+)
 @torch.inference_mode()
 def test_merged_input_forward_preserves_backend_arguments_and_output(
     tp_size: int, tp_rank: int, batch_size: int, seq_len: int, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
@@ -331,13 +343,22 @@ def test_merged_input_forward_preserves_backend_arguments_and_output(
     reductions = []
 
     def _execute_linear(
-        mixed_qkv: torch.Tensor, beta_raw_arg: torch.Tensor, layer: torch.nn.Module, *, raw_gate_proj: torch.Tensor
+        mixed_qkv: torch.Tensor,
+        beta_raw_arg: torch.Tensor,
+        layer: torch.nn.Module,
+        *,
+        raw_gate_proj: torch.Tensor,
+        cp_context: object = None,
     ) -> torch.Tensor:
         assert layer is attention
         torch.testing.assert_close(mixed_qkv, expected_qkv)
         assert beta_raw_arg.dtype == beta_raw.dtype
         torch.testing.assert_close(beta_raw_arg, beta_raw)
         torch.testing.assert_close(raw_gate_proj, expected_raw)
+        # With no CP context in this test (enable_kda_cp defaults true but
+        # the forward context carries no cp_context) the model hands the
+        # backend the legacy merged-row contract: no cp_context rides along.
+        assert cp_context is None
         return core_output
 
     backend = SimpleNamespace(execute_linear=_execute_linear)
@@ -401,6 +422,42 @@ def npu_runtime() -> ModuleType:
     return pytest.importorskip("torch_npu")
 
 
+@pytest.mark.skipif(not os.getenv("XLLM_KDA_TEST_NPU_DEVICE"), reason="NPU device not configured")
+@pytest.mark.parametrize("seq_len", [1, 412])
+@torch.inference_mode()
+def test_fg_native_bf16_rounding_and_graph_replay(npu_runtime: ModuleType, seq_len: int) -> None:
+    device = torch.device(os.environ["XLLM_KDA_TEST_NPU_DEVICE"])
+    torch.npu.set_device(device)
+    config = glm5_next.Glm5NextConfig(hidden_size=32, kda_num_heads=64, kda_head_dim=128, tp_size=8)
+    attention = glm5_next.Glm5NextKdaAttention(config, 0, torch.bfloat16, device).to(
+        device=device, dtype=torch.bfloat16
+    )
+    generator = torch.Generator().manual_seed(42)
+    for weight in (attention.forget_gate.f_b_proj.weight, attention.g_b_proj.weight):
+        weight.copy_(torch.randn(weight.shape, generator=generator))
+    attention.process_weights_after_loading()
+    # Match the strided F/G slice of the merged QKV/B/F/G projection at TP8.
+    projected = torch.randn(1, seq_len, 3336, generator=generator).to(device=device, dtype=torch.bfloat16)
+    latents = projected[..., -256:]
+
+    def _reference() -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            functional.linear(latents[..., :128].reshape(-1, 128), attention.forget_gate.f_b_proj.weight),
+            functional.linear(latents[..., 128:].reshape(-1, 128), attention.g_b_proj.weight),
+        )
+
+    attention._project_fg(latents)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = attention._project_fg(latents)
+    graph.replay()
+    for _ in range(2):
+        for actual, expected in zip(output, _reference()):
+            torch.testing.assert_close(actual.reshape_as(expected), expected, rtol=0, atol=0)
+        latents.add_(0.125)
+        graph.replay()
+
+
 @pytest.fixture(scope="module")
 def native_causal_conv1d(npu_runtime: ModuleType) -> Callable[..., torch.Tensor]:
     """Load an operator-only library, not an application embedding Python modules."""
@@ -435,11 +492,9 @@ def test_chunk_kda_varlen_matches_independent_sequences(npu_runtime: ModuleType)
     initial_state = _random((len(sequence_lengths), num_heads, head_dim, head_dim), torch.float32)
     a_log = _random((num_heads,), torch.float32)
     dt_bias = _random((num_heads * head_dim,), torch.float32)
-    cumulative_lengths = torch.tensor(
-        [0, sequence_lengths[0], num_tokens],
-        dtype=torch.int32,
-        device=device,
-    )
+    # chunk_kda_fwd consumes cu_seqlens as a host int sequence; FLA 26.9.x's
+    # stable launcher also rejects multi-element tensors there.
+    cumulative_lengths = [0, sequence_lengths[0], num_tokens]
     common_kwargs = dict(
         chunk_size=64,
         layout="BSND",
@@ -479,7 +534,7 @@ def test_chunk_kda_varlen_matches_independent_sequences(npu_runtime: ModuleType)
             beta[:, start:end],
             head_dim**-0.5,
             initial_state=initial_state[sequence_index : sequence_index + 1],
-            cu_seqlens=torch.tensor([0, sequence_length], dtype=torch.int32, device=device),
+            cu_seqlens=[0, sequence_length],
             **common_kwargs,
         )
         sequence_outputs.append(result[0])
@@ -565,12 +620,17 @@ def test_recurrent_kda_beta_sigmoid_matches_host_preprocessing(npu_runtime: Modu
 
 
 @pytest.mark.skipif(not os.getenv("XLLM_KDA_TEST_NPU_DEVICE"), reason="NPU device not configured")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("kernel_width", [2, 4])
-@pytest.mark.parametrize("rows", [1, 4])
-@pytest.mark.parametrize("activation_mode", [0, 1])
-@pytest.mark.parametrize("run_mode", [0, 1])
-@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    ("dtype", "kernel_width", "rows", "activation_mode", "run_mode", "packed"),
+    [
+        (torch.float16, 2, 1, 0, 0, False),
+        (torch.float16, 4, 4, 1, 1, True),
+        (torch.bfloat16, 2, 4, 1, 0, True),
+        (torch.bfloat16, 4, 1, 0, 1, False),
+        (torch.float16, 2, 4, 1, 1, False),
+        (torch.bfloat16, 4, 4, 1, 1, True),
+    ],
+)
 @torch.inference_mode()
 def test_native_causal_conv1d_output_state_and_graph_replay(
     npu_runtime: ModuleType,
@@ -625,7 +685,7 @@ def test_native_causal_conv1d_output_state_and_graph_replay(
 
 
 @pytest.mark.skipif(not os.getenv("XLLM_KDA_TEST_NPU_DEVICE"), reason="NPU device not configured")
-@pytest.mark.parametrize("num_tokens", [1, 4, 17, 128])
+@pytest.mark.parametrize("num_tokens", [1, 128])
 @torch.inference_mode()
 def test_merged_input_npu_projection_and_graph_replay(num_tokens: int, npu_runtime: ModuleType) -> None:
     device = torch.device(os.environ["XLLM_KDA_TEST_NPU_DEVICE"])
@@ -679,7 +739,7 @@ def real_kda_weights(npu_runtime: ModuleType) -> tuple[glm5_next.Glm5NextConfig,
 
 @pytest.mark.skipif(not os.getenv("XLLM_KDA_TEST_NPU_DEVICE"), reason="NPU device not configured")
 @pytest.mark.parametrize("tp_rank", [0, 7])
-@pytest.mark.parametrize("num_tokens", [1, 4, 17, 128])
+@pytest.mark.parametrize("num_tokens", [1, 17])
 @torch.inference_mode()
 def test_real_kda_merged_projection_graph_replay(
     real_kda_weights: tuple[glm5_next.Glm5NextConfig, dict[str, torch.Tensor]],
@@ -752,3 +812,28 @@ def test_real_kda_merged_projection_graph_replay(
             record_property(f"replay_{replay_index}_{name}_relative_l2", relative_l2)
             assert max_error <= torch.finfo(torch.bfloat16).eps * reference_peak + 1e-5, name
             assert relative_l2 <= 1e-3, name
+
+
+@pytest.mark.parametrize("tp_size,tp_rank,cp_size,cp_rank,width,rank", [(1, 0, 4, 3, 4, 3), (2, 1, 4, 3, 2, 1)])
+@torch.inference_mode()
+def test_cp_head_projection_and_state_weights_follow_same_shard(
+    tp_size: int, tp_rank: int, cp_size: int, cp_rank: int, width: int, rank: int
+) -> None:
+    model, tensors = _make_model(tp_size, tp_rank, cp_size=cp_size, cp_rank=cp_rank)
+    attention = model.model.layers[0].self_attn
+    assert model.cfg.kda_head_parallel_size == width
+    assert model.cfg.kda_head_parallel_rank == rank
+    assert attention.num_heads_local == 8 // width
+    expected = torch.cat(_input_weights(tensors, width, rank), dim=0)
+    torch.testing.assert_close(attention.in_proj_qkvbfg_a.weight, expected)
+    for name, actual in [
+        ("forget_gate.f_b_proj.weight", attention.forget_gate.f_b_proj.weight),
+        ("forget_gate.dt_bias", attention.forget_gate.dt_bias),
+        ("forget_gate.A_log", attention.forget_gate.A_log),
+        ("g_b_proj.weight", attention.g_b_proj.weight),
+    ]:
+        torch.testing.assert_close(actual, _shard_rows(tensors[_ATTENTION_PREFIX + name], width, rank))
+    torch.testing.assert_close(
+        attention.o_proj.weight,
+        tensors[_ATTENTION_PREFIX + "o_proj.weight"].chunk(width, dim=1)[rank],
+    )

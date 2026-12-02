@@ -22,6 +22,7 @@ cc_library(
     sleepable_allocator.h
     batch_memcpy.h
     layer_synchronizer.h
+    mlu/mlu_model_cp.h
     $<$<BOOL:${USE_MLU}>:mlu/mlu_batch_memcpy.h>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_host_memory.h>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_layer_synchronizer.h>
@@ -33,6 +34,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:musa/musa_host_memory.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_utils.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.h>
     $<$<BOOL:${USE_CUDA}>:cuda_profiler.h>
     $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:torch_profiler.h>
     $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MUSA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>>:numa_utils.h>
@@ -47,6 +49,7 @@ cc_library(
     sleepable_allocator.cpp
     batch_memcpy.cpp
     layer_synchronizer.cpp
+    $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.cpp>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_batch_memcpy.cpp>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_host_memory.cpp>
     $<$<BOOL:${USE_MLU}>:mlu/mlu_layer_synchronizer.cpp>

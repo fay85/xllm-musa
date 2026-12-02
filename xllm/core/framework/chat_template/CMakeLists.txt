@@ -8,6 +8,7 @@ cc_library (
     chat_template.h
     deepseek_v4_thinking_mode.h
     thinking_mode_resolver.h
+    tool_call_arguments.h
   DEPS
     :tokenizer
     nlohmann_json::nlohmann_json
@@ -60,6 +61,20 @@ cc_library (
 
 cc_library (
   NAME
+    kimi_k3_cpp_template
+  HDRS
+    kimi_k3_cpp_template.h
+  SRCS
+    kimi_k3_cpp_template.cpp
+  DEPS
+    :chat_template_base
+    :tokenizer
+    nlohmann_json::nlohmann_json
+    glog::glog
+)
+
+cc_library (
+  NAME
     deepseek_v41_cpp_template
   HDRS
     deepseek_v41_cpp_template.h
@@ -85,6 +100,7 @@ cc_library (
     :jinja_chat_template
     :deepseek_v32_cpp_template
     :deepseek_v4_cpp_template
+    :kimi_k3_cpp_template
     :deepseek_v41_cpp_template
     nlohmann_json::nlohmann_json
     glog::glog

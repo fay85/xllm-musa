@@ -24,7 +24,6 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <random>
 #include <string>
@@ -38,6 +37,8 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/rec_config.h"
+#include "core/framework/constraint/builtin_json_machine.h"
+#include "core/framework/constraint/xgrammar_machine.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_visitor.h"
@@ -256,9 +257,33 @@ Sequence::Sequence(size_t index,
     sequence_params_.request_failure_state =
         std::make_shared<RequestFailureState>();
   }
-  if (sequence_params_.json_object_grammar != nullptr) {
-    json_object_state_ = sequence_params_.json_object_grammar->initial_state(
-        sequence_params_.json_reasoning_enabled);
+  constraint_machine_ =
+      sequence_params_.constraint_machine != nullptr
+          ? sequence_params_.constraint_machine
+          : wrap_builtin_machine(sequence_params_.json_object_grammar);
+  if (constraint_machine_ != nullptr &&
+      dynamic_cast<const BuiltinJsonConstraintMachine*>(
+          constraint_machine_.get()) != nullptr) {
+    // Only the builtin machine produces a JsonObjectGrammarState payload; the
+    // xgrammar machine's state lives in xgrammar_state_ below, and asking it
+    // for a JsonObjectGrammarState would trip the payload-type CHECK.
+    json_object_state_ =
+        constraint_machine_
+            ->initial_state(sequence_params_.json_reasoning_enabled)
+            .shared<JsonObjectGrammarState>();
+  }
+  if (sequence_params_.xgrammar_constraint != nullptr) {
+    // Pass the machine's cached grammar id so constructing the per-sequence
+    // matcher does not re-serialize the grammar on every new sequence. Use
+    // the interface, not a dynamic_cast (whose typeinfo is absent in
+    // non-XGrammar builds). The machine must exist: the factory CHECKs that
+    // a compiled xgrammar constraint always comes with one, so a null here
+    // is a wiring error that must fail loudly, not dereference.
+    CHECK(constraint_machine_ != nullptr)
+        << "an xgrammar constraint requires its state machine";
+    xgrammar_state_ =
+        std::make_unique<XGrammarState>(*sequence_params_.xgrammar_constraint,
+                                        constraint_machine_->grammar_id());
   }
   if (is_onerec_model()) {
     init_onerec_sequence(prompt_token_ids, std::move(input_embedding));
@@ -327,13 +352,12 @@ Sequence::Sequence(const Sequence& other, size_t index)
       host_kv_state_(other.host_kv_state_),
       effective_restore_tokens_(other.effective_restore_tokens_),
       host_cache_copy_units_(other.host_cache_copy_units_),
-      last_confirmed_cached_tokens_num_(
-          other.last_confirmed_cached_tokens_num_),
       accepted_length_(other.accepted_length_),
       latest_generate_time_(other.latest_generate_time_),
       time_to_first_token_latency_seconds_(
           other.time_to_first_token_latency_seconds_),
       is_first_token_(other.is_first_token_),
+      is_engram_history_restored_(other.is_engram_history_restored_),
       is_cache_block_for_prefill_(other.is_cache_block_for_prefill_),
       sequence_params_(other.sequence_params_),
       decoder_(other.decoder_),
@@ -349,13 +373,17 @@ Sequence::Sequence(const Sequence& other, size_t index)
       token_to_count_map_(other.token_to_count_map_),
       num_prompt_tokens_(other.num_prompt_tokens_),
       block_hashes_by_stride_(other.block_hashes_by_stride_),
-      hash_block_size_(other.hash_block_size_),
       hash_type_(other.hash_type_),
-      linear_state_hashes_(other.linear_state_hashes_),
-      linear_hash_stride_(other.linear_hash_stride_),
+      linear_prefix_checkpoint_(other.linear_prefix_checkpoint_),
       onerec_state_(other.onerec_state_),
-      json_object_state_(other.json_object_state_),
+      // Beam candidates diverge: copy the matcher state, never share it.
+      json_object_state_(other.json_object_state_ == nullptr
+                             ? nullptr
+                             : std::make_shared<JsonObjectGrammarState>(
+                                   *other.json_object_state_)),
+      constraint_machine_(other.constraint_machine_),
       volatile_num_prompt_tokens_(other.volatile_num_prompt_tokens_),
+      cache_allocation_mode_(other.cache_allocation_mode_),
       finished_(other.finished_),
       finish_status_invalidated_(other.finish_status_invalidated_),
       finish_reason_(other.finish_reason_),
@@ -411,11 +439,12 @@ void Sequence::record_first_token(const Token& token) {
 
 bool Sequence::try_commit_json_object_token(int32_t token_id,
                                             int64_t token_offset) {
-  if (!json_object_state_.has_value() || token_id < 0) {
+  if (json_object_state_ == nullptr || token_id < 0) {
     return true;
   }
-  if (json_object_state_->can_accept_token(token_id)) {
-    CHECK(json_object_state_->accept_token(token_id));
+  ConstraintState live(json_object_state_, constraint_machine_);
+  if (constraint_machine_->can_accept(live, token_id)) {
+    CHECK(constraint_machine_->advance(live, token_id, HaltPolicy::IGNORE));
     return true;
   }
 
@@ -452,26 +481,82 @@ bool Sequence::try_commit_json_object_token(int32_t token_id,
 
 bool Sequence::restore_json_object_state(
     const JsonObjectGrammarSnapshot& snapshot) {
-  if (!json_object_state_.has_value()) {
+  if (json_object_state_ == nullptr) {
     return true;
   }
   const JsonObjectGrammar* grammar = json_object_state_->grammar();
+  // Every failure branch clears the live state first: a failed sequence must
+  // not keep handing its stale matcher out through json_constraint_state()
+  // while the request is being torn down.
+  const auto fail_restore = [&](const std::string& detail,
+                                const std::string& status) {
+    json_object_state_.reset();
+    LOG(ERROR) << detail << ": request_id=" << request_id()
+               << ", sequence_index=" << index_;
+    fail(Status(StatusCode::UNKNOWN, status));
+    return false;
+  };
   if (grammar == nullptr) {
-    fail(Status(StatusCode::UNKNOWN,
-                "cannot restore an uninitialized json_object grammar state"));
-    return false;
+    return fail_restore("cannot restore an uninitialized json_object grammar",
+                        "cannot restore an uninitialized json_object grammar "
+                        "state");
   }
-  JsonObjectGrammarState restored_state = grammar->restore_state(snapshot);
-  if (!restored_state.is_valid()) {
-    LOG(ERROR) << "JSON grammar replay failed during beam state restoration: "
-               << "request_id=" << request_id() << ", sequence_index=" << index_
-               << ", committed_tokens=" << snapshot.token_ids.size();
-    fail(Status(StatusCode::UNKNOWN,
-                "beam candidate violates json_object grammar"));
-    return false;
+  // A disabled snapshot legitimately means unconstrained, regardless of
+  // backend - do not judge it by the restored state's validity.
+  if (!snapshot.enabled) {
+    json_object_state_.reset();
+    return true;
+  }
+  // An enabled snapshot that restores to nothing is a real failure (the typed
+  // extraction would otherwise trip the payload-type CHECK or a null deref).
+  ConstraintState restored =
+      constraint_machine_->restore(to_constraint_snapshot(snapshot));
+  if (!restored.initialized()) {
+    return fail_restore("JSON grammar restore returned an empty state",
+                        "json_object grammar restore failed");
+  }
+  std::shared_ptr<JsonObjectGrammarState> restored_state =
+      restored.shared<JsonObjectGrammarState>();
+  if (!restored_state->is_valid()) {
+    return fail_restore(
+        "JSON grammar replay failed during beam state restoration "
+        "(committed_tokens=" +
+            std::to_string(snapshot.token_ids.size()) + ")",
+        "beam candidate violates json_object grammar");
+  }
+  // The machine must wrap the same compiled grammar as the live state;
+  // divergence would silently mix vocabularies across the restore. A
+  // divergence is a data or wiring error, but it must fail the request
+  // through the Status path like the other restore failures instead of
+  // aborting the whole engine with a CHECK.
+  if (restored_state->grammar() != grammar) {
+    return fail_restore("JSON grammar restore diverged from the live grammar",
+                        "json_object grammar restore diverged");
   }
   json_object_state_ = std::move(restored_state);
   return true;
+}
+
+void Sequence::prepare_mrope_text_suffix() {
+  CHECK_EQ(num_generated_tokens(), 0u);
+  CHECK_GT(kv_cache_tokens_num(), 0u);
+  CHECK(mm_data_.hold<MMItemVec>());
+  const size_t cached_tokens = kv_cache_tokens_num();
+  for (const MMDataItem& item : mm_data_.items<MMItemVec>()) {
+    const auto& span = item.state().token_pos();
+    CHECK_GE(span.offset, 0);
+    CHECK_GT(span.length, 0);
+    CHECK_LE(static_cast<size_t>(span.offset) + span.length, cached_tokens);
+  }
+  // BatchInputBuilder slices [cached_tokens, num_tokens). Earlier positions
+  // are never forwarded: the cached media cannot be recomputed without pixels.
+  // Keep the existing full-prompt cache shape so PreparedForwardInput can use
+  // its normal staged slicing and commit path without invoking a generator.
+  set_mrope_positions(
+      torch::arange(mrope_position_delta_,
+                    mrope_position_delta_ + static_cast<int64_t>(num_tokens_),
+                    torch::kInt32)
+          .expand({3, -1}));
 }
 
 void Sequence::append_token(const Token& token) {
@@ -486,6 +571,15 @@ void Sequence::append_token(const Token& token) {
 
   const int32_t token_id = static_cast<int32_t>(token.id);
   if (!try_commit_json_object_token(token_id, /*token_offset=*/-1)) {
+    return;
+  }
+  if (xgrammar_state_ != nullptr && token_id >= 0 &&
+      !xgrammar_state_->accept_token(token_id)) {
+    LOG(ERROR) << "XGrammar token commit failed: request_id=" << request_id()
+               << ", sequence_index=" << index_ << ", token_id=" << token_id;
+    fail(Status(StatusCode::UNKNOWN,
+                "Generated token violates XGrammar constraint, token_id=" +
+                    std::to_string(token_id)));
     return;
   }
 
@@ -509,9 +603,10 @@ void Sequence::append_token(const Token& token) {
     return;
   }
 
-  set_last_confirmed_cached_tokens_num(cur_idx);
-
   // A real token was committed (overlap-fake placeholders returned above).
+  if (counts_as_generated_event(token_id)) {
+    sequence_params_.request_timing->note_generated_token();
+  }
   ++generated_tokens_since_latency_;
   if (need_unique_tokens_) {
     token_to_count_map_[token_id]++;
@@ -545,6 +640,21 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
                                     static_cast<int64_t>(token_offset))) {
     return;
   }
+  // Mirror the json commit on the xgrammar matcher: the worker advances only
+  // its forked copy, so the live matcher must be advanced here exactly once
+  // (symmetric with append_token's xgrammar accept_token).
+  if (xgrammar_state_ != nullptr && token_id >= 0 &&
+      !xgrammar_state_->accept_token(token_id)) {
+    LOG(ERROR) << "XGrammar overlap commit failed: request_id=" << request_id()
+               << ", sequence_index=" << index_
+               << ", token_offset=" << token_offset
+               << ", token_id=" << token_id;
+    fail(Status(
+        StatusCode::UNKNOWN,
+        "accepted overlap token violates XGrammar constraint, token_id=" +
+            std::to_string(token_id)));
+    return;
+  }
   // check if the token is the first token
   is_first_token_ = cur_generated_token_idx_ == num_prompt_tokens_;
   record_first_token(token);
@@ -561,10 +671,8 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
 
   // A real token is committed here (one per call, including the extra accepted
   // MTP token when token_offset > 0); preempted MTP steps returned above.
-  // kv_cache_tokens_num may already include later overlap placeholders, while
-  // cur_generated_token_idx_ identifies this result's confirmed cache cursor.
-  if (kv_state_.current_max_tokens_capacity() > 0) {
-    set_last_confirmed_cached_tokens_num(cur_generated_token_idx_);
+  if (counts_as_generated_event(token_id)) {
+    sequence_params_.request_timing->note_generated_token();
   }
   ++generated_tokens_since_latency_;
 
@@ -572,7 +680,6 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
   // Overlap/MTP may rewrite tokens at decode positions; drop any cached block
   // hash from this position onward so it is recomputed when next needed.
   invalidate_block_hashes_from(cur_generated_token_idx_);
-  invalidate_linear_state_hashes_from(cur_generated_token_idx_);
   if (need_unique_tokens_) {
     token_to_count_map_[token_id]++;
   }
@@ -599,7 +706,6 @@ void Sequence::update_token(size_t index, const Token& token) {
   // A rewritten token invalidates the cached hash of its block and all
   // subsequent blocks; recompute lazily on the next update_block_hashes().
   invalidate_block_hashes_from(index);
-  invalidate_linear_state_hashes_from(index);
   if (need_unique_tokens_) {
     --token_to_count_map_[origin_token_id];
     ++token_to_count_map_[token_id];
@@ -682,17 +788,16 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
     const Tokenizer& tokenizer) {
   // figure out the valid generated token
   // because there might be fake token -1 if enable_schedule_overlap
-  for (auto i = num_tokens_ - 1; i >= 0; --i) {
-    if (tokens_[i] >= 0) {
-      size = i + 1;
-      break;
-    }
-  }
+  size = num_valid_tokens();
   CHECK_LE(size, num_tokens_);
+  if (size < stream_output_token_offset_) {
+    return std::nullopt;
+  }
   AUTO_COUNTER(detokenization_latency_seconds_stream);
   const auto ids = Slice<int32_t>(tokens_, size);
 
   SequenceOutput output;
+  output.generated_token_count = num_committed_generated_tokens();
   if (is_onerec_model()) {
     generate_onerec_streaming_output(ids, size, output);
     return output;
@@ -793,6 +898,8 @@ void Sequence::generate_sample_outputs(std::vector<SequenceOutput>& outputs,
     }
 
     output.text = output.logprobs->front().token;
+    // Sample slots are one-shot outputs keyed by sample_id, not decode steps.
+    output.generated_token_count = 1;
     fill_ctc_output(tokenizer, output);
     outputs.push_back(std::move(output));
   }
@@ -854,8 +961,6 @@ void Sequence::generate_mm_embeddings_output(SequenceOutput& output) {
 }
 
 SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
-  AUTO_COUNTER(detokenization_latency_seconds_non_stream);
-
   SequenceOutputType seq_output_type = output_type();
 
   SequenceOutput output;
@@ -871,16 +976,14 @@ SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
     return output;
   }
 
+  AUTO_COUNTER(detokenization_latency_seconds_non_stream);
+
   // NOTE: enable_schedule_overlap will generate an extra '-1' token.
   // we need to ignore these '-1' tokens.
   const auto ids = tokens();
-  size_t size;
-  for (auto i = num_tokens_ - 1; i >= 0; --i) {
-    if (tokens_[i] >= 0) {
-      size = i + 1;
-      break;
-    }
-  }
+  const size_t size = num_valid_tokens();
+
+  output.generated_token_count = num_committed_generated_tokens();
 
   // 3. generate onerec output
   if (is_onerec_model()) {
@@ -964,7 +1067,8 @@ void Sequence::fill_ctc_output(const Tokenizer& tokenizer,
   if (conf_it != mm_dict_.end()) {
     torch::Tensor confs;
     if (std::holds_alternative<std::vector<torch::Tensor>>(conf_it->second)) {
-      const auto& conf_vec = std::get<std::vector<torch::Tensor>>(conf_it->second);
+      const auto& conf_vec =
+          std::get<std::vector<torch::Tensor>>(conf_it->second);
       if (conf_vec.empty()) {
         return;
       }
@@ -978,11 +1082,50 @@ void Sequence::fill_ctc_output(const Tokenizer& tokenizer,
   }
 }
 
+std::vector<Block> Sequence::get_inflight_blocks() const {
+  const size_t token_boundary =
+      std::min(kv_state_.kv_cache_tokens_num(), num_valid_tokens());
+  // Allow one token for overlap advancing the KV cursor past an in-flight
+  // write and one for MTP's preceding draft row; retain all future slots.
+  constexpr size_t kInflightTokenLookback = 2;
+  const size_t token_begin = token_boundary > kInflightTokenLookback
+                                 ? token_boundary - kInflightTokenLookback
+                                 : 0;
+  std::vector<Block> retained;
+  retained.reserve(kv_state_.blocks().size());
+  for (const auto& [type, blocks] : kv_state_.blocks()) {
+    size_t first_block = 0;
+    if (type == BlockType::KV || type == BlockType::SWA) {
+      const auto owned_block =
+          std::find_if(blocks.begin(), blocks.end(), [](const Block& block) {
+            return block.is_valid() && block.manager() != nullptr;
+          });
+      if (owned_block == blocks.end()) {
+        continue;
+      }
+      first_block = token_begin / owned_block->size();
+    }
+    for (size_t block_index = first_block; block_index < blocks.size();
+         ++block_index) {
+      const Block& block = blocks[block_index];
+      if (block.is_valid() && block.manager() != nullptr) {
+        retained.emplace_back(block);
+      }
+    }
+  }
+  return retained;
+}
+
 size_t Sequence::num_prefix_cache_tokens() const {
-  size_t cached_tokens = std::max(kv_state_.shared_tokens_num(),
-                                  host_kv_state_.shared_tokens_num());
-  DCHECK_LE(cached_tokens, num_prompt_tokens_);
-  return cached_tokens;
+  const size_t cached_tokens = std::max(kv_state_.shared_tokens_num(),
+                                        host_kv_state_.shared_tokens_num());
+  // A Host probe may exceed the scheduler-selected restore budget. Only the
+  // retained usable boundary is a hit; raw shared aliases are not sufficient.
+  // This is the scheduler's logical cursor, including the selected Host restore
+  // before H2D completes, not merely the device's execution progress.
+  // A preempted restore can also match generation, which is not prompt usage.
+  const size_t usable_tokens = kv_cache_tokens_num();
+  return std::min({cached_tokens, num_prompt_tokens_, usable_tokens});
 }
 
 void Sequence::set_host_cache_match(size_t restore_tokens, size_t copy_units) {
@@ -1010,10 +1153,10 @@ void Sequence::clear_host_cache_match() {
 
 // release all cache blocks
 void Sequence::reset() {
+  is_engram_history_restored_ = false;
   kv_state_.reset();
   host_kv_state_.reset();
   clear_host_cache_match();
-  set_last_confirmed_cached_tokens_num(0);
   accepted_length_ = 0;
   volatile_num_prompt_tokens_ = num_tokens_;
 }
@@ -1023,8 +1166,8 @@ void Sequence::add_shared_host_blocks(BlockType type,
   host_kv_state_.add_shared_blocks(type, std::move(blocks), num_tokens_);
 }
 
-Slice<XXH3Key> Sequence::block_hashes() const {
-  const auto it = block_hashes_by_stride_.find(hash_block_size_);
+Slice<XXH3Key> Sequence::block_hashes(uint32_t block_size) const {
+  const auto it = block_hashes_by_stride_.find(block_size);
   if (it == block_hashes_by_stride_.end()) {
     return {};
   }
@@ -1032,8 +1175,7 @@ Slice<XXH3Key> Sequence::block_hashes() const {
 }
 
 Slice<int32_t> Sequence::hash_tokens(BlockHasherType hasher_type) const {
-  if (block_hash_lookahead(hasher_type) == 0 ||
-      !sequence_params_.enable_schedule_overlap) {
+  if (!sequence_params_.enable_schedule_overlap) {
     return tokens();
   }
   return tokens().slice(
@@ -1042,6 +1184,9 @@ Slice<int32_t> Sequence::hash_tokens(BlockHasherType hasher_type) const {
 
 void Sequence::update_block_hashes(uint32_t block_size,
                                    BlockHasherType hasher_type) {
+  // The sequence owns adapter identity. Seed every hash-producing path here,
+  // including direct leaf prefetch/offload calls outside composite scopes.
+  PrefixCacheAdapterIdScope adapter_scope(adapter_id());
   if (block_size == 0) {
     return;
   }
@@ -1049,12 +1194,11 @@ void Sequence::update_block_hashes(uint32_t block_size,
     block_hashes_by_stride_.clear();
     hash_type_ = hasher_type;
   }
-  // DSV4 admission probes SWA / C4 / C128 back-to-back with different strides
-  // (base / 4*base / 128*base). Each stride keeps its own chain in
+  // Admission can probe KV and SWA with different block sizes.
+  // Each stride keeps its own chain in
   // `block_hashes_by_stride_`, so switching strides extends that stride's chain
   // incrementally instead of discarding and rebuilding the whole prompt chain
-  // every probe. Select this stride as the one block_hashes() returns.
-  hash_block_size_ = block_size;
+  // every probe.
   const Slice<int32_t> tokens = hash_tokens(hasher_type);
   extend_prefix_hashes(hasher_type,
                        mm_data_,
@@ -1062,6 +1206,21 @@ void Sequence::update_block_hashes(uint32_t block_size,
                        block_size,
                        num_hash_blocks(hasher_type, tokens.size(), block_size),
                        block_hashes_by_stride_[block_size]);
+}
+
+const std::optional<const XXH3Key*> Sequence::block_hash_at(
+    BlockHasherType hasher_type,
+    size_t block_index,
+    uint32_t block_size) {
+  if (block_size == 0) {
+    return std::nullopt;
+  }
+  update_block_hashes(block_size, hasher_type);
+  const auto it = block_hashes_by_stride_.find(block_size);
+  if (it == block_hashes_by_stride_.end() || block_index >= it->second.size()) {
+    return std::nullopt;
+  }
+  return &it->second[block_index];
 }
 
 void Sequence::invalidate_block_hashes_from(size_t token_index) {
@@ -1078,40 +1237,6 @@ void Sequence::invalidate_block_hashes_from(size_t token_index) {
     if (first_stale_block < hashes.size()) {
       hashes.resize(first_stale_block);
     }
-  }
-}
-
-void Sequence::update_linear_state_hashes(uint32_t chunk_stride) {
-  if (chunk_stride == 0) {
-    return;
-  }
-  linear_hash_stride_ = chunk_stride;
-  // Cover only whole chunks; the trailing partial chunk carries no checkpoint.
-  // Fold multimodal content into the chunk digest whenever this sequence
-  // carries it, so a linear-state checkpoint keyed on a chunk that spans image
-  // tokens cannot collide with a text-only chunk (or a different image) at the
-  // same token boundary. The digest is chosen from mm_data_ rather than an
-  // engine-bound type because the linear hash is only ever computed here, in
-  // the sequence's own context, where mm_data_ is in hand -- and with an empty
-  // mm_data_ the MM hasher is byte-identical to TEXT, so text-only sequences
-  // are unaffected.
-  const BlockHasherType hasher_type =
-      mm_data_.valid() ? BlockHasherType::MM : BlockHasherType::TEXT;
-  extend_prefix_hashes(hasher_type,
-                       mm_data_,
-                       this->tokens(),
-                       chunk_stride,
-                       /*boundary_blocks=*/num_tokens_ / chunk_stride,
-                       linear_state_hashes_);
-}
-
-void Sequence::invalidate_linear_state_hashes_from(size_t token_index) {
-  if (linear_state_hashes_.empty() || linear_hash_stride_ == 0) {
-    return;
-  }
-  const size_t first_stale_chunk = token_index / linear_hash_stride_;
-  if (first_stale_chunk < linear_state_hashes_.size()) {
-    linear_state_hashes_.resize(first_stale_chunk);
   }
 }
 
@@ -1207,7 +1332,8 @@ void Sequence::generate_output_tokens_logprobs(
       tokenizer,
       out_logprobs,
       sequence_params_.skip_special_tokens,
-      tokens_);
+      tokens_,
+      !sequence_params_.sampling_param->logprob_token_ids.empty());
 }
 
 Slice<int32_t> Sequence::get_generated_tokens() const {

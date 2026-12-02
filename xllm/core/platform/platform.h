@@ -58,24 +58,31 @@ class Platform final {
 
   // Model-side CP: shard after embed, gather+restore before LM head.
   static constexpr bool uses_model_cp_sharding() {
-    return is_mlu() || is_npu();
+    return is_mlu() || is_npu() || is_musa();
   }
 
   // KPool stores compressed index pages with a separate per-request tail.
   static constexpr bool uses_compressed_kpool_cache() { return is_mlu(); }
 
-  // Under KV splitting, each NPU rank retains the full indexer cache.
-  // Logical block B maps to index pages [B * split, (B + 1) * split).
-  // XLLM_CP_INDEX_WRITE_MODE=replicated (the Python-side default) writes
-  // every stripe's page at that natural row, so each rank's tensor is a
-  // physical full replica and any single transfer writer supplies every
-  // valid page. The sharded mode stores each rank's valid stripe at the
-  // FIRST page of the group (row B * split): the transfer plan's page-level
-  // overlap against a kv_split_size == 1 destination only ever reads page 0
-  // of a source resource, so that is where the owner's page must live.
-  static constexpr bool requires_dsa_indexer_cache_replication() {
-    return is_npu();
-  }
+  static constexpr bool requires_unsplit_linear_state() { return is_mlu(); }
+
+  // Whether a rank must allocate the DSA indexer cache as a physical replica
+  // of every kv-split page (logical block B -> index pages
+  // [B * split, (B + 1) * split)) instead of a single owner page per block.
+  //
+  // The ATB (native) graph does not need the replica. NpuCpPlan::
+  // prepare_cache_slots() localizes every slot to its owner's physical page
+  // (logical_block_id * block_size + offset) and masks peer-owned slots with
+  // -1, so a rank only ever touches one index page per logical block; the
+  // remaining kv_split - 1 pages of the replicated pool are dead rows.
+  //
+  // The Python executor still needs it: its write mode
+  // (XLLM_CP_INDEX_WRITE_MODE, distributed_runtime/... kv_cache_transfer)
+  // addresses either the global slot rows (replicated, the default) or page *
+  // kv_split_size (sharded), and both geometries assume the expanded pool.
+  //
+  // This is a runtime decision because it follows the model implementation.
+  static bool requires_dsa_indexer_cache_replication();
 
   // Shared DSA layers reuse the previous full layer's top-k and never write
   // indexer cache, so those layers skip indexer-page allocation.
@@ -89,10 +96,21 @@ class Platform final {
     return is_npu() || is_mlu() || is_musa();
   }
 
+  // MUSA Rec/DFlash producers do not publish auxiliary PUSH events yet.
+  // Keep existing backends' request validation unchanged.
+  static constexpr bool requires_auxiliary_kv_push_rejection() {
+    return is_musa();
+  }
+
   static constexpr bool supports_compact_host_kv_transfer() { return is_mlu(); }
 
   static constexpr bool supports_mtp_decode_graph_warmup() {
     return is_mlu() || is_npu();
+  }
+
+  // Block-diffusion drafts use all CP x TP ranks within each DP domain as TP.
+  static constexpr bool uses_cp_independent_tp_for_block_diffusion_draft() {
+    return is_mlu();
   }
 
   // DFlash2 drafts may run a proposal block shorter than the trained block.

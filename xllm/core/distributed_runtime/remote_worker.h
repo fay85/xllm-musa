@@ -39,6 +39,10 @@ namespace xllm {
 
 class RemoteWorker : public WorkerClient {
  public:
+  uint64_t forward_input_limit() const override {
+    return channel_->forward_input_limit();
+  }
+  void cancel_execution() override { channel_->cancel_execution(); }
   explicit RemoteWorker(int32_t global_rank,
                         const std::string& server_address,
                         const torch::Device& d,
@@ -145,6 +149,15 @@ class RemoteWorker : public WorkerClient {
 
   folly::SemiFuture<bool> update_weights_async(
       const std::string& weights_path) override;
+
+  // Multi-tenant LoRA serving.
+  folly::SemiFuture<bool> load_lora_adapter_async(
+      const std::string& lora_name,
+      const std::string& lora_path,
+      const std::string& base_model_name,
+      uint64_t lora_int_id) override;
+  folly::SemiFuture<bool> unload_lora_adapter_async(
+      const std::string& lora_name) override;
 
   folly::SemiFuture<bool> start_profile_async() override;
 

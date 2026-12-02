@@ -22,10 +22,10 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/constraint/draft_validation.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/framework/speculative/mtp_async_state.h"
 #include "core/framework/speculative/mtp_execution_policy.h"
-#include "core/framework/speculative/mtp_json_object_state.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "runtime/draft_model_spec_worker_impl.h"
 
@@ -285,7 +285,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   bool supports_device_target_context_execution() const;
   bool can_use_device_target_context(const ForwardInput& input) const;
   bool supports_combined_first_draft_execution() const;
-  bool supports_python_dsv32_continuous_drafts(const ForwardInput& input) const;
+  bool supports_torch_combined_first_draft(const ForwardInput& input) const;
   bool can_use_combined_first_draft(const ForwardInput& input) const;
   bool can_prelaunch_next_first_draft(const ForwardInput& input) const;
   void prepare_next_first_draft_template(const ForwardInput& input,

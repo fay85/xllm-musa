@@ -25,7 +25,6 @@ limitations under the License.
 
 #include "core/common/macros.h"
 #include "core/kernels/musa/musa_ops_api.h"
-#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/kernels/param.h"
 #include "core/util/env_var.h"
 
@@ -346,11 +345,6 @@ MateGdnPrefillScratch& mate_gdn_prefill_scratch() {
 torch::Tensor ensure_scratch_tensor(torch::Tensor& buf,
                                     torch::IntArrayRef sizes,
                                     const torch::TensorOptions& opts) {
-  // A captured graph keeps the address it recorded, so capture never borrows
-  // a buffer that a later eager call may reallocate.
-  if (is_stream_capturing()) {
-    return torch::empty(sizes, opts);
-  }
   // TileLang buffers must retain exact contiguous strides.
   const bool exact_reuse = buf.defined() && buf.sizes().equals(sizes) &&
                            buf.is_contiguous() &&
@@ -580,12 +574,8 @@ std::string get_mate_kkt_solve_uri(int64_t num_q_heads,
 }
 
 bool mate_kkt_module_available(const std::string& uri) {
-  const std::string ops_path = util::get_string_env("FLASHINFER_OPS_PATH");
-  if (ops_path.empty()) {
-    return false;
-  }
-  const std::string so_path = ops_path + "/" + uri + "/" + uri + ".so";
-  return is_readable_file(so_path);
+  return is_musa_operator_built(uri) &&
+         is_readable_file(path_to_uri_so_lib(uri));
 }
 
 // Reference host KKT implementation for [B, T, Hqk, D] keys.
@@ -904,12 +894,8 @@ bool mate_gdn_c1_partial_fixed_enabled() {
 }
 
 bool mate_gdn_module_available(const std::string& uri) {
-  const std::string ops_path = util::get_string_env("FLASHINFER_OPS_PATH");
-  if (ops_path.empty()) {
-    return false;
-  }
-  const std::string so_path = ops_path + "/" + uri + "/" + uri + ".so";
-  return is_readable_file(so_path);
+  return is_musa_operator_built(uri) &&
+         is_readable_file(path_to_uri_so_lib(uri));
 }
 
 // Use packed varlen when padding exceeds this fraction.
@@ -947,11 +933,8 @@ bool mate_gdn_needs_varlen_packing(
       return true;
     }
     if (num_seqs > 1) {
-      const double waste = mate_gdn_padded_waste_ratio(cu, input_seq_len);
-      if (params.initial_state.has_value() && params.initial_state->defined()) {
-        return waste > 0.0;
-      }
-      return waste > kMateGdnPaddedWasteThreshold;
+      return mate_gdn_padded_waste_ratio(cu, input_seq_len) >
+             kMateGdnPaddedWasteThreshold;
     }
     return false;
   }
@@ -1034,9 +1017,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     return {output, final_state};
   }
 
-  // Register the TileLang loader before resolving FFI functions.
-  ensure_tilelang_loader();
-
   const std::string full_varlen_uri = get_mate_gdn_prefill_full_varlen_uri(
       num_q_heads, num_v_heads, query.scalar_type());
   const std::string full_uri = get_mate_gdn_prefill_full_uri(
@@ -1078,31 +1058,24 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       mate_kkt_module_available(get_mate_kkt_solve_uri(
           num_q_heads, num_v_heads, query.scalar_type()));
 
-  int64_t inferred_num_seqs = input_batch;
-  if (params.cu_seqlens_host.has_value() && !params.cu_seqlens_host->empty()) {
-    inferred_num_seqs =
-        static_cast<int64_t>(params.cu_seqlens_host->size()) - 1;
-  } else if (params.cu_seqlens.has_value() && params.cu_seqlens->defined()) {
-    inferred_num_seqs = params.cu_seqlens->size(0) - 1;
-  }
+  const bool needs_varlen_packing =
+      mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len);
   const bool use_c1_partial_fixed =
       mate_gdn_c1_partial_fixed_enabled() && input_batch == 1 &&
-      inferred_num_seqs == 1 && input_seq_len >= kGdnChunkSize &&
+      !needs_varlen_packing && input_seq_len >= kGdnChunkSize &&
       input_seq_len % kGdnChunkSize != 0 &&
       (strided_padded_available || legacy_padded_available);
   // Full-varlen kernels accept a partial final chunk.
   const bool use_unpadded_c1_varlen =
       !use_c1_partial_fixed && mate_gdn_unpadded_c1_enabled() &&
-      input_batch == 1 && inferred_num_seqs == 1 &&
-      input_seq_len >= kGdnChunkSize && input_seq_len % kGdnChunkSize != 0 &&
-      varlen_available;
+      input_batch == 1 && input_seq_len >= kGdnChunkSize &&
+      input_seq_len % kGdnChunkSize != 0 && varlen_available;
   const bool use_full_varlen =
       !use_c1_partial_fixed && varlen_available &&
       ((params.output.has_value() && params.output->defined()) ||
        (params.final_state.has_value() && params.final_state->defined()) ||
        (params.kkt_output.has_value() && params.kkt_output->defined()) ||
-       mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len) ||
-       use_unpadded_c1_varlen);
+       needs_varlen_packing || use_unpadded_c1_varlen);
   const bool use_full_padded =
       !use_full_varlen && (strided_padded_available || legacy_padded_available);
   const bool use_strided_abi = (use_full_varlen && strided_varlen_available) ||
@@ -1114,6 +1087,13 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
                  ? (use_strided_abi ? full_strided_uri : full_uri)
                  : get_mate_gdn_prefill_simple_uri(
                        num_q_heads, num_v_heads, query.scalar_type()));
+
+  CHECK(head_k_dim == 128 && is_musa_operator_built(uri))
+      << "Unsupported MUSA GDN prefill configuration: operator " << uri
+      << " is not part of this build. The pinned bundle provides bf16 "
+         "strided fixed/varlen kernels with Hq=16, Hv=32/48 and D=128; "
+         "legacy/simple kernels are not built. Do not force "
+         "XLLM_MATE_GDN_PREFILL_SIMPLE or disable the strided ABI.";
 
   if (!use_strided_abi) {
     query = query.contiguous();
@@ -1177,7 +1157,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       query = pad_time_dim_4d(query, pad_size);
       key = pad_time_dim_4d(key, pad_size);
       value = pad_time_dim_4d(value, pad_size);
-      cu_host.back() += static_cast<int32_t>(pad_size);
+      // Allocation padding must not extend the recurrent sequence length.
     }
     const int64_t num_tokens = query.size(1);
     CHECK_EQ(query.size(0), 1);
@@ -1207,19 +1187,8 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       // because host-to-device tensor creation is not graph safe.
       const bool has_device_cu =
           params.cu_seqlens.has_value() && params.cu_seqlens->defined();
-      if (has_device_cu && !need_unpack) {
-        torch::Tensor device_cu =
-            params.cu_seqlens->to(torch::kInt32).contiguous();
-        if (params.use_fixed_token_capacity) {
-          device_cu = device_cu.clone();
-          device_cu.select(/*dim=*/0, /*index=*/num_seqs)
-              .fill_(static_cast<int32_t>(num_tokens));
-        } else if (pad_size > 0) {
-          device_cu = device_cu.clone();
-          device_cu.select(/*dim=*/0, /*index=*/num_seqs)
-              .add_(static_cast<int32_t>(pad_size));
-        }
-        return device_cu;
+      if (has_device_cu && !need_unpack && pad_size == 0) {
+        return params.cu_seqlens->to(torch::kInt32).contiguous();
       }
       return torch::tensor(
           cu_host,
@@ -1227,8 +1196,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     }();
 
     torch::Tensor kkt_cu_seqlens;
-    if (mate_gdn_kkt_cu_alias_enabled() && !need_unpack && pad_size == 0 &&
-        !params.use_fixed_token_capacity) {
+    if (mate_gdn_kkt_cu_alias_enabled() && !need_unpack && pad_size == 0) {
       // With no pack/pad mutation, live cu_seqlens already ends at
       // num_tokens. KKT only reads the tensor, so alias it instead of doing a
       // redundant device clone and endpoint fill on every GDN layer.
@@ -1287,9 +1255,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
         output = torch::empty({1, num_tokens, num_v_heads, head_v_dim},
                               value.options());
       }
-      if (params.use_fixed_token_capacity) {
-        output.zero_();
-      }
       if (params.final_state.has_value() && params.final_state->defined()) {
         final_state = *params.final_state;
         CHECK_EQ(final_state.dim(), 4);
@@ -1340,8 +1305,10 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           !(params.kkt_output.has_value() && params.kkt_output->defined()))
         << "caller-owned Mate GDN buffers require the varlen kernel";
     const int64_t batch_size = input_batch;
-    const int64_t pad_size =
-        use_c1_partial_fixed ? 0 : chunk_pad_size(input_seq_len, kGdnChunkSize);
+    // Strided kernels accept partial chunks without adding recurrent tokens.
+    const int64_t pad_size = use_strided_abi || use_c1_partial_fixed
+                                 ? 0
+                                 : chunk_pad_size(input_seq_len, kGdnChunkSize);
     if (pad_size > 0) {
       query = pad_time_dim_4d(query, pad_size);
       key = pad_time_dim_4d(key, pad_size);
@@ -1672,22 +1639,14 @@ torch::Tensor causal_conv1d(
   return out_t.t().contiguous().to(x.dtype());
 }
 
-torch::Tensor causal_conv1d_prefill(
-    const torch::Tensor& x,
-    const torch::Tensor& weight,
-    const torch::Tensor& conv_state,
-    const std::optional<torch::Tensor>& bias,
-    const torch::Tensor& query_start_loc,
-    const torch::Tensor& cache_indices,
-    const torch::Tensor& has_initial_state,
-    bool silu_activation,
-    const std::optional<torch::Tensor>& prefix_x,
-    const std::optional<torch::Tensor>& read_cache_indices,
-    int32_t qk_channels,
-    bool* qk_normalized) {
-  if (qk_normalized != nullptr) {
-    *qk_normalized = false;
-  }
+torch::Tensor causal_conv1d_prefill(const torch::Tensor& x,
+                                    const torch::Tensor& weight,
+                                    const torch::Tensor& conv_state,
+                                    const std::optional<torch::Tensor>& bias,
+                                    const torch::Tensor& query_start_loc,
+                                    const torch::Tensor& cache_indices,
+                                    const torch::Tensor& has_initial_state,
+                                    bool silu_activation) {
   CHECK(query_start_loc.defined() && is_torch_device(query_start_loc.device()))
       << "causal_conv1d_prefill requires device query_start_loc";
   CHECK(cache_indices.defined() && is_torch_device(cache_indices.device()))
@@ -1695,76 +1654,28 @@ torch::Tensor causal_conv1d_prefill(
   CHECK(has_initial_state.defined() &&
         is_torch_device(has_initial_state.device()))
       << "causal_conv1d_prefill requires device has_initial_state";
-  if (read_cache_indices.has_value() && read_cache_indices->defined()) {
-    CHECK(is_torch_device(read_cache_indices->device()))
-        << "causal_conv1d_prefill requires device read_cache_indices";
-  }
 
   static const bool use_token_major = [] {
     const char* env = std::getenv("XLLM_TOKEN_MAJOR_PREFILL_CONV");
     return env == nullptr || std::string(env) != "0";
   }();
-  // Each sequence owns a disjoint output and cache-state row. Token rows may be
-  // strided, as when they are a column range of a wider projection.
-  if (use_token_major && x.dim() == 2 && x.stride(1) == 1 &&
-      weight.dim() == 2 && weight.size(1) == 4) {
-    const bool use_qk =
-        qk_normalized != nullptr && x.scalar_type() == torch::kBFloat16 &&
-        qk_channels > 0 && qk_channels <= x.size(1) && qk_channels % 128 == 0;
-    torch::Tensor out = torch::empty({x.size(0), x.size(1)}, x.options());
-    const bool applied_qk_norm =
-        causal_conv1d_fwd_token_major(x,
-                                      weight,
-                                      out,
-                                      bias,
-                                      conv_state,
-                                      query_start_loc,
-                                      cache_indices,
-                                      has_initial_state,
-                                      silu_activation,
-                                      /*pad_slot_id=*/-1,
-                                      prefix_x,
-                                      read_cache_indices,
-                                      use_qk ? qk_channels : 0);
-    if (qk_normalized != nullptr) {
-      *qk_normalized = applied_qk_norm;
-    }
+  // Each sequence owns a disjoint output and cache-state row.
+  if (use_token_major && x.is_contiguous() && weight.dim() == 2 &&
+      weight.size(1) == 4) {
+    torch::Tensor out = torch::empty_like(x);
+    causal_conv1d_fwd_token_major(x,
+                                  weight,
+                                  out,
+                                  bias,
+                                  conv_state,
+                                  query_start_loc,
+                                  cache_indices,
+                                  has_initial_state,
+                                  silu_activation,
+                                  /*pad_slot_id=*/-1);
     return out;
   }
 
-  std::optional<torch::Tensor> effective_read_cache_indices =
-      read_cache_indices;
-  if (prefix_x.has_value() && prefix_x->defined()) {
-    CHECK_EQ(weight.dim(), 2);
-    CHECK_EQ(conv_state.dim(), 3);
-    const int64_t history_len = weight.size(1) - 1;
-    CHECK_GE(conv_state.size(2), history_len);
-    CHECK_EQ(conv_state.size(1), x.size(1));
-    torch::Tensor state_rows;
-    if (prefix_x->dim() == 2) {
-      CHECK_EQ(cache_indices.numel(), 1)
-          << "prefix_x rank 2 requires one cache index";
-      CHECK_EQ(prefix_x->size(0), history_len);
-      CHECK_EQ(prefix_x->size(1), conv_state.size(1));
-      state_rows =
-          prefix_x->t().contiguous().unsqueeze(0).to(conv_state.scalar_type());
-    } else {
-      CHECK(prefix_x->dim() == 3 &&
-            prefix_x->size(0) == cache_indices.numel() &&
-            prefix_x->size(1) == history_len &&
-            prefix_x->size(2) == conv_state.size(1))
-          << "prefix_x must have shape [batch, kernel_width - 1, dim]";
-      state_rows =
-          prefix_x->transpose(1, 2).contiguous().to(conv_state.scalar_type());
-    }
-    // MTP appends speculative slots to each channel's committed history. Write
-    // through a view so those slots and the physical cache strides are
-    // preserved.
-    torch::Tensor committed_conv_state =
-        conv_state.narrow(/*dim=*/2, /*start=*/0, history_len);
-    committed_conv_state.index_put_({cache_indices}, state_rows);
-    effective_read_cache_indices = std::nullopt;
-  }
   auto x_t = x.t().contiguous();
   auto out_t = torch::empty_like(x_t);
   causal_conv1d_fwd(x_t,
@@ -1776,8 +1687,7 @@ torch::Tensor causal_conv1d_prefill(
                     cache_indices,
                     has_initial_state,
                     silu_activation,
-                    /*pad_slot_id=*/-1,
-                    effective_read_cache_indices);
+                    /*pad_slot_id=*/-1);
   return out_t.t().contiguous();
 }
 

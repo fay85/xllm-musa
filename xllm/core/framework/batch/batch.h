@@ -20,8 +20,10 @@ limitations under the License.
 #include <absl/time/time.h>
 #include <torch/torch.h>
 
+#include <functional>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "core/framework/multimodal/mm_data.h"
@@ -35,6 +37,7 @@ limitations under the License.
 namespace xllm {
 
 struct ModelArgs;
+class PreparedForwardInput;
 
 static uint64_t batch_counter_ = 1;
 constexpr uint64_t UNINITIALIZED_BATCH_ID = 0x0;
@@ -51,9 +54,7 @@ class Batch {
 
   void add(const std::vector<Sequence*>& sequences);
 
-  void add(SequencesGroup* sequence_group) {
-    sequence_groups_.push_back(sequence_group);
-  }
+  void add(SequencesGroup* sequence_group);
 
   void update_forward_type(Sequence* sequence);
 
@@ -100,6 +101,17 @@ class Batch {
                                      ThreadPool* thread_pool,
                                      int32_t cp_size = 1);
 
+  // Prepare on a candidate Batch; commit only after all ranks pass capacity.
+  // This updates the candidate's ordering/output targets. Its input may contain
+  // metadata-only multimodal tensors and must not be dispatched before commit.
+  PreparedForwardInput prepare_forward_input_candidate(const ModelArgs& args,
+                                                       ThreadPool* thread_pool,
+                                                       int32_t cp_size = 1);
+  ForwardInput commit_forward_input(PreparedForwardInput prepared);
+
+  // Preserve each request (including its beams) as one scheduling unit.
+  std::vector<Batch> split_by_request() const;
+
   // process output
   //
   // replace_fake_token:
@@ -126,6 +138,14 @@ class Batch {
   // mark all sequences as finished (used by rec model multi-round decoding)
   void finish();
 
+  // Finalize confirmed tokens using the core output batch event, after all
+  // sequence mutations. Explicit timestamps support deterministic tests.
+  void record_core_output(
+      RequestTiming::TimePoint now = RequestTiming::Clock::now());
+  void set_output_observer(std::function<void()> observer) {
+    output_observer_ = std::move(observer);
+  }
+
   // Refresh sequences_ from sequence_groups_ after beam search processing.
   // This is needed for RecEngine because SequencesGroup::process_beam_search()
   // replaces its internal sequences_, invalidating pointers in
@@ -134,11 +154,6 @@ class Batch {
 
   const std::vector<uint32_t>& get_allowed_max_tokens() const {
     return allowed_max_tokens_;
-  }
-
-  std::unordered_map<uint32_t, uint32_t> cal_seq_exchange_index_test(
-      std::vector<uint32_t>& kv_cache_tokens_num) {
-    return cal_seq_exchange_index(kv_cache_tokens_num);
   }
 
   // Get all sequences from either sequences_ or sequence_groups_
@@ -172,6 +187,9 @@ class Batch {
   void dp_balance_shuffle_seqs();
 
   std::vector<Sequence*> sequences_;
+  std::vector<Block> inflight_blocks_;
+  // FixedSteps exposes each internal result batch to the frontend observer.
+  std::function<void()> output_observer_;
   std::vector<SequencesGroup*> sequence_groups_;
   std::vector<BlockTransferInfo> swap_block_transfer_infos_;
 

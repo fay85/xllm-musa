@@ -73,17 +73,11 @@ struct ConvParamsBase {
   void* __restrict__ query_start_loc_ptr;
   void* __restrict__ has_initial_state_ptr;
   void* __restrict__ cache_indices_ptr;
-  void* __restrict__ read_cache_indices_ptr;
   int32_t* __restrict__ cache_seqlens;
 
   int32_t* __restrict__ conv_state_indices_ptr;
 
   void* __restrict__ seq_idx_ptr;
-
-  void* __restrict__ prefix_x_ptr;
-  index_t prefix_x_batch_stride;
-  index_t prefix_x_l_stride;
-  index_t prefix_x_c_stride;
 };
 
 template <typename T>
@@ -203,8 +197,7 @@ void set_conv_params_fwd(
     int64_t pad_slot_id,
     const std::optional<at::Tensor>& query_start_loc = std::nullopt,
     const std::optional<at::Tensor>& cache_indices = std::nullopt,
-    const std::optional<at::Tensor>& has_initial_state = std::nullopt,
-    const std::optional<at::Tensor>& read_cache_indices = std::nullopt) {
+    const std::optional<at::Tensor>& has_initial_state = std::nullopt) {
   memset(&params, 0, sizeof(params));
   params.batch = batch;
   params.dim = dim;
@@ -221,10 +214,6 @@ void set_conv_params_fwd(
                                    : nullptr;
   params.cache_indices_ptr =
       cache_indices.has_value() ? cache_indices.value().data_ptr() : nullptr;
-  params.read_cache_indices_ptr =
-      read_cache_indices.has_value() && read_cache_indices->defined()
-          ? read_cache_indices->data_ptr()
-          : params.cache_indices_ptr;
   params.has_initial_state_ptr = has_initial_state.has_value()
                                      ? has_initial_state.value().data_ptr()
                                      : nullptr;
@@ -331,25 +320,11 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void causal_conv1d_fwd_kernel(
   if (cache_index == params.pad_slot_id) {
     return;
   }
-  const int* read_cache_indices =
-      params.read_cache_indices_ptr == nullptr
-          ? cache_indices
-          : reinterpret_cast<const int*>(params.read_cache_indices_ptr);
-  const int read_cache_index =
-      read_cache_indices == nullptr ? batch_id : read_cache_indices[batch_id];
   input_t* conv_states =
       params.conv_state_ptr == nullptr
           ? nullptr
           : reinterpret_cast<input_t*>(params.conv_state_ptr) +
                 cache_index * params.conv_state_batch_stride +
-                channel_id * params.conv_state_c_stride;
-  const input_t* read_conv_states =
-      params.conv_state_ptr == nullptr
-          ? nullptr
-          : reinterpret_cast<const input_t*>(params.conv_state_ptr) +
-                (read_cache_index == params.pad_slot_id ? cache_index
-                                                        : read_cache_index) *
-                    params.conv_state_batch_stride +
                 channel_id * params.conv_state_c_stride;
 
   if (tidx == 0) {
@@ -357,7 +332,8 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void causal_conv1d_fwd_kernel(
     if (has_initial_state) {
 #pragma unroll
       for (int w = 0; w < kWidth - 1; ++w) {
-        initial_state[kNElts - 1 - (kWidth - 2) + w] = read_conv_states[w];
+        initial_state[kNElts - 1 - (kWidth - 2) + w] =
+            conv_states[w * params.conv_state_l_stride];
       }
     }
     smem_exchange[kNThreads - 1] = reinterpret_cast<vec_t*>(initial_state)[0];
@@ -445,13 +421,15 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void causal_conv1d_fwd_kernel(
         reinterpret_cast<vec_t*>(vals_load)[0] = smem_exchange[kNThreads - 1];
 #pragma unroll
         for (int w = 0; w < -final_state_position; ++w) {
-          conv_states[w] = vals_load[kNElts + final_state_position + w];
+          conv_states[w * params.conv_state_l_stride] =
+              vals_load[kNElts + final_state_position + w];
         }
       }
       if ((chunk == n_chunks - 1) && tidx == 0) {
         reinterpret_cast<vec_t*>(vals_load)[0] = smem_exchange[0];
         for (int w = -final_state_position; w < kWidth - 1; ++w) {
-          conv_states[w] = vals_load[w + final_state_position];
+          conv_states[w * params.conv_state_l_stride] =
+              vals_load[w + final_state_position];
         }
         return;
       }
@@ -467,14 +445,18 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void causal_conv1d_fwd_kernel(
 #pragma unroll
       for (int w = 0; w < kWidth - 1; ++w) {
         if ((w - seqlen) >= 0 && has_initial_state) {
-          conv_states[w - seqlen] = read_conv_states[w];
+          conv_states[(w - seqlen) * params.conv_state_l_stride] =
+              conv_states[w * params.conv_state_l_stride];
         } else if ((w - seqlen) >= 0 && !has_initial_state) {
-          conv_states[w - seqlen] = input_t(0.0f);
+          conv_states[(w - seqlen) * params.conv_state_l_stride] =
+              input_t(0.0f);
         }
       }
 #pragma unroll
       for (int w = 0; w < kWidth - 1; ++w) {
-        if (offset + w >= 0) conv_states[w] = x_vals_load[offset + w];
+        if (offset + w >= 0) {
+          conv_states[w * params.conv_state_l_stride] = x_vals_load[offset + w];
+        }
       }
     } else {
       const int offset = ((seqlen - (kWidth - 1)) % (kNElts));
@@ -485,7 +467,7 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void causal_conv1d_fwd_kernel(
       reinterpret_cast<vec_t*>(x_vals_load)[0] = smem_exchange[last_thread];
 #pragma unroll
       for (int w = 0; w < kWidth - 1; ++w) {
-        conv_states[w] = x_vals_load[offset + w];
+        conv_states[w * params.conv_state_l_stride] = x_vals_load[offset + w];
       }
     }
   }
@@ -547,11 +529,6 @@ __global__ void causal_conv1d_fwd_token_major_kernel(ConvParamsBase params) {
   if (cache_idx == params.pad_slot_id) {
     return;
   }
-  const int32_t* read_cache_indices =
-      params.read_cache_indices_ptr == nullptr
-          ? cache_indices
-          : reinterpret_cast<const int32_t*>(params.read_cache_indices_ptr);
-  const int read_cache_idx = read_cache_indices[seq_idx];
 
   const bool* has_initial_state =
       reinterpret_cast<const bool*>(params.has_initial_state_ptr);
@@ -564,11 +541,6 @@ __global__ void causal_conv1d_fwd_token_major_kernel(ConvParamsBase params) {
   input_t* conv_state = reinterpret_cast<input_t*>(params.conv_state_ptr) +
                         cache_idx * params.conv_state_batch_stride +
                         feature * params.conv_state_c_stride;
-  const input_t* read_conv_state =
-      reinterpret_cast<const input_t*>(params.conv_state_ptr) +
-      (read_cache_idx == params.pad_slot_id ? cache_idx : read_cache_idx) *
-          params.conv_state_batch_stride +
-      feature * params.conv_state_c_stride;
 
   auto load_x = [&](int token_idx) {
     return static_cast<float>(x[(seq_start + token_idx) * params.x_l_stride +
@@ -579,30 +551,10 @@ __global__ void causal_conv1d_fwd_token_major_kernel(ConvParamsBase params) {
   float col1 = 0.0f;
   float col2 = 0.0f;
   if (token_offset == 0) {
-    input_t init1 = input_t(0.0f);
-    input_t init2 = input_t(0.0f);
     if (load_initial_state) {
-      if (params.prefix_x_ptr != nullptr) {
-        const input_t* prefix_x =
-            reinterpret_cast<const input_t*>(params.prefix_x_ptr) +
-            static_cast<size_t>(seq_idx) * params.prefix_x_batch_stride;
-        const input_t init0 = prefix_x[0 * params.prefix_x_l_stride +
-                                       feature * params.prefix_x_c_stride];
-        init1 = prefix_x[1 * params.prefix_x_l_stride +
-                         feature * params.prefix_x_c_stride];
-        init2 = prefix_x[2 * params.prefix_x_l_stride +
-                         feature * params.prefix_x_c_stride];
-        col0 = static_cast<float>(init0);
-        col1 = static_cast<float>(init1);
-        col2 = static_cast<float>(init2);
-      } else {
-        const input_t init0 = read_conv_state[0 * params.conv_state_l_stride];
-        init1 = read_conv_state[1 * params.conv_state_l_stride];
-        init2 = read_conv_state[2 * params.conv_state_l_stride];
-        col0 = static_cast<float>(init0);
-        col1 = static_cast<float>(init1);
-        col2 = static_cast<float>(init2);
-      }
+      col0 = static_cast<float>(conv_state[0 * params.conv_state_l_stride]);
+      col1 = static_cast<float>(conv_state[1 * params.conv_state_l_stride]);
+      col2 = static_cast<float>(conv_state[2 * params.conv_state_l_stride]);
     }
 
     if (seq_len >= 3) {
@@ -617,16 +569,19 @@ __global__ void causal_conv1d_fwd_token_major_kernel(ConvParamsBase params) {
             feature * params.x_c_stride];
     } else if (seq_len == 2) {
       conv_state[0 * params.conv_state_l_stride] =
-          load_initial_state ? init2 : input_t(0.0f);
+          load_initial_state ? conv_state[2 * params.conv_state_l_stride]
+                             : input_t(0.0f);
       conv_state[1 * params.conv_state_l_stride] =
           x[seq_start * params.x_l_stride + feature * params.x_c_stride];
       conv_state[2 * params.conv_state_l_stride] =
           x[(seq_start + 1) * params.x_l_stride + feature * params.x_c_stride];
     } else {
+      const input_t previous1 = conv_state[1 * params.conv_state_l_stride];
+      const input_t previous2 = conv_state[2 * params.conv_state_l_stride];
       conv_state[0 * params.conv_state_l_stride] =
-          load_initial_state ? init1 : input_t(0.0f);
+          load_initial_state ? previous1 : input_t(0.0f);
       conv_state[1 * params.conv_state_l_stride] =
-          load_initial_state ? init2 : input_t(0.0f);
+          load_initial_state ? previous2 : input_t(0.0f);
       conv_state[2 * params.conv_state_l_stride] =
           x[seq_start * params.x_l_stride + feature * params.x_c_stride];
     }
@@ -663,136 +618,6 @@ __global__ void causal_conv1d_fwd_token_major_kernel(ConvParamsBase params) {
   }
 }
 
-using Bf16Pack = uint16_t __attribute__((ext_vector_type(4)));
-
-__device__ __forceinline__ float unpack_bf16(uint16_t value) {
-  return __uint_as_float(static_cast<uint32_t>(value) << 16);
-}
-
-// One lane owns four adjacent BF16 channels, so 32 lanes cover a full head.
-// Keep the three previous time steps in BF16 packs and normalize each row
-// immediately, using the same four-term sum as the standalone L2 kernel.
-template <int32_t BlockTokens>
-__global__ void causal_conv1d_bf16_pack4_kernel(ConvParamsBase params,
-                                                int32_t qk_channels) {
-  const int32_t seq = blockIdx.x;
-  const int32_t offset = blockIdx.y * BlockTokens;
-  const int32_t ch = 4 * (blockIdx.z * blockDim.x + threadIdx.x);
-  const auto* starts = static_cast<const int32_t*>(params.query_start_loc_ptr);
-  const int32_t start = starts[seq];
-  const int32_t len = starts[seq + 1] - start;
-  const auto* slots = static_cast<const int32_t*>(params.cache_indices_ptr);
-  const int32_t slot = slots[seq];
-  if (ch >= params.dim || offset >= len || slot == params.pad_slot_id) {
-    return;
-  }
-  const auto* x = static_cast<const uint16_t*>(params.x_ptr) +
-                  static_cast<int64_t>(start) * params.x_l_stride + ch;
-  auto load_row = [&](int32_t t) {
-    return *reinterpret_cast<const Bf16Pack*>(x + static_cast<int64_t>(t) *
-                                                      params.x_l_stride);
-  };
-  Bf16Pack h0{}, h1{}, h2{};
-  if (offset == 0) {
-    auto* state = static_cast<uint16_t*>(params.conv_state_ptr);
-    const bool has_state =
-        static_cast<const bool*>(params.has_initial_state_ptr)[seq];
-    if (has_state) {
-      const auto* read_slots =
-          static_cast<const int32_t*>(params.read_cache_indices_ptr);
-      const int32_t read_slot =
-          read_slots == nullptr || read_slots[seq] == params.pad_slot_id
-              ? slot
-              : read_slots[seq];
-      const bool use_prefix = params.prefix_x_ptr != nullptr;
-      const auto* prefix =
-          use_prefix
-              ? static_cast<const uint16_t*>(params.prefix_x_ptr) +
-                    static_cast<int64_t>(seq) * params.prefix_x_batch_stride
-              : state + static_cast<int64_t>(read_slot) *
-                            params.conv_state_batch_stride;
-      const int64_t cs =
-          use_prefix ? params.prefix_x_c_stride : params.conv_state_c_stride;
-      const int64_t ts =
-          use_prefix ? params.prefix_x_l_stride : params.conv_state_l_stride;
-#pragma unroll
-      for (int32_t c = 0; c < 4; ++c) {
-        h0[c] = prefix[(ch + c) * cs];
-        h1[c] = prefix[(ch + c) * cs + ts];
-        h2[c] = prefix[(ch + c) * cs + 2 * ts];
-      }
-    }
-    const Bf16Pack tail0 = len >= 3 ? load_row(len - 3) : (len == 2 ? h2 : h1);
-    const Bf16Pack tail1 = len >= 2 ? load_row(len - 2) : h2;
-    const Bf16Pack tail2 = load_row(len - 1);
-    state += static_cast<int64_t>(slot) * params.conv_state_batch_stride;
-#pragma unroll
-    for (int32_t c = 0; c < 4; ++c) {
-      uint16_t* channel = state + (ch + c) * params.conv_state_c_stride;
-      channel[0] = tail0[c];
-      channel[params.conv_state_l_stride] = tail1[c];
-      channel[2 * params.conv_state_l_stride] = tail2[c];
-    }
-  } else {
-    h0 = load_row(offset - 3);
-    h1 = load_row(offset - 2);
-    h2 = load_row(offset - 1);
-  }
-
-  const auto* weight = static_cast<const uint16_t*>(params.weight_ptr);
-  Bf16Pack taps[4];
-  float bias[4];
-#pragma unroll
-  for (int32_t c = 0; c < 4; ++c) {
-    taps[c] = reinterpret_cast<const Bf16Pack*>(weight)[ch + c];
-    bias[c] =
-        params.bias_ptr != nullptr
-            ? unpack_bf16(static_cast<const uint16_t*>(params.bias_ptr)[ch + c])
-            : 0.0f;
-  }
-  auto* out = static_cast<uint16_t*>(params.out_ptr) +
-              static_cast<int64_t>(start + offset) * params.out_l_stride + ch;
-#pragma unroll 1
-  for (int32_t t = 0; t < min(BlockTokens, len - offset); ++t) {
-    const Bf16Pack row = load_row(offset + t);
-    Bf16Pack rounded;
-#pragma unroll
-    for (int32_t c = 0; c < 4; ++c) {
-      float value = bias[c] + unpack_bf16(h0[c]) * unpack_bf16(taps[c][0]) +
-                    unpack_bf16(h1[c]) * unpack_bf16(taps[c][1]) +
-                    unpack_bf16(h2[c]) * unpack_bf16(taps[c][2]) +
-                    unpack_bf16(row[c]) * unpack_bf16(taps[c][3]);
-      if (params.silu_activation) {
-        constexpr float kLog2e = 1.4426950408889634f;
-        value = value / (1.0f + exp2f(-value * kLog2e));
-      }
-      rounded[c] = static_cast<at::BFloat16>(value).x;
-    }
-    if (ch < qk_channels) {
-      float sum = 0.0f;
-#pragma unroll
-      for (int32_t c = 0; c < 4; ++c) {
-        const float v = unpack_bf16(rounded[c]);
-        sum += v * v;
-      }
-#pragma unroll
-      for (int32_t shift = 16; shift > 0; shift >>= 1) {
-        sum += __shfl_xor_sync(0xffffffffu, sum, shift, 32);
-      }
-      const float inv = rsqrtf(sum + 1e-6f);
-#pragma unroll
-      for (int32_t c = 0; c < 4; ++c) {
-        rounded[c] = static_cast<at::BFloat16>(unpack_bf16(rounded[c]) * inv).x;
-      }
-    }
-    *reinterpret_cast<Bf16Pack*>(out + static_cast<int64_t>(t) *
-                                           params.out_l_stride) = rounded;
-    h0 = h1;
-    h1 = h2;
-    h2 = row;
-  }
-}
-
 template <typename input_t, typename weight_t>
 void causal_conv1d_fwd_token_major_cuda(ConvParamsBase& params,
                                         cudaStream_t stream) {
@@ -825,8 +650,7 @@ void causal_conv1d_fwd(const at::Tensor& x,
                        const std::optional<at::Tensor>& cache_indices,
                        const std::optional<at::Tensor>& has_initial_state,
                        bool silu_activation,
-                       int64_t pad_slot_id,
-                       const std::optional<at::Tensor>& read_cache_indices) {
+                       int64_t pad_slot_id) {
   auto input_type = x.scalar_type();
   auto weight_type = weight.scalar_type();
   TORCH_CHECK(input_type == at::ScalarType::Float ||
@@ -883,13 +707,6 @@ void causal_conv1d_fwd(const at::Tensor& x,
                 "cache_indices must be a device tensor");
     CHECK_SHAPE(cache_indices_, batch_size);
   }
-  if (read_cache_indices.has_value() && read_cache_indices->defined()) {
-    auto read_cache_indices_ = read_cache_indices.value();
-    CHECK(read_cache_indices_.scalar_type() == at::ScalarType::Int);
-    CHECK(is_accel_device_tensor(read_cache_indices_))
-        << "read_cache_indices must be a device tensor";
-    CHECK_SHAPE(read_cache_indices_, batch_size);
-  }
 
   ConvParamsBase params;
   set_conv_params_fwd(params,
@@ -905,8 +722,7 @@ void causal_conv1d_fwd(const at::Tensor& x,
                       pad_slot_id,
                       query_start_loc,
                       cache_indices,
-                      has_initial_state,
-                      read_cache_indices);
+                      has_initial_state);
 
   if (conv_states.has_value()) {
     auto conv_states_ = conv_states.value();
@@ -929,33 +745,23 @@ void causal_conv1d_fwd(const at::Tensor& x,
       });
 }
 
-bool causal_conv1d_fwd_token_major(
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    at::Tensor& out,
-    const std::optional<at::Tensor>& bias,
-    const at::Tensor& conv_states,
-    const at::Tensor& query_start_loc,
-    const at::Tensor& cache_indices,
-    const at::Tensor& has_initial_state,
-    bool silu_activation,
-    int64_t pad_slot_id,
-    const std::optional<at::Tensor>& prefix_x,
-    const std::optional<at::Tensor>& read_cache_indices,
-    int32_t qk_channels) {
-  TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1);
+void causal_conv1d_fwd_token_major(const at::Tensor& x,
+                                   const at::Tensor& weight,
+                                   at::Tensor& out,
+                                   const std::optional<at::Tensor>& bias,
+                                   const at::Tensor& conv_states,
+                                   const at::Tensor& query_start_loc,
+                                   const at::Tensor& cache_indices,
+                                   const at::Tensor& has_initial_state,
+                                   bool silu_activation,
+                                   int64_t pad_slot_id) {
+  TORCH_CHECK(x.dim() == 2 && x.is_contiguous());
   TORCH_CHECK(out.sizes() == x.sizes() && out.is_contiguous());
   TORCH_CHECK(weight.dim() == 2 && weight.size(1) == 4);
   TORCH_CHECK(weight.size(0) == x.size(1));
   TORCH_CHECK(query_start_loc.scalar_type() == at::ScalarType::Int);
   TORCH_CHECK(cache_indices.scalar_type() == at::ScalarType::Int);
   TORCH_CHECK(has_initial_state.scalar_type() == at::ScalarType::Bool);
-  if (read_cache_indices.has_value() && read_cache_indices->defined()) {
-    CHECK(read_cache_indices->scalar_type() == at::ScalarType::Int);
-    CHECK(read_cache_indices->sizes() == cache_indices.sizes());
-    CHECK(is_accel_device_tensor(*read_cache_indices))
-        << "read_cache_indices must be a device tensor";
-  }
 
   ConvParamsBase params;
   memset(&params, 0, sizeof(params));
@@ -971,10 +777,6 @@ bool causal_conv1d_fwd_token_major(
   params.out_ptr = out.data_ptr();
   params.query_start_loc_ptr = query_start_loc.data_ptr();
   params.cache_indices_ptr = cache_indices.data_ptr();
-  params.read_cache_indices_ptr =
-      read_cache_indices.has_value() && read_cache_indices->defined()
-          ? read_cache_indices->data_ptr()
-          : params.cache_indices_ptr;
   params.has_initial_state_ptr = has_initial_state.data_ptr();
   params.x_c_stride = x.stride(1);
   params.x_l_stride = x.stride(0);
@@ -986,60 +788,13 @@ bool causal_conv1d_fwd_token_major(
   params.conv_state_batch_stride = conv_states.stride(0);
   params.conv_state_c_stride = conv_states.stride(-2);
   params.conv_state_l_stride = conv_states.stride(-1);
-  if (prefix_x.has_value() && prefix_x->defined()) {
-    CHECK(prefix_x->scalar_type() == x.scalar_type())
-        << "prefix_x dtype must match x";
-    CHECK(is_accel_device_tensor(*prefix_x))
-        << "prefix_x must be a device tensor";
-    if (prefix_x->dim() == 2) {
-      CHECK(params.batch == 1)
-          << "2D prefix_x is only supported for single-sequence prefill";
-      CHECK(prefix_x->size(0) == 3 && prefix_x->size(1) == x.size(1))
-          << "2D prefix_x must have shape [3, dim]";
-      params.prefix_x_batch_stride = 0;
-      params.prefix_x_l_stride = prefix_x->stride(0);
-      params.prefix_x_c_stride = prefix_x->stride(1);
-    } else {
-      CHECK(prefix_x->dim() == 3 && prefix_x->size(0) == params.batch &&
-            prefix_x->size(1) == 3 && prefix_x->size(2) == x.size(1))
-          << "3D prefix_x must have shape [batch, 3, dim]";
-      params.prefix_x_batch_stride = prefix_x->stride(0);
-      params.prefix_x_l_stride = prefix_x->stride(1);
-      params.prefix_x_c_stride = prefix_x->stride(2);
-    }
-    params.prefix_x_ptr = prefix_x->data_ptr();
-  }
 
   at::cuda::CUDAGuard device_guard{static_cast<char>(x.get_device())};
   auto stream = at::cuda::getCurrentCUDAStream().stream();
-
-  constexpr uintptr_t kPackAlignment = alignof(Bf16Pack);
-  const bool use_pack4 =
-      qk_channels > 0 && qk_channels <= x.size(1) && qk_channels % 128 == 0 &&
-      x.size(1) % 4 == 0 && x.stride(0) % 4 == 0 &&
-      x.scalar_type() == at::kBFloat16 &&
-      weight.scalar_type() == at::kBFloat16 &&
-      (!bias.has_value() || bias->scalar_type() == at::kBFloat16) &&
-      weight.stride(0) == 4 && weight.stride(1) == 1 &&
-      reinterpret_cast<uintptr_t>(params.x_ptr) % kPackAlignment == 0 &&
-      reinterpret_cast<uintptr_t>(params.weight_ptr) % kPackAlignment == 0 &&
-      reinterpret_cast<uintptr_t>(params.out_ptr) % kPackAlignment == 0;
-  if (use_pack4) {
-    constexpr int32_t kPackThreads = 128;
-    constexpr int32_t kPackTokens = 8;
-    const dim3 grid(params.batch,
-                    (params.seqlen + kPackTokens - 1) / kPackTokens,
-                    (params.dim + 4 * kPackThreads - 1) / (4 * kPackThreads));
-    causal_conv1d_bf16_pack4_kernel<kPackTokens>
-        <<<grid, kPackThreads, 0, stream>>>(params, qk_channels);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return true;
-  }
   DISPATCH_WTYPE_ITYPE_FLOAT_AND_HALF_AND_BF16(
       x.scalar_type(), "causal_conv1d_fwd_token_major", [&] {
         causal_conv1d_fwd_token_major_cuda<input_t, weight_t>(params, stream);
       });
-  return false;
 }
 
 }  // namespace musa

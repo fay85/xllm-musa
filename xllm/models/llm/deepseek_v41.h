@@ -25,7 +25,6 @@ limitations under the License.
 #include <unordered_set>
 #include <vector>
 
-#include "core/framework/config/kv_cache_config.h"
 #include "core/util/json_reader.h"
 #include "models/model_registry.h"
 
@@ -33,9 +32,9 @@ namespace xllm {
 
 // DeepSeek V4.1 Flash config.json -> ModelArgs loader plus its args policy.
 //
-// Shared V4.1 arguments for PyCausalLM and the MUSA native CausalLM. This
-// header registers the args loader and backend; the native factory is
-// registered only for MUSA in models/llm/musa/deepseek_v41_native.h.
+// deepseek_v41 is a TORCH-only, python-impl model (like glm5_next): this
+// header registers ONLY the args loader and the "llm" model backend; the
+// CausalLM is built by PyCausalLM via xllm.python.models.deepseek_v41.
 //
 // The V4.1 HF config keeps model_type / dtype / token ids / image_token_id at
 // the root and nests every text-side field under "text_config" (verified
@@ -125,13 +124,6 @@ inline void validate_deepseek_v41_args(const ModelArgs& args,
         << args.engram_max_ngram_size()
         << ", window_size=" << args.window_size();
   }
-  // SWA group chunk width is taken from window_size while the device block
-  // width is taken from block_size; anchoring the two (equality) is pending
-  // confirmation of the online config's window_size, so only block_size is
-  // asserted here.
-  CHECK_EQ(KVCacheConfig::get_instance().block_size(), 128)
-      << "DeepSeek V4.1 currently only supports block_size=128, got "
-      << KVCacheConfig::get_instance().block_size();
   CHECK_GT(args.n_routed_experts(), 0)
       << "deepseek_v41 config n_routed_experts must be > 0, got "
       << args.n_routed_experts();
@@ -275,8 +267,6 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
               "text_config.num_experts_per_tok",
               args->n_activated_experts());
   LOAD_ARG_OR(n_shared_experts, "text_config.n_shared_experts", 1);
-  LOAD_ARG_OR(first_k_dense_replace, "text_config.first_k_dense_replace", 0);
-  LOAD_ARG_OR(moe_layer_freq, "text_config.moe_layer_freq", 1);
   LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 2304);
   LOAD_ARG_OR(routed_scaling_factor, "text_config.routed_scaling_factor", 1.5f);
   LOAD_ARG_OR(scoring_func, "text_config.scoring_func", "sqrtsoftplus");
@@ -353,10 +343,8 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   LOAD_ARG_OR(engram_n_heads, "text_config.engram_n_heads", 0);
   LOAD_ARG_OR(engram_head_dim, "text_config.engram_head_dim", 0);
   // -1 is the "unset" sentinel, matching DeepseekV41Config.engram_pad_token_id
-  // in xllm/python/models/deepseek_v41.py. This args loader only feeds the
-  // Python impl via PyCausalLM::build_config_dict; C++ never indexes a tensor
-  // with this value. Keeping 2 here would overwrite Python's sentinel in the
-  // service path and defeat its "engram enabled but pad id unset" guard.
+  // in xllm/python/models/deepseek_v41.py. Python and MLU Engram reject an
+  // unset or out-of-vocabulary pad id when enabled.
   LOAD_ARG_OR(engram_pad_token_id, "text_config.engram_pad_token_id", -1);
   LOAD_ARG_OR(engram_compressed_vocab_size,
               "text_config.engram_compressed_vocab_size",
@@ -436,7 +424,9 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   return true;
 }
 
-// Register the shared deepseek_v41 model backend.
+// Register the deepseek_v41 model backend ("llm"); no C++ CausalLM class is
+// registered because the model runs exclusively through the python executor
+// (--model_impl=python -> PyCausalLM -> xllm.python.models.deepseek_v41).
 REGISTER_MODEL_BACKEND(deepseek_v41, "llm");
 
 // register the model args

@@ -63,20 +63,23 @@ inline bool get_enable_thinking_from_request(
                                    reasoning_parser_format);
 }
 
-inline std::string take_pending_tool_parser_text(
-    StreamOutputParser* stream_parser,
-    size_t index) {
-  if (stream_parser == nullptr) {
-    return "";
+inline bool should_run_tool_call_parser(
+    const std::vector<xllm::JsonTool>& tools,
+    const function_call::FunctionCallParser& parser) {
+  return !tools.empty() || parser.parses_response_envelope();
+}
+
+inline bool should_run_tool_call_parser(
+    const std::vector<xllm::JsonTool>& tools,
+    const std::string& parser_format) {
+  if (parser_format.empty()) {
+    return false;
   }
-  auto* parser = stream_parser->get_tool_call_parser(index);
-  if (parser == nullptr) {
-    return "";
+  if (!tools.empty()) {
+    return true;
   }
-  auto* detector = parser->get_detector();
-  auto* qwen_detector =
-      dynamic_cast<function_call::Qwen3CoderDetector*>(detector);
-  return qwen_detector == nullptr ? "" : qwen_detector->finish_pending_text();
+  return should_run_tool_call_parser(
+      tools, function_call::FunctionCallParser(tools, parser_format));
 }
 
 inline bool check_for_unstreamed_tool_args(
@@ -135,7 +138,7 @@ inline ToolCallResult process_tool_calls(
 
   function_call::FunctionCallParser parser(tools, parser_format);
 
-  if (!parser.has_tool_call(text)) {
+  if (!parser.has_tool_call(text) && !parser.parses_response_envelope()) {
     result.text = std::move(text);
     result.finish_reason = std::move(finish_reason);
     return result;

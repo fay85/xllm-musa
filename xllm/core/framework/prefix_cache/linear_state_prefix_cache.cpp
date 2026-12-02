@@ -22,13 +22,29 @@ limitations under the License.
 
 namespace xllm {
 
+std::vector<uint8_t> LinearStatePrefixCache::probe(
+    const Slice<XXH3Key>& hashes) const {
+  std::vector<uint8_t> hits;
+  hits.reserve(hashes.size());
+  for (const auto& hash : hashes) {
+    const auto iter = cached_blocks_.find(hash);
+    const bool hit =
+        iter != cached_blocks_.end() && iter->second->block.is_valid();
+    hits.emplace_back(hit ? 1 : 0);
+  }
+  while (!hits.empty() && hits.back() == 0) {
+    hits.pop_back();
+  }
+  return hits;
+}
+
 std::vector<Block> LinearStatePrefixCache::match(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& existed_shared_blocks,
     const MMData& mm_data,
     const Slice<XXH3Key>& block_hashes) {
-  const size_t n_blocks =
-      num_hash_blocks(hasher_type_, token_ids.size(), block_size_);
+  const size_t n_blocks = num_hash_blocks(
+      options_.hasher_type(), token_ids.size(), options_.block_size());
   if (n_blocks == 0) {
     return {};
   }
@@ -50,6 +66,7 @@ std::vector<Block> LinearStatePrefixCache::match(
       blocks.emplace_back();
       return false;
     }
+    claim_matched_block(iter->second);
     blocks.emplace_back(iter->second->block);
     lru_lst_.remove_node(iter->second);
     node_list.push_front(iter->second);
@@ -71,13 +88,16 @@ std::vector<Block> LinearStatePrefixCache::match(
         existed_shared_blocks.empty()
             ? XXH3Key{}
             : XXH3Key{existed_shared_blocks.back().get_immutable_hash_value()};
-    auto hasher =
-        BlockHasher::create(hasher_type_, mm_data, start_block * block_size_);
+    auto hasher = BlockHasher::create(
+        options_.hasher_type(), mm_data, start_block * options_.block_size());
     for (size_t b = start_block; b < n_blocks; ++b) {
-      const size_t i = b * block_size_;
+      const size_t i = b * options_.block_size();
       const uint8_t* pre_hash_value = (b == 0) ? nullptr : token_hash_key.data;
-      hasher->compute(
-          token_ids, i, i + block_size_, pre_hash_value, token_hash_key);
+      hasher->compute(token_ids,
+                      i,
+                      i + options_.block_size(),
+                      pre_hash_value,
+                      token_hash_key);
       if (probe(token_hash_key)) {
         last_hit_idx = b;
         has_any_hit = true;
@@ -110,14 +130,17 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
                                       size_t existed_shared_blocks_num,
                                       const MMData& mm_data,
                                       const Slice<XXH3Key>& block_hashes) {
+  check_cached_block_count();
   const int64_t now = absl::ToUnixMicros(absl::Now());
   // align tokens to block boundary
-  const size_t n_blocks =
-      std::min(num_hash_blocks(hasher_type_, token_ids.size(), block_size_),
-               blocks.size());
+  const size_t n_blocks = std::min(
+      num_hash_blocks(
+          options_.hasher_type(), token_ids.size(), options_.block_size()),
+      blocks.size());
 
   if (n_blocks <= existed_shared_blocks_num) {
-    return n_blocks * block_size_;
+    check_cached_block_count();
+    return n_blocks * options_.block_size();
   }
 
   DNodeList node_list;
@@ -133,11 +156,12 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
   XXH3Key token_hash_key{};
   std::unique_ptr<BlockHasher> hasher;
   if (!use_precomputed) {
-    hasher = BlockHasher::create(hasher_type_, mm_data, /*start=*/0);
+    hasher = BlockHasher::create(options_.hasher_type(), mm_data, /*start=*/0);
     const uint8_t* prev_hash = nullptr;
     for (size_t b = 0; b < existed_shared_blocks_num; ++b) {
-      const size_t i = b * block_size_;
-      hasher->compute(token_ids, i, i + block_size_, prev_hash, token_hash_key);
+      const size_t i = b * options_.block_size();
+      hasher->compute(
+          token_ids, i, i + options_.block_size(), prev_hash, token_hash_key);
       prev_hash = token_hash_key.data;
     }
   }
@@ -146,11 +170,14 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
       token_hash_key = block_hashes[block_idx];
       return;
     }
-    const size_t i = block_idx * block_size_;
+    const size_t i = block_idx * options_.block_size();
     const uint8_t* pre_hash_value =
         (block_idx == 0) ? nullptr : token_hash_key.data;
-    hasher->compute(
-        token_ids, i, i + block_size_, pre_hash_value, token_hash_key);
+    hasher->compute(token_ids,
+                    i,
+                    i + options_.block_size(),
+                    pre_hash_value,
+                    token_hash_key);
   };
 
   for (size_t block_idx = existed_shared_blocks_num; block_idx < n_blocks;
@@ -171,6 +198,10 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
       lru_lst_.remove_node(iter->second);
       node_list.push_front(iter->second);
     } else {
+      // A new hash must name a block that is not already registered under
+      // another hash. One physical block, one chain key.
+      CHECK(blocks_by_id_.find(blocks[block_idx].id()) == blocks_by_id_.end())
+          << "Duplicate block id " << blocks[block_idx].id();
       Node* new_node = new Node();
 
       new_node->block = blocks[block_idx];
@@ -179,17 +210,19 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
       node_list.push_front(new_node);
 
       cached_blocks_.emplace(std::make_pair(token_hash_key, new_node));
+      blocks_by_id_.insert(new_node->block.id());
 
       num_blocks_++;
     }
   }
 
-  const size_t n_tokens = n_blocks * block_size_;
+  const size_t n_tokens = n_blocks * options_.block_size();
   while (!node_list.is_empty()) {
     Node* node = node_list.pop_front();
     lru_lst_.push_back(node);
   }
 
+  check_cached_block_count();
   return n_tokens;
 }
 

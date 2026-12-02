@@ -2,8 +2,24 @@ include(cc_library)
 
 cc_library(
   NAME
+    xgrammar_constraint
+  HDRS
+    fnv1a.h
+    xgrammar_constraint.h
+  SRCS
+    xgrammar_constraint.cpp
+  DEPS
+    :tokenizer
+    glog::glog
+    torch
+    $<$<BOOL:${USE_XGRAMMAR}>:xgrammar>
+)
+
+cc_library(
+  NAME
     json_object_grammar
   HDRS
+    fnv1a.h
     json_object_grammar.h
   SRCS
     json_object_grammar.cpp

@@ -192,21 +192,31 @@ void fill_multi_block_table_slices(DecodeRowContext& ctx) {
 void append_paged_kv_row(const Slice<int32_t>& block_table,
                          int32_t kv_seq_len,
                          int32_t block_size,
-                         DecodeBuildBuffers& buf) {
+                         DecodeBuildBuffers& buf,
+                         bool ring_layout = false) {
   CHECK_GT(block_size, 0) << "invalid block_size=" << block_size;
   const int32_t effective_kv_seq_len = std::max(kv_seq_len, 1);
   const int32_t page_count =
       (effective_kv_seq_len + block_size - 1) / block_size;
-  CHECK_LE(static_cast<size_t>(page_count), block_table.size())
-      << "row KV length exceeds block-table capacity, kv_seq_len=" << kv_seq_len
-      << ", page_count=" << page_count
-      << ", block_table_size=" << block_table.size();
+  if (!ring_layout) {
+    CHECK_LE(static_cast<size_t>(page_count), block_table.size())
+        << "row KV length exceeds block-table capacity, kv_seq_len="
+        << kv_seq_len << ", page_count=" << page_count
+        << ", block_table_size=" << block_table.size();
+  }
   if (buf.out_paged_kv_indptr.empty()) {
     buf.out_paged_kv_indptr.emplace_back(0);
   }
-  buf.out_paged_kv_indices.insert(buf.out_paged_kv_indices.end(),
-                                  block_table.begin(),
-                                  block_table.begin() + page_count);
+  if (ring_layout) {
+    for (int32_t page = 0; page < page_count; ++page) {
+      buf.out_paged_kv_indices.emplace_back(
+          block_table[page % block_table.size()]);
+    }
+  } else {
+    buf.out_paged_kv_indices.insert(buf.out_paged_kv_indices.end(),
+                                    block_table.begin(),
+                                    block_table.begin() + page_count);
+  }
   buf.out_paged_kv_indptr.emplace_back(buf.out_paged_kv_indptr.back() +
                                        page_count);
   buf.out_paged_kv_last_page_len.emplace_back(
@@ -280,18 +290,33 @@ int32_t calc_slot_id(int32_t position,
   return block_id * block_size + block_offset;
 }
 
-int32_t calc_ring_slot_id(int32_t position,
-                          const Slice<int32_t>& block_table_slice,
-                          int32_t block_size) {
+namespace {
+
+int32_t lookup_ring_slot_id(int32_t position,
+                            const Slice<int32_t>& block_table_slice,
+                            int32_t block_size) {
   CHECK_GT(block_size, 0) << "invalid block_size=" << block_size;
   CHECK_GE(position, 0) << "invalid position=" << position;
   CHECK(!block_table_slice.empty()) << "circular block table must not be empty";
   const int32_t block_idx =
       (position / block_size) % static_cast<int32_t>(block_table_slice.size());
   const int32_t block_id = block_table_slice[block_idx];
-  CHECK_GE(block_id, 0) << "invalid circular block_id=" << block_id;
+  if (block_id < 0) {
+    return block_id;
+  }
   const int32_t block_offset = position % block_size;
   return block_id * block_size + block_offset;
+}
+
+}  // namespace
+
+int32_t calc_ring_slot_id(int32_t position,
+                          const Slice<int32_t>& block_table_slice,
+                          int32_t block_size) {
+  const int32_t slot_id =
+      lookup_ring_slot_id(position, block_table_slice, block_size);
+  CHECK_GE(slot_id, 0) << "invalid circular block_id=" << slot_id;
+  return slot_id;
 }
 
 std::vector<int32_t> build_grouped_prefill_swa_slots(const ForwardInput& input,
@@ -316,7 +341,7 @@ std::vector<int32_t> build_grouped_prefill_swa_slots(const ForwardInput& input,
     const Slice<int32_t>& swa_block_table =
         ctx.multi_block_tables.front()[static_cast<size_t>(seq_id)];
     for (int32_t query_idx = 0; query_idx < q_len; ++query_idx) {
-      slots.emplace_back(calc_ring_slot_id(
+      slots.emplace_back(lookup_ring_slot_id(
           query_start + query_idx, swa_block_table, block_size));
     }
   }
@@ -474,6 +499,13 @@ void append_decode_row(const DecodeRowContext& ctx,
             ctx.multi_block_tables[m][row.seq_id];
         buf.out_multi_block_tables[m].emplace_back(block_table_slice.begin(),
                                                    block_table_slice.end());
+      }
+      if (row_kv_seq_len.has_value()) {
+        append_paged_kv_row(ctx.multi_block_tables.front()[row.seq_id],
+                            *row_kv_seq_len,
+                            block_size,
+                            buf,
+                            true);
       }
     }
   } else {
@@ -684,6 +716,12 @@ void update_input_params(ModelInputParams& input_params,
             create_2d_tensor(manager_tables, torch::kInt));
       }
       input_params.attention.host.block_tables = torch::Tensor();
+      input_params.attention.device.paged_kv_indptr =
+          make_cpu_int_tensor(buf.out_paged_kv_indptr);
+      input_params.attention.device.paged_kv_indices =
+          make_cpu_int_tensor(buf.out_paged_kv_indices);
+      input_params.attention.device.paged_kv_last_page_len =
+          make_cpu_int_tensor(buf.out_paged_kv_last_page_len);
     } else {
       input_params.attention.host.block_tables =
           create_flat_2d_tensor(buf.out_block_tables,
@@ -730,6 +768,19 @@ void update_execution_batch_metadata(
   metadata.num_tokens = query_start_loc.back();
   metadata.num_scheduled_tokens = std::move(num_scheduled_tokens);
   metadata.query_start_loc = std::move(query_start_loc);
+}
+
+void update_draft_execution_batch_metadata(ModelInputParams& input_params,
+                                           int64_t num_rows) {
+  CHECK_GT(num_rows, 0) << "a draft step must execute at least one row";
+  CHECK_LE(num_rows, std::numeric_limits<int32_t>::max())
+      << "draft execution token count exceeds int32 range";
+  ExecutionBatchMetadata& metadata = input_params.execution_batch;
+  metadata.num_reqs = static_cast<int32_t>(num_rows);
+  metadata.num_computed_tokens.assign(static_cast<size_t>(num_rows), 0);
+  metadata.is_prefilling.assign(static_cast<size_t>(num_rows), 0);
+  update_execution_batch_metadata(
+      input_params, std::vector<int32_t>(static_cast<size_t>(num_rows), 1));
 }
 
 torch::Tensor make_cpu_int_tensor(const std::vector<int32_t>& values) {

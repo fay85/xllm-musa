@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -349,28 +350,6 @@ TEST(SpecDecodeInputBuilderTest, ValidateInputsNonAtbExpansion) {
             std::vector<int32_t>({2, 3, 4, 2, 3, 4}));
 }
 
-TEST(SpecDecodeInputBuilderTest, UpdatesDenseValidateExecutionBatchMetadata) {
-  ModelInputParams params;
-  params.execution_batch.num_reqs = 2;
-  params.execution_batch.num_tokens = 2;
-  params.execution_batch.num_scheduled_tokens = {1, 1};
-  params.execution_batch.num_computed_tokens = {7, 11};
-  params.execution_batch.query_start_loc = {0, 1, 2};
-  params.execution_batch.is_prefilling = {0, 0};
-
-  update_execution_batch_metadata(params, {16, 16});
-
-  EXPECT_EQ(params.execution_batch.num_reqs, 2);
-  EXPECT_EQ(params.execution_batch.num_tokens, 32);
-  EXPECT_EQ(params.execution_batch.num_scheduled_tokens,
-            std::vector<int32_t>({16, 16}));
-  EXPECT_EQ(params.execution_batch.query_start_loc,
-            std::vector<int32_t>({0, 16, 32}));
-  EXPECT_EQ(params.execution_batch.num_computed_tokens,
-            std::vector<int32_t>({7, 11}));
-  EXPECT_EQ(params.execution_batch.is_prefilling, std::vector<uint8_t>({0, 0}));
-}
-
 TEST(SpecDecodeInputBuilderTest,
      UpdatesVariableValidateExecutionBatchMetadata) {
   ModelInputParams params;
@@ -395,32 +374,36 @@ TEST(SpecDecodeInputBuilderTest,
             std::vector<uint8_t>({0, 0, 0}));
 }
 
-TEST(SpecDecodeInputBuilderTest, AppendDecodeRowTokenKinds) {
-  std::vector<int32_t> kv_seq_lens = to_layout_seq_lens({5, 9});
-  torch::Tensor token_ids = torch::tensor({10, 20}, torch::kInt);
-  torch::Tensor positions = torch::tensor({4, 8}, torch::kInt);
-  torch::Tensor block_tables =
-      torch::tensor({{0, 1, 2}, {3, 4, 5}}, torch::kInt);
-  ForwardInput input =
-      make_forward_input(token_ids, positions, block_tables, kv_seq_lens);
-  DecodeRowContext ctx = make_decode_row_context(input);
+TEST(SpecDecodeInputBuilderTest,
+     DraftExecutionRowsUseDecodeSemanticsIndependentOfAttentionMode) {
+  ModelInputParams params;
+  params.meta.num_sequences = 2;
+  params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  params.execution_batch.num_reqs = 2;
+  params.execution_batch.num_computed_tokens = {17, 22};
+  params.execution_batch.is_prefilling = {1, 1};
 
-  DecodeBuildBuffers buf;
-  append_decode_row(
-      ctx,
-      {.seq_id = 1, .use_input_token = true, .position_offset = 0},
-      /*block_size=*/4,
-      buf);
-  append_decode_row(ctx,
-                    {.seq_id = 0, .token_id = 123, .position_offset = 0},
-                    /*block_size=*/4,
-                    buf);
-  append_decode_row(ctx,
-                    {.seq_id = 0, .token_id = -2, .position_offset = 0},
-                    /*block_size=*/4,
-                    buf);
+  update_draft_execution_batch_metadata(params, /*num_rows=*/4);
 
-  EXPECT_EQ(buf.out_token_ids, std::vector<int32_t>({20, 123, -2}));
+  EXPECT_EQ(params.execution_batch.num_reqs, 4);
+  EXPECT_EQ(params.execution_batch.num_tokens, 4);
+  EXPECT_EQ(params.execution_batch.num_scheduled_tokens,
+            std::vector<int32_t>({1, 1, 1, 1}));
+  EXPECT_EQ(params.execution_batch.query_start_loc,
+            std::vector<int32_t>({0, 1, 2, 3, 4}));
+  EXPECT_EQ(params.execution_batch.num_computed_tokens,
+            std::vector<int32_t>({0, 0, 0, 0}));
+  EXPECT_EQ(params.execution_batch.is_prefilling,
+            std::vector<uint8_t>({0, 0, 0, 0}));
+  EXPECT_EQ(params.meta.num_sequences, 2);
+  EXPECT_TRUE(params.meta.batch_forward_type.is_chunked_prefill());
+  EXPECT_DEATH(update_draft_execution_batch_metadata(params, /*num_rows=*/0),
+               "at least one row");
+  EXPECT_DEATH(
+      update_draft_execution_batch_metadata(
+          params,
+          static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1),
+      "int32 range");
 }
 
 TEST(SpecDecodeInputBuilderTest, AppendDecodeRowUsesInputBlockTableLayout) {
@@ -440,8 +423,9 @@ TEST(SpecDecodeInputBuilderTest, AppendDecodeRowUsesInputBlockTableLayout) {
                     buf);
 
   expect_position_ids(buf, {10});
+  EXPECT_EQ(buf.out_token_ids, std::vector<int32_t>({99}));
   EXPECT_EQ(buf.out_new_cache_slots, std::vector<int32_t>({22}));
-  ASSERT_EQ(buf.out_block_tables.size(), 0);
+  EXPECT_TRUE(buf.out_block_tables.empty());
 }
 
 TEST(SpecDecodeInputBuilderTest, ValidateRowsStartFromCorrectedCurrentView) {
@@ -653,38 +637,6 @@ TEST(SpecDecodeInputBuilderTest, AppendDecodeRowFromLastStep) {
   EXPECT_EQ(buf.out_kv_seq_lens, to_layout_seq_lens({6, 10}));
 }
 
-TEST(SpecDecodeInputBuilderTest, CalcSlotIdOutOfRangeDeath) {
-  std::vector<int32_t> block_table = {0};
-  EXPECT_DEATH(calc_slot_id(/*position=*/4,
-                            to_slice(block_table),
-                            /*block_size=*/4),
-               "block table index out of range");
-}
-
-TEST(SpecDecodeInputBuilderTest, CalcSlotIdUsesDcpLogicalBlockSize) {
-  std::vector<int32_t> block_table = {7};
-
-  EXPECT_EQ(calc_slot_id(/*position=*/22,
-                         to_slice(block_table),
-                         /*block_size=*/16 * 8),
-            7 * 128 + 22);
-}
-
-TEST(DraftProbsBuilderTest, ValidateProposalPreservesDenseDistribution) {
-  auto draft_probs =
-      torch::tensor({{0.1f, 0.2f, 0.7f}, {0.6f, 0.1f, 0.3f}}, torch::kFloat32);
-  auto token_ids = torch::tensor({1, 0}, torch::kInt64);
-  const DraftProposal proposal = build_validate_proposal(
-      {token_ids}, {draft_probs}, /*draft_probs_required=*/true);
-  proposal.validate(/*expected_batch_size=*/2,
-                    /*expected_vocab_size=*/3,
-                    /*expected_num_speculative_tokens=*/1);
-  ASSERT_TRUE(proposal.draft_probs().has_value());
-  EXPECT_TRUE(torch::allclose(proposal.draft_probs().value().select(1, 0),
-                              draft_probs));
-  EXPECT_TRUE(torch::equal(proposal.token_ids().select(1, 0), token_ids));
-}
-
 // One block-table column is a logical block: with kv_split_size=4 a physical
 // block of 128 tokens spans 512 tokens, so position 200 stays in column 0 and
 // 513 is the first position of column 1. Reading the table with the physical
@@ -712,6 +664,10 @@ TEST(SpecDecodeInputBuilderTest, CalcSlotIdCrossesOneColumnPerLogicalBlock) {
                          to_slice(block_table),
                          /*block_size=*/128),
             9 * 128 + 72);
+  EXPECT_DEATH(calc_slot_id(/*position=*/1024,
+                            to_slice(block_table),
+                            /*block_size=*/512),
+               "block table index out of range");
 }
 
 TEST(SpecDecodeInputBuilderTest, CalcRingSlotIdWrapsSlidingWindowBlocks) {
@@ -773,6 +729,59 @@ TEST(SpecDecodeInputBuilderTest, MultiBlockDraftSingleRowPerSeq) {
             std::vector<int32_t>({13, 14, 15}));
 }
 
+TEST(SpecDecodeInputBuilderTest, ExportsRowPagingForWrappedMultiBlockQueries) {
+  constexpr int32_t kQueryWidth = 4;
+  constexpr int32_t kBlockSize = 128;
+  ForwardInput input =
+      make_multiblock_forward_input(torch::Tensor(),
+                                    torch::tensor({1020}, torch::kInt),
+                                    {torch::tensor({{2, 5}}, torch::kInt)},
+                                    to_layout_seq_lens({1021}));
+  DecodeRowContext ctx = make_decode_row_context(input);
+  DecodeBuildBuffers buf;
+  for (int32_t token = 0; token < kQueryWidth; ++token) {
+    RowSpec row;
+    row.seq_id = 0;
+    row.position_offset = token;
+    row.kv_len_offset = kQueryWidth - 1;
+    row.append_token = false;
+    row.append_q_len_one = true;
+    row.append_block_table = true;
+    append_decode_row(ctx, row, kBlockSize, buf);
+  }
+
+  std::vector<int32_t> expected_pages;
+  for (int32_t page = 0; page < 32; ++page) {
+    expected_pages.emplace_back(page % 2 == 0 ? 2 : 5);
+  }
+  EXPECT_EQ(buf.out_paged_kv_indptr, std::vector<int32_t>({0, 8, 16, 24, 32}));
+  EXPECT_EQ(buf.out_paged_kv_indices, expected_pages);
+  EXPECT_EQ(buf.out_paged_kv_last_page_len,
+            std::vector<int32_t>(kQueryWidth, kBlockSize));
+  EXPECT_EQ(buf.out_new_cache_slots,
+            std::vector<int32_t>({764, 765, 766, 767}));
+
+  update_input_params(input.input_params,
+                      buf,
+                      1,
+                      std::move(buf.out_q_seq_lens),
+                      std::move(buf.out_q_cu_seq_lens),
+                      buf.meta.kv_max_seq_len,
+                      std::move(buf.out_kv_seq_lens),
+                      true);
+  const auto& params = input.input_params;
+  EXPECT_FALSE(params.attention.host.block_tables.defined());
+  ASSERT_EQ(params.multi_block_tables.size(), 1);
+  EXPECT_EQ(params.multi_block_tables.front().size(0), kQueryWidth);
+  EXPECT_EQ(params.multi_block_tables.front().size(1), 2);
+  EXPECT_EQ(tensor_to_vec_int32(params.attention.device.paged_kv_indptr),
+            std::vector<int32_t>({0, 8, 16, 24, 32}));
+  EXPECT_EQ(tensor_to_vec_int32(params.attention.device.paged_kv_indices),
+            expected_pages);
+  EXPECT_EQ(tensor_to_vec_int32(params.attention.device.paged_kv_last_page_len),
+            std::vector<int32_t>(kQueryWidth, kBlockSize));
+}
+
 TEST(SpecDecodeInputBuilderTest, GroupedPrefillBuildsSwaRingSlots) {
   ForwardInput input;
   input.input_params.meta.num_sequences = 2;
@@ -797,6 +806,19 @@ TEST(SpecDecodeInputBuilderTest, GroupedPrefillSwaSlotsWrapRing) {
 
   EXPECT_EQ(build_grouped_prefill_swa_slots(input, /*block_size=*/4),
             std::vector<int32_t>({40, 41, 42}));
+}
+
+TEST(SpecDecodeInputBuilderTest, GroupedPrefillKeepsSkippedSwaSlotsAligned) {
+  ForwardInput input;
+  input.input_params.meta.num_sequences = 2;
+  input.positions_host = torch::tensor({3, 4, 5, 8}, torch::kInt);
+  input.input_params.attention.host.q_seq_lens = to_layout_seq_lens({3, 1});
+  input.input_params.attention.host.kv_seq_lens = to_layout_seq_lens({6, 9});
+  input.input_params.multi_block_tables = {
+      torch::tensor({{-1, 21, -1}, {31, 32, 33}}, torch::kInt)};
+
+  EXPECT_EQ(build_grouped_prefill_swa_slots(input, /*block_size=*/4),
+            std::vector<int32_t>({-1, 84, 85, 132}));
 }
 
 TEST(SpecDecodeInputBuilderTest, MultiBlockKeepsSparseAbsoluteRows) {

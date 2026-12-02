@@ -19,7 +19,6 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
-#include <map>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -40,9 +39,14 @@ limitations under the License.
 #if defined(USE_DCU)
 #include "platform/dcu/dcu_layer_synchronizer.h"
 #endif
+#if defined(USE_MUSA)
+#include "platform/musa/musa_layer_synchronizer.h"
+#endif
 
+#include "core/framework/model/model_sampling_input.h"
 #include "core/framework/model/mtp_topk_state.h"
 #include "core/framework/multimodal/mm_batch_data.h"
+#include "core/platform/platform.h"
 #include "framework/batch/batch_forward_type.h"
 #include "framework/parallel_state/npu_cp_plan.h"
 #include "framework/parallel_state/npu_dp_ep_padding.h"
@@ -51,6 +55,7 @@ limitations under the License.
 #include "util/tensor_helper.h"
 
 namespace xllm {
+class GraphEagerContext;
 namespace npu {
 struct AclGraphTaskUpdateContext;
 }  // namespace npu
@@ -350,6 +355,9 @@ using RecModelInputParams = std::variant<std::monostate,
                                          LlmRecMultiRoundParams>;
 
 struct AttentionHostInput {
+  // Worker-local CPU positions for the current forward, before graph padding
+  // or CP sharding. Undefined for inputs produced only on the device.
+  torch::Tensor positions;
   // Worker-local request spans retained when MTP expands attention into token
   // rows. Generated after transport; normal scheduler inputs leave this empty.
   std::vector<int32_t> kpool_query_lens;
@@ -362,12 +370,6 @@ struct AttentionHostInput {
   std::vector<int32_t> ring_cur_seqlen;
   std::vector<int32_t> ring_cache_seqlen;
   torch::Tensor block_tables;
-
-  // MUSA graph replay keeps these paged-KV metadata tensors on the host
-  // structure while staging decode inputs.
-  torch::Tensor paged_kv_indptr;
-  torch::Tensor paged_kv_indices;
-  torch::Tensor paged_kv_last_page_len;
 
   const int32_t* graph_q_seq_lens_data = nullptr;
   const int32_t* graph_kv_seq_lens_data = nullptr;
@@ -402,11 +404,11 @@ struct AttentionDeviceInput {
     AttentionDeviceInput out;
     out.q_seq_lens = safe_to(q_seq_lens, device, true);
     out.kv_seq_lens = safe_to(kv_seq_lens, device, true);
-#if !defined(USE_CUDA) && !defined(USE_MUSA)
-    out.q_cu_seq_lens = safe_to(q_cu_seq_lens, device, true);
-#else
-    out.q_cu_seq_lens = q_cu_seq_lens;
-#endif
+    if constexpr (Platform::is_cuda() || Platform::is_musa()) {
+      out.q_cu_seq_lens = q_cu_seq_lens;
+    } else {
+      out.q_cu_seq_lens = safe_to(q_cu_seq_lens, device, true);
+    }
     out.new_cache_slots = safe_to(new_cache_slots, device, true);
     out.block_tables = safe_to(block_tables, device, true);
     out.paged_kv_indptr = safe_to(paged_kv_indptr, device);
@@ -767,13 +769,25 @@ struct BlockTransferInfo {
     return *this;
   }
 
-  std::string to_string() const {
-    std::string rt = ", has_key:";
-    for (int i = 0; i < 16; i++) {
-      rt += std::to_string(int64_t(hash_key[i])) + " ";
+  // Hex of the 16-byte XXH3 block hash, matching the hash suffix of a
+  // Store key. Decimal byte dumps are not comparable across Prefill GET and
+  // Decode PUT logs.
+  std::string hash_hex() const {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex(XXH3_128BITS_HASH_VALUE_LEN * 2, '0');
+    for (uint32_t i = 0; i < XXH3_128BITS_HASH_VALUE_LEN; ++i) {
+      hex[i * 2] = kHex[hash_key[i] >> 4];
+      hex[i * 2 + 1] = kHex[hash_key[i] & 0x0f];
     }
+    return hex;
+  }
+
+  std::string to_string() const {
     return std::to_string(src_block_id) + "->" + std::to_string(dst_block_id) +
-           ", " + std::to_string(uint32_t(transfer_type)) + rt;
+           ", type=" + std::to_string(static_cast<uint32_t>(block_type)) +
+           ", transfer=" +
+           std::to_string(static_cast<uint32_t>(transfer_type)) +
+           ", hash=" + hash_hex();
   }
 };
 
@@ -786,6 +800,15 @@ struct BatchInputMeta {
   uint64_t batch_id = 0;
   bool requires_host_restore = false;
   bool is_graph_warmup = false;
+  // Rows per logical sequence of a NON-expanded spec-verify batch (1 = not a
+  // packed verify). The validate builder that expands each sequence into
+  // num_speculative_tokens+1 q=1 decode rows sets this so the graph runner can
+  // tell such a batch apart from a plain decode whose token-row count happens
+  // to be the same; the chunked/expanded layout keeps 1 because its width is
+  // already carried by the per-sequence linear-state / query-chunk metadata.
+  int32_t spec_verify_width = 1;
+  // Local MTP scheduling metadata; Python owns the cross-step top-k state.
+  int32_t mtp_draft_step = 0;
 };
 
 // Stable, model-execution view of the logical batch. Unlike
@@ -801,11 +824,14 @@ struct ExecutionBatchMetadata {
 };
 
 struct ModelEmbeddingInput {
+  // Optional upstream host token view. Device-side replacement or generation
+  // can make it stale: it never describes speculative rows (see
+  // has_device_rewritten_tokens), and consumers must still validate its shape
+  // and placeholder ids before reuse.
+  torch::Tensor input_token_ids_host;
+
   // input embedding
   mutable torch::Tensor input_embedding;
-  // Current-token embedding staged by the MTP graph path. Eager callers may
-  // leave this undefined and fall back to the normal embedding lookup.
-  torch::Tensor mtp_token_embedding;
 
   // embedding ids of each sequence
   std::vector<int32_t> embedding_ids;
@@ -821,7 +847,8 @@ struct ModelEmbeddingInput {
   // request ids of each sequence, used by suffix decoding request identity
   std::vector<std::string> request_ids;
 
-  // V4.1 Engram history, newest token first per request.
+  // V4.1 Engram history, newest token first per request. Host KV restore
+  // does not restore the Python-side compressed-token slot cache.
   std::vector<int32_t> engram_lookback_token_ids;
 
   // chunked prefill case of speculative decoding
@@ -829,6 +856,7 @@ struct ModelEmbeddingInput {
   std::vector<int32_t> extra_token_ids;
 
   // Prompt-tail bootstrap pairs: [receiver-local SWA slot, token id].
+  // Engram history is Python-owned and is not part of the transferred KV.
   std::vector<int32_t> engram_history;
 
   // Precomputed shifted token ids for MTP prefill, aligned with tokens.
@@ -841,7 +869,6 @@ struct ModelEmbeddingInput {
   ModelEmbeddingInput to(const torch::Device& device) const {
     ModelEmbeddingInput out;
     out.input_embedding = safe_to(input_embedding, device);
-    out.mtp_token_embedding = safe_to(mtp_token_embedding, device, true);
     out.embedding_ids = embedding_ids;
     out.linear_state_ids = linear_state_ids;
     out.linear_state_indices = safe_to(linear_state_indices, device, true);
@@ -850,6 +877,7 @@ struct ModelEmbeddingInput {
         safe_to(linear_state_read_indices, device, true);
     out.request_ids = request_ids;
     out.engram_lookback_token_ids = engram_lookback_token_ids;
+    out.input_token_ids_host = input_token_ids_host;
     out.extra_token_ids = extra_token_ids;
     out.engram_history = engram_history;
     out.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
@@ -887,13 +915,8 @@ struct MultiModalInput {
   mutable std::vector<torch::Tensor> deep_stacks;
 
   MultiModalInput to(const torch::Device& device) const {
-    return to(device, /*keep_vision_grid_on_host=*/false);
-  }
-
-  MultiModalInput to(const torch::Device& device,
-                     bool keep_vision_grid_on_host) const {
     MultiModalInput out;
-    out.mm_data = MMBatchData::to(mm_data, device, keep_vision_grid_on_host);
+    out.mm_data = MMBatchData::to(mm_data, device);
     out.deep_stacks = deep_stacks;
     return out;
   }
@@ -913,12 +936,9 @@ struct ParallelInput {
   // max kv seq len of all dp shards. Graph key generation uses this so empty
   // DP decode ranks pick the same graph as ranks with real decode tokens.
   std::vector<int32_t> dp_global_kv_max_seq_lens;
-  // Per-DP-shard json_object presence (0/1), replicated even to shards without
-  // constrained rows. The prelaunched first draft is submitted inside HCCL
-  // collectives, so the prelaunch decision must not read rank-local grammar
-  // state; only a complete all-zero vector permits a prelaunch. In-loop MTP
-  // drafting is unaffected.
-  std::vector<int32_t> dp_global_json_object_active;
+  // Per-DP-shard decode flag (1 = the shard has decode tokens), replicated to
+  // every shard so graph and collective-order decisions agree across the DP
+  // group even when a shard has no decode rows of its own.
   std::vector<int32_t> dp_is_decode;
 
   DpEpPaddingData dp_ep_padding_data;
@@ -935,9 +955,16 @@ struct ParallelInput {
   std::shared_ptr<DCULayerSynchronizerImpl> layer_synchronizer = nullptr;
 #elif defined(USE_NPU)
   std::shared_ptr<NPULayerSynchronizerImpl> layer_synchronizer = nullptr;
+#elif defined(USE_MUSA)
+  std::shared_ptr<MUSALayerSynchronizer> layer_synchronizer = nullptr;
 #endif
   uint32_t layers_per_event = std::numeric_limits<uint32_t>::max();
   std::shared_ptr<LayerSynchronizer> layer_wise_load_synchronizer = nullptr;
+  // The batch that installed layer_wise_load_synchronizer. The stale-flag
+  // path in HierarchyKVCacheTransfer::set_layer_synchronizer verifies it
+  // before reusing an installed synchronizer, so a synchronizer from a
+  // different batch is never silently trusted.
+  uint64_t layer_wise_load_batch_id = std::numeric_limits<uint64_t>::max();
   std::optional<uint32_t> draft_load_event_index;
 #if defined(USE_NPU) || defined(USE_MUSA)
   std::vector<int64_t> query_start_loc;
@@ -949,16 +976,17 @@ struct ParallelInput {
     out.raw_dp_global_token_nums = raw_dp_global_token_nums;
     out.dp_global_batch_generations = dp_global_batch_generations;
     out.dp_global_kv_max_seq_lens = dp_global_kv_max_seq_lens;
-    out.dp_global_json_object_active = dp_global_json_object_active;
     out.dp_is_decode = dp_is_decode;
     out.dp_ep_padding_data = dp_ep_padding_data;
     out.mega_active_mask = mega_active_mask;
     out.cp_plan = cp_plan.to(device);
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
     out.layer_synchronizer = layer_synchronizer;
 #endif
     out.layers_per_event = layers_per_event;
     out.layer_wise_load_synchronizer = layer_wise_load_synchronizer;
+    out.layer_wise_load_batch_id = layer_wise_load_batch_id;
     out.draft_load_event_index = draft_load_event_index;
 #if defined(USE_NPU) || defined(USE_MUSA)
     out.query_start_loc = query_start_loc;
@@ -970,16 +998,6 @@ struct ParallelInput {
 using LinearStatePrefixHash = PrefixHash;
 using LinearStateValidityMask = std::vector<int64_t>;
 
-struct GdnMtpVerifyCache {
-  struct LayerState {
-    torch::Tensor ssm_intermediate;
-    torch::Tensor conv_intermediate;
-    bool ssm_state_transposed = false;
-  };
-
-  bool enabled = false;
-  std::map<int32_t, LayerState> layer_states;
-};
 struct ExpertInput {
   torch::Tensor expert_load_data;
   torch::Tensor expert_array;
@@ -995,10 +1013,10 @@ struct ExpertInput {
         safe_to(eplb_decode_token_mask, device, /*non_blocking=*/true);
     return out;
   }
-
 };
 
 struct GraphInput {
+  GraphEagerContext* eager_context = nullptr;
   // Stable upper bound for captured attention; zero uses the batch length.
   int64_t kv_seq_len_capacity = 0;
   torch::Tensor attn_mask;
@@ -1087,18 +1105,14 @@ struct ModelInputParams {
   }
 
   ModelInputParams to(const torch::Device& device) const {
-    return to(device, /*keep_vision_grid_on_host=*/false);
-  }
-
-  ModelInputParams to(const torch::Device& device,
-                      bool keep_vision_grid_on_host) const {
     ModelInputParams params;
     params.meta = meta;
     params.execution_batch = execution_batch;
+    params.sampling = sampling;
     params.attention = attention.to(device);
     params.embedding = embedding.to(device);
     params.block_copy = block_copy.to(device);
-    params.multimodal = multimodal.to(device, keep_vision_grid_on_host);
+    params.multimodal = multimodal.to(device);
     params.parallel = parallel.to(device);
     params.expert = expert.to(device);
     params.graph = graph.to(device);
@@ -1109,13 +1123,12 @@ struct ModelInputParams {
     params.linear_state_validity_mask_tensor =
         safe_to(linear_state_validity_mask_tensor, device, true);
     params.is_spec_verify = is_spec_verify;
-    params.is_dflash_proposal = is_dflash_proposal;
+    params.use_dflash_proposal_attention = use_dflash_proposal_attention;
     params.num_accepted_tokens = safe_to(num_accepted_tokens, device, true);
-    params.gdn_mtp_verify_cache = gdn_mtp_verify_cache;
     params.num_accepted_tokens_host = num_accepted_tokens_host;
-#if defined(USE_MUSA)
-    params.attn_metadata = attn_metadata;
-#endif
+    if constexpr (Platform::is_musa()) {
+      params.attn_metadata = attn_metadata;
+    }
     params.mtp_topk_state =
         mtp_topk_state == nullptr ? nullptr : mtp_topk_state->to(device);
     for (const auto& table : multi_block_tables) {
@@ -1123,8 +1136,6 @@ struct ModelInputParams {
           safe_to(table, table.options().device(torch::kCPU), true));
     }
     params.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
-    params.skip_pcp_gather = skip_pcp_gather;
-    params.pcp_input_is_sharded = pcp_input_is_sharded;
     if (!params.embedding.linear_state_indices.defined() &&
         !params.embedding.linear_state_ids.empty()) {
       params.embedding.linear_state_indices =
@@ -1151,6 +1162,36 @@ struct ModelInputParams {
       params.rec_params = llmrec->to(device);
     }
 
+    // Multi-tenant LoRA routing. Propagate adapter_ids and, if any sequence
+    // actually routes to an adapter, materialise adapter_ids_per_token on
+    // device via repeat_interleave so MoE expert grouped-gemm delta /
+    // slow-path per-token masking can index straight into it. The per-seq
+    // vector keeps zeros (0 = base row) so wrapper slicing stays aligned;
+    // only the per-token expansion needs the all-nonzero guard, because a
+    // pure-base batch still fills adapter_ids with zeros for every sequence
+    // (#506 review finding: without the guard each stock decode step builds
+    // a CPU tensor and pays one H2D copy for nothing).
+    params.adapter_ids = adapter_ids;
+    const bool batch_has_adapters =
+        std::any_of(adapter_ids.begin(), adapter_ids.end(), [](uint64_t id) {
+          return id != 0;
+        });
+    if (batch_has_adapters) {
+      std::vector<int64_t> host;
+      host.reserve(1024);
+      for (size_t si = 0; si < adapter_ids.size(); ++si) {
+        const int64_t seq_len = get_q_seq_len(static_cast<int32_t>(si));
+        CHECK_GE(seq_len, 0);
+        for (int64_t t = 0; t < seq_len; ++t) {
+          host.push_back(static_cast<int64_t>(adapter_ids[si]));
+        }
+      }
+      if (!host.empty()) {
+        auto host_t = torch::tensor(host, torch::kInt64);
+        params.adapter_ids_per_token = safe_to(host_t, device, true);
+      }
+    }
+
     return params;
   }
 
@@ -1166,25 +1207,12 @@ struct ModelInputParams {
               << attention.host.q_seq_lens;
     LOG(INFO) << "ModelInputParams: batch_forward_type is "
               << meta.batch_forward_type.to_string();
-    print_tensor(
-        attention.device.kv_seq_lens, "ModelInputParams: kv_seq_lens", 4);
-    print_tensor(
-        attention.device.q_seq_lens, "ModelInputParams: q_seq_lens", 4);
-    print_tensor(
-        attention.device.q_cu_seq_lens, "ModelInputParams: q_cu_seq_lens", 4);
-    print_tensor(attention.device.new_cache_slots,
-                 "ModelInputParams: new_cache_slots",
-                 4);
-    print_tensor(
-        attention.device.block_tables, "ModelInputParams: block_tables", 4);
     LOG(INFO) << "ModelInputParams: dp_global_token_nums is "
               << parallel.dp_global_token_nums
               << ", dp_is_decode: " << parallel.dp_is_decode;
     LOG(INFO) << "ModelInputParams: is_spec_verify is " << is_spec_verify
-              << ", is_dflash_proposal is " << is_dflash_proposal;
-    print_tensor(num_accepted_tokens,
-                 "ModelInputParams: num_accepted_tokens",
-                 /*max_elements=*/4);
+              << ", use_dflash_proposal_attention is "
+              << use_dflash_proposal_attention;
 
     if (const auto* onerec_xattn = onerec_xattention_params()) {
       LOG(INFO) << "ModelInputParams: has onerec_xattention_params";
@@ -1200,11 +1228,13 @@ struct ModelInputParams {
   }
 
   int32_t get_q_seq_len(int32_t seq_idx) const {
+    CHECK_GE(seq_idx, 0);
 #if defined(USE_NPU)
-    CHECK(seq_idx < attention.host.q_seq_lens.size()) << "seq_idx out of range";
+    CHECK_LT(static_cast<size_t>(seq_idx), attention.host.q_seq_lens.size())
+        << "seq_idx out of range";
     return attention.host.q_seq_lens[seq_idx];
 #else
-    CHECK(seq_idx < attention.host.q_seq_lens.size() - 1)
+    CHECK_LT(static_cast<size_t>(seq_idx) + 1, attention.host.q_seq_lens.size())
         << "seq_idx out of range";
     return attention.host.q_seq_lens[seq_idx + 1] -
            attention.host.q_seq_lens[seq_idx];
@@ -1250,7 +1280,7 @@ struct ModelInputParams {
   }
 
   bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
-#if defined(USE_MLU) || defined(USE_DCU)
+#if defined(USE_MLU) || defined(USE_DCU) || defined(USE_MUSA)
     if (parallel.layer_synchronizer != nullptr) {
       return parallel.layer_synchronizer->record_current(layer_idx,
                                                          device.index());
@@ -1264,6 +1294,7 @@ struct ModelInputParams {
 
   BatchInputMeta meta;
   ExecutionBatchMetadata execution_batch;
+  std::optional<ModelSamplingInput> sampling;
   AttentionInput attention;
   ModelEmbeddingInput embedding;
   ParallelInput parallel;
@@ -1288,11 +1319,14 @@ struct ModelInputParams {
   torch::Tensor linear_state_validity_mask_tensor;
 
   bool is_spec_verify = false;
-  // DFlash2 draft query is a proposal block, not a target spec-verify.
-  bool is_dflash_proposal = false;
+  // Selects the DFlash-family (DFlash2/DSpark) proposal attention path for this
+  // batch. Set only where that path is valid: DFlash2 requires the prelaunch
+  // gate and a non-warmup batch, while DSpark sets it on every proposal. False
+  // keeps the ordinary attention path even when the forward is a draft
+  // proposal. Distinct from the target spec-verify flag.
+  bool use_dflash_proposal_attention = false;
   // Propagated to AttentionMetadata for caller-managed cacheless prefill.
   bool prefill_without_cache = false;
-  std::shared_ptr<GdnMtpVerifyCache> gdn_mtp_verify_cache;
   torch::Tensor num_accepted_tokens;
   // Backend-neutral state reused by the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
@@ -1364,10 +1398,25 @@ struct ModelInputParams {
   // Flag for graph capture/replay mode.
   bool enable_graph = false;
 
-  // Skip the trailing PCP hidden-state allgather on intermediate prefill chunks
-  // when only the local shard is needed by the MTP draft model.
-  bool skip_pcp_gather = false;
-  bool pcp_input_is_sharded = false;
+  // Multi-tenant LoRA routing: per-sequence adapter int_id (0 = base model)
+  // populated from Sequence::adapter_id() and index-aligned with
+  // attention.host.q_seq_lens (one entry per sequence in the batch).
+  // Consumed by LoRA wrappers via current_lora_context() to pick the right
+  // adapter A/B tensors for each seq.
+  std::vector<uint64_t> adapter_ids;
+
+  // Per-token adapter id tensor, built lazily on the device in to(device)
+  // from (adapter_ids, q_seq_lens_vec) via repeat_interleave. Used by MoE
+  // expert LoRA (fused grouped-gemm delta) and the slow-path per-token
+  // masking. Undefined when adapter_ids is empty (pure-base batch).
+  torch::Tensor adapter_ids_per_token;
 };
+
+// Speculative verification and DFlash proposal rows are expanded or replaced
+// on device, so host token snapshots taken upstream do not describe them.
+inline bool has_device_rewritten_tokens(const ModelInputParams& params) {
+  return params.is_spec_verify || params.use_dflash_proposal_attention ||
+         params.meta.spec_verify_width > 1;
+}
 
 }  // namespace xllm

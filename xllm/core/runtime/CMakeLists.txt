@@ -3,16 +3,31 @@ include(cc_binary)
 
 cc_library(
   NAME
+    provider_contract
+  HDRS
+    provider_contract.h
+  SRCS
+    provider_contract.cpp
+  DEPS
+    :block_hasher
+    OpenSSL::Crypto
+    glog::glog
+    torch
+    proto::xllm_proto
+)
+
+cc_library(
+  NAME
     runtime
   HDRS
     options.h
     native_provider_contract.h
-    native_provider_runtime.h
     deepseek_v41_execution_contract.h
     decode_graph_bucket.h
     forward_params.h
     dit_forward_params.h
     params_utils.h
+    prefill_layerwise_eligibility.h
     executor.h
     encoder_executor.h
     executor_impl.h
@@ -32,6 +47,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:musa/musa_model_args.h>
     $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_block_copy.h>
     py_executor_impl.h
+    py_runtime_module.h
     py_multimodal_executor.h
     py_attention_metadata.h
     py_input_batch.h
@@ -53,9 +69,9 @@ cc_library(
     mtp_worker_impl.h
     suffix_worker_impl.h
     eagle3_worker_impl.h
-    dflash_worker_impl.h
+    dflash/dflash_worker_impl.h
     draft_model_config.h
-    dflash2_worker_impl.h
+    dflash/dflash2_worker_impl.h
     dspark_worker_impl.h
     forward_shared_memory_manager.h
     worker_rendezvous.h
@@ -76,6 +92,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:musa/musa_model_args.cpp>
     $<$<BOOL:${USE_MUSA}>:musa/deepseek_v4_prefix_block_copy.cpp>
     py_executor_impl.cpp
+    py_runtime_module.cpp
     py_multimodal_executor.cpp
     py_attention_metadata.cpp
     py_input_batch.cpp
@@ -94,16 +111,18 @@ cc_library(
     worker_client.cpp
     xservice_client.cpp
     native_provider_contract.cpp
-    native_provider_runtime.cpp
     params_utils.cpp
+    prefill_layerwise_eligibility.cpp
     draft_model_spec_worker_impl.cpp
     speculative_worker_impl.cpp
     speculative_worker_utils.cpp
     mtp_worker_impl.cpp
     suffix_worker_impl.cpp
     eagle3_worker_impl.cpp
-    dflash_worker_impl.cpp
-    dflash2_worker_impl.cpp
+    dflash/dflash_worker_impl.cpp
+    dflash/dflash2_worker_impl.cpp
+    $<$<BOOL:${USE_MLU}>:dflash/mlu_fused_sampling.cpp>
+    $<$<NOT:$<BOOL:${USE_MLU}>>:dflash/default_fused_sampling.cpp>
     dspark_worker_impl.cpp
     forward_shared_memory_manager.cpp
   DEPS
@@ -114,6 +133,7 @@ cc_library(
     :model_context
     :request
     :speculative
+    :constraint
     :encoder_cache
     :multimodal
     :state_dict
@@ -121,6 +141,7 @@ cc_library(
     :model
     :parallel_state
     :kv_cache
+    :prefix_cache_journal
     :kv_cache_estimation
     :kv_cache_transfer
     :linear_state_restore
@@ -137,6 +158,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:atb_customize>
     $<$<BOOL:${USE_NPU}>:platform_npu>
     :eplb
+    :provider_contract
     glog::glog
     Folly::folly
     absl::strings

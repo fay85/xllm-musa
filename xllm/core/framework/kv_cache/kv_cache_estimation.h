@@ -50,6 +50,8 @@ struct KVCacheEstimateOptions {
   bool is_draft_engine = false;
   bool enable_prefix_cache = false;
   int32_t layerwise_split_size = 1;
+  int32_t prefill_layerwise_num_buffers = 0;
+  int64_t prefill_layerwise_host_memory_bytes = 0;
   bool enable_chunked_prefill = true;
   bool enable_schedule_overlap = true;
   bool enable_disagg_pd = false;
@@ -65,16 +67,15 @@ struct KVCacheEstimateOptions {
 
 struct Dsv4KVCacheEstimateCost {
   int64_t swa_count = 0;
-  int64_t n_c4_layers = 0;
-  int64_t n_c128_layers = 0;
-  // DeepSeek V4.1: number of kv-source layers (the only layers that allocate
-  // TOKEN group tensors) per compress ratio.
-  int64_t n_c2_layers = 0;
-  int64_t n_c1_layers = 0;
+  int64_t block_size = 0;
   int64_t swa_bytes_per_block = 0;
   int64_t constant_swa_bytes = 0;
   int64_t token_unit_bytes = 0;
-  int64_t manager_blocks_per_unit = 1;
+};
+
+struct SharedKPoolPlan {
+  KVCacheCapacity target;
+  KVCacheCapacity draft;
 };
 
 std::vector<bool> resolve_indexer_cache_enabled_layers(
@@ -116,10 +117,59 @@ KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options);
 
-// Full-attention KPool drafts inherit the target's request-state slots/window.
-// Both capacities retain their own model's layer counts and page costs.
-int64_t estimate_shared_kpool_blocks(const KVCacheCapacity& target_cap,
-                                     const KVCacheCapacity& draft_cap,
-                                     const ModelArgs& draft_args);
+// Device bytes per logical block: one resident layer-0 slot plus at most
+// `num_buffers` round-robin slots for later layers. Index tensors are allocated
+// only for physical buffers whose layer ranges contain an indexer layer.
+int64_t prefill_layerwise_device_block_size_in_bytes(
+    const ModelArgs& model_args,
+    const KVCacheCapacity& kv_cache_cap,
+    int32_t num_buffers);
+
+struct PrefillLayerwiseSpecPlan {
+  int64_t n_blocks = 0;
+  // Device bytes the joint target/draft allocation actually occupies: the
+  // target linear-state reserve plus n_blocks of the combined block. Callers
+  // write it back to both capacities so the returned budgets match n_blocks,
+  // matching the ordinary speculative and plan_shared_kpool conventions.
+  int64_t budget_bytes = 0;
+};
+
+// Target blocks affordable by the layerwise Device slots while a co-located
+// speculative draft keeps its ordinary full cache. The target capacity has
+// already applied its Host budget and its own Device-slot limit, so the result
+// is additionally capped by those.
+PrefillLayerwiseSpecPlan prefill_layerwise_blocks_with_draft(
+    const ModelArgs& target_model_args,
+    const KVCacheCapacity& target_capacity,
+    const KVCacheCapacity& draft_capacity,
+    int32_t num_buffers,
+    int32_t draft_replicated_block_pages);
+
+// Co-located KPool drafts inherit the target's request slots and verify window.
+// Each capacity retains its own model's layer counts and page costs.
+SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
+                                  KVCacheCapacity draft_cap,
+                                  const ModelArgs& draft_args);
+
+// Per-block full-attention KV cost of a speculative target+draft pair.
+struct SpeculativeFullAttentionBlockCost {
+  int64_t target_full_attention_block_size_in_bytes = 0;
+  int64_t draft_full_attention_block_size_in_bytes = 0;
+};
+
+// Shared draft-slot sizing for SpeculativeEngine::calculate_kv_cache, the
+// only production caller. `draft_body_uses_tp1` marks an MTP draft body
+// running TP1; `draft_manages_own_kv_shape` mirrors
+// SpeculativeConfig::draft_manages_own_kv_shape. Both draft flavors are
+// sized by the draft's own slot geometry; only workers that reuse the
+// target KVCacheShape require the draft slot to fit within the target's.
+// The caller owns the kv_split replicated-draft-page multiplier and the
+// block-count division, so this helper deliberately returns costs only.
+SpeculativeFullAttentionBlockCost
+estimate_speculative_full_attention_block_cost(
+    const KVCacheCapacity& target_kv_cache_cap,
+    const KVCacheCapacity& draft_kv_cache_cap,
+    bool draft_body_uses_tp1,
+    bool draft_manages_own_kv_shape);
 
 }  // namespace xllm

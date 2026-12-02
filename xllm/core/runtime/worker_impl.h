@@ -26,14 +26,21 @@ limitations under the License.
 #include "common/types.h"
 #include "executor.h"
 #include "forward_params.h"
+#if defined(USE_XGRAMMAR)
+// The machine cache member below needs the full type; OFF builds keep the
+// include graph of this widely-included header unchanged.
+#include "framework/constraint/xgrammar_support.h"
+#endif
 #include "framework/eplb/eplb_executor.h"
 #include "framework/kv_cache/kv_cache_shape.h"
+#include "framework/kv_cache/prefill_layerwise_kv_cache.h"
 #include "framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
 #include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_input_params.h"
 #include "framework/model_context.h"
+#include "framework/parallel_state/linear_attention_parallel.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/sampling/beam_searcher.h"
@@ -121,6 +128,10 @@ class WorkerImpl {
   virtual void prepare_work_before_execute(const ForwardInput& inputs,
                                            ForwardInput& processed_inputs);
   virtual void restore_json_object_states(ForwardInput& input);
+  // Whether this input's constraint rows are a block-diffusion target
+  // verification already expanded to per-position states. Shared by the
+  // prepare and restore entries so both judge the same input identically.
+  bool expanded_speculative_validation(const ForwardInput& input) const;
   // Speculative metadata staging precedes the scheduler's next slot assignment.
   // It must defer request-state restoration until the actual execution input.
   void prepare_work_before_execute_on_stream(const ForwardInput& input,
@@ -150,6 +161,13 @@ class WorkerImpl {
   std::shared_ptr<const JsonObjectGrammar> ensure_json_object_grammar(
       bool reasoning_enabled);
 
+#if defined(USE_XGRAMMAR)
+  // Worker-side pool of xgrammar machines keyed by the per-request grammar
+  // spec: cross-process snapshot restores rebuild the exact grammar through
+  // it. Lazily created on the first spec-carrying arrival.
+  std::unique_ptr<XGrammarMachineCache> xgrammar_machines_;
+#endif
+
   // Internal helper shared by worker pipelines before model execution.
   virtual void apply_kv_block_swaps(const ModelInputParams& input_params);
 
@@ -164,7 +182,7 @@ class WorkerImpl {
   virtual void process_group_test();
 
   virtual ForwardInput update_input_by_last_step_output(ForwardInput& inputs);
-  void update_json_object_states_by_last_step_output(ForwardInput& inputs);
+  void advance_json_object_states(ForwardInput& inputs);
   void sanitize_json_object_error_inputs(ForwardInput& inputs);
 
   // initialize model, cache manager. async call
@@ -191,6 +209,17 @@ class WorkerImpl {
   // `reload_weights`). `weights_path` empty = reuse the original model path.
   virtual bool update_weights(const std::string& weights_path);
 
+  // Multi-tenant LoRA serving: load / unload an adapter in this
+  // process's LoRARuntime. The hotswap queue routes the actual device
+  // install to the pinned executor thread that owns the device
+  // context. Must be called from a thread that shares the model-init
+  // executor (worker threadpool), never the API handler thread.
+  virtual bool load_lora_adapter(const std::string& lora_name,
+                                 const std::string& lora_path,
+                                 const std::string& base_model_name,
+                                 uint64_t lora_int_id);
+  virtual bool unload_lora_adapter(const std::string& lora_name);
+
   // Start/stop online timeline profiling on this worker's device. CUDA only
   // for now; on other backends these are no-ops returning false.
   virtual bool start_profile();
@@ -205,10 +234,6 @@ class WorkerImpl {
   virtual uint32_t transfer_kv_blocks(
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
-
-  virtual uint32_t transfer_kv_blocks(
-      const uint64_t batch_id,
-      Slice<BlockTransferInfo>& block_transfer_info);
 
   std::shared_ptr<HierarchyKVCacheTransfer>
   create_hierarchy_kv_cache_transfer();
@@ -322,8 +347,13 @@ class WorkerImpl {
 
   Status get_status() const { return status_; }
 
+  const ParallelArgs& get_parallel_args() const { return parallel_args_; }
+
+  const runtime::Options& get_options() const { return options_; }
+
   // model context, includes model args, parallel args and date type etc.
   mutable ModelContext context_;
+  LinearAttentionPolicy linear_attention_policy_;
 
   OptimizationConfig get_optimization_config() const {
     return context_.get_optimization_config();
@@ -334,6 +364,11 @@ class WorkerImpl {
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
   };
+
+  // Make rank-local overlap replacements use the same sampled tokens.
+  void synchronize_sampled_tokens_for_schedule_overlap(
+      torch::Tensor& tokens,
+      const SamplingParameters& sampling_params);
 
   void update_last_step_output(
       const std::optional<ForwardOutput>& output,
@@ -367,6 +402,12 @@ class WorkerImpl {
       const KVCacheShape& kv_cache_shape,
       bool use_huge_page_allocator = false,
       std::shared_ptr<KVCacheTensorAllocator> tensor_allocator = nullptr);
+
+  // Install the PUSH completion fence after the transfer backend is created.
+  // Both the dedicated and the shared-transfer allocation paths must call it:
+  // composite speculative workers allocate the DFlash2 target cache through
+  // the shared-transfer overload.
+  void install_prefill_layerwise_push_completion();
 
   // Get the effective number of layers based on whether this is a spec draft
   // model
@@ -410,6 +451,7 @@ class WorkerImpl {
 #if defined(USE_NPU)
   static constexpr size_t kDraftDpEpPaddingCacheCapacity = 2;
   DpEpPaddingCache draft_dp_ep_padding_cache_{kDraftDpEpPaddingCacheCapacity};
+  std::vector<int32_t> target_graph_capture_sizes_;
 
   bool wakeup_from_remote_weights(const WakeupOptions& options);
   // Complete rolling initialization by delegating to model-owned rolling
@@ -465,6 +507,9 @@ class WorkerImpl {
 
   // kv caches
   std::vector<xllm::KVCache> kv_caches_;
+  // Declared before the PD transfer owner: its consumers must stop before the
+  // cache owner and registered Device slots are released.
+  std::shared_ptr<PrefillLayerwiseKVCache> prefill_layerwise_kv_cache_;
 
   // causal LM model
   std::unique_ptr<CausalLM> model_;

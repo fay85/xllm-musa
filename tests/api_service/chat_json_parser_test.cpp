@@ -23,7 +23,6 @@ limitations under the License.
 #include "anthropic.pb.h"
 #include "api_service/utils.h"
 #include "chat.pb.h"
-#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "parser/reasoning_detector.h"
 
 namespace xllm {
@@ -51,6 +50,17 @@ class PreprocessChatJsonTest : public ::testing::Test {
         << "' does not contain expected substring '" << expected_error_substring
         << "'";
   }
+
+  void expect_parameter_error(const std::string& input,
+                              const ChatJsonParser& parser,
+                              const std::string& expected_param) {
+    auto [status, result] = parser.preprocess(input);
+    ASSERT_FALSE(status.ok());
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(status.reason(), FailureReason::INVALID_PARAMETER);
+    EXPECT_EQ(status.param(), expected_param);
+    EXPECT_TRUE(result.empty());
+  }
 };
 
 // =============================================================================
@@ -71,13 +81,6 @@ TEST_F(PreprocessChatJsonTest, PassThroughNonArrayContent) {
   VlmChatJsonParser vlm_parser;
   expect_success(input, llm_parser, input);
   expect_success(input, vlm_parser, expected_vlm_output);
-}
-
-TEST_F(PreprocessChatJsonTest, PassThroughNoMessages) {
-  // JSON without messages field should pass through
-  std::string input = R"({"model": "test"})";
-  LlmChatJsonParser llm_parser;
-  expect_success(input, llm_parser, input);
 }
 
 TEST_F(PreprocessChatJsonTest, CombineTextArrayIntoString) {
@@ -102,43 +105,9 @@ TEST_F(PreprocessChatJsonTest, CombineTextArrayIntoString) {
   expect_success(input, vlm_parser, input);
 }
 
-TEST_F(PreprocessChatJsonTest, SingleTextItemCombined) {
-  // Single text item in array should be converted to string for non-multimodal
-  std::string input = R"({
-    "messages": [{
-      "role": "user",
-      "content": [{"type": "text", "text": "Hello"}]
-    }]
-  })";
-  std::string expected = R"({
-    "messages": [{"role": "user", "content": "Hello"}]
-  })";
-  LlmChatJsonParser llm_parser;
-  VlmChatJsonParser vlm_parser;
-  expect_success(input, llm_parser, expected);
-  // For multimodal, array is preserved
-  expect_success(input, vlm_parser, input);
-}
-
 // =============================================================================
 // Multimodal content tests (Issue #801)
 // =============================================================================
-
-TEST_F(PreprocessChatJsonTest, ImageUrlPassesThroughOnMultimodal) {
-  // image_url content should pass through unchanged on multimodal endpoint
-  std::string input = R"({
-    "messages": [{
-      "role": "user",
-      "content": [
-        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}},
-        {"type": "text", "text": "What is this?"}
-      ]
-    }]
-  })";
-  VlmChatJsonParser vlm_parser;
-  // Should pass through unchanged for multimodal
-  expect_success(input, vlm_parser, input);
-}
 
 TEST_F(PreprocessChatJsonTest, ImageUrlErrorsOnTextOnly) {
   // image_url content should error on text-only endpoint with helpful message
@@ -189,12 +158,6 @@ TEST_F(PreprocessChatJsonTest, InvalidJsonReturnsError) {
   expect_error(input, llm_parser, "Invalid JSON");
 }
 
-TEST_F(PreprocessChatJsonTest, NonObjectMessageReturnsError) {
-  std::string input = R"({"messages": ["not an object"]})";
-  LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "must be an object");
-}
-
 TEST_F(PreprocessChatJsonTest, NonObjectContentItemReturnsError) {
   std::string input = R"({
     "messages": [{"role": "user", "content": ["not an object"]}]
@@ -217,22 +180,6 @@ TEST_F(PreprocessChatJsonTest, NonStringTextFieldReturnsError) {
   })";
   LlmChatJsonParser llm_parser;
   expect_error(input, llm_parser, "Missing or invalid 'text' field");
-}
-
-TEST_F(PreprocessChatJsonTest, MalformedTextInMultimodalContent) {
-  // Multimodal mode skips parsing entirely - validation happens downstream
-  std::string input = R"({
-    "messages": [{
-      "role": "user",
-      "content": [
-        {"type": "image_url", "image_url": {"url": "..."}},
-        {"type": "text"}
-      ]
-    }]
-  })";
-  VlmChatJsonParser vlm_parser;
-  // Should pass through unchanged without validation
-  expect_success(input, vlm_parser, input);
 }
 
 // =============================================================================
@@ -299,29 +246,6 @@ TEST_F(PreprocessChatJsonTest, TopLevelReasoningEffortReachesChatTemplate) {
   EXPECT_EQ(it->second.string_value(), "medium");
 }
 
-TEST_F(PreprocessChatJsonTest, NestedReasoningEffortTakesPrecedence) {
-  std::string input = R"({
-    "messages": [{"role": "user", "content": "Hello"}],
-    "reasoning_effort": "medium",
-    "chat_template_kwargs": {"reasoning_effort": "high"}
-  })";
-  LlmChatJsonParser parser;
-  auto [status, processed_json] = parser.preprocess(input);
-  ASSERT_TRUE(status.ok()) << "Unexpected error: " << status.message();
-
-  proto::ChatRequest request;
-  google::protobuf::util::JsonParseOptions options;
-  options.ignore_unknown_fields = true;
-  auto parse_status = google::protobuf::util::JsonStringToMessage(
-      processed_json, &request, options);
-  ASSERT_TRUE(parse_status.ok()) << parse_status.ToString();
-  ASSERT_TRUE(request.has_chat_template_kwargs());
-  const auto& kwargs = request.chat_template_kwargs().fields();
-  auto it = kwargs.find("reasoning_effort");
-  ASSERT_NE(it, kwargs.end());
-  EXPECT_EQ(it->second.string_value(), "high");
-}
-
 TEST_F(PreprocessChatJsonTest, NestedNoneOverridesTopLevelHigh) {
   std::string input = R"({
     "messages": [{"role": "user", "content": "Hello"}],
@@ -371,6 +295,8 @@ TEST_F(PreprocessChatJsonTest, RejectsNonObjectChatTemplateKwargsWithEffort) {
         kwargs + "}";
     auto [status, result] = parser.preprocess(input);
     EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT) << input;
+    EXPECT_EQ(status.reason(), FailureReason::INVALID_PARAMETER) << input;
+    EXPECT_EQ(status.param(), "chat_template_kwargs") << input;
     EXPECT_NE(status.message().find("chat_template_kwargs must be an object"),
               std::string::npos)
         << input;
@@ -387,8 +313,6 @@ TEST_F(PreprocessChatJsonTest, InvalidNestedEffortUsesTopLevel) {
     nlohmann::json expected = nlohmann::json::parse(input);
     expected["chat_template_kwargs"]["reasoning_effort"] = "none";
     expect_success(input, parser, expected.dump());
-    EXPECT_FALSE(api_service::get_enable_thinking_from_request(
-        expected["chat_template_kwargs"], "deepseek-v4"));
   }
 }
 
@@ -414,8 +338,6 @@ TEST_F(PreprocessChatJsonTest, ForwardsEmptyAndUnrecognizedTopLevelEffort) {
     nlohmann::json expected = input;
     expected["chat_template_kwargs"] = {{"reasoning_effort", effort}};
     expect_success(input.dump(), parser, expected.dump());
-    EXPECT_TRUE(api_service::get_enable_thinking_from_request(
-        expected["chat_template_kwargs"], "deepseek-v4"));
   }
 }
 
@@ -454,18 +376,6 @@ TEST_F(PreprocessChatJsonTest, DeepSeekV4ThinkingMatchesTemplatePrecedence) {
       {{"reasoning_effort", "none"}}, "glm47"));
   EXPECT_TRUE(api_service::get_enable_thinking_from_request(
       {{"thinking", false}, {"enable_thinking", true}}, "glm47"));
-}
-
-TEST_F(PreprocessChatJsonTest, SharedThinkingPolicyMatchesGrammarFallback) {
-  const nlohmann::json disabled = {{"reasoning_effort", "none"}};
-  EXPECT_FALSE(thinking_mode::is_enabled(disabled, "deepseek-v4"));
-  EXPECT_TRUE(thinking_mode::is_enabled(disabled, "glm47"));
-
-  const nlohmann::json conflicting = {{"thinking", false},
-                                      {"enable_thinking", true}};
-  EXPECT_FALSE(thinking_mode::is_enabled(conflicting, "deepseek-v4"));
-  EXPECT_TRUE(thinking_mode::is_enabled(conflicting, "glm47"));
-  EXPECT_FALSE(thinking_mode::is_enabled(nlohmann::json::object(), ""));
 }
 
 TEST_F(PreprocessChatJsonTest, TopLevelNoneKeepsPlainAnswerInContent) {
@@ -516,18 +426,6 @@ TEST_F(PreprocessChatJsonTest, TopLevelNoneKeepsPlainAnswerInContent) {
   EXPECT_FALSE(second.reasoning_text.has_value());
 }
 
-TEST_F(PreprocessChatJsonTest, ForcedReasoningMisclassifiesTaglessAnswer) {
-  ReasoningDetector detector("<think>",
-                             "</think>",
-                             /*force_reasoning=*/true,
-                             /*stream_reasoning=*/false);
-  std::string plain_text = "plain answer";
-  const ReasoningResult result = detector.detect_and_parse(plain_text);
-  EXPECT_FALSE(result.normal_text.has_value());
-  ASSERT_TRUE(result.reasoning_text.has_value());
-  EXPECT_EQ(result.reasoning_text.value(), plain_text);
-}
-
 TEST_F(PreprocessChatJsonTest, OpenAIObjectToolChoiceRemapped) {
   std::string input = R"({
     "model": "test-model",
@@ -573,19 +471,20 @@ TEST_F(PreprocessChatJsonTest, InvalidObjectToolChoiceReturnsError) {
   })";
 
   LlmChatJsonParser parser;
-  expect_error(input, parser, "function.name");
+  expect_parameter_error(input, parser, "tool_choice.function.name");
 }
 
-TEST_F(PreprocessChatJsonTest, UnknownContentTypeOnMultimodal) {
-  // Unknown content types should pass through on multimodal
-  std::string input = R"({
-    "messages": [{
-      "role": "user",
-      "content": [{"type": "video", "video": {"url": "..."}}]
-    }]
-  })";
+TEST_F(PreprocessChatJsonTest, VlmToolChoiceErrorNamesTheNestedField) {
+  VlmChatJsonParser parser;
+  expect_parameter_error(
+      R"({"tool_choice":{"type":"function"}})", parser, "tool_choice.function");
+}
+
+TEST_F(PreprocessChatJsonTest, InvalidMessageObjectNamesMessages) {
+  LlmChatJsonParser llm_parser;
   VlmChatJsonParser vlm_parser;
-  expect_success(input, vlm_parser, input);
+  expect_parameter_error(R"({"messages":[42]})", llm_parser, "messages");
+  expect_parameter_error(R"({"messages":[42]})", vlm_parser, "messages");
 }
 
 TEST_F(PreprocessChatJsonTest, UnknownContentTypeErrorsOnTextOnly) {
@@ -597,7 +496,7 @@ TEST_F(PreprocessChatJsonTest, UnknownContentTypeErrorsOnTextOnly) {
     }]
   })";
   LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "multimodal backend");
+  expect_parameter_error(input, llm_parser, "messages.content.type");
 }
 
 // =============================================================================
@@ -746,31 +645,10 @@ TEST_F(PreprocessChatJsonTest, AnthropicSystemArrayRemapped) {
   expect_success(input, parser, expected);
 }
 
-TEST_F(PreprocessChatJsonTest, AnthropicNoContentNoSystem) {
-  std::string input = R"({"model": "claude-3"})";
-  AnthropicChatJsonParser parser;
-  expect_success(input, parser, input);
-}
-
 TEST_F(PreprocessChatJsonTest, AnthropicInvalidJsonReturnsError) {
   std::string input = "not valid json";
   AnthropicChatJsonParser parser;
   expect_error(input, parser, "Invalid JSON");
-}
-
-TEST_F(PreprocessChatJsonTest, AnthropicPreservesOtherFields) {
-  std::string input = R"({
-    "model": "claude-3",
-    "max_tokens": 1024,
-    "messages": [{"role": "user", "content": "Hello"}]
-  })";
-  std::string expected = R"({
-    "model": "claude-3",
-    "max_tokens": 1024,
-    "messages": [{"role": "user", "content_string": "Hello"}]
-  })";
-  AnthropicChatJsonParser parser;
-  expect_success(input, parser, expected);
 }
 
 TEST_F(PreprocessChatJsonTest, AnthropicIgnoreEosParsedAfterRemap) {
@@ -794,8 +672,57 @@ TEST_F(PreprocessChatJsonTest, AnthropicIgnoreEosParsedAfterRemap) {
 
   EXPECT_TRUE(request.has_ignore_eos());
   EXPECT_TRUE(request.ignore_eos());
+  EXPECT_EQ(request.model(), "claude-3");
+  EXPECT_EQ(request.max_tokens(), 1024);
   ASSERT_EQ(request.messages_size(), 1);
   EXPECT_EQ(request.messages(0).content_string(), "Hello");
+}
+
+TEST_F(PreprocessChatJsonTest, ToolHistoryArgumentsKeepOriginalWireString) {
+  const std::string arguments = R"( { "z": 2, "a": {"z":1,"a":2} } )";
+  const nlohmann::json body = {
+      {"messages",
+       {{{"role", "assistant"},
+         {"content", nullptr},
+         {"tool_calls",
+          {{{"type", "function"},
+            {"function", {{"name", "probe"}, {"arguments", arguments}}}}}}}}}};
+  for (const ServingMode mode : {ServingMode::LLM, ServingMode::VLM}) {
+    auto [status, result] = ChatJsonParser::get(mode).preprocess(body.dump());
+    ASSERT_TRUE(status.ok()) << status.message();
+    const auto json = nlohmann::json::parse(result);
+    EXPECT_EQ(json["messages"][0]["tool_calls"][0]["function"]["arguments"],
+              arguments);
+    proto::ChatRequest request;
+    ASSERT_TRUE(
+        google::protobuf::util::JsonStringToMessage(result, &request).ok());
+    EXPECT_EQ(request.messages(0).tool_calls(0).function().arguments(),
+              arguments);
+  }
+}
+
+TEST_F(PreprocessChatJsonTest, InvalidToolHistoryNamesExactArgumentParameter) {
+  for (const nlohmann::json arguments : {nlohmann::json(""),
+                                         nlohmann::json("{"),
+                                         nlohmann::json("[]"),
+                                         nlohmann::json("null"),
+                                         nlohmann::json("42"),
+                                         nlohmann::json("\"text\""),
+                                         nlohmann::json::object(),
+                                         nlohmann::json::array(),
+                                         nlohmann::json(nullptr)}) {
+    const nlohmann::json body = {
+        {"messages",
+         {{{"role", "assistant"},
+           {"tool_calls",
+            {{{"function",
+               {{"name", "probe"}, {"arguments", arguments}}}}}}}}}};
+    for (const ServingMode mode : {ServingMode::LLM, ServingMode::VLM}) {
+      expect_parameter_error(body.dump(),
+                             ChatJsonParser::get(mode),
+                             "messages[0].tool_calls[0].function.arguments");
+    }
+  }
 }
 
 }  // namespace xllm

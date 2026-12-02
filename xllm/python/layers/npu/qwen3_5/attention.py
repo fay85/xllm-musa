@@ -124,6 +124,7 @@ class NpuQwen3_5Attention(nn.Module):
             self.head_dim**-0.5,
             0,
             layer_id,
+            causal=getattr(cfg, "jev_prompt_attention", "causal") != "bidirectional",
         )
 
     def _finish_loading(self) -> None:
@@ -179,6 +180,15 @@ class NpuQwen3_5Attention(nn.Module):
         self._weights_reordered = False
         load_gqa_fused_attention(self, state, context, self.cfg.n_kv_heads)
         self._finish_loading()
+
+    def prepare_weights_nz(self) -> None:
+        """Pack projections after checkpoint loading and Q/G row reordering.
+
+        The target-model load path gates on NPU device and BF16 dtype before
+        calling; the packing itself is unconditional.
+        """
+        self.qkv_proj.weight.data = kernels.prepare_weights_nz(self.qkv_proj.weight.data)
+        self.o_proj.weight.data = kernels.prepare_weights_nz(self.o_proj.weight.data)
 
     def _get_mrope_cos_sin(self, positions: torch.Tensor) -> torch.Tensor:
         context = get_forward_context_or_none()

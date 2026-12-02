@@ -179,7 +179,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     CHECK(idle_dp_shard || (requests >= 1 && requests <= 8))
         << "Native V4.1 draft supports B=1..4 per DP rank, got " << requests;
     CHECK(!params.enable_graph);
-    CHECK(params.is_dflash_proposal);
+    CHECK(params.use_dflash_proposal_attention);
     int64_t per_req_q = tokens.numel();
     std::vector<int64_t> prev_contexts;
     if (idle_dp_shard) {

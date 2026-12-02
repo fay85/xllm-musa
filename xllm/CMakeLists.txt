@@ -45,6 +45,10 @@ endif()
 
 option(GENERATE_SO "Enable compile to generate .so" OFF)
 
+if(USE_MUSA)
+  set(XLLM_MUSA_OPS_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:xllm>/musa_ops")
+endif()
+
 add_subdirectory(api_service)
 add_subdirectory(core)
 add_subdirectory(function_call)
@@ -90,9 +94,11 @@ else()
       xllm.cpp
     DEPS
       :config
+      :constraint
       :xllm_server
       :master
       :util
+      :python_runtime
       absl::strings
       Boost::serialization
       gflags::gflags
@@ -119,12 +125,6 @@ endif()
 target_link_libraries(xllm PUBLIC ${COMMON_LIBS})
 if(USE_MUSA)
   target_link_libraries(xllm PUBLIC atomic musa_python torch_cpu c10)
-endif()
-
-if(USE_MUSA)
-  target_link_options(xllm PRIVATE
-    "LINKER:--whole-archive,$<TARGET_FILE:runtime>,--no-whole-archive"
-  )
 endif()
 
 # install xllm

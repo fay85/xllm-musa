@@ -32,9 +32,9 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/macros.h"
+#include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
-#include "core/kernels/musa/skinny_gemm.cuh"
 #include "core/kernels/param.h"
 
 namespace xllm {
@@ -1016,126 +1016,6 @@ torch::Tensor mate_gated_delta_rule_decode(
   }
 
   return output;
-}
-
-std::string get_mate_gdn_mtp_uri(int64_t num_q_heads,
-                                 int64_t num_v_heads,
-                                 torch::ScalarType dtype,
-                                 int64_t seq_len) {
-  CHECK_GT(seq_len, 0);
-  CHECK(dtype == torch::kBFloat16 || dtype == torch::kFloat16);
-  const char* suffix = dtype == torch::kBFloat16 ? "bf16" : "f16";
-  std::ostringstream uri;
-  uri << "mate_gdn_mtp_hq" << num_q_heads << "_hv" << num_v_heads << "_"
-      << suffix;
-  if (seq_len != 2) uri << "_t" << seq_len;
-  return uri.str();
-}
-
-namespace {
-bool mate_gdn_mtp_artifact_available(const std::string& uri) {
-  const char* ops_path = std::getenv("FLASHINFER_OPS_PATH");
-  if (ops_path == nullptr || ops_path[0] == '\0') return false;
-  return ::access((std::string(ops_path) + "/" + uri + "/" + uri + ".so")
-                      .c_str(),
-                  R_OK) == 0;
-}
-
-std::string get_mate_gdn_mtp_checkpoint_uri(int64_t num_q_heads,
-                                            int64_t num_v_heads,
-                                            torch::ScalarType dtype,
-                                            int64_t seq_len) {
-  CHECK_GT(seq_len, 0);
-  const char* suffix = dtype == torch::kBFloat16 ? "bf16" : "f16";
-  std::ostringstream uri;
-  uri << "mate_gdn_mtp_checkpoint_hq" << num_q_heads << "_hv" << num_v_heads
-      << "_" << suffix << "_t" << seq_len;
-  return uri.str();
-}
-
-// Optional "_b2" / "_b4" artifacts carry tile configs tuned for verify
-// batches of 2-3 and >= 4 sequences; the base artifact covers the rest.
-std::string select_mate_gdn_mtp_checkpoint_uri(int64_t num_q_heads,
-                                               int64_t num_v_heads,
-                                               torch::ScalarType dtype,
-                                               int64_t seq_len,
-                                               int64_t batch_size) {
-  const std::string base_uri = get_mate_gdn_mtp_checkpoint_uri(
-      num_q_heads, num_v_heads, dtype, seq_len);
-  if (batch_size < 2) {
-    return base_uri;
-  }
-  const std::string bucket_uri = base_uri + (batch_size >= 4 ? "_b4" : "_b2");
-  static thread_local std::unordered_map<std::string, bool> availability;
-  auto it = availability.find(bucket_uri);
-  if (it == availability.end()) {
-    it = availability
-             .emplace(bucket_uri, mate_gdn_mtp_artifact_available(bucket_uri))
-             .first;
-  }
-  return it->second ? bucket_uri : base_uri;
-}
-}  // namespace
-
-bool mate_gdn_mtp_module_available(int64_t num_q_heads,
-                                   int64_t num_v_heads,
-                                   torch::ScalarType dtype,
-                                   int64_t seq_len) {
-  return mate_gdn_mtp_artifact_available(
-      get_mate_gdn_mtp_uri(num_q_heads, num_v_heads, dtype, seq_len));
-}
-
-bool mate_gdn_mtp_checkpoint_module_available(int64_t num_q_heads,
-                                              int64_t num_v_heads,
-                                              torch::ScalarType dtype,
-                                              int64_t seq_len) {
-  return mate_gdn_mtp_artifact_available(get_mate_gdn_mtp_checkpoint_uri(
-      num_q_heads, num_v_heads, dtype, seq_len));
-}
-
-torch::Tensor mate_gated_delta_rule_mtp(
-    musa::MateGatedDeltaRuleMtpParams& params) {
-  const bool write_checkpoints = params.checkpoint_state_indices.defined();
-  auto q = write_checkpoints ? params.q : params.q.contiguous();
-  auto k = write_checkpoints ? params.k : params.k.contiguous();
-  auto v = write_checkpoints ? params.v : params.v.contiguous();
-  CHECK(q.dim() == 4 && k.sizes() == q.sizes());
-  CHECK(v.dim() == 4 && q.size(0) == v.size(0) && q.size(1) == v.size(1));
-  CHECK_EQ(q.size(2), params.num_k_heads);
-  CHECK_EQ(v.size(2), params.num_v_heads);
-  CHECK_EQ(q.size(3), params.head_k_dim);
-  CHECK_EQ(v.size(3), params.head_v_dim);
-  auto a = write_checkpoints ? params.a : params.a.to(q.scalar_type()).contiguous();
-  auto b = write_checkpoints ? params.b : params.b.to(q.scalar_type()).contiguous();
-  auto A_log = write_checkpoints ? params.A_log : params.A_log.to(torch::kFloat32).contiguous();
-  auto dt_bias = write_checkpoints ? params.dt_bias : params.dt_bias.to(torch::kFloat32).contiguous();
-  auto state = write_checkpoints ? params.state : params.state.to(torch::kFloat32).contiguous();
-  auto state_indices = write_checkpoints ? params.state_indices : params.state_indices.to(torch::kInt32).contiguous();
-  torch::Tensor intermediate = params.intermediate;
-  torch::Tensor checkpoint_indices = params.checkpoint_state_indices;
-  CHECK(params.output.defined());
-  const std::string uri = write_checkpoints
-                              ? select_mate_gdn_mtp_checkpoint_uri(
-                                    params.num_k_heads, params.num_v_heads,
-                                    q.scalar_type(), q.size(1), q.size(0))
-                              : get_mate_gdn_mtp_uri(
-                                    params.num_k_heads, params.num_v_heads,
-                                    q.scalar_type(), q.size(1));
-  auto run = get_function(uri, "main");
-  TvmffiStreamGuard stream_guard(q.device());
-  run(to_ffi_tensor(q),
-      to_ffi_tensor(k),
-      to_ffi_tensor(v),
-      to_ffi_tensor(A_log),
-      to_ffi_tensor(a),
-      to_ffi_tensor(dt_bias),
-      to_ffi_tensor(b),
-      static_cast<float>(params.scale),
-      to_ffi_tensor(state),
-      to_ffi_tensor(state_indices),
-      to_ffi_tensor(write_checkpoints ? checkpoint_indices : intermediate),
-      to_ffi_tensor(params.output));
-  return params.output;
 }
 
 namespace {
@@ -2152,8 +2032,8 @@ __global__ void fused_gdn_decode_kernel(
     const float* __restrict__ dt_bias_f32,
     const scalar_t* __restrict__ b,
     const int32_t* __restrict__ state_indices,
-    int64_t num_state_slots,
     scalar_t* __restrict__ output,
+    int64_t num_state_slots,
     int64_t num_k_heads,
     int64_t num_v_heads,
     int64_t head_k_dim,
@@ -2180,6 +2060,7 @@ __global__ void fused_gdn_decode_kernel(
     }
     return;
   }
+
   if (slot >= num_state_slots) {
     __trap();
     return;
@@ -2273,6 +2154,7 @@ __global__ void fused_gdn_decode_kernel(
     }
 
     const float delta = (v_sh[tid] - kv) * beta_val;
+    // Project the updated state, preserving the recurrence's FP32 ordering.
     float o_v = 0.f;
     for (int k = 0; k < K; ++k) {
       const int64_t off = state_base + static_cast<int64_t>(k);
@@ -2292,32 +2174,55 @@ __global__ void fused_gdn_decode_kernel(
 constexpr int32_t kFusedGdnH128Threads = 128;
 constexpr int32_t kFusedGdnH128LanesPerWarp = 32;
 constexpr int32_t kFusedGdnH128ValuesPerLane = 4;
-constexpr int32_t kFusedGdnH128RowsPerBlock = 16;
-constexpr int32_t kFusedGdnH128BlocksPerState = 8;
+constexpr int32_t kFusedGdnH128RowsPerBlock = 8;
+constexpr int32_t kFusedGdnH128BlocksPerState = 16;
 static_assert(kFusedGdnH128LanesPerWarp * kFusedGdnH128ValuesPerLane == 128);
 static_assert(kFusedGdnH128RowsPerBlock * kFusedGdnH128BlocksPerState == 128);
 
+struct GdnTensorStrides {
+  int64_t batch;
+  int64_t token;
+  int64_t head;
+  int64_t element;
+};
+
+GdnTensorStrides gdn_tensor_strides(const torch::Tensor& tensor) {
+  return {
+      tensor.stride(0), tensor.stride(1), tensor.stride(2), tensor.stride(3)};
+}
+
 template <typename scalar_t>
 __global__ void __launch_bounds__(kFusedGdnH128Threads, 1)
-    fused_gdn_decode_h128_tiled_kernel(
-        const scalar_t* __restrict__ mixed_qkv,
-        int64_t mixed_qkv_row_stride,
-        float* __restrict__ state,
-        const float* __restrict__ a_log_f32,
-        const scalar_t* __restrict__ a,
-        const float* __restrict__ dt_bias_f32,
-        const scalar_t* __restrict__ b,
-        const int32_t* __restrict__ state_indices,
-        int64_t num_state_slots,
-        scalar_t* __restrict__ output,
-        int64_t num_k_heads,
-        int64_t num_v_heads,
-        int64_t qk_cols,
-        float scale,
-        float softplus_beta,
-        float softplus_threshold) {
+    fused_gdn_h128_tiled_kernel(const scalar_t* __restrict__ query,
+                                const scalar_t* __restrict__ key,
+                                const scalar_t* __restrict__ value,
+                                GdnTensorStrides query_strides,
+                                GdnTensorStrides key_strides,
+                                GdnTensorStrides value_strides,
+                                float* __restrict__ state,
+                                const float* __restrict__ a_log_f32,
+                                const scalar_t* __restrict__ a,
+                                const float* __restrict__ dt_bias_f32,
+                                const scalar_t* __restrict__ b,
+                                const int32_t* __restrict__ state_indices,
+                                const int64_t* __restrict__ checkpoint_indices,
+                                const int64_t* __restrict__ accepted_tokens,
+                                scalar_t* __restrict__ output,
+                                int64_t num_state_slots,
+                                int64_t state_value_stride,
+                                int64_t state_key_stride,
+                                int64_t num_k_heads,
+                                int64_t num_v_heads,
+                                int64_t seq_len,
+                                float scale,
+                                float softplus_beta,
+                                float softplus_threshold) {
   constexpr uint32_t kFullWarpMask = 0xffffffffu;
   constexpr int32_t kHeadDim = 128;
+  constexpr int32_t kWarpsPerBlock =
+      kFusedGdnH128Threads / kFusedGdnH128LanesPerWarp;
+  constexpr int32_t kRowsPerWarp = kFusedGdnH128RowsPerBlock / kWarpsPerBlock;
+  extern __shared__ float checkpoint_tile[];
 
   const int32_t batch = static_cast<int32_t>(blockIdx.x);
   const int32_t hv = static_cast<int32_t>(blockIdx.y);
@@ -2328,19 +2233,41 @@ __global__ void __launch_bounds__(kFusedGdnH128Threads, 1)
       static_cast<int32_t>(threadIdx.x) / kFusedGdnH128LanesPerWarp;
   const int32_t v_block_start = v_block * kFusedGdnH128RowsPerBlock;
 
-  const int64_t slot = static_cast<int64_t>(state_indices[batch]);
+  int64_t slot = state_indices == nullptr ? batch : state_indices[batch];
+  if (checkpoint_indices != nullptr) {
+    const int64_t accepted = accepted_tokens[batch];
+    if (accepted < 1 || accepted > seq_len) {
+      __trap();
+      return;
+    }
+    slot = checkpoint_indices[batch * seq_len + accepted - 1];
+    for (int64_t token = 0; token < seq_len; ++token) {
+      const int64_t checkpoint = checkpoint_indices[batch * seq_len + token];
+      if (checkpoint < 0 || checkpoint >= num_state_slots) {
+        __trap();
+        return;
+      }
+    }
+  }
   if (slot < 0) {
-    for (int32_t v_offset = warp; v_offset < kFusedGdnH128RowsPerBlock;
-         v_offset += kFusedGdnH128Threads / kFusedGdnH128LanesPerWarp) {
-      const int32_t v = v_block_start + v_offset;
-      if (lane == 0) {
+    for (int64_t token = 0; token < seq_len; ++token) {
+      for (int32_t row = 0; row < kRowsPerWarp; ++row) {
+        const int32_t v = v_block_start + warp + row * kWarpsPerBlock;
         const int64_t out_offset =
-            (static_cast<int64_t>(batch) * num_v_heads + hv) * kHeadDim + v;
-        output[out_offset] = static_cast<scalar_t>(0);
+            ((static_cast<int64_t>(batch) * seq_len + token) * num_v_heads +
+             hv) *
+                kHeadDim +
+            v;
+        if (lane == 0) {
+          output[out_offset] = static_cast<scalar_t>(0);
+        }
       }
     }
     return;
   }
+
+  // Negative slots are graph padding. Other invalid slots must fail before
+  // accessing state; CUDA_KERNEL_ASSERT is disabled by Torch-MUSA.
   if (slot >= num_state_slots) {
     __trap();
     return;
@@ -2349,101 +2276,160 @@ __global__ void __launch_bounds__(kFusedGdnH128Threads, 1)
   const int32_t head_group_size =
       static_cast<int32_t>(num_v_heads / num_k_heads);
   const int32_t hk = hv / head_group_size;
-  const scalar_t* qkv_row =
-      mixed_qkv + static_cast<int64_t>(batch) * mixed_qkv_row_stride;
-  const int64_t query_base = static_cast<int64_t>(hk) * kHeadDim;
-  const int64_t key_base = qk_cols + static_cast<int64_t>(hk) * kHeadDim;
-  const int64_t value_base = 2 * qk_cols + static_cast<int64_t>(hv) * kHeadDim;
-
-  float query_values[kFusedGdnH128ValuesPerLane];
-  float key_values[kFusedGdnH128ValuesPerLane];
-  float query_sum = 0.0f;
-  float key_sum = 0.0f;
+  const int64_t state_head = (slot * num_v_heads + hv) * kHeadDim * kHeadDim;
+  const float a_log_exp = lane == 0 ? expf(a_log_f32[hv]) : 0.0f;
+  float state_values[kRowsPerWarp][kFusedGdnH128ValuesPerLane];
 #pragma unroll
-  for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
-    const int32_t k = lane + index * kFusedGdnH128LanesPerWarp;
-    query_values[index] = static_cast<float>(qkv_row[query_base + k]);
-    key_values[index] = static_cast<float>(qkv_row[key_base + k]);
-    query_sum += query_values[index] * query_values[index];
-    key_sum += key_values[index] * key_values[index];
-  }
-#pragma unroll
-  for (int32_t offset = kFusedGdnH128LanesPerWarp / 2; offset > 0;
-       offset >>= 1) {
-    query_sum += __shfl_xor_sync(
-        kFullWarpMask, query_sum, offset, kFusedGdnH128LanesPerWarp);
-    key_sum += __shfl_xor_sync(
-        kFullWarpMask, key_sum, offset, kFusedGdnH128LanesPerWarp);
-  }
-  const float query_norm = rsqrtf(query_sum + 1e-6f) * scale;
-  const float key_norm = rsqrtf(key_sum + 1e-6f);
-#pragma unroll
-  for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
-    query_values[index] *= query_norm;
-    key_values[index] *= key_norm;
-  }
-
-  float alpha = 0.0f;
-  float beta = 0.0f;
-  if (lane == 0) {
-    const int64_t gate_offset = static_cast<int64_t>(batch) * num_v_heads + hv;
-    const float a_value = static_cast<float>(a[gate_offset]);
-    const float b_value = static_cast<float>(b[gate_offset]);
-    const float pre = a_value + dt_bias_f32[hv];
-    const float scaled_pre = softplus_beta * pre;
-    const float softplus = scaled_pre > softplus_threshold
-                               ? pre
-                               : log1pf(expf(scaled_pre)) / softplus_beta;
-    alpha = expf(-expf(a_log_f32[hv]) * softplus);
-    beta = 1.0f / (1.0f + expf(-b_value));
-  }
-  alpha = __shfl_sync(kFullWarpMask, alpha, 0, kFusedGdnH128LanesPerWarp);
-  beta = __shfl_sync(kFullWarpMask, beta, 0, kFusedGdnH128LanesPerWarp);
-
-  constexpr int32_t kWarpsPerBlock =
-      kFusedGdnH128Threads / kFusedGdnH128LanesPerWarp;
-  for (int32_t v_offset = warp; v_offset < kFusedGdnH128RowsPerBlock;
-       v_offset += kWarpsPerBlock) {
-    const int32_t v = v_block_start + v_offset;
-    const int64_t state_row =
-        ((slot * num_v_heads + hv) * kHeadDim + v) * kHeadDim;
-    float state_values[kFusedGdnH128ValuesPerLane];
-    float state_key_sum = 0.0f;
+  for (int32_t row = 0; row < kRowsPerWarp; ++row) {
+    const int32_t v = v_block_start + warp + row * kWarpsPerBlock;
 #pragma unroll
     for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
       const int32_t k = lane + index * kFusedGdnH128LanesPerWarp;
-      state_values[index] = alpha * state[state_row + k];
-      state_key_sum += state_values[index] * key_values[index];
+      state_values[row][index] =
+          state[state_head + v * state_value_stride + k * state_key_stride];
+    }
+  }
+
+  // Decode and verification execute the same runtime loop and FP32
+  // recurrence. Checkpoint writes do not change the state retained for the
+  // next token.
+  for (int64_t token = 0; token < seq_len; ++token) {
+    const int64_t query_base = batch * query_strides.batch +
+                               token * query_strides.token +
+                               hk * query_strides.head;
+    const int64_t key_base = batch * key_strides.batch +
+                             token * key_strides.token + hk * key_strides.head;
+    const int64_t value_base = batch * value_strides.batch +
+                               token * value_strides.token +
+                               hv * value_strides.head;
+    float query_values[kFusedGdnH128ValuesPerLane];
+    float key_values[kFusedGdnH128ValuesPerLane];
+    float query_sum = 0.0f;
+    float key_sum = 0.0f;
+#pragma unroll
+    for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
+      const int32_t k = lane + index * kFusedGdnH128LanesPerWarp;
+      query_values[index] =
+          static_cast<float>(query[query_base + k * query_strides.element]);
+      key_values[index] =
+          static_cast<float>(key[key_base + k * key_strides.element]);
+      query_sum += query_values[index] * query_values[index];
+      key_sum += key_values[index] * key_values[index];
     }
 #pragma unroll
     for (int32_t offset = kFusedGdnH128LanesPerWarp / 2; offset > 0;
          offset >>= 1) {
-      state_key_sum += __shfl_xor_sync(
-          kFullWarpMask, state_key_sum, offset, kFusedGdnH128LanesPerWarp);
+      query_sum += __shfl_xor_sync(
+          kFullWarpMask, query_sum, offset, kFusedGdnH128LanesPerWarp);
+      key_sum += __shfl_xor_sync(
+          kFullWarpMask, key_sum, offset, kFusedGdnH128LanesPerWarp);
     }
-
-    float value =
-        lane == 0 ? static_cast<float>(qkv_row[value_base + v]) : 0.0f;
-    value = __shfl_sync(kFullWarpMask, value, 0, kFusedGdnH128LanesPerWarp);
-    const float delta = (value - state_key_sum) * beta;
-    float state_query_sum = 0.0f;
+    const float query_norm = rsqrtf(query_sum + 1e-6f) * scale;
+    const float key_norm = rsqrtf(key_sum + 1e-6f);
 #pragma unroll
     for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
-      const int32_t k = lane + index * kFusedGdnH128LanesPerWarp;
-      state_values[index] += key_values[index] * delta;
-      state_query_sum += state_values[index] * query_values[index];
-      state[state_row + k] = state_values[index];
+      query_values[index] *= query_norm;
+      key_values[index] *= key_norm;
     }
-#pragma unroll
-    for (int32_t offset = kFusedGdnH128LanesPerWarp / 2; offset > 0;
-         offset >>= 1) {
-      state_query_sum += __shfl_xor_sync(
-          kFullWarpMask, state_query_sum, offset, kFusedGdnH128LanesPerWarp);
-    }
+
+    float alpha = 0.0f;
+    float beta = 0.0f;
     if (lane == 0) {
+      const int64_t gate_offset = (batch * seq_len + token) * num_v_heads + hv;
+      const float pre = static_cast<float>(a[gate_offset]) + dt_bias_f32[hv];
+      const float scaled_pre = softplus_beta * pre;
+      const float softplus = scaled_pre > softplus_threshold
+                                 ? pre
+                                 : log1pf(expf(scaled_pre)) / softplus_beta;
+      alpha = expf(-a_log_exp * softplus);
+      beta = 1.0f / (1.0f + expf(-static_cast<float>(b[gate_offset])));
+    }
+    alpha = __shfl_sync(kFullWarpMask, alpha, 0, kFusedGdnH128LanesPerWarp);
+    beta = __shfl_sync(kFullWarpMask, beta, 0, kFusedGdnH128LanesPerWarp);
+#pragma unroll
+    for (int32_t row = 0; row < kRowsPerWarp; ++row) {
+      const int32_t v = v_block_start + warp + row * kWarpsPerBlock;
+      float state_key_sum = 0.0f;
+#pragma unroll
+      for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
+        state_values[row][index] *= alpha;
+        state_key_sum += state_values[row][index] * key_values[index];
+      }
+#pragma unroll
+      for (int32_t offset = kFusedGdnH128LanesPerWarp / 2; offset > 0;
+           offset >>= 1) {
+        state_key_sum += __shfl_xor_sync(
+            kFullWarpMask, state_key_sum, offset, kFusedGdnH128LanesPerWarp);
+      }
+      float v_value = lane == 0
+                          ? static_cast<float>(
+                                value[value_base + v * value_strides.element])
+                          : 0.0f;
+      v_value =
+          __shfl_sync(kFullWarpMask, v_value, 0, kFusedGdnH128LanesPerWarp);
+      const float delta = (v_value - state_key_sum) * beta;
+      float state_query_sum = 0.0f;
+#pragma unroll
+      for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
+        state_values[row][index] += key_values[index] * delta;
+        state_query_sum += state_values[row][index] * query_values[index];
+      }
+#pragma unroll
+      for (int32_t offset = kFusedGdnH128LanesPerWarp / 2; offset > 0;
+           offset >>= 1) {
+        state_query_sum += __shfl_xor_sync(
+            kFullWarpMask, state_query_sum, offset, kFusedGdnH128LanesPerWarp);
+      }
       const int64_t output_offset =
-          (static_cast<int64_t>(batch) * num_v_heads + hv) * kHeadDim + v;
-      output[output_offset] = static_cast<scalar_t>(state_query_sum);
+          ((batch * seq_len + token) * num_v_heads + hv) * kHeadDim + v;
+      if (lane == 0) {
+        output[output_offset] = static_cast<scalar_t>(state_query_sum);
+      }
+      if (checkpoint_indices != nullptr) {
+        const int64_t checkpoint = checkpoint_indices[batch * seq_len + token];
+        const int64_t checkpoint_head =
+            (checkpoint * num_v_heads + hv) * kHeadDim * kHeadDim;
+#pragma unroll
+        for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
+          const int32_t k = lane + index * kFusedGdnH128LanesPerWarp;
+          if (state_key_stride == 1) {
+            state[checkpoint_head + v * state_value_stride + k] =
+                state_values[row][index];
+          } else {
+            checkpoint_tile[(v - v_block_start) * kHeadDim + k] =
+                state_values[row][index];
+          }
+        }
+      }
+    }
+    if (checkpoint_indices != nullptr && state_key_stride != 1) {
+      // Transpose this block's FP32 tile in shared memory for coalesced KV
+      // cache writes, without a global checkpoint tensor or layout copy.
+      __syncthreads();
+      const int64_t checkpoint_head =
+          (checkpoint_indices[batch * seq_len + token] * num_v_heads + hv) *
+          kHeadDim * kHeadDim;
+      for (int32_t index = static_cast<int32_t>(threadIdx.x);
+           index < kFusedGdnH128RowsPerBlock * kHeadDim;
+           index += kFusedGdnH128Threads) {
+        const int32_t v = index % kFusedGdnH128RowsPerBlock;
+        const int32_t k = index / kFusedGdnH128RowsPerBlock;
+        state[checkpoint_head + (v_block_start + v) * state_value_stride +
+              k * state_key_stride] = checkpoint_tile[v * kHeadDim + k];
+      }
+      __syncthreads();
+    }
+  }
+  if (checkpoint_indices == nullptr) {
+#pragma unroll
+    for (int32_t row = 0; row < kRowsPerWarp; ++row) {
+      const int32_t v = v_block_start + warp + row * kWarpsPerBlock;
+#pragma unroll
+      for (int32_t index = 0; index < kFusedGdnH128ValuesPerLane; ++index) {
+        const int32_t k = lane + index * kFusedGdnH128LanesPerWarp;
+        state[state_head + v * state_value_stride + k * state_key_stride] =
+            state_values[row][index];
+      }
     }
   }
 }
@@ -2468,21 +2454,31 @@ void launch_fused_gdn_h128_tiled(const torch::Tensor& mixed_qkv,
   const dim3 grid(static_cast<unsigned int>(batch_size),
                   static_cast<unsigned int>(num_v_heads),
                   kFusedGdnH128BlocksPerState);
-  fused_gdn_decode_h128_tiled_kernel<scalar_t>
+  const scalar_t* mixed = mixed_qkv.data_ptr<scalar_t>();
+  const GdnTensorStrides strides{mixed_qkv.stride(0), 0, 128, 1};
+  fused_gdn_h128_tiled_kernel<scalar_t>
       <<<grid, kFusedGdnH128Threads, 0, stream>>>(
-          mixed_qkv.data_ptr<scalar_t>(),
-          mixed_qkv.stride(0),
+          mixed,
+          mixed + qk_cols,
+          mixed + 2 * qk_cols,
+          strides,
+          strides,
+          strides,
           state.data_ptr<float>(),
           a_log_f32.data_ptr<float>(),
           a.data_ptr<scalar_t>(),
           dt_bias_f32.data_ptr<float>(),
           b.data_ptr<scalar_t>(),
           state_indices_i32.data_ptr<int32_t>(),
-          state.size(0),
+          /*checkpoint_indices=*/nullptr,
+          /*accepted_tokens=*/nullptr,
           output.data_ptr<scalar_t>(),
+          state.size(0),
+          state.stride(2),
+          state.stride(3),
           num_k_heads,
           num_v_heads,
-          qk_cols,
+          /*seq_len=*/1,
           scale,
           softplus_beta,
           softplus_threshold);
@@ -2509,8 +2505,7 @@ void launch(const torch::Tensor& mixed_qkv,
             float softplus_beta,
             float softplus_threshold,
             cudaStream_t stream) {
-  if (head_k_dim == 128 && head_v_dim == 128 && num_k_heads > 0 &&
-      num_v_heads > 0 && num_v_heads % num_k_heads == 0) {
+  if (head_k_dim == 128 && head_v_dim == 128) {
     launch_fused_gdn_h128_tiled<scalar_t>(mixed_qkv,
                                           state,
                                           A_log_f32,
@@ -2547,8 +2542,8 @@ void launch(const torch::Tensor& mixed_qkv,
       dt_bias_f32.data_ptr<float>(),
       b.data_ptr<scalar_t>(),
       state_indices_i32.data_ptr<int32_t>(),
-      state.size(0),
       output.data_ptr<scalar_t>(),
+      state.size(0),
       num_k_heads,
       num_v_heads,
       head_k_dim,
@@ -2718,607 +2713,234 @@ torch::Tensor fused_gated_delta_rule_decode(
   return output;
 }
 
-
-// ---------------------------------------------------------------------------
-// Graph-safe Qwen3.5 MTP spec-verify causal conv (ported from feihu-1016-dev
-// causal_conv1d_mtp_verify). Reads the per-sequence accepted-token count on
-// device, so no host-side acceptance branch is baked into a captured graph.
-// Output keeps the eager layout: out [B, dim, seq]; intermediate (optional)
-// [B, seq, dim, state_len] = per-step conv state snapshot used by the
-// post-rejection commit (scatter_gdn_mtp_verify_ssm_states).
-// ---------------------------------------------------------------------------
 namespace {
 
-template <typename scalar_t, typename accepted_t>
-__global__ void causal_conv1d_mtp_verify_kernel(
-    const scalar_t* __restrict__ x,
-    int64_t x_bs, int64_t x_ds, int64_t x_ts,
-    const scalar_t* __restrict__ weight,
-    int64_t w_ds, int64_t w_ws,
-    scalar_t* conv_state,
-    int64_t cs_bs, int64_t cs_ds, int64_t cs_ts,
-    const int32_t* __restrict__ cache_indices,
-    const accepted_t* __restrict__ accepted_tokens,
-    scalar_t* __restrict__ out,
-    int64_t o_bs, int64_t o_ds, int64_t o_ts,
-    scalar_t* __restrict__ inter,
-    int64_t i_bs, int64_t i_ts, int64_t i_ds, int64_t i_ss,
-    int batch, int dim, int seq_len, int width, int state_len,
-    bool silu_activation, bool write_superstate) {
-  const int b = blockIdx.x;
-  if (b >= batch) return;
-  const int64_t cache_idx = cache_indices[b];
-  const int accepted =
-      max(1, min(seq_len, static_cast<int>(accepted_tokens[b]))) - 1;
-  const int old_prefix_len = state_len - seq_len;
-  const int stride = blockDim.x * gridDim.y;
-  for (int d = blockIdx.y * blockDim.x + threadIdx.x; d < dim; d += stride) {
-    float hist[4] = {0.f, 0.f, 0.f, 0.f};
-    float init_hist[4] = {0.f, 0.f, 0.f, 0.f};
-    if (cache_idx >= 0) {
-      for (int h = 0; h < width - 1; ++h) {
-        hist[h] = to_f32(conv_state[cache_idx * cs_bs + d * cs_ds +
-                                    static_cast<int64_t>(accepted + h) * cs_ts]);
-        init_hist[h] = hist[h];
-      }
-    }
-    for (int t = 0; t < seq_len; ++t) {
-      const float xv =
-          cache_idx >= 0 ? to_f32(x[b * x_bs + d * x_ds + t * x_ts]) : 0.f;
-      float acc = 0.f;
-      if (cache_idx >= 0) {
-        for (int w = 0; w < width - 1; ++w) {
-          acc += hist[w] * to_f32(weight[d * w_ds + w * w_ws]);
-        }
-        acc += xv * to_f32(weight[d * w_ds + (width - 1) * w_ws]);
-        if (silu_activation) {
-          acc = acc / (1.0f + expf(-acc));
-        }
-      }
-      out[b * o_bs + d * o_ds + t * o_ts] = from_f32<scalar_t>(acc);
-      if (inter != nullptr) {
-        for (int s = 0; s < state_len; ++s) {
-          float sv = 0.f;
-          if (cache_idx >= 0 && s < old_prefix_len) {
-            sv = init_hist[s + 1];
-          } else if (cache_idx >= 0 && s < old_prefix_len + t + 1) {
-            sv = to_f32(x[b * x_bs + d * x_ds + (s - old_prefix_len) * x_ts]);
-          }
-          inter[b * i_bs + t * i_ts + d * i_ds + s * i_ss] =
-              from_f32<scalar_t>(sv);
-        }
-      }
-      for (int h = 0; h < width - 2; ++h) hist[h] = hist[h + 1];
-      if (width >= 2) hist[width - 2] = xv;
-    }
-    if (write_superstate && cache_idx >= 0) {
-      const int64_t off = cache_idx * cs_bs + d * cs_ds;
-      for (int s = 0; s < old_prefix_len; ++s) {
-        conv_state[off + s * cs_ts] = from_f32<scalar_t>(init_hist[s + 1]);
-      }
-      for (int t = 0; t < seq_len; ++t) {
-        conv_state[off + static_cast<int64_t>(old_prefix_len + t) * cs_ts] =
-            x[b * x_bs + d * x_ds + t * x_ts];
-      }
-    }
+template <typename Scalar>
+__global__ void causal_conv_spec_verify_kernel(const Scalar* input,
+                                               const Scalar* weight,
+                                               Scalar* state,
+                                               const int64_t* state_indices,
+                                               const int64_t* accepted,
+                                               int64_t num_state_slots,
+                                               int64_t dim,
+                                               int64_t seq_len,
+                                               int64_t state_slot_stride,
+                                               int64_t state_channel_stride,
+                                               int64_t state_history_stride,
+                                               Scalar* output) {
+  const int64_t row = blockIdx.y;
+  const int64_t channel =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (channel >= dim) {
+    return;
   }
-}
-
-template <typename scalar_t, typename accepted_t>
-struct ConvSuperstateArgs {
-  const scalar_t* x;
-  int64_t x_bs, x_ds, x_ts;
-  const scalar_t* weight;
-  int64_t w_ds, w_ws;
-  scalar_t* conv_state;
-  int64_t cs_bs, cs_ds, cs_ts;
-  const int32_t* cache_indices;
-  const accepted_t* accepted_tokens;
-  scalar_t* out;
-  int64_t o_bs, o_ds, o_ts;
-  int32_t batch;
-  int32_t dim;
-  bool silu_activation;
-};
-
-template <typename scalar_t, typename accepted_t>
-ConvSuperstateArgs<scalar_t, accepted_t> make_conv_superstate_args(
-    const torch::Tensor& x,
-    const torch::Tensor& weight,
-    torch::Tensor& conv_state,
-    const torch::Tensor& cache_indices,
-    const torch::Tensor& accepted,
-    torch::Tensor& out,
-    bool silu_activation) {
-  ConvSuperstateArgs<scalar_t, accepted_t> args;
-  args.x = reinterpret_cast<const scalar_t*>(x.data_ptr());
-  args.x_bs = x.stride(0);
-  args.x_ds = x.stride(1);
-  args.x_ts = x.stride(2);
-  args.weight = reinterpret_cast<const scalar_t*>(weight.data_ptr());
-  args.w_ds = weight.stride(0);
-  args.w_ws = weight.stride(1);
-  args.conv_state = reinterpret_cast<scalar_t*>(conv_state.data_ptr());
-  args.cs_bs = conv_state.stride(0);
-  args.cs_ds = conv_state.stride(1);
-  args.cs_ts = conv_state.stride(2);
-  args.cache_indices = cache_indices.data_ptr<int32_t>();
-  args.accepted_tokens = reinterpret_cast<const accepted_t*>(accepted.data_ptr());
-  args.out = reinterpret_cast<scalar_t*>(out.data_ptr());
-  args.o_bs = out.stride(0);
-  args.o_ds = out.stride(1);
-  args.o_ts = out.stride(2);
-  args.batch = static_cast<int32_t>(x.size(0));
-  args.dim = static_cast<int32_t>(x.size(1));
-  args.silu_activation = silu_activation;
-  return args;
-}
-
-// Same math as causal_conv1d_mtp_verify_kernel without the intermediate
-// snapshot, for channel d of sequence b. The window is unrolled so every load
-// of a channel is in flight at once; the generic kernel serializes them per
-// verify step.
-template <typename scalar_t, typename accepted_t, int32_t kWidth,
-          int32_t kSeqLen>
-__device__ __forceinline__ void conv1d_mtp_verify_superstate_channel(
-    const ConvSuperstateArgs<scalar_t, accepted_t>& args,
-    int32_t b,
-    int32_t d) {
-  constexpr int32_t kHistLen = kWidth - 1;
-  constexpr int32_t kOldPrefixLen = kWidth - 2;
-  const int64_t cache_idx = args.cache_indices[b];
-  const int32_t accepted =
-      max(1, min(kSeqLen, static_cast<int32_t>(args.accepted_tokens[b]))) - 1;
-  scalar_t x_raw[kSeqLen];
-#pragma unroll
-  for (int32_t t = 0; t < kSeqLen; ++t) {
-    x_raw[t] = args.x[b * args.x_bs + d * args.x_ds + t * args.x_ts];
-  }
-  float w[kWidth];
-#pragma unroll
-  for (int32_t i = 0; i < kWidth; ++i) {
-    w[i] = to_f32(args.weight[d * args.w_ds + i * args.w_ws]);
-  }
-  scalar_t* out_row = args.out + b * args.o_bs + d * args.o_ds;
-  if (cache_idx < 0) {
-#pragma unroll
-    for (int32_t t = 0; t < kSeqLen; ++t) {
-      out_row[t * args.o_ts] = from_f32<scalar_t>(0.f);
+  const int64_t slot = state_indices[row];
+  const int64_t input_offset = (row * dim + channel) * seq_len;
+  if (slot < 0) {
+    for (int64_t token = 0; token < seq_len; ++token) {
+      output[input_offset + token] = static_cast<Scalar>(0);
     }
     return;
   }
-  scalar_t* state_row =
-      args.conv_state + cache_idx * args.cs_bs + d * args.cs_ds;
-  scalar_t hist_raw[kHistLen];
-#pragma unroll
-  for (int32_t h = 0; h < kHistLen; ++h) {
-    hist_raw[h] = state_row[static_cast<int64_t>(accepted + h) * args.cs_ts];
-  }
-  float hist[kHistLen];
-#pragma unroll
-  for (int32_t h = 0; h < kHistLen; ++h) {
-    hist[h] = to_f32(hist_raw[h]);
-  }
-#pragma unroll
-  for (int32_t t = 0; t < kSeqLen; ++t) {
-    const float xv = to_f32(x_raw[t]);
-    float acc = 0.f;
-#pragma unroll
-    for (int32_t i = 0; i < kHistLen; ++i) {
-      acc += hist[i] * w[i];
-    }
-    acc += xv * w[kWidth - 1];
-    if (args.silu_activation) {
-      acc = acc / (1.0f + expf(-acc));
-    }
-    out_row[t * args.o_ts] = from_f32<scalar_t>(acc);
-#pragma unroll
-    for (int32_t h = 0; h < kHistLen - 1; ++h) {
-      hist[h] = hist[h + 1];
-    }
-    hist[kHistLen - 1] = xv;
-  }
-#pragma unroll
-  for (int32_t s = 0; s < kOldPrefixLen; ++s) {
-    state_row[s * args.cs_ts] = hist_raw[s + 1];
-  }
-#pragma unroll
-  for (int32_t t = 0; t < kSeqLen; ++t) {
-    state_row[static_cast<int64_t>(kOldPrefixLen + t) * args.cs_ts] = x_raw[t];
-  }
-}
-
-template <typename scalar_t, typename accepted_t, int32_t kWidth,
-          int32_t kSeqLen>
-__global__ void causal_conv1d_mtp_verify_superstate_kernel(
-    ConvSuperstateArgs<scalar_t, accepted_t> args) {
-  const int32_t d = blockIdx.y * blockDim.x + threadIdx.x;
-  if (d >= args.dim) {
+  if (slot >= num_state_slots || accepted[row] < 1 || accepted[row] > seq_len) {
+    __trap();
     return;
   }
-  conv1d_mtp_verify_superstate_channel<scalar_t, accepted_t, kWidth, kSeqLen>(
-      args, static_cast<int32_t>(blockIdx.x), d);
-}
-
-// The first conv_blocks blocks run the convolution of the only verify
-// First `args.batch * conv_blocks` blocks compute the superstate convolution
-// across all `args.batch` sequences; every later block computes one (seq_idx,
-// col) tile of proj_output[batch * kSeqLen, proj_cols] = proj_input *
-// proj_weight^T.
-template <typename scalar_t, typename accepted_t, int32_t kWidth,
-          int32_t kSeqLen>
-__global__ void __launch_bounds__(skinny::kThreads)
-    causal_conv1d_mtp_verify_superstate_proj_kernel(
-        ConvSuperstateArgs<scalar_t, accepted_t> args,
-        int32_t conv_blocks,
-        const __mt_bfloat16* __restrict__ proj_input,
-        const __mt_bfloat16* __restrict__ proj_weight,
-        __mt_bfloat16* __restrict__ proj_output,
-        int32_t proj_cols,
-        int32_t proj_k) {
-  __shared__ float warp_partials[skinny::kWarps][kSeqLen];
-  const int32_t block = static_cast<int32_t>(blockIdx.x);
-  const int32_t total_conv_blocks = args.batch * conv_blocks;
-  if (block < total_conv_blocks) {
-    const int32_t b = block / conv_blocks;
-    const int32_t d =
-        (block % conv_blocks) * skinny::kThreads +
-        static_cast<int32_t>(threadIdx.x);
-    if (d < args.dim) {
-      conv1d_mtp_verify_superstate_channel<scalar_t, accepted_t, kWidth,
-                                           kSeqLen>(args, b, d);
+  const int64_t state_offset =
+      slot * state_slot_stride + channel * state_channel_stride;
+  const int64_t start = accepted[row] - 1;
+  float history[3];
+  for (int32_t index = 0; index < 3; ++index) {
+    history[index] = static_cast<float>(
+        state[state_offset + (start + index) * state_history_stride]);
+  }
+  const float prefix0 = history[1];
+  const float prefix1 = history[2];
+  for (int64_t token = 0; token < seq_len; ++token) {
+    const float x = static_cast<float>(input[input_offset + token]);
+    float value = x * static_cast<float>(weight[channel * 4 + 3]);
+    for (int32_t index = 0; index < 3; ++index) {
+      value += history[index] * static_cast<float>(weight[channel * 4 + index]);
     }
-    return;
+    output[input_offset + token] =
+        static_cast<Scalar>(value / (1.0f + expf(-value)));
+    history[0] = history[1];
+    history[1] = history[2];
+    history[2] = x;
   }
-  const int32_t proj_block = block - total_conv_blocks;
-  const int32_t seq_idx = proj_block / proj_cols;
-  const int32_t col = proj_block % proj_cols;
-  const int64_t row_offset = static_cast<int64_t>(seq_idx) * kSeqLen;
-  skinny::block_gemm<kSeqLen, 1>(proj_input + row_offset * proj_k,
-                                 proj_weight,
-                                 proj_output + row_offset * proj_cols,
-                                 col,
-                                 proj_cols,
-                                 proj_k,
-                                 warp_partials);
-}
-
-template <typename scalar_t, typename accepted_t, int32_t kSeqLen>
-void launch_causal_conv1d_mtp_verify_superstate(
-    const torch::Tensor& x,
-    const torch::Tensor& weight,
-    torch::Tensor& conv_state,
-    const torch::Tensor& cache_indices,
-    const torch::Tensor& accepted,
-    torch::Tensor& out,
-    bool silu_activation,
-    cudaStream_t stream) {
-  constexpr int32_t kWidth = 4;
-  constexpr int32_t kThreads = 128;
-  const int32_t batch = static_cast<int32_t>(x.size(0));
-  const int32_t dim = static_cast<int32_t>(x.size(1));
-  const int32_t dim_blocks = (dim + kThreads - 1) / kThreads;
-  causal_conv1d_mtp_verify_superstate_kernel<scalar_t, accepted_t, kWidth,
-                                             kSeqLen>
-      <<<dim3(batch, dim_blocks), kThreads, 0, stream>>>(
-          make_conv_superstate_args<scalar_t, accepted_t>(
-              x, weight, conv_state, cache_indices, accepted, out,
-              silu_activation));
-}
-
-template <typename accepted_t, int32_t kSeqLen>
-void launch_causal_conv1d_mtp_verify_superstate_proj(
-    const torch::Tensor& x,
-    const torch::Tensor& weight,
-    torch::Tensor& conv_state,
-    const torch::Tensor& cache_indices,
-    const torch::Tensor& accepted,
-    torch::Tensor& out,
-    const torch::Tensor& proj_input,
-    const torch::Tensor& proj_weight,
-    torch::Tensor& proj_output,
-    cudaStream_t stream) {
-  using scalar_t = __nv_bfloat16;
-  constexpr int32_t kWidth = 4;
-  const int32_t batch = static_cast<int32_t>(x.size(0));
-  const int32_t dim = static_cast<int32_t>(x.size(1));
-  const int32_t conv_blocks =
-      (dim + skinny::kThreads - 1) / skinny::kThreads;
-  const int32_t proj_cols = static_cast<int32_t>(proj_weight.size(0));
-  const int32_t total_blocks = batch * (conv_blocks + proj_cols);
-  causal_conv1d_mtp_verify_superstate_proj_kernel<scalar_t, accepted_t, kWidth,
-                                                  kSeqLen>
-      <<<total_blocks, skinny::kThreads, 0, stream>>>(
-          make_conv_superstate_args<scalar_t, accepted_t>(
-              x, weight, conv_state, cache_indices, accepted, out,
-              /*silu_activation=*/true),
-          conv_blocks,
-          reinterpret_cast<const __mt_bfloat16*>(proj_input.data_ptr()),
-          reinterpret_cast<const __mt_bfloat16*>(proj_weight.data_ptr()),
-          reinterpret_cast<__mt_bfloat16*>(proj_output.data_ptr()),
-          proj_cols,
-          static_cast<int32_t>(proj_input.size(1)));
-}
-
-template <typename accepted_t>
-void dispatch_causal_conv1d_mtp_verify_superstate_proj(
-    const torch::Tensor& x,
-    const torch::Tensor& weight,
-    torch::Tensor& conv_state,
-    const torch::Tensor& cache_indices,
-    const torch::Tensor& accepted,
-    torch::Tensor& out,
-    const torch::Tensor& proj_input,
-    const torch::Tensor& proj_weight,
-    torch::Tensor& proj_output,
-    cudaStream_t stream) {
-  switch (x.size(2)) {
-#define XLLM_CONV1D_MTP_PROJ_CASE(SEQ_LEN)                                   \
-  case SEQ_LEN:                                                              \
-    launch_causal_conv1d_mtp_verify_superstate_proj<accepted_t, SEQ_LEN>(    \
-        x, weight, conv_state, cache_indices, accepted, out, proj_input,     \
-        proj_weight, proj_output, stream);                                   \
-    return;
-    XLLM_CONV1D_MTP_PROJ_CASE(2)
-    XLLM_CONV1D_MTP_PROJ_CASE(3)
-    XLLM_CONV1D_MTP_PROJ_CASE(4)
-    XLLM_CONV1D_MTP_PROJ_CASE(5)
-    XLLM_CONV1D_MTP_PROJ_CASE(6)
-    XLLM_CONV1D_MTP_PROJ_CASE(7)
-    XLLM_CONV1D_MTP_PROJ_CASE(8)
-#undef XLLM_CONV1D_MTP_PROJ_CASE
-    default:
-      LOG(FATAL) << "unsupported MTP verify length " << x.size(2);
+  state[state_offset] = static_cast<Scalar>(prefix0);
+  state[state_offset + state_history_stride] = static_cast<Scalar>(prefix1);
+  for (int64_t token = 0; token < seq_len; ++token) {
+    state[state_offset + (2 + token) * state_history_stride] =
+        input[input_offset + token];
   }
-}
-
-template <typename scalar_t, typename accepted_t>
-bool try_launch_causal_conv1d_mtp_verify_superstate(
-    const torch::Tensor& x,
-    const torch::Tensor& weight,
-    torch::Tensor& conv_state,
-    const torch::Tensor& cache_indices,
-    const torch::Tensor& accepted,
-    torch::Tensor& out,
-    bool silu_activation,
-    cudaStream_t stream) {
-  if (weight.size(1) != 4) {
-    return false;
-  }
-  switch (x.size(2)) {
-#define XLLM_CONV1D_MTP_SUPERSTATE_CASE(SEQ_LEN)                         \
-  case SEQ_LEN:                                                          \
-    launch_causal_conv1d_mtp_verify_superstate<scalar_t, accepted_t,     \
-                                               SEQ_LEN>(                 \
-        x, weight, conv_state, cache_indices, accepted, out,             \
-        silu_activation, stream);                                        \
-    return true;
-    XLLM_CONV1D_MTP_SUPERSTATE_CASE(2)
-    XLLM_CONV1D_MTP_SUPERSTATE_CASE(3)
-    XLLM_CONV1D_MTP_SUPERSTATE_CASE(4)
-    XLLM_CONV1D_MTP_SUPERSTATE_CASE(5)
-    XLLM_CONV1D_MTP_SUPERSTATE_CASE(6)
-    XLLM_CONV1D_MTP_SUPERSTATE_CASE(7)
-    XLLM_CONV1D_MTP_SUPERSTATE_CASE(8)
-#undef XLLM_CONV1D_MTP_SUPERSTATE_CASE
-    default:
-      return false;
-  }
-}
-
-template <typename scalar_t, typename accepted_t>
-void launch_causal_conv1d_mtp_verify(const torch::Tensor& x,
-                                     const torch::Tensor& weight,
-                                     torch::Tensor& conv_state,
-                                     const torch::Tensor& cache_indices,
-                                     const torch::Tensor& accepted,
-                                     torch::Tensor& out,
-                                     const torch::Tensor& inter,
-                                     bool silu_activation,
-                                     bool write_superstate,
-                                     cudaStream_t stream) {
-  if (!inter.defined() && write_superstate &&
-      try_launch_causal_conv1d_mtp_verify_superstate<scalar_t, accepted_t>(
-          x, weight, conv_state, cache_indices, accepted, out,
-          silu_activation, stream)) {
-    return;
-  }
-  const int batch = static_cast<int>(x.size(0));
-  const int dim = static_cast<int>(x.size(1));
-  const int seq_len = static_cast<int>(x.size(2));
-  const int width = static_cast<int>(weight.size(1));
-  const int state_len = static_cast<int>(conv_state.size(2));
-  constexpr int kThreads = 256;
-  const int dim_blocks = (dim + kThreads - 1) / kThreads;
-  causal_conv1d_mtp_verify_kernel<scalar_t, accepted_t>
-      <<<dim3(batch, dim_blocks), kThreads, 0, stream>>>(
-          reinterpret_cast<const scalar_t*>(x.data_ptr()),
-          x.stride(0), x.stride(1), x.stride(2),
-          reinterpret_cast<const scalar_t*>(weight.data_ptr()),
-          weight.stride(0), weight.stride(1),
-          reinterpret_cast<scalar_t*>(conv_state.data_ptr()),
-          conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
-          cache_indices.data_ptr<int32_t>(),
-          reinterpret_cast<const accepted_t*>(accepted.data_ptr()),
-          reinterpret_cast<scalar_t*>(out.data_ptr()),
-          out.stride(0), out.stride(1), out.stride(2),
-          inter.defined() ? reinterpret_cast<scalar_t*>(inter.data_ptr())
-                          : nullptr,
-          inter.defined() ? inter.stride(0) : 0,
-          inter.defined() ? inter.stride(1) : 0,
-          inter.defined() ? inter.stride(2) : 0,
-          inter.defined() ? inter.stride(3) : 0,
-          batch, dim, seq_len, width, state_len,
-          silu_activation, write_superstate);
-}
-
-template <typename scalar_t>
-void dispatch_mtp_verify_accepted(const torch::Tensor& x,
-                                  const torch::Tensor& weight,
-                                  torch::Tensor& conv_state,
-                                  const torch::Tensor& cache_indices,
-                                  const torch::Tensor& accepted,
-                                  torch::Tensor& out,
-                                  const torch::Tensor& inter,
-                                  bool silu_activation,
-                                  bool write_superstate,
-                                  cudaStream_t stream) {
-  if (accepted.scalar_type() == torch::kInt32) {
-    launch_causal_conv1d_mtp_verify<scalar_t, int32_t>(
-        x, weight, conv_state, cache_indices, accepted, out, inter,
-        silu_activation, write_superstate, stream);
-  } else {
-    launch_causal_conv1d_mtp_verify<scalar_t, int64_t>(
-        x, weight, conv_state, cache_indices, accepted, out, inter,
-        silu_activation, write_superstate, stream);
-  }
-}
-
-void check_mtp_verify_conv_args(const torch::Tensor& x,
-                                const torch::Tensor& weight,
-                                const torch::Tensor& conv_state,
-                                const torch::Tensor& cache_indices,
-                                const torch::Tensor& num_accepted_tokens,
-                                const torch::Tensor& output) {
-  CHECK_EQ(x.dim(), 3) << "MTP conv x must be [batch, dim, seq_len]";
-  CHECK_EQ(weight.dim(), 2) << "MTP conv weight must be [dim, width]";
-  CHECK_EQ(conv_state.dim(), 3);
-  CHECK(cache_indices.dim() == 1 &&
-        cache_indices.scalar_type() == torch::kInt32 &&
-        cache_indices.is_contiguous());
-  CHECK(num_accepted_tokens.dim() == 1 && num_accepted_tokens.is_contiguous() &&
-        (num_accepted_tokens.scalar_type() == torch::kInt32 ||
-         num_accepted_tokens.scalar_type() == torch::kInt64));
-  CHECK(weight.scalar_type() == x.scalar_type() &&
-        conv_state.scalar_type() == x.scalar_type() &&
-        output.scalar_type() == x.scalar_type());
-  CHECK(x.size(1) == weight.size(0) && conv_state.size(1) == x.size(1));
-  CHECK_GE(weight.size(1), 2);
-  CHECK_LE(weight.size(1), 5);
-  CHECK_EQ(conv_state.size(2), weight.size(1) - 1 + x.size(2) - 1)
-      << "MTP conv state length mismatch";
-  CHECK_EQ(cache_indices.size(0), x.size(0));
-  CHECK_EQ(num_accepted_tokens.size(0), x.size(0));
-  CHECK(output.sizes() == x.sizes());
-}
-
-bool is_16b_aligned(const torch::Tensor& tensor) {
-  return reinterpret_cast<uintptr_t>(tensor.data_ptr()) % alignof(uint4) == 0;
 }
 
 }  // namespace
 
-void causal_conv1d_mtp_verify(const torch::Tensor& x,
-                              const torch::Tensor& weight,
-                              torch::Tensor conv_state,
-                              const torch::Tensor& cache_indices,
-                              const torch::Tensor& num_accepted_tokens,
-                              torch::Tensor output,
-                              torch::Tensor intermediate,
-                              bool silu_activation,
-                              bool write_superstate) {
-  check_mtp_verify_conv_args(
-      x, weight, conv_state, cache_indices, num_accepted_tokens, output);
-  CHECK(write_superstate || intermediate.defined());
-  if (intermediate.defined()) {
-    CHECK(intermediate.dim() == 4 && intermediate.size(0) == x.size(0) &&
-          intermediate.size(1) == x.size(2) &&
-          intermediate.size(2) == x.size(1) &&
-          intermediate.size(3) == conv_state.size(2) &&
-          intermediate.scalar_type() == x.scalar_type())
-        << "MTP conv intermediate shape mismatch";
-  }
-  const at::cuda::OptionalCUDAGuard guard(device_of(x));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  switch (x.scalar_type()) {
-    case torch::kBFloat16:
-      dispatch_mtp_verify_accepted<__nv_bfloat16>(
-          x, weight, conv_state, cache_indices, num_accepted_tokens, output,
-          intermediate, silu_activation, write_superstate, stream);
-      break;
-    case torch::kHalf:
-      dispatch_mtp_verify_accepted<__half>(
-          x, weight, conv_state, cache_indices, num_accepted_tokens, output,
-          intermediate, silu_activation, write_superstate, stream);
-      break;
-    case torch::kFloat32:
-      dispatch_mtp_verify_accepted<float>(
-          x, weight, conv_state, cache_indices, num_accepted_tokens, output,
-          intermediate, silu_activation, write_superstate, stream);
-      break;
-    default:
-      LOG(FATAL) << "causal_conv1d_mtp_verify: unsupported dtype "
-                 << x.scalar_type();
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+bool gdn_spec_verify_supported(int64_t query_heads,
+                               int64_t value_heads,
+                               int64_t seq_len,
+                               torch::ScalarType dtype) {
+  return dtype == torch::kBFloat16 && seq_len >= 2 && query_heads > 0 &&
+         value_heads > 0 && value_heads % query_heads == 0;
 }
 
-bool causal_conv1d_mtp_verify_with_projection_supported(
-    int64_t batch,
-    int64_t seq_len,
-    int64_t conv_width,
-    torch::ScalarType dtype,
-    const torch::Tensor& proj_input,
-    const torch::Tensor& proj_weight) {
-  if (proj_input.dim() != 2 || proj_weight.dim() != 2) {
-    return false;
-  }
-  if (dtype != torch::kBFloat16 ||
-      proj_input.scalar_type() != torch::kBFloat16 ||
-      proj_weight.scalar_type() != torch::kBFloat16) {
-    return false;
-  }
-  const int64_t k = proj_input.size(1);
-  return batch >= 1 && batch <= 16 && seq_len >= 2 &&
-         seq_len <= skinny::kMaxRows && conv_width == 4 &&
-         proj_input.size(0) == batch * seq_len &&
-         proj_weight.size(0) >= 1 && proj_weight.size(1) == k &&
-         k % skinny::kBf16PerVector == 0 &&
-         k / skinny::kBf16PerVector <=
-             skinny::kThreads * skinny::kMaxVectorsPerThread &&
-         proj_input.is_contiguous() && proj_weight.is_contiguous() &&
-         is_16b_aligned(proj_input) && is_16b_aligned(proj_weight);
-}
-
-void causal_conv1d_mtp_verify_with_projection(
-    const torch::Tensor& x,
+torch::Tensor causal_conv1d_spec_verify(
+    const torch::Tensor& input,
     const torch::Tensor& weight,
-    torch::Tensor conv_state,
-    const torch::Tensor& cache_indices,
-    const torch::Tensor& num_accepted_tokens,
-    torch::Tensor output,
-    const torch::Tensor& proj_input,
-    const torch::Tensor& proj_weight,
-    torch::Tensor proj_output) {
-  check_mtp_verify_conv_args(
-      x, weight, conv_state, cache_indices, num_accepted_tokens, output);
-  CHECK(causal_conv1d_mtp_verify_with_projection_supported(x.size(0),
-                                                           x.size(2),
-                                                           weight.size(1),
-                                                           x.scalar_type(),
-                                                           proj_input,
-                                                           proj_weight))
-      << "unsupported fused MTP conv projection: x=" << x.sizes()
-      << ", proj_input=" << proj_input.sizes()
-      << ", proj_weight=" << proj_weight.sizes();
-  CHECK(proj_output.dim() == 2 && proj_output.is_contiguous() &&
-        proj_output.scalar_type() == torch::kBFloat16 &&
-        proj_output.size(0) == proj_input.size(0) &&
-        proj_output.size(1) == proj_weight.size(0))
-      << "fused MTP conv projection output mismatch: "
-      << proj_output.sizes();
-  const at::cuda::OptionalCUDAGuard guard(device_of(x));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  if (num_accepted_tokens.scalar_type() == torch::kInt32) {
-    dispatch_causal_conv1d_mtp_verify_superstate_proj<int32_t>(
-        x, weight, conv_state, cache_indices, num_accepted_tokens, output,
-        proj_input, proj_weight, proj_output, stream);
-  } else {
-    dispatch_causal_conv1d_mtp_verify_superstate_proj<int64_t>(
-        x, weight, conv_state, cache_indices, num_accepted_tokens, output,
-        proj_input, proj_weight, proj_output, stream);
+    torch::Tensor& state,
+    const torch::Tensor& state_indices,
+    const torch::Tensor& num_accepted_tokens) {
+  CHECK_EQ(input.dim(), 3);
+  CHECK_EQ(state.dim(), 3);
+  CHECK(input.scalar_type() == torch::kBFloat16 ||
+        input.scalar_type() == torch::kFloat16);
+  CHECK_EQ(weight.numel(), input.size(1) * 4);
+  CHECK_EQ(state.size(1), input.size(1));
+  CHECK_EQ(state.size(2), input.size(2) + 2);
+  CHECK_EQ(state.scalar_type(), input.scalar_type());
+  CHECK_EQ(weight.scalar_type(), input.scalar_type());
+  for (const torch::Tensor& tensor :
+       {weight, state, state_indices, num_accepted_tokens}) {
+    CHECK(tensor.device() == input.device());
   }
+  CHECK(state.is_non_overlapping_and_dense());
+  const auto guard = at::cuda::OptionalCUDAGuard(input.device());
+  const torch::Tensor x = input.contiguous();
+  const torch::Tensor w = weight.contiguous();
+  const torch::Tensor indices = state_indices.to(torch::kLong).contiguous();
+  const torch::Tensor accepted =
+      num_accepted_tokens.to(torch::kLong).contiguous();
+  CHECK_EQ(indices.numel(), input.size(0));
+  CHECK_EQ(accepted.numel(), input.size(0));
+  torch::Tensor output = torch::empty_like(x);
+  if (input.size(0) == 0) {
+    return output;
+  }
+  constexpr int32_t kThreads = 256;
+  const dim3 grid(
+      static_cast<uint32_t>((input.size(1) + kThreads - 1) / kThreads),
+      static_cast<uint32_t>(input.size(0)));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  DISPATCH_HALF_TYPES(x.scalar_type(), "causal_conv1d_spec_verify", [&] {
+    causal_conv_spec_verify_kernel<scalar_t>
+        <<<grid, kThreads, 0, stream>>>(x.data_ptr<scalar_t>(),
+                                        w.data_ptr<scalar_t>(),
+                                        state.data_ptr<scalar_t>(),
+                                        indices.data_ptr<int64_t>(),
+                                        accepted.data_ptr<int64_t>(),
+                                        state.size(0),
+                                        input.size(1),
+                                        input.size(2),
+                                        state.stride(0),
+                                        state.stride(1),
+                                        state.stride(2),
+                                        output.data_ptr<scalar_t>());
+  });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return output;
+}
+
+torch::Tensor gated_delta_rule_spec_verify(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    torch::Tensor& state,
+    const torch::Tensor& checkpoint_indices,
+    const torch::Tensor& num_accepted_tokens,
+    const torch::Tensor& a_log,
+    const torch::Tensor& a,
+    const torch::Tensor& dt_bias,
+    const torch::Tensor& b,
+    double scale,
+    bool state_layout_vk) {
+  CHECK_EQ(query.dim(), 4);
+  CHECK_EQ(value.dim(), 4);
+  CHECK_EQ(state.dim(), 4);
+  CHECK_EQ(a.dim(), 3);
+  CHECK_EQ(a.sizes(), b.sizes());
+  CHECK_EQ(a.size(0), query.size(0));
+  CHECK_EQ(a.size(1), query.size(1));
+  CHECK_EQ(a.size(2), value.size(2));
+  CHECK_EQ(a_log.numel(), value.size(2));
+  CHECK_EQ(dt_bias.numel(), value.size(2));
+  for (const torch::Tensor& tensor : {key, value, a, b}) {
+    CHECK(tensor.device() == query.device());
+    CHECK_EQ(tensor.scalar_type(), query.scalar_type());
+  }
+  CHECK(state.device() == query.device());
+  CHECK(checkpoint_indices.device() == query.device());
+  CHECK(num_accepted_tokens.device() == query.device());
+  CHECK(a_log.device() == query.device());
+  CHECK(dt_bias.device() == query.device());
+  CHECK_EQ(query.sizes(), key.sizes());
+  CHECK_EQ(query.size(0), value.size(0));
+  CHECK_EQ(query.size(1), value.size(1));
+  CHECK_EQ(query.size(3), 128);
+  CHECK_EQ(value.size(3), 128);
+  CHECK(gdn_spec_verify_supported(
+      query.size(2), value.size(2), query.size(1), query.scalar_type()));
+  CHECK_EQ(state.scalar_type(), torch::kFloat32);
+  CHECK(state.is_contiguous());
+  CHECK_EQ(state.size(1), value.size(2));
+  CHECK_EQ(state.size(2), 128);
+  CHECK_EQ(state.size(3), 128);
+  CHECK_EQ(checkpoint_indices.dim(), 2);
+  CHECK_EQ(checkpoint_indices.size(0), query.size(0));
+  CHECK_EQ(checkpoint_indices.size(1), query.size(1));
+  CHECK_EQ(num_accepted_tokens.dim(), 1);
+  CHECK_EQ(num_accepted_tokens.numel(), query.size(0));
+  CHECK(std::isfinite(scale) && scale > 0.0);
+  CHECK_LE(query.size(0), std::numeric_limits<int32_t>::max());
+  CHECK_LE(value.size(2), std::numeric_limits<int32_t>::max());
+  const torch::Tensor a_log_f32 = a_log.to(torch::kFloat32).contiguous();
+  const torch::Tensor bias_f32 = dt_bias.to(torch::kFloat32).contiguous();
+  const torch::Tensor gate_a = a.contiguous();
+  const torch::Tensor gate_b = b.contiguous();
+  const torch::Tensor indices =
+      checkpoint_indices.to(torch::kLong).contiguous();
+  const torch::Tensor accepted =
+      num_accepted_tokens.to(torch::kLong).contiguous();
+  torch::Tensor output = torch::empty(value.sizes(), value.options());
+  if (query.size(0) == 0) {
+    return output;
+  }
+  const at::cuda::OptionalCUDAGuard guard(query.device());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid(static_cast<uint32_t>(query.size(0)),
+                  static_cast<uint32_t>(value.size(2)),
+                  kFusedGdnH128BlocksPerState);
+  const int32_t shared_bytes =
+      state_layout_vk ? 0 : kFusedGdnH128RowsPerBlock * 128 * sizeof(float);
+  fused_gdn_h128_tiled_kernel<torch::BFloat16>
+      <<<grid, kFusedGdnH128Threads, shared_bytes, stream>>>(
+          query.data_ptr<torch::BFloat16>(),
+          key.data_ptr<torch::BFloat16>(),
+          value.data_ptr<torch::BFloat16>(),
+          gdn_tensor_strides(query),
+          gdn_tensor_strides(key),
+          gdn_tensor_strides(value),
+          state.data_ptr<float>(),
+          a_log_f32.data_ptr<float>(),
+          gate_a.data_ptr<torch::BFloat16>(),
+          bias_f32.data_ptr<float>(),
+          gate_b.data_ptr<torch::BFloat16>(),
+          /*state_indices=*/nullptr,
+          indices.data_ptr<int64_t>(),
+          accepted.data_ptr<int64_t>(),
+          output.data_ptr<torch::BFloat16>(),
+          state.size(0),
+          state_layout_vk ? state.stride(2) : state.stride(3),
+          state_layout_vk ? state.stride(3) : state.stride(2),
+          query.size(2),
+          value.size(2),
+          query.size(1),
+          static_cast<float>(scale),
+          /*softplus_beta=*/1.0f,
+          /*softplus_threshold=*/20.0f);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return output;
 }
 
 }  // namespace musa

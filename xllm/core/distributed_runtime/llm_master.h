@@ -44,6 +44,10 @@ class LLMMaster : public Master {
   explicit LLMMaster(const Options& options);
   ~LLMMaster();
 
+  // Terminally drain requests and release engine resources. Request APIs must
+  // not be used afterwards; repeated shutdown and destruction are harmless.
+  void shutdown();
+
   // handle a request, the engine will execute the request asynchronously
   // completion/encode
   void handle_request(std::string prompt,
@@ -95,6 +99,14 @@ class LLMMaster : public Master {
   bool wakeup(const WakeupOptions& options) override;
 
   bool update_weights(const std::string& weights_path) override;
+
+  // Multi-tenant LoRA serving: delegate to the engine's worker
+  // broadcast so every TP/D DP rank installs the adapter.
+  bool load_lora_broadcast(const std::string& lora_name,
+                           const std::string& lora_path,
+                           const std::string& base_model_name,
+                           uint64_t lora_int_id) override;
+  bool unload_lora_broadcast(const std::string& lora_name) override;
 
   bool link_p2p(const std::vector<std::string>& remote_addrs) override;
 

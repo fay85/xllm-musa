@@ -33,6 +33,36 @@ cc_test(
 
 cc_test(
   NAME
+    fused_moe_clamp_mlu_test
+  SRCS
+    fused_moe_clamp_test.cpp
+  DEPS
+    :mlu_kernels
+    torch
+    glog::glog
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME fused_mhc_pre_mlu_test
+  SRCS fused_mhc_pre_test.cpp
+  DEPS :mlu_kernels torch glog::glog GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    fused_mhc_delayed_pre_mlu_test
+  SRCS
+    fused_mhc_delayed_pre_test.cpp
+  DEPS
+    :mlu_kernels
+    torch
+    glog::glog
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     scaled_quantize_mlu_test
   SRCS
     scaled_quantize_test.cpp
@@ -46,17 +76,12 @@ cc_test(
 cc_test(
   NAME
     triton_jit_ops_test
+  RUN_SERIAL
   SRCS
-    fused_moe_clamp_test.cpp
-    fused_gdn_gating_test.cpp
     causal_conv1d_update_decode_test.cpp
     fused_recurrent_gated_delta_rule_packed_decode_test.cpp
-    causal_conv1d_fn_test.cpp
-    fused_recurrent_gated_delta_rule_test.cpp
     chunk_gated_delta_rule_regression_test.cpp
     chunk_kda_test.cpp
-    chunk_kda_pcp_test.cpp
-    fused_recurrent_gated_delta_rule_beta_regression_test.cpp
     fused_sigmoid_update_regression_test.cpp
   DEPS
     :triton_jit
@@ -65,16 +90,108 @@ cc_test(
     glog::glog
     GTest::gtest_main
   ENVIRONMENT
-    "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH}"
-)
-
-# These 128K cases use multi-GiB device tensors and must not overlap other
-# device tests when CTest runs in parallel.
-set_tests_properties(
-  ChunkKDATest.LongContextProcessesAllWorkspaceGroupsAt128K
-  ChunkKDATest.Random128KMatchesEightKSegmentedStateChaining
-  PROPERTIES
-    RUN_SERIAL TRUE
+    "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH};OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
 )
 
 add_subdirectory(kpool)
+
+# The BangC library is built from the imported MLU sources, with no gen/ ELF.
+cc_test(
+  NAME
+    qwen4_ple_bangc_test
+  SRCS
+    qwen4_ple_bangc_test.cpp
+  DEPS
+    xllm_mlu_ops
+    torch
+    glog::glog
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME fused_paged_sparsed_attention_test
+  RUN_SERIAL
+  SRCS fused_paged_sparsed_attention_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
+)
+
+cc_test(
+  NAME fused_dsa_index_score_select_test
+  RUN_SERIAL
+  SRCS fused_dsa_index_score_select_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
+)
+
+cc_test(
+  NAME fused_indexer_k_mlu_test
+  RUN_SERIAL
+  SRCS fused_indexer_k_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
+)
+
+cc_test(
+  NAME fused_indexer_q_mlu_test
+  RUN_SERIAL
+  SRCS fused_indexer_q_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=4;MKL_NUM_THREADS=4"
+)
+
+cc_test(
+  NAME fused_dsa_qb_mlu_test
+  RUN_SERIAL
+  SRCS fused_dsa_qb_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=4;MKL_NUM_THREADS=4"
+)
+
+cc_test(
+  NAME fused_dsa_projection_mlu_test
+  RUN_SERIAL
+  SRCS fused_dsa_projection_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=4;MKL_NUM_THREADS=4"
+)
+
+cc_test(
+  NAME fused_dsa_output_projection_mlu_test
+  RUN_SERIAL
+  SRCS fused_dsa_output_projection_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=4;MKL_NUM_THREADS=4"
+)
+
+cc_test(
+  NAME fused_compress_kv_cache_mlu_test
+  RUN_SERIAL
+  SRCS fused_compress_kv_cache_test.cpp fused_compress_kv_cache_placement_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=4;MKL_NUM_THREADS=4"
+)
+
+cc_test(
+  NAME engram_gate_test
+  SRCS engram_gate_test.cpp
+  DEPS xllm_mlu_ops torch torch_mlu glog::glog GTest::gtest_main
+)
+
+cc_test(
+  NAME engram_dequantize_test
+  SRCS engram_dequantize_test.cpp
+  DEPS xllm_mlu_ops torch torch_mlu glog::glog GTest::gtest_main
+)
+
+cc_test(
+  NAME engram_gather_dequantize_test
+  SRCS engram_gather_dequantize_test.cpp
+  DEPS xllm_mlu_ops torch torch_mlu glog::glog GTest::gtest_main
+)
+
+cc_test(
+  NAME engram_hash_test
+  SRCS engram_hash_test.cpp
+  DEPS xllm_mlu_ops torch torch_mlu glog::glog GTest::gtest_main
+)

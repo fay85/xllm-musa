@@ -29,6 +29,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/types.h"
 #include "core/common/global_flags.h"
+#include "core/common/macros.h"
 #include "core/framework/config/beam_search_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
@@ -54,6 +55,7 @@ limitations under the License.
 #include "framework/sampling/rec_sampler.h"
 #include "framework/state_dict/rec_vocab_dict.h"
 #include "models/model_registry.h"
+#include "platform/platform.h"
 #include "util/env_var.h"
 #include "util/timer.h"
 
@@ -489,6 +491,9 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
 
   if (runtime_.worker.options_.kv_cache_transfer_mode() == "PUSH" &&
       !input.transfer_kv_infos.empty()) {
+    if constexpr (Platform::requires_auxiliary_kv_push_rejection()) {
+      NOT_IMPLEMENTED_WITH_MSG("Rec KV PUSH for " << Platform::type_str());
+    }
 #if defined(USE_NPU)
     std::shared_ptr<NPULayerSynchronizerImpl> layer_synchronizer =
         std::make_shared<NPULayerSynchronizerImpl>(
@@ -502,12 +507,16 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
     const_cast<ModelInputParams*>(&(input.input_params))
         ->parallel.layer_synchronizer = layer_synchronizer;
 
+    // Cancel hook: aborting the layer synchronizer unblocks a push thread
+    // spinning in synchronize_layer, so it stops reading source KV blocks,
+    // reports its keys as failed, and completes.
     kv_transfers.add(runtime_.worker.kv_cache_transfer_->push_kv_blocks_async(
                          input.transfer_kv_infos,
                          runtime_.context->get_parallel_args(),
                          layer_synchronizer,
                          runtime_.worker.is_spec_draft_),
-                     unique_transfer_request_ids(input.transfer_kv_infos));
+                     unique_transfer_request_ids(input.transfer_kv_infos),
+                     [layer_synchronizer] { layer_synchronizer->abort(); });
 #endif
   }
 
@@ -526,9 +535,10 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
     runtime_.eplb_executor->finish_eplb_step();
   }
   if (!model_output.hidden_states.defined()) {
-    std::vector<std::string> failed_request_ids = wait_kv_push();
-    if (!failed_request_ids.empty()) {
-      return make_failed_output(std::move(failed_request_ids));
+    KvPushFailureIds failures = wait_kv_push();
+    if (!failures.failed_request_ids.empty()) {
+      return make_failed_output(std::move(failures.failed_request_ids),
+                                std::move(failures.unsafe_request_ids));
     }
     return std::nullopt;
   }
@@ -549,10 +559,11 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
   if (!runtime_.worker.driver_ && !runtime_.worker.dp_driver_ &&
       !runtime_.worker.options_.enable_speculative_decode()) {
     auto ret = runtime_.stream->synchronize();
-    std::vector<std::string> failed_request_ids = wait_kv_push();
+    KvPushFailureIds failures = wait_kv_push();
     return make_non_driver_forward_output(
         std::move(output),
-        std::move(failed_request_ids),
+        std::move(failures.failed_request_ids),
+        std::move(failures.unsafe_request_ids),
         ::xllm::EPLBConfig::get_instance().enable_eplb());
   }
 
@@ -596,8 +607,9 @@ std::optional<ForwardOutput> RecWorkerImpl::RecWorkPipeline::step(
 
   auto ret = runtime_.stream->synchronize();
 
-  std::vector<std::string> failed_request_ids = wait_kv_push();
-  output.failed_request_ids = std::move(failed_request_ids);
+  KvPushFailureIds push_failures = wait_kv_push();
+  output.failed_request_ids = std::move(push_failures.failed_request_ids);
+  output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
   DeviceMonitor::get_instance().update_active_activation_memory(

@@ -16,12 +16,30 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 import torch
 
-try:
-    import cann_ops_transformer  # noqa: F401
-except ImportError:
-    cann_ops_transformer = None
+# Geometry of the existing xllm_ops stable-resident tensor contract.
+RESIDENT_PAGE_SIZE = 128
+RESIDENT_HEAD_DIM = 512
+RESIDENT_ROPE_DIM = 64
+SELECTION_CAPACITY = 2176
+SELECTION_BLOCKS = SELECTION_CAPACITY // RESIDENT_PAGE_SIZE
+
+
+def _sparse_flash_attention_op(
+    query_rope: torch.Tensor | None,
+    key_rope: torch.Tensor | None,
+    *,
+    return_softmax_lse: bool = False,
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    # With torch-npu 2.9.0.post2 and the installed vendor SFA, RoPE is ignored
+    # and PA_BSND LSE uses the block size as the KV-head count. The explicit
+    # entry preserves both contracts.
+    if query_rope is not None or key_rope is not None or return_softmax_lse:
+        return torch.ops.xllm_ops.sparse_flash_attention_lse
+    return torch.ops.npu.npu_sparse_flash_attention
 
 
 def pool_key_indexer(
@@ -42,8 +60,16 @@ def pool_key_indexer(
     layout_k: str = "BSND",
     mask_mode: int = 3,
     quant_mode: int = -1,
+    sparse_indices_mode: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run CANN's fused pool-key indexer for supported layouts."""
+    """Run CANN's fused pool-key indexer for supported layouts.
+
+    ``sparse_indices_mode`` selects the index layout of the appended tail:
+    0 keeps the legacy layout (tail at a fixed ``topk`` offset, with ``-1``
+    holes when fewer than ``topk / pool_size`` pools are valid), while 1 packs
+    the tail directly after the valid expanded indices so every ``-1`` stays
+    at the end of the row. Both modes select the same valid token set.
+    """
     if layout_q == "BSND":
         if query.dim() != 4 or query.size(-1) != 128 or query.numel() == 0:
             raise ValueError("query must have shape [B, S1, N1, 128]")
@@ -165,11 +191,7 @@ def pool_key_indexer(
         raise ValueError("pool_size must be in [1, 128]")
     if topk < 1 or topk > 8192 or topk % pool_size != 0:
         raise ValueError("topk must be in [1, 8192] and divisible by pool_size")
-    try:
-        op = torch.ops.cann_ops_transformer.pool_key_indexer
-    except (AttributeError, RuntimeError) as exc:
-        raise NotImplementedError("CANN pool_key_indexer is unavailable in this runtime") from exc
-    return op(
+    return torch.ops.xllm_ops.pool_key_indexer(
         query,
         pool_key,
         weights,
@@ -186,6 +208,7 @@ def pool_key_indexer(
         mask_mode=mask_mode,
         quant_mode=quant_mode,
         return_value=return_value,
+        sparse_indices_mode=sparse_indices_mode,
     )
 
 
@@ -350,6 +373,110 @@ def quant_lightning_indexer_metadata(
     )
 
 
+def quant_lightning_indexer_v2_va(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    query_dequant_scale: torch.Tensor,
+    key_dequant_scale: torch.Tensor,
+    topk: int,
+    *,
+    candidate_topk_index: torch.Tensor | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
+    seqused_k: torch.Tensor | None = None,
+    cmp_residual_k: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    output_idx_offset: torch.Tensor | None = None,
+    metadata: torch.Tensor | None = None,
+    max_seqlen_q: int = -1,
+    layout_q: str = "TND",
+    layout_k: str = "PA_BBND",
+    mask_mode: int = 3,
+    cmp_ratio: int = 1,
+    candidate_mode: int = 3,
+    candidate_topk_blocks: int = 2048,
+    candidate_block_size: int = 8,
+) -> torch.Tensor:
+    """Run the DeepSeek-V4.1 fused INT8 QuantLightningIndexerV2 "_va" entry.
+
+    Single call that collapses the legacy (indexer / metadata / candidate)
+    trio; dispatches ``aclnnQuantLightningIndexerV2Va``. ``quant_mode`` is
+    pinned to 2 (INT8 per-token-head). Returns the sparse row selection; the
+    values output is always empty (the op def pins ``return_value`` off) and
+    the third output only materialises for ``candidate_mode == 1``.
+    """
+    indices, _values, _candidate_out = torch.ops.xllm_ops.quant_lightning_indexer_v2_va(
+        query,
+        key,
+        weights,
+        query_dequant_scale,
+        key_dequant_scale,
+        topk,
+        2,
+        candidate_topk_index=candidate_topk_index,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        cmp_residual_k=cmp_residual_k,
+        block_table=block_table,
+        output_idx_offset=output_idx_offset,
+        metadata=metadata,
+        max_seqlen_q=max_seqlen_q,
+        layout_q=layout_q,
+        layout_k=layout_k,
+        mask_mode=mask_mode,
+        cmp_ratio=cmp_ratio,
+        candidate_mode=candidate_mode,
+        candidate_topk_blocks=candidate_topk_blocks,
+        candidate_block_size=candidate_block_size,
+    )
+    return indices
+
+
+def quant_lightning_indexer_v2_metadata_va(
+    num_heads_q: int,
+    num_heads_k: int,
+    head_dim: int,
+    topk: int,
+    *,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
+    seqused_k: torch.Tensor | None = None,
+    cmp_residual_k: torch.Tensor | None = None,
+    batch_size: int = 0,
+    max_seqlen_q: int = 0,
+    max_seqlen_k: int = 0,
+    layout_q: str = "TND",
+    layout_k: str = "PA_BBND",
+    mask_mode: int = 3,
+    cmp_ratio: int = 1,
+) -> torch.Tensor:
+    """Build the 1024 x int32 tiling-metadata schedule buffer for the "_va" V2 indexer."""
+    return torch.ops.xllm_ops.quant_lightning_indexer_v2_metadata_va(
+        num_heads_q,
+        num_heads_k,
+        head_dim,
+        topk,
+        2,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        cmp_residual_k=cmp_residual_k,
+        batch_size=batch_size,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        layout_q=layout_q,
+        layout_k=layout_k,
+        mask_mode=mask_mode,
+        cmp_ratio=cmp_ratio,
+    )
+
+
 def scatter_nd_update(
     value: torch.Tensor,
     indices: torch.Tensor,
@@ -402,8 +529,7 @@ def sparse_flash_attention(
     Returns:
         Attention output with the shape and dtype of ``query``.
 
-    Both MLA flavours share this entry point and route through the CANN
-    ``npu_sparse_flash_attention`` op with ``attention_mode=2`` (MLA-absorb:
+    Both MLA flavours share this entry point with ``attention_mode=2`` (MLA-absorb:
     KV is a single shared tensor, the decoupled MLA contract). The RoPE part
     is carried out-of-band in ``query_rope``/``key_rope``:
 
@@ -413,18 +539,18 @@ def sparse_flash_attention(
       ``query_rope``/``key_rope``; the op applies it within the absorbed
       MLA contract.
 
-    The legacy custom ``xllm_ops::sparse_flash_attention`` op has been
-    removed; both flavours go through the CANN built-in op.
+    RoPE uses the explicit LSE-capable entry; NoPE without LSE uses the
+    built-in entry.
     """
     # attention_mode=2 = MLA-absorb: KV is a single shared latent tensor and
     # the rope part is carried out-of-band in query_rope/key_rope.
     attention_mode = 2
-    output, _, _ = torch.ops.npu.npu_sparse_flash_attention(
+    output, _, _ = _sparse_flash_attention_op(query_rope, key_rope)(
         query,
         key,
         value,
         sparse_indices,
-        scale_value,
+        scale_value=scale_value,
         block_table=block_table,
         actual_seq_lengths_query=actual_seq_lengths_query,
         actual_seq_lengths_kv=actual_seq_lengths_kv,
@@ -458,18 +584,16 @@ def sparse_flash_attention_out(
     output: torch.Tensor,
 ) -> torch.Tensor:
     """Attend to selected blocks and write the output into ``output``."""
-    # Route through the CANN npu op; the legacy xllm_ops::sparse_flash_attention_out
-    # op has been removed in favour of the CANN built-in op.
     # attention_mode=2 = MLA-absorb; the caller passes the decoupled RoPE via
     # query_rope/key_rope (None for NoPE models). The npu op returns a fresh
     # output tensor; copy it into the caller-provided ``output`` buffer to
     # preserve the _out in-place contract.
-    npu_out, _, _ = torch.ops.npu.npu_sparse_flash_attention(
+    npu_out, _, _ = _sparse_flash_attention_op(query_rope, key_rope)(
         query,
         key,
         value,
         sparse_indices,
-        scale_value,
+        scale_value=scale_value,
         block_table=block_table,
         actual_seq_lengths_query=actual_seq_lengths_query,
         actual_seq_lengths_kv=actual_seq_lengths_kv,
@@ -508,15 +632,16 @@ def sparse_flash_attention_lse(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Attend to selected blocks and optionally return softmax max/sum for LSE merge.
 
-    Routes through the CANN ``npu_sparse_flash_attention`` op
-    (``return_softmax_lse`` maps 1:1).
+    Selects the explicit RoPE/LSE contract when needed.
     """
-    output, softmax_max, softmax_sum = torch.ops.npu.npu_sparse_flash_attention(
+    output, softmax_max, softmax_sum = _sparse_flash_attention_op(
+        query_rope, key_rope, return_softmax_lse=return_softmax_lse
+    )(
         query,
         key,
         value,
         sparse_indices,
-        scale_value,
+        scale_value=scale_value,
         block_table=block_table,
         actual_seq_lengths_query=actual_seq_lengths_query,
         actual_seq_lengths_kv=actual_seq_lengths_kv,
@@ -602,6 +727,176 @@ def kv_quant_sparse_flash_attention(
     )
 
 
+def _current_row_map(name: str, current_map: torch.Tensor, rows: int) -> torch.Tensor:
+    """Take a square active-row view from a possibly wider caller buffer."""
+    if current_map.ndim != 2 or current_map.shape[0] != rows or current_map.shape[1] < rows:
+        raise RuntimeError(
+            f"{name}: current row map must have shape ({rows}, >= {rows}); got {tuple(current_map.shape)}."
+        )
+    return current_map[:, :rows].contiguous()
+
+
+def _require_selection_layout(name: str, padded: torch.Tensor, selection: torch.Tensor) -> int:
+    """Validate the query layout and return the complete resident capacity."""
+    row_elements = SELECTION_CAPACITY * RESIDENT_HEAD_DIM
+    elements = selection.numel()
+    if elements % row_elements != 0:
+        raise RuntimeError(
+            f"{name}: selection payload must contain whole resident rows; "
+            f"got {elements} elements, expected a multiple of {row_elements}."
+        )
+    capacity = elements // row_elements
+    rows = padded.shape[0]
+    if capacity < rows:
+        raise RuntimeError(f"{name}: stable resident capacity {capacity} is smaller than {rows} active query rows.")
+    if padded.shape[1:] != (1, SELECTION_CAPACITY):
+        raise RuntimeError(f"{name}: requires [query, 1, {SELECTION_CAPACITY}] padded top-k.")
+    return capacity
+
+
+def dsa_kv_offloading_update_nope_out(
+    full_kv_cache: torch.Tensor,
+    full_block_table: torch.Tensor,
+    query_row_descriptor: torch.Tensor,
+    current_row_map: torch.Tensor,
+    topk_indices: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    current_kv: torch.Tensor,
+    selection_kv_cache: torch.Tensor,
+    selection_sparse_indices: torch.Tensor,
+    selection_actual_seq: torch.Tensor,
+    selection_block_table: torch.Tensor,
+    resident_token_ids: torch.Tensor,
+    selection_slot_indices: torch.Tensor,
+    selection_valid_count: torch.Tensor,
+    compact_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Canonical zero-copy views for the stable-resident NoPE vendor entry."""
+    rows = topk_indices.shape[0]
+    capacity = _require_selection_layout("NoPE", topk_indices, selection_kv_cache)
+    if selection_valid_count.numel() != capacity:
+        raise RuntimeError(
+            f"NoPE: selection_valid_count has {selection_valid_count.numel()} rows but resident capacity is {capacity}."
+        )
+    torch.ops.xllm_ops.dsa_kv_offloading_update_nope_out(
+        full_kv_cache,
+        full_block_table,
+        query_row_descriptor,
+        _current_row_map("NoPE", current_row_map, rows),
+        topk_indices,
+        slot_mapping.view(rows),
+        current_kv.view(rows, 1, RESIDENT_HEAD_DIM),
+        selection_kv_cache.view(capacity * SELECTION_BLOCKS, RESIDENT_PAGE_SIZE, 1, RESIDENT_HEAD_DIM),
+        selection_sparse_indices.view(rows, 1, SELECTION_CAPACITY),
+        selection_actual_seq.view(rows),
+        selection_block_table.view(rows, SELECTION_BLOCKS),
+        resident_token_ids.view(capacity, 1, SELECTION_CAPACITY),
+        selection_slot_indices.view(capacity, 1, SELECTION_CAPACITY),
+        selection_valid_count.view(capacity),
+        compact_indices.view(rows, 1, SELECTION_CAPACITY),
+    )
+    return (selection_kv_cache, compact_indices, selection_actual_seq, selection_block_table)
+
+
+def dsa_kv_offloading_update_rope_with_plan_out(
+    host: torch.Tensor,
+    block_table: torch.Tensor,
+    descriptor: torch.Tensor,
+    current_map: torch.Tensor,
+    topk: torch.Tensor,
+    append: torch.Tensor,
+    current: torch.Tensor,
+    selection: torch.Tensor,
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    table: torch.Tensor,
+    resident: torch.Tensor,
+    slots: torch.Tensor,
+    count: torch.Tensor,
+    host_rope: torch.Tensor,
+    current_rope: torch.Tensor,
+    selection_rope: torch.Tensor,
+    plan_tokens: torch.Tensor,
+    plan_slots: torch.Tensor,
+) -> None:
+    rows = topk.shape[0]
+    capacity = _require_selection_layout("RoPE plan/update", topk, selection)
+    torch.ops.xllm_ops.dsa_kv_offloading_update_rope_with_plan_out(
+        host,
+        block_table,
+        descriptor,
+        _current_row_map("RoPE plan/update", current_map, rows),
+        topk,
+        append.view(rows),
+        current.view(rows, 1, RESIDENT_HEAD_DIM),
+        selection.view(capacity * SELECTION_BLOCKS, RESIDENT_PAGE_SIZE, 1, RESIDENT_HEAD_DIM),
+        indices.view(rows, 1, SELECTION_CAPACITY),
+        lengths.view(rows),
+        table.view(rows, SELECTION_BLOCKS),
+        resident.view(capacity, 1, SELECTION_CAPACITY),
+        slots.view(capacity, 1, SELECTION_CAPACITY),
+        count.view(capacity),
+        host_rope,
+        current_rope.view(rows, 1, RESIDENT_ROPE_DIM),
+        selection_rope.view(capacity * SELECTION_BLOCKS, RESIDENT_PAGE_SIZE, 1, RESIDENT_ROPE_DIM),
+        plan_tokens.view(rows, 1, SELECTION_CAPACITY),
+        plan_slots.view(rows, 1, SELECTION_CAPACITY),
+    )
+
+
+def dsa_kv_offloading_serve_rope_planned_out(
+    host: torch.Tensor,
+    host_rope: torch.Tensor,
+    block_table: torch.Tensor,
+    descriptor: torch.Tensor,
+    current_map: torch.Tensor,
+    plan_tokens: torch.Tensor,
+    plan_slots: torch.Tensor,
+    append: torch.Tensor,
+    current: torch.Tensor,
+    current_rope: torch.Tensor,
+    selection: torch.Tensor,
+    selection_rope: torch.Tensor,
+) -> None:
+    rows = plan_tokens.shape[0]
+    capacity = _require_selection_layout("RoPE serve", plan_tokens, selection)
+    torch.ops.xllm_ops.dsa_kv_offloading_serve_rope_planned_out(
+        host,
+        host_rope,
+        block_table,
+        descriptor,
+        _current_row_map("RoPE serve", current_map, rows),
+        plan_tokens,
+        plan_slots,
+        append.view(rows),
+        current.view(rows, 1, RESIDENT_HEAD_DIM),
+        current_rope.view(rows, 1, RESIDENT_ROPE_DIM),
+        selection.view(capacity * SELECTION_BLOCKS, RESIDENT_PAGE_SIZE, 1, RESIDENT_HEAD_DIM),
+        selection_rope.view(capacity * SELECTION_BLOCKS, RESIDENT_PAGE_SIZE, 1, RESIDENT_ROPE_DIM),
+    )
+
+
+def has_stable_resident_slots() -> bool:
+    """Choose the stable resident ABI before any execution or state update."""
+    ops = torch.ops.xllm_ops
+    return (
+        hasattr(ops, "dsa_kv_offloading_update_nope_out")
+        and hasattr(ops, "dsa_kv_offloading_selection_capacity")
+        and ops.dsa_kv_offloading_selection_capacity() == SELECTION_CAPACITY
+    )
+
+
+def has_stable_rope_resident_slots() -> bool:
+    """Select both stable owner and shared contracts before state mutation."""
+    ops = torch.ops.xllm_ops
+    return (
+        hasattr(ops, "dsa_kv_offloading_update_rope_with_plan_out")
+        and hasattr(ops, "dsa_kv_offloading_serve_rope_planned_out")
+        and hasattr(ops, "dsa_kv_offloading_selection_capacity")
+        and ops.dsa_kv_offloading_selection_capacity() == SELECTION_CAPACITY
+    )
+
+
 __all__ = [
     "dynamic_block_quant",
     "kv_quant_sparse_flash_attention",
@@ -614,4 +909,9 @@ __all__ = [
     "sparse_flash_attention",
     "sparse_flash_attention_out",
     "sparse_flash_attention_lse",
+    "dsa_kv_offloading_update_nope_out",
+    "dsa_kv_offloading_update_rope_with_plan_out",
+    "dsa_kv_offloading_serve_rope_planned_out",
+    "has_stable_resident_slots",
+    "has_stable_rope_resident_slots",
 ]

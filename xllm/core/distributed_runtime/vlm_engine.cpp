@@ -24,8 +24,8 @@ limitations under the License.
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <chrono>
-#include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -33,17 +33,23 @@ limitations under the License.
 #include "common/interruption_bus.h"
 #include "common/metrics.h"
 #include "core/common/global_flags.h"
+#include "core/common/health_check_manager.h"
+#include "core/distributed_runtime/engine_utils.h"
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/prefix_cache/block_hasher.h"
+#include "core/runtime/forward_shared_memory_manager.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/model/model_args.h"
 #include "framework/model_loader.h"
+#include "framework/parallel_state/linear_attention_parallel.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "platform/platform.h"
 #include "runtime/llm_worker_impl.h"
@@ -53,7 +59,23 @@ limitations under the License.
 #include "util/pretty_print.h"
 #include "util/tensor_helper.h"
 #include "util/utils.h"
+
 namespace xllm {
+
+std::unique_ptr<KVCacheManager> VLMEngine::make_kv_cache_manager(
+    BlockManagerPool::Options& block_options,
+    const runtime::Options& runtime_options,
+    const KVCacheCapacity& kv_cache_cap,
+    bool has_gdn_state,
+    Engine* engine,
+    uint32_t dp_size) {
+  return create_kv_cache_manager(block_options,
+                                 runtime_options,
+                                 kv_cache_cap,
+                                 has_gdn_state,
+                                 engine,
+                                 dp_size);
+}
 
 VLMEngine::VLMEngine(const runtime::Options& options,
                      std::shared_ptr<DistManager> dist_manager)
@@ -78,9 +100,17 @@ VLMEngine::VLMEngine(const runtime::Options& options,
   // setup all workers and create worker clients in nnode_rank=0 engine side.
   setup_workers(options);
 
-  dp_size_ = options_.dp_size();
-  worker_clients_num_ = worker_clients_.size();
-  dp_local_tp_size_ = worker_clients_num_ / dp_size_;
+  CHECK_GT(options_.dp_size(), 0);
+  CHECK_GT(options_.cp_size(), 0);
+  dp_size_ = static_cast<uint32_t>(options_.dp_size());
+  cp_size_ = static_cast<uint32_t>(options_.cp_size());
+  CHECK_LE(worker_clients_.size(), std::numeric_limits<uint32_t>::max());
+  worker_clients_num_ = static_cast<uint32_t>(worker_clients_.size());
+  CHECK(worker_clients_num_ > 0 || options_.node_rank() > 0);
+  CHECK_EQ(worker_clients_num_ % dp_size_, 0U);
+  dp_local_size_ = worker_clients_num_ / dp_size_;
+  CHECK_EQ(dp_local_size_ % cp_size_, 0U);
+  dp_local_tp_size_ = dp_local_size_ / cp_size_;
 
   process_group_test();
 
@@ -92,16 +122,7 @@ VLMEngine::VLMEngine(const runtime::Options& options,
 }
 
 runtime::DecodeGraphWarmupConfig VLMEngine::decode_graph_warmup_config() const {
-  runtime::DecodeGraphWarmupConfig warmup_config;
-  warmup_config.num_decoding_tokens = options_.num_decoding_tokens();
-  warmup_config.num_speculative_tokens = options_.num_speculative_tokens();
-  warmup_config.enable_graph_mode_decode_no_padding =
-      options_.enable_graph_mode_decode_no_padding();
-  if (Platform::is_npu()) {
-    warmup_config.max_graph_batch_size =
-        ExecutionConfig::get_instance().acl_graph_decode_batch_size_limit();
-  }
-  return warmup_config;
+  return build_decode_graph_warmup_config(options_);
 }
 
 void VLMEngine::process_group_test() {
@@ -154,13 +175,26 @@ bool VLMEngine::init_model(MasterStatus master_status) {
   CHECK(tokenizer_ != nullptr);
 
   args_ = model_loader->model_args();
+  if (options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm()) &&
+      is_glm5_next_target_model(args_)) {
+    args_.num_speculative_tokens(options_.num_speculative_tokens());
+  }
+  const LinearAttentionPolicy linear_policy =
+      ModelRegistry::get_linear_attention_policy(args_.model_type());
+  const std::optional<std::string> linear_kv_split_error =
+      validate_linear_attention_kv_split(
+          args_,
+          linear_policy,
+          ParallelConfig::get_instance().kv_split_size_effective());
+  CHECK(!linear_kv_split_error.has_value()) << linear_kv_split_error.value();
   configure_prefix_cache(options_);
+
   quant_args_ = model_loader->quant_args();
   tokenizer_args_ = model_loader->tokenizer_args();
 
   // compute the number of local kv heads and head dim
-  const int world_size = dp_size_ > 1 ? (dp_local_tp_size_)
-                                      : static_cast<int>(worker_clients_num_);
+  const uint32_t world_size = dp_local_tp_size_;
   const int64_t n_heads = args_.n_heads();
   const int64_t n_kv_heads = args_.n_kv_heads().value_or(n_heads);
 
@@ -168,12 +202,14 @@ bool VLMEngine::init_model(MasterStatus master_status) {
   head_dim_ = args_.head_dim();
   dtype_ = util::parse_dtype(args_.dtype(), options_.devices()[0]);
   if (has_linear_attention_layers(args_)) {
+    const int64_t head_tp_size =
+        linear_head_tp_size(linear_policy, world_size, options_.cp_size());
     const int64_t linear_n_k_heads = args_.linear_num_key_heads();
     const int64_t linear_n_v_heads = args_.linear_num_value_heads();
     n_local_linear_k_heads_ =
-        std::max<int64_t>(1, linear_n_k_heads / world_size);
+        std::max<int64_t>(1, linear_n_k_heads / head_tp_size);
     n_local_linear_v_heads_ =
-        std::max<int64_t>(1, linear_n_v_heads / world_size);
+        std::max<int64_t>(1, linear_n_v_heads / head_tp_size);
   }
 
   // key + value for all layers
@@ -302,6 +338,9 @@ KVCacheCapacity VLMEngine::estimate_kv_cache_capacity() {
   estimate_options.enable_prefix_cache = options_.enable_prefix_cache();
   estimate_options.enable_disagg_pd = options_.enable_disagg_pd();
   estimate_options.instance_role = options_.instance_role();
+  estimate_options.dp_size = options_.dp_size();
+  estimate_options.enable_dp_fair_token_budget =
+      ::xllm::SchedulerConfig::get_instance().enable_dp_fair_token_budget();
 
   KVCacheCapacity kv_cache_cap =
       ::xllm::estimate_kv_cache_capacity(args_, estimate_options);
@@ -327,7 +366,6 @@ bool VLMEngine::allocate_kv_cache(const KVCacheCapacity& kv_cache_cap) {
             << ", scale_slot_size: " << kv_cache_cap.scale_slot_size()
             << ", linear_slot_size: " << kv_cache_cap.linear_slot_size()
             << ", linear_blocks: " << kv_cache_cap.num_linear_state_blocks()
-            << ", linear_ckpt_slots: " << kv_cache_cap.num_linear_ckpt_blocks()
             << ", state_slots: "
             << ((has_linear_attention_layers(args_) ||
                  kv_cache_cap.kpool_tail_slot_size() > 0)
@@ -364,54 +402,82 @@ bool VLMEngine::allocate_kv_cache(const KVCacheCapacity& kv_cache_cap) {
         << ") must be a multiple of block_size (" << block_size << ").";
   }
 
-  const KVCacheShape kv_cache_shape(kv_cache_cap, args_, dp_local_tp_size_);
+  const KVCacheShape kv_cache_shape(
+      kv_cache_cap,
+      args_,
+      dp_local_tp_size_,
+      linear_head_tp_size(
+          ModelRegistry::get_linear_attention_policy(args_.model_type()),
+          dp_local_tp_size_,
+          options_.cp_size()));
+  const int32_t kv_split_size_eff =
+      ::xllm::ParallelConfig::get_instance().kv_split_size_effective();
+  const std::optional<std::string> host_cache_error =
+      validate_host_cache_options(build_host_cache_validation_options(
+          options_, args_, kv_cache_shape, kv_cache_cap, kv_split_size_eff));
+  if (host_cache_error.has_value()) {
+    LOG(FATAL) << *host_cache_error;
+  }
 
+  if (has_gdn_state && options_.host_blocks_factor() > 1.0) {
+    CHECK(kv_cache_shape.has_key_cache_shape());
+    CHECK(kv_cache_shape.has_conv_cache_shape());
+    CHECK(kv_cache_shape.has_ssm_cache_shape());
+    CHECK_EQ(kv_cache_shape.key_cache_shape()[0], kv_cache_cap.n_blocks())
+        << "VLM Host LINEAR source block count must match worker shape";
+    CHECK_EQ(kv_cache_shape.conv_cache_shape()[0],
+             kv_cache_cap.num_linear_state_blocks())
+        << "VLM Host LINEAR state slots must match worker shape";
+  }
   kv_cache_shape.print_shapes();
 
   // initialize block manager
   BlockManagerPool::Options options;
   options.num_blocks(kv_cache_cap.n_blocks())
-      .host_num_blocks(0)  // no host cache for vlm engine currently.
-      .block_size(block_size)
+      .block_size(fold_kv_cache_block_size(block_size, kv_split_size_eff))
       .enable_linear_state(enable_state_cache)
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
+      .enable_kvcache_store(options_.enable_kvcache_store())
+      .prefetch_batch_size(options_.prefetch_batch_size())
+      .prefetch_valid_blocks_per_batch(
+          options_.prefetch_valid_blocks_per_batch())
       .hasher_type(mtp_hasher_type(BlockHasherType::MM,
                                    options_.num_speculative_tokens(),
                                    options_.speculative_algorithm()))
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .num_speculative_tokens(options_.num_speculative_tokens())
-      .model_type(args_.model_type())
+      .model_id(options_.model_id())
+      .server_idx(options_.server_idx())
       .num_embedding_blocks(
           static_cast<uint32_t>(kv_cache_shape.key_cache_shape()[0]))
-      .instance_is_decode(options_.instance_role() == InstanceRole::DECODE);
-  const int64_t full_attn_layers =
-      kv_cache_cap.num_full_attention_layers() > 0
-          ? kv_cache_cap.num_full_attention_layers()
-          : kv_cache_cap.n_layers();
-  if (full_attn_layers > 0 && kv_cache_cap.slot_size() > 0 &&
-      !kv_cache_shape.has_grouped_cache_layout()) {
-    options.logical_kv_bytes_per_token(
-        static_cast<uint64_t>(full_attn_layers) *
-        static_cast<uint64_t>(kv_cache_cap.slot_size()));
-  }
+      .instance_is_decode(options_.instance_role() == InstanceRole::DECODE)
+      .enable_schedule_overlap(options_.enable_schedule_overlap());
+  configure_dsv4_block_manager_options(
+      args_, options, kv_cache_cap, options_.max_tokens_per_batch());
   if (enable_state_cache) {
     // The unified state slot pool spans all physical slots [0, N); it can
     // contain GDN state and KPool tail state.
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
-    options.linear_state_ckpt_slots(
-        static_cast<uint32_t>(kv_cache_cap.num_linear_ckpt_blocks()));
   }
-  kv_cache_manager_ = std::make_unique<BlockManagerPool>(options, dp_size_);
+  kv_cache_manager_ = make_kv_cache_manager(
+      options, options_, kv_cache_cap, has_gdn_state, this, dp_size_);
 
-  // init kv cache for each worker in parallel
+  // A role flag without a PD deployment still runs ordinary local batches.
+  // Pass the complete modern shape unchanged to either allocation path.
+  const bool with_transfer =
+      options_.enable_disagg_pd() &&
+      (options_.instance_role() == InstanceRole::PREFILL ||
+       options_.instance_role() == InstanceRole::DECODE);
   std::vector<folly::SemiFuture<bool>> futures;
   futures.reserve(worker_clients_.size());
-  for (auto& worker : worker_clients_) {
-    futures.push_back(worker->allocate_kv_cache_async(kv_cache_shape));
+  for (const auto& worker : worker_clients_) {
+    futures.emplace_back(
+        with_transfer
+            ? worker->allocate_kv_cache_with_transfer_async(kv_cache_shape)
+            : worker->allocate_kv_cache_async(kv_cache_shape));
   }
-  // wait for all futures to complete
   auto results = folly::collectAll(futures).get();
   for (const auto& result : results) {
     if (!result.value()) {
@@ -421,131 +487,7 @@ bool VLMEngine::allocate_kv_cache(const KVCacheCapacity& kv_cache_cap) {
   return true;
 }
 
-bool VLMEngine::supports_async_dp_step() const {
-  if (worker_clients_.empty() || dp_size_ <= 1) {
-    return false;
-  }
-  if (options_.ep_size() > 1) {
-    return false;
-  }
-#if !defined(USE_MUSA)
-  if (args_.n_routed_experts() > 0) {
-    return false;
-  }
-#endif
-  return true;
-}
-
-ForwardInput VLMEngine::prepare_dp_group_input(uint32_t dp_rank, Batch& batch) {
-  CHECK_LT(dp_rank, dp_size_);
-  ForwardInput input = batch.prepare_forward_input(args_, threadpool_.get());
-  const BatchForwardType& current_batch_forward_type =
-      input.input_params.meta.batch_forward_type;
-  const int32_t local_tokens =
-      static_cast<int32_t>(input.host_token_ids().numel());
-  const int32_t local_kv_max = input.input_params.meta.kv_max_seq_len;
-  const bool shard_has_json_object =
-      !input.json_object_states.empty() ||
-      !input.json_object_state_snapshots.empty();
-  const int32_t local_is_decode =
-      (current_batch_forward_type.is_decode() &&
-       input.input_params.meta.q_max_seq_len == 1)
-          ? 1
-          : 0;
-
-  std::vector<int32_t> dp_global_token_nums(dp_size_, 0);
-  std::vector<int32_t> dp_global_kv_max_seq_lens(dp_size_, 0);
-  std::vector<int32_t> dp_global_json_object_active(dp_size_, 0);
-  std::vector<int32_t> dp_is_decode(dp_size_, 0);
-  dp_global_token_nums[dp_rank] = local_tokens;
-  dp_global_kv_max_seq_lens[dp_rank] = local_kv_max;
-  dp_global_json_object_active[dp_rank] = shard_has_json_object ? 1 : 0;
-  dp_is_decode[dp_rank] = local_is_decode;
-
-  input.input_params.parallel.dp_global_token_nums = dp_global_token_nums;
-  input.input_params.parallel.raw_dp_global_token_nums = dp_global_token_nums;
-  input.input_params.parallel.dp_global_kv_max_seq_lens =
-      dp_global_kv_max_seq_lens;
-  input.input_params.parallel.dp_global_json_object_active =
-      dp_global_json_object_active;
-  input.input_params.parallel.dp_is_decode = dp_is_decode;
-  return input;
-}
-
-ForwardOutput VLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
-  if (worker_clients_.empty() || batch.empty()) {
-    return {};
-  }
-  Timer timer;
-  CHECK_LT(dp_rank, dp_size_);
-  ForwardInput forward_input = prepare_dp_group_input(dp_rank, batch);
-
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(dp_local_tp_size_);
-  const uint32_t worker_begin = dp_rank * dp_local_tp_size_;
-  const uint32_t worker_end = worker_begin + dp_local_tp_size_;
-  for (uint32_t worker_rank = worker_begin; worker_rank < worker_end;
-       ++worker_rank) {
-    futures.emplace_back(
-        worker_clients_[worker_rank]->step_remote_async(forward_input));
-  }
-
-  auto results = folly::collectAll(futures).get();
-  for (size_t i = 0; i < results.size(); ++i) {
-    if (!results[i].hasValue() || !results[i].value()) {
-      LOG(FATAL) << "Failed to execute VLM model in step_dp_group, dp_rank="
-                 << dp_rank << " local_idx=" << i;
-    }
-  }
-  const auto& driver_result = results[0].value();
-  if (driver_result.value().outputs.empty() && layer_forward_interrupted_) {
-    throw ForwardInterruptedException();
-  }
-  if (driver_result.value().src_seq_idxes.size() == 0) {
-    batch.process_sample_output(
-        driver_result.value(), /*replace_fake_token=*/false, std::cref(args_));
-  } else {
-    batch.process_beam_search_output(driver_result.value(), false);
-  }
-  batch.refresh_sequences_from_groups();
-  COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
-  return {};
-}
-
-
-namespace {
-bool mtp_prefill_early_token_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MTP_PREFILL_EARLY_TOKEN");
-    return env == nullptr || env[0] == '\0' || std::string(env) != "0";
-  }();
-  return enabled;
-}
-
-bool mark_mtp_prefill_target_only(const runtime::Options& options,
-                                  std::vector<ForwardInput>& inputs) {
-  if (!mtp_prefill_early_token_enabled() ||
-      options.num_speculative_tokens() <= 0 ||
-      (options.speculative_algorithm() != "mtp" &&
-       options.speculative_algorithm() != "MTP") ||
-      options.instance_role() != InstanceRole::PREFILL ||
-      options.enable_schedule_overlap() || inputs.size() != 1) {
-    return false;
-  }
-  ForwardInput& input = inputs.front();
-  if (input.input_params.meta.is_graph_warmup ||
-      !input.sampling_params.selected_token_idxes.defined()) {
-    return false;
-  }
-  input.mtp_prefill_phase = 1;
-  LOG_FIRST_N(INFO, 1)
-      << "MTP prefill sends the first token before draft prefill";
-  return true;
-}
-}  // namespace
-
 ForwardOutput VLMEngine::step(std::vector<Batch>& batch) {
-  mtp_prefill_draft_pending_ = false;
   if (worker_clients_.empty()) {
     // empty worker, return
     return {};
@@ -555,12 +497,171 @@ ForwardOutput VLMEngine::step(std::vector<Batch>& batch) {
       << "Split DP batch failed with dp_size as " << dp_size_
       << " and actual batch size as " << batch.size() << ".";
 
-  auto forward_inputs = prepare_inputs(batch);
+  std::vector<uint64_t> limits(dp_size_, std::numeric_limits<uint64_t>::max());
+  for (uint32_t rank = 0; rank < worker_clients_num_; ++rank) {
+    const uint32_t dp_rank = rank / dp_local_size_;
+    limits[dp_rank] =
+        std::min(limits[dp_rank], worker_clients_[rank]->forward_input_limit());
+  }
+  // Batch metadata is staged too: a rejected preview must not reorder the
+  // scheduler's sequences or replace its output targets.
+  // Containers and block references are copied; Sequence pointers and tensor
+  // storage remain shared, with sequence mutations deferred until commit.
+  auto candidate_batch = batch;
+  auto prepared_inputs = prepare_inputs(candidate_batch);
+  const auto sizes = forward_input_sizes(prepared_inputs);
+  bool fits = true;
+  for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+    if (sizes[dp_rank] <= limits[dp_rank]) {
+      continue;
+    }
+    fits = false;
+    LOG(WARNING) << "VLM inference input exceeds transport capacity: dp_rank="
+                 << dp_rank << " input_bytes=" << sizes[dp_rank]
+                 << " capacity_bytes=" << limits[dp_rank]
+                 << " excess_bytes=" << sizes[dp_rank] - limits[dp_rank]
+                 << " schedule_overlap=" << options_.enable_schedule_overlap();
+  }
+  if (fits) {
+    batch = std::move(candidate_batch);
+    execute_batch(batch, std::move(prepared_inputs));
+    COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
+    return {};
+  }
+
+  prepared_inputs.clear();
+  candidate_batch.clear();
+
+  if (options_.enable_schedule_overlap()) {
+    // The overlap protocol has one outstanding result slot per worker. Do not
+    // overwrite it by issuing multiple forwards for one scheduler step.
+    for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+      if (sizes[dp_rank] <= limits[dp_rank]) {
+        continue;
+      }
+      for (Sequence* sequence : batch[dp_rank].get_sequences()) {
+        sequence->fail(Status(
+            StatusCode::RESOURCE_EXHAUSTED,
+            "Inference batch exceeds transport capacity with schedule overlap; "
+            "reduce multimodal input size or disable schedule overlap to allow "
+            "request-level batch splitting"));
+      }
+      batch[dp_rank] = Batch();
+    }
+    if (std::any_of(batch.begin(), batch.end(), [](const Batch& b) {
+          return !b.empty();
+        })) {
+      execute_batch(batch, prepare_inputs(batch));
+    }
+    return {};
+  }
+
+  LOG(INFO) << "Splitting inference batch before dispatch: transport capacity "
+               "exceeded";
+
+  // An oversized candidate has not advanced any sequence or reached a worker.
+  // Split at request boundaries, never inside one request's multimodal item.
+  std::vector<std::vector<Batch>> parts(dp_size_);
+  size_t num_rounds = 0;
+  for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+    if (!batch[dp_rank].empty()) {
+      parts[dp_rank] = batch[dp_rank].split_by_request();
+      num_rounds = std::max(num_rounds, parts[dp_rank].size());
+    }
+  }
+  for (size_t round = 0; round < num_rounds; ++round) {
+    std::vector<Batch> sub_batch(dp_size_);
+    for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+      if (round < parts[dp_rank].size()) {
+        sub_batch[dp_rank] = std::move(parts[dp_rank][round]);
+      }
+    }
+    auto sub_inputs = prepare_inputs(sub_batch);
+    const auto sub_sizes = forward_input_sizes(sub_inputs);
+    bool rejected = false;
+    for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+      if (sub_sizes[dp_rank] <= limits[dp_rank]) {
+        continue;
+      }
+      const std::string message =
+          "Serialized inference input exceeds transport capacity: " +
+          std::to_string(sub_sizes[dp_rank]) + " bytes required, " +
+          std::to_string(limits[dp_rank]) +
+          " bytes available. Reduce image resolution/count or video frames.";
+      LOG(WARNING) << message << " dp_rank=" << dp_rank;
+      for (Sequence* sequence : sub_batch[dp_rank].get_sequences()) {
+        sequence->fail(Status(StatusCode::INVALID_ARGUMENT, message));
+      }
+      sub_batch[dp_rank] = Batch();
+      rejected = true;
+    }
+    const bool all_empty =
+        std::all_of(sub_batch.begin(), sub_batch.end(), [](const Batch& b) {
+          return b.empty();
+        });
+    if (!all_empty) {
+      if (rejected) {
+        // Empty ranks change DP globals; rebuild only on this rejection path.
+        sub_inputs = prepare_inputs(sub_batch);
+      }
+      execute_batch(sub_batch, std::move(sub_inputs));
+    }
+  }
+  // Beam updates can replace sequences in the shared groups. Rebuild the
+  // caller's pointer lists as well as the sub-batch lists refreshed above.
+  for (auto& dp_batch : batch) {
+    dp_batch.refresh_sequences_from_groups();
+  }
+  COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
+  return {};
+}
+
+std::vector<uint64_t> VLMEngine::forward_input_sizes(
+    const std::vector<PreparedForwardInput>& inputs) const {
+  std::vector<uint64_t> sizes;
+  sizes.reserve(inputs.size());
+  for (const auto& input : inputs) {
+    sizes.emplace_back(ForwardSharedMemoryManager::input_size(input.input()));
+  }
+  return sizes;
+}
+
+[[noreturn]] void VLMEngine::abort_execution(const std::string& reason) {
+  HealthCheckManager::instance().set_unhealthy(reason);
+  for (auto& worker : worker_clients_) {
+    worker->cancel_execution();
+  }
+  LOG(FATAL) << reason
+             << "; worker state is not recoverable, restart the worker group";
+}
+
+void VLMEngine::execute_batch(
+    std::vector<Batch>& batch,
+    std::vector<PreparedForwardInput> prepared_inputs) {
+  std::vector<ForwardInput> forward_inputs;
+  forward_inputs.reserve(prepared_inputs.size());
+  for (size_t dp_rank = 0; dp_rank < prepared_inputs.size(); ++dp_rank) {
+    forward_inputs.emplace_back(batch[dp_rank].commit_forward_input(
+        std::move(prepared_inputs[dp_rank])));
+  }
+
+  // Last guard before any rank can observe an input. A mismatch with the
+  // preview is an invariant failure, not a reason to switch transports.
+  for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+    const uint64_t input_size =
+        ForwardSharedMemoryManager::input_size(forward_inputs[dp_rank]);
+    const uint32_t first_rank = dp_rank * dp_local_size_;
+    for (uint32_t rank = first_rank; rank < first_rank + dp_local_size_;
+         ++rank) {
+      if (input_size > worker_clients_[rank]->forward_input_limit()) {
+        abort_execution("Forward input capacity changed after preflight");
+      }
+    }
+  }
 
   DCHECK(dp_size_ == forward_inputs.size())
       << "The processed forward inputs size " << forward_inputs.size()
       << " is not equal to dp size " << dp_size_ << ".";
-  mtp_prefill_draft_pending_ = mark_mtp_prefill_target_only(options_, forward_inputs);
 
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(worker_clients_num_);
@@ -568,18 +669,31 @@ ForwardOutput VLMEngine::step(std::vector<Batch>& batch) {
   // update dp related global parameters and then execute model
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
        ++worker_rank) {
-    int32_t dp_rank = worker_rank / dp_local_tp_size_;
+    int32_t dp_rank = worker_rank / dp_local_size_;
     futures.emplace_back(worker_clients_[worker_rank]->step_remote_async(
         forward_inputs[dp_rank]));
   }
 
   // wait for the all future to complete
-  auto results = folly::collectAll(futures).get();
+  auto completion =
+      folly::collectAll(futures)
+          .within(std::chrono::milliseconds(
+              ExecutionConfig::get_instance().forward_execution_timeout_ms()))
+          .getTry();
+  if (completion.hasException()) {
+    abort_execution("Failed or timed out waiting for the worker group");
+  }
+  auto results = std::move(completion).value();
+  for (const auto& result : results) {
+    if (result.hasException() || !result.value().has_value()) {
+      abort_execution("Worker group execution failed");
+    }
+  }
 
-  assert(dp_size_ == worker_clients_num_ / dp_local_tp_size_);
+  assert(dp_size_ == worker_clients_num_ / dp_local_size_);
   size_t dp_rank = 0;
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_tp_size_) {
+       worker_rank += dp_local_size_) {
     auto result = results[worker_rank].value();
     const bool empty_shard = batch[dp_rank].size() == 0 &&
                              (!forward_inputs[dp_rank].token_ids.defined() ||
@@ -588,60 +702,25 @@ ForwardOutput VLMEngine::step(std::vector<Batch>& batch) {
       ++dp_rank;
       continue;
     }
-    if (result.has_value()) {
-      if (result.value().outputs.empty() && layer_forward_interrupted_) {
-        throw ForwardInterruptedException();
-      }
-      // if src_seq_idxes is not empty, skip sample output processing and
-      // process beam search output instead
-      if (result.value().src_seq_idxes.size() == 0) {
-        // set second input param enable_schedule_overlap to false,
-        // if it's not enabled, process_sample_output will append the real
-        // token, if it's enabled, this false here will append the fake token in
-        // process_sample_output
-        batch[dp_rank].process_sample_output(
-            result.value(), /*replace_fake_token=*/false, std::cref(args_));
-      } else {
-        batch[dp_rank].process_beam_search_output(result.value(), false);
-      }
-      // Keep Batch::sequences_ aligned with SequencesGroup after beam updates.
-      batch[dp_rank].refresh_sequences_from_groups();
-    } else {
-      LOG(FATAL) << "Failed to execute model, result has no value";
+    if (result.value().outputs.empty() && layer_forward_interrupted_) {
+      throw ForwardInterruptedException();
     }
+    // if src_seq_idxes is not empty, skip sample output processing and
+    // process beam search output instead
+    if (result.value().src_seq_idxes.size() == 0) {
+      // set second input param enable_schedule_overlap to false,
+      // if it's not enabled, process_sample_output will append the real
+      // token, if it's enabled, this false here will append the fake token in
+      // process_sample_output
+      batch[dp_rank].process_sample_output(
+          result.value(), /*replace_fake_token=*/false, std::cref(args_));
+    } else {
+      batch[dp_rank].process_beam_search_output(result.value(), false);
+    }
+    // Keep Batch::sequences_ aligned with SequencesGroup after beam updates.
+    batch[dp_rank].refresh_sequences_from_groups();
     ++dp_rank;
   }
-
-  COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
-  return {};
-}
-
-void VLMEngine::finish_mtp_prefill_draft() {
-  if (worker_clients_.empty()) {
-    return;
-  }
-  ForwardInput trigger;
-  trigger.mtp_prefill_phase = 2;
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
-  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       ++worker_rank) {
-    futures.emplace_back(
-        worker_clients_[worker_rank]->step_remote_async(trigger));
-  }
-  auto results = folly::collectAll(futures).get();
-  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       ++worker_rank) {
-    if (!results[worker_rank].hasValue() || !results[worker_rank].value()) {
-      LOG(FATAL) << "MTP prefill draft continuation failed";
-    }
-  }
-}
-
-bool VLMEngine::take_mtp_prefill_draft_pending() {
-  const bool pending = mtp_prefill_draft_pending_;
-  mtp_prefill_draft_pending_ = false;
-  return pending;
 }
 
 void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
@@ -654,7 +733,7 @@ void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
   // cause the output on other workers is the same as that on driver.
   // Under data parallelism (DP), we need to get dp_size outputs.
   // The `stride` means the workers num we can skip.
-  int32_t stride = dp_local_tp_size_;
+  const uint32_t stride = dp_local_size_;
 
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
        worker_rank += stride) {
@@ -662,16 +741,25 @@ void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
         worker_clients_[worker_rank]->get_last_step_result_async());
   }
   // wait for the all future to complete
-  auto last_step_results = folly::collectAll(futures).get();
+  auto completion =
+      folly::collectAll(futures)
+          .within(std::chrono::milliseconds(
+              ExecutionConfig::get_instance().forward_execution_timeout_ms()))
+          .getTry();
+  if (completion.hasException()) {
+    abort_execution("Failed or timed out retrieving overlapped worker results");
+  }
+  auto last_step_results = std::move(completion).value();
+  for (const auto& result : last_step_results) {
+    if (result.hasException() || !result.value().has_value()) {
+      abort_execution("Failed to retrieve overlapped worker results");
+    }
+  }
 
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_tp_size_) {
+       worker_rank += dp_local_size_) {
     auto result = last_step_results[worker_rank / stride].value();
-    if (result.has_value()) {
-      raw_forward_outputs.emplace_back(std::move(result.value()));
-    } else {
-      throw std::runtime_error("Failed to get last step results.");
-    }
+    raw_forward_outputs.emplace_back(std::move(result.value()));
   }
 
   for (size_t i = 0; i < last_batch.size(); ++i) {
@@ -707,13 +795,13 @@ std::vector<int64_t> VLMEngine::get_active_activation_memory() const {
   return active_activation_memories;
 }
 
-std::vector<ForwardInput> VLMEngine::prepare_inputs(std::vector<Batch>& batch) {
-  std::vector<ForwardInput> batched_inputs;
+std::vector<PreparedForwardInput> VLMEngine::prepare_inputs(
+    std::vector<Batch>& batch) {
+  std::vector<PreparedForwardInput> batched_inputs;
   batched_inputs.reserve(dp_size_);
   // some dp related variables
   std::vector<int32_t> dp_global_token_nums(dp_size_);
   std::vector<int32_t> dp_global_kv_max_seq_lens(dp_size_);
-  std::vector<int32_t> dp_global_json_object_active(dp_size_, 0);
   std::vector<int32_t> dp_is_decode(dp_size_, 0);
   // when enable dp, we need to check the forward type of each batch
   // and set the empty forward type of each batch to the same value as the first
@@ -723,34 +811,32 @@ std::vector<ForwardInput> VLMEngine::prepare_inputs(std::vector<Batch>& batch) {
   for (int32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
     if (batch[dp_rank].empty()) {
       // Use value-initialization to zero primitive fields for empty shard.
-      ForwardInput empty_input;
-      empty_input.input_params.meta.batch_forward_type = BatchForwardType();
-      empty_input.input_params.meta.batch_id = UNINITIALIZED_BATCH_ID;
-      batched_inputs.emplace_back(std::move(empty_input));
+      batched_inputs.emplace_back();
+      batched_inputs.back().input().input_params.meta.batch_forward_type =
+          BatchForwardType();
+      batched_inputs.back().input().input_params.meta.batch_id =
+          UNINITIALIZED_BATCH_ID;
     } else {
-      batched_inputs.emplace_back(std::move(
-          batch[dp_rank].prepare_forward_input(args_, threadpool_.get())));
+      batched_inputs.emplace_back(
+          batch[dp_rank].prepare_forward_input_candidate(
+              args_, threadpool_.get(), static_cast<int32_t>(cp_size_)));
     }
-    dp_global_token_nums[dp_rank] =
-        static_cast<int32_t>(batched_inputs[dp_rank].host_token_ids().numel());
+    dp_global_token_nums[dp_rank] = static_cast<int32_t>(
+        batched_inputs[dp_rank].input().host_token_ids().numel());
     dp_global_kv_max_seq_lens[dp_rank] =
-        batched_inputs[dp_rank].input_params.meta.kv_max_seq_len;
-    // BatchInputBuilder returns materialized states/snapshots; packing happens
-    // at dispatch. An empty shard carries neither and stays plain.
-    const bool shard_has_json_object =
-        !batched_inputs[dp_rank].json_object_states.empty() ||
-        !batched_inputs[dp_rank].json_object_state_snapshots.empty();
-    dp_global_json_object_active[dp_rank] = shard_has_json_object ? 1 : 0;
+        batched_inputs[dp_rank].input().input_params.meta.kv_max_seq_len;
     if (batch_forward_type.is_empty() &&
         !batched_inputs[dp_rank]
+             .input()
              .input_params.meta.batch_forward_type.is_empty()) {
       batch_forward_type =
-          batched_inputs[dp_rank].input_params.meta.batch_forward_type;
+          batched_inputs[dp_rank].input().input_params.meta.batch_forward_type;
     }
     dp_is_decode[dp_rank] =
         batched_inputs[dp_rank]
+            .input()
             .input_params.meta.batch_forward_type.is_decode() &&
-        batched_inputs[dp_rank].input_params.meta.q_max_seq_len == 1;
+        batched_inputs[dp_rank].input().input_params.meta.q_max_seq_len == 1;
   }
 
   // Empty DP ranks inherit decode below and use fake inputs in WorkerImpl.
@@ -758,6 +844,7 @@ std::vector<ForwardInput> VLMEngine::prepare_inputs(std::vector<Batch>& batch) {
       batch_forward_type.is_decode()) {
     for (int32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
       if (batched_inputs[dp_rank]
+              .input()
               .input_params.meta.batch_forward_type.is_empty() &&
           dp_global_token_nums[dp_rank] == 0) {
         dp_is_decode[dp_rank] = 1;
@@ -767,23 +854,320 @@ std::vector<ForwardInput> VLMEngine::prepare_inputs(std::vector<Batch>& batch) {
 
   // update dp_global_token_nums and batch_forward_type
   for (int32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
-    batched_inputs[dp_rank].input_params.parallel.dp_global_token_nums =
+    batched_inputs[dp_rank].input().input_params.parallel.dp_global_token_nums =
         dp_global_token_nums;
-    batched_inputs[dp_rank].input_params.parallel.raw_dp_global_token_nums =
-        dp_global_token_nums;
-    batched_inputs[dp_rank].input_params.parallel.dp_global_kv_max_seq_lens =
+    batched_inputs[dp_rank]
+        .input()
+        .input_params.parallel.raw_dp_global_token_nums = dp_global_token_nums;
+    batched_inputs[dp_rank]
+        .input()
+        .input_params.parallel.dp_global_kv_max_seq_lens =
         dp_global_kv_max_seq_lens;
-    batched_inputs[dp_rank].input_params.parallel.dp_global_json_object_active =
-        dp_global_json_object_active;
-    batched_inputs[dp_rank].input_params.parallel.dp_is_decode = dp_is_decode;
+    batched_inputs[dp_rank].input().input_params.parallel.dp_is_decode =
+        dp_is_decode;
     if (batched_inputs[dp_rank]
+            .input()
             .input_params.meta.batch_forward_type.is_empty()) {
-      batched_inputs[dp_rank].input_params.meta.batch_forward_type =
+      batched_inputs[dp_rank].input().input_params.meta.batch_forward_type =
           batch_forward_type;
     }
   }
 
   return batched_inputs;
+}
+
+bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,
+                               const int32_t src_dp_rank,
+                               const std::vector<uint64_t>& src_cluster_ids,
+                               const std::vector<std::string>& src_addrs,
+                               const int32_t dst_dp_rank,
+                               const std::vector<KVTransferMapping>& mappings) {
+  if (src_dp_size <= 0 || src_dp_rank < 0 || src_dp_rank >= src_dp_size ||
+      dst_dp_rank < 0 || static_cast<uint32_t>(dst_dp_rank) >= dp_size_ ||
+      src_cluster_ids.empty() || src_addrs.size() != src_cluster_ids.size() ||
+      src_cluster_ids.size() % static_cast<size_t>(src_dp_size) != 0 ||
+      dp_local_size_ == 0) {
+    LOG(ERROR) << "Invalid VLM topology for KV pull";
+    return false;
+  }
+  // src_cluster_ids includes CP, so src_tp_size is the full DP-local width.
+  const size_t src_tp_size =
+      src_cluster_ids.size() / static_cast<size_t>(src_dp_size);
+  if (cp_size_ > 1 && src_tp_size != dp_local_size_) {
+    LOG(ERROR) << "VLM CP KV pull requires matching P/D DP-local worker widths";
+    return false;
+  }
+  const auto dst_workers =
+      dp_group_worker_indices(static_cast<uint32_t>(dst_dp_rank),
+                              dp_size_,
+                              dp_local_size_,
+                              worker_clients_.size());
+  std::vector<bool> results;
+  results.reserve(dst_workers.size());
+  // CP workers also own a shard of the cache and must participate in P/D
+  // transfer. Use the complete DP group stride, not the TP-only subrange.
+  for (const uint32_t dst_worker_rank : dst_workers) {
+    // get_cache_info emits cluster IDs and addresses in worker-rank order;
+    // the PD request preserves that paired order. Do not sort opaque IDs.
+    // Preserve existing LLM/VLM global-rank routing when TP widths differ.
+    const size_t src_worker_rank =
+        static_cast<size_t>(src_dp_rank) * src_tp_size +
+        dst_worker_rank % src_tp_size;
+    results.push_back(worker_clients_[dst_worker_rank]->pull_kv_blocks(
+        src_cluster_ids[src_worker_rank],
+        src_addrs[src_worker_rank],
+        mappings));
+  }
+
+  for (bool result : results) {
+    if (!result) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<folly::SemiFuture<uint32_t>> VLMEngine::transfer_kv_blocks(
+    const uint32_t dp_rank,
+    const std::vector<BlockTransferInfo>& block_transfer_info) {
+  const auto worker_indices = dp_group_worker_indices(
+      dp_rank, dp_size_, dp_local_size_, worker_clients_.size());
+  std::vector<folly::SemiFuture<uint32_t>> futures;
+  futures.reserve(worker_indices.size());
+  for (const uint32_t worker_rank : worker_indices) {
+    futures.emplace_back(
+        worker_clients_[worker_rank]->transfer_kv_blocks(block_transfer_info));
+  }
+
+  return futures;
+}
+
+void VLMEngine::transfer_kv_blocks(
+    const uint32_t dp_rank,
+    const uint64_t batch_id,
+    const std::vector<BlockTransferInfo>& block_transfer_info) {
+  const auto worker_indices = dp_group_worker_indices(
+      dp_rank, dp_size_, dp_local_size_, worker_clients_.size());
+  for (const uint32_t worker_rank : worker_indices) {
+    worker_clients_[worker_rank]->transfer_kv_blocks(batch_id,
+                                                     block_transfer_info);
+  }
+}
+
+void VLMEngine::prefetch_from_storage(
+    const uint32_t dp_rank,
+    std::shared_ptr<const StoragePrefetchRequest> request,
+    PrefetchResult::StopPredicate stop_requested,
+    PrefetchResult::DoneCallback done) {
+  const auto worker_indices = dp_group_worker_indices(
+      dp_rank, dp_size_, dp_local_size_, worker_clients_.size());
+  dispatch_storage_prefetch(worker_clients_,
+                            worker_indices,
+                            std::move(request),
+                            options_.prefetch_batch_size(),
+                            options_.prefetch_timeout(),
+                            std::move(stop_requested),
+                            std::move(done));
+}
+
+void VLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,
+                               std::vector<std::string>& addrs,
+                               std::vector<uint16_t>& ports) {
+  cluster_ids.reserve(worker_clients_num_);
+  addrs.reserve(worker_clients_num_);
+  ports.reserve(worker_clients_num_);
+  for (size_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    uint64_t cluster_id = 0;
+    std::string addr;
+    uint16_t port = 0;
+    worker_clients_[worker_rank]->get_cache_info(cluster_id, addr, port);
+    cluster_ids.emplace_back(cluster_id);
+    addrs.emplace_back(std::move(addr));
+    ports.emplace_back(port);
+  }
+}
+
+bool VLMEngine::link_cluster(const std::vector<uint64_t>& cluster_ids,
+                             const std::vector<std::string>& addrs,
+                             const std::vector<uint16_t>& ports,
+                             const int32_t src_dp_size,
+                             const int32_t src_kv_split_size) {
+  const int32_t src_world_size = static_cast<int32_t>(cluster_ids.size());
+  if (src_dp_size <= 0 || src_kv_split_size <= 0 || src_world_size <= 0 ||
+      src_world_size % src_dp_size != 0 ||
+      (src_world_size / src_dp_size) % src_kv_split_size != 0 ||
+      addrs.size() != cluster_ids.size() ||
+      ports.size() != cluster_ids.size()) {
+    LOG(ERROR) << "Invalid source topology for cache layout negotiation.";
+    return false;
+  }
+
+  // Every D worker negotiates with all P workers. Logical shard intersection
+  // determines which edges carry bytes; modulo TP routing cannot represent
+  // non-integer TP changes or KV-head replication.
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+  for (size_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    std::vector<uint64_t> target_cluster_ids;
+    std::vector<std::string> target_addrs;
+    std::vector<uint16_t> target_ports;
+    target_cluster_ids.reserve(static_cast<size_t>(src_world_size));
+    target_addrs.reserve(static_cast<size_t>(src_world_size));
+    target_ports.reserve(static_cast<size_t>(src_world_size));
+    for (int32_t source_rank = 0; source_rank < src_world_size; ++source_rank) {
+      target_cluster_ids.emplace_back(cluster_ids[source_rank]);
+      target_addrs.emplace_back(addrs[source_rank]);
+      target_ports.emplace_back(ports[source_rank]);
+    }
+
+    folly::Promise<bool> promise;
+    auto future = promise.getSemiFuture();
+    threadpool_->schedule([this,
+                           promise = std::move(promise),
+                           worker_rank,
+                           target_cluster_ids = std::move(target_cluster_ids),
+                           target_addrs = std::move(target_addrs),
+                           target_ports = std::move(target_ports)]() mutable {
+      promise.setValue(worker_clients_[worker_rank]->link_cluster(
+          target_cluster_ids, target_addrs, target_ports));
+    });
+    futures.emplace_back(std::move(future));
+  }
+
+  auto results = folly::collectAll(futures).get();
+  for (const auto& result : results) {
+    if (!result.value()) {
+      LOG(ERROR) << "Link cluster failed.";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool VLMEngine::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
+                               const std::vector<std::string>& addrs,
+                               const std::vector<uint16_t>& ports,
+                               const int32_t src_dp_size,
+                               const int32_t src_kv_split_size) {
+  const int32_t src_world_size = static_cast<int32_t>(cluster_ids.size());
+  if (src_dp_size <= 0 || src_kv_split_size <= 0 || src_world_size <= 0 ||
+      src_world_size % src_dp_size != 0 ||
+      (src_world_size / src_dp_size) % src_kv_split_size != 0 ||
+      addrs.size() != cluster_ids.size() ||
+      ports.size() != cluster_ids.size()) {
+    LOG(ERROR) << "Invalid source topology for cache unlink.";
+    return false;
+  }
+
+  // Symmetric to link_cluster: close every negotiated source edge.
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+  for (size_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    std::vector<uint64_t> target_cluster_ids;
+    std::vector<std::string> target_addrs;
+    std::vector<uint16_t> target_ports;
+    target_cluster_ids.reserve(static_cast<size_t>(src_world_size));
+    target_addrs.reserve(static_cast<size_t>(src_world_size));
+    target_ports.reserve(static_cast<size_t>(src_world_size));
+    for (int32_t source_rank = 0; source_rank < src_world_size; ++source_rank) {
+      target_cluster_ids.emplace_back(cluster_ids[source_rank]);
+      target_addrs.emplace_back(addrs[source_rank]);
+      target_ports.emplace_back(ports[source_rank]);
+    }
+
+    folly::Promise<bool> promise;
+    auto future = promise.getSemiFuture();
+    threadpool_->schedule([this,
+                           promise = std::move(promise),
+                           worker_rank,
+                           target_cluster_ids = std::move(target_cluster_ids),
+                           target_addrs = std::move(target_addrs),
+                           target_ports = std::move(target_ports)]() mutable {
+      promise.setValue(worker_clients_[worker_rank]->unlink_cluster(
+          target_cluster_ids, target_addrs, target_ports));
+    });
+    futures.emplace_back(std::move(future));
+  }
+
+  auto results = folly::collectAll(futures).get();
+  for (const auto& result : results) {
+    if (!result.value()) {
+      LOG(ERROR) << "Unlink cluster failed.";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool VLMEngine::link_p2p(const std::vector<std::string>& remote_addrs) {
+  if (remote_addrs.size() != worker_clients_num_) {
+    LOG(ERROR) << "remote_addrs size " << remote_addrs.size()
+               << " != worker_clients_num " << worker_clients_num_;
+    return false;
+  }
+
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+
+  for (size_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    std::string remote_addr = remote_addrs[worker_rank];
+    folly::Promise<bool> promise;
+    auto future = promise.getSemiFuture();
+    threadpool_->schedule([this,
+                           promise = std::move(promise),
+                           worker_rank,
+                           remote_addr]() mutable {
+      promise.setValue(worker_clients_[worker_rank]->link_p2p(remote_addr));
+    });
+    futures.emplace_back(std::move(future));
+  }
+
+  auto results = folly::collectAll(futures).get();
+  for (const auto& result : results) {
+    if (!result.value()) {
+      LOG(ERROR) << "Link P2P failed.";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool VLMEngine::unlink_p2p(const std::vector<std::string>& remote_addrs) {
+  if (remote_addrs.size() != worker_clients_num_) {
+    LOG(ERROR) << "remote_addrs size " << remote_addrs.size()
+               << " != worker_clients_num " << worker_clients_num_;
+    return false;
+  }
+
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+
+  for (size_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    std::string remote_addr = remote_addrs[worker_rank];
+    folly::Promise<bool> promise;
+    auto future = promise.getSemiFuture();
+    threadpool_->schedule([this,
+                           promise = std::move(promise),
+                           worker_rank,
+                           remote_addr]() mutable {
+      promise.setValue(worker_clients_[worker_rank]->unlink_p2p(remote_addr));
+    });
+    futures.emplace_back(std::move(future));
+  }
+
+  auto results = folly::collectAll(futures).get();
+  for (const auto& result : results) {
+    if (!result.value()) {
+      LOG(ERROR) << "Unlink P2P failed.";
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace xllm

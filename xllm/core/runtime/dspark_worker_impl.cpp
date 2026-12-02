@@ -18,26 +18,31 @@ limitations under the License.
 #include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 
 #include "common/metrics.h"
+#include "core/framework/model/model_sampling_input.h"
 #include "core/framework/speculative/adaptive_speculative_controller.h"
+#include "core/framework/speculative/dflash_async_input_builder.h"
 #include "framework/model_loader.h"
 #include "framework/parallel_state/process_group.h"
-#include "framework/sampling/sampler.h"
 #include "runtime/llm_worker_impl.h"
+#include "runtime/speculative_worker_utils.h"
 #include "util/timer.h"
 
 namespace xllm {
 
 DSparkWorkerImpl::DSparkWorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
-                                   const runtime::Options& options)
-    : DFlashWorkerImpl(parallel_args, device, options),
-      sampling_process_group_(parallel_args.tp_group_ != nullptr
-                                  ? parallel_args.tp_group_
-                                  : parallel_args.process_group_) {}
+                                   const runtime::Options& options,
+                                   WorkerType worker_type)
+    : DFlashWorkerImpl(parallel_args, device, options, worker_type),
+      sampling_process_group_(speculative_worker::sampling_process_group(
+          draft_impl_->get_parallel_args())) {}
+
+DSparkWorkerImpl::~DSparkWorkerImpl() { retire_async_output(); }
 
 bool DSparkWorkerImpl::init_model(const std::string& model_weights_path,
                                   int32_t random_seed,
@@ -50,6 +55,20 @@ bool DSparkWorkerImpl::init_model(const std::string& model_weights_path,
   // sampled draft ids can be remapped to target space. Full-vocab drafts have
   // no "d2t"; hot_token_id_ stays undefined and no remapping is applied.
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
+    CHECK_GT(options_.num_speculative_tokens(), 0)
+        << "DSpark requires num_speculative_tokens > 0.";
+    async_output_enabled_ = enable_schedule_overlap() &&
+                            !options_.enable_adaptive_speculative_decode();
+    const bool supports_device_inputs =
+        draft_impl_->supports_device_only_decode_inputs();
+    draft_prelaunch_enabled_for_init_ =
+        can_prelaunch_draft_for_init(supports_device_inputs);
+    draft_impl_->set_device_only_decode_inputs(
+        draft_prelaunch_enabled_for_init_);
+    LOG(INFO) << "DSpark async output enabled=" << async_output_enabled_;
+    LOG(INFO) << "DSpark device-only decode inputs supported="
+              << supports_device_inputs << ", draft prelaunch enabled="
+              << draft_prelaunch_enabled_for_init_;
     auto model_loader = ModelLoader::create(model_weights_path);
     for (const auto& state_dict : model_loader->get_state_dicts()) {
       torch::Tensor d2t_tensor = state_dict->get_tensor("d2t");
@@ -66,103 +85,349 @@ bool DSparkWorkerImpl::init_model(const std::string& model_weights_path,
   return result;
 }
 
+bool DSparkWorkerImpl::can_prelaunch_draft_for_init(
+    bool supports_device_inputs) const {
+  const bool draft_prelaunch_pending_support_gate =
+      parallel_args_.cp_size() == 1 &&
+      parallel_args_.kv_split_size_effective() == 1;
+  return async_output_enabled_ && draft_prelaunch_pending_support_gate &&
+         draft_sampling_mode_ == DraftSamplingMode::GREEDY &&
+         supports_device_inputs;
+}
+
+std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
+    const ForwardInput& raw_input) {
+  ForwardInput input = raw_input;
+  ForwardInput validate_input;
+  std::vector<int64_t> pending_rows;
+  if (can_prelaunch_draft_for_this_step(input)) {
+    pending_rows = build_batch_to_pending_row_mapping(input);
+  }
+
+  DraftBlock draft_block;
+  if (!pending_rows.empty()) {
+    draft_block = run_decode_draft_from_pending(input, pending_rows);
+    commit_pending_context();
+    prepare_decode_input(input);
+    prepare_validate_inputs(input, validate_input);
+  } else {
+    commit_pending_context();
+    prepare_decode_input(input);
+    draft_block = run_decode_draft(input, validate_input);
+  }
+
+  const bool async_output =
+      async_output_enabled_ && !input.input_params.meta.is_graph_warmup;
+  auto output = run_validate(input, draft_block, validate_input, async_output);
+  if (output.has_value()) {
+    output->failed_request_ids.insert(output->failed_request_ids.end(),
+                                      draft_block.failed_request_ids.begin(),
+                                      draft_block.failed_request_ids.end());
+    output->unsafe_request_ids.insert(output->unsafe_request_ids.end(),
+                                      draft_block.unsafe_request_ids.begin(),
+                                      draft_block.unsafe_request_ids.end());
+  }
+  return output;
+}
+
 DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft(
     const ForwardInput& input,
     ForwardInput& validate_input) {
-  Timer timer;
-
   // Same input build as DFlash, but sample_from_anchor()==true makes the query
   // block N-wide and every position predicts a draft token.
   ForwardInput query_input;
   prepare_query_inputs(input, query_input);
-  query_input.input_params.is_dflash_proposal = true;
+  query_input.input_params.use_dflash_proposal_attention = true;
 
-  CHECK(input.token_ids_host.defined())
-      << "DSpark requires host token ids for the anchor.";
+  return execute_draft_query(
+      input, std::move(query_input), false, &validate_input);
+}
+
+DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
+    const ForwardInput& input,
+    ForwardInput query_input,
+    bool prepared,
+    ForwardInput* validate_input) {
+  Timer timer;
   const int32_t batch_size = input.input_params.meta.num_sequences;
-  CHECK_GE(input.token_ids_host.numel(), batch_size)
-      << "DSpark anchor token count must cover the decode batch.";
-  torch::Tensor anchor_token_ids =
-      input.token_ids_host.slice(/*dim=*/0, /*start=*/0, /*end=*/batch_size)
-          .to(draft_impl_->device(), torch::kLong);
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
-
   CHECK_GT(num_speculative_tokens, 0)
       << "DSpark requires num_speculative_tokens > 0.";
-  ForwardInput logits_input = query_input;
-  logits_input.skip_sampling_for_logits_only = true;
-  // Request pre-lm_head hidden alongside logits so ConfidenceHead can consume
-  // the same [num_reqs*num_spec, hidden] rows without a second projection.
-  // Only pay the cost when adaptive pruning is actually enabled — static
-  // sampling doesn't consume confidence, and asking for selected_hidden
-  // triggers a target-side gather and a downstream linear+sigmoid every
-  // step.
   const bool want_confidence = draft_impl_->has_dspark_confidence_head() &&
                                adaptive_spec_controller_ != nullptr &&
                                adaptive_spec_controller_->enabled();
-  logits_input.return_selected_hidden = want_confidence;
+  query_input.skip_sampling_for_logits_only = true;
+  query_input.return_selected_hidden = want_confidence;
 
   ForwardInput processed_input;
-  draft_impl_->prepare_work_before_execute_on_stream(
-      logits_input, processed_input, *prepare_stream_);
+  if (prepared) {
+    processed_input = std::move(query_input);
+  } else {
+    draft_impl_->prepare_work_before_execute_on_stream(
+        query_input, processed_input, *prepare_stream_);
+  }
+  // Take the draft sampling params before any move: clear the sequence-level
+  // constraint mask from input.sampling_params (it does not model the expanded
+  // draft positions) while keeping every other setting.
+  const SamplingParameters query_sampling_params =
+      dflash_detail::make_draft_sampling_params(input.sampling_params);
+  ModelSamplingInput sampling;
+  sampling.parameters = query_sampling_params;
+  if (draft_sampling_mode_ == DraftSamplingMode::GREEDY) {
+    force_greedy_draft_sampling(sampling.parameters);
+  }
+  sampling.parameters.return_probs = draft_probs_required(
+      draft_sampling_mode_, sampling.parameters.all_greedy_sample);
+  sampling.return_confidence = want_confidence;
+  processed_input.input_params.sampling = std::move(sampling);
+
   std::optional<ForwardOutput> draft_output =
       draft_impl_->execute_no_sync_on_stream(processed_input,
                                              *compute_stream_,
                                              /*record_ready_event=*/false);
   CHECK(draft_output.has_value())
       << "DSpark draft forward must return an output.";
-  CHECK(draft_output->logits.defined())
-      << "DSpark draft forward must return logits.";
-  // Match DFlash's host/device overlap: validation input construction only
-  // reads the original input, so prepare it after the asynchronous draft
-  // launch instead of delaying that launch.
-  prepare_validate_inputs(input, validate_input);
-
-  const int64_t num_rows = draft_output->logits.size(/*dim=*/0);
-  CHECK_EQ(num_rows % num_speculative_tokens, 0)
-      << "DSpark draft logits rows must be divisible by "
-         "num_speculative_tokens.";
-  CHECK_EQ(num_rows / num_speculative_tokens, batch_size)
-      << "DSpark draft logits batch must match the decode batch.";
-  torch::Tensor base_logits = draft_output->logits.view(
-      {batch_size, num_speculative_tokens, draft_output->logits.size(-1)});
-  torch::Tensor last_hidden;
-  if (want_confidence) {
-    if (draft_output->selected_hidden.defined() &&
-        draft_output->selected_hidden.size(0) == num_rows) {
-      last_hidden = draft_output->selected_hidden.view(
-          {batch_size,
-           num_speculative_tokens,
-           draft_output->selected_hidden.size(-1)});
-    } else {
-      // The current lm_head backend did not surface selected_hidden. Fall
-      // back to sampler-gathered probs as the adaptive signal — ConfidenceHead
-      // stays a nice-to-have; adaptive pruning still works (a little coarser).
-      LOG_FIRST_N(WARNING, 1)
-          << "DSpark: draft did not expose selected_hidden; ConfidenceHead "
-          << "disabled for adaptive pruning, using proposal probs.";
-    }
+  if (validate_input != nullptr) {
+    prepare_validate_inputs(input, *validate_input);
   }
 
-  BlockSample sampled = [&]() {
-    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-    SamplingParameters sampling_params_on_device = input.sampling_params.to(
-        base_logits.device(), base_logits.scalar_type());
-    if (draft_sampling_mode_ == DraftSamplingMode::GREEDY) {
-      force_greedy_draft_sampling(sampling_params_on_device);
-    }
-    return sample_block(
-        base_logits, last_hidden, anchor_token_ids, sampling_params_on_device);
-  }();
-
   DraftBlock draft_block;
-  draft_block.proposal = std::move(sampled.proposal);
-  draft_block.confidence_probs = std::move(sampled.confidence_probs);
-  draft_block.retained_inputs = take_retained_inputs(*draft_output);
+  if (draft_output->draft_proposal.has_value()) {
+    draft_block.proposal = std::move(*draft_output->draft_proposal);
+    draft_block.confidence_probs =
+        std::move(draft_output->draft_confidence_probs);
+  } else {
+    // Native fallback: the model returns logits, so sample the proposal here.
+    CHECK(draft_output->logits.defined())
+        << "DSpark draft forward must return logits.";
+    const int64_t num_rows = draft_output->logits.size(/*dim=*/0);
+    CHECK_EQ(num_rows % num_speculative_tokens, 0)
+        << "DSpark draft logits rows must be divisible by "
+           "num_speculative_tokens.";
+    CHECK_EQ(num_rows / num_speculative_tokens, batch_size)
+        << "DSpark draft logits batch must match the decode batch.";
+    torch::Tensor base_logits = draft_output->logits.view(
+        {batch_size, num_speculative_tokens, draft_output->logits.size(-1)});
+    torch::Tensor last_hidden;
+    if (want_confidence) {
+      if (draft_output->selected_hidden.defined() &&
+          draft_output->selected_hidden.size(0) == num_rows) {
+        last_hidden = draft_output->selected_hidden.view(
+            {batch_size,
+             num_speculative_tokens,
+             draft_output->selected_hidden.size(-1)});
+      } else {
+        LOG_FIRST_N(WARNING, 1)
+            << "DSpark: draft did not expose selected_hidden; ConfidenceHead "
+            << "disabled for adaptive pruning, using proposal probs.";
+      }
+    }
 
+    // H2D the sampling params on prepare_stream_ (overlapping the draft
+    // forward) instead of on compute_stream_ after the forward is submitted.
+    // Prepared path: skip the prepare_stream_ H2D here (its prepare_stream
+    // section has already been recorded and waited on by the caller); the
+    // params stay host-side, but after the index-tensor clearing below the
+    // .to() payload is scalars and empty tensors only, so the one
+    // compute-stream conversion is negligible.
+    StreamEventPtr sampling_params_ready;
+    if (!prepared) {
+      c10::StreamGuard prepare_guard = prepare_stream_->set_stream_guard();
+      // Store the converted params on processed_input so they outlive
+      // execute_draft_query: a local would be destroyed on return while
+      // compute_stream_ is still consuming them (non_blocking H2D).
+      processed_input.input_params.sampling->parameters =
+          query_sampling_params.to(draft_impl_->device(), torch::kFloat32);
+      // Record the H2D so compute_stream_ only consumes the params after the
+      // copy has completed (ordering across the two streams).
+      sampling_params_ready = prepare_stream_->record_event();
+      CHECK(sampling_params_ready != nullptr);
+    }
+
+    BlockSample sampled = [&]() {
+      c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+      // Wait for the prepare_stream_ H2D before consuming the params.
+      if (sampling_params_ready != nullptr) {
+        CHECK(compute_stream_->wait_event(sampling_params_ready));
+      }
+      torch::Tensor anchor_token_ids =
+          processed_input.token_ids.view({batch_size, num_speculative_tokens})
+              .select(1, 0)
+              .to(device_, torch::kLong);
+      // Drop the index tensors first: sample_block clears them in its own
+      // local copy anyway, so converting them here would just waste a
+      // blocking H2D on data that gets discarded.
+      processed_input.input_params.sampling->parameters.selected_token_idxes =
+          torch::Tensor();
+      processed_input.input_params.sampling->parameters.sample_idxes =
+          torch::Tensor();
+      SamplingParameters typed_params =
+          processed_input.input_params.sampling->parameters.to(
+              base_logits.device(), base_logits.scalar_type());
+      if (draft_sampling_mode_ == DraftSamplingMode::GREEDY) {
+        force_greedy_draft_sampling(typed_params);
+      }
+      return sample_block(
+          base_logits, last_hidden, anchor_token_ids, typed_params);
+    }();
+    draft_block.proposal = std::move(sampled.proposal);
+    draft_block.confidence_probs = std::move(sampled.confidence_probs);
+  }
+  draft_block.failed_request_ids = std::move(draft_output->failed_request_ids);
+  draft_block.unsafe_request_ids = std::move(draft_output->unsafe_request_ids);
+  draft_block.retained_inputs = take_retained_inputs(*draft_output);
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
               timer.elapsed_seconds());
   return draft_block;
+}
+
+bool DSparkWorkerImpl::can_prepare_without_compute_stream_wait(
+    const ForwardInput& input) const {
+  return can_prelaunch_draft_for_this_step(input);
+}
+
+bool DSparkWorkerImpl::can_prelaunch_draft_for_this_step(
+    const ForwardInput& input) const {
+  // Constraint masks never block prelaunch: the draft query clears the
+  // constraint bitmask (drafts sample unconstrained) and the verify rows are
+  // rebuilt from this step's fresh states, both inside prepare_query_inputs
+  // and the validate path.
+  if (!draft_prelaunch_enabled_for_init_ ||
+      input.input_params.meta.is_graph_warmup ||
+      !input.input_params.meta.batch_forward_type.is_decode() ||
+      input.input_params.meta.num_sequences <= 0 ||
+      input.input_params.embedding.embedding_ids.empty() ||
+      input.input_params.embedding.request_ids.size() !=
+          input.input_params.embedding.embedding_ids.size() ||
+      input.input_params.embedding.mtp_bootstrap_embeddings.defined()) {
+    return false;
+  }
+  const auto& block_copy = input.input_params.block_copy;
+  if (!block_copy.swap_blocks.empty() ||
+      (block_copy.src_block_indices.defined() &&
+       block_copy.src_block_indices.numel() > 0)) {
+    return false;
+  }
+  const auto& sampling = input.sampling_params;
+  return sampling.all_greedy_sample && !sampling.unique_token_ids.defined() &&
+         !sampling.frequency_penalties.defined() &&
+         !sampling.presence_penalties.defined() &&
+         !sampling.repetition_penalties.defined();
+}
+
+DFlashWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft_from_pending(
+    const ForwardInput& input,
+    const std::vector<int64_t>& rows) {
+  ForwardInput query;
+  prepare_query_inputs(input, query);
+  query.input_params.use_dflash_proposal_attention = true;
+  query.skip_sampling_for_logits_only = true;
+  query.return_selected_hidden = false;
+  ForwardInput prepared;
+  draft_impl_->prepare_work_before_execute_on_stream(
+      query, prepared, *prepare_stream_, true, false);
+  dflash_async::DraftCacheBlockTable block_table;
+  torch::Tensor row_indices;
+  torch::Tensor host_row_indices;
+  const bool block_parallel_rows =
+      draft_sas_mode_ == dflash_detail::DSparkSasMode::COMPATIBILITY;
+  {
+    c10::StreamGuard prepare_guard = prepare_stream_->set_stream_guard();
+    // A block-parallel proposal exports one metadata row per query token.
+    // Device preparation consumes one ring table per logical sequence.
+    std::vector<torch::Tensor> tables =
+        prepared.input_params.multi_block_tables;
+    if (block_parallel_rows) {
+      const int32_t width = options_.num_speculative_tokens();
+      for (torch::Tensor& table : tables) {
+        table = table.slice(/*dim=*/0, /*start=*/0, table.size(0), width);
+      }
+    }
+    block_table = dflash_async::prepare_draft_cache_block_table(
+        prepared.input_params.attention.device.block_tables,
+        tables,
+        input.input_params.meta.num_sequences,
+        device_);
+    if (block_parallel_rows) {
+      // Reuse the staged SWA table for Python graph refresh. A CPU table
+      // would introduce a blocking H2D copy on the compute stream while
+      // submitting the proposal, serializing it behind the target verify.
+      CHECK(!prepared.input_params.multi_block_tables.empty());
+      prepared.input_params.multi_block_tables.front() =
+          block_table.blocks.repeat_interleave(
+              options_.num_speculative_tokens(),
+              /*dim=*/0);
+    }
+    host_row_indices = torch::empty(
+        {static_cast<int64_t>(rows.size())},
+        torch::TensorOptions().dtype(torch::kLong).pinned_memory(true));
+    std::copy(rows.begin(), rows.end(), host_row_indices.data_ptr<int64_t>());
+    row_indices = host_row_indices.to(device_, torch::kLong, true);
+    prepared.metadata_ready_event = prepare_stream_->record_event();
+  }
+  CHECK(prepared.metadata_ready_event != nullptr);
+  c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
+  CHECK(compute_stream_->wait_event(prepared.metadata_ready_event));
+  torch::Tensor accepted =
+      pending_context_->accepted_device.index_select(0, row_indices);
+  torch::Tensor base_positions =
+      pending_context_->base_positions.index_select(0, row_indices);
+  dflash_async::NextDraftInputs next =
+      dflash_async::prepare_next_draft(accepted,
+                                       base_positions,
+                                       block_table,
+                                       mask_token_id_,
+                                       options_.block_size(),
+                                       options_.num_speculative_tokens());
+  prepared.token_ids.copy_(next.query_tokens);
+  prepared.positions.copy_(next.query_positions);
+  prepared.input_params.attention.device.new_cache_slots.copy_(
+      next.query_slots);
+  if (block_parallel_rows) {
+    // Match build_query_rows: every query row sees the whole block.
+    prepared.input_params.attention.device.kv_seq_lens.copy_(
+        next.kv_lengths.repeat_interleave(options_.num_speculative_tokens()));
+  } else {
+    prepared.input_params.attention.device.kv_seq_lens.copy_(next.kv_lengths);
+  }
+  prepared.input_params.attn_metadata.reset();
+  prepared.metadata_ready_event.reset();
+  prepared.device_tensors_ready = true;
+  DraftBlock block = execute_draft_query(input, std::move(prepared), true);
+  block.retained_tensors.reserve(block.retained_tensors.size() + 8);
+  block.retained_tensors.emplace_back(std::move(block_table.blocks));
+  block.retained_tensors.emplace_back(std::move(row_indices));
+  block.retained_tensors.emplace_back(std::move(host_row_indices));
+  block.retained_tensors.emplace_back(std::move(accepted));
+  block.retained_tensors.emplace_back(std::move(base_positions));
+  block.retained_tensors.emplace_back(std::move(next.anchor_tokens));
+  block.retained_tensors.emplace_back(pending_context_->accepted_device);
+  block.retained_tensors.emplace_back(pending_context_->base_positions);
+  VLOG(1) << "DSpark step-local draft submitted: batch_id="
+          << input.input_params.meta.batch_id << ", sequences=" << rows.size();
+  return block;
+}
+
+std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
+    const ForwardInput& input) {
+  commit_pending_context();
+  std::optional<ForwardOutput> output = DFlashWorkerImpl::step_prefill(input);
+  consumed_context_tensors_.clear();
+  return output;
+}
+
+std::optional<ForwardOutput> DSparkWorkerImpl::step_empty(
+    const ForwardInput& input) {
+  commit_pending_context();
+  if (!input.input_params.meta.batch_forward_type.is_decode()) {
+    return DFlashWorkerImpl::step_empty(input);
+  }
+  ForwardInput empty_input = input;
+  empty_input.input_params.use_dflash_proposal_attention = true;
+  ModelSamplingInput sampling;
+  force_greedy_draft_sampling(sampling.parameters);
+  empty_input.input_params.sampling = std::move(sampling);
+  return DFlashWorkerImpl::step_empty(empty_input);
 }
 
 DSparkWorkerImpl::BlockSample DSparkWorkerImpl::sample_block(

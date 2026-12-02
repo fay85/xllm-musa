@@ -19,8 +19,11 @@ limitations under the License.
 #include <pybind11/eval.h>
 
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "core/framework/config/eplb_config.h"
 #include "core/framework/kv_cache/kv_cache.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_input_params.h"
@@ -28,6 +31,8 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/quant_args.h"
+#include "core/util/scope_guard.h"
+#include "models/py_model_helper.h"
 
 namespace py = pybind11;
 
@@ -36,11 +41,6 @@ namespace {
 
 constexpr const char* kBridgeTestModelType = "py_causal_lm_bridge_test";
 constexpr const char* kBridgeTestModule = "xllm_py_causal_lm_bridge_test";
-// Model type whose name makes PyCausalLM take the deepseek_v4/v41 path. That
-// path skips the TP/CP/DCP process-group init, so the config dict can be
-// inspected with a live DCP (KV-split) size and no rendezvous.
-constexpr const char* kDcpBridgeTestModelType = "deepseek_v41";
-
 void register_bridge_test_model() {
   py::module_ module_type = py::module_::import("types");
   py::object module = module_type.attr("ModuleType")(kBridgeTestModule);
@@ -179,7 +179,10 @@ TEST(PyCausalLMContextKVBridgeTest, PassesSwaCacheAsSixthPythonSlot) {
   py::list python_caches = model.python_model().attr("last_caches");
   ASSERT_EQ(py::len(python_caches), 1);
   py::tuple layer_cache = python_caches[0].cast<py::tuple>();
-  ASSERT_EQ(py::len(layer_cache), 6);
+  // The C++ executor emits the full 12-slot LayerCache tuple (see
+  // xllm/python/attention/backend.py::_LAYER_CACHE_SLOTS); the SWA pool is the
+  // sixth slot (index 5).
+  ASSERT_EQ(py::len(layer_cache), 12);
   py::object bridged_swa = model.python_model().attr("last_swa");
   EXPECT_TRUE(bridged_swa.is(layer_cache[5]));
   EXPECT_EQ(
@@ -187,43 +190,86 @@ TEST(PyCausalLMContextKVBridgeTest, PassesSwaCacheAsSixthPythonSlot) {
       reinterpret_cast<std::uintptr_t>(cache_tensors.swa_cache.data_ptr()));
 }
 
-TEST(PyCausalLMDcpBridgeTest, ForwardsEffectiveDcpSizeIntoConfigDict) {
+#if defined(USE_NPU)
+TEST(PyCausalLMMtpConfigTest, ForwardsGlmDraftEpDegreeWithoutTargetEplb) {
+  auto& eplb_config = EPLBConfig::get_instance();
+  const int32_t previous_degree = eplb_config.expert_parallel_degree();
+  const bool previous_eplb = eplb_config.enable_eplb();
+  const ScopeGuard config_guard(
+      [&eplb_config, previous_degree, previous_eplb]() {
+        eplb_config.expert_parallel_degree(previous_degree)
+            .enable_eplb(previous_eplb);
+      });
+  eplb_config.expert_parallel_degree(2).enable_eplb(false);
+
+  ensure_python_interpreter();
   py::gil_scoped_acquire gil;
   register_bridge_test_model();
-  // Only the deepseek_v4/41 model names make PyCausalLM skip the TP/CP/DCP
-  // process-group init, so the config dict is reachable here without a
-  // rendezvous. Those names are builtin registry keys and the registry has no
-  // public unregister, so snapshot the existing entry and restore it once the
-  // model is built: the test class must not leak into later registry lookups.
-  py::module_ registry = py::module_::import("xllm.python.registry");
-  py::object registry_table = registry.attr("_REGISTRY");
-  py::object saved_registration =
-      registry_table.attr("get")(kDcpBridgeTestModelType);
-  ASSERT_FALSE(saved_registration.is_none());
-  py::object bridge_cls =
-      registry.attr("get_model_class")(kBridgeTestModelType);
-  registry.attr("register_model")(kDcpBridgeTestModelType)(bridge_cls);
+  py::object model_patch =
+      py::module_::import("unittest.mock")
+          .attr("patch")(
+              "xllm.python.registry.get_model_class",
+              py::arg("return_value") = py::module_::import(kBridgeTestModule)
+                                            .attr("BridgeTestModel"));
+  model_patch.attr("__enter__")();
+  const ScopeGuard patch_guard([model_patch]() {
+    model_patch.attr("__exit__")(py::none(), py::none(), py::none());
+  });
 
+  ProcessGroup process_group(
+      /*rank=*/0, /*world_size=*/1, torch::Device(torch::kCPU));
+  ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/1, &process_group);
+  parallel_args.tp_group_ = &process_group;
+  parallel_args.moe_tp_group_ = &process_group;
+  parallel_args.python_rendezvous_host_ = "127.0.0.1";
+  parallel_args.python_rendezvous_port_ = 1;
+  ModelArgs model_args;
+  model_args.model_type("glm_moe_dsa_mtp");
+  ModelContext context(
+      parallel_args,
+      model_args,
+      QuantArgs(),
+      torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32),
+      /*context=*/nullptr);
+  PyCausalLM model(context, /*is_vlm=*/false);
+  const py::dict config = model.config_dict();
+  EXPECT_EQ(config["expert_parallel_degree"].cast<int32_t>(), 2);
+  EXPECT_FALSE(config["enable_eplb"].cast<bool>());
+}
+#endif
+
+TEST(PyCausalLMTpBridgeTest, InitializesPythonTpWithinEachDpReplica) {
+  py::gil_scoped_acquire gil;
+  register_bridge_test_model();
+  py::object init_patch =
+      py::module_::import("unittest.mock")
+          .attr("patch")("xllm.python.distributed.init_process_group");
+  py::object init_mock = init_patch.attr("__enter__")();
+  py::dict config;
   try {
-    ProcessGroup process_group(/*rank=*/0,
-                               /*world_size=*/2,
-                               torch::Device(torch::kCPU));
-    ParallelArgs parallel_args(/*rank=*/0,
-                               /*world_size=*/2,
-                               &process_group);
-    parallel_args.tp_group_ = &process_group;
-    parallel_args.moe_tp_group_ = &process_group;
+    ProcessGroup world_group(/*rank=*/3,
+                             /*world_size=*/4,
+                             torch::Device(torch::kCPU));
+    ProcessGroup dp_group(/*rank=*/1,
+                          /*world_size=*/2,
+                          torch::Device(torch::kCPU));
+    ProcessGroup tp_group(/*rank=*/1,
+                          /*world_size=*/2,
+                          torch::Device(torch::kCPU));
+    ProcessGroup moe_tp_group(/*rank=*/0,
+                              /*world_size=*/1,
+                              torch::Device(torch::kCPU));
+    ParallelArgs parallel_args(/*rank=*/3, /*world_size=*/4, &world_group);
+    parallel_args.tp_size(2).dp_size(2);
+    parallel_args.tp_group_ = &tp_group;
+    parallel_args.dp_local_process_group_ = &dp_group;
+    parallel_args.moe_tp_group_ = &moe_tp_group;
     parallel_args.python_rendezvous_host_ = "127.0.0.1";
     parallel_args.python_rendezvous_port_ = 1;
-    // Effective DCP (KV-split) size of 2: the engram config gate on the Python
-    // side rejects DCP>1, and the C++ bridge must forward this real value
-    // instead of a hardcoded 1 so that gate can actually fire. The world size
-    // must cover the split (ParallelArgs::kv_split_rank asserts kv <=
-    // world/dp).
-    parallel_args.kv_split_size(/*value=*/2);
 
     ModelArgs model_args;
-    model_args.model_type(kDcpBridgeTestModelType);
+    model_args.model_type(kBridgeTestModelType);
     ModelContext context(
         parallel_args,
         model_args,
@@ -231,24 +277,39 @@ TEST(PyCausalLMDcpBridgeTest, ForwardsEffectiveDcpSizeIntoConfigDict) {
         torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32),
         /*context=*/nullptr);
     PyCausalLM model(context, /*is_vlm=*/false);
-    EXPECT_EQ(model.kv_split_size(), 2);
-
-    // Class resolution is done; put the builtin entry back.
-    registry_table.attr("__setitem__")(kDcpBridgeTestModelType,
-                                       saved_registration);
-
-    py::dict config = model.config_dict();
-    ASSERT_TRUE(config.contains("dcp_size"));
-    EXPECT_EQ(config["dcp_size"].cast<int64_t>(), 2);
+    config = model.config_dict();
   } catch (...) {
-    // If the constructor (or a later call) throws before the builtin entry is
-    // restored, put the snapshot back so the stub cannot leak into later
-    // registry lookups, then rethrow. Restore the saved snapshot itself, not a
-    // re-registration, to keep the builtin metadata-builder intact.
-    registry_table.attr("__setitem__")(kDcpBridgeTestModelType,
-                                       saved_registration);
+    init_patch.attr("__exit__")(py::none(), py::none(), py::none());
     throw;
   }
+  init_patch.attr("__exit__")(py::none(), py::none(), py::none());
+
+  EXPECT_EQ(config["tp_size"].cast<int32_t>(), 2);
+  EXPECT_EQ(config["tp_rank"].cast<int32_t>(), 1);
+  EXPECT_EQ(config["dp_size"].cast<int32_t>(), 2);
+  py::list calls = init_mock.attr("call_args_list");
+  ASSERT_EQ(py::len(calls), 2);
+  py::tuple tp_args = calls[0].attr("args").cast<py::tuple>();
+  EXPECT_EQ(tp_args[0].cast<std::string>(), "tp");
+  EXPECT_EQ(tp_args[3].cast<int32_t>(), 1);
+  EXPECT_EQ(tp_args[4].cast<int32_t>(), 2);
+  EXPECT_EQ(tp_args[6].cast<int32_t>(), 3);
+  EXPECT_EQ(tp_args[7].cast<int32_t>(), 4);
+  EXPECT_EQ(tp_args[8].cast<int32_t>(), 1);
+}
+
+TEST(PyCausalLMTpBridgeTest, RejectsMissingBackboneTpAtInitialization) {
+  ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/2, /*process_group=*/nullptr);
+  parallel_args.tp_size(2);
+  ModelContext context(
+      parallel_args,
+      ModelArgs(),
+      QuantArgs(),
+      torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32),
+      /*context=*/nullptr);
+
+  EXPECT_THROW(PyCausalLM(context, /*is_vlm=*/false), std::invalid_argument);
 }
 
 }  // namespace
