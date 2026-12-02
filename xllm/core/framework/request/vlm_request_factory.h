@@ -37,6 +37,7 @@ limitations under the License.
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
 #include "xllm/processors/multimodal_processor.h"
+#include "xllm/processors/processor_cache.h"
 
 namespace xllm {
 
@@ -112,6 +113,11 @@ class VLMRequestFactory final {
   const ModelArgs* model_args_ = nullptr;
   const Options* options_ = nullptr;
   RateLimiter* rate_limiter_ = nullptr;
+  // Caches processed MMDataItem (whose schedule_data.key is XXH3(raw_bytes))
+  // keyed by XXH3(base64 data URL) so repeat images skip Base64Decode +
+  // cv::imdecode + ImageProcessor entirely while keeping cross-format KV/ViT
+  // cache keys identical.
+  std::unique_ptr<ProcessorCache> dataurl_cache_;
 };
 
 }  // namespace xllm

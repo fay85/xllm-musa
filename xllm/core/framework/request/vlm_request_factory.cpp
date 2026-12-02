@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/util/hash_util.h"
 #include "framework/multimodal/mm_batch_data.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "util/scope_guard.h"
@@ -127,6 +128,10 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(model_args_ != nullptr);
   CHECK(options_ != nullptr);
   CHECK(rate_limiter_ != nullptr);
+  if (options_->max_processor_cache_items() > 0) {
+    dataurl_cache_ =
+        std::make_unique<ProcessorCache>(options_->max_processor_cache_items());
+  }
 }
 
 Status VLMRequestFactory::preprocess(PreparedMultimodalInput& input) const {
@@ -149,6 +154,127 @@ Status VLMRequestFactory::process_media(const std::vector<Message>& messages,
                                         BinaryPayload payload,
                                         MMData& mm_data) const {
   static MMInputTransfer mm_input_transfer;
+  auto is_cacheable_base64_image = [](const MMContent& content) {
+    if ((content.type != "image" && content.type != "image_url") ||
+        content.binary.has_value()) {
+      return false;
+    }
+    const std::string& url = content.image_url.url;
+    return url.compare(0, 10, "data:image") == 0 &&
+           url.find(";base64,") != std::string::npos;
+  };
+
+  if (dataurl_cache_ != nullptr) {
+    struct MissSlot {
+      size_t flat_idx = 0;
+      std::optional<XXH3Key> url_key;
+    };
+    std::vector<std::optional<MMDataItem>> hits;
+    std::vector<MissSlot> miss_slots;
+    MMContentVec miss_mmc;
+    size_t total_mm_items = 0;
+
+    Timer transfer_timer;
+    for (const auto& message : messages) {
+      const auto* mmc = std::get_if<MMContentVec>(&message.content);
+      if (mmc == nullptr) {
+        continue;
+      }
+      for (const auto& item : *mmc) {
+        if (item.type == "text") {
+          continue;
+        }
+        const size_t flat_idx = total_mm_items++;
+        if (is_cacheable_base64_image(item)) {
+          const XXH3Key url_key = hash_string(item.image_url.url);
+          std::optional<MMDataItem> cached = dataurl_cache_->lookup(url_key);
+          if (cached.has_value()) {
+            hits.emplace_back(std::move(cached));
+            continue;
+          }
+          hits.emplace_back(std::nullopt);
+          miss_slots.emplace_back(MissSlot{flat_idx, url_key});
+          miss_mmc.emplace_back(item);
+        } else {
+          hits.emplace_back(std::nullopt);
+          miss_slots.emplace_back(MissSlot{flat_idx, std::nullopt});
+          miss_mmc.emplace_back(item);
+        }
+      }
+    }
+
+    if (total_mm_items == 0) {
+      return {};
+    }
+
+    if (!miss_mmc.empty()) {
+      std::vector<Message> miss_messages;
+      miss_messages.emplace_back("user", std::move(miss_mmc));
+      MMInput mm_inputs(std::move(payload));
+      const MMErrCode code = mm_input_transfer.trans(miss_messages, mm_inputs);
+      HISTOGRAM_OBSERVE(
+          mm_transfer_latency_milliseconds,
+          static_cast<int64_t>(transfer_timer.elapsed_milliseconds()));
+      MULTI_COUNTER_ADD(mm_input_stage_failures_total,
+                        "transfer",
+                        code == MMErrCode::SUCCESS ? 0 : 1);
+      if (code != MMErrCode::SUCCESS) {
+        const std::string error_message = MMErrToString(code);
+        LOG(ERROR) << error_message;
+        return {StatusCode::INVALID_ARGUMENT, error_message};
+      }
+      if (!mm_inputs.empty()) {
+        Timer processor_timer;
+        MMData miss_data;
+        const bool ok = processor_->process_multimodal(mm_inputs, miss_data);
+        HISTOGRAM_OBSERVE(
+            mm_processor_latency_milliseconds,
+            static_cast<int64_t>(processor_timer.elapsed_milliseconds()));
+        MULTI_COUNTER_ADD(
+            mm_input_stage_failures_total, "processor", ok ? 0 : 1);
+        if (!ok) {
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Failed to process multimodal input."};
+        }
+        if (miss_data.hold<MMItemVec>() &&
+            miss_data.items<MMItemVec>().size() == miss_slots.size()) {
+          auto& produced_items = miss_data.items<MMItemVec>();
+          for (size_t i = 0; i < miss_slots.size(); ++i) {
+            if (miss_slots[i].url_key.has_value() &&
+                !produced_items[i].is_embedded()) {
+              dataurl_cache_->insert(*miss_slots[i].url_key, produced_items[i]);
+            }
+            hits[miss_slots[i].flat_idx] = std::move(produced_items[i]);
+          }
+        } else if (miss_slots.size() == total_mm_items) {
+          mm_data = std::move(miss_data);
+          return {};
+        } else {
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Multimodal processor returned mismatched item count."};
+        }
+      }
+    } else {
+      HISTOGRAM_OBSERVE(
+          mm_transfer_latency_milliseconds,
+          static_cast<int64_t>(transfer_timer.elapsed_milliseconds()));
+      MULTI_COUNTER_ADD(mm_input_stage_failures_total, "transfer", 0);
+      HISTOGRAM_OBSERVE(mm_processor_latency_milliseconds, 0);
+      MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", 0);
+    }
+
+    uint32_t full_type = MMType::NONE;
+    MMItemVec full_items;
+    full_items.reserve(total_mm_items);
+    for (auto& hit : hits) {
+      CHECK(hit.has_value());
+      full_type |= hit->type();
+      full_items.emplace_back(std::move(*hit));
+    }
+    mm_data.set(full_type, std::move(full_items));
+    return {};
+  }
+
   const bool has_mm_content =
       std::any_of(messages.begin(), messages.end(), [](const Message& message) {
         return message.has_mm_content();

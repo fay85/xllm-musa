@@ -54,19 +54,89 @@ MMInputTransfer::~MMInputTransfer() {}
 MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
                                  MMInput& inputs) {
   inputs.clear();
-  std::vector<MMInputItem> ins;
+  // Flatten non-text media items across all messages so multi-turn prompts
+  // (e.g. 1 image/turn across 6-13 turns) decode in parallel in a single
+  // ThreadPool batch instead of serializing one turn at a time.
+  struct FlatTask {
+    const MMContent* content = nullptr;
+    size_t input_index = 0;
+  };
+  size_t total_mm = 0;
+  for (const auto& message : messages) {
+    const auto* mmc = std::get_if<MMContentVec>(&message.content);
+    if (mmc == nullptr) {
+      continue;
+    }
+    for (const auto& item : *mmc) {
+      if (item.type != "text") {
+        ++total_mm;
+      }
+    }
+  }
+  if (total_mm == 0) {
+    return MMErrCode::SUCCESS;
+  }
 
-  for (size_t idx = 0; idx < messages.size(); ++idx) {
-    const auto& message = messages[idx];
-    const auto& mmc = std::get<MMContentVec>(message.content);
+  std::vector<MMInputItem> ins(total_mm);
+  std::vector<FlatTask> tasks;
+  tasks.reserve(total_mm);
+  size_t out_idx = 0;
+  for (const auto& message : messages) {
+    const auto* mmc = std::get_if<MMContentVec>(&message.content);
+    if (mmc == nullptr) {
+      continue;
+    }
+    for (const auto& item : *mmc) {
+      if (item.type == "text") {
+        continue;
+      }
+      const std::string& type = item.type;
+      if (type == "image" || type == "image_url" || type == "video" ||
+          type == "video_url" || type == "audio" || type == "audio_url") {
+        tasks.emplace_back(FlatTask{&item, out_idx});
+      } else {
+        MMErrCode code = process_item(item, ins[out_idx], inputs.payload());
+        if (code != MMErrCode::SUCCESS) {
+          return code;
+        }
+      }
+      ++out_idx;
+    }
+  }
 
-    MMErrCode code = this->trans_parallel(mmc, ins, inputs.payload());
+  if (tasks.size() == 1) {
+    MMErrCode code =
+        process_item(*tasks[0].content, ins[tasks[0].input_index], inputs.payload());
     if (code != MMErrCode::SUCCESS) {
       return code;
     }
-
-    inputs.insert(ins);
+  } else if (!tasks.empty()) {
+    std::atomic<MMErrCode> error{MMErrCode::SUCCESS};
+    BlockingCounter counter(static_cast<int32_t>(tasks.size()));
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      threadpool_->schedule([&, i]() {
+        if (error.load() == MMErrCode::SUCCESS) {
+          const FlatTask& t = tasks[i];
+          MMErrCode code =
+              process_item(*t.content, ins[t.input_index], inputs.payload());
+          if (code != MMErrCode::SUCCESS) {
+            LOG(ERROR) << "process failed at input index " << t.input_index
+                       << ", type=" << t.content->type;
+            MMErrCode expected = MMErrCode::SUCCESS;
+            error.compare_exchange_strong(expected, code);
+          }
+        }
+        counter.decrement_count();
+      });
+    }
+    counter.wait();
+    const MMErrCode err = error.load();
+    if (err != MMErrCode::SUCCESS) {
+      return err;
+    }
   }
+
+  inputs.insert(ins);
   return MMErrCode::SUCCESS;
 }
 

@@ -80,7 +80,7 @@ class MultimodalConfig final {
 
   PROPERTY(int64_t, max_encoder_cache_size) = 4096;
 
-  PROPERTY(int64_t, max_processor_cache_items) = 256;
+  PROPERTY(int64_t, max_processor_cache_items) = 2048;
 
   PROPERTY(bool, enable_return_mm_full_embeddings) = false;
 
