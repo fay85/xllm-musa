@@ -33,7 +33,7 @@ DEFINE_bool(enable_return_embedding_modality_tags,
             "full multimodal embedding outputs.");
 
 DEFINE_int32(limit_image_per_prompt,
-             8,
+             64,
              "Maximum number of image per prompt. Only applicable for "
              "multimodal models.");
 
@@ -71,9 +71,9 @@ DEFINE_int32(
     "visual attention chunking.");
 
 DEFINE_int64(max_encoder_cache_size,
-             2048,
+             4096,
              "Max gpu/npu memory size in MB for encoder cache per worker. "
-             "Default is 2048 MB; set to 0 to disable encoder cache.");
+             "Default is 4096 MB; set to 0 to disable encoder cache.");
 
 DEFINE_int64(max_processor_cache_items,
              2048,

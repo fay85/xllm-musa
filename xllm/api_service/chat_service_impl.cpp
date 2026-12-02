@@ -494,9 +494,9 @@ std::vector<Message> chat_messages_from_proto(const proto::ChatRequest& request,
   for (const auto& message : request.messages()) {
     if (mode == ServingMode::VLM) {
       MMContentVec contents;
-      contents.reserve(1);
-      contents.emplace_back(/*type=*/"text", message.content());
-      messages.emplace_back(message.role(), contents);
+      mm_service_utils::append_text_and_inline_images(message.content(),
+                                                      contents);
+      messages.emplace_back(message.role(), std::move(contents));
     } else {
       messages.emplace_back(message.role(), message.content());
     }
@@ -954,8 +954,25 @@ void MMChatServiceImpl::process_async_rpc_impl(
   }
   ScopeGuard rate_limit_guard(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
+  std::vector<Message> messages =
+      chat_messages_from_proto(*request, /*mode=*/ServingMode::VLM);
+  bool has_inline_mm = false;
+  for (auto& msg : messages) {
+    if (msg.has_mm_content()) {
+      has_inline_mm = true;
+      if (msg.calc_count("image_url") > master_->get_image_limit()) {
+        callback({{StatusCode::INVALID_ARGUMENT,
+                   "Number of images in a single message exceeds the allowed "
+                   "image limit."},
+                  request->service_request_id(),
+                  request->source_xservice_addr()});
+        return;
+      }
+    }
+  }
   RequestParams request_params(*request, "", "");
-  if (!request->has_multimodal_prompt() && request->token_ids_size() > 0) {
+  if (!request->has_multimodal_prompt() && !has_inline_mm &&
+      request->token_ids_size() > 0) {
     request_params.prompt_tokens.emplace(request->token_ids().begin(),
                                          request->token_ids().end());
   }
@@ -968,8 +985,6 @@ void MMChatServiceImpl::process_async_rpc_impl(
   }
   request_params.timing = std::make_shared<RequestTiming>();
   request_params.timing->record_arrival(arrival_time);
-  std::vector<Message> messages =
-      chat_messages_from_proto(*request, /*mode=*/ServingMode::VLM);
   rate_limit_guard.dismiss();
   master_->handle_request(std::move(messages),
                           std::move(request_params),

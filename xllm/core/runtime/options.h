@@ -64,7 +64,7 @@ struct Options {
   PROPERTY(bool, enable_prefix_cache) = true;
 
   // maximum encoder cache size in MB (0 disables encoder cache)
-  PROPERTY(int64_t, max_encoder_cache_size) = 2048;
+  PROPERTY(int64_t, max_encoder_cache_size) = 4096;
 
   // maximum processor cache item count (default 2048; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 2048;

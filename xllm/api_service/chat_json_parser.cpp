@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <nlohmann/json.hpp>
+#include <string_view>
 
 #include "core/framework/chat_template/tool_call_arguments.h"
 
@@ -116,12 +117,103 @@ std::pair<Status, std::string> VlmChatJsonParser::preprocess(
             ""};
       }
       if (msg.contains("content") && msg["content"].is_string()) {
+        const std::string& raw = msg["content"].get_ref<const std::string&>();
         nlohmann::json content = nlohmann::json::array();
-        content.push_back(
-            {{"type", "text"},
-             {"text", msg["content"].get_ref<const std::string&>()}});
+        static constexpr std::string_view kOpenTag = "<img>";
+        static constexpr std::string_view kCloseTag = "</img>";
+        size_t pos = 0;
+        while (pos < raw.size()) {
+          const size_t open = raw.find(kOpenTag, pos);
+          if (open == std::string::npos) {
+            break;
+          }
+          const size_t uri_start = open + kOpenTag.size();
+          const size_t close = raw.find(kCloseTag, uri_start);
+          if (close == std::string::npos) {
+            break;
+          }
+          const std::string_view uri(raw.data() + uri_start, close - uri_start);
+          if (uri.empty() || uri.find('<') != std::string_view::npos ||
+              uri.find('>') != std::string_view::npos) {
+            content.push_back(
+                {{"type", "text"}, {"text", raw.substr(pos, uri_start - pos)}});
+            pos = uri_start;
+            continue;
+          }
+          if (open > pos) {
+            content.push_back(
+                {{"type", "text"}, {"text", raw.substr(pos, open - pos)}});
+          }
+          content.push_back(
+              {{"type", "image_url"},
+               {"image_url", {{"url", std::string(uri)}}}});
+          pos = close + kCloseTag.size();
+        }
+        if (pos < raw.size() || content.empty()) {
+          content.push_back({{"type", "text"}, {"text", raw.substr(pos)}});
+        }
         msg["content"] = std::move(content);
         modified = true;
+      } else if (msg.contains("content") && msg["content"].is_array()) {
+        static constexpr std::string_view kOpenTag = "<img>";
+        static constexpr std::string_view kCloseTag = "</img>";
+        bool array_modified = false;
+        nlohmann::json expanded = nlohmann::json::array();
+        for (auto& part : msg["content"]) {
+          if (part.is_object() && part.value("type", "") == "text" &&
+              part.contains("text") && part["text"].is_string()) {
+            const std::string& raw = part["text"].get_ref<const std::string&>();
+            if (raw.find(kOpenTag) != std::string::npos &&
+                raw.find(kCloseTag) != std::string::npos) {
+              size_t pos = 0;
+              bool part_emitted = false;
+              while (pos < raw.size()) {
+                const size_t open = raw.find(kOpenTag, pos);
+                if (open == std::string::npos) {
+                  break;
+                }
+                const size_t uri_start = open + kOpenTag.size();
+                const size_t close = raw.find(kCloseTag, uri_start);
+                if (close == std::string::npos) {
+                  break;
+                }
+                const std::string_view uri(raw.data() + uri_start,
+                                           close - uri_start);
+                if (uri.empty() || uri.find('<') != std::string_view::npos ||
+                    uri.find('>') != std::string_view::npos) {
+                  expanded.push_back(
+                      {{"type", "text"},
+                       {"text", raw.substr(pos, uri_start - pos)}});
+                  part_emitted = true;
+                  pos = uri_start;
+                  continue;
+                }
+                if (open > pos) {
+                  expanded.push_back(
+                      {{"type", "text"},
+                       {"text", raw.substr(pos, open - pos)}});
+                  part_emitted = true;
+                }
+                expanded.push_back(
+                    {{"type", "image_url"},
+                     {"image_url", {{"url", std::string(uri)}}}});
+                part_emitted = true;
+                array_modified = true;
+                pos = close + kCloseTag.size();
+              }
+              if (pos < raw.size() || !part_emitted) {
+                expanded.push_back(
+                    {{"type", "text"}, {"text", raw.substr(pos)}});
+              }
+              continue;
+            }
+          }
+          expanded.push_back(std::move(part));
+        }
+        if (array_modified) {
+          msg["content"] = std::move(expanded);
+          modified = true;
+        }
       }
     }
 

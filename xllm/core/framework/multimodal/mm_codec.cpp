@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <string_view>
 
 extern "C" {
@@ -723,6 +724,13 @@ class MemoryAudioReader : public MemoryMediaReader {
 bool OpenCVImageDecoder::decode(std::string_view raw_data,
                                 torch::Tensor& t,
                                 bool preserve_alpha) {
+  static std::once_flag opencv_threads_init_once;
+  std::call_once(opencv_threads_init_once, []() {
+    // MMInputTransfer already parallelizes across images with its own
+    // ThreadPool; keep per-image OpenCV calls single-threaded to prevent
+    // nested thread-pool explosion and CPU oversubscription.
+    cv::setNumThreads(1);
+  });
   if (raw_data.empty() ||
       raw_data.size() >
           static_cast<size_t>(std::numeric_limits<int32_t>::max())) {

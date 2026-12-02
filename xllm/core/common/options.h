@@ -51,7 +51,7 @@ class Options {
   PROPERTY(bool, use_cpp_chat_template) = true;
 
   // max image num per prompt, default 8
-  PROPERTY(int32_t, limit_image_per_prompt) = 8;
+  PROPERTY(int32_t, limit_image_per_prompt) = 64;
 
   // block size, default 128
   PROPERTY(int32_t, block_size) = 128;
@@ -66,7 +66,7 @@ class Options {
   PROPERTY(bool, enable_prefix_cache) = true;
 
   // maximum encoder cache size in MB (0 disables encoder cache)
-  PROPERTY(int64_t, max_encoder_cache_size) = 2048;
+  PROPERTY(int64_t, max_encoder_cache_size) = 4096;
 
   // maximum processor cache item count (default 2048; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 2048;

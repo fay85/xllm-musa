@@ -85,6 +85,47 @@ auto* initialize_generation_response(Response& response,
   return response.mutable_output();
 }
 
+inline void append_text_and_inline_images(std::string_view text,
+                                          MMContentVec& out) {
+  static constexpr std::string_view kOpenTag = "<img>";
+  static constexpr std::string_view kCloseTag = "</img>";
+  size_t pos = 0;
+  bool emitted = false;
+  while (pos < text.size()) {
+    const size_t open = text.find(kOpenTag, pos);
+    if (open == std::string_view::npos) {
+      break;
+    }
+    const size_t uri_start = open + kOpenTag.size();
+    const size_t close = text.find(kCloseTag, uri_start);
+    if (close == std::string_view::npos) {
+      break;
+    }
+    const std::string_view uri = text.substr(uri_start, close - uri_start);
+    if (uri.empty() || uri.find('<') != std::string_view::npos ||
+        uri.find('>') != std::string_view::npos) {
+      // Malformed or nested tag; treat as plain text up through open tag.
+      out.emplace_back("text",
+                       std::string(text.substr(pos, uri_start - pos)));
+      emitted = true;
+      pos = uri_start;
+      continue;
+    }
+    if (open > pos) {
+      out.emplace_back("text", std::string(text.substr(pos, open - pos)));
+      emitted = true;
+    }
+    ImageURL image_url;
+    image_url.url = std::string(uri);
+    out.emplace_back("image_url", std::move(image_url));
+    emitted = true;
+    pos = close + kCloseTag.size();
+  }
+  if (pos < text.size() || !emitted) {
+    out.emplace_back("text", std::string(text.substr(pos)));
+  }
+}
+
 inline Status build_messages(const google::protobuf::RepeatedPtrField<
                                  xllm::proto::MMChatMessage>& req_messages,
                              std::vector<Message>& out_messages,
@@ -98,7 +139,7 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
     contents.reserve(req_message.content_size());
     for (const auto& item : req_message.content()) {
       if (item.type() == "text") {
-        contents.emplace_back(item.type(), item.text());
+        append_text_and_inline_images(item.text(), contents);
 
       } else if (item.type() == "image_url") {
         ImageURL image_url;

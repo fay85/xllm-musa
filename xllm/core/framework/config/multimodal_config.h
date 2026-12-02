@@ -66,7 +66,7 @@ class MultimodalConfig final {
 
   PROPERTY(bool, enable_return_embedding_modality_tags) = false;
 
-  PROPERTY(int32_t, limit_image_per_prompt) = 8;
+  PROPERTY(int32_t, limit_image_per_prompt) = 64;
 
   PROPERTY(std::string, mm_args) = "{}";
 
@@ -78,7 +78,7 @@ class MultimodalConfig final {
 
   PROPERTY(int32_t, max_vit_attention_units_per_chunk) = 0;
 
-  PROPERTY(int64_t, max_encoder_cache_size) = 0;
+  PROPERTY(int64_t, max_encoder_cache_size) = 4096;
 
   PROPERTY(int64_t, max_processor_cache_items) = 256;
 
