@@ -724,29 +724,32 @@ __global__ void ragged_pack_tokens(const Input* input,
                                     int first,
                                     float scale) {
   const int token = blockIdx.x;
-  __shared__ int s_slot;
-  for (int k = 0; k < topk; ++k) {
-    const int route = token * topk + k;
-    if (threadIdx.x == 0) {
-      const int local = links[route];
-      const int slot =
-          local < 0 ? -1 : offsets[ids[route] - first] + local;
-      links[route] = slot;
-      if (slot >= 0) {
-        labels[slot] = static_cast<int32_t>(ids[route] - first);
-      }
-      s_slot = slot;
-    }
-    __syncthreads();
-    const int slot = s_slot;
+  // Round 18: resolve every route's slot ONCE (thread k handles route k)
+  // then copy without further barriers — the R14 two-sync-per-iteration
+  // variant measured 14% slower than the route-block original and was
+  // reverted; the single barrier removes that overhead.
+  __shared__ int s_slots[32];
+  if (threadIdx.x < topk) {
+    const int route = token * topk + threadIdx.x;
+    const int local = links[route];
+    const int slot =
+        local < 0 ? -1 : offsets[ids[route] - first] + local;
+    links[route] = slot;
     if (slot >= 0) {
-      const int64_t in = static_cast<int64_t>(token) * hidden;
+      labels[slot] = static_cast<int32_t>(ids[route] - first);
+    }
+    s_slots[threadIdx.x] = slot;
+  }
+  __syncthreads();
+  const int64_t in = static_cast<int64_t>(token) * hidden;
+  for (int k = 0; k < topk; ++k) {
+    const int slot = s_slots[k];
+    if (slot >= 0) {
       const int64_t out = static_cast<int64_t>(slot) * hidden;
       for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         q[out + i] = route_value(input[in + i], scale);
       }
     }
-    __syncthreads();
   }
 }
 
@@ -921,14 +924,29 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   }
   auto labels = torch::full({total}, -1, i32);
   auto q = torch::zeros({total, width}, fp8);
-  // Round 14: token-block geometry for the COMBINE only (measured: the
-  // combine 70.7ms -> 25.1ms per request, 2.8x). The token-block PACK
-  // variant (ragged_pack_tokens above) measured 14% SLOWER than the
-  // route-block original (the topk loop's per-iteration syncs outweigh the
-  // dead-block elimination), so the pack keeps the original geometry.
+  // Round 14: token-block geometry for the COMBINE (measured: the combine
+  // 70.7ms -> 25.1ms per request, 2.8x). Round 18: the PACK's token-block
+  // variant now resolves all routes in ONE shared barrier — the R14
+  // two-sync-per-iteration version measured 14% slower and was reverted.
   static const bool ragged_token_blocks = util::get_bool_env(
       "XLLM_DSV41_PREFILL_RAGGED_TOKEN_BLOCKS", true);
+  static const bool ragged_pack_token_blocks = util::get_bool_env(
+      "XLLM_DSV41_PREFILL_RAGGED_PACK_TOKEN_BLOCKS", true);
   auto copy_routes = [&](auto* values) {
+    if (ragged_pack_token_blocks && ids.size(1) <= 32) {
+      ragged_pack_tokens<<<input.size(0), 256, 0, stream>>>(
+          values,
+          ids.data_ptr<int64_t>(),
+          offsets.data_ptr<int32_t>(),
+          links.data_ptr<int32_t>(),
+          labels.data_ptr<int32_t>(),
+          q.data_ptr<c10::Float8_e4m3fn>(),
+          width,
+          ids.size(1),
+          first,
+          static_cast<float>(input_scale));
+      return;
+    }
     ragged_pack_static<<<ids.numel(), 256, 0, stream>>>(
         values,
         ids.data_ptr<int64_t>(),
