@@ -330,6 +330,30 @@ class DeepseekV41Moe final {
       const torch::Tensor& local,
       const std::optional<torch::Tensor>& input_ids) {
     const DeepseekV41ProfileRange range("V41/MoE/partitioned");
+    // Round 13: one-time allocator pool pre-growth. The first full-size
+    // request otherwise pays synchronizing muMalloc stalls mid-layer (the
+    // round-13 cold trace: 12 >1ms aten::empty stalls, worst 48.31ms —
+    // enough host drift to leave one rank ~54ms late at the EP
+    // reduce-scatter while seven ranks spin in the ring kernel; the warm
+    // second request had zero such stalls). One blanket allocation of the
+    // steady-state activation working set, freed immediately, leaves the
+    // cached blocks for the per-layer allocations to carve from: the
+    // synchronizing muMalloc happens once, up front, before any collective
+    // can be desynchronized by it.
+    static const bool prefill_alloc_warmup =
+        util::get_bool_env("XLLM_DSV41_PREFILL_ALLOC_WARMUP", true);
+    static bool alloc_warmup_done = false;
+    if (prefill_alloc_warmup && !alloc_warmup_done) {
+      alloc_warmup_done = true;
+      try {
+        constexpr int64_t kWarmupBytes = int64_t{1280} * 1024 * 1024;
+        const torch::Tensor blanket = torch::empty(
+            {kWarmupBytes / 2}, local.options().dtype(torch::kBFloat16));
+      } catch (const std::exception&) {
+        // Not enough free memory for the warmup blanket: proceed un-warmed
+        // (the original first-request behavior).
+      }
+    }
     if (config_.dense) {
       return shared_.forward(local);
     }
