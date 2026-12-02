@@ -3048,7 +3048,7 @@ void deepseek_v41_scatter_small_cache_native(const torch::Tensor& cache,
   CHECK_EQ(slots.dim(), 1);
   CHECK_EQ(values.dim(), 2);
   CHECK_EQ(values.size(0), slots.numel());
-  CHECK_LE(slots.numel(), 48);
+  CHECK_LE(slots.numel(), 96);
   const int64_t width = cache.size(-1);
   CHECK_GT(width, 0);
   CHECK_EQ(values.size(1), width);
