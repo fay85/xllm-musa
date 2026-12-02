@@ -25,6 +25,8 @@ limitations under the License.
 
 namespace xllm {
 
+class Tokenizer;
+
 // DeepSeek-V4.1-Flash vision image processor. Mirrors the reference
 // preprocess (`vllm/models/deepseek_v4/common/mm_preprocess.py:load_image`):
 // min-pixel upscale / token-budget resize (`safe_resize`+`solve_resize_ratio`),
@@ -35,6 +37,7 @@ namespace xllm {
 class DeepseekV41ImageProcessor final : public ImageProcessor {
  public:
   explicit DeepseekV41ImageProcessor(const ModelArgs& args);
+  DeepseekV41ImageProcessor(const ModelArgs& args, const Tokenizer* tokenizer);
 
   bool process(const std::vector<torch::Tensor>& images,
                std::vector<MMDataItem>& output_items) const override;
@@ -59,6 +62,7 @@ class DeepseekV41ImageProcessor final : public ImageProcessor {
   // splice pads (enforced in the constructor).
   int64_t max_n_token_ = 0;
   int64_t min_pixels_ = 0;
+  bool use_compress_pad_layout_ = true;
 };
 
 }  // namespace xllm

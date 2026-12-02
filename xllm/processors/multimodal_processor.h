@@ -72,6 +72,8 @@ class MultimodalProcessorBase {
 
   void pad_to_max_length(std::vector<int32_t>& token_ids) const;
 
+  const Tokenizer* tokenizer() const { return tokenizer_.get(); }
+
  private:
   std::shared_ptr<Tokenizer> tokenizer_;
   TokenizerArgs tokenizer_args_;
@@ -85,10 +87,20 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
 
 template <typename Processor>
 std::unique_ptr<Processor> create_processor(const ModelArgs& args,
-                                            const ProcessorConfig& config) {
+                                            const ProcessorConfig& config,
+                                            const Tokenizer* tokenizer = nullptr) {
   if constexpr (std::is_constructible_v<Processor,
                                         const ModelArgs&,
-                                        const ProcessorConfig&>) {
+                                        const ProcessorConfig&,
+                                        const Tokenizer*>) {
+    return std::make_unique<Processor>(args, config, tokenizer);
+  } else if constexpr (std::is_constructible_v<Processor,
+                                               const ModelArgs&,
+                                               const Tokenizer*>) {
+    return std::make_unique<Processor>(args, tokenizer);
+  } else if constexpr (std::is_constructible_v<Processor,
+                                               const ModelArgs&,
+                                               const ProcessorConfig&>) {
     return std::make_unique<Processor>(args, config);
   } else {
     return std::make_unique<Processor>(args);
@@ -107,11 +119,15 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
       : MultimodalProcessorBase(std::move(tokenizer), tokenizer_args) {
     const MultimodalConfig& config = MultimodalConfig::get_instance();
     const ProcessorConfig overrides(config.processor_args(), "mm_args");
-    image_processor_ = create_processor<ImageProcessor>(model_args, overrides);
-    video_processor_ = create_processor<VideoProcessor>(model_args, overrides);
-    audio_processor_ = create_processor<AudioProcessor>(model_args, overrides);
+    const Tokenizer* tok = this->tokenizer();
+    image_processor_ =
+        create_processor<ImageProcessor>(model_args, overrides, tok);
+    video_processor_ =
+        create_processor<VideoProcessor>(model_args, overrides, tok);
+    audio_processor_ =
+        create_processor<AudioProcessor>(model_args, overrides, tok);
     prompt_processor_ =
-        create_processor<PromptProcessor>(model_args, overrides);
+        create_processor<PromptProcessor>(model_args, overrides, tok);
     overrides.validate("image");
     overrides.validate("video");
     overrides.validate("audio");

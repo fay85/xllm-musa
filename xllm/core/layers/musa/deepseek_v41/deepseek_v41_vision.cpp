@@ -195,19 +195,19 @@ torch::Tensor DeepseekV41VisionImpl::get_interleave_indices(int64_t h,
   }
   // Combined table holds [features (0..h*w-1), image_start (h*w),
   // image_newline (h*w+1), image_end (h*w+2)].
+  // Reading order matching reference inference/image_processor.py & SGLang 5.3.0:
+  //   [IMAGE_START] + ([IMAGE] * w + [IMAGE_NEW_LINE]) * h + [IMAGE_END]
   const int64_t start_idx = h * w;
   const int64_t newline_idx = h * w + 1;
   const int64_t end_idx = h * w + 2;
   std::vector<int64_t> indices;
   indices.reserve(static_cast<size_t>(2 + h * (w + 1)));
   indices.push_back(start_idx);
-  for (int64_t pair = 0; pair < h; pair += 2) {
-    const int64_t row_end = std::min(pair + 2, h);
-    for (int64_t col = 0; col <= w; ++col) {
-      for (int64_t row = pair; row < row_end; ++row) {
-        indices.push_back(col == w ? newline_idx : row * w + col);
-      }
+  for (int64_t row = 0; row < h; ++row) {
+    for (int64_t col = 0; col < w; ++col) {
+      indices.push_back(row * w + col);
     }
+    indices.push_back(newline_idx);
   }
   indices.push_back(end_idx);
   torch::Tensor idx_tensor =

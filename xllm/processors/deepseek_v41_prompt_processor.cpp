@@ -62,22 +62,84 @@ static_assert(sizeof(kDeepseekV41ImageAlias) > 1,
 static_assert(sizeof(kDeepseekV41ImageLiteralSentinel) > 1,
               "DeepSeek-V4.1 image literal sentinel must be non-empty");
 
+std::string resolve_deepseek_v41_image_token(const Tokenizer& tokenizer,
+                                             int32_t image_token_id) {
+  if (image_token_id < 0) {
+    return "";
+  }
+  const std::string by_id = tokenizer.id_to_token(image_token_id);
+  if (!by_id.empty()) {
+    const auto roundtrip = tokenizer.token_to_id(by_id);
+    if (roundtrip.has_value() && *roundtrip == image_token_id) {
+      return by_id;
+    }
+  }
+  const std::string decoded = tokenizer.decode_token(image_token_id);
+  if (!decoded.empty()) {
+    const auto roundtrip = tokenizer.token_to_id(decoded);
+    if (roundtrip.has_value() && *roundtrip == image_token_id) {
+      return decoded;
+    }
+  }
+  const auto legacy_id = tokenizer.token_to_id(kDeepseekV41ImagePlaceholder);
+  if (legacy_id.has_value() && *legacy_id == image_token_id) {
+    return kDeepseekV41ImagePlaceholder;
+  }
+  return "";
+}
+
+bool uses_deepseek_v41_compress_pad_layout(const Tokenizer& tokenizer,
+                                           int32_t image_token_id) {
+  if (image_token_id < 0) {
+    return false;
+  }
+  const auto pad_id = tokenizer.token_to_id(kDeepseekV41ImagePadPlaceholder);
+  return pad_id.has_value() && *pad_id == image_token_id + 1;
+}
+
 bool validate_deepseek_v41_tokenizer_binding(const Tokenizer& tokenizer,
                                              int32_t image_token_id) {
   if (image_token_id < 0) {
     return true;
   }
-  const auto native_id = tokenizer.token_to_id(kDeepseekV41ImagePlaceholder);
-  const auto pad_id = tokenizer.token_to_id(kDeepseekV41ImagePadPlaceholder);
-  return native_id.has_value() && pad_id.has_value() &&
-         *native_id == image_token_id && *pad_id == image_token_id + 1;
+  const std::string resolved =
+      resolve_deepseek_v41_image_token(tokenizer, image_token_id);
+  if (resolved.empty()) {
+    return false;
+  }
+  if (uses_deepseek_v41_compress_pad_layout(tokenizer, image_token_id)) {
+    const auto native_id = tokenizer.token_to_id(kDeepseekV41ImagePlaceholder);
+    return native_id.has_value() && *native_id == image_token_id;
+  }
+  return true;
 }
 
-DeepseekV41PromptProcessor::DeepseekV41PromptProcessor(const ModelArgs& args) {
+DeepseekV41PromptProcessor::DeepseekV41PromptProcessor(const ModelArgs& args)
+    : DeepseekV41PromptProcessor(args, /*tokenizer=*/nullptr) {}
+
+DeepseekV41PromptProcessor::DeepseekV41PromptProcessor(
+    const ModelArgs& args,
+    const Tokenizer* tokenizer) {
   image_token_id_ = args.image_token_id();
   image_pad_id_ = image_token_id_ >= 0 ? image_token_id_ + 1 : -1;
   if (args.mm_downsample_ratio() > 0) {
     downsample_ratio_ = args.mm_downsample_ratio();
+  }
+  if (tokenizer != nullptr && image_token_id_ >= 0) {
+    use_compress_pad_layout_ =
+        uses_deepseek_v41_compress_pad_layout(*tokenizer, image_token_id_);
+    const std::string resolved =
+        resolve_deepseek_v41_image_token(*tokenizer, image_token_id_);
+    if (!resolved.empty()) {
+      emit_image_token_ = resolved;
+    }
+    if (!use_compress_pad_layout_) {
+      image_pad_id_ = -1;
+    }
+    LOG(INFO) << "DeepseekV41PromptProcessor: image_token_id="
+              << image_token_id_ << ", emit_token='" << emit_image_token_
+              << "', layout="
+              << (use_compress_pad_layout_ ? "compress_pad" : "reading_order");
   }
 }
 
@@ -179,36 +241,62 @@ bool DeepseekV41PromptProcessor::process(std::string& prompt,
   }
 
   const int64_t num_images = grid.size(0);
+  const bool has_distinct_emit =
+      !emit_image_token_.empty() && emit_image_token_ != image_token_ &&
+      emit_image_token_ != image_alias_;
+  auto find_next_placeholder = [&](size_t from, size_t& matched_len) -> size_t {
+    size_t pos = prompt.find(image_token_, from);
+    matched_len = image_token_.size();
+    const size_t alias_pos = prompt.find(image_alias_, from);
+    if (alias_pos < pos) {
+      pos = alias_pos;
+      matched_len = image_alias_.size();
+    }
+    if (has_distinct_emit) {
+      const size_t emit_pos = prompt.find(emit_image_token_, from);
+      if (emit_pos < pos) {
+        pos = emit_pos;
+        matched_len = emit_image_token_.size();
+      }
+    }
+    return pos;
+  };
   std::string data;
   data.reserve(prompt.size() * 2);
   int64_t image_index = 0;
   size_t begin = 0;
   while (image_index < num_images) {
-    size_t img_pos = prompt.find(image_token_, begin);
-    size_t alias_pos = prompt.find(image_alias_, begin);
-    size_t pos = std::min(img_pos, alias_pos);
+    size_t matched_len = 0;
+    const size_t pos = find_next_placeholder(begin, matched_len);
     if (pos == std::string::npos) {
       break;
     }
-    const size_t matched_len =
-        (pos == img_pos) ? image_token_.size() : image_alias_.size();
     data.append(prompt, begin, pos - begin);
     // Read the trailing two columns (n_vit_h, n_vit_w) so the layout stays
     // consistent with block_sentinel_count and the Python `encode` side even
     // if the grid later grows a leading THW column.
     const int64_t n_vit_h = grid[image_index][grid_cols - 2].item<int64_t>();
     const int64_t n_vit_w = grid[image_index][grid_cols - 1].item<int64_t>();
-    for (char role : image_block_roles(n_vit_h, n_vit_w)) {
-      data.append(role == static_cast<char>(ImageBlockRole::PAD)
-                      ? image_pad_token_
-                      : image_token_);
+    if (use_compress_pad_layout_) {
+      for (char role : image_block_roles(n_vit_h, n_vit_w)) {
+        data.append(role == static_cast<char>(ImageBlockRole::PAD)
+                        ? image_pad_token_
+                        : emit_image_token_);
+      }
+    } else {
+      const int64_t n_llm_h = util::ceil_div(n_vit_h, downsample_ratio_);
+      const int64_t n_llm_w = util::ceil_div(n_vit_w, downsample_ratio_);
+      const int64_t n_tokens = 2 + n_llm_h * (n_llm_w + 1);
+      for (int64_t t = 0; t < n_tokens; ++t) {
+        data.append(emit_image_token_);
+      }
     }
     ++image_index;
     begin = pos + matched_len;
   }
   if (begin < prompt.size()) {
-    size_t leftover = std::min(prompt.find(image_token_, begin),
-                               prompt.find(image_alias_, begin));
+    size_t dummy_len = 0;
+    const size_t leftover = find_next_placeholder(begin, dummy_len);
     if (leftover == std::string::npos) {
       data.append(prompt, begin, std::string::npos);
     } else {
@@ -229,6 +317,13 @@ bool DeepseekV41PromptProcessor::process(std::string& prompt,
            (pos = tail.find(image_alias_, pos)) != std::string::npos;) {
         tail.erase(pos, image_alias_.size());
         ++stripped_alias;
+      }
+      if (has_distinct_emit) {
+        for (size_t pos = 0;
+             (pos = tail.find(emit_image_token_, pos)) != std::string::npos;) {
+          tail.erase(pos, emit_image_token_.size());
+          ++stripped_native;
+        }
       }
       LOG(WARNING) << "DeepSeek-V4.1 prompt carries more image placeholders "
                       "than the "
@@ -261,7 +356,7 @@ bool DeepseekV41PromptProcessor::process(std::string& prompt,
 bool DeepseekV41PromptProcessor::adjust_token_layout(
     std::vector<int32_t>& token_ids,
     const MMData& mm_data) {
-  if (image_token_id_ < 0) {
+  if (image_token_id_ < 0 || !use_compress_pad_layout_) {
     return true;
   }
   const int32_t image_id = image_token_id_;

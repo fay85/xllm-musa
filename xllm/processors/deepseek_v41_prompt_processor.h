@@ -36,6 +36,7 @@ class Tokenizer;
 class DeepseekV41PromptProcessor final : public PromptProcessor {
  public:
   explicit DeepseekV41PromptProcessor(const ModelArgs& args);
+  DeepseekV41PromptProcessor(const ModelArgs& args, const Tokenizer* tokenizer);
 
   // Expands one placeholder per `image_grid_thw` entry, in order. A shortfall
   // (fewer placeholders than images) is rejected: the leftover images would
@@ -66,24 +67,32 @@ class DeepseekV41PromptProcessor final : public PromptProcessor {
   int32_t image_token_id_ = -1;
   int32_t image_pad_id_ = -1;
   int64_t downsample_ratio_ = 3;
+  bool use_compress_pad_layout_ = true;
 
-  // Native placeholder (U+FF5C fullwidth bars) and its generic alias. The
-  // native spelling is the shared constant the C++ chat template injects, so
-  // template and processor cannot drift.
+  // Native placeholder (U+FF5C fullwidth bars), emitted tokenizer spelling
+  // (e.g. `<｜image2｜>` on 1017 or `<｜deepseek_image｜>` on compress-pad
+  // checkpoints), and generic `<image>` alias.
   const std::string image_token_ = kDeepseekV41ImagePlaceholder;
-  // Splice-time pad token inserted between image blocks so each block's first
-  // token lands at `kDeepseekV41CompressPadTo - 1 (mod
-  // kDeepseekV41CompressPadTo)`. It is fixed by the
-  // DeepSeek-V4.1-Flash tokenizer/checkpoint (the compressor reserves these
-  // span ids), not a per-request or per-model knob, so it lives here as a
-  // constant rather than being threaded through ModelArgs.
+  std::string emit_image_token_ = kDeepseekV41ImagePlaceholder;
   const std::string image_pad_token_ = kDeepseekV41ImagePadPlaceholder;
   const std::string image_alias_ = kDeepseekV41ImageAlias;
 };
 
-// Checks that the tokenizer spells the two protocol tokens as the configured
-// image id and image id + 1. Returns true when image_token_id is negative
-// (text-only checkpoint) because no image expansion will occur.
+// Resolves the tokenizer spelling for `image_token_id` that round-trips via
+// `token_to_id` back to `image_token_id`. Returns empty string if unresolvable.
+std::string resolve_deepseek_v41_image_token(const Tokenizer& tokenizer,
+                                             int32_t image_token_id);
+
+// True when the tokenizer binds `kDeepseekV41ImagePadPlaceholder` to
+// `image_token_id + 1` (legacy row-pair-interleave + compress-pad layout).
+// False on DeepSeek-V4.1-Flash-1017 reading-order checkpoints where `id+1` is
+// a regular text/table token and no pad sentinels are inserted.
+bool uses_deepseek_v41_compress_pad_layout(const Tokenizer& tokenizer,
+                                           int32_t image_token_id);
+
+// Checks that the tokenizer binds `image_token_id` consistently for either the
+// compress-pad layout or the 1017 reading-order layout. Returns true when
+// `image_token_id` is negative (text-only checkpoint).
 bool validate_deepseek_v41_tokenizer_binding(const Tokenizer& tokenizer,
                                              int32_t image_token_id);
 

@@ -215,7 +215,9 @@ class DeepseekV41EngramHash final {
   }
 
   torch::Tensor dead_mask(const torch::Tensor& ids) const {
-    return ids.eq(129264).logical_or(ids.eq(129265));
+    // DeepSeek-V4.1-Flash-1017 binds only 129264 (<｜image2｜>) as the image
+    // sentinel (129265 is <｜/table>｜, a regular text token, not an image pad).
+    return ids.eq(129264);
   }
 
   torch::Tensor map(const torch::Tensor& ids) const {

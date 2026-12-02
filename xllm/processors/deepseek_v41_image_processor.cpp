@@ -24,24 +24,32 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "core/util/utils.h"
+#include "processors/deepseek_v41_prompt_processor.h"
 #include "processors/transforms.h"
 
 namespace xllm {
 
 namespace {
 
-// An image block never shrinks below a 1x1 ViT grid, which is 6 LLM tokens.
-constexpr int64_t kMinImageTokens = 6;
+// An image block never shrinks below a 1x1 ViT grid: 4 tokens in reading order
+// (`[START, IMG, NEWLINE, END]`), or 6 tokens in compress-pad layout.
+constexpr int64_t kMinImageTokensReadingOrder = 4;
+constexpr int64_t kMinImageTokensCompressPad = 6;
 // Splice-time pads reserved by the prompt processor before the image block.
 constexpr int64_t kPadSlots = kDeepseekV41CompressPadTo - 1;
 
-// vllm mm_preprocess.py:grid_tokens (LLM grid + block length).
+// Reference inference/image_processor.py:num_image_tokens (reading order) or
+// vllm mm_preprocess.py:grid_tokens (compress-pad layout).
 int64_t grid_tokens(int64_t n_vit_h,
                     int64_t n_vit_w,
-                    int64_t downsample_ratio) {
+                    int64_t downsample_ratio,
+                    bool use_compress_pad_layout) {
   const int64_t n_llm_h = util::ceil_div(n_vit_h, downsample_ratio);
   const int64_t n_llm_w = util::ceil_div(n_vit_w, downsample_ratio);
   int64_t num_tokens = n_llm_h * (n_llm_w + 1) + 2;
+  if (!use_compress_pad_layout) {
+    return num_tokens;
+  }
   if (n_llm_h % 2 == 1) {
     num_tokens += n_llm_w + 1;
   }
@@ -49,46 +57,63 @@ int64_t grid_tokens(int64_t n_vit_h,
   return num_tokens;
 }
 
-// vllm mm_preprocess.py:solve_resize_ratio.
+// Mirrors inference/image_processor.py:solve_resize_ratio (reading order) or
+// vllm mm_preprocess.py:solve_resize_ratio (compress-pad layout).
 void solve_resize_ratio(double height,
                         double width,
                         int64_t patch_size,
                         int64_t downsample_ratio,
                         int64_t max_n_token,
+                        bool use_compress_pad_layout,
                         int64_t& best_height,
                         int64_t& best_width,
                         int64_t& num_tokens) {
   CHECK_GT(height, 0.0);
   CHECK_GT(width, 0.0);
-  double ratio = height / width;
-  // A shrunken token budget can make the radicand negative (`max_n_token <= 2`
-  // against a near-square image); std::sqrt would yield NaN and the floor/cast
-  // below would turn it into garbage canvas sizes. Clamp the radicand so the
-  // budget degrades to the smallest valid canvas instead.
+  const double ratio = height / width;
+  const int64_t cell = patch_size * downsample_ratio;
   const double radicand = (max_n_token - 2) / ratio + 0.25;
-  double max_w_float = radicand > 0.0 ? std::sqrt(radicand) - 0.5 : 0.0;
-  double max_h_float = max_w_float * ratio;
-  if (max_w_float < 1.0) {
+  const double max_w_float = radicand > 0.0 ? std::sqrt(radicand) - 0.5 : 0.0;
+  const double max_h_float = max_w_float * ratio;
+  if (!use_compress_pad_layout) {
+    if (max_w_float < 1.0) {
+      const int64_t max_h = std::max<int64_t>(1, (max_n_token - 2) / 2);
+      best_height = max_h * cell;
+      best_width = cell;
+    } else if (max_h_float < 1.0) {
+      const int64_t max_w = std::max<int64_t>(1, max_n_token - 3);
+      best_height = cell;
+      best_width = max_w * cell;
+    } else {
+      const int64_t max_w = static_cast<int64_t>(std::floor(max_w_float));
+      const int64_t max_h = static_cast<int64_t>(std::floor(max_h_float));
+      const double beta = std::min(max_w * cell / width, max_h * cell / height);
+      best_width = static_cast<int64_t>(std::floor(width * beta / patch_size)) *
+                   patch_size;
+      best_height =
+          static_cast<int64_t>(std::floor(height * beta / patch_size)) *
+          patch_size;
+    }
+  } else if (max_w_float < 1.0) {
     int64_t max_w = 1;
     int64_t max_h = (max_n_token - 2) / (max_w + 1);
     if (max_h % 2 == 1) {
       max_h -= 1;
     }
-    best_width = max_w * patch_size * downsample_ratio;
-    best_height = max_h * patch_size * downsample_ratio;
+    best_width = max_w * cell;
+    best_height = max_h * cell;
   } else if (max_h_float < 2.0) {
     int64_t max_h = 2;
     int64_t max_w = ((max_n_token - 2) / max_h) - 1;
-    best_width = max_w * patch_size * downsample_ratio;
-    best_height = max_h * patch_size * downsample_ratio;
+    best_width = max_w * cell;
+    best_height = max_h * cell;
   } else {
     int64_t max_w = static_cast<int64_t>(std::floor(max_w_float));
     int64_t max_h = static_cast<int64_t>(std::floor(max_h_float));
     if (max_h % 2 == 1) {
       max_h -= 1;
     }
-    double beta = std::min(max_w * patch_size * downsample_ratio / width,
-                           max_h * patch_size * downsample_ratio / height);
+    double beta = std::min(max_w * cell / width, max_h * cell / height);
     best_width = static_cast<int64_t>(std::floor(width * beta / patch_size)) *
                  patch_size;
     best_height = static_cast<int64_t>(std::floor(height * beta / patch_size)) *
@@ -98,13 +123,20 @@ void solve_resize_ratio(double height,
   // downstream pad/resize always sees positive dimensions.
   best_width = std::max<int64_t>(best_width, patch_size);
   best_height = std::max<int64_t>(best_height, patch_size);
-  num_tokens = grid_tokens(
-      best_height / patch_size, best_width / patch_size, downsample_ratio);
+  num_tokens = grid_tokens(best_height / patch_size,
+                           best_width / patch_size,
+                           downsample_ratio,
+                           use_compress_pad_layout);
 }
 
 }  // namespace
 
-DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(const ModelArgs& args) {
+DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(const ModelArgs& args)
+    : DeepseekV41ImageProcessor(args, /*tokenizer=*/nullptr) {}
+
+DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(
+    const ModelArgs& args,
+    const Tokenizer* tokenizer) {
   if (args.mm_image_patch_size() > 0) {
     patch_size_ = args.mm_image_patch_size();
   } else if (args.mm_patch_size() > 0) {
@@ -116,15 +148,17 @@ DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(const ModelArgs& args) {
   if (args.mm_num_channels() > 0) {
     channels_ = args.mm_num_channels();
   }
+  if (tokenizer != nullptr && args.image_token_id() >= 0) {
+    use_compress_pad_layout_ = uses_deepseek_v41_compress_pad_layout(
+        *tokenizer, args.image_token_id());
+  }
   max_n_token_ = args.mm_image_max_tokens();
-  // The smallest possible image block is 6 LLM tokens, and the prompt
-  // processor may splice in up to kPadSlots pads before it. A smaller budget
-  // cannot be satisfied by any grid, so reject it at construction instead of
-  // letting the clamp emit an over-budget block.
-  constexpr int64_t kMinMaxTokens = kMinImageTokens + kPadSlots;
-  CHECK(max_n_token_ == 0 || max_n_token_ >= kMinMaxTokens)
-      << "max_image_tokens must be 0 (disabled) or at least " << kMinMaxTokens
-      << " (minimum image block plus pads), got " << max_n_token_;
+  const int64_t min_max_tokens =
+      use_compress_pad_layout_ ? (kMinImageTokensCompressPad + kPadSlots)
+                               : kMinImageTokensReadingOrder;
+  CHECK(max_n_token_ == 0 || max_n_token_ >= min_max_tokens)
+      << "max_image_tokens must be 0 (disabled) or at least " << min_max_tokens
+      << ", got " << max_n_token_;
   min_pixels_ = args.mm_image_min_pixels();
 }
 
@@ -151,19 +185,23 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
   int64_t best_width = static_cast<int64_t>(std::ceil(width / p)) * p;
   int64_t best_height = static_cast<int64_t>(std::ceil(height / p)) * p;
 
-  // safe_resize: shrink until the block plus its reserved pads fits. Budgets
-  // below kMinImageTokens cannot produce a smaller block, so the constructor
-  // rejects them; the loop stops at the minimum to avoid pointless shrink calls
-  // and the final check keeps the invariant explicit.
-  const int64_t token_limit = max_n_token_ > 0 ? max_n_token_ - kPadSlots : 0;
+  // safe_resize: shrink until the block fits within token_limit.
+  const int64_t pad_reserve = use_compress_pad_layout_ ? kPadSlots : 0;
+  const int64_t min_block_tokens = use_compress_pad_layout_
+                                       ? kMinImageTokensCompressPad
+                                       : kMinImageTokensReadingOrder;
+  const int64_t token_limit =
+      max_n_token_ > 0 ? max_n_token_ - pad_reserve : 0;
   int64_t budget = token_limit;
-  int64_t num_tokens = grid_tokens(best_height / p, best_width / p, r);
-  while (budget >= kMinImageTokens && num_tokens > budget) {
+  int64_t num_tokens = grid_tokens(
+      best_height / p, best_width / p, r, use_compress_pad_layout_);
+  while (budget >= min_block_tokens && num_tokens > budget) {
     solve_resize_ratio(static_cast<double>(src_h),
                        static_cast<double>(src_w),
                        p,
                        r,
                        budget,
+                       use_compress_pad_layout_,
                        best_height,
                        best_width,
                        num_tokens);

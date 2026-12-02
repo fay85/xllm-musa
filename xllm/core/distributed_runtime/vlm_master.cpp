@@ -204,10 +204,8 @@ VLMMaster::VLMMaster(const Options& options)
   if (util::is_deepseek_v41_family_model_type(model_args_.model_type())) {
     CHECK(validate_deepseek_v41_tokenizer_binding(*tokenizer_,
                                                   model_args_.image_token_id()))
-        << "DeepSeek-V4.1 tokenizer does not bind "
-        << kDeepseekV41ImagePlaceholder
-        << " to image_token_id=" << model_args_.image_token_id() << " / "
-        << kDeepseekV41ImagePadPlaceholder << " to id+1";
+        << "DeepSeek-V4.1 tokenizer cannot resolve a round-tripping token for "
+        << "image_token_id=" << model_args_.image_token_id();
   }
   processor_ = create_multimodal_processor(model_args_,
                                            tokenizer_,
