@@ -94,8 +94,7 @@ class MusaDeepSeekV4KVCacheImpl final : public KVCacheImpl {
         compress_kv_state_(tensors.compress_kv_state),
         compress_score_state_(tensors.compress_score_state),
         compress_index_kv_state_(tensors.compress_index_kv_state),
-        compress_index_score_state_(tensors.compress_index_score_state),
-        compressed_block_type_(tensors.compressed_block_type) {}
+        compress_index_score_state_(tensors.compress_index_score_state) {}
 
   torch::Tensor get_k_cache() const override { return key_cache_; }
   torch::Tensor get_index_cache() const override { return index_cache_; }
@@ -138,7 +137,7 @@ class MusaDeepSeekV4KVCacheImpl final : public KVCacheImpl {
       }
     };
 
-    add_tensor(KVCacheTensorRole::WINDOW, swa_cache_, BlockType::SWA);
+    add_tensor(KVCacheTensorRole::SWA, swa_cache_, BlockType::SWA);
     add_model1_tensor(mate_extra_k_cache_, BlockType::SWA);
     add_tensor(KVCacheTensorRole::KEY, key_cache_, compressed_block_type_);
     add_model1_tensor(mate_key_cache_, compressed_block_type_);

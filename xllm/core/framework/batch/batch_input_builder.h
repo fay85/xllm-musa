@@ -164,7 +164,6 @@ class BatchInputBuilder {
     std::vector<int32_t> linear_state_ids;
     std::vector<int32_t> linear_state_read_ids;
     std::vector<std::string> request_ids;
-    std::vector<int32_t> engram_lookback_token_ids;
     std::vector<int32_t> extra_token_ids;
     std::vector<int32_t> engram_history;
     std::vector<int32_t> mtp_shifted_token_ids;
