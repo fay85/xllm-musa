@@ -266,8 +266,11 @@ bool VLMEngine::init_model(MasterStatus master_status) {
 KVCacheCapacity VLMEngine::estimate_kv_cache_capacity() {
   const int64_t max_cache_size = options_.max_cache_size();
   const double max_memory_utilization = options_.max_memory_utilization();
+  const bool is_pd_decode_only =
+      options_.enable_disagg_pd() && !options_.enable_pd_ooc() &&
+      options_.instance_role() == InstanceRole::DECODE;
   const int64_t encoder_cache_reserved_bytes =
-      options_.max_encoder_cache_size() * 1024 * 1024;
+      is_pd_decode_only ? 0 : options_.max_encoder_cache_size() * 1024 * 1024;
 
   std::vector<folly::SemiFuture<std::tuple<int64_t, int64_t>>> futures;
   futures.reserve(worker_clients_num_);

@@ -37,11 +37,14 @@ namespace xllm {
 class DeepseekV41NativeCausalVLM final : public CausalVLM {
  public:
   explicit DeepseekV41NativeCausalVLM(const ModelContext& context)
-      : options_(context.get_tensor_options()) {
+      : options_(context.get_tensor_options()),
+        skip_vision_(is_pd_decode_only_mode()) {
     CHECK_EQ(context.get_model_args().mm_projection_dim(),
              context.get_model_args().hidden_size());
     language_model_ = std::make_unique<DeepseekV41NativeCausalLM>(context);
-    vision_ = register_module("vision", layer::DeepseekV41Vision(context));
+    if (!skip_vision_) {
+      vision_ = register_module("vision", layer::DeepseekV41Vision(context));
+    }
   }
 
   MMDict encode(const ModelInputParams& parameters) override {
@@ -53,6 +56,8 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
     if (!pixels.has_value()) {
       return {};
     }
+    CHECK(!skip_vision_ && vision_)
+        << "Vision encode called on PD Decode-only instance";
     return {{"image|embedding", vision_->encode(*pixels, *grid)}};
   }
 
@@ -98,10 +103,15 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
 
   void load_model(std::unique_ptr<ModelLoader> loader) override {
     CHECK(loader != nullptr);
-    for (const auto& state : loader->get_state_dicts()) {
-      vision_->load_state_dict(*state);
+    if (!skip_vision_) {
+      for (const auto& state : loader->get_state_dicts()) {
+        vision_->load_state_dict(*state);
+      }
+      vision_->verify_loaded_weights();
+    } else {
+      LOG(INFO) << "Skipping DeepSeek-V4.1 vision encoder weights on PD "
+                   "Decode-only role";
     }
-    vision_->verify_loaded_weights();
     language_model_->load_model(std::move(loader));
   }
 
@@ -119,7 +129,14 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
   const torch::TensorOptions& options() const override { return options_; }
 
  private:
+  static bool is_pd_decode_only_mode() {
+    const auto& config = DisaggPDConfig::get_instance();
+    return config.enable_disagg_pd() && !config.enable_pd_ooc() &&
+           config.instance_role() == "DECODE";
+  }
+
   torch::TensorOptions options_;
+  bool skip_vision_ = false;
   std::unique_ptr<DeepseekV41NativeCausalLM> language_model_;
   layer::DeepseekV41Vision vision_{nullptr};
 };

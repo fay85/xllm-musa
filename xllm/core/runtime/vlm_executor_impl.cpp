@@ -32,7 +32,11 @@ VlmExecutorImpl::VlmExecutorImpl(CausalLM* model,
       args_(args),
       device_(device),
       options_(options),
-      encoder_executor_(options.max_encoder_cache_size() * 1024 * 1024) {
+      encoder_executor_(
+          (options.enable_disagg_pd() && !options.enable_pd_ooc() &&
+           options.instance_role() == InstanceRole::DECODE)
+              ? 0
+              : options.max_encoder_cache_size() * 1024 * 1024) {
   CHECK(model != nullptr);
   if (::xllm::ExecutionConfig::get_instance().enable_graph()) {
     llm_executor_ = ExecutorImplFactory::get_instance().create_executor_impl(
