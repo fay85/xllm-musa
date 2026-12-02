@@ -413,8 +413,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                 << "; Prefill stays eager";
     }
     if (!args_.layers_to_capture().empty()) {
+      const int64_t aux_max_tokens =
+          bounded_replay_ ? 512 : std::max<int64_t>(512, prefill_row_limit_);
       auxiliary_ = std::make_unique<AuxHiddenCapture>(
-          args_, options_, /*max_tokens_per_batch=*/512);
+          args_, options_, /*max_tokens_per_batch=*/aux_max_tokens);
     }
     LOG(INFO) << "Native V4.1 weights ready, expert_format="
               << (has_int4_experts ? "w4afp8_mt" : "original_fp4")
@@ -1140,12 +1142,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK_GT(tile, 0);
     CHECK_GE(context_length, total_q);
     const int64_t prior = context_length - total_q;
-    std::vector<torch::Tensor> hidden_parts;
-    std::vector<torch::Tensor> aux_parts;
-    const size_t num_tiles =
-        static_cast<size_t>((total_q + tile - 1) / tile);
-    hidden_parts.reserve(num_tiles);
-    aux_parts.reserve(num_tiles);
+    torch::Tensor full_hidden;
+    torch::Tensor full_aux;
     for (int64_t start = 0; start < total_q; start += tile) {
       const int64_t count = std::min(tile, total_q - start);
       const bool is_first = (start == 0);
@@ -1187,19 +1185,26 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       if (!tile_out.hidden_states.defined()) {
         return ModelOutput();
       }
-      hidden_parts.emplace_back(std::move(tile_out.hidden_states));
+      // Copy out immediately: AuxHiddenCapture::finalize() returns a slice of
+      // its static buffer_ that the next tile overwrites, and preallocating
+      // avoids a 2x peak memory spike from torch::cat on long prompts.
+      if (!full_hidden.defined()) {
+        full_hidden = torch::empty({total_q, tile_out.hidden_states.size(1)},
+                                   tile_out.hidden_states.options());
+      }
+      full_hidden.narrow(0, start, count).copy_(tile_out.hidden_states);
       if (tile_out.aux_hidden_states.defined()) {
-        aux_parts.emplace_back(std::move(tile_out.aux_hidden_states));
+        if (!full_aux.defined()) {
+          full_aux =
+              torch::empty({total_q, tile_out.aux_hidden_states.size(1)},
+                           tile_out.aux_hidden_states.options());
+        }
+        full_aux.narrow(0, start, count).copy_(tile_out.aux_hidden_states);
       }
     }
-    ModelOutput combined(hidden_parts.size() == 1
-                             ? std::move(hidden_parts.front())
-                             : torch::cat(hidden_parts, /*dim=*/0));
-    if (!aux_parts.empty()) {
-      CHECK_EQ(aux_parts.size(), hidden_parts.size());
-      combined.aux_hidden_states = aux_parts.size() == 1
-                                       ? std::move(aux_parts.front())
-                                       : torch::cat(aux_parts, /*dim=*/0);
+    ModelOutput combined(std::move(full_hidden));
+    if (full_aux.defined()) {
+      combined.aux_hidden_states = std::move(full_aux);
     }
     return combined;
   }
