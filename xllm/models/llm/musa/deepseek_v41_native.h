@@ -313,13 +313,29 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const int64_t selected_rows = 2048 * allow_2048 + 4096 * allow_4096 +
                                   8192 * allow_8192 + 10240 * allow_10240 +
                                   16384 * allow_16384;
-    prefill_row_limit_ =
-        std::max(selected_rows, layer::kDeepseekV41PrefillTileRows);
-    CHECK(prefill_row_limit_ == layer::kDeepseekV41PrefillTileRows ||
-          (is_prefill_role_mode() && bounded_replay_ &&
-           util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) &&
-           !owner_attention_ && !deep_ep_ll_))
-        << "Wide prefill requires the C1 PD P query-partition replay path";
+    if (is_prefill_role_mode()) {
+      prefill_row_limit_ =
+          std::max(selected_rows, layer::kDeepseekV41PrefillTileRows);
+      CHECK(prefill_row_limit_ == layer::kDeepseekV41PrefillTileRows ||
+            (bounded_replay_ &&
+             util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) &&
+             !owner_attention_ && !deep_ep_ll_))
+          << "Wide prefill requires the C1 PD P query-partition replay path";
+    } else {
+      const int64_t default_single_limit =
+          (!owner_attention_ && !deep_ep_ll_)
+              ? 4096
+              : layer::kDeepseekV41PrefillTileRows;
+      int64_t single_limit =
+          selected_rows > 0 ? selected_rows : default_single_limit;
+      if (const char* env_limit = std::getenv("XLLM_DSV41_PREFILL_ROW_LIMIT");
+          env_limit != nullptr && env_limit[0] != '\0') {
+        single_limit = std::max<int64_t>(
+            layer::kDeepseekV41PrefillTileRows, std::atoll(env_limit));
+      }
+      prefill_row_limit_ =
+          std::max(single_limit, layer::kDeepseekV41PrefillTileRows);
+    }
     DeepseekV41Checkpoint checkpoint(
         loader->get_state_dicts(),
         options_,
@@ -428,8 +444,6 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const int64_t requests = params.execution_batch.num_reqs;
     const bool idle_dp_shard = dp_size() > 1 && requests == 0;
     const bool batched = requests > 1;
-    CHECK(!batched || batched_decode_)
-        << "Native V4.1 multi-request decode requires explicit batch policy";
     CHECK(!params.enable_graph);
     CHECK(!params.is_spec_verify || native_dspark_);
     std::vector<int64_t> context_lengths;
@@ -442,13 +456,19 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       per_req_q = tokens.numel();
       context_lengths = {tokens.numel()};
     } else if (batched) {
-      auto parsed = layer::parse_deepseek_v41_uniform_batch(
-          params.attention.host.q_seq_lens,
-          params.attention.host.kv_seq_lens,
-          requests,
-          tokens.numel());
-      CHECK(parsed.has_value())
-          << "Only B2..B64 uniform q<=6 decode/verify is supported";
+      auto parsed = batched_decode_
+                        ? layer::parse_deepseek_v41_uniform_batch(
+                              params.attention.host.q_seq_lens,
+                              params.attention.host.kv_seq_lens,
+                              requests,
+                              tokens.numel())
+                        : std::nullopt;
+      if (!parsed.has_value()) {
+        CHECK_EQ(dp_size(), 1)
+            << "Non-uniform multi-request batch fallback is supported only on "
+               "DP1/SINGLE";
+        return forward_heterogeneous_batch(tokens, positions, kv_caches, params);
+      }
       per_req_q = parsed->first;
       context_lengths = std::move(parsed->second);
       q_length = tokens.numel();
@@ -469,6 +489,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         << "Invalid C1 query/context host length metadata";
     CHECK_EQ(q_length.value(), tokens.numel());
     const int64_t context_length = kv_length.value();
+    if (!idle_dp_shard && !batched && !params.is_spec_verify &&
+        tokens.numel() > prefill_row_limit_) {
+      return forward_tiled_prefill(
+          tokens, positions, kv_caches, params, context_length);
+    }
     const layer::DeepseekV41ProfileRange range(
         "V41/step", /*layer=*/-1, tokens.numel(), context_length);
     CHECK(batched || context_length >= tokens.numel());
@@ -1103,6 +1128,335 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
 
   static bool is_prefill_role_mode() {
     return is_pd_prefill_mode() || is_single_node_prefill_only();
+  }
+
+  ModelOutput forward_tiled_prefill(const torch::Tensor& tokens,
+                                    const torch::Tensor& positions,
+                                    std::vector<KVCache>& kv_caches,
+                                    const ModelInputParams& params,
+                                    int64_t context_length) {
+    const int64_t total_q = tokens.numel();
+    const int64_t tile = prefill_row_limit_;
+    CHECK_GT(tile, 0);
+    CHECK_GE(context_length, total_q);
+    const int64_t prior = context_length - total_q;
+    std::vector<torch::Tensor> hidden_parts;
+    std::vector<torch::Tensor> aux_parts;
+    const size_t num_tiles =
+        static_cast<size_t>((total_q + tile - 1) / tile);
+    hidden_parts.reserve(num_tiles);
+    aux_parts.reserve(num_tiles);
+    for (int64_t start = 0; start < total_q; start += tile) {
+      const int64_t count = std::min(tile, total_q - start);
+      const bool is_first = (start == 0);
+      const bool is_last = (start + count == total_q);
+      ModelInputParams tile_params = params;
+      tile_params.attention.host.q_seq_lens = {
+          0, static_cast<int32_t>(count)};
+      tile_params.attention.host.kv_seq_lens = {
+          0, static_cast<int32_t>(prior + start + count)};
+      if (params.embedding.input_embedding.defined()) {
+        tile_params.embedding.input_embedding =
+            params.embedding.input_embedding.narrow(0, start, count);
+      }
+      if (!is_first) {
+        tile_params.embedding.engram_history.clear();
+        tile_params.embedding.engram_lookback_token_ids.clear();
+        tile_params.parallel.layer_wise_load_synchronizer = nullptr;
+      }
+      if (!is_last) {
+        tile_params.parallel.layer_synchronizer = nullptr;
+      }
+      ModelOutput tile_out = forward(tokens.narrow(0, start, count),
+                                     positions.narrow(0, start, count),
+                                     kv_caches,
+                                     tile_params);
+      if (!tile_out.hidden_states.defined()) {
+        return ModelOutput();
+      }
+      hidden_parts.emplace_back(std::move(tile_out.hidden_states));
+      if (tile_out.aux_hidden_states.defined()) {
+        aux_parts.emplace_back(std::move(tile_out.aux_hidden_states));
+      }
+    }
+    ModelOutput combined(hidden_parts.size() == 1
+                             ? std::move(hidden_parts.front())
+                             : torch::cat(hidden_parts, /*dim=*/0));
+    if (!aux_parts.empty()) {
+      CHECK_EQ(aux_parts.size(), hidden_parts.size());
+      combined.aux_hidden_states = aux_parts.size() == 1
+                                       ? std::move(aux_parts.front())
+                                       : torch::cat(aux_parts, /*dim=*/0);
+    }
+    return combined;
+  }
+
+  ModelOutput forward_heterogeneous_batch(const torch::Tensor& tokens,
+                                          const torch::Tensor& positions,
+                                          std::vector<KVCache>& kv_caches,
+                                          const ModelInputParams& params) {
+    const int64_t requests = params.execution_batch.num_reqs;
+    const auto& q_cu = params.attention.host.q_seq_lens;
+    const auto& kv_cu = params.attention.host.kv_seq_lens;
+    CHECK_GT(requests, 1);
+    CHECK_EQ(q_cu.size(), static_cast<size_t>(requests + 1));
+    CHECK_EQ(kv_cu.size(), static_cast<size_t>(requests + 1));
+    CHECK_EQ(q_cu.front(), 0);
+    CHECK_EQ(kv_cu.front(), 0);
+    CHECK_EQ(q_cu.back(), tokens.numel());
+    const auto& all_lookback = params.embedding.engram_lookback_token_ids;
+    CHECK(all_lookback.empty() ||
+          all_lookback.size() % static_cast<size_t>(requests) == 0);
+    const size_t lookback_depth =
+        all_lookback.empty()
+            ? 0
+            : all_lookback.size() / static_cast<size_t>(requests);
+    const bool has_req_ids =
+        params.embedding.request_ids.size() == static_cast<size_t>(requests);
+    const bool has_is_prefilling =
+        params.execution_batch.is_prefilling.size() ==
+        static_cast<size_t>(requests);
+
+    std::vector<int64_t> q_starts(static_cast<size_t>(requests));
+    std::vector<int64_t> q_lens(static_cast<size_t>(requests));
+    std::vector<int64_t> kv_lens(static_cast<size_t>(requests));
+    std::vector<int64_t> decode_rows;
+    std::vector<int64_t> other_rows;
+    for (int64_t row = 0; row < requests; ++row) {
+      const size_t idx = static_cast<size_t>(row);
+      q_starts[idx] = q_cu[idx];
+      q_lens[idx] = static_cast<int64_t>(q_cu[idx + 1]) - q_cu[idx];
+      kv_lens[idx] = static_cast<int64_t>(kv_cu[idx + 1]) - kv_cu[idx];
+      CHECK_GT(q_lens[idx], 0);
+      CHECK_GE(kv_lens[idx], q_lens[idx]);
+      const bool can_group_decode =
+          batched_decode_ && !params.is_spec_verify && has_is_prefilling &&
+          params.execution_batch.is_prefilling[idx] == 0 && q_lens[idx] == 1;
+      if (can_group_decode) {
+        decode_rows.push_back(row);
+      } else {
+        other_rows.push_back(row);
+      }
+    }
+
+    auto slice_single_params = [&](int64_t row,
+                                   bool is_first,
+                                   bool is_last) -> ModelInputParams {
+      const size_t idx = static_cast<size_t>(row);
+      ModelInputParams sub = params;
+      sub.execution_batch.num_reqs = 1;
+      sub.meta.num_sequences = 1;
+      sub.attention.host.q_seq_lens = {0, static_cast<int32_t>(q_lens[idx])};
+      sub.attention.host.kv_seq_lens = {0, static_cast<int32_t>(kv_lens[idx])};
+      if (has_is_prefilling) {
+        sub.execution_batch.is_prefilling = {
+            params.execution_batch.is_prefilling[idx]};
+      }
+      for (torch::Tensor& table : sub.multi_block_tables) {
+        if (table.defined() && table.dim() == 2 && table.size(0) == requests) {
+          table = table.narrow(0, row, 1);
+        }
+      }
+      if (params.embedding.input_embedding.defined()) {
+        sub.embedding.input_embedding =
+            params.embedding.input_embedding.narrow(
+                0, q_starts[idx], q_lens[idx]);
+      }
+      if (has_req_ids) {
+        sub.embedding.request_ids = {params.embedding.request_ids[idx]};
+      }
+      if (lookback_depth > 0) {
+        sub.embedding.engram_lookback_token_ids.assign(
+            all_lookback.begin() + idx * lookback_depth,
+            all_lookback.begin() + (idx + 1) * lookback_depth);
+      }
+      if (!is_first) {
+        sub.embedding.engram_history.clear();
+        sub.parallel.layer_wise_load_synchronizer = nullptr;
+      }
+      if (!is_last) {
+        sub.parallel.layer_synchronizer = nullptr;
+      }
+      return sub;
+    };
+
+    // Simple per-sequence path when fewer than 2 pure decode rows can be
+    // grouped into a batched decode call.
+    if (decode_rows.size() < 2) {
+      std::vector<torch::Tensor> hidden_parts;
+      std::vector<torch::Tensor> aux_parts;
+      hidden_parts.reserve(static_cast<size_t>(requests));
+      aux_parts.reserve(static_cast<size_t>(requests));
+      for (int64_t row = 0; row < requests; ++row) {
+        const size_t idx = static_cast<size_t>(row);
+        ModelInputParams sub =
+            slice_single_params(row, row == 0, row + 1 == requests);
+        ModelOutput out =
+            forward(tokens.narrow(0, q_starts[idx], q_lens[idx]),
+                    positions.narrow(0, q_starts[idx], q_lens[idx]),
+                    kv_caches,
+                    sub);
+        if (!out.hidden_states.defined()) {
+          return ModelOutput();
+        }
+        hidden_parts.emplace_back(std::move(out.hidden_states));
+        if (out.aux_hidden_states.defined()) {
+          aux_parts.emplace_back(std::move(out.aux_hidden_states));
+        }
+      }
+      ModelOutput combined(torch::cat(hidden_parts, /*dim=*/0));
+      if (!aux_parts.empty()) {
+        CHECK_EQ(aux_parts.size(), hidden_parts.size());
+        combined.aux_hidden_states = torch::cat(aux_parts, /*dim=*/0);
+      }
+      return combined;
+    }
+
+    // Mixed prefill + decode path: group pure decode rows into <=64-row
+    // uniform batched decode calls (preserving DecodeGraph speed), run prefill
+    // rows individually, and scatter into original batch token order.
+    const int64_t total_tokens = tokens.numel();
+    torch::Tensor full_hidden;
+    torch::Tensor full_aux;
+    auto scatter_slice = [&](int64_t q_start,
+                             int64_t q_len,
+                             const torch::Tensor& h,
+                             const torch::Tensor& a) {
+      if (!full_hidden.defined()) {
+        full_hidden = torch::empty({total_tokens, h.size(1)}, h.options());
+      }
+      full_hidden.narrow(0, q_start, q_len).copy_(h);
+      if (a.defined()) {
+        if (!full_aux.defined()) {
+          full_aux = torch::empty({total_tokens, a.size(1)}, a.options());
+        }
+        full_aux.narrow(0, q_start, q_len).copy_(a);
+      }
+    };
+
+    const size_t num_decode_chunks = (decode_rows.size() + 63) / 64;
+    const size_t total_calls = num_decode_chunks + other_rows.size();
+    size_t call_idx = 0;
+
+    for (size_t offset = 0; offset < decode_rows.size(); offset += 64) {
+      const size_t count = std::min<size_t>(64, decode_rows.size() - offset);
+      const bool is_first = (call_idx == 0);
+      const bool is_last = (call_idx + 1 == total_calls);
+      ++call_idx;
+
+      if (count == 1) {
+        const int64_t row = decode_rows[offset];
+        const size_t idx = static_cast<size_t>(row);
+        ModelInputParams sub = slice_single_params(row, is_first, is_last);
+        sub.embedding.input_embedding = torch::Tensor();
+        ModelOutput out = forward(tokens.narrow(0, q_starts[idx], 1),
+                                  positions.narrow(0, q_starts[idx], 1),
+                                  kv_caches,
+                                  sub);
+        if (!out.hidden_states.defined()) {
+          return ModelOutput();
+        }
+        scatter_slice(q_starts[idx], 1, out.hidden_states,
+                      out.aux_hidden_states);
+        continue;
+      }
+
+      std::vector<int64_t> group(decode_rows.begin() + offset,
+                                 decode_rows.begin() + offset + count);
+      std::vector<torch::Tensor> tok_parts;
+      std::vector<torch::Tensor> pos_parts;
+      tok_parts.reserve(count);
+      pos_parts.reserve(count);
+      ModelInputParams sub = params;
+      sub.execution_batch.num_reqs = static_cast<int32_t>(count);
+      sub.meta.num_sequences = static_cast<int32_t>(count);
+      sub.execution_batch.is_prefilling.assign(count, 0);
+      sub.attention.host.q_seq_lens.clear();
+      sub.attention.host.kv_seq_lens.clear();
+      sub.attention.host.q_seq_lens.reserve(count + 1);
+      sub.attention.host.kv_seq_lens.reserve(count + 1);
+      sub.attention.host.q_seq_lens.push_back(0);
+      sub.attention.host.kv_seq_lens.push_back(0);
+      sub.embedding.input_embedding = torch::Tensor();
+      sub.embedding.request_ids.clear();
+      sub.embedding.engram_lookback_token_ids.clear();
+      int32_t q_acc = 0;
+      int32_t kv_acc = 0;
+      for (int64_t row : group) {
+        const size_t idx = static_cast<size_t>(row);
+        tok_parts.emplace_back(tokens.narrow(0, q_starts[idx], 1));
+        pos_parts.emplace_back(positions.narrow(0, q_starts[idx], 1));
+        q_acc += 1;
+        kv_acc += static_cast<int32_t>(kv_lens[idx]);
+        sub.attention.host.q_seq_lens.push_back(q_acc);
+        sub.attention.host.kv_seq_lens.push_back(kv_acc);
+        if (has_req_ids) {
+          sub.embedding.request_ids.push_back(
+              params.embedding.request_ids[idx]);
+        }
+        if (lookback_depth > 0) {
+          sub.embedding.engram_lookback_token_ids.insert(
+              sub.embedding.engram_lookback_token_ids.end(),
+              all_lookback.begin() + idx * lookback_depth,
+              all_lookback.begin() + (idx + 1) * lookback_depth);
+        }
+      }
+      const torch::Tensor row_idx_cpu =
+          torch::tensor(group, torch::TensorOptions().dtype(torch::kInt64));
+      for (torch::Tensor& table : sub.multi_block_tables) {
+        if (table.defined() && table.dim() == 2 && table.size(0) == requests) {
+          table = table.index_select(0, row_idx_cpu.to(table.device()));
+        }
+      }
+      if (!is_first) {
+        sub.embedding.engram_history.clear();
+        sub.parallel.layer_wise_load_synchronizer = nullptr;
+      }
+      if (!is_last) {
+        sub.parallel.layer_synchronizer = nullptr;
+      }
+      ModelOutput out = forward(torch::cat(tok_parts, /*dim=*/0),
+                                torch::cat(pos_parts, /*dim=*/0),
+                                kv_caches,
+                                sub);
+      if (!out.hidden_states.defined()) {
+        return ModelOutput();
+      }
+      for (size_t i = 0; i < count; ++i) {
+        const size_t idx = static_cast<size_t>(group[i]);
+        scatter_slice(
+            q_starts[idx],
+            1,
+            out.hidden_states.narrow(0, static_cast<int64_t>(i), 1),
+            out.aux_hidden_states.defined()
+                ? out.aux_hidden_states.narrow(0, static_cast<int64_t>(i), 1)
+                : torch::Tensor());
+      }
+    }
+
+    for (int64_t row : other_rows) {
+      const size_t idx = static_cast<size_t>(row);
+      const bool is_first = (call_idx == 0);
+      const bool is_last = (call_idx + 1 == total_calls);
+      ++call_idx;
+      ModelInputParams sub = slice_single_params(row, is_first, is_last);
+      ModelOutput out =
+          forward(tokens.narrow(0, q_starts[idx], q_lens[idx]),
+                  positions.narrow(0, q_starts[idx], q_lens[idx]),
+                  kv_caches,
+                  sub);
+      if (!out.hidden_states.defined()) {
+        return ModelOutput();
+      }
+      scatter_slice(q_starts[idx], q_lens[idx], out.hidden_states,
+                    out.aux_hidden_states);
+    }
+
+    ModelOutput combined(std::move(full_hidden));
+    if (full_aux.defined()) {
+      combined.aux_hidden_states = std::move(full_aux);
+    }
+    return combined;
   }
 
   struct PendingVerification {

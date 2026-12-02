@@ -157,9 +157,24 @@ std::pair<Status, std::string> VlmChatJsonParser::preprocess(
       } else if (msg.contains("content") && msg["content"].is_array()) {
         static constexpr std::string_view kOpenTag = "<img>";
         static constexpr std::string_view kCloseTag = "</img>";
+        bool has_inline_img = false;
+        for (const auto& part : msg["content"]) {
+          if (part.is_object() && part.value("type", "") == "text" &&
+              part.contains("text") && part["text"].is_string()) {
+            const std::string& raw = part["text"].get_ref<const std::string&>();
+            if (raw.find(kOpenTag) != std::string::npos &&
+                raw.find(kCloseTag) != std::string::npos) {
+              has_inline_img = true;
+              break;
+            }
+          }
+        }
+        if (!has_inline_img) {
+          continue;
+        }
         bool array_modified = false;
         nlohmann::json expanded = nlohmann::json::array();
-        for (auto& part : msg["content"]) {
+        for (const auto& part : msg["content"]) {
           if (part.is_object() && part.value("type", "") == "text" &&
               part.contains("text") && part["text"].is_string()) {
             const std::string& raw = part["text"].get_ref<const std::string&>();
@@ -208,7 +223,7 @@ std::pair<Status, std::string> VlmChatJsonParser::preprocess(
               continue;
             }
           }
-          expanded.push_back(std::move(part));
+          expanded.push_back(part);
         }
         if (array_modified) {
           msg["content"] = std::move(expanded);
