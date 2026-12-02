@@ -1451,31 +1451,9 @@ class KdaLinearAttentionMixin:
         if indices.shape != (num_seqs, stride) or indices.device != mixed_qkv.device:
             raise RuntimeError("KDA speculative checkpoint metadata does not match the current layer")
 
-        q, k, v = self._convolve_spec_verify_qkv(mixed_qkv, layer, verify, conv_cache)
-        forget_gate = layer.forget_gate
-        lower_bound = forget_gate.safe_gate_lower_bound
-        safe_gate = None
-        if lower_bound is not None and -5.0 <= lower_bound < 0.0:
-            safe_gate = KdaSafeGateParameters(
-                forget_gate.A_log.to(torch.float32).contiguous(),
-                forget_gate.dt_bias.to(torch.float32).contiguous(),
-                lower_bound,
-            )
-            gate = raw_gate_proj
-        else:
-            gate = forget_gate.gate_from_raw(raw_gate_proj)
-        core_out = recurrent_kda_verify(
-            q,
-            k,
-            v,
-            gate.reshape(q.shape).contiguous(),
-            beta_raw.reshape(-1, layer.num_heads_local).contiguous(),
-            ssm_cache,
-            verify.query_start_loc,
-            indices,
-            verify.num_accepted_tokens,
-            safe_gate=safe_gate,
-        )
+        qkv = self._convolve_spec_verify_qkv(mixed_qkv, layer, verify, conv_cache)
+        beta = beta_raw.reshape(-1, layer.num_heads_local).contiguous()
+        core_out = self._spec_verify_checkpoints(qkv, raw_gate_proj, beta, layer, verify, ssm_cache)
         core_out = core_out.view(1, verify_rows, layer.num_heads_local, layer.head_dim)
         if verify.tail_padding:
             tail = core_out.new_zeros((1, verify.tail_padding, *core_out.shape[2:]))
@@ -1512,6 +1490,38 @@ class KdaLinearAttentionMixin:
             q.reshape(shape).to(torch.bfloat16),
             k.reshape(shape).to(torch.bfloat16),
             v.reshape(shape).to(torch.bfloat16),
+        )
+
+    def _spec_verify_checkpoints(
+        self,
+        qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        raw_gate_proj: torch.Tensor,
+        beta: torch.Tensor,
+        layer: Attention,
+        verify: KdaSpecVerifyMetadata,
+        ssm_cache: torch.Tensor,
+    ) -> torch.Tensor:
+        forget_gate = layer.forget_gate
+        gate_lb = forget_gate.safe_gate_lower_bound
+        safe_gate = None
+        if gate_lb is not None and -5.0 <= gate_lb < 0.0:
+            safe_gate = KdaSafeGateParameters(
+                forget_gate.A_log.to(torch.float32).contiguous(),
+                forget_gate.dt_bias.to(torch.float32).contiguous(),
+                gate_lb,
+            )
+            gate = raw_gate_proj
+        else:
+            gate = forget_gate.gate_from_raw(raw_gate_proj)
+        return recurrent_kda_verify(
+            *qkv,
+            gate.reshape(qkv[0].shape).contiguous(),
+            beta,
+            ssm_cache,
+            verify.query_start_loc,
+            verify.ssm_state_indices,
+            verify.num_accepted_tokens,
+            safe_gate=safe_gate,
         )
 
     def _causal_conv1d(

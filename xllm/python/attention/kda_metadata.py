@@ -22,7 +22,7 @@ import torch
 
 from xllm.python.attention.backend import (
     build_speculative_ssm_state_indices,
-    linear_state_checkpoint_stride,
+    resolve_linear_state_checkpoint_stride,
     resolve_linear_state_io_indices,
 )
 
@@ -65,14 +65,7 @@ class KdaMetadataBuilder:
         self._checkpoint_stride: int | None = None
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
-        self._checkpoint_stride = next(
-            (
-                linear_state_checkpoint_stride(cache.conv, cache.ssm)
-                for cache in layer_caches
-                if cache.conv is not None and cache.ssm is not None
-            ),
-            None,
-        )
+        self._checkpoint_stride = resolve_linear_state_checkpoint_stride(layer_caches)
 
     def build(self, input_batch: InputBatch, metadata: AttentionMetadata) -> KdaMetadata:
         stride = self._checkpoint_stride

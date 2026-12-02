@@ -162,6 +162,18 @@ def linear_state_checkpoint_stride(
     return ssm_cache.shape[0] // conv_cache.shape[0]
 
 
+def resolve_linear_state_checkpoint_stride(layer_caches: Sequence[LayerCache]) -> int | None:
+    """Validate that all linear-attention layers agree on their checkpoint stride."""
+    checkpoint_strides = {
+        linear_state_checkpoint_stride(cache.conv, cache.ssm)
+        for cache in layer_caches
+        if cache.conv is not None and cache.ssm is not None
+    }
+    if len(checkpoint_strides) > 1:
+        raise RuntimeError("linear-attention layers use inconsistent checkpoint capacities")
+    return checkpoint_strides.pop() if checkpoint_strides else None
+
+
 def build_speculative_ssm_state_indices(
     state_indices: torch.Tensor,
     checkpoint_stride: int,

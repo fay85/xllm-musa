@@ -37,7 +37,7 @@ from xllm.python.attention.backend import (
     MlaIndexContext,
     MlaPreprocessContext,
     MlaUnabsorbedPrefill,
-    linear_state_checkpoint_stride,
+    resolve_linear_state_checkpoint_stride,
     resolve_linear_state_io_indices,
 )
 from xllm.python.attention.dsa_kv_offload import DsaKvOffloadMixin
@@ -499,6 +499,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         if len(num_kv_blocks) != 1:
             raise RuntimeError("full-attention layers use inconsistent KV block counts")
 
+        checkpoint_stride = resolve_linear_state_checkpoint_stride(kv_caches)
         if self._offload_state is not None:
             if host_main_kv is None:
                 host_main_kv = any(key.device.type == "cpu" for key, _ in full_attention_caches)
@@ -507,14 +508,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         self._kpool_cache_triton_compatible = tuple(_is_compact_kpool_cache_compatible(cache) for cache in kv_caches)
         self._page_size = page_sizes.pop()
         self._num_kv_blocks = num_kv_blocks.pop()
-        checkpoint_strides = {
-            linear_state_checkpoint_stride(cache.conv, cache.ssm)
-            for cache in kv_caches
-            if cache.conv is not None and cache.ssm is not None
-        }
-        if len(checkpoint_strides) > 1:
-            raise RuntimeError("linear-attention layers use inconsistent checkpoint capacities")
-        self._linear_state_checkpoint_stride = checkpoint_strides.pop() if checkpoint_strides else None
+        self._linear_state_checkpoint_stride = checkpoint_stride
         has_sparse_index = any(cache.index is not None for cache in kv_caches)
         # glm5_next DSA layers are NoPE: the latent lives in the key slot and
         # the value/rope slot is a 0-dim tensor normalized to None, while the

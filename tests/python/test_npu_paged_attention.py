@@ -178,6 +178,33 @@ def test_uses_first_nonempty_key_cache() -> None:
     assert backend.page_size == 128
 
 
+def test_rejected_checkpoint_cache_binding_preserves_previous_caches() -> None:
+    backend = NpuPagedAttentionBackend(
+        num_heads=8,
+        num_kv_heads=2,
+        head_dim=64,
+        scale=0.125,
+        sliding_window=0,
+        is_mla=False,
+        device=torch.device("cpu"),
+        dtype=torch.float16,
+    )
+    linear_cache = LayerCache(key=None, value=None, conv=torch.empty(2, 3, 64), ssm=torch.empty(2, 2, 4, 4))
+    key = torch.empty(17, 128, 2, 64)
+    caches = [linear_cache, LayerCache(key=key, value=torch.empty_like(key))]
+    backend.bind_kv_caches(caches)
+
+    mismatched_cache = LayerCache(key=None, value=None, conv=torch.empty(2, 3, 64), ssm=torch.empty(4, 2, 4, 4))
+    key = torch.empty(9, 64, 2, 64)
+    with pytest.raises(RuntimeError, match="inconsistent checkpoint capacities"):
+        backend.bind_kv_caches([linear_cache, mismatched_cache, LayerCache(key=key, value=torch.empty_like(key))])
+
+    assert backend.num_kv_blocks == 17
+    assert backend.page_size == 128
+    assert backend._kv_caches is caches
+    assert backend._linear_state_checkpoint_stride == 1
+
+
 @pytest.mark.parametrize("width", [1, 4])
 @pytest.mark.parametrize("activation", ["identity", "silu"])
 @pytest.mark.parametrize("is_prefill", [False, True])
