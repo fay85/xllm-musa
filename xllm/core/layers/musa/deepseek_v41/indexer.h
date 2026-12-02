@@ -154,22 +154,47 @@ class DeepseekV41Indexer final {
                                                       ratio,
                                                       score_aot_directory_);
     }
+    const int64_t num_queries = query.size(0);
+    const int64_t width = keys.size(0);
+    torch::Tensor result =
+        torch::full({num_queries, width},
+                    -std::numeric_limits<float>::infinity(),
+                    positions.options().dtype(torch::kFloat32));
+    if (num_queries == 0 || committed == 0) {
+      return result;
+    }
+    // Slice only committed rows so unallocated tail pages (which can hold NaN)
+    // never enter arithmetic and remain -inf in result.
+    const torch::Tensor active_keys = keys.narrow(0, 0, committed);
     const torch::Tensor rows =
-        torch::arange(keys.size(0), positions.options().dtype(torch::kInt64));
-    // Unallocated tail pages can contain NaN: zero before ANY arithmetic.
-    const torch::Tensor safe_keys =
-        torch::where(rows.lt(committed).unsqueeze(-1), keys, 0);
-    // The official inference and delivery scorer round the dot, weighted
-    // product, and head reduction to BF16 separately. Continuous FP32 math
-    // here changes ties near the top-k boundary even with FP4 Q/K carriers.
-    const torch::Tensor dots = torch::einsum("shd,td->sht", {query, safe_keys});
-    const torch::Tensor weighted =
-        torch::relu(dots) * head_weights.unsqueeze(-1);
-    torch::Tensor result = weighted.sum(1).to(torch::kFloat32);
+        torch::arange(committed, positions.options().dtype(torch::kInt64));
     const torch::Tensor visible = torch::floor_divide(positions + 1, ratio);
-    const torch::Tensor invalid =
-        rows.ge(visible.unsqueeze(-1)).logical_or(rows.ge(committed));
-    result.masked_fill_(invalid, -std::numeric_limits<float>::infinity());
+    // Bound temporary [chunk, heads_, committed] BF16 scratch to <= 64 MiB so
+    // long-context prefills without the AOT scorer never OOM (e.g. S=4096,
+    // H=32, T=16384 would otherwise allocate 3 x 4.00 GiB = 12 GiB).
+    constexpr int64_t kMaxScratchBytes = 64LL * 1024 * 1024;
+    const int64_t bytes_per_row =
+        std::max<int64_t>(1, heads_ * committed * 2);
+    const int64_t chunk_rows =
+        std::clamp<int64_t>(kMaxScratchBytes / bytes_per_row, 1, 256);
+    for (int64_t start = 0; start < num_queries; start += chunk_rows) {
+      const int64_t count = std::min(chunk_rows, num_queries - start);
+      const torch::Tensor q_chunk = query.narrow(0, start, count);
+      const torch::Tensor hw_chunk = head_weights.narrow(0, start, count);
+      // The official inference and delivery scorer round the dot, weighted
+      // product, and head reduction to BF16 separately. Continuous FP32 math
+      // here changes ties near the top-k boundary even with FP4 Q/K carriers.
+      torch::Tensor dots = torch::einsum("shd,td->sht", {q_chunk, active_keys});
+      dots.relu_();
+      dots.mul_(hw_chunk.unsqueeze(-1));
+      torch::Tensor chunk_result = dots.sum(1).to(torch::kFloat32);
+      const torch::Tensor chunk_visible = visible.narrow(0, start, count);
+      chunk_result.masked_fill_(rows.ge(chunk_visible.unsqueeze(-1)),
+                                -std::numeric_limits<float>::infinity());
+      result.narrow(0, start, count)
+          .narrow(1, 0, committed)
+          .copy_(chunk_result);
+    }
     return result;
   }
 

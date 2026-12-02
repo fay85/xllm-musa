@@ -176,8 +176,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     CHECK(model_);
     const int64_t requests = params.execution_batch.num_reqs;
     const bool idle_dp_shard = dp_size() > 1 && requests == 0;
-    CHECK(idle_dp_shard || (requests >= 1 && requests <= 8))
-        << "Native V4.1 draft supports B=1..4 per DP rank, got " << requests;
+    const int64_t max_requests = dp_size() > 1 ? 8 : 64;
+    CHECK(idle_dp_shard || (requests >= 1 && requests <= max_requests))
+        << "Native V4.1 draft supports B=1.." << max_requests
+        << " per DP rank, got " << requests;
     CHECK(!params.enable_graph);
     CHECK(params.use_dflash_proposal_attention);
     int64_t per_req_q = tokens.numel();
@@ -210,13 +212,16 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       }
     }
     // The runtime builds proposal inputs from target inputs. V4.1 target
-    // tables are [SWA,C1,C2], while a projected draft input can carry just
-    // [SWA]. This pure-SWA drafter consumes only that same leading table;
-    // compressed target tables remain target-owned and are never modified.
+    // tables can be [SWA,KV] or [SWA,C1,C2], while a projected draft input
+    // can carry just [SWA]. This pure-SWA drafter consumes only that same
+    // leading table; compressed target tables remain target-owned and are
+    // never modified.
     const int64_t table_count =
         static_cast<int64_t>(params.multi_block_tables.size());
-    CHECK(idle_dp_shard || table_count == 1 || table_count == 3)
-        << "Native V4.1 draft expects [SWA] or target [SWA,C1,C2] tables";
+    CHECK(idle_dp_shard || (table_count >= 1 && table_count <= 3))
+        << "Native V4.1 draft expects [SWA], [SWA,KV], or [SWA,C1,C2] tables, "
+           "got "
+        << table_count;
     if (!idle_dp_shard) {
       CHECK_EQ(params.multi_block_tables[0].dim(), 2);
       CHECK_EQ(params.multi_block_tables[0].size(0), requests);
@@ -335,41 +340,93 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       }
     }
     torch::Tensor hidden;
-    const bool use_draft_graph =
-        dp_size() > 1 ? dp_all_can_graph : (static_draft_ && active_tokens.numel() <= 48);
-    if (use_draft_graph) {
-      auto run_fn = [this](const layer::DeepseekV41DraftInputs& input) {
-        return model_->forward_batched(
-            input.tokens,
-            input.positions,
-            input.caches,
-            input.table,
-            std::vector<int64_t>(input.table.size(0), 0),
-            input.previous_context);
-      };
-      if (dp_size() > 1 && full_draft_graph_) {
-        hidden = draft_graph_->run_dp_lockstep(active_tokens,
-                                               active_positions,
-                                               swa_caches(caches),
-                                               active_table,
-                                               active_prev_contexts,
-                                               dp_any_needs_capture,
-                                               run_fn);
-      } else {
-        hidden = draft_graph_->run(active_tokens,
-                                   active_positions,
-                                   swa_caches(caches),
-                                   active_table,
-                                   active_prev_contexts,
-                                   full_draft_graph_,
-                                   run_fn);
+    const int64_t max_chunk_reqs = std::max<int64_t>(
+        1, std::min<int64_t>(8, 48 / std::max<int64_t>(1, per_req_q)));
+    const bool chunk_dp1 =
+        dp_size() == 1 &&
+        (requests > max_chunk_reqs || active_tokens.numel() > 48);
+    auto run_fn = [this](const layer::DeepseekV41DraftInputs& input) {
+      return model_->forward_batched(
+          input.tokens,
+          input.positions,
+          input.caches,
+          input.table,
+          std::vector<int64_t>(input.table.size(0), 0),
+          input.previous_context);
+    };
+    if (chunk_dp1) {
+      CHECK_LE(per_req_q, 48)
+          << "Native V4.1 draft single-request query exceeds 48: " << per_req_q;
+      std::vector<torch::Tensor> swa_cache_views = swa_caches(caches);
+      torch::Tensor hidden_out;
+      for (int64_t req_start = 0; req_start < requests;
+           req_start += max_chunk_reqs) {
+        const int64_t chunk_reqs =
+            std::min(max_chunk_reqs, requests - req_start);
+        const int64_t tok_start = req_start * per_req_q;
+        const int64_t chunk_toks = chunk_reqs * per_req_q;
+        const torch::Tensor chunk_tokens =
+            active_tokens.narrow(0, tok_start, chunk_toks).contiguous();
+        const torch::Tensor chunk_positions =
+            active_positions.narrow(0, tok_start, chunk_toks).contiguous();
+        const torch::Tensor chunk_table =
+            active_table.narrow(0, req_start, chunk_reqs).contiguous();
+        std::vector<int64_t> chunk_prev(
+            active_prev_contexts.begin() + req_start,
+            active_prev_contexts.begin() + req_start + chunk_reqs);
+        torch::Tensor chunk_hidden;
+        if (static_draft_ && chunk_toks <= 48) {
+          chunk_hidden = draft_graph_->run(chunk_tokens,
+                                           chunk_positions,
+                                           swa_cache_views,
+                                           chunk_table,
+                                           chunk_prev,
+                                           full_draft_graph_,
+                                           run_fn);
+        } else {
+          chunk_hidden = model_->forward_batched(chunk_tokens,
+                                                 chunk_positions,
+                                                 swa_cache_views,
+                                                 chunk_table,
+                                                 chunk_prev);
+        }
+        if (!hidden_out.defined()) {
+          hidden_out = torch::empty(
+              {orig_tokens_numel, chunk_hidden.size(1)}, chunk_hidden.options());
+        }
+        // Copy out immediately because draft_graph_->run reuses entry.output.
+        hidden_out.narrow(0, tok_start, chunk_toks).copy_(chunk_hidden);
       }
+      hidden = std::move(hidden_out);
     } else {
-      hidden = model_->forward_batched(active_tokens,
-                                       active_positions,
-                                       swa_caches(caches),
-                                       active_table,
-                                       active_prev_contexts);
+      const bool use_draft_graph =
+          dp_size() > 1 ? dp_all_can_graph
+                        : (static_draft_ && active_tokens.numel() <= 48);
+      if (use_draft_graph) {
+        if (dp_size() > 1 && full_draft_graph_) {
+          hidden = draft_graph_->run_dp_lockstep(active_tokens,
+                                                 active_positions,
+                                                 swa_caches(caches),
+                                                 active_table,
+                                                 active_prev_contexts,
+                                                 dp_any_needs_capture,
+                                                 run_fn);
+        } else {
+          hidden = draft_graph_->run(active_tokens,
+                                     active_positions,
+                                     swa_caches(caches),
+                                     active_table,
+                                     active_prev_contexts,
+                                     full_draft_graph_,
+                                     run_fn);
+        }
+      } else {
+        hidden = model_->forward_batched(active_tokens,
+                                         active_positions,
+                                         swa_caches(caches),
+                                         active_table,
+                                         active_prev_contexts);
+      }
     }
     if (dp_padded) {
       hidden = hidden.narrow(0, 0, orig_tokens_numel);

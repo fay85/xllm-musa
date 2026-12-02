@@ -324,7 +324,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     } else {
       const int64_t default_single_limit =
           (!owner_attention_ && !deep_ep_ll_)
-              ? 4096
+              ? (indexer_aot_path_.empty() ? 1024 : 4096)
               : layer::kDeepseekV41PrefillTileRows;
       int64_t single_limit =
           selected_rows > 0 ? selected_rows : default_single_limit;
@@ -1162,6 +1162,19 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       if (!is_first) {
         tile_params.embedding.engram_history.clear();
         tile_params.embedding.engram_lookback_token_ids.clear();
+        if (engram_hash_) {
+          const int64_t depth = args_.engram_max_ngram_size() - 1;
+          if (depth > 0 && start >= depth) {
+            const torch::Tensor prev_toks =
+                tokens.narrow(0, start - depth, depth)
+                    .flip({0})
+                    .to(torch::kCPU, torch::kInt32)
+                    .contiguous();
+            const int32_t* ptr = prev_toks.data_ptr<int32_t>();
+            tile_params.embedding.engram_lookback_token_ids.assign(
+                ptr, ptr + depth);
+          }
+        }
         tile_params.parallel.layer_wise_load_synchronizer = nullptr;
       }
       if (!is_last) {
@@ -1258,12 +1271,22 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         }
       }
       if (params.embedding.input_embedding.defined()) {
-        sub.embedding.input_embedding =
-            params.embedding.input_embedding.narrow(
-                0, q_starts[idx], q_lens[idx]);
+        if (has_is_prefilling &&
+            params.execution_batch.is_prefilling[idx] == 0 &&
+            q_lens[idx] == 1) {
+          sub.embedding.input_embedding = torch::Tensor();
+        } else {
+          sub.embedding.input_embedding =
+              params.embedding.input_embedding.narrow(
+                  0, q_starts[idx], q_lens[idx]);
+        }
       }
       if (has_req_ids) {
         sub.embedding.request_ids = {params.embedding.request_ids[idx]};
+      }
+      if (params.num_accepted_tokens_host.size() ==
+          static_cast<size_t>(requests)) {
+        sub.num_accepted_tokens_host = {params.num_accepted_tokens_host[idx]};
       }
       if (lookback_depth > 0) {
         sub.embedding.engram_lookback_token_ids.assign(
@@ -1299,9 +1322,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         if (!out.hidden_states.defined()) {
           return ModelOutput();
         }
-        hidden_parts.emplace_back(std::move(out.hidden_states));
+        // Clone because decode_graph_->run reuses static entry.output across
+        // replays of the same shape bucket.
+        hidden_parts.emplace_back(out.hidden_states.clone());
         if (out.aux_hidden_states.defined()) {
-          aux_parts.emplace_back(std::move(out.aux_hidden_states));
+          aux_parts.emplace_back(out.aux_hidden_states.clone());
         }
       }
       ModelOutput combined(torch::cat(hidden_parts, /*dim=*/0));
