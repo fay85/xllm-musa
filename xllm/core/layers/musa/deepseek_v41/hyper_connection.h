@@ -119,20 +119,33 @@ class DeepseekV41HyperConnection final {
       if (rows > kDeepseekV41PrefillTileRows) {
         CHECK_LE(rows, kDeepseekV41PrefillMaxRows);
         const torch::Tensor flat = packed.flatten(1);
-        const auto prenorm = [&](int64_t start, int64_t count) {
-          const torch::Tensor tile = flat.narrow(0, start, count);
-          return prefill_fused_prenorm_reduce_ && count > 8
+        const auto prenorm_call = [&](const torch::Tensor& x) {
+          return prefill_fused_prenorm_reduce_ && x.size(0) > 8
                      ? kernel::musa::deepseek_v41_mhc_prenorm_fused(
-                           tile, fn_, mate_prenorm_directory_, norm_eps_)
+                           x, fn_, mate_prenorm_directory_, norm_eps_)
                      : kernel::musa::deepseek_v41_mhc_prenorm(
-                           tile, fn_, mate_prenorm_directory_, norm_eps_);
+                           x, fn_, mate_prenorm_directory_, norm_eps_);
         };
-        std::vector<torch::Tensor> normalized;
-        deepseek_v41_for_each_prefill_tile(
-            rows, [&](int64_t start, int64_t count) {
-              normalized.emplace_back(prenorm(start, count));
-            });
-        mixes = torch::cat(normalized, 0);
+        // Round 21: one MATE prenorm GEMM per prepare instead of
+        // ceil(rows / 512) tiles. The library accepts rows far past the old
+        // 512-row tile cap (probe scripts/41_round21_mhc_rowprobe.py:
+        // bit-exact vs 512-row slices at 1024/2048 rows, TF32 rel 3.7e-4
+        // unchanged) and scales sub-linearly (idle S5000: four 512-row
+        // calls cost 4 x 26.5us vs one 2048-row call at 59.1us; a 512-row
+        // split-K launch is only ~128 CTAs, so the ramp dominates).
+        static const bool big_tile_prenorm =
+            util::get_bool_env("XLLM_DSV41_MHC_PRENORM_BIG_TILE", true);
+        if (big_tile_prenorm && rows <= 4096) {
+          mixes = prenorm_call(flat);
+        } else {
+          std::vector<torch::Tensor> normalized;
+          deepseek_v41_for_each_prefill_tile(
+              rows, [&](int64_t start, int64_t count) {
+                normalized.emplace_back(
+                    prenorm_call(flat.narrow(0, start, count)));
+              });
+          mixes = torch::cat(normalized, 0);
+        }
       } else if ((decode_fused_prenorm_reduce_ && fuse_rows) ||
                  (prefill_fused_prenorm_reduce_ && rows > 8 && rows <= 512)) {
         const DeepseekV41ProfileRange reduce_range("V41/mHC/fused_prenorm");

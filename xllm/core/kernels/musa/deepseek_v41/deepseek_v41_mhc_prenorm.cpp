@@ -34,7 +34,10 @@ torch::Tensor mhc_prenorm(const torch::Tensor& residual_flat,
   CHECK_EQ(fn.size(0), 24);
   CHECK_EQ(fn.size(1), residual_flat.size(1));
   CHECK_GT(residual_flat.size(0), 0);
-  CHECK_LE(residual_flat.size(0), 512);
+  // Round 21: probe-validated to 4096 rows (scripts/41_round21_mhc_rowprobe:
+  // bit-exact vs 512-row slices); the previous 512 cap mirrored the caller
+  // tile size, not a library limit.
+  CHECK_LE(residual_flat.size(0), 4096);
   CHECK_GE(residual_flat.size(1), 1024);
   CHECK_EQ(residual_flat.size(1) % 1024, 0);
   CHECK(std::isfinite(epsilon) && epsilon > 0.0);

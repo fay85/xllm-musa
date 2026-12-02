@@ -65,7 +65,8 @@ torch::Tensor deepseek_v41_mhc_prenorm_reduce(const torch::Tensor& partial,
   CHECK_EQ(square_sum.size(0), partial.size(0));
   CHECK_EQ(square_sum.size(1), partial.size(1));
   CHECK_GE(partial.size(1), 0);
-  CHECK_LE(partial.size(1), 512);
+  // Round 21: grid is one block per row (rows-generic); 4096 probe-validated.
+  CHECK_LE(partial.size(1), 4096);
   CHECK_GT(hidden_width, 0);
   CHECK(std::isfinite(epsilon) && epsilon > 0.0);
   torch::DeviceGuard guard(partial.device());
