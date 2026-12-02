@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/framework/speculative/spec_input_builder.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_worker_impl.h"
+#include "util/env_var.h"
 #include "util/slice.h"
 #include "util/tensor_helper.h"
 #include "util/timer.h"
@@ -253,6 +254,23 @@ bool SpeculativeWorkerImpl::init_model(const std::string& model_weights_path,
         model_weights_path, random_seed, master_status);
     if (result) {
       dtype_ = impl_->dtype();
+#if defined(USE_MUSA)
+      // The outer worker also launches speculative preparation and forwards.
+      // Keep its compute stream policy aligned with the target/draft workers.
+      static const bool use_pool_compute_stream = util::get_bool_env(
+          "XLLM_MUSA_POOL_COMPUTE_STREAM", /*default_value=*/true);
+      const bool is_qwen3 =
+          impl_->context_.get_model_args().model_type() == "qwen3";
+      if (use_pool_compute_stream && !is_qwen3) {
+        compute_stream_ = device_.get_stream_from_pool();
+      } else if (use_pool_compute_stream) {
+        LOG(WARNING) << "MUSA pool compute streams are not validated for Qwen3 "
+                        "attention; using the default compute stream.";
+      }
+      LOG(INFO) << "MUSA speculative compute stream initialized: "
+                << *compute_stream_ << ", use_pool_compute_stream="
+                << (use_pool_compute_stream && !is_qwen3);
+#endif
     }
   }
   enable_fused_kernel_ =
@@ -432,7 +450,11 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
     const ForwardInput& input,
     ForwardInput& validate_input,
     const bool repeat_unique_history) {
-  validate_input = input.to(device_, dtype_);
+  // This builder consumes the already materialized host fields. Re-decoding
+  // the original wire payload would append its manager tables a second time.
+  validate_input = input;
+  validate_input.input_host_buffer_has_layout = false;
+  validate_input = validate_input.to(device_, dtype_);
   validate_input.device_tensors_ready = false;
   auto& input_params = validate_input.input_params;
   torch::TensorOptions token_options = validate_input.token_ids.options();
@@ -448,9 +470,17 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
   // with an N+1-token query so recurrent state is checkpointed and committed
   // by the model's spec-verify kernel instead of being expanded into N+1
   // independent decode rows.
+  bool use_compact_dsv4 = false;
+#if defined(USE_MUSA)
+  use_compact_dsv4 =
+      SpeculativeConfig::is_dspark_algorithm(
+          options_.speculative_algorithm()) &&
+      util::is_deepseek_v4_model_type(
+          impl_->context_.get_model_args().model_type());
+#endif
   const bool use_chunked_spec_verify =
       ::xllm::SpeculativeConfig::get_instance().enable_atb_spec_kernel() ||
-      input.input_params.is_spec_verify;
+      input.input_params.is_spec_verify || use_compact_dsv4;
   specBuilder::DecodeRowContext row_ctx =
       specBuilder::make_decode_row_context(input);
 
@@ -516,7 +546,13 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
   } else {
     input_params.meta.q_max_seq_len = num_val_tokens;
-    input_params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+    input_params.meta.batch_forward_type =
+        use_compact_dsv4 ? BatchForwardType::DECODE
+                         : BatchForwardType::CHUNKED_PREFILL;
+    if (use_compact_dsv4) {
+      input_params.is_spec_verify = true;
+      input_params.attn_metadata.reset();
+    }
   }
   if (use_chunked_spec_verify) {
     specBuilder::update_input_params(input_params,
@@ -572,7 +608,9 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
     const ForwardInput& input,
     ForwardInput& validate_input,
     const std::vector<int32_t>& per_seq_val_tokens) {
-  validate_input = input.to(device_, dtype_);
+  validate_input = input;
+  validate_input.input_host_buffer_has_layout = false;
+  validate_input = validate_input.to(device_, dtype_);
   validate_input.device_tensors_ready = false;
   auto& input_params = validate_input.input_params;
   torch::TensorOptions token_options = validate_input.token_ids.options();

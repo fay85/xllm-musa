@@ -53,6 +53,11 @@ limitations under the License.
 #include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/layers/npu_torch/deepseek_sparse_attention.h"
 #endif
+#if defined(USE_MUSA)
+#include "core/kernels/musa/musa_dsv4_ops_api.h"
+#include "core/layers/musa/deepseek_v41/prefill_tail.h"
+#include "core/util/env_var.h"
+#endif
 #include "core/framework/constraint/draft_validation.h"
 #include "core/framework/speculative/spec_input_builder.h"
 #include "core/framework/speculative/spec_verify.h"
@@ -73,6 +78,14 @@ using speculative_worker::clear_all_output_embeddings;
 using speculative_worker::clear_selected_embeddings;
 using speculative_worker::record_metadata_ready_event;
 using speculative_worker::wait_metadata_ready_event;
+
+bool dsv4_fast_greedy_verify_enabled() {
+#if defined(USE_MUSA)
+  return util::get_bool_env("XLLM_DSV4_FAST_GREEDY_VERIFY", false);
+#else
+  return false;
+#endif
+}
 
 runtime::Options target_options(const runtime::Options& options) {
   runtime::Options opts = options;
@@ -559,6 +572,12 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
     context_ = impl_->context_;
     target_is_hybrid_recurrent_ =
         has_linear_attention_layers(impl_->context_.get_model_args());
+#if defined(USE_MUSA)
+    target_is_hybrid_recurrent_ |=
+        util::is_deepseek_v41_model_type(
+            impl_->context_.get_model_args().model_type()) &&
+        util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE", false);
+#endif
   }
 
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
@@ -757,7 +776,14 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
       input.input_params.use_dflash_proposal_attention ||
       (proposal_attention_enabled_ && !input.input_params.meta.is_graph_warmup);
   query_input.input_params.meta.batch_forward_type = draft_batch_forward_type();
-  if (draft_impl_->context_.get_model_args().dummy_token_count() == 1) {
+  const bool is_dsv4_dspark_draft = util::is_deepseek_v4_dspark_model_type(
+      draft_impl_->context_.get_model_args().model_type());
+  if (options_.dp_size() > 1 && is_dsv4_dspark_draft && draft_width > 1) {
+    // Under DP8-Attention + EP8-MoE, preserve the active draft query width so
+    // idle DP ranks join the same DSpark draft bucket in lockstep.
+    query_input.input_params.meta.q_max_seq_len = draft_width;
+    query_input.input_params.meta.actual_num_sequences = 0;
+  } else if (draft_impl_->context_.get_model_args().dummy_token_count() == 1) {
     // The metadata builder uses zero query length to materialize a dummy row.
     query_input.input_params.meta.q_max_seq_len = 0;
   } else {
@@ -783,7 +809,18 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
   // Idle decode joins the busy ranks' target validate. Mark the same spec
   // verify flag so every rank captures one expanded graph instead of a
   // separate width-1 graph on the dummy row.
-  validate_input.input_params.is_spec_verify = target_is_hybrid_recurrent_;
+  const bool is_dsv4_dp_target_verify =
+      options_.dp_size() > 1 &&
+      util::is_deepseek_v4_model_type(
+          impl_->context_.get_model_args().model_type()) &&
+      options_.num_speculative_tokens() > 0;
+  validate_input.input_params.is_spec_verify =
+      target_is_hybrid_recurrent_ || is_dsv4_dp_target_verify;
+  if (is_dsv4_dp_target_verify) {
+    validate_input.input_params.meta.q_max_seq_len =
+        options_.num_speculative_tokens() + 1;
+    validate_input.input_params.meta.actual_num_sequences = 0;
+  }
   // DSpark's N-wide draft geometry must be rescaled to (N+1) for the target's
   // anchor + drafts forward.
   scale_speculative_parallel_token_counts(
@@ -855,20 +892,52 @@ void DFlashWorkerImpl::finish_empty_decode(
 std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     const ForwardInput& input) {
   commit_pending_context();
+#if defined(USE_MUSA)
+  // Target/context work uses compute_stream_, but bootstrap index_select and
+  // EmbeddingCache tail clones previously escaped onto the caller's default
+  // stream. Keep all prefill output consumers in one ordered stream.
+  c10::StreamGuard prefill_stream_guard = compute_stream_->set_stream_guard();
+#endif
   Timer timer;
   ForwardInput processed_target_input;
-  ForwardOutput output =
-      speculative_worker::run_worker_no_sync(*impl_,
-                                             input,
-                                             *prepare_stream_,
-                                             *compute_stream_,
-                                             &processed_target_input)
-          .value();
+  bool cache_only = false;
+  ForwardOutput output;
+  {
+#if defined(USE_MUSA)
+    const bool skip_ced =
+        util::get_bool_env("XLLM_DSV41_SKIP_INTERMEDIATE_CED", false);
+    const auto& ip = input.input_params;
+    const auto& next = ip.embedding.extra_token_ids;
+    const bool has_next = next.size() == 1 && next.front() >= 0;
+    const bool samples = input.sampling_params.selected_token_idxes.defined();
+    const bool eligible =
+        skip_ced &&
+        util::is_deepseek_v41_model_type(
+            impl_->context_.get_model_args().model_type()) &&
+        ip.meta.num_sequences == 1 && has_next && !samples &&
+        input.token_ids.numel() > 512;
+    const layer::DeepseekV41CacheOnlyPrefillGuard guard(eligible);
+#endif
+    output = speculative_worker::run_worker_no_sync(*impl_,
+                                                    input,
+                                                    *prepare_stream_,
+                                                    *compute_stream_,
+                                                    &processed_target_input)
+                 .value();
+#if defined(USE_MUSA)
+    cache_only = layer::DeepseekV41CacheOnlyPrefillGuard::active();
+    if (cache_only) {
+      LOG_FIRST_N(INFO, 4)
+          << "V41_CACHE_ONLY_PREFILL_GUARD active tokens="
+          << input.token_ids.numel();
+    }
+#endif
+  }
   COUNTER_ADD(speculative_execution_latency_seconds_target,
               timer.elapsed_seconds());
 
   const torch::Tensor& embeddings = output.sample_output.embeddings;
-  if (embeddings.defined()) {
+  if (!cache_only && embeddings.defined()) {
     const int64_t num_context_tokens = embeddings.size(0);
     const bool is_mrope_positions = dflash_detail::is_mrope_context_positions(
         processed_target_input.positions_host, num_context_tokens);
@@ -939,6 +1008,12 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
                 timer.elapsed_seconds());
   }
 
+  // Embedding ids are recycled across requests when the scheduler does not
+  // attach request ids. Clear the old tail at every new prefill, including
+  // paths without selected_token_idxes (for example prefix-cache/chunked
+  // bootstrap requests), so verify cannot inherit a previous request's
+  // accepted embedding or position offset.
+  embedding_cache_->clear(input.input_params.embedding.embedding_ids);
   if (input.sampling_params.selected_token_idxes.defined()) {
     embedding_cache_->write_prefill_target_context(
         input.input_params.embedding.embedding_ids,
@@ -965,6 +1040,19 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
   } else {
     clear_all_output_embeddings(output);
   }
+
+#if defined(USE_MUSA)
+  // write_context_kv synchronizes before the bootstrap/tail operations above.
+  // Those later operations are also part of the prefill completion contract:
+  // the next prepare stream and the RPC host-copy must not see partial tails.
+  if (enable_schedule_overlap()) {
+    output.ready_event = compute_stream_->record_event_or_sync();
+  } else {
+    CHECK_EQ(compute_stream_->synchronize(), 0)
+        << "failed to finalize DSpark prefill outputs";
+    output.retained_inputs.clear();
+  }
+#endif
 
   consumed_context_tensors_.clear();
   if (!enable_schedule_overlap() && !driver_ && !dp_driver_) {
@@ -1895,6 +1983,29 @@ SampleOutput DFlashWorkerImpl::validate(
         target_next_tokens_2d.gather(/*dim=*/1, bonus_idx).view({-1, 1});
   }
 
+#if defined(USE_MUSA)
+  const bool reuse_greedy_ids =
+      dsv4_fast_greedy_verify_enabled() &&
+      sampling_params.all_greedy_sample && !target_output.logprobs &&
+      per_seq_val_tokens.empty() &&
+      !sampling_params.frequency_penalties.defined() &&
+      !sampling_params.presence_penalties.defined() &&
+      !sampling_params.repetition_penalties.defined() && num_val_tokens <= 32;
+  if (reuse_greedy_ids) {
+    SampleOutput fast_output;
+    torch::Tensor accepted = torch::empty_like(target_next_tokens_2d);
+    fast_output.next_tokens = kernel::musa::deepseek_v4_greedy_verify_tokens(
+        draft_proposal.token_ids().to(target_next_tokens_2d).contiguous(),
+        target_next_tokens_2d.contiguous(),
+        accepted);
+    LOG_FIRST_N(INFO, 1)
+        << "[DSV4_FAST_GREEDY_VERIFY] reuse sampled ids and fuse prefix mask";
+    const torch::Tensor& embeddings = target_output.sample_output.embeddings;
+    fast_output.embeddings =
+        embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
+    return fast_output;
+  }
+#endif
   torch::Tensor target_logits = target_output.logits.view(
       {batch_size, num_val_tokens, target_output.logits.size(/*dim=*/-1)});
   return spec_verify::run_rejection_sampling(
@@ -2162,13 +2273,22 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
         torch::tensor(accepted_prefix_lengths,
                       validate_input.token_ids.options().dtype(torch::kInt32));
     if (!input_params.attention.host.q_seq_lens.empty()) {
-      std::vector<int32_t> q_cu_seq_lens;
-      q_cu_seq_lens.reserve(input_params.attention.host.q_seq_lens.size() + 1);
-      q_cu_seq_lens.emplace_back(0);
-      for (int32_t q_len : input_params.attention.host.q_seq_lens) {
-        q_cu_seq_lens.emplace_back(q_cu_seq_lens.back() + q_len);
+      const auto& q_seq_lens = input_params.attention.host.q_seq_lens;
+      const bool already_cumulative =
+          q_seq_lens.size() ==
+              static_cast<size_t>(input.input_params.meta.num_sequences + 1) &&
+          q_seq_lens.front() == 0;
+      if (already_cumulative) {
+        input_params.attention.host.q_cu_seq_lens = q_seq_lens;
+      } else {
+        std::vector<int32_t> q_cu_seq_lens;
+        q_cu_seq_lens.reserve(q_seq_lens.size() + 1);
+        q_cu_seq_lens.emplace_back(0);
+        for (int32_t q_len : q_seq_lens) {
+          q_cu_seq_lens.emplace_back(q_cu_seq_lens.back() + q_len);
+        }
+        input_params.attention.host.q_cu_seq_lens = std::move(q_cu_seq_lens);
       }
-      input_params.attention.host.q_cu_seq_lens = std::move(q_cu_seq_lens);
     }
     // The generic builder materializes the device buffer before the hybrid
     // cumulative lengths above are canonicalized.  Rebind it so GDN sees
