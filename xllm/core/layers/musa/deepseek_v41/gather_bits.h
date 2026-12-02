@@ -22,6 +22,25 @@ namespace xllm::layer {
 inline torch::Tensor deepseek_v41_gather_bf16_bits(const torch::Tensor& input,
                                                    ProcessGroup* group,
                                                    bool enabled) {
+  // Bit-exact IPC custom AllGather for small/batched decode & draft shards
+  // (rows <= 96). Safe inside MUSA Graph capture on both MUSA 4.3.10 and 5.3.0
+  // because it never invokes ProcessGroupMCCL::WorkMCCL.
+  if (group != nullptr && group->world_size() > 1 &&
+      input.device().type() == torch::kPrivateUse1 && input.dim() == 2 &&
+      input.size(0) > 0 && input.size(0) <= 96 && input.size(1) > 0) {
+    const int64_t world_size = group->world_size();
+    const int64_t total_bytes =
+        static_cast<int64_t>(input.nbytes()) * world_size;
+    if (total_bytes > 0 && total_bytes <= kMusaCustomArMaxBytes) {
+      torch::DeviceGuard guard(input.device());
+      torch::Tensor input_contig = input.contiguous();
+      if (auto gathered = musa_allgather_custom(group, input_contig)) {
+        return gathered->permute({1, 0, 2})
+            .reshape({input_contig.size(0), world_size * input_contig.size(1)})
+            .contiguous();
+      }
+    }
+  }
   constexpr int64_t kMaxRows = 6;
   constexpr int64_t kMaxEncodedBytes = 4 * 1024 * 1024;
   const bool supported =
