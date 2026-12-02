@@ -94,10 +94,6 @@ DEFINE_string(engram_config,
               "The Python NPU executor accepts cpu_offload and "
               "dp_shared_memory, both disabled by default.");
 
-DEFINE_bool(enable_swa_bounded_replay,
-            false,
-            "Lossy V4.1 prefill experiment; enabled only by explicit opt-in.");
-
 // NOTE: This is an experimental flag,
 //       it needs to be removed after the function is stable.
 DEFINE_bool(

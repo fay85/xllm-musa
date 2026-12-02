@@ -30,6 +30,14 @@ foreach(_env_name MATE_MUSA_ARCH_LIST MUSA_HOME MUSA_LIBDEVICE_PATH
   string(APPEND _MUSA_OPS_ENV_CONTENT "${_env_name}=$ENV{${_env_name}}\n")
 endforeach()
 file(GENERATE OUTPUT "${_MUSA_OPS_ENV}" CONTENT "${_MUSA_OPS_ENV_CONTENT}")
+option(
+  XLLM_MUSA_EXTERNAL_OPS
+  "Use external prebuilt FLASHINFER_OPS_PATH ops and generate header-only musa_aot_config.h"
+  ON)
+set(_MUSA_AOT_EXTRA_ARGS "")
+if(XLLM_MUSA_EXTERNAL_OPS)
+  list(APPEND _MUSA_AOT_EXTRA_ARGS --header-only)
+endif()
 # The depfile records toolchain/package inputs and bundle assets. Build flags
 # are configure-time inputs, like the host/device compiler configuration.
 add_custom_command(OUTPUT "${_MUSA_OPS_STAMP}"
@@ -41,6 +49,7 @@ add_custom_command(OUTPUT "${_MUSA_OPS_STAMP}"
     --jobs "${XLLM_MUSA_AOT_JOBS}"
     --stamp "${_MUSA_OPS_STAMP}"
     --depfile "${_MUSA_OPS_DEPFILE}"
+    ${_MUSA_AOT_EXTRA_ARGS}
   BYPRODUCTS "${_MUSA_OPS_HEADER}"
   DEPFILE "${_MUSA_OPS_DEPFILE}"
   DEPENDS build.py aot_config.py aot_bundle.py triton_kernel/fused_moe.py

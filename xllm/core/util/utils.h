@@ -181,8 +181,6 @@ inline bool is_target_mtp_model_type(std::string_view model_type,
 
 inline constexpr std::string_view kDeepseekV4DSparkModelType =
     "deepseek_v4_dspark";
-inline constexpr std::string_view kDeepseekV41DSparkModelType =
-    "deepseek_v41_dspark";
 
 // Python-path V4.1 DSpark draft. The draft body is the checkpoint's
 // mtp.0/1/2 block drafter; the C++ executor implements it as the C++ TORCH
@@ -215,10 +213,6 @@ inline bool is_deepseek_v41_model_type(std::string_view model_type) {
 inline bool is_deepseek_v41_family_model_type(std::string_view model_type) {
   return model_type == kDeepseekV41ModelType ||
          model_type == kDeepseekV41DSparkModelType;
-}
-
-inline int32_t deepseek_v4_normalize_compress_ratio(int32_t ratio) {
-  return ratio <= 1 ? 1 : ratio;
 }
 
 inline bool is_deepseek_v4_model_type(std::string_view model_type) {

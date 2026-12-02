@@ -351,7 +351,7 @@ def header_content(
     lines.append(f"inline constexpr std::array<const char*, {len(tilelang)}> kTileLangOperatorUris = {{")
     lines.extend(f"  {r['constant']}," for r in tilelang)
     lines.append("};")
-    artifacts = {"manifest.json": manifest_sha512}
+    artifacts = {"manifest.json": manifest_sha512} if bundle_id else {}
     for record in operators:
         name = record["name"]
         artifacts[f"{name}/{name}.so"] = record["sha512"]

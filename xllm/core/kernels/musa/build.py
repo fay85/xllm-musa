@@ -31,8 +31,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import logging
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
-from scripts.logger import logger
+try:
+    from scripts.logger import logger
+except ModuleNotFoundError:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    logger = logging.getLogger("xllm.musa_aot")
 from xllm.core.kernels.musa import aot_bundle
 from xllm.core.kernels.musa.aot_config import (
     FA3_METADATA_BATCH_PER_WARP,
@@ -580,6 +585,11 @@ def _main() -> None:
         "--jobs", type=int, default=os.getenv("XLLM_MUSA_AOT_JOBS", os.getenv("MAX_JOBS", os.cpu_count() or 1))
     )
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument(
+        "--header-only",
+        action="store_true",
+        help="Generate header-only musa_aot_config.h for external prebuilt FLASHINFER_OPS_PATH ops.",
+    )
     parser.add_argument("--stamp", type=Path)
     parser.add_argument("--depfile", type=Path)
     args = parser.parse_args()
@@ -587,6 +597,37 @@ def _main() -> None:
         parser.error("--jobs must be positive")
     if (args.stamp is None) != (args.depfile is None) or (args.check_only and args.stamp is not None):
         parser.error("--stamp and --depfile must be supplied together, only when building")
+    if args.header_only:
+        output_dir = args.output_dir.resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        aot_bundle.write_if_changed(
+            args.header.resolve(),
+            header_content(
+                bundle_id="",
+                operators=[],
+                fused_moe_kernels=[],
+                manifest_sha512="",
+            ),
+        )
+        if args.stamp is not None:
+            deps = [Path(__file__).resolve(), Path(__file__).resolve().with_name("aot_config.py")]
+            def _escape_hdr(path: Path) -> str:
+                return (
+                    str(path.absolute())
+                    .replace("\\", "\\\\")
+                    .replace("$", "$$")
+                    .replace("#", "\\#")
+                    .replace(" ", "\\ ")
+                    .replace(":", "\\:")
+                )
+            aot_bundle.write_if_changed(
+                args.depfile,
+                _escape_hdr(args.stamp) + ": " + " ".join(_escape_hdr(p) for p in deps) + "\n",
+            )
+            args.stamp.parent.mkdir(parents=True, exist_ok=True)
+            args.stamp.touch()
+        logger.info("Generated header-only musa_aot_config.h (external prebuilt ops mode).")
+        return
     _build_bundle(
         args.output_dir.resolve(), args.build_dir.resolve(), args.header.resolve(), args.jobs, args.check_only
     )
