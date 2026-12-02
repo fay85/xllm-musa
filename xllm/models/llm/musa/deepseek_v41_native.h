@@ -407,6 +407,19 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               << ", engram_layers=" << args_.engram_layer_ids().size();
   }
 
+  torch::Tensor get_input_embeddings(const torch::Tensor& tokens) {
+    CHECK(model_);
+    torch::DeviceGuard guard(device());
+    if (!tokens.defined() || tokens.numel() == 0) {
+      return torch::empty({0, args_.hidden_size()}, options_);
+    }
+    const torch::Tensor dev_tokens =
+        tokens.device() == device()
+            ? tokens
+            : tokens.to(device(), /*non_blocking=*/true);
+    return model_->prepare_embeddings(dev_tokens);
+  }
+
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
@@ -419,8 +432,6 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         << "Native V4.1 multi-request decode requires explicit batch policy";
     CHECK(!params.enable_graph);
     CHECK(!params.is_spec_verify || native_dspark_);
-    CHECK(!params.embedding.input_embedding.defined())
-        << "Native V4.1 text only";
     std::vector<int64_t> context_lengths;
     int64_t per_req_q = tokens.numel();
     std::optional<int64_t> q_length;
@@ -815,7 +826,26 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       }
     }
     std::optional<torch::Tensor> prepared_embedding;
-    if (owner_gather_outside_graph_) {
+    const bool has_vlm_input_embedding =
+        params.embedding.input_embedding.defined() &&
+        params.embedding.input_embedding.numel() > 0;
+    if (has_vlm_input_embedding) {
+      torch::Tensor emb = params.embedding.input_embedding;
+      if (emb.device() != device()) {
+        emb = emb.to(device(), /*non_blocking=*/true);
+      }
+      if (emb.scalar_type() != options_.dtype().toScalarType()) {
+        emb = emb.to(options_.dtype().toScalarType());
+      }
+      CHECK_EQ(emb.dim(), 2);
+      CHECK_EQ(emb.size(0), orig_tokens_numel);
+      if (active_tokens.numel() > orig_tokens_numel) {
+        const int64_t pad_rows = active_tokens.numel() - orig_tokens_numel;
+        emb = torch::cat(
+            {emb, torch::zeros({pad_rows, emb.size(1)}, emb.options())}, 0);
+      }
+      prepared_embedding = std::move(emb);
+    } else if (owner_gather_outside_graph_) {
       prepared_embedding = model_->prepare_embeddings(active_tokens);
     }
     torch::Tensor hidden;
@@ -846,7 +876,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             ? decode_graph_->capacity_for(unified_cap_length)
             : 0;
     const bool local_can_graph =
-        decode_graph_ &&
+        !has_vlm_input_embedding && decode_graph_ &&
         decode_graph_->supports_length(unified_cap_length) &&
         active_reqs >= 1 && active_reqs <= 8 &&
         (active_per_req_q == 1 ||
@@ -954,7 +984,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                               mask,
                                               active_per_req_q,
                                               auxiliary_.get(),
-                                              /*decode_capacity=*/0);
+                                              /*decode_capacity=*/0,
+                                              prepared_embedding);
     } else {
       hidden = model_->forward_with_capture(active_tokens,
                                             active_positions,

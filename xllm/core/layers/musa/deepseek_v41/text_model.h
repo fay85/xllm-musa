@@ -182,8 +182,7 @@ class DeepseekV41TextModel final {
     const int64_t world =
         attention_group_ == nullptr ? 1 : attention_group_->world_size();
     if (decode_capacity == 0 && !owner_attention_ && !cache_only &&
-        auxiliary != nullptr && bounded_replay_ &&
-        !prepared_embedding.has_value() && world > 1 &&
+        auxiliary != nullptr && bounded_replay_ && world > 1 &&
         replay_window_ > 0 && replay_window_ % world == 0 &&
         input_ids.numel() % world != 0) {
       const int64_t total_n = input_ids.numel();
@@ -210,6 +209,15 @@ class DeepseekV41TextModel final {
             engram_mask.has_value()
                 ? std::make_optional(engram_mask->narrow(0, head_n, tail_n))
                 : std::nullopt;
+        const auto head_emb =
+            prepared_embedding.has_value()
+                ? std::make_optional(prepared_embedding->narrow(0, 0, head_n))
+                : std::nullopt;
+        const auto tail_emb =
+            prepared_embedding.has_value()
+                ? std::make_optional(
+                      prepared_embedding->narrow(0, head_n, tail_n))
+                : std::nullopt;
         LOG_FIRST_N(INFO, 4)
             << "V41_NON_MULT8_SPLIT total=" << total_n << " head=" << head_n
             << " (cache_only, partitioned) + tail=" << tail_n;
@@ -224,7 +232,7 @@ class DeepseekV41TextModel final {
                                    head_mask,
                                    nullptr,
                                    /*decode_capacity=*/0,
-                                   /*prepared_embedding=*/std::nullopt,
+                                   head_emb,
                                    /*cache_only=*/true);
         torch::Tensor tail_out =
             forward_with_capture(input_ids.narrow(0, head_n, tail_n),
@@ -238,7 +246,7 @@ class DeepseekV41TextModel final {
                                  tail_mask,
                                  auxiliary,
                                  /*decode_capacity=*/0,
-                                 /*prepared_embedding=*/std::nullopt,
+                                 tail_emb,
                                  /*cache_only=*/false);
         CHECK_EQ(tail_out.size(0), replay_window_);
         last_output_row_offset_ = total_n - replay_window_;
@@ -246,7 +254,7 @@ class DeepseekV41TextModel final {
       }
     }
     if (decode_capacity == 0 && !owner_attention_ && !cache_only &&
-        auxiliary == nullptr && !prepared_embedding.has_value() && world > 1 &&
+        auxiliary == nullptr && world > 1 &&
         input_ids.numel() > kDeepseekV41PrefillTileRows &&
         input_ids.numel() % world != 0) {
       const int64_t aligned = (input_ids.numel() / world) * world;
@@ -269,6 +277,14 @@ class DeepseekV41TextModel final {
           engram_mask.has_value()
               ? std::make_optional(engram_mask->narrow(0, aligned, rem))
               : std::nullopt;
+      const auto head_emb =
+          prepared_embedding.has_value()
+              ? std::make_optional(prepared_embedding->narrow(0, 0, aligned))
+              : std::nullopt;
+      const auto tail_emb =
+          prepared_embedding.has_value()
+              ? std::make_optional(prepared_embedding->narrow(0, aligned, rem))
+              : std::nullopt;
       torch::Tensor head_out = forward_with_capture(
           input_ids.narrow(0, 0, aligned),
           positions.narrow(0, 0, aligned),
@@ -280,7 +296,8 @@ class DeepseekV41TextModel final {
           slice_engram(0, aligned),
           head_mask,
           nullptr,
-          /*decode_capacity=*/0);
+          /*decode_capacity=*/0,
+          head_emb);
       const int64_t head_offset = last_output_row_offset_;
       torch::Tensor tail_out = forward_with_capture(
           input_ids.narrow(0, aligned, rem),
@@ -293,13 +310,13 @@ class DeepseekV41TextModel final {
           slice_engram(aligned, rem),
           tail_mask,
           nullptr,
-          /*decode_capacity=*/0);
+          /*decode_capacity=*/0,
+          tail_emb);
       CHECK_EQ(last_output_row_offset_, 0);
       last_output_row_offset_ = head_offset;
       return torch::cat({head_out, tail_out}, 0);
     }
     if (prepared_embedding.has_value()) {
-      CHECK(owner_attention_);
       CHECK_EQ(prepared_embedding->device(), embedding_.device());
       CHECK_EQ(prepared_embedding->scalar_type(), embedding_.scalar_type());
       CHECK_EQ(prepared_embedding->dim(), 2);
@@ -484,7 +501,8 @@ class DeepseekV41TextModel final {
       const std::optional<torch::Tensor>& engram_mask,
       int64_t per_req_q = 1,
       AuxHiddenCapture* auxiliary = nullptr,
-      int64_t decode_capacity = 0) {
+      int64_t decode_capacity = 0,
+      const std::optional<torch::Tensor>& prepared_embedding = std::nullopt) {
     CHECK(input_ids.defined() && positions.defined());
     CHECK_EQ(input_ids.device(), embedding_.device());
     CHECK_EQ(positions.device(), embedding_.device());
@@ -505,10 +523,19 @@ class DeepseekV41TextModel final {
     CHECK_LE(per_req_q, 6);
     CHECK_EQ(num_reqs * per_req_q, input_ids.size(0));
     torch::DeviceGuard guard(embedding_.device());
-    torch::Tensor hidden =
-        torch::embedding(embedding_, input_ids.to(torch::kInt64));
-    hidden = deepseek_v41_gather_bf16_bits(
-        hidden, attention_group_, gather_bf16_bits_);
+    torch::Tensor hidden;
+    if (prepared_embedding.has_value()) {
+      CHECK_EQ(prepared_embedding->device(), embedding_.device());
+      CHECK_EQ(prepared_embedding->scalar_type(), embedding_.scalar_type());
+      CHECK_EQ(prepared_embedding->dim(), 2);
+      CHECK_EQ(prepared_embedding->size(0), input_ids.numel());
+      CHECK_EQ(prepared_embedding->size(1), norm_.numel());
+      hidden = prepared_embedding.value();
+    } else {
+      hidden = torch::embedding(embedding_, input_ids.to(torch::kInt64));
+      hidden = deepseek_v41_gather_bf16_bits(
+          hidden, attention_group_, gather_bf16_bits_);
+    }
     hidden = hidden.unsqueeze(1).expand({-1, 4, -1}).contiguous();
     torch::Tensor pre_mix = torch::zeros(
         {input_ids.size(0), 4}, hidden.options().dtype(torch::kFloat32));

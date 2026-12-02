@@ -18,6 +18,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:llm/musa/deepseek_v41_native.h>
     $<$<BOOL:${USE_MUSA}>:llm/musa/deepseek_v41_dspark_native.h>
     $<$<BOOL:${USE_MUSA}>:llm/musa/deepseek_v41_checkpoint.h>
+    $<$<BOOL:${USE_MUSA}>:vlm/musa/deepseek_v41_vlm.h>
     dit/utils/lanczos_resample.h
     $<$<BOOL:${USE_NPU}>:dit/utils/dit_block_weight_manager.h>
     py_model_helper.h

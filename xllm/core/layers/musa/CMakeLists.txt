@@ -57,6 +57,7 @@ set(_MUSA_LAYERS_HDRS
   deepseek_v41/state_checkpoint.h
   deepseek_v41/text_model.h
   deepseek_v41/token_cache.h
+  deepseek_v41/deepseek_v41_vision.h
   deepseek_v41/w4a8_experts.h
   dflash2_context_kv.h
 )
@@ -83,6 +84,7 @@ set(_MUSA_LAYERS_SRCS
   deepseek_v4/dsa_metadata_builder_musa.cpp
   deepseek_v4/deepseek_v4_gate.cpp
   deepseek_v4/deepseek_v4_moe.cpp
+  deepseek_v41/deepseek_v41_vision.cpp
   dflash2_context_kv.cpp
 )
 set(_DSV4_ROLE_LAYER_SOURCES

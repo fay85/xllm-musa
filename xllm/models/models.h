@@ -129,6 +129,7 @@ limitations under the License.
 #include "llm/deepseek_v4_dspark.h"                      // IWYU pragma: keep
 #include "models/llm/musa/deepseek_v41_dspark_native.h"  // IWYU pragma: keep
 #include "models/llm/musa/deepseek_v41_native.h"         // IWYU pragma: keep
+#include "models/vlm/musa/deepseek_v41_vlm.h"            // IWYU pragma: keep
 #include "llm/musa/deepseek_v4.h"                        // IWYU pragma: keep
 #include "llm/musa/deepseek_v4_mtp.h"                    // IWYU pragma: keep
 #include "llm/musa/qwen3_5_mtp.h"                        // IWYU pragma: keep
