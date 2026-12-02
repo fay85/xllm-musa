@@ -190,25 +190,7 @@ torch::Tensor fa3_decode_scheduler_metadata(
     int32_t window_size_left,
     int32_t window_size_right,
     const torch::Tensor& cu_seqlens_q,
-    const torch::Tensor& seqused_k,
-    torch::ScalarType kv_dtype = torch::kBFloat16);
-
-void fa3_decode_scheduler_metadata(
-    const torch::Device& device,
-    int32_t batch_size,
-    int32_t num_heads_q,
-    int32_t num_heads_kv,
-    int32_t head_dim_qk,
-    int32_t head_dim_vo,
-    int32_t max_seqlen_q,
-    int32_t max_seqlen_k,
-    int32_t window_size_left,
-    int32_t window_size_right,
-    const torch::Tensor& cu_seqlens_q,
-    const torch::Tensor& seqused_k,
-    int64_t num_splits,
-    torch::Tensor& metadata,
-    torch::ScalarType kv_dtype = torch::kBFloat16);
+    const torch::Tensor& seqused_k);
 
 void gemma_rms_norm(torch::Tensor output,
                     torch::Tensor input,
