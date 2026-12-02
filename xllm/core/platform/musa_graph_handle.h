@@ -43,12 +43,25 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
                      musaStreamCaptureMode mode = musaStreamCaptureModeGlobal,
                      bool owns_user_pool_ref = false) {
     at::musa::MUSAGraph::capture_begin(pool, mode);
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+    // This SDK acquires a pool reference for every capture and omits the
+    // matching release in MUSAGraph::reset().
+    owns_capture_ref_ = true;
+#else
     if (owns_user_pool_ref) {
       pool_ref_.mark_captured();
     }
+#endif
   }
 
   void reset() {
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+    at::musa::MUSAGraph::reset();
+    if (owns_capture_ref_) {
+      c10::musa::MUSACachingAllocator::releasePool(capture_dev_, mempool_id_);
+      owns_capture_ref_ = false;
+    }
+#else
     pool_ref_.reset([this]() { at::musa::MUSAGraph::reset(); },
                     [this]() {
                       return c10::musa::MUSACachingAllocator::getPoolUseCount(
@@ -58,10 +71,15 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
                       c10::musa::MUSACachingAllocator::releasePool(capture_dev_,
                                                                    mempool_id_);
                     });
+#endif
   }
 
  private:
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+  bool owns_capture_ref_ = false;
+#else
   GraphPoolRef pool_ref_;
+#endif
 };
 
 }  // namespace xllm

@@ -18,7 +18,7 @@ limitations under the License.
 #include <musa_runtime_api.h>
 
 #include <algorithm>
-#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <limits>
 #include <vector>
 
@@ -30,10 +30,7 @@ limitations under the License.
 namespace xllm::kernel::musa {
 namespace {
 constexpr int64_t kPoolPacketBytes = 132;
-constexpr uint32_t kRadix = 256;
-constexpr uint32_t kHistGroups = 4;
-constexpr uint32_t kSglBlockSize = 512;
-constexpr uint32_t kHistGroupThreads = kSglBlockSize / kHistGroups;
+constexpr uint32_t kPoolSelectionThreads = 512;
 constexpr int64_t kMqaLogitsSkipChunkElements = 8'000'000;
 constexpr int64_t kMqaLogitsFreeMemNumerator = 1;
 constexpr int64_t kMqaLogitsFreeMemDenominator = 5;
@@ -501,425 +498,91 @@ __global__ void quantize_indexer_query(const c10::BFloat16* query,
   }
 }
 
-__device__ __forceinline__ uint8_t convert_to_uint8(float x) {
-  __half h = __float2half_rn(x);
-  uint16_t bits = __half_as_ushort(h);
-  uint16_t key = (bits & 0x8000) ? static_cast<uint16_t>(~bits)
-                                 : static_cast<uint16_t>(bits | 0x8000);
-  return static_cast<uint8_t>(key >> 8);
+// Map finite FP32 scores to ascending integer keys, including equal signed
+// zeros.
+__device__ __forceinline__ uint32_t pool_score_key(float score) {
+  const uint32_t bits = score == 0.0f ? 0u : __float_as_uint(score);
+  return bits & 0x80000000u ? ~bits : bits | 0x80000000u;
 }
 
-__device__ __forceinline__ uint32_t convert_to_uint32(float x) {
-  uint32_t bits = __float_as_uint(x);
-  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
-}
-
-__device__ __forceinline__ uint32_t warp_inclusive_sum_musa(uint32_t lane_id,
-                                                            uint32_t value) {
-#pragma unroll
-  for (uint32_t offset = 1; offset < 32; offset <<= 1) {
-    const uint32_t other = __shfl_up_sync(0xFFFFFFFF, value, offset);
-    if (lane_id >= offset) value += other;
+__device__ void select_pools_in_logical_order(const float* scores,
+                                              int32_t* selected,
+                                              uint32_t length,
+                                              uint32_t wanted) {
+  using Scan = cub::BlockScan<uint32_t, kPoolSelectionThreads>;
+  __shared__ typename Scan::TempStorage scan;
+  __shared__ uint32_t histogram[256];
+  __shared__ uint32_t threshold;
+  __shared__ uint32_t remaining;
+  const uint32_t lane = threadIdx.x;
+  if (lane == 0) {
+    threshold = 0;
+    remaining = wanted;
   }
-  return value;
-}
+  __syncthreads();
 
-template <bool kRegisterThresholdScan,
-          uint32_t kCandidateSMEM = 12 * 1024 * sizeof(uint32_t),
-          bool kExactOverflow = false>
-__device__ __forceinline__ void radix_topk_musa_split_hist(
-    const float* __restrict__ input,
-    int32_t* __restrict__ output,
-    const uint32_t length,
-    const uint32_t wanted) {
-  constexpr uint32_t SMEM_INPUT_SIZE = kCandidateSMEM / (2 * sizeof(int32_t));
-  alignas(128) __shared__ uint32_t _s_histogram_buf[2][kRadix + 32];
-  alignas(128) __shared__ uint32_t s_group_hist[kHistGroups][kRadix + 32];
-  alignas(128) __shared__ uint32_t s_counter;
-  alignas(128) __shared__ uint32_t s_threshold_bin_id;
-  alignas(128) __shared__ uint32_t s_threshold_above_next;
-  alignas(128) __shared__ uint32_t s_num_input[2];
-  alignas(128) __shared__ uint32_t s_sub_bin24_min;
-  alignas(128) __shared__ uint32_t s_sub_bin24_max;
-  alignas(128) __shared__ uint32_t s_threshold_key_min;
-  alignas(128) __shared__ uint32_t s_threshold_key_max;
-  alignas(128)
-      __shared__ uint32_t s_thread_key_min[kExactOverflow ? kSglBlockSize : 1];
-  alignas(128)
-      __shared__ uint32_t s_thread_key_max[kExactOverflow ? kSglBlockSize : 1];
-  alignas(128) __shared__ int32_t s_last_remain;
-  alignas(128) __shared__ uint32_t s_warp_sum[kRadix / 32];
-
-  extern __shared__ uint32_t s_input_idx[];
-  const auto candidate_at = [&](uint32_t buffer, uint32_t index) -> uint32_t& {
-    return s_input_idx[buffer * SMEM_INPUT_SIZE + index];
-  };
-
-  const uint32_t tx = threadIdx.x;
-  uint32_t remain_topk = wanted;
-  auto& s_histogram = _s_histogram_buf[0];
-
-  const auto run_cumsum = [&] {
-    if (tx < kRadix) {
-      const uint32_t lane_id = tx & 31u;
-      const uint32_t warp_id = tx >> 5;
-      const uint32_t value = s_histogram[tx];
-      const uint32_t warp_inc = warp_inclusive_sum_musa(lane_id, value);
-      if (lane_id == 31u) s_warp_sum[warp_id] = warp_inc;
+  // Find the exact kth score. Only counts are atomic; membership must not
+  // depend on which thread writes an equal-scoring pool first.
+  uint32_t mask = 0;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    if (lane < 256) {
+      histogram[lane] = 0;
     }
-    __syncthreads_lm();
-
-    if (tx < kRadix) {
-      const uint32_t lane_id = tx & 31u;
-      const uint32_t warp_id = tx >> 5;
-      uint32_t total = 0;
-      uint32_t inter_prefix = 0;
-#pragma unroll
-      for (uint32_t i = 0; i < kRadix / 32; ++i) {
-        const uint32_t part = s_warp_sum[i];
-        total += part;
-        if (i < warp_id) inter_prefix += part;
-      }
-      const uint32_t value = s_histogram[tx];
-      const uint32_t warp_inc = warp_inclusive_sum_musa(lane_id, value);
-      s_histogram[tx] = total - (inter_prefix + warp_inc) + value;
-    } else if (tx == kRadix) {
-      s_histogram[kRadix] = 0;
-    }
-    __syncthreads_lm();
-  };
-
-  const auto find_threshold_from_hist = [&](uint32_t target,
-                                            int32_t reset_slot,
-                                            bool reset_counter,
-                                            bool set_last_remain) {
-    if constexpr (kRegisterThresholdScan) {
-      if (tx < kRadix) {
-        const uint32_t lane_id = tx & 31u;
-        const uint32_t warp_id = tx >> 5;
-        const uint32_t count = s_histogram[tx];
-        const uint32_t warp_inc = warp_inclusive_sum_musa(lane_id, count);
-        if (lane_id == 31u) s_warp_sum[warp_id] = warp_inc;
-      }
-      __syncthreads_lm();
-
-      if (tx < kRadix) {
-        const uint32_t lane_id = tx & 31u;
-        const uint32_t warp_id = tx >> 5;
-        uint32_t total = 0;
-        uint32_t inter_prefix = 0;
-#pragma unroll
-        for (uint32_t i = 0; i < kRadix / 32; ++i) {
-          const uint32_t part = s_warp_sum[i];
-          total += part;
-          if (i < warp_id) inter_prefix += part;
-        }
-        const uint32_t count = s_histogram[tx];
-        const uint32_t prefix =
-            inter_prefix + warp_inclusive_sum_musa(lane_id, count);
-        const uint32_t above = total - prefix + count;
-        const uint32_t above_next = above - count;
-        if (above > target && above_next <= target) {
-          s_threshold_bin_id = tx;
-          s_threshold_above_next = above_next;
-          if (reset_slot >= 0) s_num_input[reset_slot] = 0;
-          if (reset_counter) s_counter = 0;
-          if (set_last_remain) s_last_remain = target - above_next;
-        }
-      }
-      __syncthreads_lm();
-    } else {
-      run_cumsum();
-      if (tx < kRadix && s_histogram[tx] > target &&
-          s_histogram[tx + 1] <= target) {
-        s_threshold_bin_id = tx;
-        s_threshold_above_next = s_histogram[tx + 1];
-        if (reset_slot >= 0) s_num_input[reset_slot] = 0;
-        if (reset_counter) s_counter = 0;
-        if (set_last_remain) s_last_remain = target - s_histogram[tx + 1];
-      }
-      __syncthreads_lm();
-    }
-  };
-
-  // Stage 1: split coarse histogram to reduce shared-atomic contention on MUSA.
-  for (uint32_t i = tx; i < kHistGroups * (kRadix + 32); i += kSglBlockSize) {
-    reinterpret_cast<uint32_t*>(s_group_hist)[i] = 0;
-  }
-  __syncthreads_lm();
-
-  const uint32_t hist_group = tx / kHistGroupThreads;
-  uint32_t local_key_min = 0xFFFFFFFFu;
-  uint32_t local_key_max = 0;
-  for (uint32_t idx = tx; idx < length; idx += kSglBlockSize) {
-    const uint32_t bin = convert_to_uint8(input[idx]);
-    ::atomicAdd(&s_group_hist[hist_group][bin], 1);
-  }
-  __syncthreads_lm();
-
-  if (tx < kRadix + 1) {
-    uint32_t sum = 0;
-#pragma unroll
-    for (uint32_t g = 0; g < kHistGroups; ++g) sum += s_group_hist[g][tx];
-    s_histogram[tx] = sum;
-  }
-  __syncthreads_lm();
-
-  find_threshold_from_hist(remain_topk, 0, true, false);
-
-  const auto threshold_bin_0 = s_threshold_bin_id;
-  remain_topk -= s_threshold_above_next;
-  if (remain_topk == 0) {
-    for (uint32_t idx = tx; idx < length; idx += kSglBlockSize) {
-      const uint32_t bin = convert_to_uint8(input[idx]);
-      if (bin > threshold_bin_0) {
-        const auto pos = ::atomicAdd(&s_counter, 1);
-        output[pos] = idx;
+    __syncthreads();
+    for (uint32_t i = lane; i < length; i += kPoolSelectionThreads) {
+      const uint32_t key = pool_score_key(scores[i]);
+      if ((key & mask) == threshold) {
+        atomicAdd(&histogram[(key >> shift) & 255u], 1u);
       }
     }
-    __syncthreads_lm();
-    return;
-  }
-
-  if constexpr (!kExactOverflow) {
-    // The common K-pool path has a very small coarse-bin overflow. Keep the
-    // SGLang radix histogram and emit that boundary bin directly. This avoids
-    // rescanning the full score row for lower radix digits while preserving the
-    // requested pool count.
-    if (tx == 0) s_counter = 0;
-    __syncthreads_lm();
-    for (uint32_t idx = tx; idx < length; idx += kSglBlockSize) {
-      const uint32_t bin = convert_to_uint8(input[idx]);
-      if (bin >= threshold_bin_0) {
-        const auto pos = ::atomicAdd(&s_counter, 1);
-        if (pos < wanted) output[pos] = idx;
-      }
-    }
-    __syncthreads_lm();
-    return;
-  }
-
-  __syncthreads_lm();
-  if (tx < kRadix + 1) s_histogram[tx] = 0;
-  if (tx == 0) {
-    s_num_input[1] = 0;
-    s_sub_bin24_min = 0xFFFFFFFFu;
-    s_sub_bin24_max = 0;
-    s_threshold_key_min = 0xFFFFFFFFu;
-    s_threshold_key_max = 0;
-  }
-  __syncthreads_lm();
-
-  for (uint32_t idx = tx; idx < length; idx += kSglBlockSize) {
-    const float raw_input = input[idx];
-    const uint32_t bin = convert_to_uint8(raw_input);
-    if (bin > threshold_bin_0) {
-      const auto pos = ::atomicAdd(&s_counter, 1);
-      output[pos] = idx;
-    } else if (bin == threshold_bin_0) {
-      const auto pos = ::atomicAdd(&s_num_input[1], 1);
-      const auto key = convert_to_uint32(raw_input);
-      if constexpr (kExactOverflow) {
-        local_key_min = key < local_key_min ? key : local_key_min;
-        local_key_max = key > local_key_max ? key : local_key_max;
-      }
-      if (pos < SMEM_INPUT_SIZE) {
-        candidate_at(1, pos) = idx;
-        const auto sub_bin24 = (key >> 24) & 0xFF;
-        const auto sub_bin16 = (key >> 16) & 0xFF;
-        ::atomicMin(&s_sub_bin24_min, sub_bin24);
-        ::atomicMax(&s_sub_bin24_max, sub_bin24);
-        ::atomicAdd(&s_histogram[sub_bin16], 1);
-      }
-    }
-  }
-  __syncthreads_lm();
-  if constexpr (kExactOverflow) {
-    if (s_num_input[1] <= remain_topk) {
-      if (tx == 0) s_counter = 0;
-      __syncthreads_lm();
-      for (uint32_t idx = tx; idx < length; idx += kSglBlockSize) {
-        const uint32_t bin = convert_to_uint8(input[idx]);
-        if (bin >= threshold_bin_0) {
-          const auto pos = ::atomicAdd(&s_counter, 1);
-          if (pos < wanted) output[pos] = idx;
-        }
-      }
-      __syncthreads_lm();
-      return;
-    }
-  }
-  if constexpr (kExactOverflow) {
-    // Only an overflowing boundary bin needs a full-key range reduction.
-    if (s_num_input[1] > SMEM_INPUT_SIZE) {
-      s_thread_key_min[tx] = local_key_min;
-      s_thread_key_max[tx] = local_key_max;
-      __syncthreads_lm();
-#pragma unroll
-      for (uint32_t offset = kSglBlockSize / 2; offset > 0; offset >>= 1) {
-        if (tx < offset) {
-          const uint32_t other_min = s_thread_key_min[tx + offset];
-          const uint32_t other_max = s_thread_key_max[tx + offset];
-          s_thread_key_min[tx] = other_min < s_thread_key_min[tx]
-                                     ? other_min
-                                     : s_thread_key_min[tx];
-          s_thread_key_max[tx] = other_max > s_thread_key_max[tx]
-                                     ? other_max
-                                     : s_thread_key_max[tx];
-        }
-        __syncthreads_lm();
-      }
-      if (tx == 0) {
-        s_threshold_key_min = s_thread_key_min[0];
-        s_threshold_key_max = s_thread_key_max[0];
-      }
-      __syncthreads_lm();
-    }
-
-    if (s_num_input[1] > SMEM_INPUT_SIZE &&
-        s_threshold_key_min != s_threshold_key_max) {
-      uint32_t prefix = 0;
-      uint32_t prefix_mask = 0;
-      uint32_t target = wanted;
-#pragma unroll 4
-      for (int shift = 24; shift >= 0; shift -= 8) {
-        for (uint32_t i = tx; i < kHistGroups * (kRadix + 32);
-             i += kSglBlockSize) {
-          reinterpret_cast<uint32_t*>(s_group_hist)[i] = 0;
-        }
-        __syncthreads_lm();
-        for (uint32_t idx = tx; idx < length; idx += kSglBlockSize) {
-          const uint32_t key = convert_to_uint32(input[idx]);
-          if ((key & prefix_mask) == prefix) {
-            const uint32_t bin = (key >> shift) & 0xFF;
-            ::atomicAdd(&s_group_hist[hist_group][bin], 1);
-          }
-        }
-        __syncthreads_lm();
-        if (tx < kRadix + 1) {
-          uint32_t sum = 0;
-#pragma unroll
-          for (uint32_t group = 0; group < kHistGroups; ++group) {
-            sum += s_group_hist[group][tx];
-          }
-          s_histogram[tx] = sum;
-        }
-        __syncthreads_lm();
-        find_threshold_from_hist(target, -1, false, false);
-        const uint32_t threshold = s_threshold_bin_id;
-        target -= s_threshold_above_next;
-        prefix |= threshold << shift;
-        prefix_mask |= 0xFFu << shift;
-        if (target == 0) {
-          if (shift > 0) prefix |= (1u << shift) - 1u;
+    __syncthreads();
+    if (lane == 0) {
+      uint32_t rank = remaining;
+      for (int bin = 255; bin >= 0; --bin) {
+        if (rank <= histogram[bin]) {
+          threshold |= static_cast<uint32_t>(bin) << shift;
+          remaining = rank;
           break;
         }
+        rank -= histogram[bin];
       }
-
-      if (tx == 0) s_counter = 0;
-      __syncthreads_lm();
-      for (uint32_t idx = tx; idx < length; idx += kSglBlockSize) {
-        if (convert_to_uint32(input[idx]) > prefix) {
-          const uint32_t pos = ::atomicAdd(&s_counter, 1);
-          if (pos < wanted) output[pos] = idx;
-        }
-      }
-      __syncthreads_lm();
-      for (uint32_t idx = tx; idx < length; idx += kSglBlockSize) {
-        if (convert_to_uint32(input[idx]) == prefix) {
-          const uint32_t pos = ::atomicAdd(&s_counter, 1);
-          if (pos < wanted) output[pos] = idx;
-        }
-      }
-      __syncthreads_lm();
-      return;
     }
+    __syncthreads();
+    mask |= 255u << shift;
   }
 
-  // Long decode top candidates commonly share the top FP32 byte after the
-  // fp16 coarse threshold; skip that no-op radix round when it is uniform.
-  int start_round = 1;
-  if (s_sub_bin24_min != s_sub_bin24_max) {
-    if (tx < kRadix + 1) s_histogram[tx] = 0;
-    if (tx == 0) s_num_input[0] = 0;
-    __syncthreads_lm();
-    const auto raw_num_input = s_num_input[1];
-    const auto num_input =
-        raw_num_input < SMEM_INPUT_SIZE ? raw_num_input : SMEM_INPUT_SIZE;
-    for (uint32_t i = tx; i < num_input; i += kSglBlockSize) {
-      const auto idx = candidate_at(1, i);
-      const auto key = convert_to_uint32(input[idx]);
-      const auto pos = ::atomicAdd(&s_num_input[0], 1);
-      if (pos < SMEM_INPUT_SIZE) {
-        candidate_at(0, pos) = idx;
-        const auto sub_bin24 = (key >> 24) & 0xFF;
-        ::atomicAdd(&s_histogram[sub_bin24], 1);
-      }
-    }
-    start_round = 0;
-    __syncthreads_lm();
+  // Consecutive ranges make both the boundary tie break and the output order
+  // follow logical pool IDs. Keep all higher scores and the first remaining
+  // ties.
+  const uint32_t span =
+      (length + kPoolSelectionThreads - 1) / kPoolSelectionThreads;
+  const uint32_t begin = lane * span;
+  const uint32_t end = min(length, begin + span);
+  uint32_t higher = 0;
+  uint32_t ties = 0;
+  for (uint32_t i = begin; i < end; ++i) {
+    const uint32_t key = pool_score_key(scores[i]);
+    higher += key > threshold;
+    ties += key == threshold;
   }
-
-#pragma unroll 4
-  for (int round = 0; round < 4; ++round) {
-    if (round < start_round) continue;
-    const auto r_idx = round % 2;
-    const auto raw_num_input = s_num_input[r_idx];
-    const auto num_input =
-        raw_num_input < SMEM_INPUT_SIZE ? raw_num_input : SMEM_INPUT_SIZE;
-
-    find_threshold_from_hist(remain_topk, r_idx ^ 1, false, true);
-
-    const auto threshold_bin = s_threshold_bin_id;
-    remain_topk -= s_threshold_above_next;
-
-    if (remain_topk == 0) {
-      for (uint32_t i = tx; i < num_input; i += kSglBlockSize) {
-        const auto idx = candidate_at(r_idx, i);
-        const auto offset = 24 - round * 8;
-        const auto bin = (convert_to_uint32(input[idx]) >> offset) & 0xFF;
-        if (bin > threshold_bin) {
-          const auto pos = ::atomicAdd(&s_counter, 1);
-          output[pos] = idx;
-        }
-      }
-      __syncthreads_lm();
-      break;
+  uint32_t prior_ties;
+  Scan(scan).ExclusiveSum(ties, prior_ties);
+  __syncthreads();
+  uint32_t keep =
+      prior_ties < remaining ? min(ties, remaining - prior_ties) : 0;
+  uint32_t output_index;
+  Scan(scan).ExclusiveSum(higher + keep, output_index);
+  for (uint32_t i = begin; i < end; ++i) {
+    const uint32_t key = pool_score_key(scores[i]);
+    if (key > threshold) {
+      selected[output_index++] = i;
+    } else if (key == threshold && keep > 0) {
+      selected[output_index++] = i;
+      --keep;
     }
-
-    __syncthreads_lm();
-    if (tx < kRadix + 1) s_histogram[tx] = 0;
-    __syncthreads_lm();
-    for (uint32_t i = tx; i < num_input; i += kSglBlockSize) {
-      const auto idx = candidate_at(r_idx, i);
-      const auto raw_input = input[idx];
-      const auto offset = 24 - round * 8;
-      const auto bin = (convert_to_uint32(raw_input) >> offset) & 0xFF;
-      if (bin > threshold_bin) {
-        const auto pos = ::atomicAdd(&s_counter, 1);
-        output[pos] = idx;
-      } else if (bin == threshold_bin) {
-        if (round == 3) {
-          const auto pos = ::atomicAdd(&s_last_remain, -1);
-          if (pos > 0) output[wanted - pos] = idx;
-        } else {
-          const auto pos = ::atomicAdd(&s_num_input[r_idx ^ 1], 1);
-          if (pos < SMEM_INPUT_SIZE) {
-            candidate_at(r_idx ^ 1, pos) = idx;
-            const auto sub_bin =
-                (convert_to_uint32(raw_input) >> (offset - 8)) & 0xFF;
-            ::atomicAdd(&s_histogram[sub_bin], 1);
-          }
-        }
-      }
-    }
-    __syncthreads_lm();
   }
 }
 
-// The SGLang MUSA transform selects complete rate-4 pools with an exact
-// four-pass radix selector. Keeping this in the same launch as expansion avoids
-// materializing pool ids or sorting a second tensor.
 __global__ void select_pool_tokens_sgl(const float* scores,
                                        const int32_t* pool_lengths,
                                        const int64_t* positions,
@@ -932,7 +595,6 @@ __global__ void select_pool_tokens_sgl(const float* scores,
                                        int64_t request_end,
                                        int64_t width,
                                        int64_t token_topk) {
-  constexpr int32_t kThreads = 512;
   __shared__ int32_t selected[512];
   const int64_t row = blockIdx.x;
   const int32_t lane = threadIdx.x;
@@ -955,58 +617,15 @@ __global__ void select_pool_tokens_sgl(const float* scores,
         selected[lane] = lane;
       }
     } else {
-      radix_topk_musa_split_hist<true, 12 * 1024 * sizeof(uint32_t), true>(
+      select_pools_in_logical_order(
           scores + row * score_stride + (request - first_request) * pools,
           selected,
           pool_length,
           wanted);
-      // Radix selection appends pool IDs with atomics. Use logical pool order
-      // so sparse attention reduces the same values in eager and graph replay.
-      using BlockSort = cub::BlockRadixSort<uint32_t, kThreads, 1>;
-      static_assert(sizeof(BlockSort::TempStorage) <=
-                    12 * 1024 * sizeof(uint32_t));
-      extern __shared__ uint32_t sort_scratch[];
-      __syncthreads_lm();
-      if (pool_length <= kThreads * 32) {
-        // Each selected pool is unique. Rank its bit among set bits to emit
-        // the same ascending IDs without repeatedly sorting 512 keys.
-        sort_scratch[lane] = 0;
-        __syncthreads_lm();
-        if (static_cast<uint32_t>(lane) < wanted) {
-          const uint32_t id = selected[lane];
-          ::atomicOr(&sort_scratch[id / 32], 1u << (id % 32));
-        }
-        __syncthreads_lm();
-        uint32_t bits = sort_scratch[lane];
-        const uint32_t count = __popc(bits);
-        const uint32_t warp_lane = lane % 32;
-        const uint32_t warp = lane / 32;
-        const uint32_t prefix = warp_inclusive_sum_musa(warp_lane, count);
-        if (warp_lane == 31) {
-          sort_scratch[kThreads + warp] = prefix;
-        }
-        __syncthreads_lm();
-        uint32_t dest = prefix - count;
-        for (uint32_t i = 0; i < warp; ++i) {
-          dest += sort_scratch[kThreads + i];
-        }
-        while (bits != 0) {
-          selected[dest++] = lane * 32 + __ffs(bits) - 1;
-          bits &= bits - 1;
-        }
-      } else {
-        uint32_t pool_id[1] = {static_cast<uint32_t>(lane) < wanted
-                                   ? static_cast<uint32_t>(selected[lane])
-                                   : UINT32_MAX};
-        auto& sort_storage =
-            *reinterpret_cast<BlockSort::TempStorage*>(sort_scratch);
-        BlockSort(sort_storage).Sort(pool_id, 0, 32 - __clz(pool_length));
-        selected[lane] = static_cast<int32_t>(pool_id[0]);
-      }
     }
   }
   __syncthreads_lm();
-  for (int64_t column = lane; column < width; column += kThreads) {
+  for (int64_t column = lane; column < width; column += kPoolSelectionThreads) {
     int32_t token = -1;
     if (visible <= token_topk) {
       if (column < end) {
@@ -1335,7 +954,7 @@ Glm5NextIndexerSelection glm5_next_indexer_select(
                                int64_t size,
                                int64_t first_request,
                                int64_t request_end) {
-    select_pool_tokens_sgl<<<size, 512, 12 * 1024 * sizeof(uint32_t), stream>>>(
+    select_pool_tokens_sgl<<<size, kPoolSelectionThreads, 0, stream>>>(
         scores,
         pool_lengths.data_ptr<int32_t>() + first,
         positions.data_ptr<int64_t>() + first,

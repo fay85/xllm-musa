@@ -161,7 +161,7 @@ std::vector<int64_t> reference_tokens(const torch::Tensor& query,
   }
   std::vector<int64_t> order(scores.size());
   std::iota(order.begin(), order.end(), 0);
-  std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+  std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
     return scores[a] > scores[b];
   });
   for (int64_t i = 0; i < std::min<int64_t>(topk / 4, order.size()); ++i) {
@@ -346,6 +346,30 @@ TEST_F(GlmSparseTest, ProductionTop512PoolsExpands2048TokensAndThreeTokenTail) {
     EXPECT_EQ(selected_tokens(selected, position),
               reference_tokens(
                   q[position], weights[position], pools, position, 2048));
+  }
+}
+
+TEST_F(GlmSparseTest, EqualIndexScoresChooseLowestVisiblePoolsInLogicalOrder) {
+  constexpr int64_t kPools = 17000;
+  constexpr int64_t kTopTokens = 1024;
+  constexpr int64_t kContext = kPools * 4 + 3;
+  constexpr int64_t kPages = (kContext + 255) / 256;
+  const auto opts = torch::TensorOptions().device(device_);
+  auto query = torch::zeros({1, 32, 128}, opts.dtype(torch::kBFloat16));
+  auto weights = torch::ones({1, 32}, opts.dtype(torch::kFloat32));
+  auto cache = torch::zeros({kPages, 64, 1, 132}, opts.dtype(torch::kUInt8));
+  auto table = torch::arange(kPages, opts.dtype(torch::kInt32)).unsqueeze(0);
+  auto positions = torch::full({1}, kContext - 1, opts.dtype(torch::kInt64));
+  auto rows = torch::zeros({1}, opts.dtype(torch::kInt32));
+  auto expected =
+      torch::cat({torch::arange(kTopTokens, torch::kInt32),
+                  torch::arange(kContext - 3, kContext, torch::kInt32)});
+  for (int repeat = 0; repeat < 4; ++repeat) {
+    auto result = kernel::musa::glm5_next_indexer_select(
+        query, weights, positions, rows, table, cache, kContext, kTopTokens);
+    EXPECT_EQ(result.lengths.cpu().item<int32_t>(), expected.numel());
+    EXPECT_TRUE(torch::equal(
+        result.tokens[0].narrow(0, 0, expected.numel()).cpu(), expected));
   }
 }
 

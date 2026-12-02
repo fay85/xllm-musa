@@ -14,13 +14,16 @@ if [[ ${GLM5_ROLE_LOCKED:-} != "$role" ]]; then
     peer=10.121.34.87:19200
     if [[ $role == DECODE ]]; then peer=10.121.34.85:19100; fi
     if curl --noproxy '*' -fsSo /dev/null --max-time 2 "http://$peer/v1/models" 2>/dev/null; then
-      # Only the coordinator prewarms links. The router creates its own link
-      # entry on first dispatch, so its ready-pair count can be zero when idle.
+      # Decode's rank log is truncated on every decode start. Match only links
+      # established since the current prefill started in case it alone restarted.
+      prefill_started=$(awk '/^[IWEF][0-9]+ / {print substr($1, 2) " " $2; exit}' pd_logs/prefill/rank_0.log)
       echo "Both HTTP servers are up. Waiting for the P/D transfer link..."
       deadline=$((SECONDS + ${GLM5_WAIT_TIMEOUT_SEC:-600}))
       while ! { curl --noproxy '*' -fsS --max-time 2 \
           http://10.121.34.85:28890/vars/xllm_service_provider_link_ready_pairs 2>/dev/null |
           awk '$1 == "xllm_service_provider_link_ready_pairs" && $3+0 >= 1 {ready=1} END {exit !ready}' &&
+          awk -v since="$prefill_started" '/Successfully linked instance, instance_name: 10[.]121[.]34[.]85:19100,/ &&
+              since != "" && (substr($1, 2) " " $2) >= since {ready=1; exit} END {exit !ready}' pd_logs/decode/rank_0.log &&
           curl --noproxy '*' -fsSo /dev/null --max-time 2 http://10.121.34.85:28888/readyz 2>/dev/null; }; do
         if (( SECONDS >= deadline )); then
           echo "P/D link readiness timed out. See pd_logs/control/coordinator.log and pd_logs/decode/rank_0.log." >&2
@@ -42,7 +45,7 @@ export GLM5_WAIT_TIMEOUT_SEC=${GLM5_WAIT_TIMEOUT_SEC:-600}
 if [[ $role == PREFILL ]]; then
   export GLM5_ENABLE_GRAPH="${GLM5_ENABLE_GRAPH:-${GLM5_PREFILL_GRAPH:-true}}"
   export GLM5_MAX_SEQS_PER_BATCH="${GLM5_PREFILL_MAX_SEQS_PER_BATCH:-${GLM5_MAX_SEQS_PER_BATCH:-16}}"
-  export GLM5_ENABLE_SCHEDULE_OVERLAP="${GLM5_ENABLE_SCHEDULE_OVERLAP:-false}"
+  export GLM5_ENABLE_SCHEDULE_OVERLAP="${GLM5_ENABLE_SCHEDULE_OVERLAP:-true}"
   export GLM5_HOST=10.121.34.85 GLM5_PORT=19100 GLM5_MASTER_ADDR=10.121.34.85:29907
   export GLM5_TRANSFER_LISTEN_PORT=26100 GLM5_PD_RPC_PORT=27107 GLM5_LOG_DIR=$PWD/pd_logs/prefill
   export GLM5_CP_SIZE=${GLM5_CP_SIZE:-8} GLM5_EP_SIZE=${GLM5_EP_SIZE:-8}
@@ -57,6 +60,13 @@ else
   # historical TP-style decode default at 1 until an EP A/B has completed.
   export GLM5_CP_SIZE=1 GLM5_EP_SIZE="${GLM5_DECODE_EP_SIZE:-1}" \
     XLLM_GLM5_PREFILL_CP=0 XLLM_GLM5_PREFILL_EP=0
+fi
+if [[ $GLM5_ENABLE_GRAPH == true ]]; then
+  # Keep captured collectives' events separate from watchdog-tracked work.
+  export TORCH_MCCL_MUSA_EVENT_CACHE="${TORCH_MCCL_MUSA_EVENT_CACHE:-0}"
+  # Persistent graph buffers are shared across successive overlap steps.
+  export XLLM_MUSA_GRAPH_SYNC_INPUTS="${XLLM_MUSA_GRAPH_SYNC_INPUTS:-1}"
+  export XLLM_MUSA_GRAPH_SYNC_OUTPUTS="${XLLM_MUSA_GRAPH_SYNC_OUTPUTS:-1}"
 fi
 ip -4 addr show | grep -F " $GLM5_HOST/" >/dev/null || { echo "$role requires $GLM5_HOST" >&2; exit 1; }
 generation_file=$GLM5_LOG_DIR/generation

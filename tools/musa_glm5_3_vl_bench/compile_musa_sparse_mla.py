@@ -7,9 +7,9 @@ import hashlib
 import importlib.metadata
 import json
 import os
-from pathlib import Path
 import shutil
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -47,18 +47,25 @@ def _export_indexer(ops_path: Path) -> None:
     temporary = target.with_suffix(f".{os.getpid()}.tmp.so")
     shutil.copy2(library, temporary)
     temporary.replace(target)
-    target.with_suffix(".json").write_text(json.dumps({
-        "abi": 1, "mate": importlib.metadata.version("mate"),
-        "spec": spec.name, "function": function,
-        "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
-    }, indent=2) + "\n")
+    target.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "abi": 1,
+                "mate": importlib.metadata.version("mate"),
+                "spec": spec.name,
+                "function": function,
+                "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+            },
+            indent=2,
+        )
+        + "\n"
+    )
     logger.info("Exported %s", target)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ops-path", type=Path,
-                        default=os.environ.get("FLASHINFER_OPS_PATH"))
+    parser.add_argument("--ops-path", type=Path, default=os.environ.get("FLASHINFER_OPS_PATH"))
     parser.add_argument("--heads", type=int, nargs="+", default=[8, 16, 32, 64])
     parser.add_argument("--indexer-only", action="store_true")
     args = parser.parse_args()
@@ -66,9 +73,10 @@ def main() -> None:
         parser.error("pass --ops-path or set FLASHINFER_OPS_PATH")
     if any(h not in (8, 16, 32, 64) for h in args.heads):
         parser.error("MP31 heads must be 8,16,32,64")
+    import tilelang
     import torch
     import torch_musa  # noqa: F401
-    import tilelang
+
     # Disk-cached JITKernel objects omit the runtime module needed for export.
     tilelang.disable_cache()
     from mate.sparse_mla.tilelang.sparse_mla_model1_fwd_pipelined import (
@@ -77,8 +85,8 @@ def main() -> None:
 
     if torch.musa.get_device_capability() != (3, 1):
         raise RuntimeError("This export ABI requires MP31")
-    if importlib.metadata.version("mate") != "0.2.8.post1":
-        raise RuntimeError("Sparse MLA v1 export requires verified MATE 0.2.8.post1")
+    if importlib.metadata.version("mate") not in {"0.2.8.post1", "0.2.8.post2"}:
+        raise RuntimeError("Sparse MLA v1 export requires MATE 0.2.8.post1 or 0.2.8.post2")
     _export_indexer(args.ops_path)
     if args.indexer_only:
         return
@@ -91,11 +99,16 @@ def main() -> None:
         for persistent, suffix in variants:
             name = f"sparse_mla_bf16_v1_mp31_h{heads}{suffix}"
             prim = factory.get_tir(
-                heads, 512, has_topk_length=True, has_attn_sink=False,
+                heads,
+                512,
+                has_topk_length=True,
+                has_attn_sink=False,
                 is_persistence=persistent,
             )
             kernel = tilelang.compile(
-                prim, target="musa", execution_backend="tvm_ffi",
+                prim,
+                target="musa",
+                execution_backend="tvm_ffi",
                 pass_configs=factory.pass_configs,
                 compile_flags=factory.compile_flags,
             )
@@ -104,21 +117,23 @@ def main() -> None:
             output = directory / f"{name}.so"
             _export(kernel, output)
             manifest = {
-                "abi": 1, "mate": importlib.metadata.version("mate"),
-                "heads": heads, "head_dim": 512, "dtype": "bfloat16",
+                "abi": 1,
+                "mate": importlib.metadata.version("mate"),
+                "heads": heads,
+                "head_dim": 512,
+                "dtype": "bfloat16",
                 "persistent": persistent,
-                "factory_sha256": hashlib.sha256(
-                    factory.func_source.encode()).hexdigest(),
+                "factory_sha256": hashlib.sha256(factory.func_source.encode()).hexdigest(),
                 "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
             }
-            output.with_suffix(".json").write_text(
-                json.dumps(manifest, indent=2) + "\n")
+            output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
             logger.info("Exported %s", output)
 
     from mate.jit.mla_ops import gen_mla_ops_spec
     from mate.sparse_mla.tilelang.sparse_mla_v32_decode_fwd_scheduled import (
         sparse_attention_fwd_kernel as decode_factory,
     )
+
     spec = gen_mla_ops_spec()
     library = spec.build()
     directory = args.ops_path / "mla_ops"
@@ -133,11 +148,18 @@ def main() -> None:
         max_splits = 32 if parts <= 32 else 64
         name = f"sparse_mla_nope_fp8_v1_mp31_h{heads}_splits{max_splits}"
         prim = decode_factory.get_tir(
-            heads, 512, 0, has_topk_length=True, has_attn_sink=False,
-            support_split=True, max_nums_splits=max_splits,
+            heads,
+            512,
+            0,
+            has_topk_length=True,
+            has_attn_sink=False,
+            support_split=True,
+            max_nums_splits=max_splits,
         )
         kernel = tilelang.compile(
-            prim, target="musa", execution_backend="tvm_ffi",
+            prim,
+            target="musa",
+            execution_backend="tvm_ffi",
             pass_configs=decode_factory.pass_configs,
             compile_flags=decode_factory.compile_flags,
         )
@@ -145,13 +167,22 @@ def main() -> None:
         directory.mkdir(parents=True, exist_ok=True)
         output = directory / f"{name}.so"
         _export(kernel, output)
-        output.with_suffix(".json").write_text(json.dumps({
-            "abi": 1, "mate": importlib.metadata.version("mate"),
-            "heads": heads, "max_splits": max_splits,
-            "cache_record_bytes": 528, "dtype": "bfloat16",
-            "factory_sha256": hashlib.sha256(decode_factory.func_source.encode()).hexdigest(),
-            "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
-        }, indent=2) + "\n")
+        output.with_suffix(".json").write_text(
+            json.dumps(
+                {
+                    "abi": 1,
+                    "mate": importlib.metadata.version("mate"),
+                    "heads": heads,
+                    "max_splits": max_splits,
+                    "cache_record_bytes": 528,
+                    "dtype": "bfloat16",
+                    "factory_sha256": hashlib.sha256(decode_factory.func_source.encode()).hexdigest(),
+                    "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                },
+                indent=2,
+            )
+            + "\n"
+        )
         logger.info("Exported %s", name)
 
 

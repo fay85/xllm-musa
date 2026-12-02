@@ -400,14 +400,15 @@ class VMMTorchAllocator
     LOG(FATAL) << "VMMTorchAllocator::resetPeakStats() called unexpectedly!";
   }
 
-  double getMemoryFraction(c10::DeviceIndex /*device*/) override {
-    LOG(FATAL) << "VMMTorchAllocator::getMemoryFraction() called unexpectedly!";
-    return 1.0;
-  }
-
   void setMemoryFraction(double /*fraction*/,
                          c10::DeviceIndex /*device*/) override {
     LOG(FATAL) << "VMMTorchAllocator::setMemoryFraction() called unexpectedly!";
+  }
+
+#if !defined(XLLM_TORCH_MUSA_290_POST1)
+  double getMemoryFraction(c10::DeviceIndex /*device*/) override {
+    LOG(FATAL) << "VMMTorchAllocator::getMemoryFraction() called unexpectedly!";
+    return 1.0;
   }
 
   void enable(bool /*value*/) override {
@@ -418,6 +419,7 @@ class VMMTorchAllocator
     LOG(FATAL) << "VMMTorchAllocator::isEnabled() called unexpectedly!";
     return true;
   }
+#endif
 
   void cacheInfo(c10::DeviceIndex /*device*/, size_t* largestBlock) override {
     LOG(FATAL) << "VMMTorchAllocator::cacheInfo() called unexpectedly!";
@@ -519,12 +521,20 @@ class VMMTorchAllocator
     return nullptr;
   }
 
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+  void emptyCache() override {
+#else
   void emptyCache(c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+#endif
     LOG(FATAL) << "VMMTorchAllocator::emptyCache() called unexpectedly!";
   }
 
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+  c10::musa::MUSACachingAllocator::SnapshotInfo snapshot() override {
+#else
   c10::musa::MUSACachingAllocator::SnapshotInfo snapshot(
       c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+#endif
     LOG(FATAL) << "VMMTorchAllocator::snapshot() called unexpectedly!";
     return {};
   }
@@ -533,8 +543,12 @@ class VMMTorchAllocator
       bool /*enabled*/,
       c10::musa::MUSACachingAllocator::CreateContextFn /*context_recorder*/,
       size_t /*alloc_trace_max_entries*/,
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+      c10::musa::MUSACachingAllocator::RecordContext /*when*/) override {
+#else
       c10::musa::MUSACachingAllocator::RecordContext /*when*/,
       bool /*clearHistory*/) override {
+#endif
     LOG(FATAL) << "VMMTorchAllocator::recordHistory() called unexpectedly!";
   }
 

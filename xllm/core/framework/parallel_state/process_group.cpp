@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <functional>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "core/platform/device.h"
@@ -175,6 +176,55 @@ class BatchedP2PWork final : public c10d::Work {
 }  // namespace
 
 namespace xllm {
+
+#if defined(USE_MUSA) && defined(XLLM_TORCH_MUSA_290_POST1)
+namespace {
+std::mutex mccl_groups_mutex;
+std::unordered_map<CaptureAwareMcclGroup*, int> mccl_devices;
+}  // namespace
+
+CaptureAwareMcclGroup::CaptureAwareMcclGroup(
+    c10::intrusive_ptr<c10d::Store> store,
+    int rank,
+    int size,
+    c10::intrusive_ptr<Options> options,
+    const torch::Device& device)
+    : ProcessGroupMCCL(std::move(store), rank, size, std::move(options)) {
+  std::lock_guard lock(mccl_groups_mutex);
+  mccl_devices.emplace(this, device.index());
+}
+
+CaptureAwareMcclGroup::~CaptureAwareMcclGroup() {
+  std::lock_guard lock(mccl_groups_mutex);
+  mccl_devices.erase(this);
+}
+
+void CaptureAwareMcclGroup::wait_for_watchdogs(int device_index) {
+  // TorchMUSA 2.9.0.post1 polls eager work from a thread without a
+  // capture-mode guard. Drain those events before the first captured op.
+  // Captured collectives themselves do not enter the watchdog queue.
+  std::lock_guard registry_lock(mccl_groups_mutex);
+  for (const auto& [group, device] : mccl_devices) {
+    if (device != device_index) {
+      continue;
+    }
+    auto deadline =
+        std::chrono::steady_clock::now() + group->getOptions()->timeout;
+    for (;;) {
+      {
+        std::lock_guard lock(group->workMetaListMutex_);
+        if (group->workMetaList_.empty()) {
+          break;
+        }
+      }
+      TORCH_CHECK(std::chrono::steady_clock::now() < deadline,
+                  "Timed out draining MCCL before graph capture on device ",
+                  device);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+}
+#endif
 
 ProcessGroup::~ProcessGroup() { shutdown_backend(); }
 

@@ -23,6 +23,34 @@ limitations under the License.
 
 namespace xllm {
 
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+class CaptureAwareMcclGroup final : public c10d::ProcessGroupMCCL {
+ public:
+  CaptureAwareMcclGroup(c10::intrusive_ptr<c10d::Store> store,
+                        int rank,
+                        int size,
+                        c10::intrusive_ptr<Options> options,
+                        const torch::Device& device);
+  ~CaptureAwareMcclGroup() override;
+
+  static void wait_for_watchdogs(int device_index);
+};
+#endif
+
+inline std::unique_ptr<c10d::ProcessGroupMCCL> create_mccl_group(
+    const c10::intrusive_ptr<c10d::Store>& store,
+    int rank,
+    int size,
+    const c10::intrusive_ptr<c10d::ProcessGroupMCCL::Options>& options,
+    const torch::Device& device) {
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+  return std::make_unique<CaptureAwareMcclGroup>(
+      store, rank, size, options, device);
+#else
+  return std::make_unique<c10d::ProcessGroupMCCL>(store, rank, size, options);
+#endif
+}
+
 class ProcessGroupImpl : public ProcessGroup {
  public:
   ProcessGroupImpl(int32_t global_rank,
@@ -48,8 +76,7 @@ class ProcessGroupImpl : public ProcessGroup {
     }
 
     auto store = create_tcp_store(host, port, rank);
-    pg_ = std::make_unique<c10d::ProcessGroupMCCL>(
-        store, rank, rank_size, pg_options);
+    pg_ = create_mccl_group(store, rank, rank_size, pg_options, device);
 #if TORCH_VERSION_MAJOR > 2 || \
     (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 7)
     // Reuse the CP collective stream instead of MCCL's separate unbatched P2P
@@ -116,8 +143,7 @@ class ProcessGroupImpl : public ProcessGroup {
     pg_options->group_name = group_name;
 #endif
     auto store = create_tcp_store(host, port, local_rank);
-    pg_ = std::make_unique<c10d::ProcessGroupMCCL>(
-        store, local_rank, rank_size, pg_options);
+    pg_ = create_mccl_group(store, local_rank, rank_size, pg_options, device);
 #if TORCH_VERSION_MAJOR > 2 || \
     (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 7)
     // Reuse the CP collective stream instead of MCCL's separate unbatched P2P

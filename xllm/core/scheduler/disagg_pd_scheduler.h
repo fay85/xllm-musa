@@ -163,6 +163,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
                        const int32_t src_kv_split_size);
 
  protected:
+  void send_prefill_results(std::vector<std::shared_ptr<Request>>& candidates);
   void release_failed_request(const std::shared_ptr<Request>& request) override;
 
   // Fail a request whose kv_split pair resolve_kv_split_plan marked

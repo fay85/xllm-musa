@@ -480,6 +480,20 @@ void DisaggPDScheduler::start_rpc_server() {
 }
 
 void DisaggPDScheduler::step(const absl::Duration& timeout) {
+  if (options_.instance_role() == InstanceRole::PREFILL &&
+      enable_schedule_overlap()) {
+    // The final prefill chunk appends a placeholder. Keep its request out of
+    // the next local batch while the engine resolves the previous batch.
+    std::vector<std::shared_ptr<Request>> completed;
+    for (auto& request : running_requests_) {
+      if (request && request->sequences()[0]->num_generated_tokens() == 1) {
+        completed.emplace_back(std::move(request));
+      }
+    }
+    ContinuousScheduler::step(timeout);
+    send_prefill_results(completed);
+    return;
+  }
   ContinuousScheduler::step(timeout);
   // Send first generation token to decode instance.
   // Always check (not gated on last_step_prefill_) because chunked prefill
@@ -876,18 +890,18 @@ void DisaggPDScheduler::dispatch_requests() {
 }
 
 void DisaggPDScheduler::prefill_send_first_generation() {
-  if (running_sequences_.size() == 0) {
-    return;
-  }
+  send_prefill_results(running_requests_);
+}
 
+void DisaggPDScheduler::send_prefill_results(
+    std::vector<std::shared_ptr<Request>>& candidates) {
   std::vector<std::shared_ptr<Request>> requests;
   std::vector<std::shared_ptr<Request>> non_stream_requests;
-  requests.reserve(running_requests_.size());
-  non_stream_requests.reserve(running_requests_.size());
-  for (size_t i = 0; i < running_requests_.size(); ++i) {
-    auto request = running_requests_[i];
+  requests.reserve(candidates.size());
+  non_stream_requests.reserve(candidates.size());
+  for (auto& request : candidates) {
     // Check if the request is a recently completed prefill request
-    if (request->sequences()[0]->num_generated_tokens() == 1) {
+    if (request && request->sequences()[0]->num_generated_tokens() == 1) {
       if (!options_.disable_log_stats()) {
         request->log_statistic(request->elapsed_seconds());
       }
@@ -907,7 +921,7 @@ void DisaggPDScheduler::prefill_send_first_generation() {
       if (!request->state().stream) {
         non_stream_requests.emplace_back(request);
       }
-      running_requests_[i] = nullptr;
+      request.reset();
     }
   }
   // call non_stream_request's callback in P instance when its prefill ends

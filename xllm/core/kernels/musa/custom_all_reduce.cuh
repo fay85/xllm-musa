@@ -37,6 +37,44 @@ __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
   barrier_at_end<ngpus, true>(sg, self_sg, rank);
 }
 
+// Each 32-thread group reads a different peer. Accumulate the staged packets
+// in rank order, matching the BF16 one-stage path bit for bit.
+__global__ void cross_device_reduce_peer_parallel_bf16_tp8(RankData* rank_data,
+                                                           RankSignals signals,
+                                                           Signal* local_signal,
+                                                           nv_bfloat16* result,
+                                                           int rank,
+                                                           int packets) {
+  using Packet = packed_t<nv_bfloat16>::P;
+  using Accumulator = packed_t<nv_bfloat16>::A;
+  constexpr int kRanks = 8;
+  constexpr int kColumns = 32;
+  __shared__ Packet tile[kRanks][kColumns];
+  const int peer_rank = threadIdx.x / kColumns;
+  const int column = threadIdx.x % kColumns;
+  const auto* peer = static_cast<const Packet*>(rank_data->ptrs[peer_rank]);
+
+  barrier_at_start<kRanks>(signals, local_signal, rank);
+  for (int base = blockIdx.x * kColumns; base < packets;
+       base += gridDim.x * kColumns) {
+    const int index = base + column;
+    if (index < packets) {
+      tile[peer_rank][column] = peer[index];
+    }
+    __syncthreads();
+    if (peer_rank == 0 && index < packets) {
+      Accumulator sum = upcast(tile[0][column]);
+#pragma unroll
+      for (int i = 1; i < kRanks; ++i) {
+        packed_assign_add(sum, upcast(tile[i][column]));
+      }
+      reinterpret_cast<Packet*>(result)[index] = downcast<Packet>(sum);
+    }
+    __syncthreads();
+  }
+  barrier_at_end<kRanks, true>(signals, local_signal, rank);
+}
+
 template <typename P>
 DINLINE P* get_tmp_buf(Signal* sg) {
   return (P*)(((Signal*)sg) + 1);
@@ -305,8 +343,23 @@ class CustomAllreduce {
     bool force_1stage = false;
     bool force_2stage = false;
     if (env_algo != nullptr) {
-      if (std::strcmp(env_algo, "1stage") == 0 ||
-          std::strcmp(env_algo, "oneshot") == 0) {
+      if (std::strcmp(env_algo, "tp8_peer") == 0) {
+        if constexpr (std::is_same_v<T, nv_bfloat16>) {
+          if (world_size_ == 8 && algorithm_ == 1 && bytes >= 8192 &&
+              bytes <= 65536 && bytes % 8192 == 0) {
+            constexpr int kColumns = 32;
+            const int tiles =
+                std::min(block_limit, (size + kColumns - 1) / kColumns);
+            cross_device_reduce_peer_parallel_bf16_tp8<<<tiles,
+                                                         8 * kColumns,
+                                                         0,
+                                                         stream>>>(
+                ptrs, sg_, self_sg_, output, rank_, size);
+            return;
+          }
+        }
+      } else if (std::strcmp(env_algo, "1stage") == 0 ||
+                 std::strcmp(env_algo, "oneshot") == 0) {
         force_1stage = true;
       } else if (std::strcmp(env_algo, "2stage") == 0 ||
                  std::strcmp(env_algo, "twoshot") == 0) {
@@ -314,7 +367,7 @@ class CustomAllreduce {
       } else {
         throw std::runtime_error(
             "Invalid VLLM_CUSTOM_ALLREDUCE_ALGO: " + std::string(env_algo) +
-            ". Valid values: 1stage, oneshot, 2stage, twoshot");
+            ". Valid values: 1stage, oneshot, 2stage, twoshot, tp8_peer");
       }
     }
     // The validated MUSA implementation uses size-based dispatch for FP32.

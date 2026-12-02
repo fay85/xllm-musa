@@ -12,7 +12,7 @@ MASTER_URL=${GLM5_URL:-${VL_MASTER_URL:-http://$HOST:$PORT}}
 MODEL=${GLM5_MODEL_PATH:-${VL_MODEL:-/data/nfs_shared/models/GLM-5.3-Flash}}
 MODEL_ID=${GLM5_MODEL_ID:-${VL_MODEL_ID:-glm-5.3-flash}}
 
-DATA_DIR=${GLM5_DATA_DIR:-${VL_DATA_DIR:-/workspace/xllm_vl_bench_ref}}
+DATA_DIR=${GLM5_DATA_DIR:-${VL_DATA_DIR:-$KIT_DIR}}
 WORK_DIR=${GLM5_WORK_DIR:-${VL_WORK_DIR:-/tmp/glm5_3_vl_bench}}
 
 ISL=${GLM5_ISL:-${VL_ISL:-20000}}

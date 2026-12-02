@@ -775,8 +775,12 @@ Master::Master(const Options& options, EngineType type)
   if (options_.enable_disagg_pd()) {
     // Enable service routing in disagg pd mode
     options_.enable_service_routing(true);
-    if (options_.instance_role() == InstanceRole::PREFILL) {
-      // Disable schedule overlap for prefill instance in disagg pd mode
+    const bool supports_prefill_overlap =
+        Platform::is_musa() && is_glm5_next_target_model_type(model_type) &&
+        options_.kv_cache_transfer_mode() == "PULL" &&
+        !options_.enable_pd_ooc();
+    if (options_.instance_role() == InstanceRole::PREFILL &&
+        !supports_prefill_overlap) {
       options_.enable_schedule_overlap(false);
       LOG(WARNING) << "Force to disable schedule overlap for prefill instance "
                       "in disagg pd mode.";

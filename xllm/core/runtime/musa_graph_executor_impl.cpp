@@ -35,6 +35,9 @@ limitations under the License.
 #include "core/framework/config/rec_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+#include "core/framework/parallel_state/musa_process_group.h"
+#endif
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/speculative/spec_input_builder.h"
 #include "core/kernels/musa/attention_runner.h"
@@ -2756,8 +2759,14 @@ bool MusaGraph::capture(CausalLM* model,
     // capture ends. Return them to the device before a lazy capture.
     Device::empty_cache(/*device_index=*/-1);
 
-    // MemPoolContext has been deprecated in torch >= 2.8
-#if TORCH_VERSION_MAJOR <= 2 && TORCH_VERSION_MINOR <= 7
+#if defined(XLLM_TORCH_MUSA_290_POST1)
+    CaptureAwareMcclGroup::wait_for_watchdogs(device_index_);
+#endif
+
+    // Older TorchMUSA allocators select the custom allocator through a
+    // thread-local context.
+#if (TORCH_VERSION_MAJOR <= 2 && TORCH_VERSION_MINOR <= 7) || \
+    defined(XLLM_TORCH_MUSA_290_POST1)
     // Activate VMM mempool only for the actual capture to keep plan_info
     // allocations out of the shared physical memory pool.
     std::optional<c10::musa::MemPoolContext> mempool_ctx;

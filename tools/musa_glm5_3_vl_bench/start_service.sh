@@ -6,7 +6,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 ACTION="${1:-start}"
 
-XLLM_BIN="${GLM5_XLLM_BIN:-${REPO_ROOT}/build/lib.linux-x86_64-cpython-310/xllm/xllm}"
+python_tag=$(python3 -c 'import sys, sysconfig; print(f"{sysconfig.get_platform()}-{sys.implementation.cache_tag}")')
+platlib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+XLLM_BIN="${GLM5_XLLM_BIN:-${REPO_ROOT}/build/lib.${python_tag}/xllm/xllm}"
+export MATE_MUBIN_DIR="${MATE_MUBIN_DIR:-${platlib}/mate_mubin/mubin}"
+export MATE_MUSA_ARCH_LIST="${MATE_MUSA_ARCH_LIST:-3.1}"
+
 MODEL_PATH="${GLM5_MODEL_PATH:-/data/nfs_shared/models/GLM-5.3-Flash}"
 MODEL_ID="${GLM5_MODEL_ID:-glm-5.3-flash}"
 BACKEND="${GLM5_BACKEND:-vlm}"
@@ -60,7 +65,7 @@ TORCH_PROFILE="${GLM5_TORCH_PROFILE:-0}"
 PROFILE_DIR="${GLM5_PROFILE_DIR:-${LOG_DIR}/traces}"
 
 export FLASHINFER_OPS_PATH="${GLM5_FLASHINFER_OPS_PATH:-${REPO_ROOT}/build/mate_sparse_ops}"
-OPS_BACKUP_DIR="${GLM5_OPS_BACKUP_DIR:-/opt/mate027_cache/glm5_3_mate_sparse_ops}"
+OPS_BACKUP_DIR="${GLM5_OPS_BACKUP_DIR:-}"
 
 ensure_sparse_ops_cache() {
   local required=(
@@ -69,27 +74,40 @@ ensure_sparse_ops_cache() {
     "sparse_mla_nope_fp8_v1_mp31_h8_splits64/sparse_mla_nope_fp8_v1_mp31_h8_splits64.so"
     "gemm_ops/gemm_ops.so"
   )
+  if [[ -n "$OPS_BACKUP_DIR" && ! "$OPS_BACKUP_DIR" -ef "$FLASHINFER_OPS_PATH" ]]; then
+    mkdir -p "$FLASHINFER_OPS_PATH"
+    cp -an "$OPS_BACKUP_DIR/." "$FLASHINFER_OPS_PATH/"
+  fi
+  local rel
   local missing=0
   for rel in "${required[@]}"; do
-    if [[ ! -f "${FLASHINFER_OPS_PATH}/${rel}" ]]; then
-      missing=1
-      break
-    fi
+    [[ -f "${FLASHINFER_OPS_PATH}/${rel}" ]] || missing=1
   done
-  [[ "${missing}" == "0" ]] && return 0
-
-  echo "Populating missing MUSA operator cache at ${FLASHINFER_OPS_PATH}..."
+  (( missing )) || return 0
+  echo "Building missing MUSA operators at ${FLASHINFER_OPS_PATH}..."
   mkdir -p "${FLASHINFER_OPS_PATH}"
-  if [[ -d "${OPS_BACKUP_DIR}" ]]; then
-    cp -rf "${OPS_BACKUP_DIR}"/* "${FLASHINFER_OPS_PATH}/"
-    return 0
+  if [[ ! -f "${FLASHINFER_OPS_PATH}/gemm_ops/gemm_ops.so" ]]; then
+    python3 - "${FLASHINFER_OPS_PATH}" <<'PY_GEMM'
+import os
+from pathlib import Path
+import shutil
+import sys
+
+from mate.jit.gemm_ops import gen_gemm_ops_spec
+
+spec = gen_gemm_ops_spec()
+target = Path(sys.argv[1]) / spec.name / f"{spec.name}.so"
+target.parent.mkdir(parents=True, exist_ok=True)
+library = Path(spec.build())
+if library.resolve() != target.resolve():
+    temporary = target.with_suffix(f".{os.getpid()}.tmp.so")
+    shutil.copy2(library, temporary)
+    temporary.replace(target)
+PY_GEMM
   fi
-  [[ -d /opt/mate027_cache/.cache/mate/0.2.7/mp31/cached_ops ]] && cp -rn /opt/mate027_cache/.cache/mate/0.2.7/mp31/cached_ops/* "${FLASHINFER_OPS_PATH}/" 2>/dev/null || true
-  [[ -d /opt/mate027_cache/.cache/mate/0.2.8/mp31/cached_ops ]] && cp -rf /opt/mate027_cache/.cache/mate/0.2.8/mp31/cached_ops/* "${FLASHINFER_OPS_PATH}/" 2>/dev/null || true
-  [[ -d /opt/mate027_cache/mp31/cached_ops_jd_k8d ]] && cp -rf /opt/mate027_cache/mp31/cached_ops_jd_k8d/* "${FLASHINFER_OPS_PATH}/" 2>/dev/null || true
-  MATE_WORKSPACE_BASE=/opt/mate027_cache MATE_MUSA_ARCH_LIST=3.1 python3 "${SCRIPT_DIR}/compile_musa_kda.py" --ops-path "${FLASHINFER_OPS_PATH}" --jobs 4
-  MATE_WORKSPACE_BASE=/opt/mate027_cache MATE_MUSA_ARCH_LIST=3.1 python3 "${SCRIPT_DIR}/compile_musa_mhc.py" --ops-path "${FLASHINFER_OPS_PATH}"
-  MATE_WORKSPACE_BASE=/opt/mate027_cache MATE_MUSA_ARCH_LIST=3.1 python3 "${SCRIPT_DIR}/compile_musa_sparse_mla.py" --ops-path "${FLASHINFER_OPS_PATH}"
+  python3 "${SCRIPT_DIR}/compile_musa_kda.py" --ops-path "${FLASHINFER_OPS_PATH}" --jobs 4
+  python3 "${SCRIPT_DIR}/compile_musa_mhc.py" --ops-path "${FLASHINFER_OPS_PATH}"
+  python3 "${SCRIPT_DIR}/compile_musa_sparse_mla.py" --ops-path "${FLASHINFER_OPS_PATH}"
 }
 
 ensure_ops_cache() {
@@ -98,19 +116,16 @@ ensure_ops_cache() {
     local heads=$((64 / NNODES))
     local verify_module="glm5_kda_verify_bf16_h${heads}"
     if [[ ! -f "${FLASHINFER_OPS_PATH}/${verify_module}/${verify_module}.so" ]]; then
-      MATE_WORKSPACE_BASE=/opt/mate027_cache MATE_MUSA_ARCH_LIST=3.1 \
-        python3 "${SCRIPT_DIR}/compile_musa_kda.py" --verify-heads "${heads}" --ops-path "${FLASHINFER_OPS_PATH}"
+      python3 "${SCRIPT_DIR}/compile_musa_kda.py" --verify-heads "${heads}" --ops-path "${FLASHINFER_OPS_PATH}"
     fi
   fi
   if [[ ! -f "${FLASHINFER_OPS_PATH}/glm_kpool_nonpaged_v1/glm_kpool_nonpaged_v1.so" ]]; then
-    MATE_WORKSPACE_BASE=/opt/mate027_cache MATE_MUSA_ARCH_LIST=3.1 \
-      python3 "${SCRIPT_DIR}/compile_musa_sparse_mla.py" --indexer-only --ops-path "${FLASHINFER_OPS_PATH}"
+    python3 "${SCRIPT_DIR}/compile_musa_sparse_mla.py" --indexer-only --ops-path "${FLASHINFER_OPS_PATH}"
   fi
   local module
   for module in moe_fused_gate mate_mega_moe_runtime_utils_layout3 glm53_mega_c4096_v2_{stage{1..3},decode{1..2}}; do
     if [[ ! -f "${FLASHINFER_OPS_PATH}/${module}/${module}.so" ]]; then
-      MATE_WORKSPACE_BASE=/opt/mate027_cache MATE_MUSA_ARCH_LIST=3.1 \
-        python3 "${SCRIPT_DIR}/compile_musa_mega_moe.py" --ops-path "${FLASHINFER_OPS_PATH}"
+      python3 "${SCRIPT_DIR}/compile_musa_mega_moe.py" --ops-path "${FLASHINFER_OPS_PATH}"
       break
     fi
   done
@@ -120,7 +135,7 @@ ensure_ops_cache() {
   local mhc_modules=(mhc_pre_big_fuse_glm53_{eps6,eps5}{,_small}_v1)
   for name in "${mhc_modules[@]}"; do
     if [[ ! -f "${FLASHINFER_OPS_PATH}/${name}/${name}.so" ]]; then
-      MATE_WORKSPACE_BASE=/opt/mate027_cache MATE_MUSA_ARCH_LIST=3.1 python3 \
+      python3 \
         "${SCRIPT_DIR}/compile_musa_mhc.py" --ops-path "${FLASHINFER_OPS_PATH}"
       break
     fi
@@ -364,7 +379,18 @@ if [[ "${WAIT_READY}" != "1" ]]; then
 fi
 
 echo "Waiting up to ${WAIT_TIMEOUT_SEC}s for HTTP server on http://${HOST}:${BASE_PORT} ..."
+mapfile -t rank_pids < "${PID_FILE}"
 for ((elapsed = 1; elapsed <= WAIT_TIMEOUT_SEC; ++elapsed)); do
+  for r in "${!rank_pids[@]}"; do
+    pid=${rank_pids[r]}
+    if ! kill -0 "$pid" 2>/dev/null; then
+      status=0
+      wait "$pid" || status=$?
+      echo "Rank $r (PID $pid) exited during startup with status $status. See ${LOG_DIR}/rank_${r}.log" >&2
+      tail -n 15 "${LOG_DIR}/rank_${r}.log" >&2
+      exit 1
+    fi
+  done
   if grep -q "Application startup complete" "${LOG_DIR}/rank_0.log" 2>/dev/null; then
     echo "Service ready after ${elapsed}s: http://${HOST}:${BASE_PORT}"
     exit 0
@@ -373,6 +399,10 @@ for ((elapsed = 1; elapsed <= WAIT_TIMEOUT_SEC; ++elapsed)); do
     echo "Error: worker crash detected during startup!" >&2
     grep -n -C 5 -E "Check failed|SIGSEGV|SIGABRT|out of memory|terminate called" "${LOG_DIR}"/rank_*.log >&2 || true
     exit 1
+  fi
+  if (( elapsed % 30 == 0 )); then
+    echo "Waiting for HTTP readiness (${elapsed}s). Latest rank 0 log:"
+    tail -n 1 "${LOG_DIR}/rank_0.log"
   fi
   sleep 1
 done
