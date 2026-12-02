@@ -19,7 +19,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -451,6 +453,21 @@ class DeepseekV41Moe final {
       {
         const DeepseekV41ProfileRange reduction_range(
             "V41/MoE/EP_reduce_scatter_bf16");
+        // Round 15: env-gated RS arrival-skew logger. steady_clock is
+        // CLOCK_MONOTONIC — identical across the ranks' processes on one
+        // host — so the cross-rank ts deltas measure the TRUE collective
+        // arrival skew with ~zero overhead (no profiler distortion).
+        static const bool rs_skew_log =
+            util::get_bool_env("XLLM_DSV41_RS_SKEW_LOG", false);
+        if (rs_skew_log) {
+          const int64_t ns = std::chrono::duration_cast<
+              std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+          fprintf(stderr, "RS_SKEW r=%d ts=%lld rows=%lld\n",
+                  ep_group_->rank(), static_cast<long long>(ns),
+                  static_cast<long long>(rs_in.size(0)));
+        }
         ep_group_->reduce_scatter(rs_in, reduced_bf16);
       }
       LOG_FIRST_N(INFO, 2)
