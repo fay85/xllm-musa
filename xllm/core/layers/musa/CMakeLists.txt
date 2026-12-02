@@ -64,7 +64,6 @@ set(_MUSA_LAYERS_HDRS
 set(_MUSA_LAYERS_SRCS
   attention.cpp
   flashinfer_attention.cpp
-  flashinfer_planinfo.cpp
   ../cuda/flashinfer_workspace.cpp
   qwen3_gated_delta_net_base.cpp
   qwen3_next_attention.cpp
