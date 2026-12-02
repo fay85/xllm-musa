@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Benchmarks the running GLM-5.3-Flash VLM service for 20k input / 1 output.
+# P/D defaults: concurrency 8, two warm-ups, 20k input, 16k shared, 1024 output.
 # Extra arguments go to vl_bench.py (e.g. --requests 16 --out FILE).
-# Usage: bench.sh [CONCURRENCY] [vl_bench.py arguments...]
+# Usage: bench.sh [pd|standalone] [CONCURRENCY] [vl_bench.py arguments...]
 # Images are disabled by default; use --num-images N to include them.
 #
 # isl/shared/osl: if you do not pass --isl/--shared/--osl on the CLI, this
 # script reads isl from the prompts JSON or infers it from the filename.
-# Shared prefixes are disabled by default (shared=0); osl defaults to 1.
 # Override with GLM5_ISL / GLM5_SHARED / GLM5_OSL or their VL_ equivalents.
 set -euo pipefail
 kit=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +19,12 @@ fi
 if [[ $mode == pd ]]; then
   export GLM5_URL=${GLM5_URL:-http://10.121.34.85:28888}
   export GLM5_LOG_DIR=$kit/pd_logs/prefill
-  export GLM5_WARM=${GLM5_WARM:-10} GLM5_OSL=${GLM5_OSL:-1024}
+  export GLM5_CONC=${GLM5_CONC:-${VL_CONC:-8}}
+  export GLM5_WARM=${GLM5_WARM:-${VL_WARM:-2}}
+  export GLM5_OSL=${GLM5_OSL:-${VL_OSL:-1024}}
+  export GLM5_SHARED=${GLM5_SHARED:-${VL_SHARED:-16000}}
+  pd_prompts="$kit/vl_prompts_isl20000_img0_prefix_cache_0.8.json"
+  export GLM5_PROMPTS="${GLM5_PROMPTS:-${VL_PROMPTS:-$pd_prompts}}"
   export GLM5_PD_BENCH=1
   echo "Prefill: $GLM5_LOG_DIR/rank_0.log"
   echo "Decode:  $kit/pd_logs/decode/rank_0.log"
@@ -96,6 +100,14 @@ fi
 
 if [[ ${#auto_args[@]} -gt 0 ]]; then
   echo "bench.sh: auto args -> ${auto_args[*]} (PROMPTS=$PROMPTS)" >&2
+fi
+
+if [[ $mode == pd && $PROMPTS == "$pd_prompts" ]]; then
+  # vl_bench rebuilds its input file when a different size or count is requested.
+  prompt_dir=$(mktemp -d)
+  trap 'rm -rf -- "$prompt_dir"' EXIT
+  cp -- "$PROMPTS" "$prompt_dir/"
+  PROMPTS="$prompt_dir/${PROMPTS##*/}"
 fi
 
 python3 -u "$KIT_DIR/vl_bench.py" --url "$MASTER_URL" --model "$MODEL_ID" --tokenizer "$MODEL" \
