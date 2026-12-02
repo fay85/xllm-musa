@@ -16,7 +16,7 @@ limitations under the License.
 #include "core/layers/musa/deepseek_v4/deepseek_v4_attention.h"
 
 #include <c10/musa/MUSAGuard.h>
-#include <cuda_runtime_api.h>
+#include <musa_runtime_api.h>
 #include <glog/logging.h>
 #include <torch/serialize.h>
 
@@ -4611,7 +4611,7 @@ DeepseekV4AttentionImpl::forward_current_impl(
       use_compressed_attention
           ? dsv4_musa_block_tensor(
                 kv_cache,
-                compress_ratio_ == 4 ? BlockType::C4 : BlockType::C128,
+                BlockType::KV,
                 KVCacheTensorRole::VALUE)
           : torch::Tensor();
   auto cmp_slot_mapping =

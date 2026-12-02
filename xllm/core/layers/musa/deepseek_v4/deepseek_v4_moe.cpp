@@ -15,7 +15,7 @@ limitations under the License.
 
 #include "core/layers/musa/deepseek_v4/deepseek_v4_moe.h"
 
-#include <cuda_runtime_api.h>
+#include <musa_runtime_api.h>
 #include <glog/logging.h>
 
 #include <algorithm>

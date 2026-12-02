@@ -16,7 +16,7 @@ limitations under the License.
 #include "core/layers/musa/deepseek_v4/deepseek_v4_attention.h"
 
 #include <c10/musa/MUSAGuard.h>
-#include <cuda_runtime_api.h>
+#include <musa_runtime_api.h>
 #include <glog/logging.h>
 #include <torch/serialize.h>
 

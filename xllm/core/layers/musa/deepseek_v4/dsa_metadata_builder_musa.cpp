@@ -589,7 +589,7 @@ void DSAMetadataBuilderMusa::build_dsa_fields(
           // containing the preceding chunk's final token, not the newly
           // allocated page at the end of this chunk.
           if (!restored_to_destination) {
-            const int64_t source_column = (cached - 1) / group_infos[m].block_size;
+            const int64_t source_column = (cached - 1) / group_infos[m].physical_dim;
             CHECK_LT(source_column, block_table.size(1));
             CHECK_GE(block_table_access[row][source_column], 0)
                 << "Previous prefill state page was released before continuation";
@@ -637,7 +637,7 @@ torch::Tensor DSAMetadataBuilderMusa::expand_blocks_to_slots(
     const std::vector<int32_t>& ctx_lens,
     int32_t batch_size,
     int64_t total_tokens) {
-  const int32_t bs = gi.block_size;
+  const int32_t bs = gi.physical_dim;
   auto slots = torch::full({total_tokens}, -1, torch::kInt32);
   auto slots_acc = slots.accessor<int32_t, 1>();
   auto bt_acc = block_table.accessor<int32_t, 2>();
@@ -676,7 +676,7 @@ int64_t DSAMetadataBuilderMusa::compute_slot_num(const DSAGroupInfo& gi,
     return token_len / gi.ratio;
   }
   // SLIDING_WINDOW
-  const int32_t bs = gi.block_size;
+  const int32_t bs = gi.physical_dim;
   if (token_len > bs) {
     return token_len % bs + bs;
   }
@@ -697,7 +697,7 @@ void DSAMetadataBuilderMusa::process_group(const torch::Tensor& raw_bt,
   if (gi.type == DSACacheType::TOKEN) {
     process_token_group(raw_bt,
                         gi.ratio,
-                        gi.block_size,
+                        gi.physical_dim,
                         ctx_lens,
                         q_lens,
                         batch_size,
@@ -708,7 +708,7 @@ void DSAMetadataBuilderMusa::process_group(const torch::Tensor& raw_bt,
                         out_slots);
   } else if (gi.type == DSACacheType::SLIDING_WINDOW) {
     process_swa_group(raw_bt,
-                      gi.block_size,
+                      gi.physical_dim,
                       ctx_lens,
                       q_lens,
                       batch_size,

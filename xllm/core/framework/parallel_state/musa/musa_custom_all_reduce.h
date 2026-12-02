@@ -29,6 +29,8 @@ limitations under the License.
 
 namespace xllm {
 
+inline constexpr int64_t kMusaCustomArMaxBytes = 8 * 1024 * 1024;
+
 class ProcessGroup;
 
 class MusaCustomAllReduce {
