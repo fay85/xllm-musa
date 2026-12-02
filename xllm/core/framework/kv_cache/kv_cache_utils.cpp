@@ -46,6 +46,9 @@ extern "C" aclError aclrtHostRegister(void* ptr,
                                       void** dev_ptr);
 extern "C" aclError aclrtHostUnregister(void* ptr);
 #endif
+#if defined(USE_MUSA)
+#include "platform/musa/musa_host_memory.h"
+#endif
 
 namespace xllm {
 namespace {
@@ -565,12 +568,12 @@ HostPageAlignedRegion& HostPageAlignedRegion::operator=(
   if (this == &other) {
     return *this;
   }
-#if defined(USE_MLU)
+#if !defined(USE_MLU) && !defined(USE_MUSA)
+  release_host_region(base_ptr, total_bytes);
+#elif defined(USE_MLU)
   mlu_region_ = std::move(other.mlu_region_);
 #elif defined(USE_MUSA)
   musa_region_ = std::move(other.musa_region_);
-#else
-  release_host_region(base_ptr, total_bytes);
 #endif
   base_ptr = other.base_ptr;
   total_bytes = other.total_bytes;

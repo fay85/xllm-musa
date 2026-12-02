@@ -87,7 +87,7 @@ class MUSALayerSynchronizerAdapter final : public LayerSynchronizer {
       : impl_(num_layers) {}
 
   bool synchronize_layer(int64_t layer_index) override {
-    return impl_.wait_layer_on_current_stream(layer_index);
+    return impl_.synchronize_layer(layer_index);
   }
 
   bool record_stream(int64_t layer_index, Stream* stream) override {
@@ -96,7 +96,7 @@ class MUSALayerSynchronizerAdapter final : public LayerSynchronizer {
 
   void abort() override { impl_.abort(); }
 
-  uint32_t size() const override { return impl_.get_event_size(); }
+  uint32_t size() const override { return impl_.size(); }
 
  private:
   MUSALayerSynchronizerImpl impl_;
@@ -109,7 +109,7 @@ std::shared_ptr<LayerSynchronizer> create_layer_synchronizer(
   return std::make_shared<NPULayerSynchronizerAdapter>(num_layers);
 #elif defined(USE_MLU)
   return std::make_shared<MLULayerSynchronizerAdapter>(num_layers);
-#else
+#elif defined(USE_MUSA)
   return std::make_shared<MUSALayerSynchronizerAdapter>(num_layers);
 #endif
 }

@@ -33,19 +33,31 @@ const char* direction_name(bool h2d) { return h2d ? "H2D" : "D2H"; }
 void drain_stream_after_failure(musaStream_t stream,
                                 const char* operation,
                                 size_t descriptor_count) {
-  const musaError_t drain_result = musaStreamSynchronize(stream);
+  musaError_t drain_result = musaStreamSynchronize(stream);
+  if (drain_result == musaSuccess) {
+    return;
+  }
   LOG(ERROR) << "MUSA batch memcpy " << operation
              << " failure recovery stream sync: descriptor_count="
              << descriptor_count
              << ", result=" << static_cast<int32_t>(drain_result)
              << ", error=" << musaGetErrorString(drain_result);
-  if (drain_result != musaSuccess) {
-    LOG(FATAL) << "Failed to drain MUSA batch memcpy stream after submission "
-                  "failure: operation="
-               << operation << ", descriptor_count=" << descriptor_count
-               << ", result=" << static_cast<int32_t>(drain_result)
-               << ", error=" << musaGetErrorString(drain_result);
+
+  // A stream-level sync error does not always mean the device is unusable.
+  // A device-wide sync can still prove that every accepted transfer completed.
+  drain_result = musaDeviceSynchronize();
+  if (drain_result == musaSuccess) {
+    return;
   }
+
+  // BatchMemcpy requires false to guarantee that accepted work is drained.
+  // Returning false with an unknown DMA lifetime would let callers recycle
+  // buffers while a transfer may still be in flight.
+  LOG(FATAL) << "Failed to drain MUSA batch memcpy stream after submission "
+             << "failure: operation="
+             << operation << ", descriptor_count=" << descriptor_count
+             << ", result=" << static_cast<int32_t>(drain_result)
+             << ", error=" << musaGetErrorString(drain_result);
 }
 
 }  // namespace
@@ -254,15 +266,17 @@ bool MUSABatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
                                /*numAttrs=*/1,
                                &fail_index,
                                musa_stream);
-      if (submit_result != musaSuccess ||
-          fail_index != std::numeric_limits<size_t>::max()) {
+      if (submit_result != musaSuccess) {
+        const std::string fail_index_text =
+            fail_index == std::numeric_limits<size_t>::max()
+                ? "none"
+                : (fail_index < chunk
+                       ? std::to_string(offset + fail_index)
+                       : "invalid");
         LOG(ERROR) << "MUSA batch memcpy " << direction_name(h2d)
                    << " submission failed: chunk_offset=" << offset
                    << ", chunk_count=" << chunk
-                   << ", fail_index="
-                   << (fail_index == std::numeric_limits<size_t>::max()
-                           ? fail_index
-                           : offset + fail_index)
+                   << ", fail_index=" << fail_index_text
                    << ", result=" << static_cast<int32_t>(submit_result)
                    << ", error=" << musaGetErrorString(submit_result);
         drain_stream_after_failure(musa_stream, direction_name(h2d), count);
@@ -281,8 +295,10 @@ bool MUSABatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
                  << " stream sync failed: count=" << count
                  << ", result=" << static_cast<int32_t>(sync_result)
                  << ", error=" << musaGetErrorString(sync_result);
+      drain_stream_after_failure(musa_stream, direction_name(h2d), count);
+      return false;
     }
-    return sync_result == musaSuccess;
+    return true;
   } catch (const std::exception& error) {
     LOG(ERROR) << "MUSA batch memcpy " << direction_name(h2d)
                << " raised an exception: " << error.what();
@@ -354,11 +370,17 @@ bool MUSABatchMemcpy::copy_raw(const std::vector<void*>& src_addrs,
           /*numAttrs=*/1,
           &fail_index,
           musa_stream);
-      if (submit_result != musaSuccess ||
-          fail_index != std::numeric_limits<size_t>::max()) {
+      if (submit_result != musaSuccess) {
+        const std::string fail_index_text =
+            fail_index == std::numeric_limits<size_t>::max()
+                ? "none"
+                : (fail_index < chunk
+                       ? std::to_string(offset + fail_index)
+                       : "invalid");
         LOG(ERROR) << "MUSA batch memcpy raw " << direction_name(h2d)
                    << " submission failed: chunk_offset=" << offset
                    << ", chunk_count=" << chunk
+                   << ", fail_index=" << fail_index_text
                    << ", result=" << static_cast<int32_t>(submit_result)
                    << ", error=" << musaGetErrorString(submit_result);
         drain_stream_after_failure(musa_stream, direction_name(h2d), count);
@@ -377,8 +399,10 @@ bool MUSABatchMemcpy::copy_raw(const std::vector<void*>& src_addrs,
                  << " stream sync failed: count=" << count
                  << ", result=" << static_cast<int32_t>(sync_result)
                  << ", error=" << musaGetErrorString(sync_result);
+      drain_stream_after_failure(musa_stream, direction_name(h2d), count);
+      return false;
     }
-    return sync_result == musaSuccess;
+    return true;
   } catch (const std::exception& error) {
     LOG(ERROR) << "MUSA batch memcpy raw " << direction_name(h2d)
                << " raised an exception: " << error.what();

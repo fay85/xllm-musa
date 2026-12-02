@@ -50,6 +50,8 @@ class BaseFormatDetector {
 
   virtual bool has_tool_call(const std::string& text) = 0;
 
+  virtual std::string finish_pending_text() { return ""; }
+
   virtual StreamingParseResult parse_streaming_increment(
       const std::string& new_text,
       const std::vector<JsonTool>& tools);

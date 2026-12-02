@@ -74,9 +74,7 @@ inline std::string take_pending_tool_parser_text(
     return "";
   }
   auto* detector = parser->get_detector();
-  auto* qwen_detector =
-      dynamic_cast<function_call::Qwen3CoderDetector*>(detector);
-  return qwen_detector == nullptr ? "" : qwen_detector->finish_pending_text();
+  return detector == nullptr ? "" : detector->finish_pending_text();
 }
 
 inline bool check_for_unstreamed_tool_args(

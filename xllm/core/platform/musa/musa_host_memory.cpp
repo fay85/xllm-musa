@@ -55,44 +55,25 @@ class MUSAHostMemoryRegion::Impl final {
     if (ctx_result != MUSA_SUCCESS) {
       owner_context_ = nullptr;
     }
+    if (size_ == 0) {
+      return;
+    }
 
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    CHECK_LE(size_, std::numeric_limits<size_t>::max() - page_size)
+        << "MUSA host region padded byte count overflows: size_=" << size_;
+    allocated_size_ = size_ + page_size;
     const musaError_t alloc_result =
-        musaHostAlloc(&alloc_ptr_, size_, musaHostAllocPortable);
+        musaHostAlloc(&alloc_ptr_, allocated_size_, musaHostAllocPortable);
     CHECK_EQ(alloc_result, musaSuccess)
         << "musaHostAlloc failed: result=" << static_cast<int32_t>(alloc_result)
         << ", error=" << musaGetErrorString(alloc_result)
-        << ", bytes=" << size_;
+        << ", bytes=" << allocated_size_;
 
-    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    if (reinterpret_cast<uintptr_t>(alloc_ptr_) % page_size == 0) {
-      data_ = alloc_ptr_;
-    } else {
-      // MUSA's internal pinned slab allocator may sub-allocate small buffers at
-      // sub-page alignment when an earlier allocation was not page-sized.
-      // Re-allocate with one extra page of padding and align data_ up while
-      // retaining alloc_ptr_ for musaFreeHost.
-      const musaError_t free_result = musaFreeHost(alloc_ptr_);
-      if (free_result != musaSuccess) {
-        LOG(ERROR) << "musaFreeHost for unaligned allocation failed: result="
-                   << static_cast<int32_t>(free_result)
-                   << ", error=" << musaGetErrorString(free_result);
-      }
-      alloc_ptr_ = nullptr;
-      CHECK_LE(size_, std::numeric_limits<size_t>::max() - page_size)
-          << "MUSA host region padded byte count overflows: size_=" << size_;
-      const size_t padded_size = size_ + page_size;
-      const musaError_t padded_result =
-          musaHostAlloc(&alloc_ptr_, padded_size, musaHostAllocPortable);
-      CHECK_EQ(padded_result, musaSuccess)
-          << "musaHostAlloc (padded) failed: result="
-          << static_cast<int32_t>(padded_result)
-          << ", error=" << musaGetErrorString(padded_result)
-          << ", bytes=" << padded_size;
-      const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(alloc_ptr_);
-      const uintptr_t aligned_addr =
-          (raw_addr + page_size - 1) & ~(page_size - 1);
-      data_ = reinterpret_cast<void*>(aligned_addr);
-    }
+    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(alloc_ptr_);
+    const uintptr_t aligned_addr =
+        (raw_addr + page_size - 1) & ~(page_size - 1);
+    data_ = reinterpret_cast<void*>(aligned_addr);
   }
 
   Impl(const Impl&) = delete;
@@ -109,6 +90,7 @@ class MUSAHostMemoryRegion::Impl final {
       alloc_ptr_ = nullptr;
       data_ = nullptr;
       size_ = 0;
+      allocated_size_ = 0;
       owner_context_ = nullptr;
       return;
     }
@@ -133,7 +115,7 @@ class MUSAHostMemoryRegion::Impl final {
       LOG(ERROR) << "musaFreeHost failed: result="
                  << static_cast<int32_t>(free_result)
                  << ", error=" << musaGetErrorString(free_result)
-                 << ", bytes=" << size_ << ", ptr=" << alloc_ptr_;
+                 << ", bytes=" << allocated_size_ << ", ptr=" << alloc_ptr_;
     }
 
     if (switched_context) {
@@ -148,12 +130,14 @@ class MUSAHostMemoryRegion::Impl final {
     alloc_ptr_ = nullptr;
     data_ = nullptr;
     size_ = 0;
+    allocated_size_ = 0;
     owner_context_ = nullptr;
   }
 
   void* alloc_ptr_ = nullptr;
   void* data_ = nullptr;
   size_t size_ = 0;
+  size_t allocated_size_ = 0;
   MUcontext owner_context_ = nullptr;
 };
 
