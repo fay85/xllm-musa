@@ -1586,7 +1586,7 @@ class DeepseekV4ModelImpl
     for (int32_t manager_id = 0; manager_id < manager_num; ++manager_id) {
       const int64_t block_size =
           manager_id < static_cast<int32_t>(group_infos_.size())
-              ? std::max<int64_t>(group_infos_[manager_id].block_size, 1)
+              ? std::max<int64_t>(group_infos_[manager_id].physical_dim, 1)
               : 1;
       const int64_t dummy_blocks =
           std::max<int64_t>(1, (dummy_kv_len + block_size - 1) / block_size);
@@ -1601,7 +1601,7 @@ class DeepseekV4ModelImpl
       return 1;
     }
     const auto& group_info = group_infos_[group_id];
-    const int64_t block_size = std::max<int64_t>(group_info.block_size, 1);
+    const int64_t block_size = std::max<int64_t>(group_info.physical_dim, 1);
     torch::Tensor cache;
     if (group_info.type == DSACacheType::SLIDING_WINDOW) {
       cache = kv_cache.get_swa_cache();

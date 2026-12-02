@@ -2182,11 +2182,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const torch::Tensor plain = torch::outer(
         positions, torch::pow(args_.rope_theta(), powers).reciprocal());
     const torch::Tensor frequency =
-        layer::rotary::apply_deepseek_yarn_rope_scaling(
+        layer::rotary::compute_yarn_inv_freq(
             args_.rope_scaling_factor(),
             /*extrapolation_factor=*/1,
-            static_cast<int64_t>(args_.beta_fast()),
-            static_cast<int64_t>(args_.beta_slow()),
+            args_.beta_fast(),
+            args_.beta_slow(),
             dim,
             args_.compress_rope_theta(),
             args_.rope_scaling_original_max_position_embeddings());

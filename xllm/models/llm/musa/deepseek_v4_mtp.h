@@ -634,7 +634,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     }
     const DSAGroupInfo& group_info =
         group_infos_[static_cast<size_t>(group_id)];
-    const int64_t block_size = std::max<int64_t>(group_info.block_size, 1);
+    const int64_t block_size = std::max<int64_t>(group_info.physical_dim, 1);
     torch::Tensor cache;
     if (group_info.type == DSACacheType::SLIDING_WINDOW) {
       cache = kv_cache.get_swa_cache();
