@@ -249,8 +249,26 @@ class DeepseekV41Decoder final {
         attention_hc_.combine(attn_output, residual, attn_post, attn_comb);
     auto [ffn_input, ffn_pre, ffn_post, ffn_comb] =
         ffn_hc_.prepare(residual, attn_pre);
+    // Round 31 (port of sglang #45632/#46163 producer fusion): when the
+    // partitioned prefill EP all-gather sends packed FP8, the
+    // post-attention norm's epilogue emits those bytes in the same pass,
+    // so the standalone quantize kernel (a full BF16 re-read of the normed
+    // rows) disappears from the MoE block.
+    std::optional<torch::Tensor> ffn_local_fp8;
+    torch::Tensor ffn_local;
+    const std::optional<double> fp8_scale = moe_.prefill_fused_fp8_local_scale(
+        static_cast<int64_t>(rows) * group.world_size());
+    if (fp8_scale.has_value()) {
+      std::tie(ffn_local, ffn_local_fp8) =
+          deepseek_v41_rms_norm_fp8_static(ffn_input,
+                                           weights_.post_attention_norm,
+                                           config_.attention.epsilon,
+                                           *fp8_scale);
+    } else {
+      ffn_local = norm(ffn_input, weights_.post_attention_norm);
+    }
     const auto ffn_output = moe_.forward_partitioned_prefill(
-        norm(ffn_input, weights_.post_attention_norm), input_ids);
+        ffn_local, input_ids, ffn_local_fp8);
     return {ffn_hc_.combine(ffn_output, residual, ffn_post, ffn_comb), ffn_pre};
   }
 

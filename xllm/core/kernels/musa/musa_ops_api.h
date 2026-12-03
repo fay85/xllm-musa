@@ -268,6 +268,19 @@ void rms_norm(torch::Tensor output,
               torch::Tensor weight,
               double eps);
 
+// Round 31 (port of sglang #45632/#46163 producer fusion): rms_norm() that
+// also writes the normalized rows quantized to raw E4M3 bytes with ONE
+// static scale into `fp8_output` (same sizes as `input`, kUInt8) - the
+// V4.1 prefill EP all-gather payload format. `output` is bit-identical to
+// rms_norm(); the fp8 bytes equal quantizing `output` with `scale`. 2D
+// contiguous BF16 inputs on the vec8 kernel geometry only.
+void rms_norm_quant_fp8_static(torch::Tensor output,
+                               torch::Tensor fp8_output,
+                               torch::Tensor input,
+                               torch::Tensor weight,
+                               double eps,
+                               double scale);
+
 void fused_add_gemma_rms_norm(torch::Tensor& input,
                               torch::Tensor& residual,
                               torch::Tensor& weight,

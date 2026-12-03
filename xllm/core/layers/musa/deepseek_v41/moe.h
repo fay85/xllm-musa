@@ -328,9 +328,36 @@ class DeepseekV41Moe final {
     return routed.to(input.scalar_type());
   }
 
+  // Round 31 (port of sglang #45632/#46163 producer fusion): when engaged,
+  // the producer of the partitioned-prefill MoE input (the post-attention
+  // RMSNorm in the decoder layer) should emit the FP8 EP all-gather
+  // payload in its epilogue for this many total rows, and the standalone
+  // pack kernel is then skipped. Mirrors the eligibility chain of the
+  // packed-FP8 gather in forward_partitioned_prefill; the cross-rank
+  // `common_gather_scale_` verdict stays lazy in the forward (a miss
+  // simply falls back to the standalone pack). nullopt = bf16 only.
+  std::optional<double> prefill_fused_fp8_local_scale(
+      int64_t total_rows) const {
+    static const bool mhc_fused_fp8 =
+        util::get_bool_env("XLLM_DSV41_MHC_FUSED_FP8", true);
+    static const bool prefill_fp8_ep_gather =
+        util::get_bool_env("XLLM_DSV41_PREFILL_FP8_EP_GATHER", false);
+    if (!mhc_fused_fp8 || !prefill_fp8_ep_gather ||
+        !config_.prefill_gate_row_partition || ep_group_ == nullptr ||
+        ep_group_->world_size() != 8 || !config_.w4a8_static_activation ||
+        config_.prefill_ragged_provider.empty() ||
+        weights_.expert_input_scale.empty() ||
+        !(weights_.expert_input_scale[0] > 0.0) || total_rows <= 127 ||
+        total_rows > kDeepseekV41PrefillMaxRows) {
+      return std::nullopt;
+    }
+    return weights_.expert_input_scale[0];
+  }
+
   torch::Tensor forward_partitioned_prefill(
       const torch::Tensor& local,
-      const std::optional<torch::Tensor>& input_ids) {
+      const std::optional<torch::Tensor>& input_ids,
+      const std::optional<torch::Tensor>& local_fp8 = std::nullopt) {
     const DeepseekV41ProfileRange range("V41/MoE/partitioned");
     // Round 13: one-time allocator pool pre-growth. The first full-size
     // request otherwise pays synchronizing muMalloc stalls mid-layer (the
@@ -382,10 +409,21 @@ class DeepseekV41Moe final {
       common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
     }
     const bool packed_fp8 = fp8_eligible && common_gather_scale_.value_or(false);
+    if (packed_fp8 && local_fp8.has_value() && local_fp8->defined()) {
+      // Round 31: the producer-side norm epilogue already quantized these
+      // rows with the same static scale; those bytes replace the standalone
+      // pack kernel's output.
+      CHECK_EQ(local_fp8->scalar_type(), torch::kUInt8);
+      CHECK_EQ(local_fp8->dim(), 2);
+      CHECK_EQ(local_fp8->sizes(), local.sizes());
+    }
     const torch::Tensor to_send =
-        packed_fp8 ? kernel::musa::deepseek_v41_pack_gather_fp8(
-                         local.contiguous(), weights_.expert_input_scale[0])
-                   : local;
+        packed_fp8
+            ? (local_fp8.has_value() && local_fp8->defined()
+                   ? local_fp8->contiguous()
+                   : kernel::musa::deepseek_v41_pack_gather_fp8(
+                         local.contiguous(), weights_.expert_input_scale[0]))
+            : local;
     static const bool prefill_ag_gate_overlap =
         util::get_bool_env("XLLM_DSV41_PREFILL_AG_GATE_OVERLAP", true);
     torch::Tensor input;
