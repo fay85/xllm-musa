@@ -510,7 +510,7 @@ def _closed_loop(num_requests: int, concurrency: int, send: Callable[[int], None
 
 
 def _master_burst(args: argparse.Namespace, request_prefix: str) -> list[float]:
-    """Sends a small burst of tiny requests at once and returns their TTFTs."""
+    """Sends a burst of short-input requests at once and returns their TTFTs."""
     ttfts = []
     burst_size = max(1, min(_MASTER_BURST, args.concurrency))
 
@@ -519,7 +519,7 @@ def _master_burst(args: argparse.Namespace, request_prefix: str) -> list[float]:
             args.url,
             args.model,
             "Reply with OK.",
-            1,
+            args.osl,
             f"{request_prefix}{i}",
             args.timeout,
             inline_image_tags=args.inline_image_tags,
@@ -528,6 +528,10 @@ def _master_burst(args: argparse.Namespace, request_prefix: str) -> list[float]:
 
     _closed_loop(burst_size, burst_size, send)
     return ttfts
+
+
+def _tpot_ms(result: dict) -> float:
+    return (result["last_ms"] - result["ttft_ms"]) / max(1, result["completion_tokens"] - 1)
 
 
 def _warm_up(args: argparse.Namespace, prompts: list[str], tag: str) -> None:
@@ -542,12 +546,15 @@ def _warm_up(args: argparse.Namespace, prompts: list[str], tag: str) -> None:
                 args.url,
                 args.model,
                 prompts[wave[i]],
-                min(8, args.osl),
+                args.osl,
                 f"vl-{tag}-w{wave[i]}",
                 args.timeout,
                 inline_image_tags=args.inline_image_tags,
             )
-            logger.info(f"warm-up {wave[i]}: TTFT {result['ttft_ms']:.0f} ms")
+            logger.info(
+                f"warm-up {wave[i]}: completion_tokens={result['completion_tokens']} "
+                f"TTFT {result['ttft_ms']:.0f} ms tpot={_tpot_ms(result):.2f}ms"
+            )
 
         _closed_loop(len(wave), len(wave), send)
     if args.warm_closed:
@@ -575,7 +582,7 @@ def _warm_up(args: argparse.Namespace, prompts: list[str], tag: str) -> None:
 def _summarize(args: argparse.Namespace, results: list[dict], wall: float, epoch: float, tag: str) -> dict:
     ttft = [r["ttft_ms"] for r in results]
     steady = ttft[args.concurrency :] if len(ttft) > args.concurrency else ttft
-    tpot = [(r["last_ms"] - r["ttft_ms"]) / max(1, r["completion_tokens"] - 1) for r in results]
+    tpot = [_tpot_ms(r) for r in results]
     e2e = [r["last_ms"] for r in results]
     total_completion_tokens = sum(r["completion_tokens"] for r in results)
     total_prompt_tokens = sum(r.get("prompt_tokens") or args.isl for r in results)
@@ -686,7 +693,7 @@ def main() -> None:
         "--warm-master",
         type=int,
         default=0,
-        help="bursts of concurrent tiny requests run first",
+        help="bursts of concurrent short-input requests at --osl run first",
     )
     parser.add_argument(
         "--warm-closed",
@@ -747,7 +754,7 @@ def main() -> None:
     wall = time.perf_counter() - start
     time.sleep(1)
     for r in results:
-        tpot = (r["last_ms"] - r["ttft_ms"]) / max(1, r["completion_tokens"] - 1)
+        tpot = _tpot_ms(r)
         print(
             f"{r['request_id']} start={r['start_s']:.2f}s "
             f"prompt_tokens={r.get('prompt_tokens') or args.isl} "

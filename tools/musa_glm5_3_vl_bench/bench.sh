@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# P/D defaults: concurrency 8, two warm-ups, 20k input, 16k shared, 1024 output.
+# P/D defaults: concurrency 8, ten warm-ups, 20k input, 16k shared, 1024 output.
 # Extra arguments go to vl_bench.py (e.g. --requests 16 --out FILE).
-# Usage: bench.sh [pd|standalone] [CONCURRENCY] [vl_bench.py arguments...]
+# Usage: bench.sh [pd|standalone] [9k|20k|32k] [CONCURRENCY] [vl_bench.py arguments...]
 # Images are disabled by default; use --num-images N to include them.
 #
 # isl/shared/osl: if you do not pass --isl/--shared/--osl on the CLI, this
@@ -20,16 +20,33 @@ if [[ $mode == pd ]]; then
   export GLM5_URL=${GLM5_URL:-http://10.121.34.85:28888}
   export GLM5_LOG_DIR=$kit/pd_logs/prefill
   export GLM5_CONC=${GLM5_CONC:-${VL_CONC:-8}}
-  export GLM5_WARM=${GLM5_WARM:-${VL_WARM:-2}}
   export GLM5_OSL=${GLM5_OSL:-${VL_OSL:-1024}}
-  export GLM5_SHARED=${GLM5_SHARED:-${VL_SHARED:-16000}}
-  pd_prompts="$kit/vl_prompts_isl20000_img0_prefix_cache_0.8.json"
-  export GLM5_PROMPTS="${GLM5_PROMPTS:-${VL_PROMPTS:-$pd_prompts}}"
   export GLM5_PD_BENCH=1
   echo "Prefill: $GLM5_LOG_DIR/rank_0.log"
   echo "Decode:  $kit/pd_logs/decode/rank_0.log"
 fi
 source "$(dirname "$0")/env.sh"
+
+# A size argument selects its prepared dataset. With no size argument,
+# honor an explicit prompts path and otherwise use the 20k dataset.
+preset_isl=20000
+explicit_size=0
+case ${1:-} in
+  9k|20k|32k)
+    preset_isl=$(( ${1%k} * 1000 ))
+    explicit_size=1
+    shift
+    ;;
+esac
+preset_prompts="$kit/vl_prompts_isl${preset_isl}_img0_prefix_cache_0.8.json"
+if [[ $explicit_size == 1 || -z ${GLM5_PROMPTS:-}${VL_PROMPTS:-} ]]; then
+  PROMPTS=$preset_prompts
+fi
+if [[ $PROMPTS == "$preset_prompts" ]]; then
+  SHARED=${GLM5_SHARED:-${VL_SHARED:-$((preset_isl * 4 / 5))}}
+elif [[ $mode == pd ]]; then
+  SHARED=${GLM5_SHARED:-${VL_SHARED:-16000}}
+fi
 
 if [[ $# -gt 0 && "$1" != -* ]]; then
   concurrency=$1
@@ -102,7 +119,7 @@ if [[ ${#auto_args[@]} -gt 0 ]]; then
   echo "bench.sh: auto args -> ${auto_args[*]} (PROMPTS=$PROMPTS)" >&2
 fi
 
-if [[ $mode == pd && $PROMPTS == "$pd_prompts" ]]; then
+if [[ $PROMPTS == "$preset_prompts" ]]; then
   # vl_bench rebuilds its input file when a different size or count is requested.
   prompt_dir=$(mktemp -d)
   trap 'rm -rf -- "$prompt_dir"' EXIT
