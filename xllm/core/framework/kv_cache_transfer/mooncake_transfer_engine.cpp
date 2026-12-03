@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
@@ -27,12 +28,21 @@ limitations under the License.
 
 #include "absl/strings/str_join.h"
 #include "common/metrics.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "util/net.h"
 
 namespace xllm {
 
 namespace {
+
+bool is_pull_transfer_mode() {
+  std::string mode = DisaggPDConfig::get_instance().kv_cache_transfer_mode();
+  std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char ch) {
+    return static_cast<char>(std::tolower(ch));
+  });
+  return mode == "pull";
+}
 
 Status check_active_plan_requirement(
     const std::optional<ReshardPlanTemplate>& plan,
@@ -917,8 +927,33 @@ bool MooncakeTransferEngine::link_sessions(
     return false;
   }
 
-  const std::unordered_set<size_t> selected_set(selected_indices.begin(),
-                                                selected_indices.end());
+  std::unordered_set<size_t> selected_set(selected_indices.begin(),
+                                          selected_indices.end());
+  // In PULL mode, VLMEngine/LLMEngine::pull_kv_blocks balances RDMA reads
+  // across prefill TP ranks via src_worker_rank = src_dp_rank * src_tp_size +
+  // (dst_worker_rank % src_tp_size). For replicated KV (e.g. MLA P:dp1,tp8 ->
+  // D:dp8,tp1), ReshardPlanner::select_sources activates only the lowest rank
+  // (tp_rank=0), leaving tp_rank=1..7 PLAN_ONLY without Mooncake session
+  // handles. Also activate the peer matching this decode rank's modulo slot so
+  // every decode DP rank opens its 1-to-1 PULL session.
+  if (is_pull_transfer_mode()) {
+    const ParallelCoordinates& local_coords = local_manifest->coordinates;
+    if (local_coords.dp_rank >= 0 && local_coords.tp_size > 0 &&
+        local_coords.tp_rank >= 0) {
+      const int64_t dst_worker_rank =
+          static_cast<int64_t>(local_coords.dp_rank) * local_coords.tp_size +
+          local_coords.tp_rank;
+      for (size_t index = 0; index < remote_manifests.size(); ++index) {
+        const ParallelCoordinates& remote_coords =
+            remote_manifests[index].coordinates;
+        if (remote_coords.tp_size > 0 &&
+            remote_coords.tp_rank ==
+                static_cast<int32_t>(dst_worker_rank % remote_coords.tp_size)) {
+          selected_set.insert(index);
+        }
+      }
+    }
+  }
   bool linked = true;
   for (size_t index = 0; index < remote_manifests.size(); ++index) {
     const bool active = selected_set.find(index) != selected_set.end();
