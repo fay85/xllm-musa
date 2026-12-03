@@ -223,5 +223,28 @@ TEST(PendingTextFlushTest, FailingToolArgsSinkAbortsBeforePendingText) {
             "\074fun");
 }
 
+// A failing text sink means the client connection is gone: the caller aborts
+// the whole stream, so the consumed pending text has no retry to feed.
+TEST(PendingTextFlushTest, FailingTextSinkAbortsAndConsumesPendingText) {
+  auto parser = make_qwen3_coder_parser(weather_tools());
+  parser->get_tool_call_parser(0)->parse_streaming_increment("tail \074fun");
+
+  std::vector<std::string> events;
+  auto send_tool_args = [&events](const std::string&, int) {
+    events.push_back("tool_args");
+    return true;
+  };
+  auto failing_text = [&events](const std::string& text, int) {
+    events.push_back("text_failed:" + text);
+    return false;
+  };
+
+  EXPECT_FALSE(api_service::flush_tool_output_before_pending_text(
+      parser, 0, send_tool_args, failing_text));
+  EXPECT_EQ(events, (std::vector<std::string>{"text_failed:\074fun"}));
+  EXPECT_TRUE(api_service::take_pending_tool_parser_text(parser.get(), 0)
+                  .empty());
+}
+
 }  // namespace
 }  // namespace xllm
