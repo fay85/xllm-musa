@@ -21,13 +21,20 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include "core/platform/shared_vmm_allocator.h"
 #include "core/platform/vmm_torch_allocator.h"
 
 namespace xllm {
 
-// Returned logical pools must be destroyed before this physical pool owner.
+#ifdef TORCH_MUSA_HAS_REGISTERED_MEMPOOL
+using MusaMemPool = c10::musa::RegisteredMemPool;
+#else
+using MusaMemPool = c10::musa::MemPool;
+#endif
+
+// Different logical pools share this physical arena across captures.
 // Graph cache hits do not create a pool; every new capture calls create_pool().
 class MusaVmmCapturePool final {
  public:
@@ -38,9 +45,13 @@ class MusaVmmCapturePool final {
   };
 
   explicit MusaVmmCapturePool(int32_t device_index, size_t reserve_size = 0)
-      : device_index_(device_index), torch_allocator_(&allocator_) {
+      : device_index_(device_index),
+        storage_(new PoolStorage, [device_index](PoolStorage* storage) {
+          c10::musa::MUSAGuard guard(device_index);
+          delete storage;
+        }) {
     c10::musa::MUSAGuard guard(device_index_);
-    allocator_.init(device_index_, reserve_size);
+    storage_->physical.init(device_index_, reserve_size);
   }
 
   MusaVmmCapturePool(const MusaVmmCapturePool&) = delete;
@@ -48,38 +59,52 @@ class MusaVmmCapturePool final {
 
   Snapshot snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return Snapshot{allocator_.mapped_size(),
-                    allocator_.num_virtual_spaces(),
+    return Snapshot{storage_->physical.mapped_size(),
+                    storage_->physical.num_virtual_spaces(),
                     captures_created_};
   }
 
   void rollback(const Snapshot& snap) {
     std::lock_guard<std::mutex> lock(mutex_);
     c10::musa::MUSAGuard guard(device_index_);
-    allocator_.rollback_capture(snap.mapped_size, snap.num_virtual_spaces);
+    storage_->physical.rollback_capture(snap.mapped_size,
+                                        snap.num_virtual_spaces);
     captures_created_ = snap.captures_created;
   }
 
-  std::unique_ptr<c10::musa::MemPool> create_pool() {
+  std::unique_ptr<MusaMemPool> create_pool() {
     std::lock_guard<std::mutex> lock(mutex_);
     c10::musa::MUSAGuard guard(device_index_);
     if (captures_created_ > 0) {
-      allocator_.switch_to_new_virtual_space();
+      storage_->physical.switch_to_new_virtual_space();
     }
-    auto pool = std::make_unique<c10::musa::MemPool>(&torch_allocator_,
-                                                     /*is_user_created=*/true);
+#ifdef TORCH_MUSA_HAS_REGISTERED_MEMPOOL
+    // Cached blocks and tensors may outlive both their graph and this executor.
+    auto owner =
+        std::shared_ptr<VMMTorchAllocator>(storage_, &storage_->adapter);
+    auto pool = std::make_unique<MusaMemPool>(device_index_, std::move(owner));
+#else
+    auto pool = std::make_unique<MusaMemPool>(&storage_->adapter,
+                                              /*is_user_created=*/true);
+#endif
     ++captures_created_;
     return pool;
   }
 
-  size_t mapped_size() const { return allocator_.mapped_size(); }
-  size_t current_offset() const { return allocator_.current_offset(); }
-  size_t high_water_mark() const { return allocator_.high_water_mark(); }
+  size_t mapped_size() const { return storage_->physical.mapped_size(); }
+  size_t current_offset() const { return storage_->physical.current_offset(); }
+  size_t high_water_mark() const {
+    return storage_->physical.high_water_mark();
+  }
 
  private:
+  struct PoolStorage {
+    SharedVMMAllocator physical;
+    VMMTorchAllocator adapter{&physical};
+  };
+
   const int32_t device_index_;
-  SharedVMMAllocator allocator_;
-  VMMTorchAllocator torch_allocator_;
+  std::shared_ptr<PoolStorage> storage_;
   size_t captures_created_ = 0;
   mutable std::mutex mutex_;
 };

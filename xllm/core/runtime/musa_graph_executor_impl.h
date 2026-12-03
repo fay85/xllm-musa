@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "core/kernels/musa/piecewise_graphs.h"
 #include "core/platform/musa_graph_handle.h"
+#include "core/platform/musa_vmm_capture_pool.h"
 #include "torch_musa/csrc/core/MUSACachingAllocator.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
 
@@ -55,7 +56,7 @@ struct BucketInputs;
 
 namespace xllm::runtime::musa {
 
-using MusaMemPool = c10::musa::MemPool;
+using MusaMemPool = ::xllm::MusaMemPool;
 
 // Helper class to hold persistent parameters for MUSA graph execution
 // Multiple MusaGraph instances can share the same MusaGraphPersistentParam

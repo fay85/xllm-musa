@@ -125,7 +125,7 @@ class VMMTorchAllocator
     LOG(FATAL) << "VMMTorchAllocator::resetPeakStats() called unexpectedly!";
   }
 
-  double getMemoryFraction(c10::DeviceIndex /*device*/) override {
+  double getMemoryFraction(c10::DeviceIndex /*device*/) {
     LOG(FATAL) << "VMMTorchAllocator::getMemoryFraction() called unexpectedly!";
     return 1.0;
   }
@@ -135,11 +135,11 @@ class VMMTorchAllocator
     LOG(FATAL) << "VMMTorchAllocator::setMemoryFraction() called unexpectedly!";
   }
 
-  void enable(bool /*value*/) override {
+  void enable(bool /*value*/) {
     LOG(FATAL) << "VMMTorchAllocator::enable() called unexpectedly!";
   }
 
-  bool isEnabled() const override {
+  bool isEnabled() const {
     LOG(FATAL) << "VMMTorchAllocator::isEnabled() called unexpectedly!";
     return true;
   }
@@ -401,7 +401,7 @@ class VMMTorchAllocator
     LOG(FATAL) << "VMMTorchAllocator::resetPeakStats() called unexpectedly!";
   }
 
-  double getMemoryFraction(c10::DeviceIndex /*device*/) override {
+  double getMemoryFraction(c10::DeviceIndex /*device*/) {
     LOG(FATAL) << "VMMTorchAllocator::getMemoryFraction() called unexpectedly!";
     return 1.0;
   }
@@ -411,11 +411,11 @@ class VMMTorchAllocator
     LOG(FATAL) << "VMMTorchAllocator::setMemoryFraction() called unexpectedly!";
   }
 
-  void enable(bool /*value*/) override {
+  void enable(bool /*value*/) {
     LOG(FATAL) << "VMMTorchAllocator::enable() called unexpectedly!";
   }
 
-  bool isEnabled() const override {
+  bool isEnabled() const {
     LOG(FATAL) << "VMMTorchAllocator::isEnabled() called unexpectedly!";
     return true;
   }
@@ -520,12 +520,11 @@ class VMMTorchAllocator
     return nullptr;
   }
 
-  void emptyCache(c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+  void emptyCache() override {
     LOG(FATAL) << "VMMTorchAllocator::emptyCache() called unexpectedly!";
   }
 
-  c10::musa::MUSACachingAllocator::SnapshotInfo snapshot(
-      c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+  c10::musa::MUSACachingAllocator::SnapshotInfo snapshot() override {
     LOG(FATAL) << "VMMTorchAllocator::snapshot() called unexpectedly!";
     return {};
   }
@@ -534,8 +533,7 @@ class VMMTorchAllocator
       bool /*enabled*/,
       c10::musa::MUSACachingAllocator::CreateContextFn /*context_recorder*/,
       size_t /*alloc_trace_max_entries*/,
-      c10::musa::MUSACachingAllocator::RecordContext /*when*/,
-      bool /*clearHistory*/) override {
+      c10::musa::MUSACachingAllocator::RecordContext /*when*/) override {
     LOG(FATAL) << "VMMTorchAllocator::recordHistory() called unexpectedly!";
   }
 
