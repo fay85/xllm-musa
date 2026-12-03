@@ -56,6 +56,7 @@ class MusaCustomAllReduce {
 
   void finalize_graph_buffers();
   void long_prefill_host_barrier();
+  void broadcast_host_metadata(torch::Tensor& tensor, int32_t root_rank);
   friend void finalize_musa_custom_allreduce_graphs();
 
  private:
@@ -88,6 +89,7 @@ class MusaCustomAllReduce {
   std::vector<int64_t> buffer_ptrs_;
   torch::Tensor rank_data_;
   int64_t graph_capture_generation_ = 0;
+  uint64_t host_metadata_sequence_ = 0;
 };
 
 bool musa_custom_allreduce_enabled(ProcessGroup* process_group);
@@ -117,5 +119,8 @@ class MusaTpCaptureReadLock final {
 
 void finalize_musa_custom_allreduce_graphs();
 void musa_long_prefill_host_barrier(ProcessGroup* process_group);
+void musa_broadcast_host_metadata(ProcessGroup* process_group,
+                                  torch::Tensor& tensor,
+                                  int32_t root_rank);
 
 }  // namespace xllm

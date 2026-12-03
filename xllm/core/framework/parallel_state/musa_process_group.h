@@ -106,6 +106,11 @@ class ProcessGroupImpl : public ProcessGroup {
     custom_all_reduce_->long_prefill_host_barrier();
   }
 
+  void broadcast_host_metadata(torch::Tensor& tensor, int32_t root_rank) {
+    CHECK(custom_all_reduce_ != nullptr);
+    custom_all_reduce_->broadcast_host_metadata(tensor, root_rank);
+  }
+
  private:
   std::unique_ptr<MusaCustomAllReduce> custom_all_reduce_;
 };
