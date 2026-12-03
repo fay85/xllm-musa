@@ -201,7 +201,14 @@ void causal_conv1d_fwd(
     int64_t pad_slot_id,
     const std::optional<torch::Tensor>& read_cache_indices = std::nullopt);
 
-// Returns true when the convolution also normalized Q/K.
+struct GdnPrefillQkv {
+  torch::Tensor q;
+  torch::Tensor k;
+  torch::Tensor v;
+};
+
+// Returns true when the convolution also normalized Q/K. If split_qkv is
+// filled, the packed Q, K and V outputs replace the mixed output tensor.
 bool causal_conv1d_fwd_token_major(
     const torch::Tensor& x,
     const torch::Tensor& weight,
@@ -215,7 +222,8 @@ bool causal_conv1d_fwd_token_major(
     int64_t pad_slot_id,
     const std::optional<torch::Tensor>& prefix_x = std::nullopt,
     const std::optional<torch::Tensor>& read_cache_indices = std::nullopt,
-    int32_t qk_channels = 0);
+    int32_t qk_channels = 0,
+    GdnPrefillQkv* split_qkv = nullptr);
 
 torch::Tensor causal_conv1d(const torch::Tensor& x,
                             const torch::Tensor& weight,
@@ -241,7 +249,8 @@ torch::Tensor causal_conv1d_prefill(
     const std::optional<torch::Tensor>& prefix_x = std::nullopt,
     const std::optional<torch::Tensor>& read_cache_indices = std::nullopt,
     int32_t qk_channels = 0,
-    bool* qk_normalized = nullptr);
+    bool* qk_normalized = nullptr,
+    GdnPrefillQkv* split_qkv = nullptr);
 
 torch::Tensor fused_sigmoid_gating_delta_rule_update(
     FusedSigmoidGatingDeltaRuleUpdateParams& params);

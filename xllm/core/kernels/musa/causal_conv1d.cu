@@ -672,9 +672,12 @@ __device__ __forceinline__ float unpack_bf16(uint16_t value) {
 // One lane owns four adjacent BF16 channels, so 32 lanes cover a full head.
 // Keep the three previous time steps in BF16 packs and normalize each row
 // immediately, using the same four-term sum as the standalone L2 kernel.
-template <int32_t BlockTokens>
+template <int32_t BlockTokens, bool SplitQkv>
 __global__ void causal_conv1d_bf16_pack4_kernel(ConvParamsBase params,
-                                                int32_t qk_channels) {
+                                               int32_t qk_channels,
+                                               uint16_t* q_out,
+                                               uint16_t* k_out,
+                                               uint16_t* v_out) {
   const int32_t seq = blockIdx.x;
   const int32_t offset = blockIdx.y * BlockTokens;
   const int32_t ch = 4 * (blockIdx.z * blockDim.x + threadIdx.x);
@@ -750,8 +753,27 @@ __global__ void causal_conv1d_bf16_pack4_kernel(ConvParamsBase params,
             ? unpack_bf16(static_cast<const uint16_t*>(params.bias_ptr)[ch + c])
             : 0.0f;
   }
-  auto* out = static_cast<uint16_t*>(params.out_ptr) +
-              static_cast<int64_t>(start + offset) * params.out_l_stride + ch;
+  uint16_t* out;
+  int64_t out_stride;
+  if constexpr (SplitQkv) {
+    const int32_t q_channels = qk_channels / 2;
+    const int32_t v_channels = params.dim - qk_channels;
+    const int64_t first_row = static_cast<int64_t>(start) + offset;
+    if (ch < q_channels) {
+      out = q_out + first_row * q_channels + ch;
+      out_stride = q_channels;
+    } else if (ch < qk_channels) {
+      out = k_out + first_row * q_channels + (ch - q_channels);
+      out_stride = q_channels;
+    } else {
+      out = v_out + first_row * v_channels + (ch - qk_channels);
+      out_stride = v_channels;
+    }
+  } else {
+    out_stride = params.out_l_stride;
+    out = static_cast<uint16_t*>(params.out_ptr) +
+          static_cast<int64_t>(start + offset) * out_stride + ch;
+  }
 #pragma unroll 1
   for (int32_t t = 0; t < min(BlockTokens, len - offset); ++t) {
     const Bf16Pack row = load_row(offset + t);
@@ -785,8 +807,8 @@ __global__ void causal_conv1d_bf16_pack4_kernel(ConvParamsBase params,
         rounded[c] = static_cast<at::BFloat16>(unpack_bf16(rounded[c]) * inv).x;
       }
     }
-    *reinterpret_cast<Bf16Pack*>(out + static_cast<int64_t>(t) *
-                                           params.out_l_stride) = rounded;
+    *reinterpret_cast<Bf16Pack*>(out + static_cast<int64_t>(t) * out_stride) =
+        rounded;
     h0 = h1;
     h1 = h2;
     h2 = row;
@@ -942,9 +964,9 @@ bool causal_conv1d_fwd_token_major(
     int64_t pad_slot_id,
     const std::optional<at::Tensor>& prefix_x,
     const std::optional<at::Tensor>& read_cache_indices,
-    int32_t qk_channels) {
+    int32_t qk_channels,
+    GdnPrefillQkv* split_qkv) {
   TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(out.sizes() == x.sizes() && out.is_contiguous());
   TORCH_CHECK(weight.dim() == 2 && weight.size(1) == 4);
   TORCH_CHECK(weight.size(0) == x.size(1));
   TORCH_CHECK(query_start_loc.scalar_type() == at::ScalarType::Int);
@@ -968,7 +990,6 @@ bool causal_conv1d_fwd_token_major(
   params.x_ptr = x.data_ptr();
   params.weight_ptr = weight.data_ptr();
   params.bias_ptr = bias.has_value() ? bias.value().data_ptr() : nullptr;
-  params.out_ptr = out.data_ptr();
   params.query_start_loc_ptr = query_start_loc.data_ptr();
   params.cache_indices_ptr = cache_indices.data_ptr();
   params.read_cache_indices_ptr =
@@ -980,8 +1001,6 @@ bool causal_conv1d_fwd_token_major(
   params.x_l_stride = x.stride(0);
   params.weight_c_stride = weight.stride(0);
   params.weight_width_stride = weight.stride(1);
-  params.out_c_stride = out.stride(1);
-  params.out_l_stride = out.stride(0);
   params.conv_state_ptr = conv_states.data_ptr();
   params.conv_state_batch_stride = conv_states.stride(0);
   params.conv_state_c_stride = conv_states.stride(-2);
@@ -1022,16 +1041,44 @@ bool causal_conv1d_fwd_token_major(
       (!bias.has_value() || bias->scalar_type() == at::kBFloat16) &&
       weight.stride(0) == 4 && weight.stride(1) == 1 &&
       reinterpret_cast<uintptr_t>(params.x_ptr) % kPackAlignment == 0 &&
-      reinterpret_cast<uintptr_t>(params.weight_ptr) % kPackAlignment == 0 &&
-      reinterpret_cast<uintptr_t>(params.out_ptr) % kPackAlignment == 0;
-  if (use_pack4) {
+      reinterpret_cast<uintptr_t>(params.weight_ptr) % kPackAlignment == 0;
+  const bool write_split = use_pack4 && split_qkv != nullptr &&
+                           qk_channels % 256 == 0 && qk_channels < x.size(1);
+  if (!write_split) {
+    if (!out.defined()) {
+      out = at::empty(x.sizes(), x.options());
+    }
+    TORCH_CHECK(out.sizes() == x.sizes() && out.is_contiguous());
+    params.out_ptr = out.data_ptr();
+    params.out_c_stride = out.stride(1);
+    params.out_l_stride = out.stride(0);
+  }
+  if (use_pack4 &&
+      (write_split ||
+       reinterpret_cast<uintptr_t>(params.out_ptr) % kPackAlignment == 0)) {
     constexpr int32_t kPackThreads = 128;
     constexpr int32_t kPackTokens = 8;
     const dim3 grid(params.batch,
                     (params.seqlen + kPackTokens - 1) / kPackTokens,
                     (params.dim + 4 * kPackThreads - 1) / (4 * kPackThreads));
-    causal_conv1d_bf16_pack4_kernel<kPackTokens>
-        <<<grid, kPackThreads, 0, stream>>>(params, qk_channels);
+    if (write_split) {
+      const int64_t rows = x.size(0);
+      const int64_t q_channels = qk_channels / 2;
+      split_qkv->q = at::empty({rows, q_channels}, x.options());
+      split_qkv->k = at::empty({rows, q_channels}, x.options());
+      split_qkv->v = at::empty({rows, x.size(1) - qk_channels}, x.options());
+      causal_conv1d_bf16_pack4_kernel<kPackTokens, true>
+          <<<grid, kPackThreads, 0, stream>>>(
+              params,
+              qk_channels,
+              static_cast<uint16_t*>(split_qkv->q.data_ptr()),
+              static_cast<uint16_t*>(split_qkv->k.data_ptr()),
+              static_cast<uint16_t*>(split_qkv->v.data_ptr()));
+    } else {
+      causal_conv1d_bf16_pack4_kernel<kPackTokens, false>
+          <<<grid, kPackThreads, 0, stream>>>(
+              params, qk_channels, nullptr, nullptr, nullptr);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return true;
   }

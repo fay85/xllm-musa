@@ -1246,7 +1246,12 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   const bool use_mate_gdn_prefill =
       kEnableMateGdnPrefill && !use_spec_verify &&
       (attn_metadata.is_prefill || use_mate_gdn_chunked_prefill);
+  const bool packed_mate_prefill =
+      use_mate_gdn_prefill && (use_packed_multiseq_prefill || batch_size == 1);
+  static const bool use_direct_prefill_qkv =
+      ::xllm::util::get_bool_env("XLLM_GDN_PREFILL_DIRECT_QKV", true);
   bool qk_normalized_by_conv = false;
+  xllm::kernel::musa::GdnPrefillQkv split_prefill_qkv;
   torch::Tensor pre_conv_rows;
   if (!use_spec_verify && is_any_prefill) {
     torch::Tensor conv_input =
@@ -1281,27 +1286,36 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       }
     }
     const int32_t qk_channels =
-        use_mate_gdn_prefill && batch_size == 1 && head_k_dim_ == 128
+        packed_mate_prefill && head_k_dim_ == 128
             ? 2 * local_nk * head_k_dim_
             : 0;
-    mixed_qkv =
-        xllm::kernel::musa::causal_conv1d_prefill(conv_input,
-                                                  conv_weight,
-                                                  conv_cache,
-                                                  std::nullopt,
-                                                  attn_metadata.q_cu_seq_lens,
-                                                  logical_state_indices,
-                                                  has_initial_state,
-                                                  /*silu_activation=*/true,
-                                                  conv_prefix,
-                                                  logical_read_state_indices,
-                                                  qk_channels,
-                                                  &qk_normalized_by_conv);
+    mixed_qkv = xllm::kernel::musa::causal_conv1d_prefill(
+        conv_input,
+        conv_weight,
+        conv_cache,
+        std::nullopt,
+        attn_metadata.q_cu_seq_lens,
+        logical_state_indices,
+        has_initial_state,
+        /*silu_activation=*/true,
+        conv_prefix,
+        logical_read_state_indices,
+        qk_channels,
+        &qk_normalized_by_conv,
+        use_direct_prefill_qkv && conv_input.size(0) == seq_len
+            ? &split_prefill_qkv
+            : nullptr);
 
-    mixed_qkv = use_packed_multiseq_prefill
-                    ? mixed_qkv.unsqueeze(0)
-                    : reshape_qkvz_with_pad(attn_metadata, mixed_qkv);
-    mixed_qkv = mixed_qkv.transpose(1, 2);
+    if (!split_prefill_qkv.q.defined()) {
+      mixed_qkv = use_packed_multiseq_prefill
+                      ? mixed_qkv.unsqueeze(0)
+                      : reshape_qkvz_with_pad(attn_metadata, mixed_qkv);
+      mixed_qkv = mixed_qkv.transpose(1, 2);
+    } else if (expected_state_batch > 1) {
+      LOG_FIRST_N(INFO, 1)
+          << "GDN prefill direct QKV enabled for multiple sequences: "
+          << expected_state_batch;
+    }
   } else if (use_spec_verify) {
     CHECK(input_params.num_accepted_tokens.defined())
         << "num_accepted_tokens must be populated for Qwen3.5 spec verify";
@@ -1424,7 +1438,11 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   torch::Tensor processed_q;
   torch::Tensor processed_k;
   torch::Tensor processed_v;
-  if (!use_flat_mixed_qkv_decode) {
+  if (split_prefill_qkv.q.defined()) {
+    processed_q = split_prefill_qkv.q.view({1, seq_len, local_nk, head_k_dim_});
+    processed_k = split_prefill_qkv.k.view({1, seq_len, local_nk, head_k_dim_});
+    processed_v = split_prefill_qkv.v.view({1, seq_len, local_nv, head_v_dim_});
+  } else if (!use_flat_mixed_qkv_decode) {
     std::tie(processed_q, processed_k, processed_v) =
         process_mixed_qkv(mixed_qkv);
   }
