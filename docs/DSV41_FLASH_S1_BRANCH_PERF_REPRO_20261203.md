@@ -1,6 +1,6 @@
 # DSV4.1-Flash S1 优化分支：性能 / 运行环境 / 复现命令（2026-12-03）
 
-> 分支：`perf/dsv41-flash-s1-20261203`（fay85/xllm-musa，base = v24 stock `9896b301` + 12 个实测验证 commits，HEAD = `6807b75e`）
+> 分支：`perf/dsv41-flash-s1-20261203`（fay85/xllm-musa，base = v24 stock `9896b301` + 13 个实测验证 commits，HEAD = `6487b3d09`（含 R27 merge））
 > 口径：**单机单并发（S1 C1）**，random-32000 输入 / 1 输出 token
 > 客户端：`sglang.bench_serving`（与 5-suite SLA 报告同款协议）
 
@@ -8,14 +8,15 @@
 
 | 状态 | mean TTFT | 来源 |
 |---|---|---|
-| **分支 HEAD `6807b75e`（R26 ON 臂）** | **869.5ms**（med 854.3 / p90 918.2 / p99 937.2） | 4 对配对轮均值，清洁 sj9，8-prompt 协议 |
-| 9 commits（`4a4ad044`，R26 OFF 臂） | 882.25ms | 同上 |
+| **分支 HEAD（R27 落地，`1afa595a`）** | **842.6ms**（ON 臂 4 轮：820.40/835.45/837.10/877.30） | R27 A/B 4 对配对，清洁 sj9，8-prompt 协议 |
+| R26 状态（`6807b75e`，R27 OFF 臂） | 872.26ms | R27 A/B 同会话 |
+| 9 commits（`4a4ad044`，R26 OFF 臂） | 882.25ms | R26 A/B 同款协议 |
 | 8 commits（`e752e024`，二进制 `e62ceee4`） | 893.0ms（med 880.1 / p90 940.7 / p99 960.8） | 清洁 sj9 绝对值（R25 基准） |
 | v24 stock（`9896b301`） | 945.61ms | zhangyu 480-prompt 口径（**跨协议参考**） |
 
-**链内严格可比数字**（同 8-prompt 清洁机协议）：893.0 → 875.3（R25，−17.1ms，2.6σ）→ **869.5**（R26，−12.72ms，3.3σ）。vs stock 的 −76ms（−8.0%）含跨协议 caveat（8 vs 480 prompt、不同机器窗口）。
+**链内严格可比数字**（同 8-prompt 清洁机协议）：893.0 → 875.3（R25，−17.1ms，2.6σ）→ 869.5（R26，−12.72ms，3.3σ）→ **842.6**（R27，−29.69ms，3.0σ，战役最大单项）——配对累计 **−59.5ms**；吞吐 +5.7%（R27 实测 38956 vs 36852 tok/s）。vs stock 的 −103ms（−10.9%）含跨协议 caveat（8 vs 480 prompt、不同机器窗口）。
 
-**精度**：R23 全量 GSM8K-1319 认证 **96.59% strict（1274/1319）/ 0 request error / 1319 完整**；每轮 18 题门全过（R25/R26 双臂各 18/18）。
+**精度**：R23 全量 GSM8K-1319 认证 **96.59% strict（1274/1319）/ 0 request error / 1319 完整**；每轮 18 题门全过（R25/R26/R27 双臂各 18/18）。注：R27 尾窗截断窗口是语义变化（上游按 V4.1 报告口径三基准背书），完整 GSM8K-1319 认证留里程碑复验。
 
 **1-prompt 稳态**（1 warmup + 1 measured）：~1105ms @ 8-commit 状态（负载态机器对照值）。
 
@@ -27,7 +28,7 @@
 | 容器 | `registry.mthreads.com/presale/devtech/xllm:1102-dev`（`--runtime=mthreads --privileged --net=host --shm-size=80g`） |
 | 引擎拓扑 | TP8/EP8 单节点：`nnodes=8 dp_size=1 ep_size=8 cp_size=1`，每 rank 1 卡，MCCL 后端 |
 | 模型 | `/data/nfs_shared/models/DeepSeek-V4.1-Flash-1017-W4AFP8-mt`（W4AFP8，MATE w4a8 + mubin） |
-| 二进制 | 引擎 prefill 角色 `xllm`（从本分支构建；参考 sha：`4b06a342`=R26 构建实测用、重建 sha 可能不同、性能等价） |
+| 二进制 | 引擎 prefill 角色 `xllm`（从本分支构建；参考 sha：`65bedd89`=R27 / `4b06a342`=R26 / `95f24713`=R25 构建实测用、重建 sha 可能不同、性能等价） |
 | 客户端 | sglang 镜像 `registry.mthreads.com/presale/inference/sglang:v0.5.20-dsv4.1flash-amd64-ph1-musa4.3.8-beta` |
 
 **外部运行时依赖（不在本 repo 内）**：
@@ -97,7 +98,7 @@ export XLLM_DSV41_PREFILL_WIDE_SWA_COMMIT=1 XLLM_DSV41_PREFILL_MHC_FUSED_REDUCE=
 export XLLM_DSV41_PREFILL_GATE_BF16_FP32=1 XLLM_DSV41_GATE_CACHE_FP32_WEIGHT=1
 export XLLM_DSV41_DENSE_PREQUANT_DIR="$W/assets/dense_prequant_fused"
 export XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS=60
-# （R25/R26 的 env 门控默认 ON，无需显式设置：XLLM_DSV41_PREFILL_FUSED_SLOTS / XLLM_DSV41_PREFILL_AG_GATE_OVERLAP）
+# （R25/R26/R27 的 env 门控默认 ON，无需显式设置：XLLM_DSV41_PREFILL_FUSED_SLOTS / XLLM_DSV41_PREFILL_AG_GATE_OVERLAP / XLLM_DSV41_CED_TAIL_SOURCE_KV）
 
 "$W/build/engine/prefill/output/xllm" \
   --enable_native_service_adapter=true --backend=llm --task=generate --model_impl=native \
@@ -136,7 +137,7 @@ docker exec -d dsv41_sla_client bash -c "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 # ~30 秒后读结果：jsonl 末行聚合字段 mean_ttft_ms / median_ttft_ms / p90_ttft_ms / p99_ttft_ms
 ```
 
-## 四、分支 12 commits 清单（全部实测验证）
+## 四、分支 13 commits 清单（全部实测验证）
 
 | Commit | 轮 | 优化点 | 实测收益 |
 |---|---|---|---|
@@ -151,6 +152,7 @@ docker exec -d dsv41_sla_client bash -c "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 | 1e62bf6a | C32 | 单请求守卫链放宽（多并发实验解锁） | 8/8 并发正确性 |
 | 4a4ad044 | R25 | 分页索引 op 风暴融合（3 个单发射内核） | 配对 −17.1ms；op 数 −86% |
 | 6807b75e | R26 | EP AG 提前发射（AG∥gate 重叠） | 配对 −12.72ms；trace 重叠 39.5ms |
+| 1afa595a（merge 6487b3d09） | R27 | CED 层 20 尾窗分离（sglang #42901 移植：全行压缩 KV 写 + 尾窗 128 行计算） | 配对 **−29.69ms（3.0σ）**；层 20 query_partition_local 86.9→0ms；吞吐 +5.7% |
 
 ## 五、已知注意事项
 1. **探针/基准紧跟栈就绪执行，不留空闲**：BATCHED_DECODE-only 变体栈空闲 ~2.5min 后有 comm_channel E112 hang（MATE 0.2.7 家族；本分支默认栈未见触发，仍建议不留空闲窗）。
