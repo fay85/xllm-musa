@@ -230,10 +230,20 @@ class DeepseekV41PagedAttention final {
     // chain exactly; the partitioned fused path above is unaffected.
     static const bool tail_fused =
         util::get_bool_env("XLLM_DSV41_PREFILL_TAIL_FUSED", true);
+    // Round 38: the final chunk's CED tail windows reach this path as
+    // partitioned calls with 16 query rows per rank (128-row tail / world).
+    // They clear every fused gate except the >48-row picks floor and the
+    // non-partitioned wide-commit guard; both are artifacts, not contracts
+    // (the picks kernel is row-generic >=1; the wide commit kernel covers
+    // 6<rows<=16384). OFF restores the two guards bit-for-bit.
+    static const bool ced_tail_fused =
+        util::get_bool_env("XLLM_DSV41_CED_TAIL_FUSED", true);
     const bool fused_prefill_picks =
         (partitioned || tail_fused) && !static_verify &&
         positions.is_contiguous() &&
-        query.size(0) > 48 && query.size(0) <= kDeepseekV41PrefillMaxRows &&
+        (query.size(0) > 48 ||
+         (ced_tail_fused && query.size(0) > 6)) &&
+        query.size(0) <= kDeepseekV41PrefillMaxRows &&
         (!compressed_picks.has_value() || compressed_picks->is_contiguous()) &&
         util::get_bool_env("XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS", true);
     torch::Tensor picks;
@@ -323,7 +333,8 @@ class DeepseekV41PagedAttention final {
     // registers; physical_slots plus the latest-wins commit collapse into
     // its two-pass ownership kernel. Tail rows stay under the tile bound so
     // the wide partitioned path above is untouched.
-    if (!partitioned && !static_verify && wide_prefill_commit_ && tail_fused &&
+    if ((!partitioned || ced_tail_fused) && !static_verify &&
+        wide_prefill_commit_ && tail_fused &&
         current_kv.size(0) > 6 &&
         current_kv.size(0) <= kDeepseekV41PrefillTileRows) {
       const DeepseekV41ProfileRange commit_range("V41/Attention/SWA_commit");
