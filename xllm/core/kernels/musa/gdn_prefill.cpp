@@ -1320,7 +1320,9 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(h0),
           to_ffi_tensor(cu_seqlens),
           to_ffi_tensor(output),
-          to_ffi_tensor(final_state));
+          to_ffi_tensor(final_state),
+          /*state_indices=*/to_ffi_tensor(cu_seqlens),
+          /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
     }
 
     if (pad_size > 0) {
@@ -1446,7 +1448,9 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(h0),
           to_ffi_tensor(cu_seqlens),
           to_ffi_tensor(output),
-          to_ffi_tensor(final_state));
+          to_ffi_tensor(final_state),
+          /*state_indices=*/to_ffi_tensor(cu_seqlens),
+          /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
     }
 
     if (pad_size > 0) {
