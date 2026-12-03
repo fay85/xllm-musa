@@ -66,4 +66,13 @@ torch::Tensor deepseek_v41_paged_ring_read(const torch::Tensor& cache,
                                            int64_t previous,
                                            int64_t window);
 
+// Round 30: fused torch::arange(count, int64) + scalar add. The compressor
+// publish path previously launched the ATen arange fill plus a scalar-add
+// kernel per 512-row tile (152 aranges per request in the tail-source
+// write). Pure int64 arithmetic: out[i] = start + i, bit-identical by
+// construction.
+torch::Tensor deepseek_v41_starts_arange(int64_t count,
+                                         int64_t start,
+                                         const torch::TensorOptions& options);
+
 }  // namespace xllm::kernel::musa

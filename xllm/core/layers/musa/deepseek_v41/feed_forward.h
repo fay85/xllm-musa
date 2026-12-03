@@ -633,14 +633,26 @@ class DeepseekV41Gate final {
     CHECK_EQ(input.size(1), weight_.size(1));
     torch::DeviceGuard guard(input.device());
     torch::Tensor bias = bias_;
+    torch::Tensor vision_ids;
     if (vision_bias_.defined() && input_ids.has_value() &&
         input_ids->defined()) {
       CHECK_EQ(input_ids->device(), input.device());
       CHECK_EQ(input_ids->numel(), input.size(0));
       CHECK(input_ids->scalar_type() == torch::kInt32 ||
             input_ids->scalar_type() == torch::kInt64);
-      bias = torch::where(
-          input_ids->reshape({-1, 1}).eq(image_token_id_), vision_bias_, bias_);
+      // Round 30: hand the modality pair to the topk kernel, which picks
+      // the per-row bias in registers. The env OFF arm materializes the
+      // original [rows, experts] where(eq(...)) plane. Both arms select
+      // the same fp32 rows, so the routing is bit-identical.
+      static const bool fused_vision_bias = util::get_bool_env(
+          "XLLM_DSV41_GATE_FUSED_VISION_BIAS", true);
+      if (fused_vision_bias) {
+        vision_ids = input_ids->reshape({-1});
+      } else {
+        bias = torch::where(
+            input_ids->reshape({-1, 1}).eq(image_token_id_), vision_bias_,
+            bias_);
+      }
     }
     torch::Tensor logits;
     if (use_simt_projection_ && weight_bf16_.defined() && input.size(0) <= 48) {
@@ -668,7 +680,14 @@ class DeepseekV41Gate final {
           torch::linear(input.to(torch::kFloat32), weight_.to(torch::kFloat32));
     }
     return kernel::musa::deepseek_v41_gate_topk(
-        logits.contiguous(), bias.contiguous(), topk_, normalize_, scale_);
+        logits.contiguous(),
+        bias.contiguous(),
+        topk_,
+        normalize_,
+        scale_,
+        vision_ids.defined() ? vision_bias_ : torch::Tensor{},
+        vision_ids,
+        image_token_id_);
   }
 
  private:

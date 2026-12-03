@@ -21,8 +21,10 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <vector>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_pair_pool.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_paged_index.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -124,7 +126,7 @@ class DeepseekV41Compressor final {
     }
     if (ratio_ == 1) {
       return {norm(values),
-              torch::arange(values.size(0), index_options) + start_position};
+              starts_positions(values.size(0), start_position, index_options)};
     }
     CHECK(fused_pair_pool_);
     CHECK_EQ(scores.sizes(), values.sizes());
@@ -253,7 +255,8 @@ class DeepseekV41Compressor final {
           norm(values),
           decode_position.has_value()
               ? decode_position.value()
-              : torch::arange(input.size(0), index_options) + start_position};
+              : starts_positions(input.size(0), start_position,
+                                 index_options)};
     }
     const auto [values, scores] =
         projected.has_value() ? projected.value() : project_prefill(input);
@@ -355,6 +358,22 @@ class DeepseekV41Compressor final {
                                      .reshape(positions.sizes());
     return blocks * kv_state_->size(1) +
            positions.remainder(kv_state_->size(1));
+  }
+
+  // Round 30: the tail-source compressor publish ran the ATen
+  // arange + scalar-add chain per 512-row tile (152 aranges per request,
+  // ~11ms of host time in the r28 trace). One int64 fill kernel writes
+  // starts[i] = start + i bit-identically; the env OFF arm reproduces the
+  // original aten chain.
+  torch::Tensor starts_positions(int64_t count,
+                                 int64_t start,
+                                 const torch::TensorOptions& options) const {
+    static const bool fused_starts = util::get_bool_env(
+        "XLLM_DSV41_PREFILL_FUSED_STARTS", true);
+    if (!fused_starts) {
+      return torch::arange(count, options) + start;
+    }
+    return kernel::musa::deepseek_v41_starts_arange(count, start, options);
   }
 
   torch::Tensor norm(const torch::Tensor& value) const {

@@ -15,6 +15,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/utils.h>
 
+#include <algorithm>
 #include <cstdint>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_paged_index.h"
@@ -383,6 +384,45 @@ torch::Tensor deepseek_v41_paged_ring_read(const torch::Tensor& cache,
     launch(static_cast<const int64_t*>(table_contiguous.data_ptr()));
   }
   return output;
+}
+
+namespace {
+
+// Round 30: one int64 fill replaces the ATen arange + scalar-add pair at
+// the compressor publish sites. Grid-stride keeps every element covered
+// regardless of the count.
+__global__ void starts_arange_rows(int64_t* out,
+                                   int64_t start,
+                                   int64_t count) {
+  const int64_t stride =
+      static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x +
+                   threadIdx.x;
+       i < count;
+       i += stride) {
+    out[i] = start + i;
+  }
+}
+
+}  // namespace
+
+torch::Tensor deepseek_v41_starts_arange(int64_t count,
+                                         int64_t start,
+                                         const torch::TensorOptions& options) {
+  CHECK_GE(count, 0);
+  torch::Tensor out = torch::empty({count}, options);
+  if (count == 0) {
+    return out;
+  }
+  constexpr int32_t kThreads = 256;
+  const int64_t wanted = (count + kThreads - 1) / kThreads;
+  const uint32_t blocks =
+      static_cast<uint32_t>(std::min<int64_t>(wanted, 2048));
+  starts_arange_rows<<<blocks, kThreads, 0,
+                       current_musa_stream(out.device())>>>(
+      out.data_ptr<int64_t>(), start, count);
+  check_musa_kernel_launch("V4.1 starts arange fill");
+  return out;
 }
 
 }  // namespace xllm::kernel::musa
