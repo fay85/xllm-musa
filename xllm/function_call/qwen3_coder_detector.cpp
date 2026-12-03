@@ -465,6 +465,13 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
 
       std::string func_name(current_slice.substr(
           tool_call_prefix_.length(), end_angle - tool_call_prefix_.length()));
+      // <function=> has no name. Opening a tool call here swallows the rest of
+      // the generation, and the gateway then returns empty_response.
+      if (func_name.empty()) {
+        normal_text.append(current_slice.substr(0, end_angle + 1));
+        parsed_pos_ += end_angle + 1;
+        continue;
+      }
       current_tool_id_ += 1;
       current_tool_name_sent_ = true;
       current_tool_param_count_ = 0;
@@ -564,7 +571,7 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
 
     size_t next_open_angle = current_slice.find('<');
     if (next_open_angle == std::string::npos) {
-      if (!is_inside_tool_call_ && !current_func_name_.has_value()) {
+      if (!current_func_name_.has_value()) {
         normal_text.append(current_slice);
       }
       parsed_pos_ += current_slice.length();
@@ -591,14 +598,14 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
         break;
       }
 
-      if (!is_inside_tool_call_ && !current_func_name_.has_value()) {
+      if (!current_func_name_.has_value()) {
         normal_text.push_back('<');
       }
       parsed_pos_ += 1;
       continue;
     }
 
-    if (!is_inside_tool_call_ && !current_func_name_.has_value()) {
+    if (!current_func_name_.has_value()) {
       normal_text.append(current_slice.substr(0, next_open_angle));
     }
     parsed_pos_ += next_open_angle;
@@ -613,12 +620,19 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
 }
 
 std::string Qwen3CoderDetector::finish_pending_text() {
-  if (is_inside_tool_call_ || current_func_name_.has_value() ||
-      buffer_.empty()) {
+  // A named function may still be accumulating arguments. An unfinished
+  // <tool_call> with no function name has to be returned, or the chat stream
+  // ends with neither content nor a tool call.
+  const bool confirmed_function = current_func_name_.has_value() &&
+                                  !current_func_name_->empty();
+  if (confirmed_function || buffer_.empty()) {
     return "";
   }
   std::string pending = std::move(buffer_);
   buffer_.clear();
+  parsed_pos_ = 0;
+  is_inside_tool_call_ = false;
+  current_func_name_.reset();
   return pending;
 }
 

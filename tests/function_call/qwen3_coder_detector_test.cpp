@@ -873,5 +873,28 @@ TEST_F(Qwen3CoderDetectorTest, ToolCallAfterFlushIsStillDetected) {
             nlohmann::json({{"location", "Boston"}}));
 }
 
+
+TEST_F(Qwen3CoderDetectorTest, EmptyFunctionNameStaysVisibleText) {
+  Qwen3CoderDetector detector;
+  const std::string text =
+      "<tool_call><function=><parameter=x>hi</parameter></function></tool_call>";
+  std::string normal_text;
+  std::vector<StreamCallAccumulator> calls;
+  merge_stream_result(detector.parse_streaming_increment(text, tools_),
+                      &normal_text,
+                      &calls);
+  normal_text += detector.finish_pending_text();
+  EXPECT_TRUE(calls.empty());
+  EXPECT_NE(normal_text.find("hi"), std::string::npos);
+}
+
+TEST_F(Qwen3CoderDetectorTest, UnfinishedToolCallIsReleasedAsText) {
+  Qwen3CoderDetector detector;
+  auto result = detector.parse_streaming_increment("<tool_call>not a call", tools_);
+  const std::string pending = detector.finish_pending_text();
+  EXPECT_TRUE(result.calls.empty());
+  EXPECT_NE((result.normal_text + pending).find("not a call"), std::string::npos);
+}
+
 }  // namespace function_call
 }  // namespace xllm
