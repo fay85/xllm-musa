@@ -228,7 +228,7 @@ class DeepseekV41Moe final {
       return shared_.forward(input);
     }
     torch::Tensor shared_local;
-    if (verify_shared_overlap_ && input.size(0) > 1 && input.size(0) <= 6 &&
+    if (verify_shared_overlap_ && input.size(0) > 1 && input.size(0) <= 96 &&
         verify_shared_overlap_->can_fork()) {
       shared_local = verify_shared_overlap_->launch(
           input, [&]() { return shared_.forward(input).to(torch::kFloat32); });

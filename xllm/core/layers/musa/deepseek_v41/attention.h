@@ -585,7 +585,7 @@ class DeepseekV41Attention final {
           }
         }
         const bool can_batch_indexer =
-            enable_batched_indexer && all_same_cap && num_reqs <= 8 &&
+            enable_batched_indexer && all_same_cap && num_reqs <= 16 &&
             per_req_q <= 6 &&
             (indexer_ == nullptr ||
              (indexer_->has_score_aot() && pre_index_query.defined() &&

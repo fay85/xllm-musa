@@ -154,7 +154,7 @@ torch::Tensor deepseek_v41_indexer_score_batched(
     const std::string& aot_directory) {
   const int64_t num_reqs = static_cast<int64_t>(keys_views.size());
   CHECK_GE(num_reqs, 1);
-  CHECK_LE(num_reqs, 8);
+  CHECK_LE(num_reqs, 64);
   CHECK(query.defined() && weights.defined() && positions.defined());
   CHECK(query.device().type() == torch::kPrivateUse1);
   CHECK_EQ(query.scalar_type(), torch::kBFloat16);
@@ -187,7 +187,6 @@ torch::Tensor deepseek_v41_indexer_score_batched(
     output.fill_(-std::numeric_limits<float>::infinity());
     return output;
   }
-  std::array<int64_t, 8> key_addrs{};
   for (int64_t r = 0; r < num_reqs; ++r) {
     const torch::Tensor& kv = keys_views[r];
     CHECK(kv.defined() && kv.is_contiguous());
@@ -196,43 +195,52 @@ torch::Tensor deepseek_v41_indexer_score_batched(
     CHECK_EQ(kv.dim(), 2);
     CHECK_EQ(kv.size(0), committed);
     CHECK_EQ(kv.size(1), 128);
-    key_addrs[r] = reinterpret_cast<int64_t>(kv.data_ptr());
-  }
-  for (int64_t r = num_reqs; r < 8; ++r) {
-    key_addrs[r] = key_addrs[0];
   }
   const torch::Tensor visible = torch::floor_divide(pos_contig + 1, ratio)
                                     .clamp(0, committed)
                                     .to(torch::kInt32)
                                     .contiguous();
-  void* query_ptr = q_contig.data_ptr();
-  void* weights_ptr = w_contig.data_ptr();
-  void* output_ptr = output.data_ptr();
-  void* visible_ptr = visible.data_ptr();
   int32_t q_i32 = static_cast<int32_t>(per_req_q);
   int32_t committed_i32 = static_cast<int32_t>(committed);
-  std::array<void*, 14> arguments = {&query_ptr,
-                                     &weights_ptr,
-                                     &output_ptr,
-                                     &visible_ptr,
-                                     &key_addrs[0],
-                                     &key_addrs[1],
-                                     &key_addrs[2],
-                                     &key_addrs[3],
-                                     &key_addrs[4],
-                                     &key_addrs[5],
-                                     &key_addrs[6],
-                                     &key_addrs[7],
-                                     &q_i32,
-                                     &committed_i32};
-  launch_musa_aot_kernel(
-      q_contig.device(),
-      aot_directory,
-      "indexer_score_batched_q6",
-      {static_cast<uint32_t>((committed_i32 + 127) / 128),
-       static_cast<uint32_t>(num_reqs),
-       1},
-      arguments.data());
+  for (int64_t req_start = 0; req_start < num_reqs; req_start += 8) {
+    const int64_t chunk_reqs = std::min<int64_t>(8, num_reqs - req_start);
+    const int64_t tok_start = req_start * per_req_q;
+    const int64_t chunk_toks = chunk_reqs * per_req_q;
+    std::array<int64_t, 8> key_addrs{};
+    for (int64_t r = 0; r < chunk_reqs; ++r) {
+      key_addrs[r] = reinterpret_cast<int64_t>(
+          keys_views[req_start + r].data_ptr());
+    }
+    for (int64_t r = chunk_reqs; r < 8; ++r) {
+      key_addrs[r] = key_addrs[0];
+    }
+    void* query_ptr = q_contig.narrow(0, tok_start, chunk_toks).data_ptr();
+    void* weights_ptr = w_contig.narrow(0, tok_start, chunk_toks).data_ptr();
+    void* output_ptr = output.narrow(0, tok_start, chunk_toks).data_ptr();
+    void* visible_ptr = visible.narrow(0, tok_start, chunk_toks).data_ptr();
+    std::array<void*, 14> arguments = {&query_ptr,
+                                       &weights_ptr,
+                                       &output_ptr,
+                                       &visible_ptr,
+                                       &key_addrs[0],
+                                       &key_addrs[1],
+                                       &key_addrs[2],
+                                       &key_addrs[3],
+                                       &key_addrs[4],
+                                       &key_addrs[5],
+                                       &key_addrs[6],
+                                       &key_addrs[7],
+                                       &q_i32,
+                                       &committed_i32};
+    launch_musa_aot_kernel(
+        q_contig.device(),
+        aot_directory,
+        "indexer_score_batched_q6",
+        {static_cast<uint32_t>((committed_i32 + 127) / 128),
+         static_cast<uint32_t>(chunk_reqs),
+         1},
+        arguments.data());
+  }
   LOG_FIRST_N(INFO, 2) << "V41_BATCHED_INDEXER_SCORE_Q6 reqs=" << num_reqs
                        << " per_req_q=" << per_req_q
                        << " committed=" << committed << " ratio=" << ratio;
