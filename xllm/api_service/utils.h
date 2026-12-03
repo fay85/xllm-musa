@@ -115,6 +115,27 @@ inline bool check_for_unstreamed_tool_args(
   return true;
 }
 
+// Emit the finish-branch output in protocol order: unstreamed tool arguments
+// first, then any text the detector still holds, so a trailing tool delta can
+// never be overtaken by a normal text chunk.
+inline bool flush_tool_output_before_pending_text(
+    const std::shared_ptr<StreamOutputParser>& stream_parser,
+    size_t index,
+    const SendFunc& send_tool_args,
+    const SendFunc& send_text) {
+  if (stream_parser && stream_parser->get_has_tool_call(index) &&
+      !check_for_unstreamed_tool_args(stream_parser, index, send_tool_args)) {
+    return false;
+  }
+
+  const std::string pending_text =
+      take_pending_tool_parser_text(stream_parser.get(), index);
+  if (pending_text.empty()) {
+    return true;
+  }
+  return send_text(pending_text, static_cast<int>(index));
+}
+
 struct ToolCallResult {
   std::optional<google::protobuf::RepeatedPtrField<proto::ToolCall>> tool_calls;
   std::string text;
