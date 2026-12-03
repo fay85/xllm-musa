@@ -35,6 +35,24 @@ torch::Tensor deepseek_v41_dense_mate_block32(const torch::Tensor& input,
                                               const torch::Tensor& weight_scale,
                                               const std::string& directory);
 
+// Round 33: the "quant128" half of the MATE route, split out so callers
+// with several projections over the same activation quantize once. The
+// launch (kernel, grid, arguments) is the one deepseek_v41_dense_mate_block32
+// embedded, so the produced (fp8, scale) bytes are identical.
+std::pair<torch::Tensor, torch::Tensor> deepseek_v41_dense_mate_quantize(
+    const torch::Tensor& input,
+    const std::string& directory);
+
+// Round 33: the GEMM half of the MATE route from a pre-quantized (fp8,
+// scale) activation — the identical contiguous_moe_gemm_fp8 launch the
+// monolithic entry makes after its own quant.
+torch::Tensor deepseek_v41_dense_mate_block32_quantized(
+    const torch::Tensor& quantized,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const std::string& directory);
+
 // True when the static-shape m-dir for (rows, columns, hidden, splits) exists
 // under the prequant asset tree (memoized, negatives cached too; the asset
 // layout is static for a process lifetime).

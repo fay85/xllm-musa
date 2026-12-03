@@ -227,6 +227,25 @@ torch::Tensor deepseek_v41_dense_mate_block32(
   CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
   CHECK(!directory.empty());
   c10::musa::MUSAGuard guard(input.device().index());
+  const std::pair<torch::Tensor, torch::Tensor> quantized =
+      deepseek_v41_dense_mate_quantize(input, directory);
+  return deepseek_v41_dense_mate_block32_quantized(
+      quantized.first, quantized.second, weight, weight_scale, directory);
+}
+
+std::pair<torch::Tensor, torch::Tensor> deepseek_v41_dense_mate_quantize(
+    const torch::Tensor& input,
+    const std::string& directory) {
+  CHECK(input.defined());
+  CHECK_EQ(input.device().type(), torch::kPrivateUse1);
+  CHECK_EQ(input.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(input.dim(), 2);
+  CHECK_GT(input.size(0), 0);
+  CHECK_EQ(input.size(1) % 128, 0);
+  CHECK(input.is_contiguous());
+  CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
+  CHECK(!directory.empty());
+  c10::musa::MUSAGuard guard(input.device().index());
   const int64_t rows = input.size(0);
   const int64_t hidden = input.size(1);
   const torch::Tensor quantized = torch::empty(
@@ -247,11 +266,43 @@ torch::Tensor deepseek_v41_dense_mate_block32(
       "quant128",
       {static_cast<uint32_t>(rows), static_cast<uint32_t>(hidden / 128), 1},
       quant_arguments.data());
+  return std::make_pair(quantized, input_scale);
+}
+
+torch::Tensor deepseek_v41_dense_mate_block32_quantized(
+    const torch::Tensor& quantized,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const std::string& directory) {
+  CHECK(quantized.defined() && input_scale.defined() && weight.defined() &&
+        weight_scale.defined());
+  CHECK_EQ(quantized.device().type(), torch::kPrivateUse1);
+  CHECK_EQ(quantized.device(), weight.device());
+  CHECK_EQ(quantized.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(input_scale.scalar_type(), torch::kFloat32);
+  CHECK_EQ(weight.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(weight_scale.scalar_type(), torch::kFloat32);
+  CHECK_EQ(quantized.dim(), 2);
+  CHECK_EQ(weight.dim(), 2);
+  CHECK_EQ(quantized.size(1), weight.size(1));
+  CHECK_GT(quantized.size(0), 0);
+  CHECK_EQ(weight.size(0) % 128, 0);
+  CHECK_EQ(weight.size(1) % 128, 0);
+  CHECK_EQ(weight_scale.size(0), weight.size(0) / 128);
+  CHECK_EQ(weight_scale.size(1), weight.size(1) / 128);
+  CHECK_EQ(input_scale.size(0), quantized.size(0));
+  CHECK_EQ(input_scale.size(1), quantized.size(1) / 128);
+  CHECK(quantized.is_contiguous() && input_scale.is_contiguous() &&
+        weight.is_contiguous() && weight_scale.is_contiguous());
+  CHECK(!directory.empty());
+  c10::musa::MUSAGuard guard(quantized.device().index());
+  const int64_t rows = quantized.size(0);
   const torch::Tensor tokens =
       torch::full({1}, static_cast<int64_t>(rows),
                   torch::TensorOptions()
                       .dtype(torch::kInt32)
-                      .device(input.device()));
+                      .device(quantized.device()));
   return contiguous_moe_gemm_fp8(quantized,
                                  input_scale,
                                  weight.unsqueeze(0),
