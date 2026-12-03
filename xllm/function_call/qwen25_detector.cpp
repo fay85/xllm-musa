@@ -172,5 +172,28 @@ StreamingParseResult Qwen25Detector::parse_streaming_increment(
   return result;
 }
 
+std::string Qwen25Detector::finish_pending_text() {
+  std::string residual = std::move(buffer_);
+  buffer_.clear();
+
+  // An unfinished tool call keeps its partial JSON in buffer_; that must never
+  // surface as assistant text.
+  if (current_tool_name_sent_ || has_tool_call(residual)) {
+    normal_text_buffer_.clear();
+    return "";
+  }
+
+  // buffer_ may still carry the end token of the last completed tool call.
+  size_t eot_pos = residual.find(eot_token_);
+  if (eot_pos != std::string::npos) {
+    residual.erase(eot_pos, eot_token_.length());
+  }
+
+  std::string pending = std::move(normal_text_buffer_);
+  normal_text_buffer_.clear();
+  pending += residual;
+  return pending;
+}
+
 }  // namespace function_call
 }  // namespace xllm

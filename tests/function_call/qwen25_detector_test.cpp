@@ -541,5 +541,63 @@ TEST_F(Qwen25StreamingTest, PartialTokenHandling) {
   EXPECT_GT(accumulated_calls.size(), 0);
 }
 
+TEST_F(Qwen25DetectorTest, FinishPendingTextReleasesPossibleEndTokenSuffix) {
+  Qwen25Detector detector;
+  const StreamingParseResult result =
+      detector.parse_streaming_increment("tail </tool_", {});
+  EXPECT_EQ(result.normal_text, "tail ");
+  EXPECT_TRUE(result.calls.empty());
+  EXPECT_EQ(detector.finish_pending_text(), "</tool_");
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen25DetectorTest, FinishPendingTextReleasesPartialBotTokenPrefix) {
+  Qwen25Detector detector;
+  const StreamingParseResult result =
+      detector.parse_streaming_increment("tail <tool_ca", {});
+  EXPECT_TRUE(result.normal_text.empty());
+  EXPECT_EQ(detector.finish_pending_text(), "tail <tool_ca");
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen25DetectorTest, FinishPendingTextKeepsOpenToolCallBuffered) {
+  Qwen25Detector detector;
+  detector.parse_streaming_increment(
+      "<tool_call>\n{\"name\": \"get_current_weather\", "
+      "\"arguments\": {\"location\": \"Bos",
+      tools_);
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen25DetectorTest, FinishPendingTextWithoutBufferIsEmpty) {
+  Qwen25Detector detector;
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+// The base detector keeps the tool call residue buffered once a tool call was
+// involved, so nothing may be released as assistant text at stream end.
+TEST_F(Qwen25DetectorTest, FinishPendingTextKeepsToolCallResidueBuffered) {
+  Qwen25Detector detector;
+  detector.parse_streaming_increment(
+      "<tool_call>\n{\"name\": \"get_current_weather\", "
+      "\"arguments\": {\"location\": \"Bos",
+      tools_);
+  const StreamingParseResult result = detector.parse_streaming_increment(
+      "ton\"}}\n</tool_call> done", tools_);
+  EXPECT_FALSE(result.calls.empty());
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen25DetectorTest, FinishPendingTextAfterToolCallWithoutTailIsEmpty) {
+  Qwen25Detector detector;
+  detector.parse_streaming_increment(
+      "<tool_call>\n{\"name\": \"get_current_weather\", "
+      "\"arguments\": {\"location\": \"Bos",
+      tools_);
+  detector.parse_streaming_increment("ton\"}}\n</tool_call>", tools_);
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
 }  // namespace function_call
 }  // namespace xllm
