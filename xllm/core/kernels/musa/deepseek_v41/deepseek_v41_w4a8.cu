@@ -758,6 +758,70 @@ __global__ void ragged_pack_tokens(const Input* input,
   }
 }
 
+// R37: vectorized pack — same token-block geometry and slot resolution,
+// but each thread moves a 16-byte vector of inputs per iteration instead
+// of one scalar element (pack<u8> measured ~515 GB/s effective, 1B per
+// thread; 13.27 -> ~5.2 ms). route_value is applied elementwise on the
+// unpacked values, so the packed fp8 bytes are identical to the scalar
+// kernel. The swiglu/combine movers measured at the bandwidth floor in
+// the round-1 mechanism gate and stay on their original kernels.
+template <typename Input>
+__global__ void ragged_pack_tokens_vec8(const Input* input,
+                                        const int64_t* ids,
+                                        const int32_t* offsets,
+                                        int32_t* links,
+                                        int32_t* labels,
+                                        c10::Float8_e4m3fn* q,
+                                        int hidden,
+                                        int topk,
+                                        int first,
+                                        float scale) {
+  constexpr int kVec = static_cast<int>(sizeof(uint4)) /
+                       static_cast<int>(sizeof(Input));
+  const int token = blockIdx.x;
+  __shared__ int s_slots[32];
+  if (threadIdx.x < topk) {
+    const int route = token * topk + threadIdx.x;
+    const int local = links[route];
+    const int slot =
+        local < 0 ? -1 : offsets[ids[route] - first] + local;
+    links[route] = slot;
+    if (slot >= 0) {
+      labels[slot] = static_cast<int32_t>(ids[route] - first);
+    }
+    s_slots[threadIdx.x] = slot;
+  }
+  __syncthreads();
+  const int64_t in = static_cast<int64_t>(token) * hidden;
+  const int chunks = hidden / kVec;
+  for (int k = 0; k < topk; ++k) {
+    const int slot = s_slots[k];
+    if (slot >= 0) {
+      const int64_t out = static_cast<int64_t>(slot) * hidden;
+      const uint4* src = reinterpret_cast<const uint4*>(input + in);
+      for (int c = threadIdx.x; c < chunks; c += blockDim.x) {
+        const uint4 raw = src[c];
+        Input in_elems[kVec];
+        memcpy(in_elems, &raw, sizeof(uint4));
+        c10::Float8_e4m3fn out_elems[kVec];
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          out_elems[j] = route_value(in_elems[j], scale);
+        }
+        if constexpr (kVec == 16) {
+          uint4 oraw;
+          memcpy(&oraw, out_elems, sizeof(uint4));
+          reinterpret_cast<uint4*>(q + out)[c] = oraw;
+        } else {
+          uint2 oraw;
+          memcpy(&oraw, out_elems, sizeof(uint2));
+          reinterpret_cast<uint2*>(q + out)[c] = oraw;
+        }
+      }
+    }
+  }
+}
+
 __global__ void ragged_combine_tokens_bf16(const c10::BFloat16* expert,
                                            const int32_t* links,
                                            const float* weights,
@@ -1115,7 +1179,27 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
       "XLLM_DSV41_PREFILL_RAGGED_TOKEN_BLOCKS", true);
   static const bool ragged_pack_token_blocks = util::get_bool_env(
       "XLLM_DSV41_PREFILL_RAGGED_PACK_TOKEN_BLOCKS", true);
+  static const bool ragged_vec8 = util::get_bool_env(
+      "XLLM_DSV41_RAGGED_VEC8", true);
   auto copy_routes = [&](auto* values) {
+    if (ragged_vec8 && ragged_pack_token_blocks && ids.size(1) <= 32 &&
+        width % 16 == 0 &&
+        (reinterpret_cast<uintptr_t>(values) & 0xF) == 0 &&
+        (reinterpret_cast<uintptr_t>(q.data_ptr<c10::Float8_e4m3fn>())
+         & 0xF) == 0) {
+      ragged_pack_tokens_vec8<<<input.size(0), 256, 0, stream>>>(
+          values,
+          ids.data_ptr<int64_t>(),
+          offsets.data_ptr<int32_t>(),
+          links.data_ptr<int32_t>(),
+          labels.data_ptr<int32_t>(),
+          q.data_ptr<c10::Float8_e4m3fn>(),
+          width,
+          ids.size(1),
+          first,
+          static_cast<float>(input_scale));
+      return;
+    }
     if (ragged_pack_token_blocks && ids.size(1) <= 32) {
       ragged_pack_tokens<<<input.size(0), 256, 0, stream>>>(
           values,
