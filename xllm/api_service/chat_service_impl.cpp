@@ -303,18 +303,6 @@ bool send_delta_to_client_brpc(
 
     // Handle finish reason
     if (seq_output.finish_reason.has_value()) {
-      const std::string pending_text =
-          api_service::take_pending_tool_parser_text(stream_parser.get(), index);
-      if (!pending_text.empty()) {
-        if (!send_normal_text_chunk(call,
-                                    index,
-                                    pending_text,
-                                    request_id,
-                                    created_time,
-                                    model)) {
-          return false;
-        }
-      }
       // Check for unstreamed tool args before sending finish reason
       if (stream_parser && stream_parser->get_has_tool_call(index)) {
         auto send_func = [&](const std::string& arguments, int tool_index) {
@@ -330,6 +318,19 @@ bool send_delta_to_client_brpc(
         };
         if (!api_service::check_for_unstreamed_tool_args(
                 stream_parser, index, send_func)) {
+          return false;
+        }
+      }
+
+      const std::string pending_text =
+          api_service::take_pending_tool_parser_text(stream_parser.get(), index);
+      if (!pending_text.empty()) {
+        if (!send_normal_text_chunk(call,
+                                    index,
+                                    pending_text,
+                                    request_id,
+                                    created_time,
+                                    model)) {
           return false;
         }
       }

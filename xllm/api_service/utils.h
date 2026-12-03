@@ -63,17 +63,20 @@ inline bool get_enable_thinking_from_request(
                                    reasoning_parser_format);
 }
 
-inline std::string take_pending_tool_parser_text(
+inline function_call::BaseFormatDetector* get_tool_call_detector(
     StreamOutputParser* stream_parser,
     size_t index) {
   if (stream_parser == nullptr) {
-    return "";
+    return nullptr;
   }
   auto* parser = stream_parser->get_tool_call_parser(index);
-  if (parser == nullptr) {
-    return "";
-  }
-  auto* detector = parser->get_detector();
+  return parser == nullptr ? nullptr : parser->get_detector();
+}
+
+inline std::string take_pending_tool_parser_text(
+    StreamOutputParser* stream_parser,
+    size_t index) {
+  auto* detector = get_tool_call_detector(stream_parser, index);
   return detector == nullptr ? "" : detector->finish_pending_text();
 }
 
@@ -81,12 +84,7 @@ inline bool check_for_unstreamed_tool_args(
     std::shared_ptr<StreamOutputParser> stream_parser,
     size_t index,
     SendFunc send_func) {
-  auto* parser = stream_parser->get_tool_call_parser(index);
-  if (!parser) {
-    return true;
-  }
-
-  auto* detector = parser->get_detector();
+  auto* detector = get_tool_call_detector(stream_parser.get(), index);
   if (!detector) {
     return true;
   }

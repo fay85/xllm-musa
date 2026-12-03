@@ -617,9 +617,8 @@ std::string Qwen3CoderDetector::finish_pending_text() {
       buffer_.empty()) {
     return "";
   }
-  std::string pending = buffer_.substr(parsed_pos_);
+  std::string pending = std::move(buffer_);
   buffer_.clear();
-  parsed_pos_ = 0;
   return pending;
 }
 
