@@ -574,9 +574,10 @@ TEST_F(Qwen25DetectorTest, FinishPendingTextWithoutBufferIsEmpty) {
   EXPECT_TRUE(detector.finish_pending_text().empty());
 }
 
-// The base detector keeps the tool call residue buffered once a tool call was
-// involved, so nothing may be released as assistant text at stream end.
-TEST_F(Qwen25DetectorTest, FinishPendingTextKeepsToolCallResidueBuffered) {
+// The base leaves the whole closed tool call block in buffer_ when its closing
+// token arrives in the same increment as the JSON tail, so only the text around
+// the block may be released.
+TEST_F(Qwen25DetectorTest, FinishPendingTextReleasesTextAfterClosedToolCall) {
   Qwen25Detector detector;
   detector.parse_streaming_increment(
       "<tool_call>\n{\"name\": \"get_current_weather\", "
@@ -585,7 +586,7 @@ TEST_F(Qwen25DetectorTest, FinishPendingTextKeepsToolCallResidueBuffered) {
   const StreamingParseResult result = detector.parse_streaming_increment(
       "ton\"}}\n</tool_call> done", tools_);
   EXPECT_FALSE(result.calls.empty());
-  EXPECT_TRUE(detector.finish_pending_text().empty());
+  EXPECT_EQ(detector.finish_pending_text(), " done");
   EXPECT_TRUE(detector.finish_pending_text().empty());
 }
 

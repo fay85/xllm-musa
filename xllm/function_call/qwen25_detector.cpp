@@ -176,23 +176,34 @@ std::string Qwen25Detector::finish_pending_text() {
   std::string residual = std::move(buffer_);
   buffer_.clear();
 
-  // An unfinished tool call keeps its partial JSON in buffer_; that must never
-  // surface as assistant text.
-  if (current_tool_name_sent_ || has_tool_call(residual)) {
-    normal_text_buffer_.clear();
-    return "";
+  // Closed tool call blocks are dropped, an unterminated one still holds
+  // partial tool JSON and must never surface as assistant text. Detecting the
+  // unterminated block by hand instead of via has_tool_call() matters: the base
+  // keeps the whole block in buffer_ when its closing token arrives in the same
+  // increment as the JSON tail, so a closed block still contains bot_token_.
+  std::string pending;
+  size_t cursor = 0;
+  for (const auto& range : find_tool_call_ranges(residual)) {
+    const size_t block_start = range.first - bot_token_.length();
+    pending += residual.substr(cursor, block_start - cursor);
+    cursor = range.second + eot_token_.length();
   }
 
-  // buffer_ may still carry the end token of the last completed tool call.
-  size_t eot_pos = residual.find(eot_token_);
-  if (eot_pos != std::string::npos) {
-    residual.erase(eot_pos, eot_token_.length());
+  const std::string tail = residual.substr(cursor);
+  const size_t open_pos = tail.find(bot_token_);
+  pending += (open_pos == std::string::npos) ? tail : tail.substr(0, open_pos);
+
+  // A dangling end token without its opening counterpart is markup, not text.
+  size_t eot_pos = pending.find(eot_token_);
+  while (eot_pos != std::string::npos) {
+    pending.erase(eot_pos, eot_token_.length());
+    eot_pos = pending.find(eot_token_, eot_pos);
   }
 
-  std::string pending = std::move(normal_text_buffer_);
+  std::string result = std::move(normal_text_buffer_);
   normal_text_buffer_.clear();
-  pending += residual;
-  return pending;
+  result += pending;
+  return result;
 }
 
 }  // namespace function_call
