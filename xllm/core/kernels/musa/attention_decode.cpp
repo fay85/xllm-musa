@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
+#include "core/util/env_var.h"
 
 namespace xllm::kernel::musa {
 
@@ -267,6 +268,14 @@ bool is_fa3_shape_supported(int64_t head_dim_qk,
           (gqa_ratio == 6 || gqa_ratio == 8));
 }
 
+int64_t fp8_decode_fixed_splits() {
+  static const int64_t split_count =
+      util::get_int_env("XLLM_MUSA_FA3_FP8_DECODE_SPLITS", 8);
+  CHECK_GE(split_count, 1);
+  CHECK_LE(split_count, 64);
+  return split_count;
+}
+
 bool enable_fa3_gqa6_dynamic_split() {
   static const bool enabled = [] {
     const char* env = std::getenv("XLLM_FA3_GQA6_DYNAMIC_SPLIT");
@@ -306,8 +315,8 @@ void combine_fa3_split_k(const ffi::Any& fwd_result,
   CHECK_EQ(result_values.size(), 2)
       << "FA3 forward must return [accumulators, num_splits]";
   auto accumulators = result_values[0].cast<ffi::Array<ffi::Tensor>>();
-  CHECK_EQ(accumulators.size(), 2)
-      << "FA3 forward must return output and LSE accumulators";
+  CHECK_EQ(accumulators.size(), 3)
+      << "FA3 forward must return output, LSE, and optional max-logit accumulators";
   const int64_t num_splits = result_values[1].cast<int64_t>();
   CHECK_GT(num_splits, 0) << "FA3 forward returned invalid split count";
   CHECK_LE(num_splits, 64)
@@ -425,12 +434,12 @@ void fa3_decode_scheduler_metadata(const torch::Device& device,
   }
   const std::string uri = fp8_kv ? std::string(kFa3Fp8DecodeMetadataUriGqa6)
                                  : fa3_metadata_uri(gqa_ratio, batch_size);
-  // Use one split for FP8 decode unless the caller supplies an explicit
-  // policy. Dynamic splitting on this kernel can corrupt long-context output.
+  // Use a fixed split count for FP8 decode unless the caller sets a policy.
+  // Dynamic splitting on this kernel can corrupt long-context output.
   const int64_t metadata_num_splits =
       num_splits > 0
           ? num_splits
-          : (fp8_kv ? int64_t{1}
+          : (fp8_kv ? fp8_decode_fixed_splits()
                     : (gqa_ratio == 6
                            ? fa3_gqa6_num_splits(batch_size, max_seqlen_k)
                            : int64_t{0}));
@@ -536,7 +545,8 @@ void fa3_decode(const torch::Tensor& query,
       fa3_kernel_query(query, k_cache, v_cache, gqa_ratio);
   const std::string uri =
       fp8_kv ? std::string(kFa3Fp8DecodeFwdUriGqa6) : fa3_fwd_uri(gqa_ratio);
-  const int64_t forward_num_splits = fp8_kv && num_splits == 0 ? 1 : num_splits;
+  const int64_t forward_num_splits =
+      fp8_kv && num_splits == 0 ? fp8_decode_fixed_splits() : num_splits;
   TvmffiStreamGuard stream_guard(query.device());
 
   auto fwd_result =
@@ -577,6 +587,7 @@ void fa3_decode(const torch::Tensor& query,
                              /*cp_world_size=*/static_cast<int64_t>(1),
                              /*cp_rank=*/static_cast<int64_t>(0),
                              none_tensor(),
+                             /*max_logits=*/none_tensor(),
                              /*skip_kernel_launch=*/false);
 
   combine_fa3_split_k(fwd_result,
@@ -713,6 +724,7 @@ void fa3_prefill(const torch::Tensor& query,
                          /*cp_world_size=*/static_cast<int64_t>(1),
                          /*cp_rank=*/static_cast<int64_t>(0),
                          none_tensor(),
+                         /*max_logits=*/none_tensor(),
                          /*skip_kernel_launch=*/false);
 }
 
@@ -925,6 +937,7 @@ void fa3_prefill_paged(const torch::Tensor& query,
                              /*cp_world_size=*/static_cast<int64_t>(1),
                              /*cp_rank=*/static_cast<int64_t>(0),
                              none_tensor(),
+                             /*max_logits=*/none_tensor(),
                              /*skip_kernel_launch=*/false);
   combine_fa3_split_k(fwd_result,
                       cu_seqlens_q,
