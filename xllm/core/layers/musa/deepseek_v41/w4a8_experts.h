@@ -99,11 +99,28 @@ class DeepseekV41W4A8Experts final {
                    output_bf16);
   }
 
+  // Round 32 (sglang #45472 host-sync family): launch the ragged metadata
+  // chain (route counts, offset prefix, pinned async total readback) before
+  // the caller joins the EP all-gather. The chain only reads the router ids;
+  // forward_ragged() below consumes the returned metadata and waits on the
+  // readback event instead of the .item() full-stream drain.
+  kernel::musa::DeepseekV41RaggedMetadata begin_ragged_metadata(
+      const torch::Tensor& ids) const {
+    return kernel::musa::deepseek_v41_prefill_ragged_metadata_begin(
+        ids.contiguous(),
+        first_expert_,
+        gate_up_.size(0),
+        /*width=*/2 * gate_up_.size(2),
+        /*inner=*/gate_up_.size(1) / 2);
+  }
+
   torch::Tensor forward_ragged(const torch::Tensor& input,
                                const torch::Tensor& ids,
                                const torch::Tensor& route_weights,
                                const std::string& directory,
-                               bool output_bf16 = false) const {
+                               bool output_bf16 = false,
+                               kernel::musa::DeepseekV41RaggedMetadata* metadata =
+                                   nullptr) const {
     return kernel::musa::deepseek_v41_prefill_ragged_experts(
         input.contiguous(),
         ids.contiguous(),
@@ -117,7 +134,8 @@ class DeepseekV41W4A8Experts final {
         down_input_scale_,
         limit_,
         directory,
-        output_bf16);
+        output_bf16,
+        metadata);
   }
 
   torch::Tensor forward_compact(const torch::Tensor& input,

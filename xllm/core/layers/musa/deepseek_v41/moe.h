@@ -464,6 +464,25 @@ class DeepseekV41Moe final {
               ? forward_gate_partition(local, input_ids)
               : gate_->forward(input, input_ids);
     }
+    static const bool ragged_async_item =
+        util::get_bool_env("XLLM_DSV41_RAGGED_ASYNC_ITEM", true);
+    // Same condition the expert dispatch below applies to the reshaped
+    // gathered rows (rows == input.size(0) after the join), hoisted above
+    // the join so the metadata chain can launch early.
+    const bool use_ragged =
+        !config_.prefill_ragged_provider.empty() && rows > 127 &&
+        rows <= kDeepseekV41PrefillMaxRows;
+    std::optional<kernel::musa::DeepseekV41RaggedMetadata> ragged_metadata;
+    if (ragged_async_item && use_ragged) {
+      // Round 32 (sglang #45472 host-sync family): launch the ragged route
+      // counts, the offset prefix and the pinned async readback of the
+      // segment total BEFORE joining the EP all-gather. The chain reads
+      // only the router ids, so it does not depend on the gathered rows;
+      // the expert stage below then waits on the readback event (the
+      // producing chain) instead of the .item() full-stream drain, which
+      // previously also covered the gather join and its cross-rank skew.
+      ragged_metadata = w4a8_->begin_ragged_metadata(indices);
+    }
     if (gather_work != nullptr) {
       // Join the in-flight gather before the expert stages read the gathered
       // rows (and take the reshape the sync path applies up front).
@@ -471,16 +490,18 @@ class DeepseekV41Moe final {
       input = input.reshape({-1, local.size(1)});
     }
     torch::Tensor routed;
-    const bool use_ragged =
-        !config_.prefill_ragged_provider.empty() && input.size(0) > 127 &&
-        input.size(0) <= kDeepseekV41PrefillMaxRows;
     const bool direct_bf16 =
         prefill_bf16_ep_reduce && use_ragged &&
         local.scalar_type() == torch::kBFloat16;
     if (use_ragged) {
       const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
       routed = w4a8_->forward_ragged(
-          input, indices, weights, config_.prefill_ragged_provider, direct_bf16);
+          input,
+          indices,
+          weights,
+          config_.prefill_ragged_provider,
+          direct_bf16,
+          ragged_metadata.has_value() ? &ragged_metadata.value() : nullptr);
     } else if (config_.prefill_compact_experts &&
                input.size(0) > kDeepseekV41PrefillTileRows) {
       routed = w4a8_->forward_compact(input, indices, weights);

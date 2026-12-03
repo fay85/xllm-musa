@@ -5,10 +5,15 @@ SPDX-License-Identifier: Apache-2.0
 #include <glog/logging.h>
 #include <torch/utils.h>
 
+#include <musa_runtime.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
@@ -848,6 +853,172 @@ torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
   return bytes;
 }
 
+namespace {
+
+// Segment-alignment selection shared by the metadata begin and the expert
+// stages so both always agree (a pure function of shapes + the env flag).
+int32_t ragged_alignment(int64_t rows,
+                         int64_t experts,
+                         int64_t inner,
+                         int64_t width,
+                         int64_t topk) {
+  static const bool use_m256 =
+      util::get_bool_env("XLLM_DSV41_PREFILL_RAGGED_M256", false);
+  return use_m256 && rows >= 1024 && experts == 48 && inner == 2304 &&
+                 width == 5120 && topk == 6
+             ? 256
+             : 128;
+}
+
+// Round 32: one pinned host scalar + one MUSA event per readback slot. The
+// pool hands a slot to the metadata begin and takes it back when the
+// metadata handle drops. begin/total pair on the prefill host thread keeps
+// one slot in flight; the pool only grows if a future caller genuinely
+// overlaps more. Host memory only (one 4 KiB page per slot): no device-side
+// worst-case sizing, so the Round 24 tensor-inflation OOM failure mode
+// cannot recur.
+class RaggedTotalPool final {
+ public:
+  class Slot final {
+   public:
+    explicit Slot(int32_t device_index) : device_index_(device_index) {
+      const musaError_t alloc =
+          musaHostAlloc(&host_, kSlotBytes, musaHostAllocPortable);
+      CHECK_EQ(alloc, musaSuccess)
+          << "V4.1 ragged total pinned host alloc failed: "
+          << musaGetErrorString(alloc);
+      const musaError_t created =
+          musaEventCreateWithFlags(&event_, musaEventDisableTiming);
+      CHECK_EQ(created, musaSuccess)
+          << "V4.1 ragged total event creation failed: "
+          << musaGetErrorString(created);
+    }
+
+    ~Slot() {
+      musaEventDestroy(event_);
+      musaFreeHost(host_);
+    }
+
+    Slot(const Slot&) = delete;
+    Slot& operator=(const Slot&) = delete;
+
+    int32_t device_index() const { return device_index_; }
+    int32_t* host() const { return host_; }
+    musaEvent_t event() const { return event_; }
+
+   private:
+    friend class RaggedTotalPool;
+    static constexpr size_t kSlotBytes = 4096;
+    int32_t device_index_ = -1;
+    int32_t* host_ = nullptr;
+    musaEvent_t event_ = nullptr;
+    bool busy_ = false;
+  };
+
+  static RaggedTotalPool& instance() {
+    static RaggedTotalPool pool;
+    return pool;
+  }
+
+  // Returns a guard owning an acquired slot; dropping the guard releases
+  // the slot back to the pool.
+  std::shared_ptr<void> acquire(const torch::Device& device) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& slot : slots_) {
+      if (slot->device_index() == device.index() && !slot->busy_) {
+        slot->busy_ = true;
+        return std::shared_ptr<void>(slot.get(), release_slot);
+      }
+    }
+    slots_.push_back(std::make_unique<Slot>(device.index()));
+    slots_.back()->busy_ = true;
+    return std::shared_ptr<void>(slots_.back().get(), release_slot);
+  }
+
+  static Slot* slot_of(const std::shared_ptr<void>& guard) {
+    return static_cast<Slot*>(guard.get());
+  }
+
+ private:
+  static void release_slot(void* raw) {
+    RaggedTotalPool& pool = instance();
+    std::lock_guard<std::mutex> lock(pool.mu_);
+    static_cast<Slot*>(raw)->busy_ = false;
+  }
+
+  std::mutex mu_;
+  std::vector<std::unique_ptr<Slot>> slots_;
+};
+
+}  // namespace
+
+DeepseekV41RaggedMetadata deepseek_v41_prefill_ragged_metadata_begin(
+    const torch::Tensor& ids,
+    int64_t first,
+    int64_t local_experts,
+    int64_t width,
+    int64_t inner) {
+  CHECK(ids.defined() && ids.device().type() == torch::kPrivateUse1);
+  check_gpu_contiguous(ids, ids.device(), torch::kInt64);
+  CHECK_EQ(ids.dim(), 2);
+  CHECK_GT(ids.size(0), 0);
+  CHECK_LE(ids.size(0), 16384);
+  CHECK_GT(ids.size(1), 0);
+  CHECK_LE(ids.size(1), 32);
+  CHECK_GE(first, 0);
+  CHECK_GT(local_experts, 0);
+  const torch::DeviceGuard guard(ids.device());
+  const auto stream = current_musa_stream(ids.device());
+  const auto i32 = ids.options().dtype(torch::kInt32);
+  DeepseekV41RaggedMetadata metadata;
+  metadata.counts = torch::zeros({local_experts}, i32);
+  metadata.offsets = torch::empty({local_experts + 1}, i32);
+  metadata.links = torch::empty(ids.sizes(), i32);
+  ragged_route_counts<<<(ids.numel() + 255) / 256, 256, 0, stream>>>(
+      ids.data_ptr<int64_t>(),
+      metadata.counts.data_ptr<int32_t>(),
+      metadata.links.data_ptr<int32_t>(),
+      ids.numel(),
+      first,
+      local_experts);
+  check_musa_kernel_launch("V4.1 segmented expert route counts");
+  ragged_offsets<<<1, 1, 0, stream>>>(
+      metadata.counts.data_ptr<int32_t>(),
+      metadata.offsets.data_ptr<int32_t>(),
+      local_experts,
+      ragged_alignment(ids.size(0), local_experts, inner, width,
+                       ids.size(1)));
+  check_musa_kernel_launch("V4.1 segmented expert offsets");
+  // Pinned async readback of the final offset: the host will later wait on
+  // this event — the producing chain only — never a full stream drain.
+  metadata.readback = RaggedTotalPool::instance().acquire(ids.device());
+  auto* slot = RaggedTotalPool::slot_of(metadata.readback);
+  const musaError_t copy = musaMemcpyAsync(
+      slot->host(),
+      metadata.offsets.data_ptr<int32_t>() + local_experts,
+      sizeof(int32_t),
+      musaMemcpyDeviceToHost,
+      stream);
+  CHECK_EQ(copy, musaSuccess)
+      << "V4.1 ragged total pinned readback failed: "
+      << musaGetErrorString(copy);
+  const musaError_t record = musaEventRecord(slot->event(), stream);
+  CHECK_EQ(record, musaSuccess) << "V4.1 ragged total event record failed: "
+                                << musaGetErrorString(record);
+  return metadata;
+}
+
+int32_t deepseek_v41_ragged_metadata_total(
+    DeepseekV41RaggedMetadata& metadata) {
+  CHECK(metadata.readback != nullptr)
+      << "V4.1 ragged metadata total requires an async readback";
+  auto* slot = RaggedTotalPool::slot_of(metadata.readback);
+  const musaError_t wait = musaEventSynchronize(slot->event());
+  CHECK_EQ(wait, musaSuccess) << "V4.1 ragged total event wait failed: "
+                              << musaGetErrorString(wait);
+  return *slot->host();
+}
+
 torch::Tensor deepseek_v41_prefill_ragged_experts(
     const torch::Tensor& input,
     const torch::Tensor& ids,
@@ -861,7 +1032,8 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     double activation_scale,
     double limit,
     const std::string& directory,
-    bool output_bf16) {
+    bool output_bf16,
+    DeepseekV41RaggedMetadata* metadata) {
   const auto dev = input.device();
   CHECK(dev.is_privateuseone());
   CHECK(input.scalar_type() == torch::kBFloat16 ||
@@ -893,28 +1065,39 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   const auto i32 = input.options().dtype(torch::kInt32);
   const auto f32 = input.options().dtype(torch::kFloat32);
   const auto fp8 = input.options().dtype(torch::kFloat8_e4m3fn);
-  torch::Tensor counts = torch::zeros({e}, i32),
-                offsets = torch::empty({e + 1}, i32);
-  torch::Tensor links = torch::empty(ids.sizes(), i32);
-  ragged_route_counts<<<(ids.numel() + 255) / 256, 256, 0, stream>>>(
-      ids.data_ptr<int64_t>(),
-      counts.data_ptr<int32_t>(),
-      links.data_ptr<int32_t>(),
-      ids.numel(),
-      first,
-      e);
-  check_musa_kernel_launch("V4.1 segmented expert route counts");
-  static const bool use_m256 =
-      util::get_bool_env("XLLM_DSV41_PREFILL_RAGGED_M256", false);
-  const int alignment = use_m256 && input.size(0) >= 1024 && e == 48 &&
-                                inner == 2304 && width == 5120 &&
-                                ids.size(1) == 6
-                            ? 256
-                            : 128;
-  ragged_offsets<<<1, 1, 0, stream>>>(
-      counts.data_ptr<int32_t>(), offsets.data_ptr<int32_t>(), e, alignment);
-  check_musa_kernel_launch("V4.1 segmented expert offsets");
-  const int total = offsets.select(0, e).item<int32_t>();
+  const int alignment =
+      ragged_alignment(input.size(0), e, inner, width, ids.size(1));
+  torch::Tensor counts;
+  torch::Tensor offsets;
+  torch::Tensor links;
+  int32_t total = -1;
+  if (metadata != nullptr && metadata->readback != nullptr) {
+    // Round 32: the partitioned-prefill caller already launched this chain
+    // ahead of the EP all-gather join (it only reads the router ids). The
+    // host now waits on the readback event — the producing chain only —
+    // instead of the .item() full-stream drain that also covered the gather
+    // join and its cross-rank skew.
+    counts = std::move(metadata->counts);
+    offsets = std::move(metadata->offsets);
+    links = std::move(metadata->links);
+    total = deepseek_v41_ragged_metadata_total(*metadata);
+  } else {
+    counts = torch::zeros({e}, i32);
+    offsets = torch::empty({e + 1}, i32);
+    links = torch::empty(ids.sizes(), i32);
+    ragged_route_counts<<<(ids.numel() + 255) / 256, 256, 0, stream>>>(
+        ids.data_ptr<int64_t>(),
+        counts.data_ptr<int32_t>(),
+        links.data_ptr<int32_t>(),
+        ids.numel(),
+        first,
+        e);
+    check_musa_kernel_launch("V4.1 segmented expert route counts");
+    ragged_offsets<<<1, 1, 0, stream>>>(
+        counts.data_ptr<int32_t>(), offsets.data_ptr<int32_t>(), e, alignment);
+    check_musa_kernel_launch("V4.1 segmented expert offsets");
+    total = offsets.select(0, e).item<int32_t>();
+  }
   CHECK_GE(total, 0);
   CHECK_LE(total, ids.numel() + e * (alignment - 1));
   if (!total) {
