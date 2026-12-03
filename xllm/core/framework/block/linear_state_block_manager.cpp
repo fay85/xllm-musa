@@ -991,7 +991,8 @@ void LinearStateBlockManager::publish_linear_checkpoint(
       if (bounds.end_ckpt > start_pos && bounds.end_ckpt <= max_ckpt_pos) {
         if (started_cold || bounds.hist_ckpt > initial_hit + 192) {
           const size_t base_pos = std::max<size_t>(start_pos, bounds.hist_ckpt);
-          if (bounds.end_ckpt >= base_pos + 512) {
+          const size_t min_end_advance = started_cold ? 256 : 512;
+          if (bounds.end_ckpt >= base_pos + min_end_advance) {
             candidate_positions.push_back(bounds.end_ckpt);
           }
         } else {
