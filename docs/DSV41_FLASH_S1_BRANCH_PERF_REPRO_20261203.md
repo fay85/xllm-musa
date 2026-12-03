@@ -1,0 +1,160 @@
+# DSV4.1-Flash S1 优化分支：性能 / 运行环境 / 复现命令（2026-12-03）
+
+> 分支：`perf/dsv41-flash-s1-20261203`（fay85/xllm-musa，base = v24 stock `9896b301` + 12 个实测验证 commits，HEAD = `6807b75e`）
+> 口径：**单机单并发（S1 C1）**，random-32000 输入 / 1 输出 token
+> 客户端：`sglang.bench_serving`（与 5-suite SLA 报告同款协议）
+
+## 一、当前性能（S1 C1）
+
+| 状态 | mean TTFT | 来源 |
+|---|---|---|
+| **分支 HEAD `6807b75e`（R26 ON 臂）** | **869.5ms**（med 854.3 / p90 918.2 / p99 937.2） | 4 对配对轮均值，清洁 sj9，8-prompt 协议 |
+| 9 commits（`4a4ad044`，R26 OFF 臂） | 882.25ms | 同上 |
+| 8 commits（`e752e024`，二进制 `e62ceee4`） | 893.0ms（med 880.1 / p90 940.7 / p99 960.8） | 清洁 sj9 绝对值（R25 基准） |
+| v24 stock（`9896b301`） | 945.61ms | zhangyu 480-prompt 口径（**跨协议参考**） |
+
+**链内严格可比数字**（同 8-prompt 清洁机协议）：893.0 → 875.3（R25，−17.1ms，2.6σ）→ **869.5**（R26，−12.72ms，3.3σ）。vs stock 的 −76ms（−8.0%）含跨协议 caveat（8 vs 480 prompt、不同机器窗口）。
+
+**精度**：R23 全量 GSM8K-1319 认证 **96.59% strict（1274/1319）/ 0 request error / 1319 完整**；每轮 18 题门全过（R25/R26 双臂各 18/18）。
+
+**1-prompt 稳态**（1 warmup + 1 measured）：~1105ms @ 8-commit 状态（负载态机器对照值）。
+
+## 二、运行环境
+
+| 项 | 值 |
+|---|---|
+| 机器 | 单机 8×X10000（79.92GB/卡），driver `5.1.0-server`，zjlab-gmi 2.4.1 |
+| 容器 | `registry.mthreads.com/presale/devtech/xllm:1102-dev`（`--runtime=mthreads --privileged --net=host --shm-size=80g`） |
+| 引擎拓扑 | TP8/EP8 单节点：`nnodes=8 dp_size=1 ep_size=8 cp_size=1`，每 rank 1 卡，MCCL 后端 |
+| 模型 | `/data/nfs_shared/models/DeepSeek-V4.1-Flash-1017-W4AFP8-mt`（W4AFP8，MATE w4a8 + mubin） |
+| 二进制 | 引擎 prefill 角色 `xllm`（从本分支构建；参考 sha：`4b06a342`=R26 构建实测用、重建 sha 可能不同、性能等价） |
+| 客户端 | sglang 镜像 `registry.mthreads.com/presale/inference/sglang:v0.5.20-dsv4.1flash-amd64-ph1-musa4.3.8-beta` |
+
+**外部运行时依赖（不在本 repo 内）**：
+- v24 pack（bootstrap/mate_mubin/cached_ops，只读引用）：`/data/nfs_shared/zhangyu/xllm/xllm-build/artifacts/release/20261201T021256_61650_dsv41-stage4-v24`
+- AOT 算子资产（engram_hash_state/engram AOT/indexer AOT/mhc/sparse SO/w4a8 SO/ragged s4fp8）：`/data/nfs_shared/zhangyu/xllm/v41_assets`
+- dense_prequant_fused（R10 FP8 稠密投影 AOT 对）：`$W/assets/dense_prequant_fused`（战役工作目录）
+
+**构建**：1102-dev 容器内引擎构建管线（cmake+Ninja，依赖 rust 工具链 1.100.0 + vcpkg_installed/Boost 1.84.0 + MUSA musamapping；战役构建入口 `$W/scripts/04_launch_build.sh`，$W=/data/nfs_shared/jiaming.wang/dsv41_flash_opt）。
+
+## 三、复现命令
+
+### 步骤 1：机器清洁检查
+```bash
+ssh <gpu机器> "mthreads-gmi | grep -c 'No running processes found'"   # 期望 1
+ssh <gpu机器> "mthreads-gmi | grep -m1 'Driver Version'"              # 期望 5.1.0-server
+```
+
+### 步骤 2：构建分支二进制
+```bash
+# 在 1102-dev 容器内（战役 sj5 构建容器示例）：
+git clone -b perf/dsv41-flash-s1-20261203 git@github.com:fay85/xllm-musa.git
+# 引擎构建管线（cmake 配置 + ninja xllm，角色=prefill；依赖 rust/vcpkg 环境）
+# 战役已验证入口：bash $W/scripts/04_launch_build.sh（自动容器内执行 03_build_engine.sh）
+# 产物：build/engine/prefill/output/xllm + libasio.so
+```
+
+### 步骤 3：起栈（完整命令，容器 + 8 rank + 全 env 链）
+```bash
+W=/data/nfs_shared/jiaming.wang/dsv41_flash_opt   # 战役工作目录（脚本与资产根）
+PACK=/data/nfs_shared/zhangyu/xllm/xllm-build/artifacts/release/20261201T021256_61650_dsv41-stage4-v24
+ASSETS=/data/nfs_shared/zhangyu/xllm/v41_assets
+MODEL=/data/nfs_shared/models/DeepSeek-V4.1-Flash-1017-W4AFP8-mt
+P_IP=<GPU机器IP>
+
+# 容器
+docker run -d --name dsv41_opt_smoke --runtime=mthreads --net=host --ipc=host --privileged \
+  --shm-size=80g --entrypoint sleep -e MTHREADS_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  -e MTHREADS_DRIVER_CAPABILITIES=all -v /data:/data:rslave \
+  registry.mthreads.com/presale/devtech/xllm:1102-dev infinity
+
+# 容器内（每个 rank r ∈ 0..7，完整 env 精简为关键链；完整清单见 $W/scripts/05_smoke_single_node.sh）
+export LD_LIBRARY_PATH="$W/build/engine/prefill/output:$PACK/prefill:/workspace/mudnn_3.4.0/lib:/workspace/MCCL_2.3.0/mccl/lib:/usr/local/lib/python3.10/dist-packages/torch_musa/lib:/usr/local/lib/python3.10/dist-packages/torch/lib:/usr/local/musa/lib:/opt/intel/oneapi/mkl/lib/intel64"
+export LD_PRELOAD="/usr/local/lib/python3.10/dist-packages/torch_musa/lib/libmusa_python.so:$PACK/bootstrap/libmusa_backend_init.so"
+export MUSA_BACKEND_INIT_SO="$PACK/bootstrap/libmusa_backend_init.so"
+export FLASHINFER_OPS_PATH="$PACK/cached_ops"
+export MATE_HOME=/opt/mate_0.2.7 MATE_MUBIN_DIR="$PACK/mate_mubin" MATE_MUSA_ARCH_LIST=3.1
+export MUSA_HOME=/usr/local/musa MUSA_DEVICE_ORDER=PCI_BUS_ID MUSA_MODULE_LOADING=EAGER TORCH_MUSA_ARCH_LIST=31
+export XLLM_USE_FA3=1 XLLM_PIECEWISE_CAPTURE_FA3=1 XLLM_PACKED_PREFILL_PIECEWISE=0
+export XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY=1 XLLM_MUSA_NATIVE_SYNC_COLLECTIVES=1 XLLM_MUSA_POOL_COMPUTE_STREAM=1
+export XLLM_DSV41_SINGLE_NODE_PREFILL_ONLY=1 XLLM_DSV41_DSPARK_NATIVE=1 XLLM_DSV41_EXPERT_FORMAT=w4afp8_mt
+export XLLM_DSV41_W4A8_STATIC_ACTIVATION=1 XLLM_DSV41_MUSA_ATTENTION_QUANT=original_qdq XLLM_DSV41_MODEL_NONDEFAULT_STREAM=1
+export XLLM_DSV41_ENGRAM_HASH_STATE="$ASSETS/engram_hash_state.native"
+export XLLM_DSV41_ENGRAM_HASH_AOT_DIR="$ASSETS/engram_hash_aot" XLLM_DSV41_ENGRAM_AOT_DIR="$ASSETS/engram_gather_aot"
+export XLLM_DSV41_INDEXER_AOT_DIR="$ASSETS/indexer_aot" XLLM_DSV41_INDEXER_LONG_RADIX=1 XLLM_DSV41_INDEXER_MAX_SELECT_WIDTH=32768
+export XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO="$ASSETS/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so"
+export XLLM_DSV41_MATE_SPARSE_SO="$ASSETS/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so"
+export XLLM_DSV41_TARGET_MATE_SPARSE_SO="$ASSETS/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so"
+export XLLM_DSV41_MATE_W4A8_SO="$ASSETS/libdeepseek_v41_w4a8_static.so" XLLM_DSV41_MATE_MHC_DIR="$ASSETS/mhc"
+export XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR="$ASSETS/prefill_ragged_s4fp8" XLLM_DSV41_PREFILL_RAGGED_M256=1
+export XLLM_DSV41_PREFILL_ALLOW_10240=0 XLLM_DSV41_PREFILL_ALLOW_16384=1 XLLM_DSV41_BOUNDED_PREFILL_REPLAY=1 XLLM_DSV41_SKIP_INTERMEDIATE_CED=1
+export XLLM_DSV41_PREFILL_QUERY_PARTITION=1 XLLM_DSV41_PREFILL_CONTEXT_KV_PARTITION=1 XLLM_DSV41_PREFILL_COMPRESSOR_PROJECTION_PARTITION=1
+export XLLM_DSV41_PREFILL_RESIDUAL_PARTITION=1 XLLM_DSV41_PREFILL_GATE_ROW_PARTITION=1 XLLM_DSV41_PREFILL_SHARED_ROW_PARTITION=0
+export XLLM_DSV41_PREFILL_COMPACT_EXPERTS=0 XLLM_DSV41_REPLICATED_ATTENTION=1 XLLM_DSV41_PREFILL_FFI_SYNC=1
+export XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE=1 XLLM_DSV41_PREFILL_ROPE_QDQ=1 XLLM_DSV41_PREFILL_FP8_EP_GATHER=1
+export XLLM_DSV41_PREFILL_BF16_EP_REDUCE=1 XLLM_DSV41_PREFILL_CACHE_READ_REUSE=1 XLLM_DSV41_PREFILL_FUSED_SWA_COMMIT=1
+export XLLM_DSV41_PREFILL_WIDE_SWA_COMMIT=1 XLLM_DSV41_PREFILL_MHC_FUSED_REDUCE=1 XLLM_DSV41_PREFILL_PARALLEL_SWIGLU=1
+export XLLM_DSV41_PREFILL_GATE_BF16_FP32=1 XLLM_DSV41_GATE_CACHE_FP32_WEIGHT=1
+export XLLM_DSV41_DENSE_PREQUANT_DIR="$W/assets/dense_prequant_fused"
+export XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS=60
+# （R25/R26 的 env 门控默认 ON，无需显式设置：XLLM_DSV41_PREFILL_FUSED_SLOTS / XLLM_DSV41_PREFILL_AG_GATE_OVERLAP）
+
+"$W/build/engine/prefill/output/xllm" \
+  --enable_native_service_adapter=true --backend=llm --task=generate --model_impl=native \
+  --nnodes=8 --dp_size=1 --ep_size=8 --cp_size=1 --communication_backend=mccl --block_size=128 \
+  --max_memory_utilization=0.98 --max_cache_size=1825361100 --kv_cache_dtype=auto \
+  --enable_prefix_cache=false --enable_in_batch_prefix_cache=false \
+  --max_tokens_per_batch=24576 --max_seqs_per_batch=1 --max_concurrent_requests=16 \
+  --max_tokens_per_chunk_for_prefill=16000 --enable_chunked_prefill=true \
+  --num_speculative_tokens=5 --speculative_algorithm=DSpark --enable_graph=false --enable_disagg_pd=false \
+  --enable_schedule_overlap=false --kv_split_size=1 \
+  --instance_role=DEFAULT --model="${MODEL}" --model_id=DeepSeek-V4.1-Flash-1017-W4AFP8-mt --draft_model="${MODEL}" \
+  --host="${P_IP}" --port=25880 --master_node_addr="${P_IP}:26880" --node_rank=${r} \
+  > /tmp/rank${r}.log 2>&1 &
+```
+就绪判定：`curl http://$P_IP:25880/v1/models` → 200（模型加载 ~1-2 分钟，NFS 热缓存）。内置算术/短文探针返回 391/Paris 即正确。
+> 实操建议：直接用 `$W/scripts/05_smoke_single_node.sh <P_IP> $W/assets/dense_prequant_fused`（生成上述全部 env + 8 rank + 就绪等待 + 探针）。
+
+### 步骤 4：基准客户端
+```bash
+docker rm -f dsv41_sla_client 2>/dev/null
+docker run -d --name dsv41_sla_client --net=host --ipc=host -v /data:/data:rslave \
+  registry.mthreads.com/presale/inference/sglang:v0.5.20-dsv4.1flash-amd64-ph1-musa4.3.8-beta sleep infinity
+```
+
+### 步骤 5：S1 C1 基准（8 prompts / 1 warmup / 并发 1）
+```bash
+OUT=<输出目录>; mkdir -p $OUT
+docker exec -d dsv41_sla_client bash -c "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 /opt/venv/bin/python -m sglang.bench_serving \
+  --backend sglang-oai --base-url http://$P_IP:25880 \
+  --model $MODEL --tokenizer $MODEL --served-model-name DeepSeek-V4.1-Flash-1017-W4AFP8-mt \
+  --dataset-name random --random-input-len 32000 --random-output-len 1 --random-range-ratio 1 \
+  --num-prompts 8 --warmup-requests 1 --max-concurrency 1 --request-rate inf \
+  --dataset-path /workspace/code/ShareGPT_V3_unfiltered_cleaned_split.json \
+  --output-file $OUT/s1_8prompt.jsonl --output-details \
+  2>&1 | tail -60 > $OUT/s1_driver.log"
+# ~30 秒后读结果：jsonl 末行聚合字段 mean_ttft_ms / median_ttft_ms / p90_ttft_ms / p99_ttft_ms
+```
+
+## 四、分支 12 commits 清单（全部实测验证）
+
+| Commit | 轮 | 优化点 | 实测收益 |
+|---|---|---|---|
+| eb9f220c + d0579f92 | R3/R4 | DP 控制面 AG 缓存 | C48 TPOT −0.53ms |
+| 46f637bb | R8 | AOT 导出器重建 | 工具交付 |
+| 6e870122 | R10 | MATE mubin FP8 稠密投影 | S1 −31ms |
+| 99a24b18 | R13 | 激活池预分配 | 冷启动 113→7.4ms |
+| 8a98e7e1 | R14 | ragged combine 块几何 | S1 −45ms |
+| 5c0509e5 | R16 | RS skew 测量基建 | 测量工具 |
+| 7826f7a1 | R18 | pack 单同步内核 | S1 −19.6ms |
+| e752e024 | R21 | mHC big-tile GEMM | S1 −23.2ms |
+| 1e62bf6a | C32 | 单请求守卫链放宽（多并发实验解锁） | 8/8 并发正确性 |
+| 4a4ad044 | R25 | 分页索引 op 风暴融合（3 个单发射内核） | 配对 −17.1ms；op 数 −86% |
+| 6807b75e | R26 | EP AG 提前发射（AG∥gate 重叠） | 配对 −12.72ms；trace 重叠 39.5ms |
+
+## 五、已知注意事项
+1. **探针/基准紧跟栈就绪执行，不留空闲**：BATCHED_DECODE-only 变体栈空闲 ~2.5min 后有 comm_channel E112 hang（MATE 0.2.7 家族；本分支默认栈未见触发，仍建议不留空闲窗）。
+2. **HF_HUB_OFFLINE=1 必设**（sj 段无外网）；客户端必须 `/opt/venv/bin/python`。
+3. `--max_cache_size=1825361100` 是**字节**（1.70GB KV 池，SWA 地板 1.03GB）；`max_memory_utilization` 是 no-op。
+4. C1 栈 `max_seqs_per_batch=1 max_concurrent_requests=16` 为单请求设计；多并发（C32）需本分支守卫放宽 + env 链（配方见战役记录 `logs/sla_c32_sj9/C32_RESULTS.md`，32k/1 mean 13896.4ms）。
+5. 精度回归门：GSM8K 18 题（Janet-ducks 单题 + 全套）；R23 全量认证在案（96.59% strict）。
