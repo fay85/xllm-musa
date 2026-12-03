@@ -82,22 +82,27 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
     CHECK(!mm_data.valid())
         << "A language-only draft received unprocessed multimodal data";
     const torch::Tensor draft_positions =
-        params.meta.batch_forward_type.is_decode()
+        (params.meta.batch_forward_type.is_decode() ||
+         params.meta.batch_forward_type.is_empty() || params.is_spec_verify)
             ? collapse_mrope_decode_positions(positions)
             : positions;
     return llm_executor_->run(tokens, draft_positions, kv_caches, params);
   }
 
-  // Pure decode carries no multimodal data. Its mRoPE positions degenerate to
-  // identical rows, so they collapse to the 1-D vector ordinary rope and the
-  // graph's 1-D persistent positions buffer expect. We forward raw tokens
-  // instead of a host-computed embedding: the language model runs embed_tokens
-  // itself (identical to get_input_embeddings for a plain token lookup), and
-  // under graph mode it does so on the persistent token buffer, keeping the
-  // captured input address stable across double-buffered slots (a fresh host
-  // embedding tensor would be reallocated every step and make graph replay read
-  // a stale buffer).
-  if (params.meta.batch_forward_type.is_decode() && !mm_data.valid()) {
+  // Pure decode, speculative target verification (which uses CHUNKED_PREFILL
+  // forward type with is_spec_verify=true), and empty DP shards carry no
+  // multimodal data. Their mRoPE positions degenerate to identical rows, so
+  // they collapse to the 1-D vector ordinary rope and the graph's 1-D
+  // persistent positions buffer expect. We forward raw tokens instead of a
+  // host-computed embedding: the language model runs embed_tokens itself
+  // (identical to get_input_embeddings for a plain token lookup), and under
+  // graph mode it does so on the persistent token buffer, keeping the captured
+  // input address stable across double-buffered slots (a fresh host embedding
+  // tensor would be reallocated every step and make graph replay read a stale
+  // buffer or disable DecodeGraph).
+  if ((params.meta.batch_forward_type.is_decode() ||
+       params.meta.batch_forward_type.is_empty() || params.is_spec_verify) &&
+      !mm_data.valid()) {
     const torch::Tensor decode_positions =
         collapse_mrope_decode_positions(positions);
     if (llm_executor_) {

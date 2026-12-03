@@ -1729,6 +1729,19 @@ bool DisaggPDScheduler::decode_recv_first_generation(
             mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
           }
         }
+        // Prefill exports all valid SWA blocks from its pre-chunk window start
+        // through the final prompt block, while DECODE_RECEIVE only allocates
+        // the tail swa_blocks_per_seq valid blocks. Trim leading out-of-window
+        // remote SWA blocks so both vectors stay tail-aligned.
+        if (block_type.value() == BlockType::SWA &&
+            !mapping.local_ids.empty() &&
+            mapping.remote_ids.size() > mapping.local_ids.size()) {
+          mapping.remote_ids.erase(
+              mapping.remote_ids.begin(),
+              mapping.remote_ids.begin() +
+                  static_cast<std::ptrdiff_t>(mapping.remote_ids.size() -
+                                              mapping.local_ids.size()));
+        }
       }
       if (mapping.local_ids.size() != mapping.remote_ids.size()) {
         LOG(ERROR) << "PULL KV mapping size mismatch, request_id=" << req_id
