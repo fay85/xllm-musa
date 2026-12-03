@@ -163,6 +163,24 @@ class DeepseekV41Dense final {
     return torch::linear(input, weight);
   }
 
+  bool mate_active() const { return mate_active_; }
+  const std::string& prequant_directory() const {
+    return prequant_directory_;
+  }
+
+  // Round 33: the MATE route from an already-quantized activation. The
+  // shared MLP quantizes its input once and feeds the identical (fp8,
+  // scale) pair to both the gate and up projections; the bytes are exactly
+  // what the baseline's second "quant128" launch produced (same
+  // deterministic kernel, same input tensor, same grid).
+  torch::Tensor fp8_forward_mate_quantized(
+      const torch::Tensor& quantized,
+      const torch::Tensor& input_scale) const {
+    CHECK(mate_active_);
+    return kernel::musa::deepseek_v41_dense_mate_block32_quantized(
+        quantized, input_scale, weight_, fp8_scale_, prequant_directory_);
+  }
+
  private:
   torch::Tensor fp8_forward(const torch::Tensor& input) const {
     const int64_t columns = weight_.size(0);
@@ -318,6 +336,39 @@ class DeepseekV41SharedMlp final {
       return torch::empty_like(input);
     }
     if (fp8_gate_ != nullptr) {
+      static const bool shared_fused_swiglu =
+          util::get_bool_env("XLLM_DSV41_SHARED_FUSED_SWIGLU", true);
+      if (shared_fused_swiglu && fp8_gate_->mate_active() &&
+          fp8_up_->mate_active()) {
+        // Round 33: the shared expert's chain trails the EP reduce-scatter
+        // flight by a serial tail on the overlap stream, and two of its
+        // links are pure waste: the up projection re-launches the same
+        // "quant128" kernel on the identical activation the gate projection
+        // just quantized (a deterministic kernel on the same bytes — the
+        // second launch's output is bit-identical), and the torch::cat
+        // materializes a [rows, 2*intermediate] packed tensor only so the
+        // single-tensor SwiGLU can read it. Quantize once, run both
+        // projections from the shared pair, and hand the two outputs to a
+        // two-tensor SwiGLU. Value paths are unchanged; only the redundant
+        // launch and the packed copy disappear.
+        const torch::Tensor flat = input.contiguous();
+        const std::pair<torch::Tensor, torch::Tensor> quantized =
+            kernel::musa::deepseek_v41_dense_mate_quantize(
+                flat, fp8_gate_->prequant_directory());
+        const torch::Tensor gate =
+            fp8_gate_->fp8_forward_mate_quantized(quantized.first,
+                                                  quantized.second);
+        const torch::Tensor up = fp8_up_->fp8_forward_mate_quantized(
+            quantized.first, quantized.second);
+        const torch::Tensor activation =
+            torch::empty({input.size(0), gate_.size(0)}, input.options());
+        if (kernel::musa::deepseek_v4_shared_swiglu_pair(gate, up, limit_,
+                                                         activation)
+                .defined()) {
+          return fp8_down_->forward(activation);
+        }
+        // Contract miss (shape/alignment): the baseline path below.
+      }
       const torch::Tensor packed =
           torch::cat({fp8_gate_->forward(input), fp8_up_->forward(input)}, -1);
       const torch::Tensor activation =

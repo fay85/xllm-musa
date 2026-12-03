@@ -611,6 +611,18 @@ torch::Tensor deepseek_v4_shared_swiglu(const torch::Tensor& input,
                                         double swiglu_limit,
                                         const torch::Tensor& output);
 
+// Round 33: two-tensor variant of the shared-expert SwiGLU. Reads the gate
+// and up projections as separate [rows, intermediate] tensors — no packed
+// torch::cat materialization — with a division-free (column-tile, row)
+// grid and 16-byte vector access. Per-element arithmetic is identical to
+// deepseek_v4_shared_swiglu, so the activation bytes match bit for bit.
+// Returns an undefined tensor when the contract (contiguity, 8-element
+// column multiple, 16-byte alignment) is not met; callers fall back.
+torch::Tensor deepseek_v4_shared_swiglu_pair(const torch::Tensor& gate,
+                                             const torch::Tensor& up,
+                                             double swiglu_limit,
+                                             const torch::Tensor& output);
+
 bool deepseek_v4_compress_c4_update_and_prepare(torch::Tensor& kv_state,
                                                 torch::Tensor& score_state,
                                                 const torch::Tensor& kv_step,
