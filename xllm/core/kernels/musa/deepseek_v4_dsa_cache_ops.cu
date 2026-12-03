@@ -3121,7 +3121,10 @@ void deepseek_v41_scatter_wide_prefill_cache_native(
   CHECK_GT(table.size(1), 0);
   CHECK_EQ(values.dim(), 2);
   CHECK_EQ(values.size(1), cache.size(2));
-  CHECK_GT(values.size(0), 512);
+  // Round 28: the two-pass ownership kernel is row-count generic; the floor
+  // drops to >6 so the non-partitioned prefill tail reuses the same fused
+  // sequential-position commit as the wide partitioned path.
+  CHECK_GT(values.size(0), 6);
   CHECK_LE(values.size(0), 16384);
   CHECK_GE(start_position, 0);
   torch::DeviceGuard guard(cache.device());

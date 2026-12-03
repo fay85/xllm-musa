@@ -126,7 +126,8 @@ class DeepseekV41Indexer final {
                       const torch::Tensor& head_weights,
                       const torch::Tensor& positions,
                       int64_t committed,
-                      int64_t ratio) const {
+                      int64_t ratio,
+                      const torch::Tensor& visible_prepared = {}) const {
     CHECK(query.defined() && keys.defined() && head_weights.defined());
     CHECK_EQ(query.device(), weights_[0].device());
     CHECK_EQ(keys.device(), query.device());
@@ -152,7 +153,8 @@ class DeepseekV41Indexer final {
                                                       positions,
                                                       committed,
                                                       ratio,
-                                                      score_aot_directory_);
+                                                      score_aot_directory_,
+                                                      visible_prepared);
     }
     const torch::Tensor rows =
         torch::arange(keys.size(0), positions.options().dtype(torch::kInt64));
