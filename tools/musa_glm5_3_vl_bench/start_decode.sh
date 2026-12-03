@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Tuned for C8, 20k input and 1k output on TP8 decode with sharded experts.
 export GLM5_MAX_TOKENS_PER_BATCH="${GLM5_MAX_TOKENS_PER_BATCH:-512}"
 export GLM5_MAX_TOKENS_PER_CHUNK="${GLM5_MAX_TOKENS_PER_CHUNK:-$GLM5_MAX_TOKENS_PER_BATCH}"
 export GLM5_PREFILL_GRAPH_MAX_ENTRIES="${GLM5_PREFILL_GRAPH_MAX_ENTRIES:-2}"
