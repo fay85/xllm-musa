@@ -1656,10 +1656,11 @@ class DeepseekV41Attention final {
                           DeepseekV41AttentionRuntime& shared) {
     const torch::Tensor index_values =
         indexer_->prepare_key(latent, starts, rope_table);
+    // Round 25: the fused commit kernel divides starts by the ratio in
+    // registers (torch floor semantics); the OFF fallback divides inside
+    // DeepseekV41TokenCache::commit with the identical floor_divide launch.
     DeepseekV41TokenCache(cache.index)
-        .commit(index_values,
-                torch::floor_divide(starts, config_.ratio),
-                index_table);
+        .commit(index_values, starts, index_table, config_.ratio);
     const torch::Tensor values =
         kernel::musa::deepseek_v41_rope_fp4_quant(latent.contiguous(),
                                                   starts,
@@ -1667,7 +1668,7 @@ class DeepseekV41Attention final {
                                                   /*group_size=*/16,
                                                   /*e4m3_scale=*/true);
     DeepseekV41TokenCache(cache.key).commit(
-        values, torch::floor_divide(starts, config_.ratio), key_table);
+        values, starts, key_table, config_.ratio);
     // Source publication invalidates all materialized read views. Runtime
     // itself is a forward-local object, so no token/request can inherit them.
     shared.key_read.reset();

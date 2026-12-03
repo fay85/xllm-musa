@@ -1,0 +1,69 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+#include <torch/torch.h>
+
+#include <cstdint>
+
+namespace xllm::kernel::musa {
+
+// Round 25: one-launch replacements for the paged-index small-op storms.
+// The block_size=128 slot arithmetic (page = position / block,
+// slot = position % block, flat row = page * block + slot) previously ran
+// as ATen floor_divide / remainder / mul / add / index_select chains
+// (token_cache.h slots(), paged_attention.h physical_slots()). Each entry
+// point below computes the composed address per token in-kernel; the index
+// math is pure int64 arithmetic and row payloads are copied bitwise, so the
+// outputs are bit-exact with the ATen chains they replace.
+//
+// Invalid metadata never corrupts the cache: reads clamp the flat row into
+// the cache (identity for valid pages), writes skip invalid rows entirely.
+// Grid geometry is (rows, column blocks): every launch keeps at least the
+// CTA count of the index op it replaces, so fusion cannot starve the GPU.
+
+// Fused DeepseekV41TokenCache::commit. Row i lands in
+// cache[table[rows[i]/block * block + rows[i] % block]] with values[i]
+// copied bitwise; rows[i] is first divided by rows_ratio with
+// torch::floor_divide semantics (the publish sites pass raw compressor
+// starts and config ratio). The caller guarantees unique destinations.
+void deepseek_v41_paged_scatter_commit(const torch::Tensor& cache,
+                                       const torch::Tensor& table,
+                                       const torch::Tensor& values,
+                                       const torch::Tensor& rows,
+                                       int64_t rows_ratio);
+
+// Fused DeepseekV41TokenCache::gather / gather_visible. Output row r is
+// cache[max(table[r / block], 0) * block + r % block] when r < limit and
+// zero otherwise. The limit is the device-visible scalar when visible is
+// defined (overriding committed), else the host committed bound. Replaces
+// arange + slots + index_select + where.
+torch::Tensor deepseek_v41_paged_gather(const torch::Tensor& cache,
+                                        const torch::Tensor& table,
+                                        int64_t committed,
+                                        const torch::Tensor& visible,
+                                        int64_t capacity);
+
+// Fused non-static SWA ring read. Output row w is
+// cache[max(table[((previous - window + w) / block) % columns], 0) * block +
+// (previous - window + w) % block] when previous - window + w >= 0 and zero
+// otherwise. Replaces ring_positions + physical_slots + index_select +
+// where in one launch.
+torch::Tensor deepseek_v41_paged_ring_read(const torch::Tensor& cache,
+                                           const torch::Tensor& table,
+                                           int64_t previous,
+                                           int64_t window);
+
+}  // namespace xllm::kernel::musa

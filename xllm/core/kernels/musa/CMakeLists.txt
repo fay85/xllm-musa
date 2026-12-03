@@ -21,6 +21,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   deepseek_v41/deepseek_v41_engram_hash.h
   deepseek_v41/deepseek_v41_pair_pool.h
   deepseek_v41/deepseek_v41_prefix_restore.h
+  deepseek_v41/deepseek_v41_paged_index.h
   deepseek_v41/deepseek_v41_dense_block32.h
   deepseek_v41/deepseek_v41_indexer_score.h
   deepseek_v41/deepseek_v41_mhc_prenorm.h
@@ -130,6 +131,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/deepseek_v41_engram_hash.cpp
   deepseek_v41/deepseek_v41_pair_pool.cu
   deepseek_v41/deepseek_v41_prefix_restore.cu
+  deepseek_v41/deepseek_v41_paged_index.cu
   deepseek_v41/deepseek_v41_sparse_attention.cpp
   deepseek_v41/deepseek_v41_decode_moe.cu
   deepseek_v4_shared_expert_gate.cu

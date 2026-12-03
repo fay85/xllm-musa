@@ -18,6 +18,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <tuple>
 #include <utility>
 
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_paged_index.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_swa_decode_read.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/csa2_attention.h"
@@ -191,19 +192,32 @@ class DeepseekV41PagedAttention final {
     }
     const torch::Tensor dynamic_previous =
         static_verify ? query_positions.narrow(0, 0, 1) : torch::Tensor{};
-    const torch::Tensor ring_positions =
-        static_verify
-            ? torch::arange(window_, indices_options) + dynamic_previous -
-                  window_
-            : torch::arange(window_, indices_options) + previous - window_;
-    const torch::Tensor flat_cache = cache_.view({-1, cache_.size(2)});
-    const torch::Tensor gathered =
-        flat_cache.index_select(0,
-                                physical_slots(block_table,
-                                               ring_positions.clamp_min(0),
-                                               /*padding_read=*/true));
-    const torch::Tensor ring =
-        torch::where(ring_positions.ge(0).unsqueeze(-1), gathered, 0);
+    torch::Tensor ring;
+    static const bool fused_slots = util::get_bool_env(
+        "XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+    if (!static_verify && fused_slots) {
+      // Round 25: one launch replaces the ring_positions arange/add chain,
+      // the physical_slots floor_divide/remainder/index_select/mul/add
+      // chain, the index_select and the negative-position where (bit-exact
+      // int64 address arithmetic and bitwise row copies; positions before
+      // the sequence start zero out exactly like the original).
+      ring = kernel::musa::deepseek_v41_paged_ring_read(
+          cache_, block_table, previous, window_);
+    } else {
+      const torch::Tensor ring_positions =
+          static_verify
+              ? torch::arange(window_, indices_options) + dynamic_previous -
+                    window_
+              : torch::arange(window_, indices_options) + previous - window_;
+      const torch::Tensor flat_cache = cache_.view({-1, cache_.size(2)});
+      const torch::Tensor gathered =
+          flat_cache.index_select(0,
+                                  physical_slots(block_table,
+                                                 ring_positions.clamp_min(0),
+                                                 /*padding_read=*/true));
+      ring =
+          torch::where(ring_positions.ge(0).unsqueeze(-1), gathered, 0);
+    }
     torch::Tensor rows = torch::cat({ring, current_kv}, 0);
     const torch::Tensor positions =
         (static_verify || partitioned)

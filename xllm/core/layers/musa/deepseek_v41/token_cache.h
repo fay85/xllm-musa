@@ -16,7 +16,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <optional>
 #include <utility>
 
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_paged_index.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -37,9 +39,13 @@ class DeepseekV41TokenCache final {
     CHECK_GT(cache_.size(2), 0);
   }
 
+  // Round 25: rows may be raw compressor starts; rows_ratio divides them
+  // with torch::floor_divide semantics (the fused kernel does it in
+  // registers, the fallback replicates the original floor_divide launch).
   void commit(const torch::Tensor& values,
               const torch::Tensor& rows,
-              const torch::Tensor& table) {
+              const torch::Tensor& table,
+              int64_t rows_ratio = 1) {
     const DeepseekV41ProfileRange range(
         "V41/Attention/compressed_cache_commit");
     check_table(table);
@@ -53,14 +59,29 @@ class DeepseekV41TokenCache final {
     CHECK_EQ(rows.size(0), values.size(0));
     CHECK(rows.scalar_type() == torch::kInt64 ||
           rows.scalar_type() == torch::kInt32);
+    CHECK_GE(rows_ratio, 1);
     torch::DeviceGuard guard(cache_.device());
     if (values.size(0) == 0) {
       return;
     }
+    static const bool fused_slots = util::get_bool_env(
+        "XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+    if (fused_slots) {
+      // One launch replaces the floor_divide / index_select / cast / mul /
+      // remainder / add / index_copy_ chain (bit-exact int64 arithmetic and
+      // bitwise row copies; unique destinations per the compressor
+      // invariant).
+      kernel::musa::deepseek_v41_paged_scatter_commit(
+          cache_, table, values, rows, rows_ratio);
+      return;
+    }
     // Compressor commits are chronological and unique. Invalid real write
     // metadata is an error; never clamp it into physical block zero.
+    const torch::Tensor effective_rows =
+        rows_ratio > 1 ? torch::floor_divide(rows, rows_ratio)
+                       : rows.to(torch::kInt64);
     cache_.view({-1, cache_.size(2)})
-        .index_copy_(0, slots(rows.to(torch::kInt64), table, false), values);
+        .index_copy_(0, slots(effective_rows, table, false), values);
   }
 
   torch::Tensor gather(const torch::Tensor& table,
@@ -73,6 +94,13 @@ class DeepseekV41TokenCache final {
     CHECK_GE(capacity, committed);
     CHECK_LE(capacity, table.size(1) * cache_.size(1));
     torch::DeviceGuard guard(cache_.device());
+    static const bool fused_slots = util::get_bool_env(
+        "XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+    if (fused_slots) {
+      // One launch replaces arange + slots + index_select + lt + where.
+      return kernel::musa::deepseek_v41_paged_gather(
+          cache_, table, committed, torch::Tensor{}, capacity);
+    }
     const torch::Tensor rows =
         torch::arange(capacity, table.options().dtype(torch::kInt64));
     const torch::Tensor values = cache_.view({-1, cache_.size(2)})
@@ -94,6 +122,13 @@ class DeepseekV41TokenCache final {
     CHECK_GE(capacity, 0);
     CHECK_LE(capacity, table.size(1) * cache_.size(1));
     torch::DeviceGuard guard(cache_.device());
+    static const bool fused_slots = util::get_bool_env(
+        "XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+    if (fused_slots) {
+      // The device visible scalar overrides the host committed bound.
+      return kernel::musa::deepseek_v41_paged_gather(
+          cache_, table, /*committed=*/0, visible, capacity);
+    }
     const torch::Tensor rows =
         torch::arange(capacity, table.options().dtype(torch::kInt64));
     const torch::Tensor values = cache_.view({-1, cache_.size(2)})
