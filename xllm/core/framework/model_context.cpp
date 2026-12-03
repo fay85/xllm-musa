@@ -137,6 +137,10 @@ void ModelContext::derive_optimization_config() {
   } else if (Platform::is_dcu()) {
     // DCU currently uses the unfused speculative sampling path.
     optimization_config_.enable_fused_spec_kernel = false;
+  } else if (Platform::is_musa()) {
+    // TP ranks draw independent samples. Without a broadcast, temperature > 0
+    // makes each rank's draft tokens diverge and MTP verification rejects all.
+    optimization_config_.enable_spec_token_broadcast = true;
   } else if (Platform::is_mlu()) {
     // TODO: enable fused spec kernel for mlu backend
     // The current implementation of fused spec kernel is not stable.

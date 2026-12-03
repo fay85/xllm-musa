@@ -62,10 +62,14 @@ limitations under the License.
 #include "core/framework/speculative/mtp_async_replay_builder.h"
 #include "core/framework/speculative/mtp_async_state.h"
 #include "core/framework/speculative/spec_input_builder.h"
+#include "core/framework/speculative/speculative_cache_utils.h"
 #include "core/framework/speculative/spec_verify.h"
 #include "core/framework/speculative/speculative_profile_registry.h"
 #include "core/layers/common/dsa_topk_share_plan.h"
 #if defined(USE_MUSA)
+#include <musa.h>
+
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/layers/common/lm_head.h"
 #include "core/layers/musa/qwen3_gated_delta_net_base.h"
@@ -499,13 +503,6 @@ void set_token_ids_device_tensor(ForwardInput& input,
   input.device_tensors_ready = true;
 }
 
-torch::Tensor to_cpu_int_tensor_for_read(const torch::Tensor& values) {
-  return safe_to(values.flatten(),
-                 torch::TensorOptions().dtype(torch::kInt).device(torch::kCPU),
-                 false)
-      .contiguous();
-}
-
 void check_mtp_decode_states(
     const std::vector<EmbeddingCache::DecodeState>& states,
     const std::vector<std::string>& request_ids,
@@ -547,9 +544,7 @@ void check_mtp_decode_states(
 
 void replace_host_token_placeholders(ForwardInput& input,
                                      int32_t placeholder,
-                                     const torch::Tensor& replacements,
-                                     const torch::TensorOptions& token_options,
-                                     bool refresh_device = true) {
+                                     const torch::Tensor& replacements) {
   CHECK(replacements.defined())
       << "speculative replacement tokens must be defined";
   CHECK(input.token_ids_host.defined())
@@ -559,8 +554,8 @@ void replace_host_token_placeholders(ForwardInput& input,
   CHECK_EQ(input.token_ids_host.scalar_type(), torch::kInt)
       << "token_ids_host must be int32";
 
-  input.device_tensors_ready = false;
-  torch::Tensor replacement_cpu = to_cpu_int_tensor_for_read(replacements);
+  CHECK(replacements.device().is_cpu());
+  torch::Tensor replacement_cpu = replacements.to(torch::kInt).contiguous();
   int32_t* token_ids = input.token_ids_host.data_ptr<int32_t>();
   const size_t num_token_ids =
       static_cast<size_t>(input.token_ids_host.numel());
@@ -579,12 +574,6 @@ void replace_host_token_placeholders(ForwardInput& input,
   }
   CHECK_EQ(replacement_idx, replacement_ids.size())
       << "unused speculative replacement tokens";
-
-  if (refresh_device) {
-    input.token_ids =
-        safe_to(input.token_ids_host, token_options, /*non_blocking=*/true);
-    input.device_tensors_ready = true;
-  }
 }
 
 void set_positions_tensor(ForwardInput& input,
@@ -1857,17 +1846,75 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   auto& embeddings = output.sample_output.embeddings;
   check_draft_input_embedding(embeddings, "prefill");
 
+  torch::Tensor sampled_tokens_host;
   {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    wait_metadata_ready_event(prefill_input, *compute_stream_);
     // Target prefill seeds the MTP decode cache. Under orthogonal CP x TP each
     // CP shard samples independently unless this token is synchronized across
     // both axes; caching divergent tokens makes the first decode input disagree
     // with the non-driver CP shard's DecodeState.
-    if (should_broadcast_spec_tokens(
+    torch::Tensor warmup_tokens_host;
+#if defined(USE_MUSA) && \
+    (MUSA_VERSION == 40308 || MUSA_VERSION == 40310)
+    if (input.input_params.meta.is_graph_warmup &&
+        parallel_args_.cp_size() > 1 &&
+        output.sample_output.next_tokens.defined()) {
+      // The profiler discards this batch. Keep target execution ordered before
+      // draft preparation, and use the same synthetic token on every CP rank.
+      compute_stream_->synchronize();
+      constexpr int32_t kGraphWarmupTokenId = 1;
+      const auto& sampled = output.sample_output.next_tokens;
+      warmup_tokens_host =
+          torch::full(sampled.sizes(),
+                      kGraphWarmupTokenId,
+                      torch::dtype(torch::kInt).device(torch::kCPU));
+      output.sample_output.next_tokens =
+          torch::full_like(sampled, kGraphWarmupTokenId);
+    }
+#endif
+    if (!warmup_tokens_host.defined() &&
+        should_broadcast_spec_tokens(
             parallel_args_,
             get_optimization_config().enable_spec_token_broadcast,
             input.sampling_params.all_greedy_sample)) {
-      broadcast_spec_tokens(output.sample_output.next_tokens, parallel_args_);
+#if defined(USE_MUSA) && (MUSA_VERSION == 40308 || MUSA_VERSION == 40310)
+      auto& sampled = output.sample_output.next_tokens;
+      auto* tp_group = parallel_args_.tp_group_;
+      auto* cp_group = parallel_args_.cp_group_;
+      const bool has_tp_peer = parallel_args_.tp_size() == 2 &&
+                               tp_group != nullptr &&
+                               tp_group->world_size() == 2;
+      // Use host stores in the same TP-then-CP order as device consensus.
+      if ((parallel_args_.tp_size() == 1 || has_tp_peer) &&
+          parallel_args_.cp_size() == 2 && cp_group != nullptr &&
+          cp_group != tp_group && sampled.defined() && sampled.numel() > 0) {
+        constexpr int32_t root_rank = 0;
+        const bool is_tp_root = !has_tp_peer || tp_group->rank() == root_rank;
+        const bool is_cp_root = cp_group->rank() == root_rank;
+        sampled_tokens_host = is_tp_root
+                                  ? speculative::copy_prefill_metadata_to_cpu(
+                                        sampled, sampled.scalar_type())
+                                  : torch::empty(sampled.sizes(),
+                                                 sampled.options()
+                                                     .device(torch::kCPU)
+                                                     .pinned_memory(true));
+        if (has_tp_peer) {
+          musa_broadcast_host_metadata(
+              tp_group, sampled_tokens_host, root_rank);
+        }
+        musa_broadcast_host_metadata(cp_group, sampled_tokens_host, root_rank);
+        if (!is_tp_root || !is_cp_root) {
+          sampled.copy_(sampled_tokens_host, /*non_blocking=*/true);
+        }
+        LOG_FIRST_N(INFO, 1)
+            << "MUSA 4.3 MTP CP2 sampled-token host broadcast, tp_size="
+            << parallel_args_.tp_size();
+      } else
+#endif
+      {
+        broadcast_spec_tokens(output.sample_output.next_tokens, parallel_args_);
+      }
     }
     if (embeddings.defined()) {
       prefill_input.input_params.embedding.input_embedding =
@@ -1878,14 +1925,23 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
       prefill_input.input_params.pcp_input_is_sharded = true;
     }
     if (output.sample_output.next_tokens.defined()) {
-      replace_host_token_placeholders(prefill_input,
-                                      -1,
-                                      output.sample_output.next_tokens,
-                                      prefill_input.token_ids.options());
+      const auto& sampled = output.sample_output.next_tokens;
+      if (!sampled_tokens_host.defined()) {
+        sampled_tokens_host =
+            warmup_tokens_host.defined()
+                ? warmup_tokens_host
+                : speculative::copy_prefill_metadata_to_cpu(
+                      sampled, sampled.scalar_type());
+      }
+      replace_host_token_placeholders(prefill_input, -1, sampled_tokens_host);
     }
-    if (embeddings.defined() || output.sample_output.next_tokens.defined()) {
-      record_current_metadata_ready_event(prefill_input, *compute_stream_);
-    }
+    // Send the final token IDs only once. The pinned CPU tensor must remain
+    // unchanged while the asynchronous H2D copy is in flight.
+    prefill_input.token_ids = safe_to(prefill_input.token_ids_host,
+                                      prefill_input.positions.options(),
+                                      /*non_blocking=*/true);
+    prefill_input.device_tensors_ready = true;
+    record_metadata_ready_event(*compute_stream_, prefill_input);
   }
   if (profile_prefill) {
     LOG(INFO) << "[MTP_PREFILL_PROFILE] prep_draft_input_ms="
@@ -1915,7 +1971,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
       embedding_cache_->write_prefill_target_context(
           input.input_params.embedding.embedding_ids,
           input.input_params.embedding.request_ids,
-          output.sample_output.next_tokens,
+          sampled_tokens_host,
           target_hidden,
           input.sampling_params.selected_token_idxes,
           input.positions);
@@ -1973,7 +2029,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     embedding_cache_->write_prefill_target_context(
         input.input_params.embedding.embedding_ids,
         input.input_params.embedding.request_ids,
-        output.sample_output.next_tokens,
+        sampled_tokens_host,
         target_hidden,
         input.sampling_params.selected_token_idxes,
         input.positions);
@@ -2045,10 +2101,7 @@ void MTPWorkerImpl::prepare_prefill_inputs(const ForwardInput& input,
   prefill_input.device_tensors_ready = false;
   prefill_input.token_ids_host =
       specBuilder::make_cpu_int_tensor(new_token_ids);
-  prefill_input.token_ids = safe_to(prefill_input.token_ids_host,
-                                    prefill_input.positions.options(),
-                                    /*non_blocking=*/true);
-  prefill_input.device_tensors_ready = true;
+  // The compute stream fills the sampled-token placeholders before H2D.
   record_metadata_ready_event(*prepare_stream_, prefill_input);
 }
 

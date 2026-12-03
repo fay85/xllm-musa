@@ -21,6 +21,10 @@ limitations under the License.
 
 namespace xllm::speculative {
 
+// Read metadata produced on the current device stream before using it on CPU.
+torch::Tensor copy_prefill_metadata_to_cpu(const torch::Tensor& tensor,
+                                           torch::ScalarType dtype);
+
 // Map [batch, width] positions through the first batch rows of the page table.
 // Returns flattened int32 slots without reading device metadata on the host.
 torch::Tensor map_positions_to_cache_slots(const torch::Tensor& block_tables,

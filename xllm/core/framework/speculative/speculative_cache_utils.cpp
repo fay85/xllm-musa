@@ -17,7 +17,45 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#if defined(USE_MUSA)
+#include <musa.h>
+
+#if (MUSA_VERSION == 40308 || MUSA_VERSION == 40310)
+#include <torch_musa/csrc/core/MUSAGuard.h>
+#endif
+#endif
+
 namespace xllm::speculative {
+
+torch::Tensor copy_prefill_metadata_to_cpu(const torch::Tensor& tensor,
+                                           torch::ScalarType dtype) {
+#if defined(USE_MUSA) && \
+    (MUSA_VERSION == 40308 || MUSA_VERSION == 40310)
+  if (tensor.device().is_privateuseone() && tensor.numel() > 0) {
+    // MUSA 4.3 can stall on a pageable D2H immediately after a CP
+    // collective. Use a pinned destination and preserve the current stream's
+    // ordering with the broadcast and any device-side index selection.
+    const c10::musa::MUSAGuard device_guard(tensor.device());
+    const auto source = tensor.contiguous();
+    auto host = torch::empty(
+        source.sizes(), source.options().device(torch::kCPU).pinned_memory(true));
+    const auto stream = c10::musa::getCurrentMUSAStream(tensor.get_device());
+    auto status = musaMemcpyAsync(host.data_ptr(),
+                                  source.const_data_ptr(),
+                                  source.nbytes(),
+                                  musaMemcpyDeviceToHost,
+                                  stream.stream());
+    CHECK_EQ(status, musaSuccess)
+        << "MTP prefill metadata D2H failed: " << musaGetErrorString(status);
+    status = musaStreamSynchronize(stream.stream());
+    CHECK_EQ(status, musaSuccess)
+        << "MTP prefill metadata stream failed: " << musaGetErrorString(status);
+    return host.to(dtype);
+  }
+#endif
+  return tensor.to(torch::TensorOptions().dtype(dtype).device(torch::kCPU))
+      .contiguous();
+}
 
 torch::Tensor map_positions_to_cache_slots(const torch::Tensor& block_tables,
                                            const torch::Tensor& positions,

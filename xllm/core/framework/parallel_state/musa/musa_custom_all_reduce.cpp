@@ -325,6 +325,55 @@ void MusaCustomAllReduce::long_prefill_host_barrier() {
   }
 }
 
+
+void MusaCustomAllReduce::broadcast_host_metadata(torch::Tensor& tensor,
+                                                 int32_t root_rank) {
+  CHECK(store_ != nullptr);
+  CHECK(tensor.device().is_cpu() && tensor.is_contiguous());
+  CHECK_GE(root_rank, 0);
+  CHECK_LT(root_rank, world_size_);
+  constexpr auto timeout = std::chrono::seconds(30);
+
+  uint64_t sequence;
+  {
+    std::lock_guard<std::mutex> lock(g_custom_allreduce_instances_mutex);
+    sequence = ++host_metadata_sequence_;
+  }
+  const std::string prefix = "xllm_host_metadata/" + group_name_ + "/" +
+                             std::to_string(sequence) + "/";
+  const std::string payload_key = prefix + "data";
+  if (rank_ != root_rank) {
+    store_->wait({payload_key}, timeout);
+    const auto payload = store_->get(payload_key);
+    CHECK_EQ(payload.size(), tensor.nbytes()) << "CP token count mismatch";
+    std::memcpy(tensor.data_ptr(), payload.data(), payload.size());
+    store_->set(prefix + std::to_string(rank_), std::vector<uint8_t>{1});
+    return;
+  }
+
+  const auto* bytes = static_cast<const uint8_t*>(tensor.const_data_ptr());
+  store_->set(payload_key, std::vector<uint8_t>(bytes, bytes + tensor.nbytes()));
+  std::vector<std::string> acknowledgements;
+  for (int32_t rank = 0; rank < world_size_; ++rank) {
+    if (rank != root_rank) {
+      acknowledgements.emplace_back(prefix + std::to_string(rank));
+    }
+  }
+  store_->wait(acknowledgements, timeout);
+  for (const auto& key : acknowledgements) {
+    store_->deleteKey(key);
+  }
+  store_->deleteKey(payload_key);
+}
+
+void musa_broadcast_host_metadata(ProcessGroup* process_group,
+                                  torch::Tensor& tensor,
+                                  int32_t root_rank) {
+  auto* musa_group = dynamic_cast<ProcessGroupImpl*>(process_group);
+  CHECK(musa_group != nullptr) << "Host metadata broadcast requires a MUSA group";
+  musa_group->broadcast_host_metadata(tensor, root_rank);
+}
+
 void musa_long_prefill_host_barrier(ProcessGroup* process_group) {
   auto* musa_group = dynamic_cast<ProcessGroupImpl*>(process_group);
   CHECK(musa_group != nullptr)

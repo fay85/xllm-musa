@@ -22,6 +22,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/speculative/speculative_cache_utils.h"
 #include "util/tensor_helper.h"
 #include "util/utils.h"
 
@@ -86,11 +87,12 @@ void EmbeddingCache::write_prefill_target_context(
           selected_positions.index_select(/*dim=*/1, position_idxes);
     }
     CHECK_EQ(selected_positions.size(1), static_cast<int64_t>(ids.size()));
-    selected_positions = selected_positions.to(
-        torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
+    selected_positions = speculative::copy_prefill_metadata_to_cpu(
+        selected_positions, torch::kInt32);
   }
 
-  torch::Tensor next_tokens_cpu = to_cpu_int64_contiguous(next_tokens);
+  torch::Tensor next_tokens_cpu =
+      speculative::copy_prefill_metadata_to_cpu(next_tokens, torch::kInt64);
   const int64_t* next_tokens_data = next_tokens_cpu.const_data_ptr<int64_t>();
   const int32_t num_ids = static_cast<int32_t>(ids.size());
   for (int32_t i = 0; i < num_ids; ++i) {
