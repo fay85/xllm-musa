@@ -3014,6 +3014,11 @@ bool MusaGraph::capture(CausalLM* model,
         xllm::kernel::musa::begin_ffi_alloc_replay(&recorded_ffi_allocs_);
         ffi_alloc_replay_active = true;
       }
+      // Enable pre-registered IPC only while recording a target verify graph.
+      const ScopedMusaVerifyGraphCustomAllReduce verify_graph_custom_ar(
+          !is_piecewise_ && params.is_spec_verify &&
+          params.gdn_mtp_verify_cache != nullptr &&
+          params.gdn_mtp_verify_cache->enabled);
       // Execute forward pass; the MUSA graph captures this work.
       auto forward_result = model->forward(
           persistent_param_.persistent_tokens(padded_num_tokens_),

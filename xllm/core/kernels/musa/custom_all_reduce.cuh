@@ -267,6 +267,7 @@ class CustomAllreduce {
                  T* input,
                  T* output,
                  int size,
+                 bool defer_graph_registration,
                  int threads = 512,
                  int block_limit = defaultBlockLimit) {
     auto d = packed_t<T>::P::size;
@@ -281,9 +282,7 @@ class CustomAllreduce {
                                std::to_string(block_limit));
 
     RankData* ptrs;
-    cudaStreamCaptureStatus status;
-    CUDACHECK(cudaStreamIsCapturing(stream, &status));
-    if (status == cudaStreamCaptureStatusActive) {
+    if (defer_graph_registration) {
       ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input);
     } else {

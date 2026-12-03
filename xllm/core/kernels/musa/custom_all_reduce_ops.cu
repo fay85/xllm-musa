@@ -103,7 +103,8 @@ void all_reduce(int64_t handle,
                 torch::Tensor& input,
                 torch::Tensor& output,
                 int64_t registered_buffer,
-                int64_t registered_buffer_size) {
+                int64_t registered_buffer_size,
+                bool pre_registered_graph_buffer) {
   auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
   const c10::cuda::CUDAGuard guard(input.device());
   const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -114,7 +115,10 @@ void all_reduce(int64_t handle,
   cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
   CUDACHECK(cudaStreamIsCapturing(stream, &capture_status));
   const bool graph_capture = capture_status == cudaStreamCaptureStatusActive;
-  if (buffer != nullptr && !graph_capture) {
+  const bool defer_graph_registration =
+      graph_capture && !pre_registered_graph_buffer;
+  TORCH_CHECK(!pre_registered_graph_buffer || buffer != nullptr);
+  if (buffer != nullptr && !defer_graph_registration) {
     TORCH_CHECK(input_bytes <= registered_buffer_size);
     CUDACHECK(cudaMemcpyAsync(buffer,
                               input.data_ptr(),
@@ -124,30 +128,32 @@ void all_reduce(int64_t handle,
   } else if (buffer == nullptr) {
     buffer = input.data_ptr();
   }
-  // During graph capture, register and reduce the real graph input directly.
-  // The graph-buffer exchange resolves its peer IPC addresses after capture, so
-  // staging the input would only add a device-to-device copy node.
-  void* collective_input = graph_capture ? input.data_ptr() : buffer;
+  // Deferred registration uses the original graph input. The pre-registered
+  // path instead captures the staging copy followed by the collective.
+  void* collective_input = defer_graph_registration ? input.data_ptr() : buffer;
   const int32_t numel = static_cast<int32_t>(output.numel());
   switch (output.scalar_type()) {
     case at::kFloat:
       collective->allreduce<float>(stream,
                                    reinterpret_cast<float*>(collective_input),
                                    output.data_ptr<float>(),
-                                   numel);
+                                   numel,
+                                   defer_graph_registration);
       break;
     case at::kHalf:
       collective->allreduce<half>(stream,
                                   reinterpret_cast<half*>(collective_input),
                                   reinterpret_cast<half*>(output.data_ptr()),
-                                  numel);
+                                  numel,
+                                  defer_graph_registration);
       break;
     case at::kBFloat16:
       collective->allreduce<nv_bfloat16>(
           stream,
           reinterpret_cast<nv_bfloat16*>(collective_input),
           reinterpret_cast<nv_bfloat16*>(output.data_ptr()),
-          numel);
+          numel,
+          defer_graph_registration);
       break;
     default:
       TORCH_CHECK(false, "custom all-reduce dtype is not supported");
@@ -194,7 +200,7 @@ TORCH_LIBRARY(_C_custom_ar, m) {
       "int rank, bool fully_connected) -> int");
   m.def(
       "all_reduce(int fa, Tensor inp, Tensor! out, int reg_buffer, "
-      "int reg_buffer_sz_bytes) -> ()");
+      "int reg_buffer_sz_bytes, bool pre_registered_graph_buffer=False) -> ()");
   m.def("dispose(int fa) -> ()");
   m.def("meta_size() -> int");
   m.def("register_buffer(int fa, int[] ipc_tensors) -> ()");
