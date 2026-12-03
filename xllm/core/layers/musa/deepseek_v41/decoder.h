@@ -254,6 +254,67 @@ class DeepseekV41Decoder final {
     return {ffn_hc_.combine(ffn_output, residual, ffn_post, ffn_comb), ffn_pre};
   }
 
+  // Round 27 (port of sglang #42901 write_tail_source_kv): run only this
+  // source layer's compressor publication over every row, before the late
+  // tail switch. The layer's own pass inside the tail then skips its
+  // compressor; late layers keep reading the full-row compressed KV.
+  // `hidden` holds every row, or this rank's slice when `rows_partitioned`
+  // mirrors the early residual partition.
+  void write_tail_source_kv(
+      const torch::Tensor& hidden,
+      const torch::Tensor& carried_pre,
+      const torch::Tensor& positions,
+      const torch::Tensor& rope_table,
+      const DeepseekV41AttentionCache& cache,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& key_table,
+      const torch::Tensor& index_table,
+      int64_t context_length,
+      DeepseekV41AttentionRuntime& shared,
+      const std::optional<torch::Tensor>& engram_embedding,
+      const std::optional<torch::Tensor>& engram_mask,
+      bool rows_partitioned) {
+    CHECK(config_.attention.mode == DeepseekV41AttentionMode::FULL);
+    CHECK_EQ(shared.decode_capacity, 0);
+    const int64_t total = positions.numel();
+    torch::Tensor residual = hidden;
+    if (rows_partitioned) {
+      CHECK(prefill_query_group_ != nullptr);
+      const int64_t rows = hidden.size(0);
+      const int64_t start = prefill_query_group_->rank() * rows;
+      CHECK_EQ(rows * prefill_query_group_->world_size(), total);
+      if (engram_embedding.has_value()) {
+        std::optional<torch::Tensor> mask;
+        if (engram_mask.has_value()) {
+          mask = engram_mask->narrow(0, start, rows);
+        }
+        residual = inject_engram(hidden,
+                                 engram_embedding->narrow(0, start, rows),
+                                 mask,
+                                 /*prefill=*/true);
+      }
+    } else {
+      CHECK_EQ(hidden.size(0), total);
+      residual = inject_engram(hidden, engram_embedding, engram_mask, true);
+    }
+    const std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+        prepared = attention_hc_.prepare(residual, carried_pre);
+    const torch::Tensor normalized =
+        norm(std::get<0>(prepared), weights_.input_norm);
+    attention_.write_tail_source_kv(normalized,
+                                    positions,
+                                    rope_table,
+                                    cache,
+                                    swa_table,
+                                    key_table,
+                                    index_table,
+                                    context_length,
+                                    total,
+                                    shared,
+                                    rows_partitioned ? prefill_query_group_
+                                                     : nullptr);
+  }
+
   std::tuple<torch::Tensor, torch::Tensor> forward_batched_decode(
       const torch::Tensor& hidden,
       const torch::Tensor& carried_pre,
