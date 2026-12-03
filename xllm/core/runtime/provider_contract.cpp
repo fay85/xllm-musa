@@ -679,13 +679,18 @@ collect_native_provider_descriptor_config(
     return std::nullopt;
   }
   const DisaggPDConfig& disagg = DisaggPDConfig::get_instance();
+  const std::string transfer_mode =
+      lowercase_ascii(disagg.kv_cache_transfer_mode());
   const bool aggregated = *role == proto::ENGINE_ROLE_AGGREGATED;
   if (aggregated) {
     if (disagg.enable_disagg_pd()) {
       return std::nullopt;
     }
   } else if (!disagg.enable_disagg_pd() ||
-             disagg.kv_cache_transfer_mode() != "PUSH") {
+             (transfer_mode != "push" && transfer_mode != "pull")) {
+    // Both PULL and PUSH may publish a descriptor. The descriptor's remote-PD
+    // mode stays LAYERWISE_PUSH because that is the mode xllm-service
+    // schedules; MUSA still transfers KV on its existing PULL path.
     return std::nullopt;
   }
 
@@ -705,13 +710,22 @@ collect_native_provider_descriptor_config(
     }
     return std::nullopt;
   }
-  const uint64_t dp_cp_size = static_cast<uint64_t>(parallel.dp_size()) *
-                              static_cast<uint64_t>(parallel.cp_size());
+  const uint32_t dp = static_cast<uint32_t>(parallel.dp_size());
+  uint32_t cp = static_cast<uint32_t>(parallel.cp_size());
+  uint64_t dp_cp_size = static_cast<uint64_t>(dp) * cp;
   const uint64_t configured_device_count =
       static_cast<uint64_t>(parallel.tp_size()) * dp_cp_size;
   const size_t device_count = *role == proto::ENGINE_ROLE_AGGREGATED
                                   ? static_cast<size_t>(configured_device_count)
                                   : instance_info.cluster_ids.size();
+  // MUSA context parallelism publishes only the last CP rank. That rank holds
+  // the full KV cache, so peers see a tensor-parallel endpoint list.
+  if (!aggregated && cp > 1 && parallel.kv_split_size_effective() == 1 &&
+      device_count > 0 && device_count % dp == 0 &&
+      device_count % dp_cp_size != 0) {
+    cp = 1;
+    dp_cp_size = dp;
+  }
   if (device_count == 0 ||
       device_count > std::numeric_limits<uint32_t>::max() ||
       device_count % dp_cp_size != 0) {
@@ -721,8 +735,6 @@ collect_native_provider_descriptor_config(
     return std::nullopt;
   }
   const uint32_t tp = static_cast<uint32_t>(device_count / dp_cp_size);
-  const uint32_t dp = static_cast<uint32_t>(parallel.dp_size());
-  const uint32_t cp = static_cast<uint32_t>(parallel.cp_size());
   const int32_t kv_split_size = parallel.kv_split_size_effective();
   if (tp == 0 ||
       (!kv_split_fits_cp_topology(parallel.cp_size(), tp, kv_split_size) &&
@@ -749,8 +761,7 @@ collect_native_provider_descriptor_config(
     }
     return std::nullopt;
   }
-  const std::string connector =
-      lowercase_ascii(disagg.kv_cache_transfer_mode());
+  const std::string& connector = transfer_mode;
   const std::string runtime_version = XLLM_BUILD_VERSION;
   const std::string hardware_runtime_version =
       Platform::type_str() + ";torch=" + std::to_string(TORCH_VERSION_MAJOR) +

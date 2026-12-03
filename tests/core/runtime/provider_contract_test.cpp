@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "core/common/types.h"
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/block/block_manager_pool.h"
@@ -125,6 +127,86 @@ TEST(ProviderContractTest, RegistersActualCacheGroupsForFlatAndGroupedPools) {
     EXPECT_TRUE(
         different_descriptor->kv().transfer_compatibility_digest().empty());
   }
+}
+
+TEST(ProviderContractTest, RegistersPullDisaggPdAndMusaCpLastRank) {
+  auto& model = ModelConfig::get_instance();
+  auto& parallel = ParallelConfig::get_instance();
+  auto& disagg = DisaggPDConfig::get_instance();
+  const ModelConfig saved_model = model;
+  const ParallelConfig saved_parallel = parallel;
+  const DisaggPDConfig saved_disagg = disagg;
+  const ScopeGuard restore_config([&] {
+    model = saved_model;
+    parallel = saved_parallel;
+    disagg = saved_disagg;
+  });
+  model.backend("vlm").model_id("test-vlm-model");
+  parallel.tp_size(8).dp_size(1).cp_size(1).ep_size(1).kv_split_size(1);
+  disagg.enable_disagg_pd(true).kv_cache_transfer_mode("PULL");
+
+  const DescriptorEngine engine("deepseek_v41");
+  BlockManagerPool::Options options;
+  options.num_blocks(4)
+      .swa_block_size(128)
+      .enable_prefix_cache(false)
+      .sliding_window_size(128)
+      .swa_blocks_per_seq(2)
+      .swa_num_blocks(8)
+      .block_size(128)
+      .max_seqs_per_batch(1)
+      .max_tokens_per_batch(128)
+      .manager_types({1, 0});
+  const BlockManagerPool pool(options);
+
+  for (const std::string& role : {"PREFILL", "DECODE"}) {
+    InstanceInfo instance;
+    instance.name = role == "PREFILL" ? "127.0.0.1:25881" : "127.0.0.1:25882";
+    instance.incarnation_id = "test-incarnation-" + role;
+    instance.type = role;
+    instance.dp_size = 1;
+    instance.cluster_ids = {1, 2, 3, 4, 5, 6, 7, 8};
+
+    std::string error;
+    const auto config = collect_native_provider_descriptor_config(
+        instance, engine, pool, &error);
+    ASSERT_TRUE(config.has_value()) << role << ": " << error;
+    EXPECT_EQ(config->connector, "pull");
+    EXPECT_EQ(config->tp, 8u);
+    EXPECT_EQ(config->dp, 1u);
+    EXPECT_EQ(config->cp, 1u);
+
+    const auto descriptor = build_native_provider_descriptor(*config, &error);
+    ASSERT_TRUE(descriptor.has_value()) << role << ": " << error;
+    EXPECT_EQ(descriptor->kv().connector(), "pull");
+    EXPECT_EQ(descriptor->endpoint().data_transport(), "pull");
+    ASSERT_FALSE(descriptor->serving().execution_modes().empty());
+    EXPECT_EQ(descriptor->serving().execution_modes(0).transfer_mode(),
+              proto::TRANSFER_MODE_LAYERWISE_PUSH);
+    const auto& features = descriptor->serving().api_features();
+    const bool has_preprocess =
+        std::find(features.begin(), features.end(), "multimodal_preprocess") !=
+        features.end();
+    EXPECT_EQ(has_preprocess, role == "PREFILL");
+  }
+
+  // MUSA CP last-rank publishing: cp=4, kv_split_size=1, tp=2 -> 2 published
+  // endpoints (one per TP rank on the last CP rank).
+  parallel.tp_size(2).dp_size(1).cp_size(4).ep_size(1).kv_split_size(1);
+  InstanceInfo cp_instance;
+  cp_instance.name = "127.0.0.1:25883";
+  cp_instance.incarnation_id = "test-cp";
+  cp_instance.type = "PREFILL";
+  cp_instance.dp_size = 1;
+  cp_instance.cluster_ids = {1, 2};
+
+  std::string error;
+  const auto cp_config = collect_native_provider_descriptor_config(
+      cp_instance, engine, pool, &error);
+  ASSERT_TRUE(cp_config.has_value()) << error;
+  EXPECT_EQ(cp_config->tp, 2u);
+  EXPECT_EQ(cp_config->dp, 1u);
+  EXPECT_EQ(cp_config->cp, 1u);
 }
 
 }  // namespace
