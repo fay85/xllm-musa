@@ -1688,7 +1688,8 @@ torch::Tensor causal_conv1d_prefill(
     const std::optional<torch::Tensor>& prefix_x,
     const std::optional<torch::Tensor>& read_cache_indices,
     int32_t qk_channels,
-    bool* qk_normalized) {
+    bool* qk_normalized,
+    GdnPrefillQkv* split_qkv) {
   if (qk_normalized != nullptr) {
     *qk_normalized = false;
   }
@@ -1715,7 +1716,7 @@ torch::Tensor causal_conv1d_prefill(
     const bool use_qk =
         qk_normalized != nullptr && x.scalar_type() == torch::kBFloat16 &&
         qk_channels > 0 && qk_channels <= x.size(1) && qk_channels % 128 == 0;
-    torch::Tensor out = torch::empty({x.size(0), x.size(1)}, x.options());
+    torch::Tensor out;
     const bool applied_qk_norm =
         causal_conv1d_fwd_token_major(x,
                                       weight,
@@ -1729,7 +1730,8 @@ torch::Tensor causal_conv1d_prefill(
                                       /*pad_slot_id=*/-1,
                                       prefix_x,
                                       read_cache_indices,
-                                      use_qk ? qk_channels : 0);
+                                      use_qk ? qk_channels : 0,
+                                      split_qkv);
     if (qk_normalized != nullptr) {
       *qk_normalized = applied_qk_norm;
     }
