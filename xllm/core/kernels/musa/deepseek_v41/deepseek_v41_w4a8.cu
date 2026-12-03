@@ -1170,7 +1170,17 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
         output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
   }
   auto labels = torch::full({total}, -1, i32);
-  auto q = torch::zeros({total, width}, fp8);
+  // Round 42: the q zero-fill only ever served the alignment pad
+  // rows (labels == -1). The pack kernels write every real row,
+  // swiglu/combine skip pad rows by construction, both GEMM outputs
+  // are torch::empty, and the ragged S4FP8 mubin was bitwise-verified
+  // to have no cross-row data flow from pad rows (NaN canary, 96/0
+  // PASS — scripts/113, logs/r42_pad_semantics.txt). The fill is
+  // dead work (~66us per MoE cycle): allocate empty and skip it.
+  static const bool ragged_q_empty = util::get_bool_env(
+      "XLLM_DSV41_Q_EMPTY", true);
+  auto q = ragged_q_empty ? torch::empty({total, width}, fp8)
+                          : torch::zeros({total, width}, fp8);
   // Round 14: token-block geometry for the COMBINE (measured: the combine
   // 70.7ms -> 25.1ms per request, 2.8x). Round 18: the PACK's token-block
   // variant now resolves all routes in ONE shared barrier — the R14
@@ -1241,7 +1251,11 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
                                      directory,
                                      alignment);
   q = torch::Tensor();
-  auto activated = torch::zeros({total, inner}, fp8);
+  // Round 42: same pad-row semantics as q above — swiglu skips
+  // labels < 0 rows, and the down GEMM mubin is pad-safe by the
+  // same 96/0 verification.
+  auto activated = ragged_q_empty ? torch::empty({total, inner}, fp8)
+                                  : torch::zeros({total, inner}, fp8);
   ragged_swiglu_static<<<total, 256, 0, stream>>>(
       up.data_ptr<c10::BFloat16>(),
       labels.data_ptr<int32_t>(),
