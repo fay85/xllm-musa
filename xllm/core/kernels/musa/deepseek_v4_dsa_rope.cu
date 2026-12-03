@@ -20,6 +20,9 @@
 #include "core/kernels/musa/musa_kernel_utils.h"
 #include "core/kernels/musa/musa_ops_api.h"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
 namespace xllm::kernel::musa {
 namespace {
 
@@ -653,6 +656,134 @@ __global__ void __launch_bounds__(256) deepseek_v41_output_rope_vec8_kernel(
   dst[1] = out1;
 }
 
+// Round-to-nearest-even BF16 conversion through the MUSA hardware
+// intrinsic.  c10's software converter implements the identical RNE rule
+// (and the same canonical NaN encoding), so the resulting bits match for
+// every finite, infinite and NaN input.
+__device__ __forceinline__ torch::BFloat16 rope_bf16_rn(float value) {
+  return torch::BFloat16(__bfloat16_as_ushort(__float2bfloat16_rn(value)),
+                         torch::BFloat16::from_bits());
+}
+
+// Round 40 (hardware-conversion variant of the vec8 rope): the memory
+// geometry, the 32-column quantization groups, the shuffle-reduced group
+// maximum and the per-element arithmetic chain (same FP32 divide, same
+// clamp, same E4M3 round-trip, same BF16 roundings) are identical to
+// deepseek_v41_output_rope_vec8_kernel and, for the forward direction, to
+// deepseek_v41_rope_table_qdq_kernel.  Only the conversion instructions
+// differ: fp8 -> half -> float goes through the MUSA hardware converters
+// (both steps are exact, so the value is bit-identical to c10's software
+// fp8 -> float path), and float -> BF16 uses __float2bfloat16_rn.  The
+// <1, false> instantiation also covers the per-token context-key rope
+// (heads == 1), which previously always ran the one-row-per-block smem
+// kernel.
+//
+// The quantization step replicates each baseline's exact chain
+// (kSoftwareQuant): the output rope's warp/vec8 baseline quantizes through
+// scaled_fp8_conversion (hardware __musa_cvt_float_to_fp8, clamp nested as
+// fmaxf(-max, fminf(v, max))), while the key rope's smem baseline uses the
+// literal fminf(448, fmaxf(-448, v / scale)) clamp and the c10 software
+// f32 -> E4M3 constructor.  The two forms even differ on NaN inputs
+// (software chain clamps to -448, hardware chain to +448), so each
+// instantiation must keep its own baseline's form exactly.
+template <typename Position, int32_t kHeadsT, bool kInverseT,
+          bool kSoftwareQuant>
+__global__ void __launch_bounds__(256) deepseek_v41_output_rope_vec8v2_kernel(
+    const torch::BFloat16* __restrict__ input,
+    const Position* __restrict__ positions,
+    const float* __restrict__ table,
+    torch::BFloat16* __restrict__ output,
+    int64_t table_rows,
+    int64_t total_rows) {
+  constexpr int32_t kHidden = 512;
+  constexpr int32_t kRotary = 64;
+  constexpr uint32_t kFullWarp = 0xffffffffu;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  if (row >= total_rows) {
+    return;
+  }
+  const int32_t lane = threadIdx.x & 31;
+  const int64_t position = static_cast<int64_t>(positions[row / kHeadsT]);
+  CUDA_KERNEL_ASSERT(position >= 0 && position < table_rows);
+  const float* values = table + position * kRotary;
+  const torch::BFloat16* input_row = input + row * kHidden;
+  torch::BFloat16* output_row = output + row * kHidden;
+  const bool rotary_lane = lane >= (kHidden - kRotary) / 16;
+  const int32_t rotary_pair_base =
+      rotary_lane ? (lane * 16 - (kHidden - kRotary)) / 2 : 0;
+  float vals[16];
+  {
+    torch::BFloat16 elems[16];
+    const uint4* src = reinterpret_cast<const uint4*>(input_row + lane * 16);
+    uint4 raw0 = src[0];
+    uint4 raw1 = src[1];
+    memcpy(elems, &raw0, sizeof(uint4));
+    memcpy(elems + 8, &raw1, sizeof(uint4));
+#pragma unroll
+    for (int32_t i = 0; i < 16; ++i) {
+      vals[i] = static_cast<float>(elems[i]);
+    }
+  }
+  if (rotary_lane) {
+#pragma unroll
+    for (int32_t i = 0; i < 16; i += 2) {
+      const int32_t pair = rotary_pair_base + (i >> 1);
+      const float x = vals[i];
+      const float y = vals[i + 1];
+      const float c = values[pair];
+      const float s = kInverseT ? -values[kRotary / 2 + pair]
+                                : values[kRotary / 2 + pair];
+      const torch::BFloat16 even_value = rope_bf16_rn(x * c - y * s);
+      const torch::BFloat16 odd_value = rope_bf16_rn(y * c + x * s);
+      vals[i] = static_cast<float>(even_value);
+      vals[i + 1] = static_cast<float>(odd_value);
+    }
+  }
+  float maximum = fabsf(vals[0]);
+#pragma unroll
+  for (int32_t i = 1; i < 16; ++i) {
+    maximum = fmaxf(maximum, fabsf(vals[i]));
+  }
+  maximum = fmaxf(maximum, __shfl_xor_sync(kFullWarp, maximum, 1));
+  const float raw_scale = fmaxf(maximum, 1.0e-4f) * (1.0f / 448.0f);
+  const uint32_t bits = __float_as_uint(raw_scale);
+  const int32_t exponent = static_cast<int32_t>((bits >> 23) & 255u) - 127 +
+                           ((bits & 0x7fffffu) != 0);
+  const float scale = ldexpf(1.0f, exponent);
+  torch::BFloat16 out_elems[16];
+#pragma unroll
+  for (int32_t i = 0; i < 16; ++i) {
+    torch::Float8_e4m3fn quantized;
+    if constexpr (kSoftwareQuant) {
+      // Verbatim smem-kernel chain: literal clamp + c10 software f32->E4M3.
+      const float clamped =
+          fminf(448.0f, fmaxf(-448.0f, vals[i] / scale));
+      quantized = static_cast<torch::Float8_e4m3fn>(clamped);
+    } else {
+      // Warp/vec8 baseline chain: hardware converter via
+      // scaled_fp8_conversion.
+      quantized =
+          scaled_fp8_conversion<false, torch::Float8_e4m3fn>(vals[i], scale);
+    }
+    // fp8 -> half -> float through hardware is exact for every E4M3FN bit
+    // pattern (all values are representable in FP16/FP32), so it is
+    // bit-identical to both baselines' software fp8 -> float path.
+    const __half_raw dequant_raw =
+        __musa_cvt_fp8_to_halfraw(quantized.x, __MT_E4M3);
+    const float dequantized =
+        __half2float(*reinterpret_cast<const __half*>(&dequant_raw));
+    out_elems[i] = rope_bf16_rn(dequantized * scale);
+  }
+  uint4 out0;
+  uint4 out1;
+  memcpy(&out0, out_elems, sizeof(uint4));
+  memcpy(&out1, out_elems + 8, sizeof(uint4));
+  uint4* dst = reinterpret_cast<uint4*>(output_row + lane * 16);
+  dst[0] = out0;
+  dst[1] = out1;
+}
+
 template <typename Position>
 void launch_deepseek_v41_rope_table_qdq(const torch::Tensor& input,
                                         const torch::Tensor& positions,
@@ -670,11 +801,37 @@ void launch_deepseek_v41_rope_table_qdq(const torch::Tensor& input,
     if (env == nullptr) return true;
     return !(env[0] == '0' && env[1] == '\0');
   }();
+  static const bool vec8_v2 = []() {
+    const char* env = std::getenv("XLLM_DSV41_PREFILL_OUTPUT_ROPE_V2");
+    if (env == nullptr) return true;
+    return !(env[0] == '0' && env[1] == '\0');
+  }();
+  static const bool key_vec8 = []() {
+    const char* env = std::getenv("XLLM_DSV41_KEY_ROPE_VEC8");
+    if (env == nullptr) return true;
+    return !(env[0] == '0' && env[1] == '\0');
+  }();
   const bool vec8_aligned =
       (reinterpret_cast<uintptr_t>(input.data_ptr()) & 0xF) == 0 &&
       (reinterpret_cast<uintptr_t>(output.data_ptr()) & 0xF) == 0;
   if (inverse && heads == 64 && table.size(1) == 64 && input.size(0) >= 6 &&
       input.size(0) <= 16384) {
+    if (vec8 && vec8_aligned && vec8_v2) {
+      deepseek_v41_output_rope_vec8v2_kernel<Position, 64, true, false>
+          <<<static_cast<uint32_t>((input.size(0) * heads + 7) / 8),
+             256,
+             0,
+             current_musa_stream(input.device())>>>(
+              input.data_ptr<torch::BFloat16>(),
+              positions.data_ptr<Position>(),
+              table.data_ptr<float>(),
+              output.data_ptr<torch::BFloat16>(),
+              table.size(0),
+              input.size(0) * heads);
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_OUTPUT_ROPE_VEC8_V2 rows="
+                           << input.size(0) << " heads=" << heads;
+      return;
+    }
     if (vec8 && vec8_aligned) {
       deepseek_v41_output_rope_vec8_kernel<Position>
           <<<static_cast<uint32_t>(input.size(0) * heads / 8),
@@ -705,6 +862,22 @@ void launch_deepseek_v41_rope_table_qdq(const torch::Tensor& input,
                            << input.size(0) << " heads=" << heads;
       return;
     }
+  }
+  if (!inverse && heads == 1 && table.size(1) == 64 && input.size(0) >= 6 &&
+      input.size(0) <= 16384 && key_vec8 && vec8_aligned) {
+    deepseek_v41_output_rope_vec8v2_kernel<Position, 1, false, true>
+        <<<static_cast<uint32_t>((input.size(0) * heads + 7) / 8),
+           256,
+           0,
+           current_musa_stream(input.device())>>>(
+            input.data_ptr<torch::BFloat16>(),
+            positions.data_ptr<Position>(),
+            table.data_ptr<float>(),
+            output.data_ptr<torch::BFloat16>(),
+            table.size(0),
+            input.size(0) * heads);
+    LOG_FIRST_N(INFO, 4) << "V41_KEY_ROPE_VEC8_V2 rows=" << input.size(0);
+    return;
   }
   deepseek_v41_rope_table_qdq_kernel<Position>
       <<<static_cast<uint32_t>(input.size(0) * heads),
