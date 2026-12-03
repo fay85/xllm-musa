@@ -3007,7 +3007,7 @@ bool MusaGraph::capture(CausalLM* model,
           graph_.enable_debug_mode();
         }
         graph_.capture_begin(
-            pool, musaStreamCaptureModeThreadLocal, pool_ptr != nullptr);
+            pool, musaStreamCaptureModeRelaxed, pool_ptr != nullptr);
       }
 
       if (!is_piecewise_) {
