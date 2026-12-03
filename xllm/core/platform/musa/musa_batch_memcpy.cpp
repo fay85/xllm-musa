@@ -212,6 +212,9 @@ bool MUSABatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
   musaStream_t musa_stream = nullptr;
   bool stream_has_submitted_work = false;
   const bool h2d = direction == Direction::H2D;
+  // Hoisted so the catch path reports the same count as the in-try exits;
+  // zero-byte entries are filtered below, so this is an upper bound first.
+  size_t descriptor_count = src_tensors.size();
   try {
     if (!valid_inputs(src_tensors, dst_tensors, stream, direction)) {
       return false;
@@ -239,7 +242,7 @@ bool MUSABatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
       return true;
     }
 
-    const size_t count = byte_counts.size();
+    descriptor_count = byte_counts.size();
     musaMemcpyAttributes attr{};
     attr.srcAccessOrder = musaMemcpySrcAccessOrderStream;
     attr.srcLocHint.type =
@@ -253,8 +256,10 @@ bool MUSABatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
 
     const c10::StreamGuard guard = stream->set_stream_guard();
     musa_stream = stream->get_stream()->stream();
-    for (size_t offset = 0; offset < count; offset += kMaxBatchCopyCount) {
-      const size_t chunk = std::min(kMaxBatchCopyCount, count - offset);
+    for (size_t offset = 0; offset < descriptor_count;
+         offset += kMaxBatchCopyCount) {
+      const size_t chunk =
+          std::min(kMaxBatchCopyCount, descriptor_count - offset);
       size_t fail_index = std::numeric_limits<size_t>::max();
       const musaError_t submit_result =
           musaMemcpyBatchAsync(dst_addrs.data() + offset,
@@ -279,7 +284,8 @@ bool MUSABatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
                    << ", fail_index=" << fail_index_text
                    << ", result=" << static_cast<int32_t>(submit_result)
                    << ", error=" << musaGetErrorString(submit_result);
-        drain_stream_after_failure(musa_stream, direction_name(h2d), count);
+        drain_stream_after_failure(
+            musa_stream, direction_name(h2d), descriptor_count);
         return false;
       }
       stream_has_submitted_work = true;
@@ -292,10 +298,12 @@ bool MUSABatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
     const musaError_t sync_result = musaStreamSynchronize(musa_stream);
     if (sync_result != musaSuccess) {
       LOG(ERROR) << "MUSA batch memcpy " << direction_name(h2d)
-                 << " stream sync failed: count=" << count
+                 << " stream sync failed: descriptor_count="
+                 << descriptor_count
                  << ", result=" << static_cast<int32_t>(sync_result)
                  << ", error=" << musaGetErrorString(sync_result);
-      drain_stream_after_failure(musa_stream, direction_name(h2d), count);
+      drain_stream_after_failure(
+          musa_stream, direction_name(h2d), descriptor_count);
       return false;
     }
     return true;
@@ -308,7 +316,7 @@ bool MUSABatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
   }
   if (stream_has_submitted_work) {
     drain_stream_after_failure(
-        musa_stream, direction_name(h2d), src_tensors.size());
+        musa_stream, direction_name(h2d), descriptor_count);
   }
   return false;
 }
