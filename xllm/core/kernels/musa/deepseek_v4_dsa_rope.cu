@@ -569,6 +569,90 @@ __global__ void __launch_bounds__(256) deepseek_v41_output_rope_warp_kernel(
   }
 }
 
+// Vectorized variant of the warp-local output rope: identical per-element
+// arithmetic, identical 32-column quantization groups and identical bf16
+// round-trips (bit-exact by construction), but each lane moves 16 columns
+// through two 16-byte vector loads/stores instead of one 2-byte scalar
+// access per column, and the group maximum is a per-lane register maximum
+// plus one partner shuffle instead of five shuffles per element. Eight
+// rows (one warp each) share a 256-thread block.
+template <typename Position>
+__global__ void __launch_bounds__(256) deepseek_v41_output_rope_vec8_kernel(
+    const torch::BFloat16* __restrict__ input,
+    const Position* __restrict__ positions,
+    const float* __restrict__ table,
+    torch::BFloat16* __restrict__ output,
+    int64_t table_rows) {
+  constexpr int32_t kHidden = 512;
+  constexpr int32_t kHeads = 64;
+  constexpr int32_t kRotary = 64;
+  constexpr uint32_t kFullWarp = 0xffffffffu;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  const int32_t lane = threadIdx.x & 31;
+  const int64_t position = static_cast<int64_t>(positions[row / kHeads]);
+  CUDA_KERNEL_ASSERT(position >= 0 && position < table_rows);
+  const float* values = table + position * kRotary;
+  const torch::BFloat16* input_row = input + row * kHidden;
+  torch::BFloat16* output_row = output + row * kHidden;
+  const bool rotary_lane = lane >= (kHidden - kRotary) / 16;
+  const int32_t rotary_pair_base =
+      rotary_lane ? (lane * 16 - (kHidden - kRotary)) / 2 : 0;
+  float vals[16];
+  {
+    torch::BFloat16 elems[16];
+    const uint4* src = reinterpret_cast<const uint4*>(input_row + lane * 16);
+    uint4 raw0 = src[0];
+    uint4 raw1 = src[1];
+    memcpy(elems, &raw0, sizeof(uint4));
+    memcpy(elems + 8, &raw1, sizeof(uint4));
+#pragma unroll
+    for (int32_t i = 0; i < 16; ++i) {
+      vals[i] = static_cast<float>(elems[i]);
+    }
+  }
+  if (rotary_lane) {
+#pragma unroll
+    for (int32_t i = 0; i < 16; i += 2) {
+      const int32_t pair = rotary_pair_base + (i >> 1);
+      const float x = vals[i];
+      const float y = vals[i + 1];
+      const float c = values[pair];
+      const float s = -values[kRotary / 2 + pair];
+      const auto even_value = static_cast<torch::BFloat16>(x * c - y * s);
+      const auto odd_value = static_cast<torch::BFloat16>(y * c + x * s);
+      vals[i] = static_cast<float>(even_value);
+      vals[i + 1] = static_cast<float>(odd_value);
+    }
+  }
+  float maximum = fabsf(vals[0]);
+#pragma unroll
+  for (int32_t i = 1; i < 16; ++i) {
+    maximum = fmaxf(maximum, fabsf(vals[i]));
+  }
+  maximum = fmaxf(maximum, __shfl_xor_sync(kFullWarp, maximum, 1));
+  const float raw_scale = fmaxf(maximum, 1.0e-4f) * (1.0f / 448.0f);
+  const uint32_t bits = __float_as_uint(raw_scale);
+  const int32_t exponent = static_cast<int32_t>((bits >> 23) & 255u) - 127 +
+                           ((bits & 0x7fffffu) != 0);
+  const float scale = ldexpf(1.0f, exponent);
+  torch::BFloat16 out_elems[16];
+#pragma unroll
+  for (int32_t i = 0; i < 16; ++i) {
+    const torch::Float8_e4m3fn quantized =
+        scaled_fp8_conversion<false, torch::Float8_e4m3fn>(vals[i], scale);
+    out_elems[i] =
+        static_cast<torch::BFloat16>(static_cast<float>(quantized) * scale);
+  }
+  uint4 out0;
+  uint4 out1;
+  memcpy(&out0, out_elems, sizeof(uint4));
+  memcpy(&out1, out_elems + 8, sizeof(uint4));
+  uint4* dst = reinterpret_cast<uint4*>(output_row + lane * 16);
+  dst[0] = out0;
+  dst[1] = out1;
+}
+
 template <typename Position>
 void launch_deepseek_v41_rope_table_qdq(const torch::Tensor& input,
                                         const torch::Tensor& positions,
@@ -581,21 +665,46 @@ void launch_deepseek_v41_rope_table_qdq(const torch::Tensor& input,
     if (env == nullptr) return true;
     return !(env[0] == '0' && env[1] == '\0');
   }();
+  static const bool vec8 = []() {
+    const char* env = std::getenv("XLLM_DSV41_PREFILL_OUTPUT_ROPE_VEC8");
+    if (env == nullptr) return true;
+    return !(env[0] == '0' && env[1] == '\0');
+  }();
+  const bool vec8_aligned =
+      (reinterpret_cast<uintptr_t>(input.data_ptr()) & 0xF) == 0 &&
+      (reinterpret_cast<uintptr_t>(output.data_ptr()) & 0xF) == 0;
   if (inverse && heads == 64 && table.size(1) == 64 && input.size(0) >= 6 &&
-      input.size(0) <= 16384 && warp_local) {
-    deepseek_v41_output_rope_warp_kernel<Position>
-        <<<static_cast<uint32_t>(input.size(0) * heads),
-           256,
-           0,
-           current_musa_stream(input.device())>>>(
-            input.data_ptr<torch::BFloat16>(),
-            positions.data_ptr<Position>(),
-            table.data_ptr<float>(),
-            output.data_ptr<torch::BFloat16>(),
-            table.size(0));
-    LOG_FIRST_N(INFO, 4) << "V41_PREFILL_OUTPUT_ROPE_WARP_LOCAL rows="
-                         << input.size(0) << " heads=" << heads;
-    return;
+      input.size(0) <= 16384) {
+    if (vec8 && vec8_aligned) {
+      deepseek_v41_output_rope_vec8_kernel<Position>
+          <<<static_cast<uint32_t>(input.size(0) * heads / 8),
+             256,
+             0,
+             current_musa_stream(input.device())>>>(
+              input.data_ptr<torch::BFloat16>(),
+              positions.data_ptr<Position>(),
+              table.data_ptr<float>(),
+              output.data_ptr<torch::BFloat16>(),
+              table.size(0));
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_OUTPUT_ROPE_VEC8 rows="
+                           << input.size(0) << " heads=" << heads;
+      return;
+    }
+    if (warp_local) {
+      deepseek_v41_output_rope_warp_kernel<Position>
+          <<<static_cast<uint32_t>(input.size(0) * heads),
+             256,
+             0,
+             current_musa_stream(input.device())>>>(
+              input.data_ptr<torch::BFloat16>(),
+              positions.data_ptr<Position>(),
+              table.data_ptr<float>(),
+              output.data_ptr<torch::BFloat16>(),
+              table.size(0));
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_OUTPUT_ROPE_WARP_LOCAL rows="
+                           << input.size(0) << " heads=" << heads;
+      return;
+    }
   }
   deepseek_v41_rope_table_qdq_kernel<Position>
       <<<static_cast<uint32_t>(input.size(0) * heads),
