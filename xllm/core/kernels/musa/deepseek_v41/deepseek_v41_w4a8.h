@@ -6,6 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -108,6 +109,39 @@ deepseek_v41_w4a8_dispatch_packed_fp8(const torch::Tensor& packed_global,
                                       int64_t local_experts,
                                       double static_scale);
 
+// Round 32 (sglang #45472 host-sync family): pre-launched ragged metadata
+// with an asynchronous readback of the segmented-expert row total. The
+// begin() entry launches the route-count and offset-prefix kernels plus a
+// pinned async D2H of the final offset — all strictly downstream of the
+// router ids only — so a caller can hoist it ahead of stream joins the
+// chain does not depend on (the EP all-gather join in the partitioned
+// prefill). ragged_metadata_total() then blocks the host on just the
+// copy's event (the producing chain) instead of the .item() full-stream
+// drain. Device buffers are the exact-size ragged metadata the baseline
+// already allocated; the readback is a small pinned host slot (no
+// worst-case sizing, so the Round 24 tensor-inflation failure mode cannot
+// recur). A null readback keeps the legacy .item() sync path.
+struct DeepseekV41RaggedMetadata {
+  torch::Tensor counts;   // [local_experts] i32 route counts (zeroed)
+  torch::Tensor offsets;  // [local_experts + 1] i32 aligned segment offsets
+  torch::Tensor links;    // [rows, topk] i32 route -> segment row links
+  // Opaque guard owning a pooled pinned host slot + MUSA event; released
+  // back to the pool when the last owner drops the metadata.
+  std::shared_ptr<void> readback;
+};
+
+DeepseekV41RaggedMetadata deepseek_v41_prefill_ragged_metadata_begin(
+    const torch::Tensor& ids,
+    int64_t first,
+    int64_t local_experts,
+    int64_t width,
+    int64_t inner);
+
+// Host blocks on the readback event (counts/offsets/D2H chain only), then
+// reads the pinned slot. Requires a metadata produced by begin().
+int32_t deepseek_v41_ragged_metadata_total(
+    DeepseekV41RaggedMetadata& metadata);
+
 torch::Tensor deepseek_v41_prefill_ragged_experts(
     const torch::Tensor& input,
     const torch::Tensor& ids,
@@ -121,7 +155,8 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     double activation_scale,
     double limit,
     const std::string& directory,
-    bool output_bf16 = false);
+    bool output_bf16 = false,
+    DeepseekV41RaggedMetadata* metadata = nullptr);
 
 // Bitwise-exact in-place BF16 + BF16 -> BF16 with FP32 register accumulation:
 // dst[i] = bf16(float(dst[i]) + float(addend[i])).
