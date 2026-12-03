@@ -69,7 +69,10 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
     const torch::Tensor& bias,
     int64_t topk,
     bool normalize,
-    double scale);
+    double scale,
+    const torch::Tensor& vision_bias = {},
+    const torch::Tensor& input_ids = {},
+    int64_t image_token_id = -1);
 
 bool deepseek_v4_partial_rope(const torch::Tensor& input,
                               const torch::Tensor& cos,

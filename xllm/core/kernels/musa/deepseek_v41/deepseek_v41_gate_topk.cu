@@ -63,6 +63,9 @@ __global__ void v41_gate_kernel(const float* logits,
                                 const float* bias,
                                 float* weights,
                                 int64_t* indices,
+                                const int64_t* vision_ids,
+                                const float* vision_bias,
+                                int64_t image_token_id,
                                 int64_t tokens,
                                 int32_t experts,
                                 int32_t topk,
@@ -74,7 +77,14 @@ __global__ void v41_gate_kernel(const float* logits,
   if (token >= tokens) {
     return;
   }
-  const float* row_bias = bias + (per_token_bias ? token * experts : 0);
+  // Round 30: with vision_ids the modality bias row is selected in-kernel
+  // (the branch is warp-uniform: one warp owns one token), replacing the
+  // materialized [rows, experts] where(eq(...)) plane. The same fp32 rows
+  // are selected, so the fused scores are bit-identical.
+  const float* row_bias =
+      vision_ids != nullptr
+          ? (vision_ids[token] == image_token_id ? vision_bias : bias)
+          : bias + (per_token_bias ? token * experts : 0);
   float scores[Slots];
   bool eligible[Slots];
 #pragma unroll
@@ -317,7 +327,10 @@ void launch_gate(const torch::Tensor& logits,
                  torch::Tensor& indices,
                  int64_t topk,
                  bool normalize,
-                 double scale) {
+                 double scale,
+                 const int64_t* vision_ids,
+                 const float* vision_bias,
+                 int64_t image_token_id) {
   const dim3 grid(static_cast<uint32_t>((logits.size(0) + 3) / 4));
   const dim3 block(32, 4);
   v41_gate_kernel<Slots>
@@ -326,6 +339,9 @@ void launch_gate(const torch::Tensor& logits,
           bias.data_ptr<float>(),
           weights.data_ptr<float>(),
           indices.data_ptr<int64_t>(),
+          vision_ids,
+          vision_bias,
+          image_token_id,
           logits.size(0),
           static_cast<int32_t>(logits.size(1)),
           static_cast<int32_t>(topk),
@@ -341,7 +357,10 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
     const torch::Tensor& bias,
     int64_t topk,
     bool normalize,
-    double scale) {
+    double scale,
+    const torch::Tensor& vision_bias,
+    const torch::Tensor& input_ids,
+    int64_t image_token_id) {
   CHECK(logits.defined() && bias.defined());
   CHECK(logits.device().type() == torch::kPrivateUse1);
   CHECK_EQ(logits.device(), bias.device());
@@ -373,16 +392,46 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
       block_gate && logits.size(0) > 1 && logits.size(0) <= 48 &&
       logits.size(1) == 384 && topk == 6 &&
       util::get_bool_env("XLLM_DSV41_VERIFY_MERGE_GATE_ROUTES", false);
+  // Round 30: resolve the optional modality pair. The warp-per-token path
+  // selects the per-row bias in-kernel; the legacy small-batch dispatches
+  // keep the materialized where(eq(...)) plane. Either arm selects the
+  // same fp32 rows, so the routed output is bit-exact.
+  const bool legacy_dispatch =
+      merge_routes ||
+      (block_gate && logits.size(0) <= 48 && logits.size(1) <= 512);
+  torch::Tensor bias_arg = bias;
+  const float* vision_bias_ptr = nullptr;
+  const int64_t* vision_ids_ptr = nullptr;
+  if (vision_bias.defined() && input_ids.defined()) {
+    CHECK_EQ(vision_bias.device(), logits.device());
+    CHECK_EQ(vision_bias.scalar_type(), torch::kFloat32);
+    CHECK_EQ(input_ids.device(), logits.device());
+    CHECK_EQ(input_ids.numel(), logits.size(0));
+    torch::Tensor flat_ids = input_ids.reshape({-1});
+    if (flat_ids.scalar_type() != torch::kInt64 ||
+        !flat_ids.is_contiguous()) {
+      flat_ids = flat_ids.to(torch::kInt64).contiguous();
+    }
+    if (!legacy_dispatch && bias.dim() == 1 &&
+        vision_bias.sizes() == bias.sizes()) {
+      vision_bias_ptr = vision_bias.data_ptr<float>();
+      vision_ids_ptr = flat_ids.data_ptr<int64_t>();
+    } else {
+      CHECK_EQ(vision_bias.sizes(), bias.sizes());
+      bias_arg = torch::where(
+          flat_ids.reshape({-1, 1}).eq(image_token_id), vision_bias, bias);
+    }
+  }
   if (merge_routes) {
     v41_gate_merge_six_kernel<<<dim3(static_cast<uint32_t>(logits.size(0))),
                                 dim3(384),
                                 0,
                                 current_musa_stream(logits.device())>>>(
         logits.data_ptr<float>(),
-        bias.data_ptr<float>(),
+        bias_arg.data_ptr<float>(),
         weights.data_ptr<float>(),
         ids.data_ptr<int64_t>(),
-        bias.dim() == 2,
+        bias_arg.dim() == 2,
         normalize,
         static_cast<float>(scale));
     LOG_FIRST_N(INFO, 1) << "Native V4.1 merges six verify gate routes: rows="
@@ -393,24 +442,24 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
                                  0,
                                  current_musa_stream(logits.device())>>>(
         logits.data_ptr<float>(),
-        bias.data_ptr<float>(),
+        bias_arg.data_ptr<float>(),
         weights.data_ptr<float>(),
         ids.data_ptr<int64_t>(),
         static_cast<int32_t>(logits.size(1)),
         static_cast<int32_t>(topk),
-        bias.dim() == 2,
+        bias_arg.dim() == 2,
         normalize,
         static_cast<float>(scale));
   } else if (logits.size(1) <= 128) {
-    launch_gate<4>(logits, bias, weights, ids, topk, normalize, scale);
+    launch_gate<4>(logits, bias_arg, weights, ids, topk, normalize, scale, vision_ids_ptr, vision_bias_ptr, image_token_id);
   } else if (logits.size(1) <= 256) {
-    launch_gate<8>(logits, bias, weights, ids, topk, normalize, scale);
+    launch_gate<8>(logits, bias_arg, weights, ids, topk, normalize, scale, vision_ids_ptr, vision_bias_ptr, image_token_id);
   } else if (logits.size(1) <= 384) {
-    launch_gate<12>(logits, bias, weights, ids, topk, normalize, scale);
+    launch_gate<12>(logits, bias_arg, weights, ids, topk, normalize, scale, vision_ids_ptr, vision_bias_ptr, image_token_id);
   } else if (logits.size(1) <= 512) {
-    launch_gate<16>(logits, bias, weights, ids, topk, normalize, scale);
+    launch_gate<16>(logits, bias_arg, weights, ids, topk, normalize, scale, vision_ids_ptr, vision_bias_ptr, image_token_id);
   } else {
-    launch_gate<32>(logits, bias, weights, ids, topk, normalize, scale);
+    launch_gate<32>(logits, bias_arg, weights, ids, topk, normalize, scale, vision_ids_ptr, vision_bias_ptr, image_token_id);
   }
   check_musa_kernel_launch("deepseek_v41_gate_topk");
   return {weights, ids};
