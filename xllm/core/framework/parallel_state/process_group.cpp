@@ -211,6 +211,11 @@ c10::intrusive_ptr<c10d::Store> create_tcp_store(const std::string& host,
   tcp_options.isServer = (rank == 0);
   tcp_options.port = port;
   tcp_options.multiTenant = true;
+  // torch 2.9.0 for MUSA SDK 4.3.10 has no libuv. The header default is true.
+  if (const char* use_libuv = std::getenv("USE_LIBUV");
+      use_libuv != nullptr && std::string(use_libuv) == "0") {
+    tcp_options.useLibUV = false;
+  }
   return c10::make_intrusive<c10d::TCPStore>(host, tcp_options);
 }
 
