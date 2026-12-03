@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -90,6 +91,11 @@ class MusaCustomAllReduce {
   torch::Tensor rank_data_;
   int64_t graph_capture_generation_ = 0;
   uint64_t host_metadata_sequence_ = 0;
+
+  struct VerifyGraphBuffers;
+  std::unique_ptr<VerifyGraphBuffers> verify_graph_buffers_;
+  // Piecewise prefill capture must not share the eager or verify barriers.
+  std::unique_ptr<VerifyGraphBuffers> prefill_graph_buffers_;
 };
 
 bool musa_custom_allreduce_enabled(ProcessGroup* process_group);
@@ -115,6 +121,20 @@ class MusaTpCaptureReadLock final {
 
  private:
   std::vector<std::shared_lock<std::shared_mutex>> locks_;
+};
+
+class ScopedMusaVerifyGraphCustomAllReduce final {
+ public:
+  explicit ScopedMusaVerifyGraphCustomAllReduce(bool is_verify_graph);
+  ~ScopedMusaVerifyGraphCustomAllReduce();
+
+  ScopedMusaVerifyGraphCustomAllReduce(
+      const ScopedMusaVerifyGraphCustomAllReduce&) = delete;
+  ScopedMusaVerifyGraphCustomAllReduce& operator=(
+      const ScopedMusaVerifyGraphCustomAllReduce&) = delete;
+
+ private:
+  const bool previous_;
 };
 
 void finalize_musa_custom_allreduce_graphs();

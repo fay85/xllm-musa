@@ -44,6 +44,8 @@ std::mutex g_custom_allreduce_instances_mutex;
 std::mutex g_custom_allreduce_algorithm_mutex;
 std::unordered_set<MusaCustomAllReduce*> g_custom_allreduce_instances;
 std::unordered_map<MusaCustomAllReduce*, uint64_t> g_long_prefill_generations;
+thread_local bool g_capturing_verify_graph = false;
+constexpr int32_t kVerifyGraphTpSize = 4;
 
 int64_t op_meta_size() {
   static auto op = c10::Dispatcher::singleton()
@@ -100,17 +102,22 @@ void op_all_reduce(int64_t custom_ar_handle,
                    torch::Tensor& input,
                    torch::Tensor& output,
                    int64_t registered_buffer,
-                   int64_t registered_buffer_size) {
-  static auto op =
-      c10::Dispatcher::singleton()
-          .findSchemaOrThrow("_C_custom_ar::all_reduce", "")
-          .typed<void(
-              int64_t, torch::Tensor&, torch::Tensor&, int64_t, int64_t)>();
+                   int64_t registered_buffer_size,
+                   bool pre_registered_graph_buffer = false) {
+  static auto op = c10::Dispatcher::singleton()
+                       .findSchemaOrThrow("_C_custom_ar::all_reduce", "")
+                       .typed<void(int64_t,
+                                   torch::Tensor&,
+                                   torch::Tensor&,
+                                   int64_t,
+                                   int64_t,
+                                   bool)>();
   op.call(custom_ar_handle,
           input,
           output,
           registered_buffer,
-          registered_buffer_size);
+          registered_buffer_size,
+          pre_registered_graph_buffer);
 }
 
 void op_dispose(int64_t custom_ar_handle) {
@@ -214,6 +221,23 @@ std::optional<torch::Tensor> musa_allreduce_tp_custom(
   return musa_process_group->allreduce_tp_custom(input);
 }
 
+ScopedMusaVerifyGraphCustomAllReduce::ScopedMusaVerifyGraphCustomAllReduce(
+    bool is_verify_graph)
+    : previous_(g_capturing_verify_graph) {
+  g_capturing_verify_graph = is_verify_graph;
+}
+
+ScopedMusaVerifyGraphCustomAllReduce::~ScopedMusaVerifyGraphCustomAllReduce() {
+  g_capturing_verify_graph = previous_;
+}
+
+struct MusaCustomAllReduce::VerifyGraphBuffers {
+  int64_t handle = 0;
+  std::vector<int64_t> signals;
+  std::vector<int64_t> staging;
+  torch::Tensor rank_data;
+};
+
 MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
                                          int32_t world_size,
                                          const std::string& group_name,
@@ -234,11 +258,14 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
     for (int32_t peer = 0; peer < world_size_; ++peer) {
       keys.emplace_back(prefix + std::to_string(peer));
     }
-    const uint8_t selected = enable_tp_allreduce_ ? 1 : 0;
-    store_->set(keys[rank_], std::vector<uint8_t>{selected});
+    const std::vector<uint8_t> policy{
+        static_cast<uint8_t>(enable_tp_allreduce_),
+        static_cast<uint8_t>(enable_tp_allreduce_ &&
+                             world_size_ == kVerifyGraphTpSize)};
+    store_->set(keys[rank_], policy);
     store_->wait(keys);
     for (const std::string& key : keys) {
-      CHECK(store_->get(key) == std::vector<uint8_t>{selected})
+      CHECK(store_->get(key) == policy)
           << "MUSA TP custom-allreduce policy must match on every rank";
     }
     LOG(INFO) << "[MUSA_TP_REDUCE_POLICY] group=" << group_name_
@@ -282,6 +309,24 @@ MusaCustomAllReduce::~MusaCustomAllReduce() {
     g_long_prefill_generations.erase(this);
   }
   const c10::DeviceGuard device_guard(device_);
+  for (auto* graph : {verify_graph_buffers_.get(), prefill_graph_buffers_.get()}) {
+    if (graph == nullptr) {
+      continue;
+    }
+    op_dispose(graph->handle);
+    for (const auto* buffers : {&graph->staging, &graph->signals}) {
+      for (int32_t peer = 0; peer < world_size_; ++peer) {
+        if (peer != rank_) {
+          CHECK_EQ(
+              musaIpcCloseMemHandle(reinterpret_cast<void*>((*buffers)[peer])),
+              musaSuccess);
+        }
+      }
+      op_free_shared_buffer((*buffers)[rank_]);
+    }
+  }
+  verify_graph_buffers_.reset();
+  prefill_graph_buffers_.reset();
   if (custom_ar_handle_ != 0) {
     op_dispose(custom_ar_handle_);
     custom_ar_handle_ = 0;
@@ -404,6 +449,44 @@ void MusaCustomAllReduce::init() {
       op_init_custom_ar(meta_ptrs_, rank_data_, rank_, fully_connected_);
   op_set_algorithm(custom_ar_handle_, algorithm);
   op_register_buffer(custom_ar_handle_, buffer_ptrs_);
+  if (enable_tp_allreduce_ && group_name_ == "tp_group" &&
+      world_size_ == kVerifyGraphTpSize) {
+    // Verify graphs share the target compute stream. Keep their IPC buffers
+    // and inter-rank barriers independent of the eager and draft paths.
+    auto graph = std::make_unique<VerifyGraphBuffers>();
+    graph->signals = create_shared_buffer(meta_bytes + max_size_bytes_,
+                                          "verify_graph_signals");
+    graph->staging =
+        create_shared_buffer(max_size_bytes_, "verify_graph_staging");
+    // A single rank-pointer table is shared by all verify buckets.
+    graph->rank_data = torch::empty(
+        {256}, torch::TensorOptions().dtype(torch::kUInt8).device(device_));
+    graph->handle = op_init_custom_ar(
+        graph->signals, graph->rank_data, rank_, fully_connected_);
+    op_set_algorithm(graph->handle, algorithm);
+    op_register_buffer(graph->handle, graph->staging);
+    LOG(INFO) << "[MUSA_TP4_VERIFY_GRAPH_CUSTOM_AR] registered rank=" << rank_
+              << " staging_bytes=" << max_size_bytes_;
+    verify_graph_buffers_ = std::move(graph);
+
+    // Prefill piecewise capture records the same TP reduction. Give it a
+    // second communicator so replay does not share verify or eager barriers,
+    // and so capture does not fall back to MCCL.
+    auto prefill = std::make_unique<VerifyGraphBuffers>();
+    prefill->signals = create_shared_buffer(meta_bytes + max_size_bytes_,
+                                            "prefill_graph_signals");
+    prefill->staging =
+        create_shared_buffer(max_size_bytes_, "prefill_graph_staging");
+    prefill->rank_data = torch::empty(
+        {256}, torch::TensorOptions().dtype(torch::kUInt8).device(device_));
+    prefill->handle = op_init_custom_ar(
+        prefill->signals, prefill->rank_data, rank_, fully_connected_);
+    op_set_algorithm(prefill->handle, algorithm);
+    op_register_buffer(prefill->handle, prefill->staging);
+    LOG(INFO) << "[MUSA_TP4_PREFILL_GRAPH_CUSTOM_AR] registered rank=" << rank_
+              << " staging_bytes=" << max_size_bytes_;
+    prefill_graph_buffers_ = std::move(prefill);
+  }
   enabled_ = true;
   {
     std::lock_guard<std::mutex> lock(g_custom_allreduce_instances_mutex);
@@ -490,16 +573,22 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
   if (!should_use(input)) {
     return std::nullopt;
   }
-  // MUSA runs kernels launched during stream capture. Custom all-reduce
-  // peer pointers are published only after capture ends, so the barrier
-  // spins and capture_stream.synchronize() never returns. Capture MCCL
-  // instead. Eager calls still use this kernel.
-  {
-    musaStreamCaptureStatus capture_status = musaStreamCaptureStatusNone;
-    const musaError_t capture_err = musaStreamIsCapturing(
-        c10::musa::getCurrentMUSAStream(device_.index()), &capture_status);
-    if (capture_err == musaSuccess &&
-        capture_status == musaStreamCaptureStatusActive) {
+  // MUSA executes the recorded kernels during capture. Only the verify
+  // path can use custom AR because its peer pointers are already published.
+  musaStreamCaptureStatus capture_status = musaStreamCaptureStatusNone;
+  CHECK_EQ(
+      musaStreamIsCapturing(c10::musa::getCurrentMUSAStream(device_.index()),
+                            &capture_status),
+      musaSuccess);
+  const bool capturing = capture_status == musaStreamCaptureStatusActive;
+  VerifyGraphBuffers* capture_buffers = nullptr;
+  if (capturing) {
+    if (g_capturing_verify_graph && verify_graph_buffers_ != nullptr) {
+      capture_buffers = verify_graph_buffers_.get();
+    } else {
+      capture_buffers = prefill_graph_buffers_.get();
+    }
+    if (capture_buffers == nullptr) {
       return std::nullopt;
     }
   }
@@ -511,6 +600,19 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
       output.device() != device_ || !is_weak_contiguous(output) ||
       !is_16_byte_aligned(output) || output.is_alias_of(input)) {
     return std::nullopt;
+  }
+  if (capturing) {
+    op_all_reduce(capture_buffers->handle,
+                  input,
+                  output,
+                  capture_buffers->staging[rank_],
+                  max_size_bytes_,
+                  /*pre_registered_graph_buffer=*/true);
+    LOG_FIRST_N(INFO, 1)
+        << (g_capturing_verify_graph ? "[MUSA_TP4_VERIFY_GRAPH_CUSTOM_AR] "
+                                     : "[MUSA_TP4_PREFILL_GRAPH_CUSTOM_AR] ")
+        << "capturing rank=" << rank_ << " shape=" << input.sizes();
+    return output;
   }
   const char* graph_two_shot = std::getenv("XLLM_DSV4_GRAPH_TP_BF16_TWO_SHOT");
   const bool enable_graph_two_shot = group_name_ == "tp_group" &&
