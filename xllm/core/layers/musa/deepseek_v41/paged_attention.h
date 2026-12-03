@@ -223,8 +223,16 @@ class DeepseekV41PagedAttention final {
         (static_verify || partitioned)
             ? query_positions
             : torch::arange(query.size(0), indices_options) + previous;
+    // Round 28: extend the fused picks to the non-partitioned prefill tail.
+    // positions there is arange(rows) + previous, the same per-row positions
+    // the kernel reads; the desired/relative/where chain and the compressed
+    // mapping/cat collapse into the same one launch. OFF restores the aten
+    // chain exactly; the partitioned fused path above is unaffected.
+    static const bool tail_fused =
+        util::get_bool_env("XLLM_DSV41_PREFILL_TAIL_FUSED", true);
     const bool fused_prefill_picks =
-        partitioned && !static_verify && positions.is_contiguous() &&
+        (partitioned || tail_fused) && !static_verify &&
+        positions.is_contiguous() &&
         query.size(0) > 48 && query.size(0) <= kDeepseekV41PrefillMaxRows &&
         (!compressed_picks.has_value() || compressed_picks->is_contiguous()) &&
         util::get_bool_env("XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS", true);
@@ -305,6 +313,19 @@ class DeepseekV41PagedAttention final {
     }
     if (partitioned && wide_prefill_commit_ &&
         current_kv.size(0) > kDeepseekV41PrefillTileRows) {
+      const DeepseekV41ProfileRange commit_range("V41/Attention/SWA_commit");
+      kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
+          cache_, block_table.contiguous(), previous, current_kv.contiguous());
+      return result;
+    }
+    // Round 28: the non-partitioned prefill commit covers the same
+    // sequential positions (arange + previous) the wide kernel derives in
+    // registers; physical_slots plus the latest-wins commit collapse into
+    // its two-pass ownership kernel. Tail rows stay under the tile bound so
+    // the wide partitioned path above is untouched.
+    if (!partitioned && !static_verify && wide_prefill_commit_ && tail_fused &&
+        current_kv.size(0) > 6 &&
+        current_kv.size(0) <= kDeepseekV41PrefillTileRows) {
       const DeepseekV41ProfileRange commit_range("V41/Attention/SWA_commit");
       kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
           cache_, block_table.contiguous(), previous, current_kv.contiguous());

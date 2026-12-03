@@ -121,6 +121,19 @@ struct DeepseekV41AttentionRuntime {
   torch::Tensor topk;
   int64_t candidates_layer = -1;
   std::optional<torch::Tensor> candidates;
+  // Round 28 (sglang #45752/#45791 indexer plan port): the layer loop of
+  // one forward hands every layer the same positions tensor, so
+  // floor_divide(positions + 1, ratio) is layer-invariant. Eager prefill
+  // computes it once per (positions, ratio) and every source layer reuses
+  // the tensor, including the clamped int32 copy the score kernels read.
+  // Decode and graph-captured paths keep per-call computation.
+  int64_t plan_ratio = 0;
+  int64_t plan_positions_numel = 0;
+  int64_t plan_positions_dtype = -1;
+  const void* plan_positions_ptr = nullptr;
+  torch::Tensor plan_visible;
+  torch::Tensor plan_visible_i32;
+  int64_t plan_i32_committed = -1;
 };
 
 // Complete native C1/eager attention, including Full/Reindex/Reuse/SWA,
@@ -1135,6 +1148,52 @@ class DeepseekV41Attention final {
   }
 
  private:
+  // Round 28 (sglang #45752/#45791 indexer plan port): one floor_divide per
+  // forward replaces the per-source-layer recomputation of the indexer
+  // visibility plan. The cached tensor is the identical op on the identical
+  // positions input, so every consumer sees bit-exact values. The key
+  // covers the layer-invariant positions view (data pointer, numel, dtype,
+  // ratio); a fresh runtime per forward bounds the cache lifetime.
+  const torch::Tensor& indexer_plan_visible(
+      const torch::Tensor& positions,
+      DeepseekV41AttentionRuntime& shared) const {
+    if (shared.plan_visible.defined() &&
+        shared.plan_ratio == config_.ratio &&
+        shared.plan_positions_numel == positions.numel() &&
+        shared.plan_positions_dtype ==
+            static_cast<int64_t>(positions.scalar_type()) &&
+        shared.plan_positions_ptr == positions.const_data_ptr()) {
+      return shared.plan_visible;
+    }
+    shared.plan_ratio = config_.ratio;
+    shared.plan_positions_numel = positions.numel();
+    shared.plan_positions_dtype =
+        static_cast<int64_t>(positions.scalar_type());
+    shared.plan_positions_ptr = positions.const_data_ptr();
+    shared.plan_visible = torch::floor_divide(positions + 1, config_.ratio);
+    shared.plan_visible_i32 = torch::Tensor{};
+    shared.plan_i32_committed = -1;
+    return shared.plan_visible;
+  }
+
+  // The score kernels read the clamp(0, committed) int32 view; committed is
+  // layer-invariant within one forward, so the two-op conversion also runs
+  // once per forward. Bit-exact against the per-call four-op chain.
+  const torch::Tensor& indexer_plan_visible_i32(
+      const torch::Tensor& positions,
+      int64_t committed,
+      DeepseekV41AttentionRuntime& shared) const {
+    indexer_plan_visible(positions, shared);
+    if (shared.plan_visible_i32.defined() &&
+        shared.plan_i32_committed == committed) {
+      return shared.plan_visible_i32;
+    }
+    shared.plan_visible_i32 =
+        shared.plan_visible.clamp(0, committed).to(torch::kInt32);
+    shared.plan_i32_committed = committed;
+    return shared.plan_visible_i32;
+  }
+
   void prepare_compressed_for_request(
       const torch::Tensor& hidden,
       const torch::Tensor& positions,
@@ -1358,14 +1417,29 @@ class DeepseekV41Attention final {
                   ? shared.index_read->materialize()
                   : DeepseekV41TokenCache(shared.index)
                         .gather(shared.index_table, committed, committed);
-          const torch::Tensor scores = indexer_->score(index_query,
-                                                       keys,
-                                                       head_weights,
-                                                       positions,
-                                                       committed,
-                                                       config_.ratio);
-          const torch::Tensor visible =
-              torch::floor_divide(positions + 1, config_.ratio);
+          // Round 28: eager prefill reuses the per-forward visibility plan
+          // (identical values, one computation). Decode paths and the OFF
+          // arm keep the original per-call floor_divide chain.
+          static const bool indexer_plan_fused =
+              util::get_bool_env("XLLM_DSV41_INDEXER_PLAN_FUSED", true);
+          const bool use_indexer_plan = indexer_plan_fused && !static_decode;
+          torch::Tensor visible;
+          if (use_indexer_plan) {
+            visible = indexer_plan_visible(positions, shared);
+          } else {
+            visible = torch::floor_divide(positions + 1, config_.ratio);
+          }
+          const torch::Tensor scores =
+              indexer_->score(index_query,
+                              keys,
+                              head_weights,
+                              positions,
+                              committed,
+                              config_.ratio,
+                              use_indexer_plan
+                                  ? indexer_plan_visible_i32(
+                                        positions, committed, shared)
+                                  : torch::Tensor{});
           if (config_.layer == config_.candidate_source) {
             shared.candidates =
                 indexer_->candidates(scores,
