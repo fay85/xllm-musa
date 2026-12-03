@@ -115,6 +115,11 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
     language_model_->load_model(std::move(loader));
   }
 
+  void precapture_graphs(std::vector<KVCache>& kv_caches,
+                         int32_t num_speculative_tokens) override {
+    language_model_->precapture_graphs(kv_caches, num_speculative_tokens);
+  }
+
   void prepare_expert_weight(int32_t layer_id,
                              const std::vector<int32_t>& expert_ids) override {
     language_model_->prepare_expert_weight(layer_id, expert_ids);

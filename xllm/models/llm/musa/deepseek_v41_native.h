@@ -426,6 +426,113 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               << ", engram_layers=" << args_.engram_layer_ids().size();
   }
 
+  void precapture_graphs(std::vector<KVCache>& kv_caches,
+                         int32_t num_speculative_tokens) override {
+    if (!model_ || !decode_graph_ || !full_decode_graph_ || dp_size() != 1 ||
+        is_prefill_role_mode()) {
+      return;
+    }
+    const char* buckets_env = std::getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS");
+    if (buckets_env == nullptr || buckets_env[0] == '\0') {
+      return;
+    }
+    auto parse_csv = [](const char* raw) {
+      std::vector<int64_t> out;
+      const char* p = raw;
+      while (p != nullptr && *p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        if (*p == '\0') break;
+        char* end = nullptr;
+        const int64_t val = std::strtoll(p, &end, 10);
+        if (end == p) break;
+        if (val > 0) out.push_back(val);
+        p = end;
+      }
+      return out;
+    };
+    const std::vector<int64_t> buckets = parse_csv(buckets_env);
+    if (buckets.empty()) {
+      return;
+    }
+    std::vector<int64_t> raw_caps;
+    if (const char* caps_env = std::getenv("XLLM_DSV41_PRECAPTURE_DP1_CAPS");
+        caps_env != nullptr && caps_env[0] != '\0') {
+      raw_caps = parse_csv(caps_env);
+    } else if (decode_41216_bucket_) {
+      raw_caps = {21504, 33792};
+    } else if (decode_21504_bucket_) {
+      raw_caps = {21504};
+    } else {
+      raw_caps = {4096};
+    }
+    std::vector<int64_t> caps;
+    for (int64_t c : raw_caps) {
+      const int64_t resolved = decode_graph_->capacity_for(c);
+      if (resolved > 0 &&
+          std::find(caps.begin(), caps.end(), resolved) == caps.end()) {
+        caps.push_back(resolved);
+      }
+    }
+    if (caps.empty()) {
+      return;
+    }
+    const int64_t per_req_q =
+        (native_dspark_ && num_speculative_tokens > 0)
+            ? static_cast<int64_t>(num_speculative_tokens) + 1
+            : 1;
+    const int64_t max_group = std::max(ratio1_group_, ratio2_group_);
+    const int64_t min_tables = max_group >= 0 ? (max_group + 1) : 1;
+    const int64_t swa_block_size =
+        kv_caches.empty()
+            ? 128
+            : layer::deepseek_v41_cache_view(kv_caches.front().get_swa_cache())
+                  .size(1);
+    torch::NoGradGuard no_grad;
+    torch::DeviceGuard guard(device());
+    for (int64_t cap : caps) {
+      const int64_t table_cols =
+          std::max<int64_t>(1, (cap + swa_block_size - 1) / swa_block_size);
+      for (int64_t b : buckets) {
+        if (b < 1 || b > 16 || b * per_req_q > 96) {
+          continue;
+        }
+        if (b > 1 && !batched_decode_) {
+          continue;
+        }
+        ModelInputParams params;
+        params.execution_batch.num_reqs = static_cast<int32_t>(b);
+        params.execution_batch.is_prefilling.assign(static_cast<size_t>(b), 0);
+        params.meta.num_sequences = static_cast<int32_t>(b);
+        params.meta.is_graph_warmup = true;
+        params.is_spec_verify = (per_req_q > 1);
+        params.attention.host.q_seq_lens.reserve(static_cast<size_t>(b) + 1);
+        params.attention.host.kv_seq_lens.reserve(static_cast<size_t>(b) + 1);
+        params.attention.host.q_seq_lens.push_back(0);
+        params.attention.host.kv_seq_lens.push_back(0);
+        for (int64_t r = 1; r <= b; ++r) {
+          params.attention.host.q_seq_lens.push_back(
+              static_cast<int32_t>(r * per_req_q));
+          params.attention.host.kv_seq_lens.push_back(
+              static_cast<int32_t>(r * cap));
+        }
+        params.multi_block_tables.reserve(static_cast<size_t>(min_tables));
+        for (int64_t t = 0; t < min_tables; ++t) {
+          params.multi_block_tables.emplace_back(
+              torch::zeros({b, table_cols}, torch::kInt32));
+        }
+        const torch::Tensor tokens =
+            torch::zeros({b * per_req_q}, options_.dtype(torch::kInt32));
+        const torch::Tensor positions =
+            torch::arange(
+                cap - per_req_q, cap, options_.dtype(torch::kInt32))
+                .repeat({b});
+        LOG(INFO) << "Pre-capturing DP1 DecodeGraph bucket B=" << b
+                  << " q=" << per_req_q << " cap=" << cap;
+        (void)forward(tokens, positions, kv_caches, params);
+      }
+    }
+  }
+
   torch::Tensor get_input_embeddings(const torch::Tensor& tokens) {
     CHECK(model_);
     torch::DeviceGuard guard(device());
@@ -1828,24 +1935,15 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_SLICED_ROPE", false) ||
           (is_prefill_role_mode() &&
            !util::get_bool_env("XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE", false)));
-    CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_PARALLEL_SWIGLU", false) ||
-          is_prefill_role_mode());
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_WIDE_SWA_COMMIT", false) ||
           (is_prefill_role_mode() &&
            util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false)));
-    CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_GATE_BF16_FP32", false) ||
-          is_prefill_role_mode())
-        << "Prefill gate projection is an independent P-only policy";
     CHECK(
         !util::get_bool_env("XLLM_DSV41_PREFILL_SHARED_ROW_PARTITION", false) ||
         (is_prefill_role_mode() && tp_size() == 8 && ep_size() == 8 &&
          !owner_attention_ &&
          !util::get_bool_env("XLLM_DSV41_SHARED_EXPERT_TP", false)))
         << "Shared token partition requires P TP8/EP8 with full shared weights";
-    CHECK(
-        !util::get_bool_env("XLLM_DSV41_PREFILL_VALID_PREFIX_SWIGLU", false) ||
-        is_prefill_role_mode())
-        << "Prefill valid-prefix SwiGLU is an independent P-only policy";
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false) ||
           (is_prefill_role_mode() && tp_size() == 8 && ep_size() == 8 &&
            expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT &&
@@ -1874,9 +1972,6 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK(!util::get_bool_env("XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY", false) ||
           (is_prefill_role_mode() && tp_size() == 8 && ep_size() == 8))
         << "TP-only native communicator candidate requires P TP8/EP8";
-    CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE", false) ||
-          is_prefill_role_mode())
-        << "Prefill RoPE table kernel is an independent P-only policy";
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) ||
           (replicated_attention_ && tp_size() == 8 && ep_size() == 8 &&
            !owner_attention_ && !full_decode_graph_ && is_prefill_role_mode()))

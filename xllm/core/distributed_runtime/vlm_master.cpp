@@ -19,7 +19,9 @@ limitations under the License.
 #include <pybind11/pybind11.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -223,16 +225,51 @@ VLMMaster::VLMMaster(const Options& options)
         return XServiceClient::get_instance()->generations(outputs);
       });
 
+  auto prewarm_tls_tokenizer = [this](ThreadPool* pool, size_t num_threads) {
+    if (pool == nullptr || tokenizer_ == nullptr || num_threads == 0) {
+      return;
+    }
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t arrived = 0;
+    size_t finished = 0;
+    for (size_t i = 0; i < num_threads; ++i) {
+      pool->schedule([this, &mu, &cv, &arrived, &finished, num_threads]() {
+        std::vector<int32_t> dummy;
+        tokenizer_->encode("warmup", &dummy);
+        std::unique_lock<std::mutex> lock(mu);
+        ++arrived;
+        if (arrived == num_threads) {
+          cv.notify_all();
+        } else {
+          cv.wait(lock, [&]() { return arrived == num_threads; });
+        }
+        ++finished;
+        if (finished == num_threads) {
+          cv.notify_all();
+        }
+      });
+    }
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [&]() { return finished == num_threads; });
+  };
+
   threadpool_ = std::make_unique<ThreadPool>(
       /*num_threads=*/options_.num_request_handling_threads(),
       /*cpu_binding=*/false,
       /*pool_name=*/"VLMMaster.request");
+  if (options_.num_request_handling_threads() > 0) {
+    prewarm_tls_tokenizer(
+        threadpool_.get(),
+        static_cast<size_t>(options_.num_request_handling_threads()));
+  }
   if (options_.enable_service_routing() &&
       InstanceRole(options_.instance_role()) == InstanceRole::PREFILL) {
     preprocess_threadpool_ = std::make_unique<ThreadPool>(
         /*num_threads=*/16,
         /*cpu_binding=*/false,
         /*pool_name=*/"VLMMaster.preprocess");
+    prewarm_tls_tokenizer(preprocess_threadpool_.get(), 16);
   }
 }
 

@@ -7,6 +7,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -167,6 +168,97 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         << ", tp=" << tp_size() << ", ep=" << ep_size();
     LOG(INFO) << "Native V4.1 DSpark Markov BF16 GEMM, FP32 logits="
               << markov_fp32_logits_;
+  }
+
+  void precapture_graphs(std::vector<KVCache>& kv_caches,
+                         int32_t num_speculative_tokens) override {
+    if (!model_ || !draft_graph_ || !static_draft_ || !full_draft_graph_ ||
+        dp_size() != 1 || kv_caches.empty()) {
+      return;
+    }
+    const char* buckets_env = std::getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS");
+    if (buckets_env == nullptr || buckets_env[0] == '\0') {
+      return;
+    }
+    auto parse_csv = [](const char* raw) {
+      std::vector<int64_t> out;
+      const char* p = raw;
+      while (p != nullptr && *p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        if (*p == '\0') break;
+        char* end = nullptr;
+        const int64_t val = std::strtoll(p, &end, 10);
+        if (end == p) break;
+        if (val > 0) out.push_back(val);
+        p = end;
+      }
+      return out;
+    };
+    const std::vector<int64_t> buckets = parse_csv(buckets_env);
+    if (buckets.empty()) {
+      return;
+    }
+    std::vector<int64_t> raw_caps;
+    if (const char* caps_env = std::getenv("XLLM_DSV41_PRECAPTURE_DP1_CAPS");
+        caps_env != nullptr && caps_env[0] != '\0') {
+      raw_caps = parse_csv(caps_env);
+    } else {
+      raw_caps = {21504, 33792};
+    }
+    const int64_t swa_block_size =
+        layer::deepseek_v41_cache_view(kv_caches.front().get_swa_cache())
+            .size(1);
+    std::vector<int64_t> col_buckets;
+    for (int64_t cap : raw_caps) {
+      const int64_t raw_cols =
+          std::max<int64_t>(1, (cap + swa_block_size - 1) / swa_block_size);
+      const int64_t bcols =
+          layer::DeepseekV41DraftGraph::bucket_table_cols(raw_cols);
+      if (std::find(col_buckets.begin(), col_buckets.end(), bcols) ==
+          col_buckets.end()) {
+        col_buckets.push_back(bcols);
+      }
+    }
+    const int64_t per_req_q = num_speculative_tokens > 0
+                                  ? static_cast<int64_t>(num_speculative_tokens)
+                                  : args_.dspark_block_size();
+    if (per_req_q < 1 || per_req_q > 6) {
+      return;
+    }
+    torch::NoGradGuard no_grad;
+    torch::DeviceGuard guard(device());
+    for (int64_t cols : col_buckets) {
+      for (int64_t b : buckets) {
+        if (b < 1 || b > 16 || b * per_req_q > 96) {
+          continue;
+        }
+        ModelInputParams params;
+        params.execution_batch.num_reqs = static_cast<int32_t>(b);
+        params.meta.num_sequences = static_cast<int32_t>(b);
+        params.meta.is_graph_warmup = true;
+        params.use_dflash_proposal_attention = true;
+        params.attention.host.q_seq_lens.reserve(static_cast<size_t>(b) + 1);
+        params.attention.host.kv_seq_lens.reserve(static_cast<size_t>(b) + 1);
+        params.attention.host.q_seq_lens.push_back(0);
+        params.attention.host.kv_seq_lens.push_back(0);
+        for (int64_t r = 1; r <= b; ++r) {
+          params.attention.host.q_seq_lens.push_back(
+              static_cast<int32_t>(r * per_req_q));
+          params.attention.host.kv_seq_lens.push_back(
+              static_cast<int32_t>(r * per_req_q));
+        }
+        params.multi_block_tables.emplace_back(
+            torch::zeros({b, cols}, torch::kInt32));
+        const torch::Tensor tokens =
+            torch::zeros({b * per_req_q}, options_.dtype(torch::kInt32));
+        const torch::Tensor positions =
+            torch::arange(0, per_req_q, options_.dtype(torch::kInt32))
+                .repeat({b});
+        LOG(INFO) << "Pre-capturing DP1 DraftGraph bucket B=" << b
+                  << " q=" << per_req_q << " table_cols=" << cols;
+        (void)forward(tokens, positions, kv_caches, params);
+      }
+    }
   }
 
   ModelOutput forward(const torch::Tensor& tokens,

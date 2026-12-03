@@ -649,6 +649,10 @@ bool WorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
     return false;
   }
 
+  if (model_ != nullptr) {
+    model_->precapture_graphs(kv_caches_, options_.num_speculative_tokens());
+  }
+
   status_ = Status::READY;
   return true;
 }

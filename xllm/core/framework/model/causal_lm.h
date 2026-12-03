@@ -94,6 +94,11 @@ class CausalLM : public torch::nn::Module {
 
   virtual bool requires_graph_forward_metadata() { return false; }
 
+  // Optional hook invoked once after KV cache allocation on every worker rank
+  // (before serving traffic) to pre-capture internal model graphs.
+  virtual void precapture_graphs(std::vector<KVCache>& /*kv_caches*/,
+                                 int32_t /*num_speculative_tokens*/) {}
+
   virtual bool is_hybrid_linear_attention() { return false; }
 
   virtual bool supports_mla_graph_kv_bucketing() const { return false; }
