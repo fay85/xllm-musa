@@ -1690,7 +1690,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             (!is_pd_prefill_mode() || pd.kv_cache_transfer_mode() == "PULL"));
       CHECK(sched.enable_chunked_prefill() &&
             !sched.enable_schedule_overlap() &&
-            sched.max_seqs_per_batch() == 1 &&
+            sched.max_seqs_per_batch() <= 8 &&
             !ProfileConfig::get_instance().enable_profile_token_budget());
       CHECK(!cache.enable_in_batch_prefix_cache());
       CHECK_LE(ParallelConfig::get_instance().kv_split_size_effective(), 1);
