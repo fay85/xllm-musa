@@ -386,8 +386,31 @@ class DeepseekV41Moe final {
         packed_fp8 ? kernel::musa::deepseek_v41_pack_gather_fp8(
                          local.contiguous(), weights_.expert_input_scale[0])
                    : local;
-    torch::Tensor input =
-        ep_group_->allgather_base_sync(to_send).reshape({-1, local.size(1)});
+    static const bool prefill_ag_gate_overlap =
+        util::get_bool_env("XLLM_DSV41_PREFILL_AG_GATE_OVERLAP", true);
+    torch::Tensor input;
+    c10::intrusive_ptr<c10d::Work> gather_work;
+    if (prefill_ag_gate_overlap && config_.prefill_gate_row_partition) {
+      // Round 26: fire the EP all-gather early and join it after the gate.
+      // The row-partition router below only reads the LOCAL rows, so its
+      // kernels can share the gather's flight window: AllgatherOptions
+      // defaults to async_op, so ProcessGroupMCCL runs the collective kernel
+      // on its dedicated stream (syncStream gates it on this stream's
+      // producers, and the returned work stashes input/output for the
+      // allocator). wait() below blocks this stream on the gather's end
+      // event - the same join allgather_base_sync would have taken
+      // immediately, before the router had anything to overlap with.
+      std::vector<int64_t> gather_sizes = to_send.sizes().vec();
+      gather_sizes.insert(gather_sizes.begin(), ep_group_->world_size());
+      input = torch::empty(gather_sizes, to_send.options());
+      gather_work = ep_group_->allgather_base_async(to_send, input);
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_AG_GATE_OVERLAP rank="
+                           << ep_group_->rank() << " rows=" << rows
+                           << " send_bytes=" << to_send.nbytes();
+    } else {
+      input = ep_group_->allgather_base_sync(to_send)
+                  .reshape({-1, local.size(1)});
+    }
     if (packed_fp8) {
       LOG_FIRST_N(INFO, 4) << "V41_FP8_EP_GATHER rank=" << ep_group_->rank()
                            << " rows=" << rows
@@ -402,6 +425,12 @@ class DeepseekV41Moe final {
           config_.prefill_gate_row_partition
               ? forward_gate_partition(local, input_ids)
               : gate_->forward(input, input_ids);
+    }
+    if (gather_work != nullptr) {
+      // Join the in-flight gather before the expert stages read the gathered
+      // rows (and take the reshape the sync path applies up front).
+      gather_work->wait();
+      input = input.reshape({-1, local.size(1)});
     }
     torch::Tensor routed;
     const bool use_ragged =
