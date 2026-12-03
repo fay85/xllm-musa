@@ -25,7 +25,11 @@ std::pair<torch::Tensor, torch::Tensor> deepseek_v41_paged_engram_hash(
     int64_t block_size,
     int64_t start,
     const std::optional<torch::Tensor>& lookback,
-    const std::string& directory) {
+    const std::string& directory,
+    const std::optional<torch::Tensor>& output_out,
+    const std::optional<torch::Tensor>& active_out,
+    const torch::Tensor& slots_scratch,
+    const torch::Tensor& mapped_scratch) {
   CHECK(ids.defined() && positions.defined() && table.defined() &&
         history.defined());
   CHECK(ids.device().type() == torch::kPrivateUse1);
@@ -72,19 +76,53 @@ std::pair<torch::Tensor, torch::Tensor> deepseek_v41_paged_engram_hash(
     previous = lookback->to(torch::kInt64).contiguous();
     lookback_size = previous.numel();
   }
+  if (output_out.has_value()) {
+    CHECK_EQ(output_out->scalar_type(), torch::kInt32);
+    CHECK(output_out->is_contiguous());
+    CHECK_EQ(output_out->dim(), 3);
+    CHECK_EQ(output_out->size(0), ids.numel());
+    CHECK_EQ(output_out->size(1), 2);
+    CHECK_EQ(output_out->size(2), 24);
+  }
+  if (active_out.has_value()) {
+    CHECK_EQ(active_out->scalar_type(), torch::kBool);
+    CHECK(active_out->is_contiguous());
+    CHECK_GE(active_out->numel(), (ids.numel() + 3) / 4 * 4);
+  }
+  if (slots_scratch.defined()) {
+    CHECK_EQ(slots_scratch.scalar_type(), torch::kInt32);
+    CHECK(slots_scratch.is_contiguous());
+    CHECK_GE(slots_scratch.numel(), ids.numel());
+  }
+  if (mapped_scratch.defined()) {
+    CHECK_EQ(mapped_scratch.scalar_type(), torch::kInt32);
+    CHECK(mapped_scratch.is_contiguous());
+    CHECK_GE(mapped_scratch.numel(), ids.numel());
+  }
   torch::Tensor output =
-      torch::empty({ids.numel(), 2, 24}, ids.options().dtype(torch::kInt32));
+      output_out.has_value()
+          ? output_out.value()
+          : torch::empty({ids.numel(), 2, 24},
+                         ids.options().dtype(torch::kInt32));
   // The AOT byte-mask writer publishes aligned packed u32 words. Padding
   // protects the final partial word; the returned mask retains exact M rows.
-  torch::Tensor active_storage = torch::empty(
-      {(ids.numel() + 3) / 4 * 4}, ids.options().dtype(torch::kBool));
+  torch::Tensor active_storage =
+      active_out.has_value()
+          ? active_out.value()
+          : torch::empty({(ids.numel() + 3) / 4 * 4},
+                         ids.options().dtype(torch::kBool));
   torch::Tensor active = active_storage.narrow(0, 0, ids.numel());
   if (ids.numel() == 0) {
     return {output, active};
   }
   torch::Tensor slots =
-      torch::empty({ids.numel()}, ids.options().dtype(torch::kInt32));
-  torch::Tensor mapped = torch::empty({ids.numel()}, history.options());
+      slots_scratch.defined()
+          ? slots_scratch
+          : torch::empty({ids.numel()}, ids.options().dtype(torch::kInt32));
+  torch::Tensor mapped =
+      mapped_scratch.defined()
+          ? mapped_scratch
+          : torch::empty({ids.numel()}, history.options());
   int32_t count = static_cast<int32_t>(ids.numel());
   int64_t map_size = token_map.numel();
   int64_t history_size = history.numel();

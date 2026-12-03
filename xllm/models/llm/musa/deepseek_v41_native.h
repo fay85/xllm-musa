@@ -801,28 +801,81 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         CHECK_GT(depth, 0);
         CHECK_LT(depth, tile_rows);
         // Select predecessors before the tile touches a wrapping SWA table.
-        std::vector<torch::Tensor> hash_tiles;
-        std::vector<torch::Tensor> mask_tiles;
-        layer::deepseek_v41_for_each_prefill_tile(
-            tokens.numel(), [&](int64_t start, int64_t count) {
-              const std::optional<torch::Tensor> input_lookback =
-                  start == 0 ? lookback_tensor
-                             : std::make_optional(
-                                   tokens.narrow(0, start - depth, depth)
-                                       .flip({0})
-                                       .unsqueeze(0));
-              auto [tile_hashes, tile_mask] =
-                  engram_hash_->forward(tokens.narrow(0, start, count),
-                                        positions.narrow(0, start, count),
-                                        swa_table,
-                                        swa.size(1),
-                                        prior + start,
-                                        input_lookback);
-              hash_tiles.emplace_back(std::move(tile_hashes));
-              mask_tiles.emplace_back(std::move(tile_mask));
-            });
-        hashes = torch::cat(hash_tiles, 0);
-        mask = torch::cat(mask_tiles, 0);
+        static const bool engram_tiled_hoist =
+            util::get_bool_env("XLLM_DSV41_ENGRAM_TILED_HOIST", true);
+        if (engram_tiled_hoist && engram_hash_->aot_active()) {
+          // Round 34: the per-tile wrapper re-converted the SAME
+          // tokens/positions/table slices to int64 and re-flipped the
+          // lookback window on every tile (75 launches per request, ~1300
+          // aten ops per chunk, GPU 24% busy inside this scope). Hoist the
+          // conversions and the flip to one per chunk and pre-allocate the
+          // tile outputs and scratch: the wrapper's .to(int64).contiguous()
+          // calls become no-ops on the pre-converted views and the AOT
+          // launcher writes through the slice pointers. Bit-identical by
+          // construction: same conversions on the same values,
+          // narrow-of-flip == flip-of-narrow for the lookback window, the
+          // 512-aligned u32 mask packing keeps its tail-word padding, and
+          // every tile boundary is a multiple of tile_rows (so the packed
+          // slices stay 4-aligned inside the chunk buffers).
+          const int64_t total = tokens.numel();
+          const torch::Tensor tokens64 = tokens.to(torch::kInt64);
+          const torch::Tensor positions64 = positions.to(torch::kInt64);
+          const torch::Tensor pages64 = swa_table.to(torch::kInt64);
+          const torch::Tensor flipped64 = tokens64.flip({0});
+          hashes = torch::empty({total, 2, 24},
+                                tokens.options().dtype(torch::kInt32));
+          torch::Tensor active_storage =
+              torch::empty({(total + 3) / 4 * 4},
+                           tokens.options().dtype(torch::kBool));
+          torch::Tensor slots_scratch = torch::empty(
+              {tile_rows}, tokens.options().dtype(torch::kInt32));
+          torch::Tensor mapped_scratch = torch::empty(
+              {tile_rows}, tokens.options().dtype(torch::kInt32));
+          layer::deepseek_v41_for_each_prefill_tile(
+              tokens.numel(), [&](int64_t start, int64_t count) {
+                const std::optional<torch::Tensor> input_lookback =
+                    start == 0
+                        ? lookback_tensor
+                        : std::make_optional(
+                              flipped64.narrow(0, total - start, depth)
+                                  .unsqueeze(0));
+                engram_hash_->forward(tokens64.narrow(0, start, count),
+                                      positions64.narrow(0, start, count),
+                                      pages64,
+                                      swa.size(1),
+                                      prior + start,
+                                      input_lookback,
+                                      hashes.narrow(0, start, count),
+                                      active_storage.narrow(
+                                          0, start, (count + 3) / 4 * 4),
+                                      slots_scratch,
+                                      mapped_scratch);
+              });
+          mask = active_storage.narrow(0, 0, total);
+        } else {
+          std::vector<torch::Tensor> hash_tiles;
+          std::vector<torch::Tensor> mask_tiles;
+          layer::deepseek_v41_for_each_prefill_tile(
+              tokens.numel(), [&](int64_t start, int64_t count) {
+                const std::optional<torch::Tensor> input_lookback =
+                    start == 0 ? lookback_tensor
+                               : std::make_optional(
+                                     tokens.narrow(0, start - depth, depth)
+                                         .flip({0})
+                                         .unsqueeze(0));
+                auto [tile_hashes, tile_mask] =
+                    engram_hash_->forward(tokens.narrow(0, start, count),
+                                          positions.narrow(0, start, count),
+                                          swa_table,
+                                          swa.size(1),
+                                          prior + start,
+                                          input_lookback);
+                hash_tiles.emplace_back(std::move(tile_hashes));
+                mask_tiles.emplace_back(std::move(tile_mask));
+              });
+          hashes = torch::cat(hash_tiles, 0);
+          mask = torch::cat(mask_tiles, 0);
+        }
       } else {
         auto [single_hashes, gate_mask] =
             engram_hash_->forward(tokens,

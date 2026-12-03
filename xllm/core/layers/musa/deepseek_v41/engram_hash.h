@@ -100,7 +100,13 @@ class DeepseekV41EngramHash final {
       const torch::Tensor& swa_table,
       int64_t block_size,
       int64_t start_position,
-      const std::optional<torch::Tensor>& lookback_ids) {
+      const std::optional<torch::Tensor>& lookback_ids,
+      // Round 34: per-chunk slices/scratch threaded through to the AOT
+      // wrapper (no-ops for every existing caller).
+      const std::optional<torch::Tensor>& output_out = std::nullopt,
+      const std::optional<torch::Tensor>& active_out = std::nullopt,
+      const torch::Tensor& slots_scratch = {},
+      const torch::Tensor& mapped_scratch = {}) {
     CHECK(history_.defined());
     check_indices(input_ids);
     check_indices(positions);
@@ -132,7 +138,11 @@ class DeepseekV41EngramHash final {
                                                           block_size,
                                                           start_position,
                                                           lookback_ids,
-                                                          aot_directory_);
+                                                          aot_directory_,
+                                                          output_out,
+                                                          active_out,
+                                                          slots_scratch,
+                                                          mapped_scratch);
     }
     const int64_t count = input_ids.size(0);
     const int64_t layers = multipliers_.size(0);
@@ -193,6 +203,8 @@ class DeepseekV41EngramHash final {
           compressed.to(torch::kInt32));
     return {output, dead.logical_not()};
   }
+
+  bool aot_active() const { return !aot_directory_.empty(); }
 
   const torch::Tensor& history() const {
     CHECK(history_.defined());

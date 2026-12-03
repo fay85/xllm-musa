@@ -23,5 +23,12 @@ std::pair<torch::Tensor, torch::Tensor> deepseek_v41_paged_engram_hash(
     int64_t block_size,
     int64_t start,
     const std::optional<torch::Tensor>& lookback,
-    const std::string& directory);
+    const std::string& directory,
+    // Round 34: tiled callers pass per-chunk slices/scratch so the per-tile
+    // allocations disappear; the checks in the implementation assert they
+    // are exactly what the local allocations would have been.
+    const std::optional<torch::Tensor>& output_out = std::nullopt,
+    const std::optional<torch::Tensor>& active_out = std::nullopt,
+    const torch::Tensor& slots_scratch = {},
+    const torch::Tensor& mapped_scratch = {});
 }  // namespace xllm::kernel::musa
