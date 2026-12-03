@@ -26,6 +26,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/layers/musa/deepseek_v41/gather_bits.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -85,15 +86,36 @@ class DeepseekV41TextModel final {
            attention_group_ == expert_group &&
            attention_group_->world_size() == 8));
     replay_window_ = configs[0].attention.window;
+    int64_t last_source_layer = -1;
     for (const auto& config : configs) {
-      late_layer_start_ =
-          std::max(late_layer_start_, config.attention.source_layer + 1);
+      last_source_layer =
+          std::max(last_source_layer, config.attention.source_layer);
     }
+    // Round 27 (port of sglang #42901): the late tail starts AT the last
+    // kv_source layer. Its compressed KV is written for every row first
+    // (write_tail_source_kv); the layer's own indexer/attention/MoE then
+    // run over the tail rows only, with the same truncated window floor as
+    // the layers after it. XLLM_DSV41_CED_TAIL_SOURCE_KV=0 restores the
+    // legacy tail start at last_source_layer + 1 with full-row compute on
+    // the source layer.
+    ced_tail_source_kv_ =
+        util::get_bool_env("XLLM_DSV41_CED_TAIL_SOURCE_KV", true);
+    late_layer_start_ =
+        ced_tail_source_kv_ ? last_source_layer : last_source_layer + 1;
     if (bounded_replay_) {
       CHECK_GT(replay_window_, 1);
       CHECK_GT(late_layer_start_, 0);
       CHECK_LT(late_layer_start_, configs.size());
-      for (size_t index = late_layer_start_; index < configs.size(); ++index) {
+      if (ced_tail_source_kv_) {
+        CHECK_GE(last_source_layer, 0);
+        const auto& source = configs[static_cast<size_t>(last_source_layer)];
+        CHECK(source.attention.mode == DeepseekV41AttentionMode::FULL)
+            << "the late tail must start at a full kv_source layer";
+        CHECK_EQ(source.attention.source_layer, last_source_layer);
+      }
+      for (size_t index = static_cast<size_t>(last_source_layer) + 1;
+           index < configs.size();
+           ++index) {
         CHECK(configs[index].attention.mode != DeepseekV41AttentionMode::FULL);
         CHECK_LE(configs[index].attention.ratio, 1);
       }
@@ -357,6 +379,28 @@ class DeepseekV41TextModel final {
     for (size_t index = 0; index < layers_.size(); ++index) {
       if (bounded_replay_ && index == static_cast<size_t>(late_layer_start_) &&
           input_ids.size(0) > replay_window_) {
+        if (ced_tail_source_kv_) {
+          // Round 27 (port of sglang #42901): write the source layer's
+          // compressed KV for every row before the tail switch; the layer's
+          // own pass below then runs over the tail rows only and skips its
+          // compressor. Cache-only chunks keep only this write.
+          const torch::Tensor& source_table =
+              source_ratios_[index] == 1 ? ratio1_table : ratio2_table;
+          layers_[index]->write_tail_source_kv(
+              hidden,
+              pre_mix,
+              positions,
+              compressed_layers_[index] ? compressed_rope_ : plain_rope_,
+              caches[index],
+              swa_table,
+              source_table,
+              source_table,
+              context_length,
+              shared,
+              engram_rows[index],
+              engram_mask,
+              partition_early);
+        }
         if (cache_only) {
           const DeepseekV41ProfileRange cache_only_range(
               "V41/CED/cache_only_intermediate");
@@ -395,13 +439,19 @@ class DeepseekV41TextModel final {
         active_positions =
             positions.narrow(0, last_output_row_offset_, replay_window_);
         shared.swa_replay_start = context_length - replay_window_;
-        if (shared.topk.defined()) {
-          shared.topk =
-              repartition_tail_metadata(shared.topk, input_ids.size(0));
-        }
-        if (shared.candidates.has_value()) {
-          shared.candidates = repartition_tail_metadata(
-              shared.candidates.value(), input_ids.size(0));
+        if (!ced_tail_source_kv_) {
+          // Legacy path: the source layer already ran full-row above and its
+          // indexer metadata needs the tail gather. With the tail write, the
+          // source layer's indexer runs inside the tail and its output is
+          // already tail-aligned.
+          if (shared.topk.defined()) {
+            shared.topk =
+                repartition_tail_metadata(shared.topk, input_ids.size(0));
+          }
+          if (shared.candidates.has_value()) {
+            shared.candidates = repartition_tail_metadata(
+                shared.candidates.value(), input_ids.size(0));
+          }
         }
         if (active_engram_mask.has_value()) {
           active_engram_mask = active_engram_mask->narrow(
@@ -641,6 +691,7 @@ class DeepseekV41TextModel final {
   bool bounded_replay_ = false;
   bool prefill_query_partition_ = false;
   bool prefill_residual_partition_ = false;
+  bool ced_tail_source_kv_ = true;
   int64_t replay_window_ = 0;
   int64_t late_layer_start_ = 0;
   int64_t last_output_row_offset_ = 0;

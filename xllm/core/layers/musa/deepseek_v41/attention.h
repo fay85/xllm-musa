@@ -113,6 +113,10 @@ struct DeepseekV41AttentionRuntime {
   std::optional<DeepseekV41TokenCacheReadView> key_read;
   std::optional<DeepseekV41TokenCacheReadView> index_read;
   int64_t materialized_committed = -1;
+  // Round 27 (port of sglang #42901): set when this source layer's compressed
+  // KV was already written for every row before the late-tail switch; the
+  // layer's own pass inside the tail then skips its compressor.
+  int64_t source_kv_layer = -1;
   int64_t topk_layer = -1;
   torch::Tensor topk;
   int64_t candidates_layer = -1;
@@ -220,6 +224,85 @@ class DeepseekV41Attention final {
                                       rope_table);
   }
 
+  // Round 27 (port of sglang #42901 write_tail_source_kv): write every row's
+  // compressed KV for the source layer the late tail starts at, before the
+  // tail switch. The layer's own pass inside the tail then skips its
+  // compressor, also on a rank with no rows to write. `normalized` holds
+  // every row, or this rank's slice under the early residual partition.
+  void write_tail_source_kv(const torch::Tensor& normalized,
+                            const torch::Tensor& positions,
+                            const torch::Tensor& rope_table,
+                            const DeepseekV41AttentionCache& cache,
+                            const torch::Tensor& swa_table,
+                            const torch::Tensor& key_table,
+                            const torch::Tensor& index_table,
+                            int64_t context_length,
+                            int64_t total_rows,
+                            DeepseekV41AttentionRuntime& shared,
+                            ProcessGroup* query_group) {
+    const DeepseekV41ProfileRange range("V41/CED/tail_source_kv_write");
+    CHECK(config_.mode == DeepseekV41AttentionMode::FULL);
+    CHECK(indexer_ != nullptr);
+    CHECK_EQ(shared.decode_capacity, 0);
+    CHECK_GE(context_length, total_rows);
+    CHECK_EQ(positions.numel(), total_rows);
+    const int64_t previous = context_length - total_rows;
+    if (normalized.size(0) != total_rows) {
+      // Rank-local rows under the early residual partition.
+      CHECK(query_group != nullptr);
+      CHECK_EQ(normalized.size(0) * query_group->world_size(), total_rows);
+      publish_partitioned_compressor_local(normalized,
+                                           rope_table,
+                                           cache,
+                                           swa_table,
+                                           key_table,
+                                           index_table,
+                                           previous,
+                                           shared,
+                                           *query_group);
+    } else if (config_.prefill_compressor_projection_partition &&
+               query_group != nullptr &&
+               total_rows >= query_group->world_size()) {
+      publish_partitioned_compressor(normalized,
+                                     rope_table,
+                                     cache,
+                                     swa_table,
+                                     key_table,
+                                     index_table,
+                                     previous,
+                                     shared,
+                                     *query_group);
+    } else if (total_rows <= kDeepseekV41PrefillTileRows) {
+      publish(normalized,
+              positions,
+              rope_table,
+              cache,
+              swa_table,
+              key_table,
+              index_table,
+              previous,
+              shared);
+    } else {
+      // Pair pooling stores only its current tail. Keep all original write
+      // boundaries before the late layers evaluate attention.
+      deepseek_v41_for_each_prefill_tile(
+          total_rows, [&](int64_t start, int64_t count) {
+            publish(normalized.narrow(0, start, count),
+                    positions.narrow(0, start, count),
+                    rope_table,
+                    cache,
+                    swa_table,
+                    key_table,
+                    index_table,
+                    previous + start,
+                    shared);
+          });
+    }
+    // The layer's own pass inside the tail skips its compressor; the late
+    // layers and decode keep reading the full-row compressed KV above.
+    shared.source_kv_layer = config_.layer;
+  }
+
   bool can_skip_normalized_allgather(int64_t total_rows,
                                      const ProcessGroup* context_group) const {
     if (context_group == nullptr || !config_.prefill_context_kv_partition) {
@@ -291,7 +374,8 @@ class DeepseekV41Attention final {
       full_kv = prepare_partitioned_context_kv_local(
           local_hidden, local_positions, rope_table, unused_kv, *context_group);
     }
-    if (config_.mode == DeepseekV41AttentionMode::FULL) {
+    if (config_.mode == DeepseekV41AttentionMode::FULL &&
+        shared.source_kv_layer != config_.layer) {
       const int64_t previous = context_length - total;
       publish_partitioned_compressor_local(local_hidden,
                                            rope_table,
@@ -387,7 +471,8 @@ class DeepseekV41Attention final {
         full_kv = torch::cat(values, 0);
       }
     }
-    if (config_.mode == DeepseekV41AttentionMode::FULL) {
+    if (config_.mode == DeepseekV41AttentionMode::FULL &&
+        shared.source_kv_layer != config_.layer) {
       const int64_t previous = context_length - hidden.size(0);
       if (config_.prefill_compressor_projection_partition &&
           context_group != nullptr &&
@@ -1182,7 +1267,8 @@ class DeepseekV41Attention final {
                                 const torch::Tensor& pre_comp_values = {},
                                 const torch::Tensor& pre_comp_scores = {}) {
     if (config_.mode == DeepseekV41AttentionMode::FULL &&
-        prefill_query_offset < 0) {
+        prefill_query_offset < 0 &&
+        shared.source_kv_layer != config_.layer) {
       publish(hidden,
               positions,
               rope_table,
