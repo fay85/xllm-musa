@@ -218,13 +218,16 @@ TEST(PendingTextFlushTest, FailingToolArgsSinkAbortsBeforePendingText) {
   EXPECT_FALSE(api_service::flush_tool_output_before_pending_text(
       parser, 0, failing_tool_args, send_text));
   EXPECT_EQ(events, (std::vector<std::string>{"tool_args_failed"}));
-  // The buffer survives the aborted flush so a retry can still emit it.
+  // tool_args are only read, never consumed, so an aborted flush leaves the
+  // buffer untouched. Pending text is still emitted exactly once per stream.
   EXPECT_EQ(api_service::take_pending_tool_parser_text(parser.get(), 0),
             "\074fun");
 }
 
-// A failing text sink means the client connection is gone: the caller aborts
-// the whole stream, so the consumed pending text has no retry to feed.
+// Every write failure in the chat/anthropic services is terminal: the callback
+// returns false and the request ends. Consuming the pending text on a failed
+// send therefore loses nothing, and it keeps the stronger invariant that a
+// stream can never emit the same text twice.
 TEST(PendingTextFlushTest, FailingTextSinkAbortsAndConsumesPendingText) {
   auto parser = make_qwen3_coder_parser(weather_tools());
   parser->get_tool_call_parser(0)->parse_streaming_increment("tail \074fun");
