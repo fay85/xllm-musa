@@ -108,11 +108,14 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                 << dense_prequant_path_;
     }
 
+    // 5-guard concurrency chain (R46): concurrent serving is now the
+    // default. Each guard keeps an escape hatch: set the env var to 0 to
+    // restore the legacy single-request-only behaviour.
     selective_spec_commit_ =
-        util::get_bool_env("XLLM_DSV41_SPEC_SELECTIVE_COMMIT", false);
+        util::get_bool_env("XLLM_DSV41_SPEC_SELECTIVE_COMMIT", true);
     CHECK(!selective_spec_commit_ || native_dspark_);
     fused_spec_snapshot_ =
-        util::get_bool_env("XLLM_DSV41_FUSED_SPEC_SNAPSHOT", false);
+        util::get_bool_env("XLLM_DSV41_FUSED_SPEC_SNAPSHOT", true);
     CHECK(!fused_spec_snapshot_ || selective_spec_commit_);
     verify_custom_allreduce_ =
         util::get_bool_env("XLLM_DSV41_VERIFY_CUSTOM_AR", false);
@@ -417,7 +420,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const bool idle_dp_shard = dp_size() > 1 && requests == 0;
     const bool batched = requests > 1;
     CHECK(!batched || batched_decode_)
-        << "Native V4.1 multi-request decode requires explicit batch policy";
+        << "Native V4.1 multi-request decode requires the batch policy "
+           "(XLLM_DSV41_BATCHED_DECODE, default on; disabled via env=0) "
+           "to run with max_seqs_per_batch > 1";
     CHECK(!params.enable_graph);
     CHECK(!params.is_spec_verify || native_dspark_);
     CHECK(!params.embedding.input_embedding.defined())
@@ -1712,7 +1717,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   }
 
   void initialize_decode_batch_policy() {
-    const bool enabled = util::get_bool_env("XLLM_DSV41_BATCHED_DECODE", false);
+    // 5-guard concurrency chain (R46): batched decode is the runtime
+    // prerequisite for multi-request decode batches; defaults to ON with
+    // =0 as the escape hatch to the legacy single-request behaviour.
+    const bool enabled = util::get_bool_env("XLLM_DSV41_BATCHED_DECODE", true);
     if (tp_group_ != nullptr && tp_size() > 1) {
       const torch::Tensor local = torch::tensor({static_cast<int32_t>(enabled)},
                                                 options_.dtype(torch::kInt32));
@@ -1726,6 +1734,16 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       }
     }
     batched_decode_ = enabled;
+    if (!batched_decode_ && !is_pd_prefill_mode()) {
+      const auto& sched = SchedulerConfig::get_instance();
+      CHECK_LE(sched.max_seqs_per_batch(), 1)
+          << "Native V4.1 batch policy is disabled "
+             "(XLLM_DSV41_BATCHED_DECODE=0) while max_seqs_per_batch="
+          << sched.max_seqs_per_batch()
+          << " > 1: multi-request decode batches would abort every rank "
+             "at a runtime CHECK during forward. Either keep the batch "
+             "policy enabled (default) or set max_seqs_per_batch=1.";
+    }
   }
 
   void initialize_bounded_replay_policy() {

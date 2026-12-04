@@ -421,15 +421,21 @@ void SchedulerPolicy::schedule_prefill_from_queue(
   bool budget_exhausted = false;
   bool blocks_exhausted = false;
   std::vector<std::shared_ptr<Request>> skipped;
+  // 5-guard concurrency chain (R46): single-sequence prefill now defaults
+  // to ON (unset => on); set XLLM_DSV4_SINGLE_SEQUENCE_PREFILL=0 to restore
+  // the legacy multi-sequence prefill batching.
   const char* single_prefill_env =
       std::getenv("XLLM_DSV4_SINGLE_SEQUENCE_PREFILL");
+  const bool single_prefill_opt_out =
+      single_prefill_env != nullptr &&
+      std::string(single_prefill_env) == "0";
   const bool single_sequence_prefill = !batch_mode_.enable_mix_batch &&
-                                       single_prefill_env != nullptr &&
-                                       std::string(single_prefill_env) == "1";
+                                       !single_prefill_opt_out;
   if (single_sequence_prefill) {
     LOG_FIRST_N(INFO, 1)
-        << "[DSV4_SINGLE_SEQUENCE_PREFILL] one prefill sequence per step; "
-           "decode sequence budget and KV admission checks remain unchanged";
+        << "[DSV4_SINGLE_SEQUENCE_PREFILL] one prefill sequence per step "
+           "(default on; opt out with =0); decode sequence budget and KV "
+           "admission checks remain unchanged";
   }
 
 #if defined(USE_MUSA)
