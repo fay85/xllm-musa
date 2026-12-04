@@ -1,0 +1,96 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "framework/model/model_args.h"
+#include "framework/state_dict/state_dict.h"
+
+namespace xllm {
+namespace layer {
+
+// Per-layer n-gram embedding. The hash, gate and dilated short convolution
+// follow vLLM's Qwen4ExpNGramEmbedding and ple_gate / ple_conv:
+// vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+// vllm/models/qwen4_exp/common/ops/ple.py
+// vllm/models/qwen4_exp/nvidia/ple_layer.py
+class Qwen4PLEImpl : public torch::nn::Module {
+ public:
+  Qwen4PLEImpl(const ModelArgs& args,
+               int32_t ple_dense_layer_id,
+               const torch::TensorOptions& options);
+
+  torch::Tensor forward(const torch::Tensor& streams,
+                        const torch::Tensor& input_ids,
+                        const std::vector<int32_t>& cu_seqlens) const;
+
+  void load_state_dict(const StateDict& state_dict);
+  void verify_loaded_weights(const std::string& prefix) const;
+
+ private:
+  torch::Tensor compute_ngram_ids(const torch::Tensor& input_ids,
+                                  const std::vector<int32_t>& cu_seqlens) const;
+  torch::Tensor embed(const torch::Tensor& ngram_ids) const;
+  torch::Tensor gate(const torch::Tensor& key,
+                     const torch::Tensor& value,
+                     const torch::Tensor& streams,
+                     torch::Tensor* conv_input) const;
+  torch::Tensor short_conv(const torch::Tensor& conv_input,
+                           const torch::Tensor& gated,
+                           const torch::Tensor& streams,
+                           const std::vector<int32_t>& cu_seqlens) const;
+
+  int64_t hc_count_ = 0;
+  int64_t hidden_size_ = 0;
+  int64_t embed_dim_ = 0;
+  int64_t head_dim_ = 0;
+  int32_t ngram_size_ = 0;
+  int32_t heads_per_ngram_ = 0;
+  int32_t ngram_heads_ = 0;
+  int32_t conv_kernel_ = 0;
+  int32_t dilation_ = 0;
+  int32_t state_len_ = 0;
+  int64_t eos_token_id_ = 0;
+  int32_t split_parts_ = 0;
+  int64_t org_rows_ = 0;
+  int64_t shard_rows_ = 0;
+  double eps_ = 1e-6;
+  torch::Tensor multipliers_;
+  torch::Tensor vocab_sizes_;
+  torch::Tensor vocab_offsets_;
+  torch::Tensor embedding_;
+  torch::Tensor kv_weight_;
+  torch::Tensor norm_key_;
+  torch::Tensor norm_query_;
+  torch::Tensor norm_conv_;
+  torch::Tensor conv_weight_;
+  std::vector<bool> shard_loaded_;
+  bool embedding_loaded_ = false;
+  bool kv_loaded_ = false;
+  bool norm_key_loaded_ = false;
+  bool norm_query_loaded_ = false;
+  bool norm_conv_loaded_ = false;
+  bool conv_loaded_ = false;
+};
+TORCH_MODULE(Qwen4PLE);
+
+}  // namespace layer
+}  // namespace xllm

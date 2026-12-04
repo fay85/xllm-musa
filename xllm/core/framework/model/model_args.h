@@ -289,6 +289,24 @@ struct ModelArgs {
   PROPERTY(std::vector<std::string>, layer_types) = {};
   PROPERTY(std::string, jev_prompt_attention) = "causal";
 
+  // Qwen4-35B-A3B. hc_count 1 keeps the Qwen3.5 single residual stream.
+  PROPERTY(int32_t, hc_count) = 1;
+  PROPERTY(int32_t, hc_lowrank) = 0;
+  PROPERTY(int32_t, indexer_budget) = 0;
+  PROPERTY(int32_t, indexer_compress_ratio) = 1;
+  PROPERTY(int32_t, indexer_head_dim) = 0;
+  PROPERTY(int32_t, indexer_kv_heads) = 0;
+  PROPERTY(int32_t, indexer_n_heads) = 0;
+  PROPERTY(int32_t, heads_per_ngram) = 0;
+  PROPERTY(int32_t, ngram_size) = 0;
+  PROPERTY(int64_t, ngram_vocab_size_base) = 0;
+  PROPERTY(int32_t, make_ngram_vocab_size_divisible_by) = 512;
+  PROPERTY(int32_t, ple_conv_kernel_size) = 0;
+  PROPERTY(int64_t, ple_embed_dim) = 0;
+  PROPERTY(std::vector<int32_t>, ple_layer_ids) = {};
+  PROPERTY(int32_t, split_ngram_parts) = 128;
+  PROPERTY(int64_t, ngram_seed) = 1234;
+
   // Vision model's dropout
   PROPERTY(float, mm_dropout) = 0.0f;
 
@@ -847,6 +865,11 @@ inline bool is_qwen3_5_target_model_type(std::string_view model_type) {
 
 inline bool is_qwen3_5_mtp_model_type(std::string_view model_type) {
   return model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp";
+}
+
+inline bool is_qwen4_moe_model_type(std::string_view model_type) {
+  return model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
+         model_type == "qwen4_moe_mtp";
 }
 
 // LightningIndexer consumes padded decode queries even on an empty DP shard.
