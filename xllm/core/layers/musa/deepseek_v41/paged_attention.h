@@ -238,11 +238,28 @@ class DeepseekV41PagedAttention final {
     // 6<rows<=16384). OFF restores the two guards bit-for-bit.
     static const bool ced_tail_fused =
         util::get_bool_env("XLLM_DSV41_CED_TAIL_FUSED", true);
+    // Round 49: batched eager decode reaches this path once per (seq, layer)
+    // with per-request q<=6 rows (DSpark verify). Both legacy gates below
+    // require strictly more than 6 rows, so decode kept the aten picks chain
+    // and the argsort latest-wins commit (an int64 argsort on MUSA costs
+    // eight radix passes x three kernels for six duplicate-free slots). The
+    // picks kernel is row-generic (>=1) and consecutive decode rows never
+    // wrap a physical block twice (the static_verify branch argues the
+    // same), so the decode shape takes the same fused kernels. OFF (=0)
+    // restores both aten chains bit-for-bit.
+    static const bool decode_fused =
+        util::get_bool_env("XLLM_DSV41_DECODE_FUSED_SLOTS", true);
+    const bool decode_slot_shape = decode_fused && !static_verify &&
+                                   !partitioned && query.size(0) >= 1 &&
+                                   query.size(0) <= 6 &&
+                                   positions.is_contiguous();
     const bool fused_prefill_picks =
-        (partitioned || tail_fused) && !static_verify &&
+        !static_verify &&
         positions.is_contiguous() &&
-        (query.size(0) > 48 ||
-         (ced_tail_fused && query.size(0) > 6)) &&
+        ((partitioned || tail_fused) &&
+             (query.size(0) > 48 ||
+              (ced_tail_fused && query.size(0) > 6)) ||
+         decode_slot_shape) &&
         query.size(0) <= kDeepseekV41PrefillMaxRows &&
         (!compressed_picks.has_value() || compressed_picks->is_contiguous()) &&
         util::get_bool_env("XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS", true);
@@ -333,10 +350,13 @@ class DeepseekV41PagedAttention final {
     // registers; physical_slots plus the latest-wins commit collapse into
     // its two-pass ownership kernel. Tail rows stay under the tile bound so
     // the wide partitioned path above is untouched.
-    if ((!partitioned || ced_tail_fused) && !static_verify &&
-        wide_prefill_commit_ && tail_fused &&
-        current_kv.size(0) > 6 &&
-        current_kv.size(0) <= kDeepseekV41PrefillTileRows) {
+    if (((!partitioned || ced_tail_fused) && !static_verify &&
+         wide_prefill_commit_ && tail_fused &&
+         current_kv.size(0) > 6 &&
+         current_kv.size(0) <= kDeepseekV41PrefillTileRows) ||
+        (decode_slot_shape && wide_prefill_commit_ &&
+         current_kv.size(0) >= 6 &&
+         current_kv.size(0) <= kDeepseekV41PrefillTileRows)) {
       const DeepseekV41ProfileRange commit_range("V41/Attention/SWA_commit");
       kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
           cache_, block_table.contiguous(), previous, current_kv.contiguous());

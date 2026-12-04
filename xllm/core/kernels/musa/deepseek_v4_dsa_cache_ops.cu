@@ -3124,7 +3124,13 @@ void deepseek_v41_scatter_wide_prefill_cache_native(
   // Round 28: the two-pass ownership kernel is row-count generic; the floor
   // drops to >6 so the non-partitioned prefill tail reuses the same fused
   // sequential-position commit as the wide partitioned path.
-  CHECK_GT(values.size(0), 6);
+  // Round 49: the kernel handles any rows >= 1 (the claim pass guards
+  // row >= rows, the copy pass is one block per row, and the two-pass
+  // ownership is row-independent). Batched eager decode commits exactly
+  // q=6 consecutive rows per (seq, layer); the >6 floor was the prefill
+  // caller contract, not a kernel limit. Lower it so decode reuses this
+  // commit.
+  CHECK_GE(values.size(0), 1);
   CHECK_LE(values.size(0), 16384);
   CHECK_GE(start_position, 0);
   torch::DeviceGuard guard(cache.device());
