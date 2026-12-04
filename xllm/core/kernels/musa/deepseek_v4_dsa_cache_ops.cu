@@ -2649,6 +2649,58 @@ __global__ void __launch_bounds__(kHcPreCombineBlockSize, 1)
   output[token * hidden_size + hidden] = static_cast<scalar_t>(acc);
 }
 
+// R52: vec8 variant of the pre-combine contraction. Each thread owns 8
+// consecutive hidden elements (uint4 = 16B loads for 2-byte scalars), the
+// hc_mult=4 stream loop is specialized, and the per-token pre values load
+// once into registers and are shared by the 8 elements. The per-element
+// accumulation order and expression shapes are identical to the baseline
+// kernel above (i ascending, one contraction FMA per stream), so the
+// output is bit-identical by construction (probe 165_round52: byte
+// equality on real + adversarial data; 2.98x on the 2000-token S1 shape,
+// 424GB/s -> ~1.3TB/s). Gate: XLLM_DSV41_HC_PRE_COMBINE_V2 (default on,
+// =0 restores the scalar kernel bit-for-bit).
+template <typename scalar_t>
+__global__ void __launch_bounds__(kHcPreCombineBlockSize, 1)
+    dsv4_hc_pre_combine_v2_kernel(const scalar_t* __restrict__ x_hc,
+                                  const float* __restrict__ pre,
+                                  scalar_t* __restrict__ output,
+                                  int64_t num_tokens,
+                                  int64_t hc_mult,
+                                  int64_t hidden_size) {
+  const int64_t token = blockIdx.x;
+  const int64_t hidden_base = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
+  if (token >= num_tokens || hidden_base >= hidden_size) {
+    return;
+  }
+  float pre_value[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    pre_value[i] = pre[token * 4 + i];
+  }
+  const int64_t x_base = token * hc_mult * hidden_size + hidden_base;
+  uint4 x_vec[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    x_vec[i] =
+        *reinterpret_cast<const uint4*>(x_hc + x_base + i * hidden_size);
+  }
+  uint4 out_vec;
+  scalar_t* out_elems = reinterpret_cast<scalar_t*>(&out_vec);
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc += static_cast<float>(
+                 reinterpret_cast<const scalar_t*>(&x_vec[i])[e]) *
+             pre_value[i];
+    }
+    out_elems[e] = static_cast<scalar_t>(acc);
+  }
+  *reinterpret_cast<uint4*>(output + token * hidden_size + hidden_base) =
+      out_vec;
+}
+
 template <typename scalar_t>
 __global__ void __launch_bounds__(kHcPreCombineBlockSize, 1)
     dsv4_hc_post_kernel(const scalar_t* __restrict__ x,
@@ -2917,6 +2969,32 @@ void dispatch_dsv4_hc_pre_combine(const torch::Tensor& x_hc,
                                   int64_t num_tokens,
                                   int64_t hc_mult,
                                   int64_t hidden_size) {
+  // R52: vec8 geometry behind XLLM_DSV41_HC_PRE_COMBINE_V2 (default on;
+  // =0 restores the scalar kernel bit-for-bit). Guards fall back to the
+  // baseline for any non-2-byte scalar, hc_mult != 4, unaligned pointers
+  // or hidden not a multiple of 8.
+  static const bool pre_combine_v2 =
+      util::get_bool_env("XLLM_DSV41_HC_PRE_COMBINE_V2", true);
+  if constexpr (sizeof(scalar_t) == 2) {
+    if (pre_combine_v2 && hc_mult == 4 && hidden_size % 8 == 0 &&
+        reinterpret_cast<uintptr_t>(x_hc.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0) {
+      dim3 grid_v2(
+          num_tokens,
+          (hidden_size + kHcPreCombineBlockSize * 8 - 1) /
+              (kHcPreCombineBlockSize * 8));
+      dsv4_hc_pre_combine_v2_kernel<scalar_t>
+          <<<grid_v2, dim3(kHcPreCombineBlockSize), 0,
+             current_dsv4_cache_stream()>>>(
+              x_hc.data_ptr<scalar_t>(),
+              pre.data_ptr<float>(),
+              output.data_ptr<scalar_t>(),
+              num_tokens,
+              hc_mult,
+              hidden_size);
+      return;
+    }
+  }
   dim3 grid(
       num_tokens,
       (hidden_size + kHcPreCombineBlockSize - 1) / kHcPreCombineBlockSize);
