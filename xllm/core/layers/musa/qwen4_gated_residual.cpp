@@ -55,7 +55,8 @@ torch::Tensor hc_gate_mix(const torch::Tensor& streams,
   return (values * weights).mean(/*dim=*/1).to(dtype);
 }
 
-torch::Tensor linear(const torch::Tensor& input, const torch::Tensor& weight) {
+torch::Tensor apply_weight(const torch::Tensor& input,
+                            const torch::Tensor& weight) {
   return torch::nn::functional::linear(input, weight);
 }
 
@@ -103,13 +104,13 @@ torch::Tensor Qwen4GatedResidualImpl::normalize(
 Qwen4GatedResidualOut Qwen4GatedResidualImpl::mix(
     const torch::Tensor& streams) const {
   auto normed = normalize(streams);
-  auto lowrank = hc_silu(linear(normed, down_weight_), hc_count_);
-  auto gate = linear(lowrank, up_weight_);
+  auto lowrank = hc_silu(apply_weight(normed, down_weight_), hc_count_);
+  auto gate = apply_weight(lowrank, up_weight_);
   Qwen4GatedResidualOut out;
   out.streams = streams;
   out.block_input = hc_gate_mix(normed, gate, hc_count_);
   if (use_combine_) {
-    out.injection = linear(normed, inject_weight_);
+    out.injection = apply_weight(normed, inject_weight_);
   }
   return out;
 }
