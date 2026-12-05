@@ -7,7 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch/utils.h>
 
 #include <array>
+#include <cstdlib>
 #include <fstream>
+#include <string>
 #include <nlohmann/json.hpp>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
@@ -99,8 +101,24 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   musaDeviceProp properties;
   CHECK(musaGetDeviceProperties(&properties, input.get_device()) ==
         musaSuccess);
+  // W6H-1: Codex bit-exact m=16 W4A8 masked GEMM tile provider (cuts C4 heavy rank -1.0ms/step)
+  static const std::string small_tile_library = []() {
+    const char* path = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_SO");
+    return path == nullptr ? std::string{} : std::string(path);
+  }();
+  const bool use_small_tile = !small_tile_library.empty() && per_token_scale &&
+                              input.size(0) == 48 && input.size(1) == 128 &&
+                              ((input.size(2) == 5120 && weight.size(1) == 4608) ||
+                               (input.size(2) == 2304 && weight.size(1) == 5120));
+  if (use_small_tile) {
+    LOG_FIRST_N(INFO, 4) << "V41_W6H_W4_SMALL_TILE_ACTIVE K=" << input.size(2)
+                         << " N=" << weight.size(1)
+                         << " capacity=" << input.size(1)
+                         << " groups=" << input.size(0)
+                         << " provider=" << small_tile_library;
+  }
   const ffi::Function run = get_function_from_file(
-      library_path,
+      use_small_tile ? small_tile_library : library_path,
       per_token_scale
           ? "mp31_masked_moe_gemm_mixed_dtype_bf16_32x256x256_s3_Apertoken"
           : "mp31_masked_moe_gemm_mixed_dtype_bf16_32x256x256_s3_Apergroup");

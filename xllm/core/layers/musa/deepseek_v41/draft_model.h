@@ -151,10 +151,19 @@ class DeepseekV41DraftModel final {
         util::get_bool_env("XLLM_DSV41_WCTX_GRAPH", true);
     static const int64_t wctx_graph_max_rows =
         util::get_int_env("XLLM_DSV41_WCTX_GRAPH_MAX_ROWS", 24);
+    // W6H-3: Bucket-pad wctx MUSA graphs to {6, 12, 24} using slot=-1 (skipped by scatter_small_cache)
+    // Eliminates ~20 mid-run wctx capture spikes (2.4-4.1ms each) during C=2/C=4!
+    static const bool wctx_bucket_pad =
+        util::get_bool_env("XLLM_DSV41_W6H_WCTX_BUCKET_PAD", true) &&
+        util::get_bool_env("XLLM_DSV41_DRAFT_SMALL_COMMIT", true);
     const int64_t rows = captured.size(0);
     if (enable_wctx_graph && rows >= 1 && rows <= wctx_graph_max_rows &&
         !kernel::musa::is_stream_capturing()) {
-      const WctxKey key{rows,
+      const int64_t bucket_rows =
+          wctx_bucket_pad
+              ? (rows <= 6 ? 6 : (rows <= 12 ? 12 : wctx_graph_max_rows))
+              : rows;
+      const WctxKey key{bucket_rows,
                         static_cast<int>(captured.scalar_type()),
                         static_cast<int>(positions.scalar_type()),
                         static_cast<int>(slots.scalar_type())};
@@ -172,13 +181,15 @@ class DeepseekV41DraftModel final {
       }
       if (it == wctx_graphs_.end()) {
         auto entry = std::make_unique<WctxGraphEntry>();
-        entry->captured = torch::empty_like(captured);
-        entry->positions = torch::empty_like(positions);
-        entry->slots = torch::empty_like(slots);
+        auto cap_sizes = captured.sizes().vec();
+        cap_sizes[0] = bucket_rows;
+        entry->captured = torch::zeros(cap_sizes, captured.options());
+        entry->positions = torch::zeros({bucket_rows}, positions.options());
+        entry->slots = torch::full({bucket_rows}, -1, slots.options());
         entry->caches = swa_caches;
-        entry->captured.copy_(captured);
-        entry->positions.copy_(positions);
-        entry->slots.copy_(slots);
+        entry->captured.narrow(0, 0, rows).copy_(captured);
+        entry->positions.narrow(0, 0, rows).copy_(positions);
+        entry->slots.narrow(0, 0, rows).copy_(slots);
         const int32_t dev_idx = embedding_.get_device();
         std::unique_lock<std::shared_mutex> lock(
             cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
@@ -191,7 +202,7 @@ class DeepseekV41DraftModel final {
         cap_s.synchronize();
         {
           c10::StreamGuard sg(cap_s.unwrap());
-          // Warmup writes real current-step KV into exact current slots (idempotent!)
+          // Warmup writes real current-step KV into exact current slots (pad slots=-1 are skipped!)
           (void)run_eager(entry->captured, entry->positions, entry->slots, entry->caches);
           cap_s.synchronize();
           if (!wctx_pool_.has_value()) {
@@ -206,18 +217,23 @@ class DeepseekV41DraftModel final {
           entry->graph = std::move(g);
           entry->output = std::move(out);
         }
-        LOG_FIRST_N(INFO, 4) << "V41_W5N_WCTX_GRAPH_CAPTURED rows=" << rows;
+        LOG_FIRST_N(INFO, 6) << "V41_W6H_WCTX_GRAPH_CAPTURED bucket=" << bucket_rows
+                             << " rows=" << rows;
         entry->graph->replay();
-        torch::Tensor ret = entry->output;
+        torch::Tensor ret = entry->output.narrow(0, 0, rows);
         wctx_graphs_.emplace(key, std::move(entry));
         return ret;
       } else if (cache_match) {
         auto& entry = *it->second;
-        entry.captured.copy_(captured);
-        entry.positions.copy_(positions);
-        entry.slots.copy_(slots);
+        if (rows < bucket_rows) {
+          entry.slots.fill_(-1);
+          entry.positions.zero_();
+        }
+        entry.captured.narrow(0, 0, rows).copy_(captured);
+        entry.positions.narrow(0, 0, rows).copy_(positions);
+        entry.slots.narrow(0, 0, rows).copy_(slots);
         entry.graph->replay();
-        return entry.output;
+        return entry.output.narrow(0, 0, rows);
       }
     }
     return run_eager(captured, positions, slots, swa_caches);

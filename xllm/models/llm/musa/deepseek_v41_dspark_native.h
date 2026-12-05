@@ -100,8 +100,9 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           (static_draft_ && (draft_custom_allreduce_ || dp_size() > 1)));
     markov_fp32_logits_ =
         util::get_bool_env("XLLM_DSV41_MARKOV_FP32_LOGITS", false);
+    // W6H-3 (Codex R60): default fused small-row scatter ON (zero argsort/nonzero D2H syncs!)
     draft_small_commit_ =
-        util::get_bool_env("XLLM_DSV41_DRAFT_SMALL_COMMIT", false);
+        util::get_bool_env("XLLM_DSV41_DRAFT_SMALL_COMMIT", true);
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader) override {

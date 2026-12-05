@@ -1222,6 +1222,410 @@ __global__ void __launch_bounds__(64)
 }
 
 
+
+// W6H-2a: Single-Kernel 1-Wave (<=60 blocks) 1-Barrier Split AR + mHC + In-Register RMSNorm!
+// Supports M=1..24 with 1 exact wave on 60-MP X10000:
+//   mode 0 (M<=6):  chunks=10, BlockThreads=64,  MaxIter=1 (<=60 blocks)
+//   mode 1 (M<=12): chunks=5,  BlockThreads=128, MaxIter=1 (<=60 blocks)
+//   mode 2 (M<=24): chunks=2,  BlockThreads=160, MaxIter=2 (<=48 blocks)
+// Mode-separated done_u32 prevents mixed-divisor deadlock across dynamic M transitions!
+template <int ngpus, int FlushMode, int BlockThreads, int MaxIter>
+__global__ void __launch_bounds__(BlockThreads, 1)
+    cross_device_ar_mhc_post_split_single_1barrier_v2(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        uint32_t* __restrict__ mhc_scratch_u32,
+        int rank,
+        int M,
+        int hidden,
+        int chunks_per_row,
+        int chunk_mode,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+
+  const int vec_cols = hidden >> 3;
+  const int cols_per_chunk = vec_cols / chunks_per_row;
+  const int t = static_cast<int>(blockIdx.x) / chunks_per_row;
+  const int chunk = static_cast<int>(blockIdx.x) - t * chunks_per_row;
+  const int c_start = chunk * cols_per_chunk;
+  const int c_end = c_start + cols_per_chunk;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  if (t < M) {
+    const P* src_row = reinterpret_cast<const P*>(raw_input + static_cast<size_t>(t) * hidden);
+    const P* add_row = (opt_addend != nullptr)
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+    P* dst_row = self_buf + row_vec_base;
+#pragma unroll
+    for (int it = 0; it < MaxIter; ++it) {
+      const int c = c_start + it * BlockThreads + static_cast<int>(threadIdx.x);
+      if (c < c_end) {
+        P v = src_row[c];
+        if (add_row != nullptr) {
+          const P bv = add_row[c];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            v.data[i] = downcast_s<nv_bfloat16>(upcast_s(v.data[i]) + upcast_s(bv.data[i]));
+          }
+        }
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(dst_row + c, v);
+        } else {
+          dst_row[c] = v;
+        }
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {h_pre[t * 4 + 0], h_pre[t * 4 + 1], h_pre[t * 4 + 2], h_pre[t * 4 + 3]};
+
+  float pre_f[MaxIter][8];
+  float sq = 0.0f;
+#pragma unroll
+  for (int it = 0; it < MaxIter; ++it) {
+    const int c = c_start + it * BlockThreads + static_cast<int>(threadIdx.x);
+    if (c < c_end) {
+      P vraw;
+      if constexpr (FlushMode >= 3) {
+        vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      } else {
+        vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      }
+      const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+      const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+      const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+      const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+      float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        vf[i] = upcast_s(vraw.data[i]);
+        f0[i] = upcast_s(r0.data[i]);
+        f1[i] = upcast_s(r1.data[i]);
+        f2[i] = upcast_s(r2.data[i]);
+        f3[i] = upcast_s(r3.data[i]);
+        acc[i] = 0.0f;
+      }
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float ps = p[s];
+        const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+        const float aps = ap[s];
+        P oraw;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+              c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+          oraw.data[i] = rv;
+          acc[i] += upcast_s(rv) * aps;
+        }
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 pv = downcast_s<nv_bfloat16>(acc[i]);
+        const float v = upcast_s(pv);
+        pre_f[it][i] = v;
+        sq += v * v;
+      }
+    }
+  }
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  constexpr int kWarps = BlockThreads / 32;
+  __shared__ float s_w[kWarps];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float blk_sq = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) blk_sq += s_w[w];
+    const int sslot = static_cast<int>(slot_id & 3u);
+    const int row_base = sslot * 256 + t * chunks_per_row;
+    uint32_t* psq_u32 = mhc_scratch_u32;
+    uint32_t* done_u32 = mhc_scratch_u32 + 1024 + (chunk_mode * 4 + sslot) * 32 + t;
+    st_flag_volatile(&psq_u32[row_base + chunk], __float_as_uint(blk_sq));
+    __threadfence();
+    const uint32_t my_ticket = atomicAdd(done_u32, 1u) + 1u;
+    const uint32_t uchunks = static_cast<uint32_t>(chunks_per_row);
+    const uint32_t target = ((my_ticket - 1u) / uchunks + 1u) * uchunks;
+    while (ld_flag_volatile(done_u32) < target) {}
+    __threadfence();
+    float sum_sq = 0.0f;
+    for (int k = 0; k < chunks_per_row; ++k) {
+      sum_sq += __uint_as_float(ld_flag_volatile(&psq_u32[row_base + k]));
+    }
+    s_inv = rsqrtf(sum_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+#pragma unroll
+  for (int it = 0; it < MaxIter; ++it) {
+    const int c = c_start + it * BlockThreads + static_cast<int>(threadIdx.x);
+    if (c < c_end) {
+      const P wv = reinterpret_cast<const P*>(norm_w)[c];
+      P ov;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        ov.data[i] = downcast_s<nv_bfloat16>(pre_f[it][i] * inv * upcast_s(wv.data[i]));
+      }
+      reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+    }
+  }
+}
+
+// W6H-2b: Single-Kernel 1-Wave (<=60 blocks) 1-Barrier W4A8 Combine + SharedAdd + AR + mHC + In-Register RMSNorm!
+template <int ngpus, int FlushMode, int BlockThreads, int MaxIter>
+__global__ void __launch_bounds__(BlockThreads, 1)
+    cross_device_w4a8_combine_ar_mhc_split_single_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,
+        const int64_t* __restrict__ expert_ids,
+        const int32_t* __restrict__ route_rows,
+        const float* __restrict__ route_weights,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        uint32_t* __restrict__ mhc_scratch_u32,
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        int chunks_per_row,
+        int chunk_mode,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+
+  const int vec_cols = hidden >> 3;
+  const int cols_per_chunk = vec_cols / chunks_per_row;
+  const int t = static_cast<int>(blockIdx.x) / chunks_per_row;
+  const int chunk = static_cast<int>(blockIdx.x) - t * chunks_per_row;
+  const int c_start = chunk * cols_per_chunk;
+  const int c_end = c_start + cols_per_chunk;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  if (t < M) {
+    int64_t e_off[16];
+    float e_wt[16];
+    int n_loc = 0;
+    const int k_lim = topk < 16 ? topk : 16;
+    for (int s = 0; s < k_lim; ++s) {
+      const int route = t * topk + s;
+      const int32_t r = route_rows[route];
+      if (r >= 0) {
+        const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+        e_off[n_loc] = (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(r)) * hidden;
+        e_wt[n_loc] = route_weights[route];
+        ++n_loc;
+      }
+    }
+    P* dst_row = self_buf + row_vec_base;
+    const P* add_row = (opt_addend != nullptr)
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+#pragma unroll
+    for (int it = 0; it < MaxIter; ++it) {
+      const int c = c_start + it * BlockThreads + static_cast<int>(threadIdx.x);
+      if (c < c_end) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int s = 0; s < n_loc; ++s) {
+          const P ev = reinterpret_cast<const P*>(expert_output + e_off[s])[c];
+          const float w = e_wt[s];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            acc[i] += upcast_s(ev.data[i]) * w;
+          }
+        }
+        P out_v;
+        if (add_row != nullptr) {
+          const P bv = add_row[c];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            out_v.data[i] = downcast_s<nv_bfloat16>(
+                upcast_s(downcast_s<nv_bfloat16>(acc[i])) + upcast_s(bv.data[i]));
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            out_v.data[i] = downcast_s<nv_bfloat16>(acc[i]);
+          }
+        }
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(dst_row + c, out_v);
+        } else {
+          dst_row[c] = out_v;
+        }
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {h_pre[t * 4 + 0], h_pre[t * 4 + 1], h_pre[t * 4 + 2], h_pre[t * 4 + 3]};
+
+  float pre_f[MaxIter][8];
+  float sq = 0.0f;
+#pragma unroll
+  for (int it = 0; it < MaxIter; ++it) {
+    const int c = c_start + it * BlockThreads + static_cast<int>(threadIdx.x);
+    if (c < c_end) {
+      P vraw;
+      if constexpr (FlushMode >= 3) {
+        vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      } else {
+        vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      }
+      const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+      const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+      const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+      const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+      float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        vf[i] = upcast_s(vraw.data[i]);
+        f0[i] = upcast_s(r0.data[i]);
+        f1[i] = upcast_s(r1.data[i]);
+        f2[i] = upcast_s(r2.data[i]);
+        f3[i] = upcast_s(r3.data[i]);
+        acc[i] = 0.0f;
+      }
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float ps = p[s];
+        const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+        const float aps = ap[s];
+        P oraw;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+              c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+          oraw.data[i] = rv;
+          acc[i] += upcast_s(rv) * aps;
+        }
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 pv = downcast_s<nv_bfloat16>(acc[i]);
+        const float v = upcast_s(pv);
+        pre_f[it][i] = v;
+        sq += v * v;
+      }
+    }
+  }
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  constexpr int kWarps = BlockThreads / 32;
+  __shared__ float s_w[kWarps];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float blk_sq = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) blk_sq += s_w[w];
+    const int sslot = static_cast<int>(slot_id & 3u);
+    const int row_base = sslot * 256 + t * chunks_per_row;
+    uint32_t* psq_u32 = mhc_scratch_u32;
+    uint32_t* done_u32 = mhc_scratch_u32 + 1024 + (chunk_mode * 4 + sslot) * 32 + t;
+    st_flag_volatile(&psq_u32[row_base + chunk], __float_as_uint(blk_sq));
+    __threadfence();
+    const uint32_t my_ticket = atomicAdd(done_u32, 1u) + 1u;
+    const uint32_t uchunks = static_cast<uint32_t>(chunks_per_row);
+    const uint32_t target = ((my_ticket - 1u) / uchunks + 1u) * uchunks;
+    while (ld_flag_volatile(done_u32) < target) {}
+    __threadfence();
+    float sum_sq = 0.0f;
+    for (int k = 0; k < chunks_per_row; ++k) {
+      sum_sq += __uint_as_float(ld_flag_volatile(&psq_u32[row_base + k]));
+    }
+    s_inv = rsqrtf(sum_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+#pragma unroll
+  for (int it = 0; it < MaxIter; ++it) {
+    const int c = c_start + it * BlockThreads + static_cast<int>(threadIdx.x);
+    if (c < c_end) {
+      const P wv = reinterpret_cast<const P*>(norm_w)[c];
+      P ov;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        ov.data[i] = downcast_s<nv_bfloat16>(pre_f[it][i] * inv * upcast_s(wv.data[i]));
+      }
+      reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+    }
+  }
+}
+
 // Wave 6G-1a: 2-Stage (ReduceScatter + AllGather) Fused AR + mHC Post-Combine + Pre-Mix
 // Cuts MTLink peer reads by 4.0x at M=16..32 (1.72MB -> 430KB at M=24)!
 // Uses 4 chunks/row (M*4 blocks, 64 threads/block), slotA=[0..512KB), slotB=[512KB..1MB).
@@ -2156,8 +2560,9 @@ class CustomAllreduce {
     for (int i = 0; i < world_size_; i++) {
       sg_.signals[i] = signals[i];
     }
-    CUDACHECK(cudaMalloc(&mhc_psq_, 512 * sizeof(float)));
-    CUDACHECK(cudaMemset(mhc_psq_, 0, 512 * sizeof(float)));
+    // W6H-2: 2048 u32s = [0..1023] 4 slots x 256 psq + [1024..1407] 3 modes x 4 slots x 32 done_cnt
+    CUDACHECK(cudaMalloc(&mhc_psq_, 2048 * sizeof(float)));
+    CUDACHECK(cudaMemset(mhc_psq_, 0, 2048 * sizeof(float)));
   }
 
   char* open_ipc_handle(const void* ipc_handle) {
@@ -2734,6 +3139,45 @@ class CustomAllreduce {
       }
     }
     if (w6e_chunks > 0) {
+      // W6H-2a: Single-kernel 1-wave (<=60 blocks) AR+mHC+RMSNorm for M=1..24!
+      static const bool w6h_single_1wave = []() {
+        const char* e = std::getenv("XLLM_DSV41_W6H_SINGLE_1WAVE_AR_MHC");
+        return !(e && e[0] == '0');
+      }();
+      if (w6h_single_1wave && use_single_k && do_norm && world_size_ == 8 &&
+          M >= 1 && M <= 24 && hidden == 5120) {
+        static const int w6h_fm = []() {
+          const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+          return (e && e[0]) ? std::atoi(e) : 2;
+        }();
+        uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
+        auto launch_v2 = [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          if (M <= 6) {
+            cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 64, 1><<<M * 10, 64, 0, stream>>>(
+                ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 10, 0, eps,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+          } else if (M <= 12) {
+            cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 128, 1><<<M * 5, 128, 0, stream>>>(
+                ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 5, 1, eps,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+          } else {
+            cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 160, 2><<<M * 2, 160, 0, stream>>>(
+                ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 2, 2, eps,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+          }
+        };
+        if (w6h_fm == 0) launch_v2(std::integral_constant<int, 0>{});
+        else if (w6h_fm == 1) launch_v2(std::integral_constant<int, 1>{});
+        else if (w6h_fm == 3) launch_v2(std::integral_constant<int, 3>{});
+        else if (w6h_fm == 4) launch_v2(std::integral_constant<int, 4>{});
+        else if (w6h_fm == 5) launch_v2(std::integral_constant<int, 5>{});
+        else launch_v2(std::integral_constant<int, 2>{});
+        return;
+      }
       const int kChunks = w6e_chunks;
       const int sblocks = M * kChunks;  // e.g. 60 for M=6, 120 for M=12, 120 for M=24!
       if (use_single_k && do_norm && M <= 6 && ((hidden >> 3) / kChunks) <= 64) {
@@ -3099,7 +3543,56 @@ class CustomAllreduce {
       }
     }
     if (w6g_w4_chunks > 0) {
-      const int kChunks = w6g_w4_chunks;
+      // W6H-2b: Single-kernel 1-wave (<=60 blocks) W4A8 combine + AR + mHC + RMSNorm for M=1..24!
+      static const bool w6h_w4_single = []() {
+        const char* e = std::getenv("XLLM_DSV41_W6H_SINGLE_1WAVE_AR_MHC");
+        return !(e && e[0] == '0');
+      }();
+      static const bool w6h_use_single_k = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5R_SINGLE_KERNEL_AR_MHC");
+        return (e && e[0] == '1');
+      }();
+      if (w6h_w4_single && w6h_use_single_k && do_norm && world_size_ == 8 &&
+          M >= 1 && M <= 24 && hidden == 5120) {
+        static const int w6h_w4_fm = []() {
+          const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+          return (e && e[0]) ? std::atoi(e) : 2;
+        }();
+        uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
+        auto launch_w4v2 = [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          if (M <= 6) {
+            cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 64, 1><<<M * 10, 64, 0, stream>>>(
+                ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                rank_, M, hidden, topk, first_expert, capacity, 10, 0, eps,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+          } else if (M <= 12) {
+            cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 128, 1><<<M * 5, 128, 0, stream>>>(
+                ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                rank_, M, hidden, topk, first_expert, capacity, 5, 1, eps,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+          } else {
+            cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 160, 2><<<M * 2, 160, 0, stream>>>(
+                ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                rank_, M, hidden, topk, first_expert, capacity, 2, 2, eps,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+          }
+        };
+        if (w6h_w4_fm == 0) launch_w4v2(std::integral_constant<int, 0>{});
+        else if (w6h_w4_fm == 1) launch_w4v2(std::integral_constant<int, 1>{});
+        else if (w6h_w4_fm == 3) launch_w4v2(std::integral_constant<int, 3>{});
+        else if (w6h_w4_fm == 4) launch_w4v2(std::integral_constant<int, 4>{});
+        else if (w6h_w4_fm == 5) launch_w4v2(std::integral_constant<int, 5>{});
+        else launch_w4v2(std::integral_constant<int, 2>{});
+        return;
+      }
+      // For L39 (do_norm==false) or fallback, also prefer 1-wave chunks when w6h_w4_single is ON
+      const int kChunks = (w6h_w4_single && world_size_ == 8 && hidden == 5120 && M <= 24)
+                              ? (M <= 6 ? 10 : (M <= 12 ? 5 : 2))
+                              : w6g_w4_chunks;
       const int sblocks = M * kChunks;
       const int do_norm_i = do_norm ? 1 : 0;
       switch (world_size_) {
