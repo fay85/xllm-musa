@@ -1027,24 +1027,54 @@ class DeepseekV41Attention final {
                                     config_.window,
                                     config_.scale,
                                     config_.sparse_library_path);
+    // Round 59: route the eager draft read through the fused singular SWA
+    // read kernel (the production static-path kernel) instead of the
+    // per-request aten window chains. Constructive bit-identity: the kernel
+    // writes the same ring rows (0.0f where position < 0, matching the aten
+    // where-zeroing), the same picks (same mask per query row, int64, exact
+    // window+queries width, no padding), and the attention entry is
+    // unchanged. OFF (=0) restores the exact aten path.
+    static const bool draft_fused_read = util::get_bool_env(
+        "XLLM_DSV41_DRAFT_FUSED_READ", /*default_value=*/true);
+    torch::Tensor previous_contexts_device;
+    if (draft_fused_read) {
+      previous_contexts_device =
+          torch::tensor(previous_contexts,
+                        torch::TensorOptions().dtype(torch::kInt64))
+              .to(hidden.device(), /*non_blocking=*/true);
+    }
     if (num_reqs == 1) {
-      const torch::Tensor attention = paged.forward_draft_block(
-          query, current_kv, swa_table, previous_contexts[0], weights_.sink);
+      const torch::Tensor attention =
+          draft_fused_read
+              ? paged.forward_draft_block_static(
+                    query, current_kv, swa_table, previous_contexts_device,
+                    weights_.sink)
+              : paged.forward_draft_block(
+                    query, current_kv, swa_table, previous_contexts[0],
+                    weights_.sink);
       return projection_.project_output(attention, positions, rope_table);
     }
     std::vector<torch::Tensor> parts(num_reqs);
     run_batched_streams(
         hidden.device(),
         num_reqs,
-        {&query, &current_kv, &swa_table, &swa_cache, &weights_.sink},
+        {&query, &current_kv, &swa_table, &swa_cache, &weights_.sink,
+         &previous_contexts_device},
         [&](int64_t r) -> torch::Tensor {
           const int64_t off = r * per_req_q;
-          return paged.forward_draft_block(
-              query.narrow(0, off, per_req_q),
-              current_kv.narrow(0, off, per_req_q),
-              swa_table.narrow(0, r, 1),
-              previous_contexts[r],
-              weights_.sink);
+          return draft_fused_read
+                     ? paged.forward_draft_block_static(
+                           query.narrow(0, off, per_req_q),
+                           current_kv.narrow(0, off, per_req_q),
+                           swa_table.narrow(0, r, 1),
+                           previous_contexts_device.narrow(0, r, 1),
+                           weights_.sink)
+                     : paged.forward_draft_block(
+                           query.narrow(0, off, per_req_q),
+                           current_kv.narrow(0, off, per_req_q),
+                           swa_table.narrow(0, r, 1),
+                           previous_contexts[r],
+                           weights_.sink);
         },
         parts);
     return projection_.project_output(
