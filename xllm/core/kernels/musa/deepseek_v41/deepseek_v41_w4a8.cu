@@ -286,17 +286,19 @@ __global__ void __launch_bounds__(256) w5v_dispatch_quant_static_hw_nozero_kerne
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   // W5X_NON_DIVERGENT_SYNC
   // Part A: blocks [0, local_experts) write exact counts[b] directly without torch::zeros!
+  // W6A: use all 8 warps (256 threads) to cover total_routes <= 256 (C=1,2,4) & local_experts <= 192.
   if (b < local_experts) {
-    __shared__ int32_t s_cnt[2];
-    if (threadIdx.x < 64) {
-      const int64_t target_exp = static_cast<int64_t>(first_expert + b);
-      const int32_t lane = static_cast<int32_t>(threadIdx.x);
-      const int32_t hit = (lane < total_routes && expert_ids[lane] == target_exp) ? 1 : 0;
-      const uint32_t m = __ballot_sync(0xffffffffu, hit != 0);
-      if ((lane & 31) == 0) s_cnt[lane >> 5] = __popc(m);
-    }
+    __shared__ int32_t s_cnt[8];
+    const int64_t target_exp = static_cast<int64_t>(first_expert + b);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x);
+    const int32_t hit = (lane < total_routes && expert_ids[lane] == target_exp) ? 1 : 0;
+    const uint32_t m = __ballot_sync(0xffffffffu, hit != 0);
+    if ((lane & 31) == 0) s_cnt[lane >> 5] = __popc(m);
     __syncthreads();
-    if (threadIdx.x == 0) counts[b] = s_cnt[0] + s_cnt[1];
+    if (threadIdx.x == 0) {
+      counts[b] = s_cnt[0] + s_cnt[1] + s_cnt[2] + s_cnt[3] +
+                  s_cnt[4] + s_cnt[5] + s_cnt[6] + s_cnt[7];
+    }
   }
   if (b >= total_routes) return;
 
@@ -307,8 +309,8 @@ __global__ void __launch_bounds__(256) w5v_dispatch_quant_static_hw_nozero_kerne
     return;
   }
   __shared__ int32_t shared_row;
-  __shared__ int32_t s_row[2];
-  if (threadIdx.x < 64) {
+  __shared__ int32_t s_row[8];
+  {
     const int32_t lane = static_cast<int32_t>(threadIdx.x);
     const int32_t hit = (lane < b && expert_ids[lane] == exp_id) ? 1 : 0;
     const uint32_t m = __ballot_sync(0xffffffffu, hit != 0);
@@ -316,7 +318,8 @@ __global__ void __launch_bounds__(256) w5v_dispatch_quant_static_hw_nozero_kerne
   }
   __syncthreads();
   if (threadIdx.x == 0) {
-    const int32_t row = s_row[0] + s_row[1];
+    const int32_t row = s_row[0] + s_row[1] + s_row[2] + s_row[3] +
+                        s_row[4] + s_row[5] + s_row[6] + s_row[7];
     shared_row = row;
     route_rows[b] = row;
     scales[local_expert * capacity + row] = static_scale;
@@ -689,7 +692,7 @@ std::optional<DeepseekV41W4A8Dispatch> dispatch(const torch::Tensor& input,
       util::get_bool_env("XLLM_DSV41_W5V_ZERO_FREE_DISPATCH", true);
   const bool use_nozero =
       !compact && w5v_zero_free && w5s_hw_fp8 && static_scale > 0.0 &&
-      (input.size(1) % 4) == 0 && expert_ids.numel() <= 64 && local_experts <= 64;
+      (input.size(1) % 4) == 0 && expert_ids.numel() <= 256 && local_experts <= 192;
   if (!compact) {
     counts = use_nozero
         ? torch::empty({local_experts}, input.options().dtype(torch::kInt32))

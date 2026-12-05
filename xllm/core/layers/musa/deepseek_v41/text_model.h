@@ -688,6 +688,19 @@ class DeepseekV41TextModel final {
         LOG(INFO) << "V41_DIAGNOSTIC layer begin index=" << index
                   << " q=" << hidden.size(0) << " kv=" << context_length;
       }
+      static const bool pf_layer_prof =
+          util::get_bool_env("XLLM_V41_PREFILL_LAYER_PROF", false);
+      static int pf_prof_done = 0;
+      const bool do_pf_prof_now =
+          pf_layer_prof && decode_capacity == 0 && !cache_only &&
+          input_ids.numel() >= 450 && input_ids.numel() <= 1500 &&
+          pf_prof_done < 2;
+      musaEvent_t pf_ev0 = nullptr, pf_ev1 = nullptr;
+      if (do_pf_prof_now) {
+        musaEventCreate(&pf_ev0);
+        musaEventCreate(&pf_ev1);
+        musaEventRecord(pf_ev0, c10::musa::getCurrentMUSAStream(hidden.get_device()).stream());
+      }
       const DeepseekV41ProfileRange layer_range("V41/layer",
                                                 static_cast<int64_t>(index));
       const torch::Tensor& table =
@@ -787,6 +800,32 @@ class DeepseekV41TextModel final {
           carried_attn_norm.reset();
         }
         carried_attn_meta = std::move(next_meta_buf);
+      }
+      if (do_pf_prof_now) {
+        auto st = c10::musa::getCurrentMUSAStream(hidden.get_device());
+        musaEventRecord(pf_ev1, st.stream());
+        musaEventSynchronize(pf_ev1);
+        float ms = 0.0f;
+        musaEventElapsedTime(&ms, pf_ev0, pf_ev1);
+        musaEventDestroy(pf_ev0);
+        musaEventDestroy(pf_ev1);
+        static double pf_sum = 0.0, pf_early = 0.0, pf_late = 0.0;
+        if (index == 0) { pf_sum = 0.0; pf_early = 0.0; pf_late = 0.0; }
+        pf_sum += ms;
+        if (partition_early && index < static_cast<size_t>(late_layer_start_)) pf_early += ms;
+        else pf_late += ms;
+        if (index < 6 || index == 8 || index == 20 || index == 21 || index == 39) {
+          LOG(INFO) << "V41_PF_LAYER_PROF idx=" << index
+                    << " toks=" << input_ids.numel() << " ctx=" << context_length
+                    << " part=" << (partition_early && index < static_cast<size_t>(late_layer_start_))
+                    << " ms=" << ms;
+        }
+        if (index + 1 == layers_.size()) {
+          LOG(INFO) << "V41_PF_LAYER_SUM toks=" << input_ids.numel()
+                    << " ctx=" << context_length << " total_ms=" << pf_sum
+                    << " early_ms=" << pf_early << " late_ms=" << pf_late;
+          pf_prof_done++;
+        }
       }
       if (diagnostic_progress) {
         LOG(INFO) << "V41_DIAGNOSTIC layer enqueued index=" << index
@@ -1032,6 +1071,24 @@ class DeepseekV41TextModel final {
       } else {
         next_norm_ptr = &norm_;
       }
+      static const bool b4_layer_prof =
+          util::get_bool_env("XLLM_V41_B4_LAYER_PROF", false);
+      static int b4_prof_done = 0;
+      musaStreamCaptureStatus b4_cap = musaStreamCaptureStatusNone;
+      if (b4_layer_prof && context_lengths.size() == 4 && b4_prof_done < 2) {
+        musaStreamIsCapturing(
+            c10::musa::getCurrentMUSAStream(hidden.get_device()).stream(),
+            &b4_cap);
+      }
+      const bool do_b4_prof =
+          b4_layer_prof && context_lengths.size() == 4 && b4_prof_done < 2 &&
+          b4_cap == musaStreamCaptureStatusNone;
+      musaEvent_t b4_ev0 = nullptr, b4_ev1 = nullptr;
+      if (do_b4_prof) {
+        musaEventCreate(&b4_ev0);
+        musaEventCreate(&b4_ev1);
+        musaEventRecord(b4_ev0, c10::musa::getCurrentMUSAStream(hidden.get_device()).stream());
+      }
       std::tie(hidden, pre_mix) = layers_[index]->forward_batched_decode(
           hidden,
           pre_mix,
@@ -1052,6 +1109,26 @@ class DeepseekV41TextModel final {
           batch_carried_meta.defined() ? &batch_carried_meta : nullptr,
           next_hc_ptr,
           next_hc_ptr != nullptr ? &next_meta_buf : nullptr);
+      if (do_b4_prof) {
+        auto st = c10::musa::getCurrentMUSAStream(hidden.get_device());
+        musaEventRecord(b4_ev1, st.stream());
+        musaEventSynchronize(b4_ev1);
+        float ms = 0.0f;
+        musaEventElapsedTime(&ms, b4_ev0, b4_ev1);
+        musaEventDestroy(b4_ev0);
+        musaEventDestroy(b4_ev1);
+        static double b4_sum = 0.0;
+        if (index == 0) b4_sum = 0.0;
+        b4_sum += ms;
+        LOG(INFO) << "V41_B4_LAYER_PROF idx=" << index
+                  << " rows=" << hidden.size(0) << " cap=" << shared[0].decode_capacity
+                  << " ms=" << ms;
+        if (index + 1 == layers_.size()) {
+          LOG(INFO) << "V41_B4_LAYER_SUM rows=" << hidden.size(0)
+                    << " cap=" << shared[0].decode_capacity << " total_ms=" << b4_sum;
+          b4_prof_done++;
+        }
+      }
       if (next_norm_buf.defined()) {
         batch_carried_norm = std::move(next_norm_buf);
       } else {

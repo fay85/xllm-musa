@@ -939,6 +939,8 @@ class DeepseekV41Decoder final {
         fused_ar_mhc_bd && fuse_mid_bd && !fuse_meta_norm_bd && use_fast_mhc &&
         !shared.empty() &&
         attention_.can_skip_tp8_allreduce_batched(attn_norm.size(0), shared[0].decode_capacity);
+    ProcessGroup* batched_idx_tp =
+        attention_group_ != nullptr ? attention_group_ : attention_.decode_tp_group();
     torch::Tensor attn_output =
         attention_.forward_batched_decode(attn_norm,
                                           positions,
@@ -949,7 +951,7 @@ class DeepseekV41Decoder final {
                                           index_table,
                                           context_lengths,
                                           shared,
-                                          attention_group_,
+                                          batched_idx_tp,
                                           /*skip_tp8_allreduce=*/try_fuse_bd);
     if (attn_meta_in_flight) {
       attn_meta_ov->join(attn_meta_future);

@@ -266,6 +266,81 @@ class DeepseekV41Checkpoint final {
     return {weights, scales};
   }
 
+  // W6A: Strided EP x TP INT4 expert loader (slices w1/w3 rows or w2 K-cols by 256-aligned inter_len).
+  std::pair<torch::Tensor, torch::Tensor> int4_experts_strided_tp(
+      const std::string& prefix,
+      const std::vector<std::string>& projections,
+      int64_t ep_group_id,
+      int64_t ep_groups,
+      int64_t count,
+      int64_t inter_offset,
+      int64_t inter_len,
+      bool is_down) const {
+    CHECK_GE(ep_group_id, 0);
+    CHECK_GT(ep_groups, 0);
+    CHECK_LT(ep_group_id, ep_groups);
+    CHECK_GT(count, 0);
+    CHECK_EQ(inter_offset % 256, 0);
+    CHECK_EQ(inter_len % 256, 0);
+    const std::string initial =
+        prefix + "." + std::to_string(ep_group_id) + "." + projections.front();
+    const torch::Tensor first_weight = tensor(initial + ".weight");
+    const torch::Tensor first_scale = tensor(initial + ".weight_scale_inv");
+    CHECK_EQ(first_weight.scalar_type(), torch::kInt8);
+    CHECK_EQ(first_scale.scalar_type(), torch::kFloat32);
+    if (!is_down) {
+      CHECK_EQ(projections.size(), 2u);
+      CHECK_LE(inter_offset + inter_len, first_weight.size(0));
+      torch::Tensor weights =
+          torch::empty({count, inter_len * 2, first_weight.size(1)},
+                       options_.dtype(torch::kInt8));
+      torch::Tensor scales =
+          torch::empty({count, inter_len * 2, first_scale.size(1)},
+                       options_.dtype(torch::kBFloat16));
+      for (int64_t index = 0; index < count; ++index) {
+        const int64_t orig_expert = index * ep_groups + ep_group_id;
+        for (size_t p = 0; p < 2; ++p) {
+          const std::string key = prefix + "." + std::to_string(orig_expert) +
+                                  "." + projections[p];
+          const torch::Tensor w =
+              tensor(key + ".weight").narrow(0, inter_offset, inter_len);
+          const torch::Tensor sc =
+              tensor(key + ".weight_scale_inv").narrow(0, inter_offset, inter_len);
+          const int64_t dst_off = static_cast<int64_t>(p) * inter_len;
+          weights.select(0, index).narrow(0, dst_off, inter_len).copy_(w);
+          scales.select(0, index).narrow(0, dst_off, inter_len).copy_(sc);
+        }
+      }
+      return {weights, scales};
+    } else {
+      CHECK_EQ(projections.size(), 1u);
+      const int64_t col_off = inter_offset / 2;
+      const int64_t col_len = inter_len / 2;
+      const int64_t sc_off = inter_offset / 128;
+      const int64_t sc_len = inter_len / 128;
+      CHECK_LE(col_off + col_len, first_weight.size(1));
+      CHECK_LE(sc_off + sc_len, first_scale.size(1));
+      torch::Tensor weights =
+          torch::empty({count, first_weight.size(0), col_len},
+                       options_.dtype(torch::kInt8));
+      torch::Tensor scales =
+          torch::empty({count, first_scale.size(0), sc_len},
+                       options_.dtype(torch::kBFloat16));
+      for (int64_t index = 0; index < count; ++index) {
+        const int64_t orig_expert = index * ep_groups + ep_group_id;
+        const std::string key = prefix + "." + std::to_string(orig_expert) +
+                                "." + projections[0];
+        const torch::Tensor w =
+            tensor(key + ".weight").narrow(1, col_off, col_len);
+        const torch::Tensor sc =
+            tensor(key + ".weight_scale_inv").narrow(1, sc_off, sc_len);
+        weights.select(0, index).copy_(w);
+        scales.select(0, index).copy_(sc);
+      }
+      return {weights, scales};
+    }
+  }
+
   double int4_input_scale_strided(const std::string& prefix,
                                   const std::vector<std::string>& projections,
                                   int64_t rank,

@@ -94,9 +94,11 @@ class DeepseekV41HyperConnection final {
         util::get_bool_env("XLLM_DSV41_W5V_WMMA_MHC_META", false);
     static const int64_t w5v_wmma_mhc_splits =
         util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_SPLITS", 64);
+    static const int64_t w5v_wmma_mhc_max =
+        util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 32);
     if (w5v_wmma_mhc && fn_bf16_pad32_.defined() &&
         packed.scalar_type() == torch::kBFloat16 &&
-        packed.size(0) >= 1 && packed.size(0) <= 8 &&
+        packed.size(0) >= 1 && packed.size(0) <= w5v_wmma_mhc_max &&
         (fn_bf16_pad32_.size(1) % 32) == 0) {
       LOG_FIRST_N(INFO, 2) << "V41_W5V_WMMA_MHC_META_ACTIVE rows=" << packed.size(0)
                            << " splits=" << w5v_wmma_mhc_splits;

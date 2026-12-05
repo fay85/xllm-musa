@@ -9,6 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch_musa/csrc/core/MUSACachingAllocator.h>
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -188,6 +189,24 @@ class DeepseekV41DraftGraph final {
     deepseek_v41_copy_graph_ring_table(entry.input.table, table);
     if (num_reqs == 1) {
       entry.input.previous_context.fill_(previous_contexts[0]);
+    } else if (num_reqs <= 64) {
+      // W6A: 8-slot pinned ring buffer for async H2D (eliminates per-step blocking sync at B=2/4!)
+      struct PrevCtxPinRing {
+        torch::Tensor slots[8];
+        uint32_t seq = 0;
+      };
+      thread_local PrevCtxPinRing ring;
+      auto& pin = ring.slots[(ring.seq++) & 7u];
+      if (!pin.defined()) {
+        pin = torch::empty({64},
+                           torch::TensorOptions()
+                               .dtype(torch::kInt64)
+                               .device(torch::kCPU)
+                               .pinned_memory(true));
+      }
+      std::memcpy(pin.data_ptr<int64_t>(), previous_contexts.data(),
+                  static_cast<size_t>(num_reqs) * sizeof(int64_t));
+      entry.input.previous_context.copy_(pin.narrow(0, 0, num_reqs), /*non_blocking=*/true);
     } else {
       entry.input.previous_context.copy_(
           torch::tensor(previous_contexts, torch::kInt64), /*non_blocking=*/false);

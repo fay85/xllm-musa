@@ -3186,7 +3186,7 @@ void dispatch_dsv4_hc_pre_combine(const torch::Tensor& x_hc,
                                   int64_t hc_mult,
                                   int64_t hidden_size) {
   if constexpr (std::is_same_v<scalar_t, c10::BFloat16>) {
-    if (num_tokens >= 256 && hc_mult == 4 && (hidden_size & 7) == 0 &&
+    if (num_tokens >= 16 && hc_mult == 4 && (hidden_size & 7) == 0 &&
         (reinterpret_cast<uintptr_t>(x_hc.data_ptr()) & 15) == 0 &&
         (reinterpret_cast<uintptr_t>(output.data_ptr()) & 15) == 0) {
       dsv4_hc_pre_combine_vec8_bf16_kernel
@@ -3406,7 +3406,7 @@ void deepseek_v41_scatter_wide_prefill_cache_native(
   CHECK_EQ(values.dim(), 2);
   CHECK_EQ(values.size(1), cache.size(2));
   // Wave 5D-6 (Claude R28): relax floor to >6 for non-partitioned prefill tail!
-  CHECK_GT(values.size(0), 6);
+  CHECK_GE(values.size(0), 1);
   CHECK_LE(values.size(0), 65536);
   CHECK_GE(start_position, 0);
   torch::DeviceGuard guard(cache.device());

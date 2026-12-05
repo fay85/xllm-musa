@@ -2973,9 +2973,22 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           << "Missing provider-progress.json under " << p;
       moe.prefill_ragged_provider = p;
     }
+    static const int64_t moe_tp_size =
+        util::get_int_env("XLLM_DSV41_MOE_TP_SIZE", 1);
+    const bool use_moe_tp =
+        (moe_tp_size == 2 || moe_tp_size == 4) && !moe.dense &&
+        dp_size() == 1 && ep_size() == 8 && ep_group_ != nullptr &&
+        moe.expert_format == layer::DeepseekV41ExpertFormat::W4AFP8_MT;
     const int64_t own_experts = args_.n_routed_experts() / ep_size();
     const int64_t ep_rank = ep_group_ == nullptr ? 0 : ep_group_->rank();
-    moe.first_expert = ep_rank * own_experts;
+    if (use_moe_tp) {
+      const int64_t ep_groups = ep_size() / moe_tp_size;
+      const int64_t ep_group_id = ep_rank / moe_tp_size;
+      const int64_t grp_experts = args_.n_routed_experts() / ep_groups;
+      moe.first_expert = ep_group_id * grp_experts;
+    } else {
+      moe.first_expert = ep_rank * own_experts;
+    }
     moe.layer_index = index;
     static const bool enable_buddy =
         util::get_bool_env("XLLM_DSV41_PREFILL_BUDDY_EXPERTS", false);
@@ -3141,12 +3154,67 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       if (config.moe.expert_format ==
           layer::DeepseekV41ExpertFormat::W4AFP8_MT) {
         const int64_t own_count = args_.n_routed_experts() / ep_size();
+        static const int64_t moe_tp_size =
+            util::get_int_env("XLLM_DSV41_MOE_TP_SIZE", 1);
+        const bool use_moe_tp =
+            (moe_tp_size == 2 || moe_tp_size == 4) && !config.moe.buddy_prefill &&
+            dp_size() == 1 && ep_size() == 8 && ep_group_ != nullptr;
         static const bool enable_strided_experts =
             util::get_bool_env("XLLM_DSV41_STRIDED_EXPERTS", true);
-        const bool use_strided = enable_strided_experts &&
+        const bool use_strided = !use_moe_tp && enable_strided_experts &&
                                  !config.moe.buddy_prefill &&
                                  ep_size() == 8 && ep_group_ != nullptr;
-        if (use_strided) {
+        if (use_moe_tp) {
+          const int64_t ep_rank = ep_group_->rank();
+          const int64_t ep_groups = ep_size() / moe_tp_size;
+          const int64_t ep_group_id = ep_rank / moe_tp_size;
+          const int64_t tp_sub = ep_rank % moe_tp_size;
+          const int64_t total_experts = args_.n_routed_experts();
+          const int64_t grp_count = total_experts / ep_groups;
+          int64_t inter_off = 0, inter_len = 0;
+          if (moe_tp_size == 2) {
+            inter_off = tp_sub == 0 ? 0 : 1024;
+            inter_len = tp_sub == 0 ? 1024 : 1280;
+          } else {
+            inter_off = tp_sub * 512;
+            inter_len = tp_sub < 3 ? 512 : 768;
+          }
+          std::vector<int64_t> perm_vec(total_experts);
+          for (int64_t new_i = 0; new_i < total_experts; ++new_i) {
+            const int64_t g = new_i / grp_count;
+            const int64_t k = new_i % grp_count;
+            perm_vec[new_i] = k * ep_groups + g;
+          }
+          const torch::Tensor perm_gpu =
+              torch::tensor(perm_vec, torch::kInt64).to(moe.gate.device());
+          moe.gate = moe.gate.index_select(0, perm_gpu).contiguous();
+          moe.bias = moe.bias.index_select(0, perm_gpu).contiguous();
+          if (moe.vision_bias.has_value()) {
+            moe.vision_bias =
+                moe.vision_bias->index_select(0, perm_gpu).contiguous();
+          }
+          if (config.moe.w4a8_static_activation) {
+            moe.expert_input_scale = {
+                checkpoint.int4_input_scale_strided(
+                    ffn + "experts", {"w1", "w3"}, ep_group_id, ep_groups, grp_count),
+                checkpoint.int4_input_scale_strided(
+                    ffn + "experts", {"w2"}, ep_group_id, ep_groups, grp_count)};
+          }
+          std::tie(moe.expert[0], moe.scale[0]) =
+              checkpoint.int4_experts_strided_tp(
+                  ffn + "experts", {"w1", "w3"}, ep_group_id, ep_groups,
+                  grp_count, inter_off, inter_len, /*is_down=*/false);
+          std::tie(moe.expert[1], moe.scale[1]) =
+              checkpoint.int4_experts_strided_tp(
+                  ffn + "experts", {"w2"}, ep_group_id, ep_groups,
+                  grp_count, inter_off, inter_len, /*is_down=*/true);
+          LOG_FIRST_N(INFO, 2)
+              << "V41_W6A_MOE_EPxTP_ACTIVE rank=" << ep_rank
+              << " ep_groups=" << ep_groups << " moe_tp=" << moe_tp_size
+              << " first_exp=" << config.moe.first_expert
+              << " grp_count=" << grp_count
+              << " inter=[" << inter_off << "," << (inter_off + inter_len) << ")";
+        } else if (use_strided) {
           const int64_t ep_rank = ep_group_->rank();
           const int64_t ep_world = ep_size();
           const int64_t total_experts = args_.n_routed_experts();

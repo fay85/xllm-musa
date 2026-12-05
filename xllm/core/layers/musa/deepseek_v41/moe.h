@@ -243,6 +243,11 @@ class DeepseekV41Moe final {
     } else if (config_.buddy_prefill) {
       CHECK_EQ(count, own_count * 2);
       CHECK_EQ(config_.first_expert, own_count * ep_group_->rank());
+    } else if (count > own_count && (count % own_count) == 0 &&
+               (ep_group_->world_size() % (count / own_count)) == 0) {
+      // W6A: Hybrid EP x TP MoE sharding (e.g. EP4xTP2 count=96, EP2xTP4 count=192).
+      const int64_t moe_tp = count / own_count;
+      CHECK_EQ(config_.first_expert, (ep_group_->rank() / moe_tp) * count);
     } else {
       CHECK_EQ(count * ep_group_->world_size(), weights_.gate.size(0));
       CHECK_EQ(config_.first_expert, count * ep_group_->rank());

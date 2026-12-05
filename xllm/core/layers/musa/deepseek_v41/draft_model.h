@@ -124,7 +124,7 @@ class DeepseekV41DraftModel final {
             cap_in.narrow(1, attention_group_->rank() * k_loc, k_loc).contiguous();
         static const bool w5u_wctx_wmma =
             util::get_bool_env("XLLM_DSV41_W5U_WMMA_WCTX_PROJ", false);
-        torch::Tensor part = (w5u_wctx_wmma && cap_loc.size(0) <= 8 &&
+        torch::Tensor part = (w5u_wctx_wmma && cap_loc.size(0) <= 24 &&
                               (main_proj_shard_bf16_.size(0) % 16) == 0 &&
                               (main_proj_shard_bf16_.size(1) % 32) == 0)
             ? kernel::musa::v13_w5u_wmma_bf16_gemm(cap_loc, main_proj_shard_bf16_, 0).contiguous()
@@ -149,8 +149,10 @@ class DeepseekV41DraftModel final {
     };
     static const bool enable_wctx_graph =
         util::get_bool_env("XLLM_DSV41_WCTX_GRAPH", true);
+    static const int64_t wctx_graph_max_rows =
+        util::get_int_env("XLLM_DSV41_WCTX_GRAPH_MAX_ROWS", 24);
     const int64_t rows = captured.size(0);
-    if (enable_wctx_graph && rows >= 1 && rows <= 6 &&
+    if (enable_wctx_graph && rows >= 1 && rows <= wctx_graph_max_rows &&
         !kernel::musa::is_stream_capturing()) {
       const WctxKey key{rows,
                         static_cast<int>(captured.scalar_type()),

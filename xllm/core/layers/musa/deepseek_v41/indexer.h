@@ -95,11 +95,19 @@ class DeepseekV41Indexer final {
             .view({qr.size(0), heads_, head_dim_});
     static const bool w5q_idx_hw =
         util::get_bool_env("XLLM_DSV41_W5Q_FAST_IDX_HW", true);
-    const torch::Tensor head_weights =
-        (w5q_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 6 &&
-         hidden.scalar_type() == torch::kBFloat16 && (hidden.size(1) % 8) == 0)
-            ? kernel::musa::v13_w5p_bf16_gemv_f32(hidden, scaled_head_weights_)
-            : torch::linear(hidden, scaled_head_weights_);
+    static const bool w6_wmma_idx_prep =
+        util::get_bool_env("XLLM_DSV41_W6_WMMA_IDX_PREP", true);
+    torch::Tensor head_weights;
+    if (w5q_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 6 &&
+        hidden.scalar_type() == torch::kBFloat16 && (hidden.size(1) % 8) == 0) {
+      head_weights = kernel::musa::v13_w5p_bf16_gemv_f32(hidden, scaled_head_weights_);
+    } else if (w6_wmma_idx_prep && hidden.size(0) > 6 && hidden.size(0) <= 32 &&
+               hidden.scalar_type() == torch::kBFloat16 &&
+               (hidden.size(1) % 32) == 0 && (scaled_head_weights_.size(0) % 16) == 0) {
+      head_weights = kernel::musa::v13_w5u_wmma_bf16_gemm(hidden, scaled_head_weights_, 4);
+    } else {
+      head_weights = torch::linear(hidden, scaled_head_weights_);
+    }
     return {rope_quantize(query, positions, table), head_weights};
   }
 
@@ -113,11 +121,19 @@ class DeepseekV41Indexer final {
         util::get_bool_env("XLLM_DSV41_W5S_FAST_IDX_KEY", true);
     static const bool w5p_gemv =
         util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
-    const torch::Tensor projected =
-        ((w5s_idx_key || w5p_gemv) && latent.size(0) > 0 && latent.size(0) <= 6 &&
-         latent.scalar_type() == torch::kBFloat16 && (latent.size(1) % 8) == 0)
-            ? kernel::musa::v13_w5p_bf16_gemv_f32(latent, weights_[2])
-            : torch::linear(latent, weights_[2]);
+    static const bool w6_wmma_idx_key =
+        util::get_bool_env("XLLM_DSV41_W6_WMMA_IDX_PREP", true);
+    torch::Tensor projected;
+    if ((w5s_idx_key || w5p_gemv) && latent.size(0) > 0 && latent.size(0) <= 6 &&
+        latent.scalar_type() == torch::kBFloat16 && (latent.size(1) % 8) == 0) {
+      projected = kernel::musa::v13_w5p_bf16_gemv_f32(latent, weights_[2]);
+    } else if (w6_wmma_idx_key && latent.size(0) > 6 && latent.size(0) <= 32 &&
+               latent.scalar_type() == torch::kBFloat16 &&
+               (latent.size(1) % 32) == 0 && (weights_[2].size(0) % 16) == 0) {
+      projected = kernel::musa::v13_w5u_wmma_bf16_gemm(latent, weights_[2], 4);
+    } else {
+      projected = torch::linear(latent, weights_[2]);
+    }
     const torch::Tensor normalized =
         deepseek_v41_rms_norm(projected, weights_[3], epsilon_);
     return rope_quantize(normalized, positions, table);

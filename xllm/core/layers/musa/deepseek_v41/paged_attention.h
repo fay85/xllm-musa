@@ -234,9 +234,15 @@ class DeepseekV41PagedAttention final {
     // Wave 5D-6 (Claude R28): allow fused picks on non-partitioned prefill tail (query > 48, e.g. q=128)!
     static const bool tail_fused =
         util::get_bool_env("XLLM_DSV41_PREFILL_TAIL_FUSED", true);
+    static const bool decode_fused_slots =
+        util::get_bool_env("XLLM_DSV41_DECODE_FUSED_SLOTS", true);
+    const bool decode_slot_shape =
+        decode_fused_slots && !static_verify && !partitioned &&
+        query.size(0) >= 1 && query.size(0) <= 6 && positions.is_contiguous();
     const bool fused_prefill_picks =
-        (partitioned || tail_fused) && !static_verify && positions.is_contiguous() &&
-        query.size(0) > 48 && query.size(0) <= kDeepseekV41PrefillMaxRows &&
+        !static_verify && positions.is_contiguous() &&
+        (((partitioned || tail_fused) && query.size(0) > 48) || decode_slot_shape) &&
+        query.size(0) <= kDeepseekV41PrefillMaxRows &&
         (!compressed_picks.has_value() || compressed_picks->is_contiguous()) &&
         util::get_bool_env("XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS", true);
     torch::Tensor picks;
@@ -328,8 +334,9 @@ class DeepseekV41PagedAttention final {
           cache_, block_table.contiguous(), previous, current_kv.contiguous());
       return result;
     }
-    if (!partitioned && !static_verify && wide_prefill_commit_ && tail_fused &&
-        current_kv.size(0) > 6 &&
+    if (!partitioned && !static_verify && wide_prefill_commit_ &&
+        ((tail_fused && current_kv.size(0) > 6) ||
+         (decode_slot_shape && current_kv.size(0) >= 6)) &&
         current_kv.size(0) <= kDeepseekV41PrefillTileRows) {
       const DeepseekV41ProfileRange commit_range("V41/Attention/SWA_commit");
       kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(

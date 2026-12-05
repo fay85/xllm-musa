@@ -1973,7 +1973,13 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
   KvPushFailureIds failures = write_target_context_to_cache(input, val_output);
   if (vlm_prof_val) {
     compute_stream_->synchronize();
-    LOG_FIRST_N(INFO, 120) << "VLM_PROF_VALIDATE reqs=" << batch_size
+    static const int64_t prof_min_reqs_v = []() {
+      const char* e = std::getenv("XLLM_VLM_STAGE_PROFILE_MIN_REQS");
+      return (e && e[0]) ? std::stoll(e) : int64_t{1};
+    }();
+    static int prof_val_cnt = 0;
+    if (batch_size >= prof_min_reqs_v && prof_val_cnt++ < 120)
+      LOG(INFO) << "VLM_PROF_VALIDATE reqs=" << batch_size
                            << " tgt_ms=" << prof_val_tgt_ms
                            << " rej_ms=" << prof_val_rej_ms
                            << " wctx_ms=" << prof_val_t.elapsed_milliseconds();
@@ -2709,14 +2715,15 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
     positions_device = packed_dev.select(0, 0).narrow(0, 0, n_acc);
     new_cache_slots_device = packed_dev.select(0, 1).narrow(0, 0, n_acc);
     LOG_FIRST_N(INFO, 2) << "V41_W5O_WCTX_C1_FAST_ACTIVE n_acc=" << n_acc;
-  } else if (false && wctx_c1_fast && !accepted_idxes.empty() &&
+  } else if (util::get_bool_env("XLLM_DSV41_WCTX_BATCH_RING", true) &&
+             wctx_c1_fast && !accepted_idxes.empty() &&
              accepted_idxes.size() <= 256) {
-    // Wave 5R-0: Zero per-step musaHostAlloc, zero cross-stream UAF IMA under WCTX_NO_SYNC!
+    // W6A: 8-slot pinned ring buffer for B>1 wctx (eliminates 3 blocking H2D syncs/step!)
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     const int64_t n_acc = static_cast<int64_t>(accepted_idxes.size());
     struct WctxBatchPinRing {
-      torch::Tensor idx_slots[4];
-      torch::Tensor ps_slots[4];
+      torch::Tensor idx_slots[8];
+      torch::Tensor ps_slots[8];
       uint32_t seq = 0;
     };
     static std::mutex wctx_bpin_mu;
@@ -2725,7 +2732,7 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
     {
       std::lock_guard<std::mutex> lk(wctx_bpin_mu);
       auto& ring = wctx_bpin_map[device_.index()];
-      const uint32_t slot = (ring.seq++) & 3u;
+      const uint32_t slot = (ring.seq++) & 7u;
       auto& ipin = ring.idx_slots[slot];
       auto& pspin = ring.ps_slots[slot];
       if (!ipin.defined()) {

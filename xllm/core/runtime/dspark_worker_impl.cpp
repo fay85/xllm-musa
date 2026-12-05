@@ -129,7 +129,13 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
   if (vlm_prof) {
     compute_stream_->synchronize();
     prof_val_ms = prof_t.elapsed_milliseconds();
-    LOG_FIRST_N(INFO, 120) << "VLM_PROF_DECODE reqs=" << input.input_params.meta.num_sequences
+    static const int64_t prof_min_reqs = []() {
+      const char* e = std::getenv("XLLM_VLM_STAGE_PROFILE_MIN_REQS");
+      return (e && e[0]) ? std::stoll(e) : int64_t{1};
+    }();
+    static int prof_dec_cnt = 0;
+    if (input.input_params.meta.num_sequences >= prof_min_reqs && prof_dec_cnt++ < 120)
+      LOG(INFO) << "VLM_PROF_DECODE reqs=" << input.input_params.meta.num_sequences
                            << " commit_ms=" << prof_commit_ms
                            << " prep_ms=" << prof_prep_ms
                            << " draft_ms=" << prof_draft_ms
