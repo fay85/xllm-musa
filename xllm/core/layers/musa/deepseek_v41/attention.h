@@ -1054,6 +1054,35 @@ class DeepseekV41Attention final {
                     weights_.sink);
       return projection_.project_output(attention, positions, rope_table);
     }
+    // Round 65: route the eager multi-request draft through the stock
+    // batched read + prepared MATE call (the batched arm of
+    // forward_draft_block_static below). The per-request fused reads and
+    // the per-request MATE singular wrapper chains (ge/lt/logical_and/
+    // where -1/to(int32)/full/cat 64-column padding) collapse into one
+    // read launch and one attention launch per draft layer. Bit-identity:
+    // swa_draft_read_batched writes the same per-request ring/current rows
+    // concatenated in request order and the same picks per query row
+    // (values offset by request * rows_per_req so each row addresses the
+    // identical kv rows; -1 invalid entries and 64-column padding are
+    // preserved - the singular path reaches the same int32 picks through
+    // its own wrapper's where/to/pad chain); the singular and prepared
+    // wrappers launch the same MATE kernel with the same arguments, and
+    // the kernel is one CTA per query row (per-row independent). OFF (=0)
+    // restores the per-request loop bit-for-bit.
+    static const bool draft_batched_attn = util::get_bool_env(
+        "XLLM_DSV41_DRAFT_BATCHED_ATTN", /*default_value=*/true);
+    if (draft_fused_read && draft_batched_attn && num_reqs > 1 &&
+        !config_.sparse_library_path.empty() && hidden.size(0) <= 512) {
+      auto [all_rows, all_picks] =
+          kernel::musa::deepseek_v41_swa_draft_read_batched(
+              swa_cache, current_kv, swa_table, previous_contexts_device,
+              config_.window);
+      const torch::Tensor attended =
+          kernel::musa::deepseek_v41_mate_sparse_attention_prepared(
+              query, all_rows, all_picks, weights_.sink, config_.scale,
+              config_.sparse_library_path);
+      return projection_.project_output(attended, positions, rope_table);
+    }
     std::vector<torch::Tensor> parts(num_reqs);
     run_batched_streams(
         hidden.device(),
