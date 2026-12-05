@@ -247,8 +247,18 @@ class DeepseekV41Attention final {
                         bool skip_tp8_allreduce = false) {
     const DeepseekV41ProfileRange range("V41/Attention");
     CHECK_GE(context_length, hidden.size(0));
-    if (decode_h8_enabled_ && shared.decode_capacity > 0 &&
-        hidden.size(0) <= 24) {
+    static const int64_t w6c_pf_tp8_max =
+        util::get_int_env("XLLM_DSV41_W6C_PREFILL_TP8_ATTN_MAX_ROWS", 512);
+    const bool use_tp8_prefill =
+        decode_h8_enabled_ && shared.decode_capacity == 0 &&
+        hidden.size(0) > 0 && hidden.size(0) <= w6c_pf_tp8_max;
+    if ((decode_h8_enabled_ && shared.decode_capacity > 0 &&
+         hidden.size(0) <= 24) ||
+        use_tp8_prefill) {
+      if (use_tp8_prefill) {
+        LOG_FIRST_N(INFO, 2) << "V41_W6C_PREFILL_TP8_ATTN_ACTIVE layer="
+                             << config_.layer << " rows=" << hidden.size(0);
+      }
       auto [query, current_kv, qr] =
           projection_.prepare_tp8_decode(hidden, positions, rope_table);
       const torch::Tensor attended = attend_prepared(hidden,
@@ -274,10 +284,13 @@ class DeepseekV41Attention final {
       if (skip_tp8_allreduce) {
         return partial;
       }
-      auto reduced = musa_allreduce_tp_custom(decode_tp_group_, partial);
-      CHECK(reduced.has_value())
+      if (auto reduced = musa_allreduce_tp_custom(decode_tp_group_, partial)) {
+        return std::move(reduced.value());
+      }
+      CHECK(use_tp8_prefill)
           << "V41 TP8 decode slice requires custom TP allreduce";
-      return std::move(reduced.value());
+      decode_tp_group_->allreduce(partial);
+      return partial;
     }
     auto [query, current_kv, qr] =
         projection_.prepare(hidden,
@@ -2750,6 +2763,82 @@ class DeepseekV41Attention final {
             shared.topk = all8.narrow(0, 0, qn).contiguous();
             LOG_FIRST_N(INFO, 2) << "V41_W5C_SHARD_INDEXER_C1 layer=" << config_.layer
                                  << " q=" << qn << " committed=" << committed;
+          } else if (!static_decode && use_tp8_h8 &&
+                     decode_tp_group_ != nullptr &&
+                     decode_tp_group_->world_size() == 8 &&
+                     hidden.size(0) >= 64 && (hidden.size(0) % 8) == 0 &&
+                     !pre_index_query.defined() &&
+                     util::get_bool_env("XLLM_DSV41_W6C_PREFILL_TP8_INDEXER", true)) {
+            // W6C-1b: 8x TP-sharded prefill indexer on late/small prefill rows (e.g. 512 -> 64/rank!).
+            const int64_t world = 8;
+            const int64_t rank = decode_tp_group_->rank();
+            const int64_t lrows = hidden.size(0) / world;
+            const int64_t r0 = rank * lrows;
+            const torch::Tensor l_hidden = hidden.narrow(0, r0, lrows);
+            const torch::Tensor l_qr = qr.narrow(0, r0, lrows);
+            const torch::Tensor l_pos = positions.narrow(0, r0, lrows);
+            auto [index_query, head_weights] =
+                indexer_->prepare_query(l_hidden, l_qr, l_pos, rope_table);
+            const torch::Tensor keys =
+                reuse_read
+                    ? shared.index_read->materialize()
+                    : DeepseekV41TokenCache(shared.index)
+                          .gather(shared.index_table, committed, committed);
+            static const bool indexer_plan_fused =
+                util::get_bool_env("XLLM_DSV41_INDEXER_PLAN_FUSED", true);
+            const bool use_indexer_plan = indexer_plan_fused;
+            const torch::Tensor full_vis =
+                use_indexer_plan
+                    ? indexer_plan_visible(positions, shared)
+                    : torch::floor_divide(positions + 1, config_.ratio);
+            const torch::Tensor l_vis = full_vis.narrow(0, r0, lrows);
+            const torch::Tensor l_vis_i32 =
+                use_indexer_plan
+                    ? indexer_plan_visible_i32(positions, committed, shared)
+                          .narrow(0, r0, lrows)
+                          .contiguous()
+                    : torch::Tensor{};
+            const torch::Tensor scores = indexer_->score(
+                index_query,
+                keys,
+                head_weights,
+                l_pos,
+                committed,
+                config_.ratio,
+                l_vis_i32);
+            if (config_.layer == config_.candidate_source) {
+              shared.candidates =
+                  indexer_->candidates(scores,
+                                       l_vis,
+                                       config_.candidate_blocks,
+                                       config_.candidate_block_size);
+              shared.candidates_layer = config_.layer;
+              shared.candidates_tp_sharded = true;
+            }
+            std::optional<torch::Tensor> pool;
+            if (config_.layer > config_.candidate_source &&
+                config_.candidate_source >= 0) {
+              CHECK_EQ(shared.candidates_layer, config_.candidate_source);
+              CHECK(shared.candidates.has_value());
+              if (shared.candidates->size(0) == lrows) {
+                pool = shared.candidates;
+              } else {
+                pool = shared.candidates->narrow(0, r0, lrows);
+              }
+            }
+            torch::Tensor l_topk =
+                indexer_->select(scores, l_vis, config_.index_topk, pool);
+            const int64_t pad = config_.index_topk - l_topk.size(1);
+            if (pad > 0) {
+              l_topk = torch::cat(
+                  {l_topk, torch::full({lrows, pad}, -1, l_topk.options())}, -1);
+            }
+            shared.topk =
+                decode_tp_group_->allgather_base_sync(l_topk.contiguous())
+                    .reshape({hidden.size(0), l_topk.size(1)});
+            LOG_FIRST_N(INFO, 2) << "V41_W6C_PREFILL_TP8_INDEXER_ACTIVE layer="
+                                 << config_.layer << " rows=" << hidden.size(0)
+                                 << " lrows=" << lrows;
           } else {
             torch::Tensor index_query;
             torch::Tensor head_weights;

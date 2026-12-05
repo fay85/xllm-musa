@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <mutex>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -104,6 +105,27 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
       vit_graph_cache_;
   mutable std::optional<c10::musa::MUSAStream> vit_capture_stream_;
   mutable std::optional<at::musa::MempoolId_t> vit_graph_pool_;
+
+  struct VitEmbKey {
+    int64_t h;
+    int64_t w;
+    uint64_t hash1;
+    uint64_t hash2;
+    bool operator==(const VitEmbKey& o) const {
+      return h == o.h && w == o.w && hash1 == o.hash1 && hash2 == o.hash2;
+    }
+  };
+  struct VitEmbKeyHash {
+    size_t operator()(const VitEmbKey& k) const {
+      uint64_t v = k.hash1 ^ (k.hash2 * 0x9e3779b97f4a7c15ULL);
+      v ^= static_cast<uint64_t>(k.h) * 0xbf58476d1ce4e5b9ULL;
+      v ^= static_cast<uint64_t>(k.w) * 0x94d049bb133111ebULL;
+      return static_cast<size_t>(v);
+    }
+  };
+  mutable std::mutex vit_emb_cache_mutex_;
+  mutable std::unordered_map<VitEmbKey, torch::Tensor, VitEmbKeyHash> vit_emb_cache_;
+  mutable std::deque<VitEmbKey> vit_emb_fifo_;
 };
 TORCH_MODULE(DeepseekV41Vision);
 

@@ -1080,6 +1080,25 @@ class DeepseekV41TextModel final {
             c10::musa::getCurrentMUSAStream(hidden.get_device()).stream(),
             &b4_cap);
       }
+      static const bool b4_subop_prof =
+          util::get_bool_env("XLLM_V41_B4_SUBOP_PROF", false);
+      if (b4_subop_prof && context_lengths.size() == 4 &&
+          (index == 2 || index == 3)) {
+        musaStreamCaptureStatus sub_cap = musaStreamCaptureStatusNone;
+        musaStreamIsCapturing(
+            c10::musa::getCurrentMUSAStream(hidden.get_device()).stream(),
+            &sub_cap);
+        static bool b4_sub_done[4] = {};
+        if (sub_cap == musaStreamCaptureStatusNone && !b4_sub_done[index]) {
+          b4_sub_done[index] = true;
+          layers_[index]->profile_batched_subblocks(
+              static_cast<int64_t>(index),
+              hidden, pre_mix, positions,
+              compressed_layers_[index] ? compressed_rope_ : plain_rope_,
+              caches[index], swa_table, table, table,
+              context_lengths, shared, input_ids);
+        }
+      }
       const bool do_b4_prof =
           b4_layer_prof && context_lengths.size() == 4 && b4_prof_done < 2 &&
           b4_cap == musaStreamCaptureStatusNone;

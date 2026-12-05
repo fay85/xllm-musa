@@ -529,21 +529,102 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
   auto sync_if = [&]() { if (vlm_prof) c10::musa::getCurrentMUSAStream().synchronize(); };
   Timer prof_t;
   if (vlm_prof) { sync_if(); prof_t.reset(); }
-  torch::Tensor patches =
-      pixels.reshape({pixels.size(0), patch_area}).to(options_);
   const auto dims = grid.accessor<int64_t, 2>();
-  std::vector<std::pair<int64_t, int64_t>> grids;
-  grids.reserve(static_cast<size_t>(grid.size(0)));
-  int64_t total_patches = 0;
+  std::vector<std::pair<int64_t, int64_t>> all_grids;
+  all_grids.reserve(static_cast<size_t>(grid.size(0)));
+  int64_t all_total_patches = 0;
   for (int64_t i = 0; i < grid.size(0); ++i) {
     const int64_t n_h = dims[i][grid.size(1) - 2];
     const int64_t n_w = dims[i][grid.size(1) - 1];
     CHECK_GT(n_h, 0);
     CHECK_GT(n_w, 0);
-    grids.emplace_back(n_h, n_w);
-    total_patches += n_h * n_w;
+    all_grids.emplace_back(n_h, n_w);
+    all_total_patches += n_h * n_w;
   }
-  CHECK_EQ(total_patches, patches.size(0)) << "Image grid/patch count mismatch";
+  CHECK_EQ(all_total_patches, pixels.size(0)) << "Image grid/patch count mismatch";
+
+  // W6C-3: 100% bit-exact per-image ViT+Aligner embedding cache (keyed by 128-bit CPU patch hash).
+  static const int64_t vit_emb_cache_cap = []() {
+    const char* e = std::getenv("XLLM_DSV41_W6C_VIT_EMB_CACHE_ITEMS");
+    return (e && e[0]) ? std::stoll(e) : int64_t{512};
+  }();
+  std::vector<torch::Tensor> final_embeddings(all_grids.size());
+  std::vector<size_t> miss_indices;
+  std::vector<VitEmbKey> miss_keys;
+  std::vector<std::pair<int64_t, int64_t>> grids;
+  torch::Tensor patches;
+  int64_t total_patches = 0;
+  if (vit_emb_cache_cap > 0) {
+    torch::Tensor pix_2d = pixels.reshape({pixels.size(0), patch_area});
+    torch::Tensor pix_cpu =
+        (pix_2d.device().is_cpu() ? pix_2d : pix_2d.to(torch::kCPU)).contiguous();
+    const uint8_t* base_bytes = static_cast<const uint8_t*>(pix_cpu.data_ptr());
+    const size_t row_bytes = static_cast<size_t>(patch_area) * pix_cpu.element_size();
+    auto hash_img = [](const uint8_t* ptr, size_t nbytes, int64_t h, int64_t w) -> VitEmbKey {
+      uint64_t h1 = 0xcbf29ce484222325ULL ^ static_cast<uint64_t>(nbytes);
+      uint64_t h2 = 0x84222325cbf29ce4ULL ^ (static_cast<uint64_t>(h) << 32) ^ static_cast<uint64_t>(w);
+      const size_t n64 = nbytes / 8;
+      const uint64_t* p64 = reinterpret_cast<const uint64_t*>(ptr);
+      for (size_t k = 0; k < n64; ++k) {
+        const uint64_t v = p64[k];
+        h1 ^= v;
+        h1 *= 0x100000001b3ULL;
+        h2 += (v ^ (v >> 33)) * 0xff51afd7ed558ccdULL;
+        h2 = (h2 << 31) | (h2 >> 33);
+      }
+      for (size_t k = n64 * 8; k < nbytes; ++k) {
+        h1 ^= ptr[k];
+        h1 *= 0x100000001b3ULL;
+        h2 = (h2 * 1315423911ULL) ^ ptr[k];
+      }
+      return VitEmbKey{h, w, h1, h2};
+    };
+    std::vector<torch::Tensor> miss_slices;
+    int64_t p_off = 0;
+    size_t hits = 0;
+    {
+      std::lock_guard<std::mutex> lk(vit_emb_cache_mutex_);
+      for (size_t i = 0; i < all_grids.size(); ++i) {
+        const auto [n_h, n_w] = all_grids[i];
+        const int64_t np = n_h * n_w;
+        const VitEmbKey key = hash_img(
+            base_bytes + static_cast<size_t>(p_off) * row_bytes,
+            static_cast<size_t>(np) * row_bytes, n_h, n_w);
+        auto it = vit_emb_cache_.find(key);
+        if (it != vit_emb_cache_.end()) {
+          final_embeddings[i] = it->second;
+          ++hits;
+        } else {
+          miss_indices.push_back(i);
+          miss_keys.push_back(key);
+          grids.emplace_back(n_h, n_w);
+          miss_slices.push_back(pix_2d.narrow(0, p_off, np));
+          total_patches += np;
+        }
+        p_off += np;
+      }
+    }
+    if (miss_indices.empty()) {
+      LOG_FIRST_N(INFO, 4) << "V41_W6C_VIT_EMB_CACHE_FULL_HIT imgs=" << all_grids.size();
+      if (vlm_prof) {
+        LOG_FIRST_N(INFO, 60) << "VLM_PROF_VIT imgs=" << all_grids.size()
+                              << " patches=" << all_total_patches
+                              << " h2d_ms=0 vit_ms=0 align_ms=0 cache_hit=1";
+      }
+      return final_embeddings;
+    }
+    if (hits > 0) {
+      LOG_FIRST_N(INFO, 4) << "V41_W6C_VIT_EMB_CACHE_PARTIAL hits=" << hits
+                           << " misses=" << miss_indices.size();
+    }
+    torch::Tensor miss_t =
+        miss_slices.size() == 1 ? miss_slices[0] : torch::cat(miss_slices, 0);
+    patches = miss_t.to(options_);
+  } else {
+    grids = all_grids;
+    total_patches = all_total_patches;
+    patches = pixels.reshape({pixels.size(0), patch_area}).to(options_);
+  }
 
   double prof_h2d_ms = 0.0, prof_vit_ms = 0.0;
   if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
@@ -651,6 +732,22 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
                           << " h2d_ms=" << prof_h2d_ms
                           << " vit_ms=" << prof_vit_ms
                           << " align_ms=" << prof_align_ms;
+  }
+  if (!miss_indices.empty()) {
+    std::lock_guard<std::mutex> lk(vit_emb_cache_mutex_);
+    for (size_t m = 0; m < miss_indices.size(); ++m) {
+      final_embeddings[miss_indices[m]] = embeddings[m];
+      if (vit_emb_cache_.find(miss_keys[m]) == vit_emb_cache_.end()) {
+        if (static_cast<int64_t>(vit_emb_cache_.size()) >= vit_emb_cache_cap &&
+            !vit_emb_fifo_.empty()) {
+          vit_emb_cache_.erase(vit_emb_fifo_.front());
+          vit_emb_fifo_.pop_front();
+        }
+        vit_emb_cache_.emplace(miss_keys[m], embeddings[m]);
+        vit_emb_fifo_.push_back(miss_keys[m]);
+      }
+    }
+    return final_embeddings;
   }
   return embeddings;
 }

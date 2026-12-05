@@ -530,6 +530,47 @@ torch::Tensor deepseek_v41_dense_block32(const torch::Tensor& input,
     if (w5w_prefill_qdq) {
       act = std::get<0>(deepseek_v41_block32_qdq(input));
     }
+    static const int64_t w6c_cache_max_mb = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6C_CACHE_BF16_MAX_MB");
+      return (e && e[0]) ? std::stoll(e) : int64_t{0};
+    }();
+    if (w6c_cache_max_mb > 0) {
+      struct Bf16WeightCache {
+        std::mutex mu;
+        std::map<std::tuple<int32_t, const void*, const void*, int64_t, int64_t>,
+                 torch::Tensor> entries;
+        std::map<int32_t, int64_t> bytes_used;
+      };
+      static Bf16WeightCache cache;
+      const int32_t dev_i = input.device().index();
+      const auto key = std::make_tuple(
+          dev_i, weight.data_ptr(), weight_scale.data_ptr(),
+          weight.size(0), weight.size(1));
+      torch::Tensor cached_w;
+      {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        auto it = cache.entries.find(key);
+        if (it != cache.entries.end()) {
+          cached_w = it->second;
+        }
+      }
+      if (!cached_w.defined()) {
+        torch::Tensor w_bf16 =
+            v13_w5w_dequant_fp8_b32_to_bf16(weight, weight_scale);
+        const int64_t w_bytes = w_bf16.numel() * 2;
+        const int64_t max_bytes = w6c_cache_max_mb * int64_t{1024 * 1024};
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (cache.bytes_used[dev_i] + w_bytes <= max_bytes) {
+          cache.entries.emplace(key, w_bf16);
+          cache.bytes_used[dev_i] += w_bytes;
+          LOG_FIRST_N(INFO, 4) << "V41_W6C_BF16_WEIGHT_CACHE_INSERT dev=" << dev_i
+                               << " shape=[" << weight.size(0) << "," << weight.size(1) << "]"
+                               << " used_mb=" << (cache.bytes_used[dev_i] / (1024 * 1024));
+        }
+        return torch::linear(act, w_bf16);
+      }
+      return torch::linear(act, cached_w);
+    }
     torch::Tensor w_bf16 =
         v13_w5w_dequant_fp8_b32_to_bf16(weight, weight_scale);
     return torch::linear(act, w_bf16);

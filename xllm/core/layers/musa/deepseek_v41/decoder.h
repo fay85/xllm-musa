@@ -841,6 +841,124 @@ class DeepseekV41Decoder final {
     }
   }
 
+  void profile_batched_subblocks(
+      int64_t layer_idx,
+      const torch::Tensor& hidden,
+      const torch::Tensor& carried_pre,
+      const torch::Tensor& positions,
+      const torch::Tensor& rope_table,
+      const DeepseekV41AttentionCache& cache,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& key_table,
+      const torch::Tensor& index_table,
+      const std::vector<int64_t>& context_lengths,
+      std::vector<DeepseekV41AttentionRuntime>& shared,
+      const std::optional<torch::Tensor>& input_ids) {
+    if (!attention_.decode_h8_enabled() || moe_.is_dense() ||
+        !moe_.decode_shared_tp8_ready()) {
+      return;
+    }
+    const int dev = hidden.get_device();
+    auto stream = c10::musa::getCurrentMUSAStream(dev);
+    auto bench = [&](auto&& fn) -> double {
+      for (int i = 0; i < 2; ++i) fn();
+      stream.synchronize();
+      musaEvent_t ev0, ev1;
+      musaEventCreate(&ev0);
+      musaEventCreate(&ev1);
+      auto g = std::make_unique<MusaGraphHandle>();
+      g->capture_begin(at::musa::graph_pool_handle(),
+                       musaStreamCaptureModeThreadLocal);
+      fn();
+      g->capture_end();
+      finalize_musa_custom_allreduce_graphs();
+      stream.synchronize();
+      musaEventRecord(ev0, stream.stream());
+      constexpr int kIters = 12;
+      for (int i = 0; i < kIters; ++i) g->replay();
+      musaEventRecord(ev1, stream.stream());
+      musaEventSynchronize(ev1);
+      float ms = 0.0f;
+      musaEventElapsedTime(&ms, ev0, ev1);
+      musaEventDestroy(ev0);
+      musaEventDestroy(ev1);
+      g->reset();
+      return static_cast<double>(ms) / kIters * 1000.0;
+    };
+    auto [attn_in, attn_pre, attn_post, attn_comb] =
+        attention_hc_.prepare(hidden, carried_pre);
+    torch::Tensor attn_norm = norm(attn_in, weights_.input_norm);
+    std::vector<DeepseekV41AttentionRuntime> sh_copy = shared;
+    torch::Tensor attn_part = attention_.forward_batched_decode(
+        attn_norm, positions, rope_table, cache, swa_table, key_table, index_table,
+        context_lengths, sh_copy, attention_.decode_tp_group(), /*skip_tp8_allreduce=*/true);
+    torch::Tensor attn_out =
+        musa_allreduce_tp_custom(attention_.decode_tp_group(), attn_part).value();
+    torch::Tensor res1 = attention_hc_.combine(attn_out, hidden, attn_post, attn_comb);
+    auto [ffn_in, ffn_pre, ffn_post, ffn_comb] = ffn_hc_.prepare(res1, attn_pre);
+    torch::Tensor ffn_norm = norm(ffn_in, weights_.post_attention_norm);
+    auto [rw, idx] = moe_.profile_gate(ffn_norm, input_ids);
+    torch::Tensor routed = moe_.profile_w4a8(ffn_norm, idx, rw);
+    torch::Tensor ar_in = routed.clone();
+    auto ep_red = musa_allreduce_tp_custom(moe_.ep_group(), ar_in).value();
+    stream.synchronize();
+
+    const double us_mhc_a = bench([&]() {
+      (void)attention_hc_.prepare_and_norm_decode(
+          hidden, carried_pre, weights_.input_norm, config_.attention.epsilon);
+    });
+    const double us_prep = bench([&]() {
+      (void)attention_.profile_prepare_tp8(attn_norm, positions, rope_table);
+    });
+    const double us_attn_all = bench([&]() {
+      std::vector<DeepseekV41AttentionRuntime> tmp = shared;
+      (void)attention_.forward_batched_decode(
+          attn_norm, positions, rope_table, cache, swa_table, key_table, index_table,
+          context_lengths, tmp, attention_.decode_tp_group(), /*skip_tp8_allreduce=*/true);
+    });
+    const double us_tp_ar = bench([&]() {
+      (void)musa_allreduce_tp_custom(attention_.decode_tp_group(), attn_part);
+    });
+    const double us_mhc_m = bench([&]() {
+      auto [r, n] = kernel::musa::v13_mhc_post_and_pre_norm(
+          attn_out, hidden, attn_post, attn_comb, attn_pre,
+          weights_.post_attention_norm, config_.attention.epsilon);
+      (void)ffn_hc_.prepare_meta_decode(r);
+    });
+    const double us_gate = bench([&]() {
+      (void)moe_.profile_gate(ffn_norm, input_ids);
+    });
+    const double us_w4a8 = bench([&]() {
+      (void)moe_.profile_w4a8(ffn_norm, idx, rw);
+    });
+    const double us_shared = bench([&]() {
+      (void)moe_.compute_shared_tp8(ffn_norm);
+    });
+    const double us_ep_ar = bench([&]() {
+      (void)musa_allreduce_tp_custom(moe_.ep_group(), ar_in);
+    });
+    const double us_mhc_e = bench([&]() {
+      (void)ffn_hc_.combine(ep_red, res1, ffn_post, ffn_comb);
+    });
+    if (attention_.decode_tp_group()->rank() == 0) {
+      const double tot = us_mhc_a + us_attn_all + us_tp_ar + us_mhc_m +
+                         us_gate + us_w4a8 + us_shared + us_ep_ar + us_mhc_e;
+      LOG(INFO) << "V41_B4_SUBOP_PROF layer=" << layer_idx
+                << " rows=" << hidden.size(0)
+                << " total_us=" << tot
+                << " | mhc_a=" << us_mhc_a
+                << " attn_all=" << us_attn_all
+                << " (prep=" << us_prep << ")"
+                << " tp_ar=" << us_tp_ar
+                << " mhc_m=" << us_mhc_m
+                << " gate=" << us_gate
+                << " w4a8=" << us_w4a8
+                << " shared=" << us_shared
+                << " ep_ar=" << us_ep_ar
+                << " mhc_e=" << us_mhc_e;
+    }
+  }
+
   std::tuple<torch::Tensor, torch::Tensor> forward_batched_decode(
       const torch::Tensor& hidden,
       const torch::Tensor& carried_pre,
