@@ -254,7 +254,22 @@ class DeepseekV41AttentionProjection final {
                                      const torch::Tensor& w_bf16,
                                      bool enable_fp8,
                                      bool enable_wmma,
-                                     int64_t split_k) const {
+                                     int64_t split_k,
+                                     bool enable_w6i_fp8 = false) const {
+    static const int64_t w6i_fp8_max_rows =
+        util::get_int_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN_MAX_ROWS", 24);
+    if (enable_w6i_fp8 && tp8_fp8_ready_ && w_fp8.defined() && w_scale.defined() &&
+        x.scalar_type() == torch::kBFloat16 &&
+        w_fp8.scalar_type() == torch::kFloat8_e4m3fn &&
+        w_scale.scalar_type() == torch::kFloat32 &&
+        x.size(0) > 0 && x.size(0) <= w6i_fp8_max_rows &&
+        (w_fp8.size(0) % 32) == 0 && (w_fp8.size(1) % 32) == 0 &&
+        (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_fp8.data_ptr()) % 8) == 0) {
+      LOG_FIRST_N(INFO, 4) << "V41_W6I_WMMA_FP8_ATTN_ACTIVE m=" << x.size(0)
+                           << " n=" << w_fp8.size(0) << " k=" << w_fp8.size(1);
+      return kernel::musa::v13_w6i_wmma_fp8_b32_gemm(x, w_fp8, w_scale);
+    }
     static const int64_t w5u_max_rows =
         util::get_int_env("XLLM_DSV41_W5U_WMMA_ATTN_MAX_ROWS", 8);
     if (enable_wmma && x.scalar_type() == torch::kBFloat16 &&
@@ -314,12 +329,14 @@ class DeepseekV41AttentionProjection final {
         util::get_int_env("XLLM_DSV41_W5T_TP8_DENSE_BLOCK32", 0);
     static const int64_t w5u_wmma_mask_p =
         util::get_int_env("XLLM_DSV41_W5U_WMMA_TP8_ATTN", 0);
+    static const int64_t w6i_fp8_mask_p =
+        util::get_int_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", 0);
     const bool skinny_fp8 = !use_w5p && use_fp8_gemv && tp8_fp8_ready_ && x.size(0) <= 24;
     const torch::Tensor qkv = use_w5p
         ? kernel::musa::v13_w5p_bf16_gemv_f32(x, qkv_a_bf16_)
         : (skinny_fp8
                ? kernel::musa::v13_fp8_block32_gemm_bf16(x, qkv_a_fp8_, qkv_a_scale_)
-               : tp8_w5u_wmma_or_bf16(x, qkv_a_fp8_, qkv_a_scale_, qkv_a_bf16_, (w5t_fp8_mask & 1) != 0, !do_qdq && (w5u_wmma_mask_p & 1) != 0, 4).contiguous());
+               : tp8_w5u_wmma_or_bf16(x, qkv_a_fp8_, qkv_a_scale_, qkv_a_bf16_, (w5t_fp8_mask & 1) != 0, !do_qdq && (w5u_wmma_mask_p & 1) != 0, 4, !do_qdq && (w6i_fp8_mask_p & 1) != 0).contiguous());
     // Wave 5F-3: Fused RMSNorm(qr, key)+RoPE(key) and 1-warp in-place RoPE(query)!
     static const bool fused_decode_rope =
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_ROPE", true);
@@ -331,7 +348,7 @@ class DeepseekV41AttentionProjection final {
           ? kernel::musa::v13_w5p_bf16_gemv_f32(qr, q_b_tp8_bf16_)
           : (skinny_fp8
                  ? kernel::musa::v13_fp8_block32_gemm_bf16(qr, q_b_tp8_fp8_, q_b_tp8_scale_)
-                 : tp8_w5u_wmma_or_bf16(qr.contiguous(), q_b_tp8_fp8_, q_b_tp8_scale_, q_b_tp8_bf16_, (w5t_fp8_mask & 2) != 0, (w5u_wmma_mask_p & 2) != 0, 0))).contiguous().view({qr.size(0), 8, head_dim_});
+                 : tp8_w5u_wmma_or_bf16(qr.contiguous(), q_b_tp8_fp8_, q_b_tp8_scale_, q_b_tp8_bf16_, (w5t_fp8_mask & 2) != 0, (w5u_wmma_mask_p & 2) != 0, 0, (w6i_fp8_mask_p & 2) != 0))).contiguous().view({qr.size(0), 8, head_dim_});
       if (use_w5p) {
         LOG_FIRST_N(INFO, 2) << "V41_W5P_FAST_GEMV_PREP_ACTIVE rows=" << x.size(0);
       }
@@ -398,16 +415,18 @@ class DeepseekV41AttentionProjection final {
         util::get_int_env("XLLM_DSV41_W5T_TP8_DENSE_BLOCK32", 0);
     static const int64_t w5u_wmma_mask_o =
         util::get_int_env("XLLM_DSV41_W5U_WMMA_TP8_ATTN", 0);
+    static const int64_t w6i_fp8_mask_o =
+        util::get_int_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", 0);
     const bool skinny_fp8 = use_fp8_gemv && tp8_fp8_ready_ && val.size(0) <= 24;
     torch::Tensor low = (skinny_fp8 && wo_a_tp8_fp8_.defined())
         ? kernel::musa::v13_fp8_block32_gemm_bf16(val, wo_a_tp8_fp8_, wo_a_tp8_scale_)
-        : tp8_w5u_wmma_or_bf16(val.contiguous(), wo_a_tp8_fp8_, wo_a_tp8_scale_, wo_a_tp8_bf16_, (w5t_fp8_mask_o & 4) != 0, !do_qdq && (w5u_wmma_mask_o & 4) != 0, 4);
+        : tp8_w5u_wmma_or_bf16(val.contiguous(), wo_a_tp8_fp8_, wo_a_tp8_scale_, wo_a_tp8_bf16_, (w5t_fp8_mask_o & 4) != 0, !do_qdq && (w5u_wmma_mask_o & 4) != 0, 4, !do_qdq && (w6i_fp8_mask_o & 4) != 0);
     if (do_qdq) {
       low = std::get<0>(kernel::musa::deepseek_v41_block32_qdq(low.contiguous()));
     }
     return skinny_fp8
         ? kernel::musa::v13_fp8_block32_gemm_bf16(low, o_b_tp8_fp8_, o_b_tp8_scale_)
-        : tp8_w5u_wmma_or_bf16(low.contiguous(), o_b_tp8_fp8_, o_b_tp8_scale_, o_b_tp8_bf16_, (w5t_fp8_mask_o & 8) != 0, !do_qdq && (w5u_wmma_mask_o & 8) != 0, 0);
+        : tp8_w5u_wmma_or_bf16(low.contiguous(), o_b_tp8_fp8_, o_b_tp8_scale_, o_b_tp8_bf16_, (w5t_fp8_mask_o & 8) != 0, !do_qdq && (w5u_wmma_mask_o & 8) != 0, 0, !do_qdq && (w6i_fp8_mask_o & 8) != 0);
   }
 
   std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> prepare(

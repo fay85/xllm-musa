@@ -1413,7 +1413,10 @@ class DeepseekV41Moe final {
       }
     } else if (config_.prefill_compact_experts &&
                input.size(0) > kDeepseekV41PrefillTileRows) {
-      routed = w4a8_->forward_compact(input, indices, weights);
+      // W6I-4: pass direct_bf16 (or prefill_bf16_ep_reduce) so compact avoids FP32 RS bloat!
+      const bool compact_bf16 =
+          prefill_bf16_ep_reduce && local.scalar_type() == torch::kBFloat16;
+      routed = w4a8_->forward_compact(input, indices, weights, compact_bf16);
     }
     if (!routed.defined()) {
       routed = forward_w4a8(input, indices, weights, direct_bf16);

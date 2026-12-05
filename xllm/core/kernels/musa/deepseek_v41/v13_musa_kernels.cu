@@ -5708,7 +5708,7 @@ w5u_wmma_bf16_direct_kernel(const __mt_bfloat16* __restrict__ A,
                             int32_t M,
                             int32_t N,
                             int32_t K) {
-  static_assert(TileM == 8 || TileM == 16);
+  static_assert(TileM == 8 || TileM == 16 || TileM == 24);
   constexpr int nM = TileM / 8;
   __shared__ float partials[Warps][nM][4][32];
   const int32_t lane = threadIdx.x & 31;
@@ -5792,7 +5792,7 @@ w5u_wmma_bf16_sk_kernel(const __mt_bfloat16* __restrict__ A,
                         int32_t M,
                         int32_t N,
                         int32_t K) {
-  static_assert(TileM == 8 || TileM == 16);
+  static_assert(TileM == 8 || TileM == 16 || TileM == 24);
   constexpr int nM = TileM / 8;
   __shared__ float partials[Warps][nM][4][32];
   const int32_t lane = threadIdx.x & 31;
@@ -5882,7 +5882,7 @@ w5u_wmma_bf16_smallk_kernel(const __mt_bfloat16* __restrict__ A,
                             int32_t M,
                             int32_t N,
                             int32_t K) {
-  static_assert(TileM == 8 || TileM == 16);
+  static_assert(TileM == 8 || TileM == 16 || TileM == 24);
   constexpr int nM = TileM / 8;
   const int32_t lane = threadIdx.x & 31;
   const int32_t warp = threadIdx.x >> 5;
@@ -6031,6 +6031,12 @@ torch::Tensor v13_w5u_wmma_bf16_gemm(const torch::Tensor& input_bf16,
     if (M <= 8) {
       w5u_wmma_bf16_sk_kernel<4, 4, 8><<<dim3(N / 16, 4, 1), 128, 0, stream>>>(
           a_ptr, w_ptr, part.data_ptr<float>(), M, N, K);
+    } else if (M <= 16) {
+      w5u_wmma_bf16_sk_kernel<4, 4, 16><<<dim3(N / 16, 4, 1), 128, 0, stream>>>(
+          a_ptr, w_ptr, part.data_ptr<float>(), M, N, K);
+    } else if (M <= 24) {
+      w5u_wmma_bf16_sk_kernel<4, 4, 24><<<dim3(N / 16, 4, 1), 128, 0, stream>>>(
+          a_ptr, w_ptr, part.data_ptr<float>(), M, N, K);
     } else {
       w5u_wmma_bf16_sk_kernel<4, 4, 16><<<dim3(N / 16, 4, (M + 15) / 16), 128, 0, stream>>>(
           a_ptr, w_ptr, part.data_ptr<float>(), M, N, K);
@@ -6041,6 +6047,12 @@ torch::Tensor v13_w5u_wmma_bf16_gemm(const torch::Tensor& input_bf16,
   } else {
     if (M <= 8) {
       w5u_wmma_bf16_direct_kernel<8, 8><<<dim3(N / 16, 1), 256, 0, stream>>>(
+          a_ptr, w_ptr, o_ptr, M, N, K);
+    } else if (M <= 16) {
+      w5u_wmma_bf16_direct_kernel<8, 16><<<dim3(N / 16, 1), 256, 0, stream>>>(
+          a_ptr, w_ptr, o_ptr, M, N, K);
+    } else if (M <= 24) {
+      w5u_wmma_bf16_direct_kernel<8, 24><<<dim3(N / 16, 1), 256, 0, stream>>>(
           a_ptr, w_ptr, o_ptr, M, N, K);
     } else {
       w5u_wmma_bf16_direct_kernel<8, 16><<<dim3(N / 16, (M + 15) / 16), 256, 0, stream>>>(
@@ -6076,6 +6088,12 @@ torch::Tensor v13_w5u_wmma_gate_bf16_f32(const torch::Tensor& input_bf16,
   if (M <= 8) {
     w5u_wmma_bf16_sk_kernel<4, 8, 8><<<dim3(N / 16, 8, 1), 128, 0, stream>>>(
         a_ptr, w_ptr, part.data_ptr<float>(), M, N, K);
+  } else if (M <= 16) {
+    w5u_wmma_bf16_sk_kernel<4, 8, 16><<<dim3(N / 16, 8, 1), 128, 0, stream>>>(
+        a_ptr, w_ptr, part.data_ptr<float>(), M, N, K);
+  } else if (M <= 24) {
+    w5u_wmma_bf16_sk_kernel<4, 8, 24><<<dim3(N / 16, 8, 1), 128, 0, stream>>>(
+        a_ptr, w_ptr, part.data_ptr<float>(), M, N, K);
   } else {
     w5u_wmma_bf16_sk_kernel<4, 8, 16><<<dim3(N / 16, 8, (M + 15) / 16), 128, 0, stream>>>(
         a_ptr, w_ptr, part.data_ptr<float>(), M, N, K);
@@ -6108,6 +6126,12 @@ torch::Tensor v13_w5u_wmma_shared_w13_swiglu_bf16(const torch::Tensor& input_bf1
   const auto* w_ptr = reinterpret_cast<const __mt_bfloat16*>(wc.data_ptr<c10::BFloat16>());
   if (M <= 8) {
     w5u_wmma_bf16_sk_kernel<4, 8, 8><<<dim3(N2 / 16, 8, 1), 128, 0, stream>>>(
+        a_ptr, w_ptr, part.data_ptr<float>(), M, N2, K);
+  } else if (M <= 16) {
+    w5u_wmma_bf16_sk_kernel<4, 8, 16><<<dim3(N2 / 16, 8, 1), 128, 0, stream>>>(
+        a_ptr, w_ptr, part.data_ptr<float>(), M, N2, K);
+  } else if (M <= 24) {
+    w5u_wmma_bf16_sk_kernel<4, 8, 24><<<dim3(N2 / 16, 8, 1), 128, 0, stream>>>(
         a_ptr, w_ptr, part.data_ptr<float>(), M, N2, K);
   } else {
     w5u_wmma_bf16_sk_kernel<4, 8, 16><<<dim3(N2 / 16, 8, (M + 15) / 16), 128, 0, stream>>>(
@@ -6142,11 +6166,208 @@ torch::Tensor v13_w5u_wmma_shared_w2_bf16(const torch::Tensor& mid_bf16,
   if (M <= 8) {
     w5u_wmma_bf16_smallk_kernel<4, 8><<<dim3((N + 63) / 64, 1), 128, 0, stream>>>(
         a_ptr, w_ptr, o_ptr, M, N, K);
+  } else if (M <= 16) {
+    w5u_wmma_bf16_smallk_kernel<4, 16><<<dim3((N + 63) / 64, 1), 128, 0, stream>>>(
+        a_ptr, w_ptr, o_ptr, M, N, K);
+  } else if (M <= 24) {
+    w5u_wmma_bf16_smallk_kernel<4, 24><<<dim3((N + 63) / 64, 1), 128, 0, stream>>>(
+        a_ptr, w_ptr, o_ptr, M, N, K);
   } else {
     w5u_wmma_bf16_smallk_kernel<4, 16><<<dim3((N + 63) / 64, (M + 15) / 16), 128, 0, stream>>>(
         a_ptr, w_ptr, o_ptr, M, N, K);
   }
   check_musa_kernel_launch("v13_w5u_wmma_shared_w2_bf16");
+  return out;
+}
+
+
+// ============================================================================
+// Wave 6I-1: MP31 WMMA FP8-E4M3 Block32-Scaled Weight -> BF16 GEMM (0.5x HBM!)
+// Exact pure-register E4M3->BF16 conversion (normal + subnormal exact!) +
+// uniform block32 scale applied directly to FP32 MMA tile output!
+// ============================================================================
+namespace {
+
+__device__ __forceinline__ uint16_t w6i_e4m3_to_bf16_u16(uint32_t b) {
+  const uint32_t s = (b & 0x80u) << 8;
+  const uint32_t am = b & 0x7fu;
+  if (am >= 8u) {
+    return static_cast<uint16_t>(s | ((am << 4) + 0x3c00u));
+  }
+  if (am == 0u) return static_cast<uint16_t>(s);
+  const int lz = __clz(am) - 29;  // 0 for 4..7, 1 for 2..3, 2 for 1
+  const uint32_t mant = (am << (lz + 1)) & 7u;
+  const uint32_t exp = 120u - static_cast<uint32_t>(lz);
+  return static_cast<uint16_t>(s | (exp << 7) | (mant << 4));
+}
+
+__device__ __forceinline__ int32_t w6i_e4m3x2_to_bf16x2_i32(uint32_t pair) {
+  const uint32_t lo = w6i_e4m3_to_bf16_u16(pair & 0xffu);
+  const uint32_t hi = w6i_e4m3_to_bf16_u16((pair >> 8) & 0xffu);
+  return static_cast<int32_t>(lo | (hi << 16));
+}
+
+template <int Warps, int TileM>
+__global__ void __launch_bounds__(Warps * 32)
+w6i_wmma_fp8_b32_direct_kernel(const __mt_bfloat16* __restrict__ A,
+                               const uint8_t* __restrict__ W_fp8,
+                               const float* __restrict__ S_f32,
+                               __mt_bfloat16* __restrict__ out,
+                               int32_t M,
+                               int32_t N,
+                               int32_t K) {
+  static_assert(TileM == 8 || TileM == 16 || TileM == 24);
+  constexpr int nM = TileM / 8;
+  __shared__ float partials[Warps][nM][4][32];
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t warp = threadIdx.x >> 5;
+  const int32_t col_base = static_cast<int32_t>(blockIdx.x) * 16;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * TileM;
+  const int32_t quad = lane & 3;
+  const int32_t frag_row = lane >> 2;
+  const int32_t acc_row = lane >> 3;
+
+  const int32_t k_steps = K >> 5;
+  const int32_t scale_row = col_base >> 5;
+  const float* s_row_ptr = S_f32 + static_cast<int64_t>(scale_row) * k_steps;
+
+  const uint4* a_ptr[nM];
+  bool a_valid[nM];
+#pragma unroll
+  for (int tm = 0; tm < nM; ++tm) {
+    const int32_t r = m_base + tm * 8 + frag_row;
+    a_valid[tm] = (r < M);
+    a_ptr[tm] = a_valid[tm]
+        ? reinterpret_cast<const uint4*>(A + static_cast<int64_t>(r) * K)
+        : nullptr;
+  }
+  const uint2* w0_ptr =
+      reinterpret_cast<const uint2*>(W_fp8 + static_cast<int64_t>(col_base + frag_row) * K);
+  const uint2* w1_ptr =
+      reinterpret_cast<const uint2*>(W_fp8 + static_cast<int64_t>(col_base + frag_row + 8) * K);
+
+  float acc_f[nM][4];
+#pragma unroll
+  for (int tm = 0; tm < nM; ++tm) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc_f[tm][i] = 0.0f;
+  }
+  const uint4 zero4 = make_uint4(0, 0, 0, 0);
+
+  for (int32_t ks = warp; ks < k_steps; ks += Warps) {
+    const int32_t off = ks * 4 + quad;
+    const float sc = __ldg(s_row_ptr + ks);
+    const uint2 rw0 = __ldg(w0_ptr + off);
+    const uint2 rw1 = __ldg(w1_ptr + off);
+    const int32_t b0[4] = {
+        w6i_e4m3x2_to_bf16x2_i32(rw0.x),
+        w6i_e4m3x2_to_bf16x2_i32(rw0.x >> 16),
+        w6i_e4m3x2_to_bf16x2_i32(rw1.x),
+        w6i_e4m3x2_to_bf16x2_i32(rw1.x >> 16),
+    };
+    const int32_t b1[4] = {
+        w6i_e4m3x2_to_bf16x2_i32(rw0.y),
+        w6i_e4m3x2_to_bf16x2_i32(rw0.y >> 16),
+        w6i_e4m3x2_to_bf16x2_i32(rw1.y),
+        w6i_e4m3x2_to_bf16x2_i32(rw1.y >> 16),
+    };
+#pragma unroll
+    for (int tm = 0; tm < nM; ++tm) {
+      int32_t tmp[4] = {0, 0, 0, 0};
+      const uint4 va = a_valid[tm] ? __ldg(a_ptr[tm] + off) : zero4;
+      const int32_t a0[2] = {static_cast<int32_t>(va.x), static_cast<int32_t>(va.y)};
+      w5u_mma_bf16_m8n16k16(tmp, a0, b0);
+      const int32_t a1[2] = {static_cast<int32_t>(va.z), static_cast<int32_t>(va.w)};
+      w5u_mma_bf16_m8n16k16(tmp, a1, b1);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        acc_f[tm][i] = fmaf(__int_as_float(tmp[i]), sc, acc_f[tm][i]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < nM; ++tm) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) partials[warp][tm][i][lane] = acc_f[tm][i];
+  }
+  __syncthreads();
+  if (warp != 0) return;
+#pragma unroll
+  for (int tm = 0; tm < nM; ++tm) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float sum = partials[0][tm][i][lane];
+#pragma unroll
+      for (int w = 1; w < Warps; ++w) sum += partials[w][tm][i][lane];
+      const int32_t row = m_base + tm * 8 + acc_row + (i >= 2 ? 4 : 0);
+      const int32_t col = col_base + (lane & 7) + ((i & 1) ? 8 : 0);
+      if (row < M) {
+        out[static_cast<int64_t>(row) * N + col] = __float2bfloat16_rn(sum);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+torch::Tensor v13_w6i_wmma_fp8_b32_gemm(
+    const torch::Tensor& input_bf16,
+    const torch::Tensor& weight_fp8,
+    const torch::Tensor& weight_scale_f32) {
+  const torch::Tensor xc = input_bf16.contiguous();
+  const torch::Tensor wc = weight_fp8.contiguous();
+  const torch::Tensor sc = weight_scale_f32.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(xc.device());
+  torch::Tensor out = torch::empty({M, N}, xc.options());
+  if (M == 0) return out;
+  CHECK(w5u_is_mp31_device(xc.device()));
+  CHECK_EQ(xc.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(wc.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(sc.scalar_type(), torch::kFloat32);
+  CHECK_EQ(N % 32, 0);
+  CHECK_EQ(K % 32, 0);
+  CHECK_EQ(sc.size(0), N / 32);
+  CHECK_EQ(sc.size(1), K / 32);
+  const auto stream = current_musa_stream(xc.device());
+  const auto* a_ptr = reinterpret_cast<const __mt_bfloat16*>(xc.data_ptr<c10::BFloat16>());
+  const auto* w_ptr = reinterpret_cast<const uint8_t*>(wc.data_ptr());
+  const auto* s_ptr = sc.data_ptr<float>();
+  auto* o_ptr = reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>());
+  const bool use_8w = (K >= 2048 && N <= 2048);
+  if (use_8w) {
+    if (M <= 8) {
+      w6i_wmma_fp8_b32_direct_kernel<8, 8><<<dim3(N / 16, 1), 256, 0, stream>>>(
+          a_ptr, w_ptr, s_ptr, o_ptr, M, N, K);
+    } else if (M <= 16) {
+      w6i_wmma_fp8_b32_direct_kernel<8, 16><<<dim3(N / 16, 1), 256, 0, stream>>>(
+          a_ptr, w_ptr, s_ptr, o_ptr, M, N, K);
+    } else if (M <= 24) {
+      w6i_wmma_fp8_b32_direct_kernel<8, 24><<<dim3(N / 16, 1), 256, 0, stream>>>(
+          a_ptr, w_ptr, s_ptr, o_ptr, M, N, K);
+    } else {
+      w6i_wmma_fp8_b32_direct_kernel<8, 16><<<dim3(N / 16, (M + 15) / 16), 256, 0, stream>>>(
+          a_ptr, w_ptr, s_ptr, o_ptr, M, N, K);
+    }
+  } else {
+    if (M <= 8) {
+      w6i_wmma_fp8_b32_direct_kernel<4, 8><<<dim3(N / 16, 1), 128, 0, stream>>>(
+          a_ptr, w_ptr, s_ptr, o_ptr, M, N, K);
+    } else if (M <= 16) {
+      w6i_wmma_fp8_b32_direct_kernel<4, 16><<<dim3(N / 16, 1), 128, 0, stream>>>(
+          a_ptr, w_ptr, s_ptr, o_ptr, M, N, K);
+    } else if (M <= 24) {
+      w6i_wmma_fp8_b32_direct_kernel<4, 24><<<dim3(N / 16, 1), 128, 0, stream>>>(
+          a_ptr, w_ptr, s_ptr, o_ptr, M, N, K);
+    } else {
+      w6i_wmma_fp8_b32_direct_kernel<4, 16><<<dim3(N / 16, (M + 15) / 16), 128, 0, stream>>>(
+          a_ptr, w_ptr, s_ptr, o_ptr, M, N, K);
+    }
+  }
+  check_musa_kernel_launch("v13_w6i_wmma_fp8_b32_gemm");
   return out;
 }
 

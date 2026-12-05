@@ -318,9 +318,15 @@ void v13_w5y_engram_restore_history_i32(
 
 // Wave 5U: Zero-muBLAS MP31 BF16 Hardware WMMA (m8n16k16) skinny GEMMs!
 torch::Tensor v13_w5u_wmma_bf16_gemm(
-    const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=16, K%32==0)
+    const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=24, K%32==0)
     const torch::Tensor& weight_bf16,  // [N, K] BF16 (N%16==0)
     int64_t split_k = 0);              // 0=8w direct, 4=4w SplitK=4
+
+// W6I-1: MP31 WMMA FP8-E4M3 block32-scaled weight -> BF16 GEMM (0.5x HBM, TileM=8/16/24)
+torch::Tensor v13_w6i_wmma_fp8_b32_gemm(
+    const torch::Tensor& input_bf16,
+    const torch::Tensor& weight_fp8,
+    const torch::Tensor& weight_scale_f32);
 
 torch::Tensor v13_w5u_wmma_gate_bf16_f32(
     const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=16, K%32==0)

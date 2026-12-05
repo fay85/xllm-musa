@@ -318,7 +318,8 @@ class DeepseekV41W4A8Experts final {
 
   torch::Tensor forward_compact(const torch::Tensor& input,
                                 const torch::Tensor& ids,
-                                const torch::Tensor& route_weights) const {
+                                const torch::Tensor& route_weights,
+                                bool output_bf16 = false) const {
     const DeepseekV41ProfileRange range("V41/MoE/W4A8_compact");
     CHECK_GT(input.size(0), 512);
     auto dispatched =
@@ -341,7 +342,8 @@ class DeepseekV41W4A8Experts final {
                    ids,
                    route_weights,
                    prefill_valid_prefix_swiglu_,
-                   prefill_parallel_swiglu_);
+                   prefill_parallel_swiglu_,
+                   output_bf16);
   }
 
   // BF16 [local_experts, padded_capacity, hidden] from DeepEP dispatch.

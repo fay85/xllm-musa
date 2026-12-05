@@ -3164,10 +3164,27 @@ class CustomAllreduce {
                 norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 5, 1, eps,
                 base_slot_bytes, slot_stride_bytes, slot_id);
           } else {
-            cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 160, 2><<<M * 2, 160, 0, stream>>>(
-                ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
-                norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 2, 2, eps,
-                base_slot_bytes, slot_stride_bytes, slot_id);
+            // W6I-3: MaxIter=1 for M=13..24! mode 0=48blk x 320th (1 wave!), 1=96blk x 160th, 2=120blk x 128th
+            static const int w6i_m24_mode = []() {
+              const char* e = std::getenv("XLLM_DSV41_W6I_M24_AR_MODE");
+              return (e && e[0]) ? std::atoi(e) : 0;
+            }();
+            if (w6i_m24_mode == 1) {
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 160, 1><<<M * 4, 160, 0, stream>>>(
+                  ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                  norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 4, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            } else if (w6i_m24_mode == 2) {
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 128, 1><<<M * 5, 128, 0, stream>>>(
+                  ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                  norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 5, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            } else {
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 320, 1><<<M * 2, 320, 0, stream>>>(
+                  ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                  norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 2, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            }
           }
         };
         if (w6h_fm == 0) launch_v2(std::integral_constant<int, 0>{});
@@ -3574,11 +3591,30 @@ class CustomAllreduce {
                 rank_, M, hidden, topk, first_expert, capacity, 5, 1, eps,
                 base_slot_bytes, slot_stride_bytes, slot_id);
           } else {
-            cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 160, 2><<<M * 2, 160, 0, stream>>>(
-                ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
-                opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
-                rank_, M, hidden, topk, first_expert, capacity, 2, 2, eps,
-                base_slot_bytes, slot_stride_bytes, slot_id);
+            // W6I-3: MaxIter=1 W4A8 combine + AR + mHC for M=13..24!
+            static const int w6i_w4_m24_mode = []() {
+              const char* e = std::getenv("XLLM_DSV41_W6I_M24_AR_MODE");
+              return (e && e[0]) ? std::atoi(e) : 0;
+            }();
+            if (w6i_w4_m24_mode == 1) {
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 160, 1><<<M * 4, 160, 0, stream>>>(
+                  ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                  opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                  rank_, M, hidden, topk, first_expert, capacity, 4, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            } else if (w6i_w4_m24_mode == 2) {
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 128, 1><<<M * 5, 128, 0, stream>>>(
+                  ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                  opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                  rank_, M, hidden, topk, first_expert, capacity, 5, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            } else {
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 320, 1><<<M * 2, 320, 0, stream>>>(
+                  ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                  opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                  rank_, M, hidden, topk, first_expert, capacity, 2, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            }
           }
         };
         if (w6h_w4_fm == 0) launch_w4v2(std::integral_constant<int, 0>{});
