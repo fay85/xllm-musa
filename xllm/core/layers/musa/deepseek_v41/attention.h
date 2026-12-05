@@ -1822,7 +1822,7 @@ class DeepseekV41Attention final {
                           .reshape({num_reqs * per_req_q, k_cols});
                 }
               } else if (do_tp_shard_q4) {
-                // Wave 5C-OPT3: C=4 (24 queries) across TP8 -> 3 queries/GPU (1 req/GPU, 8x less indexer!).
+                // Wave 5C-OPT3 + W6E-3: C=4 (24 queries) across TP8 -> 3 queries/GPU + skip all-fit candidates!
                 const int64_t rank = tp_group->rank();
                 const int64_t req_id = rank / 2;
                 const int64_t q_off = (rank % 2) * 3;
@@ -1837,18 +1837,27 @@ class DeepseekV41Attention final {
                     committed,
                     config_.ratio);
                 l2_mark(l2_e3);
-                if (config_.layer == config_.candidate_source) {
-                  runtime[0].candidates = indexer_->candidates(
-                      local_scores, local_vis, config_.candidate_blocks,
-                      config_.candidate_block_size);
-                  runtime[0].candidates_layer = config_.layer;
-                  runtime[0].candidates_tp_sharded = true;
-                }
+                static const bool w6e_skip_cand =
+                    util::get_bool_env("XLLM_DSV41_W5V_SKIP_ALLFIT_CANDIDATES", true);
+                const bool cand_all_fit_q4 =
+                    w6e_skip_cand &&
+                    ((committed + config_.candidate_block_size - 1) /
+                         config_.candidate_block_size <=
+                     config_.candidate_blocks);
                 std::optional<torch::Tensor> pool;
-                if (config_.layer > config_.candidate_source &&
-                    config_.candidate_source >= 0) {
-                  CHECK(runtime[0].candidates_tp_sharded && runtime[0].candidates.has_value());
-                  pool = runtime[0].candidates;
+                if (!cand_all_fit_q4) {
+                  if (config_.layer == config_.candidate_source) {
+                    runtime[0].candidates = indexer_->candidates(
+                        local_scores, local_vis, config_.candidate_blocks,
+                        config_.candidate_block_size);
+                    runtime[0].candidates_layer = config_.layer;
+                    runtime[0].candidates_tp_sharded = true;
+                  }
+                  if (config_.layer > config_.candidate_source &&
+                      config_.candidate_source >= 0) {
+                    CHECK(runtime[0].candidates_tp_sharded && runtime[0].candidates.has_value());
+                    pool = runtime[0].candidates;
+                  }
                 }
                 l2_mark(l2_e4);
                 static const bool short_unpad_q4 =
@@ -2952,6 +2961,21 @@ class DeepseekV41Attention final {
         CHECK_GE(shared.topk_layer, config_.source_layer);
         CHECK_LT(shared.topk_layer, config_.layer);
         CHECK(shared.topk.defined());
+        if (use_tp8_h8 && shared.decode_capacity == 0 &&
+            decode_tp_group_ != nullptr &&
+            shared.topk.size(0) * decode_tp_group_->world_size() ==
+                hidden.size(0)) {
+          torch::Tensor tk_c = shared.topk.contiguous();
+          if (auto cag = musa_allgather_custom(decode_tp_group_, tk_c)) {
+            shared.topk = cag->reshape({hidden.size(0), tk_c.size(1)});
+          } else {
+            shared.topk =
+                decode_tp_group_->allgather_base_sync(tk_c)
+                    .reshape({hidden.size(0), tk_c.size(1)});
+          }
+          LOG_FIRST_N(INFO, 2) << "V41_W6E_LATE_TP8_TOPK_AG layer="
+                               << config_.layer << " rows=" << hidden.size(0);
+        }
       }
       CHECK_EQ(shared.topk.size(0), hidden.size(0));
       static const bool direct_paged_c1 =

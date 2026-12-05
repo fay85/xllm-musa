@@ -423,9 +423,26 @@ class DeepseekV41Decoder final {
       residual = inject_engram(hidden, local_engram, mask, true);
     }
     CHECK_EQ(engram_embedding.has_value(), engram_ != nullptr);
+    static const bool pf_sub_en =
+        util::get_bool_env("XLLM_V41_PF_SUBOP_PROF", false);
+    static int pf_sub_cnt[40] = {};
+    const int pf_lid = static_cast<int>(config_.attention.layer);
+    const bool do_pf_sub =
+        pf_sub_en && (pf_lid == 0 || pf_lid == 2 || pf_lid == 4 || pf_lid == 8 || pf_lid == 20) &&
+        valid_total >= 450 && valid_total <= 1500 && pf_sub_cnt[pf_lid] < 1;
+    if (do_pf_sub) pf_sub_cnt[pf_lid]++;
+    musaEvent_t pfe0 = nullptr, pfe1 = nullptr, pfe2 = nullptr, pfe3 = nullptr, pfe4 = nullptr, pfe5 = nullptr;
+    auto pfm = [&](musaEvent_t& e) {
+      if (do_pf_sub) {
+        musaEventCreate(&e);
+        musaEventRecord(e, c10::musa::getCurrentMUSAStream(residual.get_device()).stream());
+      }
+    };
+    pfm(pfe0);
     auto [attn_input, attn_pre, attn_post, attn_comb] =
         attention_hc_.prepare(residual, carried_pre);
     const torch::Tensor local = norm(attn_input, weights_.input_norm);
+    pfm(pfe1);
     torch::Tensor attn_output;
     if (attention_group_ != nullptr) {
       attn_output = attention_.forward_query_partition_local_tp8(local,
@@ -475,6 +492,7 @@ class DeepseekV41Decoder final {
                                                        group.world_size(),
                                                        &group);
     }
+    pfm(pfe2);
     residual =
         attention_hc_.combine(attn_output, residual, attn_post, attn_comb);
     auto [ffn_input, ffn_pre, ffn_post, ffn_comb] =
@@ -493,9 +511,29 @@ class DeepseekV41Decoder final {
     } else {
       ffn_local = norm(ffn_input, weights_.post_attention_norm);
     }
+    pfm(pfe3);
     const auto ffn_output = moe_.forward_partitioned_prefill(
         ffn_local, input_ids, ffn_local_fp8);
-    return {ffn_hc_.combine(ffn_output, residual, ffn_post, ffn_comb), ffn_pre};
+    pfm(pfe4);
+    auto out_res = ffn_hc_.combine(ffn_output, residual, ffn_post, ffn_comb);
+    pfm(pfe5);
+    if (do_pf_sub && pfe0 && pfe5) {
+      musaEventSynchronize(pfe5);
+      auto dt = [](musaEvent_t a, musaEvent_t b) {
+        float ms = 0.0f;
+        musaEventElapsedTime(&ms, a, b);
+        return ms;
+      };
+      LOG(INFO) << "V41_W6E_PF_SUBOP layer=" << pf_lid << " valid_total=" << valid_total
+                << " mhc_a=" << dt(pfe0, pfe1)
+                << " attn=" << dt(pfe1, pfe2)
+                << " mhc_m=" << dt(pfe2, pfe3)
+                << " moe=" << dt(pfe3, pfe4)
+                << " mhc_e=" << dt(pfe4, pfe5)
+                << " sum_ms=" << dt(pfe0, pfe5);
+      for (auto e : {pfe0, pfe1, pfe2, pfe3, pfe4, pfe5}) musaEventDestroy(e);
+    }
+    return {std::move(out_res), ffn_pre};
   }
 
   std::tuple<torch::Tensor, torch::Tensor> forward_batched_decode_dp8(

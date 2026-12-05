@@ -2236,11 +2236,27 @@ class CustomAllreduce {
       const char* e = std::getenv("XLLM_DSV41_W5R_SINGLE_KERNEL_AR_MHC");
       return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
-    if (use_split60 && mhc_psq_ != nullptr && M >= 1 && M <= 6 &&
-        (hidden % 8) == 0 && ((hidden >> 3) % 10) == 0) {
-      constexpr int kChunks = 10;
-      const int sblocks = M * kChunks;  // 60 blocks for M=6, 50 for M=5!
-      if (use_single_k && do_norm && ((hidden >> 3) / kChunks) <= 64) {
+    static const int w6e_split_max_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6E_SPLIT_AR_MHC_MAX_M");
+      return (e && e[0]) ? std::atoi(e) : 24;
+    }();
+    int w6e_chunks = 0;
+    if (use_split60 && mhc_psq_ != nullptr && M >= 1 && M <= w6e_split_max_m &&
+        (hidden % 8) == 0) {
+      const int vec_cols = hidden >> 3;
+      const int cand_chunks[6] = {10, 8, 5, 4, 2, 1};
+      for (int ci = 0; ci < 6; ++ci) {
+        const int ch = cand_chunks[ci];
+        if ((vec_cols % ch) == 0 && M * ch <= kMaxBlocks && M * ch <= 512) {
+          w6e_chunks = ch;
+          break;
+        }
+      }
+    }
+    if (w6e_chunks > 0) {
+      const int kChunks = w6e_chunks;
+      const int sblocks = M * kChunks;  // e.g. 60 for M=6, 120 for M=12, 120 for M=24!
+      if (use_single_k && do_norm && M <= 6 && ((hidden >> 3) / kChunks) <= 64) {
         uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
         switch (world_size_) {
           case 2:
@@ -2295,11 +2311,12 @@ class CustomAllreduce {
       }();
       static const int w5v_chunks_cfg = []() {
         const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_CHUNKS");
-        return (e && e[0]) ? std::atoi(e) : 10;
+        return (e && e[0]) ? std::atoi(e) : 0;
       }();
       const int eff_chunks =
           (w5v_chunks_cfg >= 1 && w5v_chunks_cfg <= 10 &&
-           ((hidden >> 3) % w5v_chunks_cfg) == 0)
+           ((hidden >> 3) % w5v_chunks_cfg) == 0 &&
+           M * w5v_chunks_cfg <= kMaxBlocks && M * w5v_chunks_cfg <= 512)
               ? w5v_chunks_cfg
               : kChunks;
       const int eff_blocks = M * eff_chunks;
