@@ -378,6 +378,7 @@ __global__ void __launch_bounds__(kThreads) indexer_select_native_kernel(
 // Wave 5Q-4a: 16-Block Multi-Block Bit-Exact Radix Select for q==1, width>=4096!
 // Speeds up select1_us from 112.5us (1 SM) -> ~25us (16 SMs) with 100% bit-exact tiebreaks!
 constexpr int32_t kMbBlocks = 16;
+constexpr int32_t kMaxMbQ = 8;
 
 struct W5qMbSelectState {
   uint32_t prefix0;
@@ -401,10 +402,16 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_pass0_kernel(
     const float* __restrict__ scores,
     const bool* __restrict__ cand,
     const VisibleT* __restrict__ visible,
-    uint32_t* __restrict__ part_hist0,  // [16, 256]
-    uint32_t* __restrict__ part_low16,  // [16]
+    uint32_t* __restrict__ part_hist0,  // [Q, 16, 256]
+    uint32_t* __restrict__ part_low16,  // [Q, 16]
     int32_t width,
     int32_t pos_ratio = 0) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  scores += static_cast<int64_t>(q) * width;
+  if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
+  visible += q;
+  part_hist0 += q * (kMbBlocks * 256);
+  part_low16 += q * kMbBlocks;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
@@ -455,6 +462,11 @@ __global__ void __launch_bounds__(256) w5q_mb_select_red0_kernel(
     int32_t width,
     int32_t count,
     int32_t pos_ratio = 0) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  part_hist0 += q * (kMbBlocks * 256);
+  part_low16 += q * kMbBlocks;
+  visible += q;
+  st += q;
   // W5X_PARALLEL_SCAN_RED0
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -533,7 +545,13 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_pass1_kernel(
     const float* __restrict__ scores,
     const bool* __restrict__ cand,
     const W5qMbSelectState* __restrict__ st,
-    uint32_t* __restrict__ part_hist1) {
+    uint32_t* __restrict__ part_hist1,
+    int32_t width) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  scores += static_cast<int64_t>(q) * width;
+  if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
+  st += q;
+  part_hist1 += q * (kMbBlocks * 256);
   if (st->low16_any != 0u || st->mode0 != 0u) return;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -569,6 +587,9 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_pass1_kernel(
 __global__ void __launch_bounds__(256) w5q_mb_select_red1_kernel(
     const uint32_t* __restrict__ part_hist1,
     W5qMbSelectState* __restrict__ st) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  part_hist1 += q * (kMbBlocks * 256);
+  st += q;
   if (st->low16_any != 0u || st->mode0 != 0u) return;
   // W5X_PARALLEL_SCAN_RED1
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -633,7 +654,13 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_collect_kernel(
     const bool* __restrict__ cand,
     W5qMbSelectState* __restrict__ st,
     int32_t* __restrict__ selected_buf,
+    int32_t width,
     int32_t count) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  scores += static_cast<int64_t>(q) * width;
+  if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
+  st += q;
+  selected_buf += q * kMaxTopK;
   if (st->low16_any != 0u) return;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -727,6 +754,13 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_sort_kernel(
     int32_t count,
     int32_t sort_len,
     int32_t pos_ratio = 0) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  scores += static_cast<int64_t>(q) * width;
+  if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
+  visible += q;
+  st += q;
+  selected_buf += q * kMaxTopK;
+  out_row += static_cast<int64_t>(q) * count;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t lane = tid & 31;
   __shared__ int32_t selected[kMaxTopK];
@@ -1200,6 +1234,13 @@ __global__ void __launch_bounds__(kThreads) w5z2_mb_select_p0_r0_kernel(
     int32_t width,
     int32_t count,
     int32_t pos_ratio = 0) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  scores += static_cast<int64_t>(q) * width;
+  if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
+  visible += q;
+  part_hist0 += q * (kMbBlocks * 256);
+  part_low16 += q * kMbBlocks;
+  st += q;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
@@ -1322,7 +1363,13 @@ __global__ void __launch_bounds__(kThreads) w5z2_mb_select_p1_r1_kernel(
     const float* __restrict__ scores,
     const bool* __restrict__ cand,
     W5qMbSelectState* __restrict__ st,
-    uint32_t* __restrict__ part_hist1) {
+    uint32_t* __restrict__ part_hist1,
+    int32_t width) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  scores += static_cast<int64_t>(q) * width;
+  if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
+  st += q;
+  part_hist1 += q * (kMbBlocks * 256);
   if (st->low16_any != 0u || st->mode0 != 0u) return;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -1431,8 +1478,15 @@ __global__ void __launch_bounds__(kThreads) w5z2_mb_select_collect_sort_kernel(
     W5qMbSelectState* __restrict__ st,
     int32_t* __restrict__ selected_buf,
     int32_t* __restrict__ out_row,
+    int32_t width,
     int32_t count,
     int32_t sort_len) {
+  const int32_t q = static_cast<int32_t>(blockIdx.y);
+  scores += static_cast<int64_t>(q) * width;
+  if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
+  st += q;
+  selected_buf += q * kMaxTopK;
+  out_row += static_cast<int64_t>(q) * count;
   if (st->low16_any != 0u) return;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -1599,11 +1653,11 @@ static W5qMbScratch& get_w5q_mb_scratch(const torch::Device& dev) {
   if (!sc.part_hist0.defined()) {
     auto u32 = torch::TensorOptions().device(dev).dtype(torch::kInt32);
     auto u8 = torch::TensorOptions().device(dev).dtype(torch::kUInt8);
-    sc.part_hist0 = torch::empty({kMbBlocks * 256}, u32);
-    sc.part_hist1 = torch::empty({kMbBlocks * 256}, u32);
-    sc.part_low16 = torch::empty({kMbBlocks}, u32);
-    sc.state = torch::zeros({static_cast<int64_t>(sizeof(W5qMbSelectState))}, u8);
-    sc.sel_buf = torch::empty({kMaxTopK}, u32);
+    sc.part_hist0 = torch::empty({kMaxMbQ * kMbBlocks * 256}, u32);
+    sc.part_hist1 = torch::empty({kMaxMbQ * kMbBlocks * 256}, u32);
+    sc.part_low16 = torch::empty({kMaxMbQ * kMbBlocks}, u32);
+    sc.state = torch::zeros({kMaxMbQ * static_cast<int64_t>(sizeof(W5qMbSelectState))}, u8);
+    sc.sel_buf = torch::empty({kMaxMbQ * kMaxTopK}, u32);
   }
   return sc;
 }
@@ -1942,7 +1996,13 @@ torch::Tensor deepseek_v41_indexer_select_native(
     const char* e = std::getenv("XLLM_DSV41_W5Q_MULTIBLOCK_SELECT");
     return e == nullptr || !(e[0] == '0' && e[1] == '\0');
   }();
-  if (w5q_mb_select && s_contig.size(0) == 1 && width >= 4096 && count <= kMaxTopK) {
+  static const int64_t w6d_mb_max_q = []() {
+    const char* e = std::getenv("XLLM_DSV41_W6D_MB_SELECT_MAX_Q");
+    return (e != nullptr && e[0] != '\0') ? std::stoll(e) : int64_t{kMaxMbQ};
+  }();
+  const int64_t num_q = s_contig.size(0);
+  if (w5q_mb_select && num_q >= 1 && num_q <= w6d_mb_max_q &&
+      num_q <= kMaxMbQ && width >= 4096 && count <= kMaxTopK) {
     auto& sc = get_w5q_mb_scratch(s_contig.device());
     auto stream = current_musa_stream(s_contig.device());
     uint32_t* ph0 = reinterpret_cast<uint32_t*>(sc.part_hist0.data_ptr<int32_t>());
@@ -1954,11 +2014,14 @@ torch::Tensor deepseek_v41_indexer_select_native(
       const char* e = std::getenv("XLLM_DSV41_W5R_SINGLE_SELECT");
       return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
+    const dim3 mb_grid(static_cast<uint32_t>(kMbBlocks),
+                       static_cast<uint32_t>(num_q), 1);
+    const dim3 red_grid(1u, static_cast<uint32_t>(num_q), 1);
     auto run_mb = [&](auto vis_tag) {
       using VT = decltype(vis_tag);
       const VT* vp = v_contig.data_ptr<VT>();
       const int32_t pr = static_cast<int32_t>(pos_ratio);
-      if (w5r_single_sel) {
+      if (w5r_single_sel && num_q == 1) {
         w5r_mb_select_single_kernel<VT><<<kMbBlocks, kThreads, 0, stream>>>(
             s_contig.data_ptr<float>(), cand_ptr, vp, ph0, ph1, pl16, st_ptr,
             sel_ptr, output.data_ptr<int32_t>(), width, count, sort_len, pr);
@@ -1969,25 +2032,25 @@ torch::Tensor deepseek_v41_indexer_select_native(
         return e == nullptr || !(e[0] == '0' && e[1] == '\0');
       }();
       if (w5z2_fused3) {
-        w5z2_mb_select_p0_r0_kernel<VT><<<kMbBlocks, kThreads, 0, stream>>>(
+        w5z2_mb_select_p0_r0_kernel<VT><<<mb_grid, kThreads, 0, stream>>>(
             s_contig.data_ptr<float>(), cand_ptr, vp, ph0, pl16, st_ptr, width, count, pr);
-        w5z2_mb_select_p1_r1_kernel<<<kMbBlocks, kThreads, 0, stream>>>(
-            s_contig.data_ptr<float>(), cand_ptr, st_ptr, ph1);
-        w5z2_mb_select_collect_sort_kernel<<<kMbBlocks, kThreads, 0, stream>>>(
+        w5z2_mb_select_p1_r1_kernel<<<mb_grid, kThreads, 0, stream>>>(
+            s_contig.data_ptr<float>(), cand_ptr, st_ptr, ph1, width);
+        w5z2_mb_select_collect_sort_kernel<<<mb_grid, kThreads, 0, stream>>>(
             s_contig.data_ptr<float>(), cand_ptr, st_ptr, sel_ptr,
-            output.data_ptr<int32_t>(), count, sort_len);
+            output.data_ptr<int32_t>(), width, count, sort_len);
         return;
       }
-      w5q_mb_select_pass0_kernel<VT><<<kMbBlocks, kThreads, 0, stream>>>(
+      w5q_mb_select_pass0_kernel<VT><<<mb_grid, kThreads, 0, stream>>>(
           s_contig.data_ptr<float>(), cand_ptr, vp, ph0, pl16, width, pr);
-      w5q_mb_select_red0_kernel<VT><<<1, 256, 0, stream>>>(
+      w5q_mb_select_red0_kernel<VT><<<red_grid, 256, 0, stream>>>(
           ph0, pl16, vp, st_ptr, width, count, pr);
-      w5q_mb_select_pass1_kernel<<<kMbBlocks, kThreads, 0, stream>>>(
-          s_contig.data_ptr<float>(), cand_ptr, st_ptr, ph1);
-      w5q_mb_select_red1_kernel<<<1, 256, 0, stream>>>(ph1, st_ptr);
-      w5q_mb_select_collect_kernel<<<kMbBlocks, kThreads, 0, stream>>>(
-          s_contig.data_ptr<float>(), cand_ptr, st_ptr, sel_ptr, count);
-      w5q_mb_select_sort_kernel<VT><<<1, kThreads, 0, stream>>>(
+      w5q_mb_select_pass1_kernel<<<mb_grid, kThreads, 0, stream>>>(
+          s_contig.data_ptr<float>(), cand_ptr, st_ptr, ph1, width);
+      w5q_mb_select_red1_kernel<<<red_grid, 256, 0, stream>>>(ph1, st_ptr);
+      w5q_mb_select_collect_kernel<<<mb_grid, kThreads, 0, stream>>>(
+          s_contig.data_ptr<float>(), cand_ptr, st_ptr, sel_ptr, width, count);
+      w5q_mb_select_sort_kernel<VT><<<red_grid, kThreads, 0, stream>>>(
           s_contig.data_ptr<float>(), cand_ptr, vp, st_ptr, sel_ptr,
           output.data_ptr<int32_t>(), width, count, sort_len, pr);
     };

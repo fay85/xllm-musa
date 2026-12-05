@@ -561,11 +561,20 @@ torch::Tensor deepseek_v41_dense_block32(const torch::Tensor& input,
         const int64_t max_bytes = w6c_cache_max_mb * int64_t{1024 * 1024};
         std::lock_guard<std::mutex> lk(cache.mu);
         if (cache.bytes_used[dev_i] + w_bytes <= max_bytes) {
+          const int64_t prev_gb = cache.bytes_used[dev_i] / (int64_t{1024} * 1024 * 1024);
           cache.entries.emplace(key, w_bf16);
           cache.bytes_used[dev_i] += w_bytes;
-          LOG_FIRST_N(INFO, 4) << "V41_W6C_BF16_WEIGHT_CACHE_INSERT dev=" << dev_i
-                               << " shape=[" << weight.size(0) << "," << weight.size(1) << "]"
-                               << " used_mb=" << (cache.bytes_used[dev_i] / (1024 * 1024));
+          const int64_t cur_gb = cache.bytes_used[dev_i] / (int64_t{1024} * 1024 * 1024);
+          if (cur_gb > prev_gb || cache.entries.size() <= 4) {
+            LOG(INFO) << "V41_W6C_BF16_WEIGHT_CACHE_INSERT dev=" << dev_i
+                      << " entries=" << cache.entries.size()
+                      << " used_mb=" << (cache.bytes_used[dev_i] / (1024 * 1024));
+          }
+        } else {
+          LOG_FIRST_N(INFO, 2) << "V41_W6C_BF16_WEIGHT_CACHE_FULL dev=" << dev_i
+                               << " used_mb=" << (cache.bytes_used[dev_i] / (1024 * 1024))
+                               << " cap_mb=" << w6c_cache_max_mb
+                               << " missed_mb=" << (w_bytes / (1024 * 1024));
         }
         return torch::linear(act, w_bf16);
       }

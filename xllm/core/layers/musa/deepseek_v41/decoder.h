@@ -291,7 +291,13 @@ class DeepseekV41Decoder final {
       normalized = norm(attn_input, weights_.input_norm);
     }
     torch::Tensor attn_output;
-    if (config_.prefill_query_partition && attention_group_ == nullptr &&
+    static const int64_t w6d_late_tp8_max =
+        util::get_int_env("XLLM_DSV41_W6D_LATE_TP8_PREFILL_MAX_ROWS", 512);
+    const bool prefer_tp8_pf =
+        attention_.decode_h8_enabled() && shared.decode_capacity == 0 &&
+        normalized.size(0) > 0 && normalized.size(0) <= w6d_late_tp8_max;
+    if (!prefer_tp8_pf && config_.prefill_query_partition &&
+        attention_group_ == nullptr &&
         normalized.size(0) > 6 && shared.decode_capacity == 0 &&
         normalized.size(0) % prefill_query_group_->world_size() == 0) {
       torch::Tensor local = attention_.forward_query_partition(
