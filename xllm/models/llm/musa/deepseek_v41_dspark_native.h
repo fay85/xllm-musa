@@ -92,8 +92,12 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           (static_draft_ && (draft_custom_allreduce_ || dp_size() > 1)));
     markov_fp32_logits_ =
         util::get_bool_env("XLLM_DSV41_MARKOV_FP32_LOGITS", false);
+    // R60: route the per-step draft-context commits through the fused
+    // small-row scatter kernel (deepseek_v41_scatter_small_cache_native:
+    // one launch per draft layer, deterministic latest-wins, bit-identical
+    // to the argsort commit path). Default ON; =0 restores the aten path.
     draft_small_commit_ =
-        util::get_bool_env("XLLM_DSV41_DRAFT_SMALL_COMMIT", false);
+        util::get_bool_env("XLLM_DSV41_DRAFT_SMALL_COMMIT", true);
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader) override {
