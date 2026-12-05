@@ -1005,6 +1005,35 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           mask = std::move(gate_mask);
         }
       } else if (batched) {
+        static const bool w6r_batched_engram_hash =
+            util::get_bool_env("XLLM_DSV41_W6R_BATCHED_ENGRAM_HASH", false);
+        bool did_w6r_batched_hash = false;
+        if (w6r_batched_engram_hash && dp_size() == 1 &&
+            active_reqs == requests && requests >= 2 && requests <= 8 &&
+            per_req_q > 0 && per_req_q <= 16 &&
+            args_.engram_layer_ids().size() == 2 &&
+            requests * per_req_q <= 24) {
+          const int64_t l0_chk = args_.engram_layer_ids()[0];
+          const int64_t l1_chk = args_.engram_layer_ids()[1];
+          if (engram_tables_[l0_chk] && engram_tables_[l1_chk] &&
+              engram_tables_[l0_chk]->is_cpu_offload_aot() &&
+              engram_tables_[l1_chk]->is_cpu_offload_aot() &&
+              engram_tables_[l0_chk]->head_start() == engram_tables_[l1_chk]->head_start() &&
+              engram_tables_[l0_chk]->local_heads() == engram_tables_[l1_chk]->local_heads()) {
+            int64_t starts_arr[8] = {0};
+            for (int64_t row = 0; row < requests; ++row) {
+              starts_arr[row] = context_lengths[row] - per_req_q;
+            }
+            std::tie(hashes, mask) = engram_hash_->forward_batched_local_i32(
+                tokens, positions, swa_table, swa.size(1),
+                requests, per_req_q, starts_arr,
+                engram_tables_[l0_chk]->head_start(),
+                engram_tables_[l0_chk]->local_heads(),
+                lookback_tensor);
+            did_w6r_batched_hash = true;
+          }
+        }
+        if (!did_w6r_batched_hash) {
         std::vector<torch::Tensor> per_request_hashes;
         std::vector<torch::Tensor> per_request_mask;
         per_request_hashes.reserve(requests + 1);
@@ -1036,6 +1065,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         }
         hashes = torch::cat(per_request_hashes, 0);
         mask = torch::cat(per_request_mask, 0);
+        }
       } else if (tiled_hash) {
         const int64_t prior = context_length - tokens.numel();
         const int64_t depth = args_.engram_max_ngram_size() - 1;
@@ -1237,6 +1267,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                 torch::Tensor lut_pin[4];
                 torch::Tensor stacked_dev;
                 torch::Tensor ag_dev;
+                musaEvent_t d2h_ev = nullptr;
                 uint32_t seq = 0;
               };
               static thread_local std::unordered_map<int32_t, W5zEngramCache> w5z_ec;
@@ -1244,6 +1275,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               torch::Tensor hashes_cpu;
               const int32_t* hptr = nullptr;
               int64_t n_layers_h = 0, n_heads_h = 0;
+              static const bool w6p_engram_spin =
+                  util::get_bool_env("XLLM_DSV41_W6P_ENGRAM_SPIN_SYNC", true);
               if (direct_i32) {
                 const int64_t h_elems = hashes.numel();
                 if (!ec.h_pin.defined() || ec.h_pin.numel() < h_elems) {
@@ -1254,7 +1287,19 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                 musaMemcpyAsync(ec.h_pin.data_ptr<int32_t>(), hashes.data_ptr<int32_t>(),
                                 static_cast<size_t>(h_elems) * sizeof(int32_t),
                                 musaMemcpyDeviceToHost, st);
-                musaStreamSynchronize(st);
+                if (w6p_engram_spin) {
+                  if (ec.d2h_ev == nullptr) {
+                    musaEventCreateWithFlags(&ec.d2h_ev, musaEventDisableTiming);
+                  }
+                  musaEventRecord(ec.d2h_ev, st);
+                  while (musaEventQuery(ec.d2h_ev) == musaErrorNotReady) {
+#if defined(__x86_64__) || defined(__i386__)
+                    __builtin_ia32_pause();
+#endif
+                  }
+                } else {
+                  musaStreamSynchronize(st);
+                }
                 hptr = ec.h_pin.data_ptr<int32_t>();
                 n_layers_h = hashes.size(1);
                 n_heads_h = hashes.size(2);
@@ -1272,10 +1317,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               }
               c10::BFloat16* dst = pin.data_ptr<c10::BFloat16>();
               if (direct_i32) {
+                const int64_t h_off = (n_heads_h == l_heads) ? 0 : h_start;
                 engram_tables_[l0]->dequant_cpu_i32_slice_into(
-                    hptr, q_rows, n_layers_h, n_heads_h, engram_indices_[l0], h_start, l_heads, dst);
+                    hptr, q_rows, n_layers_h, n_heads_h, engram_indices_[l0], h_off, l_heads, dst);
                 engram_tables_[l1]->dequant_cpu_i32_slice_into(
-                    hptr, q_rows, n_layers_h, n_heads_h, engram_indices_[l1], h_start, l_heads,
+                    hptr, q_rows, n_layers_h, n_heads_h, engram_indices_[l1], h_off, l_heads,
                     dst + q_rows * local_cols);
               } else {
                 engram_tables_[l0]->dequant_cpu_columns_into(
@@ -1300,9 +1346,25 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               musaMemcpyAsync(stacked.data_ptr<c10::BFloat16>(), dst,
                               static_cast<size_t>(2 * q_rows * local_cols) * sizeof(c10::BFloat16),
                               musaMemcpyHostToDevice, st);
-              torch::Tensor ag_ws = ec.ag_dev.narrow(0, 0, world * 2 * q_rows * local_cols)
-                                        .view({world, 2 * q_rows, l_heads, dim});
-              if (auto gathered = xllm::musa_allgather_custom(eg, stacked, ag_ws)) {
+              static const bool w6r_engram_kshard =
+                  util::get_bool_env("XLLM_DSV41_W6R_ENGRAM_TP8_KSHARD", false);
+              if (w6r_engram_kshard && dp_size() == 1 && world == 8 && local_cols == 768) {
+                engram_rows[l0] = stacked.narrow(0, 0, q_rows).reshape({q_rows, local_cols});
+                engram_rows[l1] = stacked.narrow(0, q_rows, q_rows).reshape({q_rows, local_cols});
+                if (do_prof_tgt) {
+                  musaStreamSynchronize(st);
+                  const double pe_t3 = prof_now_ms();
+                  LOG_FIRST_N(INFO, 20) << "VLM_PROF_ENGRAM_DETAIL q=" << q_rows
+                                        << " pre_ms=" << (pe_t0 - p_t0)
+                                        << " d2h_ms=" << (pe_t1 - pe_t0)
+                                        << " lut_ms=" << (pe_t2 - pe_t1)
+                                        << " h2d_ag_ms=" << (pe_t3 - pe_t2)
+                                        << " kshard=1";
+                }
+              } else if (auto gathered = xllm::musa_allgather_custom(
+                  eg, stacked,
+                  ec.ag_dev.narrow(0, 0, world * 2 * q_rows * local_cols)
+                      .view({world, 2 * q_rows, l_heads, dim}))) {
                 auto [r0, r1] = kernel::musa::v13_engram_unpack_2layers(
                     *gathered, world, q_rows, local_cols);
                 engram_rows[l0] = std::move(r0);
@@ -3063,8 +3125,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         projection(attention + "wkv", 3),
         checkpoint.copy(attention + "kv_norm.weight", torch::kBFloat16),
         (!dense_prequant_path_.empty() && replicated_attention_ &&
-         util::get_bool_env("XLLM_DSV41_WOA_MATE_FP8", false))
-            ? projection(attention + "wo_a", 5, head_shard)  // W4.2: BF16 bmm wo_a
+         (util::get_bool_env("XLLM_DSV41_WOA_MATE_FP8", false) ||
+          util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0) != 0))
+            ? projection(attention + "wo_a", 5, head_shard)  // W6N-1: FP8 wo_a for HW FP8 decode
             : checkpoint.dense(attention + "wo_a", head_shard),
         projection(attention + "wo_b", 6, output_shard)};
     const std::string sink_name = checkpoint.has(attention + "attn_sink")
@@ -3283,6 +3346,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       weights.engram = {checkpoint.dense(engram + "wkv"),
                         checkpoint.copy(engram + "q_weight", torch::kBFloat16),
                         checkpoint.copy(engram + "k_weight", torch::kBFloat16)};
+      if (dp_size() == 1 && tp_size() == 8 &&
+          checkpoint.has(engram + "wkv.weight") &&
+          checkpoint.has(engram + "wkv.scale")) {
+        std::tie(weights.engram_wkv_k_fp8, weights.engram_wkv_k_scale) =
+            checkpoint.dense_fp8(engram + "wkv", /*shard_dim=*/1);
+      }
     }
     return weights;
   }

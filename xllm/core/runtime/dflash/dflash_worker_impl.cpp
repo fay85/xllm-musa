@@ -87,6 +87,16 @@ bool dsv4_fast_greedy_verify_enabled() {
 #endif
 }
 
+bool w6s_single_stream_spec() {
+#if defined(USE_MUSA)
+  static const bool enabled =
+      util::get_bool_env("XLLM_DSV41_W6S_SINGLE_STREAM_SPEC", false);
+  return enabled;
+#else
+  return false;
+#endif
+}
+
 runtime::Options target_options(const runtime::Options& options) {
   runtime::Options opts = options;
   opts.enable_schedule_overlap(false)
@@ -1647,7 +1657,10 @@ void DFlashWorkerImpl::fill_validate_input_from_draft_outputs(
   const int64_t num_sequences = total_num_val_tokens / num_val_tokens;
   const torch::TensorOptions token_options = validate_input.token_ids.options();
   c10::StreamGuard stream_guard = compute_stream.set_stream_guard();
-  wait_metadata_ready_event(validate_input, compute_stream);
+  // W6S_SINGLE_STREAM_FILL_DENSE
+  if (validate_input.metadata_ready_event != nullptr) {
+    wait_metadata_ready_event(validate_input, compute_stream);
+  }
   torch::Tensor validate_token_rows =
       validate_input.token_ids.view({num_sequences, num_val_tokens});
 
@@ -1674,7 +1687,9 @@ void DFlashWorkerImpl::fill_validate_input_from_draft_outputs(
   // consumes validate_input.token_ids under ACL-graph double buffering) waits
   // for the copy to complete before staging into the graph's persistent
   // buffer. Without this, prepare could read stale/placeholder token ids.
-  record_metadata_ready_event(compute_stream, validate_input);
+  if (!w6s_single_stream_spec()) {
+    record_metadata_ready_event(compute_stream, validate_input);
+  }
 }
 
 void DFlashWorkerImpl::fill_validate_input_from_draft_outputs_varlen(
@@ -1848,10 +1863,22 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
   static const bool vlm_prof_val = (std::getenv("XLLM_VLM_STAGE_PROFILE") != nullptr && std::getenv("XLLM_VLM_STAGE_PROFILE")[0] == '1');
   Timer prof_val_t;
   if (vlm_prof_val) { compute_stream_->synchronize(); prof_val_t.reset(); }
+  // W6S_SINGLE_STREAM_RUN_VAL
   ForwardOutput target_output =
-      speculative_worker::run_worker_no_sync(
-          *impl_, validate_input, *prepare_stream_, *compute_stream_)
-          .value();
+      w6s_single_stream_spec()
+          ? speculative_worker::run_worker_no_sync(
+                *impl_,
+                validate_input,
+                *compute_stream_,
+                *compute_stream_,
+                nullptr,
+                speculative_worker::WorkerStreamOptions{
+                    /*record_input_ready_event=*/false,
+                    /*record_output_ready_event=*/false})
+                .value()
+          : speculative_worker::run_worker_no_sync(
+                *impl_, validate_input, *prepare_stream_, *compute_stream_)
+                .value();
   if (vlm_prof_val) compute_stream_->synchronize();
   const double prof_val_tgt_ms = vlm_prof_val ? prof_val_t.elapsed_milliseconds() : 0.0;
   if (vlm_prof_val) prof_val_t.reset();
@@ -2234,6 +2261,14 @@ void DFlashWorkerImpl::update_decode_step_input(
   CHECK_EQ(last_states.size(), static_cast<size_t>(num_sequences))
       << "DFlash decode context state count mismatch";
   const bool enable_cache_correction = enable_schedule_overlap();
+  // W6T2_SKIP_NOOP_UPDATE_DECODE: when schedule overlap is OFF, position_offset is
+  // always 0 and fake tokens are never rewritten 鈥?skip per-step musaHostAlloc + host rebuild!
+  static const bool w6t_skip_noop_update =
+      util::get_bool_env("XLLM_DSV41_W6T_SKIP_UNUSED_EMB_CACHE", false);
+  if (w6t_skip_noop_update && !enable_cache_correction) {
+    LOG_FIRST_N(INFO, 2) << "V41_W6T_SKIP_NOOP_MROPE_HOSTALLOC_ACTIVE";
+    return;
+  }
 
   std::vector<int32_t> token_ids_vec;
   std::vector<int32_t> positions_vec;
@@ -2333,7 +2368,9 @@ void DFlashWorkerImpl::update_decode_step_input(
 
 void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
                                                ForwardInput& validate_input) {
-  c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
+  // W6S_SINGLE_STREAM_PREP_VAL_BEGIN
+  Stream& prep_s = w6s_single_stream_spec() ? *compute_stream_ : *prepare_stream_;
+  c10::StreamGuard stream_guard = prep_s.set_stream_guard();
   ForwardInput prepared_input = input;
   prepared_input.metadata_ready_event.reset();
   const bool use_linear_spec_verify = target_is_hybrid_recurrent_;
@@ -2393,7 +2430,10 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     }
 #endif
   }
-  record_metadata_ready_event(*prepare_stream_, validate_input);
+  // W6S_SINGLE_STREAM_PREP_VAL_END
+  if (!w6s_single_stream_spec()) {
+    record_metadata_ready_event(*prepare_stream_, validate_input);
+  }
 }
 
 void DFlashWorkerImpl::expand_draft_block_tables(
@@ -2514,9 +2554,17 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
   }
   CHECK(context_hidden.defined()) << "DFlash context hidden is undefined.";
   CHECK_EQ(context_hidden.dim(), 2) << "DFlash context hidden must be 2D.";
-  CHECK_EQ(context_hidden.size(1), expected_context_hidden_size_)
+  const bool w6t_pre_sliced_tp8 =
+      parallel_args_.tp_group_ != nullptr &&
+      parallel_args_.tp_group_->world_size() > 1 &&
+      (expected_context_hidden_size_ % parallel_args_.tp_group_->world_size()) == 0 &&
+      context_hidden.size(1) ==
+          (expected_context_hidden_size_ / parallel_args_.tp_group_->world_size());
+  CHECK(context_hidden.size(1) == expected_context_hidden_size_ ||
+        w6t_pre_sliced_tp8)
       << "DFlash context hidden size must be hidden_size * "
-      << "target_layer_ids.size().";
+      << "target_layer_ids.size() (got " << context_hidden.size(1)
+      << " vs " << expected_context_hidden_size_ << ").";
 
   CHECK(context_hidden.device() == device_.unwrap())
       << "DFlash context hidden must already be on the compute device.";
@@ -2748,7 +2796,24 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
       idx_dev = ipin.narrow(0, 0, n_acc).to(device_.unwrap(), /*non_blocking=*/true);
       ps_dev = pspin.to(device_.unwrap(), /*non_blocking=*/true);
     }
-    context_hidden = flat_embeddings.index_select(/*dim=*/0, idx_dev);
+    // W6T3_SLICE_BEFORE_INDEX_SELECT: on TP8, slice local 1920 cols BEFORE index_select (8x less gather BW!)
+    static const bool w6t_fast_wctx_stage =
+        util::get_bool_env("XLLM_DSV41_W6T_FAST_WCTX_STAGE", false);
+    const bool slice_tp8_local =
+        w6t_fast_wctx_stage &&
+        util::get_bool_env("XLLM_DSV41_W5T_TP8_WCTX_PROJ", false) &&
+        util::get_bool_env("XLLM_DSV41_W6S_FAST_WCTX", false) &&
+        parallel_args_.tp_group_ != nullptr &&
+        parallel_args_.tp_group_->world_size() == 8 &&
+        flat_embeddings.size(1) == 15360 && n_acc <= 24;
+    if (slice_tp8_local) {
+      const int64_t k_loc = 1920;
+      const int64_t off = parallel_args_.tp_group_->rank() * k_loc;
+      context_hidden = flat_embeddings.narrow(1, off, k_loc).index_select(/*dim=*/0, idx_dev);
+      LOG_FIRST_N(INFO, 2) << "V41_W6T_WCTX_SLICE8X_GATHER_ACTIVE n_acc=" << n_acc;
+    } else {
+      context_hidden = flat_embeddings.index_select(/*dim=*/0, idx_dev);
+    }
     positions_device = ps_dev.select(0, 0).narrow(0, 0, n_acc);
     new_cache_slots_device = ps_dev.select(0, 1).narrow(0, 0, n_acc);
     LOG_FIRST_N(INFO, 2) << "V41_W5R_WCTX_BATCH_RING_ACTIVE n_acc=" << n_acc;

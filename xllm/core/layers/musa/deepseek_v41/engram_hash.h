@@ -105,6 +105,28 @@ class DeepseekV41EngramHash final {
         pairs_i32, token_map_, history_);
   }
 
+  std::pair<torch::Tensor, torch::Tensor> forward_batched_local_i32(
+      const torch::Tensor& input_ids,
+      const torch::Tensor& positions,
+      const torch::Tensor& swa_table,
+      int64_t block_size,
+      int64_t num_reqs,
+      int64_t per_req_q,
+      const int64_t* starts,
+      int64_t h_start,
+      int64_t l_heads,
+      const std::optional<torch::Tensor>& lookback_ids) {
+    CHECK(history_.defined());
+    torch::DeviceGuard guard(token_map_.device());
+    LOG_FIRST_N(INFO, 2) << "V41_W6R_BATCHED_LOCAL_ENGRAM_HASH_ACTIVE reqs=" << num_reqs
+                         << " q=" << per_req_q << " l_heads=" << l_heads;
+    return kernel::musa::v13_w6r_engram_hash_batched_local_i32(
+        input_ids, positions, swa_table, history_,
+        token_map_, multipliers_, primes_, offsets_,
+        pad_id_, block_size, num_reqs, per_req_q, starts,
+        h_start, l_heads, lookback_ids);
+  }
+
   std::pair<torch::Tensor, torch::Tensor> forward(
       const torch::Tensor& input_ids,
       const torch::Tensor& positions,

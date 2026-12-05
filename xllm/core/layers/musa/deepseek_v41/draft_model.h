@@ -84,6 +84,45 @@ class DeepseekV41DraftModel final {
     CHECK_EQ(head_.size(1), main_norm_.numel());
     CHECK_EQ(head_.size(0) * world, embedding_.size(0));
     epsilon_ = configs.front().attention.epsilon;
+    // W6S-3: Pre-stack 3 draft layers' wkv [512, 5120] -> [1536, 5120] + kv_norm [3, 512]
+    // for 1 batched GEMM + 1 fused 3-layer norm+rope+qdq+scatter kernel!
+    if (weights.size() == 3 &&
+        weights[0].attention.projection.size() >= 5 &&
+        weights[1].attention.projection.size() >= 5 &&
+        weights[2].attention.projection.size() >= 5 &&
+        weights[0].attention.projection[3].size(0) == 512 &&
+        weights[1].attention.projection[3].size(0) == 512 &&
+        weights[2].attention.projection[3].size(0) == 512) {
+      torch::Tensor w3 = torch::cat({
+          weights[0].attention.projection[3],
+          weights[1].attention.projection[3],
+          weights[2].attention.projection[3]}, 0).contiguous();
+      torch::Tensor s3;
+      std::string prequant_dir;
+      if (weights[0].attention.projection_fp8_scales.size() > 3 &&
+          weights[0].attention.projection_fp8_scales[3].defined() &&
+          weights[1].attention.projection_fp8_scales.size() > 3 &&
+          weights[1].attention.projection_fp8_scales[3].defined() &&
+          weights[2].attention.projection_fp8_scales.size() > 3 &&
+          weights[2].attention.projection_fp8_scales[3].defined()) {
+        s3 = torch::cat({
+            weights[0].attention.projection_fp8_scales[3],
+            weights[1].attention.projection_fp8_scales[3],
+            weights[2].attention.projection_fp8_scales[3]}, 0).contiguous();
+        prequant_dir = configs[0].attention.dense_prequant_directory;
+      }
+      kv3_projection_ = std::make_unique<DeepseekV41Dense>(
+          std::move(w3),
+          configs[0].attention.original_fp8_activation,
+          /*verify_skinny_projection=*/false,
+          std::move(s3),
+          std::move(prequant_dir));
+      kv3_norm_weights_ = torch::stack({
+          weights[0].attention.projection[4],
+          weights[1].attention.projection[4],
+          weights[2].attention.projection[4]}, 0).contiguous();
+      kv3_original_fp8_activation_ = configs[0].attention.original_fp8_activation;
+    }
     layers_.reserve(configs.size());
     for (size_t index = 0; index < configs.size(); ++index) {
       CHECK_EQ(configs[index].attention.layer, static_cast<int64_t>(index));
@@ -104,24 +143,32 @@ class DeepseekV41DraftModel final {
                                  const torch::Tensor& slots,
                                  const std::vector<torch::Tensor>& swa_caches) {
     CHECK_EQ(captured.dim(), 2);
-    CHECK_EQ(captured.size(1), 3 * main_norm_.numel());
+    // W6T3_ALLOW_LOCAL_CAPTURED: accept either full 3*H (15360) or pre-sliced TP8 local k_loc (1920)
+    const bool pre_sliced_local =
+        main_proj_shard_bf16_.defined() &&
+        captured.size(1) == main_proj_shard_bf16_.size(1);
+    CHECK(pre_sliced_local || captured.size(1) == 3 * main_norm_.numel());
     CHECK_EQ(captured.size(0), positions.numel());
     CHECK_EQ(captured.size(0), slots.numel());
     CHECK_EQ(swa_caches.size(), layers_.size());
     torch::DeviceGuard guard(embedding_.device());
+    static const bool w6s_fast_wctx =
+        util::get_bool_env("XLLM_DSV41_W6S_FAST_WCTX", false);
+    static const bool w5t_tp8_wctx =
+        util::get_bool_env("XLLM_DSV41_W5T_TP8_WCTX_PROJ", false);
     auto run_eager = [&](const torch::Tensor& cap_in,
                          const torch::Tensor& pos_in,
                          const torch::Tensor& sl_in,
                          const std::vector<torch::Tensor>& caches_in) {
-      static const bool w5t_tp8_wctx =
-          util::get_bool_env("XLLM_DSV41_W5T_TP8_WCTX_PROJ", false);
       torch::Tensor proj_raw;
       if (w5t_tp8_wctx && main_proj_shard_bf16_.defined() &&
           attention_group_ != nullptr && attention_group_->world_size() == 8 &&
           cap_in.scalar_type() == torch::kBFloat16 && cap_in.size(0) <= 64) {
         const int64_t k_loc = main_proj_shard_bf16_.size(1);
         const torch::Tensor cap_loc =
-            cap_in.narrow(1, attention_group_->rank() * k_loc, k_loc).contiguous();
+            (cap_in.size(1) == k_loc && cap_in.is_contiguous())
+                ? cap_in
+                : cap_in.narrow(1, attention_group_->rank() * k_loc, k_loc).contiguous();
         static const bool w5u_wctx_wmma =
             util::get_bool_env("XLLM_DSV41_W5U_WMMA_WCTX_PROJ", false);
         torch::Tensor part = (w5u_wctx_wmma && cap_loc.size(0) <= 24 &&
@@ -141,9 +188,28 @@ class DeepseekV41DraftModel final {
       }
       const torch::Tensor projected = deepseek_v41_rms_norm(
           proj_raw, main_norm_, epsilon_);
-      for (size_t index = 0; index < layers_.size(); ++index) {
-        layers_[index]->write_draft_context(
-            projected, pos_in, rope_, caches_in[index], sl_in);
+      if (w6s_fast_wctx && kv3_projection_ != nullptr &&
+          projected.size(0) >= 1 && projected.size(0) <= 384 &&
+          projected.scalar_type() == torch::kBFloat16 &&
+          rope_.size(1) == 64 && caches_in.size() == 3) {
+        const torch::Tensor kv_all = kv3_projection_->forward(projected);
+        kernel::musa::v13_w6s_draft_kv_norm_rope_qdq_scatter_3L(
+            kv_all,
+            kv3_norm_weights_,
+            pos_in,
+            rope_,
+            sl_in,
+            caches_in[0],
+            caches_in[1],
+            caches_in[2],
+            epsilon_,
+            kv3_original_fp8_activation_);
+        LOG_FIRST_N(INFO, 2) << "V41_W6S_FAST_WCTX_3L_ACTIVE rows=" << projected.size(0);
+      } else {
+        for (size_t index = 0; index < layers_.size(); ++index) {
+          layers_[index]->write_draft_context(
+              projected, pos_in, rope_, caches_in[index], sl_in);
+        }
       }
       return projected;
     };
@@ -179,15 +245,25 @@ class DeepseekV41DraftModel final {
           }
         }
       }
+      // W6S_LOCAL_CAP_SLICE: Store only rank-local [bucket_rows, 1920] (8x less copy!)
+      const bool use_local_cap =
+          w6s_fast_wctx && w5t_tp8_wctx && main_proj_shard_bf16_.defined() &&
+          attention_group_ != nullptr && attention_group_->world_size() == 8 &&
+          captured.scalar_type() == torch::kBFloat16 && bucket_rows <= 64;
+      // W6T3_LOCAL_CAP_COPY_INIT
+      const int64_t loc_off = (use_local_cap && !pre_sliced_local)
+          ? (attention_group_->rank() * main_proj_shard_bf16_.size(1)) : 0;
+      const int64_t loc_k = use_local_cap ? main_proj_shard_bf16_.size(1) : captured.size(1);
       if (it == wctx_graphs_.end()) {
         auto entry = std::make_unique<WctxGraphEntry>();
-        auto cap_sizes = captured.sizes().vec();
-        cap_sizes[0] = bucket_rows;
-        entry->captured = torch::zeros(cap_sizes, captured.options());
+        entry->captured = torch::zeros({bucket_rows, loc_k}, captured.options());
         entry->positions = torch::zeros({bucket_rows}, positions.options());
         entry->slots = torch::full({bucket_rows}, -1, slots.options());
         entry->caches = swa_caches;
-        entry->captured.narrow(0, 0, rows).copy_(captured);
+        entry->captured.narrow(0, 0, rows).copy_(
+            (use_local_cap && !pre_sliced_local)
+                ? captured.narrow(1, loc_off, loc_k)
+                : captured);
         entry->positions.narrow(0, 0, rows).copy_(positions);
         entry->slots.narrow(0, 0, rows).copy_(slots);
         const int32_t dev_idx = embedding_.get_device();
@@ -225,13 +301,30 @@ class DeepseekV41DraftModel final {
         return ret;
       } else if (cache_match) {
         auto& entry = *it->second;
-        if (rows < bucket_rows) {
-          entry.slots.fill_(-1);
-          entry.positions.zero_();
+        static const bool w6t_fast_wctx_stage =
+            util::get_bool_env("XLLM_DSV41_W6T_FAST_WCTX_STAGE", false);
+        if (w6t_fast_wctx_stage && captured.is_contiguous() &&
+            positions.is_contiguous() && slots.is_contiguous() &&
+            captured.scalar_type() == torch::kBFloat16 &&
+            (loc_k % 8) == 0 && (loc_off % 8) == 0) {
+          kernel::musa::v13_w6t_wctx_stage_inputs(
+              captured, positions, slots,
+              entry.captured, entry.positions, entry.slots, loc_off);
+          LOG_FIRST_N(INFO, 2) << "V41_W6T_WCTX_STAGE_1KERNEL_ACTIVE rows=" << rows
+                               << " bucket=" << bucket_rows << " loc_k=" << loc_k;
+        } else {
+          if (rows < bucket_rows) {
+            entry.slots.fill_(-1);
+            entry.positions.zero_();
+          }
+          // W6S_LOCAL_CAP_REPLAY
+          entry.captured.narrow(0, 0, rows).copy_(
+              (use_local_cap && !pre_sliced_local)
+                  ? captured.narrow(1, loc_off, loc_k)
+                  : captured);
+          entry.positions.narrow(0, 0, rows).copy_(positions);
+          entry.slots.narrow(0, 0, rows).copy_(slots);
         }
-        entry.captured.narrow(0, 0, rows).copy_(captured);
-        entry.positions.narrow(0, 0, rows).copy_(positions);
-        entry.slots.narrow(0, 0, rows).copy_(slots);
         entry.graph->replay();
         return entry.output.narrow(0, 0, rows);
       }
@@ -330,10 +423,18 @@ class DeepseekV41DraftModel final {
                            device_context);
   }
 
-  // Wave 5C-OPT6: Rank-local 1/8 vocab logits without 129280-wide AllGather!
+  // Wave 5C-OPT6 / W6L-4: Rank-local 1/8 vocab logits (optional MP31 WMMA for M<=24!)
   torch::Tensor logits_local(const torch::Tensor& hidden) const {
     CHECK_EQ(hidden.dim(), 2);
     CHECK_EQ(hidden.size(1), head_.size(1));
+    static const bool w6l_wmma_head =
+        util::get_bool_env("XLLM_DSV41_W6L_WMMA_LM_HEAD", false);
+    if (w6l_wmma_head && hidden.size(0) > 0 && hidden.size(0) <= 24 &&
+        hidden.scalar_type() == torch::kBFloat16 &&
+        head_.scalar_type() == torch::kBFloat16 &&
+        (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0) {
+      return kernel::musa::v13_w5u_wmma_bf16_gemm(hidden, head_, 0);
+    }
     return torch::nn::functional::linear(hidden, head_);
   }
 
@@ -356,6 +457,9 @@ class DeepseekV41DraftModel final {
   ProcessGroup* attention_group_;
   bool gather_bf16_bits_ = false;
   double epsilon_ = 1e-6;
+  std::unique_ptr<DeepseekV41Dense> kv3_projection_;
+  torch::Tensor kv3_norm_weights_;
+  bool kv3_original_fp8_activation_ = true;
   std::vector<std::unique_ptr<DeepseekV41Decoder>> layers_;
   using WctxKey = std::tuple<int64_t, int, int, int>;
   struct WctxGraphEntry {

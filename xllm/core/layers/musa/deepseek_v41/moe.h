@@ -722,9 +722,39 @@ class DeepseekV41Moe final {
         LOG_FIRST_N(INFO, 2) << "V41_W5T_POSTGATE_SHARED_OVERLAP_ACTIVE rows=" << input.size(0);
       }
     }
+    static const bool w6k_nonpart_bf16 =
+        util::get_bool_env("XLLM_DSV41_W6K_NONPART_BF16_PREFILL", false);
+    static const int64_t w6k_nonpart_max =
+        util::get_int_env("XLLM_DSV41_W6K_NONPART_BF16_MAX_ROWS", 1536);
+    static const int64_t w6k_nonpart_rag_min =
+        util::get_int_env("XLLM_DSV41_RAGGED_MIN_ROWS", 1024);
+    const bool use_w6k_nonpart_bf16 =
+        w6k_nonpart_bf16 &&
+        config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 96 && input.size(0) <= w6k_nonpart_max;
     torch::Tensor routed;
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
-      if (!config_.prefill_ragged_provider.empty() && input.size(0) > 384 &&
+      if (use_w6k_nonpart_bf16) {
+        if (!config_.prefill_ragged_provider.empty() &&
+            input.size(0) >= w6k_nonpart_rag_min) {
+          const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
+          routed = w4a8_->forward_ragged(
+              input, indices, route_weights, config_.prefill_ragged_provider,
+              /*output_bf16=*/true, /*allow_buddy=*/true);
+        } else if (input.size(0) > 512) {
+          routed = w4a8_->forward_compact(
+              input, indices, route_weights, /*output_bf16=*/true);
+          if (!routed.defined()) {
+            routed = forward_w4a8(
+                input, indices, route_weights, /*output_bf16=*/true);
+          }
+        } else {
+          routed = forward_w4a8(
+              input, indices, route_weights, /*output_bf16=*/true);
+        }
+        LOG_FIRST_N(INFO, 2) << "V41_W6K_NONPART_BF16_PREFILL_ACTIVE rows=" << input.size(0);
+      } else if (!config_.prefill_ragged_provider.empty() && input.size(0) > 384 &&
           input.size(0) <= kDeepseekV41PrefillMaxRows) {
         const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
         routed = w4a8_->forward_ragged(
@@ -749,7 +779,7 @@ class DeepseekV41Moe final {
       routed.add_(shared_local);
       shared_joined_pre_ar = true;
     } else if (decode_shared_tp8_ready_ && input.size(0) > 0 &&
-               input.size(0) <= tp8_max_rows) {
+               (input.size(0) <= tp8_max_rows || use_w6k_nonpart_bf16)) {
       const DeepseekV41ProfileRange shared_range("V41/MoE/shared_tp8");
       static const bool shared_fused_gemv =
           util::get_bool_env("XLLM_DSV41_DECODE_SHARED_FUSED_GEMV", true);
@@ -808,7 +838,9 @@ class DeepseekV41Moe final {
             return torch::Tensor{};
           }
         }
-        if (use_direct_bf16_decode && routed.scalar_type() == torch::kBFloat16) {
+        if ((use_direct_bf16_decode || use_w6k_nonpart_bf16) &&
+            routed.scalar_type() == torch::kBFloat16 &&
+            shared_out.scalar_type() == torch::kBFloat16) {
           kernel::musa::deepseek_v41_bf16_add_fp32_inplace(routed, shared_out);
           LOG_FIRST_N(INFO, 2)
               << "V41_D1D2_DIRECT_BF16_DECODE_ACTIVE rows=" << input.size(0);
@@ -843,6 +875,13 @@ class DeepseekV41Moe final {
         LOG_FIRST_N(INFO, 1)
             << "Native V4.1 decode routed EP backend=custom, group_size="
             << ep_group_->world_size() << ", bytes=" << routed.nbytes();
+      } else if (use_w6k_nonpart_bf16 && routed.scalar_type() == torch::kBFloat16 &&
+                 input.size(0) <= 800) {
+        if (auto reduced = musa_allreduce_tp_custom(ep_group_, routed)) {
+          routed = std::move(reduced.value());
+        } else {
+          ep_group_->allreduce(routed);
+        }
       } else {
         ep_group_->allreduce(routed);
       }
@@ -929,7 +968,7 @@ class DeepseekV41Moe final {
         c10::musa::getCurrentMUSAStream(local.device().index()).unwrap();
     const c10::impl::VirtualGuardImpl stream_impl(local.device().type());
     auto launch_shared_overlap = [&]() {
-      if (overlap_shared_rs && overlap_ctx == nullptr && local.size(0) >= 32) {
+      if (overlap_shared_rs && overlap_ctx == nullptr && local.size(0) >= 16) {
         SharedOverlapStream& ctx = shared_overlap_stream(local.device());
         if (ctx.stream != main_stream) {
           overlap_ctx = &ctx;
@@ -962,14 +1001,32 @@ class DeepseekV41Moe final {
     torch::Tensor input;
     torch::Tensor weights;
     torch::Tensor indices;
+    static const bool w6p_ipc_ag =
+        util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", true);
+    static const int64_t w6p_ipc_ag_max =
+        util::get_int_env("XLLM_DSV41_W6P_IPC_PREFILL_AG_MAX_BYTES", 2097152);
     if (overlap_input_ag_gate && config_.prefill_gate_row_partition &&
         ep_group_->world_size() == 8 && to_send.dim() == 2 &&
         to_send.is_contiguous()) {
-      // W4.5-OverlapInputAGWithGate: Hide 12ms local gate GEMM+TopK behind 21ms MTLink AllGather!
-      torch::Tensor ag_out = torch::empty(
-          {ep_group_->world_size(), to_send.size(0), to_send.size(1)},
-          to_send.options());
-      auto ag_in_work = ep_group_->allgather_base_async(to_send, ag_out);
+      // W6P-1: Use fast direct MTLink IPC AllGather whenever to_send <= 2MB/rank (covers ALL L0..39 real prefills!)
+      bool used_ipc_in_ag = false;
+      torch::Tensor ag_out;
+      decltype(ep_group_->allgather_base_async(to_send, ag_out)) ag_in_work{};
+      if (w6p_ipc_ag && static_cast<int64_t>(to_send.nbytes()) <= w6p_ipc_ag_max) {
+        torch::Tensor ts_c = to_send.contiguous();
+        if (auto cag = musa_allgather_custom(ep_group_, ts_c)) {
+          input = cag->reshape({-1, local.size(1)});
+          used_ipc_in_ag = true;
+          LOG_FIRST_N(INFO, 4) << "V41_W6P_MOE_IPC_INPUT_AG_ACTIVE rows=" << input.size(0)
+                               << " send_bytes=" << ts_c.nbytes();
+        }
+      }
+      if (!used_ipc_in_ag) {
+        ag_out = torch::empty(
+            {ep_group_->world_size(), to_send.size(0), to_send.size(1)},
+            to_send.options());
+        ag_in_work = ep_group_->allgather_base_async(to_send, ag_out);
+      }
       torch::Tensor packed_gate;
       int64_t topk_gate = 0;
       {
@@ -988,15 +1045,17 @@ class DeepseekV41Moe final {
         topk_gate = lw.size(1);
         packed_gate = torch::cat({lw.view(torch::kInt32), li.to(torch::kInt32)}, 1);
       }
-      ag_in_work->wait();
-      input = ag_out.reshape({-1, local.size(1)});
+      if (!used_ipc_in_ag) {
+        ag_in_work->wait();
+        input = ag_out.reshape({-1, local.size(1)});
+      }
       {
         const DeepseekV41ProfileRange grange("V41/MoE/gate_rows_allgather");
         static const bool w6j_gate_ipc =
             util::get_bool_env("XLLM_DSV41_W6J_PREFILL_GATE_IPC_AG", true);
         torch::Tensor pg_c = packed_gate.contiguous();
         torch::Tensor all;
-        if (w6j_gate_ipc && static_cast<int64_t>(pg_c.nbytes()) <= 65536) {
+        if (w6j_gate_ipc && static_cast<int64_t>(pg_c.nbytes()) <= 262144) {
           if (auto cag = musa_allgather_custom(ep_group_, pg_c)) {
             all = cag->reshape({local.size(0) * ep_group_->world_size(), 2 * topk_gate});
           }
@@ -1010,7 +1069,7 @@ class DeepseekV41Moe final {
       }
       LOG_FIRST_N(INFO, 2)
           << "V41_W45_OVERLAP_INPUT_AG_GATE_ACTIVE rows=" << input.size(0)
-          << " late_shared=" << late_shared_overlap;
+          << " late_shared=" << late_shared_overlap << " ipc_in=" << used_ipc_in_ag;
     } else {
       static const bool ipc_tiny_prefill =
           util::get_bool_env("XLLM_DSV41_PREFILL_IPC_SMALL_COLL", false);
@@ -1446,8 +1505,10 @@ class DeepseekV41Moe final {
         static const bool ipc_tiny_prefill =
             util::get_bool_env("XLLM_DSV41_PREFILL_IPC_SMALL_COLL", false);
         torch::Tensor rsc = rs_in.contiguous();
-        // Wave 5D-2: Strictly cap prefill IPC RS <= 2MB (disjoint from FUSED_1BARRIER [4MB..8MB)!).
-        if (ipc_tiny_prefill && static_cast<int64_t>(rsc.nbytes()) <= 2 * 1024 * 1024) {
+        // W6S-5: Configurable prefill IPC RS cap (default 2MB; up to 8MB with 16MB IPC buffer -> covers toks<=780!)
+        static const int64_t prefill_ipc_rs_max_bytes =
+            util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_RS_MAX_BYTES", 2 * 1024 * 1024);
+        if (ipc_tiny_prefill && static_cast<int64_t>(rsc.nbytes()) <= prefill_ipc_rs_max_bytes) {
           if (auto crs = musa_reduce_scatter_custom(ep_group_, rsc)) {
             reduced_bf16 = std::move(*crs);
           }

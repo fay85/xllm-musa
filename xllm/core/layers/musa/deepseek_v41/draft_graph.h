@@ -41,6 +41,11 @@ class DeepseekV41DraftGraph final {
  public:
   using Forward = std::function<torch::Tensor(const DeepseekV41DraftInputs&)>;
 
+  explicit DeepseekV41DraftGraph(
+      std::function<void()> communication_capture_boundary = {})
+      : communication_capture_boundary_(
+            std::move(communication_capture_boundary)) {}
+
   static int64_t bucket_table_cols(int64_t raw_cols) {
     if (raw_cols <= 4) return 4;
     if (raw_cols <= 32) return 32;
@@ -235,6 +240,10 @@ class DeepseekV41DraftGraph final {
         forward(entry.input);
         capture_stream.synchronize();
       }
+      // W6T0_DRAFT_CAPTURE_BARRIER: align all ranks before/after MUSA graph capture.
+      if (communication_capture_boundary_) {
+        communication_capture_boundary_();
+      }
       if (!pool_.has_value()) {
         pool_ = at::musa::graph_pool_handle();
       }
@@ -244,6 +253,9 @@ class DeepseekV41DraftGraph final {
       torch::Tensor captured_output = forward(entry.input);
       captured_graph->capture_end();
       capture_stream.synchronize();
+      if (communication_capture_boundary_) {
+        communication_capture_boundary_();
+      }
       finalize_musa_custom_allreduce_graphs();
       if (!keep_existing) {
         entry.graph = std::move(captured_graph);
@@ -262,6 +274,7 @@ class DeepseekV41DraftGraph final {
     }
   }
 
+  std::function<void()> communication_capture_boundary_;
   std::optional<c10::musa::MUSAStream> capture_stream_;
   std::optional<c10::musa::MempoolId_t> pool_;
   std::map<Key, std::unique_ptr<Entry>> entries_;

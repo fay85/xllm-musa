@@ -89,6 +89,23 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
       const torch::Tensor& patches,
       const std::vector<std::pair<int64_t, int64_t>>& grids) const;
 
+  struct Tp2LayerWeights {
+    torch::Tensor wqkv_w;
+    torch::Tensor wqkv_b;
+    torch::Tensor wo_w;
+    torch::Tensor w1_w;
+    torch::Tensor w2_w;
+  };
+  void ensure_tp2_weights_locked() const;
+  torch::Tensor vision_forward_batch_tp2_impl(
+      const torch::Tensor& patches,
+      const std::vector<std::pair<int64_t, int64_t>>& grids) const;
+  torch::Tensor vision_forward_batch_tp2(
+      const torch::Tensor& patches,
+      const std::vector<std::pair<int64_t, int64_t>>& grids) const;
+  mutable bool tp2_weights_ready_ = false;
+  mutable std::vector<Tp2LayerWeights> tp2_layers_;
+
   ModelArgs args_;
   torch::TensorOptions options_;
   ProcessGroup* tp_group_ = nullptr;

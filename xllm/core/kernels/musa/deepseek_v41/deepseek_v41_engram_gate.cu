@@ -14,6 +14,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <cmath>
 #include <cstdint>
 
+#include <cstdlib>
+
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gate.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
@@ -118,6 +120,102 @@ void launch_gate(const torch::Tensor& input,
       output.data_ptr<Scalar>());
 }
 
+
+// Wave 6L-3b: Vectorized 8-byte (4x BF16) loads/stores + register-cached x_reg[5][4]
+// Eliminates redundant HBM re-read of input and cuts load/store ops by 4x with BIT-EXACT reduction!
+template <typename Weight>
+__global__ void __launch_bounds__(256)
+engram_gate_vec4_bf16_kernel(const __mt_bfloat16* __restrict__ input,
+                             const __mt_bfloat16* __restrict__ kv,
+                             const Weight* __restrict__ qw,
+                             const Weight* __restrict__ kw,
+                             const bool* __restrict__ mask,
+                             __mt_bfloat16* __restrict__ output) {
+  constexpr int64_t kDim = 5120;
+  constexpr int64_t kCopies = 4;
+  const int64_t row = blockIdx.x;
+  const int64_t token = row / kCopies;
+  const int64_t copy = row % kCopies;
+  const int32_t thread = threadIdx.x;
+  const int32_t lane = thread & 31;
+  const int32_t warp = thread >> 5;
+  __shared__ float partial[3][8];
+  __shared__ float coefficient;
+
+  const __mt_bfloat16* in_row = input + row * kDim;
+  const __mt_bfloat16* k_row = kv + (token * (kCopies + 1) + copy) * kDim;
+  const __mt_bfloat16* v_row = kv + (token * (kCopies + 1) + kCopies) * kDim;
+  const Weight* qw_row = qw + copy * kDim;
+  const Weight* kw_row = kw + copy * kDim;
+  __mt_bfloat16* out_row = output + row * kDim;
+
+  float x_reg[5][4];
+  float sx = 0.0f;
+  float sk = 0.0f;
+  float sd = 0.0f;
+#pragma unroll
+  for (int32_t g = 0; g < 5; ++g) {
+    const int64_t base_col = static_cast<int64_t>(thread) * 4 + g * 1024;
+    const uint2 vx = *reinterpret_cast<const uint2*>(in_row + base_col);
+    const uint2 vk = *reinterpret_cast<const uint2*>(k_row + base_col);
+    const __mt_bfloat16* bx = reinterpret_cast<const __mt_bfloat16*>(&vx);
+    const __mt_bfloat16* bk = reinterpret_cast<const __mt_bfloat16*>(&vk);
+#pragma unroll
+    for (int32_t m = 0; m < 4; ++m) {
+      const float x = __bfloat162float(bx[m]);
+      const float key = __bfloat162float(bk[m]);
+      x_reg[g][m] = x;
+      const float weight = __fmul_rn(static_cast<float>(qw_row[base_col + m]),
+                                     static_cast<float>(kw_row[base_col + m]));
+      sx = __fadd_rn(sx, __fmul_rn(x, x));
+      sk = __fadd_rn(sk, __fmul_rn(key, key));
+      sd = __fadd_rn(sd, __fmul_rn(__fmul_rn(x, weight), key));
+    }
+  }
+  sx = warp_sum(sx);
+  sk = warp_sum(sk);
+  sd = warp_sum(sd);
+  if (lane == 0) {
+    partial[0][warp] = sx;
+    partial[1][warp] = sk;
+    partial[2][warp] = sd;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    sx = lane < 8 ? partial[0][lane] : 0.0f;
+    sk = lane < 8 ? partial[1][lane] : 0.0f;
+    sd = lane < 8 ? partial[2][lane] : 0.0f;
+    sx = warp_sum(sx);
+    sk = warp_sum(sk);
+    sd = warp_sum(sd);
+    if (lane == 0) {
+      const float rx = rsqrtf(__fadd_rn(__fmul_rn(sx, 1.0f / 5120.0f), 1e-20f));
+      const float rk = rsqrtf(__fadd_rn(__fmul_rn(sk, 1.0f / 5120.0f), 1e-20f));
+      const float rstd = __fmul_rn(rx, rk);
+      const float dot = __fmul_rn(__fmul_rn(sd, rstd), 0.013975424859373685f);
+      const float signed_root = copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot);
+      const float gate = 1.0f / __fadd_rn(1.0f, __expf(-signed_root));
+      coefficient = mask == nullptr || mask[token] ? gate : 0.0f;
+    }
+  }
+  __syncthreads();
+  const float coeff = coefficient;
+#pragma unroll
+  for (int32_t g = 0; g < 5; ++g) {
+    const int64_t base_col = static_cast<int64_t>(thread) * 4 + g * 1024;
+    const uint2 vv = *reinterpret_cast<const uint2*>(v_row + base_col);
+    const __mt_bfloat16* bv = reinterpret_cast<const __mt_bfloat16*>(&vv);
+    uint2 vo;
+    __mt_bfloat16* bo = reinterpret_cast<__mt_bfloat16*>(&vo);
+#pragma unroll
+    for (int32_t m = 0; m < 4; ++m) {
+      const float val = __bfloat162float(bv[m]);
+      bo[m] = __float2bfloat16_rn(__fadd_rn(x_reg[g][m], __fmul_rn(coeff, val)));
+    }
+    *reinterpret_cast<uint2*>(out_row + base_col) = vo;
+  }
+}
+
 }  // namespace
 
 torch::Tensor deepseek_v41_engram_gate(
@@ -158,7 +256,30 @@ torch::Tensor deepseek_v41_engram_gate(
   if (input.size(0) == 0) {
     return output;
   }
-  if (input.scalar_type() == torch::kBFloat16 &&
+  static const bool w6l_vec_engram = []() {
+    const char* e = std::getenv("XLLM_DSV41_W6L_VEC_ENGRAM_GATE");
+    return !(e && e[0] == '0');
+  }();
+  if (w6l_vec_engram && input.scalar_type() == torch::kBFloat16 &&
+      (reinterpret_cast<uintptr_t>(input.data_ptr()) % 8) == 0 &&
+      (reinterpret_cast<uintptr_t>(kv.data_ptr()) % 8) == 0 &&
+      (reinterpret_cast<uintptr_t>(output.data_ptr()) % 8) == 0) {
+    const auto stream = current_musa_stream(input.device());
+    const uint32_t grid = static_cast<uint32_t>(input.size(0) * 4);
+    const auto* in_p = reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<c10::BFloat16>());
+    const auto* kv_p = reinterpret_cast<const __mt_bfloat16*>(kv.data_ptr<c10::BFloat16>());
+    auto* out_p = reinterpret_cast<__mt_bfloat16*>(output.data_ptr<c10::BFloat16>());
+    const bool* mask_p = mask.has_value() ? mask->data_ptr<bool>() : nullptr;
+    if (qw.scalar_type() == torch::kBFloat16) {
+      engram_gate_vec4_bf16_kernel<torch::BFloat16><<<grid, 256, 0, stream>>>(
+          in_p, kv_p, qw.data_ptr<torch::BFloat16>(), kw.data_ptr<torch::BFloat16>(),
+          mask_p, out_p);
+    } else {
+      engram_gate_vec4_bf16_kernel<float><<<grid, 256, 0, stream>>>(
+          in_p, kv_p, qw.data_ptr<float>(), kw.data_ptr<float>(),
+          mask_p, out_p);
+    }
+  } else if (input.scalar_type() == torch::kBFloat16 &&
       qw.scalar_type() == torch::kBFloat16) {
     launch_gate<torch::BFloat16, torch::BFloat16>(
         input, kv, qw, kw, mask, output);

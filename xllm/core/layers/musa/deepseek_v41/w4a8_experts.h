@@ -338,12 +338,17 @@ class DeepseekV41W4A8Experts final {
                          << input.size(0) << ", expert capacity="
                          << std::get<0>(*dispatched).size(1);
     const DeepseekV41ProfileRange compact("V41/MoE/W4A8_compact_active");
+    static const bool w6n_compact_m32 = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6N_COMPACT_USE_M32");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
     return combine(dispatched.value(),
                    ids,
                    route_weights,
                    prefill_valid_prefix_swiglu_,
                    prefill_parallel_swiglu_,
-                   output_bf16);
+                   output_bf16,
+                   /*allow_small_tile=*/!w6n_compact_m32);
   }
 
   // BF16 [local_experts, padded_capacity, hidden] from DeepEP dispatch.
@@ -366,10 +371,11 @@ class DeepseekV41W4A8Experts final {
                         const torch::Tensor& route_weights,
                         bool valid_prefix,
                         bool parallel_prefill,
-                        bool output_bf16 = false) const {
+                        bool output_bf16 = false,
+                        bool allow_small_tile = true) const {
     const auto& [dispatched, input_scale, counts, route_rows] = routes;
     const torch::Tensor down = project_dispatched(
-        dispatched, input_scale, counts, valid_prefix, parallel_prefill);
+        dispatched, input_scale, counts, valid_prefix, parallel_prefill, allow_small_tile);
     return kernel::musa::deepseek_v41_w4a8_combine(down,
                                                    ids.contiguous(),
                                                    route_rows,
@@ -382,7 +388,8 @@ class DeepseekV41W4A8Experts final {
                                    const torch::Tensor& input_scale,
                                    const torch::Tensor& counts,
                                    bool valid_prefix,
-                                   bool parallel_prefill = false) const {
+                                   bool parallel_prefill = false,
+                                   bool allow_small_tile = true) const {
     const torch::Tensor gate_up =
         kernel::musa::deepseek_v41_w4a8_masked_gemm(dispatched,
                                                     input_scale,
@@ -390,7 +397,8 @@ class DeepseekV41W4A8Experts final {
                                                     gate_up_scale_,
                                                     counts,
                                                     library_path_,
-                                                    gate_up_input_scale_ > 0.0);
+                                                    gate_up_input_scale_ > 0.0,
+                                                    allow_small_tile);
     auto [activation, activation_scale] =
         parallel_prefill
             ? kernel::musa::deepseek_v41_w4a8_swiglu_quant_prefill_parallel(
@@ -403,7 +411,8 @@ class DeepseekV41W4A8Experts final {
                                                        down_scale_,
                                                        counts,
                                                        library_path_,
-                                                       down_input_scale_ > 0.0);
+                                                       down_input_scale_ > 0.0,
+                                                       allow_small_tile);
   }
 
   torch::Tensor gate_up_;

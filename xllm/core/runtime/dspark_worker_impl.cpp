@@ -186,8 +186,20 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
   if (prepared) {
     processed_input = std::move(query_input);
   } else {
-    draft_impl_->prepare_work_before_execute_on_stream(
-        query_input, processed_input, *prepare_stream_);
+    static const bool w6s_single_stream =
+        (std::getenv("XLLM_DSV41_W6S_SINGLE_STREAM_SPEC") != nullptr &&
+         std::getenv("XLLM_DSV41_W6S_SINGLE_STREAM_SPEC")[0] == '1');
+    if (w6s_single_stream) {
+      draft_impl_->prepare_work_before_execute_on_stream(
+          query_input,
+          processed_input,
+          *compute_stream_,
+          /*record_ready_event=*/false,
+          /*wait_for_compute=*/false);
+    } else {
+      draft_impl_->prepare_work_before_execute_on_stream(
+          query_input, processed_input, *prepare_stream_);
+    }
   }
   // Take the draft sampling params before any move: clear the sequence-level
   // constraint mask from input.sampling_params (it does not model the expanded

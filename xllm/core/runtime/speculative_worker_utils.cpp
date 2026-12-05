@@ -73,8 +73,14 @@ std::optional<ForwardOutput> run_worker_no_sync(WorkerImpl& worker,
                               options);
   }
   ForwardInput& processed_input = *processed_output;
+  // W6S_SINGLE_STREAM_SAME: skip wait_for_compute when preparing directly on compute_stream.
+  const bool wait_for_compute = (&prepare_stream != &compute_stream);
   worker.prepare_work_before_execute_on_stream(
-      input, processed_input, prepare_stream, options.record_input_ready_event);
+      input,
+      processed_input,
+      prepare_stream,
+      options.record_input_ready_event,
+      wait_for_compute);
   if (!options.record_output_ready_event) {
     if (auto* llm_worker = dynamic_cast<LLMWorkerImpl*>(&worker);
         llm_worker != nullptr) {

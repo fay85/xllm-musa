@@ -202,6 +202,22 @@ void op_reduce_scatter_add_mhc_post_norm(int64_t custom_ar_handle,
           registered_buffer_size);
 }
 
+void op_pair_all_reduce_add(int64_t custom_ar_handle,
+                            torch::Tensor& input,
+                            torch::Tensor& residual,
+                            torch::Tensor& opt_bias,
+                            torch::Tensor& out,
+                            int64_t registered_buffer,
+                            int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::pair_all_reduce_add", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, int64_t, int64_t)>();
+  op.call(custom_ar_handle, input, residual, opt_bias, out, registered_buffer,
+          registered_buffer_size);
+}
+
 void op_all_gather_argmax(int64_t custom_ar_handle,
                           torch::Tensor& packed_in,
                           torch::Tensor& prev_out,
@@ -436,6 +452,19 @@ musa_reduce_scatter_add_mhc_post_norm_custom(
       input, opt_local_addend, residual, h_post, h_comb, h_pre, norm_w, eps);
 }
 
+std::optional<torch::Tensor> musa_pair_allreduce_add_custom(
+    ProcessGroup* process_group,
+    const torch::Tensor& input,
+    const torch::Tensor& residual,
+    const std::optional<torch::Tensor>& opt_bias) {
+  auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) {
+    return std::nullopt;
+  }
+  return pg->custom_allreduce_ptr()->pair_allreduce_add(
+      input, residual, opt_bias);
+}
+
 bool musa_allgather_argmax_custom(
     ProcessGroup* process_group,
     torch::Tensor& packed_in,
@@ -507,6 +536,14 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
       store_(std::move(store)),
       enable_tp_allreduce_(
           util::get_bool_env("XLLM_MUSA_ENABLE_TP_CUSTOM_AR", true)) {
+  if (const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_MAX_BYTES");
+      e != nullptr && e[0] != '\0') {
+    const int64_t req = std::stoll(e);
+    if (req >= 8 * 1024 * 1024 && (req % (8 * 1024 * 1024)) == 0 &&
+        req <= 64 * 1024 * 1024) {
+      max_size_bytes_ = req;
+    }
+  }
   if (group_name_ == "tp_group" && world_size_ > 1) {
     CHECK(store_ != nullptr);
     const std::string prefix = "xllm_custom_ar/tp_group/generic_policy/";
@@ -970,7 +1007,8 @@ MusaCustomAllReduce::allreduce_mhc_post_norm(
   const int64_t M = input.size(0);
   const int64_t hidden = input.size(1);
   const int64_t input_bytes = M * hidden * 2;
-  const int64_t slot_limit = std::min(int64_t{1048576}, max_size_bytes_ / 8);
+  // W6S5_SLOT_LIMIT_1: scales up to 2MB when max_size_bytes_=16MB (keeps 1MB at 8MB)
+  const int64_t slot_limit = std::min(int64_t{2097152}, max_size_bytes_ / 8);
   if (M <= 0 || hidden % 8 != 0 || input_bytes > slot_limit) {
     return std::nullopt;
   }
@@ -1024,7 +1062,8 @@ MusaCustomAllReduce::reduce_scatter_add_mhc_post_norm(
     return std::nullopt;
   }
   const int64_t input_bytes = total_M * hidden * 2;
-  const int64_t slot_limit = std::min(int64_t{1048576}, max_size_bytes_ / 8);
+  // W6S5_SLOT_LIMIT_2
+  const int64_t slot_limit = std::min(int64_t{2097152}, max_size_bytes_ / 8);
   if (input_bytes > slot_limit) {
     return std::nullopt;
   }
@@ -1046,6 +1085,36 @@ MusaCustomAllReduce::reduce_scatter_add_mhc_post_norm(
       custom_ar_handle_, input, add_t, res_t, hp_t, hc_t, hpre_t, nw_t,
       eps, res1_out, norm_out, buffer_ptrs_[rank_], max_size_bytes_);
   return std::make_pair(std::move(res1_out), do_norm ? std::move(norm_out) : torch::Tensor{});
+}
+
+std::optional<torch::Tensor> MusaCustomAllReduce::pair_allreduce_add(
+    const torch::Tensor& input,
+    const torch::Tensor& residual,
+    const std::optional<torch::Tensor>& opt_bias) {
+  if (!enabled_ || custom_ar_handle_ == 0 || !fully_connected_ ||
+      max_size_bytes_ < 8 * 1024 * 1024 || (world_size_ & 1) != 0) {
+    return std::nullopt;
+  }
+  if (!input.defined() || !residual.defined() || input.device() != device_ ||
+      residual.device() != device_ || input.scalar_type() != torch::kBFloat16 ||
+      residual.scalar_type() != torch::kBFloat16 || input.dim() != 2 ||
+      input.sizes() != residual.sizes() || (input.size(1) % 8) != 0) {
+    return std::nullopt;
+  }
+  const int64_t nbytes = input.numel() * static_cast<int64_t>(input.element_size());
+  if (nbytes <= 0 || nbytes > (max_size_bytes_ / 2) - 4096) {
+    return std::nullopt;
+  }
+  torch::Tensor in_c = input.contiguous();
+  torch::Tensor res_c = residual.contiguous();
+  torch::Tensor bias_c =
+      (opt_bias.has_value() && opt_bias->defined())
+          ? opt_bias->contiguous()
+          : torch::empty({0}, input.options());
+  torch::Tensor out = torch::empty_like(in_c);
+  op_pair_all_reduce_add(custom_ar_handle_, in_c, res_c, bias_c, out,
+                         buffer_ptrs_[rank_], max_size_bytes_);
+  return out;
 }
 
 bool MusaCustomAllReduce::allgather_argmax(

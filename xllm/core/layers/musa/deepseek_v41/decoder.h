@@ -66,6 +66,9 @@ struct DeepseekV41DecoderWeights {
   torch::Tensor post_attention_norm;
   // wkv, query norm, key norm; an empty vector means this layer has no Engram.
   std::vector<torch::Tensor> engram;
+  // W6R-1: optional TP8 K-sharded FP8 wkv + FP32 block32 scale ([25600, 768]).
+  torch::Tensor engram_wkv_k_fp8;
+  torch::Tensor engram_wkv_k_scale;
 };
 
 // Wave 5J-3: Graph-safe per-device side stream fork-join for pure-MATE mHC metadata
@@ -184,7 +187,10 @@ class DeepseekV41Decoder final {
           weights_.engram[0],
           weights_.engram[1],
           weights_.engram[2],
-          config_.attention.original_fp8_activation);
+          config_.attention.original_fp8_activation,
+          weights_.engram_wkv_k_fp8,
+          weights_.engram_wkv_k_scale,
+          attention_group_ != nullptr ? attention_group_ : prefill_query_group_);
     }
   }
 

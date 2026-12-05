@@ -23,7 +23,8 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& weight_scale,
                                             const torch::Tensor& counts,
                                             const std::string& library_path,
-                                            bool per_token_scale) {
+                                            bool per_token_scale,
+                                            bool allow_small_tile) {
   CHECK(input.defined() && input.device().type() == torch::kPrivateUse1);
   CHECK_EQ(input.dim(), 3);
   CHECK_EQ(input.scalar_type(), torch::kFloat8_e4m3fn);
@@ -37,7 +38,8 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   CHECK_EQ(counts.dim(), 1);
   CHECK_GT(input.size(2), 0);
   CHECK_EQ(input.size(2) % 128, 0);
-  CHECK_EQ(input.size(1) % 128, 0);
+  // W6T1_CAP64_CHECK: allow cap=64 for m=16 small-tile W4A8 provider (diff=0 verified)
+  CHECK_EQ(input.size(1) % 64, 0);
   CHECK_EQ(input_scale.size(0), input.size(0));
   CHECK_EQ(input_scale.size(1), input.size(1));
   CHECK_EQ(input_scale.size(2), per_token_scale ? 1 : input.size(2) / 128);
@@ -110,15 +112,32 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
     const char* path = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_GATE_UP_SO");
     return path == nullptr ? std::string{} : std::string(path);
   }();
+  static const bool w6s_draft_small_tile = []() {
+    const char* e = std::getenv("XLLM_DSV41_W6S_DRAFT_W4A8_SMALL_TILE");
+    return (e != nullptr && e[0] == '1');
+  }();
+  static const std::string draft_small_tile_library = []() {
+    const char* path = std::getenv("XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO");
+    return path == nullptr ? std::string{} : std::string(path);
+  }();
   const bool is_gate_up = (input.size(2) == 5120 && weight.size(1) == 4608);
   const bool is_down = (input.size(2) == 2304 && weight.size(1) == 5120);
+  const bool is_draft_e16 = (w6s_draft_small_tile && input.size(0) == 16);
   const std::string& chosen_small =
-      (is_gate_up && !small_tile_gate_up_library.empty())
-          ? small_tile_gate_up_library
-          : small_tile_library;
-  const bool use_small_tile = !chosen_small.empty() && per_token_scale &&
-                              input.size(0) == 48 && input.size(1) == 128 &&
+      (is_draft_e16 && !draft_small_tile_library.empty())
+          ? draft_small_tile_library
+          : ((is_gate_up && !small_tile_gate_up_library.empty())
+                 ? small_tile_gate_up_library
+                 : small_tile_library);
+  // W6T1_SMALL_TILE_CAP64
+  const bool use_small_tile = allow_small_tile && !chosen_small.empty() &&
+                              per_token_scale &&
+                              (input.size(0) == 48 || is_draft_e16) &&
+                              (input.size(1) == 128 || input.size(1) == 64) &&
                               (is_gate_up || is_down);
+  CHECK(use_small_tile || (input.size(1) % 128) == 0)
+      << "Non-small-tile W4A8 kernel requires capacity % 128 == 0, got "
+      << input.size(1);
   if (use_small_tile) {
     LOG_FIRST_N(INFO, 4) << "V41_W6H_W4_SMALL_TILE_ACTIVE K=" << input.size(2)
                          << " N=" << weight.size(1)

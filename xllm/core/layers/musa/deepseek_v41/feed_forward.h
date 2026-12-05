@@ -209,6 +209,9 @@ class DeepseekV41Dense final {
     return torch::linear(input, weight);
   }
 
+  const torch::Tensor& weight() const { return weight_; }
+  bool has_fp8_scale() const { return fp8_scale_.defined(); }
+
   // Wave 5D-7 (Claude R33): Shared-expert quant128 reuse helpers
   bool mate_active() const { return mate_active_; }
   const std::string& prequant_directory() const {
@@ -753,6 +756,41 @@ class DeepseekV41Gate final {
     CHECK_EQ(input.dim(), 2);
     CHECK_EQ(input.size(1), weight_.size(1));
     torch::DeviceGuard guard(input.device());
+    // Wave 6K-2: 2-kernel fused 120-CTA TileN=32 SplitK=10 WMMA Gate + TopK-6 + Vbias (18.5us!)
+    static const bool w6k_fused_wmma_gate =
+        util::get_bool_env("XLLM_DSV41_W6K_FUSED_WMMA_GATE_TOPK6", true);
+    if (w6k_fused_wmma_gate && weight_bf16_.defined() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= 24 &&
+        input.size(1) == 5120 && weight_bf16_.size(0) == 384 &&
+        topk_ == 6 &&
+        (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16) == 0 &&
+        (reinterpret_cast<uintptr_t>(weight_bf16_.data_ptr()) % 16) == 0) {
+      const torch::Tensor ids_t =
+          (vision_bias_.defined() && input_ids.has_value() && input_ids->defined())
+              ? input_ids.value()
+              : torch::Tensor{};
+      LOG_FIRST_N(INFO, 2) << "V41_W6K_FUSED_WMMA_GATE_TOPK6_ACTIVE rows=" << input.size(0);
+      return kernel::musa::v13_w6k_wmma_gate_topk6_vbias_bf16(
+          input, weight_bf16_, bias_, vision_bias_, ids_t, image_token_id_,
+          normalize_, scale_);
+    }
+    if (w6k_fused_wmma_gate && weight_bf16_.defined() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= 24 &&
+        input.size(1) == 5120 && weight_bf16_.size(0) == 128 &&
+        topk_ == 3 &&
+        (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16) == 0 &&
+        (reinterpret_cast<uintptr_t>(weight_bf16_.data_ptr()) % 16) == 0) {
+      const torch::Tensor ids_t =
+          (vision_bias_.defined() && input_ids.has_value() && input_ids->defined())
+              ? input_ids.value()
+              : torch::Tensor{};
+      LOG_FIRST_N(INFO, 2) << "V41_W6L_FUSED_WMMA_GATE_TOPK3_ACTIVE rows=" << input.size(0);
+      return kernel::musa::v13_w6l_wmma_gate_topk3_vbias_bf16(
+          input, weight_bf16_, bias_, vision_bias_, ids_t, image_token_id_,
+          normalize_, scale_);
+    }
     // Wave 5U-2: 9.66us MP31 Hardware BF16 WMMA SplitK=8 Gate (ZERO muBLAS, exact FP32!)
     static const bool w5u_wmma_gate =
         util::get_bool_env("XLLM_DSV41_W5U_WMMA_GATE", false);

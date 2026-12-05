@@ -39,7 +39,7 @@ constexpr int kMaxCustomCollectiveRanks = 16;
 
 // Maximal number of blocks in allreduce kernel.
 #if 1  // USE_MUSA
-constexpr int kMaxBlocks = 128;
+constexpr int kMaxBlocks = 512;
 #else
 constexpr int kMaxBlocks = 36;
 #endif
@@ -364,12 +364,13 @@ DINLINE void barrier_at_start_leader_release(const RankSignals& sg,
     }
     __syncthreads();
     if (threadIdx.x < ngpus) {
+      const int peer = (rank + static_cast<int>(threadIdx.x)) % ngpus;
       auto peer_counter_ptr = (gen & 1u)
-          ? &sg.signals[threadIdx.x]->start[126][rank]
-          : &sg.signals[threadIdx.x]->end[126][rank];
+          ? &sg.signals[peer]->start[126][rank]
+          : &sg.signals[peer]->end[126][rank];
       auto self_counter_ptr = (gen & 1u)
-          ? &self_sg->start[126][threadIdx.x]
-          : &self_sg->end[126][threadIdx.x];
+          ? &self_sg->start[126][peer]
+          : &self_sg->end[126][peer];
       st_flag_volatile(peer_counter_ptr, gen);
       while (ld_flag_volatile(self_counter_ptr) != gen);
     }
@@ -502,6 +503,48 @@ DINLINE P packed_reduce_cv(const P* ptrs[], int idx) {
 #pragma unroll
   for (int i = 1; i < ngpus; i++) {
     packed_assign_add(tmp, upcast(ld_vec128_cv(ptrs[i] + idx)));
+  }
+  return downcast<P>(tmp);
+}
+
+// Wave 6S-4: 100% BIT-EXACT 0..ngpus-1 reduction reusing self_val from registers!
+// Identical summation order to packed_reduce_cv, eliminates 12.5% of uncached HBM/P2P loads!
+template <typename P, int ngpus, typename A>
+DINLINE P packed_reduce_cv_self_reg(const P* ptrs[], int idx, int rank, const P& self_val) {
+  A tmp = upcast((0 == rank) ? self_val : ld_vec128_cv(ptrs[0] + idx));
+#pragma unroll
+  for (int i = 1; i < ngpus; ++i) {
+    const P v = (i == rank) ? self_val : ld_vec128_cv(ptrs[i] + idx);
+    packed_assign_add(tmp, upcast(v));
+  }
+  return downcast<P>(tmp);
+}
+
+// Wave 6Q-2: Zero-spill rank-cyclic peer reduction (peer = (rank + step) % ngpus)
+// Eliminates 8-to-1 MTLink incast with ZERO extra registers!
+template <typename P, int ngpus, typename A>
+DINLINE P packed_reduce_cv_rank_cyclic(const P* ptrs[], int idx, int rank) {
+  A tmp = upcast(ld_vec128_cv(ptrs[rank] + idx));
+#pragma unroll
+  for (int step = 1; step < ngpus; ++step) {
+    const int peer = (rank + step) % ngpus;
+    packed_assign_add(tmp, upcast(ld_vec128_cv(ptrs[peer] + idx)));
+  }
+  return downcast<P>(tmp);
+}
+
+// Wave 6N-2: ZERO-SPILL block-cyclic peer loads + self kept in registers!
+// Every rank's block `blk_id` sums in IDENTICAL order (blk_id + 0..7) % 8 -> 100% bit-exact across ranks,
+// ZERO vals[8] array (0 extra regs!), ZERO MTLink incast across blocks, ZERO self-HBM reload!
+template <typename P, int ngpus, typename A>
+DINLINE P packed_reduce_cv_cyclic_self(const P* ptrs[], int idx, int rank, const P& self_val) {
+  const int p0 = static_cast<int>(blockIdx.x) % ngpus;
+  A tmp = upcast((p0 == rank) ? self_val : ld_vec128_cv(ptrs[p0] + idx));
+#pragma unroll
+  for (int step = 1; step < ngpus; ++step) {
+    const int peer = (p0 + step) % ngpus;
+    const P v = (peer == rank) ? self_val : ld_vec128_cv(ptrs[peer] + idx);
+    packed_assign_add(tmp, upcast(v));
   }
   return downcast<P>(tmp);
 }

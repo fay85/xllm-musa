@@ -17,6 +17,11 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -3729,6 +3734,15 @@ bool ForwardSharedMemoryManager::input_read(
     ForwardInput& input,
     const torch::Device& device,
     InputDeviceMaterializationPolicy policy) {
+  static const int64_t w6m_in_spin_us = []() {
+    const char* e = std::getenv("XLLM_VLM_SHM_SPIN_US");
+    return (e && e[0]) ? std::atoll(e) : int64_t{3000};
+  }();
+  bool spinning = (w6m_in_spin_us > 0);
+  const auto spin_deadline = spinning
+      ? (std::chrono::steady_clock::now() + std::chrono::microseconds(w6m_in_spin_us))
+      : std::chrono::steady_clock::time_point{};
+  uint32_t spin_iters = 0;
   while (true) {
     if (cancelled()) {
       return false;
@@ -3737,6 +3751,17 @@ bool ForwardSharedMemoryManager::input_read(
       last_version_ = control_ptr_->version;
       std::atomic_thread_fence(std::memory_order_acquire);
       break;
+    }
+    if (spinning) {
+      if ((++spin_iters & 63u) == 0u &&
+          std::chrono::steady_clock::now() >= spin_deadline) {
+        spinning = false;
+      } else {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+        continue;
+      }
     }
     std::this_thread::sleep_for(std::chrono::nanoseconds(kNumWaitNanoseconds));
   }
@@ -3854,7 +3879,17 @@ bool ForwardSharedMemoryManager::raw_output_read(
     RawForwardOutput& output,
     std::chrono::milliseconds timeout,
     const ForwardSharedMemoryManager* input_manager) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  static const int64_t w6m_out_spin_us = []() {
+    const char* e = std::getenv("XLLM_VLM_SHM_OUT_SPIN_US");
+    return (e && e[0]) ? std::atoll(e) : int64_t{60000};
+  }();
+  bool spinning = (w6m_out_spin_us > 0);
+  const auto start_tp = std::chrono::steady_clock::now();
+  const auto deadline = start_tp + timeout;
+  const auto spin_deadline = spinning
+      ? (start_tp + std::chrono::microseconds(w6m_out_spin_us))
+      : std::chrono::steady_clock::time_point{};
+  uint32_t spin_iters = 0;
   while (true) {
     if (cancelled() ||
         (input_manager != nullptr && input_manager->cancelled())) {
@@ -3864,6 +3899,24 @@ bool ForwardSharedMemoryManager::raw_output_read(
       last_version_ = control_ptr_->version;
       std::atomic_thread_fence(std::memory_order_acquire);
       break;
+    }
+    if (spinning) {
+      if ((++spin_iters & 63u) == 0u) {
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp >= deadline) {
+          LOG(ERROR) << "Timed out waiting for worker shared memory output";
+          return false;
+        }
+        if (now_tp >= spin_deadline) {
+          spinning = false;
+        }
+      }
+      if (spinning) {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+        continue;
+      }
     }
     if (std::chrono::steady_clock::now() >= deadline) {
       LOG(ERROR) << "Timed out waiting for worker shared memory output";

@@ -310,6 +310,25 @@ std::pair<torch::Tensor, torch::Tensor> v13_w5r_engram_hash_small_i32(
     int64_t start,
     const std::optional<torch::Tensor>& lookback_ids = std::nullopt);
 
+// Wave 6R-3: 1-kernel batched Engram hash outputting ONLY this rank's local heads!
+std::pair<torch::Tensor, torch::Tensor> v13_w6r_engram_hash_batched_local_i32(
+    const torch::Tensor& ids,
+    const torch::Tensor& positions,
+    const torch::Tensor& table,
+    torch::Tensor& history,
+    const torch::Tensor& token_map,
+    const torch::Tensor& multipliers,
+    const torch::Tensor& primes,
+    const torch::Tensor& offsets,
+    int64_t pad_id,
+    int64_t block_size,
+    int64_t num_reqs,
+    int64_t per_req_q,
+    const int64_t* starts,
+    int64_t h_start,
+    int64_t l_heads,
+    const std::optional<torch::Tensor>& lookback_ids);
+
 // Wave 5Y-3a: 1-kernel sequential last-writer-wins Engram history restore (zero argsort/nonzero!)
 void v13_w5y_engram_restore_history_i32(
     const torch::Tensor& pairs_i32,
@@ -331,6 +350,28 @@ torch::Tensor v13_w6i_wmma_fp8_b32_gemm(
 torch::Tensor v13_w5u_wmma_gate_bf16_f32(
     const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=16, K%32==0)
     const torch::Tensor& weight_bf16); // [N, K] BF16 (N%16==0) -> [M, N] FP32
+
+// Wave 6L-5: 2-kernel fused 80-CTA TileN=16 SplitK=10 WMMA Gate + bit-exact TopK-3 (DSpark draft!)
+std::tuple<torch::Tensor, torch::Tensor> v13_w6l_wmma_gate_topk3_vbias_bf16(
+    const torch::Tensor& input_bf16,
+    const torch::Tensor& weight_bf16,
+    const torch::Tensor& bias,
+    const torch::Tensor& vision_bias,
+    const torch::Tensor& input_ids,
+    int64_t image_token_id,
+    bool normalize,
+    double scale);
+
+// Wave 6K-2: 2-kernel fused 120-CTA TileN=32 SplitK=10 WMMA Gate + bit-exact TopK-6 + Vbias!
+std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
+    const torch::Tensor& input_bf16,
+    const torch::Tensor& weight_bf16,
+    const torch::Tensor& bias,
+    const torch::Tensor& vision_bias,
+    const torch::Tensor& input_ids,
+    int64_t image_token_id,
+    bool normalize,
+    double scale);
 
 torch::Tensor v13_w5u_wmma_shared_w13_swiglu_bf16(
     const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=96, K%32==0)
@@ -369,5 +410,94 @@ void v13_w6j_batched_paged_scatter_2caches(
     int64_t rows_ratio,
     int64_t num_reqs,
     int64_t rows_per_req);
+
+// Wave 6M-3 / 6N-1: MP31 Hardware FP8 E4M3 m16n16k32 WMMA for decode attention!
+std::tuple<torch::Tensor, torch::Tensor> v13_w6n_bf16_to_fp8_b32(
+    const torch::Tensor& x);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+v13_w6m_rmsnorm_split2_rope_key_qfp8(
+    const torch::Tensor& qkv_a,
+    const torch::Tensor& w_q,
+    const torch::Tensor& w_kv,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t q_dim,
+    double eps);
+
+torch::Tensor v13_w6m_hw_fp8_qb_rope_bf16(
+    const torch::Tensor& qr_fp8,
+    const torch::Tensor& qr_sc,
+    const torch::Tensor& qb_fp8,
+    const torch::Tensor& qb_sc,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t M,
+    int64_t head_dim);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_w6m_inv_rope_tail64_to_fp8_b32(
+    const torch::Tensor& attention,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_w6m_hw_fp8_woa_to_fp8_b32(
+    const torch::Tensor& val_fp8,
+    const torch::Tensor& val_sc,
+    const torch::Tensor& woa_fp8,
+    const torch::Tensor& woa_sc,
+    int64_t M);
+
+torch::Tensor v13_w6m_hw_fp8_gemm_bf16(
+    const torch::Tensor& a_fp8,
+    const torch::Tensor& a_sc,
+    const torch::Tensor& w_fp8,
+    const torch::Tensor& w_sc,
+    int64_t M);
+
+// Wave 6R-4: SplitK=2 MP31 HW FP8 m16n16k32 WMMA -> BF16 (112 CTAs for qkv_a N=1792!)
+torch::Tensor v13_w6r_hw_fp8_gemm_sk2_bf16(
+    const torch::Tensor& a_fp8,
+    const torch::Tensor& a_sc,
+    const torch::Tensor& w_fp8,
+    const torch::Tensor& w_sc,
+    int64_t M);
+
+// Wave 6M-4: High-occupancy 8KB-smem 3-grid paged indexer scorer with optional cand_mask skip!
+torch::Tensor v13_w6m_indexer_score_paged_cand_bf16(
+    const torch::Tensor& query,
+    const torch::Tensor& index_cache,
+    const torch::Tensor& index_table,
+    const torch::Tensor& head_weights,
+    const torch::Tensor& position,
+    int64_t committed,
+    int64_t ratio,
+    const torch::Tensor& cand_mask);
+
+// Wave 6M-5: Fast coalesced [B, H, S, D] -> [B*S, H*D] ViT transpose!
+torch::Tensor v13_vit_bhsd_to_shd(const torch::Tensor& x_bhsd);
+
+// Wave 6S-3: Fused 3-layer Draft context KV RMSNorm + RoPE(tail64) + QDQ(block32) + SWA scatter!
+// Replaces 9 separate kernels (3x norm + 3x rope_qdq + 3x scatter) with 1 single launch!
+void v13_w6s_draft_kv_norm_rope_qdq_scatter_3L(
+    const torch::Tensor& kv_all,
+    const torch::Tensor& norm_weights_3l,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    const torch::Tensor& slots,
+    const torch::Tensor& cache0,
+    const torch::Tensor& cache1,
+    const torch::Tensor& cache2,
+    double epsilon,
+    bool do_qdq);
+
+// Wave 6T-3: Single-kernel wctx pre-graph staging (copies cap_loc, positions, slots + pads slots=-1!)
+void v13_w6t_wctx_stage_inputs(
+    const torch::Tensor& src_cap,
+    const torch::Tensor& src_pos,
+    const torch::Tensor& src_slots,
+    torch::Tensor& dst_cap,
+    torch::Tensor& dst_pos,
+    torch::Tensor& dst_slots,
+    int64_t col_offset);
 
 }  // namespace xllm::kernel::musa

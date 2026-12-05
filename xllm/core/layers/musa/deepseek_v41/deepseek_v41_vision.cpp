@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/util/timer.h"
 #include "core/util/env_var.h"
 #include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/platform/cuda/device_capture_lock.h"
 #include <c10/core/StreamGuard.h>
 #include <torch_musa/csrc/core/MUSACachingAllocator.h>
@@ -396,12 +397,16 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_impl(
         weights_.at(prefix + "attn.wqkv.weight"),
         weights_.at(prefix + "attn.wqkv.bias"));
     torch::Tensor attention;
+    static const bool w6m_fast_vit =
+        util::get_bool_env("XLLM_DSV41_W6M_FAST_VIT", true);
     if (use_fused) {
       auto [q_b, k_b, v_b] = kernel::musa::v13_vit_qkv_rope_split(
           qkv.contiguous(), cos_all, sin_all, batch, seq_len, heads, head_dim);
       torch::Tensor out_b = torch::scaled_dot_product_attention(
           q_b, k_b, v_b, std::nullopt, 0.0, false, scale);
-      attention = out_b.transpose(1, 2).reshape({total_patches, heads * head_dim});
+      attention = w6m_fast_vit
+          ? kernel::musa::v13_vit_bhsd_to_shd(out_b)
+          : out_b.transpose(1, 2).reshape({total_patches, heads * head_dim});
     } else {
       qkv = qkv.reshape({total_patches, 3, heads, head_dim});
       torch::Tensor q = apply_rotary(qkv.select(1, 0), cos_all, sin_all);
@@ -409,10 +414,15 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_impl(
       torch::Tensor v = qkv.select(1, 2);
       attention = compute_packed_sdpa(q, k, v, lengths);
     }
-    x = x + torch::nn::functional::linear(
-                attention,
-                weights_.at(prefix + "attn.wo.weight"),
-                weights_.at(prefix + "attn.wo.bias"));
+    if (w6m_fast_vit && use_fused) {
+      x = torch::addmm(x, attention, weights_.at(prefix + "attn.wo.weight").t());
+      x.add_(weights_.at(prefix + "attn.wo.bias"));
+    } else {
+      x = x + torch::nn::functional::linear(
+                  attention,
+                  weights_.at(prefix + "attn.wo.weight"),
+                  weights_.at(prefix + "attn.wo.bias"));
+    }
 
     normalized =
         use_fused
@@ -429,8 +439,12 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_impl(
       activated =
           (torch::silu(gate_up[0]) * gate_up[1]).to(projected.scalar_type());
     }
-    x = x + torch::nn::functional::linear(
-                activated, weights_.at(prefix + "mlp.w2.weight"));
+    if (w6m_fast_vit && use_fused) {
+      x = torch::addmm(x, activated, weights_.at(prefix + "mlp.w2.weight").t());
+    } else {
+      x = x + torch::nn::functional::linear(
+                  activated, weights_.at(prefix + "mlp.w2.weight"));
+    }
   }
   return use_fused
              ? kernel::musa::v13_vit_rmsnorm(
@@ -506,6 +520,159 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch(
   return out;
 }
 
+void DeepseekV41VisionImpl::ensure_tp2_weights_locked() const {
+  if (tp2_weights_ready_) return;
+  CHECK(tp_group_ != nullptr);
+  const int64_t lane = tp_group_->rank() & 1;
+  const int64_t heads = args_.mm_num_attention_heads();
+  const int64_t half_h = heads / 2;
+  const int64_t head_dim = args_.mm_hidden_size() / heads;
+  const int64_t hidden = args_.mm_hidden_size();
+  const int64_t n_layers = args_.mm_num_hidden_layers();
+  tp2_layers_.resize(static_cast<size_t>(n_layers));
+  for (int64_t i = 0; i < n_layers; ++i) {
+    const std::string prefix = "vision.blocks." + std::to_string(i) + ".";
+    const auto& wqkv_w = weights_.at(prefix + "attn.wqkv.weight");
+    const auto& wqkv_b = weights_.at(prefix + "attn.wqkv.bias");
+    const auto& wo_w = weights_.at(prefix + "attn.wo.weight");
+    const auto& w1_w = weights_.at(prefix + "mlp.w1.weight");
+    const auto& w2_w = weights_.at(prefix + "mlp.w2.weight");
+    const int64_t inter = w2_w.size(1);
+    const int64_t half_inter = inter / 2;
+    auto& dst = tp2_layers_[static_cast<size_t>(i)];
+    dst.wqkv_w = wqkv_w.view({3, heads, head_dim, hidden})
+                     .narrow(1, lane * half_h, half_h)
+                     .reshape({3 * half_h * head_dim, hidden})
+                     .contiguous();
+    dst.wqkv_b = wqkv_b.view({3, heads, head_dim})
+                     .narrow(1, lane * half_h, half_h)
+                     .reshape({3 * half_h * head_dim})
+                     .contiguous();
+    dst.wo_w = wo_w.narrow(1, lane * half_h * head_dim, half_h * head_dim)
+                   .contiguous();
+    dst.w1_w = w1_w.view({2, inter, hidden})
+                   .narrow(1, lane * half_inter, half_inter)
+                   .reshape({2 * half_inter, hidden})
+                   .contiguous();
+    dst.w2_w = w2_w.narrow(1, lane * half_inter, half_inter).contiguous();
+  }
+  tp2_weights_ready_ = true;
+  LOG(INFO) << "V41_W6O_VIT_TP2_WEIGHTS_READY rank=" << tp_group_->rank()
+            << " lane=" << lane << " layers=" << n_layers;
+}
+
+torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2_impl(
+    const torch::Tensor& patches,
+    const std::vector<std::pair<int64_t, int64_t>>& grids) const {
+  const int64_t heads = args_.mm_num_attention_heads();
+  const int64_t half_h = heads / 2;
+  const int64_t head_dim = args_.mm_hidden_size() / heads;
+  const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
+  const int64_t batch = static_cast<int64_t>(grids.size());
+  const int64_t seq_len = grids[0].first * grids[0].second;
+  auto [cos_all, sin_all] = get_rope_cos_sin(grids[0].first, grids[0].second);
+
+  torch::Tensor x = torch::nn::functional::linear(
+      patches,
+      weights_.at("vision.patch_embed.proj.weight"),
+      weights_.at("vision.patch_embed.proj.bias"));
+
+  for (int64_t i = 0; i < args_.mm_num_hidden_layers(); ++i) {
+    const std::string prefix = "vision.blocks." + std::to_string(i) + ".";
+    const auto& lw = tp2_layers_[static_cast<size_t>(i)];
+    torch::Tensor normalized = kernel::musa::v13_vit_rmsnorm(
+        x.contiguous(), weights_.at(prefix + "norm1.weight"), 1e-6);
+    torch::Tensor qkv = torch::nn::functional::linear(
+        normalized, lw.wqkv_w, lw.wqkv_b);
+    auto [q_b, k_b, v_b] = kernel::musa::v13_vit_qkv_rope_split(
+        qkv.contiguous(), cos_all, sin_all, batch, seq_len, half_h, head_dim);
+    torch::Tensor out_b = torch::scaled_dot_product_attention(
+        q_b, k_b, v_b, std::nullopt, 0.0, false, scale);
+    torch::Tensor attention = kernel::musa::v13_vit_bhsd_to_shd(out_b);
+    torch::Tensor partial_attn =
+        torch::nn::functional::linear(attention, lw.wo_w);
+    auto ar_attn = xllm::musa_pair_allreduce_add_custom(
+        tp_group_, partial_attn, x, weights_.at(prefix + "attn.wo.bias"));
+    CHECK(ar_attn.has_value()) << "W6O TP=2 ViT requires pairwise custom AR";
+    x = std::move(*ar_attn);
+
+    normalized = kernel::musa::v13_vit_rmsnorm(
+        x.contiguous(), weights_.at(prefix + "norm2.weight"), 1e-6);
+    torch::Tensor projected =
+        torch::nn::functional::linear(normalized, lw.w1_w);
+    torch::Tensor activated = kernel::musa::v13_vit_swiglu(projected.contiguous());
+    torch::Tensor partial_mlp =
+        torch::nn::functional::linear(activated, lw.w2_w);
+    auto ar_mlp = xllm::musa_pair_allreduce_add_custom(
+        tp_group_, partial_mlp, x, std::nullopt);
+    CHECK(ar_mlp.has_value()) << "W6O TP=2 ViT requires pairwise custom AR";
+    x = std::move(*ar_mlp);
+  }
+  return kernel::musa::v13_vit_rmsnorm(
+      x.contiguous(), weights_.at("vision.norm.weight"), 1e-6);
+}
+
+torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2(
+    const torch::Tensor& patches,
+    const std::vector<std::pair<int64_t, int64_t>>& grids) const {
+  static const bool vit_graph =
+      util::get_bool_env("XLLM_DSV41_VIT_GRAPH", true);
+  std::lock_guard<std::mutex> glock(vit_graph_mutex_);
+  ensure_tp2_weights_locked();
+  if (!vit_graph || grids.size() != 1 ||
+      patches.scalar_type() != torch::kBFloat16) {
+    return vision_forward_batch_tp2_impl(patches, grids);
+  }
+  const uint64_t key =
+      (1ULL << 62) |
+      (static_cast<uint64_t>(grids.size()) << 48) ^
+      (static_cast<uint64_t>(static_cast<uint32_t>(grids[0].first)) << 24) ^
+      static_cast<uint64_t>(static_cast<uint32_t>(grids[0].second));
+  auto it = vit_graph_cache_.find(key);
+  if (it != vit_graph_cache_.end()) {
+    it->second->static_patches.copy_(patches);
+    it->second->graph->replay();
+    return it->second->static_out.clone();
+  }
+  if (vit_graph_cache_.size() >= 12) {
+    return vision_forward_batch_tp2_impl(patches, grids);
+  }
+  (void)get_rope_cos_sin(grids[0].first, grids[0].second);
+  const int32_t dev_idx = patches.get_device();
+  std::unique_lock<std::shared_mutex> cap_lock(
+      cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
+  const auto orig_stream = c10::musa::getCurrentMUSAStream(dev_idx);
+  if (!vit_capture_stream_.has_value()) {
+    vit_capture_stream_ = c10::musa::getStreamFromPool(false, dev_idx);
+  }
+  const auto& cap_stream = vit_capture_stream_.value();
+  auto entry = std::make_unique<VitGraphEntry>();
+  entry->static_patches = patches.clone().contiguous();
+  orig_stream.synchronize();
+  cap_stream.synchronize();
+  {
+    c10::StreamGuard guard(cap_stream.unwrap());
+    (void)vision_forward_batch_tp2_impl(entry->static_patches, grids);
+    (void)vision_forward_batch_tp2_impl(entry->static_patches, grids);
+    cap_stream.synchronize();
+    if (!vit_graph_pool_.has_value()) {
+      vit_graph_pool_ = at::musa::graph_pool_handle();
+    }
+    entry->graph = std::make_unique<MusaGraphHandle>();
+    entry->graph->capture_begin(vit_graph_pool_.value(),
+                                musaStreamCaptureModeThreadLocal);
+    entry->static_out = vision_forward_batch_tp2_impl(entry->static_patches, grids);
+    entry->graph->capture_end();
+    cap_stream.synchronize();
+  }
+  entry->graph->replay();
+  torch::Tensor out = entry->static_out.clone();
+  LOG(INFO) << "V41_W6O_VIT_TP2_GRAPH_CAPTURED rank=" << tp_group_->rank()
+            << " grid=" << grids[0].first << "x" << grids[0].second;
+  vit_graph_cache_.emplace(key, std::move(entry));
+  return out;
+}
+
 std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
     const torch::Tensor& pixels,
     const torch::Tensor& image_grid) const {
@@ -546,7 +713,7 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
   // W6C-3: 100% bit-exact per-image ViT+Aligner embedding cache (keyed by 128-bit CPU patch hash).
   static const int64_t vit_emb_cache_cap = []() {
     const char* e = std::getenv("XLLM_DSV41_W6C_VIT_EMB_CACHE_ITEMS");
-    return (e && e[0]) ? std::stoll(e) : int64_t{512};
+    return (e && e[0]) ? std::stoll(e) : int64_t{0};
   }();
   std::vector<torch::Tensor> final_embeddings(all_grids.size());
   std::vector<size_t> miss_indices;
@@ -617,26 +784,84 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
       LOG_FIRST_N(INFO, 4) << "V41_W6C_VIT_EMB_CACHE_PARTIAL hits=" << hits
                            << " misses=" << miss_indices.size();
     }
-    torch::Tensor miss_t =
+    patches =
         miss_slices.size() == 1 ? miss_slices[0] : torch::cat(miss_slices, 0);
-    patches = miss_t.to(options_);
   } else {
     grids = all_grids;
     total_patches = all_total_patches;
-    patches = pixels.reshape({pixels.size(0), patch_area}).to(options_);
+    patches = pixels.reshape({pixels.size(0), patch_area});
   }
 
   double prof_h2d_ms = 0.0, prof_vit_ms = 0.0;
-  if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
-  // 1. Run packed ViT (Wave 5A: shard multi-image uniform batches across TP8!).
+  // 1. Run packed ViT (Wave 5A + 6N-4 + 6O-1: TP=2 ViT on GPU pairs for n_imgs<=4 + 2x smaller AllGather!).
   static const bool vit_dp = util::get_bool_env("XLLM_DSV41_VIT_DP", true);
-  bool uniform_multi = grids.size() >= 2 && tp_group_ != nullptr &&
-                       tp_group_->world_size() > 1;
-  for (size_t i = 1; uniform_multi && i < grids.size(); ++i) {
-    if (grids[i] != grids[0]) uniform_multi = false;
+  static const bool vit_tp2 = util::get_bool_env("XLLM_DSV41_W6O_VIT_TP2", true);
+  bool all_same_grid = !grids.empty();
+  for (size_t i = 1; all_same_grid && i < grids.size(); ++i) {
+    if (grids[i] != grids[0]) all_same_grid = false;
   }
+  const bool can_tp2 =
+      vit_tp2 && all_same_grid && tp_group_ != nullptr &&
+      tp_group_->world_size() == 8 && grids.size() >= 1 && grids.size() <= 4 &&
+      (args_.mm_num_attention_heads() % 2) == 0 &&
+      (args_.mm_hidden_size() % 8) == 0 &&
+      options_.dtype() == torch::kBFloat16 &&
+      (grids[0].first * grids[0].second * args_.mm_hidden_size() * 2) <= 4100000;
+  bool uniform_multi = grids.size() >= 2 && tp_group_ != nullptr &&
+                       tp_group_->world_size() > 1 && all_same_grid;
   torch::Tensor vit_out;
-  if (vit_dp && uniform_multi) {
+  if (can_tp2) {
+    const int64_t world = tp_group_->world_size();
+    const int64_t rank = tp_group_->rank();
+    const int64_t n_imgs = static_cast<int64_t>(grids.size());
+    const int64_t per_img = grids[0].first * grids[0].second;
+    const int64_t hidden_dim = args_.mm_hidden_size();
+    if (n_imgs == 1) {
+      // All 4 pairs run TP=2 on image 0 -> 0 allgather + captures graph on ALL 8 ranks during QA!
+      torch::Tensor local_patches = patches.contiguous().to(options_);
+      if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
+      vit_out = vision_forward_batch_tp2(local_patches, grids);
+      LOG_FIRST_N(INFO, 2) << "V41_W6O_VIT_TP2_ACTIVE imgs=1 per_img=" << per_img;
+    } else {
+      const int64_t pair_id = rank / 2;
+      const int64_t pair_lane = rank & 1;
+      torch::Tensor local_patches;
+      if (pair_id < n_imgs) {
+        local_patches = patches
+                            .narrow(0, pair_id * per_img, per_img)
+                            .contiguous()
+                            .to(options_);
+      }
+      if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
+      const int64_t half_rows = (per_img + 1) / 2;
+      torch::Tensor local_half = torch::zeros({half_rows, hidden_dim}, options_);
+      if (pair_id < n_imgs) {
+        std::vector<std::pair<int64_t, int64_t>> one_grid{grids[pair_id]};
+        torch::Tensor enc = vision_forward_batch_tp2(local_patches, one_grid);
+        const int64_t r0 = pair_lane * half_rows;
+        const int64_t cnt = std::min<int64_t>(half_rows, per_img - r0);
+        if (cnt > 0) {
+          local_half.narrow(0, 0, cnt).copy_(enc.narrow(0, r0, cnt));
+        }
+      }
+      // 2x smaller AllGather: 8 x [half_rows, hidden_dim] = 14.8 MB instead of 29.7 MB!
+      torch::Tensor gathered =
+          tp_group_->allgather_base_sync(local_half.contiguous())
+              .reshape({world * half_rows, hidden_dim});
+      if ((per_img & 1) == 0) {
+        vit_out = gathered.narrow(0, 0, n_imgs * per_img).contiguous();
+      } else {
+        std::vector<torch::Tensor> parts;
+        parts.reserve(static_cast<size_t>(n_imgs));
+        for (int64_t k = 0; k < n_imgs; ++k) {
+          parts.push_back(gathered.narrow(0, k * 2 * half_rows, per_img));
+        }
+        vit_out = torch::cat(parts, 0).contiguous();
+      }
+      LOG_FIRST_N(INFO, 2) << "V41_W6O_VIT_TP2_ACTIVE imgs=" << n_imgs
+                           << " per_img=" << per_img << " half_rows=" << half_rows;
+    }
+  } else if (vit_dp && uniform_multi) {
     const int64_t world = tp_group_->world_size();
     const int64_t rank = tp_group_->rank();
     const int64_t n_imgs = static_cast<int64_t>(grids.size());
@@ -646,12 +871,18 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
     const int64_t start_img = std::min<int64_t>(rank * chunk, n_imgs);
     const int64_t end_img = std::min<int64_t>(start_img + chunk, n_imgs);
     const int64_t local_imgs = end_img - start_img;
+    torch::Tensor local_patches;
+    if (local_imgs > 0) {
+      local_patches = patches
+                          .narrow(0, start_img * per_img, local_imgs * per_img)
+                          .contiguous()
+                          .to(options_);
+    }
+    if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
     torch::Tensor local_out = torch::zeros({chunk * per_img, hidden_dim}, options_);
     if (local_imgs > 0) {
       std::vector<std::pair<int64_t, int64_t>> local_grids(
           grids.begin() + start_img, grids.begin() + end_img);
-      torch::Tensor local_patches =
-          patches.narrow(0, start_img * per_img, local_imgs * per_img).contiguous();
       torch::Tensor enc = vision_forward_batch(local_patches, local_grids);
       local_out.narrow(0, 0, local_imgs * per_img).copy_(enc);
     }
@@ -662,6 +893,8 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
     LOG_FIRST_N(INFO, 2) << "V41_W5A_VIT_DP_ACTIVE imgs=" << n_imgs
                          << " chunk=" << chunk << " world=" << world;
   } else {
+    patches = patches.to(options_);
+    if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
     vit_out = vision_forward_batch(patches, grids);
   }
   if (vlm_prof) { sync_if(); prof_vit_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }

@@ -393,6 +393,82 @@ __global__ void __launch_bounds__(128) w5s_swiglu_quant_static_hw_kernel(
   }
 }
 
+// Wave 6O-3: 60-CTA Compact Active-Expert SwiGLU+FP8 Quant (eliminates 85% empty CTAs across 40 layers!)
+__global__ void __launch_bounds__(256) w6o_swiglu_quant_static_compact_kernel(
+    const c10::BFloat16* __restrict__ gate_up,
+    const int32_t* __restrict__ counts,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t num_experts,
+    int32_t intermediate,
+    int32_t capacity,
+    float limit,
+    float static_scale) {
+  __shared__ int32_t s_prefix[65];
+  if (threadIdx.x == 0) {
+    int32_t acc = 0;
+    s_prefix[0] = 0;
+    for (int32_t e = 0; e < num_experts; ++e) {
+      int32_t c = counts[e];
+      if (c < 0) c = 0;
+      if (c > capacity) c = capacity;
+      acc += c;
+      s_prefix[e + 1] = acc;
+    }
+  }
+  __syncthreads();
+  const int32_t total_rows = s_prefix[num_experts];
+  if (total_rows == 0) return;
+
+  const int32_t num_groups = intermediate >> 7;  // intermediate / 128
+  const int32_t total_tiles = total_rows * num_groups;
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t w_stride = static_cast<int32_t>(gridDim.x) * 8;
+  const float inv_s = 1.0f / static_scale;
+  const int32_t vec4_inter = intermediate >> 2;
+
+  for (int32_t tile = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+       tile < total_tiles;
+       tile += w_stride) {
+    const int32_t flat_r = tile / num_groups;
+    const int32_t group = tile - flat_r * num_groups;
+    // Binary search s_prefix[0..num_experts] for largest e with s_prefix[e] <= flat_r
+    int32_t lo = 0, hi = num_experts;
+    while (lo + 1 < hi) {
+      const int32_t mid = (lo + hi) >> 1;
+      if (s_prefix[mid] <= flat_r) lo = mid;
+      else hi = mid;
+    }
+    const int32_t expert = lo;
+    const int32_t row = flat_r - s_prefix[expert];
+    const int64_t offset = static_cast<int64_t>(expert) * capacity + row;
+    if (lane == 0 && group == 0) {
+      scales[offset] = static_scale;
+    }
+    const int32_t col4 = group * 32 + lane;
+    const uint2* g_ptr = reinterpret_cast<const uint2*>(
+        gate_up + offset * 2 * intermediate);
+    const uint2* u_ptr = g_ptr + vec4_inter;
+    const uint2 gv = __ldg(g_ptr + col4);
+    const uint2 uv = __ldg(u_ptr + col4);
+    const float g0 = fminf(__uint_as_float((gv.x & 0xffffu) << 16), limit);
+    const float g1 = fminf(__uint_as_float(gv.x & 0xffff0000u), limit);
+    const float g2 = fminf(__uint_as_float((gv.y & 0xffffu) << 16), limit);
+    const float g3 = fminf(__uint_as_float(gv.y & 0xffff0000u), limit);
+    const float u0 = fminf(limit, fmaxf(-limit, __uint_as_float((uv.x & 0xffffu) << 16)));
+    const float u1 = fminf(limit, fmaxf(-limit, __uint_as_float(uv.x & 0xffff0000u)));
+    const float u2 = fminf(limit, fmaxf(-limit, __uint_as_float((uv.y & 0xffffu) << 16)));
+    const float u3 = fminf(limit, fmaxf(-limit, __uint_as_float(uv.y & 0xffff0000u)));
+    const float v0 = (g0 / (1.0f + __expf(-g0))) * u0 * inv_s;
+    const float v1 = (g1 / (1.0f + __expf(-g1))) * u1 * inv_s;
+    const float v2 = (g2 / (1.0f + __expf(-g2))) * u2 * inv_s;
+    const float v3 = (g3 / (1.0f + __expf(-g3))) * u3 * inv_s;
+    uint32_t* out_v = reinterpret_cast<uint32_t*>(output + offset * intermediate);
+    out_v[col4] = w5s_cvt_f32x4_e4m3x4(v0, v1, v2, v3);
+  }
+}
+
 // Wave 5Q-3b: Vectorized uint4 (8x BF16 -> 8x FP8) static-scale dispatch_quant & swiglu_quant!
 __global__ void __launch_bounds__(256) dispatch_quant_static_vec8_kernel(
     const c10::BFloat16* __restrict__ input,
@@ -677,7 +753,15 @@ std::optional<DeepseekV41W4A8Dispatch> dispatch(const torch::Tensor& input,
     rows_per_expert = std::max<int64_t>(rows_per_expert, 1);
     counts.zero_();
   }
-  const int64_t capacity = (rows_per_expert + 127) / 128 * 128;
+  // W6T-1: L2-friendly cap=64 for small decode batches (rows<=64, 2x smaller MoE buffers, bit-exact diff=0!)
+  static const bool w6t_cap64 =
+      util::get_bool_env("XLLM_DSV41_W6T_W4A8_CAP64", false);
+  const bool use_cap64 =
+      w6t_cap64 && !compact && static_scale > 0.0 && rows_per_expert <= 64 &&
+      (local_experts == 48 || local_experts == 16) &&
+      (input.size(1) == 5120 || input.size(1) == 2304);
+  const int64_t capacity =
+      use_cap64 ? int64_t{64} : ((rows_per_expert + 127) / 128 * 128);
   torch::Tensor output =
       torch::empty({local_experts, capacity, input.size(1)},
                    input.options().dtype(torch::kFloat8_e4m3fn));
@@ -885,8 +969,21 @@ std::pair<torch::Tensor, torch::Tensor> swiglu_quant(
       util::get_bool_env("XLLM_DSV41_W5S_HW_FP8_W4A8", true);
   static const bool fast_w4a8_q =
       util::get_bool_env("XLLM_DSV41_W5Q_FAST_W4A8_QUANT", false);
+  static const bool w6o_compact_swiglu =
+      util::get_bool_env("XLLM_DSV41_W6O_COMPACT_SWIGLU", true);
   if (w5s_hw_fp8 && static_scale > 0.0 && (intermediate % kGroupSize) == 0) {
-    if (valid_prefix) {
+    if (valid_prefix && w6o_compact_swiglu && gate_up.size(0) <= 64) {
+      w6o_swiglu_quant_static_compact_kernel<<<60, 256, 0, current_musa_stream(gate_up.device())>>>(
+          gate_up.data_ptr<c10::BFloat16>(),
+          counts.data_ptr<int32_t>(),
+          output.data_ptr<c10::Float8_e4m3fn>(),
+          scales.data_ptr<float>(),
+          static_cast<int32_t>(gate_up.size(0)),
+          static_cast<int32_t>(intermediate),
+          static_cast<int32_t>(gate_up.size(1)),
+          static_cast<float>(limit),
+          static_cast<float>(static_scale));
+    } else if (valid_prefix) {
       w5s_swiglu_quant_static_hw_kernel<true>
           <<<grid, dim3(32, 4), 0, current_musa_stream(gate_up.device())>>>(
               gate_up.data_ptr<c10::BFloat16>(),

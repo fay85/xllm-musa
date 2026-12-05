@@ -116,7 +116,8 @@ class DeepseekV41AttentionProjection final {
       // and materialize BF16 weights_[5] for small-M decode compatibility.
       const int64_t g_n = output_rank_;
       const int64_t g_k = heads_ * head_dim_ / groups_;
-      if (kernel::musa::deepseek_v41_dense_mate_available(prequant_directory) &&
+      if (util::get_bool_env("XLLM_DSV41_WOA_MATE_FP8", false) &&
+          kernel::musa::deepseek_v41_dense_mate_available(prequant_directory) &&
           g_n % 128 == 0 && g_k % 128 == 0) {
         std::vector<torch::Tensor> ws, ss;
         ws.reserve(groups_);
@@ -331,17 +332,53 @@ class DeepseekV41AttentionProjection final {
         util::get_int_env("XLLM_DSV41_W5U_WMMA_TP8_ATTN", 0);
     static const int64_t w6i_fp8_mask_p =
         util::get_int_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", 0);
+    static const int64_t w6m_hw_fp8_mask_qkv =
+        util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
     const bool skinny_fp8 = !use_w5p && use_fp8_gemv && tp8_fp8_ready_ && x.size(0) <= 24;
-    const torch::Tensor qkv = use_w5p
-        ? kernel::musa::v13_w5p_bf16_gemv_f32(x, qkv_a_bf16_)
-        : (skinny_fp8
-               ? kernel::musa::v13_fp8_block32_gemm_bf16(x, qkv_a_fp8_, qkv_a_scale_)
-               : tp8_w5u_wmma_or_bf16(x, qkv_a_fp8_, qkv_a_scale_, qkv_a_bf16_, (w5t_fp8_mask & 1) != 0, !do_qdq && (w5u_wmma_mask_p & 1) != 0, 4, !do_qdq && (w6i_fp8_mask_p & 1) != 0).contiguous());
+    torch::Tensor qkv;
+    static const bool w6r_qkva_sk2 =
+        util::get_bool_env("XLLM_DSV41_W6R_HW_FP8_QKVA_SK2", false);
+    if ((((w6m_hw_fp8_mask_qkv & 1) != 0) || w6r_qkva_sk2) && !do_qdq && tp8_fp8_ready_ &&
+        qkv_a_fp8_.defined() && qkv_a_scale_.defined() &&
+        x.size(0) > 0 && x.size(0) <= 24 && x.scalar_type() == torch::kBFloat16 &&
+        (qkv_a_fp8_.size(0) % 32) == 0 && (qkv_a_fp8_.size(1) % 32) == 0) {
+      auto [x_fp8, x_sc] = kernel::musa::v13_w6n_bf16_to_fp8_b32(x);
+      qkv = w6r_qkva_sk2
+          ? kernel::musa::v13_w6r_hw_fp8_gemm_sk2_bf16(
+                x_fp8, x_sc, qkv_a_fp8_, qkv_a_scale_, x.size(0))
+          : kernel::musa::v13_w6m_hw_fp8_gemm_bf16(
+                x_fp8, x_sc, qkv_a_fp8_, qkv_a_scale_, x.size(0));
+      LOG_FIRST_N(INFO, 2) << "V41_W6N_HW_FP8_QKVA_ACTIVE rows=" << x.size(0)
+                           << " n=" << qkv_a_fp8_.size(0) << " k=" << qkv_a_fp8_.size(1)
+                           << " sk2=" << (w6r_qkva_sk2 ? 1 : 0);
+    } else {
+      qkv = use_w5p
+          ? kernel::musa::v13_w5p_bf16_gemv_f32(x, qkv_a_bf16_)
+          : (skinny_fp8
+                 ? kernel::musa::v13_fp8_block32_gemm_bf16(x, qkv_a_fp8_, qkv_a_scale_)
+                 : tp8_w5u_wmma_or_bf16(x, qkv_a_fp8_, qkv_a_scale_, qkv_a_bf16_, (w5t_fp8_mask & 1) != 0, !do_qdq && (w5u_wmma_mask_p & 1) != 0, 4, !do_qdq && (w6i_fp8_mask_p & 1) != 0).contiguous());
+    }
     // Wave 5F-3: Fused RMSNorm(qr, key)+RoPE(key) and 1-warp in-place RoPE(query)!
     static const bool fused_decode_rope =
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_ROPE", true);
     if (fused_decode_rope && !do_qdq && table.size(1) <= 64 &&
         x.scalar_type() == torch::kBFloat16) {
+      static const int64_t w6m_hw_fp8_mask_p =
+          util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
+      if ((w6m_hw_fp8_mask_p & 2) != 0 && tp8_fp8_ready_ &&
+          q_b_tp8_fp8_.defined() && q_b_tp8_scale_.defined() &&
+          x.size(0) > 0 && x.size(0) <= 24 && (head_dim_ % 32) == 0 &&
+          (q_b_tp8_fp8_.size(0) % 32) == 0 && (q_b_tp8_fp8_.size(1) % 32) == 0 &&
+          (table.size(1) % 32) == 0) {
+        auto [qr, kv_out, qr_fp8, qr_sc] = kernel::musa::v13_w6m_rmsnorm_split2_rope_key_qfp8(
+            qkv, weights_[1], weights_[4], positions, table, weights_[0].size(0), epsilon_);
+        torch::Tensor query = kernel::musa::v13_w6m_hw_fp8_qb_rope_bf16(
+            qr_fp8, qr_sc, q_b_tp8_fp8_, q_b_tp8_scale_, positions, table,
+            x.size(0), head_dim_).view({x.size(0), 8, head_dim_});
+        LOG_FIRST_N(INFO, 2) << "V41_W6M_HW_FP8_QB_ROPE_ACTIVE rows=" << x.size(0)
+                             << " n=" << q_b_tp8_fp8_.size(0) << " k=" << q_b_tp8_fp8_.size(1);
+        return {query, kv_out, qr};
+      }
       auto [qr, kv_out] = kernel::musa::v13_rmsnorm_split2_rope_key(
           qkv, weights_[1], weights_[4], positions, table, weights_[0].size(0), epsilon_);
       torch::Tensor query = (use_w5p && (qr.size(1) % 8) == 0
@@ -389,6 +426,26 @@ class DeepseekV41AttentionProjection final {
     const bool do_qdq = original_fp8_activation_ && !skip_qdq;
     static const bool fused_decode_rope_out =
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_ROPE", true);
+    static const int64_t w6m_hw_fp8_mask_o =
+        util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
+    if ((w6m_hw_fp8_mask_o & 12) == 12 && fused_decode_rope_out && !do_qdq &&
+        tp8_fp8_ready_ && wo_a_tp8_fp8_.defined() && wo_a_tp8_scale_.defined() &&
+        o_b_tp8_fp8_.defined() && o_b_tp8_scale_.defined() &&
+        attention.size(0) > 0 && attention.size(0) <= 24 &&
+        table.size(1) <= 64 && (table.size(1) % 32) == 0 && (head_dim_ % 32) == 0 &&
+        attention.is_contiguous() && attention.scalar_type() == torch::kBFloat16 &&
+        (wo_a_tp8_fp8_.size(0) % 32) == 0 && (wo_a_tp8_fp8_.size(1) % 32) == 0 &&
+        (o_b_tp8_fp8_.size(0) % 32) == 0 && (o_b_tp8_fp8_.size(1) % 32) == 0) {
+      auto [val_fp8, val_sc] = kernel::musa::v13_w6m_inv_rope_tail64_to_fp8_b32(
+          attention, positions, table);
+      auto [low_fp8, low_sc] = kernel::musa::v13_w6m_hw_fp8_woa_to_fp8_b32(
+          val_fp8, val_sc, wo_a_tp8_fp8_, wo_a_tp8_scale_, attention.size(0));
+      LOG_FIRST_N(INFO, 2) << "V41_W6M_HW_FP8_OPROJ_ACTIVE rows=" << attention.size(0)
+                           << " woa_n=" << wo_a_tp8_fp8_.size(0)
+                           << " ob_n=" << o_b_tp8_fp8_.size(0);
+      return kernel::musa::v13_w6m_hw_fp8_gemm_bf16(
+          low_fp8, low_sc, o_b_tp8_fp8_, o_b_tp8_scale_, attention.size(0));
+    }
     torch::Tensor val;
     if (fused_decode_rope_out && !do_qdq && table.size(1) <= 64 &&
         attention.is_contiguous() && attention.scalar_type() == torch::kBFloat16) {

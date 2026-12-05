@@ -176,7 +176,14 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           torch::IntArrayRef({1, args_.hidden_size() + args_.markov_rank()}));
     }
     if (static_draft_) {
-      draft_graph_ = std::make_unique<layer::DeepseekV41DraftGraph>();
+      // W6T0_DSPARK_CAPTURE_BOUNDARY
+      std::function<void()> cap_barrier;
+      if (tp_group_ != nullptr && tp_group_->world_size() > 1) {
+        ProcessGroup* pg = tp_group_;
+        cap_barrier = [pg]() { xllm::musa_long_prefill_host_barrier(pg); };
+      }
+      draft_graph_ = std::make_unique<layer::DeepseekV41DraftGraph>(
+          std::move(cap_barrier));
     }
     LOG(INFO)
         << "Native V4.1 DSpark checkpoint loaded:3 pure-SWA stages, experts="
@@ -1051,7 +1058,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         projection(attention + "wq_b", 2, /*shard_dim=*/0),
         projection(attention + "wkv", 3),
         checkpoint.copy(attention + "kv_norm.weight", torch::kBFloat16),
-        checkpoint.dense(attention + "wo_a", /*shard_dim=*/0),
+        (!dense_prequant_path_.empty() &&
+         util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0) != 0)
+            ? projection(attention + "wo_a", 5, /*shard_dim=*/0)
+            : checkpoint.dense(attention + "wo_a", /*shard_dim=*/0),
         projection(attention + "wo_b", 6, /*shard_dim=*/1)};
     const std::string sink_name = checkpoint.has(attention + "attn_sink")
                                       ? attention + "attn_sink"

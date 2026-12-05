@@ -69,7 +69,8 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& weight_scale,
                                             const torch::Tensor& counts,
                                             const std::string& library_path,
-                                            bool per_token_scale = false);
+                                            bool per_token_scale = false,
+                                            bool allow_small_tile = true);
 
 torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
                                              const torch::Tensor& input_scale,

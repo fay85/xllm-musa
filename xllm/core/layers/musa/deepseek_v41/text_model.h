@@ -518,6 +518,9 @@ class DeepseekV41TextModel final {
         bounded_replay_ && valid_total_n > std::max(replay_window_, w6f_part_min_rows) &&
         work_ids.numel() % attention_group_->world_size() == 0 &&
         (work_ids.numel() / attention_group_->world_size()) >= 16;
+    static const bool w6p_partition_late_env =
+        util::get_bool_env("XLLM_DSV41_W6P_PARTITION_LATE", true);
+    bool partition_late = false;
     if (partition_early) {
       const int64_t rows = work_ids.numel() / attention_group_->world_size();
       hidden = hidden.narrow(0, attention_group_->rank() * rows, rows);
@@ -673,6 +676,28 @@ class DeepseekV41TextModel final {
           active_engram_mask = active_engram_mask->narrow(
               0, last_output_row_offset_, replay_window_);
         }
+        // W6P-2: Partition ALL 19 late prefill layers L21..L39 (16 rows/GPU + custom IPC AG/RS)!
+        if (w6p_partition_late_env && partition_early && !cache_only &&
+            active_dp == nullptr && !ced_tail_source_kv_ &&
+            attention_group_ != nullptr && attention_group_->world_size() == 8 &&
+            (replay_window_ % 8) == 0 && (replay_window_ / 8) >= 16) {
+          const int64_t late_local = replay_window_ / attention_group_->world_size();
+          const int64_t late_off = attention_group_->rank() * late_local;
+          hidden = hidden.narrow(0, late_off, late_local).contiguous();
+          pre_mix = pre_mix.narrow(0, late_off, late_local).contiguous();
+          if (shared.candidates.has_value() &&
+              shared.candidates->size(0) == replay_window_) {
+            shared.candidates =
+                shared.candidates->narrow(0, late_off, late_local).contiguous();
+          }
+          if (shared.topk.defined() && shared.topk.size(0) == replay_window_) {
+            shared.topk =
+                shared.topk.narrow(0, late_off, late_local).contiguous();
+          }
+          partition_late = true;
+          LOG_FIRST_N(INFO, 4) << "V41_W6P_PARTITION_LATE_ACTIVE replay_window="
+                               << replay_window_ << " late_local=" << late_local;
+        }
       }
       std::optional<torch::Tensor> active_engram =
           (partition_early && index < static_cast<size_t>(late_layer_start_))
@@ -756,6 +781,34 @@ class DeepseekV41TextModel final {
             active_engram,
             work_engram_mask,
             valid_total_n);
+      } else if (partition_late) {
+        if (auxiliary != nullptr &&
+            auxiliary->should_capture(static_cast<int32_t>(index))) {
+          torch::Tensor laux = hidden.mean(1).contiguous();
+          torch::Tensor gaux;
+          if (auto cag = musa_allgather_custom(attention_group_, laux)) {
+            gaux = cag->flatten(0, 1);
+          } else {
+            gaux = attention_group_->allgather_base_sync(laux).flatten(0, 1);
+          }
+          auxiliary->capture_layer(
+              static_cast<int32_t>(index), gaux, std::nullopt);
+        }
+        std::tie(hidden, pre_mix) = layers_[index]->forward_partitioned_prefill(
+            hidden,
+            pre_mix,
+            active_positions,
+            compressed_layers_[index] ? compressed_rope_ : plain_rope_,
+            caches[index],
+            swa_table,
+            table,
+            table,
+            context_length,
+            shared,
+            active_ids,
+            active_engram,
+            active_engram_mask,
+            replay_window_);
       } else {
         if (auxiliary != nullptr &&
             auxiliary->should_capture(static_cast<int32_t>(index))) {
@@ -842,7 +895,16 @@ class DeepseekV41TextModel final {
     }
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
         hidden.contiguous(), pre_mix.contiguous());
-    return deepseek_v41_rms_norm(merged, norm_, norm_epsilon_);
+    torch::Tensor normed = deepseek_v41_rms_norm(merged, norm_, norm_epsilon_);
+    if (partition_late) {
+      torch::Tensor nc = normed.contiguous();
+      if (auto cag = musa_allgather_custom(attention_group_, nc)) {
+        return cag->reshape({replay_window_, norm_.numel()});
+      }
+      return attention_group_->allgather_base_sync(nc)
+          .reshape({replay_window_, norm_.numel()});
+    }
+    return normed;
   }
 
   torch::Tensor forward_batched_decode(
@@ -1220,7 +1282,15 @@ class DeepseekV41TextModel final {
 
   torch::Tensor project_greedy_tokens(const torch::Tensor& input) const {
     const DeepseekV41ProfileRange range("V41/greedy_tokens_local");
-    const torch::Tensor local = torch::linear(input, head_);
+    static const bool w6l_wmma_tgt_head =
+        util::get_bool_env("XLLM_DSV41_W6L_WMMA_LM_HEAD", false);
+    const torch::Tensor local =
+        (w6l_wmma_tgt_head && input.size(0) > 0 && input.size(0) <= 24 &&
+         input.scalar_type() == torch::kBFloat16 &&
+         head_.scalar_type() == torch::kBFloat16 &&
+         (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0)
+            ? kernel::musa::v13_w5u_wmma_bf16_gemm(input, head_, 0)
+            : torch::linear(input, head_);
     const int64_t M = local.size(0);
     if (M == 0) {
       return torch::empty({0}, input.options().dtype(torch::kInt64));

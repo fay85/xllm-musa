@@ -15,6 +15,7 @@ limitations under the License.
 #include <torch_musa/csrc/core/MUSAStream.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <unordered_map>
 
@@ -29,6 +30,18 @@ class MusaModelComputeStream final {
       : original_(c10::musa::getCurrentMUSAStream(device.index())),
         compute_(get_compute_stream(device.index())) {
     CHECK(device.type() == torch::kPrivateUse1);
+    // W6S-1a: If caller already bound a non-default MUSA stream (e.g. worker compute_stream_),
+    // reuse it directly 鈥?eliminates 6 blocking host musaStreamSynchronize() stalls/step!
+    static const bool reuse_nondefault = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6S_REUSE_NONDEFAULT_STREAM");
+      return (e != nullptr && e[0] == '1');
+    }();
+    if (reuse_nondefault && original_.stream() != nullptr) {
+      passthrough_ = true;
+      LOG_FIRST_N(INFO, 2) << "V41_W6S_REUSE_NONDEFAULT_STREAM_ACTIVE stream="
+                           << reinterpret_cast<const void*>(original_.stream());
+      return;
+    }
     CHECK_NE(compute_.stream(), nullptr);
     original_.synchronize();
     guard_.emplace(compute_.unwrap());
@@ -37,6 +50,9 @@ class MusaModelComputeStream final {
   MusaModelComputeStream& operator=(const MusaModelComputeStream&) = delete;
 
   void record_output(const torch::Tensor& output) const {
+    if (passthrough_) {
+      return;
+    }
     CHECK(output.defined());
     CHECK_EQ(output.device(), original_.device());
     c10::musa::MUSACachingAllocator::recordStream(output.storage().data_ptr(),
@@ -44,6 +60,9 @@ class MusaModelComputeStream final {
   }
 
   void finish() {
+    if (passthrough_) {
+      return;
+    }
     CHECK(guard_.has_value());
     compute_.synchronize();
     guard_.reset();
@@ -65,6 +84,7 @@ class MusaModelComputeStream final {
   }
   c10::musa::MUSAStream original_;
   c10::musa::MUSAStream compute_;
+  bool passthrough_ = false;
   // If execution throws, only restore the current-stream metadata. The
   // exception remains fatal to model execution; never continue serving from
   // a partially mutated cache or fall back to another implementation.

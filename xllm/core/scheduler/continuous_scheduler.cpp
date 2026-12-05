@@ -699,6 +699,14 @@ void ContinuousScheduler::step(const absl::Duration& timeout) {
   }
 
   if (!options_.enable_schedule_overlap()) {
+    static const bool w6k_sched_prof = []() {
+      const char* e = std::getenv("XLLM_VLM_SCHED_PROF");
+      return (e && e[0] && e[0] != '0');
+    }();
+    static auto prev_eng_end = std::chrono::steady_clock::now();
+    static int64_t prof_steps = 0;
+    const auto t0 = w6k_sched_prof ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
     // get a new batch of requests
     last_batch_lengths_.clear();
     std::vector<Batch> batch = schedule_request(timeout);
@@ -710,14 +718,36 @@ void ContinuousScheduler::step(const absl::Duration& timeout) {
       return;
     }
 
+    const auto t1 = w6k_sched_prof ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
     if (!options_.enable_pd_ooc()) {
       engine_->step(batch);
     } else {
       step_with_pd_ooc(batch);
     }
+    const auto t2 = w6k_sched_prof ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
 
     // process request output in batch
     process_batch_output(false);
+    if (w6k_sched_prof) {
+      const auto t3 = std::chrono::steady_clock::now();
+      const auto gap_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(t1 - prev_eng_end).count();
+      const auto sched_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+      const auto eng_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+      const auto post_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2).count();
+      prev_eng_end = t2;
+      if (++prof_steps <= 400 || (prof_steps % 20 == 0)) {
+        size_t bs = batch.empty() ? 0 : batch[0].size();
+        LOG(INFO) << "[VLM_SCHED_PROF] step=" << prof_steps << " bs=" << bs
+                  << " gap_us=" << gap_us << " sched_us=" << sched_us
+                  << " eng_us=" << eng_us << " post_us=" << post_us;
+      }
+    }
   } else {
     step_with_schedule_overlap(timeout);
   }
@@ -951,6 +981,15 @@ std::vector<int64_t> ContinuousScheduler::get_active_activation_in_bytes() {
 void ContinuousScheduler::update_memory_metrics(
     std::vector<Sequence*>& sequences) {
   if (sequences.empty()) {
+    return;
+  }
+  // Wave 6L-1: Avoid 8-worker synchronous RPC on every single decode step (~240us/step)!
+  static const int64_t mem_metrics_stride = []() {
+    const char* e = std::getenv("XLLM_VLM_MEM_METRICS_STRIDE");
+    return (e && e[0]) ? std::stoll(e) : int64_t{64};
+  }();
+  static int64_t mem_metrics_step = 0;
+  if (mem_metrics_stride <= 0 || ((mem_metrics_step++) % mem_metrics_stride) != 0) {
     return;
   }
   std::vector<int64_t> num_occupied_slots = get_num_occupied_slots(sequences);

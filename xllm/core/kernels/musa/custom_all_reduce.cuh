@@ -977,6 +977,107 @@ __global__ void __launch_bounds__(256, 1)
   }
 }
 
+
+// Wave 6O-1: 2-GPU Pairwise (rank, rank^1) IPC AllReduce + Residual + Optional Bias (BF16).
+// Uses lower 4MB [0 .. reg_bytes/2 - 4096) for payload and [reg_bytes/2 - 4096 .. reg_bytes/2)
+// for dedicated 2-GPU per-block flags (100% disjoint from sg_ and [4MB..8MB) fused_1barrier slots!).
+// 100% MUSA-Graph capturable (monotonic flag counter lives in GPU memory).
+template <int FlushMode>
+__global__ void __launch_bounds__(256, 1)
+    cross_device_pair_ar_add_bf16(RankData* _dp,
+                                  const nv_bfloat16* __restrict__ raw_input,
+                                  const nv_bfloat16* __restrict__ residual,
+                                  const nv_bfloat16* __restrict__ opt_bias,
+                                  nv_bfloat16* __restrict__ out,
+                                  int rank,
+                                  int num_vecs,
+                                  int vec_cols,
+                                  size_t flag_off) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  auto dp = *_dp;
+  const int peer = rank ^ 1;
+  P* self_buf = reinterpret_cast<P*>(const_cast<void*>(dp.ptrs[rank]));
+  const P* peer_buf = reinterpret_cast<const P*>(dp.ptrs[peer]);
+  uint32_t* self_f = reinterpret_cast<uint32_t*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + flag_off);
+  uint32_t* peer_f = reinterpret_cast<uint32_t*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[peer])) + flag_off);
+
+  const P* src = reinterpret_cast<const P*>(raw_input);
+  const P* res = reinterpret_cast<const P*>(residual);
+  const P* bias = (opt_bias != nullptr) ? reinterpret_cast<const P*>(opt_bias) : nullptr;
+  P* dst = reinterpret_cast<P*>(out);
+
+  const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  const int stride = static_cast<int>(gridDim.x) * 256;
+  for (int idx = tid; idx < num_vecs; idx += stride) {
+    const P v = src[idx];
+    if constexpr (FlushMode >= 3) {
+      st_vec128_wt(self_buf + idx, v);
+    } else {
+      self_buf[idx] = v;
+    }
+  }
+#if 1  // USE_MUSA
+  if constexpr (FlushMode == 3) {
+    __threadfence_system();
+  } else if constexpr (FlushMode == 5) {
+    __threadfence();
+  }
+#endif
+  __syncthreads();
+#if 1  // USE_MUSA
+  if constexpr (FlushMode == 1 || FlushMode == 2 || FlushMode == 4) {
+    if (threadIdx.x == 0) flushInv_byp();
+    __syncthreads();
+  }
+#endif
+  __shared__ uint32_t s_flag;
+  const int b = static_cast<int>(blockIdx.x);
+  if (threadIdx.x == 0) {
+    const uint32_t fl = self_f[128 + b] + 1u;
+    s_flag = fl;
+    st_flag_volatile(&peer_f[b], fl);
+    while (ld_flag_volatile(&self_f[b]) != fl) {}
+  }
+  __syncthreads();
+#if 1  // USE_MUSA
+  if constexpr (FlushMode == 2) {
+    if (threadIdx.x == 0) flushInv_byp();
+    __syncthreads();
+  }
+#endif
+  for (int idx = tid; idx < num_vecs; idx += stride) {
+    const P sv = src[idx];
+    const P pv = (FlushMode >= 3) ? ld_vec128_cv(peer_buf + idx) : peer_buf[idx];
+    const P rv = res[idx];
+    P ov;
+    if (bias != nullptr) {
+      const P bv = bias[idx % vec_cols];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float ar = upcast_s(sv.data[i]) + upcast_s(pv.data[i]);
+        ov.data[i] = downcast_s<nv_bfloat16>(
+            upcast_s(rv.data[i]) + ar + upcast_s(bv.data[i]));
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float ar = upcast_s(sv.data[i]) + upcast_s(pv.data[i]);
+        ov.data[i] = downcast_s<nv_bfloat16>(upcast_s(rv.data[i]) + ar);
+      }
+    }
+    dst[idx] = ov;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const uint32_t fl = s_flag;
+    st_flag_volatile(&peer_f[64 + b], fl);
+    while (ld_flag_volatile(&self_f[64 + b]) != fl) {}
+    self_f[128 + b] = fl;
+  }
+}
+
 // Wave 5G-2B: Fused 1-Barrier Custom AllGather + TP Argmax Pack for Draft Markov!
 template <int ngpus, int FlushMode = 2>
 __global__ void __launch_bounds__(32, 1)
@@ -1229,7 +1330,7 @@ __global__ void __launch_bounds__(64)
 //   mode 1 (M<=12): chunks=5,  BlockThreads=128, MaxIter=1 (<=60 blocks)
 //   mode 2 (M<=24): chunks=2,  BlockThreads=160, MaxIter=2 (<=48 blocks)
 // Mode-separated done_u32 prevents mixed-divisor deadlock across dynamic M transitions!
-template <int ngpus, int FlushMode, int BlockThreads, int MaxIter>
+template <int ngpus, int FlushMode, int BlockThreads, int MaxIter, int SelfRegMode = 0, bool LeaderBar = false>
 __global__ void __launch_bounds__(BlockThreads, 1)
     cross_device_ar_mhc_post_split_single_1barrier_v2(
         RankData* _dp,
@@ -1269,6 +1370,7 @@ __global__ void __launch_bounds__(BlockThreads, 1)
   const int c_start = chunk * cols_per_chunk;
   const int c_end = c_start + cols_per_chunk;
   const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+  P self_val[MaxIter];
 
   if (t < M) {
     const P* src_row = reinterpret_cast<const P*>(raw_input + static_cast<size_t>(t) * hidden);
@@ -1288,6 +1390,7 @@ __global__ void __launch_bounds__(BlockThreads, 1)
             v.data[i] = downcast_s<nv_bfloat16>(upcast_s(v.data[i]) + upcast_s(bv.data[i]));
           }
         }
+        if constexpr (SelfRegMode > 0) self_val[it] = v;
         if constexpr (FlushMode >= 3) {
           st_vec128_wt(dst_row + c, v);
         } else {
@@ -1297,7 +1400,11 @@ __global__ void __launch_bounds__(BlockThreads, 1)
     }
   }
 
-  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if constexpr (LeaderBar) {
+    barrier_at_start_leader_release<ngpus, FlushMode>(sg, self_sg, rank);
+  } else {
+    barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  }
   if (t >= M) return;
 
   const P* peer_ptrs[ngpus];
@@ -1317,7 +1424,14 @@ __global__ void __launch_bounds__(BlockThreads, 1)
     const int c = c_start + it * BlockThreads + static_cast<int>(threadIdx.x);
     if (c < c_end) {
       P vraw;
-      if constexpr (FlushMode >= 3) {
+      // W6S4_SELF_REG_REDUCE
+      if constexpr (SelfRegMode == 1 && FlushMode >= 3) {
+        vraw = packed_reduce_cv_self_reg<P, ngpus, A>(
+            peer_ptrs, static_cast<int>(row_vec_base + c), rank, self_val[it]);
+      } else if constexpr (SelfRegMode == 2 && FlushMode >= 3) {
+        vraw = packed_reduce_cv_cyclic_self<P, ngpus, A>(
+            peer_ptrs, static_cast<int>(row_vec_base + c), rank, self_val[it]);
+      } else if constexpr (FlushMode >= 3) {
         vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
       } else {
         vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
@@ -1377,9 +1491,9 @@ __global__ void __launch_bounds__(BlockThreads, 1)
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) blk_sq += s_w[w];
     const int sslot = static_cast<int>(slot_id & 3u);
-    const int row_base = sslot * 256 + t * chunks_per_row;
+    const int row_base = sslot * 512 + t * chunks_per_row;
     uint32_t* psq_u32 = mhc_scratch_u32;
-    uint32_t* done_u32 = mhc_scratch_u32 + 1024 + (chunk_mode * 4 + sslot) * 32 + t;
+    uint32_t* done_u32 = mhc_scratch_u32 + 2048 + (chunk_mode * 4 + sslot) * 32 + t;
     st_flag_volatile(&psq_u32[row_base + chunk], __float_as_uint(blk_sq));
     __threadfence();
     const uint32_t my_ticket = atomicAdd(done_u32, 1u) + 1u;
@@ -1410,8 +1524,421 @@ __global__ void __launch_bounds__(BlockThreads, 1)
   }
 }
 
+// Wave 6Q-1a: 256-Byte Coalesced Zero-Incast Single-Kernel 2-Stage (RS+AG) AR + mHC + RMSNorm!
+// Grid: <<<M * 5, 128>>> for hidden=5120 (vec_cols=640, 5 chunks x 128 vecs, 16 vecs/rank/chunk).
+// Phase 2: 8 half-warps read 16 contiguous vec128s (256B coalesced burst!) from peer=(rank+(tid>>4))&7,
+//          store to 2KB smem s_rs[peer][j], sum in EXACT 0..7 order (100% bit-exact!) -> slotB!
+// Phase 3: 8 half-warps read 16 contiguous vec128s (256B coalesced burst!) from owner=(rank+(tid>>4))&7
+//          (4x less MTLink traffic: 429KB vs 1715KB at M=24, ZERO incast!) + mHC + single-kernel RMSNorm!
+template <int FlushMode>
+__global__ void __launch_bounds__(128, 1)
+    w6q_ar_mhc_2stage_1k_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        uint32_t* __restrict__ mhc_scratch_u32,
+        int rank,
+        int M,
+        int hidden,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  constexpr int kChunks = 5;
+  constexpr size_t kSlotBOff = 524288;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + kSlotBOff);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t = static_cast<int>(blockIdx.x) / kChunks;
+  const int chunk = static_cast<int>(blockIdx.x) - t * kChunks;
+  const int vec_cols = hidden >> 3;  // 640
+  const int c_start = chunk * 128;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  // Phase 1: Write local [c_start .. c_start+127] to self_slotA
+  if (t < M) {
+    const int c = c_start + tid;
+    const P* src_row = reinterpret_cast<const P*>(raw_input + static_cast<size_t>(t) * hidden);
+    P v = src_row[c];
+    if (opt_addend != nullptr) {
+      const P bv = reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)[c];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        v.data[i] = downcast_s<nv_bfloat16>(upcast_s(v.data[i]) + upcast_s(bv.data[i]));
+      }
+    }
+    if constexpr (FlushMode >= 3) {
+      st_vec128_wt(self_slotA + row_vec_base + c, v);
+    } else {
+      self_slotA[row_vec_base + c] = v;
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Phase 2: 8 half-warps x 16 contiguous vec128s = 256B coalesced P2P bursts, zero incast!
+  __shared__ P s_rs[8][16];
+  if (t < M) {
+    const int peer = (rank + (tid >> 4)) & 7;
+    const int j = tid & 15;
+    const P* peer_A = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[peer]) + byte_off);
+    const size_t src_idx = row_vec_base + static_cast<size_t>(c_start) +
+                           static_cast<size_t>(rank) * 16 + j;
+    s_rs[peer][j] = (FlushMode >= 3) ? ld_vec128_cv(peer_A + src_idx) : peer_A[src_idx];
+  }
+  __syncthreads();
+  if (t < M && tid < 16) {
+    float sum[8];
+    const P v0 = s_rs[0][tid];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum[i] = upcast_s(v0.data[i]);
+#pragma unroll
+    for (int p = 1; p < 8; ++p) {
+      const P vp = s_rs[p][tid];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sum[i] += upcast_s(vp.data[i]);
+    }
+    P sv;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sv.data[i] = downcast_s<nv_bfloat16>(sum[i]);
+    const size_t dst_b = static_cast<size_t>(t) * 80 + static_cast<size_t>(chunk) * 16 + tid;
+    if constexpr (FlushMode >= 3) {
+      st_vec128_wt(self_slotB + dst_b, sv);
+    } else {
+      self_slotB[dst_b] = sv;
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  // Phase 3: Zero-incast 256B-coalesced AllGather (1 P2P load per thread!) + mHC + Single-Kernel RMSNorm
+  const int owner = (rank + (tid >> 4)) & 7;
+  const int j = tid & 15;
+  const int c = c_start + owner * 16 + j;
+  const P* owner_B = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[owner]) + byte_off + kSlotBOff);
+  const size_t b_idx = static_cast<size_t>(t) * 80 + static_cast<size_t>(chunk) * 16 + j;
+  const P vraw = (FlushMode >= 3) ? ld_vec128_cv(owner_B + b_idx) : owner_B[b_idx];
+
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {h_pre[t * 4 + 0], h_pre[t * 4 + 1], h_pre[t * 4 + 2], h_pre[t * 4 + 3]};
+  const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+  const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+  const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+  const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+  float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    vf[i] = upcast_s(vraw.data[i]);
+    f0[i] = upcast_s(r0.data[i]);
+    f1[i] = upcast_s(r1.data[i]);
+    f2[i] = upcast_s(r2.data[i]);
+    f3[i] = upcast_s(r3.data[i]);
+    acc[i] = 0.0f;
+  }
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const float ps = p[s];
+    const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+    const float aps = ap[s];
+    P oraw;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+          c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+      oraw.data[i] = rv;
+      acc[i] += upcast_s(rv) * aps;
+    }
+    reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+  }
+  float pre_f[8];
+  float sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v = upcast_s(downcast_s<nv_bfloat16>(acc[i]));
+    pre_f[i] = v;
+    sq += v * v;
+  }
+
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  __shared__ float s_w[4];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    const float blk_sq = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    const int sslot = static_cast<int>(slot_id & 3u);
+    const int row_base = sslot * 512 + t * kChunks;
+    uint32_t* psq_u32 = mhc_scratch_u32;
+    uint32_t* done_u32 = mhc_scratch_u32 + 2048 + (2 * 4 + sslot) * 32 + t;
+    st_flag_volatile(&psq_u32[row_base + chunk], __float_as_uint(blk_sq));
+    __threadfence();
+    const uint32_t my_ticket = atomicAdd(done_u32, 1u) + 1u;
+    const uint32_t target = ((my_ticket - 1u) / 5u + 1u) * 5u;
+    while (ld_flag_volatile(done_u32) < target) {}
+    __threadfence();
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+      sum_sq += __uint_as_float(ld_flag_volatile(&psq_u32[row_base + k]));
+    }
+    s_inv = rsqrtf(sum_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+  const P wv = reinterpret_cast<const P*>(norm_w)[c];
+  P ov;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    ov.data[i] = downcast_s<nv_bfloat16>(pre_f[i] * inv * upcast_s(wv.data[i]));
+  }
+  reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+}
+
+// Wave 6Q-1b: 256-Byte Coalesced Zero-Incast Single-Kernel 2-Stage W4A8 Combine + SharedAdd + AR + mHC + RMSNorm!
+template <int FlushMode>
+__global__ void __launch_bounds__(128, 1)
+    w6q_w4a8_combine_ar_mhc_2stage_1k_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,
+        const int64_t* __restrict__ expert_ids,
+        const int32_t* __restrict__ route_rows,
+        const float* __restrict__ route_weights,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        uint32_t* __restrict__ mhc_scratch_u32,
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  constexpr int kChunks = 5;
+  constexpr size_t kSlotBOff = 524288;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + kSlotBOff);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t = static_cast<int>(blockIdx.x) / kChunks;
+  const int chunk = static_cast<int>(blockIdx.x) - t * kChunks;
+  const int vec_cols = hidden >> 3;  // 640
+  const int c_start = chunk * 128;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  // Phase 1: W4A8 combine + optional shared addend -> self_slotA
+  if (t < M) {
+    int64_t e_off[16];
+    float e_wt[16];
+    int n_loc = 0;
+    const int k_lim = topk < 16 ? topk : 16;
+    for (int s = 0; s < k_lim; ++s) {
+      const int route = t * topk + s;
+      const int32_t r = route_rows[route];
+      if (r >= 0) {
+        const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+        e_off[n_loc] = (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(r)) * hidden;
+        e_wt[n_loc] = route_weights[route];
+        ++n_loc;
+      }
+    }
+    const int c = c_start + tid;
+    float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int k = 0; k < n_loc; ++k) {
+      const P ev = reinterpret_cast<const P*>(expert_output + e_off[k])[c];
+      const float w = e_wt[k];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sum[i] += upcast_s(ev.data[i]) * w;
+    }
+    if (opt_addend != nullptr) {
+      const P bv = reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)[c];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sum[i] += upcast_s(bv.data[i]);
+    }
+    P v;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v.data[i] = downcast_s<nv_bfloat16>(sum[i]);
+    if constexpr (FlushMode >= 3) {
+      st_vec128_wt(self_slotA + row_vec_base + c, v);
+    } else {
+      self_slotA[row_vec_base + c] = v;
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Phase 2: 8 half-warps x 16 contiguous vec128s = 256B coalesced P2P bursts, zero incast!
+  __shared__ P s_rs[8][16];
+  if (t < M) {
+    const int peer = (rank + (tid >> 4)) & 7;
+    const int j = tid & 15;
+    const P* peer_A = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[peer]) + byte_off);
+    const size_t src_idx = row_vec_base + static_cast<size_t>(c_start) +
+                           static_cast<size_t>(rank) * 16 + j;
+    s_rs[peer][j] = (FlushMode >= 3) ? ld_vec128_cv(peer_A + src_idx) : peer_A[src_idx];
+  }
+  __syncthreads();
+  if (t < M && tid < 16) {
+    float sum[8];
+    const P v0 = s_rs[0][tid];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum[i] = upcast_s(v0.data[i]);
+#pragma unroll
+    for (int p = 1; p < 8; ++p) {
+      const P vp = s_rs[p][tid];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sum[i] += upcast_s(vp.data[i]);
+    }
+    P sv;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sv.data[i] = downcast_s<nv_bfloat16>(sum[i]);
+    const size_t dst_b = static_cast<size_t>(t) * 80 + static_cast<size_t>(chunk) * 16 + tid;
+    if constexpr (FlushMode >= 3) {
+      st_vec128_wt(self_slotB + dst_b, sv);
+    } else {
+      self_slotB[dst_b] = sv;
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  // Phase 3: Zero-incast 256B-coalesced AllGather + mHC + Single-Kernel RMSNorm
+  const int owner = (rank + (tid >> 4)) & 7;
+  const int j = tid & 15;
+  const int c = c_start + owner * 16 + j;
+  const P* owner_B = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[owner]) + byte_off + kSlotBOff);
+  const size_t b_idx = static_cast<size_t>(t) * 80 + static_cast<size_t>(chunk) * 16 + j;
+  const P vraw = (FlushMode >= 3) ? ld_vec128_cv(owner_B + b_idx) : owner_B[b_idx];
+
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {h_pre[t * 4 + 0], h_pre[t * 4 + 1], h_pre[t * 4 + 2], h_pre[t * 4 + 3]};
+  const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+  const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+  const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+  const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+  float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    vf[i] = upcast_s(vraw.data[i]);
+    f0[i] = upcast_s(r0.data[i]);
+    f1[i] = upcast_s(r1.data[i]);
+    f2[i] = upcast_s(r2.data[i]);
+    f3[i] = upcast_s(r3.data[i]);
+    acc[i] = 0.0f;
+  }
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const float ps = p[s];
+    const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+    const float aps = ap[s];
+    P oraw;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+          c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+      oraw.data[i] = rv;
+      acc[i] += upcast_s(rv) * aps;
+    }
+    reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+  }
+  float pre_f[8];
+  float sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v = upcast_s(downcast_s<nv_bfloat16>(acc[i]));
+    pre_f[i] = v;
+    sq += v * v;
+  }
+
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  __shared__ float s_w[4];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    const float blk_sq = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    const int sslot = static_cast<int>(slot_id & 3u);
+    const int row_base = sslot * 512 + t * kChunks;
+    uint32_t* psq_u32 = mhc_scratch_u32;
+    uint32_t* done_u32 = mhc_scratch_u32 + 2048 + (2 * 4 + sslot) * 32 + t;
+    st_flag_volatile(&psq_u32[row_base + chunk], __float_as_uint(blk_sq));
+    __threadfence();
+    const uint32_t my_ticket = atomicAdd(done_u32, 1u) + 1u;
+    const uint32_t target = ((my_ticket - 1u) / 5u + 1u) * 5u;
+    while (ld_flag_volatile(done_u32) < target) {}
+    __threadfence();
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+      sum_sq += __uint_as_float(ld_flag_volatile(&psq_u32[row_base + k]));
+    }
+    s_inv = rsqrtf(sum_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+  const P wv = reinterpret_cast<const P*>(norm_w)[c];
+  P ov;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    ov.data[i] = downcast_s<nv_bfloat16>(pre_f[i] * inv * upcast_s(wv.data[i]));
+  }
+  reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+}
+
 // W6H-2b: Single-Kernel 1-Wave (<=60 blocks) 1-Barrier W4A8 Combine + SharedAdd + AR + mHC + In-Register RMSNorm!
-template <int ngpus, int FlushMode, int BlockThreads, int MaxIter>
+template <int ngpus, int FlushMode, int BlockThreads, int MaxIter, int SelfRegMode = 0, bool LeaderBar = false>
 __global__ void __launch_bounds__(BlockThreads, 1)
     cross_device_w4a8_combine_ar_mhc_split_single_1barrier(
         RankData* _dp,
@@ -1457,6 +1984,7 @@ __global__ void __launch_bounds__(BlockThreads, 1)
   const int c_start = chunk * cols_per_chunk;
   const int c_end = c_start + cols_per_chunk;
   const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+  P self_val[MaxIter];
 
   if (t < M) {
     int64_t e_off[16];
@@ -1504,6 +2032,7 @@ __global__ void __launch_bounds__(BlockThreads, 1)
             out_v.data[i] = downcast_s<nv_bfloat16>(acc[i]);
           }
         }
+        if constexpr (SelfRegMode > 0) self_val[it] = out_v;
         if constexpr (FlushMode >= 3) {
           st_vec128_wt(dst_row + c, out_v);
         } else {
@@ -1513,7 +2042,11 @@ __global__ void __launch_bounds__(BlockThreads, 1)
     }
   }
 
-  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if constexpr (LeaderBar) {
+    barrier_at_start_leader_release<ngpus, FlushMode>(sg, self_sg, rank);
+  } else {
+    barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  }
   if (t >= M) return;
 
   const P* peer_ptrs[ngpus];
@@ -1533,7 +2066,14 @@ __global__ void __launch_bounds__(BlockThreads, 1)
     const int c = c_start + it * BlockThreads + static_cast<int>(threadIdx.x);
     if (c < c_end) {
       P vraw;
-      if constexpr (FlushMode >= 3) {
+      // W6S4_SELF_REG_REDUCE
+      if constexpr (SelfRegMode == 1 && FlushMode >= 3) {
+        vraw = packed_reduce_cv_self_reg<P, ngpus, A>(
+            peer_ptrs, static_cast<int>(row_vec_base + c), rank, self_val[it]);
+      } else if constexpr (SelfRegMode == 2 && FlushMode >= 3) {
+        vraw = packed_reduce_cv_cyclic_self<P, ngpus, A>(
+            peer_ptrs, static_cast<int>(row_vec_base + c), rank, self_val[it]);
+      } else if constexpr (FlushMode >= 3) {
         vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
       } else {
         vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
@@ -1593,9 +2133,9 @@ __global__ void __launch_bounds__(BlockThreads, 1)
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) blk_sq += s_w[w];
     const int sslot = static_cast<int>(slot_id & 3u);
-    const int row_base = sslot * 256 + t * chunks_per_row;
+    const int row_base = sslot * 512 + t * chunks_per_row;
     uint32_t* psq_u32 = mhc_scratch_u32;
-    uint32_t* done_u32 = mhc_scratch_u32 + 1024 + (chunk_mode * 4 + sslot) * 32 + t;
+    uint32_t* done_u32 = mhc_scratch_u32 + 2048 + (chunk_mode * 4 + sslot) * 32 + t;
     st_flag_volatile(&psq_u32[row_base + chunk], __float_as_uint(blk_sq));
     __threadfence();
     const uint32_t my_ticket = atomicAdd(done_u32, 1u) + 1u;
@@ -2560,9 +3100,9 @@ class CustomAllreduce {
     for (int i = 0; i < world_size_; i++) {
       sg_.signals[i] = signals[i];
     }
-    // W6H-2: 2048 u32s = [0..1023] 4 slots x 256 psq + [1024..1407] 3 modes x 4 slots x 32 done_cnt
-    CUDACHECK(cudaMalloc(&mhc_psq_, 2048 * sizeof(float)));
-    CUDACHECK(cudaMemset(mhc_psq_, 0, 2048 * sizeof(float)));
+    // W6K-1: 4096 u32s = [0..2047] 4 slots x 512 psq (supports up to 24*20=480 chunks!) + [2048..2431] done_cnt
+    CUDACHECK(cudaMalloc(&mhc_psq_, 4096 * sizeof(float)));
+    CUDACHECK(cudaMemset(mhc_psq_, 0, 4096 * sizeof(float)));
   }
 
   char* open_ipc_handle(const void* ipc_handle) {
@@ -3076,6 +3616,27 @@ class CustomAllreduce {
       const char* e = std::getenv("XLLM_DSV41_W5R_SINGLE_KERNEL_AR_MHC");
       return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
+    static const int w6q_2s1k_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6Q_AR_2STAGE_1K_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    if (w6q_2s1k_min_m > 0 && do_norm && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w6q_2s1k_min_m && M <= 30 && hidden == 5120 &&
+        slot_stride_bytes >= 1048576) {
+      static const int w6q_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 5;
+      }();
+      uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
+      dispatch_flush_mode(w6q_fm, [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        w6q_ar_mhc_2stage_1k_kernel<kFM><<<M * 5, 128, 0, stream>>>(
+            ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+            norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+      });
+      return;
+    }
     static const int w6g_2s_min_m = []() {
       const char* e = std::getenv("XLLM_DSV41_W6G_AR_MHC_2STAGE_MIN_M");
       return (e && e[0]) ? std::atoi(e) : 16;
@@ -3151,40 +3712,82 @@ class CustomAllreduce {
           return (e && e[0]) ? std::atoi(e) : 2;
         }();
         uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
-        auto launch_v2 = [&](auto fm_tag) {
+        static const int w6s_ar_self_reg_mode = []() {
+          const char* e = std::getenv("XLLM_DSV41_W6S_AR_SELF_REG_MODE");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const bool w6n_ar_leader = []() {
+          const char* e = std::getenv("XLLM_DSV41_W6N_AR_LEADER_BARRIER");
+          return (e && e[0] && e[0] != '0');
+        }();
+        auto launch_v2_impl = [&](auto fm_tag, auto srm_tag, auto ldr_tag) {
           constexpr int kFM = decltype(fm_tag)::value;
+          constexpr int kCyc = decltype(srm_tag)::value;
+          constexpr bool kLdr = decltype(ldr_tag)::value;
           if (M <= 6) {
-            cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 64, 1><<<M * 10, 64, 0, stream>>>(
+            cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 64, 1, kCyc, kLdr><<<M * 10, 64, 0, stream>>>(
                 ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
                 norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 10, 0, eps,
                 base_slot_bytes, slot_stride_bytes, slot_id);
           } else if (M <= 12) {
-            cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 128, 1><<<M * 5, 128, 0, stream>>>(
-                ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
-                norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 5, 1, eps,
-                base_slot_bytes, slot_stride_bytes, slot_id);
+            static const bool w6k_m12_ch10 = []() {
+              const char* e = std::getenv("XLLM_DSV41_W6K_M12_CHUNKS10");
+              return (e && e[0] && e[0] != '0');
+            }();
+            if (w6k_m12_ch10) {
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 64, 1, kCyc, kLdr><<<M * 10, 64, 0, stream>>>(
+                  ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                  norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 10, 1, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            } else {
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 128, 1, kCyc, kLdr><<<M * 5, 128, 0, stream>>>(
+                  ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                  norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 5, 1, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            }
           } else {
-            // W6I-3: MaxIter=1 for M=13..24! mode 0=48blk x 320th (1 wave!), 1=96blk x 160th, 2=120blk x 128th
             static const int w6i_m24_mode = []() {
               const char* e = std::getenv("XLLM_DSV41_W6I_M24_AR_MODE");
-              return (e && e[0]) ? std::atoi(e) : 0;
+              return (e && e[0]) ? std::atoi(e) : 2;
             }();
             if (w6i_m24_mode == 1) {
-              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 160, 1><<<M * 4, 160, 0, stream>>>(
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 160, 1, kCyc, false><<<M * 4, 160, 0, stream>>>(
                   ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
                   norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 4, 2, eps,
                   base_slot_bytes, slot_stride_bytes, slot_id);
             } else if (w6i_m24_mode == 2) {
-              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 128, 1><<<M * 5, 128, 0, stream>>>(
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 128, 1, kCyc, kLdr><<<M * 5, 128, 0, stream>>>(
                   ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
                   norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 5, 2, eps,
                   base_slot_bytes, slot_stride_bytes, slot_id);
+            } else if (w6i_m24_mode == 3) {
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 64, 1, kCyc, false><<<M * 10, 64, 0, stream>>>(
+                  ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                  norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 10, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            } else if (w6i_m24_mode == 4) {
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 32, 1, kCyc, false><<<M * 20, 32, 0, stream>>>(
+                  ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                  norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 20, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
             } else {
-              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 320, 1><<<M * 2, 320, 0, stream>>>(
+              cross_device_ar_mhc_post_split_single_1barrier_v2<8, kFM, 320, 1, kCyc, kLdr><<<M * 2, 320, 0, stream>>>(
                   ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
                   norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, 2, 2, eps,
                   base_slot_bytes, slot_stride_bytes, slot_id);
             }
+          }
+        };
+        // W6S4_LAUNCH_ATTN_V2
+        auto launch_v2 = [&](auto fm_tag) {
+          if (w6s_ar_self_reg_mode == 1) {
+            launch_v2_impl(fm_tag, std::integral_constant<int, 1>{}, std::integral_constant<bool, false>{});
+          } else if (w6s_ar_self_reg_mode == 2) {
+            launch_v2_impl(fm_tag, std::integral_constant<int, 2>{}, std::integral_constant<bool, false>{});
+          } else if (w6n_ar_leader) {
+            launch_v2_impl(fm_tag, std::integral_constant<int, 0>{}, std::integral_constant<bool, true>{});
+          } else {
+            launch_v2_impl(fm_tag, std::integral_constant<int, 0>{}, std::integral_constant<bool, false>{});
           }
         };
         if (w6h_fm == 0) launch_v2(std::integral_constant<int, 0>{});
@@ -3421,6 +4024,46 @@ class CustomAllreduce {
     }
   }
 
+
+  // Wave 6O-1: Host launcher for 2-GPU Pairwise (rank, rank^1) IPC AR + Residual + Optional Bias
+  void pair_allreduce_add_bf16(cudaStream_t stream,
+                               const nv_bfloat16* raw_input,
+                               const nv_bfloat16* residual,
+                               const nv_bfloat16* opt_bias,
+                               nv_bfloat16* out,
+                               int rows,
+                               int cols,
+                               void* registered_base,
+                               size_t registered_bytes) {
+    if ((cols % 8) != 0) {
+      throw std::runtime_error("pair_allreduce_add_bf16 requires cols % 8 == 0");
+    }
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) {
+      throw std::runtime_error("pair_allreduce_add_bf16 requires registered IPC buffer");
+    }
+    const size_t flag_off = (registered_bytes / 2) - 4096;
+    const size_t payload_bytes = static_cast<size_t>(rows) * cols * sizeof(nv_bfloat16);
+    if (payload_bytes > flag_off) {
+      throw std::runtime_error("pair_allreduce_add_bf16 payload exceeds lower 4MB IPC half");
+    }
+    RankData* ptrs = reg_it->second;
+    const int num_vecs = static_cast<int>((static_cast<int64_t>(rows) * cols) / 8);
+    const int vec_cols = cols / 8;
+    const int fm = get_custom_flush_mode();
+    auto launch = [&](auto fm_tag) {
+      constexpr int kFM = decltype(fm_tag)::value;
+      cross_device_pair_ar_add_bf16<kFM><<<60, 256, 0, stream>>>(
+          ptrs, raw_input, residual, opt_bias, out, rank_, num_vecs, vec_cols, flag_off);
+    };
+    if (fm == 0) launch(std::integral_constant<int, 0>{});
+    else if (fm == 1) launch(std::integral_constant<int, 1>{});
+    else if (fm == 3) launch(std::integral_constant<int, 3>{});
+    else if (fm == 4) launch(std::integral_constant<int, 4>{});
+    else if (fm == 5) launch(std::integral_constant<int, 5>{});
+    else launch(std::integral_constant<int, 2>{});
+  }
+
   // Wave 5G-2B: Host launcher for fused 1-barrier AllGather + TP Argmax Pack
   void allgather_argmax_1barrier(
       cudaStream_t stream,
@@ -3495,6 +4138,28 @@ class CustomAllreduce {
       return e == nullptr || !(e[0] == '0' && e[1] == '\0');
     }();
     const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
+    static const int w6q_w4_2s1k_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6Q_AR_2STAGE_1K_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    if (w6q_w4_2s1k_min_m > 0 && do_norm && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w6q_w4_2s1k_min_m && M <= 30 && hidden == 5120 &&
+        slot_stride_bytes >= 1048576) {
+      static const int w6q_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 5;
+      }();
+      uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
+      dispatch_flush_mode(w6q_fm, [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        w6q_w4a8_combine_ar_mhc_2stage_1k_kernel<kFM><<<M * 5, 128, 0, stream>>>(
+            ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+            opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+            rank_, M, hidden, topk, first_expert, capacity, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+      });
+      return;
+    }
     static const int w6g_w4_2s_min_m = []() {
       const char* e = std::getenv("XLLM_DSV41_W6G_AR_MHC_2STAGE_MIN_M");
       return (e && e[0]) ? std::atoi(e) : 16;
@@ -3576,45 +4241,90 @@ class CustomAllreduce {
           return (e && e[0]) ? std::atoi(e) : 2;
         }();
         uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
-        auto launch_w4v2 = [&](auto fm_tag) {
+        static const int w6s_w4_self_reg_mode = []() {
+          const char* e = std::getenv("XLLM_DSV41_W6S_AR_SELF_REG_MODE");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const bool w6n_w4_ar_leader = []() {
+          const char* e = std::getenv("XLLM_DSV41_W6N_AR_LEADER_BARRIER");
+          return (e && e[0] && e[0] != '0');
+        }();
+        auto launch_w4v2_impl = [&](auto fm_tag, auto srm_tag, auto ldr_tag) {
           constexpr int kFM = decltype(fm_tag)::value;
+          constexpr int kCyc = decltype(srm_tag)::value;
+          constexpr bool kLdr = decltype(ldr_tag)::value;
           if (M <= 6) {
-            cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 64, 1><<<M * 10, 64, 0, stream>>>(
+            cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 64, 1, kCyc, kLdr><<<M * 10, 64, 0, stream>>>(
                 ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
                 opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
                 rank_, M, hidden, topk, first_expert, capacity, 10, 0, eps,
                 base_slot_bytes, slot_stride_bytes, slot_id);
           } else if (M <= 12) {
-            cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 128, 1><<<M * 5, 128, 0, stream>>>(
-                ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
-                opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
-                rank_, M, hidden, topk, first_expert, capacity, 5, 1, eps,
-                base_slot_bytes, slot_stride_bytes, slot_id);
+            static const bool w6k_w4_m12_ch10 = []() {
+              const char* e = std::getenv("XLLM_DSV41_W6K_M12_CHUNKS10");
+              return (e && e[0] && e[0] != '0');
+            }();
+            if (w6k_w4_m12_ch10) {
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 64, 1, kCyc, kLdr><<<M * 10, 64, 0, stream>>>(
+                  ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                  opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                  rank_, M, hidden, topk, first_expert, capacity, 10, 1, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            } else {
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 128, 1, kCyc, kLdr><<<M * 5, 128, 0, stream>>>(
+                  ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                  opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                  rank_, M, hidden, topk, first_expert, capacity, 5, 1, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            }
           } else {
-            // W6I-3: MaxIter=1 W4A8 combine + AR + mHC for M=13..24!
             static const int w6i_w4_m24_mode = []() {
               const char* e = std::getenv("XLLM_DSV41_W6I_M24_AR_MODE");
-              return (e && e[0]) ? std::atoi(e) : 0;
+              return (e && e[0]) ? std::atoi(e) : 2;
             }();
             if (w6i_w4_m24_mode == 1) {
-              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 160, 1><<<M * 4, 160, 0, stream>>>(
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 160, 1, kCyc, false><<<M * 4, 160, 0, stream>>>(
                   ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
                   opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
                   rank_, M, hidden, topk, first_expert, capacity, 4, 2, eps,
                   base_slot_bytes, slot_stride_bytes, slot_id);
             } else if (w6i_w4_m24_mode == 2) {
-              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 128, 1><<<M * 5, 128, 0, stream>>>(
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 128, 1, kCyc, kLdr><<<M * 5, 128, 0, stream>>>(
                   ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
                   opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
                   rank_, M, hidden, topk, first_expert, capacity, 5, 2, eps,
                   base_slot_bytes, slot_stride_bytes, slot_id);
+            } else if (w6i_w4_m24_mode == 3) {
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 64, 1, kCyc, false><<<M * 10, 64, 0, stream>>>(
+                  ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                  opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                  rank_, M, hidden, topk, first_expert, capacity, 10, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            } else if (w6i_w4_m24_mode == 4) {
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 32, 1, kCyc, false><<<M * 20, 32, 0, stream>>>(
+                  ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                  opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
+                  rank_, M, hidden, topk, first_expert, capacity, 20, 2, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
             } else {
-              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 320, 1><<<M * 2, 320, 0, stream>>>(
+              cross_device_w4a8_combine_ar_mhc_split_single_1barrier<8, kFM, 320, 1, kCyc, kLdr><<<M * 2, 320, 0, stream>>>(
                   ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
                   opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out, sc_u32,
                   rank_, M, hidden, topk, first_expert, capacity, 2, 2, eps,
                   base_slot_bytes, slot_stride_bytes, slot_id);
             }
+          }
+        };
+        // W6S4_LAUNCH_W4_V2
+        auto launch_w4v2 = [&](auto fm_tag) {
+          if (w6s_w4_self_reg_mode == 1) {
+            launch_w4v2_impl(fm_tag, std::integral_constant<int, 1>{}, std::integral_constant<bool, false>{});
+          } else if (w6s_w4_self_reg_mode == 2) {
+            launch_w4v2_impl(fm_tag, std::integral_constant<int, 2>{}, std::integral_constant<bool, false>{});
+          } else if (w6n_w4_ar_leader) {
+            launch_w4v2_impl(fm_tag, std::integral_constant<int, 0>{}, std::integral_constant<bool, true>{});
+          } else {
+            launch_w4v2_impl(fm_tag, std::integral_constant<int, 0>{}, std::integral_constant<bool, false>{});
           }
         };
         if (w6h_w4_fm == 0) launch_w4v2(std::integral_constant<int, 0>{});
@@ -3625,9 +4335,13 @@ class CustomAllreduce {
         else launch_w4v2(std::integral_constant<int, 2>{});
         return;
       }
-      // For L39 (do_norm==false) or fallback, also prefer 1-wave chunks when w6h_w4_single is ON
+      // For L39 (do_norm==false) or fallback, also match M24_AR_MODE chunking
+      static const int w6k_l39_m24_mode = []() {
+        const char* e = std::getenv("XLLM_DSV41_W6I_M24_AR_MODE");
+        return (e && e[0]) ? std::atoi(e) : 2;
+      }();
       const int kChunks = (w6h_w4_single && world_size_ == 8 && hidden == 5120 && M <= 24)
-                              ? (M <= 6 ? 10 : (M <= 12 ? 5 : 2))
+                              ? (M <= 6 ? 10 : (M <= 12 ? 5 : (w6k_l39_m24_mode >= 3 ? 10 : (w6k_l39_m24_mode == 2 ? 5 : 2))))
                               : w6g_w4_chunks;
       const int sblocks = M * kChunks;
       const int do_norm_i = do_norm ? 1 : 0;

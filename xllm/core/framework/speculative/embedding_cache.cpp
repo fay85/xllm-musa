@@ -107,8 +107,14 @@ void EmbeddingCache::write_prefill_target_context(
     state.all_draft_accepted = false;
     state.token_id = static_cast<int32_t>(token);
     state.position_offset = 0;
-    state.embedding = clone_contiguous_detached_tensor(
-        target_embeddings.select(/*dim=*/0, i));
+    static const bool w6t_skip_emb_clone_pf = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6T_SKIP_UNUSED_EMB_CACHE");
+      return (e != nullptr && e[0] == '1');
+    }();
+    if (!(w6t_skip_emb_clone_pf && !retain_replay_span_)) {
+      state.embedding = clone_contiguous_detached_tensor(
+          target_embeddings.select(/*dim=*/0, i));
+    }
     if (retain_replay_span_) {
       state.replay_token_ids = {state.token_id};
       state.replay_embeddings = state.embedding.unsqueeze(0);
@@ -222,7 +228,17 @@ void EmbeddingCache::write_target_context(
     state.position_offset = last_idx;
     state.correction_token_id = correction_token;
     state.correction_position_offset = correction_offset;
-    if (retain_replay_span_) {
+    static const bool w6t_skip_emb_clone = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6T_SKIP_UNUSED_EMB_CACHE");
+      return (e != nullptr && e[0] == '1');
+    }();
+    if (w6t_skip_emb_clone && !retain_replay_span_) {
+      if (last_idx > 0) {
+        state.prev_token_id =
+            static_cast<int32_t>(accepted_tokens_data[row_offset + last_idx - 1]);
+      }
+      LOG_FIRST_N(INFO, 2) << "V41_W6T_SKIP_EMB_CACHE_CLONE_ACTIVE n=" << num_ids;
+    } else if (retain_replay_span_) {
       state.replay_token_ids.assign(
           accepted_tokens_data + row_offset,
           accepted_tokens_data + row_offset + accepted_len);
@@ -280,11 +296,17 @@ std::vector<EmbeddingCache::DecodeState> EmbeddingCache::read_decode_states(
       state.all_draft_accepted = false;
     } else {
       CHECK_GE(state.token_id, 0) << "decode entry missing target token id";
-      CHECK(state.embedding.defined())
-          << "decode entry missing target embedding";
-      if (state.prev_token_id >= 0) {
-        CHECK(state.prev_embedding.defined())
-            << "decode entry missing previous target embedding";
+      static const bool w6t_skip_emb_clone_rd = []() {
+        const char* e = std::getenv("XLLM_DSV41_W6T_SKIP_UNUSED_EMB_CACHE");
+        return (e != nullptr && e[0] == '1');
+      }();
+      if (!(w6t_skip_emb_clone_rd && !retain_replay_span_)) {
+        CHECK(state.embedding.defined())
+            << "decode entry missing target embedding";
+        if (state.prev_token_id >= 0) {
+          CHECK(state.prev_embedding.defined())
+              << "decode entry missing previous target embedding";
+        }
       }
     }
     states.emplace_back(std::move(state));

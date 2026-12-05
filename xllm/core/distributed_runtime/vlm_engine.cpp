@@ -510,9 +510,20 @@ ForwardOutput VLMEngine::step(std::vector<Batch>& batch) {
   // scheduler's sequences or replace its output targets.
   // Containers and block references are copied; Sequence pointers and tensor
   // storage remain shared, with sequence mutations deferred until commit.
+  static const bool w6k_eng_prof = []() {
+    const char* e = std::getenv("XLLM_VLM_SCHED_PROF");
+    return (e && e[0] && e[0] != '0');
+  }();
+  static int64_t eng_prof_cnt = 0;
+  const auto et0 = w6k_eng_prof ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
   auto candidate_batch = batch;
   auto prepared_inputs = prepare_inputs(candidate_batch);
+  const auto et1 = w6k_eng_prof ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
   const auto sizes = forward_input_sizes(prepared_inputs);
+  const auto et2 = w6k_eng_prof ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
   bool fits = true;
   for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
     if (sizes[dp_rank] <= limits[dp_rank]) {
@@ -528,6 +539,20 @@ ForwardOutput VLMEngine::step(std::vector<Batch>& batch) {
   if (fits) {
     batch = std::move(candidate_batch);
     execute_batch(batch, std::move(prepared_inputs));
+    if (w6k_eng_prof) {
+      const auto et3 = std::chrono::steady_clock::now();
+      if (++eng_prof_cnt <= 400 || (eng_prof_cnt % 20 == 0)) {
+        const auto prep_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(et1 - et0).count();
+        const auto sizes_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(et2 - et1).count();
+        const auto exec_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(et3 - et2).count();
+        LOG(INFO) << "[VLM_ENG_PROF] cnt=" << eng_prof_cnt
+                  << " prep_us=" << prep_us << " sizes_us=" << sizes_us
+                  << " exec_us=" << exec_us;
+      }
+    }
     COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
     return {};
   }
@@ -669,12 +694,20 @@ void VLMEngine::execute_batch(
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(worker_clients_num_);
 
-  // update dp related global parameters and then execute model
+  // Wave 6M-2: Under SHM, only the local driver rank (worker_rank % dp_local_size_ == 0)
+  // serializes input into SHM; non-driver ranks ignore `input` in ShmChannel!
+  static const bool w6m_skip_nd_copy = []() {
+    const char* e = std::getenv("XLLM_VLM_SKIP_NONDRIVER_INPUT_COPY");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  static const ForwardInput kEmptyShmInput;
+  const bool use_shm_fast = w6m_skip_nd_copy && options_.enable_shm();
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
        ++worker_rank) {
     int32_t dp_rank = worker_rank / dp_local_size_;
+    const bool is_local_driver = (worker_rank % dp_local_size_) == 0;
     futures.emplace_back(worker_clients_[worker_rank]->step_remote_async(
-        forward_inputs[dp_rank]));
+        (use_shm_fast && !is_local_driver) ? kEmptyShmInput : forward_inputs[dp_rank]));
   }
 
   // wait for the all future to complete
