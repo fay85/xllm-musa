@@ -4775,13 +4775,26 @@ std::pair<torch::Tensor, torch::Tensor> v13_compressor_kv_gate_fp32(
   torch::Tensor out_val = torch::empty({M, N}, opts);
   torch::Tensor out_sc = torch::empty({M, N}, opts);
   if (M == 0) return {out_val, out_sc};
-  const dim3 c_grid(static_cast<uint32_t>(N),
-                    static_cast<uint32_t>((M + 5) / 6), 1);
-  w5o_compressor_kv_gate_fp32_kernel<6><<<c_grid, 256, 0, current_musa_stream(xc.device())>>>(
-      reinterpret_cast<const uint16_t*>(xc.data_ptr<c10::BFloat16>()),
-      wkc.data_ptr<float>(), wgc.data_ptr<float>(),
-      out_val.data_ptr<float>(), out_sc.data_ptr<float>(),
-      M, N, K);
+  const auto c_stream = current_musa_stream(xc.device());
+  const auto* x_u16 = reinterpret_cast<const uint16_t*>(xc.data_ptr<c10::BFloat16>());
+  if (M <= 6) {
+    w5o_compressor_kv_gate_fp32_kernel<6><<<static_cast<uint32_t>(N), 256, 0, c_stream>>>(
+        x_u16, wkc.data_ptr<float>(), wgc.data_ptr<float>(),
+        out_val.data_ptr<float>(), out_sc.data_ptr<float>(), M, N, K);
+  } else if (M <= 12) {
+    w5o_compressor_kv_gate_fp32_kernel<12><<<static_cast<uint32_t>(N), 256, 0, c_stream>>>(
+        x_u16, wkc.data_ptr<float>(), wgc.data_ptr<float>(),
+        out_val.data_ptr<float>(), out_sc.data_ptr<float>(), M, N, K);
+  } else if (M <= 24) {
+    w5o_compressor_kv_gate_fp32_kernel<24><<<static_cast<uint32_t>(N), 256, 0, c_stream>>>(
+        x_u16, wkc.data_ptr<float>(), wgc.data_ptr<float>(),
+        out_val.data_ptr<float>(), out_sc.data_ptr<float>(), M, N, K);
+  } else {
+    const dim3 c_grid(static_cast<uint32_t>(N), static_cast<uint32_t>((M + 11) / 12), 1);
+    w5o_compressor_kv_gate_fp32_kernel<12><<<c_grid, 256, 0, c_stream>>>(
+        x_u16, wkc.data_ptr<float>(), wgc.data_ptr<float>(),
+        out_val.data_ptr<float>(), out_sc.data_ptr<float>(), M, N, K);
+  }
   check_musa_kernel_launch("w5o_compressor_kv_gate_fp32");
   return {std::move(out_val), std::move(out_sc)};
 }
@@ -6428,6 +6441,19 @@ w5x_wmma_mhc_meta_1kernel(const __mt_bfloat16* __restrict__ X,
   const int32_t lane = threadIdx.x & 31;
   const int32_t warp = threadIdx.x >> 5;
   const int32_t sk = static_cast<int32_t>(blockIdx.x);
+  const int32_t tile_y = static_cast<int32_t>(blockIdx.y);
+  const int32_t m0 = tile_y * 8;
+  if (m0 >= M) return;
+  const int32_t M_tile = min(8, M - m0);
+  X += static_cast<int64_t>(m0) * K;
+  pre += static_cast<int64_t>(m0) * 4;
+  post += static_cast<int64_t>(m0) * 4;
+  comb += static_cast<int64_t>(m0) * 16;
+  partial += static_cast<int64_t>(tile_y) * 64 * 8 * 24;
+  sq_out += static_cast<int64_t>(tile_y) * 64 * 8;
+  done_cnt += tile_y;
+  M = M_tile;
+
   const int32_t quad = lane & 3;
   const int32_t frag_row = lane >> 2;
   const int32_t acc_row = lane >> 3;
@@ -6638,9 +6664,9 @@ W5xMhc1kSlot& get_w5x_mhc_1k_slot(const torch::Device& dev) {
   if (!s.partial.defined()) {
     const auto f32 = torch::TensorOptions().device(dev).dtype(torch::kFloat32);
     const auto i32 = torch::TensorOptions().device(dev).dtype(torch::kInt32);
-    s.partial = torch::empty({64 * 8 * 24}, f32);
-    s.sq = torch::empty({64 * 8}, f32);
-    s.done_cnt = torch::zeros({1}, i32);
+    s.partial = torch::empty({4 * 64 * 8 * 24}, f32);
+    s.sq = torch::empty({4 * 64 * 8}, f32);
+    s.done_cnt = torch::zeros({4}, i32);
   }
   return s;
 }
@@ -6674,9 +6700,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_w5v_wmma_mhc_prenorm
     const char* e = std::getenv("XLLM_DSV41_W5X_WMMA_MHC_1KERNEL");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
   }();
-  if (w5x_1k && rows <= 8) {
+  if (w5x_1k && rows <= 32) {
     auto& slot = get_w5x_mhc_1k_slot(xc.device());
-    w5x_wmma_mhc_meta_1kernel<8><<<static_cast<uint32_t>(eff_splits), 256, 0, stream>>>(
+    const dim3 g1k(static_cast<uint32_t>(eff_splits),
+                   static_cast<uint32_t>((rows + 7) / 8), 1);
+    w5x_wmma_mhc_meta_1kernel<8><<<g1k, 256, 0, stream>>>(
         reinterpret_cast<const __mt_bfloat16*>(xc.data_ptr<c10::BFloat16>()),
         reinterpret_cast<const __mt_bfloat16*>(wc.data_ptr<c10::BFloat16>()),
         slot.partial.data_ptr<float>(),

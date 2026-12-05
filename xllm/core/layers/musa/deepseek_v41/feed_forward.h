@@ -797,7 +797,7 @@ class DeepseekV41Gate final {
         util::get_bool_env("XLLM_DSV41_W5T_FAST_GATE_GEMV", false) ||
         util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
     static const int64_t w6f_gate_max_rows =
-        util::get_int_env("XLLM_DSV41_W6F_FAST_GATE_MAX_ROWS", 24);
+        util::get_int_env("XLLM_DSV41_W6F_FAST_GATE_MAX_ROWS", 6);
     if (w5p_gate && weight_bf16_.defined() &&
         input.scalar_type() == torch::kBFloat16 &&
         input.size(0) > 0 && input.size(0) <= w6f_gate_max_rows &&

@@ -1221,6 +1221,441 @@ __global__ void __launch_bounds__(64)
   }
 }
 
+
+// Wave 6G-1a: 2-Stage (ReduceScatter + AllGather) Fused AR + mHC Post-Combine + Pre-Mix
+// Cuts MTLink peer reads by 4.0x at M=16..32 (1.72MB -> 430KB at M=24)!
+// Uses 4 chunks/row (M*4 blocks, 64 threads/block), slotA=[0..512KB), slotB=[512KB..1MB).
+template <int ngpus, int FlushMode = 2, bool LeaderBarrier = false>
+__global__ void __launch_bounds__(64)
+    cross_device_ar_mhc_post_2stage_split_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ pre_bf16_out,
+        float* __restrict__ partial_sq_out,
+        int rank,
+        int M,
+        int hidden,
+        int do_norm_flag,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  static_assert(ngpus == 8, "2-stage fused AR+mHC currently requires ngpus == 8");
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  constexpr int kChunks = 4;
+  constexpr size_t kSlotBOff = 524288;  // 512 KB inside 1 MB slot_stride_bytes
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + kSlotBOff);
+
+  const int vec_cols = hidden >> 3;          // 640 for hidden=5120
+  const int shard_cols = vec_cols >> 3;      // 80 per rank
+  const int cols_per_chunk = vec_cols >> 2;  // 160 per chunk (2 rank shards)
+  const int rs_cols = shard_cols >> 2;       // 20 per chunk in ReduceScatter
+  const int t = static_cast<int>(blockIdx.x) >> 2;
+  const int chunk = static_cast<int>(blockIdx.x) & 3;
+  const int c_start = chunk * cols_per_chunk;
+  const int c_end = c_start + cols_per_chunk;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  // Phase 1: Write local [c_start, c_end) into self_slotA
+  if (t < M) {
+    const P* src_row = reinterpret_cast<const P*>(
+        raw_input + static_cast<size_t>(t) * hidden);
+    P* dst_row = self_slotA + row_vec_base;
+    if (opt_addend != nullptr) {
+      const P* add_row = reinterpret_cast<const P*>(
+          opt_addend + static_cast<size_t>(t) * hidden);
+      for (int c = c_start + threadIdx.x; c < c_end; c += 64) {
+        P a = src_row[c];
+        const P b = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a.data[i] = downcast_s<nv_bfloat16>(upcast_s(a.data[i]) + upcast_s(b.data[i]));
+        }
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(dst_row + c, a);
+        } else {
+          dst_row[c] = a;
+        }
+      }
+    } else {
+      for (int c = c_start + threadIdx.x; c < c_end; c += 64) {
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(dst_row + c, src_row[c]);
+        } else {
+          dst_row[c] = src_row[c];
+        }
+      }
+    }
+  }
+
+  // Barrier 1: all ranks finished writing slotA
+  if constexpr (LeaderBarrier) {
+    barrier_at_start_leader_release<ngpus, FlushMode>(sg, self_sg, rank);
+  } else {
+    barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  }
+
+  // Phase 2: ReduceScatter ONLY rank's own 1/8 slice INSIDE [c_start, c_end) -> self_slotB
+  // 100% same-blockIdx.x ownership: ZERO cross-block dependency across Barrier 1 & Barrier 2!
+  if (t < M) {
+    const P* peer_slotA[ngpus];
+#pragma unroll
+    for (int i = 0; i < ngpus; ++i) {
+      peer_slotA[i] = reinterpret_cast<const P*>(
+          reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+    }
+    const size_t src_shard_base =
+        row_vec_base + static_cast<size_t>(c_start) + static_cast<size_t>(rank) * rs_cols;
+    P* dst_shard =
+        self_slotB + static_cast<size_t>(t) * shard_cols + static_cast<size_t>(chunk) * rs_cols;
+    for (int j = threadIdx.x; j < rs_cols; j += 64) {
+      P vsum;
+      if constexpr (FlushMode >= 3) {
+        vsum = packed_reduce_cv<P, ngpus, A>(peer_slotA, static_cast<int>(src_shard_base + j));
+        st_vec128_wt(dst_shard + j, vsum);
+      } else {
+        vsum = packed_reduce<P, ngpus, A>(peer_slotA, static_cast<int>(src_shard_base + j));
+        dst_shard[j] = vsum;
+      }
+    }
+  }
+
+  // Barrier 2: all ranks' same blockIdx.x finished writing reduced slices to slotB
+  if constexpr (LeaderBarrier) {
+    barrier_at_start_leader_release<ngpus, FlushMode>(sg, self_sg, rank);
+  } else {
+    barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  }
+  if (t >= M) return;
+
+  // Phase 3: AllGather (1 peer load per vec128, 100% same-blockIdx.x!) + mHC post + pre + sq
+  const size_t chunk_b_off =
+      static_cast<size_t>(t) * shard_cols + static_cast<size_t>(chunk) * rs_cols;
+  const P* peer_slotB[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_slotB[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off + kSlotBOff) + chunk_b_off;
+  }
+
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const bool do_norm = (do_norm_flag != 0);
+  const float ap[4] = {
+      do_norm ? h_pre[t * 4 + 0] : 0.0f,
+      do_norm ? h_pre[t * 4 + 1] : 0.0f,
+      do_norm ? h_pre[t * 4 + 2] : 0.0f,
+      do_norm ? h_pre[t * 4 + 3] : 0.0f,
+  };
+
+  float sq = 0.0f;
+  for (int c = c_start + threadIdx.x; c < c_end; c += 64) {
+    const int local_c = c - c_start;
+    const int owner = local_c / rs_cols;
+    const int j = local_c - owner * rs_cols;
+    const P* src_b = peer_slotB[owner] + j;
+    P vraw;
+    if constexpr (FlushMode >= 3) {
+      vraw = ld_vec128_cv(src_b);
+    } else {
+      vraw = *src_b;
+    }
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(vraw.data[i]);
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = p[s];
+      const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        if (do_norm) acc[i] += upcast_s(rv) * aps;
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+    if (do_norm) {
+      P praw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 pv = downcast_s<nv_bfloat16>(acc[i]);
+        praw.data[i] = pv;
+        const float v = upcast_s(pv);
+        sq += v * v;
+      }
+      reinterpret_cast<P*>(pre_bf16_out + static_cast<size_t>(t) * hidden)[c] = praw;
+    }
+  }
+  if (do_norm) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+    __shared__ float s_w[2];
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (threadIdx.x == 0) partial_sq_out[t * kChunks + chunk] = s_w[0] + s_w[1];
+  }
+}
+
+// Wave 6G-1b: 2-Stage Fused W4A8 Combine + Shared Add + EP AR + mHC Post + Pre-Mix
+template <int ngpus, int FlushMode = 2, bool LeaderBarrier = false>
+__global__ void __launch_bounds__(64)
+    cross_device_w4a8_combine_ar_mhc_2stage_split_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,
+        const int64_t* __restrict__ expert_ids,
+        const int32_t* __restrict__ route_rows,
+        const float* __restrict__ route_weights,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ pre_bf16_out,
+        float* __restrict__ partial_sq_out,
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        int do_norm_flag,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  static_assert(ngpus == 8, "2-stage fused W4A8 AR+mHC currently requires ngpus == 8");
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  constexpr int kChunks = 4;
+  constexpr size_t kSlotBOff = 524288;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + kSlotBOff);
+
+  const int vec_cols = hidden >> 3;
+  const int shard_cols = vec_cols >> 3;
+  const int cols_per_chunk = vec_cols >> 2;
+  const int rs_cols = shard_cols >> 2;
+  const int t = static_cast<int>(blockIdx.x) >> 2;
+  const int chunk = static_cast<int>(blockIdx.x) & 3;
+  const int c_start = chunk * cols_per_chunk;
+  const int c_end = c_start + cols_per_chunk;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  // Phase 1: W4A8 local weighted combine + shared add -> self_slotA
+  if (t < M) {
+    int64_t e_off[16];
+    float e_wt[16];
+    int n_loc = 0;
+    const int k_lim = topk < 16 ? topk : 16;
+    for (int s = 0; s < k_lim; ++s) {
+      const int route = t * topk + s;
+      const int32_t r = route_rows[route];
+      if (r >= 0) {
+        const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+        e_off[n_loc] = (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(r)) * hidden;
+        e_wt[n_loc] = route_weights[route];
+        ++n_loc;
+      }
+    }
+    P* dst_row = self_slotA + row_vec_base;
+    const P* add_row = (opt_addend != nullptr)
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+    for (int c = c_start + threadIdx.x; c < c_end; c += 64) {
+      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      for (int s = 0; s < n_loc; ++s) {
+        const P ev = reinterpret_cast<const P*>(expert_output + e_off[s])[c];
+        const float w = e_wt[s];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          acc[i] += upcast_s(ev.data[i]) * w;
+        }
+      }
+      P out_v;
+      if (add_row != nullptr) {
+        const P bv = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          out_v.data[i] = downcast_s<nv_bfloat16>(
+              upcast_s(downcast_s<nv_bfloat16>(acc[i])) + upcast_s(bv.data[i]));
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          out_v.data[i] = downcast_s<nv_bfloat16>(acc[i]);
+        }
+      }
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(dst_row + c, out_v);
+      } else {
+        dst_row[c] = out_v;
+      }
+    }
+  }
+
+  // Barrier 1
+  if constexpr (LeaderBarrier) {
+    barrier_at_start_leader_release<ngpus, FlushMode>(sg, self_sg, rank);
+  } else {
+    barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  }
+
+  // Phase 2: ReduceScatter ONLY rank's own 1/8 slice INSIDE [c_start, c_end) -> self_slotB
+  // 100% same-blockIdx.x ownership: ZERO cross-block dependency across Barrier 1 & Barrier 2!
+  if (t < M) {
+    const P* peer_slotA[ngpus];
+#pragma unroll
+    for (int i = 0; i < ngpus; ++i) {
+      peer_slotA[i] = reinterpret_cast<const P*>(
+          reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+    }
+    const size_t src_shard_base =
+        row_vec_base + static_cast<size_t>(c_start) + static_cast<size_t>(rank) * rs_cols;
+    P* dst_shard =
+        self_slotB + static_cast<size_t>(t) * shard_cols + static_cast<size_t>(chunk) * rs_cols;
+    for (int j = threadIdx.x; j < rs_cols; j += 64) {
+      P vsum;
+      if constexpr (FlushMode >= 3) {
+        vsum = packed_reduce_cv<P, ngpus, A>(peer_slotA, static_cast<int>(src_shard_base + j));
+        st_vec128_wt(dst_shard + j, vsum);
+      } else {
+        vsum = packed_reduce<P, ngpus, A>(peer_slotA, static_cast<int>(src_shard_base + j));
+        dst_shard[j] = vsum;
+      }
+    }
+  }
+
+  // Barrier 2
+  if constexpr (LeaderBarrier) {
+    barrier_at_start_leader_release<ngpus, FlushMode>(sg, self_sg, rank);
+  } else {
+    barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  }
+  if (t >= M) return;
+
+  // Phase 3: AllGather (1 peer load per vec128, 100% same-blockIdx.x!) + mHC post + pre + sq
+  const size_t chunk_b_off =
+      static_cast<size_t>(t) * shard_cols + static_cast<size_t>(chunk) * rs_cols;
+  const P* peer_slotB[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_slotB[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off + kSlotBOff) + chunk_b_off;
+  }
+
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const bool do_norm = (do_norm_flag != 0);
+  const float ap[4] = {
+      do_norm ? h_pre[t * 4 + 0] : 0.0f,
+      do_norm ? h_pre[t * 4 + 1] : 0.0f,
+      do_norm ? h_pre[t * 4 + 2] : 0.0f,
+      do_norm ? h_pre[t * 4 + 3] : 0.0f,
+  };
+
+  float sq = 0.0f;
+  for (int c = c_start + threadIdx.x; c < c_end; c += 64) {
+    const int local_c = c - c_start;
+    const int owner = local_c / rs_cols;
+    const int j = local_c - owner * rs_cols;
+    const P* src_b = peer_slotB[owner] + j;
+    P vraw;
+    if constexpr (FlushMode >= 3) {
+      vraw = ld_vec128_cv(src_b);
+    } else {
+      vraw = *src_b;
+    }
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(vraw.data[i]);
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = p[s];
+      const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        if (do_norm) acc[i] += upcast_s(rv) * aps;
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+    if (do_norm) {
+      P praw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 pv = downcast_s<nv_bfloat16>(acc[i]);
+        praw.data[i] = pv;
+        const float v = upcast_s(pv);
+        sq += v * v;
+      }
+      reinterpret_cast<P*>(pre_bf16_out + static_cast<size_t>(t) * hidden)[c] = praw;
+    }
+  }
+  if (do_norm) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+    __shared__ float s_w[2];
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (threadIdx.x == 0) partial_sq_out[t * kChunks + chunk] = s_w[0] + s_w[1];
+  }
+}
+
 // Wave 5H-3: Fused Vectorized w4a8_combine + shared_add + 1-barrier AR + mHC Post-Combine + Pre-Mix + RMSNorm
 template <int ngpus, int FlushMode = 2>
 __global__ void __launch_bounds__(256, 1)
@@ -2236,6 +2671,51 @@ class CustomAllreduce {
       const char* e = std::getenv("XLLM_DSV41_W5R_SINGLE_KERNEL_AR_MHC");
       return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
+    static const int w6g_2s_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6G_AR_MHC_2STAGE_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 16;
+    }();
+    if (w6g_2s_min_m > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w6g_2s_min_m && M <= 30 &&
+        (hidden % 64) == 0 && (((hidden >> 3) % 32) == 0) &&
+        slot_stride_bytes >= 1048576 &&
+        static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= 524288) {
+      const int sblocks = M * 4;
+      const int do_norm_i = do_norm ? 1 : 0;
+      static const int w6g_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 2;
+      }();
+      static const bool w6g_lb = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5W_AR_LEADER_BARRIER");
+        return (e && e[0] == '1');
+      }();
+      auto launch_2s = [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        if (w6g_lb && sblocks <= 124) {
+          cross_device_ar_mhc_post_2stage_split_kernel<8, kFM, true><<<sblocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              res1_out, norm_out, mhc_psq_, rank_, M, hidden, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        } else {
+          cross_device_ar_mhc_post_2stage_split_kernel<8, kFM, false><<<sblocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              res1_out, norm_out, mhc_psq_, rank_, M, hidden, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        }
+      };
+      if (w6g_fm == 0) launch_2s(std::integral_constant<int, 0>{});
+      else if (w6g_fm == 1) launch_2s(std::integral_constant<int, 1>{});
+      else if (w6g_fm == 3) launch_2s(std::integral_constant<int, 3>{});
+      else if (w6g_fm == 4) launch_2s(std::integral_constant<int, 4>{});
+      else if (w6g_fm == 5) launch_2s(std::integral_constant<int, 5>{});
+      else launch_2s(std::integral_constant<int, 2>{});
+      if (do_norm) {
+        w5p_mhc_rmsnorm_finish_inplace_kernel<<<sblocks, 64, 0, stream>>>(
+            norm_out, mhc_psq_, norm_w, 4, hidden, eps);
+      }
+      return;
+    }
     static const int w6e_split_max_m = []() {
       const char* e = std::getenv("XLLM_DSV41_W6E_SPLIT_AR_MHC_MAX_M");
       return (e && e[0]) ? std::atoi(e) : 24;
@@ -2327,7 +2807,7 @@ class CustomAllreduce {
       }();
       auto launch_split8 = [&](auto fm_tag) {
         constexpr int kFM = decltype(fm_tag)::value;
-        if (w5w_lb && eff_blocks <= 60) {
+        if (w5w_lb && eff_blocks <= 124) {
           cross_device_ar_mhc_post_split_1barrier<8, kFM, true><<<eff_blocks, 64, 0, stream>>>(
               ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
               res1_out, norm_out, mhc_psq_, rank_, M, hidden, eff_chunks, do_norm_i,
@@ -2554,9 +3034,72 @@ class CustomAllreduce {
       return e == nullptr || !(e[0] == '0' && e[1] == '\0');
     }();
     const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
-    if (use_split60 && mhc_psq_ != nullptr && M >= 1 && M <= 6 &&
-        (hidden % 8) == 0 && ((hidden >> 3) % 10) == 0) {
-      constexpr int kChunks = 10;
+    static const int w6g_w4_2s_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6G_AR_MHC_2STAGE_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 16;
+    }();
+    if (w6g_w4_2s_min_m > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w6g_w4_2s_min_m && M <= 30 &&
+        (hidden % 64) == 0 && (((hidden >> 3) % 32) == 0) &&
+        slot_stride_bytes >= 1048576 &&
+        static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= 524288) {
+      const int sblocks = M * 4;
+      const int do_norm_i = do_norm ? 1 : 0;
+      static const int w6g_w4_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 2;
+      }();
+      static const bool w6g_w4_lb = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5W_AR_LEADER_BARRIER");
+        return (e && e[0] == '1');
+      }();
+      auto launch_w4_2s = [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        if (w6g_w4_lb && sblocks <= 124) {
+          cross_device_w4a8_combine_ar_mhc_2stage_split_kernel<8, kFM, true><<<sblocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, mhc_psq_,
+              rank_, M, hidden, topk, first_expert, capacity, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        } else {
+          cross_device_w4a8_combine_ar_mhc_2stage_split_kernel<8, kFM, false><<<sblocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, mhc_psq_,
+              rank_, M, hidden, topk, first_expert, capacity, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        }
+      };
+      if (w6g_w4_fm == 0) launch_w4_2s(std::integral_constant<int, 0>{});
+      else if (w6g_w4_fm == 1) launch_w4_2s(std::integral_constant<int, 1>{});
+      else if (w6g_w4_fm == 3) launch_w4_2s(std::integral_constant<int, 3>{});
+      else if (w6g_w4_fm == 4) launch_w4_2s(std::integral_constant<int, 4>{});
+      else if (w6g_w4_fm == 5) launch_w4_2s(std::integral_constant<int, 5>{});
+      else launch_w4_2s(std::integral_constant<int, 2>{});
+      if (do_norm) {
+        w5p_mhc_rmsnorm_finish_inplace_kernel<<<sblocks, 64, 0, stream>>>(
+            norm_out, mhc_psq_, norm_w, 4, hidden, eps);
+      }
+      return;
+    }
+    static const int w6g_w4_split_max_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6G_W4A8_SPLIT_MAX_M");
+      return (e && e[0]) ? std::atoi(e) : 24;
+    }();
+    int w6g_w4_chunks = 0;
+    if (use_split60 && mhc_psq_ != nullptr && M >= 1 && M <= w6g_w4_split_max_m &&
+        (hidden % 8) == 0) {
+      const int vec_cols = hidden >> 3;
+      const int cand_chunks[6] = {10, 8, 5, 4, 2, 1};
+      for (int ci = 0; ci < 6; ++ci) {
+        const int ch = cand_chunks[ci];
+        if ((vec_cols % ch) == 0 && M * ch <= kMaxBlocks && M * ch <= 512) {
+          w6g_w4_chunks = ch;
+          break;
+        }
+      }
+    }
+    if (w6g_w4_chunks > 0) {
+      const int kChunks = w6g_w4_chunks;
       const int sblocks = M * kChunks;
       const int do_norm_i = do_norm ? 1 : 0;
       switch (world_size_) {

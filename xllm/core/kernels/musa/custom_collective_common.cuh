@@ -345,7 +345,7 @@ DINLINE void barrier_at_start_leader_release(const RankSignals& sg,
   __shared__ uint32_t s_gen;
   __shared__ int s_is_leader;
   if (threadIdx.x == 0) {
-    const uint32_t gen = self_sg->_flag[126] + 1u;
+    const uint32_t gen = ld_flag_volatile(&self_sg->_flag[126]) + 1u;
     s_gen = gen;
     const uint32_t p = gen & 1u;
     const uint32_t arrived = atomicAdd(&self_sg->start[125][p], 1u) + 1u;

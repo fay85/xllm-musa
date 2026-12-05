@@ -88,8 +88,8 @@ class DeepseekV41W4A8Experts final {
                    ids,
                    route_weights,
                    (valid_prefix_swiglu_ && input.size(0) <= 512) ||
-                       (prefill_valid_prefix_swiglu_ && input.size(0) > 8),
-                   prefill_parallel_swiglu_ && input.size(0) > 8,
+                       (prefill_valid_prefix_swiglu_ && input.size(0) > 64),
+                   prefill_parallel_swiglu_ && input.size(0) > 64,
                    output_bf16);
   }
 
@@ -106,8 +106,8 @@ class DeepseekV41W4A8Experts final {
     const torch::Tensor down = project_dispatched(
         d_in, d_scale, d_counts,
         (valid_prefix_swiglu_ && input.size(0) <= 512) ||
-            (prefill_valid_prefix_swiglu_ && input.size(0) > 8),
-        prefill_parallel_swiglu_ && input.size(0) > 8);
+            (prefill_valid_prefix_swiglu_ && input.size(0) > 64),
+        prefill_parallel_swiglu_ && input.size(0) > 64);
     return {down, d_rr, first_expert_};
   }
 

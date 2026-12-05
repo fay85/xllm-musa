@@ -464,11 +464,13 @@ class DeepseekV41TextModel final {
     std::optional<torch::Tensor> work_engram_mask = engram_mask;
     static const bool pad_non_mult8_early =
         util::get_bool_env("XLLM_DSV41_PAD_NON_MULT8_PREFILL", true);
+    static const int64_t w6g_part_min_rows =
+        util::get_int_env("XLLM_DSV41_W6F_PART_EARLY_MIN_ROWS", 0);
     std::optional<torch::Tensor> work_prepared_emb = prepared_embedding;
     if (pad_non_mult8_early && prefill_residual_partition_ &&
         replicated_attention_ && decode_capacity == 0 &&
         attention_group_ != nullptr &&
-        valid_total_n > replay_window_ &&
+        valid_total_n > std::max(replay_window_, w6g_part_min_rows) &&
         valid_total_n % attention_group_->world_size() != 0) {
       const int64_t w = attention_group_->world_size();
       const int64_t padded_n = ((valid_total_n + w - 1) / w) * w;

@@ -655,12 +655,29 @@ class DeepseekV41Moe final {
         util::get_bool_env("XLLM_DSV41_DECODE_W4A8_AR_MHC_FUSED", true);
     static const bool fused_ar_mhc_top =
         util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
+    static const bool w6g_ov_fused_w4a8 =
+        util::get_bool_env("XLLM_DSV41_W6G_OVERLAP_FUSED_W4A8", true);
     if (fused_w4a8_ar_mhc && fused_ar_mhc_top && fused_mhc != nullptr &&
         fused_mhc->residual != nullptr && use_direct_bf16_decode &&
-        w4a8_ != nullptr && !shared_local.defined() &&
+        w4a8_ != nullptr && (!shared_local.defined() || w6g_ov_fused_w4a8) &&
         input.size(0) <= 96) {
       auto [down_raw, route_rows_raw, first_exp] = w4a8_->forward_raw(input, indices);
-      torch::Tensor shared_out = compute_shared_tp8(input);
+      torch::Tensor shared_out;
+      if (shared_local.defined()) {
+        if (pure_sh_ctx != nullptr) {
+          const c10::Stream main_s =
+              c10::musa::getCurrentMUSAStream(input.device().index()).unwrap();
+          pure_sh_ctx->join_ev.block(main_s);
+          const c10::impl::VirtualGuardImpl impl(main_s.device_type());
+          impl.recordDataPtrOnStream(shared_local.storage().data_ptr(), main_s);
+          pure_sh_ctx = nullptr;
+        } else if (verify_shared_overlap_ != nullptr) {
+          verify_shared_overlap_->join(shared_local);
+        }
+        shared_out = shared_local.contiguous();
+      } else {
+        shared_out = compute_shared_tp8(input);
+      }
       if (fused_mhc->before_ar_join) {
         fused_mhc->before_ar_join();
       }
@@ -676,7 +693,8 @@ class DeepseekV41Moe final {
         fused_mhc->res1_out = std::move(fused_res->first);
         fused_mhc->norm_out = std::move(fused_res->second);
         fused_mhc->applied = true;
-        LOG_FIRST_N(INFO, 2) << "V41_W5H_FUSED_W4A8_COMBINE_AR_MHC_ACTIVE rows=" << input.size(0);
+        LOG_FIRST_N(INFO, 2) << "V41_W6G_FUSED_W4A8_AR_MHC_ACTIVE rows=" << input.size(0)
+                             << " overlapped_shared=" << (shared_local.defined() ? 1 : 0);
         return torch::Tensor{};
       }
     }
