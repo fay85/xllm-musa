@@ -246,4 +246,187 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_pair_pool_verify(
                         position);
 }
 
+namespace {
+
+template <typename TableT>
+__global__ void __launch_bounds__(128) w6j_batched_pair_pool_norm_512_kernel(
+    const float* __restrict__ fused_kv_gate,  // [num_reqs * per_req_q, 1024]
+    const TableT* __restrict__ swa_table,    // [num_reqs, table_cols]
+    const float* __restrict__ value_state,   // [blocks, 32, 512]
+    const float* __restrict__ score_state,   // [blocks, 32, 512]
+    const int64_t* __restrict__ positions,   // [num_reqs * per_req_q]
+    const c10::BFloat16* __restrict__ norm_w,// [512]
+    c10::BFloat16* __restrict__ out_lat,     // [num_reqs * groups, 512]
+    int64_t* __restrict__ out_starts,        // [num_reqs * groups]
+    float norm_eps,
+    int64_t table_cols,
+    int64_t block_size,
+    int64_t per_req_q,
+    int64_t groups_per_req) {
+  constexpr int64_t kDim = 512;
+  const int64_t group = static_cast<int64_t>(blockIdx.x);
+  const int64_t req = static_cast<int64_t>(blockIdx.y);
+  const int64_t q_base = req * per_req_q;
+  const int64_t start = positions[q_base];
+  const int64_t position = (start / 2 + group) * 2;
+  const int64_t first_row = position - start;
+  const int64_t out_row = req * groups_per_req + group;
+  if (threadIdx.x == 0) {
+    out_starts[out_row] = position;
+  }
+  const TableT* req_tbl = swa_table + req * table_cols;
+  const int64_t old_slot =
+      (first_row < 0) ? state_slot(position, req_tbl, table_cols, block_size) : 0;
+  const float* v0_ptr = first_row >= 0
+      ? (fused_kv_gate + (q_base + first_row) * (2 * kDim))
+      : (value_state + old_slot * kDim);
+  const float* s0_ptr = first_row >= 0
+      ? (fused_kv_gate + (q_base + first_row) * (2 * kDim) + kDim)
+      : (score_state + old_slot * kDim);
+  const float* v1_ptr = fused_kv_gate + (q_base + first_row + 1) * (2 * kDim);
+  const float* s1_ptr = v1_ptr + kDim;
+
+  const int32_t tid = threadIdx.x;  // 0..127 -> 1 float4 = 4 cols -> 512 cols total!
+  const float4 v0 = reinterpret_cast<const float4*>(v0_ptr)[tid];
+  const float4 s0 = reinterpret_cast<const float4*>(s0_ptr)[tid];
+  const float4 v1 = reinterpret_cast<const float4*>(v1_ptr)[tid];
+  const float4 s1 = reinterpret_cast<const float4*>(s1_ptr)[tid];
+
+  auto pool_round = [](float a0, float b0, float a1, float b1) -> float {
+    const float mx = fmaxf(b0, b1);
+    const float e0 = __expf(b0 - mx);
+    const float e1 = __expf(b1 - mx);
+    const float inv = __frcp_rn(e0 + e1);
+    const float res = fmaf(a0, e0 * inv, a1 * (e1 * inv));
+    // Exact match to norm(pooled.to(kBFloat16))
+    return static_cast<float>(static_cast<c10::BFloat16>(res));
+  };
+
+  const float r0 = pool_round(v0.x, s0.x, v1.x, s1.x);
+  const float r1 = pool_round(v0.y, s0.y, v1.y, s1.y);
+  const float r2 = pool_round(v0.z, s0.z, v1.z, s1.z);
+  const float r3 = pool_round(v0.w, s0.w, v1.w, s1.w);
+
+  float sq = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  __shared__ float s_wsq[4];
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+  if (lane == 0) s_wsq[warp] = sq;
+  __syncthreads();
+  const float tot_sq = s_wsq[0] + s_wsq[1] + s_wsq[2] + s_wsq[3];
+  const float inv_rms = rsqrtf(tot_sq * (1.0f / 512.0f) + norm_eps);
+
+  const int64_t col = static_cast<int64_t>(tid) * 4;
+  c10::BFloat16* dst = out_lat + out_row * kDim + col;
+  dst[0] = static_cast<c10::BFloat16>(r0 * inv_rms * static_cast<float>(norm_w[col + 0]));
+  dst[1] = static_cast<c10::BFloat16>(r1 * inv_rms * static_cast<float>(norm_w[col + 1]));
+  dst[2] = static_cast<c10::BFloat16>(r2 * inv_rms * static_cast<float>(norm_w[col + 2]));
+  dst[3] = static_cast<c10::BFloat16>(r3 * inv_rms * static_cast<float>(norm_w[col + 3]));
+}
+
+template <typename TableT>
+__global__ void __launch_bounds__(128) w6j_batched_park_tail_512_kernel(
+    const float* __restrict__ fused_kv_gate,
+    const TableT* __restrict__ swa_table,
+    float* __restrict__ value_state,
+    float* __restrict__ score_state,
+    const int64_t* __restrict__ positions,
+    int64_t table_cols,
+    int64_t block_size,
+    int64_t per_req_q) {
+  constexpr int64_t kDim = 512;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t req = static_cast<int64_t>(blockIdx.y);
+  const int64_t q_base = req * per_req_q;
+  const int64_t position = positions[q_base] + row;
+  if ((position & 1) != 0) return;
+  const TableT* req_tbl = swa_table + req * table_cols;
+  const int64_t slot = state_slot(position, req_tbl, table_cols, block_size);
+  const int32_t tid = threadIdx.x;
+  const float4* v_src = reinterpret_cast<const float4*>(
+      fused_kv_gate + (q_base + row) * (2 * kDim));
+  const float4* s_src = reinterpret_cast<const float4*>(
+      fused_kv_gate + (q_base + row) * (2 * kDim) + kDim);
+  reinterpret_cast<float4*>(value_state + slot * kDim)[tid] = v_src[tid];
+  reinterpret_cast<float4*>(score_state + slot * kDim)[tid] = s_src[tid];
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor>
+deepseek_v41_pair_pool_verify_batched_norm(
+    const torch::Tensor& fused_kv_gate,
+    const torch::Tensor& swa_table,
+    torch::Tensor& value_state,
+    torch::Tensor& score_state,
+    const torch::Tensor& positions,
+    const torch::Tensor& norm_weight,
+    double norm_eps,
+    int64_t block_size,
+    int64_t num_reqs,
+    int64_t per_req_q) {
+  CHECK_EQ(per_req_q % 2, 0);
+  CHECK_EQ(fused_kv_gate.size(0), num_reqs * per_req_q);
+  CHECK_EQ(fused_kv_gate.size(1), 1024);
+  CHECK_EQ(fused_kv_gate.scalar_type(), torch::kFloat32);
+  CHECK_EQ(norm_weight.numel(), 512);
+  CHECK_EQ(norm_weight.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(positions.scalar_type(), torch::kInt64);
+  CHECK_EQ(swa_table.size(0), num_reqs);
+  torch::DeviceGuard guard(fused_kv_gate.device());
+  const torch::Tensor fg = fused_kv_gate.contiguous();
+  const torch::Tensor tbl = swa_table.contiguous();
+  const torch::Tensor pos = positions.contiguous();
+  const torch::Tensor nw = norm_weight.contiguous();
+  const int64_t groups_per_req = per_req_q / 2;
+  const int64_t total_groups = num_reqs * groups_per_req;
+  torch::Tensor out_lat = torch::empty(
+      {total_groups, 512},
+      fg.options().dtype(torch::kBFloat16));
+  torch::Tensor out_starts = torch::empty(
+      {total_groups},
+      fg.options().dtype(torch::kInt64));
+  const auto stream = current_musa_stream(fg.device());
+  auto launch = [&](auto* tbl_ptr) {
+    w6j_batched_pair_pool_norm_512_kernel<<<
+        dim3(static_cast<uint32_t>(groups_per_req), static_cast<uint32_t>(num_reqs), 1),
+        128, 0, stream>>>(
+        fg.data_ptr<float>(),
+        tbl_ptr,
+        value_state.data_ptr<float>(),
+        score_state.data_ptr<float>(),
+        pos.data_ptr<int64_t>(),
+        nw.data_ptr<c10::BFloat16>(),
+        out_lat.data_ptr<c10::BFloat16>(),
+        out_starts.data_ptr<int64_t>(),
+        static_cast<float>(norm_eps),
+        tbl.size(1),
+        block_size,
+        per_req_q,
+        groups_per_req);
+    w6j_batched_park_tail_512_kernel<<<
+        dim3(static_cast<uint32_t>(per_req_q), static_cast<uint32_t>(num_reqs), 1),
+        128, 0, stream>>>(
+        fg.data_ptr<float>(),
+        tbl_ptr,
+        value_state.data_ptr<float>(),
+        score_state.data_ptr<float>(),
+        pos.data_ptr<int64_t>(),
+        tbl.size(1),
+        block_size,
+        per_req_q);
+  };
+  if (tbl.scalar_type() == torch::kInt32) {
+    launch(tbl.data_ptr<int32_t>());
+  } else {
+    launch(tbl.data_ptr<int64_t>());
+  }
+  check_musa_kernel_launch("V4.1 W6J batched pair pool + norm + park");
+  return {std::move(out_lat), std::move(out_starts)};
+}
+
 }  // namespace xllm::kernel::musa

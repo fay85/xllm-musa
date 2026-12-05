@@ -106,19 +106,28 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
     const char* path = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_SO");
     return path == nullptr ? std::string{} : std::string(path);
   }();
-  const bool use_small_tile = !small_tile_library.empty() && per_token_scale &&
+  static const std::string small_tile_gate_up_library = []() {
+    const char* path = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_GATE_UP_SO");
+    return path == nullptr ? std::string{} : std::string(path);
+  }();
+  const bool is_gate_up = (input.size(2) == 5120 && weight.size(1) == 4608);
+  const bool is_down = (input.size(2) == 2304 && weight.size(1) == 5120);
+  const std::string& chosen_small =
+      (is_gate_up && !small_tile_gate_up_library.empty())
+          ? small_tile_gate_up_library
+          : small_tile_library;
+  const bool use_small_tile = !chosen_small.empty() && per_token_scale &&
                               input.size(0) == 48 && input.size(1) == 128 &&
-                              ((input.size(2) == 5120 && weight.size(1) == 4608) ||
-                               (input.size(2) == 2304 && weight.size(1) == 5120));
+                              (is_gate_up || is_down);
   if (use_small_tile) {
     LOG_FIRST_N(INFO, 4) << "V41_W6H_W4_SMALL_TILE_ACTIVE K=" << input.size(2)
                          << " N=" << weight.size(1)
                          << " capacity=" << input.size(1)
                          << " groups=" << input.size(0)
-                         << " provider=" << small_tile_library;
+                         << " provider=" << chosen_small;
   }
   const ffi::Function run = get_function_from_file(
-      use_small_tile ? small_tile_library : library_path,
+      use_small_tile ? chosen_small : library_path,
       per_token_scale
           ? "mp31_masked_moe_gemm_mixed_dtype_bf16_32x256x256_s3_Apertoken"
           : "mp31_masked_moe_gemm_mixed_dtype_bf16_32x256x256_s3_Apergroup");

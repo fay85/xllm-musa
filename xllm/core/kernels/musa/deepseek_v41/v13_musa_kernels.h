@@ -357,4 +357,17 @@ torch::Tensor v13_w5w_dequant_fp8_b32_to_bf16(
     const torch::Tensor& weight_fp8,
     const torch::Tensor& weight_scale_f32);
 
+// Wave 6J-2: Single-launch batched dual-cache (index + key) vectorized paged scatter across all requests!
+void v13_w6j_batched_paged_scatter_2caches(
+    torch::Tensor& cache_a,
+    const torch::Tensor& table_a,
+    const torch::Tensor& vals_a,
+    torch::Tensor& cache_b,
+    const torch::Tensor& table_b,
+    const torch::Tensor& vals_b,
+    const torch::Tensor& rows,
+    int64_t rows_ratio,
+    int64_t num_reqs,
+    int64_t rows_per_req);
+
 }  // namespace xllm::kernel::musa

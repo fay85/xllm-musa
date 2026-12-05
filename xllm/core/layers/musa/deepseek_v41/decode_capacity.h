@@ -38,6 +38,10 @@ constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
   if (long_context && enable_41216 && length <= 28672) {
     return 28672;
   }
+  // W6J-4: 32768 (committed=16384 <= 2048*8) keeps 100% of <=32K requests cand_all_fit!
+  if (long_context && enable_41216 && length <= 32768) {
+    return 32768;
+  }
   // 32k+1k+6 <= 33792 (264*128); 34816 (272*128); 41216 (322*128) covers 40k.
   if (enable_41216 && length <= 33792) {
     return 33792;

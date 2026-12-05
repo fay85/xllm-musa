@@ -27,6 +27,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
+#include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/layers/musa/deepseek_v41/attention_projection.h"
 #include "core/layers/musa/deepseek_v41/compressor.h"
 #include "core/layers/musa/deepseek_v41/indexer.h"
@@ -192,6 +194,9 @@ class DeepseekV41Attention final {
             torch::cat({weights_.compressor_kv, weights_.compressor_gate.value()},
                        0)
                 .contiguous();
+        // W6J-1: Checkpoint weights are natively BF16; lossless BF16 copy for MP31 Tensor Core BF16->FP32!
+        compressor_kv_gate_bf16_ =
+            compressor_kv_gate_weight_.to(torch::kBFloat16).contiguous();
       }
     } else {
       CHECK_LT(config_.source_layer, config_.layer);
@@ -1371,6 +1376,7 @@ class DeepseekV41Attention final {
         util::get_bool_env("XLLM_DSV41_TP_SHARD_DECODE_INDEXER", true);
     static const bool tp_shard_all_pre =
         util::get_bool_env("XLLM_DSV41_TP_SHARD_DECODE_INDEXER_ALL", true);
+    torch::Tensor pre_comp_fused;
     torch::Tensor pre_comp_values;
     torch::Tensor pre_comp_scores;
     torch::Tensor pre_index_query;
@@ -1380,12 +1386,30 @@ class DeepseekV41Attention final {
     int64_t pre_idx_local_toks = 0;
     if (enable_batched_hoist) {
       if (config_.mode == DeepseekV41AttentionMode::FULL) {
+        static const bool w6j_bf16_f32_comp =
+            util::get_bool_env("XLLM_DSV41_W6J_BF16_F32_COMPRESSOR", true);
         static const bool w6f_fused_comp =
             util::get_bool_env("XLLM_DSV41_W6F_FUSED_COMPRESSOR_BATCHED", true);
         if (config_.ratio == 1) {
           pre_comp_values =
               torch::linear(hidden, weights_.compressor_kv).contiguous();
-        } else if (w6f_fused_comp && hidden.scalar_type() == torch::kBFloat16 &&
+        } else {
+          if (w6j_bf16_f32_comp && compressor_kv_gate_bf16_.defined() &&
+              hidden.scalar_type() == torch::kBFloat16 &&
+              hidden.size(0) > 0 && hidden.size(0) <= 96) {
+            {
+              kernel::musa::TvmffiStreamGuard stream_guard(hidden.device());
+              pre_comp_fused = kernel::musa::deepseek_v4_gate_bf16_fp32(
+                  hidden, compressor_kv_gate_bf16_, std::nullopt);
+            }
+            if (pre_comp_fused.defined()) {
+              LOG_FIRST_N(INFO, 2) << "V41_W6J_BF16_F32_COMPRESSOR_ACTIVE layer=" << config_.layer
+                                   << " rows=" << hidden.size(0);
+            }
+          }
+          if (pre_comp_fused.defined()) {
+            // handled by W6J BF16->FP32 Tensor Core compressor
+          } else if (w6f_fused_comp && hidden.scalar_type() == torch::kBFloat16 &&
                    hidden.size(0) > 0 && hidden.size(0) <= 32 &&
                    (hidden.size(1) % 4) == 0 &&
                    weights_.compressor_kv.scalar_type() == torch::kFloat32 &&
@@ -1430,6 +1454,7 @@ class DeepseekV41Attention final {
           pre_comp_scores =
               torch::linear(hidden_fp32, weights_.compressor_gate.value())
                   .contiguous();
+        }
         }
       }
       if (config_.mode != DeepseekV41AttentionMode::SWA &&
@@ -1498,7 +1523,7 @@ class DeepseekV41Attention final {
         }
       }
       l2_mark(l2_e1);
-      if (pre_comp_values.defined() || pre_index_query.defined()) {
+      if (pre_comp_fused.defined() || pre_comp_values.defined() || pre_index_query.defined()) {
         LOG_FIRST_N(INFO, 2)
             << "Native V4.1 batched decode hoist active: layer="
             << config_.layer << " reqs=" << num_reqs
@@ -1558,6 +1583,88 @@ class DeepseekV41Attention final {
           if (config_.mode == DeepseekV41AttentionMode::FULL) {
             static const bool w6b_batch_pub =
                 util::get_bool_env("XLLM_DSV41_W6B_BATCHED_PUBLISH", true);
+            static const bool w6j_batch_pub_fused =
+                util::get_bool_env("XLLM_DSV41_W6J_BATCHED_PUBLISH_FUSED", true);
+            bool all_static_pub = (num_reqs > 1 && per_req_q == 6 && indexer_ != nullptr);
+            if (all_static_pub) {
+              for (int64_t r = 0; r < num_reqs; ++r) {
+                if (runtime[r].decode_capacity <= 0) {
+                  all_static_pub = false;
+                  break;
+                }
+              }
+            }
+            const bool can_w6j_pub_r2 =
+                w6b_batch_pub && w6j_batch_pub_fused && all_static_pub &&
+                config_.ratio == 2 && pre_comp_fused.defined() &&
+                weights_.compressor_kv.size(0) == 512 &&
+                cache.compressor_kv_state.has_value() &&
+                cache.compressor_score_state.has_value() &&
+                swa_table.size(0) == num_reqs &&
+                key_table.size(0) == num_reqs &&
+                index_table.size(0) == num_reqs;
+            const bool can_w6j_pub_r1 =
+                w6b_batch_pub && w6j_batch_pub_fused && all_static_pub &&
+                config_.ratio == 1 && pre_comp_values.defined() &&
+                key_table.size(0) == num_reqs &&
+                index_table.size(0) == num_reqs;
+            if (can_w6j_pub_r2 || can_w6j_pub_r1) {
+              torch::Tensor all_lat, all_starts;
+              int64_t rows_per_req = per_req_q / config_.ratio;
+              if (can_w6j_pub_r2) {
+                auto kv_st = cache.compressor_kv_state.value();
+                auto sc_st = cache.compressor_score_state.value();
+                std::tie(all_lat, all_starts) =
+                    kernel::musa::deepseek_v41_pair_pool_verify_batched_norm(
+                        pre_comp_fused,
+                        swa_table,
+                        kv_st,
+                        sc_st,
+                        positions,
+                        weights_.compressor_norm,
+                        config_.epsilon,
+                        cache.swa.size(1),
+                        num_reqs,
+                        per_req_q);
+              } else {
+                all_lat = deepseek_v41_rms_norm(
+                    pre_comp_values.contiguous(), weights_.compressor_norm, config_.epsilon);
+                all_starts = positions.contiguous();
+              }
+              const torch::Tensor all_idx_vals =
+                  indexer_->prepare_key(all_lat, all_starts, rope_table);
+              const torch::Tensor all_key_vals =
+                  kernel::musa::deepseek_v41_rope_fp4_quant(
+                      all_lat, all_starts, rope_table, /*group_size=*/16, /*e4m3_scale=*/true);
+              torch::Tensor idx_c = cache.index;
+              torch::Tensor key_c = cache.key;
+              kernel::musa::v13_w6j_batched_paged_scatter_2caches(
+                  idx_c, index_table, all_idx_vals,
+                  key_c, key_table, all_key_vals,
+                  all_starts, config_.ratio, num_reqs, rows_per_req);
+              for (int64_t row = 0; row < num_reqs; ++row) {
+                auto& rt = runtime[row];
+                rt.key_read.reset();
+                rt.index_read.reset();
+                rt.materialized_committed = -1;
+                rt.key = cache.key;
+                rt.key_table = table_row(key_table, row);
+                rt.index = cache.index;
+                rt.index_table = table_row(index_table, row);
+                rt.ratio = config_.ratio;
+                rt.source_layer = config_.layer;
+                rt.topk = torch::Tensor{};
+                rt.topk_layer = -1;
+              }
+              LOG_FIRST_N(INFO, 2) << "V41_W6J_FUSED_BATCHED_PUBLISH_ACTIVE layer=" << config_.layer
+                                   << " ratio=" << config_.ratio
+                                   << " reqs=" << num_reqs;
+            } else {
+            if (pre_comp_fused.defined() && !pre_comp_values.defined()) {
+              const auto ch = pre_comp_fused.chunk(2, 1);
+              pre_comp_values = ch[0].contiguous();
+              pre_comp_scores = ch[1].contiguous();
+            }
             if (w6b_batch_pub && num_reqs > 1 && pre_comp_values.defined() &&
                 indexer_ != nullptr) {
               auto compressor = make_compressor(cache);
@@ -1648,6 +1755,7 @@ class DeepseekV41Attention final {
                         opt_slice(pre_comp_scores, off, per_req_q));
               }
             }
+            }
           }
           // 2) Ensure materialized read views exist (W6A: only materialize local rank's index_views!).
           const int64_t committed = uniform_cap / config_.ratio;
@@ -1714,7 +1822,7 @@ class DeepseekV41Attention final {
             if (!rt.key_read.has_value()) {
               const int64_t off = row * per_req_q;
               const std::optional<torch::Tensor> dynamic_visible =
-                  (lazy_dyn_vis_bd && direct_paged_bd1 && !need_idx_row)
+                  (lazy_dyn_vis_bd && direct_paged_bd1 && (!need_idx_row || use_paged_wmma_idx))
                       ? std::optional<torch::Tensor>{}
                       : std::make_optional(torch::floor_divide(
                             positions.narrow(0, off + per_req_q - 1, 1) + 1,
@@ -2113,6 +2221,11 @@ class DeepseekV41Attention final {
             }
           }
         } else {
+          if (pre_comp_fused.defined() && !pre_comp_values.defined()) {
+            const auto ch = pre_comp_fused.chunk(2, 1);
+            pre_comp_values = ch[0].contiguous();
+            pre_comp_scores = ch[1].contiguous();
+          }
           if (config_.mode == DeepseekV41AttentionMode::FULL ||
               indexer_ != nullptr) {
             std::vector<torch::Tensor> dummy(num_reqs);
@@ -2319,6 +2432,11 @@ class DeepseekV41Attention final {
         return std::move(reduced.value());
       }
       return projection_.project_output(attended, positions, rope_table);
+    }
+    if (pre_comp_fused.defined() && !pre_comp_values.defined()) {
+      const auto ch = pre_comp_fused.chunk(2, 1);
+      pre_comp_values = ch[0].contiguous();
+      pre_comp_scores = ch[1].contiguous();
     }
     std::vector<torch::Tensor> attention(num_reqs);
     run_batched_streams(
@@ -3302,8 +3420,24 @@ class DeepseekV41Attention final {
     {
       const DeepseekV41ProfileRange projection_range(
           "V41/Attention/compressor_local_projection");
+      static const bool w6j_pf_bf16_comp =
+          util::get_bool_env("XLLM_DSV41_W6J_BF16_F32_COMPRESSOR", true);
       if (!paired) {
         local = torch::linear(local_hidden, weights_.compressor_kv);
+      } else if (w6j_pf_bf16_comp && compressor_kv_gate_bf16_.defined() &&
+                 local_hidden.scalar_type() == torch::kBFloat16) {
+        {
+          kernel::musa::TvmffiStreamGuard stream_guard(local_hidden.device());
+          local = kernel::musa::deepseek_v4_gate_bf16_fp32(
+              local_hidden, compressor_kv_gate_bf16_, std::nullopt);
+        }
+        if (!local.defined()) {
+          const torch::Tensor local_fp32 = local_hidden.to(torch::kFloat32);
+          local = torch::linear(local_fp32, compressor_kv_gate_weight_);
+        } else {
+          LOG_FIRST_N(INFO, 2) << "V41_W6J_PREFILL_BF16_F32_COMPRESSOR_ACTIVE layer="
+                               << config_.layer << " rows=" << count;
+        }
       } else if (compressor_kv_gate_weight_.defined()) {
         const torch::Tensor local_fp32 = local_hidden.to(torch::kFloat32);
         local = torch::linear(local_fp32, compressor_kv_gate_weight_);
@@ -3693,6 +3827,7 @@ class DeepseekV41Attention final {
   DeepseekV41AttentionProjection projection_;
   std::unique_ptr<DeepseekV41Indexer> indexer_;
   torch::Tensor compressor_kv_gate_weight_;
+  torch::Tensor compressor_kv_gate_bf16_;
   torch::Tensor compressor_kv_gate_tp8_;
   ProcessGroup* decode_tp_group_ = nullptr;
   bool decode_h8_enabled_ = false;

@@ -4674,6 +4674,19 @@ __global__ void __launch_bounds__(256) w5v_indexer_score_paged_q1_wmma_kernel(
     int64_t page_size,
     int64_t max_pages,
     int64_t ratio);
+
+template <int NumQ, typename TableT, typename PosT>
+__global__ void __launch_bounds__(256) w6j_indexer_score_paged_qN_wmma_kernel(
+    const uint16_t* __restrict__ q_bf16,
+    const uint16_t* __restrict__ cache_bf16,
+    const TableT* __restrict__ table,
+    const uint16_t* __restrict__ hw_bf16,
+    const PosT* __restrict__ pos_ptr,
+    float* __restrict__ out_scores,
+    int64_t committed,
+    int64_t page_size,
+    int64_t max_pages,
+    int64_t ratio);
 }  // namespace
 
 torch::Tensor v13_indexer_score_paged_q1_bf16(
@@ -4724,17 +4737,42 @@ torch::Tensor v13_indexer_score_paged_q1_bf16(
   const uint32_t wmma_grid = (w5z_wmma_max_grid > 0u && raw_wmma_grid > w5z_wmma_max_grid)
       ? w5z_wmma_max_grid : raw_wmma_grid;
   const auto stream = current_musa_stream(qc.device());
+  static const bool w6j_multi_q_wmma = []() {
+    const char* e = std::getenv("XLLM_DSV41_W6J_MULTI_Q_WMMA_IDX");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
   auto launch = [&](auto* tbl_ptr, auto* pos_ptr) {
     if (use_wmma_idx) {
-      const dim3 w_grid(wmma_grid, static_cast<uint32_t>(num_q), 1);
-      w5v_indexer_score_paged_q1_wmma_kernel<<<w_grid, 256, 0, stream>>>(
-          reinterpret_cast<const uint16_t*>(qc.data_ptr<c10::BFloat16>()),
-          reinterpret_cast<const uint16_t*>(index_cache.data_ptr<c10::BFloat16>()),
-          tbl_ptr,
-          reinterpret_cast<const uint16_t*>(hc.data_ptr<c10::BFloat16>()),
-          pos_ptr,
-          out.data_ptr<float>(),
-          committed, index_cache.size(1), tc.size(1), ratio);
+      const uint32_t mq_grid = (raw_wmma_grid > 120u) ? 120u : raw_wmma_grid;
+      if (w6j_multi_q_wmma && num_q == 3) {
+        w6j_indexer_score_paged_qN_wmma_kernel<3><<<dim3(mq_grid, 1, 1), 256, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(qc.data_ptr<c10::BFloat16>()),
+            reinterpret_cast<const uint16_t*>(index_cache.data_ptr<c10::BFloat16>()),
+            tbl_ptr,
+            reinterpret_cast<const uint16_t*>(hc.data_ptr<c10::BFloat16>()),
+            pos_ptr,
+            out.data_ptr<float>(),
+            committed, index_cache.size(1), tc.size(1), ratio);
+      } else if (w6j_multi_q_wmma && num_q == 2) {
+        w6j_indexer_score_paged_qN_wmma_kernel<2><<<dim3(mq_grid, 1, 1), 256, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(qc.data_ptr<c10::BFloat16>()),
+            reinterpret_cast<const uint16_t*>(index_cache.data_ptr<c10::BFloat16>()),
+            tbl_ptr,
+            reinterpret_cast<const uint16_t*>(hc.data_ptr<c10::BFloat16>()),
+            pos_ptr,
+            out.data_ptr<float>(),
+            committed, index_cache.size(1), tc.size(1), ratio);
+      } else {
+        const dim3 w_grid(wmma_grid, static_cast<uint32_t>(num_q), 1);
+        w5v_indexer_score_paged_q1_wmma_kernel<<<w_grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(qc.data_ptr<c10::BFloat16>()),
+            reinterpret_cast<const uint16_t*>(index_cache.data_ptr<c10::BFloat16>()),
+            tbl_ptr,
+            reinterpret_cast<const uint16_t*>(hc.data_ptr<c10::BFloat16>()),
+            pos_ptr,
+            out.data_ptr<float>(),
+            committed, index_cache.size(1), tc.size(1), ratio);
+      }
     } else {
       const dim3 f_grid(grid, static_cast<uint32_t>(num_q), 1);
       w5o_indexer_score_paged_q1_kernel<<<f_grid, 256, 0, stream>>>(
@@ -6630,6 +6668,157 @@ __global__ void __launch_bounds__(256) w5v_indexer_score_paged_q1_wmma_kernel(
   }
 }
 
+template <int NumQ, typename TableT, typename PosT>
+__global__ void __launch_bounds__(256) w6j_indexer_score_paged_qN_wmma_kernel(
+    const uint16_t* __restrict__ q_bf16,
+    const uint16_t* __restrict__ cache_bf16,
+    const TableT* __restrict__ table,
+    const uint16_t* __restrict__ hw_bf16,
+    const PosT* __restrict__ pos_ptr,
+    float* __restrict__ out_scores,
+    int64_t committed,
+    int64_t page_size,
+    int64_t max_pages,
+    int64_t ratio) {
+  __shared__ uint4 sq_v[NumQ][512];
+  __shared__ float shw[NumQ][32];
+  const uint4* q_src = reinterpret_cast<const uint4*>(q_bf16);
+#pragma unroll
+  for (int q = 0; q < NumQ; ++q) {
+    for (int32_t i = threadIdx.x; i < 512; i += 256) {
+      sq_v[q][i] = q_src[q * 512 + i];
+    }
+    if (threadIdx.x < 32) {
+      shw[q][threadIdx.x] =
+          __uint_as_float(static_cast<uint32_t>(hw_bf16[q * 32 + threadIdx.x]) << 16);
+    }
+  }
+  __syncthreads();
+
+  const int32_t warp = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t quad = lane & 3;
+  const int32_t frag_row = lane >> 2;
+  const int32_t acc_row = lane >> 3;
+  const int32_t col8 = lane & 7;
+
+  int64_t vis[NumQ];
+  int64_t max_vis = 0;
+#pragma unroll
+  for (int q = 0; q < NumQ; ++q) {
+    int64_t v = (static_cast<int64_t>(pos_ptr[q]) + 1) / ratio;
+    if (v < 0) v = 0;
+    if (v > committed) v = committed;
+    vis[q] = v;
+    if (v > max_vis) max_vis = v;
+  }
+
+  const int64_t num_groups = (committed + 7) >> 3;
+  const int64_t g_stride = static_cast<int64_t>(gridDim.x) * 8;
+  const uint4 zero4 = make_uint4(0, 0, 0, 0);
+
+  for (int64_t g = static_cast<int64_t>(blockIdx.x) * 8 + warp; g < num_groups; g += g_stride) {
+    const int64_t t_base = g << 3;
+    if (t_base >= max_vis) {
+      if (lane < 8 && (t_base + lane) < committed) {
+#pragma unroll
+        for (int q = 0; q < NumQ; ++q) {
+          out_scores[q * committed + t_base + lane] = -INFINITY;
+        }
+      }
+      continue;
+    }
+    const int64_t pg_idx = t_base / page_size;
+    const int64_t pg_off = t_base - pg_idx * page_size;
+    const int64_t blk = (pg_idx < max_pages) ? static_cast<int64_t>(table[pg_idx]) : -1;
+    if (blk < 0) {
+      if (lane < 8 && (t_base + lane) < committed) {
+#pragma unroll
+        for (int q = 0; q < NumQ; ++q) {
+          out_scores[q * committed + t_base + lane] = -INFINITY;
+        }
+      }
+      continue;
+    }
+    const int64_t tok = t_base + frag_row;
+    const bool tok_valid = (tok < max_vis);
+    const int64_t safe_frag = tok_valid ? frag_row : 0;
+    const uint4* k_ptr = reinterpret_cast<const uint4*>(
+        cache_bf16 + (blk * page_size + pg_off + safe_frag) * 128);
+
+    int32_t acc0[NumQ][4];
+    int32_t acc1[NumQ][4];
+#pragma unroll
+    for (int q = 0; q < NumQ; ++q) {
+      acc0[q][0] = acc0[q][1] = acc0[q][2] = acc0[q][3] = 0;
+      acc1[q][0] = acc1[q][1] = acc1[q][2] = acc1[q][3] = 0;
+    }
+
+#pragma unroll
+    for (int32_t ks = 0; ks < 4; ++ks) {
+      const int32_t off = ks * 4 + quad;
+      const uint4 va = tok_valid ? __ldg(k_ptr + off) : zero4;
+      const int32_t a0[2] = {static_cast<int32_t>(va.x), static_cast<int32_t>(va.y)};
+      const int32_t a1[2] = {static_cast<int32_t>(va.z), static_cast<int32_t>(va.w)};
+#pragma unroll
+      for (int q = 0; q < NumQ; ++q) {
+        const uint4 vb0 = sq_v[q][(frag_row + 0) * 16 + off];
+        const uint4 vb1 = sq_v[q][(frag_row + 8) * 16 + off];
+        const int32_t b0_0[4] = {static_cast<int32_t>(vb0.x), static_cast<int32_t>(vb0.y),
+                                 static_cast<int32_t>(vb1.x), static_cast<int32_t>(vb1.y)};
+        const int32_t b0_1[4] = {static_cast<int32_t>(vb0.z), static_cast<int32_t>(vb0.w),
+                                 static_cast<int32_t>(vb1.z), static_cast<int32_t>(vb1.w)};
+        w5u_mma_bf16_m8n16k16(acc0[q], a0, b0_0);
+        w5u_mma_bf16_m8n16k16(acc0[q], a1, b0_1);
+
+        const uint4 vb2 = sq_v[q][(frag_row + 16) * 16 + off];
+        const uint4 vb3 = sq_v[q][(frag_row + 24) * 16 + off];
+        const int32_t b1_0[4] = {static_cast<int32_t>(vb2.x), static_cast<int32_t>(vb2.y),
+                                 static_cast<int32_t>(vb3.x), static_cast<int32_t>(vb3.y)};
+        const int32_t b1_1[4] = {static_cast<int32_t>(vb2.z), static_cast<int32_t>(vb2.w),
+                                 static_cast<int32_t>(vb3.z), static_cast<int32_t>(vb3.w)};
+        w5u_mma_bf16_m8n16k16(acc1[q], a0, b1_0);
+        w5u_mma_bf16_m8n16k16(acc1[q], a1, b1_1);
+      }
+    }
+
+    auto contrib = [](int32_t raw_i, float hw) -> float {
+      const float d = __int_as_float(raw_i);
+      if (d > 0.0f) {
+        return w5v_bf16_round_f32(w5v_bf16_round_f32(d) * hw);
+      }
+      return 0.0f;
+    };
+
+#pragma unroll
+    for (int q = 0; q < NumQ; ++q) {
+      const float hw0 = shw[q][col8];
+      const float hw1 = shw[q][col8 + 8];
+      const float hw2 = shw[q][col8 + 16];
+      const float hw3 = shw[q][col8 + 24];
+      float s_lo = contrib(acc0[q][0], hw0) + contrib(acc0[q][1], hw1) +
+                   contrib(acc1[q][0], hw2) + contrib(acc1[q][1], hw3);
+      float s_hi = contrib(acc0[q][2], hw0) + contrib(acc0[q][3], hw1) +
+                   contrib(acc1[q][2], hw2) + contrib(acc1[q][3], hw3);
+#pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        s_lo += __shfl_xor_sync(0xffffffffu, s_lo, off);
+        s_hi += __shfl_xor_sync(0xffffffffu, s_hi, off);
+      }
+      if (col8 == 0) {
+        const int64_t t0 = t_base + acc_row;
+        const int64_t t4 = t_base + acc_row + 4;
+        if (t0 < committed) {
+          out_scores[q * committed + t0] = (t0 < vis[q]) ? w5v_bf16_round_f32(s_lo) : -INFINITY;
+        }
+        if (t4 < committed) {
+          out_scores[q * committed + t4] = (t4 < vis[q]) ? w5v_bf16_round_f32(s_hi) : -INFINITY;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -7073,6 +7262,132 @@ torch::Tensor v13_w5w_dequant_fp8_b32_to_bf16(
       k_blk32);
   check_musa_kernel_launch("v13_w5w_dequant_fp8_b32_to_bf16");
   return out;
+}
+
+
+namespace {
+
+template <typename TableT>
+__global__ void __launch_bounds__(256) w6j_batched_paged_scatter_2caches_kernel(
+    c10::BFloat16* __restrict__ cache_a,
+    const TableT* __restrict__ table_a,
+    const c10::BFloat16* __restrict__ vals_a,
+    int64_t bs_a,
+    int64_t tc_a,
+    int64_t crows_a,
+    int64_t ch_a,
+    c10::BFloat16* __restrict__ cache_b,
+    const TableT* __restrict__ table_b,
+    const c10::BFloat16* __restrict__ vals_b,
+    int64_t bs_b,
+    int64_t tc_b,
+    int64_t crows_b,
+    int64_t ch_b,
+    const int64_t* __restrict__ rows,
+    int64_t rows_ratio,
+    int64_t rows_per_req) {
+  const int64_t r_idx = static_cast<int64_t>(blockIdx.x);
+  const int64_t req = r_idx / rows_per_req;
+  const int64_t logical = w5_floor_div_i64(rows[r_idx], rows_ratio);
+
+  // Cache A (index)
+  {
+    const int64_t pg = w5_floor_div_i64(logical, bs_a);
+    const int64_t in_blk = logical - pg * bs_a;
+    if (pg >= 0 && pg < tc_a) {
+      const int64_t page = static_cast<int64_t>(table_a[req * tc_a + pg]);
+      const int64_t target = page * bs_a + in_blk;
+      if (target >= 0 && target < crows_a) {
+        const c10::BFloat16* src = vals_a + r_idx * ch_a;
+        c10::BFloat16* dst = cache_a + target * ch_a;
+        if ((ch_a & 7) == 0 &&
+            (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u)) {
+          const int64_t vec_n = ch_a >> 3;
+          const uint4* sv = reinterpret_cast<const uint4*>(src);
+          uint4* dv = reinterpret_cast<uint4*>(dst);
+          for (int64_t v = threadIdx.x; v < vec_n; v += blockDim.x) dv[v] = sv[v];
+        } else {
+          for (int64_t c = threadIdx.x; c < ch_a; c += blockDim.x) dst[c] = src[c];
+        }
+      }
+    }
+  }
+
+  // Cache B (key)
+  {
+    const int64_t pg = w5_floor_div_i64(logical, bs_b);
+    const int64_t in_blk = logical - pg * bs_b;
+    if (pg >= 0 && pg < tc_b) {
+      const int64_t page = static_cast<int64_t>(table_b[req * tc_b + pg]);
+      const int64_t target = page * bs_b + in_blk;
+      if (target >= 0 && target < crows_b) {
+        const c10::BFloat16* src = vals_b + r_idx * ch_b;
+        c10::BFloat16* dst = cache_b + target * ch_b;
+        if ((ch_b & 7) == 0 &&
+            (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u)) {
+          const int64_t vec_n = ch_b >> 3;
+          const uint4* sv = reinterpret_cast<const uint4*>(src);
+          uint4* dv = reinterpret_cast<uint4*>(dst);
+          for (int64_t v = threadIdx.x; v < vec_n; v += blockDim.x) dv[v] = sv[v];
+        } else {
+          for (int64_t c = threadIdx.x; c < ch_b; c += blockDim.x) dst[c] = src[c];
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void v13_w6j_batched_paged_scatter_2caches(
+    torch::Tensor& cache_a,
+    const torch::Tensor& table_a,
+    const torch::Tensor& vals_a,
+    torch::Tensor& cache_b,
+    const torch::Tensor& table_b,
+    const torch::Tensor& vals_b,
+    const torch::Tensor& rows,
+    int64_t rows_ratio,
+    int64_t num_reqs,
+    int64_t rows_per_req) {
+  const int64_t total_rows = num_reqs * rows_per_req;
+  if (total_rows == 0) return;
+  CHECK_EQ(table_a.scalar_type(), table_b.scalar_type());
+  CHECK_EQ(rows.scalar_type(), torch::kInt64);
+  torch::DeviceGuard guard(cache_a.device());
+  const torch::Tensor ta = table_a.contiguous();
+  const torch::Tensor tb = table_b.contiguous();
+  const torch::Tensor va = vals_a.contiguous();
+  const torch::Tensor vb = vals_b.contiguous();
+  const torch::Tensor rc = rows.contiguous();
+  const auto stream = current_musa_stream(cache_a.device());
+  auto launch = [&](auto* pa, auto* pb) {
+    w6j_batched_paged_scatter_2caches_kernel<<<
+        static_cast<uint32_t>(total_rows), 256, 0, stream>>>(
+        cache_a.data_ptr<c10::BFloat16>(),
+        pa,
+        va.data_ptr<c10::BFloat16>(),
+        cache_a.size(1),
+        ta.size(1),
+        cache_a.size(0) * cache_a.size(1),
+        cache_a.size(2),
+        cache_b.data_ptr<c10::BFloat16>(),
+        pb,
+        vb.data_ptr<c10::BFloat16>(),
+        cache_b.size(1),
+        tb.size(1),
+        cache_b.size(0) * cache_b.size(1),
+        cache_b.size(2),
+        rc.data_ptr<int64_t>(),
+        rows_ratio,
+        rows_per_req);
+  };
+  if (ta.scalar_type() == torch::kInt32) {
+    launch(ta.data_ptr<int32_t>(), tb.data_ptr<int32_t>());
+  } else {
+    launch(ta.data_ptr<int64_t>(), tb.data_ptr<int64_t>());
+  }
+  check_musa_kernel_launch("v13_w6j_batched_paged_scatter_2caches");
 }
 
 }  // namespace xllm::kernel::musa

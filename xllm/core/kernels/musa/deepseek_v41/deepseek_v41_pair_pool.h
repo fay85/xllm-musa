@@ -45,4 +45,19 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_pair_pool_verify(
     bool starts_odd,
     int64_t block_size);
 
+// W6J-2: Single-launch float4 batched pair_pool + exact BF16-rounded RMSNorm + batched park_tail
+// for per_req_q == 6, D == 512, fused [num_reqs*6, 1024] FP32 [values|scores].
+std::tuple<torch::Tensor, torch::Tensor>
+deepseek_v41_pair_pool_verify_batched_norm(
+    const torch::Tensor& fused_kv_gate,
+    const torch::Tensor& swa_table,
+    torch::Tensor& value_state,
+    torch::Tensor& score_state,
+    const torch::Tensor& positions,
+    const torch::Tensor& norm_weight,
+    double norm_eps,
+    int64_t block_size,
+    int64_t num_reqs,
+    int64_t per_req_q);
+
 }  // namespace xllm::kernel::musa

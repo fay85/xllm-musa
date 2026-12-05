@@ -992,9 +992,19 @@ class DeepseekV41Moe final {
       input = ag_out.reshape({-1, local.size(1)});
       {
         const DeepseekV41ProfileRange grange("V41/MoE/gate_rows_allgather");
-        const torch::Tensor all =
-            ep_group_->allgather_base_sync(packed_gate)
-                .reshape({local.size(0) * ep_group_->world_size(), 2 * topk_gate});
+        static const bool w6j_gate_ipc =
+            util::get_bool_env("XLLM_DSV41_W6J_PREFILL_GATE_IPC_AG", true);
+        torch::Tensor pg_c = packed_gate.contiguous();
+        torch::Tensor all;
+        if (w6j_gate_ipc && static_cast<int64_t>(pg_c.nbytes()) <= 65536) {
+          if (auto cag = musa_allgather_custom(ep_group_, pg_c)) {
+            all = cag->reshape({local.size(0) * ep_group_->world_size(), 2 * topk_gate});
+          }
+        }
+        if (!all.defined()) {
+          all = ep_group_->allgather_base_sync(pg_c)
+                    .reshape({local.size(0) * ep_group_->world_size(), 2 * topk_gate});
+        }
         weights = all.narrow(1, 0, topk_gate).contiguous().view(torch::kFloat32);
         indices = all.narrow(1, topk_gate, topk_gate).to(torch::kInt64).contiguous();
       }

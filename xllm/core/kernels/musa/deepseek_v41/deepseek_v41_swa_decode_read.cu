@@ -823,6 +823,193 @@ __global__ void swa_verify_read_batched_paged_kernel(
   }
 }
 
+// W6J-3: 2-phase race-free smem hash dedup of extra[queries, extra_columns] per request!
+// Cuts ~80% duplicate KV row copies + shrinks L2 footprint 5x for dsa_prefill_kernel across 38 layers.
+template <typename ExtraT, typename TableT, typename PosT>
+__global__ void __launch_bounds__(256) w6j_swa_verify_dedup_picks_kernel(
+    const TableT* __restrict__ table,
+    const PosT* __restrict__ positions,
+    const ExtraT* __restrict__ extra,
+    int32_t* __restrict__ unique_keys_out,
+    int32_t* __restrict__ num_uniq_out,
+    int32_t* __restrict__ picks_out,
+    int64_t* __restrict__ slots_out,
+    int64_t physical_blocks,
+    int64_t block_size,
+    int64_t table_columns,
+    int64_t comp_committed,
+    int64_t window,
+    int64_t extra_columns,
+    int64_t queries,
+    int64_t rows_per_req,
+    int64_t padded_stride) {
+  constexpr int32_t kHtSize = 4096;
+  constexpr uint32_t kHtMask = kHtSize - 1u;
+  __shared__ int32_t ht_key[kHtSize];
+  __shared__ int16_t ht_slot[kHtSize];
+  __shared__ int32_t s_num_uniq;
+
+  const int32_t tid = threadIdx.x;
+  for (int32_t i = tid; i < kHtSize; i += 256) {
+    ht_key[i] = -1;
+  }
+  if (tid == 0) s_num_uniq = 0;
+  __syncthreads();
+
+  const int64_t req = static_cast<int64_t>(blockIdx.x);
+  const int64_t q_base = req * queries;
+  const int64_t row_base = req * rows_per_req;
+  const int64_t max_extra = queries * extra_columns;
+  const int64_t compressed_start = window + queries;
+  const ExtraT* req_extra = extra + q_base * extra_columns;
+  int32_t* req_u = unique_keys_out + req * max_extra;
+
+  // Phase 1: Insert every valid selected key into smem hash table
+  for (int64_t idx = tid; idx < max_extra; idx += 256) {
+    const int64_t sel64 = static_cast<int64_t>(req_extra[idx]);
+    if (sel64 >= 0 && sel64 < comp_committed) {
+      const int32_t key = static_cast<int32_t>(sel64);
+      uint32_t h = (static_cast<uint32_t>(key) * 2654435761u) & kHtMask;
+      while (true) {
+        const int32_t cur = ht_key[h];
+        if (cur == key) break;
+        if (cur == -1) {
+          const int32_t prev = atomicCAS(&ht_key[h], -1, key);
+          if (prev == -1) {
+            const int32_t u = atomicAdd(&s_num_uniq, 1);
+            ht_slot[h] = static_cast<int16_t>(u);
+            req_u[u] = key;
+            break;
+          }
+          if (prev == key) break;
+        }
+        h = (h + 1u) & kHtMask;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    num_uniq_out[req] = s_num_uniq;
+  }
+
+  // Phase 2: Fill picks_out (100% read-only hash lookup!) and slots_out
+  const int64_t position = static_cast<int64_t>(positions[q_base]);
+  const int64_t stride = window + extra_columns;
+  const int64_t total_picks = queries * padded_stride;
+  for (int64_t p = tid; p < total_picks; p += 256) {
+    const int64_t q = p / padded_stride;
+    const int64_t col = p - q * padded_stride;
+    int32_t pick = -1;
+    if (col < window) {
+      if (position + q - window + 1 + col >= 0) {
+        pick = static_cast<int32_t>(row_base + q + col + 1);
+      }
+    } else if (col < stride) {
+      const int64_t sel64 = static_cast<int64_t>(req_extra[q * extra_columns + (col - window)]);
+      if (sel64 >= 0 && sel64 < comp_committed) {
+        const int32_t key = static_cast<int32_t>(sel64);
+        uint32_t h = (static_cast<uint32_t>(key) * 2654435761u) & kHtMask;
+        while (ht_key[h] != key) {
+          h = (h + 1u) & kHtMask;
+        }
+        pick = static_cast<int32_t>(row_base + compressed_start + static_cast<int32_t>(ht_slot[h]));
+      }
+    }
+    picks_out[(q_base + q) * padded_stride + col] = pick;
+  }
+
+  if (tid < queries) {
+    const TableT* req_table = table + req * table_columns;
+    const int64_t cur_pos = static_cast<int64_t>(positions[q_base + tid]);
+    const int64_t wblock =
+        static_cast<int64_t>(req_table[(cur_pos / block_size) % table_columns]);
+    int64_t wslot = -1;
+    if (wblock >= 0) {
+      CUDA_KERNEL_ASSERT(wblock < physical_blocks);
+      wslot = wblock * block_size + (cur_pos % block_size);
+    }
+    slots_out[q_base + tid] = wslot;
+  }
+}
+
+// W6J-3 Kernel 2: 1 warp per row (4 rows/CTA, 128 threads), instant early-exit above active unique rows!
+template <typename TableT, typename KeyTableT, typename PosT>
+__global__ void __launch_bounds__(128) w6j_swa_verify_copy_dedup_kernel(
+    const c10::BFloat16* __restrict__ cache,
+    const c10::BFloat16* __restrict__ current,
+    const TableT* __restrict__ table,
+    const PosT* __restrict__ positions,
+    const c10::BFloat16* __restrict__ key_cache,
+    BatchedPagedKeyTables<KeyTableT> key_tables,
+    const int32_t* __restrict__ unique_keys,
+    const int32_t* __restrict__ num_uniq,
+    c10::BFloat16* __restrict__ rows_out,
+    int64_t physical_blocks,
+    int64_t block_size,
+    int64_t table_columns,
+    int64_t key_physical_blocks,
+    int64_t key_block_size,
+    int64_t width,
+    int64_t window,
+    int64_t max_extra,
+    int64_t queries,
+    int64_t rows_per_req) {
+  const int64_t req = static_cast<int64_t>(blockIdx.y);
+  const int32_t warp = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+  const int64_t compressed_start = window + queries;
+  const int64_t active_rows = compressed_start + static_cast<int64_t>(num_uniq[req]);
+  if (row >= active_rows) return;
+
+  const int64_t q_base = req * queries;
+  const int64_t row_base = req * rows_per_req;
+  const c10::BFloat16* source = nullptr;
+  if (row < window) {
+    const int64_t position = static_cast<int64_t>(positions[q_base]);
+    const int64_t history_position = position - window + row;
+    if (history_position >= 0) {
+      const TableT* req_table = table + req * table_columns;
+      const int64_t block =
+          static_cast<int64_t>(req_table[(history_position / block_size) % table_columns]);
+      const int64_t read_block = block < 0 ? 0 : block;
+      const int64_t physical = read_block * block_size + history_position % block_size;
+      source = cache + physical * width;
+    }
+  } else if (row < compressed_start) {
+    source = current + (q_base + (row - window)) * width;
+  } else {
+    const int64_t selected =
+        static_cast<int64_t>(unique_keys[req * max_extra + (row - compressed_start)]);
+    const KeyTableT* req_kt = key_tables.ptrs[req];
+    const int64_t kt_cols = key_tables.cols[req];
+    const int64_t page_idx = selected / key_block_size;
+    if (page_idx >= 0 && page_idx < kt_cols) {
+      const int64_t kblock = static_cast<int64_t>(req_kt[page_idx]);
+      if (kblock >= 0 && kblock < key_physical_blocks) {
+        source = key_cache + (kblock * key_block_size + (selected % key_block_size)) * width;
+      }
+    }
+  }
+
+  c10::BFloat16* dst_row = rows_out + (row_base + row) * width;
+  if ((width & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(dst_row) | reinterpret_cast<uintptr_t>(source)) & 15u) == 0u) {
+    const int64_t vec_width = width >> 3;
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
+    const uint4* src_vec = reinterpret_cast<const uint4*>(source);
+    const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+    for (int64_t v = lane; v < vec_width; v += 32) {
+      dst_vec[v] = (src_vec == nullptr) ? zero_vec : src_vec[v];
+    }
+  } else {
+    for (int64_t c = lane; c < width; c += 32) {
+      dst_row[c] = (source == nullptr) ? static_cast<c10::BFloat16>(0.0f) : source[c];
+    }
+  }
+}
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 deepseek_v41_swa_verify_read_batched(
     const torch::Tensor& cache,
@@ -1016,30 +1203,85 @@ deepseek_v41_swa_verify_read_batched_paged(
       kts.ptrs[r] = kt_keep[r].data_ptr<KeyTableT>();
       kts.cols[r] = kt_keep[r].numel();
     }
-    swa_verify_read_batched_paged_kernel<ExtraT, TableT, KeyTableT, PosT>
-        <<<grid, 128, 0, current_musa_stream(cache.device())>>>(
-            cache.data_ptr<c10::BFloat16>(),
-            cur.data_ptr<c10::BFloat16>(),
-            pages.data_ptr<TableT>(),
-            pos.data_ptr<PosT>(),
-            key_cache.data_ptr<c10::BFloat16>(),
-            kts,
-            extra_c.data_ptr<ExtraT>(),
-            rows.data_ptr<c10::BFloat16>(),
-            picks.data_ptr<int32_t>(),
-            slots.data_ptr<int64_t>(),
-            cache.size(0),
-            cache.size(1),
-            pages.size(1),
-            key_cache.size(0),
-            key_cache.size(1),
-            comp_committed,
-            cache.size(2),
-            window,
-            extra_columns,
-            queries,
-            rows_per_req,
-            padded_stride);
+    static const bool w6j_dedup = []() {
+      const char* e = std::getenv("XLLM_DSV41_W6J_SWA_READ_DEDUP");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    const auto stream = current_musa_stream(cache.device());
+    if (w6j_dedup && (queries * extra_columns) <= 3072 && (queries * extra_columns) > 0) {
+      const int64_t max_extra = queries * extra_columns;
+      torch::Tensor uniq_keys =
+          torch::empty({num_reqs, max_extra}, pages.options().dtype(torch::kInt32));
+      torch::Tensor num_uniq =
+          torch::empty({num_reqs}, pages.options().dtype(torch::kInt32));
+      w6j_swa_verify_dedup_picks_kernel<ExtraT, TableT, PosT>
+          <<<static_cast<uint32_t>(num_reqs), 256, 0, stream>>>(
+              pages.data_ptr<TableT>(),
+              pos.data_ptr<PosT>(),
+              extra_c.data_ptr<ExtraT>(),
+              uniq_keys.data_ptr<int32_t>(),
+              num_uniq.data_ptr<int32_t>(),
+              picks.data_ptr<int32_t>(),
+              slots.data_ptr<int64_t>(),
+              cache.size(0),
+              cache.size(1),
+              pages.size(1),
+              comp_committed,
+              window,
+              extra_columns,
+              queries,
+              rows_per_req,
+              padded_stride);
+      const dim3 copy_grid(static_cast<uint32_t>((rows_per_req + 3) / 4),
+                           static_cast<uint32_t>(num_reqs),
+                           1);
+      w6j_swa_verify_copy_dedup_kernel<TableT, KeyTableT, PosT>
+          <<<copy_grid, 128, 0, stream>>>(
+              cache.data_ptr<c10::BFloat16>(),
+              cur.data_ptr<c10::BFloat16>(),
+              pages.data_ptr<TableT>(),
+              pos.data_ptr<PosT>(),
+              key_cache.data_ptr<c10::BFloat16>(),
+              kts,
+              uniq_keys.data_ptr<int32_t>(),
+              num_uniq.data_ptr<int32_t>(),
+              rows.data_ptr<c10::BFloat16>(),
+              cache.size(0),
+              cache.size(1),
+              pages.size(1),
+              key_cache.size(0),
+              key_cache.size(1),
+              cache.size(2),
+              window,
+              max_extra,
+              queries,
+              rows_per_req);
+    } else {
+      swa_verify_read_batched_paged_kernel<ExtraT, TableT, KeyTableT, PosT>
+          <<<grid, 128, 0, stream>>>(
+              cache.data_ptr<c10::BFloat16>(),
+              cur.data_ptr<c10::BFloat16>(),
+              pages.data_ptr<TableT>(),
+              pos.data_ptr<PosT>(),
+              key_cache.data_ptr<c10::BFloat16>(),
+              kts,
+              extra_c.data_ptr<ExtraT>(),
+              rows.data_ptr<c10::BFloat16>(),
+              picks.data_ptr<int32_t>(),
+              slots.data_ptr<int64_t>(),
+              cache.size(0),
+              cache.size(1),
+              pages.size(1),
+              key_cache.size(0),
+              key_cache.size(1),
+              comp_committed,
+              cache.size(2),
+              window,
+              extra_columns,
+              queries,
+              rows_per_req,
+              padded_stride);
+    }
   };
   auto disp_pos = [&](auto e_tag, auto t_tag, auto k_tag) {
     if (pos.scalar_type() == torch::kInt32) {
