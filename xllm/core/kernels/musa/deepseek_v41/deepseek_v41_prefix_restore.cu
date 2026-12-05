@@ -74,7 +74,10 @@ std::vector<torch::Tensor> deepseek_v41_snapshot_prefix(
     int64_t ratio,
     bool ring,
     bool recurrent,
-    int64_t swa_block_size) {
+    int64_t swa_block_size,
+    const torch::Tensor& slots_out,
+    const torch::Tensor& prefixes_out,
+    const torch::Tensor& values_out) {
   CHECK(cache.defined() && table.defined());
   CHECK(cache.device().type() == torch::kPrivateUse1);
   CHECK_EQ(cache.device(), table.device());
@@ -106,9 +109,34 @@ std::vector<torch::Tensor> deepseek_v41_snapshot_prefix(
     CHECK_LE(first + count, table.size(1) * cache.size(1));
   }
   torch::DeviceGuard guard(cache.device());
-  auto slots = torch::empty({count}, table.options().dtype(torch::kInt64));
-  auto prefixes = torch::empty_like(slots);
-  auto values = torch::empty({count, cache.size(2)}, cache.options());
+  torch::Tensor slots;
+  torch::Tensor prefixes;
+  torch::Tensor values;
+  if (slots_out.defined()) {
+    // Round 57: arena-carved outputs; the kernel overwrites every element.
+    CHECK_EQ(slots_out.dim(), 1);
+    CHECK_EQ(slots_out.scalar_type(), torch::kInt64);
+    CHECK_EQ(slots_out.numel(), count);
+    CHECK_EQ(prefixes_out.dim(), 1);
+    CHECK_EQ(prefixes_out.scalar_type(), torch::kInt64);
+    CHECK_EQ(prefixes_out.numel(), count);
+    CHECK_EQ(values_out.dim(), 2);
+    CHECK_EQ(values_out.scalar_type(), cache.scalar_type());
+    CHECK_EQ(values_out.size(0), count);
+    CHECK_EQ(values_out.size(1), cache.size(2));
+    for (const torch::Tensor& tensor :
+         {slots_out, prefixes_out, values_out}) {
+      CHECK_EQ(tensor.device(), cache.device());
+      CHECK(tensor.is_contiguous());
+    }
+    slots = slots_out;
+    prefixes = prefixes_out;
+    values = values_out;
+  } else {
+    slots = torch::empty({count}, table.options().dtype(torch::kInt64));
+    prefixes = torch::empty_like(slots);
+    values = torch::empty({count, cache.size(2)}, cache.options());
+  }
   if (count > 0) {
     const auto launch = [&](auto* page_ids) {
       snapshot_prefix_kernel<<<static_cast<uint32_t>(count),
