@@ -509,9 +509,11 @@ class DeepseekV41TextModel final {
     // Wave 5A-1: allow early residual partition for ALL prefills > replay_window_
     // (129..16384); at late_layer_start_, if Rank 7 alone holds < replay_window_
     // real rows, gather via allgather_base_sync + narrow!
+    static const int64_t w6f_part_min_rows =
+        util::get_int_env("XLLM_DSV41_W6F_PART_EARLY_MIN_ROWS", 0);
     const bool partition_early =
         prefill_residual_partition_ && decode_capacity == 0 &&
-        bounded_replay_ && valid_total_n > replay_window_ &&
+        bounded_replay_ && valid_total_n > std::max(replay_window_, w6f_part_min_rows) &&
         work_ids.numel() % attention_group_->world_size() == 0 &&
         (work_ids.numel() / attention_group_->world_size()) >= 16;
     if (partition_early) {

@@ -792,13 +792,15 @@ class DeepseekV41Gate final {
           input, weight_bf16_, bias_, vision_bias_, ids_t, image_token_id_,
           normalize_, scale_);
     }
-    // Wave 5P-1 / W5T-3: Dedicated 12.1us exact-FP32 384-CTA gate GEMV for M<=6 (beats 37.6us MATE gate!)
+    // Wave 5P-1 / W6F-3: Dedicated exact-FP32 384-CTA gate GEMV lifted to M<=24!
     static const bool w5p_gate =
         util::get_bool_env("XLLM_DSV41_W5T_FAST_GATE_GEMV", false) ||
         util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
+    static const int64_t w6f_gate_max_rows =
+        util::get_int_env("XLLM_DSV41_W6F_FAST_GATE_MAX_ROWS", 24);
     if (w5p_gate && weight_bf16_.defined() &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) > 0 && input.size(0) <= 6 &&
+        input.size(0) > 0 && input.size(0) <= w6f_gate_max_rows &&
         (input.size(1) % 8) == 0 && weight_bf16_.size(0) <= 512) {
       const torch::Tensor logits =
           kernel::musa::v13_w5p_bf16_gemv_f32_out(input, weight_bf16_);

@@ -1380,9 +1380,22 @@ class DeepseekV41Attention final {
     int64_t pre_idx_local_toks = 0;
     if (enable_batched_hoist) {
       if (config_.mode == DeepseekV41AttentionMode::FULL) {
+        static const bool w6f_fused_comp =
+            util::get_bool_env("XLLM_DSV41_W6F_FUSED_COMPRESSOR_BATCHED", true);
         if (config_.ratio == 1) {
           pre_comp_values =
               torch::linear(hidden, weights_.compressor_kv).contiguous();
+        } else if (w6f_fused_comp && hidden.scalar_type() == torch::kBFloat16 &&
+                   hidden.size(0) > 0 && hidden.size(0) <= 32 &&
+                   (hidden.size(1) % 4) == 0 &&
+                   weights_.compressor_kv.scalar_type() == torch::kFloat32 &&
+                   weights_.compressor_gate.has_value() &&
+                   weights_.compressor_gate->scalar_type() == torch::kFloat32) {
+          std::tie(pre_comp_values, pre_comp_scores) =
+              kernel::musa::v13_compressor_kv_gate_fp32(
+                  hidden, weights_.compressor_kv, weights_.compressor_gate.value());
+          LOG_FIRST_N(INFO, 2) << "V41_W6F_FUSED_COMPRESSOR_ACTIVE layer=" << config_.layer
+                               << " rows=" << hidden.size(0);
         } else if (w6b_tp8_comp && tp_group != nullptr &&
                    tp_group->world_size() == 8 &&
                    compressor_kv_gate_tp8_.defined()) {
@@ -1666,6 +1679,13 @@ class DeepseekV41Attention final {
           const bool do_tp_shard_q2 =
               !all_fit_pre && !do_tp_shard_req && tp_shard_all && tp_group != nullptr &&
               tp_group->world_size() == 8 && num_reqs == 2 && per_req_q == 6;
+          static const bool w6f_paged_wmma_bd =
+              util::get_bool_env("XLLM_DSV41_W6F_PAGED_WMMA_INDEXER_BATCHED", true);
+          const bool use_paged_wmma_idx =
+              w6f_paged_wmma_bd && (do_tp_shard_q4 || do_tp_shard_q3 || do_tp_shard_q2) &&
+              indexer_ != nullptr && runtime[0].index.defined() &&
+              runtime[0].index.scalar_type() == torch::kBFloat16 &&
+              runtime[0].index.size(2) == 128;
           std::vector<torch::Tensor> index_views;
           if (indexer_ != nullptr) {
             index_views.resize(num_reqs);
@@ -1712,7 +1732,7 @@ class DeepseekV41Attention final {
             if (!direct_paged_bd1) {
               comp_views.push_back(rt.key_read->materialize());
             }
-            if (need_idx_row) {
+            if (need_idx_row && !use_paged_wmma_idx) {
               index_views[row] = rt.index_read->materialize();
             }
           }
@@ -1827,15 +1847,24 @@ class DeepseekV41Attention final {
                 const int64_t req_id = rank / 2;
                 const int64_t q_off = (rank % 2) * 3;
                 const int64_t tok0 = req_id * 6 + q_off;
-                std::vector<torch::Tensor> local_views{index_views[req_id]};
                 const torch::Tensor local_vis = visible_all.narrow(0, tok0, 3);
-                const torch::Tensor local_scores = indexer_->score_batched(
-                    pre_idx_is_local ? pre_index_query : pre_index_query.narrow(0, tok0, 3),
-                    local_views,
-                    pre_idx_is_local ? pre_head_weights : pre_head_weights.narrow(0, tok0, 3),
-                    positions.narrow(0, tok0, 3),
-                    committed,
-                    config_.ratio);
+                const torch::Tensor lq_t =
+                    pre_idx_is_local ? pre_index_query : pre_index_query.narrow(0, tok0, 3);
+                const torch::Tensor lw_t =
+                    pre_idx_is_local ? pre_head_weights : pre_head_weights.narrow(0, tok0, 3);
+                const torch::Tensor lp_t = positions.narrow(0, tok0, 3);
+                torch::Tensor local_scores;
+                if (use_paged_wmma_idx) {
+                  local_scores = kernel::musa::v13_indexer_score_paged_q1_bf16(
+                      lq_t, runtime[req_id].index, runtime[req_id].index_table,
+                      lw_t, lp_t, committed, config_.ratio);
+                  LOG_FIRST_N(INFO, 2) << "V41_W6F_PAGED_WMMA_IDX_Q4 layer=" << config_.layer
+                                       << " committed=" << committed;
+                } else {
+                  std::vector<torch::Tensor> local_views{index_views[req_id]};
+                  local_scores = indexer_->score_batched(
+                      lq_t, local_views, lw_t, lp_t, committed, config_.ratio);
+                }
                 l2_mark(l2_e3);
                 static const bool w6e_skip_cand =
                     util::get_bool_env("XLLM_DSV41_W5V_SKIP_ALLFIT_CANDIDATES", true);
@@ -1885,15 +1914,22 @@ class DeepseekV41Attention final {
                 const int64_t req_id = (rank < 6) ? (rank / 2) : 0;
                 const int64_t q_off = (rank < 6) ? ((rank % 2) * 3) : 0;
                 const int64_t tok0 = req_id * 6 + q_off;
-                std::vector<torch::Tensor> local_views{index_views[req_id]};
                 const torch::Tensor local_vis = visible_all.narrow(0, tok0, 3);
-                const torch::Tensor local_scores = indexer_->score_batched(
-                    pre_idx_is_local ? pre_index_query : pre_index_query.narrow(0, tok0, 3),
-                    local_views,
-                    pre_idx_is_local ? pre_head_weights : pre_head_weights.narrow(0, tok0, 3),
-                    positions.narrow(0, tok0, 3),
-                    committed,
-                    config_.ratio);
+                const torch::Tensor lq_t =
+                    pre_idx_is_local ? pre_index_query : pre_index_query.narrow(0, tok0, 3);
+                const torch::Tensor lw_t =
+                    pre_idx_is_local ? pre_head_weights : pre_head_weights.narrow(0, tok0, 3);
+                const torch::Tensor lp_t = positions.narrow(0, tok0, 3);
+                torch::Tensor local_scores;
+                if (use_paged_wmma_idx) {
+                  local_scores = kernel::musa::v13_indexer_score_paged_q1_bf16(
+                      lq_t, runtime[req_id].index, runtime[req_id].index_table,
+                      lw_t, lp_t, committed, config_.ratio);
+                } else {
+                  std::vector<torch::Tensor> local_views{index_views[req_id]};
+                  local_scores = indexer_->score_batched(
+                      lq_t, local_views, lw_t, lp_t, committed, config_.ratio);
+                }
                 if (config_.layer == config_.candidate_source) {
                   runtime[0].candidates = indexer_->candidates(
                       local_scores, local_vis, config_.candidate_blocks,
@@ -1933,15 +1969,24 @@ class DeepseekV41Attention final {
                 const int64_t slot_in_req = rank % 4;
                 const int64_t q_off = (slot_in_req < 3) ? (slot_in_req * 2) : 0;
                 const int64_t tok0 = req_id * 6 + q_off;
-                std::vector<torch::Tensor> local_views{index_views[req_id]};
                 const torch::Tensor local_vis = visible_all.narrow(0, tok0, 2);
-                const torch::Tensor local_scores = indexer_->score_batched(
-                    pre_idx_is_local ? pre_index_query : pre_index_query.narrow(0, tok0, 2),
-                    local_views,
-                    pre_idx_is_local ? pre_head_weights : pre_head_weights.narrow(0, tok0, 2),
-                    positions.narrow(0, tok0, 2),
-                    committed,
-                    config_.ratio);
+                const torch::Tensor lq_t =
+                    pre_idx_is_local ? pre_index_query : pre_index_query.narrow(0, tok0, 2);
+                const torch::Tensor lw_t =
+                    pre_idx_is_local ? pre_head_weights : pre_head_weights.narrow(0, tok0, 2);
+                const torch::Tensor lp_t = positions.narrow(0, tok0, 2);
+                torch::Tensor local_scores;
+                if (use_paged_wmma_idx) {
+                  local_scores = kernel::musa::v13_indexer_score_paged_q1_bf16(
+                      lq_t, runtime[req_id].index, runtime[req_id].index_table,
+                      lw_t, lp_t, committed, config_.ratio);
+                  LOG_FIRST_N(INFO, 2) << "V41_W6F_PAGED_WMMA_IDX_Q2 layer=" << config_.layer
+                                       << " committed=" << committed;
+                } else {
+                  std::vector<torch::Tensor> local_views{index_views[req_id]};
+                  local_scores = indexer_->score_batched(
+                      lq_t, local_views, lw_t, lp_t, committed, config_.ratio);
+                }
                 if (config_.layer == config_.candidate_source) {
                   runtime[0].candidates = indexer_->candidates(
                       local_scores, local_vis, config_.candidate_blocks,

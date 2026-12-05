@@ -4507,6 +4507,11 @@ __global__ void __launch_bounds__(256) w5o_indexer_score_paged_q1_kernel(
   __shared__ uint16_t sq[32 * 128];
   __shared__ float shw[32];
 
+  const int64_t q_idx = static_cast<int64_t>(blockIdx.y);
+  q_bf16 += q_idx * 32 * 128;
+  hw_bf16 += q_idx * 32;
+  pos_ptr += q_idx;
+  out_scores += q_idx * committed;
   // Cooperative load q[32,128] via uint4 (512 uint4s / 256 threads = 2 iters!)
   const uint4* q_src = reinterpret_cast<const uint4*>(q_bf16);
   uint4* q_dst = reinterpret_cast<uint4*>(sq);
@@ -4584,6 +4589,13 @@ __global__ void __launch_bounds__(256) w5o_compressor_kv_gate_fp32_kernel(
     int64_t K) {
   const int64_t n = static_cast<int64_t>(blockIdx.x);
   if (n >= N) return;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * MaxM;
+  if (m0 >= M) return;
+  const int64_t m_rem = min(static_cast<int64_t>(MaxM), M - m0);
+  X += m0 * K;
+  out_val += m0 * N;
+  out_sc += m0 * N;
+  M = m_rem;
   const int64_t vec_k = K >> 2;  // float4 = 4 floats = 4 BF16s (uint2)
   const float4* wk = reinterpret_cast<const float4*>(W_kv + n * K);
   const float4* wg = reinterpret_cast<const float4*>(W_gate + n * K);
@@ -4672,7 +4684,9 @@ torch::Tensor v13_indexer_score_paged_q1_bf16(
     const torch::Tensor& position,
     int64_t committed,
     int64_t ratio) {
-  CHECK_EQ(query.size(0), 1);
+  const int64_t num_q = query.size(0);
+  CHECK_GE(num_q, 1);
+  CHECK_LE(num_q, 6);
   CHECK_EQ(query.size(1), 32);
   CHECK_EQ(query.size(2), 128);
   CHECK_EQ(index_cache.size(2), 128);
@@ -4681,7 +4695,7 @@ torch::Tensor v13_indexer_score_paged_q1_bf16(
   const torch::Tensor hc = head_weights.contiguous();
   const torch::Tensor tc = index_table.contiguous();
   const torch::Tensor pc = position.contiguous();
-  torch::Tensor out = torch::empty({1, committed}, qc.options().dtype(torch::kFloat32));
+  torch::Tensor out = torch::empty({num_q, committed}, qc.options().dtype(torch::kFloat32));
   if (committed == 0) return out;
   static const bool w5r_pers_q1 = []() {
     const char* e = std::getenv("XLLM_DSV41_W5R_PERSISTENT_PAGED_Q1");
@@ -4712,7 +4726,8 @@ torch::Tensor v13_indexer_score_paged_q1_bf16(
   const auto stream = current_musa_stream(qc.device());
   auto launch = [&](auto* tbl_ptr, auto* pos_ptr) {
     if (use_wmma_idx) {
-      w5v_indexer_score_paged_q1_wmma_kernel<<<wmma_grid, 256, 0, stream>>>(
+      const dim3 w_grid(wmma_grid, static_cast<uint32_t>(num_q), 1);
+      w5v_indexer_score_paged_q1_wmma_kernel<<<w_grid, 256, 0, stream>>>(
           reinterpret_cast<const uint16_t*>(qc.data_ptr<c10::BFloat16>()),
           reinterpret_cast<const uint16_t*>(index_cache.data_ptr<c10::BFloat16>()),
           tbl_ptr,
@@ -4721,7 +4736,8 @@ torch::Tensor v13_indexer_score_paged_q1_bf16(
           out.data_ptr<float>(),
           committed, index_cache.size(1), tc.size(1), ratio);
     } else {
-      w5o_indexer_score_paged_q1_kernel<<<grid, 256, 0, stream>>>(
+      const dim3 f_grid(grid, static_cast<uint32_t>(num_q), 1);
+      w5o_indexer_score_paged_q1_kernel<<<f_grid, 256, 0, stream>>>(
           reinterpret_cast<const uint16_t*>(qc.data_ptr<c10::BFloat16>()),
           reinterpret_cast<const uint16_t*>(index_cache.data_ptr<c10::BFloat16>()),
           tbl_ptr,
@@ -4752,14 +4768,16 @@ std::pair<torch::Tensor, torch::Tensor> v13_compressor_kv_gate_fp32(
   const int64_t M = xc.size(0);
   const int64_t K = xc.size(1);
   const int64_t N = wkc.size(0);
-  CHECK_LE(M, 6);
+  CHECK_LE(M, 32);
   CHECK_EQ(K % 4, 0);
   torch::DeviceGuard guard(xc.device());
   auto opts = xc.options().dtype(torch::kFloat32);
   torch::Tensor out_val = torch::empty({M, N}, opts);
   torch::Tensor out_sc = torch::empty({M, N}, opts);
   if (M == 0) return {out_val, out_sc};
-  w5o_compressor_kv_gate_fp32_kernel<6><<<static_cast<uint32_t>(N), 256, 0, current_musa_stream(xc.device())>>>(
+  const dim3 c_grid(static_cast<uint32_t>(N),
+                    static_cast<uint32_t>((M + 5) / 6), 1);
+  w5o_compressor_kv_gate_fp32_kernel<6><<<c_grid, 256, 0, current_musa_stream(xc.device())>>>(
       reinterpret_cast<const uint16_t*>(xc.data_ptr<c10::BFloat16>()),
       wkc.data_ptr<float>(), wgc.data_ptr<float>(),
       out_val.data_ptr<float>(), out_sc.data_ptr<float>(),
@@ -4788,7 +4806,16 @@ __global__ void __launch_bounds__(W_PER_GRP * GRPS_PER_CTA * 32) w5p_bf16_gemv_f
     int N,
     int K) {
   constexpr int kCapM = (M_SPEC > 0) ? M_SPEC : 6;
-  const int M_eff = (M_SPEC > 0) ? M_SPEC : M_rt;
+  const int m0 = static_cast<int>(blockIdx.y) * kCapM;
+  if (m0 >= M_rt) return;
+  X += static_cast<int64_t>(m0) * K;
+  if constexpr (OutBF16) {
+    Y_void = reinterpret_cast<uint16_t*>(Y_void) + static_cast<int64_t>(m0) * N;
+  } else {
+    Y_void = reinterpret_cast<float*>(Y_void) + static_cast<int64_t>(m0) * N;
+  }
+  const int M_rem = M_rt - m0;
+  const int M_eff = (M_SPEC > 0) ? M_SPEC : min(kCapM, M_rem);
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int grp = warp / W_PER_GRP;
@@ -5072,30 +5099,28 @@ void launch_w5p_bf16_gemv_dispatch(
     int M, int N, int K, musaStream_t stream) {
   auto launch_m = [&](auto m_tag) {
     constexpr int kM = decltype(m_tag)::value;
+    constexpr int kTile = (kM > 0) ? kM : 6;
+    const uint32_t gy = static_cast<uint32_t>((M + kTile - 1) / kTile);
     if (N <= 512 && K >= 1024) {
-      // gate [384, 5120] -> 12.1us, idx_hw [32, 5120] -> 6.5us!
+      // gate [384, 5120] -> 12.1us (M=6), ~22us (M=24), exact FP32!
       w5p_bf16_gemv_f32_kernel<kM, 1, 8, 1, OutBF16>
-          <<<static_cast<uint32_t>(N), 256, 0, stream>>>(X, W, Y, M, N, K);
+          <<<dim3(static_cast<uint32_t>(N), gy, 1), 256, 0, stream>>>(X, W, Y, M, N, K);
     } else if (N <= 1024 && K >= 2048) {
-      // wo_a_tp8 [1024, 4096] -> 16.5us!
       w5p_bf16_gemv_f32_kernel<kM, 2, 4, 1, OutBF16>
-          <<<static_cast<uint32_t>((N + 1) / 2), 128, 0, stream>>>(X, W, Y, M, N, K);
+          <<<dim3(static_cast<uint32_t>((N + 1) / 2), gy, 1), 128, 0, stream>>>(X, W, Y, M, N, K);
     } else if (K <= 1024) {
-      // o_b_tp8 [5120, 1024] -> 25.7us!
       w5p_bf16_gemv_f32_kernel<kM, 4, 1, 2, OutBF16>
-          <<<static_cast<uint32_t>((N + 7) / 8), 64, 0, stream>>>(X, W, Y, M, N, K);
+          <<<dim3(static_cast<uint32_t>((N + 7) / 8), gy, 1), 64, 0, stream>>>(X, W, Y, M, N, K);
     } else if (K <= 2048) {
-      // q_b_tp8 [4096, 1536] -> 24.4us (M=6), idx_q -> 15.8us (M=1)!
       w5p_bf16_gemv_f32_kernel<kM, 2, 1, 4, OutBF16>
-          <<<static_cast<uint32_t>((N + 7) / 8), 128, 0, stream>>>(X, W, Y, M, N, K);
+          <<<dim3(static_cast<uint32_t>((N + 7) / 8), gy, 1), 128, 0, stream>>>(X, W, Y, M, N, K);
     } else {
-      // qkv_a [2048, 5120] -> 31.4us!
       w5p_bf16_gemv_f32_kernel<kM, 2, 2, 2, OutBF16>
-          <<<static_cast<uint32_t>((N + 3) / 4), 128, 0, stream>>>(X, W, Y, M, N, K);
+          <<<dim3(static_cast<uint32_t>((N + 3) / 4), gy, 1), 128, 0, stream>>>(X, W, Y, M, N, K);
     }
   };
-  if (M == 6) launch_m(std::integral_constant<int, 6>{});
-  else if (M == 5) launch_m(std::integral_constant<int, 5>{});
+  if (M % 6 == 0) launch_m(std::integral_constant<int, 6>{});
+  else if (M % 5 == 0) launch_m(std::integral_constant<int, 5>{});
   else if (M == 1) launch_m(std::integral_constant<int, 1>{});
   else launch_m(std::integral_constant<int, -6>{});
 }
@@ -5242,7 +5267,7 @@ torch::Tensor v13_w5p_bf16_gemv_f32_out(
   const int64_t M = xc.size(0);
   const int64_t K = xc.size(1);
   const int64_t N = wc.size(0);
-  CHECK_LE(M, 6);
+  CHECK_LE(M, 32);
   CHECK_EQ(wc.size(1), K);
   CHECK_EQ(K % 8, 0);
   torch::DeviceGuard guard(xc.device());
@@ -6249,6 +6274,11 @@ __global__ void __launch_bounds__(256) w5v_indexer_score_paged_q1_wmma_kernel(
     int64_t page_size,
     int64_t max_pages,
     int64_t ratio) {
+  const int64_t q_idx = static_cast<int64_t>(blockIdx.y);
+  q_bf16 += q_idx * 32 * 128;
+  hw_bf16 += q_idx * 32;
+  pos_ptr += q_idx;
+  out_scores += q_idx * committed;
   __shared__ uint4 sq_v[32 * 16];
   __shared__ float shw[32];
 

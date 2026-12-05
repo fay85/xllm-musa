@@ -911,7 +911,7 @@ class DeepseekV41Moe final {
         c10::musa::getCurrentMUSAStream(local.device().index()).unwrap();
     const c10::impl::VirtualGuardImpl stream_impl(local.device().type());
     auto launch_shared_overlap = [&]() {
-      if (overlap_shared_rs && overlap_ctx == nullptr && local.size(0) >= 64) {
+      if (overlap_shared_rs && overlap_ctx == nullptr && local.size(0) >= 32) {
         SharedOverlapStream& ctx = shared_overlap_stream(local.device());
         if (ctx.stream != main_stream) {
           overlap_ctx = &ctx;

@@ -73,7 +73,9 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
     const char* p = std::getenv("XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO");
     return (p != nullptr && p[0] != 0) ? std::string(p) : std::string();
   }();
-  if (!mate_indexer_so.empty() && query.size(0) > 64) {
+  static const int64_t w6f_mate_min_q =
+      util::get_int_env("XLLM_DSV41_W6F_MATE_INDEXER_MIN_Q", 16);
+  if (!mate_indexer_so.empty() && query.size(0) >= w6f_mate_min_q) {
     const ffi::Function mqa_fn =
         get_function_from_file(mate_indexer_so, "fp8_mqa_logits_out");
     const torch::Tensor keys_valid = keys.narrow(0, 0, committed).contiguous();
