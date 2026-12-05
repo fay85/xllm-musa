@@ -6,6 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch/torch.h>
 #include <torch/utils.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -18,6 +19,75 @@ struct DeepseekV41PrefixSavedRows {
   torch::Tensor values;
   torch::Tensor prefix_lengths;
 };
+// Round 57: persistent carve arena for per-step DSpark snapshot rows. The
+// verify commit first restores every pending checkpoint (all stale views
+// die) and only then snapshots the new step on the same host thread, so
+// handing arena storage out again is ordered-safe. Every carved tensor is
+// fully overwritten by snapshot_prefix_kernel before any read, so reuse is
+// bit-identical to a fresh allocation. Single-threaded by construction
+// (the native DSpark commit path owns one host thread per rank).
+class DeepseekV41SnapshotArena final {
+ public:
+  explicit DeepseekV41SnapshotArena(int64_t block_bytes = 1 << 20)
+      : block_bytes_(block_bytes) {}
+  void bind(const torch::Device& device) {
+    if (!bound_) {
+      device_ = device;
+      bound_ = true;
+      return;
+    }
+    CHECK_EQ(device, device_) << "snapshot arena changed device";
+  }
+  void begin_step() {
+    for (Block& block : blocks_) {
+      block.used = 0;
+    }
+  }
+  torch::Tensor carve_int64(int64_t count) {
+    return carve_bytes(count * 8).view(torch::kLong);
+  }
+  torch::Tensor carve_rows(int64_t count, const torch::Tensor& like) {
+    const int64_t width = like.size(2);
+    const int64_t bytes = count * width * like.element_size();
+    return carve_bytes(bytes).view(like.scalar_type()).view({count, width});
+  }
+  int64_t persistent_bytes() const {
+    int64_t total = 0;
+    for (const Block& block : blocks_) {
+      total += block.buffer.numel();
+    }
+    return total;
+  }
+
+ private:
+  torch::Tensor carve_bytes(int64_t bytes) {
+    CHECK_GT(bytes, 0);
+    CHECK(bound_);
+    const int64_t aligned = (bytes + 15) & ~int64_t{15};
+    for (Block& block : blocks_) {
+      const int64_t base = (block.used + 15) & ~int64_t{15};
+      if (base + aligned <= block.buffer.numel()) {
+        block.used = base + aligned;
+        return block.buffer.narrow(0, base, bytes);
+      }
+    }
+    const int64_t capacity = std::max(block_bytes_, aligned);
+    blocks_.push_back(
+        Block{torch::empty({capacity}, block_options()), aligned});
+    return blocks_.back().buffer.narrow(0, 0, bytes);
+  }
+  torch::TensorOptions block_options() const {
+    return torch::TensorOptions().dtype(torch::kUInt8).device(device_);
+  }
+  struct Block {
+    torch::Tensor buffer;
+    int64_t used = 0;
+  };
+  std::vector<Block> blocks_;
+  int64_t block_bytes_;
+  torch::Device device_{torch::kCPU};
+  bool bound_ = false;
+};
 // A C1 transaction for <=6 consecutive verify rows. Each saved cache row is
 // tagged with the smallest accepted input prefix that makes its write valid.
 // Causal prefix outputs are retained; only rejected writes are rolled back.
@@ -27,11 +97,13 @@ class DeepseekV41PrefixCheckpoint final {
   DeepseekV41PrefixCheckpoint(int64_t begin,
                               int64_t tokens,
                               int64_t max_bytes,
-                              bool fused_snapshot = false)
+                              bool fused_snapshot = false,
+                              DeepseekV41SnapshotArena* arena = nullptr)
       : begin_(begin),
         tokens_(tokens),
         max_bytes_(max_bytes),
-        fused_snapshot_(fused_snapshot) {
+        fused_snapshot_(fused_snapshot),
+        arena_(arena) {
     CHECK_GE(begin_, 0);
     CHECK_GT(tokens_, 0);
     CHECK_LE(tokens_, 6);
@@ -140,8 +212,23 @@ class DeepseekV41PrefixCheckpoint final {
                   int64_t count) {
     const int64_t bytes = count * cache.size(2) * cache.element_size();
     CHECK_LE(bytes, max_bytes_ - saved_bytes_);
-    auto rows = kernel::musa::deepseek_v41_snapshot_prefix(
-        cache, table, begin_, tokens_, ratio, ring, recurrent, swa_block_size);
+    // Round 57: carve the snapshot rows from the persistent per-step arena
+    // instead of issuing fresh tiny allocations (the decode host chain's
+    // snapshot scope is the top single idle contributor). The verify commit
+    // restores every pending row set before it snapshots new ones on the
+    // same host thread, and the kernel fully overwrites every row, so the
+    // reused storage is bit-identical to a fresh allocation.
+    std::vector<torch::Tensor> rows;
+    if (arena_ != nullptr) {
+      rows = kernel::musa::deepseek_v41_snapshot_prefix(
+          cache, table, begin_, tokens_, ratio, ring, recurrent,
+          swa_block_size, arena_->carve_int64(count),
+          arena_->carve_int64(count), arena_->carve_rows(count, cache));
+    } else {
+      rows = kernel::musa::deepseek_v41_snapshot_prefix(
+          cache, table, begin_, tokens_, ratio, ring, recurrent,
+          swa_block_size);
+    }
     CHECK_EQ(rows[0].numel(), count);
     saved_bytes_ += bytes;
     saved_.emplace_back(
@@ -172,6 +259,7 @@ class DeepseekV41PrefixCheckpoint final {
   int64_t saved_bytes_ = 0;
   bool restored_ = false;
   bool fused_snapshot_ = false;
+  DeepseekV41SnapshotArena* arena_ = nullptr;
   std::vector<DeepseekV41PrefixSavedRows> saved_;
 };
 }  // namespace xllm::layer

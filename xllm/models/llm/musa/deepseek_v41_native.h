@@ -117,6 +117,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     fused_spec_snapshot_ =
         util::get_bool_env("XLLM_DSV41_FUSED_SPEC_SNAPSHOT", true);
     CHECK(!fused_spec_snapshot_ || selective_spec_commit_);
+    // Round 57: carve per-step snapshot rows from a persistent arena instead
+    // of ~1.6k tiny allocations per decode step (the snapshot host chain is
+    // the top single idle scope in the decode step). =0 restores the fresh
+    // per-call allocations bit-for-bit.
+    snapshot_arena_enabled_ =
+        util::get_bool_env("XLLM_DSV41_SNAPSHOT_ARENA", true);
     verify_custom_allreduce_ =
         util::get_bool_env("XLLM_DSV41_VERIFY_CUSTOM_AR", false);
     CHECK(!verify_custom_allreduce_ ||
@@ -1346,6 +1352,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     // 3. Snapshot each request's speculative write region.
     const layer::DeepseekV41ProfileRange snapshot_range(
         "V41/DSpark/snapshot_target_state");
+    if (snapshot_arena_enabled_) {
+      snapshot_arena_.bind(caches[0].swa.device());
+      snapshot_arena_.begin_step();
+    }
     for (int64_t r = 0; r < requests; ++r) {
       const std::string& request = params.embedding.request_ids[r];
       const int64_t context = context_lengths[r];
@@ -1362,7 +1372,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                 begin,
                 per_req_q,
                 /*max_bytes=*/64 * 1024 * 1024,
-                fused_spec_snapshot_);
+                fused_spec_snapshot_,
+                /*arena=*/snapshot_arena_enabled_ ? &snapshot_arena_
+                                                  : nullptr);
       } else {
         pending->checkpoint =
             std::make_unique<layer::DeepseekV41StateCheckpoint>(
@@ -2375,9 +2387,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   bool native_dspark_ = false;
   bool selective_spec_commit_ = false;
   bool fused_spec_snapshot_ = false;
+  bool snapshot_arena_enabled_ = false;
   bool replaying_ = false;
   std::unordered_map<std::string, std::unique_ptr<PendingVerification>>
       pending_verifications_;
+  layer::DeepseekV41SnapshotArena snapshot_arena_;
   uint64_t verify_step_counter_ = 0;
   std::unique_ptr<AuxHiddenCapture> auxiliary_;
   std::unique_ptr<layer::DeepseekV41TextModel> model_;
