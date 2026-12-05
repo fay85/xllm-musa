@@ -1,3 +1,4 @@
+#include <mutex>
 /* Copyright 2026 The xLLM Authors. All Rights Reserved.
 SPDX-License-Identifier: Apache-2.0
 ==============================================================================*/
@@ -8,8 +9,14 @@ SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <cstring>
 
+#include <unordered_map>
+#include <musa_fp16.h>
+#include <musa_bf16.h>
+#include <musa_fp8.h>
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 #include "core/util/env_var.h"
@@ -201,6 +208,295 @@ __global__ void swiglu_quant_kernel(const c10::BFloat16* gate_up,
   }
 }
 
+// Wave 5S-2: Hardware __musa_cvt_float4_to_fp8x4 vectorized static-scale W4A8 quant kernels!
+// Keeps FULL SM occupancy (same grid as original kernels), 1 HW inst / 4 FP8s, coalesced uint2/uint32 I/O!
+__device__ __forceinline__ uint32_t w5s_cvt_f32x4_e4m3x4(
+    float v0, float v1, float v2, float v3) {
+  float4 f4;
+  f4.x = fminf(kFp8Max, fmaxf(-kFp8Max, v0));
+  f4.y = fminf(kFp8Max, fmaxf(-kFp8Max, v1));
+  f4.z = fminf(kFp8Max, fmaxf(-kFp8Max, v2));
+  f4.w = fminf(kFp8Max, fmaxf(-kFp8Max, v3));
+  return static_cast<uint32_t>(
+      __musa_cvt_float4_to_fp8x4(f4, __MT_SATFINITE, __MT_E4M3));
+}
+
+__global__ void __launch_bounds__(256) w5s_dispatch_quant_static_hw_kernel(
+    const c10::BFloat16* __restrict__ input,
+    const int64_t* __restrict__ expert_ids,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t* __restrict__ counts,
+    int32_t* __restrict__ route_rows,
+    int32_t hidden,
+    int32_t topk,
+    int32_t first_expert,
+    int32_t local_experts,
+    int32_t capacity,
+    float static_scale) {
+  __shared__ int32_t shared_row;
+  const int32_t route = static_cast<int32_t>(blockIdx.x);
+  const int64_t local_expert = expert_ids[route] - first_expert;
+  if (local_expert < 0 || local_expert >= local_experts) {
+    if (threadIdx.x == 0) route_rows[route] = -1;
+    return;
+  }
+  if (threadIdx.x == 0) {
+    const int32_t row = atomicAdd(counts + local_expert, 1);
+    shared_row = row;
+    route_rows[route] = row;
+    scales[local_expert * capacity + row] = static_scale;
+  }
+  __syncthreads();
+  const int32_t row = shared_row;
+  const int32_t token = route / topk;
+  const int64_t dst_row = local_expert * capacity + row;
+  const float inv_s = 1.0f / static_scale;
+  const int32_t vec4_cols = hidden >> 2;
+  const uint2* src_v = reinterpret_cast<const uint2*>(
+      input + static_cast<int64_t>(token) * hidden);
+  uint32_t* dst_v = reinterpret_cast<uint32_t*>(
+      output + dst_row * hidden);
+  for (int32_t c = static_cast<int32_t>(threadIdx.x); c < vec4_cols; c += 256) {
+    const uint2 iv = __ldg(src_v + c);
+    const float f0 = __uint_as_float((iv.x & 0xffffu) << 16) * inv_s;
+    const float f1 = __uint_as_float(iv.x & 0xffff0000u) * inv_s;
+    const float f2 = __uint_as_float((iv.y & 0xffffu) << 16) * inv_s;
+    const float f3 = __uint_as_float(iv.y & 0xffff0000u) * inv_s;
+    dst_v[c] = w5s_cvt_f32x4_e4m3x4(f0, f1, f2, f3);
+  }
+}
+
+// Wave 5V-6: Zero-free, atomic-free deterministic dispatch+quant for total_routes<=64 & local_experts<=64!
+// Eliminates 43x KernelFill<int> (torch::zeros) per step!
+__global__ void __launch_bounds__(256) w5v_dispatch_quant_static_hw_nozero_kernel(
+    const c10::BFloat16* __restrict__ input,
+    const int64_t* __restrict__ expert_ids,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t* __restrict__ counts,
+    int32_t* __restrict__ route_rows,
+    int32_t total_routes,
+    int32_t hidden,
+    int32_t topk,
+    int32_t first_expert,
+    int32_t local_experts,
+    int32_t capacity,
+    float static_scale) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  // W5X_NON_DIVERGENT_SYNC
+  // Part A: blocks [0, local_experts) write exact counts[b] directly without torch::zeros!
+  if (b < local_experts) {
+    __shared__ int32_t s_cnt[2];
+    if (threadIdx.x < 64) {
+      const int64_t target_exp = static_cast<int64_t>(first_expert + b);
+      const int32_t lane = static_cast<int32_t>(threadIdx.x);
+      const int32_t hit = (lane < total_routes && expert_ids[lane] == target_exp) ? 1 : 0;
+      const uint32_t m = __ballot_sync(0xffffffffu, hit != 0);
+      if ((lane & 31) == 0) s_cnt[lane >> 5] = __popc(m);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) counts[b] = s_cnt[0] + s_cnt[1];
+  }
+  if (b >= total_routes) return;
+
+  const int64_t exp_id = expert_ids[b];
+  const int64_t local_expert = exp_id - first_expert;
+  if (local_expert < 0 || local_expert >= local_experts) {
+    if (threadIdx.x == 0) route_rows[b] = -1;
+    return;
+  }
+  __shared__ int32_t shared_row;
+  __shared__ int32_t s_row[2];
+  if (threadIdx.x < 64) {
+    const int32_t lane = static_cast<int32_t>(threadIdx.x);
+    const int32_t hit = (lane < b && expert_ids[lane] == exp_id) ? 1 : 0;
+    const uint32_t m = __ballot_sync(0xffffffffu, hit != 0);
+    if ((lane & 31) == 0) s_row[lane >> 5] = __popc(m);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int32_t row = s_row[0] + s_row[1];
+    shared_row = row;
+    route_rows[b] = row;
+    scales[local_expert * capacity + row] = static_scale;
+  }
+  __syncthreads();
+  const int32_t row = shared_row;
+  const int32_t token = b / topk;
+  const int64_t dst_row = local_expert * capacity + row;
+  const float inv_s = 1.0f / static_scale;
+  const int32_t vec4_cols = hidden >> 2;
+  const uint2* src_v = reinterpret_cast<const uint2*>(
+      input + static_cast<int64_t>(token) * hidden);
+  uint32_t* dst_v = reinterpret_cast<uint32_t*>(
+      output + dst_row * hidden);
+  for (int32_t c = static_cast<int32_t>(threadIdx.x); c < vec4_cols; c += 256) {
+    const uint2 iv = __ldg(src_v + c);
+    const float f0 = __uint_as_float((iv.x & 0xffffu) << 16) * inv_s;
+    const float f1 = __uint_as_float(iv.x & 0xffff0000u) * inv_s;
+    const float f2 = __uint_as_float((iv.y & 0xffffu) << 16) * inv_s;
+    const float f3 = __uint_as_float(iv.y & 0xffff0000u) * inv_s;
+    dst_v[c] = w5s_cvt_f32x4_e4m3x4(f0, f1, f2, f3);
+  }
+}
+
+template <bool ValidPrefix>
+__global__ void __launch_bounds__(128) w5s_swiglu_quant_static_hw_kernel(
+    const c10::BFloat16* __restrict__ gate_up,
+    const int32_t* __restrict__ counts,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t intermediate,
+    int32_t capacity,
+    float limit,
+    float static_scale) {
+  const int32_t expert = static_cast<int32_t>(blockIdx.z);
+  const int32_t first_row = static_cast<int32_t>(blockIdx.y) * 4 + static_cast<int32_t>(threadIdx.y);
+  const int32_t count = counts[expert];
+  if (first_row >= count) return;
+  const int32_t group = static_cast<int32_t>(blockIdx.x);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  const int32_t row_end = ValidPrefix ? count : first_row + 1;
+  const int32_t row_step = ValidPrefix ? 4 * static_cast<int32_t>(gridDim.y) : 4;
+  const float inv_s = 1.0f / static_scale;
+  const int32_t vec4_inter = intermediate >> 2;
+  const int32_t col4 = group * 32 + lane;  // 32 lanes x 4 elems = 128 elems/group, coalesced!
+
+  for (int32_t row = first_row; row < row_end; row += row_step) {
+    const int64_t offset = static_cast<int64_t>(expert) * capacity + row;
+    if (lane == 0 && group == 0) {
+      scales[offset] = static_scale;
+    }
+    const uint2* g_ptr = reinterpret_cast<const uint2*>(
+        gate_up + offset * 2 * intermediate);
+    const uint2* u_ptr = g_ptr + vec4_inter;
+    const uint2 gv = __ldg(g_ptr + col4);
+    const uint2 uv = __ldg(u_ptr + col4);
+    const float g0 = fminf(__uint_as_float((gv.x & 0xffffu) << 16), limit);
+    const float g1 = fminf(__uint_as_float(gv.x & 0xffff0000u), limit);
+    const float g2 = fminf(__uint_as_float((gv.y & 0xffffu) << 16), limit);
+    const float g3 = fminf(__uint_as_float(gv.y & 0xffff0000u), limit);
+    const float u0 = fminf(limit, fmaxf(-limit, __uint_as_float((uv.x & 0xffffu) << 16)));
+    const float u1 = fminf(limit, fmaxf(-limit, __uint_as_float(uv.x & 0xffff0000u)));
+    const float u2 = fminf(limit, fmaxf(-limit, __uint_as_float((uv.y & 0xffffu) << 16)));
+    const float u3 = fminf(limit, fmaxf(-limit, __uint_as_float(uv.y & 0xffff0000u)));
+    const float v0 = (g0 / (1.0f + __expf(-g0))) * u0 * inv_s;
+    const float v1 = (g1 / (1.0f + __expf(-g1))) * u1 * inv_s;
+    const float v2 = (g2 / (1.0f + __expf(-g2))) * u2 * inv_s;
+    const float v3 = (g3 / (1.0f + __expf(-g3))) * u3 * inv_s;
+    uint32_t* out_v = reinterpret_cast<uint32_t*>(output + offset * intermediate);
+    out_v[col4] = w5s_cvt_f32x4_e4m3x4(v0, v1, v2, v3);
+  }
+}
+
+// Wave 5Q-3b: Vectorized uint4 (8x BF16 -> 8x FP8) static-scale dispatch_quant & swiglu_quant!
+__global__ void __launch_bounds__(256) dispatch_quant_static_vec8_kernel(
+    const c10::BFloat16* __restrict__ input,
+    const int64_t* __restrict__ expert_ids,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t* __restrict__ counts,
+    int32_t* __restrict__ route_rows,
+    int32_t hidden,
+    int32_t topk,
+    int32_t first_expert,
+    int32_t experts,
+    int32_t capacity,
+    float static_scale) {
+  const int32_t route = blockIdx.x;
+  const int64_t expert = expert_ids[route] - first_expert;
+  if (expert < 0 || expert >= experts) {
+    if (threadIdx.x == 0) route_rows[route] = -1;
+    return;
+  }
+  __shared__ int32_t row;
+  if (threadIdx.x == 0) {
+    row = atomicAdd(counts + expert, 1);
+    route_rows[route] = row;
+  }
+  __syncthreads();
+  const int32_t token = route / topk;
+  const int64_t target_row = expert * static_cast<int64_t>(capacity) + row;
+  if (threadIdx.x == 0) scales[target_row] = static_scale;
+  const float inv_scale = 1.0f / static_scale;
+  const int32_t vec_h = hidden >> 3;
+  const uint4* src = reinterpret_cast<const uint4*>(input + static_cast<int64_t>(token) * hidden);
+  uint2* dst = reinterpret_cast<uint2*>(output + target_row * hidden);
+  for (int32_t c = threadIdx.x; c < vec_h; c += 256) {
+    const uint4 xv = __ldg(src + c);
+    const float f[8] = {
+        __uint_as_float((xv.x & 0xffffu) << 16), __uint_as_float(xv.x & 0xffff0000u),
+        __uint_as_float((xv.y & 0xffffu) << 16), __uint_as_float(xv.y & 0xffff0000u),
+        __uint_as_float((xv.z & 0xffffu) << 16), __uint_as_float(xv.z & 0xffff0000u),
+        __uint_as_float((xv.w & 0xffffu) << 16), __uint_as_float(xv.w & 0xffff0000u)};
+    uint8_t q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      c10::Float8_e4m3fn v(fminf(kFp8Max, fmaxf(-kFp8Max, f[i] * inv_scale)));
+      q[i] = v.x;
+    }
+    uint2 out_v;
+    out_v.x = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
+              (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+    out_v.y = static_cast<uint32_t>(q[4]) | (static_cast<uint32_t>(q[5]) << 8) |
+              (static_cast<uint32_t>(q[6]) << 16) | (static_cast<uint32_t>(q[7]) << 24);
+    dst[c] = out_v;
+  }
+}
+
+__global__ void __launch_bounds__(256) swiglu_quant_static_vec8_kernel(
+    const c10::BFloat16* __restrict__ gate_up,
+    const int32_t* __restrict__ counts,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t intermediate,
+    int32_t capacity,
+    float limit,
+    float static_scale) {
+  const int32_t expert = blockIdx.x;
+  const int32_t count = counts[expert];
+  if (count <= 0) return;
+  const float inv_scale = 1.0f / static_scale;
+  const int32_t vec_i = intermediate >> 3;
+  for (int32_t row = 0; row < count; ++row) {
+    const int64_t offset = static_cast<int64_t>(expert) * capacity + row;
+    if (threadIdx.x == 0) scales[offset] = static_scale;
+    const uint4* g_src = reinterpret_cast<const uint4*>(gate_up + offset * 2 * intermediate);
+    const uint4* u_src = reinterpret_cast<const uint4*>(gate_up + offset * 2 * intermediate + intermediate);
+    uint2* dst = reinterpret_cast<uint2*>(output + offset * intermediate);
+    for (int32_t c = threadIdx.x; c < vec_i; c += 256) {
+      const uint4 gv = g_src[c];
+      const uint4 uv = u_src[c];
+      const float g[8] = {
+          __uint_as_float((gv.x & 0xffffu) << 16), __uint_as_float(gv.x & 0xffff0000u),
+          __uint_as_float((gv.y & 0xffffu) << 16), __uint_as_float(gv.y & 0xffff0000u),
+          __uint_as_float((gv.z & 0xffffu) << 16), __uint_as_float(gv.z & 0xffff0000u),
+          __uint_as_float((gv.w & 0xffffu) << 16), __uint_as_float(gv.w & 0xffff0000u)};
+      const float u[8] = {
+          __uint_as_float((uv.x & 0xffffu) << 16), __uint_as_float(uv.x & 0xffff0000u),
+          __uint_as_float((uv.y & 0xffffu) << 16), __uint_as_float(uv.y & 0xffff0000u),
+          __uint_as_float((uv.z & 0xffffu) << 16), __uint_as_float(uv.z & 0xffff0000u),
+          __uint_as_float((uv.w & 0xffffu) << 16), __uint_as_float(uv.w & 0xffff0000u)};
+      uint8_t q[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float gi = fminf(g[i], limit);
+        const float ui = fminf(limit, fmaxf(-limit, u[i]));
+        const float sw = (gi / (1.0f + __expf(-gi))) * ui;
+        c10::Float8_e4m3fn v(fminf(kFp8Max, fmaxf(-kFp8Max, sw * inv_scale)));
+        q[i] = v.x;
+      }
+      uint2 out_v;
+      out_v.x = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
+                (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+      out_v.y = static_cast<uint32_t>(q[4]) | (static_cast<uint32_t>(q[5]) << 8) |
+                (static_cast<uint32_t>(q[6]) << 16) | (static_cast<uint32_t>(q[7]) << 24);
+      dst[c] = out_v;
+    }
+  }
+}
+
 __global__ void combine_kernel(const c10::BFloat16* expert_output,
                                const int64_t* expert_ids,
                                const int32_t* route_rows,
@@ -229,6 +525,69 @@ __global__ void combine_kernel(const c10::BFloat16* expert_output,
     value += static_cast<float>(expert_output[offset]) * route_weights[route];
   }
   output[token * hidden + column] = value;
+}
+
+// Wave 5R-4: Vectorized uint4 (8x BF16/thread) weighted combine with __shared__ route table!
+__global__ void __launch_bounds__(64) combine_vec8_bf16_kernel(
+    const c10::BFloat16* __restrict__ expert_output,
+    const int64_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ route_rows,
+    const float* __restrict__ route_weights,
+    c10::BFloat16* __restrict__ output,
+    int32_t hidden,
+    int32_t topk,
+    int32_t first_expert,
+    int32_t capacity) {
+  __shared__ int64_t s_off[16];
+  __shared__ float s_wt[16];
+  __shared__ int32_t s_nloc;
+  const int32_t token = static_cast<int32_t>(blockIdx.y);
+  if (threadIdx.x == 0) {
+    int32_t nloc = 0;
+    const int32_t klim = topk < 16 ? topk : 16;
+    for (int32_t s = 0; s < klim; ++s) {
+      const int32_t route = token * topk + s;
+      const int32_t row = route_rows[route];
+      if (row >= 0) {
+        const int64_t exp_idx = expert_ids[route] - first_expert;
+        s_off[nloc] = (exp_idx * static_cast<int64_t>(capacity) + row) * (hidden >> 3);
+        s_wt[nloc] = route_weights[route];
+        ++nloc;
+      }
+    }
+    s_nloc = nloc;
+  }
+  __syncthreads();
+  const int32_t vec_h = hidden >> 3;
+  const int32_t col = static_cast<int32_t>(blockIdx.x) * 64 + static_cast<int32_t>(threadIdx.x);
+  if (col >= vec_h) return;
+  const int32_t nloc = s_nloc;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const uint4* eo_vec = reinterpret_cast<const uint4*>(expert_output);
+  for (int32_t s = 0; s < nloc; ++s) {
+    const uint4 ev = __ldg(eo_vec + s_off[s] + col);
+    const float w = s_wt[s];
+    acc[0] = fmaf(__uint_as_float((ev.x & 0xffffu) << 16), w, acc[0]);
+    acc[1] = fmaf(__uint_as_float(ev.x & 0xffff0000u), w, acc[1]);
+    acc[2] = fmaf(__uint_as_float((ev.y & 0xffffu) << 16), w, acc[2]);
+    acc[3] = fmaf(__uint_as_float(ev.y & 0xffff0000u), w, acc[3]);
+    acc[4] = fmaf(__uint_as_float((ev.z & 0xffffu) << 16), w, acc[4]);
+    acc[5] = fmaf(__uint_as_float(ev.z & 0xffff0000u), w, acc[5]);
+    acc[6] = fmaf(__uint_as_float((ev.w & 0xffffu) << 16), w, acc[6]);
+    acc[7] = fmaf(__uint_as_float(ev.w & 0xffff0000u), w, acc[7]);
+  }
+  uint16_t b[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    c10::BFloat16 bv(acc[i]);
+    b[i] = bv.x;
+  }
+  uint4 ov;
+  ov.x = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 16);
+  ov.y = static_cast<uint32_t>(b[2]) | (static_cast<uint32_t>(b[3]) << 16);
+  ov.z = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 16);
+  ov.w = static_cast<uint32_t>(b[6]) | (static_cast<uint32_t>(b[7]) << 16);
+  reinterpret_cast<uint4*>(output + static_cast<int64_t>(token) * hidden)[col] = ov;
 }
 
 __global__ void combine_kernel_bf16(const c10::BFloat16* expert_output,
@@ -324,13 +683,73 @@ std::optional<DeepseekV41W4A8Dispatch> dispatch(const torch::Tensor& input,
                     capacity,
                     static_scale > 0.0 ? 1 : input.size(1) / kGroupSize},
                    input.options().dtype(torch::kFloat32));
+  static const bool w5s_hw_fp8 =
+      util::get_bool_env("XLLM_DSV41_W5S_HW_FP8_W4A8", true);
+  static const bool w5v_zero_free =
+      util::get_bool_env("XLLM_DSV41_W5V_ZERO_FREE_DISPATCH", true);
+  const bool use_nozero =
+      !compact && w5v_zero_free && w5s_hw_fp8 && static_scale > 0.0 &&
+      (input.size(1) % 4) == 0 && expert_ids.numel() <= 64 && local_experts <= 64;
   if (!compact) {
-    counts =
-        torch::zeros({local_experts}, input.options().dtype(torch::kInt32));
+    counts = use_nozero
+        ? torch::empty({local_experts}, input.options().dtype(torch::kInt32))
+        : torch::zeros({local_experts}, input.options().dtype(torch::kInt32));
   }
   torch::Tensor rows =
       torch::empty(expert_ids.sizes(), input.options().dtype(torch::kInt32));
-  dispatch_quant_kernel<<<expert_ids.numel(),
+  static const bool fast_w4a8_q =
+      util::get_bool_env("XLLM_DSV41_W5Q_FAST_W4A8_QUANT", false);
+  if (use_nozero) {
+    const uint32_t g = static_cast<uint32_t>(std::max<int64_t>(expert_ids.numel(), local_experts));
+    w5v_dispatch_quant_static_hw_nozero_kernel<<<g, 256, 0, current_musa_stream(input.device())>>>(
+        input.data_ptr<c10::BFloat16>(),
+        expert_ids.data_ptr<int64_t>(),
+        output.data_ptr<c10::Float8_e4m3fn>(),
+        scales.data_ptr<float>(),
+        counts.data_ptr<int32_t>(),
+        rows.data_ptr<int32_t>(),
+        static_cast<int32_t>(expert_ids.numel()),
+        static_cast<int32_t>(input.size(1)),
+        static_cast<int32_t>(expert_ids.size(1)),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(local_experts),
+        static_cast<int32_t>(capacity),
+        static_cast<float>(static_scale));
+  } else if (w5s_hw_fp8 && static_scale > 0.0 && (input.size(1) % 4) == 0) {
+    w5s_dispatch_quant_static_hw_kernel<<<expert_ids.numel(),
+                                          256,
+                                          0,
+                                          current_musa_stream(input.device())>>>(
+        input.data_ptr<c10::BFloat16>(),
+        expert_ids.data_ptr<int64_t>(),
+        output.data_ptr<c10::Float8_e4m3fn>(),
+        scales.data_ptr<float>(),
+        counts.data_ptr<int32_t>(),
+        rows.data_ptr<int32_t>(),
+        static_cast<int32_t>(input.size(1)),
+        static_cast<int32_t>(expert_ids.size(1)),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(local_experts),
+        static_cast<int32_t>(capacity),
+        static_cast<float>(static_scale));
+  } else if (fast_w4a8_q && static_scale > 0.0 && (input.size(1) % 8) == 0) {
+    dispatch_quant_static_vec8_kernel<<<expert_ids.numel(),
+                                        256,
+                                        0,
+                                        current_musa_stream(input.device())>>>(
+        input.data_ptr<c10::BFloat16>(),
+        expert_ids.data_ptr<int64_t>(),
+        output.data_ptr<c10::Float8_e4m3fn>(),
+        scales.data_ptr<float>(),
+        counts.data_ptr<int32_t>(),
+        rows.data_ptr<int32_t>(),
+        static_cast<int32_t>(input.size(1)),
+        static_cast<int32_t>(expert_ids.size(1)),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(local_experts),
+        static_cast<int32_t>(capacity),
+        static_cast<float>(static_scale));
+  } else dispatch_quant_kernel<<<expert_ids.numel(),
                           256,
                           0,
                           current_musa_stream(input.device())>>>(
@@ -459,7 +878,49 @@ std::pair<torch::Tensor, torch::Tensor> swiglu_quant(
           valid_prefix ? std::min<int64_t>(row_groups, prefix_row_groups)
                        : row_groups),
       static_cast<uint32_t>(gate_up.size(0)));
-  if (valid_prefix) {
+  static const bool w5s_hw_fp8 =
+      util::get_bool_env("XLLM_DSV41_W5S_HW_FP8_W4A8", true);
+  static const bool fast_w4a8_q =
+      util::get_bool_env("XLLM_DSV41_W5Q_FAST_W4A8_QUANT", false);
+  if (w5s_hw_fp8 && static_scale > 0.0 && (intermediate % kGroupSize) == 0) {
+    if (valid_prefix) {
+      w5s_swiglu_quant_static_hw_kernel<true>
+          <<<grid, dim3(32, 4), 0, current_musa_stream(gate_up.device())>>>(
+              gate_up.data_ptr<c10::BFloat16>(),
+              counts.data_ptr<int32_t>(),
+              output.data_ptr<c10::Float8_e4m3fn>(),
+              scales.data_ptr<float>(),
+              static_cast<int32_t>(intermediate),
+              static_cast<int32_t>(gate_up.size(1)),
+              static_cast<float>(limit),
+              static_cast<float>(static_scale));
+    } else {
+      w5s_swiglu_quant_static_hw_kernel<false>
+          <<<grid, dim3(32, 4), 0, current_musa_stream(gate_up.device())>>>(
+              gate_up.data_ptr<c10::BFloat16>(),
+              counts.data_ptr<int32_t>(),
+              output.data_ptr<c10::Float8_e4m3fn>(),
+              scales.data_ptr<float>(),
+              static_cast<int32_t>(intermediate),
+              static_cast<int32_t>(gate_up.size(1)),
+              static_cast<float>(limit),
+              static_cast<float>(static_scale));
+    }
+  } else if (fast_w4a8_q && valid_prefix && prefix_row_groups == 1 &&
+      static_scale > 0.0 && (intermediate % 8) == 0 && gate_up.size(1) <= 128) {
+    swiglu_quant_static_vec8_kernel<<<static_cast<uint32_t>(gate_up.size(0)),
+                                      256,
+                                      0,
+                                      current_musa_stream(gate_up.device())>>>(
+        gate_up.data_ptr<c10::BFloat16>(),
+        counts.data_ptr<int32_t>(),
+        output.data_ptr<c10::Float8_e4m3fn>(),
+        scales.data_ptr<float>(),
+        static_cast<int32_t>(intermediate),
+        static_cast<int32_t>(gate_up.size(1)),
+        static_cast<float>(limit),
+        static_cast<float>(static_scale));
+  } else if (valid_prefix) {
     swiglu_quant_kernel<true>
         <<<grid, dim3(32, 4), 0, current_musa_stream(gate_up.device())>>>(
             gate_up.data_ptr<c10::BFloat16>(),
@@ -538,6 +999,24 @@ torch::Tensor deepseek_v41_w4a8_combine(const torch::Tensor& expert_output,
     torch::Tensor output =
         torch::empty({expert_ids.size(0), expert_output.size(2)},
                      expert_output.options().dtype(torch::kBFloat16));
+    static const bool fast_combine =
+        util::get_bool_env("XLLM_DSV41_W5R_FAST_COMBINE", false);
+    if (fast_combine && (expert_output.size(2) % 8) == 0 && expert_ids.size(1) <= 16) {
+      const dim3 vgrid(static_cast<uint32_t>(((expert_output.size(2) >> 3) + 63) / 64),
+                       static_cast<uint32_t>(expert_ids.size(0)));
+      combine_vec8_bf16_kernel<<<vgrid, 64, 0, current_musa_stream(expert_output.device())>>>(
+          expert_output.data_ptr<c10::BFloat16>(),
+          expert_ids.data_ptr<int64_t>(),
+          route_rows.data_ptr<int32_t>(),
+          route_weights.data_ptr<float>(),
+          output.data_ptr<c10::BFloat16>(),
+          static_cast<int32_t>(expert_output.size(2)),
+          static_cast<int32_t>(expert_ids.size(1)),
+          static_cast<int32_t>(first_expert),
+          static_cast<int32_t>(expert_output.size(1)));
+      check_musa_kernel_launch("V4.1 W5R vec8 weighted combine BF16");
+      return output;
+    }
     combine_kernel_bf16<<<grid,
                           256,
                           0,
@@ -572,16 +1051,300 @@ torch::Tensor deepseek_v41_w4a8_combine(const torch::Tensor& expert_output,
 }
 
 namespace {
+__global__ void count_global_experts_kernel(const int64_t* __restrict__ ids,
+                                            int32_t* __restrict__ counts,
+                                            int routes,
+                                            int num_experts) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= routes) return;
+  const int64_t e = ids[i];
+  if (e >= 0 && e < num_experts) {
+    atomicAdd(counts + e, 1);
+  }
+}
+
+__global__ void count_global_and_rem_experts_kernel(
+    const int64_t* __restrict__ ids,
+    int32_t* __restrict__ counts2d,
+    int routes,
+    int topk,
+    int token_rem,
+    int num_experts) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= routes) return;
+  const int64_t e = ids[i];
+  if (e >= 0 && e < num_experts) {
+    atomicAdd(counts2d + e, 1);
+    const int tok = i / topk;
+    if ((tok & 7) == token_rem) {
+      atomicAdd(counts2d + num_experts + e, 1);
+    }
+  }
+}
+
+__global__ void ragged_route_counts_unified(const int64_t* __restrict__ ids,
+                                            const int32_t* __restrict__ expert_map,
+                                            int32_t* __restrict__ counts,
+                                            int32_t* __restrict__ links,
+                                            int routes,
+                                            int topk,
+                                            int token_rem,
+                                            int map_size) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= routes) return;
+  const int64_t g = ids[i];
+  if (g < 0 || g >= map_size) {
+    links[i] = -1;
+    return;
+  }
+  const int32_t entry = expert_map[g];
+  if (entry < 0) {
+    links[i] = -1;
+    return;
+  }
+  const bool is_shared = (entry & 0x40000000) != 0;
+  if (is_shared) {
+    const int tok = i / topk;
+    if ((tok & 7) != token_rem) {
+      links[i] = -1;
+      return;
+    }
+  }
+  const int32_t slot = entry & 0x3fffffff;
+  links[i] = atomicAdd(counts + slot, 1);
+}
+
+__device__ __forceinline__ c10::Float8_e4m3fn route_value(c10::BFloat16 x, float scale);
+__device__ __forceinline__ c10::Float8_e4m3fn route_value(uint8_t x, float);
+
+template <typename Input>
+__global__ void ragged_pack_tokens_unified(const Input* __restrict__ input,
+                                           const int64_t* __restrict__ ids,
+                                           const int32_t* __restrict__ expert_map,
+                                           const int32_t* __restrict__ offsets,
+                                           int32_t* __restrict__ links,
+                                           int32_t* __restrict__ labels,
+                                           c10::Float8_e4m3fn* __restrict__ q,
+                                           int hidden,
+                                           int topk,
+                                           float scale) {
+  const int token = blockIdx.x;
+  __shared__ int s_slots[32];
+  if (threadIdx.x < topk) {
+    const int route = token * topk + threadIdx.x;
+    const int local = links[route];
+    int slot = -1;
+    if (local >= 0) {
+      const int me = expert_map[ids[route]] & 0x3fffffff;
+      slot = offsets[me] + local;
+      labels[slot] = me;
+    }
+    links[route] = slot;
+    s_slots[threadIdx.x] = slot;
+  }
+  __syncthreads();
+  const int64_t in = static_cast<int64_t>(token) * hidden;
+  if constexpr (sizeof(Input) == 1) {
+    const int vec_w = hidden >> 4;
+    const uint4* src_v = reinterpret_cast<const uint4*>(input + in);
+    for (int k = 0; k < topk; ++k) {
+      const int slot = s_slots[k];
+      if (slot >= 0) {
+        uint4* dst_v =
+            reinterpret_cast<uint4*>(q + static_cast<int64_t>(slot) * hidden);
+        for (int i = threadIdx.x; i < vec_w; i += blockDim.x) {
+          dst_v[i] = src_v[i];
+        }
+      }
+    }
+  } else {
+    for (int k = 0; k < topk; ++k) {
+      const int slot = s_slots[k];
+      if (slot >= 0) {
+        const int64_t out = static_cast<int64_t>(slot) * hidden;
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+          q[out + i] = route_value(input[in + i], scale);
+        }
+      }
+    }
+  }
+}
+
 __global__ void ragged_route_counts(const int64_t* ids,
                                     int32_t* counts,
                                     int32_t* links,
                                     int routes,
                                     int first,
-                                    int experts) {
+                                    int experts,
+                                    int topk,
+                                    int token_parity,
+                                    uint64_t skip_mask) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= routes) return;
+  if (token_parity >= 0 && (((i / topk) & 1) != token_parity)) {
+    links[i] = -1;
+    return;
+  }
   const int64_t e = ids[i] - first;
-  links[i] = e < 0 || e >= experts ? -1 : atomicAdd(counts + e, 1);
+  if (e < 0 || e >= experts || (e < 64 && ((skip_mask >> e) & 1ULL))) {
+    links[i] = -1;
+    return;
+  }
+  links[i] = atomicAdd(counts + e, 1);
+}
+
+__global__ void ragged_route_counts_mapped(const int64_t* __restrict__ ids,
+                                           const int32_t* __restrict__ expert_map,
+                                           int32_t* __restrict__ counts,
+                                           int32_t* __restrict__ links,
+                                           int routes,
+                                           int topk,
+                                           int token_rem,
+                                           int map_size) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= routes) return;
+  const int tok = i / topk;
+  if ((tok & 7) != token_rem) {
+    links[i] = -1;
+    return;
+  }
+  const int64_t g = ids[i];
+  if (g < 0 || g >= map_size) {
+    links[i] = -1;
+    return;
+  }
+  const int32_t me = expert_map[g];
+  links[i] = me < 0 ? -1 : atomicAdd(counts + me, 1);
+}
+
+__device__ __forceinline__ c10::Float8_e4m3fn route_value(c10::BFloat16 x, float scale);
+__device__ __forceinline__ c10::Float8_e4m3fn route_value(uint8_t x, float);
+
+template <typename Input>
+__global__ void ragged_pack_tokens_mapped(const Input* __restrict__ input,
+                                          const int64_t* __restrict__ ids,
+                                          const int32_t* __restrict__ expert_map,
+                                          const int32_t* __restrict__ offsets,
+                                          int32_t* __restrict__ links,
+                                          int32_t* __restrict__ labels,
+                                          c10::Float8_e4m3fn* __restrict__ q,
+                                          int hidden,
+                                          int topk,
+                                          int token_rem,
+                                          float scale) {
+  const int token = blockIdx.x * 8 + token_rem;
+  __shared__ int s_slots[32];
+  if (threadIdx.x < topk) {
+    const int route = token * topk + threadIdx.x;
+    const int local = links[route];
+    int slot = -1;
+    if (local >= 0) {
+      const int me = expert_map[ids[route]];
+      slot = offsets[me] + local;
+      labels[slot] = me;
+    }
+    links[route] = slot;
+    s_slots[threadIdx.x] = slot;
+  }
+  __syncthreads();
+  const int64_t in = static_cast<int64_t>(token) * hidden;
+  if constexpr (sizeof(Input) == 1) {
+    const int vec_w = hidden >> 4;
+    const uint4* src_v = reinterpret_cast<const uint4*>(input + in);
+    for (int k = 0; k < topk; ++k) {
+      const int slot = s_slots[k];
+      if (slot >= 0) {
+        uint4* dst_v =
+            reinterpret_cast<uint4*>(q + static_cast<int64_t>(slot) * hidden);
+        for (int i = threadIdx.x; i < vec_w; i += blockDim.x) {
+          dst_v[i] = src_v[i];
+        }
+      }
+    }
+  } else {
+    for (int k = 0; k < topk; ++k) {
+      const int slot = s_slots[k];
+      if (slot >= 0) {
+        const int64_t out = static_cast<int64_t>(slot) * hidden;
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+          q[out + i] = route_value(input[in + i], scale);
+        }
+      }
+    }
+  }
+}
+
+__global__ void ragged_combine_tokens_bf16_add_strided(
+    const c10::BFloat16* __restrict__ expert,
+    const int32_t* __restrict__ links,
+    const float* __restrict__ weights,
+    c10::BFloat16* __restrict__ output,
+    int width,
+    int topk,
+    int token_rem) {
+  const int token = blockIdx.x * 8 + token_rem;
+  __shared__ int s_rows[32];
+  __shared__ float s_w[32];
+  __shared__ int s_n;
+  if (threadIdx.x == 0) {
+    int n = 0;
+    for (int k = 0; k < topk; ++k) {
+      const int route = token * topk + k;
+      const int row = links[route];
+      if (row >= 0) {
+        s_w[n] = weights[route];
+        s_rows[n] = row;
+        ++n;
+      }
+    }
+    s_n = n;
+  }
+  __syncthreads();
+  const int n = s_n;
+  if (n == 0) return;
+  if ((width & 7) == 0) {
+    const int vec_w = width >> 3;
+    uint4* out_v =
+        reinterpret_cast<uint4*>(output + static_cast<int64_t>(token) * width);
+    for (int v = threadIdx.x; v < vec_w; v += blockDim.x) {
+      const uint4 cur = out_v[v];
+      const c10::BFloat16* cur_b = reinterpret_cast<const c10::BFloat16*>(&cur);
+      float acc[8];
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        acc[t] = static_cast<float>(cur_b[t]);
+      }
+      for (int j = 0; j < n; ++j) {
+        const float wj = s_w[j];
+        const uint4 ld = reinterpret_cast<const uint4*>(
+            expert + static_cast<int64_t>(s_rows[j]) * width)[v];
+        const c10::BFloat16* b = reinterpret_cast<const c10::BFloat16*>(&ld);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          acc[t] += wj * static_cast<float>(b[t]);
+        }
+      }
+      uint4 st;
+      c10::BFloat16* o = reinterpret_cast<c10::BFloat16*>(&st);
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        o[t] = static_cast<c10::BFloat16>(acc[t]);
+      }
+      out_v[v] = st;
+    }
+    return;
+  }
+  for (int col = threadIdx.x; col < width; col += blockDim.x) {
+    float sum = static_cast<float>(
+        output[static_cast<int64_t>(token) * width + col]);
+    for (int j = 0; j < n; ++j) {
+      sum += s_w[j] *
+             static_cast<float>(
+                 expert[static_cast<int64_t>(s_rows[j]) * width + col]);
+    }
+    output[static_cast<int64_t>(token) * width + col] =
+        static_cast<c10::BFloat16>(sum);
+  }
 }
 
 __global__ void ragged_offsets(const int32_t* counts,
@@ -643,6 +1406,25 @@ __global__ void ragged_pack_static(const Input* input,
   }
 }
 
+static torch::Tensor cached_const_scale_f32(const c10::Device& dev,
+                                            double val,
+                                            int64_t rows) {
+  static std::mutex mu;
+  static std::map<std::pair<int32_t, uint64_t>, torch::Tensor> cache;
+  uint64_t bits = 0;
+  std::memcpy(&bits, &val, sizeof(bits));
+  const auto key = std::make_pair(static_cast<int32_t>(dev.index()), bits);
+  std::lock_guard<std::mutex> lk(mu);
+  auto& t = cache[key];
+  if (!t.defined() || t.size(0) < rows) {
+    const int64_t cap = std::max<int64_t>(65536, rows);
+    t = torch::full({cap, 1},
+                    val,
+                    torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+  }
+  return t.narrow(0, 0, rows);
+}
+
 __global__ void ragged_swiglu_static(const c10::BFloat16* source,
                                      const int32_t* labels,
                                      c10::Float8_e4m3fn* q,
@@ -650,8 +1432,14 @@ __global__ void ragged_swiglu_static(const c10::BFloat16* source,
                                      float limit,
                                      float inverse) {
   const int row = blockIdx.x;
-  if (labels[row] < 0) return;
   const int64_t start = static_cast<int64_t>(row) * width;
+  if (labels[row] < 0) {
+    const c10::Float8_e4m3fn z(0.f);
+    for (int col = threadIdx.x; col < width; col += blockDim.x) {
+      q[start + col] = z;
+    }
+    return;
+  }
   for (int col = threadIdx.x; col < width; col += blockDim.x) {
     const float gate =
         fminf(static_cast<float>(source[2 * start + col]), limit);
@@ -705,6 +1493,236 @@ __global__ void ragged_combine_bf16(const c10::BFloat16* expert,
   output[static_cast<int64_t>(token) * width + col] =
       static_cast<c10::BFloat16>(sum);
 }
+
+// Round 14: token-block geometry for the pack/combine. The per-route
+// (128K blocks, 7/8 early-returning on EP8) and per-(token, col-chunk)
+// (320K ~1KB blocks) grids measured 4-5x below the memory limit — the
+// block dispatch dominates. One block per token (with the topk loop and
+// the route resolution in shared memory) keeps the access pattern and
+// semantics identical and restores the memory-bound rate.
+template <typename Input>
+__global__ void ragged_pack_tokens(const Input* input,
+                                    const int64_t* ids,
+                                    const int32_t* offsets,
+                                    int32_t* links,
+                                    int32_t* labels,
+                                    c10::Float8_e4m3fn* q,
+                                    int hidden,
+                                    int topk,
+                                    int first,
+                                    float scale) {
+  const int token = blockIdx.x;
+  // Round 18: resolve every route's slot ONCE (thread k handles route k)
+  // then copy without further barriers — the R14 two-sync-per-iteration
+  // variant measured 14% slower than the route-block original and was
+  // reverted; the single barrier removes that overhead.
+  __shared__ int s_slots[32];
+  if (threadIdx.x < topk) {
+    const int route = token * topk + threadIdx.x;
+    const int local = links[route];
+    const int slot =
+        local < 0 ? -1 : offsets[ids[route] - first] + local;
+    links[route] = slot;
+    if (slot >= 0) {
+      labels[slot] = static_cast<int32_t>(ids[route] - first);
+    }
+    s_slots[threadIdx.x] = slot;
+  }
+  __syncthreads();
+  const int64_t in = static_cast<int64_t>(token) * hidden;
+  if constexpr (sizeof(Input) == 1) {
+    const int vec_w = hidden >> 4;
+    const uint4* src_v = reinterpret_cast<const uint4*>(input + in);
+    for (int k = 0; k < topk; ++k) {
+      const int slot = s_slots[k];
+      if (slot >= 0) {
+        uint4* dst_v = reinterpret_cast<uint4*>(q + static_cast<int64_t>(slot) * hidden);
+        for (int i = threadIdx.x; i < vec_w; i += blockDim.x) {
+          dst_v[i] = src_v[i];
+        }
+      }
+    }
+  } else {
+    for (int k = 0; k < topk; ++k) {
+      const int slot = s_slots[k];
+      if (slot >= 0) {
+        const int64_t out = static_cast<int64_t>(slot) * hidden;
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+          q[out + i] = route_value(input[in + i], scale);
+        }
+      }
+    }
+  }
+}
+
+// R37: vectorized pack — same token-block geometry and slot resolution,
+// but each thread moves a 16-byte vector of inputs per iteration instead
+// of one scalar element (pack<u8> measured ~515 GB/s effective, 1B per
+// thread; 13.27 -> ~5.2 ms). route_value is applied elementwise on the
+// unpacked values, so the packed fp8 bytes are identical to the scalar
+// kernel. The swiglu/combine movers measured at the bandwidth floor in
+// the round-1 mechanism gate and stay on their original kernels.
+template <typename Input>
+__global__ void ragged_pack_tokens_vec8(const Input* input,
+                                        const int64_t* ids,
+                                        const int32_t* offsets,
+                                        int32_t* links,
+                                        int32_t* labels,
+                                        c10::Float8_e4m3fn* q,
+                                        int hidden,
+                                        int topk,
+                                        int first,
+                                        float scale) {
+  constexpr int kVec = static_cast<int>(sizeof(uint4)) /
+                       static_cast<int>(sizeof(Input));
+  const int token = blockIdx.x;
+  __shared__ int s_slots[32];
+  if (threadIdx.x < topk) {
+    const int route = token * topk + threadIdx.x;
+    const int local = links[route];
+    const int slot =
+        local < 0 ? -1 : offsets[ids[route] - first] + local;
+    links[route] = slot;
+    if (slot >= 0) {
+      labels[slot] = static_cast<int32_t>(ids[route] - first);
+    }
+    s_slots[threadIdx.x] = slot;
+  }
+  __syncthreads();
+  const int64_t in = static_cast<int64_t>(token) * hidden;
+  const int chunks = hidden / kVec;
+  for (int k = 0; k < topk; ++k) {
+    const int slot = s_slots[k];
+    if (slot >= 0) {
+      const int64_t out = static_cast<int64_t>(slot) * hidden;
+      const uint4* src = reinterpret_cast<const uint4*>(input + in);
+      for (int c = threadIdx.x; c < chunks; c += blockDim.x) {
+        const uint4 raw = src[c];
+        Input in_elems[kVec];
+        memcpy(in_elems, &raw, sizeof(uint4));
+        c10::Float8_e4m3fn out_elems[kVec];
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          out_elems[j] = route_value(in_elems[j], scale);
+        }
+        if constexpr (kVec == 16) {
+          uint4 oraw;
+          memcpy(&oraw, out_elems, sizeof(uint4));
+          reinterpret_cast<uint4*>(q + out)[c] = oraw;
+        } else {
+          uint2 oraw;
+          memcpy(&oraw, out_elems, sizeof(uint2));
+          reinterpret_cast<uint2*>(q + out)[c] = oraw;
+        }
+      }
+    }
+  }
+}
+
+__global__ void ragged_combine_tokens_bf16(const c10::BFloat16* expert,
+                                           const int32_t* links,
+                                           const float* weights,
+                                           c10::BFloat16* output,
+                                           int width,
+                                           int topk) {
+  const int token = blockIdx.x;
+  __shared__ int s_rows[32];
+  __shared__ float s_w[32];
+  __shared__ int s_n;
+  if (threadIdx.x == 0) {
+    int n = 0;
+    for (int k = 0; k < topk; ++k) {
+      const int route = token * topk + k;
+      const int row = links[route];
+      if (row >= 0) {
+        s_w[n] = weights[route];
+        s_rows[n] = row;
+        ++n;
+      }
+    }
+    s_n = n;
+  }
+  __syncthreads();
+  const int n = s_n;
+  if ((width & 7) == 0) {
+    const int vec_w = width >> 3;
+    uint4* out_v = reinterpret_cast<uint4*>(output + static_cast<int64_t>(token) * width);
+    if (n == 0) {
+      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+      for (int v = threadIdx.x; v < vec_w; v += blockDim.x) {
+        out_v[v] = z;
+      }
+      return;
+    }
+    for (int v = threadIdx.x; v < vec_w; v += blockDim.x) {
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int j = 0; j < n; ++j) {
+        const float wj = s_w[j];
+        const uint4 ld = reinterpret_cast<const uint4*>(
+            expert + static_cast<int64_t>(s_rows[j]) * width)[v];
+        const c10::BFloat16* b = reinterpret_cast<const c10::BFloat16*>(&ld);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          acc[t] += wj * static_cast<float>(b[t]);
+        }
+      }
+      uint4 st;
+      c10::BFloat16* o = reinterpret_cast<c10::BFloat16*>(&st);
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        o[t] = static_cast<c10::BFloat16>(acc[t]);
+      }
+      out_v[v] = st;
+    }
+    return;
+  }
+  for (int col = threadIdx.x; col < width; col += blockDim.x) {
+    float sum = 0.f;
+    for (int j = 0; j < n; ++j) {
+      sum += s_w[j] *
+             static_cast<float>(
+                 expert[static_cast<int64_t>(s_rows[j]) * width + col]);
+    }
+    output[static_cast<int64_t>(token) * width + col] =
+        static_cast<c10::BFloat16>(sum);
+  }
+}
+
+__global__ void ragged_combine_tokens_fp32(const c10::BFloat16* expert,
+                                           const int32_t* links,
+                                           const float* weights,
+                                           float* output,
+                                           int width,
+                                           int topk) {
+  const int token = blockIdx.x;
+  __shared__ int s_rows[32];
+  __shared__ float s_w[32];
+  __shared__ int s_n;
+  if (threadIdx.x == 0) {
+    int n = 0;
+    for (int k = 0; k < topk; ++k) {
+      const int route = token * topk + k;
+      const int row = links[route];
+      if (row >= 0) {
+        s_w[n] = weights[route];
+        s_rows[n] = row;
+        ++n;
+      }
+    }
+    s_n = n;
+  }
+  __syncthreads();
+  const int n = s_n;
+  for (int col = threadIdx.x; col < width; col += blockDim.x) {
+    float sum = 0.f;
+    for (int j = 0; j < n; ++j) {
+      sum += s_w[j] *
+             static_cast<float>(
+                 expert[static_cast<int64_t>(s_rows[j]) * width + col]);
+    }
+    output[static_cast<int64_t>(token) * width + col] = sum;
+  }
+}
 }  // namespace
 
 torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
@@ -728,7 +1746,8 @@ torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
   return bytes;
 }
 
-torch::Tensor deepseek_v41_prefill_ragged_experts(
+namespace {
+torch::Tensor prefill_ragged_experts_impl(
     const torch::Tensor& input,
     const torch::Tensor& ids,
     const torch::Tensor& weights,
@@ -741,7 +1760,10 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     double activation_scale,
     double limit,
     const std::string& directory,
-    bool output_bf16) {
+    bool output_bf16,
+    int64_t token_parity,
+    uint64_t skip_mask,
+    int64_t known_total) {
   const auto dev = input.device();
   CHECK(dev.is_privateuseone());
   CHECK(input.scalar_type() == torch::kBFloat16 ||
@@ -756,7 +1778,7 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   CHECK_GT(ids.size(1), 0);
   CHECK_LE(ids.size(1), 32);
   CHECK_GT(input.size(0), 0);
-  CHECK_LE(input.size(0), 16384);
+  CHECK_LE(input.size(0), 65536);
   CHECK(input_scale > 0 && std::isfinite(input_scale) && activation_scale > 0 &&
         std::isfinite(activation_scale));
   const int64_t e = gate_up.size(0), width = input.size(1),
@@ -782,11 +1804,17 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
       links.data_ptr<int32_t>(),
       ids.numel(),
       first,
-      e);
+      e,
+      static_cast<int>(ids.size(1)),
+      static_cast<int>(token_parity),
+      skip_mask);
   check_musa_kernel_launch("V4.1 segmented expert route counts");
   static const bool use_m256 =
       util::get_bool_env("XLLM_DSV41_PREFILL_RAGGED_M256", false);
-  const int alignment = use_m256 && input.size(0) >= 1024 && e == 48 &&
+  static const int64_t m256_min_rows =
+      util::get_int_env("XLLM_DSV41_PREFILL_RAGGED_M256_MIN_ROWS", 1024);
+  const int alignment = use_m256 && input.size(0) >= m256_min_rows && e == 48 &&
+                                token_parity < 0 &&
                                 inner == 2304 && width == 5120 &&
                                 ids.size(1) == 6
                             ? 256
@@ -794,7 +1822,48 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   ragged_offsets<<<1, 1, 0, stream>>>(
       counts.data_ptr<int32_t>(), offsets.data_ptr<int32_t>(), e, alignment);
   check_musa_kernel_launch("V4.1 segmented expert offsets");
-  const int total = offsets.select(0, e).item<int32_t>();
+  // Wave 5J-5 (Claude 9cb3d78e69): Pinned async event readback instead of .item() stream drain!
+  static const bool ragged_async_item =
+      util::get_bool_env("XLLM_DSV41_RAGGED_ASYNC_ITEM", true);
+  int total = -1;
+  if (known_total >= 0) {
+    total = static_cast<int>(known_total);
+  } else if (ragged_async_item) {
+    struct RaggedPinnedReadback {
+      int32_t* host = nullptr;
+      musaEvent_t event = nullptr;
+      std::mutex mu;
+    };
+    static RaggedPinnedReadback* slots[16] = {nullptr};
+    static std::mutex init_mu;
+    const int dev_idx = dev.index();
+    CHECK_GE(dev_idx, 0);
+    CHECK_LT(dev_idx, 16);
+    RaggedPinnedReadback* rb = slots[dev_idx];
+    if (rb == nullptr) {
+      std::lock_guard<std::mutex> g(init_mu);
+      rb = slots[dev_idx];
+      if (rb == nullptr) {
+        auto* s = new RaggedPinnedReadback();
+        CHECK_EQ(musaHostAlloc(&s->host, 4096, musaHostAllocPortable), musaSuccess);
+        CHECK_EQ(musaEventCreateWithFlags(&s->event, musaEventDisableTiming), musaSuccess);
+        slots[dev_idx] = s;
+        rb = s;
+      }
+    }
+    std::lock_guard<std::mutex> lock(rb->mu);
+    CHECK_EQ(musaMemcpyAsync(rb->host,
+                             offsets.data_ptr<int32_t>() + e,
+                             sizeof(int32_t),
+                             musaMemcpyDeviceToHost,
+                             stream),
+             musaSuccess);
+    CHECK_EQ(musaEventRecord(rb->event, stream), musaSuccess);
+    CHECK_EQ(musaEventSynchronize(rb->event), musaSuccess);
+    total = *rb->host;
+  } else {
+    total = offsets.select(0, e).item<int32_t>();
+  }
   CHECK_GE(total, 0);
   CHECK_LE(total, ids.numel() + e * (alignment - 1));
   if (!total) {
@@ -803,8 +1872,53 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
         output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
   }
   auto labels = torch::full({total}, -1, i32);
-  auto q = torch::zeros({total, width}, fp8);
+  static const bool ragged_q_empty =
+      util::get_bool_env("XLLM_DSV41_Q_EMPTY", true);
+  auto q = ragged_q_empty ? torch::empty({total, width}, fp8)
+                          : torch::zeros({total, width}, fp8);
+  // Round 14: token-block geometry for the COMBINE (measured: the combine
+  // 70.7ms -> 25.1ms per request, 2.8x). Round 18: the PACK's token-block
+  // variant now resolves all routes in ONE shared barrier — the R14
+  // two-sync-per-iteration version measured 14% slower and was reverted.
+  static const bool ragged_token_blocks = util::get_bool_env(
+      "XLLM_DSV41_PREFILL_RAGGED_TOKEN_BLOCKS", true);
+  static const bool ragged_pack_token_blocks = util::get_bool_env(
+      "XLLM_DSV41_PREFILL_RAGGED_PACK_TOKEN_BLOCKS", true);
+  static const bool ragged_vec8 = util::get_bool_env(
+      "XLLM_DSV41_RAGGED_VEC8", true);
   auto copy_routes = [&](auto* values) {
+    if (ragged_vec8 && ragged_pack_token_blocks && ids.size(1) <= 32 &&
+        width % 16 == 0 &&
+        (reinterpret_cast<uintptr_t>(values) & 0xF) == 0 &&
+        (reinterpret_cast<uintptr_t>(q.data_ptr<c10::Float8_e4m3fn>())
+         & 0xF) == 0) {
+      ragged_pack_tokens_vec8<<<input.size(0), 256, 0, stream>>>(
+          values,
+          ids.data_ptr<int64_t>(),
+          offsets.data_ptr<int32_t>(),
+          links.data_ptr<int32_t>(),
+          labels.data_ptr<int32_t>(),
+          q.data_ptr<c10::Float8_e4m3fn>(),
+          width,
+          ids.size(1),
+          first,
+          static_cast<float>(input_scale));
+      return;
+    }
+    if (ragged_pack_token_blocks && ids.size(1) <= 32) {
+      ragged_pack_tokens<<<input.size(0), 256, 0, stream>>>(
+          values,
+          ids.data_ptr<int64_t>(),
+          offsets.data_ptr<int32_t>(),
+          links.data_ptr<int32_t>(),
+          labels.data_ptr<int32_t>(),
+          q.data_ptr<c10::Float8_e4m3fn>(),
+          width,
+          ids.size(1),
+          first,
+          static_cast<float>(input_scale));
+      return;
+    }
     ragged_pack_static<<<ids.numel(), 256, 0, stream>>>(
         values,
         ids.data_ptr<int64_t>(),
@@ -825,14 +1939,14 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   check_musa_kernel_launch("V4.1 segmented expert pack with checkpoint scale");
   auto up =
       deepseek_v41_ragged_s4fp8_gemm(q,
-                                     torch::full({total, 1}, input_scale, f32),
+                                     cached_const_scale_f32(dev, input_scale, total),
                                      gate_up,
                                      gate_scale,
                                      labels,
                                      directory,
                                      alignment);
   q = torch::Tensor();
-  auto activated = torch::zeros({total, inner}, fp8);
+  auto activated = torch::empty({total, inner}, fp8);
   ragged_swiglu_static<<<total, 256, 0, stream>>>(
       up.data_ptr<c10::BFloat16>(),
       labels.data_ptr<int32_t>(),
@@ -844,7 +1958,7 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   up = torch::Tensor();
   auto projected = deepseek_v41_ragged_s4fp8_gemm(
       activated,
-      torch::full({total, 1}, activation_scale, f32),
+      cached_const_scale_f32(dev, activation_scale, total),
       down,
       down_scale,
       labels,
@@ -855,29 +1969,437 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   if (output_bf16) {
     output =
         torch::empty(input.sizes(), input.options().dtype(torch::kBFloat16));
-    ragged_combine_bf16<<<grid, 256, 0, stream>>>(
-        projected.data_ptr<c10::BFloat16>(),
-        links.data_ptr<int32_t>(),
-        weights.data_ptr<float>(),
-        output.data_ptr<c10::BFloat16>(),
-        width,
-        ids.size(1));
+    if (ragged_token_blocks) {
+      ragged_combine_tokens_bf16<<<input.size(0), 256, 0, stream>>>(
+          projected.data_ptr<c10::BFloat16>(),
+          links.data_ptr<int32_t>(),
+          weights.data_ptr<float>(),
+          output.data_ptr<c10::BFloat16>(),
+          width,
+          ids.size(1));
+    } else {
+      ragged_combine_bf16<<<grid, 256, 0, stream>>>(
+          projected.data_ptr<c10::BFloat16>(),
+          links.data_ptr<int32_t>(),
+          weights.data_ptr<float>(),
+          output.data_ptr<c10::BFloat16>(),
+          width,
+          ids.size(1));
+    }
     check_musa_kernel_launch("V4.1 segmented expert BF16 weighted output");
   } else {
     output = torch::empty(input.sizes(), f32);
-    ragged_combine_fp32<<<grid, 256, 0, stream>>>(
-        projected.data_ptr<c10::BFloat16>(),
-        links.data_ptr<int32_t>(),
-        weights.data_ptr<float>(),
-        output.data_ptr<float>(),
-        width,
-        ids.size(1));
+    if (ragged_token_blocks) {
+      ragged_combine_tokens_fp32<<<input.size(0), 256, 0, stream>>>(
+          projected.data_ptr<c10::BFloat16>(),
+          links.data_ptr<int32_t>(),
+          weights.data_ptr<float>(),
+          output.data_ptr<float>(),
+          width,
+          ids.size(1));
+    } else {
+      ragged_combine_fp32<<<grid, 256, 0, stream>>>(
+          projected.data_ptr<c10::BFloat16>(),
+          links.data_ptr<int32_t>(),
+          weights.data_ptr<float>(),
+          output.data_ptr<float>(),
+          width,
+          ids.size(1));
+    }
     check_musa_kernel_launch("V4.1 segmented expert FP32 weighted output");
   }
   LOG_FIRST_N(INFO, 4) << "V41_PREFILL_RAGGED_S4FP8 input=" << input.size(0)
                        << " local_experts=" << e << " padded_rows=" << total
                        << " inner=" << inner << " alignment=" << alignment;
   return output;
+}
+
+}  // namespace
+
+torch::Tensor deepseek_v41_prefill_ragged_experts(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    bool output_bf16,
+    int64_t token_parity) {
+  return prefill_ragged_experts_impl(input, ids, weights, gate_up, gate_scale,
+                                     down, down_scale, first, input_scale,
+                                     activation_scale, limit, directory,
+                                     output_bf16, token_parity, 0ULL, -1);
+}
+
+torch::Tensor deepseek_v41_prefill_ragged_experts_masked(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    bool output_bf16,
+    uint64_t skip_mask,
+    int64_t known_total) {
+  return prefill_ragged_experts_impl(input, ids, weights, gate_up, gate_scale,
+                                     down, down_scale, first, input_scale,
+                                     activation_scale, limit, directory,
+                                     output_bf16, -1, skip_mask, known_total);
+}
+
+torch::Tensor deepseek_v41_count_global_experts(const torch::Tensor& ids,
+                                                int64_t num_experts) {
+  CHECK_EQ(ids.dim(), 2);
+  CHECK_EQ(ids.scalar_type(), torch::kInt64);
+  CHECK(ids.is_contiguous());
+  torch::DeviceGuard guard(ids.device());
+  const auto stream = current_musa_stream(ids.device());
+  auto counts =
+      torch::zeros({num_experts}, ids.options().dtype(torch::kInt32));
+  count_global_experts_kernel<<<(ids.numel() + 255) / 256, 256, 0, stream>>>(
+      ids.data_ptr<int64_t>(),
+      counts.data_ptr<int32_t>(),
+      static_cast<int>(ids.numel()),
+      static_cast<int>(num_experts));
+  check_musa_kernel_launch("V4.1 W4A count_global_experts");
+  return counts;
+}
+
+torch::Tensor deepseek_v41_count_global_and_rem_experts(const torch::Tensor& ids,
+                                                        int64_t token_rem,
+                                                        int64_t num_experts) {
+  CHECK_EQ(ids.dim(), 2);
+  CHECK_EQ(ids.scalar_type(), torch::kInt64);
+  CHECK(ids.is_contiguous());
+  CHECK_GE(token_rem, 0);
+  CHECK_LT(token_rem, 8);
+  torch::DeviceGuard guard(ids.device());
+  const auto stream = current_musa_stream(ids.device());
+  auto counts =
+      torch::zeros({2, num_experts}, ids.options().dtype(torch::kInt32));
+  count_global_and_rem_experts_kernel<<<(ids.numel() + 255) / 256, 256, 0, stream>>>(
+      ids.data_ptr<int64_t>(),
+      counts.data_ptr<int32_t>(),
+      static_cast<int>(ids.numel()),
+      static_cast<int>(ids.size(1)),
+      static_cast<int>(token_rem),
+      static_cast<int>(num_experts));
+  check_musa_kernel_launch("V4.1 W4A count_global_and_rem_experts");
+  return counts;
+}
+
+torch::Tensor deepseek_v41_prefill_ragged_experts_unified(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    const torch::Tensor& expert_map,
+    int64_t token_rem,
+    int64_t alignment,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    bool output_bf16,
+    int64_t known_total) {
+  const auto dev = input.device();
+  CHECK_EQ(input.dim(), 2);
+  CHECK_GE(token_rem, 0);
+  CHECK_LT(token_rem, 8);
+  CHECK(alignment == 128 || alignment == 256);
+  const int64_t e = gate_up.size(0);
+  const int64_t width = input.size(1);
+  const int64_t inner = gate_up.size(1) / 2;
+  torch::DeviceGuard guard(dev);
+  const auto stream = current_musa_stream(dev);
+  const auto i32 = input.options().dtype(torch::kInt32);
+  const auto f32 = input.options().dtype(torch::kFloat32);
+  const auto fp8 = input.options().dtype(torch::kFloat8_e4m3fn);
+
+  if (known_total == 0) {
+    return torch::zeros(
+        input.sizes(),
+        output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
+  }
+
+  torch::Tensor counts = torch::zeros({e}, i32);
+  torch::Tensor offsets = torch::empty({e + 1}, i32);
+  torch::Tensor links = torch::empty(ids.sizes(), i32);
+  ragged_route_counts_unified<<<(ids.numel() + 255) / 256, 256, 0, stream>>>(
+      ids.data_ptr<int64_t>(),
+      expert_map.data_ptr<int32_t>(),
+      counts.data_ptr<int32_t>(),
+      links.data_ptr<int32_t>(),
+      static_cast<int>(ids.numel()),
+      static_cast<int>(ids.size(1)),
+      static_cast<int>(token_rem),
+      static_cast<int>(expert_map.numel()));
+  check_musa_kernel_launch("V4.3 unified route counts");
+  ragged_offsets<<<1, 1, 0, stream>>>(
+      counts.data_ptr<int32_t>(),
+      offsets.data_ptr<int32_t>(),
+      static_cast<int>(e),
+      static_cast<int>(alignment));
+  check_musa_kernel_launch("V4.3 unified offsets");
+  const int total =
+      known_total >= 0 ? static_cast<int>(known_total)
+                       : offsets.select(0, e).item<int32_t>();
+  if (total <= 0) {
+    return torch::zeros(
+        input.sizes(),
+        output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
+  }
+
+  auto labels = torch::full({total}, -1, i32);
+  static const bool ragged_q_empty =
+      util::get_bool_env("XLLM_DSV41_Q_EMPTY", true);
+  auto q = ragged_q_empty ? torch::empty({total, width}, fp8)
+                          : torch::zeros({total, width}, fp8);
+  if (input.scalar_type() == torch::kUInt8) {
+    ragged_pack_tokens_unified<<<input.size(0), 256, 0, stream>>>(
+        input.data_ptr<uint8_t>(),
+        ids.data_ptr<int64_t>(),
+        expert_map.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        links.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int>(width),
+        static_cast<int>(ids.size(1)),
+        static_cast<float>(input_scale));
+  } else {
+    ragged_pack_tokens_unified<<<input.size(0), 256, 0, stream>>>(
+        input.data_ptr<c10::BFloat16>(),
+        ids.data_ptr<int64_t>(),
+        expert_map.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        links.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int>(width),
+        static_cast<int>(ids.size(1)),
+        static_cast<float>(input_scale));
+  }
+  check_musa_kernel_launch("V4.3 unified pack");
+
+  auto up = deepseek_v41_ragged_s4fp8_gemm(
+      q,
+      cached_const_scale_f32(dev, input_scale, total),
+      gate_up,
+      gate_scale,
+      labels,
+      directory,
+      alignment);
+  q = torch::Tensor();
+  auto activated = torch::empty({total, inner}, fp8);
+  ragged_swiglu_static<<<total, 256, 0, stream>>>(
+      up.data_ptr<c10::BFloat16>(),
+      labels.data_ptr<int32_t>(),
+      activated.data_ptr<c10::Float8_e4m3fn>(),
+      static_cast<int>(inner),
+      static_cast<float>(limit),
+      1.f / static_cast<float>(activation_scale));
+  check_musa_kernel_launch("V4.3 unified SwiGLU");
+  up = torch::Tensor();
+  auto projected = deepseek_v41_ragged_s4fp8_gemm(
+      activated,
+      cached_const_scale_f32(dev, activation_scale, total),
+      down,
+      down_scale,
+      labels,
+      directory,
+      alignment);
+  torch::Tensor output;
+  if (output_bf16) {
+    output =
+        torch::empty(input.sizes(), input.options().dtype(torch::kBFloat16));
+    ragged_combine_tokens_bf16<<<input.size(0), 256, 0, stream>>>(
+        projected.data_ptr<c10::BFloat16>(),
+        links.data_ptr<int32_t>(),
+        weights.data_ptr<float>(),
+        output.data_ptr<c10::BFloat16>(),
+        static_cast<int>(width),
+        static_cast<int>(ids.size(1)));
+    check_musa_kernel_launch("V4.3 unified combine BF16");
+  } else {
+    output = torch::empty(input.sizes(), f32);
+    ragged_combine_tokens_fp32<<<input.size(0), 256, 0, stream>>>(
+        projected.data_ptr<c10::BFloat16>(),
+        links.data_ptr<int32_t>(),
+        weights.data_ptr<float>(),
+        output.data_ptr<float>(),
+        static_cast<int>(width),
+        static_cast<int>(ids.size(1)));
+    check_musa_kernel_launch("V4.3 unified combine FP32");
+  }
+  return output;
+}
+
+void deepseek_v41_prefill_ragged_experts_mapped_add(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    const torch::Tensor& expert_map,
+    int64_t token_rem,
+    int64_t alignment,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    torch::Tensor& output_bf16,
+    int64_t known_total) {
+  const auto dev = input.device();
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(input.size(0) % 8, 0);
+  CHECK_GE(token_rem, 0);
+  CHECK_LT(token_rem, 8);
+  CHECK(alignment == 128 || alignment == 256);
+  CHECK(output_bf16.defined() && output_bf16.scalar_type() == torch::kBFloat16 &&
+        output_bf16.is_contiguous() && output_bf16.sizes() == input.sizes());
+  const int64_t e = gate_up.size(0);
+  const int64_t width = input.size(1);
+  const int64_t inner = gate_up.size(1) / 2;
+  torch::DeviceGuard guard(dev);
+  const auto stream = current_musa_stream(dev);
+  const auto i32 = input.options().dtype(torch::kInt32);
+  const auto f32 = input.options().dtype(torch::kFloat32);
+  const auto fp8 = input.options().dtype(torch::kFloat8_e4m3fn);
+
+  torch::Tensor counts = torch::zeros({e}, i32);
+  torch::Tensor offsets = torch::empty({e + 1}, i32);
+  torch::Tensor links = torch::empty(ids.sizes(), i32);
+  ragged_route_counts_mapped<<<(ids.numel() + 255) / 256, 256, 0, stream>>>(
+      ids.data_ptr<int64_t>(),
+      expert_map.data_ptr<int32_t>(),
+      counts.data_ptr<int32_t>(),
+      links.data_ptr<int32_t>(),
+      static_cast<int>(ids.numel()),
+      static_cast<int>(ids.size(1)),
+      static_cast<int>(token_rem),
+      static_cast<int>(expert_map.numel()));
+  check_musa_kernel_launch("V4.1 W4A mapped route counts");
+  ragged_offsets<<<1, 1, 0, stream>>>(
+      counts.data_ptr<int32_t>(),
+      offsets.data_ptr<int32_t>(),
+      static_cast<int>(e),
+      static_cast<int>(alignment));
+  check_musa_kernel_launch("V4.1 W4A mapped offsets");
+  if (known_total == 0) return;
+  const int total =
+      known_total > 0 ? static_cast<int>(known_total)
+                      : offsets.select(0, e).item<int32_t>();
+  if (total <= 0) return;
+
+  auto labels = torch::full({total}, -1, i32);
+  static const bool ragged_q_empty =
+      util::get_bool_env("XLLM_DSV41_Q_EMPTY", true);
+  auto q = ragged_q_empty ? torch::empty({total, width}, fp8)
+                          : torch::zeros({total, width}, fp8);
+  const int64_t n_local_toks = input.size(0) / 8;
+  if (input.scalar_type() == torch::kUInt8) {
+    ragged_pack_tokens_mapped<<<n_local_toks, 256, 0, stream>>>(
+        input.data_ptr<uint8_t>(),
+        ids.data_ptr<int64_t>(),
+        expert_map.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        links.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int>(width),
+        static_cast<int>(ids.size(1)),
+        static_cast<int>(token_rem),
+        static_cast<float>(input_scale));
+  } else {
+    ragged_pack_tokens_mapped<<<n_local_toks, 256, 0, stream>>>(
+        input.data_ptr<c10::BFloat16>(),
+        ids.data_ptr<int64_t>(),
+        expert_map.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        links.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int>(width),
+        static_cast<int>(ids.size(1)),
+        static_cast<int>(token_rem),
+        static_cast<float>(input_scale));
+  }
+  check_musa_kernel_launch("V4.1 W4A mapped pack");
+
+  auto up = deepseek_v41_ragged_s4fp8_gemm(
+      q,
+      cached_const_scale_f32(dev, input_scale, total),
+      gate_up,
+      gate_scale,
+      labels,
+      directory,
+      alignment);
+  q = torch::Tensor();
+  auto activated = torch::empty({total, inner}, fp8);
+  ragged_swiglu_static<<<total, 256, 0, stream>>>(
+      up.data_ptr<c10::BFloat16>(),
+      labels.data_ptr<int32_t>(),
+      activated.data_ptr<c10::Float8_e4m3fn>(),
+      static_cast<int>(inner),
+      static_cast<float>(limit),
+      1.f / static_cast<float>(activation_scale));
+  check_musa_kernel_launch("V4.1 W4A mapped SwiGLU");
+  up = torch::Tensor();
+  auto projected = deepseek_v41_ragged_s4fp8_gemm(
+      activated,
+      cached_const_scale_f32(dev, activation_scale, total),
+      down,
+      down_scale,
+      labels,
+      directory,
+      alignment);
+  ragged_combine_tokens_bf16_add_strided<<<n_local_toks, 256, 0, stream>>>(
+      projected.data_ptr<c10::BFloat16>(),
+      links.data_ptr<int32_t>(),
+      weights.data_ptr<float>(),
+      output_bf16.data_ptr<c10::BFloat16>(),
+      static_cast<int>(width),
+      static_cast<int>(ids.size(1)),
+      static_cast<int>(token_rem));
+  check_musa_kernel_launch("V4.1 W4A mapped combine_add");
+}
+
+// 13-arg ABI overload for deepseek_v41_torch_ops
+torch::Tensor deepseek_v41_prefill_ragged_experts(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    bool output_bf16) {
+  return deepseek_v41_prefill_ragged_experts(
+      input, ids, weights, gate_up, gate_scale, down, down_scale,
+      first, input_scale, activation_scale, limit, directory, output_bf16, -1);
 }
 
 
@@ -1154,6 +2676,713 @@ void deepseek_v41_bf16_add_fp32_inplace(torch::Tensor& dst,
                                           stream>>>(dst_ptr, rhs_ptr, n);
   }
   check_musa_kernel_launch("V4.1 BF16 add FP32 accum inplace");
+}
+
+
+// ==============================================================================
+// W5L_MARLIN_INT4_DECODE_V2: 168us Marlin 0x64006400 W4A8 Decode Kernel!
+// Measured on X10000 (w5l_mb3/mb4):
+//   - w5l_w4a8_gu_smem_1row_kernel: 106.25 us (555.1 GB/s), 1-barrier-at-top SMEM!
+//   - w5l_w4a8_dn_sw8_kernel:        56.35 us (523.3 GB/s), SubWarp=8 (32 rows/CTA, 9 exact iters!)
+//   - Zero atomicAdd, 100% deterministic, 100% static MUSA-Graph grid!
+// ==============================================================================
+namespace {
+
+constexpr int32_t kW5lMaxM = 24;
+constexpr int32_t kW5lMaxTopk = 8;
+constexpr int32_t kW5lMaxRoutes = kW5lMaxM * kW5lMaxTopk;  // 192
+constexpr int32_t kW5lMaxLocalExp = 64;
+
+struct W5lInt4DecodeScratch {
+  torch::Tensor act_exp;       // [64] int32
+  torch::Tensor act_off;       // [64] int32
+  torch::Tensor act_cnt;       // [64] int32
+  torch::Tensor num_act;       // [1] int32
+  torch::Tensor total_slots;   // [1] int32
+  torch::Tensor slot_tok;      // [192] int32
+  torch::Tensor slot_exp;      // [192] int32
+  torch::Tensor tok_cnt;       // [24] int32
+  torch::Tensor tok_slots;     // [192] int32
+  torch::Tensor tok_w;         // [192] float
+  torch::Tensor xh;            // [24 * K] float16
+  torch::Tensor mid_h;         // [192 * I] float16
+  torch::Tensor slot_out;      // [192 * H] float32
+  int64_t cap_k = 0;
+  int64_t cap_i = 0;
+};
+
+static W5lInt4DecodeScratch& get_w5l_int4_scratch(const torch::Device& dev,
+                                                  int64_t K,
+                                                  int64_t I) {
+  static std::mutex mu;
+  static std::unordered_map<int, W5lInt4DecodeScratch> map;
+  std::lock_guard<std::mutex> lk(mu);
+  auto& s = map[dev.index()];
+  if (!s.act_exp.defined() || s.cap_k < K || s.cap_i < I) {
+    auto i32 = torch::TensorOptions().device(dev).dtype(torch::kInt32);
+    auto f32 = torch::TensorOptions().device(dev).dtype(torch::kFloat32);
+    auto f16 = torch::TensorOptions().device(dev).dtype(torch::kFloat16);
+    s.act_exp = torch::empty({kW5lMaxLocalExp}, i32);
+    s.act_off = torch::empty({kW5lMaxLocalExp}, i32);
+    s.act_cnt = torch::empty({kW5lMaxLocalExp}, i32);
+    s.num_act = torch::empty({1}, i32);
+    s.total_slots = torch::empty({1}, i32);
+    s.slot_tok = torch::empty({kW5lMaxRoutes}, i32);
+    s.slot_exp = torch::empty({kW5lMaxRoutes}, i32);
+    s.tok_cnt = torch::empty({kW5lMaxM}, i32);
+    s.tok_slots = torch::empty({kW5lMaxRoutes}, i32);
+    s.tok_w = torch::empty({kW5lMaxRoutes}, f32);
+    s.xh = torch::empty({static_cast<int64_t>(kW5lMaxM) * K}, f16);
+    s.mid_h = torch::empty({static_cast<int64_t>(kW5lMaxRoutes) * I}, f16);
+    s.slot_out = torch::empty({static_cast<int64_t>(kW5lMaxRoutes) * K}, f32);
+    s.cap_k = K;
+    s.cap_i = I;
+  }
+  return s;
+}
+
+__device__ __forceinline__ float w5l_w4_bf16_to_f32(uint16_t raw) {
+  return __uint_as_float(static_cast<uint32_t>(raw) << 16);
+}
+
+__device__ __forceinline__ c10::BFloat16 w5l_w4_f32_to_bf16(float f) {
+  __mt_bfloat16 b = __float2bfloat16_rn(f);
+  uint16_t raw;
+  memcpy(&raw, &b, sizeof(raw));
+  return c10::BFloat16(raw, c10::BFloat16::from_bits());
+}
+
+__device__ __forceinline__ float w5l_qdq_fp8_static(float v, float scale, float inv_scale) {
+  const float q = fminf(448.0f, fmaxf(-448.0f, v * inv_scale));
+  const __mt_fp8_storage_t fp8 = __musa_cvt_float_to_fp8(q, __MT_SATFINITE, __MT_E4M3);
+  const __half_raw hr = __musa_cvt_fp8_to_halfraw(fp8, __MT_E4M3);
+  union { __half_raw r; __half h; } u;
+  u.r = hr;
+  return __half2float(u.h) * scale;
+}
+
+__device__ __forceinline__ float w5l_dot32_i4_u4(const uint4 wr, const uint4* __restrict__ x_u4) {
+  const uint4 xv0 = x_u4[0];
+  const uint4 xv1 = x_u4[1];
+  const uint4 xv2 = x_u4[2];
+  const uint4 xv3 = x_u4[3];
+  const __half2* x0 = reinterpret_cast<const __half2*>(&xv0);
+  const __half2* x1 = reinterpret_cast<const __half2*>(&xv1);
+  const __half2* x2 = reinterpret_cast<const __half2*>(&xv2);
+  const __half2* x3 = reinterpret_cast<const __half2*>(&xv3);
+  const __half2 bias = __float2half2_rn(-1032.0f);
+  __half2 hacc = __float2half2_rn(0.0f);
+
+  auto step = [&](uint32_t w, const __half2* xp) {
+    w ^= 0x88888888u;
+    union { uint32_t u; __half2 h; } p0, p1, p2, p3;
+    p0.u = 0x64006400u | (w & 0x000Fu) | ((w & 0x00F0u) << 12);
+    p1.u = 0x64006400u | ((w >> 8) & 0x000Fu) | (((w >> 8) & 0x00F0u) << 12);
+    p2.u = 0x64006400u | ((w >> 16) & 0x000Fu) | (((w >> 16) & 0x00F0u) << 12);
+    p3.u = 0x64006400u | ((w >> 24) & 0x000Fu) | (((w >> 24) & 0x00F0u) << 12);
+    hacc = __hfma2(__hadd2(p0.h, bias), xp[0], hacc);
+    hacc = __hfma2(__hadd2(p1.h, bias), xp[1], hacc);
+    hacc = __hfma2(__hadd2(p2.h, bias), xp[2], hacc);
+    hacc = __hfma2(__hadd2(p3.h, bias), xp[3], hacc);
+  };
+  step(wr.x, x0);
+  step(wr.y, x1);
+  step(wr.z, x2);
+  step(wr.w, x3);
+  const float2 f2 = __half22float2(hacc);
+  return f2.x + f2.y;
+}
+
+__global__ void w5l_w4a8_build_active_kernel(
+    const int64_t* __restrict__ ids,
+    const float* __restrict__ route_weights,
+    int32_t* __restrict__ act_exp,
+    int32_t* __restrict__ act_off,
+    int32_t* __restrict__ act_cnt,
+    int32_t* __restrict__ num_act,
+    int32_t* __restrict__ total_slots_out,
+    int32_t* __restrict__ slot_tok,
+    int32_t* __restrict__ slot_exp,
+    int32_t* __restrict__ tok_cnt,
+    int32_t* __restrict__ tok_slots,
+    float* __restrict__ tok_w,
+    int32_t M,
+    int32_t topk,
+    int32_t first_expert,
+    int32_t local_experts) {
+  if (threadIdx.x != 0) return;
+  int32_t exp_count[kW5lMaxLocalExp];
+  int32_t exp_cur[kW5lMaxLocalExp];
+  for (int e = 0; e < local_experts; ++e) exp_count[e] = 0;
+
+  const int32_t total_routes = M * topk;
+  for (int r = 0; r < total_routes; ++r) {
+    const int64_t le = ids[r] - first_expert;
+    if (le >= 0 && le < local_experts) {
+      exp_count[le]++;
+    }
+  }
+  int32_t n_act = 0;
+  int32_t total_slots = 0;
+  for (int e = 0; e < local_experts; ++e) {
+    if (exp_count[e] > 0) {
+      act_exp[n_act] = e;
+      act_off[n_act] = total_slots;
+      act_cnt[n_act] = exp_count[e];
+      exp_cur[e] = total_slots;
+      total_slots += exp_count[e];
+      n_act++;
+    } else {
+      exp_cur[e] = -1;
+    }
+  }
+  num_act[0] = n_act;
+  total_slots_out[0] = total_slots;
+
+  for (int t = 0; t < M; ++t) {
+    int32_t c = 0;
+    for (int k = 0; k < topk; ++k) {
+      const int32_t r = t * topk + k;
+      const int64_t le = ids[r] - first_expert;
+      if (le >= 0 && le < local_experts) {
+        const int32_t slot = exp_cur[le]++;
+        slot_tok[slot] = t;
+        slot_exp[slot] = static_cast<int32_t>(le);
+        tok_slots[t * topk + c] = slot;
+        tok_w[t * topk + c] = route_weights[r];
+        c++;
+      }
+    }
+    tok_cnt[t] = c;
+  }
+}
+
+template <bool DoQdq>
+__global__ void w5l_w4a8_prep_xh_kernel(
+    const uint16_t* __restrict__ input,
+    __half* __restrict__ xh,
+    int64_t numel,
+    float in_scale,
+    float inv_in_scale) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= numel) return;
+  float v = w5l_w4_bf16_to_f32(input[idx]);
+  if constexpr (DoQdq) {
+    v = w5l_qdq_fp8_static(v, in_scale, inv_in_scale);
+  }
+  xh[idx] = __float2half_rn(v);
+}
+
+// 106 us on X10000: 1-barrier-at-top SMEM + 8 warps/CTA (4 gate + 4 up) + Marlin 0x64006400!
+template <bool DoDownQdq>
+__global__ void __launch_bounds__(256) w5l_w4a8_gu_smem_1row_kernel(
+    const __half* __restrict__ Xh,
+    const int8_t* __restrict__ GU,
+    const uint16_t* __restrict__ GS,
+    const int32_t* __restrict__ act_exp,
+    const int32_t* __restrict__ act_off,
+    const int32_t* __restrict__ act_cnt,
+    const int32_t* __restrict__ num_act,
+    const int32_t* __restrict__ slot_tok,
+    __half* __restrict__ MIDh,
+    int32_t I,
+    int32_t K,
+    float down_scale,
+    float inv_down_scale,
+    float limit) {
+  const int32_t a = static_cast<int32_t>(blockIdx.y);
+  if (a >= num_act[0]) return;
+  extern __shared__ __half sx[];
+  __shared__ float s_gu[8];
+
+  const int32_t e = act_exp[a];
+  const int32_t s_off = act_off[a];
+  const int32_t s_cnt = act_cnt[a];
+  const int32_t warp = threadIdx.x >> 5;  // 0..3 = gate, 4..7 = up
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t n_pair = static_cast<int32_t>(blockIdx.x) * 4 + (warp & 3);
+  const int32_t is_up = warp >> 2;
+  const int32_t row = is_up ? (I + n_pair) : n_pair;
+  const int32_t k_u4 = K >> 5;
+  const int32_t k_grp = K >> 7;
+  const int32_t k_u4_x = K >> 3;
+  const uint4* wrow = reinterpret_cast<const uint4*>(GU) +
+                      (static_cast<int64_t>(e) * 2 * I + row) * k_u4;
+  const uint16_t* srow = GS + (static_cast<int64_t>(e) * 2 * I + row) * k_grp;
+  uint4* xdst = reinterpret_cast<uint4*>(sx);
+
+  for (int32_t s = 0; s < s_cnt; ++s) {
+    const int32_t slot = s_off + s;
+    const int32_t tok = slot_tok[slot];
+    const uint4* xsrc = reinterpret_cast<const uint4*>(Xh + static_cast<int64_t>(tok) * K);
+    for (int32_t i = threadIdx.x; i < k_u4_x; i += 256) {
+      xdst[i] = xsrc[i];
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+    for (int32_t u = lane; u < k_u4; u += 32) {
+      acc = fmaf(w5l_dot32_i4_u4(wrow[u], xdst + (u << 2)),
+                 w5l_w4_bf16_to_f32(srow[u >> 2]), acc);
+    }
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) s_gu[warp] = acc;
+    __syncthreads();
+
+    if (threadIdx.x < 4) {
+      const int32_t j = threadIdx.x;
+      float g = fminf(s_gu[j], limit);
+      float u = fminf(limit, fmaxf(-limit, s_gu[j + 4]));
+      float act = (g / (1.0f + __expf(-g))) * u;
+      if constexpr (DoDownQdq) {
+        act = w5l_qdq_fp8_static(act, down_scale, inv_down_scale);
+      }
+      MIDh[static_cast<int64_t>(slot) * I + static_cast<int64_t>(blockIdx.x) * 4 + j] =
+          __float2half_rn(act);
+    }
+    if (s + 1 < s_cnt) __syncthreads();
+  }
+}
+
+// 56 us on X10000: SubWarp=8 (32 rows/CTA, 9 exact iters for I=2304, zero divergence!)
+__global__ void __launch_bounds__(256) w5l_w4a8_dn_sw8_kernel(
+    const __half* __restrict__ MIDh,
+    const int8_t* __restrict__ DN,
+    const uint16_t* __restrict__ DS,
+    const int32_t* __restrict__ total_slots_ptr,
+    const int32_t* __restrict__ slot_exp,
+    float* __restrict__ slot_out,
+    int32_t H,
+    int32_t I) {
+  const int32_t slot = static_cast<int32_t>(blockIdx.y);
+  if (slot >= total_slots_ptr[0]) return;
+  extern __shared__ __half sm[];
+
+  const int32_t e = slot_exp[slot];
+  const uint4* msrc = reinterpret_cast<const uint4*>(MIDh + static_cast<int64_t>(slot) * I);
+  uint4* mdst = reinterpret_cast<uint4*>(sm);
+  const int32_t i_u4_m = I >> 3;
+  for (int32_t i = threadIdx.x; i < i_u4_m; i += 256) {
+    mdst[i] = msrc[i];
+  }
+  __syncthreads();
+
+  const int32_t sw = threadIdx.x >> 3;  // 0..31
+  const int32_t lane = threadIdx.x & 7;
+  const int32_t h = static_cast<int32_t>(blockIdx.x) * 32 + sw;
+  const int32_t i_u4 = I >> 5;
+  const int32_t i_grp = I >> 7;
+  const uint4* dw = reinterpret_cast<const uint4*>(DN) +
+                    (static_cast<int64_t>(e) * H + h) * i_u4;
+  const uint16_t* ds = DS + (static_cast<int64_t>(e) * H + h) * i_grp;
+
+  float acc = 0.0f;
+  for (int32_t u = lane; u < i_u4; u += 8) {
+    acc = fmaf(w5l_dot32_i4_u4(dw[u], mdst + (u << 2)),
+               w5l_w4_bf16_to_f32(ds[u >> 2]), acc);
+  }
+#pragma unroll
+  for (int32_t off = 4; off > 0; off >>= 1) {
+    acc += __shfl_xor_sync(0xffffffffu, acc, off);
+  }
+  if (lane == 0) {
+    slot_out[static_cast<int64_t>(slot) * H + h] = acc;
+  }
+}
+
+// Wave 5O-7: Unpack 32 INT4 weights ONCE into 16 __half2 registers, dot against multiple tokens!
+__device__ __forceinline__ void w5o_unpack32_i4(const uint4 wr, __half2 w_out[16]) {
+  const __half2 bias = __float2half2_rn(-1032.0f);
+  auto up = [&](uint32_t w, __half2* dst) {
+    w ^= 0x88888888u;
+    union { uint32_t u; __half2 h; } p0, p1, p2, p3;
+    p0.u = 0x64006400u | (w & 0x000Fu) | ((w & 0x00F0u) << 12);
+    p1.u = 0x64006400u | ((w >> 8) & 0x000Fu) | (((w >> 8) & 0x00F0u) << 12);
+    p2.u = 0x64006400u | ((w >> 16) & 0x000Fu) | (((w >> 16) & 0x00F0u) << 12);
+    p3.u = 0x64006400u | ((w >> 24) & 0x000Fu) | (((w >> 24) & 0x00F0u) << 12);
+    dst[0] = __hadd2(p0.h, bias);
+    dst[1] = __hadd2(p1.h, bias);
+    dst[2] = __hadd2(p2.h, bias);
+    dst[3] = __hadd2(p3.h, bias);
+  };
+  up(wr.x, w_out + 0);
+  up(wr.y, w_out + 4);
+  up(wr.z, w_out + 8);
+  up(wr.w, w_out + 12);
+}
+
+__device__ __forceinline__ float w5o_dot32_h2(const __half2 w[16], const uint4* __restrict__ x_u4) {
+  const uint4 xv0 = x_u4[0];
+  const uint4 xv1 = x_u4[1];
+  const uint4 xv2 = x_u4[2];
+  const uint4 xv3 = x_u4[3];
+  const __half2* x0 = reinterpret_cast<const __half2*>(&xv0);
+  const __half2* x1 = reinterpret_cast<const __half2*>(&xv1);
+  const __half2* x2 = reinterpret_cast<const __half2*>(&xv2);
+  const __half2* x3 = reinterpret_cast<const __half2*>(&xv3);
+  __half2 hacc = __float2half2_rn(0.0f);
+  hacc = __hfma2(w[0], x0[0], hacc);
+  hacc = __hfma2(w[1], x0[1], hacc);
+  hacc = __hfma2(w[2], x0[2], hacc);
+  hacc = __hfma2(w[3], x0[3], hacc);
+  hacc = __hfma2(w[4], x1[0], hacc);
+  hacc = __hfma2(w[5], x1[1], hacc);
+  hacc = __hfma2(w[6], x1[2], hacc);
+  hacc = __hfma2(w[7], x1[3], hacc);
+  hacc = __hfma2(w[8], x2[0], hacc);
+  hacc = __hfma2(w[9], x2[1], hacc);
+  hacc = __hfma2(w[10], x2[2], hacc);
+  hacc = __hfma2(w[11], x2[3], hacc);
+  hacc = __hfma2(w[12], x3[0], hacc);
+  hacc = __hfma2(w[13], x3[1], hacc);
+  hacc = __hfma2(w[14], x3[2], hacc);
+  hacc = __hfma2(w[15], x3[3], hacc);
+  const float2 f2 = __half22float2(hacc);
+  return f2.x + f2.y;
+}
+
+// Batched-by-Expert Gate+Up+SwiGLU: reads/unpacks wrow ONCE per up-to-3 tokens (2-3x less HBM!)
+template <bool DoDownQdq>
+__global__ void __launch_bounds__(256) w5o_w4a8_gu_batch3_kernel(
+    const __half* __restrict__ Xh,
+    const int8_t* __restrict__ GU,
+    const uint16_t* __restrict__ GS,
+    const int32_t* __restrict__ act_exp,
+    const int32_t* __restrict__ act_off,
+    const int32_t* __restrict__ act_cnt,
+    const int32_t* __restrict__ num_act,
+    const int32_t* __restrict__ slot_tok,
+    __half* __restrict__ MIDh,
+    int32_t I,
+    int32_t K,
+    float down_scale,
+    float inv_down_scale,
+    float limit) {
+  const int32_t a = static_cast<int32_t>(blockIdx.y);
+  if (a >= num_act[0]) return;
+  extern __shared__ __half sx[];  // [3 * K] = 30 KB
+  __shared__ float s_gu[3][8];
+
+  const int32_t e = act_exp[a];
+  const int32_t s_off = act_off[a];
+  const int32_t s_cnt = act_cnt[a];
+  const int32_t warp = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t n_pair = static_cast<int32_t>(blockIdx.x) * 4 + (warp & 3);
+  const int32_t is_up = warp >> 2;
+  const int32_t row = is_up ? (I + n_pair) : n_pair;
+  const int32_t k_u4 = K >> 5;
+  const int32_t k_grp = K >> 7;
+  const int32_t k_u4_x = K >> 3;
+  const uint4* wrow = reinterpret_cast<const uint4*>(GU) +
+                      (static_cast<int64_t>(e) * 2 * I + row) * k_u4;
+  const uint16_t* srow = GS + (static_cast<int64_t>(e) * 2 * I + row) * k_grp;
+  uint4* xdst = reinterpret_cast<uint4*>(sx);
+
+  for (int32_t b0 = 0; b0 < s_cnt; b0 += 3) {
+    const int32_t bc = (s_cnt - b0 < 3) ? (s_cnt - b0) : 3;
+    for (int32_t b = 0; b < bc; ++b) {
+      const int32_t tok = slot_tok[s_off + b0 + b];
+      const uint4* xsrc = reinterpret_cast<const uint4*>(Xh + static_cast<int64_t>(tok) * K);
+      uint4* dst_b = xdst + b * k_u4_x;
+      for (int32_t i = threadIdx.x; i < k_u4_x; i += 256) {
+        dst_b[i] = xsrc[i];
+      }
+    }
+    __syncthreads();
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    for (int32_t u = lane; u < k_u4; u += 32) {
+      __half2 wh[16];
+      w5o_unpack32_i4(wrow[u], wh);
+      const float sc = w5l_w4_bf16_to_f32(srow[u >> 2]);
+      const int32_t xoff = u << 2;
+      acc0 = fmaf(w5o_dot32_h2(wh, xdst + xoff), sc, acc0);
+      if (bc > 1) acc1 = fmaf(w5o_dot32_h2(wh, xdst + k_u4_x + xoff), sc, acc1);
+      if (bc > 2) acc2 = fmaf(w5o_dot32_h2(wh, xdst + 2 * k_u4_x + xoff), sc, acc2);
+    }
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
+      if (bc > 1) acc1 += __shfl_xor_sync(0xffffffffu, acc1, off);
+      if (bc > 2) acc2 += __shfl_xor_sync(0xffffffffu, acc2, off);
+    }
+    if (lane == 0) {
+      s_gu[0][warp] = acc0;
+      if (bc > 1) s_gu[1][warp] = acc1;
+      if (bc > 2) s_gu[2][warp] = acc2;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 4 * bc) {
+      const int32_t b = threadIdx.x >> 2;
+      const int32_t j = threadIdx.x & 3;
+      float g = fminf(s_gu[b][j], limit);
+      float u = fminf(limit, fmaxf(-limit, s_gu[b][j + 4]));
+      float act = (g / (1.0f + __expf(-g))) * u;
+      if constexpr (DoDownQdq) {
+        act = w5l_qdq_fp8_static(act, down_scale, inv_down_scale);
+      }
+      MIDh[static_cast<int64_t>(s_off + b0 + b) * I + static_cast<int64_t>(blockIdx.x) * 4 + j] =
+          __float2half_rn(act);
+    }
+    if (b0 + 3 < s_cnt) __syncthreads();
+  }
+}
+
+// Batched-by-Expert Down Proj: indexed by unique expert `a` (NOT slot!), reads/unpacks dw ONCE per up-to-4 tokens!
+__global__ void __launch_bounds__(256) w5o_w4a8_dn_batch4_kernel(
+    const __half* __restrict__ MIDh,
+    const int8_t* __restrict__ DN,
+    const uint16_t* __restrict__ DS,
+    const int32_t* __restrict__ act_exp,
+    const int32_t* __restrict__ act_off,
+    const int32_t* __restrict__ act_cnt,
+    const int32_t* __restrict__ num_act,
+    float* __restrict__ slot_out,
+    int32_t H,
+    int32_t I) {
+  const int32_t a = static_cast<int32_t>(blockIdx.y);
+  if (a >= num_act[0]) return;
+  extern __shared__ __half sm[];  // [4 * I] = 18.4 KB
+
+  const int32_t e = act_exp[a];
+  const int32_t s_off = act_off[a];
+  const int32_t s_cnt = act_cnt[a];
+  const int32_t sw = threadIdx.x >> 3;  // 0..31
+  const int32_t lane = threadIdx.x & 7;
+  const int32_t h = static_cast<int32_t>(blockIdx.x) * 32 + sw;
+  const int32_t i_u4 = I >> 5;
+  const int32_t i_grp = I >> 7;
+  const int32_t i_u4_m = I >> 3;
+  const uint4* dw = reinterpret_cast<const uint4*>(DN) +
+                    (static_cast<int64_t>(e) * H + h) * i_u4;
+  const uint16_t* ds = DS + (static_cast<int64_t>(e) * H + h) * i_grp;
+  uint4* mdst = reinterpret_cast<uint4*>(sm);
+
+  for (int32_t b0 = 0; b0 < s_cnt; b0 += 4) {
+    const int32_t bc = (s_cnt - b0 < 4) ? (s_cnt - b0) : 4;
+    for (int32_t b = 0; b < bc; ++b) {
+      const uint4* msrc = reinterpret_cast<const uint4*>(
+          MIDh + static_cast<int64_t>(s_off + b0 + b) * I);
+      uint4* dst_b = mdst + b * i_u4_m;
+      for (int32_t i = threadIdx.x; i < i_u4_m; i += 256) {
+        dst_b[i] = msrc[i];
+      }
+    }
+    __syncthreads();
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int32_t u = lane; u < i_u4; u += 8) {
+      __half2 wh[16];
+      w5o_unpack32_i4(dw[u], wh);
+      const float sc = w5l_w4_bf16_to_f32(ds[u >> 2]);
+      const int32_t moff = u << 2;
+      acc0 = fmaf(w5o_dot32_h2(wh, mdst + moff), sc, acc0);
+      if (bc > 1) acc1 = fmaf(w5o_dot32_h2(wh, mdst + i_u4_m + moff), sc, acc1);
+      if (bc > 2) acc2 = fmaf(w5o_dot32_h2(wh, mdst + 2 * i_u4_m + moff), sc, acc2);
+      if (bc > 3) acc3 = fmaf(w5o_dot32_h2(wh, mdst + 3 * i_u4_m + moff), sc, acc3);
+    }
+#pragma unroll
+    for (int32_t off = 4; off > 0; off >>= 1) {
+      acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
+      if (bc > 1) acc1 += __shfl_xor_sync(0xffffffffu, acc1, off);
+      if (bc > 2) acc2 += __shfl_xor_sync(0xffffffffu, acc2, off);
+      if (bc > 3) acc3 += __shfl_xor_sync(0xffffffffu, acc3, off);
+    }
+    if (lane == 0) {
+      slot_out[static_cast<int64_t>(s_off + b0) * H + h] = acc0;
+      if (bc > 1) slot_out[static_cast<int64_t>(s_off + b0 + 1) * H + h] = acc1;
+      if (bc > 2) slot_out[static_cast<int64_t>(s_off + b0 + 2) * H + h] = acc2;
+      if (bc > 3) slot_out[static_cast<int64_t>(s_off + b0 + 3) * H + h] = acc3;
+    }
+    if (b0 + 4 < s_cnt) __syncthreads();
+  }
+}
+
+template <typename OutT>
+__global__ void w5l_w4a8_combine_kernel(
+    const float* __restrict__ slot_out,
+    const int32_t* __restrict__ tok_cnt,
+    const int32_t* __restrict__ tok_slots,
+    const float* __restrict__ tok_w,
+    OutT* __restrict__ output,
+    int32_t M,
+    int32_t H,
+    int32_t topk) {
+  const int32_t t = static_cast<int32_t>(blockIdx.y);
+  const int32_t h = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (t >= M || h >= H) return;
+  const int32_t cnt = tok_cnt[t];
+  float acc = 0.0f;
+  for (int32_t c = 0; c < cnt; ++c) {
+    const int32_t slot = tok_slots[t * topk + c];
+    const float rw = tok_w[t * topk + c];
+    acc = fmaf(rw, slot_out[static_cast<int64_t>(slot) * H + h], acc);
+  }
+  if constexpr (std::is_same<OutT, c10::BFloat16>::value) {
+    output[static_cast<int64_t>(t) * H + h] = w5l_w4_f32_to_bf16(acc);
+  } else {
+    output[static_cast<int64_t>(t) * H + h] = acc;
+  }
+}
+
+}  // namespace
+
+torch::Tensor deepseek_v41_w4a8_decode_fast_int4(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_up_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first_expert,
+    double gate_up_input_scale,
+    double down_input_scale,
+    double limit,
+    bool output_bf16) {
+  const torch::Tensor xc = input.contiguous();
+  const torch::Tensor ic = ids.contiguous();
+  const torch::Tensor rwc = route_weights.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  const int64_t topk = ic.size(1);
+  const int64_t E = gate_up.size(0);
+  const int64_t I = gate_up.size(1) / 2;
+  const int64_t H = down.size(1);
+  CHECK_LE(M, kW5lMaxM);
+  CHECK_LE(topk, kW5lMaxTopk);
+  CHECK_LE(E, kW5lMaxLocalExp);
+  CHECK_EQ(K % 128, 0);
+  CHECK_EQ(I % 128, 0);
+  CHECK_EQ(H, K);
+  torch::DeviceGuard guard(xc.device());
+  auto stream = current_musa_stream(xc.device());
+  auto& sc = get_w5l_int4_scratch(xc.device(), K, I);
+
+  w5l_w4a8_build_active_kernel<<<1, 32, 0, stream>>>(
+      ic.data_ptr<int64_t>(),
+      rwc.data_ptr<float>(),
+      sc.act_exp.data_ptr<int32_t>(),
+      sc.act_off.data_ptr<int32_t>(),
+      sc.act_cnt.data_ptr<int32_t>(),
+      sc.num_act.data_ptr<int32_t>(),
+      sc.total_slots.data_ptr<int32_t>(),
+      sc.slot_tok.data_ptr<int32_t>(),
+      sc.slot_exp.data_ptr<int32_t>(),
+      sc.tok_cnt.data_ptr<int32_t>(),
+      sc.tok_slots.data_ptr<int32_t>(),
+      sc.tok_w.data_ptr<float>(),
+      static_cast<int32_t>(M),
+      static_cast<int32_t>(topk),
+      static_cast<int32_t>(first_expert),
+      static_cast<int32_t>(E));
+  check_musa_kernel_launch("w5l_w4a8_build_active");
+
+  static const bool do_qdq =
+      util::get_bool_env("XLLM_DSV41_W4A8_FAST_INT4_QDQ", true);
+  const float in_s = static_cast<float>(gate_up_input_scale);
+  const float inv_in_s = (in_s > 0.0f) ? (1.0f / in_s) : 0.0f;
+  const float dn_s = static_cast<float>(down_input_scale);
+  const float inv_dn_s = (dn_s > 0.0f) ? (1.0f / dn_s) : 0.0f;
+
+  const int64_t x_numel = M * K;
+  const uint32_t prep_blocks = static_cast<uint32_t>((x_numel + 255) / 256);
+  if (do_qdq && in_s > 0.0f) {
+    w5l_w4a8_prep_xh_kernel<true><<<prep_blocks, 256, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(xc.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__half*>(sc.xh.data_ptr()),
+        x_numel, in_s, inv_in_s);
+  } else {
+    w5l_w4a8_prep_xh_kernel<false><<<prep_blocks, 256, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(xc.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__half*>(sc.xh.data_ptr()),
+        x_numel, in_s, inv_in_s);
+  }
+  check_musa_kernel_launch("w5l_w4a8_prep_xh");
+
+  const uint32_t max_act = static_cast<uint32_t>(std::min<int64_t>(E, M * topk));
+  const dim3 gu_grid(static_cast<uint32_t>(I / 4), max_act);
+  const size_t gu_smem = static_cast<size_t>(3 * K) * sizeof(__half);
+  if (do_qdq && dn_s > 0.0f) {
+    w5o_w4a8_gu_batch3_kernel<true><<<gu_grid, 256, gu_smem, stream>>>(
+        reinterpret_cast<const __half*>(sc.xh.data_ptr()),
+        gate_up.data_ptr<int8_t>(),
+        reinterpret_cast<const uint16_t*>(gate_up_scale.data_ptr<c10::BFloat16>()),
+        sc.act_exp.data_ptr<int32_t>(),
+        sc.act_off.data_ptr<int32_t>(),
+        sc.act_cnt.data_ptr<int32_t>(),
+        sc.num_act.data_ptr<int32_t>(),
+        sc.slot_tok.data_ptr<int32_t>(),
+        reinterpret_cast<__half*>(sc.mid_h.data_ptr()),
+        static_cast<int32_t>(I),
+        static_cast<int32_t>(K),
+        dn_s, inv_dn_s,
+        static_cast<float>(limit));
+  } else {
+    w5o_w4a8_gu_batch3_kernel<false><<<gu_grid, 256, gu_smem, stream>>>(
+        reinterpret_cast<const __half*>(sc.xh.data_ptr()),
+        gate_up.data_ptr<int8_t>(),
+        reinterpret_cast<const uint16_t*>(gate_up_scale.data_ptr<c10::BFloat16>()),
+        sc.act_exp.data_ptr<int32_t>(),
+        sc.act_off.data_ptr<int32_t>(),
+        sc.act_cnt.data_ptr<int32_t>(),
+        sc.num_act.data_ptr<int32_t>(),
+        sc.slot_tok.data_ptr<int32_t>(),
+        reinterpret_cast<__half*>(sc.mid_h.data_ptr()),
+        static_cast<int32_t>(I),
+        static_cast<int32_t>(K),
+        dn_s, inv_dn_s,
+        static_cast<float>(limit));
+  }
+  check_musa_kernel_launch("w5o_w4a8_gu_batch3");
+
+  const dim3 dn_grid(static_cast<uint32_t>(H / 32), max_act);
+  const size_t dn_smem = static_cast<size_t>(4 * I) * sizeof(__half);
+  w5o_w4a8_dn_batch4_kernel<<<dn_grid, 256, dn_smem, stream>>>(
+      reinterpret_cast<const __half*>(sc.mid_h.data_ptr()),
+      down.data_ptr<int8_t>(),
+      reinterpret_cast<const uint16_t*>(down_scale.data_ptr<c10::BFloat16>()),
+      sc.act_exp.data_ptr<int32_t>(),
+      sc.act_off.data_ptr<int32_t>(),
+      sc.act_cnt.data_ptr<int32_t>(),
+      sc.num_act.data_ptr<int32_t>(),
+      sc.slot_out.data_ptr<float>(),
+      static_cast<int32_t>(H),
+      static_cast<int32_t>(I));
+  check_musa_kernel_launch("w5o_w4a8_dn_batch4");
+
+  const dim3 cb_grid(static_cast<uint32_t>((H + 255) / 256), static_cast<uint32_t>(M));
+  if (output_bf16) {
+    torch::Tensor out = torch::empty({M, H}, xc.options().dtype(torch::kBFloat16));
+    w5l_w4a8_combine_kernel<c10::BFloat16><<<cb_grid, 256, 0, stream>>>(
+        sc.slot_out.data_ptr<float>(),
+        sc.tok_cnt.data_ptr<int32_t>(),
+        sc.tok_slots.data_ptr<int32_t>(),
+        sc.tok_w.data_ptr<float>(),
+        out.data_ptr<c10::BFloat16>(),
+        static_cast<int32_t>(M),
+        static_cast<int32_t>(H),
+        static_cast<int32_t>(topk));
+    check_musa_kernel_launch("w5l_w4a8_combine_bf16");
+    return out;
+  }
+  torch::Tensor out = torch::empty({M, H}, xc.options().dtype(torch::kFloat32));
+  w5l_w4a8_combine_kernel<float><<<cb_grid, 256, 0, stream>>>(
+      sc.slot_out.data_ptr<float>(),
+      sc.tok_cnt.data_ptr<int32_t>(),
+      sc.tok_slots.data_ptr<int32_t>(),
+      sc.tok_w.data_ptr<float>(),
+      out.data_ptr<float>(),
+      static_cast<int32_t>(M),
+      static_cast<int32_t>(H),
+      static_cast<int32_t>(topk));
+  check_musa_kernel_launch("w5l_w4a8_combine_fp32");
+  return out;
 }
 
 }  // namespace xllm::kernel::musa

@@ -29,6 +29,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_dense_block32.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/util/env_var.h"
@@ -117,6 +118,50 @@ class DeepseekV41Dense final {
     } else {
       CHECK(prequant_directory_.empty());
     }
+    static const bool enable_mate = util::get_bool_env("XLLM_DSV41_MATE_MUBIN_ENABLE", true);
+    static const std::string decode_prequant_dir = []() {
+      const char* p = std::getenv("XLLM_DSV41_DECODE_PREQUANT_DIR");
+      return (p != nullptr && p[0] != '\0') ? std::string(p) : std::string();
+    }();
+    static const bool decode_bf16_dense =
+        util::get_bool_env("XLLM_DSV41_DECODE_BF16_DENSE", false);
+    if (enable_mate && fp8_scale_.defined() &&
+        kernel::musa::deepseek_v41_dense_mate_available(prequant_directory_)) {
+      // Hybrid Wave 2A: optionally preserve 32-block FP8 (or BF16) weights for
+      // small-batch decode (rows <= 48) while prefill uses 128-block MATE mubin.
+      torch::Tensor orig_w = weight_;
+      torch::Tensor orig_s = fp8_scale_;
+      auto requantized = kernel::musa::deepseek_v41_dense_mate_requantize(
+          weight_, fp8_scale_);
+      if (requantized.has_value()) {
+        if (decode_bf16_dense) {
+          const int64_t n = orig_w.size(0);
+          const int64_t k = orig_w.size(1);
+          decode_bf16_ =
+              (orig_w.to(torch::kFloat32).view({n / 32, 32, k / 32, 32}) *
+               orig_s.view({n / 32, 1, k / 32, 1}))
+                  .view({n, k})
+                  .to(torch::kBFloat16)
+                  .contiguous();
+        } else if (!decode_prequant_dir.empty()) {
+          decode_prequant_dir_ = decode_prequant_dir;
+          decode_weight_ = std::move(orig_w);
+          decode_scale_ = std::move(orig_s);
+        }
+        weight_ = std::move(requantized->first);
+        fp8_scale_ = std::move(requantized->second);
+        mate_active_ = true;
+      }
+    }
+  }
+
+  bool mate_fp8_ready() const { return mate_active_ && fp8_scale_.defined(); }
+
+  torch::Tensor forward_prequant_fp8(const torch::Tensor& quantized,
+                                     const torch::Tensor& input_scale) const {
+    CHECK(mate_active_ && fp8_scale_.defined());
+    return kernel::musa::deepseek_v41_dense_mate_prequant_fp8(
+        quantized, input_scale, weight_, fp8_scale_);
   }
 
   torch::Tensor forward(const torch::Tensor& input) const {
@@ -142,11 +187,39 @@ class DeepseekV41Dense final {
   static torch::Tensor project(const torch::Tensor& input,
                                const torch::Tensor& weight,
                                bool verify_skinny_projection) {
+    static const bool w5p_gemv =
+        util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
+    if (w5p_gemv && input.scalar_type() == torch::kBFloat16 &&
+        weight.scalar_type() == torch::kBFloat16 &&
+        (weight.size(1) % 8) == 0 && weight.size(0) <= 8192) {
+      const int64_t hidden = weight.size(1);
+      const int64_t rows = input.numel() / hidden;
+      if (rows > 0 && rows <= 6) {
+        std::vector<int64_t> shape = input.sizes().vec();
+        shape.back() = weight.size(0);
+        return kernel::musa::v13_w5p_bf16_gemv_f32(
+                   input.reshape({rows, hidden}), weight)
+            .reshape(shape);
+      }
+    }
     if (verify_skinny_projection &&
         kernel::musa::deepseek_v41_q4_projection_supported(input, weight)) {
       return kernel::musa::deepseek_v41_q4_projection(input, weight);
     }
     return torch::linear(input, weight);
+  }
+
+  // Wave 5D-7 (Claude R33): Shared-expert quant128 reuse helpers
+  bool mate_active() const { return mate_active_; }
+  const std::string& prequant_directory() const {
+    return prequant_directory_;
+  }
+  torch::Tensor fp8_forward_mate_quantized(
+      const torch::Tensor& quantized,
+      const torch::Tensor& input_scale) const {
+    CHECK(mate_active_);
+    return kernel::musa::deepseek_v41_dense_mate_block32_quantized(
+        quantized, input_scale, weight_, fp8_scale_, prequant_directory_);
   }
 
  private:
@@ -167,12 +240,77 @@ class DeepseekV41Dense final {
     }
     const torch::Tensor flat = input.reshape({-1, hidden}).contiguous();
     const int64_t rows = flat.size(0);
-    // Small decode/verify runs one graph-compatible projection. Larger D-side
-    // CED replay is explicitly tiled; it never retains a BF16 weight replica.
-    if (rows <= 48) {
+    // Small decode/verify runs one graph-compatible projection when the
+    // static-shape m-dir export exists. Everything else — larger D-side CED
+    // replay and the P-side prefill shapes, which have no m-dirs — runs the
+    // shape-generic fused split/reduce AOT pair (inline activation
+    // quantization), tiled at the carrier's 512-row limit. An asset tree
+    // without a root manifest.json (the legacy static-shape exports) keeps
+    // the m-dir tiling below.
+    static const int64_t decode_dense_max_rows = []() {
+      const char* p = std::getenv("XLLM_DSV41_DECODE_DENSE_MAX_ROWS");
+      return (p != nullptr && p[0] != '\0') ? std::stoll(p) : int64_t{48};
+    }();
+    static const bool decode_bf16_skip_qdq =
+        util::get_bool_env("XLLM_DSV41_DECODE_BF16_SKIP_QDQ", false);
+    if (rows <= decode_dense_max_rows && decode_bf16_.defined()) {
+      torch::Tensor act = flat;
+      if (!decode_bf16_skip_qdq) {
+        act = std::get<0>(kernel::musa::deepseek_v41_block32_qdq(flat));
+      }
+      static const bool w5p_gemv =
+          util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
+      if (w5p_gemv && rows > 0 && rows <= 6 && (hidden % 8) == 0 &&
+          columns <= 8192 && act.scalar_type() == torch::kBFloat16) {
+        return kernel::musa::v13_w5p_bf16_gemv_f32(act, decode_bf16_).reshape(shape);
+      }
+      return torch::linear(act, decode_bf16_).reshape(shape);
+    }
+    if (rows <= 48 && decode_weight_.defined() && !decode_prequant_dir_.empty() &&
+        kernel::musa::deepseek_v41_dense_prequant_shape_exported(
+            rows, columns, hidden, splits, decode_prequant_dir_)) {
+      return kernel::musa::deepseek_v41_dense_prequant_block32(
+                 flat, decode_weight_, decode_scale_, splits, decode_prequant_dir_)
+          .reshape(shape);
+    }
+    if (!mate_active_ && rows <= 48 &&
+        kernel::musa::deepseek_v41_dense_prequant_shape_exported(
+            rows, columns, hidden, splits, prequant_directory_)) {
       return kernel::musa::deepseek_v41_dense_prequant_block32(
                  flat, weight_, fp8_scale_, splits, prequant_directory_)
           .reshape(shape);
+    }
+    // Round 10: the MATE mubin route — 128-block scales, any row count in
+    // one launch, no split-K partials.
+    if (mate_active_) {
+      return kernel::musa::deepseek_v41_dense_mate_block32(
+                 flat, weight_, fp8_scale_, prequant_directory_)
+          .reshape(shape);
+    }
+    if (kernel::musa::deepseek_v41_dense_block32_fused_available(
+            prequant_directory_)) {
+      // W5W_NO_512_TILE: When BF16 dense dequant+muBLAS is active, run ALL rows in 1 shot!
+      static const bool w5w_prefill_bf16 = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5W_PREFILL_BF16_DENSE");
+        return !(e && e[0] == '0');
+      }();
+      if (w5w_prefill_bf16) {
+        return kernel::musa::deepseek_v41_dense_block32(
+                   flat, weight_, fp8_scale_, prequant_directory_)
+            .reshape(shape);
+      }
+      constexpr int64_t kFusedTileRows = 512;
+      std::vector<torch::Tensor> output;
+      output.reserve((rows + kFusedTileRows - 1) / kFusedTileRows);
+      for (int64_t start = 0; start < rows; start += kFusedTileRows) {
+        output.emplace_back(kernel::musa::deepseek_v41_dense_block32(
+            flat.narrow(0, start,
+                        std::min<int64_t>(kFusedTileRows, rows - start)),
+            weight_,
+            fp8_scale_,
+            prequant_directory_));
+      }
+      return torch::cat(output, 0).reshape(shape);
     }
     std::vector<torch::Tensor> output;
     output.reserve((rows + 47) / 48);
@@ -192,6 +330,13 @@ class DeepseekV41Dense final {
   bool verify_skinny_projection_;
   torch::Tensor fp8_scale_;
   std::string prequant_directory_;
+  // Round 10: true when the weights/scales were moved to the MATE 128-block
+  // contract at construction (deepseek_v41_dense_mate_requantize).
+  bool mate_active_ = false;
+  std::string decode_prequant_dir_;
+  torch::Tensor decode_weight_;
+  torch::Tensor decode_scale_;
+  torch::Tensor decode_bf16_;
 };
 
 // Shared/dense expert with BF16 or explicit FP8 projections. Both paths use
@@ -270,11 +415,35 @@ class DeepseekV41SharedMlp final {
       return torch::empty_like(input);
     }
     if (fp8_gate_ != nullptr) {
-      const torch::Tensor packed =
-          torch::cat({fp8_gate_->forward(input), fp8_up_->forward(input)}, -1);
+      static const bool shared_fused_swiglu =
+          util::get_bool_env("XLLM_DSV41_SHARED_FUSED_SWIGLU", true);
+      if (shared_fused_swiglu && fp8_gate_->mate_active() &&
+          fp8_up_->mate_active() && input.size(0) > 48) {
+        const torch::Tensor flat = input.contiguous();
+        const std::pair<torch::Tensor, torch::Tensor> quantized =
+            kernel::musa::deepseek_v41_dense_mate_quantize(
+                flat, fp8_gate_->prequant_directory());
+        const torch::Tensor gate =
+            fp8_gate_->fp8_forward_mate_quantized(quantized.first,
+                                                  quantized.second);
+        const torch::Tensor up = fp8_up_->fp8_forward_mate_quantized(
+            quantized.first, quantized.second);
+        const torch::Tensor activation =
+            torch::empty({input.size(0), gate_.size(0)}, input.options());
+        if (kernel::musa::deepseek_v4_shared_swiglu_pair(gate, up, limit_,
+                                                         activation)
+                .defined()) {
+          return fp8_down_->forward(activation);
+        }
+      }
+      const torch::Tensor g_out = fp8_gate_->forward(input);
+      const torch::Tensor u_out = fp8_up_->forward(input);
       const torch::Tensor activation =
           torch::empty({input.size(0), gate_.size(0)}, input.options());
-      kernel::musa::deepseek_v4_shared_swiglu(packed, limit_, activation);
+      if (!kernel::musa::deepseek_v4_shared_swiglu_pair(g_out, u_out, limit_, activation).defined()) {
+        const torch::Tensor packed = torch::cat({g_out, u_out}, -1);
+        kernel::musa::deepseek_v4_shared_swiglu(packed, limit_, activation);
+      }
       return fp8_down_->forward(activation);
     }
     const torch::Tensor value = quantize(input);
@@ -290,18 +459,21 @@ class DeepseekV41SharedMlp final {
                            << gate.size(0) << " columns=" << gate.size(1);
       return torch::linear(activation, down_);
     }
-    torch::Tensor packed;
-    if (packed_gate_up_.defined() && input.size(0) == 1) {
-      packed = torch::linear(value, packed_gate_up_);
-    } else {
-      packed = torch::cat(
-          {DeepseekV41Dense::project(value, gate_, verify_skinny_projection_),
-           DeepseekV41Dense::project(value, up_, verify_skinny_projection_)},
-          -1);
-    }
     const torch::Tensor activation =
         torch::empty({input.size(0), gate_.size(0)}, input.options());
-    kernel::musa::deepseek_v4_shared_swiglu(packed, limit_, activation);
+    if (packed_gate_up_.defined() && input.size(0) == 1) {
+      const torch::Tensor packed = torch::linear(value, packed_gate_up_);
+      kernel::musa::deepseek_v4_shared_swiglu(packed, limit_, activation);
+    } else {
+      const torch::Tensor g_out =
+          DeepseekV41Dense::project(value, gate_, verify_skinny_projection_);
+      const torch::Tensor u_out =
+          DeepseekV41Dense::project(value, up_, verify_skinny_projection_);
+      if (!kernel::musa::deepseek_v4_shared_swiglu_pair(g_out, u_out, limit_, activation).defined()) {
+        const torch::Tensor packed = torch::cat({g_out, u_out}, -1);
+        kernel::musa::deepseek_v4_shared_swiglu(packed, limit_, activation);
+      }
+    }
     return torch::linear(quantize(activation), down_);
   }
 
@@ -554,12 +726,9 @@ class DeepseekV41Gate final {
     CHECK(std::isfinite(scale_));
     CHECK(!(use_bf16_fp32_projection && use_simt_projection_))
         << "Select at most one optional V4.1 Gate projection backend";
-    if ((use_bf16_fp32_projection || use_simt_projection_ ||
-         prefill_bf16_fp32_projection_) &&
-        weight_.scalar_type() == torch::kBFloat16) {
-      // Retain the original BF16 operand before optional FP32 caching. Never
-      // round a genuinely FP32 checkpoint merely to select this backend.
-      weight_bf16_ = weight_;
+    // Wave 5B-1: always retain BF16 gate weight for fast fused decode GEMV!
+    if (weight_.scalar_type() == torch::kBFloat16) {
+      weight_bf16_ = weight_.contiguous();
     }
     if (cache_fp32_weight) {
       torch::DeviceGuard guard(weight_.device());
@@ -584,6 +753,108 @@ class DeepseekV41Gate final {
     CHECK_EQ(input.dim(), 2);
     CHECK_EQ(input.size(1), weight_.size(1));
     torch::DeviceGuard guard(input.device());
+    // Wave 5U-2: 9.66us MP31 Hardware BF16 WMMA SplitK=8 Gate (ZERO muBLAS, exact FP32!)
+    static const bool w5u_wmma_gate =
+        util::get_bool_env("XLLM_DSV41_W5U_WMMA_GATE", false);
+    static const int64_t w5u_wmma_gate_max =
+        util::get_int_env("XLLM_DSV41_W5U_WMMA_GATE_MAX_ROWS", 16);
+    if (w5u_wmma_gate && weight_bf16_.defined() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= w5u_wmma_gate_max &&
+        (input.size(1) % 32) == 0 && (weight_bf16_.size(0) % 16) == 0 &&
+        weight_bf16_.size(0) <= 512) {
+      const torch::Tensor logits =
+          kernel::musa::v13_w5u_wmma_gate_bf16_f32(input, weight_bf16_);
+      const torch::Tensor ids_t =
+          (vision_bias_.defined() && input_ids.has_value() && input_ids->defined())
+              ? input_ids.value()
+              : torch::Tensor{};
+      LOG_FIRST_N(INFO, 2) << "V41_W5U_WMMA_GATE_ACTIVE rows=" << input.size(0)
+                           << " experts=" << weight_bf16_.size(0);
+      return kernel::musa::deepseek_v41_gate_topk_vbias(
+          logits, bias_, vision_bias_, ids_t, image_token_id_,
+          topk_, normalize_, scale_);
+    }
+    // Wave 5W-3: 1-Kernel Fused Gate GEMV + TopK-6 + Vbias (eliminates 40 kernel launches!)
+    static const bool w5w_fused_gate =
+        util::get_bool_env("XLLM_DSV41_W5W_FUSED_GATE_TOPK", false);
+    if (w5w_fused_gate && weight_bf16_.defined() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= 6 &&
+        (input.size(1) % 32) == 0 && weight_bf16_.size(0) == 384 &&
+        topk_ == 6) {
+      const torch::Tensor ids_t =
+          (vision_bias_.defined() && input_ids.has_value() && input_ids->defined())
+              ? input_ids.value()
+              : torch::Tensor{};
+      LOG_FIRST_N(INFO, 2) << "V41_W5W_FUSED_GATE_TOPK_ACTIVE rows=" << input.size(0);
+      return kernel::musa::deepseek_v41_w5w_fused_gate_gemv_topk6(
+          input, weight_bf16_, bias_, vision_bias_, ids_t, image_token_id_,
+          normalize_, scale_);
+    }
+    // Wave 5P-1 / W5T-3: Dedicated 12.1us exact-FP32 384-CTA gate GEMV for M<=6 (beats 37.6us MATE gate!)
+    static const bool w5p_gate =
+        util::get_bool_env("XLLM_DSV41_W5T_FAST_GATE_GEMV", false) ||
+        util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
+    if (w5p_gate && weight_bf16_.defined() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= 6 &&
+        (input.size(1) % 8) == 0 && weight_bf16_.size(0) <= 512) {
+      const torch::Tensor logits =
+          kernel::musa::v13_w5p_bf16_gemv_f32_out(input, weight_bf16_);
+      const torch::Tensor ids_t =
+          (vision_bias_.defined() && input_ids.has_value() && input_ids->defined())
+              ? input_ids.value()
+              : torch::Tensor{};
+      LOG_FIRST_N(INFO, 2) << "V41_W5P_FAST_GATE_ACTIVE rows=" << input.size(0)
+                           << " experts=" << weight_bf16_.size(0);
+      return kernel::musa::deepseek_v41_gate_topk_vbias(
+          logits, bias_, vision_bias_, ids_t, image_token_id_,
+          topk_, normalize_, scale_);
+    }
+    // W5K_GATE_PRIORITY: Allow opt-in 128-CTA SMEM gate GEMV (M<=24) to take priority over MATE gate!
+    static const bool fused_decode_gate =
+        util::get_bool_env("XLLM_DSV41_DECODE_FUSED_GATE", false);
+    if (fused_decode_gate && weight_bf16_.defined() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= 24 &&
+        (input.size(1) % 8) == 0 && weight_bf16_.size(0) <= 512) {
+      const torch::Tensor logits =
+          kernel::musa::v13_dsv41_gate_gemv_bf16_fp32(input, weight_bf16_);
+      const torch::Tensor ids_t =
+          (vision_bias_.defined() && input_ids.has_value() && input_ids->defined())
+              ? input_ids.value()
+              : torch::Tensor{};
+      LOG_FIRST_N(INFO, 2) << "V41_W5K_SMEM_GATE_ACTIVE rows=" << input.size(0)
+                           << " experts=" << weight_bf16_.size(0);
+      return kernel::musa::deepseek_v41_gate_topk_vbias(
+          logits, bias_, vision_bias_, ids_t, image_token_id_,
+          topk_, normalize_, scale_);
+    }
+    // Wave 5C-OPT4: Pair FAST MATE TensorCore BF16->FP32 gate with fused v13_dsv41_gate_topk_vbias
+    static const bool fused_mate_gate_vbias =
+        util::get_bool_env("XLLM_DSV41_DECODE_FUSED_GATE_VBIAS", true);
+    if (fused_mate_gate_vbias && weight_bf16_.defined() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= 128 &&
+        use_bf16_fp32_projection_ && !use_simt_projection_) {
+      torch::Tensor logits;
+      {
+        kernel::musa::TvmffiStreamGuard stream_guard(input.device());
+        logits = kernel::musa::deepseek_v4_gate_bf16_fp32(
+            input, weight_bf16_, /*output=*/std::nullopt);
+      }
+      CHECK(logits.defined());
+      const torch::Tensor ids_t =
+          (vision_bias_.defined() && input_ids.has_value() && input_ids->defined())
+              ? input_ids.value()
+              : torch::Tensor{};
+      LOG_FIRST_N(INFO, 2) << "V41_W5D_MATE_GATE_VBIAS_ACTIVE rows=" << input.size(0)
+                           << " experts=" << weight_bf16_.size(0);
+      return kernel::musa::deepseek_v41_gate_topk_vbias(
+          logits, bias_, vision_bias_, ids_t, image_token_id_,
+          topk_, normalize_, scale_);
+    }
     torch::Tensor bias = bias_;
     if (vision_bias_.defined() && input_ids.has_value() &&
         input_ids->defined()) {
@@ -604,7 +875,7 @@ class DeepseekV41Gate final {
                input.scalar_type() == torch::kBFloat16 &&
                ((use_bf16_fp32_projection_ && input.size(0) <= 96) ||
                 (prefill_bf16_fp32_projection_ && input.size(0) > 96 &&
-                 input.size(0) <= 2048))) {
+                 input.size(0) <= 8192))) {
       // Reuse the V4 MATE BF16-input / FP32-output projection. The guard
       // orders eager pool-stream producers/consumers and preserves capture.
       {

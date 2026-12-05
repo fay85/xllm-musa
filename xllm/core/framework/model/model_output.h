@@ -37,6 +37,8 @@ struct ModelOutput {
   torch::Tensor residual;
   // [num_tokens, ...]
   torch::Tensor aux_hidden_states;
+  // Wave 5Q-2: Precomputed greedy argmax token IDs captured inside decode_graph.
+  torch::Tensor precomputed_greedy_tokens;
   // Backend-neutral state emitted for the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
 

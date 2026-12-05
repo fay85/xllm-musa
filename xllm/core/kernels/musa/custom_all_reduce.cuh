@@ -37,6 +37,58 @@ __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
   barrier_at_end<ngpus, true>(sg, self_sg, rank);
 }
 
+// Wave 5C-OPT1: Zero-copy 4-slot rotating 1-barrier 1-stage CustomAllReduce.
+// Uses upper half of the permanently IPC-registered buffer [base_off + (step&3)*stride]
+// so normal 2-barrier ops in [0..base_off) never collide, eliminates cudaMemcpyAsync,
+// AND eliminates barrier_at_end! Strictly parity-aligned via barrier_at_start_release.
+// Wave 5E-5: Templatized FlushMode (0, 1, 2) for FUSED_1BARRIER!
+template <typename T, int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
+    cross_device_reduce_1stage_fused_1barrier(RankData* _dp,
+                                              RankSignals sg,
+                                              Signal* self_sg,
+                                              const T* __restrict__ raw_input,
+                                              T* __restrict__ result,
+                                              int rank,
+                                              int size,
+                                              size_t base_slot_bytes,
+                                              size_t slot_stride_bytes,
+                                              uint32_t slot_id) {
+  // Wave 5C-AUDIT1: Uniform per-call slot_id across all blocks prevents slot
+  // divergence when consecutive 1-barrier ARs have different gridDim.x!
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
+       idx += gridDim.x * blockDim.x) {
+    const P val = reinterpret_cast<const P*>(raw_input)[idx];
+    if constexpr (FlushMode >= 3) {
+      st_vec128_wt(self_buf + idx, val);
+    } else {
+      self_buf[idx] = val;
+    }
+  }
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
+       idx += gridDim.x * blockDim.x) {
+    if constexpr (FlushMode >= 3) {
+      ((P*)result)[idx] = packed_reduce_cv<P, ngpus, A>(peer_ptrs, idx);
+    } else {
+      ((P*)result)[idx] = packed_reduce<P, ngpus, A>(peer_ptrs, idx);
+    }
+  }
+}
+
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
     cross_device_reduce_scatter_1stage(RankData* _dp,
@@ -79,6 +131,1470 @@ __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
     }
   }
   barrier_at_end<ngpus, true>(sg, self_sg, rank);
+}
+
+// Wave 5F-2: Zero-copy 4-slot rotating 1-barrier AllGather (FlushMode=2).
+// Block b writes self_buf[idx], syncs block b across all peers, reads peer_buf[src][idx].
+template <int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
+    cross_device_allgather_1stage_fused_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const uint4* __restrict__ raw_input,
+        uint4* __restrict__ result,
+        int rank,
+        int vecs_per_rank,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  uint4* self_buf = reinterpret_cast<uint4*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  for (int idx = tid; idx < vecs_per_rank; idx += stride) {
+    if constexpr (FlushMode >= 3) {
+      st_vec128_wt(self_buf + idx, raw_input[idx]);
+    } else {
+      self_buf[idx] = raw_input[idx];
+    }
+  }
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  const uint4* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+  for (int idx = tid; idx < vecs_per_rank; idx += stride) {
+#pragma unroll
+    for (int i = 0; i < ngpus; ++i) {
+      const int src_rank = (rank + i) % ngpus;
+      if constexpr (FlushMode >= 3) {
+        result[static_cast<size_t>(src_rank) * vecs_per_rank + idx] =
+            ld_vec128_cv(peer_ptrs[src_rank] + idx);
+      } else {
+        result[static_cast<size_t>(src_rank) * vecs_per_rank + idx] =
+            peer_ptrs[src_rank][idx];
+      }
+    }
+  }
+}
+
+// Wave 5F-2: Zero-copy 4-slot rotating 1-barrier ReduceScatter (FlushMode=2).
+// Exact per-block producer-consumer copy: block b copies r*slice_vecs+idx for ALL r,
+// then after block-b barrier, reduces rank*slice_vecs+idx from every peer's block b!
+template <typename T, int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
+    cross_device_reduce_scatter_1stage_fused_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const T* __restrict__ raw_input,
+        T* __restrict__ result,
+        int rank,
+        int slice_vecs,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  const P* raw_p = reinterpret_cast<const P*>(raw_input);
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  for (int idx = tid; idx < slice_vecs; idx += stride) {
+#pragma unroll
+    for (int r = 0; r < ngpus; ++r) {
+      const size_t off = static_cast<size_t>(r) * slice_vecs + idx;
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_buf + off, raw_p[off]);
+      } else {
+        self_buf[off] = raw_p[off];
+      }
+    }
+  }
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+  const int base = rank * slice_vecs;
+  for (int idx = tid; idx < slice_vecs; idx += stride) {
+    if constexpr (FlushMode >= 3) {
+      ((P*)result)[idx] = packed_reduce_cv<P, ngpus, A>(peer_ptrs, base + idx);
+    } else {
+      ((P*)result)[idx] = packed_reduce<P, ngpus, A>(peer_ptrs, base + idx);
+    }
+  }
+}
+
+
+// ==============================================================================
+// Wave 5G-1: Fused 1-Barrier Custom AR + OptAdd + mHC Post-Combine + Pre-Mix + RMSNorm
+// Bitwise identical to: [bf16_add_fp32_inplace] -> 1-barrier AR -> w5b_mhc_post_and_pre_norm
+// ==============================================================================
+template <int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(256, 1)
+    cross_device_ar_mhc_post_norm_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        int rank,
+        int M,
+        int hidden,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  const int vec_cols = hidden >> 3;
+
+  // Phase 1: Scatter rows owned by blockIdx.x (with optional fused FP32 BF16 addend!)
+  for (int t = blockIdx.x; t < M; t += gridDim.x) {
+    const P* src_row = reinterpret_cast<const P*>(
+        raw_input + static_cast<size_t>(t) * hidden);
+    P* dst_row = self_buf + static_cast<size_t>(t) * vec_cols;
+    if (opt_addend != nullptr) {
+      const P* add_row = reinterpret_cast<const P*>(
+          opt_addend + static_cast<size_t>(t) * hidden);
+      for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+        P a = src_row[c];
+        const P b = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a.data[i] = downcast_s<nv_bfloat16>(upcast_s(a.data[i]) + upcast_s(b.data[i]));
+        }
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(dst_row + c, a);
+        } else {
+          dst_row[c] = a;
+        }
+      }
+    } else {
+      for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(dst_row + c, src_row[c]);
+        } else {
+          dst_row[c] = src_row[c];
+        }
+      }
+    }
+  }
+
+  // W5W_POSTNORM_WT_CV: Phase 2 barrier
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+
+  extern __shared__ float s_buf[];
+  float* s_warp = s_buf;
+  float* s_comb = s_buf + 8;
+  const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+
+  // Phase 3: Reduce 8 peers + mHC Post-Combine + optional Pre-Mix + RMSNorm in registers/SMEM
+  for (int t = blockIdx.x; t < M; t += gridDim.x) {
+    const float* p = h_post + static_cast<size_t>(t) * 4;
+    const float* cm = h_comb + static_cast<size_t>(t) * 16;
+    const float ap[4] = {
+        do_norm ? h_pre[t * 4 + 0] : 0.0f,
+        do_norm ? h_pre[t * 4 + 1] : 0.0f,
+        do_norm ? h_pre[t * 4 + 2] : 0.0f,
+        do_norm ? h_pre[t * 4 + 3] : 0.0f,
+    };
+    const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+    float sq = 0.0f;
+    for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+      P vraw;
+      if constexpr (FlushMode >= 3) {
+        vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      } else {
+        vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      }
+      const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+      const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+      const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+      const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+      float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        vf[i] = upcast_s(vraw.data[i]);
+        f0[i] = upcast_s(r0.data[i]);
+        f1[i] = upcast_s(r1.data[i]);
+        f2[i] = upcast_s(r2.data[i]);
+        f3[i] = upcast_s(r3.data[i]);
+        acc[i] = 0.0f;
+      }
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float ps = p[s];
+        const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+        const float aps = ap[s];
+        P oraw;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+              c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+          oraw.data[i] = rv;
+          if (do_norm) {
+            acc[i] += upcast_s(rv) * aps;
+          }
+        }
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+      }
+      if (do_norm) {
+        const int base = c << 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float v = upcast_s(downcast_s<nv_bfloat16>(acc[i]));
+          s_comb[base + i] = v;
+          sq += v * v;
+        }
+      }
+    }
+    if (do_norm) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+      }
+      if (lane == 0) s_warp[warp] = sq;
+      __syncthreads();
+      if (warp == 0) {
+        float s = (lane < 8) ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          s += __shfl_xor_sync(0xffffffffu, s, off, 32);
+        }
+        if (lane == 0) {
+          s_warp[0] = rsqrtf(s * (1.0f / static_cast<float>(hidden)) + eps);
+        }
+      }
+      __syncthreads();
+      const float inv = s_warp[0];
+      const P* wv = reinterpret_cast<const P*>(norm_w);
+      P* nv = reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden);
+      for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+        const P wraw = wv[c];
+        P oraw;
+        const int base = c << 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          oraw.data[i] = downcast_s<nv_bfloat16>(
+              s_comb[base + i] * inv * upcast_s(wraw.data[i]));
+        }
+        nv[c] = oraw;
+      }
+      if (t + gridDim.x < M) {
+        __syncthreads();
+      }
+    }
+  }
+}
+
+// Wave 5P-2 + W5W_SPLIT_LEADER_TMPL: 60-block th64 Fused 1-Barrier AR + mHC
+template <int ngpus, int FlushMode = 2, bool LeaderBarrier = false>
+__global__ void __launch_bounds__(64)
+    cross_device_ar_mhc_post_split_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ pre_bf16_out,  // norm_out reused in-place when do_norm!
+        float* __restrict__ partial_sq_out,      // [M * chunks_per_row]
+        int rank,
+        int M,
+        int hidden,
+        int chunks_per_row,
+        int do_norm_flag,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+
+  const int vec_cols = hidden >> 3;
+  const int cols_per_chunk = vec_cols / chunks_per_row;
+  const int t = static_cast<int>(blockIdx.x) / chunks_per_row;
+  const int chunk = static_cast<int>(blockIdx.x) - t * chunks_per_row;
+  const int c_start = chunk * cols_per_chunk;
+  const int c_end = c_start + cols_per_chunk;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  // Phase 1: Write local chunk (with optional FP32 BF16 addend!) to self IPC slot
+  if (t < M) {
+    const P* src_row = reinterpret_cast<const P*>(
+        raw_input + static_cast<size_t>(t) * hidden);
+    P* dst_row = self_buf + row_vec_base;
+    if (opt_addend != nullptr) {
+      const P* add_row = reinterpret_cast<const P*>(
+          opt_addend + static_cast<size_t>(t) * hidden);
+      for (int c = c_start + threadIdx.x; c < c_end; c += blockDim.x) {
+        P a = src_row[c];
+        const P b = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a.data[i] = downcast_s<nv_bfloat16>(upcast_s(a.data[i]) + upcast_s(b.data[i]));
+        }
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(dst_row + c, a);
+        } else {
+          dst_row[c] = a;
+        }
+      }
+    } else {
+      for (int c = c_start + threadIdx.x; c < c_end; c += blockDim.x) {
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(dst_row + c, src_row[c]);
+        } else {
+          dst_row[c] = src_row[c];
+        }
+      }
+    }
+  }
+
+  // W5V_AR_MHC_WT_CV + W5W_SPLIT_LEADER_CALL: Phase 2 barrier
+  if constexpr (LeaderBarrier) {
+    barrier_at_start_leader_release<ngpus, FlushMode>(sg, self_sg, rank);
+  } else {
+    barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  }
+
+  if (t >= M) return;
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const bool do_norm = (do_norm_flag != 0);
+  const float ap[4] = {
+      do_norm ? h_pre[t * 4 + 0] : 0.0f,
+      do_norm ? h_pre[t * 4 + 1] : 0.0f,
+      do_norm ? h_pre[t * 4 + 2] : 0.0f,
+      do_norm ? h_pre[t * 4 + 3] : 0.0f,
+  };
+
+  float sq = 0.0f;
+  for (int c = c_start + threadIdx.x; c < c_end; c += blockDim.x) {
+    // W5V_AR_MHC_READ_CV
+    P vraw;
+    if constexpr (FlushMode >= 3) {
+      vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+    } else {
+      vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+    }
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(vraw.data[i]);
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = p[s];
+      const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        if (do_norm) {
+          acc[i] += upcast_s(rv) * aps;
+        }
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+    if (do_norm) {
+      P praw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 pv = downcast_s<nv_bfloat16>(acc[i]);
+        praw.data[i] = pv;
+        const float v = upcast_s(pv);
+        sq += v * v;
+      }
+      reinterpret_cast<P*>(pre_bf16_out + static_cast<size_t>(t) * hidden)[c] = praw;
+    }
+  }
+
+  if (do_norm) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+    }
+    __shared__ float s_w[2];
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      partial_sq_out[blockIdx.x] = s_w[0] + s_w[1];
+    }
+  }
+}
+
+// Wave 5R-1: Single-Kernel 60-Block Fused 1-Barrier AR + mHC + In-Register RMSNorm!
+// Eliminates 80 w5p_mhc_rmsnorm_finish_inplace_kernel launches + 9.6MB HBM round-trip per step!
+// W5W_SINGLE_LEADER_TMPL
+template <int ngpus, int FlushMode = 2, bool LeaderBarrier = false>
+__global__ void __launch_bounds__(64)
+    cross_device_ar_mhc_post_split_single_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        uint32_t* __restrict__ mhc_scratch_u32,  // [0..255]: 4x64 psq, [256..287]: 4x8 done_cnt
+        int rank,
+        int M,
+        int hidden,
+        int chunks_per_row,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+
+  const int vec_cols = hidden >> 3;
+  const int cols_per_chunk = vec_cols / chunks_per_row;
+  const int t = static_cast<int>(blockIdx.x) / chunks_per_row;
+  const int chunk = static_cast<int>(blockIdx.x) - t * chunks_per_row;
+  const int c_start = chunk * cols_per_chunk;
+  const int c_end = c_start + cols_per_chunk;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  if (t < M) {
+    const P* src_row = reinterpret_cast<const P*>(raw_input + static_cast<size_t>(t) * hidden);
+    const P* add_row = (opt_addend != nullptr)
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+    P* dst_row = self_buf + row_vec_base;
+    for (int c = c_start + threadIdx.x; c < c_end; c += blockDim.x) {
+      P v = src_row[c];
+      if (add_row != nullptr) {
+        const P bv = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v.data[i] = downcast_s<nv_bfloat16>(upcast_s(v.data[i]) + upcast_s(bv.data[i]));
+        }
+      }
+      // W5W_SINGLE_WT_CV
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(dst_row + c, v);
+      } else {
+        dst_row[c] = v;
+      }
+    }
+  }
+
+  if constexpr (LeaderBarrier) {
+    barrier_at_start_leader_release<ngpus, FlushMode>(sg, self_sg, rank);
+  } else {
+    barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  }
+  if (t >= M) return;
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {h_pre[t * 4 + 0], h_pre[t * 4 + 1], h_pre[t * 4 + 2], h_pre[t * 4 + 3]};
+
+  // Fast register-resident path: cols_per_chunk == 64 == blockDim.x (H=5120, chunks=10 -> 1 iter!)
+  const int c = c_start + threadIdx.x;
+  float pre_f[8];
+  float sq = 0.0f;
+  if (c < c_end) {
+    P vraw;
+    if constexpr (FlushMode >= 3) {
+      vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+    } else {
+      vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+    }
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(vraw.data[i]);
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = p[s];
+      const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        acc[i] += upcast_s(rv) * aps;
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const nv_bfloat16 pv = downcast_s<nv_bfloat16>(acc[i]);
+      const float v = upcast_s(pv);
+      pre_f[i] = v;
+      sq += v * v;
+    }
+  }
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  __shared__ float s_w[2];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int sslot = static_cast<int>(slot_id & 3u);
+    const int row_base = sslot * 64 + t * chunks_per_row;
+    uint32_t* psq_u32 = mhc_scratch_u32;
+    uint32_t* done_u32 = mhc_scratch_u32 + 256 + sslot * 8 + t;
+    st_flag_volatile(&psq_u32[row_base + chunk], __float_as_uint(s_w[0] + s_w[1]));
+    __threadfence();
+    const uint32_t my_ticket = atomicAdd(done_u32, 1u) + 1u;
+    const uint32_t uchunks = static_cast<uint32_t>(chunks_per_row);
+    const uint32_t target = ((my_ticket - 1u) / uchunks + 1u) * uchunks;
+    // W5W_SINGLE_VOLATILE_SPIN: avoid hammering L2 atomic unit during spin
+    while (ld_flag_volatile(done_u32) < target) {}
+    __threadfence();
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 10; ++k) {
+      if (k < chunks_per_row) {
+        sum_sq += __uint_as_float(ld_flag_volatile(&psq_u32[row_base + k]));
+      }
+    }
+    s_inv = rsqrtf(sum_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  if (c < c_end) {
+    const float inv = s_inv;
+    const P wv = reinterpret_cast<const P*>(norm_w)[c];
+    P ov;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ov.data[i] = downcast_s<nv_bfloat16>(pre_f[i] * inv * upcast_s(wv.data[i]));
+    }
+    reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+  }
+}
+
+__global__ void __launch_bounds__(64)
+    w5p_mhc_rmsnorm_finish_inplace_kernel(
+        nv_bfloat16* __restrict__ norm_inout,
+        const float* __restrict__ partial_sq,
+        const nv_bfloat16* __restrict__ norm_w,
+        int chunks_per_row,
+        int hidden,
+        float eps) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  const int t = static_cast<int>(blockIdx.x) / chunks_per_row;
+  const int chunk = static_cast<int>(blockIdx.x) - t * chunks_per_row;
+  const float* psq = partial_sq + t * chunks_per_row;
+  float sum_sq = 0.0f;
+  for (int i = 0; i < chunks_per_row; ++i) sum_sq += psq[i];
+  const float inv = rsqrtf(sum_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  const int vec_cols = hidden >> 3;
+  const int cols_per_chunk = vec_cols / chunks_per_row;
+  const int c_start = chunk * cols_per_chunk;
+  const int c_end = c_start + cols_per_chunk;
+  P* row_p = reinterpret_cast<P*>(norm_inout + static_cast<size_t>(t) * hidden);
+  const P* w_p = reinterpret_cast<const P*>(norm_w);
+  for (int c = c_start + threadIdx.x; c < c_end; c += blockDim.x) {
+    const P pv = row_p[c];
+    const P wv = w_p[c];
+    P ov;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ov.data[i] = downcast_s<nv_bfloat16>(
+          upcast_s(pv.data[i]) * inv * upcast_s(wv.data[i]));
+    }
+    row_p[c] = ov;
+  }
+}
+
+// Wave 5G-1b: Fused 1-Barrier ReduceScatter + Local Addend + mHC Post-Combine + Pre-Mix + RMSNorm (DP8 MoE!)
+template <int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(256, 1)
+    cross_device_rs_add_mhc_post_norm_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_local_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        int rank,
+        int local_M,
+        int hidden,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  const P* raw_p = reinterpret_cast<const P*>(raw_input);
+  const int vec_cols = hidden >> 3;
+  const size_t slice_vecs = static_cast<size_t>(local_M) * vec_cols;
+
+  // Phase 1: Exact per-block producer-consumer scatter for rows t = blockIdx.x + k*gridDim.x across ALL ranks r
+  for (int t = blockIdx.x; t < local_M; t += gridDim.x) {
+    const size_t t_off = static_cast<size_t>(t) * vec_cols;
+#pragma unroll
+    for (int r = 0; r < ngpus; ++r) {
+      const size_t base = static_cast<size_t>(r) * slice_vecs + t_off;
+      for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(self_buf + base + c, raw_p[base + c]);
+        } else {
+          self_buf[base + c] = raw_p[base + c];
+        }
+      }
+    }
+  }
+
+  // W5W_RS_WT_CV
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+
+  extern __shared__ float s_buf[];
+  float* s_warp = s_buf;
+  float* s_comb = s_buf + 8;
+  const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const size_t rank_base = static_cast<size_t>(rank) * slice_vecs;
+
+  for (int t = blockIdx.x; t < local_M; t += gridDim.x) {
+    const float* p = h_post + static_cast<size_t>(t) * 4;
+    const float* cm = h_comb + static_cast<size_t>(t) * 16;
+    const float ap[4] = {
+        do_norm ? h_pre[t * 4 + 0] : 0.0f,
+        do_norm ? h_pre[t * 4 + 1] : 0.0f,
+        do_norm ? h_pre[t * 4 + 2] : 0.0f,
+        do_norm ? h_pre[t * 4 + 3] : 0.0f,
+    };
+    const size_t row_vec_base = rank_base + static_cast<size_t>(t) * vec_cols;
+    const P* add_row = (opt_local_addend != nullptr)
+        ? reinterpret_cast<const P*>(opt_local_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+    float sq = 0.0f;
+    for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+      P vraw;
+      if constexpr (FlushMode >= 3) {
+        vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      } else {
+        vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      }
+      if (add_row != nullptr) {
+        const P b = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          vraw.data[i] = downcast_s<nv_bfloat16>(upcast_s(vraw.data[i]) + upcast_s(b.data[i]));
+        }
+      }
+      const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+      const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+      const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+      const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+      float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        vf[i] = upcast_s(vraw.data[i]);
+        f0[i] = upcast_s(r0.data[i]);
+        f1[i] = upcast_s(r1.data[i]);
+        f2[i] = upcast_s(r2.data[i]);
+        f3[i] = upcast_s(r3.data[i]);
+        acc[i] = 0.0f;
+      }
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float ps = p[s];
+        const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+        const float aps = ap[s];
+        P oraw;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+              c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+          oraw.data[i] = rv;
+          if (do_norm) {
+            acc[i] += upcast_s(rv) * aps;
+          }
+        }
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+      }
+      if (do_norm) {
+        const int base = c << 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float v = upcast_s(downcast_s<nv_bfloat16>(acc[i]));
+          s_comb[base + i] = v;
+          sq += v * v;
+        }
+      }
+    }
+    if (do_norm) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+      }
+      if (lane == 0) s_warp[warp] = sq;
+      __syncthreads();
+      if (warp == 0) {
+        float s = (lane < 8) ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          s += __shfl_xor_sync(0xffffffffu, s, off, 32);
+        }
+        if (lane == 0) {
+          s_warp[0] = rsqrtf(s * (1.0f / static_cast<float>(hidden)) + eps);
+        }
+      }
+      __syncthreads();
+      const float inv = s_warp[0];
+      const P* wv = reinterpret_cast<const P*>(norm_w);
+      P* nv = reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden);
+      for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+        const P wraw = wv[c];
+        P oraw;
+        const int base = c << 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          oraw.data[i] = downcast_s<nv_bfloat16>(
+              s_comb[base + i] * inv * upcast_s(wraw.data[i]));
+        }
+        nv[c] = oraw;
+      }
+      if (t + gridDim.x < local_M) {
+        __syncthreads();
+      }
+    }
+  }
+}
+
+// Wave 5G-2B: Fused 1-Barrier Custom AllGather + TP Argmax Pack for Draft Markov!
+template <int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(32, 1)
+    cross_device_ag_argmax_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const uint4* __restrict__ packed_in,
+        int64_t* __restrict__ prev_out,
+        int64_t* __restrict__ tokens_out,
+        int rank,
+        int B,
+        int n_spec,
+        int step_col,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  uint4* self_buf = reinterpret_cast<uint4*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  if (threadIdx.x == 0) {
+    for (int b = blockIdx.x; b < B; b += gridDim.x) {
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_buf + b, packed_in[b]);
+      } else {
+        self_buf[b] = packed_in[b];
+      }
+    }
+  }
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  const int lane = threadIdx.x;
+  const uint4* my_peer_buf = (lane < ngpus)
+      ? reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(dp.ptrs[lane]) + byte_off)
+      : nullptr;
+  for (int b = blockIdx.x; b < B; b += gridDim.x) {
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    if (lane < ngpus) {
+      uint4 v;
+      if constexpr (FlushMode >= 3) {
+        v = ld_vec128_cv(my_peer_buf + b);
+      } else {
+        v = my_peer_buf[b];
+      }
+      best_v = __int_as_float(static_cast<int32_t>(v.x));
+      best_i = static_cast<int32_t>(v.y);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, best_v, off, 32);
+      const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off, 32);
+      if (ov > best_v || (ov == best_v && oi < best_i)) {
+        best_v = ov;
+        best_i = oi;
+      }
+    }
+    if (lane == 0) {
+      const int64_t winner = static_cast<int64_t>(best_i);
+      if (prev_out != nullptr) prev_out[b] = winner;
+      tokens_out[static_cast<int64_t>(b) * n_spec + step_col] = winner;
+    }
+  }
+}
+
+
+// Wave 5Q-3a: 60-block th64 Fused w4a8_combine + shared_add + 1-barrier AR + mHC Post-Combine + Pre-Mix!
+template <int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(64)
+    cross_device_w4a8_combine_ar_mhc_split_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,  // [E_local, cap, H]
+        const int64_t* __restrict__ expert_ids,         // [M, topk]
+        const int32_t* __restrict__ route_rows,         // [M, topk]
+        const float* __restrict__ route_weights,        // [M, topk]
+        const nv_bfloat16* __restrict__ opt_addend,     // [M, H] (shared_out)
+        const nv_bfloat16* __restrict__ residual,       // [M, 4, H]
+        const float* __restrict__ h_post,               // [M, 4]
+        const float* __restrict__ h_comb,               // [M, 4, 4]
+        const float* __restrict__ h_pre,                // [M, 4] or nullptr
+        nv_bfloat16* __restrict__ res1_out,             // [M, 4, H]
+        nv_bfloat16* __restrict__ pre_bf16_out,         // [M, H]
+        float* __restrict__ partial_sq_out,             // [M * chunks_per_row]
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        int chunks_per_row,
+        int do_norm_flag,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+
+  const int vec_cols = hidden >> 3;
+  const int cols_per_chunk = vec_cols / chunks_per_row;
+  const int t = static_cast<int>(blockIdx.x) / chunks_per_row;
+  const int chunk = static_cast<int>(blockIdx.x) - t * chunks_per_row;
+  const int c_start = chunk * cols_per_chunk;
+  const int c_end = c_start + cols_per_chunk;
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  if (t < M) {
+    int64_t e_off[16];
+    float e_wt[16];
+    int n_loc = 0;
+    const int k_lim = topk < 16 ? topk : 16;
+    for (int s = 0; s < k_lim; ++s) {
+      const int route = t * topk + s;
+      const int32_t r = route_rows[route];
+      if (r >= 0) {
+        const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+        e_off[n_loc] = (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(r)) * hidden;
+        e_wt[n_loc] = route_weights[route];
+        ++n_loc;
+      }
+    }
+    P* dst_row = self_buf + row_vec_base;
+    const P* add_row = (opt_addend != nullptr)
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+    for (int c = c_start + threadIdx.x; c < c_end; c += blockDim.x) {
+      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      for (int s = 0; s < n_loc; ++s) {
+        const P ev = reinterpret_cast<const P*>(expert_output + e_off[s])[c];
+        const float w = e_wt[s];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          acc[i] += upcast_s(ev.data[i]) * w;
+        }
+      }
+      P out_v;
+      if (add_row != nullptr) {
+        const P bv = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          out_v.data[i] = downcast_s<nv_bfloat16>(
+              upcast_s(downcast_s<nv_bfloat16>(acc[i])) + upcast_s(bv.data[i]));
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          out_v.data[i] = downcast_s<nv_bfloat16>(acc[i]);
+        }
+      }
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(dst_row + c, out_v);
+      } else {
+        dst_row[c] = out_v;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+  const float* p = h_post + static_cast<size_t>(t) * 4;
+  const float* cm = h_comb + static_cast<size_t>(t) * 16;
+  const bool do_norm = (do_norm_flag != 0);
+  const float ap[4] = {
+      do_norm ? h_pre[t * 4 + 0] : 0.0f,
+      do_norm ? h_pre[t * 4 + 1] : 0.0f,
+      do_norm ? h_pre[t * 4 + 2] : 0.0f,
+      do_norm ? h_pre[t * 4 + 3] : 0.0f,
+  };
+
+  float sq = 0.0f;
+  for (int c = c_start + threadIdx.x; c < c_end; c += blockDim.x) {
+    P vraw;
+    if constexpr (FlushMode >= 3) {
+      vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+    } else {
+      vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+    }
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(vraw.data[i]);
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = p[s];
+      const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        if (do_norm) acc[i] += upcast_s(rv) * aps;
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+    if (do_norm) {
+      P praw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 pv = downcast_s<nv_bfloat16>(acc[i]);
+        praw.data[i] = pv;
+        const float v = upcast_s(pv);
+        sq += v * v;
+      }
+      reinterpret_cast<P*>(pre_bf16_out + static_cast<size_t>(t) * hidden)[c] = praw;
+    }
+  }
+  if (do_norm) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+    __shared__ float s_w[2];
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (threadIdx.x == 0) partial_sq_out[blockIdx.x] = s_w[0] + s_w[1];
+  }
+}
+
+// Wave 5H-3: Fused Vectorized w4a8_combine + shared_add + 1-barrier AR + mHC Post-Combine + Pre-Mix + RMSNorm
+template <int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(256, 1)
+    cross_device_w4a8_combine_ar_mhc_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,  // [E_local, cap, H]
+        const int64_t* __restrict__ expert_ids,         // [M, topk]
+        const int32_t* __restrict__ route_rows,         // [M, topk]
+        const float* __restrict__ route_weights,        // [M, topk]
+        const nv_bfloat16* __restrict__ opt_addend,     // [M, H] (shared_out)
+        const nv_bfloat16* __restrict__ residual,       // [M, 4, H]
+        const float* __restrict__ h_post,               // [M, 4]
+        const float* __restrict__ h_comb,               // [M, 4, 4]
+        const float* __restrict__ h_pre,                // [M, 4] or nullptr
+        const nv_bfloat16* __restrict__ norm_w,         // [H] or nullptr
+        nv_bfloat16* __restrict__ res1_out,             // [M, 4, H]
+        nv_bfloat16* __restrict__ norm_out,             // [M, H] or nullptr
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  const int vec_cols = hidden >> 3;
+
+  // Phase 1: Vectorized w4a8_combine + shared_out add straight into IPC self_buf!
+  for (int t = blockIdx.x; t < M; t += gridDim.x) {
+    int64_t e_off[16];
+    float e_wt[16];
+    int n_loc = 0;
+    const int k_lim = topk < 16 ? topk : 16;
+    for (int s = 0; s < k_lim; ++s) {
+      const int route = t * topk + s;
+      const int32_t r = route_rows[route];
+      if (r >= 0) {
+        const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+        e_off[n_loc] = (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(r)) * hidden;
+        e_wt[n_loc] = route_weights[route];
+        ++n_loc;
+      }
+    }
+    P* dst_row = self_buf + static_cast<size_t>(t) * vec_cols;
+    const P* add_row = (opt_addend != nullptr)
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+    for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      for (int s = 0; s < n_loc; ++s) {
+        const P ev = reinterpret_cast<const P*>(expert_output + e_off[s])[c];
+        const float w = e_wt[s];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          acc[i] += upcast_s(ev.data[i]) * w;
+        }
+      }
+      P out_v;
+      if (add_row != nullptr) {
+        const P sh = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const nv_bfloat16 rv = downcast_s<nv_bfloat16>(acc[i]);
+          out_v.data[i] = downcast_s<nv_bfloat16>(upcast_s(rv) + upcast_s(sh.data[i]));
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          out_v.data[i] = downcast_s<nv_bfloat16>(acc[i]);
+        }
+      }
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(dst_row + c, out_v);
+      } else {
+        dst_row[c] = out_v;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+
+  extern __shared__ float s_buf[];
+  float* s_warp = s_buf;
+  float* s_comb = s_buf + 8;
+  const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+
+  for (int t = blockIdx.x; t < M; t += gridDim.x) {
+    const float* p = h_post + static_cast<size_t>(t) * 4;
+    const float* cm = h_comb + static_cast<size_t>(t) * 16;
+    const float ap[4] = {
+        do_norm ? h_pre[t * 4 + 0] : 0.0f,
+        do_norm ? h_pre[t * 4 + 1] : 0.0f,
+        do_norm ? h_pre[t * 4 + 2] : 0.0f,
+        do_norm ? h_pre[t * 4 + 3] : 0.0f,
+    };
+    const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+    float sq = 0.0f;
+    for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+      P vraw;
+      if constexpr (FlushMode >= 3) {
+        vraw = packed_reduce_cv<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      } else {
+        vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      }
+      const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+      const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+      const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+      const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+      float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        vf[i] = upcast_s(vraw.data[i]);
+        f0[i] = upcast_s(r0.data[i]);
+        f1[i] = upcast_s(r1.data[i]);
+        f2[i] = upcast_s(r2.data[i]);
+        f3[i] = upcast_s(r3.data[i]);
+        acc[i] = 0.0f;
+      }
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float ps = p[s];
+        const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+        const float aps = ap[s];
+        P oraw;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+              c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+          oraw.data[i] = rv;
+          if (do_norm) acc[i] += upcast_s(rv) * aps;
+        }
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+      }
+      if (do_norm) {
+        const int base = c << 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float v = upcast_s(downcast_s<nv_bfloat16>(acc[i]));
+          s_comb[base + i] = v;
+          sq += v * v;
+        }
+      }
+    }
+    if (do_norm) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+      if (lane == 0) s_warp[warp] = sq;
+      __syncthreads();
+      if (warp == 0) {
+        float s = (lane < 8) ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off, 32);
+        if (lane == 0) s_warp[0] = rsqrtf(s * (1.0f / static_cast<float>(hidden)) + eps);
+      }
+      __syncthreads();
+      const float inv = s_warp[0];
+      const P* wv = reinterpret_cast<const P*>(norm_w);
+      P* nv = reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden);
+      for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+        const P wraw = wv[c];
+        P oraw;
+        const int base = c << 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          oraw.data[i] = downcast_s<nv_bfloat16>(s_comb[base + i] * inv * upcast_s(wraw.data[i]));
+        }
+        nv[c] = oraw;
+      }
+      if (t + gridDim.x < M) __syncthreads();
+    }
+  }
+}
+
+// Wave 5H-3b: Fused Vectorized w4a8_combine + 1-barrier RS + local shared_add + mHC (DP8 C=8/16!)
+template <int ngpus, int FlushMode = 2>
+__global__ void __launch_bounds__(256, 1)
+    cross_device_w4a8_combine_rs_mhc_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,  // [E_local, cap, H]
+        const int64_t* __restrict__ expert_ids,         // [ngpus*local_M, topk]
+        const int32_t* __restrict__ route_rows,         // [ngpus*local_M, topk]
+        const float* __restrict__ route_weights,        // [ngpus*local_M, topk]
+        const nv_bfloat16* __restrict__ opt_local_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        int rank,
+        int local_M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_buf = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  const int vec_cols = hidden >> 3;
+  const size_t slice_vecs = static_cast<size_t>(local_M) * vec_cols;
+  const int k_lim = topk < 16 ? topk : 16;
+
+  // Phase 1: Combine rows (r * local_M + t) across ALL ranks r for rows t owned by blockIdx.x!
+  for (int t = blockIdx.x; t < local_M; t += gridDim.x) {
+    for (int r = 0; r < ngpus; ++r) {
+      const int tok = r * local_M + t;
+      int64_t e_off[16];
+      float e_wt[16];
+      int n_loc = 0;
+      for (int s = 0; s < k_lim; ++s) {
+        const int route = tok * topk + s;
+        const int32_t rr = route_rows[route];
+        if (rr >= 0) {
+          const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+          e_off[n_loc] = (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(rr)) * hidden;
+          e_wt[n_loc] = route_weights[route];
+          ++n_loc;
+        }
+      }
+      P* dst_row = self_buf + static_cast<size_t>(r) * slice_vecs + static_cast<size_t>(t) * vec_cols;
+      for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int s = 0; s < n_loc; ++s) {
+          const P ev = reinterpret_cast<const P*>(expert_output + e_off[s])[c];
+          const float w = e_wt[s];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[i] += upcast_s(ev.data[i]) * w;
+        }
+        P out_v;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out_v.data[i] = downcast_s<nv_bfloat16>(acc[i]);
+        dst_row[c] = out_v;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  const P* peer_ptrs[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    peer_ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[i]) + byte_off);
+  }
+
+  extern __shared__ float s_buf[];
+  float* s_warp = s_buf;
+  float* s_comb = s_buf + 8;
+  const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const size_t rank_base = static_cast<size_t>(rank) * slice_vecs;
+
+  for (int t = blockIdx.x; t < local_M; t += gridDim.x) {
+    const float* p = h_post + static_cast<size_t>(t) * 4;
+    const float* cm = h_comb + static_cast<size_t>(t) * 16;
+    const float ap[4] = {
+        do_norm ? h_pre[t * 4 + 0] : 0.0f,
+        do_norm ? h_pre[t * 4 + 1] : 0.0f,
+        do_norm ? h_pre[t * 4 + 2] : 0.0f,
+        do_norm ? h_pre[t * 4 + 3] : 0.0f,
+    };
+    const size_t row_vec_base = rank_base + static_cast<size_t>(t) * vec_cols;
+    const P* add_row = (opt_local_addend != nullptr)
+        ? reinterpret_cast<const P*>(opt_local_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+    float sq = 0.0f;
+    for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+      P vraw = packed_reduce<P, ngpus, A>(peer_ptrs, static_cast<int>(row_vec_base + c));
+      if (add_row != nullptr) {
+        const P b = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          vraw.data[i] = downcast_s<nv_bfloat16>(upcast_s(vraw.data[i]) + upcast_s(b.data[i]));
+        }
+      }
+      const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+      const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+      const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+      const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+      float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        vf[i] = upcast_s(vraw.data[i]);
+        f0[i] = upcast_s(r0.data[i]);
+        f1[i] = upcast_s(r1.data[i]);
+        f2[i] = upcast_s(r2.data[i]);
+        f3[i] = upcast_s(r3.data[i]);
+        acc[i] = 0.0f;
+      }
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float ps = p[s];
+        const float c0 = cm[0 * 4 + s], c1 = cm[1 * 4 + s], c2 = cm[2 * 4 + s], c3 = cm[3 * 4 + s];
+        const float aps = ap[s];
+        P oraw;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+              c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+          oraw.data[i] = rv;
+          if (do_norm) acc[i] += upcast_s(rv) * aps;
+        }
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+      }
+      if (do_norm) {
+        const int base = c << 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float v = upcast_s(downcast_s<nv_bfloat16>(acc[i]));
+          s_comb[base + i] = v;
+          sq += v * v;
+        }
+      }
+    }
+    if (do_norm) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+      if (lane == 0) s_warp[warp] = sq;
+      __syncthreads();
+      if (warp == 0) {
+        float s = (lane < 8) ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off, 32);
+        if (lane == 0) s_warp[0] = rsqrtf(s * (1.0f / static_cast<float>(hidden)) + eps);
+      }
+      __syncthreads();
+      const float inv = s_warp[0];
+      const P* wv = reinterpret_cast<const P*>(norm_w);
+      P* nv = reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden);
+      for (int c = threadIdx.x; c < vec_cols; c += blockDim.x) {
+        const P wraw = wv[c];
+        P oraw;
+        const int base = c << 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          oraw.data[i] = downcast_s<nv_bfloat16>(s_comb[base + i] * inv * upcast_s(wraw.data[i]));
+        }
+        nv[c] = oraw;
+      }
+      if (t + gridDim.x < local_M) __syncthreads();
+    }
+  }
 }
 
 template <typename P>
@@ -149,6 +1665,7 @@ class CustomAllreduce {
   bool fully_connected_;
   // 0 selects the size heuristic, 1 forces one-stage, 2 forces two-stage.
   int algorithm_;
+  uint32_t fused_slot_seq_ = 0;
 
   RankSignals sg_;
   // Stores a map from a pointer to its peer pointers from all ranks.
@@ -175,6 +1692,7 @@ class CustomAllreduce {
   std::vector<void*> graph_unreg_buffers_;
   // a map from IPC handles to opened IPC pointers
   std::map<IPC_KEY, char*> ipc_handles_;
+  float* mhc_psq_ = nullptr;
 
   /**
    * Signals are an array of ipc-enabled buffers from all ranks.
@@ -203,6 +1721,8 @@ class CustomAllreduce {
     for (int i = 0; i < world_size_; i++) {
       sg_.signals[i] = signals[i];
     }
+    CUDACHECK(cudaMalloc(&mhc_psq_, 512 * sizeof(float)));
+    CUDACHECK(cudaMemset(mhc_psq_, 0, 512 * sizeof(float)));
   }
 
   char* open_ipc_handle(const void* ipc_handle) {
@@ -306,6 +1826,100 @@ class CustomAllreduce {
    * only take a small amount of SMs. Not quite sure the underlying reason,
    * but my guess is that too many SMs will cause contention on NVLink bus.
    */
+  static int get_custom_flush_mode() {
+    static const int flush_mode = []() {
+      const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_FLUSH_MODE");
+      int v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : 2;
+      return (v >= 0 && v <= 5) ? v : 2;
+    }();
+    return flush_mode;
+  }
+
+  static int get_custom_small_threads() {
+    static const int small_threads = []() {
+      const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_SMALL_THREADS");
+      int v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : 256;
+      return (v == 32 || v == 64 || v == 128 || v == 256 || v == 512) ? v : 256;
+    }();
+    return small_threads;
+  }
+
+  template <typename Fn>
+  static void dispatch_flush_mode(int fm, Fn&& fn) {
+    switch (fm) {
+      case 0: fn(std::integral_constant<int, 0>{}); break;
+      case 1: fn(std::integral_constant<int, 1>{}); break;
+      case 3: fn(std::integral_constant<int, 3>{}); break;
+      case 4: fn(std::integral_constant<int, 4>{}); break;
+      case 5: fn(std::integral_constant<int, 5>{}); break;
+      default: fn(std::integral_constant<int, 2>{}); break;
+    }
+  }
+
+  template <typename T>
+  void allreduce_fused_1barrier(cudaStream_t stream,
+                                const T* raw_input,
+                                T* output,
+                                void* registered_base,
+                                size_t registered_bytes,
+                                int size,
+                                int threads = 512,
+                                int block_limit = defaultBlockLimit) {
+    auto d = packed_t<T>::P::size;
+    if (size % d != 0) {
+      throw std::runtime_error("fused 1barrier AR requires 16B alignment");
+    }
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) {
+      throw std::runtime_error("registered_base not found for fused 1barrier AR");
+    }
+    RankData* ptrs = reg_it->second;
+    size /= d;
+    auto bytes = static_cast<size_t>(size) * sizeof(typename packed_t<T>::P);
+    static const size_t small_max_bytes = []() -> size_t {
+      const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BYTES");
+      return (e != nullptr && e[0] != '\0') ? static_cast<size_t>(std::stoull(e)) : size_t{65536};
+    }();
+    const int small_threads = get_custom_small_threads();
+    if (bytes <= small_max_bytes && threads > small_threads) {
+      threads = small_threads;
+    }
+    static const int small_max_blocks = []() {
+      const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BLOCKS");
+      return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    int eff_block_limit = block_limit;
+    if (small_max_blocks > 0 && bytes <= small_max_bytes) {
+      eff_block_limit = std::min(kMaxBlocks, small_max_blocks);
+    }
+    int blocks = std::min(eff_block_limit, std::max(1, (size + threads - 1) / threads));
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = registered_bytes / 8;
+    const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+    dispatch_flush_mode(get_custom_flush_mode(), [&](auto fm_tag) {
+      constexpr int kFM = decltype(fm_tag)::value;
+      switch (world_size_) {
+        case 2:
+          cross_device_reduce_1stage_fused_1barrier<T, 2, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, output, rank_, size,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 4:
+          cross_device_reduce_1stage_fused_1barrier<T, 4, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, output, rank_, size,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 8:
+          cross_device_reduce_1stage_fused_1barrier<T, 8, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, output, rank_, size,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        default:
+          throw std::runtime_error("unsupported world_size for fused 1barrier AR");
+      }
+    });
+  }
+
   template <typename T>
   void allreduce(cudaStream_t stream,
                  T* input,
@@ -344,6 +1958,11 @@ class CustomAllreduce {
 
     size /= d;
     auto bytes = size * sizeof(typename packed_t<T>::P);
+    // Wave 5B-3: use smaller thread count for <=256KB payloads to double SM/MTLink block parallelism.
+    const int small_threads = get_custom_small_threads();
+    if (bytes <= 256 * 1024 && threads > small_threads) {
+      threads = small_threads;
+    }
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
 
     // Check environment variable once
@@ -461,6 +2080,613 @@ class CustomAllreduce {
 #undef AG_CASE
   }
 
+  // Wave 5F-2: Zero-copy 1-barrier AllGather host launcher.
+  void allgather_fused_1barrier(cudaStream_t stream,
+                                const void* raw_input,
+                                void* output,
+                                void* registered_base,
+                                size_t registered_bytes,
+                                size_t bytes_per_rank,
+                                int threads = 256,
+                                int block_limit = defaultBlockLimit) {
+    if (bytes_per_rank == 0 || bytes_per_rank % 16 != 0) {
+      throw std::runtime_error("fused 1barrier AG requires 16B alignment");
+    }
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) {
+      throw std::runtime_error("registered_base not found for fused 1barrier AG");
+    }
+    RankData* ptrs = reg_it->second;
+    const int vecs_per_rank = static_cast<int>(bytes_per_rank / 16);
+    const int small_threads = get_custom_small_threads();
+    if (bytes_per_rank <= 256 * 1024 && threads > small_threads) {
+      threads = small_threads;
+    }
+    static const int ag_small_max_blocks = []() {
+      const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BLOCKS");
+      return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    int ag_block_limit = block_limit;
+    if (ag_small_max_blocks > 0 && bytes_per_rank <= 65536) {
+      ag_block_limit = std::min(kMaxBlocks, ag_small_max_blocks);
+    }
+    const int blocks =
+        std::min(ag_block_limit, std::max(1, (vecs_per_rank + threads - 1) / threads));
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = registered_bytes / 8;
+    const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+    dispatch_flush_mode(get_custom_flush_mode(), [&](auto fm_tag) {
+      constexpr int kFM = decltype(fm_tag)::value;
+      switch (world_size_) {
+        case 2:
+          cross_device_allgather_1stage_fused_1barrier<2, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(raw_input),
+              reinterpret_cast<uint4*>(output), rank_, vecs_per_rank,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 4:
+          cross_device_allgather_1stage_fused_1barrier<4, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(raw_input),
+              reinterpret_cast<uint4*>(output), rank_, vecs_per_rank,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 8:
+          cross_device_allgather_1stage_fused_1barrier<8, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(raw_input),
+              reinterpret_cast<uint4*>(output), rank_, vecs_per_rank,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        default:
+          throw std::runtime_error("unsupported world_size for fused 1barrier AG");
+      }
+    });
+  }
+
+  // Wave 5F-2: Zero-copy 1-barrier ReduceScatter host launcher.
+  template <typename T>
+  void reduce_scatter_fused_1barrier(cudaStream_t stream,
+                                     const T* raw_input,
+                                     T* output,
+                                     void* registered_base,
+                                     size_t registered_bytes,
+                                     int slice_numel,
+                                     int threads = 256,
+                                     int block_limit = defaultBlockLimit) {
+    auto d = packed_t<T>::P::size;
+    if (slice_numel % d != 0) {
+      throw std::runtime_error("fused 1barrier RS requires 16B alignment");
+    }
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) {
+      throw std::runtime_error("registered_base not found for fused 1barrier RS");
+    }
+    RankData* ptrs = reg_it->second;
+    const int slice_vecs = slice_numel / d;
+    const int small_threads = get_custom_small_threads();
+    if (static_cast<size_t>(slice_vecs) * 16 <= 256 * 1024 && threads > small_threads) {
+      threads = small_threads;
+    }
+    static const int rs_small_max_blocks = []() {
+      const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BLOCKS");
+      return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    int rs_block_limit = block_limit;
+    if (rs_small_max_blocks > 0 && static_cast<size_t>(slice_vecs) * 16 <= 65536) {
+      rs_block_limit = std::min(kMaxBlocks, rs_small_max_blocks);
+    }
+    const int blocks =
+        std::min(rs_block_limit, std::max(1, (slice_vecs + threads - 1) / threads));
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = registered_bytes / 8;
+    const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+    dispatch_flush_mode(get_custom_flush_mode(), [&](auto fm_tag) {
+      constexpr int kFM = decltype(fm_tag)::value;
+      switch (world_size_) {
+        case 2:
+          cross_device_reduce_scatter_1stage_fused_1barrier<T, 2, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, output, rank_, slice_vecs,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 4:
+          cross_device_reduce_scatter_1stage_fused_1barrier<T, 4, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, output, rank_, slice_vecs,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 8:
+          cross_device_reduce_scatter_1stage_fused_1barrier<T, 8, kFM><<<blocks, threads, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, output, rank_, slice_vecs,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        default:
+          throw std::runtime_error("unsupported world_size for fused 1barrier RS");
+      }
+    });
+  }
+  // Wave 5G-1: Host launcher for fused 1-barrier AR + OptAdd + mHC Post-Combine + Pre-Mix + RMSNorm
+  void allreduce_mhc_post_norm_1barrier(
+      cudaStream_t stream,
+      const nv_bfloat16* raw_input,
+      const nv_bfloat16* opt_addend,
+      const nv_bfloat16* residual,
+      const float* h_post,
+      const float* h_comb,
+      const float* h_pre,
+      const nv_bfloat16* norm_w,
+      nv_bfloat16* res1_out,
+      nv_bfloat16* norm_out,
+      int M,
+      int hidden,
+      float eps,
+      void* registered_base,
+      size_t registered_bytes) {
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) {
+      throw std::runtime_error("registered_base not found for fused AR+mHC");
+    }
+    RankData* ptrs = reg_it->second;
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = (registered_bytes - base_slot_bytes) / 4;
+    const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+    static const bool use_split60 = []() {
+      const char* e = std::getenv("XLLM_DSV41_W5P_AR_MHC_SPLIT");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
+    static const bool use_single_k = []() {
+      const char* e = std::getenv("XLLM_DSV41_W5R_SINGLE_KERNEL_AR_MHC");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    if (use_split60 && mhc_psq_ != nullptr && M >= 1 && M <= 6 &&
+        (hidden % 8) == 0 && ((hidden >> 3) % 10) == 0) {
+      constexpr int kChunks = 10;
+      const int sblocks = M * kChunks;  // 60 blocks for M=6, 50 for M=5!
+      if (use_single_k && do_norm && ((hidden >> 3) / kChunks) <= 64) {
+        uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
+        switch (world_size_) {
+          case 2:
+            cross_device_ar_mhc_post_split_single_1barrier<2, 2><<<sblocks, 64, 0, stream>>>(
+                ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, kChunks, eps,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+            return;
+          case 4:
+            cross_device_ar_mhc_post_split_single_1barrier<4, 2><<<sblocks, 64, 0, stream>>>(
+                ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, kChunks, eps,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+            return;
+          case 8: {
+            static const int w5w_s_fm = []() {
+              const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+              return (e && e[0]) ? std::atoi(e) : 2;
+            }();
+            static const bool w5w_s_lb = []() {
+              const char* e = std::getenv("XLLM_DSV41_W5W_AR_LEADER_BARRIER");
+              return (e && e[0] == '1');
+            }();
+            auto launch_s8 = [&](auto fm_tag, auto lb_tag) {
+              constexpr int kFM = decltype(fm_tag)::value;
+              constexpr bool kLB = decltype(lb_tag)::value;
+              cross_device_ar_mhc_post_split_single_1barrier<8, kFM, kLB><<<sblocks, 64, 0, stream>>>(
+                  ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+                  norm_w, res1_out, norm_out, sc_u32, rank_, M, hidden, kChunks, eps,
+                  base_slot_bytes, slot_stride_bytes, slot_id);
+            };
+            auto disp_s8 = [&](auto lb_tag) {
+              if (w5w_s_fm == 0) launch_s8(std::integral_constant<int, 0>{}, lb_tag);
+              else if (w5w_s_fm == 1) launch_s8(std::integral_constant<int, 1>{}, lb_tag);
+              else if (w5w_s_fm == 3) launch_s8(std::integral_constant<int, 3>{}, lb_tag);
+              else if (w5w_s_fm == 4) launch_s8(std::integral_constant<int, 4>{}, lb_tag);
+              else if (w5w_s_fm == 5) launch_s8(std::integral_constant<int, 5>{}, lb_tag);
+              else launch_s8(std::integral_constant<int, 2>{}, lb_tag);
+            };
+            if (w5w_s_lb && sblocks <= 60) disp_s8(std::true_type{});
+            else disp_s8(std::false_type{});
+            return;
+          }
+          default:
+            throw std::runtime_error("unsupported world_size for single-kernel split AR+mHC");
+        }
+      }
+      const int do_norm_i = do_norm ? 1 : 0;
+      static const int w5v_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 2;
+      }();
+      static const int w5v_chunks_cfg = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_CHUNKS");
+        return (e && e[0]) ? std::atoi(e) : 10;
+      }();
+      const int eff_chunks =
+          (w5v_chunks_cfg >= 1 && w5v_chunks_cfg <= 10 &&
+           ((hidden >> 3) % w5v_chunks_cfg) == 0)
+              ? w5v_chunks_cfg
+              : kChunks;
+      const int eff_blocks = M * eff_chunks;
+      // W5W_SPLIT_LEADER_LAUNCH
+      static const bool w5w_lb = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5W_AR_LEADER_BARRIER");
+        return (e && e[0] == '1');
+      }();
+      auto launch_split8 = [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        if (w5w_lb && eff_blocks <= 60) {
+          cross_device_ar_mhc_post_split_1barrier<8, kFM, true><<<eff_blocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              res1_out, norm_out, mhc_psq_, rank_, M, hidden, eff_chunks, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        } else {
+          cross_device_ar_mhc_post_split_1barrier<8, kFM, false><<<eff_blocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              res1_out, norm_out, mhc_psq_, rank_, M, hidden, eff_chunks, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        }
+      };
+      switch (world_size_) {
+        case 2:
+          cross_device_ar_mhc_post_split_1barrier<2, 2><<<eff_blocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              res1_out, norm_out, mhc_psq_, rank_, M, hidden, eff_chunks, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 4:
+          cross_device_ar_mhc_post_split_1barrier<4, 2><<<eff_blocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              res1_out, norm_out, mhc_psq_, rank_, M, hidden, eff_chunks, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 8:
+          if (w5v_fm == 0) launch_split8(std::integral_constant<int, 0>{});
+          else if (w5v_fm == 1) launch_split8(std::integral_constant<int, 1>{});
+          else if (w5v_fm == 3) launch_split8(std::integral_constant<int, 3>{});
+          else if (w5v_fm == 4) launch_split8(std::integral_constant<int, 4>{});
+          else if (w5v_fm == 5) launch_split8(std::integral_constant<int, 5>{});
+          else launch_split8(std::integral_constant<int, 2>{});
+          break;
+        default:
+          throw std::runtime_error("unsupported world_size for split AR+mHC");
+      }
+      if (do_norm) {
+        w5p_mhc_rmsnorm_finish_inplace_kernel<<<eff_blocks, 64, 0, stream>>>(
+            norm_out, mhc_psq_, norm_w, eff_chunks, hidden, eps);
+      }
+      return;
+    }
+    const int blocks = std::min(M, 32);
+    const size_t smem = do_norm
+        ? static_cast<size_t>((hidden + 8) * sizeof(float))
+        : 0;
+    switch (world_size_) {
+      case 2:
+        cross_device_ar_mhc_post_norm_1barrier<2, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+            norm_w, res1_out, norm_out, rank_, M, hidden, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      case 4:
+        cross_device_ar_mhc_post_norm_1barrier<4, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+            norm_w, res1_out, norm_out, rank_, M, hidden, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      case 8: {
+        // W5W_POSTNORM_FM_LAUNCH
+        static const int w5w_pn_fm = []() {
+          const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+          return (e && e[0]) ? std::atoi(e) : 2;
+        }();
+        auto launch_pn8 = [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          cross_device_ar_mhc_post_norm_1barrier<8, kFM><<<blocks, 256, smem, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              norm_w, res1_out, norm_out, rank_, M, hidden, eps,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        };
+        if (w5w_pn_fm == 0) launch_pn8(std::integral_constant<int, 0>{});
+        else if (w5w_pn_fm == 1) launch_pn8(std::integral_constant<int, 1>{});
+        else if (w5w_pn_fm == 3) launch_pn8(std::integral_constant<int, 3>{});
+        else if (w5w_pn_fm == 4) launch_pn8(std::integral_constant<int, 4>{});
+        else if (w5w_pn_fm == 5) launch_pn8(std::integral_constant<int, 5>{});
+        else launch_pn8(std::integral_constant<int, 2>{});
+        break;
+      }
+      default:
+        throw std::runtime_error("unsupported world_size for fused AR+mHC");
+    }
+  }
+
+  // Wave 5G-1b: Host launcher for fused 1-barrier RS + LocalAdd + mHC Post-Combine + Pre-Mix + RMSNorm
+  void reduce_scatter_add_mhc_post_norm_1barrier(
+      cudaStream_t stream,
+      const nv_bfloat16* raw_input,
+      const nv_bfloat16* opt_local_addend,
+      const nv_bfloat16* residual,
+      const float* h_post,
+      const float* h_comb,
+      const float* h_pre,
+      const nv_bfloat16* norm_w,
+      nv_bfloat16* res1_out,
+      nv_bfloat16* norm_out,
+      int local_M,
+      int hidden,
+      float eps,
+      void* registered_base,
+      size_t registered_bytes) {
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) {
+      throw std::runtime_error("registered_base not found for fused RS+mHC");
+    }
+    RankData* ptrs = reg_it->second;
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = (registered_bytes - base_slot_bytes) / 4;
+    const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+    const int blocks = std::min(local_M, 32);
+    const size_t smem = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr)
+        ? static_cast<size_t>((hidden + 8) * sizeof(float))
+        : 0;
+    switch (world_size_) {
+      case 2:
+        cross_device_rs_add_mhc_post_norm_1barrier<2, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, raw_input, opt_local_addend, residual, h_post, h_comb, h_pre,
+            norm_w, res1_out, norm_out, rank_, local_M, hidden, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      case 4:
+        cross_device_rs_add_mhc_post_norm_1barrier<4, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, raw_input, opt_local_addend, residual, h_post, h_comb, h_pre,
+            norm_w, res1_out, norm_out, rank_, local_M, hidden, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      case 8: {
+        // W5W_RS_FM_LAUNCH
+        static const int w5w_rs_fm = []() {
+          const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+          return (e && e[0]) ? std::atoi(e) : 2;
+        }();
+        auto launch_rs8 = [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          cross_device_rs_add_mhc_post_norm_1barrier<8, kFM><<<blocks, 256, smem, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_local_addend, residual, h_post, h_comb, h_pre,
+              norm_w, res1_out, norm_out, rank_, local_M, hidden, eps,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        };
+        if (w5w_rs_fm == 0) launch_rs8(std::integral_constant<int, 0>{});
+        else if (w5w_rs_fm == 1) launch_rs8(std::integral_constant<int, 1>{});
+        else if (w5w_rs_fm == 3) launch_rs8(std::integral_constant<int, 3>{});
+        else if (w5w_rs_fm == 4) launch_rs8(std::integral_constant<int, 4>{});
+        else if (w5w_rs_fm == 5) launch_rs8(std::integral_constant<int, 5>{});
+        else launch_rs8(std::integral_constant<int, 2>{});
+        break;
+      }
+      default:
+        throw std::runtime_error("unsupported world_size for fused RS+mHC");
+    }
+  }
+
+  // Wave 5G-2B: Host launcher for fused 1-barrier AllGather + TP Argmax Pack
+  void allgather_argmax_1barrier(
+      cudaStream_t stream,
+      const void* packed_in,
+      int64_t* prev_out,
+      int64_t* tokens_out,
+      int B,
+      int n_spec,
+      int step_col,
+      void* registered_base,
+      size_t registered_bytes) {
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) {
+      throw std::runtime_error("registered_base not found for fused AG+argmax");
+    }
+    RankData* ptrs = reg_it->second;
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = (registered_bytes - base_slot_bytes) / 4;
+    const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+    const int blocks = std::min(B, kMaxBlocks);
+    dispatch_flush_mode(get_custom_flush_mode(), [&](auto fm_tag) {
+      constexpr int kFM = decltype(fm_tag)::value;
+      switch (world_size_) {
+        case 2:
+          cross_device_ag_argmax_1barrier<2, kFM><<<blocks, 32, 0, stream>>>(
+              ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(packed_in),
+              prev_out, tokens_out, rank_, B, n_spec, step_col,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 4:
+          cross_device_ag_argmax_1barrier<4, kFM><<<blocks, 32, 0, stream>>>(
+              ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(packed_in),
+              prev_out, tokens_out, rank_, B, n_spec, step_col,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 8:
+          cross_device_ag_argmax_1barrier<8, kFM><<<blocks, 32, 0, stream>>>(
+              ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(packed_in),
+              prev_out, tokens_out, rank_, B, n_spec, step_col,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        default:
+          throw std::runtime_error("unsupported world_size for fused AG+argmax");
+      }
+    });
+  }
+  // Wave 5H-3: Fused w4a8_combine + shared_add + 1-barrier AR + mHC
+  void w4a8_combine_ar_mhc_1barrier(
+      cudaStream_t stream,
+      const nv_bfloat16* expert_output,
+      const int64_t* expert_ids,
+      const int32_t* route_rows,
+      const float* route_weights,
+      const nv_bfloat16* opt_addend,
+      const nv_bfloat16* residual,
+      const float* h_post,
+      const float* h_comb,
+      const float* h_pre,
+      const nv_bfloat16* norm_w,
+      nv_bfloat16* res1_out,
+      nv_bfloat16* norm_out,
+      int M, int hidden, int topk, int first_expert, int capacity, float eps,
+      void* registered_base, size_t registered_bytes) {
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) throw std::runtime_error("reg_base not found for w4a8_ar_mhc");
+    RankData* ptrs = reg_it->second;
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = (registered_bytes - base_slot_bytes) / 4;
+    const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+    static const bool use_split60 = []() {
+      const char* e = std::getenv("XLLM_DSV41_W5P_AR_MHC_SPLIT");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
+    if (use_split60 && mhc_psq_ != nullptr && M >= 1 && M <= 6 &&
+        (hidden % 8) == 0 && ((hidden >> 3) % 10) == 0) {
+      constexpr int kChunks = 10;
+      const int sblocks = M * kChunks;
+      const int do_norm_i = do_norm ? 1 : 0;
+      switch (world_size_) {
+        case 2:
+          cross_device_w4a8_combine_ar_mhc_split_1barrier<2, 2><<<sblocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, mhc_psq_,
+              rank_, M, hidden, topk, first_expert, capacity, kChunks, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 4:
+          cross_device_w4a8_combine_ar_mhc_split_1barrier<4, 2><<<sblocks, 64, 0, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, mhc_psq_,
+              rank_, M, hidden, topk, first_expert, capacity, kChunks, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+          break;
+        case 8: {
+          // W5X_W4A8_AR_MHC_FM_LAUNCH
+          static const int w5x_w4_fm = []() {
+            const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+            return (e && e[0]) ? std::atoi(e) : 2;
+          }();
+          auto launch_w4s = [&](auto fm_tag) {
+            constexpr int kFM = decltype(fm_tag)::value;
+            cross_device_w4a8_combine_ar_mhc_split_1barrier<8, kFM><<<sblocks, 64, 0, stream>>>(
+                ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+                opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, mhc_psq_,
+                rank_, M, hidden, topk, first_expert, capacity, kChunks, do_norm_i,
+                base_slot_bytes, slot_stride_bytes, slot_id);
+          };
+          if (w5x_w4_fm == 0) launch_w4s(std::integral_constant<int, 0>{});
+          else if (w5x_w4_fm == 1) launch_w4s(std::integral_constant<int, 1>{});
+          else if (w5x_w4_fm == 3) launch_w4s(std::integral_constant<int, 3>{});
+          else if (w5x_w4_fm == 4) launch_w4s(std::integral_constant<int, 4>{});
+          else if (w5x_w4_fm == 5) launch_w4s(std::integral_constant<int, 5>{});
+          else launch_w4s(std::integral_constant<int, 2>{});
+          break;
+        }
+        default:
+          throw std::runtime_error("unsupported world_size for split w4a8_ar_mhc");
+      }
+      if (do_norm) {
+        w5p_mhc_rmsnorm_finish_inplace_kernel<<<sblocks, 64, 0, stream>>>(
+            norm_out, mhc_psq_, norm_w, kChunks, hidden, eps);
+      }
+      return;
+    }
+    const int blocks = std::min(M, 32);
+    const size_t smem = do_norm
+        ? static_cast<size_t>((hidden + 8) * sizeof(float)) : 0;
+    switch (world_size_) {
+      case 2:
+        cross_device_w4a8_combine_ar_mhc_1barrier<2, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+            opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out,
+            rank_, M, hidden, topk, first_expert, capacity, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      case 4:
+        cross_device_w4a8_combine_ar_mhc_1barrier<4, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+            opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out,
+            rank_, M, hidden, topk, first_expert, capacity, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      case 8: {
+        static const int w5x_w4b_fm = []() {
+          const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+          return (e && e[0]) ? std::atoi(e) : 2;
+        }();
+        auto launch_w4b = [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          cross_device_w4a8_combine_ar_mhc_1barrier<8, kFM><<<blocks, 256, smem, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out,
+              rank_, M, hidden, topk, first_expert, capacity, eps,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        };
+        if (w5x_w4b_fm == 0) launch_w4b(std::integral_constant<int, 0>{});
+        else if (w5x_w4b_fm == 1) launch_w4b(std::integral_constant<int, 1>{});
+        else if (w5x_w4b_fm == 3) launch_w4b(std::integral_constant<int, 3>{});
+        else if (w5x_w4b_fm == 4) launch_w4b(std::integral_constant<int, 4>{});
+        else if (w5x_w4b_fm == 5) launch_w4b(std::integral_constant<int, 5>{});
+        else launch_w4b(std::integral_constant<int, 2>{});
+        break;
+      }
+      default:
+        throw std::runtime_error("unsupported world_size for w4a8_ar_mhc");
+    }
+  }
+
+  // Wave 5H-3b: Fused w4a8_combine + 1-barrier RS + shared_add + mHC (DP8!)
+  void w4a8_combine_rs_mhc_1barrier(
+      cudaStream_t stream,
+      const nv_bfloat16* expert_output,
+      const int64_t* expert_ids,
+      const int32_t* route_rows,
+      const float* route_weights,
+      const nv_bfloat16* opt_local_addend,
+      const nv_bfloat16* residual,
+      const float* h_post,
+      const float* h_comb,
+      const float* h_pre,
+      const nv_bfloat16* norm_w,
+      nv_bfloat16* res1_out,
+      nv_bfloat16* norm_out,
+      int local_M, int hidden, int topk, int first_expert, int capacity, float eps,
+      void* registered_base, size_t registered_bytes) {
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) throw std::runtime_error("reg_base not found for w4a8_rs_mhc");
+    RankData* ptrs = reg_it->second;
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = (registered_bytes - base_slot_bytes) / 4;
+    const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+    const int blocks = std::min(local_M, 32);
+    const size_t smem = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr)
+        ? static_cast<size_t>((hidden + 8) * sizeof(float)) : 0;
+    switch (world_size_) {
+      case 2:
+        cross_device_w4a8_combine_rs_mhc_1barrier<2, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+            opt_local_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out,
+            rank_, local_M, hidden, topk, first_expert, capacity, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      case 4:
+        cross_device_w4a8_combine_rs_mhc_1barrier<4, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+            opt_local_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out,
+            rank_, local_M, hidden, topk, first_expert, capacity, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      case 8:
+        cross_device_w4a8_combine_rs_mhc_1barrier<8, 2><<<blocks, 256, smem, stream>>>(
+            ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+            opt_local_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out,
+            rank_, local_M, hidden, topk, first_expert, capacity, eps,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+        break;
+      default:
+        throw std::runtime_error("unsupported world_size for w4a8_rs_mhc");
+    }
+  }
+
+
+
   void allgather(cudaStream_t stream,
                  void* input,
                  void* output,
@@ -539,6 +2765,10 @@ class CustomAllreduce {
                                     int stage_size_bytes);
 
   ~CustomAllreduce() {
+    if (mhc_psq_ != nullptr) {
+      cudaFree(mhc_psq_);
+      mhc_psq_ = nullptr;
+    }
     for (auto [_, ptr] : ipc_handles_) {
       CUDACHECK(cudaIpcCloseMemHandle(ptr));
     }

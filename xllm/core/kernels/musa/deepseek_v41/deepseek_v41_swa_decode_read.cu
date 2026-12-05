@@ -213,12 +213,13 @@ struct BatchedCompressedViews {
   int64_t rows[kMaxBatchedDecodeReqs];
 };
 
-template <bool HasCompressed, typename ExtraT>
+// Wave 5C-OPT2: Templatized TableT/PosT to accept native int32 without cast kernels!
+template <bool HasCompressed, typename ExtraT, typename TableT, typename PosT>
 __global__ void swa_verify_read_batched_kernel(
     const c10::BFloat16* __restrict__ cache,
     const c10::BFloat16* __restrict__ current,
-    const int64_t* __restrict__ table,
-    const int64_t* __restrict__ positions,
+    const TableT* __restrict__ table,
+    const PosT* __restrict__ positions,
     BatchedCompressedViews comp_views,
     const ExtraT* __restrict__ extra,
     c10::BFloat16* __restrict__ rows_out,
@@ -237,15 +238,15 @@ __global__ void swa_verify_read_batched_kernel(
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   const int64_t q_base = req * queries;
   const int64_t row_base = req * rows_per_req;
-  const int64_t* req_table = table + req * table_columns;
-  const int64_t position = positions[q_base];
+  const TableT* req_table = table + req * table_columns;
+  const int64_t position = static_cast<int64_t>(positions[q_base]);
   CUDA_KERNEL_ASSERT(position >= 0);
 
   const int64_t history_position = position - window + row;
   int64_t physical = 0;
   if (row < window && history_position >= 0) {
     const int64_t block =
-        req_table[(history_position / block_size) % table_columns];
+        static_cast<int64_t>(req_table[(history_position / block_size) % table_columns]);
     const int64_t read_block = block < 0 ? 0 : block;
     CUDA_KERNEL_ASSERT(read_block < physical_blocks);
     physical = read_block * block_size + history_position % block_size;
@@ -317,10 +318,70 @@ __global__ void swa_verify_read_batched_kernel(
   }
 
   if (threadIdx.x == 0) {
-    const int64_t cur_pos = positions[q_base + row];
+    const int64_t cur_pos = static_cast<int64_t>(positions[q_base + row]);
     CUDA_KERNEL_ASSERT(cur_pos == position + row);
-    slots_out[q_base + row] = verify_write_slot(
-        req_table, cur_pos, physical_blocks, block_size, table_columns);
+    const int64_t wblock =
+        static_cast<int64_t>(req_table[(cur_pos / block_size) % table_columns]);
+    int64_t wslot = -1;
+    if (wblock >= 0) {
+      CUDA_KERNEL_ASSERT(wblock < physical_blocks);
+      wslot = wblock * block_size + (cur_pos % block_size);
+    }
+    slots_out[q_base + row] = wslot;
+  }
+}
+
+template <typename TableT, typename PosT>
+__global__ void swa_verify_update_swa_only_batched_kernel(
+    const c10::BFloat16* __restrict__ cache,
+    const c10::BFloat16* __restrict__ current,
+    const TableT* __restrict__ table,
+    const PosT* __restrict__ positions,
+    c10::BFloat16* __restrict__ rows_inout,
+    int64_t physical_blocks,
+    int64_t block_size,
+    int64_t table_columns,
+    int64_t width,
+    int64_t window,
+    int64_t queries,
+    int64_t rows_per_req) {
+  const int64_t req = static_cast<int64_t>(blockIdx.y);
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t q_base = req * queries;
+  const int64_t row_base = req * rows_per_req;
+  const TableT* req_table = table + req * table_columns;
+  const int64_t position = static_cast<int64_t>(positions[q_base]);
+
+  const c10::BFloat16* source = nullptr;
+  if (row < window) {
+    const int64_t history_position = position - window + row;
+    if (history_position >= 0) {
+      const int64_t block =
+          static_cast<int64_t>(req_table[(history_position / block_size) % table_columns]);
+      const int64_t read_block = block < 0 ? 0 : block;
+      CUDA_KERNEL_ASSERT(read_block < physical_blocks);
+      const int64_t physical = read_block * block_size + history_position % block_size;
+      source = cache + physical * width;
+    }
+  } else {
+    source = current + (q_base + (row - window)) * width;
+  }
+
+  c10::BFloat16* dst_row = rows_inout + (row_base + row) * width;
+  if ((width & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(dst_row) | reinterpret_cast<uintptr_t>(source)) & 15u) == 0u) {
+    const int64_t vec_width = width >> 3;
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
+    const uint4* src_vec = reinterpret_cast<const uint4*>(source);
+    const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+    for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+      dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
+    }
+  } else {
+    for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+      dst_row[column] =
+          source == nullptr ? static_cast<c10::BFloat16>(0.0f) : source[column];
+    }
   }
 }
 
@@ -630,6 +691,138 @@ deepseek_v41_swa_decode_read(const torch::Tensor& cache,
       cache, current_kv, table, positions, window, compressed, extra);
 }
 
+
+// Wave 5H-2: Direct paged compressed-key lookup struct & kernel (zero key_read->materialize()!)
+template <typename KeyTableT>
+struct BatchedPagedKeyTables {
+  const KeyTableT* ptrs[kMaxBatchedDecodeReqs];
+  int64_t cols[kMaxBatchedDecodeReqs];
+};
+
+template <typename ExtraT, typename TableT, typename KeyTableT, typename PosT>
+__global__ void swa_verify_read_batched_paged_kernel(
+    const c10::BFloat16* __restrict__ cache,
+    const c10::BFloat16* __restrict__ current,
+    const TableT* __restrict__ table,
+    const PosT* __restrict__ positions,
+    const c10::BFloat16* __restrict__ key_cache,
+    BatchedPagedKeyTables<KeyTableT> key_tables,
+    const ExtraT* __restrict__ extra,
+    c10::BFloat16* __restrict__ rows_out,
+    int32_t* __restrict__ picks_out,
+    int64_t* __restrict__ slots_out,
+    int64_t physical_blocks,
+    int64_t block_size,
+    int64_t table_columns,
+    int64_t key_physical_blocks,
+    int64_t key_block_size,
+    int64_t comp_committed,
+    int64_t width,
+    int64_t window,
+    int64_t extra_columns,
+    int64_t queries,
+    int64_t rows_per_req,
+    int64_t padded_stride) {
+  const int64_t req = static_cast<int64_t>(blockIdx.y);
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t q_base = req * queries;
+  const int64_t row_base = req * rows_per_req;
+  const TableT* req_table = table + req * table_columns;
+  const int64_t position = static_cast<int64_t>(positions[q_base]);
+  CUDA_KERNEL_ASSERT(position >= 0);
+
+  const int64_t history_position = position - window + row;
+  int64_t physical = 0;
+  if (row < window && history_position >= 0) {
+    const int64_t block =
+        static_cast<int64_t>(req_table[(history_position / block_size) % table_columns]);
+    const int64_t read_block = block < 0 ? 0 : block;
+    CUDA_KERNEL_ASSERT(read_block < physical_blocks);
+    physical = read_block * block_size + history_position % block_size;
+  }
+
+  const int64_t compressed_start = window + queries;
+  const ExtraT* req_extra = extra + q_base * extra_columns;
+  const KeyTableT* req_kt = key_tables.ptrs[req];
+  const int64_t kt_cols = key_tables.cols[req];
+
+  const c10::BFloat16* source = nullptr;
+  if (row < window) {
+    if (history_position >= 0) {
+      source = cache + physical * width;
+    }
+  } else if (row < compressed_start) {
+    source = current + (q_base + (row - window)) * width;
+  } else {
+    const int64_t offset = row - compressed_start;
+    const int64_t selected = static_cast<int64_t>(req_extra[offset]);
+    if (selected >= 0 && selected < comp_committed) {
+      const int64_t page_idx = selected / key_block_size;
+      if (page_idx < kt_cols) {
+        const int64_t kblock = static_cast<int64_t>(req_kt[page_idx]);
+        if (kblock >= 0 && kblock < key_physical_blocks) {
+          source = key_cache + (kblock * key_block_size + (selected % key_block_size)) * width;
+        }
+      }
+    }
+  }
+
+  c10::BFloat16* dst_row = rows_out + (row_base + row) * width;
+  if ((width & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(dst_row) |
+        reinterpret_cast<uintptr_t>(source)) &
+       15u) == 0u) {
+    const int64_t vec_width = width >> 3;
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
+    const uint4* src_vec = reinterpret_cast<const uint4*>(source);
+    const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+    for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+      dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
+    }
+  } else {
+    for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+      dst_row[column] =
+          source == nullptr ? static_cast<c10::BFloat16>(0.0f) : source[column];
+    }
+  }
+
+  if (row >= queries) {
+    return;
+  }
+
+  const int64_t stride = window + extra_columns;
+  int32_t* dst_picks = picks_out + (q_base + row) * padded_stride;
+  for (int64_t column = threadIdx.x; column < padded_stride;
+       column += blockDim.x) {
+    int32_t pick = -1;
+    if (column < window) {
+      if (position + row - window + 1 + column >= 0) {
+        pick = static_cast<int32_t>(row_base + row + column + 1);
+      }
+    } else if (column < stride) {
+      const int64_t offset = row * extra_columns + (column - window);
+      const int64_t selected = static_cast<int64_t>(req_extra[offset]);
+      if (selected >= 0 && selected < comp_committed) {
+        pick = static_cast<int32_t>(row_base + compressed_start + offset);
+      }
+    }
+    dst_picks[column] = pick;
+  }
+
+  if (threadIdx.x == 0) {
+    const int64_t cur_pos = static_cast<int64_t>(positions[q_base + row]);
+    CUDA_KERNEL_ASSERT(cur_pos == position + row);
+    const int64_t wblock =
+        static_cast<int64_t>(req_table[(cur_pos / block_size) % table_columns]);
+    int64_t wslot = -1;
+    if (wblock >= 0) {
+      CUDA_KERNEL_ASSERT(wblock < physical_blocks);
+      wslot = wblock * block_size + (cur_pos % block_size);
+    }
+    slots_out[q_base + row] = wslot;
+  }
+}
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 deepseek_v41_swa_verify_read_batched(
     const torch::Tensor& cache,
@@ -667,8 +860,8 @@ deepseek_v41_swa_verify_read_batched(
   CHECK_EQ(has_compressed, extra_batched.has_value());
   torch::DeviceGuard guard(cache.device());
   const torch::Tensor cur = current_kv.contiguous();
-  const torch::Tensor pages = table.to(torch::kInt64).contiguous();
-  const torch::Tensor pos = positions.to(torch::kInt64).contiguous();
+  const torch::Tensor pages = table.contiguous();
+  const torch::Tensor pos = positions.contiguous();
   BatchedCompressedViews views{};
   int64_t extra_columns = 0;
   torch::Tensor extra_contig;
@@ -703,63 +896,23 @@ deepseek_v41_swa_verify_read_batched(
       torch::empty({total_rows, cache.size(2)}, cache.options());
   torch::Tensor picks = torch::empty({cur.size(0), padded_stride},
                                      pages.options().dtype(torch::kInt32));
-  torch::Tensor slots = torch::empty({cur.size(0)}, pages.options());
+  torch::Tensor slots = torch::empty({cur.size(0)}, pages.options().dtype(torch::kInt64));
   const dim3 grid(static_cast<uint32_t>(rows_per_req),
                   static_cast<uint32_t>(num_reqs),
                   1);
-  if (has_compressed) {
-    if (extra_contig.scalar_type() == torch::kInt32) {
-      swa_verify_read_batched_kernel<true, int32_t>
-          <<<grid, 128, 0, current_musa_stream(cache.device())>>>(
-              cache.data_ptr<c10::BFloat16>(),
-              cur.data_ptr<c10::BFloat16>(),
-              pages.data_ptr<int64_t>(),
-              pos.data_ptr<int64_t>(),
-              views,
-              extra_contig.data_ptr<int32_t>(),
-              rows.data_ptr<c10::BFloat16>(),
-              picks.data_ptr<int32_t>(),
-              slots.data_ptr<int64_t>(),
-              cache.size(0),
-              cache.size(1),
-              pages.size(1),
-              cache.size(2),
-              window,
-              extra_columns,
-              queries,
-              rows_per_req,
-              padded_stride);
-    } else {
-      swa_verify_read_batched_kernel<true, int64_t>
-          <<<grid, 128, 0, current_musa_stream(cache.device())>>>(
-              cache.data_ptr<c10::BFloat16>(),
-              cur.data_ptr<c10::BFloat16>(),
-              pages.data_ptr<int64_t>(),
-              pos.data_ptr<int64_t>(),
-              views,
-              extra_contig.data_ptr<int64_t>(),
-              rows.data_ptr<c10::BFloat16>(),
-              picks.data_ptr<int32_t>(),
-              slots.data_ptr<int64_t>(),
-              cache.size(0),
-              cache.size(1),
-              pages.size(1),
-              cache.size(2),
-              window,
-              extra_columns,
-              queries,
-              rows_per_req,
-              padded_stride);
-    }
-  } else {
-    swa_verify_read_batched_kernel<false, int32_t>
+  auto dispatch_tp = [&](auto has_comp_tag, auto extra_tag, auto table_tag, auto pos_tag) {
+    using ExtraT = decltype(extra_tag);
+    using TableT = decltype(table_tag);
+    using PosT = decltype(pos_tag);
+    constexpr bool kHC = decltype(has_comp_tag)::value;
+    swa_verify_read_batched_kernel<kHC, ExtraT, TableT, PosT>
         <<<grid, 128, 0, current_musa_stream(cache.device())>>>(
             cache.data_ptr<c10::BFloat16>(),
             cur.data_ptr<c10::BFloat16>(),
-            pages.data_ptr<int64_t>(),
-            pos.data_ptr<int64_t>(),
+            pages.data_ptr<TableT>(),
+            pos.data_ptr<PosT>(),
             views,
-            nullptr,
+            kHC ? extra_contig.data_ptr<ExtraT>() : nullptr,
             rows.data_ptr<c10::BFloat16>(),
             picks.data_ptr<int32_t>(),
             slots.data_ptr<int64_t>(),
@@ -768,13 +921,205 @@ deepseek_v41_swa_verify_read_batched(
             pages.size(1),
             cache.size(2),
             window,
-            0,
+            kHC ? extra_columns : 0,
             queries,
             rows_per_req,
             padded_stride);
+  };
+  auto dispatch_table_pos = [&](auto has_comp_tag, auto extra_tag) {
+    if (pages.scalar_type() == torch::kInt32) {
+      if (pos.scalar_type() == torch::kInt32) {
+        dispatch_tp(has_comp_tag, extra_tag, int32_t{}, int32_t{});
+      } else {
+        dispatch_tp(has_comp_tag, extra_tag, int32_t{}, int64_t{});
+      }
+    } else {
+      if (pos.scalar_type() == torch::kInt32) {
+        dispatch_tp(has_comp_tag, extra_tag, int64_t{}, int32_t{});
+      } else {
+        dispatch_tp(has_comp_tag, extra_tag, int64_t{}, int64_t{});
+      }
+    }
+  };
+  if (has_compressed) {
+    if (extra_contig.scalar_type() == torch::kInt32) {
+      dispatch_table_pos(std::true_type{}, int32_t{});
+    } else {
+      dispatch_table_pos(std::true_type{}, int64_t{});
+    }
+  } else {
+    dispatch_table_pos(std::false_type{}, int32_t{});
   }
-  check_musa_kernel_launch("V4.1 batched causal verify SWA read and picks");
+  check_musa_kernel_launch("V4.1 batched verify fused SWA read and picks");
   return {rows, picks, slots};
+}
+
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_swa_verify_read_batched_paged(
+    const torch::Tensor& cache,
+    const torch::Tensor& current_kv,
+    const torch::Tensor& table,
+    const torch::Tensor& positions,
+    int64_t window,
+    const torch::Tensor& key_cache,
+    const std::vector<torch::Tensor>& key_tables,
+    int64_t comp_committed,
+    const torch::Tensor& extra_batched) {
+  CHECK(cache.defined() && current_kv.defined() && table.defined() &&
+        positions.defined() && key_cache.defined() && extra_batched.defined());
+  CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(key_cache.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(key_cache.dim(), 3);
+  CHECK_EQ(key_cache.size(2), cache.size(2));
+  const int64_t num_reqs = table.size(0);
+  CHECK_GT(num_reqs, 0);
+  CHECK_LE(num_reqs, kMaxBatchedDecodeReqs);
+  CHECK_EQ(static_cast<int64_t>(key_tables.size()), num_reqs);
+  const int64_t queries = current_kv.size(0) / num_reqs;
+  CHECK_GT(queries, 0);
+  CHECK_LE(queries, 6);
+  torch::DeviceGuard guard(cache.device());
+  const torch::Tensor cur = current_kv.contiguous();
+  const torch::Tensor pages = table.contiguous();
+  const torch::Tensor pos = positions.contiguous();
+  const torch::Tensor extra_c = extra_batched.contiguous();
+  const int64_t extra_columns = extra_c.size(1);
+  const auto kt_dtype = key_tables[0].scalar_type();
+  CHECK(kt_dtype == torch::kInt32 || kt_dtype == torch::kInt64);
+  std::vector<torch::Tensor> kt_keep;
+  kt_keep.reserve(num_reqs);
+  for (int64_t r = 0; r < num_reqs; ++r) {
+    CHECK_EQ(key_tables[r].scalar_type(), kt_dtype);
+    kt_keep.push_back(key_tables[r].contiguous());
+  }
+  const int64_t rows_per_req = window + queries + queries * extra_columns;
+  const int64_t total_rows = num_reqs * rows_per_req;
+  const int64_t stride = window + extra_columns;
+  const int64_t padded_stride = ((stride + 63) / 64) * 64;
+  torch::Tensor rows =
+      torch::empty({total_rows, cache.size(2)}, cache.options());
+  torch::Tensor picks =
+      torch::empty({cur.size(0), padded_stride}, pages.options().dtype(torch::kInt32));
+  torch::Tensor slots =
+      torch::empty({cur.size(0)}, pages.options().dtype(torch::kInt64));
+  const dim3 grid(static_cast<uint32_t>(rows_per_req),
+                  static_cast<uint32_t>(num_reqs),
+                  1);
+  auto launch = [&](auto extra_tag, auto table_tag, auto kt_tag, auto pos_tag) {
+    using ExtraT = decltype(extra_tag);
+    using TableT = decltype(table_tag);
+    using KeyTableT = decltype(kt_tag);
+    using PosT = decltype(pos_tag);
+    BatchedPagedKeyTables<KeyTableT> kts{};
+    for (int64_t r = 0; r < num_reqs; ++r) {
+      kts.ptrs[r] = kt_keep[r].data_ptr<KeyTableT>();
+      kts.cols[r] = kt_keep[r].numel();
+    }
+    swa_verify_read_batched_paged_kernel<ExtraT, TableT, KeyTableT, PosT>
+        <<<grid, 128, 0, current_musa_stream(cache.device())>>>(
+            cache.data_ptr<c10::BFloat16>(),
+            cur.data_ptr<c10::BFloat16>(),
+            pages.data_ptr<TableT>(),
+            pos.data_ptr<PosT>(),
+            key_cache.data_ptr<c10::BFloat16>(),
+            kts,
+            extra_c.data_ptr<ExtraT>(),
+            rows.data_ptr<c10::BFloat16>(),
+            picks.data_ptr<int32_t>(),
+            slots.data_ptr<int64_t>(),
+            cache.size(0),
+            cache.size(1),
+            pages.size(1),
+            key_cache.size(0),
+            key_cache.size(1),
+            comp_committed,
+            cache.size(2),
+            window,
+            extra_columns,
+            queries,
+            rows_per_req,
+            padded_stride);
+  };
+  auto disp_pos = [&](auto e_tag, auto t_tag, auto k_tag) {
+    if (pos.scalar_type() == torch::kInt32) {
+      launch(e_tag, t_tag, k_tag, int32_t{});
+    } else {
+      launch(e_tag, t_tag, k_tag, int64_t{});
+    }
+  };
+  auto disp_kt = [&](auto e_tag, auto t_tag) {
+    if (kt_dtype == torch::kInt32) {
+      disp_pos(e_tag, t_tag, int32_t{});
+    } else {
+      disp_pos(e_tag, t_tag, int64_t{});
+    }
+  };
+  auto disp_tab = [&](auto e_tag) {
+    if (pages.scalar_type() == torch::kInt32) {
+      disp_kt(e_tag, int32_t{});
+    } else {
+      disp_kt(e_tag, int64_t{});
+    }
+  };
+  if (extra_c.scalar_type() == torch::kInt32) {
+    disp_tab(int32_t{});
+  } else {
+    disp_tab(int64_t{});
+  }
+  check_musa_kernel_launch("V4.1 causal verify batched paged SWA read");
+  return {rows, picks, slots};
+}
+
+void deepseek_v41_swa_verify_update_swa_only_batched(
+    const torch::Tensor& cache,
+    const torch::Tensor& current_kv,
+    const torch::Tensor& table,
+    const torch::Tensor& positions,
+    int64_t window,
+    int64_t rows_per_req,
+    torch::Tensor& rows_inout) {
+  const int64_t num_reqs = table.size(0);
+  const int64_t queries = current_kv.size(0) / num_reqs;
+  torch::DeviceGuard guard(cache.device());
+  const torch::Tensor cur = current_kv.contiguous();
+  const torch::Tensor pages = table.contiguous();
+  const torch::Tensor pos = positions.contiguous();
+  const dim3 grid(static_cast<uint32_t>(window + queries),
+                  static_cast<uint32_t>(num_reqs),
+                  1);
+  auto launch = [&](auto table_tag, auto pos_tag) {
+    using TableT = decltype(table_tag);
+    using PosT = decltype(pos_tag);
+    swa_verify_update_swa_only_batched_kernel<TableT, PosT>
+        <<<grid, 128, 0, current_musa_stream(cache.device())>>>(
+            cache.data_ptr<c10::BFloat16>(),
+            cur.data_ptr<c10::BFloat16>(),
+            pages.data_ptr<TableT>(),
+            pos.data_ptr<PosT>(),
+            rows_inout.data_ptr<c10::BFloat16>(),
+            cache.size(0),
+            cache.size(1),
+            pages.size(1),
+            cache.size(2),
+            window,
+            queries,
+            rows_per_req);
+  };
+  if (pages.scalar_type() == torch::kInt32) {
+    if (pos.scalar_type() == torch::kInt32) {
+      launch(int32_t{}, int32_t{});
+    } else {
+      launch(int32_t{}, int64_t{});
+    }
+  } else {
+    if (pos.scalar_type() == torch::kInt32) {
+      launch(int64_t{}, int32_t{});
+    } else {
+      launch(int64_t{}, int64_t{});
+    }
+  }
+  check_musa_kernel_launch("V4.1 batched verify SWA-only update");
 }
 
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_draft_read_batched(
@@ -852,7 +1197,7 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
   CHECK_EQ(positions.scalar_type(), torch::kInt64);
   CHECK_EQ(positions.device().type(), torch::kPrivateUse1);
   CHECK_GT(positions.numel(), 0);
-  CHECK_LE(positions.numel(), 16384);
+  CHECK_LE(positions.numel(), 65536);
   CHECK_GE(previous, floor);
   CHECK_GE(floor, 0);
   CHECK_GT(window, 0);

@@ -25,7 +25,11 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model_context.h"
+#include <memory>
+#include <optional>
+#include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
+#include "core/platform/musa_graph_handle.h"
 
 namespace xllm::layer {
 
@@ -75,8 +79,18 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
       const torch::Tensor& v,
       const std::vector<int64_t>& lengths) const;
 
+  struct VitGraphEntry {
+    torch::Tensor static_patches;
+    torch::Tensor static_out;
+    std::unique_ptr<MusaGraphHandle> graph;
+  };
+  torch::Tensor vision_forward_batch_impl(
+      const torch::Tensor& patches,
+      const std::vector<std::pair<int64_t, int64_t>>& grids) const;
+
   ModelArgs args_;
   torch::TensorOptions options_;
+  ProcessGroup* tp_group_ = nullptr;
   std::unordered_map<std::string, torch::Tensor> weights_;
   std::unordered_set<std::string> loaded_;
 
@@ -85,6 +99,11 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
   mutable std::unordered_map<uint64_t, std::pair<torch::Tensor, torch::Tensor>>
       rope_cache_;
   mutable std::unordered_map<uint64_t, torch::Tensor> interleave_cache_;
+  mutable std::mutex vit_graph_mutex_;
+  mutable std::unordered_map<uint64_t, std::unique_ptr<VitGraphEntry>>
+      vit_graph_cache_;
+  mutable std::optional<c10::musa::MUSAStream> vit_capture_stream_;
+  mutable std::optional<at::musa::MempoolId_t> vit_graph_pool_;
 };
 TORCH_MODULE(DeepseekV41Vision);
 

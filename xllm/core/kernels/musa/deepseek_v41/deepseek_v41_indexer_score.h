@@ -12,13 +12,15 @@ SPDX-License-Identifier: Apache-2.0
 
 namespace xllm::kernel::musa {
 
+// Wave 5D-6 (Claude R28): optional precomputed visible_prepared skips per-call floor_divide+clamp+cast!
 torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
                                          const torch::Tensor& keys,
                                          const torch::Tensor& weights,
                                          const torch::Tensor& positions,
                                          int64_t committed,
                                          int64_t ratio,
-                                         const std::string& aot_directory);
+                                         const std::string& aot_directory,
+                                         const torch::Tensor& visible_prepared = {});
 
 // Single-launch batched decode indexer scorer across B (1..8) requests with
 // per_req_q (1..6) queries each. Reuses each 128-key HBM load across all

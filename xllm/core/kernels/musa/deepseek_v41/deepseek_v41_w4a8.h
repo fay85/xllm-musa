@@ -121,11 +121,99 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     double activation_scale,
     double limit,
     const std::string& directory,
-    bool output_bf16 = false);
+    bool output_bf16 = false,
+    int64_t token_parity = -1);
+
+// W4-A: Count global expert histogram [num_experts] int32 on GPU.
+torch::Tensor deepseek_v41_count_global_experts(const torch::Tensor& ids,
+                                                int64_t num_experts);
+
+// W4-A: Local ragged prefill experts with 48-bit skip_mask (skips experts
+// offloaded to the 8-way broadcast-split pass; retains m256 alignment).
+torch::Tensor deepseek_v41_prefill_ragged_experts_masked(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    bool output_bf16,
+    uint64_t skip_mask,
+    int64_t known_total = -1);
+
+// W4-A: Broadcast-split ragged prefill experts for K hot experts using
+// expert_map [384] -> [0..K-1] or -1, strided token filter (tok % 8 == token_rem),
+// accumulating directly in-place into BF16 output [N, H].
+void deepseek_v41_prefill_ragged_experts_mapped_add(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    const torch::Tensor& expert_map,
+    int64_t token_rem,
+    int64_t alignment,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    torch::Tensor& output_bf16,
+    int64_t known_total = -1);
+
+// W4.3: Combined [2, num_experts] int32 counts:
+// row 0 = global route count per expert, row 1 = count where (tok & 7) == token_rem.
+torch::Tensor deepseek_v41_count_global_and_rem_experts(const torch::Tensor& ids,
+                                                        int64_t token_rem,
+                                                        int64_t num_experts);
+
+// W4.3: Single-pass unified m256 ragged prefill across [48 local + hot cache] experts.
+// expert_map[g]: -1 => skip; bit 30 (0x40000000) set => only process (tok & 7) == token_rem;
+// lower 30 bits => slot index in [0, gate_up.size(0)).
+// known_total >= 0 skips the .item() D2H sync completely!
+torch::Tensor deepseek_v41_prefill_ragged_experts_unified(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    const torch::Tensor& expert_map,
+    int64_t token_rem,
+    int64_t alignment,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    bool output_bf16,
+    int64_t known_total);
 
 // Bitwise-exact in-place BF16 + BF16 -> BF16 with FP32 register accumulation:
 // dst[i] = bf16(float(dst[i]) + float(addend[i])).
 void deepseek_v41_bf16_add_fp32_inplace(torch::Tensor& dst,
                                         const torch::Tensor& addend);
+
+// Wave 5K-2: Custom persistent pure-MUSA INT4 W4A8 decode kernel (M <= 24, 0 padding, 100% MUSA-Graph safe!)
+torch::Tensor deepseek_v41_w4a8_decode_fast_int4(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_up_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first_expert,
+    double gate_up_input_scale,
+    double down_input_scale,
+    double limit,
+    bool output_bf16);
 
 }  // namespace xllm::kernel::musa

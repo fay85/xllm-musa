@@ -82,6 +82,11 @@ class LLMWorkerImpl : public WorkerImpl {
     return model_->dspark_markov_bias(previous_token_ids);
   }
 
+  torch::Tensor dspark_sample_greedy_block(const torch::Tensor& base_logits,
+                                           const torch::Tensor& anchor_token_ids) {
+    return model_->dspark_sample_greedy_block(base_logits, anchor_token_ids);
+  }
+
   torch::Tensor dspark_confidence_probs(const torch::Tensor& hidden_all,
                                         const torch::Tensor& prev_matrix) {
     return model_->dspark_confidence_probs(hidden_all, prev_matrix);

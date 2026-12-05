@@ -156,7 +156,35 @@ class AuxHiddenCapture final {
     return output;
   }
 
+  AuxHiddenCapture make_scratch(int64_t max_rows) const {
+    AuxHiddenCapture out;
+    out.layers_to_capture_ = layers_to_capture_;
+    if (enabled() && buffer_.defined()) {
+      out.buffer_ = torch::empty({max_rows, buffer_.size(1)}, buffer_.options());
+    }
+    return out;
+  }
+
+  void merge_tail_window(const AuxHiddenCapture& head,
+                         int64_t head_skip,
+                         int64_t head_keep,
+                         const AuxHiddenCapture& tail,
+                         int64_t tail_keep) {
+    if (!enabled() || !buffer_.defined()) {
+      return;
+    }
+    if (head_keep > 0) {
+      buffer_.slice(0, 0, head_keep)
+          .copy_(head.buffer_.slice(0, head_skip, head_skip + head_keep));
+    }
+    if (tail_keep > 0) {
+      buffer_.slice(0, head_keep, head_keep + tail_keep)
+          .copy_(tail.buffer_.slice(0, 0, tail_keep));
+    }
+  }
+
  private:
+  AuxHiddenCapture() = default;
   // Layer ids to capture; non-empty iff capture is enabled.
   std::vector<int32_t> layers_to_capture_;
   torch::Tensor buffer_;

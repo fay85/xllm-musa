@@ -22,7 +22,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_pair_pool.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -39,10 +41,12 @@ class DeepseekV41Compressor final {
                         int64_t ratio,
                         int64_t swa_block_size,
                         double epsilon,
-                        bool fused_pair_pool = false)
+                        bool fused_pair_pool = false,
+                        torch::Tensor kv_gate_cat = {})
       : kv_weight_(std::move(kv_weight)),
         norm_weight_(std::move(norm_weight)),
         gate_weight_(std::move(gate_weight)),
+        kv_gate_cat_(std::move(kv_gate_cat)),
         kv_state_(std::move(kv_state)),
         score_state_(std::move(score_state)),
         ratio_(ratio),
@@ -89,6 +93,22 @@ class DeepseekV41Compressor final {
       const torch::Tensor& input) const {
     if (ratio_ == 1) {
       return {torch::linear(input, kv_weight_), torch::Tensor{}};
+    }
+    static const bool cat_comp =
+        util::get_bool_env("XLLM_DSV41_W5R_CAT_COMPRESSOR", false);
+    if (cat_comp && kv_gate_cat_.defined()) {
+      const torch::Tensor input_fp32 = input.to(torch::kFloat32);
+      const torch::Tensor fused = torch::linear(input_fp32, kv_gate_cat_);
+      const int64_t ch = kv_weight_.size(0);
+      return {fused.narrow(1, 0, ch).contiguous(),
+              fused.narrow(1, ch, ch).contiguous()};
+    }
+    static const bool fused_comp =
+        util::get_bool_env("XLLM_DSV41_FUSED_COMPRESSOR_PROJ", true);
+    if (fused_comp && input.size(0) > 0 && input.size(0) <= 6 &&
+        input.scalar_type() == torch::kBFloat16 && (input.size(1) % 4) == 0) {
+      return kernel::musa::v13_compressor_kv_gate_fp32(
+          input, kv_weight_, gate_weight_.value());
     }
     const torch::Tensor input_fp32 = input.to(torch::kFloat32);
     return {torch::linear(input_fp32, kv_weight_),
@@ -364,6 +384,7 @@ class DeepseekV41Compressor final {
   torch::Tensor kv_weight_;
   torch::Tensor norm_weight_;
   std::optional<torch::Tensor> gate_weight_;
+  torch::Tensor kv_gate_cat_;
   std::optional<torch::Tensor> kv_state_;
   std::optional<torch::Tensor> score_state_;
   int64_t ratio_;

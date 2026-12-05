@@ -25,6 +25,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_score.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_topk.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/feed_forward.h"
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
@@ -68,6 +69,12 @@ class DeepseekV41Indexer final {
       CHECK_EQ(weights_[3].dim(), 1);
       CHECK_EQ(weights_[3].size(0), head_dim_);
     }
+    // Wave 5C-OPT3: Pre-scale weights_[1] by (head_dim * heads)^(-0.5) to eliminate mul_scalar kernel!
+    const double hw_scale = std::pow(static_cast<double>(head_dim_), -0.5) *
+                            std::pow(static_cast<double>(heads_), -0.5);
+    scaled_head_weights_ = (weights_[1].to(torch::kFloat32) * hw_scale)
+                               .to(weights_[1].scalar_type())
+                               .contiguous();
   }
 
   std::tuple<torch::Tensor, torch::Tensor> prepare_query(
@@ -79,14 +86,20 @@ class DeepseekV41Indexer final {
     check_input(qr, weights_[0].size(1));
     CHECK_EQ(hidden.size(0), qr.size(0));
     torch::DeviceGuard guard(hidden.device());
+    static const bool skip_qdq_decode =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
     const torch::Tensor query =
-        query_.forward(qr).view({qr.size(0), heads_, head_dim_});
-    // Multiplication is in BF16, matching weights_proj(x) * scale, before
-    // conversion to FP32 in scoring. Do not move it after the head reduction.
+        (skip_qdq_decode && qr.size(0) <= 96
+             ? torch::linear(qr, weights_[0])
+             : query_.forward(qr))
+            .view({qr.size(0), heads_, head_dim_});
+    static const bool w5q_idx_hw =
+        util::get_bool_env("XLLM_DSV41_W5Q_FAST_IDX_HW", true);
     const torch::Tensor head_weights =
-        torch::linear(hidden, weights_[1]) *
-        (std::pow(static_cast<double>(head_dim_), -0.5) *
-         std::pow(static_cast<double>(heads_), -0.5));
+        (w5q_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 6 &&
+         hidden.scalar_type() == torch::kBFloat16 && (hidden.size(1) % 8) == 0)
+            ? kernel::musa::v13_w5p_bf16_gemv_f32(hidden, scaled_head_weights_)
+            : torch::linear(hidden, scaled_head_weights_);
     return {rope_quantize(query, positions, table), head_weights};
   }
 
@@ -96,7 +109,15 @@ class DeepseekV41Indexer final {
     CHECK_EQ(weights_.size(), 4) << "Reindex layer does not own index K";
     check_input(latent, weights_[2].size(1));
     torch::DeviceGuard guard(latent.device());
-    const torch::Tensor projected = torch::linear(latent, weights_[2]);
+    static const bool w5s_idx_key =
+        util::get_bool_env("XLLM_DSV41_W5S_FAST_IDX_KEY", true);
+    static const bool w5p_gemv =
+        util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
+    const torch::Tensor projected =
+        ((w5s_idx_key || w5p_gemv) && latent.size(0) > 0 && latent.size(0) <= 6 &&
+         latent.scalar_type() == torch::kBFloat16 && (latent.size(1) % 8) == 0)
+            ? kernel::musa::v13_w5p_bf16_gemv_f32(latent, weights_[2])
+            : torch::linear(latent, weights_[2]);
     const torch::Tensor normalized =
         deepseek_v41_rms_norm(projected, weights_[3], epsilon_);
     return rope_quantize(normalized, positions, table);
@@ -126,7 +147,8 @@ class DeepseekV41Indexer final {
                       const torch::Tensor& head_weights,
                       const torch::Tensor& positions,
                       int64_t committed,
-                      int64_t ratio) const {
+                      int64_t ratio,
+                      const torch::Tensor& visible_prepared = {}) const {
     CHECK(query.defined() && keys.defined() && head_weights.defined());
     CHECK_EQ(query.device(), weights_[0].device());
     CHECK_EQ(keys.device(), query.device());
@@ -152,7 +174,8 @@ class DeepseekV41Indexer final {
                                                       positions,
                                                       committed,
                                                       ratio,
-                                                      score_aot_directory_);
+                                                      score_aot_directory_,
+                                                      visible_prepared);
     }
     const int64_t num_queries = query.size(0);
     const int64_t width = keys.size(0);
@@ -235,10 +258,11 @@ class DeepseekV41Indexer final {
   // Returns zero-based compressed row IDs. The paged attention component
   // applies its own window offset. Stable ties preserve chunk invariance.
   torch::Tensor select(const torch::Tensor& scores,
-                       const torch::Tensor& visible,
+                       const torch::Tensor& visible_in,
                        int64_t topk,
-                       const std::optional<torch::Tensor>& candidates) const {
-    check_scores(scores, visible);
+                       const std::optional<torch::Tensor>& candidates,
+                       int64_t pos_ratio = 0) const {
+    check_scores(scores, visible_in);
     CHECK_GT(topk, 0);
     torch::DeviceGuard guard(scores.device());
     static const bool enable_native_radix_topk =
@@ -248,8 +272,10 @@ class DeepseekV41Indexer final {
                            << " width=" << scores.size(1) << " topk=" << topk
                            << " has_cand=" << candidates.has_value();
       return kernel::musa::deepseek_v41_indexer_select_native(
-          scores, visible, topk, candidates);
+          scores, visible_in, topk, candidates, pos_ratio);
     }
+    const torch::Tensor visible =
+        pos_ratio > 0 ? torch::floor_divide(visible_in + 1, pos_ratio) : visible_in;
     if (!score_aot_directory_.empty() && scores.size(1) > 0 &&
         scores.size(1) <= max_select_width_) {
       return kernel::musa::deepseek_v41_indexer_select(
@@ -296,10 +322,11 @@ class DeepseekV41Indexer final {
   }
 
   torch::Tensor candidates(const torch::Tensor& scores,
-                           const torch::Tensor& visible,
+                           const torch::Tensor& visible_in,
                            int64_t topk_blocks,
-                           int64_t block_size) const {
-    check_scores(scores, visible);
+                           int64_t block_size,
+                           int64_t pos_ratio = 0) const {
+    check_scores(scores, visible_in);
     CHECK_GT(topk_blocks, 0);
     CHECK_GT(block_size, 0);
     torch::DeviceGuard guard(scores.device());
@@ -310,14 +337,16 @@ class DeepseekV41Indexer final {
     static const bool enable_native_candidates =
         util::get_bool_env("XLLM_DSV41_NATIVE_CANDIDATES", true);
     if (enable_native_candidates &&
-        (width + block_size - 1) / block_size <= 4096) {
+        (width + block_size - 1) / block_size <= 6144) {
       LOG_FIRST_N(INFO, 2) << "V41_NATIVE_CANDIDATES queries=" << scores.size(0)
                            << " width=" << width
                            << " topk_blocks=" << topk_blocks
                            << " block_size=" << block_size;
       return kernel::musa::deepseek_v41_indexer_candidates_native(
-          scores, visible, topk_blocks, block_size);
+          scores, visible_in, topk_blocks, block_size, pos_ratio);
     }
+    const torch::Tensor visible =
+        pos_ratio > 0 ? torch::floor_divide(visible_in + 1, pos_ratio) : visible_in;
     const int64_t padding = (block_size - width % block_size) % block_size;
     const torch::Tensor padded =
         torch::cat({scores,
@@ -421,6 +450,7 @@ class DeepseekV41Indexer final {
   double epsilon_;
   std::string score_aot_directory_;
   int64_t max_select_width_ = 8192;
+  torch::Tensor scaled_head_weights_;
 };
 
 }  // namespace xllm::layer

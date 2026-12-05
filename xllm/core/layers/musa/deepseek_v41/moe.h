@@ -20,6 +20,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,10 +30,12 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <vector>
 
 #include "torch_musa/csrc/core/MUSAStream.h"
+#include "torch_musa/csrc/core/MUSACachingAllocator.h"
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/layers/common/dp_utils.h"
 #include "core/layers/musa/deepseek_v41/deep_ep_ll_runtime.h"
 #include "core/layers/musa/deepseek_v41/dp_context.h"
@@ -70,6 +73,11 @@ struct DeepseekV41MoeConfig {
   bool prefill_parallel_swiglu = false;
   bool prefill_shared_row_partition = false;
   int64_t first_expert = 0;
+  int64_t layer_index = -1;
+  bool buddy_prefill = false;
+  int64_t buddy_first_expert = 0;
+  int64_t buddy_parity = -1;
+  int64_t own_expert_offset = 0;
   int64_t topk = 6;
   int64_t image_token_id = 129264;
   bool normalize = true;
@@ -99,6 +107,21 @@ struct DeepseekV41MoeWeights {
 // once even when their local expert list is empty. No Python forward call.
 // Large-M retains the current eager segment-metadata D2H boundary, NOT a
 // grouped-MegaMoE implementation; all projection/activation math stays GPU.
+
+// Wave 5G-1: Optional fused AR/RS + Add(shared_out) + mHC Post-Combine + Pre-Mix + RMSNorm tail
+struct DeepseekV41FusedMhcTail {
+  const torch::Tensor* residual = nullptr;
+  const torch::Tensor* h_post = nullptr;
+  const torch::Tensor* h_comb = nullptr;
+  const torch::Tensor* h_pre = nullptr;
+  const torch::Tensor* norm_w = nullptr;  // nullptr -> post-combine only!
+  double eps = 1e-6;
+  std::function<void()> before_ar_join;
+  torch::Tensor res1_out;
+  torch::Tensor norm_out;
+  bool applied = false;
+};
+
 class DeepseekV41Moe final {
  public:
   DeepseekV41Moe(DeepseekV41MoeConfig config,
@@ -128,20 +151,98 @@ class DeepseekV41Moe final {
     CHECK_GE(config_.first_expert, 0);
     CHECK(weights_.gate.defined());
     CHECK_EQ(weights_.gate.dim(), 2);
-    if (config_.shared_expert_tp_reduce && config_.verify_custom_allreduce &&
-        config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
-        util::get_bool_env("XLLM_DSV41_VERIFY_SHARED_EXPERT_OVERLAP", false)) {
+    if (!config_.shared_expert_tp_reduce && ep_group_ != nullptr &&
+        ep_group_->world_size() == 8 &&
+        util::get_bool_env("XLLM_DSV41_DECODE_SHARED_TP8", true)) {
+      const int64_t rank = ep_group_->rank();
+      const int64_t inter = weights_.shared[0].size(0);
+      if (inter % (8 * 32) == 0) {
+        const int64_t local_inter = inter / 8;
+        const auto deq = [](const torch::Tensor& w, const torch::Tensor& s) {
+          if (w.scalar_type() == torch::kBFloat16) return w.contiguous();
+          const int64_t n = w.size(0), k = w.size(1);
+          return (w.to(torch::kFloat32).view({n / 32, 32, k / 32, 32}) *
+                  s.view({n / 32, 1, k / 32, 1}))
+              .view({n, k})
+              .to(torch::kBFloat16)
+              .contiguous();
+        };
+        const bool has_s = weights_.shared_fp8_scales.size() == 3;
+        const torch::Tensor w1 = deq(
+            weights_.shared[0].narrow(0, rank * local_inter, local_inter).contiguous(),
+            has_s ? weights_.shared_fp8_scales[0]
+                        .narrow(0, rank * (local_inter / 32), local_inter / 32)
+                        .contiguous()
+                  : torch::Tensor{});
+        const torch::Tensor w3 = deq(
+            weights_.shared[1].narrow(0, rank * local_inter, local_inter).contiguous(),
+            has_s ? weights_.shared_fp8_scales[1]
+                        .narrow(0, rank * (local_inter / 32), local_inter / 32)
+                        .contiguous()
+                  : torch::Tensor{});
+        shared_w13_tp8_bf16_ = torch::cat({w1, w3}, 0).contiguous();
+        shared_w2_tp8_bf16_ = deq(
+            weights_.shared[2].narrow(1, rank * local_inter, local_inter).contiguous(),
+            has_s ? weights_.shared_fp8_scales[2]
+                        .narrow(1, rank * (local_inter / 32), local_inter / 32)
+                        .contiguous()
+                  : torch::Tensor{});
+        // Wave 5T-1: Retain TP8 FP8 weights + padded W2 for ZERO-muBLAS TCU shared overlap!
+        if (has_s && weights_.shared[0].scalar_type() == torch::kFloat8_e4m3fn &&
+            weights_.shared[1].scalar_type() == torch::kFloat8_e4m3fn &&
+            weights_.shared[2].scalar_type() == torch::kFloat8_e4m3fn) {
+          torch::Tensor w1_fp8 = weights_.shared[0].narrow(0, rank * local_inter, local_inter).contiguous();
+          torch::Tensor w3_fp8 = weights_.shared[1].narrow(0, rank * local_inter, local_inter).contiguous();
+          torch::Tensor s1_fp8 = weights_.shared_fp8_scales[0].narrow(0, rank * (local_inter / 32), local_inter / 32).to(torch::kFloat32).contiguous();
+          torch::Tensor s3_fp8 = weights_.shared_fp8_scales[1].narrow(0, rank * (local_inter / 32), local_inter / 32).to(torch::kFloat32).contiguous();
+          shared_w13_tp8_fp8_ = torch::cat({w1_fp8, w3_fp8}, 0).contiguous();
+          shared_w13_tp8_scale_ = torch::cat({s1_fp8, s3_fp8}, 0).contiguous();
+          torch::Tensor w2_fp8 = weights_.shared[2].narrow(1, rank * local_inter, local_inter).contiguous();
+          torch::Tensor s2_fp8 = weights_.shared_fp8_scales[2].narrow(1, rank * (local_inter / 32), local_inter / 32).to(torch::kFloat32).contiguous();
+          const int64_t pad_k = ((local_inter + 127) / 128) * 128;
+          if (pad_k == local_inter) {
+            shared_w2_tp8_fp8_pad_ = w2_fp8;
+            shared_w2_tp8_scale_pad_ = s2_fp8;
+          } else {
+            shared_w2_tp8_fp8_pad_ = torch::zeros({w2_fp8.size(0), pad_k}, w2_fp8.options());
+            shared_w2_tp8_fp8_pad_.narrow(1, 0, local_inter).copy_(w2_fp8);
+            shared_w2_tp8_scale_pad_ = torch::zeros({s2_fp8.size(0), pad_k / 32}, s2_fp8.options());
+            shared_w2_tp8_scale_pad_.narrow(1, 0, local_inter / 32).copy_(s2_fp8);
+          }
+          decode_shared_tp8_fp8_ready_ = true;
+        }
+        decode_shared_tp8_ready_ = true;
+        LOG_FIRST_N(INFO, 2) << "V41_DECODE_SHARED_TP8_ACTIVE local_inter="
+                             << local_inter;
+      }
+    }
+    // Wave 5B-4: construct verify_shared_overlap_ whenever decode_shared_tp8_ready_ is active!
+    // Wave 5C-OPT8c: Default OFF (side_ stream concurrent muBLAS inside MUSA Graph is unsafe).
+    const bool enable_tp8_shared_overlap =
+        decode_shared_tp8_ready_ &&
+        util::get_bool_env("XLLM_DSV41_DECODE_SHARED_TP8_OVERLAP", false);
+    const bool enable_legacy_shared_overlap =
+        config_.shared_expert_tp_reduce && config_.verify_custom_allreduce &&
+        util::get_bool_env("XLLM_DSV41_VERIFY_SHARED_EXPERT_OVERLAP", false);
+    if ((enable_tp8_shared_overlap || enable_legacy_shared_overlap) &&
+        config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
       verify_shared_overlap_ =
           std::make_unique<DeepseekV41VerifyOverlap>(weights_.gate.device());
     }
     CHECK_EQ(weights_.expert[0].dim(), 3);
     const int64_t count = weights_.expert[0].size(0);
     CHECK_GT(count, 0);
-    CHECK_LE(config_.first_expert + count, weights_.gate.size(0));
+    CHECK_LE((config_.buddy_prefill ? config_.buddy_first_expert : config_.first_expert) + count, weights_.gate.size(0));
+    const int64_t own_count =
+        ep_group_ == nullptr ? weights_.gate.size(0)
+                             : weights_.gate.size(0) / ep_group_->world_size();
     if (ep_group_ == nullptr) {
       CHECK_EQ(config_.first_expert, 0);
       CHECK_EQ(count, weights_.gate.size(0))
           << "A partial expert slice requires its native EP process group";
+    } else if (config_.buddy_prefill) {
+      CHECK_EQ(count, own_count * 2);
+      CHECK_EQ(config_.first_expert, own_count * ep_group_->rank());
     } else {
       CHECK_EQ(count * ep_group_->world_size(), weights_.gate.size(0));
       CHECK_EQ(config_.first_expert, count * ep_group_->rank());
@@ -181,11 +282,23 @@ class DeepseekV41Moe final {
       common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
     }
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
+      const torch::Tensor own_gu = config_.buddy_prefill
+          ? weights_.expert[0].narrow(0, config_.own_expert_offset, own_count)
+          : weights_.expert[0];
+      const torch::Tensor own_gus = config_.buddy_prefill
+          ? weights_.scale[0].narrow(0, config_.own_expert_offset, own_count)
+          : weights_.scale[0];
+      const torch::Tensor own_dn = config_.buddy_prefill
+          ? weights_.expert[1].narrow(0, config_.own_expert_offset, own_count)
+          : weights_.expert[1];
+      const torch::Tensor own_dns = config_.buddy_prefill
+          ? weights_.scale[1].narrow(0, config_.own_expert_offset, own_count)
+          : weights_.scale[1];
       w4a8_ = std::make_unique<DeepseekV41W4A8Experts>(
-          weights_.expert[0],
-          weights_.scale[0],
-          weights_.expert[1],
-          weights_.scale[1],
+          own_gu,
+          own_gus,
+          own_dn,
+          own_dns,
           config_.first_expert,
           config_.limit,
           config_.w4a8_so_path,
@@ -194,6 +307,47 @@ class DeepseekV41Moe final {
           config_.w4a8_valid_prefix_swiglu,
           config_.prefill_valid_prefix_swiglu,
           config_.prefill_parallel_swiglu);
+      if (config_.buddy_prefill) {
+        w4a8_->set_buddy_prefill(weights_.expert[0],
+                                 weights_.scale[0],
+                                 weights_.expert[1],
+                                 weights_.scale[1],
+                                 config_.buddy_first_expert,
+                                 config_.buddy_parity);
+      }
+      // Drop duplicate references in weights_ BEFORE init_hot_slots so the old
+      // 48-expert tensors are freed immediately (0 GB leak, 100% decode-graph-safe!).
+      weights_.expert[0] = torch::Tensor();
+      weights_.expert[1] = torch::Tensor();
+      weights_.scale[0] = torch::Tensor();
+      weights_.scale[1] = torch::Tensor();
+      if (!config_.buddy_prefill && config_.layer_index >= 0 &&
+          config_.layer_index < 21 && ep_group_ != nullptr &&
+          ep_group_->world_size() == 8 &&
+          !config_.prefill_ragged_provider.empty() &&
+          w4a8_->local_expert_count() == 48 &&
+          util::get_bool_env("XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE", true)) {
+        static const int64_t kCacheSlots = []() {
+          const char* p = std::getenv("XLLM_DSV41_EP_BALANCE_CACHE_SLOTS");
+          int64_t v = (p && p[0]) ? std::stoll(p) : int64_t{20};
+          return std::max<int64_t>(8, std::min<int64_t>(48, v));
+        }();
+        w4a8_->init_hot_slots(kCacheSlots);
+        ep_hot_cache_.cap = kCacheSlots;
+        auto dev = w4a8_->gate_up().device();
+        ep_hot_cache_.expert_map_gpu = torch::empty(
+            {384}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+        ep_hot_cache_.expert_map_cpu = torch::empty(
+            {384}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+        ep_hot_cache_.expert_map_miss_gpu = torch::empty(
+            {384}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+        ep_hot_cache_.expert_map_miss_cpu = torch::empty(
+            {384}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+        c10::musa::MUSACachingAllocator::emptyCache();
+        LOG_FIRST_N(INFO, 2)
+            << "V41_W43_UNIFIED_HOT_SLOTS_INIT layer=" << config_.layer_index
+            << " slots=" << kCacheSlots;
+      }
       return;
     }
     CHECK(!config_.bmm_so_path.empty());
@@ -221,15 +375,228 @@ class DeepseekV41Moe final {
     }
   }
 
+  torch::Tensor compute_shared_tp8_fp8(const torch::Tensor& xc, bool use_fp8_w2) const {
+    const torch::Tensor packed = kernel::musa::deepseek_v41_dense_block32(
+        xc, shared_w13_tp8_fp8_, shared_w13_tp8_scale_, config_.dense_prequant_directory);
+    const int64_t local_inter = shared_w2_tp8_bf16_.size(1);
+    const torch::Tensor mid = torch::empty({xc.size(0), local_inter}, xc.options());
+    kernel::musa::deepseek_v4_shared_swiglu(packed, config_.limit, mid);
+    if (use_fp8_w2 && shared_w2_tp8_fp8_pad_.defined()) {
+      const int64_t pad_k = shared_w2_tp8_fp8_pad_.size(1);
+      torch::Tensor mid_in = mid;
+      if (pad_k > local_inter) {
+        mid_in = torch::zeros({xc.size(0), pad_k}, xc.options());
+        mid_in.narrow(1, 0, local_inter).copy_(mid);
+      }
+      return kernel::musa::deepseek_v41_dense_block32(
+          mid_in, shared_w2_tp8_fp8_pad_, shared_w2_tp8_scale_pad_, config_.dense_prequant_directory);
+    }
+    return kernel::musa::v13_shared_w2_bf16(mid, shared_w2_tp8_bf16_);
+  }
+
+  torch::Tensor compute_shared_tp8(const torch::Tensor& input) const {
+    static const bool skip_qdq =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
+    const bool do_qdq = config_.original_fp8_activation && !skip_qdq;
+    torch::Tensor act = input.contiguous();
+    if (do_qdq) {
+      act = std::get<0>(kernel::musa::deepseek_v41_block32_qdq(act));
+    }
+    static const int64_t w5t_sh_ov_serial =
+        util::get_int_env("XLLM_DSV41_W5T_SHARED_OV_MODE", 0);
+    if (w5t_sh_ov_serial == 4 && decode_shared_tp8_fp8_ready_ && !do_qdq &&
+        act.scalar_type() == torch::kBFloat16 && act.size(0) > 0 && act.size(0) <= 512 &&
+        !config_.dense_prequant_directory.empty() &&
+        (reinterpret_cast<uintptr_t>(act.data_ptr()) % 16) == 0 &&
+        kernel::musa::deepseek_v41_dense_block32_fused_available(config_.dense_prequant_directory)) {
+      LOG_FIRST_N(INFO, 2) << "V41_W5T_SHARED_FP8_SERIAL_ACTIVE rows=" << act.size(0);
+      return compute_shared_tp8_fp8(act, true);
+    }
+    static const bool w5u_wmma_sh_serial =
+        util::get_bool_env("XLLM_DSV41_W5U_WMMA_SHARED_SERIAL", false);
+    static const int64_t w5u_wmma_sh_max_rows =
+        util::get_int_env("XLLM_DSV41_W5U_WMMA_SHARED_MAX_ROWS", 96);
+    if (w5u_wmma_sh_serial && !do_qdq && act.size(0) > 0 &&
+        act.size(0) <= w5u_wmma_sh_max_rows &&
+        act.scalar_type() == torch::kBFloat16 &&
+        (act.size(1) % 32) == 0 && (shared_w13_tp8_bf16_.size(0) % 16) == 0 &&
+        (shared_w2_tp8_bf16_.size(1) % 32) == 0 && (shared_w2_tp8_bf16_.size(0) % 16) == 0 &&
+        (reinterpret_cast<uintptr_t>(act.data_ptr()) % 16) == 0) {
+      torch::Tensor mid = kernel::musa::v13_w5u_wmma_shared_w13_swiglu_bf16(
+          act, shared_w13_tp8_bf16_, config_.limit);
+      LOG_FIRST_N(INFO, 2) << "V41_W5U_WMMA_SHARED_SERIAL_ACTIVE rows=" << act.size(0);
+      return kernel::musa::v13_w5u_wmma_shared_w2_bf16(mid, shared_w2_tp8_bf16_);
+    }
+    static const bool w5p_gemv =
+        util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
+    if (w5p_gemv && !do_qdq && act.size(0) > 0 && act.size(0) <= 6 &&
+        act.scalar_type() == torch::kBFloat16 && (act.size(1) % 8) == 0 &&
+        (shared_w2_tp8_bf16_.size(1) % 8) == 0) {
+      torch::Tensor mid = kernel::musa::v13_w5p_shared_w13_swiglu_bf16(
+          act, shared_w13_tp8_bf16_, config_.limit);
+      LOG_FIRST_N(INFO, 2) << "V41_W5P_FAST_SHARED_ACTIVE rows=" << act.size(0);
+      return kernel::musa::v13_w5p_shared_w2_bf16(mid, shared_w2_tp8_bf16_);
+    }
+    const torch::Tensor packed = torch::linear(act, shared_w13_tp8_bf16_);
+    torch::Tensor mid;
+    if (do_qdq) {
+      mid = kernel::musa::v13_shared_swiglu_qdq_split(packed, config_.limit);
+    } else {
+      mid = torch::empty({input.size(0), shared_w2_tp8_bf16_.size(1)},
+                         input.options());
+      kernel::musa::deepseek_v4_shared_swiglu(packed, config_.limit, mid);
+    }
+    return torch::linear(mid, shared_w2_tp8_bf16_).contiguous();
+  }
+
+  // Wave 5A-8: sub-block helpers for MUSA-Graph decode profiler.
+  bool is_dense() const { return config_.dense; }
+  bool decode_shared_tp8_ready() const { return decode_shared_tp8_ready_; }
+  ProcessGroup* ep_group() const { return ep_group_; }
+  std::tuple<torch::Tensor, torch::Tensor> profile_gate(
+      const torch::Tensor& input,
+      const std::optional<torch::Tensor>& input_ids) {
+    return gate_->forward(input, input_ids);
+  }
+  torch::Tensor profile_w4a8(const torch::Tensor& input,
+                             const torch::Tensor& indices,
+                             const torch::Tensor& route_weights) {
+    return forward_w4a8(input, indices, route_weights, /*output_bf16=*/true);
+  }
+
   torch::Tensor forward(const torch::Tensor& input,
-                        const std::optional<torch::Tensor>& input_ids) {
+                        const std::optional<torch::Tensor>& input_ids,
+                        DeepseekV41FusedMhcTail* fused_mhc = nullptr) {
     const DeepseekV41ProfileRange range("V41/MoE");
     if (config_.dense) {
       return shared_.forward(input);
     }
     torch::Tensor shared_local;
-    if (verify_shared_overlap_ && input.size(0) > 1 && input.size(0) <= 96 &&
-        verify_shared_overlap_->can_fork()) {
+    // W5K_PURE_SHARED_OVERLAP: Dedicated high-priority side stream running 100% pure-MUSA
+    // (ZERO muBLAS!) v13_shared_w13_swiglu_bf16 + v13_shared_w2_bf16 completely hidden behind gate+w4a8!
+    struct W5kPureSharedStream {
+      c10::Stream side;
+      c10::Event fork_ev;
+      c10::Event join_ev;
+      explicit W5kPureSharedStream(const torch::Device& dev)
+          : side(c10::musa::getStreamFromPool(/*isHighPriority=*/true, dev.index()).unwrap()),
+            fork_ev(dev.type()),
+            join_ev(dev.type()) {}
+      static W5kPureSharedStream& for_device(const torch::Device& dev) {
+        static std::mutex mu;
+        static std::unordered_map<int32_t, std::unique_ptr<W5kPureSharedStream>> map;
+        std::lock_guard<std::mutex> lk(mu);
+        auto& ptr = map[dev.index()];
+        if (!ptr) ptr = std::make_unique<W5kPureSharedStream>(dev);
+        return *ptr;
+      }
+    };
+    W5kPureSharedStream* pure_sh_ctx = nullptr;
+    static const bool pure_shared_overlap =
+        util::get_bool_env("XLLM_DSV41_DECODE_PURE_SHARED_OVERLAP", false);
+    static const bool skip_qdq_pure =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
+    const bool do_qdq_pure = config_.original_fp8_activation && !skip_qdq_pure;
+    static const int64_t tp8_max_rows =
+        util::get_int_env("XLLM_DSV41_DECODE_TP8_MAX_ROWS", 128);
+    static const int64_t pure_sh_max_rows =
+        util::get_int_env("XLLM_DSV41_DECODE_PURE_SHARED_MAX_ROWS", 6);
+    static const bool w5u_wmma_sh_ov =
+        util::get_bool_env("XLLM_DSV41_W5U_WMMA_SHARED_OVERLAP", false);
+    static const int64_t w5u_wmma_sh_ov_max =
+        util::get_int_env("XLLM_DSV41_W5U_WMMA_SHARED_MAX_ROWS", 96);
+    if (w5u_wmma_sh_ov && !config_.shared_expert_tp_reduce &&
+        decode_shared_tp8_ready_ && !do_qdq_pure &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= w5u_wmma_sh_ov_max &&
+        (input.size(1) % 32) == 0 && (shared_w13_tp8_bf16_.size(0) % 16) == 0 &&
+        (shared_w2_tp8_bf16_.size(1) % 32) == 0 && (shared_w2_tp8_bf16_.size(0) % 16) == 0) {
+      const c10::Stream main_s =
+          c10::musa::getCurrentMUSAStream(input.device().index()).unwrap();
+      auto& ctx = W5kPureSharedStream::for_device(input.device());
+      torch::Tensor xc = input.contiguous();
+      if (ctx.side != main_s && (reinterpret_cast<uintptr_t>(xc.data_ptr()) % 16) == 0) {
+        pure_sh_ctx = &ctx;
+        ctx.fork_ev.record(main_s);
+        ctx.fork_ev.block(ctx.side);
+        const c10::impl::VirtualGuardImpl impl(ctx.side.device_type());
+        impl.recordDataPtrOnStream(xc.storage().data_ptr(), ctx.side);
+        {
+          c10::StreamGuard sg(ctx.side);
+          torch::Tensor mid = kernel::musa::v13_w5u_wmma_shared_w13_swiglu_bf16(
+              xc, shared_w13_tp8_bf16_, config_.limit);
+          shared_local = kernel::musa::v13_w5u_wmma_shared_w2_bf16(mid, shared_w2_tp8_bf16_);
+        }
+        ctx.join_ev.record(ctx.side);
+        LOG_FIRST_N(INFO, 2)
+            << "V41_W5U_WMMA_SHARED_OVERLAP_ACTIVE rows=" << input.size(0);
+      }
+    }
+    static const int64_t w5t_sh_ov =
+        util::get_int_env("XLLM_DSV41_W5T_SHARED_OV_MODE", 0);
+    if ((w5t_sh_ov == 1 || w5t_sh_ov == 2) && !config_.shared_expert_tp_reduce &&
+        decode_shared_tp8_ready_ && decode_shared_tp8_fp8_ready_ && !do_qdq_pure &&
+        !config_.dense_prequant_directory.empty() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= tp8_max_rows &&
+        kernel::musa::deepseek_v41_dense_block32_fused_available(config_.dense_prequant_directory)) {
+      const c10::Stream main_s =
+          c10::musa::getCurrentMUSAStream(input.device().index()).unwrap();
+      auto& ctx = W5kPureSharedStream::for_device(input.device());
+      torch::Tensor xc = input.contiguous();
+      if (ctx.side != main_s && (reinterpret_cast<uintptr_t>(xc.data_ptr()) % 16) == 0) {
+        pure_sh_ctx = &ctx;
+        ctx.fork_ev.record(main_s);
+        ctx.fork_ev.block(ctx.side);
+        const c10::impl::VirtualGuardImpl impl(ctx.side.device_type());
+        impl.recordDataPtrOnStream(xc.storage().data_ptr(), ctx.side);
+        {
+          c10::StreamGuard sg(ctx.side);
+          shared_local = compute_shared_tp8_fp8(xc, w5t_sh_ov == 2);
+        }
+        ctx.join_ev.record(ctx.side);
+        LOG_FIRST_N(INFO, 2) << "V41_W5T_FP8_SHARED_OVERLAP_ACTIVE mode=" << w5t_sh_ov
+                             << " rows=" << input.size(0);
+      }
+    }
+    if (!pure_sh_ctx && pure_shared_overlap && !config_.shared_expert_tp_reduce &&
+        decode_shared_tp8_ready_ && !do_qdq_pure &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= pure_sh_max_rows &&
+        (input.size(1) % 8) == 0 && (shared_w2_tp8_bf16_.size(1) % 8) == 0) {
+      const c10::Stream main_s =
+          c10::musa::getCurrentMUSAStream(input.device().index()).unwrap();
+      auto& ctx = W5kPureSharedStream::for_device(input.device());
+      if (ctx.side != main_s) {
+        pure_sh_ctx = &ctx;
+        torch::Tensor xc = input.contiguous();
+        ctx.fork_ev.record(main_s);
+        ctx.fork_ev.block(ctx.side);
+        const c10::impl::VirtualGuardImpl impl(ctx.side.device_type());
+        impl.recordDataPtrOnStream(xc.storage().data_ptr(), ctx.side);
+        {
+          c10::StreamGuard sg(ctx.side);
+          torch::Tensor mid = kernel::musa::v13_shared_w13_swiglu_bf16(
+              xc, shared_w13_tp8_bf16_, config_.limit);
+          shared_local = kernel::musa::v13_shared_w2_bf16(mid, shared_w2_tp8_bf16_);
+        }
+        ctx.join_ev.record(ctx.side);
+        LOG_FIRST_N(INFO, 2)
+            << "V41_W5K_PURE_SHARED_OVERLAP_ACTIVE rows=" << input.size(0);
+      }
+    }
+    const bool overlap_tp8_shared =
+        !pure_sh_ctx && !config_.shared_expert_tp_reduce && decode_shared_tp8_ready_ &&
+        verify_shared_overlap_ != nullptr && input.size(0) > 1 &&
+        input.size(0) <= tp8_max_rows && verify_shared_overlap_->can_fork();
+    if (overlap_tp8_shared) {
+      shared_local = verify_shared_overlap_->launch(
+          input, [&]() { return compute_shared_tp8(input); });
+      LOG_FIRST_N(INFO, 2)
+          << "V41_W5A_DECODE_SHARED_TP8_OVERLAP_ACTIVE rows=" << input.size(0);
+    } else if (config_.shared_expert_tp_reduce && verify_shared_overlap_ &&
+               input.size(0) > 1 && input.size(0) <= 384 &&
+               verify_shared_overlap_->can_fork()) {
       shared_local = verify_shared_overlap_->launch(
           input, [&]() { return shared_.forward(input).to(torch::kFloat32); });
       LOG_FIRST_N(INFO, 1)
@@ -267,31 +634,166 @@ class DeepseekV41Moe final {
               shared_.forward(input).to(torch::kFloat32))
           .to(input.scalar_type());
     }
+    static const bool tp8_custom_ar_bf16 =
+        util::get_bool_env("XLLM_DSV41_CUSTOM_AR_BF16", false);
+    static const bool direct_bf16_decode =
+        util::get_bool_env("XLLM_DSV41_DECODE_DIRECT_BF16_MOE", true);
+    const bool use_direct_bf16_decode =
+        direct_bf16_decode && tp8_custom_ar_bf16 &&
+        config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
+        config_.decode_ep_custom_allreduce && decode_shared_tp8_ready_ &&
+        !config_.shared_expert_tp_reduce && ep_group_ != nullptr &&
+        ep_group_->world_size() > 1 && input.size(0) > 0 &&
+        input.size(0) <= util::get_int_env("XLLM_DSV41_PREFILL_DIRECT_BF16_MAX_ROWS", 96) &&
+        input.scalar_type() == torch::kBFloat16;
+    static const bool fused_w4a8_ar_mhc =
+        util::get_bool_env("XLLM_DSV41_DECODE_W4A8_AR_MHC_FUSED", true);
+    static const bool fused_ar_mhc_top =
+        util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
+    if (fused_w4a8_ar_mhc && fused_ar_mhc_top && fused_mhc != nullptr &&
+        fused_mhc->residual != nullptr && use_direct_bf16_decode &&
+        w4a8_ != nullptr && !shared_local.defined() &&
+        input.size(0) <= 96) {
+      auto [down_raw, route_rows_raw, first_exp] = w4a8_->forward_raw(input, indices);
+      torch::Tensor shared_out = compute_shared_tp8(input);
+      if (fused_mhc->before_ar_join) {
+        fused_mhc->before_ar_join();
+      }
+      std::optional<torch::Tensor> opt_hpre =
+          fused_mhc->h_pre != nullptr ? std::make_optional(*fused_mhc->h_pre) : std::nullopt;
+      std::optional<torch::Tensor> opt_nw =
+          fused_mhc->norm_w != nullptr ? std::make_optional(*fused_mhc->norm_w) : std::nullopt;
+      auto fused_res = musa_w4a8_combine_ar_mhc_custom(
+          ep_group_, down_raw, indices, route_rows_raw, route_weights, first_exp,
+          shared_out, *fused_mhc->residual, *fused_mhc->h_post, *fused_mhc->h_comb,
+          opt_hpre, opt_nw, fused_mhc->eps);
+      if (fused_res.has_value()) {
+        fused_mhc->res1_out = std::move(fused_res->first);
+        fused_mhc->norm_out = std::move(fused_res->second);
+        fused_mhc->applied = true;
+        LOG_FIRST_N(INFO, 2) << "V41_W5H_FUSED_W4A8_COMBINE_AR_MHC_ACTIVE rows=" << input.size(0);
+        return torch::Tensor{};
+      }
+    }
+    // Wave 5T-1 mode=3: Post-gate shared overlap (runs ONLY alongside ZERO-muBLAS w4a8!)
+    if (w5t_sh_ov == 3 && !pure_sh_ctx && !shared_local.defined() &&
+        !config_.shared_expert_tp_reduce && decode_shared_tp8_ready_ &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) > 0 && input.size(0) <= tp8_max_rows &&
+        config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
+      const c10::Stream main_s =
+          c10::musa::getCurrentMUSAStream(input.device().index()).unwrap();
+      auto& ctx = W5kPureSharedStream::for_device(input.device());
+      if (ctx.side != main_s) {
+        pure_sh_ctx = &ctx;
+        torch::Tensor xc = input.contiguous();
+        ctx.fork_ev.record(main_s);
+        ctx.fork_ev.block(ctx.side);
+        const c10::impl::VirtualGuardImpl impl(ctx.side.device_type());
+        impl.recordDataPtrOnStream(xc.storage().data_ptr(), ctx.side);
+        {
+          c10::StreamGuard sg(ctx.side);
+          shared_local = compute_shared_tp8(xc);
+        }
+        ctx.join_ev.record(ctx.side);
+        LOG_FIRST_N(INFO, 2) << "V41_W5T_POSTGATE_SHARED_OVERLAP_ACTIVE rows=" << input.size(0);
+      }
+    }
     torch::Tensor routed;
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
-      if (!config_.prefill_ragged_provider.empty() && input.size(0) > 127 &&
+      if (!config_.prefill_ragged_provider.empty() && input.size(0) > 384 &&
           input.size(0) <= kDeepseekV41PrefillMaxRows) {
         const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
         routed = w4a8_->forward_ragged(
             input, indices, route_weights, config_.prefill_ragged_provider);
       } else {
-        routed = forward_w4a8(input, indices, route_weights);
+        routed = forward_w4a8(
+            input, indices, route_weights, use_direct_bf16_decode);
       }
     } else if (input.size(0) <= 8) {
       routed = decode_->forward(input, indices, route_weights);
     } else {
       routed = local_experts(input, indices, route_weights);
     }
+    bool shared_joined_pre_ar = false;
     if (config_.shared_expert_tp_reduce) {
       CHECK(ep_group_ != nullptr && ep_group_->world_size() > 1);
-      // Local shared slices must join the routed FP32 sum exactly once.
-      // The same reduction now combines both sources, with no extra collective.
       if (shared_local.defined()) {
         verify_shared_overlap_->join(shared_local);
       } else {
         shared_local = shared_.forward(input).to(torch::kFloat32);
       }
       routed.add_(shared_local);
+      shared_joined_pre_ar = true;
+    } else if (decode_shared_tp8_ready_ && input.size(0) > 0 &&
+               input.size(0) <= tp8_max_rows) {
+      const DeepseekV41ProfileRange shared_range("V41/MoE/shared_tp8");
+      static const bool shared_fused_gemv =
+          util::get_bool_env("XLLM_DSV41_DECODE_SHARED_FUSED_GEMV", true);
+      static const bool skip_qdq_sh =
+          util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
+      const bool do_qdq_sh = config_.original_fp8_activation && !skip_qdq_sh;
+      if (shared_fused_gemv && !shared_local.defined() && !do_qdq_sh &&
+          use_direct_bf16_decode && routed.scalar_type() == torch::kBFloat16 &&
+          input.scalar_type() == torch::kBFloat16 && input.size(0) <= 24 &&
+          (input.size(1) % 8) == 0 && (shared_w2_tp8_bf16_.size(1) % 8) == 0) {
+        // Wave 5F-4: 4 kernels -> 2 kernels (fused W13+SwiGLU + fused W2+AddInplace)!
+        torch::Tensor mid = kernel::musa::v13_shared_w13_swiglu_bf16(
+            input, shared_w13_tp8_bf16_, config_.limit);
+        kernel::musa::v13_shared_w2_add_inplace_bf16(
+            mid, shared_w2_tp8_bf16_, routed);
+        LOG_FIRST_N(INFO, 2)
+            << "V41_W5F_SHARED_FUSED_GEMV_ACTIVE rows=" << input.size(0);
+      } else {
+        torch::Tensor shared_out;
+        if (shared_local.defined()) {
+          if (pure_sh_ctx != nullptr) {
+            const c10::Stream main_s =
+                c10::musa::getCurrentMUSAStream(shared_local.device().index()).unwrap();
+            pure_sh_ctx->join_ev.block(main_s);
+            const c10::impl::VirtualGuardImpl impl(main_s.device_type());
+            impl.recordDataPtrOnStream(shared_local.storage().data_ptr(), main_s);
+          } else {
+            verify_shared_overlap_->join(shared_local);
+          }
+          shared_out = std::move(shared_local);
+        } else {
+          shared_out = compute_shared_tp8(input);
+        }
+        static const bool fused_ar_mhc =
+            util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
+        if (fused_ar_mhc && fused_mhc != nullptr && fused_mhc->residual != nullptr &&
+            use_direct_bf16_decode && routed.scalar_type() == torch::kBFloat16 &&
+            shared_out.scalar_type() == torch::kBFloat16 &&
+            ep_group_ != nullptr && ep_group_->world_size() > 1 &&
+            config_.decode_ep_custom_allreduce && input.size(0) <= 96) {
+          if (fused_mhc->before_ar_join) {
+            fused_mhc->before_ar_join();
+          }
+          std::optional<torch::Tensor> opt_hpre =
+              fused_mhc->h_pre != nullptr ? std::make_optional(*fused_mhc->h_pre) : std::nullopt;
+          std::optional<torch::Tensor> opt_nw =
+              fused_mhc->norm_w != nullptr ? std::make_optional(*fused_mhc->norm_w) : std::nullopt;
+          auto fused_res = musa_allreduce_mhc_post_norm_custom(
+              ep_group_, routed, shared_out, *fused_mhc->residual,
+              *fused_mhc->h_post, *fused_mhc->h_comb, opt_hpre, opt_nw, fused_mhc->eps);
+          if (fused_res.has_value()) {
+            fused_mhc->res1_out = std::move(fused_res->first);
+            fused_mhc->norm_out = std::move(fused_res->second);
+            fused_mhc->applied = true;
+            LOG_FIRST_N(INFO, 2) << "V41_W5G_FUSED_MOE_AR_ADD_MHC_ACTIVE rows=" << input.size(0);
+            return torch::Tensor{};
+          }
+        }
+        if (use_direct_bf16_decode && routed.scalar_type() == torch::kBFloat16) {
+          kernel::musa::deepseek_v41_bf16_add_fp32_inplace(routed, shared_out);
+          LOG_FIRST_N(INFO, 2)
+              << "V41_D1D2_DIRECT_BF16_DECODE_ACTIVE rows=" << input.size(0);
+        } else {
+          routed.add_(shared_out.to(torch::kFloat32));
+        }
+      }
+      shared_joined_pre_ar = true;
     }
     if (ep_group_ != nullptr && ep_group_->world_size() > 1) {
       const DeepseekV41ProfileRange reduction_range(
@@ -301,14 +803,17 @@ class DeepseekV41Moe final {
           /*context=*/-1,
           /*payload_bytes=*/static_cast<int64_t>(routed.nbytes()),
           /*group_size=*/ep_group_->world_size());
-      const int64_t custom_rows = config_.verify_custom_allreduce ? 96 : 16;
+      const int64_t custom_rows = config_.verify_custom_allreduce ? 384 : 16;
       if ((config_.decode_ep_custom_allreduce && input.size(0) > 0 &&
            input.size(0) <= custom_rows) ||
           (config_.prefill_custom_allreduce && input.size(0) > 6 &&
            input.size(0) <= 512)) {
-        CHECK_EQ(routed.scalar_type(), torch::kFloat32);
+        torch::Tensor ar_in =
+            (tp8_custom_ar_bf16 && routed.scalar_type() != torch::kBFloat16)
+                ? routed.to(torch::kBFloat16)
+                : routed;
         std::optional<torch::Tensor> reduced =
-            musa_allreduce_tp_custom(ep_group_, routed);
+            musa_allreduce_tp_custom(ep_group_, ar_in);
         CHECK(reduced.has_value())
             << "Selected native V4.1 decode EP custom reduction is unsupported";
         routed = std::move(reduced.value());
@@ -319,17 +824,51 @@ class DeepseekV41Moe final {
         ep_group_->allreduce(routed);
       }
     }
-    if (!config_.shared_expert_tp_reduce) {
-      // The original shared output is replicated and joins after the EP sum.
+    if (!shared_joined_pre_ar) {
       routed.add_(forward_shared(input).to(torch::kFloat32));
     }
-    return routed.to(input.scalar_type());
+    return routed.scalar_type() == input.scalar_type()
+               ? routed
+               : routed.to(input.scalar_type());
+  }
+
+  // Wave 5E-4 (Claude R31): eligible static FP8 scale for producer-fused post-attention norm!
+  std::optional<double> prefill_fused_fp8_local_scale(int64_t total_rows) const {
+    static const bool mhc_fused_fp8 =
+        util::get_bool_env("XLLM_DSV41_MHC_FUSED_FP8", true);
+    static const bool prefill_fp8_ep_gather =
+        util::get_bool_env("XLLM_DSV41_PREFILL_FP8_EP_GATHER", false);
+    static const int64_t ragged_min_rows =
+        util::get_int_env("XLLM_DSV41_RAGGED_MIN_ROWS", 1024);
+    if (!mhc_fused_fp8 || !prefill_fp8_ep_gather || config_.dense ||
+        !config_.prefill_gate_row_partition || ep_group_ == nullptr ||
+        ep_group_->world_size() != 8 || !config_.w4a8_static_activation ||
+        config_.prefill_ragged_provider.empty() ||
+        weights_.expert_input_scale.empty() ||
+        !(weights_.expert_input_scale[0] > 0.0) ||
+        total_rows < ragged_min_rows ||
+        total_rows > kDeepseekV41PrefillMaxRows) {
+      return std::nullopt;
+    }
+    return weights_.expert_input_scale[0];
   }
 
   torch::Tensor forward_partitioned_prefill(
       const torch::Tensor& local,
-      const std::optional<torch::Tensor>& input_ids) {
+      const std::optional<torch::Tensor>& input_ids,
+      const std::optional<torch::Tensor>& local_fp8 = std::nullopt) {
     const DeepseekV41ProfileRange range("V41/MoE/partitioned");
+    static const bool prefill_alloc_warmup =
+        util::get_bool_env("XLLM_DSV41_PREFILL_ALLOC_WARMUP", true);
+    static bool alloc_warmup_done = false;
+    if (prefill_alloc_warmup && !alloc_warmup_done && !config_.dense) {
+      alloc_warmup_done = true;
+      try {
+        auto tmp = torch::empty({256LL * 1024 * 1024},
+                                local.options().dtype(torch::kByte));
+        (void)tmp;
+      } catch (...) {}
+    }
     if (config_.dense) {
       return shared_.forward(local);
     }
@@ -341,12 +880,14 @@ class DeepseekV41Moe final {
     static const bool prefill_bf16_ep_reduce =
         util::get_bool_env("XLLM_DSV41_PREFILL_BF16_EP_REDUCE", false);
     const int64_t rows = local.size(0) * ep_group_->world_size();
+    static const int64_t ragged_min_rows =
+        util::get_int_env("XLLM_DSV41_RAGGED_MIN_ROWS", 1024);
     const bool fp8_eligible =
         prefill_fp8_ep_gather && config_.prefill_gate_row_partition &&
         ep_group_->world_size() == 8 && config_.w4a8_static_activation &&
         !config_.prefill_ragged_provider.empty() &&
         !weights_.expert_input_scale.empty() &&
-        weights_.expert_input_scale[0] > 0.0 && rows > 127 &&
+        weights_.expert_input_scale[0] > 0.0 && rows >= ragged_min_rows &&
         rows <= kDeepseekV41PrefillMaxRows;
     if (fp8_eligible && !common_gather_scale_.has_value()) {
       const auto scale = torch::full({1},
@@ -355,79 +896,530 @@ class DeepseekV41Moe final {
       const auto scales = ep_group_->allgather_base_sync(scale).reshape({-1});
       common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
     }
+    static const bool overlap_shared_rs =
+        util::get_bool_env("XLLM_DSV41_PREFILL_SHARED_RS_OVERLAP", true);
+    static const bool late_shared_overlap =
+        util::get_bool_env("XLLM_DSV41_LATE_SHARED_OVERLAP", false);
+    torch::Tensor shared_out;
+    SharedOverlapStream* overlap_ctx = nullptr;
+    const c10::Stream main_stream =
+        c10::musa::getCurrentMUSAStream(local.device().index()).unwrap();
+    const c10::impl::VirtualGuardImpl stream_impl(local.device().type());
+    auto launch_shared_overlap = [&]() {
+      if (overlap_shared_rs && overlap_ctx == nullptr && local.size(0) >= 64) {
+        SharedOverlapStream& ctx = shared_overlap_stream(local.device());
+        if (ctx.stream != main_stream) {
+          overlap_ctx = &ctx;
+          ctx.fork_event.record(main_stream);
+          ctx.fork_event.block(ctx.stream);
+          stream_impl.recordDataPtrOnStream(local.storage().data_ptr(),
+                                            ctx.stream);
+          {
+            const c10::StreamGuard guard(ctx.stream);
+            const DeepseekV41ProfileRange shared_range("V41/MoE/shared_overlap");
+            shared_out = shared_.forward(local);
+          }
+          ctx.join_event.record(ctx.stream);
+        }
+      }
+    };
+    if (!late_shared_overlap) {
+      launch_shared_overlap();
+    }
     const bool packed_fp8 = fp8_eligible && common_gather_scale_.value_or(false);
     const torch::Tensor to_send =
-        packed_fp8 ? kernel::musa::deepseek_v41_pack_gather_fp8(
-                         local.contiguous(), weights_.expert_input_scale[0])
-                   : local;
-    torch::Tensor input =
-        ep_group_->allgather_base_sync(to_send).reshape({-1, local.size(1)});
+        packed_fp8
+            ? (local_fp8.has_value() && local_fp8->defined()
+                   ? local_fp8->contiguous()
+                   : kernel::musa::deepseek_v41_pack_gather_fp8(
+                         local.contiguous(), weights_.expert_input_scale[0]))
+            : local;
+    static const bool overlap_input_ag_gate =
+        util::get_bool_env("XLLM_DSV41_OVERLAP_INPUT_AG_GATE", false);
+    torch::Tensor input;
+    torch::Tensor weights;
+    torch::Tensor indices;
+    if (overlap_input_ag_gate && config_.prefill_gate_row_partition &&
+        ep_group_->world_size() == 8 && to_send.dim() == 2 &&
+        to_send.is_contiguous()) {
+      // W4.5-OverlapInputAGWithGate: Hide 12ms local gate GEMM+TopK behind 21ms MTLink AllGather!
+      torch::Tensor ag_out = torch::empty(
+          {ep_group_->world_size(), to_send.size(0), to_send.size(1)},
+          to_send.options());
+      auto ag_in_work = ep_group_->allgather_base_async(to_send, ag_out);
+      torch::Tensor packed_gate;
+      int64_t topk_gate = 0;
+      {
+        const DeepseekV41ProfileRange gate_range("V41/MoE/gate");
+        const int64_t lrows = local.size(0);
+        const int64_t total_g = lrows * ep_group_->world_size();
+        std::optional<torch::Tensor> local_ids;
+        if (input_ids.has_value() && input_ids->defined()) {
+          CHECK_EQ(input_ids->numel(), total_g);
+          local_ids =
+              input_ids->reshape({-1}).narrow(0, ep_group_->rank() * lrows, lrows);
+        }
+        const auto [lw, li] = gate_->forward(local, local_ids);
+        CHECK_EQ(lw.scalar_type(), torch::kFloat32);
+        CHECK_EQ(li.scalar_type(), torch::kInt64);
+        topk_gate = lw.size(1);
+        packed_gate = torch::cat({lw.view(torch::kInt32), li.to(torch::kInt32)}, 1);
+      }
+      ag_in_work->wait();
+      input = ag_out.reshape({-1, local.size(1)});
+      {
+        const DeepseekV41ProfileRange grange("V41/MoE/gate_rows_allgather");
+        const torch::Tensor all =
+            ep_group_->allgather_base_sync(packed_gate)
+                .reshape({local.size(0) * ep_group_->world_size(), 2 * topk_gate});
+        weights = all.narrow(1, 0, topk_gate).contiguous().view(torch::kFloat32);
+        indices = all.narrow(1, topk_gate, topk_gate).to(torch::kInt64).contiguous();
+      }
+      LOG_FIRST_N(INFO, 2)
+          << "V41_W45_OVERLAP_INPUT_AG_GATE_ACTIVE rows=" << input.size(0)
+          << " late_shared=" << late_shared_overlap;
+    } else {
+      static const bool ipc_tiny_prefill =
+          util::get_bool_env("XLLM_DSV41_PREFILL_IPC_SMALL_COLL", false);
+      torch::Tensor ts_c = to_send.contiguous();
+      // Wave 5D-2: Strictly cap prefill IPC AG <= 512KB/rank so it stays well inside [0..4MB).
+      if (ipc_tiny_prefill && static_cast<int64_t>(ts_c.nbytes()) <= 524288) {
+        if (auto cag = musa_allgather_custom(ep_group_, ts_c)) {
+          input = cag->reshape({-1, local.size(1)});
+        }
+      }
+      if (!input.defined()) {
+        input = ep_group_->allgather_base_sync(ts_c).reshape({-1, local.size(1)});
+      }
+      {
+        const DeepseekV41ProfileRange gate_range("V41/MoE/gate");
+        std::tie(weights, indices) =
+            config_.prefill_gate_row_partition
+                ? forward_gate_partition(local, input_ids)
+                : gate_->forward(input, input_ids);
+      }
+    }
     if (packed_fp8) {
       LOG_FIRST_N(INFO, 4) << "V41_FP8_EP_GATHER rank=" << ep_group_->rank()
                            << " rows=" << rows
                            << " sent_bytes=" << to_send.nbytes()
                            << " bf16_bytes=" << local.nbytes();
     }
-    torch::Tensor weights;
-    torch::Tensor indices;
-    {
-      const DeepseekV41ProfileRange gate_range("V41/MoE/gate");
-      std::tie(weights, indices) =
-          config_.prefill_gate_row_partition
-              ? forward_gate_partition(local, input_ids)
-              : gate_->forward(input, input_ids);
-    }
     torch::Tensor routed;
     const bool use_ragged =
-        !config_.prefill_ragged_provider.empty() && input.size(0) > 127 &&
+        !config_.prefill_ragged_provider.empty() &&
+        input.size(0) >= ragged_min_rows &&
         input.size(0) <= kDeepseekV41PrefillMaxRows;
     const bool direct_bf16 =
         prefill_bf16_ep_reduce && use_ragged &&
         local.scalar_type() == torch::kBFloat16;
     if (use_ragged) {
-      const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
-      routed = w4a8_->forward_ragged(
-          input, indices, weights, config_.prefill_ragged_provider, direct_bf16);
+      static const bool ep_dyn_balance =
+          util::get_bool_env("XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE", true);
+      static const bool strided_experts =
+          util::get_bool_env("XLLM_DSV41_STRIDED_EXPERTS", false);
+      const bool can_dyn_balance =
+          ep_dyn_balance && !strided_experts && direct_bf16 &&
+          ep_group_ != nullptr && ep_group_->world_size() == 8 &&
+          input.size(0) >= 2048 && (input.size(0) % 8 == 0) &&
+          w4a8_->local_expert_count() == 48 && !w4a8_->has_buddy() &&
+          w4a8_->first_expert() == ep_group_->rank() * 48;
+      if (can_dyn_balance && w4a8_->has_hot_slots()) {
+        // W4.4-HybridUnifiedMoE:
+        // - Separate kHitSkewThresh=384 (FREE cached hits!) vs kMissSkewThresh=2048
+        //   (only pay an AllGather miss on real >=2048-row skew!).
+        // - Warm path (misses==0): 0.00 ms AllGather + ONE single-pass m256 unified GEMM!
+        // - Cold path (misses>0): allgather_base_async OVERLAPPED behind unified GEMM of
+        //   (local + cached hits), then 0-sync mapped_add on ONLY the missed experts!
+        static const int64_t kMaxBalanceExperts = []() {
+          const char* p = std::getenv("XLLM_DSV41_EP_BALANCE_MAX_EXPERTS");
+          int64_t v = (p && p[0]) ? std::stoll(p) : int64_t{24};
+          return std::max<int64_t>(0, std::min<int64_t>(36, v));
+        }();
+        static const int64_t kMaxAllgatherRounds = []() {
+          const char* p = std::getenv("XLLM_DSV41_EP_BALANCE_AG_ROUNDS");
+          int64_t v = (p && p[0]) ? std::stoll(p) : int64_t{1};
+          return std::max<int64_t>(0, std::min<int64_t>(4, v));
+        }();
+        static const int64_t kHitSkewThresh = []() {
+          const char* p = std::getenv("XLLM_DSV41_EP_BALANCE_SKEW_THRESH");
+          return (p && p[0]) ? std::stoll(p) : int64_t{384};
+        }();
+        static const int64_t kMissSkewThresh = []() {
+          const char* p = std::getenv("XLLM_DSV41_EP_BALANCE_MISS_SKEW_THRESH");
+          return (p && p[0]) ? std::stoll(p) : int64_t{4096};
+        }();
+        static const int64_t kMinGain = []() {
+          const char* p = std::getenv("XLLM_DSV41_EP_BALANCE_MIN_GAIN");
+          return (p && p[0]) ? std::stoll(p) : int64_t{256};
+        }();
+        static const int64_t kMissMinGain = []() {
+          const char* p = std::getenv("XLLM_DSV41_EP_BALANCE_MISS_MIN_GAIN");
+          return (p && p[0]) ? std::stoll(p) : int64_t{1536};
+        }();
+
+        auto& cache = ep_hot_cache_;
+        const int my_rank = ep_group_->rank();
+        const auto& gu_ref = w4a8_->gate_up();
+        const auto& gs_ref = w4a8_->gate_up_scale();
+        const auto& dn_ref = w4a8_->down();
+        const auto& ds_ref = w4a8_->down_scale();
+        const int64_t gu_bytes = gu_ref.size(1) * gu_ref.size(2) * gu_ref.element_size();
+        const int64_t gs_bytes = gs_ref.size(1) * gs_ref.size(2) * gs_ref.element_size();
+        const int64_t dn_bytes = dn_ref.size(1) * dn_ref.size(2) * dn_ref.element_size();
+        const int64_t ds_bytes = ds_ref.size(1) * ds_ref.size(2) * ds_ref.element_size();
+        const int64_t exp_bytes = gu_bytes + gs_bytes + dn_bytes + ds_bytes;
+
+        struct EpAgBuf {
+          torch::Tensor send_u8;
+          torch::Tensor recv_u8;
+        };
+        auto get_ag_buf = [&](const torch::Device& dev, int64_t max_rounds) -> EpAgBuf& {
+          static std::mutex mu;
+          static std::unordered_map<int, EpAgBuf> map;
+          std::lock_guard<std::mutex> lk(mu);
+          auto& b = map[dev.index()];
+          const int64_t need = std::max<int64_t>(1, max_rounds) * exp_bytes;
+          if (!b.send_u8.defined() || b.send_u8.numel() < need) {
+            auto u8_opts = torch::TensorOptions().dtype(torch::kUInt8).device(dev);
+            b.send_u8 = torch::empty({need}, u8_opts);
+            b.recv_u8 = torch::empty({8 * need}, u8_opts);
+          }
+          return b;
+        };
+
+        auto align_up = [](int64_t x, int64_t a) -> int64_t {
+          return x <= 0 ? 0 : ((x + a - 1) / a) * a;
+        };
+
+        torch::Tensor counts2d_cpu =
+            kernel::musa::deepseek_v41_count_global_and_rem_experts(
+                indices.contiguous(), my_rank, 384)
+                .to(torch::kCPU);
+        const int32_t* cnt = counts2d_cpu.data_ptr<int32_t>();
+        const int32_t* rem_cnt = cnt + 384;
+
+        int64_t rank_load[8] = {0};
+        for (int r = 0; r < 8; ++r) {
+          int64_t s = 0;
+          for (int k = 0; k < 48; ++k) {
+            s += align_up(cnt[r * 48 + k], 256);
+          }
+          rank_load[r] = s;
+        }
+        const int64_t before_max = *std::max_element(rank_load, rank_load + 8);
+        int64_t before_sum = 0;
+        for (int r = 0; r < 8; ++r) before_sum += rank_load[r];
+        const int64_t before_mean = before_sum / 8;
+
+        bool chosen_flag[384] = {false};
+        bool missed_flag[384] = {false};
+        bool slot_pinned[64] = {false};
+        std::vector<int32_t> chosen_hits;
+        std::vector<int32_t> chosen_misses;
+        chosen_hits.reserve(kMaxBalanceExperts);
+        chosen_misses.reserve(kMaxBalanceExperts);
+        // While cache is filling (<24 filled), allow up to 3 overlapped misses/rank
+        // to aggressively balance hot experts at ZERO AllGather stall!
+        const int64_t ag_cap_per_rank =
+            (cache.num_filled < std::min<int64_t>(cache.cap, int64_t{24}))
+                ? std::max<int64_t>(kMaxAllgatherRounds, int64_t{3})
+                : kMaxAllgatherRounds;
+        std::array<std::vector<std::pair<int32_t, int32_t>>, 8> rank_misses;
+        int64_t hits = 0;
+        int64_t misses = 0;
+
+        for (int64_t iter = 0; iter < kMaxBalanceExperts; ++iter) {
+          int max_r = 0;
+          int64_t sum_l = rank_load[0];
+          for (int r = 1; r < 8; ++r) {
+            sum_l += rank_load[r];
+            if (rank_load[r] > rank_load[max_r]) max_r = r;
+          }
+          const int64_t mean_l = sum_l / 8;
+          const int64_t skew = rank_load[max_r] - mean_l;
+          if (skew < kHitSkewThresh) break;
+
+          // Only allow a cache miss if skew >= kMissSkewThresh (or cache still warming)!
+          const int64_t eff_miss_thresh =
+              (cache.num_filled < cache.cap / 2) ? int64_t{1024} : kMissSkewThresh;
+          const bool can_miss_here =
+              (skew >= eff_miss_thresh) &&
+              static_cast<int64_t>(rank_misses[max_r].size()) < ag_cap_per_rank;
+
+          int best_cached = -1;
+          int32_t best_cached_c = 0;
+          int best_any = -1;
+          int32_t best_any_c = 0;
+          for (int k = 0; k < 48; ++k) {
+            const int e = max_r * 48 + k;
+            if (chosen_flag[e]) continue;
+            const int32_t c = cnt[e];
+            if (c > best_any_c) {
+              best_any_c = c;
+              best_any = e;
+            }
+            if (cache.expert_to_slot[e] >= 0 && c > best_cached_c) {
+              best_cached_c = c;
+              best_cached = e;
+            }
+          }
+          int best_e = -1;
+          int32_t best_c = 0;
+          bool is_miss = false;
+          if (best_cached >= 0 &&
+              (!can_miss_here || best_cached_c * 4 >= best_any_c * 3)) {
+            best_e = best_cached;
+            best_c = best_cached_c;
+            is_miss = false;
+          } else if (best_any >= 0 && can_miss_here) {
+            best_e = best_any;
+            best_c = best_any_c;
+            is_miss = (cache.expert_to_slot[best_e] < 0);
+          } else if (best_cached >= 0) {
+            best_e = best_cached;
+            best_c = best_cached_c;
+            is_miss = false;
+          }
+          if (best_e < 0 || best_c < 512) break;
+          const int64_t per_rank = (best_c + 7) / 8;
+          const int64_t add_rows = align_up(per_rank, 256);
+          const int64_t rem_rows = align_up(best_c, 256);
+          const int64_t req_gain = is_miss ? kMissMinGain : kMinGain;
+          if (rem_rows - add_rows < req_gain) {
+            // If miss wasn't profitable enough, try best_cached if available!
+            if (is_miss && best_cached >= 0 && best_cached_c >= 512) {
+              const int64_t c_add = align_up((best_cached_c + 7) / 8, 256);
+              const int64_t c_rem = align_up(best_cached_c, 256);
+              if (c_rem - c_add >= kMinGain) {
+                best_e = best_cached;
+                best_c = best_cached_c;
+                is_miss = false;
+              } else {
+                break;
+              }
+            } else {
+              break;
+            }
+          }
+
+          int32_t slot = cache.expert_to_slot[best_e];
+          if (slot >= 0) {
+            ++hits;
+            chosen_hits.push_back(best_e);
+          } else {
+            if (cache.num_filled < cache.cap) {
+              slot = cache.num_filled++;
+            } else {
+              int32_t vic = -1;
+              uint64_t vic_clk = UINT64_MAX;
+              for (int32_t s = 0; s < cache.cap; ++s) {
+                if (!slot_pinned[s] && cache.slot_last_used[s] < vic_clk) {
+                  vic_clk = cache.slot_last_used[s];
+                  vic = s;
+                }
+              }
+              if (vic < 0) break;
+              const int32_t old_e = cache.slot_to_expert[vic];
+              if (old_e >= 0) cache.expert_to_slot[old_e] = -1;
+              slot = vic;
+            }
+            cache.slot_to_expert[slot] = best_e;
+            cache.expert_to_slot[best_e] = slot;
+            rank_misses[max_r].emplace_back(best_e, slot);
+            missed_flag[best_e] = true;
+            chosen_misses.push_back(best_e);
+            ++misses;
+          }
+          slot_pinned[slot] = true;
+          cache.slot_last_used[slot] = ++cache.clock;
+          chosen_flag[best_e] = true;
+          const int64_t eff_rem = align_up(best_c, 256);
+          const int64_t eff_add = align_up((best_c + 7) / 8, 256);
+          rank_load[max_r] -= eff_rem;
+          for (int r = 0; r < 8; ++r) rank_load[r] += eff_add;
+        }
+
+        if (chosen_hits.empty() && chosen_misses.empty()) {
+          const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
+          routed = w4a8_->forward_ragged_masked(
+              input, indices, weights, config_.prefill_ragged_provider,
+              direct_bf16, 0ULL, rank_load[my_rank]);
+        } else {
+          int64_t max_r_misses = 0;
+          for (int r = 0; r < 8; ++r) {
+            max_r_misses = std::max<int64_t>(
+                max_r_misses, static_cast<int64_t>(rank_misses[r].size()));
+          }
+
+          // Step 1 (ONLY if misses > 0): Launch async AllGather BEFORE Step 2 compute!
+          c10::intrusive_ptr<c10d::Work> ag_work;
+          torch::Tensor send_slice, recv_slice;
+          if (max_r_misses > 0) {
+            const DeepseekV41ProfileRange brange("V41/MoE/ep_balance_bcast");
+            auto& ag = get_ag_buf(input.device(), max_r_misses);
+            const int64_t send_bytes = max_r_misses * exp_bytes;
+            send_slice = ag.send_u8.narrow(0, 0, send_bytes);
+            recv_slice = ag.recv_u8.narrow(0, 0, 8 * send_bytes).view({8, send_bytes});
+            for (int64_t idx = 0; idx < static_cast<int64_t>(rank_misses[my_rank].size()); ++idx) {
+              const int loc_e = rank_misses[my_rank][idx].first - my_rank * 48;
+              const int64_t off = idx * exp_bytes;
+              send_slice.narrow(0, off, gu_bytes)
+                  .copy_(gu_ref[loc_e].view(torch::kUInt8).flatten());
+              send_slice.narrow(0, off + gu_bytes, gs_bytes)
+                  .copy_(gs_ref[loc_e].view(torch::kUInt8).flatten());
+              send_slice.narrow(0, off + gu_bytes + gs_bytes, dn_bytes)
+                  .copy_(dn_ref[loc_e].view(torch::kUInt8).flatten());
+              send_slice.narrow(0, off + gu_bytes + gs_bytes + dn_bytes, ds_bytes)
+                  .copy_(ds_ref[loc_e].view(torch::kUInt8).flatten());
+            }
+            ag_work = ep_group_->allgather_base_async(send_slice, recv_slice);
+          }
+
+          // Step 2: Run ONE unified m256 ragged GEMM over (local unsplit + cached HITS),
+          // 100% OVERLAPPED with ag_work if any misses exist!
+          int32_t* mp = cache.expert_map_cpu.data_ptr<int32_t>();
+          std::fill(mp, mp + 384, -1);
+          int64_t known_total_main = 0;
+          int64_t max_active_slot = 48;
+          for (int k = 0; k < 48; ++k) {
+            const int e = my_rank * 48 + k;
+            if (missed_flag[e]) {
+              // Own expert that is a miss -> already in [0..47], compute our 1/8 share right now!
+              mp[e] = k | 0x40000000;
+              known_total_main += align_up(rem_cnt[e], 256);
+            } else if (chosen_flag[e]) {
+              mp[e] = k | 0x40000000;
+              known_total_main += align_up(rem_cnt[e], 256);
+            } else {
+              mp[e] = k;
+              known_total_main += align_up(cnt[e], 256);
+            }
+          }
+          for (int32_t e : chosen_hits) {
+            if (e >= my_rank * 48 && e < (my_rank + 1) * 48) continue;
+            const int32_t dst_slot = 48 + cache.expert_to_slot[e];
+            mp[e] = dst_slot | 0x40000000;
+            known_total_main += align_up(rem_cnt[e], 256);
+            if (dst_slot + 1 > max_active_slot) max_active_slot = dst_slot + 1;
+          }
+          cache.expert_map_gpu.copy_(cache.expert_map_cpu, /*non_blocking=*/true);
+
+          {
+            const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
+            routed = w4a8_->forward_ragged_unified(
+                input,
+                indices,
+                weights,
+                cache.expert_map_gpu,
+                max_active_slot,
+                my_rank,
+                config_.prefill_ragged_provider,
+                direct_bf16,
+                known_total_main);
+          }
+
+          // Step 3 (ONLY if remote misses exist): 0 ms wait (hidden behind Step 2!),
+          // unpack remote misses into unified[48 + slot], and accumulate with ZERO .item() sync!
+          if (ag_work.defined()) {
+            ag_work->wait();
+            auto& u_gu = w4a8_->unified_gate_up();
+            auto& u_gs = w4a8_->unified_gate_up_scale();
+            auto& u_dn = w4a8_->unified_down();
+            auto& u_ds = w4a8_->unified_down_scale();
+            int32_t* mm = cache.expert_map_miss_cpu.data_ptr<int32_t>();
+            std::fill(mm, mm + 384, -1);
+            int64_t known_total_miss = 0;
+            int64_t max_miss_slot = 0;
+            for (int r = 0; r < 8; ++r) {
+              if (r == my_rank) continue;  // own misses already computed in Step 2!
+              for (int64_t idx = 0; idx < static_cast<int64_t>(rank_misses[r].size()); ++idx) {
+                const int32_t e = rank_misses[r][idx].first;
+                const int32_t dst_slot = 48 + rank_misses[r][idx].second;
+                const int64_t off = idx * exp_bytes;
+                auto r_row = recv_slice[r];
+                u_gu[dst_slot].view(torch::kUInt8).flatten()
+                    .copy_(r_row.narrow(0, off, gu_bytes));
+                u_gs[dst_slot].view(torch::kUInt8).flatten()
+                    .copy_(r_row.narrow(0, off + gu_bytes, gs_bytes));
+                u_dn[dst_slot].view(torch::kUInt8).flatten()
+                    .copy_(r_row.narrow(0, off + gu_bytes + gs_bytes, dn_bytes));
+                u_ds[dst_slot].view(torch::kUInt8).flatten()
+                    .copy_(r_row.narrow(0, off + gu_bytes + gs_bytes + dn_bytes, ds_bytes));
+                mm[e] = dst_slot;
+                known_total_miss += align_up(rem_cnt[e], 256);
+                if (dst_slot + 1 > max_miss_slot) max_miss_slot = dst_slot + 1;
+              }
+            }
+            if (known_total_miss > 0) {
+              const DeepseekV41ProfileRange hrange("V41/MoE/ep_balance_ragged");
+              cache.expert_map_miss_gpu.copy_(cache.expert_map_miss_cpu, /*non_blocking=*/true);
+              kernel::musa::deepseek_v41_prefill_ragged_experts_mapped_add(
+                  input.contiguous(),
+                  indices.contiguous(),
+                  weights.contiguous(),
+                  u_gu.narrow(0, 0, max_miss_slot),
+                  u_gs.narrow(0, 0, max_miss_slot),
+                  u_dn.narrow(0, 0, max_miss_slot),
+                  u_ds.narrow(0, 0, max_miss_slot),
+                  cache.expert_map_miss_gpu,
+                  my_rank,
+                  /*alignment=*/256,
+                  w4a8_->gate_up_input_scale(),
+                  w4a8_->down_input_scale(),
+                  w4a8_->limit(),
+                  config_.prefill_ragged_provider,
+                  routed,
+                  known_total_miss);
+            }
+          }
+          const int64_t after_max = *std::max_element(rank_load, rank_load + 8);
+          LOG_FIRST_N(INFO, 25)
+              << "V41_W44_HYBRID_UNIFIED_MOE rows=" << input.size(0)
+              << " hits=" << hits << " misses=" << misses
+              << " ag_rounds=" << max_r_misses
+              << " filled=" << cache.num_filled << "/" << cache.cap
+              << " before_max=" << before_max << " after_max=" << after_max
+              << " before_mean=" << before_mean;
+        }
+      } else {
+        const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
+        routed = w4a8_->forward_ragged(
+            input, indices, weights, config_.prefill_ragged_provider,
+            direct_bf16, /*allow_buddy=*/true);
+      }
     } else if (config_.prefill_compact_experts &&
                input.size(0) > kDeepseekV41PrefillTileRows) {
       routed = w4a8_->forward_compact(input, indices, weights);
     }
     if (!routed.defined()) {
-      routed = forward_w4a8(input, indices, weights);
-    }
-    static const bool overlap_shared_rs =
-        util::get_bool_env("XLLM_DSV41_PREFILL_SHARED_RS_OVERLAP", true);
-    torch::Tensor shared_out;
-    SharedOverlapStream* overlap_ctx = nullptr;
-    const c10::Stream main_stream =
-        c10::musa::getCurrentMUSAStream(local.device().index()).unwrap();
-    const c10::impl::VirtualGuardImpl stream_impl(local.device().type());
-    if (overlap_shared_rs && local.size(0) >= 64) {
-      SharedOverlapStream& ctx = shared_overlap_stream(local.device());
-      if (ctx.stream != main_stream) {
-        overlap_ctx = &ctx;
-        ctx.fork_event.record(main_stream);
-        ctx.fork_event.block(ctx.stream);
-        stream_impl.recordDataPtrOnStream(local.storage().data_ptr(),
-                                          ctx.stream);
-        {
-          const c10::StreamGuard guard(ctx.stream);
-          const DeepseekV41ProfileRange shared_range("V41/MoE/shared_overlap");
-          shared_out = shared_.forward(local);
-        }
-        ctx.join_event.record(ctx.stream);
-      }
+      routed = forward_w4a8(input, indices, weights, direct_bf16);
     }
     if (direct_bf16 ||
         (prefill_bf16_ep_reduce && local.scalar_type() == torch::kBFloat16)) {
       torch::Tensor rs_in =
           routed.scalar_type() == torch::kBFloat16 ? routed
                                                    : routed.to(torch::kBFloat16);
-      torch::Tensor reduced_bf16 = torch::empty_like(local);
+      if (late_shared_overlap) {
+        launch_shared_overlap();
+      }
+      torch::Tensor reduced_bf16;
       {
         const DeepseekV41ProfileRange reduction_range(
             "V41/MoE/EP_reduce_scatter_bf16");
-        ep_group_->reduce_scatter(rs_in, reduced_bf16);
+        static const bool ipc_tiny_prefill =
+            util::get_bool_env("XLLM_DSV41_PREFILL_IPC_SMALL_COLL", false);
+        torch::Tensor rsc = rs_in.contiguous();
+        // Wave 5D-2: Strictly cap prefill IPC RS <= 2MB (disjoint from FUSED_1BARRIER [4MB..8MB)!).
+        if (ipc_tiny_prefill && static_cast<int64_t>(rsc.nbytes()) <= 2 * 1024 * 1024) {
+          if (auto crs = musa_reduce_scatter_custom(ep_group_, rsc)) {
+            reduced_bf16 = std::move(*crs);
+          }
+        }
+        if (!reduced_bf16.defined()) {
+          reduced_bf16 = torch::empty_like(local);
+          ep_group_->reduce_scatter(rsc, reduced_bf16);
+        }
       }
       LOG_FIRST_N(INFO, 2)
           << "Native V4.1 P BF16 EP reduce-scatter direct=" << direct_bf16
@@ -461,6 +1453,136 @@ class DeepseekV41Moe final {
     }
     output.add_(shared_out.to(torch::kFloat32));
     return output.to(local.scalar_type());
+  }
+
+  // D3: DP8-sharded batched decode on ep_group_ (dp_size=1 unified server, B=8,16,32).
+  // Reuses the proven sender-FP8 packed IPC AllGather + W4A8 forward_packed_fp8
+  // + direct BF16 IPC ReduceScatter + local shared expert combine!
+  torch::Tensor forward_dp_sharded_decode(
+      const torch::Tensor& local_input,
+      const std::optional<torch::Tensor>& local_ids,
+      DeepseekV41FusedMhcTail* fused_mhc = nullptr) {
+    const DeepseekV41ProfileRange range("V41/MoE/DP8_sharded_decode");
+    if (config_.dense) {
+      return shared_.forward(local_input);
+    }
+    CHECK(ep_group_ != nullptr && ep_group_->world_size() > 1 && w4a8_ != nullptr);
+    torch::Tensor route_weights;
+    torch::Tensor indices;
+    {
+      const DeepseekV41ProfileRange gate_range("V41/MoE/gate");
+      std::tie(route_weights, indices) = gate_->forward(local_input, local_ids);
+    }
+    const int64_t total_rows = local_input.size(0) * ep_group_->world_size();
+    const bool want_direct_bf16_rs =
+        local_input.scalar_type() == torch::kBFloat16 && total_rows <= 512;
+    const bool fp8_eligible =
+        config_.w4a8_static_activation && !weights_.expert_input_scale.empty() &&
+        weights_.expert_input_scale[0] > 0.0 && local_input.dim() == 2 &&
+        local_input.scalar_type() == torch::kBFloat16 &&
+        local_input.size(1) % 128 == 0 && total_rows <= 512 &&
+        common_gather_scale_.value_or(false);
+    torch::Tensor routed;
+    if (fp8_eligible) {
+      torch::Tensor packed_local =
+          kernel::musa::deepseek_v41_dp_pack_moe_inputs_fp8(
+              local_input.contiguous(),
+              route_weights.contiguous(),
+              indices.contiguous(),
+              weights_.expert_input_scale[0]);
+      torch::Tensor packed_global;
+      if (auto custom_ag = musa_allgather_custom(ep_group_, packed_local)) {
+        packed_global = custom_ag->flatten(0, 1);
+      } else {
+        packed_global =
+            ep_group_->allgather_base_sync(packed_local).flatten(0, 1);
+      }
+      LOG_FIRST_N(INFO, 2)
+          << "V41_D3_DP8_MOE_ACTIVE backend=fp8_packed_ipc rows="
+          << packed_global.size(0) << " local_rows=" << local_input.size(0);
+      static const bool fused_w4a8_rs_mhc =
+          util::get_bool_env("XLLM_DSV41_DECODE_W4A8_AR_MHC_FUSED", true);
+      static const bool fused_ar_mhc_dp8_top =
+          util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
+      if (fused_w4a8_rs_mhc && fused_ar_mhc_dp8_top && want_direct_bf16_rs &&
+          fused_mhc != nullptr && fused_mhc->residual != nullptr &&
+          packed_global.size(0) <= 96) {
+        auto [down_raw, rr_raw, rw_raw, ids_raw, first_exp] =
+            w4a8_->forward_packed_fp8_raw(packed_global, local_input.size(1), indices.size(1));
+        torch::Tensor shared_out = shared_.forward(local_input).contiguous();
+        std::optional<torch::Tensor> opt_hpre =
+            fused_mhc->h_pre != nullptr ? std::make_optional(*fused_mhc->h_pre) : std::nullopt;
+        std::optional<torch::Tensor> opt_nw =
+            fused_mhc->norm_w != nullptr ? std::make_optional(*fused_mhc->norm_w) : std::nullopt;
+        auto fused_res = musa_w4a8_combine_rs_mhc_custom(
+            ep_group_, down_raw, ids_raw, rr_raw, rw_raw, first_exp,
+            shared_out, *fused_mhc->residual, *fused_mhc->h_post, *fused_mhc->h_comb,
+            opt_hpre, opt_nw, fused_mhc->eps);
+        if (fused_res.has_value()) {
+          fused_mhc->res1_out = std::move(fused_res->first);
+          fused_mhc->norm_out = std::move(fused_res->second);
+          fused_mhc->applied = true;
+          LOG_FIRST_N(INFO, 2) << "V41_W5H_FUSED_DP8_W4A8_RS_MHC_ACTIVE local_rows=" << local_input.size(0);
+          return torch::Tensor{};
+        }
+      }
+      routed = w4a8_->forward_packed_fp8(
+          packed_global, local_input.size(1), indices.size(1), want_direct_bf16_rs);
+    } else {
+      torch::Tensor packed_local = kernel::musa::deepseek_v4_dp_pack_moe_inputs(
+          local_input, route_weights, indices);
+      torch::Tensor packed_global;
+      if (auto custom_ag = musa_allgather_custom(ep_group_, packed_local)) {
+        packed_global = custom_ag->flatten(0, 1);
+      } else {
+        packed_global =
+            ep_group_->allgather_base_sync(packed_local).flatten(0, 1);
+      }
+      auto [global_input, global_weights, global_ids] =
+          kernel::musa::deepseek_v4_dp_unpack_moe_inputs(
+              packed_global,
+              local_input.size(1),
+              local_input.scalar_type(),
+              route_weights.size(1),
+              route_weights.scalar_type(),
+              indices.scalar_type());
+      routed = w4a8_->forward(
+          global_input, global_ids, global_weights, want_direct_bf16_rs);
+    }
+    torch::Tensor rs_in =
+        routed.scalar_type() == torch::kBFloat16
+            ? routed.contiguous()
+            : routed.to(torch::kBFloat16).contiguous();
+    torch::Tensor shared_out = shared_.forward(local_input).contiguous();
+    static const bool fused_ar_mhc_dp8 =
+        util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
+    if (fused_ar_mhc_dp8 && fused_mhc != nullptr && fused_mhc->residual != nullptr &&
+        rs_in.scalar_type() == torch::kBFloat16 && shared_out.scalar_type() == torch::kBFloat16) {
+      std::optional<torch::Tensor> opt_hpre =
+          fused_mhc->h_pre != nullptr ? std::make_optional(*fused_mhc->h_pre) : std::nullopt;
+      std::optional<torch::Tensor> opt_nw =
+          fused_mhc->norm_w != nullptr ? std::make_optional(*fused_mhc->norm_w) : std::nullopt;
+      auto fused_res = musa_reduce_scatter_add_mhc_post_norm_custom(
+          ep_group_, rs_in, shared_out, *fused_mhc->residual,
+          *fused_mhc->h_post, *fused_mhc->h_comb, opt_hpre, opt_nw, fused_mhc->eps);
+      if (fused_res.has_value()) {
+        fused_mhc->res1_out = std::move(fused_res->first);
+        fused_mhc->norm_out = std::move(fused_res->second);
+        fused_mhc->applied = true;
+        LOG_FIRST_N(INFO, 2) << "V41_W5G_FUSED_DP8_RS_ADD_MHC_ACTIVE local_rows=" << local_input.size(0);
+        return torch::Tensor{};
+      }
+    }
+    torch::Tensor local_routed_bf16;
+    if (auto custom_rs = musa_reduce_scatter_custom(ep_group_, rs_in)) {
+      local_routed_bf16 = custom_rs->contiguous();
+    } else {
+      local_routed_bf16 = torch::empty_like(local_input);
+      ep_group_->reduce_scatter(rs_in, local_routed_bf16);
+    }
+    kernel::musa::deepseek_v41_bf16_add_fp32_inplace(local_routed_bf16,
+                                                     shared_out);
+    return local_routed_bf16;
   }
 
   void forward_empty(int64_t owner_rows, const torch::TensorOptions& options) {
@@ -670,28 +1792,88 @@ class DeepseekV41Moe final {
               << ", bytes="
               << (custom_ar_bf16 ? routed.nbytes() / 2 : routed.nbytes());
         } else {
+          static const bool dp_prefill_bf16_rs =
+              util::get_bool_env("XLLM_DSV41_PREFILL_BF16_EP_REDUCE", false);
+          if (dp_prefill_bf16_rs && routed.size(0) > 512 &&
+              routed.scalar_type() == torch::kFloat32) {
+            routed = routed.to(torch::kBFloat16).contiguous();
+          }
           local_routed = torch::empty(input.sizes(), routed.options());
           const DeepseekV41ProfileRange rs_range("V41/MoE/DP_reduce_scatter");
           dp_group->reduce_scatter(routed, local_routed);
         }
       }
     } else {
-      SelectedMoeInputs gathered = gather_selected_moe_inputs(
-          input,
-          route_weights,
-          indices,
-          *dp->dp_token_nums,
-          *dp->parallel_args);
+      static const bool dp_bcast_gather =
+          util::get_bool_env("XLLM_DSV41_DP_BROADCAST_GATHER", true);
+      const auto& dp_nums = *dp->dp_token_nums;
+      const int64_t world = dp_group->world_size();
+      int64_t total_tokens = 0;
+      int64_t max_tokens = 0;
+      for (int32_t n : dp_nums) {
+        total_tokens += n;
+        if (n > max_tokens) max_tokens = n;
+      }
+      torch::Tensor gathered_hidden;
+      torch::Tensor gathered_weights;
+      torch::Tensor gathered_ids;
+      if (dp_bcast_gather && max_tokens > 128 &&
+          total_tokens * 2 < world * max_tokens) {
+        const DeepseekV41ProfileRange bg_range("V41/MoE/DP_broadcast_gather");
+        const int64_t my_rank = dp_group->rank();
+        gathered_hidden =
+            torch::empty({total_tokens, input.size(1)}, input.options());
+        gathered_weights = torch::empty({total_tokens, route_weights.size(1)},
+                                        route_weights.options());
+        gathered_ids =
+            torch::empty({total_tokens, indices.size(1)}, indices.options());
+        int64_t offset = 0;
+        for (int64_t r = 0; r < world; ++r) {
+          const int64_t n = dp_nums[r];
+          if (n <= 0) continue;
+          torch::Tensor h_slice = gathered_hidden.narrow(0, offset, n);
+          torch::Tensor w_slice = gathered_weights.narrow(0, offset, n);
+          torch::Tensor i_slice = gathered_ids.narrow(0, offset, n);
+          if (r == my_rank) {
+            h_slice.copy_(input);
+            w_slice.copy_(route_weights);
+            i_slice.copy_(indices);
+          }
+          dp_group->broadcast(h_slice, static_cast<int32_t>(r));
+          dp_group->broadcast(w_slice, static_cast<int32_t>(r));
+          dp_group->broadcast(i_slice, static_cast<int32_t>(r));
+          offset += n;
+        }
+        LOG_FIRST_N(INFO, 2)
+            << "V41_DP_BROADCAST_GATHER total_tokens=" << total_tokens
+            << " max_tokens=" << max_tokens << " world=" << world;
+      } else {
+        SelectedMoeInputs gathered = gather_selected_moe_inputs(
+            input,
+            route_weights,
+            indices,
+            *dp->dp_token_nums,
+            *dp->parallel_args);
+        gathered_hidden = std::move(gathered.hidden_states);
+        gathered_weights = std::move(gathered.topk_weights);
+        gathered_ids = std::move(gathered.topk_ids);
+      }
       torch::Tensor routed = compute_local_routed(
-          gathered.hidden_states, gathered.topk_ids, gathered.topk_weights);
+          gathered_hidden, gathered_ids, gathered_weights);
       {
         const DeepseekV41ProfileRange ar_range("V41/MoE/DP_allreduce");
+        static const bool dp_prefill_bf16_ar =
+            util::get_bool_env("XLLM_DSV41_PREFILL_BF16_EP_REDUCE", false);
+        if (dp_prefill_bf16_ar && routed.size(0) > 512 &&
+            routed.scalar_type() == torch::kFloat32) {
+          routed = routed.to(torch::kBFloat16);
+        }
         ep_group_->allreduce(routed);
       }
       local_routed = slice_selected_moe_output(
           routed, *dp->dp_token_nums, *dp->parallel_args);
     }
-    local_routed.add_(shared_.forward(input).to(torch::kFloat32));
+    local_routed.add_(shared_.forward(input).to(local_routed.scalar_type()));
     return local_routed.to(input.scalar_type());
   }
 
@@ -700,6 +1882,25 @@ class DeepseekV41Moe final {
                                      const torch::Tensor& route_weights,
                                      bool output_bf16 = false) {
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
+      if (!config_.prefill_ragged_provider.empty() && input.size(0) > 127) {
+        const DeepseekV41ProfileRange grouped("V41/MoE/dp_prefill_ragged");
+        if (input.size(0) <= kDeepseekV41PrefillMaxRows) {
+          return w4a8_->forward_ragged(
+              input, indices, route_weights, config_.prefill_ragged_provider);
+        }
+        std::vector<torch::Tensor> chunks;
+        for (int64_t start = 0; start < input.size(0);
+             start += kDeepseekV41PrefillMaxRows) {
+          const int64_t count =
+              std::min(kDeepseekV41PrefillMaxRows, input.size(0) - start);
+          chunks.emplace_back(w4a8_->forward_ragged(
+              input.narrow(0, start, count),
+              indices.narrow(0, start, count),
+              route_weights.narrow(0, start, count),
+              config_.prefill_ragged_provider));
+        }
+        return torch::cat(chunks, 0);
+      }
       return forward_w4a8(input, indices, route_weights, output_bf16);
     }
     if (input.size(0) <= 8) {
@@ -735,7 +1936,7 @@ class DeepseekV41Moe final {
       return shared_.forward(input);
     }
     CHECK(ep_group_ != nullptr);
-    CHECK_LE(input.size(0), 512);
+    CHECK_LE(input.size(0), kDeepseekV41PrefillMaxRows);
     const int64_t world = ep_group_->world_size();
     CHECK_EQ(input.size(0) % world, 0);
     const int64_t count = input.size(0) / world;
@@ -847,7 +2048,31 @@ class DeepseekV41Moe final {
   std::unique_ptr<DeepseekV41W4A8Experts> w4a8_;
   std::vector<DeepseekV41PartitionRoutedMlp> experts_;
   ProcessGroup* ep_group_;
+  struct EpHotCache {
+    torch::Tensor expert_map_gpu;
+    torch::Tensor expert_map_cpu;
+    torch::Tensor expert_map_miss_gpu;
+    torch::Tensor expert_map_miss_cpu;
+    int64_t cap = 0;
+    int32_t num_filled = 0;
+    uint64_t clock = 0;
+    std::array<int32_t, 64> slot_to_expert;
+    std::array<int32_t, 384> expert_to_slot;
+    std::array<uint64_t, 64> slot_last_used;
+    EpHotCache() {
+      slot_to_expert.fill(-1);
+      expert_to_slot.fill(-1);
+      slot_last_used.fill(0);
+    }
+  };
+  mutable EpHotCache ep_hot_cache_;
   std::optional<bool> common_gather_scale_;
+  bool decode_shared_tp8_ready_ = false;
+  bool decode_shared_tp8_fp8_ready_ = false;
+  torch::Tensor shared_w13_tp8_bf16_;
+  torch::Tensor shared_w2_tp8_bf16_;
+  torch::Tensor shared_w13_tp8_fp8_, shared_w13_tp8_scale_;
+  torch::Tensor shared_w2_tp8_fp8_pad_, shared_w2_tp8_scale_pad_;
 };
 
 }  // namespace xllm::layer

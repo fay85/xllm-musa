@@ -124,6 +124,44 @@ void all_reduce(int64_t handle,
       buffer != nullptr &&
       (!graph_capture ||
        (use_static_graph_buf && input_bytes <= registered_buffer_size));
+  const int32_t numel = static_cast<int32_t>(output.numel());
+  // Wave 5C-OPT1: Zero-copy 4-slot 1-barrier CustomAR for <= 1MB payloads!
+  static const bool fused_1barrier = []() {
+    const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_FUSED_1BARRIER");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  static const int64_t fused_max_bytes = []() {
+    const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_FUSED_MAX_BYTES");
+    return (e != nullptr && e[0] != '\0') ? std::stoll(e) : int64_t{524288};
+  }();
+  if (fused_1barrier && stage_to_registered &&
+      registered_buffer_size >= 8 * 1024 * 1024 &&
+      input_bytes > 0 && input_bytes <= std::min(fused_max_bytes, registered_buffer_size / 8) &&
+      (collective->world_size_ == 2 || collective->world_size_ == 4 ||
+       collective->world_size_ == 8) &&
+      collective->fully_connected_) {
+    switch (output.scalar_type()) {
+      case at::kFloat:
+        collective->allreduce_fused_1barrier<float>(
+            stream, input.data_ptr<float>(), output.data_ptr<float>(),
+            buffer, static_cast<size_t>(registered_buffer_size), numel);
+        return;
+      case at::kHalf:
+        collective->allreduce_fused_1barrier<half>(
+            stream, reinterpret_cast<const half*>(input.data_ptr()),
+            reinterpret_cast<half*>(output.data_ptr()),
+            buffer, static_cast<size_t>(registered_buffer_size), numel);
+        return;
+      case at::kBFloat16:
+        collective->allreduce_fused_1barrier<nv_bfloat16>(
+            stream, reinterpret_cast<const nv_bfloat16*>(input.data_ptr()),
+            reinterpret_cast<nv_bfloat16*>(output.data_ptr()),
+            buffer, static_cast<size_t>(registered_buffer_size), numel);
+        return;
+      default:
+        break;
+    }
+  }
   if (stage_to_registered) {
     TORCH_CHECK(input_bytes <= registered_buffer_size);
     CUDACHECK(cudaMemcpyAsync(buffer,
@@ -134,11 +172,7 @@ void all_reduce(int64_t handle,
   } else if (buffer == nullptr) {
     buffer = input.data_ptr();
   }
-  // Stage into the permanently IPC-registered buffer during graph capture when
-  // enabled so asymmetric DP graph captures never couple transient graph
-  // addresses across ranks.
   void* collective_input = stage_to_registered ? buffer : input.data_ptr();
-  const int32_t numel = static_cast<int32_t>(output.numel());
   switch (output.scalar_type()) {
     case at::kFloat:
       collective->allreduce<float>(stream,
@@ -188,6 +222,22 @@ void all_gather(int64_t handle,
       buffer != nullptr &&
       (!graph_capture ||
        (use_static_graph_buf && input_bytes <= registered_buffer_size));
+  // Wave 5F-2: Zero-copy 4-slot rotating 1-barrier AllGather (<= 1MB)!
+  static const bool fused_ag_1barrier = []() {
+    const char* e = std::getenv("XLLM_MUSA_CUSTOM_AG_FUSED_1BARRIER");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  if (fused_ag_1barrier && stage_to_registered &&
+      registered_buffer_size >= 8 * 1024 * 1024 &&
+      input_bytes > 0 && input_bytes <= std::min(int64_t{1048576}, registered_buffer_size / 8) &&
+      (collective->world_size_ == 2 || collective->world_size_ == 4 ||
+       collective->world_size_ == 8) &&
+      collective->fully_connected_) {
+    collective->allgather_fused_1barrier(
+        stream, input.data_ptr(), output.data_ptr(), buffer,
+        static_cast<size_t>(registered_buffer_size), static_cast<size_t>(input_bytes));
+    return;
+  }
   if (stage_to_registered) {
     TORCH_CHECK(input_bytes <= registered_buffer_size);
     CUDACHECK(cudaMemcpyAsync(buffer,
@@ -228,6 +278,40 @@ void reduce_scatter(int64_t handle,
       buffer != nullptr &&
       (!graph_capture ||
        (use_static_graph_buf && input_bytes <= registered_buffer_size));
+  const int slice_numel = static_cast<int>(output.numel());
+  // Wave 5F-2: Zero-copy 4-slot rotating 1-barrier ReduceScatter (<= 1MB, covers DP8 C=8 & C=16)!
+  static const bool fused_rs_1barrier = []() {
+    const char* e = std::getenv("XLLM_MUSA_CUSTOM_RS_FUSED_1BARRIER");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  if (fused_rs_1barrier && stage_to_registered &&
+      registered_buffer_size >= 8 * 1024 * 1024 &&
+      input_bytes > 0 && input_bytes <= std::min(int64_t{1048576}, registered_buffer_size / 8) &&
+      (collective->world_size_ == 2 || collective->world_size_ == 4 ||
+       collective->world_size_ == 8) &&
+      collective->fully_connected_) {
+    switch (input.scalar_type()) {
+      case at::kFloat:
+        collective->reduce_scatter_fused_1barrier<float>(
+            stream, input.data_ptr<float>(), output.data_ptr<float>(),
+            buffer, static_cast<size_t>(registered_buffer_size), slice_numel);
+        return;
+      case at::kHalf:
+        collective->reduce_scatter_fused_1barrier<half>(
+            stream, reinterpret_cast<const half*>(input.data_ptr()),
+            reinterpret_cast<half*>(output.data_ptr()),
+            buffer, static_cast<size_t>(registered_buffer_size), slice_numel);
+        return;
+      case at::kBFloat16:
+        collective->reduce_scatter_fused_1barrier<nv_bfloat16>(
+            stream, reinterpret_cast<const nv_bfloat16*>(input.data_ptr()),
+            reinterpret_cast<nv_bfloat16*>(output.data_ptr()),
+            buffer, static_cast<size_t>(registered_buffer_size), slice_numel);
+        return;
+      default:
+        break;
+    }
+  }
   if (stage_to_registered) {
     TORCH_CHECK(input_bytes <= registered_buffer_size);
     CUDACHECK(cudaMemcpyAsync(buffer,
@@ -239,7 +323,6 @@ void reduce_scatter(int64_t handle,
     buffer = input.data_ptr();
   }
   void* collective_input = stage_to_registered ? buffer : input.data_ptr();
-  const int slice_numel = static_cast<int>(output.numel());
   switch (input.scalar_type()) {
     case at::kFloat:
       collective->reduce_scatter<float>(
@@ -265,6 +348,234 @@ void reduce_scatter(int64_t handle,
     default:
       TORCH_CHECK(false, "custom reduce-scatter dtype is not supported");
   }
+}
+
+
+void all_reduce_mhc_post_norm(int64_t handle,
+                              torch::Tensor& input,
+                              torch::Tensor& opt_addend,
+                              torch::Tensor& residual,
+                              torch::Tensor& h_post,
+                              torch::Tensor& h_comb,
+                              torch::Tensor& h_pre,
+                              torch::Tensor& norm_w,
+                              double eps,
+                              torch::Tensor& res1_out,
+                              torch::Tensor& norm_out,
+                              int64_t registered_buffer,
+                              int64_t registered_buffer_size) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const c10::cuda::CUDAGuard guard(input.device());
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const int M = static_cast<int>(input.size(0));
+  const int hidden = static_cast<int>(input.size(1));
+  TORCH_CHECK(input.scalar_type() == at::kBFloat16 && hidden % 8 == 0);
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  TORCH_CHECK(buffer != nullptr && registered_buffer_size >= 8 * 1024 * 1024);
+  const nv_bfloat16* add_ptr = opt_addend.numel() > 0
+      ? reinterpret_cast<const nv_bfloat16*>(opt_addend.data_ptr())
+      : nullptr;
+  const float* hpre_ptr = h_pre.numel() > 0 ? h_pre.data_ptr<float>() : nullptr;
+  const nv_bfloat16* nw_ptr = norm_w.numel() > 0
+      ? reinterpret_cast<const nv_bfloat16*>(norm_w.data_ptr())
+      : nullptr;
+  nv_bfloat16* nout_ptr = norm_out.numel() > 0
+      ? reinterpret_cast<nv_bfloat16*>(norm_out.data_ptr())
+      : nullptr;
+  collective->allreduce_mhc_post_norm_1barrier(
+      stream,
+      reinterpret_cast<const nv_bfloat16*>(input.data_ptr()),
+      add_ptr,
+      reinterpret_cast<const nv_bfloat16*>(residual.data_ptr()),
+      h_post.data_ptr<float>(),
+      h_comb.data_ptr<float>(),
+      hpre_ptr,
+      nw_ptr,
+      reinterpret_cast<nv_bfloat16*>(res1_out.data_ptr()),
+      nout_ptr,
+      M,
+      hidden,
+      static_cast<float>(eps),
+      buffer,
+      static_cast<size_t>(registered_buffer_size));
+}
+
+void reduce_scatter_add_mhc_post_norm(int64_t handle,
+                                      torch::Tensor& input,
+                                      torch::Tensor& opt_local_addend,
+                                      torch::Tensor& residual,
+                                      torch::Tensor& h_post,
+                                      torch::Tensor& h_comb,
+                                      torch::Tensor& h_pre,
+                                      torch::Tensor& norm_w,
+                                      double eps,
+                                      torch::Tensor& res1_out,
+                                      torch::Tensor& norm_out,
+                                      int64_t registered_buffer,
+                                      int64_t registered_buffer_size) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const c10::cuda::CUDAGuard guard(input.device());
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const int local_M = static_cast<int>(residual.size(0));
+  const int hidden = static_cast<int>(residual.size(2));
+  TORCH_CHECK(input.scalar_type() == at::kBFloat16 && hidden % 8 == 0);
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  TORCH_CHECK(buffer != nullptr && registered_buffer_size >= 8 * 1024 * 1024);
+  const nv_bfloat16* add_ptr = opt_local_addend.numel() > 0
+      ? reinterpret_cast<const nv_bfloat16*>(opt_local_addend.data_ptr())
+      : nullptr;
+  const float* hpre_ptr = h_pre.numel() > 0 ? h_pre.data_ptr<float>() : nullptr;
+  const nv_bfloat16* nw_ptr = norm_w.numel() > 0
+      ? reinterpret_cast<const nv_bfloat16*>(norm_w.data_ptr())
+      : nullptr;
+  nv_bfloat16* nout_ptr = norm_out.numel() > 0
+      ? reinterpret_cast<nv_bfloat16*>(norm_out.data_ptr())
+      : nullptr;
+  collective->reduce_scatter_add_mhc_post_norm_1barrier(
+      stream,
+      reinterpret_cast<const nv_bfloat16*>(input.data_ptr()),
+      add_ptr,
+      reinterpret_cast<const nv_bfloat16*>(residual.data_ptr()),
+      h_post.data_ptr<float>(),
+      h_comb.data_ptr<float>(),
+      hpre_ptr,
+      nw_ptr,
+      reinterpret_cast<nv_bfloat16*>(res1_out.data_ptr()),
+      nout_ptr,
+      local_M,
+      hidden,
+      static_cast<float>(eps),
+      buffer,
+      static_cast<size_t>(registered_buffer_size));
+}
+
+void all_gather_argmax(int64_t handle,
+                       torch::Tensor& packed_in,
+                       torch::Tensor& prev_out,
+                       torch::Tensor& tokens_out,
+                       int64_t step_col,
+                       int64_t registered_buffer,
+                       int64_t registered_buffer_size) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const c10::cuda::CUDAGuard guard(packed_in.device());
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const int B = static_cast<int>(packed_in.size(0));
+  const int n_spec = static_cast<int>(tokens_out.size(1));
+  TORCH_CHECK(B > 0 && B <= 1024 && packed_in.size(1) == 4);
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  TORCH_CHECK(buffer != nullptr && registered_buffer_size >= 8 * 1024 * 1024);
+  int64_t* prev_ptr = prev_out.numel() > 0 ? prev_out.data_ptr<int64_t>() : nullptr;
+  collective->allgather_argmax_1barrier(
+      stream,
+      packed_in.data_ptr(),
+      prev_ptr,
+      tokens_out.data_ptr<int64_t>(),
+      B,
+      n_spec,
+      static_cast<int>(step_col),
+      buffer,
+      static_cast<size_t>(registered_buffer_size));
+}
+
+
+void w4a8_combine_ar_mhc(int64_t handle,
+                         torch::Tensor& expert_output,
+                         torch::Tensor& expert_ids,
+                         torch::Tensor& route_rows,
+                         torch::Tensor& route_weights,
+                         int64_t first_expert,
+                         torch::Tensor& opt_addend,
+                         torch::Tensor& residual,
+                         torch::Tensor& h_post,
+                         torch::Tensor& h_comb,
+                         torch::Tensor& h_pre,
+                         torch::Tensor& norm_w,
+                         double eps,
+                         torch::Tensor& res1_out,
+                         torch::Tensor& norm_out,
+                         int64_t registered_buffer,
+                         int64_t registered_buffer_size) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const c10::cuda::CUDAGuard guard(expert_output.device());
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const int M = static_cast<int>(expert_ids.size(0));
+  const int topk = static_cast<int>(expert_ids.size(1));
+  const int capacity = static_cast<int>(expert_output.size(1));
+  const int hidden = static_cast<int>(expert_output.size(2));
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  const nv_bfloat16* add_ptr = opt_addend.numel() > 0
+      ? reinterpret_cast<const nv_bfloat16*>(opt_addend.data_ptr()) : nullptr;
+  const float* hpre_ptr = h_pre.numel() > 0 ? h_pre.data_ptr<float>() : nullptr;
+  const nv_bfloat16* nw_ptr = norm_w.numel() > 0
+      ? reinterpret_cast<const nv_bfloat16*>(norm_w.data_ptr()) : nullptr;
+  nv_bfloat16* nout_ptr = norm_out.numel() > 0
+      ? reinterpret_cast<nv_bfloat16*>(norm_out.data_ptr()) : nullptr;
+  collective->w4a8_combine_ar_mhc_1barrier(
+      stream,
+      reinterpret_cast<const nv_bfloat16*>(expert_output.data_ptr()),
+      expert_ids.data_ptr<int64_t>(),
+      route_rows.data_ptr<int32_t>(),
+      route_weights.data_ptr<float>(),
+      add_ptr,
+      reinterpret_cast<const nv_bfloat16*>(residual.data_ptr()),
+      h_post.data_ptr<float>(),
+      h_comb.data_ptr<float>(),
+      hpre_ptr,
+      nw_ptr,
+      reinterpret_cast<nv_bfloat16*>(res1_out.data_ptr()),
+      nout_ptr,
+      M, hidden, topk, static_cast<int>(first_expert), capacity,
+      static_cast<float>(eps), buffer, static_cast<size_t>(registered_buffer_size));
+}
+
+void w4a8_combine_rs_mhc(int64_t handle,
+                         torch::Tensor& expert_output,
+                         torch::Tensor& expert_ids,
+                         torch::Tensor& route_rows,
+                         torch::Tensor& route_weights,
+                         int64_t first_expert,
+                         torch::Tensor& opt_local_addend,
+                         torch::Tensor& residual,
+                         torch::Tensor& h_post,
+                         torch::Tensor& h_comb,
+                         torch::Tensor& h_pre,
+                         torch::Tensor& norm_w,
+                         double eps,
+                         torch::Tensor& res1_out,
+                         torch::Tensor& norm_out,
+                         int64_t registered_buffer,
+                         int64_t registered_buffer_size) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const c10::cuda::CUDAGuard guard(expert_output.device());
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const int local_M = static_cast<int>(residual.size(0));
+  const int topk = static_cast<int>(expert_ids.size(1));
+  const int capacity = static_cast<int>(expert_output.size(1));
+  const int hidden = static_cast<int>(expert_output.size(2));
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  const nv_bfloat16* add_ptr = opt_local_addend.numel() > 0
+      ? reinterpret_cast<const nv_bfloat16*>(opt_local_addend.data_ptr()) : nullptr;
+  const float* hpre_ptr = h_pre.numel() > 0 ? h_pre.data_ptr<float>() : nullptr;
+  const nv_bfloat16* nw_ptr = norm_w.numel() > 0
+      ? reinterpret_cast<const nv_bfloat16*>(norm_w.data_ptr()) : nullptr;
+  nv_bfloat16* nout_ptr = norm_out.numel() > 0
+      ? reinterpret_cast<nv_bfloat16*>(norm_out.data_ptr()) : nullptr;
+  collective->w4a8_combine_rs_mhc_1barrier(
+      stream,
+      reinterpret_cast<const nv_bfloat16*>(expert_output.data_ptr()),
+      expert_ids.data_ptr<int64_t>(),
+      route_rows.data_ptr<int32_t>(),
+      route_weights.data_ptr<float>(),
+      add_ptr,
+      reinterpret_cast<const nv_bfloat16*>(residual.data_ptr()),
+      h_post.data_ptr<float>(),
+      h_comb.data_ptr<float>(),
+      hpre_ptr,
+      nw_ptr,
+      reinterpret_cast<nv_bfloat16*>(res1_out.data_ptr()),
+      nout_ptr,
+      local_M, hidden, topk, static_cast<int>(first_expert), capacity,
+      static_cast<float>(eps), buffer, static_cast<size_t>(registered_buffer_size));
 }
 
 void dispose(int64_t handle) {
@@ -314,6 +625,30 @@ TORCH_LIBRARY(_C_custom_ar, m) {
   m.def(
       "reduce_scatter(int fa, Tensor inp, Tensor! out, int reg_buffer, "
       "int reg_buffer_sz_bytes) -> ()");
+  m.def(
+      "all_reduce_mhc_post_norm(int fa, Tensor inp, Tensor opt_addend, "
+      "Tensor residual, Tensor h_post, Tensor h_comb, Tensor h_pre, "
+      "Tensor norm_w, float eps, Tensor! res1_out, Tensor! norm_out, "
+      "int reg_buffer, int reg_buffer_sz_bytes) -> ()");
+  m.def(
+      "reduce_scatter_add_mhc_post_norm(int fa, Tensor inp, Tensor opt_local_addend, "
+      "Tensor residual, Tensor h_post, Tensor h_comb, Tensor h_pre, "
+      "Tensor norm_w, float eps, Tensor! res1_out, Tensor! norm_out, "
+      "int reg_buffer, int reg_buffer_sz_bytes) -> ()");
+  m.def(
+      "all_gather_argmax(int fa, Tensor packed_in, Tensor! prev_out, "
+      "Tensor! tokens_out, int step_col, int reg_buffer, "
+      "int reg_buffer_sz_bytes) -> ()");
+  m.def(
+      "w4a8_combine_ar_mhc(int fa, Tensor expert_output, Tensor expert_ids, "
+      "Tensor route_rows, Tensor route_weights, int first_expert, Tensor opt_addend, "
+      "Tensor residual, Tensor h_post, Tensor h_comb, Tensor h_pre, Tensor norm_w, "
+      "float eps, Tensor! res1_out, Tensor! norm_out, int reg_buffer, int reg_buffer_sz_bytes) -> ()");
+  m.def(
+      "w4a8_combine_rs_mhc(int fa, Tensor expert_output, Tensor expert_ids, "
+      "Tensor route_rows, Tensor route_weights, int first_expert, Tensor opt_local_addend, "
+      "Tensor residual, Tensor h_post, Tensor h_comb, Tensor h_pre, Tensor norm_w, "
+      "float eps, Tensor! res1_out, Tensor! norm_out, int reg_buffer, int reg_buffer_sz_bytes) -> ()");
   m.def("dispose(int fa) -> ()");
   m.def("meta_size() -> int");
   m.def("register_buffer(int fa, int[] ipc_tensors) -> ()");
@@ -331,6 +666,11 @@ TORCH_LIBRARY_IMPL(_C_custom_ar, PrivateUse1, m) {
   m.impl("all_reduce", all_reduce);
   m.impl("all_gather", all_gather);
   m.impl("reduce_scatter", reduce_scatter);
+  m.impl("all_reduce_mhc_post_norm", all_reduce_mhc_post_norm);
+  m.impl("reduce_scatter_add_mhc_post_norm", reduce_scatter_add_mhc_post_norm);
+  m.impl("all_gather_argmax", all_gather_argmax);
+  m.impl("w4a8_combine_ar_mhc", w4a8_combine_ar_mhc);
+  m.impl("w4a8_combine_rs_mhc", w4a8_combine_rs_mhc);
 }
 
 TORCH_LIBRARY_IMPL(_C_custom_ar, CPU, m) {

@@ -26,7 +26,8 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
                                          const torch::Tensor& positions,
                                          int64_t committed,
                                          int64_t ratio,
-                                         const std::string& aot_directory) {
+                                         const std::string& aot_directory,
+                                         const torch::Tensor& visible_prepared) {
   CHECK(query.defined() && keys.defined() && weights.defined() &&
         positions.defined());
   CHECK(query.device().type() == torch::kPrivateUse1);
@@ -61,10 +62,13 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
     output.fill_(-std::numeric_limits<float>::infinity());
     return output;
   }
-  const torch::Tensor visible = torch::floor_divide(positions + 1, ratio)
-                                    .clamp(0, committed)
-                                    .to(torch::kInt32)
-                                    .contiguous();
+  const torch::Tensor visible =
+      visible_prepared.defined()
+          ? visible_prepared.contiguous()
+          : torch::floor_divide(positions + 1, ratio)
+                .clamp(0, committed)
+                .to(torch::kInt32)
+                .contiguous();
   static const std::string mate_indexer_so = []() {
     const char* p = std::getenv("XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO");
     return (p != nullptr && p[0] != 0) ? std::string(p) : std::string();

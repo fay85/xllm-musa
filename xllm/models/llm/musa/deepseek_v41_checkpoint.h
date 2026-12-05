@@ -223,6 +223,72 @@ class DeepseekV41Checkpoint final {
     return {weights, scales};
   }
 
+  std::pair<torch::Tensor, torch::Tensor> int4_experts_strided(
+      const std::string& prefix,
+      const std::vector<std::string>& projections,
+      int64_t rank,
+      int64_t world,
+      int64_t count) const {
+    CHECK_GE(rank, 0);
+    CHECK_GT(world, 0);
+    CHECK_LT(rank, world);
+    CHECK_GT(count, 0);
+    CHECK(!projections.empty());
+    CHECK_LE(projections.size(), 2);
+    const std::string initial =
+        prefix + "." + std::to_string(rank) + "." + projections.front();
+    const torch::Tensor first_weight = tensor(initial + ".weight");
+    const torch::Tensor first_scale = tensor(initial + ".weight_scale_inv");
+    CHECK_EQ(first_weight.scalar_type(), torch::kInt8);
+    CHECK_EQ(first_scale.scalar_type(), torch::kFloat32);
+    const int64_t rows = first_weight.size(0);
+    const int64_t combined_rows =
+        rows * static_cast<int64_t>(projections.size());
+    torch::Tensor weights =
+        torch::empty({count, combined_rows, first_weight.size(1)},
+                     options_.dtype(torch::kInt8));
+    torch::Tensor scales =
+        torch::empty({count, combined_rows, first_scale.size(1)},
+                     options_.dtype(torch::kBFloat16));
+    for (int64_t index = 0; index < count; ++index) {
+      const int64_t orig_expert = index * world + rank;
+      for (size_t projection = 0; projection < projections.size();
+           ++projection) {
+        const std::string key = prefix + "." + std::to_string(orig_expert) +
+                                "." + projections[projection];
+        const torch::Tensor weight = tensor(key + ".weight");
+        const torch::Tensor scale = tensor(key + ".weight_scale_inv");
+        const int64_t start = static_cast<int64_t>(projection) * rows;
+        weights.select(0, index).narrow(0, start, rows).copy_(weight);
+        scales.select(0, index).narrow(0, start, rows).copy_(scale);
+      }
+    }
+    return {weights, scales};
+  }
+
+  double int4_input_scale_strided(const std::string& prefix,
+                                  const std::vector<std::string>& projections,
+                                  int64_t rank,
+                                  int64_t world,
+                                  int64_t count) const {
+    CHECK_GE(rank, 0);
+    CHECK_GT(world, 0);
+    CHECK_LT(rank, world);
+    CHECK_GT(count, 0);
+    double maximum = 0.0;
+    for (int64_t index = 0; index < count; ++index) {
+      const int64_t orig_expert = index * world + rank;
+      for (const std::string& projection : projections) {
+        const torch::Tensor scale =
+            tensor(prefix + "." + std::to_string(orig_expert) + "." +
+                   projection + ".input_scale");
+        const double value = scale.item<double>();
+        if (value > maximum) maximum = value;
+      }
+    }
+    return maximum;
+  }
+
   // SGLang MusaW4AFP8Backend reduces checkpoint input scales over the
   // local expert partition after loading. These CPU reads happen once;
   // no online model activation or routing is copied to the host.

@@ -245,6 +245,13 @@ class CausalLM : public torch::nn::Module {
     return {};
   }
 
+  // Wave 5B-6: optional TP-sharded fused greedy Markov sampler across all draft steps.
+  virtual torch::Tensor dspark_sample_greedy_block(
+      const torch::Tensor& /*base_logits*/,
+      const torch::Tensor& /*anchor_token_ids*/) {
+    return {};
+  }
+
   // DSpark ConfidenceHead: acceptance-prob estimate for adaptive-speculative
   // pruning over the whole draft block. hidden_all [num_reqs, num_spec, H],
   // prev_matrix [num_reqs, num_spec]; returns [num_reqs, num_spec] fp32 in

@@ -81,7 +81,7 @@ bool long_warp_swiglu_quant_enabled(const torch::Tensor& gate_up) {
   return value != nullptr && std::string(value) == "1" &&
          gate_up.scalar_type() == torch::kBFloat16 &&
          gate_up.size(1) == 512 && gate_up.size(0) >= 4096 * 6 &&
-         gate_up.size(0) <= 16384 * 6;
+         gate_up.size(0) <= 65536 * 6;
 }
 
 constexpr bool restore_combine_2d_enabled() { return true; }

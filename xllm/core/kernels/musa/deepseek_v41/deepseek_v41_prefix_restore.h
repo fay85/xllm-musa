@@ -27,4 +27,44 @@ void deepseek_v41_restore_suffix(const torch::Tensor& target,
                                  const torch::Tensor& saved,
                                  const torch::Tensor& prefix_lengths,
                                  int64_t accepted);
+// Wave 5B-5: Single-launch batched uint4 snapshot & restore across all caches & requests.
+struct DeepseekV41BatchCacheDesc {
+  uint8_t* cache_ptr;
+  int64_t target_rows;
+  int64_t block_size;
+  int64_t row_bytes;
+  int64_t buf_offset;  // per-request byte offset inside flat save buffer (aligned to 16B)
+  int32_t ratio;
+  int32_t table_kind;  // 0=swa, 1=c1, 2=c2
+  uint8_t ring;
+  uint8_t recurrent;
+  uint8_t pad[6];
+};
+
+struct DeepseekV41BatchSnapshotResult {
+  torch::Tensor descs_gpu;     // [T] raw bytes of DeepseekV41BatchCacheDesc
+  torch::Tensor slots_gpu;     // [R, T, 6] int64
+  torch::Tensor prefixes_gpu;  // [R, T, 6] int64
+  torch::Tensor saved_gpu;     // [R, bytes_per_req] uint8
+  int64_t num_tensors = 0;
+  int64_t num_reqs = 0;
+  int64_t bytes_per_req = 0;
+  int64_t per_req_q = 0;
+};
+
+DeepseekV41BatchSnapshotResult deepseek_v41_snapshot_batch_fused(
+    const std::vector<DeepseekV41BatchCacheDesc>& descs,
+    int64_t bytes_per_req,
+    const torch::Tensor& swa_table,
+    const torch::Tensor& c1_table,
+    const torch::Tensor& c2_table,
+    const std::vector<int64_t>& begins,
+    int64_t per_req_q,
+    int64_t swa_block_size);
+
+void deepseek_v41_restore_batch_fused(
+    const DeepseekV41BatchSnapshotResult& snap,
+    const std::vector<int64_t>& req_indices,
+    const std::vector<int64_t>& accepted_lens);
+
 }  // namespace xllm::kernel::musa

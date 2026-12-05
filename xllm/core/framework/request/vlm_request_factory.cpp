@@ -128,9 +128,15 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(model_args_ != nullptr);
   CHECK(options_ != nullptr);
   CHECK(rate_limiter_ != nullptr);
-  if (options_->max_processor_cache_items() > 0) {
-    dataurl_cache_ =
-        std::make_unique<ProcessorCache>(options_->max_processor_cache_items());
+  // Wave 5B-0: enable content-hashed base64 image decode cache (default 1024 items).
+  int64_t proc_cache_items = options_->max_processor_cache_items();
+  if (proc_cache_items <= 0) {
+    const char* env_pc = std::getenv("XLLM_VLM_DEFAULT_PROCESSOR_CACHE_ITEMS");
+    proc_cache_items = (env_pc != nullptr && env_pc[0] != '\0') ? std::strtoll(env_pc, nullptr, 10) : 1024;
+  }
+  if (proc_cache_items > 0) {
+    dataurl_cache_ = std::make_unique<ProcessorCache>(proc_cache_items);
+    LOG(INFO) << "V41_W5B_PROCESSOR_CACHE_ACTIVE items=" << proc_cache_items;
   }
 }
 
@@ -469,12 +475,26 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
                           sp.source_xservice_addr);
       return nullptr;
     }
+    static const int vlm_prof_tok = []() {
+      const char* e = std::getenv("XLLM_VLM_STAGE_PROFILE");
+      return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    Timer prof_tok_t;
     if (!processor_->process_prompt(prompt, mm_data, prompt_tokens)) {
       CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                           "Failed to process prompt.",
                           sp.service_request_id,
                           sp.source_xservice_addr);
       return nullptr;
+    }
+    if (vlm_prof_tok >= 2) {
+      LOG(INFO) << "VLM_PROF_TOK tok_ms=" << prof_tok_t.elapsed_milliseconds()
+                << " prompt_toks=" << prompt_tokens.size()
+                << " mm_items=" << mm_data.size();
+    } else if (vlm_prof_tok == 1) {
+      LOG_FIRST_N(INFO, 60) << "VLM_PROF_TOK tok_ms=" << prof_tok_t.elapsed_milliseconds()
+                            << " prompt_toks=" << prompt_tokens.size()
+                            << " mm_items=" << mm_data.size();
     }
   }
   rate_limit_guard.dismiss();
@@ -686,8 +706,15 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
     rate_limit_guard.dismiss();
     return create_request("", MMData{}, sp, call, std::move(callback));
   }
+  static const int vlm_prof = []() {
+    const char* e = std::getenv("XLLM_VLM_STAGE_PROFILE");
+    return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+  }();
+  Timer prof_t0;
   MMData mm_data;
   Status media_status = process_media(messages, std::move(payload), mm_data);
+  const double prof_media_ms = (vlm_prof > 0) ? prof_t0.elapsed_milliseconds() : 0.0;
+  if (vlm_prof > 0) prof_t0.reset();
   if (!media_status.ok()) {
     callback({std::move(media_status),
               sp.service_request_id,
@@ -730,6 +757,18 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
     return nullptr;
   }
 
+  const double prof_tmpl_ms = (vlm_prof > 0) ? prof_t0.elapsed_milliseconds() : 0.0;
+  if (vlm_prof >= 2) {
+    LOG(INFO) << "VLM_PROF_CHAT_FRONT media_ms=" << prof_media_ms
+              << " tmpl_ms=" << prof_tmpl_ms
+              << " msgs=" << messages.size()
+              << " prompt_bytes=" << prompt->size();
+  } else if (vlm_prof == 1) {
+    LOG_FIRST_N(INFO, 60) << "VLM_PROF_CHAT_FRONT media_ms=" << prof_media_ms
+                          << " tmpl_ms=" << prof_tmpl_ms
+                          << " msgs=" << messages.size()
+                          << " prompt_bytes=" << prompt->size();
+  }
   rate_limit_guard.dismiss();
   return create_request(std::move(prompt.value()),
                         std::move(mm_data),

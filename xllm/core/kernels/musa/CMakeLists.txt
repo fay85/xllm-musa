@@ -125,6 +125,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   deepseek_v41/deepseek_v41_sparse_attention.h
   deepseek_v41/deepseek_v41_w4a8.h
   deepseek_v41/deepseek_v41_fp4_accum.cuh
+  deepseek_v41/v13_musa_kernels.h
   deepseek_v4_dsa_rope.h
   deepseek_v4_fp8_roundtrip.h
   deepseek_v4_indexer_metadata.h
@@ -226,6 +227,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/deepseek_v41_prefix_restore.cu
   deepseek_v41/deepseek_v41_sparse_attention.cpp
   deepseek_v41/deepseek_v41_decode_moe.cu
+  deepseek_v41/v13_musa_kernels.cu
   deepseek_v4_shared_expert_gate.cu
   deepseek_v4_fp8_roundtrip.cu
   deepseek_v4_dsa_cache_ops.cu

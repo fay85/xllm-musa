@@ -15,10 +15,12 @@ limitations under the License.
 
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/Float8_e4m3fn.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <torch/cuda.h>
 
+#include <cmath>
 #include <cstdint>
 
 #include "core/kernels/musa/musa_ops_api.h"
@@ -107,6 +109,11 @@ __device__ __forceinline__ T gemma_from_float(float value) {
   } else {
     return static_cast<T>(value);
   }
+}
+
+// Wave 5E-4 (Claude R31): static-scale E4M3 epilogue quant matching pack_gather_fp8 bit-exact!
+__device__ __forceinline__ uint8_t quant_fp8_static(float value, float scale) {
+  return c10::Float8_e4m3fn(fminf(448.f, fmaxf(-448.f, value / scale))).x;
 }
 
 __device__ __forceinline__ void block_sync() {
@@ -216,7 +223,9 @@ __global__ void __launch_bounds__(1024, 1)
                         int64_t input_row_stride,
                         int64_t out_row_stride,
                         float inv_hidden,
-                        float eps) {
+                        float eps,
+                        uint8_t* __restrict__ fp8_out,
+                        float fp8_scale) {
   constexpr int kVec = 8;
   extern __shared__ __align__(16) float smem[];
   float* cached = smem;
@@ -273,6 +282,13 @@ __global__ void __launch_bounds__(1024, 1)
           gemma_from_float<T>(x_float.val.elem[i] * scale * weight_value);
     }
     *reinterpret_cast<Vec8<T>*>(out + out_base + col) = dst;
+    if (fp8_out != nullptr) {
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        fp8_out[static_cast<int64_t>(row) * hidden + col + i] =
+            quant_fp8_static(gemma_to_float<T>(dst.val.elem[i]), fp8_scale);
+      }
+    }
   }
 }
 
@@ -532,6 +548,8 @@ void launch_rmsnorm(const T* input_ptr,
                     int64_t out_row_stride,
                     float inv_hidden,
                     float eps,
+                    uint8_t* fp8_out,
+                    float fp8_scale,
                     cudaStream_t stream) {
   const bool aligned = vec8_aligned(input_ptr, input_row_stride) &&
                        vec8_aligned(input_ptr, input_outer_stride) &&
@@ -539,6 +557,7 @@ void launch_rmsnorm(const T* input_ptr,
                        vec8_aligned(out_ptr, out_row_stride);
   if (aligned && (hidden % 8) == 0 && hidden <= 32768) {
     if (rows <= 16 && hidden == 1024) {
+      CHECK(fp8_out == nullptr);
       constexpr int threads = 128;
       constexpr int smem_bytes = 4 * static_cast<int>(sizeof(float));
       rmsnorm_small_h_one_vec_register_kernel<T,
@@ -559,6 +578,7 @@ void launch_rmsnorm(const T* input_ptr,
       return;
     }
     if (rows <= 16 && hidden == 2048) {
+      CHECK(fp8_out == nullptr);
       constexpr int threads = 256;
       constexpr int smem_bytes = 8 * static_cast<int>(sizeof(float));
       rmsnorm_small_h_one_vec_register_kernel<T,
@@ -592,7 +612,9 @@ void launch_rmsnorm(const T* input_ptr,
                                             input_row_stride,
                                             out_row_stride,
                                             inv_hidden,
-                                            eps);
+                                            eps,
+                                            fp8_out,
+                                            fp8_scale);
     } else {
       const int smem = cached_vec8_shared_bytes(hidden, threads, 8192);
       rmsnorm_vec8_kernel<T, GEMMA, /*CACHE=*/false>
@@ -606,9 +628,12 @@ void launch_rmsnorm(const T* input_ptr,
                                             input_row_stride,
                                             out_row_stride,
                                             inv_hidden,
-                                            eps);
+                                            eps,
+                                            fp8_out,
+                                            fp8_scale);
     }
   } else {
+    CHECK(fp8_out == nullptr);
     constexpr int threads = 256;
     constexpr int smem =
         ((threads + 31) / 32) * static_cast<int>(sizeof(float));
@@ -675,7 +700,9 @@ template <bool GEMMA>
 void rms_norm_impl(torch::Tensor output,
                    torch::Tensor input,
                    torch::Tensor weight,
-                   double eps) {
+                   double eps,
+                   torch::Tensor* fp8_output = nullptr,
+                   double fp8_scale = 0.0) {
   CHECK(input.scalar_type() == output.scalar_type());
   CHECK(input.scalar_type() == weight.scalar_type());
   CHECK_EQ(output.sizes(), input.sizes());
@@ -704,6 +731,16 @@ void rms_norm_impl(torch::Tensor output,
   const int64_t input_outer_stride = input.dim() == 3 ? input.stride(-3) : 0;
   const int64_t out_row_stride = output.stride(-2);
   const float inv_hidden = 1.0f / static_cast<float>(hidden);
+  uint8_t* fp8_ptr = nullptr;
+  if (fp8_output != nullptr && fp8_output->defined()) {
+    CHECK(fp8_output->scalar_type() == torch::kUInt8);
+    CHECK(fp8_output->is_contiguous());
+    CHECK(fp8_output->sizes() == input.sizes());
+    CHECK(fp8_scale > 0.0 && std::isfinite(fp8_scale));
+    CHECK(input.scalar_type() == torch::kBFloat16);
+    CHECK(input.dim() == 2 && input.is_contiguous());
+    fp8_ptr = fp8_output->data_ptr<uint8_t>();
+  }
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -724,6 +761,8 @@ void rms_norm_impl(torch::Tensor output,
             out_row_stride,
             inv_hidden,
             static_cast<float>(eps),
+            fp8_ptr,
+            static_cast<float>(fp8_scale),
             stream);
       }) AT_DISPATCH_CASE(torch::ScalarType::BFloat16, [&] {
         launch_rmsnorm<__nv_bfloat16, GEMMA>(
@@ -740,6 +779,8 @@ void rms_norm_impl(torch::Tensor output,
             out_row_stride,
             inv_hidden,
             static_cast<float>(eps),
+            fp8_ptr,
+            static_cast<float>(fp8_scale),
             stream);
       }) AT_DISPATCH_CASE(torch::ScalarType::Float, [&] {
         launch_rmsnorm<float, GEMMA>(input.data_ptr<float>(),
@@ -753,6 +794,8 @@ void rms_norm_impl(torch::Tensor output,
                                      out_row_stride,
                                      inv_hidden,
                                      static_cast<float>(eps),
+                                     fp8_ptr,
+                                     static_cast<float>(fp8_scale),
                                      stream);
       }));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -859,6 +902,16 @@ void rms_norm(torch::Tensor output,
     input = input.flatten(/*start_dim=*/0, /*end_dim=*/-2);
   }
   rms_norm_impl<false>(output, input, weight, eps);
+}
+
+void rms_norm_quant_fp8_static(torch::Tensor output,
+                               torch::Tensor fp8_output,
+                               torch::Tensor input,
+                               torch::Tensor weight,
+                               double eps,
+                               double scale) {
+  CHECK(fp8_output.defined());
+  rms_norm_impl<false>(output, input, weight, eps, &fp8_output, scale);
 }
 
 void fused_add_rms_norm(torch::Tensor& input,

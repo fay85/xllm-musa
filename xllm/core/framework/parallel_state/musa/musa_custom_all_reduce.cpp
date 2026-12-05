@@ -152,6 +152,133 @@ void op_reduce_scatter(int64_t custom_ar_handle,
           registered_buffer_size);
 }
 
+
+void op_all_reduce_mhc_post_norm(int64_t custom_ar_handle,
+                                 torch::Tensor& input,
+                                 torch::Tensor& opt_addend,
+                                 torch::Tensor& residual,
+                                 torch::Tensor& h_post,
+                                 torch::Tensor& h_comb,
+                                 torch::Tensor& h_pre,
+                                 torch::Tensor& norm_w,
+                                 double eps,
+                                 torch::Tensor& res1_out,
+                                 torch::Tensor& norm_out,
+                                 int64_t registered_buffer,
+                                 int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::all_reduce_mhc_post_norm", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, double, torch::Tensor&, torch::Tensor&,
+                      int64_t, int64_t)>();
+  op.call(custom_ar_handle, input, opt_addend, residual, h_post, h_comb, h_pre,
+          norm_w, eps, res1_out, norm_out, registered_buffer, registered_buffer_size);
+}
+
+void op_reduce_scatter_add_mhc_post_norm(int64_t custom_ar_handle,
+                                         torch::Tensor& input,
+                                         torch::Tensor& opt_local_addend,
+                                         torch::Tensor& residual,
+                                         torch::Tensor& h_post,
+                                         torch::Tensor& h_comb,
+                                         torch::Tensor& h_pre,
+                                         torch::Tensor& norm_w,
+                                         double eps,
+                                         torch::Tensor& res1_out,
+                                         torch::Tensor& norm_out,
+                                         int64_t registered_buffer,
+                                         int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::reduce_scatter_add_mhc_post_norm", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, double, torch::Tensor&, torch::Tensor&,
+                      int64_t, int64_t)>();
+  op.call(custom_ar_handle, input, opt_local_addend, residual, h_post, h_comb,
+          h_pre, norm_w, eps, res1_out, norm_out, registered_buffer,
+          registered_buffer_size);
+}
+
+void op_all_gather_argmax(int64_t custom_ar_handle,
+                          torch::Tensor& packed_in,
+                          torch::Tensor& prev_out,
+                          torch::Tensor& tokens_out,
+                          int64_t step_col,
+                          int64_t registered_buffer,
+                          int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::all_gather_argmax", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      int64_t, int64_t, int64_t)>();
+  op.call(custom_ar_handle, packed_in, prev_out, tokens_out, step_col,
+          registered_buffer, registered_buffer_size);
+}
+
+
+void op_w4a8_combine_ar_mhc(int64_t custom_ar_handle,
+                            torch::Tensor& expert_output,
+                            torch::Tensor& expert_ids,
+                            torch::Tensor& route_rows,
+                            torch::Tensor& route_weights,
+                            int64_t first_expert,
+                            torch::Tensor& opt_addend,
+                            torch::Tensor& residual,
+                            torch::Tensor& h_post,
+                            torch::Tensor& h_comb,
+                            torch::Tensor& h_pre,
+                            torch::Tensor& norm_w,
+                            double eps,
+                            torch::Tensor& res1_out,
+                            torch::Tensor& norm_out,
+                            int64_t registered_buffer,
+                            int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::w4a8_combine_ar_mhc", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, int64_t, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, double, torch::Tensor&, torch::Tensor&,
+                      int64_t, int64_t)>();
+  op.call(custom_ar_handle, expert_output, expert_ids, route_rows, route_weights,
+          first_expert, opt_addend, residual, h_post, h_comb, h_pre, norm_w, eps,
+          res1_out, norm_out, registered_buffer, registered_buffer_size);
+}
+
+void op_w4a8_combine_rs_mhc(int64_t custom_ar_handle,
+                            torch::Tensor& expert_output,
+                            torch::Tensor& expert_ids,
+                            torch::Tensor& route_rows,
+                            torch::Tensor& route_weights,
+                            int64_t first_expert,
+                            torch::Tensor& opt_local_addend,
+                            torch::Tensor& residual,
+                            torch::Tensor& h_post,
+                            torch::Tensor& h_comb,
+                            torch::Tensor& h_pre,
+                            torch::Tensor& norm_w,
+                            double eps,
+                            torch::Tensor& res1_out,
+                            torch::Tensor& norm_out,
+                            int64_t registered_buffer,
+                            int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::w4a8_combine_rs_mhc", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, int64_t, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, double, torch::Tensor&, torch::Tensor&,
+                      int64_t, int64_t)>();
+  op.call(custom_ar_handle, expert_output, expert_ids, route_rows, route_weights,
+          first_expert, opt_local_addend, residual, h_post, h_comb, h_pre, norm_w, eps,
+          res1_out, norm_out, registered_buffer, registered_buffer_size);
+}
+
 void op_free_shared_buffer(int64_t ptr) {
   static auto op =
       c10::Dispatcher::singleton()
@@ -268,6 +395,104 @@ std::optional<torch::Tensor> musa_reduce_scatter_custom(
     return std::nullopt;
   }
   return musa_process_group->reduce_scatter_custom(input, output);
+}
+
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+musa_allreduce_mhc_post_norm_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& opt_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) {
+    return std::nullopt;
+  }
+  return pg->custom_allreduce_ptr()->allreduce_mhc_post_norm(
+      input, opt_addend, residual, h_post, h_comb, h_pre, norm_w, eps);
+}
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+musa_reduce_scatter_add_mhc_post_norm_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& opt_local_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) {
+    return std::nullopt;
+  }
+  return pg->custom_allreduce_ptr()->reduce_scatter_add_mhc_post_norm(
+      input, opt_local_addend, residual, h_post, h_comb, h_pre, norm_w, eps);
+}
+
+bool musa_allgather_argmax_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& packed_in,
+    torch::Tensor& prev_out,
+    torch::Tensor& tokens_out,
+    int64_t step_col) {
+  auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) {
+    return false;
+  }
+  return pg->custom_allreduce_ptr()->allgather_argmax(
+      packed_in, prev_out, tokens_out, step_col);
+}
+
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+musa_w4a8_combine_ar_mhc_custom(
+    ProcessGroup* process_group,
+    const torch::Tensor& expert_output,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& route_rows,
+    const torch::Tensor& route_weights,
+    int64_t first_expert,
+    const std::optional<torch::Tensor>& opt_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) return std::nullopt;
+  return pg->custom_allreduce_ptr()->w4a8_combine_ar_mhc(
+      expert_output, expert_ids, route_rows, route_weights, first_expert,
+      opt_addend, residual, h_post, h_comb, h_pre, norm_w, eps);
+}
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+musa_w4a8_combine_rs_mhc_custom(
+    ProcessGroup* process_group,
+    const torch::Tensor& expert_output,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& route_rows,
+    const torch::Tensor& route_weights,
+    int64_t first_expert,
+    const std::optional<torch::Tensor>& opt_local_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) return std::nullopt;
+  return pg->custom_allreduce_ptr()->w4a8_combine_rs_mhc(
+      expert_output, expert_ids, route_rows, route_weights, first_expert,
+      opt_local_addend, residual, h_post, h_comb, h_pre, norm_w, eps);
 }
 
 MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
@@ -407,7 +632,13 @@ void MusaCustomAllReduce::init() {
   // the existing world-group policy also uses two-stage communication.
   const bool tp2_generic =
       enable_tp_allreduce_ && group_name_ == "tp_group" && world_size_ == 2;
-  const int64_t algorithm = group_name_ == "tp_group" && !tp2_generic ? 1 : 2;
+  // Wave 5A: use auto size-based dispatch (algorithm=0: 1stage < 256KB,
+  // 2stage >= 256KB) on world_group so BF16 decode EP AR uses 1-stage!
+  static const bool world_auto =
+      util::get_bool_env("XLLM_MUSA_WORLD_CUSTOM_AR_AUTO", true);
+  // Wave 5B-3: auto 1stage (<256KB) / 2stage (>=256KB) on BOTH tp_group and world_group!
+  const int64_t algorithm =
+      world_auto ? 0 : (group_name_ == "tp_group" && !tp2_generic ? 1 : 2);
   custom_ar_handle_ =
       op_init_custom_ar(meta_ptrs_, rank_data_, rank_, fully_connected_);
   op_set_algorithm(custom_ar_handle_, algorithm);
@@ -485,11 +716,19 @@ bool MusaCustomAllReduce::should_use(const torch::Tensor& input) const {
   if (!is_weak_contiguous(input) || !is_16_byte_aligned(input)) {
     return false;
   }
+  // Wave 5D-2: Keep all 2-barrier collectives strictly inside [0..max_size_bytes_/2)
+  // when FUSED_1BARRIER uses the upper half [max_size_bytes_/2 .. max_size_bytes_).
   const int64_t input_bytes = input.numel() * input.element_size();
   if (input_bytes % 16 != 0) {
     return false;
   }
-  return input_bytes <= max_size_bytes_;
+  // Wave 5Y-1b: ALWAYS keep 2-barrier collectives strictly inside [0..max_size_bytes_/2)
+  // because DECODE_AR_MHC_FUSED, ag_argmax_1barrier, and AR/AG/RS_1BARRIER use [4MB..8MB).
+  const int64_t limit =
+      (max_size_bytes_ >= 8 * 1024 * 1024)
+          ? (max_size_bytes_ / 2)
+          : max_size_bytes_;
+  return input_bytes <= limit;
 }
 
 std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
@@ -586,7 +825,9 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allgather(
     return std::nullopt;
   }
   const int64_t bytes = static_cast<int64_t>(input.nbytes());
-  if (bytes <= 0 || bytes % 16 != 0 || bytes > max_size_bytes_) {
+  const int64_t ag_limit =
+      (max_size_bytes_ >= 8 * 1024 * 1024) ? (max_size_bytes_ / 2) : max_size_bytes_;
+  if (bytes <= 0 || bytes % 16 != 0 || bytes > ag_limit) {
     return std::nullopt;
   }
   auto out_shape = input.sizes().vec();
@@ -616,7 +857,9 @@ std::optional<torch::Tensor> MusaCustomAllReduce::reduce_scatter(
   }
   const int64_t bytes = static_cast<int64_t>(input.nbytes());
   const int64_t slice_bytes = bytes / world_size_;
-  if (slice_bytes <= 0 || slice_bytes % 16 != 0 || bytes > max_size_bytes_) {
+  const int64_t rs_limit =
+      (max_size_bytes_ >= 8 * 1024 * 1024) ? (max_size_bytes_ / 2) : max_size_bytes_;
+  if (slice_bytes <= 0 || slice_bytes % 16 != 0 || bytes > rs_limit) {
     return std::nullopt;
   }
   auto out_shape = input.sizes().vec();
@@ -701,6 +944,233 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_tp(
         << ", bytes=" << input.nbytes();
   }
   return output;
+}
+
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+MusaCustomAllReduce::allreduce_mhc_post_norm(
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& opt_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  if (!enabled_ || custom_ar_handle_ == 0 || !fully_connected_ ||
+      max_size_bytes_ < 8 * 1024 * 1024 ||
+      (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
+    return std::nullopt;
+  }
+  if (!input.defined() || input.device() != device_ ||
+      input.scalar_type() != torch::kBFloat16 || input.dim() != 2 ||
+      !is_weak_contiguous(input) || !is_16_byte_aligned(input)) {
+    return std::nullopt;
+  }
+  const int64_t M = input.size(0);
+  const int64_t hidden = input.size(1);
+  const int64_t input_bytes = M * hidden * 2;
+  const int64_t slot_limit = std::min(int64_t{1048576}, max_size_bytes_ / 8);
+  if (M <= 0 || hidden % 8 != 0 || input_bytes > slot_limit) {
+    return std::nullopt;
+  }
+  torch::Tensor empty_bf16 = input.narrow(0, 0, 0);
+  torch::Tensor empty_f32 = h_post.narrow(0, 0, 0);
+  torch::Tensor add_t = (opt_addend.has_value() && opt_addend->defined())
+      ? opt_addend->contiguous()
+      : empty_bf16;
+  torch::Tensor res_t = residual.contiguous();
+  torch::Tensor hp_t = h_post.contiguous();
+  torch::Tensor hc_t = h_comb.contiguous();
+  const bool do_norm = norm_w.has_value() && norm_w->defined() &&
+                       h_pre.has_value() && h_pre->defined();
+  torch::Tensor hpre_t = do_norm ? h_pre->contiguous() : empty_f32;
+  torch::Tensor nw_t = do_norm ? norm_w->contiguous() : empty_bf16;
+  torch::Tensor res1_out = torch::empty_like(res_t);
+  torch::Tensor norm_out = do_norm ? torch::empty({M, hidden}, res_t.options()) : empty_bf16;
+  op_all_reduce_mhc_post_norm(
+      custom_ar_handle_, input, add_t, res_t, hp_t, hc_t, hpre_t, nw_t,
+      eps, res1_out, norm_out, buffer_ptrs_[rank_], max_size_bytes_);
+  return std::make_pair(std::move(res1_out), do_norm ? std::move(norm_out) : torch::Tensor{});
+}
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+MusaCustomAllReduce::reduce_scatter_add_mhc_post_norm(
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& opt_local_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  if (!enabled_ || custom_ar_handle_ == 0 || !fully_connected_ ||
+      max_size_bytes_ < 8 * 1024 * 1024 ||
+      (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
+    return std::nullopt;
+  }
+  if (!input.defined() || input.device() != device_ ||
+      input.scalar_type() != torch::kBFloat16 || input.dim() != 2 ||
+      !is_weak_contiguous(input) || !is_16_byte_aligned(input)) {
+    return std::nullopt;
+  }
+  const int64_t total_M = input.size(0);
+  const int64_t hidden = input.size(1);
+  if (total_M <= 0 || total_M % world_size_ != 0 || hidden % 8 != 0) {
+    return std::nullopt;
+  }
+  const int64_t local_M = total_M / world_size_;
+  if (residual.size(0) != local_M || residual.size(2) != hidden) {
+    return std::nullopt;
+  }
+  const int64_t input_bytes = total_M * hidden * 2;
+  const int64_t slot_limit = std::min(int64_t{1048576}, max_size_bytes_ / 8);
+  if (input_bytes > slot_limit) {
+    return std::nullopt;
+  }
+  torch::Tensor empty_bf16 = input.narrow(0, 0, 0);
+  torch::Tensor empty_f32 = h_post.narrow(0, 0, 0);
+  torch::Tensor add_t = (opt_local_addend.has_value() && opt_local_addend->defined())
+      ? opt_local_addend->contiguous()
+      : empty_bf16;
+  torch::Tensor res_t = residual.contiguous();
+  torch::Tensor hp_t = h_post.contiguous();
+  torch::Tensor hc_t = h_comb.contiguous();
+  const bool do_norm = norm_w.has_value() && norm_w->defined() &&
+                       h_pre.has_value() && h_pre->defined();
+  torch::Tensor hpre_t = do_norm ? h_pre->contiguous() : empty_f32;
+  torch::Tensor nw_t = do_norm ? norm_w->contiguous() : empty_bf16;
+  torch::Tensor res1_out = torch::empty_like(res_t);
+  torch::Tensor norm_out = do_norm ? torch::empty({local_M, hidden}, res_t.options()) : empty_bf16;
+  op_reduce_scatter_add_mhc_post_norm(
+      custom_ar_handle_, input, add_t, res_t, hp_t, hc_t, hpre_t, nw_t,
+      eps, res1_out, norm_out, buffer_ptrs_[rank_], max_size_bytes_);
+  return std::make_pair(std::move(res1_out), do_norm ? std::move(norm_out) : torch::Tensor{});
+}
+
+bool MusaCustomAllReduce::allgather_argmax(
+    torch::Tensor& packed_in,
+    torch::Tensor& prev_out,
+    torch::Tensor& tokens_out,
+    int64_t step_col) {
+  if (!enabled_ || custom_ar_handle_ == 0 || !fully_connected_ ||
+      max_size_bytes_ < 8 * 1024 * 1024 ||
+      (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
+    return false;
+  }
+  if (!packed_in.defined() || packed_in.device() != device_ ||
+      packed_in.dim() != 2 || packed_in.size(0) <= 0 || packed_in.size(0) > 1024 ||
+      packed_in.size(1) != 4 || !is_weak_contiguous(packed_in) ||
+      !is_16_byte_aligned(packed_in)) {
+    return false;
+  }
+  op_all_gather_argmax(custom_ar_handle_, packed_in, prev_out, tokens_out,
+                       step_col, buffer_ptrs_[rank_], max_size_bytes_);
+  return true;
+}
+
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+MusaCustomAllReduce::w4a8_combine_ar_mhc(
+    const torch::Tensor& expert_output,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& route_rows,
+    const torch::Tensor& route_weights,
+    int64_t first_expert,
+    const std::optional<torch::Tensor>& opt_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  if (!enabled_ || custom_ar_handle_ == 0 || !fully_connected_ ||
+      max_size_bytes_ < 8 * 1024 * 1024 ||
+      (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
+    return std::nullopt;
+  }
+  const int64_t M = expert_ids.size(0);
+  const int64_t hidden = expert_output.size(2);
+  const int64_t slot_limit = std::min(int64_t{1048576}, max_size_bytes_ / 8);
+  if (M <= 0 || hidden % 8 != 0 || M * hidden * 2 > slot_limit ||
+      expert_output.scalar_type() != torch::kBFloat16 ||
+      expert_ids.size(1) > 16) {
+    return std::nullopt;
+  }
+  torch::Tensor eo = expert_output.contiguous();
+  torch::Tensor ei = expert_ids.contiguous();
+  torch::Tensor rr = route_rows.contiguous();
+  torch::Tensor rw = route_weights.contiguous();
+  torch::Tensor empty_bf16 = eo.view({-1}).narrow(0, 0, 0);
+  torch::Tensor empty_f32 = h_post.narrow(0, 0, 0);
+  torch::Tensor add_t = (opt_addend.has_value() && opt_addend->defined())
+      ? opt_addend->contiguous() : empty_bf16;
+  torch::Tensor res_t = residual.contiguous();
+  torch::Tensor hp_t = h_post.contiguous();
+  torch::Tensor hc_t = h_comb.contiguous();
+  const bool do_norm = norm_w.has_value() && norm_w->defined() &&
+                       h_pre.has_value() && h_pre->defined();
+  torch::Tensor hpre_t = do_norm ? h_pre->contiguous() : empty_f32;
+  torch::Tensor nw_t = do_norm ? norm_w->contiguous() : empty_bf16;
+  torch::Tensor res1_out = torch::empty_like(res_t);
+  torch::Tensor norm_out = do_norm ? torch::empty({M, hidden}, res_t.options()) : empty_bf16;
+  op_w4a8_combine_ar_mhc(
+      custom_ar_handle_, eo, ei, rr, rw, first_expert, add_t, res_t, hp_t, hc_t,
+      hpre_t, nw_t, eps, res1_out, norm_out, buffer_ptrs_[rank_], max_size_bytes_);
+  return std::make_pair(std::move(res1_out), do_norm ? std::move(norm_out) : torch::Tensor{});
+}
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+MusaCustomAllReduce::w4a8_combine_rs_mhc(
+    const torch::Tensor& expert_output,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& route_rows,
+    const torch::Tensor& route_weights,
+    int64_t first_expert,
+    const std::optional<torch::Tensor>& opt_local_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  if (!enabled_ || custom_ar_handle_ == 0 || !fully_connected_ ||
+      max_size_bytes_ < 8 * 1024 * 1024 ||
+      (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
+    return std::nullopt;
+  }
+  const int64_t total_M = expert_ids.size(0);
+  const int64_t hidden = expert_output.size(2);
+  const int64_t slot_limit = std::min(int64_t{1048576}, max_size_bytes_ / 8);
+  if (total_M <= 0 || total_M % world_size_ != 0 || hidden % 8 != 0 ||
+      total_M * hidden * 2 > slot_limit ||
+      expert_output.scalar_type() != torch::kBFloat16 ||
+      expert_ids.size(1) > 16) {
+    return std::nullopt;
+  }
+  const int64_t local_M = total_M / world_size_;
+  if (residual.size(0) != local_M || residual.size(2) != hidden) return std::nullopt;
+  torch::Tensor eo = expert_output.contiguous();
+  torch::Tensor ei = expert_ids.contiguous();
+  torch::Tensor rr = route_rows.contiguous();
+  torch::Tensor rw = route_weights.contiguous();
+  torch::Tensor empty_bf16 = eo.view({-1}).narrow(0, 0, 0);
+  torch::Tensor empty_f32 = h_post.narrow(0, 0, 0);
+  torch::Tensor add_t = (opt_local_addend.has_value() && opt_local_addend->defined())
+      ? opt_local_addend->contiguous() : empty_bf16;
+  torch::Tensor res_t = residual.contiguous();
+  torch::Tensor hp_t = h_post.contiguous();
+  torch::Tensor hc_t = h_comb.contiguous();
+  const bool do_norm = norm_w.has_value() && norm_w->defined() &&
+                       h_pre.has_value() && h_pre->defined();
+  torch::Tensor hpre_t = do_norm ? h_pre->contiguous() : empty_f32;
+  torch::Tensor nw_t = do_norm ? norm_w->contiguous() : empty_bf16;
+  torch::Tensor res1_out = torch::empty_like(res_t);
+  torch::Tensor norm_out = do_norm ? torch::empty({local_M, hidden}, res_t.options()) : empty_bf16;
+  op_w4a8_combine_rs_mhc(
+      custom_ar_handle_, eo, ei, rr, rw, first_expert, add_t, res_t, hp_t, hc_t,
+      hpre_t, nw_t, eps, res1_out, norm_out, buffer_ptrs_[rank_], max_size_bytes_);
+  return std::make_pair(std::move(res1_out), do_norm ? std::move(norm_out) : torch::Tensor{});
 }
 
 std::vector<uint8_t> MusaCustomAllReduce::serialize_graph_metadata(

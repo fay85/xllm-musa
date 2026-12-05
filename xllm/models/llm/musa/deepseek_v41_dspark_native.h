@@ -8,6 +8,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -25,7 +26,14 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include "core/layers/musa/deepseek_v41/draft_graph.h"
 #include "core/layers/musa/deepseek_v41/draft_model.h"
 #include "core/layers/musa/deepseek_v41/markov_head.h"
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/layers/musa/deepseek_v41/request_metadata.h"
+#include <c10/core/StreamGuard.h>
+#include <shared_mutex>
+#include <unordered_map>
+#include "core/platform/cuda/device_capture_lock.h"
+#include "core/platform/musa_graph_handle.h"
 #include "core/platform/musa_model_compute_stream.h"
 #include "core/util/env_var.h"
 #include "models/llm/musa/deepseek_v41_checkpoint.h"
@@ -149,6 +157,13 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         checkpoint.copy("mtp.2.markov_head.embed.weight", torch::kBFloat16);
     markov_head_ =
         checkpoint.copy("mtp.2.markov_head.head.weight", torch::kBFloat16);
+    if (tp_group_ != nullptr && tp_group_->world_size() > 1 &&
+        markov_head_.size(0) % tp_group_->world_size() == 0) {
+      const int64_t local_v = markov_head_.size(0) / tp_group_->world_size();
+      markov_head_shard_ =
+          markov_head_.narrow(0, tp_group_->rank() * local_v, local_v).contiguous();
+      markov_vocab_offset_ = tp_group_->rank() * local_v;
+    }
     CHECK_EQ(markov_embed_.sizes(),
              torch::IntArrayRef({args_.vocab_size(), args_.markov_rank()}));
     CHECK_EQ(markov_head_.sizes(), markov_embed_.sizes());
@@ -249,23 +264,42 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         }
         params.multi_block_tables.emplace_back(
             torch::zeros({b, cols}, torch::kInt32));
+        // Wave 5J-4: Precapture Draft variant=1 (fused Draft+Markov graph) when enabled!
+        static const bool fused_draft_markov_precap =
+            util::get_bool_env("XLLM_DSV41_DRAFT_FUSED_MARKOV_GRAPH", true);
+        static const bool local_greedy_draft_precap =
+            util::get_bool_env("XLLM_DSV41_DRAFT_GREEDY_LOCAL_HEAD", true);
+        if (fused_draft_markov_precap && local_greedy_draft_precap &&
+            draft_custom_allreduce_ && markov_head_shard_.defined() &&
+            tp_group_ != nullptr) {
+          ModelSamplingInput dummy_sampling;
+          dummy_sampling.parameters.all_greedy_sample = true;
+          dummy_sampling.parameters.return_probs = false;
+          dummy_sampling.return_confidence = false;
+          params.sampling = std::move(dummy_sampling);
+        }
         const torch::Tensor tokens =
             torch::zeros({b * per_req_q}, options_.dtype(torch::kInt32));
         const torch::Tensor positions =
             torch::arange(0, per_req_q, options_.dtype(torch::kInt32))
                 .repeat({b});
         LOG(INFO) << "Pre-capturing DP1 DraftGraph bucket B=" << b
-                  << " q=" << per_req_q << " table_cols=" << cols;
+                  << " q=" << per_req_q << " table_cols=" << cols
+                  << " fused_markov=" << (params.sampling.has_value() ? 1 : 0);
         (void)forward(tokens, positions, kv_caches, params);
       }
     }
   }
 
   ModelOutput forward(const torch::Tensor& tokens,
-                      const torch::Tensor& positions,
+                      const torch::Tensor& positions_in,
                       std::vector<KVCache>& caches,
                       const ModelInputParams& params) override {
     CHECK(model_);
+    const torch::Tensor positions =
+        (positions_in.defined() && positions_in.scalar_type() != torch::kInt64)
+            ? positions_in.to(torch::kInt64)
+            : positions_in;
     const int64_t requests = params.execution_batch.num_reqs;
     const bool idle_dp_shard = dp_size() > 1 && requests == 0;
     const int64_t max_requests = dp_size() > 1 ? 8 : 64;
@@ -328,6 +362,12 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             ? torch::zeros({1, 1}, options_.dtype(torch::kInt32))
             : params.multi_block_tables[0].to(device(), /*non_blocking=*/true);
     const int64_t orig_tokens_numel = tokens.numel();
+    static const bool vlm_prof_dr = (std::getenv("XLLM_VLM_STAGE_PROFILE") != nullptr && std::getenv("XLLM_VLM_STAGE_PROFILE")[0] == '1');
+    const bool do_prof_dr = vlm_prof_dr && tp_group_ != nullptr && tp_group_->rank() == 0;
+    auto dr_now_ms = []() -> double {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    double d_t0 = do_prof_dr ? dr_now_ms() : 0.0;
     torch::Tensor active_tokens = tokens;
     torch::Tensor active_positions = positions;
     std::vector<int64_t> active_prev_contexts = prev_contexts;
@@ -374,7 +414,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       }
       const bool pad_to_max_b =
           active_uniform_q && active_q >= 1 && active_q <= 6 && max_b >= 1 &&
-          max_b <= 8 && (active_q > 1 || max_b > 1);
+          max_b <= 64 && (active_q > 1 || max_b > 1);
       if (pad_to_max_b) {
         const int32_t target_toks = max_b * active_q;
         for (int64_t r = 0; r < dp_size(); ++r) {
@@ -413,7 +453,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       dp_guard.emplace(layer::DeepseekV41DpStepContext{
           &parallel_args_, &dp_token_nums, dp_uniform_rows});
       if (static_draft_) {
-        const bool eligible = dp_uniform_rows && active_tokens.numel() <= 48;
+        const bool eligible = dp_uniform_rows && active_tokens.numel() <= 384;
         const bool captured =
             eligible && full_draft_graph_ &&
             draft_graph_->has_captured(active_tokens, active_table);
@@ -436,8 +476,13 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                per_req_q <= 6) {
       // Snap DP1 draft batch size up to {2, 4, 8, 12, 16} onto reserved
       // block 0 to match DecodeGraph buckets and avoid lazy capture storms.
-      const int64_t target_b =
-          requests <= 2 ? 2 : (requests <= 4 ? 4 : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
+      int64_t target_b = requests;
+      if (util::get_bool_env("XLLM_DSV41_PAD_DECODE_POW2", true)) {
+        target_b = 1;
+        while (target_b < requests) target_b <<= 1;
+      } else {
+        target_b = requests <= 2 ? 2 : (requests <= 4 ? 4 : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
+      }
       if (target_b > requests && target_b * per_req_q <= 96) {
         const int64_t pad_b = target_b - requests;
         const int64_t pad_toks = pad_b * per_req_q;
@@ -458,10 +503,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     }
     torch::Tensor hidden;
     const int64_t max_chunk_reqs = std::max<int64_t>(
-        1, std::min<int64_t>(16, 96 / std::max<int64_t>(1, per_req_q)));
+        1, std::min<int64_t>(64, 384 / std::max<int64_t>(1, per_req_q)));
     const bool chunk_dp1 =
         dp_size() == 1 &&
-        (requests > max_chunk_reqs || active_tokens.numel() > 96);
+        (requests > max_chunk_reqs || active_tokens.numel() > 384);
     auto run_fn = [this](const layer::DeepseekV41DraftInputs& input) {
       return model_->forward_batched(
           input.tokens,
@@ -471,6 +516,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           std::vector<int64_t>(input.table.size(0), 0),
           input.previous_context);
     };
+    static const bool graph_only_pow2 =
+        util::get_bool_env("XLLM_DSV41_GRAPH_ONLY_POW2", false);
+    const int64_t draft_reqs = active_table.size(0);
+    const bool draft_bs_ok = !graph_only_pow2 || ((draft_reqs & (draft_reqs - 1)) == 0);
     if (chunk_dp1) {
       CHECK_LE(per_req_q, 96)
           << "Native V4.1 draft single-request query exceeds 96: " << per_req_q;
@@ -492,7 +541,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             active_prev_contexts.begin() + req_start,
             active_prev_contexts.begin() + req_start + chunk_reqs);
         torch::Tensor chunk_hidden;
-        if (static_draft_ && chunk_toks <= 96) {
+        if (static_draft_ && chunk_toks <= 384) {
           chunk_hidden = draft_graph_->run(chunk_tokens,
                                            chunk_positions,
                                            swa_cache_views,
@@ -511,14 +560,89 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           hidden_out = torch::empty(
               {orig_tokens_numel, chunk_hidden.size(1)}, chunk_hidden.options());
         }
-        // Copy out immediately because draft_graph_->run reuses entry.output.
         hidden_out.narrow(0, tok_start, chunk_toks).copy_(chunk_hidden);
       }
       hidden = std::move(hidden_out);
     } else {
       const bool use_draft_graph =
           dp_size() > 1 ? dp_all_can_graph
-                        : (static_draft_ && active_tokens.numel() <= 96);
+                        : (static_draft_ && active_tokens.numel() <= 384 && draft_bs_ok);
+      static const bool fused_draft_markov_graph =
+          util::get_bool_env("XLLM_DSV41_DRAFT_FUSED_MARKOV_GRAPH", true);
+      static const bool local_greedy_draft_top =
+          util::get_bool_env("XLLM_DSV41_DRAFT_GREEDY_LOCAL_HEAD", true);
+      const bool do_fused_draft_markov =
+          fused_draft_markov_graph && local_greedy_draft_top &&
+          dp_size() == 1 && use_draft_graph && full_draft_graph_ &&
+          draft_custom_allreduce_ && !idle_dp_shard && !dp_padded &&
+          markov_head_shard_.defined() && tp_group_ != nullptr &&
+          params.sampling.has_value() &&
+          params.sampling->parameters.all_greedy_sample &&
+          !params.sampling->parameters.return_probs &&
+          !params.sampling->return_confidence &&
+          requests > 0 && per_req_q > 0 &&
+          active_tokens.numel() == requests * per_req_q;
+      if (do_fused_draft_markov) {
+        const int64_t world = tp_group_->world_size();
+        auto fused_fn = [&](const layer::DeepseekV41DraftInputs& graph_in) {
+          torch::Tensor h = model_->forward_batched(
+              graph_in.tokens, graph_in.positions, graph_in.caches,
+              graph_in.table, active_prev_contexts, graph_in.previous_context);
+          torch::Tensor prev_buf = graph_in.tokens.view({requests, per_req_q})
+                                       .select(1, 0).clone();
+          torch::Tensor out_ids = torch::empty(
+              {requests, per_req_q},
+              torch::TensorOptions().dtype(torch::kInt64).device(h.device()));
+          torch::Tensor packed_buf = torch::empty(
+              {requests, 4},
+              torch::TensorOptions().dtype(torch::kInt32).device(h.device()));
+          const torch::Tensor local_logits =
+              model_->logits_local(h).view({requests, per_req_q, -1});
+          for (int64_t k = 0; k < per_req_q; ++k) {
+            kernel::musa::v13_dspark_markov_local_pack_argmax(
+                local_logits.select(1, k), prev_buf, markov_embed_,
+                markov_head_shard_, markov_vocab_offset_, markov_fp32_logits_,
+                packed_buf);
+            if (!xllm::musa_allgather_argmax_custom(
+                    tp_group_, packed_buf, prev_buf, out_ids, k)) {
+              torch::Tensor gathered;
+              if (auto cag = xllm::musa_allgather_custom(tp_group_, packed_buf)) {
+                gathered = cag->view({world, requests, 4});
+              } else {
+                gathered = tp_group_->allgather_base_sync(packed_buf).view({world, requests, 4});
+              }
+              kernel::musa::v13_dspark_reduce_tp_argmax_packed(gathered, prev_buf, out_ids, k);
+            }
+          }
+          return out_ids;
+        };
+        double d_t1 = 0.0;
+        if (do_prof_dr) { c10::musa::getCurrentMUSAStream(device().index()).synchronize(); d_t1 = dr_now_ms(); }
+        static const bool draft_no_clone =
+            util::get_bool_env("XLLM_DSV41_W5S_DRAFT_NO_CLONE", true);
+        torch::Tensor raw_ids = draft_graph_->run(
+            active_tokens, active_positions, swa_caches(caches), active_table,
+            active_prev_contexts, /*replay_graph=*/true, fused_fn, /*variant=*/1);
+        torch::Tensor token_ids = draft_no_clone ? std::move(raw_ids) : raw_ids.clone();
+        if (stream.has_value()) {
+          stream->record_output(token_ids);
+          stream->finish();
+        }
+        LOG_FIRST_N(INFO, 2) << "V41_W5G_SINGLE_DRAFT_MARKOV_GRAPH_ACTIVE B=" << requests
+                             << " n_spec=" << per_req_q;
+        if (do_prof_dr) {
+          c10::musa::getCurrentMUSAStream(device().index()).synchronize();
+          double d_t2 = dr_now_ms();
+          LOG_FIRST_N(INFO, 60) << "VLM_PROF_DRAFT_DETAIL B=" << requests
+                                << " q=" << per_req_q
+                                << " prep_ms=" << (d_t1 - d_t0)
+                                << " graph_ms=" << (d_t2 - d_t1)
+                                << " sum_ms=" << (d_t2 - d_t0);
+        }
+        ModelOutput out;
+        out.draft_proposal = DraftProposal(std::move(token_ids));
+        return out;
+      }
       if (use_draft_graph) {
         if (dp_size() > 1 && full_draft_graph_) {
           hidden = draft_graph_->run_dp_lockstep(active_tokens,
@@ -547,6 +671,122 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     }
     if (dp_padded) {
       hidden = hidden.narrow(0, 0, orig_tokens_numel);
+    }
+    // Wave 5C-OPT6: Zero-AllGather Greedy Draft Proposal!
+    // Skips [B*5, 129280] lm_head AllGather + Sampler completely when greedy & no probs/confidence!
+    static const bool local_greedy_draft =
+        util::get_bool_env("XLLM_DSV41_DRAFT_GREEDY_LOCAL_HEAD", true);
+    if (local_greedy_draft && !idle_dp_shard &&
+        markov_head_shard_.defined() && tp_group_ != nullptr &&
+        params.sampling.has_value() &&
+        params.sampling->parameters.all_greedy_sample &&
+        !params.sampling->parameters.return_probs &&
+        !params.sampling->return_confidence &&
+        requests > 0 && per_req_q > 0 && hidden.size(0) == requests * per_req_q) {
+      // Wave 5E-3: Capture the entire 5-step Zero-AG Markov proposal into a MUSA Graph!
+      static const bool use_markov_graph =
+          util::get_bool_env("XLLM_DSV41_DRAFT_MARKOV_GRAPH", true);
+      torch::Tensor prev_in = tokens.view({requests, per_req_q})
+                                  .select(1, 0)
+                                  .to(hidden.device(), torch::kInt64)
+                                  .contiguous();
+      torch::Tensor token_ids;
+      const int64_t world = tp_group_->world_size();
+      auto run_markov_body = [&](const torch::Tensor& h_in,
+                                 torch::Tensor& prev_buf,
+                                 torch::Tensor& out_ids,
+                                 torch::Tensor& packed_buf) {
+        const torch::Tensor local_logits =
+            model_->logits_local(h_in).view({requests, per_req_q, -1});
+        for (int64_t k = 0; k < per_req_q; ++k) {
+          kernel::musa::v13_dspark_markov_local_pack_argmax(
+              local_logits.select(1, k), prev_buf, markov_embed_, markov_head_shard_,
+              markov_vocab_offset_, markov_fp32_logits_, packed_buf);
+          if (!xllm::musa_allgather_argmax_custom(
+                  tp_group_, packed_buf, prev_buf, out_ids, k)) {
+            torch::Tensor gathered;
+            if (auto cag = xllm::musa_allgather_custom(tp_group_, packed_buf)) {
+              gathered = cag->view({world, requests, 4});
+            } else {
+              gathered = tp_group_->allgather_base_sync(packed_buf).view({world, requests, 4});
+            }
+            kernel::musa::v13_dspark_reduce_tp_argmax_packed(gathered, prev_buf, out_ids, k);
+          }
+        }
+      };
+      const uint64_t mg_key =
+          (static_cast<uint64_t>(requests) << 16) | static_cast<uint64_t>(per_req_q);
+      if (use_markov_graph && full_draft_graph_ && draft_custom_allreduce_) {
+        auto it = markov_graphs_.find(mg_key);
+        if (it == markov_graphs_.end()) {
+          const int32_t dev_idx = hidden.get_device();
+          std::unique_lock<std::shared_mutex> cap_lock(
+              cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
+          auto entry = std::make_unique<MarkovGraphEntry>();
+          entry->static_hidden = hidden.contiguous().clone();
+          entry->static_prev = prev_in.clone();
+          entry->static_token_ids = torch::empty(
+              {requests, per_req_q},
+              torch::TensorOptions().dtype(torch::kInt64).device(hidden.device()));
+          entry->static_packed = torch::empty(
+              {requests, 4},
+              torch::TensorOptions().dtype(torch::kInt32).device(hidden.device()));
+          const auto orig_stream = c10::musa::getCurrentMUSAStream(dev_idx);
+          if (!markov_cap_stream_.has_value()) {
+            markov_cap_stream_ = c10::musa::getStreamFromPool(false, dev_idx);
+          }
+          const auto& cap_stream = markov_cap_stream_.value();
+          orig_stream.synchronize();
+          cap_stream.synchronize();
+          {
+            c10::StreamGuard sguard(cap_stream.unwrap());
+            // 2 warmups
+            run_markov_body(entry->static_hidden, entry->static_prev,
+                            entry->static_token_ids, entry->static_packed);
+            entry->static_prev.copy_(prev_in);
+            run_markov_body(entry->static_hidden, entry->static_prev,
+                            entry->static_token_ids, entry->static_packed);
+            entry->static_prev.copy_(prev_in);
+            cap_stream.synchronize();
+            if (!markov_graph_pool_.has_value()) {
+              markov_graph_pool_ = at::musa::graph_pool_handle();
+            }
+            entry->graph = std::make_unique<MusaGraphHandle>();
+            entry->graph->capture_begin(markov_graph_pool_.value(),
+                                        musaStreamCaptureModeThreadLocal);
+            run_markov_body(entry->static_hidden, entry->static_prev,
+                            entry->static_token_ids, entry->static_packed);
+            entry->graph->capture_end();
+            cap_stream.synchronize();
+          }
+          xllm::finalize_musa_custom_allreduce_graphs();
+          LOG_FIRST_N(INFO, 4) << "V41_W5E_MARKOV_GRAPH_CAPTURED B=" << requests
+                               << " n_spec=" << per_req_q;
+          it = markov_graphs_.emplace(mg_key, std::move(entry)).first;
+        }
+        it->second->static_hidden.copy_(hidden.contiguous());
+        it->second->static_prev.copy_(prev_in);
+        it->second->graph->replay();
+        token_ids = it->second->static_token_ids.clone();
+      } else {
+        token_ids = torch::empty(
+            {requests, per_req_q},
+            torch::TensorOptions().dtype(torch::kInt64).device(hidden.device()));
+        torch::Tensor packed = torch::empty(
+            {requests, 4},
+            torch::TensorOptions().dtype(torch::kInt32).device(hidden.device()));
+        run_markov_body(hidden, prev_in, token_ids, packed);
+      }
+      if (stream.has_value()) {
+        stream->record_output(token_ids);
+        stream->finish();
+      }
+      LOG_FIRST_N(INFO, 2) << "V41_W5C_ZERO_AG_DRAFT_PROPOSAL_ACTIVE B=" << requests
+                           << " n_spec=" << per_req_q
+                           << " markov_graph=" << use_markov_graph;
+      ModelOutput out;
+      out.draft_proposal = DraftProposal(std::move(token_ids));
+      return out;
     }
     if (stream.has_value()) {
       stream->record_output(hidden);
@@ -595,6 +835,48 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
   torch::Tensor dspark_markov_bias(const torch::Tensor& previous) override {
     return layer::deepseek_v41_markov_bias(
         previous, markov_embed_, markov_head_, markov_fp32_logits_);
+  }
+
+  // Wave 5B-6: TP8-sharded fused 5-step Markov greedy sampler (8x less HBM, 0 temp vocab alloc!).
+  torch::Tensor dspark_sample_greedy_block(
+      const torch::Tensor& base_logits,
+      const torch::Tensor& anchor_token_ids) override {
+    static const bool fused_markov =
+        util::get_bool_env("XLLM_DSV41_FUSED_MARKOV_GREEDY", true);
+    if (!fused_markov || !markov_head_shard_.defined() || tp_group_ == nullptr) {
+      return {};
+    }
+    const int64_t B = base_logits.size(0);
+    const int64_t n_spec = base_logits.size(1);
+    const int64_t world = tp_group_->world_size();
+    torch::DeviceGuard guard(base_logits.device());
+    torch::Tensor out = torch::empty(
+        {B, n_spec}, torch::TensorOptions().dtype(torch::kInt64).device(base_logits.device()));
+    torch::Tensor prev = anchor_token_ids.to(torch::kInt64).contiguous();
+    for (int64_t k = 0; k < n_spec; ++k) {
+      auto [lval, lidx] = kernel::musa::v13_dspark_markov_local_argmax(
+          base_logits.select(1, k), prev, markov_embed_, markov_head_shard_,
+          markov_vocab_offset_, markov_fp32_logits_);
+      // Pack [B, 4] int32 = 16*B bytes (16B aligned for Custom IPC AllGather!):
+      // col 0 = float bits of lval, col 1..2 = int64 bits of lidx, col 3 = 0
+      torch::Tensor packed = torch::zeros(
+          {B, 4}, torch::TensorOptions().dtype(torch::kInt32).device(base_logits.device()));
+      packed.select(1, 0).copy_(lval.view(torch::kInt32));
+      packed.narrow(1, 1, 2).copy_(lidx.view(torch::kInt32).view({B, 2}));
+      torch::Tensor gathered;
+      if (auto custom_ag = xllm::musa_allgather_custom(tp_group_, packed)) {
+        gathered = custom_ag->view({world, B, 4});
+      } else {
+        gathered = tp_group_->allgather_base_sync(packed).view({world, B, 4});
+      }
+      torch::Tensor g_vals = gathered.select(2, 0).transpose(0, 1).contiguous().view(torch::kFloat32);
+      torch::Tensor g_idxs = gathered.narrow(2, 1, 2).transpose(0, 1).contiguous().view(torch::kInt64).view({B, world});
+      prev = kernel::musa::v13_dspark_reduce_tp_argmax(g_vals, g_idxs);
+      out.select(1, k).copy_(prev);
+    }
+    LOG_FIRST_N(INFO, 2) << "V41_W5B_FUSED_MARKOV_GREEDY_ACTIVE B=" << B
+                         << " n_spec=" << n_spec;
+    return out;
   }
   bool has_dspark_confidence_head() const override {
     return confidence_weight_.defined();
@@ -912,7 +1194,19 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
   bool draft_small_commit_ = false;
   torch::Tensor markov_embed_;
   torch::Tensor markov_head_;
+  torch::Tensor markov_head_shard_;
+  int64_t markov_vocab_offset_ = 0;
   torch::Tensor confidence_weight_;
+  struct MarkovGraphEntry {
+    torch::Tensor static_hidden;
+    torch::Tensor static_prev;
+    torch::Tensor static_token_ids;
+    torch::Tensor static_packed;
+    std::unique_ptr<MusaGraphHandle> graph;
+  };
+  std::unordered_map<uint64_t, std::unique_ptr<MarkovGraphEntry>> markov_graphs_;
+  std::optional<c10::musa::MUSAStream> markov_cap_stream_;
+  std::optional<c10::musa::MempoolId_t> markov_graph_pool_;
   std::unique_ptr<layer::DeepseekV41DraftModel> model_;
   std::unique_ptr<layer::DeepseekV41DraftGraph> draft_graph_;
 };

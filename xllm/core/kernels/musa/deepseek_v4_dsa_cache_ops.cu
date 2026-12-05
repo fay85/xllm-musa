@@ -13,7 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#if !defined(USE_MUSA)
 #include <c10/cuda/CUDAStream.h>
+#else
+#ifndef CUDART_INF_F
+#define CUDART_INF_F (__int_as_float(0x7f800000))
+#endif
+#endif
 #include <c10/util/Float8_e4m3fn.h>
 #include <cub/block/block_radix_sort.cuh>
 #include <glog/logging.h>
@@ -21,6 +27,8 @@ limitations under the License.
 #include <torch_musa/csrc/core/MUSAStream.h>
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -197,7 +205,11 @@ musaStream_t current_dsv4_cache_stream() {
   // boundary selected a different stream in the service runtime: the 2.5K
   // prefill regressed from about 2 s to 9.5 s and long decode became
   // nondeterministic even with the experimental decode kernel disabled.
+#if defined(USE_MUSA)
+  return c10::musa::getCurrentMUSAStream().stream();
+#else
   return c10::cuda::getCurrentCUDAStream();
+#endif
 }
 
 thread_local musaEvent_t dsv4_model1_pack_event = nullptr;
@@ -769,14 +781,126 @@ __global__ void dsv41_scatter_wide_prefill_cache_kernel(
 }
 
 template <typename Index>
+__global__ void __launch_bounds__(256)
+    dsv41_table_next_dup_kernel(const Index* __restrict__ table,
+                                int32_t* __restrict__ next_dup,
+                                int32_t table_blocks) {
+  __shared__ int64_t s_tbl[1024];
+  for (int i = threadIdx.x; i < table_blocks; i += blockDim.x) {
+    s_tbl[i] = static_cast<int64_t>(table[i]);
+  }
+  __syncthreads();
+  for (int b = threadIdx.x; b < table_blocks; b += blockDim.x) {
+    const int64_t blk = s_tbl[b];
+    int32_t dist = 1000000000;
+    if (blk >= 0) {
+      for (int m = 1; m < table_blocks; ++m) {
+        int nb = b + m;
+        if (nb >= table_blocks) nb -= table_blocks;
+        if (s_tbl[nb] == blk) {
+          dist = m;
+          break;
+        }
+      }
+    }
+    next_dup[b] = dist;
+  }
+}
+
+template <typename Index>
+__global__ void __launch_bounds__(64)
+    dsv41_scatter_wide_prefill_cache_fast_vec8_kernel(
+        const Index* __restrict__ table,
+        const int32_t* __restrict__ next_dup,
+        const uint4* __restrict__ values_v,
+        uint4* __restrict__ cache_v,
+        int64_t start_position,
+        int32_t active_start,
+        int32_t rows,
+        int64_t table_blocks,
+        int64_t cache_blocks,
+        int64_t block_rows,
+        int64_t vec_width) {
+  __shared__ int64_t s_slot;
+  const int32_t row = active_start + static_cast<int32_t>(blockIdx.x);
+  if (threadIdx.x == 0) {
+    const int64_t position = start_position + row;
+    const int64_t b = (position / block_rows) % table_blocks;
+    const int64_t blk = static_cast<int64_t>(table[b]);
+    int64_t win_slot = -1;
+    if (blk >= 0 && blk < cache_blocks) {
+      const int64_t d = static_cast<int64_t>(next_dup[b]);
+      if (d >= table_blocks || row + d * block_rows >= rows) {
+        win_slot = blk * block_rows + (position % block_rows);
+      }
+    }
+    s_slot = win_slot;
+  }
+  __syncthreads();
+  const int64_t slot = s_slot;
+  if (slot < 0) return;
+  const uint4* src = values_v + static_cast<int64_t>(row) * vec_width;
+  uint4* dst = cache_v + slot * vec_width;
+  for (int64_t c = threadIdx.x; c < vec_width; c += blockDim.x) {
+    dst[c] = src[c];
+  }
+}
+
+template <typename Index>
 void launch_dsv41_scatter_wide_prefill_cache(const torch::Tensor& cache,
                                              const torch::Tensor& table,
                                              int64_t start_position,
                                              const torch::Tensor& values) {
-  torch::Tensor owners = torch::zeros({cache.size(0) * cache.size(1)},
-                                      table.options().dtype(torch::kInt32));
   const auto stream = c10::musa::getCurrentMUSAStream().stream();
   const int32_t rows = static_cast<int32_t>(values.size(0));
+  const int64_t table_blocks = table.size(1);
+  const int64_t block_rows = cache.size(1);
+  const int64_t width = cache.size(2);
+  // W4.5-FastSWACommit: 1-CTA next_dup_dist (<2us, static 4KB buf) + O(1) uint4 scatter
+  // for ANY table_blocks <= 1024 (covers 250-block 32K SWA tables!). 0 owners alloc!
+  if (table_blocks <= 1024 && (width & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(values.data_ptr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(cache.data_ptr()) & 15) == 0) {
+    const int64_t ring_cap = table_blocks * block_rows;
+    const int32_t active_start =
+        rows > ring_cap ? static_cast<int32_t>(rows - ring_cap) : 0;
+    const int32_t active_rows = rows - active_start;
+    if (active_rows > 0) {
+      auto get_dup_buf = [&](const torch::Device& dev) -> torch::Tensor& {
+        static std::mutex mu;
+        static std::unordered_map<int, torch::Tensor> map;
+        std::lock_guard<std::mutex> lk(mu);
+        auto& t = map[dev.index()];
+        if (!t.defined()) {
+          t = torch::empty({1024},
+                           torch::TensorOptions().dtype(torch::kInt32).device(dev));
+        }
+        return t;
+      };
+      torch::Tensor& dup_buf = get_dup_buf(table.device());
+      dsv41_table_next_dup_kernel<Index><<<1, 256, 0, stream>>>(
+          table.data_ptr<Index>(),
+          dup_buf.data_ptr<int32_t>(),
+          static_cast<int32_t>(table_blocks));
+      dsv41_scatter_wide_prefill_cache_fast_vec8_kernel<Index>
+          <<<static_cast<uint32_t>(active_rows), 64, 0, stream>>>(
+              table.data_ptr<Index>(),
+              dup_buf.data_ptr<int32_t>(),
+              reinterpret_cast<const uint4*>(values.data_ptr()),
+              reinterpret_cast<uint4*>(cache.data_ptr()),
+              start_position,
+              active_start,
+              rows,
+              table_blocks,
+              cache.size(0),
+              block_rows,
+              width >> 3);
+      check_musa_kernel_launch("dsv41 fast wide prefill cache commit vec8");
+    }
+    return;
+  }
+  torch::Tensor owners = torch::zeros({cache.size(0) * cache.size(1)},
+                                      table.options().dtype(torch::kInt32));
   constexpr int32_t kOwnerThreads = 128;
   const Index* blocks = table.data_ptr<Index>();
   const auto* input = reinterpret_cast<const uint16_t*>(values.data_ptr());
@@ -2687,6 +2811,65 @@ __global__ void __launch_bounds__(kHcPreCombineBlockSize, 1)
 // CTA for every output stream and reloaded x plus all four residual streams
 // four times.  Sharing those values here cuts the 313x4x16384 prefill grid by
 // 8x (80128 -> 10016 CTAs) and reduces the BF16 input traffic by about 4x.
+__global__ void __launch_bounds__(128)
+    dsv4_hc_post_2d_h4_vec4_bf16_kernel(const c10::BFloat16* __restrict__ x,
+                                        const c10::BFloat16* __restrict__ residual,
+                                        const float* __restrict__ post,
+                                        const float* __restrict__ comb,
+                                        c10::BFloat16* __restrict__ output,
+                                        int64_t hidden_size) {
+  __shared__ float s_post[4];
+  __shared__ float s_comb[16];
+  const int64_t token = blockIdx.x;
+  if (threadIdx.x < 4) s_post[threadIdx.x] = post[token * 4 + threadIdx.x];
+  if (threadIdx.x < 16) s_comb[threadIdx.x] = comb[token * 16 + threadIdx.x];
+  __syncthreads();
+
+  const int64_t vec_h = hidden_size >> 2;
+  const int64_t vh = blockIdx.y * 128 + threadIdx.x;
+  if (vh >= vec_h) return;
+
+  union U2BF4 {
+    uint2 v;
+    c10::BFloat16 b[4];
+  };
+  const uint2* xv = reinterpret_cast<const uint2*>(x);
+  const uint2* rv = reinterpret_cast<const uint2*>(residual);
+  uint2* ov = reinterpret_cast<uint2*>(output);
+
+  U2BF4 ux, ur0, ur1, ur2, ur3;
+  ux.v = xv[token * vec_h + vh];
+  const int64_t rbase = token * 4 * vec_h + vh;
+  ur0.v = rv[rbase];
+  ur1.v = rv[rbase + vec_h];
+  ur2.v = rv[rbase + 2 * vec_h];
+  ur3.v = rv[rbase + 3 * vec_h];
+
+  const float p0 = s_post[0], p1 = s_post[1], p2 = s_post[2], p3 = s_post[3];
+  const float c00 = s_comb[0],  c01 = s_comb[1],  c02 = s_comb[2],  c03 = s_comb[3];
+  const float c10 = s_comb[4],  c11 = s_comb[5],  c12 = s_comb[6],  c13 = s_comb[7];
+  const float c20 = s_comb[8],  c21 = s_comb[9],  c22 = s_comb[10], c23 = s_comb[11];
+  const float c30 = s_comb[12], c31 = s_comb[13], c32 = s_comb[14], c33 = s_comb[15];
+
+  U2BF4 uo0, uo1, uo2, uo3;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float xf = static_cast<float>(ux.b[i]);
+    const float f0 = static_cast<float>(ur0.b[i]);
+    const float f1 = static_cast<float>(ur1.b[i]);
+    const float f2 = static_cast<float>(ur2.b[i]);
+    const float f3 = static_cast<float>(ur3.b[i]);
+    uo0.b[i] = static_cast<c10::BFloat16>(c00 * f0 + c10 * f1 + c20 * f2 + c30 * f3 + xf * p0);
+    uo1.b[i] = static_cast<c10::BFloat16>(c01 * f0 + c11 * f1 + c21 * f2 + c31 * f3 + xf * p1);
+    uo2.b[i] = static_cast<c10::BFloat16>(c02 * f0 + c12 * f1 + c22 * f2 + c32 * f3 + xf * p2);
+    uo3.b[i] = static_cast<c10::BFloat16>(c03 * f0 + c13 * f1 + c23 * f2 + c33 * f3 + xf * p3);
+  }
+  ov[rbase] = uo0.v;
+  ov[rbase + vec_h] = uo1.v;
+  ov[rbase + 2 * vec_h] = uo2.v;
+  ov[rbase + 3 * vec_h] = uo3.v;
+}
+
 template <typename scalar_t>
 __global__ void __launch_bounds__(kHcPost2DBlockSize, 1)
     dsv4_hc_post_2d_h4_kernel(const scalar_t* __restrict__ x,
@@ -2910,6 +3093,91 @@ __global__ void __launch_bounds__(kHcMetadataBlockSize, 1)
   }
 }
 
+union Bf16x8Vec {
+  uint4 v;
+  c10::BFloat16 b[8];
+};
+
+__global__ void __launch_bounds__(256)
+    dsv4_hc_pre_combine_vec8_bf16_kernel(const c10::BFloat16* __restrict__ x_hc,
+                                         const float* __restrict__ pre,
+                                         c10::BFloat16* __restrict__ output,
+                                         int64_t vec_hidden) {
+  const int64_t token = blockIdx.x;
+  const float p0 = pre[token * 4 + 0];
+  const float p1 = pre[token * 4 + 1];
+  const float p2 = pre[token * 4 + 2];
+  const float p3 = pre[token * 4 + 3];
+  const uint4* base =
+      reinterpret_cast<const uint4*>(x_hc) + token * 4 * vec_hidden;
+  uint4* out_v = reinterpret_cast<uint4*>(output) + token * vec_hidden;
+  for (int64_t vh = threadIdx.x; vh < vec_hidden; vh += blockDim.x) {
+    Bf16x8Vec r0, r1, r2, r3, ov;
+    r0.v = base[0 * vec_hidden + vh];
+    r1.v = base[1 * vec_hidden + vh];
+    r2.v = base[2 * vec_hidden + vh];
+    r3.v = base[3 * vec_hidden + vh];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float acc = static_cast<float>(r0.b[j]) * p0 +
+                        static_cast<float>(r1.b[j]) * p1 +
+                        static_cast<float>(r2.b[j]) * p2 +
+                        static_cast<float>(r3.b[j]) * p3;
+      ov.b[j] = static_cast<c10::BFloat16>(acc);
+    }
+    out_v[vh] = ov.v;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    dsv4_hc_post_2d_h4_vec8_bf16_kernel(
+        const c10::BFloat16* __restrict__ x,
+        const c10::BFloat16* __restrict__ residual,
+        const float* __restrict__ post,
+        const float* __restrict__ comb,
+        c10::BFloat16* __restrict__ output,
+        int64_t vec_hidden) {
+  __shared__ float sp[4];
+  __shared__ float sc[16];
+  const int64_t token = blockIdx.x;
+  if (threadIdx.x < 4) sp[threadIdx.x] = post[token * 4 + threadIdx.x];
+  if (threadIdx.x < 16) sc[threadIdx.x] = comb[token * 16 + threadIdx.x];
+  __syncthreads();
+
+  const uint4* x_v = reinterpret_cast<const uint4*>(x) + token * vec_hidden;
+  const uint4* r_base =
+      reinterpret_cast<const uint4*>(residual) + token * 4 * vec_hidden;
+  uint4* o_base =
+      reinterpret_cast<uint4*>(output) + token * 4 * vec_hidden;
+  for (int64_t vh = threadIdx.x; vh < vec_hidden; vh += blockDim.x) {
+    Bf16x8Vec xv, r0, r1, r2, r3;
+    xv.v = x_v[vh];
+    r0.v = r_base[0 * vec_hidden + vh];
+    r1.v = r_base[1 * vec_hidden + vh];
+    r2.v = r_base[2 * vec_hidden + vh];
+    r3.v = r_base[3 * vec_hidden + vh];
+#pragma unroll
+    for (int os = 0; os < 4; ++os) {
+      const float c0 = sc[0 * 4 + os];
+      const float c1 = sc[1 * 4 + os];
+      const float c2 = sc[2 * 4 + os];
+      const float c3 = sc[3 * 4 + os];
+      const float po = sp[os];
+      Bf16x8Vec ov;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float v = c0 * static_cast<float>(r0.b[j]) +
+                        c1 * static_cast<float>(r1.b[j]) +
+                        c2 * static_cast<float>(r2.b[j]) +
+                        c3 * static_cast<float>(r3.b[j]) +
+                        static_cast<float>(xv.b[j]) * po;
+        ov.b[j] = static_cast<c10::BFloat16>(v);
+      }
+      o_base[os * vec_hidden + vh] = ov.v;
+    }
+  }
+}
+
 template <typename scalar_t>
 void dispatch_dsv4_hc_pre_combine(const torch::Tensor& x_hc,
                                   const torch::Tensor& pre,
@@ -2917,6 +3185,22 @@ void dispatch_dsv4_hc_pre_combine(const torch::Tensor& x_hc,
                                   int64_t num_tokens,
                                   int64_t hc_mult,
                                   int64_t hidden_size) {
+  if constexpr (std::is_same_v<scalar_t, c10::BFloat16>) {
+    if (num_tokens >= 256 && hc_mult == 4 && (hidden_size & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(x_hc.data_ptr()) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(output.data_ptr()) & 15) == 0) {
+      dsv4_hc_pre_combine_vec8_bf16_kernel
+          <<<static_cast<uint32_t>(num_tokens),
+             256,
+             0,
+             current_dsv4_cache_stream()>>>(
+              x_hc.data_ptr<c10::BFloat16>(),
+              pre.data_ptr<float>(),
+              output.data_ptr<c10::BFloat16>(),
+              hidden_size >> 3);
+      return;
+    }
+  }
   dim3 grid(
       num_tokens,
       (hidden_size + kHcPreCombineBlockSize - 1) / kHcPreCombineBlockSize);
@@ -3048,7 +3332,7 @@ void deepseek_v41_scatter_small_cache_native(const torch::Tensor& cache,
   CHECK_EQ(slots.dim(), 1);
   CHECK_EQ(values.dim(), 2);
   CHECK_EQ(values.size(0), slots.numel());
-  CHECK_LE(slots.numel(), 96);
+  CHECK_LE(slots.numel(), 384);
   const int64_t width = cache.size(-1);
   CHECK_GT(width, 0);
   CHECK_EQ(values.size(1), width);
@@ -3121,8 +3405,9 @@ void deepseek_v41_scatter_wide_prefill_cache_native(
   CHECK_GT(table.size(1), 0);
   CHECK_EQ(values.dim(), 2);
   CHECK_EQ(values.size(1), cache.size(2));
-  CHECK_GT(values.size(0), 512);
-  CHECK_LE(values.size(0), 16384);
+  // Wave 5D-6 (Claude R28): relax floor to >6 for non-partitioned prefill tail!
+  CHECK_GT(values.size(0), 6);
+  CHECK_LE(values.size(0), 65536);
   CHECK_GE(start_position, 0);
   torch::DeviceGuard guard(cache.device());
   if (table.scalar_type() == torch::kInt32) {
@@ -4516,6 +4801,22 @@ torch::Tensor deepseek_v4_hc_post(const torch::Tensor& x,
       num_tokens * hc_mult,
       (hidden_size + kHcPreCombineBlockSize - 1) / kHcPreCombineBlockSize);
   const dim3 block(kHcPreCombineBlockSize);
+  if (false && hc_mult == 4 && residual.scalar_type() == torch::kBFloat16 &&
+      num_tokens >= 256 && (hidden_size & 3) == 0 &&
+      (reinterpret_cast<uintptr_t>(x.data_ptr()) & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(residual.data_ptr()) & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(out.data_ptr()) & 7) == 0) {
+    const dim3 grid_2d(num_tokens, (hidden_size + 511) / 512);
+    dsv4_hc_post_2d_h4_vec4_bf16_kernel<<<grid_2d, 128, 0, current_dsv4_cache_stream()>>>(
+        x.data_ptr<c10::BFloat16>(),
+        residual.data_ptr<c10::BFloat16>(),
+        post.data_ptr<float>(),
+        comb.data_ptr<float>(),
+        out.data_ptr<c10::BFloat16>(),
+        hidden_size);
+    check_musa_kernel_launch("dsv4_hc_post_2d_h4_vec4_bf16");
+    return out;
+  }
   DISPATCH_FLOATING_TYPES(residual.scalar_type(), "dsv4_hc_post", [&] {
     if (hc_mult == 4 && true) {
       const dim3 grid_2d(

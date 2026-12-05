@@ -119,6 +119,10 @@ class ProcessGroupImpl : public ProcessGroup {
     return custom_all_reduce_ != nullptr && custom_all_reduce_->enabled();
   }
 
+  MusaCustomAllReduce* custom_allreduce_ptr() const {
+    return custom_all_reduce_.get();
+  }
+
   void long_prefill_host_barrier() {
     CHECK(custom_all_reduce_ != nullptr);
     custom_all_reduce_->long_prefill_host_barrier();

@@ -71,6 +71,28 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
     bool normalize,
     double scale);
 
+// Wave 5D-4: Bit-exact 384-thread fused gate topk with in-register vision_bias selection!
+// Wave 5W-3: 1-kernel fused Gate BF16 GEMV + TopK-6 + Vbias (M<=6, 384 experts)
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_w5w_fused_gate_gemv_topk6(
+    const torch::Tensor& input,
+    const torch::Tensor& weight_bf16,
+    const torch::Tensor& bias,
+    const torch::Tensor& vision_bias,
+    const torch::Tensor& input_ids,
+    int64_t image_token_id,
+    bool normalize,
+    double scale);
+
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk_vbias(
+    const torch::Tensor& logits,
+    const torch::Tensor& bias,
+    const torch::Tensor& vision_bias,
+    const torch::Tensor& input_ids,
+    int64_t image_token_id,
+    int64_t topk,
+    bool normalize,
+    double scale);
+
 bool deepseek_v4_partial_rope(const torch::Tensor& input,
                               const torch::Tensor& cos,
                               const torch::Tensor& sin,

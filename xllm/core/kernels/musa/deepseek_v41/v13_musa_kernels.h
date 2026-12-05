@@ -1,0 +1,354 @@
+#pragma once
+#include <torch/torch.h>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+
+namespace xllm::kernel::musa {
+
+torch::Tensor v13_gather_cache_vec4(const torch::Tensor& cache,
+                                    const torch::Tensor& block_table,
+                                    int64_t sequence_index,
+                                    int64_t kv_len);
+
+torch::Tensor v13_gather_cache_visible_vec4(const torch::Tensor& cache,
+                                            const torch::Tensor& block_table,
+                                            const torch::Tensor& visible,
+                                            int64_t capacity);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_mhc_prenorm_meta(
+    const torch::Tensor& residual_flat,
+    const torch::Tensor& fn,
+    const torch::Tensor& hc_scale,
+    const torch::Tensor& hc_base,
+    const std::string& library_directory,
+    double norm_eps,
+    int64_t sinkhorn_iters,
+    double sinkhorn_eps);
+
+torch::Tensor v13_shared_swiglu_qdq_split(const torch::Tensor& gate_up,
+                                          double limit);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_split2(
+    const torch::Tensor& qkv_a,
+    const torch::Tensor& w_q,
+    const torch::Tensor& w_kv,
+    int64_t q_dim,
+    double eps);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_mhc_bf16_rms_meta(
+    const torch::Tensor& residual_flat,
+    const torch::Tensor& raw_mixes_bf16,
+    const torch::Tensor& hc_scale,
+    const torch::Tensor& hc_base,
+    double norm_eps,
+    int64_t sinkhorn_iters,
+    double sinkhorn_eps);
+
+std::pair<torch::Tensor, torch::Tensor> v13_paged_engram_hash(
+    const torch::Tensor& ids,
+    const torch::Tensor& positions,
+    const torch::Tensor& table,
+    torch::Tensor& history,
+    const torch::Tensor& token_map,
+    const torch::Tensor& multipliers,
+    const torch::Tensor& primes,
+    const torch::Tensor& offsets,
+    int64_t pad_id,
+    int64_t block_size,
+    int64_t start,
+    const std::optional<torch::Tensor>& lookback);
+
+// W4-B: Fused inverse RoPE + (optional block32 QDQ) + transpose [N,64,512] -> [8*N,4096]
+// + exact quant128 power-of-two FP8 quantization for wo_a grouped MATE FP8 GEMM.
+std::pair<torch::Tensor, torch::Tensor> v13_out_rope_transpose_quant128_fp8(
+    const torch::Tensor& attention,
+    const torch::Tensor& positions,
+    const torch::Tensor& table,
+    bool do_block32_qdq);
+
+// W4-B: Fused transpose [8,N,1024] BF16 -> [N,8192] FP8 + exact quant128 power-of-two scale
+// for o_b MATE FP8 GEMM (zero intermediate BF16 transpose copy).
+std::pair<torch::Tensor, torch::Tensor> v13_transpose_quant128_fp8(
+    const torch::Tensor& low_grouped);
+
+// Wave 5A (Claude R25): one-launch fused paged-index commit/gather/ring-read.
+void v13_paged_scatter_commit(const torch::Tensor& cache,
+                              const torch::Tensor& table,
+                              const torch::Tensor& values,
+                              const torch::Tensor& rows,
+                              int64_t rows_ratio);
+
+torch::Tensor v13_paged_gather(const torch::Tensor& cache,
+                               const torch::Tensor& table,
+                               int64_t committed,
+                               const torch::Tensor& visible,
+                               int64_t capacity);
+
+torch::Tensor v13_paged_ring_read(const torch::Tensor& cache,
+                                  const torch::Tensor& table,
+                                  int64_t previous,
+                                  int64_t window);
+
+// Wave 5A: Fused ViT BF16 kernels (RMSNorm fp32-weight, QKV+2D-RoPE+BSHD->BHSD, SwiGLU).
+torch::Tensor v13_vit_rmsnorm(const torch::Tensor& x,
+                              const torch::Tensor& weight_fp32,
+                              double eps = 1e-6);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+v13_vit_qkv_rope_split(const torch::Tensor& qkv,
+                       const torch::Tensor& cos_fp32,
+                       const torch::Tensor& sin_fp32,
+                       int64_t batch,
+                       int64_t seq_len,
+                       int64_t heads,
+                       int64_t head_dim);
+
+torch::Tensor v13_vit_swiglu(const torch::Tensor& projected);
+
+// Wave 5B-1: Fused BF16->FP32 MoE Gate GEMV + Vision-Bias-Aware TopK.
+torch::Tensor v13_dsv41_gate_gemv_bf16_fp32(const torch::Tensor& input,
+                                            const torch::Tensor& weight_bf16);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_dsv41_gate_topk_vbias(
+    const torch::Tensor& logits,
+    const torch::Tensor& bias,
+    const torch::Tensor& vision_bias,
+    const torch::Tensor& input_ids,
+    int64_t image_token_id,
+    int64_t topk,
+    bool normalize,
+    double scale);
+
+// Wave 5B-2: Fused Decode mHC + RMSNorm kernels (M <= 96).
+torch::Tensor v13_mhc_pre_combine_rmsnorm(const torch::Tensor& residual,
+                                          const torch::Tensor& carried_pre,
+                                          const torch::Tensor& norm_weight,
+                                          double eps);
+
+torch::Tensor v13_mhc_post_fast(const torch::Tensor& value,
+                                const torch::Tensor& residual,
+                                const torch::Tensor& post,
+                                const torch::Tensor& comb);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_mhc_post_and_pre_norm(
+    const torch::Tensor& value,
+    const torch::Tensor& residual,
+    const torch::Tensor& attn_post,
+    const torch::Tensor& attn_comb,
+    const torch::Tensor& attn_pre,
+    const torch::Tensor& norm_weight,
+    double eps);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+v13_mhc_dot_sinkhorn_decode(const torch::Tensor& residual_flat,
+                            const torch::Tensor& fn_bf16,
+                            const torch::Tensor& scale,
+                            const torch::Tensor& base,
+                            double norm_eps,
+                            int64_t sinkhorn_iters,
+                            double sinkhorn_eps);
+
+// Wave 5B-4: Skinny M<=24 FP8-E4M3 block32 x BF16 GEMV (2x less HBM reads!).
+torch::Tensor v13_fp8_block32_gemm_bf16(const torch::Tensor& input_bf16,
+                                        const torch::Tensor& weight_fp8,
+                                        const torch::Tensor& scale_fp32);
+
+// Wave 5B-6: TP8-sharded fused DSpark Markov greedy argmax.
+std::tuple<torch::Tensor, torch::Tensor> v13_dspark_markov_local_argmax(
+    const torch::Tensor& base_logits,
+    const torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    int64_t vocab_offset,
+    bool fp32_logits);
+
+torch::Tensor v13_dspark_reduce_tp_argmax(const torch::Tensor& gathered_vals,
+                                          const torch::Tensor& gathered_idxs);
+
+// Wave 5C-OPT6: Zero-overhead local-shard Markov argmax directly into [B, 4] int32
+// IPC-aligned packet, and fused global TP argmax directly from [world, B, 4] packet!
+void v13_dspark_markov_local_pack_argmax(
+    const torch::Tensor& local_base_logits,
+    const torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    int64_t vocab_offset,
+    bool fp32_logits,
+    torch::Tensor& packed_out);
+
+// Wave 5I: 1-block-per-row local vocab shard argmax -> packed [M, 4] int32 (float_bits, global_idx, 0, 0)
+torch::Tensor v13_local_argmax_pack_bf16(const torch::Tensor& local_logits,
+                                         int64_t vocab_offset);
+
+void v13_dspark_reduce_tp_argmax_packed(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_out,
+    torch::Tensor& tokens_out,
+    int64_t step_col);
+
+// Wave 5F-3: Fused RMSNorm(qr, key) + RoPE(key) and 1-warp/head in-place tail RoPE!
+std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_split2_rope_key(
+    const torch::Tensor& qkv_a,
+    const torch::Tensor& w_q,
+    const torch::Tensor& w_kv,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t q_dim,
+    double eps);
+
+void v13_rope_tail64_inplace(torch::Tensor& data,
+                             const torch::Tensor& positions,
+                             const torch::Tensor& rope_table,
+                             bool inverse);
+
+// Wave 5F-4: Fused shared-expert BF16 GEMV + SwiGLU and W2 GEMV + Add-Inplace (M <= 24)!
+torch::Tensor v13_shared_w13_swiglu_bf16(const torch::Tensor& input,
+                                         const torch::Tensor& w13_bf16,
+                                         double swiglu_limit);
+
+void v13_shared_w2_add_inplace_bf16(const torch::Tensor& mid,
+                                    const torch::Tensor& w2_bf16,
+                                    torch::Tensor& routed_inout);
+
+// Wave 5K-1: Pure-MUSA non-inplace shared W2 BF16 GEMV (for zero-muBLAS side-stream overlap!)
+torch::Tensor v13_shared_w2_bf16(const torch::Tensor& mid,
+                                 const torch::Tensor& w2_bf16);
+
+// Wave 5F-5: 1-KERNEL FUSED mHC post_combine + pre_combine + RMSNorm + next-mHC meta+Sinkhorn!
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+v13_mhc_post_norm_and_meta(const torch::Tensor& value,
+                           const torch::Tensor& residual,
+                           const torch::Tensor& attn_post,
+                           const torch::Tensor& attn_comb,
+                           const torch::Tensor& attn_pre,
+                           const torch::Tensor& norm_weight,
+                           double eps,
+                           const torch::Tensor& next_fn_bf16,
+                           const torch::Tensor& next_fn_fp32,
+                           const torch::Tensor& next_scale,
+                           const torch::Tensor& next_base,
+                           double next_norm_eps,
+                           int64_t sinkhorn_iters,
+                           double sinkhorn_eps,
+                           bool use_fp32_fn = false);
+
+// Wave 5N-2: 1-kernel fused permute+split for 2-layer batched Engram AllGather output
+// gathered: [world * 2 * q_rows, local_cols] BF16 (local_cols % 8 == 0)
+// returns: {layer0 [q_rows, world * local_cols], layer1 [q_rows, world * local_cols]} BF16
+std::pair<torch::Tensor, torch::Tensor> v13_engram_unpack_2layers(
+    const torch::Tensor& gathered,
+    int64_t world,
+    int64_t q_rows,
+    int64_t local_cols);
+
+// Wave 5O-4: Direct paged-index BF16 scorer for q=1 (zero mat_idx, zero AOT q6 overhead!)
+torch::Tensor v13_indexer_score_paged_q1_bf16(
+    const torch::Tensor& query,        // [1, 32, 128] BF16
+    const torch::Tensor& index_cache,  // [num_pages, page_size, 128] BF16
+    const torch::Tensor& index_table,  // [1, max_pages] int32/int64
+    const torch::Tensor& head_weights, // [1, 32] BF16
+    const torch::Tensor& position,     // [1] int32/int64
+    int64_t committed,
+    int64_t ratio);
+
+// Wave 5O-5: Fused compressor BF16 -> {FP32 values, FP32 scores} in 1 kernel for M<=6
+std::pair<torch::Tensor, torch::Tensor> v13_compressor_kv_gate_fp32(
+    const torch::Tensor& input_bf16,    // [M, K] BF16
+    const torch::Tensor& kv_w_fp32,     // [N, K] FP32
+    const torch::Tensor& gate_w_fp32);  // [N, K] FP32
+
+// Wave 5P-1: Exact-FP32 register-tiled BF16 GEMV for skinny decode (M<=6, K%8==0)
+torch::Tensor v13_w5p_bf16_gemv_f32(
+    const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=6)
+    const torch::Tensor& weight_bf16); // [N, K] BF16 -> [M, N] BF16
+
+// Wave 5P-1b: Exact-FP32 register-tiled BF16->FP32 GEMV for MoE Gate (M<=6, N<=512, K%8==0)
+torch::Tensor v13_w5p_bf16_gemv_f32_out(
+    const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=6)
+    const torch::Tensor& weight_bf16); // [N, K] BF16 -> [M, N] FP32
+
+// Wave 5P-1c: Fused 288-CTA exact-FP32 shared W13 + SwiGLU (12.8us on S5000!)
+torch::Tensor v13_w5p_shared_w13_swiglu_bf16(
+    const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=6)
+    const torch::Tensor& w13_bf16,     // [2*N_half, K] BF16
+    double swiglu_limit);
+
+// Wave 5P-1d: Subwarp-8 exact-FP32 shared W2 GEMV (11.3us on S5000 for K=288!)
+torch::Tensor v13_w5p_shared_w2_bf16(
+    const torch::Tensor& mid_bf16,     // [M, K] BF16 (M<=6)
+    const torch::Tensor& w2_bf16);     // [N, K] BF16 -> [M, N] BF16
+
+// Wave 5Q-1: Fast 60-block BF16 split-K mHC dot + Sinkhorn meta (18.3us cold HBM for M<=8!)
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_w5q_mhc_prenorm_meta_bf16(
+    const torch::Tensor& residual_flat,
+    const torch::Tensor& fn_bf16,
+    const torch::Tensor& hc_scale,
+    const torch::Tensor& hc_base,
+    double norm_eps,
+    int64_t sinkhorn_iters,
+    double sinkhorn_eps,
+    int64_t splits = 60);
+
+// Wave 5R-3: Single-kernel draft mHC hidden expand [M, H] -> [M, 4, H] + pre_mix [M, 4] ([1,0,0,0])
+std::pair<torch::Tensor, torch::Tensor> v13_draft_init_mhc_hidden_pre(
+    const torch::Tensor& hidden_2d);
+
+// Wave 5R-7 / 5Y-3: 1-kernel fused int32 decode engram hash (supports optional lookback_ids!)
+std::pair<torch::Tensor, torch::Tensor> v13_w5r_engram_hash_small_i32(
+    const torch::Tensor& ids,
+    const torch::Tensor& positions,
+    const torch::Tensor& table,
+    torch::Tensor& history,
+    const torch::Tensor& token_map,
+    const torch::Tensor& multipliers,
+    const torch::Tensor& primes,
+    const torch::Tensor& offsets,
+    int64_t pad_id,
+    int64_t block_size,
+    int64_t start,
+    const std::optional<torch::Tensor>& lookback_ids = std::nullopt);
+
+// Wave 5Y-3a: 1-kernel sequential last-writer-wins Engram history restore (zero argsort/nonzero!)
+void v13_w5y_engram_restore_history_i32(
+    const torch::Tensor& pairs_i32,
+    const torch::Tensor& token_map,
+    torch::Tensor& history);
+
+// Wave 5U: Zero-muBLAS MP31 BF16 Hardware WMMA (m8n16k16) skinny GEMMs!
+torch::Tensor v13_w5u_wmma_bf16_gemm(
+    const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=16, K%32==0)
+    const torch::Tensor& weight_bf16,  // [N, K] BF16 (N%16==0)
+    int64_t split_k = 0);              // 0=8w direct, 4=4w SplitK=4
+
+torch::Tensor v13_w5u_wmma_gate_bf16_f32(
+    const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=16, K%32==0)
+    const torch::Tensor& weight_bf16); // [N, K] BF16 (N%16==0) -> [M, N] FP32
+
+torch::Tensor v13_w5u_wmma_shared_w13_swiglu_bf16(
+    const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=96, K%32==0)
+    const torch::Tensor& w13_bf16,     // [2*N_half, K] BF16 (N%16==0)
+    double swiglu_limit);
+
+torch::Tensor v13_w5u_wmma_shared_w2_bf16(
+    const torch::Tensor& mid_bf16,     // [M, K] BF16 (M<=96, K%32==0)
+    const torch::Tensor& w2_bf16);     // [N, K] BF16 (N%16==0) -> [M, N] BF16
+
+// Wave 5V-2: 6.79us MP31 Hardware BF16 WMMA mHC prenorm meta (2.7x faster than 18.4us MATE!)
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_w5v_wmma_mhc_prenorm_meta(
+    const torch::Tensor& residual_flat,
+    const torch::Tensor& fn_bf16_pad32,
+    const torch::Tensor& hc_scale,
+    const torch::Tensor& hc_base,
+    double norm_eps,
+    int64_t sinkhorn_iters,
+    double sinkhorn_eps,
+    int64_t splits = 64);
+
+// Wave 5W-1: Vectorized FP8-E4M3FN block-32 -> BF16 dequant (eliminates 93ms Triton split in prefill!)
+torch::Tensor v13_w5w_dequant_fp8_b32_to_bf16(
+    const torch::Tensor& weight_fp8,
+    const torch::Tensor& weight_scale_f32);
+
+}  // namespace xllm::kernel::musa

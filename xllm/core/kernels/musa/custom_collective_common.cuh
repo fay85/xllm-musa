@@ -39,7 +39,7 @@ constexpr int kMaxCustomCollectiveRanks = 16;
 
 // Maximal number of blocks in allreduce kernel.
 #if 1  // USE_MUSA
-constexpr int kMaxBlocks = 60;
+constexpr int kMaxBlocks = 128;
 #else
 constexpr int kMaxBlocks = 36;
 #endif
@@ -222,51 +222,187 @@ static DINLINE FlagType ld_flag_volatile(FlagType* flag_addr) {
 // reduce kernel. Thus, it doesn't need to make any visibility guarantees for
 // prior memory accesses. Note: volatile writes will not be reordered against
 // other volatile writes.
+// Wave 5C-OPT1: Parity-aligned start/end barriers: odd flag -> start, even flag -> end.
+// Guarantees strict alternation across ANY mix of 1-barrier and 2-barrier collectives!
 template <int ngpus>
 DINLINE void barrier_at_start(const RankSignals& sg,
                               Signal* self_sg,
                               int rank) {
   uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
   if (threadIdx.x < ngpus) {
-    auto peer_counter_ptr = &sg.signals[threadIdx.x]->start[blockIdx.x][rank];
-    auto self_counter_ptr = &self_sg->start[blockIdx.x][threadIdx.x];
-    // Write the expected counter value to peer and wait for correct value
-    // from peer.
+    auto peer_counter_ptr = (flag & 1u)
+        ? &sg.signals[threadIdx.x]->start[blockIdx.x][rank]
+        : &sg.signals[threadIdx.x]->end[blockIdx.x][rank];
+    auto self_counter_ptr = (flag & 1u)
+        ? &self_sg->start[blockIdx.x][threadIdx.x]
+        : &self_sg->end[blockIdx.x][threadIdx.x];
     st_flag_volatile(peer_counter_ptr, flag);
     while (ld_flag_volatile(self_counter_ptr) != flag);
   }
   __syncthreads();
-  // use one thread to update flag
   if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
 }
 
-template <int ngpus>
+// Wave 5D-2: Hoist flushInv_byp() OUT of spin loop!
+// 1 flush before signaling peers (ensures self_buf writes reach HBM/MTLink),
+// pure volatile spin (zero cache flushes while waiting), 1 flush after peers arrive.
+// Wave 5J-1: Hardware 128-bit cache-bypassing store (__stwt) and load (__ldcv)
+// for MTT S5000/X10000 IPC collectives to eliminate L2 flushInv_byp() wipes.
+template <typename P>
+DINLINE void st_vec128_wt(P* dst, const P& val) {
+  static_assert(sizeof(P) == 16);
+#if 1  // USE_MUSA
+  uint4 raw;
+  memcpy(&raw, &val, 16);
+  __stwt(reinterpret_cast<uint4*>(dst), raw);
+#else
+  *dst = val;
+#endif
+}
+
+template <typename P>
+DINLINE P ld_vec128_cv(const P* src) {
+  static_assert(sizeof(P) == 16);
+#if 1  // USE_MUSA
+  const uint4 raw = __ldcv(reinterpret_cast<const uint4*>(src));
+  P out;
+  memcpy(&out, &raw, 16);
+  return out;
+#else
+  return *src;
+#endif
+}
+
+// Wave 5E-5 / Wave 5J-1: Parameterized flush_mode for FUSED_1BARRIER:
+//   0 = cached + no flush
+//   1 = cached + pre-signal flushInv_byp()
+//   2 = cached + pre+post flushInv_byp() (legacy safe default)
+//   3 = __stwt + __threadfence_system() + volatile 1-barrier + __ldcv (ZERO L2 flush!)
+//   4 = __stwt + pre-signal flushInv_byp() + volatile 1-barrier + __ldcv (ZERO post flush!)
+//   5 = __stwt + __threadfence() + volatile 1-barrier + __ldcv (ZERO L2 flush, light fence!)
+template <int ngpus, int FlushMode = 2>
 DINLINE void barrier_at_start_release(const RankSignals& sg,
                                       Signal* self_sg,
                                       int rank) {
+#if 1  // USE_MUSA
+  if constexpr (FlushMode == 3) {
+    __threadfence_system();
+  } else if constexpr (FlushMode == 5) {
+    __threadfence();
+  }
+#endif
   __syncthreads();
+#if 1  // USE_MUSA
+  if constexpr (FlushMode == 1 || FlushMode == 2 || FlushMode == 4) {
+    if (threadIdx.x == 0) {
+      flushInv_byp();
+    }
+    __syncthreads();
+  }
+#endif
   uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
   if (threadIdx.x < ngpus) {
-    auto peer_counter_ptr = &sg.signals[threadIdx.x]->start[blockIdx.x][rank];
-    auto self_counter_ptr = &self_sg->start[blockIdx.x][threadIdx.x];
-    st_flag_release(peer_counter_ptr, flag);
-    while (ld_flag_acquire(self_counter_ptr) != flag);
+    auto peer_counter_ptr = (flag & 1u)
+        ? &sg.signals[threadIdx.x]->start[blockIdx.x][rank]
+        : &sg.signals[threadIdx.x]->end[blockIdx.x][rank];
+    auto self_counter_ptr = (flag & 1u)
+        ? &self_sg->start[blockIdx.x][threadIdx.x]
+        : &self_sg->end[blockIdx.x][threadIdx.x];
+    st_flag_volatile(peer_counter_ptr, flag);
+    while (ld_flag_volatile(self_counter_ptr) != flag);
   }
   __syncthreads();
+#if 1  // USE_MUSA
+  if constexpr (FlushMode == 2) {
+    if (threadIdx.x == 0) {
+      flushInv_byp();
+      self_sg->_flag[blockIdx.x] = flag;
+    }
+    __syncthreads();
+  } else {
+    if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
+  }
+#else
   if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
+#endif
 }
 
-// This function is meant to be used as the second or the final
-// synchronization barrier in the all reduce kernel. If it's the final
-// synchronization barrier, we don't need to make any visibility guarantees
-// for prior memory accesses.
+// Wave 5W-2: Single-Leader Grid Barrier (60x fewer P2P flags & 1 flushInv_byp instead of 60!)
+// Safe whenever gridDim.x <= defaultBlockLimit (60 <= num_SMs on MP31).
+// Uses reserved Signal slots 125 (arrival/release) and 126 (peer flags), untouched by 0..59.
+template <int ngpus, int FlushMode = 2>
+DINLINE void barrier_at_start_leader_release(const RankSignals& sg,
+                                             Signal* self_sg,
+                                             int rank) {
+#if 1  // USE_MUSA
+  if constexpr (FlushMode == 3) {
+    __threadfence_system();
+  } else {
+    __threadfence();
+  }
+#endif
+  __syncthreads();
+  __shared__ uint32_t s_gen;
+  __shared__ int s_is_leader;
+  if (threadIdx.x == 0) {
+    const uint32_t gen = self_sg->_flag[126] + 1u;
+    s_gen = gen;
+    const uint32_t p = gen & 1u;
+    const uint32_t arrived = atomicAdd(&self_sg->start[125][p], 1u) + 1u;
+    s_is_leader = (arrived == gridDim.x) ? 1 : 0;
+  }
+  __syncthreads();
+  const uint32_t gen = s_gen;
+  if (s_is_leader) {
+    if (threadIdx.x == 0) {
+      self_sg->start[125][(gen & 1u) ^ 1u] = 0u;
+#if 1  // USE_MUSA
+      if constexpr (FlushMode == 1 || FlushMode == 2 || FlushMode == 4) {
+        flushInv_byp();
+      }
+#endif
+    }
+    __syncthreads();
+    if (threadIdx.x < ngpus) {
+      auto peer_counter_ptr = (gen & 1u)
+          ? &sg.signals[threadIdx.x]->start[126][rank]
+          : &sg.signals[threadIdx.x]->end[126][rank];
+      auto self_counter_ptr = (gen & 1u)
+          ? &self_sg->start[126][threadIdx.x]
+          : &self_sg->end[126][threadIdx.x];
+      st_flag_volatile(peer_counter_ptr, gen);
+      while (ld_flag_volatile(self_counter_ptr) != gen);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#if 1  // USE_MUSA
+      if constexpr (FlushMode == 2) {
+        flushInv_byp();
+      }
+#endif
+      self_sg->_flag[126] = gen;
+      __threadfence();
+      st_flag_volatile(&self_sg->end[125][0], gen);
+    }
+  } else {
+    if (threadIdx.x == 0) {
+      while (ld_flag_volatile(&self_sg->end[125][0]) != gen) {}
+    }
+  }
+  __syncthreads();
+}
+
 template <int ngpus, bool final_sync = false>
 DINLINE void barrier_at_end(const RankSignals& sg, Signal* self_sg, int rank) {
   __syncthreads();
   uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
   if (threadIdx.x < ngpus) {
-    auto peer_counter_ptr = &sg.signals[threadIdx.x]->end[blockIdx.x][rank];
-    auto self_counter_ptr = &self_sg->end[blockIdx.x][threadIdx.x];
+    auto peer_counter_ptr = (flag & 1u)
+        ? &sg.signals[threadIdx.x]->start[blockIdx.x][rank]
+        : &sg.signals[threadIdx.x]->end[blockIdx.x][rank];
+    auto self_counter_ptr = (flag & 1u)
+        ? &self_sg->start[blockIdx.x][threadIdx.x]
+        : &self_sg->end[blockIdx.x][threadIdx.x];
     // Write the expected counter value to peer and wait for correct value from
     // peer.
     if constexpr (!final_sync) {
@@ -359,5 +495,17 @@ DINLINE P packed_reduce(const P* ptrs[], int idx) {
   }
   return downcast<P>(tmp);
 }
+
+template <typename P, int ngpus, typename A>
+DINLINE P packed_reduce_cv(const P* ptrs[], int idx) {
+  A tmp = upcast(ld_vec128_cv(ptrs[0] + idx));
+#pragma unroll
+  for (int i = 1; i < ngpus; i++) {
+    packed_assign_add(tmp, upcast(ld_vec128_cv(ptrs[i] + idx)));
+  }
+  return downcast<P>(tmp);
+}
+
+
 
 }  // namespace vllm

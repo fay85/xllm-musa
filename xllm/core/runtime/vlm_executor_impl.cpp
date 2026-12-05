@@ -21,6 +21,9 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/platform/platform.h"
 #include "core/runtime/base_executor_impl.h"
+#include "core/util/timer.h"
+#include "core/util/utils.h"
+#include <torch_musa/csrc/core/MUSAStream.h>
 
 namespace xllm {
 
@@ -116,18 +119,37 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
   // to merge vision tokens into the token stream) and keep the real
   // [3, num_tokens] mRoPE rows. Under graph mode the executor demotes this
   // non-decode batch to eager forward.
+  static const bool vlm_prof = (std::getenv("XLLM_VLM_STAGE_PROFILE") != nullptr && std::getenv("XLLM_VLM_STAGE_PROFILE")[0] == '1');
+  auto sync_if = [&]() { if (vlm_prof) c10::musa::getCurrentMUSAStream().synchronize(); };
+  Timer prof_t;
+  if (vlm_prof) { sync_if(); prof_t.reset(); }
   encoder_executor_.prepare(params, [this](const ModelInputParams& inputs) {
     return encode(inputs);
   });
+  double prof_enc_ms = 0.0, prof_emb_ms = 0.0, prof_fwd_ms = 0.0;
+  if (vlm_prof) { sync_if(); prof_enc_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
 
   params.embedding.input_embedding =
       model_->get_input_embeddings(tokens, params);
+  if (vlm_prof) { sync_if(); prof_emb_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
 
+  ModelOutput out;
   if (llm_executor_) {
-    return llm_executor_->run(tokens, positions, kv_caches, params);
+    out = llm_executor_->run(tokens, positions, kv_caches, params);
+  } else {
+    COUNTER_INC(num_model_execution_total_eager);
+    out = model_->forward(tokens, positions, kv_caches, params);
   }
-  COUNTER_INC(num_model_execution_total_eager);
-  return model_->forward(tokens, positions, kv_caches, params);
+  if (vlm_prof) {
+    sync_if();
+    prof_fwd_ms = prof_t.elapsed_milliseconds();
+    LOG_FIRST_N(INFO, 60) << "VLM_PROF_EXEC toks=" << tokens.numel()
+                          << " mm_valid=" << mm_data.valid()
+                          << " enc_ms=" << prof_enc_ms
+                          << " emb_ms=" << prof_emb_ms
+                          << " fwd_ms=" << prof_fwd_ms;
+  }
+  return out;
 }
 
 void VlmExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,

@@ -17,8 +17,8 @@ if(USE_NPU)
   set(SPDLOG_FMT_EXTERNAL ON CACHE BOOL
       "Use shared fmt for NPU Mooncake/Folly compatibility" FORCE)
 endif()
-set(USE_ETCD ON CACHE BOOL "Build Mooncake etcd support" FORCE)
-set(STORE_USE_ETCD ON CACHE BOOL "Build Mooncake Store etcd support" FORCE)
+option(USE_ETCD "Build Mooncake etcd support" ON)
+option(STORE_USE_ETCD "Build Mooncake Store etcd support" ON)
 add_compile_definitions(YLT_ENABLE_IBV)
 add_definitions(-DYLT_ENABLE_IBV)
 set(YLT_ENABLE_IBV ON)
@@ -915,6 +915,7 @@ endif()
 # Configure third_party first so xllm can link against real CMake targets.
 
 add_subdirectory(third_party)
+if(USE_ETCD OR STORE_USE_ETCD)
 if(NOT TARGET build_etcd_wrapper OR NOT TARGET mooncake_store)
   message(FATAL_ERROR
     "Mooncake Store requires its etcd wrapper targets")
@@ -935,6 +936,7 @@ add_custom_target(stage_mooncake_etcd_runtime ALL
   DEPENDS build_etcd_wrapper
   COMMENT "Staging Mooncake etcd runtime")
 add_dependencies(mooncake_store stage_mooncake_etcd_runtime)
+endif()
 if(TARGET brpc-static AND NOT TARGET brpc)
   add_library(brpc ALIAS brpc-static)
 endif()

@@ -67,6 +67,14 @@ inline void process_deepseek_v41_args(ModelArgs* args) {
   // Build stop token set from eos for runtime usage.
   SET_ARG(stop_token_ids, std::unordered_set<int32_t>({args->eos_token_id()}));
 
+  if (const char* env = std::getenv("XLLM_DSV41_MAX_CONCURRENT_PREFILLS");
+      env != nullptr && env[0] != '\0') {
+    const int32_t cap = std::atoi(env);
+    if (cap > 0) {
+      SET_ARG(max_concurrent_prefills_per_dp, cap);
+    }
+  }
+
   // NOTE: no compress_ratios normalization and no tail-padding here. The
   // 43-entry list (40 backbone + 3 DSpark) is kept exactly as configured;
   // validate_deepseek_v41_args only checks the per-layer entries exist and

@@ -390,4 +390,91 @@ torch::Tensor deepseek_v4_shared_swiglu(const torch::Tensor& input,
   return output;
 }
 
+// Wave 5D-7 (Claude R33): division-free vec8 two-tensor shared-expert SwiGLU.
+namespace {
+constexpr int kPairSwigluThreads = 256;
+constexpr int kPairSwigluVec = 8;
+
+__global__ void deepseek_v4_shared_swiglu_pair_kernel(
+    const at::BFloat16* __restrict__ gate_in,
+    const at::BFloat16* __restrict__ up_in,
+    at::BFloat16* __restrict__ output,
+    int64_t intermediate_size,
+    float swiglu_limit) {
+  const int64_t row = static_cast<int64_t>(blockIdx.y);
+  const int64_t column =
+      (static_cast<int64_t>(blockIdx.x) * kPairSwigluThreads +
+       static_cast<int64_t>(threadIdx.x)) *
+      kPairSwigluVec;
+  if (column >= intermediate_size) {
+    return;
+  }
+  const int64_t row_offset = row * intermediate_size + column;
+  const uint4 gate_raw =
+      *reinterpret_cast<const uint4*>(gate_in + row_offset);
+  const uint4 up_raw = *reinterpret_cast<const uint4*>(up_in + row_offset);
+  const at::BFloat16* gate_v =
+      reinterpret_cast<const at::BFloat16*>(&gate_raw);
+  const at::BFloat16* up_v =
+      reinterpret_cast<const at::BFloat16*>(&up_raw);
+  uint4 out_raw;
+  at::BFloat16* out_v = reinterpret_cast<at::BFloat16*>(&out_raw);
+#pragma unroll
+  for (int v = 0; v < kPairSwigluVec; ++v) {
+    float gate = static_cast<float>(gate_v[v]);
+    float up = static_cast<float>(up_v[v]);
+    if (swiglu_limit > 0.0f) {
+      gate = fminf(gate, swiglu_limit);
+      up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+    }
+    out_v[v] = static_cast<at::BFloat16>(gate / (1.0f + expf(-gate)) * up);
+  }
+  *reinterpret_cast<uint4*>(output + row_offset) = out_raw;
+}
+}  // namespace
+
+torch::Tensor deepseek_v4_shared_swiglu_pair(const torch::Tensor& gate,
+                                             const torch::Tensor& up,
+                                             double swiglu_limit,
+                                             const torch::Tensor& output) {
+  const bool contract =
+      gate.defined() && up.defined() && output.defined() &&
+      !gate.device().is_cpu() && gate.device() == up.device() &&
+      gate.device() == output.device() &&
+      gate.scalar_type() == torch::kBFloat16 &&
+      up.scalar_type() == torch::kBFloat16 &&
+      output.scalar_type() == torch::kBFloat16 && gate.dim() == 2 &&
+      up.dim() == 2 && output.dim() == 2 && gate.size(0) > 0 &&
+      gate.size(1) > 0 && gate.size(1) % kPairSwigluVec == 0 &&
+      gate.size(0) <= 65535 && up.sizes() == gate.sizes() &&
+      output.sizes() == gate.sizes() && gate.is_contiguous() &&
+      up.is_contiguous() && output.is_contiguous() &&
+      reinterpret_cast<uintptr_t>(gate.data_ptr()) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(up.data_ptr()) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0;
+  if (!contract) {
+    return torch::Tensor();
+  }
+  const int64_t intermediate_size = gate.size(1);
+  constexpr int64_t kThreads = kPairSwigluThreads;
+  constexpr int64_t kVec = kPairSwigluVec;
+  const dim3 grid(
+      static_cast<unsigned>(
+          (intermediate_size + kThreads * kVec - 1) / (kThreads * kVec)),
+      static_cast<unsigned>(gate.size(0)));
+  const XLLMOptionalDeviceGuard device_guard(at::device_of(gate));
+  deepseek_v4_shared_swiglu_pair_kernel<<<grid, kThreads, 0,
+                                          current_musa_stream(gate.device())>>>(
+      gate.data_ptr<at::BFloat16>(),
+      up.data_ptr<at::BFloat16>(),
+      output.data_ptr<at::BFloat16>(),
+      intermediate_size,
+      static_cast<float>(swiglu_limit));
+  const musaError_t status = musaGetLastError();
+  CHECK(status == musaSuccess)
+      << "DeepSeek-V4 shared pair SwiGLU kernel failed: "
+      << musaGetErrorString(status);
+  return output;
+}
+
 }  // namespace xllm::kernel::musa

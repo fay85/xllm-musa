@@ -104,6 +104,9 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
     pending_rows = build_batch_to_pending_row_mapping(input);
   }
 
+  static const bool vlm_prof = (std::getenv("XLLM_VLM_STAGE_PROFILE") != nullptr && std::getenv("XLLM_VLM_STAGE_PROFILE")[0] == '1');
+  Timer prof_t, prof_tot;
+  double prof_commit_ms = 0.0, prof_prep_ms = 0.0, prof_draft_ms = 0.0, prof_val_ms = 0.0;
   DraftBlock draft_block;
   if (!pending_rows.empty()) {
     draft_block = run_decode_draft_from_pending(input, pending_rows);
@@ -111,14 +114,28 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
     prepare_decode_input(input);
     prepare_validate_inputs(input, validate_input);
   } else {
+    if (vlm_prof) { compute_stream_->synchronize(); prof_t.reset(); }
     commit_pending_context();
+    if (vlm_prof) { compute_stream_->synchronize(); prof_commit_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
     prepare_decode_input(input);
+    if (vlm_prof) { prof_prep_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
     draft_block = run_decode_draft(input, validate_input);
+    if (vlm_prof) { compute_stream_->synchronize(); prof_draft_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
   }
 
   const bool async_output =
       async_output_enabled_ && !input.input_params.meta.is_graph_warmup;
   auto output = run_validate(input, draft_block, validate_input, async_output);
+  if (vlm_prof) {
+    compute_stream_->synchronize();
+    prof_val_ms = prof_t.elapsed_milliseconds();
+    LOG_FIRST_N(INFO, 120) << "VLM_PROF_DECODE reqs=" << input.input_params.meta.num_sequences
+                           << " commit_ms=" << prof_commit_ms
+                           << " prep_ms=" << prof_prep_ms
+                           << " draft_ms=" << prof_draft_ms
+                           << " val_ms=" << prof_val_ms
+                           << " total_ms=" << prof_tot.elapsed_milliseconds();
+  }
   if (output.has_value()) {
     output->failed_request_ids.insert(output->failed_request_ids.end(),
                                       draft_block.failed_request_ids.begin(),
@@ -487,6 +504,24 @@ DSparkWorkerImpl::BlockSample DSparkWorkerImpl::sample_block(
   // Loop-invariant: only needed when remapping reduced-vocab draft ids.
   const int64_t target_vocab_size =
       hot_token_id_.defined() ? context_.get_model_args().vocab_size() : 0;
+  // Wave 5B-6: fast TP-sharded fused Markov greedy block sampler!
+  if (sampling_params.all_greedy_sample && !need_draft_probs &&
+      !hot_token_id_.defined()) {
+    torch::Tensor fast_ids =
+        draft_impl_->dspark_sample_greedy_block(base_logits, anchor_token_ids);
+    if (fast_ids.defined()) {
+      token_ids = std::move(fast_ids);
+      if (with_confidence) {
+        torch::Tensor prev_matrix = torch::cat(
+            {anchor_token_ids.view({num_reqs, 1}),
+             token_ids.slice(/*dim=*/1, /*start=*/0, num_speculative_tokens - 1)},
+            /*dim=*/1);
+        confidence_probs =
+            draft_impl_->dspark_confidence_probs(last_hidden, prev_matrix);
+      }
+      return {DraftProposal(std::move(token_ids)), std::move(confidence_probs)};
+    }
+  }
   torch::Tensor previous_token_ids = anchor_token_ids;
   for (int64_t token_idx = 0; token_idx < num_speculative_tokens; ++token_idx) {
     torch::Tensor markov_bias =

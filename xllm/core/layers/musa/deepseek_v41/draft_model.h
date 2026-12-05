@@ -13,11 +13,19 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include <utility>
 #include <vector>
 
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/layers/musa/deepseek_v41/decoder.h"
 #include "core/layers/musa/deepseek_v41/feed_forward.h"
 #include "core/layers/musa/deepseek_v41/gather_bits.h"
+#include <c10/core/StreamGuard.h>
+#include <torch_musa/csrc/core/MUSACachingAllocator.h>
+#include <map>
+#include <shared_mutex>
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
+#include "core/platform/cuda/device_capture_lock.h"
+#include "core/platform/musa_graph_handle.h"
+#include "core/util/env_var.h"
 namespace xllm::layer {
 
 // Native DSpark domain object. The CausalLM adapter owns checkpoint loading,
@@ -37,6 +45,16 @@ class DeepseekV41DraftModel final {
                         ProcessGroup* expert_group = nullptr,
                         bool gather_bf16_bits = false)
       : embedding_(std::move(embedding)),
+        main_proj_shard_bf16_(
+            (attention_group != nullptr && attention_group->world_size() == 8 &&
+             main_projection.defined() && main_projection.dim() == 2 &&
+             main_projection.scalar_type() == torch::kBFloat16 &&
+             (main_projection.size(1) % 8) == 0)
+                ? main_projection
+                      .narrow(1, attention_group->rank() * (main_projection.size(1) / 8),
+                              main_projection.size(1) / 8)
+                      .contiguous()
+                : torch::Tensor{}),
         main_projection_(std::move(main_projection),
                          /*original_fp8_activation=*/true),
         main_norm_(std::move(main_norm)),
@@ -91,13 +109,116 @@ class DeepseekV41DraftModel final {
     CHECK_EQ(captured.size(0), slots.numel());
     CHECK_EQ(swa_caches.size(), layers_.size());
     torch::DeviceGuard guard(embedding_.device());
-    const torch::Tensor projected = deepseek_v41_rms_norm(
-        main_projection_.forward(captured), main_norm_, epsilon_);
-    for (size_t index = 0; index < layers_.size(); ++index) {
-      layers_[index]->write_draft_context(
-          projected, positions, rope_, swa_caches[index], slots);
+    auto run_eager = [&](const torch::Tensor& cap_in,
+                         const torch::Tensor& pos_in,
+                         const torch::Tensor& sl_in,
+                         const std::vector<torch::Tensor>& caches_in) {
+      static const bool w5t_tp8_wctx =
+          util::get_bool_env("XLLM_DSV41_W5T_TP8_WCTX_PROJ", false);
+      torch::Tensor proj_raw;
+      if (w5t_tp8_wctx && main_proj_shard_bf16_.defined() &&
+          attention_group_ != nullptr && attention_group_->world_size() == 8 &&
+          cap_in.scalar_type() == torch::kBFloat16 && cap_in.size(0) <= 64) {
+        const int64_t k_loc = main_proj_shard_bf16_.size(1);
+        const torch::Tensor cap_loc =
+            cap_in.narrow(1, attention_group_->rank() * k_loc, k_loc).contiguous();
+        static const bool w5u_wctx_wmma =
+            util::get_bool_env("XLLM_DSV41_W5U_WMMA_WCTX_PROJ", false);
+        torch::Tensor part = (w5u_wctx_wmma && cap_loc.size(0) <= 8 &&
+                              (main_proj_shard_bf16_.size(0) % 16) == 0 &&
+                              (main_proj_shard_bf16_.size(1) % 32) == 0)
+            ? kernel::musa::v13_w5u_wmma_bf16_gemm(cap_loc, main_proj_shard_bf16_, 0).contiguous()
+            : torch::linear(cap_loc, main_proj_shard_bf16_).contiguous();
+        if (auto red = xllm::musa_allreduce_tp_custom(attention_group_, part)) {
+          proj_raw = std::move(*red);
+        } else {
+          proj_raw = part;
+          attention_group_->allreduce(proj_raw);
+        }
+        LOG_FIRST_N(INFO, 2) << "V41_W5T_TP8_WCTX_PROJ_ACTIVE rows=" << cap_in.size(0);
+      } else {
+        proj_raw = main_projection_.forward(cap_in);
+      }
+      const torch::Tensor projected = deepseek_v41_rms_norm(
+          proj_raw, main_norm_, epsilon_);
+      for (size_t index = 0; index < layers_.size(); ++index) {
+        layers_[index]->write_draft_context(
+            projected, pos_in, rope_, caches_in[index], sl_in);
+      }
+      return projected;
+    };
+    static const bool enable_wctx_graph =
+        util::get_bool_env("XLLM_DSV41_WCTX_GRAPH", true);
+    const int64_t rows = captured.size(0);
+    if (enable_wctx_graph && rows >= 1 && rows <= 6 &&
+        !kernel::musa::is_stream_capturing()) {
+      const WctxKey key{rows,
+                        static_cast<int>(captured.scalar_type()),
+                        static_cast<int>(positions.scalar_type()),
+                        static_cast<int>(slots.scalar_type())};
+      auto it = wctx_graphs_.find(key);
+      bool cache_match = (it != wctx_graphs_.end());
+      if (cache_match) {
+        const auto& e = *it->second;
+        for (size_t i = 0; i < swa_caches.size(); ++i) {
+          if (e.caches[i].data_ptr() != swa_caches[i].data_ptr() ||
+              e.caches[i].sizes() != swa_caches[i].sizes()) {
+            cache_match = false;
+            break;
+          }
+        }
+      }
+      if (it == wctx_graphs_.end()) {
+        auto entry = std::make_unique<WctxGraphEntry>();
+        entry->captured = torch::empty_like(captured);
+        entry->positions = torch::empty_like(positions);
+        entry->slots = torch::empty_like(slots);
+        entry->caches = swa_caches;
+        entry->captured.copy_(captured);
+        entry->positions.copy_(positions);
+        entry->slots.copy_(slots);
+        const int32_t dev_idx = embedding_.get_device();
+        std::unique_lock<std::shared_mutex> lock(
+            cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
+        const auto orig_s = c10::musa::getCurrentMUSAStream(dev_idx);
+        if (!wctx_cap_stream_.has_value()) {
+          wctx_cap_stream_ = c10::musa::getStreamFromPool(false, dev_idx);
+        }
+        const auto& cap_s = wctx_cap_stream_.value();
+        orig_s.synchronize();
+        cap_s.synchronize();
+        {
+          c10::StreamGuard sg(cap_s.unwrap());
+          // Warmup writes real current-step KV into exact current slots (idempotent!)
+          (void)run_eager(entry->captured, entry->positions, entry->slots, entry->caches);
+          cap_s.synchronize();
+          if (!wctx_pool_.has_value()) {
+            wctx_pool_ = at::musa::graph_pool_handle();
+          }
+          auto g = std::make_unique<MusaGraphHandle>();
+          g->capture_begin(wctx_pool_.value(), musaStreamCaptureModeThreadLocal);
+          torch::Tensor out = run_eager(
+              entry->captured, entry->positions, entry->slots, entry->caches);
+          g->capture_end();
+          cap_s.synchronize();
+          entry->graph = std::move(g);
+          entry->output = std::move(out);
+        }
+        LOG_FIRST_N(INFO, 4) << "V41_W5N_WCTX_GRAPH_CAPTURED rows=" << rows;
+        entry->graph->replay();
+        torch::Tensor ret = entry->output;
+        wctx_graphs_.emplace(key, std::move(entry));
+        return ret;
+      } else if (cache_match) {
+        auto& entry = *it->second;
+        entry.captured.copy_(captured);
+        entry.positions.copy_(positions);
+        entry.slots.copy_(slots);
+        entry.graph->replay();
+        return entry.output;
+      }
     }
-    return projected;
+    return run_eager(captured, positions, slots, swa_caches);
   }
 
   torch::Tensor forward_batched(
@@ -118,23 +239,58 @@ class DeepseekV41DraftModel final {
         torch::embedding(embedding_, tokens.to(torch::kInt64));
     hidden = deepseek_v41_gather_bf16_bits(
         hidden, attention_group_, gather_bf16_bits_);
-    hidden = hidden.unsqueeze(1).expand({-1, 4, -1}).contiguous();
-    torch::Tensor pre_mix = torch::zeros(
-        {tokens.numel(), 4}, hidden.options().dtype(torch::kFloat32));
-    pre_mix.select(1, 0).fill_(1.0);
+    torch::Tensor pre_mix;
+    static const bool w5r_fast_draft_init =
+        util::get_bool_env("XLLM_DSV41_W5R_FAST_DRAFT_MARKOV", true);
+    if (w5r_fast_draft_init && (hidden.size(1) % 8) == 0 &&
+        hidden.scalar_type() == torch::kBFloat16) {
+      std::tie(hidden, pre_mix) = kernel::musa::v13_draft_init_mhc_hidden_pre(hidden);
+    } else {
+      hidden = hidden.unsqueeze(1).expand({-1, 4, -1}).contiguous();
+      pre_mix = torch::zeros(
+          {tokens.numel(), 4}, hidden.options().dtype(torch::kFloat32));
+      pre_mix.select(1, 0).fill_(1.0);
+    }
+    // Wave 5F-5: Cross-layer fused mHC norm+meta across all 3 draft layers + output_norm_!
+    std::optional<torch::Tensor> draft_carried_norm;
+    DeepseekV41Decoder::CarriedMhcMeta draft_carried_meta;
     for (size_t index = 0; index < layers_.size(); ++index) {
       const DeepseekV41ProfileRange range("V41/DSpark/layer",
                                           static_cast<int64_t>(index));
+      const torch::Tensor* next_norm_ptr =
+          (index + 1 < layers_.size()) ? &layers_[index + 1]->input_norm_weight()
+                                       : &output_norm_;
+      const DeepseekV41HyperConnection* next_hc_ptr =
+          (index + 1 < layers_.size()) ? &layers_[index + 1]->attention_hc()
+                                       : nullptr;
+      torch::Tensor next_norm_buf;
+      DeepseekV41Decoder::CarriedMhcMeta next_meta_buf;
       std::tie(hidden, pre_mix) =
-          layers_[index]->forward_draft_block(hidden,
-                                              pre_mix,
-                                              positions,
-                                              rope_,
-                                              swa_caches[index],
-                                              table,
-                                              previous_contexts,
-                                              tokens,
-                                              device_context);
+          layers_[index]->forward_draft_block(
+              hidden,
+              pre_mix,
+              positions,
+              rope_,
+              swa_caches[index],
+              table,
+              previous_contexts,
+              tokens,
+              device_context,
+              draft_carried_norm,
+              next_norm_ptr,
+              &next_norm_buf,
+              draft_carried_meta.defined() ? &draft_carried_meta : nullptr,
+              next_hc_ptr,
+              next_hc_ptr != nullptr ? &next_meta_buf : nullptr);
+      if (next_norm_buf.defined()) {
+        draft_carried_norm = std::move(next_norm_buf);
+      } else {
+        draft_carried_norm.reset();
+      }
+      draft_carried_meta = std::move(next_meta_buf);
+    }
+    if (draft_carried_norm.has_value() && draft_carried_norm->defined()) {
+      return draft_carried_norm.value();
     }
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
         hidden.contiguous(), pre_mix.contiguous());
@@ -156,6 +312,13 @@ class DeepseekV41DraftModel final {
                            device_context);
   }
 
+  // Wave 5C-OPT6: Rank-local 1/8 vocab logits without 129280-wide AllGather!
+  torch::Tensor logits_local(const torch::Tensor& hidden) const {
+    CHECK_EQ(hidden.dim(), 2);
+    CHECK_EQ(hidden.size(1), head_.size(1));
+    return torch::nn::functional::linear(hidden, head_);
+  }
+
   torch::Tensor logits(const torch::Tensor& hidden) const {
     CHECK_EQ(hidden.dim(), 2);
     CHECK_EQ(hidden.size(1), head_.size(1));
@@ -166,6 +329,7 @@ class DeepseekV41DraftModel final {
 
  private:
   torch::Tensor embedding_;
+  torch::Tensor main_proj_shard_bf16_;
   DeepseekV41Dense main_projection_;
   torch::Tensor main_norm_;
   torch::Tensor output_norm_;
@@ -175,5 +339,17 @@ class DeepseekV41DraftModel final {
   bool gather_bf16_bits_ = false;
   double epsilon_ = 1e-6;
   std::vector<std::unique_ptr<DeepseekV41Decoder>> layers_;
+  using WctxKey = std::tuple<int64_t, int, int, int>;
+  struct WctxGraphEntry {
+    torch::Tensor captured;
+    torch::Tensor positions;
+    torch::Tensor slots;
+    std::vector<torch::Tensor> caches;
+    torch::Tensor output;
+    std::unique_ptr<MusaGraphHandle> graph;
+  };
+  std::optional<c10::musa::MUSAStream> wctx_cap_stream_;
+  std::optional<c10::musa::MempoolId_t> wctx_pool_;
+  std::map<WctxKey, std::unique_ptr<WctxGraphEntry>> wctx_graphs_;
 };
 }  // namespace xllm::layer

@@ -87,7 +87,11 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelInputParams& parameters) override {
-    return language_model_->forward(tokens, positions, kv_caches, parameters);
+    const torch::Tensor pos_i64 =
+        (positions.defined() && positions.scalar_type() != torch::kInt64)
+            ? positions.to(torch::kInt64)
+            : positions;
+    return language_model_->forward(tokens, pos_i64, kv_caches, parameters);
   }
 
   torch::Tensor logits(const torch::Tensor& hidden_states,
@@ -99,6 +103,12 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
                        const torch::Tensor& selected_idxes,
                        torch::Tensor& out_hidden) override {
     return language_model_->logits(hidden_states, selected_idxes, out_hidden);
+  }
+
+  torch::Tensor greedy_tokens(const torch::Tensor& hidden_states,
+                              const torch::Tensor& selected_idxes,
+                              torch::Tensor& out_hidden) override {
+    return language_model_->greedy_tokens(hidden_states, selected_idxes, out_hidden);
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader) override {

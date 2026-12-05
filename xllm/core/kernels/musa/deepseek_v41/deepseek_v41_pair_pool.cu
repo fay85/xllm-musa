@@ -14,25 +14,26 @@ SPDX-License-Identifier: Apache-2.0
 namespace xllm::kernel::musa {
 namespace {
 
-__device__ int64_t state_slot(int64_t position,
-                              const int64_t* table,
-                              int64_t table_size,
-                              int64_t block_size) {
-  const int64_t block = table[(position / block_size) % table_size];
-  return (block < 0 ? 0 : block) * 32 + position % 32;
+// W5V_FAST_PAIR_POOL: templated TableT (zero CastOp!) + hoisted state_slot + fast math
+template <typename TableT>
+__device__ __forceinline__ int64_t state_slot(int64_t position,
+                                              const TableT* table,
+                                              int64_t table_size,
+                                              int64_t block_size) {
+  const int64_t block = static_cast<int64_t>(table[(position / block_size) % table_size]);
+  return (block < 0 ? 0 : block) * 32 + (position & 31);
 }
 
-// Adapt JD SGLang pair_pool_decode.py to xLLM's physical-page history.
-// Separate products/addition preserve torch pool_pairs rounding boundaries.
-__global__ void pair_pool_kernel(const float* values,
-                                 const float* scores,
-                                 const int64_t* table,
-                                 const float* value_state,
-                                 const float* score_state,
-                                 c10::BFloat16* output,
-                                 int64_t* positions,
+template <typename TableT>
+__global__ void pair_pool_kernel(const float* __restrict__ values,
+                                 const float* __restrict__ scores,
+                                 const TableT* __restrict__ table,
+                                 const float* __restrict__ value_state,
+                                 const float* __restrict__ score_state,
+                                 c10::BFloat16* __restrict__ output,
+                                 int64_t* __restrict__ positions,
                                  int64_t start,
-                                 const int64_t* dynamic_start,
+                                 const int64_t* __restrict__ dynamic_start,
                                  int64_t dimension,
                                  int64_t table_size,
                                  int64_t block_size) {
@@ -45,33 +46,37 @@ __global__ void pair_pool_kernel(const float* values,
   if (threadIdx.x == 0) {
     positions[group] = position;
   }
+  const int64_t old_slot =
+      (first_row < 0) ? state_slot(position, table, table_size, block_size) : 0;
+  const float* v0_ptr = first_row >= 0 ? (values + first_row * dimension)
+                                       : (value_state + old_slot * dimension);
+  const float* s0_ptr = first_row >= 0 ? (scores + first_row * dimension)
+                                       : (score_state + old_slot * dimension);
+  const float* v1_ptr = values + (first_row + 1) * dimension;
+  const float* s1_ptr = scores + (first_row + 1) * dimension;
+  c10::BFloat16* out_ptr = output + group * dimension;
   for (int64_t col = threadIdx.x; col < dimension; col += blockDim.x) {
-    const int64_t old_slot =
-        state_slot(position, table, table_size, block_size);
-    const float v0 = first_row >= 0 ? values[first_row * dimension + col]
-                                    : value_state[old_slot * dimension + col];
-    const float s0 = first_row >= 0 ? scores[first_row * dimension + col]
-                                    : score_state[old_slot * dimension + col];
-    const float v1 = values[(first_row + 1) * dimension + col];
-    const float s1 = scores[(first_row + 1) * dimension + col];
+    const float v0 = v0_ptr[col];
+    const float s0 = s0_ptr[col];
+    const float v1 = v1_ptr[col];
+    const float s1 = s1_ptr[col];
     const float maximum = fmaxf(s0, s1);
-    const float e0 = expf(s0 - maximum);
-    const float e1 = expf(s1 - maximum);
-    const float denominator = __fadd_rn(e0, e1);
-    const float p0 = __fmul_rn(v0, __fdiv_rn(e0, denominator));
-    const float p1 = __fmul_rn(v1, __fdiv_rn(e1, denominator));
-    output[group * dimension + col] =
-        static_cast<c10::BFloat16>(__fadd_rn(p0, p1));
+    const float e0 = __expf(s0 - maximum);
+    const float e1 = __expf(s1 - maximum);
+    const float inv_den = __frcp_rn(e0 + e1);
+    const float res = fmaf(v0, e0 * inv_den, v1 * (e1 * inv_den));
+    out_ptr[col] = static_cast<c10::BFloat16>(res);
   }
 }
 
-__global__ void park_pair_tail_kernel(const float* values,
-                                      const float* scores,
-                                      const int64_t* table,
-                                      float* value_state,
-                                      float* score_state,
+template <typename TableT>
+__global__ void park_pair_tail_kernel(const float* __restrict__ values,
+                                      const float* __restrict__ scores,
+                                      const TableT* __restrict__ table,
+                                      float* __restrict__ value_state,
+                                      float* __restrict__ score_state,
                                       int64_t start,
-                                      const int64_t* dynamic_start,
+                                      const int64_t* __restrict__ dynamic_start,
                                       int64_t count,
                                       int64_t dimension,
                                       int64_t table_size,
@@ -130,50 +135,52 @@ std::tuple<torch::Tensor, torch::Tensor> pair_pool_impl(
   CHECK(table.scalar_type() == torch::kInt32 ||
         table.scalar_type() == torch::kInt64);
   torch::DeviceGuard guard(values.device());
-  const torch::Tensor pages = table.to(torch::kInt64).contiguous();
+  // W5V_PAIR_POOL_LAUNCH: zero CastOp on int32 table!
+  const torch::Tensor pages = table.contiguous();
   const int64_t count = values.size(0);
   const int64_t groups = (start + count) / 2 - start / 2;
   torch::Tensor pooled = torch::empty({groups, values.size(1)},
                                       values.options().dtype(torch::kBFloat16));
   torch::Tensor positions =
       torch::empty({groups}, table.options().dtype(torch::kInt64));
-  if (groups > 0) {
-    pair_pool_kernel<<<static_cast<uint32_t>(groups),
-                       256,
-                       0,
-                       current_musa_stream(values.device())>>>(
-        values.data_ptr<float>(),
-        scores.data_ptr<float>(),
-        pages.data_ptr<int64_t>(),
-        value_state.data_ptr<float>(),
-        score_state.data_ptr<float>(),
-        pooled.data_ptr<c10::BFloat16>(),
-        positions.data_ptr<int64_t>(),
-        start,
-        dynamic_start.defined() ? dynamic_start.data_ptr<int64_t>() : nullptr,
-        values.size(1),
-        pages.numel(),
-        block_size);
-    check_musa_kernel_launch("V4.1 ratio-2 pair pool");
-  }
-  if (count > 0) {
-    // Same-stream second launch keeps every old-state read before writes.
-    park_pair_tail_kernel<<<static_cast<uint32_t>(std::min<int64_t>(32, count)),
-                            256,
-                            0,
-                            current_musa_stream(values.device())>>>(
-        values.data_ptr<float>(),
-        scores.data_ptr<float>(),
-        pages.data_ptr<int64_t>(),
-        value_state.data_ptr<float>(),
-        score_state.data_ptr<float>(),
-        start,
-        dynamic_start.defined() ? dynamic_start.data_ptr<int64_t>() : nullptr,
-        count,
-        values.size(1),
-        pages.numel(),
-        block_size);
-    check_musa_kernel_launch("V4.1 ratio-2 park tail");
+  const auto stream = current_musa_stream(values.device());
+  auto launch_all = [&](auto* tbl_ptr) {
+    if (groups > 0) {
+      pair_pool_kernel<<<static_cast<uint32_t>(groups), 256, 0, stream>>>(
+          values.data_ptr<float>(),
+          scores.data_ptr<float>(),
+          tbl_ptr,
+          value_state.data_ptr<float>(),
+          score_state.data_ptr<float>(),
+          pooled.data_ptr<c10::BFloat16>(),
+          positions.data_ptr<int64_t>(),
+          start,
+          dynamic_start.defined() ? dynamic_start.data_ptr<int64_t>() : nullptr,
+          values.size(1),
+          pages.numel(),
+          block_size);
+      check_musa_kernel_launch("V4.1 ratio-2 pair pool");
+    }
+    if (count > 0) {
+      park_pair_tail_kernel<<<static_cast<uint32_t>(std::min<int64_t>(32, count)), 256, 0, stream>>>(
+          values.data_ptr<float>(),
+          scores.data_ptr<float>(),
+          tbl_ptr,
+          value_state.data_ptr<float>(),
+          score_state.data_ptr<float>(),
+          start,
+          dynamic_start.defined() ? dynamic_start.data_ptr<int64_t>() : nullptr,
+          count,
+          values.size(1),
+          pages.numel(),
+          block_size);
+      check_musa_kernel_launch("V4.1 ratio-2 park tail");
+    }
+  };
+  if (pages.scalar_type() == torch::kInt32) {
+    launch_all(pages.data_ptr<int32_t>());
+  } else {
+    launch_all(pages.data_ptr<int64_t>());
   }
   return {pooled, positions};
 }

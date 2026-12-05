@@ -16,7 +16,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <optional>
 #include <utility>
 
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -39,7 +41,8 @@ class DeepseekV41TokenCache final {
 
   void commit(const torch::Tensor& values,
               const torch::Tensor& rows,
-              const torch::Tensor& table) {
+              const torch::Tensor& table,
+              int64_t rows_ratio = 1) {
     const DeepseekV41ProfileRange range(
         "V41/Attention/compressed_cache_commit");
     check_table(table);
@@ -57,10 +60,20 @@ class DeepseekV41TokenCache final {
     if (values.size(0) == 0) {
       return;
     }
+    static const bool fused_slots =
+        util::get_bool_env("XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+    if (fused_slots && cache_.scalar_type() == torch::kBFloat16) {
+      kernel::musa::v13_paged_scatter_commit(
+          cache_, table, values, rows, rows_ratio);
+      return;
+    }
+    const torch::Tensor effective_rows =
+        rows_ratio > 1 ? torch::floor_divide(rows, rows_ratio)
+                       : rows.to(torch::kInt64);
     // Compressor commits are chronological and unique. Invalid real write
     // metadata is an error; never clamp it into physical block zero.
     cache_.view({-1, cache_.size(2)})
-        .index_copy_(0, slots(rows.to(torch::kInt64), table, false), values);
+        .index_copy_(0, slots(effective_rows, table, false), values);
   }
 
   torch::Tensor gather(const torch::Tensor& table,
@@ -73,6 +86,14 @@ class DeepseekV41TokenCache final {
     CHECK_GE(capacity, committed);
     CHECK_LE(capacity, table.size(1) * cache_.size(1));
     torch::DeviceGuard guard(cache_.device());
+    static const bool fused_slots =
+        util::get_bool_env("XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+    // Wave 5B-0: handle both BF16 (index) and UInt8 (FP4 key) via fused uint4 paged gather!
+    if (fused_slots && (cache_.scalar_type() == torch::kBFloat16 ||
+                        cache_.scalar_type() == torch::kUInt8)) {
+      return kernel::musa::v13_paged_gather(
+          cache_, table, committed, torch::Tensor{}, capacity);
+    }
     const torch::Tensor rows =
         torch::arange(capacity, table.options().dtype(torch::kInt64));
     const torch::Tensor values = cache_.view({-1, cache_.size(2)})
@@ -94,6 +115,14 @@ class DeepseekV41TokenCache final {
     CHECK_GE(capacity, 0);
     CHECK_LE(capacity, table.size(1) * cache_.size(1));
     torch::DeviceGuard guard(cache_.device());
+    static const bool use_vec4 =
+        util::get_bool_env("XLLM_DSV41_VEC4_GATHER_CACHE", true);
+    if (use_vec4 && (cache_.size(2) & 7) == 0 && (cache_.size(2) >> 3) <= 256 &&
+        table.is_contiguous() && visible.is_contiguous() &&
+        ((reinterpret_cast<uintptr_t>(cache_.data_ptr()) & 15u) == 0u)) {
+      return kernel::musa::v13_gather_cache_visible_vec4(
+          cache_, table, visible, capacity);
+    }
     const torch::Tensor rows =
         torch::arange(capacity, table.options().dtype(torch::kInt64));
     const torch::Tensor values = cache_.view({-1, cache_.size(2)})

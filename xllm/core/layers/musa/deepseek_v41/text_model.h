@@ -78,22 +78,36 @@ class DeepseekV41TextModel final {
     norm_epsilon_ = configs[0].attention.epsilon;
     prefill_query_partition_ = configs[0].prefill_query_partition;
     bounded_replay_ = bounded_replay;
+    replicated_attention_ = replicated_attention;
     prefill_residual_partition_ = prefill_residual_partition;
     CHECK(!prefill_residual_partition_ ||
           (bounded_replay_ && prefill_query_partition_ &&
-           replicated_attention && !owner_attention_ && attention_group_ &&
+           !owner_attention_ && attention_group_ &&
            attention_group_ == expert_group &&
            attention_group_->world_size() == 8));
     replay_window_ = configs[0].attention.window;
+    int64_t last_source_layer = -1;
     for (const auto& config : configs) {
-      late_layer_start_ =
-          std::max(late_layer_start_, config.attention.source_layer + 1);
+      last_source_layer =
+          std::max(last_source_layer, config.attention.source_layer);
     }
+    // Wave 5B-0: default false (bit-exact with universal partition_early).
+    ced_tail_source_kv_ =
+        util::get_bool_env("XLLM_DSV41_CED_TAIL_SOURCE_KV", false);
+    late_layer_start_ =
+        ced_tail_source_kv_ ? last_source_layer : last_source_layer + 1;
     if (bounded_replay_) {
       CHECK_GT(replay_window_, 1);
       CHECK_GT(late_layer_start_, 0);
       CHECK_LT(late_layer_start_, configs.size());
-      for (size_t index = late_layer_start_; index < configs.size(); ++index) {
+      if (ced_tail_source_kv_) {
+        CHECK_GE(last_source_layer, 0);
+        CHECK(configs[static_cast<size_t>(last_source_layer)].attention.mode ==
+              DeepseekV41AttentionMode::FULL);
+      }
+      for (size_t index = static_cast<size_t>(last_source_layer) + 1;
+           index < configs.size();
+           ++index) {
         CHECK(configs[index].attention.mode != DeepseekV41AttentionMode::FULL);
         CHECK_LE(configs[index].attention.ratio, 1);
       }
@@ -162,7 +176,9 @@ class DeepseekV41TextModel final {
       AuxHiddenCapture* auxiliary,
       int64_t decode_capacity = 0,
       const std::optional<torch::Tensor>& prepared_embedding = std::nullopt,
-      bool cache_only = false) {
+      bool cache_only = false,
+      const std::function<std::optional<torch::Tensor>(size_t, int64_t, bool)>&
+          resolve_engram = {}) {
     CHECK(input_ids.defined() && positions.defined());
     CHECK_EQ(input_ids.device(), embedding_.device());
     CHECK_EQ(positions.device(), embedding_.device());
@@ -181,22 +197,117 @@ class DeepseekV41TextModel final {
            input_ids.size(0) > replay_window_));
     const int64_t world =
         attention_group_ == nullptr ? 1 : attention_group_->world_size();
+    auto materialize_engram = [&]() {
+      std::vector<std::optional<torch::Tensor>> full = engram_rows;
+      if (resolve_engram) {
+        for (size_t i = 0; i < full.size(); ++i) {
+          if (!full[i].has_value()) {
+            full[i] =
+                resolve_engram(i, /*pad_tail=*/0, /*is_early_part=*/false);
+          }
+        }
+      }
+      return full;
+    };
     if (decode_capacity == 0 && !owner_attention_ && !cache_only &&
         auxiliary != nullptr && bounded_replay_ && world > 1 &&
         replay_window_ > 0 && replay_window_ % world == 0 &&
         input_ids.numel() % world != 0) {
       const int64_t total_n = input_ids.numel();
       const int64_t rem = total_n % world;
+      static const bool pad_non_mult8 =
+          util::get_bool_env("XLLM_DSV41_PAD_NON_MULT8_PREFILL", true);
+      static const bool fast_non_mult8 =
+          util::get_bool_env("XLLM_DSV41_FAST_NON_MULT8_SPLIT", false);
+      // P2-pad: bypass 2-pass split completely when pad_non_mult8 is active and
+      // total_n fits inside kDeepseekV41PrefillMaxRows with mult-8 padding.
+      const bool use_p2_pad =
+          pad_non_mult8 && prefill_residual_partition_ &&
+          replicated_attention_ && total_n > replay_window_ &&
+          ((total_n + world - 1) / world) * world <= kDeepseekV41PrefillMaxRows;
+      if (use_p2_pad) {
+        // Fall through to single-pass partitioned prefill with tail padding below!
+      } else if (fast_non_mult8 && total_n - rem >= kDeepseekV41PrefillTileRows &&
+          total_n - rem > replay_window_) {
+        const int64_t aligned = total_n - rem;
+        const int64_t prior = context_length - total_n;
+        const auto full_engram = materialize_engram();
+        auto slice_engram = [&](int64_t start, int64_t count) {
+          std::vector<std::optional<torch::Tensor>> sliced(full_engram.size());
+          for (size_t i = 0; i < full_engram.size(); ++i) {
+            if (full_engram[i].has_value()) {
+              sliced[i] = full_engram[i]->narrow(0, start, count);
+            }
+          }
+          return sliced;
+        };
+        const auto head_mask =
+            engram_mask.has_value()
+                ? std::make_optional(engram_mask->narrow(0, 0, aligned))
+                : std::nullopt;
+        const auto tail_mask =
+            engram_mask.has_value()
+                ? std::make_optional(engram_mask->narrow(0, aligned, rem))
+                : std::nullopt;
+        const auto head_emb =
+            prepared_embedding.has_value()
+                ? std::make_optional(prepared_embedding->narrow(0, 0, aligned))
+                : std::nullopt;
+        const auto tail_emb =
+            prepared_embedding.has_value()
+                ? std::make_optional(prepared_embedding->narrow(0, aligned, rem))
+                : std::nullopt;
+        LOG_FIRST_N(INFO, 4)
+            << "V41_FAST_NON_MULT8_SPLIT total=" << total_n
+            << " aligned=" << aligned << " (full partitioned) + rem=" << rem;
+        AuxHiddenCapture aux_head = auxiliary->make_scratch(replay_window_);
+        AuxHiddenCapture aux_tail = auxiliary->make_scratch(rem);
+        torch::Tensor head_out =
+            forward_with_capture(input_ids.narrow(0, 0, aligned),
+                                 positions.narrow(0, 0, aligned),
+                                 caches,
+                                 swa_table,
+                                 ratio1_table,
+                                 ratio2_table,
+                                 prior + aligned,
+                                 slice_engram(0, aligned),
+                                 head_mask,
+                                 &aux_head,
+                                 /*decode_capacity=*/0,
+                                 head_emb,
+                                 /*cache_only=*/false);
+        CHECK_EQ(head_out.size(0), replay_window_);
+        torch::Tensor tail_out =
+            forward_with_capture(input_ids.narrow(0, aligned, rem),
+                                 positions.narrow(0, aligned, rem),
+                                 caches,
+                                 swa_table,
+                                 ratio1_table,
+                                 ratio2_table,
+                                 context_length,
+                                 slice_engram(aligned, rem),
+                                 tail_mask,
+                                 &aux_tail,
+                                 /*decode_capacity=*/0,
+                                 tail_emb,
+                                 /*cache_only=*/false);
+        CHECK_EQ(tail_out.size(0), rem);
+        const int64_t keep_head = replay_window_ - rem;
+        auxiliary->merge_tail_window(aux_head, rem, keep_head, aux_tail, rem);
+        last_output_row_offset_ = total_n - replay_window_;
+        return torch::cat({head_out.narrow(0, rem, keep_head), tail_out}, 0);
+      }
       const int64_t tail_n = replay_window_ + rem;
       const int64_t head_n = total_n - tail_n;
-      if (head_n >= kDeepseekV41PrefillTileRows && head_n > replay_window_ &&
-          head_n % world == 0) {
+      if (!use_p2_pad && head_n >= kDeepseekV41PrefillTileRows &&
+          head_n > replay_window_ && head_n % world == 0) {
         const int64_t prior = context_length - total_n;
+        const auto full_engram = materialize_engram();
         auto slice_engram = [&](int64_t start, int64_t count) {
-          std::vector<std::optional<torch::Tensor>> sliced(engram_rows.size());
-          for (size_t i = 0; i < engram_rows.size(); ++i) {
-            if (engram_rows[i].has_value()) {
-              sliced[i] = engram_rows[i]->narrow(0, start, count);
+          std::vector<std::optional<torch::Tensor>> sliced(full_engram.size());
+          for (size_t i = 0; i < full_engram.size(); ++i) {
+            if (full_engram[i].has_value()) {
+              sliced[i] = full_engram[i]->narrow(0, start, count);
             }
           }
           return sliced;
@@ -260,11 +371,12 @@ class DeepseekV41TextModel final {
       const int64_t aligned = (input_ids.numel() / world) * world;
       const int64_t rem = input_ids.numel() - aligned;
       const int64_t prior = context_length - input_ids.numel();
+      const auto full_engram = materialize_engram();
       auto slice_engram = [&](int64_t start, int64_t count) {
-        std::vector<std::optional<torch::Tensor>> sliced(engram_rows.size());
-        for (size_t i = 0; i < engram_rows.size(); ++i) {
-          if (engram_rows[i].has_value()) {
-            sliced[i] = engram_rows[i]->narrow(0, start, count);
+        std::vector<std::optional<torch::Tensor>> sliced(full_engram.size());
+        for (size_t i = 0; i < full_engram.size(); ++i) {
+          if (full_engram[i].has_value()) {
+            sliced[i] = full_engram[i]->narrow(0, start, count);
           }
         }
         return sliced;
@@ -344,16 +456,66 @@ class DeepseekV41TextModel final {
       return torch::zeros({rows, norm_.numel()}, embedding_.options());
     }
     torch::DeviceGuard guard(embedding_.device());
-    torch::Tensor hidden = prepared_embedding.has_value()
-                               ? prepared_embedding.value()
-                               : prepare_embeddings(input_ids);
-    // The final rank must own all rows needed when entering bounded replay.
+    const int64_t valid_total_n = input_ids.numel();
+    int64_t pad_tail = 0;
+    torch::Tensor work_ids = input_ids;
+    torch::Tensor work_positions = positions;
+    std::vector<std::optional<torch::Tensor>> work_engram = engram_rows;
+    std::optional<torch::Tensor> work_engram_mask = engram_mask;
+    static const bool pad_non_mult8_early =
+        util::get_bool_env("XLLM_DSV41_PAD_NON_MULT8_PREFILL", true);
+    std::optional<torch::Tensor> work_prepared_emb = prepared_embedding;
+    if (pad_non_mult8_early && prefill_residual_partition_ &&
+        replicated_attention_ && decode_capacity == 0 &&
+        attention_group_ != nullptr &&
+        valid_total_n > replay_window_ &&
+        valid_total_n % attention_group_->world_size() != 0) {
+      const int64_t w = attention_group_->world_size();
+      const int64_t padded_n = ((valid_total_n + w - 1) / w) * w;
+      const int64_t pad = padded_n - valid_total_n;
+      if (padded_n <= kDeepseekV41PrefillMaxRows) {
+        pad_tail = pad;
+        work_ids = torch::cat(
+            {input_ids, torch::zeros({pad_tail}, input_ids.options())}, 0);
+        work_positions = torch::cat(
+            {positions,
+             positions.narrow(0, valid_total_n - 1, 1).expand({pad_tail}).contiguous()},
+            0);
+        for (size_t i = 0; i < work_engram.size(); ++i) {
+          if (work_engram[i].has_value()) {
+            const auto& e = work_engram[i].value();
+            work_engram[i] = torch::cat(
+                {e, torch::zeros({pad_tail, e.size(1)}, e.options())}, 0);
+          }
+        }
+        if (work_engram_mask.has_value()) {
+          const auto& m = work_engram_mask.value();
+          work_engram_mask =
+              torch::cat({m, torch::zeros({pad_tail}, m.options())}, 0);
+        }
+        if (work_prepared_emb.has_value()) {
+          const auto& pe = work_prepared_emb.value();
+          work_prepared_emb = torch::cat(
+              {pe, torch::zeros({pad_tail, pe.size(1)}, pe.options())}, 0);
+        }
+        LOG_FIRST_N(INFO, 4)
+            << "V41_P2_PAD_PREFILL valid_total=" << valid_total_n
+            << " padded=" << padded_n << " pad=" << pad_tail;
+      }
+    }
+    torch::Tensor hidden = work_prepared_emb.has_value()
+                               ? work_prepared_emb.value()
+                               : prepare_embeddings(work_ids);
+    // Wave 5A-1: allow early residual partition for ALL prefills > replay_window_
+    // (129..16384); at late_layer_start_, if Rank 7 alone holds < replay_window_
+    // real rows, gather via allgather_base_sync + narrow!
     const bool partition_early =
         prefill_residual_partition_ && decode_capacity == 0 &&
-        input_ids.numel() % attention_group_->world_size() == 0 &&
-        input_ids.numel() / attention_group_->world_size() >= replay_window_;
+        bounded_replay_ && valid_total_n > replay_window_ &&
+        work_ids.numel() % attention_group_->world_size() == 0 &&
+        (work_ids.numel() / attention_group_->world_size()) >= 16;
     if (partition_early) {
-      const int64_t rows = input_ids.numel() / attention_group_->world_size();
+      const int64_t rows = work_ids.numel() / attention_group_->world_size();
       hidden = hidden.narrow(0, attention_group_->rank() * rows, rows);
     }
     hidden = hidden.unsqueeze(1).expand({-1, 4, -1}).contiguous();
@@ -371,10 +533,73 @@ class DeepseekV41TextModel final {
     const bool diagnostic_progress =
         std::getenv("XLLM_DSV41_DIAGNOSTIC_PROGRESS") != nullptr &&
         input_ids.numel() > 1;
+    std::vector<int32_t> tail_dp_token_nums;
+    std::optional<DeepseekV41DpStepGuard> tail_dp_guard;
+    // Wave 5F-5: Carry BOTH normalized input AND next-layer mHC meta across layer boundaries!
+    std::optional<torch::Tensor> carried_attn_norm;
+    DeepseekV41Decoder::CarriedMhcMeta carried_attn_meta;
     for (size_t index = 0; index < layers_.size(); ++index) {
+      const DeepseekV41DpStepContext* active_dp =
+          DeepseekV41DpStepGuard::current();
+      const int64_t bounded_threshold =
+          active_dp != nullptr ? int64_t{512} : replay_window_;
       if (bounded_replay_ && index == static_cast<size_t>(late_layer_start_) &&
-          input_ids.size(0) > replay_window_) {
-        if (cache_only) {
+          active_dp != nullptr && active_dp->dp_token_nums != nullptr) {
+        bool any_dp_narrow = false;
+        for (int32_t n : *active_dp->dp_token_nums) {
+          if (n > bounded_threshold) {
+            any_dp_narrow = true;
+            break;
+          }
+        }
+        if (any_dp_narrow) {
+          tail_dp_token_nums.resize(active_dp->dp_token_nums->size());
+          for (size_t r = 0; r < active_dp->dp_token_nums->size(); ++r) {
+            const int32_t n = (*active_dp->dp_token_nums)[r];
+            tail_dp_token_nums[r] =
+                n > bounded_threshold ? static_cast<int32_t>(replay_window_) : n;
+          }
+          const bool tail_uniform = std::all_of(
+              tail_dp_token_nums.begin(),
+              tail_dp_token_nums.end(),
+              [&](int32_t v) { return v == tail_dp_token_nums.front(); });
+          tail_dp_guard.emplace(DeepseekV41DpStepContext{
+              active_dp->parallel_args, &tail_dp_token_nums, tail_uniform});
+          LOG_FIRST_N(INFO, 2)
+              << "V41_DP_BOUNDED_PREFILL_REPLAY narrowed late layers (>= "
+              << late_layer_start_ << "), local_rows=" << input_ids.size(0)
+              << " -> "
+              << (input_ids.size(0) > bounded_threshold ? replay_window_
+                                                        : input_ids.size(0));
+        }
+      }
+      if (bounded_replay_ && index == static_cast<size_t>(late_layer_start_) &&
+          input_ids.size(0) > bounded_threshold) {
+        if (ced_tail_source_kv_ && active_dp == nullptr) {
+          const torch::Tensor& source_table =
+              source_ratios_[index] == 1 ? ratio1_table : ratio2_table;
+          std::optional<torch::Tensor> src_engram =
+              partition_early ? work_engram[index] : engram_rows[index];
+          if (!src_engram.has_value() && resolve_engram) {
+            src_engram = resolve_engram(index, pad_tail, partition_early);
+          }
+          layers_[index]->write_tail_source_kv(
+              hidden,
+              pre_mix,
+              partition_early ? work_positions : positions,
+              compressed_layers_[index] ? compressed_rope_ : plain_rope_,
+              caches[index],
+              swa_table,
+              source_table,
+              source_table,
+              context_length,
+              shared,
+              src_engram,
+              partition_early ? work_engram_mask : engram_mask,
+              partition_early,
+              valid_total_n);
+        }
+        if (cache_only && active_dp == nullptr) {
           const DeepseekV41ProfileRange cache_only_range(
               "V41/CED/cache_only_intermediate");
           if (diagnostic_progress) {
@@ -387,22 +612,40 @@ class DeepseekV41TextModel final {
               << input_ids.size(0) << ", completed_layers=" << index;
           return torch::empty({0, norm_.numel()}, hidden.options());
         }
-        last_output_row_offset_ = input_ids.size(0) - replay_window_;
+        last_output_row_offset_ = valid_total_n - replay_window_;
         if (partition_early) {
           const DeepseekV41ProfileRange range(
               "V41/CED/residual_tail_broadcast");
-          const int64_t owner = attention_group_->world_size() - 1;
-          if (attention_group_->rank() == owner) {
-            const int64_t start = hidden.size(0) - replay_window_;
-            hidden = hidden.narrow(0, start, replay_window_).contiguous();
-            pre_mix = pre_mix.narrow(0, start, replay_window_).contiguous();
+          if (hidden.size(0) - pad_tail >= replay_window_) {
+            const int64_t owner = attention_group_->world_size() - 1;
+            if (attention_group_->rank() == owner) {
+              const int64_t start = hidden.size(0) - pad_tail - replay_window_;
+              hidden = hidden.narrow(0, start, replay_window_).contiguous();
+              pre_mix = pre_mix.narrow(0, start, replay_window_).contiguous();
+            } else {
+              hidden = torch::empty({replay_window_, 4, hidden.size(2)},
+                                    hidden.options());
+              pre_mix = torch::empty({replay_window_, 4}, pre_mix.options());
+            }
+            attention_group_->broadcast(hidden, owner);
+            attention_group_->broadcast(pre_mix, owner);
           } else {
-            hidden = torch::empty({replay_window_, 4, hidden.size(2)},
-                                  hidden.options());
-            pre_mix = torch::empty({replay_window_, 4}, pre_mix.options());
+            // Wave 5A-1: tail spans multiple ranks (e.g. 129..1080 tokens) ->
+            // tiny allgather + narrow!
+            torch::Tensor full_h =
+                attention_group_->allgather_base_sync(hidden.contiguous())
+                    .view({work_ids.numel(), 4, hidden.size(2)});
+            torch::Tensor full_pm =
+                attention_group_->allgather_base_sync(pre_mix.contiguous())
+                    .view({work_ids.numel(), 4});
+            hidden = full_h.narrow(0, last_output_row_offset_, replay_window_)
+                         .contiguous();
+            pre_mix = full_pm.narrow(0, last_output_row_offset_, replay_window_)
+                          .contiguous();
+            LOG_FIRST_N(INFO, 4)
+                << "V41_W5A_UNIVERSAL_PARTITION_EARLY valid_total=" << valid_total_n
+                << " padded=" << work_ids.numel() << " local=" << full_h.size(0) / attention_group_->world_size();
           }
-          attention_group_->broadcast(hidden, owner);
-          attention_group_->broadcast(pre_mix, owner);
         } else {
           hidden = hidden.narrow(0, last_output_row_offset_, replay_window_);
           pre_mix = pre_mix.narrow(0, last_output_row_offset_, replay_window_);
@@ -412,20 +655,30 @@ class DeepseekV41TextModel final {
         active_positions =
             positions.narrow(0, last_output_row_offset_, replay_window_);
         shared.swa_replay_start = context_length - replay_window_;
-        if (shared.topk.defined()) {
-          shared.topk =
-              repartition_tail_metadata(shared.topk, input_ids.size(0));
-        }
-        if (shared.candidates.has_value()) {
-          shared.candidates = repartition_tail_metadata(
-              shared.candidates.value(), input_ids.size(0));
+        if (!ced_tail_source_kv_ || active_dp != nullptr) {
+          if (shared.topk.defined()) {
+            shared.topk = repartition_tail_metadata(
+                shared.topk, work_ids.size(0), pad_tail);
+          }
+          if (shared.candidates.has_value()) {
+            shared.candidates = repartition_tail_metadata(
+                shared.candidates.value(), work_ids.size(0), pad_tail);
+          }
         }
         if (active_engram_mask.has_value()) {
           active_engram_mask = active_engram_mask->narrow(
               0, last_output_row_offset_, replay_window_);
         }
       }
-      std::optional<torch::Tensor> active_engram = engram_rows[index];
+      std::optional<torch::Tensor> active_engram =
+          (partition_early && index < static_cast<size_t>(late_layer_start_))
+              ? work_engram[index]
+              : engram_rows[index];
+      if (!active_engram.has_value() && resolve_engram) {
+        const bool is_early_part =
+            partition_early && index < static_cast<size_t>(late_layer_start_);
+        active_engram = resolve_engram(index, pad_tail, is_early_part);
+      }
       if (last_output_row_offset_ > 0 && active_engram.has_value()) {
         active_engram =
             active_engram->narrow(0, last_output_row_offset_, replay_window_);
@@ -439,13 +692,42 @@ class DeepseekV41TextModel final {
                                                 static_cast<int64_t>(index));
       const torch::Tensor& table =
           source_ratios_[index] == 1 ? ratio1_table : ratio2_table;
+      static const bool subprof =
+          util::get_bool_env("XLLM_V41_DECODE_SUBGRAPH_PROF", false);
+      if (subprof && decode_capacity > 0 && input_ids.numel() == 6 &&
+          (index == 0 || index == 2 || index == 3)) {
+        musaStreamCaptureStatus cap_st = musaStreamCaptureStatusNone;
+        musaStreamIsCapturing(
+            c10::musa::getCurrentMUSAStream(hidden.get_device()).stream(),
+            &cap_st);
+        static bool done_short[4] = {};
+        static bool done_long[4] = {};
+        const bool is_long = context_length > 2000;
+        bool& done_flag = is_long ? done_long[index] : done_short[index];
+        if (cap_st == musaStreamCaptureStatusNone && !done_flag) {
+          done_flag = true;
+          layers_[index]->profile_decode_subblocks(
+              static_cast<int64_t>(index),
+              hidden,
+              pre_mix,
+              active_positions,
+              compressed_layers_[index] ? compressed_rope_ : plain_rope_,
+              caches[index],
+              swa_table,
+              table,
+              table,
+              context_length,
+              shared,
+              active_ids);
+        }
+      }
       if (partition_early && index < static_cast<size_t>(late_layer_start_)) {
         CHECK(auxiliary == nullptr ||
               !auxiliary->should_capture(static_cast<int32_t>(index)));
         std::tie(hidden, pre_mix) = layers_[index]->forward_partitioned_prefill(
             hidden,
             pre_mix,
-            positions,
+            work_positions,
             compressed_layers_[index] ? compressed_rope_ : plain_rope_,
             caches[index],
             swa_table,
@@ -453,9 +735,10 @@ class DeepseekV41TextModel final {
             table,
             context_length,
             shared,
-            input_ids,
+            work_ids,
             active_engram,
-            active_engram_mask);
+            work_engram_mask,
+            valid_total_n);
       } else {
         if (auxiliary != nullptr &&
             auxiliary->should_capture(static_cast<int32_t>(index))) {
@@ -463,6 +746,20 @@ class DeepseekV41TextModel final {
           // ids.
           auxiliary->capture_layer(
               static_cast<int32_t>(index), hidden.mean(1), std::nullopt);
+        }
+        const torch::Tensor* next_norm_ptr = nullptr;
+        const DeepseekV41HyperConnection* next_hc_ptr = nullptr;
+        torch::Tensor next_norm_buf;
+        DeepseekV41Decoder::CarriedMhcMeta next_meta_buf;
+        if (decode_capacity > 0) {
+          if (index + 1 < layers_.size()) {
+            if (!layers_[index + 1]->has_engram()) {
+              next_norm_ptr = &layers_[index + 1]->input_norm_weight();
+              next_hc_ptr = &layers_[index + 1]->attention_hc();
+            }
+          } else {
+            next_norm_ptr = &norm_;
+          }
         }
         std::tie(hidden, pre_mix) = layers_[index]->forward(
             hidden,
@@ -477,12 +774,28 @@ class DeepseekV41TextModel final {
             shared,
             active_ids,
             active_engram,
-            active_engram_mask);
+            active_engram_mask,
+            carried_attn_norm,
+            next_norm_ptr,
+            next_norm_ptr != nullptr ? &next_norm_buf : nullptr,
+            carried_attn_meta.defined() ? &carried_attn_meta : nullptr,
+            next_hc_ptr,
+            next_hc_ptr != nullptr ? &next_meta_buf : nullptr);
+        if (next_norm_buf.defined()) {
+          carried_attn_norm = std::move(next_norm_buf);
+        } else {
+          carried_attn_norm.reset();
+        }
+        carried_attn_meta = std::move(next_meta_buf);
       }
       if (diagnostic_progress) {
         LOG(INFO) << "V41_DIAGNOSTIC layer enqueued index=" << index
                   << " q=" << hidden.size(0) << " kv=" << context_length;
       }
+    }
+    if (decode_capacity > 0 && carried_attn_norm.has_value() &&
+        carried_attn_norm->defined()) {
+      return carried_attn_norm.value();
     }
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
         hidden.contiguous(), pre_mix.contiguous());
@@ -536,6 +849,121 @@ class DeepseekV41TextModel final {
       hidden = deepseek_v41_gather_bf16_bits(
           hidden, attention_group_, gather_bf16_bits_);
     }
+    static const bool enable_dp8_batched =
+        util::get_bool_env("XLLM_DSV41_DP8_BATCHED_DECODE", true);
+    const bool use_dp8_sharded =
+        enable_dp8_batched && replicated_attention_ &&
+        attention_group_ != nullptr && attention_group_->world_size() == 8 &&
+        decode_capacity > 0 && num_reqs >= 8 && (num_reqs % 8 == 0) &&
+        DeepseekV41DpStepGuard::current() == nullptr;
+    if (use_dp8_sharded) {
+      const int64_t world = attention_group_->world_size();
+      const int64_t rank = attention_group_->rank();
+      const int64_t local_reqs = num_reqs / world;
+      const int64_t r0 = rank * local_reqs;
+      const int64_t tok0 = r0 * per_req_q;
+      const int64_t local_toks = local_reqs * per_req_q;
+      hidden = hidden.narrow(0, tok0, local_toks)
+                     .unsqueeze(1)
+                     .expand({-1, 4, -1})
+                     .contiguous();
+      torch::Tensor pre_mix = torch::zeros(
+          {local_toks, 4}, hidden.options().dtype(torch::kFloat32));
+      pre_mix.select(1, 0).fill_(1.0);
+      std::vector<DeepseekV41AttentionRuntime> shared(num_reqs);
+      for (int64_t r = 0; r < num_reqs; ++r) {
+        shared[r].decode_capacity = decode_capacity;
+      }
+      last_output_row_offset_ = 0;
+      const torch::Tensor local_ids = input_ids.narrow(0, tok0, local_toks);
+      const std::optional<torch::Tensor> local_mask =
+          engram_mask.has_value()
+              ? std::make_optional(engram_mask->narrow(0, tok0, local_toks))
+              : std::nullopt;
+      LOG_FIRST_N(INFO, 2)
+          << "V41_D3_DP8_BATCHED_DECODE_ACTIVE num_reqs=" << num_reqs
+          << " local_reqs=" << local_reqs << " local_toks=" << local_toks
+          << " cap=" << decode_capacity;
+      std::optional<torch::Tensor> dp8_carried_norm;
+      DeepseekV41Decoder::CarriedMhcMeta dp8_carried_meta;
+      for (size_t index = 0; index < layers_.size(); ++index) {
+        const DeepseekV41ProfileRange layer_range("V41/layer",
+                                                  static_cast<int64_t>(index));
+        const torch::Tensor& table =
+            source_ratios_[index] == 1 ? ratio1_table : ratio2_table;
+        if (auxiliary != nullptr &&
+            auxiliary->should_capture(static_cast<int32_t>(index))) {
+          torch::Tensor laux = hidden.mean(1).contiguous();
+          torch::Tensor gaux;
+          if (auto cag = musa_allgather_custom(attention_group_, laux)) {
+            gaux = cag->flatten(0, 1);
+          } else {
+            gaux = attention_group_->allgather_base_sync(laux).flatten(0, 1);
+          }
+          auxiliary->capture_layer(
+              static_cast<int32_t>(index), gaux, std::nullopt);
+        }
+        std::optional<torch::Tensor> local_engram;
+        if (engram_rows[index].has_value()) {
+          local_engram = engram_rows[index]->narrow(0, tok0, local_toks);
+        }
+        const torch::Tensor* next_norm_ptr = nullptr;
+        const DeepseekV41HyperConnection* next_hc_ptr = nullptr;
+        torch::Tensor next_norm_buf;
+        DeepseekV41Decoder::CarriedMhcMeta next_meta_buf;
+        if (index + 1 < layers_.size()) {
+          if (!layers_[index + 1]->has_engram()) {
+            next_norm_ptr = &layers_[index + 1]->input_norm_weight();
+            next_hc_ptr = &layers_[index + 1]->attention_hc();
+          }
+        } else {
+          next_norm_ptr = &norm_;
+        }
+        std::tie(hidden, pre_mix) = layers_[index]->forward_batched_decode_dp8(
+            hidden,
+            pre_mix,
+            positions,
+            compressed_layers_[index] ? compressed_rope_ : plain_rope_,
+            caches[index],
+            swa_table,
+            table,
+            table,
+            context_lengths,
+            shared,
+            local_ids,
+            local_engram,
+            local_mask,
+            r0,
+            local_reqs,
+            per_req_q,
+            dp8_carried_norm,
+            next_norm_ptr,
+            next_norm_ptr != nullptr ? &next_norm_buf : nullptr,
+            dp8_carried_meta.defined() ? &dp8_carried_meta : nullptr,
+            next_hc_ptr,
+            next_hc_ptr != nullptr ? &next_meta_buf : nullptr);
+        if (next_norm_buf.defined()) {
+          dp8_carried_norm = std::move(next_norm_buf);
+        } else {
+          dp8_carried_norm.reset();
+        }
+        dp8_carried_meta = std::move(next_meta_buf);
+      }
+      torch::Tensor local_out;
+      if (dp8_carried_norm.has_value() && dp8_carried_norm->defined()) {
+        local_out = dp8_carried_norm->contiguous();
+      } else {
+        const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
+            hidden.contiguous(), pre_mix.contiguous());
+        local_out =
+            deepseek_v41_rms_norm(merged, norm_, norm_epsilon_).contiguous();
+      }
+      if (auto cag = musa_allgather_custom(attention_group_, local_out)) {
+        return cag->flatten(0, 1);
+      }
+      return attention_group_->allgather_base_sync(local_out).flatten(0, 1);
+
+    }
     hidden = hidden.unsqueeze(1).expand({-1, 4, -1}).contiguous();
     torch::Tensor pre_mix = torch::zeros(
         {input_ids.size(0), 4}, hidden.options().dtype(torch::kFloat32));
@@ -546,7 +974,39 @@ class DeepseekV41TextModel final {
     }
     last_output_row_offset_ = 0;
     const bool diagnostic_progress = false;
+    std::vector<int32_t> tail_dp_token_nums;
+    std::optional<DeepseekV41DpStepGuard> tail_dp_guard;
+    std::optional<torch::Tensor> batch_carried_norm;
+    DeepseekV41Decoder::CarriedMhcMeta batch_carried_meta;
     for (size_t index = 0; index < layers_.size(); ++index) {
+      if (bounded_replay_ && index == static_cast<size_t>(late_layer_start_)) {
+        const DeepseekV41DpStepContext* active_dp =
+            DeepseekV41DpStepGuard::current();
+        if (active_dp != nullptr && active_dp->dp_token_nums != nullptr) {
+          bool any_dp_narrow = false;
+          for (int32_t n : *active_dp->dp_token_nums) {
+            if (n > 512) {
+              any_dp_narrow = true;
+              break;
+            }
+          }
+          if (any_dp_narrow) {
+            CHECK_LE(input_ids.size(0), 512);
+            tail_dp_token_nums.resize(active_dp->dp_token_nums->size());
+            for (size_t r = 0; r < active_dp->dp_token_nums->size(); ++r) {
+              const int32_t n = (*active_dp->dp_token_nums)[r];
+              tail_dp_token_nums[r] =
+                  n > 512 ? static_cast<int32_t>(replay_window_) : n;
+            }
+            const bool tail_uniform = std::all_of(
+                tail_dp_token_nums.begin(),
+                tail_dp_token_nums.end(),
+                [&](int32_t v) { return v == tail_dp_token_nums.front(); });
+            tail_dp_guard.emplace(DeepseekV41DpStepContext{
+                active_dp->parallel_args, &tail_dp_token_nums, tail_uniform});
+          }
+        }
+      }
       if (diagnostic_progress) {
         LOG(INFO) << "V41_DIAGNOSTIC layer begin index=" << index
                   << " q=" << input_ids.numel() << " kv=" << context_lengths[0];
@@ -559,6 +1019,18 @@ class DeepseekV41TextModel final {
           auxiliary->should_capture(static_cast<int32_t>(index))) {
         auxiliary->capture_layer(
             static_cast<int32_t>(index), hidden.mean(1), std::nullopt);
+      }
+      const torch::Tensor* next_norm_ptr = nullptr;
+      const DeepseekV41HyperConnection* next_hc_ptr = nullptr;
+      torch::Tensor next_norm_buf;
+      DeepseekV41Decoder::CarriedMhcMeta next_meta_buf;
+      if (index + 1 < layers_.size()) {
+        if (!layers_[index + 1]->has_engram()) {
+          next_norm_ptr = &layers_[index + 1]->input_norm_weight();
+          next_hc_ptr = &layers_[index + 1]->attention_hc();
+        }
+      } else {
+        next_norm_ptr = &norm_;
       }
       std::tie(hidden, pre_mix) = layers_[index]->forward_batched_decode(
           hidden,
@@ -573,11 +1045,26 @@ class DeepseekV41TextModel final {
           shared,
           input_ids,
           engram_rows[index],
-          engram_mask);
+          engram_mask,
+          batch_carried_norm,
+          next_norm_ptr,
+          next_norm_ptr != nullptr ? &next_norm_buf : nullptr,
+          batch_carried_meta.defined() ? &batch_carried_meta : nullptr,
+          next_hc_ptr,
+          next_hc_ptr != nullptr ? &next_meta_buf : nullptr);
+      if (next_norm_buf.defined()) {
+        batch_carried_norm = std::move(next_norm_buf);
+      } else {
+        batch_carried_norm.reset();
+      }
+      batch_carried_meta = std::move(next_meta_buf);
       if (diagnostic_progress) {
         LOG(INFO) << "V41_DIAGNOSTIC layer enqueued index=" << index
                   << " q=" << input_ids.numel() << " kv=" << context_lengths[0];
       }
+    }
+    if (batch_carried_norm.has_value() && batch_carried_norm->defined()) {
+      return batch_carried_norm.value();
     }
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
         hidden.contiguous(), pre_mix.contiguous());
@@ -597,6 +1084,8 @@ class DeepseekV41TextModel final {
   }
 
   int64_t output_row_offset() const { return last_output_row_offset_; }
+  int64_t replay_window() const { return replay_window_; }
+  void reset_output_row_offset() { last_output_row_offset_ = 0; }
 
   torch::Tensor select_hidden(
       const torch::Tensor& hidden,
@@ -629,22 +1118,104 @@ class DeepseekV41TextModel final {
         local, attention_group_, gather_bf16_bits_);
   }
 
+  torch::Tensor project_greedy_tokens(const torch::Tensor& input) const {
+    const DeepseekV41ProfileRange range("V41/greedy_tokens_local");
+    const torch::Tensor local = torch::linear(input, head_);
+    const int64_t M = local.size(0);
+    if (M == 0) {
+      return torch::empty({0}, input.options().dtype(torch::kInt64));
+    }
+    if (attention_group_ == nullptr || attention_group_->world_size() <= 1) {
+      return local.argmax(-1).to(torch::kInt64);
+    }
+    const int64_t vocab_offset =
+        static_cast<int64_t>(attention_group_->rank()) * local.size(1);
+    torch::Tensor packed =
+        kernel::musa::v13_local_argmax_pack_bf16(local, vocab_offset);
+    torch::Tensor tokens_2d = torch::empty(
+        {M, 1}, input.options().dtype(torch::kInt64));
+    torch::Tensor empty_prev = tokens_2d.view({-1}).narrow(0, 0, 0);
+    if (M <= 1024 && xllm::musa_allgather_argmax_custom(
+                         attention_group_, packed, empty_prev, tokens_2d, 0)) {
+      LOG_FIRST_N(INFO, 2) << "V41_W5I_TARGET_GREEDY_LOCAL_HEAD_ACTIVE rows=" << M
+                           << " backend=1barrier_ag_argmax";
+      return tokens_2d.view({M});
+    }
+    const int64_t world = attention_group_->world_size();
+    torch::Tensor gathered;
+    if (auto cag = xllm::musa_allgather_custom(attention_group_, packed)) {
+      gathered = cag->view({world, M, 4});
+    } else {
+      gathered = attention_group_->allgather_base_sync(packed).view({world, M, 4});
+    }
+    torch::Tensor dummy_prev = torch::empty({M}, input.options().dtype(torch::kInt64));
+    kernel::musa::v13_dspark_reduce_tp_argmax_packed(gathered, dummy_prev, tokens_2d, 0);
+    LOG_FIRST_N(INFO, 2) << "V41_W5I_TARGET_GREEDY_LOCAL_HEAD_ACTIVE rows=" << M
+                         << " backend=ag_fallback";
+    return tokens_2d.view({M});
+  }
+
  private:
   torch::Tensor repartition_tail_metadata(const torch::Tensor& rows,
-                                          int64_t original_rows) const {
+                                          int64_t original_rows,
+                                          int64_t pad_tail = 0) const {
     CHECK_EQ(rows.dim(), 2);
     if (!prefill_query_partition_) {
       CHECK_EQ(rows.size(0), original_rows);
       return deepseek_v41_partition_prefill_tail(
-          rows, replay_window_, /*rank=*/0, /*world=*/1);
+          rows.narrow(0, 0, original_rows - pad_tail),
+          replay_window_, /*rank=*/0, /*world=*/1);
     }
     CHECK(attention_group_ != nullptr);
     const int64_t world = attention_group_->world_size();
-    if (rows.size(0) == original_rows) {
-      // Non-multiple-of-world prefill kept full rows in early layers;
-      // late layers operate on replay_window_ (multiple of world).
+    const int64_t owner = world - 1;
+    // Fast path: when rows is already partitioned across world and rank owner
+    // holds all replay_window_ real tail rows, broadcast ONLY [replay_window_, cols]
+    // instead of allgathering all 32K rows! (-4.85ms on 32K)
+    if (rows.size(0) * world == original_rows &&
+        rows.size(0) - pad_tail >= replay_window_) {
+      const DeepseekV41ProfileRange range("V41/CED/metadata_redistribution");
+      torch::Tensor tail_bytes;
+      if (attention_group_->rank() == owner) {
+        const int64_t start = rows.size(0) - pad_tail - replay_window_;
+        tail_bytes = deepseek_v41_tail_collective_input(
+            rows.narrow(0, start, replay_window_).contiguous());
+      } else {
+        tail_bytes = torch::empty(
+            {replay_window_, rows.size(1) * rows.element_size()},
+            rows.options().dtype(torch::kUInt8));
+      }
+      attention_group_->broadcast(tail_bytes, owner);
+      const torch::Tensor tail =
+          tail_bytes.view(rows.scalar_type())
+              .reshape({replay_window_, rows.size(1)});
+      if (!replicated_attention_) {
+        return tail;
+      }
       return deepseek_v41_partition_prefill_tail(
-          rows, replay_window_, attention_group_->rank(), world);
+          tail, replay_window_, attention_group_->rank(), world);
+    }
+    if (!replicated_attention_) {
+      if (rows.size(0) == original_rows) {
+        return deepseek_v41_partition_prefill_tail(
+            rows.narrow(0, 0, original_rows - pad_tail),
+            replay_window_, /*rank=*/0, /*world=*/1);
+      }
+      CHECK_EQ(rows.size(0) * world, original_rows);
+      const DeepseekV41ProfileRange range("V41/CED/metadata_redistribution");
+      const torch::Tensor full =
+          attention_group_
+              ->allgather_base_sync(deepseek_v41_tail_collective_input(rows))
+              .view(rows.scalar_type())
+              .reshape({original_rows, rows.size(1)})
+              .narrow(0, 0, original_rows - pad_tail);
+      return deepseek_v41_partition_prefill_tail(
+          full, replay_window_, /*rank=*/0, /*world=*/1);
+    }
+    if (rows.size(0) == original_rows) {
+      return deepseek_v41_partition_prefill_tail(
+          rows.narrow(0, 0, original_rows - pad_tail),
+          replay_window_, attention_group_->rank(), world);
     }
     CHECK_EQ(rows.size(0) * world, original_rows);
     const DeepseekV41ProfileRange range("V41/CED/metadata_redistribution");
@@ -652,7 +1223,8 @@ class DeepseekV41TextModel final {
         attention_group_
             ->allgather_base_sync(deepseek_v41_tail_collective_input(rows))
             .view(rows.scalar_type())
-            .reshape({original_rows, rows.size(1)});
+            .reshape({original_rows, rows.size(1)})
+            .narrow(0, 0, original_rows - pad_tail);
     return deepseek_v41_partition_prefill_tail(
         full, replay_window_, attention_group_->rank(), world);
   }
@@ -667,7 +1239,9 @@ class DeepseekV41TextModel final {
   bool gather_bf16_bits_ = false;
   bool bounded_replay_ = false;
   bool prefill_query_partition_ = false;
+  bool replicated_attention_ = false;
   bool prefill_residual_partition_ = false;
+  bool ced_tail_source_kv_ = true;
   int64_t replay_window_ = 0;
   int64_t late_layer_start_ = 0;
   int64_t last_output_row_offset_ = 0;

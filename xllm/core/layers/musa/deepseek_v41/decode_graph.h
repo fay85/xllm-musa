@@ -11,6 +11,7 @@ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <c10/core/StreamGuard.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
+#include <torch_musa/csrc/core/MUSACachingAllocator.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -58,6 +59,8 @@ class DeepseekV41DecodeGraph final {
  public:
   using Forward =
       std::function<torch::Tensor(const DeepseekV41DecodeInputs&, int64_t)>;
+  using ForwardGreedy = std::function<std::pair<torch::Tensor, torch::Tensor>(
+      const DeepseekV41DecodeInputs&, int64_t)>;
 
   explicit DeepseekV41DecodeGraph(
       std::vector<int64_t> ratios,
@@ -116,7 +119,7 @@ class DeepseekV41DecodeGraph final {
                                 const Forward& forward) {
     const int64_t num_reqs = effective_num_reqs(input);
     CHECK_GE(input.tokens.numel(), 1);
-    CHECK_LE(input.tokens.numel(), 96);
+    CHECK_LE(input.tokens.numel(), 384);
     CHECK_EQ(input.tokens.numel() % num_reqs, 0);
     CHECK_LE(input.tokens.numel() / num_reqs, 6);
     CHECK_EQ(input.positions.numel(), input.tokens.numel());
@@ -148,7 +151,7 @@ class DeepseekV41DecodeGraph final {
                     const Forward& forward) {
     const int64_t num_reqs = effective_num_reqs(input);
     CHECK_GE(input.tokens.numel(), 1);
-    CHECK_LE(input.tokens.numel(), 96);
+    CHECK_LE(input.tokens.numel(), 384);
     CHECK_EQ(input.tokens.numel() % num_reqs, 0);
     CHECK_LE(input.tokens.numel() / num_reqs, 6);
     CHECK_EQ(input.positions.numel(), input.tokens.numel());
@@ -177,15 +180,51 @@ class DeepseekV41DecodeGraph final {
     return entry.output;
   }
 
+  std::pair<torch::Tensor, torch::Tensor> run_with_greedy(
+      const DeepseekV41DecodeInputs& input,
+      bool replay_graph,
+      const ForwardGreedy& forward) {
+    const int64_t num_reqs = effective_num_reqs(input);
+    CHECK_GE(input.tokens.numel(), 1);
+    CHECK_LE(input.tokens.numel(), 384);
+    CHECK_EQ(input.tokens.numel() % num_reqs, 0);
+    CHECK_LE(input.tokens.numel() / num_reqs, 6);
+    CHECK_EQ(input.positions.numel(), input.tokens.numel());
+    CHECK_GT(input.context_length, 0);
+    CHECK(supports_length(input.context_length));
+    CHECK_EQ(input.caches.size(), ratios_.size());
+    const int64_t capacity = resolve_capacity(input);
+    CHECK(!input.caches.empty());
+    const Key key = make_key(input, capacity, /*with_greedy=*/true);
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      auto entry = std::make_unique<Entry>();
+      entry->input = allocate(input, capacity);
+      it = entries_.emplace(key, std::move(entry)).first;
+    }
+    Entry& entry = *it->second;
+    update(entry.input, input);
+    if (!replay_graph) {
+      return forward(entry.input, capacity);
+    }
+    if (!entry.graph) {
+      capture_greedy(entry, capacity, forward);
+    }
+    const DeepseekV41ProfileRange range("V41/full_decode_graph_replay");
+    entry.graph->replay();
+    return {entry.output, entry.greedy_output};
+  }
+
  private:
   struct Entry {
     DeepseekV41DecodeInputs input;
     torch::Tensor output;
+    torch::Tensor greedy_output;
     // Destroy graph before its referenced inputs/output.
     std::unique_ptr<MusaGraphHandle> graph;
   };
-  // {num_reqs, total_tokens, capacity, parity_key, swa_columns}
-  using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
+  // {num_reqs, total_tokens, capacity, parity_key, swa_columns, with_greedy}
+  using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>;
 
   static int64_t effective_num_reqs(const DeepseekV41DecodeInputs& input) {
     return input.context_lengths.empty()
@@ -193,7 +232,8 @@ class DeepseekV41DecodeGraph final {
                : static_cast<int64_t>(input.context_lengths.size());
   }
 
-  static Key make_key(const DeepseekV41DecodeInputs& input, int64_t capacity) {
+  static Key make_key(const DeepseekV41DecodeInputs& input, int64_t capacity,
+                      bool with_greedy = false) {
     const int64_t num_reqs = effective_num_reqs(input);
     const int64_t total_tokens = input.tokens.numel();
     const int64_t per_req_q = total_tokens / num_reqs;
@@ -213,7 +253,7 @@ class DeepseekV41DecodeGraph final {
         }
       }
     }
-    return Key{num_reqs, total_tokens, capacity, parity_key, swa_columns};
+    return Key{num_reqs, total_tokens, capacity, parity_key, swa_columns, with_greedy ? 1 : 0};
   }
 
   static torch::Tensor allocate_table(const torch::Tensor& source,
@@ -396,6 +436,7 @@ class DeepseekV41DecodeGraph final {
     const auto& capture_stream = capture_stream_.value();
     original.synchronize();
     capture_stream.synchronize();
+    c10::musa::MUSACachingAllocator::emptyCache();
     {
       c10::StreamGuard guard(capture_stream.unwrap());
       for (int32_t iteration = 0; iteration < 2; ++iteration) {
@@ -441,6 +482,57 @@ class DeepseekV41DecodeGraph final {
           << std::get<3>(logged_key)
           << "; warmup/capture cache writes restored; Engram lookup/head outside";
     }
+  }
+
+  void capture_greedy(Entry& entry,
+                      int64_t capacity,
+                      const ForwardGreedy& forward) {
+    const DeepseekV41ProfileRange range("V41/full_decode_graph_capture_greedy");
+    const int32_t device_index = entry.input.tokens.get_device();
+    std::unique_lock<std::shared_mutex> lock(
+        cuda::DeviceCaptureLock::get_instance().get_write_lock(device_index));
+    const auto original = c10::musa::getCurrentMUSAStream(device_index);
+    if (!capture_stream_.has_value()) {
+      capture_stream_ = c10::musa::getStreamFromPool(false, device_index);
+    }
+    const auto& capture_stream = capture_stream_.value();
+    original.synchronize();
+    capture_stream.synchronize();
+    c10::musa::MUSACachingAllocator::emptyCache();
+    {
+      c10::StreamGuard guard(capture_stream.unwrap());
+      for (int32_t iteration = 0; iteration < 2; ++iteration) {
+        auto checkpoint = snapshot(entry.input);
+        (void)forward(entry.input, capacity);
+        checkpoint->restore();
+        capture_stream.synchronize();
+      }
+      auto checkpoint = snapshot(entry.input);
+      capture_stream.synchronize();
+      if (communication_capture_boundary_) {
+        communication_capture_boundary_();
+      }
+      if (!pool_.has_value()) {
+        pool_ = at::musa::graph_pool_handle();
+      }
+      auto captured_graph = std::make_unique<MusaGraphHandle>();
+      captured_graph->capture_begin(pool_.value(),
+                                    musaStreamCaptureModeThreadLocal);
+      auto [captured_output, captured_greedy] = forward(entry.input, capacity);
+      captured_graph->capture_end();
+      capture_stream.synchronize();
+      if (communication_capture_boundary_) {
+        communication_capture_boundary_();
+      }
+      finalize_musa_custom_allreduce_graphs();
+      entry.graph = std::move(captured_graph);
+      entry.output = std::move(captured_output);
+      entry.greedy_output = std::move(captured_greedy);
+      checkpoint->restore();
+      capture_stream.synchronize();
+    }
+    LOG(INFO) << "V41_W5Q_DECODE_GRAPH_GREEDY_HEAD_CAPTURED capacity=" << capacity
+              << " rows=" << entry.input.tokens.numel();
   }
 
   std::function<void()> communication_capture_boundary_;

@@ -19,6 +19,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <utility>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_swa_decode_read.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/csa2_attention.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
@@ -126,7 +127,7 @@ class DeepseekV41PagedAttention final {
       CHECK(!static_verify);
       CHECK_EQ(current_kv.dim(), 2);
       CHECK_EQ(current_kv.size(1), cache_.size(2));
-      CHECK_LE(prefill_query_offset + query.size(0), current_kv.size(0));
+      CHECK_LE(prefill_query_offset, current_kv.size(0));
       CHECK_LE(current_kv.size(0), kDeepseekV41PrefillMaxRows);
       CHECK_EQ(query_positions.numel(), query.size(0));
       CHECK_EQ(query_positions.device(), query.device());
@@ -191,26 +192,50 @@ class DeepseekV41PagedAttention final {
     }
     const torch::Tensor dynamic_previous =
         static_verify ? query_positions.narrow(0, 0, 1) : torch::Tensor{};
-    const torch::Tensor ring_positions =
-        static_verify
-            ? torch::arange(window_, indices_options) + dynamic_previous -
-                  window_
-            : torch::arange(window_, indices_options) + previous - window_;
-    const torch::Tensor flat_cache = cache_.view({-1, cache_.size(2)});
-    const torch::Tensor gathered =
-        flat_cache.index_select(0,
-                                physical_slots(block_table,
-                                               ring_positions.clamp_min(0),
-                                               /*padding_read=*/true));
-    const torch::Tensor ring =
-        torch::where(ring_positions.ge(0).unsqueeze(-1), gathered, 0);
-    torch::Tensor rows = torch::cat({ring, current_kv}, 0);
+    // W4.6-SkipDummyRingCat: When previous==0 and window_floor==0, NO valid pick ever
+    // indexes the dummy zero ring! Skip allocating ring AND skip copying 32MB*21=693MB current_kv!
+    static const bool skip_dummy_ring_env =
+        util::get_bool_env("XLLM_DSV41_SKIP_DUMMY_RING_CAT", true);
+    const bool skip_dummy_ring =
+        skip_dummy_ring_env && !static_verify && previous == 0 &&
+        window_floor == 0 && current_kv.size(0) >= window_;
+    torch::Tensor ring;
+    if (!skip_dummy_ring) {
+      if (!static_verify && previous == 0) {
+        ring = torch::zeros({window_, cache_.size(2)}, current_kv.options());
+      } else {
+        static const bool fused_slots =
+            util::get_bool_env("XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+        if (!static_verify && fused_slots && cache_.scalar_type() == torch::kBFloat16) {
+          ring = kernel::musa::v13_paged_ring_read(
+              cache_, block_table, previous, window_);
+        } else {
+          const torch::Tensor ring_positions =
+              static_verify
+                  ? torch::arange(window_, indices_options) + dynamic_previous -
+                        window_
+                  : torch::arange(window_, indices_options) + previous - window_;
+          const torch::Tensor flat_cache = cache_.view({-1, cache_.size(2)});
+          const torch::Tensor gathered =
+              flat_cache.index_select(0,
+                                      physical_slots(block_table,
+                                                     ring_positions.clamp_min(0),
+                                                     /*padding_read=*/true));
+          ring = torch::where(ring_positions.ge(0).unsqueeze(-1), gathered, 0);
+        }
+      }
+    }
+    const int64_t base_rows =
+        skip_dummy_ring ? current_kv.size(0) : (ring.size(0) + current_kv.size(0));
     const torch::Tensor positions =
         (static_verify || partitioned)
             ? query_positions
             : torch::arange(query.size(0), indices_options) + previous;
+    // Wave 5D-6 (Claude R28): allow fused picks on non-partitioned prefill tail (query > 48, e.g. q=128)!
+    static const bool tail_fused =
+        util::get_bool_env("XLLM_DSV41_PREFILL_TAIL_FUSED", true);
     const bool fused_prefill_picks =
-        partitioned && !static_verify && positions.is_contiguous() &&
+        (partitioned || tail_fused) && !static_verify && positions.is_contiguous() &&
         query.size(0) > 48 && query.size(0) <= kDeepseekV41PrefillMaxRows &&
         (!compressed_picks.has_value() || compressed_picks->is_contiguous()) &&
         util::get_bool_env("XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS", true);
@@ -219,21 +244,22 @@ class DeepseekV41PagedAttention final {
       picks = kernel::musa::deepseek_v41_swa_prefill_sparse_picks(
           positions,
           compressed_picks,
-          previous,
+          skip_dummy_ring ? window_ : previous,
           window_floor,
           window_,
-          rows.size(0),
+          base_rows,
           compressed_kv.has_value() ? compressed_kv->size(0) : 0);
-      LOG_FIRST_N(INFO, 3) << "V41_PREFILL_MATE_FUSED_SPARSE_PICKS rows="
-                           << query.size(0) << " columns=" << picks.size(1);
+      LOG_FIRST_N(INFO, 3) << "V41_W46_SKIP_DUMMY_RING_CAT active=" << skip_dummy_ring
+                           << " rows=" << query.size(0) << " columns=" << picks.size(1);
     } else {
       const torch::Tensor desired = positions.unsqueeze(-1) - window_ + 1 +
                                     torch::arange(window_, indices_options);
-      const torch::Tensor relative = static_verify
-                                         ? desired - dynamic_previous + window_
-                                         : desired - previous + window_;
+      const torch::Tensor relative =
+          static_verify ? (desired - dynamic_previous + window_)
+                        : (skip_dummy_ring ? desired : (desired - previous + window_));
       picks = torch::where(desired.ge(window_floor), relative, -1);
     }
+    torch::Tensor rows;
     if (compressed_kv.has_value()) {
       const torch::Tensor& compressed = compressed_kv.value();
       const torch::Tensor& extra = compressed_picks.value();
@@ -251,10 +277,14 @@ class DeepseekV41PagedAttention final {
         const torch::Tensor valid =
             extra.ge(0).logical_and(extra.lt(compressed.size(0)));
         const torch::Tensor mapped =
-            torch::where(valid, extra.to(torch::kInt64) + rows.size(0), -1);
+            torch::where(valid, extra.to(torch::kInt64) + base_rows, -1);
         picks = torch::cat({picks, mapped}, -1);
       }
-      rows = torch::cat({rows, compressed}, 0);
+      rows = skip_dummy_ring ? torch::cat({current_kv, compressed}, 0)
+                             : torch::cat({ring, current_kv, compressed}, 0);
+    } else {
+      rows = skip_dummy_ring ? current_kv.contiguous()
+                             : torch::cat({ring, current_kv}, 0);
     }
     // Always read before committing this chunk, including M=1. The oldest
     // ring candidate overwritten by a decode token is outside its window.
@@ -289,8 +319,18 @@ class DeepseekV41PagedAttention final {
           current_kv);
       return result;
     }
-    if (partitioned && wide_prefill_commit_ &&
+    static const bool wide_prefill_commit_env =
+        util::get_bool_env("XLLM_DSV41_WIDE_PREFILL_COMMIT", true);
+    if (partitioned && (wide_prefill_commit_ || wide_prefill_commit_env) &&
         current_kv.size(0) > kDeepseekV41PrefillTileRows) {
+      const DeepseekV41ProfileRange commit_range("V41/Attention/SWA_commit");
+      kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
+          cache_, block_table.contiguous(), previous, current_kv.contiguous());
+      return result;
+    }
+    if (!partitioned && !static_verify && wide_prefill_commit_ && tail_fused &&
+        current_kv.size(0) > 6 &&
+        current_kv.size(0) <= kDeepseekV41PrefillTileRows) {
       const DeepseekV41ProfileRange commit_range("V41/Attention/SWA_commit");
       kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
           cache_, block_table.contiguous(), previous, current_kv.contiguous());
@@ -385,7 +425,7 @@ class DeepseekV41PagedAttention final {
     CHECK_EQ(values.sizes(),
              torch::IntArrayRef({slots.size(0), cache_.size(2)}));
     torch::DeviceGuard guard(cache_.device());
-    if (fused_small_commit && slots.numel() > 1 && slots.numel() <= 96) {
+    if (fused_small_commit && slots.numel() > 1 && slots.numel() <= 384) {
       const DeepseekV41ProfileRange range("V41/DSpark/small_context_commit");
       kernel::musa::deepseek_v41_scatter_small_cache_native(
           cache_, slots, values);

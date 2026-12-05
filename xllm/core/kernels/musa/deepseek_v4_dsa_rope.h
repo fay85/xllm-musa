@@ -39,6 +39,18 @@ torch::Tensor deepseek_v41_rope_table_qdq(const torch::Tensor& input,
                                           const torch::Tensor& table,
                                           bool inverse);
 
+void deepseek_v41_rope_table_qdq_inplace(torch::Tensor& input,
+                                         const torch::Tensor& positions,
+                                         const torch::Tensor& table,
+                                         bool inverse);
+
+// W4.3-OutRopeTranspose: Fused inverse RoPE + warp-local block32 E4M3 QDQ +
+// [N, 64, 512] -> contiguous [8, N, 4096] BF16 transpose for torch::bmm(wo_a).
+torch::Tensor deepseek_v41_output_rope_qdq_transpose_bf16(
+    const torch::Tensor& input,
+    const torch::Tensor& positions,
+    const torch::Tensor& table);
+
 // Rotate only the tail of a fresh BF16 P query allocation in place.
 void deepseek_v41_query_tail_inplace(const torch::Tensor& query,
                                      const torch::Tensor& positions,

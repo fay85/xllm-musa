@@ -532,6 +532,12 @@ torch::Tensor deepseek_v4_shared_swiglu(const torch::Tensor& input,
                                         double swiglu_limit,
                                         const torch::Tensor& output);
 
+// Wave 5D-7 (Claude R33): division-free vec8 two-tensor shared-expert SwiGLU.
+torch::Tensor deepseek_v4_shared_swiglu_pair(const torch::Tensor& gate,
+                                             const torch::Tensor& up,
+                                             double swiglu_limit,
+                                             const torch::Tensor& output);
+
 bool deepseek_v4_compress_c4_update_and_prepare(torch::Tensor& kv_state,
                                                 torch::Tensor& score_state,
                                                 const torch::Tensor& kv_step,
@@ -923,6 +929,14 @@ void rms_norm(torch::Tensor output,
               torch::Tensor input,
               torch::Tensor weight,
               double eps);
+
+// Wave 5E-4 (Claude R31): fused rms_norm + static-scale E4M3 quantization epilogue.
+void rms_norm_quant_fp8_static(torch::Tensor output,
+                               torch::Tensor fp8_output,
+                               torch::Tensor input,
+                               torch::Tensor weight,
+                               double eps,
+                               double scale);
 
 void fused_add_rms_norm(torch::Tensor& input,
                         torch::Tensor& residual,

@@ -22,10 +22,21 @@ constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
   if (length <= 4096) {
     return middle && length <= 3072 ? 3072 : 4096;
   }
-  // 20000 input + 1024 output + up to six verification rows; aligned for
-  // both compressed-cache ratios and 128-row physical pages.
+  // Wave 5C-OPT3: Tighter buckets (12288, 21504, 24576, 33792) aligned to 128.
+  if (long_context && length <= 12288) {
+    return 12288;
+  }
+  if (long_context && length <= 16384) {
+    return 16384;
+  }
   if (long_context && length <= 21504) {
     return 21504;
+  }
+  if (long_context && enable_41216 && length <= 24576) {
+    return 24576;
+  }
+  if (long_context && enable_41216 && length <= 28672) {
+    return 28672;
   }
   // 32k+1k+6 <= 33792 (264*128); 34816 (272*128); 41216 (322*128) covers 40k.
   if (enable_41216 && length <= 33792) {

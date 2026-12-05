@@ -300,6 +300,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   torch::Tensor selected_hidden_from_lm_head;
   torch::Tensor selected_aux_hidden;
   torch::Tensor selected_hidden_for_target_cache;
+  torch::Tensor fast_greedy_next_tokens;
   if (sampling_params.selected_token_idxes.defined()) {
     lm_head_selected_token_idxes = choose_lm_head_selected_token_idxes(
         sampling_params.selected_token_idxes,
@@ -307,22 +308,84 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         context_.get_parallel_args(),
         model_output.hidden_states.size(0),
         model_output.hidden_states.device());
+    static const bool target_greedy_local_head = []() {
+      const char* e = std::getenv("XLLM_DSV41_TARGET_GREEDY_LOCAL_HEAD");
+      return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    static const bool fast_greedy_verify_on = []() {
+      const char* e = std::getenv("XLLM_DSV4_FAST_GREEDY_VERIFY");
+      return e != nullptr && std::strcmp(e, "0") != 0;
+    }();
+    const bool can_zero_ag_greedy =
+        target_greedy_local_head && !is_spec_draft_ &&
+        (!options_.enable_speculative_decode() ||
+         !input.input_params.meta.batch_forward_type.is_decode() ||
+         fast_greedy_verify_on) &&
+        !input.skip_sampling_for_logits_only &&
+        sampling_params.all_greedy_sample &&
+        !sampling_params.logprobs && !sampling_params.return_probs &&
+        !sampling_params.filter_bitmask.defined() &&
+        !sampling_params.filter_mask.defined() &&
+        !sampling_params.frequency_penalties.defined() &&
+        !sampling_params.presence_penalties.defined() &&
+        !sampling_params.repetition_penalties.defined();
+    if (can_zero_ag_greedy) {
+      if (model_output.precomputed_greedy_tokens.defined() &&
+          input.input_params.meta.batch_forward_type.is_decode() &&
+          has_aux_hidden_states &&
+          lm_head_selected_token_idxes.numel() ==
+              model_output.precomputed_greedy_tokens.size(0)) {
+        fast_greedy_next_tokens = model_output.precomputed_greedy_tokens;
+        LOG_FIRST_N(INFO, 2) << "V41_W5Q_VLM_WORKER_PRECOMP_GREEDY_HIT rows="
+                             << fast_greedy_next_tokens.size(0);
+      } else if (auto* vlm_model = dynamic_cast<CausalVLM*>(model_.get())) {
+        fast_greedy_next_tokens = vlm_model->greedy_tokens(
+            model_output.hidden_states, lm_head_selected_token_idxes,
+            selected_hidden_from_lm_head);
+      }
+    }
     if (options_.enable_speculative_decode()) {
-      logits = model_->logits(model_output.hidden_states,
-                              lm_head_selected_token_idxes,
-                              selected_hidden_from_lm_head);
-      if (has_aux_hidden_states) {
-        selected_aux_hidden = select_hidden_rows(model_output.aux_hidden_states,
-                                                 lm_head_selected_token_idxes);
+      if (fast_greedy_next_tokens.defined()) {
+        logits = torch::empty({fast_greedy_next_tokens.size(0), 0},
+                              model_output.hidden_states.options());
+      } else {
+        logits = model_->logits(model_output.hidden_states,
+                                lm_head_selected_token_idxes,
+                                selected_hidden_from_lm_head);
+      }
+      // Wave 5C-FIX1: On prefill (!is_decode && !is_spec_draft), selected_aux_hidden
+      // is unused (line 387 returns full/tail embeddings directly), and under
+      // ZEROCOPY_PREFILL_TAIL aux_hidden_states only holds the last 128 rows so
+      // indexing with full-prompt lm_head_selected_token_idxes would OOB!
+      const bool is_target_prefill =
+          !input.input_params.meta.batch_forward_type.is_decode() &&
+          !is_spec_draft_;
+      static const bool w5r_zcopy_aux = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5R_ZERO_COPY_AUX_HIDDEN");
+        return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+      }();
+      if (has_aux_hidden_states && !is_target_prefill) {
+        if (w5r_zcopy_aux && fast_greedy_next_tokens.defined() &&
+            model_output.precomputed_greedy_tokens.defined() &&
+            input.input_params.meta.batch_forward_type.is_decode() &&
+            lm_head_selected_token_idxes.numel() == model_output.aux_hidden_states.size(0)) {
+          selected_aux_hidden = model_output.aux_hidden_states;
+          LOG_FIRST_N(INFO, 2) << "V41_W5R_ZERO_COPY_AUX_HIDDEN_HIT rows="
+                               << selected_aux_hidden.size(0);
+        } else {
+          selected_aux_hidden = select_hidden_rows(model_output.aux_hidden_states,
+                                                   lm_head_selected_token_idxes);
+        }
       } else if (selected_hidden_from_lm_head.defined()) {
         selected_hidden_for_target_cache = selected_hidden_from_lm_head;
       } else if (!input.input_params.meta.batch_forward_type.is_decode() &&
-                 !is_spec_draft_) {
+                 !is_spec_draft_ && !has_aux_hidden_states) {
         selected_hidden_for_target_cache = select_hidden_rows(
-            has_aux_hidden_states ? model_output.aux_hidden_states
-                                  : model_output.hidden_states,
-            lm_head_selected_token_idxes);
+            model_output.hidden_states, lm_head_selected_token_idxes);
       }
+    } else if (fast_greedy_next_tokens.defined()) {
+      logits = torch::empty({fast_greedy_next_tokens.size(0), 0},
+                            model_output.hidden_states.options());
     } else {
       logits = model_->logits(model_output.hidden_states,
                               lm_head_selected_token_idxes);
@@ -346,7 +409,11 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   ForwardOutput output;
   if (sampling_params.selected_token_idxes.defined()) {
     if (!input.skip_sampling_for_logits_only) {
-      output.sample_output = sampler_->forward(logits, sampling_params);
+      if (fast_greedy_next_tokens.defined()) {
+        output.sample_output.next_tokens = std::move(fast_greedy_next_tokens);
+      } else {
+        output.sample_output = sampler_->forward(logits, sampling_params);
+      }
       synchronize_sampled_tokens_for_schedule_overlap(
           output.sample_output.next_tokens, sampling_params);
       output.filter_bitmask_applied_to_logits =

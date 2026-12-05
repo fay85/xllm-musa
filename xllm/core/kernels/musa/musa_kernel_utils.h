@@ -16,7 +16,6 @@ limitations under the License.
 #pragma once
 
 #include <c10/core/DeviceGuard.h>
-#include <c10/cuda/CUDAStream.h>
 #include <c10/util/BFloat16.h>
 
 #include <type_traits>
@@ -33,7 +32,7 @@ inline musaStream_t current_musa_stream(const c10::Device& device) {
   // worker2 reference select their current execution stream through the CUDA
   // compatibility API; using c10::musa here can select a different native
   // stream and race those producers/consumers.
-  return c10::cuda::getCurrentCUDAStream(device.index());
+  return c10::musa::getCurrentMUSAStream(device.index()).stream();
 }
 
 inline void check_musa_kernel_launch(const char* operation) {

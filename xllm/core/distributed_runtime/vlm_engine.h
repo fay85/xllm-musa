@@ -105,6 +105,9 @@ class VLMEngine : public Engine {
 
   bool unlink_p2p(const std::vector<std::string>& remote_addrs) override;
 
+  bool start_profile() override;
+  bool stop_profile() override;
+
  private:
   friend class VLMEngineCacheTestPeer;
 

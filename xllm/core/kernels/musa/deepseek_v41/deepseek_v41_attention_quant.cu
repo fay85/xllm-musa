@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
@@ -128,6 +129,188 @@ __global__ void attention_fp4_quant_kernel(const c10::BFloat16* input,
   }
 }
 
+// XLLM_DSV41_ATTN_QUANT_V2: absent/1 = the Round 45 multi-group geometry
+// (default); "0" = the original warp-per-group kernel, bit for bit.
+bool attention_quant_v2_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DSV41_ATTN_QUANT_V2");
+    if (env == nullptr) return true;
+    return !(env[0] == '0' && env[1] == '\0');
+  }();
+  return enabled;
+}
+
+// Round 45 (geometry/ILP refactor of the fused rope + FP4 QDQ): one warp
+// covers a span of 32 * ElemsPerLane consecutive elements -- several
+// quantization groups at once -- always inside a single head_dim row, so
+// the rope token is warp-uniform (one positions load per warp instead of
+// one gather per rotary pair), each rotary pair lives inside one lane's
+// registers, and every lane keeps ElemsPerLane / 2 independent table
+// gathers in flight (memory-level parallelism the warp-per-group geometry
+// cannot expose).  The group max is a register fmaxf chain plus a sub-warp
+// butterfly over the group's lanes; fmaxf is order-independent for the
+// non-negative magnitudes (and drops NaNs identically in both reduction
+// trees), so the reduction matches the full-warp butterfly bit for bit.
+// Every value-producing chain -- the rope expressions, the BF16 boundary
+// round-trip, the E4M3 / power-of-two scale extraction, fp4_round_even and
+// fp4_decode -- is copied verbatim from attention_fp4_quant_kernel, so the
+// outputs are bit-identical by construction.  Only reachable from the rope
+// entry (packed == nullptr and scale_codes == nullptr there).
+template <bool E4m3Scale, int32_t ElemsPerLane, int32_t GroupSize>
+__global__ void attention_fp4_rope_quant_v2_kernel(
+    const c10::BFloat16* __restrict__ input,
+    c10::BFloat16* __restrict__ output,
+    const int64_t* __restrict__ positions,
+    const float* __restrict__ table,
+    int64_t rows,
+    int32_t chunks_per_row,
+    int64_t heads,
+    int64_t head_dim,
+    int64_t rope_dim) {
+  static_assert(ElemsPerLane == 4 || ElemsPerLane == 2, "span is 128 or 64");
+  static_assert(GroupSize % ElemsPerLane == 0, "groups never straddle lanes");
+  constexpr int32_t kSpan = 32 * ElemsPerLane;
+  constexpr int32_t kLanesPerGroup = GroupSize / ElemsPerLane;
+  const int32_t lane = threadIdx.x;
+  const int64_t chunk = static_cast<int64_t>(blockIdx.x) * 4 + threadIdx.y;
+  if (chunk >= static_cast<int64_t>(chunks_per_row) * rows) {
+    return;
+  }
+  const int64_t row = chunk / chunks_per_row;
+  const int32_t chunk_in_row = static_cast<int32_t>(chunk % chunks_per_row);
+  const int64_t token = row / heads;
+  const int64_t span_base = row * head_dim + chunk_in_row * kSpan;
+  const int64_t column_base = chunk_in_row * kSpan + lane * ElemsPerLane;
+  // One warp-uniform positions load replaces one gather per rotary pair.
+  const int64_t frequency_base = positions[token] * rope_dim;
+  c10::BFloat16 elems[ElemsPerLane];
+  if constexpr (ElemsPerLane == 4) {
+    const uint2 vector = *reinterpret_cast<const uint2*>(
+        input + span_base + lane * ElemsPerLane);
+    memcpy(elems, &vector, sizeof(vector));
+  } else {
+    const uint32_t vector = *reinterpret_cast<const uint32_t*>(
+        input + span_base + lane * ElemsPerLane);
+    memcpy(elems, &vector, sizeof(vector));
+  }
+  float loaded[ElemsPerLane];
+  float values[ElemsPerLane];
+#pragma unroll
+  for (int32_t i = 0; i < ElemsPerLane; ++i) {
+    loaded[i] = static_cast<float>(elems[i]);
+    values[i] = loaded[i];
+  }
+  // Rotary pairs are aligned to even columns (head_dim and rope_dim are
+  // even) and column_base is even, so both members of every pair sit in
+  // this lane's registers.  One cos/sin gather pair serves both members
+  // (half the baseline's gather count); the arithmetic is the exact fmaf
+  // contraction the baseline kernel compiles to (probe-verified: fmaf with
+  // the second product rounded first), keeping the rope chain bit-identical
+  // to attention_fp4_quant_kernel.
+  const int64_t rope_start = head_dim - rope_dim;
+#pragma unroll
+  for (int32_t p = 0; p < ElemsPerLane / 2; ++p) {
+    const int32_t i = 2 * p;
+    const int64_t column0 = column_base + i;
+    if (column0 >= rope_start) {
+      const int64_t pair = (column0 - head_dim + rope_dim) / 2;
+      const int64_t frequency = frequency_base + pair;
+      const float cosine = table[frequency];
+      const float sine = table[frequency + rope_dim / 2];
+      const float real = loaded[i];
+      const float imaginary = loaded[i + 1];
+      values[i] = static_cast<float>(static_cast<c10::BFloat16>(
+          fmaf(real, cosine, -(imaginary * sine))));
+      values[i + 1] = static_cast<float>(static_cast<c10::BFloat16>(
+          fmaf(imaginary, cosine, real * sine)));
+    }
+  }
+  float maximum = fabsf(values[0]);
+#pragma unroll
+  for (int32_t i = 1; i < ElemsPerLane; ++i) {
+    maximum = fmaxf(maximum, fabsf(values[i]));
+  }
+#pragma unroll
+  for (int32_t delta = kLanesPerGroup / 2; delta > 0; delta /= 2) {
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
+  }
+  float scale;
+  if constexpr (E4m3Scale) {
+    const float raw_scale =
+        fminf(fmaxf(maximum, 6.0f * 0x1p-9f) * (1.0f / 6.0f), 448.0f);
+    const c10::Float8_e4m3fn rounded(raw_scale);
+    scale = static_cast<float>(rounded);
+  } else {
+    const float raw_scale = fmaxf(maximum, 6.0f * 0x1p-126f) * (1.0f / 6.0f);
+    const uint32_t bits = __float_as_uint(raw_scale);
+    const int32_t exponent = static_cast<int32_t>((bits >> 23) & 255u) - 127 +
+                             ((bits & 0x7fffffu) != 0);
+    scale = ldexpf(1.0f, exponent);
+  }
+  c10::BFloat16 out_elems[ElemsPerLane];
+#pragma unroll
+  for (int32_t i = 0; i < ElemsPerLane; ++i) {
+    const uint8_t code = fp4_round_even(values[i], scale);
+    out_elems[i] = static_cast<c10::BFloat16>(fp4_decode(code) * scale);
+  }
+  if constexpr (ElemsPerLane == 4) {
+    uint2 vector;
+    memcpy(&vector, out_elems, sizeof(vector));
+    *reinterpret_cast<uint2*>(output + span_base + lane * ElemsPerLane) =
+        vector;
+  } else {
+    uint32_t vector;
+    memcpy(&vector, out_elems, sizeof(vector));
+    *reinterpret_cast<uint32_t*>(output + span_base + lane * ElemsPerLane) =
+        vector;
+  }
+}
+
+// Round 45 host dispatch for the multi-group rope QDQ geometry.
+template <bool E4m3Scale>
+void launch_attention_fp4_rope_quant_v2(const torch::Tensor& input,
+                                        const torch::Tensor& output,
+                                        const torch::Tensor& token_positions,
+                                        const torch::Tensor& table,
+                                        int64_t heads, int64_t head_dim,
+                                        int32_t group_size, int64_t rows,
+                                        int32_t chunks_per_row) {
+  const int64_t total_chunks = rows * chunks_per_row;
+  const dim3 grid(static_cast<uint32_t>((total_chunks + 3) / 4));
+  const dim3 block(32, 4);
+  const auto stream = current_musa_stream(input.device());
+  const c10::BFloat16* in = input.data_ptr<c10::BFloat16>();
+  c10::BFloat16* out = output.data_ptr<c10::BFloat16>();
+  const int64_t* pos = token_positions.data_ptr<int64_t>();
+  const float* tab = table.data_ptr<float>();
+  const int64_t rope_dim = table.size(1);
+  if (head_dim % 128 == 0) {
+    if (group_size == 32) {
+      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 4, 32>
+          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
+                                       chunks_per_row, heads, head_dim,
+                                       rope_dim);
+    } else {
+      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 4, 16>
+          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
+                                       chunks_per_row, heads, head_dim,
+                                       rope_dim);
+    }
+  } else {
+    if (group_size == 32) {
+      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 2, 32>
+          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
+                                       chunks_per_row, heads, head_dim,
+                                       rope_dim);
+    } else {
+      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 2, 16>
+          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
+                                       chunks_per_row, heads, head_dim,
+                                       rope_dim);
+    }
+  }
+}
+
 }  // namespace
 
 // Produce QDQ BF16 values plus exact original packed bytes and scale bytes.
@@ -215,10 +398,29 @@ torch::Tensor deepseek_v41_rope_fp4_quant(const torch::Tensor& input,
   const int64_t heads = input.dim() == 3 ? input.size(1) : 1;
   const dim3 grid(static_cast<uint32_t>((group_count + 3) / 4));
   const dim3 block(32, 4);
-  if (e4m3_scale) {
+  // Round 45: multi-group geometry when a 128/64-element span divides the
+  // last dim and both tensors stay 8B aligned; everything else (including
+  // env = 0) takes the original warp-per-group kernel, bit for bit.
+  const int64_t last_dim = input.size(-1);
+  const int64_t span =
+      last_dim % 128 == 0 ? 128 : (last_dim % 64 == 0 ? 64 : 0);
+  if (attention_quant_v2_enabled() && span != 0 &&
+      (reinterpret_cast<uintptr_t>(input.data_ptr()) & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(output.data_ptr()) & 7) == 0) {
+    if (e4m3_scale) {
+      launch_attention_fp4_rope_quant_v2<true>(
+          input, output, token_positions, table, heads, last_dim,
+          static_cast<int32_t>(group_size), input.numel() / last_dim,
+          static_cast<int32_t>(last_dim / span));
+    } else {
+      launch_attention_fp4_rope_quant_v2<false>(
+          input, output, token_positions, table, heads, last_dim,
+          static_cast<int32_t>(group_size), input.numel() / last_dim,
+          static_cast<int32_t>(last_dim / span));
+    }
+  } else if (e4m3_scale) {
     attention_fp4_quant_kernel<true, true>
-        <<<grid, block, 0, current_musa_stream(input.device())>>>(
-            input.data_ptr<c10::BFloat16>(),
+        <<<grid, block, 0, current_musa_stream(input.device())>>>(             input.data_ptr<c10::BFloat16>(),
             output.data_ptr<c10::BFloat16>(),
             nullptr,
             nullptr,

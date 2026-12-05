@@ -1173,4 +1173,26 @@ bool VLMEngine::unlink_p2p(const std::vector<std::string>& remote_addrs) {
   return true;
 }
 
+bool VLMEngine::start_profile() {
+  LOG(INFO) << "VLM starting profiler on " << worker_clients_num_ << " worker(s).";
+  if (worker_clients_.empty()) return false;
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+  for (auto& worker : worker_clients_) futures.push_back(worker->start_profile_async());
+  auto results = folly::collectAll(futures).get();
+  for (const auto& r : results) if (!r.value()) return false;
+  return true;
+}
+
+bool VLMEngine::stop_profile() {
+  LOG(INFO) << "VLM stopping profiler on " << worker_clients_num_ << " worker(s).";
+  if (worker_clients_.empty()) return false;
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+  for (auto& worker : worker_clients_) futures.push_back(worker->stop_profile_async());
+  auto results = folly::collectAll(futures).get();
+  for (const auto& r : results) if (!r.value()) return false;
+  return true;
+}
+
 }  // namespace xllm

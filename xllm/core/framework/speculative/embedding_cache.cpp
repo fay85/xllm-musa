@@ -229,19 +229,19 @@ void EmbeddingCache::write_target_context(
       state.replay_embeddings = clone_contiguous_detached_tensor(
           accepted_embeddings.select(/*dim=*/0, i).narrow(0, 0, accepted_len));
       state.embedding = state.replay_embeddings.select(0, last_idx);
+      if (last_idx > 0) {
+        state.prev_token_id = static_cast<int32_t>(accepted_tokens_data[row_offset + last_idx - 1]);
+        state.prev_embedding = state.replay_embeddings.select(0, last_idx - 1);
+      }
+    } else if (last_idx > 0) {
+      state.prev_token_id = static_cast<int32_t>(accepted_tokens_data[row_offset + last_idx - 1]);
+      torch::Tensor pair_emb = clone_contiguous_detached_tensor(
+          accepted_embeddings.select(/*dim=*/0, i).narrow(0, last_idx - 1, 2));
+      state.prev_embedding = pair_emb.select(0, 0);
+      state.embedding = pair_emb.select(0, 1);
     } else {
       state.embedding = clone_contiguous_detached_tensor(
           accepted_embeddings.select(/*dim=*/0, i).select(/*dim=*/0, last_idx));
-    }
-    if (last_idx > 0) {
-      const int64_t prev_token =
-          accepted_tokens_data[row_offset + last_idx - 1];
-      state.prev_token_id = static_cast<int32_t>(prev_token);
-      state.prev_embedding =
-          retain_replay_span_
-              ? state.replay_embeddings.select(0, last_idx - 1)
-              : clone_contiguous_detached_tensor(
-                    accepted_embeddings.select(0, i).select(0, last_idx - 1));
     }
 
     DecodeState& tail = mutable_tail(ids[i]);

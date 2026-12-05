@@ -20,6 +20,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <utility>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_hash.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -94,13 +96,28 @@ class DeepseekV41EngramHash final {
     write(slots, map(tokens).to(torch::kInt32));
   }
 
+  void restore_history_fast_i32(const torch::Tensor& pairs_i32) {
+    CHECK(history_.defined());
+    CHECK_EQ(pairs_i32.dim(), 2);
+    CHECK_EQ(pairs_i32.size(1), 2);
+    CHECK_EQ(pairs_i32.scalar_type(), torch::kInt32);
+    kernel::musa::v13_w5y_engram_restore_history_i32(
+        pairs_i32, token_map_, history_);
+  }
+
   std::pair<torch::Tensor, torch::Tensor> forward(
       const torch::Tensor& input_ids,
       const torch::Tensor& positions,
       const torch::Tensor& swa_table,
       int64_t block_size,
       int64_t start_position,
-      const std::optional<torch::Tensor>& lookback_ids) {
+      const std::optional<torch::Tensor>& lookback_ids,
+      // Round 34: per-chunk slices/scratch threaded through to the AOT
+      // wrapper (no-ops for every existing caller).
+      const std::optional<torch::Tensor>& output_out = std::nullopt,
+      const std::optional<torch::Tensor>& active_out = std::nullopt,
+      const torch::Tensor& slots_scratch = {},
+      const torch::Tensor& mapped_scratch = {}) {
     CHECK(history_.defined());
     check_indices(input_ids);
     check_indices(positions);
@@ -119,6 +136,38 @@ class DeepseekV41EngramHash final {
       CHECK_GT(lookback_ids->size(1), 0);
     }
     torch::DeviceGuard guard(token_map_.device());
+    static const bool fast_engram_hash =
+        util::get_bool_env("XLLM_DSV41_FAST_ENGRAM_HASH", true);
+    static const bool w5r_fast_engram_i32 =
+        util::get_bool_env("XLLM_DSV41_W5R_FAST_DECODE_ENGRAM_HASH", true);
+    if (w5r_fast_engram_i32 && input_ids.numel() > 0 && input_ids.numel() <= 96 &&
+        !output_out.has_value()) {
+      LOG_FIRST_N(INFO, 2) << "V41_W5R_FAST_DECODE_ENGRAM_HASH_ACTIVE n=" << input_ids.numel()
+                           << " has_lb=" << (lookback_ids.has_value() ? 1 : 0);
+      return kernel::musa::v13_w5r_engram_hash_small_i32(
+          input_ids, positions, swa_table, history_,
+          token_map_, multipliers_, primes_, offsets_,
+          pad_id_, block_size, start_position, lookback_ids);
+    }
+    static const bool fast_engram_hash_small =
+        util::get_bool_env("XLLM_DSV41_FAST_ENGRAM_HASH_SMALL", false);
+    if (fast_engram_hash && (input_ids.numel() > 512 ||
+        (fast_engram_hash_small && input_ids.numel() > 0 && !output_out.has_value()))) {
+      LOG_FIRST_N(INFO, 2)
+          << "V41_P3_FAST_ENGRAM_HASH_ACTIVE n=" << input_ids.numel();
+      return kernel::musa::v13_paged_engram_hash(input_ids,
+                                                 positions,
+                                                 swa_table,
+                                                 history_,
+                                                 token_map_,
+                                                 multipliers_,
+                                                 primes_,
+                                                 offsets_,
+                                                 pad_id_,
+                                                 block_size,
+                                                 start_position,
+                                                 lookback_ids);
+    }
     if (!aot_directory_.empty()) {
       return kernel::musa::deepseek_v41_paged_engram_hash(input_ids,
                                                           positions,
@@ -132,7 +181,11 @@ class DeepseekV41EngramHash final {
                                                           block_size,
                                                           start_position,
                                                           lookback_ids,
-                                                          aot_directory_);
+                                                          aot_directory_,
+                                                          output_out,
+                                                          active_out,
+                                                          slots_scratch,
+                                                          mapped_scratch);
     }
     const int64_t count = input_ids.size(0);
     const int64_t layers = multipliers_.size(0);
@@ -193,6 +246,8 @@ class DeepseekV41EngramHash final {
           compressed.to(torch::kInt32));
     return {output, dead.logical_not()};
   }
+
+  bool aot_active() const { return !aot_directory_.empty(); }
 
   const torch::Tensor& history() const {
     CHECK(history_.defined());

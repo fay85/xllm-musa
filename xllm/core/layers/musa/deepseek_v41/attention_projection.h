@@ -21,6 +21,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <vector>
 
 #include "core/kernels/musa/deepseek_v4_dsa_rope.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/feed_forward.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
@@ -108,11 +109,305 @@ class DeepseekV41AttentionProjection final {
           torch::cat({weights_[0], weights_[3]}, 0).contiguous(),
           original_fp8_activation_);
     }
+    prequant_directory_ = prequant_directory;
+    fp8_scales_orig_ = fp8_scales;
+    if (fp8_scales.size() > 5 && fp8_scales[5].defined()) {
+      // P5: Build 8-group 128-block FP8 wo_a for Prefill MATE grouped GEMM,
+      // and materialize BF16 weights_[5] for small-M decode compatibility.
+      const int64_t g_n = output_rank_;
+      const int64_t g_k = heads_ * head_dim_ / groups_;
+      if (kernel::musa::deepseek_v41_dense_mate_available(prequant_directory) &&
+          g_n % 128 == 0 && g_k % 128 == 0) {
+        std::vector<torch::Tensor> ws, ss;
+        ws.reserve(groups_);
+        ss.reserve(groups_);
+        bool ok = true;
+        for (int64_t g = 0; g < groups_; ++g) {
+          auto req = kernel::musa::deepseek_v41_dense_mate_requantize(
+              weights_[5].narrow(0, g * g_n, g_n).contiguous(),
+              fp8_scales[5].narrow(0, g * (g_n / 32), g_n / 32).contiguous());
+          if (!req.has_value()) {
+            ok = false;
+            break;
+          }
+          ws.emplace_back(std::move(req->first));
+          ss.emplace_back(std::move(req->second));
+        }
+        if (ok) {
+          wo_a_mate_w_ = torch::stack(ws, 0).contiguous();
+          wo_a_mate_s_ = torch::stack(ss, 0).contiguous();
+        }
+      }
+      wo_a_fp8_orig_ = weights_[5];
+      weights_[5] = dequant_block32(weights_[5], fp8_scales[5]);
+    }
     if (verify_skinny_projection && fp8_scales.empty() && !decode_packed_qkv &&
         util::get_bool_env("XLLM_DSV41_VERIFY_QKV_PROJECTION_OVERLAP", false)) {
       verify_kv_overlap_ =
           std::make_unique<DeepseekV41VerifyOverlap>(weights_[0].device());
     }
+    // Wave 5T-5: Auto-init fast TP8 decode path for already-sharded 8-head Draft layers!
+    if (heads_ == 8 && groups_ == 1 && !tp8_decode_ready_) {
+      const auto get_s = [&](size_t idx) -> torch::Tensor {
+        return idx < fp8_scales_orig_.size() ? fp8_scales_orig_[idx] : torch::Tensor{};
+      };
+      const torch::Tensor qa_bf16 = dequant_block32(weights_[0], get_s(0));
+      const torch::Tensor kv_bf16 = dequant_block32(weights_[3], get_s(3));
+      qkv_a_bf16_ = torch::cat({qa_bf16, kv_bf16}, 0).contiguous();
+      q_b_tp8_bf16_ = dequant_block32(weights_[2], get_s(2));
+      wo_a_tp8_bf16_ = weights_[5].contiguous();
+      o_b_tp8_bf16_ = dequant_block32(weights_[6], get_s(6));
+      if (weights_[0].scalar_type() == torch::kFloat8_e4m3fn && get_s(0).defined() &&
+          weights_[3].scalar_type() == torch::kFloat8_e4m3fn && get_s(3).defined() &&
+          weights_[2].scalar_type() == torch::kFloat8_e4m3fn && get_s(2).defined() &&
+          weights_[6].scalar_type() == torch::kFloat8_e4m3fn && get_s(6).defined()) {
+        qkv_a_fp8_ = torch::cat({weights_[0], weights_[3]}, 0).contiguous();
+        qkv_a_scale_ = torch::cat({get_s(0).to(torch::kFloat32), get_s(3).to(torch::kFloat32)}, 0).contiguous();
+        q_b_tp8_fp8_ = weights_[2].contiguous();
+        q_b_tp8_scale_ = get_s(2).to(torch::kFloat32).contiguous();
+        o_b_tp8_fp8_ = weights_[6].contiguous();
+        o_b_tp8_scale_ = get_s(6).to(torch::kFloat32).contiguous();
+        if (wo_a_fp8_orig_.defined() && wo_a_fp8_orig_.scalar_type() == torch::kFloat8_e4m3fn &&
+            get_s(5).defined()) {
+          wo_a_tp8_fp8_ = wo_a_fp8_orig_.contiguous();
+          wo_a_tp8_scale_ = get_s(5).to(torch::kFloat32).contiguous();
+        }
+        wo_a_fp8_orig_ = torch::Tensor{};
+        tp8_fp8_ready_ = true;
+      }
+      tp8_decode_ready_ = true;
+    }
+  }
+
+  static torch::Tensor dequant_block32(const torch::Tensor& w,
+                                       const torch::Tensor& s) {
+    if (w.scalar_type() == torch::kBFloat16) {
+      return w.contiguous();
+    }
+    CHECK(s.defined());
+    const int64_t n = w.size(0);
+    const int64_t k = w.size(1);
+    return (w.to(torch::kFloat32).view({n / 32, 32, k / 32, 32}) *
+            s.view({n / 32, 1, k / 32, 1}))
+        .view({n, k})
+        .to(torch::kBFloat16)
+        .contiguous();
+  }
+
+  // D1: Materialize compact rank-local BF16 TP8-H8 slices (~48 MB/layer,
+  // 1.9 GB total across 40L) for ultra-fast B<=4 decode under replicated_attention.
+  void init_tp8_decode_slice(int64_t rank, int64_t world) {
+    CHECK_EQ(world, 8);
+    CHECK_EQ(heads_, 64);
+    CHECK_EQ(groups_, 8);
+    CHECK_GE(rank, 0);
+    CHECK_LT(rank, world);
+    const auto get_s = [&](size_t idx) -> torch::Tensor {
+      return idx < fp8_scales_orig_.size() ? fp8_scales_orig_[idx] : torch::Tensor{};
+    };
+    const int64_t qb_rows = weights_[2].size(0) / world;   // 4096
+    const int64_t ob_cols = weights_[6].size(1) / world;   // 1024
+    const int64_t woa_rows = weights_[5].size(0) / world;  // 1024
+    const torch::Tensor qa_bf16 = dequant_block32(weights_[0], get_s(0));
+    const torch::Tensor kv_bf16 = dequant_block32(weights_[3], get_s(3));
+    qkv_a_bf16_ = torch::cat({qa_bf16, kv_bf16}, 0).contiguous();
+    const torch::Tensor qb_w = weights_[2].narrow(0, rank * qb_rows, qb_rows).contiguous();
+    const torch::Tensor qb_s = get_s(2).defined()
+        ? get_s(2).narrow(0, rank * (qb_rows / 32), qb_rows / 32).contiguous()
+        : torch::Tensor{};
+    q_b_tp8_bf16_ = dequant_block32(qb_w, qb_s);
+    wo_a_tp8_bf16_ = weights_[5].narrow(0, rank * woa_rows, woa_rows).contiguous();
+    const torch::Tensor ob_w = weights_[6].narrow(1, rank * ob_cols, ob_cols).contiguous();
+    const torch::Tensor ob_s = get_s(6).defined()
+        ? get_s(6).narrow(1, rank * (ob_cols / 32), ob_cols / 32).contiguous()
+        : torch::Tensor{};
+    o_b_tp8_bf16_ = dequant_block32(ob_w, ob_s);
+    // Wave 5B-4: retain compact FP8-E4M3 + block32 FP32 scales for M<=24 skinny GEMV (2x less HBM!).
+    if (weights_[0].scalar_type() == torch::kFloat8_e4m3fn && get_s(0).defined() &&
+        weights_[3].scalar_type() == torch::kFloat8_e4m3fn && get_s(3).defined() &&
+        qb_w.scalar_type() == torch::kFloat8_e4m3fn && qb_s.defined() &&
+        ob_w.scalar_type() == torch::kFloat8_e4m3fn && ob_s.defined()) {
+      qkv_a_fp8_ = torch::cat({weights_[0], weights_[3]}, 0).contiguous();
+      qkv_a_scale_ = torch::cat({get_s(0).to(torch::kFloat32), get_s(3).to(torch::kFloat32)}, 0).contiguous();
+      q_b_tp8_fp8_ = qb_w.contiguous();
+      q_b_tp8_scale_ = qb_s.to(torch::kFloat32).contiguous();
+      o_b_tp8_fp8_ = ob_w.contiguous();
+      o_b_tp8_scale_ = ob_s.to(torch::kFloat32).contiguous();
+      if (wo_a_fp8_orig_.defined() && wo_a_fp8_orig_.scalar_type() == torch::kFloat8_e4m3fn &&
+          get_s(5).defined()) {
+        wo_a_tp8_fp8_ = wo_a_fp8_orig_.narrow(0, rank * woa_rows, woa_rows).contiguous();
+        wo_a_tp8_scale_ = get_s(5).narrow(0, rank * (woa_rows / 32), woa_rows / 32).to(torch::kFloat32).contiguous();
+      }
+      wo_a_fp8_orig_ = torch::Tensor{};
+      tp8_fp8_ready_ = true;
+    }
+    fp8_scales_orig_.clear();
+    tp8_decode_ready_ = true;
+  }
+
+  bool tp8_decode_ready() const { return tp8_decode_ready_; }
+
+  // Wave 5U-3: MP31 Hardware BF16 WMMA skinny GEMM helper (ZERO muBLAS, bit-exact BF16!)
+  torch::Tensor tp8_w5u_wmma_or_bf16(const torch::Tensor& x,
+                                     const torch::Tensor& w_fp8,
+                                     const torch::Tensor& w_scale,
+                                     const torch::Tensor& w_bf16,
+                                     bool enable_fp8,
+                                     bool enable_wmma,
+                                     int64_t split_k) const {
+    static const int64_t w5u_max_rows =
+        util::get_int_env("XLLM_DSV41_W5U_WMMA_ATTN_MAX_ROWS", 8);
+    if (enable_wmma && x.scalar_type() == torch::kBFloat16 &&
+        w_bf16.scalar_type() == torch::kBFloat16 &&
+        x.size(0) > 0 && x.size(0) <= w5u_max_rows &&
+        (w_bf16.size(0) % 16) == 0 && (w_bf16.size(1) % 32) == 0) {
+      LOG_FIRST_N(INFO, 4) << "V41_W5U_WMMA_ATTN_ACTIVE m=" << x.size(0)
+                           << " n=" << w_bf16.size(0) << " k=" << w_bf16.size(1)
+                           << " sk=" << split_k;
+      return kernel::musa::v13_w5u_wmma_bf16_gemm(x, w_bf16, split_k);
+    }
+    return tp8_fp8_tcu_or_bf16(x, w_fp8, w_scale, w_bf16, enable_fp8);
+  }
+
+  // Wave 5T-2: MP31 FP8 TCU split-K dense_block32 (0.5x HBM, ZERO muBLAS!)
+  torch::Tensor tp8_fp8_tcu_or_bf16(const torch::Tensor& x,
+                                    const torch::Tensor& w_fp8,
+                                    const torch::Tensor& w_scale,
+                                    const torch::Tensor& w_bf16,
+                                    bool enable_fp8) const {
+    if (enable_fp8 && tp8_fp8_ready_ && w_fp8.defined() && w_scale.defined() &&
+        !prequant_directory_.empty() && x.scalar_type() == torch::kBFloat16 &&
+        x.size(0) > 0 && x.size(0) <= 512 &&
+        (w_fp8.size(0) % 32) == 0 && (w_fp8.size(1) % 128) == 0 &&
+        (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_fp8.data_ptr()) % 16) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_scale.data_ptr()) % 16) == 0 &&
+        kernel::musa::deepseek_v41_dense_block32_fused_available(prequant_directory_)) {
+      LOG_FIRST_N(INFO, 4) << "V41_W5T_TP8_DENSE_BLOCK32_ACTIVE m=" << x.size(0)
+                           << " n=" << w_fp8.size(0) << " k=" << w_fp8.size(1);
+      return kernel::musa::deepseek_v41_dense_block32(
+          x, w_fp8, w_scale, prequant_directory_);
+    }
+    return torch::linear(x, w_bf16);
+  }
+
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> prepare_tp8_decode(
+      const torch::Tensor& hidden,
+      const torch::Tensor& positions,
+      const torch::Tensor& table) const {
+    CHECK(tp8_decode_ready_);
+    torch::DeviceGuard guard(hidden.device());
+    static const bool skip_qdq =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
+    const bool do_qdq = original_fp8_activation_ && !skip_qdq;
+    torch::Tensor x = hidden.contiguous();
+    if (do_qdq) {
+      x = std::get<0>(kernel::musa::deepseek_v41_block32_qdq(x));
+    }
+    static const bool w5p_gemv =
+        util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
+    const bool use_w5p = w5p_gemv && !do_qdq && x.size(0) > 0 && x.size(0) <= 6 &&
+                         x.scalar_type() == torch::kBFloat16 && (x.size(1) % 8) == 0;
+    static const bool use_fp8_gemv =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_FP8_GEMM", false);
+    static const int64_t w5t_fp8_mask =
+        util::get_int_env("XLLM_DSV41_W5T_TP8_DENSE_BLOCK32", 0);
+    static const int64_t w5u_wmma_mask_p =
+        util::get_int_env("XLLM_DSV41_W5U_WMMA_TP8_ATTN", 0);
+    const bool skinny_fp8 = !use_w5p && use_fp8_gemv && tp8_fp8_ready_ && x.size(0) <= 24;
+    const torch::Tensor qkv = use_w5p
+        ? kernel::musa::v13_w5p_bf16_gemv_f32(x, qkv_a_bf16_)
+        : (skinny_fp8
+               ? kernel::musa::v13_fp8_block32_gemm_bf16(x, qkv_a_fp8_, qkv_a_scale_)
+               : tp8_w5u_wmma_or_bf16(x, qkv_a_fp8_, qkv_a_scale_, qkv_a_bf16_, (w5t_fp8_mask & 1) != 0, !do_qdq && (w5u_wmma_mask_p & 1) != 0, 4).contiguous());
+    // Wave 5F-3: Fused RMSNorm(qr, key)+RoPE(key) and 1-warp in-place RoPE(query)!
+    static const bool fused_decode_rope =
+        util::get_bool_env("XLLM_DSV41_DECODE_FUSED_ROPE", true);
+    if (fused_decode_rope && !do_qdq && table.size(1) <= 64 &&
+        x.scalar_type() == torch::kBFloat16) {
+      auto [qr, kv_out] = kernel::musa::v13_rmsnorm_split2_rope_key(
+          qkv, weights_[1], weights_[4], positions, table, weights_[0].size(0), epsilon_);
+      torch::Tensor query = (use_w5p && (qr.size(1) % 8) == 0
+          ? kernel::musa::v13_w5p_bf16_gemv_f32(qr, q_b_tp8_bf16_)
+          : (skinny_fp8
+                 ? kernel::musa::v13_fp8_block32_gemm_bf16(qr, q_b_tp8_fp8_, q_b_tp8_scale_)
+                 : tp8_w5u_wmma_or_bf16(qr.contiguous(), q_b_tp8_fp8_, q_b_tp8_scale_, q_b_tp8_bf16_, (w5t_fp8_mask & 2) != 0, (w5u_wmma_mask_p & 2) != 0, 0))).contiguous().view({qr.size(0), 8, head_dim_});
+      if (use_w5p) {
+        LOG_FIRST_N(INFO, 2) << "V41_W5P_FAST_GEMV_PREP_ACTIVE rows=" << x.size(0);
+      }
+      kernel::musa::v13_rope_tail64_inplace(query, positions, table, /*inverse=*/false);
+      LOG_FIRST_N(INFO, 2) << "V41_W5F_FUSED_ROPE_PREP_ACTIVE rows=" << x.size(0);
+      return {query, kv_out, qr};
+    }
+    auto [qr, key] = kernel::musa::v13_rmsnorm_split2(
+        qkv, weights_[1], weights_[4], weights_[0].size(0), epsilon_);
+    torch::Tensor qr_act = qr;
+    if (do_qdq) {
+      qr_act = std::get<0>(kernel::musa::deepseek_v41_block32_qdq(qr.contiguous()));
+    }
+    const torch::Tensor query_raw = (skinny_fp8
+        ? kernel::musa::v13_fp8_block32_gemm_bf16(qr_act, q_b_tp8_fp8_, q_b_tp8_scale_)
+        : torch::linear(qr_act, q_b_tp8_bf16_)).view({qr.size(0), 8, head_dim_});
+    if (skinny_fp8) {
+      LOG_FIRST_N(INFO, 2) << "V41_W5B_TP8_FP8_SKINNY_GEMM_ACTIVE rows=" << x.size(0);
+    }
+    const torch::Tensor query = rope(query_raw, positions, table, /*inverse=*/false);
+    const torch::Tensor kv_out =
+        do_qdq ? rope_qdq(key, positions, table, /*inverse=*/false)
+               : rope(key, positions, table, /*inverse=*/false);
+    return {query, kv_out, qr};
+  }
+
+  torch::Tensor project_output_tp8_decode(
+      const torch::Tensor& attention,
+      const torch::Tensor& positions,
+      const torch::Tensor& table) const {
+    CHECK(tp8_decode_ready_);
+    CHECK_EQ(attention.dim(), 3);
+    CHECK_EQ(attention.size(1), 8);
+    CHECK_EQ(attention.size(2), head_dim_);
+    torch::DeviceGuard guard(attention.device());
+    static const bool skip_qdq =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
+    const bool do_qdq = original_fp8_activation_ && !skip_qdq;
+    static const bool fused_decode_rope_out =
+        util::get_bool_env("XLLM_DSV41_DECODE_FUSED_ROPE", true);
+    torch::Tensor val;
+    if (fused_decode_rope_out && !do_qdq && table.size(1) <= 64 &&
+        attention.is_contiguous() && attention.scalar_type() == torch::kBFloat16) {
+      torch::Tensor attn_mut = attention;
+      kernel::musa::v13_rope_tail64_inplace(attn_mut, positions, table, /*inverse=*/true);
+      val = attn_mut.view({attention.size(0), 8 * head_dim_});
+    } else {
+      val = (do_qdq ? rope_qdq(attention, positions, table, /*inverse=*/true)
+                    : rope(attention, positions, table, /*inverse=*/true))
+                .view({attention.size(0), 8 * head_dim_});
+    }
+    static const bool w5p_gemv =
+        util::get_bool_env("XLLM_DSV41_W5P_FAST_GEMV", false);
+    if (w5p_gemv && !do_qdq && val.size(0) > 0 && val.size(0) <= 6 &&
+        val.scalar_type() == torch::kBFloat16 && (val.size(1) % 8) == 0 &&
+        (wo_a_tp8_bf16_.size(0) % 8) == 0) {
+      torch::Tensor low = kernel::musa::v13_w5p_bf16_gemv_f32(val, wo_a_tp8_bf16_);
+      LOG_FIRST_N(INFO, 2) << "V41_W5P_FAST_GEMV_OPROJ_ACTIVE rows=" << val.size(0);
+      return kernel::musa::v13_w5p_bf16_gemv_f32(low, o_b_tp8_bf16_);
+    }
+    static const bool use_fp8_gemv =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_FP8_GEMM", false);
+    static const int64_t w5t_fp8_mask_o =
+        util::get_int_env("XLLM_DSV41_W5T_TP8_DENSE_BLOCK32", 0);
+    static const int64_t w5u_wmma_mask_o =
+        util::get_int_env("XLLM_DSV41_W5U_WMMA_TP8_ATTN", 0);
+    const bool skinny_fp8 = use_fp8_gemv && tp8_fp8_ready_ && val.size(0) <= 24;
+    torch::Tensor low = (skinny_fp8 && wo_a_tp8_fp8_.defined())
+        ? kernel::musa::v13_fp8_block32_gemm_bf16(val, wo_a_tp8_fp8_, wo_a_tp8_scale_)
+        : tp8_w5u_wmma_or_bf16(val.contiguous(), wo_a_tp8_fp8_, wo_a_tp8_scale_, wo_a_tp8_bf16_, (w5t_fp8_mask_o & 4) != 0, !do_qdq && (w5u_wmma_mask_o & 4) != 0, 4);
+    if (do_qdq) {
+      low = std::get<0>(kernel::musa::deepseek_v41_block32_qdq(low.contiguous()));
+    }
+    return skinny_fp8
+        ? kernel::musa::v13_fp8_block32_gemm_bf16(low, o_b_tp8_fp8_, o_b_tp8_scale_)
+        : tp8_w5u_wmma_or_bf16(low.contiguous(), o_b_tp8_fp8_, o_b_tp8_scale_, o_b_tp8_bf16_, (w5t_fp8_mask_o & 8) != 0, !do_qdq && (w5u_wmma_mask_o & 8) != 0, 0);
   }
 
   std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> prepare(
@@ -124,7 +419,7 @@ class DeepseekV41AttentionProjection final {
     check_rotary(positions, table, hidden.size(0));
     torch::DeviceGuard guard(hidden.device());
     if (static_verify && verify_kv_overlap_ != nullptr && hidden.size(0) > 1 &&
-        hidden.size(0) <= 96 && verify_kv_overlap_->can_fork()) {
+        hidden.size(0) <= 384 && verify_kv_overlap_->can_fork()) {
       torch::Tensor key = verify_kv_overlap_->launch(hidden, [&]() {
         return prepare_context_kv(hidden, positions, table);
       });
@@ -135,12 +430,27 @@ class DeepseekV41AttentionProjection final {
           << hidden.size(0);
       return {query, key, qr};
     }
+    static const bool skip_qdq_draft =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
+    static const bool fused_rope_draft =
+        util::get_bool_env("XLLM_DSV41_DECODE_FUSED_ROPE", true);
+    if (fused_rope_draft && skip_qdq_draft && packed_qkv_ != nullptr &&
+        hidden.size(0) <= 24 && table.size(1) <= 64 &&
+        hidden.scalar_type() == torch::kBFloat16) {
+      const torch::Tensor packed = packed_qkv_->forward(hidden).contiguous();
+      auto [qr, kv_out] = kernel::musa::v13_rmsnorm_split2_rope_key(
+          packed, weights_[1], weights_[4], positions, table, weights_[0].size(0), epsilon_);
+      torch::Tensor q_raw =
+          q_b_.forward(qr).contiguous().view({qr.size(0), heads_, head_dim_});
+      kernel::musa::v13_rope_tail64_inplace(q_raw, positions, table, /*inverse=*/false);
+      return {q_raw, kv_out, qr};
+    }
     torch::Tensor qr;
     torch::Tensor key;
-    if (packed_qkv_ != nullptr && hidden.size(0) == 1) {
-      const torch::Tensor packed = packed_qkv_->forward(hidden);
-      qr = norm(packed.narrow(1, 0, weights_[0].size(0)), weights_[1]);
-      key = norm(packed.narrow(1, weights_[0].size(0), head_dim_), weights_[4]);
+    if (packed_qkv_ != nullptr && hidden.size(0) <= 24) {
+      const torch::Tensor packed = packed_qkv_->forward(hidden).contiguous();
+      std::tie(qr, key) = kernel::musa::v13_rmsnorm_split2(
+          packed, weights_[1], weights_[4], weights_[0].size(0), epsilon_);
     } else {
       qr = norm(q_a_.forward(hidden), weights_[1]);
       key = norm(kv_.forward(hidden), weights_[4]);
@@ -167,6 +477,20 @@ class DeepseekV41AttentionProjection final {
     return {project_query(qr, positions, table), qr};
   }
 
+  torch::Tensor prepare_qa_local(const torch::Tensor& hidden) const {
+    check_hidden(hidden);
+    torch::DeviceGuard guard(hidden.device());
+    return norm(q_a_.forward(hidden), weights_[1]);
+  }
+
+  torch::Tensor project_query_from_qa(const torch::Tensor& qr,
+                                      const torch::Tensor& positions,
+                                      const torch::Tensor& table) const {
+    check_rotary(positions, table, qr.size(0));
+    torch::DeviceGuard guard(qr.device());
+    return project_query(qr, positions, table);
+  }
+
   torch::Tensor prepare_context_kv(const torch::Tensor& hidden,
                                    const torch::Tensor& positions,
                                    const torch::Tensor& table) const {
@@ -191,9 +515,74 @@ class DeepseekV41AttentionProjection final {
     if (attention.size(0) == 0) {
       return torch::empty({0, weights_[0].size(1)}, attention.options());
     }
+    static const bool fused_out_proj_fp8 =
+        util::get_bool_env("XLLM_DSV41_FUSED_OUT_PROJ_FP8", false);
+    if (fused_out_proj_fp8 && attention.size(0) > 48 &&
+        attention.size(0) <= kDeepseekV41PrefillMaxRows && groups_ == 8 &&
+        heads_ == 64 && head_dim_ == 512 && output_rank_ == 1024 &&
+        table.size(1) == 64 && wo_a_mate_w_.defined() && o_b_.mate_fp8_ready() &&
+        attention.is_contiguous() && positions.is_contiguous() &&
+        table.is_contiguous()) {
+      auto [q_fp8, q_scale] =
+          kernel::musa::v13_out_rope_transpose_quant128_fp8(
+              attention, positions, table, original_fp8_activation_);
+      const torch::Tensor low_grouped =
+          kernel::musa::deepseek_v41_dense_mate_grouped_prequant_fp8(
+              q_fp8, q_scale, wo_a_mate_w_, wo_a_mate_s_, groups_,
+              attention.size(0));
+      auto [ob_fp8, ob_scale] =
+          kernel::musa::v13_transpose_quant128_fp8(low_grouped);
+      LOG_FIRST_N(INFO, 2)
+          << "V41_W4B_FUSED_OUT_PROJ_FP8_ACTIVE rows=" << attention.size(0)
+          << " qdq=" << original_fp8_activation_;
+      return o_b_.forward_prequant_fp8(ob_fp8, ob_scale);
+    }
+    static const bool out_rope_transpose =
+        util::get_bool_env("XLLM_DSV41_PREFILL_OUT_ROPE_TRANSPOSE", true);
+    if (out_rope_transpose && original_fp8_activation_ &&
+        attention.size(0) > 512 && attention.size(0) <= kDeepseekV41PrefillMaxRows &&
+        groups_ == 8 && heads_ == 64 && head_dim_ == 512 &&
+        output_rank_ == 1024 && table.size(1) == 64 &&
+        !util::get_bool_env("XLLM_DSV41_WOA_MATE_FP8", false) &&
+        util::get_bool_env("XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK", true) &&
+        attention.is_contiguous() && positions.is_contiguous() &&
+        table.is_contiguous()) {
+      const torch::Tensor grouped_input =
+          kernel::musa::deepseek_v41_output_rope_qdq_transpose_bf16(
+              attention, positions, table);
+      const torch::Tensor grouped_weight =
+          weights_[5].view({groups_, output_rank_, heads_ * head_dim_ / groups_});
+      torch::Tensor low_grouped =
+          torch::bmm(grouped_input, grouped_weight.transpose(1, 2));
+      static const bool fused_ob_quant =
+          util::get_bool_env("XLLM_DSV41_FUSED_OB_TRANSPOSE_QUANT", true);
+      if (fused_ob_quant && o_b_.mate_fp8_ready() && low_grouped.is_contiguous()) {
+        auto [ob_fp8, ob_scale] =
+            kernel::musa::v13_transpose_quant128_fp8(low_grouped);
+        LOG_FIRST_N(INFO, 2)
+            << "V41_W43_OUT_ROPE_TRANSPOSE_BMM_ACTIVE rows=" << attention.size(0);
+        return o_b_.forward_prequant_fp8(ob_fp8, ob_scale);
+      }
+      return o_b_.forward(
+          low_grouped.transpose(0, 1)
+              .reshape({attention.size(0), groups_ * output_rank_}));
+    }
+    static const bool inplace_out_rope =
+        util::get_bool_env("XLLM_DSV41_PREFILL_OUTPUT_ROPE_INPLACE", true);
+    torch::Tensor rotated_attn;
+    if (inplace_out_rope && original_fp8_activation_ &&
+        attention.size(0) > 48 && attention.size(0) <= kDeepseekV41PrefillMaxRows &&
+        heads_ == 64 && head_dim_ == 512 && table.size(1) == 64 &&
+        attention.is_contiguous() && positions.is_contiguous() &&
+        table.is_contiguous()) {
+      rotated_attn = attention;
+      kernel::musa::deepseek_v41_rope_table_qdq_inplace(
+          rotated_attn, positions, table, /*inverse=*/true);
+    } else {
+      rotated_attn = rope_qdq(attention, positions, table, /*inverse=*/true);
+    }
     const torch::Tensor value =
-        rope_qdq(attention, positions, table, /*inverse=*/true)
-            .view({attention.size(0), groups_, heads_ * head_dim_ / groups_});
+        rotated_attn.view({attention.size(0), groups_, heads_ * head_dim_ / groups_});
     const torch::Tensor grouped_weight =
         weights_[5].view({groups_, output_rank_, heads_ * head_dim_ / groups_});
     torch::Tensor low;
@@ -210,10 +599,33 @@ class DeepseekV41AttentionProjection final {
                 .view({value.size(0), 1, output_rank_});
       LOG_FIRST_N(INFO, 4) << "V41_VERIFY_WOA_Q6_NO_REPACK backend=linear rows="
                            << value.size(0);
+    } else if (value.size(0) > 48 && groups_ == 8 && wo_a_mate_w_.defined() &&
+               util::get_bool_env("XLLM_DSV41_WOA_MATE_FP8", false)) {
+      low = kernel::musa::deepseek_v41_dense_mate_grouped_fp8(
+                value.transpose(0, 1).contiguous(),
+                wo_a_mate_w_,
+                wo_a_mate_s_,
+                prequant_directory_)
+                .transpose(0, 1)
+                .contiguous();
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_WOA_MATE_FP8 rows=" << value.size(0)
+                           << " groups=" << groups_;
     } else if (value.size(0) > 1 && groups_ > 1 &&
                util::get_bool_env("XLLM_DSV41_VERIFY_WOA_Q6_NO_REPACK", true)) {
-      low = torch::bmm(value.transpose(0, 1), grouped_weight.transpose(1, 2))
-                .transpose(0, 1);
+      static const bool fused_ob_quant =
+          util::get_bool_env("XLLM_DSV41_FUSED_OB_TRANSPOSE_QUANT", true);
+      torch::Tensor low_grouped =
+          torch::bmm(value.transpose(0, 1), grouped_weight.transpose(1, 2));
+      if (fused_ob_quant && value.size(0) > 48 && groups_ == 8 &&
+          output_rank_ == 1024 && o_b_.mate_fp8_ready() &&
+          low_grouped.is_contiguous()) {
+        auto [ob_fp8, ob_scale] =
+            kernel::musa::v13_transpose_quant128_fp8(low_grouped);
+        LOG_FIRST_N(INFO, 2)
+            << "V41_W42_FUSED_OB_QUANT_ACTIVE rows=" << value.size(0);
+        return o_b_.forward_prequant_fp8(ob_fp8, ob_scale);
+      }
+      low = low_grouped.transpose(0, 1);
       LOG_FIRST_N(INFO, 4) << "V41_VERIFY_WOA_Q6_NO_REPACK backend=bmm rows="
                            << value.size(0) << " groups=" << groups_;
     } else {
@@ -256,7 +668,8 @@ class DeepseekV41AttentionProjection final {
       CHECK(weight.defined());
       CHECK_EQ(weight.device(), weights[0].device());
       const bool fp8 = !fp8_scales.empty() &&
-                       (index == 0 || index == 2 || index == 3 || index == 6);
+                       (index == 0 || index == 2 || index == 3 || index == 6 ||
+                        (index == 5 && fp8_scales[5].defined()));
       CHECK_EQ(weight.scalar_type(),
                fp8 ? torch::kFloat8_e4m3fn : torch::kBFloat16);
       CHECK(fp8_scales.empty() || fp8_scales[index].defined() == fp8);
@@ -320,7 +733,7 @@ class DeepseekV41AttentionProjection final {
     static const bool decode_rope_qdq =
         util::get_bool_env("XLLM_DSV41_DECODE_ROPE_QDQ", true);
     const bool use_fused =
-        (decode_rope_qdq && input.size(0) >= 6 && input.size(0) <= 96) ||
+        (decode_rope_qdq && input.size(0) >= 6 && input.size(0) <= 384) ||
         (prefill_rope_qdq && input.size(0) > 96 &&
          input.size(0) <= kDeepseekV41PrefillMaxRows);
     if (!use_fused || !original_fp8_activation_ ||
@@ -343,7 +756,7 @@ class DeepseekV41AttentionProjection final {
     if (input.size(0) == 0) {
       return input.clone();
     }
-    const bool direct = (direct_rope_table_ && input.size(0) <= 96) ||
+    const bool direct = (direct_rope_table_ && input.size(0) <= 384) ||
                         (prefill_direct_rope_table_ && input.size(0) <= kDeepseekV41PrefillMaxRows);
     if (direct && input.is_contiguous() && positions.is_contiguous() &&
         table.is_contiguous()) {
@@ -394,6 +807,21 @@ class DeepseekV41AttentionProjection final {
   bool direct_rope_table_ = false;
   bool prefill_direct_rope_table_ = false;
   bool prefill_sliced_rope_ = false;
+  std::string prequant_directory_;
+  std::vector<torch::Tensor> fp8_scales_orig_;
+  torch::Tensor wo_a_mate_w_;
+  torch::Tensor wo_a_mate_s_;
+  bool tp8_decode_ready_ = false;
+  torch::Tensor qkv_a_bf16_;
+  torch::Tensor q_b_tp8_bf16_;
+  torch::Tensor wo_a_tp8_bf16_;
+  torch::Tensor o_b_tp8_bf16_;
+  bool tp8_fp8_ready_ = false;
+  torch::Tensor wo_a_fp8_orig_;
+  torch::Tensor qkv_a_fp8_, qkv_a_scale_;
+  torch::Tensor q_b_tp8_fp8_, q_b_tp8_scale_;
+  torch::Tensor wo_a_tp8_fp8_, wo_a_tp8_scale_;
+  torch::Tensor o_b_tp8_fp8_, o_b_tp8_scale_;
 };
 
 }  // namespace xllm::layer

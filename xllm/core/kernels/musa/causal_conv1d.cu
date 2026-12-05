@@ -23,6 +23,7 @@ limitations under the License.
 #include <c10/util/Half.h>
 #include <torch/all.h>
 
+#include <new>
 #include <cub/block/block_load.cuh>
 #include <cub/block/block_store.cuh>
 

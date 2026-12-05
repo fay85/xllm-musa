@@ -36,6 +36,11 @@ class CausalVLM : public CausalLM {
   virtual torch::Tensor get_input_embeddings(
       const torch::Tensor& input_ids,
       const ModelInputParams& input_params) = 0;
+  virtual torch::Tensor greedy_tokens(const torch::Tensor& hidden_states,
+                                      const torch::Tensor& selected_idxes,
+                                      torch::Tensor& out_hidden) {
+    return torch::Tensor();
+  }
 };
 
 template <typename Model>

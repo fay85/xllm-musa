@@ -18,8 +18,10 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <vector>
 
 #include "core/common/constants.h"
@@ -229,24 +231,70 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
   // resize_pil_bicubic always returns as uint8); pinning the dtype keeps the
   // uint8 block from being implicitly promoted if a caller ever passes a
   // non-uint8 `img`.
-  auto canvas = torch::full(
-      {channels, best_height, best_width},
-      127.0,
-      torch::TensorOptions().dtype(torch::kUInt8).device(img.device()));
+  // Wave 5C-OPT7: Single-pass 256-entry BF16 LUT direct patchify (replaces 6 float32/permute passes!).
   const int64_t top = (best_height - fit_h) / 2;
   const int64_t left = (best_width - fit_w) / 2;
-  canvas.index_put_({torch::indexing::Slice(),
-                     torch::indexing::Slice(top, top + fit_h),
-                     torch::indexing::Slice(left, left + fit_w)},
-                    resized);
-
-  auto x = canvas / 255.0;
-  x = (x - 0.5) / 0.5;
-  x = x.to(torch::kBFloat16);
-  pixel_values = x.reshape({channels, n_vit_h, p, n_vit_w, p})
-                     .permute({1, 3, 0, 2, 4})
-                     .reshape({n_vit_h * n_vit_w, channels, p, p})
-                     .contiguous();
+  if (resized.device().is_cpu() && resized.scalar_type() == torch::kUInt8) {
+    static const std::array<c10::BFloat16, 256> kNormLut = []() {
+      std::array<c10::BFloat16, 256> lut{};
+      auto t = torch::arange(256, torch::kFloat32);
+      t = ((t / 255.0) - 0.5) / 0.5;
+      t = t.to(torch::kBFloat16).contiguous();
+      const auto* ptr = t.data_ptr<c10::BFloat16>();
+      for (int i = 0; i < 256; ++i) lut[i] = ptr[i];
+      return lut;
+    }();
+    const torch::Tensor r_c = resized.contiguous();
+    const uint8_t* src = r_c.data_ptr<uint8_t>();
+    pixel_values = torch::empty(
+        {n_vit_h * n_vit_w, channels, p, p},
+        torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCPU));
+    c10::BFloat16* dst = pixel_values.data_ptr<c10::BFloat16>();
+    const c10::BFloat16 pad_val = kNormLut[127];
+    const int64_t patch_elems = channels * p * p;
+    const int64_t c_stride_dst = p * p;
+    const int64_t src_hw = fit_h * fit_w;
+    for (int64_t py = 0; py < n_vit_h; ++py) {
+      const int64_t y0 = py * p;
+      for (int64_t px = 0; px < n_vit_w; ++px) {
+        const int64_t x0 = px * p;
+        c10::BFloat16* patch_dst = dst + (py * n_vit_w + px) * patch_elems;
+        for (int64_t c = 0; c < channels; ++c) {
+          const uint8_t* src_c = src + c * src_hw;
+          c10::BFloat16* dst_c = patch_dst + c * c_stride_dst;
+          for (int64_t dy = 0; dy < p; ++dy) {
+            const int64_t sy = y0 + dy - top;
+            c10::BFloat16* dst_row = dst_c + dy * p;
+            if (sy < 0 || sy >= fit_h) {
+              for (int64_t dx = 0; dx < p; ++dx) dst_row[dx] = pad_val;
+            } else {
+              const uint8_t* src_row = src_c + sy * fit_w;
+              for (int64_t dx = 0; dx < p; ++dx) {
+                const int64_t sx = x0 + dx - left;
+                dst_row[dx] = (sx >= 0 && sx < fit_w) ? kNormLut[src_row[sx]] : pad_val;
+              }
+            }
+          }
+        }
+      }
+    }
+  } else {
+    auto canvas = torch::full(
+        {channels, best_height, best_width},
+        127.0,
+        torch::TensorOptions().dtype(torch::kUInt8).device(img.device()));
+    canvas.index_put_({torch::indexing::Slice(),
+                       torch::indexing::Slice(top, top + fit_h),
+                       torch::indexing::Slice(left, left + fit_w)},
+                      resized);
+    auto x = canvas / 255.0;
+    x = (x - 0.5) / 0.5;
+    x = x.to(torch::kBFloat16);
+    pixel_values = x.reshape({channels, n_vit_h, p, n_vit_w, p})
+                       .permute({1, 3, 0, 2, 4})
+                       .reshape({n_vit_h * n_vit_w, channels, p, p})
+                       .contiguous();
+  }
   grid = torch::tensor({n_vit_h, n_vit_w}, torch::dtype(torch::kInt64))
              .reshape({1, 2});
 }
@@ -255,7 +303,7 @@ bool DeepseekV41ImageProcessor::process(
     const std::vector<torch::Tensor>& images,
     std::vector<MMDataItem>& output_items) const {
   output_items.clear();
-  output_items.reserve(images.size());
+  const size_t n = images.size();
   for (const auto& image : images) {
     if (image.dim() != 3 || image.size(0) != channels_) {
       const int64_t got_channels = image.dim() == 3 ? image.size(0) : -1;
@@ -268,12 +316,34 @@ bool DeepseekV41ImageProcessor::process(
                  << "got " << image.size(1) << "x" << image.size(2);
       return false;
     }
-    torch::Tensor pixel_values;
-    torch::Tensor grid;
-    process_image(image, pixel_values, grid);
+  }
+  if (n <= 1) {
+    output_items.reserve(n);
+    for (const auto& image : images) {
+      torch::Tensor pixel_values, grid;
+      process_image(image, pixel_values, grid);
+      output_items.emplace_back(
+          MMType::IMAGE,
+          MMDict{{"pixel_values", pixel_values}, {"image_grid_thw", grid}});
+    }
+    return true;
+  }
+  std::vector<torch::Tensor> pvs(n), grids(n);
+  std::vector<std::future<void>> futs;
+  futs.reserve(n - 1);
+  for (size_t i = 1; i < n; ++i) {
+    futs.push_back(std::async(std::launch::async, [&, i]() {
+      process_image(images[i], pvs[i], grids[i]);
+    }));
+  }
+  process_image(images[0], pvs[0], grids[0]);
+  for (auto& f : futs) f.get();
+  output_items.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
     output_items.emplace_back(
         MMType::IMAGE,
-        MMDict{{"pixel_values", pixel_values}, {"image_grid_thw", grid}});
+        MMDict{{"pixel_values", std::move(pvs[i])},
+               {"image_grid_thw", std::move(grids[i])}});
   }
   return true;
 }

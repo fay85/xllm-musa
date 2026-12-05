@@ -8,6 +8,8 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch/utils.h>
 
 #include <cmath>
+#include <optional>
+#include <utility>
 
 #include "core/kernels/musa/musa_ops_api.h"
 
@@ -37,6 +39,44 @@ inline torch::Tensor deepseek_v41_rms_norm(const torch::Tensor& input,
   }
   kernel::musa::rms_norm(output, flat, weight, epsilon);
   return output.reshape(input.sizes());
+}
+
+// Wave 5E-4 (Claude R31): fused post-attention RMSNorm + static-scale FP8 pack epilogue!
+inline std::pair<torch::Tensor, std::optional<torch::Tensor>>
+deepseek_v41_rms_norm_fp8_static(const torch::Tensor& input,
+                                 const torch::Tensor& weight,
+                                 double epsilon,
+                                 double fp8_scale) {
+  CHECK(input.defined() && weight.defined());
+  CHECK(input.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(input.device(), weight.device());
+  CHECK_EQ(input.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(weight.scalar_type(), torch::kBFloat16);
+  CHECK_GE(input.dim(), 2);
+  CHECK_EQ(weight.dim(), 1);
+  CHECK_EQ(input.size(-1), weight.numel());
+  CHECK(input.is_contiguous() && weight.is_contiguous());
+  CHECK(std::isfinite(epsilon) && epsilon > 0.0);
+  CHECK(fp8_scale > 0.0 && std::isfinite(fp8_scale));
+  torch::DeviceGuard guard(input.device());
+  const torch::Tensor flat = input.reshape({-1, input.size(-1)});
+  torch::Tensor output = torch::empty_like(flat);
+  if (flat.size(0) == 0) {
+    return {output.reshape(input.sizes()), std::nullopt};
+  }
+  const int64_t hidden = flat.size(1);
+  const bool fused = flat.dim() == 2 && flat.size(0) > 0 && (hidden % 8) == 0 &&
+                     hidden <= 32768 &&
+                     !(flat.size(0) <= 16 && (hidden == 1024 || hidden == 2048));
+  if (!fused) {
+    kernel::musa::rms_norm(output, flat, weight, epsilon);
+    return {output.reshape(input.sizes()), std::nullopt};
+  }
+  torch::Tensor fp8 =
+      torch::empty(flat.sizes(), flat.options().dtype(torch::kUInt8));
+  kernel::musa::rms_norm_quant_fp8_static(
+      output, fp8, flat, weight, epsilon, fp8_scale);
+  return {output.reshape(input.sizes()), fp8};
 }
 
 }  // namespace xllm::layer

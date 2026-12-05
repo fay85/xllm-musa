@@ -12,6 +12,7 @@ SPDX-License-Identifier: Apache-2.0
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
+#include "core/util/env_var.h"
 
 namespace xllm::layer {
 
@@ -61,6 +62,22 @@ class DeepseekV41W4A8Experts final {
                         const torch::Tensor& route_weights,
                         bool output_bf16 = false) const {
     const DeepseekV41ProfileRange range("V41/MoE/W4A8_routed");
+    static const bool fast_int4_decode =
+        util::get_bool_env("XLLM_DSV41_DECODE_W4A8_FAST_INT4", false);
+    static const int64_t fast_int4_max_rows =
+        util::get_int_env("XLLM_DSV41_DECODE_W4A8_FAST_INT4_MAX_ROWS", 8);
+    if (fast_int4_decode && input.size(0) > 0 &&
+        input.size(0) <= fast_int4_max_rows &&
+        input.scalar_type() == torch::kBFloat16 &&
+        gate_up_.size(0) <= 64 && ids.size(1) <= 8 &&
+        (input.size(1) % 128) == 0 && ((gate_up_.size(1) / 2) % 128) == 0) {
+      LOG_FIRST_N(INFO, 2) << "V41_W5K_FAST_INT4_DECODE_ACTIVE rows=" << input.size(0)
+                           << " bf16=" << output_bf16;
+      return kernel::musa::deepseek_v41_w4a8_decode_fast_int4(
+          input, ids, route_weights, gate_up_, gate_up_scale_,
+          down_, down_scale_, first_expert_,
+          gate_up_input_scale_, down_input_scale_, limit_, output_bf16);
+    }
     auto dispatched =
         kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
                                                  ids.contiguous(),
@@ -74,6 +91,42 @@ class DeepseekV41W4A8Experts final {
                        (prefill_valid_prefix_swiglu_ && input.size(0) > 8),
                    prefill_parallel_swiglu_ && input.size(0) > 8,
                    output_bf16);
+  }
+
+  std::tuple<torch::Tensor, torch::Tensor, int64_t> forward_raw(
+      const torch::Tensor& input,
+      const torch::Tensor& ids) const {
+    const DeepseekV41ProfileRange range("V41/MoE/W4A8_routed_raw");
+    auto [d_in, d_scale, d_counts, d_rr] =
+        kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
+                                                 ids.contiguous(),
+                                                 first_expert_,
+                                                 gate_up_.size(0),
+                                                 gate_up_input_scale_);
+    const torch::Tensor down = project_dispatched(
+        d_in, d_scale, d_counts,
+        (valid_prefix_swiglu_ && input.size(0) <= 512) ||
+            (prefill_valid_prefix_swiglu_ && input.size(0) > 8),
+        prefill_parallel_swiglu_ && input.size(0) > 8);
+    return {down, d_rr, first_expert_};
+  }
+
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>
+  forward_packed_fp8_raw(const torch::Tensor& packed_global,
+                         int64_t hidden,
+                         int64_t topk) const {
+    const DeepseekV41ProfileRange range("V41/MoE/W4A8_packed_fp8_raw");
+    auto [dispatched, route_weights, ids] =
+        kernel::musa::deepseek_v41_w4a8_dispatch_packed_fp8(
+            packed_global.contiguous(), hidden, topk,
+            first_expert_, gate_up_.size(0), gate_up_input_scale_);
+    const auto& [d_in, d_scale, d_counts, d_rr] = dispatched;
+    const torch::Tensor down = project_dispatched(
+        d_in, d_scale, d_counts,
+        (valid_prefix_swiglu_ && packed_global.size(0) <= 512) ||
+            (prefill_valid_prefix_swiglu_ && packed_global.size(0) > 8),
+        prefill_parallel_swiglu_ && packed_global.size(0) > 8);
+    return {down, d_rr, route_weights, ids, first_expert_};
   }
 
   torch::Tensor forward_packed_fp8(const torch::Tensor& packed_global,
@@ -99,11 +152,153 @@ class DeepseekV41W4A8Experts final {
                    output_bf16);
   }
 
+  void set_buddy_prefill(torch::Tensor gate_up,
+                         torch::Tensor gate_up_scale,
+                         torch::Tensor down,
+                         torch::Tensor down_scale,
+                         int64_t buddy_first_expert,
+                         int64_t buddy_parity) {
+    buddy_gate_up_ = std::move(gate_up);
+    buddy_gate_up_scale_ = std::move(gate_up_scale);
+    buddy_down_ = std::move(down);
+    buddy_down_scale_ = std::move(down_scale);
+    buddy_first_expert_ = buddy_first_expert;
+    buddy_parity_ = buddy_parity;
+    has_buddy_ = true;
+  }
+
+  // W4.3: Allocate unified [local_experts + hot_slots, ...] contiguous storage
+  // AT CONSTRUCTION TIME (before MUSA decode graph capture!) and re-bind
+  // gate_up_/down_ to contiguous .narrow(0, 0, local) views so decode is untouched
+  // while prefill runs ONE single-pass m256 ragged GEMM over local + cached hot experts.
+  void init_hot_slots(int64_t hot_slots) {
+    CHECK_GT(hot_slots, 0);
+    const int64_t local = gate_up_.size(0);
+    torch::DeviceGuard guard(gate_up_.device());
+    unified_gate_up_ = torch::empty(
+        {local + hot_slots, gate_up_.size(1), gate_up_.size(2)},
+        gate_up_.options());
+    unified_gate_up_.narrow(0, 0, local).copy_(gate_up_);
+    gate_up_ = unified_gate_up_.narrow(0, 0, local);
+
+    unified_gate_up_scale_ = torch::empty(
+        {local + hot_slots, gate_up_scale_.size(1), gate_up_scale_.size(2)},
+        gate_up_scale_.options());
+    unified_gate_up_scale_.narrow(0, 0, local).copy_(gate_up_scale_);
+    gate_up_scale_ = unified_gate_up_scale_.narrow(0, 0, local);
+
+    unified_down_ = torch::empty(
+        {local + hot_slots, down_.size(1), down_.size(2)}, down_.options());
+    unified_down_.narrow(0, 0, local).copy_(down_);
+    down_ = unified_down_.narrow(0, 0, local);
+
+    unified_down_scale_ = torch::empty(
+        {local + hot_slots, down_scale_.size(1), down_scale_.size(2)},
+        down_scale_.options());
+    unified_down_scale_.narrow(0, 0, local).copy_(down_scale_);
+    down_scale_ = unified_down_scale_.narrow(0, 0, local);
+    hot_slots_ = hot_slots;
+  }
+
+  bool has_hot_slots() const { return hot_slots_ > 0; }
+  int64_t hot_slots() const { return hot_slots_; }
+  torch::Tensor& unified_gate_up() { return unified_gate_up_; }
+  torch::Tensor& unified_gate_up_scale() { return unified_gate_up_scale_; }
+  torch::Tensor& unified_down() { return unified_down_; }
+  torch::Tensor& unified_down_scale() { return unified_down_scale_; }
+
+  const torch::Tensor& gate_up() const { return gate_up_; }
+  const torch::Tensor& gate_up_scale() const { return gate_up_scale_; }
+  const torch::Tensor& down() const { return down_; }
+  const torch::Tensor& down_scale() const { return down_scale_; }
+  int64_t first_expert() const { return first_expert_; }
+  int64_t local_expert_count() const { return gate_up_.size(0); }
+  bool has_buddy() const { return has_buddy_; }
+  double gate_up_input_scale() const { return gate_up_input_scale_; }
+  double down_input_scale() const { return down_input_scale_; }
+  double limit() const { return limit_; }
+
+  torch::Tensor forward_ragged_unified(const torch::Tensor& input,
+                                       const torch::Tensor& ids,
+                                       const torch::Tensor& route_weights,
+                                       const torch::Tensor& expert_map,
+                                       int64_t active_experts,
+                                       int64_t token_rem,
+                                       const std::string& directory,
+                                       bool output_bf16,
+                                       int64_t known_total) const {
+    return kernel::musa::deepseek_v41_prefill_ragged_experts_unified(
+        input.contiguous(),
+        ids.contiguous(),
+        route_weights.contiguous(),
+        unified_gate_up_.narrow(0, 0, active_experts),
+        unified_gate_up_scale_.narrow(0, 0, active_experts),
+        unified_down_.narrow(0, 0, active_experts),
+        unified_down_scale_.narrow(0, 0, active_experts),
+        expert_map,
+        token_rem,
+        /*alignment=*/256,
+        gate_up_input_scale_,
+        down_input_scale_,
+        limit_,
+        directory,
+        output_bf16,
+        known_total);
+  }
+
+  torch::Tensor forward_ragged_masked(const torch::Tensor& input,
+                                      const torch::Tensor& ids,
+                                      const torch::Tensor& route_weights,
+                                      const std::string& directory,
+                                      bool output_bf16,
+                                      uint64_t skip_mask,
+                                      int64_t known_total = -1) const {
+    return kernel::musa::deepseek_v41_prefill_ragged_experts_masked(
+        input.contiguous(),
+        ids.contiguous(),
+        route_weights.contiguous(),
+        gate_up_,
+        gate_up_scale_,
+        down_,
+        down_scale_,
+        first_expert_,
+        gate_up_input_scale_,
+        down_input_scale_,
+        limit_,
+        directory,
+        output_bf16,
+        skip_mask,
+        known_total);
+  }
+
   torch::Tensor forward_ragged(const torch::Tensor& input,
                                const torch::Tensor& ids,
                                const torch::Tensor& route_weights,
                                const std::string& directory,
-                               bool output_bf16 = false) const {
+                               bool output_bf16 = false,
+                               bool allow_buddy = false) const {
+    if (allow_buddy && has_buddy_) {
+      LOG_FIRST_N(INFO, 2)
+          << "V41_PREFILL_BUDDY_EXPERTS_ACTIVE buddy_first=" << buddy_first_expert_
+          << " count=" << buddy_gate_up_.size(0)
+          << " parity=" << buddy_parity_
+          << " rows=" << input.size(0);
+      return kernel::musa::deepseek_v41_prefill_ragged_experts(
+          input.contiguous(),
+          ids.contiguous(),
+          route_weights.contiguous(),
+          buddy_gate_up_,
+          buddy_gate_up_scale_,
+          buddy_down_,
+          buddy_down_scale_,
+          buddy_first_expert_,
+          gate_up_input_scale_,
+          down_input_scale_,
+          limit_,
+          directory,
+          output_bf16,
+          buddy_parity_);
+    }
     return kernel::musa::deepseek_v41_prefill_ragged_experts(
         input.contiguous(),
         ids.contiguous(),
@@ -117,7 +312,8 @@ class DeepseekV41W4A8Experts final {
         down_input_scale_,
         limit_,
         directory,
-        output_bf16);
+        output_bf16,
+        -1);
   }
 
   torch::Tensor forward_compact(const torch::Tensor& input,
@@ -222,6 +418,18 @@ class DeepseekV41W4A8Experts final {
   // The dispatcher enforces input <= 512 before selecting this kernel.
   bool prefill_valid_prefix_swiglu_ = false;
   bool prefill_parallel_swiglu_ = false;
+  bool has_buddy_ = false;
+  torch::Tensor buddy_gate_up_;
+  torch::Tensor buddy_gate_up_scale_;
+  torch::Tensor buddy_down_;
+  torch::Tensor buddy_down_scale_;
+  int64_t buddy_first_expert_ = 0;
+  int64_t buddy_parity_ = -1;
+  int64_t hot_slots_ = 0;
+  torch::Tensor unified_gate_up_;
+  torch::Tensor unified_gate_up_scale_;
+  torch::Tensor unified_down_;
+  torch::Tensor unified_down_scale_;
 };
 
 }  // namespace xllm::layer

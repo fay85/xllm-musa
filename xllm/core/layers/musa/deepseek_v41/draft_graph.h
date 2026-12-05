@@ -6,6 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <c10/core/StreamGuard.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
+#include <torch_musa/csrc/core/MUSACachingAllocator.h>
 
 #include <cstdint>
 #include <functional>
@@ -51,7 +52,7 @@ class DeepseekV41DraftGraph final {
 
   bool has_captured(const torch::Tensor& tokens,
                     const torch::Tensor& table) const {
-    const Key key{table.size(0), tokens.numel(), bucket_table_cols(table.size(1))};
+    const Key key{table.size(0), tokens.numel(), bucket_table_cols(table.size(1)), 0};
     const auto it = entries_.find(key);
     return it != entries_.end() && it->second->graph != nullptr;
   }
@@ -96,9 +97,10 @@ class DeepseekV41DraftGraph final {
                     const torch::Tensor& table,
                     const std::vector<int64_t>& previous_contexts,
                     bool replay_graph,
-                    const Forward& forward) {
+                    const Forward& forward,
+                    int64_t variant = 0) {
     Entry& entry =
-        prepare_entry(tokens, positions, caches, table, previous_contexts);
+        prepare_entry(tokens, positions, caches, table, previous_contexts, variant);
     if (!replay_graph) {
       return forward(entry.input);
     }
@@ -133,17 +135,18 @@ class DeepseekV41DraftGraph final {
     std::unique_ptr<MusaGraphHandle> graph;
   };
   // {num_reqs, total_tokens, bucketed_table_cols}
-  using Key = std::tuple<int64_t, int64_t, int64_t>;
+  using Key = std::tuple<int64_t, int64_t, int64_t, int64_t>;
 
   Entry& prepare_entry(const torch::Tensor& tokens,
                        const torch::Tensor& positions,
                        const std::vector<torch::Tensor>& caches,
                        const torch::Tensor& table,
-                       const std::vector<int64_t>& previous_contexts) {
+                       const std::vector<int64_t>& previous_contexts,
+                       int64_t variant = 0) {
     const int64_t num_reqs = static_cast<int64_t>(previous_contexts.size());
     CHECK_GT(num_reqs, 0);
     CHECK_GT(tokens.numel(), 0);
-    CHECK_LE(tokens.numel(), 96);
+    CHECK_LE(tokens.numel(), 384);
     CHECK_EQ(tokens.numel() % num_reqs, 0);
     CHECK_LE(tokens.numel() / num_reqs, 6);
     CHECK_EQ(positions.numel(), tokens.numel());
@@ -154,7 +157,7 @@ class DeepseekV41DraftGraph final {
       CHECK_GE(c, 0);
     }
     const int64_t bucket_cols = bucket_table_cols(table.size(1));
-    const Key key{num_reqs, tokens.numel(), bucket_cols};
+    const Key key{num_reqs, tokens.numel(), bucket_cols, variant};
     auto it = entries_.find(key);
     if (it == entries_.end()) {
       auto entry = std::make_unique<Entry>();
@@ -187,7 +190,7 @@ class DeepseekV41DraftGraph final {
       entry.input.previous_context.fill_(previous_contexts[0]);
     } else {
       entry.input.previous_context.copy_(
-          torch::tensor(previous_contexts, torch::kInt64), /*non_blocking=*/true);
+          torch::tensor(previous_contexts, torch::kInt64), /*non_blocking=*/false);
     }
     return entry;
   }
@@ -206,6 +209,7 @@ class DeepseekV41DraftGraph final {
     const auto& capture_stream = capture_stream_.value();
     original.synchronize();
     capture_stream.synchronize();
+    c10::musa::MUSACachingAllocator::emptyCache();
     {
       c10::StreamGuard guard(capture_stream.unwrap());
       for (int32_t iteration = 0; iteration < 2; ++iteration) {

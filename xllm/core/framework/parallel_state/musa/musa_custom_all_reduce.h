@@ -64,6 +64,60 @@ class MusaCustomAllReduce {
       torch::Tensor& input,
       const std::optional<torch::Tensor>& output = std::nullopt);
 
+  std::optional<std::pair<torch::Tensor, torch::Tensor>> allreduce_mhc_post_norm(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& opt_addend,
+      const torch::Tensor& residual,
+      const torch::Tensor& h_post,
+      const torch::Tensor& h_comb,
+      const std::optional<torch::Tensor>& h_pre,
+      const std::optional<torch::Tensor>& norm_w,
+      double eps);
+
+  std::optional<std::pair<torch::Tensor, torch::Tensor>> reduce_scatter_add_mhc_post_norm(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& opt_local_addend,
+      const torch::Tensor& residual,
+      const torch::Tensor& h_post,
+      const torch::Tensor& h_comb,
+      const std::optional<torch::Tensor>& h_pre,
+      const std::optional<torch::Tensor>& norm_w,
+      double eps);
+
+  bool allgather_argmax(
+      torch::Tensor& packed_in,
+      torch::Tensor& prev_out,
+      torch::Tensor& tokens_out,
+      int64_t step_col);
+
+  std::optional<std::pair<torch::Tensor, torch::Tensor>> w4a8_combine_ar_mhc(
+      const torch::Tensor& expert_output,
+      const torch::Tensor& expert_ids,
+      const torch::Tensor& route_rows,
+      const torch::Tensor& route_weights,
+      int64_t first_expert,
+      const std::optional<torch::Tensor>& opt_addend,
+      const torch::Tensor& residual,
+      const torch::Tensor& h_post,
+      const torch::Tensor& h_comb,
+      const std::optional<torch::Tensor>& h_pre,
+      const std::optional<torch::Tensor>& norm_w,
+      double eps);
+
+  std::optional<std::pair<torch::Tensor, torch::Tensor>> w4a8_combine_rs_mhc(
+      const torch::Tensor& expert_output,
+      const torch::Tensor& expert_ids,
+      const torch::Tensor& route_rows,
+      const torch::Tensor& route_weights,
+      int64_t first_expert,
+      const std::optional<torch::Tensor>& opt_local_addend,
+      const torch::Tensor& residual,
+      const torch::Tensor& h_post,
+      const torch::Tensor& h_comb,
+      const std::optional<torch::Tensor>& h_pre,
+      const std::optional<torch::Tensor>& norm_w,
+      double eps);
+
   void finalize_graph_buffers();
   void long_prefill_host_barrier();
   friend void finalize_musa_custom_allreduce_graphs();
@@ -121,6 +175,65 @@ std::optional<torch::Tensor> musa_reduce_scatter_custom(
     ProcessGroup* process_group,
     torch::Tensor& input,
     const std::optional<torch::Tensor>& output = std::nullopt);
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>> musa_allreduce_mhc_post_norm_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& opt_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps);
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>> musa_reduce_scatter_add_mhc_post_norm_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& opt_local_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps);
+
+bool musa_allgather_argmax_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& packed_in,
+    torch::Tensor& prev_out,
+    torch::Tensor& tokens_out,
+    int64_t step_col);
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>> musa_w4a8_combine_ar_mhc_custom(
+    ProcessGroup* process_group,
+    const torch::Tensor& expert_output,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& route_rows,
+    const torch::Tensor& route_weights,
+    int64_t first_expert,
+    const std::optional<torch::Tensor>& opt_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps);
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>> musa_w4a8_combine_rs_mhc_custom(
+    ProcessGroup* process_group,
+    const torch::Tensor& expert_output,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& route_rows,
+    const torch::Tensor& route_weights,
+    int64_t first_expert,
+    const std::optional<torch::Tensor>& opt_local_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps);
 
 std::vector<c10::DeviceIndex> musa_custom_allreduce_devices();
 
