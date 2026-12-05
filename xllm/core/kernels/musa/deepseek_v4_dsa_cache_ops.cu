@@ -4709,8 +4709,14 @@ deepseek_v4_hc_pre_metadata(const torch::Tensor& mixes,
     return std::make_tuple(pre, post, comb);
   }
   static const bool warp_metadata =
-      util::get_bool_env("XLLM_DSV41_HC_METADATA_WARP", false);
-  if (warp_metadata && hc_mult == 4 && num_tokens <= 6) {
+      // R61: default ON at every token count. The warp kernel preserves
+      // the block kernel's row/column addition order (bit-identical: r61
+      // probe battery FMA ladder / sigmoid midpoints / denormals / ties,
+      // 0 fails at n=1..2000) and drops ~42 CTA barriers across the 20
+      // sinkhorn iterations (~1us each on MUSA) - 3.7x faster per probe.
+      // =0 restores the block kernel bit-for-bit.
+      util::get_bool_env("XLLM_DSV41_HC_METADATA_WARP", true);
+  if (warp_metadata && hc_mult == 4) {
     hc_metadata_warp_kernel<<<dim3(static_cast<uint32_t>(num_tokens)),
                               dim3(32),
                               0,
