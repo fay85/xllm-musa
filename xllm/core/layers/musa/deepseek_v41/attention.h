@@ -1401,6 +1401,8 @@ class DeepseekV41Attention final {
     }
     std::optional<torch::Tensor> compressed;
     std::optional<torch::Tensor> picks;
+    // Round 73: pad width carried next to the (possibly unpadded) picks.
+    int64_t pick_padding = 0;
     if (config_.mode != DeepseekV41AttentionMode::SWA) {
       CHECK_EQ(shared.source_layer, config_.source_layer);
       CHECK_EQ(shared.ratio, config_.ratio);
@@ -1531,10 +1533,32 @@ class DeepseekV41Attention final {
       const int64_t padding = config_.index_topk - shared.topk.size(1);
       CHECK_GE(padding, 0);
       // Fixed pick width matches the Python reduction even for zero capacity.
-      picks = torch::cat(
-          {shared.topk,
-           torch::full({hidden.size(0), padding}, -1, shared.topk.options())},
-          -1);
+      // Round 73 (XLLM_DSV41_PICKS_PADDING_FUSED): for the eager
+      // multi-request decode shapes (>1 row per request, once per request
+      // per layer — 320 calls/step at C8 verify) hand the UNPADDED topk
+      // plus the pad width to the paged reader instead of building the -1
+      // pad tensor with full/fill_/cat per call: the fused picks kernel
+      // writes the pad columns itself (its tail fill covers
+      // [window + columns, output_width) with -1), so the picks output is
+      // byte-identical for any pad width. The paged side re-materializes
+      // the padded tensor with the exact expression below for every
+      // non-verify consumer. q == 1 keeps the aten chain (its
+      // bounded-replay consumer is not pad-width aware); static decode and
+      // partitioned calls keep it as well. =0 restores the aten chain
+      // everywhere.
+      static const bool picks_padding_fused = util::get_bool_env(
+          "XLLM_DSV41_PICKS_PADDING_FUSED", true);
+      if (picks_padding_fused && !static_decode && prefill_query_offset < 0 &&
+          hidden.size(0) > 1) {
+        picks = shared.topk;
+        pick_padding = padding;
+      } else {
+        picks = torch::cat(
+            {shared.topk,
+             torch::full({hidden.size(0), padding}, -1,
+                         shared.topk.options())},
+            -1);
+      }
     }
     const torch::Tensor attention =
         DeepseekV41PagedAttention(cache.swa,
@@ -1557,7 +1581,8 @@ class DeepseekV41Attention final {
                 positions,
                 shared.swa_replay_start,
                 /*static_verify=*/shared.decode_capacity > 0,
-                prefill_query_offset);
+                prefill_query_offset,
+                pick_padding);
     return attention;
   }
 
