@@ -1,6 +1,6 @@
 # DSV4.1-Flash S1 优化分支：性能 / 运行环境 / 复现命令（2026-12-03）
 
-> 分支：`perf/dsv41-flash-s1-20261203`（fay85/xllm-musa，base = v24 stock `9896b301` + 34 个实测验证 commits，HEAD = `51f044fa`（含 R65 merge））
+> 分支：`perf/dsv41-flash-s1-20261203`（fay85/xllm-musa，base = v24 stock `9896b301` + 34 个实测验证 commits，HEAD = `51f044fa`（含 R65 merge））；**GSM8K-1319 全量复验 @ `821ebe74` 认证态：strict 1276/1319 = 96.74%（R23 协议复刻，2026-12-06 R69，sj1，errors=0，+0.15pp 噪声带内）——30 perf commits 栈全量精度认证通过**
 > 口径：**单机单并发（S1 C1）**，random-32000 输入 / 1 输出 token
 > 客户端：`sglang.bench_serving`（与 5-suite SLA 报告同款协议）
 
@@ -196,4 +196,4 @@ docker exec -d dsv41_sla_client bash -c "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 2. **HF_HUB_OFFLINE=1 必设**（sj 段无外网）；客户端必须 `/opt/venv/bin/python`。
 3. `--max_cache_size=1825361100` 是**字节**（1.70GB KV 池，SWA 地板 1.03GB）；`max_memory_utilization` 是 no-op。
 4. **R46（`2cb83550`）起并发守卫链默认 ON（=0 逃生口保留）**：多并发只需调高 `max_seqs_per_batch`/`max_concurrent_requests`，无需再设 4 守卫 env；守卫显式关闭 + max_seqs>1 会在启动期以可读错误 fail-fast（非运行中崩溃）。C32 实测参考 `logs/sla_c32_sj9/C32_RESULTS.md`（32k/1 mean 13896.4ms）；5-guard/R46 判决：C1 TPOT 70.07→31.61ms（2.22×）、C8 吞吐 ×4.88。单请求冒烟栈保持 `max_seqs_per_batch=1`（与 OFF 基线兼容，不起动期校验）。
-5. 精度回归门：GSM8K 18 题（Janet-ducks 单题 + 全套）；R23 全量认证在案（96.59% strict）。
+5. 精度回归门：GSM8K 18 题（Janet-ducks 单题 + 全套）；R23 全量认证在案（96.59% strict）；**R69 全量复验 @ 821ebe74 认证态在案（2026-12-06，sj1/3.3.10，R23 原版协议复刻：官方 xllm-bench eval_gsm8k.py + C16/max-tokens 2048/temp 0 + sanity 16/16 满分门；strict 1276/1319 = 96.74%、flexible 96.82%、errors=0、1319/1319 完整、prompt_tokens 与 R23 逐位一致；逐题 flips 6 劣/8 优（净 +2，单题方差形态）、wall 9393s vs R23 28764s = 3.06× 吞吐；机器差异 sj10/5.1.0→sj1/3.3.10 如实记录；工件 sj1 logs/r69_gsm8k_v1/ + logs/r23_baseline/，驱动 scripts_5g/289）**。
