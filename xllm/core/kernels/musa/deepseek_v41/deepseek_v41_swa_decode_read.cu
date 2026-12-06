@@ -417,6 +417,44 @@ __global__ void swa_prefill_sparse_picks_kernel(
   }
 }
 
+// Round 71: base-scalar variant of the sparse picks kernel. positions[row]
+// is derived as base + row in registers, reproducing the
+// torch::arange(queries) + base tensor the caller previously materialized;
+// every other line is copied verbatim from the kernel above.
+template <typename Pick>
+__global__ void swa_prefill_sparse_picks_base_kernel(
+    int64_t base,
+    const Pick* __restrict__ compressed,
+    int32_t* __restrict__ output,
+    int64_t floor,
+    int64_t previous,
+    int32_t window,
+    int32_t columns,
+    int32_t compressed_start,
+    int32_t compressed_rows,
+    int32_t output_width) {
+  const int32_t row = blockIdx.x;
+  const int64_t position = base + static_cast<int64_t>(row);
+  const int64_t first = position - window + 1;
+  for (int32_t col = threadIdx.x; col < output_width; col += blockDim.x) {
+    int32_t selected = -1;
+    if (col < window) {
+      const int64_t desired = first + col;
+      const int64_t slot = desired - previous + window;
+      if (desired >= floor && slot >= 0 &&
+          slot < compressed_start + compressed_rows) {
+        selected = static_cast<int32_t>(slot);
+      }
+    } else if (col < window + columns) {
+      const int64_t key = compressed[row * columns + col - window];
+      if (key >= 0 && key < compressed_rows) {
+        selected = compressed_start + static_cast<int32_t>(key);
+      }
+    }
+    output[row * output_width + col] = selected;
+  }
+}
+
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_draft_read(
@@ -889,6 +927,68 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
     launch(extra.has_value() ? extra->data_ptr<int64_t>() : nullptr);
   }
   check_musa_kernel_launch("V4.1 partition prefill sparse picks");
+  return output;
+}
+
+torch::Tensor deepseek_v41_swa_prefill_sparse_picks_from_base(
+    int64_t base,
+    int64_t queries,
+    const torch::Tensor& device_reference,
+    const std::optional<torch::Tensor>& extra,
+    int64_t floor,
+    int64_t window,
+    int64_t compressed_start,
+    int64_t compressed_rows) {
+  CHECK(device_reference.defined());
+  CHECK(device_reference.device().type() == torch::kPrivateUse1);
+  CHECK_GT(queries, 0);
+  CHECK_LE(queries, 16384);
+  CHECK_GE(base, floor);
+  CHECK_GE(floor, 0);
+  CHECK_GT(window, 0);
+  CHECK_LE(window, 4096);
+  CHECK_GE(compressed_start, window);
+  CHECK_GE(compressed_rows, 0);
+  CHECK_LT(compressed_start + compressed_rows, (1 << 22));
+  const int64_t columns = extra.has_value() ? extra->size(1) : 0;
+  const int64_t output_width = (window + columns + 63) / 64 * 64;
+  CHECK_LE(output_width, 4096);
+  if (extra.has_value()) {
+    CHECK_EQ(extra->device(), device_reference.device());
+    CHECK(extra->is_contiguous() && extra->dim() == 2);
+    CHECK_EQ(extra->size(0), queries);
+    CHECK(extra->scalar_type() == torch::kInt32 ||
+          extra->scalar_type() == torch::kInt64);
+  } else {
+    CHECK_EQ(compressed_rows, 0);
+  }
+  torch::DeviceGuard guard(device_reference.device());
+  auto output = torch::empty(
+      {queries, output_width},
+      device_reference.options().dtype(torch::kInt32));
+  const auto launch = [&](const auto* view) {
+    swa_prefill_sparse_picks_base_kernel<<<static_cast<uint32_t>(queries),
+                                           256,
+                                           0,
+                                           current_musa_stream(
+                                               device_reference.device())>>>(
+        base,
+        view,
+        output.data_ptr<int32_t>(),
+        floor,
+        base,
+        static_cast<int32_t>(window),
+        static_cast<int32_t>(columns),
+        static_cast<int32_t>(compressed_start),
+        static_cast<int32_t>(compressed_rows),
+        static_cast<int32_t>(output_width));
+  };
+  if (extra.has_value() && extra->scalar_type() == torch::kInt32) {
+    launch(extra->data_ptr<int32_t>());
+  } else {
+    launch(extra.has_value() ? extra->data_ptr<int64_t>() : nullptr);
+  }
+  check_musa_kernel_launch("V4.1 verify base sparse picks");
   return output;
 }
 

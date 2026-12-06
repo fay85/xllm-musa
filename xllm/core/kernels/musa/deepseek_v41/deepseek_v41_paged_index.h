@@ -66,6 +66,22 @@ torch::Tensor deepseek_v41_paged_ring_read(const torch::Tensor& cache,
                                            int64_t previous,
                                            int64_t window);
 
+// Round 71/72: the eager verify chain previously built rows with two aten
+// concats (cat({ring, current_kv}) then cat({rows, compressed})). This
+// variant fills the combined [window | queries | compressed] buffer in one
+// launch: the ring segment reproduces paged_ring_rows' page arithmetic
+// verbatim and the tail segments are byte copies, so the output bytes and
+// layout are identical to the concatenations. Round 72 vectorizes the copy
+// engine (flat unit grid, 16-byte int4 units when aligned) so the tail
+// moves at concat-class bandwidth instead of the R71 scalar rate.
+torch::Tensor deepseek_v41_paged_ring_read_full(
+    const torch::Tensor& cache,
+    const torch::Tensor& table,
+    int64_t previous,
+    int64_t window,
+    const torch::Tensor& current,
+    const std::optional<torch::Tensor>& compressed);
+
 // Round 30: fused torch::arange(count, int64) + scalar add. The compressor
 // publish path previously launched the ATen arange fill plus a scalar-add
 // kernel per 512-row tile (152 aranges per request in the tail-source
