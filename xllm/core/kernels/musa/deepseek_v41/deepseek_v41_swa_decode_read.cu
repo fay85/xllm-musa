@@ -455,6 +455,49 @@ __global__ void swa_prefill_sparse_picks_base_kernel(
   }
 }
 
+// Round 74 (XLLM_DSV41_VERIFY_DSA_BATCHED): pooled variant of the base
+// kernel above. Identical pick arithmetic with two differences: the output
+// lands in a [queries, output_width] slice of the pooled picks tensor
+// (output_width may exceed this request's natural width — the tail fill
+// above already writes -1 there), and valid slots shift by value_base,
+// the request's segment base in the pooled rows tensor, so every pick
+// resolves to the same kv bytes the per-request ring read produced.
+// -1 entries stay -1; integer-only arithmetic, bit-exact by construction.
+template <typename Pick>
+__global__ void swa_prefill_sparse_picks_base_offset_kernel(
+    int64_t base,
+    const Pick* __restrict__ compressed,
+    int32_t* __restrict__ output,
+    int64_t floor,
+    int64_t previous,
+    int32_t window,
+    int32_t columns,
+    int32_t compressed_start,
+    int32_t compressed_rows,
+    int32_t output_width,
+    int32_t value_base) {
+  const int32_t row = blockIdx.x;
+  const int64_t position = base + static_cast<int64_t>(row);
+  const int64_t first = position - window + 1;
+  for (int32_t col = threadIdx.x; col < output_width; col += blockDim.x) {
+    int32_t selected = -1;
+    if (col < window) {
+      const int64_t desired = first + col;
+      const int64_t slot = desired - previous + window;
+      if (desired >= floor && slot >= 0 &&
+          slot < compressed_start + compressed_rows) {
+        selected = static_cast<int32_t>(slot) + value_base;
+      }
+    } else if (col < window + columns) {
+      const int64_t key = compressed[row * columns + col - window];
+      if (key >= 0 && key < compressed_rows) {
+        selected = compressed_start + static_cast<int32_t>(key) + value_base;
+      }
+    }
+    output[row * output_width + col] = selected;
+  }
+}
+
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_draft_read(
@@ -999,6 +1042,86 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks_from_base(
   }
   check_musa_kernel_launch("V4.1 verify base sparse picks");
   return output;
+}
+
+// Round 74 (XLLM_DSV41_VERIFY_DSA_BATCHED): pooled variant of the wrapper
+// above. Same checks and identical pick arithmetic; the output goes into
+// the caller's [queries, output_width] slice of the pooled picks tensor
+// (output_width is the caller-controlled pooled width — it must cover
+// this request's natural width; the kernel's tail fill writes -1 into
+// [window + columns, output_width)) and valid slots are shifted by
+// value_base, the request's segment base in the pooled rows tensor.
+void deepseek_v41_swa_prefill_sparse_picks_from_base_offset(
+    int64_t base,
+    int64_t queries,
+    const torch::Tensor& device_reference,
+    const std::optional<torch::Tensor>& extra,
+    int64_t floor,
+    int64_t window,
+    int64_t compressed_start,
+    int64_t compressed_rows,
+    int64_t pad_columns,
+    int64_t output_width,
+    const torch::Tensor& output,
+    int64_t value_base) {
+  CHECK(device_reference.defined());
+  CHECK(device_reference.device().type() == torch::kPrivateUse1);
+  CHECK_GT(queries, 0);
+  CHECK_LE(queries, 16384);
+  CHECK_GE(base, floor);
+  CHECK_GE(floor, 0);
+  CHECK_GT(window, 0);
+  CHECK_LE(window, 4096);
+  CHECK_GE(compressed_start, window);
+  CHECK_GE(compressed_rows, 0);
+  CHECK_LT(compressed_start + compressed_rows, (1 << 22));
+  CHECK_GE(pad_columns, 0);
+  CHECK_GE(output_width, 64);
+  CHECK_EQ(output_width % 64, 0);
+  CHECK_LE(output_width, 4096);
+  const int64_t columns = extra.has_value() ? extra->size(1) : 0;
+  const int64_t natural_width =
+      (window + columns + pad_columns + 63) / 64 * 64;
+  CHECK_GE(output_width, natural_width);
+  if (extra.has_value()) {
+    CHECK_EQ(extra->device(), device_reference.device());
+    CHECK(extra->is_contiguous() && extra->dim() == 2);
+    CHECK_EQ(extra->size(0), queries);
+    CHECK(extra->scalar_type() == torch::kInt32 ||
+          extra->scalar_type() == torch::kInt64);
+  } else {
+    CHECK_EQ(compressed_rows, 0);
+  }
+  CHECK_EQ(output.sizes(), torch::IntArrayRef({queries, output_width}));
+  CHECK_EQ(output.scalar_type(), torch::kInt32);
+  CHECK(output.is_contiguous());
+  CHECK_EQ(output.device(), device_reference.device());
+  CHECK_GE(value_base, 0);
+  torch::DeviceGuard guard(device_reference.device());
+  const auto launch = [&](const auto* view) {
+    swa_prefill_sparse_picks_base_offset_kernel<<<static_cast<uint32_t>(queries),
+                                                  256,
+                                                  0,
+                                                  current_musa_stream(
+                                                      device_reference.device())>>>(
+        base,
+        view,
+        output.data_ptr<int32_t>(),
+        floor,
+        base,
+        static_cast<int32_t>(window),
+        static_cast<int32_t>(columns),
+        static_cast<int32_t>(compressed_start),
+        static_cast<int32_t>(compressed_rows),
+        static_cast<int32_t>(output_width),
+        static_cast<int32_t>(value_base));
+  };
+  if (extra.has_value() && extra->scalar_type() == torch::kInt32) {
+    launch(extra->data_ptr<int32_t>());
+  } else {
+    launch(extra.has_value() ? extra->data_ptr<int64_t>() : nullptr);
+  }
+  check_musa_kernel_launch("V4.1 verify base sparse picks offset");
 }
 
 }  // namespace xllm::kernel::musa

@@ -482,6 +482,32 @@ torch::Tensor deepseek_v41_paged_ring_read_full(
     int64_t window,
     const torch::Tensor& current,
     const std::optional<torch::Tensor>& compressed) {
+  CHECK(cache.defined() && current.defined());
+  const int64_t total = window + current.size(0) +
+                        (compressed.has_value() ? compressed->size(0) : 0);
+  torch::Tensor output =
+      torch::empty({total, cache.size(2)}, cache.options());
+  if (total != 0) {
+    deepseek_v41_paged_ring_read_full_into(
+        cache, table, previous, window, current, compressed, output);
+  }
+  return output;
+}
+
+// Round 74 (XLLM_DSV41_VERIFY_DSA_BATCHED): pooled-output variant of the
+// ring read above — identical checks and identical launch; the kernel
+// writes the same bytes into the caller's [total, channels] slice of the
+// pooled rows tensor (only the destination base differs). The batched
+// eager verify chain pools every request's rows so the MATE kernel runs
+// as one multi-row launch.
+void deepseek_v41_paged_ring_read_full_into(
+    const torch::Tensor& cache,
+    const torch::Tensor& table,
+    int64_t previous,
+    int64_t window,
+    const torch::Tensor& current,
+    const std::optional<torch::Tensor>& compressed,
+    const torch::Tensor& output) {
   CHECK(cache.defined() && table.defined() && current.defined());
   CHECK(cache.device().type() == torch::kPrivateUse1);
   CHECK_EQ(cache.device(), table.device());
@@ -518,10 +544,12 @@ torch::Tensor deepseek_v41_paged_ring_read_full(
   torch::DeviceGuard guard(cache.device());
   const int64_t queries = current.size(0);
   const int64_t total = window + queries + compressed_rows;
-  torch::Tensor output =
-      torch::empty({total, cache.size(2)}, cache.options());
+  CHECK_EQ(output.sizes(), torch::IntArrayRef({total, cache.size(2)}));
+  CHECK_EQ(output.scalar_type(), cache.scalar_type());
+  CHECK_EQ(output.device(), cache.device());
+  CHECK(output.is_contiguous());
   if (total == 0) {
-    return output;
+    return;
   }
   const torch::Tensor table_contiguous = table.contiguous();
   const int64_t channels = cache.size(2);
@@ -570,7 +598,6 @@ torch::Tensor deepseek_v41_paged_ring_read_full(
   } else {
     launch(static_cast<const int64_t*>(table_contiguous.data_ptr()));
   }
-  return output;
 }
 
 namespace {
