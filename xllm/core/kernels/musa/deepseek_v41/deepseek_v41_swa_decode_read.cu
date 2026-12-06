@@ -938,7 +938,8 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks_from_base(
     int64_t floor,
     int64_t window,
     int64_t compressed_start,
-    int64_t compressed_rows) {
+    int64_t compressed_rows,
+    int64_t pad_columns) {
   CHECK(device_reference.defined());
   CHECK(device_reference.device().type() == torch::kPrivateUse1);
   CHECK_GT(queries, 0);
@@ -951,7 +952,15 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks_from_base(
   CHECK_GE(compressed_rows, 0);
   CHECK_LT(compressed_start + compressed_rows, (1 << 22));
   const int64_t columns = extra.has_value() ? extra->size(1) : 0;
-  const int64_t output_width = (window + columns + 63) / 64 * 64;
+  // Round 73: pad_columns carries the caller's -1 pad width (the eager
+  // verify chain stopped materializing the padded topk). The kernel's tail
+  // fill already writes -1 into [window + columns, output_width), so
+  // widening output_width by pad_columns reproduces the padded picks
+  // byte-for-byte for any pad width (pad == 0 keeps the identical width
+  // the padded extra produced). Kernel body unchanged.
+  CHECK_GE(pad_columns, 0);
+  const int64_t output_width =
+      (window + columns + pad_columns + 63) / 64 * 64;
   CHECK_LE(output_width, 4096);
   if (extra.has_value()) {
     CHECK_EQ(extra->device(), device_reference.device());

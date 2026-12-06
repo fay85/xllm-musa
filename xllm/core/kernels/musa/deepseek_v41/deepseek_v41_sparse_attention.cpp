@@ -10,8 +10,13 @@ SPDX-License-Identifier: Apache-2.0
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <tuple>
+#include <utility>
 
 #include "core/kernels/musa/musa_tvmffi_stream.h"
+#include "core/util/env_var.h"
 
 namespace xllm::kernel::musa {
 namespace {
@@ -87,9 +92,41 @@ torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
   const torch::Tensor keys = kv.contiguous().unsqueeze(1);
   picks = picks.contiguous().unsqueeze(1);
   const torch::Tensor bias = sink.contiguous();
-  const torch::Tensor max_logits = torch::empty(
-      {query.size(0), heads}, query.options().dtype(torch::kFloat32));
-  const torch::Tensor lse = torch::empty_like(max_logits);
+  // Round 73 (XLLM_DSV41_MATE_WS_CACHE): max_logits / lse are write-only
+  // MATE-kernel byproducts — this wrapper drops them (the donor Python API
+  // returns them for debugging). A per-(device, rows, heads) cache replaces
+  // the two per-call allocations (aten::empty + aten::empty_like -> nested
+  // aten::empty_strided; 320 calls/step at C8 verify) for the small
+  // decode/verify shapes (rows <= 8 keeps the cache a few KB; larger rows
+  // keep per-call allocs). The kernel fully overwrites both tensors (one
+  // CTA per query row writes its row) and the steady loop's caching
+  // allocator already recycles the same block between calls, so the
+  // kernel's view is unchanged. =0 restores both allocations.
+  torch::Tensor max_logits;
+  torch::Tensor lse;
+  static const bool mate_ws_cache = util::get_bool_env(
+      "XLLM_DSV41_MATE_WS_CACHE", true);
+  if (mate_ws_cache && query.size(0) <= 8) {
+    static std::mutex ws_mu;
+    static std::map<std::tuple<int16_t, int64_t, int64_t>,
+                    std::pair<torch::Tensor, torch::Tensor>>
+        ws_cache;
+    const std::tuple<int16_t, int64_t, int64_t> key(
+        static_cast<int16_t>(query.device().index()), query.size(0), heads);
+    std::lock_guard<std::mutex> ws_lock(ws_mu);
+    auto& entry = ws_cache[key];
+    if (!entry.first.defined()) {
+      entry.first = torch::empty(
+          {query.size(0), heads}, query.options().dtype(torch::kFloat32));
+      entry.second = torch::empty_like(entry.first);
+    }
+    max_logits = entry.first;
+    lse = entry.second;
+  } else {
+    max_logits = torch::empty(
+        {query.size(0), heads}, query.options().dtype(torch::kFloat32));
+    lse = torch::empty_like(max_logits);
+  }
   const ffi::Function run = get_function_from_file(library_path, "main");
   // The kernel uses exp2 internally. The sink remains the original logit;
   // its log2 conversion is inside the donor kernel, as in its Python API.

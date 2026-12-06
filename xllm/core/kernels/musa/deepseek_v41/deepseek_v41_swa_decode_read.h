@@ -98,6 +98,7 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks_from_base(
     int64_t floor,
     int64_t window,
     int64_t compressed_start,
-    int64_t compressed_rows);
+    int64_t compressed_rows,
+    int64_t pad_columns = 0);
 
 }  // namespace xllm::kernel::musa

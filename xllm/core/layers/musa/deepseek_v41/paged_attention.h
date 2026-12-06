@@ -108,11 +108,12 @@ class DeepseekV41PagedAttention final {
       int64_t context_length,
       const torch::Tensor& sink,
       const std::optional<torch::Tensor>& compressed_kv,
-      const std::optional<torch::Tensor>& compressed_picks,
+      std::optional<torch::Tensor> compressed_picks,
       const torch::Tensor& query_positions,
       int64_t window_floor,
       bool static_verify = false,
-      int64_t prefill_query_offset = -1) {
+      int64_t prefill_query_offset = -1,
+      int64_t compressed_pick_padding = 0) {
     const DeepseekV41ProfileRange range("V41/Attention/SWA_sparse_and_commit");
     CHECK(query.defined() && current_kv.defined() && block_table.defined());
     CHECK_EQ(query.device(), cache_.device());
@@ -213,6 +214,25 @@ class DeepseekV41PagedAttention final {
         verify_chain_fused && fused_slots && v2_decode_slots &&
         wide_prefill_commit_ && !static_verify && !partitioned &&
         query.size(0) == 6;
+    // Round 73 (XLLM_DSV41_PICKS_PADDING_FUSED): the caller may hand the
+    // UNPADDED compressed picks plus a pad width (see attend_prepared;
+    // only eager multi-request decode shapes do, and only under the gate).
+    // Every consumer except the fused verify chain below re-materializes
+    // the -1 pad with the exact OFF-arm expression — a byte-identical
+    // tensor; with pad == 0 the unpadded topk already has the values and
+    // shape the padded cat produced. The verify chain passes the pad width
+    // to its picks kernel instead (the kernel's tail fill writes -1 into
+    // [window + columns, output_width)). The two early-exit consumers
+    // above (static verify, q == 1 bounded replay) never receive unpadded
+    // picks: the caller gate excludes both shapes.
+    if (compressed_pick_padding > 0 && !verify_chain_v2) {
+      compressed_picks = torch::cat(
+          {*compressed_picks,
+           torch::full({compressed_picks->size(0), compressed_pick_padding},
+                       -1, compressed_picks->options())},
+          -1);
+      compressed_pick_padding = 0;
+    }
     torch::Tensor rows;
     if (verify_chain_v2) {
       rows = kernel::musa::deepseek_v41_paged_ring_read_full(
@@ -306,7 +326,8 @@ class DeepseekV41PagedAttention final {
           window_floor,
           window_,
           window_ + query.size(0),
-          compressed_kv.has_value() ? compressed_kv->size(0) : 0);
+          compressed_kv.has_value() ? compressed_kv->size(0) : 0,
+          compressed_pick_padding);
     } else if (fused_prefill_picks) {
       picks = kernel::musa::deepseek_v41_swa_prefill_sparse_picks(
           positions,
