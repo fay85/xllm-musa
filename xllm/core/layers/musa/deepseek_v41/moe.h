@@ -326,7 +326,53 @@ class DeepseekV41Moe final {
       weights_.expert[1] = torch::Tensor();
       weights_.scale[0] = torch::Tensor();
       weights_.scale[1] = torch::Tensor();
-      if (!config_.buddy_prefill && config_.layer_index >= 0 &&
+      // Wave 8H: Global Power-of-Two-Choices (P2C) EP8 Decode Work-Stealing!
+      static const int64_t kW8P2cSlots = []() {
+        const int64_t v = util::get_int_env("XLLM_DSV41_W8_P2C_SLOTS", 0);
+        return (v > 0 && v <= 42 && (v % 7) == 0) ? v : int64_t{0};
+      }();
+      static const int64_t kW8P2cMaxLayers =
+          util::get_int_env("XLLM_DSV41_W8_P2C_LAYERS", 40);
+      if (kW8P2cSlots > 0 && !config_.buddy_prefill && config_.layer_index >= 0 &&
+          config_.layer_index < kW8P2cMaxLayers && ep_group_ != nullptr &&
+          ep_group_->world_size() == 8 && w4a8_->local_expert_count() == 48 &&
+          w4a8_->first_expert() == ep_group_->rank() * 48) {
+        w4a8_->init_hot_slots(kW8P2cSlots);
+        const int my_rank = ep_group_->rank();
+        const int64_t k_per_rank = kW8P2cSlots / 7;
+        auto& u_gu = w4a8_->unified_gate_up();
+        auto& u_gs = w4a8_->unified_gate_up_scale();
+        auto& u_dn = w4a8_->unified_down();
+        auto& u_ds = w4a8_->unified_down_scale();
+        const int64_t gu_b = u_gu.select(0, 0).nbytes();
+        const int64_t gs_b = u_gs.select(0, 0).nbytes();
+        const int64_t dn_b = u_dn.select(0, 0).nbytes();
+        const int64_t ds_b = u_ds.select(0, 0).nbytes();
+        const int64_t exp_b = gu_b + gs_b + dn_b + ds_b;
+        auto u8_opts = torch::TensorOptions().dtype(torch::kUInt8).device(u_gu.device());
+        torch::Tensor send_u8 = torch::empty({exp_b}, u8_opts);
+        for (int64_t idx = 0; idx < kW8P2cSlots; ++idx) {
+          send_u8.narrow(0, 0, gu_b).copy_(u_gu.select(0, idx).view(torch::kUInt8).reshape({gu_b}));
+          send_u8.narrow(0, gu_b, gs_b).copy_(u_gs.select(0, idx).view(torch::kUInt8).reshape({gs_b}));
+          send_u8.narrow(0, gu_b + gs_b, dn_b).copy_(u_dn.select(0, idx).view(torch::kUInt8).reshape({dn_b}));
+          send_u8.narrow(0, gu_b + gs_b + dn_b, ds_b).copy_(u_ds.select(0, idx).view(torch::kUInt8).reshape({ds_b}));
+          torch::Tensor gathered = ep_group_->allgather_base_sync(send_u8).reshape({8, exp_b});
+          const int delta = 1 + static_cast<int>(idx % 7);
+          const int src_p = (my_rank - delta) & 7;
+          const int64_t dst_slot = 48 + static_cast<int64_t>(delta - 1) * k_per_rank + (idx / 7);
+          auto src = gathered.select(0, src_p);
+          u_gu.select(0, dst_slot).view(torch::kUInt8).reshape({gu_b}).copy_(src.narrow(0, 0, gu_b));
+          u_gs.select(0, dst_slot).view(torch::kUInt8).reshape({gs_b}).copy_(src.narrow(0, gu_b, gs_b));
+          u_dn.select(0, dst_slot).view(torch::kUInt8).reshape({dn_b}).copy_(src.narrow(0, gu_b + gs_b, dn_b));
+          u_ds.select(0, dst_slot).view(torch::kUInt8).reshape({ds_b}).copy_(src.narrow(0, gu_b + gs_b + dn_b, ds_b));
+        }
+        send_u8 = torch::Tensor();
+        w4a8_->enable_p2c_decode(my_rank, kW8P2cSlots);
+        c10::musa::MUSACachingAllocator::emptyCache();
+        LOG_FIRST_N(INFO, 2) << "V41_W8H_P2C_DECODE_ACTIVE layer=" << config_.layer_index
+                             << " rank=" << my_rank << " p2c_slots=" << kW8P2cSlots
+                             << " total_slots=" << (48 + kW8P2cSlots);
+      } else if (!config_.buddy_prefill && config_.layer_index >= 0 &&
           config_.layer_index < 21 && ep_group_ != nullptr &&
           ep_group_->world_size() == 8 &&
           !config_.prefill_ragged_provider.empty() &&
@@ -462,6 +508,11 @@ class DeepseekV41Moe final {
       const torch::Tensor& input,
       const std::optional<torch::Tensor>& input_ids) {
     return gate_->forward(input, input_ids);
+  }
+  // W8_XRAY_MOE_ACCESSOR
+  const DeepseekV41W4A8Experts* w4a8_ptr() const { return w4a8_.get(); }
+  torch::Tensor profile_dense_ffn(const torch::Tensor& input) {
+    return shared_.forward(input);
   }
   torch::Tensor profile_w4a8(const torch::Tensor& input,
                              const torch::Tensor& indices,
@@ -649,7 +700,7 @@ class DeepseekV41Moe final {
         config_.decode_ep_custom_allreduce && decode_shared_tp8_ready_ &&
         !config_.shared_expert_tp_reduce && ep_group_ != nullptr &&
         ep_group_->world_size() > 1 && input.size(0) > 0 &&
-        input.size(0) <= util::get_int_env("XLLM_DSV41_PREFILL_DIRECT_BF16_MAX_ROWS", 96) &&
+        input.size(0) <= util::get_int_env("XLLM_DSV41_PREFILL_DIRECT_BF16_MAX_ROWS", 128) &&
         input.scalar_type() == torch::kBFloat16;
     static const bool fused_w4a8_ar_mhc =
         util::get_bool_env("XLLM_DSV41_DECODE_W4A8_AR_MHC_FUSED", true);
@@ -662,12 +713,15 @@ class DeepseekV41Moe final {
       return w4 > 0 ? w4 : util::get_int_env("XLLM_DSV41_DECODE_AR_MHC_FUSED_MAX_M", 0);
     }();
     const int64_t eff_w4_ar_max_m =
-        w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(96, w7f_moe_ar_mhc_max_m) : 96;
+        w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(128, w7f_moe_ar_mhc_max_m) : 128;
+    // W8B_BYPASS_OLD_FUSED_W4A8: use Wave 8B WMMA W4A8 + Wave 8C fast 2-stage AR+mHC instead of old 16lookup!
+    const bool use_w8_wmma_here = (w4a8_ != nullptr && w4a8_->can_w8_wmma(input, indices));
     if (fused_w4a8_ar_mhc && fused_ar_mhc_top && fused_mhc != nullptr &&
+        !use_w8_wmma_here &&
         fused_mhc->residual != nullptr && use_direct_bf16_decode &&
         w4a8_ != nullptr && (!shared_local.defined() || w6g_ov_fused_w4a8) &&
         input.size(0) <= eff_w4_ar_max_m) {
-      auto [down_raw, route_rows_raw, first_exp] = w4a8_->forward_raw(input, indices);
+      auto [down_raw, route_rows_raw, mapped_ids_raw, first_exp] = w4a8_->forward_raw(input, indices);
       torch::Tensor shared_out;
       if (shared_local.defined()) {
         if (pure_sh_ctx != nullptr) {
@@ -692,7 +746,7 @@ class DeepseekV41Moe final {
       std::optional<torch::Tensor> opt_nw =
           fused_mhc->norm_w != nullptr ? std::make_optional(*fused_mhc->norm_w) : std::nullopt;
       auto fused_res = musa_w4a8_combine_ar_mhc_custom(
-          ep_group_, down_raw, indices, route_rows_raw, route_weights, first_exp,
+          ep_group_, down_raw, mapped_ids_raw, route_rows_raw, route_weights, first_exp,
           shared_out, *fused_mhc->residual, *fused_mhc->h_post, *fused_mhc->h_comb,
           opt_hpre, opt_nw, fused_mhc->eps);
       if (fused_res.has_value()) {
@@ -734,15 +788,25 @@ class DeepseekV41Moe final {
         util::get_int_env("XLLM_DSV41_W6K_NONPART_BF16_MAX_ROWS", 1536);
     static const int64_t w6k_nonpart_rag_min =
         util::get_int_env("XLLM_DSV41_RAGGED_MIN_ROWS", 1024);
+    // W8O_MOE_M128_DECODE: keep B=16, q=8 (rows=128) on fast decode W4A8 path!
     const bool use_w6k_nonpart_bf16 =
         w6k_nonpart_bf16 &&
         config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) > 96 && input.size(0) <= w6k_nonpart_max;
+        input.size(0) > 128 && input.size(0) <= w6k_nonpart_max;
     torch::Tensor routed;
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
       if (use_w6k_nonpart_bf16) {
-        if (!config_.prefill_ragged_provider.empty() &&
+        static const int64_t w8j_compact_pf_max =
+            util::get_int_env("XLLM_DSV41_W8J_COMPACT_PREFILL_MAX_ROWS", 0);
+        if (w8j_compact_pf_max > 0 && input.size(0) >= 129 &&
+            input.size(0) <= w8j_compact_pf_max) {
+          routed = w4a8_->forward_compact_prefill(
+              input, indices, route_weights, /*output_bf16=*/true);
+        }
+        if (routed.defined()) {
+          // handled by Wave 8J compact lookup prefill
+        } else if (!config_.prefill_ragged_provider.empty() &&
             input.size(0) >= w6k_nonpart_rag_min) {
           const DeepseekV41ProfileRange grouped("V41/MoE/prefill_ragged");
           routed = w4a8_->forward_ragged(
@@ -821,8 +885,9 @@ class DeepseekV41Moe final {
         }
         static const bool fused_ar_mhc =
             util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
+        // W8C_EP_AR_MAX_M_128
         const int64_t eff_ep_ar_max_m =
-            w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(96, w7f_moe_ar_mhc_max_m) : 96;
+            w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(128, w7f_moe_ar_mhc_max_m) : 128;
         if (fused_ar_mhc && fused_mhc != nullptr && fused_mhc->residual != nullptr &&
             use_direct_bf16_decode && routed.scalar_type() == torch::kBFloat16 &&
             shared_out.scalar_type() == torch::kBFloat16 &&
@@ -884,7 +949,7 @@ class DeepseekV41Moe final {
             << "Native V4.1 decode routed EP backend=custom, group_size="
             << ep_group_->world_size() << ", bytes=" << routed.nbytes();
       } else if (use_w6k_nonpart_bf16 && routed.scalar_type() == torch::kBFloat16 &&
-                 input.size(0) <= 800) {
+                 input.size(0) <= 2048) {  // W8P_MOE_AR_CAP_2048
         if (auto reduced = musa_allreduce_tp_custom(ep_group_, routed)) {
           routed = std::move(reduced.value());
         } else {
@@ -1113,7 +1178,16 @@ class DeepseekV41Moe final {
     const bool direct_bf16 =
         prefill_bf16_ep_reduce && use_ragged &&
         local.scalar_type() == torch::kBFloat16;
-    if (use_ragged) {
+    static const int64_t w8j_compact_pf_max_part =
+        util::get_int_env("XLLM_DSV41_W8J_COMPACT_PREFILL_MAX_ROWS", 0);
+    if (use_ragged && w8j_compact_pf_max_part > 0 &&
+        input.size(0) >= 129 && input.size(0) <= w8j_compact_pf_max_part) {
+      routed = w4a8_->forward_compact_prefill(
+          input, indices, weights, direct_bf16);
+    }
+    if (routed.defined()) {
+      // handled by Wave 8J compact lookup prefill (2.4x faster than m128 ragged!)
+    } else if (use_ragged) {
       static const bool ep_dyn_balance =
           util::get_bool_env("XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE", true);
       static const bool strided_experts =
@@ -1124,7 +1198,7 @@ class DeepseekV41Moe final {
           input.size(0) >= 2048 && (input.size(0) % 8 == 0) &&
           w4a8_->local_expert_count() == 48 && !w4a8_->has_buddy() &&
           w4a8_->first_expert() == ep_group_->rank() * 48;
-      if (can_dyn_balance && w4a8_->has_hot_slots()) {
+      if (can_dyn_balance && w4a8_->has_hot_slots() && !w4a8_->p2c_decode_enabled()) {
         // W4.4-HybridUnifiedMoE:
         // - Separate kHitSkewThresh=384 (FREE cached hits!) vs kMissSkewThresh=2048
         //   (only pay an AllGather miss on real >=2048-row skew!).
@@ -1611,7 +1685,7 @@ class DeepseekV41Moe final {
           util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
       if (fused_w4a8_rs_mhc && fused_ar_mhc_dp8_top && want_direct_bf16_rs &&
           fused_mhc != nullptr && fused_mhc->residual != nullptr &&
-          packed_global.size(0) <= 96) {
+          packed_global.size(0) <= 128) {
         auto [down_raw, rr_raw, rw_raw, ids_raw, first_exp] =
             w4a8_->forward_packed_fp8_raw(packed_global, local_input.size(1), indices.size(1));
         torch::Tensor shared_out = shared_.forward(local_input).contiguous();

@@ -18,6 +18,22 @@ namespace xllm::kernel::musa {
 using DeepseekV41W4A8Dispatch =
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>;
 
+using DeepseekV41W4A8P2cDispatch = std::tuple<torch::Tensor,
+                                              torch::Tensor,
+                                              torch::Tensor,
+                                              torch::Tensor,
+                                              torch::Tensor>;
+
+// Wave 8H: Global Power-of-Two-Choices (P2C) EP8 Decode Work-Stealing Dispatch.
+// Returns {output[48+S, cap, H], scales[48+S, cap, 1], counts[48+S], route_rows[M, K], mapped_ids[M, K]}.
+DeepseekV41W4A8P2cDispatch deepseek_v41_w4a8_dispatch_p2c(
+    const torch::Tensor& input,
+    const torch::Tensor& expert_ids,
+    int64_t my_rank,
+    int64_t p2c_slots,
+    double static_scale,
+    int64_t split_min_cnt = 12);
+
 DeepseekV41W4A8Dispatch deepseek_v41_w4a8_dispatch(
     const torch::Tensor& input,
     const torch::Tensor& expert_ids,
@@ -33,6 +49,16 @@ std::optional<DeepseekV41W4A8Dispatch> deepseek_v41_w4a8_dispatch_compact(
     int64_t first_expert,
     int64_t local_experts,
     double static_scale);
+
+// Wave 8J: Fast Compact Masked Lookup Prefill Dispatch (supports BOTH FP8 packed_fp8 AND BF16!).
+// Aligns capacity to 32 up to max_cap (default 256); returns nullopt if max_cnt > max_cap.
+std::optional<DeepseekV41W4A8Dispatch> deepseek_v41_w4a8_dispatch_compact_prefill(
+    const torch::Tensor& input,
+    const torch::Tensor& expert_ids,
+    int64_t first_expert,
+    int64_t local_experts,
+    double static_scale,
+    int64_t max_cap = 256);
 
 // Quantize the valid expert-major BF16 prefixes already dispatched by DeepEP.
 // Preserve expert/slot order and ignore uninitialized padding. No route weight
@@ -70,7 +96,8 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& counts,
                                             const std::string& library_path,
                                             bool per_token_scale = false,
-                                            bool allow_small_tile = true);
+                                            bool allow_small_tile = true,
+                                            int small_tile_mode = 0);
 
 torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
                                              const torch::Tensor& input_scale,
@@ -204,6 +231,23 @@ void deepseek_v41_bf16_add_fp32_inplace(torch::Tensor& dst,
 
 // Wave 5K-2: Custom persistent pure-MUSA INT4 W4A8 decode kernel (M <= 24, 0 padding, 100% MUSA-Graph safe!)
 torch::Tensor deepseek_v41_w4a8_decode_fast_int4(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_up_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first_expert,
+    double gate_up_input_scale,
+    double down_input_scale,
+    double limit,
+    bool output_bf16);
+
+// Wave 8B: Compact MP31 Hardware BF16-WMMA (m8n16k16) Zero-Subtraction INT4 MoE!
+// TileM=16 (skips second 8-row tile when bc<=8), L2-pinned grid (tile on bx, col on by),
+// fused gate+up+SwiGLU, deterministic group-128 sum bias cancel (-136*sum_x), zero atomics.
+torch::Tensor deepseek_v41_w4a8_decode_wmma_int4(
     const torch::Tensor& input,
     const torch::Tensor& ids,
     const torch::Tensor& route_weights,

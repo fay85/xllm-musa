@@ -162,7 +162,7 @@ class DeepseekV41EngramHash final {
         util::get_bool_env("XLLM_DSV41_FAST_ENGRAM_HASH", true);
     static const bool w5r_fast_engram_i32 =
         util::get_bool_env("XLLM_DSV41_W5R_FAST_DECODE_ENGRAM_HASH", true);
-    if (w5r_fast_engram_i32 && input_ids.numel() > 0 && input_ids.numel() <= 96 &&
+    if (w5r_fast_engram_i32 && input_ids.numel() > 0 && input_ids.numel() <= 128 &&
         !output_out.has_value()) {
       LOG_FIRST_N(INFO, 2) << "V41_W5R_FAST_DECODE_ENGRAM_HASH_ACTIVE n=" << input_ids.numel()
                            << " has_lb=" << (lookback_ids.has_value() ? 1 : 0);

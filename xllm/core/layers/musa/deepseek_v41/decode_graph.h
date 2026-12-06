@@ -121,7 +121,7 @@ class DeepseekV41DecodeGraph final {
     CHECK_GE(input.tokens.numel(), 1);
     CHECK_LE(input.tokens.numel(), 384);
     CHECK_EQ(input.tokens.numel() % num_reqs, 0);
-    CHECK_LE(input.tokens.numel() / num_reqs, 6);
+    CHECK_LE(input.tokens.numel() / num_reqs, 16);  // W8X_DECODE_GRAPH_Q16
     CHECK_EQ(input.positions.numel(), input.tokens.numel());
     CHECK_GT(input.context_length, 0);
     CHECK(supports_length(input.context_length));
@@ -153,7 +153,7 @@ class DeepseekV41DecodeGraph final {
     CHECK_GE(input.tokens.numel(), 1);
     CHECK_LE(input.tokens.numel(), 384);
     CHECK_EQ(input.tokens.numel() % num_reqs, 0);
-    CHECK_LE(input.tokens.numel() / num_reqs, 6);
+    CHECK_LE(input.tokens.numel() / num_reqs, 16);  // W8X_DECODE_GRAPH_Q16
     CHECK_EQ(input.positions.numel(), input.tokens.numel());
     CHECK_GT(input.context_length, 0);
     CHECK(supports_length(input.context_length));
@@ -188,7 +188,7 @@ class DeepseekV41DecodeGraph final {
     CHECK_GE(input.tokens.numel(), 1);
     CHECK_LE(input.tokens.numel(), 384);
     CHECK_EQ(input.tokens.numel() % num_reqs, 0);
-    CHECK_LE(input.tokens.numel() / num_reqs, 6);
+    CHECK_LE(input.tokens.numel() / num_reqs, 16);  // W8X_DECODE_GRAPH_Q16
     CHECK_EQ(input.positions.numel(), input.tokens.numel());
     CHECK_GT(input.context_length, 0);
     CHECK(supports_length(input.context_length));

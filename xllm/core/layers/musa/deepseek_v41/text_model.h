@@ -532,7 +532,7 @@ class DeepseekV41TextModel final {
     DeepseekV41AttentionRuntime shared;
     shared.decode_capacity = decode_capacity;
     CHECK(decode_capacity == 0 ||
-          (input_ids.numel() <= 6 && decode_capacity >= context_length));
+          (input_ids.numel() <= 16 && decode_capacity >= context_length));  // W8N_TEXT_Q16
     last_output_row_offset_ = 0;
     torch::Tensor active_ids = input_ids;
     torch::Tensor active_positions = positions;
@@ -1191,10 +1191,25 @@ class DeepseekV41TextModel final {
             : std::nullopt;
 
     pp_mark(pp_e2);
-    // W7C_3_PACKED_PF_TIMING_LATE
-    // Phase 3: Late layers late_layer_start_ .. 39 (TP8 packed over total_tail!)
-    hidden = std::move(tail_hidden);
-    pre_mix = std::move(tail_pre_mix);
+    // W7C_3_PACKED_PF_TIMING_LATE + W8P_TEXT_PACKED_LATE_PART
+    // Phase 3: Late layers late_layer_start_ .. 39 (optionally TP8-partitioned FFN+mHC over total_tail!)
+    static const bool w8p_part_late_env =
+        util::get_bool_env("XLLM_DSV41_W8P_PACKED_LATE_PART", false);
+    const int64_t total_tail_n = tail_hidden.size(0);
+    const bool part_late =
+        w8p_part_late_env && attention_group_ != nullptr &&
+        attention_group_->world_size() == 8 && total_tail_n >= 256 &&
+        (total_tail_n % 8) == 0;
+    const int64_t ltail = part_late ? (total_tail_n / 8) : total_tail_n;
+    if (part_late) {
+      hidden = tail_hidden.narrow(0, rank * ltail, ltail).contiguous();
+      pre_mix = tail_pre_mix.narrow(0, rank * ltail, ltail).contiguous();
+      LOG_FIRST_N(INFO, 2) << "V41_W8P_PACKED_LATE_PART_ACTIVE total_tail=" << total_tail_n
+                           << " ltail=" << ltail;
+    } else {
+      hidden = std::move(tail_hidden);
+      pre_mix = std::move(tail_pre_mix);
+    }
     for (size_t index = static_cast<size_t>(late_layer_start_);
          index < layers_.size();
          ++index) {
@@ -1202,8 +1217,21 @@ class DeepseekV41TextModel final {
           source_ratios_[index] == 1 ? ratio1_table : ratio2_table;
       if (auxiliary != nullptr &&
           auxiliary->should_capture(static_cast<int32_t>(index))) {
-        auxiliary->capture_layer(
-            static_cast<int32_t>(index), hidden.mean(1), std::nullopt);
+        if (part_late) {
+          torch::Tensor mean_loc = hidden.mean(1).contiguous();
+          torch::Tensor mean_full;
+          if (auto cag = musa_allgather_custom(attention_group_, mean_loc)) {
+            mean_full = cag->reshape({total_tail_n, mean_loc.size(1)});
+          } else {
+            mean_full = attention_group_->allgather_base_sync(mean_loc)
+                            .reshape({total_tail_n, mean_loc.size(1)});
+          }
+          auxiliary->capture_layer(
+              static_cast<int32_t>(index), mean_full, std::nullopt);
+        } else {
+          auxiliary->capture_layer(
+              static_cast<int32_t>(index), hidden.mean(1), std::nullopt);
+        }
       }
       std::tie(hidden, pre_mix) = layers_[index]->forward_packed_prefill_late(
           hidden,
@@ -1220,12 +1248,24 @@ class DeepseekV41TextModel final {
           shared,
           tail_ids,
           std::nullopt,
-          tail_engram_mask);
+          tail_engram_mask,
+          part_late);
     }
 
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
         hidden.contiguous(), pre_mix.contiguous());
-    torch::Tensor out_norm = deepseek_v41_rms_norm(merged, norm_, norm_epsilon_);
+    torch::Tensor out_norm_loc = deepseek_v41_rms_norm(merged, norm_, norm_epsilon_).contiguous();
+    torch::Tensor out_norm;
+    if (part_late) {
+      if (auto cag = musa_allgather_custom(attention_group_, out_norm_loc)) {
+        out_norm = cag->reshape({total_tail_n, out_norm_loc.size(1)});
+      } else {
+        out_norm = attention_group_->allgather_base_sync(out_norm_loc)
+                       .reshape({total_tail_n, out_norm_loc.size(1)});
+      }
+    } else {
+      out_norm = std::move(out_norm_loc);
+    }
     pp_mark(pp_e3);
     // W7C_3_PACKED_PF_TIMING_END
     if (pf_phase_prof && rank == 0 && pp_e0 && pp_e1 && pp_e2 && pp_e3) {
@@ -1278,7 +1318,7 @@ class DeepseekV41TextModel final {
     CHECK_GT(num_reqs, 1);
     CHECK_LE(num_reqs, 64);
     CHECK_GE(per_req_q, 1);
-    CHECK_LE(per_req_q, 6);
+    CHECK_LE(per_req_q, 16);
     CHECK_EQ(num_reqs * per_req_q, input_ids.size(0));
     torch::DeviceGuard guard(embedding_.device());
     torch::Tensor hidden;
@@ -1486,23 +1526,26 @@ class DeepseekV41TextModel final {
             c10::musa::getCurrentMUSAStream(hidden.get_device()).stream(),
             &b4_cap);
       }
-      // W7C_3_SUBOP_PROF_B: allow sub-op profiling at any B (4, 8, 16) on L2(FULL), L3(REUSE), L24(REINDEX)
+      // W8_XRAY_MULTI_B: allow SUBOP_PROF_B=0 to profile B in {2,4,8,16} on L0,L2,L3,L24
       static const bool b4_subop_prof =
           util::get_bool_env("XLLM_V41_B4_SUBOP_PROF", false);
       static const int64_t subop_prof_b =
           util::get_int_env("XLLM_V41_SUBOP_PROF_B", 4);
-      if (b4_subop_prof &&
-          static_cast<int64_t>(context_lengths.size()) == subop_prof_b &&
+      const int64_t cur_b_prof = static_cast<int64_t>(context_lengths.size());
+      const bool b_match_prof = (subop_prof_b > 0)
+          ? (cur_b_prof == subop_prof_b)
+          : (cur_b_prof == 2 || cur_b_prof == 4 || cur_b_prof == 8 || cur_b_prof == 16);
+      if (b4_subop_prof && b_match_prof &&
           decode_capacity > 4096 &&
-          (index == 2 || index == 3 || index == 24)) {
+          (index == 0 || index == 2 || index == 3 || index == 24)) {
         musaStreamCaptureStatus sub_cap = musaStreamCaptureStatusNone;
         musaStreamIsCapturing(
             c10::musa::getCurrentMUSAStream(hidden.get_device()).stream(),
             &sub_cap);
-        // W7C_3_SUBOP_DONE_ARRAY
-        static bool b4_sub_done[40] = {};
-        if (sub_cap == musaStreamCaptureStatusNone && !b4_sub_done[index]) {
-          b4_sub_done[index] = true;
+        static bool b4_sub_done_by_b[17][40] = {};
+        if (sub_cap == musaStreamCaptureStatusNone && cur_b_prof >= 0 && cur_b_prof <= 16 &&
+            !b4_sub_done_by_b[cur_b_prof][index]) {
+          b4_sub_done_by_b[cur_b_prof][index] = true;
           layers_[index]->profile_batched_subblocks(
               static_cast<int64_t>(index),
               hidden, pre_mix, positions,

@@ -224,6 +224,210 @@ class Sequence final {
   }
   void mark_engram_history_restored() { is_engram_history_restored_ = true; }
 
+  // W8N-1: Strictly per-request (own prompt + own response only, zero cross-request cache)
+  // zero-fragmentation O(1) flat hash-linked-list longest-suffix speculative lookup.
+  int32_t speculate_local_suffix(int32_t max_spec,
+                                 int32_t min_match,
+                                 int32_t* out_toks,
+                                 int32_t* out_match_len = nullptr,
+                                 int32_t* out_avail_len = nullptr) const {
+    if (out_match_len) *out_match_len = 0;
+    if (out_avail_len) *out_avail_len = 0;
+    if (max_spec <= 0 || out_toks == nullptr) return 0;
+    for (int32_t j = 0; j < max_spec; ++j) out_toks[j] = -1;
+    const size_t n = num_valid_tokens();
+    const int32_t eff_min = std::max<int32_t>(3, min_match);
+    if (n < static_cast<size_t>(eff_min) + 2) return 0;
+    const int32_t* t = tokens_.data();
+    if (!local_suffix_holder_.ptr) {
+      local_suffix_holder_.ptr = std::make_unique<LocalSuffixIndex>();
+      local_suffix_holder_.ptr->head.assign(LocalSuffixIndex::kHashSize, -1);
+    }
+    auto& idx = *local_suffix_holder_.ptr;
+    auto hash3 = [](int32_t a, int32_t b, int32_t c) -> uint32_t {
+      uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b97f4a7c15ULL;
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xbf58476d1ce4e5b9ULL;
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x94d049bb133111ebULL;
+      return static_cast<uint32_t>((h ^ (h >> 32)) & LocalSuffixIndex::kHashMask);
+    };
+    const size_t limit_i = n - 1;  // strictly < n-1 so p+1 < n always exists
+    if (idx.prev_same.size() < limit_i) {
+      idx.prev_same.resize(std::max<size_t>(limit_i + 128, idx.prev_same.size() * 2), -1);
+    }
+    size_t i = std::max<size_t>(2, idx.indexed_len);
+    for (; i < limit_i; ++i) {
+      const int32_t a = t[i - 2], b = t[i - 1], c = t[i];
+      if (a < 0 || b < 0 || c < 0) continue;
+      // Skip interior of long identical token runs (e.g. image placeholder pads)
+      if (a == b && b == c && (i + 1 < limit_i) && t[i + 1] == c) continue;
+      const uint32_t h = hash3(a, b, c);
+      idx.prev_same[i] = idx.head[h];
+      idx.head[h] = static_cast<int32_t>(i);
+    }
+    idx.indexed_len = limit_i;
+
+    const int32_t qa = t[n - 3], qb = t[n - 2], qc = t[n - 1];
+    if (qa < 0 || qb < 0 || qc < 0) return 0;
+    int32_t p = idx.head[hash3(qa, qb, qc)];
+    // W8R_SEQ_2GRAM_EARLY_MISS: don't early return before try_2gram when p<2!
+
+    int32_t best_len = 0;
+    int32_t total_at_best = 0;
+    struct Cand {
+      int32_t tok;
+      int32_t first_p;
+      int32_t votes;
+    };
+    Cand cands[8];
+    int32_t num_cands = 0;
+    int32_t steps = 0;
+    while (p >= 2 && steps < 64) {
+      ++steps;
+      const int32_t prev_p = idx.prev_same[static_cast<size_t>(p)];
+      if (t[p] == qc && t[p - 1] == qb && t[p - 2] == qa &&
+          static_cast<size_t>(p + 1) < n) {
+        const int32_t nxt = t[p + 1];
+        if (nxt >= 0) {
+          int32_t mlen = 3;
+          const int32_t max_back =
+              std::min<int32_t>(64, std::min<int32_t>(p + 1, static_cast<int32_t>(n)));
+          while (mlen < max_back && t[p - mlen] == t[n - 1 - mlen]) {
+            ++mlen;
+          }
+          if (mlen > best_len) {
+            best_len = mlen;
+            total_at_best = 1;
+            num_cands = 1;
+            cands[0] = Cand{nxt, p, 1};
+          } else if (mlen == best_len) {
+            ++total_at_best;
+            bool found = false;
+            for (int32_t ci = 0; ci < num_cands; ++ci) {
+              if (cands[ci].tok == nxt) {
+                ++cands[ci].votes;
+                found = true;
+                break;
+              }
+            }
+            if (!found && num_cands < 8) {
+              cands[num_cands++] = Cand{nxt, p, 1};
+            }
+          }
+        }
+      }
+      p = prev_p;
+    }
+    // W8R_SEQ_2GRAM_FALLBACK: when 3-gram misses & min_match==2, search own-sequence 2-gram -> cap to 3 toks (ALWAYS Hybrid Tree!)
+    auto try_2gram = [&]() -> int32_t {
+      if (min_match > 2 || n < 4) return 0;
+      auto hash2 = [](int32_t b, int32_t c) -> uint32_t {
+        uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xbf58476d1ce4e5b9ULL;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x94d049bb133111ebULL;
+        return static_cast<uint32_t>((h ^ (h >> 32)) & LocalSuffixIndex::kHashMask);
+      };
+      if (idx.head2.empty()) idx.head2.assign(LocalSuffixIndex::kHashSize, -1);
+      if (idx.prev_same2.size() < limit_i) {
+        idx.prev_same2.resize(std::max<size_t>(limit_i + 128, idx.prev_same2.size() * 2), -1);
+      }
+      size_t i2 = std::max<size_t>(1, idx.indexed_len2);
+      for (; i2 < limit_i; ++i2) {
+        const int32_t b = t[i2 - 1], c = t[i2];
+        if (b < 0 || c < 0) continue;
+        if (b == c && (i2 + 1 < limit_i) && t[i2 + 1] == c) continue;
+        const uint32_t h2 = hash2(b, c);
+        idx.prev_same2[i2] = idx.head2[h2];
+        idx.head2[h2] = static_cast<int32_t>(i2);
+      }
+      idx.indexed_len2 = limit_i;
+      const int32_t q2b = t[n - 2], q2c = t[n - 1];
+      if (q2b < 0 || q2c < 0) return 0;
+      int32_t p2 = idx.head2[hash2(q2b, q2c)];
+      if (p2 < 1) return 0;
+      Cand c2[8];
+      int32_t nc2 = 0, tot2 = 0, st2 = 0;
+      static const size_t w8r_2g_win = []() {
+        const char* e = std::getenv("XLLM_DSV41_W8N_RECENT_WIN");
+        return (e && e[0]) ? static_cast<size_t>(std::max(0, std::atoi(e))) : size_t{2048};
+      }();
+      while (p2 >= 1 && st2 < 32) {
+        ++st2;
+        const int32_t prev2 = idx.prev_same2[static_cast<size_t>(p2)];
+        if (t[p2] == q2c && t[p2 - 1] == q2b && static_cast<size_t>(p2 + 1) < n) {
+          const int32_t nxt = t[p2 + 1];
+          if (nxt >= 0) {
+            ++tot2;
+            bool f = false;
+            for (int32_t ci = 0; ci < nc2; ++ci) {
+              if (c2[ci].tok == nxt) { ++c2[ci].votes; f = true; break; }
+            }
+            if (!f && nc2 < 8) c2[nc2++] = Cand{nxt, p2, 1};
+          }
+        }
+        p2 = prev2;
+      }
+      if (nc2 == 0) return 0;
+      int32_t w2 = 0;
+      for (int32_t ci = 1; ci < nc2; ++ci) {
+        if (c2[ci].votes > c2[w2].votes) w2 = ci;
+      }
+      const int32_t bp2 = c2[w2].first_p;
+      const bool recent_ok = (static_cast<size_t>(bp2) >= num_prompt_tokens_) ||
+                             ((n - 1 - static_cast<size_t>(bp2)) <= w8r_2g_win);
+      const bool maj_ok = (c2[w2].votes >= 2 && c2[w2].votes * 2 >= tot2) ||
+                          (static_cast<size_t>(bp2) >= num_prompt_tokens_ && tot2 <= 2);
+      if (!recent_ok || !maj_ok) return 0;
+      const int32_t cap2 = std::min<int32_t>(3, max_spec);
+      int32_t emitted = 0;
+      for (int32_t j = 0; j < cap2; ++j) {
+        const size_t pos = static_cast<size_t>(bp2) + 1 + static_cast<size_t>(j);
+        if (pos >= n || t[pos] < 0) break;
+        out_toks[j] = t[pos];
+        ++emitted;
+      }
+      if (out_match_len) *out_match_len = 2;
+      if (out_avail_len) *out_avail_len = emitted;
+      return emitted;
+    };
+    if (num_cands == 0 || best_len < eff_min) return try_2gram();
+    int32_t win = 0;
+    for (int32_t ci = 1; ci < num_cands; ++ci) {
+      if (cands[ci].votes > cands[win].votes) win = ci;
+    }
+    const int32_t best_p = cands[win].first_p;
+    const int32_t win_votes = cands[win].votes;
+
+    static const int32_t w8n_old_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W8N_OLD_MIN_MATCH");
+      return (e && e[0]) ? std::max(3, std::atoi(e)) : 4;
+    }();
+    static const size_t w8n_recent_win = []() {
+      const char* e = std::getenv("XLLM_DSV41_W8N_RECENT_WIN");
+      return (e && e[0]) ? static_cast<size_t>(std::max(0, std::atoi(e))) : size_t{2048};
+    }();
+    if (best_len < w8n_old_min_m) {
+      const bool is_recent =
+          (static_cast<size_t>(best_p) >= num_prompt_tokens_) ||
+          ((n - 1 - static_cast<size_t>(best_p)) <= w8n_recent_win);
+      const bool is_repeated = (win_votes >= 2 && win_votes * 2 >= total_at_best);
+      const bool majority_ok = (total_at_best == 1) || (win_votes * 2 >= total_at_best);
+      if ((!is_recent && !is_repeated) || !majority_ok) {
+        return try_2gram();  // W8R_SEQ_2GRAM_GUARD_FALLBACK
+      }
+    }
+    const int32_t avail = static_cast<int32_t>((n - 1) - static_cast<size_t>(best_p));
+    int32_t take = std::min<int32_t>(max_spec, avail);
+    int32_t actual = 0;
+    for (int32_t j = 0; j < take; ++j) {
+      const int32_t tok = t[best_p + 1 + j];
+      if (tok < 0) break;
+      out_toks[j] = tok;
+      ++actual;
+    }
+    if (out_match_len) *out_match_len = best_len;
+    if (out_avail_len) *out_avail_len = avail;
+    return actual;
+  }
+
   // get the total number of tokens
   size_t num_tokens() const { return num_tokens_; }
   // get the number of prompt tokens
@@ -853,6 +1057,30 @@ class Sequence final {
   // 1) beams that were already finished before current step and
   // 2) beams that just became finished in current step.
   bool updated_since_last_beam_search_ = false;
+
+  // W8R_SEQ_2GRAM_STRUCT
+  struct LocalSuffixIndex {
+    static constexpr uint32_t kHashSize = 32768u;
+    static constexpr uint32_t kHashMask = kHashSize - 1u;
+    std::vector<int32_t> head;
+    std::vector<int32_t> prev_same;
+    std::vector<int32_t> head2;
+    std::vector<int32_t> prev_same2;
+    size_t indexed_len = 0;
+    size_t indexed_len2 = 0;
+  };
+  struct LocalSuffixHolder {
+    std::unique_ptr<LocalSuffixIndex> ptr;
+    LocalSuffixHolder() = default;
+    LocalSuffixHolder(const LocalSuffixHolder&) {}
+    LocalSuffixHolder& operator=(const LocalSuffixHolder&) {
+      ptr.reset();
+      return *this;
+    }
+    LocalSuffixHolder(LocalSuffixHolder&&) noexcept = default;
+    LocalSuffixHolder& operator=(LocalSuffixHolder&&) noexcept = default;
+  };
+  mutable LocalSuffixHolder local_suffix_holder_;
 };
 
 }  // namespace xllm

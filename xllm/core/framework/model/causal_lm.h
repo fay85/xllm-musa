@@ -99,6 +99,11 @@ class CausalLM : public torch::nn::Module {
   virtual void precapture_graphs(std::vector<KVCache>& /*kv_caches*/,
                                  int32_t /*num_speculative_tokens*/) {}
 
+  // W8O_CAUSALLM_COMMIT_TREE_B
+  virtual void commit_tree_branch_b(
+      const std::vector<std::string>& /*request_ids*/,
+      const std::vector<int64_t>& /*branch_b_lens*/) {}
+
   virtual bool is_hybrid_linear_attention() { return false; }
 
   virtual bool supports_mla_graph_kv_bucketing() const { return false; }
@@ -593,6 +598,15 @@ class CausalLMImpl : public CausalLM {
       model_->set_word_embedding(embedding);
     } else {
       CausalLM::set_word_embedding(embedding);
+    }
+  }
+
+  // W8O_CAUSALLM_IMPL_COMMIT_TREE_B
+  void commit_tree_branch_b(
+      const std::vector<std::string>& request_ids,
+      const std::vector<int64_t>& branch_b_lens) override {
+    if constexpr (detail::has_commit_tree_branch_b<Model>::value) {
+      model_->commit_tree_branch_b(request_ids, branch_b_lens);
     }
   }
 

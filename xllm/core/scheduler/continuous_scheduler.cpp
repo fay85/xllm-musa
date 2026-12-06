@@ -302,7 +302,12 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
       min_speculative_tokens_required_ += options_.num_speculative_tokens() + 1;
     }
   } else {
-    min_speculative_tokens_required_ = options_.num_speculative_tokens();
+    static const int32_t w8n_dyn_k_max = []() {
+      const char* e = std::getenv("XLLM_DSV41_W8N_DYNAMIC_K_MAX");
+      return (e && e[0]) ? std::clamp(std::atoi(e), 0, 15) : 0;
+    }();
+    min_speculative_tokens_required_ =
+        std::max(options_.num_speculative_tokens(), w8n_dyn_k_max);
   }
 }
 

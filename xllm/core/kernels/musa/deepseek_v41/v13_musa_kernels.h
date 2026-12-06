@@ -178,6 +178,73 @@ void v13_dspark_markov_local_pack_argmax(
     bool fp32_logits,
     torch::Tensor& packed_out);
 
+// W8O_TREE_2B_KERNELS: Free-Markov Top-2 local pack + TP reduce, Indexer score fixup, R1 scatter starts
+void v13_w8o_dspark_markov_local_pack_top2(
+    const torch::Tensor& local_base_logits,
+    const torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    int64_t vocab_offset,
+    bool fp32_logits,
+    torch::Tensor& packed_out);
+
+// W8T_KERNEL_DECLS
+void v13_w8o_dspark_reduce_tp_top2_packed(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_main_out,
+    torch::Tensor& prev_alt_out,
+    torch::Tensor& tokens_out,
+    float low_conf_margin = 0.0f,
+    const std::optional<torch::Tensor>& margin0_out = std::nullopt);
+
+void v13_w8t_dspark_reduce_tp_top2_depth1(
+    const torch::Tensor& gathered_packed,
+    const torch::Tensor& margin0_in,
+    torch::Tensor& prev_main_out,
+    torch::Tensor& prev_alt_inout,
+    torch::Tensor& best_depth_out,
+    torch::Tensor& tokens_out,
+    float low_conf_margin,
+    float d1_margin_bias);
+
+void v13_w8t_dspark_markov_local_pack_argmax_sel(
+    const torch::Tensor& local_logits_3d,  // [B, 5, v_local]
+    const torch::Tensor& best_depth_in,    // [B] int32 (0 -> k=1, 1 -> k=2)
+    const torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    int64_t vocab_offset,
+    bool fp32_logits,
+    torch::Tensor& packed_out);
+
+void v13_w8r_assemble_tree_step(
+    const torch::Tensor& dspark_in,       // [B, 7 or 8] int64
+    const torch::Tensor& suf_in,          // [B, K] int64 or empty
+    const torch::Tensor& suf_mode_in,     // [B] int32 (0=dspark, 1=hybrid_suf_tree, 2=linear_suf) or empty
+    torch::Tensor& out_draft,             // [B, K] int64
+    torch::Tensor& positions_inout,       // [B * (K+1)] or [3, B * (K+1)] int32/int64
+    int64_t K,
+    bool always_tree_dspark);
+
+void v13_w8o_tree_2b_fix_idx_scores(
+    const torch::Tensor& local_q,
+    const torch::Tensor& index_cache,
+    const torch::Tensor& req_index_tables,
+    const torch::Tensor& local_w,
+    const torch::Tensor& positions_all,
+    torch::Tensor& local_scores,
+    int64_t tok0,
+    int64_t local_toks,
+    int64_t per_req_q,
+    int64_t ratio,
+    int64_t committed,
+    int64_t table_req_base);
+
+torch::Tensor v13_w8o_linear_scatter_starts(
+    const torch::Tensor& positions,
+    int64_t num_reqs,
+    int64_t per_req_q);
+
 // Wave 5I: 1-block-per-row local vocab shard argmax -> packed [M, 4] int32 (float_bits, global_idx, 0, 0)
 torch::Tensor v13_local_argmax_pack_bf16(const torch::Tensor& local_logits,
                                          int64_t vocab_offset);
@@ -500,5 +567,23 @@ void v13_w6t_wctx_stage_inputs(
     torch::Tensor& dst_pos,
     torch::Tensor& dst_slots,
     int64_t col_offset);
+
+// Wave 8W: Build [B*10] chained Pass-2 DSpark inputs [anchor, a0..a4, noise*4] on GPU (2 us)
+void v13_w8w_build_chained_pass2_inputs(
+    const torch::Tensor& in_tokens,
+    const torch::Tensor& in_positions,
+    const torch::Tensor& pass1_ids,
+    torch::Tensor& out_tokens2,
+    torch::Tensor& out_positions2);
+
+// Wave 8X: Reduce TP-gathered top2 packed [world, B, 4], write argmax to prev_out & tokens_out[:, col],
+// and track min(top1 - top2) margin across steps into min_margin_buf; write milli-margin to out_margin_col if >=0.
+void v13_w8x_dspark_reduce_tp_min_margin(
+    const torch::Tensor& gathered,
+    torch::Tensor& prev_out,
+    torch::Tensor& tokens_out,
+    torch::Tensor& min_margin_buf,
+    int64_t col,
+    int64_t out_margin_col);
 
 }  // namespace xllm::kernel::musa

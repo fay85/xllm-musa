@@ -151,7 +151,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const int64_t speculative_tokens =
         SpeculativeConfig::get_instance().num_speculative_tokens();
     CHECK(speculative_tokens == 0 ||
-          (native_dspark_ && speculative_tokens <= 5));
+          (native_dspark_ && speculative_tokens <= 7));
     if (speculative_tokens > 0) {
       CHECK(args_.layers_to_capture() == std::vector<int32_t>({37, 38, 39}));
       CHECK_EQ(args_.n_layers(), 40);
@@ -439,6 +439,34 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               << ", engram_layers=" << args_.engram_layer_ids().size();
   }
 
+  // W8O_NATIVE_COMMIT_TREE_B
+  void commit_tree_branch_b(const std::vector<std::string>& request_ids,
+                            const std::vector<int64_t>& branch_b_lens) {
+    if (request_ids.size() != branch_b_lens.size()) return;
+    std::unordered_map<const kernel::musa::DeepseekV41BatchSnapshotResult*,
+                       std::tuple<std::shared_ptr<kernel::musa::DeepseekV41BatchSnapshotResult>,
+                                  std::vector<int64_t>, std::vector<int64_t>, std::vector<int64_t>>>
+        batch_commits;
+    for (size_t i = 0; i < request_ids.size(); ++i) {
+      if (branch_b_lens[i] < 2) continue;
+      auto it = pending_verifications_.find(request_ids[i]);
+      if (it == pending_verifications_.end() || !it->second->batch_snap) continue;
+      auto& pend = it->second;
+      auto& entry = batch_commits[pend->batch_snap.get()];
+      if (!std::get<0>(entry)) std::get<0>(entry) = pend->batch_snap;
+      std::get<1>(entry).push_back(pend->batch_req_idx);
+      std::get<2>(entry).push_back(branch_b_lens[i]);
+      std::get<3>(entry).push_back(pend->begin);
+    }
+    for (auto& kv : batch_commits) {
+      kernel::musa::deepseek_v41_commit_tree_branch_b_fused(
+          *std::get<0>(kv.second),
+          std::get<1>(kv.second),
+          std::get<2>(kv.second),
+          std::get<3>(kv.second));
+    }
+  }
+
   void precapture_graphs(std::vector<KVCache>& kv_caches,
                          int32_t num_speculative_tokens) override {
     // Wave 5J-4: Single-node hybrid mode sets prefill_role_mode() true for prefill opts,
@@ -511,7 +539,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       const int64_t table_cols =
           std::max<int64_t>(1, (cap + swa_block_size - 1) / swa_block_size);
       for (int64_t b : buckets) {
-        if (b < 1 || b > 16 || b * per_req_q > 96) {
+        if (b < 1 || b > 16 || b * per_req_q > 128) {
           continue;
         }
         if (b > 1 && !batched_decode_) {
@@ -544,9 +572,161 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             torch::arange(
                 cap - per_req_q, cap, options_.dtype(torch::kInt32))
                 .repeat({b});
-        LOG(INFO) << "Pre-capturing DP1 DecodeGraph bucket B=" << b
-                  << " q=" << per_req_q << " cap=" << cap;
-        (void)forward(tokens, positions, kv_caches, params);
+        // W8R_PRECAPTURE_Q6_MAX_B
+        static const bool w8o_only_q8 =
+            util::get_bool_env("XLLM_DSV41_W8O_PRECAPTURE_ONLY_Q8", false);
+        static const int64_t w8r_q6_max_b =
+            util::get_int_env("XLLM_DSV41_W8R_PRECAPTURE_Q6_MAX_B", 0);
+        static const int64_t w8r_q6_min_b =
+            util::get_int_env("XLLM_DSV41_W8R_PRECAPTURE_Q6_MIN_B", 0);
+        const bool skip_q6 =
+            (per_req_q == 6) &&
+            (w8o_only_q8 || (w8r_q6_max_b > 0 && b > w8r_q6_max_b) ||
+             (w8r_q6_min_b > 0 && b < w8r_q6_min_b));
+        if (!skip_q6) {
+          LOG(INFO) << "Pre-capturing DP1 DecodeGraph bucket B=" << b
+                    << " q=" << per_req_q << " cap=" << cap;
+          (void)forward(tokens, positions, kv_caches, params);
+        }
+      }
+      // W8N-2: optional pre-capture of q=8 buckets for Dynamic K_SUFFIX (zero runtime capture stall!)
+      static const std::vector<int64_t> q8_buckets = []() {
+        std::vector<int64_t> out;
+        const char* e = std::getenv("XLLM_DSV41_W8N_PRECAPTURE_Q8_BUCKETS");
+        if (e && e[0]) {
+          std::stringstream ss(e);
+          std::string item;
+          while (std::getline(ss, item, ',')) {
+            if (!item.empty()) out.push_back(std::stoll(item));
+          }
+        }
+        return out;
+      }();
+      // W8O_PRECAPTURE_Q8_ONLY_CHECK
+      if ((per_req_q == 6 || per_req_q == 8) && !q8_buckets.empty()) {
+        const int64_t q8 = 8;
+        for (int64_t b : q8_buckets) {
+          if (b < 1 || b > 16 || b * q8 > 128) continue;
+          if (b > 1 && !batched_decode_) continue;
+          ModelInputParams params;
+          params.execution_batch.num_reqs = static_cast<int32_t>(b);
+          params.execution_batch.is_prefilling.assign(static_cast<size_t>(b), 0);
+          params.meta.num_sequences = static_cast<int32_t>(b);
+          params.meta.is_graph_warmup = true;
+          params.is_spec_verify = true;
+          params.attention.host.q_seq_lens.reserve(static_cast<size_t>(b) + 1);
+          params.attention.host.kv_seq_lens.reserve(static_cast<size_t>(b) + 1);
+          params.attention.host.q_seq_lens.push_back(0);
+          params.attention.host.kv_seq_lens.push_back(0);
+          for (int64_t r = 1; r <= b; ++r) {
+            params.attention.host.q_seq_lens.push_back(static_cast<int32_t>(r * q8));
+            params.attention.host.kv_seq_lens.push_back(static_cast<int32_t>(r * cap));
+          }
+          params.multi_block_tables.reserve(static_cast<size_t>(min_tables));
+          for (int64_t t = 0; t < min_tables; ++t) {
+            params.multi_block_tables.emplace_back(
+                torch::zeros({b, table_cols}, torch::kInt32));
+          }
+          const torch::Tensor tokens =
+              torch::zeros({b * q8}, options_.dtype(torch::kInt32));
+          const torch::Tensor positions =
+              torch::arange(cap - q8, cap, options_.dtype(torch::kInt32)).repeat({b});
+          LOG(INFO) << "Pre-capturing DP1 DecodeGraph W8N q=8 bucket B=" << b
+                    << " q=" << q8 << " cap=" << cap;
+          (void)forward(tokens, positions, kv_caches, params);
+        }
+      }
+      // W8W_PRECAPTURE_Q10_BUCKETS: pre-capture q=10 (K=9) buckets for 2-Pass Chained DSpark!
+      static const std::vector<int64_t> q10_buckets = []() {
+        std::vector<int64_t> out;
+        const char* e = std::getenv("XLLM_DSV41_W8W_PRECAPTURE_Q10_BUCKETS");
+        if (e && e[0]) {
+          std::stringstream ss(e);
+          std::string item;
+          while (std::getline(ss, item, ',')) {
+            if (!item.empty()) out.push_back(std::stoll(item));
+          }
+        }
+        return out;
+      }();
+      if (per_req_q == 6 && !q10_buckets.empty()) {
+        const int64_t q10 = 10;
+        for (int64_t b : q10_buckets) {
+          if (b < 1 || b > 16 || b * q10 > 128) continue;
+          if (b > 1 && !batched_decode_) continue;
+          ModelInputParams params;
+          params.execution_batch.num_reqs = static_cast<int32_t>(b);
+          params.execution_batch.is_prefilling.assign(static_cast<size_t>(b), 0);
+          params.meta.num_sequences = static_cast<int32_t>(b);
+          params.meta.is_graph_warmup = true;
+          params.is_spec_verify = true;
+          params.attention.host.q_seq_lens.reserve(static_cast<size_t>(b) + 1);
+          params.attention.host.kv_seq_lens.reserve(static_cast<size_t>(b) + 1);
+          params.attention.host.q_seq_lens.push_back(0);
+          params.attention.host.kv_seq_lens.push_back(0);
+          for (int64_t r = 1; r <= b; ++r) {
+            params.attention.host.q_seq_lens.push_back(static_cast<int32_t>(r * q10));
+            params.attention.host.kv_seq_lens.push_back(static_cast<int32_t>(r * cap));
+          }
+          params.multi_block_tables.reserve(static_cast<size_t>(min_tables));
+          for (int64_t t = 0; t < min_tables; ++t) {
+            params.multi_block_tables.emplace_back(
+                torch::zeros({b, table_cols}, torch::kInt32));
+          }
+          const torch::Tensor tokens =
+              torch::zeros({b * q10}, options_.dtype(torch::kInt32));
+          const torch::Tensor positions =
+              torch::arange(cap - q10, cap, options_.dtype(torch::kInt32)).repeat({b});
+          LOG(INFO) << "Pre-capturing DP1 DecodeGraph W8W q=10 bucket B=" << b
+                    << " q=" << q10 << " cap=" << cap;
+          (void)forward(tokens, positions, kv_caches, params);
+        }
+      }
+      // W8X_PRECAPTURE_Q4_BUCKETS: pre-capture q=4 (K=3) buckets for adaptive high-B!
+      static const std::vector<int64_t> q4_buckets = []() {
+        std::vector<int64_t> out;
+        const char* e = std::getenv("XLLM_DSV41_W8X_PRECAPTURE_Q4_BUCKETS");
+        if (e && e[0]) {
+          std::stringstream ss(e);
+          std::string item;
+          while (std::getline(ss, item, ',')) {
+            if (!item.empty()) out.push_back(std::stoll(item));
+          }
+        }
+        return out;
+      }();
+      if (per_req_q == 6 && !q4_buckets.empty()) {
+        const int64_t q4 = 4;
+        for (int64_t b : q4_buckets) {
+          if (b < 1 || b > 16 || b * q4 > 128) continue;
+          if (b > 1 && !batched_decode_) continue;
+          ModelInputParams params;
+          params.execution_batch.num_reqs = static_cast<int32_t>(b);
+          params.execution_batch.is_prefilling.assign(static_cast<size_t>(b), 0);
+          params.meta.num_sequences = static_cast<int32_t>(b);
+          params.meta.is_graph_warmup = true;
+          params.is_spec_verify = true;
+          params.attention.host.q_seq_lens.reserve(static_cast<size_t>(b) + 1);
+          params.attention.host.kv_seq_lens.reserve(static_cast<size_t>(b) + 1);
+          params.attention.host.q_seq_lens.push_back(0);
+          params.attention.host.kv_seq_lens.push_back(0);
+          for (int64_t r = 1; r <= b; ++r) {
+            params.attention.host.q_seq_lens.push_back(static_cast<int32_t>(r * q4));
+            params.attention.host.kv_seq_lens.push_back(static_cast<int32_t>(r * cap));
+          }
+          params.multi_block_tables.reserve(static_cast<size_t>(min_tables));
+          for (int64_t t = 0; t < min_tables; ++t) {
+            params.multi_block_tables.emplace_back(
+                torch::zeros({b, table_cols}, torch::kInt32));
+          }
+          const torch::Tensor tokens =
+              torch::zeros({b * q4}, options_.dtype(torch::kInt32));
+          const torch::Tensor positions =
+              torch::arange(cap - q4, cap, options_.dtype(torch::kInt32)).repeat({b});
+          LOG(INFO) << "Pre-capturing DP1 DecodeGraph W8X q=4 bucket B=" << b
+                    << " q=" << q4 << " cap=" << cap;
+          (void)forward(tokens, positions, kv_caches, params);
+        }
       }
     }
   }
@@ -799,7 +979,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         dp_max_context_length = max_ctx;
       }
       const bool pad_to_max_b =
-          active_uniform_q && active_q >= 1 && active_q <= 6 && max_b >= 1 &&
+          active_uniform_q && active_q >= 1 && active_q <= 8 && max_b >= 1 &&
           max_b <= 64 && (active_q > 1 || max_b > 1);
       if (pad_to_max_b) {
         const int32_t target_toks = max_b * active_q;
@@ -860,7 +1040,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                !(params.embedding.input_embedding.defined() &&
                  params.embedding.input_embedding.numel() > 0) &&
                requests >= 2 && requests <= 32 &&
-               (per_req_q == 1 || (params.is_spec_verify && per_req_q <= 6)) &&
+               (per_req_q == 1 || (params.is_spec_verify && per_req_q <= 16)) &&  // W8N_NATIVE_Q16_1
                decode_graph_->supports_length(active_context_length) &&
                // W7I_3_NO_PAD_OVER_DYN_CAP: Never pad dummy reqs when eager fallback will trigger (>32K).
                ([&]() {
@@ -1561,7 +1741,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         active_tokens.numel() <= max_graph_tokens &&
         (active_per_req_q == 1 ||
          ((params.is_spec_verify || idle_dp_shard) &&
-          active_per_req_q <= 6));
+          active_per_req_q <= 16));
     if (dp_size() > 1) {
       dp_guard.emplace(layer::DeepseekV41DpStepContext{
           &parallel_args_, &dp_token_nums, dp_uniform_rows});
@@ -1655,7 +1835,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             input, dp_any_needs_capture, run_fn);
       } else if (w5q_graph_greedy && target_greedy_head && full_decode_graph_ &&
                  dp_size() == 1 && !owner_attention_ &&
-                 active_tokens.numel() > 0 && active_tokens.numel() <= 96) {
+                 active_tokens.numel() > 0 && active_tokens.numel() <= 128) {
         auto run_greedy_fn = [this, &run_fn](
                                  const layer::DeepseekV41DecodeInputs& value,
                                  int64_t capacity) {
@@ -2695,7 +2875,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
            "rollback";
     CHECK_EQ(context_lengths.size(), static_cast<size_t>(requests));
     CHECK_GT(per_req_q, 0);
-    CHECK_LE(per_req_q, 6);
+    CHECK_LE(per_req_q, 16);  // W8N_NATIVE_Q16_2
     CHECK(requests == 1 || selective_spec_commit_)
         << "Batched Native DSpark requires selective_spec_commit";
     CHECK_EQ(caches.size(), static_cast<size_t>(args_.n_layers()));

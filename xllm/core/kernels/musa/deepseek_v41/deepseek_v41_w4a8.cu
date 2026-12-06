@@ -769,17 +769,21 @@ std::optional<DeepseekV41W4A8Dispatch> dispatch(const torch::Tensor& input,
       util::get_bool_env("XLLM_DSV41_W7A_W4A8_CAP96", false);
   const bool w4_small_eligible =
       !compact && static_scale > 0.0 &&
-      (local_experts == 48 || local_experts == 16) &&
-      (input.size(1) == 5120 || input.size(1) == 2304);
+      (local_experts == 48 || local_experts == 96 || local_experts == 192 || local_experts == 16) &&
+      (input.size(1) == 5120 || input.size(1) == 2304 || (input.size(1) % 256) == 0);
   static const int64_t w7g_cap64_max_m =
       util::get_int_env("XLLM_DSV41_W7G_W4A8_CAP64_MAX_M", 64);
-  const int64_t eff_cap64_lim = (local_experts == 48) ? w7g_cap64_max_m : int64_t{64};
-  const bool use_cap64 = w6t_cap64 && w4_small_eligible && rows_per_expert <= eff_cap64_lim;
+  const int64_t eff_cap64_lim = (local_experts >= 48) ? w7g_cap64_max_m : int64_t{64};
+  static const bool w8_cap32 =
+      util::get_bool_env("XLLM_DSV41_W8_W4A8_CAP32", false);
+  const bool use_cap32 = w8_cap32 && w4_small_eligible && rows_per_expert <= 32;
+  const bool use_cap64 = !use_cap32 && w6t_cap64 && w4_small_eligible && rows_per_expert <= eff_cap64_lim;
   const bool use_cap96 =
-      w7a_cap96 && w4_small_eligible && !use_cap64 && rows_per_expert > 64 && rows_per_expert <= 96;
+      w7a_cap96 && w4_small_eligible && !use_cap32 && !use_cap64 && rows_per_expert > 64 && rows_per_expert <= 96;
   const int64_t capacity =
-      use_cap64 ? int64_t{64}
-                : (use_cap96 ? int64_t{96} : ((rows_per_expert + 127) / 128 * 128));
+      use_cap32 ? int64_t{32}
+                : (use_cap64 ? int64_t{64}
+                             : (use_cap96 ? int64_t{96} : ((rows_per_expert + 127) / 128 * 128)));
   torch::Tensor output =
       torch::empty({local_experts, capacity, input.size(1)},
                    input.options().dtype(torch::kFloat8_e4m3fn));
@@ -876,6 +880,347 @@ std::optional<DeepseekV41W4A8Dispatch> dispatch(const torch::Tensor& input,
 
 }  // namespace
 
+
+// Wave 8H: Global Power-of-Two-Choices (P2C) EP8 Decode Work-Stealing!
+// 100% deterministic across all 8 ranks, zero inter-GPU comm, 100% bit-exact, MUSA-Graph safe.
+// Expert e = 48*p + loc (p in 0..7, loc in 0..47):
+//   If loc < p2c_slots (multiple of 7, k = p2c_slots/7):
+//     primary = p (slot loc), secondary = (p + 1 + (loc % 7)) & 7
+//     on secondary rank r: delta = (r - p) & 7 in 1..7, slot = 48 + (delta - 1)*k + (loc / 7).
+__global__ void __launch_bounds__(256) w8_p2c_plan_kernel(
+    const int64_t* __restrict__ expert_ids,
+    int32_t* __restrict__ counts,
+    int32_t* __restrict__ route_rows,
+    int64_t* __restrict__ mapped_ids,
+    int32_t total_routes,
+    int32_t my_rank,
+    int32_t p2c_slots,
+    int32_t split_min_cnt) {
+  __shared__ int32_t s_cnt[384];
+  __shared__ int16_t s_ids[768];
+  __shared__ int8_t s_owner[384];
+  __shared__ int16_t s_myslot[384];
+  __shared__ int8_t s_mypar[384];
+  __shared__ uint16_t s_split_occ[768];
+  __shared__ int32_t s_slot_cnt[96];
+  __shared__ int32_t s_load[8];
+  __shared__ uint32_t s_def_lo[8];
+  __shared__ uint32_t s_def_hi[8];
+  __shared__ uint32_t s_big_lo[8];
+  __shared__ uint32_t s_big_hi[8];
+  __shared__ int32_t s_has_split;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;   // 0..7 = primary rank p
+  const int32_t lane = tid & 31;   // 0..31
+  const int32_t total_slots = 48 + p2c_slots;
+  const int32_t k_per_rank = (p2c_slots * 37) >> 8;  // exact p2c_slots / 7 for <= 42
+
+  for (int32_t i = tid; i < 384; i += 256) {
+    s_cnt[i] = 0;
+    s_owner[i] = -3;
+  }
+  if (tid < 96) s_slot_cnt[tid] = 0;
+  if (tid < 8) {
+    s_load[tid] = 0;
+    s_def_lo[tid] = 0u;
+    s_def_hi[tid] = 0u;
+    s_big_lo[tid] = 0u;
+    s_big_hi[tid] = 0u;
+  }
+  if (tid == 0) s_has_split = 0;
+  __syncthreads();
+
+  // Phase 1: Parallel route load + count
+  for (int32_t r = tid; r < total_routes; r += 256) {
+    const int32_t e = static_cast<int32_t>(expert_ids[r]);
+    s_ids[r] = static_cast<int16_t>(e);
+    if (e >= 0 && e < 384) {
+      atomicAdd(&s_cnt[e], 1);
+    }
+  }
+  __syncthreads();
+
+  // Phase 2: 8 warps = 8 ranks (p = warp) classify fixed/split/deferred in parallel!
+  const int32_t p = warp;
+  const int32_t e_base = p * 48;
+  int32_t my_load = 0;
+  uint32_t def_lo_bit = 0u, def_hi_bit = 0u, big_lo_bit = 0u, big_hi_bit = 0u;
+
+  // First 32 local experts [0..31]
+  {
+    const int32_t loc = lane;
+    const int32_t e = e_base + loc;
+    const int32_t c = s_cnt[e];
+    if (c > 0) {
+      if (loc >= p2c_slots) {
+        s_owner[e] = static_cast<int8_t>(p);
+        my_load += ((c + 15) >> 4) * 64 + c;
+      } else if (split_min_cnt > 0 && c >= split_min_cnt) {
+        const int32_t q7 = (loc * 37) >> 8;
+        const int32_t rem7 = loc - q7 * 7;
+        const int32_t s = (p + 1 + rem7) & 7;
+        s_owner[e] = -1;
+        atomicOr(&s_has_split, 1);
+        const int32_t c0 = (c + 1) >> 1;
+        const int32_t c1 = c >> 1;
+        my_load += ((c0 + 15) >> 4) * 64 + c0;
+        atomicAdd(&s_load[s], ((c1 + 15) >> 4) * 64 + c1);
+      } else {
+        s_owner[e] = -2;
+        if (c > 16) big_lo_bit = 1u;
+        else def_lo_bit = 1u;
+      }
+    }
+  }
+  // Remaining 16 local experts [32..47]
+  if (lane < 16) {
+    const int32_t loc = 32 + lane;
+    const int32_t e = e_base + loc;
+    const int32_t c = s_cnt[e];
+    if (c > 0) {
+      if (loc >= p2c_slots) {
+        s_owner[e] = static_cast<int8_t>(p);
+        my_load += ((c + 15) >> 4) * 64 + c;
+      } else if (split_min_cnt > 0 && c >= split_min_cnt) {
+        const int32_t q7 = (loc * 37) >> 8;
+        const int32_t rem7 = loc - q7 * 7;
+        const int32_t s = (p + 1 + rem7) & 7;
+        s_owner[e] = -1;
+        atomicOr(&s_has_split, 1);
+        const int32_t c0 = (c + 1) >> 1;
+        const int32_t c1 = c >> 1;
+        my_load += ((c0 + 15) >> 4) * 64 + c0;
+        atomicAdd(&s_load[s], ((c1 + 15) >> 4) * 64 + c1);
+      } else {
+        s_owner[e] = -2;
+        if (c > 16) big_hi_bit = 1u;
+        else def_hi_bit = 1u;
+      }
+    }
+  }
+  // Warp-reduce primary load and pack deferred bitmasks
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    my_load += __shfl_xor_sync(0xffffffffu, my_load, off);
+  }
+  const uint32_t m_def_lo = __ballot_sync(0xffffffffu, def_lo_bit != 0u);
+  const uint32_t m_def_hi = __ballot_sync(0xffffffffu, def_hi_bit != 0u);
+  const uint32_t m_big_lo = __ballot_sync(0xffffffffu, big_lo_bit != 0u);
+  const uint32_t m_big_hi = __ballot_sync(0xffffffffu, big_hi_bit != 0u);
+  if (lane == 0) {
+    if (my_load > 0) atomicAdd(&s_load[p], my_load);
+    s_def_lo[p] = m_def_lo;
+    s_def_hi[p] = m_def_hi;
+    s_big_lo[p] = m_big_lo;
+    s_big_hi[p] = m_big_hi;
+  }
+  __syncthreads();
+
+  // Phase 2b: Thread 0 assigns ONLY active deferred bits via __ffs (zero div, ~15-40 ops total!)
+  if (tid == 0) {
+    int32_t load[8];
+#pragma unroll
+    for (int32_t r = 0; r < 8; ++r) load[r] = s_load[r];
+
+    auto assign_mask = [&](int32_t rp, uint32_t mask, int32_t loc_off) {
+      const int32_t base_e = rp * 48 + loc_off;
+      while (mask != 0u) {
+        const int32_t bit = __ffs(static_cast<int32_t>(mask)) - 1;
+        mask &= mask - 1u;
+        const int32_t loc = loc_off + bit;
+        const int32_t e = base_e + bit;
+        const int32_t c = s_cnt[e];
+        const int32_t q7 = (loc * 37) >> 8;
+        const int32_t rem7 = loc - q7 * 7;
+        const int32_t s = (rp + 1 + rem7) & 7;
+        const int32_t w = (load[s] < load[rp]) ? s : rp;
+        s_owner[e] = static_cast<int8_t>(w);
+        load[w] += ((c + 15) >> 4) * 64 + c;
+      }
+    };
+#pragma unroll
+    for (int32_t rp = 0; rp < 8; ++rp) {
+      if (s_big_lo[rp]) assign_mask(rp, s_big_lo[rp], 0);
+      if (s_big_hi[rp]) assign_mask(rp, s_big_hi[rp], 32);
+    }
+#pragma unroll
+    for (int32_t rp = 0; rp < 8; ++rp) {
+      if (s_def_lo[rp]) assign_mask(rp, s_def_lo[rp], 0);
+      if (s_def_hi[rp]) assign_mask(rp, s_def_hi[rp], 32);
+    }
+
+    if (s_has_split) {
+      for (int32_t r = 0; r < total_routes; ++r) {
+        const int32_t e = static_cast<int32_t>(s_ids[r]);
+        if (e >= 0 && e < 384 && s_owner[e] == -1) {
+          // Reuse s_cnt[e] descending from initial c down to 1 -> parity (c_rem & 1) is 100% deterministic!
+          s_split_occ[r] = static_cast<uint16_t>(--s_cnt[e]);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  // Phase 3: Parallel 8-warp local slot lookup (zero e/48 division!)
+  auto fill_myslot = [&](int32_t loc) {
+    const int32_t e = e_base + loc;
+    const int8_t ow = s_owner[e];
+    int16_t ms = -1;
+    int8_t mp = -1;
+    if (ow == my_rank) {
+      if (p == my_rank) {
+        ms = static_cast<int16_t>(loc);
+      } else {
+        const int32_t delta = (my_rank - p) & 7;
+        const int32_t q7 = (loc * 37) >> 8;
+        ms = static_cast<int16_t>(48 + (delta - 1) * k_per_rank + q7);
+      }
+    } else if (ow == -1) {
+      const int32_t q7 = (loc * 37) >> 8;
+      const int32_t rem7 = loc - q7 * 7;
+      const int32_t s = (p + 1 + rem7) & 7;
+      if (p == my_rank) {
+        ms = static_cast<int16_t>(loc);
+        mp = 0;
+      } else if (s == my_rank) {
+        const int32_t delta = (my_rank - p) & 7;
+        ms = static_cast<int16_t>(48 + (delta - 1) * k_per_rank + q7);
+        mp = 1;
+      }
+    }
+    s_myslot[e] = ms;
+    s_mypar[e] = mp;
+  };
+  fill_myslot(lane);
+  if (lane < 16) fill_myslot(32 + lane);
+  __syncthreads();
+
+  for (int32_t r = tid; r < total_routes; r += 256) {
+    const int32_t e = static_cast<int32_t>(s_ids[r]);
+    int32_t slot = (e >= 0 && e < 384) ? static_cast<int32_t>(s_myslot[e]) : -1;
+    if (slot >= 0) {
+      const int8_t par = s_mypar[e];
+      if (par >= 0 && ((s_split_occ[r] & 1u) != static_cast<uint32_t>(par))) {
+        slot = -1;
+      }
+    }
+    if (slot >= 0) {
+      const int32_t row = atomicAdd(&s_slot_cnt[slot], 1);
+      mapped_ids[r] = static_cast<int64_t>(slot);
+      route_rows[r] = row;
+    } else {
+      mapped_ids[r] = -1;
+      route_rows[r] = -1;
+    }
+  }
+  __syncthreads();
+
+  if (tid < total_slots) {
+    counts[tid] = s_slot_cnt[tid];
+  }
+}
+
+__global__ void __launch_bounds__(256) w8_p2c_quant_kernel(
+    const c10::BFloat16* __restrict__ input,
+    const int64_t* __restrict__ mapped_ids,
+    const int32_t* __restrict__ route_rows,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t hidden,
+    int32_t topk,
+    int32_t capacity,
+    float static_scale) {
+  const int32_t route = static_cast<int32_t>(blockIdx.x);
+  const int32_t row = route_rows[route];
+  if (row < 0) return;
+  const int64_t slot = mapped_ids[route];
+  if (slot < 0) return;
+  const int64_t dst_row = slot * static_cast<int64_t>(capacity) + static_cast<int64_t>(row);
+  if (threadIdx.x == 0) {
+    scales[dst_row] = static_scale;
+  }
+  const int32_t token = route / topk;
+  const float inv_s = 1.0f / static_scale;
+  const int32_t vec4_cols = hidden >> 2;
+  const uint2* src_v = reinterpret_cast<const uint2*>(
+      input + static_cast<int64_t>(token) * hidden);
+  uint32_t* dst_v = reinterpret_cast<uint32_t*>(
+      output + dst_row * hidden);
+  for (int32_t c = static_cast<int32_t>(threadIdx.x); c < vec4_cols; c += 256) {
+    const uint2 iv = __ldg(src_v + c);
+    const float f0 = __uint_as_float((iv.x & 0xffffu) << 16) * inv_s;
+    const float f1 = __uint_as_float(iv.x & 0xffff0000u) * inv_s;
+    const float f2 = __uint_as_float((iv.y & 0xffffu) << 16) * inv_s;
+    const float f3 = __uint_as_float(iv.y & 0xffff0000u) * inv_s;
+    dst_v[c] = w5s_cvt_f32x4_e4m3x4(f0, f1, f2, f3);
+  }
+}
+
+DeepseekV41W4A8P2cDispatch deepseek_v41_w4a8_dispatch_p2c(
+    const torch::Tensor& input,
+    const torch::Tensor& expert_ids,
+    int64_t my_rank,
+    int64_t p2c_slots,
+    double static_scale,
+    int64_t split_min_cnt) {
+  CHECK(input.defined() && input.device().type() == torch::kPrivateUse1);
+  check_gpu_contiguous(input, input.device(), torch::kBFloat16);
+  check_gpu_contiguous(expert_ids, input.device(), torch::kInt64);
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(expert_ids.dim(), 2);
+  CHECK_EQ(input.size(0), expert_ids.size(0));
+  CHECK_LE(expert_ids.numel(), 768);
+  CHECK_GT(static_scale, 0.0);
+  CHECK_EQ(input.size(1) % 4, 0);
+  CHECK(my_rank >= 0 && my_rank < 8);
+  CHECK(p2c_slots > 0 && p2c_slots <= 42 && (p2c_slots % 7) == 0);
+  torch::DeviceGuard guard(input.device());
+  const int64_t total_slots = 48 + p2c_slots;
+  const int64_t rows_per_expert = input.size(0);
+  static const bool w8_cap32 = util::get_bool_env("XLLM_DSV41_W8_W4A8_CAP32", false);
+  static const bool w6t_cap64 = util::get_bool_env("XLLM_DSV41_W6T_W4A8_CAP64", false);
+  static const bool w7a_cap96 = util::get_bool_env("XLLM_DSV41_W7A_W4A8_CAP96", false);
+  static const int64_t w7g_cap64_max_m = util::get_int_env("XLLM_DSV41_W7G_W4A8_CAP64_MAX_M", 64);
+  const bool use_cap32 = w8_cap32 && rows_per_expert <= 32;
+  const bool use_cap64 = !use_cap32 && w6t_cap64 && rows_per_expert <= w7g_cap64_max_m;
+  const bool use_cap96 = !use_cap32 && !use_cap64 && w7a_cap96 && rows_per_expert > 64 && rows_per_expert <= 96;
+  const int64_t capacity = use_cap32 ? int64_t{32}
+      : (use_cap64 ? int64_t{64} : (use_cap96 ? int64_t{96} : ((rows_per_expert + 127) / 128 * 128)));
+  torch::Tensor output = torch::empty({total_slots, capacity, input.size(1)},
+                                      input.options().dtype(torch::kFloat8_e4m3fn));
+  torch::Tensor scales = torch::empty({total_slots, capacity, 1},
+                                      input.options().dtype(torch::kFloat32));
+  torch::Tensor counts = torch::empty({total_slots},
+                                      input.options().dtype(torch::kInt32));
+  torch::Tensor route_rows = torch::empty(expert_ids.sizes(),
+                                          input.options().dtype(torch::kInt32));
+  torch::Tensor mapped_ids = torch::empty(expert_ids.sizes(),
+                                          input.options().dtype(torch::kInt64));
+  auto stream = current_musa_stream(input.device());
+  w8_p2c_plan_kernel<<<1, 256, 0, stream>>>(
+      expert_ids.data_ptr<int64_t>(),
+      counts.data_ptr<int32_t>(),
+      route_rows.data_ptr<int32_t>(),
+      mapped_ids.data_ptr<int64_t>(),
+      static_cast<int32_t>(expert_ids.numel()),
+      static_cast<int32_t>(my_rank),
+      static_cast<int32_t>(p2c_slots),
+      static_cast<int32_t>(split_min_cnt));
+  w8_p2c_quant_kernel<<<static_cast<uint32_t>(expert_ids.numel()), 256, 0, stream>>>(
+      input.data_ptr<c10::BFloat16>(),
+      mapped_ids.data_ptr<int64_t>(),
+      route_rows.data_ptr<int32_t>(),
+      output.data_ptr<c10::Float8_e4m3fn>(),
+      scales.data_ptr<float>(),
+      static_cast<int32_t>(input.size(1)),
+      static_cast<int32_t>(expert_ids.size(1)),
+      static_cast<int32_t>(capacity),
+      static_cast<float>(static_scale));
+  check_musa_kernel_launch("V4.1 W8H P2C dispatch+quant");
+  return {output, scales, counts, route_rows, mapped_ids};
+}
+
 DeepseekV41W4A8Dispatch deepseek_v41_w4a8_dispatch(
     const torch::Tensor& input,
     const torch::Tensor& expert_ids,
@@ -889,6 +1234,127 @@ DeepseekV41W4A8Dispatch deepseek_v41_w4a8_dispatch(
                   static_scale,
                   false)
       .value();
+}
+
+
+// Wave 8J: Zero-quant coalesced uint4 scatter for already-packed FP8 prefill activations!
+__global__ void __launch_bounds__(256) w8j_dispatch_fp8_copy_kernel(
+    const c10::Float8_e4m3fn* __restrict__ input,
+    const int64_t* __restrict__ expert_ids,
+    c10::Float8_e4m3fn* __restrict__ output,
+    float* __restrict__ scales,
+    int32_t* __restrict__ counts,
+    int32_t* __restrict__ route_rows,
+    int32_t hidden,
+    int32_t topk,
+    int32_t first_expert,
+    int32_t experts,
+    int32_t capacity,
+    float static_scale) {
+  const int32_t route = static_cast<int32_t>(blockIdx.x);
+  const int64_t local_expert = expert_ids[route] - static_cast<int64_t>(first_expert);
+  if (local_expert < 0 || local_expert >= static_cast<int64_t>(experts)) {
+    if (threadIdx.x == 0) route_rows[route] = -1;
+    return;
+  }
+  __shared__ int32_t s_row;
+  if (threadIdx.x == 0) {
+    const int32_t r = atomicAdd(counts + local_expert, 1);
+    s_row = r;
+    route_rows[route] = r;
+    scales[local_expert * static_cast<int64_t>(capacity) + static_cast<int64_t>(r)] = static_scale;
+  }
+  __syncthreads();
+  const int32_t row = s_row;
+  const int32_t token = route / topk;
+  const int64_t dst_row = local_expert * static_cast<int64_t>(capacity) + static_cast<int64_t>(row);
+  const int32_t vec16 = hidden >> 4;
+  const uint4* src_v = reinterpret_cast<const uint4*>(input + static_cast<int64_t>(token) * hidden);
+  uint4* dst_v = reinterpret_cast<uint4*>(output + dst_row * hidden);
+  for (int32_t c = static_cast<int32_t>(threadIdx.x); c < vec16; c += 256) {
+    dst_v[c] = __ldg(src_v + c);
+  }
+}
+
+std::optional<DeepseekV41W4A8Dispatch> deepseek_v41_w4a8_dispatch_compact_prefill(
+    const torch::Tensor& input,
+    const torch::Tensor& expert_ids,
+    int64_t first_expert,
+    int64_t local_experts,
+    double static_scale,
+    int64_t max_cap) {
+  CHECK(input.defined() && input.device().type() == torch::kPrivateUse1);
+  CHECK(input.scalar_type() == torch::kFloat8_e4m3fn ||
+        input.scalar_type() == torch::kUInt8 ||
+        input.scalar_type() == torch::kBFloat16);
+  CHECK(input.is_contiguous());
+  check_gpu_contiguous(expert_ids, input.device(), torch::kInt64);
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(expert_ids.dim(), 2);
+  CHECK_EQ(input.size(0), expert_ids.size(0));
+  CHECK_GT(static_scale, 0.0);
+  CHECK_EQ(input.size(1) % 16, 0);
+  torch::DeviceGuard guard(input.device());
+  auto stream = current_musa_stream(input.device());
+  torch::Tensor counts =
+      torch::zeros({local_experts}, input.options().dtype(torch::kInt32));
+  const int32_t routes = static_cast<int32_t>(expert_ids.numel());
+  count_local_routes<<<(routes + 255) / 256, 256, 0, stream>>>(
+      expert_ids.data_ptr<int64_t>(),
+      counts.data_ptr<int32_t>(),
+      routes,
+      first_expert,
+      local_experts);
+  const int64_t max_cnt = counts.max().item<int32_t>();
+  if (max_cnt > max_cap) {
+    return std::nullopt;
+  }
+  const int64_t capacity = ((std::max<int64_t>(max_cnt, 1) + 31) / 32) * 32;
+  counts.zero_();
+  torch::Tensor output =
+      torch::empty({local_experts, capacity, input.size(1)},
+                   input.options().dtype(torch::kFloat8_e4m3fn));
+  torch::Tensor scales =
+      torch::empty({local_experts, capacity, 1},
+                   input.options().dtype(torch::kFloat32));
+  torch::Tensor route_rows =
+      torch::empty(expert_ids.sizes(), input.options().dtype(torch::kInt32));
+  if (max_cnt == 0) {
+    route_rows.fill_(-1);
+    return DeepseekV41W4A8Dispatch{output, scales, counts, route_rows};
+  }
+  if (input.scalar_type() == torch::kFloat8_e4m3fn ||
+      input.scalar_type() == torch::kUInt8) {
+    w8j_dispatch_fp8_copy_kernel<<<static_cast<uint32_t>(routes), 256, 0, stream>>>(
+        reinterpret_cast<const c10::Float8_e4m3fn*>(input.data_ptr()),
+        expert_ids.data_ptr<int64_t>(),
+        output.data_ptr<c10::Float8_e4m3fn>(),
+        scales.data_ptr<float>(),
+        counts.data_ptr<int32_t>(),
+        route_rows.data_ptr<int32_t>(),
+        static_cast<int32_t>(input.size(1)),
+        static_cast<int32_t>(expert_ids.size(1)),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(local_experts),
+        static_cast<int32_t>(capacity),
+        static_cast<float>(static_scale));
+  } else {
+    w5s_dispatch_quant_static_hw_kernel<<<static_cast<uint32_t>(routes), 256, 0, stream>>>(
+        input.data_ptr<c10::BFloat16>(),
+        expert_ids.data_ptr<int64_t>(),
+        output.data_ptr<c10::Float8_e4m3fn>(),
+        scales.data_ptr<float>(),
+        counts.data_ptr<int32_t>(),
+        route_rows.data_ptr<int32_t>(),
+        static_cast<int32_t>(input.size(1)),
+        static_cast<int32_t>(expert_ids.size(1)),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(local_experts),
+        static_cast<int32_t>(capacity),
+        static_cast<float>(static_scale));
+  }
+  check_musa_kernel_launch("V4.1 W8J compact lookup prefill dispatch");
+  return DeepseekV41W4A8Dispatch{output, scales, counts, route_rows};
 }
 
 std::optional<DeepseekV41W4A8Dispatch> deepseek_v41_w4a8_dispatch_compact(
@@ -989,8 +1455,11 @@ std::pair<torch::Tensor, torch::Tensor> swiglu_quant(
       util::get_bool_env("XLLM_DSV41_W5Q_FAST_W4A8_QUANT", false);
   static const bool w6o_compact_swiglu =
       util::get_bool_env("XLLM_DSV41_W6O_COMPACT_SWIGLU", true);
+  static const int64_t w8_compact_swiglu_min_cap =
+      util::get_int_env("XLLM_DSV41_W8_COMPACT_SWIGLU_MIN_CAP", 0);
   if (w5s_hw_fp8 && static_scale > 0.0 && (intermediate % kGroupSize) == 0) {
-    if (valid_prefix && w6o_compact_swiglu && gate_up.size(0) <= 64) {
+    if (valid_prefix && w6o_compact_swiglu && gate_up.size(0) <= 64 &&
+        gate_up.size(1) >= w8_compact_swiglu_min_cap) {
       w6o_swiglu_quant_static_compact_kernel<<<60, 256, 0, current_musa_stream(gate_up.device())>>>(
           gate_up.data_ptr<c10::BFloat16>(),
           counts.data_ptr<int32_t>(),
@@ -3503,4 +3972,740 @@ torch::Tensor deepseek_v41_w4a8_decode_fast_int4(
   return out;
 }
 
+// ============================================================================
+// Wave 8B v2: Coalesced 128B-Cacheline SMEM MP31 BF16-WMMA Zero-Sub INT4 MoE!
+// - 32 threads x uint32_t = 128B coalesced HBM read (2 K-groups = 256 INT4s/row!)
+// - Zero-bank-conflict sm_w[Warps][16][36] (stride 36: unique banks on BOTH R & W!)
+// - TileM=8, streaming 1 uint4 A at a time -> ~44-52 regs/thread (4x occupancy!)
+// - Persistent 480-CTA L2-pinned grid (all tiles of same expert run together!)
+// ============================================================================
+namespace {
+
+constexpr int32_t kW8MaxM = 128;
+constexpr int32_t kW8MaxLocalExp = 64;
+constexpr int32_t kW8MaxTopk = 8;
+constexpr int32_t kW8MaxRoutes = kW8MaxM * kW8MaxTopk;  // 1024
+constexpr int32_t kW8MaxTiles = 192;                    // >= 64 + 1024/8 = 192
+
+struct W8WmmaInt4Scratch {
+  torch::Tensor tile_exp;   // [kW8MaxTiles] i32
+  torch::Tensor tile_off;   // [kW8MaxTiles] i32
+  torch::Tensor tile_cnt;   // [kW8MaxTiles] i32
+  torch::Tensor num_tiles;  // [1] i32
+  torch::Tensor slot_tok;   // [kW8MaxRoutes] i32
+  torch::Tensor tok_cnt;    // [kW8MaxM] i32
+  torch::Tensor tok_slots;  // [kW8MaxRoutes] i32
+  torch::Tensor tok_w;      // [kW8MaxRoutes] f32
+  torch::Tensor x_bf16;     // [kW8MaxM * K] bf16
+  torch::Tensor sum_x;      // [kW8MaxM * (K/128)] f32
+  torch::Tensor mid_bf16;   // [kW8MaxRoutes * I] bf16
+  torch::Tensor sum_mid;    // [kW8MaxRoutes * (I/128)] f32
+  torch::Tensor slot_out;   // [kW8MaxRoutes * K] bf16
+  int64_t cap_k = 0;
+  int64_t cap_i = 0;
+};
+
+W8WmmaInt4Scratch& get_w8_wmma_int4_scratch(const torch::Device& dev,
+                                            int64_t K,
+                                            int64_t I) {
+  static std::mutex mu;
+  static std::unordered_map<int, std::unique_ptr<W8WmmaInt4Scratch>> map;
+  std::lock_guard<std::mutex> lk(mu);
+  auto& ptr = map[dev.index()];
+  if (!ptr) ptr = std::make_unique<W8WmmaInt4Scratch>();
+  auto& s = *ptr;
+  if (s.cap_k < K || s.cap_i < I || !s.tile_exp.defined()) {
+    const int64_t ck = std::max<int64_t>(K, s.cap_k);
+    const int64_t ci = std::max<int64_t>(I, s.cap_i);
+    auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(dev);
+    auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
+    s.tile_exp = torch::empty({kW8MaxTiles}, i32);
+    s.tile_off = torch::empty({kW8MaxTiles}, i32);
+    s.tile_cnt = torch::empty({kW8MaxTiles}, i32);
+    s.num_tiles = torch::empty({1}, i32);
+    s.slot_tok = torch::empty({kW8MaxRoutes}, i32);
+    s.tok_cnt = torch::empty({kW8MaxM}, i32);
+    s.tok_slots = torch::empty({kW8MaxRoutes}, i32);
+    s.tok_w = torch::empty({kW8MaxRoutes}, f32);
+    s.x_bf16 = torch::empty({static_cast<int64_t>(kW8MaxM) * ck}, bf16);
+    s.sum_x = torch::empty({static_cast<int64_t>(kW8MaxM) * (ck / 128)}, f32);
+    s.mid_bf16 = torch::empty({static_cast<int64_t>(kW8MaxRoutes) * ci}, bf16);
+    s.sum_mid = torch::empty({static_cast<int64_t>(kW8MaxRoutes) * (ci / 128)}, f32);
+    s.slot_out = torch::empty({static_cast<int64_t>(kW8MaxRoutes) * ck}, bf16);
+    s.cap_k = ck;
+    s.cap_i = ci;
+  }
+  return s;
+}
+
+__device__ __forceinline__ void w8_mma_bf16_m8n16k16(int32_t* acc,
+                                                     const int32_t* a,
+                                                     const int32_t* b) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
+  __musa_wmma_m8n16k16_mma(acc, a, b, acc, 0, 0, 0, 0, 0, 1, 3);
+#endif
+}
+
+__device__ __forceinline__ void w8_i4_word_mma2_m1(int32_t* acc,
+                                                   uint4 va,
+                                                   uint32_t w0,
+                                                   uint32_t w1) {
+  w0 ^= 0x88888888u;
+  w1 ^= 0x88888888u;
+  const int32_t b0[4] = {
+      static_cast<int32_t>(0x43004300u | (w0 & 0x000Fu) | ((w0 & 0x00F0u) << 12)),
+      static_cast<int32_t>(0x43004300u | ((w0 >> 8) & 0x000Fu) | (((w0 >> 8) & 0x00F0u) << 12)),
+      static_cast<int32_t>(0x43004300u | (w1 & 0x000Fu) | ((w1 & 0x00F0u) << 12)),
+      static_cast<int32_t>(0x43004300u | ((w1 >> 8) & 0x000Fu) | (((w1 >> 8) & 0x00F0u) << 12)),
+  };
+  const int32_t a0[2] = {static_cast<int32_t>(va.x), static_cast<int32_t>(va.y)};
+  w8_mma_bf16_m8n16k16(acc, a0, b0);
+
+  const int32_t b1[4] = {
+      static_cast<int32_t>(0x43004300u | ((w0 >> 16) & 0x000Fu) | (((w0 >> 16) & 0x00F0u) << 12)),
+      static_cast<int32_t>(0x43004300u | ((w0 >> 24) & 0x000Fu) | (((w0 >> 24) & 0x00F0u) << 12)),
+      static_cast<int32_t>(0x43004300u | ((w1 >> 16) & 0x000Fu) | (((w1 >> 16) & 0x00F0u) << 12)),
+      static_cast<int32_t>(0x43004300u | ((w1 >> 24) & 0x000Fu) | (((w1 >> 24) & 0x00F0u) << 12)),
+  };
+  const int32_t a1[2] = {static_cast<int32_t>(va.z), static_cast<int32_t>(va.w)};
+  w8_mma_bf16_m8n16k16(acc, a1, b1);
+}
+
+__global__ void w8_wmma_build_tiles_kernel(
+    const int64_t* __restrict__ ids,
+    const float* __restrict__ route_weights,
+    int32_t* __restrict__ tile_exp,
+    int32_t* __restrict__ tile_off,
+    int32_t* __restrict__ tile_cnt,
+    int32_t* __restrict__ num_tiles_out,
+    int32_t* __restrict__ slot_tok,
+    int32_t* __restrict__ tok_cnt,
+    int32_t* __restrict__ tok_slots,
+    float* __restrict__ tok_w,
+    int32_t M,
+    int32_t topk,
+    int32_t first_expert,
+    int32_t local_experts) {
+  __shared__ int32_t s_cnt[kW8MaxLocalExp];
+  __shared__ int32_t s_cur[kW8MaxLocalExp];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  for (int32_t e = tid; e < local_experts; e += 32) {
+    s_cnt[e] = 0;
+  }
+  __syncthreads();
+  const int32_t total_routes = M * topk;
+  for (int32_t r = tid; r < total_routes; r += 32) {
+    const int64_t le = ids[r] - first_expert;
+    if (le >= 0 && le < local_experts) {
+      atomicAdd(&s_cnt[le], 1);
+    }
+  }
+  __syncthreads();
+  if (tid != 0) return;
+
+  int32_t n_tiles = 0;
+  int32_t total_slots = 0;
+  for (int32_t e = 0; e < local_experts; ++e) {
+    const int32_t cnt = s_cnt[e];
+    if (cnt > 0) {
+      s_cur[e] = total_slots;
+      for (int32_t s = 0; s < cnt; s += 8) {
+        tile_exp[n_tiles] = e;
+        tile_off[n_tiles] = total_slots + s;
+        tile_cnt[n_tiles] = (cnt - s < 8) ? (cnt - s) : 8;
+        n_tiles++;
+      }
+      total_slots += cnt;
+    } else {
+      s_cur[e] = -1;
+    }
+  }
+  num_tiles_out[0] = n_tiles;
+
+  for (int32_t t = 0; t < M; ++t) {
+    int32_t c = 0;
+    for (int32_t k = 0; k < topk; ++k) {
+      const int32_t r = t * topk + k;
+      const int64_t le = ids[r] - first_expert;
+      if (le >= 0 && le < local_experts) {
+        const int32_t slot = s_cur[le]++;
+        slot_tok[slot] = t;
+        tok_slots[t * topk + c] = slot;
+        tok_w[t * topk + c] = route_weights[r];
+        c++;
+      }
+    }
+    tok_cnt[t] = c;
+  }
+}
+
+template <bool DoQdq>
+__global__ void __launch_bounds__(128) w8_wmma_prep_x_sum_kernel(
+    const uint16_t* __restrict__ input,
+    __mt_bfloat16* __restrict__ x_bf16,
+    float* __restrict__ sum_x,
+    int32_t K,
+    float in_scale,
+    float inv_in_scale) {
+  const int32_t g = static_cast<int32_t>(blockIdx.x);
+  const int32_t t = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int64_t idx = static_cast<int64_t>(t) * K + static_cast<int64_t>(g) * 128 + tid;
+  float v = w5l_w4_bf16_to_f32(input[idx]);
+  if constexpr (DoQdq) {
+    v = w5l_qdq_fp8_static(v, in_scale, inv_in_scale);
+    const __mt_bfloat16 b = __float2bfloat16_rn(v);
+    x_bf16[idx] = b;
+    v = __bfloat162float(b);
+  }
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, off);
+  }
+  __shared__ float s_w[4];
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  if (lane == 0) s_w[warp] = v;
+  __syncthreads();
+  if (tid == 0) {
+    sum_x[static_cast<int64_t>(t) * (K >> 7) + g] =
+        s_w[0] + s_w[1] + s_w[2] + s_w[3];
+  }
+}
+
+// Wave 8B v2: Coalesced 128B SMEM Gate+Up+SwiGLU (persistent L2-pinned grid, <=52 regs/thread!)
+template <int Warps, bool DoDownQdq>
+__global__ void __launch_bounds__(Warps * 32, 3) w8_wmma_gu_swiglu_v2_kernel(
+    const __mt_bfloat16* __restrict__ X_bf16,
+    const float* __restrict__ sum_x,
+    const int8_t* __restrict__ GU,
+    const uint16_t* __restrict__ GS,
+    const int32_t* __restrict__ tile_exp,
+    const int32_t* __restrict__ tile_off,
+    const int32_t* __restrict__ tile_cnt,
+    const int32_t* __restrict__ num_tiles,
+    const int32_t* __restrict__ slot_tok,
+    __mt_bfloat16* __restrict__ mid_bf16,
+    int32_t I,
+    int32_t K,
+    float down_scale,
+    float inv_down_scale,
+    float limit) {
+  const int32_t nt = num_tiles[0];
+  if (nt <= 0) return;
+
+  __shared__ uint32_t sm_w[Warps][16][36];  // 9216B for Warps=4 (reused as partials!)
+  __shared__ int32_t s_tok[8];
+
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t frag_row = lane >> 2;  // 0..7
+  const int32_t quad = lane & 3;       // 0..3
+  const int32_t acc_row = lane >> 3;   // 0..3
+  const int32_t acc_col = lane & 7;    // 0..7
+
+  const int32_t n_col_blks = I >> 4;
+  const int32_t total_work = nt * n_col_blks;
+  const int32_t k_grp = K >> 7;
+  const int32_t k_dg = K >> 8;     // double-groups (256 INT4s = 128B per row)
+  const int32_t k_u32 = K >> 3;    // uint32_t per INT4 row (= 32 * k_dg)
+  const uint32_t* gu_u32 = reinterpret_cast<const uint32_t*>(GU);
+  const uint4 z4 = make_uint4(0, 0, 0, 0);
+
+  for (int32_t work = static_cast<int32_t>(blockIdx.x); work < total_work;
+       work += static_cast<int32_t>(gridDim.x)) {
+    const int32_t col_blk = work / nt;
+    const int32_t tile = work - col_blk * nt;
+    const int32_t col_base = col_blk << 4;
+    const int32_t e = tile_exp[tile];
+    const int32_t s_off = tile_off[tile];
+    const int32_t bc = tile_cnt[tile];
+
+    if (threadIdx.x < 8) {
+      s_tok[threadIdx.x] =
+          (static_cast<int32_t>(threadIdx.x) < bc) ? slot_tok[s_off + threadIdx.x] : -1;
+    }
+    __syncthreads();
+
+    const bool a_valid = (frag_row < bc);
+    const uint4* a_u4 = a_valid
+        ? reinterpret_cast<const uint4*>(X_bf16 + static_cast<int64_t>(s_tok[frag_row]) * K)
+        : nullptr;
+    const float* sx0_ptr = (acc_row < bc)
+        ? (sum_x + static_cast<int64_t>(s_tok[acc_row]) * k_grp) : nullptr;
+    const float* sx4_ptr = ((acc_row + 4) < bc)
+        ? (sum_x + static_cast<int64_t>(s_tok[acc_row + 4]) * k_grp) : nullptr;
+
+    const int64_t exp_gu = static_cast<int64_t>(e) * (2 * I);
+    float tot_g[4] = {0.f, 0.f, 0.f, 0.f};
+    float tot_u[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int32_t dg = warp; dg < k_dg; dg += Warps) {
+      const int32_t g0 = dg << 1;
+      const int32_t g1 = g0 + 1;
+      const float b0_g0 = sx0_ptr ? (136.0f * __ldg(sx0_ptr + g0)) : 0.0f;
+      const float b4_g0 = sx4_ptr ? (136.0f * __ldg(sx4_ptr + g0)) : 0.0f;
+      const float b0_g1 = sx0_ptr ? (136.0f * __ldg(sx0_ptr + g1)) : 0.0f;
+      const float b4_g1 = sx4_ptr ? (136.0f * __ldg(sx4_ptr + g1)) : 0.0f;
+
+      // Pass 0 = Gate (row_off = col_base), Pass 1 = Up (row_off = I + col_base)
+      for (int pass = 0; pass < 2; ++pass) {
+        const int64_t rbase = exp_gu + (pass ? I : 0) + col_base;
+        const uint32_t* wp = gu_u32 + rbase * k_u32 + (dg << 5) + lane;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+          sm_w[warp][r][lane] = __ldg(wp + static_cast<int64_t>(r) * k_u32);
+        }
+        // Group g0 (cols 0..15 of sm_w[warp])
+        {
+          int32_t acc[4] = {0, 0, 0, 0};
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const int32_t c_idx = (sub << 2) + quad;
+            const uint4 va = a_valid ? __ldg(a_u4 + (g0 << 4) + c_idx) : z4;
+            w8_i4_word_mma2_m1(acc, va, sm_w[warp][frag_row][c_idx],
+                               sm_w[warp][frag_row + 8][c_idx]);
+          }
+          const float s0 = w5l_w4_bf16_to_f32(__ldg(GS + (rbase + acc_col) * k_grp + g0));
+          const float s1 = w5l_w4_bf16_to_f32(__ldg(GS + (rbase + acc_col + 8) * k_grp + g0));
+          float* dst = pass ? tot_u : tot_g;
+          dst[0] = fmaf(s0, __int_as_float(acc[0]) - b0_g0, dst[0]);
+          dst[1] = fmaf(s1, __int_as_float(acc[1]) - b0_g0, dst[1]);
+          dst[2] = fmaf(s0, __int_as_float(acc[2]) - b4_g0, dst[2]);
+          dst[3] = fmaf(s1, __int_as_float(acc[3]) - b4_g0, dst[3]);
+        }
+        // Group g1 (cols 16..31 of sm_w[warp])
+        {
+          int32_t acc[4] = {0, 0, 0, 0};
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const int32_t c_idx = (sub << 2) + quad;
+            const uint4 va = a_valid ? __ldg(a_u4 + (g1 << 4) + c_idx) : z4;
+            w8_i4_word_mma2_m1(acc, va, sm_w[warp][frag_row][16 + c_idx],
+                               sm_w[warp][frag_row + 8][16 + c_idx]);
+          }
+          const float s0 = w5l_w4_bf16_to_f32(__ldg(GS + (rbase + acc_col) * k_grp + g1));
+          const float s1 = w5l_w4_bf16_to_f32(__ldg(GS + (rbase + acc_col + 8) * k_grp + g1));
+          float* dst = pass ? tot_u : tot_g;
+          dst[0] = fmaf(s0, __int_as_float(acc[0]) - b0_g1, dst[0]);
+          dst[1] = fmaf(s1, __int_as_float(acc[1]) - b0_g1, dst[1]);
+          dst[2] = fmaf(s0, __int_as_float(acc[2]) - b4_g1, dst[2]);
+          dst[3] = fmaf(s1, __int_as_float(acc[3]) - b4_g1, dst[3]);
+        }
+      }
+    }
+
+    __syncthreads();
+    float* p_buf = reinterpret_cast<float*>(&sm_w[0][0][0]);
+    // Layout: [warp][2][4][32] = warp*256 + gu*128 + i*32 + lane
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      p_buf[warp * 256 + 0 * 128 + i * 32 + lane] = tot_g[i];
+      p_buf[warp * 256 + 1 * 128 + i * 32 + lane] = tot_u[i];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int32_t local_row = acc_row + (i >= 2 ? 4 : 0);
+        if (local_row < bc) {
+          float gv = p_buf[0 * 256 + 0 * 128 + i * 32 + lane];
+          float uv = p_buf[0 * 256 + 1 * 128 + i * 32 + lane];
+#pragma unroll
+          for (int w = 1; w < Warps; ++w) {
+            gv += p_buf[w * 256 + 0 * 128 + i * 32 + lane];
+            uv += p_buf[w * 256 + 1 * 128 + i * 32 + lane];
+          }
+          const float gc = fminf(gv, limit);
+          const float uc = fminf(limit, fmaxf(-limit, uv));
+          float act = (gc / (1.0f + __expf(-gc))) * uc;
+          if constexpr (DoDownQdq) {
+            act = w5l_qdq_fp8_static(act, down_scale, inv_down_scale);
+          }
+          const int32_t col = col_base + acc_col + ((i & 1) ? 8 : 0);
+          mid_bf16[static_cast<int64_t>(s_off + local_row) * I + col] =
+              __float2bfloat16_rn(act);
+        }
+      }
+    }
+    if (work + static_cast<int32_t>(gridDim.x) < total_work) __syncthreads();
+  }
+}
+
+// Persistent deterministic group-128 sum over mid_bf16 (zero empty CTA waste!)
+__global__ void __launch_bounds__(128) w8_wmma_sum_mid_v2_kernel(
+    const __mt_bfloat16* __restrict__ mid_bf16,
+    const int32_t* __restrict__ tile_off,
+    const int32_t* __restrict__ tile_cnt,
+    const int32_t* __restrict__ num_tiles,
+    float* __restrict__ sum_mid,
+    int32_t I) {
+  const int32_t nt = num_tiles[0];
+  if (nt <= 0) return;
+  const int32_t i_grp = I >> 7;
+  const int32_t total_work = nt * i_grp;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  __shared__ float s_w[4];
+
+  for (int32_t work = static_cast<int32_t>(blockIdx.x); work < total_work;
+       work += static_cast<int32_t>(gridDim.x)) {
+    const int32_t g = work / nt;
+    const int32_t tile = work - g * nt;
+    const int32_t s_off = tile_off[tile];
+    const int32_t bc = tile_cnt[tile];
+    for (int32_t s = 0; s < bc; ++s) {
+      const int32_t slot = s_off + s;
+      float v = __bfloat162float(
+          mid_bf16[static_cast<int64_t>(slot) * I + static_cast<int64_t>(g) * 128 + tid]);
+#pragma unroll
+      for (int32_t off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+      }
+      if (lane == 0) s_w[warp] = v;
+      __syncthreads();
+      if (tid == 0) {
+        sum_mid[static_cast<int64_t>(slot) * i_grp + g] =
+            s_w[0] + s_w[1] + s_w[2] + s_w[3];
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// Wave 8B v2: Coalesced 128B SMEM Down (TileN=16, TileM=8, Warps=3 -> exact 3 double-groups/warp for I=2304!)
+template <int Warps>
+__global__ void __launch_bounds__(Warps * 32, 4) w8_wmma_down_v2_kernel(
+    const __mt_bfloat16* __restrict__ mid_bf16,
+    const float* __restrict__ sum_mid,
+    const int8_t* __restrict__ DN,
+    const uint16_t* __restrict__ DS,
+    const int32_t* __restrict__ tile_exp,
+    const int32_t* __restrict__ tile_off,
+    const int32_t* __restrict__ tile_cnt,
+    const int32_t* __restrict__ num_tiles,
+    __mt_bfloat16* __restrict__ slot_out,
+    int32_t H,
+    int32_t I) {
+  const int32_t nt = num_tiles[0];
+  if (nt <= 0) return;
+
+  __shared__ uint32_t sm_w[Warps][16][36];  // 6912B for Warps=3!
+
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t frag_row = lane >> 2;
+  const int32_t quad = lane & 3;
+  const int32_t acc_row = lane >> 3;
+  const int32_t acc_col = lane & 7;
+
+  const int32_t n_col_blks = H >> 4;
+  const int32_t total_work = nt * n_col_blks;
+  const int32_t i_grp = I >> 7;
+  const int32_t i_dg = I >> 8;
+  const int32_t i_u32 = I >> 3;
+  const uint32_t* dn_u32 = reinterpret_cast<const uint32_t*>(DN);
+  const uint4 z4 = make_uint4(0, 0, 0, 0);
+
+  for (int32_t work = static_cast<int32_t>(blockIdx.x); work < total_work;
+       work += static_cast<int32_t>(gridDim.x)) {
+    const int32_t col_blk = work / nt;
+    const int32_t tile = work - col_blk * nt;
+    const int32_t col_base = col_blk << 4;
+    const int32_t e = tile_exp[tile];
+    const int32_t s_off = tile_off[tile];
+    const int32_t bc = tile_cnt[tile];
+
+    const bool a_valid = (frag_row < bc);
+    const uint4* a_u4 = a_valid
+        ? reinterpret_cast<const uint4*>(mid_bf16 + static_cast<int64_t>(s_off + frag_row) * I)
+        : nullptr;
+    const float* sm0_ptr = (acc_row < bc)
+        ? (sum_mid + static_cast<int64_t>(s_off + acc_row) * i_grp) : nullptr;
+    const float* sm4_ptr = ((acc_row + 4) < bc)
+        ? (sum_mid + static_cast<int64_t>(s_off + acc_row + 4) * i_grp) : nullptr;
+
+    const int64_t rbase = static_cast<int64_t>(e) * H + col_base;
+    float tot[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int32_t dg = warp; dg < i_dg; dg += Warps) {
+      const int32_t g0 = dg << 1;
+      const int32_t g1 = g0 + 1;
+      const uint32_t* wp = dn_u32 + rbase * i_u32 + (dg << 5) + lane;
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        sm_w[warp][r][lane] = __ldg(wp + static_cast<int64_t>(r) * i_u32);
+      }
+      // Group g0
+      {
+        int32_t acc[4] = {0, 0, 0, 0};
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          const int32_t c_idx = (sub << 2) + quad;
+          const uint4 va = a_valid ? __ldg(a_u4 + (g0 << 4) + c_idx) : z4;
+          w8_i4_word_mma2_m1(acc, va, sm_w[warp][frag_row][c_idx],
+                             sm_w[warp][frag_row + 8][c_idx]);
+        }
+        const float b0 = sm0_ptr ? (136.0f * __ldg(sm0_ptr + g0)) : 0.0f;
+        const float b4 = sm4_ptr ? (136.0f * __ldg(sm4_ptr + g0)) : 0.0f;
+        const float s0 = w5l_w4_bf16_to_f32(__ldg(DS + (rbase + acc_col) * i_grp + g0));
+        const float s1 = w5l_w4_bf16_to_f32(__ldg(DS + (rbase + acc_col + 8) * i_grp + g0));
+        tot[0] = fmaf(s0, __int_as_float(acc[0]) - b0, tot[0]);
+        tot[1] = fmaf(s1, __int_as_float(acc[1]) - b0, tot[1]);
+        tot[2] = fmaf(s0, __int_as_float(acc[2]) - b4, tot[2]);
+        tot[3] = fmaf(s1, __int_as_float(acc[3]) - b4, tot[3]);
+      }
+      // Group g1
+      {
+        int32_t acc[4] = {0, 0, 0, 0};
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          const int32_t c_idx = (sub << 2) + quad;
+          const uint4 va = a_valid ? __ldg(a_u4 + (g1 << 4) + c_idx) : z4;
+          w8_i4_word_mma2_m1(acc, va, sm_w[warp][frag_row][16 + c_idx],
+                             sm_w[warp][frag_row + 8][16 + c_idx]);
+        }
+        const float b0 = sm0_ptr ? (136.0f * __ldg(sm0_ptr + g1)) : 0.0f;
+        const float b4 = sm4_ptr ? (136.0f * __ldg(sm4_ptr + g1)) : 0.0f;
+        const float s0 = w5l_w4_bf16_to_f32(__ldg(DS + (rbase + acc_col) * i_grp + g1));
+        const float s1 = w5l_w4_bf16_to_f32(__ldg(DS + (rbase + acc_col + 8) * i_grp + g1));
+        tot[0] = fmaf(s0, __int_as_float(acc[0]) - b0, tot[0]);
+        tot[1] = fmaf(s1, __int_as_float(acc[1]) - b0, tot[1]);
+        tot[2] = fmaf(s0, __int_as_float(acc[2]) - b4, tot[2]);
+        tot[3] = fmaf(s1, __int_as_float(acc[3]) - b4, tot[3]);
+      }
+    }
+
+    __syncthreads();
+    float* p_buf = reinterpret_cast<float*>(&sm_w[0][0][0]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      p_buf[warp * 128 + i * 32 + lane] = tot[i];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int32_t local_row = acc_row + (i >= 2 ? 4 : 0);
+        if (local_row < bc) {
+          float v = p_buf[0 * 128 + i * 32 + lane];
+#pragma unroll
+          for (int w = 1; w < Warps; ++w) {
+            v += p_buf[w * 128 + i * 32 + lane];
+          }
+          const int32_t col = col_base + acc_col + ((i & 1) ? 8 : 0);
+          slot_out[static_cast<int64_t>(s_off + local_row) * H + col] =
+              __float2bfloat16_rn(v);
+        }
+      }
+    }
+    if (work + static_cast<int32_t>(gridDim.x) < total_work) __syncthreads();
+  }
+}
+
+template <bool OutputBf16>
+__global__ void __launch_bounds__(128) w8_wmma_combine_vec8_kernel(
+    const __mt_bfloat16* __restrict__ slot_out,
+    const int32_t* __restrict__ tok_cnt,
+    const int32_t* __restrict__ tok_slots,
+    const float* __restrict__ tok_w,
+    void* __restrict__ out_ptr,
+    int32_t H,
+    int32_t topk) {
+  const int32_t vec_h = H >> 3;
+  const int32_t vc = static_cast<int32_t>(blockIdx.x) * 128 + static_cast<int32_t>(threadIdx.x);
+  if (vc >= vec_h) return;
+  const int32_t t = static_cast<int32_t>(blockIdx.y);
+  const int32_t c = tok_cnt[t];
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const uint4* src_u4 = reinterpret_cast<const uint4*>(slot_out);
+  for (int32_t k = 0; k < c; ++k) {
+    const int32_t slot = tok_slots[t * topk + k];
+    const float w = tok_w[t * topk + k];
+    const uint4 raw = __ldg(src_u4 + static_cast<int64_t>(slot) * vec_h + vc);
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[i] = fmaf(w5l_w4_bf16_to_f32(bp[i]), w, acc[i]);
+    }
+  }
+  if constexpr (OutputBf16) {
+    uint4 out_u4;
+    __mt_bfloat16* dst_b = reinterpret_cast<__mt_bfloat16*>(&out_u4);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      dst_b[i] = __float2bfloat16_rn(acc[i]);
+    }
+    reinterpret_cast<uint4*>(out_ptr)[static_cast<int64_t>(t) * vec_h + vc] = out_u4;
+  } else {
+    float* dst_f = reinterpret_cast<float*>(out_ptr) + static_cast<int64_t>(t) * H + (vc << 3);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      dst_f[i] = acc[i];
+    }
+  }
+}
+
+}  // namespace
+
+torch::Tensor deepseek_v41_w4a8_decode_wmma_int4(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_up_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first_expert,
+    double gate_up_input_scale,
+    double down_input_scale,
+    double limit,
+    bool output_bf16) {
+  const torch::Tensor xc = input.contiguous();
+  const torch::Tensor ic = ids.contiguous();
+  const torch::Tensor rwc = route_weights.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  const int64_t topk = ic.size(1);
+  const int64_t E = gate_up.size(0);
+  const int64_t I = gate_up.size(1) / 2;
+  const int64_t H = down.size(1);
+  CHECK_LE(M, kW8MaxM);
+  CHECK_LE(topk, kW8MaxTopk);
+  CHECK_LE(E, kW8MaxLocalExp);
+  CHECK_EQ(K % 256, 0);
+  CHECK_EQ(I % 256, 0);
+  CHECK_EQ(H % 16, 0);
+  CHECK_EQ(H, K);
+  torch::DeviceGuard guard(xc.device());
+  auto stream = current_musa_stream(xc.device());
+  auto& sc = get_w8_wmma_int4_scratch(xc.device(), K, I);
+
+  w8_wmma_build_tiles_kernel<<<1, 32, 0, stream>>>(
+      ic.data_ptr<int64_t>(),
+      rwc.data_ptr<float>(),
+      sc.tile_exp.data_ptr<int32_t>(),
+      sc.tile_off.data_ptr<int32_t>(),
+      sc.tile_cnt.data_ptr<int32_t>(),
+      sc.num_tiles.data_ptr<int32_t>(),
+      sc.slot_tok.data_ptr<int32_t>(),
+      sc.tok_cnt.data_ptr<int32_t>(),
+      sc.tok_slots.data_ptr<int32_t>(),
+      sc.tok_w.data_ptr<float>(),
+      static_cast<int32_t>(M),
+      static_cast<int32_t>(topk),
+      static_cast<int32_t>(first_expert),
+      static_cast<int32_t>(E));
+  check_musa_kernel_launch("w8_wmma_build_tiles");
+
+  static const bool do_qdq =
+      util::get_bool_env("XLLM_DSV41_W8_WMMA_W4A8_QDQ", true);
+  static const int64_t gu_ctas =
+      util::get_int_env("XLLM_DSV41_W8_WMMA_GU_CTAS", 480);
+  static const int64_t dn_ctas =
+      util::get_int_env("XLLM_DSV41_W8_WMMA_DN_CTAS", 480);
+  const float in_s = static_cast<float>(gate_up_input_scale);
+  const float inv_in_s = (in_s > 0.0f) ? (1.0f / in_s) : 0.0f;
+  const float dn_s = static_cast<float>(down_input_scale);
+  const float inv_dn_s = (dn_s > 0.0f) ? (1.0f / dn_s) : 0.0f;
+
+  const bool use_in_qdq = do_qdq && (in_s > 0.0f);
+  const dim3 prep_grid(static_cast<uint32_t>(K / 128), static_cast<uint32_t>(M));
+  const __mt_bfloat16* x_for_gu = nullptr;
+  if (use_in_qdq) {
+    w8_wmma_prep_x_sum_kernel<true><<<prep_grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(xc.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__mt_bfloat16*>(sc.x_bf16.data_ptr()),
+        sc.sum_x.data_ptr<float>(),
+        static_cast<int32_t>(K), in_s, inv_in_s);
+    x_for_gu = reinterpret_cast<const __mt_bfloat16*>(sc.x_bf16.data_ptr());
+  } else {
+    w8_wmma_prep_x_sum_kernel<false><<<prep_grid, 128, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(xc.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__mt_bfloat16*>(sc.x_bf16.data_ptr()),
+        sc.sum_x.data_ptr<float>(),
+        static_cast<int32_t>(K), in_s, inv_in_s);
+    x_for_gu = reinterpret_cast<const __mt_bfloat16*>(xc.data_ptr<c10::BFloat16>());
+  }
+  check_musa_kernel_launch("w8_wmma_prep_x_sum");
+
+  const bool use_dn_qdq = do_qdq && (dn_s > 0.0f);
+  const uint32_t gu_grid = static_cast<uint32_t>(std::max<int64_t>(120, gu_ctas));
+  if (use_dn_qdq) {
+    w8_wmma_gu_swiglu_v2_kernel<4, true><<<gu_grid, 128, 0, stream>>>(
+        x_for_gu, sc.sum_x.data_ptr<float>(), gate_up.data_ptr<int8_t>(),
+        reinterpret_cast<const uint16_t*>(gate_up_scale.data_ptr<c10::BFloat16>()),
+        sc.tile_exp.data_ptr<int32_t>(), sc.tile_off.data_ptr<int32_t>(),
+        sc.tile_cnt.data_ptr<int32_t>(), sc.num_tiles.data_ptr<int32_t>(),
+        sc.slot_tok.data_ptr<int32_t>(),
+        reinterpret_cast<__mt_bfloat16*>(sc.mid_bf16.data_ptr()),
+        static_cast<int32_t>(I), static_cast<int32_t>(K),
+        dn_s, inv_dn_s, static_cast<float>(limit));
+  } else {
+    w8_wmma_gu_swiglu_v2_kernel<4, false><<<gu_grid, 128, 0, stream>>>(
+        x_for_gu, sc.sum_x.data_ptr<float>(), gate_up.data_ptr<int8_t>(),
+        reinterpret_cast<const uint16_t*>(gate_up_scale.data_ptr<c10::BFloat16>()),
+        sc.tile_exp.data_ptr<int32_t>(), sc.tile_off.data_ptr<int32_t>(),
+        sc.tile_cnt.data_ptr<int32_t>(), sc.num_tiles.data_ptr<int32_t>(),
+        sc.slot_tok.data_ptr<int32_t>(),
+        reinterpret_cast<__mt_bfloat16*>(sc.mid_bf16.data_ptr()),
+        static_cast<int32_t>(I), static_cast<int32_t>(K),
+        dn_s, inv_dn_s, static_cast<float>(limit));
+  }
+  check_musa_kernel_launch("w8_wmma_gu_swiglu_v2");
+
+  w8_wmma_sum_mid_v2_kernel<<<240, 128, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(sc.mid_bf16.data_ptr()),
+      sc.tile_off.data_ptr<int32_t>(),
+      sc.tile_cnt.data_ptr<int32_t>(),
+      sc.num_tiles.data_ptr<int32_t>(),
+      sc.sum_mid.data_ptr<float>(),
+      static_cast<int32_t>(I));
+  check_musa_kernel_launch("w8_wmma_sum_mid_v2");
+
+  const uint32_t dn_grid = static_cast<uint32_t>(std::max<int64_t>(120, dn_ctas));
+  w8_wmma_down_v2_kernel<3><<<dn_grid, 96, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(sc.mid_bf16.data_ptr()),
+      sc.sum_mid.data_ptr<float>(),
+      down.data_ptr<int8_t>(),
+      reinterpret_cast<const uint16_t*>(down_scale.data_ptr<c10::BFloat16>()),
+      sc.tile_exp.data_ptr<int32_t>(),
+      sc.tile_off.data_ptr<int32_t>(),
+      sc.tile_cnt.data_ptr<int32_t>(),
+      sc.num_tiles.data_ptr<int32_t>(),
+      reinterpret_cast<__mt_bfloat16*>(sc.slot_out.data_ptr()),
+      static_cast<int32_t>(H),
+      static_cast<int32_t>(I));
+  check_musa_kernel_launch("w8_wmma_down_v2");
+
+  const dim3 cb_grid(static_cast<uint32_t>((H / 8 + 127) / 128), static_cast<uint32_t>(M));
+  if (output_bf16) {
+    torch::Tensor out = torch::empty({M, H}, xc.options().dtype(torch::kBFloat16));
+    w8_wmma_combine_vec8_kernel<true><<<cb_grid, 128, 0, stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(sc.slot_out.data_ptr()),
+        sc.tok_cnt.data_ptr<int32_t>(),
+        sc.tok_slots.data_ptr<int32_t>(),
+        sc.tok_w.data_ptr<float>(),
+        out.data_ptr(),
+        static_cast<int32_t>(H),
+        static_cast<int32_t>(topk));
+    check_musa_kernel_launch("w8_wmma_combine_bf16");
+    return out;
+  }
+  torch::Tensor out = torch::empty({M, H}, xc.options().dtype(torch::kFloat32));
+  w8_wmma_combine_vec8_kernel<false><<<cb_grid, 128, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(sc.slot_out.data_ptr()),
+      sc.tok_cnt.data_ptr<int32_t>(),
+      sc.tok_slots.data_ptr<int32_t>(),
+      sc.tok_w.data_ptr<float>(),
+      out.data_ptr(),
+      static_cast<int32_t>(H),
+      static_cast<int32_t>(topk));
+  check_musa_kernel_launch("w8_wmma_combine_fp32");
+  return out;
+}
+
 }  // namespace xllm::kernel::musa
+

@@ -126,6 +126,11 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
 
   // The default idle path retires both forwards before returning. A subclass
   // that defers this wait must retain their inputs until the target is ready.
+  // W8M-1: Hook invoked on all ranks with identical CPU accepted tokens [B, K+1].
+  virtual void on_decode_accepted_tokens(
+      const ForwardInput& /*input*/,
+      const torch::Tensor& /*accepted_tokens_cpu*/) {}
+
   virtual void finish_empty_decode(const ForwardInput& input,
                                    ForwardOutput& output,
                                    std::optional<ForwardOutput>& draft_output);
@@ -185,7 +190,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   void prepare_query_inputs(const ForwardInput& input,
                             ForwardInput& query_input);
   void prepare_validate_inputs(const ForwardInput& input,
-                               ForwardInput& validate_input);
+                               ForwardInput& validate_input,
+                               int32_t num_spec_override = -1);
   std::optional<ForwardOutput> run_validate(const ForwardInput& input,
                                             const DraftBlock& draft_block,
                                             ForwardInput& validate_input,
@@ -344,6 +350,11 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   std::vector<std::string> speculative_position_labels_;
   dflash_detail::DSparkSasMode draft_sas_mode_ =
       dflash_detail::DSparkSasMode::NOT_DSPARK;
+  // W8R_DFLASH_TREE_ACTIVE_FLAG
+  bool last_step_tree_2b_active_ = false;
+  torch::Tensor last_step_val_positions_;
+  int64_t tree_b_stat_wins_ = 0;
+  int64_t tree_b_stat_toks_ = 0;
 };
 
 }  // namespace xllm

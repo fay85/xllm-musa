@@ -19,7 +19,8 @@ torch::Tensor deepseek_v41_indexer_select_native(
     const torch::Tensor& visible,
     int64_t topk,
     const std::optional<torch::Tensor>& candidates,
-    int64_t pos_ratio = 0);
+    int64_t pos_ratio = 0,
+    bool bf16_scores_guaranteed = false);
 
 // Pure MUSA C++ fused block-max + latest-block force-keep + topk_blocks radix
 // selection + bool mask expansion. Replaces 14 ATen ops in Indexer::candidates.

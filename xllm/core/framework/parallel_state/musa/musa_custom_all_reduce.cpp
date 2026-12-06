@@ -917,15 +917,18 @@ std::optional<torch::Tensor> MusaCustomAllReduce::reduce_scatter(
 
 std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_in_slices(
     torch::Tensor& input) {
+  // W8P_FIX_AR_SLICE_LIMIT: match should_use() upper-half reservation limit
+  const int64_t slice_limit =
+      (max_size_bytes_ >= 8 * 1024 * 1024) ? (max_size_bytes_ / 2) : max_size_bytes_;
   const int64_t bytes = static_cast<int64_t>(input.nbytes());
   if (!enabled_ || !input.defined() || input.device() != device_ ||
       !supported_dtype(input.scalar_type()) || !input.is_contiguous() ||
-      !is_16_byte_aligned(input) || bytes <= max_size_bytes_ ||
+      !is_16_byte_aligned(input) || bytes <= slice_limit ||
       bytes % 16 != 0) {
     return std::nullopt;
   }
   const int64_t align_elems = 16 / static_cast<int64_t>(input.element_size());
-  const int64_t num_slices = (bytes + max_size_bytes_ - 1) / max_size_bytes_;
+  const int64_t num_slices = (bytes + slice_limit - 1) / slice_limit;
   const int64_t slice_elems =
       ((input.numel() + num_slices - 1) / num_slices + align_elems - 1) /
       align_elems * align_elems;

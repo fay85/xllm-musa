@@ -229,7 +229,7 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_pair_pool_verify(
     bool starts_odd,
     int64_t block_size) {
   CHECK_GE(values.size(0), 1);
-  CHECK_LE(values.size(0), 6);
+  CHECK_LE(values.size(0), 16);  // W8X2_Q16_PP
   CHECK(position.defined() && position.is_contiguous());
   CHECK_EQ(position.device(), values.device());
   CHECK_EQ(position.scalar_type(), torch::kInt64);
@@ -257,34 +257,84 @@ __global__ void __launch_bounds__(128) w6j_batched_pair_pool_norm_512_kernel(
     const int64_t* __restrict__ positions,   // [num_reqs * per_req_q]
     const c10::BFloat16* __restrict__ norm_w,// [512]
     c10::BFloat16* __restrict__ out_lat,     // [num_reqs * groups, 512]
-    int64_t* __restrict__ out_starts,        // [num_reqs * groups]
+    int64_t* __restrict__ out_rope_starts,   // [num_reqs * groups]
+    int64_t* __restrict__ out_scatter_starts,// [num_reqs * groups]
     float norm_eps,
     int64_t table_cols,
     int64_t block_size,
     int64_t per_req_q,
     int64_t groups_per_req) {
+  // W8O_PAIR_POOL_NORM_TREE2B
   constexpr int64_t kDim = 512;
   const int64_t group = static_cast<int64_t>(blockIdx.x);
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t q_base = req * per_req_q;
   const int64_t start = positions[q_base];
-  const int64_t position = (start / 2 + group) * 2;
-  const int64_t first_row = position - start;
+  // W8T_PAIR_POOL_D0_D1
+  const int64_t b_slot = per_req_q - 2;  // 4 for q=6, 6 for q=8
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8) ? positions[q_base + b_slot] : int64_t{-1};
+  const int64_t branch_depth = (pos_b == start + 1) ? 0 : ((pos_b == start + 2) ? 1 : -1);
   const int64_t out_row = req * groups_per_req + group;
-  if (threadIdx.x == 0) {
-    out_starts[out_row] = position;
+
+  int64_t rope_pos = (start / 2 + group) * 2;
+  int64_t scat_pos = rope_pos;
+  const float* v0_ptr = nullptr;
+  const float* s0_ptr = nullptr;
+  const float* v1_ptr = nullptr;
+  const float* s1_ptr = nullptr;
+
+  if (branch_depth == 0 && group == (groups_per_req - 1)) {
+    if ((start & 1) == 0) {
+      rope_pos = start;
+      scat_pos = start + b_slot;
+      v0_ptr = fused_kv_gate + (q_base + 0) * (2 * kDim);
+      s0_ptr = v0_ptr + kDim;
+      v1_ptr = fused_kv_gate + (q_base + b_slot) * (2 * kDim);
+      s1_ptr = v1_ptr + kDim;
+    } else {
+      rope_pos = start + 1;
+      scat_pos = start + b_slot - 1;
+      v0_ptr = fused_kv_gate + (q_base + b_slot) * (2 * kDim);
+      s0_ptr = v0_ptr + kDim;
+      v1_ptr = fused_kv_gate + (q_base + b_slot + 1) * (2 * kDim);
+      s1_ptr = v1_ptr + kDim;
+    }
+  } else if (branch_depth == 1 && group == (groups_per_req - 1)) {
+    if ((start & 1) == 0) {
+      // EVEN start: (alt1=b_slot at 2m+2, alt2=b_slot+1 at 2m+3) -> rope=start+2, scratch=m+g_off
+      rope_pos = start + 2;
+      scat_pos = start + b_slot;
+      v0_ptr = fused_kv_gate + (q_base + b_slot) * (2 * kDim);
+      s0_ptr = v0_ptr + kDim;
+      v1_ptr = fused_kv_gate + (q_base + b_slot + 1) * (2 * kDim);
+      s1_ptr = v1_ptr + kDim;
+    } else {
+      // ODD start: (a0=slot 1 at 2m+2, alt1=b_slot at 2m+3) -> rope=start+1, scratch=m+g_off
+      rope_pos = start + 1;
+      scat_pos = start + b_slot - 1;
+      v0_ptr = fused_kv_gate + (q_base + 1) * (2 * kDim);
+      s0_ptr = v0_ptr + kDim;
+      v1_ptr = fused_kv_gate + (q_base + b_slot) * (2 * kDim);
+      s1_ptr = v1_ptr + kDim;
+    }
+  } else {
+    const int64_t first_row = rope_pos - start;
+    const TableT* req_tbl = swa_table + req * table_cols;
+    const int64_t old_slot =
+        (first_row < 0) ? state_slot(rope_pos, req_tbl, table_cols, block_size) : 0;
+    v0_ptr = first_row >= 0
+        ? (fused_kv_gate + (q_base + first_row) * (2 * kDim))
+        : (value_state + old_slot * kDim);
+    s0_ptr = first_row >= 0
+        ? (fused_kv_gate + (q_base + first_row) * (2 * kDim) + kDim)
+        : (score_state + old_slot * kDim);
+    v1_ptr = fused_kv_gate + (q_base + first_row + 1) * (2 * kDim);
+    s1_ptr = v1_ptr + kDim;
   }
-  const TableT* req_tbl = swa_table + req * table_cols;
-  const int64_t old_slot =
-      (first_row < 0) ? state_slot(position, req_tbl, table_cols, block_size) : 0;
-  const float* v0_ptr = first_row >= 0
-      ? (fused_kv_gate + (q_base + first_row) * (2 * kDim))
-      : (value_state + old_slot * kDim);
-  const float* s0_ptr = first_row >= 0
-      ? (fused_kv_gate + (q_base + first_row) * (2 * kDim) + kDim)
-      : (score_state + old_slot * kDim);
-  const float* v1_ptr = fused_kv_gate + (q_base + first_row + 1) * (2 * kDim);
-  const float* s1_ptr = v1_ptr + kDim;
+  if (threadIdx.x == 0) {
+    out_rope_starts[out_row] = rope_pos;
+    out_scatter_starts[out_row] = scat_pos;
+  }
 
   const int32_t tid = threadIdx.x;  // 0..127 -> 1 float4 = 4 cols -> 512 cols total!
   const float4 v0 = reinterpret_cast<const float4*>(v0_ptr)[tid];
@@ -338,14 +388,26 @@ __global__ void __launch_bounds__(128) w6j_batched_park_tail_512_kernel(
     int64_t table_cols,
     int64_t block_size,
     int64_t per_req_q) {
+  // W8O_PARK_TAIL_TREE2B
   constexpr int64_t kDim = 512;
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t q_base = req * per_req_q;
-  const int64_t position = positions[q_base] + row;
-  if ((position & 1) != 0) return;
+  const int64_t start = positions[q_base];
+  // W8T_PARK_TAIL_D0_D1: same park_pos formula works for BOTH depth 0 and depth 1!
+  const int64_t b_slot = per_req_q - 2;
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8) ? positions[q_base + b_slot] : int64_t{-1};
+  const bool is_tree_2b = (pos_b == start + 1 || pos_b == start + 2);
+  int64_t park_pos = start + row;
+  if (is_tree_2b && row >= b_slot) {
+    const int64_t logical_pos = positions[q_base + row];
+    if ((logical_pos & 1) != 0) return;
+    park_pos = (start + (start & 1)) + b_slot;
+  } else {
+    if ((park_pos & 1) != 0) return;
+  }
   const TableT* req_tbl = swa_table + req * table_cols;
-  const int64_t slot = state_slot(position, req_tbl, table_cols, block_size);
+  const int64_t slot = state_slot(park_pos, req_tbl, table_cols, block_size);
   const int32_t tid = threadIdx.x;
   const float4* v_src = reinterpret_cast<const float4*>(
       fused_kv_gate + (q_base + row) * (2 * kDim));
@@ -357,8 +419,9 @@ __global__ void __launch_bounds__(128) w6j_batched_park_tail_512_kernel(
 
 }  // namespace
 
-std::tuple<torch::Tensor, torch::Tensor>
-deepseek_v41_pair_pool_verify_batched_norm(
+// W8O_PAIR_POOL_WRAPPER_TREE2B
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_pair_pool_verify_batched_norm_tree(
     const torch::Tensor& fused_kv_gate,
     const torch::Tensor& swa_table,
     torch::Tensor& value_state,
@@ -387,7 +450,10 @@ deepseek_v41_pair_pool_verify_batched_norm(
   torch::Tensor out_lat = torch::empty(
       {total_groups, 512},
       fg.options().dtype(torch::kBFloat16));
-  torch::Tensor out_starts = torch::empty(
+  torch::Tensor out_rope_starts = torch::empty(
+      {total_groups},
+      fg.options().dtype(torch::kInt64));
+  torch::Tensor out_scatter_starts = torch::empty(
       {total_groups},
       fg.options().dtype(torch::kInt64));
   const auto stream = current_musa_stream(fg.device());
@@ -402,7 +468,8 @@ deepseek_v41_pair_pool_verify_batched_norm(
         pos.data_ptr<int64_t>(),
         nw.data_ptr<c10::BFloat16>(),
         out_lat.data_ptr<c10::BFloat16>(),
-        out_starts.data_ptr<int64_t>(),
+        out_rope_starts.data_ptr<int64_t>(),
+        out_scatter_starts.data_ptr<int64_t>(),
         static_cast<float>(norm_eps),
         tbl.size(1),
         block_size,
@@ -425,8 +492,27 @@ deepseek_v41_pair_pool_verify_batched_norm(
   } else {
     launch(tbl.data_ptr<int64_t>());
   }
-  check_musa_kernel_launch("V4.1 W6J batched pair pool + norm + park");
-  return {std::move(out_lat), std::move(out_starts)};
+  check_musa_kernel_launch("V4.1 W6J batched pair pool norm + park");
+  return {out_lat, out_rope_starts, out_scatter_starts};
+}
+
+std::tuple<torch::Tensor, torch::Tensor>
+deepseek_v41_pair_pool_verify_batched_norm(
+    const torch::Tensor& fused_kv_gate,
+    const torch::Tensor& swa_table,
+    torch::Tensor& value_state,
+    torch::Tensor& score_state,
+    const torch::Tensor& positions,
+    const torch::Tensor& norm_weight,
+    double norm_eps,
+    int64_t block_size,
+    int64_t num_reqs,
+    int64_t per_req_q) {
+  auto [lat, rs, ss] = deepseek_v41_pair_pool_verify_batched_norm_tree(
+      fused_kv_gate, swa_table, value_state, score_state, positions,
+      norm_weight, norm_eps, block_size, num_reqs, per_req_q);
+  (void)ss;
+  return {lat, rs};
 }
 
 }  // namespace xllm::kernel::musa

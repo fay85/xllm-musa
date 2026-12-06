@@ -90,6 +90,7 @@ class WorkerImpl {
 
   // Whether this worker owns recurrent request state.
   bool has_request_state_cache() const;
+  void commit_tree_branch_b(const std::vector<std::string>& req_ids, const std::vector<int64_t>& lens) { if (model_) model_->commit_tree_branch_b(req_ids, lens); }
   const std::vector<KVCache>& kv_caches() const { return kv_caches_; }
 
   // allocate kv cache. blocking call

@@ -221,6 +221,8 @@ struct SampleOutput {
   // num_seq) produced by the LmHead, so the embedding cache can store it
   // directly without re-selecting. Only set on the CP target prefill path.
   torch::Tensor selected_embeddings;
+  // W8O_SAMPLE_OUT_TREE_BWIN: [num_seq] Int64 (0=Branch A/linear, 2 or 3=Branch B win len)
+  torch::Tensor tree_branch_b_wins;
 
   std::vector<std::vector<torch::Tensor>> mm_embeddings;
   std::vector<SpeculativeTokenStats> speculative_token_stats;

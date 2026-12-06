@@ -24,7 +24,8 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& counts,
                                             const std::string& library_path,
                                             bool per_token_scale,
-                                            bool allow_small_tile) {
+                                            bool allow_small_tile,
+                                            int small_tile_mode) {
   CHECK(input.defined() && input.device().type() == torch::kPrivateUse1);
   CHECK_EQ(input.dim(), 3);
   CHECK_EQ(input.scalar_type(), torch::kFloat8_e4m3fn);
@@ -116,29 +117,82 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
     const char* e = std::getenv("XLLM_DSV41_W6S_DRAFT_W4A8_SMALL_TILE");
     return (e != nullptr && e[0] == '1');
   }();
+  static const std::string small_tile_gate_up_cap32_library = []() {
+    const char* path = std::getenv("XLLM_WAVE8_W4_GATE_UP_CAP32_SO");
+    return path == nullptr ? std::string{} : std::string(path);
+  }();
+  static const std::string small_tile_gate_up_cap96_library = []() {
+    const char* path = std::getenv("XLLM_WAVE8_W4_GATE_UP_CAP96_SO");
+    return path == nullptr ? std::string{} : std::string(path);
+  }();
   static const std::string draft_small_tile_library = []() {
     const char* path = std::getenv("XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO");
     return path == nullptr ? std::string{} : std::string(path);
   }();
-  const bool is_gate_up = (input.size(2) == 5120 && weight.size(1) == 4608);
-  const bool is_down = (input.size(2) == 2304 && weight.size(1) == 5120);
+  static const std::string draft_small_tile_gate_up_library = []() {
+    const char* path = std::getenv("XLLM_WAVE8_W4_DRAFT_GATE_UP_SO");
+    return path == nullptr ? std::string{} : std::string(path);
+  }();
+  static const std::string pf_compact_16_library = []() {
+    const char* path = std::getenv("XLLM_WAVE8_W4_PF_COMPACT_16_SO");
+    return path == nullptr ? std::string{} : std::string(path);
+  }();
+  static const std::string pf_compact_32_library = []() {
+    const char* path = std::getenv("XLLM_WAVE8_W4_PF_COMPACT_32_SO");
+    return path == nullptr ? std::string{} : std::string(path);
+  }();
+  const bool is_gate_up =
+      (input.size(2) == 5120 &&
+       (weight.size(1) == 4608 ||
+        (weight.size(1) >= 1024 && (weight.size(1) % 256) == 0)));
+  const bool is_down =
+      (weight.size(1) == 5120 &&
+       (input.size(2) == 2304 ||
+        (input.size(2) >= 512 && (input.size(2) % 256) == 0)));
   const bool is_draft_e16 = (w6s_draft_small_tile && input.size(0) == 16);
-  const std::string& chosen_small =
-      (is_draft_e16 && !draft_small_tile_library.empty())
-          ? draft_small_tile_library
-          : ((is_gate_up && !small_tile_gate_up_library.empty())
-                 ? small_tile_gate_up_library
-                 : small_tile_library);
+  const std::string& chosen_small = [&]() -> const std::string& {
+    if (small_tile_mode == 2 && !pf_compact_32_library.empty()) {
+      return pf_compact_32_library;
+    }
+    if (small_tile_mode == 1 && !pf_compact_16_library.empty()) {
+      return pf_compact_16_library;
+    }
+    if (is_draft_e16) {
+      if (is_gate_up && !draft_small_tile_gate_up_library.empty()) {
+        return draft_small_tile_gate_up_library;
+      }
+      if (!draft_small_tile_library.empty()) {
+        return draft_small_tile_library;
+      }
+    }
+    if (is_gate_up) {
+      if (input.size(1) == 32 && !small_tile_gate_up_cap32_library.empty()) {
+        return small_tile_gate_up_cap32_library;
+      }
+      if (input.size(1) >= 96 && !small_tile_gate_up_cap96_library.empty()) {
+        return small_tile_gate_up_cap96_library;
+      }
+      if (!small_tile_gate_up_library.empty()) {
+        return small_tile_gate_up_library;
+      }
+    }
+    return small_tile_library;
+  }();
   static const int64_t w7g_small_tile_max_cap = []() {
     const char* e = std::getenv("XLLM_DSV41_W7G_W4A8_SMALL_TILE_MAX_CAP");
     return (e && e[0]) ? std::stoll(e) : int64_t{0};
   }();
-  // W6T1_SMALL_TILE_CAP64
+  const bool cap_ok = (small_tile_mode > 0)
+      ? (input.size(1) >= 32 && input.size(1) <= 256 && (input.size(1) % 32) == 0)
+      : ((input.size(1) == 128 || input.size(1) == 96 ||
+          input.size(1) == 64 || input.size(1) == 32) &&
+         (w7g_small_tile_max_cap <= 0 || input.size(1) <= w7g_small_tile_max_cap));
+  // W8J: allow 48..96 groups (P2C decode) + cap=32..256 (%32==0) for compact lookup prefill!
   const bool use_small_tile = allow_small_tile && !chosen_small.empty() &&
                               per_token_scale &&
-                              (input.size(0) == 48 || is_draft_e16) &&
-                              (input.size(1) == 128 || input.size(1) == 96 || input.size(1) == 64) &&
-                              (w7g_small_tile_max_cap <= 0 || input.size(1) <= w7g_small_tile_max_cap) &&
+                              ((input.size(0) >= 48 && input.size(0) <= 96) ||
+                               input.size(0) == 192 || is_draft_e16) &&
+                              cap_ok &&
                               (is_gate_up || is_down);
   CHECK(use_small_tile || (input.size(1) % 128) == 0)
       << "Non-small-tile W4A8 kernel requires capacity % 128 == 0, got "

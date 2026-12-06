@@ -67,4 +67,11 @@ void deepseek_v41_restore_batch_fused(
     const std::vector<int64_t>& req_indices,
     const std::vector<int64_t>& accepted_lens);
 
+// W8O_COMMIT_TREE_BRANCH_B_DECL: 15-us bit-exact scratch->committed slot copy on Branch-B win
+void deepseek_v41_commit_tree_branch_b_fused(
+    const DeepseekV41BatchSnapshotResult& snap,
+    const std::vector<int64_t>& req_indices,
+    const std::vector<int64_t>& branch_b_lens,
+    const std::vector<int64_t>& begins);
+
 }  // namespace xllm::kernel::musa

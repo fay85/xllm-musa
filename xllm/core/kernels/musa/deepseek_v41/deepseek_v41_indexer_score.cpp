@@ -12,6 +12,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <limits>
 
 #include <cstdlib>
+#include <musa_runtime.h>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
 #include "core/kernels/musa/musa_aot_kernel.h"
@@ -113,7 +114,7 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
   }
   static const bool enable_batched_q6 =
       util::get_bool_env("XLLM_DSV41_BATCHED_INDEXER_SCORE", true);
-  if (enable_batched_q6 && query.size(0) >= 1 && query.size(0) <= 6 &&
+  if (enable_batched_q6 && query.size(0) >= 1 && query.size(0) <= 8 &&
       keys.size(0) == committed) {
     return deepseek_v41_indexer_score_batched(
         query, {keys}, weights, positions, committed, ratio, aot_directory);
@@ -173,7 +174,7 @@ torch::Tensor deepseek_v41_indexer_score_batched(
   CHECK_EQ(query.size(0) % num_reqs, 0);
   const int64_t per_req_q = query.size(0) / num_reqs;
   CHECK_GE(per_req_q, 1);
-  CHECK_LE(per_req_q, 6);
+  CHECK_LE(per_req_q, 16);  // W8X2_Q16_IDX
   CHECK_EQ(weights.sizes(), torch::IntArrayRef({query.size(0), 32}));
   CHECK_EQ(positions.sizes(), torch::IntArrayRef({query.size(0)}));
   CHECK_GE(committed, 0);
@@ -251,6 +252,128 @@ torch::Tensor deepseek_v41_indexer_score_batched(
                        << " per_req_q=" << per_req_q
                        << " committed=" << committed << " ratio=" << ratio;
   return output;
+}
+
+
+torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
+    const torch::Tensor& query,
+    const torch::Tensor& index_cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& head_weights,
+    const torch::Tensor& positions,
+    int64_t committed,
+    int64_t ratio,
+    const torch::Tensor& cand_mask,
+    int64_t num_reqs,
+    const torch::Tensor& out_opt) {
+  static const std::string so_n1 = []() {
+    const char* e = std::getenv("XLLM_WAVE8K_IDX_SQMMA_N1_SO");
+    return (e && e[0]) ? std::string(e) : std::string{};
+  }();
+  static const std::string so_n2 = []() {
+    const char* e = std::getenv("XLLM_WAVE8K_IDX_SQMMA_N2_SO");
+    return (e && e[0]) ? std::string(e) : std::string{};
+  }();
+  static const int64_t n2_min_q = []() {
+    const char* e = std::getenv("XLLM_WAVE8K_IDX_SQMMA_N2_MIN_Q");
+    return (e && e[0]) ? std::stoll(e) : int64_t{2};
+  }();
+  if ((so_n1.empty() && so_n2.empty()) || !query.defined() || !index_cache.defined() ||
+      !block_table.defined() || !head_weights.defined() || !positions.defined() ||
+      query.dim() != 3 || query.size(1) != 32 || query.size(2) != 128 ||
+      query.scalar_type() != torch::kBFloat16 ||
+      index_cache.dim() != 3 || index_cache.size(2) != 128 ||
+      (index_cache.size(1) % 64) != 0 ||
+      index_cache.scalar_type() != torch::kBFloat16 ||
+      head_weights.scalar_type() != torch::kBFloat16 ||
+      num_reqs <= 0 || committed <= 0 || (query.size(0) % num_reqs) != 0) {
+    return {};
+  }
+  const int64_t total_q = query.size(0);
+  const int64_t per_req_q = total_q / num_reqs;
+  const bool use_n2 = (!so_n2.empty() && (per_req_q % 2) == 0 && total_q >= n2_min_q);
+  const std::string& chosen_so = use_n2 ? so_n2 : so_n1;
+  if (chosen_so.empty()) {
+    return {};
+  }
+  const int64_t groups_per_req = use_n2 ? (per_req_q / 2) : per_req_q;
+
+  torch::DeviceGuard guard(query.device());
+  const torch::Tensor qc = query.contiguous();
+  const torch::Tensor ic = index_cache.contiguous();
+  const torch::Tensor bt_raw =
+      (block_table.dim() == 1) ? block_table.unsqueeze(0) : block_table;
+  CHECK_GE(bt_raw.size(0), num_reqs);
+  const torch::Tensor bt = bt_raw.contiguous();
+  const torch::Tensor hw = head_weights.contiguous();
+  const torch::Tensor pos = positions.contiguous();
+  const bool pos_is_i64 = (pos.scalar_type() == torch::kInt64);
+  const bool bt_is_i64 = (bt.scalar_type() == torch::kInt64);
+  CHECK(pos_is_i64 || pos.scalar_type() == torch::kInt32);
+  CHECK(bt_is_i64 || bt.scalar_type() == torch::kInt32);
+
+  const bool has_cand =
+      cand_mask.defined() &&
+      (cand_mask.scalar_type() == torch::kBool || cand_mask.scalar_type() == torch::kUInt8) &&
+      cand_mask.dim() == 2 && cand_mask.size(0) == total_q && cand_mask.size(1) == committed;
+  static thread_local torch::Tensor dummy_cand;
+  torch::Tensor cc;
+  if (has_cand) {
+    cc = cand_mask.contiguous();
+  } else {
+    if (!dummy_cand.defined() || dummy_cand.device() != qc.device()) {
+      dummy_cand = torch::empty({1, 1}, qc.options().dtype(torch::kUInt8));
+    }
+    cc = dummy_cand;
+  }
+
+  torch::Tensor out =
+      (out_opt.defined() && out_opt.is_contiguous() &&
+       out_opt.scalar_type() == torch::kFloat32 &&
+       out_opt.size(0) == total_q && out_opt.size(1) == committed)
+          ? out_opt
+          : torch::empty({total_q, committed}, qc.options().dtype(torch::kFloat32));
+
+  static thread_local int cached_dev = -1;
+  static thread_local int cached_mps = 60;
+  if (cached_dev != qc.device().index()) {
+    int mps = 60;
+    if (musaDeviceGetAttribute(&mps, musaDevAttrMultiProcessorCount, qc.device().index()) == musaSuccess &&
+        mps > 0) {
+      cached_mps = mps;
+    }
+    cached_dev = qc.device().index();
+  }
+
+  // W8L-1: Cache ffi::Function statically per .so (zero per-call mutex/map lookup!)
+  static const ffi::Function fn_n1 =
+      !so_n1.empty() ? get_function_from_file(so_n1, "main") : ffi::Function{};
+  static const ffi::Function fn_n2 =
+      !so_n2.empty() ? get_function_from_file(so_n2, "main") : ffi::Function{};
+  const ffi::Function& run = use_n2 ? fn_n2 : fn_n1;
+  TvmffiStreamGuard stream_guard(qc.device());
+  run(to_ffi_tensor(qc),
+      to_ffi_tensor(ic),
+      to_ffi_tensor(bt),
+      to_ffi_tensor(hw),
+      to_ffi_tensor(pos),
+      to_ffi_tensor(cc),
+      to_ffi_tensor(out),
+      static_cast<int64_t>(committed),
+      static_cast<int64_t>(ratio),
+      static_cast<int64_t>(has_cand ? 1 : 0),
+      static_cast<int64_t>(pos_is_i64 ? 1 : 0),
+      static_cast<int64_t>(bt_is_i64 ? 1 : 0),
+      static_cast<int64_t>(groups_per_req),
+      static_cast<int64_t>(cached_mps));
+
+  LOG_FIRST_N(INFO, 6) << "V41_W8K_SQMMA_IDX_ACTIVE total_q=" << total_q
+                       << " num_reqs=" << num_reqs
+                       << " committed=" << committed
+                       << " next_n=" << (use_n2 ? 2 : 1)
+                       << " cand=" << (has_cand ? 1 : 0)
+                       << " mps=" << cached_mps;
+  return out;
 }
 
 torch::Tensor deepseek_v41_indexer_select(

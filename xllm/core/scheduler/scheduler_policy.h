@@ -346,6 +346,9 @@ class PrefillFirstPolicy : public SchedulerPolicy {
                                          double& latency_budget,
                                          bool for_prefill,
                                          const SchedulerState& state) override;
+
+ private:
+  int64_t w8v_consec_decode_steps_ = 0;
 };
 
 // DecodeFirstPolicy: mixed batch mode with fcfs/priority/deadline.

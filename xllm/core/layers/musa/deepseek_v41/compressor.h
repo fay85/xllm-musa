@@ -199,7 +199,7 @@ class DeepseekV41Compressor final {
       bool starts_odd,
       const torch::Tensor& swa_block_table) {
     CHECK_GE(input.size(0), 1);
-    CHECK_LE(input.size(0), 6);
+    CHECK_LE(input.size(0), 16);  // W8X2_Q16_COMP
     CHECK(position.defined() && position.is_contiguous());
     CHECK_EQ(position.device(), input.device());
     CHECK_EQ(position.scalar_type(), torch::kInt64);
@@ -215,7 +215,7 @@ class DeepseekV41Compressor final {
       bool starts_odd,
       const torch::Tensor& swa_block_table) {
     CHECK_GE(input.size(0), 1);
-    CHECK_LE(input.size(0), 6);
+    CHECK_LE(input.size(0), 16);  // W8X2_Q16_COMP
     CHECK(position.defined() && position.is_contiguous());
     CHECK_EQ(position.device(), input.device());
     CHECK_EQ(position.scalar_type(), torch::kInt64);

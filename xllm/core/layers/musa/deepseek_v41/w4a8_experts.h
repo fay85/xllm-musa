@@ -57,11 +57,40 @@ class DeepseekV41W4A8Experts final {
     // Detailed dtype/shape/stride validation also happens at the FFI boundary.
   }
 
+  bool can_w8_wmma(const torch::Tensor& input, const torch::Tensor& ids) const {
+    static const bool w8_wmma_on =
+        util::get_bool_env("XLLM_DSV41_W8_WMMA_W4A8", false);
+    static const int64_t w8_wmma_max_rows =
+        util::get_int_env("XLLM_DSV41_W8_WMMA_W4A8_MAX_ROWS", 128);
+    return w8_wmma_on && input.size(0) > 0 && input.size(0) <= w8_wmma_max_rows &&
+           input.scalar_type() == torch::kBFloat16 &&
+           gate_up_.size(0) <= 64 && ids.size(1) <= 8 &&
+           (input.size(1) % 256) == 0 && ((gate_up_.size(1) / 2) % 256) == 0 &&
+           (down_.size(1) % 32) == 0;
+  }
+
+  torch::Tensor forward_w8_wmma(const torch::Tensor& input,
+                                const torch::Tensor& ids,
+                                const torch::Tensor& route_weights,
+                                bool output_bf16 = true) const {
+    return kernel::musa::deepseek_v41_w4a8_decode_wmma_int4(
+        input, ids, route_weights, gate_up_, gate_up_scale_,
+        down_, down_scale_, first_expert_,
+        gate_up_input_scale_, down_input_scale_, limit_, output_bf16);
+  }
+
   torch::Tensor forward(const torch::Tensor& input,
                         const torch::Tensor& ids,
                         const torch::Tensor& route_weights,
                         bool output_bf16 = false) const {
     const DeepseekV41ProfileRange range("V41/MoE/W4A8_routed");
+    if (can_w8_wmma(input, ids)) {
+      LOG_FIRST_N(INFO, 2) << "V41_W8B_WMMA_W4A8_ACTIVE rows=" << input.size(0)
+                           << " experts=" << gate_up_.size(0)
+                           << " topk=" << ids.size(1)
+                           << " bf16=" << output_bf16;
+      return forward_w8_wmma(input, ids, route_weights, output_bf16);
+    }
     static const bool fast_int4_decode =
         util::get_bool_env("XLLM_DSV41_DECODE_W4A8_FAST_INT4", false);
     static const int64_t fast_int4_max_rows =
@@ -78,6 +107,25 @@ class DeepseekV41W4A8Experts final {
           down_, down_scale_, first_expert_,
           gate_up_input_scale_, down_input_scale_, limit_, output_bf16);
     }
+    if (can_p2c_decode(input, ids)) {
+      static const int64_t p2c_split_min =
+          util::get_int_env("XLLM_DSV41_W8_P2C_SPLIT_MIN_CNT", 12);
+      auto [d_in, d_scale, d_counts, d_rr, mapped_ids] =
+          kernel::musa::deepseek_v41_w4a8_dispatch_p2c(
+              input.contiguous(), ids.contiguous(),
+              p2c_rank_, p2c_slots_, gate_up_input_scale_, p2c_split_min);
+      const torch::Tensor down = project_dispatched_weights(
+          d_in, d_scale, d_counts,
+          unified_gate_up_, unified_gate_up_scale_,
+          unified_down_, unified_down_scale_,
+          (valid_prefix_swiglu_ && input.size(0) <= 512) ||
+              (prefill_valid_prefix_swiglu_ && input.size(0) > 64),
+          prefill_parallel_swiglu_ && input.size(0) > 64,
+          /*allow_small_tile=*/true);
+      return kernel::musa::deepseek_v41_w4a8_combine(
+          down, mapped_ids, d_rr, route_weights.contiguous(),
+          /*first_expert=*/0, output_bf16);
+    }
     auto dispatched =
         kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
                                                  ids.contiguous(),
@@ -93,13 +141,31 @@ class DeepseekV41W4A8Experts final {
                    output_bf16);
   }
 
-  std::tuple<torch::Tensor, torch::Tensor, int64_t> forward_raw(
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t> forward_raw(
       const torch::Tensor& input,
       const torch::Tensor& ids) const {
     const DeepseekV41ProfileRange range("V41/MoE/W4A8_routed_raw");
+    if (can_p2c_decode(input, ids)) {
+      static const int64_t p2c_split_min =
+          util::get_int_env("XLLM_DSV41_W8_P2C_SPLIT_MIN_CNT", 12);
+      auto [d_in, d_scale, d_counts, d_rr, mapped_ids] =
+          kernel::musa::deepseek_v41_w4a8_dispatch_p2c(
+              input.contiguous(), ids.contiguous(),
+              p2c_rank_, p2c_slots_, gate_up_input_scale_, p2c_split_min);
+      const torch::Tensor down = project_dispatched_weights(
+          d_in, d_scale, d_counts,
+          unified_gate_up_, unified_gate_up_scale_,
+          unified_down_, unified_down_scale_,
+          (valid_prefix_swiglu_ && input.size(0) <= 512) ||
+              (prefill_valid_prefix_swiglu_ && input.size(0) > 64),
+          prefill_parallel_swiglu_ && input.size(0) > 64,
+          /*allow_small_tile=*/true);
+      return {down, d_rr, mapped_ids, int64_t{0}};
+    }
+    auto ids_c = ids.contiguous();
     auto [d_in, d_scale, d_counts, d_rr] =
         kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
-                                                 ids.contiguous(),
+                                                 ids_c,
                                                  first_expert_,
                                                  gate_up_.size(0),
                                                  gate_up_input_scale_);
@@ -108,7 +174,7 @@ class DeepseekV41W4A8Experts final {
         (valid_prefix_swiglu_ && input.size(0) <= 512) ||
             (prefill_valid_prefix_swiglu_ && input.size(0) > 64),
         prefill_parallel_swiglu_ && input.size(0) > 64);
-    return {down, d_rr, first_expert_};
+    return {down, d_rr, ids_c, first_expert_};
   }
 
   std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t>
@@ -202,11 +268,77 @@ class DeepseekV41W4A8Experts final {
 
   bool has_hot_slots() const { return hot_slots_ > 0; }
   int64_t hot_slots() const { return hot_slots_; }
+  void enable_p2c_decode(int64_t my_rank, int64_t p2c_slots) {
+    CHECK(has_hot_slots() && hot_slots_ == p2c_slots);
+    p2c_rank_ = my_rank;
+    p2c_slots_ = p2c_slots;
+  }
+  bool p2c_decode_enabled() const { return p2c_slots_ > 0 && p2c_rank_ >= 0; }
+  int64_t p2c_slots() const { return p2c_slots_; }
+  bool can_p2c_decode(const torch::Tensor& input, const torch::Tensor& ids) const {
+    return p2c_decode_enabled() && input.size(0) > 0 && input.size(0) <= 128 &&
+           ids.numel() <= 768 && gate_up_input_scale_ > 0.0 &&
+           (input.size(1) % 4) == 0;
+  }
   torch::Tensor& unified_gate_up() { return unified_gate_up_; }
   torch::Tensor& unified_gate_up_scale() { return unified_gate_up_scale_; }
   torch::Tensor& unified_down() { return unified_down_; }
   torch::Tensor& unified_down_scale() { return unified_down_scale_; }
 
+  // W8_XRAY_W4A8_PARTS
+  struct W4A8ProfileParts {
+    double disp_us = 0, g1_us = 0, swiglu_us = 0, g2_us = 0, comb_us = 0;
+    int64_t active_experts = 0, max_count = 0, cap = 0;
+  };
+  template <typename BenchFn>
+  W4A8ProfileParts profile_parts(const torch::Tensor& input,
+                                 const torch::Tensor& ids,
+                                 const torch::Tensor& route_weights,
+                                 BenchFn&& bench) const {
+    W4A8ProfileParts out;
+    auto ic = input.contiguous();
+    auto idsc = ids.contiguous();
+    auto rwc = route_weights.contiguous();
+    auto routes = kernel::musa::deepseek_v41_w4a8_dispatch(
+        ic, idsc, first_expert_, gate_up_.size(0), gate_up_input_scale_);
+    const auto& [disp, sc, counts, rr] = routes;
+    out.cap = disp.size(1);
+    auto cnt_cpu = counts.to(torch::kCPU);
+    out.active_experts = cnt_cpu.gt(0).sum().item<int64_t>();
+    out.max_count = cnt_cpu.max().item<int64_t>();
+    const bool vp = valid_prefix_swiglu_ && ic.size(0) <= 512;
+    auto g1 = kernel::musa::deepseek_v41_w4a8_masked_gemm(
+        disp, sc, gate_up_, gate_up_scale_, counts, library_path_,
+        gate_up_input_scale_ > 0.0, true);
+    auto [act, act_sc] = kernel::musa::deepseek_v41_w4a8_swiglu_quant(
+        g1, counts, limit_, down_input_scale_, vp);
+    auto g2 = kernel::musa::deepseek_v41_w4a8_masked_gemm(
+        act, act_sc, down_, down_scale_, counts, library_path_,
+        down_input_scale_ > 0.0, true);
+    out.disp_us = bench([&]() {
+      (void)kernel::musa::deepseek_v41_w4a8_dispatch(
+          ic, idsc, first_expert_, gate_up_.size(0), gate_up_input_scale_);
+    });
+    out.g1_us = bench([&]() {
+      (void)kernel::musa::deepseek_v41_w4a8_masked_gemm(
+          disp, sc, gate_up_, gate_up_scale_, counts, library_path_,
+          gate_up_input_scale_ > 0.0, true);
+    });
+    out.swiglu_us = bench([&]() {
+      (void)kernel::musa::deepseek_v41_w4a8_swiglu_quant(
+          g1, counts, limit_, down_input_scale_, vp);
+    });
+    out.g2_us = bench([&]() {
+      (void)kernel::musa::deepseek_v41_w4a8_masked_gemm(
+          act, act_sc, down_, down_scale_, counts, library_path_,
+          down_input_scale_ > 0.0, true);
+    });
+    out.comb_us = bench([&]() {
+      (void)kernel::musa::deepseek_v41_w4a8_combine(
+          g2, idsc, rr, rwc, first_expert_, true);
+    });
+    return out;
+  }
   const torch::Tensor& gate_up() const { return gate_up_; }
   const torch::Tensor& gate_up_scale() const { return gate_up_scale_; }
   const torch::Tensor& down() const { return down_; }
@@ -316,6 +448,53 @@ class DeepseekV41W4A8Experts final {
         -1);
   }
 
+  // Wave 8J: Fast Compact Masked Lookup Prefill (accepts BOTH packed FP8 AND BF16!).
+  // Replaces 2.1ms/layer m128 ragged padding with 0.85-1.03ms/layer 16lookup/32lookup!
+  torch::Tensor forward_compact_prefill(const torch::Tensor& input,
+                                        const torch::Tensor& ids,
+                                        const torch::Tensor& route_weights,
+                                        bool output_bf16 = true) const {
+    const DeepseekV41ProfileRange range("V41/MoE/W4A8_w8j_compact_prefill");
+    if (gate_up_input_scale_ <= 0.0 || down_input_scale_ <= 0.0) {
+      return {};
+    }
+    static const int64_t w8j_max_cap =
+        util::get_int_env("XLLM_DSV41_W8J_COMPACT_PREFILL_MAX_CAP", 256);
+    static const int64_t w8j_m32_min_rows =
+        util::get_int_env("XLLM_DSV41_W8J_COMPACT_M32_MIN_ROWS", 768);
+    auto dispatched = kernel::musa::deepseek_v41_w4a8_dispatch_compact_prefill(
+        input.contiguous(),
+        ids.contiguous(),
+        first_expert_,
+        gate_up_.size(0),
+        gate_up_input_scale_,
+        w8j_max_cap);
+    if (!dispatched.has_value()) {
+      return {};
+    }
+    const auto& [d_in, d_scale, d_counts, d_rr] = *dispatched;
+    const int tile_mode = (input.size(0) >= w8j_m32_min_rows) ? 2 : 1;
+    LOG_FIRST_N(INFO, 4) << "V41_W8J_COMPACT_PREFILL_ACTIVE rows=" << input.size(0)
+                         << " cap=" << d_in.size(1)
+                         << " mode=" << tile_mode
+                         << " fp8_in=" << ((input.scalar_type() == torch::kFloat8_e4m3fn || input.scalar_type() == torch::kUInt8) ? 1 : 0);
+    const torch::Tensor gu = kernel::musa::deepseek_v41_w4a8_masked_gemm(
+        d_in, d_scale, gate_up_, gate_up_scale_, d_counts, library_path_,
+        /*per_token_scale=*/true, /*allow_small_tile=*/true, tile_mode);
+    auto [act, act_sc] =
+        prefill_parallel_swiglu_
+            ? kernel::musa::deepseek_v41_w4a8_swiglu_quant_prefill_parallel(
+                  gu, d_counts, limit_, down_input_scale_)
+            : kernel::musa::deepseek_v41_w4a8_swiglu_quant(
+                  gu, d_counts, limit_, down_input_scale_, /*valid_prefix=*/true);
+    const torch::Tensor dn = kernel::musa::deepseek_v41_w4a8_masked_gemm(
+        act, act_sc, down_, down_scale_, d_counts, library_path_,
+        /*per_token_scale=*/true, /*allow_small_tile=*/true, tile_mode);
+    return kernel::musa::deepseek_v41_w4a8_combine(
+        dn, ids.contiguous(), d_rr, route_weights.contiguous(),
+        first_expert_, output_bf16);
+  }
+
   torch::Tensor forward_compact(const torch::Tensor& input,
                                 const torch::Tensor& ids,
                                 const torch::Tensor& route_weights,
@@ -384,17 +563,21 @@ class DeepseekV41W4A8Experts final {
                                                    output_bf16);
   }
 
-  torch::Tensor project_dispatched(const torch::Tensor& dispatched,
-                                   const torch::Tensor& input_scale,
-                                   const torch::Tensor& counts,
-                                   bool valid_prefix,
-                                   bool parallel_prefill = false,
-                                   bool allow_small_tile = true) const {
+  torch::Tensor project_dispatched_weights(const torch::Tensor& dispatched,
+                                           const torch::Tensor& input_scale,
+                                           const torch::Tensor& counts,
+                                           const torch::Tensor& gu_w,
+                                           const torch::Tensor& gu_s,
+                                           const torch::Tensor& dn_w,
+                                           const torch::Tensor& dn_s,
+                                           bool valid_prefix,
+                                           bool parallel_prefill = false,
+                                           bool allow_small_tile = true) const {
     const torch::Tensor gate_up =
         kernel::musa::deepseek_v41_w4a8_masked_gemm(dispatched,
                                                     input_scale,
-                                                    gate_up_,
-                                                    gate_up_scale_,
+                                                    gu_w,
+                                                    gu_s,
                                                     counts,
                                                     library_path_,
                                                     gate_up_input_scale_ > 0.0,
@@ -407,12 +590,24 @@ class DeepseekV41W4A8Experts final {
                   gate_up, counts, limit_, down_input_scale_, valid_prefix);
     return kernel::musa::deepseek_v41_w4a8_masked_gemm(activation,
                                                        activation_scale,
-                                                       down_,
-                                                       down_scale_,
+                                                       dn_w,
+                                                       dn_s,
                                                        counts,
                                                        library_path_,
                                                        down_input_scale_ > 0.0,
                                                        allow_small_tile);
+  }
+
+  torch::Tensor project_dispatched(const torch::Tensor& dispatched,
+                                   const torch::Tensor& input_scale,
+                                   const torch::Tensor& counts,
+                                   bool valid_prefix,
+                                   bool parallel_prefill = false,
+                                   bool allow_small_tile = true) const {
+    return project_dispatched_weights(dispatched, input_scale, counts,
+                                      gate_up_, gate_up_scale_,
+                                      down_, down_scale_,
+                                      valid_prefix, parallel_prefill, allow_small_tile);
   }
 
   torch::Tensor gate_up_;
@@ -437,6 +632,8 @@ class DeepseekV41W4A8Experts final {
   int64_t buddy_first_expert_ = 0;
   int64_t buddy_parity_ = -1;
   int64_t hot_slots_ = 0;
+  int64_t p2c_rank_ = -1;
+  int64_t p2c_slots_ = 0;
   torch::Tensor unified_gate_up_;
   torch::Tensor unified_gate_up_scale_;
   torch::Tensor unified_down_;

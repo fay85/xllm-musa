@@ -14,11 +14,17 @@ limitations under the License.
 ==============================================================================*/
 
 #include "runtime/dspark_worker_impl.h"
+#if defined(USE_MUSA)
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
+#endif
 
 #include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <span>
 #include <optional>
 #include <utility>
 
@@ -40,7 +46,30 @@ DSparkWorkerImpl::DSparkWorkerImpl(const ParallelArgs& parallel_args,
                                    WorkerType worker_type)
     : DFlashWorkerImpl(parallel_args, device, options, worker_type),
       sampling_process_group_(speculative_worker::sampling_process_group(
-          draft_impl_->get_parallel_args())) {}
+          draft_impl_->get_parallel_args())) {
+  const char* suf_env = std::getenv("XLLM_DSV41_W8M_LOCAL_SUFFIX");
+  const char* seq_env = std::getenv("XLLM_DSV41_W8M_SEQ_LOOKUP");
+  local_suffix_enabled_ = (suf_env != nullptr && suf_env[0] == '1' && suf_env[1] == '\0') ||
+                          (seq_env != nullptr && seq_env[0] == '1' && seq_env[1] == '\0');
+  if (const char* e = std::getenv("XLLM_DSV41_W8M_SUFFIX_MIN_MATCH"); e && e[0]) {
+    local_suffix_min_match_ = std::max(1, std::atoi(e));
+  }
+  if (const char* e = std::getenv("XLLM_DSV41_W8M_SUFFIX_SKIP_DRAFT"); e && e[0]) {
+    local_suffix_skip_draft_ = (e[0] != '0');
+  }
+  if (const char* e = std::getenv("XLLM_DSV41_W8M_SUFFIX_MAX_FACTOR"); e && e[0]) {
+    local_suffix_max_factor_ = std::max(0.5f, static_cast<float>(std::atof(e)));
+  }
+  if (local_suffix_enabled_) {
+    // STRICT max_cached_requests=0: ZERO cross-request global tree, strictly per-request local prompt+response!
+    local_suffix_cache_ = std::make_unique<SuffixDecodingCache>(
+        /*max_tree_depth=*/64, /*max_cached_requests=*/0);
+    LOG(INFO) << "V41_W8M_LOCAL_SUFFIX_ENABLED max_cached_requests=0 min_match="
+              << local_suffix_min_match_
+              << " skip_draft=" << local_suffix_skip_draft_
+              << " max_factor=" << local_suffix_max_factor_;
+  }
+}
 
 DSparkWorkerImpl::~DSparkWorkerImpl() { retire_async_output(); }
 
@@ -99,8 +128,14 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
     const ForwardInput& raw_input) {
   ForwardInput input = raw_input;
   ForwardInput validate_input;
+  // W8R_DSPARK_CLEAR_TREE_FLAG
+  last_step_tree_2b_active_ = false;
+  static const bool w8o_tree_2b_worker = []() {
+    const char* e = std::getenv("XLLM_DSV41_W8O_TREE_2B");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
   std::vector<int64_t> pending_rows;
-  if (can_prelaunch_draft_for_this_step(input)) {
+  if (!w8o_tree_2b_worker && can_prelaunch_draft_for_this_step(input)) {
     pending_rows = build_batch_to_pending_row_mapping(input);
   }
 
@@ -119,7 +154,398 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
     if (vlm_prof) { compute_stream_->synchronize(); prof_commit_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
     prepare_decode_input(input);
     if (vlm_prof) { prof_prep_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
-    draft_block = run_decode_draft(input, validate_input);
+    bool handled_by_local_suffix = false;
+    last_step_suf_rows_.clear();
+    const auto& seq_suf = input.input_params.embedding.local_suffix_draft_tokens;
+    const int32_t bsz_s = input.input_params.meta.num_sequences;
+    const int32_t k_spec_s = options_.num_speculative_tokens();
+    if (local_suffix_enabled_ &&
+        !input.input_params.meta.is_graph_warmup &&
+        input.sampling_params.all_greedy_sample &&
+        !input.sampling_params.return_probs &&
+        bsz_s > 0 && k_spec_s > 0) {
+      int32_t k_stride = k_spec_s;
+      const bool have_seq_suf =
+          !seq_suf.empty() &&
+          (static_cast<int32_t>(seq_suf.size()) % bsz_s) == 0 &&
+          (static_cast<int32_t>(seq_suf.size()) / bsz_s) >= k_spec_s &&
+          (static_cast<int32_t>(seq_suf.size()) / bsz_s) <= 16;
+      if (have_seq_suf) {
+        k_stride = static_cast<int32_t>(seq_suf.size()) / bsz_s;
+      }
+      std::vector<int64_t> suf_flat(static_cast<size_t>(bsz_s) * k_stride, -1);
+      last_step_suf_rows_.assign(static_cast<size_t>(bsz_s), 0);
+      int32_t rows_with_hit = 0;
+      int32_t rows_full_hit = 0;
+      int32_t min_row_avail = k_stride;
+      bool have_candidates = false;
+      if (have_seq_suf) {
+        // W8N-1/2: 100% own-prompt+response flat SequenceLocalLookup received via SHM identically on all ranks!
+        have_candidates = true;
+        for (int32_t i = 0; i < bsz_s; ++i) {
+          int32_t take = 0;
+          for (int32_t t = 0; t < k_stride; ++t) {
+            const int32_t v = seq_suf[static_cast<size_t>(i) * k_stride + t];
+            suf_flat[static_cast<size_t>(i) * k_stride + t] = static_cast<int64_t>(v);
+            if (v >= 0) ++take;
+          }
+          last_step_suf_rows_[i] = take;
+          if (take > 0) ++rows_with_hit;
+          if (take >= k_spec_s) ++rows_full_hit;
+          if (take < min_row_avail) min_row_avail = take;
+        }
+      } else if (local_suffix_cache_ != nullptr &&
+                 input.token_ids_host.defined() &&
+                 input.token_ids_host.scalar_type() == torch::kInt &&
+                 static_cast<int32_t>(input.input_params.embedding.request_ids.size()) == bsz_s &&
+                 input.token_ids_host.numel() >= bsz_s) {
+        have_candidates = true;
+        const auto& req_ids = input.input_params.embedding.request_ids;
+        std::unordered_set<std::string> cur_ids;
+        cur_ids.reserve(static_cast<size_t>(bsz_s));
+        for (int32_t i = 0; i < bsz_s; ++i) {
+          if (!req_ids[i].empty()) cur_ids.insert(req_ids[i]);
+        }
+        for (auto it = local_suffix_active_.begin(); it != local_suffix_active_.end(); ) {
+          if (cur_ids.find(*it) == cur_ids.end()) {
+            if (local_suffix_cache_->has_active_request(*it)) {
+              local_suffix_cache_->stop_request(*it);
+            }
+            local_suffix_recent_.erase(*it);
+            it = local_suffix_active_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        const int32_t* anchor_ptr = input.token_ids_host.const_data_ptr<int32_t>();
+        const size_t max_depth = static_cast<size_t>(local_suffix_cache_->max_tree_depth());
+        for (int32_t i = 0; i < bsz_s; ++i) {
+          const std::string& rid = req_ids[i];
+          if (rid.empty()) continue;
+          const int32_t anchor = anchor_ptr[i];
+          if (!local_suffix_cache_->has_active_request(rid)) {
+            local_suffix_cache_->start_request(rid, std::span<const int32_t>(&anchor, 1));
+            local_suffix_recent_[rid] = {anchor};
+            local_suffix_active_.insert(rid);
+          } else {
+            auto& rec = local_suffix_recent_[rid];
+            if (rec.empty() || rec.back() != anchor) {
+              local_suffix_cache_->add_active_response(rid, std::span<const int32_t>(&anchor, 1));
+              rec.push_back(anchor);
+              if (rec.size() > max_depth) {
+                rec.erase(rec.begin(), rec.end() - max_depth);
+              }
+            }
+            local_suffix_active_.insert(rid);
+          }
+          const auto& rec = local_suffix_recent_[rid];
+          if (static_cast<int32_t>(rec.size()) >= local_suffix_min_match_) {
+            const SuffixDecodingDraft sd = local_suffix_cache_->speculate(
+                rid,
+                std::span<const int32_t>(rec.data(), rec.size()),
+                /*max_spec_tokens=*/k_spec_s,
+                /*max_spec_factor=*/local_suffix_max_factor_,
+                /*max_spec_offset=*/0.0f,
+                /*min_token_prob=*/0.1f,
+                /*use_tree_spec=*/false);
+            if (sd.match_len >= local_suffix_min_match_ && !sd.token_ids.empty()) {
+              const int32_t take = std::min<int32_t>(k_spec_s, static_cast<int32_t>(sd.token_ids.size()));
+              for (int32_t t = 0; t < take; ++t) {
+                suf_flat[static_cast<size_t>(i) * k_spec_s + t] = static_cast<int64_t>(sd.token_ids[t]);
+              }
+              last_step_suf_rows_[i] = take;
+              ++rows_with_hit;
+              if (take >= k_spec_s) ++rows_full_hit;
+            }
+          }
+        }
+      }
+      if (have_candidates) {
+        ++suf_stat_steps_;
+        suf_stat_row_total_ += bsz_s;
+        suf_stat_row_hits_ += rows_with_hit;
+        const bool want_conf = draft_impl_->has_dspark_confidence_head() &&
+                               adaptive_spec_controller_ != nullptr &&
+                               adaptive_spec_controller_->enabled();
+        auto upload_suf_pinned = [&](int32_t k_use) -> torch::Tensor {
+          static thread_local torch::Tensor w8m_pin;
+          const int64_t need = static_cast<int64_t>(bsz_s) * k_use;
+          if (!w8m_pin.defined() || w8m_pin.numel() < need) {
+            w8m_pin = torch::empty(
+                {std::max<int64_t>(512, need)},
+                torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true));
+          }
+          torch::Tensor view = w8m_pin.narrow(0, 0, need).view({bsz_s, k_use});
+          int64_t* dst = view.data_ptr<int64_t>();
+          if (k_use == k_stride) {
+            std::memcpy(dst, suf_flat.data(), static_cast<size_t>(need) * sizeof(int64_t));
+          } else {
+            for (int32_t i = 0; i < bsz_s; ++i) {
+              std::memcpy(dst + static_cast<size_t>(i) * k_use,
+                          suf_flat.data() + static_cast<size_t>(i) * k_stride,
+                          static_cast<size_t>(k_use) * sizeof(int64_t));
+            }
+          }
+          return view.to(device_, /*non_blocking=*/true);
+        };
+        static const int32_t w8n_dyn_k_max = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8N_DYNAMIC_K_MAX");
+          return (e && e[0]) ? std::clamp(std::atoi(e), 0, 15) : 0;
+        }();
+        static const int32_t w8n_dyn_k_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8N_DYNAMIC_K_MAX_B");
+          return (e && e[0]) ? std::max(1, std::atoi(e)) : 16;
+        }();
+        // W8R_DSPARK_ZERO_SYNC_ORCHESTRATION:
+        // - B < q8_min_b: zero-overhead q=6 Adaptive Confidence Tree + Hybrid Suffix+DSpark Tree (+ skip_draft K=7!)
+        // - B >= q8_min_b: Unified q=8 Full [a0..a4, b0, b1] Tree + Hybrid Suffix+DSpark Tree + Linear K=7!
+        // - 100% GPU-side assembly (2 us, ZERO host sync, ZERO pageable H2D, overlapped prepare_validate_inputs!)
+        static const int32_t w8r_q8_min_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8R_Q8_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 8;
+        }();
+        static const bool w8o_hybrid_suf_tree = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8O_HYBRID_SUF_TREE");
+          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+        }();
+        static const bool w8o_all_suf_hybrid = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8O_ALL_SUF_HYBRID_TREE");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        static const bool w8r_always_tree_q6 = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8R_ALWAYS_TREE_Q6");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        const bool can_w8r_tree =
+            w8o_tree_2b_worker && !want_conf && input.json_object_states.empty() &&
+            k_spec_s == 5 && bsz_s > 0 && bsz_s <= 16;
+        // W8W_CHAINED_WORKER_ROUTE: 2-Pass Chained DSpark (K=7/9) for B <= max_b!
+        static const int32_t w8w_chained_k_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_K");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t w8w_chained_max_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 4;
+        }();
+        const bool can_w8w_chained =
+            !w8o_tree_2b_worker && !want_conf && input.json_object_states.empty() &&
+            k_spec_s == 5 && w8w_chained_k_w > 5 && w8w_chained_k_w <= 10 &&
+            bsz_s > 0 && bsz_s <= w8w_chained_max_b_w;
+        // W8X_WORKER_K3_AND_SUF_K9
+        static const int32_t w8x_k3_min_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8X_K3_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t w8x_gated_k9_max_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8X_GATED_K9_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const bool w8x_suf_upgrade_k9 = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8X_SUFFIX_UPGRADE_K9");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        const bool can_w8x_k3 =
+            !w8o_tree_2b_worker && !can_w8w_chained && !want_conf &&
+            input.json_object_states.empty() && k_spec_s == 5 &&
+            w8x_k3_min_b_w > 0 && bsz_s >= w8x_k3_min_b_w;
+        const int32_t target_k = can_w8w_chained
+            ? w8w_chained_k_w
+            : (can_w8x_k3 ? 3 : ((can_w8r_tree && bsz_s >= w8r_q8_min_b) ? 7 : k_spec_s));
+        if (local_suffix_skip_draft_ && !want_conf && rows_full_hit == bsz_s &&
+            (target_k <= k_spec_s || min_row_avail >= target_k)) {
+          // W8S_SKIP_DRAFT_MATCH_TARGET_K: avoid uncaptured q=8 eager fallback on B<q8_min_b!
+          static const bool w8s_skip_draft_upgrade_k = []() {
+            const char* e = std::getenv("XLLM_DSV41_W8S_SKIP_DRAFT_UPGRADE_K");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+          }();
+          int32_t k_use = target_k;
+          if (w8x_suf_upgrade_k9 && have_seq_suf && input.json_object_states.empty() &&
+              !can_w8x_k3 && w8x_gated_k9_max_b_w > 0 && bsz_s <= w8x_gated_k9_max_b_w &&
+              min_row_avail >= 9 && k_stride >= 9) {
+            k_use = 9;
+          } else if (w8s_skip_draft_upgrade_k && have_seq_suf && input.json_object_states.empty() &&
+              w8n_dyn_k_max > k_use && bsz_s <= w8n_dyn_k_max_b) {
+            if (w8n_dyn_k_max >= 15 && min_row_avail >= 15 && bsz_s == 1) {
+              k_use = 15;
+            } else if (w8n_dyn_k_max >= 11 && min_row_avail >= 11 && bsz_s == 1) {
+              k_use = 11;
+            } else if (w8n_dyn_k_max >= 7 && min_row_avail >= 7 && (bsz_s * 8) <= 128) {
+              k_use = 7;
+            }
+          }
+          prepare_validate_inputs(input, validate_input, k_use);
+          {
+            c10::StreamGuard sg = compute_stream_->set_stream_guard();
+            draft_block.proposal = DraftProposal(upload_suf_pinned(k_use));
+          }
+          last_step_tree_2b_active_ = false;
+          handled_by_local_suffix = true;
+          ++suf_stat_skip_draft_;
+          if (k_use > k_spec_s) ++suf_stat_dyn_k_steps_;
+        } else if (can_w8r_tree) {
+          // Run DSpark draft overlapped with prepare_validate_inputs(target_k)!
+          ForwardInput query_input;
+          prepare_query_inputs(input, query_input);
+          query_input.input_params.use_dflash_proposal_attention = true;
+          draft_block = execute_draft_query(
+              input, std::move(query_input), false, &validate_input, target_k);
+          if (draft_block.proposal.token_ids().defined() &&
+              draft_block.proposal.token_ids().size(1) >= 7 &&
+              !draft_block.proposal.draft_probs().has_value()) {
+            torch::Tensor orig = draft_block.proposal.token_ids();
+            torch::Tensor suf_dev;
+            torch::Tensor mode_dev;
+            if (rows_with_hit > 0) {
+              static thread_local torch::Tensor w8r_pin_suf;
+              static thread_local torch::Tensor w8r_pin_mode;
+              const int64_t need_s = static_cast<int64_t>(bsz_s) * target_k;
+              if (!w8r_pin_suf.defined() || w8r_pin_suf.numel() < need_s) {
+                w8r_pin_suf = torch::empty(
+                    {std::max<int64_t>(256, need_s)},
+                    torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true));
+              }
+              if (!w8r_pin_mode.defined() || w8r_pin_mode.numel() < bsz_s) {
+                w8r_pin_mode = torch::empty(
+                    {std::max<int64_t>(64, bsz_s)},
+                    torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+              }
+              torch::Tensor ps_v = w8r_pin_suf.narrow(0, 0, need_s).view({bsz_s, target_k});
+              torch::Tensor pm_v = w8r_pin_mode.narrow(0, 0, bsz_s);
+              int64_t* sp = ps_v.data_ptr<int64_t>();
+              int32_t* mp = pm_v.data_ptr<int32_t>();
+              for (int32_t i = 0; i < bsz_s; ++i) {
+                const int32_t avail = last_step_suf_rows_[i];
+                for (int32_t t = 0; t < target_k; ++t) {
+                  sp[static_cast<size_t>(i) * target_k + t] =
+                      (t < k_stride) ? suf_flat[static_cast<size_t>(i) * k_stride + t] : int64_t{-1};
+                }
+                if (avail <= 0) {
+                  mp[i] = 0;  // pure DSpark
+                } else if (!w8o_all_suf_hybrid && avail >= target_k && k_stride >= target_k) {
+                  mp[i] = 2;  // Linear high-conf suffix (target_k tokens)
+                } else {
+                  mp[i] = w8o_hybrid_suf_tree ? 1 : 2;  // Hybrid Suffix + DSpark Branch-B rescue!
+                }
+              }
+              c10::StreamGuard sg = compute_stream_->set_stream_guard();
+              suf_dev = ps_v.to(orig.device(), /*non_blocking=*/true);
+              mode_dev = pm_v.to(orig.device(), /*non_blocking=*/true);
+            }
+            c10::StreamGuard sg = compute_stream_->set_stream_guard();
+            torch::Tensor out_draft = torch::empty({bsz_s, target_k}, orig.options());
+            if (!validate_input.positions.is_contiguous()) {
+              validate_input.positions = validate_input.positions.contiguous();
+            }
+            kernel::musa::v13_w8r_assemble_tree_step(
+                orig, suf_dev, mode_dev, out_draft, validate_input.positions,
+                target_k, w8r_always_tree_q6);
+            draft_block.proposal = DraftProposal(std::move(out_draft));
+            last_step_tree_2b_active_ = true;
+            if (target_k > k_spec_s) ++suf_stat_dyn_k_steps_;
+          }
+          handled_by_local_suffix = true;
+        } else if (can_w8w_chained) {
+          ForwardInput query_input;
+          prepare_query_inputs(input, query_input);
+          query_input.input_params.use_dflash_proposal_attention = true;
+          draft_block = execute_draft_query(
+              input, std::move(query_input), false, &validate_input, target_k);
+          if (rows_with_hit > 0 && draft_block.proposal.token_ids().defined() &&
+              !draft_block.proposal.draft_probs().has_value()) {
+            c10::StreamGuard sg = compute_stream_->set_stream_guard();
+            torch::Tensor orig = draft_block.proposal.token_ids();
+            const int32_t k_ov = std::min<int32_t>(
+                static_cast<int32_t>(orig.size(1)), k_stride);
+            torch::Tensor suf_dev = upload_suf_pinned(k_ov);
+            if (k_ov < orig.size(1)) {
+              torch::Tensor pad_suf = torch::full(
+                  {bsz_s, orig.size(1) - k_ov}, -1, suf_dev.options());
+              suf_dev = torch::cat({suf_dev, pad_suf}, 1);
+            }
+            torch::Tensor merged = torch::where(
+                suf_dev >= 0, suf_dev.to(orig.scalar_type()), orig);
+            draft_block.proposal = DraftProposal(std::move(merged));
+          }
+          handled_by_local_suffix = true;
+        } else if (rows_with_hit > 0) {
+          // W8X_PARTIAL_SUF_DYN_K: handle dynamic K in {3, 5, 9} safely!
+          draft_block = run_decode_draft(input, validate_input);
+          if (draft_block.proposal.token_ids().defined() &&
+              !draft_block.proposal.draft_probs().has_value()) {
+            c10::StreamGuard sg = compute_stream_->set_stream_guard();
+            torch::Tensor orig = draft_block.proposal.token_ids();
+            const int32_t k_ov = std::min<int32_t>(
+                static_cast<int32_t>(orig.size(1)), k_stride);
+            torch::Tensor suf_dev = upload_suf_pinned(k_ov);
+            if (k_ov < orig.size(1)) {
+              torch::Tensor pad_suf = torch::full(
+                  {bsz_s, orig.size(1) - k_ov}, -1, suf_dev.options());
+              suf_dev = torch::cat({suf_dev, pad_suf}, 1);
+            }
+            torch::Tensor merged = torch::where(suf_dev >= 0, suf_dev.to(orig.scalar_type()), orig);
+            draft_block.proposal = DraftProposal(std::move(merged));
+          }
+          handled_by_local_suffix = true;
+        }
+      }
+    }
+    if (!handled_by_local_suffix) {
+      if (w8o_tree_2b_worker && !input.input_params.meta.is_graph_warmup &&
+          input.sampling_params.all_greedy_sample && !input.sampling_params.return_probs &&
+          input.json_object_states.empty() && k_spec_s == 5 && bsz_s > 0 && bsz_s <= 16) {
+        static const int32_t w8r_q8_min_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8R_Q8_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 8;
+        }();
+        static const bool w8r_always_tree_q6_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8R_ALWAYS_TREE_Q6");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        const int32_t target_k = (bsz_s >= w8r_q8_min_b_fb) ? 7 : k_spec_s;
+        ForwardInput query_input;
+        prepare_query_inputs(input, query_input);
+        query_input.input_params.use_dflash_proposal_attention = true;
+        draft_block = execute_draft_query(
+            input, std::move(query_input), false, &validate_input, target_k);
+        if (draft_block.proposal.token_ids().defined() &&
+            draft_block.proposal.token_ids().size(1) >= 7) {
+          c10::StreamGuard sg = compute_stream_->set_stream_guard();
+          torch::Tensor orig = draft_block.proposal.token_ids();
+          torch::Tensor out_draft = torch::empty({bsz_s, target_k}, orig.options());
+          if (!validate_input.positions.is_contiguous()) {
+            validate_input.positions = validate_input.positions.contiguous();
+          }
+          kernel::musa::v13_w8r_assemble_tree_step(
+              orig, torch::Tensor{}, torch::Tensor{}, out_draft,
+              validate_input.positions, target_k, w8r_always_tree_q6_fb);
+          draft_block.proposal = DraftProposal(std::move(out_draft));
+          last_step_tree_2b_active_ = true;
+        }
+      } else {
+        static const int32_t w8w_chained_k_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_K");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t w8w_chained_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 4;
+        }();
+        if (!w8o_tree_2b_worker && !input.input_params.meta.is_graph_warmup &&
+            input.sampling_params.all_greedy_sample && !input.sampling_params.return_probs &&
+            input.json_object_states.empty() && k_spec_s == 5 &&
+            w8w_chained_k_fb > 5 && w8w_chained_k_fb <= 10 &&
+            bsz_s > 0 && bsz_s <= w8w_chained_max_b_fb) {
+          ForwardInput query_input;
+          prepare_query_inputs(input, query_input);
+          query_input.input_params.use_dflash_proposal_attention = true;
+          draft_block = execute_draft_query(
+              input, std::move(query_input), false, &validate_input, w8w_chained_k_fb);
+        } else {
+          draft_block = run_decode_draft(input, validate_input);
+        }
+      }
+    }
     if (vlm_prof) { compute_stream_->synchronize(); prof_draft_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
   }
 
@@ -170,7 +596,8 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
     const ForwardInput& input,
     ForwardInput query_input,
     bool prepared,
-    ForwardInput* validate_input) {
+    ForwardInput* validate_input,
+    int32_t val_num_spec_override) {  // W8R_EXEC_DRAFT_SIG
   Timer timer;
   const int32_t batch_size = input.input_params.meta.num_sequences;
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
@@ -216,14 +643,41 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
   sampling.return_confidence = want_confidence;
   processed_input.input_params.sampling = std::move(sampling);
 
+  static const bool w8x_sub_prof =
+      (std::getenv("XLLM_VLM_STAGE_PROFILE") != nullptr &&
+       std::getenv("XLLM_VLM_STAGE_PROFILE")[0] == '1');
+  Timer w8x_et;
   std::optional<ForwardOutput> draft_output =
       draft_impl_->execute_no_sync_on_stream(processed_input,
                                              *compute_stream_,
                                              /*record_ready_event=*/false);
+  const double w8x_exec_ms = w8x_sub_prof ? w8x_et.elapsed_milliseconds() : 0.0;
   CHECK(draft_output.has_value())
       << "DSpark draft forward must return an output.";
+  // W8X_EXEC_DRAFT_DYNAMIC_K: match validate_input width to actual draft_proposal width (3, 5, or 9)!
+  int32_t eff_val_k = val_num_spec_override;
+  if (eff_val_k <= 0 && draft_output->draft_proposal.has_value() &&
+      draft_output->draft_proposal->token_ids().defined() &&
+      draft_output->draft_proposal->token_ids().dim() == 2) {
+    const int32_t prop_k =
+        static_cast<int32_t>(draft_output->draft_proposal->token_ids().size(1));
+    if (prop_k > 0 && prop_k != num_speculative_tokens) {
+      eff_val_k = prop_k;
+    }
+  }
+  if (w8x_sub_prof) w8x_et.reset();
   if (validate_input != nullptr) {
-    prepare_validate_inputs(input, *validate_input);
+    prepare_validate_inputs(input, *validate_input, eff_val_k);  // W8R_EXEC_DRAFT_PREP
+  }
+  if (w8x_sub_prof) {
+    static int w8x_sp_cnt = 0;
+    if (w8x_sp_cnt++ < 40) {
+      LOG(INFO) << "VLM_PROF_DRAFT_SUB B=" << batch_size
+                << " eff_k=" << (eff_val_k > 0 ? eff_val_k : num_speculative_tokens)
+                << " total_before_vprep_ms=" << timer.elapsed_milliseconds()
+                << " exec_call_ms=" << w8x_exec_ms
+                << " vprep_ms=" << w8x_et.elapsed_milliseconds();
+    }
   }
 
   DraftBlock draft_block;
@@ -443,9 +897,113 @@ DFlashWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft_from_pending(
   return block;
 }
 
+void DSparkWorkerImpl::update_local_suffix_prefill(const ForwardInput& input) {
+  if (!local_suffix_enabled_ || local_suffix_cache_ == nullptr ||
+      input.input_params.meta.is_graph_warmup ||
+      !input.token_ids_host.defined() ||
+      input.token_ids_host.scalar_type() != torch::kInt) {
+    return;
+  }
+  const int32_t num_seq = input.input_params.meta.num_sequences;
+  const auto& req_ids = input.input_params.embedding.request_ids;
+  if (num_seq <= 0 || static_cast<int32_t>(req_ids.size()) != num_seq) {
+    return;
+  }
+  const int32_t* tok_ptr = input.token_ids_host.const_data_ptr<int32_t>();
+  const int32_t total_toks = static_cast<int32_t>(input.token_ids_host.numel());
+  const size_t max_depth = static_cast<size_t>(local_suffix_cache_->max_tree_depth());
+  int32_t off = 0;
+  for (int32_t i = 0; i < num_seq; ++i) {
+    int32_t qlen = input.input_params.get_q_seq_len(i);
+    if (qlen <= 0 || off + qlen > total_toks) break;
+    const std::string& rid = req_ids[i];
+    if (!rid.empty()) {
+      std::span<const int32_t> seg(tok_ptr + off, static_cast<size_t>(qlen));
+      if (!local_suffix_cache_->has_active_request(rid)) {
+        local_suffix_cache_->start_request(rid, seg);
+        local_suffix_recent_[rid].clear();
+      } else {
+        local_suffix_cache_->add_active_prompt(rid, seg);
+      }
+      local_suffix_active_.insert(rid);
+      auto& rec = local_suffix_recent_[rid];
+      rec.insert(rec.end(), seg.begin(), seg.end());
+      if (rec.size() > max_depth) {
+        rec.erase(rec.begin(), rec.end() - max_depth);
+      }
+    }
+    off += qlen;
+  }
+}
+
+void DSparkWorkerImpl::on_decode_accepted_tokens(
+    const ForwardInput& input,
+    const torch::Tensor& accepted_tokens_cpu) {
+  if (!local_suffix_enabled_ || local_suffix_cache_ == nullptr ||
+      input.input_params.meta.is_graph_warmup ||
+      !accepted_tokens_cpu.defined() || accepted_tokens_cpu.dim() != 2) {
+    return;
+  }
+  torch::Tensor acc_i64 = (accepted_tokens_cpu.scalar_type() == torch::kInt64)
+                              ? accepted_tokens_cpu.contiguous()
+                              : accepted_tokens_cpu.to(torch::kInt64).contiguous();
+  const int32_t bsz = static_cast<int32_t>(acc_i64.size(0));
+  const int32_t width = static_cast<int32_t>(acc_i64.size(1));
+  const auto& req_ids = input.input_params.embedding.request_ids;
+  if (static_cast<int32_t>(req_ids.size()) != bsz) {
+    return;
+  }
+  const int64_t* acc_ptr = acc_i64.const_data_ptr<int64_t>();
+  const size_t max_depth = static_cast<size_t>(local_suffix_cache_->max_tree_depth());
+  std::vector<int32_t> row_toks;
+  row_toks.reserve(static_cast<size_t>(width));
+  const bool using_seq_suf = !input.input_params.embedding.local_suffix_draft_tokens.empty();
+  for (int32_t i = 0; i < bsz; ++i) {
+    const std::string& rid = req_ids[i];
+    row_toks.clear();
+    int32_t n_valid = 0;
+    for (int32_t j = 0; j < width; ++j) {
+      const int64_t t = acc_ptr[static_cast<int64_t>(i) * width + j];
+      if (t < 0) break;
+      row_toks.push_back(static_cast<int32_t>(t));
+      ++n_valid;
+    }
+    if (!using_seq_suf && !rid.empty() && local_suffix_cache_->has_active_request(rid) && !row_toks.empty()) {
+      local_suffix_cache_->add_active_response(
+          rid, std::span<const int32_t>(row_toks.data(), row_toks.size()));
+      auto& rec = local_suffix_recent_[rid];
+      rec.insert(rec.end(), row_toks.begin(), row_toks.end());
+      if (rec.size() > max_depth) {
+        rec.erase(rec.begin(), rec.end() - max_depth);
+      }
+    }
+    const int32_t acc_draft = std::max(0, n_valid - 1);
+    const int32_t k_spec = std::max(0, width - 1);
+    if (static_cast<int32_t>(last_step_suf_rows_.size()) == bsz && last_step_suf_rows_[i] > 0) {
+      suf_stat_suf_acc_ += acc_draft;
+      suf_stat_suf_prop_ += k_spec;
+    } else {
+      suf_stat_dsp_acc_ += acc_draft;
+      suf_stat_dsp_prop_ += k_spec;
+    }
+  }
+  if ((driver_ || dp_driver_) && suf_stat_steps_ > 0 && (suf_stat_steps_ % 200) == 0) {
+    const double suf_ar = suf_stat_suf_prop_ > 0 ? (100.0 * suf_stat_suf_acc_ / suf_stat_suf_prop_) : 0.0;
+    const double dsp_ar = suf_stat_dsp_prop_ > 0 ? (100.0 * suf_stat_dsp_acc_ / suf_stat_dsp_prop_) : 0.0;
+    LOG(INFO) << "V41_W8M_SUFFIX_STATS steps=" << suf_stat_steps_
+              << " skip_draft=" << suf_stat_skip_draft_
+              << " dyn_k=" << suf_stat_dyn_k_steps_
+              << " row_hits=" << suf_stat_row_hits_ << "/" << suf_stat_row_total_
+              << " suf_ar=" << suf_ar << "% (" << suf_stat_suf_acc_ << "/" << suf_stat_suf_prop_ << ")"
+              << " dsp_ar=" << dsp_ar << "% (" << suf_stat_dsp_acc_ << "/" << suf_stat_dsp_prop_ << ")"
+              << " tree_b_wins=" << tree_b_stat_wins_ << " tree_b_toks=" << tree_b_stat_toks_;  // W8O_LOG_TREE_B
+  }
+}
+
 std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
     const ForwardInput& input) {
   commit_pending_context();
+  update_local_suffix_prefill(input);
   std::optional<ForwardOutput> output = DFlashWorkerImpl::step_prefill(input);
   consumed_context_tensors_.clear();
   return output;

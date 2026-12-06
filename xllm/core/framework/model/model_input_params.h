@@ -858,6 +858,8 @@ struct ModelEmbeddingInput {
   // Prompt-tail bootstrap pairs: [receiver-local SWA slot, token id].
   // Engram history is Python-owned and is not part of the transferred KV.
   std::vector<int32_t> engram_history;
+  // W8M-2: Per-sequence own-prompt+response local suffix draft proposals [B * K] (-1 = none).
+  std::vector<int32_t> local_suffix_draft_tokens;
 
   // Precomputed shifted token ids for MTP prefill, aligned with tokens.
   torch::Tensor mtp_shifted_token_ids;
@@ -880,6 +882,7 @@ struct ModelEmbeddingInput {
     out.input_token_ids_host = input_token_ids_host;
     out.extra_token_ids = extra_token_ids;
     out.engram_history = engram_history;
+    out.local_suffix_draft_tokens = local_suffix_draft_tokens;
     out.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
     out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
     out.mtp_bootstrap_embeddings =

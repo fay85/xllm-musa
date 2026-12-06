@@ -155,7 +155,8 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   // extends them per verification position in extend_validation_history).
   void prepare_validate_inputs(const ForwardInput& inputs,
                                ForwardInput& validate_inputs,
-                               bool repeat_unique_history = true);
+                               bool repeat_unique_history = true,
+                               int32_t num_spec_override = -1);
   // Per-seq variant used by adaptive-speculative pruning: each sequence's
   // validate row width equals per_seq_val_tokens[i] (must be in [1, N+1]).
   // The dense meta/token/position/kv-slot buffers are rebuilt as varlen with

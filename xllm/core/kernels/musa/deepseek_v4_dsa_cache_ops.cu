@@ -101,6 +101,180 @@ torch::Tensor deepseek_v4_greedy_verify_tokens(
   return output;
 }
 
+// W8R_TREE_2B_VERIFY_IMPL_AUTO_POS
+namespace {
+template <typename PosT>
+__global__ void dsv4_tree_2b_greedy_verify_kernel(
+    const int64_t* __restrict__ draft,     // [B, K] (K=5 or K=7)
+    const int64_t* __restrict__ target,    // [B, Q] (Q=K+1: 6 or 8)
+    const PosT* __restrict__ positions,    // [B * Q] (first axis if 2D)
+    int64_t* __restrict__ output,          // [B, Q]
+    int64_t* __restrict__ branch_b_win,    // [B]
+    uint8_t* __restrict__ embeddings,      // [B, Q, emb_row_bytes] or nullptr
+    int64_t emb_row_bytes,
+    int32_t K,
+    int32_t Q) {
+  __shared__ int32_t s_bwin;
+  const int64_t r = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t b_slot = Q - 2;       // 4 for Q=6, 6 for Q=8
+  const int32_t b_draft = K - 2;      // 3 for K=5, 5 for K=7
+  if (tid == 0) {
+    const int64_t* d = draft + r * K;
+    const int64_t* t = target + r * Q;
+    int64_t* o = output + r * Q;
+    // W8T_TREE_VERIFY_D0_D1
+    const int64_t p0 = static_cast<int64_t>(positions[r * Q]);
+    const int64_t pb = static_cast<int64_t>(positions[r * Q + b_slot]);
+    const int32_t branch_depth =
+        (Q == 6 || Q == 8) ? ((pb == p0 + 1) ? 0 : ((pb == p0 + 2) ? 1 : -1)) : -1;
+    int32_t bwin = 0;
+    if (branch_depth < 0) {
+      int32_t first_rej = K;
+      for (int32_t i = 0; i < K; ++i) {
+        if (d[i] != t[i]) { first_rej = i; break; }
+      }
+      for (int32_t i = 0; i < Q; ++i) {
+        o[i] = (i <= first_rej) ? t[i] : int64_t{-1};
+      }
+    } else if (branch_depth == 0) {
+      const int64_t t0 = t[0];
+      if (t0 == d[0]) {
+        int32_t first_rej = b_draft;
+        for (int32_t i = 1; i < b_draft; ++i) {
+          if (d[i] != t[i]) { first_rej = i; break; }
+        }
+        for (int32_t i = 0; i < Q; ++i) {
+          o[i] = (i <= first_rej) ? t[i] : int64_t{-1};
+        }
+      } else if (t0 == d[b_draft]) {
+        o[0] = t0;
+        o[1] = t[b_slot];
+        if (t[b_slot] == d[b_draft + 1]) {
+          o[2] = t[b_slot + 1];
+          bwin = 3;
+        } else {
+          o[2] = int64_t{-1};
+          bwin = 2;
+        }
+        for (int32_t i = 3; i < Q; ++i) o[i] = int64_t{-1};
+      } else {
+        o[0] = t0;
+        for (int32_t i = 1; i < Q; ++i) o[i] = int64_t{-1};
+      }
+    } else {
+      // Depth-1 tree: Branch B forks from a0 (slot 1)!
+      const int64_t t0 = t[0];
+      if (t0 != d[0]) {
+        o[0] = t0;
+        for (int32_t i = 1; i < Q; ++i) o[i] = int64_t{-1};
+      } else if (t[1] == d[1]) {
+        // Branch A continues past a1: verify d[2 .. b_draft-1]
+        int32_t first_rej = b_draft;
+        for (int32_t i = 2; i < b_draft; ++i) {
+          if (d[i] != t[i]) { first_rej = i; break; }
+        }
+        for (int32_t i = 0; i < Q; ++i) {
+          o[i] = (i <= first_rej) ? t[i] : int64_t{-1};
+        }
+      } else if (t[1] == d[b_draft]) {
+        // Depth-1 Branch B wins! committed = [a0, alt1, t[b_slot], (t[b_slot]==alt2 ? t[b_slot+1] : -1)]
+        o[0] = t0;
+        o[1] = t[1];
+        o[2] = t[b_slot];
+        if (t[b_slot] == d[b_draft + 1]) {
+          o[3] = t[b_slot + 1];
+          bwin = 14;  // Depth-1, L=4
+        } else {
+          o[3] = int64_t{-1};
+          bwin = 13;  // Depth-1, L=3
+        }
+        for (int32_t i = 4; i < Q; ++i) o[i] = int64_t{-1};
+      } else {
+        // a0 matched, neither a1 nor alt1 matched -> emit [a0, t[1]]
+        o[0] = t0;
+        o[1] = t[1];
+        for (int32_t i = 2; i < Q; ++i) o[i] = int64_t{-1};
+      }
+    }
+    branch_b_win[r] = static_cast<int64_t>(bwin);
+    s_bwin = bwin;
+  }
+  __syncthreads();
+  const int32_t bwin = s_bwin;
+  if (bwin >= 2 && embeddings != nullptr && emb_row_bytes > 0) {
+    uint8_t* base = embeddings + r * Q * emb_row_bytes;
+    auto copy_row = [&](int64_t src_slot, int64_t dst_slot) {
+      const uint8_t* src = base + src_slot * emb_row_bytes;
+      uint8_t* dst = base + dst_slot * emb_row_bytes;
+      if ((emb_row_bytes & 15) == 0 &&
+          ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
+        const int64_t vecs = emb_row_bytes >> 4;
+        const uint4* sv = reinterpret_cast<const uint4*>(src);
+        uint4* dv = reinterpret_cast<uint4*>(dst);
+        for (int64_t v = tid; v < vecs; v += blockDim.x) {
+          dv[v] = sv[v];
+        }
+      } else {
+        for (int64_t b = tid; b < emb_row_bytes; b += blockDim.x) {
+          dst[b] = src[b];
+        }
+      }
+    };
+    if (bwin < 10) {
+      copy_row(b_slot, 1);
+      if (bwin >= 3) copy_row(b_slot + 1, 2);
+    } else {
+      copy_row(b_slot, 2);
+      if (bwin >= 14) copy_row(b_slot + 1, 3);
+    }
+  }
+}
+}  // namespace
+
+torch::Tensor deepseek_v4_tree_2b_greedy_verify_tokens(
+    const torch::Tensor& draft_tokens,
+    const torch::Tensor& target_tokens,
+    const torch::Tensor& positions,
+    const torch::Tensor& output,
+    const torch::Tensor& branch_b_win_out,
+    const torch::Tensor& embeddings_inout) {
+  CHECK_EQ(draft_tokens.dim(), 2);
+  CHECK_EQ(target_tokens.dim(), 2);
+  const int32_t K = static_cast<int32_t>(draft_tokens.size(1));
+  const int32_t Q = static_cast<int32_t>(target_tokens.size(1));
+  CHECK(Q == K + 1 && (Q == 6 || Q == 8));
+  CHECK_EQ(target_tokens.size(0), draft_tokens.size(0));
+  CHECK_EQ(output.sizes(), target_tokens.sizes());
+  CHECK_EQ(branch_b_win_out.numel(), draft_tokens.size(0));
+  const XLLMOptionalDeviceGuard guard(target_tokens.device());
+  torch::Tensor pos_c = (positions.dim() == 2 ? positions.select(0, 0) : positions).contiguous();
+  uint8_t* emb_ptr = nullptr;
+  int64_t emb_row_bytes = 0;
+  if (embeddings_inout.defined() && embeddings_inout.numel() > 0 &&
+      embeddings_inout.is_contiguous() &&
+      embeddings_inout.size(0) == draft_tokens.size(0) &&
+      embeddings_inout.size(1) == Q) {
+    emb_ptr = static_cast<uint8_t*>(embeddings_inout.data_ptr());
+    emb_row_bytes = (embeddings_inout.numel() / (draft_tokens.size(0) * Q)) *
+                    static_cast<int64_t>(embeddings_inout.element_size());
+  }
+  const auto stream = current_musa_stream(target_tokens.device());
+  if (pos_c.scalar_type() == torch::kInt64) {
+    dsv4_tree_2b_greedy_verify_kernel<int64_t><<<static_cast<uint32_t>(draft_tokens.size(0)), 256, 0, stream>>>(
+        draft_tokens.data_ptr<int64_t>(), target_tokens.data_ptr<int64_t>(),
+        pos_c.data_ptr<int64_t>(), output.data_ptr<int64_t>(),
+        branch_b_win_out.data_ptr<int64_t>(), emb_ptr, emb_row_bytes, K, Q);
+  } else {
+    dsv4_tree_2b_greedy_verify_kernel<int32_t><<<static_cast<uint32_t>(draft_tokens.size(0)), 256, 0, stream>>>(
+        draft_tokens.data_ptr<int64_t>(), target_tokens.data_ptr<int64_t>(),
+        pos_c.data_ptr<int32_t>(), output.data_ptr<int64_t>(),
+        branch_b_win_out.data_ptr<int64_t>(), emb_ptr, emb_row_bytes, K, Q);
+  }
+  check_musa_kernel_launch("dsv4 tree 2b greedy verify");
+  return output;
+}
+
 thread_local bool dsv4_graph_capture_warmup = false;
 
 void deepseek_v4_set_graph_capture_warmup(bool enabled) {

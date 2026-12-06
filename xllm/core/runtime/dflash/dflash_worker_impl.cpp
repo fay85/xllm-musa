@@ -1680,18 +1680,17 @@ void DFlashWorkerImpl::fill_validate_input_from_draft_outputs(
     ForwardInput& validate_input,
     Stream& compute_stream,
     int32_t effective_val_tokens) {
-  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
-  const int32_t num_val_tokens = effective_val_tokens;
-  const int32_t effective_speculative_tokens = effective_val_tokens - 1;
-  CHECK_GE(effective_speculative_tokens, 0);
-  CHECK_LE(effective_speculative_tokens, num_speculative_tokens);
   const torch::Tensor& draft_token_ids = draft_block.proposal.token_ids();
   CHECK(draft_token_ids.defined())
       << "DFlash draft token_ids must be defined for validate token fill";
   CHECK_EQ(draft_token_ids.dim(), 2)
       << "DFlash draft token_ids must be [batch, num_speculative_tokens]";
-  CHECK_EQ(draft_token_ids.size(1), num_speculative_tokens)
-      << "DFlash draft token_ids width mismatch";
+  const int32_t num_speculative_tokens =
+      static_cast<int32_t>(draft_token_ids.size(1));
+  const int32_t num_val_tokens = effective_val_tokens;
+  const int32_t effective_speculative_tokens = effective_val_tokens - 1;
+  CHECK_GE(effective_speculative_tokens, 0);
+  CHECK_LE(effective_speculative_tokens, num_speculative_tokens);
   CHECK(validate_input.token_ids.defined())
       << "DFlash validate token_ids must be prepared before draft token fill";
   CHECK_EQ(validate_input.token_ids.dim(), 1)
@@ -1825,7 +1824,12 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
   //    [B, N+1, ...] with -inf at padded positions.
   // 4. apply_pruned_prefix_lengths clips the sampler output at each seq's
   //    prefix_len so the accepted_token_ids beyond prefix_i become -1.
-  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+  const int32_t base_spec_tokens = options_.num_speculative_tokens();
+  const int32_t num_speculative_tokens =
+      (draft_block_in.proposal.token_ids().defined() &&
+       draft_block_in.proposal.token_ids().dim() == 2)
+          ? static_cast<int32_t>(draft_block_in.proposal.token_ids().size(1))
+          : base_spec_tokens;
   const int32_t default_val_tokens = num_speculative_tokens + 1;
   const int32_t batch_size = input.input_params.meta.num_sequences;
 
@@ -1845,8 +1849,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
     CHECK(json_draft_tokens_ready != nullptr);
   }
   std::vector<int32_t> prefix_lengths =
-      has_json_states ? std::vector<int32_t>()
-                      : compute_adaptive_prefix_lengths(draft_block, input);
+      (has_json_states || num_speculative_tokens != base_spec_tokens)
+          ? std::vector<int32_t>()
+          : compute_adaptive_prefix_lengths(draft_block, input);
   std::vector<int32_t> per_seq_val_tokens;
   bool did_prune = false;
   int32_t max_val_tokens = default_val_tokens;
@@ -1950,6 +1955,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
         /*next_token_pad_value=*/-1);
   }
 
+  // W8R_SAVE_VAL_POS_FOR_VERIFY
+  last_step_val_positions_ = validate_input.positions;
   timer.reset();
   SampleOutput val_output =
       validate(input.sampling_params,
@@ -2010,16 +2017,27 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
     }
     return target_output;
   }
-  // W5Z2-3: 1-sync pinned async D2H for val_output.next_tokens (eliminates 2nd sync + bounce!)
+  // W5Z2-3 + W8O_D2H_BWIN_SINGLE_SYNC: copy next_tokens + tree_branch_b_wins in ONE sync!
+  const bool has_tree_bwin =
+      val_output.tree_branch_b_wins.defined() &&
+      val_output.tree_branch_b_wins.numel() == batch_size &&
+      val_output.tree_branch_b_wins.scalar_type() == torch::kInt64;
+  std::vector<int64_t> host_bwin;
   if (val_output.next_tokens.defined() &&
       !val_output.next_tokens.is_cpu() &&
       val_output.next_tokens.scalar_type() == torch::kInt64 &&
       val_output.next_tokens.numel() > 0 &&
-      val_output.next_tokens.numel() <= 256) {
+      val_output.next_tokens.numel() <= 512) {
     static thread_local torch::Tensor w5z2_tok_pin;
+    static thread_local torch::Tensor w8o_bwin_pin;
     if (!w5z2_tok_pin.defined()) {
       w5z2_tok_pin = torch::empty(
-          {256},
+          {512},
+          torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64).pinned_memory(true));
+    }
+    if (has_tree_bwin && (!w8o_bwin_pin.defined() || w8o_bwin_pin.numel() < batch_size)) {
+      w8o_bwin_pin = torch::empty(
+          {std::max<int64_t>(64, batch_size)},
           torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64).pinned_memory(true));
     }
     const auto orig_sizes = val_output.next_tokens.sizes().vec();
@@ -2028,12 +2046,41 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
     {
       c10::StreamGuard sg = compute_stream_->set_stream_guard();
       pin_view.copy_(val_output.next_tokens, /*non_blocking=*/true);
+      if (has_tree_bwin) {
+        w8o_bwin_pin.narrow(0, 0, batch_size).copy_(
+            val_output.tree_branch_b_wins, /*non_blocking=*/true);
+      }
     }
     compute_stream_->synchronize();
     val_output.next_tokens = pin_view.clone();
+    if (has_tree_bwin) {
+      const int64_t* bp = w8o_bwin_pin.const_data_ptr<int64_t>();
+      host_bwin.assign(bp, bp + batch_size);
+    }
   } else {
     compute_stream_->synchronize();
     val_output.next_tokens = val_output.next_tokens.to(torch::kCPU);
+    if (has_tree_bwin) {
+      torch::Tensor bcpu = val_output.tree_branch_b_wins.to(torch::kCPU).contiguous();
+      const int64_t* bp = bcpu.const_data_ptr<int64_t>();
+      host_bwin.assign(bp, bp + batch_size);
+    }
+  }
+  if (!host_bwin.empty()) {
+    bool any_bwin = false;
+    // W8U1_BWIN_STAT_EXACT_TOKS: Depth-0 rescues (v-1) in {1,2}; Depth-1 rescues (v-12) in {1,2}!
+    for (int64_t v : host_bwin) {
+      if (v >= 2) {
+        any_bwin = true;
+        ++tree_b_stat_wins_;
+        tree_b_stat_toks_ += (v >= 10) ? (v - 12) : (v - 1);
+      }
+    }
+    if (any_bwin) {
+      c10::StreamGuard sg = compute_stream_->set_stream_guard();
+      impl_->commit_tree_branch_b(
+          input.input_params.embedding.request_ids, host_bwin);
+    }
   }
   const double prof_val_rej_ms = vlm_prof_val ? prof_val_t.elapsed_milliseconds() : 0.0;
   if (vlm_prof_val) prof_val_t.reset();
@@ -2043,6 +2090,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
   // as rejections. Zero extra device sync — we're already on CPU.
   record_validate_metrics(
       val_output, did_prune ? per_seq_val_tokens : std::vector<int32_t>{});
+  if (val_output.next_tokens.defined() && val_output.next_tokens.is_cpu()) {
+    on_decode_accepted_tokens(input, val_output.next_tokens);
+  }
   KvPushFailureIds failures = write_target_context_to_cache(input, val_output);
   if (vlm_prof_val) {
     compute_stream_->synchronize();
@@ -2157,17 +2207,34 @@ SampleOutput DFlashWorkerImpl::validate(
       !sampling_params.presence_penalties.defined() &&
       !sampling_params.repetition_penalties.defined() && num_val_tokens <= 32;
   if (reuse_greedy_ids) {
+    // W8R_DFLASH_TREE2B_VERIFY_AUTO_POS
     SampleOutput fast_output;
     torch::Tensor accepted = torch::empty_like(target_next_tokens_2d);
-    fast_output.next_tokens = kernel::musa::deepseek_v4_greedy_verify_tokens(
-        draft_proposal.token_ids().to(target_next_tokens_2d).contiguous(),
-        target_next_tokens_2d.contiguous(),
-        accepted);
-    LOG_FIRST_N(INFO, 1)
-        << "[DSV4_FAST_GREEDY_VERIFY] reuse sampled ids and fuse prefix mask";
     const torch::Tensor& embeddings = target_output.sample_output.embeddings;
     fast_output.embeddings =
         embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
+    if (last_step_tree_2b_active_ && (num_val_tokens == 6 || num_val_tokens == 8) &&
+        draft_proposal.token_ids().size(1) == (num_val_tokens - 1) &&
+        last_step_val_positions_.defined()) {
+      torch::Tensor bwin = torch::empty({batch_size}, target_next_tokens_2d.options());
+      fast_output.next_tokens = kernel::musa::deepseek_v4_tree_2b_greedy_verify_tokens(
+          draft_proposal.token_ids().to(target_next_tokens_2d).contiguous(),
+          target_next_tokens_2d.contiguous(),
+          last_step_val_positions_,
+          accepted,
+          bwin,
+          fast_output.embeddings);
+      fast_output.tree_branch_b_wins = std::move(bwin);
+      LOG_FIRST_N(INFO, 2) << "V41_W8R_TREE_2B_VERIFY_ACTIVE bsz=" << batch_size
+                           << " q=" << num_val_tokens;
+    } else {
+      fast_output.next_tokens = kernel::musa::deepseek_v4_greedy_verify_tokens(
+          draft_proposal.token_ids().to(target_next_tokens_2d).contiguous(),
+          target_next_tokens_2d.contiguous(),
+          accepted);
+      LOG_FIRST_N(INFO, 1)
+          << "[DSV4_FAST_GREEDY_VERIFY] reuse sampled ids and fuse prefix mask";
+    }
     return fast_output;
   }
 #endif
@@ -2413,7 +2480,8 @@ void DFlashWorkerImpl::update_decode_step_input(
 }
 
 void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
-                                               ForwardInput& validate_input) {
+                                               ForwardInput& validate_input,
+                                               int32_t num_spec_override) {
   // W6S_SINGLE_STREAM_PREP_VAL_BEGIN
   Stream& prep_s = w6s_single_stream_spec() ? *compute_stream_ : *prepare_stream_;
   c10::StreamGuard stream_guard = prep_s.set_stream_guard();
@@ -2422,16 +2490,21 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   const bool use_linear_spec_verify = target_is_hybrid_recurrent_;
   prepared_input.input_params.is_spec_verify = use_linear_spec_verify;
   SpeculativeWorkerImpl::prepare_validate_inputs(prepared_input,
-                                                 validate_input);
+                                                 validate_input,
+                                                 true,
+                                                 num_spec_override);
   validate_input.input_params.embedding.input_embedding = torch::Tensor();
   if (use_linear_spec_verify) {
     ModelInputParams& input_params = validate_input.input_params;
+    // W8N_FIX_EMB_CACHE_MAX_ACC
+    const int32_t eff_val_toks =
+        (num_spec_override > 0 ? num_spec_override : options_.num_speculative_tokens()) + 1;
     if (Platform::uses_compressed_kpool_cache() &&
         impl_->has_request_state_cache()) {
       specBuilder::set_kpool_verify_metadata(
           input_params,
           std::vector<int32_t>(input.input_params.meta.num_sequences,
-                               options_.num_speculative_tokens() + 1));
+                               eff_val_toks));
     }
     std::vector<int32_t> accepted_prefix_lengths(
         input.input_params.meta.num_sequences, 1);
@@ -2440,7 +2513,7 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
       accepted_prefix_lengths = embedding_cache_->read_accepted_prefix_lengths(
           input.input_params.embedding.embedding_ids,
           input.input_params.embedding.request_ids,
-          options_.num_speculative_tokens() + 1);
+          std::max(options_.num_speculative_tokens(), 15) + 1);
     }
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
@@ -2498,7 +2571,9 @@ void DFlashWorkerImpl::expand_draft_block_tables(
 
 void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
                                             ForwardInput& query_input) {
-  c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
+  // W8V_SINGLE_STREAM_PREP_QUERY
+  Stream& prep_s = w6s_single_stream_spec() ? *compute_stream_ : *prepare_stream_;
+  c10::StreamGuard stream_guard = prep_s.set_stream_guard();
   query_input = input;
   query_input.device_tensors_ready = false;
   normalize_draft_decode_positions(query_input);
@@ -2569,22 +2644,34 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
       std::vector<int32_t>(static_cast<size_t>(num_sequences_query),
                            query_width));
   scale_speculative_parallel_token_counts(input_params, query_width);
-  input_params.attention.rebuild_device_buffer(device_);
+  // W8X_FAST_QUERY_PREP: Native V4.1 greedy DSpark reads only tokens, positions,
+  // host q/kv_seq_lens, and multi_block_tables[0] 鈥?skip dead GPU allocs/H2D!
+  static const bool w8x_fast_qprep =
+      (std::getenv("XLLM_DSV41_W8X_FAST_QUERY_PREP") != nullptr &&
+       std::getenv("XLLM_DSV41_W8X_FAST_QUERY_PREP")[0] == '1');
+  if (w8x_fast_qprep && sample_from_anchor() &&
+      input.sampling_params.all_greedy_sample &&
+      !input.sampling_params.return_probs) {
+    force_greedy_draft_sampling(query_input.sampling_params);
+    query_input.device_tensors_ready = true;
+  } else {
+    input_params.attention.rebuild_device_buffer(device_);
 
-  torch::TensorOptions idx_options =
-      torch::TensorOptions().dtype(torch::kInt).device(device_);
-  // Pinned-host + async H2D on prepare_stream_ (the file's idiom), so the copy
-  // overlaps instead of a blocking non-pinned transfer every decode step.
-  query_input.sampling_params.selected_token_idxes =
-      safe_to(specBuilder::make_cpu_int_tensor(selected_idxes),
-              idx_options,
-              /*non_blocking=*/true);
-  query_input.sampling_params.sample_idxes =
-      torch::arange(static_cast<int64_t>(selected_idxes.size()), idx_options);
-  force_greedy_draft_sampling(query_input.sampling_params);
-  repeat_sampling_params(query_input.sampling_params,
-                         options_.num_speculative_tokens());
-  query_input.device_tensors_ready = true;
+    torch::TensorOptions idx_options =
+        torch::TensorOptions().dtype(torch::kInt).device(device_);
+    // Pinned-host + async H2D on prepare_stream_ (the file's idiom), so the copy
+    // overlaps instead of a blocking non-pinned transfer every decode step.
+    query_input.sampling_params.selected_token_idxes =
+        safe_to(specBuilder::make_cpu_int_tensor(selected_idxes),
+                idx_options,
+                /*non_blocking=*/true);
+    query_input.sampling_params.sample_idxes =
+        torch::arange(static_cast<int64_t>(selected_idxes.size()), idx_options);
+    force_greedy_draft_sampling(query_input.sampling_params);
+    repeat_sampling_params(query_input.sampling_params,
+                           options_.num_speculative_tokens());
+    query_input.device_tensors_ready = true;
+  }
 }
 
 KvPushFailureIds DFlashWorkerImpl::write_context_kv(
@@ -2888,7 +2975,7 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
         input.input_params.embedding.request_ids,
         validate_output.next_tokens,
         validate_output.embeddings,
-        options_.num_speculative_tokens());
+        static_cast<int32_t>(std::max<int64_t>(0, token_width - 1)));
   }
   return failures;
 }
@@ -3039,8 +3126,10 @@ void DFlashWorkerImpl::record_validate_metrics(
       }
       ++emitted_len;
     }
+    // W8N_FIX_METRICS_POS_CLAMP
     const int32_t accepted = std::min(prefix_len, std::max(emitted_len - 1, 0));
-    for (int32_t position = 0; position < accepted; ++position) {
+    const int32_t lim_pos = std::min(accepted, num_speculative_tokens);
+    for (int32_t position = 0; position < lim_pos; ++position) {
       ++accepted_per_position[static_cast<size_t>(position)];
     }
   }
@@ -3058,6 +3147,45 @@ void DFlashWorkerImpl::record_validate_metrics(
         speculative_num_accepted_tokens_per_pos,
         speculative_position_labels_[static_cast<size_t>(position)],
         accepted_per_position[static_cast<size_t>(position)]);
+  }
+  // W8W_POS_AR_EXT12
+  static const bool w8_pos_ar = (std::getenv("XLLM_V41_W8_XRAY") != nullptr && std::getenv("XLLM_V41_W8_XRAY")[0] == '1');
+  if (w8_pos_ar && width > 1 && width <= 13) {
+    static int64_t tot_seqs = 0;
+    static int64_t pos_cnt[12] = {};
+    const int32_t k_obs = std::min<int32_t>(width - 1, 12);
+    tot_seqs += batch_size;
+    for (int32_t seq_id = 0; seq_id < batch_size; ++seq_id) {
+      const int64_t row_off = static_cast<int64_t>(seq_id) * static_cast<int64_t>(width);
+      int32_t emitted = 0;
+      for (int32_t ti = 0; ti < width; ++ti) {
+        if (token_data[row_off + ti] < 0) break;
+        ++emitted;
+      }
+      const int32_t acc = std::min(k_obs, std::max(emitted - 1, 0));
+      for (int32_t p = 0; p < acc; ++p) pos_cnt[p] += 1;
+    }
+    if ((tot_seqs % 250) < batch_size && tot_seqs > 0) {
+      // W8X_POS_AR_ALL9
+      double sum_acc = 0.0;
+      double r[12] = {};
+      for (int32_t p = 0; p < 9; ++p) {
+        r[p] = static_cast<double>(pos_cnt[p]) / static_cast<double>(tot_seqs);
+        sum_acc += r[p];
+      }
+      LOG(INFO) << "V41_W8_POS_AR seqs=" << tot_seqs
+                << " K=" << k_obs
+                << " p0=" << (r[0] * 100.0) << "%"
+                << " p1=" << (r[1] * 100.0) << "%"
+                << " p2=" << (r[2] * 100.0) << "%"
+                << " p3=" << (r[3] * 100.0) << "%"
+                << " p4=" << (r[4] * 100.0) << "%"
+                << " p5=" << (r[5] * 100.0) << "%"
+                << " p6=" << (r[6] * 100.0) << "%"
+                << " p7=" << (r[7] * 100.0) << "%"
+                << " p8=" << (r[8] * 100.0) << "%"
+                << " mean_tok=" << (1.0 + sum_acc);
+    }
   }
   COUNTER_ADD(speculative_num_draft_tokens_total, num_draft_tokens);
   COUNTER_ADD(speculative_num_accepted_tokens_total, accepted_count);

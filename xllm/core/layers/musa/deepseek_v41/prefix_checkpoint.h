@@ -34,7 +34,7 @@ class DeepseekV41PrefixCheckpoint final {
         fused_snapshot_(fused_snapshot) {
     CHECK_GE(begin_, 0);
     CHECK_GT(tokens_, 0);
-    CHECK_LE(tokens_, 6);
+    CHECK_LE(tokens_, 16);  // W8X2_Q16_PC
     CHECK_GT(max_bytes_, 0);
     saved_.reserve(256);
   }

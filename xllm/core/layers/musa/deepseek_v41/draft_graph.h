@@ -154,7 +154,7 @@ class DeepseekV41DraftGraph final {
     CHECK_GT(tokens.numel(), 0);
     CHECK_LE(tokens.numel(), 384);
     CHECK_EQ(tokens.numel() % num_reqs, 0);
-    CHECK_LE(tokens.numel() / num_reqs, 6);
+    CHECK_LE(tokens.numel() / num_reqs, 16);  // W8X_DRAFT_GRAPH_Q16
     CHECK_EQ(positions.numel(), tokens.numel());
     CHECK_EQ(caches.size(), 3);
     CHECK_EQ(table.dim(), 2);

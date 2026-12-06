@@ -911,15 +911,16 @@ class DeepseekV41Gate final {
           input_ids->reshape({-1, 1}).eq(image_token_id_), vision_bias_, bias_);
     }
     torch::Tensor logits;
-    if (use_simt_projection_ && weight_bf16_.defined() && input.size(0) <= 96) {
+    // W8A_FF_128
+    if (use_simt_projection_ && weight_bf16_.defined() && input.size(0) <= 128) {
       // The existing V4 SIMT kernel keeps checkpoint BF16 weights and FP32
       // accumulation/output. It uses the current stream, including capture.
       logits = kernel::musa::deepseek_v4_gate_gemv(
           input, weight_bf16_, /*output=*/std::nullopt);
     } else if (weight_bf16_.defined() &&
                input.scalar_type() == torch::kBFloat16 &&
-               ((use_bf16_fp32_projection_ && input.size(0) <= 96) ||
-                (prefill_bf16_fp32_projection_ && input.size(0) > 96 &&
+               ((use_bf16_fp32_projection_ && input.size(0) <= 128) ||
+                (prefill_bf16_fp32_projection_ && input.size(0) > 128 &&
                  input.size(0) <= 8192))) {
       // Reuse the V4 MATE BF16-input / FP32-output projection. The guard
       // orders eager pool-stream producers/consumers and preserves capture.

@@ -55,6 +55,7 @@ deepseek_v41_swa_verify_read(const torch::Tensor& cache,
 // per_req_q (1..6) consecutive positions each. Produces contiguous packed rows
 // [B * rows_per_req, width], prepared int32 picks [B * per_req_q, padded_stride]
 // with per-request row offsets baked in, and commit slots [B * per_req_q].
+// W8O_SWA_TREE2B_DECL
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 deepseek_v41_swa_verify_read_batched(
     const torch::Tensor& cache,
@@ -63,7 +64,8 @@ deepseek_v41_swa_verify_read_batched(
     const torch::Tensor& positions,
     int64_t window,
     const std::vector<torch::Tensor>& compressed_views,
-    const std::optional<torch::Tensor>& extra_batched);
+    const std::optional<torch::Tensor>& extra_batched,
+    int64_t comp_ratio = 0);
 
 // Wave 5H-2: Direct paged compressed-key read (eliminates key_read->materialize() completely!).
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
@@ -76,7 +78,8 @@ deepseek_v41_swa_verify_read_batched_paged(
     const torch::Tensor& key_cache,
     const std::vector<torch::Tensor>& key_tables,
     int64_t comp_committed,
-    const torch::Tensor& extra_batched);
+    const torch::Tensor& extra_batched,
+    int64_t comp_ratio = 0);
 
 // Wave 5C-OPT2: Update ONLY the [0..window+queries) SWA rows in-place inside
 // a cached packed rows buffer from a prior FULL/REINDEX layer (zero compressed KV copy!).

@@ -91,7 +91,7 @@ std::vector<torch::Tensor> deepseek_v41_snapshot_prefix(
   CHECK_GT(cache.size(2), 0);
   CHECK_GE(begin, 0);
   CHECK_GT(tokens, 0);
-  CHECK_LE(tokens, 6);
+  CHECK_LE(tokens, 16);  // W8X2_Q16_PR1
   CHECK(ratio == 1 || ratio == 2);
   if (recurrent) {
     CHECK_EQ(cache.size(1), 32);
@@ -160,7 +160,7 @@ void deepseek_v41_restore_suffix(const torch::Tensor& target,
   CHECK_EQ(slots.scalar_type(), torch::kInt64);
   CHECK_EQ(prefix_lengths.scalar_type(), torch::kInt64);
   CHECK_GE(accepted, 0);
-  CHECK_LE(slots.numel(), 6);
+  CHECK_LE(slots.numel(), 16);  // W8X2_Q16_PR2
   for (const torch::Tensor& tensor : {target, slots, saved, prefix_lengths}) {
     CHECK_EQ(tensor.device(), target.device());
     CHECK(tensor.is_contiguous());
@@ -217,7 +217,7 @@ __global__ void snapshot_batch_fused_kernel(
     first = begin / d.ratio;
     count = (begin + per_req_q) / d.ratio - first;
   }
-  const int64_t meta_idx = (r * num_tensors + t) * 6 + row;
+  const int64_t meta_idx = (r * num_tensors + t) * per_req_q + row;
   if (row >= count) {
     if (threadIdx.x == 0) {
       slots_out[meta_idx] = -1;
@@ -269,14 +269,15 @@ __global__ void restore_batch_fused_kernel(
     const int64_t* __restrict__ req_indices,  // [K]
     const int64_t* __restrict__ accepted_in,  // [K]
     int64_t num_tensors,
-    int64_t bytes_per_req) {
+    int64_t bytes_per_req,
+    int64_t per_req_q) {
   const int64_t kt = static_cast<int64_t>(blockIdx.x);
   const int64_t k = kt / num_tensors;
   const int64_t t = kt - k * num_tensors;
   const int64_t row = static_cast<int64_t>(blockIdx.y);
   const int64_t r = req_indices[k];
   const int64_t accepted = accepted_in[k];
-  const int64_t meta_idx = (r * num_tensors + t) * 6 + row;
+  const int64_t meta_idx = (r * num_tensors + t) * per_req_q + row;
   const int64_t slot = slots_in[meta_idx];
   const int64_t prefix = prefixes_in[meta_idx];
   const DeepseekV41BatchCacheDesc d = descs[t];
@@ -334,7 +335,7 @@ __global__ void snapshot_batch_fused_byval_kernel(
     first = begin / d.ratio;
     count = (begin + per_req_q) / d.ratio - first;
   }
-  const int64_t meta_idx = (r * num_tensors + t) * 6 + row;
+  const int64_t meta_idx = (r * num_tensors + t) * per_req_q + row;
   if (row >= count) {
     if (threadIdx.x == 0) {
       slots_out[meta_idx] = -1;
@@ -386,14 +387,15 @@ __global__ void restore_batch_fused_byval_kernel(
     W5wSmallI64 req_indices_val,
     W5wSmallI64 accepted_val,
     int64_t num_tensors,
-    int64_t bytes_per_req) {
+    int64_t bytes_per_req,
+    int64_t per_req_q) {
   const int64_t kt = static_cast<int64_t>(blockIdx.x);
   const int64_t k = kt / num_tensors;
   const int64_t t = kt - k * num_tensors;
   const int64_t row = static_cast<int64_t>(blockIdx.y);
   const int64_t r = req_indices_val.v[k];
   const int64_t accepted = accepted_val.v[k];
-  const int64_t meta_idx = (r * num_tensors + t) * 6 + row;
+  const int64_t meta_idx = (r * num_tensors + t) * per_req_q + row;
   const int64_t slot = slots_in[meta_idx];
   const int64_t prefix = prefixes_in[meta_idx];
   const DeepseekV41BatchCacheDesc d = descs[t];
@@ -460,8 +462,8 @@ DeepseekV41BatchSnapshotResult deepseek_v41_snapshot_batch_fused(
 
   // W5W_SNAPSHOT_ZERO_HTOD: Cached static descs_gpu + pass begins by value (0 HtoD syncs!)
   res.descs_gpu = w5w_get_cached_descs_gpu(descs, dev);
-  res.slots_gpu = torch::empty({R, T, 6}, torch::TensorOptions().dtype(torch::kInt64).device(dev));
-  res.prefixes_gpu = torch::empty({R, T, 6}, torch::TensorOptions().dtype(torch::kInt64).device(dev));
+  res.slots_gpu = torch::empty({R, T, per_req_q}, torch::TensorOptions().dtype(torch::kInt64).device(dev));
+  res.prefixes_gpu = torch::empty({R, T, per_req_q}, torch::TensorOptions().dtype(torch::kInt64).device(dev));
   res.saved_gpu = torch::empty({R, bytes_per_req}, torch::TensorOptions().dtype(torch::kUInt8).device(dev));
   res.num_tensors = T;
   res.num_reqs = R;
@@ -556,7 +558,8 @@ void deepseek_v41_restore_batch_fused(
         rval,
         aval,
         snap.num_tensors,
-        snap.bytes_per_req);
+        snap.bytes_per_req,
+        snap.per_req_q);
   } else {
     torch::Tensor r_cpu = torch::empty({K}, torch::TensorOptions().dtype(torch::kInt64));
     torch::Tensor a_cpu = torch::empty({K}, torch::TensorOptions().dtype(torch::kInt64));
@@ -572,9 +575,162 @@ void deepseek_v41_restore_batch_fused(
         r_gpu.data_ptr<int64_t>(),
         a_gpu.data_ptr<int64_t>(),
         snap.num_tensors,
-        snap.bytes_per_req);
+        snap.bytes_per_req,
+        snap.per_req_q);
   }
   CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+
+// W8O_COMMIT_TREE_BRANCH_B_IMPL
+namespace {
+__global__ void commit_tree_branch_b_fused_byval_kernel(
+    const DeepseekV41BatchCacheDesc* __restrict__ descs,
+    const int64_t* __restrict__ slots_in,
+    W5wSmallI64 req_indices_val,
+    W5wSmallI64 branch_b_lens_val,
+    W5wSmallI64 begins_val,
+    int64_t num_tensors,
+    int64_t per_req_q) {
+  const int64_t kt = static_cast<int64_t>(blockIdx.x);
+  const int64_t k = kt / num_tensors;
+  const int64_t t = kt - k * num_tensors;
+  const int64_t copy_idx = static_cast<int64_t>(blockIdx.y);  // 0 or 1
+  const int64_t r = req_indices_val.v[k];
+  const int64_t L = branch_b_lens_val.v[k];  // 2 or 3
+  const int64_t p = begins_val.v[k];
+  // W8T_COMMIT_BRANCH_B_D0_D1:
+  // L in {2, 3}: Depth-0 Branch B win; L in {13, 14}: Depth-1 Branch B win (eff_L = L - 10 in {3, 4})
+  if (L < 2 || (per_req_q != 6 && per_req_q != 8)) return;
+  const int64_t b_slot = per_req_q - 2;         // 4 for q=6, 6 for q=8
+  const int64_t last_g = (per_req_q >> 1) - 1;  // 2 for q=6, 3 for q=8
+  const bool is_d1 = (L >= 10);
+  const int64_t eff_L = is_d1 ? (L - 10) : L;
+
+  const DeepseekV41BatchCacheDesc d = descs[t];
+  int64_t src_row = -1;
+  int64_t dst_row = -1;
+  if (!is_d1) {
+    if (!d.recurrent && d.ratio == 1) {
+      if (copy_idx == 0) {
+        src_row = b_slot;
+        dst_row = 1;
+      } else if (copy_idx == 1 && eff_L >= 3) {
+        src_row = b_slot + 1;
+        dst_row = 2;
+      }
+    } else if (!d.recurrent && d.ratio == 2) {
+      if (copy_idx == 0) {
+        if ((p & 1) == 0) {
+          src_row = last_g;
+          dst_row = 0;
+        } else if (eff_L >= 3) {
+          src_row = last_g;
+          dst_row = 1;
+        }
+      }
+    } else if (d.recurrent) {
+      if (copy_idx == 0) {
+        if ((p & 1) == 0) {
+          if (eff_L >= 3) {
+            src_row = last_g;
+            dst_row = 1;
+          }
+        } else {
+          src_row = last_g;
+          dst_row = 0;
+        }
+      }
+    }
+  } else {
+    // Depth-1 Branch B win: row 0 (anchor) and row 1 (a0) already in place!
+    if (!d.recurrent && d.ratio == 1) {
+      if (copy_idx == 0 && eff_L >= 3) {
+        src_row = b_slot;
+        dst_row = 2;
+      } else if (copy_idx == 1 && eff_L >= 4) {
+        src_row = b_slot + 1;
+        dst_row = 3;
+      }
+    } else if (!d.recurrent && d.ratio == 2) {
+      if (copy_idx == 0) {
+        if ((p & 1) == 0) {
+          if (eff_L >= 4) {
+            src_row = last_g;
+            dst_row = 1;
+          }
+        } else if (eff_L >= 3) {
+          src_row = last_g;
+          dst_row = 1;
+        }
+      }
+    } else if (d.recurrent) {
+      if (copy_idx == 0) {
+        if ((p & 1) == 0) {
+          if (eff_L >= 3) {
+            src_row = last_g;
+            dst_row = 1;
+          }
+        } else if (eff_L >= 4) {
+          src_row = last_g;
+          dst_row = 1;
+        }
+      }
+    }
+  }
+  if (src_row < 0 || dst_row < 0) return;
+
+  const int64_t base_meta = (r * num_tensors + t) * per_req_q;
+  const int64_t s_slot = slots_in[base_meta + src_row];
+  const int64_t d_slot = slots_in[base_meta + dst_row];
+  if (s_slot < 0 || d_slot < 0 || s_slot >= d.target_rows ||
+      d_slot >= d.target_rows || s_slot == d_slot) {
+    return;
+  }
+  const uint8_t* src = d.cache_ptr + s_slot * d.row_bytes;
+  uint8_t* dst = d.cache_ptr + d_slot * d.row_bytes;
+  if ((d.row_bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+    const int64_t vecs = d.row_bytes >> 4;
+    for (int64_t v = threadIdx.x; v < vecs; v += blockDim.x) {
+      reinterpret_cast<uint4*>(dst)[v] = reinterpret_cast<const uint4*>(src)[v];
+    }
+  } else {
+    for (int64_t b = threadIdx.x; b < d.row_bytes; b += blockDim.x) {
+      dst[b] = src[b];
+    }
+  }
+}
+}  // namespace
+
+void deepseek_v41_commit_tree_branch_b_fused(
+    const DeepseekV41BatchSnapshotResult& snap,
+    const std::vector<int64_t>& req_indices,
+    const std::vector<int64_t>& branch_b_lens,
+    const std::vector<int64_t>& begins) {
+  const int64_t K = static_cast<int64_t>(req_indices.size());
+  if (K == 0 || snap.num_tensors == 0 || (snap.per_req_q != 6 && snap.per_req_q != 8)) return;  // W8R_COMMIT_HOST_Q6_Q8
+  CHECK_EQ(K, static_cast<int64_t>(branch_b_lens.size()));
+  CHECK_EQ(K, static_cast<int64_t>(begins.size()));
+  CHECK_LE(K, 32);
+  torch::DeviceGuard guard(snap.descs_gpu.device());
+  W5wSmallI64 req_val{}, len_val{}, beg_val{};
+  for (int64_t i = 0; i < K; ++i) {
+    req_val.v[i] = req_indices[static_cast<size_t>(i)];
+    len_val.v[i] = branch_b_lens[static_cast<size_t>(i)];
+    beg_val.v[i] = begins[static_cast<size_t>(i)];
+  }
+  const auto stream = current_musa_stream(snap.descs_gpu.device());
+  const dim3 grid(static_cast<uint32_t>(K * snap.num_tensors), 2u, 1u);
+  commit_tree_branch_b_fused_byval_kernel<<<grid, 128, 0, stream>>>(
+      reinterpret_cast<const DeepseekV41BatchCacheDesc*>(snap.descs_gpu.data_ptr<uint8_t>()),
+      snap.slots_gpu.data_ptr<int64_t>(),
+      req_val,
+      len_val,
+      beg_val,
+      snap.num_tensors,
+      snap.per_req_q);
+  check_musa_kernel_launch("V4.1 W8O commit tree branch B fused");
 }
 
 }  // namespace xllm::kernel::musa

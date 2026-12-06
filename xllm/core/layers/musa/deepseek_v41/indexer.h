@@ -89,7 +89,7 @@ class DeepseekV41Indexer final {
     static const bool skip_qdq_decode =
         util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
     const torch::Tensor query =
-        (skip_qdq_decode && qr.size(0) <= 96
+        (skip_qdq_decode && qr.size(0) <= 128
              ? torch::linear(qr, weights_[0])
              : query_.forward(qr))
             .view({qr.size(0), heads_, head_dim_});
@@ -98,7 +98,7 @@ class DeepseekV41Indexer final {
     static const bool w6_wmma_idx_prep =
         util::get_bool_env("XLLM_DSV41_W6_WMMA_IDX_PREP", true);
     torch::Tensor head_weights;
-    if (w5q_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 6 &&
+    if (w5q_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 8 &&
         hidden.scalar_type() == torch::kBFloat16 && (hidden.size(1) % 8) == 0) {
       head_weights = kernel::musa::v13_w5p_bf16_gemv_f32(hidden, scaled_head_weights_);
     } else if (w6_wmma_idx_prep && hidden.size(0) > 6 &&
@@ -125,7 +125,7 @@ class DeepseekV41Indexer final {
     static const bool w6_wmma_idx_key =
         util::get_bool_env("XLLM_DSV41_W6_WMMA_IDX_PREP", true);
     torch::Tensor projected;
-    if ((w5s_idx_key || w5p_gemv) && latent.size(0) > 0 && latent.size(0) <= 6 &&
+    if ((w5s_idx_key || w5p_gemv) && latent.size(0) > 0 && latent.size(0) <= 8 &&
         latent.scalar_type() == torch::kBFloat16 && (latent.size(1) % 8) == 0) {
       projected = kernel::musa::v13_w5p_bf16_gemv_f32(latent, weights_[2]);
     } else if (w6_wmma_idx_key && latent.size(0) > 6 &&
@@ -279,7 +279,8 @@ class DeepseekV41Indexer final {
                        const torch::Tensor& visible_in,
                        int64_t topk,
                        const std::optional<torch::Tensor>& candidates,
-                       int64_t pos_ratio = 0) const {
+                       int64_t pos_ratio = 0,
+                       bool bf16_scores_guaranteed = false) const {
     check_scores(scores, visible_in);
     CHECK_GT(topk, 0);
     torch::DeviceGuard guard(scores.device());
@@ -290,7 +291,7 @@ class DeepseekV41Indexer final {
                            << " width=" << scores.size(1) << " topk=" << topk
                            << " has_cand=" << candidates.has_value();
       return kernel::musa::deepseek_v41_indexer_select_native(
-          scores, visible_in, topk, candidates, pos_ratio);
+          scores, visible_in, topk, candidates, pos_ratio, bf16_scores_guaranteed);
     }
     const torch::Tensor visible =
         pos_ratio > 0 ? torch::floor_divide(visible_in + 1, pos_ratio) : visible_in;
@@ -316,7 +317,7 @@ class DeepseekV41Indexer final {
     const torch::Tensor ordered =
         torch::argsort(masked, /*stable=*/true, /*dim=*/-1, /*descending=*/true)
             .narrow(-1, 0, count);
-    if (scores.size(0) > 1 && scores.size(0) <= 6 &&
+    if (scores.size(0) > 1 && scores.size(0) <= 8 &&
         scores.size(1) > max_select_width_ && scores.size(1) <= 65536 &&
         count == 512 &&
         util::get_bool_env("XLLM_DSV41_VERIFY_FUSED_INDEX_FILTER", false)) {

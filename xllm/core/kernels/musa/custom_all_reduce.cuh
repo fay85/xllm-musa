@@ -1940,6 +1940,262 @@ __global__ void __launch_bounds__(128, 1)
 
 
 
+
+// ==============================================================================
+// Wave 8C v2: Fast 2-Stage Column-Sharded Cached AR + Fused mHC + 5-Slot Deterministic RMSNorm!
+// - ZERO atomics: each of the 5 half-warps per row writes its own slot psq[t*5 + (c_local>>4)]!
+// - 100% bitwise deterministic across runs!
+// - Cached 128-bit burst P2P in Stage 1 & Stage 2 (matches cross_device_reduce_2stage 61us BW!)
+// ==============================================================================
+__global__ void __launch_bounds__(256)
+    w8_bf16_add_stage_wt_kernel(const nv_bfloat16* __restrict__ raw_input,
+                                const nv_bfloat16* __restrict__ opt_addend,
+                                nv_bfloat16* __restrict__ dst_slot,
+                                int total_vecs) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  const P* src = reinterpret_cast<const P*>(raw_input);
+  const P* add = reinterpret_cast<const P*>(opt_addend);
+  P* dst = reinterpret_cast<P*>(dst_slot);
+  const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+  const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+  for (int idx = tid; idx < total_vecs; idx += stride) {
+    P v = src[idx];
+    const P a = add[idx];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      v.data[k] = downcast_s<nv_bfloat16>(upcast_s(v.data[k]) + upcast_s(a.data[k]));
+    }
+    st_vec128_wt(dst + idx, v);
+  }
+}
+
+__global__ void __launch_bounds__(128)
+    w8_rmsnorm_finish_5psq_kernel(nv_bfloat16* __restrict__ norm_out,
+                                  const float* __restrict__ psq5,
+                                  const nv_bfloat16* __restrict__ norm_w,
+                                  int hidden,
+                                  float eps) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  const int t = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  __shared__ float s_inv;
+  if (tid == 0) {
+    const float* row_p = psq5 + static_cast<size_t>(t) * 5;
+    const float total_sq = row_p[0] + row_p[1] + row_p[2] + row_p[3] + row_p[4];
+    s_inv = rsqrtf(total_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+  const int vec_cols = hidden >> 3;
+  P* row_out = reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden);
+  const P* w_ptr = reinterpret_cast<const P*>(norm_w);
+  for (int c = tid; c < vec_cols; c += 128) {
+    const P pr = row_out[c];
+    const P wv = w_ptr[c];
+    P ov;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      ov.data[k] = downcast_s<nv_bfloat16>(upcast_s(pr.data[k]) * inv * upcast_s(wv.data[k]));
+    }
+    row_out[c] = ov;
+  }
+}
+
+// StageMode:
+//   1 = 1-kernel zero-copy (per-block producer-consumer st_vec128_wt Stage 0)
+//   2 = 2-kernel (pre-staged via cudaMemcpyAsync or w8_bf16_add_stage_wt_kernel)
+// BarrierMode:
+//   0 = barrier_at_start + barrier_at_end<8, false> (exact cross_device_reduce_2stage!)
+//   1 = barrier_at_start + barrier_at_start_release<8, 2> (hoisted pre+post flushInv_byp!)
+//   2 = barrier_at_start_release<8, 2> at BOTH Stage 0->1 AND Stage 1->2 (maximum strictness!)
+template <int StageMode, int BarrierMode>
+__global__ void __launch_bounds__(256, 1)
+    w8_ar_mhc_2stage_fast_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        float* __restrict__ psq5,
+        int rank,
+        int M,
+        int do_norm,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  using A = typename packed_t<nv_bfloat16>::A;
+  constexpr int ngpus = 8;
+  constexpr int kHidden = 5120;
+  constexpr int kVecCols = 640;
+  constexpr int kColPart = 80;
+
+  const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+  const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+  const int part = M * kColPart;
+
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+
+  const P* ptrs[ngpus];
+  P* tmps[ngpus];
+#pragma unroll
+  for (int i = 0; i < ngpus; ++i) {
+    const int target = (rank + i) & 7;
+    ptrs[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[target]) + byte_off);
+    tmps[i] = reinterpret_cast<P*>(sg.signals[target] + 1);
+  }
+  P* self_slotA = const_cast<P*>(ptrs[0]);
+  P* tmp_out = tmps[0];
+
+  if constexpr (StageMode == 1) {
+    const P* src_p = reinterpret_cast<const P*>(raw_input);
+    const P* add_p = opt_addend != nullptr ? reinterpret_cast<const P*>(opt_addend) : nullptr;
+    for (int idx = tid; idx < part; idx += stride) {
+      const int t = idx / kColPart;
+      const int c_local = idx - t * kColPart;
+#pragma unroll 1
+      for (int r = 0; r < ngpus; ++r) {
+        const int gvec = t * kVecCols + r * kColPart + c_local;
+        P v = src_p[gvec];
+        if (add_p != nullptr) {
+          const P a = add_p[gvec];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            v.data[k] = downcast_s<nv_bfloat16>(upcast_s(v.data[k]) + upcast_s(a.data[k]));
+          }
+        }
+        st_vec128_wt(self_slotA + gvec, v);
+      }
+    }
+    __threadfence();
+    __syncthreads();
+  }
+
+  if constexpr (BarrierMode == 2) {
+    barrier_at_start_release<ngpus, 2>(sg, self_sg, rank);
+  } else {
+    barrier_at_start<ngpus>(sg, self_sg, rank);
+  }
+
+  // Stage 1: Column-sharded ReduceScatter (NORMAL CACHED 128-bit burst P2P!)
+  const int my_col_base = rank * kColPart;
+  for (int idx = tid; idx < part; idx += stride) {
+    const int t = idx / kColPart;
+    const int c_local = idx - t * kColPart;
+    const int gvec = t * kVecCols + my_col_base + c_local;
+    tmp_out[idx] = packed_reduce<P, ngpus, A>(ptrs, gvec);
+  }
+
+  if constexpr (BarrierMode >= 1) {
+    barrier_at_start_release<ngpus, 2>(sg, self_sg, rank);
+  } else {
+    barrier_at_end<ngpus, false>(sg, self_sg, rank);
+  }
+
+  // Stage 2: Column-sharded AllGather + Fused mHC + ZERO-ATOMIC deterministic 5-slot psq!
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  for (int idx_base = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x);
+       idx_base < part; idx_base += stride) {
+    const int idx = idx_base + static_cast<int>(threadIdx.x);
+    const bool active = (idx < part);
+    float sq = 0.0f;
+    int t = 0;
+    int c_local = 0;
+    if (active) {
+      t = idx / kColPart;
+      c_local = idx - t * kColPart;
+      const float* hp = h_post + static_cast<size_t>(t) * 4;
+      const float* hc = h_comb + static_cast<size_t>(t) * 16;
+      const float hp0 = hp[0], hp1 = hp[1], hp2 = hp[2], hp3 = hp[3];
+      const float hc00 = hc[0], hc01 = hc[4], hc02 = hc[8],  hc03 = hc[12];
+      const float hc10 = hc[1], hc11 = hc[5], hc12 = hc[9],  hc13 = hc[13];
+      const float hc20 = hc[2], hc21 = hc[6], hc22 = hc[10], hc23 = hc[14];
+      const float hc30 = hc[3], hc31 = hc[7], hc32 = hc[11], hc33 = hc[15];
+      const float ap0 = do_norm ? h_pre[t * 4 + 0] : 0.0f;
+      const float ap1 = do_norm ? h_pre[t * 4 + 1] : 0.0f;
+      const float ap2 = do_norm ? h_pre[t * 4 + 2] : 0.0f;
+      const float ap3 = do_norm ? h_pre[t * 4 + 3] : 0.0f;
+
+      const P* res0_row = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * kHidden);
+      const P* res1_row = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * kHidden);
+      const P* res2_row = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * kHidden);
+      const P* res3_row = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * kHidden);
+      P* out0_row = reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 0) * kHidden);
+      P* out1_row = reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 1) * kHidden);
+      P* out2_row = reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 2) * kHidden);
+      P* out3_row = reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 3) * kHidden);
+      P* norm_row = do_norm ? reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * kHidden) : nullptr;
+
+#pragma unroll 1
+      for (int i = 0; i < ngpus; ++i) {
+        const int owner = (rank + i) & 7;
+        const P vraw = tmps[i][idx];
+        const int c = owner * kColPart + c_local;
+        const P r0 = res0_row[c];
+        const P r1 = res1_row[c];
+        const P r2 = res2_row[c];
+        const P r3 = res3_row[c];
+        P o0, o1, o2, o3, pr;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float vf = upcast_s(vraw.data[k]);
+          const float f0 = upcast_s(r0.data[k]);
+          const float f1 = upcast_s(r1.data[k]);
+          const float f2 = upcast_s(r2.data[k]);
+          const float f3 = upcast_s(r3.data[k]);
+          const nv_bfloat16 b0 = downcast_s<nv_bfloat16>(
+              hc00 * f0 + hc01 * f1 + hc02 * f2 + hc03 * f3 + hp0 * vf);
+          const nv_bfloat16 b1 = downcast_s<nv_bfloat16>(
+              hc10 * f0 + hc11 * f1 + hc12 * f2 + hc13 * f3 + hp1 * vf);
+          const nv_bfloat16 b2 = downcast_s<nv_bfloat16>(
+              hc20 * f0 + hc21 * f1 + hc22 * f2 + hc23 * f3 + hp2 * vf);
+          const nv_bfloat16 b3 = downcast_s<nv_bfloat16>(
+              hc30 * f0 + hc31 * f1 + hc32 * f2 + hc33 * f3 + hp3 * vf);
+          o0.data[k] = b0;
+          o1.data[k] = b1;
+          o2.data[k] = b2;
+          o3.data[k] = b3;
+          if (do_norm) {
+            const nv_bfloat16 bn = downcast_s<nv_bfloat16>(
+                upcast_s(b0) * ap0 + upcast_s(b1) * ap1 +
+                upcast_s(b2) * ap2 + upcast_s(b3) * ap3);
+            pr.data[k] = bn;
+            const float fv = upcast_s(bn);
+            sq += fv * fv;
+          }
+        }
+        out0_row[c] = o0;
+        out1_row[c] = o1;
+        out2_row[c] = o2;
+        out3_row[c] = o3;
+        if (do_norm) {
+          norm_row[c] = pr;
+        }
+      }
+    }
+    if (do_norm) {
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+      }
+      if (active && (lane & 15) == 0) {
+        psq5[t * 5 + (c_local >> 4)] = sq;
+      }
+    }
+  }
+}
+
 // Wave 7E-1a: 4-Way Sub-Split Zero-Spill 1-Wave (60-block) 2-Stage Fused AR + mHC + 1-PSQ!
 // kBase=128 -> 512 threads/block (16 warps/MP!), kBase=64 -> 256 threads/block (8 warps/MP!).
 // Splits the 8 ranks across sub=0..3 so EVERY stage runs 4x wider with <=44 regs (ZERO spills)!
@@ -4709,8 +4965,8 @@ class CustomAllreduce {
       sg_.signals[i] = signals[i];
     }
     // W6K-1: 4096 u32s = [0..2047] 4 slots x 512 psq (supports up to 24*20=480 chunks!) + [2048..2431] done_cnt
-    CUDACHECK(cudaMalloc(&mhc_psq_, 4096 * sizeof(float)));
-    CUDACHECK(cudaMemset(mhc_psq_, 0, 4096 * sizeof(float)));
+    CUDACHECK(cudaMalloc(&mhc_psq_, 8192 * sizeof(float)));
+    CUDACHECK(cudaMemset(mhc_psq_, 0, 8192 * sizeof(float)));
   }
 
   char* open_ipc_handle(const void* ipc_handle) {
@@ -5224,6 +5480,76 @@ class CustomAllreduce {
       const char* e = std::getenv("XLLM_DSV41_W5R_SINGLE_KERNEL_AR_MHC");
       return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
+    // Wave 8C v2: Fast 2-Stage Column-Sharded Cached AR + mHC + Deterministic 5-PSQ RMSNorm!
+    static const int w8_ar_fast_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W8_AR_MHC_FAST_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    if (w8_ar_fast_min_m > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w8_ar_fast_min_m && M <= 160 && hidden == 5120 &&
+        static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= slot_stride_bytes) {
+      static const int w8_mode = []() {
+        const char* e = std::getenv("XLLM_DSV41_W8_AR_MHC_FAST_MODE");
+        return (e && e[0]) ? std::atoi(e) : 2;
+      }();
+      static const int w8_bar = []() {
+        const char* e = std::getenv("XLLM_DSV41_W8_AR_MHC_FAST_BARRIER");
+        return (e && e[0]) ? std::atoi(e) : 1;
+      }();
+      static const int w8_blk_lim = []() {
+        const char* e = std::getenv("XLLM_DSV41_W8_AR_MHC_FAST_BLOCKS");
+        return (e && e[0]) ? std::atoi(e) : defaultBlockLimit;
+      }();
+      static const int w8_thr_cfg = []() {
+        const char* e = std::getenv("XLLM_DSV41_W8_AR_MHC_FAST_THREADS");
+        return (e && e[0]) ? std::atoi(e) : 0;
+      }();
+      const int part = M * 80;
+      const int threads = (w8_thr_cfg >= 32 && (w8_thr_cfg % 32) == 0 && w8_thr_cfg <= 256)
+          ? w8_thr_cfg
+          : ((part <= 3840) ? 64 : 128);
+      const int blocks = std::min(std::min(kMaxBlocks, std::max(1, w8_blk_lim)),
+                                  (part + threads - 1) / threads);
+      float* psq5 = mhc_psq_ + 4096 + static_cast<size_t>(slot_id & 3u) * 800;
+      const int do_norm_i = do_norm ? 1 : 0;
+      if (w8_mode == 2) {
+        const size_t byte_off =
+            base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+        void* self_slotA = reinterpret_cast<char*>(registered_base) + byte_off;
+        if (opt_addend == nullptr) {
+          CUDACHECK(cudaMemcpyAsync(self_slotA, raw_input,
+                                    static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2,
+                                    cudaMemcpyDeviceToDevice, stream));
+        } else {
+          const int total_vecs = M * 640;
+          const int st_blocks = std::min(60, (total_vecs + 255) / 256);
+          w8_bf16_add_stage_wt_kernel<<<st_blocks, 256, 0, stream>>>(
+              raw_input, opt_addend, reinterpret_cast<nv_bfloat16*>(self_slotA), total_vecs);
+        }
+      }
+      auto launch_w8 = [&](auto sm_tag, auto bm_tag) {
+        constexpr int kSM = decltype(sm_tag)::value;
+        constexpr int kBM = decltype(bm_tag)::value;
+        w8_ar_mhc_2stage_fast_kernel<kSM, kBM><<<blocks, threads, 0, stream>>>(
+            ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+            res1_out, norm_out, psq5, rank_, M, do_norm_i,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+      };
+      if (w8_mode == 1) {
+        if (w8_bar == 2) launch_w8(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+        else if (w8_bar == 1) launch_w8(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+        else launch_w8(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
+      } else {
+        if (w8_bar == 2) launch_w8(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        else if (w8_bar == 1) launch_w8(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+        else launch_w8(std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{});
+      }
+      if (do_norm) {
+        w8_rmsnorm_finish_5psq_kernel<<<M, 128, 0, stream>>>(
+            norm_out, psq5, norm_w, hidden, eps);
+      }
+      return;
+    }
     // W7E-1: 4-Way Sub-Split Zero-Spill 60-Block 2-Stage Fused AR + mHC + 1-PSQ RMSNorm!
     static const int w7e_sub4_min_m = []() {
       const char* e = std::getenv("XLLM_DSV41_W7E_AR_SUB4_MIN_M");

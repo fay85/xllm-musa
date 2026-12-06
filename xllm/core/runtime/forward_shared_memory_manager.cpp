@@ -41,7 +41,9 @@ limitations under the License.
 #endif
 #include "platform/stream.h"
 #if defined(USE_MUSA)
+#include <ATen/core/CachingHostAllocator.h>
 #include <musa_runtime.h>
+#include <torch_musa/csrc/core/MUSACachingAllocator.h>
 #endif
 #if defined(USE_CUDA)
 #include <cuda_runtime_api.h>
@@ -1352,7 +1354,46 @@ struct ReadContext final {
   const char* tensor_cursor;
   DeviceBufferSession* device_session = nullptr;
   const char* descriptor_end = nullptr;
+  bool host_buffer_pinned = true;
 };
+
+// W8X3_MUSA_PINNED_ALLOC_RECOVERY:
+// On MUSA, musaHostAlloc fails with OOM if MUSACachingAllocator holds unused
+// cached GPU VRAM segments leaving minimal driver-free VRAM. Release unused
+// cached GPU & pinned-host blocks and retry before falling back to pageable CPU.
+inline torch::Tensor allocate_pinned_host_tensor(c10::IntArrayRef sizes,
+                                                 torch::ScalarType dtype,
+                                                 bool want_pinned) {
+  auto opts = torch::TensorOptions()
+                  .dtype(dtype)
+                  .device(torch::kCPU)
+                  .pinned_memory(want_pinned);
+  if (!want_pinned) {
+    return torch::empty(sizes, opts);
+  }
+#if defined(USE_MUSA)
+  try {
+    return torch::empty(sizes, opts);
+  } catch (const c10::Error& first_err) {
+    LOG(WARNING) << "V41_W8X3_MUSA_PINNED_ALLOC_RETRY sizes=" << sizes
+                 << " err=" << first_err.what_without_backtrace();
+    c10::musa::MUSACachingAllocator::emptyCache();
+    if (auto* host_alloc = at::getHostAllocator(c10::DeviceType::PrivateUse1)) {
+      host_alloc->empty_cache();
+    }
+    try {
+      return torch::empty(sizes, opts);
+    } catch (const c10::Error& second_err) {
+      LOG(WARNING) << "V41_W8X3_MUSA_PINNED_ALLOC_FALLBACK_PAGEABLE sizes="
+                   << sizes << " err=" << second_err.what_without_backtrace();
+      return torch::empty(
+          sizes, torch::TensorOptions().dtype(dtype).device(torch::kCPU));
+    }
+  }
+#else
+  return torch::empty(sizes, opts);
+#endif
+}
 
 inline uint64_t get_tensor_payload_bytes(const torch::Tensor& tensor) {
   if (!tensor.defined()) {
@@ -1610,7 +1651,7 @@ inline void read_tensor(ReadContext& context,
         torch::TensorOptions()
             .dtype(meta.dtype)
             .device(torch::kCPU)
-            .pinned_memory(true));
+            .pinned_memory(context.host_buffer_pinned));
   }
   advance_tensor_cursors(context,
                          get_aligned_tensor_arena_bytes(meta.data_bytes));
@@ -1631,7 +1672,7 @@ inline void read_tensor_and_host(ReadContext& context,
       torch::TensorOptions()
           .dtype(meta.dtype)
           .device(torch::kCPU)
-          .pinned_memory(true));
+          .pinned_memory(context.host_buffer_pinned));
   if (has_device_buffer(context)) {
     tensor = materialize_tensor_from_current_cursor(
         meta, *context.device_session, stream);
@@ -1805,7 +1846,7 @@ inline void read_tensor_and_vector(ReadContext& context,
         torch::TensorOptions()
             .dtype(meta.dtype)
             .device(torch::kCPU)
-            .pinned_memory(true));
+            .pinned_memory(context.host_buffer_pinned));
   }
   if (meta.data_bytes > 0) {
     std::memcpy(vec.data(), context.tensor_cursor, meta.data_bytes);
@@ -2549,15 +2590,13 @@ inline void initialize_device_buffer_session(ReadContext& context,
       existing_host_buffer.data_ptr() == payload_base &&
       existing_host_buffer.is_pinned();
   if (!can_reuse_payload) {
-    auto host_buffer = torch::empty({static_cast<int64_t>(payload_size)},
-                                    torch::TensorOptions()
-                                        .dtype(torch::kUInt8)
-                                        .device(torch::kCPU)
-                                        .pinned_memory(/*pinned_memory=*/true));
+    auto host_buffer = allocate_pinned_host_tensor(
+        {static_cast<int64_t>(payload_size)}, torch::kUInt8, true);
     std::memcpy(host_buffer.data_ptr(), payload_base, payload_size);
     forward_input.input_host_buffer = std::move(host_buffer);
   }
   const torch::Tensor& host_input_buffer = forward_input.input_host_buffer;
+  context.host_buffer_pinned = host_input_buffer.is_pinned();
   context.tensor_cursor =
       static_cast<const char*>(host_input_buffer.data_ptr()) +
       tensor_arena_offset;
@@ -2753,13 +2792,10 @@ inline void deserialize_forward_input_payload(
                              input_params.meta.num_sequences);
   if (materialize_device_buffer &&
       !input_params.embedding.linear_state_ids.empty()) {
-    const auto host_options = torch::TensorOptions()
-                                  .dtype(torch::kInt)
-                                  .device(torch::kCPU)
-                                  .pinned_memory(!device.is_cpu());
+    const bool pin_linear_host = !device.is_cpu();
     const auto upload_state_indices = [&](const std::vector<int32_t>& ids) {
-      torch::Tensor host_indices =
-          torch::empty({static_cast<int64_t>(ids.size())}, host_options);
+      torch::Tensor host_indices = allocate_pinned_host_tensor(
+          {static_cast<int64_t>(ids.size())}, torch::kInt, pin_linear_host);
       std::copy(ids.begin(), ids.end(), host_indices.data_ptr<int32_t>());
       return host_indices.to(device, /*non_blocking=*/true);
     };
@@ -2774,6 +2810,7 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.embedding.engram_lookback_token_ids);
   read_vector(context, input_params.embedding.extra_token_ids);
   read_vector(context, input_params.embedding.engram_history);
+  read_vector(context, input_params.embedding.local_suffix_draft_tokens);
   // Keep upstream's root mtp_shifted_token_ids serialization (consumed by
   // non-CP MTP paths + minimax / qwen3-next models). The CP path additionally
   // reads embedding.mtp_shifted_token_ids below. shared_blocks_num was
@@ -2899,12 +2936,8 @@ void packed_proto_to_forward_input_impl(
     return;
   }
 
-  forward_input.input_host_buffer =
-      torch::empty({static_cast<int64_t>(payload.size())},
-                   torch::TensorOptions()
-                       .dtype(torch::kUInt8)
-                       .device(torch::kCPU)
-                       .pinned_memory(true));
+  forward_input.input_host_buffer = allocate_pinned_host_tensor(
+      {static_cast<int64_t>(payload.size())}, torch::kUInt8, true);
   std::memcpy(forward_input.input_host_buffer.data_ptr(),
               payload.data(),
               payload.size());
@@ -3276,6 +3309,8 @@ inline void serialize_forward_input_sections(
                input_params.embedding.engram_lookback_token_ids);
   write_vector(context.descriptor, input_params.embedding.extra_token_ids);
   write_vector(context.descriptor, input_params.embedding.engram_history);
+  write_vector(context.descriptor,
+               input_params.embedding.local_suffix_draft_tokens);
   // Mirror the read_* layout: write root + embedding mtp paths so the
   // deserializer sees both fields. Order MUST match the read_* sequence.
   write_tensor(context, input_params.mtp_shifted_token_ids);

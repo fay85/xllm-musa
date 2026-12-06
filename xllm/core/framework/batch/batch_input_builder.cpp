@@ -826,6 +826,10 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.engram_history.insert(state_.engram_history.end(),
                                  state.engram_history.begin(),
                                  state.engram_history.end());
+    state_.local_suffix_draft_tokens.insert(
+        state_.local_suffix_draft_tokens.end(),
+        state.local_suffix_draft_tokens.begin(),
+        state.local_suffix_draft_tokens.end());
     state_.mtp_shifted_token_ids.insert(state_.mtp_shifted_token_ids.end(),
                                         state.mtp_shifted_token_ids.begin(),
                                         state.mtp_shifted_token_ids.end());
@@ -1074,6 +1078,27 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
     state.extra_token_ids.emplace_back(-1);
     state.embedding_ids.emplace_back(sequence->get_embedding_block_id());
     state.request_ids.emplace_back(sequence->request_id());
+    if (state.batch_forward_type.is_decode()) {
+      static const bool w8m_seq_lookup = []() {
+        const char* e = std::getenv("XLLM_DSV41_W8M_SEQ_LOOKUP");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+      }();
+      if (w8m_seq_lookup) {
+        static const int32_t w8m_k = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8M_SEQ_LOOKUP_K");
+          return (e && e[0]) ? std::max(1, std::atoi(e)) : 5;
+        }();
+        static const int32_t w8m_min_m = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8M_SUFFIX_MIN_MATCH");
+          return (e && e[0]) ? std::max(3, std::atoi(e)) : 3;
+        }();
+        int32_t buf[16];
+        const int32_t k_clamped = std::min<int32_t>(16, w8m_k);
+        (void)sequence->speculate_local_suffix(k_clamped, w8m_min_m, buf);
+        state.local_suffix_draft_tokens.insert(
+            state.local_suffix_draft_tokens.end(), buf, buf + k_clamped);
+      }
+    }
     torch::Tensor mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
     if (state.batch_forward_type.is_decode() && mtp_bootstrap.defined()) {
       CHECK_LT(n_kv_cache_tokens, seq_len)
@@ -1512,6 +1537,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   input_params.embedding.request_ids = std::move(state_.request_ids);
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
   input_params.embedding.engram_history = std::move(state_.engram_history);
+  input_params.embedding.local_suffix_draft_tokens =
+      std::move(state_.local_suffix_draft_tokens);
   if (!state_.mtp_shifted_token_ids.empty()) {
     // Write both the upstream "root" path (consumed by non-CP MTP code paths
     // and by the existing shm serializer) and the CP-specific embedding path

@@ -348,5 +348,16 @@ struct has_has_dspark_confidence_head<
     std::void_t<decltype(std::declval<T>()->has_dspark_confidence_head())>>
     : std::true_type {};
 
+// W8O_TRAIT_COMMIT_TREE_B
+template <typename T, typename = void>
+struct has_commit_tree_branch_b : std::false_type {};
+
+template <typename T>
+struct has_commit_tree_branch_b<
+    T,
+    std::void_t<decltype(std::declval<T>()->commit_tree_branch_b(
+        std::declval<const std::vector<std::string>&>(),
+        std::declval<const std::vector<int64_t>&>()))>> : std::true_type {};
+
 }  // namespace detail
 }  // namespace xllm

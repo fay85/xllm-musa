@@ -60,4 +60,18 @@ deepseek_v41_pair_pool_verify_batched_norm(
     int64_t num_reqs,
     int64_t per_req_q);
 
+// W8O_PAIR_POOL_TREE_DECL: returns (out_lat, out_rope_starts, out_scatter_starts)
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_pair_pool_verify_batched_norm_tree(
+    const torch::Tensor& fused_kv_gate,
+    const torch::Tensor& swa_table,
+    torch::Tensor& value_state,
+    torch::Tensor& score_state,
+    const torch::Tensor& positions,
+    const torch::Tensor& norm_weight,
+    double norm_eps,
+    int64_t block_size,
+    int64_t num_reqs,
+    int64_t per_req_q);
+
 }  // namespace xllm::kernel::musa

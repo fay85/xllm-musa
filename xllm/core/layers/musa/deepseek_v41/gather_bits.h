@@ -27,7 +27,7 @@ inline torch::Tensor deepseek_v41_gather_bf16_bits(const torch::Tensor& input,
   // because it never invokes ProcessGroupMCCL::WorkMCCL.
   if (group != nullptr && group->world_size() > 1 &&
       input.device().type() == torch::kPrivateUse1 && input.dim() == 2 &&
-      input.size(0) > 0 && input.size(0) <= 96 && input.size(1) > 0) {
+      input.size(0) > 0 && input.size(0) <= 128 && input.size(1) > 0) {
     const int64_t world_size = group->world_size();
     const int64_t total_bytes =
         static_cast<int64_t>(input.nbytes()) * world_size;

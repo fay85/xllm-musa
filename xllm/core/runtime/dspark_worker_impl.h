@@ -18,7 +18,14 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
 #include "runtime/dflash/dflash_worker_impl.h"
+#include "util/suffix_decoding_cache.h"
 
 namespace xllm {
 
@@ -67,7 +74,8 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   DraftBlock execute_draft_query(const ForwardInput& input,
                                  ForwardInput query,
                                  bool prepared,
-                                 ForwardInput* validate_input = nullptr);
+                                 ForwardInput* validate_input = nullptr,
+                                 int32_t val_num_spec_override = -1);  // W8R_EXEC_DRAFT_OV
 
   struct BlockSample {
     DraftProposal proposal;
@@ -89,6 +97,30 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   // the checkpoint's ``d2t`` table. Undefined for full-vocabulary drafts, in
   // which case no remapping is applied.
   torch::Tensor hot_token_id_;
+
+  // W8M-1: 100% Per-Request Local Suffix-Tree (max_cached_requests=0 -> ZERO global/cross-request cache!)
+  void on_decode_accepted_tokens(
+      const ForwardInput& input,
+      const torch::Tensor& accepted_tokens_cpu) override;
+  void update_local_suffix_prefill(const ForwardInput& input);
+
+  bool local_suffix_enabled_ = false;
+  bool local_suffix_skip_draft_ = true;
+  int32_t local_suffix_min_match_ = 3;
+  float local_suffix_max_factor_ = 2.0f;
+  std::unique_ptr<SuffixDecodingCache> local_suffix_cache_;
+  std::unordered_map<std::string, std::vector<int32_t>> local_suffix_recent_;
+  std::unordered_set<std::string> local_suffix_active_;
+  std::vector<int32_t> last_step_suf_rows_;
+  int64_t suf_stat_steps_ = 0;
+  int64_t suf_stat_skip_draft_ = 0;
+  int64_t suf_stat_dyn_k_steps_ = 0;
+  int64_t suf_stat_row_hits_ = 0;
+  int64_t suf_stat_row_total_ = 0;
+  int64_t suf_stat_suf_acc_ = 0;
+  int64_t suf_stat_suf_prop_ = 0;
+  int64_t suf_stat_dsp_acc_ = 0;
+  int64_t suf_stat_dsp_prop_ = 0;
 };
 
 }  // namespace xllm

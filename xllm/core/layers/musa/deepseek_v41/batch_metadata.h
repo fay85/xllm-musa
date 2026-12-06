@@ -53,7 +53,7 @@ parse_deepseek_v41_uniform_batch(const std::vector<int32_t>& query,
     return std::nullopt;
   }
   const int64_t per_req_q = tokens / requests;
-  if (per_req_q < 1 || per_req_q > 6) {
+  if (per_req_q < 1 || per_req_q > 16) {
     return std::nullopt;
   }
   std::vector<int64_t> lengths;

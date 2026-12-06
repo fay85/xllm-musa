@@ -61,6 +61,56 @@ __global__ void swa_draft_read_kernel(const c10::BFloat16* cache,
   }
 }
 
+// W8T_SWA_TREE_D0_D1_HELPERS: branch_depth = -1 (linear), 0 (fork at anchor), 1 (fork at a0)
+__device__ __forceinline__ int64_t w8t_detect_tree_depth(
+    int64_t queries, int64_t pos0, int64_t pos_b) {
+  if (queries != 6 && queries != 8) return -1;
+  if (pos_b == pos0 + 1) return 0;
+  if (pos_b == pos0 + 2) return 1;
+  return -1;
+}
+
+__device__ __forceinline__ int64_t w8o_tree_swa_row_index(
+    int64_t window, int64_t queries, int64_t q, int64_t col, int64_t position, int64_t branch_depth) {
+  const int64_t b_slot = queries - 2;  // 4 for q=6, 6 for q=8
+  if (branch_depth < 0 || q < b_slot) {
+    return (position + q - window + 1 + col >= 0) ? (q + col + 1) : -1;
+  }
+  const int64_t eff_q = (q - b_slot) + 1 + branch_depth;  // d=0: 1,2; d=1: 2,3
+  if (position + eff_q - window + 1 + col < 0) return -1;
+  const int64_t anchor_col = window - 1 - eff_q;
+  if (col < anchor_col) return col + eff_q + 1;
+  if (col <= anchor_col + branch_depth) return window + (col - anchor_col);  // current[0] (and current[1] for d=1)
+  return window + b_slot + (col - (anchor_col + branch_depth + 1));  // window+b_slot, window+b_slot+1
+}
+
+__device__ __forceinline__ int64_t w8o_tree_remap_comp_key(
+    int64_t sel, int64_t position, int64_t queries, int64_t q, int64_t comp_ratio, int64_t branch_depth) {
+  const int64_t b_slot = queries - 2;
+  if (branch_depth < 0 || q < b_slot || comp_ratio <= 0) return sel;
+  if (comp_ratio == 2) {
+    const int64_t m = position >> 1;
+    const int64_t g_off = b_slot >> 1;  // 2 for q=6, 3 for q=8
+    if (branch_depth == 0) {
+      if ((position & 1) == 0) {
+        if (sel == m) return m + g_off;
+      } else {
+        if (q == b_slot + 1 && sel == m + 1) return m + g_off;
+      }
+    } else {  // branch_depth == 1
+      if ((position & 1) == 0) {
+        if (q == b_slot + 1 && sel == m + 1) return m + g_off;
+      } else {
+        if (sel == m + 1) return m + g_off;
+      }
+    }
+  } else if (comp_ratio == 1) {
+    if (sel == position + 1 + branch_depth) return position + b_slot;
+    if (q == b_slot + 1 && sel == position + 2 + branch_depth) return position + b_slot + 1;
+  }
+  return sel;
+}
+
 template <bool PackSelected>
 __device__ int64_t verify_pick(const int64_t* extra,
                                int64_t position,
@@ -233,7 +283,9 @@ __global__ void swa_verify_read_batched_kernel(
     int64_t extra_columns,
     int64_t queries,
     int64_t rows_per_req,
-    int64_t padded_stride) {
+    int64_t padded_stride,
+    int64_t comp_ratio) {
+  // W8O_SWA_BATCHED_TREE2B
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   const int64_t q_base = req * queries;
@@ -241,6 +293,7 @@ __global__ void swa_verify_read_batched_kernel(
   const TableT* req_table = table + req * table_columns;
   const int64_t position = static_cast<int64_t>(positions[q_base]);
   CUDA_KERNEL_ASSERT(position >= 0);
+  const int64_t is_tree_2b = w8t_detect_tree_depth(queries, position, static_cast<int64_t>(positions[q_base + queries - 2]));  // W8T_SWA_DEPTH_CALLS
 
   const int64_t history_position = position - window + row;
   int64_t physical = 0;
@@ -267,7 +320,9 @@ __global__ void swa_verify_read_batched_kernel(
     source = current + (q_base + (row - window)) * width;
   } else if constexpr (HasCompressed) {
     const int64_t offset = row - compressed_start;
-    const int64_t selected = static_cast<int64_t>(req_extra[offset]);
+    const int64_t eq = extra_columns > 0 ? (offset / extra_columns) : 0;
+    const int64_t selected = w8o_tree_remap_comp_key(
+        static_cast<int64_t>(req_extra[offset]), position, queries, eq, comp_ratio, is_tree_2b);
     if (selected >= 0 && selected < comp_rows) {
       source = comp_ptr + selected * width;
     }
@@ -296,19 +351,22 @@ __global__ void swa_verify_read_batched_kernel(
     return;
   }
 
+  // W8O_SWA_BATCHED_PICKS_TREE2B
   const int64_t stride = window + extra_columns;
   int32_t* dst_picks = picks_out + (q_base + row) * padded_stride;
   for (int64_t column = threadIdx.x; column < padded_stride;
        column += blockDim.x) {
     int32_t pick = -1;
     if (column < window) {
-      if (position + row - window + 1 + column >= 0) {
-        pick = static_cast<int32_t>(row_base + row + column + 1);
+      const int64_t local_row = w8o_tree_swa_row_index(window, queries, row, column, position, is_tree_2b);
+      if (local_row >= 0) {
+        pick = static_cast<int32_t>(row_base + local_row);
       }
     } else if constexpr (HasCompressed) {
       if (column < stride) {
         const int64_t offset = row * extra_columns + (column - window);
-        const int64_t selected = static_cast<int64_t>(req_extra[offset]);
+        const int64_t selected = w8o_tree_remap_comp_key(
+            static_cast<int64_t>(req_extra[offset]), position, queries, row, comp_ratio, is_tree_2b);
         if (selected >= 0 && selected < comp_rows) {
           pick = static_cast<int32_t>(row_base + compressed_start + offset);
         }
@@ -318,14 +376,14 @@ __global__ void swa_verify_read_batched_kernel(
   }
 
   if (threadIdx.x == 0) {
-    const int64_t cur_pos = static_cast<int64_t>(positions[q_base + row]);
-    CUDA_KERNEL_ASSERT(cur_pos == position + row);
+    const int64_t write_pos = (is_tree_2b >= 0) ? (position + row) : static_cast<int64_t>(positions[q_base + row]);
+    CUDA_KERNEL_ASSERT((is_tree_2b >= 0) || write_pos == position + row);
     const int64_t wblock =
-        static_cast<int64_t>(req_table[(cur_pos / block_size) % table_columns]);
+        static_cast<int64_t>(req_table[(write_pos / block_size) % table_columns]);
     int64_t wslot = -1;
     if (wblock >= 0) {
       CUDA_KERNEL_ASSERT(wblock < physical_blocks);
-      wslot = wblock * block_size + (cur_pos % block_size);
+      wslot = wblock * block_size + (write_pos % block_size);
     }
     slots_out[q_base + row] = wslot;
   }
@@ -510,7 +568,7 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_draft_read(
   CHECK_GT(cache.size(2), 0);
   CHECK_EQ(current_kv.dim(), 2);
   CHECK_GT(current_kv.size(0), 0);
-  CHECK_LE(current_kv.size(0), 8);
+  CHECK_LE(current_kv.size(0), 16);
   CHECK_EQ(current_kv.size(1), cache.size(2));
   CHECK(cache.is_contiguous() && current_kv.is_contiguous());
   CHECK_EQ(previous_context.numel(), 1);
@@ -567,7 +625,7 @@ deepseek_v41_swa_verify_read(const torch::Tensor& cache,
   CHECK_EQ(cache.dim(), 3);
   CHECK_EQ(current_kv.dim(), 2);
   CHECK_GT(current_kv.size(0), 0);
-  CHECK_LE(current_kv.size(0), 6);
+  CHECK_LE(current_kv.size(0), 16);
   CHECK_LE(current_kv.size(0), cache.size(1));
   CHECK_EQ(current_kv.size(1), cache.size(2));
   CHECK(cache.is_contiguous() && current_kv.is_contiguous());
@@ -722,7 +780,9 @@ __global__ void swa_verify_read_batched_paged_kernel(
     int64_t extra_columns,
     int64_t queries,
     int64_t rows_per_req,
-    int64_t padded_stride) {
+    int64_t padded_stride,
+    int64_t comp_ratio) {
+  // W8O_SWA_PAGED_TREE2B
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   const int64_t q_base = req * queries;
@@ -730,6 +790,7 @@ __global__ void swa_verify_read_batched_paged_kernel(
   const TableT* req_table = table + req * table_columns;
   const int64_t position = static_cast<int64_t>(positions[q_base]);
   CUDA_KERNEL_ASSERT(position >= 0);
+  const int64_t is_tree_2b = w8t_detect_tree_depth(queries, position, static_cast<int64_t>(positions[q_base + queries - 2]));  // W8T_SWA_DEPTH_CALLS
 
   const int64_t history_position = position - window + row;
   int64_t physical = 0;
@@ -755,7 +816,9 @@ __global__ void swa_verify_read_batched_paged_kernel(
     source = current + (q_base + (row - window)) * width;
   } else {
     const int64_t offset = row - compressed_start;
-    const int64_t selected = static_cast<int64_t>(req_extra[offset]);
+    const int64_t eq = extra_columns > 0 ? (offset / extra_columns) : 0;
+    const int64_t selected = w8o_tree_remap_comp_key(
+        static_cast<int64_t>(req_extra[offset]), position, queries, eq, comp_ratio, is_tree_2b);
     if (selected >= 0 && selected < comp_committed) {
       const int64_t page_idx = selected / key_block_size;
       if (page_idx < kt_cols) {
@@ -790,18 +853,21 @@ __global__ void swa_verify_read_batched_paged_kernel(
     return;
   }
 
+  // W8O_SWA_PAGED_PICKS_TREE2B
   const int64_t stride = window + extra_columns;
   int32_t* dst_picks = picks_out + (q_base + row) * padded_stride;
   for (int64_t column = threadIdx.x; column < padded_stride;
        column += blockDim.x) {
     int32_t pick = -1;
     if (column < window) {
-      if (position + row - window + 1 + column >= 0) {
-        pick = static_cast<int32_t>(row_base + row + column + 1);
+      const int64_t local_row = w8o_tree_swa_row_index(window, queries, row, column, position, is_tree_2b);
+      if (local_row >= 0) {
+        pick = static_cast<int32_t>(row_base + local_row);
       }
     } else if (column < stride) {
       const int64_t offset = row * extra_columns + (column - window);
-      const int64_t selected = static_cast<int64_t>(req_extra[offset]);
+      const int64_t selected = w8o_tree_remap_comp_key(
+          static_cast<int64_t>(req_extra[offset]), position, queries, row, comp_ratio, is_tree_2b);
       if (selected >= 0 && selected < comp_committed) {
         pick = static_cast<int32_t>(row_base + compressed_start + offset);
       }
@@ -810,14 +876,14 @@ __global__ void swa_verify_read_batched_paged_kernel(
   }
 
   if (threadIdx.x == 0) {
-    const int64_t cur_pos = static_cast<int64_t>(positions[q_base + row]);
-    CUDA_KERNEL_ASSERT(cur_pos == position + row);
+    const int64_t write_pos = (is_tree_2b >= 0) ? (position + row) : static_cast<int64_t>(positions[q_base + row]);
+    CUDA_KERNEL_ASSERT((is_tree_2b >= 0) || write_pos == position + row);
     const int64_t wblock =
-        static_cast<int64_t>(req_table[(cur_pos / block_size) % table_columns]);
+        static_cast<int64_t>(req_table[(write_pos / block_size) % table_columns]);
     int64_t wslot = -1;
     if (wblock >= 0) {
       CUDA_KERNEL_ASSERT(wblock < physical_blocks);
-      wslot = wblock * block_size + (cur_pos % block_size);
+      wslot = wblock * block_size + (write_pos % block_size);
     }
     slots_out[q_base + row] = wslot;
   }
@@ -842,7 +908,9 @@ __global__ void __launch_bounds__(256) w6j_swa_verify_dedup_picks_kernel(
     int64_t extra_columns,
     int64_t queries,
     int64_t rows_per_req,
-    int64_t padded_stride) {
+    int64_t padded_stride,
+    int64_t comp_ratio) {
+  // W8O_SWA_DEDUP_TREE2B
   constexpr int32_t kHtSize = 4096;
   constexpr uint32_t kHtMask = kHtSize - 1u;
   __shared__ int32_t ht_key[kHtSize];
@@ -864,9 +932,15 @@ __global__ void __launch_bounds__(256) w6j_swa_verify_dedup_picks_kernel(
   const ExtraT* req_extra = extra + q_base * extra_columns;
   int32_t* req_u = unique_keys_out + req * max_extra;
 
+  // W8O_SWA_DEDUP_BODY_TREE2B
+  const int64_t position = static_cast<int64_t>(positions[q_base]);
+  const int64_t is_tree_2b = w8t_detect_tree_depth(queries, position, static_cast<int64_t>(positions[q_base + queries - 2]));  // W8T_SWA_DEPTH_CALLS
+
   // Phase 1: Insert every valid selected key into smem hash table
   for (int64_t idx = tid; idx < max_extra; idx += 256) {
-    const int64_t sel64 = static_cast<int64_t>(req_extra[idx]);
+    const int64_t eq = extra_columns > 0 ? (idx / extra_columns) : 0;
+    const int64_t sel64 = w8o_tree_remap_comp_key(
+        static_cast<int64_t>(req_extra[idx]), position, queries, eq, comp_ratio, is_tree_2b);
     if (sel64 >= 0 && sel64 < comp_committed) {
       const int32_t key = static_cast<int32_t>(sel64);
       uint32_t h = (static_cast<uint32_t>(key) * 2654435761u) & kHtMask;
@@ -894,7 +968,6 @@ __global__ void __launch_bounds__(256) w6j_swa_verify_dedup_picks_kernel(
   }
 
   // Phase 2: Fill picks_out (100% read-only hash lookup!) and slots_out
-  const int64_t position = static_cast<int64_t>(positions[q_base]);
   const int64_t stride = window + extra_columns;
   const int64_t total_picks = queries * padded_stride;
   for (int64_t p = tid; p < total_picks; p += 256) {
@@ -902,11 +975,14 @@ __global__ void __launch_bounds__(256) w6j_swa_verify_dedup_picks_kernel(
     const int64_t col = p - q * padded_stride;
     int32_t pick = -1;
     if (col < window) {
-      if (position + q - window + 1 + col >= 0) {
-        pick = static_cast<int32_t>(row_base + q + col + 1);
+      const int64_t local_row = w8o_tree_swa_row_index(window, queries, q, col, position, is_tree_2b);
+      if (local_row >= 0) {
+        pick = static_cast<int32_t>(row_base + local_row);
       }
     } else if (col < stride) {
-      const int64_t sel64 = static_cast<int64_t>(req_extra[q * extra_columns + (col - window)]);
+      const int64_t sel64 = w8o_tree_remap_comp_key(
+          static_cast<int64_t>(req_extra[q * extra_columns + (col - window)]),
+          position, queries, q, comp_ratio, is_tree_2b);
       if (sel64 >= 0 && sel64 < comp_committed) {
         const int32_t key = static_cast<int32_t>(sel64);
         uint32_t h = (static_cast<uint32_t>(key) * 2654435761u) & kHtMask;
@@ -921,13 +997,13 @@ __global__ void __launch_bounds__(256) w6j_swa_verify_dedup_picks_kernel(
 
   if (tid < queries) {
     const TableT* req_table = table + req * table_columns;
-    const int64_t cur_pos = static_cast<int64_t>(positions[q_base + tid]);
+    const int64_t write_pos = (is_tree_2b >= 0) ? (position + tid) : static_cast<int64_t>(positions[q_base + tid]);
     const int64_t wblock =
-        static_cast<int64_t>(req_table[(cur_pos / block_size) % table_columns]);
+        static_cast<int64_t>(req_table[(write_pos / block_size) % table_columns]);
     int64_t wslot = -1;
     if (wblock >= 0) {
       CUDA_KERNEL_ASSERT(wblock < physical_blocks);
-      wslot = wblock * block_size + (cur_pos % block_size);
+      wslot = wblock * block_size + (write_pos % block_size);
     }
     slots_out[q_base + tid] = wslot;
   }
@@ -1010,6 +1086,7 @@ __global__ void __launch_bounds__(128) w6j_swa_verify_copy_dedup_kernel(
   }
 }
 
+// W8O_SWA_BATCHED_WRAPPER
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 deepseek_v41_swa_verify_read_batched(
     const torch::Tensor& cache,
@@ -1018,7 +1095,8 @@ deepseek_v41_swa_verify_read_batched(
     const torch::Tensor& positions,
     int64_t window,
     const std::vector<torch::Tensor>& compressed_views,
-    const std::optional<torch::Tensor>& extra_batched) {
+    const std::optional<torch::Tensor>& extra_batched,
+    int64_t comp_ratio) {
   CHECK(cache.defined() && current_kv.defined() && table.defined() &&
         positions.defined());
   CHECK(cache.device().type() == torch::kPrivateUse1);
@@ -1036,7 +1114,7 @@ deepseek_v41_swa_verify_read_batched(
   CHECK_EQ(current_kv.size(0) % num_reqs, 0);
   const int64_t queries = current_kv.size(0) / num_reqs;
   CHECK_GT(queries, 0);
-  CHECK_LE(queries, 6);
+  CHECK_LE(queries, 16);
   CHECK_LE(queries, cache.size(1));
   CHECK_EQ(current_kv.size(1), cache.size(2));
   CHECK_EQ(positions.dim(), 1);
@@ -1111,7 +1189,8 @@ deepseek_v41_swa_verify_read_batched(
             kHC ? extra_columns : 0,
             queries,
             rows_per_req,
-            padded_stride);
+            padded_stride,
+            comp_ratio);  // W8O_SWA_BATCHED_CALLS
   };
   auto dispatch_table_pos = [&](auto has_comp_tag, auto extra_tag) {
     if (pages.scalar_type() == torch::kInt32) {
@@ -1142,6 +1221,7 @@ deepseek_v41_swa_verify_read_batched(
 }
 
 
+// W8O_SWA_PAGED_WRAPPER
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 deepseek_v41_swa_verify_read_batched_paged(
     const torch::Tensor& cache,
@@ -1152,7 +1232,8 @@ deepseek_v41_swa_verify_read_batched_paged(
     const torch::Tensor& key_cache,
     const std::vector<torch::Tensor>& key_tables,
     int64_t comp_committed,
-    const torch::Tensor& extra_batched) {
+    const torch::Tensor& extra_batched,
+    int64_t comp_ratio) {
   CHECK(cache.defined() && current_kv.defined() && table.defined() &&
         positions.defined() && key_cache.defined() && extra_batched.defined());
   CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
@@ -1165,7 +1246,7 @@ deepseek_v41_swa_verify_read_batched_paged(
   CHECK_EQ(static_cast<int64_t>(key_tables.size()), num_reqs);
   const int64_t queries = current_kv.size(0) / num_reqs;
   CHECK_GT(queries, 0);
-  CHECK_LE(queries, 6);
+  CHECK_LE(queries, 16);
   torch::DeviceGuard guard(cache.device());
   const torch::Tensor cur = current_kv.contiguous();
   const torch::Tensor pages = table.contiguous();
@@ -1231,7 +1312,8 @@ deepseek_v41_swa_verify_read_batched_paged(
               extra_columns,
               queries,
               rows_per_req,
-              padded_stride);
+              padded_stride,
+              comp_ratio);  // W8O_SWA_DEDUP_CALL
       const dim3 copy_grid(static_cast<uint32_t>((rows_per_req + 3) / 4),
                            static_cast<uint32_t>(num_reqs),
                            1);
@@ -1280,7 +1362,8 @@ deepseek_v41_swa_verify_read_batched_paged(
               extra_columns,
               queries,
               rows_per_req,
-              padded_stride);
+              padded_stride,
+              comp_ratio);  // W8O_SWA_PAGED_CALL
     }
   };
   auto disp_pos = [&](auto e_tag, auto t_tag, auto k_tag) {
@@ -1388,7 +1471,7 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_draft_read_batched(
   CHECK_EQ(current_kv.size(0) % num_reqs, 0);
   const int64_t queries = current_kv.size(0) / num_reqs;
   CHECK_GT(queries, 0);
-  CHECK_LE(queries, 8);
+  CHECK_LE(queries, 16);
   CHECK_EQ(current_kv.size(1), cache.size(2));
   CHECK_GT(window, 0);
   CHECK_GE(table.size(1) * cache.size(1), window);

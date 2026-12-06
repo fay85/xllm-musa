@@ -449,7 +449,8 @@ void SpeculativeWorkerImpl::update_sampling_params(
 void SpeculativeWorkerImpl::prepare_validate_inputs(
     const ForwardInput& input,
     ForwardInput& validate_input,
-    const bool repeat_unique_history) {
+    const bool repeat_unique_history,
+    const int32_t num_spec_override) {
   // This builder consumes the already materialized host fields. Re-decoding
   // the original wire payload would append its manager tables a second time.
   validate_input = input;
@@ -460,7 +461,8 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
   torch::TensorOptions token_options = validate_input.token_ids.options();
   torch::TensorOptions position_options = validate_input.positions.options();
 
-  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+  const int32_t num_speculative_tokens =
+      (num_spec_override > 0) ? num_spec_override : options_.num_speculative_tokens();
   const int32_t num_sequences = input_params.meta.num_sequences;
   const int32_t num_val_tokens = num_speculative_tokens + 1;
   const int32_t total_num_val_tokens = num_sequences * num_val_tokens;

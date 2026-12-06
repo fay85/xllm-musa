@@ -113,14 +113,138 @@ void PrefillFirstPolicy::schedule(
                                     /*for_prefill=*/true,
                                     state);
 
-  // Schedule chunked prefill continuations first (they already have partial
-  // KV).
+  // W8V_CHUNK_DECODE_INTERLEAVE: Interleave decode steps between consecutive
+  // chunked-prefill steps so long/cold prompts never freeze active decoding.
+  if (state.last_step_prefill) {
+    w8v_consec_decode_steps_ = 0;
+  } else if (!state.decode_queue.empty()) {
+    ++w8v_consec_decode_steps_;
+  }
+  static const int64_t w8v_chunk_interleave = []() {
+    const char* e = std::getenv("XLLM_VLM_CHUNK_INTERLEAVE_DECODE_STEPS");
+    return (e && e[0]) ? std::atoll(e) : int64_t{0};
+  }();
+  const bool w8v_defer_chunk_for_decode =
+      (w8v_chunk_interleave > 0 && !state.chunk_queue.empty() &&
+       !state.decode_queue.empty() &&
+       w8v_consec_decode_steps_ < w8v_chunk_interleave);
+
+  // Schedule chunked prefill continuations first (unless interleaving decode).
   std::vector<size_t> reserved_full_footprint(
       static_cast<size_t>(state.options.dp_size()), 0);
-  schedule_prefill_from_queue(
-      &state.chunk_queue, state, budget, finished, reserved_full_footprint);
+  if (!w8v_defer_chunk_for_decode) {
+    schedule_prefill_from_queue(
+        &state.chunk_queue, state, budget, finished, reserved_full_footprint);
+  }
   // Then host restores, after in-flight restores in chunk_queue progressed.
   schedule_decode_restore(state, budget);
+
+  // W8V_DECODE_PRIO_ENABLE: Workload-agnostic 4-tier Bounded Decode-Priority
+  // + KV-Cache-Safe Prefill Coalescing. Uses ONLY queue depths, arrival wait
+  // time, and KV cache utilization (zero dataset/prompt assumptions).
+  static const bool w8v_decode_prio_enable = []() {
+    const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_ENABLE");
+    return (e && e[0] == '1');
+  }();
+  bool w8v_handled_defer = false;
+  bool defer_new_prefill = w8v_defer_chunk_for_decode;
+  if (!defer_new_prefill && w8v_decode_prio_enable) {
+    w8v_handled_defer = true;
+    if (state.running_sequences.empty() && state.chunk_queue.empty() &&
+        !state.prefill_queue.empty() && !state.decode_queue.empty()) {
+      static const int64_t dp_t0_target = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_T0_TARGET");
+        return (e && e[0]) ? std::atoll(e) : int64_t{2};
+      }();
+      static const double dp_t0_wait = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_T0_WAIT_MS");
+        return (e && e[0]) ? std::atof(e) : 350.0;
+      }();
+      static const int64_t dp_t1_target = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_T1_TARGET");
+        return (e && e[0]) ? std::atoll(e) : int64_t{4};
+      }();
+      static const double dp_t1_wait = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_T1_WAIT_MS");
+        return (e && e[0]) ? std::atof(e) : 650.0;
+      }();
+      static const int64_t dp_t2_target = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_T2_TARGET");
+        return (e && e[0]) ? std::atoll(e) : int64_t{8};
+      }();
+      static const double dp_t2_wait = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_T2_WAIT_MS");
+        return (e && e[0]) ? std::atof(e) : 950.0;
+      }();
+      static const int64_t dp_t3_target = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_T3_TARGET");
+        return (e && e[0]) ? std::atoll(e) : int64_t{16};
+      }();
+      static const double dp_t3_wait = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_T3_WAIT_MS");
+        return (e && e[0]) ? std::atof(e) : 1300.0;
+      }();
+      static const double dp_kv_defer_util = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_KV_DEFER_UTIL");
+        return (e && e[0]) ? std::atof(e) : 0.55;
+      }();
+      static const int64_t dp_drain_small = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_DRAIN_SMALL_DECODE");
+        return (e && e[0]) ? std::atoll(e) : int64_t{0};
+      }();
+
+      const int64_t dp_decode_q = static_cast<int64_t>(state.decode_queue.size());
+      const int64_t dp_prefill_q = static_cast<int64_t>(state.prefill_queue.size());
+      const int64_t dp_total_active = dp_decode_q + dp_prefill_q;
+      int64_t eff_target = dp_t0_target;
+      double eff_wait = dp_t0_wait;
+      if (dp_total_active >= 11) {
+        eff_target = dp_t3_target;
+        eff_wait = dp_t3_wait;
+      } else if (dp_total_active >= 7) {
+        eff_target = dp_t2_target;
+        eff_wait = dp_t2_wait;
+      } else if (dp_total_active >= 4) {
+        eff_target = dp_t1_target;
+        eff_wait = dp_t1_wait;
+      }
+
+      if (eff_wait > 0.0) {
+        const absl::Time now = absl::Now();
+        double oldest_wait_ms = 0.0;
+        for (auto it = state.prefill_queue.begin();
+             it != state.prefill_queue.end();
+             ++it) {
+          if (*it != nullptr) {
+            const double w_ms =
+                absl::ToDoubleMilliseconds(now - (*it)->created_time());
+            if (w_ms > oldest_wait_ms) oldest_wait_ms = w_ms;
+          }
+        }
+        const double kv_util =
+            (state.kv_cache_manager != nullptr)
+                ? static_cast<double>(state.kv_cache_manager->kv_cache_utilization())
+                : 0.0;
+        const bool need_more_reqs = (dp_prefill_q < eff_target);
+        const bool kv_pressure_defer =
+            (dp_kv_defer_util > 0.0 && kv_util >= dp_kv_defer_util);
+        const bool small_decode_drain =
+            (dp_drain_small > 0 && dp_decode_q <= dp_drain_small);
+        if (oldest_wait_ms < eff_wait &&
+            (need_more_reqs || kv_pressure_defer || small_decode_drain)) {
+          defer_new_prefill = true;
+        } else {
+          LOG_FIRST_N(INFO, 24)
+              << "V41_W8V_DECODE_PRIO_FLUSH reqs=" << dp_prefill_q
+              << " decode=" << dp_decode_q
+              << " oldest_wait_ms=" << oldest_wait_ms
+              << " kv_util=" << kv_util
+              << " eff_target=" << eff_target
+              << " eff_wait=" << eff_wait;
+        }
+      }
+    }
+  }
   // W7B_P1_ADAPTIVE_COALESCE: When decode concurrency is already high (>= min_decode),
   // briefly coalesce new prefill arrivals into a multi-request packed prefill batch
   // (bounded by target_reqs and max_wait_ms) to amortize fixed prefill overhead ~3x!
@@ -153,14 +277,30 @@ void PrefillFirstPolicy::schedule(
   const int64_t cur_decode_q = static_cast<int64_t>(state.decode_queue.size());
   const int64_t cur_total_active =
       cur_decode_q + static_cast<int64_t>(state.prefill_queue.size());
+  // W8T_3TIER_PREFILL_COALESCE: optional MID tier between LOW (C=4) and HIGH (C=16)
+  static const int64_t w8t_coal_mid_decode = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_MID_DECODE");
+    return (e && e[0]) ? std::atoll(e) : int64_t{0};
+  }();
+  static const int64_t w8t_coal_mid_target = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_MID_TARGET_REQS");
+    return (e && e[0]) ? std::atoll(e) : int64_t{5};
+  }();
+  static const double w8t_coal_mid_wait_ms = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_MID_MAX_WAIT_MS");
+    return (e && e[0]) ? std::atof(e) : 900.0;
+  }();
   const bool use_high_tier =
       (w7d_coal_high_decode > 0 && cur_total_active >= w7d_coal_high_decode);
+  const bool use_mid_tier =
+      (!use_high_tier && w8t_coal_mid_decode > 0 && cur_total_active >= w8t_coal_mid_decode);
   const int64_t eff_target_reqs =
-      use_high_tier ? w7d_coal_high_target : w7b_coal_target_reqs;
+      use_high_tier ? w7d_coal_high_target
+                    : (use_mid_tier ? w8t_coal_mid_target : w7b_coal_target_reqs);
   const double eff_max_wait_ms =
-      use_high_tier ? w7d_coal_high_wait_ms : w7b_coal_max_wait_ms;
-  bool defer_new_prefill = false;
-  if (w7b_coal_min_decode > 0 && state.running_sequences.empty() &&
+      use_high_tier ? w7d_coal_high_wait_ms
+                    : (use_mid_tier ? w8t_coal_mid_wait_ms : w7b_coal_max_wait_ms);
+  if (!defer_new_prefill && !w8v_handled_defer && w7b_coal_min_decode > 0 && state.running_sequences.empty() &&
       state.chunk_queue.empty() && !state.prefill_queue.empty() &&
       cur_decode_q >= w7b_coal_min_decode &&
       static_cast<int64_t>(state.prefill_queue.size()) < eff_target_reqs) {
@@ -182,7 +322,7 @@ void PrefillFirstPolicy::schedule(
                             << " decode=" << cur_decode_q
                             << " oldest_wait_ms=" << oldest_wait_ms;
     }
-  } else if (w7b_coal_min_decode > 0 && state.running_sequences.empty() &&
+  } else if (!defer_new_prefill && !w8v_handled_defer && w7b_coal_min_decode > 0 && state.running_sequences.empty() &&
              state.chunk_queue.empty() &&
              static_cast<int64_t>(state.prefill_queue.size()) >=
                  eff_target_reqs) {

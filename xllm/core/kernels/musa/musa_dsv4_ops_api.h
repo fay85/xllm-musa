@@ -215,6 +215,15 @@ torch::Tensor deepseek_v4_greedy_verify_tokens(
     const torch::Tensor& target_tokens,
     const torch::Tensor& output);
 
+// W8R_TREE_2B_VERIFY_DECL_AUTO_POS: works for BOTH q=6 (K=5) and q=8 (K=7), reads is_tree from GPU positions!
+torch::Tensor deepseek_v4_tree_2b_greedy_verify_tokens(
+    const torch::Tensor& draft_tokens,
+    const torch::Tensor& target_tokens,
+    const torch::Tensor& positions,
+    const torch::Tensor& output,
+    const torch::Tensor& branch_b_win_out,
+    const torch::Tensor& embeddings_inout);
+
 // Sequence-major uniform queries. Each sequence has one live KV length and
 // all of its queries see the same noncausal context+block window. Zero-live
 // rows yield zero output. Existing scalar and causal APIs are unchanged.

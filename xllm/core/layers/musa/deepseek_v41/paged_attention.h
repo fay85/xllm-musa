@@ -183,7 +183,7 @@ class DeepseekV41PagedAttention final {
         torch::TensorOptions().device(cache_.device()).dtype(torch::kInt64);
     if (static_verify) {
       CHECK_EQ(window_floor, 0);
-      CHECK_LE(query.size(0), 6);
+      CHECK_LE(query.size(0), 16);  // W8X2_Q16_PA1
       CHECK_LE(query.size(0), cache_.size(1));
       CHECK(query_positions.defined() && query_positions.is_contiguous());
       CHECK_EQ(query_positions.device(), cache_.device());
@@ -238,7 +238,7 @@ class DeepseekV41PagedAttention final {
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_SLOTS", true);
     const bool decode_slot_shape =
         decode_fused_slots && !static_verify && !partitioned &&
-        query.size(0) >= 1 && query.size(0) <= 6 && positions.is_contiguous();
+        query.size(0) >= 1 && query.size(0) <= 8 && positions.is_contiguous();
     const bool fused_prefill_picks =
         !static_verify && positions.is_contiguous() &&
         (((partitioned || tail_fused) && query.size(0) > 48) || decode_slot_shape) &&
@@ -399,7 +399,7 @@ class DeepseekV41PagedAttention final {
     CHECK_EQ(current_kv.sizes(),
              torch::IntArrayRef({query.size(0), cache_.size(2)}));
     CHECK_GT(query.size(0), 0);
-    CHECK_LE(query.size(0), 8);
+    CHECK_LE(query.size(0), 16);  // W8X2_Q16_PA2
     CHECK_EQ(block_table.dim(), 2);
     CHECK_EQ(block_table.size(0), 1);
     CHECK_GT(block_table.size(1), 0);
