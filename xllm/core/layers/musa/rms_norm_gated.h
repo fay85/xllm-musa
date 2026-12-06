@@ -30,7 +30,8 @@ class RmsNormGatedImpl final : public torch::nn::Module {
   RmsNormGatedImpl(int64_t dim,
                    int64_t max_rows,
                    double eps,
-                   const torch::TensorOptions& options);
+                   const torch::TensorOptions& options,
+                   bool silu_gate = true);
 
   torch::Tensor forward(torch::Tensor& input,
                         std::optional<torch::Tensor> gate = std::nullopt);
@@ -50,6 +51,7 @@ class RmsNormGatedImpl final : public torch::nn::Module {
   DEFINE_WEIGHT(weight);
   int64_t max_rows_;
   double eps_;
+  bool silu_gate_ = true;
   mutable torch::Tensor output_buf_;
 };
 TORCH_MODULE(RmsNormGated);

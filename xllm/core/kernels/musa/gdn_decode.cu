@@ -74,7 +74,8 @@ void gated_rms_norm_fused(const torch::Tensor& x,
                           const torch::Tensor& weight,
                           const torch::Tensor& z,
                           torch::Tensor output,
-                          double eps);
+                          double eps,
+                          bool silu_gate);
 
 torch::Tensor gated_layer_norm_ref(GatedLayerNormParams& params) {
   const auto x_shape_og = params.x.sizes();
@@ -93,9 +94,13 @@ torch::Tensor gated_layer_norm_ref(GatedLayerNormParams& params) {
     z_2d = params.z.value().reshape({-1, last_dim});
   }
 
+  auto apply_output_gate = [&](const torch::Tensor& values) {
+    auto activated = torch::sigmoid(values);
+    return params.silu_gate ? values * activated : activated;
+  };
   torch::Tensor x_input = x_2d;
   if (z_2d.defined() && !params.norm_before_gate) {
-    x_input = x_2d * (z_2d * torch::sigmoid(z_2d));
+    x_input = x_2d * apply_output_gate(z_2d);
   }
 
   auto x_grouped = x_input.unfold(1, group_size_val, group_size_val);
@@ -121,7 +126,7 @@ torch::Tensor gated_layer_norm_ref(GatedLayerNormParams& params) {
     y = y + params.bias.to(y.dtype());
   }
   if (z_2d.defined() && params.norm_before_gate) {
-    y = y * (z_2d.to(y.dtype()) * torch::sigmoid(z_2d.to(y.dtype())));
+    y = y * apply_output_gate(z_2d.to(y.dtype()));
   }
   return y.reshape(x_shape_og);
 }
@@ -337,7 +342,12 @@ torch::Tensor gated_layer_norm(GatedLayerNormParams& params,
       auto x_2d = params.x.reshape({-1, last_dim});
       auto z_2d = z.reshape({-1, last_dim});
       auto out_2d = output_buf->reshape({-1, last_dim});
-      gated_rms_norm_fused(x_2d, params.weight, z_2d, out_2d, params.eps);
+      gated_rms_norm_fused(x_2d,
+                           params.weight,
+                           z_2d,
+                           out_2d,
+                           params.eps,
+                           params.silu_gate);
       return output_buf->reshape(params.x.sizes());
     }
   }
@@ -1630,7 +1640,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
                           int64_t y_stride_row,
                           int N,
                           float eps,
-                          float inv_N) {
+                          float inv_N,
+                          bool silu_gate) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const T* __restrict__ x_row = x + static_cast<int64_t>(row) * x_stride_row;
@@ -1666,7 +1677,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
     const float w_val = to_f32<T>(w[n]);
     const float z_val = to_f32<T>(z_row[n]);
     const float normed = x_val * inv_rms * w_val;
-    const float gate = z_val * fast_sigmoid_f32(z_val);
+    const float z_sig = fast_sigmoid_f32(z_val);
+    const float gate = silu_gate ? z_val * z_sig : z_sig;
     y_row[n] = from_f32<T>(normed * gate);
   }
 }
@@ -1681,7 +1693,8 @@ __global__ void __launch_bounds__(256, 1)
                                     int64_t z_stride_row,
                                     int64_t y_stride_row,
                                     int32_t rows,
-                                    float eps) {
+                                    float eps,
+                                    bool silu_gate) {
   // Process eight H=128 rows per block.
   constexpr int32_t kLanesPerRow = 32;
   constexpr int32_t kValuesPerLane = 4;
@@ -1720,7 +1733,8 @@ __global__ void __launch_bounds__(256, 1)
   for (int32_t index = 0; index < kValuesPerLane; ++index) {
     const int32_t column = column_base + index;
     const float z_value = to_f32<T>(z_row[column]);
-    const float gated = z_value * fast_sigmoid_f32(z_value);
+    const float z_sig = fast_sigmoid_f32(z_value);
+    const float gated = silu_gate ? z_value * z_sig : z_sig;
     y_row[column] =
         from_f32<T>(x_values[index] * inv_rms * to_f32<T>(w[column]) * gated);
   }
@@ -1746,7 +1760,8 @@ inline int pick_block_threads(int N) {
         output.stride(0),                                       \
         N,                                                      \
         static_cast<float>(eps),                                \
-        inv_N);                                                 \
+        inv_N,                                                  \
+        silu_gate);                                             \
   } while (0)
 
 template <typename T>
@@ -1756,6 +1771,7 @@ void launch_gated_rms_norm(const torch::Tensor& x,
                            torch::Tensor& output,
                            int N,
                            double eps,
+                           bool silu_gate,
                            cudaStream_t stream) {
   const int rows = static_cast<int>(x.size(0));
   if (N == 128 && rows > 128) {
@@ -1771,7 +1787,8 @@ void launch_gated_rms_norm(const torch::Tensor& x,
         z.stride(0),
         output.stride(0),
         rows,
-        static_cast<float>(eps));
+        static_cast<float>(eps),
+        silu_gate);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
@@ -1807,7 +1824,8 @@ void gated_rms_norm_fused(const torch::Tensor& x,
                           const torch::Tensor& weight,
                           const torch::Tensor& z,
                           torch::Tensor output,
-                          double eps) {
+                          double eps,
+                          bool silu_gate) {
   CHECK(x.dim() == 2) << "gated_rms_norm_fused: x must be 2D [M, N]";
   CHECK(z.dim() == 2) << "gated_rms_norm_fused: z must be 2D [M, N]";
   CHECK(output.dim() == 2) << "gated_rms_norm_fused: output must be 2D [M, N]";
@@ -1838,13 +1856,15 @@ void gated_rms_norm_fused(const torch::Tensor& x,
   switch (x.scalar_type()) {
     case torch::kBFloat16:
       launch_gated_rms_norm<__nv_bfloat16>(
-          x, weight, z, output, N, eps, stream);
+          x, weight, z, output, N, eps, silu_gate, stream);
       break;
     case torch::kHalf:
-      launch_gated_rms_norm<__half>(x, weight, z, output, N, eps, stream);
+      launch_gated_rms_norm<__half>(
+          x, weight, z, output, N, eps, silu_gate, stream);
       break;
     case torch::kFloat32:
-      launch_gated_rms_norm<float>(x, weight, z, output, N, eps, stream);
+      launch_gated_rms_norm<float>(
+          x, weight, z, output, N, eps, silu_gate, stream);
       break;
     default:
       LOG(FATAL) << "gated_rms_norm_fused: unsupported dtype "

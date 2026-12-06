@@ -902,12 +902,15 @@ Qwen3GatedDeltaNetBaseImpl::Qwen3GatedDeltaNetBaseImpl(
                                               parallel_args.tp_group_,
                                               options));
 
+  // Qwen3.5 uses SiLU. Qwen4 sets output_gate_type to sigmoid.
+  const bool silu_gate = args.output_gate_type() != "sigmoid";
   norm_ = register_module(
       "norm",
       musa::RmsNormGated(head_v_dim_,
                          kDefaultMaxGraphBatchSize * (num_v_heads_ / tp_size_),
                          args.rms_norm_eps(),
-                         options));
+                         options,
+                         silu_gate));
 }
 
 void Qwen3GatedDeltaNetBaseImpl::load_common_state_dict(

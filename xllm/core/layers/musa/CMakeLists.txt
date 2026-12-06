@@ -15,6 +15,10 @@ set(_MUSA_LAYERS_HDRS
   qwen3_next_hybrid_decoder_layer_base.h
   qwen3_next_decoder_layer_impl.h
   qwen3_5_decoder_layer_impl.h
+  qwen4_gated_residual.h
+  qwen4_ple.h
+  qwen4_qsa.h
+  qwen4_decoder_layer.h
   qwen3_5_fused_moe.h
   qwen3_5/qwen3_5_vision_attention.h
   rms_norm_gated.h
@@ -38,6 +42,10 @@ set(_MUSA_LAYERS_SRCS
   qwen3_next_hybrid_decoder_layer_base.cpp
   qwen3_next_decoder_layer_impl.cpp
   qwen3_5_decoder_layer_impl.cpp
+  qwen4_gated_residual.cpp
+  qwen4_ple.cpp
+  qwen4_qsa.cpp
+  qwen4_decoder_layer.cpp
   qwen3_5_fused_moe.cpp
   qwen3_5/qwen3_5_vision_attention.cpp
   rms_norm_gated.cpp

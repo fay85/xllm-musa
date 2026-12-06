@@ -1643,6 +1643,9 @@ struct GatedLayerNormParams {
   int64_t group_size = -1;
   bool norm_before_gate = true;
   bool is_rms_norm = true;
+  // Qwen3.5 gates with SiLU(z). Qwen4 output_gate_type=sigmoid gates with
+  // sigmoid(z) and must not multiply by z again.
+  bool silu_gate = true;
 };
 
 struct PartialRotaryEmbeddingParams {

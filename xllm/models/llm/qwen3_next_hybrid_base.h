@@ -198,6 +198,8 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     }
 #endif
 
+    h = adapt_hyper_input(tokens, h);
+
     torch::Tensor mrope_cos_sin;
     for (const auto& layer : layers_) {
       mrope_cos_sin = layer->build_mrope_cos_sin(positions);
@@ -260,8 +262,14 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
       }
 #endif
     }
-    auto [hidden_states, residual_out] = norm_->forward(h, residual);
-    h = hidden_states;
+    h = adapt_hyper_output(h);
+    // Qwen4's hyper-connection mixer replaces model.norm. The checkpoint
+    // has no norm weight, and applying the uninitialized Gemma RMSNorm
+    // scrambles the LM-head input.
+    if (apply_final_norm()) {
+      auto [hidden_states, residual_out] = norm_->forward(h, residual);
+      h = hidden_states;
+    }
     if (is_sequence_sharded(fc1_ctx)) {
       h = gather_sequence(h, fc1_ctx);
     }
@@ -309,6 +317,20 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
   int32_t num_hidden_layers() const {
     return static_cast<int32_t>(layers_.size());
   }
+
+ protected:
+  // Qwen4 repeats the token embedding across hc_count residual streams and
+  // mixes them back to hidden_size before the final RMSNorm. Qwen3.5 keeps
+  // both hooks as the identity.
+  virtual torch::Tensor adapt_hyper_input(const torch::Tensor& tokens,
+                                          torch::Tensor hidden) {
+    (void)tokens;
+    return hidden;
+  }
+  virtual torch::Tensor adapt_hyper_output(torch::Tensor hidden) {
+    return hidden;
+  }
+  virtual bool apply_final_norm() const { return true; }
 
  protected:
   torch::Tensor build_attention_mask(const ModelInputParams& input_params) {

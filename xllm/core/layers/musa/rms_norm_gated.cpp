@@ -27,8 +27,9 @@ namespace xllm::layer::musa {
 RmsNormGatedImpl::RmsNormGatedImpl(int64_t dim,
                                    int64_t max_rows,
                                    double eps,
-                                   const torch::TensorOptions& options)
-    : max_rows_(max_rows), eps_(eps) {
+                                   const torch::TensorOptions& options,
+                                   bool silu_gate)
+    : max_rows_(max_rows), eps_(eps), silu_gate_(silu_gate) {
   CHECK_GT(max_rows_, 0);
   weight_ = register_parameter(
       "weight", torch::empty({dim}, options), /*requires_grad=*/false);
@@ -46,6 +47,7 @@ torch::Tensor RmsNormGatedImpl::forward(torch::Tensor& input,
   }
   params.group_size = input.size(-1);
   params.is_rms_norm = true;
+  params.silu_gate = silu_gate_;
 
   std::optional<torch::Tensor> output_buf = std::nullopt;
   if (input.dim() >= 1 && input.numel() > 0 && input.stride(-1) == 1) {
