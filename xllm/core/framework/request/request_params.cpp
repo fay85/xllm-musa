@@ -250,6 +250,9 @@ RequestParams::RequestParams(const proto::CompletionRequest& request,
   } else {
     add_special_tokens = true;
   }
+  if (request.has_correlation() && request.correlation().has_attempt_seq()) {
+    v2_attempt_seq = request.correlation().attempt_seq();
+  }
 }
 
 namespace {

@@ -19,9 +19,10 @@ option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 import "common.proto";
+import "provider.proto";
 import "rec.proto";
 
-// Next ID: 41
+// Next ID: 53
 message CompletionRequest {
   // ID of the model to use. (required)
   // You can use the ListModels endpoint to list available models.
@@ -141,6 +142,13 @@ message CompletionRequest {
   // whether to include stop strings or stop tokens in the output text.
   // default = false
   optional bool include_stop_str_in_output = 42;
+
+  RequestCorrelation correlation = 47;
+  optional uint64 remaining_deadline_ms = 48;
+  optional uint64 first_event_retry_budget_ms = 49;
+  optional uint64 first_event_dispatch_margin_ms = 50;
+  ExecutionPlan execution_plan = 51;
+  string kv_namespace = 52;
 }
 
 message LogProbs {
