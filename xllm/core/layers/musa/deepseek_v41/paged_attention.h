@@ -195,6 +195,29 @@ class DeepseekV41PagedAttention final {
     torch::Tensor ring;
     static const bool fused_slots = util::get_bool_env(
         "XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+    // Round 71/72: the eager DSpark verify chain (once per request per
+    // layer, 320 calls/step at C8) spent its host budget on two aten concats
+    // building rows = cat({cat({ring, current_kv}), compressed}) plus the
+    // positions arange/add pair feeding the picks kernel. The fused variant
+    // fills the combined rows buffer inside one kernel launch (identical
+    // page arithmetic; Round 72 vectorized 16-byte copies) and the picks
+    // kernel derives the consecutive positions from `previous` in
+    // registers. Bit-identical by construction; =0 restores both aten
+    // chains exactly. The wide commit below still consumes this q == 6
+    // shape unchanged.
+    static const bool verify_chain_fused = util::get_bool_env(
+        "XLLM_DSV41_VERIFY_CHAIN_FUSED", true);
+    static const bool v2_decode_slots = util::get_bool_env(
+        "XLLM_DSV41_DECODE_FUSED_SLOTS", true);
+    const bool verify_chain_v2 =
+        verify_chain_fused && fused_slots && v2_decode_slots &&
+        wide_prefill_commit_ && !static_verify && !partitioned &&
+        query.size(0) == 6;
+    torch::Tensor rows;
+    if (verify_chain_v2) {
+      rows = kernel::musa::deepseek_v41_paged_ring_read_full(
+          cache_, block_table, previous, window_, current_kv, compressed_kv);
+    } else {
     if (!static_verify && fused_slots) {
       // Round 25: one launch replaces the ring_positions arange/add chain,
       // the physical_slots floor_divide/remainder/index_select/mul/add
@@ -218,11 +241,15 @@ class DeepseekV41PagedAttention final {
       ring =
           torch::where(ring_positions.ge(0).unsqueeze(-1), gathered, 0);
     }
-    torch::Tensor rows = torch::cat({ring, current_kv}, 0);
-    const torch::Tensor positions =
-        (static_verify || partitioned)
-            ? query_positions
-            : torch::arange(query.size(0), indices_options) + previous;
+    rows = torch::cat({ring, current_kv}, 0);
+    }
+    torch::Tensor positions;
+    if (!verify_chain_v2) {
+      positions = (static_verify || partitioned)
+                      ? query_positions
+                      : torch::arange(query.size(0), indices_options) +
+                            previous;
+    }
     // Round 28: extend the fused picks to the non-partitioned prefill tail.
     // positions there is arange(rows) + previous, the same per-row positions
     // the kernel reads; the desired/relative/where chain and the compressed
@@ -249,13 +276,13 @@ class DeepseekV41PagedAttention final {
     // restores both aten chains bit-for-bit.
     static const bool decode_fused =
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_SLOTS", true);
-    const bool decode_slot_shape = decode_fused && !static_verify &&
-                                   !partitioned && query.size(0) >= 1 &&
-                                   query.size(0) <= 6 &&
-                                   positions.is_contiguous();
+    const bool decode_slot_shape =
+        decode_fused && !static_verify && !partitioned &&
+        query.size(0) >= 1 && query.size(0) <= 6 &&
+        (verify_chain_v2 || positions.is_contiguous());
     const bool fused_prefill_picks =
         !static_verify &&
-        positions.is_contiguous() &&
+        (verify_chain_v2 || positions.is_contiguous()) &&
         ((partitioned || tail_fused) &&
              (query.size(0) > 48 ||
               (ced_tail_fused && query.size(0) > 6)) ||
@@ -264,7 +291,23 @@ class DeepseekV41PagedAttention final {
         (!compressed_picks.has_value() || compressed_picks->is_contiguous()) &&
         util::get_bool_env("XLLM_DSV41_PREFILL_MATE_FUSED_SPARSE_PICKS", true);
     torch::Tensor picks;
-    if (fused_prefill_picks) {
+    if (verify_chain_v2) {
+      // Round 71: positions are exactly arange(q) + previous; the base
+      // kernel reproduces them in registers without the tensor build.
+      // Round 72: compressed_start is the pre-cat boundary (window +
+      // queries) — exactly what the aten path passed before its second
+      // concat — NOT rows.size(0), which after ring_read_full already
+      // includes the compressed tail (R71 M0-caught bug, r71_fix1).
+      picks = kernel::musa::deepseek_v41_swa_prefill_sparse_picks_from_base(
+          previous,
+          query.size(0),
+          current_kv,
+          compressed_picks,
+          window_floor,
+          window_,
+          window_ + query.size(0),
+          compressed_kv.has_value() ? compressed_kv->size(0) : 0);
+    } else if (fused_prefill_picks) {
       picks = kernel::musa::deepseek_v41_swa_prefill_sparse_picks(
           positions,
           compressed_picks,
@@ -296,14 +339,16 @@ class DeepseekV41PagedAttention final {
       CHECK_EQ(compressed.size(1), cache_.size(2));
       CHECK_EQ(extra.dim(), 2);
       CHECK_EQ(extra.size(0), query.size(0));
-      if (!fused_prefill_picks) {
+      if (!fused_prefill_picks && !verify_chain_v2) {
         const torch::Tensor valid =
             extra.ge(0).logical_and(extra.lt(compressed.size(0)));
         const torch::Tensor mapped =
             torch::where(valid, extra.to(torch::kInt64) + rows.size(0), -1);
         picks = torch::cat({picks, mapped}, -1);
       }
-      rows = torch::cat({rows, compressed}, 0);
+      if (!verify_chain_v2) {
+        rows = torch::cat({rows, compressed}, 0);
+      }
     }
     // Always read before committing this chunk, including M=1. The oldest
     // ring candidate overwritten by a decode token is outside its window.

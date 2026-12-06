@@ -85,4 +85,19 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
     int64_t compressed_start,
     int64_t compressed_rows);
 
+// Round 71: base-scalar variant for callers whose positions are exactly
+// torch::arange(queries) + base (the eager verify chain materialized that
+// tensor with two launches per call). The kernel derives positions[row] =
+// base + row in registers — the identical int64 values — and the pick
+// arithmetic is otherwise unchanged.
+torch::Tensor deepseek_v41_swa_prefill_sparse_picks_from_base(
+    int64_t base,
+    int64_t queries,
+    const torch::Tensor& device_reference,
+    const std::optional<torch::Tensor>& extra,
+    int64_t floor,
+    int64_t window,
+    int64_t compressed_start,
+    int64_t compressed_rows);
+
 }  // namespace xllm::kernel::musa
